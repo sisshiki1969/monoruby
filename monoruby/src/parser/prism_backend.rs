@@ -945,6 +945,13 @@ struct Lowerer<'pr> {
     /// missing, so the exhaustion raise can be CRuby's
     /// `NoMatchingPatternKeyError` instead of the plain error.
     pm_key_error: Option<String>,
+    /// The frames that own flip-flop state, innermost last: the program,
+    /// and every `def` / `class` / `module` / `class << obj` body being
+    /// lowered (blocks and lambdas are not among them). Each records its
+    /// prism scope level and the hidden locals its flip-flops were given,
+    /// which [`Self::pop_flip_flop_home`] anchors in the frame. See
+    /// [`Self::lower_flip_flop`].
+    flip_flop_homes: Vec<FlipFlopHome>,
     /// `-n` / `-p` command-line switches: wrap the program body in an
     /// implicit `while gets ... end` (see `lower_program`).
     cli_loop_wrap: Option<super::CliLoopWrap>,
@@ -962,6 +969,15 @@ struct Lowerer<'pr> {
     /// [`carry_source_ident`](crate::id_table::carry_source_ident) text
     /// (see [`Lowerer::ident_name`]).
     carry_idents: bool,
+}
+
+/// See [`Lowerer::flip_flop_homes`].
+struct FlipFlopHome {
+    /// Prism scope level of the frame's own body.
+    level: u32,
+    /// The hidden locals holding the state of the flip-flops written in
+    /// the frame or in a block nested in it.
+    names: Vec<String>,
 }
 
 /// See [`Lowerer::scope_wraps`].
@@ -988,6 +1004,7 @@ impl<'pr> Lowerer<'pr> {
             eval_parse: ctx.eval_parse,
             pm_temp: 0,
             pm_key_error: None,
+            flip_flop_homes: Vec::new(),
             cli_loop_wrap: None,
             ctx: ctx.clone(),
             defer_bodies: true,
@@ -1057,6 +1074,28 @@ impl<'pr> Lowerer<'pr> {
     fn pm_temp_name(&mut self) -> String {
         self.pm_temp += 1;
         format!("%pm{}", self.pm_temp)
+    }
+
+    /// Start lowering the body of a frame that owns flip-flop state (see
+    /// [`Self::flip_flop_homes`]). Called right after the frame's scope
+    /// is entered, so its level is the one a depth-0 local resolves to.
+    fn push_flip_flop_home(&mut self) {
+        self.flip_flop_homes.push(FlipFlopHome {
+            level: self.prism_scope_level,
+            names: vec![],
+        });
+    }
+
+    /// Finish the frame [`Self::push_flip_flop_home`] started: prefix
+    /// `body` with a void read of each flip-flop state local, so that the
+    /// frame owns the slot even when only a nested block's flip-flop
+    /// touches it (bytecodegen allocates a slot at the first same-scope
+    /// reference, and compiles a block at the point it is reached; see
+    /// [`Self::declare_block_locals`]). The read compiles to nothing; the
+    /// frame's nil-fill starts every activation with the flip-flop off.
+    fn pop_flip_flop_home(&mut self, body: Node, loc: Loc) -> Node {
+        let home = self.flip_flop_homes.pop().unwrap();
+        Self::declare_block_locals(home.names, body, loc)
     }
 
     /// Enter a prism scope (def/class/block/lambda body): bumps the
@@ -1183,6 +1222,27 @@ impl<'pr> Lowerer<'pr> {
         // would have produced (bytecodegen reads `LvarCollector` to
         // assign register slots before walking the tree).
         self.collect_locals(&node.locals())?;
+        self.push_flip_flop_home();
+        let result = self.lower_program_body(node, loc);
+        let home = self.flip_flop_homes.pop().unwrap();
+        let mut stmts = result?;
+        // Anchor the state locals, as `pop_flip_flop_home` does.
+        let anchors = home
+            .names
+            .into_iter()
+            .map(|name| Node::new_lvar(name, 0, loc));
+        stmts.splice(0..0, anchors);
+        Ok(Node {
+            kind: NodeKind::CompStmt(stmts),
+            loc,
+        })
+    }
+
+    fn lower_program_body(
+        &mut self,
+        node: &ProgramNode<'pr>,
+        loc: Loc,
+    ) -> Result<Vec<Node>, MonorubyErr> {
         // `BEGIN { ... }` blocks run before the rest of the code
         // unit, in source order: CRuby hoists them to the top of the
         // program, and their bodies share the toplevel scope, so
@@ -1209,10 +1269,7 @@ impl<'pr> Lowerer<'pr> {
         } else {
             stmts.append(&mut main_stmts);
         }
-        Ok(Node {
-            kind: NodeKind::CompStmt(stmts),
-            loc,
-        })
+        Ok(stmts)
     }
 
     /// Build the `-n` / `-p` implicit loop:
@@ -2916,12 +2973,12 @@ impl<'pr> Lowerer<'pr> {
     }
 
     /// Lower a flip-flop (`(a)..(b)` in a conditional) by desugaring
-    /// it into an `if` chain over a hidden global variable that
-    /// carries the per-site on/off state (hidden by its name, which
-    /// has no `$`: see `globals::ERRINFO_INTERNAL_GVAR`):
+    /// it into an `if` chain over a hidden local that carries the
+    /// on/off state (hidden by its name, which has a `%`: see
+    /// `is_local_variable_name`):
     ///
     /// ```text
-    /// if <state>                 # currently on (the global `/flip_flop_N`)
+    /// if <state>                 # currently on (the local `%ff<N>`)
     ///   <state> = false if (b)
     ///   true
     /// elsif (a)                  # currently off, begin-condition hit
@@ -2932,13 +2989,15 @@ impl<'pr> Lowerer<'pr> {
     /// end
     /// ```
     ///
-    /// Each lowered flip-flop draws a fresh id from a process-global
-    /// counter, so distinct sites — including re-`eval`s of the same
-    /// source — get independent state, while every evaluation of one
-    /// parsed site shares it (an unset global reads as nil = off).
-    /// CRuby instead keeps the state in the frame's special storage;
-    /// the observable difference (thread isolation) doesn't matter in
-    /// monoruby's single-threaded runtime.
+    /// The local belongs to the nearest method, class body or program
+    /// (`flip_flop_homes`), and a flip-flop in a block reaches it
+    /// through the outer chain: that is where CRuby keeps the state too
+    /// (the special variables of the local `ep`). So every activation
+    /// of a method starts with its flip-flops off (an unset local reads
+    /// as nil), a recursive call or another thread has its own, and a
+    /// block shares its method's. Each lowered flip-flop draws its name
+    /// from a process-global counter, so distinct sites never share a
+    /// slot, re-`eval`s of the same source included.
     fn lower_flip_flop(
         &mut self,
         node: &prism::FlipFlopNode<'pr>,
@@ -2946,13 +3005,18 @@ impl<'pr> Lowerer<'pr> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT_FLIP_FLOP_ID: AtomicUsize = AtomicUsize::new(0);
         let loc = location_to_loc(&node.location());
-        let state = format!(
-            "/flip_flop_{}",
-            NEXT_FLIP_FLOP_ID.fetch_add(1, Ordering::Relaxed)
-        );
+        let state = format!("%ff{}", NEXT_FLIP_FLOP_ID.fetch_add(1, Ordering::Relaxed));
+        let depth = match self.flip_flop_homes.last_mut() {
+            Some(home) => {
+                home.names.push(state.clone());
+                (self.prism_scope_level - home.level) as usize
+            }
+            None => 0,
+        };
+        let depth = self.adjust_lvar_depth(depth, &state);
         let left = self.lower_flip_flop_operand(node.left(), loc)?;
         let right = self.lower_flip_flop_operand(node.right(), loc)?;
-        let state_var = || Node::new_global_var(state.clone(), loc);
+        let state_var = || Node::new_lvar(state.clone(), depth, loc);
         let set_state = |value: Node| Node::new_mul_assign(vec![state_var()], vec![value]);
         // On: evaluate the end condition; a hit turns the flip-flop
         // off after this (still truthy) evaluation.
@@ -3155,7 +3219,12 @@ impl<'pr> Lowerer<'pr> {
         loc: Loc,
     ) -> Result<BlockInfo, MonorubyErr> {
         let saved = self.enter_prism_scope();
+        self.push_flip_flop_home();
         let body_res = self.lower_compact_body(body, loc);
+        let body_res = body_res.map(|body| self.pop_flip_flop_home(body, loc));
+        if body_res.is_err() {
+            self.flip_flop_homes.pop();
+        }
         match body_res {
             Ok(body_inner) => {
                 let body = Node {
@@ -4988,6 +5057,8 @@ impl<'pr> Lowerer<'pr> {
     fn lower_def_body(&mut self, node: &DefNode<'pr>) -> Result<BlockInfo, MonorubyErr> {
         let loc = location_to_loc(&node.location());
         let saved = self.enter_prism_scope();
+        let home_depth = self.flip_flop_homes.len();
+        self.push_flip_flop_home();
         let result =
             (|this: &mut Self| -> Result<(Vec<crate::ast::FormalParam>, Node), MonorubyErr> {
                 // Parameters first so the LvarCollector's special
@@ -5010,6 +5081,7 @@ impl<'pr> Lowerer<'pr> {
                 // it the JIT can't fold trivial helpers like the default
                 // `Object#respond_to_missing?`.
                 let body_inner = this.lower_compact_body(node.body(), loc)?;
+                let body_inner = this.pop_flip_flop_home(body_inner, loc);
                 let body = Node {
                     kind: NodeKind::Begin {
                         body: Box::new(body_inner),
@@ -5021,6 +5093,10 @@ impl<'pr> Lowerer<'pr> {
                 };
                 Ok((params, body))
             })(self);
+        if result.is_err() {
+            // Popped by the closure on success only.
+            self.flip_flop_homes.truncate(home_depth);
+        }
 
         match result {
             Ok((params, body)) => {
@@ -6851,8 +6927,8 @@ fn regex_flags_from_closing(closing: &Location<'_>) -> String {
 /// <cache> || (<cache> = /#{...}/)      # the global `/regexp_once_N`
 /// ```
 ///
-/// with a fresh hidden global per site (as `END { }` and flip-flops
-/// keep their per-site state). The name has no `$`, so no program can
+/// with a fresh hidden global per site (as `END { }` keeps its
+/// once-only gate). The name has no `$`, so no program can
 /// read, write or trace it and `global_variables` does not list it.
 /// A Regexp is always truthy, so the gate is the cached value itself.
 /// Without `o` the node is returned unchanged.
