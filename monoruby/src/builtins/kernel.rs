@@ -229,6 +229,12 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_private_builtin_func(kernel_class, "__to_path", kernel_to_path, 1);
     globals.define_private_builtin_func(kernel_class, "__num2dbl", kernel_num2dbl, 1);
     globals.define_private_builtin_func_rest(kernel_class, "__check_funcall", kernel_check_funcall);
+    globals.define_private_builtin_func(
+        kernel_class,
+        "__each_is_array_each",
+        kernel_each_is_array_each,
+        0,
+    );
     globals.define_private_builtin_func(kernel_class, "__undef", kernel_undef, 0);
     // `rb_equal` for the Ruby-level searches (`Array#rindex` / `assoc` /
     // `rassoc`, `Enumerable#include?` / `find_index`), which need the
@@ -6374,6 +6380,32 @@ fn kernel_rb_equal(
     _: BytecodePtr,
 ) -> Result<Value> {
     Ok(Value::bool(vm.rb_equal(globals, lfp.arg(0), lfp.arg(1))?))
+}
+
+/// `Kernel#__each_is_array_each`: whether `self` is an Array whose
+/// `each` resolves to the builtin `Array#each` (not redefined, nor
+/// overridden in a subclass or a singleton class), so that iterating it
+/// yields exactly one element at a time. `Enumerable#__gather_each`
+/// (`builtins/enumerable.rb`) then walks the elements itself instead of
+/// gathering every yield into an Array.
+#[monoruby_builtin]
+fn kernel_each_is_array_each(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    if !self_val.is_array_ty() {
+        return Ok(Value::bool(false));
+    }
+    let store = &globals.store;
+    let each = store
+        .check_method_for_class(self_val.class(), IdentId::EACH)
+        .and_then(|entry| entry.func_id());
+    Ok(Value::bool(
+        each.is_some() && each == store.builtin_array_each(),
+    ))
 }
 
 /// `Kernel#__check_funcall(recv, name, default, *args)`: CRuby's
