@@ -80,9 +80,27 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func_with(ARRAY_CLASS, "shift", shift, 0, 1, false);
     globals.define_builtin_func_rest(ARRAY_CLASS, "unshift", unshift);
     globals.define_builtin_alias(ARRAY_CLASS, "prepend", "unshift");
-    globals.define_builtin_func_rest(ARRAY_CLASS, "concat", concat);
+    globals.define_builtin_inline_funcs_with(
+        ARRAY_CLASS,
+        "concat",
+        &[],
+        concat,
+        inline_gen2!(array_concat),
+        0,
+        0,
+        true,
+    );
     globals.define_builtin_inline_func(ARRAY_CLASS, "<<", shl, inline_gen2!(array_shl), 1);
-    globals.define_builtin_func_with(ARRAY_CLASS, "push", push, 0, 0, true);
+    globals.define_builtin_inline_funcs_with(
+        ARRAY_CLASS,
+        "push",
+        &[],
+        push,
+        inline_gen2!(array_push),
+        0,
+        0,
+        true,
+    );
     globals.define_builtin_alias(ARRAY_CLASS, "append", "push");
     globals.define_builtin_func_with(ARRAY_CLASS, "pop", pop, 0, 1, false);
     globals.define_builtin_func(ARRAY_CLASS, "==", eq, 1);
@@ -1266,6 +1284,13 @@ fn unshift(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 #[monoruby_builtin]
 fn concat(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let mut self_ary = lfp.self_val().as_array_mut(&globals.store)?;
+    // The common `a.concat(b)` with an Array: nothing to convert, so no
+    // Ruby runs and no accumulator is needed.
+    if let [arg] = &lfp.arg(0).as_array()[..]
+        && arg.is_array_ty()
+    {
+        return Ok(ary_concat1(self_ary, *arg));
+    }
     let mut ary: Array = Array::new_empty();
     let args: Vec<Value> = lfp.arg(0).as_array().iter().cloned().collect();
     vm.with_temp_scope(|vm| {
@@ -1282,6 +1307,57 @@ fn concat(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     })?;
     self_ary.extend_from_slice(&ary);
     Ok(self_ary.into())
+}
+
+/// `self.concat(arg)` for an unfrozen Array `self` and an Array `arg`
+/// (a subclass instance too: `to_ary` is not called on an Array). Called
+/// directly from JIT code (`array_concat`), and by `concat` itself.
+extern "C" fn ary_concat1(mut ary: Array, arg: Value) -> Value {
+    if ary.id() == arg.id() {
+        // The slice would borrow the buffer being grown.
+        let elems = ary.to_vec();
+        ary.extend_from_slice(&elems);
+    } else {
+        ary.extend_from_slice(&arg.as_array());
+    }
+    ary.into()
+}
+
+/// `Array#concat` with one argument the JIT has proven to be an `Array`:
+/// a direct call of `ary_concat1`, without packing the argument into the
+/// rest Array (`concat(*others)`) first.
+fn array_concat(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    _: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    arg_class: Option<CachedClass>,
+) -> bool {
+    let Some(recv_class) = recv_class else {
+        return false;
+    };
+    let callsite = &store[callid];
+    if !callsite.is_simple() || callsite.pos_num != 1 {
+        return false;
+    }
+    if arg_class.map(|c| c.id()) != Some(ARRAY_CLASS) {
+        return false;
+    }
+    let CallSiteInfo {
+        dst, args, recv, ..
+    } = store[callid];
+    state.load(ir, recv, GP::Rdi);
+    let deopt = ir.new_deopt(state);
+    ir.guard_frozen(deopt);
+    state.load(ir, args, GP::Rsi);
+    let using_fpr = state.get_using_fpr(ir);
+    ir.fpr_save(using_fpr);
+    ir.inline(move |r#gen, _, _, _| r#gen.emit_array_concat1(ary_concat1 as *const () as u64));
+    ir.fpr_restore(using_fpr);
+    state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
+    true
 }
 
 /// `Array#__concat_to(dst, src)` (private): the elements of the Array
@@ -1425,6 +1501,24 @@ fn array_rotate_(
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
     true
+}
+
+/// `Array#push` / `#append` with exactly one argument is `<<`: the same
+/// inline append, without packing the argument into the rest Array
+/// (`push(*obj)`) first.
+fn array_push(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    arg_class: Option<CachedClass>,
+) -> bool {
+    if store[callid].pos_num != 1 {
+        return false;
+    }
+    array_shl(state, ir, ctx, store, callid, recv_class, arg_class)
 }
 
 ///

@@ -39,6 +39,7 @@ pub(super) fn init(globals: &mut Globals) {
     //globals.define_builtin_func(RANGE_CLASS, "reject", reject, 0);
     globals.define_builtin_funcs(RANGE_CLASS, "include?", &["member?"], include_, 1);
     globals.define_builtin_func(RANGE_CLASS, "__cover_num_q", cover_num_q, 1);
+    globals.define_builtin_func(RANGE_CLASS, "__str_include_char_q", str_include_char_q, 1);
     globals.define_builtin_func(RANGE_CLASS, "===", teq, 1);
     globals.define_builtin_func(RANGE_CLASS, "all?", all_, 0);
     // Fast paths kept reachable from the Ruby-level map / flat_map
@@ -666,6 +667,55 @@ fn cover_num_q(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     }
     let b = range_include_impl(start, end, val, range.exclude_end())?;
     Ok(Value::bool(b))
+}
+
+///
+/// The one-character case of `Range#include?` on a String range:
+/// `rb_str_include_range_p`'s short cut, which compares bytes instead of
+/// walking `String#upto` (`("a".."z").include?(c)`, the ordinary way to
+/// test a character class).
+///
+/// Both endpoints and `val` are Strings in ASCII-compatible encodings and
+/// both endpoints are one byte long: `val` of any other length is not in
+/// the range, and one ASCII byte is compared with the endpoints'. Returns
+/// `nil` for every other shape, which the Ruby side answers by walking.
+///
+#[monoruby_builtin]
+fn str_include_char_q(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let self_ = lfp.self_val();
+    let range = self_.as_range();
+    let (start, end, val) = (range.start(), range.end(), lfp.arg(0));
+    let (Some(b), Some(e), Some(v)) = (
+        start.is_rstring_inner(),
+        end.is_rstring_inner(),
+        val.is_rstring_inner(),
+    ) else {
+        return Ok(Value::nil());
+    };
+    if !b.encoding().is_ascii_compatible()
+        || !e.encoding().is_ascii_compatible()
+        || !v.encoding().is_ascii_compatible()
+    {
+        return Ok(Value::nil());
+    }
+    let (b, e, v) = (b.as_bytes(), e.as_bytes(), v.as_bytes());
+    if b.len() != 1 || e.len() != 1 {
+        return Ok(Value::nil());
+    }
+    if v.len() != 1 {
+        return Ok(Value::bool(false));
+    }
+    let (b, e, v) = (b[0], e[0], v[0]);
+    if !(b.is_ascii() && e.is_ascii() && v.is_ascii()) {
+        return Ok(Value::nil());
+    }
+    let res = (b <= v && v < e) || (!range.exclude_end() && b <= v && v == e);
+    Ok(Value::bool(res))
 }
 
 #[monoruby_builtin]
@@ -1537,6 +1587,49 @@ mod tests {
             r#"(nil..5).member?(3)"#,
             r#"(1..nil).member?(3)"#,
         ]);
+    }
+
+    #[test]
+    fn include_one_char_string_range() {
+        // One-byte endpoints are compared without walking the range
+        // (`rb_str_include_range_p`): an argument of another length is
+        // never in it, a `to_str` argument is converted first, and the
+        // other shapes still walk.
+        run_test_with_prelude(
+            r#"
+            fast = [
+              ("a".."z").include?("q"), ("a".."z").include?("z"),
+              ("a"..."z").include?("z"), ("a".."z").include?("bb"),
+              ("a".."z").include?(""), ("a".."z").include?("Q"),
+              ("z".."a").include?("m"), ("a".."z").member?(S),
+              ("a".."z").include?(nil)
+            ]
+            walked = [
+              ("a".."zz").include?("bb"), ("a".."zz").include?("zz"),
+              ("a".."z").include?("q".encode("UTF-16LE")),
+              ("\u3042".."\u3093").include?("\u3044"),
+              ("\x80".b.."\x81".b).include?("\x80".b),
+              ("\x80".b.."\x81".b).include?("\x82".b),
+            ]
+            [fast, walked]
+            "#,
+            r#"
+            S = Object.new
+            def S.to_str = "m"
+            "#,
+        );
+    }
+
+    #[test]
+    fn str_include_char_q_declines_other_shapes() {
+        // `Range#include?` only asks with String endpoints and argument;
+        // asked directly about anything else, the primitive declines.
+        for code in [
+            "(1..2).__str_include_char_q(1)",
+            r#"("a".."z").__str_include_char_q(:q)"#,
+        ] {
+            assert!(run_test_no_result_check(code).is_nil());
+        }
     }
 
     /// Test that beginless/endless ranges with non-numeric, non-nil endpoints raise TypeError.

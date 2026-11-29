@@ -1,8 +1,9 @@
 //!
-//! Escape analysis: allocation elision for Array, Hash and Range literals
-//! whose only use is the method call they are the receiver of (`[a, b].max`,
-//! `[:x, :y].include?(v)`, `{a: x}[:a]`, `{get: 1, head: 2}.key?(m)`,
-//! `(lo..hi).include?(v)`, `when lo...hi`). See `doc/escape_analysis.md`.
+//! Escape analysis: allocation elision for Array and Range literals whose
+//! only use is the method call they are the receiver of (`[a, b].max`,
+//! `[:x, :y].include?(v)`, `(lo..hi).include?(v)`, `when lo...hi`). Hash
+//! literals and `**kwrest` are built as they are written. See
+//! `doc/escape_analysis.md`.
 //!
 //! A literal into a temporary is not allocated when it is compiled.
 //! The abstract state records it as an elided object instead
