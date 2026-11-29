@@ -115,6 +115,10 @@ module Psych
 
     def end_stream
       __emit([1])
+      # The finalizer goes first: it would free the handle number again
+      # once this emitter is collected, and by then the number may be
+      # another emitter's.
+      ObjectSpace.undefine_finalizer(self)
       String.__yaml_emitter_free(@handle)
       @handle = nil
       self
