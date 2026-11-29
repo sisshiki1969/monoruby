@@ -350,18 +350,26 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             | TraceIr::InlineCache => true,
             // A call is compiled as whatever the call site resolves to; one
             // that needs a frame or can raise is caught as a violation. A
-            // literal block is either a frameless iterator's, or dead code:
-            // the `to_enum(..) { size }` of an iterator whose
-            // `block_given?` folds.
-            TraceIr::MethodCall { callid, .. } => {
+            // literal block is either dead code, the `to_enum(..) { size }`
+            // of an iterator whose `block_given?` folds, or a frameless
+            // iterator's. The latter is only admitted when the site's
+            // cached callee is a Ruby iterator that could run frameless
+            // and the block could too: a site that resolves to a native
+            // iterator or a framed one is a sure violation, and admitting
+            // it compiled every enclosing body only to roll it back.
+            TraceIr::MethodCall { callid, cache, .. } => {
                 let cs = &store[callid];
                 cs.block_arg.is_none()
                     && match cs.block_fid {
                         None => true,
                         Some(_) if given => true,
-                        Some(fid) => store[fid].is_iseq().is_some_and(|bi| {
-                            callee_shape_ok(store, fid, bi, false) && body_ok(store, bi, true, false)
-                        }),
+                        Some(fid) => {
+                            frameless_iterator_cached(store, callid, &cache)
+                                && store[fid].is_iseq().is_some_and(|bi| {
+                                    callee_shape_ok(store, fid, bi, false)
+                                        && body_ok(store, bi, true, false)
+                                })
+                        }
                     }
             }
             TraceIr::LoadDynVar(..) | TraceIr::StoreDynVar(..) => block,
@@ -371,6 +379,21 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             _ => false,
         }
     })
+}
+
+///
+/// Does the call site *callid*, which passes a literal block, resolve
+/// (by its inline cache) to a Ruby iterator that could run frameless
+/// there? A conservative answer from what the VM has seen: a site not yet
+/// executed, or a native or `method_missing` callee, is not one.
+///
+fn frameless_iterator_cached(store: &Store, callid: CallSiteId, cache: &MethodCache) -> bool {
+    let MethodCache::Cached(entry) = cache else {
+        return false;
+    };
+    store[entry.func_id]
+        .is_iseq()
+        .is_some_and(|ci| eligible(store, entry.func_id, ci, callid))
 }
 
 /// See `JitContext::frameless_entry`.
