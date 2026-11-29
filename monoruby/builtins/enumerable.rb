@@ -21,6 +21,19 @@ module Enumerable
   # use `self.each` directly.
   private def __gather_each
     return self.to_enum(:__gather_each) unless block_given?
+    # An Array whose `each` is the builtin one yields one element at a
+    # time, which the gathering below would hand on unchanged: iterate it
+    # the way `Array#each` does instead, so that no `__ys` Array is made
+    # per element (an `each_slice` / `inject` over an Array allocated one
+    # per element where CRuby allocates none).
+    if __each_is_array_each
+      __i = 0
+      while __i < __size
+        yield __aref(__i)
+        __i += 1
+      end
+      return self
+    end
     self.each do |*__ys|
       yield(__ys.empty? ? nil : __ys.size == 1 ? __ys[0] : __ys)
     end

@@ -2841,6 +2841,12 @@ impl Store {
         });
     }
 
+    /// The builtin `Array#each` (the first of
+    /// `record_enum_direct_sources`).
+    pub(crate) fn builtin_array_each(&self) -> Option<FuncId> {
+        self.enum_direct_sources[0]
+    }
+
     /// The builtin iterator recorded at `index`
     /// (`record_enum_direct_sources`).
     pub(crate) fn enum_direct_source(&self, index: usize) -> Option<FuncId> {
