@@ -413,6 +413,9 @@ fn method_inspect_str(
                     {
                         recv_mod.get_real_class()
                     }
+                    // The class shared by `extend`ed objects stands in for
+                    // a plain object's singleton class.
+                    None if recv_mod.is_extension() => recv_mod.get_real_class(),
                     _ => recv_mod,
                 };
                 let mut s = store.get_class_name(disp.id());

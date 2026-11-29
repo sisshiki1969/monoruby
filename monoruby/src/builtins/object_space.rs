@@ -192,7 +192,9 @@ fn live_objects(
             if let Some(module) = v.is_class_or_module() {
                 // An iclass is the proxy a module becomes when it is
                 // included; it is not a Ruby object and CRuby skips it.
-                if module.is_iclass() {
+                // Nor a class shared by `extend`ed objects, which stands
+                // in for singleton classes CRuby would have made.
+                if module.is_iclass() || module.is_extension() {
                     return;
                 }
                 // Nor is a *hidden metaclass* — the singleton class of a

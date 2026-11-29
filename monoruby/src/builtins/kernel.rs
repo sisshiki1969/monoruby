@@ -7305,7 +7305,7 @@ fn singleton_method(
     if receiver.is_nil() || receiver == Value::bool(true) || receiver == Value::bool(false) {
         return Err(undefined());
     }
-    let Some(singleton) = globals.store.has_singleton(receiver) else {
+    let Some(singleton) = globals.store.has_singleton_like(receiver) else {
         return Err(undefined());
     };
     let Ok((func_id, _, owner)) = globals.store.find_method_for_class(singleton.id(), method_name)
@@ -7491,7 +7491,7 @@ fn singleton_methods(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let class_id = match globals.store.has_singleton(lfp.self_val()) {
+    let class_id = match globals.store.has_singleton_like(lfp.self_val()) {
         Some(module) => module.id(),
         None => return Ok(Value::array_empty()),
     };

@@ -1185,7 +1185,7 @@ impl MonorubyErr {
             // `to_s`, and falls back to `#<Class:0x…>` when anonymous.
             let name = store.nameerr_class_name(m.id());
             (format!("{kind} {name}"), name.len())
-        } else if store[obj.class()].get_module().is_singleton().is_some() {
+        } else if store[obj.class()].get_module().is_singleton_like() {
             // A receiver with a singleton class keeps the address form
             // (`for #<Object:0x…>`) in CRuby, not `an instance of …`.
             (Self::singleton_receiver_description(store, obj), 0)

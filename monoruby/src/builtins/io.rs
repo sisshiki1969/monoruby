@@ -1821,10 +1821,7 @@ pub(crate) fn warn_unary_write(vm: &mut Executor, globals: &mut Globals, out: Va
     {
         return Ok(());
     }
-    let singleton = globals.store[out.class()]
-        .get_module()
-        .is_singleton()
-        .is_some();
+    let singleton = globals.store[out.class()].get_module().is_singleton_like();
     let (name, sep) = if singleton {
         (out.inspect(&globals.store), '.')
     } else {

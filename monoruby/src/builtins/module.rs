@@ -2851,13 +2851,18 @@ fn extend_object(
     // compiled unit's version guard once per object.
     // `ClassId`s are never reused: an id at or above this reading belongs
     // to a class created from here on.
+    let include_module = lfp.self_val().expect_module(globals)?;
+    // An object that has no singleton class joins the class shared by the
+    // objects extended alike (#1942).
+    if globals.store.extend_into_shared(obj, include_module)? {
+        return Ok(obj);
+    }
     let classes = globals.store.classinfo_len();
     let mut class = globals.store.get_singleton(obj)?;
     // A class object's metaclass may be created here too, but classes are
     // what compiled code resolves class methods through.
     let new_singleton =
         obj.is_class_or_module().is_none() && class.id().u32() as usize >= classes;
-    let include_module = lfp.self_val().expect_module(globals)?;
     if new_singleton {
         class.include_module_into_new_singleton(include_module)?;
     } else {

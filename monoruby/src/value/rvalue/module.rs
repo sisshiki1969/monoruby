@@ -58,7 +58,7 @@ impl Module {
     /// version either.
     ///
     pub(crate) fn include_module_into_new_singleton(&mut self, module: Module) -> Result<()> {
-        debug_assert!(self.is_singleton().is_some());
+        debug_assert!(self.is_singleton_like());
         self.include_or_prepend_module(module, false, false)
     }
 
@@ -270,7 +270,7 @@ impl Module {
 
     pub fn get_real_class(&self) -> Module {
         let mut class = *self;
-        while class.is_singleton().is_some() || class.is_iclass() {
+        while class.is_singleton_like() || class.is_iclass() {
             class = class.superclass().unwrap();
         }
         class
@@ -324,6 +324,15 @@ pub enum ModuleType {
     RealClass,
     //Singleton(Value),
     IClass,
+    /// A hidden class shared by every object that was given the same
+    /// modules by `extend`, in the same order, starting from the same
+    /// class — what those objects' singleton classes would hold, minus
+    /// the attachment (`Store::extend_into_shared`). It stands where
+    /// their singleton classes would stand on the method-lookup chain,
+    /// and is skipped everywhere a singleton class is skipped; asking for
+    /// an object's singleton class gives it a real one
+    /// (`ClassInfoTable::get_singleton`).
+    Extension,
 }
 
 /// Byte offsets of `ModuleInner::class_id` / `superclass` inside a class
@@ -426,6 +435,19 @@ impl ModuleInner {
 
     pub fn is_iclass(&self) -> bool {
         self.class_type == ModuleType::IClass
+    }
+
+    /// A class shared by objects `extend`ed alike (`ModuleType::Extension`).
+    pub fn is_extension(&self) -> bool {
+        self.class_type == ModuleType::Extension
+    }
+
+    /// Is this the class an object would have in CRuby once it has a
+    /// singleton class — a singleton class, or the shared class that
+    /// stands in for the singleton class of an object that was only
+    /// `extend`ed?
+    pub fn is_singleton_like(&self) -> bool {
+        self.singleton.is_some() || self.is_extension()
     }
 
     pub fn is_singleton(&self) -> Option<Value> {
