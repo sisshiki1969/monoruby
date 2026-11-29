@@ -4,18 +4,19 @@ use super::*;
 
 /// What `Globals::require_lib` resolved a `require` argument to.
 pub(crate) enum RequireLoad {
-    /// Not yet loaded: execute this body, registered in
+    /// Not yet loaded: execute this body, then register it in
     /// `$LOADED_FEATURES` under the given canonical path.
     Load(Vec<u8>, std::path::PathBuf),
-    /// A native extension (`src/ext.rs`), registered in
-    /// `$LOADED_FEATURES` under this path: `dlopen` it and run its
-    /// `Init_`.
+    /// A native extension (`src/ext.rs`): `dlopen` it and run its
+    /// `Init_`, then register it in `$LOADED_FEATURES` under this path.
     Native(std::path::PathBuf),
-    /// Already present in `$LOADED_FEATURES` under this path — which
-    /// includes a load still *in progress* on another thread (features
-    /// register before their body runs); `Executor::require` uses the
-    /// path to consult the loading registry and block until the first
-    /// loader finishes (CRuby's per-feature load lock).
+    /// Provided under this path (`Globals::is_feature_provided`): listed
+    /// in `$LOADED_FEATURES`, or a load still *in progress* — on this
+    /// thread or another (features register once their body has run,
+    /// and are tracked in `Globals::loading_features` until then);
+    /// `Executor::require` uses the path to consult the loading registry
+    /// and block until the first loader finishes (CRuby's per-feature
+    /// load lock).
     AlreadyLoaded(std::path::PathBuf),
     /// A shared library that is not an extension monoruby can load —
     /// most likely one compiled for CRuby, such as a host gem's — and
@@ -220,7 +221,7 @@ impl Globals {
         if path_str.starts_with('/') {
             for cand in require_candidates(file_name) {
                 let canon = lexically_normalize(&cand);
-                if self.is_feature_loaded(&cand) || self.is_feature_loaded(&canon) {
+                if self.is_feature_provided(&cand) || self.is_feature_provided(&canon) {
                     return Ok(RequireLoad::AlreadyLoaded(canon));
                 }
                 if canon.is_file() {
@@ -236,7 +237,7 @@ impl Globals {
 
         // Relative path (starts with ./ or ../): resolve from CWD.
         if is_relative || path_str.starts_with("./") || path_str.starts_with("../") {
-            if has_loadable_ext(file_name) && self.is_feature_loaded(file_name) {
+            if has_loadable_ext(file_name) && self.is_feature_provided(file_name) {
                 return Ok(RequireLoad::AlreadyLoaded(file_name.into()));
             }
             // Lexically collapse `..` segments (CRuby expand_path
@@ -254,7 +255,7 @@ impl Globals {
             }
             // An extensionless verbatim entry converts the miss to
             // "already loaded" (require returns false).
-            if self.is_feature_loaded(file_name) {
+            if self.is_feature_provided(file_name) {
                 return Ok(RequireLoad::AlreadyLoaded(file_name.into()));
             }
             return Err(MonorubyErr::cant_load(file_name));
@@ -264,7 +265,7 @@ impl Globals {
         if !is_relative {
             // A verbatim stored entry under a loadable name — including
             // non-canonical spellings like `"code/../code/x.rb"`.
-            if has_loadable_ext(file_name) && self.is_feature_loaded(file_name) {
+            if has_loadable_ext(file_name) && self.is_feature_provided(file_name) {
                 return Ok(RequireLoad::AlreadyLoaded(file_name.into()));
             }
             // An extension monoruby ships, loaded before: it sits in the
@@ -280,7 +281,7 @@ impl Globals {
             if !self.shipped_extension_features.is_empty() {
                 for cand in require_candidates(file_name) {
                     if let Some(p) = self.shipped_extension_features.get(&cand)
-                        && self.is_feature_loaded(p)
+                        && self.is_feature_provided(p)
                     {
                         return Ok(RequireLoad::AlreadyLoaded(p.clone()));
                     }
@@ -300,7 +301,8 @@ impl Globals {
             // `fiber.so` pre-listed must answer `false`, not load a
             // `fiber.rb` that a load-path dir happens to hold.
             for cand in require_candidates(file_name) {
-                if self.is_feature_loaded(&cand) && !is_boot_native_with_rb_half(&cand, file_name) {
+                if self.is_feature_provided(&cand) && !is_boot_native_with_rb_half(&cand, file_name)
+                {
                     return Ok(RequireLoad::AlreadyLoaded(cand));
                 }
                 // CRuby's feature index: an entry ending in
@@ -321,7 +323,7 @@ impl Globals {
                 // paid ~0.6 ms each time.
                 for dir in stub_dirs() {
                     let p = self.canonical_dir_of_path(&dir).join(&cand);
-                    if self.is_feature_loaded(&p) {
+                    if self.is_feature_provided(&p) {
                         return Ok(RequireLoad::AlreadyLoaded(p));
                     }
                 }
@@ -340,7 +342,7 @@ impl Globals {
             }
             // Resolution failed: an extensionless verbatim entry means
             // "already loaded" (require returns false, not LoadError).
-            if self.is_feature_loaded(file_name) {
+            if self.is_feature_provided(file_name) {
                 return Ok(RequireLoad::AlreadyLoaded(file_name.into()));
             }
         }
@@ -385,22 +387,28 @@ impl Globals {
         // Bytes: an entry under a directory whose name is not UTF-8
         // counts as well (#2244).
         let suffix = [b"/".as_slice(), cand.as_os_str().as_bytes()].concat();
+        let matches = |e: &[u8]| {
+            e.len() > suffix.len() && e.ends_with(&suffix) && {
+                let prefix = &e[..e.len() - suffix.len()];
+                canon_dirs
+                    .iter()
+                    .any(|d| d.as_os_str().as_bytes() == prefix)
+            }
+        };
         for v in self.loaded_features.as_array().iter() {
             let Some(e) = v.is_rstring_inner() else {
                 continue;
             };
-            let e = e.as_bytes();
-            if e.len() > suffix.len() && e.ends_with(&suffix) {
-                let prefix = &e[..e.len() - suffix.len()];
-                if canon_dirs
-                    .iter()
-                    .any(|d| d.as_os_str().as_bytes() == prefix)
-                {
-                    return Some(PathBuf::from(std::ffi::OsStr::from_bytes(e)));
-                }
+            if matches(e.as_bytes()) {
+                return Some(PathBuf::from(std::ffi::OsStr::from_bytes(e.as_bytes())));
             }
         }
-        None
+        // A file still being required is not listed yet (see
+        // `is_feature_provided`), but counts all the same.
+        self.loading_features
+            .keys()
+            .find(|path| matches(path.as_os_str().as_bytes()))
+            .cloned()
     }
 
     pub(crate) fn search_lib(
@@ -674,13 +682,12 @@ impl Globals {
         let canonicalized_path = lexically_normalize(
             &std::path::absolute(&path).unwrap_or_else(|_| path.clone()),
         );
-        if self.is_feature_loaded(&canonicalized_path) {
+        if self.is_feature_provided(&canonicalized_path) {
             return Ok(RequireLoad::AlreadyLoaded(canonicalized_path));
         }
         if crate::ext::is_extension_path(&canonicalized_path)
             || self.is_capi_extension(&canonicalized_path)
         {
-            self.add_loaded_feature(&canonicalized_path);
             return Ok(RequireLoad::Native(canonicalized_path));
         }
         let (file_body, _resolved) = if let Some(b"so" | b"bundle") =
@@ -706,7 +713,7 @@ impl Globals {
             // (`stdlib/socket.rb`'s `require "socket.so"`, when monoruby's
             // own socket extension was not built): running it again under
             // the host library's name would only fail further in.
-            let reentrant = self.is_feature_loaded(&lib) || self.is_feature_loaded(&stub);
+            let reentrant = self.is_feature_provided(&lib) || self.is_feature_provided(&stub);
             if reentrant || !lib.exists() {
                 // No stand-in for it, and it is not an extension built
                 // against monoruby's `ruby.h` (`ext::is_capi_extension`
@@ -717,14 +724,12 @@ impl Globals {
         } else {
             load_file(&canonicalized_path)?
         };
-        self.add_loaded_feature(&canonicalized_path);
-        // Return `canonicalized_path` (the `path::absolute` form we just
-        // registered) rather than `load_file`'s symlink-resolved path:
-        // `Executor::require` uses the returned path to
-        // `remove_loaded_feature` if the require body raises, and it must
-        // match the entry we added or the cleanup silently misses (on
-        // macOS `/var/folders/..`→`/private/var/folders/..` symlinks the
-        // two diverge, leaving a failed require un-retriable).
+        // Return `canonicalized_path` (the `path::absolute` form) rather
+        // than `load_file`'s symlink-resolved path: `Executor::require`
+        // registers the returned path in `$LOADED_FEATURES` once the body
+        // has run, and every lookup above keys on this form (on macOS
+        // `/var/folders/..`→`/private/var/folders/..` symlinks the two
+        // diverge, and the feature would never be found loaded).
         Ok(RequireLoad::Load(file_body, canonicalized_path))
     }
 

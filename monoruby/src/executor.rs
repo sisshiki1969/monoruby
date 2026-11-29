@@ -1560,21 +1560,27 @@ impl Executor {
         res.ok_or_else(|| self.take_error())
     }
 
-    /// Load the extension at *path*, already registered as a loaded
-    /// feature, and unregister it again if its `Init_` fails.
+    /// Load the extension at *path* and, once its `Init_` has
+    /// succeeded, register it as a loaded feature — after any feature
+    /// `Init_` itself required, as CRuby lists them.
     fn load_native_feature(
         &mut self,
         globals: &mut Globals,
         path: &std::path::Path,
+        feature_encoding: Option<Encoding>,
     ) -> Result<bool> {
-        // `Init_` defines classes and methods and returns; it runs no Ruby
-        // that could park, so the per-feature load lock the Ruby path of
-        // `require` takes is not needed.
-        if let Err(err) = crate::ext::load_extension(self, globals, path) {
-            globals.remove_loaded_feature(path);
-            return Err(err);
+        // Marked as loading while `Init_` runs, so that a `require` of
+        // the same feature from inside it is a circular one (false)
+        // rather than a second load.
+        let loader = crate::scheduler::current_thread(self).id();
+        globals.loading_features.insert(path.to_path_buf(), loader);
+        let res = crate::ext::load_extension(self, globals, path);
+        if res.is_ok() {
+            globals.feature_path_encoding = feature_encoding;
+            globals.add_loaded_feature(path);
         }
-        Ok(true)
+        globals.loading_features.remove(path);
+        res.map(|_| true)
     }
 
     pub fn require(
@@ -1608,7 +1614,7 @@ impl Executor {
             match found {
                 crate::globals::RequireLoad::Load(body, path) => break (body, path),
                 crate::globals::RequireLoad::Native(path) => {
-                    return self.load_native_feature(globals, &path);
+                    return self.load_native_feature(globals, &path, feature_encoding);
                 }
                 crate::globals::RequireLoad::Foreign(path) => {
                     // A CRuby build of a host gem's extension: rebuild it
@@ -1617,16 +1623,15 @@ impl Executor {
                         .build_host_extension(globals, &path)
                         .filter(|built| crate::ext::is_capi_extension(built))
                         .ok_or_else(|| crate::globals::foreign_extension_error(&path))?;
-                    if globals.is_feature_loaded(&built) {
+                    if globals.is_feature_provided(&built) {
                         return Ok(false);
                     }
-                    globals.add_loaded_feature(&built);
-                    return self.load_native_feature(globals, &built);
+                    return self.load_native_feature(globals, &built, feature_encoding);
                 }
                 crate::globals::RequireLoad::AlreadyLoaded(path) => {
-                    // The feature is registered — but its body may still
+                    // The feature is provided — but its body may still
                     // be running on another thread (features register
-                    // before executing). CRuby's per-feature load lock:
+                    // only once it has run). CRuby's per-feature load lock:
                     // block until the first loader finishes, then
                     // return false; if it failed, retry the load
                     // ourselves. Parked here, this thread reports
@@ -1646,7 +1651,6 @@ impl Executor {
                             // unwinding (bug path). Clear it and retry
                             // the load ourselves.
                             globals.loading_features.remove(&path);
-                            globals.remove_loaded_feature(&path);
                             continue;
                         }
                         // A circular require on the loading thread
@@ -1746,9 +1750,17 @@ impl Executor {
                 None,
                 feature_encoding.map(|enc| (enc, enc)),
             );
-            // The lock only needs to cover the body: waiters woken from
-            // here on see either the registered feature (success) or a
-            // retriable miss (failure removed it just below).
+            // The body has run: on success the feature is provided from
+            // now on — listed *after* whatever the file required, as
+            // CRuby's `rb_provide_feature` lists it. The lock only needs
+            // to cover the body: waiters woken from here on see either
+            // the registered feature (success) or a retriable miss
+            // (failure, which registers nothing).
+            if res.is_ok() {
+                // The file's own `require`s set this for theirs.
+                globals.feature_path_encoding = feature_encoding;
+                globals.add_loaded_feature(&canonicalized_path);
+            }
             globals.loading_features.remove(&canonicalized_path);
             match res {
                 Ok(()) => {
@@ -1800,7 +1812,6 @@ impl Executor {
                                 .set_autoload_state(*class_id, *name, AutoloadState::Idle);
                         }
                     }
-                    globals.remove_loaded_feature(&canonicalized_path);
                     return Err(err);
                 }
             };
