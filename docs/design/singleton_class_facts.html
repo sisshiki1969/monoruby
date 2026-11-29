@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-8e8eae61.js";
+            window.path_to_searchindex_js = "../searchindex-2a77a8d4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -291,7 +291,36 @@ recompiled before it can use the proof.</li>
 <p>A latch flips once per class, so each unit pays at most one recompile per
 class it depended on, however many instances acquire singleton classes
 later.</p>
-<h2 id="5-what-is-not-covered"><a class="header" href="#5-what-is-not-covered">5. What is not covered</a></h2>
+<h2 id="5-extend-without-a-singleton-class"><a class="header" href="#5-extend-without-a-singleton-class">5. <code>extend</code> without a singleton class</a></h2>
+<p><code>obj.extend(M)</code> on an object that has no singleton class yet does not make
+one. The object moves to a hidden class shared by every object of the same
+class extended with the same modules in the same order
+(<code>ModuleType::Extension</code>, <code>ClassInfoTable::shared_extension</code>, keyed by
+<code>(class, module)</code> in <code>extension_transitions</code>). The shared class holds no
+methods of its own; its chain is the iclasses of the modules over the real
+class, which is what a singleton class made by those <code>extend</code>s would hold.</p>
+<p>A singleton class keeps its object alive (the class table is a GC root),
+so a program that decorates short-lived objects — Loofah extends every
+node it scrubs, ~300 per request in shipit, with one of a couple dozen
+module lists — used to keep every one of them (#1942). The shared class
+does not refer to its objects, and the call sites they reach see one class
+per module list instead of one per object.</p>
+<p>For the proofs above the move is the same event as acquiring a singleton
+class: the object leaves its class, so <code>Store::extend_into_shared</code> queues
+the class it leaves for <code>note_instance_singletons</code>. No version moves: the
+class it joins is new, or unchanged since it was last resolved through.</p>
+<p>The shared class is skipped wherever a plain object’s singleton class is
+(<code>Module::is_singleton_like</code>: <code>get_real_class</code>, <code>Class#subclasses</code>,
+<code>ObjectSpace.each_object</code>, the receiver in messages and <code>Method#inspect</code>)
+and read as one where CRuby reads the singleton class’s chain
+(<code>singleton_methods</code>, <code>singleton_method</code>, Marshal’s extended modules).
+Anything that needs the singleton class itself — <code>singleton_class</code>, <code>def obj.m</code>, <code>class &lt;&lt; obj</code>, <code>define_singleton_method</code>, <code>instance_eval</code> — goes
+through <code>get_singleton</code>, which builds a real one from the real class and
+mixes the recorded modules in again. Joining a shared class re-lays out
+the object’s instance variables against its ivar table
+(<code>Store::relayout_ivars</code>), since the table was copied from the class of
+the object that created it and the two may have drifted apart since.</p>
+<h2 id="6-what-is-not-covered"><a class="header" href="#6-what-is-not-covered">6. What is not covered</a></h2>
 <ul>
 <li><strong>Implicit calls</strong> — <code>to_s</code> in string interpolation, <code>to_ary</code> in
 multiple assignment, <code>hash</code> / <code>eql?</code> in a hash lookup, and inline
