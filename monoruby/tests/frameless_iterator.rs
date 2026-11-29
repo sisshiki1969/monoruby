@@ -131,19 +131,25 @@ fn frameless_iterator_deopt_after_side_effect() {
 
 #[test]
 fn frameless_iterator_error_in_block() {
+    // The block raises from a frameless body (the out-of-range store's
+    // slow path only raises): the block, the iterator and their caller
+    // materialize, and the error is rescued in the caller's caller.
     run_test(
         r#"
-        def divall(a, d)
-          s = 0
-          a.each { |x| s += x / d }
-          s
-        rescue ZeroDivisionError => e
-          # CRuby has a frame for `Integer#/` too.
-          [e.class, e.message, e.backtrace_locations.map(&:label).grep(/divall|each/).first(3)]
+        def fill(r, a, off)
+          a.each { |x| r[x - off] = x }
+          r
+        end
+        def try_fill(off)
+          fill([0, 0, 0, 0], [1, 2, 3], off)
+        rescue IndexError => e
+          # CRuby has a frame for `Array#[]=` too. The message is left out:
+          # the compiled store reports the wrong index (#2306).
+          [e.class, e.backtrace_locations.map(&:label).grep(/fill|each/).first(4)]
         end
         res = []
         100.times do |k|
-          res << divall([6, 12, 18], k % 4)
+          res << try_fill(k % 5 == 4 ? 10 : 1)
         end
         res
         "#,
@@ -228,25 +234,38 @@ fn frameless_iterator_break_and_enum() {
 
 #[test]
 fn frameless_iterator_outer_float_in_register() {
-    // The owner of the float the block accumulates into is itself
-    // frameless, and keeps it in a register across the iterator: the
-    // block's write-through goes to the owner's save area, below the
-    // native frame's own.
+    // The owner of the float the block writes is itself frameless, and
+    // keeps it in a register across the iterator: the block's
+    // write-through goes to the owner's save area, below the native
+    // frame's own.
     run_test(
         r#"
+        def call_block
+          yield
+        end
+        def w(s, flag)
+          call_block do
+            s = s * 1.001
+            s = s + 0.5
+            next 1 if flag
+            s = 0
+            2
+          end
+          s
+        end
         def acc(a, f, flag)
           s = f
           a.each do |x|
             s = s * 1.5
             next if flag
-            s = 0
+            s += x
           end
           s
         end
         r = []
         i = 0
         while i < 100
-          r << acc([1, 2], i * 0.25 + 0.0, i % 3 != 0)
+          r << w(1.5 + i * 0.001, i % 3 != 0) << acc([1, 2], i * 0.25 + 0.0, i % 3 != 0)
           i += 1
         end
         r

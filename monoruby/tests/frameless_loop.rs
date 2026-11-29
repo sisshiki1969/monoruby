@@ -4,28 +4,32 @@ use monoruby::tests::*;
 // Frameless callees with loops (`jitgen/compile/frameless_call.rs`, "Loops"):
 // the loop head does not poll but leaves through a materializing exit when
 // a poll is due, and the interpreter finishes the call in a real frame.
+//
+// A loop-carrying callee runs frameless only at a call site that would
+// specialize it anyway (a constant or float argument, a literal block), so
+// every call below passes a constant.
 
 #[test]
 fn frameless_loop_bodies() {
     run_test(
         r#"
-        def sum_to(n)
+        def sum_to(n, step)
           i = 0; s = 0
           while i < n
-            s += i; i += 1
+            s += i; i += step
           end
           s
         end
-        def digits(n)
+        def digits(n, base)
           c = 0
           begin
             c += 1
-            n /= 10
+            n /= base
           end while n > 0
           c
         end
-        def first_over(a, lim)
-          i = 0
+        def first_over(a, lim, start)
+          i = start
           while i < a.size
             return a[i] if a[i] > lim
             i += 1
@@ -35,7 +39,7 @@ fn frameless_loop_bodies() {
         res = []
         a = [3, 1, 4, 1, 5, 9, 2, 6]
         100.times do |k|
-          res << sum_to(k % 5) << digits(k * 137) << first_over(a, k % 10)
+          res << sum_to(k % 5, 1) << digits(k * 137, 10) << first_over(a, k % 10, 0)
         end
         res
         "#,
@@ -46,18 +50,18 @@ fn frameless_loop_bodies() {
 fn frameless_loop_break_and_next() {
     run_test(
         r#"
-        def scan(n)
+        def scan(n, m)
           i = 0; s = 0
           while true
             i += 1
-            next if i % 3 == 0
+            next if i % m == 0
             break if i > n
             s += i
           end
           s
         end
-        def until_neg(a)
-          i = 0
+        def until_neg(a, start)
+          i = start
           until a[i] < 0
             i += 1
           end
@@ -65,7 +69,7 @@ fn frameless_loop_break_and_next() {
         end
         res = []
         100.times do |k|
-          res << scan(k % 7) << until_neg([k, 2, -1, 4])
+          res << scan(k % 7, 3) << until_neg([k, 2, -1, 4], 0)
         end
         res
         "#,
@@ -103,8 +107,8 @@ fn frameless_loop_nested_and_calls() {
           def initialize(x) = @x = x
           def x = @x
         end
-        def tri(n)
-          s = 0
+        def tri(n, init)
+          s = init
           i = 0
           while i < n
             j = 0
@@ -115,8 +119,8 @@ fn frameless_loop_nested_and_calls() {
           end
           s
         end
-        def sum_x(a)
-          s = 0
+        def sum_x(a, init)
+          s = init
           i = 0
           while i < a.size
             s += a[i].x
@@ -127,7 +131,7 @@ fn frameless_loop_nested_and_calls() {
         vs = [V.new(1), V.new(2), V.new(3)]
         res = []
         100.times do |k|
-          res << tri(k % 6) << sum_x(vs)
+          res << tri(k % 6, 0) << sum_x(vs, 0)
         end
         res
         "#,
@@ -143,10 +147,10 @@ fn frameless_loop_side_effect_then_deopt() {
         class C
           def initialize = @n = 0
           attr_reader :n
-          def bump(a)
+          def bump(a, inc)
             i = 0
             while i < a.size
-              @n += 1
+              @n += inc
               @n += a[i]
               i += 1
             end
@@ -157,7 +161,7 @@ fn frameless_loop_side_effect_then_deopt() {
         res = []
         100.times do |k|
           a = k < 80 ? [1, 2, 3] : [1, 2.5, 3]
-          res << c.bump(a)
+          res << c.bump(a, 1)
         end
         res << c.n
         res
