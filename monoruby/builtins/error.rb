@@ -177,10 +177,8 @@ class SignalException < Exception
     Signal.list[message.to_s.sub(/\ASIG/, "")]
   end
 
-  # The signal description is the exception message.
-  def signm
-    message
-  end
+  # The signal description is the exception message (an `rb_define_alias`).
+  alias signm message
 end
 
 class Interrupt < SignalException

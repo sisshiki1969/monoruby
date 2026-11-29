@@ -165,3 +165,50 @@ fn callee_still_reports_the_alias() {
     "#,
     );
 }
+
+/// Core methods CRuby defines with `rb_define_alias` name the original
+/// (#2282): `original_name`, `Method#inspect`'s `name(original)` form, and
+/// the Enumerator an alias makes.
+#[test]
+fn a_core_alias_names_the_original() {
+    run_test_once(
+        r#"
+        q = Thread::Queue.new
+        sq = Thread::SizedQueue.new(1)
+        [
+          [].method(:append).original_name, [].method(:prepend).original_name,
+          [].method(:to_s).original_name, Fiber.current.method(:inspect).original_name,
+          1.0.method(:inspect).original_name, 1.0.method(:magnitude).original_name,
+          {}.method(:to_s).original_name, $stdout.method(:to_i).original_name,
+          1.method(:inspect).original_name, 1.method(:magnitude).original_name,
+          Marshal.method(:restore).original_name, Module.instance_method(:inspect).original_name,
+          Numeric.instance_method(:conj).original_name, Numeric.instance_method(:imag).original_name,
+          proc {}.method(:inspect).original_name, SignalException.instance_method(:signm).original_name,
+          "".method(:dedup).original_name, Struct.instance_method(:to_s).original_name,
+          q.method(:size).original_name, sq.method(:deq).original_name, sq.method(:shift).original_name,
+          Thread::SizedQueue.instance_method(:pop).owner,
+          Time.now.method(:iso8601).original_name, Time.method(:gm).original_name,
+          Time.method(:mktime).original_name, (1..2).lazy.method(:force).original_name,
+          Ractor.private_instance_methods(false).include?(:recv),
+          Ractor.instance_method(:recv).original_name,
+          Enumerator::Lazy.private_instance_methods(false).grep(/_enumerable_(map|zip)/).sort,
+          Enumerator::Lazy.instance_method(:_enumerable_map).original_name,
+          [].method(:append) == [].method(:push), Marshal.method(:restore) == Marshal.method(:load),
+          Time.method(:gm) == Time.method(:utc), Time.now.method(:xmlschema).inspect.sub(/\(.*/, ""),
+        ]
+    "#,
+    );
+}
+
+/// A `super` from a core twin dispatches by the twin's name, and the
+/// Enumerator the method it reaches makes names it so (#2282).
+#[test]
+fn super_from_a_core_twin_names_the_twin() {
+    run_test(
+        r#"
+        class A2282 < Array; def each; super { |x| yield x * 10 }; end; end
+        [A2282[1].collect_concat.inspect, A2282[1, 2].collect_concat { [_1] },
+         A2282[1].flat_map.inspect, (1..2).collect.inspect]
+    "#,
+    );
+}

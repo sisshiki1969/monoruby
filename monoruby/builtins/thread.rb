@@ -795,10 +795,10 @@ class Thread
       @__items.empty?
     end
 
-    def size
+    def length
       @__items.size
     end
-    __define_twin :length, :size
+    alias size length
 
     def clear
       @__mutex.synchronize { @__items.clear }
@@ -888,6 +888,13 @@ class Thread
     end
     alias << push
     alias enq push
+
+    # CRuby's SizedQueue has its own `pop` and aliases of it; here they are
+    # Queue's, entered in this class (`Thread::SizedQueue#shift` names
+    # `pop` as the original).
+    alias pop pop
+    alias shift pop
+    alias deq pop
 
     def clear
       @__mutex.synchronize do

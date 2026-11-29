@@ -51,15 +51,15 @@ class Numeric
     self
   end
 
-  def imag
+  def imaginary
     0
   end
-  __define_twin :imaginary, :imag
+  alias imag imaginary
 
-  def conj
+  def conjugate
     self
   end
-  __define_twin :conjugate, :conj
+  alias conj conjugate
 
   def rect
     [self, 0]

@@ -235,16 +235,12 @@ pub(super) fn init(globals: &mut Globals) {
         &["in", "precision"],
         false,
     );
-    globals.define_builtin_class_funcs_with(
-        TIME_CLASS,
-        "local",
-        &["mktime"],
-        time_local,
-        1,
-        10,
-        false,
-    );
-    globals.define_builtin_class_funcs_with(TIME_CLASS, "gm", &["utc"], time_gm, 1, 10, false);
+    globals.define_builtin_class_funcs_with(TIME_CLASS, "local", &[], time_local, 1, 10, false);
+    globals.define_builtin_class_funcs_with(TIME_CLASS, "utc", &[], time_gm, 1, 10, false);
+    // `Time.mktime` / `.gm` are `rb_define_alias`es of `.local` / `.utc`.
+    let time_meta = globals.store.get_metaclass(TIME_CLASS).id();
+    globals.define_builtin_alias(time_meta, "mktime", "local");
+    globals.define_builtin_alias(time_meta, "gm", "utc");
     globals.define_builtin_class_func_with_kw(
         TIME_CLASS,
         "now",
@@ -316,7 +312,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_funcs(TIME_CLASS, "getutc", &["getgm"], getutc, 0);
     globals.define_builtin_func_with(TIME_CLASS, "getlocal", getlocal, 0, 1, false);
     globals.define_builtin_func(TIME_CLASS, "to_a", to_a, 0);
-    globals.define_builtin_funcs_with(TIME_CLASS, "iso8601", &["xmlschema"], iso8601, 0, 1, false);
+    globals.define_builtin_func_with(TIME_CLASS, "xmlschema", iso8601, 0, 1, false);
+    globals.define_builtin_alias(TIME_CLASS, "iso8601", "xmlschema");
     globals.define_builtin_func(TIME_CLASS, "asctime", asctime, 0);
     globals.define_builtin_func(TIME_CLASS, "ctime", asctime, 0);
     globals.define_builtin_func_with(TIME_CLASS, "floor", floor_, 0, 1, false);

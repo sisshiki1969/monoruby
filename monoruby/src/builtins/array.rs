@@ -66,7 +66,8 @@ pub(super) fn init(globals: &mut Globals) {
         inline_gen2!(array_empty),
         0,
     );
-    globals.define_builtin_funcs(ARRAY_CLASS, "inspect", &["to_s"], inspect, 0);
+    globals.define_builtin_func(ARRAY_CLASS, "inspect", inspect, 0);
+    globals.define_builtin_alias(ARRAY_CLASS, "to_s", "inspect");
     globals.define_builtin_func(ARRAY_CLASS, "to_a", to_a, 0);
     globals.define_builtin_func(ARRAY_CLASS, "to_h", to_h, 0);
     let array_hash = globals.define_builtin_func(ARRAY_CLASS, "hash", hash, 0);
@@ -77,10 +78,12 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(ARRAY_CLASS, "&", and, 1);
     globals.define_builtin_func(ARRAY_CLASS, "|", or, 1);
     globals.define_builtin_func_with(ARRAY_CLASS, "shift", shift, 0, 1, false);
-    globals.define_builtin_funcs_rest(ARRAY_CLASS, "unshift", &["prepend"], unshift);
+    globals.define_builtin_func_rest(ARRAY_CLASS, "unshift", unshift);
+    globals.define_builtin_alias(ARRAY_CLASS, "prepend", "unshift");
     globals.define_builtin_func_rest(ARRAY_CLASS, "concat", concat);
     globals.define_builtin_inline_func(ARRAY_CLASS, "<<", shl, inline_gen2!(array_shl), 1);
-    globals.define_builtin_funcs_with(ARRAY_CLASS, "push", &["append"], push, 0, 0, true);
+    globals.define_builtin_func_with(ARRAY_CLASS, "push", push, 0, 0, true);
+    globals.define_builtin_alias(ARRAY_CLASS, "append", "push");
     globals.define_builtin_func_with(ARRAY_CLASS, "pop", pop, 0, 1, false);
     globals.define_builtin_func(ARRAY_CLASS, "==", eq, 1);
     globals.define_builtin_func(ARRAY_CLASS, "eql?", eql, 1);

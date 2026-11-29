@@ -33,7 +33,7 @@ pub(crate) fn init(globals: &mut Globals) {
     globals.store.record_struct_initialize_fid(init_fid);
 
     globals.define_builtin_func(STRUCT_CLASS, "inspect", inspect, 0);
-    globals.define_builtin_func(STRUCT_CLASS, "to_s", inspect, 0);
+    globals.define_builtin_alias(STRUCT_CLASS, "to_s", "inspect");
     globals.define_builtin_func(STRUCT_CLASS, "members", members, 0);
     globals.define_builtin_func(STRUCT_CLASS, "==", eq, 1);
     globals.define_builtin_func(STRUCT_CLASS, "eql?", eql, 1);

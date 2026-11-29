@@ -71,7 +71,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(FIBER_CLASS, "blocking?", blocking_p, 0);
     globals.define_builtin_func(FIBER_CLASS, "storage", storage_get, 0);
     globals.define_builtin_func(FIBER_CLASS, "storage=", storage_set, 1);
-    globals.define_builtin_funcs(FIBER_CLASS, "inspect", &["to_s"], inspect, 0);
+    globals.define_builtin_func(FIBER_CLASS, "to_s", inspect, 0);
+    globals.define_builtin_alias(FIBER_CLASS, "inspect", "to_s");
 }
 
 /// Allocator for `Fiber` and its subclasses: the uninitialized fiber

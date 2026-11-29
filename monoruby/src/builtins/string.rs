@@ -172,7 +172,8 @@ pub(super) fn init(globals: &mut Globals) {
         inline_gen2!(string_to_sym_gen),
         0,
     );
-    globals.define_builtin_funcs(STRING_CLASS, "-@", &["dedup"], string_uminus, 0);
+    globals.define_builtin_func(STRING_CLASS, "-@", string_uminus, 0);
+    globals.define_builtin_alias(STRING_CLASS, "dedup", "-@");
     globals.define_builtin_func_rest(STRING_CLASS, "upcase", upcase);
     globals.define_builtin_func_rest(STRING_CLASS, "upcase!", upcase_);
     globals.define_builtin_func_rest(STRING_CLASS, "downcase", downcase);
