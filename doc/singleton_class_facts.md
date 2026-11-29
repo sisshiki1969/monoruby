@@ -130,7 +130,42 @@ A latch flips once per class, so each unit pays at most one recompile per
 class it depended on, however many instances acquire singleton classes
 later.
 
-## 5. What is not covered
+## 5. `extend` without a singleton class
+
+`obj.extend(M)` on an object that has no singleton class yet does not make
+one. The object moves to a hidden class shared by every object of the same
+class extended with the same modules in the same order
+(`ModuleType::Extension`, `ClassInfoTable::shared_extension`, keyed by
+`(class, module)` in `extension_transitions`). The shared class holds no
+methods of its own; its chain is the iclasses of the modules over the real
+class, which is what a singleton class made by those `extend`s would hold.
+
+A singleton class keeps its object alive (the class table is a GC root),
+so a program that decorates short-lived objects — Loofah extends every
+node it scrubs, ~300 per request in shipit, with one of a couple dozen
+module lists — used to keep every one of them (#1942). The shared class
+does not refer to its objects, and the call sites they reach see one class
+per module list instead of one per object.
+
+For the proofs above the move is the same event as acquiring a singleton
+class: the object leaves its class, so `Store::extend_into_shared` queues
+the class it leaves for `note_instance_singletons`. No version moves: the
+class it joins is new, or unchanged since it was last resolved through.
+
+The shared class is skipped wherever a plain object's singleton class is
+(`Module::is_singleton_like`: `get_real_class`, `Class#subclasses`,
+`ObjectSpace.each_object`, the receiver in messages and `Method#inspect`)
+and read as one where CRuby reads the singleton class's chain
+(`singleton_methods`, `singleton_method`, Marshal's extended modules).
+Anything that needs the singleton class itself — `singleton_class`, `def
+obj.m`, `class << obj`, `define_singleton_method`, `instance_eval` — goes
+through `get_singleton`, which builds a real one from the real class and
+mixes the recorded modules in again. Joining a shared class re-lays out
+the object's instance variables against its ivar table
+(`Store::relayout_ivars`), since the table was copied from the class of
+the object that created it and the two may have drifted apart since.
+
+## 6. What is not covered
 
 - **Implicit calls** — `to_s` in string interpolation, `to_ary` in
   multiple assignment, `hash` / `eql?` in a hash lookup, and inline

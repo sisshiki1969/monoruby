@@ -1489,6 +1489,10 @@ impl Value {
         RValue::new_singleton_class(id, superclass, attach_obj).pack()
     }
 
+    pub(crate) fn extension_class_empty(id: ClassId, superclass: Option<Module>) -> Self {
+        RValue::new_extension_class(id, superclass).pack()
+    }
+
     pub(crate) fn module_empty(id: ClassId, superclass: Option<Module>) -> Self {
         RValue::new_module(id, superclass).pack()
     }

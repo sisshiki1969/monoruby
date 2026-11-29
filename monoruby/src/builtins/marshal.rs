@@ -2394,7 +2394,7 @@ fn marshal_write_ivar_block(
 fn marshal_extended_modules(globals: &Globals, obj: Value) -> Vec<ClassId> {
     let mut mods = Vec::new();
     let klass = globals.store[obj.class()].get_module();
-    if klass.is_singleton().is_some() {
+    if klass.is_singleton_like() {
         let mut cur = klass.superclass();
         while let Some(c) = cur {
             if c.is_iclass() {

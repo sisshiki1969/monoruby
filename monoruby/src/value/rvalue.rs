@@ -2107,6 +2107,17 @@ impl RValue {
     }
 
     ///
+    /// Create a new shared extension class (`ModuleType::Extension`).
+    ///
+    pub(super) fn new_extension_class(id: ClassId, superclass: Option<Module>) -> Self {
+        RValue {
+            header: Header::new(CLASS_CLASS, ObjTy::CLASS),
+            kind: ObjKind::class(id, superclass, ModuleType::Extension),
+            var_table: None,
+        }
+    }
+
+    ///
     /// Create new module object with *class_id*.
     ///
     pub(super) fn new_module(id: ClassId, superclass: Option<Module>) -> Self {

@@ -825,6 +825,34 @@ impl Store {
         res
     }
 
+    ///
+    /// `extend` *obj* with *module* by moving it to the shared extension
+    /// class for its class and the module (`ClassInfoTable::shared_extension`).
+    /// Returns false, having done nothing, when *obj* needs a singleton
+    /// class of its own instead.
+    ///
+    /// No version moves: the class the object leaves keeps its ancestry,
+    /// and the one it joins is either new or unchanged. That this object
+    /// left its class is `note_instance_singletons`' business, as for a
+    /// singleton class.
+    ///
+    pub(crate) fn extend_into_shared(&mut self, mut obj: Value, module: Module) -> Result<bool> {
+        let Some(class) = self.classes.shared_extension(obj, module)? else {
+            return Ok(false);
+        };
+        let from = obj.class();
+        obj.change_class(class);
+        // The shared class's ivar table was copied from whichever class
+        // the object that made it was in; slots set since then on either
+        // side may have taken different ids.
+        self.relayout_ivars(obj, from);
+        if !self.classes[from].instance_singleton() {
+            self.classes.new_instance_singletons.push(from);
+        }
+        self.note_instance_singletons();
+        Ok(true)
+    }
+
     /// `ClassInfoTable::clone_singleton_class`, followed by the same
     /// bookkeeping as [`Self::get_singleton`].
     pub(crate) fn clone_singleton_class(&mut self, original: Value, copy: Value) -> Result<()> {
@@ -3523,6 +3551,10 @@ pub struct ClassInfoTable {
     /// ever added: a reader checks that the constant is still an
     /// autoload. See `find_respelled_autoload_entries`.
     pub(in crate::globals) autoload_index: HashMap<Vec<u8>, Vec<(ClassId, IdentId)>>,
+    /// `(class, module) -> shared extension class`: where `extend` moves
+    /// an object of `class` that is given `module` — see
+    /// `ClassInfoTable::shared_extension`.
+    pub(in crate::globals) extension_transitions: HashMap<(ClassId, ClassId), ClassId>,
 }
 
 /// Direct subclasses by superclass, built lazily from the class table.
@@ -3569,6 +3601,7 @@ impl ClassInfoTable {
             new_instance_singletons: vec![],
             subclass_index: Default::default(),
             autoload_index: HashMap::default(),
+            extension_transitions: HashMap::default(),
         }
     }
 

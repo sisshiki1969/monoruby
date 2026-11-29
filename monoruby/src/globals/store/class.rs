@@ -472,6 +472,13 @@ pub struct ClassInfo {
     ///
     instance_ty: Option<ObjTy>,
     ///
+    /// For a shared extension class (`ModuleType::Extension`): the modules
+    /// its objects were `extend`ed with, first one first. A real
+    /// singleton class made for one of them later is built from its real
+    /// class with these mixed in again (`ClassInfoTable::get_singleton`).
+    ///
+    extension: Option<Box<Vec<Module>>>,
+    ///
     /// C-level allocator (CRuby's `rb_alloc_func_t` equivalent). Invoked by
     /// `Class#new` and the default `Class#allocate` to produce an
     /// uninitialized instance. Inherited from the superclass at class
@@ -698,6 +705,7 @@ impl ClassInfo {
             dirty: std::cell::Cell::new(true),
             ivar_names: indexmap::IndexMap::default(),
             instance_ty: None,
+            extension: None,
             alloc_func: None,
             no_to_str_at: std::cell::Cell::new(None),
             neq_basic_at: std::cell::Cell::new(None),
@@ -732,6 +740,7 @@ impl ClassInfo {
             dirty: std::cell::Cell::new(true),
             ivar_names: self.ivar_names.clone(),
             instance_ty: self.instance_ty,
+            extension: None,
             alloc_func: self.alloc_func,
             no_to_str_at: std::cell::Cell::new(None),
             neq_basic_at: std::cell::Cell::new(None),
@@ -1482,7 +1491,25 @@ impl ClassInfoTable {
         if let INTEGER_CLASS | FLOAT_CLASS | SYMBOL_CLASS = org_class.id() {
             return Err(MonorubyErr::typeerr("can't define singleton"));
         }
-        let mut singleton = self.new_singleton_class(org_class, obj, org_class.id());
+        // An object that was only `extend`ed sits in a class it shares
+        // with every object extended alike. Its own singleton class is
+        // what that object would have had all along: the real class with
+        // the same modules mixed in, in the same order. The ivar table is
+        // the shared class's, which is the layout the object's slots have.
+        let (super_class, extended) = if org_class.is_extension() {
+            let modules = self[org_class.id()]
+                .extension
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
+            (org_class.get_real_class(), modules)
+        } else {
+            (org_class, vec![])
+        };
+        let mut singleton = self.new_singleton_class(super_class, obj, org_class.id());
+        for module in extended {
+            singleton.include_module_into_new_singleton(module)?;
+        }
         obj.change_class(singleton.id());
         // The object's class just changed under any proof the JIT holds of
         // it: `Store::note_instance_singletons` settles that. A frozen
@@ -1515,6 +1542,77 @@ impl ClassInfoTable {
             singleton.as_val().set_frozen();
         }
         Ok(singleton)
+    }
+
+    ///
+    /// The shared extension class `extend` moves *obj* to when it is
+    /// given *module*, or `None` when *obj* has to get a singleton class
+    /// of its own instead.
+    ///
+    /// Programs that decorate many short-lived objects (Loofah extends
+    /// every node it scrubs, ~300 per request in shipit, with one of a
+    /// couple dozen module lists) would otherwise create a singleton
+    /// class per object — and the class table keeps every one, and its
+    /// object, forever (#1942). Objects extended alike share one class
+    /// here instead, keyed by the class they had and the module: the
+    /// class does not refer to the object, so the object dies as any
+    /// other does, and the call sites they flow through see a handful
+    /// of classes rather than one per object.
+    ///
+    /// Only an ordinary object whose class is a real class or a shared
+    /// extension class qualifies, and only for a module not already on
+    /// that class's ancestry (where `include` would add nothing, and a
+    /// transition recorded before the module got there would add it).
+    ///
+    pub(crate) fn shared_extension(
+        &mut self,
+        obj: Value,
+        module: Module,
+    ) -> Result<Option<ClassId>> {
+        if obj.try_rvalue().is_none()
+            || obj.is_class_or_module().is_some()
+            || obj.is_special_singleton()
+        {
+            return Ok(None);
+        }
+        let from = self[obj.class()].get_module();
+        if from.is_singleton().is_some() || from.is_iclass() {
+            return Ok(None);
+        }
+        if let INTEGER_CLASS | FLOAT_CLASS | SYMBOL_CLASS = from.id() {
+            return Ok(None);
+        }
+        if module.id() == from.id() || module.is_ancestor_of(from) {
+            return Ok(None);
+        }
+        if let Some(&class) = self.extension_transitions.get(&(from.id(), module.id())) {
+            return Ok(Some(class));
+        }
+        let mut modules = self[from.id()]
+            .extension
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        modules.push(module);
+        let real = from.get_real_class();
+        // The ivar table is copied from the class the creating object is
+        // in, which is the layout its slots have; objects joining later
+        // are re-laid out against it (`Store::extend_into_shared`).
+        let id = self.copy_class(from.id());
+        let mut class_obj = Value::extension_class_empty(id, Some(real)).as_class();
+        self.set_object(id, class_obj);
+        self[id].mark_dirty();
+        // Classed like a plain object's singleton class: by the real
+        // class's class.
+        class_obj.change_class(real.as_val().class());
+        // A class nothing has resolved through yet: mixing in moves no
+        // version (see `include_module_into_new_singleton`).
+        for m in &modules {
+            class_obj.include_module_into_new_singleton(*m)?;
+        }
+        self[id].extension = Some(Box::new(modules));
+        self.extension_transitions.insert((from.id(), module.id()), id);
+        Ok(Some(id))
     }
 
     ///
@@ -1590,6 +1688,18 @@ impl ClassInfoTable {
             }
         }
         false
+    }
+
+    /// [`Self::has_singleton`], or the shared class of an object that
+    /// was only `extend`ed — the class whose chain holds what CRuby's
+    /// singleton class of the object would (`ModuleType::Extension`).
+    pub(crate) fn has_singleton_like(&self, obj: Value) -> Option<Module> {
+        let org_class = self[obj.class()].get_module();
+        if org_class.is_singleton_like() {
+            Some(org_class)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn has_singleton(&self, obj: Value) -> Option<Module> {
@@ -1884,7 +1994,7 @@ impl ClassInfoTable {
     /// singleton-class chain (singleton + iclasses inserted by `extend`)
     /// plus the first non-singleton, non-iclass class, then stop.
     fn stop_after_first_real_class(module: Module) -> bool {
-        module.is_singleton().is_none() && !module.is_iclass()
+        !module.is_singleton_like() && !module.is_iclass()
     }
 
     fn is_protected(entry: &MethodTableEntry) -> bool {
@@ -1956,7 +2066,7 @@ impl ClassInfoTable {
             };
             // Only real classes: not iclasses, singleton classes or
             // modules — none of them is a subclass of anything here.
-            if module.is_singleton().is_some()
+            if module.is_singleton_like()
                 || module.is_iclass()
                 || module.as_val().ty() != Some(ObjTy::CLASS)
             {
@@ -2048,7 +2158,7 @@ impl ClassInfoTable {
                 // Skip iclasses (we walk via super through them) and
                 // singleton classes (they carry their own metaclass
                 // semantics; CRuby's propagation skips them too).
-                !m.is_iclass() && m.is_singleton().is_none() && m.id() != base_id
+                !m.is_iclass() && !m.is_singleton_like() && m.id() != base_id
             })
             .collect();
 
@@ -2158,10 +2268,10 @@ impl ClassInfoTable {
             // `Module` for class/module receivers): everything past it is
             // instance-method territory — including modules prepended to
             // `Module` itself, which must not surface here.
-            if only_singleton && module.is_singleton().is_none() && !module.is_iclass() {
+            if only_singleton && !module.is_singleton_like() && !module.is_iclass() {
                 break;
             }
-            if !only_singleton || module.is_singleton().is_some() || module.is_iclass() {
+            if !only_singleton || module.is_singleton_like() || module.is_iclass() {
                 for (name, entry) in &self[module.id()].methods {
                     // Closer ancestor wins: skip names already resolved
                     // here. This is what makes `private :foo` on Kernel
