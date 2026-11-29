@@ -3006,13 +3006,11 @@ impl<'pr> Lowerer<'pr> {
         static NEXT_FLIP_FLOP_ID: AtomicUsize = AtomicUsize::new(0);
         let loc = location_to_loc(&node.location());
         let state = format!("%ff{}", NEXT_FLIP_FLOP_ID.fetch_add(1, Ordering::Relaxed));
-        let depth = match self.flip_flop_homes.last_mut() {
-            Some(home) => {
-                home.names.push(state.clone());
-                (self.prism_scope_level - home.level) as usize
-            }
-            None => 0,
-        };
+        // Every lowering starts in a home: `lower_program`, or
+        // `lower_def_body` for a deferred body.
+        let home = self.flip_flop_homes.last_mut().unwrap();
+        home.names.push(state.clone());
+        let depth = (self.prism_scope_level - home.level) as usize;
         let depth = self.adjust_lvar_depth(depth, &state);
         let left = self.lower_flip_flop_operand(node.left(), loc)?;
         let right = self.lower_flip_flop_operand(node.right(), loc)?;
@@ -3219,12 +3217,13 @@ impl<'pr> Lowerer<'pr> {
         loc: Loc,
     ) -> Result<BlockInfo, MonorubyErr> {
         let saved = self.enter_prism_scope();
+        let home_depth = self.flip_flop_homes.len();
         self.push_flip_flop_home();
-        let body_res = self.lower_compact_body(body, loc);
-        let body_res = body_res.map(|body| self.pop_flip_flop_home(body, loc));
-        if body_res.is_err() {
-            self.flip_flop_homes.pop();
-        }
+        let body_res = self
+            .lower_compact_body(body, loc)
+            .map(|body| self.pop_flip_flop_home(body, loc));
+        // Popped on success only.
+        self.flip_flop_homes.truncate(home_depth);
         match body_res {
             Ok(body_inner) => {
                 let body = Node {
@@ -5093,10 +5092,8 @@ impl<'pr> Lowerer<'pr> {
                 };
                 Ok((params, body))
             })(self);
-        if result.is_err() {
-            // Popped by the closure on success only.
-            self.flip_flop_homes.truncate(home_depth);
-        }
+        // Popped by the closure on success only.
+        self.flip_flop_homes.truncate(home_depth);
 
         match result {
             Ok((params, body)) => {
