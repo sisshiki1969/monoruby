@@ -108,15 +108,15 @@ class Enumerator
     def map(&block)
       raise ArgumentError, "tried to call lazy map without a block" unless block
       src = self
-      # `__callee__`, not `:map`: `Lazy#inspect` names the step with
-      # the name the call site used, so `.collect` reads `…:collect`.
-      __lazy_step(__callee__, nil, -> { src.size }) { |y, *vals| y << block.call(*vals) }
+      # `__frame_this_func`, not `:map`: `Lazy#inspect` names the step with
+      # the method entry the call reached, so `.collect` reads `…:collect`.
+      __lazy_step(__frame_this_func, nil, -> { src.size }) { |y, *vals| y << block.call(*vals) }
     end
-    alias collect map
+    __define_twin :collect, :map
 
     def flat_map(&block)
       raise ArgumentError, "tried to call lazy flat_map without a block" unless block
-      __lazy_step(__callee__, nil, nil) do |y, *vals|
+      __lazy_step(__frame_this_func, nil, nil) do |y, *vals|
         v = block.call(*vals)
         # CRuby flattens an Array, and anything that is itself lazy
         # (`respond_to?(:force) && respond_to?(:each)`), but leaves a
@@ -130,17 +130,17 @@ class Enumerator
         end
       end
     end
-    alias collect_concat flat_map
+    __define_twin :collect_concat, :flat_map
 
     def select(&block)
       raise ArgumentError, "tried to call lazy select without a block" unless block
-      __lazy_step(__callee__, nil, nil) do |y, *vals|
+      __lazy_step(__frame_this_func, nil, nil) do |y, *vals|
         v = __lazy_pack(vals)
         y << v if block.call(v)
       end
     end
-    alias filter select
-    alias find_all select
+    __define_twin :filter, :select
+    __define_twin :find_all, :select
 
     def reject(&block)
       raise ArgumentError, "tried to call lazy reject without a block" unless block
@@ -410,7 +410,10 @@ class Enumerator
       take: :_enumerable_take, take_while: :_enumerable_take_while,
       drop: :_enumerable_drop, drop_while: :_enumerable_drop_while,
       uniq: :_enumerable_uniq, compact: :_enumerable_compact,
-      with_index: :_enumerable_with_index, with_object: :_enumerable_with_object
+      # Not `with_object`: CRuby's `lazy_use_super_method` has no entry
+      # for it, so `to_enum(:with_object, memo)` (what `with_object` makes
+      # without a block) reads `…:with_object(memo)`.
+      with_index: :_enumerable_with_index
     }.freeze
     private_constant :LAZY_SUPER_METHOD
 
@@ -424,13 +427,13 @@ class Enumerator
       lz.__send__(:__enum_init_method__, self, meth, args, size_block)
       lz
     end
-    alias enum_for to_enum
+    __define_twin :enum_for, :to_enum
 
     def with_object(obj, &block)
-      return to_enum(__callee__, obj) unless block
+      return to_enum(__frame_this_func, obj) unless block
       super
     end
-    alias each_with_object with_object
+    __define_twin :each_with_object, :with_object
 
     def __lazy_unnamed # :nodoc:
       @__lazy_method = nil

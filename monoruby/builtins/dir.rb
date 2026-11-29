@@ -108,7 +108,7 @@ class Dir
     @__pos
   end
 
-  alias tell pos
+  __define_twin :tell, :pos
 
   def pos=(newpos)
     __dir_check if @__closed != false || frozen?
@@ -162,7 +162,7 @@ class Dir
     end
   end
 
-  alias to_path path
+  __define_twin :to_path, :path
 
   def inspect
     return super if @__path.nil?

@@ -24,8 +24,8 @@ class Hash
   # `[key, value]` array is yielded, so an arity-1 block receives the
   # pair (CRuby's `rb_yield(rb_assoc_new(k, v))`).
   def each
-    # `__callee__` so `#each_pair` records itself rather than `#each`.
-    return to_enum(__callee__) { size } unless block_given?
+    # `__frame_this_func` so `#each_pair` records itself rather than `#each`.
+    return to_enum(__frame_this_func) { size } unless block_given?
     guard = __iter_begin
     begin
       # Walk the live entry vector by position. A delete during the loop
@@ -58,7 +58,7 @@ class Hash
     self
   end
 
-  alias each_pair each
+  __define_twin :each_pair, :each
 
   # Hash#each_key / Hash#each_value
   # each_key {|key| block } -> self / each_value {|value| block } -> self
@@ -400,7 +400,7 @@ class Hash
   # what writing `map` in Ruby is for. The one thing the block object was
   # needed for, its shape, `__block_splits_pair?` answers off the frame.
   def map
-    return to_enum(__callee__) { size } unless block_given?
+    return to_enum(__frame_this_func) { size } unless block_given?
     result = []
     if method(:each).owner == ::Hash
       # Own `each` — not overridden by a subclass or a singleton method —
@@ -439,10 +439,10 @@ class Hash
     end
     result
   end
-  alias collect map
+  __define_twin :collect, :map
 
   def flat_map
-    return to_enum(__callee__) unless block_given?
+    return to_enum(__frame_this_func) unless block_given?
     res = []
     # The pair goes whole to a block that does not split it (a Symbol proc,
     # `{ |pair| }`), as in `map` above; rubygems' `flat_map(&:last)` needs it.
@@ -529,5 +529,5 @@ end
 # aliased original must already be defined (natively or above) by now.
 
 class Hash
-  alias store []=
+  __define_twin :store, :[]=
 end

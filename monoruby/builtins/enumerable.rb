@@ -121,7 +121,7 @@ module Enumerable
     end
     acc
   end
-  alias reduce inject
+  __define_twin :reduce, :inject
 
   # The receiver's `size` when it answers one, else nil (CRuby's
   # `rb_check_funcall(obj, id_size, 0, 0)`). An Array or a Hash always
@@ -176,10 +176,11 @@ module Enumerable
   end
 
   def map(&blk)
-    # `__callee__` so `#collect` records itself rather than `#map` —
-    # CRuby names the Enumerator with `rb_frame_this_func()`, the name
-    # at the call site. Same for every aliased method below.
-    return to_enum(__callee__) { __check_funcall(self, :size, nil) } unless blk
+    # `__frame_this_func` so `#collect` records itself rather than `#map` —
+    # CRuby names the Enumerator with `rb_frame_this_func()`, the original
+    # name of the method entry the call reached (a user's alias of `map`
+    # records `map`). Same for every aliased method below.
+    return to_enum(__frame_this_func) { __check_funcall(self, :size, nil) } unless blk
     res = []
     # The user block is called with the *original* values `each`
     # yields (arity-adaptive), not the packed element: for
@@ -199,7 +200,7 @@ module Enumerable
     self.each(&inner)
     res
   end
-  alias collect map
+  __define_twin :collect, :map
 
   # `*args` rather than `ifnone = nil` so that an *omitted* `ifnone` is
   # no argument at all in the Enumerator the blockless form builds:
@@ -211,7 +212,7 @@ module Enumerable
       raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)"
     end
     ifnone = args[0]
-    return self.to_enum(__callee__, *args) unless block_given?
+    return self.to_enum(__frame_this_func, *args) unless block_given?
     __gather_each do |x|
       if yield(x)
         return x
@@ -223,7 +224,7 @@ module Enumerable
       ifnone.call
     end
   end
-  alias detect find
+  __define_twin :detect, :find
 
   def find_index(*args)
     if args.empty?
@@ -251,7 +252,7 @@ module Enumerable
   end
 
   def filter
-    return to_enum(__callee__) { __check_funcall(self, :size, nil) } unless block_given?
+    return to_enum(__frame_this_func) { __check_funcall(self, :size, nil) } unless block_given?
     res = []
     __gather_each do |x|
       if yield(x)
@@ -260,8 +261,8 @@ module Enumerable
     end
     res
   end
-  alias select filter
-  alias find_all filter
+  __define_twin :select, :filter
+  __define_twin :find_all, :filter
 
   def filter_map
     return self.to_enum(:filter_map) { __check_funcall(self, :size, nil) } unless block_given?
@@ -434,7 +435,7 @@ module Enumerable
   end
 
   def flat_map
-    return to_enum(__callee__) { __check_funcall(self, :size, nil) } unless block_given?
+    return to_enum(__frame_this_func) { __check_funcall(self, :size, nil) } unless block_given?
     res = []
     __gather_each do |x|
       r = yield(x)
@@ -448,7 +449,7 @@ module Enumerable
     end
     res
   end
-  alias collect_concat flat_map
+  __define_twin :collect_concat, :flat_map
 
   def tally(hash = nil)
     __tally_into(hash)
@@ -701,7 +702,7 @@ module Enumerable
     __gather_each { |x| return true if __rb_equal(x, obj) }
     false
   end
-  alias member? include?
+  __define_twin :member?, :include?
 
   def first(*args)
     if args.size > 1
@@ -747,7 +748,7 @@ module Enumerable
     end
     res
   end
-  alias entries to_a
+  __define_twin :entries, :to_a
 
   def to_set(klass = nil, *args, &block)
     # Ruby 4.0 deprecates only the *set-class* form; a bare `to_set` is

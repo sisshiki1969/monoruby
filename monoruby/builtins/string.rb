@@ -23,7 +23,7 @@ class String
   def to_s
     instance_of?(String) ? self : String.new(self)
   end
-  alias to_str to_s
+  __define_twin :to_str, :to_s
 
   def insert(index, other)
     index = __num2long(index)

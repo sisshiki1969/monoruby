@@ -5,5 +5,5 @@
 
 class Time
   include Comparable
-  alias asctime ctime
+  __define_twin :asctime, :ctime
 end

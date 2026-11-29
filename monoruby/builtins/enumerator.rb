@@ -264,7 +264,7 @@ class Enumerator
   # `e.with_object(memo) { |x, memo| … }` — as `with_index`, the memo in
   # place of the index, and the memo is what it answers.
   def with_object(memo, &block)
-    return to_enum(__callee__, memo) { size } unless block_given?
+    return to_enum(__frame_this_func, memo) { size } unless block_given?
     kind = __direct_source
     if kind == 1
       __source_receiver.each { |x| yield x, memo }
@@ -278,7 +278,7 @@ class Enumerator
     memo
   end
   # One method under two names, as in CRuby (overrides Enumerable's).
-  alias each_with_object with_object
+  __define_twin :each_with_object, :with_object
 
   class Yielder
     # A C struct in CRuby, with no `_dump_data`: `Marshal.dump` refuses it.

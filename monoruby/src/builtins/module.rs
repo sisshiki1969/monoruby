@@ -62,6 +62,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(MODULE_CLASS, ">=", ge, 1);
     globals.define_builtin_func(MODULE_CLASS, "singleton_class?", singleton_class_, 0);
     globals.define_builtin_func(MODULE_CLASS, "alias_method", alias_method, 2);
+    globals.define_private_builtin_func(MODULE_CLASS, "__define_twin", define_twin, 2);
     globals.define_builtin_func_rest(MODULE_CLASS, "attr", attr);
     globals.define_builtin_func_rest(MODULE_CLASS, "attr_accessor", attr_accessor);
     globals.define_builtin_func_rest(MODULE_CLASS, "attr_reader", attr_reader);
@@ -524,6 +525,31 @@ fn singleton_class_(
 fn teq(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let class = lfp.self_val().as_class_id();
     Ok(Value::bool(lfp.arg(0).is_kind_of(&globals.store, class)))
+}
+
+///
+/// ### Module#__define_twin (internal)
+///
+/// - __define_twin(new, original) -> Symbol
+///
+/// `alias_method` for the core's own Ruby code, where CRuby defines one C
+/// function under two names with `rb_define_method` (`Array#map` and
+/// `#collect`) rather than aliasing it with `rb_define_alias`: *new* is a
+/// method of its own. Its `original_name` is *new*, and so is the name it
+/// gives the Enumerator it makes, while an `alias` of it names the
+/// original (#2035).
+#[monoruby_builtin]
+fn define_twin(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let class_id = lfp.self_val().as_class_id();
+    let new_name = lfp.arg(0).expect_symbol_or_string(&globals.store)?;
+    let old_name = lfp.arg(1).expect_symbol_or_string(&globals.store)?;
+    vm.define_alias(globals, class_id, new_name, old_name, true)?;
+    Ok(Value::symbol(new_name))
 }
 
 ///
