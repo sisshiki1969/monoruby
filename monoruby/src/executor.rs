@@ -290,14 +290,17 @@ pub struct Executor {
     rsp_save: Option<std::ptr::NonNull<u8>>,
     parent_fiber: Option<std::ptr::NonNull<Executor>>,
     stack_limit: usize,
-    /// The pc of the binary operator being computed by its generic
-    /// helper (`executor::op::cmp_eq_values`, `add_values`, …), written by
-    /// the VM and by JIT code just before they call one. A helper that
-    /// has to call a method for the operator has the invoker
-    /// ([`Self::at_site`]) put it where a send would
-    /// have put the call site's pc: in the callee's cont-frame slot
+    /// The pc of the instruction a runtime helper is computing, written
+    /// by the VM and by JIT code just before they call one: an operator's
+    /// generic helper (`executor::op::cmp_eq_values`, `add_values`,
+    /// `neg_value`, …), `[]` / `[]=` (`runtime::get_index` /
+    /// `set_index`), string and regexp interpolation, `when *list`, a
+    /// splat (`to_a`) and a multiple assignment (`expand_array`). A
+    /// helper that has to call a method for the instruction has the
+    /// invoker ([`Self::at_site`]) put it where a send would have put the
+    /// call site's pc: in the callee's cont-frame slot
     /// ([`Cfp::caller_pc_slot`]), for backtraces and `caller` to read the
-    /// operator's line from.
+    /// instruction's line from.
     ///
     /// Valid only on entry to such a helper — nothing clears it, and
     /// whatever the helper calls may run another operator. A stale value
@@ -5763,8 +5766,8 @@ impl Executor {
     /// line, where they showed the line of the `def` and `<internal>`
     /// (#1982).
     ///
-    /// For the helpers the generic binary-operator paths call. Run from a
-    /// builtin instead, the pc is a stale one, and nobody reads it: it is
+    /// For the helpers the instructions listed at the `site_pc` field
+    /// call. Run from a builtin instead, the pc is a stale one, and nobody reads it: it is
     /// looked at only under a Ruby frame whose bytecode contains it.
     ///
     #[inline]
@@ -5773,6 +5776,27 @@ impl Executor {
         let res = f(self);
         self.armed_site = false;
         res
+    }
+
+    /// [`Self::site_pc`] as a helper finds it on entry, for
+    /// [`Self::at_site_pc`].
+    #[inline]
+    pub(crate) fn site_pc(&self) -> usize {
+        self.site_pc
+    }
+
+    ///
+    /// [`Self::at_site`] with `site_pc` (what [`Self::site_pc`] read on
+    /// entry to the helper) put back first: for a helper that calls more
+    /// than one method for its instruction — each interpolated value's
+    /// `to_s`, each element's `===` of a `when *list`, `coerce` and then
+    /// the operator — since a method it called may have run an operator
+    /// of its own, which left its own pc there.
+    ///
+    #[inline]
+    pub(crate) fn at_site_pc<T>(&mut self, site_pc: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.site_pc = site_pc;
+        self.at_site(f)
     }
 
     /// [`Self::invoke_method_op`] under [`Self::at_site`].

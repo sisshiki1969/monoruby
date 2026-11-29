@@ -1472,6 +1472,7 @@ impl AsmIr {
             src,
             using_fpr,
             bop,
+            pc: state.pc(),
         });
     }
 
@@ -1481,6 +1482,7 @@ impl AsmIr {
             arg,
             len,
             using_fpr,
+            pc: state.pc(),
         });
     }
 
@@ -1490,6 +1492,7 @@ impl AsmIr {
             arg,
             len,
             using_fpr,
+            pc: state.pc(),
         });
     }
 
@@ -1510,6 +1513,7 @@ impl AsmIr {
             rest_pos,
             using_fpr,
             bop,
+            pc: state.pc(),
         });
     }
 
@@ -1535,6 +1539,7 @@ impl AsmIr {
             lhs,
             rhs,
             using_fpr,
+            pc: state.pc(),
         });
     }
 
@@ -3523,6 +3528,9 @@ pub(super) enum AsmInst {
         lhs: SlotId,
         rhs: SlotId,
         using_fpr: UsingFpr,
+        /// The instruction's pc, left in `Executor::site_pc` for the
+        /// helper (see [`AsmInst::GenericBinOp`]).
+        pc: BytecodePtr,
     },
 
     ///
@@ -3723,6 +3731,8 @@ pub(super) enum AsmInst {
         src: SlotId,
         using_fpr: UsingFpr,
         bop: (SlotId, AsmDeopt),
+        /// As in [`AsmInst::ArrayTEq`]; stored on the call path only.
+        pc: BytecodePtr,
     },
     /// rax <- `runtime::jit_block_code(vm, globals, [src], set, pc)`.
     ///
@@ -3744,11 +3754,15 @@ pub(super) enum AsmInst {
         arg: SlotId,
         len: u16,
         using_fpr: UsingFpr,
+        /// As in [`AsmInst::ArrayTEq`].
+        pc: BytecodePtr,
     },
     ConcatRegexp {
         arg: SlotId,
         len: u16,
         using_fpr: UsingFpr,
+        /// As in [`AsmInst::ArrayTEq`].
+        pc: BytecodePtr,
     },
 
     /// `&block` forwarding: the `&block` parameter's slot value if it has
@@ -4172,6 +4186,8 @@ pub(super) enum AsmInst {
         rest_pos: Option<usize>,
         using_fpr: UsingFpr,
         bop: AsmDeopt,
+        /// As in [`AsmInst::ArrayTEq`]; stored on the call path only.
+        pc: BytecodePtr,
     },
     CreateArray {
         src: SlotId,

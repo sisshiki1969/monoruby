@@ -286,9 +286,16 @@ macro_rules! cmp_values {
                         // the pair `rhs.coerce(lhs)` answers; a `rhs`
                         // that does not coerce, or a nil answer, is the
                         // comparison failure for the original operands.
-                        match crate::value::coerce::do_coerce(vm, globals, lhs, rhs, true) {
+                        // Both calls are made at the operator, as in
+                        // `binary_ops::try_coerce_and_apply`.
+                        let site_pc = vm.site_pc();
+                        match vm.at_site_pc(site_pc, |vm| {
+                            crate::value::coerce::do_coerce(vm, globals, lhs, rhs, true)
+                        }) {
                             Ok(Some((x, y))) => {
-                                let res = vm.invoke_method_simple(globals, $op_str, x, &[y])?;
+                                let res = vm.at_site_pc(site_pc, |vm| {
+                                    vm.invoke_method_simple(globals, $op_str, x, &[y])
+                                })?;
                                 if !res.is_nil() {
                                     return Some(res);
                                 }
@@ -320,9 +327,16 @@ macro_rules! cmp_values {
                         // the pair `rhs.coerce(lhs)` answers; a `rhs`
                         // that does not coerce, or a nil answer, is the
                         // comparison failure for the original operands.
-                        match crate::value::coerce::do_coerce(vm, globals, lhs, rhs, true) {
+                        // Both calls are made at the operator, as in
+                        // `binary_ops::try_coerce_and_apply`.
+                        let site_pc = vm.site_pc();
+                        match vm.at_site_pc(site_pc, |vm| {
+                            crate::value::coerce::do_coerce(vm, globals, lhs, rhs, true)
+                        }) {
                             Ok(Some((x, y))) => {
-                                let res = vm.invoke_method_simple(globals, $op_str, x, &[y])?;
+                                let res = vm.at_site_pc(site_pc, |vm| {
+                                    vm.invoke_method_simple(globals, $op_str, x, &[y])
+                                })?;
                                 if !res.is_nil() {
                                     return Some(res);
                                 }
@@ -1231,7 +1245,8 @@ fn cmp_teq_values_impl(
     private_ok: bool,
 ) -> Option<Value> {
     if vm.dispatch_redefined_op(globals, lhs.class(), IdentId::_TEQ) {
-        return vm.invoke_method_site(globals, IdentId::_TEQ, private_ok, lhs, &[rhs]);
+        return vm
+            .at_site(|vm| vm.invoke_method_site(globals, IdentId::_TEQ, private_ok, lhs, &[rhs]));
     }
     // See `cmp_values`: Integers that fit an `i128` compare there.
     if let (Some(l), Some(r)) = (lhs.as_i128(), rhs.as_i128()) {
@@ -1274,7 +1289,9 @@ fn cmp_teq_values_impl(
             return teq_reverse(vm, globals, lhs, rhs);
         }
         _ => {
-            return vm.invoke_method_site(globals, IdentId::_TEQ, private_ok, lhs, &[rhs]);
+            return vm.at_site(|vm| {
+                vm.invoke_method_site(globals, IdentId::_TEQ, private_ok, lhs, &[rhs])
+            });
         }
     };
     Some(Value::bool(b))
@@ -1283,7 +1300,7 @@ fn cmp_teq_values_impl(
 /// `Integer#===` / `Float#===` are their `==`: for an argument that is
 /// no number, `rhs == lhs` as `num_equal` asks it, as a boolean.
 fn teq_reverse(vm: &mut Executor, globals: &mut Globals, lhs: Value, rhs: Value) -> Option<Value> {
-    match vm.eq_reverse(globals, lhs, rhs, Some(IdentId::_TEQ)) {
+    match vm.at_site(|vm| vm.eq_reverse(globals, lhs, rhs, Some(IdentId::_TEQ))) {
         Ok(v) => Some(v),
         Err(err) => {
             vm.set_error(err);
@@ -1757,7 +1774,7 @@ pub(crate) extern "C" fn neg_value(
     is_func_call: bool,
 ) -> Option<Value> {
     if vm.dispatch_redefined_op(globals, lhs.class(), IdentId::_UMINUS) {
-        return vm.invoke_method_op(globals, IdentId::_UMINUS, is_func_call, lhs, &[]);
+        return vm.invoke_method_at_site(globals, IdentId::_UMINUS, is_func_call, lhs, &[]);
     }
     neg_value_raw(vm, globals, lhs, is_func_call)
 }
@@ -1794,11 +1811,11 @@ pub(crate) extern "C" fn neg_value_raw(
             } else {
                 // Custom Numeric components: dispatch `-@` to each part via
                 // `Complex#-@` (`neg_op`, not `neg_value`), so no recursion.
-                return vm.invoke_method_op(globals, IdentId::_UMINUS, is_func_call, lhs, &[]);
+                return vm.invoke_method_at_site(globals, IdentId::_UMINUS, is_func_call, lhs, &[]);
             }
         }
         _ => {
-            return vm.invoke_method_op(globals, IdentId::_UMINUS, is_func_call, lhs, &[]);
+            return vm.invoke_method_at_site(globals, IdentId::_UMINUS, is_func_call, lhs, &[]);
         }
     };
     Some(v)
@@ -1813,7 +1830,7 @@ pub(crate) extern "C" fn pos_value(
     is_func_call: bool,
 ) -> Option<Value> {
     if vm.dispatch_redefined_op(globals, lhs.class(), IdentId::_UPLUS) {
-        return vm.invoke_method_op(globals, IdentId::_UPLUS, is_func_call, lhs, &[]);
+        return vm.invoke_method_at_site(globals, IdentId::_UPLUS, is_func_call, lhs, &[]);
     }
     pos_value_raw(vm, globals, lhs, is_func_call)
 }
@@ -1830,7 +1847,7 @@ pub(crate) extern "C" fn pos_value_raw(
         RV::BigInt(lhs) => Value::bigint(lhs.clone()),
         RV::Float(lhs) => Value::float(lhs),
         _ => {
-            return vm.invoke_method_op(globals, IdentId::_UPLUS, is_func_call, lhs, &[]);
+            return vm.invoke_method_at_site(globals, IdentId::_UPLUS, is_func_call, lhs, &[]);
         }
     };
     Some(v)
@@ -1845,7 +1862,7 @@ pub(crate) extern "C" fn not_value(
     is_func_call: bool,
 ) -> Option<Value> {
     if vm.dispatch_redefined_op(globals, lhs.class(), IdentId::_NOT) {
-        return vm.invoke_method_op(globals, IdentId::_NOT, is_func_call, lhs, &[]);
+        return vm.invoke_method_at_site(globals, IdentId::_NOT, is_func_call, lhs, &[]);
     }
     not_value_raw(vm, globals, lhs, is_func_call)
 }
@@ -1867,7 +1884,7 @@ pub(crate) extern "C" fn not_value_raw(
         | RV::Bool(true) => Value::bool(false),
         RV::Bool(false) | RV::Nil => Value::bool(true),
         _ => {
-            return vm.invoke_method_op(globals, IdentId::_NOT, is_func_call, lhs, &[]);
+            return vm.invoke_method_at_site(globals, IdentId::_NOT, is_func_call, lhs, &[]);
         }
     };
     Some(v)
@@ -1882,7 +1899,7 @@ pub(crate) extern "C" fn bitnot_value(
     is_func_call: bool,
 ) -> Option<Value> {
     if vm.dispatch_redefined_op(globals, lhs.class(), IdentId::_BNOT) {
-        return vm.invoke_method_op(globals, IdentId::_BNOT, is_func_call, lhs, &[]);
+        return vm.invoke_method_at_site(globals, IdentId::_BNOT, is_func_call, lhs, &[]);
     }
     bitnot_value_raw(vm, globals, lhs, is_func_call)
 }
@@ -1899,7 +1916,7 @@ pub(crate) extern "C" fn bitnot_value_raw(
         _ if let Some(l) = lhs.as_i128() => Value::from_i128(!l),
         RV::BigInt(lhs) => Value::bigint(!lhs),
         _ => {
-            return vm.invoke_method_op(globals, IdentId::_BNOT, is_func_call, lhs, &[]);
+            return vm.invoke_method_at_site(globals, IdentId::_BNOT, is_func_call, lhs, &[]);
         }
     };
     Some(v)
