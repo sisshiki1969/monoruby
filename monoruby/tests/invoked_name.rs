@@ -93,3 +93,75 @@ fn callee_under_indirect_dispatch() {
         res
     "#);
 }
+
+/// A user's `alias` of a core method shares the core method's definition,
+/// so the Enumerator it makes records the *original* name, as CRuby's
+/// `rb_frame_this_func()` answers `def->original_id` (#2035). A core
+/// method CRuby defines under two names (`Array#map` / `#collect`, both
+/// `rb_define_method`) is two methods there, and here too: each records
+/// its own name, and an alias of `collect` records `collect`.
+#[test]
+fn an_enumerator_made_through_a_user_alias_records_the_original_name() {
+    run_test(
+        r#"
+        class Array; alias my_map map; alias my_each each; alias my_collect collect; end
+        class Enumerator; alias wi with_index; alias wo with_object; end
+        module Enumerable; alias my_emap map; end
+        class Hash; alias my_each_pair each_pair; alias my_hmap map; end
+        class Enumerator::Lazy; alias lmap map; alias lwo with_object; end
+        class Range; alias my_rmap map; end
+        S2035 = Struct.new(:a) unless defined?(S2035)
+        class S2035; alias my_filter filter; end
+        res = []
+        res << [1].my_map << [1].my_each << [1].my_collect << [1].collect << [1].map
+        res << [1].each.wi << [1].each.wo(:m)
+        res << {a: 1}.my_each_pair << {a: 1}.each_pair << {a: 1}.each << {a: 1}.my_hmap
+        res << (1..2).each_entry.my_emap << (1..2).each_entry.collect
+        res << (1..2).lazy.lmap { _1 } << (1..2).lazy.collect { _1 }
+        res << (1..2).lazy.lwo(1) << (1..2).lazy.with_object(1) << (1..2).lazy.each_with_object(1)
+        res << (1..2).my_rmap << (1..2).collect
+        res << S2035.new(1).filter << S2035.new(1).my_filter << S2035.new(1).select
+        res << [1].send(:my_map) << [1].method(:my_map).call << {a: 1}.send(:my_each_pair)
+        res.map(&:inspect)
+    "#,
+    );
+}
+
+/// `original_name` of a core method CRuby defines under each of two names
+/// is its own, and an alias of it names it (#2035).
+#[test]
+fn a_core_twin_is_its_own_original_name() {
+    run_test_once(
+        r#"
+        class Array; alias my_collect collect; end
+        [
+          [].method(:collect).original_name, [].method(:my_collect).original_name,
+          [].method(:collect) == [].method(:map), [].method(:filter).original_name,
+          [].method(:collect_concat).original_name, {}.method(:each_pair).original_name,
+          {}.method(:store).original_name, (1..2).method(:collect).original_name,
+          (1..2).method(:member?).original_name, 1.method(:to_int).original_name,
+          1.0.method(:modulo).original_name, "".method(:to_str).original_name,
+          Kernel.method(:fail).original_name, method(:format).original_name,
+          File.method(:empty?).original_name, FileTest.method(:zero?).original_name,
+          File.method(:empty?) == File.method(:zero?),
+          Thread.method(:fork).original_name, Time.now.method(:asctime).original_name,
+          [1].each_entry.method(:each_with_object).original_name,
+          Enumerable.instance_method(:reduce).original_name,
+          Enumerable.instance_method(:select).original_name,
+          nil.method(:^).original_name, false.method(:|).original_name,
+        ]
+    "#,
+    );
+}
+
+/// `__callee__` still answers the alias a user method was called by.
+#[test]
+fn callee_still_reports_the_alias() {
+    run_test(
+        r#"
+        class C2035; def m = __callee__; alias m2 m; end
+        class Array; def m2035 = __callee__; alias m2035b m2035; end
+        [C2035.new.m2, C2035.new.m, [].m2035b, [].send(:m2035b)]
+    "#,
+    );
+}

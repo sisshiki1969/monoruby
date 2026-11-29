@@ -37,8 +37,8 @@ class Struct
   def to_a
     Array.new(size) { |i| __slot_get(i) }
   end
-  alias values to_a
-  alias deconstruct to_a
+  __define_twin :values, :to_a
+  __define_twin :deconstruct, :to_a
 
   # Hash of {member => value}. Block form mirrors Hash#to_h.
   def to_h
@@ -198,10 +198,10 @@ class Struct
   # Filter / select: Enumerable's version returns Array; Struct's spec
   # also expects an Array (not a Struct).
   def select(&block)
-    return to_enum(:select) { size } unless block
+    return to_enum(__frame_this_func) { size } unless block
     to_a.select(&block)
   end
-  alias filter select
+  __define_twin :filter, :select
 end
 
 # True alias required by ruby/spec's strict
@@ -210,5 +210,5 @@ end
 # aliased original must already be defined (natively or above) by now.
 
 class Struct
-  alias inspect to_s
+  __define_twin :inspect, :to_s
 end

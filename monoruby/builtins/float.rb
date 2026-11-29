@@ -50,6 +50,6 @@ end
 # aliased original must already be defined (natively or above) by now.
 
 class Float
-  alias modulo %
-  alias quo fdiv
+  __define_twin :modulo, :%
+  __define_twin :quo, :fdiv
 end

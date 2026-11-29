@@ -1148,11 +1148,19 @@ impl Globals {
     ///
     /// Give alias *new_name* to the instance method *old_name* of class *class_id*.
     ///
+    /// *twin*: the core's stand-in for a method CRuby defines in C with
+    /// `rb_define_method` under each of two names, rather than with
+    /// `rb_define_alias`. That is a method of its own, whose original name
+    /// is its own (`[].method(:collect).original_name` is `:collect`, and
+    /// the Enumerator `[].collect` makes records `collect`), where an
+    /// alias shares the original's definition and its name (#2035).
+    ///
     pub(crate) fn alias_method_for_class(
         &mut self,
         class_id: ClassId,
         new_name: IdentId,
         old_name: IdentId,
+        twin: bool,
     ) -> Result<()> {
         // Inside a refinement, `alias new old` names the *refined
         // class's* method: the refinement module itself only holds what
@@ -1167,11 +1175,14 @@ impl Globals {
         // The alias inherits the *source* method's original definition
         // name, so chained aliases all report the root: `Method#name`
         // is the alias, `#original_name` the original.
-        let original_name = self
-            .store
-            .search_method_by_class_id(source_class, old_name)
-            .map(|e| e.original_name())
-            .unwrap_or(old_name);
+        let original_name = if twin {
+            new_name
+        } else {
+            self.store
+                .search_method_by_class_id(source_class, old_name)
+                .map(|e| e.original_name())
+                .unwrap_or(old_name)
+        };
         // Special "always-private" method names: aliasing TO one of these
         // forces the alias to be private regardless of the source method's
         // visibility, matching CRuby's `rb_method_entry_make`/`rb_alias`.

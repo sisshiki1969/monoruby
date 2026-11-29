@@ -521,10 +521,10 @@ end
 module Kernel
   # `fail` is a true alias of `raise`: ruby/spec compares the
   # UnboundMethod/Method objects for equality.
-  alias fail raise
+  __define_twin :fail, :raise
   private :fail
   class << self
-    alias fail raise
+    __define_twin :fail, :raise
   end
 end
 
@@ -534,9 +534,9 @@ module Kernel
   # monoruby registered them as separate builtins sharing one Rust fn (distinct
   # FuncId), so re-point them as real aliases.
   class << self
-    alias format sprintf
+    __define_twin :format, :sprintf
   end
-  alias format sprintf
+  __define_twin :format, :sprintf
 
   # core/kernel/respond_to_missing_spec.rb: the default
   # `Kernel#respond_to_missing?` is a *private* instance method that returns

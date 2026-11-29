@@ -83,7 +83,7 @@ class NilClass
     !!other
   end
   # ruby/spec core/nil/xor_spec.rb: ^ is an alias of |.
-  alias ^ |
+  __define_twin :^, :|
 
   def &(other)
     false
@@ -119,5 +119,5 @@ class FalseClass
   # unified, and only `|` diverges (true keeps its own genuinely different
   # `|`; a divergent bool operator now falls back to the generic dispatch
   # in the JIT rather than deopting).
-  alias | ^
+  __define_twin :|, :^
 end

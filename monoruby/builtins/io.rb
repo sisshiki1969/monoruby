@@ -146,7 +146,7 @@ class IO
     end
     __each_line(args, chomp) { |line| yield line }
   end
-  alias each each_line
+  __define_twin :each, :each_line
 
   def self.for_fd(fd, mode = nil, **opts)
     new(fd, mode, **opts)

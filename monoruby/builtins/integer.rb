@@ -5,7 +5,7 @@ class Integer
   def to_i
     self
   end
-  alias to_int to_i
+  __define_twin :to_int, :to_i
 
   def dup
     self

@@ -4044,8 +4044,21 @@ impl Executor {
         new_name: IdentId,
         old_name: IdentId,
     ) -> Result<()> {
+        self.define_alias(globals, class_id, new_name, old_name, false)
+    }
+
+    /// Create an alias (*twin*: one that names itself, see
+    /// `Globals::alias_method_for_class`) and invoke the method_added hook.
+    pub(crate) fn define_alias(
+        &mut self,
+        globals: &mut Globals,
+        class_id: ClassId,
+        new_name: IdentId,
+        old_name: IdentId,
+        twin: bool,
+    ) -> Result<()> {
         globals.store.class_modify_check(class_id)?;
-        globals.alias_method_for_class(class_id, new_name, old_name)?;
+        globals.alias_method_for_class(class_id, new_name, old_name, twin)?;
         // BOP-redefinition eviction (`alias_method :+, :other`) — see `add_method`.
         Codegen::check_bop_redefine(self.cfp());
         self.invoke_method_added(globals, class_id, new_name, None)

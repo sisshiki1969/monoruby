@@ -157,10 +157,11 @@ class File
     s == 0
   end
 
-  # A true alias (same method entry), so `File.method(:empty?) ==
-  # File.method(:zero?)` holds like in CRuby.
+  # One method under two names, so `File.method(:empty?) ==
+  # File.method(:zero?)` holds like in CRuby; a twin, since CRuby defines
+  # each name with `rb_define_singleton_method` (its own `original_name`).
   class << self
-    alias_method :empty?, :zero?
+    __define_twin :empty?, :zero?
   end
 
   def self.readable_real?(path)

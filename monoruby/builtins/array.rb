@@ -154,7 +154,7 @@ class Array
   end
 
   def map!
-    return self.to_enum(__callee__) { __size } unless block_given?
+    return self.to_enum(__frame_this_func) { __size } unless block_given?
     raise FrozenError, "can't modify frozen #{self.class}: #{self.inspect}" if frozen?
     i = 0
     while i < __size
@@ -163,13 +163,14 @@ class Array
     end
     self
   end
-  alias collect! map!
+  __define_twin :collect!, :map!
 
   def map
-    # `__callee__`, not `:map`: the Enumerator records the name the
-    # call site used, so `[1, 2].collect` reads `…:collect` (CRuby
-    # names it with `rb_frame_this_func()`).
-    return self.to_enum(__callee__) { __size } unless block_given?
+    # `__frame_this_func`, not `:map`: the Enumerator records the method
+    # entry the call reached, so `[1, 2].collect` reads `…:collect` while a
+    # user's `alias my_map map` reads `…:map` (CRuby names it with
+    # `rb_frame_this_func()`).
+    return self.to_enum(__frame_this_func) { __size } unless block_given?
     n = __size
     res = Array.new(n)
     i = 0
@@ -183,7 +184,7 @@ class Array
     res = res[0, i] if i < n
     res
   end
-  alias collect map
+  __define_twin :collect, :map
 
   #def product(*lists)
   #  if lists.empty?
@@ -270,7 +271,7 @@ class Array
   # costs a call out to the block and back, and the collected values
   # have to be rooted by hand across it. Here they sit in the frame.
   def select
-    return self.to_enum(__callee__) { __size } unless block_given?
+    return self.to_enum(__frame_this_func) { __size } unless block_given?
     res = []
     i = 0
     while i < __size
@@ -282,7 +283,7 @@ class Array
     end
     res
   end
-  alias filter select
+  __define_twin :filter, :select
 
   # Enumerable's in CRuby, unlike `select`: it collects each element as
   # `each` yielded it.
@@ -412,7 +413,7 @@ class Array
 
   def flat_map
     return super unless __each_basic?
-    return self.to_enum(__callee__) { self.size } unless block_given?
+    return self.to_enum(__frame_this_func) { self.size } unless block_given?
     res = []
     i = 0
     while i < __size
@@ -444,7 +445,7 @@ class Array
     end
     res
   end
-  alias collect_concat flat_map
+  __define_twin :collect_concat, :flat_map
 
   def filter_map
     return super unless __each_basic?

@@ -150,18 +150,18 @@ class Range
   # type that only has `succ` — which then walks `Range#each` by way of
   # `Enumerable`. `map` always builds an Array, so `nil` is unambiguous.
   def map(&block)
-    return to_enum(__callee__) { size rescue nil } unless block
+    return to_enum(__frame_this_func) { size rescue nil } unless block
     res = __builtin_map(&block)
     res.nil? ? super : res
   end
-  alias collect map
+  __define_twin :collect, :map
 
   def flat_map(&block)
-    return to_enum(__callee__) { size rescue nil } unless block
+    return to_enum(__frame_this_func) { size rescue nil } unless block
     res = __builtin_flat_map(&block)
     res.nil? ? super : res
   end
-  alias collect_concat flat_map
+  __define_twin :collect_concat, :flat_map
 
   def reject
     return self.to_enum(:reject) unless block_given?
@@ -276,7 +276,7 @@ class Range
     end
     false
   end
-  alias member? include?
+  __define_twin :member?, :include?
 
   # An Integer range without a block is an arithmetic series, which
   # `__builtin_sum` answers in closed form instead of adding up every term
@@ -1011,7 +1011,7 @@ class Range
     each { |x| res << x }
     res
   end
-  alias entries to_a
+  __define_twin :entries, :to_a
 
   def ==(other)
     return false unless other.is_a?(Range)

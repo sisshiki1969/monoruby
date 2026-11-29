@@ -136,5 +136,5 @@ end
 # aliased original must already be defined (natively or above) by now.
 
 class Rational
-  alias magnitude abs
+  __define_twin :magnitude, :abs
 end

@@ -17,7 +17,7 @@ class Numeric
   def abs
     self < 0 ? -self : self
   end
-  alias magnitude abs
+  __define_twin :magnitude, :abs
 
   def abs2
     self * self
@@ -54,17 +54,17 @@ class Numeric
   def imag
     0
   end
-  alias imaginary imag
+  __define_twin :imaginary, :imag
 
   def conj
     self
   end
-  alias conjugate conj
+  __define_twin :conjugate, :conj
 
   def rect
     [self, 0]
   end
-  alias rectangular rect
+  __define_twin :rectangular, :rect
 
   def polar
     [abs, arg]
@@ -100,7 +100,7 @@ class Numeric
   def modulo(other)
     self - other * div(other)
   end
-  alias % modulo
+  __define_twin :%, :modulo
 
   def remainder(other)
     __num_remainder(other)

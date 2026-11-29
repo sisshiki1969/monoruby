@@ -372,10 +372,10 @@ class Thread
 
   # True aliases (ruby/spec checks `instance_method(:terminate) ==
   # instance_method(:kill)` and `method(:fork) == method(:start)`).
-  alias terminate kill
-  alias exit kill
+  __define_twin :terminate, :kill
+  __define_twin :exit, :kill
   class << self
-    alias fork start
+    __define_twin :fork, :start
 
     # Thread has no allocator: instances are only created through
     # Thread.new/start/fork (CRuby raises the same TypeError).
@@ -798,7 +798,7 @@ class Thread
     def size
       @__items.size
     end
-    alias length size
+    __define_twin :length, :size
 
     def clear
       @__mutex.synchronize { @__items.clear }

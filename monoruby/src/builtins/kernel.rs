@@ -280,6 +280,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // `__callee__` differs from `__method__` only for aliased methods:
     // it reports the alias actually dispatched at the call site.
     globals.define_builtin_module_func(kernel_class, "__callee__", callee_, 0);
+    globals.define_private_builtin_func(kernel_class, "__frame_this_func", frame_this_func, 0);
     globals.define_builtin_module_func_with(kernel_class, "catch", catch_, 0, 1, false);
     globals.define_builtin_module_func_with(kernel_class, "throw", throw_, 1, 2, false);
     globals.define_builtin_func(kernel_class, "__assert", assert, 2);
@@ -4780,28 +4781,30 @@ fn method_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) 
 }
 
 ///
-/// The name the frame owning `method_cfp` was *called* by. Differs from
-/// the definition name only for an aliased method, which is exactly what
-/// `__callee__` must report.
+/// The dispatch that entered the frame owning `method_cfp`, and the
+/// method entry it went through. The dispatched name differs from the
+/// definition name only for an aliased method, which is exactly what
+/// `__callee__` must report; the entry's original name is what
+/// `rb_frame_this_func()` reports.
 ///
-/// CRuby keeps that name on the frame (`rb_frame_this_func()`); monoruby
-/// recovers it from whatever dispatched the frame — see
-/// [`dispatched_name`] — and trusts it only when it really resolves to
-/// an alias of this frame's method, `original_name` being the
-/// definition name every alias of it shares.
+/// CRuby keeps both on the frame; monoruby recovers them from whatever
+/// dispatched the frame — see [`dispatched_name`] — and trusts them only
+/// when the name really resolves to an alias of this frame's method,
+/// `original_name` being the definition name every alias of it shares.
 ///
-fn called_name(
+fn called_entry(
     store: &Store,
     method_cfp: Cfp,
     self_val: Value,
     def_name: IdentId,
-) -> Option<IdentId> {
+) -> Option<(Dispatched, MethodTableEntry)> {
     let dispatched = dispatched_name(store, method_cfp)?;
     let running = method_cfp.lfp().func_id();
     let reaches = |entry: &MethodTableEntry| {
         entry.original_name() == def_name || entry.func_id() == Some(running)
     };
-    resolves_to_frame(store, dispatched, self_val, running, reaches)
+    let entry = resolves_to_frame(store, dispatched, self_val, running, reaches)?;
+    Some((dispatched, entry))
 }
 
 /// How a frame was dispatched: the name, and whether that name came from
@@ -4925,38 +4928,42 @@ fn name_of(v: Value) -> Option<IdentId> {
     v.try_symbol().or_else(|| v.is_str().map(IdentId::get_id))
 }
 
-/// Whether `dispatched` really reached the frame running `running`: its
-/// name, looked up where the dispatch looked it up, finds an entry that
-/// `reaches` accepts.
+/// The entry `dispatched` reached the frame running `running` through:
+/// its name, looked up where the dispatch looked it up, finds an entry
+/// that `reaches` accepts. `None` when it does not reach the frame.
 fn resolves_to_frame(
     store: &Store,
     dispatched: Dispatched,
     self_val: Value,
     running: FuncId,
     reaches: impl Fn(&MethodTableEntry) -> bool,
-) -> Option<IdentId> {
+) -> Option<MethodTableEntry> {
     let Dispatched { name, via_super } = dispatched;
-    let found = if via_super {
+    if via_super {
         // Looked up from above the caller, so resolve it where the
         // running method lives.
         store[running]
             .owner_class()
             .iter()
             .filter_map(|owner| store.check_method_for_class(*owner, name))
-            .any(|entry| reaches(&entry))
+            .find(|entry| reaches(entry))
     } else {
         store
             .check_method_for_class(self_val.class(), name)
-            .is_some_and(|entry| reaches(&entry))
-    };
-    found.then_some(name)
+            .filter(|entry| reaches(entry))
+    }
 }
 
-/// The name the call site used to reach the builtin that is running —
-/// CRuby's `rb_frame_this_func()`, which is what an Enumerator records,
-/// so `[1, 2].collect` reads `…:collect` rather than `…:map`, through
-/// `send` / `Method#call` as well (#1505). Falls back to `def_name`
-/// wherever the dispatch cannot be traced to this frame.
+/// The name of the method entry the call site reached the running
+/// builtin through — CRuby's `rb_frame_this_func()`, which is what an
+/// Enumerator records, so `[1, 2].collect` reads `…:collect` rather than
+/// `…:map`, through `send` / `Method#call` as well (#1505). That is the
+/// entry's *original* name: a builtin defined under a second name (CRuby's
+/// second `rb_define_method`) is a method of its own and names itself,
+/// while a user's `alias` of it shares its definition and reads as the
+/// original (`alias my_each_pair each_pair` records `each_pair`, #2035).
+/// Falls back to `def_name` wherever the dispatch cannot be traced to
+/// this frame.
 ///
 /// A `#[monoruby_builtin]` runs in its own native frame, so `vm.cfp()`
 /// is the frame [`dispatched_name`] wants.
@@ -4978,7 +4985,7 @@ pub(super) fn invoked_name(
     resolves_to_frame(store, dispatched, self_val, running, |entry| {
         entry.func_id() == Some(running)
     })
-    .unwrap_or(def_name)
+    .map_or(def_name, |entry| entry.original_name())
 }
 
 ///
@@ -5022,25 +5029,64 @@ fn call_site_at(store: &Store, iseq_id: ISeqId, method_cfp: Cfp) -> Option<(Call
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/__callee__.html]
 #[monoruby_builtin]
 fn callee_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(calling_method_name(vm, globals, |(dispatched, _)| {
+        dispatched.name
+    }))
+}
+
+///
+/// Kernel.#__frame_this_func (internal)
+///
+/// - __frame_this_func -> Symbol | nil
+///
+/// CRuby's `rb_frame_this_func()` for the core's own Ruby code: the
+/// *original* name of the method entry the running method was called
+/// through, which is the name a C method gives the Enumerator it makes
+/// (`to_enum(__frame_this_func)`). A core alias is a method of its own
+/// there (`rb_define_method(rb_cArray, "collect", …)`) and so is here
+/// (`Module#__define_twin`): `[1].collect` records
+/// `collect`. A user's `alias my_map map` shares `map`'s definition and
+/// records `map`, where `__callee__` would answer `my_map` (#2035).
+#[monoruby_builtin]
+fn frame_this_func(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(calling_method_name(vm, globals, |(_, entry)| {
+        entry.original_name()
+    }))
+}
+
+/// The name of the method the calling Ruby frame is in, as `pick` reads
+/// it off the dispatch that entered it and the entry that dispatch went
+/// through; the definition name when the dispatch cannot be traced to the
+/// frame, and nil outside a method.
+fn calling_method_name(
+    vm: &Executor,
+    globals: &Globals,
+    pick: impl Fn((Dispatched, MethodTableEntry)) -> IdentId,
+) -> Value {
     let Some(caller) = calling_ruby_frame(vm) else {
-        return Ok(Value::nil());
+        return Value::nil();
     };
     let Some((outer, name)) = enclosing_method(&globals.store, caller) else {
-        return Ok(Value::nil());
+        return Value::nil();
     };
     // Walk out to the control frame that owns the method body — for a
     // block, `caller` is the block's frame, several frames below.
     let mut cfp = Some(caller);
     while let Some(f) = cfp {
         if f.lfp() == outer {
-            if let Some(called) = called_name(&globals.store, f, outer.self_val(), name) {
-                return Ok(Value::symbol(called));
+            if let Some(called) = called_entry(&globals.store, f, outer.self_val(), name) {
+                return Value::symbol(pick(called));
             }
             break;
         }
         cfp = f.prev();
     }
-    Ok(Value::symbol(name))
+    Value::symbol(name)
 }
 
 ///
