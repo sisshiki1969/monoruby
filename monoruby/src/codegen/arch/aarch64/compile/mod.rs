@@ -450,6 +450,10 @@ impl Codegen {
             && let Some((pc, wb, chain)) = ir.pure_deopt_target(deopt)
         {
             let wb = wb.clone();
+            #[cfg(feature = "emit-asm")]
+            for inst in &ir.inst {
+                self.record_asmir(store, frame.iseq_id, inst);
+            }
             let bb_label = frame.resolve_label(&mut self.jit, bb);
             #[cfg(feature = "deopt")]
             let exit_id = crate::codegen::jitgen::deopt_log::register_exit(
@@ -718,6 +722,8 @@ impl Codegen {
             self.jit.bind_label(entry.clone());
         }
         for inst in ir.inst {
+            #[cfg(feature = "emit-asm")]
+            self.record_asmir(store, frame.iseq_id, &inst);
             self.compile_asmir(store, frame, &labels, inst, class_version.clone());
             // Range-extension check, per instruction: a single block can be
             // arbitrarily large (optcarrot `--opt` generates multi-thousand-
