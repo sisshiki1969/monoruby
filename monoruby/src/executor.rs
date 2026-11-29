@@ -1948,15 +1948,24 @@ impl Executor {
     /// gem version into monoruby's gem home and puts that directory on
     /// `$LOAD_PATH`). None when `path` belongs to no installed gem with
     /// an `extconf.rb`, when the build failed (the hook warns), under
-    /// `--disable-gems`, or while startup.rb runs. Any error the hook
-    /// raises is swallowed: the caller reports the original `LoadError`.
+    /// `--disable-gems` until the program requires rubygems itself, or
+    /// while startup.rb runs. Any error the hook raises is swallowed: the
+    /// caller reports the original `LoadError`.
     fn build_host_extension(
         &mut self,
         globals: &mut Globals,
         path: &std::path::Path,
     ) -> Option<std::path::PathBuf> {
         let hook = stub_dir().join("monoruby_hooks/host_extension.rb");
-        if globals.no_gems
+        // Under `--disable-gems` there is no `Gem` autoload, so `Gem` is
+        // defined only once the program has done `require "rubygems"`
+        // (as a script that uses host gems that way must): from then on
+        // its gems' extensions are as reachable as without the flag.
+        if (globals.no_gems
+            && !globals
+                .store
+                .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Gem"))
+                .is_some())
             || !CODEGEN.with(|codegen| codegen.borrow().startup_flag)
             || !hook.exists()
         {

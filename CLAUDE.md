@@ -677,20 +677,20 @@ reproducible build. It performs two jobs:
      sampling), since `gem "stackprof", platforms: :mri` is required at boot
      by Bundler on monoruby too.
 
-     The `.so` stand-ins fluentd boots on take the same shape (the gem's own
-     Ruby half comes from the installed gem, only the extension is replaced;
-     the `stub/` copy wins over the gem's `.so` because a `.rb` candidate is
-     searched first): `gem/msgpack/msgpack.rb` (`Buffer` / `Packer` /
-     `Unpacker` / `Factory` in Ruby, the extension's wire format, type
-     dispatch and resumable unpacking), `gem/yajl/yajl.rb` (yajl's lexer,
-     parser and generator ported, error rendering included),
-     `gem/strptime/strptime.rb` (`Strptime` / `Strftime` with exactly the
-     extension's directives and defaults), `gem/cool.io_ext.rb` (an
-     `IO.select` loop with libev's watcher bookkeeping) and
-     `gem/zstd-ruby/zstdruby.rb` over `src/builtins/zstd.rs`. Each is
-     pinned to the real gem by `tests/{msgpack,yajl,strptime,coolio,zstd}.rs`,
-     which run the same code on the host CRuby with the gem's C extension
-     (CI installs the five gems).
+     Two of the `.so` stand-ins fluentd boots on take the same shape (the
+     gem's own Ruby half comes from the installed gem, only the extension
+     is replaced; the `stub/` copy wins over the gem's `.so` because a `.rb`
+     candidate is searched first): `gem/cool.io_ext.rb` (an `IO.select`
+     loop with libev's watcher bookkeeping) and `gem/zstd-ruby/zstdruby.rb`
+     over the `ext/zstd` extension. The other three — msgpack, yajl-ruby
+     and strptime — have no stand-in any more: their real C extensions are
+     rebuilt from the host gem's sources against the C API layer on first
+     `require` (`stdlib/monoruby_hooks/host_extension.rb`) and were faster
+     than the Ruby stand-ins that used to replace them. All five are
+     pinned to the host CRuby by `gem_tests/tests/gems/{msgpack,yajl,strptime,coolio,zstd}.rs`
+     (CI installs the five gems); for the rebuilt three the tests let the
+     real binary do the build first (`prebuild_host_extension`), since the
+     in-process harness's `Gem.ruby` is the test executable.
 
    These files implement parts of the Ruby standard library in Ruby rather
    than Rust. Per-version namespacing keeps concurrent builds and multiple

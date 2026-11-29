@@ -1,10 +1,12 @@
 extern crate monoruby;
 use monoruby::tests::*;
 
-// The yajl-ruby gem over monoruby's stand-in for yajl.so (gem/yajl/yajl.rb).
-// Every case is compared against the host CRuby, which runs the gem's real
-// C extension over the YAJL library — so these pin the stand-in to what
-// yajl actually does, error messages included.
+use crate::prebuild_host_extension;
+
+// The yajl-ruby gem's own C extension (yajl.so, over the YAJL library),
+// rebuilt from the host gem's sources against the C API layer
+// (`prebuild_host_extension`). Every case is compared against the host
+// CRuby running the same extension, error messages included.
 //
 // `require "rubygems"` first: the harness spawns the reference CRuby with
 // `--disable=gems`, and yajl-ruby is an ordinary gem.
@@ -17,6 +19,7 @@ use monoruby::tests::*;
 /// false` letting invalid bytes through.
 #[test]
 fn yajl_parse_values() {
+    prebuild_host_extension("yajl");
     run_test_once(
         r##"
         require "rubygems"
@@ -66,6 +69,7 @@ fn yajl_parse_values() {
 /// input around the failure padded to column 41, the arrow.
 #[test]
 fn yajl_parse_errors() {
+    prebuild_host_extension("yajl");
     run_test_once(
         r##"
         require "rubygems"
@@ -110,6 +114,7 @@ fn yajl_parse_errors() {
 /// `Yajl.load` helpers, and `enable_json_gem_compatability`.
 #[test]
 fn yajl_encode() {
+    prebuild_host_extension("yajl");
     run_test_once(
         r##"
         require "rubygems"
@@ -170,6 +175,7 @@ fn yajl_encode() {
 /// crashes on it.)
 #[test]
 fn yajl_encode_errors() {
+    prebuild_host_extension("yajl");
     run_test_once(
         r##"
         require "rubygems"

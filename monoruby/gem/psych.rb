@@ -12,7 +12,7 @@ when 'jruby'
     org.jruby.ext.psych.PsychLibrary.new.load(JRuby.runtime, false)
   end
 else
-  # monoruby: the C extension is `psych/psych.rb` (over src/builtins/yaml.rs).
+  # monoruby: the C extension is `psych/psych.rb` (over the ext/psych extension).
   require 'psych/psych'
 end
 require_relative 'psych/nodes'
