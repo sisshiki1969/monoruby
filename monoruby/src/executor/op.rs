@@ -1395,19 +1395,38 @@ impl Executor {
     ///   exposed as `$!` to the handlers that run after it, and makes
     ///   the process fail with status 1 (unless a `SystemExit` chose a
     ///   status explicitly).
+    ///
+    /// Before any of them, the main thread's fiber scheduler is closed
+    /// (CRuby's `rb_ec_fiber_scheduler_finalize`, the first step of
+    /// `rb_ec_teardown`), with the same rules for an exception its
+    /// `close` raises — except that its report, like that of an uncaught
+    /// exception, carries the `#cause` chain (CRuby reports it with
+    /// `error_handle`, the at_exit handlers' errors without causes).
     pub(crate) fn run_at_exit_handlers(&mut self, globals: &mut Globals) -> Option<i32> {
+        let mut status_override = None;
+        let mut handler_failed = false;
+        if let Err(err) = crate::builtins::close_scheduler(self, globals) {
+            if let MonorubyErrKind::SystemExit(status) = err.kind() {
+                status_override = Some(*status as i32);
+            } else {
+                self.set_error(err);
+                let err_val = self.take_ex_obj(globals);
+                self.set_errinfo(err_val);
+                if let Some(inner) = err_val.is_exception() {
+                    MonorubyErr::new_from_exception(inner)
+                        .with_original(err_val)
+                        .show_error_message_and_all_loc(&globals.store);
+                }
+                handler_failed = true;
+            }
+        }
         // The `Signal.trap(:EXIT)` handler runs before the at_exit
         // handlers (CRuby order). Pushing it last makes the LIFO pop
         // below run it first, with identical error semantics.
         if let Some(handler) = globals.exit_trap_handler.take() {
             globals.at_exit_handlers.push(handler);
         }
-        if globals.at_exit_handlers.is_empty() {
-            return None;
-        }
         let call = IdentId::get_id("call");
-        let mut status_override = None;
-        let mut handler_failed = false;
         // at_exit handlers run in reverse registration order.
         while let Some(handler) = globals.at_exit_handlers.pop() {
             if let Err(err) = self.invoke_method_inner(globals, call, handler, &[], None, None) {
