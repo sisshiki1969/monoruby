@@ -374,9 +374,7 @@ class Enumerator
       end
     end
 
-    def force(*args)
-      to_a(*args)
-    end
+    alias force to_a
 
     # `to_enum(:map)` must enumerate — not build another pending stage —
     # so for the methods Lazy overrides it targets the *non-lazy*
@@ -394,8 +392,16 @@ class Enumerator
       with_index: Enumerator, with_object: Enumerator
     }.each_pair do |name, owner|
       um = owner.instance_method(name)
-      define_method(:"_enumerable_#{name}") do |*a, &b|
-        um.bind(self).call(*a, &b)
+      if owner == Enumerable && name != :compact
+        # CRuby's own `_enumerable_*` (`rb_define_alias` of Enumerable's
+        # method, made before Lazy overrides it): the original name is the
+        # Enumerable method's.
+        define_method(:"_enumerable_#{name}", um)
+      else
+        # Not in CRuby (`to_enum(:with_index)` names one it never defines).
+        define_method(:"_enumerable_#{name}") do |*a, &b|
+          um.bind(self).call(*a, &b)
+        end
       end
       private :"_enumerable_#{name}"
     end

@@ -117,13 +117,15 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(FLOAT_CLASS, "finite?", finite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "infinite?", infinite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "nan?", nan, 0);
-    globals.define_builtin_funcs(FLOAT_CLASS, "abs", &["magnitude"], abs, 0);
+    globals.define_builtin_func(FLOAT_CLASS, "abs", abs, 0);
+    globals.define_builtin_alias(FLOAT_CLASS, "magnitude", "abs");
     globals.define_builtin_funcs(FLOAT_CLASS, "angle", &["arg", "phase"], angle, 0);
     globals.define_builtin_func(FLOAT_CLASS, "next_float", next_float, 0);
     globals.define_builtin_func(FLOAT_CLASS, "prev_float", prev_float, 0);
     globals.define_builtin_func(FLOAT_CLASS, "quo", quo, 1);
     globals.define_builtin_func(FLOAT_CLASS, "eql?", float_eql, 0 + 1);
-    globals.define_builtin_funcs(FLOAT_CLASS, "to_s", &["inspect"], float_to_s, 0);
+    globals.define_builtin_func(FLOAT_CLASS, "to_s", float_to_s, 0);
+    globals.define_builtin_alias(FLOAT_CLASS, "inspect", "to_s");
     globals.define_builtin_func(FLOAT_CLASS, "to_r", float_to_r, 0);
     globals.define_builtin_func_with(FLOAT_CLASS, "rationalize", float_rationalize, 0, 1, false);
     globals.store[FLOAT_CLASS].clear_alloc_func();

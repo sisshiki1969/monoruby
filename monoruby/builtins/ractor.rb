@@ -238,6 +238,11 @@ class Ractor
     @__name
   end
 
+  # CRuby's private `Ractor#receive` (`Ractor.receive` for `self`), and
+  # `recv` its `alias`.
+  private def receive = __receive
+  alias recv receive
+
   # `dup` / `clone` allocate a copy, and Ractor has no allocator (see
   # `Ractor.allocate`).
   private def initialize_copy(_)

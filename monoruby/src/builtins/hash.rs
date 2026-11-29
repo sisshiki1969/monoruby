@@ -199,7 +199,8 @@ pub(super) fn init(globals: &mut Globals) {
         inline_gen2!(hash_include_gen),
         1,
     );
-    globals.define_builtin_funcs(HASH_CLASS, "inspect", &["to_s"], inspect, 0);
+    globals.define_builtin_func(HASH_CLASS, "inspect", inspect, 0);
+    globals.define_builtin_alias(HASH_CLASS, "to_s", "inspect");
     globals.define_builtin_func(HASH_CLASS, "assoc", assoc, 1);
     globals.define_builtin_func(HASH_CLASS, "rassoc", rassoc, 1);
     globals.define_builtin_func(HASH_CLASS, "invert", invert, 0);

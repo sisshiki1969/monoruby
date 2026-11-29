@@ -221,7 +221,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func_rest(MODULE_CLASS, "private_constant", private_constant);
     globals.define_builtin_func_rest(MODULE_CLASS, "deprecate_constant", deprecate_constant);
     globals.define_private_builtin_func_rest(MODULE_CLASS, "ruby2_keywords", ruby2_keywords);
-    globals.define_builtin_funcs(MODULE_CLASS, "to_s", &["inspect"], tos, 0);
+    globals.define_builtin_func(MODULE_CLASS, "to_s", tos, 0);
+    globals.define_builtin_alias(MODULE_CLASS, "inspect", "to_s");
     globals.define_builtin_func(MODULE_CLASS, "name", name, 0);
     globals.define_builtin_func(MODULE_CLASS, "set_temporary_name", set_temporary_name, 1);
     // private methods

@@ -167,10 +167,12 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // `inspect` is a true alias of `to_s` (shares one FuncId), so
     // `Integer.instance_method(:inspect) == Integer.instance_method(:to_s)`
     // holds — see ruby/spec core/integer/inspect_spec.rb.
-    globals.define_builtin_funcs_with(INTEGER_CLASS, "to_s", &["inspect"], to_s, 0, 1, false);
+    globals.define_builtin_func_with(INTEGER_CLASS, "to_s", to_s, 0, 1, false);
+    globals.define_builtin_alias(INTEGER_CLASS, "inspect", "to_s");
     globals.define_builtin_func(INTEGER_CLASS, "eql?", eql_, 1);
     // `magnitude` is a true alias of `abs` (ruby/spec core/integer/magnitude_spec.rb).
-    globals.define_builtin_funcs(INTEGER_CLASS, "abs", &["magnitude"], abs, 0);
+    globals.define_builtin_func(INTEGER_CLASS, "abs", abs, 0);
+    globals.define_builtin_alias(INTEGER_CLASS, "magnitude", "abs");
     globals.define_builtin_func_with(INTEGER_CLASS, "pow", pow, 1, 2, false);
     globals.define_builtin_func_with(INTEGER_CLASS, "floor", int_floor, 0, 1, false);
     globals.define_builtin_func_with(INTEGER_CLASS, "ceil", int_ceil, 0, 1, false);

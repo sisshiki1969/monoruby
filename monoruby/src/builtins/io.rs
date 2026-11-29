@@ -73,7 +73,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func_with(IO_CLASS, "pipe", io_pipe, 0, 3, false);
     globals.define_builtin_class_func_rest(IO_CLASS, "popen", io_popen);
     globals.define_builtin_func(IO_CLASS, "pid", io_pid, 0);
-    globals.define_builtin_funcs(IO_CLASS, "fileno", &["to_i"], io_fileno, 0);
+    globals.define_builtin_func(IO_CLASS, "fileno", io_fileno, 0);
+    globals.define_builtin_alias(IO_CLASS, "to_i", "fileno");
     globals.define_builtin_func_with(IO_CLASS, "fcntl", io_fcntl, 1, 2, false);
     globals.define_builtin_func_with(IO_CLASS, "ioctl", io_ioctl, 1, 2, false);
     globals.define_builtin_func(IO_CLASS, "initialize_copy", io_initialize_copy, 1);

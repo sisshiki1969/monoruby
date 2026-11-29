@@ -4885,9 +4885,14 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
         return direct(block_symbol()?);
     }
     let Some(name) = site.name else {
-        // `super` looks the method it is written in up again, by that
-        // method's own (definition) name.
-        let (_, name) = enclosing_method(store, caller)?;
+        // `super` looks the method it is written in up again, by the
+        // original name of the entry that method was called through (its
+        // definition name, unless it is a core twin: `collect_concat`
+        // running `flat_map`'s body supers to `collect_concat`, #2282).
+        let (outer, def_name) = enclosing_method(store, caller)?;
+        let name = method_frame(caller, outer)
+            .and_then(|f| called_entry(store, f, outer.self_val(), def_name))
+            .map_or(def_name, |(_, entry)| entry.original_name());
         return Some(Dispatched { name, via_super: true });
     };
     // A `Method#call` (or `#[]` / `#===`) the JIT compiled in place: the
@@ -5080,19 +5085,22 @@ fn calling_method_name(
     let Some((outer, name)) = enclosing_method(&globals.store, caller) else {
         return Value::nil();
     };
-    // Walk out to the control frame that owns the method body — for a
-    // block, `caller` is the block's frame, several frames below.
+    let called = method_frame(caller, outer)
+        .and_then(|f| called_entry(&globals.store, f, outer.self_val(), name));
+    Value::symbol(called.map_or(name, pick))
+}
+
+/// The control frame that owns the method body `outer` — for a block,
+/// `caller` is the block's frame, several frames below.
+fn method_frame(caller: Cfp, outer: Lfp) -> Option<Cfp> {
     let mut cfp = Some(caller);
     while let Some(f) = cfp {
         if f.lfp() == outer {
-            if let Some(called) = called_entry(&globals.store, f, outer.self_val(), name) {
-                return Value::symbol(pick(called));
-            }
-            break;
+            return Some(f);
         }
         cfp = f.prev();
     }
-    Value::symbol(name)
+    None
 }
 
 ///

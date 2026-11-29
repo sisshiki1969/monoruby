@@ -149,16 +149,38 @@ impl Globals {
         fid
     }
 
+    /// CRuby's `rb_define_alias`: *new* names the method *old* of
+    /// *class_id* as an alias of it, so `original_name` (and the name an
+    /// Enumerator made through it records) is *old*'s (#2282). A builtin
+    /// CRuby defines under a second name with `rb_define_method` instead is
+    /// an alias name of `define_builtin_funcs`, which names itself.
+    pub(crate) fn define_builtin_alias(&mut self, class_id: ClassId, new: &str, old: &str) {
+        self.alias_method_for_class(class_id, IdentId::get_id(new), IdentId::get_id(old), false)
+            .unwrap_or_else(|_| panic!("define_builtin_alias: no method {old}"));
+    }
+
     /// Bind an additional name to an already-defined module function so
     /// the two share one `FuncId` (a true alias, as CRuby's
-    /// `Marshal.restore`/`Marshal.load` are).
+    /// `Marshal.restore`/`Marshal.load` are). The singleton method is an
+    /// alias ([`Self::define_builtin_alias`]), whose `original_name` is the
+    /// function's; CRuby defines no private instance method of either
+    /// name, so that side keeps its own.
     pub(crate) fn define_builtin_module_func_alias(
         &mut self,
         class_id: ClassId,
         name: &str,
         func_id: FuncId,
     ) -> FuncId {
-        self.new_builtin_module_fn(class_id, name, func_id)
+        let old = self.store[func_id].name().unwrap().get_name();
+        self.add_method(
+            class_id,
+            IdentId::get_id(name),
+            func_id,
+            Visibility::Private,
+        );
+        let meta = self.store.get_metaclass(class_id).id();
+        self.define_builtin_alias(meta, name, &old);
+        func_id
     }
 
     fn new_builtin_module_fn(&mut self, class_id: ClassId, name: &str, func_id: FuncId) -> FuncId {

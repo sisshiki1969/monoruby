@@ -34,7 +34,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store[call_fid].set_native_variadic();
     globals.define_builtin_func(PROC_CLASS, "binding", binding_, 0);
     globals.define_builtin_func(PROC_CLASS, "source_location", source_location, 0);
-    globals.define_builtin_funcs(PROC_CLASS, "to_s", &["inspect"], to_s, 0);
+    globals.define_builtin_func(PROC_CLASS, "to_s", to_s, 0);
+    globals.define_builtin_alias(PROC_CLASS, "inspect", "to_s");
     globals.define_builtin_func(PROC_CLASS, "lambda?", lambda_, 0);
     globals.define_builtin_func(PROC_CLASS, "arity", proc_arity, 0);
     // Private: `Enumerable#map` builds a block for `#each` and has to
