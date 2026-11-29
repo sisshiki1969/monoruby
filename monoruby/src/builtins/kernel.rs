@@ -2266,7 +2266,7 @@ fn untrace_var(
 /// As `rb_to_id` takes it, any name is a global variable's (#2159), but
 /// the interpreter's own entries of the table are named without a `$`
 /// and with a leading `/` (`globals::ERRINFO_INTERNAL_GVAR`, the
-/// flip-flop state, ...): a program's name of that shape is moved out of
+/// `END { }` gate, ...): a program's name of that shape is moved out of
 /// their way under [`USER_INTERNAL_GVAR_PREFIX`], so its hook is on a
 /// variable nobody assigns, as it is in CRuby. (The JIT stores `$!`'s
 /// save without asking for hooks, so a hook there would fire in the

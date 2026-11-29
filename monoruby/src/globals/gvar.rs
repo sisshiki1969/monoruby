@@ -326,7 +326,7 @@ impl GvarTable {
                 // Reading a never-assigned ordinary global warns in
                 // verbose mode. Restricted to plain identifier names:
                 // punctuation/dash specials read as nil silently, and
-                // the interpreter's own entries (`/flip_flop_N`, …:
+                // the interpreter's own entries (`/end_block_N`, …:
                 // names without the `$`) and hooked entries whose getter
                 // reported "not present" (`$1` with no match) must not
                 // warn either.
@@ -539,8 +539,8 @@ impl GvarTable {
     /// Hooked), for `Kernel#global_variables`.
     ///
     /// Not the interpreter's own entries — the `$!` save
-    /// (`ERRINFO_INTERNAL_GVAR`), the per-site state of a flip-flop,
-    /// `END { }` and `/.../o` — which are named with a leading `/` so that
+    /// (`ERRINFO_INTERNAL_GVAR`), the per-site state of `END { }` and
+    /// `/.../o` — which are named with a leading `/` so that
     /// nothing a program can write reaches them. A name without a `$` that
     /// `trace_var` declared is listed (#2159).
     pub(crate) fn names(&self) -> Vec<IdentId> {

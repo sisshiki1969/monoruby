@@ -1,9 +1,9 @@
 //! The interpreter keeps some state of its own in the global variable
 //! table: the `$!` save of a protected region, and the per-site state of
-//! a flip-flop, an `END { }` and a `/.../o`. Those entries are named
-//! without the `$` (`/errinfo`, `/flip_flop_N`, `/end_block_N`,
-//! `/regexp_once_N`), so nothing a program can write reaches them
-//! (#2158).
+//! an `END { }` and a `/.../o`. Those entries are named without the `$`
+//! (`/errinfo`, `/end_block_N`, `/regexp_once_N`), so nothing a program
+//! can write reaches them (#2158). (A flip-flop's state was one of them
+//! too, `/flip_flop_N`; it is a hidden local of its method now, #2161.)
 //!
 //! They used to be `$(errinfo)` and `$__flip_flop_N` etc. — `$` names
 //! like any other. `global_variables` listed them, a program could
