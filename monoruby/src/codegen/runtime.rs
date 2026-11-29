@@ -1031,8 +1031,14 @@ fn array_teq_impl(
     // `cmp_teq_case_values` / `cmp_teq_rescue_values` helpers force it
     // regardless, so the flag passed here is nominal.
     if let Some(lhs_ary) = lhs.try_array_ty() {
+        // Each element's `===` is called at this instruction, whatever
+        // the previous one ran (`Executor::at_site_pc`).
+        let site_pc = vm.site_pc();
         for lhs in lhs_ary.iter().cloned() {
-            if teq(vm, globals, lhs, rhs, true)?.as_bool() {
+            if vm
+                .at_site_pc(site_pc, |vm| teq(vm, globals, lhs, rhs, true))?
+                .as_bool()
+            {
                 return Some(Value::bool(true));
             }
         }
@@ -1604,6 +1610,9 @@ fn append_dispatched(
 ) -> Result<()> {
     use crate::value::rvalue::{CodeRange, Encoding};
     let literals = dregexp.is_none();
+    // Each `to_s` is called at the interpolation, whatever the previous
+    // one ran (`Executor::at_site_pc`).
+    let site_pc = vm.site_pc();
     for i in from..len {
         // SAFETY: as in `concatenate_string_inner`.
         let v = unsafe { *arg.sub(i) };
@@ -1612,7 +1621,7 @@ fn append_dispatched(
         } else if let Some(s_val) = vm.tos_direct(globals, v, literals, direct) {
             s_val
         } else {
-            let s_val = vm.tos_dispatch(globals, v)?;
+            let s_val = vm.at_site_pc(site_pc, |vm| vm.tos_dispatch(globals, v))?;
             direct = vm.to_s_shortcut_all(globals);
             s_val
         };
@@ -1932,7 +1941,7 @@ pub(super) extern "C" fn expand_array(
     let src = if src.is_array_ty() {
         src
     } else {
-        match check_funcall_cached(vm, globals, src, IdentId::TO_ARY) {
+        match vm.at_site(|vm| check_funcall_cached(vm, globals, src, IdentId::TO_ARY)) {
             Ok(Some(v)) if v.is_array_ty() => v,
             Ok(None) => src,
             Ok(Some(v)) if v.is_nil() => src,
@@ -2829,7 +2838,7 @@ pub(super) extern "C" fn get_index(
         .store
         .basic_op_redefined_for(base_classid, IdentId::_INDEX)
     {
-        return vm.invoke_method_op(globals, IdentId::_INDEX, is_func_call, base, &[index]);
+        return vm.invoke_method_at_site(globals, IdentId::_INDEX, is_func_call, base, &[index]);
     }
     match base_classid {
         ARRAY_CLASS => {
@@ -2858,7 +2867,9 @@ pub(super) extern "C" fn get_index(
                         }
                     };
                 }
-                match index.num2long(vm, globals) {
+                // `to_int` is called at the `[]`, under `Array#[]` in
+                // CRuby (`Executor::at_site`).
+                match vm.at_site(|vm| index.num2long(vm, globals)) {
                     Ok(i) => Value::integer(i),
                     Err(err) => {
                         vm.set_error(err);
@@ -2877,7 +2888,8 @@ pub(super) extern "C" fn get_index(
             };
         }
         HASH_CLASS => {
-            return match Hashmap::new(base).index(vm, globals, index) {
+            // So are the key's `hash` / `eql?`, and the default proc.
+            return match vm.at_site(|vm| Hashmap::new(base).index(vm, globals, index)) {
                 Ok(val) => Some(val),
                 Err(err) => {
                     vm.set_error(err);
@@ -2927,11 +2939,11 @@ pub(super) extern "C" fn get_index(
                 );
             }
             let func_id = method.func_id();
-            return vm.invoke_func(globals, func_id, receiver, &[index], None, None);
+            return vm.at_site(|vm| vm.invoke_func(globals, func_id, receiver, &[index], None, None));
         }
         _ => {}
     }
-    vm.invoke_method_op(globals, IdentId::_INDEX, is_func_call, base, &[index])
+    vm.invoke_method_at_site(globals, IdentId::_INDEX, is_func_call, base, &[index])
 }
 
 /// `StringFreeze` (`"lit".freeze`, CRuby's `opt_str_freeze`): while
@@ -3009,7 +3021,7 @@ pub(super) extern "C" fn set_index(
         // (10M of them in an activerecord run).
         let res = base
             .as_hash_mut(&globals.store)
-            .and_then(|mut h| h.aset(index, src, vm, globals));
+            .and_then(|mut h| vm.at_site(|vm| h.aset(index, src, vm, globals)));
         return match res {
             Ok(()) => Some(src),
             Err(err) => {
@@ -3018,7 +3030,7 @@ pub(super) extern "C" fn set_index(
             }
         };
     }
-    vm.invoke_method_op(globals, IdentId::_INDEX_ASSIGN, is_func_call, base, &[index, src])
+    vm.invoke_method_at_site(globals, IdentId::_INDEX_ASSIGN, is_func_call, base, &[index, src])
 }
 
 /*///
@@ -4117,7 +4129,7 @@ pub(super) extern "C" fn to_a(
     // method-table lookup. An object without `#respond_to?` (a bare
     // `BasicObject`) falls back to the raw lookup — CRuby's
     // `rb_check_funcall` still calls a `to_a` defined on it.
-    match check_funcall_cached(vm, globals, src, IdentId::TO_A) {
+    match vm.at_site(|vm| check_funcall_cached(vm, globals, src, IdentId::TO_A)) {
         Ok(Some(ary)) if ary.is_array_ty() => Some(ary),
         // `#to_a` returning nil is treated like a missing `#to_a`:
         // the splatted object is wrapped in a one-element array,

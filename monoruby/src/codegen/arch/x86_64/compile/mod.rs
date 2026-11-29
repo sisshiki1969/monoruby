@@ -2026,8 +2026,9 @@ impl Codegen {
         arg: SlotId,
         len: u16,
         using_fpr: UsingFpr,
+        pc: BytecodePtr,
     ) -> bool {
-        self.concat_string(arg, len, using_fpr);
+        self.concat_string(arg, len, using_fpr, pc);
         true
     }
 
@@ -2039,8 +2040,9 @@ impl Codegen {
         dst: SlotId,
         deopt: DestLabel,
         version: u32,
+        pc: BytecodePtr,
     ) -> bool {
-        self.to_a(src, using_fpr, dst, deopt, version);
+        self.to_a(src, using_fpr, dst, deopt, version, pc);
         true
     }
 
@@ -2339,13 +2341,16 @@ impl Codegen {
     ///
     /// If `lhs` is Array, compare `rhs` and each element of `lhs`.
     ///
-    fn array_teq(&mut self, lhs: SlotId, rhs: SlotId, using_fpr: UsingFpr) {
+    fn array_teq(&mut self, lhs: SlotId, rhs: SlotId, using_fpr: UsingFpr, pc: BytecodePtr) {
         self.fpr_save(using_fpr);
         self.load_rdx(lhs);
         self.load_rcx(rhs);
         monoasm!( &mut self.jit,
             movq rdi, rbx;
             movq rsi, r12;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            movq rax, (pc.as_ptr() as u64);
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             movq rax, [rbx + (EXECUTOR_CFP)];
             movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
@@ -2541,13 +2546,16 @@ impl Codegen {
         self.fpr_restore(using_fpr);
     }
 
-    fn concat_string(&mut self, arg: SlotId, len: u16, using_fpr: UsingFpr) {
+    fn concat_string(&mut self, arg: SlotId, len: u16, using_fpr: UsingFpr, pc: BytecodePtr) {
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
             movq rdi, rbx;
             movq rsi, r12;
             lea rdx, [rbp - (jrbp_local(arg))];
             movq rcx, (len);
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            movq rax, (pc.as_ptr() as u64);
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             movq rax, [rbx + (EXECUTOR_CFP)];
             movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
@@ -2565,6 +2573,7 @@ impl Codegen {
         dst: SlotId,
         deopt: DestLabel,
         version: u32,
+        pc: BytecodePtr,
     ) {
         let toa = self.jit.label();
         let exit = self.jit.label();
@@ -2583,6 +2592,9 @@ impl Codegen {
             movq rdi, rbx;
             movq rsi, r12;
             movq rdx, rax;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            movq rax, (pc.as_ptr() as u64);
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             movq rax, [rbx + (EXECUTOR_CFP)];
             movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
@@ -2606,13 +2618,16 @@ impl Codegen {
         self.select_page(0);
     }
 
-    fn concat_regexp(&mut self, arg: SlotId, len: u16, using_fpr: UsingFpr) {
+    fn concat_regexp(&mut self, arg: SlotId, len: u16, using_fpr: UsingFpr, pc: BytecodePtr) {
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
             movq rdi, rbx;
             movq rsi, r12;
             lea rdx, [rbp - (jrbp_local(arg))];
             movq rcx, (len);
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            movq rax, (pc.as_ptr() as u64);
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             movq rax, [rbx + (EXECUTOR_CFP)];
             movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
@@ -3175,8 +3190,9 @@ impl Codegen {
         lhs: SlotId,
         rhs: SlotId,
         using_fpr: UsingFpr,
+        pc: BytecodePtr,
     ) -> bool {
-        self.array_teq(lhs, rhs, using_fpr);
+        self.array_teq(lhs, rhs, using_fpr, pc);
         true
     }
 
@@ -3210,8 +3226,9 @@ impl Codegen {
         arg: SlotId,
         len: u16,
         using_fpr: UsingFpr,
+        pc: BytecodePtr,
     ) -> bool {
-        self.concat_regexp(arg, len, using_fpr);
+        self.concat_regexp(arg, len, using_fpr, pc);
         true
     }
 
@@ -3236,6 +3253,7 @@ impl Codegen {
         using_fpr: UsingFpr,
         bop: DestLabel,
         version: u32,
+        pc: BytecodePtr,
     ) -> bool {
         let rest = if let Some(rest_pos) = rest_pos {
             rest_pos + 1
@@ -3258,6 +3276,9 @@ impl Codegen {
             movq r9, (rest);
             movq rdi, rbx;
             movq rsi, r12;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            movq rax, (pc.as_ptr() as u64);
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             movq rax, [rbx + (EXECUTOR_CFP)];
             movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;

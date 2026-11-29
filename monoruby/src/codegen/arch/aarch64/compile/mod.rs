@@ -3754,6 +3754,7 @@ impl Codegen {
         arg: SlotId,
         len: u16,
         using_fpr: UsingFpr,
+        pc: BytecodePtr,
     ) -> bool {
         let lfp = GP::R14.a64().0;
         let off = arg.0 as u32 * 8 + LFP_SELF as u32;
@@ -3767,6 +3768,9 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             mov x3, (len as u64);
             str x30, [sp, #-16]!;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            mov x10, (pc.as_ptr() as u64);
+            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             ldr x10, [x19, #(EXECUTOR_CFP as u32)];
             str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
@@ -3788,6 +3792,7 @@ impl Codegen {
         dst: SlotId,
         deopt: DestLabel,
         version: u32,
+        pc: BytecodePtr,
     ) -> bool {
         let lfp = GP::R14.a64().0;
         let off = src.0 as u32 * 8 + LFP_SELF as u32;
@@ -3807,6 +3812,9 @@ impl Codegen {
             mov x0, x19;            // vm
             mov x1, x20;            // globals
             str x30, [sp, #-16]!;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            mov x10, (pc.as_ptr() as u64);
+            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             ldr x10, [x19, #(EXECUTOR_CFP as u32)];
             str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
@@ -4435,6 +4443,7 @@ impl Codegen {
         lhs: SlotId,
         rhs: SlotId,
         using_fpr: UsingFpr,
+        pc: BytecodePtr,
     ) -> bool {
         let lfp = GP::R14.a64().0;
         let off_l = lhs.0 as u32 * 8 + LFP_SELF as u32;
@@ -4449,6 +4458,9 @@ impl Codegen {
         self.a64_frame_load(3, lfp, off_r); // x3 = rhs
         monoasm_arm64!(&mut self.jit,
             str x30, [sp, #-16]!;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            mov x10, (pc.as_ptr() as u64);
+            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             ldr x10, [x19, #(EXECUTOR_CFP as u32)];
             str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
@@ -4497,6 +4509,7 @@ impl Codegen {
         arg: SlotId,
         len: u16,
         using_fpr: UsingFpr,
+        pc: BytecodePtr,
     ) -> bool {
         let lfp = GP::R14.a64().0; // x22
         let off = arg.0 as u32 * 8 + LFP_SELF as u32;
@@ -4510,6 +4523,9 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             mov x3, (len as u64);        // len
             str x30, [sp, #-16]!;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            mov x10, (pc.as_ptr() as u64);
+            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             ldr x10, [x19, #(EXECUTOR_CFP as u32)];
             str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
@@ -4537,6 +4553,7 @@ impl Codegen {
         using_fpr: UsingFpr,
         bop: DestLabel,
         version: u32,
+        pc: BytecodePtr,
     ) -> bool {
         let rest = if let Some(rest_pos) = rest_pos {
             rest_pos as u64 + 1
@@ -4561,6 +4578,9 @@ impl Codegen {
             mov x4, (len as u64);        // len
             mov x5, (rest);              // rest (0 = none)
             str x30, [sp, #-16]!;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            mov x10, (pc.as_ptr() as u64);
+            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
             // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
             ldr x10, [x19, #(EXECUTOR_CFP as u32)];
             str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];

@@ -344,6 +344,9 @@ impl Codegen {
             movq rdx, rdi;
             movq rdi, rbx;
             movq rsi, r12;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::to_a);
             call rax;
         };
@@ -909,6 +912,9 @@ impl Codegen {
             xorq  rcx, rcx;
             testq rax, rax;
             seteq cl;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
         };
         self.call_unop(func);
         self.vm_handle_error();
@@ -970,6 +976,9 @@ impl Codegen {
             // rdi <- &mut Executor, rsi <- &mut Globals
             movq rdi, rbx;
             movq rsi, r12;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::expand_array);
             call rax;
         };
@@ -1051,6 +1060,9 @@ impl Codegen {
             movq rdx, rdi;
             movq rdi, rbx;
             movq rsi, r12;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::concatenate_string);
             call rax;
         };
@@ -1069,6 +1081,9 @@ impl Codegen {
             movq rdx, rdi;
             movq rdi, rbx;
             movq rsi, r12;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::concatenate_regexp);
             call rax;
         };
@@ -1197,6 +1212,9 @@ impl Codegen {
             movq rcx, rsi;
             movq rdi, rbx;
             movq rsi, r12;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (f);
             call rax;
         };
@@ -1360,6 +1378,9 @@ impl Codegen {
             movq rcx, rsi; // idx: Value
             movq rdi, rbx; // &mut Interp
             movq rsi, r12; // &mut Globals
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::get_index);
             call rax;
         };
@@ -1390,6 +1411,9 @@ impl Codegen {
             movq r8, r15;  // src: Value
             movq rdi, rbx; // &mut Interp
             movq rsi, r12; // &mut Globals
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::set_index);
             call rax;
         };

@@ -1111,7 +1111,7 @@ impl<'a> BytecodeGen<'a> {
                 } else {
                     None
                 };
-                self.emit(BytecodeInst::ConcatStr(ret, arg, len), Loc::default());
+                self.emit(BytecodeInst::ConcatStr(ret, arg, len), loc);
                 if use_mode.is_ret() {
                     self.emit_ret(None)?;
                 }
@@ -1691,7 +1691,7 @@ impl<'a> BytecodeGen<'a> {
             }
             self.emit(
                 BytecodeInst::ExpandArray(src, rhs_reg.into(), expand_len as u16, rest_pos),
-                Loc::default(),
+                loc,
             );
             // lhs0, lhs1, .. = src
             //

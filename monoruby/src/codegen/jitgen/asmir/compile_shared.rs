@@ -375,18 +375,20 @@ impl Codegen {
                 arg,
                 len,
                 using_fpr,
+                pc,
             } => {
-                self.emit_concat_str(arg, len, using_fpr);
+                self.emit_concat_str(arg, len, using_fpr, pc);
             }
             AsmInst::ToA {
                 src,
                 using_fpr,
                 bop: (dst, deopt),
+                pc,
             } => {
                 let deopt =
                     self.deopt_label(labels, deopt, DeoptCause::Static("basic op redefined"));
                 let version = self.bop_redefine_version();
-                self.emit_to_a(src, using_fpr, dst, deopt, version);
+                self.emit_to_a(src, using_fpr, dst, deopt, version, pc);
             }
             AsmInst::BlockCode {
                 src,
@@ -1305,8 +1307,9 @@ impl Codegen {
                 lhs,
                 rhs,
                 using_fpr,
+                pc,
             } => {
-                self.emit_array_teq(lhs, rhs, using_fpr);
+                self.emit_array_teq(lhs, rhs, using_fpr, pc);
             }
             AsmInst::ArrayAny { reg, using_fpr } => {
                 self.emit_array_any(reg, using_fpr);
@@ -1316,8 +1319,9 @@ impl Codegen {
                 arg,
                 len,
                 using_fpr,
+                pc,
             } => {
-                self.emit_concat_regexp(arg, len, using_fpr);
+                self.emit_concat_regexp(arg, len, using_fpr, pc);
             }
             AsmInst::CheckKwRest(slot) => {
                 self.emit_check_kw_rest(slot);
@@ -1329,10 +1333,11 @@ impl Codegen {
                 rest_pos,
                 using_fpr,
                 bop,
+                pc,
             } => {
                 let bop = self.deopt_label(labels, bop, DeoptCause::Static("basic op redefined"));
                 let version = self.bop_redefine_version();
-                self.emit_expand_array(dst, len, rest_pos, using_fpr, bop, version);
+                self.emit_expand_array(dst, len, rest_pos, using_fpr, bop, version, pc);
             }
             // Float C-function calls (Math.sqrt/sin/…): save the live FP pool
             // around the call.

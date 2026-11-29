@@ -12,6 +12,11 @@ use std::ops::{Add, BitAnd, BitOr, BitXor, Mul, Shl, Shr, Sub};
 /// `rb_check_funcall` asks, see [`crate::value::coerce::do_coerce`])
 /// supplies the two operands `op` is applied to. A `rhs` that does not
 /// coerce is `"<rhs> can't be coerced into <type_name>"`.
+///
+/// Both calls are made at the operator (`Executor::at_site_pc`): reached
+/// from an operator's generic helper, `caller` sees its line, as it sees
+/// the line of the operator under CRuby's `Integer#+` frame. Reached from
+/// the builtin's body, the pc is a stale one nobody reads.
 pub(crate) fn try_coerce_and_apply(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -20,8 +25,13 @@ pub(crate) fn try_coerce_and_apply(
     rhs: Value,
     type_name: &'static str,
 ) -> Option<Value> {
-    match crate::value::coerce::do_coerce(vm, globals, lhs, rhs, false) {
-        Ok(Some((x, y))) => vm.invoke_method_simple(globals, op, x, &[y]),
+    let site_pc = vm.site_pc();
+    match vm.at_site_pc(site_pc, |vm| {
+        crate::value::coerce::do_coerce(vm, globals, lhs, rhs, false)
+    }) {
+        Ok(Some((x, y))) => {
+            vm.at_site_pc(site_pc, |vm| vm.invoke_method_simple(globals, op, x, &[y]))
+        }
         Ok(None) => {
             let err = MonorubyErr::cant_coerced_into(globals, op, rhs, type_name);
             vm.set_error(err);
@@ -165,7 +175,11 @@ pub(crate) fn try_coerce_and_apply_bit(
     lhs: Value,
     rhs: Value,
 ) -> Option<Value> {
-    match crate::value::coerce::do_coerce(vm, globals, lhs, rhs, false) {
+    // As in `try_coerce_and_apply`.
+    let site_pc = vm.site_pc();
+    match vm.at_site_pc(site_pc, |vm| {
+        crate::value::coerce::do_coerce(vm, globals, lhs, rhs, false)
+    }) {
         Ok(Some((x, y))) => {
             // `num_funcall_bit_1`: the operator is asked of the coerced
             // receiver with `rb_check_funcall`; one that has no such
@@ -176,7 +190,9 @@ pub(crate) fn try_coerce_and_apply_bit(
             let temp = vm.temp_len();
             vm.temp_push(x);
             vm.temp_push(y);
-            let res = crate::value::coerce::check_funcall_args(vm, globals, x, op, &[y]);
+            let res = vm.at_site_pc(site_pc, |vm| {
+                crate::value::coerce::check_funcall_args(vm, globals, x, op, &[y])
+            });
             vm.temp_clear(temp);
             match res {
                 Ok(Some(v)) => Some(v),
