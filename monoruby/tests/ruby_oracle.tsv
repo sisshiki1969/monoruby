@@ -1426,7 +1426,6 @@
 35cdd459cc23192a2b62a34f8a531fbb	["Encoding::Converter", "Encoding::Converter", "Encoding::Converter"]	__a = [];__a << (Encoding::Converter.new("UTF-8", "UTF-32BE").class.name);__a <<
 35e2e31cd314c80c548bf38c2e71d60e	[106, 103]	__a = [];__a << (\n            a = 100\n            p = Proc.new {|x, y|\n         
 35fc68cd08f8dccb8ac524a35cf5a388	[[[true, [false, true]], [42, [42, 42]]], "no implicit conversion of Symbol into Proc"]	def m = yield(3)\n        def f = m(&:odd?)\n        def g = [1, 2].map(&
-35fe6140af757473f63aaa6e5fcfe86e	[[true, true, false, false, false, false, false, true, false], [true, true, false, true]]	S = Object.new\n            def S.to_str = "m"\n            \n\n       
 361835a6541a85a67aa98eeb048de654	[["5:in 'Callee1982#=='", "15:in '<main>'"], false, ["6:in 'Callee1982#+'", "19:in '<main>'"], ["7:in 'Callee1982#-'", "21:in '<main>'"], ["8:in 'Callee1982#<'", "23:in '<main>'"], ["9:in 'Callee1982#<=>'", "25:in '<main>'"], ["10:in 'Callee1982#<<'", "27:in '<main>'"]]	strip = ->(bt) { bt.map { |l| l.sub(/\\A.*:(\\d+:in )/, '\\1') } }\n       
 362197c8ba0c107c5b63c4c8b7e930e6	false	t = Thread.new { IO.select(nil, nil, nil, 2**62) }\n            Thre
 3634c56019b496302e0dbaf2bd90cd08	[[:from_true, :from_false, :from_true], [:from_false, :from_true]]	class TrueClass; def which = :from_true; end\n        class FalseClass; 
@@ -2173,6 +2172,7 @@
 53955dc17535a7269220cd8814a051b8	[[[:fell, [:brk, 2]], [:ret, 1], [:ret, 3]], 40]	$n = 0\n        def inner(arr)\n          begin\n            arr.each { |y
 53a0e18814663d90c976b6d913746bc6	[true, :blocked_ok, :locked, :done]	require 'tmpdir'\n            path = File.join(Dir.tmpdir, "mrb_floc
 53b4a48788c7eb9435ed883b3ae1d2f3	[[2], 120]	$n = 0\n        def f(arr, t)\n          arr.each do |x|\n            begi
+53b7123e9e9cef0b8b38652ec23bc9b5	[[true, true, false, false, false, false, false, true, false], [true, true, false, true, true, false]]	S = Object.new\n            def S.to_str = "m"\n            \n\n       
 53c684da33e546973dbfb03625ab4bc6	"Outer::Inner"	module Outer\n          class Inner\n            def self.name_test\n     
 53d86a8d7f6ba1bbe23ea5834182ef73	["NameError: undefined local variable or method 'foo' for an instance of Object", "NoMethodError: undefined method 'foo' for an instance of Object", "[Object]", "TypeError: can't define singleton", "#<Class:#<Range:0x>>", "#<Class:#<Complex:0x>>", "[NameError, \\"'nope' is not allowed as a constant variable name\\", :nope, C]", "[NameError, \\"wrong class variable name nope\\", :nope, C]", "[NameError, \\"wrong constant name nope\\", :nope, C]", "[NameError, \\"wrong constant name bad\\", :bad, C]", "[NameError, \\"invalid attribute name 'bad name'\\", \\"bad name\\", C]", "1", "true"]	# The rows are collected instead of printed: the harness compares\n     
 53d9651dadebd1d49dd5ea2484441652	["hello ", "world", ""]	"hello world" =~ /world/\n            [$`, $&, $']\n            

@@ -1608,6 +1608,8 @@ mod tests {
               ("a".."zz").include?("bb"), ("a".."zz").include?("zz"),
               ("a".."z").include?("q".encode("UTF-16LE")),
               ("\u3042".."\u3093").include?("\u3044"),
+              ("\x80".b.."\x81".b).include?("\x80".b),
+              ("\x80".b.."\x81".b).include?("\x82".b),
             ]
             [fast, walked]
             "#,
@@ -1616,6 +1618,18 @@ mod tests {
             def S.to_str = "m"
             "#,
         );
+    }
+
+    #[test]
+    fn str_include_char_q_declines_other_shapes() {
+        // `Range#include?` only asks with String endpoints and argument;
+        // asked directly about anything else, the primitive declines.
+        for code in [
+            "(1..2).__str_include_char_q(1)",
+            r#"("a".."z").__str_include_char_q(:q)"#,
+        ] {
+            assert!(run_test_no_result_check(code).is_nil());
+        }
     }
 
     /// Test that beginless/endless ranges with non-numeric, non-nil endpoints raise TypeError.
