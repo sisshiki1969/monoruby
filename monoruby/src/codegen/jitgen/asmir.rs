@@ -2855,6 +2855,12 @@ pub(super) enum AsmInst {
         deopt: AsmDeopt,
     },
     ///
+    /// The loop-head poll of a frameless body: take *deopt* (a
+    /// materializing exit) when the poll word is armed, and do nothing
+    /// else. See the "Loops" section of `compile/frameless_call.rs`.
+    ///
+    PollExit(AsmDeopt),
+    ///
     /// Check stack overflow.
     ///
     /// ### in

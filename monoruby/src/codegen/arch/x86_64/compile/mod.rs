@@ -66,6 +66,7 @@ impl Codegen {
             | AsmInst::HandleError(..)
             | AsmInst::DeoptIfNull(..)
             | AsmInst::CheckStack { .. }
+            | AsmInst::PollExit(..)
             | AsmInst::ExecGc { .. }
             | AsmInst::GuardConstBaseClass { .. }
             | AsmInst::GuardConstVersion { .. }
@@ -1286,6 +1287,16 @@ impl Codegen {
     }
 
     /// GC safepoint. Always succeeds on x86 (see `emit_check_stack`).
+    /// `AsmInst::PollExit`: jump to *deopt* when the poll word is armed.
+    pub(in crate::codegen::jitgen) fn emit_poll_exit(&mut self, deopt: &DestLabel) {
+        let poll_flag = self.poll_flag.clone();
+        let deopt = deopt.clone();
+        monoasm! { &mut self.jit,
+            cmpl [rip + poll_flag], 0;
+            jne  deopt;
+        };
+    }
+
     pub(in crate::codegen::jitgen) fn emit_exec_gc(
         &mut self,
         write_back: WriteBack,

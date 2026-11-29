@@ -6,9 +6,9 @@
 //! `Kernel#caller`, the control-frame push and pop, the callee's entry
 //! poll, and the eviction / chain-deopt bookkeeping that lets a suspended
 //! frame be converted later — and then the `call` / `ret` pair and a
-//! prologue around a body of a few instructions. For a small loop-free
-//! body that does none of the things those pieces exist for, they are
-//! most of the call.
+//! prologue around a body of a few instructions. For a small body that
+//! does none of the things those pieces exist for, they are most of the
+//! call.
 //!
 //! A frameless callee has no frame at all. Its slots, its LFP header and
 //! its spill slots live in a *window* the caller reserves inside its own
@@ -52,8 +52,8 @@
 //!   (`AbstractFrame::get_write_back_with_void`).
 //!
 //! What a frameless body still cannot contain is anything that needs the
-//! frame while it keeps running compiled: a safepoint poll or an eviction
-//! point (the window is invisible to the collector and to the walks that
+//! frame while it keeps running compiled: a safepoint poll (a loop head
+//! leaves instead, see "Loops" below) or an eviction point (the window is invisible to the collector and to the walks that
 //! convert suspended frames), a call that pushes a frame, and an error
 //! exit whose path can run Ruby code before it is taken (`AsmIr::new_error`
 //! versus `new_error_pure`). Each of those makes the callee ineligible
@@ -79,6 +79,22 @@
 //! that grows with the number of calls a body makes, not with depth. A
 //! callee that is already a frame of the unit is never tried: a recursion
 //! ends in a call.
+//!
+//! # Loops
+//!
+//! A loop needs a safepoint at its head, which a window cannot be: the
+//! collector, the scheduler, a trap handler or another thread's frame walk
+//! would all run with the window invisible. So the head of a frameless
+//! loop does not poll. It tests the poll word and, when a poll is due,
+//! leaves through a materializing exit that resumes the interpreter at
+//! the `loop_start` (`AsmInst::PollExit`), where the poll then happens in
+//! a real frame — the collection, the timeslice switch, a pending
+//! `Thread#raise` or signal, all with the backtrace they would have had.
+//! The exit is taken only when the word is armed, which in a
+//! single-threaded program is once per collection request, so finishing
+//! such a call in the interpreter costs next to nothing. The loop itself
+//! is compiled as in any frame: the window's locals start as `nil`
+//! constants and join the back edge like a framed frame's.
 //!
 //! # Blocks
 //!
@@ -149,8 +165,7 @@ const FRAMELESS_CHAIN_BUDGET: usize = 160;
 /// Can the call `callid` to *iseq_id* be tried frameless?
 ///
 /// The callee must be a plain method — no outer frame, no block
-/// parameter, required positionals only, no exception handler, no loop —
-/// small, and built only of instructions that need no frame of their own.
+/// parameter, required positionals only, no exception handler — small, and built only of instructions that need no frame of their own.
 /// The call site must pass exactly those positionals and no block.
 ///
 pub(super) fn eligible(
@@ -191,7 +206,7 @@ pub(super) fn yield_eligible(
 }
 
 /// The callee's parameter list and body shape: no block parameter,
-/// required positionals only, no exception handler, no loop, small.
+/// required positionals only, no exception handler, small.
 ///
 /// With *keywords*, named keyword parameters (required or with a
 /// default) are allowed too: the call site binds them from its literal
@@ -210,7 +225,6 @@ fn callee_shape_ok(store: &Store, func_id: FuncId, iseq_id: ISeqId, keywords: bo
         || func.kw_rest().is_some()
         || (!keywords && !func.kw_names().is_empty())
         || iseq.has_exception_handler()
-        || iseq.bb_info.has_loop()
         || iseq.bytecode().len() > FRAMELESS_MAX_BYTECODES)
 }
 
@@ -267,6 +281,10 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool) -> bool {
             // it compiles to a static branch (or a test of the slot the
             // window filled).
             | TraceIr::CheckLocal(..)
+            // A loop's head polls through a side exit of its own (see the
+            // "Loops" section above).
+            | TraceIr::LoopStart { .. }
+            | TraceIr::LoopEnd
             | TraceIr::InlineCache => true,
             // A call is compiled as whatever the call site resolves to; one
             // that needs a frame or can raise is caught as a violation.

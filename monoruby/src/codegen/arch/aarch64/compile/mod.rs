@@ -2929,6 +2929,20 @@ impl Codegen {
     /// handler. The hot path is the load and one `cbnz` to the slow path,
     /// which goes into the next side-exit island (`a64_cold_stub`). Bails
     /// (`false`) like `emit_check_stack`. Mirrors x86 `jit_execute_gc`.
+    /// `AsmInst::PollExit`: branch to *deopt* when the poll word is armed.
+    pub(in crate::codegen::jitgen) fn emit_poll_exit(&mut self, deopt: &DestLabel) {
+        let deopt = deopt.clone();
+        let pf_addr = self
+            .jit
+            .get_label_address(&self.poll_flag.clone())
+            .as_ptr() as u64;
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (pf_addr);
+            ldr w9, [x9];         // zero-extends into x9
+            cbnz x9, deopt;
+        );
+    }
+
     pub(in crate::codegen::jitgen) fn emit_exec_gc(
         &mut self,
         write_back: WriteBack,

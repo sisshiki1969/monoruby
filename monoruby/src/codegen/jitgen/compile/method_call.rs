@@ -3150,12 +3150,16 @@ impl<'a> JitContext<'a> {
         // the fixpoint there is nothing to save. A loop-free wrapper is
         // no loss — the loop-carrying callee it inlines is memoized at
         // its own call site.
-        if self.codegen_mode() || !self.store[iseq_id].bb_info.has_loop() {
+        //
+        // A frameless callee is never memoized, loop or not: the memo's
+        // replay has no notion of the frameless window (the chain budget,
+        // the violation rollback, `InlineCtx`), and a frameless body is
+        // small by construction.
+        if self.codegen_mode() || frameless || !self.store[iseq_id].bb_info.has_loop() {
             return self.compile_specialized_func_uncached(
                 state, iseq_id, self_class, args_info, outer, callid, bmethod, frameless,
             );
         }
-        debug_assert!(!frameless, "a frameless callee has no loop");
         let site = spec_memo::SpecCallSite {
             iseq_id,
             self_class,
@@ -3320,7 +3324,11 @@ impl<'a> JitContext<'a> {
     ) -> JitResult<SpecializedCompileResult> {
         let mut frame = self.new_specialized_frame(iseq_id, outer, args_info, self_class);
         frame.asm_info.frameless = frameless;
-        frame.asm_info.self_fresh = frameless && std::mem::take(&mut self.pending_fresh_self);
+        // Only for a loop-free body: the proof is carried from block to
+        // block in bytecode order (`compile_basic_block`), which a back
+        // edge would bypass.
+        let fresh = std::mem::take(&mut self.pending_fresh_self);
+        frame.asm_info.self_fresh = frameless && fresh && !self.store[iseq_id].bb_info.has_loop();
         frame.set_given_symbol(self.pending_given_symbol.take());
         // A method body only: a block's `self` is its defining frame's,
         // whatever the yielding site's receiver slot says.
