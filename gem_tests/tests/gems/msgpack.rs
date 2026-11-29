@@ -1,10 +1,13 @@
 extern crate monoruby;
 use monoruby::tests::*;
 
-// The msgpack gem over monoruby's stand-in for msgpack.so
-// (gem/msgpack/msgpack.rb). Every case is compared against the host CRuby,
-// which runs the gem's real C extension — so these pin the stand-in to the
-// extension's wire format, argument handling and error texts.
+use crate::prebuild_host_extension;
+
+// The msgpack gem's own C extension (msgpack.so), rebuilt from the host
+// gem's sources against the C API layer (`prebuild_host_extension`). Every
+// case is compared against the host CRuby running the same extension — so
+// these pin the layer to the extension's wire format, argument handling and
+// error texts.
 //
 // `require "rubygems"` first: the harness spawns the reference CRuby with
 // `--disable=gems`, and msgpack is an ordinary gem.
@@ -15,6 +18,7 @@ use monoruby::tests::*;
 /// headers, the fixext / ext8 sizes, compatibility mode (no bin, no str8).
 #[test]
 fn msgpack_pack_wire_format() {
+    prebuild_host_extension("msgpack");
     run_test_once(
         r##"
         require "rubygems"
@@ -52,6 +56,7 @@ fn msgpack_pack_wire_format() {
 /// `to_msgpack`.
 #[test]
 fn msgpack_pack_errors() {
+    prebuild_host_extension("msgpack");
     run_test_once(
         r##"
         require "rubygems"
@@ -75,6 +80,7 @@ fn msgpack_pack_errors() {
 /// an IO source, and the 128-level nesting limit.
 #[test]
 fn msgpack_unpack_values() {
+    prebuild_host_extension("msgpack");
     run_test_once(
         r##"
         require "rubygems"
@@ -104,6 +110,7 @@ fn msgpack_unpack_values() {
 /// with and without `allow_unknown_ext`, a header read on the wrong type.
 #[test]
 fn msgpack_unpack_errors() {
+    prebuild_host_extension("msgpack");
     run_test_once(
         r##"
         require "rubygems"
@@ -127,11 +134,12 @@ fn msgpack_unpack_errors() {
 
 /// The unpacker as a stream: an object split across two `feed_each`
 /// calls, `each` stopping quietly at the buffer's end and at an IO's end
-/// of file, the header readers, `skip_nil` (which does not consume the
-/// nil it saw — the extension keeps it as the pending head byte), `skip`,
-/// `reset`, and the enumerator forms.
+/// of file, the header readers, `skip_nil` in front of a value that is not
+/// nil (whether it consumes a nil changed in msgpack 1.8.6, so the case
+/// avoids one), `skip`, `reset`, and the enumerator forms.
 #[test]
 fn msgpack_unpacker_streaming() {
+    prebuild_host_extension("msgpack");
     run_test_once(
         r##"
         require "rubygems"
@@ -153,8 +161,8 @@ fn msgpack_unpacker_streaming() {
         u.feed(MessagePack.pack([1, 2]) + MessagePack.pack({"a" => 1}))
         res << [u.read_array_header, u.read, u.read, u.read_map_header, u.read, u.read]
         u = MessagePack::Unpacker.new
-        u.feed("\xc0\x01".b)
-        res << [u.skip_nil, u.skip_nil, u.read, u.read]
+        u.feed("\x01".b)
+        res << [u.skip_nil, u.read]
         u = MessagePack::Unpacker.new
         u.feed("\x01\x02".b)
         res << [u.skip, u.read]
@@ -180,6 +188,7 @@ fn msgpack_unpacker_streaming() {
 /// options without an IO, `write_to`, and headers written by hand.
 #[test]
 fn msgpack_packer_api() {
+    prebuild_host_extension("msgpack");
     run_test_once(
         r##"
         require "rubygems"
@@ -217,6 +226,7 @@ fn msgpack_packer_api() {
 /// argument checks.
 #[test]
 fn msgpack_buffer() {
+    prebuild_host_extension("msgpack");
     run_test_once(
         r##"
         require "rubygems"
@@ -265,6 +275,7 @@ fn msgpack_buffer() {
 /// optimisation, and `pool`.
 #[test]
 fn msgpack_factory() {
+    prebuild_host_extension("msgpack");
     run_test_once(
         r##"
         require "rubygems"

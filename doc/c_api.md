@@ -1094,6 +1094,16 @@ liquid-c はこれで止まっていた。
   `Bundler.with_unbundled_env` の中で走る（子の monoruby が
   `-rbundler/setup` でベンチのバンドルを立ち上げないように）。
   `bin/test-gems` の「the host-installed extension is rebuilt for monoruby」（もと `tests/mkmf.rs` の `host_installed_gem_extension_is_rebuilt`）。
+  `--disable-gems` でも、プログラムが自分で `require "rubygems"` した後
+  （`Gem` が定義されている）なら建て直す。テストハーネス
+  （`Globals::new_test` は `no_gems`）がこれに当たる。ただしハーネスの中では
+  `Gem.ruby` がテストの実行ファイルなので extconf を走らせられず、
+  `gem_tests` の msgpack / yajl-ruby / strptime のテストは本物のバイナリで先に
+  建てておく（`prebuild_host_extension`）。この 3 gem は stand-in
+  （`gem/msgpack/msgpack.rb` などの Ruby 実装）を消し、この経路で本物の
+  C 拡張を使うようにした: 生成側（`pack` / `encode` / `Strftime#exec`）は
+  C 拡張が 3〜4 倍速く、遅くなったのは msgpack の `unpack`（1.2 倍）だけ
+  だった（`reports/cext_stub_inventory_2026-11-29.md`）。
 - **alloc 関数が self を覚える**（liquid-c の `body->self`）: 遅延 alloc
   （§3.7）は一時オブジェクトに alloc 関数を走らせて記録を本物に移すので、
   記録の中に保存された `self` が一時オブジェクトを指していた。alloc 関数の

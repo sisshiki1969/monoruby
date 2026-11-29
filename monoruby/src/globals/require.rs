@@ -83,9 +83,9 @@ fn require_candidates(path: &std::path::Path) -> Vec<PathBuf> {
 /// from the start, yet `require "pathname"` loads `pathname.rb` (the
 /// `find` / `rmtree` / `mktmpdir` methods) on top: an extensionless
 /// request is only satisfied by a `.so` entry when no `.rb` is found.
-/// monoruby's `stdlib/fiber.rb`-style stand-ins would be found by that
-/// search, so the rule is kept to the features that have a real Ruby
-/// half.
+/// A no-op stand-in such as a `fiber.rb` on the load path would be found
+/// by that search, so the rule is kept to the features that have a real
+/// Ruby half.
 fn is_boot_native_with_rb_half(cand: &std::path::Path, request: &std::path::Path) -> bool {
     request.extension().is_none() && cand.as_os_str() == "pathname.so"
 }

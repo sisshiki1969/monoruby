@@ -1,10 +1,12 @@
 extern crate monoruby;
 use monoruby::tests::*;
 
-// The strptime gem over monoruby's stand-in for strptime.so
-// (gem/strptime/strptime.rb). Every case is compared against the host
-// CRuby, which runs the gem's real C extension — so these pin the stand-in
-// to the extension's directive set, field defaults and error texts.
+use crate::prebuild_host_extension;
+
+// The strptime gem's own C extension (strptime.so), rebuilt from the host
+// gem's sources against the C API layer (`prebuild_host_extension`). Every
+// case is compared against the host CRuby running the same extension —
+// directive set, field defaults and error texts.
 //
 // `require "rubygems"` first: the harness spawns the reference CRuby with
 // `--disable=gems`, and strptime is an ordinary gem. The local-time cases
@@ -17,6 +19,7 @@ use monoruby::tests::*;
 /// trailing input ignored, a negative year, sub-second `%N`, and `execi`.
 #[test]
 fn strptime_exec_fixed_offset() {
+    prebuild_host_extension("strptime");
     run_test_once(
         r##"
         require "rubygems"
@@ -61,6 +64,7 @@ fn strptime_exec_fixed_offset() {
 /// non-String arguments.
 #[test]
 fn strptime_errors() {
+    prebuild_host_extension("strptime");
     run_test_once(
         r##"
         require "rubygems"
@@ -96,6 +100,7 @@ fn strptime_errors() {
 /// after the first given one reset.
 #[test]
 fn strptime_local_live() {
+    prebuild_host_extension("strptime");
     run_test_once_live(
         r##"
         require "rubygems"
@@ -124,6 +129,7 @@ fn strptime_local_live() {
 /// refusals (other directives, a non-Time argument).
 #[test]
 fn strftime() {
+    prebuild_host_extension("strptime");
     run_test_once(
         r##"
         require "rubygems"
