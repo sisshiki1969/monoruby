@@ -991,7 +991,7 @@ pub(crate) fn scheduler_process_wait(
     if flags & libc::WNOHANG != 0 || vm.is_fiber_blocking() {
         return Ok(None);
     }
-    let Some(scheduler) = globals.fiber_scheduler else {
+    let Some(scheduler) = crate::builtins::thread_fiber_scheduler(vm) else {
         return Ok(None);
     };
     crate::value::coerce::check_funcall_args(

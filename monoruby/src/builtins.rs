@@ -74,6 +74,7 @@ pub(crate) use kernel::{
 };
 pub(crate) use process::signal_name_to_number;
 pub(crate) use io::write_error_str;
+pub(crate) use fiber::{close_scheduler, thread_fiber_scheduler};
 pub use time::TimeInner;
 
 //

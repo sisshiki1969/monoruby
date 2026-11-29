@@ -1152,11 +1152,17 @@ impl Codegen {
             }
         }
 
-        // Sourcemap base for the shared `BcIndex` lowering (emit-asm/perf
-        // disassembly only; correctness-neutral). Set unconditionally so both
-        // arches agree.
+        // Sourcemap base for the shared `BcIndex` lowering (correctness-
+        // neutral; the emit-asm listing records its own positions,
+        // `record_asmir`). Set unconditionally so both arches agree.
         frame.start_codepos = self.jit.get_current();
         frame.side_exit_watermark = self.jit.get_current();
+        // A unit of its own starts its AsmIr listing; an inline body is
+        // listed in its caller's.
+        #[cfg(feature = "emit-asm")]
+        if self.startup_flag && self.inline_ctx.is_empty() {
+            self.asmir_dump.push(vec![]);
+        }
         // A compile panic that was contained (`contain_compile_panic`)
         // leaves its unit's not-yet-emitted island material behind.
         #[cfg(target_arch = "aarch64")]
@@ -1359,8 +1365,8 @@ impl Codegen {
                 let fid = store[frame.iseq_id].func_id();
                 eprintln!("  >>> JIT (aarch64) <{}>", store.func_description(fid));
             }
-            let iseq_id = frame.iseq_id;
-            self.dump_disas(store, &frame.sourcemap, &frame.asmir_dump, iseq_id);
+            let asmir_dump = self.asmir_dump.pop().unwrap_or_default();
+            self.dump_disas(store, &asmir_dump);
             eprintln!("  <<<");
         }
 
@@ -1375,6 +1381,36 @@ impl Codegen {
 }
 
 impl Codegen {
+    ///
+    /// emit-asm: note *inst* in the listing of the unit being emitted, at the
+    /// position its machine code is about to start (`dump_disas` prints it
+    /// right above that code). Called just before the instruction is lowered.
+    ///
+    #[cfg(feature = "emit-asm")]
+    pub(in crate::codegen::jitgen) fn record_asmir(
+        &mut self,
+        store: &Store,
+        iseq_id: ISeqId,
+        inst: &AsmInst,
+    ) {
+        if !self.startup_flag {
+            return;
+        }
+        let kind = match inst {
+            AsmInst::BcIndex(bc_pos) => crate::codegen::AsmIrDumpKind::Bc(iseq_id, *bc_pos),
+            _ => crate::codegen::AsmIrDumpKind::Inst(inst.dump(store)),
+        };
+        let entry = crate::codegen::AsmIrDumpEntry {
+            page: self.jit.get_page(),
+            pos: self.jit.get_current(),
+            depth: self.inline_ctx.len(),
+            kind,
+        };
+        if let Some(unit) = self.asmir_dump.last_mut() {
+            unit.push(entry);
+        }
+    }
+
     ///
     /// Emit the body of the frameless callee *spec_id* in place
     /// (`AsmInst::InlineCall`). The caller has filled the callee's window

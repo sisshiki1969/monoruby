@@ -4806,17 +4806,9 @@ impl Codegen {
             self.encode_linst(LInst::BindLabel(entry.clone()));
         }
 
-        #[cfg(feature = "emit-asm")]
-        if self.startup_flag {
-            for inst in &ir.inst {
-                if matches!(inst, AsmInst::BcIndex(_)) {
-                    frame.asmir_dump.push(vec![]);
-                } else {
-                    frame.asmir_dump.last_mut().unwrap().push(inst.dump(store));
-                }
-            }
-        }
         for inst in ir.inst {
+            #[cfg(feature = "emit-asm")]
+            self.record_asmir(store, frame.iseq_id, &inst);
             self.compile_asmir(store, frame, &side_exits, inst, class_version.clone());
         }
 

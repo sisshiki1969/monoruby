@@ -1177,6 +1177,11 @@ pub struct Codegen {
     pub(crate) transfer_fiber: extern "C" fn(*mut Executor, &mut Executor, Value) -> Option<Value>,
     pub(crate) yield_fiber: extern "C" fn(*mut Executor, Value) -> Option<Value>,
     pub(crate) startup_flag: bool,
+    /// emit-asm: the AsmIr listing (`record_asmir`) of each unit being
+    /// emitted, innermost last. A unit is a `gen_machine_code` outside any
+    /// frameless body; the bodies inlined into it are listed in its log.
+    #[cfg(feature = "emit-asm")]
+    pub(in crate::codegen) asmir_dump: Vec<Vec<AsmIrDumpEntry>>,
     /// The compiles abandoned because the compiler panicked
     /// (`compiler::contain_compile_panic`). The test harness reads it
     /// around each run: on x86-64 such a panic is always a bug, and the
@@ -1616,6 +1621,8 @@ impl Codegen {
             transfer_fiber,
             yield_fiber,
             startup_flag: false,
+            #[cfg(feature = "emit-asm")]
+            asmir_dump: Vec::new(),
             contained_panics: 0,
             late_direct_calls: Vec::new(),
             #[cfg(target_arch = "aarch64")]
@@ -1934,22 +1941,14 @@ impl Codegen {
         }
     }
 
+    /// The disassembly of the current page's last code block, as
+    /// `(offset from the block start, instruction text)`.
     #[cfg(feature = "emit-asm")]
-    pub(crate) fn dump_disas(
-        &mut self,
-        store: &Store,
-        sourcemap: &Vec<(bytecodegen::BcIndex, usize)>,
-        asmir_dump: &[Vec<String>],
-        iseq_id: ISeqId,
-    ) {
-        let (start, code_end, end) = self.jit.code_block.last().unwrap();
-        eprintln!(
-            "      offset:{:?} code: {} bytes  data: {} bytes",
-            start,
-            *code_end - *start,
-            *end - *code_end
-        );
-        self.jit.select_page(0);
+    fn disas_current_page(&self) -> Vec<(usize, String)> {
+        let (start, code_end, _) = self.jit.code_block.last().unwrap();
+        if *code_end - *start == 0 {
+            return vec![];
+        }
         let dump = self.jit.dump_code().unwrap();
         // x86-64 objdump pads the hex-bytes column to a fixed width, so the
         // mnemonic starts a fixed `i + 24` chars past the `:`. aarch64
@@ -1983,45 +1982,87 @@ impl Codegen {
                 Some((off, text))
             })
             .collect();
-        let iseq = &store[iseq_id];
-        // AsmIr: printed (`; ...`) under the bytecode it was generated for,
-        // before that bytecode's machine code.
-        let print_asmir = |group: usize| {
-            for s in asmir_dump.get(group).into_iter().flatten() {
-                eprintln!("        ; {s}");
-            }
-        };
-        print_asmir(0);
-        for (i, text) in dump {
-            sourcemap
-                .iter()
-                .enumerate()
-                .filter_map(|(k, (bc_pos, code_pos))| {
-                    if *code_pos == i {
-                        Some((k, *bc_pos))
-                    } else {
-                        None
+        dump
+    }
+
+    ///
+    /// emit-asm: print the unit's machine code with each bytecode and each
+    /// AsmIr instruction right above the code it was lowered to. *asmir_dump*
+    /// is the unit's `record_asmir` log, in emission order. An AsmIr
+    /// instruction that emits no code of its own is printed above the next
+    /// one that does. Code on the cold page is listed after the hot code, when
+    /// some AsmIr was lowered there (an outlined bridge).
+    ///
+    #[cfg(feature = "emit-asm")]
+    pub(crate) fn dump_disas(&mut self, store: &Store, asmir_dump: &[AsmIrDumpEntry]) {
+        let (start, code_end, end) = self.jit.code_block.last().unwrap();
+        eprintln!(
+            "      offset:{:?} code: {} bytes  data: {} bytes",
+            start,
+            *code_end - *start,
+            *end - *code_end
+        );
+        let print_entry = |e: &AsmIrDumpEntry| {
+            let indent = "   ".repeat(e.depth);
+            match &e.kind {
+                AsmIrDumpKind::Bc(iseq_id, bc_pos) => {
+                    let iseq = &store[*iseq_id];
+                    if iseq.bb_info.is_bb_head(*bc_pos).is_some() {
+                        eprintln!("  {indent}{:?}", iseq.bb_info.get_bb_id(*bc_pos));
                     }
-                })
-                .for_each(|(k, bc_pos)| {
-                    if iseq.bb_info.is_bb_head(bc_pos).is_some() {
-                        eprintln!("  {:?}", iseq.bb_info.get_bb_id(bc_pos));
-                    }
-                    let pc = iseq.get_pc(bc_pos);
+                    let pc = iseq.get_pc(*bc_pos);
                     eprintln!(
-                        "    {bc_pos} {}{}",
-                        match jitgen::trace_ir::TraceIr::format(store, iseq_id, pc) {
-                            Some(s) => s,
-                            None => "".to_string(),
-                        },
+                        "    {indent}{bc_pos} {}{}",
+                        jitgen::trace_ir::TraceIr::format(store, *iseq_id, pc).unwrap_or_default(),
                         Self::ivar_ty_annotation(store, pc),
                     );
-                    print_asmir(k + 1);
-                });
-
-            eprintln!("      {:06x}: {}", i, text);
+                }
+                AsmIrDumpKind::Inst(s) => eprintln!("        {indent}; {s}"),
+            }
+        };
+        let list_page = |this: &mut Self, page: usize| {
+            this.jit.select_page(page);
+            let base = this.jit.code_block.last().unwrap().0 - Pos::from(0);
+            let dump = this.disas_current_page();
+            let mut entries = asmir_dump.iter().filter(|e| e.page == page).peekable();
+            for (off, text) in dump {
+                while let Some(e) = entries.next_if(|e| e.pos.saturating_sub(base) <= off) {
+                    print_entry(e);
+                }
+                eprintln!("      {:06x}: {}", off, text);
+            }
+            // Instructions that emitted nothing after the last code.
+            for e in entries {
+                print_entry(e);
+            }
+        };
+        list_page(self, 0);
+        if asmir_dump.iter().any(|e| e.page == 1) {
+            eprintln!("    cold:");
+            list_page(self, 1);
         }
+        self.jit.select_page(0);
     }
+}
+
+/// emit-asm: one line of a unit's AsmIr listing (`Codegen::record_asmir`).
+#[cfg(feature = "emit-asm")]
+pub(crate) struct AsmIrDumpEntry {
+    /// The code page (0: hot, 1: cold) and the position on it where the
+    /// instruction's machine code starts.
+    page: usize,
+    pos: usize,
+    /// How many frameless callee bodies (`InlineCall`) it is nested in.
+    depth: usize,
+    kind: AsmIrDumpKind,
+}
+
+#[cfg(feature = "emit-asm")]
+enum AsmIrDumpKind {
+    /// `AsmInst::BcIndex`: the code of this bytecode starts here.
+    Bc(ISeqId, bytecodegen::BcIndex),
+    /// Any other instruction, as `AsmInst::dump` prints it.
+    Inst(String),
 }
 
 /// The VM assembly fast paths that carry their own basic-op guard.

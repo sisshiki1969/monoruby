@@ -583,9 +583,8 @@ pub struct Globals {
     /// third of the boot's instructions.
     ///
     /// The array stays the source of truth. This mirrors it, maintained
-    /// in step by `add_loaded_feature` / `remove_loaded_feature`, and is
-    /// rebuilt whenever the array's length no longer matches what those
-    /// two accounted for — which is how a mutation from Ruby (`$".delete`,
+    /// in step by `add_loaded_feature`, and is rebuilt whenever the
+    /// array's length no longer matches what that accounted for — which is how a mutation from Ruby (`$".delete`,
     /// `$".replace`, `$".clear`, `$" << path`) is noticed. A same-length
     /// in-place swap (`$"[0] = other`) is the one shape that slips past,
     /// since nothing about the array changes that an O(1) check can see.
@@ -639,9 +638,6 @@ pub struct Globals {
     /// `Kernel#trace_var` hooks: per global-variable name, the commands
     /// (Procs or Strings) fired after each Ruby-level assignment.
     pub(crate) gvar_traces: std::collections::HashMap<IdentId, Vec<Value>>,
-    /// The fiber scheduler installed by `Fiber.set_scheduler` (monoruby
-    /// keeps one per process).
-    pub(crate) fiber_scheduler: Option<Value>,
     /// The exact Integer the next `srand` reports as the previous seed.
     pub(crate) random_seed_obj: Value,
     /// Every root Fiber object ever materialized (`Fiber.current` at a
@@ -987,9 +983,6 @@ impl alloc::GC<RValue> for Globals {
             .values()
             .flatten()
             .for_each(|v| v.mark(alloc));
-        if let Some(v) = &self.fiber_scheduler {
-            v.mark(alloc);
-        }
         for v in &self.root_fiber_objs {
             v.mark(alloc);
         }
@@ -1284,7 +1277,6 @@ impl Globals {
             loading_features: std::collections::HashMap::default(),
             ext: crate::ext::ExtState::default(),
             gvar_traces: std::collections::HashMap::default(),
-            fiber_scheduler: None,
             random_seed_obj: Value::integer(0),
             root_fiber_objs: vec![],
             symbol_names: HashMap::default(),
@@ -2341,13 +2333,37 @@ impl Globals {
         index.set.contains(path.as_os_str().as_bytes())
     }
 
-    /// Append `path` to `$LOADED_FEATURES` if it isn't already
-    /// present. Returns `true` if the path was newly added.
+    /// Whether `require` finds *path* provided: listed in
+    /// `$LOADED_FEATURES`, or a file some thread is in the middle of
+    /// `require`ing. As in CRuby, a feature is listed only once its
+    /// file has loaded successfully (`rb_provide_feature` after the
+    /// load), so a file that is still running is known from the loading
+    /// registry instead — which is how a nested or concurrent `require`
+    /// of it is answered (`rb_feature_p` consults the loading table too).
+    pub(crate) fn is_feature_provided(&self, path: &std::path::Path) -> bool {
+        if self.is_feature_loaded(path) {
+            return true;
+        }
+        // A scan by bytes while the map is small, which it nearly always
+        // is (one entry per nested `require` under way): hashing a `Path`
+        // (component by component, SipHash) for each of the several
+        // lookups a `require` makes cost more than the walk.
+        if self.loading_features.len() > 16 {
+            return self.loading_features.contains_key(path);
+        }
+        let path = path.as_os_str().as_bytes();
+        self.loading_features
+            .keys()
+            .any(|loading| loading.as_os_str().as_bytes() == path)
+    }
+
     /// See `Kernel#__disable_host_gem_fallback`.
     pub(crate) fn disable_host_gem_fallback(&mut self) {
         self.gem_lib_dirs.clear();
     }
 
+    /// Append `path` to `$LOADED_FEATURES` if it isn't already
+    /// present. Returns `true` if the path was newly added.
     pub(crate) fn add_loaded_feature(&mut self, path: &std::path::Path) -> bool {
         if self.is_feature_loaded(path) {
             return false;
@@ -2371,37 +2387,6 @@ impl Globals {
         index.set.insert(path.as_os_str().as_bytes().into());
         index.reconciled(&array);
         true
-    }
-
-    /// Remove the first occurrence of `path` from `$LOADED_FEATURES`,
-    /// returning whether anything was removed. Used after a failed
-    /// `require` body so the same file can be retried.
-    pub(crate) fn remove_loaded_feature(&mut self, path: &std::path::Path) -> bool {
-        let target = path.as_os_str().as_bytes();
-        let mut array = self.loaded_features.as_array();
-        let pos = array
-            .iter()
-            .position(|v| v.is_rstring_inner().is_some_and(|s| s.as_bytes() == target));
-        match pos {
-            Some(idx) => {
-                array.remove(idx);
-                // Same reasoning as the append: account for the removal
-                // so the next lookup does not have to rebuild. The path
-                // can still appear more than once (Ruby can push a
-                // duplicate), so only drop it from the set when no copy
-                // is left.
-                let mut index = self.loaded_features_index.borrow_mut();
-                if !array
-                    .iter()
-                    .any(|v| v.is_rstring_inner().is_some_and(|s| s.as_bytes() == target))
-                {
-                    index.set.remove(target);
-                }
-                index.reconciled(&array);
-                true
-            }
-            None => false,
-        }
     }
 
     /// Whether *path* is a file this thread is in the middle of

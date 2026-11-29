@@ -556,3 +556,39 @@ fn failed_extension_load_has_no_load_error_path() {
         "#,
     );
 }
+
+// A feature is listed in `$LOADED_FEATURES` once its file has loaded,
+// after the files it required — not while it is still running (#2294).
+// A nested `require` of the running file still answers false, a failed
+// load lists nothing, and a second thread waits for the first loader.
+#[test]
+fn loaded_features_lists_a_file_after_its_requires() {
+    run_test_once(
+        r#"
+        require "tmpdir"
+        dir = Dir.mktmpdir("monoruby_feature_order")
+        File.write(File.join(dir, "fo_a.rb"), "require 'fo_b'\n")
+        File.write(File.join(dir, "fo_b.rb"), <<~RUBY)
+          require 'fo_c'
+          $fo_seen = [$LOADED_FEATURES.include?(File.join(#{dir.inspect}, 'fo_b.rb')), require('fo_b')]
+        RUBY
+        File.write(File.join(dir, "fo_c.rb"), "1\n")
+        File.write(File.join(dir, "fo_bad.rb"), "require 'fo_c2'\nraise 'boom'\n")
+        File.write(File.join(dir, "fo_c2.rb"), "1\n")
+        File.write(File.join(dir, "fo_slow.rb"), "sleep 0.05\n$fo_slow = ($fo_slow || 0) + 1\n")
+        $LOAD_PATH.unshift(dir)
+        r = [require("fo_a"), $fo_seen]
+        r << $LOADED_FEATURES.last(3).map { File.basename(_1) }
+        r << (begin; require "fo_bad"; rescue => e; e.message; end)
+        r << $LOADED_FEATURES.last(1).map { File.basename(_1) }
+        r << 3.times.map { Thread.new { require "fo_slow" } }.map(&:value).count(true) << $fo_slow
+        r << $LOADED_FEATURES.last.then { File.basename(_1) }
+        require "date"
+        r << $LOADED_FEATURES.select { _1 =~ %r{/date(_core)?\.(rb|so)\z} }.map { File.basename(_1) }
+        $LOAD_PATH.delete(dir)
+        Dir.glob(File.join(dir, "*")) { File.delete(_1) }
+        Dir.rmdir(dir)
+        r
+        "#,
+    );
+}

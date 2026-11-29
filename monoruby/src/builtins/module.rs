@@ -984,13 +984,13 @@ pub(super) fn autoload_query_on(
 pub(crate) fn autoload_pending(globals: &Globals, feature: &std::path::Path) -> bool {
     !autoload_resolution_candidates(globals, feature)
         .iter()
-        .any(|path| globals.is_feature_loaded(path))
+        .any(|path| globals.is_feature_provided(path))
 }
 
 fn autoload_feature_already_loaded(globals: &Globals, feature: &std::path::Path) -> bool {
     let candidates = autoload_resolution_candidates(globals, feature);
     for path in &candidates {
-        if globals.is_feature_loaded(path) || globals.is_loading_here(path) {
+        if globals.is_feature_provided(path) || globals.is_loading_here(path) {
             return true;
         }
     }

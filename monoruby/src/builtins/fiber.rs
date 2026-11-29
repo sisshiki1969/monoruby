@@ -155,15 +155,12 @@ pub(crate) fn current_fiber_storage(
 
 /// Explicit Fiber API calls (resume/transfer/raise/kill) are only legal from
 /// the thread the fiber was created on (CRuby: "fiber called across
-/// threads").
+/// threads"). The switch paths check it last, as CRuby's `fiber_switch`
+/// does after the resume / transfer preconditions
+/// ([`FiberInner::check_owner`]); this is the up-front form for the root
+/// fiber, which is never switched into this way.
 fn check_same_thread(vm: &mut Executor, fiber: &FiberInner) -> Result<()> {
-    let owner = fiber.owner_thread();
-    if owner != 0 && owner != crate::scheduler::current_thread(vm).id() {
-        return Err(MonorubyErr::fibererr(
-            "fiber called across threads".to_string(),
-        ));
-    }
-    Ok(())
+    fiber.check_owner(vm)
 }
 
 /// Validate a storage Hash (`Fiber.new(storage:)` / `Fiber#storage=`):
@@ -407,7 +404,6 @@ fn fiber_yield_inline(
 #[monoruby_builtin]
 fn resume(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let mut self_val = initialized_fiber(lfp.self_val())?;
-    check_same_thread(vm, &self_val)?;
     self_val.resume(vm, globals, lfp)
 }
 
@@ -420,7 +416,6 @@ fn resume(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 #[monoruby_builtin]
 fn transfer(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let mut self_val = initialized_fiber(lfp.self_val())?;
-    check_same_thread(vm, &self_val)?;
     let binding = lfp.arg(0);
     let args = binding.as_array();
     self_val.transfer(vm, globals, &args)
@@ -445,51 +440,64 @@ fn alive_p(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Resul
 ///
 /// ### Fiber#kill
 ///
+/// - kill -> self | false
+///
 /// Unwinds the fiber (running `ensure` clauses, skipping every `rescue`)
 /// and terminates it. Killing a created fiber marks it dead without
 /// running the body; killing an active ancestor is deferred until control
 /// returns to it.
 ///
+/// Answers the fiber, or `false` when it was killed before (CRuby's
+/// `rb_fiber_m_kill` tests and sets `fiber->killed` first). A fiber that
+/// already terminated is left as it is.
+///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/i/kill.html]
 #[monoruby_builtin]
 fn kill(vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut fiber = initialized_fiber(lfp.self_val())?;
-    check_same_thread(vm, &fiber)?;
+    let self_val = lfp.self_val();
+    let mut fiber = initialized_fiber(self_val)?;
     if fiber.is_root() {
+        check_same_thread(vm, &fiber)?;
         return Err(MonorubyErr::fibererr(
             "attempt to kill the fiber of the main thread".to_string(),
         ));
     }
+    if fiber.executor().is_killed() {
+        return Ok(Value::bool(false));
+    }
+    // CRuby marks the fiber before anything else, so a kill refused below
+    // as a call across threads stays pending: the fiber unwinds the next
+    // time it is switched into (`Fiber::deliver_pending_kill`).
+    fiber.executor_mut().set_killed();
+    // A fiber that never started, or has finished, is only marked: no
+    // switch happens, so neither needs to belong to this thread.
     if fiber.is_terminated() {
-        return Err(MonorubyErr::fibererr(
-            "attempt to resume a terminated fiber".to_string(),
-        ));
+        return Ok(self_val);
+    }
+    if fiber.state() == FiberState::Created {
+        // Never started: dead immediately, no body, no ensure.
+        fiber.executor_mut().set_terminated();
+        return Ok(self_val);
     }
     if fiber.executor_ptr() == (vm as *mut Executor) {
         // Kill myself: unwind in place; the pending resume/transfer on the
         // other side swallows the kill when this fiber's body terminates.
-        vm.set_killed();
         return Err(MonorubyErr::new(MonorubyErrKind::FiberKill, "killed"));
     }
     if fiber.executor().resuming_fiber().is_some() {
+        check_same_thread(vm, &fiber)?;
         // An active ancestor on the resume chain (CRuby): the kill unwinds
         // the *current* fiber immediately; the FiberKill propagates through
         // each intermediate fiber's pending `resume` up to the target,
         // whose own receiver — seeing the target's `killed` flag — swallows
         // it. Code after this call in the current fiber does not run.
-        fiber.executor_mut().set_killed();
         return Err(MonorubyErr::new(MonorubyErrKind::FiberKill, "killed"));
     }
-    if fiber.state() == FiberState::Created {
-        // Never started: dead immediately, no body, no ensure.
-        fiber.executor_mut().set_terminated();
-        return Ok(Value::nil());
-    }
     let resume_style = fiber.executor().is_yielding();
-    fiber.executor_mut().set_killed();
+    fiber.check_injectable(vm, resume_style)?;
     let err = MonorubyErr::new(MonorubyErrKind::FiberKill, "killed");
     fiber.inject_error(vm, err, resume_style)?;
-    Ok(Value::nil())
+    Ok(self_val)
 }
 
 ///
@@ -526,7 +534,6 @@ fn fiber_raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
         args.push(kw);
     }
     let mut fiber = initialized_fiber(lfp.self_val())?;
-    check_same_thread(vm, &fiber)?;
     let mut err = super::thread::build_async_error(vm, globals, &args, cause_kwarg)?;
     // The cause comes from the *calling* context: pin the caller's `$!`
     // (or its absence) so delivery in the target never picks up the
@@ -558,9 +565,24 @@ fn fiber_raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
                 // An active ancestor waiting inside `resume`: equivalent to
                 // Kernel#raise here — the unwind naturally reaches it
                 // through the resume chain.
+                check_same_thread(vm, &fiber)?;
                 return Err(err);
             }
             let resume_style = fiber.executor().is_yielding();
+            fiber.check_injectable(vm, resume_style)?;
+            if fiber.executor().is_killed() {
+                // A pending kill wins over the raise (see
+                // `Fiber::deliver_pending_kill`), and CRuby's `fiber_raise`
+                // then answers the exception it was handed, which the
+                // switch left as the fiber's transfer value.
+                vm.set_error(err);
+                let exc = vm.take_ex_obj(globals);
+                return vm.with_temp_scope(|vm| {
+                    vm.temp_push(exc);
+                    fiber.deliver_pending_kill(vm, resume_style)?;
+                    Ok(exc)
+                });
+            }
             fiber.inject_error(vm, err, resume_style)
         }
     }
@@ -614,8 +636,8 @@ fn class_blocking(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecod
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/scheduler.html]
 #[monoruby_builtin]
-fn scheduler_get(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(globals.fiber_scheduler.unwrap_or_default())
+fn scheduler_get(vm: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(thread_fiber_scheduler(vm).unwrap_or_default())
 }
 
 ///
@@ -625,11 +647,11 @@ fn scheduler_get(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/current_scheduler.html]
 #[monoruby_builtin]
-fn current_scheduler(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+fn current_scheduler(vm: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
     Ok(if vm.is_fiber_blocking() {
         Value::nil()
     } else {
-        globals.fiber_scheduler.unwrap_or_default()
+        thread_fiber_scheduler(vm).unwrap_or_default()
     })
 }
 
@@ -637,28 +659,87 @@ fn current_scheduler(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: Byteco
 /// ### Fiber.set_scheduler
 ///
 /// Validates the scheduler interface (`#block`, `#unblock`,
-/// `#kernel_sleep`, `#io_wait`) and installs it; `nil` clears.
+/// `#kernel_sleep`, `#io_wait`; a missing `#fiber_interrupt` is only
+/// warned about) and installs it as the current thread's; `nil` clears.
+/// The scheduler it replaces is closed first ([`close_scheduler`]), so that
+/// it runs to completion before another one takes over; when that close
+/// raises, no scheduler is left installed and the new one is not set
+/// (CRuby's `rb_fiber_scheduler_set`).
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/set_scheduler.html]
 #[monoruby_builtin]
-fn set_scheduler(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn set_scheduler(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let scheduler = lfp.arg(0);
-    if scheduler.is_nil() {
-        globals.fiber_scheduler = None;
-        return Ok(Value::nil());
-    }
-    for method in ["block", "unblock", "kernel_sleep", "io_wait"] {
+    if !scheduler.is_nil() {
+        for method in ["block", "unblock", "kernel_sleep", "io_wait"] {
+            if globals
+                .check_method(scheduler, IdentId::get_id(method))
+                .is_none()
+            {
+                return Err(MonorubyErr::argumenterr(format!(
+                    "Scheduler must implement #{method}"
+                )));
+            }
+        }
         if globals
-            .check_method(scheduler, IdentId::get_id(method))
+            .check_method(scheduler, IdentId::get_id("fiber_interrupt"))
             .is_none()
+            && Executor::warnings_enabled(globals)
         {
-            return Err(MonorubyErr::argumenterr(format!(
-                "Scheduler must implement #{method}"
-            )));
+            vm.ruby_warn_caller(
+                globals,
+                "warning: Scheduler should implement #fiber_interrupt",
+            )?;
         }
     }
-    globals.fiber_scheduler = Some(scheduler);
+    close_scheduler(vm, globals)?;
+    let mut thread = crate::scheduler::current_thread(vm);
+    thread.as_thread_inner_mut().fiber_scheduler = (!scheduler.is_nil()).then_some(scheduler);
     Ok(scheduler)
+}
+
+/// The current thread's fiber scheduler (`Fiber.scheduler`; CRuby keeps
+/// it on the thread, `rb_thread_t::scheduler`).
+pub(crate) fn thread_fiber_scheduler(vm: &mut Executor) -> Option<Value> {
+    crate::scheduler::current_thread(vm)
+        .as_thread_inner()
+        .fiber_scheduler
+}
+
+///
+/// Close the current thread's fiber scheduler, if it has one, and uninstall
+/// it: its `#scheduler_close` is called when it has one, else its
+/// `#close` (CRuby's `rb_fiber_scheduler_close`: a legacy scheduler's
+/// `close` calls `Fiber.set_scheduler(nil)` itself, and that nested call
+/// must reach `scheduler_close` rather than `close` again). The scheduler
+/// stays installed during the call and is uninstalled after it, whether
+/// or not it raised.
+///
+/// Run when a scheduler is replaced, when a thread's body has ended
+/// (`scheduler::thread_body_exit`) and at process exit, before the
+/// `at_exit` handlers ([`Executor::run_at_exit_handlers`]).
+pub(crate) fn close_scheduler(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+    let mut thread = crate::scheduler::current_thread(vm);
+    let Some(scheduler) = thread.as_thread_inner().fiber_scheduler else {
+        return Ok(());
+    };
+    // The thread (rooted by the thread registry) keeps the scheduler
+    // rooted across the call; it is cleared only once the call is over.
+    let res = match crate::value::coerce::check_funcall(
+        vm,
+        globals,
+        scheduler,
+        IdentId::get_id("scheduler_close"),
+    ) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            crate::value::coerce::check_funcall(vm, globals, scheduler, IdentId::get_id("close"))
+                .map(|_| ())
+        }
+        Err(err) => Err(err),
+    };
+    thread.as_thread_inner_mut().fiber_scheduler = None;
+    res
 }
 
 ///
@@ -679,7 +760,7 @@ fn set_scheduler(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodeP
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/schedule.html]
 #[monoruby_builtin]
 fn schedule(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let Some(scheduler) = globals.fiber_scheduler else {
+    let Some(scheduler) = thread_fiber_scheduler(vm) else {
         return Err(MonorubyErr::runtimeerr("No scheduler is available!"));
     };
     let args = lfp.arg(0).as_array().to_vec();
@@ -1330,6 +1411,92 @@ mod tests {
         );
     }
 
+    /// `Fiber.set_scheduler` closes the scheduler it replaces —
+    /// `scheduler_close` in preference to `close` — even when the new one
+    /// is the same object or nil; a close that raises leaves no scheduler
+    /// installed. (The exit-time close is in tests/fiber_scheduler_close.rs.)
+    #[test]
+    fn fiber_scheduler_replaced_is_closed() {
+        run_test_once(
+            r##"
+            $log = []
+            def mk(name, sclose: false)
+              s = Object.new
+              [:block, :unblock, :kernel_sleep, :io_wait, :fiber_interrupt].each { |m| s.define_singleton_method(m) {} }
+              s.define_singleton_method(:close) { $log << [:close, name, Fiber.scheduler.equal?(self)] }
+              s.define_singleton_method(:scheduler_close) { $log << [:scheduler_close, name] } if sclose
+              s
+            end
+            a = mk(:a)
+            b = mk(:b, sclose: true)
+            $log << Fiber.set_scheduler(a).equal?(a)
+            $log << Fiber.set_scheduler(b).equal?(b)
+            $log << Fiber.set_scheduler(b).equal?(b)
+            $log << Fiber.set_scheduler(nil)
+            $log << Fiber.set_scheduler(nil)
+            e = mk(:e)
+            e.define_singleton_method(:close) { raise "boom" }
+            Fiber.set_scheduler(e)
+            $log << (Fiber.set_scheduler(a) rescue $!.message)
+            $log << Fiber.scheduler
+            # A legacy scheduler's close calls set_scheduler(nil) itself,
+            # which reaches its scheduler_close.
+            l = mk(:l, sclose: true)
+            l.define_singleton_method(:close) { $log << :legacy_close; Fiber.set_scheduler(nil) }
+            Fiber.set_scheduler(l)
+            l.close
+            $log << Fiber.scheduler
+            $log
+            "##,
+        );
+    }
+
+    /// The scheduler belongs to the thread that set it: a new thread
+    /// starts without one, and a thread's scheduler is closed when its
+    /// body ends — an exception from that close becomes the thread's.
+    #[test]
+    fn fiber_scheduler_per_thread() {
+        run_test_once(
+            r##"
+            $log = []
+            def mk(name)
+              s = Object.new
+              [:block, :unblock, :kernel_sleep, :io_wait, :fiber_interrupt].each { |m| s.define_singleton_method(m) {} }
+              s.define_singleton_method(:close) { $log << [:close, name, Thread.current == Thread.main] }
+              s
+            end
+            main = mk(:main)
+            Fiber.set_scheduler(main)
+            $log << Thread.new { Fiber.scheduler }.value
+            $log << Thread.new { Fiber.set_scheduler(mk(:t1)); Fiber.scheduler.nil? }.value
+            $log << Fiber.scheduler.equal?(main)
+            t = Thread.new do
+              Thread.current.report_on_exception = false
+              s = mk(:t2)
+              s.define_singleton_method(:close) { raise "close boom" }
+              Fiber.set_scheduler(s)
+              :value
+            end
+            $log << (t.value rescue $!.message)
+            t = Thread.new do
+              Thread.current.report_on_exception = false
+              Fiber.set_scheduler(mk(:t3))
+              raise "body"
+            end
+            $log << (t.value rescue $!.message)
+            t = Thread.new do
+              Fiber.set_scheduler(mk(:t4))
+              sleep
+            end
+            Thread.pass until t.status == "sleep"
+            t.kill
+            t.join
+            Fiber.set_scheduler(nil)
+            $log
+            "##,
+        );
+    }
+
     #[test]
     fn fiber_scheduler_validation() {
         run_test_once(
@@ -1386,6 +1553,119 @@ mod tests {
         );
     }
 
+    /// The thread check comes after the resume / transfer preconditions,
+    /// as in CRuby's `fiber_switch`: a dead or running fiber reports that
+    /// first, even from another thread.
+    #[test]
+    fn fiber_cross_thread_check_order() {
+        run_test_once(
+            r##"
+            res = []
+            d = Fiber.new { }
+            d.resume
+            c = Fiber.new { }
+            y = Fiber.new { Fiber.yield }
+            y.resume
+            Thread.new do
+              [-> { d.resume }, -> { d.transfer }, -> { d.raise "x" }, -> { c.raise "x" },
+               -> { y.transfer }].each do |op|
+                op.call
+                res << :no_raise
+              rescue FiberError => e
+                res << e.message
+              end
+            end.join
+            q = Thread::Queue.new
+            r = Thread::Queue.new
+            h = nil
+            t = Thread.new do
+              h = Fiber.new { q << 1; r.pop }
+              h.resume
+            end
+            q.pop
+            [-> { h.resume }, -> { h.raise "x" }, -> { h.transfer }].each do |op|
+              op.call
+              res << :no_raise
+            rescue FiberError => e
+              res << e.message
+            end
+            r << 1
+            t.join
+            res
+            "##,
+        );
+    }
+
+    /// A kill refused as a call across threads stays pending (CRuby sets
+    /// `fiber->killed` first): a second kill answers false, and the next
+    /// switch into the fiber — resume, transfer, raise — unwinds it from
+    /// its suspension point instead. So does a switch back into a fiber
+    /// whose kill is unwinding it, from inside its `ensure`.
+    #[test]
+    fn fiber_pending_kill() {
+        run_test_once(
+            r##"
+            res = []
+            t = Fiber.new do
+              Fiber.yield
+              res << :t_after_yield
+            ensure
+              res << :t_ensure
+            end
+            t.resume
+            res << (Thread.new { t.kill rescue $!.message }.value)
+            res << t.alive? << t.resume << t.alive?
+            root = Fiber.current
+            g = Fiber.new do
+              root.transfer
+              res << :g_after
+            ensure
+              res << :g_ensure
+            end
+            g.transfer
+            Thread.new { g.kill rescue nil }.join
+            res << g.transfer << g.alive?
+            h = Fiber.new do
+              Fiber.yield
+            rescue => e
+              res << [:h_rescued, e.message]
+            ensure
+              res << :h_ensure
+            end
+            h.resume
+            Thread.new { h.kill rescue nil }.join
+            res << h.raise("x").message << h.alive?
+            i = Fiber.new do
+              Fiber.yield
+            ensure
+              res << :i_ensure
+            end
+            i.resume
+            Thread.new { i.kill rescue nil }.join
+            res << i.kill << i.alive?
+            f = Fiber.new do
+              Fiber.yield
+            ensure
+              res << :f_ensure
+              Fiber.yield :in_ensure
+              res << :f_after
+            end
+            f.resume
+            res << f.kill.equal?(f) << f.alive? << f.resume << f.alive?
+            k = Fiber.new do
+              Fiber.yield
+            ensure
+              child = Fiber.new { Fiber.yield 1 }
+              res << [:k_child, child.resume]
+              res << :k_after
+            end
+            k.resume
+            res << k.kill.equal?(k) << k.alive?
+            res
+            "##,
+        );
+    }
+
     /// Raise into a fiber suspended in `Fiber#transfer` (transfer-style
     /// injection), and the unborn / dead / no-op-kill edges.
     #[test]
@@ -1410,12 +1690,44 @@ mod tests {
             f.raise "boom"
             "##,
         );
-        // Killing a dead fiber raises (CRuby).
-        run_test_error(
+        // `kill` answers the fiber, or false once it was killed before;
+        // killing a dead fiber only marks it (CRuby 4.0's
+        // `rb_fiber_m_kill`, ruby/spec core/fiber/kill_spec.rb).
+        run_test(
             r##"
-            f = Fiber.new { }
+            res = []
+            f = Fiber.new { Fiber.yield }
             f.resume
-            f.kill
+            res << f.kill.equal?(f) << f.kill << f.alive?
+            g = Fiber.new { }
+            res << g.kill.equal?(g) << g.kill << g.alive?
+            h = Fiber.new { :done }
+            h.resume
+            res << h.kill.equal?(h) << h.kill << h.alive?
+            i = Fiber.new { Fiber.current.kill; :x }
+            res << i.resume << i.alive? << i.kill
+            j = Fiber.new do
+              Fiber.yield
+            ensure
+              res << Fiber.current.kill
+            end
+            j.resume
+            res << j.kill.equal?(j)
+            res
+            "##,
+        );
+        // A created or dead fiber is marked from another thread too; a
+        // suspended one is not reachable from there.
+        run_test_once(
+            r##"
+            c = Fiber.new { }
+            d = Fiber.new { }
+            d.resume
+            t = Fiber.new { Fiber.yield }
+            t.resume
+            Thread.new do
+              [c.kill.equal?(c), c.alive?, d.kill.equal?(d), (t.kill rescue $!.class)]
+            end.value
             "##,
         );
         // Killing a thread's root fiber is refused (intentional divergence:
