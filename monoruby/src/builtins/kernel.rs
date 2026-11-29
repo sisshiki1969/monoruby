@@ -4394,7 +4394,7 @@ fn sleep(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     // the scheduler's `kernel_sleep` hook (CRuby's fiber-scheduler
     // protocol); the hook decides how (and whether) to wait.
     if !vm.is_fiber_blocking()
-        && let Some(scheduler) = globals.fiber_scheduler
+        && let Some(scheduler) = crate::builtins::thread_fiber_scheduler(vm)
     {
         let args: Vec<Value> = lfp.try_arg(0).into_iter().collect();
         vm.invoke_method_inner(

@@ -95,6 +95,10 @@ pub struct ThreadInner {
     /// last child status per thread, so a fresh thread sees `nil` until
     /// it reaps a child of its own.
     pub(crate) last_status: Option<Value>,
+    /// The thread's fiber scheduler (`Fiber.set_scheduler`), CRuby's
+    /// `rb_thread_t::scheduler`: a new thread starts without one, and the
+    /// thread's exit hook closes it (`scheduler::thread_body_exit`).
+    pub(crate) fiber_scheduler: Option<Value>,
     /// The wake pipe (`scheduler::native`): what a parked kernel thread
     /// polls and a waker writes to. `None` until the thread's first park.
     pub(crate) parker: Option<crate::scheduler::native::Parker>,
@@ -184,6 +188,9 @@ impl alloc::GC<RValue> for ThreadInner {
         if let Some(v) = self.last_status {
             v.mark(alloc);
         }
+        if let Some(v) = self.fiber_scheduler {
+            v.mark(alloc);
+        }
     }
 }
 
@@ -206,6 +213,7 @@ impl ThreadInner {
             uninterruptible: 0,
             park_permit: false,
             last_status: None,
+            fiber_scheduler: None,
             parker: None,
             park_indefinite: false,
             park_fds: vec![],
@@ -243,6 +251,7 @@ impl ThreadInner {
             uninterruptible: 0,
             park_permit: false,
             last_status: None,
+            fiber_scheduler: None,
             parker: None,
             park_indefinite: false,
             park_fds: vec![],
@@ -272,6 +281,7 @@ impl ThreadInner {
             uninterruptible: 0,
             park_permit: false,
             last_status: None,
+            fiber_scheduler: None,
             parker: None,
             park_indefinite: false,
             park_fds: vec![],

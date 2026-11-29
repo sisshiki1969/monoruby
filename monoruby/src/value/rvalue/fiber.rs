@@ -165,6 +165,19 @@ impl FiberInner {
         self.owner_thread
     }
 
+    /// The fiber belongs to the current thread ("fiber called across
+    /// threads" otherwise). CRuby's `fiber_switch` checks it after the
+    /// resume / transfer preconditions, so the switch paths call it last.
+    pub(crate) fn check_owner(&self, vm: &mut Executor) -> Result<()> {
+        let owner = self.owner_thread();
+        if owner != 0 && owner != crate::scheduler::current_thread(vm).id() {
+            return Err(MonorubyErr::fibererr(
+                "fiber called across threads".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn executor(&self) -> &Executor {
         match &self.handle {
             FiberHandle::Owned(handle) => handle,
@@ -208,16 +221,21 @@ impl Fiber {
     pub fn resume(&mut self, vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
         let arg0 = lfp.arg(0).as_array();
         self.check_resumable(vm)?;
+        self.check_owner(vm)?;
         match self.state() {
             // Pass the arguments individually so block-parameter binding
             // applies (`|a|` receives `:first`, not `[:first]`).
             FiberState::Created => self.invoke_fiber(vm, globals, &arg0),
+            FiberState::Suspended if self.executor().is_killed() => {
+                self.deliver_pending_kill(vm, true)
+            }
             FiberState::Suspended => self.resume_fiber(vm, arg0.peel()),
             FiberState::Terminated => unreachable!(),
         }
     }
 
     /// The CRuby `fiber_resume_kw` precondition ladder, in message order.
+    #[inline(always)]
     fn check_resumable(&self, vm: &mut Executor) -> Result<()> {
         let target = self.executor() as *const Executor;
         if self.state() == FiberState::Terminated {
@@ -279,13 +297,16 @@ impl Fiber {
                 ));
             }
         }
-        if self.state() == FiberState::Terminated {
-            return Err(MonorubyErr::fibererr("dead fiber called".to_string()));
-        }
+        // CRuby's `fiber_switch` order: a self-transfer, then the thread,
+        // then a dead target.
         if self.executor_ptr() == (vm as *mut Executor) {
             // Transferring to the currently running fiber: continue in
             // place, the call evaluating to its own arguments.
             return Ok(Self::passing_arg(args));
+        }
+        self.check_owner(vm)?;
+        if self.state() == FiberState::Terminated {
+            return Err(MonorubyErr::fibererr("dead fiber called".to_string()));
         }
         // CRuby return_fiber(terminate=true), evaluated eagerly: nothing
         // that runs while the target is on top can change this answer (its
@@ -309,6 +330,9 @@ impl Fiber {
                 let res = self.invoke_fiber_inner(vm, globals, args, None, false);
                 self.receive_switch_back(vm, res)
             }
+            FiberState::Suspended if self.executor().is_killed() => {
+                self.deliver_pending_kill(vm, false)
+            }
             FiberState::Suspended => {
                 {
                     let child = self.executor_mut();
@@ -323,6 +347,38 @@ impl Fiber {
             }
             FiberState::Terminated => unreachable!(),
         }
+    }
+
+    /// The preconditions of the switch `Fiber#raise` / `Fiber#kill` make
+    /// into a fiber that is neither current nor an active ancestor, in
+    /// CRuby's order (`fiber_raise`): one suspended in a transfer is
+    /// switched into as by `transfer`, which has nothing left to refuse
+    /// here; any other — suspended in `Fiber.yield`, or running on
+    /// another thread — as by `resume`, with its whole ladder (a fiber
+    /// running elsewhere is a double resume). The thread check is last.
+    pub(crate) fn check_injectable(&self, vm: &mut Executor, resume_style: bool) -> Result<()> {
+        if resume_style || self.executor().parent_fiber().is_some() {
+            self.check_resumable(vm)?;
+        }
+        self.check_owner(vm)
+    }
+
+    /// Switch into a suspended fiber that a `Fiber#kill` marked without
+    /// unwinding it (the kill came from another thread and failed there,
+    /// or it was killed already and its `ensure` suspended it again):
+    /// CRuby's `fiber_switch` checks `fiber->killed` as soon as the fiber
+    /// is back (`fiber_check_killed`), so the fiber unwinds from its
+    /// suspension point instead of continuing, and the switch evaluates
+    /// to nil once it has terminated. Delivered here, on the switching
+    /// side, as the kill injection `Fiber#kill` itself does; nothing of
+    /// the fiber runs in between, so the two are indistinguishable.
+    pub(crate) fn deliver_pending_kill(
+        &mut self,
+        vm: &mut Executor,
+        resume_style: bool,
+    ) -> Result<Value> {
+        let err = MonorubyErr::new(MonorubyErrKind::FiberKill, "killed");
+        self.inject_error(vm, err, resume_style)
     }
 
     /// The value a switch call evaluates to on the target side: nil for no
@@ -601,7 +657,8 @@ impl Fiber {
     ///   executor" (termination relay / raise injection).
     /// - Swallows the kill unwind of a killed child (`Fiber#kill`).
     /// - Delivers a `Fiber#kill` that targeted *us* while we were an active
-    ///   ancestor on the resume chain.
+    ///   ancestor on the resume chain, or while we were switched away
+    ///   with a kill already marked on us.
     ///
     fn receive_switch_back(&mut self, vm: &mut Executor, res: Option<Value>) -> Result<Value> {
         #[cfg(feature = "prof")]
@@ -622,6 +679,17 @@ impl Fiber {
                     child.set_yielding(true);
                 }
             }
+        }
+        if vm.is_killed() {
+            // We are a killed fiber that switched away — from an `ensure`
+            // its kill runs, or before a kill from another thread could
+            // reach it — and are now back: CRuby's `fiber_switch` unwinds
+            // such a fiber again at once (`fiber_check_killed`), whatever
+            // the switch brought back, an error relayed to us included.
+            if res.is_none() && vm.has_error() {
+                vm.discard_error();
+            }
+            return Err(MonorubyErr::new(MonorubyErrKind::FiberKill, "killed"));
         }
         match res {
             Some(val) => Ok(val),

@@ -89,14 +89,16 @@ class Thread
   # a ConditionVariable's waiter list where a Thread otherwise stands: it
   # was parked by `scheduler.block(blocker, timeout)` (or `kernel_sleep`),
   # and the wake a Thread waiter gets as `__wakeup_permit` reaches it as
-  # the scheduler's `unblock(blocker, fiber)` — the thread's scheduler at
-  # that moment, as CRuby's wakeup_one; none installed any more, nothing
-  # to tell.
+  # the scheduler's `unblock(blocker, fiber)` — the scheduler the waiting
+  # fiber's thread has at that moment, as CRuby's wakeup_one asks
+  # `cur->th->scheduler`, whichever thread does the waking; none
+  # installed any more, nothing to tell.
   class SchedulerWaiter
     def fiber = @__fiber
 
     def initialize(blocker)
       @__fiber = Fiber.current
+      @__thread = Thread.current
       @__blocker = blocker
     end
 
@@ -105,7 +107,7 @@ class Thread
     end
 
     def __wakeup_permit
-      scheduler = Fiber.scheduler
+      scheduler = @__thread.__fiber_scheduler
       scheduler.unblock(@__blocker, @__fiber) if scheduler
     end
   end
