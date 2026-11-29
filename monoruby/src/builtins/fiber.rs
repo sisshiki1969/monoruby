@@ -495,6 +495,9 @@ fn kill(vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     }
     let resume_style = fiber.executor().is_yielding();
     fiber.check_injectable(vm, resume_style)?;
+    // CRuby switches in with `fiber_raise(fiber, Qnil)`: the switch brings
+    // nil.
+    fiber.executor_mut().set_switch_value(Value::nil());
     let err = MonorubyErr::new(MonorubyErrKind::FiberKill, "killed");
     fiber.inject_error(vm, err, resume_style)?;
     Ok(self_val)
@@ -579,7 +582,7 @@ fn fiber_raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
                 let exc = vm.take_ex_obj(globals);
                 return vm.with_temp_scope(|vm| {
                     vm.temp_push(exc);
-                    fiber.deliver_pending_kill(vm, resume_style)?;
+                    fiber.deliver_pending_kill(vm, resume_style, exc)?;
                     Ok(exc)
                 });
             }
@@ -1839,6 +1842,52 @@ mod tests {
             class MyFiber < Fiber
             end
         "#,
+        );
+    }
+
+    /// A fiber that a kill unwinds to its end hands its resumer the value
+    /// of the last switch into it (CRuby's `cont.value` through
+    /// `rb_fiber_terminate`): the `resume` / `transfer` arguments, or what
+    /// a child yielded back to it — nil for a kill of the first
+    /// activation, whose arguments went to the block parameters (#2301).
+    #[test]
+    fn fiber_killed_resume_value() {
+        run_test_once(
+            r##"
+            res = []
+            j = Fiber.new { |x| Fiber.yield; Fiber.current.kill; :x }
+            j.resume(5)
+            res << j.resume(6)
+            f = Fiber.new { begin; Fiber.yield; ensure; Fiber.yield :in_ensure; end }
+            f.resume
+            f.kill
+            res << f.resume(42)
+            t = Fiber.new { Fiber.yield }
+            t.resume
+            Thread.new { t.kill rescue nil }.join
+            res << t.resume(7)
+            k = Fiber.new do
+              Fiber.yield
+            ensure
+              Fiber.new { Fiber.yield 1 }.resume
+            end
+            k.resume
+            res << k.kill.equal?(k)
+            a = Fiber.new { |x| Fiber.current.kill }
+            res << a.resume(9)
+            b = Fiber.new { Fiber.yield; Fiber.new { Fiber.yield 3 }.resume; Fiber.current.kill }
+            b.resume
+            res << b.resume(1)
+            c = Fiber.new { Fiber.yield; Fiber.current.kill }
+            c.resume
+            res << c.resume(1, 2)
+            root = Fiber.current
+            d = Fiber.new { root.transfer; Fiber.current.kill }
+            d.transfer
+            res << d.transfer(:tr)
+            GC.start
+            res
+            "##,
         );
     }
 }

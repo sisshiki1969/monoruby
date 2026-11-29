@@ -606,6 +606,25 @@ impl Lfp {
         self.meta().on_stack()
     }
 
+    ///
+    /// The heap copy of this stack frame, if `move_frame_to_heap` has
+    /// promoted it since this pointer was taken: the stack slot is left
+    /// as an invalidated tombstone whose control frame points at the
+    /// copy.
+    ///
+    /// ### safety
+    ///
+    /// *self* must be a frame that has not returned yet.
+    ///
+    pub(crate) unsafe fn promoted(self) -> Option<Lfp> {
+        if self.on_stack() && self.meta().invalidated() {
+            // SAFETY: a live stack frame has its CFP at `self + 16`.
+            Some(unsafe { self.cfp_unchecked().lfp() })
+        } else {
+            None
+        }
+    }
+
     fn frame_bytes(self) -> usize {
         LFP_SELF as usize + 8 * self.meta().reg_num() as usize
     }
