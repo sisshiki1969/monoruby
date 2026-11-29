@@ -3,6 +3,7 @@ use crate::codegen::jitgen::state::{Guarded, LinkMode};
 use super::*;
 
 pub(in crate::codegen) use method_call::RecvMissMode;
+pub(in crate::codegen::jitgen) use frameless_call::YieldHome;
 
 mod binary_op;
 mod dispatch;

@@ -199,6 +199,7 @@ impl Codegen {
             | AsmInst::YieldArrayExpand { .. }
             | AsmInst::SetupYieldFrame { .. }
             | AsmInst::YieldOuterLfp { .. }
+            | AsmInst::YieldWindowLfp { .. }
             | AsmInst::SpecializedCall { .. }
             | AsmInst::InlineCall { .. }
             | AsmInst::U64ToStack(..)

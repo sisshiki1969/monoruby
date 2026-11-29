@@ -1,0 +1,255 @@
+extern crate monoruby;
+use monoruby::tests::*;
+
+// Frameless iterators (`jitgen/compile/frameless_call.rs`, "Iterators"): a
+// method called with a literal block runs without a frame and yields to a
+// frameless block, whose home is found in the native frame.
+
+#[test]
+fn frameless_iterator_bodies() {
+    run_test(
+        r#"
+        def sum(a)
+          s = 0
+          a.each { |x| s += x }
+          s
+        end
+        def tsum(n)
+          s = 0
+          n.times { |i| s += i }
+          s
+        end
+        def widx(a)
+          s = 0
+          a.each_with_index { |x, i| s += x * i }
+          s
+        end
+        def mapit(a) = a.map { |x| x + 1 }
+        def upto_sum(a, b)
+          s = 0
+          a.upto(b) { |i| s += i }
+          s
+        end
+        class P
+          def initialize(a) = @a = a
+          def total
+            t = 0
+            @a.each { |x| t += x * 2 }
+            t
+          end
+        end
+        q = P.new([1, 2, 3])
+        res = []
+        100.times do |k|
+          res << sum([k, 1, 2]) << tsum(k % 7) << widx([k, 2, 3]) << mapit([k, 1])
+          res << upto_sum(k % 3, 5) << q.total
+        end
+        res
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_framed_home() {
+    // The iterator's caller is the framed frame the chain runs in: the
+    // block's home is that frame itself.
+    run_test(
+        r#"
+        s = 0
+        a = [1, 2, 3]
+        100.times do |k|
+          a.each { |x| s += x * k }
+          k.times { |i| s -= i }
+        end
+        s
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_nested() {
+    run_test(
+        r#"
+        def prod(a, b)
+          r = 0
+          a.each { |x| b.each { |y| r += x * y } }
+          r
+        end
+        def tri(n)
+          s = 0
+          n.times { |i| i.times { |j| s += j } }
+          s
+        end
+        res = []
+        100.times do |k|
+          res << prod([1, k % 3], [2, 3]) << tri(k % 6)
+        end
+        res
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_float_args() {
+    run_test(
+        r#"
+        def scale(a, f)
+          s = 0.0
+          a.each { |x| s += x * f }
+          s
+        end
+        t = 0.0
+        100.times do |k|
+          t += scale([1, 2, 3], k * 0.5)
+        end
+        t
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_deopt_after_side_effect() {
+    // The block has written the caller's local when a guard in it fails:
+    // the iterator and the block are resumed in the interpreter, the
+    // iterator yielding to the same block.
+    run_test(
+        r#"
+        def sum(a)
+          s = 0
+          n = 0
+          a.each { |x| n += 1; s += x }
+          [s, n]
+        end
+        res = []
+        100.times do |k|
+          res << sum(k < 80 ? [1, 2, 3] : [1, 2.5, 3])
+        end
+        res
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_error_in_block() {
+    run_test(
+        r#"
+        def divall(a, d)
+          s = 0
+          a.each { |x| s += x / d }
+          s
+        rescue ZeroDivisionError => e
+          # CRuby has a frame for `Integer#/` too.
+          [e.class, e.message, e.backtrace_locations.map(&:label).grep(/divall|each/).first(3)]
+        end
+        res = []
+        100.times do |k|
+          res << divall([6, 12, 18], k % 4)
+        end
+        res
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_polls_for_collection() {
+    // Allocation in the block arms the collection lane: the iterator's loop
+    // head leaves for the interpreter, which finishes the call yielding to
+    // the block.
+    run_test_once(
+        r#"
+        def build(n)
+          a = nil
+          c = 0
+          n.times { |i| a = [i, [i, i]]; c += a.size }
+          [a, c]
+        end
+        def run
+          r = nil
+          k = 0
+          while k < 20000
+            r = build(50)
+            k += 1
+          end
+          r
+        end
+        run
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_thread_raise() {
+    run_test_once(
+        r#"
+        def spin(lim)
+          i = 0
+          lim.times { |x| i += x & 1 }
+          i
+        end
+        def outer(lim) = spin(lim)
+        100.times { outer(100) }
+        ready = false
+        t = Thread.new do
+          begin
+            ready = true
+            outer(1 << 60)
+          rescue => e
+            [e.class, e.message, e.backtrace_locations.map(&:label).include?("Object#spin")]
+          end
+        end
+        Thread.pass until ready
+        sleep 0.05
+        t.raise(RuntimeError, "stop")
+        t.value
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_break_and_enum() {
+    // A block that breaks stays framed; an iterator without a block
+    // returns its Enumerator.
+    run_test(
+        r#"
+        def first_big(a)
+          r = nil
+          a.each { |x| if x > 2 then r = x; break end }
+          r
+        end
+        def plain(a) = a.each.next
+        res = []
+        100.times do |k|
+          res << first_big([1, k % 5, 4]) << plain([k])
+        end
+        res
+        "#,
+    );
+}
+
+#[test]
+fn frameless_iterator_outer_float_in_register() {
+    // The owner of the float the block accumulates into is itself
+    // frameless, and keeps it in a register across the iterator: the
+    // block's write-through goes to the owner's save area, below the
+    // native frame's own.
+    run_test(
+        r#"
+        def acc(a, f, flag)
+          s = f
+          a.each do |x|
+            s = s * 1.5
+            next if flag
+            s = 0
+          end
+          s
+        end
+        r = []
+        i = 0
+        while i < 100
+          r << acc([1, 2], i * 0.25 + 0.0, i % 3 != 0)
+          i += 1
+        end
+        r
+        "#,
+    );
+}

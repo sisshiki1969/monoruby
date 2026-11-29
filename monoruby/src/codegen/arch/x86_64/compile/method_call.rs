@@ -441,6 +441,19 @@ impl Codegen {
         }
     }
 
+    /// `YieldWindowLfp`: rax <- the LFP of the frame being emitted, *up*
+    /// bytes up (the home of the block a frameless `yield` runs, when it
+    /// is a frame of this native frame's frameless chain), rdi <- its
+    /// `self`.
+    pub(in crate::codegen::jitgen) fn yield_window_lfp(&mut self, up: i32) {
+        let disp = fdisp() - up;
+        debug_assert!(disp >= 0);
+        monoasm! { &mut self.jit,
+            lea rax, [r14 - (disp)];
+            movq rdi, [rax - (LFP_SELF)];
+        }
+    }
+
     /// The call itself: enter the callee and record the return address under
     /// `evict`, so the following `ChainExit` can register this site for chain
     /// deopt. Store/frame-dependent target info is pre-resolved

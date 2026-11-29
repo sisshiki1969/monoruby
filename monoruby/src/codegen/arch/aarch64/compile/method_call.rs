@@ -1502,6 +1502,28 @@ impl Codegen {
         );
     }
 
+    /// `YieldWindowLfp`: x0 (rax) <- the LFP of the frame being emitted,
+    /// *up* bytes up (the home of the block a frameless `yield` runs, when
+    /// it is a frame of this native frame's frameless chain), x4 (rdi) <-
+    /// its `self`.
+    pub(in crate::codegen::jitgen) fn yield_window_lfp(&mut self, up: i32) {
+        let (rax, rdi) = (GP::Rax.a64().0, GP::Rdi.a64().0);
+        let disp = fdisp() - up;
+        debug_assert!(disp >= 0);
+        let disp = disp as u32;
+        if disp <= 4095 {
+            monoasm_arm64!(&mut self.jit, sub x(rax), x22, #(disp););
+        } else {
+            monoasm_arm64!(&mut self.jit,
+                mov x(rax), (disp as u64);
+                sub x(rax), x22, x(rax);
+            );
+        }
+        monoasm_arm64!(&mut self.jit,
+            ldur x(rdi), [x(rax), #(-(LFP_SELF as i32))];
+        );
+    }
+
     /// `RestKw`: call `correct_rest_kw(&table, lfp)`, which reads the slots
     /// the table lists and returns the `**kwrest` Hash in x0. The table of
     /// (name: i32, slot-id: i32) pairs, terminated by (0, 0), was laid down

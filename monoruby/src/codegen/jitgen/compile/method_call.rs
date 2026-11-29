@@ -1662,7 +1662,16 @@ impl<'a> JitContext<'a> {
                 // ever end in a call, which no frameless body may make, so
                 // every level of it would be compiled only to be rolled
                 // back.
+                //
+                // A loop-carrying callee is not tried here but below, only
+                // where it would be specialized anyway: its body costs a
+                // fixpoint per copy, and copying it into every call site
+                // of a unit multiplied the compile of a unit that calls it
+                // at a hundred sites (ruby-lsp's `Loader#load_nodes` and its
+                // `load_varuint`) by ten.
+                let callee_loops = self.store[iseq].bb_info.has_loop();
                 if recv_class_proven
+                    && !callee_loops
                     && !self.in_dispatch_arm()
                     && !callee_forwards_block
                     && !self.iseq_on_specialization_stack(iseq)
@@ -1824,6 +1833,16 @@ impl<'a> JitContext<'a> {
                     // See `callee_forwards_block` at the entry.
                     && !callee_forwards_block
                 {
+                    // The loop-carrying callee's frameless attempt (see the
+                    // gate above).
+                    if callee_loops
+                        && !callee_in_unit
+                        && frameless_call::eligible(&self.store, func_id, iseq, callid)
+                        && let Some(res) =
+                            self.try_frameless_iseq(state, ir, callid, recv_class, func_id, iseq)
+                    {
+                        return Ok(res);
+                    }
                     self.pending_given_symbol = symbol_block;
                     let res = self.specialized_iseq(
                         state,
@@ -2551,6 +2570,10 @@ impl<'a> JitContext<'a> {
                     && !self.in_dispatch_arm()
                     && !self.frameless_refused(init_iseq)
                     && !self.iseq_on_specialization_stack(init_iseq)
+                    // An `initialize` that yields to the block of `new`
+                    // stays framed: its frame would find the block one
+                    // frame further up than the `Class#new` it folds.
+                    && self.store[init_callid].block_fid.is_none()
                     && frameless_call::eligible(&self.store, init_fid, init_iseq, init_callid) =>
             {
                 InitPlan::Frameless(init_callid, init_iseq)
@@ -2854,7 +2877,10 @@ impl<'a> JitContext<'a> {
         } else {
             JitArgumentInfo::default()
         };
-        let float_args = self.plan_float_args(state, &mut args_info, fid, callid, frameless);
+        // A frameless iterator's block reaches this frame's locals, as a
+        // framed callee's does.
+        let leaves_locals = frameless && self.store[callid].block_fid.is_none();
+        let float_args = self.plan_float_args(state, &mut args_info, fid, callid, leaves_locals);
         // What this frame is holding as a constant on the way in. The
         // callee's compile may take some of those claims away — its block
         // stores into our frame, and `store_dynvar` says so — and a claim

@@ -1579,6 +1579,7 @@ impl Codegen {
                 redo,
                 using_fpr,
                 spec,
+                block_handler,
             } => {
                 let redo = self.deopt_label(labels, redo, DeoptCause::Static("inline redo"));
                 let replay = spec.into_replay(frame.base_stack_offset);
@@ -1594,6 +1595,7 @@ impl Codegen {
                             redo,
                             using_fpr,
                             replay,
+                            block_handler,
                             class_version,
                         );
                     },
@@ -1637,6 +1639,16 @@ impl Codegen {
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
                         cg.yield_outer_lfp(outer);
+                    },
+                );
+            }
+            AsmInst::YieldWindowLfp { up } => {
+                self.lower_via_inline(
+                    store,
+                    labels,
+                    frame.base_stack_offset,
+                    move |cg, _, _, _| {
+                        cg.yield_window_lfp(up);
                     },
                 );
             }

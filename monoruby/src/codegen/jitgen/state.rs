@@ -833,6 +833,7 @@ impl ChainSurrender {
                 // reads it at resolve).
                 callee: *owner,
                 fpr,
+                windowed: None,
             },
             offset: crate::codegen::jitgen::DynVarOffset::Hint {
                 ids: ids.clone(),
