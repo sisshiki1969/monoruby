@@ -264,9 +264,15 @@ class Range
     end
     # String ranges convert the argument with #to_str first (CRuby's
     # rb_check_string_type in rb_str_include_range_p).
-    if b.is_a?(String) && e.is_a?(String) && !val.is_a?(String)
-      val = __check_str(val)
-      return false if val.nil?
+    if b.is_a?(String) && e.is_a?(String)
+      unless val.is_a?(String)
+        val = __check_str(val)
+        return false if val.nil?
+      end
+      # One-character endpoints are compared, not walked
+      # (`rb_str_include_range_p`'s short cut).
+      fast = __str_include_char_q(val)
+      return fast unless fast.nil?
     end
     # Both endpoints present and non-linear: `range_include` gives up
     # and calls super, `Enumerable#include?`, which walks `each` — and
