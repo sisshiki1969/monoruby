@@ -639,9 +639,6 @@ pub struct Globals {
     /// `Kernel#trace_var` hooks: per global-variable name, the commands
     /// (Procs or Strings) fired after each Ruby-level assignment.
     pub(crate) gvar_traces: std::collections::HashMap<IdentId, Vec<Value>>,
-    /// The fiber scheduler installed by `Fiber.set_scheduler` (monoruby
-    /// keeps one per process).
-    pub(crate) fiber_scheduler: Option<Value>,
     /// The exact Integer the next `srand` reports as the previous seed.
     pub(crate) random_seed_obj: Value,
     /// Every root Fiber object ever materialized (`Fiber.current` at a
@@ -987,9 +984,6 @@ impl alloc::GC<RValue> for Globals {
             .values()
             .flatten()
             .for_each(|v| v.mark(alloc));
-        if let Some(v) = &self.fiber_scheduler {
-            v.mark(alloc);
-        }
         for v in &self.root_fiber_objs {
             v.mark(alloc);
         }
@@ -1284,7 +1278,6 @@ impl Globals {
             loading_features: std::collections::HashMap::default(),
             ext: crate::ext::ExtState::default(),
             gvar_traces: std::collections::HashMap::default(),
-            fiber_scheduler: None,
             random_seed_obj: Value::integer(0),
             root_fiber_objs: vec![],
             symbol_names: HashMap::default(),

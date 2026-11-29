@@ -1111,9 +1111,11 @@ fn flush_pending_unblocks(vm: &mut Executor, globals: &mut Globals) {
         let Some((joiner, fiber)) = SCHEDULER.with(|s| s.borrow_mut().pending_unblocks.pop()) else {
             return;
         };
-        let Some(scheduler) = globals.fiber_scheduler else {
-            SCHEDULER.with(|s| s.borrow_mut().pending_unblocks.clear());
-            return;
+        // The scheduler the joining thread blocked through: CRuby's
+        // `rb_threadptr_join_list_wakeup` asks the waiter's thread. One
+        // that has gone (closed, or replaced) leaves nothing to answer.
+        let Some(scheduler) = joiner.as_thread_inner().fiber_scheduler else {
+            continue;
         };
         let _ = vm.invoke_method_inner(
             globals,
@@ -1143,11 +1145,24 @@ fn flush_pending_unblocks(vm: &mut Executor, globals: &mut Globals) {
 /// pending on the executor; it is held aside — rooted, since it may be
 /// the only reference to its exception object — while the hooks run and
 /// restored after (#1880). An error a hook raises is dropped.
-fn thread_body_exit(vm: &mut Executor, globals: &mut Globals, ret: u64) -> u64 {
+///
+/// First of all the thread's fiber scheduler is closed, as
+/// `thread_start_func_2` does with `rb_fiber_scheduler_set(Qnil)` right
+/// after the body: an exception from that close becomes the thread's
+/// terminating exception, in place of the body's result or error.
+fn thread_body_exit(vm: &mut Executor, globals: &mut Globals, mut ret: u64) -> u64 {
     vm.with_temp_scope(|vm| {
         if ret != 0 {
             vm.temp_push(Value::from_u64(ret));
-        } else {
+        }
+        if let Err(err) =
+            vm.with_pending_error_held(|vm| crate::builtins::close_scheduler(vm, globals))
+        {
+            vm.discard_error();
+            vm.set_error(err);
+            ret = 0;
+        }
+        if ret == 0 {
             render_exception_report(vm, globals);
         }
         vm.with_pending_error_held(|vm| run_thread_exit_hooks(vm, globals));
@@ -1217,17 +1232,19 @@ fn run_thread_exit_hooks(vm: &mut Executor, globals: &mut Globals) {
         let mut thread = thread;
         std::mem::take(&mut thread.as_thread_inner_mut().fiber_joiners)
     };
-    if let Some(scheduler) = globals.fiber_scheduler {
-        for (joiner, fiber) in joiners {
-            let _ = vm.invoke_method_inner(
-                globals,
-                IdentId::get_id("unblock"),
-                scheduler,
-                &[joiner, fiber],
-                None,
-                None,
-            );
-        }
+    for (joiner, fiber) in joiners {
+        // The joining thread's scheduler (see `flush_pending_unblocks`).
+        let Some(scheduler) = joiner.as_thread_inner().fiber_scheduler else {
+            continue;
+        };
+        let _ = vm.invoke_method_inner(
+            globals,
+            IdentId::get_id("unblock"),
+            scheduler,
+            &[joiner, fiber],
+            None,
+            None,
+        );
     }
 }
 

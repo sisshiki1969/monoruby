@@ -2653,7 +2653,7 @@ pub(crate) fn scheduler_wait_fd(
     if vm.is_fiber_blocking() {
         return Ok(false);
     }
-    let Some(scheduler) = globals.fiber_scheduler else {
+    let Some(scheduler) = crate::builtins::thread_fiber_scheduler(vm) else {
         return Ok(false);
     };
     let mut mask: i64 = 0;
@@ -7901,7 +7901,7 @@ fn scheduler_io_wait(
     if vm.is_fiber_blocking() {
         return Ok(None);
     }
-    let Some(scheduler) = globals.fiber_scheduler else {
+    let Some(scheduler) = crate::builtins::thread_fiber_scheduler(vm) else {
         return Ok(None);
     };
     let args = [io, Value::integer(events), timeout.unwrap_or_default()];

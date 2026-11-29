@@ -58,6 +58,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(THREAD_CLASS, "stop?", thread_stop_p, 0);
     globals.define_builtin_func(THREAD_CLASS, "wakeup", thread_wakeup, 0);
     globals.define_builtin_func(THREAD_CLASS, "__wakeup_permit", thread_wakeup_permit, 0);
+    globals.define_builtin_func(THREAD_CLASS, "__fiber_scheduler", thread_fiber_scheduler, 0);
     globals.define_builtin_func(THREAD_CLASS, "run", thread_run, 0);
     globals.define_builtin_func_with_kw(THREAD_CLASS, "raise", thread_raise, 0, 3, false, &["cause"], true);
     globals.define_builtin_func(THREAD_CLASS, "kill", thread_kill, 0);
@@ -772,7 +773,7 @@ fn join(
     timeout: Option<std::time::Duration>,
 ) -> Result<bool> {
     if !vm.is_fiber_blocking()
-        && let Some(scheduler) = globals.fiber_scheduler
+        && let Some(scheduler) = crate::builtins::thread_fiber_scheduler(vm)
     {
         return join_through_scheduler(vm, globals, target, scheduler, timeout);
     }
@@ -984,6 +985,21 @@ fn thread_backtrace(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytec
 #[monoruby_builtin]
 fn thread_alive(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     Ok(Value::bool(!lfp.self_val().as_thread_inner().is_dead()))
+}
+
+///
+/// `Thread#__fiber_scheduler`: the thread's fiber scheduler (nil when it
+/// has none), which a waiter it left in a Mutex's or a
+/// ConditionVariable's list is woken through (`SchedulerWaiter`).
+#[monoruby_builtin]
+fn thread_fiber_scheduler(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let thread = lfp.self_val();
+    Ok(thread.as_thread_inner().fiber_scheduler.unwrap_or_default())
 }
 
 ///
