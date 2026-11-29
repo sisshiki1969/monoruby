@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-2a77a8d4.js";
+            window.path_to_searchindex_js = "../searchindex-9ef8fb73.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1221,7 +1221,17 @@ gem home の <code>host_extensions/&lt;platform&gt;/&lt;gem&gt;-&lt;version&gt;/
 1 度だけ警告し、元の LoadError を返す。extconf と make は
 <code>Bundler.with_unbundled_env</code> の中で走る（子の monoruby が
 <code>-rbundler/setup</code> でベンチのバンドルを立ち上げないように）。
-<code>bin/test-gems</code> の「the host-installed extension is rebuilt for monoruby」（もと <code>tests/mkmf.rs</code> の <code>host_installed_gem_extension_is_rebuilt</code>）。</li>
+<code>bin/test-gems</code> の「the host-installed extension is rebuilt for monoruby」（もと <code>tests/mkmf.rs</code> の <code>host_installed_gem_extension_is_rebuilt</code>）。
+<code>--disable-gems</code> でも、プログラムが自分で <code>require "rubygems"</code> した後
+（<code>Gem</code> が定義されている）なら建て直す。テストハーネス
+（<code>Globals::new_test</code> は <code>no_gems</code>）がこれに当たる。ただしハーネスの中では
+<code>Gem.ruby</code> がテストの実行ファイルなので extconf を走らせられず、
+<code>gem_tests</code> の msgpack / yajl-ruby / strptime のテストは本物のバイナリで先に
+建てておく（<code>prebuild_host_extension</code>）。この 3 gem は stand-in
+（<code>gem/msgpack/msgpack.rb</code> などの Ruby 実装）を消し、この経路で本物の
+C 拡張を使うようにした: 生成側（<code>pack</code> / <code>encode</code> / <code>Strftime#exec</code>）は
+C 拡張が 3〜4 倍速く、遅くなったのは msgpack の <code>unpack</code>（1.2 倍）だけ
+だった（<code>reports/cext_stub_inventory_2026-11-29.md</code>）。</li>
 <li><strong>alloc 関数が self を覚える</strong>（liquid-c の <code>body-&gt;self</code>）: 遅延 alloc
 （§3.7）は一時オブジェクトに alloc 関数を走らせて記録を本物に移すので、
 記録の中に保存された <code>self</code> が一時オブジェクトを指していた。alloc 関数の
