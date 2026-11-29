@@ -206,6 +206,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(HASH_CLASS, "keys", keys, 0);
     globals.define_builtin_func_rest(HASH_CLASS, "merge", merge);
     globals.define_builtin_funcs_rest(HASH_CLASS, "merge!", &["update"], merge_);
+    globals.define_builtin_func(HASH_CLASS, "__merge_kwd", merge_kwd, 1);
     globals.define_builtin_inline_funcs(
         HASH_CLASS,
         "size",
@@ -2977,6 +2978,23 @@ fn merge_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     })
 }
 
+///
+/// `{.., **other, ..}` in a Hash literal: merge one `**` operand into the
+/// literal's Hash (CRuby's `core#hash_merge_kwd`). Not `merge!`: a
+/// redefined `Hash#merge!` is not called, and one operand needs no
+/// argument Array. A `nil` operand never gets here (the bytecode skips it).
+///
+#[monoruby_builtin]
+fn merge_kwd(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let h = lfp.self_val().as_hash_mut(&globals.store)?;
+    vm.with_temp_scope(|vm| {
+        let other = lfp.arg(0).coerce_to_hash(vm, globals)?;
+        vm.temp_push(other.as_val());
+        aset_pairs(h, other, vm, globals)?;
+        Ok(lfp.self_val())
+    })
+}
+
 /// `rb_hash_update` for one operand: store the pairs of `other` into
 /// `dst`, a key both have going in with what `block` answers for it (the
 /// key, `dst`'s value, `other`'s value). Both must be rooted.
@@ -5675,6 +5693,43 @@ mod tests {
         end
         "##,
         ]);
+    }
+
+    #[test]
+    fn hash_literal_splat_merges_without_merge_bang() {
+        // `{**h}` merges like CRuby's `core#hash_merge_kwd`: a redefined
+        // `Hash#merge!` is not called (#2284), `to_hash` converts a
+        // non-Hash operand, `nil` contributes nothing, and later entries
+        // overwrite earlier ones.
+        run_test_with_prelude(
+            r#"
+            o = Object.new
+            def o.to_hash = {z: 9}
+            res = [{**H}, {x: 0, **H, b: 3}, {**o}, {x: 1, **nil}, {a: 0, **H}]
+            res << $merged
+            res
+            "#,
+            r#"
+            $merged = 0
+            class Hash
+              alias __orig_merge! merge!
+              def merge!(*a)
+                $merged += 1
+                __orig_merge!(*a)
+              end
+            end
+            H = {a: 1, b: 2}
+            "#,
+        );
+        run_test_error("{**1}");
+        run_test(
+            r#"
+            h = {a: 1}
+            x = {**h, b: 2}
+            x[:a] = 7
+            [h, x, {**h}.equal?(h)]
+            "#,
+        );
     }
 
     #[test]

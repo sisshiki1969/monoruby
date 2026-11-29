@@ -1987,7 +1987,7 @@ impl<'a> BytecodeGen<'a> {
         //   pairs[0..p0], splat0, pairs[p0..p1], splat1, …, pairs[p(n-1)..]
         let total_pairs = nodes.len();
         let positions: Vec<usize> = splat.iter().map(|(p, _)| *p).collect();
-        let merge_id = IdentId::get_id("merge!");
+        let merge_id = IdentId::get_id("__merge_kwd");
         let old_reg = self.temp;
         let hash: BcReg = self.push().into();
         let base = self.temp;
@@ -1997,9 +1997,10 @@ impl<'a> BytecodeGen<'a> {
         self.emit_hash_pairs(hash, &mut iter, positions[0], true, base, loc)?;
         for (j, (pos, snode)) in splat.into_iter().enumerate() {
             // Merge the `**` operand. A nil operand contributes nothing
-            // (`{a: 1, **nil}` == `{a: 1}`), so guard `merge!` with a nil
+            // (`{a: 1, **nil}` == `{a: 1}`), so guard the merge with a nil
             // check; a non-nil, non-Hash operand still raises via
-            // `merge!` / `#to_hash`.
+            // `#to_hash`. `Hash#__merge_kwd` is CRuby's `hash_merge_kwd`:
+            // not `merge!`, which may be redefined and takes `*others`.
             let old_reg2 = self.temp;
             let splat_arg = self.sp();
             self.push_expr(snode)?;
