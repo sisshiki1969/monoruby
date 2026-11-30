@@ -3382,6 +3382,7 @@ impl Store {
             params,
             body: deref!(body),
             loc,
+            lvar,
             ..
         } = info;
         let mut args_names = vec![];
@@ -3549,6 +3550,7 @@ impl Store {
             optional_info,
             for_param_info,
             loc,
+            lvar.table.0,
         );
         Ok(compile_info)
     }

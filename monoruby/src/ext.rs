@@ -590,6 +590,24 @@ pub(crate) fn is_extension_path(path: &Path) -> bool {
             .is_some_and(|dir| search_dirs().iter().any(|d| same(d, dir)))
 }
 
+/// The directories `find_extension` searches, canonicalized — monoruby's
+/// own extension dirs, whose C-API `.so`s (`openssl.so`, …) back a
+/// stand-in rather than replace it. Compare with [`in_extension_dirs`].
+pub(crate) fn extension_dirs() -> Vec<PathBuf> {
+    search_dirs()
+        .into_iter()
+        .map(|d| d.canonicalize().unwrap_or(d))
+        .collect()
+}
+
+/// Whether `dir` is one of `dirs` (from [`extension_dirs`]). Only a `dir`
+/// with the same last component as one of them is canonicalized.
+pub(crate) fn in_extension_dirs(dirs: &[PathBuf], dir: &Path) -> bool {
+    dirs.iter().any(|d| {
+        d == dir || (d.file_name() == dir.file_name() && dir.canonicalize().is_ok_and(|c| &c == d))
+    })
+}
+
 /// `Init_<name>`, `name` being the file stem without its `lib` prefix,
 /// with `-` as `_` (a crate named `foo-bar` builds `libfoo_bar.so`).
 fn init_symbol(path: &Path) -> String {

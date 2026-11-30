@@ -40,7 +40,7 @@ module Gem
         dir = cache_dir(spec)
         target = File.join(dir, rel)
         unless built?(dir, spec) && File.exist?(target)
-          unless build_into(dir, spec)
+          unless with_own_load_path { build_into(dir, spec) }
             @failed[so_path] = true
             return nil
           end
@@ -126,6 +126,29 @@ module Gem
           ensure
             FileUtils.rm_rf(work)
           end
+        end
+      end
+
+      # The build needs monoruby's own library (its rubygems, rbconfig,
+      # fileutils), but the require that got here may run with a narrowed
+      # `$LOAD_PATH`: bootsnap loads msgpack inside
+      # `Bootsnap::ExplicitRequire.with_gems`, which leaves only that gem's
+      # paths and `RbConfig::CONFIG["rubylibdir"]` — the host CRuby's
+      # library, whose `rubygems/ext` then loads in place of monoruby's and
+      # finds no `rbconfig`. Put the install root's directories back in
+      # front for the duration.
+      def with_own_load_path
+        root = File.dirname(RbConfig::CONFIG["rubyhdrdir"])
+        lib = File.join(root, "lib")
+        own = [lib, File.join(lib, RbConfig::CONFIG["arch"]), File.join(root, "ext")]
+        missing = own - $LOAD_PATH
+        return yield if missing.empty?
+        saved = $LOAD_PATH.dup
+        $LOAD_PATH.unshift(*missing)
+        begin
+          yield
+        ensure
+          $LOAD_PATH.replace(saved)
         end
       end
 

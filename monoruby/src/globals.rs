@@ -1447,10 +1447,19 @@ impl Globals {
         // alongside the generic one; mirror that here so a bare
         // `require "rbconfig/sizeof"` resolves to the arch-specific stub
         // (`ruby_platform()` — the same string vendored as the subdir name).
+        //
+        // The install root's `ext/` follows: the C extensions monoruby
+        // builds (`openssl.so`, `etc.so`, ...) live there, as CRuby's live
+        // in its archdir on `$LOAD_PATH`. `require` finds them there
+        // without it (`ext::find_extension`), but code that resolves a
+        // feature by scanning `$LOAD_PATH` itself — bootsnap's load-path
+        // cache — would otherwise meet the host CRuby's archdir (from the
+        // probe cache, below) first and load its `openssl.so`.
         let monoruby_lib = install_root().join("lib");
         let monoruby_arch_lib = monoruby_lib.join(ruby_platform());
+        let monoruby_ext = install_root().join("ext");
         globals.extend_load_path(
-            [&monoruby_lib, &monoruby_arch_lib]
+            [&monoruby_lib, &monoruby_arch_lib, &monoruby_ext]
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned()),
         );

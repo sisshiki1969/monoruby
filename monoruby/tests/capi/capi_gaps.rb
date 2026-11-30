@@ -61,3 +61,5 @@ p r.check
 r.freeze
 p r.check
 p G::SelfRef.allocate.check
+# bootsnap / io-console: ruby/config.h's DLEXT family, InitVM
+p G.dlext
