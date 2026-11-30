@@ -220,7 +220,7 @@ class Enumerator
       end
       # What the call that made the sequence answers with a block:
       # `1.step(7, 3) { }` is 1.
-      (r = @__receiver).nil? ? self : r
+      (r = __seq_receiver).nil? ? self : r
     else
       __with_index(i, &block)
     end
@@ -255,7 +255,7 @@ class Enumerator
         yield x, i
         i += 1
       end
-      (r = @__receiver).nil? ? self : r
+      (r = __seq_receiver).nil? ? self : r
     else
       __with_index(0, &block)
     end

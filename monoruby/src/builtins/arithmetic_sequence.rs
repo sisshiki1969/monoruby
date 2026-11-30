@@ -50,6 +50,18 @@ pub(super) fn init(globals: &mut Globals) {
         arithmetic_sequence_build,
         4,
     );
+    globals.define_builtin_func_with(
+        ARITHMETIC_SEQUENCE_CLASS,
+        "__set_origin",
+        set_origin,
+        3,
+        4,
+        false,
+    );
+    globals.define_private_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__origin", origin, 0);
+    globals.define_private_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__seq_receiver", seq_receiver, 0);
+    globals.define_private_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__cached_enum", cached_enum, 1);
+    globals.define_private_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__cache_enum", cache_enum, 2);
     globals.define_builtin_inline_func(
         ARITHMETIC_SEQUENCE_CLASS,
         "begin",
@@ -987,6 +999,73 @@ fn format_oob(b: Value, e: Value, s: Value, excl: bool) -> String {
         render(e),
         render(s)
     )
+}
+
+
+///
+/// `__set_origin(receiver, meth, args, kw = nil)`: record how the
+/// sequence was made, which is all `#inspect` reports — `1.step(10)`
+/// prints `(1.step(10))`, `(1..10).step` prints `((1..10).step)` — and
+/// what `__source_enum` calls. CRuby keeps the same fields (`receiver`,
+/// `meth`, `arguments`) on the object. Called by `Numeric#step` /
+/// `Range#step` / `Range#%`; answers self.
+#[monoruby_builtin]
+fn set_origin(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let mut self_ = lfp.self_val();
+    let aux = self_.as_arithmetic_sequence_inner_mut().aux_mut();
+    aux.receiver = lfp.arg(0);
+    aux.meth = lfp.arg(1);
+    aux.args = lfp.arg(2);
+    aux.kw = lfp.try_arg(3).unwrap_or_default();
+    Ok(self_)
+}
+
+/// `__origin`: `[receiver, meth, args, kw]`, or nil when none was
+/// recorded.
+#[monoruby_builtin]
+fn origin(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_ = lfp.self_val();
+    let inner = self_.as_arithmetic_sequence_inner();
+    Ok(match inner.aux() {
+        Some(aux) if !aux.receiver.is_nil() => {
+            Value::array_from_vec(vec![aux.receiver, aux.meth, aux.args, aux.kw])
+        }
+        _ => Value::nil(),
+    })
+}
+
+/// `__seq_receiver`: the recorded receiver, or nil — what
+/// `with_index` / `each_with_index` with a block answer when they
+/// iterate the sequence itself (builtins/enumerator.rb).
+#[monoruby_builtin]
+fn seq_receiver(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(lfp.self_val().as_arithmetic_sequence_inner().receiver().unwrap_or_default())
+}
+
+/// `__cached_enum(source)`: the Enumerator `__source_enum` (*source*)
+/// or `__enum` built, nil before it has.
+#[monoruby_builtin]
+fn cached_enum(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_ = lfp.self_val();
+    Ok(self_
+        .as_arithmetic_sequence_inner()
+        .cached_enum(lfp.arg(0).as_bool())
+        .unwrap_or_default())
+}
+
+/// `__cache_enum(source, enum)`: keep *enum* as that Enumerator; answers
+/// it.
+#[monoruby_builtin]
+fn cache_enum(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let mut self_ = lfp.self_val();
+    let e = lfp.arg(1);
+    let aux = self_.as_arithmetic_sequence_inner_mut().aux_mut();
+    if lfp.arg(0).as_bool() {
+        aux.source_enum = Some(e);
+    } else {
+        aux.each_enum = Some(e);
+    }
+    Ok(e)
 }
 
 #[cfg(test)]

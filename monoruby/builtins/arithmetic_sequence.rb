@@ -1,5 +1,3 @@
-# monoruby-hidden-ivars: true
-#
 # Enumerator::ArithmeticSequence is the value `Numeric#step` and
 # `Range#step` (and `Range#%`) return when called without a block:
 # a thin holder for `(begin, end, step, exclude_end?)` that
@@ -18,28 +16,16 @@
 # `size`, `first`, `last` — are Rust builtins (see
 # `src/builtins/arithmetic_sequence.rs`). What remains here is
 # inspect / to_a / each — Ruby-level conveniences that don't benefit from
-# native code. The origin `#inspect` reports is kept in hidden instance
-# variables (doc/hidden_ivars.md): CRuby keeps it in the C struct.
+# native code. The origin `#inspect` reports (`__set_origin`) and the
+# Enumerators built on demand are kept in the payload too, as CRuby keeps
+# them in the C struct.
 class Enumerator
   class ArithmeticSequence
-    # Records how the sequence was produced, which is all `#inspect`
-    # reports: `1.step(10)` prints `(1.step(10))` while `(1..10).step`
-    # prints `((1..10).step)` even though both describe 1, 2, … 10.
-    # CRuby keeps the same three fields (`receiver`, `meth`, `arguments`)
-    # on the object. Called by `Numeric#step` / `Range#step` / `Range#%`.
-    def __set_origin(receiver, meth, args, kw = nil)
-      @__receiver = receiver
-      @__meth = meth
-      @__args = args
-      @__kw = kw
-      self
-    end
-
     # CRuby's `arith_seq_inspect`: `(<receiver>.<meth>(<args>))`, with the
     # receiver parenthesised when it is a Range.
     def inspect
-      recv = @__receiver
-      if recv.nil?
+      origin = __origin
+      if origin.nil?
         # No recorded origin (an ArithmeticSequence built by some other
         # route): fall back to the canonical Range-step spelling.
         b = self.begin
@@ -54,12 +40,13 @@ class Enumerator
       # The receiver and the keyword values are shown by `to_s`
       # (`"%"PRIsVALUE`), the positional arguments by `inspect`:
       # `(1/1.step(to: 3, by: 2/1))` but `(1.step((3/1)))`.
+      recv, meth, args, kw = origin
       body = recv.is_a?(Range) ? "(#{recv})" : "#{recv}"
-      out = "(#{body}.#{@__meth}"
-      shown = (@__args || []).map { |a| a.inspect }
+      out = "(#{body}.#{meth}"
+      shown = (args || []).map { |a| a.inspect }
       # Keywords are shown as written, in the order written:
       # `(1.step(by: 2, to: 10))`, and `(1.step(to: ))` for a nil.
-      @__kw&.each { |k, v| shown << "#{k}: #{v}" }
+      kw&.each { |k, v| shown << "#{k}: #{v}" }
       out = out + "(#{shown.join(', ')})" unless shown.empty?
       __sprintf_repr(out + ")")
     end
@@ -186,7 +173,7 @@ class Enumerator
     # External iteration (`next`, `peek`, `rewind`, …, Enumerator's own)
     # runs over the sequence's `#each`.
     def __enum
-      @__enum ||= to_enum(:each) { size }
+      __cached_enum(false) || __cache_enum(false, to_enum(:each) { size })
     end
 
     # Enumerator's iterators (`with_index`, `with_object`,
@@ -194,13 +181,17 @@ class Enumerator
     # `1.step(10, 3) { … }`, `(..3).step(1) { … }` — as CRuby's do with
     # the receiver, method and arguments an Enumerator records.
     def __source_enum
-      @__source_enum ||=
-        if @__receiver.nil?
-          to_enum(:each) { size }
-        else
-          seq = self
-          @__receiver.to_enum(@__meth, *(@__args || []), **(@__kw || {})) { seq.size }
-        end
+      cached = __cached_enum(true)
+      return cached if cached
+      origin = __origin
+      e = if origin.nil?
+        to_enum(:each) { size }
+      else
+        recv, meth, args, kw = origin
+        seq = self
+        recv.to_enum(meth, *(args || []), **(kw || {})) { seq.size }
+      end
+      __cache_enum(true, e)
     end
 
     # CRuby's `num_idiv`: the floored quotient as an Integer.
