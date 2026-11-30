@@ -2261,6 +2261,32 @@ impl<'a> JitContext<'a> {
             .count()
     }
 
+    /// Where the home of the block a `yield` of the current frame runs is,
+    /// at run time, for a frameless `yield` (`compile/frameless_call.rs`):
+    /// *outer* is the block's `JitBlockInfo::outer`, the specialization
+    /// stack distance from the current frame to its home.
+    ///
+    /// Every frame above the innermost framed one is frameless (a
+    /// frameless body pushes no frame), so a home below that frame is
+    /// reached through the control-frame chain, that many hops up from the
+    /// current control frame (which is the innermost framed frame's), and
+    /// any other home sits in the native frame being emitted, at the sum
+    /// of the window displacements between the current frame and it.
+    pub(super) fn yield_home(&self, outer: usize) -> super::compile::YieldHome {
+        let top = self.stack_frame.len() - 1;
+        let home = top - outer;
+        let framed = top - self.frameless_chain_len();
+        if home < framed {
+            super::compile::YieldHome::Cfp(framed - home)
+        } else {
+            let up: usize = self.stack_frame[home..top]
+                .iter()
+                .map(|f| f.base_stack_offset)
+                .sum();
+            super::compile::YieldHome::Window(up as i32)
+        }
+    }
+
     /// Whether `iseq_id` is already one of the frames of this compilation
     /// unit, i.e. specializing a call to it now would inline a method into
     /// itself. A call without a block to a method already in the unit is
@@ -2405,6 +2431,30 @@ impl<'a> JitContext<'a> {
             owner,
             callee,
             fpr,
+            windowed: self.windowed_owner(pos),
+        })
+    }
+
+    ///
+    /// `OuterFprHome::Hint::windowed` for the frame at stack position
+    /// *pos*: `None` when it is framed.
+    ///
+    fn windowed_owner(&self, pos: usize) -> Option<super::asmir::WindowedOwner> {
+        let mut p = pos;
+        let mut windows = vec![];
+        let mut deltas = 0;
+        while self.stack_frame[p].asm_info.frameless {
+            windows.push(self.stack_frame[p].specialized_id);
+            deltas += self.stack_frame[p - 1].base_stack_offset;
+            p -= 1;
+        }
+        if windows.is_empty() {
+            return None;
+        }
+        Some(super::asmir::WindowedOwner {
+            framed: self.stack_frame[p].specialized_id,
+            windows,
+            deltas,
         })
     }
 
@@ -3198,6 +3248,7 @@ impl<'a> JitContext<'a> {
             owner,
             callee,
             fpr,
+            windowed: self.windowed_owner(pos),
         })
     }
 
@@ -3802,6 +3853,7 @@ impl<'a> JitContext<'a> {
                     owner,
                     callee,
                     fpr,
+                    windowed,
                 } = home
                 {
                     let sigma = (self.resolve_specialized_id_chain(ids) + *extra) as i64;
@@ -3813,10 +3865,31 @@ impl<'a> JitContext<'a> {
                         match self.call_site_fpr_saves.get(callee) {
                             Some(using) if using[fpr.0] => {
                                 let rank = using[..fpr.0].count_ones() as i64;
-                                let sizes = self.frame_sizes_or_panic(*owner);
+                                // The stack pointer the owner's call saved
+                                // below: the bottom of its native frame, or
+                                // for a frameless owner the bottom of the
+                                // frame it runs in, less every frameless
+                                // call's save on the way to the owner.
+                                let (frame, sigma, saves) = match windowed {
+                                    None => (*owner, sigma, 0),
+                                    Some(w) => (
+                                        w.framed,
+                                        sigma + w.deltas as i64,
+                                        w.windows
+                                            .iter()
+                                            .map(|id| {
+                                                self.call_site_fpr_saves
+                                                    .get(id)
+                                                    .map_or(0, |u| u.offset() as i64)
+                                            })
+                                            .sum::<i64>(),
+                                    ),
+                                };
+                                let sizes = self.frame_sizes_or_panic(frame);
                                 Some(
                                     sigma
                                         - (sizes.total as i64 - PROLOGUE_OVERHEAD as i64)
+                                        - saves
                                         - using.offset() as i64
                                         + 8 * rank,
                                 )
@@ -4763,6 +4836,7 @@ impl<'a> JitContext<'a> {
                                     // pool save-set branch reads it).
                                     callee: owner,
                                     fpr: l,
+                                    windowed: None,
                                 },
                                 offset: DynVarOffset::Hint { ids, extra },
                                 reg: slot,

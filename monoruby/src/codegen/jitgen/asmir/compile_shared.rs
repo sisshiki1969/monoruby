@@ -187,6 +187,11 @@ impl Codegen {
                 let base = frame.base_stack_offset;
                 self.emit_check_stack(write_back, &error, base);
             }
+            // A frameless loop head: leave when a poll is due.
+            AsmInst::PollExit(deopt) => {
+                let deopt = self.deopt_label(labels, deopt, DeoptCause::Static("poll due in a frameless loop"));
+                self.emit_poll_exit(&deopt);
+            }
             // GC safepoint.
             AsmInst::ExecGc {
                 write_back,
@@ -1574,6 +1579,7 @@ impl Codegen {
                 redo,
                 using_fpr,
                 spec,
+                block_handler,
             } => {
                 let redo = self.deopt_label(labels, redo, DeoptCause::Static("inline redo"));
                 let replay = spec.into_replay(frame.base_stack_offset);
@@ -1589,6 +1595,7 @@ impl Codegen {
                             redo,
                             using_fpr,
                             replay,
+                            block_handler,
                             class_version,
                         );
                     },
@@ -1632,6 +1639,16 @@ impl Codegen {
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
                         cg.yield_outer_lfp(outer);
+                    },
+                );
+            }
+            AsmInst::YieldWindowLfp { up } => {
+                self.lower_via_inline(
+                    store,
+                    labels,
+                    frame.base_stack_offset,
+                    move |cg, _, _, _| {
+                        cg.yield_window_lfp(up);
                     },
                 );
             }

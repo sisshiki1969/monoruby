@@ -2235,8 +2235,25 @@ pub(crate) enum OuterFprHome {
         callee: super::context::SpecializedId,
         /// The owner-file fpr whose home is refreshed.
         fpr: crate::codegen::FPReg,
+        /// Where the owner's pool registers are saved when the owner is a
+        /// frameless frame (`compile/frameless_call.rs`, "Iterators"): its
+        /// call-site save area is not at the bottom of a native frame of
+        /// its own, but below the native frame it runs in (`framed`) and
+        /// every frameless call's save between that frame and the owner
+        /// (`windows`, the frameless frames up to and including the owner,
+        /// whose window displacements sum to `deltas`). `None` for a
+        /// framed owner.
+        windowed: Option<WindowedOwner>,
     },
     Concrete(Option<i64>),
+}
+
+/// See `OuterFprHome::Hint::windowed`.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowedOwner {
+    pub(crate) framed: super::context::SpecializedId,
+    pub(crate) windows: Vec<super::context::SpecializedId>,
+    pub(crate) deltas: usize,
 }
 
 impl OuterFprHome {
@@ -2855,6 +2872,12 @@ pub(super) enum AsmInst {
         deopt: AsmDeopt,
     },
     ///
+    /// The loop-head poll of a frameless body: take *deopt* (a
+    /// materializing exit) when the poll word is armed, and do nothing
+    /// else. See the "Loops" section of `compile/frameless_call.rs`.
+    ///
+    PollExit(AsmDeopt),
+    ///
     /// Check stack overflow.
     ///
     /// ### in
@@ -2975,6 +2998,22 @@ pub(super) enum AsmInst {
     YieldOuterLfp {
         outer: usize,
     },
+    ///
+    /// `YieldOuterLfp` for a block whose home is a frameless frame of the
+    /// unit, or the framed frame the frameless chain runs in: a `yield`
+    /// from a frameless iterator (`compile/frameless_call.rs`, "Iterators").
+    /// The home has no control frame of its own to walk to — or it does,
+    /// but it is the native frame being emitted — so its LFP is static:
+    /// rax <- the LFP of the frame being emitted, `up` bytes up (the sum
+    /// of the window displacements between it and the home), rdi <- its
+    /// `self`.
+    ///
+    /// ### destroy
+    /// - rax, rdi
+    ///
+    YieldWindowLfp {
+        up: i32,
+    },
 
     ///
     /// Call method
@@ -3042,6 +3081,11 @@ pub(super) enum AsmInst {
         redo: AsmDeopt,
         using_fpr: UsingFpr,
         spec: ChainExitSpec,
+        /// The `LFP_BLOCK` word a frame of the callee would carry: the
+        /// call site's literal block as `BlockHandler::from_caller`, or 0.
+        /// A materializing exit writes it into the window's header, so the
+        /// interpreter finds the block the call passed.
+        block_handler: u64,
     },
     /// `[slot] <- imm`, any 64-bit word: the header words of an inline
     /// callee's window (`0` and the callee's `Meta`), which `LitToStack`

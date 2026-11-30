@@ -1451,6 +1451,7 @@ impl Codegen {
         deopt: DestLabel,
         using_fpr: UsingFpr,
         replay: ChainReplay,
+        block_handler: u64,
         class_version: DestLabel,
     ) {
         let (info, root) = self
@@ -1483,6 +1484,7 @@ impl Codegen {
             replay,
             meta,
             block,
+            block_handler,
         });
         let entry = self.jit.label();
         // `prof`: the body's code, for charging samples in it to the
@@ -2491,7 +2493,8 @@ impl Codegen {
     /// 2. for every inline level, innermost first: the LFP header (outer
     ///    `0` — or, for a block run by a frameless `yield`, the home LFP
     ///    the yield site already stored —, the callee's meta, svar `0`,
-    ///    block `0`), the control words
+    ///    the block the call site passed, `InlineCtx::block_handler`), the
+    ///    control words
     ///    (prev cfp = the enclosing frame's, the lfp slot, the saved frame
     ///    pointer, the return address = the VM continuation stub, the
     ///    call-site pc, the continuation word with the result slot and the
@@ -2536,15 +2539,26 @@ impl Codegen {
         self.inline_frame_shift(disp);
         self.gen_write_back_for_deopt(wb, base);
         let cont_stub = self.jit.get_label_address(&self.chain_cont_stub).as_ptr() as u64;
-        let levels: Vec<(i32, UsingFpr, ChainReplay, u64, bool)> = self
+        let levels: Vec<(i32, UsingFpr, ChainReplay, u64, bool, u64)> = self
             .inline_ctx
             .iter()
             .rev()
-            .map(|ctx| (ctx.delta, ctx.using_fpr, ctx.replay.clone(), ctx.meta, ctx.block))
+            .map(|ctx| {
+                (
+                    ctx.delta,
+                    ctx.using_fpr,
+                    ctx.replay.clone(),
+                    ctx.meta,
+                    ctx.block,
+                    ctx.block_handler,
+                )
+            })
             .collect();
         assert!(!levels.is_empty(), "frameless materialize outside an inline body");
         let mut total_delta = 0;
-        for (i, (delta, using_fpr, replay, meta, block)) in levels.into_iter().enumerate() {
+        for (i, (delta, using_fpr, replay, meta, block, block_handler)) in
+            levels.into_iter().enumerate()
+        {
             // The caller's residents were flushed before the window was
             // filled; the body has clobbered every register since.
             debug_assert!(replay.write_back_all().gp_is_empty());
@@ -2561,7 +2575,8 @@ impl Codegen {
                 movq rax, (meta);
                 movq [r14 - (LFP_META)], rax;
                 movq [r14 - (LFP_SVAR)], 0;
-                movq [r14 - (LFP_BLOCK)], 0;
+                movq rax, (block_handler);
+                movq [r14 - (LFP_BLOCK)], rax;
                 // Control frame: lfp, prev cfp.
                 movq [rbp - (BP_CFP + CFP_LFP)], r14;
                 lea  rax, [rbp + (delta - BP_CFP)];

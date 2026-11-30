@@ -6,9 +6,9 @@
 //! `Kernel#caller`, the control-frame push and pop, the callee's entry
 //! poll, and the eviction / chain-deopt bookkeeping that lets a suspended
 //! frame be converted later — and then the `call` / `ret` pair and a
-//! prologue around a body of a few instructions. For a small loop-free
-//! body that does none of the things those pieces exist for, they are
-//! most of the call.
+//! prologue around a body of a few instructions. For a small body that
+//! does none of the things those pieces exist for, they are most of the
+//! call.
 //!
 //! A frameless callee has no frame at all. Its slots, its LFP header and
 //! its spill slots live in a *window* the caller reserves inside its own
@@ -52,8 +52,8 @@
 //!   (`AbstractFrame::get_write_back_with_void`).
 //!
 //! What a frameless body still cannot contain is anything that needs the
-//! frame while it keeps running compiled: a safepoint poll or an eviction
-//! point (the window is invisible to the collector and to the walks that
+//! frame while it keeps running compiled: a safepoint poll (a loop head
+//! leaves instead, see "Loops" below) or an eviction point (the window is invisible to the collector and to the walks that
 //! convert suspended frames), a call that pushes a frame, and an error
 //! exit whose path can run Ruby code before it is taken (`AsmIr::new_error`
 //! versus `new_error_pure`). Each of those makes the callee ineligible
@@ -80,6 +80,22 @@
 //! callee that is already a frame of the unit is never tried: a recursion
 //! ends in a call.
 //!
+//! # Loops
+//!
+//! A loop needs a safepoint at its head, which a window cannot be: the
+//! collector, the scheduler, a trap handler or another thread's frame walk
+//! would all run with the window invisible. So the head of a frameless
+//! loop does not poll. It tests the poll word and, when a poll is due,
+//! leaves through a materializing exit that resumes the interpreter at
+//! the `loop_start` (`AsmInst::PollExit`), where the poll then happens in
+//! a real frame — the collection, the timeslice switch, a pending
+//! `Thread#raise` or signal, all with the backtrace they would have had.
+//! The exit is taken only when the word is armed, which in a
+//! single-threaded program is once per collection request, so finishing
+//! such a call in the interpreter costs next to nothing. The loop itself
+//! is compiled as in any frame: the window's locals start as `nil`
+//! constants and join the back edge like a framed frame's.
+//!
 //! # Blocks
 //!
 //! A specialized `yield` (`compile_yield_specialized`) runs the same way
@@ -91,11 +107,11 @@
 //! `LFP_OUTER`. The yield site walks the control-frame chain to the home
 //! as `setup_yield_frame` does (`AsmInst::YieldOuterLfp`) and stores both
 //! into the window — the LFP as the header word a materializing exit then
-//! keeps (`InlineCtx::block`), `self` as slot 0. The distance to the home
-//! is the same on the specialization stack and on the runtime chain
-//! (`JitBlockInfo::outer`): no frameless frame can sit between a `yield`
-//! and the block's home, since a frameless body neither yields nor passes
-//! a block.
+//! keeps (`InlineCtx::block`), `self` as slot 0. When every frame between
+//! the `yield` and the home is framed, the distance to the home is the
+//! same on the specialization stack and on the runtime chain
+//! (`JitBlockInfo::outer`); a frameless iterator's `yield` (below) finds
+//! its home in the native frame instead (`JitContext::yield_home`).
 //!
 //! The block may read and write its outer frames' locals (`LoadDynVar` /
 //! `StoreDynVar`), as `s` in `a.each { |x| s += x }`. Those frames are
@@ -110,10 +126,57 @@
 //! `yield`. What still keeps a block framed is anything else that reaches
 //! its outer frame: a `yield` or `block_given?` of its own, `break`, a
 //! non-local `return`.
+//!
+//! # Iterators
+//!
+//! A method called with a literal block may run frameless too, and `yield`
+//! to it — `Array#each`, `Integer#times`, written in Ruby as a `while`
+//! loop around a `yield` — as long as the block runs frameless in turn: a
+//! block frame is a frame, so a framed `yield` is a violation like any
+//! other frame-pushing call. Two things follow from the iterator having no
+//! frame:
+//!
+//! - The block's home, the iterator's caller, is not found by walking the
+//!   control frames, which do not contain the iterator: it is in the
+//!   native frame being emitted, at a static distance, when the caller is
+//!   the framed frame the chain runs in or a frameless frame of the chain
+//!   (`AsmInst::YieldWindowLfp`), and further up the chain otherwise.
+//! - A materializing exit writes the call site's block into the
+//!   iterator's header (`BlockHandler::from_caller`,
+//!   `InlineCtx::block_handler`), so the interpreter finishing the call
+//!   in a frame yields to the same block, whose home the materialized
+//!   frame's previous control frame is.
+//!
+//! The `to_enum(..) { size }` of the iterator's `unless block_given?` arm
+//! passes `body_ok` as a call with a block, and is never compiled:
+//! `block_given?` folds to `true` at a call site with a literal block.
 
 use super::*;
 use super::method_call::SpecializedCompileResult;
 use crate::codegen::jitgen::context::JitBlockInfo;
+
+///
+/// Where the home of a block run by a frameless `yield` is at run time
+/// (`JitContext::yield_home`).
+///
+#[derive(Clone, Copy, Debug)]
+pub(in crate::codegen::jitgen) enum YieldHome {
+    /// A framed frame, this many control-frame hops up from the current
+    /// control frame (`AsmInst::YieldOuterLfp`).
+    Cfp(usize),
+    /// A frame of the native frame being emitted, this many bytes above
+    /// the current frame's LFP (`AsmInst::YieldWindowLfp`).
+    Window(i32),
+}
+
+/// The `LFP_BLOCK` word of a frame entered from *callid*: its literal
+/// block, or none (a frameless call passes no other kind).
+fn block_handler(store: &Store, callid: CallSiteId) -> u64 {
+    match store[callid].block_fid {
+        Some(fid) => BlockHandler::from_caller(fid).id(),
+        None => 0,
+    }
+}
 
 ///
 /// Bytecode limit for one frameless callee's body.
@@ -149,9 +212,9 @@ const FRAMELESS_CHAIN_BUDGET: usize = 160;
 /// Can the call `callid` to *iseq_id* be tried frameless?
 ///
 /// The callee must be a plain method — no outer frame, no block
-/// parameter, required positionals only, no exception handler, no loop —
-/// small, and built only of instructions that need no frame of their own.
-/// The call site must pass exactly those positionals and no block.
+/// parameter, required positionals only, no exception handler — small, and built only of instructions that need no frame of their own.
+/// The call site must pass exactly those positionals, and at most a
+/// literal block (see "Iterators" above).
 ///
 pub(super) fn eligible(
     store: &Store,
@@ -164,9 +227,9 @@ pub(super) fn eligible(
     let cs = &store[callid];
     iseq.outer.is_none()
         && callee_shape_ok(store, func_id, iseq_id, true)
-        && call_site_ok(store, func_id, callid, true)
+        && call_site_ok(store, func_id, callid, true, true)
         && cs.pos_num == func.req_num()
-        && body_ok(store, iseq_id, false)
+        && body_ok(store, iseq_id, false, cs.block_fid.is_some())
 }
 
 ///
@@ -186,12 +249,12 @@ pub(super) fn yield_eligible(
     callid: CallSiteId,
 ) -> bool {
     callee_shape_ok(store, block_fid, iseq_id, false)
-        && call_site_ok(store, block_fid, callid, false)
-        && body_ok(store, iseq_id, true)
+        && call_site_ok(store, block_fid, callid, false, false)
+        && body_ok(store, iseq_id, true, false)
 }
 
 /// The callee's parameter list and body shape: no block parameter,
-/// required positionals only, no exception handler, no loop, small.
+/// required positionals only, no exception handler, small.
 ///
 /// With *keywords*, named keyword parameters (required or with a
 /// default) are allowed too: the call site binds them from its literal
@@ -210,17 +273,22 @@ fn callee_shape_ok(store: &Store, func_id: FuncId, iseq_id: ISeqId, keywords: bo
         || func.kw_rest().is_some()
         || (!keywords && !func.kw_names().is_empty())
         || iseq.has_exception_handler()
-        || iseq.bb_info.has_loop()
         || iseq.bytecode().len() > FRAMELESS_MAX_BYTECODES)
 }
 
-/// The call site: plain positionals, no block, no splat, no `**hash`.
-/// Literal keywords only with *keywords*, and only those
-/// `is_simple_call` accepts: every required keyword given, none the
-/// callee has no parameter for.
-fn call_site_ok(store: &Store, func_id: FuncId, callid: CallSiteId, keywords: bool) -> bool {
+/// The call site: plain positionals, no splat, no `**hash`, no block
+/// but a literal one with *block*. Literal keywords only with
+/// *keywords*, and only those `is_simple_call` accepts: every required
+/// keyword given, none the callee has no parameter for.
+fn call_site_ok(
+    store: &Store,
+    func_id: FuncId,
+    callid: CallSiteId,
+    keywords: bool,
+    block: bool,
+) -> bool {
     let cs = &store[callid];
-    !(cs.block_fid.is_some()
+    !((!block && cs.block_fid.is_some())
         || cs.block_arg.is_some()
         || cs.forwarding
         || !cs.splat_pos().is_empty()
@@ -235,8 +303,16 @@ fn call_site_ok(store: &Store, func_id: FuncId, callid: CallSiteId, keywords: bo
 /// (`LoadDynVar` / `StoreDynVar`): those frames are frames of the unit,
 /// addressed from the window like from a block frame of its own
 /// (`JitContext::specialized_ids_at_pos` counts the window's link as its
-/// position in the yielding frame).
-fn body_ok(store: &Store, iseq_id: ISeqId, block: bool) -> bool {
+/// position in the yielding frame). A method called with a literal block
+/// (*given*) may `yield` to it instead (see "Iterators" above).
+///
+/// A call that passes a literal block is let through when the block could
+/// run frameless itself — the call is then likely a frameless iterator's —
+/// or, in a method that is given a block, at all: there it is the dead
+/// `to_enum(..) { size }` of the iterator's own `unless block_given?`.
+/// Letting every such call through cost the compile of every unit that
+/// calls a small method with an iterator in it, rolled back at the call.
+fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
     let iseq = &store[iseq_id];
     (0..iseq.bytecode().len()).all(|i| {
         let pc = iseq.get_pc(BcIndex::from(i));
@@ -267,16 +343,57 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool) -> bool {
             // it compiles to a static branch (or a test of the slot the
             // window filled).
             | TraceIr::CheckLocal(..)
+            // A loop's head polls through a side exit of its own (see the
+            // "Loops" section above).
+            | TraceIr::LoopStart { .. }
+            | TraceIr::LoopEnd
             | TraceIr::InlineCache => true,
             // A call is compiled as whatever the call site resolves to; one
-            // that needs a frame or can raise is caught as a violation.
-            TraceIr::MethodCall { callid, .. } => {
-                store[callid].block_fid.is_none() && store[callid].block_arg.is_none()
+            // that needs a frame or can raise is caught as a violation. A
+            // literal block is either dead code, the `to_enum(..) { size }`
+            // of an iterator whose `block_given?` folds, or a frameless
+            // iterator's. The latter is only admitted when the site's
+            // cached callee is a Ruby iterator that could run frameless
+            // and the block could too: a site that resolves to a native
+            // iterator or a framed one is a sure violation, and admitting
+            // it compiled every enclosing body only to roll it back.
+            TraceIr::MethodCall { callid, cache, .. } => {
+                let cs = &store[callid];
+                cs.block_arg.is_none()
+                    && match cs.block_fid {
+                        None => true,
+                        Some(_) if given => true,
+                        Some(fid) => {
+                            frameless_iterator_cached(store, callid, &cache)
+                                && store[fid].is_iseq().is_some_and(|bi| {
+                                    callee_shape_ok(store, fid, bi, false)
+                                        && body_ok(store, bi, true, false)
+                                })
+                        }
+                    }
             }
             TraceIr::LoadDynVar(..) | TraceIr::StoreDynVar(..) => block,
+            // Only a frameless `yield` compiles (a block frame is a frame),
+            // and only to the literal block of the call site.
+            TraceIr::Yield { .. } => !block && given,
             _ => false,
         }
     })
+}
+
+///
+/// Does the call site *callid*, which passes a literal block, resolve
+/// (by its inline cache) to a Ruby iterator that could run frameless
+/// there? A conservative answer from what the VM has seen: a site not yet
+/// executed, or a native or `method_missing` callee, is not one.
+///
+fn frameless_iterator_cached(store: &Store, callid: CallSiteId, cache: &MethodCache) -> bool {
+    let MethodCache::Cached(entry) = cache else {
+        return false;
+    };
+    store[entry.func_id]
+        .is_iseq()
+        .is_some_and(|ci| eligible(store, entry.func_id, ci, callid))
 }
 
 /// See `JitContext::frameless_entry`.
@@ -596,10 +713,11 @@ impl<'a> JitContext<'a> {
         iseq: ISeqId,
     ) -> JitResult<CompileResult> {
         let dst = self.store[callid].dst;
-        // The control-frame hops from the yielding frame to the block's
-        // home, for `YieldOuterLfp` (`setup_yield_frame` walks the same
-        // count: its `outer - 1`, from the `add(1)`'d value).
-        let hops = block.outer;
+        // Where the block's home is: up the control-frame chain from the
+        // yielding frame, for `YieldOuterLfp` (`setup_yield_frame` walks
+        // the same count: its `outer - 1`, from the `add(1)`'d value) — or,
+        // when the yield is a frameless iterator's, in this native frame.
+        let home = self.yield_home(block.outer);
         let JitBlockInfo {
             block_fid: callee_fid,
             self_class,
@@ -654,7 +772,7 @@ impl<'a> JitContext<'a> {
             delta,
             using_fpr,
             &arg_hints,
-            hops,
+            home,
             reads_header,
         );
         let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
@@ -726,6 +844,7 @@ impl AbstractState {
             redo,
             using_fpr,
             spec,
+            block_handler: block_handler(store, callid),
         });
         // `side_effect_guard` is left alone: the callee's return state
         // carries its own, which the result store joins in. A callee that
@@ -771,7 +890,10 @@ impl AbstractState {
                 window(-(LFP_SELF - LFP_META) / 8),
             ));
             ir.push(AsmInst::U64ToStack(0, window(-(LFP_SELF - LFP_SVAR) / 8)));
-            ir.push(AsmInst::U64ToStack(0, window(-(LFP_SELF - LFP_BLOCK) / 8)));
+            ir.push(AsmInst::U64ToStack(
+                block_handler(store, callid),
+                window(-(LFP_SELF - LFP_BLOCK) / 8),
+            ));
         }
 
         let hinted = |slot: SlotId| {
@@ -874,7 +996,7 @@ impl AbstractState {
         delta: i32,
         using_fpr: UsingFpr,
         arg_hints: &[(GP, SlotId)],
-        hops: usize,
+        home: YieldHome,
         reads_header: bool,
     ) {
         // The redo: deopt to this very `yield`, with this frame as it
@@ -889,7 +1011,7 @@ impl AbstractState {
             callee_fid,
             delta,
             arg_hints,
-            hops,
+            home,
             reads_header,
         );
         let dst = store[callid].dst;
@@ -904,6 +1026,7 @@ impl AbstractState {
             redo,
             using_fpr,
             spec,
+            block_handler: 0,
         });
     }
 
@@ -924,7 +1047,7 @@ impl AbstractState {
         callee_fid: FuncId,
         delta: i32,
         arg_hints: &[(GP, SlotId)],
-        hops: usize,
+        home: YieldHome,
         reads_header: bool,
     ) {
         let callee = &store[callee_fid];
@@ -969,7 +1092,10 @@ impl AbstractState {
         // as the frame's outer (`InlineCtx::block`). `self` through rdi and
         // last, as `fill_window` does: the body enters with rdi still
         // holding it (`note_rdi_holds` in the frameless `InitMethod`).
-        ir.push(AsmInst::YieldOuterLfp { outer: hops });
+        ir.push(match home {
+            YieldHome::Cfp(outer) => AsmInst::YieldOuterLfp { outer },
+            YieldHome::Window(up) => AsmInst::YieldWindowLfp { up },
+        });
         ir.push(AsmInst::RegToStack(GP::Rax, window(-(LFP_SELF - LFP_OUTER) / 8)));
         ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
     }

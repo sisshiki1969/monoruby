@@ -878,6 +878,10 @@ pub(in crate::codegen) struct InlineCtx {
     /// (`AbstractState::fill_yield_window`), so a materializing exit keeps
     /// it instead of writing the `0` of a method frame.
     pub(in crate::codegen) block: bool,
+    /// The `LFP_BLOCK` word of a frame of the callee: the literal block of
+    /// the call site that runs a frameless iterator, as
+    /// `BlockHandler::from_caller`, or 0 (`AsmInst::InlineCall`).
+    pub(in crate::codegen) block_handler: u64,
 }
 
 ///

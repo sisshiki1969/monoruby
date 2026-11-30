@@ -3,6 +3,7 @@ use crate::codegen::jitgen::state::{Guarded, LinkMode};
 use super::*;
 
 pub(in crate::codegen) use method_call::RecvMissMode;
+pub(in crate::codegen::jitgen) use frameless_call::YieldHome;
 
 mod binary_op;
 mod dispatch;
@@ -184,7 +185,8 @@ impl<'a> JitContext<'a> {
         // is a preemption point where another thread can `freeze` an object.
         self.unfrozen_slots.clear();
         // A fresh `self` (`AsmInfo::self_fresh`) is the one fact that does
-        // hold on every incoming path: the frame is loop-free (frameless),
+        // hold on every incoming path: the frame is loop-free (only such a
+        // frameless body is given the flag),
         // its blocks are compiled in bytecode order with only forward
         // edges between them, and the flag is cleared the moment any block
         // compiles an instruction that could run Ruby code — so a block
@@ -528,7 +530,8 @@ impl<'a> JitContext<'a> {
                 // (including the poll-free Rust invokers).
                 //
                 // A frameless callee has no frame to make consistent, and
-                // runs no loop and no call: its caller's own polls cover it.
+                // makes no call: its caller's own polls cover it, and its
+                // loops' heads leave through an exit when one is due.
                 if !self.in_frameless_frame() {
                     state.exec_gc(ir, false, pc + 1isize);
                 } else {
@@ -553,10 +556,24 @@ impl<'a> JitContext<'a> {
                 }
                 state.unset_side_effect_guard();
                 self.inc_loop_count();
-                // Another thread may run at the poll and widen an ivar
-                // type; the poll deopts then (`ivar_ty::poison_epoch`),
-                // so the typed loads after it need no new guard.
-                state.exec_gc(ir, false, pc);
+                if self.in_frameless_frame() {
+                    // A frameless body cannot poll: the collector, the
+                    // scheduler and the frame walks cannot see its window.
+                    // When the poll word is armed the body leaves instead,
+                    // through a materializing exit (the guard is down from
+                    // here on) that resumes the interpreter at this
+                    // `loop_start`, which polls in a frame of its own.
+                    // The word is armed rarely (a collection request, a
+                    // timeslice tick, a signal), so the rest of such a call
+                    // running in the interpreter costs next to nothing.
+                    let exit = ir.new_deopt_with_pc(state, pc);
+                    ir.push(AsmInst::PollExit(exit));
+                } else {
+                    // Another thread may run at the poll and widen an ivar
+                    // type; the poll deopts then (`ivar_ty::poison_epoch`),
+                    // so the typed loads after it need no new guard.
+                    state.exec_gc(ir, false, pc);
+                }
             }
             TraceIr::LoopEnd => {
                 state.flush_gp(ir);
