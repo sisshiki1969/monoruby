@@ -2374,8 +2374,11 @@ impl SlotState {
                     }
                 };
                 // Define first (this drops any stale resident of `dst` via
-                // `clear`), then bind the shared register.
+                // `clear`), then bind the shared register. The copy holds
+                // the same value, so it has the same range.
+                let range = self.int_range(src);
                 self.def_S_guarded(dst, guarded);
+                self.set_int_range(dst, range);
                 self.gp_regfile.bind(reg, dst, /* dirty */ true);
             }
             LinkMode::C(v) => {
