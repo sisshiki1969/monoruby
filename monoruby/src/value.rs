@@ -2039,10 +2039,6 @@ impl Value {
         RValue::new_thread(class_id, inner).pack()
     }
 
-    pub(crate) fn is_thread(&self) -> bool {
-        self.ty() == Some(ObjTy::THREAD)
-    }
-
     pub(crate) fn new_enumerator(
         class_id: ClassId,
         obj: Value,

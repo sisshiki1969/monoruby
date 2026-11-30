@@ -697,16 +697,14 @@ fn set_scheduler(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecode
     }
     close_scheduler(vm, globals)?;
     let mut thread = crate::scheduler::current_thread(vm);
-    thread.as_thread_inner_mut().fiber_scheduler = (!scheduler.is_nil()).then_some(scheduler);
+    thread.fiber_scheduler = (!scheduler.is_nil()).then_some(scheduler);
     Ok(scheduler)
 }
 
 /// The current thread's fiber scheduler (`Fiber.scheduler`; CRuby keeps
 /// it on the thread, `rb_thread_t::scheduler`).
 pub(crate) fn thread_fiber_scheduler(vm: &mut Executor) -> Option<Value> {
-    crate::scheduler::current_thread(vm)
-        .as_thread_inner()
-        .fiber_scheduler
+    crate::scheduler::current_thread(vm).fiber_scheduler
 }
 
 ///
@@ -723,7 +721,7 @@ pub(crate) fn thread_fiber_scheduler(vm: &mut Executor) -> Option<Value> {
 /// `at_exit` handlers ([`Executor::run_at_exit_handlers`]).
 pub(crate) fn close_scheduler(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
     let mut thread = crate::scheduler::current_thread(vm);
-    let Some(scheduler) = thread.as_thread_inner().fiber_scheduler else {
+    let Some(scheduler) = thread.fiber_scheduler else {
         return Ok(());
     };
     // The thread (rooted by the thread registry) keeps the scheduler
@@ -741,7 +739,7 @@ pub(crate) fn close_scheduler(vm: &mut Executor, globals: &mut Globals) -> Resul
         }
         Err(err) => Err(err),
     };
-    thread.as_thread_inner_mut().fiber_scheduler = None;
+    thread.fiber_scheduler = None;
     res
 }
 

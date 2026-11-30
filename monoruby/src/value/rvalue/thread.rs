@@ -26,6 +26,39 @@ pub(crate) enum InterruptTiming {
     Never,
 }
 
+/// A `Thread` object: a [`Value`] known to carry a [`ThreadInner`]
+/// (`ObjTy::THREAD`, the class `Thread` or a subclass of it). It derefs
+/// to the control block, and two of them are equal when they are the
+/// same object.
+#[monoruby_object]
+#[derive(PartialEq, Eq)]
+pub struct Thread(Value);
+
+impl Thread {
+    pub(crate) fn new(val: Value) -> Self {
+        assert_eq!(val.ty(), Some(ObjTy::THREAD));
+        Thread(val)
+    }
+
+    pub(crate) fn try_new(val: Value) -> Option<Self> {
+        if val.ty() == Some(ObjTy::THREAD) {
+            Some(Thread(val))
+        } else {
+            None
+        }
+    }
+
+    /// Allocate a thread object of class `class_id` around `inner`.
+    pub(crate) fn alloc(class_id: ClassId, inner: ThreadInner) -> Self {
+        Thread(Value::new_thread(class_id, inner))
+    }
+
+    /// The object id (the address of the thread's `RValue`).
+    pub(crate) fn id(self) -> u64 {
+        self.0.id()
+    }
+}
+
 /// Thread control block.
 ///
 /// Each Ruby thread runs on a kernel thread of its own under the GVL
@@ -53,7 +86,7 @@ pub struct ThreadInner {
     /// Terminating exception (re-raised by `#join` / `#value`).
     pub(crate) exception: Option<MonorubyErr>,
     /// Threads parked in `#join` on this thread.
-    pub(crate) joiners: Vec<Value>,
+    pub(crate) joiners: Vec<Thread>,
     /// Fibers parked in `#join` on this thread through a fiber scheduler,
     /// as (the joining thread, the fiber). The thread's exit hook
     /// (`scheduler::thread_body_exit`) takes them and answers each with
@@ -61,7 +94,7 @@ pub struct ThreadInner {
     /// `rb_threadptr_join_list_wakeup`, blocker included; what it did not
     /// take is answered at the next normal-context safepoint
     /// (`scheduler::flush_pending_reports`).
-    pub(crate) fiber_joiners: Vec<(Value, Value)>,
+    pub(crate) fiber_joiners: Vec<(Thread, Value)>,
     /// Queued asynchronous interrupts (`#kill` / `#raise`), delivered
     /// FIFO at delivery points (CRuby's `pending_interrupt_queue`). A
     /// queue, not a slot: `t.raise e; t.kill` must deliver the raise

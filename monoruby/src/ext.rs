@@ -2634,17 +2634,14 @@ unsafe extern "C" fn mr_call_blocking_ubf(
         let (vm, _) = unsafe { parts(ctx) };
         crate::scheduler::current_thread(vm)
     };
-    let saved = thread
-        .as_thread_inner_mut()
-        .blocking_ubf
-        .replace(crate::scheduler::Ubf {
-            func,
-            arg: ubf_arg as usize,
-            requested: false,
-        });
+    let saved = thread.blocking_ubf.replace(crate::scheduler::Ubf {
+        func,
+        arg: ubf_arg as usize,
+        requested: false,
+    });
     // SAFETY: the table's contract, forwarded.
     let rc = unsafe { mr_call_blocking(ctx, f, arg, out) };
-    thread.as_thread_inner_mut().blocking_ubf = saved;
+    thread.blocking_ubf = saved;
     rc
 }
 
