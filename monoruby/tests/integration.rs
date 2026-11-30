@@ -19,6 +19,7 @@ mod arith_seq_enumerator;
 mod arith_seq_float;
 mod array_block_methods_ruby;
 mod array_frozen_index_assign;
+mod array_store_immediate_wb;
 mod array_initialize;
 mod array_loop_seed;
 mod array_needless_allocations;

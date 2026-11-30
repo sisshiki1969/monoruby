@@ -3131,6 +3131,10 @@ pub(super) enum AsmInst {
         kind: ArrayIndexKind,
         using_fpr: UsingFpr,
         error: AsmError,
+        /// Emit the GC write barrier after the inline store. `false` when the
+        /// abstract state proves the stored value immediate
+        /// (`is_guarded_immediate`): the barrier would skip on its tag test.
+        wb: bool,
     },
     /// `dst <- [base + disp]`: load a field of a heap object into a GP register.
     /// A typed replacement for the `ir.inline(|gen| gen.emit_*())` escape hatch

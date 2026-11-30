@@ -1432,10 +1432,12 @@ fn array_shl(
     // so the interpreter can raise `FrozenError`.
     let deopt = ir.new_deopt(state);
     ir.guard_frozen(deopt);
+    // A provably-immediate appended value needs no GC write barrier.
+    let wb = !state.is_guarded_immediate(args);
     state.load(ir, args, GP::Rsi);
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
-    ir.inline(move |r#gen, _, _, _| r#gen.emit_array_shl(ary_shl as *const () as u64));
+    ir.inline(move |r#gen, _, _, _| r#gen.emit_array_shl(ary_shl as *const () as u64, wb));
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
     true
