@@ -91,11 +91,6 @@ impl IntRange {
         self.bits != 0
     }
 
-    /// The bit width of a non-negative value (`None`: sign unknown).
-    pub(crate) fn nonneg_bits(self) -> Option<u32> {
-        (self.bits != 0).then_some(self.bits as u32)
-    }
-
     /// `value + 1` cannot overflow.
     pub(crate) fn is_below_max(self) -> bool {
         self.below || (self.bits != 0 && self.bits <= 61)
