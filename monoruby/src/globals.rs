@@ -2808,4 +2808,63 @@ mod tests {
             r#"Ruby::PATCHLEVEL.equal?(RUBY_PATCHLEVEL)"#,
         ]);
     }
+
+    // A method compiled for one self class, then called on receivers of
+    // two others: every call misses a class guard at the method's entry and
+    // runs the stub at the end of the guard chain, whose miss exit records
+    // the miss against the class of `self`. Once the stub's counter runs
+    // out it calls `jit_profile_patch` first and, while the class is not
+    // hot yet, takes the same exit afterwards. That exit used to take the
+    // failing value from `rdi`, which by then held whatever the call left
+    // there: the release binary dereferenced it and crashed, and where it
+    // happened to point at mapped memory the miss went missing or was
+    // charged to a garbage class (#2309). Every miss must be charged to
+    // the receiver's own class.
+    #[cfg(all(feature = "profile", target_arch = "x86_64"))]
+    #[test]
+    fn self_class_guard_misses_are_charged_to_self() {
+        let mut globals = super::Globals::new_test();
+        // The class ids come back as the program's value: a second `run`
+        // would start a new executor, which clears the stats.
+        let classes = globals
+            .run(
+                r#"
+                class A
+                  def foo = [1, 2].sum
+                end
+                class B < A; end
+                class C < A; end
+                a = A.new
+                b = B.new
+                c = C.new
+                50.times { a.foo }
+                12.times { b.foo }
+                12.times { c.foo }
+                [B, C]
+                "#,
+                std::path::Path::new("."),
+            )
+            .unwrap();
+        let classes = classes.as_array();
+        let (b, c) = (classes[0].as_class_id(), classes[1].as_class_id());
+        let foo = globals
+            .jit_class_unmatched_stats
+            .keys()
+            .find(|(_, class)| *class == b)
+            .expect("a miss charged to B")
+            .0;
+        let mut misses: Vec<_> = globals
+            .jit_class_unmatched_stats
+            .iter()
+            .filter(|((func, _), _)| *func == foo)
+            .map(|((_, class), count)| (*class, *count))
+            .collect();
+        misses.sort_by_key(|(class, _)| class.u32());
+        // Each receiver misses A's guard until the profiler finds its class
+        // hot and `foo` is compiled for it, so the count follows from the
+        // test build's intervals (`COUNT_RECOMPILE_ARECV_CLASS`,
+        // `PROFILE_THRESHOLD`). Reading `rdi`, the miss taken right after
+        // `jit_profile_patch` was lost here and each receiver showed 7.
+        assert_eq!(misses, vec![(b, 8), (c, 8)]);
+    }
 }
