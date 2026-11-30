@@ -2,7 +2,7 @@ use super::*;
 use crate::ast::CmpKind;
 use crate::bytecodegen::BinOpK;
 use jitgen::trace_ir::{FBinOpInfo, FOpClass};
-use jitgen::{AbstractState, BinaryInlineOutcome, CondFlags, JitContext};
+use jitgen::{AbstractState, BinaryInlineOutcome, CondFlags, IntRange, JitContext};
 use num::{BigInt, ToPrimitive, Zero};
 use std::ops::{BitAnd, BitOr, BitXor};
 use crate::codegen::jitgen::deopt_log::DeoptCause;
@@ -290,11 +290,13 @@ fn integer_succ(
         return true;
     }
 
+    let range = IntRange::add_imm(state.int_range(recv), 1);
     let deopt = ir.new_deopt(state);
     state.load(ir, recv, GP::Rdi);
     // Pure-LIR Integer#succ (no arch-specific closure): tagged +1, deopt on overflow.
     ir.integer_succ(GP::Rdi, deopt);
     state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
+    set_range(state, dst, range);
     true
 }
 
@@ -603,6 +605,12 @@ fn integer_shr(
         return true;
     }
 
+    // `>>` keeps the sign; a right shift by a constant also drops bits.
+    let recv_range = state.int_range(recv);
+    let range = match state.is_fixnum_literal(args) {
+        Some(k) if k.get() >= 0 => IntRange::shr_imm(recv_range, k.get().min(64) as u32),
+        _ => IntRange::shl(recv_range),
+    };
     state.load(ir, recv, GP::Rdi);
     if let Some(rhs) = state.is_fixnum_literal(args) {
         let rhs = rhs.get();
@@ -639,7 +647,16 @@ fn integer_shr(
         });
     }
     state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
+    set_range(state, dst, range);
     true
+}
+
+/// Record what an inlined integer method proved about its result
+/// (`doc/jit_int_range.md`).
+fn set_range(state: &mut AbstractState, dst: Option<SlotId>, range: IntRange) {
+    if let Some(dst) = dst {
+        state.set_int_range(dst, range);
+    }
 }
 
 /// Inline body for `n << k` / `n >> -k` with `k >= 64`: a non-zero `n`
@@ -690,6 +707,13 @@ fn integer_shl(
         return true;
     }
 
+    // `<<` keeps the sign (an overflow deopts); a left shift by a negative
+    // constant is a right shift.
+    let recv_range = state.int_range(recv);
+    let range = match state.is_fixnum_literal(args) {
+        Some(k) if k.get() < 0 => IntRange::shr_imm(recv_range, (-k.get()).min(64) as u32),
+        _ => IntRange::shl(recv_range),
+    };
     state.load(ir, recv, GP::Rdi);
     if let Some(rhs) = state.is_fixnum_literal(args) {
         let rhs = rhs.get();
@@ -733,6 +757,7 @@ fn integer_shl(
         }
     }
     state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
+    set_range(state, dst, range);
     true
 }
 
@@ -835,10 +860,17 @@ fn integer_rem_int_rhs(
             // lhs % 2^k == lhs & mask, applied to the tagged fixnum.
             ir.inline(move |r#gen, _, _, _| r#gen.emit_int_rem_pow2_mask(mask));
             state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
+            set_range(state, dst, IntRange::rem_imm(rhs_val));
             return true;
         }
     }
 
+    // Ruby's `%` takes the divisor's sign: a non-negative divisor bounds
+    // the remainder.
+    let range = match state.is_fixnum_literal(args) {
+        Some(c) => IntRange::rem_imm(c.get()),
+        None => IntRange::rem(state.int_range(recv), state.int_range(args)),
+    };
     state.load_fixnum(ir, recv, GP::Rdi);
     state.load_fixnum(ir, args, GP::Rsi);
     let deopt = ir.new_deopt(state);
@@ -847,6 +879,7 @@ fn integer_rem_int_rhs(
         r#gen.gen_int_rem(&d)
     });
     state.def_reg2acc_fixnum(ir, GP::Rax, dst);
+    set_range(state, dst, range);
     true
 }
 
@@ -1091,11 +1124,21 @@ pub(in crate::builtins) fn integer_cmp_inline(
     }
     if let Some(slot) = ctx.wants_cond_flags(dst) {
         let flags = match float_info {
-            None => state.gen_cmp_integer_flags(ir, kind, slot, recv, args),
-            Some(info) => state.gen_cmp_float_flags(ir, slot, info, kind),
+            None => {
+                // Taken before the compare parks its result temporary,
+                // which may be an operand's slot.
+                let ops = state.cmp_operands(kind, recv, args);
+                state
+                    .gen_cmp_integer_flags(ir, kind, slot, recv, args)
+                    .map(|flags| (flags, Some(ops)))
+            }
+            Some(info) => state.gen_cmp_float_flags(ir, slot, info, kind).map(|f| (f, None)),
         };
-        if let Some(flags) = flags {
-            ctx.set_cond_flags(slot, flags);
+        if let Some((flags, ops)) = flags {
+            match ops {
+                Some(ops) => ctx.set_cond_flags_int_cmp(slot, flags, ops),
+                None => ctx.set_cond_flags(slot, flags),
+            }
             return BinaryInlineOutcome::Done;
         }
     }
@@ -1140,6 +1183,7 @@ fn integer_index(
         state.load(ir, recv, GP::Rdi);
         ir.inline(move |r#gen, _, _, _| r#gen.gen_bit_field_imm(shift, mask));
         state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
+        set_range(state, dst, IntRange::of_const(mask as i64));
         return true;
     }
     // `self[nth, len]` / other `self[range]` keep the generic path.
@@ -1157,6 +1201,7 @@ fn integer_index(
         state.load_fixnum(ir, args, GP::Rcx);
         ir.inline(move |r#gen, _, _, _| r#gen.gen_bit_index_var());
         state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
+        set_range(state, dst, IntRange::bits(1));
         return true;
     };
     let nth = nth.get();
@@ -1178,6 +1223,7 @@ fn integer_index(
     state.load(ir, recv, GP::Rdi);
     ir.inline(move |r#gen, _, _, _| r#gen.gen_bit_index_imm(nth));
     state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
+    set_range(state, dst, IntRange::bits(1));
     true
 }
 

@@ -469,6 +469,11 @@ fn array_size(
     // of the array receiver in Rdi, fixnum-tagged into Rax.
     ir.array_len_fixnum(GP::Rax, GP::Rdi);
     state.def_reg2acc_fixnum(ir, GP::Rax, dst);
+    if let Some(dst) = dst {
+        // An array of 8-byte `Value`s never reaches 2^60 elements
+        // (`doc/jit_int_range.md`).
+        state.set_int_range(dst, jitgen::IntRange::bits(60));
+    }
     true
 }
 

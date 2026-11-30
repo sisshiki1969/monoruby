@@ -3,11 +3,13 @@ use crate::codegen::jitgen::context::DeferredForward;
 
 mod binop;
 mod index;
+mod int_range;
 mod join;
 mod liveness;
 mod read_slot;
 mod slot;
 
+pub(crate) use int_range::{CmpOperands, IntRange};
 use liveness::IsUsed;
 pub(super) use liveness::Liveness;
 pub(super) use read_slot::DeoptPoint;

@@ -3,7 +3,7 @@
 //
 
 use super::*;
-use crate::codegen::jitgen::state::Guarded;
+use crate::codegen::jitgen::state::{CmpOperands, Guarded, IntRange};
 
 ///
 /// Unique identifier for a specialized method / block frame within a
@@ -159,11 +159,22 @@ pub(super) struct JitArgumentInfo(
     /// callee's identity like the register-passed floats.
     ///
     pub Vec<(SlotId, VirtualSrc)>,
+    ///
+    /// The value ranges of the fixnum parameters the call site knows
+    /// something about (`IntRange`): a loop counter handed to a method or
+    /// a block stays a proven index there. Part of the callee's identity:
+    /// its entry state records them.
+    ///
+    pub Vec<(SlotId, IntRange)>,
 );
 
 impl JitArgumentInfo {
-    pub(super) fn new(slot: Vec<LinkMode>, virtuals: Vec<(SlotId, VirtualSrc)>) -> Self {
-        Self(Some(slot), vec![], virtuals)
+    pub(super) fn new(
+        slot: Vec<LinkMode>,
+        virtuals: Vec<(SlotId, VirtualSrc)>,
+        ranges: Vec<(SlotId, IntRange)>,
+    ) -> Self {
+        Self(Some(slot), vec![], virtuals, ranges)
     }
 }
 
@@ -1130,6 +1141,9 @@ struct PendingFlags {
     depth: usize,
     /// What the branch on these flags proves about another slot.
     narrow: Option<FlagsNarrow>,
+    /// The flags are an integer compare's: what each side of the branch
+    /// proves about the operands' value ranges.
+    int_cmp: Option<CmpOperands>,
 }
 
 ///
@@ -4147,6 +4161,20 @@ impl<'a> JitContext<'a> {
             flags,
             depth: self.stack_frame_len(),
             narrow,
+            int_cmp: None,
+        }));
+    }
+
+    /// [`set_cond_flags`](Self::set_cond_flags) for a fixnum compare: the
+    /// branch narrows the operands' value ranges (`IntRange`) on each side.
+    pub(crate) fn set_cond_flags_int_cmp(&self, slot: SlotId, flags: CondFlags, ops: CmpOperands) {
+        debug_assert_eq!(self.wants_cond_flags(Some(slot)), Some(slot));
+        self.cond_flags.set(Some(PendingFlags {
+            slot,
+            flags,
+            depth: self.stack_frame_len(),
+            narrow: None,
+            int_cmp: Some(ops),
         }));
     }
 
@@ -4234,13 +4262,16 @@ impl<'a> JitContext<'a> {
 
     /// Take the flags left for `slot` in the frame being compiled, if any,
     /// with the narrowing the branch on them establishes.
-    pub(super) fn take_cond_flags(&self, slot: SlotId) -> Option<(CondFlags, Option<FlagsNarrow>)> {
+    pub(super) fn take_cond_flags(
+        &self,
+        slot: SlotId,
+    ) -> Option<(CondFlags, Option<FlagsNarrow>, Option<CmpOperands>)> {
         let pending = self
             .cond_flags
             .get()
             .filter(|p| p.slot == slot && p.depth == self.stack_frame_len())?;
         self.cond_flags.set(None);
-        Some((pending.flags, pending.narrow))
+        Some((pending.flags, pending.narrow, pending.int_cmp))
     }
 
     /// Whether flags are pending in the frame being compiled.

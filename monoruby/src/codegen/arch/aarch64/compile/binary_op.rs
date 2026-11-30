@@ -8,10 +8,31 @@ impl Codegen {
     /// `deopt` on the V flag. Result is left in `lhs`'s register, mirroring x86
     /// `integer_binop`. Every `BinOpK` is lowered; the `bool` return is
     /// vestigial (see the crate-level note in `arch/aarch64/compile/mod.rs`).
-    pub(super) fn a64_integer_binop(&mut self, lhs: GP, rhs: GP, kind: BinOpK, deopt: &DestLabel) -> bool {
+    pub(super) fn a64_integer_binop(
+        &mut self,
+        lhs: GP,
+        rhs: GP,
+        kind: BinOpK,
+        deopt: &DestLabel,
+        no_overflow: bool,
+    ) -> bool {
         let l = lhs.a64().0;
         let r = rhs.a64().0;
         match kind {
+            // The operands' ranges prove the result a fixnum
+            // (`doc/jit_int_range.md`): no overflow check.
+            BinOpK::Add if no_overflow => {
+                monoasm_arm64!(&mut self.jit,
+                    sub x(l), x(l), #(1u32);
+                    add x(l), x(l), x(r);
+                );
+            }
+            BinOpK::Sub if no_overflow => {
+                monoasm_arm64!(&mut self.jit,
+                    sub x(l), x(l), x(r);
+                    add x(l), x(l), #(1u32);
+                );
+            }
             BinOpK::Add => {
                 monoasm_arm64!(&mut self.jit,
                     sub x(l), x(l), #(1u32);
@@ -489,6 +510,7 @@ impl Codegen {
         imm: i32,
         kind: BinOpK,
         deopt: &DestLabel,
+        no_overflow: bool,
     ) {
         let l = lhs.a64().0;
         let v = imm as i64;
@@ -513,7 +535,11 @@ impl Codegen {
                 monoasm_arm64!(&mut self.jit, subs x(l), x(l), x9;);
             }
         }
-        self.jit.bcond_label(monoasm::Cond::Vs, deopt);
+        // Proven a fixnum by the operand's range: no overflow check (the
+        // flag-setting form above is as cheap as the plain one).
+        if !no_overflow {
+            self.jit.bcond_label(monoasm::Cond::Vs, deopt);
+        }
     }
 
     pub(super) fn a64_cmp_integer(&mut self, lhs: GP, rhs: GP) {

@@ -2398,16 +2398,18 @@ impl Codegen {
                 lhs,
                 rhs,
                 deopt,
+                no_overflow,
             } => {
-                self.a64_integer_binop(lhs, rhs, kind, &deopt);
+                self.a64_integer_binop(lhs, rhs, kind, &deopt, no_overflow);
             }
             LInst::IntegerBinOpImm {
                 kind,
                 lhs,
                 imm,
                 deopt,
+                no_overflow,
             } => {
-                self.a64_integer_binop_imm(lhs, imm, kind, &deopt);
+                self.a64_integer_binop_imm(lhs, imm, kind, &deopt, no_overflow);
             }
             // Fixnum doubling: add the tagged value to itself *before* the
             // retag adjustment (safe for a shared operand register), overflow

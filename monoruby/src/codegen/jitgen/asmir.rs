@@ -56,6 +56,9 @@ pub(crate) struct AsmError(usize);
 pub(crate) enum ArrayIndexKind {
     U16(u16),
     Fixnum,
+    /// A runtime `Fixnum` whose range proves it non-negative
+    /// (`doc/jit_int_range.md`): no negative-index normalization.
+    NonNegFixnum,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1684,6 +1687,7 @@ impl AsmIr {
         lhs: GP,
         rhs: GP,
         deopt: AsmDeopt,
+        no_overflow: bool,
     ) {
         self.push(AsmInst::IntegerBinOpReg {
             kind,
@@ -1691,6 +1695,7 @@ impl AsmIr {
             lhs,
             rhs,
             deopt,
+            no_overflow,
         });
     }
 
@@ -3422,6 +3427,9 @@ pub(super) enum AsmInst {
         lhs: GP,
         rhs: GP,
         deopt: AsmDeopt,
+        /// `Add`/`Sub` proven not to overflow by the operands' ranges
+        /// (`doc/jit_int_range.md`): the overflow check is not emitted.
+        no_overflow: bool,
     },
     ///
     /// Immediate-form fixnum `dst = lhs <kind> imm2k` (`Add`/`Sub` only).
@@ -3437,6 +3445,8 @@ pub(super) enum AsmInst {
         lhs: GP,
         imm: i32,
         deopt: AsmDeopt,
+        /// Proven not to overflow (see `IntegerBinOpReg::no_overflow`).
+        no_overflow: bool,
     },
     ///
     /// Fixnum doubling `dst = lhs + lhs` (both operands share one register).
