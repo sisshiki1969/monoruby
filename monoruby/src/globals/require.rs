@@ -446,7 +446,14 @@ impl Globals {
         } else {
             &["so"]
         };
+        // The install root's `ext/` is on `$LOAD_PATH` too, but its `.so`s
+        // are what the stand-ins themselves load (`stdlib/openssl.rb`
+        // requires `openssl.so`), not a replacement for them.
+        let own = crate::ext::extension_dirs();
         entries.iter().find_map(|lib| {
+            if crate::ext::in_extension_dirs(&own, std::path::Path::new(lib)) {
+                return None;
+            }
             natives.iter().find_map(|ext| {
                 let p = self.probe(std::path::Path::new(lib), &cand.with_extension(ext))?;
                 self.is_capi_extension(&p).then_some(p)

@@ -87,6 +87,10 @@ module FFI
   module Platform
     ADDRESS_SIZE    = 64
     LONG_SIZE       = 64
+    # The extension's Platform.c defines this on glibc (LIBC_SO from
+    # <gnu/lib-names.h>), and the gem's platform.rb takes it for LIBC;
+    # without it LIBC is "libc.so", a linker script dlopen refuses.
+    GNU_LIBC = "libc.so.6" if RUBY_PLATFORM.include?("linux") && !RUBY_PLATFORM.include?("musl")
   end
 
   # =========================================================================
@@ -174,6 +178,12 @@ module FFI
         nt = converter.native_type
         @type_code = nt.type_code
         super("mapped(#{nt.name})", nt.size, nt.alignment)
+      end
+
+      # The underlying C type (a struct layout builds the field for it), as
+      # FFI::Type::Mapped#native_type answers in ffi_c.so.
+      def native_type
+        @converter.native_type
       end
 
       def to_native(value, ctx = nil)
@@ -487,6 +497,38 @@ module FFI
     def write_array_of_uint64(ary);  put_array_of_uint64(0, ary);  end
     def write_array_of_float64(ary); put_array_of_float64(0, ary); end
     def write_array_of_pointer(ary); put_array_of_pointer(0, ary); end
+
+    # The rest of the ffi gem's accessor set (AbstractMemory.c): the
+    # array forms for every fixed-size type, then its C-name aliases
+    # (`double` for `float64`, `int` for `int32`, …) of each accessor —
+    # ruby-vips writes its matrices with `write_array_of_double`.
+    { int8: 1, uint8: 1, int16: 2, uint16: 2, int32: 4, uint32: 4,
+      int64: 8, uint64: 8, long: 8, ulong: 8, float32: 4, float64: 8 }.each do |t, size|
+      unless method_defined?(:"get_array_of_#{t}")
+        define_method(:"get_array_of_#{t}") do |offset, count|
+          Array.new(count) { |i| __send__(:"get_#{t}", offset + i * size) }
+        end
+      end
+      unless method_defined?(:"put_array_of_#{t}")
+        define_method(:"put_array_of_#{t}") do |offset, ary|
+          ary.each_with_index { |v, i| __send__(:"put_#{t}", offset + i * size, v) }
+          self
+        end
+      end
+      unless method_defined?(:"read_array_of_#{t}")
+        define_method(:"read_array_of_#{t}") { |count| __send__(:"get_array_of_#{t}", 0, count) }
+      end
+      unless method_defined?(:"write_array_of_#{t}")
+        define_method(:"write_array_of_#{t}") { |ary| __send__(:"put_array_of_#{t}", 0, ary) }
+      end
+    end
+    { char: :int8, uchar: :uint8, short: :int16, ushort: :uint16, int: :int32,
+      uint: :uint32, long_long: :int64, ulong_long: :uint64, float: :float32,
+      double: :float64 }.each do |name, t|
+      %w[get_ put_ read_ write_ get_array_of_ put_array_of_ read_array_of_ write_array_of_].each do |pre|
+        alias_method(:"#{pre}#{name}", :"#{pre}#{t}") unless method_defined?(:"#{pre}#{name}")
+      end
+    end
 
     def [](index)
       if index.is_a?(Range)
@@ -878,6 +920,16 @@ module FFI
       if type.is_a?(FFI::Type::Mapped)
         arg = type.to_native(arg, nil)
         return arg.is_a?(FFI::Pointer) ? arg.address : arg
+      end
+      # A callback parameter takes a C function pointer (an FFI::Pointer or
+      # an attached FFI::Function) or nil. A Ruby block would need a libffi
+      # closure, which this stand-in cannot make yet (FFI::Closure): refuse
+      # it rather than hand C a NULL it would call.
+      if type.is_a?(FFI::FunctionType) &&
+         (arg.is_a?(Proc) || arg.is_a?(Method) ||
+          (arg.is_a?(FFI::Function) && arg.address == 0))
+        raise NotImplementedError,
+          "passing a Ruby block as an FFI callback is not yet supported in monoruby"
       end
       if arg.nil?
         0  # NULL pointer
@@ -1310,9 +1362,13 @@ module FFI
   class FunctionType < Type
     attr_reader :return_type, :param_types
 
+    # A callback is passed to C as a function pointer.
+    attr_reader :type_code
+
     def initialize(return_type, param_types, options = {})
       @return_type = return_type
       @param_types = param_types
+      @type_code = TYPE_VOIDP
       super('callback', 8, 8)
     end
   end

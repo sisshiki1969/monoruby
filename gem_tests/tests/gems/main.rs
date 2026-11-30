@@ -14,6 +14,7 @@
 
 mod bcrypt;
 mod coolio;
+mod ffi;
 mod hexapdf_output;
 mod markly;
 mod msgpack;

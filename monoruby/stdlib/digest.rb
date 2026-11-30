@@ -18,19 +18,29 @@ module Digest
   # Autoload algorithm classes on first reference, mirroring CRuby:
   #   Digest::SHA256 / SHA384 / SHA512  -> digest/sha2
   #   Digest::MD5 / SHA1 / ...          -> digest/<name>
+  #
+  # As CRuby's digest.rb, a library that does not load is reported as the
+  # class it was asked for.
   def self.const_missing(name)
     case name
     when :SHA256, :SHA384, :SHA512
-      require 'digest/sha2'
+      lib = 'digest/sha2'
     else
-      require "digest/#{name.to_s.downcase}"
+      lib = File.join('digest', name.to_s.downcase)
     end
-    if const_defined?(name, false)
-      const_get(name, false)
-    else
-      raise NameError, "uninitialized constant Digest::#{name}"
+    begin
+      require lib
+    rescue LoadError
+      raise LoadError, "library not found for class Digest::#{name} -- #{lib}", caller(1)
     end
+    unless const_defined?(name, false)
+      raise NameError, "uninitialized constant Digest::#{name}", caller(1)
+    end
+    const_get(name, false)
   end
+
+  # A mutex for Digest().
+  REQUIRE_MUTEX = Thread::Mutex.new
 
   # Class-level (one-shot) API shared by every algorithm. As in CRuby,
   # `Digest::Class` includes `Digest::Instance` (so `OpenSSL::Digest`,
@@ -173,5 +183,31 @@ module Digest
     def initialize_copy(other)
       @__buffer = @__buffer.dup
     end
+  end
+end
+
+# call-seq:
+#   Digest(name) -> digest_subclass
+#
+# Returns a Digest subclass by +name+ in a thread-safe manner even when
+# on-demand loading is involved (CRuby's digest.rb; Bundler calls it).
+#
+#   Digest(:MD5)
+#   # => Digest::MD5
+#
+#   Digest(:Foo)
+#   # => LoadError: library not found for class Digest::Foo -- digest/foo
+def Digest(name)
+  const = name.to_sym
+  Digest::REQUIRE_MUTEX.synchronize {
+    # Ignore autoload's because it is void when we have #const_missing
+    Digest.const_missing(const)
+  }
+rescue LoadError
+  # Constants do not necessarily rely on digest/*.
+  if Digest.const_defined?(const)
+    Digest.const_get(const)
+  else
+    raise
   end
 end

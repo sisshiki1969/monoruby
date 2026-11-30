@@ -1845,6 +1845,10 @@ void rb_check_inheritable(VALUE super);
 #include "ruby/backward/cxxanyargs.hpp"
 #endif
 
+/* CRuby's ruby/ruby.h: an extension's Init_<name> calls InitVM(name) to
+ * run its InitVM_<name> (io-console's Init_console does). */
+#define InitVM(ext) {void InitVM_##ext(void);InitVM_##ext();}
+
 #include "ruby/subst.h"
 
 #endif /* MONORUBY_CAPI_RUBY_RUBY_H */

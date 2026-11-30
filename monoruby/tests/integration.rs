@@ -80,6 +80,7 @@ mod date_parse;
 mod deferred_def;
 mod deferred_unwind;
 mod define_method_arity;
+mod digest_safe_nav_ensure_locals;
 mod dup_uncopyable;
 mod encode_big5_family;
 mod encode_cjk_sweep;

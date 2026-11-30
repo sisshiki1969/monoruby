@@ -497,6 +497,9 @@ pub(crate) struct CompileInfo {
     for_param_info: Vec<ForParamInfo>,
     /// Location in a source code.
     loc: Loc,
+    /// Every local of the scope, in the parser's (first appearance)
+    /// order. See [`BytecodeGen::declare_scope_locals`].
+    scope_locals: Vec<String>,
 }
 
 impl CompileInfo {
@@ -508,6 +511,7 @@ impl CompileInfo {
         optional_info: Vec<OptionalInfo>,
         for_param_info: Vec<ForParamInfo>,
         loc: Loc,
+        scope_locals: Vec<String>,
     ) -> Self {
         Self {
             ast,
@@ -517,6 +521,7 @@ impl CompileInfo {
             optional_info,
             for_param_info,
             loc,
+            scope_locals,
         }
     }
 }
@@ -683,6 +688,10 @@ struct BytecodeGen<'a> {
     /// the slot and run the ensure body, innermost first — mirroring
     /// CRuby's per-frame errinfo restore during unwinding.
     ensure: Vec<(Option<Node>, Option<BcReg>, u32)>,
+    /// The scope's locals as the parser collected them, taken by
+    /// [`Self::declare_scope_locals`] the first time an `ensure` body is
+    /// replayed (empty afterwards).
+    scope_locals: Vec<String>,
     /// The name of the block param.
     block_param: Option<IdentId>,
     /// The label for redo.
@@ -754,6 +763,7 @@ impl<'a> BytecodeGen<'a> {
             labels: BytecodeLabels::new(), // The first label is for redo.
             loops: vec![],
             ensure: vec![],
+            scope_locals: vec![],
             rescue_depth: 0,
             block_param,
             redo_label: Label(0),
@@ -817,7 +827,8 @@ impl<'a> BytecodeGen<'a> {
         &mut self.store[self.iseq_id]
     }
 
-    fn compile(mut self, info: CompileInfo) -> Result<()> {
+    fn compile(mut self, mut info: CompileInfo) -> Result<()> {
+        self.scope_locals = std::mem::take(&mut info.scope_locals);
         self.gen_dummy_init();
         // arguments preparation
         for ForParamInfo {
@@ -1127,6 +1138,9 @@ impl<'a> BytecodeGen<'a> {
     /// Used by `break` / `next` so exiting the loop iteration still runs
     /// the `ensure` blocks it jumps out of.
     fn gen_loop_pending_ensures(&mut self, ensure_depth: usize) -> Result<()> {
+        if self.ensure[ensure_depth..].iter().any(|e| e.0.is_some()) {
+            self.declare_scope_locals();
+        }
         let in_rescue = self.rescue_depth > 0;
         let ensures: Vec<_> = std::mem::take(&mut self.ensure);
         for idx in (ensure_depth..ensures.len()).rev() {
@@ -1246,6 +1260,47 @@ impl<'a> BytecodeGen<'a> {
         match self.iseq().locals.get(&name) {
             Some(local) => *local,
             None => self.add_local(name),
+        }
+    }
+
+    /// Give every local of the scope its slot now, ahead of a replayed
+    /// `ensure` body.
+    ///
+    /// A slot is otherwise allocated when the local is first seen, in
+    /// emission order. An `ensure` body is also emitted at each exit that
+    /// leaves its region early (`return`, `break`, `next`), which can come
+    /// before a local the body reads is first assigned:
+    ///
+    /// ```ruby
+    /// def m(list)
+    ///   return if list.empty?
+    ///   status = 200
+    /// ensure
+    ///   list.each { |o| o.call(status) }
+    /// end
+    /// ```
+    ///
+    /// A plain read there would get a fresh slot of its own, but a block
+    /// compiled inside the replayed copy finds no `status` in this frame
+    /// and cannot be compiled (Puma's `Response#handle_request`). Every
+    /// slot is nil-filled at entry, so allocating them early changes no
+    /// value; the parser's order is the order of first appearance, so the
+    /// frame's local order stays the same.
+    fn declare_scope_locals(&mut self) {
+        for name in std::mem::take(&mut self.scope_locals) {
+            // Only named locals: the parser also records `...` and the
+            // `**nil` marker in the same table.
+            if !name.starts_with(|c: char| c == '_' || c.is_lowercase() || !c.is_ascii()) {
+                continue;
+            }
+            if name == "nil" {
+                continue;
+            }
+            let name = self.ident(&name);
+            if Some(name) == self.block_param {
+                continue;
+            }
+            self.assign_local(name);
         }
     }
 
@@ -1482,6 +1537,9 @@ impl<'a> BytecodeGen<'a> {
     /// outer ensure bodies — and thereby supersedes this exit, so
     /// `begin return 1 ensure return 2 end` returns 2 (CRuby).
     fn gen_all_pending_ensures(&mut self) -> Result<()> {
+        if self.ensure.iter().any(|e| e.0.is_some()) {
+            self.declare_scope_locals();
+        }
         let in_rescue = self.rescue_depth > 0;
         let ensures: Vec<_> = std::mem::take(&mut self.ensure);
         for idx in (0..ensures.len()).rev() {

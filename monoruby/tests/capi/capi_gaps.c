@@ -6,7 +6,8 @@
  * variables, rb_pid_t and STRINGIZE; and what liquid-c and rbs (ruby-bench)
  * use: snprintf(NULL, 0, ...) for the length, a positive rb_str_capacity,
  * rb_check_symbol_cstr, rb_obj_encoding, alloca, an alloc function keeping
- * its own object in the payload, ruby_vm_at_exit. Built against CRuby and monoruby by
+ * its own object in the payload, ruby_vm_at_exit; and what bootsnap and
+ * io-console use: DLEXT / DLEXT_MAXLEN / SOEXT and InitVM. Built against CRuby and monoruby by
  * tests/capi.rs; the output must be identical.
  */
 #include <ruby.h>
@@ -232,9 +233,28 @@ g_vm_exit(ruby_vm_t *vm)
     (void)vm;
 }
 
+/* What bootsnap and io-console take from the headers: the extension
+ * suffix macros of ruby/config.h, and InitVM, which Init_console uses to
+ * run its InitVM_console. */
+static VALUE
+g_dlext(VALUE self)
+{
+    (void)self;
+    return rb_ary_new_from_args(3, rb_str_new_cstr(DLEXT), INT2FIX(DLEXT_MAXLEN),
+                                rb_str_new_cstr(SOEXT));
+}
+
+void InitVM_capi_gaps(void);
+void
+InitVM_capi_gaps(void)
+{
+    rb_define_singleton_method(rb_define_module("CapiGaps"), "dlext", g_dlext, 0);
+}
+
 void
 Init_capi_gaps(void)
 {
+    InitVM(capi_gaps);
     VALUE m = rb_define_module("CapiGaps");
     rb_define_singleton_method(m, "protect_yield", g_protect_yield, 1);
     rb_define_singleton_method(m, "ensure_yield", g_ensure_yield, 1);

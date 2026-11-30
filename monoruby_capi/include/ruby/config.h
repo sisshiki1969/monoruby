@@ -87,4 +87,18 @@
 #define HAVE_UINT64_T 1
 #define RUBY_PLATFORM_CPU_64BIT 1
 
+/* The file name extensions of an extension library (DLEXT, what
+ * `require` loads) and of a shared library (SOEXT), with the length of
+ * the longer DLEXT spelling: bootsnap matches load-path entries against
+ * them. RbConfig::CONFIG["DLEXT"] / ["SOEXT"] answer the same. */
+#ifdef __APPLE__
+#define DLEXT_MAXLEN 7
+#define DLEXT ".bundle"
+#define SOEXT ".dylib"
+#else
+#define DLEXT_MAXLEN 3
+#define DLEXT ".so"
+#define SOEXT ".so"
+#endif
+
 #endif /* MONORUBY_CAPI_RUBY_CONFIG_H */
