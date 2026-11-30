@@ -264,6 +264,25 @@ impl AbstractState {
                 return;
             }
         }
+        // The operands' ranges, read before `dst` (possibly one of them) is
+        // redefined (`doc/jit_int_range.md`).
+        let lhs_range = self.int_range(lhs);
+        let rhs_range = self.int_range(rhs);
+        let (dst_range, no_overflow) = match kind {
+            BinOpK::Add => (
+                IntRange::add(lhs_range, rhs_range),
+                IntRange::binop_cannot_overflow(lhs_range, rhs_range, false),
+            ),
+            BinOpK::Sub => (
+                IntRange::UNKNOWN,
+                IntRange::binop_cannot_overflow(lhs_range, rhs_range, true),
+            ),
+            BinOpK::Mul => (IntRange::mul(lhs_range, rhs_range), false),
+            BinOpK::Div => (IntRange::div(lhs_range, rhs_range), false),
+            BinOpK::BitAnd => (IntRange::bit_and(lhs_range, rhs_range), false),
+            BinOpK::BitOr | BinOpK::BitXor => (IntRange::bit_or(lhs_range, rhs_range), false),
+            _ => (IntRange::UNKNOWN, false),
+        };
         // `Mul` and `Div` destroy the `rhs` register before their overflow /
         // divide-by-zero side-exit (Mul `sarq`s it; Div's idiv sequence too).
         let rhs_clobbered = matches!(kind, BinOpK::Mul | BinOpK::Div);
@@ -336,12 +355,13 @@ impl AbstractState {
                 deopt,
             });
         } else {
-            ir.integer_binop_reg(kind, dst_gp, lhs_gp, rhs_gp, deopt);
+            ir.integer_binop_reg(kind, dst_gp, lhs_gp, rhs_gp, deopt, no_overflow);
         }
         if let Some(dst) = dst {
             // Define first (this clears any stale resident of `dst` via `clear`),
             // then bind the result register.
             self.def_S_guarded(dst, Guarded::Fixnum);
+            self.set_int_range(dst, dst_range);
             self.gp_regfile.bind(dst_gp, dst, /* dirty */ true);
         }
     }
@@ -357,6 +377,12 @@ impl AbstractState {
         lhs: SlotId,
         imm: i32,
     ) {
+        // `imm` is `2k`; the range is of the untagged `k`.
+        let k = (imm / 2) as i64;
+        let k = if kind == BinOpK::Sub { -k } else { k };
+        let lhs_range = self.int_range(lhs);
+        let dst_range = IntRange::add_imm(lhs_range, k);
+        let no_overflow = IntRange::add_imm_cannot_overflow(lhs_range, k);
         let (lhs_gp, lhs_guard) = self.gp_ensure(ir, lhs, &[]);
         // Plan and reserve the result register before the snapshot, then
         // snapshot, then clear — the same three steps as `binop_integer_gp`.
@@ -373,9 +399,11 @@ impl AbstractState {
             lhs: lhs_gp,
             imm,
             deopt,
+            no_overflow,
         });
         if let Some(dst) = dst {
             self.def_S_guarded(dst, Guarded::Fixnum);
+            self.set_int_range(dst, dst_range);
             self.gp_regfile.bind(dst_gp, dst, /* dirty */ true);
         }
     }

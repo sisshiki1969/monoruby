@@ -15,11 +15,32 @@ use super::*;
 /// - stack
 ///
 impl Codegen {
-    pub(super) fn integer_binop(&mut self, lhs: GP, rhs: GP, kind: BinOpK, deopt: &DestLabel) {
+    pub(super) fn integer_binop(
+        &mut self,
+        lhs: GP,
+        rhs: GP,
+        kind: BinOpK,
+        deopt: &DestLabel,
+        no_overflow: bool,
+    ) {
         let lhs_r = lhs as u64;
         let rhs_r = rhs as u64;
         assert_eq!(0, self.jit.get_page());
         match kind {
+            // The operands' ranges prove the result a fixnum
+            // (`doc/jit_int_range.md`): no overflow check, and the add
+            // with its retag is one `lea`.
+            BinOpK::Add if no_overflow => {
+                monoasm!( &mut self.jit,
+                    lea R(lhs_r), [R(lhs_r) + R(rhs_r) - 1];
+                );
+            }
+            BinOpK::Sub if no_overflow => {
+                monoasm!( &mut self.jit,
+                    subq R(lhs_r), R(rhs_r);
+                    addq R(lhs_r), 1;
+                );
+            }
             BinOpK::Add => {
                 let overflow = self.jit.label();
                 monoasm!( &mut self.jit,
@@ -143,9 +164,25 @@ impl Codegen {
     /// ### in/out
     /// - lhs: tagged Fixnum operand, receives the tagged result
     ///
-    pub(super) fn integer_binop_imm(&mut self, lhs: GP, imm: i32, kind: BinOpK, deopt: &DestLabel) {
+    pub(super) fn integer_binop_imm(
+        &mut self,
+        lhs: GP,
+        imm: i32,
+        kind: BinOpK,
+        deopt: &DestLabel,
+        no_overflow: bool,
+    ) {
         let lhs_r = lhs as u64;
         assert_eq!(0, self.jit.get_page());
+        if no_overflow {
+            // Proven a fixnum by the operand's range: no overflow check.
+            match kind {
+                BinOpK::Add => monoasm!( &mut self.jit, addq R(lhs_r), (imm); ),
+                BinOpK::Sub => monoasm!( &mut self.jit, subq R(lhs_r), (imm); ),
+                _ => unreachable!(),
+            }
+            return;
+        }
         let overflow = self.jit.label();
         match kind {
             BinOpK::Add => {

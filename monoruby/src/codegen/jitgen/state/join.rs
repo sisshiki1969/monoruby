@@ -103,6 +103,9 @@ impl AbstractFrame {
         let mut actions = Vec::new();
         for i in self.all_regs() {
             self.is_used_mut(i).join(other.is_used(i));
+            // The value range, read before the placement work redefines
+            // the slot (`IntRange`).
+            let range = self.int_range(i).join(other.int_range(i));
             // De-fuse the meet (§5): `decide_join` is a pure read-only function
             // of the two input `LinkMode`s (the merge *decision*); `apply_join`
             // performs the placement mutation — and is the *only* place the meet
@@ -151,6 +154,7 @@ impl AbstractFrame {
             #[cfg(debug_assertions)]
             actions.push((i, action));
             self.apply_join(i, action);
+            self.set_int_range(i, range);
         }
         #[cfg(debug_assertions)]
         self.verify_join_replay(other, pre, &actions);

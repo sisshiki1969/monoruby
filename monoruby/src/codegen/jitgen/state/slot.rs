@@ -322,6 +322,11 @@ struct Slot {
     /// use. Valid only inside the instruction window
     /// [`SlotState::begin_instruction`] maintains.
     copy_src: Option<SlotId>,
+    /// The value range of an `S(Fixnum)` slot ([`IntRange`]). Meaningful
+    /// only while the mode stays `S(Fixnum)`: [`SlotState::set_mode`]
+    /// resets it on any change of mode, and every redefinition passes
+    /// through `V` first.
+    range: IntRange,
 }
 
 ///
@@ -422,7 +427,7 @@ impl SlotState {
         }
 
         if let JitType::Specialized {
-            args_info: JitArgumentInfo(Some(args), float_args, virtuals),
+            args_info: JitArgumentInfo(Some(args), float_args, virtuals, ranges),
             ..
         } = cc.jit_type()
         {
@@ -493,6 +498,11 @@ impl SlotState {
                     }
                     _ => {}
                 }
+            }
+            // What the call site knew about its fixnum arguments' values.
+            // A parameter the entry did not bind `S(Fixnum)` keeps none.
+            for (slot, range) in ranges {
+                ctx.set_int_range(*slot, *range);
             }
         } else {
             let fid = cc.func_id();
@@ -572,6 +582,7 @@ impl SlotState {
                 && a.dynvar_src == b.dynvar_src
                 && a.subtree_float_read == b.subtree_float_read
                 && a.copy_src == b.copy_src
+                && a.range == b.range
                 && a.used.observable() == b.used.observable()
         })
     }
@@ -592,6 +603,7 @@ impl SlotState {
             s.dynvar_src.hash(state);
             s.subtree_float_read.hash(state);
             s.copy_src.hash(state);
+            s.range.hash(state);
             s.used.observable().hash(state);
         }
     }
@@ -602,7 +614,8 @@ impl SlotState {
         // an elided object: the tables are compared beside the modes, or
         // a back edge that lost an object would pass for the recorded one
         // that still has it.
-        self.all_regs().all(|i| self.mode(i).equiv(&other.mode(i)))
+        self.all_regs()
+            .all(|i| self.mode(i).equiv(&other.mode(i)) && self.int_range(i) == other.int_range(i))
             && self.virtuals.len() == other.virtuals.len()
             && self.virtuals.iter().all(|v| other.virtuals.contains(v))
     }
@@ -734,7 +747,26 @@ impl SlotState {
 
 impl SlotState {
     pub(super) fn set_mode(&mut self, slot: SlotId, mode: LinkMode) {
-        self.slots[slot.0 as usize].mode = mode;
+        let s = &mut self.slots[slot.0 as usize];
+        if s.mode != mode {
+            s.range = IntRange::UNKNOWN;
+        }
+        s.mode = mode;
+    }
+
+    /// The recorded range of *slot* ([`SlotState::int_range`] reads it).
+    pub(super) fn slot_range(&self, slot: SlotId) -> IntRange {
+        self.slots[slot.0 as usize].range
+    }
+
+    pub(super) fn set_slot_range(&mut self, slot: SlotId, range: IntRange) {
+        self.slots[slot.0 as usize].range = range;
+    }
+
+    /// The local *slot* is a live copy of ([`Slot::copy_src`]), while the
+    /// copy window holds.
+    pub(super) fn copy_source(&self, slot: SlotId) -> Option<SlotId> {
+        self.slots[slot.0 as usize].copy_src
     }
 
     pub(super) fn is_used(&self, slot: SlotId) -> &IsUsed {
@@ -1334,6 +1366,7 @@ impl SlotState {
             match self.slots[i].mode {
                 LinkMode::S(Guarded::Class(class)) if !is_immediate_class(class) => {
                     self.slots[i].mode = LinkMode::S(Guarded::Value);
+                    self.slots[i].range = IntRange::UNKNOWN;
                 }
                 // The non-nil half of a `NilOr` is a heap-class proof like
                 // any other; nothing expressible remains once it falls.
@@ -1341,6 +1374,7 @@ impl SlotState {
                     if !is_immediate_class(class) =>
                 {
                     self.slots[i].mode = LinkMode::S(Guarded::Value);
+                    self.slots[i].range = IntRange::UNKNOWN;
                 }
                 _ => {}
             }
@@ -1409,6 +1443,7 @@ impl SlotState {
     pub(in crate::codegen::jitgen) fn forget_latched_class_proofs(&mut self, slots: &[SlotId]) {
         for slot in slots {
             self.slots[slot.0 as usize].mode = LinkMode::S(Guarded::Value);
+            self.slots[slot.0 as usize].range = IntRange::UNKNOWN;
         }
     }
 
@@ -2923,7 +2958,7 @@ impl LinkMode {
         callid: CallSiteId,
         state: &AbstractState,
         handover: Option<SlotBase>,
-    ) -> (Vec<Self>, Vec<(SlotId, VirtualSrc)>) {
+    ) -> (Vec<Self>, Vec<(SlotId, VirtualSrc)>, Vec<(SlotId, IntRange)>) {
         let CallSiteInfo { recv, .. } = &store[callid];
         let recv = state.mode(*recv);
         Self::from_caller_inner(store, fid, callid, state, recv, handover)
@@ -2935,9 +2970,10 @@ impl LinkMode {
         callid: CallSiteId,
         state: &AbstractState,
         self_class: ClassId,
-    ) -> Vec<Self> {
+    ) -> (Vec<Self>, Vec<(SlotId, IntRange)>) {
         let recv = LinkMode::S(Guarded::Class(self_class));
-        Self::from_caller_inner(store, fid, callid, state, recv, None).0
+        let (modes, _, ranges) = Self::from_caller_inner(store, fid, callid, state, recv, None);
+        (modes, ranges)
     }
 
     fn from_caller_inner(
@@ -2947,7 +2983,7 @@ impl LinkMode {
         state: &AbstractState,
         recv: LinkMode,
         handover: Option<SlotBase>,
-    ) -> (Vec<Self>, Vec<(SlotId, VirtualSrc)>) {
+    ) -> (Vec<Self>, Vec<(SlotId, VirtualSrc)>, Vec<(SlotId, IntRange)>) {
         let kw_args = store[callid].kw_args();
         let CallSiteInfo {
             args,
@@ -2958,10 +2994,14 @@ impl LinkMode {
         let info = &store[fid];
         let mut slots = vec![];
         let mut virtuals = vec![];
+        let mut ranges = vec![];
         slots.push(recv);
         // A positional argument that is an elided object: `V` in the
         // callee, the object re-based onto this frame.
-        let push_arg = |slots: &mut Vec<Self>, virtuals: &mut Vec<(SlotId, VirtualSrc)>, arg| {
+        let push_arg = |slots: &mut Vec<Self>,
+                        virtuals: &mut Vec<(SlotId, VirtualSrc)>,
+                        ranges: &mut Vec<(SlotId, IntRange)>,
+                        arg| {
             match state.virtual_at(arg) {
                 Some(src) => {
                     let Some(base) = handover else {
@@ -2982,7 +3022,18 @@ impl LinkMode {
                     virtuals.push((SlotId(slots.len() as u16), src));
                     slots.push(Self::V);
                 }
-                None => slots.push(state.mode(arg)),
+                None => {
+                    // A constant argument is a constant in the callee too;
+                    // only an `S(Fixnum)` one hands a range over.
+                    let range = match state.mode(arg) {
+                        LinkMode::S(Guarded::Fixnum) => state.int_range(arg),
+                        _ => IntRange::UNKNOWN,
+                    };
+                    if !range.is_unknown() {
+                        ranges.push((SlotId(slots.len() as u16), range));
+                    }
+                    slots.push(state.mode(arg))
+                }
             }
         };
         let (filled_req, filled_opt, filled_post, rest_len) = info.apply_args(*pos_num);
@@ -2990,13 +3041,13 @@ impl LinkMode {
         let opt_len = filled_opt.len();
         let post_len = filled_post.len();
         for i in filled_req {
-            push_arg(&mut slots, &mut virtuals, *args + i);
+            push_arg(&mut slots, &mut virtuals, &mut ranges, *args + i);
         }
         for _ in req_len..info.req_num() {
             slots.push(Self::nil());
         }
         for i in req_len..req_len + opt_len {
-            push_arg(&mut slots, &mut virtuals, *args + i);
+            push_arg(&mut slots, &mut virtuals, &mut ranges, *args + i);
         }
         for _ in opt_len..info.opt_num() {
             slots.push(Self::none());
@@ -3019,7 +3070,7 @@ impl LinkMode {
         }
         let start = req_len + opt_len + rest_len;
         for i in start..start + post_len {
-            push_arg(&mut slots, &mut virtuals, *args + i);
+            push_arg(&mut slots, &mut virtuals, &mut ranges, *args + i);
         }
         for _ in post_len..info.post_num() {
             slots.push(Self::nil());
@@ -3036,7 +3087,7 @@ impl LinkMode {
         if info.kw_rest().is_some() {
             slots.push(Self::S(Guarded::Class(HASH_CLASS)));
         }
-        (slots, virtuals)
+        (slots, virtuals, ranges)
     }
 }
 

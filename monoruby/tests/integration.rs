@@ -160,6 +160,7 @@ mod invoked_name;
 mod io_console;
 mod io_read_conversion;
 mod ivar_ty;
+mod jit_int_range;
 mod jit_method_deps;
 mod jit_method_missing;
 mod jit_send;

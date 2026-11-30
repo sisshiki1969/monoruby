@@ -724,10 +724,9 @@ impl<'a> JitContext<'a> {
             outer,
         } = block.add(1);
         debug_assert!(self.store.is_simple_call(callee_fid, callid));
-        let args_info = JitArgumentInfo::new(
-            LinkMode::from_caller_yield(&self.store, callee_fid, callid, state, self_class),
-            vec![],
-        );
+        let (modes, ranges) =
+            LinkMode::from_caller_yield(&self.store, callee_fid, callid, state, self_class);
+        let args_info = JitArgumentInfo::new(modes, vec![], ranges);
         // A frameless callee never asks for a stage-2 splice landing
         // (`specialized_iseq`).
         self.current_frame_mut().landing_sink = false;

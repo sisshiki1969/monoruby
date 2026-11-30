@@ -13,6 +13,16 @@ use super::*;
 use crate::codegen::jitgen::asmir::ArrayIndexKind;
 
 impl AbstractFrame {
+    /// A runtime index whose range proves it non-negative skips the
+    /// negative-index normalization (`doc/jit_int_range.md`). Read before
+    /// `load_fixnum`, whose guard resets an unproven slot's range.
+    fn fixnum_index_kind(&self, idx: SlotId) -> ArrayIndexKind {
+        if self.int_range(idx).is_nonneg() {
+            ArrayIndexKind::NonNegFixnum
+        } else {
+            ArrayIndexKind::Fixnum
+        }
+    }
 
 pub(crate) fn array_integer_index(
         &mut self,
@@ -28,10 +38,9 @@ pub(crate) fn array_integer_index(
                 kind: ArrayIndexKind::U16(idx),
             });
         } else {
+            let kind = self.fixnum_index_kind(idx);
             self.load_fixnum(ir, idx, GP::Rsi);
-            ir.push(AsmInst::ArrayIndex {
-                kind: ArrayIndexKind::Fixnum,
-            });
+            ir.push(AsmInst::ArrayIndex { kind });
         }
         self.def_rax2acc(ir, dst);
     }
@@ -71,6 +80,7 @@ pub(crate) fn array_integer_index_assign(
                 wb,
             });
         } else {
+            let kind = self.fixnum_index_kind(idx);
             self.load_fixnum(ir, idx, GP::Rsi);
             self.load(ir, src, GP::Rdx);
             let using_fpr = self.get_using_fpr(ir);
@@ -78,7 +88,7 @@ pub(crate) fn array_integer_index_assign(
             // before the exit, so a frameless body may take it.
             let error = ir.new_error_pure(self);
             ir.push(AsmInst::ArrayIndexAssign {
-                kind: ArrayIndexKind::Fixnum,
+                kind,
                 using_fpr,
                 error,
                 wb,

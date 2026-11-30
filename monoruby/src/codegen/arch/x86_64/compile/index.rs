@@ -146,6 +146,13 @@ impl Codegen {
                 }
                 self.array_index(&out_range);
             }
+            ArrayIndexKind::NonNegFixnum => {
+                let generic = self.jit.label();
+                monoasm! { &mut self.jit,
+                    sarq  rsi, 1;
+                };
+                self.array_index(&generic);
+            }
             ArrayIndexKind::Fixnum => {
                 let generic = self.jit.label();
                 let checked = self.jit.label();
@@ -188,6 +195,13 @@ impl Codegen {
                 monoasm! { &mut self.jit,
                     movl rsi, (idx);
                 }
+                self.array_index_assign(using_fpr, &generic, error, wb);
+            }
+            ArrayIndexKind::NonNegFixnum => {
+                let generic = self.jit.label();
+                monoasm! { &mut self.jit,
+                    sarq  rsi, 1;
+                };
                 self.array_index_assign(using_fpr, &generic, error, wb);
             }
             ArrayIndexKind::Fixnum => {

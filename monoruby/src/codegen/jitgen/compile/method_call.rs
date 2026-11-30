@@ -2017,10 +2017,9 @@ impl<'a> JitContext<'a> {
         } = block.add(1);
         let simple = self.store.is_simple_call(callee_fid, callid);
         let args_info = if simple {
-            JitArgumentInfo::new(
-                LinkMode::from_caller_yield(&self.store, callee_fid, callid, state, self_class),
-                vec![],
-            )
+            let (modes, ranges) =
+                LinkMode::from_caller_yield(&self.store, callee_fid, callid, state, self_class);
+            JitArgumentInfo::new(modes, vec![], ranges)
         } else {
             JitArgumentInfo::default()
         };
@@ -2871,9 +2870,9 @@ impl<'a> JitContext<'a> {
             None
         };
         let mut args_info = if specializable {
-            let (modes, virtuals) =
+            let (modes, virtuals, ranges) =
                 LinkMode::from_caller(&self.store, fid, callid, state, handover);
-            JitArgumentInfo::new(modes, virtuals)
+            JitArgumentInfo::new(modes, virtuals, ranges)
         } else {
             JitArgumentInfo::default()
         };

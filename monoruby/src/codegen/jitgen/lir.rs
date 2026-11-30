@@ -619,6 +619,9 @@ pub(in crate::codegen) enum LInst {
         lhs: GP,
         rhs: GP,
         deopt: DestLabel,
+        /// `Add`/`Sub` only: the operands' ranges prove the result a fixnum,
+        /// so no overflow check is emitted.
+        no_overflow: bool,
     },
     /// Fixnum fast-path `lhs <op> imm` with a compile-time constant folded into
     /// the instruction's immediate operand. `imm` is the **doubled untagged**
@@ -630,6 +633,8 @@ pub(in crate::codegen) enum LInst {
         lhs: GP,
         imm: i32,
         deopt: DestLabel,
+        /// The result is proven a fixnum: no overflow check.
+        no_overflow: bool,
     },
     /// Fixnum doubling (`x + x` with both operands in one register):
     /// `add reg, reg; jo; sub reg, 1` — the addition happens on the tagged

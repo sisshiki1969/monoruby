@@ -1935,7 +1935,7 @@ impl<'a> JitContext<'a> {
         // The taken edge leaves from the `CondBr`, whose stack top a
         // dispatch arm (still inside the producer) has not reached yet.
         let sp = self.iseq().get_sp(pos);
-        if let Some((flags, narrow)) = self.take_cond_flags(cond) {
+        if let Some((flags, narrow, int_cmp)) = self.take_cond_flags(cond) {
             let dest = self.label();
             ir.push(AsmInst::BrFlags {
                 flags,
@@ -1953,6 +1953,12 @@ impl<'a> JitContext<'a> {
                 };
                 side_state.narrow_S_guarded(narrow.slot, taken);
                 state.narrow_S_guarded(narrow.slot, fallthrough);
+            }
+            // A fixnum compare: each side knows which way it came out.
+            if let Some(ops) = int_cmp {
+                let taken = brkind == BrKind::BrIf;
+                side_state.narrow_int_cmp(&ops, taken);
+                state.narrow_int_cmp(&ops, !taken);
             }
             side_state.set_next_sp(sp);
             self.new_side_branch(pos, dest_bb, side_state, dest);

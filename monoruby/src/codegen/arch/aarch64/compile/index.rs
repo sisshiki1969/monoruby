@@ -170,6 +170,13 @@ impl Codegen {
                 }
                 self.array_index(&out_range);
             }
+            ArrayIndexKind::NonNegFixnum => {
+                let generic = self.jit.label();
+                monoasm_arm64! { &mut self.jit,
+                    asr x3, x3, #1;         // untag index (proven non-negative)
+                }
+                self.array_index(&generic);
+            }
             ArrayIndexKind::Fixnum => {
                 // Single-page layout (no select_page — see Codegen::array_index):
                 // the negative-index normalization is laid out inline; a
@@ -209,6 +216,13 @@ impl Codegen {
                 let generic = self.jit.label();
                 monoasm_arm64! { &mut self.jit,
                     mov x3, (idx as u64);   // index (already non-negative)
+                }
+                self.array_index_assign(using_fpr, &generic, error, wb);
+            }
+            ArrayIndexKind::NonNegFixnum => {
+                let generic = self.jit.label();
+                monoasm_arm64! { &mut self.jit,
+                    asr x3, x3, #1;         // untag index (proven non-negative)
                 }
                 self.array_index_assign(using_fpr, &generic, error, wb);
             }

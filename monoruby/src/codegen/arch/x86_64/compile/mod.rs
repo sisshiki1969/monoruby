@@ -815,16 +815,18 @@ impl Codegen {
                 lhs,
                 rhs,
                 deopt,
+                no_overflow,
             } => {
-                self.integer_binop(lhs, rhs, kind, &deopt);
+                self.integer_binop(lhs, rhs, kind, &deopt, no_overflow);
             }
             LInst::IntegerBinOpImm {
                 kind,
                 lhs,
                 imm,
                 deopt,
+                no_overflow,
             } => {
-                self.integer_binop_imm(lhs, imm, kind, &deopt);
+                self.integer_binop_imm(lhs, imm, kind, &deopt, no_overflow);
             }
             LInst::IntegerDouble { reg, deopt } => {
                 self.integer_double(reg, &deopt);

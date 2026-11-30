@@ -485,6 +485,7 @@ impl Codegen {
                 lhs,
                 rhs,
                 deopt,
+                no_overflow,
             } => {
                 // Every edge into this exit sets rdi first: the overflow and
                 // divide-by-zero paths each stamp their own marker symbol
@@ -497,6 +498,7 @@ impl Codegen {
                         lhs,
                         rhs,
                         deopt,
+                        no_overflow: false,
                     });
                     self.encode_linst(LInst::Mov {
                         dst: dst.into(),
@@ -514,6 +516,7 @@ impl Codegen {
                         lhs: dst,
                         rhs,
                         deopt,
+                        no_overflow,
                     });
                 }
             }
@@ -537,6 +540,7 @@ impl Codegen {
                 lhs,
                 imm,
                 deopt,
+                no_overflow,
             } => {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(GP::Rdi));
                 if dst != lhs {
@@ -550,6 +554,7 @@ impl Codegen {
                     lhs: dst,
                     imm,
                     deopt,
+                    no_overflow,
                 });
             }
             // Register-form comparison. Operands are already in GP registers and

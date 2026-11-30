@@ -7528,6 +7528,9 @@ fn string_bytesize(
     // length of the string receiver in Rdi, fixnum-tagged into Rax.
     ir.string_len_fixnum(GP::Rax, GP::Rdi);
     state.def_reg2acc_fixnum(ir, GP::Rax, dst);
+    if let Some(dst) = dst {
+        state.set_int_range(dst, crate::codegen::jitgen::IntRange::NONNEG);
+    }
     true
 }
 
