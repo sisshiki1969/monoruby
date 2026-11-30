@@ -269,3 +269,35 @@ fn a_spliced_break_with_a_rescue_present() {
         "#,
     );
 }
+
+/// A `throw` (or `break`) passing through an `ensure` whose body makes a
+/// closure: the closure moves the frame to the heap, and the parked
+/// unwind must follow it to be re-raised at `EnsureEnd` (#2304).
+#[test]
+fn an_unwind_survives_an_ensure_that_captures_its_frame() {
+    run_test(
+        r#"
+        def b1 = catch(:t) { begin; throw :t, 1; ensure; binding; end; 2 }
+        def b2 = catch(:t) { [1].each { begin; throw :t, 3; ensure; proc { }; end }; 4 }
+        def b3
+          [1].each do
+            begin
+              break 5
+            ensure
+              proc { }
+            end
+          end
+        end
+        def b4 = catch(:t) { begin; begin; throw :t, 6; ensure; proc {}; end; ensure; proc {}; end; 7 }
+        def b5
+          begin
+            throw :u, 8
+          ensure
+            proc { }
+          end
+          9
+        end
+        [b1, b2, b3, b4, catch(:u) { b5; 10 }]
+        "#,
+    );
+}

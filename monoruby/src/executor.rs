@@ -570,6 +570,13 @@ pub struct Executor {
     /// (`Thread.new` semantics); consumed when the root Fiber object is
     /// first materialized.
     inherited_storage: Option<Value>,
+    /// The value the last switch into this context brought (CRuby's
+    /// `fiber->cont.value`): the `resume` / `transfer` arguments, what a
+    /// child `Fiber.yield`ed or transferred back, the exception of a
+    /// `Fiber#raise`. A body that a kill unwinds to its end hands this to
+    /// whoever its termination returns to (`rb_fiber_terminate`), as the
+    /// value of the switch that brought it back.
+    switch_value: Value,
 }
 
 impl std::default::Default for Executor {
@@ -616,6 +623,7 @@ impl std::default::Default for Executor {
             yielding: false,
             fiber_blocking: true,
             killed: false,
+            switch_value: Value::nil(),
             thread_root: None,
             root_fiber_obj: None,
             inherited_storage: None,
@@ -653,6 +661,9 @@ impl alloc::GC<RValue> for Executor {
         // `$!` — the exception being handled survives as long as this
         // execution context (fiber) does.
         self.errinfo.mark(alloc);
+        // The value of the last switch in, handed on if a kill ends the
+        // body (`switch_value`).
+        //ZZ self.switch_value.mark(alloc);
         // The `Fiber` object this executor is running as (`Fiber.current`).
         if let Some(f) = self.current_fiber {
             f.mark(alloc);
@@ -1110,6 +1121,7 @@ impl Executor {
                     .expect("empty toplevel body is compiled in `Executor::init`");
                 Lfp::heap_frame(globals.main_object, globals.store[fid].meta())
             });
+        self.rekey_promoted_deferrals();
         let binding = Value::new_binding(lfp, None);
         globals.set_constant(OBJECT_CLASS, toplevel_binding_id(), binding);
         binding
@@ -2546,6 +2558,31 @@ impl Executor {
         self.sync_deferred_top();
     }
 
+    ///
+    /// Follow the frames that were moved to the heap since their unwind
+    /// was deferred. An `ensure` body that makes a closure (or a
+    /// `Binding`) promotes its frame, and with it the frames outside it:
+    /// the deferral keyed by the old stack address would then match none
+    /// of the `EnsureEnd` / `Ret` / error-exit checks of its frame, which
+    /// all see the heap copy — the parked `throw` or `Fiber#kill` was
+    /// lost, and the entry outlived its frame. Called after every
+    /// promotion on this executor's frame chain.
+    ///
+    pub(crate) fn rekey_promoted_deferrals(&mut self) {
+        if self.deferred_unwind.is_empty() {
+            return;
+        }
+        for (lfp, _) in &mut self.deferred_unwind {
+            // SAFETY: a deferral belongs to a frame that is still running
+            // its `ensure` (or an enclosing one): it is dropped when the
+            // frame is left.
+            if let Some(heap) = unsafe { lfp.promoted() } {
+                *lfp = heap;
+            }
+        }
+        self.sync_deferred_top();
+    }
+
     /// Re-sync the [`Self::deferred_top_lfp`] mirror after any mutation of
     /// `deferred_unwind`.
     fn sync_deferred_top(&mut self) {
@@ -3154,6 +3191,16 @@ impl Executor {
 
     pub(crate) fn set_killed(&mut self) {
         self.killed = true;
+    }
+
+    /// See the `switch_value` field.
+    pub(crate) fn switch_value(&self) -> Value {
+        self.switch_value
+    }
+
+    /// See the `switch_value` field.
+    pub(crate) fn set_switch_value(&mut self, val: Value) {
+        self.switch_value = val;
     }
 
     pub(crate) fn set_thread_root(&mut self, root: std::ptr::NonNull<Executor>) {
@@ -6207,6 +6254,7 @@ impl Executor {
             // the stack frame so the Proc can be used past the current
             // call.
             let outer = outer.move_frame_to_heap();
+            self.rekey_promoted_deferrals();
             self.materialize_escaped_block_handlers(globals, outer, pc);
             return Ok(Proc::from_outer(outer, fid, pc));
         }
@@ -6374,6 +6422,7 @@ impl Executor {
         pc: BytecodePtr,
     ) -> Proc {
         let outer_lfp = self.cfp().lfp().move_frame_to_heap();
+        self.rekey_promoted_deferrals();
         self.materialize_escaped_block_handlers(globals, outer_lfp, pc);
         Proc::from_outer(outer_lfp, func_id, pc)
     }
@@ -6423,7 +6472,9 @@ impl Executor {
         // "eval with binding requires a Ruby method context" and
         // `Binding#local_variables` aborted the process on `as_iseq`.
         let lfp = self.cfp().prev().unwrap().nearest_ruby_frame().lfp();
-        Binding::from_outer(lfp, pc)
+        let binding = Binding::from_outer(lfp, pc);
+        self.rekey_promoted_deferrals();
+        binding
     }
 
     ///

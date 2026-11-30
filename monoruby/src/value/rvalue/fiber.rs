@@ -227,7 +227,7 @@ impl Fiber {
             // applies (`|a|` receives `:first`, not `[:first]`).
             FiberState::Created => self.invoke_fiber(vm, globals, &arg0),
             FiberState::Suspended if self.executor().is_killed() => {
-                self.deliver_pending_kill(vm, true)
+                self.deliver_pending_kill(vm, true, arg0.peel())
             }
             FiberState::Suspended => self.resume_fiber(vm, arg0.peel()),
             FiberState::Terminated => unreachable!(),
@@ -302,7 +302,9 @@ impl Fiber {
         if self.executor_ptr() == (vm as *mut Executor) {
             // Transferring to the currently running fiber: continue in
             // place, the call evaluating to its own arguments.
-            return Ok(Self::passing_arg(args));
+            let val = Self::passing_arg(args);
+            vm.set_switch_value(val);
+            return Ok(val);
         }
         self.check_owner(vm)?;
         if self.state() == FiberState::Terminated {
@@ -325,19 +327,23 @@ impl Fiber {
         };
         let val = Self::passing_arg(args);
         match self.state() {
+            // The first activation hands the arguments to the block
+            // parameters; what the switch brought is nil then (CRuby's
+            // `rb_fiber_start` clears `cont.value`).
             FiberState::Created => {
                 self.prepare_activation(vm, return_to, false);
                 let res = self.invoke_fiber_inner(vm, globals, args, None, false);
                 self.receive_switch_back(vm, res)
             }
             FiberState::Suspended if self.executor().is_killed() => {
-                self.deliver_pending_kill(vm, false)
+                self.deliver_pending_kill(vm, false, val)
             }
             FiberState::Suspended => {
                 {
                     let child = self.executor_mut();
                     child.set_return_to(return_to);
                     child.set_yielding(false);
+                    child.set_switch_value(val);
                 }
                 let invoker = CODEGEN.with(|codegen| codegen.borrow().transfer_fiber);
                 #[cfg(feature = "prof")]
@@ -369,14 +375,17 @@ impl Fiber {
     /// CRuby's `fiber_switch` checks `fiber->killed` as soon as the fiber
     /// is back (`fiber_check_killed`), so the fiber unwinds from its
     /// suspension point instead of continuing, and the switch evaluates
-    /// to nil once it has terminated. Delivered here, on the switching
+    /// to *val* — what it passed in, which the fiber hands back when it
+    /// terminates (`switch_value`). Delivered here, on the switching
     /// side, as the kill injection `Fiber#kill` itself does; nothing of
     /// the fiber runs in between, so the two are indistinguishable.
     pub(crate) fn deliver_pending_kill(
         &mut self,
         vm: &mut Executor,
         resume_style: bool,
+        val: Value,
     ) -> Result<Value> {
+        self.executor_mut().set_switch_value(val);
         let err = MonorubyErr::new(MonorubyErrKind::FiberKill, "killed");
         self.inject_error(vm, err, resume_style)
     }
@@ -615,6 +624,7 @@ impl Fiber {
             let child = self.executor_mut();
             child.set_return_to(vm_ptr);
             child.set_yielding(false);
+            child.set_switch_value(val);
         }
         let invoker = CODEGEN.with(|codegen| codegen.borrow().resume_fiber);
         #[cfg(feature = "prof")]
@@ -655,11 +665,23 @@ impl Fiber {
     ///   `prev` and our `resuming_fiber`) and marks a yield-suspension.
     /// - Maps the null switch value to "an error was relayed into MY
     ///   executor" (termination relay / raise injection).
-    /// - Swallows the kill unwind of a killed child (`Fiber#kill`).
+    /// - Records the value the switch brought as `vm`'s `switch_value`.
+    /// - Swallows the kill unwind of a killed child (`Fiber#kill`), the
+    ///   switch evaluating to the child's own `switch_value`, as CRuby's
+    ///   `rb_fiber_terminate` passes `cont.value` on.
     /// - Delivers a `Fiber#kill` that targeted *us* while we were an active
     ///   ancestor on the resume chain, or while we were switched away
     ///   with a kill already marked on us.
     ///
+    /// What the switch back from a child a kill ended evaluates to: the
+    /// value of the child's last switch in, which `vm` now holds as its
+    /// own.
+    fn killed_switch_value(&self, vm: &mut Executor) -> Value {
+        let val = self.executor().switch_value();
+        vm.set_switch_value(val);
+        val
+    }
+
     fn receive_switch_back(&mut self, vm: &mut Executor, res: Option<Value>) -> Result<Value> {
         #[cfg(feature = "prof")]
         crate::prof::set_executor(vm);
@@ -692,18 +714,21 @@ impl Fiber {
             return Err(MonorubyErr::new(MonorubyErrKind::FiberKill, "killed"));
         }
         match res {
-            Some(val) => Ok(val),
+            Some(val) => {
+                vm.set_switch_value(val);
+                Ok(val)
+            }
             None => {
                 let killed = self.executor().is_killed();
                 if vm.has_error() {
                     let err = vm.take_error();
                     if killed && matches!(err.kind(), MonorubyErrKind::FiberKill) {
-                        Ok(Value::nil())
+                        Ok(self.killed_switch_value(vm))
                     } else {
                         Err(err)
                     }
                 } else if killed {
-                    Ok(Value::nil())
+                    Ok(self.killed_switch_value(vm))
                 } else if self.executor().has_error() {
                     // Legacy activation-error path: the error stayed on the
                     // child executor.
