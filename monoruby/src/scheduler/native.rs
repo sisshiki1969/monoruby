@@ -161,7 +161,7 @@ fn with_gvl<R>(f: impl FnOnce(&Gvl, &GvlThread) -> R) -> R {
 }
 
 /// Take the GVL for `cur`, which becomes the current thread.
-fn acquire(cur: Value) {
+fn acquire(cur: Thread) {
     with_gvl(|gvl, th| gvl.acquire(th));
     SCHEDULER.with(|s| s.borrow_mut().current = Some(cur));
 }
@@ -171,12 +171,12 @@ fn release() {
 }
 
 /// Let a waiting thread run (if any) and come back as current.
-fn yield_now(cur: Value) {
+fn yield_now(cur: Thread) {
     with_gvl(|gvl, th| gvl.yield_now(th));
     SCHEDULER.with(|s| s.borrow_mut().current = Some(cur));
 }
 
-fn current() -> Value {
+fn current() -> Thread {
     SCHEDULER.with(|s| s.borrow().current.unwrap())
 }
 
@@ -194,16 +194,16 @@ pub(super) fn publish_main_exec(vm: &mut Executor) {
 
 /// Write a wake byte to `thread`'s pipe (a no-op before its first park
 /// gave it one).
-fn unpark(thread: Value) {
-    if let Some(p) = &thread.as_thread_inner().parker {
+fn unpark(thread: Thread) {
+    if let Some(p) = &thread.parker {
         p.unpark();
     }
 }
 
 /// A parked thread becomes runnable: mark it and wake it. Returns
 /// whether it was parked.
-pub(super) fn wake_parked(mut thread: Value) -> bool {
-    let inner = thread.as_thread_inner_mut();
+pub(super) fn wake_parked(mut thread: Thread) -> bool {
+    let inner = &mut *thread;
     if matches!(
         inner.state(),
         ThreadState::Sleeping | ThreadState::Joining | ThreadState::IoWaiting
@@ -222,8 +222,8 @@ pub(super) fn wake_parked(mut thread: Value) -> bool {
 /// ends, and the thread takes the interrupt on its way back under the
 /// GVL. Returns whether a signal was sent. A thread that is simply
 /// running Ruby needs nothing: it reaches a poll point on its own.
-pub(super) fn interrupt_blocking(thread: Value) -> bool {
-    match thread.as_thread_inner().blocking_tid {
+pub(super) fn interrupt_blocking(thread: Thread) -> bool {
+    match thread.blocking_tid {
         Some(tid) => {
             ensure_ubf_handler();
             // SAFETY: `tid` is a live kernel thread of this process — it
@@ -258,7 +258,7 @@ pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
     let mut cur = current();
     let is_main = SCHEDULER.with(|s| s.borrow().main == Some(cur));
     {
-        let inner = cur.as_thread_inner_mut();
+        let inner = &mut *cur;
         inner.resume_exec = Some(std::ptr::NonNull::from(&mut *vm));
         // SAFETY: pthread_self has no preconditions.
         inner.blocking_tid = Some(unsafe { libc::pthread_self() });
@@ -276,7 +276,7 @@ pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
     release();
     let r = f();
     acquire(cur);
-    let inner = cur.as_thread_inner_mut();
+    let inner = &mut *cur;
     inner.state = ThreadState::Runnable;
     inner.blocking_tid = None;
     inner.resume_exec = None;
@@ -329,7 +329,7 @@ pub(super) fn fd_closing(fd: i32) {
         .try_with(|s| s.try_borrow().ok().map(|s| s.threads.clone()))
         .flatten();
     for t in threads.unwrap_or_default() {
-        let inner = t.as_thread_inner();
+        let inner = &*t;
         if inner.state() == ThreadState::IoWaiting && inner.park_fds.contains(&fd) {
             wake_parked(t);
         }
@@ -344,7 +344,7 @@ struct Start {
     vm: usize,
     globals: usize,
     poll_flag: usize,
-    thread: Value,
+    thread: Thread,
     /// Shared with the spawner so that, if the kernel thread cannot be
     /// created, the spawner takes the handle back and unregisters it.
     gvl_thread: Arc<Mutex<Option<GvlThread>>>,
@@ -357,7 +357,7 @@ unsafe impl Send for Start {}
 /// Register a freshly created thread object and start its kernel
 /// thread, which queues itself on the GVL before this returns — so the
 /// `Thread.new` caller's `pass` hands it its first slice.
-pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Value) -> Result<()> {
+pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Thread) -> Result<()> {
     ensure_main(vm);
     ensure_ubf_handler();
     let (gvl_thread, probe) = with_gvl(|gvl, _| {
@@ -365,7 +365,7 @@ pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Value)
         let probe = th.wait_probe();
         (th, probe)
     });
-    thread.as_thread_inner_mut().parker = Some(Parker::new());
+    thread.parker = Some(Parker::new());
     let gvl_thread = Arc::new(Mutex::new(Some(gvl_thread)));
     let start = Start {
         vm: crate::vm::vm() as *const crate::vm::Vm as usize,
@@ -477,9 +477,9 @@ fn thread_main(start: Start) {
 }
 
 /// Run the body block on this kernel thread and finalize the thread.
-fn run_body(globals: &mut Globals, mut thread: Value) {
+fn run_body(globals: &mut Globals, mut thread: Thread) {
     let (handle, proc, args, root_lep) = {
-        let inner = thread.as_thread_inner_mut();
+        let inner = &mut *thread;
         debug_assert_eq!(inner.state(), ThreadState::Created);
         inner.native_tid = Some(super::current_kernel_tid());
         // Killed / raised into before the body ran: dies unstarted, the
@@ -542,7 +542,7 @@ fn run_body(globals: &mut Globals, mut thread: Value) {
 fn park(
     vm: &mut Executor,
     globals: &mut Globals,
-    mut cur: Value,
+    mut cur: Thread,
     state: ThreadState,
     fds: &[(i32, i16)],
     deadline: Option<Instant>,
@@ -550,7 +550,7 @@ fn park(
     let indefinite = fds.is_empty() && deadline.is_none();
     let is_main = SCHEDULER.with(|s| s.borrow().main == Some(cur));
     let wake_fd = {
-        let inner = cur.as_thread_inner_mut();
+        let inner = &mut *cur;
         if inner.parker.is_none() {
             inner.parker = Some(Parker::new());
         }
@@ -564,7 +564,7 @@ fn park(
         publish_main_exec(vm);
     }
     if indefinite && let Some(err) = check_deadlock(cur, is_main) {
-        let inner = cur.as_thread_inner_mut();
+        let inner = &mut *cur;
         inner.state = ThreadState::Runnable;
         inner.park_indefinite = false;
         inner.resume_exec = None;
@@ -603,9 +603,9 @@ fn park(
     };
     // Under the GVL again: no waker can write to the pipe now, so a
     // drain leaves it empty for the next park.
-    cur.as_thread_inner_mut().parker.as_ref().unwrap().drain();
-    let unpark = |mut cur: Value| {
-        let inner = cur.as_thread_inner_mut();
+    cur.parker.as_ref().unwrap().drain();
+    let unpark = |mut cur: Thread| {
+        let inner = &mut *cur;
         let woken = inner.state != state;
         inner.state = ThreadState::Runnable;
         inner.park_indefinite = false;
@@ -639,13 +639,13 @@ fn park(
 /// nothing will: "No live threads left. Deadlock?" — a fatal error in
 /// the main thread, as CRuby's. Returned to a main
 /// `cur` to raise in place; queued on main (and main woken) otherwise.
-fn check_deadlock(cur: Value, is_main: bool) -> Option<MonorubyErr> {
+fn check_deadlock(cur: Thread, is_main: bool) -> Option<MonorubyErr> {
     if ignore_deadlock() {
         return None;
     }
     let all_parked = SCHEDULER.with(|s| {
         s.borrow().threads.iter().all(|t| {
-            let inner = t.as_thread_inner();
+            let inner = &*t;
             *t == cur
                 || inner.is_dead()
                 || (matches!(inner.state(), ThreadState::Sleeping | ThreadState::Joining)
@@ -660,9 +660,7 @@ fn check_deadlock(cur: Value, is_main: bool) -> Option<MonorubyErr> {
         return Some(err);
     }
     let mut main = SCHEDULER.with(|s| s.borrow().main.unwrap());
-    main.as_thread_inner_mut()
-        .pending
-        .push_back(PendingInterrupt::Raise(err));
+    main.pending.push_back(PendingInterrupt::Raise(err));
     wake_parked(main);
     None
 }
@@ -679,7 +677,7 @@ pub(super) fn sleep(
     deliver_pending_now(vm, globals, cur, true)?;
     {
         let mut cur = cur;
-        let inner = cur.as_thread_inner_mut();
+        let inner = &mut *cur;
         if inner.park_permit {
             inner.park_permit = false;
             return Ok((Duration::ZERO, true));
@@ -715,9 +713,9 @@ pub(super) fn pass(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
     // Published for the span another thread runs, as `park` does: a
     // basic-op redefinition there converts this thread's compiled
     // frames through it (`scheduler::suspended_executors`).
-    cur.as_thread_inner_mut().resume_exec = Some(std::ptr::NonNull::from(&mut *vm));
+    cur.resume_exec = Some(std::ptr::NonNull::from(&mut *vm));
     yield_now(cur);
-    cur.as_thread_inner_mut().resume_exec = None;
+    cur.resume_exec = None;
     flush_pending_reports(vm, globals);
     deliver_pending_now(vm, globals, cur, false)
 }
@@ -726,7 +724,7 @@ pub(super) fn pass(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
 pub(super) fn join(
     vm: &mut Executor,
     globals: &mut Globals,
-    mut target: Value,
+    mut target: Thread,
     timeout: Option<Duration>,
 ) -> Result<bool> {
     ensure_main(vm);
@@ -741,7 +739,7 @@ pub(super) fn join(
     loop {
         flush_pending_reports(vm, globals);
         deliver_pending_now(vm, globals, cur, true)?;
-        if target.as_thread_inner().is_dead() {
+        if target.is_dead() {
             return Ok(true);
         }
         if let Some(dl) = deadline
@@ -762,7 +760,7 @@ pub(super) fn join(
         // target stays blocking with a deliverable interrupt, parking
         // on a short deadline so the retry is periodic rather than
         // one-shot.
-        let park_deadline = if target.as_thread_inner().state() == ThreadState::Blocking
+        let park_deadline = if target.state() == ThreadState::Blocking
             && (super::wake_worthy(&globals.store, target) || super::ubf_io_requested(target))
         {
             interrupt_blocking(target);
@@ -771,11 +769,11 @@ pub(super) fn join(
         } else {
             deadline
         };
-        target.as_thread_inner_mut().joiners.push(cur);
+        target.joiners.push(cur);
         let res = park(vm, globals, cur, ThreadState::Joining, &[], park_deadline);
         // Finalization takes the joiners it wakes; a timeout or a signal
         // leaves ours behind.
-        target.as_thread_inner_mut().joiners.retain(|j| *j != cur);
+        target.joiners.retain(|j| *j != cur);
         res?;
     }
 }
@@ -804,12 +802,12 @@ pub(super) fn terminate_all(vm: &mut Executor, globals: &mut Globals) {
     if !is_current_main() {
         return;
     }
-    let targets: Vec<Value> = SCHEDULER.with(|s| {
+    let targets: Vec<Thread> = SCHEDULER.with(|s| {
         let s = s.borrow();
         s.threads
             .iter()
             .copied()
-            .filter(|t| Some(*t) != s.main && !t.as_thread_inner().is_dead())
+            .filter(|t| Some(*t) != s.main && !t.is_dead())
             .collect()
     });
     if !targets.is_empty() {
@@ -818,16 +816,14 @@ pub(super) fn terminate_all(vm: &mut Executor, globals: &mut Globals) {
         // below reads all of them at every turn.
         let _rooted = super::Terminating::root(&targets);
         for mut t in targets.iter().copied() {
-            t.as_thread_inner_mut()
-                .pending
-                .push_back(PendingInterrupt::Kill);
+            t.pending.push_back(PendingInterrupt::Kill);
             if !wake_parked(t) {
                 interrupt_blocking(t);
             }
         }
         publish_main_exec(vm);
         for _ in 0..10_000 {
-            if targets.iter().all(|t| t.as_thread_inner().is_dead()) {
+            if targets.iter().all(|t| t.is_dead()) {
                 break;
             }
             // Same lost-wakeup as `join`'s: the one signal sent above can
@@ -836,7 +832,7 @@ pub(super) fn terminate_all(vm: &mut Executor, globals: &mut Globals) {
             // blocking with the Kill queued — idempotent, and the loop is
             // bounded.
             for t in targets.iter().copied() {
-                let inner = t.as_thread_inner();
+                let inner = &*t;
                 if !inner.is_dead()
                     && inner.state() == ThreadState::Blocking
                     && super::wake_worthy(&globals.store, t)
@@ -879,13 +875,13 @@ pub(super) fn terminate_all(vm: &mut Executor, globals: &mut Globals) {
 /// The forking thread is the child's only thread — and its main thread
 /// (CRuby's fork semantics: the others' kernel threads belong to the
 /// parent).
-pub(super) fn fork_child_reset_threads(cur: Option<Value>) {
+pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
     SCHEDULER.with(|s| {
         let mut s = s.borrow_mut();
         let threads = s.threads.clone();
         for mut t in threads {
             if Some(t) != cur {
-                t.as_thread_inner_mut().mark_dead_for_fork();
+                t.mark_dead_for_fork();
             }
         }
         // Gone from `Thread.list` too, as a thread that finished is.
@@ -900,7 +896,7 @@ pub(super) fn fork_child_reset_threads(cur: Option<Value>) {
     if let Some(mut cur) = cur {
         // The wake pipe is shared with the parent (fork copies the fd
         // table): a fresh one.
-        let inner = cur.as_thread_inner_mut();
+        let inner = &mut *cur;
         if inner.parker.is_some() {
             inner.parker = Some(Parker::new());
         }

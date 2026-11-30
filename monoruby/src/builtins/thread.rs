@@ -278,7 +278,7 @@ fn pending_interrupt_p(
     let filter = pending_filter(globals, lfp)?;
     Ok(Value::bool(scheduler::pending_interrupt_p(
         &globals.store,
-        lfp.self_val(),
+        Thread::new(lfp.self_val()),
         filter,
     )))
 }
@@ -356,7 +356,8 @@ fn thread_raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodeP
         };
         err.explicit_cause = Some(cause);
     }
-    scheduler::interrupt(vm, globals, lfp.self_val(), PendingInterrupt::Raise(err))?;
+    let target = Thread::new(lfp.self_val());
+    scheduler::interrupt(vm, globals, target, PendingInterrupt::Raise(err))?;
     Ok(Value::nil())
 }
 
@@ -370,7 +371,7 @@ fn thread_raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodeP
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/kill.html]
 #[monoruby_builtin]
 fn thread_kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    scheduler::interrupt(vm, globals, lfp.self_val(), PendingInterrupt::Kill)?;
+    scheduler::interrupt(vm, globals, Thread::new(lfp.self_val()), PendingInterrupt::Kill)?;
     Ok(lfp.self_val())
 }
 
@@ -380,12 +381,15 @@ fn thread_kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/kill.html]
 #[monoruby_builtin]
 fn thread_class_kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let target = lfp.arg(0);
-    if !target.is_thread() {
-        return Err(MonorubyErr::typeerr("wrong argument type (expected VM/thread)"));
-    }
+    let Some(target) = Thread::try_new(lfp.arg(0)) else {
+        return Err(MonorubyErr::wrong_argument_type(
+            &globals.store,
+            lfp.arg(0),
+            "VM/thread",
+        ));
+    };
     scheduler::interrupt(vm, globals, target, PendingInterrupt::Kill)?;
-    Ok(target)
+    Ok(target.as_val())
 }
 
 ///
@@ -398,7 +402,7 @@ fn thread_class_kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Byte
 fn thread_class_exit(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
     let cur = scheduler::current_thread(vm);
     scheduler::interrupt(vm, globals, cur, PendingInterrupt::Kill)?;
-    Ok(cur)
+    Ok(cur.as_val())
 }
 
 /// Allocator: an inert shell (never scheduled). Exists for Ruby-level
@@ -430,25 +434,25 @@ fn thread_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _pc: BytecodeP
     // dispatch #initialize (a subclass override runs and must reach the
     // native initialize below via super), then verify it did.
     let class_id = lfp.self_val().as_class_id();
-    let obj = Value::new_thread(class_id, ThreadInner::shell());
+    let obj = Thread::alloc(class_id, ThreadInner::shell());
     let args: Vec<Value> = lfp.arg(0).as_array().to_vec();
     vm.invoke_method_inner(
         globals,
         IdentId::get_id("initialize"),
-        obj,
+        obj.as_val(),
         &args,
         lfp.block(),
         None,
     )?;
     // Note: not a state check — the body may already have run to
     // completion (Dead) during the eager first slice.
-    if obj.as_thread_inner().is_uninitialized_shell() {
+    if obj.is_uninitialized_shell() {
         return Err(MonorubyErr::threaderr(
             &globals.store,
             "uninitialized thread - check 'Thread#initialize'",
         ));
     }
-    Ok(obj)
+    Ok(obj.as_val())
 }
 
 ///
@@ -465,7 +469,7 @@ fn thread_initialize(
     lfp: Lfp,
     pc: BytecodePtr,
 ) -> Result<Value> {
-    let mut self_ = lfp.self_val();
+    let mut self_ = Thread::new(lfp.self_val());
     let bh = match lfp.block() {
         Some(bh) => bh,
         None => {
@@ -475,7 +479,7 @@ fn thread_initialize(
             ));
         }
     };
-    if !self_.as_thread_inner().is_uninitialized_shell() {
+    if !self_.is_uninitialized_shell() {
         return Err(MonorubyErr::threaderr(
             &globals.store,
             "already initialized thread",
@@ -490,19 +494,19 @@ fn thread_initialize(
         let loc = Value::string(format!("{path}:{line}"));
         let _ = globals
             .store
-            .set_ivar(self_, IdentId::get_id("/__spawn_location"), loc);
+            .set_ivar(self_.as_val(), IdentId::get_id("/__spawn_location"), loc);
     }
     let args = lfp.arg(0).as_array().to_vec();
-    *self_.as_thread_inner_mut() = ThreadInner::new(proc, args);
+    *self_ = ThreadInner::new(proc, args);
     if let Some(storage) = super::fiber::current_fiber_storage(vm, globals)? {
-        self_.as_thread_inner_mut().seed_fiber_storage(storage);
+        self_.seed_fiber_storage(storage);
     }
     scheduler::spawn(vm, globals, self_)?;
     // The eager first slice must keep `self_` (and this frame's Values)
     // rooted: `pass` is a scheduler entry (GC-safe park point), and the
     // thread is reachable via the scheduler registry.
     scheduler::pass(vm, globals)?;
-    Ok(self_)
+    Ok(self_.as_val())
 }
 
 /// `Thread.start` / `Thread.fork`: same as `Thread.new`, but a missing
@@ -528,9 +532,9 @@ fn thread_start(
     let proc = vm.generate_proc(globals, bh, pc)?;
     let class_id = lfp.self_val().as_class_id();
     let args = lfp.arg(0).as_array().to_vec();
-    let mut thread = Value::new_thread(class_id, ThreadInner::new(proc.clone(), args));
+    let mut thread = Thread::alloc(class_id, ThreadInner::new(proc.clone(), args));
     if let Some(storage) = super::fiber::current_fiber_storage(vm, globals)? {
-        thread.as_thread_inner_mut().seed_fiber_storage(storage);
+        thread.seed_fiber_storage(storage);
     }
     if let Some(iseq) = globals.store.resolve_iseq(proc.func_id()) {
         let info = &globals.store[iseq];
@@ -539,12 +543,11 @@ fn thread_start(
         let loc = Value::string(format!("{path}:{line}"));
         let _ = globals
             .store
-            .set_ivar(thread, IdentId::get_id("/__spawn_location"), loc);
+            .set_ivar(thread.as_val(), IdentId::get_id("/__spawn_location"), loc);
     }
-    let _ = &mut thread;
     scheduler::spawn(vm, globals, thread)?;
     scheduler::pass(vm, globals)?;
-    Ok(thread)
+    Ok(thread.as_val())
 }
 
 ///
@@ -553,7 +556,7 @@ fn thread_start(
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/current.html]
 #[monoruby_builtin]
 fn thread_current(vm: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(scheduler::current_thread(vm))
+    Ok(scheduler::current_thread(vm).as_val())
 }
 
 fn thread_current_gen(
@@ -583,7 +586,7 @@ extern "C" fn thread_current_c(
     _: Value,
     _: Value,
 ) -> Option<Value> {
-    Some(scheduler::current_thread(vm))
+    Some(scheduler::current_thread(vm).as_val())
 }
 
 ///
@@ -592,7 +595,7 @@ extern "C" fn thread_current_c(
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/main.html]
 #[monoruby_builtin]
 fn thread_main(vm: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(scheduler::main_thread(vm))
+    Ok(scheduler::main_thread(vm).as_val())
 }
 
 ///
@@ -613,7 +616,8 @@ fn thread_pass(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr)
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/list.html]
 #[monoruby_builtin]
 fn thread_list(vm: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::array_from_vec(scheduler::thread_list(vm)))
+    let threads = scheduler::thread_list(vm);
+    Ok(Value::array_from_iter(threads.into_iter().map(Thread::as_val)))
 }
 
 ///
@@ -769,7 +773,7 @@ pub(crate) fn num2dbl(vm: &mut Executor, globals: &mut Globals, v: Value) -> Res
 fn join(
     vm: &mut Executor,
     globals: &mut Globals,
-    target: Value,
+    target: Thread,
     timeout: Option<std::time::Duration>,
 ) -> Result<bool> {
     if !vm.is_fiber_blocking()
@@ -793,7 +797,7 @@ fn join(
 fn join_through_scheduler(
     vm: &mut Executor,
     globals: &mut Globals,
-    target: Value,
+    mut target: Thread,
     scheduler: Value,
     timeout: Option<std::time::Duration>,
 ) -> Result<bool> {
@@ -804,10 +808,10 @@ fn join_through_scheduler(
             "Target thread must not be current thread",
         ));
     }
-    let fiber = super::fiber::current_fiber_obj(vm, globals)?;
+    let fiber = Fiber::new(super::fiber::current_fiber_obj(vm, globals)?);
     let deadline = timeout.map(|d| std::time::Instant::now() + d);
     loop {
-        if target.as_thread_inner().is_dead() {
+        if target.is_dead() {
             return Ok(true);
         }
         let left = match deadline {
@@ -820,21 +824,17 @@ fn join_through_scheduler(
                 Value::float(left.as_secs_f64())
             }
         };
-        {
-            let mut target = target;
-            target.as_thread_inner_mut().fiber_joiners.push((cur, fiber));
-        }
+        target.fiber_joiners.push((cur, fiber));
         let res = vm.invoke_method_inner(
             globals,
             IdentId::get_id("block"),
             scheduler,
-            &[target, left],
+            &[target.as_val(), left],
             None,
             None,
         );
         let taken = {
-            let mut target = target;
-            let joiners = &mut target.as_thread_inner_mut().fiber_joiners;
+            let joiners = &mut target.fiber_joiners;
             let before = joiners.len();
             joiners.retain(|(_, f)| *f != fiber);
             before == joiners.len()
@@ -856,7 +856,7 @@ fn join_through_scheduler(
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/join.html]
 #[monoruby_builtin]
 fn thread_join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
+    let self_ = Thread::new(lfp.self_val());
     let timeout = join_timeout(vm, globals, lfp)?;
     let dead = join(vm, globals, self_, timeout)?;
     if !dead {
@@ -864,10 +864,10 @@ fn thread_join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
     }
     // A thread that terminated with an exception re-raises it in the
     // joiner (CRuby).
-    if let Some(err) = self_.as_thread_inner().exception.clone() {
+    if let Some(err) = self_.exception.clone() {
         return Err(err);
     }
-    Ok(self_)
+    Ok(self_.as_val())
 }
 
 ///
@@ -879,9 +879,9 @@ fn thread_join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/value.html]
 #[monoruby_builtin]
 fn thread_value(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
+    let self_ = Thread::new(lfp.self_val());
     join(vm, globals, self_, None)?;
-    let inner = self_.as_thread_inner();
+    let inner = &*self_;
     if let Some(err) = inner.exception.clone() {
         return Err(err);
     }
@@ -897,8 +897,8 @@ fn thread_value(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodeP
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/status.html]
 #[monoruby_builtin]
 fn thread_status(vm: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let inner = self_.as_thread_inner();
+    let self_ = Thread::new(lfp.self_val());
+    let inner = &*self_;
     Ok(match inner.state() {
         ThreadState::Dead => {
             if inner.exception.is_some() {
@@ -947,8 +947,8 @@ fn thread_status(vm: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 /// match `/in 'accept'/` rely on the label being present.
 #[monoruby_builtin]
 fn thread_backtrace(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
-    match self_.as_thread_inner().state() {
+    let self_ = Thread::new(lfp.self_val());
+    match self_.state() {
         ThreadState::Dead => return Ok(Value::nil()),
         ThreadState::Created => return Ok(Value::array_from_vec(vec![])),
         _ => {}
@@ -956,7 +956,7 @@ fn thread_backtrace(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytec
     let frames = if scheduler::current_thread(vm) == self_ {
         // Skip this builtin's own frame.
         super::kernel::collect_backtrace(globals, vm.cfp(), 1, None, 64, true)
-    } else if let Some(exec) = self_.as_thread_inner().resume_exec {
+    } else if let Some(exec) = self_.resume_exec {
         // SAFETY: we hold the GVL — a parked thread's executor is
         // quiescent until it gets the GVL back, so its frame chain cannot
         // change under us.
@@ -984,7 +984,7 @@ fn thread_backtrace(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytec
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/alive=3f.html]
 #[monoruby_builtin]
 fn thread_alive(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(!lfp.self_val().as_thread_inner().is_dead()))
+    Ok(Value::bool(!Thread::new(lfp.self_val()).is_dead()))
 }
 
 ///
@@ -998,8 +998,8 @@ fn thread_fiber_scheduler(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let thread = lfp.self_val();
-    Ok(thread.as_thread_inner().fiber_scheduler.unwrap_or_default())
+    let thread = Thread::new(lfp.self_val());
+    Ok(thread.fiber_scheduler.unwrap_or_default())
 }
 
 ///
@@ -1016,7 +1016,7 @@ fn thread_native_thread_id(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    Ok(match scheduler::native_thread_id(lfp.self_val()) {
+    Ok(match scheduler::native_thread_id(Thread::new(lfp.self_val())) {
         Some(tid) => Value::integer(tid),
         None => Value::nil(),
     })
@@ -1030,7 +1030,7 @@ fn thread_native_thread_id(
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/stop=3f.html]
 #[monoruby_builtin]
 fn thread_stop_p(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let state = lfp.self_val().as_thread_inner().state();
+    let state = Thread::new(lfp.self_val()).state();
     Ok(Value::bool(matches!(
         state,
         ThreadState::Dead
@@ -1050,14 +1050,14 @@ fn thread_stop_p(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/wakeup.html]
 #[monoruby_builtin]
 fn thread_wakeup(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
+    let self_ = Thread::new(lfp.self_val());
     if !scheduler::wakeup(self_) {
         return Err(MonorubyErr::threaderr(
             &globals.store,
             "killed thread",
         ));
     }
-    Ok(self_)
+    Ok(self_.as_val())
 }
 
 /// Internal: wake used by the Ruby-level sync primitives in startup.rb.
@@ -1071,14 +1071,14 @@ fn thread_wakeup_permit(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
+    let self_ = Thread::new(lfp.self_val());
     if !scheduler::wakeup_permit(self_) {
         return Err(MonorubyErr::threaderr(
             &globals.store,
             "killed thread",
         ));
     }
-    Ok(self_)
+    Ok(self_.as_val())
 }
 
 ///
@@ -1090,7 +1090,7 @@ fn thread_wakeup_permit(
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/run.html]
 #[monoruby_builtin]
 fn thread_run(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
+    let self_ = Thread::new(lfp.self_val());
     if !scheduler::wakeup(self_) {
         return Err(MonorubyErr::threaderr(
             &globals.store,
@@ -1098,7 +1098,7 @@ fn thread_run(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
         ));
     }
     scheduler::pass(vm, globals)?;
-    Ok(self_)
+    Ok(self_.as_val())
 }
 
 #[cfg(test)]
@@ -2143,6 +2143,30 @@ mod tests {
             t = Thread.new { :x }
             t.join
             [t.kill == t, Thread.kill(t) == t]
+            "#,
+        );
+        // Thread.kill takes a Thread only.
+        run_test_once(
+            r#"
+            [1, nil, Object.new].map { |x| (Thread.kill(x) rescue [$!.class, $!.message]) }
+            "#,
+        );
+    }
+
+    #[test]
+    fn thread_run_and_pending_interrupt_of_another_thread() {
+        run_test_once(
+            r#"
+            r = []
+            t = Thread.new { sleep }
+            sleep 0.01 until t.stop?
+            r << t.pending_interrupt?
+            t.kill
+            t.join
+            t = Thread.new { Thread.stop; :woke }
+            sleep 0.01 until t.stop?
+            r << (t.run == t) << t.value
+            r
             "#,
         );
     }

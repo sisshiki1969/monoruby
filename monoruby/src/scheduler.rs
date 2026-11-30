@@ -28,11 +28,11 @@ pub(crate) struct Scheduler {
     /// All live (non-terminated) thread objects, including main — a GC
     /// root. Dead threads are pruned at finalization (user references
     /// keep them alive from the frames that hold them).
-    threads: Vec<Value>,
+    threads: Vec<Thread>,
     /// The thread currently executing. `None` until the main thread
     /// object is lazily created.
-    current: Option<Value>,
-    main: Option<Value>,
+    current: Option<Thread>,
+    main: Option<Thread>,
     /// The main thread's root `Executor`, published by main right before
     /// it lets go of the GVL (`native::publish_main_exec`), so that a
     /// collection another thread runs marks main's frames. `None` until
@@ -48,7 +48,7 @@ pub(crate) struct Scheduler {
     /// that the exit hook did not answer, as (joining thread, fiber);
     /// answered with the scheduler's `unblock` at the next safepoint
     /// (`flush_pending_reports`), like the reports.
-    pending_unblocks: Vec<(Value, Value)>,
+    pending_unblocks: Vec<(Thread, Fiber)>,
     /// Re-entrancy latch for `flush_pending_reports`: the `$stderr.write`
     /// invoke can itself park (full pipe), and the park entry is a flush
     /// point.
@@ -64,7 +64,7 @@ pub(crate) struct Scheduler {
     /// one of the *other* dying threads runs in its ensure clause —
     /// while the wait loop on the main thread's Rust stack, which the
     /// collector does not scan, still reads its state (#2027).
-    terminating: Vec<Value>,
+    terminating: Vec<Thread>,
     /// `Thread.ignore_deadlock` (the truthiness of the value last
     /// assigned, as CRuby stores it). While set, the deadlock detector
     /// is off and a program whose threads all wait forever simply
@@ -166,13 +166,7 @@ pub(crate) fn set_ignore_deadlock(on: bool) {
 /// Tell the preempt timer how many live threads exist. Computed under
 /// the borrow, reported outside it.
 fn notify_thread_count() {
-    let live = SCHEDULER.with(|s| {
-        s.borrow()
-            .threads
-            .iter()
-            .filter(|t| !t.as_thread_inner().is_dead())
-            .count()
-    });
+    let live = SCHEDULER.with(|s| s.borrow().threads.iter().filter(|t| !t.is_dead()).count());
     crate::preempt::on_thread_count(live);
 }
 
@@ -193,7 +187,7 @@ pub(crate) fn dump_state_for_gc() -> String {
         ) + &s
             .main
             .map(|m| {
-                let inner = m.as_thread_inner();
+                let inner = &*m;
                 format!(
                     " main_state={:?} main_resume_exec={:?} main_resume_parent_fiber={:?}",
                     inner.state,
@@ -211,7 +205,7 @@ pub(crate) fn dump_state_for_gc() -> String {
 
 /// The `Thread` object for the currently running thread, creating the
 /// main thread object lazily on first use.
-pub(crate) fn current_thread(vm: &mut Executor) -> Value {
+pub(crate) fn current_thread(vm: &mut Executor) -> Thread {
     // `current` is set from the moment the main thread object exists
     // (`ensure_main` sets both), so one look answers nearly every call:
     // this is `Thread.current`, and what `Mutex` and `Monitor` ask on
@@ -239,7 +233,7 @@ pub(crate) fn current_thread_id() -> u64 {
 }
 
 /// The main thread's `Thread` object.
-pub(crate) fn main_thread(vm: &mut Executor) -> Value {
+pub(crate) fn main_thread(vm: &mut Executor) -> Thread {
     ensure_main(vm);
     SCHEDULER.with(|s| s.borrow().main.unwrap())
 }
@@ -270,7 +264,7 @@ pub(crate) fn suspended_executors() -> Vec<std::ptr::NonNull<Executor>> {
             if Some(t) == s.current {
                 continue;
             }
-            let inner = t.as_thread_inner();
+            let inner = &*t;
             if matches!(inner.state(), ThreadState::Created | ThreadState::Dead) {
                 continue;
             }
@@ -294,14 +288,14 @@ pub(crate) fn suspended_executors() -> Vec<std::ptr::NonNull<Executor>> {
 /// last child status per thread).
 pub(crate) fn last_status(vm: &mut Executor) -> Option<Value> {
     let thread = current_thread(vm);
-    thread.as_thread_inner().last_status
+    thread.last_status
 }
 
 /// Record a reaped child's `Process::Status` as the current thread's
 /// `$?` / `Process.last_status`.
 pub(crate) fn set_last_status(vm: &mut Executor, status: Value) {
     let mut thread = current_thread(vm);
-    thread.as_thread_inner_mut().last_status = Some(status);
+    thread.last_status = Some(status);
 }
 
 /// Forget the current thread's `$?` / `Process.last_status` (CRuby's
@@ -309,11 +303,11 @@ pub(crate) fn set_last_status(vm: &mut Executor, status: Value) {
 /// behind, and neither does one that has not finished.
 pub(crate) fn clear_last_status(vm: &mut Executor) {
     let mut thread = current_thread(vm);
-    thread.as_thread_inner_mut().last_status = None;
+    thread.last_status = None;
 }
 
 /// All alive threads (`Thread.list`).
-pub(crate) fn thread_list(vm: &mut Executor) -> Vec<Value> {
+pub(crate) fn thread_list(vm: &mut Executor) -> Vec<Thread> {
     ensure_main(vm);
     SCHEDULER.with(|s| s.borrow().threads.clone())
 }
@@ -348,8 +342,8 @@ pub(crate) fn current_kernel_tid() -> i64 {
 
 /// `Thread#native_thread_id`: the kernel thread `thread` runs on, or
 /// `None` once it is dead (and until its body has been dispatched).
-pub(crate) fn native_thread_id(thread: Value) -> Option<i64> {
-    let inner = thread.as_thread_inner();
+pub(crate) fn native_thread_id(thread: Thread) -> Option<i64> {
+    let inner = &*thread;
     if inner.is_dead() {
         return None;
     }
@@ -364,7 +358,7 @@ pub(crate) fn thread_alive_by_id(id: u64) -> bool {
         s.borrow()
             .threads
             .iter()
-            .any(|t| t.id() == id && !t.as_thread_inner().is_dead())
+            .any(|t| t.id() == id && !t.is_dead())
     })
 }
 
@@ -374,9 +368,7 @@ pub(crate) fn has_other_live_threads() -> bool {
     SCHEDULER.with(|s| {
         let s = s.borrow();
         let cur = s.current;
-        s.threads
-            .iter()
-            .any(|t| Some(*t) != cur && !t.as_thread_inner().is_dead())
+        s.threads.iter().any(|t| Some(*t) != cur && !t.is_dead())
     })
 }
 
@@ -385,7 +377,7 @@ fn ensure_main(vm: &mut Executor) {
     if need {
         // Allocate before borrowing (allocation can trigger GC, which
         // re-enters the scheduler to mark it).
-        let main = Value::new_thread(THREAD_CLASS, ThreadInner::main());
+        let main = Thread::alloc(THREAD_CLASS, ThreadInner::main());
         SCHEDULER.with(|s| {
             let mut s = s.borrow_mut();
             if s.main.is_none() {
@@ -406,7 +398,7 @@ fn is_current_main() -> bool {
 }
 
 /// Register a freshly created thread object and start its kernel thread.
-pub(crate) fn spawn(vm: &mut Executor, globals: &mut Globals, thread: Value) -> Result<()> {
+pub(crate) fn spawn(vm: &mut Executor, globals: &mut Globals, thread: Thread) -> Result<()> {
     native::spawn(vm, globals, thread)
 }
 
@@ -416,8 +408,8 @@ pub(crate) fn spawn(vm: &mut Executor, globals: &mut Globals, thread: Value) -> 
 /// A thread blocked in a C extension call that registered an unblock
 /// function (`rb_thread_call_without_gvl`) is woken through it, as
 /// CRuby's `rb_thread_wakeup` interrupts a blocking region.
-pub(crate) fn wakeup(thread: Value) -> bool {
-    if thread.as_thread_inner().blocking_ubf.is_some() && !thread.as_thread_inner().is_dead() {
+pub(crate) fn wakeup(thread: Thread) -> bool {
+    if thread.blocking_ubf.is_some() && !thread.is_dead() {
         unblock(thread);
         return true;
     }
@@ -443,7 +435,7 @@ pub(crate) struct Ubf {
 /// Interrupt `thread`, which is blocked in an extension call with an
 /// unblock function: through `interrupt_blocking` (the unblocking
 /// signal, then the function).
-fn unblock(thread: Value) {
+fn unblock(thread: Thread) {
     if !native::interrupt_blocking(thread) {
         // Not inside the GVL-less region yet: the function alone (it
         // makes the call return whenever it starts).
@@ -460,7 +452,7 @@ fn unblock(thread: Value) {
 pub(crate) fn unblock_main_for_signal() {
     let main = SCHEDULER.with(|s| s.borrow().main);
     if let Some(main) = main
-        && main.as_thread_inner().blocking_ubf.is_some()
+        && main.blocking_ubf.is_some()
     {
         unblock(main);
     }
@@ -470,8 +462,8 @@ pub(crate) fn unblock_main_for_signal() {
 /// (a second call could write to an fd the first one closed, as
 /// ruby/spec's own `unblock_gvl_func` does). Called with the GVL held,
 /// as CRuby calls it; the function must not touch the interpreter.
-pub(crate) fn run_ubf(mut thread: Value) {
-    let ubf = &mut thread.as_thread_inner_mut().blocking_ubf;
+pub(crate) fn run_ubf(mut thread: Thread) {
+    let ubf = &mut thread.blocking_ubf;
     match ubf {
         Some(Ubf {
             func: Some(func),
@@ -497,9 +489,9 @@ pub(crate) fn run_ubf(mut thread: Value) {
 
 /// `thread` is blocked in an extension call whose `RUBY_UBF_IO`
 /// unblocking was asked for and has not taken effect yet.
-pub(crate) fn ubf_io_requested(thread: Value) -> bool {
+pub(crate) fn ubf_io_requested(thread: Thread) -> bool {
     matches!(
-        thread.as_thread_inner().blocking_ubf,
+        thread.blocking_ubf,
         Some(Ubf {
             func: None,
             requested: true,
@@ -517,12 +509,12 @@ pub(crate) fn ubf_io_requested(thread: Value) -> bool {
 /// registering itself and parking, and the primitive's wake landing in
 /// that window would otherwise be lost, leaving the waiter parked
 /// forever (see `ThreadInner::park_permit`).
-pub(crate) fn wakeup_permit(thread: Value) -> bool {
+pub(crate) fn wakeup_permit(thread: Thread) -> bool {
     wakeup_inner(thread, true)
 }
 
-fn wakeup_inner(mut thread: Value, permit: bool) -> bool {
-    let inner = thread.as_thread_inner_mut();
+fn wakeup_inner(mut thread: Thread, permit: bool) -> bool {
+    let inner = &mut *thread;
     match inner.state() {
         ThreadState::Dead => false,
         ThreadState::Sleeping => {
@@ -570,7 +562,7 @@ struct Terminating {
 }
 
 impl Terminating {
-    fn root(targets: &[Value]) -> Self {
+    fn root(targets: &[Thread]) -> Self {
         SCHEDULER.with(|s| {
             let terminating = &mut s.borrow_mut().terminating;
             let base = terminating.len();
@@ -608,7 +600,7 @@ pub(crate) fn pass(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
 pub(crate) fn join(
     vm: &mut Executor,
     globals: &mut Globals,
-    target: Value,
+    target: Thread,
     timeout: Option<Duration>,
 ) -> Result<bool> {
     native::join(vm, globals, target, timeout)
@@ -652,8 +644,8 @@ fn interrupt_timing(store: &Store, inner: &ThreadInner, int: &PendingInterrupt) 
 /// FIFO with per-element masking, like CRuby's `pending_interrupt_queue`:
 /// masked elements are skipped (they stay queued), the first allowed one
 /// is delivered.
-fn deliverable_index(store: &Store, thread: Value, at_blocking: bool) -> Option<usize> {
-    let inner = thread.as_thread_inner();
+fn deliverable_index(store: &Store, thread: Thread, at_blocking: bool) -> Option<usize> {
+    let inner = &*thread;
     inner
         .pending
         .iter()
@@ -667,8 +659,8 @@ fn deliverable_index(store: &Store, thread: Value, at_blocking: bool) -> Option<
 /// Whether any queued interrupt warrants waking a parked target (i.e. is
 /// not masked `:never`; a parked thread counts as blocking, so
 /// `:on_blocking` qualifies).
-fn wake_worthy(store: &Store, thread: Value) -> bool {
-    let inner = thread.as_thread_inner();
+fn wake_worthy(store: &Store, thread: Thread) -> bool {
+    let inner = &*thread;
     inner
         .pending
         .iter()
@@ -676,8 +668,8 @@ fn wake_worthy(store: &Store, thread: Value) -> bool {
 }
 
 /// Remove queue element `idx` and turn it into the error to raise.
-fn take_pending_as_error(mut thread: Value, idx: usize) -> Option<MonorubyErr> {
-    let inner = thread.as_thread_inner_mut();
+fn take_pending_as_error(mut thread: Thread, idx: usize) -> Option<MonorubyErr> {
+    let inner = &mut *thread;
     match inner.pending.remove(idx)? {
         PendingInterrupt::Kill => {
             inner.killed = true;
@@ -695,7 +687,7 @@ fn take_pending_as_error(mut thread: Value, idx: usize) -> Option<MonorubyErr> {
 pub(crate) fn deliver_pending_now(
     vm: &mut Executor,
     globals: &mut Globals,
-    thread: Value,
+    mut thread: Thread,
     at_blocking: bool,
 ) -> Result<()> {
     if let Some(idx) = deliverable_index(&globals.store, thread, at_blocking)
@@ -703,9 +695,8 @@ pub(crate) fn deliver_pending_now(
     {
         // Killing the main thread terminates the process.
         let is_main = SCHEDULER.with(|s| s.borrow().main) == Some(thread);
-        if is_main && thread.as_thread_inner().killed {
-            let mut t = thread;
-            t.as_thread_inner_mut().killed = false;
+        if is_main && thread.killed {
+            thread.killed = false;
             return Err(MonorubyErr::new(MonorubyErrKind::SystemExit(0), "exit"));
         }
         return Err(finalize_delivered_raise(vm, globals, err));
@@ -749,8 +740,8 @@ fn finalize_delivered_raise(
 
 /// Whether `thread` has a queued pending interrupt (optionally filtered
 /// by exception class) — `Thread.pending_interrupt?`.
-pub(crate) fn pending_interrupt_p(store: &Store, thread: Value, filter: Option<Module>) -> bool {
-    let inner = thread.as_thread_inner();
+pub(crate) fn pending_interrupt_p(store: &Store, thread: Thread, filter: Option<Module>) -> bool {
+    let inner = &*thread;
     let Some(filter) = filter else {
         return !inner.pending.is_empty();
     };
@@ -772,8 +763,8 @@ pub(crate) fn pending_interrupt_p(store: &Store, thread: Value, filter: Option<M
 
 /// Enter / leave a `Thread.__uninterruptible` section on `thread`
 /// (a depth counter, so nesting composes).
-pub(crate) fn set_uninterruptible(mut thread: Value, on: bool) {
-    let inner = thread.as_thread_inner_mut();
+pub(crate) fn set_uninterruptible(mut thread: Thread, on: bool) {
+    let inner = &mut *thread;
     if on {
         inner.uninterruptible += 1;
     } else {
@@ -784,12 +775,12 @@ pub(crate) fn set_uninterruptible(mut thread: Value, on: bool) {
 /// Push / pop a `handle_interrupt` mask frame on the current thread.
 pub(crate) fn push_interrupt_mask(vm: &mut Executor, mask: Vec<(Value, InterruptTiming)>) {
     let mut cur = current_thread(vm);
-    cur.as_thread_inner_mut().masks.push(mask);
+    cur.masks.push(mask);
 }
 
 pub(crate) fn pop_interrupt_mask(vm: &mut Executor) {
     let mut cur = current_thread(vm);
-    cur.as_thread_inner_mut().masks.pop();
+    cur.masks.pop();
 }
 
 /// Queue an asynchronous interrupt (`Thread#kill` / `#raise`) for
@@ -798,7 +789,7 @@ pub(crate) fn pop_interrupt_mask(vm: &mut Executor) {
 pub(crate) fn interrupt(
     vm: &mut Executor,
     globals: &mut Globals,
-    mut target: Value,
+    mut target: Thread,
     int: PendingInterrupt,
 ) -> Result<()> {
     ensure_main(vm);
@@ -810,10 +801,10 @@ pub(crate) fn interrupt(
         // mask: only `:immediate` delivers in place (at_blocking =
         // false), everything else stays queued for a later delivery
         // point.
-        target.as_thread_inner_mut().pending.push_back(int);
+        target.pending.push_back(int);
         return deliver_pending_now(vm, globals, target, false);
     }
-    if target.as_thread_inner().is_dead() {
+    if target.is_dead() {
         // CRuby: killing a dead thread is a no-op; raising into one is
         // also accepted (the exception is simply lost).
         return Ok(());
@@ -821,7 +812,7 @@ pub(crate) fn interrupt(
     // Append, never overwrite: `t.raise e; t.kill` queues both, and the
     // raise is delivered first (FIFO) — the thread dies *with* the
     // exception, so report_on_exception / #join see it (CRuby).
-    target.as_thread_inner_mut().pending.push_back(int);
+    target.pending.push_back(int);
     // Wake a parked target so delivery happens promptly — unless every
     // queued interrupt is masked `:never`; a parked thread counts as
     // blocking, so `:on_blocking` wakes too.
@@ -917,9 +908,9 @@ fn root_exec(vm: &mut Executor) -> std::ptr::NonNull<Executor> {
 /// A thread killed or raised-into before its body ever ran: mark it
 /// dead without running the body (CRuby semantics for an unstarted
 /// target), record the raise as its terminating exception, wake joiners.
-fn finalize_unstarted(globals: &mut Globals, mut thread: Value, err: Option<MonorubyErr>) {
+fn finalize_unstarted(globals: &mut Globals, mut thread: Thread, err: Option<MonorubyErr>) {
     {
-        let inner = thread.as_thread_inner_mut();
+        let inner = &mut *thread;
         inner.killed = err.is_none();
         inner.exception = err;
         inner.result = None;
@@ -929,9 +920,9 @@ fn finalize_unstarted(globals: &mut Globals, mut thread: Value, err: Option<Mono
 
 /// A thread's body finished: record the outcome, wake joiners, prune the
 /// registry.
-fn finalize(globals: &mut Globals, mut thread: Value, ret: Option<Value>) {
+fn finalize(globals: &mut Globals, mut thread: Thread, ret: Option<Value>) {
     {
-        let inner = thread.as_thread_inner_mut();
+        let inner = &mut *thread;
         match ret {
             Some(v) => inner.result = Some(v),
             None => {
@@ -963,11 +954,11 @@ fn finalize(globals: &mut Globals, mut thread: Value, ret: Option<Value>) {
 
 /// Shared tail of thread termination: mark dead, wake joiners, report an
 /// unhandled exception per report_on_exception, prune the registry.
-fn finalize_common(globals: &mut Globals, mut thread: Value) {
+fn finalize_common(globals: &mut Globals, mut thread: Thread) {
     // Undelivered interrupts die with the thread (CRuby drops the
     // remaining pending_interrupt_queue too) — e.g. the kill queued
     // behind the raise the thread just died from.
-    thread.as_thread_inner_mut().pending.clear();
+    thread.pending.clear();
     // Render the report_on_exception text now (pure Rust — the thread's
     // executor has terminated, so no Ruby runs here). The text is queued
     // and written at the next safepoint of a running thread by
@@ -976,11 +967,11 @@ fn finalize_common(globals: &mut Globals, mut thread: Value) {
     queue_exception_report(globals, thread);
     SCHEDULER.with(|s| {
         let mut s = s.borrow_mut();
-        let inner = thread.as_thread_inner_mut();
+        let inner = &mut *thread;
         inner.state = ThreadState::Dead;
         let joiners = std::mem::take(&mut inner.joiners);
         for j in joiners {
-            if j.as_thread_inner().state() == ThreadState::Joining {
+            if j.state() == ThreadState::Joining {
                 native::wake_parked(j);
             }
         }
@@ -1009,9 +1000,9 @@ fn finalize_common(globals: &mut Globals, mut thread: Value) {
 /// (CRuby reports an abort_on_exception forwarding, but never a
 /// SystemExit — that is the process exiting, not a crash). Pure Rust —
 /// no Ruby is invoked here (see the caller comment).
-fn queue_exception_report(globals: &mut Globals, thread: Value) {
+fn queue_exception_report(globals: &mut Globals, thread: Thread) {
     let exc = {
-        let inner = thread.as_thread_inner();
+        let inner = &*thread;
         match &inner.exception {
             None => return,
             Some(err) if matches!(err.kind(), MonorubyErrKind::SystemExit(_)) => return,
@@ -1054,12 +1045,12 @@ fn queue_exception_report(globals: &mut Globals, thread: Value) {
     // location) must round-trip.
     let name = globals
         .store
-        .get_ivar(thread, IdentId::get_id("/__name"))
+        .get_ivar(thread.as_val(), IdentId::get_id("/__name"))
         .and_then(|v| v.is_str().map(|s| format!("@{s}")))
         .unwrap_or_default();
     let location = globals
         .store
-        .get_ivar(thread, IdentId::get_id("/__spawn_location"))
+        .get_ivar(thread.as_val(), IdentId::get_id("/__spawn_location"))
         .and_then(|v| v.is_str().map(|s| format!(" {s}")))
         .unwrap_or_default();
     // `object_id << 1`, exactly as the Ruby-side `Thread#to_s` prints
@@ -1114,14 +1105,14 @@ fn flush_pending_unblocks(vm: &mut Executor, globals: &mut Globals) {
         // The scheduler the joining thread blocked through: CRuby's
         // `rb_threadptr_join_list_wakeup` asks the waiter's thread. One
         // that has gone (closed, or replaced) leaves nothing to answer.
-        let Some(scheduler) = joiner.as_thread_inner().fiber_scheduler else {
+        let Some(scheduler) = joiner.fiber_scheduler else {
             continue;
         };
         let _ = vm.invoke_method_inner(
             globals,
             IdentId::get_id("unblock"),
             scheduler,
-            &[joiner, fiber],
+            &[joiner.as_val(), fiber.as_val()],
             None,
             None,
         );
@@ -1188,7 +1179,7 @@ fn render_exception_report(vm: &mut Executor, globals: &mut Globals) {
                 | MonorubyErrKind::BlockBreak(..)
         )
     });
-    if !reportable || thread.as_thread_inner().killed || !reports_on_exception(globals, thread) {
+    if !reportable || thread.killed || !reports_on_exception(globals, thread) {
         return;
     }
     let obj = vm.take_ex_obj(globals);
@@ -1199,13 +1190,13 @@ fn render_exception_report(vm: &mut Executor, globals: &mut Globals) {
 
 /// `Thread#report_on_exception` of *thread*: its own flag, else the
 /// `Thread` class-level default, else true.
-fn reports_on_exception(globals: &Globals, thread: Value) -> bool {
+fn reports_on_exception(globals: &Globals, thread: Thread) -> bool {
     let ivar = IdentId::get_id("/__report_on_exception");
     // An ivar explicitly set to nil counts as unset (the Ruby-side
     // accessors treat nil as "fall back to the default").
     globals
         .store
-        .get_ivar(thread, ivar)
+        .get_ivar(thread.as_val(), ivar)
         .filter(|v| !v.is_nil())
         .map(|v| v.as_bool())
         .or_else(|| {
@@ -1223,25 +1214,25 @@ fn run_thread_exit_hooks(vm: &mut Executor, globals: &mut Globals) {
     let _ = vm.invoke_method_inner(
         globals,
         IdentId::get_id("__unlock_on_exit"),
-        thread,
+        thread.as_val(),
         &[],
         None,
         None,
     );
     let joiners = {
         let mut thread = thread;
-        std::mem::take(&mut thread.as_thread_inner_mut().fiber_joiners)
+        std::mem::take(&mut thread.fiber_joiners)
     };
     for (joiner, fiber) in joiners {
         // The joining thread's scheduler (see `flush_pending_unblocks`).
-        let Some(scheduler) = joiner.as_thread_inner().fiber_scheduler else {
+        let Some(scheduler) = joiner.fiber_scheduler else {
             continue;
         };
         let _ = vm.invoke_method_inner(
             globals,
             IdentId::get_id("unblock"),
             scheduler,
-            &[joiner, fiber],
+            &[joiner.as_val(), fiber.as_val()],
             None,
             None,
         );
@@ -1252,9 +1243,9 @@ fn run_thread_exit_hooks(vm: &mut Executor, globals: &mut Globals) {
 /// the main thread (waking it if parked) when CRuby semantics call for
 /// it: always for `SystemExit`, and for any exception when the thread or
 /// the `Thread` global default has `abort_on_exception` set.
-fn forward_exception_to_main(globals: &mut Globals, thread: Value) -> bool {
+fn forward_exception_to_main(globals: &mut Globals, thread: Thread) -> bool {
     let Some(err) = ({
-        let inner = thread.as_thread_inner();
+        let inner = &*thread;
         inner.exception.clone()
     }) else {
         return false;
@@ -1263,7 +1254,7 @@ fn forward_exception_to_main(globals: &mut Globals, thread: Value) -> bool {
         let ivar = IdentId::get_id("/__abort_on_exception");
         let per_thread = globals
             .store
-            .get_ivar(thread, ivar)
+            .get_ivar(thread.as_val(), ivar)
             .map(|v| v.as_bool())
             .unwrap_or(false);
         let global_default = globals
@@ -1282,9 +1273,7 @@ fn forward_exception_to_main(globals: &mut Globals, thread: Value) -> bool {
     if main == thread {
         return false;
     }
-    main.as_thread_inner_mut()
-        .pending
-        .push_back(PendingInterrupt::Raise(err));
+    main.pending.push_back(PendingInterrupt::Raise(err));
     // Wake a parked main so delivery happens promptly (mirrors
     // `interrupt`); delivery itself still honors handle_interrupt masks.
     native::wake_parked(main);
