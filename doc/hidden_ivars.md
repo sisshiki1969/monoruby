@@ -86,11 +86,13 @@ no existing program changes meaning, and code evaluated from a string
 file's hidden slots.
 
 The Rust side reaches the same slot by its real name:
-`globals.store.get_ivar(thread, IdentId::get_id("/__spawn_location"))`.
+`globals.store.get_ivar(dir, IdentId::get_id("/__path"))`.
 Moving a variable to a hidden slot therefore means renaming it in the
-Rust code that reads it as well (`grep 'get_id("@'`) — the scheduler
-reads a thread's `/__name`, `/__report_on_exception` and
-`/__abort_on_exception` this way.
+Rust code that reads it as well (`grep 'get_id("@'`). A slot that the
+Rust side reads on a hot or GC-sensitive path is better as a field of
+the object's native payload, where there is one: a thread's name, spawn
+location and `report_on_exception` / `abort_on_exception` flags were
+hidden slots read by the scheduler, and are now fields of `ThreadInner`.
 
 ## Frozen objects
 
@@ -133,7 +135,7 @@ Besides renaming `@name` to `@__name` under the magic comment:
   (`is_internal_helper`); in `stdlib/*.rb` it is not, so prefer the copied
   slot there.
 - **Rust readers** of the variable: `get_id("@name")` becomes
-  `get_id("/__name")` (`fill_stat_ivars`, `dir_path_ivar`, the scheduler).
+  `get_id("/__name")` (`fill_stat_ivars`, `dir_path_ivar`).
 - **Marshal.** Hidden slots are not dumped. Where CRuby dumps a field of
   the C struct under a name without `@` — an exception's `key`,
   `receiver`, `name`, `args`, `status`, `tag`, `result`, `errno`, `signo`,

@@ -159,6 +159,19 @@ pub struct ThreadInner {
     /// dispatched and refreshed in a fork child. The main thread's is
     /// the creating kernel thread's.
     pub(crate) native_tid: Option<i64>,
+    /// `Thread#name`: a frozen String, or `None` (CRuby's
+    /// `rb_thread_t::name`). Survives the shell being replaced by
+    /// `Thread#initialize`, so a subclass may name itself before `super`.
+    pub(crate) name: Option<Value>,
+    /// The body block's definition site, `"path:line"`, shown by
+    /// `Thread#to_s` and the report_on_exception header.
+    pub(crate) spawn_location: Option<Value>,
+    /// `Thread#report_on_exception`, taken from the `Thread` class-level
+    /// default when the thread is created (CRuby).
+    pub(crate) report_on_exception: bool,
+    /// `Thread#abort_on_exception` (the class-level default is consulted
+    /// separately when the thread dies).
+    pub(crate) abort_on_exception: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +237,12 @@ impl alloc::GC<RValue> for ThreadInner {
         if let Some(v) = self.fiber_scheduler {
             v.mark(alloc);
         }
+        if let Some(v) = self.name {
+            v.mark(alloc);
+        }
+        if let Some(v) = self.spawn_location {
+            v.mark(alloc);
+        }
     }
 }
 
@@ -253,6 +272,10 @@ impl ThreadInner {
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: None,
+            name: None,
+            spawn_location: None,
+            report_on_exception: true,
+            abort_on_exception: false,
         }
     }
 
@@ -291,6 +314,10 @@ impl ThreadInner {
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: Some(crate::scheduler::current_kernel_tid()),
+            name: None,
+            spawn_location: None,
+            report_on_exception: true,
+            abort_on_exception: false,
         }
     }
 
@@ -321,6 +348,10 @@ impl ThreadInner {
             blocking_tid: None,
             blocking_ubf: None,
             native_tid: None,
+            name: None,
+            spawn_location: None,
+            report_on_exception: true,
+            abort_on_exception: false,
         }
     }
 

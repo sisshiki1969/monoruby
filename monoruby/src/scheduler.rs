@@ -71,6 +71,14 @@ pub(crate) struct Scheduler {
     /// waits — for a signal handler to wake one of them, the case the
     /// flag exists for.
     ignore_deadlock: bool,
+    /// `Thread.report_on_exception` (CRuby's
+    /// `vm->thread_report_on_exception`): the value a thread's own flag
+    /// starts with when it is created. True by default.
+    report_on_exception: bool,
+    /// `Thread.abort_on_exception` (CRuby's
+    /// `vm->thread_abort_on_exception`): consulted, together with the
+    /// thread's own flag, when a thread dies with an exception.
+    abort_on_exception: bool,
 }
 
 impl Scheduler {
@@ -86,6 +94,8 @@ impl Scheduler {
             native_joins: vec![],
             terminating: vec![],
             ignore_deadlock: false,
+            report_on_exception: true,
+            abort_on_exception: false,
         }
     }
 
@@ -163,6 +173,25 @@ pub(crate) fn set_ignore_deadlock(on: bool) {
     SCHEDULER.with(|s| s.borrow_mut().ignore_deadlock = on);
 }
 
+/// `Thread.report_on_exception`: the default a new thread's flag starts
+/// with.
+pub(crate) fn default_report_on_exception() -> bool {
+    SCHEDULER.with(|s| s.borrow().report_on_exception)
+}
+
+pub(crate) fn set_default_report_on_exception(on: bool) {
+    SCHEDULER.with(|s| s.borrow_mut().report_on_exception = on);
+}
+
+/// `Thread.abort_on_exception`.
+pub(crate) fn default_abort_on_exception() -> bool {
+    SCHEDULER.with(|s| s.borrow().abort_on_exception)
+}
+
+pub(crate) fn set_default_abort_on_exception(on: bool) {
+    SCHEDULER.with(|s| s.borrow_mut().abort_on_exception = on);
+}
+
 /// Tell the preempt timer how many live threads exist. Computed under
 /// the borrow, reported outside it.
 fn notify_thread_count() {
@@ -179,8 +208,7 @@ pub(crate) fn dump_state_for_gc() -> String {
             "main_exec={:?} main_exec_parent_fiber={:?} current={:016x} main={:016x} threads={}",
             s.main_exec,
             // SAFETY: forensics-only read; main_exec is live while set.
-            s.main_exec
-                .map(|e| unsafe { e.as_ref().parent_fiber() }),
+            s.main_exec.map(|e| unsafe { e.as_ref().parent_fiber() }),
             s.current.map(|v| v.id()).unwrap_or(0),
             s.main.map(|v| v.id()).unwrap_or(0),
             s.threads.len(),
@@ -645,11 +673,10 @@ fn interrupt_timing(store: &Store, inner: &ThreadInner, int: &PendingInterrupt) 
 /// masked elements are skipped (they stay queued), the first allowed one
 /// is delivered.
 fn deliverable_index(store: &Store, thread: Thread, at_blocking: bool) -> Option<usize> {
-    let inner = &*thread;
-    inner
+    thread
         .pending
         .iter()
-        .position(|int| match interrupt_timing(store, inner, int) {
+        .position(|int| match interrupt_timing(store, &thread, int) {
             InterruptTiming::Immediate => true,
             InterruptTiming::OnBlocking => at_blocking,
             InterruptTiming::Never => false,
@@ -660,11 +687,10 @@ fn deliverable_index(store: &Store, thread: Thread, at_blocking: bool) -> Option
 /// not masked `:never`; a parked thread counts as blocking, so
 /// `:on_blocking` qualifies).
 fn wake_worthy(store: &Store, thread: Thread) -> bool {
-    let inner = &*thread;
-    inner
+    thread
         .pending
         .iter()
-        .any(|int| interrupt_timing(store, inner, int) != InterruptTiming::Never)
+        .any(|int| interrupt_timing(store, &thread, int) != InterruptTiming::Never)
 }
 
 /// Remove queue element `idx` and turn it into the error to raise.
@@ -922,15 +948,14 @@ fn finalize_unstarted(globals: &mut Globals, mut thread: Thread, err: Option<Mon
 /// registry.
 fn finalize(globals: &mut Globals, mut thread: Thread, ret: Option<Value>) {
     {
-        let inner = &mut *thread;
         match ret {
-            Some(v) => inner.result = Some(v),
+            Some(v) => thread.result = Some(v),
             None => {
-                let err = inner.take_error();
-                if inner.killed && matches!(err.kind(), MonorubyErrKind::Throw(..)) {
+                let err = thread.take_error();
+                if thread.killed && matches!(err.kind(), MonorubyErrKind::Throw(..)) {
                     // The kill unwind arrived at the thread root: a clean
                     // death (status false, join returns, nothing re-raised).
-                    inner.result = None;
+                    thread.result = None;
                 } else {
                     // A bare `return` / `break` escaping a thread body has
                     // no enclosing frame on the thread's own stack:
@@ -944,7 +969,7 @@ fn finalize(globals: &mut Globals, mut thread: Thread, ret: Option<Value>) {
                         }
                         _ => err,
                     };
-                    inner.exception = Some(err);
+                    thread.exception = Some(err);
                 }
             }
         }
@@ -967,9 +992,8 @@ fn finalize_common(globals: &mut Globals, mut thread: Thread) {
     queue_exception_report(globals, thread);
     SCHEDULER.with(|s| {
         let mut s = s.borrow_mut();
-        let inner = &mut *thread;
-        inner.state = ThreadState::Dead;
-        let joiners = std::mem::take(&mut inner.joiners);
+        thread.state = ThreadState::Dead;
+        let joiners = std::mem::take(&mut thread.joiners);
         for j in joiners {
             if j.state() == ThreadState::Joining {
                 native::wake_parked(j);
@@ -979,7 +1003,7 @@ fn finalize_common(globals: &mut Globals, mut thread: Thread) {
         // ran, or they registered after it had taken the list): answered
         // at the next safepoint of a running thread — not here, where no
         // Ruby may run.
-        let left = std::mem::take(&mut inner.fiber_joiners);
+        let left = std::mem::take(&mut thread.fiber_joiners);
         s.pending_unblocks.extend(left);
         s.threads.retain(|t| *t != thread);
     });
@@ -990,7 +1014,7 @@ fn finalize_common(globals: &mut Globals, mut thread: Thread) {
     // to *any* terminating exception when the thread — or the `Thread`
     // global default — has `abort_on_exception` set. The exception stays
     // recorded on the dead thread too (`#join` / `#value` re-raise it).
-    forward_exception_to_main(globals, thread);
+    forward_exception_to_main(thread);
 }
 
 /// `Thread#report_on_exception` (instance flag, falling back to the
@@ -1002,8 +1026,7 @@ fn finalize_common(globals: &mut Globals, mut thread: Thread) {
 /// no Ruby is invoked here (see the caller comment).
 fn queue_exception_report(globals: &mut Globals, thread: Thread) {
     let exc = {
-        let inner = &*thread;
-        match &inner.exception {
+        match &thread.exception {
             None => return,
             Some(err) if matches!(err.kind(), MonorubyErrKind::SystemExit(_)) => return,
             Some(err) => {
@@ -1035,7 +1058,7 @@ fn queue_exception_report(globals: &mut Globals, thread: Thread) {
             }
         }
     };
-    if !reports_on_exception(globals, thread) {
+    if !thread.report_on_exception {
         return;
     }
     // The header mirrors Thread#inspect
@@ -1043,14 +1066,12 @@ fn queue_exception_report(globals: &mut Globals, thread: Thread) {
     // the spec matchers interpolate `t.inspect` taken while the thread
     // was running, so every inspect component (including the spawn
     // location) must round-trip.
-    let name = globals
-        .store
-        .get_ivar(thread.as_val(), IdentId::get_id("/__name"))
+    let name = thread
+        .name
         .and_then(|v| v.is_str().map(|s| format!("@{s}")))
         .unwrap_or_default();
-    let location = globals
-        .store
-        .get_ivar(thread.as_val(), IdentId::get_id("/__spawn_location"))
+    let location = thread
+        .spawn_location
         .and_then(|v| v.is_str().map(|s| format!(" {s}")))
         .unwrap_or_default();
     // `object_id << 1`, exactly as the Ruby-side `Thread#to_s` prints
@@ -1099,7 +1120,8 @@ pub(crate) fn flush_pending_reports(vm: &mut Executor, globals: &mut Globals) {
 
 fn flush_pending_unblocks(vm: &mut Executor, globals: &mut Globals) {
     loop {
-        let Some((joiner, fiber)) = SCHEDULER.with(|s| s.borrow_mut().pending_unblocks.pop()) else {
+        let Some((joiner, fiber)) = SCHEDULER.with(|s| s.borrow_mut().pending_unblocks.pop())
+        else {
             return;
         };
         // The scheduler the joining thread blocked through: CRuby's
@@ -1179,34 +1201,13 @@ fn render_exception_report(vm: &mut Executor, globals: &mut Globals) {
                 | MonorubyErrKind::BlockBreak(..)
         )
     });
-    if !reportable || thread.killed || !reports_on_exception(globals, thread) {
+    if !reportable || thread.killed || !thread.report_on_exception {
         return;
     }
     let obj = vm.take_ex_obj(globals);
     vm.temp_push(obj);
     MonorubyErr::render_report_messages(vm, globals, obj);
     vm.set_error(MonorubyErr::new_from_exception(obj.is_exception().unwrap()).with_original(obj));
-}
-
-/// `Thread#report_on_exception` of *thread*: its own flag, else the
-/// `Thread` class-level default, else true.
-fn reports_on_exception(globals: &Globals, thread: Thread) -> bool {
-    let ivar = IdentId::get_id("/__report_on_exception");
-    // An ivar explicitly set to nil counts as unset (the Ruby-side
-    // accessors treat nil as "fall back to the default").
-    globals
-        .store
-        .get_ivar(thread.as_val(), ivar)
-        .filter(|v| !v.is_nil())
-        .map(|v| v.as_bool())
-        .or_else(|| {
-            globals
-                .store
-                .get_ivar(globals.store.get_module(THREAD_CLASS).as_val(), ivar)
-                .filter(|v| !v.is_nil())
-                .map(|v| v.as_bool())
-        })
-        .unwrap_or(true)
 }
 
 fn run_thread_exit_hooks(vm: &mut Executor, globals: &mut Globals) {
@@ -1243,27 +1244,16 @@ fn run_thread_exit_hooks(vm: &mut Executor, globals: &mut Globals) {
 /// the main thread (waking it if parked) when CRuby semantics call for
 /// it: always for `SystemExit`, and for any exception when the thread or
 /// the `Thread` global default has `abort_on_exception` set.
-fn forward_exception_to_main(globals: &mut Globals, thread: Thread) -> bool {
+fn forward_exception_to_main(thread: Thread) -> bool {
     let Some(err) = ({
         let inner = &*thread;
         inner.exception.clone()
     }) else {
         return false;
     };
-    let forward = matches!(err.kind(), MonorubyErrKind::SystemExit(_)) || {
-        let ivar = IdentId::get_id("/__abort_on_exception");
-        let per_thread = globals
-            .store
-            .get_ivar(thread.as_val(), ivar)
-            .map(|v| v.as_bool())
-            .unwrap_or(false);
-        let global_default = globals
-            .store
-            .get_ivar(globals.store.get_module(THREAD_CLASS).as_val(), ivar)
-            .map(|v| v.as_bool())
-            .unwrap_or(false);
-        per_thread || global_default
-    };
+    let forward = matches!(err.kind(), MonorubyErrKind::SystemExit(_))
+        || thread.abort_on_exception
+        || SCHEDULER.with(|s| s.borrow().abort_on_exception);
     if !forward {
         return false;
     }
