@@ -35,8 +35,6 @@ class Thread
   # exception there and returning nil to the caller) whenever the
   # receiver is not the current thread.
 
-  def name = @__name
-
   # The mutexes this thread holds, as a list threaded through the mutexes
   # themselves (`Mutex#__held_next`), most recently locked first — CRuby's
   # `keeping_mutexes`. `Mutex#try_lock` pushes, `Mutex#unlock` pops (or,
@@ -121,18 +119,7 @@ class Thread
         Kernel.raise ArgumentError, "string contains null byte"
       end
     end
-    @__name = name
-  end
-
-  # Reported when a thread dies with an unhandled exception (read by the
-  # native finalizer). Falls back to the class-level default
-  # (`Thread.report_on_exception`), which defaults to true, as in CRuby.
-  def report_on_exception
-    @__report_on_exception.nil? ? Thread.report_on_exception : @__report_on_exception
-  end
-
-  def report_on_exception=(flag)
-    @__report_on_exception = flag
+    __set_name(name)
   end
 
   # The group this thread was added to (ThreadGroup#add), defaulting to
@@ -147,56 +134,24 @@ class Thread
     @__thread_group = group
   end
 
-  # CRuby's Thread#to_s: `#<Thread:0xADDR[@__name] status>` (the spawn
-  # file:line is not tracked). ruby/spec interpolates this into the
+  # CRuby's Thread#to_s: `#<Thread:0xADDR[@name][ file:line] status>`.
+  # ruby/spec interpolates this into the
   # report_on_exception output matchers, so the `#<Thread:` prefix and
   # the status word matter.
   def to_s
     st = status
     st = "dead" unless st
     s = +"#<Thread:#{format('0x%016x', object_id << 1)}"
-    s << "@#{@__name}" if @__name
-    s << " #{@__spawn_location}" if @__spawn_location
+    name = self.name
+    loc = __spawn_location
+    s << "@#{name}" if name
+    s << " #{loc}" if loc
     s << " #{st}>"
     # CRuby renders the description in BINARY, except that a non-ASCII
     # name's encoding carries through.
-    s.force_encoding(@__name && !@__name.ascii_only? ? @__name.encoding : Encoding::BINARY)
+    s.force_encoding(name && !name.ascii_only? ? name.encoding : Encoding::BINARY)
   end
   alias inspect to_s
-
-  # When set (per-thread, or the Thread global default), an exception
-  # that terminates this thread is re-raised in the main thread (read by
-  # the native finalizer, which also suppresses the report in that case,
-  # as in CRuby). Default false.
-  def abort_on_exception
-    @__abort_on_exception.nil? ? false : @__abort_on_exception
-  end
-
-  def abort_on_exception=(flag)
-    @__abort_on_exception = flag
-  end
-
-  class << self
-    def abort_on_exception
-      @__abort_on_exception.nil? ? false : @__abort_on_exception
-    end
-
-    def abort_on_exception=(flag)
-      @__abort_on_exception = flag
-    end
-
-    # Global default for Thread#report_on_exception (true, as in CRuby).
-    # Threads whose instance flag is unset fall back to this; ruby/spec's
-    # spec_helper requires the class-level accessor to exist (otherwise
-    # it installs a shim instance method that raises).
-    def report_on_exception
-      @__report_on_exception.nil? ? true : @__report_on_exception
-    end
-
-    def report_on_exception=(flag)
-      @__report_on_exception = flag
-    end
-  end
 
   # Thread objects are native (ObjTy::THREAD) and no longer run a Ruby
   # initialize, so the local-storage tables are created lazily.

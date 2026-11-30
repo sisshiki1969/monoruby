@@ -59,6 +59,17 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(THREAD_CLASS, "wakeup", thread_wakeup, 0);
     globals.define_builtin_func(THREAD_CLASS, "__wakeup_permit", thread_wakeup_permit, 0);
     globals.define_builtin_func(THREAD_CLASS, "__fiber_scheduler", thread_fiber_scheduler, 0);
+    globals.define_builtin_func(THREAD_CLASS, "name", thread_name, 0);
+    globals.define_builtin_func(THREAD_CLASS, "__set_name", thread_set_name, 1);
+    globals.define_builtin_func(THREAD_CLASS, "__spawn_location", thread_spawn_location, 0);
+    globals.define_builtin_func(THREAD_CLASS, "report_on_exception", thread_report_on_exception, 0);
+    globals.define_builtin_func(THREAD_CLASS, "report_on_exception=", thread_set_report_on_exception, 1);
+    globals.define_builtin_func(THREAD_CLASS, "abort_on_exception", thread_abort_on_exception, 0);
+    globals.define_builtin_func(THREAD_CLASS, "abort_on_exception=", thread_set_abort_on_exception, 1);
+    globals.define_builtin_class_func(THREAD_CLASS, "report_on_exception", thread_class_report_on_exception, 0);
+    globals.define_builtin_class_func(THREAD_CLASS, "report_on_exception=", thread_class_set_report_on_exception, 1);
+    globals.define_builtin_class_func(THREAD_CLASS, "abort_on_exception", thread_class_abort_on_exception, 0);
+    globals.define_builtin_class_func(THREAD_CLASS, "abort_on_exception=", thread_class_set_abort_on_exception, 1);
     globals.define_builtin_func(THREAD_CLASS, "run", thread_run, 0);
     globals.define_builtin_func_with_kw(THREAD_CLASS, "raise", thread_raise, 0, 3, false, &["cause"], true);
     globals.define_builtin_func(THREAD_CLASS, "kill", thread_kill, 0);
@@ -486,18 +497,16 @@ fn thread_initialize(
         ));
     }
     let proc = vm.generate_proc(globals, bh, pc)?;
-    // The block's definition site, shown by Thread#to_s (CRuby).
-    if let Some(iseq) = globals.store.resolve_iseq(proc.func_id()) {
-        let info = &globals.store[iseq];
-        let path = crate::globals::display_path(&info.sourceinfo).to_string();
-        let line = info.sourceinfo.get_line(&info.loc);
-        let loc = Value::string(format!("{path}:{line}"));
-        let _ = globals
-            .store
-            .set_ivar(self_.as_val(), IdentId::get_id("/__spawn_location"), loc);
-    }
     let args = lfp.arg(0).as_array().to_vec();
+    // What the shell was given before `super` (a subclass's #initialize
+    // may set them first) carries over, as CRuby's thread struct exists
+    // from allocation on.
+    let name = self_.name;
+    let abort_on_exception = self_.abort_on_exception;
     *self_ = ThreadInner::new(proc, args);
+    self_.name = name;
+    self_.abort_on_exception = abort_on_exception;
+    init_new_thread(globals, &mut self_);
     if let Some(storage) = super::fiber::current_fiber_storage(vm, globals)? {
         self_.seed_fiber_storage(storage);
     }
@@ -507,6 +516,23 @@ fn thread_initialize(
     // thread is reachable via the scheduler registry.
     scheduler::pass(vm, globals)?;
     Ok(self_.as_val())
+}
+
+/// What `Thread.new` / `Thread.start` set on a thread about to be
+/// spawned: the body block's definition site (shown by `Thread#to_s`)
+/// and the class-level `report_on_exception` default (CRuby snapshots it
+/// at creation).
+fn init_new_thread(globals: &Globals, thread: &mut Thread) {
+    thread.report_on_exception = scheduler::default_report_on_exception();
+    if let Some(iseq) = thread
+        .proc()
+        .and_then(|proc| globals.store.resolve_iseq(proc.func_id()))
+    {
+        let info = &globals.store[iseq];
+        let path = crate::globals::display_path(&info.sourceinfo).to_string();
+        let line = info.sourceinfo.get_line(&info.loc);
+        thread.spawn_location = Some(Value::string(format!("{path}:{line}")));
+    }
 }
 
 /// `Thread.start` / `Thread.fork`: same as `Thread.new`, but a missing
@@ -536,15 +562,7 @@ fn thread_start(
     if let Some(storage) = super::fiber::current_fiber_storage(vm, globals)? {
         thread.seed_fiber_storage(storage);
     }
-    if let Some(iseq) = globals.store.resolve_iseq(proc.func_id()) {
-        let info = &globals.store[iseq];
-        let path = crate::globals::display_path(&info.sourceinfo).to_string();
-        let line = info.sourceinfo.get_line(&info.loc);
-        let loc = Value::string(format!("{path}:{line}"));
-        let _ = globals
-            .store
-            .set_ivar(thread.as_val(), IdentId::get_id("/__spawn_location"), loc);
-    }
+    init_new_thread(globals, &mut thread);
     scheduler::spawn(vm, globals, thread)?;
     scheduler::pass(vm, globals)?;
     Ok(thread.as_val())
@@ -1000,6 +1018,101 @@ fn thread_fiber_scheduler(
 ) -> Result<Value> {
     let thread = Thread::new(lfp.self_val());
     Ok(thread.fiber_scheduler.unwrap_or_default())
+}
+
+///
+/// ### Thread#name
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/name.html]
+#[monoruby_builtin]
+fn thread_name(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Thread::new(lfp.self_val()).name.unwrap_or_default())
+}
+
+/// The storing half of `Thread#name=` (builtins/thread.rb coerces and
+/// validates): a frozen copy of the String, or nil to clear the name.
+#[monoruby_builtin]
+fn thread_set_name(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let mut thread = Thread::new(lfp.self_val());
+    let name = lfp.arg(0);
+    thread.name = if name.is_nil() {
+        None
+    } else {
+        let mut copy = name.dup();
+        copy.set_frozen();
+        Some(copy)
+    };
+    Ok(name)
+}
+
+/// `"path:line"` of the body block, or nil (`Thread#to_s`).
+#[monoruby_builtin]
+fn thread_spawn_location(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Thread::new(lfp.self_val()).spawn_location.unwrap_or_default())
+}
+
+///
+/// ### Thread#report_on_exception
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/report_on_exception.html]
+#[monoruby_builtin]
+fn thread_report_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(Thread::new(lfp.self_val()).report_on_exception))
+}
+
+#[monoruby_builtin]
+fn thread_set_report_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let v = lfp.arg(0);
+    Thread::new(lfp.self_val()).report_on_exception = v.as_bool();
+    Ok(v)
+}
+
+///
+/// ### Thread#abort_on_exception
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/abort_on_exception.html]
+#[monoruby_builtin]
+fn thread_abort_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(Thread::new(lfp.self_val()).abort_on_exception))
+}
+
+#[monoruby_builtin]
+fn thread_set_abort_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let v = lfp.arg(0);
+    Thread::new(lfp.self_val()).abort_on_exception = v.as_bool();
+    Ok(v)
+}
+
+///
+/// ### Thread.report_on_exception
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/report_on_exception.html]
+#[monoruby_builtin]
+fn thread_class_report_on_exception(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(scheduler::default_report_on_exception()))
+}
+
+#[monoruby_builtin]
+fn thread_class_set_report_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let v = lfp.arg(0);
+    scheduler::set_default_report_on_exception(v.as_bool());
+    Ok(v)
+}
+
+///
+/// ### Thread.abort_on_exception
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/abort_on_exception.html]
+#[monoruby_builtin]
+fn thread_class_abort_on_exception(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(scheduler::default_abort_on_exception()))
+}
+
+#[monoruby_builtin]
+fn thread_class_set_abort_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let v = lfp.arg(0);
+    scheduler::set_default_abort_on_exception(v.as_bool());
+    Ok(v)
 }
 
 ///
