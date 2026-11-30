@@ -239,7 +239,10 @@ impl Codegen {
                 monoasm_arm64! { &mut self.jit,
                     adds x3, x3, x0;        // index += len, set flags
                     b.pl checked;           // normalized non-negative -> recheck
-                    b generic;              // past the start -> out of range
+                    // Past the start: hand the generic path the index as
+                    // written, which its IndexError message reports (#2306).
+                    sub x3, x3, x0;
+                    b generic;
                 }
                 self.jit.bind_label(checked.clone());
                 self.array_index_assign(using_fpr, &generic, error, wb);

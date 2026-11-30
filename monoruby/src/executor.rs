@@ -1498,12 +1498,42 @@ impl Executor {
         }
     }
 
+    ///
+    /// CRuby's warning for a circular require (`load_lock`): the message
+    /// with the requiring line's `file:line: warning: ` in front — twice,
+    /// since the message is made by `rb_warning_string` and then handed
+    /// to `rb_warning` — followed by the backtrace as `rb_backtrace_each`
+    /// prints it, outermost frame first, and the blank line `rb_warning`'s
+    /// own newline leaves after it (#2300).
+    ///
+    fn warn_circular_require(&mut self, globals: &mut Globals, path: &std::path::Path) {
+        let prefix = match self.nearest_caller_location(&globals.store) {
+            Some(loc) => format!("{loc}: warning: "),
+            None => "warning: ".to_string(),
+        };
+        let mut msg = format!(
+            "{prefix}{prefix}loading in progress, circular require considered harmful - {}\n",
+            path.display()
+        )
+        .into_bytes();
+        for line in crate::builtins::old_style_backtrace(globals, self.cfp()) {
+            msg.extend_from_slice(line.as_rstring_inner().as_bytes());
+        }
+        msg.push(b'\n');
+        self.write_warning_value(globals, Value::string_from_vec(msg));
+    }
+
     /// Deliver one complete warning line (*msg* ends with `\n`) the way
     /// CRuby's `rb_warn` does: through `Warning.warn`, which a program
     /// may override, or `$stderr.write` before the module exists. Errors
     /// are ignored (e.g. a nil / broken `$stderr` during early
     /// bootstrap): a warning must never mask the program's result.
     pub(crate) fn write_warning(&mut self, globals: &mut Globals, msg: String) {
+        self.write_warning_value(globals, Value::string(msg));
+    }
+
+    /// [`Self::write_warning`] for a message already made a String.
+    fn write_warning_value(&mut self, globals: &mut Globals, msg_val: Value) {
         let warning = globals
             .store
             .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Warning"));
@@ -1516,7 +1546,6 @@ impl Executor {
                 IdentId::get_id("write"),
             ),
         };
-        let msg_val = Value::string(msg);
         let _ = self.invoke_method_inner(globals, method, recv, &[msg_val], None, None);
     }
 
@@ -1672,18 +1701,7 @@ impl Executor {
                             let verbose =
                                 GvarTable::get(self, globals, IdentId::get_id("$VERBOSE"));
                             if verbose.as_bool() {
-                                let msg = format!(
-                                    "loading in progress, circular require considered harmful - {}",
-                                    path.display()
-                                );
-                                let _ = self.invoke_method_inner(
-                                    globals,
-                                    IdentId::get_id("warn"),
-                                    globals.main_object,
-                                    &[Value::string(msg)],
-                                    None,
-                                    None,
-                                );
+                                self.warn_circular_require(globals, &path);
                             }
                             return Ok(false);
                         }
@@ -5222,8 +5240,9 @@ impl Executor {
         {
             return self.invoke_symbol_proc(globals, symbol, outer, args, None);
         }
+        let invoker = self.block_invoker(globals);
         let mark = self.jit_helper_cfp;
-        let res = (globals.invokers.block)(
+        let res = invoker(
             self,
             globals,
             data,
@@ -5659,8 +5678,9 @@ impl Executor {
             Some(handler) => handler.delegate().get(),
             None => Value::nil(),
         };
+        let invoker = self.block_invoker(globals);
         let mark = self.jit_helper_cfp;
-        let res = (globals.invokers.block)(
+        let res = invoker(
             self,
             globals,
             &proc,
@@ -5843,6 +5863,22 @@ impl Executor {
         let res = f(self);
         self.armed_site = false;
         res
+    }
+
+    ///
+    /// The invoker for a block about to run: the one that leaves
+    /// [`Self::site_pc`] under the block as its call site when a helper
+    /// armed it ([`Self::at_site`]) — a Hash's default proc reached from
+    /// `h[k]` (#2285) — the plain one otherwise. Like the method invoker,
+    /// it takes the arm: only the first invocation is the instruction's.
+    ///
+    #[inline]
+    fn block_invoker(&mut self, globals: &Globals) -> BlockInvoker {
+        if std::mem::take(&mut self.armed_site) {
+            globals.invokers.block_at_site
+        } else {
+            globals.invokers.block
+        }
     }
 
     /// [`Self::site_pc`] as a helper finds it on entry, for

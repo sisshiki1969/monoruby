@@ -1887,6 +1887,57 @@ pub(super) fn collect_backtrace(
     max_frames: usize,
     include_native: bool,
 ) -> Vec<Value> {
+    walk_backtrace(
+        globals,
+        start_cfp,
+        level,
+        length,
+        max_frames,
+        include_native,
+        false,
+    )
+}
+
+///
+/// The whole frame chain from `cfp` outward, native frames included, as
+/// the lines CRuby's old-style backtrace printer (`rb_backtrace_each`)
+/// renders them: `"\tfrom file:line:in  'label'\n"`, the label with no
+/// owner ([`Store::func_base_label`]), *outermost first*. For the
+/// warnings that carry a backtrace (a circular require, #2300).
+///
+pub(crate) fn old_style_backtrace(globals: &Globals, cfp: crate::executor::Cfp) -> Vec<Value> {
+    let mut v = walk_backtrace(globals, cfp, 0, None, 65536, true, true);
+    v.reverse();
+    v
+}
+
+/// [`collect_backtrace`]; `old_style` renders the lines as
+/// [`old_style_backtrace`] does (in walk order).
+fn walk_backtrace(
+    globals: &Globals,
+    start_cfp: crate::executor::Cfp,
+    level: usize,
+    length: Option<usize>,
+    max_frames: usize,
+    include_native: bool,
+    old_style: bool,
+) -> Vec<Value> {
+    let label = |func_id: FuncId, frame_self: Value| {
+        if old_style {
+            globals.store.func_base_label(func_id)
+        } else {
+            globals
+                .store
+                .func_description_for(func_id, Some(frame_self))
+        }
+    };
+    let line = |loc: &str, desc: &str| {
+        if old_style {
+            format!("\tfrom {loc}:in  '{desc}'\n")
+        } else {
+            format!("{loc}:in '{desc}'")
+        }
+    };
     let mut cfp = start_cfp;
     let mut v = Vec::new();
     // The frame iterated in the previous step (this frame's callee),
@@ -1955,22 +2006,18 @@ pub(super) fn collect_backtrace(
                         ))
                     })
                     .unwrap_or_else(|| info.get_location());
-                let desc = globals
-                    .store
-                    .func_description_for(func_id, Some(frame_self));
+                let desc = label(func_id, frame_self);
                 // CRuby 3.4+ delimits the label with single quotes
                 // ("…:in '<main>'") instead of the legacy backticks;
                 // monoruby targets Ruby 4.0 so we follow suit. Keeps
                 // `caller_locations` (which regex-parses these
                 // strings) able to extract the label.
                 v.push(crate::globals::backtrace_line(
-                    format!("{loc}:in '{desc}'"),
+                    line(&loc, &desc),
                     crate::globals::path_encoding(&info.sourceinfo),
                 ));
             } else if include_native {
-                let desc = globals
-                    .store
-                    .func_description_for(func_id, Some(frame_self));
+                let desc = label(func_id, frame_self);
                 // CRuby renders a C frame at its *call site*: the
                 // caller's file and the line of the pc the caller
                 // saved into this frame's cont-slot when it made the
@@ -2001,11 +2048,9 @@ pub(super) fn collect_backtrace(
                     ))
                 });
                 v.push(match loc {
-                    Some((l, enc)) => {
-                        crate::globals::backtrace_line(format!("{l}:in '{desc}'"), enc)
-                    }
+                    Some((l, enc)) => crate::globals::backtrace_line(line(&l, &desc), enc),
                     None => crate::globals::backtrace_line(
-                        format!("<internal>:in '{desc}'"),
+                        line("<internal>", &desc),
                         crate::value::Encoding::UsAscii,
                     ),
                 });

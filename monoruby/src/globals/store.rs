@@ -1774,14 +1774,14 @@ impl Store {
     /// what a profile of anonymous classes does.
     ///
     pub(crate) fn func_description(&self, func_id: FuncId) -> String {
-        self.describe_func(func_id, None, false)
+        self.describe_func(func_id, None, LabelStyle::Description)
     }
 
     /// The label of the function *func_id* as CRuby prints it in a
     /// backtrace (`rb_gen_method_name`), without a frame to take a hint
     /// from.
     pub(crate) fn func_label(&self, func_id: FuncId) -> String {
-        self.describe_func(func_id, None, true)
+        self.describe_func(func_id, None, LabelStyle::Label)
     }
 
     /// Like [`Self::func_label`], but with the executing frame's
@@ -1805,12 +1805,18 @@ impl Store {
     /// [`Self::func_description_for`] with the frame's `self` reduced to
     /// [`Self::label_hint`].
     pub(crate) fn func_description_hinted(&self, func_id: FuncId, hint: Option<ClassId>) -> String {
-        self.describe_func(func_id, hint, true)
+        self.describe_func(func_id, hint, LabelStyle::Label)
     }
 
-    /// *label*: name the owner only by a permanent name, as a backtrace
-    /// label does; otherwise by whatever `Module#inspect` would print.
-    fn describe_func(&self, func_id: FuncId, hint: Option<ClassId>, label: bool) -> String {
+    /// The label of the function *func_id* with no owner in it: `require`,
+    /// `go`, `block in go` (CRuby's `location.label` of an iseq and the
+    /// method id of a C function), which CRuby's old-style backtrace
+    /// printer (`rb_backtrace_each`) shows.
+    pub(crate) fn func_base_label(&self, func_id: FuncId) -> String {
+        self.describe_func(func_id, None, LabelStyle::Base)
+    }
+
+    fn describe_func(&self, func_id: FuncId, hint: Option<ClassId>, label: LabelStyle) -> String {
         let info = &self[func_id];
         let name = if let Some(iseq_id) = info.is_iseq() {
             let iseq = &self[iseq_id];
@@ -1908,9 +1914,13 @@ impl Store {
         // (#1983). `qualified_name` returns "" for Object, where the
         // display is the bare "Object", so special-case it.
         let qual = |this: &Self, id: ClassId| {
-            if id == OBJECT_CLASS {
+            if label == LabelStyle::Base {
+                None
+            } else if id == OBJECT_CLASS {
                 Some("Object".to_string())
-            } else if !label || this[id].is_name_permanent() {
+            } else if label == LabelStyle::Description
+                || (label == LabelStyle::Label && this[id].is_name_permanent())
+            {
                 Some(this.qualified_name(id))
             } else {
                 None
@@ -2095,6 +2105,17 @@ pub(crate) fn source_path_value(source: &SourceInfoRef) -> Value {
 /// when it was parsed (`parser::source_path_encoding`).
 pub(crate) fn path_encoding(source: &SourceInfoRef) -> crate::value::Encoding {
     source.path_encoding()
+}
+
+/// How [`Store::describe_func`] names a function's owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelStyle {
+    /// By whatever `Module#inspect` prints, for the logs and the profiler.
+    Description,
+    /// By its permanent name only, as a backtrace label does.
+    Label,
+    /// Not at all ([`Store::func_base_label`]).
+    Base,
 }
 
 /// A backtrace line as the String CRuby makes it (`location_format`, in

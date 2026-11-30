@@ -71,7 +71,16 @@ impl JitModule {
         unsafe { std::mem::transmute(codeptr.as_ptr()) }
     }
 
-    pub(in crate::codegen) fn block_invoker(&mut self) -> BlockInvoker {
+    ///
+    /// The block invoker.
+    ///
+    /// `at_site`: the variant a helper yields through when it runs a block
+    /// for its instruction (`Executor::at_site`) — a Hash's default proc
+    /// reached from `h[k]`. Like the `at_site` method invoker, it leaves a
+    /// cont frame holding the instruction's pc (`Executor::site_pc`) under
+    /// the block's frame (#2285).
+    ///
+    pub(in crate::codegen) fn block_invoker(&mut self, at_site: bool) -> BlockInvoker {
         let codeptr = self.jit.get_current_address();
 
         #[cfg(feature = "perf")]
@@ -85,13 +94,28 @@ impl JitModule {
         // r9:  len: usize
         // r10: Option<Hashmap>
         let error_exit = self.jit.label();
+        let site_exit = self.jit.label();
         monoasm! { &mut self.jit,
             movq r10, [rsp + 8];
         }
         self.invoker_prologue(&error_exit);
+        if at_site {
+            monoasm! { &mut self.jit,
+                // The cont frame: pad, then the instruction's pc.
+                movq rax, [rbx + (EXECUTOR_SITE_PC)];
+                pushq rax;
+                pushq rax;
+            }
+        }
         self.invoker_frame_setup(true, false);
-        self.invoker_args_setup(&error_exit, true);
+        self.invoker_args_setup(if at_site { &site_exit } else { &error_exit }, true);
         self.call_invoker();
+        if at_site {
+            monoasm! { &mut self.jit,
+            site_exit:
+                addq rsp, 16;
+            }
+        }
         self.invoker_epilogue(&error_exit);
 
         #[cfg(feature = "perf")]
