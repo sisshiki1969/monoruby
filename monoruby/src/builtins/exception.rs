@@ -24,6 +24,10 @@ pub(super) fn init(globals: &mut Globals) {
     // bare `rescue` clause does not catch it; the runtime additionally
     // prevents `rescue Exception` / `rescue => e` from catching it.
     globals.define_builtin_exception_class("FatalError", FATAL_ERROR_CLASS, exception_class);
+    // `fatal` — CRuby's class of the deadlock error ("No live threads
+    // left. Deadlock?"). An ordinary exception (`rescue Exception`
+    // catches it), but no constant names it.
+    globals.define_builtin_unbound_exception_class("fatal", FATAL_CLASS, exception_class);
 
     let system_exit = globals.define_builtin_exception_class(
         "SystemExit",

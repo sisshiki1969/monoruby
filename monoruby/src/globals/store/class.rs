@@ -49,7 +49,12 @@ pub const TYPE_ERROR_CLASS: ClassId = ClassId::new(38);
 pub const INDEX_ERROR_CLASS: ClassId = ClassId::new(39);
 pub const FROZEN_ERROR_CLASS: ClassId = ClassId::new(40);
 pub const LOAD_ERROR_CLASS: ClassId = ClassId::new(41);
-//pub const INTERNAL_ERROR_CLASS: ClassId = ClassId::new(42);
+/// CRuby's `fatal` (`rb_eFatal`), a direct subclass of `Exception`
+/// whose lowercase name is no constant: it can only be reached as the
+/// class of an instance (`ObjectSpace`, `e.class`). Raised for the
+/// deadlock "No live threads left. Deadlock?". Distinct from
+/// [`FATAL_ERROR_CLASS`], monoruby's own internal-error class.
+pub const FATAL_CLASS: ClassId = ClassId::new(42);
 pub const REGEX_ERROR_CLASS: ClassId = ClassId::new(43);
 pub const RUNTIME_ERROR_CLASS: ClassId = ClassId::new(44);
 pub const KEY_ERROR_CLASS: ClassId = ClassId::new(45);
@@ -168,7 +173,7 @@ impl std::fmt::Debug for ClassId {
             39 => write!(f, "INDEX_ERROR"),
             40 => write!(f, "FROZEN_ERROR"),
             41 => write!(f, "LOAD_ERROR"),
-            42 => write!(f, "INTERNAL_ERROR"),
+            42 => write!(f, "FATAL"),
             43 => write!(f, "REGEX_ERROR"),
             44 => write!(f, "RUNTIME_ERROR"),
             45 => write!(f, "KEY_ERROR"),
@@ -2756,6 +2761,31 @@ impl ClassInfoTable {
     ) -> Module {
         let m =
             self.define_builtin_class(name, class_id, superclass, OBJECT_CLASS, ObjTy::EXCEPTION);
+        self.get_metaclass(class_id);
+        m
+    }
+
+    /// A builtin exception class named `name` under `Object` but not
+    /// bound to a constant there, as CRuby's `fatal`: its name is not a
+    /// valid constant name, so `Object.const_get` refuses it and
+    /// `Object.constants` does not list it.
+    pub(crate) fn define_builtin_unbound_exception_class(
+        &mut self,
+        name: &str,
+        class_id: ClassId,
+        superclass: impl Into<Option<Module>>,
+    ) -> Module {
+        self.def_builtin_class(class_id);
+        let m = self.generate_class_obj(
+            None,
+            class_id,
+            superclass.into(),
+            Some(OBJECT_CLASS),
+            false,
+            Some(ObjTy::EXCEPTION),
+        );
+        self[class_id].name = Some(name.to_string());
+        self[class_id].name_permanent = true;
         self.get_metaclass(class_id);
         m
     }
