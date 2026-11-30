@@ -135,13 +135,10 @@ enum Backing {
 /// iterated over its own `each` (`Backing::Iterate`), the receiver it was
 /// made from — `1.step(3).with_index { }` is `1`, the value of
 /// `1.step(3) { }`.
-fn iteration_result(globals: &Globals, self_val: Value, res: Value) -> Value {
+fn iteration_result(self_val: Value, res: Value) -> Value {
     if self_val.ty() == Some(ObjTy::ARITHMETIC_SEQUENCE)
         && !self_val.as_arithmetic_sequence_inner().begin().is_nil()
-        && let Some(origin) = globals
-            .store
-            .get_ivar(self_val, IdentId::get_id("/__receiver"))
-        && !origin.is_nil()
+        && let Some(origin) = self_val.as_arithmetic_sequence_inner().receiver()
     {
         origin
     } else {
@@ -166,16 +163,12 @@ fn receiver(
                     || direct_source_of(globals, self_val) != DirectSource::SequenceEach
             }
         };
-        // The sequence builds each on first use and keeps it in a hidden
-        // instance variable (`builtins/arithmetic_sequence.rb`).
-        let (slot, builder) = if source {
-            ("/__source_enum", "__source_enum")
-        } else {
-            ("/__enum", "__enum")
-        };
-        match globals.store.get_ivar(self_val, IdentId::get_id(slot)) {
-            Some(val) if !val.is_nil() => val,
-            _ => vm.invoke_method_inner(
+        // The sequence builds each on first use and keeps it
+        // (`builtins/arithmetic_sequence.rb`, `ArithSeqAux`).
+        let builder = if source { "__source_enum" } else { "__enum" };
+        match self_val.as_arithmetic_sequence_inner().cached_enum(source) {
+            Some(val) => val,
+            None => vm.invoke_method_inner(
                 globals,
                 IdentId::get_id(builder),
                 self_val,
@@ -533,7 +526,7 @@ fn each(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
         self_val.kw_args,
     );
     globals.pop_enum_block_arity();
-    Ok(iteration_result(globals, lfp.self_val(), res?))
+    Ok(iteration_result(lfp.self_val(), res?))
 }
 
 ///
@@ -649,7 +642,7 @@ fn with_index(
         WITH_INDEX_ADAPTER_FUNCID,
         pc,
     )?;
-    Ok(iteration_result(globals, lfp.self_val(), res))
+    Ok(iteration_result(lfp.self_val(), res))
 }
 
 ///

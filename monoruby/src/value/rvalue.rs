@@ -3063,6 +3063,10 @@ impl RValue {
         unsafe { &self.kind.arithmetic_sequence }
     }
 
+    pub(super) unsafe fn as_arithmetic_sequence_mut(&mut self) -> &mut ArithmeticSequenceInner {
+        unsafe { &mut self.kind.arithmetic_sequence }
+    }
+
     pub(super) unsafe fn as_binding(&self) -> &BindingInner {
         unsafe { &self.kind.binding }
     }
