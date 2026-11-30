@@ -525,7 +525,8 @@ fn search_script_in_path(name: &str) -> Option<PathBuf> {
 /// `-x` (and the automatic variant triggered by a non-ruby `#!` first
 /// line): strip everything before the first `#!`-line that mentions
 /// `ruby`, replacing it with blank lines so line numbers stay stable.
-/// With `forced` set, not finding such a line is an error.
+/// Not finding such a line is an error either way: a file that starts
+/// with a `#!` line for another interpreter is not run as Ruby (#2332).
 ///
 /// Also answers the line of the script's ruby `#!` line when that line
 /// ends in `\r\n`, which the parse warns about.
@@ -567,11 +568,7 @@ fn preprocess_shebang(code: Vec<u8>, forced: bool) -> Result<(Vec<u8>, Option<us
         offset = end;
         lineno += 1;
     }
-    if forced {
-        Err("no Ruby script found in input".to_string())
-    } else {
-        Ok((code, None))
-    }
+    Err("no Ruby script found in input".to_string())
 }
 
 /// Emit a Ruby double-quoted string literal evaluating to `s`'s bytes.
@@ -868,7 +865,7 @@ fn main() {
     };
 
     // `-x` / a non-ruby `#!` first line: strip the leading garbage.
-    // A `-e` script is taken as it is, `-x` or not.
+    // `-x` does not apply to a `-e` script, the automatic scan does.
     let (code, shebang_cr) = match preprocess_shebang(code, opts.dash_x && opts.exec.is_empty()) {
         Ok(c) => c,
         Err(msg) => {

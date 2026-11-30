@@ -160,14 +160,16 @@ impl Executor {
             // Tell the `require` we are about to dispatch that it is an
             // autoload's own load, not a direct one.
             self.autoload_require = true;
-            self.invoke_method_inner(
-                globals,
-                IdentId::get_id("require"),
-                main,
-                &[feature_val],
-                None,
-                None,
-            )
+            self.at_const_read(globals, |vm, globals| {
+                vm.invoke_method_inner(
+                    globals,
+                    IdentId::get_id("require"),
+                    main,
+                    &[feature_val],
+                    None,
+                    None,
+                )
+            })
         };
 
         #[cfg(feature = "dump-require")]
@@ -412,14 +414,17 @@ impl Executor {
         module: Module,
         name: IdentId,
     ) -> Result<Value> {
-        match self.invoke_method_inner(
-            globals,
-            IdentId::get_id("const_missing"),
-            module.as_val(),
-            &[Value::symbol(name)],
-            None,
-            None,
-        ) {
+        let res = self.at_const_read(globals, |vm, globals| {
+            vm.invoke_method_inner(
+                globals,
+                IdentId::get_id("const_missing"),
+                module.as_val(),
+                &[Value::symbol(name)],
+                None,
+                None,
+            )
+        });
+        match res {
             Ok(v) => Ok(v),
             Err(e) if matches!(e.kind, MonorubyErrKind::Name(..)) => {
                 // The default `Module#const_missing` raises a bare
@@ -728,6 +733,43 @@ impl Executor {
         false
     }
 
+    /// Run `f`, which calls the method a constant reference dispatches —
+    /// `const_missing`, an autoload's `require` — with the reference as
+    /// the call site when a Ruby frame's instruction is reading the
+    /// constant: `caller` and backtraces show the line of the reference
+    /// for that frame, where they showed the line its method starts at
+    /// (#2335).
+    fn at_const_read<T>(
+        &mut self,
+        globals: &mut Globals,
+        f: impl FnOnce(&mut Self, &mut Globals) -> T,
+    ) -> T {
+        match self.const_read_pc(globals) {
+            Some(pc) => self.at_site_pc(pc, |vm| f(vm, globals)),
+            None => f(self, globals),
+        }
+    }
+
+    /// The pc of the constant-reading instruction the current frame is
+    /// running, when the frame is a Ruby one in the middle of
+    /// `find_constant` (the instruction is found through its site, since
+    /// the frame's pc is not stored anywhere a callee can read).
+    fn const_read_pc(&self, globals: &Globals) -> Option<usize> {
+        let iseq_id = globals.store[self.cfp().lfp().func_id()].is_iseq()?;
+        let index = self.const_read_index(globals, iseq_id)?;
+        Some(globals.store[iseq_id].get_pc(index).as_ptr() as usize)
+    }
+
+    /// The index of the instruction of *iseq_id* that reads the constant
+    /// `find_constant` is resolving.
+    fn const_read_index(&self, globals: &Globals, iseq_id: ISeqId) -> Option<BcIndex> {
+        let site = self.const_read_site?;
+        let iseq = &globals.store[iseq_id];
+        (0..iseq.bytecode().len())
+            .map(BcIndex::from)
+            .find(|&i| iseq.get_pc(i).const_read_site() == Some(site))
+    }
+
     /// The `file:line` of the constant reference this frame is in the
     /// middle of, for a warning raised while resolving it: the reading
     /// instruction's line in a Ruby frame (found through the site
@@ -739,14 +781,12 @@ impl Executor {
         let Some(iseq_id) = globals.store[func_id].is_iseq() else {
             return self.nearest_caller_location(&globals.store);
         };
-        let site = self.const_read_site?;
+        let index = self.const_read_index(globals, iseq_id)?;
         let iseq = &globals.store[iseq_id];
-        let index = (0..iseq.bytecode().len())
-            .find(|&i| iseq.get_pc(BcIndex::from(i)).const_read_site() == Some(site))?;
         Some(format!(
             "{}:{}",
             iseq.sourceinfo.file_name(),
-            iseq.sourceinfo.get_line(&iseq.sourcemap[index])
+            iseq.sourceinfo.get_line(&iseq.sourcemap[index.to_usize()])
         ))
     }
 

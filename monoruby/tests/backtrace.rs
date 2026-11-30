@@ -175,3 +175,67 @@ fn argument_error_frame_is_the_callee_definition_jit() {
         "#,
     );
 }
+
+// A `const_missing` hook (or an autoload's `require`) runs as a call made
+// by the constant reference: the frame that holds the reference is at the
+// reference's line in `caller`, not at the line its method starts (#2335).
+#[test]
+fn const_missing_caller_is_at_the_reference() {
+    run_test_once(
+        r#"
+        module CmM
+          def self.const_missing(n) = caller(0, 2).map { |l| l.sub(/\A.*:(\d+:in )/, '\1') }
+        end
+        def cm_f
+          y = 1
+          CmM::W
+        end
+        r = []
+        r << CmM::X
+        x = 1
+        r << [
+          CmM::Y]
+        r << cm_f
+        # Compiled code: the method and the loop are hot.
+        v = nil
+        30.times { |i| v = cm_f }
+        r << v
+        30.times { |i|
+          v = CmM::Q
+        }
+        r << v
+        r
+        "#,
+    );
+}
+
+#[test]
+fn const_missing_caller_is_at_the_reference_unqualified() {
+    run_test_once(
+        r#"
+        class CmC
+          def self.const_missing(n) = caller(0, 2).map { |l| l.sub(/\A.*:(\d+:in )/, '\1') }
+          def self.g
+            x = 1
+            Nope
+          end
+        end
+        [CmC.g, CmC::Nope2]
+        "#,
+    );
+}
+
+#[test]
+fn autoload_require_caller_is_at_the_reference() {
+    run_test_once(
+        r#"
+        path = "/tmp/monoruby_autoload_caller_#{$$}.rb"
+        File.write(path, "$al_caller = caller(0, 3).map { |l| l.sub(/\\A.*:(\\d+:in )/, '\\1') }\nmodule AlCaller; end\n")
+        autoload :AlCaller, path
+        x = 1
+        AlCaller
+        File.delete(path)
+        $al_caller
+        "#,
+    );
+}

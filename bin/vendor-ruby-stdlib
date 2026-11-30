@@ -29,6 +29,7 @@ DEST="monoruby/vendor/ruby-stdlib"
 command -v ruby >/dev/null || { echo "ruby not found (maintenance tool needs it to enumerate paths)"; exit 1; }
 
 RUBY_VER=$(ruby -e 'print RUBY_VERSION')
+RUBY_DATE=$(ruby -e 'print RUBY_RELEASE_DATE')
 STDLIB=$(ruby -e 'print RbConfig::CONFIG["rubylibdir"]')
 ARCHLIB=$(ruby -e 'print RbConfig::CONFIG["archdir"]')
 
@@ -69,4 +70,7 @@ ruby -e 'Gem::Specification.default_stubs.each { |s| s.require_paths.each { |p| 
 done
 
 echo "$RUBY_VER" > "$DEST/.ruby-version"
+# RUBY_RELEASE_DATE (and the year in RUBY_COPYRIGHT) of the same release,
+# baked by globals.rs so the two constants cannot drift apart.
+echo "$RUBY_DATE" > "$DEST/.ruby-release-date"
 echo "Vendored $(find "$DEST" -name '*.rb' | wc -l) files into $DEST (pinned $RUBY_VER)"
