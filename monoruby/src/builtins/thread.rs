@@ -3634,4 +3634,96 @@ mod tests {
             "#,
         );
     }
+
+    #[test]
+    fn fatal_is_an_exception_class_no_constant_names() {
+        // CRuby's `rb_eFatal`: named `fatal`, a direct subclass of
+        // `Exception`, and reachable only through an instance.
+        run_test_once(
+            r#"
+            c = ObjectSpace.each_object(Class).find { _1.name == "fatal" }
+            r = [c.inspect, c.superclass, c.ancestors.include?(StandardError)]
+            r << Object.constants.include?(:fatal)
+            r << (Object.const_get(:fatal) rescue $!.message)
+            r << [c.new("x").message, c.allocate.message, c.exception("y").inspect]
+            r << begin; raise c, "boom"; rescue Exception => e; [e.class.name, e.message]; end
+            r << begin; begin; raise c; rescue => e; :std; end; rescue Exception => e; e.class.name; end
+            r
+            "#,
+        );
+    }
+
+    #[test]
+    fn deadlock_raises_fatal_in_main() {
+        // Main joins a thread that stops forever: the deadlock is an
+        // exception of class `fatal`, which `rescue Exception` catches
+        // and a bare `rescue` does not. The stopped thread is still
+        // there to be woken afterwards. (One deadlock per test: CRuby
+        // 4.0.9 does not always detect a second one in the same process.)
+        run_test_once(
+            r#"
+            t = Thread.new { Thread.stop; :woken }
+            r = begin
+              begin
+                t.join
+              rescue => e
+                :std
+              end
+            rescue Exception => e
+              [e.class.inspect, e.class.superclass, e.message.lines.first.chomp]
+            end
+            t.wakeup
+            [r, t.value]
+            "#,
+        );
+    }
+
+    #[test]
+    fn deadlock_detected_on_another_thread_raises_fatal_in_main() {
+        // Main is already joining when the other thread stops forever:
+        // that thread detects the deadlock and raises it in main.
+        run_test_once(
+            r#"
+            t = Thread.new { sleep 0.05; Thread.stop; :woken }
+            r = begin
+              t.join
+            rescue Exception => e
+              [e.class.inspect, e.message.lines.first.chomp]
+            end
+            t.wakeup
+            [r, t.value]
+            "#,
+        );
+    }
+
+    #[test]
+    fn deadlock_on_queue_pop_raises_fatal() {
+        run_test_once(
+            r#"
+            begin
+              Thread::Queue.new.pop
+            rescue Exception => e
+              [e.class.inspect, e.message.lines.first.chomp]
+            end
+            "#,
+        );
+    }
+
+    #[test]
+    fn deadlock_on_mutex_lock_raises_fatal() {
+        run_test_once(
+            r#"
+            m = Thread::Mutex.new
+            th = Thread.new { m.lock; Thread.stop; m.unlock; :done }
+            Thread.pass until th.stop?
+            r = begin
+              m.lock
+            rescue Exception => e
+              [e.class.inspect, e.message.lines.first.chomp]
+            end
+            th.wakeup
+            [r, th.value]
+            "#,
+        );
+    }
 }

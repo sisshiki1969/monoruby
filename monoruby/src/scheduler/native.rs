@@ -636,8 +636,9 @@ fn park(
 
 /// `cur` is about to park with nothing that could ever wake it but
 /// another thread. If every other live thread is in the same position,
-/// nothing will: "No live threads left. Deadlock?" — a fatal error in
-/// the main thread, as CRuby's. Returned to a main
+/// nothing will: "No live threads left. Deadlock?" — an exception of
+/// CRuby's class `fatal` (rescuable by `rescue Exception`) in the main
+/// thread, as CRuby's. Returned to a main
 /// `cur` to raise in place; queued on main (and main woken) otherwise.
 fn check_deadlock(cur: Thread, is_main: bool) -> Option<MonorubyErr> {
     if ignore_deadlock() {
@@ -655,7 +656,10 @@ fn check_deadlock(cur: Thread, is_main: bool) -> Option<MonorubyErr> {
     if !all_parked {
         return None;
     }
-    let err = MonorubyErr::fatal("No live threads left. Deadlock?".to_string());
+    let err = MonorubyErr::new(
+        MonorubyErrKind::Other(FATAL_CLASS),
+        "No live threads left. Deadlock?",
+    );
     if is_main {
         return Some(err);
     }
