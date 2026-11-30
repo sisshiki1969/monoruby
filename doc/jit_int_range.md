@@ -67,6 +67,7 @@ The range takes part in everything a slot's mode takes part in:
 | Operation | Result range |
 |---|---|
 | fixnum constant `c` | `of_const(c)` |
+| `dst = src` (a `Mov`, `copy_slot`) | `src`'s range |
 | `Array#size` / `#length` | `[0, 2^60)` (an array of 8-byte values cannot be longer) |
 | `String#bytesize` | `NONNEG` |
 | `x & y` | the narrower non-negative side |
