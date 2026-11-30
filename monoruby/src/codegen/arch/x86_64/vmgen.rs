@@ -204,9 +204,16 @@ impl Codegen {
         // concurrent-subclasses example alone.
         let jit_class_guard_fail = self.jit.label();
         self.jit.bind_label(jit_class_guard_fail.clone());
+        //
+        // Under `profile` the miss is recorded against the class of `self`,
+        // read back from the frame. `rdi` holds `self` only on a pass
+        // through the stub that still had count left: once the counter runs
+        // out the stub calls `jit_profile_patch` and, when that neither
+        // compiles nor patches the chain, takes this exit with whatever the
+        // call left in `rdi` (#2309).
         #[cfg(feature = "profile")]
         monoasm! { &mut self.jit,
-            movq rdx, rdi;
+            movq rdx, [r14 - (LFP_SELF)];
             movq rdi, rbx;
             movq rsi, r12;
             movq rax, (guard_fail);
