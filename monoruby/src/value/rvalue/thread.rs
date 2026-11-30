@@ -94,7 +94,7 @@ pub struct ThreadInner {
     /// `rb_threadptr_join_list_wakeup`, blocker included; what it did not
     /// take is answered at the next normal-context safepoint
     /// (`scheduler::flush_pending_reports`).
-    pub(crate) fiber_joiners: Vec<(Thread, Value)>,
+    pub(crate) fiber_joiners: Vec<(Thread, Fiber)>,
     /// Queued asynchronous interrupts (`#kill` / `#raise`), delivered
     /// FIFO at delivery points (CRuby's `pending_interrupt_queue`). A
     /// queue, not a slot: `t.raise e; t.kill` must deliver the raise

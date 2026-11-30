@@ -48,7 +48,7 @@ pub(crate) struct Scheduler {
     /// that the exit hook did not answer, as (joining thread, fiber);
     /// answered with the scheduler's `unblock` at the next safepoint
     /// (`flush_pending_reports`), like the reports.
-    pending_unblocks: Vec<(Thread, Value)>,
+    pending_unblocks: Vec<(Thread, Fiber)>,
     /// Re-entrancy latch for `flush_pending_reports`: the `$stderr.write`
     /// invoke can itself park (full pipe), and the park entry is a flush
     /// point.
@@ -179,7 +179,8 @@ pub(crate) fn dump_state_for_gc() -> String {
             "main_exec={:?} main_exec_parent_fiber={:?} current={:016x} main={:016x} threads={}",
             s.main_exec,
             // SAFETY: forensics-only read; main_exec is live while set.
-            s.main_exec.map(|e| unsafe { e.as_ref().parent_fiber() }),
+            s.main_exec
+                .map(|e| unsafe { e.as_ref().parent_fiber() }),
             s.current.map(|v| v.id()).unwrap_or(0),
             s.main.map(|v| v.id()).unwrap_or(0),
             s.threads.len(),
@@ -1111,7 +1112,7 @@ fn flush_pending_unblocks(vm: &mut Executor, globals: &mut Globals) {
             globals,
             IdentId::get_id("unblock"),
             scheduler,
-            &[joiner.as_val(), fiber],
+            &[joiner.as_val(), fiber.as_val()],
             None,
             None,
         );
@@ -1231,7 +1232,7 @@ fn run_thread_exit_hooks(vm: &mut Executor, globals: &mut Globals) {
             globals,
             IdentId::get_id("unblock"),
             scheduler,
-            &[joiner.as_val(), fiber],
+            &[joiner.as_val(), fiber.as_val()],
             None,
             None,
         );

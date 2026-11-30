@@ -382,7 +382,11 @@ fn thread_kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 #[monoruby_builtin]
 fn thread_class_kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let Some(target) = Thread::try_new(lfp.arg(0)) else {
-        return Err(MonorubyErr::typeerr("wrong argument type (expected VM/thread)"));
+        return Err(MonorubyErr::wrong_argument_type(
+            &globals.store,
+            lfp.arg(0),
+            "VM/thread",
+        ));
     };
     scheduler::interrupt(vm, globals, target, PendingInterrupt::Kill)?;
     Ok(target.as_val())
@@ -804,7 +808,7 @@ fn join_through_scheduler(
             "Target thread must not be current thread",
         ));
     }
-    let fiber = super::fiber::current_fiber_obj(vm, globals)?;
+    let fiber = Fiber::new(super::fiber::current_fiber_obj(vm, globals)?);
     let deadline = timeout.map(|d| std::time::Instant::now() + d);
     loop {
         if target.is_dead() {
@@ -2139,6 +2143,30 @@ mod tests {
             t = Thread.new { :x }
             t.join
             [t.kill == t, Thread.kill(t) == t]
+            "#,
+        );
+        // Thread.kill takes a Thread only.
+        run_test_once(
+            r#"
+            [1, nil, Object.new].map { |x| (Thread.kill(x) rescue [$!.class, $!.message]) }
+            "#,
+        );
+    }
+
+    #[test]
+    fn thread_run_and_pending_interrupt_of_another_thread() {
+        run_test_once(
+            r#"
+            r = []
+            t = Thread.new { sleep }
+            sleep 0.01 until t.stop?
+            r << t.pending_interrupt?
+            t.kill
+            t.join
+            t = Thread.new { Thread.stop; :woke }
+            sleep 0.01 until t.stop?
+            r << (t.run == t) << t.value
+            r
             "#,
         );
     }

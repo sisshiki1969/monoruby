@@ -1,6 +1,7 @@
 use super::*;
 
 #[monoruby_object]
+#[derive(PartialEq, Eq)]
 pub struct Fiber(Value);
 
 impl Fiber {
