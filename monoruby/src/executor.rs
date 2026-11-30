@@ -538,6 +538,12 @@ pub struct Executor {
     /// to the per-thread root Fiber object). Exposed as `Fiber.current` so
     /// that mutex ownership can be tracked per-Fiber, as in CRuby.
     current_fiber: Option<Value>,
+    /// The fiber-local variables (`Thread#[]`) of the fiber whose body
+    /// runs on this executor — CRuby's `ec->local_storage`. A Hash, made
+    /// on first store. Only a fiber's executor (`current_fiber` set) uses
+    /// it; a thread's root context keeps its own in
+    /// `ThreadInner::root_locals`, where another thread can reach it.
+    fiber_locals: Option<Value>,
     /// CRuby's `fiber->resuming_fiber`: the fiber this executor is currently
     /// waiting on inside a `Fiber#resume` call. Forms the "resuming chain"
     /// walked from the thread root to find where a terminating *transferred*
@@ -618,6 +624,7 @@ impl std::default::Default for Executor {
             deferred_top_lfp: None,
             held_errors: vec![],
             current_fiber: None,
+            fiber_locals: None,
             resuming_fiber: None,
             return_to: None,
             yielding: false,
@@ -661,6 +668,9 @@ impl alloc::GC<RValue> for Executor {
         // `$!` — the exception being handled survives as long as this
         // execution context (fiber) does.
         self.errinfo.mark(alloc);
+        if let Some(v) = self.fiber_locals {
+            v.mark(alloc);
+        }
         // The value of the last switch in, handed on if a kill ends the
         // body (`switch_value`).
         //ZZ self.switch_value.mark(alloc);
@@ -1051,6 +1061,15 @@ impl Executor {
     /// for a thread's root context.
     pub fn current_fiber(&self) -> Option<Value> {
         self.current_fiber
+    }
+
+    /// See [`Executor::fiber_locals`](Self#structfield.fiber_locals).
+    pub(crate) fn fiber_locals(&self) -> Option<Value> {
+        self.fiber_locals
+    }
+
+    pub(crate) fn set_fiber_locals(&mut self, table: Value) {
+        self.fiber_locals = Some(table);
     }
 
     /// Record the `Fiber` object whose body runs on this executor. Set once,

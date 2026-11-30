@@ -91,8 +91,10 @@ Moving a variable to a hidden slot therefore means renaming it in the
 Rust code that reads it as well (`grep 'get_id("@'`). A slot that the
 Rust side reads on a hot or GC-sensitive path is better as a field of
 the object's native payload, where there is one: a thread's name, spawn
-location and `report_on_exception` / `abort_on_exception` flags were
-hidden slots read by the scheduler, and are now fields of `ThreadInner`.
+location, `report_on_exception` / `abort_on_exception` flags, fiber-local
+and thread-variable tables, priority and group were hidden slots, and are
+now fields of `ThreadInner` (a fiber's own fiber-locals live on its
+`Executor`, as CRuby keeps them on the execution context).
 
 ## Frozen objects
 

@@ -2863,35 +2863,22 @@ unsafe extern "C" fn mr_thread_current(ctx: *mut MrContext) -> MrValue {
     crate::scheduler::current_thread(vm).id()
 }
 
-/// `Thread#[]` for a Symbol key, the way builtins/thread.rb keeps the
-/// fiber-locals (`@fiber_locals`: fiber, or `:root`, => { key => value })
-/// but without dispatching: bigdecimal reads its modes this way on every
+/// `Thread#[]` for a Symbol key, read straight from the fiber-local
+/// table (`builtins::fiber_local_table`) without dispatching: bigdecimal reads its modes this way on every
 /// operation. Anything unexpected falls back to calling `[]`.
 unsafe extern "C" fn mr_thread_local_aref(ctx: *mut MrContext, thread: MrValue, sym: MrSym) -> MrValue {
     // SAFETY: the table's contract.
     let (vm, globals) = unsafe { parts(ctx) };
     let th = Value::from_u64(thread);
     let key = Value::symbol(IdentId::from(sym));
-    // Another thread's locals are its current fiber's, which only the
-    // method knows; so is anything shaped unexpectedly (`None`).
+    // Anything shaped unexpectedly (a non-Thread receiver, a table that
+    // is not a Hash) goes through the method (`None`).
     let mut fast = || -> Option<Value> {
-        if th.id() != crate::scheduler::current_thread(vm).id() {
-            return None;
-        }
-        static FIBER_LOCALS: std::sync::OnceLock<IdentId> = std::sync::OnceLock::new();
-        static ROOT: std::sync::OnceLock<IdentId> = std::sync::OnceLock::new();
-        let ivar = *FIBER_LOCALS.get_or_init(|| IdentId::get_id("/__fiber_locals"));
-        // No locals yet: nil.
-        let Some(all) = globals.store.get_ivar(th, ivar).filter(|v| !v.is_nil()) else {
+        let th = crate::value::Thread::try_new(th)?;
+        let Some(table) = crate::builtins::fiber_local_table(vm, th, false) else {
             return Some(Value::nil());
         };
-        let root = Value::symbol(*ROOT.get_or_init(|| IdentId::get_id("root")));
-        let fk = vm.current_fiber().unwrap_or(root);
-        // Fiber and Symbol keys hash by identity: neither lookup can raise.
-        let table = all.try_hash_ty()?.get(fk, vm, globals).ok()?;
-        let Some(table) = table else {
-            return Some(Value::nil());
-        };
+        // Symbol keys hash by identity: the lookup cannot raise.
         Some(table.try_hash_ty()?.get(key, vm, globals).ok()?.unwrap_or_default())
     };
     match fast() {

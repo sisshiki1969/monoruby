@@ -60,6 +60,12 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(THREAD_CLASS, "__wakeup_permit", thread_wakeup_permit, 0);
     globals.define_builtin_func(THREAD_CLASS, "__fiber_scheduler", thread_fiber_scheduler, 0);
     globals.define_builtin_func(THREAD_CLASS, "name", thread_name, 0);
+    globals.define_private_builtin_func(THREAD_CLASS, "__fiber_local_table", thread_fiber_local_table, 1);
+    globals.define_private_builtin_func(THREAD_CLASS, "__thread_variables", thread_thread_variables, 1);
+    globals.define_builtin_func(THREAD_CLASS, "priority", thread_priority, 0);
+    globals.define_private_builtin_func(THREAD_CLASS, "__set_priority", thread_set_priority, 1);
+    globals.define_builtin_func(THREAD_CLASS, "__group", thread_group, 0);
+    globals.define_builtin_func(THREAD_CLASS, "__group=", thread_set_group, 1);
     globals.define_builtin_func(THREAD_CLASS, "__set_name", thread_set_name, 1);
     globals.define_builtin_func(THREAD_CLASS, "__spawn_location", thread_spawn_location, 0);
     globals.define_builtin_func(THREAD_CLASS, "report_on_exception", thread_report_on_exception, 0);
@@ -503,10 +509,14 @@ fn thread_initialize(
     // from allocation on.
     let name = self_.name;
     let abort_on_exception = self_.abort_on_exception;
+    let root_locals = self_.root_locals;
+    let thread_variables = self_.thread_variables;
     *self_ = ThreadInner::new(proc, args);
     self_.name = name;
     self_.abort_on_exception = abort_on_exception;
-    init_new_thread(globals, &mut self_);
+    self_.root_locals = root_locals;
+    self_.thread_variables = thread_variables;
+    init_new_thread(vm, globals, &mut self_);
     if let Some(storage) = super::fiber::current_fiber_storage(vm, globals)? {
         self_.seed_fiber_storage(storage);
     }
@@ -519,11 +529,15 @@ fn thread_initialize(
 }
 
 /// What `Thread.new` / `Thread.start` set on a thread about to be
-/// spawned: the body block's definition site (shown by `Thread#to_s`)
-/// and the class-level `report_on_exception` default (CRuby snapshots it
-/// at creation).
-fn init_new_thread(globals: &Globals, thread: &mut Thread) {
+/// spawned: the body block's definition site (shown by `Thread#to_s`),
+/// the class-level `report_on_exception` default (CRuby snapshots it at
+/// creation), and the creating thread's priority and group, which a new
+/// thread inherits (`thread_create_core`).
+fn init_new_thread(vm: &mut Executor, globals: &Globals, thread: &mut Thread) {
     thread.report_on_exception = scheduler::default_report_on_exception();
+    let creator = scheduler::current_thread(vm);
+    thread.priority = creator.priority;
+    thread.group = creator.group;
     if let Some(iseq) = thread
         .proc()
         .and_then(|proc| globals.store.resolve_iseq(proc.func_id()))
@@ -562,7 +576,7 @@ fn thread_start(
     if let Some(storage) = super::fiber::current_fiber_storage(vm, globals)? {
         thread.seed_fiber_storage(storage);
     }
-    init_new_thread(globals, &mut thread);
+    init_new_thread(vm, globals, &mut thread);
     scheduler::spawn(vm, globals, thread)?;
     scheduler::pass(vm, globals)?;
     Ok(thread.as_val())
@@ -1043,6 +1057,84 @@ fn thread_set_name(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) 
         Some(copy)
     };
     Ok(name)
+}
+
+/// The fiber-local table `Thread#[]` and friends read on `thread`
+/// (builtins/thread.rb): for the current thread, the running fiber's —
+/// kept on its executor, which is `vm` — or the thread's own at its root
+/// context; for another thread, its root context's, which is where a
+/// plain thread body's locals live (its current fiber is not observable
+/// from outside). With *create*, a missing table is made; otherwise
+/// `None`.
+pub(crate) fn fiber_local_table(vm: &mut Executor, mut thread: Thread, create: bool) -> Option<Value> {
+    let in_fiber = thread == scheduler::current_thread(vm) && vm.current_fiber().is_some();
+    let table = if in_fiber {
+        vm.fiber_locals()
+    } else {
+        thread.root_locals
+    };
+    if table.is_some() || !create {
+        return table;
+    }
+    let table = Value::hash(RubyMap::default());
+    if in_fiber {
+        vm.set_fiber_locals(table);
+    } else {
+        thread.root_locals = Some(table);
+    }
+    Some(table)
+}
+
+/// `Thread#__fiber_local_table(create)`: [`fiber_local_table`], nil
+/// when there is none.
+#[monoruby_builtin]
+fn thread_fiber_local_table(vm: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let thread = Thread::new(lfp.self_val());
+    Ok(fiber_local_table(vm, thread, lfp.arg(0).as_bool()).unwrap_or_default())
+}
+
+/// `Thread#__thread_variables(create)`: the thread-variable Hash, made
+/// on demand with *create*; nil when there is none.
+#[monoruby_builtin]
+fn thread_thread_variables(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let mut thread = Thread::new(lfp.self_val());
+    if thread.thread_variables.is_none() && lfp.arg(0).as_bool() {
+        thread.thread_variables = Some(Value::hash(RubyMap::default()));
+    }
+    Ok(thread.thread_variables.unwrap_or_default())
+}
+
+///
+/// ### Thread#priority
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/priority.html]
+#[monoruby_builtin]
+fn thread_priority(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::integer(Thread::new(lfp.self_val()).priority as i64))
+}
+
+/// The storing half of `Thread#priority=` (builtins/thread.rb converts
+/// the argument): clamped to -3..3, as CRuby does.
+#[monoruby_builtin]
+fn thread_set_priority(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let v = lfp.arg(0);
+    let n = v.try_fixnum().unwrap_or(0).clamp(-3, 3);
+    Thread::new(lfp.self_val()).priority = n as i8;
+    Ok(v)
+}
+
+/// `Thread#__group`: the thread's group, nil for `ThreadGroup::Default`.
+#[monoruby_builtin]
+fn thread_group(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Thread::new(lfp.self_val()).group.unwrap_or_default())
+}
+
+/// `ThreadGroup#add`'s half of the move.
+#[monoruby_builtin]
+fn thread_set_group(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let g = lfp.arg(0);
+    Thread::new(lfp.self_val()).group = Some(g);
+    Ok(g)
 }
 
 /// `"path:line"` of the body block, or nil (`Thread#to_s`).

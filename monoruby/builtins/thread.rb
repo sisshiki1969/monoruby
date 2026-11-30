@@ -125,13 +125,9 @@ class Thread
   # The group this thread was added to (ThreadGroup#add), defaulting to
   # ThreadGroup::Default. The timeout gem consults
   # `watcher.group.enclosed?` when it spawns its watchdog thread.
+  # (`__group` / `__group=` are native; nil there is the default group.)
   def group
-    @__thread_group || ThreadGroup::Default
-  end
-
-  # ThreadGroup#add's half of the move.
-  def __group=(group)
-    @__thread_group = group
+    __group || ThreadGroup::Default
   end
 
   # CRuby's Thread#to_s: `#<Thread:0xADDR[@name][ file:line] status>`.
@@ -179,34 +175,10 @@ class Thread
   end
   private :__thread_lookup_key
 
-  # Fiber-locals genuinely belong to the *fiber* (CRuby): reads/writes
-  # key a per-fiber table. At a thread's root context (no explicit
-  # Fiber) the table is keyed under :root; reading another thread
-  # resolves its root table, which is where a plain thread body's
-  # locals live.
-  def __fiber_local_table(create)
-    # The caller's fiber only keys accesses to the *current* thread's
-    # locals; another thread's locals resolve through its root table
-    # (its own current fiber — the root, for any parked plain thread —
-    # is not observable from outside).
-    fk = if equal?(Thread.current)
-      Fiber.__current_fiber || :root
-    else
-      :root
-    end
-    all = @__fiber_locals
-    if all.nil?
-      return nil unless create
-      all = @__fiber_locals = {}
-    end
-    t = all[fk]
-    if t.nil?
-      return nil unless create
-      t = all[fk] = {}
-    end
-    t
-  end
-  private :__fiber_local_table
+  # Fiber-locals genuinely belong to the *fiber* (CRuby): the native
+  # `__fiber_local_table(create)` answers the running fiber's table for
+  # the current thread and the root context's for another one (nil when
+  # there is none and *create* is false).
 
   def [](key)
     k = __thread_lookup_key(key)
@@ -260,12 +232,14 @@ class Thread
 
   def thread_variable_get(key)
     k = __thread_key(key)
-    @__thread_variables && @__thread_variables[k]
+    t = __thread_variables(false)
+    t && t[k]
   end
 
   def thread_variable_set(key, value)
     Kernel.raise FrozenError, "can't modify frozen thread locals" if frozen?
-    (@__thread_variables ||= {})[__thread_key(key)] = value
+    k = __thread_key(key)
+    __thread_variables(true)[k] = value
   end
 
   def thread_variable?(key)
@@ -273,25 +247,21 @@ class Thread
     # predicate is concerned (the key itself stays listed in
     # #thread_variables) — so test the value, not key presence.
     k = __thread_key(key)
-    !!(@__thread_variables && !@__thread_variables[k].nil?)
+    t = __thread_variables(false)
+    !!(t && !t[k].nil?)
   end
 
   def thread_variables
-    @__thread_variables ? @__thread_variables.keys : []
+    t = __thread_variables(false)
+    t ? t.keys : []
   end
 
-  # monoruby has no real thread-scheduler priority; store the value so it
-  # round-trips (a new thread defaults to 0, matching an unset priority).
-  def priority
-    @__priority || 0
-  end
-
+  # monoruby has no real thread-scheduler priority; the value is stored
+  # (clamped to -3..3, as CRuby) so it round-trips, and a new thread
+  # inherits its creator's. `Thread#priority` is native.
   def priority=(value)
-    value = __num2long(value)
-    # CRuby clamps the stored priority to -3..3.
-    value = 3 if value > 3
-    value = -3 if value < -3
-    @__priority = value
+    __set_priority(__num2long(value).clamp(-3, 3))
+    value
   end
 
   # Thread#backtrace / #backtrace_locations: the native `__backtrace`
