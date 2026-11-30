@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-9ef8fb73.js";
+            window.path_to_searchindex_js = "../searchindex-dafbd8a0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -260,11 +260,13 @@ no existing program changes meaning, and code evaluated from a string
 (<code>eval</code>, <code>instance_eval("...")</code>) is a source of its own and never sees a
 file’s hidden slots.</p>
 <p>The Rust side reaches the same slot by its real name:
-<code>globals.store.get_ivar(thread, IdentId::get_id("/__spawn_location"))</code>.
+<code>globals.store.get_ivar(dir, IdentId::get_id("/__path"))</code>.
 Moving a variable to a hidden slot therefore means renaming it in the
-Rust code that reads it as well (<code>grep 'get_id("@'</code>) — the scheduler
-reads a thread’s <code>/__name</code>, <code>/__report_on_exception</code> and
-<code>/__abort_on_exception</code> this way.</p>
+Rust code that reads it as well (<code>grep 'get_id("@'</code>). A slot that the
+Rust side reads on a hot or GC-sensitive path is better as a field of
+the object’s native payload, where there is one: a thread’s name, spawn
+location and <code>report_on_exception</code> / <code>abort_on_exception</code> flags were
+hidden slots read by the scheduler, and are now fields of <code>ThreadInner</code>.</p>
 <h2 id="frozen-objects"><a class="header" href="#frozen-objects">Frozen objects</a></h2>
 <p>A store into a hidden slot does not check the frozen flag:</p>
 <ul>
@@ -300,7 +302,7 @@ private helper (<code>other.__send__(:__chain_enums)</code>). In <code>builtins/
 (<code>is_internal_helper</code>); in <code>stdlib/*.rb</code> it is not, so prefer the copied
 slot there.</li>
 <li><strong>Rust readers</strong> of the variable: <code>get_id("@name")</code> becomes
-<code>get_id("/__name")</code> (<code>fill_stat_ivars</code>, <code>dir_path_ivar</code>, the scheduler).</li>
+<code>get_id("/__name")</code> (<code>fill_stat_ivars</code>, <code>dir_path_ivar</code>).</li>
 <li><strong>Marshal.</strong> Hidden slots are not dumped. Where CRuby dumps a field of
 the C struct under a name without <code>@</code> — an exception’s <code>key</code>,
 <code>receiver</code>, <code>name</code>, <code>args</code>, <code>status</code>, <code>tag</code>, <code>result</code>, <code>errno</code>, <code>signo</code>,
