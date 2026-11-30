@@ -84,6 +84,7 @@ impl Codegen {
         using_fpr: UsingFpr,
         generic: &DestLabel,
         error: &DestLabel,
+        wb: bool,
     ) {
         // Cold (heap / generic-C-call) blocks laid out inline; see array_index
         // for why select_page can't be used on aarch64.
@@ -104,7 +105,9 @@ impl Codegen {
             str x2, [x9, #(RVALUE_OFFSET_INLINE as u32)];  // src (Rdx) -> slot
         }
         // Write barrier: x4 (Rdi) = the array (parent), x2 (Rdx) = stored value.
-        self.emit_write_barrier(GP::Rdi, GP::Rdx);
+        if wb {
+            self.emit_write_barrier(GP::Rdi, GP::Rdx);
+        }
         monoasm_arm64! { &mut self.jit, b exit; }
         self.jit.bind_label(heap);
         // A shared view must not be written in place: its `ptr` is the
@@ -122,7 +125,9 @@ impl Codegen {
         }
         // Write barrier before `x4` (Rdi) is repointed at the heap buffer:
         // x4 = the array (parent), x2 (Rdx) = stored value.
-        self.emit_write_barrier(GP::Rdi, GP::Rdx);
+        if wb {
+            self.emit_write_barrier(GP::Rdi, GP::Rdx);
+        }
         monoasm_arm64! { &mut self.jit,
             ldr x4, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
             add x9, x4, x3, lsl #3;
@@ -197,6 +202,7 @@ impl Codegen {
         kind: ArrayIndexKind,
         using_fpr: UsingFpr,
         error: &DestLabel,
+        wb: bool,
     ) {
         match kind {
             ArrayIndexKind::U16(idx) => {
@@ -204,7 +210,7 @@ impl Codegen {
                 monoasm_arm64! { &mut self.jit,
                     mov x3, (idx as u64);   // index (already non-negative)
                 }
-                self.array_index_assign(using_fpr, &generic, error);
+                self.array_index_assign(using_fpr, &generic, error, wb);
             }
             ArrayIndexKind::Fixnum => {
                 // Single-page layout (no select_page — see array_index_assign).
@@ -222,7 +228,7 @@ impl Codegen {
                     b generic;              // past the start -> out of range
                 }
                 self.jit.bind_label(checked.clone());
-                self.array_index_assign(using_fpr, &generic, error);
+                self.array_index_assign(using_fpr, &generic, error, wb);
             }
         }
     }

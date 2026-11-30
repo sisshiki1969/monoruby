@@ -671,7 +671,7 @@ impl SlotState {
     /// heap allocation. `Guarded::Class(INTEGER_CLASS)` never occurs (Fixnum
     /// has its own variant and a Bignum stays `Guarded::Value`), and
     /// `BOOL_CLASS` is the IC class both boolean literals collapse to.
-    pub(in crate::codegen::jitgen) fn is_guarded_immediate(&self, slot: SlotId) -> bool {
+    pub(crate) fn is_guarded_immediate(&self, slot: SlotId) -> bool {
         if let LinkMode::C(v) = self.mode(slot) {
             return v.is_packed_value();
         }

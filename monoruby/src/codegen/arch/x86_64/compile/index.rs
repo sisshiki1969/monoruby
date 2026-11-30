@@ -64,6 +64,7 @@ impl Codegen {
         using_fpr: UsingFpr,
         generic: &DestLabel,
         error: &DestLabel,
+        wb: bool,
     ) {
         let exit = self.jit.label();
         let heap = self.jit.label();
@@ -83,7 +84,9 @@ impl Codegen {
             movq [rdi + rsi * 8 + (RVALUE_OFFSET_INLINE)], rdx;
         };
         // Write barrier: rdi = the array (parent), rdx = stored value.
-        self.emit_write_barrier_rdi(GP::Rdx);
+        if wb {
+            self.emit_write_barrier_rdi(GP::Rdx);
+        }
         monoasm! { &mut self.jit,
         exit:
         };
@@ -104,7 +107,9 @@ impl Codegen {
         };
         // Write barrier before `rdi` is repointed at the heap buffer:
         // rdi = the array (parent), rdx = stored value.
-        self.emit_write_barrier_rdi(GP::Rdx);
+        if wb {
+            self.emit_write_barrier_rdi(GP::Rdx);
+        }
         monoasm! { &mut self.jit,
             movq rdi, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
             movq [rdi + rsi * 8], rdx;
@@ -175,6 +180,7 @@ impl Codegen {
         kind: ArrayIndexKind,
         using_fpr: UsingFpr,
         error: &DestLabel,
+        wb: bool,
     ) {
         match kind {
             ArrayIndexKind::U16(idx) => {
@@ -182,7 +188,7 @@ impl Codegen {
                 monoasm! { &mut self.jit,
                     movl rsi, (idx);
                 }
-                self.array_index_assign(using_fpr, &generic, error);
+                self.array_index_assign(using_fpr, &generic, error, wb);
             }
             ArrayIndexKind::Fixnum => {
                 let generic = self.jit.label();
@@ -194,7 +200,7 @@ impl Codegen {
                     js   negative;
                 checked:
                 };
-                self.array_index_assign(using_fpr, &generic, error);
+                self.array_index_assign(using_fpr, &generic, error, wb);
 
                 self.jit.select_page(1);
                 self.jit.bind_label(negative);

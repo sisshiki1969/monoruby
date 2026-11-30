@@ -1161,6 +1161,7 @@
 2aee02d861669a9bd6794f71c30d99b6	[[nil, nil, nil, nil, nil], [:v, :v], AIMyArr, [7, 7]]	class AIMyArr < Array; end\n        class Integer\n          def to_ary =
 2b00bd85431dd7a80fc36e28c6bd4ea3	["Enumerator", [], 3, :stopped]	e = loop\n            cnt = 0\n            got = nil\n            e.ea
 2b07a62809afccf676423a8ee78d11bd	[66866, 66866, 66866]	def walk(a)\n          r = 0\n          a.each { |x| r += x }\n          a
+2b1e137a6cb046b349f0c6b4c9c43dbc	[70, 17377, [:x, :x, :x], "heap"]	a = Array.new(64, 0)\n        b = [nil, nil, nil]\n        GC.start; GC.s
 2b1ef887a1e8d69589f89bda76a9ed0e	[[164, 162], "EUC-JP", [164, 164]]	File.binwrite("/tmp/mr_gc.txt", [164, 162, 164, 164].pack("C*"))\n  
 2b2a7a697be91f73a6f3e7632ad995c1	["yes", "no"]	class TrueClass; def label713; "yes"; end; end\n        class FalseClass
 2b4abfb102e0172b5fc16ebd0786f086	[true, true, false, false, true, true, true, true, true, 1, 2, [1, 1, 2], 2]	class V\n          include Comparable\n          attr_reader :n\n         
@@ -1806,6 +1807,7 @@
 452b424069a2b3cf725f2333cd95295f	[["UTF-16LE", 10, ["b\\xF0\\x9F\\x98\\x80\\xC3\\xA9a", "UTF-8"], 10, 8, 10, [2, 2, 10], ["azb\\xF0\\x9F\\x98\\x80za", "UTF-8"], ["z\\xC3\\xA9b\\xF0\\x9F\\x98\\x80\\xC3\\xA9z", "UTF-8"], 14], ["UTF-32BE", 16, ["b\\xF0\\x9F\\x98\\x80\\xC3\\xA9a", "UTF-8"], 16, 12, 16, [4, 4, 16], ["azb\\xF0\\x9F\\x98\\x80za", "UTF-8"], ["z\\xC3\\xA9b\\xF0\\x9F\\x98\\x80\\xC3\\xA9z", "UTF-8"], 24], ["UTF-16", 9, "RegexpError: can't make regexp with dummy encoding: /\\\\xFE\\\\xFF\\\\x00b/"], ["UTF-32", 17, "RegexpError: can't make regexp with dummy encoding: /\\\\x00\\\\x00\\\\xFE\\\\xFF\\\\x00\\\\x00\\\\x00b/"]]	def t; r = yield; r.is_a?(String) ? [r.b, r.encoding.name] : r; rescue Exce
 453aa173199f23dcb1925ebf3c19f541	[[:keyrest, :opts]]	def kwrest_named(**opts); end\n            method(:kwrest_named).par
 453b01475bd9f7d1a42fdbfa56e1f6d7	[ModNestOuter::ModNestMiddle::ModNestInner, ModNestOuter::ModNestMiddle, ModNestOuter]	module ModNestOuter\n              module ModNestMiddle\n            
+453bfaeaee9d3f88d7eb19fe475aac2d	[[0, 3, nil, "s3"], [true, true, true, true, :s, :s, :s, :s, 24, 27, 30, "s11"], [1, :t, [0], 2, :t, [1], 3, :t, [2], 4, :t, [3], 5, :t, [4], 6, :t, [5], 7, :t, [6], 8, :t, [7], 9, :t, [8], 10, :t, [9]], [0, 1, 2, 3, 4, 5, 1, [0], 2, [1], 3, [2], 4, [3], 5, [4], 6, [5], 7, [6], 8, [7], 9, [8], 10, [9]], {Integer => 10, Symbol => 10, Array => 10}, Array]	def set_int(a, i) = a[i] = i * 3\n        def set_nil(a, i) = a[i] = nil
 453d44137039b2306963eb515050023d	:re	a = [1,2,3,4]; begin; a[-5..10] = ""; rescue RangeError; :re; end
 454539e2b45442d94b7989495b4563ef	["UTF-8", [227, 129, 130]]	File.binwrite("/tmp/mr_gc2.txt", [164, 162].pack("C*"))\n           
 454e2e87849398aff023ffd47ce0568a	"hello"	c = Class.new\n            c.class_exec do\n              def hello\n 

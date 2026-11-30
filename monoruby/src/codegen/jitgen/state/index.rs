@@ -54,6 +54,9 @@ pub(crate) fn array_integer_index_assign(
         base: SlotId,
         idx: SlotId,
     ) {
+        // A provably-immediate stored value needs no GC write barrier (the
+        // barrier itself would skip on its tag test).
+        let wb = !self.is_guarded_immediate(src);
         self.load_array_ty(ir, store, base, GP::Rdi);
         if let Some(idx) = self.is_u16(idx) {
             self.load(ir, src, GP::Rdx);
@@ -65,6 +68,7 @@ pub(crate) fn array_integer_index_assign(
                 kind: ArrayIndexKind::U16(idx),
                 using_fpr,
                 error,
+                wb,
             });
         } else {
             self.load_fixnum(ir, idx, GP::Rsi);
@@ -77,6 +81,7 @@ pub(crate) fn array_integer_index_assign(
                 kind: ArrayIndexKind::Fixnum,
                 using_fpr,
                 error,
+                wb,
             });
         }
     }

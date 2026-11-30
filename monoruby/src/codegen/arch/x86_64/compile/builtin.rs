@@ -1212,7 +1212,10 @@ impl Codegen {
     /// ### out
     /// - rax: receiver: Array (`<<` returns self)
     ///
-    pub(crate) fn emit_array_shl(&mut self, f: u64) {
+    /// `wb`: emit the GC write barrier after the inline store (`false` when
+    /// the appended value is proven immediate).
+    ///
+    pub(crate) fn emit_array_shl(&mut self, f: u64, wb: bool) {
         let heap = self.jit.label();
         let grow = self.jit.label();
         let stored = self.jit.label();
@@ -1229,7 +1232,9 @@ impl Codegen {
         stored:
         }
         // Write barrier: rdi = the array (parent), rsi = the appended value.
-        self.emit_write_barrier_rdi(GP::Rsi);
+        if wb {
+            self.emit_write_barrier_rdi(GP::Rsi);
+        }
         monoasm! { &mut self.jit,
             movq rax, rdi;
         exit:

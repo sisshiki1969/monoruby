@@ -1615,7 +1615,9 @@ impl Codegen {
     /// ### out
     /// - Rax (x0): receiver: Array (`<<` returns self)
     ///
-    pub(crate) fn emit_array_shl(&mut self, f: u64) {
+    /// `wb`: as in x86 `emit_array_shl`.
+    ///
+    pub(crate) fn emit_array_shl(&mut self, f: u64, wb: bool) {
         let rdi = GP::Rdi.a64().0; // x4
         let rsi = GP::Rsi.a64().0; // x3
         let heap = self.jit.label();
@@ -1656,7 +1658,9 @@ impl Codegen {
         );
         self.jit.bind_label(stored);
         // Write barrier: x4 (Rdi) = the array (parent), x3 (Rsi) = appended value.
-        self.emit_write_barrier(GP::Rdi, GP::Rsi);
+        if wb {
+            self.emit_write_barrier(GP::Rdi, GP::Rsi);
+        }
         monoasm_arm64!(&mut self.jit,
             mov x0, x(rdi);
             b exit;

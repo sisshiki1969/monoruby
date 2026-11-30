@@ -1694,13 +1694,14 @@ impl Codegen {
                 kind,
                 using_fpr,
                 error,
+                wb,
             } => {
                 self.lower_via_inline(
                     store,
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, labels, _| {
-                        cg.gen_array_index_assign(kind, using_fpr, &labels[error]);
+                        cg.gen_array_index_assign(kind, using_fpr, &labels[error], wb);
                     },
                 );
             }
