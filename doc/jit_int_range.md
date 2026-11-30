@@ -49,7 +49,12 @@ A fixnum constant (`LinkMode::C`) answers its exact range on demand
 The range takes part in everything a slot's mode takes part in:
 
 - **join** (`join_with`): the per-slot join of the two ranges, applied
-  after the mode join.
+  after the mode join. Two *different constants* join to their sign only
+  (`NONNEG` or unknown): the first walk of a loop's fixpoint sees the
+  entry's `i = 0` and the back edge's `i + 1` folded to `1`, and an exact
+  `[0, 2)` would only be the first step of a climb that costs the
+  fixpoint one more walk (a whole walk over the loop body, for most loops
+  of a program; lee's compile time rose 17% before this rule).
 - **equiv** (the back-edge convergence test): two states with different
   ranges are different states.
 - **the specialized-call memo** (`memo_eq` / `memo_hash`) and

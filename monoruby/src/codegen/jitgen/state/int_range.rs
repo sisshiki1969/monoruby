@@ -108,6 +108,15 @@ impl IntRange {
         }
     }
 
+    /// Only the sign: [`IntRange::NONNEG`] or [`IntRange::UNKNOWN`].
+    pub(crate) fn coarse(self) -> Self {
+        if self.is_nonneg() {
+            Self::NONNEG
+        } else {
+            Self::UNKNOWN
+        }
+    }
+
     /// Both hold (a branch's proof added to what was known).
     fn meet(self, other: Self) -> Self {
         Self {

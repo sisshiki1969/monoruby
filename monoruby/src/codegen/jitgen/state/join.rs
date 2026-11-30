@@ -105,7 +105,17 @@ impl AbstractFrame {
             self.is_used_mut(i).join(other.is_used(i));
             // The value range, read before the placement work redefines
             // the slot (`IntRange`).
-            let range = self.int_range(i).join(other.int_range(i));
+            // Two different constants join coarsely, to `NONNEG` at best:
+            // at a loop head the first walk sees the entry's constant and
+            // the back edge's next one (`i = 0` and `i + 1` folded to
+            // `1`), and an exact join of the two would only be the first
+            // step of a climb that costs the fixpoint a walk.
+            let range = match (self.mode(i), other.mode(i)) {
+                (LinkMode::C(_), LinkMode::C(_)) => {
+                    self.int_range(i).join(other.int_range(i)).coarse()
+                }
+                _ => self.int_range(i).join(other.int_range(i)),
+            };
             // De-fuse the meet (§5): `decide_join` is a pure read-only function
             // of the two input `LinkMode`s (the merge *decision*); `apply_join`
             // performs the placement mutation — and is the *only* place the meet
