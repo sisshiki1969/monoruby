@@ -51,6 +51,7 @@ pub(crate) mod data_class;
 pub(crate) mod symbol;
 mod object_space;
 mod thread;
+pub(crate) use thread::fiber_local_table;
 mod time;
 mod prism;
 mod true_class;

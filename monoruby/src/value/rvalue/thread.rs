@@ -172,6 +172,18 @@ pub struct ThreadInner {
     /// `Thread#abort_on_exception` (the class-level default is consulted
     /// separately when the thread dies).
     pub(crate) abort_on_exception: bool,
+    /// The fiber-local variables (`Thread#[]`) of the thread's root
+    /// context; a Fiber's own are `FiberInner::locals`. A Hash, created
+    /// on first store.
+    pub(crate) root_locals: Option<Value>,
+    /// `Thread#thread_variable_get` / `_set`: a Hash, created on first
+    /// store.
+    pub(crate) thread_variables: Option<Value>,
+    /// `Thread#priority` (stored only; there is no priority scheduling).
+    pub(crate) priority: i8,
+    /// The `ThreadGroup` the thread belongs to; `None` is
+    /// `ThreadGroup::Default`.
+    pub(crate) group: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +255,12 @@ impl alloc::GC<RValue> for ThreadInner {
         if let Some(v) = self.spawn_location {
             v.mark(alloc);
         }
+        for v in [self.root_locals, self.thread_variables, self.group]
+            .into_iter()
+            .flatten()
+        {
+            v.mark(alloc);
+        }
     }
 }
 
@@ -276,6 +294,10 @@ impl ThreadInner {
             spawn_location: None,
             report_on_exception: true,
             abort_on_exception: false,
+            root_locals: None,
+            thread_variables: None,
+            priority: 0,
+            group: None,
         }
     }
 
@@ -318,6 +340,10 @@ impl ThreadInner {
             spawn_location: None,
             report_on_exception: true,
             abort_on_exception: false,
+            root_locals: None,
+            thread_variables: None,
+            priority: 0,
+            group: None,
         }
     }
 
@@ -352,6 +378,10 @@ impl ThreadInner {
             spawn_location: None,
             report_on_exception: true,
             abort_on_exception: false,
+            root_locals: None,
+            thread_variables: None,
+            priority: 0,
+            group: None,
         }
     }
 
