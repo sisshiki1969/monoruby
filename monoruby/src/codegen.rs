@@ -1152,6 +1152,9 @@ pub struct Codegen {
     /// see `Executor::at_site`.
     pub(crate) method_invoker_at_site: MethodInvoker,
     pub(crate) block_invoker: BlockInvoker,
+    /// The block invoker a helper yields through for its instruction —
+    /// see `Executor::at_site`.
+    pub(crate) block_invoker_at_site: BlockInvoker,
     pub(crate) block_invoker_with_self: BlockInvoker,
     pub(crate) binding_invoker: BindingInvoker,
     ///
@@ -1555,7 +1558,8 @@ impl Codegen {
         let init_stack_limit = jit.init_stack_limit();
         let method_invoker = jit.method_invoker(false);
         let method_invoker_at_site = jit.method_invoker(true);
-        let block_invoker = jit.block_invoker();
+        let block_invoker = jit.block_invoker(false);
+        let block_invoker_at_site = jit.block_invoker(true);
         let block_invoker_with_self = jit.block_invoker_with_self();
         let binding_invoker = jit.binding_invoker();
         let fiber_invoker = jit.fiber_invoker();
@@ -1612,6 +1616,7 @@ impl Codegen {
             method_invoker,
             method_invoker_at_site,
             block_invoker,
+            block_invoker_at_site,
             block_invoker_with_self,
             binding_invoker,
             fiber_invoker,

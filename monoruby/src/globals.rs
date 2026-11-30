@@ -468,6 +468,10 @@ pub(crate) struct Invokers {
     /// (`Executor::at_site`).
     pub method_at_site: MethodInvoker,
     pub block: BlockInvoker,
+    /// [`Self::block`] for a block a helper runs for its instruction (a
+    /// Hash's default proc from `h[k]`): the block gets the instruction's
+    /// pc as its call site (`Executor::at_site`).
+    pub block_at_site: BlockInvoker,
     pub block_with_self: BlockInvoker,
     pub fiber: FiberInvoker,
     pub fiber_with_self: FiberInvoker,
@@ -1237,6 +1241,7 @@ impl Globals {
                 method: codegen.method_invoker,
                 method_at_site: codegen.method_invoker_at_site,
                 block: codegen.block_invoker,
+                block_at_site: codegen.block_invoker_at_site,
                 block_with_self: codegen.block_invoker_with_self,
                 fiber: codegen.fiber_invoker,
                 fiber_with_self: codegen.fiber_invoker_with_self,

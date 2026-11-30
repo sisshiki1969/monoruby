@@ -222,6 +222,9 @@ impl Codegen {
                 monoasm! { &mut self.jit,
                     addq rsi, rax;
                     jns  checked;
+                    // Still negative: hand the generic path the index as
+                    // written, which its IndexError message reports (#2306).
+                    subq rsi, rax;
                     jmp  generic;
                 }
                 self.jit.select_page(0);

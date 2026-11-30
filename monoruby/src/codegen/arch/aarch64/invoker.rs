@@ -331,24 +331,41 @@ impl JitModule {
         );
     }
 
-    pub(in crate::codegen) fn a64_block_invoker(&mut self, with_self: bool) -> BlockInvoker {
+    /// `at_site`: see the x86-64 `block_invoker` (#2285).
+    pub(in crate::codegen) fn a64_block_invoker(
+        &mut self,
+        with_self: bool,
+        at_site: bool,
+    ) -> BlockInvoker {
         let codeptr = self.jit.get_current_address();
         self.a64_invoker_prologue();
+        if at_site {
+            monoasm_arm64!(&mut self.jit,
+                // The cont frame: the instruction's pc at [sp], a pad word.
+                ldr x10, [x(EXEC.0), #(EXECUTOR_SITE_PC as u32)];
+                stp x10, x10, [sp, #(-16)]!;
+            );
+        }
         self.a64_block_frame_setup(with_self);
         monoasm_arm64!(&mut self.jit,
             mov x7, x6;  // shared arg setup expects kw in x7
         );
         self.a64_invoker_args_and_call(true);
+        if at_site {
+            monoasm_arm64!(&mut self.jit,
+                add sp, sp, #(16);
+            );
+        }
         self.a64_invoker_epilogue();
         // SAFETY: codeptr points at an extern "C" fn with the BlockInvoker ABI.
         unsafe { std::mem::transmute_copy::<*mut u8, BlockInvoker>(&codeptr.as_ptr()) }
     }
 
-    pub(in crate::codegen) fn block_invoker(&mut self) -> BlockInvoker {
-        self.a64_block_invoker(false)
+    pub(in crate::codegen) fn block_invoker(&mut self, at_site: bool) -> BlockInvoker {
+        self.a64_block_invoker(false, at_site)
     }
     pub(in crate::codegen) fn block_invoker_with_self(&mut self) -> BlockInvoker {
-        self.a64_block_invoker(true)
+        self.a64_block_invoker(true, false)
     }
 
     /// Fiber invoker (first resume). AAPCS64 in: x0 vm, x1 globals,

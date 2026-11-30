@@ -147,6 +147,7 @@ mod hash_string_keys;
 mod hash_walk_mutation;
 mod heap_limit_div_between_sort_order;
 mod helper_bop_redefinition;
+mod helper_block_site_circular_require_index_error;
 mod helper_call_site_line;
 mod hidden_ivars;
 mod hidden_state;
