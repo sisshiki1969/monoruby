@@ -80,16 +80,24 @@ class CGI
     # The C extension's escapeHTML is a byte scan; `String#__escape_html`
     # (src/builtins/string.rs) is that scan. It covers every ASCII-compatible
     # encoding, which is all Rails ever hands it; a UTF-16/32 string takes
-    # the table path as before.
+    # the path of cgi's Ruby `escapeHTML` (the C extension calls `super`
+    # there): the table and the pattern encoded into the string's encoding,
+    # through its ASCII-compatible twin for a dummy one (UTF-16, UTF-32).
     def self.escapeHTML(string)
       unless string.is_a?(String)
         raise TypeError, "no implicit conversion of #{string.class} into String"
       end
-      if string.encoding.ascii_compatible?
-        string.__escape_html
-      else
-        string.gsub(/['&\"<>]/, TABLE_FOR_ESCAPE_HTML__)
+      enc = string.encoding
+      return string.__escape_html if enc.ascii_compatible?
+      if enc.dummy?
+        origenc = enc
+        enc = Encoding::Converter.asciicompat_encoding(enc)
+        string = enc ? string.encode(enc) : string.b
       end
+      table = TABLE_FOR_ESCAPE_HTML__.to_h { |k, v| [k.encode(enc), v.encode(enc)] }
+      string = string.gsub(/#{"['&\"<>]".encode(enc)}/, table)
+      string.encode!(origenc) if origenc
+      string
     end
     class << self
       alias escape_html escapeHTML
