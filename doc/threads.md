@@ -145,8 +145,8 @@ park もありうる)。その後 `finalize` が結果 / 例外を記録し、jo
 ## 4. Thread API の実装状況
 
 ネイティブ(`builtins/thread.rs`、`init`):
-`Thread.new/start/fork`(カーネルスレッドを起動し、生成直後の `Thread.pass` で
-最初のタイムスライスを渡す)、`Thread.current/main/list/pass/stop`、
+`Thread.new/start/fork`(カーネルスレッドを起動して GVL の待ち行列に並べる。起動側は
+走り続け、最初のタイムスライスは起動側のブロック・pass・プリエンプトで渡る)、`Thread.current/main/list/pass/stop`、
 `Thread.kill(th)` / `Thread.exit`、`Thread.handle_interrupt` / `Thread.pending_interrupt?`、
 `#join(timeout)` / `#value`(終了例外を再 raise)、`#status`("run" / "sleep" / false / nil)、
 `#alive?` / `#stop?`、`#wakeup` / `#run` / `#__wakeup_permit`(§5)、
@@ -544,8 +544,10 @@ Ruby `Thread` 1 つにカーネルスレッド 1 つを割り当てる。
 1. `Thread#initialize` → `scheduler::spawn` → `native::spawn`: GVL に `register`
    し、`Parker` を作り、`std::thread::Builder`(8 MiB スタック)でカーネルスレッドを
    起動。起動側は新スレッドが **GVL の待ち行列に並ぶまで** spin(`Gvl::is_waiting`)
-   してから戻る。続く `Thread.pass` = `Gvl::yield_now` が新スレッドへロックを
-   渡すので、生成直後に本体が最初の park まで走る。
+   してから戻る。GVL は起動側が持ったまま(CRuby と同じ、#2345):新スレッドの
+   本体は起動側が次にブロックする・`Thread.pass` する・プリエンプトされる時点で
+   初めて走るので、`Thread.new` の直後に `report_on_exception = false` などを
+   設定できる。待ち行列に並び終えているので、その時点のロックは確実に新スレッドへ渡る。
 2. カーネルスレッド側(`thread_main`): `vm::adopt` で起動側の `Vm` を自分の
    `CURRENT` にし、`poll_flag::adopt` でポールワードを共有し、非同期シグナルを
    `pthread_sigmask` でブロック(→ プロセス向けシグナルはカーネルが main に配る)。

@@ -355,8 +355,10 @@ struct Start {
 unsafe impl Send for Start {}
 
 /// Register a freshly created thread object and start its kernel
-/// thread, which queues itself on the GVL before this returns — so the
-/// `Thread.new` caller's `pass` hands it its first slice.
+/// thread, which queues itself on the GVL before this returns. The
+/// caller keeps the GVL (as on CRuby, #2345): the new thread's first
+/// slice starts at the caller's next blocking call, `Thread.pass` or
+/// preemption, and being queued already, it is the waiter that gets it.
 pub(super) fn spawn(vm: &mut Executor, globals: &mut Globals, mut thread: Thread) -> Result<()> {
     ensure_main(vm);
     ensure_ubf_handler();

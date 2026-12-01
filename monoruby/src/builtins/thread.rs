@@ -9,7 +9,8 @@ use jitgen::{AbstractState, JitContext};
 //
 // Each monoruby thread is a kernel thread of its own, and the threads
 // take turns under the GVL (src/scheduler.rs, src/gvl.rs). `Thread.new`
-// starts the kernel thread and hands it the first slice. Blocking APIs
+// starts the kernel thread and queues it on the GVL; the creator keeps
+// running until it blocks, passes or is preempted. Blocking APIs
 // park the calling thread with the GVL released instead of blocking the
 // process.
 //
@@ -434,15 +435,11 @@ pub(crate) extern "C" fn thread_alloc_func(class_id: ClassId, _: &mut Globals) -
 ///
 /// - new(*args) {|*args| ... } -> Thread
 ///
-/// Creates a thread running the block, starts it, and immediately
-/// yields one time slice so the body starts before `new` returns (up to
-/// its first park). CRuby starts a new thread concurrently right away;
-/// deferring the first slice to "whenever anything next blocks" leaves a
-/// spawned-but-never-started thread behind whenever the spawner never
-/// blocks again — the thread then fires much later against torn-down
-/// state (ruby/spec's socket files: a stale accept thread from a
-/// finished example stole the next example's connection through a reused
-/// fd, deadlocking the file).
+/// Creates a thread running the block and starts it, without handing it
+/// the GVL: as on CRuby (#2345), the creator keeps running and the body
+/// starts at the creator's next blocking call, `Thread.pass`, or the
+/// next preemption tick (`preempt::TICK`), whichever comes first. The
+/// tick bounds the wait even for a creator that never blocks again.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/new.html]
 #[monoruby_builtin]
@@ -461,8 +458,8 @@ fn thread_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _pc: BytecodeP
         lfp.block(),
         None,
     )?;
-    // Note: not a state check — the body may already have run to
-    // completion (Dead) during the eager first slice.
+    // Note: not a state check — a subclass's #initialize may block
+    // after `super`, and the body may have run to completion (Dead).
     if obj.is_uninitialized_shell() {
         return Err(MonorubyErr::threaderr(
             &globals.store,
@@ -520,11 +517,12 @@ fn thread_initialize(
     if let Some(storage) = super::fiber::current_fiber_storage(vm, globals)? {
         self_.seed_fiber_storage(storage);
     }
+    // The creator keeps running, as on CRuby (#2345): the new thread is
+    // queued on the GVL and gets it at the creator's next blocking
+    // call, `Thread.pass` or preemption, so `Thread.new`'s caller can
+    // finish setting it up (`report_on_exception = false`, assigning
+    // it to a variable a hook compares against) before its body runs.
     scheduler::spawn(vm, globals, self_)?;
-    // The eager first slice must keep `self_` (and this frame's Values)
-    // rooted: `pass` is a scheduler entry (GC-safe park point), and the
-    // thread is reachable via the scheduler registry.
-    scheduler::pass(vm, globals)?;
     Ok(self_.as_val())
 }
 
@@ -577,8 +575,8 @@ fn thread_start(
         thread.seed_fiber_storage(storage);
     }
     init_new_thread(vm, globals, &mut thread);
+    // No hand-over: the creator keeps running (see `thread_initialize`).
     scheduler::spawn(vm, globals, thread)?;
-    scheduler::pass(vm, globals)?;
     Ok(thread.as_val())
 }
 
@@ -1439,13 +1437,7 @@ mod tests {
 
     #[test]
     fn thread_concurrency_with_queue_like_handoff() {
-        // Both threads make progress and join works. The relative order
-        // of `:thread` vs. a main-side append *before* the join is
-        // deliberately not asserted against CRuby: monoruby's
-        // `Thread.new` eagerly runs the new thread's first slice (so
-        // fixture-style server threads reach their accept/park before
-        // `new` returns), whereas CRuby's GVL usually lets the creator
-        // continue first. Sequencing after `join` is identical on both.
+        // Both threads make progress and join works.
         run_test_once(
             r#"
             order = []
@@ -1455,18 +1447,25 @@ mod tests {
             order
             "#,
         );
-        // monoruby-specific eager-start guarantee: the body has run to
-        // its first blocking point (here: completion) before Thread.new
-        // returns.
-        let v = run_test_no_result_check(
+        // The creator keeps running after Thread.new (#2345): the body
+        // starts at the creator's first blocking call (here, the join).
+        run_test_once(
             r#"
             order = []
-            Thread.new { order << :thread }
+            t = Thread.new { order << :thread }
             order << :main
-            order.inspect
+            t.join
+            order
             "#,
         );
-        assert_eq!("[:thread, :main]", v.as_str());
+        // ... so a thread can be set up before its body runs.
+        run_test_once(
+            r#"
+            t = Thread.new { raise "boom" }
+            t.report_on_exception = false
+            [(t.join rescue $!.message), t.status]
+            "#,
+        );
         // Two threads interleave at sleep points.
         run_test_once(
             r#"

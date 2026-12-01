@@ -4402,15 +4402,24 @@ fn module_function(
     for v in args.iter() {
         names.push(existing_method_name(vm, globals, class_id, *v)?);
     }
+    // CRuby's `rb_mod_modfunc`: first `private *names`
+    // (`set_method_visibility`), which adds an entry to the module only
+    // for an inherited method that was not private yet — and then fires
+    // `method_added` — and adds nothing when it already is (#2351) ...
+    for &name in &names {
+        let was_missing = !globals.store[class_id].has_own_method(name);
+        globals.change_method_visibility_for_class(class_id, &[name], Visibility::Private)?;
+        if was_missing && globals.store[class_id].has_own_method(name) {
+            vm.invoke_method_added(globals, class_id, name, None)?;
+        }
+    }
+    // ... then the public copy on the singleton (callable as `M.name`).
     for &name in &names {
         let func_id = globals
             .find_method_for_class(class_id, name)
             .map_err(|_| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?
             .0;
-        // Module-method copy: install on the singleton (callable as `M.name`)
-        // *and* mark the instance-method side private (matching CRuby).
         vm.add_singleton_method(globals, class_id, name, func_id, Visibility::Public)?;
-        globals.add_method(class_id, name, func_id, Visibility::Private);
     }
     // CRuby return value: the single argument as-is when exactly one name
     // was passed, otherwise the original argument array (preserving the
@@ -6312,6 +6321,33 @@ mod tests {
               module_function :foo
             end
             $res
+            "##,
+        );
+    }
+
+    #[test]
+    fn module_function_on_inherited_method() {
+        // #2351: an inherited method that is already private gets no
+        // entry in the module; one that was public gets one, and with
+        // it `method_added` before `singleton_method_added`.
+        run_test_once(
+            r##"
+            $res = []
+            module A; def f; end; module_function :f; end
+            module B; include A; module_function :f; end
+            module C; def g; end; private :g; end
+            class D; include C; private :g; end
+            module E; def h; end; end
+            module F
+              include E
+              def self.method_added(name) = $res << [:method_added, name]
+              def self.singleton_method_added(name) = $res << [:singleton_method_added, name]
+              module_function :h
+            end
+            $res << B.private_instance_methods(false) << B.singleton_methods(false)
+            $res << D.private_instance_methods(false)
+            $res << F.private_instance_methods(false) << F.instance_method(:h).owner
+            $res << F.h
             "##,
         );
     }
