@@ -204,6 +204,36 @@ fn dash_x_shebang_scan() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("no Ruby script found in input")
     );
+    // Nor without -x: a script for another interpreter is not run as
+    // Ruby (#2332), whether it is a file or comes on stdin.
+    let script = write_temp("cli_bash.rb", "#!/usr/bin/env bash\nputs 1\n");
+    let out = run(monoruby().arg(script.to_str().unwrap()));
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!(
+            "{}: no Ruby script found in input (LoadError)\n",
+            script.display()
+        )
+    );
+    let out = run_with_stdin(&mut monoruby(), "#!/bin/sh\nputs 1\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "-: no Ruby script found in input (LoadError)\n"
+    );
+    // A `-e` script is scanned too (`-x` itself is ignored for one).
+    let out = run(monoruby().args(["-e", "#!/bin/sh", "-e", "puts 1"]));
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "-e: no Ruby script found in input (LoadError)\n"
+    );
+    let out = stdout_of(monoruby().args(["-e", "#!/bin/sh\n#!ruby\nputs 3"]));
+    assert_eq!(out, "3\n");
+    let out = stdout_of(monoruby().args(["-x", "-e", "puts 1"]));
+    assert_eq!(out, "1\n");
 }
 
 #[test]

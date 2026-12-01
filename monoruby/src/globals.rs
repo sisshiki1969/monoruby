@@ -37,6 +37,10 @@ pub use error::*;
 /// process runs several, and a move in one only costs the others a slow
 /// lookup. Within one interpreter the GVL orders every move before the
 /// reads that must see it.
+/// `RUBY_RELEASE_DATE` of the CRuby release the vendored stdlib is pinned
+/// to (`vendor/ruby-stdlib/.ruby-release-date`, next to `.ruby-version`).
+const RUBY_RELEASE_DATE: &str = include_str!("../vendor/ruby-stdlib/.ruby-release-date");
+
 static CVAR_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 pub(crate) fn cvar_state() -> u32 {
@@ -1539,9 +1543,15 @@ impl Globals {
         let mut ruby_version_val = Value::string_from_str(&ruby_version);
         let mut ruby_engine_version = Value::string_from_str(&ruby_version);
         let mut ruby_platform = Value::string_from_str(platform);
-        let mut ruby_copyright =
-            Value::string_from_str("ruby - Copyright (C) 1993-2025 Yukihiro Matsumoto");
-        let mut ruby_release_date = Value::string_from_str("2025-12-25");
+        // The release date of the pinned CRuby, written next to its
+        // `.ruby-version` by `bin/vendor-ruby-stdlib`, so it moves with
+        // `RUBY_VERSION`. CRuby's copyright line ends in the release year.
+        let release_date = RUBY_RELEASE_DATE.trim();
+        let mut ruby_copyright = Value::string(format!(
+            "ruby - Copyright (C) 1993-{} Yukihiro Matsumoto",
+            &release_date[..4]
+        ));
+        let mut ruby_release_date = Value::string_from_str(release_date);
         let mut ruby_revision = Value::string_from_str(git_revision.unwrap_or("monoruby"));
         let ruby_patchlevel = Value::integer(0);
 
@@ -2820,6 +2830,10 @@ mod tests {
             r#"Ruby::RELEASE_DATE.equal?(RUBY_RELEASE_DATE)"#,
             r#"Ruby::REVISION.equal?(RUBY_REVISION)"#,
             r#"Ruby::PATCHLEVEL.equal?(RUBY_PATCHLEVEL)"#,
+            // The release the vendored stdlib is pinned to (#2331): the
+            // date and the copyright year move with the version.
+            r#"[RUBY_VERSION, RUBY_RELEASE_DATE, RUBY_PATCHLEVEL]"#,
+            r#"RUBY_COPYRIGHT"#,
         ]);
     }
 
