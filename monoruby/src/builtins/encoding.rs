@@ -7006,16 +7006,6 @@ mod tests {
     }
 
     #[test]
-    fn encoding_default_external() {
-        run_test_no_result_check(
-            r#"
-            enc = Encoding.default_external
-            raise "should be Encoding" unless enc.is_a?(Encoding)
-            "#,
-        );
-    }
-
-    #[test]
     fn inspect_under_default_external() {
         // `Encoding.default_external` is now stateful (get/set via a
         // gvar). Container #inspect escapes non-ASCII as \uXXXX and

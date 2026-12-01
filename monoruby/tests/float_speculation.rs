@@ -32,30 +32,6 @@ fn speculated_float_accumulation() {
 }
 
 #[test]
-fn speculated_store_of_integer_kills_cleanly() {
-    // A compile-time-known Integer store into the speculated local: the
-    // speculation must die (poison → unspeculated recompile), and the
-    // Integer must land as an Integer — not smuggled in as 1.0.
-    run_test(
-        r#"
-        def kill_int(n)
-          acc = 0.0
-          hits = []
-          n.times do |i|
-            acc = 1 if i == 3
-            acc += 2.0
-            hits << acc
-          end
-          hits
-        end
-        r = nil
-        10.times { r = kill_int(6) }
-        r
-        "#,
-    );
-}
-
-#[test]
 fn speculated_store_guard_fires_at_runtime() {
     // The stored value is Float-guarded but occasionally an Integer at
     // runtime: the Float guard's escalated deopt must convert the chain

@@ -32,7 +32,10 @@ extern crate monoruby;
 use monoruby::tests::*;
 
 /// The original crash, minimized: a `break` inside the block's own
-/// `begin`..`ensure`, hot enough to compile.
+/// `begin`..`ensure`, hot enough to compile. It is also the shape the
+/// inline replay of `tests/nonlocal_exit_inline_ensure.rs` is for: the
+/// `$n` count pins that the body runs once per iteration, the breaking one
+/// included, and not twice.
 #[test]
 fn a_break_before_the_regions_value_is_produced() {
     run_test(
@@ -54,7 +57,7 @@ fn a_break_before_the_regions_value_is_produced() {
     );
 }
 
-/// The non-local `return` twin of the same shape.
+/// The non-local `return` twin of the same shape (and of the same count).
 #[test]
 fn a_return_before_the_regions_value_is_produced() {
     run_test(

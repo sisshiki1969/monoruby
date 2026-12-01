@@ -9,7 +9,7 @@
 # separate build, whose counters the report step does not collect — so
 # their sources would be reported as essentially uncovered even though the
 # tests do exercise them through the binary (tests/sqlite3.rs,
-# zlib_deflate.rs, zlib_gzip.rs, zstd.rs, psych.rs, yaml_scalars.rs,
+# zlib_deflate.rs, zstd.rs, psych.rs, yaml_scalars.rs,
 # nokogiri.rs, native_ext.rs). `monoruby_ext/` is the same case: the safe
 # wrapper is linked only into those extensions, never into the instrumented
 # binary. Instrumenting the extensions — building them with the coverage

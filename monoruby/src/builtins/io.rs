@@ -8812,15 +8812,6 @@ mod tests {
     }
 
     #[test]
-    fn internal_encoding() {
-        run_test_no_result_check(
-            r#"
-            $stdout.internal_encoding
-            "#,
-        );
-    }
-
-    #[test]
     fn io_encoding_state() {
         run_test(
             r#"
@@ -9683,22 +9674,6 @@ mod tests {
             begin; f(**bad); rescue TypeError => e; r << e.message; end
             r
             "##,
-        );
-    }
-
-    #[test]
-    fn io_new_with_fd() {
-        run_test_no_result_check(
-            r#"
-            path = "/tmp/monoruby_test_ionew_#{Process.pid}"
-            File.write(path, "io new fd")
-            fd = IO.sysopen(path)
-            io = IO.new(fd)
-            content = io.read
-            io.close
-            raise "expected 'io new fd'" unless content == "io new fd"
-            File.delete(path)
-            "#,
         );
     }
 

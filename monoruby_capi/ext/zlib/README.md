@@ -10,8 +10,8 @@ from `DEP_Z_ROOT/lib/libz.a`), or the platform's `-lz` under
 `system-zlib`. See `doc/c_api.md` §3.19.
 
 To update: copy the same file from a newer CRuby and run the specs
-(`spec/ruby/library/zlib`) and `cargo test --test zlib_deflate --test
-zlib_gzip`.
+(`spec/ruby/library/zlib`) and `cargo test --test integration
+zlib_deflate::`.
 
 The sources are distributed under CRuby's terms: the Ruby License
 (`COPYING`) or the 2-clause BSD License (`BSDL`), both reproduced here.

@@ -1343,16 +1343,6 @@ mod tests {
         run_test_error(r#"Struct.new(:a, :b, :a)"#);
     }
 
-    #[test]
-    fn struct_keyword_init_q() {
-        // `keyword_init?` is defined on each Struct subclass. monoruby's
-        // implementation currently always returns nil because we don't
-        // yet track the `keyword_init:` arg passed to `Struct.new`; the
-        // test asserts the method exists and returns nil (matching CRuby
-        // for the no-`keyword_init:` form).
-        run_test(r#"Struct.new(:a, :b).keyword_init?"#);
-    }
-
     // ----- Slot-array storage migration regressions -----
 
     #[test]

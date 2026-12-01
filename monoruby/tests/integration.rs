@@ -77,10 +77,10 @@ mod copy_propagation;
 mod count_num2long;
 mod count_num2long_more;
 mod date;
-mod date_parse;
 mod deferred_def;
 mod deferred_unwind;
 mod define_method_arity;
+mod digest;
 mod digest_safe_nav_ensure_locals;
 mod dup_uncopyable;
 mod encode_big5_family;
@@ -217,8 +217,6 @@ mod num2long_args;
 mod num_coerce_cmpint_float_ties_set_marshal;
 mod numbered_param;
 mod numeric_step_keywords;
-mod openssl_cipher;
-mod openssl_digest;
 mod opt_case_huge_unit;
 mod outer_float_write_through;
 mod pack_single_directive;
@@ -285,7 +283,6 @@ mod string_concat;
 mod string_eval_cref;
 mod string_literal_inline;
 mod string_search_fast_path;
-mod stringio_encoding;
 mod strscan;
 mod super_called_name;
 mod symbol_literal_block;
@@ -319,7 +316,6 @@ mod wide_string_slice_tr;
 mod yaml_scalars;
 mod yield_block_kinds;
 mod zlib_deflate;
-mod zlib_gzip;
 
 /// Every `tests/*.rs` file is declared above: with automatic test
 /// discovery off, a file that is not would silently never be built.

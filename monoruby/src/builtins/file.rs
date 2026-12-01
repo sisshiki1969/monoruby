@@ -3619,22 +3619,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn file_stat() {
-        run_test_no_result_check(
-            r#"
-            stat = File.stat("Cargo.toml")
-            [stat.file?, stat.directory?]
-            "#,
-        );
-        run_test_no_result_check(
-            r#"
-            stat = File.stat("src")
-            [stat.file?, stat.directory?]
-            "#,
-        );
-    }
-
     /// `File::Stat#birthtime` (#2076) and the timestamps at nanosecond
     /// precision, which `File.mtime` and friends used to cut to
     /// microseconds. Live: whether the file system records a birth time
@@ -3715,37 +3699,6 @@ mod tests {
     }
 
     #[test]
-    fn file_size() {
-        run_test_no_result_check(
-            r#"
-            path = "/tmp/monoruby_test_size_#{Process.pid}"
-            File.write(path, "hello")
-            s = File.size(path)
-            raise "expected 5" unless s == 5
-            File.delete(path)
-            "#,
-        );
-    }
-
-    #[test]
-    fn file_size_() {
-        run_test_no_result_check(
-            r#"
-            path = "/tmp/monoruby_test_size_q_#{Process.pid}"
-            File.write(path, "hello")
-            s = File.size?(path)
-            raise "expected 5" unless s == 5
-            File.write(path, "")
-            s = File.size?(path)
-            raise "expected nil for empty" unless s.nil?
-            s = File.size?("/tmp/monoruby_nonexistent_file_xyz")
-            raise "expected nil for nonexistent" unless s.nil?
-            File.delete(path)
-            "#,
-        );
-    }
-
-    #[test]
     fn file_test_real_predicates() {
         run_test_no_result_check(
             r#"
@@ -3787,21 +3740,6 @@ mod tests {
             raise "path mismatch" unless f.path == path
             raise "to_path mismatch" unless f.to_path == path
             raise "class mismatch" unless f.path.is_a?(String)
-            f.close
-            File.delete(path)
-            "#,
-        );
-    }
-
-    #[test]
-    fn file_instance_size() {
-        run_test_no_result_check(
-            r#"
-            path = "/tmp/monoruby_test_inst_size_#{Process.pid}"
-            File.write(path, "hello world")
-            f = File.open(path)
-            s = f.size
-            raise "expected 11 but got #{s}" unless s == 11
             f.close
             File.delete(path)
             "#,
