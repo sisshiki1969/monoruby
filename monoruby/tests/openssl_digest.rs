@@ -153,7 +153,8 @@ fn digest_library_matches_cruby() {
         r << d.hexdigest << e.hexdigest << d.inspect << d.size << d.hexdigest!.size << d.to_s
         r << Digest::SHA512.new.update("x" * 1000).digest.unpack1("H*")
         r << Digest::SHA2.new(384).inspect << Digest::SHA2.new.block_length
-        r << $LOADED_FEATURES.grep(%r{digest}).map { |f| f[%r{digest.*}] }
+        # The shared-object suffix is the platform's (`.bundle` on macOS).
+        r << $LOADED_FEATURES.grep(%r{digest}).map { |f| f[%r{digest.*}].sub(/\.(bundle|dylib)\z/, ".so") }
         r << $LOAD_PATH.resolve_feature_path("digest/md5").first
         r
         "##,

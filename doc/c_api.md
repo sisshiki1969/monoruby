@@ -1427,7 +1427,9 @@ md-5 / sha1 / sha2 による一括ハッシュ `String.__digest`、C API 層よ�
   名前が違うので今まで通りポインタで区別される。
 - **層に足したもの**: `ruby/ruby.h` が `RUBY` を define する（CRuby の
   `ruby/defines.h` と同じ。`sha2.h` などがこれで記号名の付け替えと整数型を
-  選ぶ）。`rb_ivar_defined` の隠し名（`@` で始まらない ID）は
+  選ぶ）。`ruby/config.h` に `HAVE_PROTOTYPES`（CRuby の config.h と同じ。
+  無いと `sha2.h` が K&R 形式の宣言 `int f();` を出し、C23 のコンパイラが
+  `int f(void)` と読んで定義と食い違うとして拒む）。`rb_ivar_defined` の隠し名（`@` で始まらない ID）は
   `rb_ivar_get` のキャッシュ済みシンボルを通す（以前は毎回名前を作って
   intern していた。digest.c は呼ぶたびにクラスの `metadata` を探す）。
 - **速さ**（release、`Digest::SHA256.hexdigest` に 33 バイト）: 1 回
