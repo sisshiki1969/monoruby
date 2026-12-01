@@ -1213,6 +1213,43 @@ fn frame_event_hooks_that_raise() {
 }
 
 #[test]
+fn return_hooks_that_raise_while_unwinding() {
+    // A frame left by an exception, a `return` or a `break` from a block,
+    // or a `throw`: the hook's exception replaces what the frame was
+    // unwinding with, and the frames below see it (their `ensure` runs,
+    // their `rescue` catches it).
+    run_test(
+        r##"
+        def tp_u1; raise "a"; end
+        def tp_u2; [1].each { |x| return x }; 0; end
+        def tp_u3; yield; end
+        def tp_u4; tp_u3 { break 5 }; end
+        def tp_u5; throw :t, 7; end
+        res = []
+        %i[tp_u1 tp_u2 tp_u4 tp_u5].each do |name|
+          [:return, :b_return].each do |ev|
+            tp = TracePoint.new(ev) do |t|
+              raise "hook #{t.event} #{t.method_id}" if t.path == __FILE__ && t.method_id
+            end
+            begin
+              r = catch(:t) { tp.enable { send(name) } }
+              res << [name, ev, r]
+            rescue => e
+              res << [name, ev, e.class, e.message, e.cause&.message]
+            end
+          end
+        end
+        $tp_log = []
+        def tp_n1; raise "inner"; ensure; $tp_log << :n1_ensure; end
+        def tp_n2; tp_n1; rescue => e; $tp_log << [:n2_rescue, e.message]; :n2; end
+        tp = TracePoint.new(:return) { |t| raise "hook" if t.method_id == :tp_n1 }
+        x = tp.enable { tp_n2 }
+        [res, x, $tp_log]
+        "##,
+    );
+}
+
+#[test]
 fn frame_events_in_threads_and_fibers() {
     run_test(
         r##"
