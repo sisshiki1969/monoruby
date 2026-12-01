@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-54c02e62.js";
+            window.path_to_searchindex_js = "searchindex-ae93be11.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3033,7 +3033,7 @@ BOP eviction, block/method inlining and the GP pool are all symmetric.</p>
 <tr><td>I4</td><td>レシーバ／スロットの型・クラス</td><td>別クラスの値が流れてくる、Fixnum のオーバーフロー、<code>freeze</code></td><td>クラスガード／型ガード／<code>jo</code></td><td>deopt</td></tr>
 <tr><td>I5</td><td>フレームが未キャプチャ</td><td>ブロック・<code>Proc.new</code>・<code>binding</code>・<code>eval</code> によるヒープ昇格</td><td><code>GuardCapture</code>（meta のビット検査）</td><td>deopt</td></tr>
 <tr><td>I6</td><td><code>eval</code> 族がフレームを覗かない</td><td><code>eval</code> / <code>instance_eval</code> / <code>binding</code> の呼び出し</td><td><strong>コンパイル時に拒否</strong>（<code>Effect::EVAL</code>/<code>BINDING</code>）</td><td>そもそも投機しない</td></tr>
-<tr><td>I7</td><td>TracePoint が存在しない</td><td>（未サポート）</td><td>検知機構なし</td><td>—</td></tr>
+<tr><td>I7</td><td>呼び出し・行イベントのフックが存在しない</td><td>（未サポート。<code>TracePoint</code> は遅い経路のイベントだけ）</td><td>該当イベントを求める TracePoint を <code>enable</code> で拒否</td><td>—</td></tr>
 <tr><td>I8</td><td>呼び出しが単相</td><td>2 つ目のレシーバクラスの到来</td><td>クラスガードのミス</td><td>一度だけ再コンパイル（多相形へ）／以後は素の deopt</td></tr>
 <tr><td>I9</td><td>遅延した実体（float・転送 rest/kwrest・定数）はフレームに無い</td><td>あらゆる側方退出・セーフポイント</td><td>— （破れではなく<strong>義務</strong>）</td><td>write-back で実体化してから戻る</td></tr>
 <tr><td>I10</td><td>GC がオブジェクトを動かさない</td><td>（現状の GC は非移動）</td><td>検知機構なし</td><td>—</td></tr>
@@ -3205,7 +3205,11 @@ ruby/spec が ~15,000 本 / ~300MB を吐いてタイムアウトした
 <p>monoruby には行・呼び出しイベントのフックが<strong>無い</strong>。<code>Kernel#set_trace_func</code>
 は CRuby と同じ形（private instance method かつ module function）で存在
 するが、ハンドラを受け取って返すだけの no-op スタブ
-（<code>monoruby/builtins/kernel.rb</code>）であり、<code>TracePoint</code> クラスも無い。</p>
+（<code>monoruby/builtins/kernel.rb</code>）である。<code>TracePoint</code> クラスはあるが
+（<code>doc/tracepoint.md</code>）、上げるのは例外の送出・クラス本体の出入り・スレッドの
+開始と終了という、JIT のコードを通らない遅い経路のイベントだけで、
+<code>:call</code> / <code>:return</code> / <code>:line</code> などを求める TracePoint は <code>enable</code> の時点で
+<code>NotImplementedError</code> にしている。したがって下の前提は今も成り立つ。</p>
 <p>これは単なる未実装ではなく、<strong>現在の最適化が寄りかかっている前提</strong>である。
 JIT は次のように「呼び出しが起きた事実」そのものを消している:</p>
 <ul>
@@ -3217,7 +3221,8 @@ JIT は次のように「呼び出しが起きた事実」そのものを消し�
 バックトレースは保たれるが、呼び出し規約は消える）。</li>
 </ul>
 <p>イベントフックが入れば、これらは <code>:call</code> / <code>:return</code> / <code>:line</code> イベントを
-落とすことになり等価性を失う。将来 TracePoint を実装する場合は、
+落とすことになり等価性を失う。これらのイベントを実装する場合は
+（<code>doc/tracepoint.md</code> §5 の第 2 段）、
 <strong>「フックが有効か」を新しいグローバル不変条件として立て</strong>、有効化時に
 全 JIT コードをエビクトする（I3 と同じ形）のが素直である。フックが無効な
 限りコストがゼロという点でも BOP と同型になる。</p>
@@ -3385,8 +3390,8 @@ GC セーフポイントとフレームキャプチャも、その実体を要�
 どの退出形態も同じ道を通る。</li>
 <li>実行中フレームを持つ無効化（BOP、側方退出）は、<strong>コードではなくフレーム</strong>を
 書き換えることで解決する。返りアドレスの差し替えが chain deopt の核心。</li>
-<li>TracePoint の不在は暗黙の不変条件であり、実装するなら BOP と同型の
-グローバル無効化として設計するのが自然。</li>
+<li>呼び出し・行イベントのフックの不在は暗黙の不変条件であり、実装するなら
+BOP と同型のグローバル無効化として設計するのが自然。</li>
 <li>非移動 GC も暗黙の不変条件である。</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div>
@@ -13801,6 +13806,40 @@ OpenSSL なので、<code>Digest::*</code> を小さな入力で大量に呼ぶ�
 <code>digest_library_matches_cruby</code> が #2334 の各項目と <code>$LOADED_FEATURES</code> を
 CRuby と比較する。</li>
 </ul>
+<h3 id="330-rubydebugh-tracepoint-と-debug-inspector段階-22"><a class="header" href="#330-rubydebugh-tracepoint-と-debug-inspector段階-22">3.30 <code>ruby/debug.h</code>: TracePoint と debug inspector（段階 22）</a></h3>
+<p><code>rails new</code> の Gemfile に入る debug と bindex（web-console の依存）が
+<code>ruby/debug.h</code> を使っており、ヘッダが無いためビルドできなかった（#2325）。
+TracePoint 本体（<code>doc/tracepoint.md</code>）と一緒に入れた。設計の詳細は
+そちらの §6。</p>
+<ul>
+<li><strong>ヘッダ</strong>: <code>include/ruby/debug.h</code>。<code>RUBY_EVENT_*</code>・<code>rb_event_flag_t</code>・
+<code>rb_event_hook_func_t</code> は CRuby の <code>ruby/internal/event.h</code> と同じく
+<code>ruby.h</code> から見える（値も同じ）。</li>
+<li><strong>TracePoint</strong>: <code>rb_tracepoint_new</code> は C 関数をブロックにした Proc を作って
+<code>TracePoint.__new(flags, proc)</code> を呼ぶ（関数ポインタと <code>data</code> は
+<code>rb_set_end_proc</code> と同じく Integer で運ぶ）。<code>rb_tracepoint_enable</code> /
+<code>_disable</code> / <code>_enabled_p</code> は TracePoint のメソッド。<code>rb_tracearg_*</code> は
+<code>Kernel.__tp_attr</code> を呼ぶ: イベントは実行コンテキストのものなので
+<code>rb_trace_arg_t *</code> は何も運ばない。monoruby が上げないイベント
+（<code>RUBY_EVENT_LINE</code> や <code>RUBY_INTERNAL_EVENT_NEWOBJ</code> など）を含む TracePoint は
+<code>rb_tracepoint_enable</code> で NotImplementedError。</li>
+<li><strong>debug inspector</strong>: <code>rb_debug_inspector_open</code> が <code>caller_locations(0)</code> と
+<code>Kernel.__debug_frames</code>（同じ並びのフレームごとの <code>[self, class, binding]</code>）
+を取って関数を呼ぶ。Binding は Ruby のフレームでその場でキャプチャできる
+ものだけ（コンパイル済みの呼び出し元は chain deopt で変換する）、
+<code>rb_debug_inspector_frame_iseq_get</code> は常に nil。</li>
+<li><strong>テスト</strong>: <code>tests/capi/capi_trace.{c,rb}</code>（C のフック、<code>rb_tracearg_*</code>、
+inspector、<code>:raise</code> のフックの中から inspector を開く bindex の形）を
+CRuby と比較。ruby/spec <code>optional/capi</code> の <code>debug_spec</code> は全通過、
+<code>tracepoint_spec</code> は <code>RUBY_EVENT_LINE</code> を使う 4 例が残る。</li>
+<li><strong>gem</strong>: bindex 0.8.1、debug_inspector 1.2.0、debug 1.11.1 の拡張が
+monoruby の <code>gem install</code> でビルドでき、bindex と debug_inspector は CRuby と
+同じ出力になる。debug は Ruby 側が <code>:line</code> の TracePoint と
+<code>RubyVM::InstructionSequence</code> を使うので、デバッガとして動くのは
+TracePoint の第 2 段以降。</li>
+<li><strong>未実装</strong>: <code>rb_profile_frames</code> の系列、<code>rb_add_event_hook</code> /
+<code>rb_remove_event_hook</code> の系列、<code>rb_postponed_job_*</code>（§3.16 のスタブ）。</li>
+</ul>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
@@ -13873,6 +13912,7 @@ CRuby と比較する。</li>
 <tr><td>19</td><td>データ型の残りの関数（String / Array / Hash / Set / Struct / Data / 数値 / Complex / ID）、<code>rb_str_encode</code> の ECONV フラグ、Float の範囲外の文言</td><td>済（§3.27、<code>tests/capi/capi_datatypes.c</code>、ruby/spec <code>optional/capi</code> 1255 → 1359 通過）</td></tr>
 <tr><td>20</td><td>Proc / Fiber / Thread / 例外 / IO / GC / プロセスの関数、<code>rb_str_format</code>・<code>rb_enumeratorize_with_size</code>・<code>rb_class_new</code>・<code>rb_define_class</code> の検査・<code>rb_undef_method</code>・<code>rb_define_const</code> の直し</td><td>済（§3.28、<code>tests/capi/capi_procio.c</code>、ruby/spec <code>optional/capi</code> 1359 → 1422 通過）</td></tr>
 <tr><td>21</td><td>CRuby の <code>ext/digest</code> を層でビルドして同梱（<code>ext/digest</code> crate と Ruby 実装を削除）、入れ子の拡張（<code>digest/md5.so</code>）の解決とインストール、拡張をまたぐ Data、<code>RUBY</code> マクロ</td><td>済（§3.29、ruby/spec <code>library/digest</code> 全通過）</td></tr>
+<tr><td>22</td><td><code>ruby/debug.h</code>: TracePoint の C API（<code>rb_tracepoint_*</code>、<code>rb_tracearg_*</code>）、debug inspector（<code>rb_debug_inspector_*</code>）、<code>RUBY_EVENT_*</code></td><td>済（§3.30、<code>tests/capi/capi_trace.c</code>、bindex / debug_inspector / debug の拡張がビルド可、#2325）</td></tr>
 </tbody>
 </table>
 </div>
