@@ -403,6 +403,44 @@ fn raise_event_target_thread() {
     );
 }
 
+#[test]
+fn raise_event_hook_disabled_by_an_earlier_one() {
+    // A hook an earlier hook of the same event disabled does not run.
+    run_test(
+        r#"
+        log = []
+        late = TracePoint.new(:raise) { |t| log << [:late, t.raised_exception.message] }
+        early = TracePoint.new(:raise) { |t| log << [:early, t.raised_exception.message]; late.disable }
+        late.enable
+        early.enable
+        begin; raise "one"; rescue; end
+        r = [late.enabled?, early.enabled?]
+        early.disable
+        [log, r]
+        "#,
+    );
+}
+
+#[test]
+fn hooks_survive_a_collection() {
+    // The enabled hooks, their target thread and the event a running
+    // hook is reading are roots.
+    run_test(
+        r#"
+        log = []
+        tp = TracePoint.new(:raise) do |t|
+          GC.start
+          log << [t.raised_exception.message, t.self.class, t.event]
+        end
+        tp.enable(target_thread: Thread.current)
+        GC.start
+        begin; raise "kept " + "alive"; rescue; end
+        tp.disable
+        log
+        "#,
+    );
+}
+
 // --- :class / :end ---
 
 #[test]
@@ -474,6 +512,26 @@ fn class_event_hook_that_raises() {
         end
         tp.disable
         [r, $tp_body_ran, defined?(TpAborted)]
+        "#,
+    );
+}
+
+#[test]
+fn end_event_hook_that_raises() {
+    // After a body that ran to its end: the exception replaces its value.
+    run_test(
+        r#"
+        tp = TracePoint.new(:end) { raise "from end" }
+        tp.enable
+        r = begin
+          class TpEndRaises
+            :body
+          end
+        rescue => e
+          e.message
+        end
+        tp.disable
+        r
         "#,
     );
 }
