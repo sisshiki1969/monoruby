@@ -103,6 +103,30 @@ pub(super) extern "C" fn handle_error(
     meta: Meta,
     pc: BytecodePtr,
 ) -> ErrorReturn {
+    use crate::builtins::tracepoint::{self, event};
+    let ret = handle_error_inner(vm, globals, meta, pc);
+    // The frame is left, by a `return` that has reached its method or
+    // unwinding: `:return` / `:b_return` (trace mode; a `Ret` raises its
+    // own, `tracepoint::trace_step`).
+    if globals.trace.events & (event::RETURN | event::B_RETURN) != 0
+        && ret.dest.is_none()
+        && !meta.is_native()
+        && tracepoint::frame_left(vm, globals, pc, ret.value).is_err()
+    {
+        // A hook raised: the frame unwinds with that exception.
+        let lfp = vm.cfp().lfp();
+        vm.discard_deferred_unwind(lfp);
+        return ErrorReturn::return_err();
+    }
+    ret
+}
+
+fn handle_error_inner(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    meta: Meta,
+    pc: BytecodePtr,
+) -> ErrorReturn {
     if vm.exception().is_none() {
         runtime::_dump_stacktrace(vm, globals);
         vm.set_error(MonorubyErr::fatal(

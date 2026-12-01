@@ -1461,8 +1461,10 @@ TracePoint 本体（`doc/tracepoint.md`）と一緒に入れた。設計の詳�
   `_disable` / `_enabled_p` は TracePoint のメソッド。`rb_tracearg_*` は
   `Kernel.__tp_attr` を呼ぶ: イベントは実行コンテキストのものなので
   `rb_trace_arg_t *` は何も運ばない。monoruby が上げないイベント
-  （`RUBY_EVENT_LINE` や `RUBY_INTERNAL_EVENT_NEWOBJ` など）を含む TracePoint は
-  `rb_tracepoint_enable` で NotImplementedError。
+  （`RUBY_EVENT_C_CALL` や `RUBY_INTERNAL_EVENT_NEWOBJ` など）を含む TracePoint は
+  `rb_tracepoint_enable` で NotImplementedError。`RUBY_EVENT_LINE` / `CALL` /
+  `RETURN` / `B_CALL` / `B_RETURN` は TracePoint の第 2 段（trace mode）で
+  上がるようになった。
 - **debug inspector**: `rb_debug_inspector_open` が `caller_locations(0)` と
   `Kernel.__debug_frames`（同じ並びのフレームごとの `[self, class, binding]`）
   を取って関数を呼ぶ。Binding は Ruby のフレームでその場でキャプチャできる
@@ -1470,13 +1472,12 @@ TracePoint 本体（`doc/tracepoint.md`）と一緒に入れた。設計の詳�
   `rb_debug_inspector_frame_iseq_get` は常に nil。
 - **テスト**: `tests/capi/capi_trace.{c,rb}`（C のフック、`rb_tracearg_*`、
   inspector、`:raise` のフックの中から inspector を開く bindex の形）を
-  CRuby と比較。ruby/spec `optional/capi` の `debug_spec` は全通過、
-  `tracepoint_spec` は `RUBY_EVENT_LINE` を使う 4 例が残る。
+  CRuby と比較。ruby/spec `optional/capi` の `debug_spec` と
+  `tracepoint_spec` は全通過。
 - **gem**: bindex 0.8.1、debug_inspector 1.2.0、debug 1.11.1 の拡張が
   monoruby の `gem install` でビルドでき、bindex と debug_inspector は CRuby と
-  同じ出力になる。debug は Ruby 側が `:line` の TracePoint と
-  `RubyVM::InstructionSequence` を使うので、デバッガとして動くのは
-  TracePoint の第 2 段以降。
+  同じ出力になる。debug は Ruby 側が `RubyVM::InstructionSequence` を
+  使うので、デバッガとしてはまだ動かない。
 - **未実装**: `rb_profile_frames` の系列、`rb_add_event_hook` /
   `rb_remove_event_hook` の系列、`rb_postponed_job_*`（§3.16 のスタブ）。
 

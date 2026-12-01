@@ -121,6 +121,11 @@ pub struct SourceInfo {
     /// *hidden* one (`/__name`), which no Ruby program can name and no
     /// reflection lists. See `doc/hidden_ivars.md`.
     pub hidden_ivars: bool,
+    /// Value of the `# monoruby-untraced:` magic comment: nothing in
+    /// this file raises a `TracePoint` event. Used by the runtime's own
+    /// `builtins/tracepoint.rb`, whose `enable` / `disable` are C
+    /// functions in CRuby.
+    pub untraced: bool,
     /// The encoding of the path String CRuby keeps for this source, which
     /// every backtrace line read from it is built in (#2090): the locale
     /// encoding for a file named on the command line, `-e`, or reached
@@ -160,6 +165,7 @@ impl SourceInfo {
             source_encoding: None,
             frozen_string_literal: None,
             hidden_ivars: false,
+            untraced: false,
             path_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
             realpath_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
         }
@@ -189,6 +195,7 @@ impl SourceInfo {
             source_encoding: None,
             frozen_string_literal: None,
             hidden_ivars: false,
+            untraced: false,
             path_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
             realpath_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
         }
@@ -226,6 +233,12 @@ impl SourceInfo {
     ) {
         self.path_encoding.set(path);
         self.realpath_encoding.set(realpath);
+    }
+
+    /// Builder: attach the `# monoruby-untraced:` magic-comment value.
+    pub fn with_untraced(mut self, untraced: bool) -> Self {
+        self.untraced = untraced;
+        self
     }
 
     /// Builder: attach the `# monoruby-hidden-ivars:` magic-comment value.

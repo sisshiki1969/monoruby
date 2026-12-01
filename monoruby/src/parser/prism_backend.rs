@@ -390,18 +390,48 @@ fn detect_frozen_string_literal(code: &[u8]) -> Option<bool> {
     detect_bool_pragma(code, "frozen_string_literal")
 }
 
-/// Detect monoruby's own `# monoruby-hidden-ivars: true` magic comment,
-/// which the runtime's Ruby files use to keep state where CRuby keeps it
-/// in a C struct (see `SourceInfo::hidden_ivars`). Same placement rules
-/// as `frozen_string_literal`.
-fn detect_hidden_ivars(code: &[u8]) -> bool {
-    detect_bool_pragma(code, "monoruby_hidden_ivars") == Some(true)
+/// Detect monoruby's own magic comments, which the runtime's Ruby files
+/// use: `(hidden_ivars, untraced)`.
+///
+/// - `# monoruby-hidden-ivars: true` keeps state where CRuby keeps it in a
+///   C struct (see `SourceInfo::hidden_ivars`).
+/// - `# monoruby-untraced: true` keeps the file's frames out of what a
+///   `TracePoint` is told (see `SourceInfo::untraced`).
+///
+/// Same placement rules as `frozen_string_literal`. One scan answers
+/// both: every file read pays for it, and the names share their prefix.
+fn detect_monoruby_pragmas(code: &[u8]) -> (bool, bool) {
+    let mut hidden_ivars = None;
+    let mut untraced = None;
+    for_each_leading_comment(code, |comment| {
+        let lower = normalize_directive(comment);
+        if lower.contains("monoruby_") {
+            if let Some(v) = bool_directive(&lower, "monoruby_hidden_ivars") {
+                hidden_ivars = Some(v);
+            }
+            if let Some(v) = bool_directive(&lower, "monoruby_untraced") {
+                untraced = Some(v);
+            }
+        }
+    });
+    (hidden_ivars == Some(true), untraced == Some(true))
 }
 
 /// The value of the boolean magic comment `key` in the leading comment
 /// block of `code`, the last one winning.
 fn detect_bool_pragma(code: &[u8], key: &str) -> Option<bool> {
     let mut result = None;
+    for_each_leading_comment(code, |comment| {
+        if let Some(v) = parse_bool_directive(comment, key) {
+            result = Some(v);
+        }
+    });
+    result
+}
+
+/// Hand *f* the body of each comment of the leading comment block of
+/// `code` that is valid UTF-8.
+fn for_each_leading_comment(code: &[u8], mut f: impl FnMut(&str)) {
     for (idx, line) in code.split(|&b| b == b'\n').enumerate() {
         // Only ASCII whitespace may precede the `#`.
         let mut i = 0;
@@ -417,26 +447,33 @@ fn detect_bool_pragma(code: &[u8], key: &str) -> Option<bool> {
         match rest.strip_prefix(b"#") {
             Some(comment) => {
                 if let Ok(s) = std::str::from_utf8(comment) {
-                    if let Some(v) = parse_bool_directive(s, key) {
-                        result = Some(v);
-                    }
+                    f(s);
                 }
             }
             // First non-comment line (code or blank) ends the block.
             None => break,
         }
     }
-    result
+}
+
+/// A comment body as magic-comment names are matched in it.
+///
+/// CRuby treats `-` and `_` in magic-comment names as equivalent
+/// (`# frozen-string-literal: false` appears in the stock
+/// `rbconfig.rb`), so normalize before matching.
+fn normalize_directive(comment: &str) -> String {
+    comment.to_ascii_lowercase().replace('-', "_")
 }
 
 /// Scan a comment body for `key` (`frozen_string_literal`, say)
 /// immediately followed (after optional blanks) by `:` or `=` and a
 /// `true`/`false` value.
 fn parse_bool_directive(comment: &str, key: &str) -> Option<bool> {
-    // CRuby treats `-` and `_` in magic-comment names as equivalent
-    // (`# frozen-string-literal: false` appears in the stock
-    // `rbconfig.rb`), so normalize before matching.
-    let lower = comment.to_ascii_lowercase().replace('-', "_");
+    bool_directive(&normalize_directive(comment), key)
+}
+
+/// [`parse_bool_directive`] of a comment body already normalized.
+fn bool_directive(lower: &str, key: &str) -> Option<bool> {
     let lb = lower.as_bytes();
     let mut from = 0;
     while let Some(off) = lower[from..].find(key) {
@@ -592,6 +629,7 @@ fn try_prism_inner(
     } else {
         None
     };
+    let (hidden_ivars, untraced) = detect_monoruby_pragmas(code);
     let source_info: SourceInfoRef = std::rc::Rc::new(
         crate::ast::SourceInfo::new_eval(
             path,
@@ -601,7 +639,8 @@ fn try_prism_inner(
         .with_absolute_path(absolute_path)
         .with_source_encoding(source_encoding)
         .with_frozen_string_literal(frozen_string_literal)
-        .with_hidden_ivars(detect_hidden_ivars(code)),
+        .with_hidden_ivars(hidden_ivars)
+        .with_untraced(untraced),
     );
     source_info.set_path_encodings(super::source_path_encoding(
         &source_info.path,
@@ -7869,6 +7908,7 @@ $1
         // Absent, or after the leading comment block, yields None.
         assert_eq!(detect_frozen_string_literal(b"x = 1\n"), None);
         // monoruby's own pragma shares the scanner.
+        let detect_hidden_ivars = |code| detect_monoruby_pragmas(code).0;
         assert!(detect_hidden_ivars(
             b"# monoruby-hidden-ivars: true\nx = 1\n"
         ));
@@ -7880,6 +7920,23 @@ $1
             b"x = 1\n# monoruby-hidden-ivars: true\n"
         ));
         assert!(!detect_hidden_ivars(b"# hidden-ivars: true\n"));
+        // The two of monoruby's own are told apart, on one line or two.
+        assert_eq!(
+            detect_monoruby_pragmas(b"# monoruby-untraced: true\nx = 1\n"),
+            (false, true)
+        );
+        assert_eq!(
+            detect_monoruby_pragmas(
+                b"# Monoruby-Hidden-Ivars: true\n# monoruby-untraced: true\n"
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            detect_monoruby_pragmas(
+                b"# monoruby-untraced: false\n# untraced: true\n"
+            ),
+            (false, false)
+        );
         assert_eq!(
             detect_frozen_string_literal(b"\n# frozen_string_literal: true\n"),
             None

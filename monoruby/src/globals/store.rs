@@ -172,6 +172,18 @@ pub struct Store {
     object_send_fids: Vec<FuncId>,
     /// ISeq info.
     pub(crate) iseqs: Vec<ISeqInfo>,
+    /// The interpreter's trace mode (`doc/tracepoint.md` §5): 0 while no
+    /// enabled `TracePoint` asks for an event of the ordinary execution
+    /// path, 1 for the frame events (`:call`, `:return`, `:b_call`,
+    /// `:b_return`), 2 when an instruction-level one (`:line`, `:rescue`)
+    /// is asked for too. Non-zero means nothing is compiled and nothing
+    /// compiled is entered.
+    pub(crate) trace_level: u8,
+    /// The trivial-body hints taken off their iseqs while in trace mode
+    /// (a hinted method is answered without a frame, so it would raise no
+    /// event), with the entry of each such method's frameless wrapper.
+    trace_saved_hints: Vec<(ISeqId, ISeqHint)>,
+    trace_saved_entries: Vec<(FuncId, monoasm::CodePtr)>,
     ///
     /// Every literal `Value` any bytecode holds, in one flat pool.
     ///
@@ -760,6 +772,88 @@ impl Store {
         }
     }
 
+    /// The iseqs *pred* holds for.
+    pub(crate) fn iseqs_where(&self, pred: impl Fn(&ISeqInfo) -> bool) -> Vec<ISeqId> {
+        self.iseqs
+            .iter()
+            .enumerate()
+            .filter(|(_, info)| pred(info))
+            .map(|(i, _)| ISeqId::new(i))
+            .collect()
+    }
+
+    ///
+    /// Throw away all compiled code: the interpreter is entering trace
+    /// mode, where every Ruby frame has to be an interpreter frame.
+    /// Recoverable, as an eviction for a redefined basic op is: each body
+    /// warms up and compiles again once trace mode is left. Returns the
+    /// evicted ids for `revert_evicted_entries`.
+    ///
+    pub(crate) fn evict_all_jit_code(&mut self) -> HashSet<ISeqId> {
+        let mut stale = HashSet::default();
+        for (i, info) in self.iseqs.iter_mut().enumerate() {
+            if info.has_jit_code() {
+                info.evict_jit_code();
+                stale.insert(ISeqId::new(i));
+            }
+        }
+        // No unit is left to be invalidated by name.
+        self.jit_method_deps.clear();
+        self.jit_unit_names.clear();
+        self.jit_wildcard_units.clear();
+        self.jit_singleton_deps.clear();
+        self.jit_unit_singleton_classes.clear();
+        stale
+    }
+
+    ///
+    /// Entering trace mode: take the trivial-body hints off (the Rust
+    /// invokers and `Class#new` answer a hinted method without calling
+    /// it) and send the frameless wrappers of the hinted methods to
+    /// *vm_entry*, which runs the body.
+    ///
+    pub(crate) fn trace_unhint(&mut self, vm_entry: monoasm::CodePtr) {
+        let mut hinted = HashSet::default();
+        for (i, info) in self.iseqs.iter_mut().enumerate() {
+            if info.hint != ISeqHint::Normal {
+                let id = ISeqId::new(i);
+                hinted.insert(id);
+                self.trace_saved_hints.push((id, info.hint));
+                info.hint = ISeqHint::Normal;
+            }
+        }
+        if hinted.is_empty() {
+            return;
+        }
+        let mut entries = vec![];
+        for (i, func) in self.functions.functions().iter().enumerate() {
+            // The wrapper consumes the hint only for a method
+            // (`Codegen::gen_wrapper`).
+            if i != 0
+                && let Some(iseq) = func.is_iseq()
+                && func.is_not_block()
+                && hinted.contains(&iseq)
+                && let Some(codeptr) = func.codeptr()
+            {
+                entries.push((FuncId::new(i as u32), codeptr));
+            }
+        }
+        for (func_id, _) in &entries {
+            self[*func_id].set_codeptr(vm_entry);
+        }
+        self.trace_saved_entries = entries;
+    }
+
+    /// Leaving trace mode: undo [`Self::trace_unhint`].
+    pub(crate) fn trace_rehint(&mut self) {
+        for (id, hint) in std::mem::take(&mut self.trace_saved_hints) {
+            self[id].hint = hint;
+        }
+        for (func_id, codeptr) in std::mem::take(&mut self.trace_saved_entries) {
+            self[func_id].set_codeptr(codeptr);
+        }
+    }
+
     /// Withdraw every unit of *iseq_id* from the index (its records are
     /// being dropped). A scan of the unit table: eviction is rare.
     pub(crate) fn jit_forget_iseq(&mut self, iseq_id: ISeqId) {
@@ -994,6 +1088,9 @@ impl Store {
             no_conversion_memo: std::array::from_fn(|_| std::cell::Cell::new((0, 0, 0))),
             hash_hash_fid: None,
             iseqs: vec![],
+            trace_level: 0,
+            trace_saved_hints: vec![],
+            trace_saved_entries: vec![],
             literals: vec![],
             jit_iseqs: vec![],
             jit_method_deps: HashMap::default(),

@@ -35,6 +35,9 @@ record(VALUE tpval, void *data)
         rb_ary_push(entry, rb_tracearg_raised_exception(arg));
         rb_ary_push(entry, rb_obj_class(rb_tracearg_binding(arg)));
     }
+    if (flag & (RUBY_EVENT_RETURN | RUBY_EVENT_B_RETURN)) {
+        rb_ary_push(entry, rb_tracearg_return_value(arg));
+    }
     rb_ary_push(trace_log, entry);
 }
 
@@ -191,6 +194,8 @@ Init_capi_trace(void)
     rb_define_const(m, "RAISE", UINT2NUM(RUBY_EVENT_RAISE));
     rb_define_const(m, "CLASS", UINT2NUM(RUBY_EVENT_CLASS | RUBY_EVENT_END));
     rb_define_const(m, "THREAD", UINT2NUM(RUBY_EVENT_THREAD_BEGIN | RUBY_EVENT_THREAD_END));
+    rb_define_const(m, "FRAME", UINT2NUM(RUBY_EVENT_CALL | RUBY_EVENT_RETURN | RUBY_EVENT_B_CALL |
+                                         RUBY_EVENT_B_RETURN | RUBY_EVENT_LINE));
     rb_define_singleton_method(m, "tracer", t_tracer, 1);
     rb_define_singleton_method(m, "enable", t_enable, 1);
     rb_define_singleton_method(m, "disable", t_disable, 1);

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 # monoruby-hidden-ivars: true
+# monoruby-untraced: true
 #
 # TracePoint.
 #
@@ -14,13 +15,17 @@
 # limited to) is in hidden instance variables, as CRuby keeps it in the
 # object's C struct (doc/hidden_ivars.md).
 #
+# `monoruby-untraced`: nothing in this file raises an event. `enable` and
+# `disable` are C functions in CRuby, and a tracer must not be told about
+# the lines of the method that switched it on.
+#
 class TracePoint
   class << self
     def new(*events, &blk)
       flags = 0
       if events.empty?
-        # RUBY_EVENT_TRACEPOINT_ALL
-        flags = 0xffff
+        # RUBY_EVENT_TRACEPOINT_ALL, as far as the events are raised.
+        flags = ::Kernel.__tp_event_flag(:__all)
       else
         events.each { |event| flags |= __event_flag(event) }
       end
@@ -87,12 +92,26 @@ class TracePoint
     else
       target_thread = nil
     end
-    unless target.nil?
-      ::Kernel.raise ::NotImplementedError, "TracePoint#enable with target: is not supported yet"
+    if target.nil?
+      ::Kernel.raise ::ArgumentError, "only target_line is specified" unless target_line.nil?
+      ::Kernel.raise ::ArgumentError, "can't nest-enable a targeting TracePoint" if @__targeted
+    else
+      ::Kernel.raise ::ArgumentError, "can't nest-enable a targeting TracePoint" if previous
+      unless target_line.nil?
+        if @__events & 1 == 0
+          ::Kernel.raise ::ArgumentError, "target_line is specified, but line event is not specified"
+        end
+        unless ::Integer === target_line
+          unless target_line.respond_to?(:to_int)
+            ::Kernel.raise ::TypeError, "no implicit conversion of #{__builtin_class_name(target_line)} into Integer"
+          end
+          target_line = target_line.to_int
+        end
+      end
     end
-    ::Kernel.raise ::ArgumentError, "only target_line is specified" unless target_line.nil?
-    ::Kernel.__tp_enable(self, @__events, @__proc, target_thread)
+    ::Kernel.__tp_enable(self, @__events, @__proc, target_thread, target, target_line)
     @__thread = target_thread
+    @__targeted = !target.nil?
     return previous unless blk
     begin
       yield
@@ -102,12 +121,15 @@ class TracePoint
   end
 
   def disable(&blk)
+    if blk && @__targeted
+      ::Kernel.raise ::ArgumentError, "can't disable a targeting TracePoint in a block"
+    end
     previous = __disable
     return previous unless blk
     begin
       yield
     ensure
-      ::Kernel.__tp_enable(self, @__events, @__proc, nil) if previous
+      ::Kernel.__tp_enable(self, @__events, @__proc, nil, nil, nil) if previous
     end
   end
 
@@ -187,11 +209,13 @@ class TracePoint
     @__events = flags
     @__proc = blk
     @__thread = nil
+    @__targeted = false
     self
   end
 
   def __disable
     @__thread = nil
+    @__targeted = false
     ::Kernel.__tp_disable(self)
   end
 end

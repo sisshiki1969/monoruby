@@ -1124,6 +1124,13 @@ pub(in crate::codegen) extern "C" fn jit_profile_patch(
     entry_patch_point: monoasm::CodePtr,
     counter_addr: *mut i32,
 ) {
+    // Nothing is compiled in trace mode (doc/tracepoint.md §5): the
+    // stub counts down again, and compiles once the mode is left.
+    if globals.store.trace_level != 0 {
+        // SAFETY: as below, the calling stub's own counter.
+        unsafe { *counter_addr = COUNT_START_COMPILE };
+        return;
+    }
     let self_class = lfp.self_val().class();
     let func_id = lfp.func_id();
     let iseq_id = globals.store[func_id].as_iseq();
@@ -1345,7 +1352,9 @@ pub(in crate::codegen) extern "C" fn jit_compile_loop(
     lfp: Lfp,
     pc: BytecodePtr,
 ) {
-    if globals.no_jit {
+    // In trace mode `LoopStart` does not come here (`gen_trace_loop_start`);
+    // a frame converted while it was inside this very handler does.
+    if globals.no_jit || globals.store.trace_level != 0 {
         return;
     }
     // A panic during loop compilation must not abort the process across this

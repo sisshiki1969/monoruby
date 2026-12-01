@@ -1,9 +1,16 @@
-//! `TracePoint` (doc/tracepoint.md): the class, and the events raised from
-//! the runtime's slow paths — `:raise`, `:class`, `:end`, `:thread_begin`
-//! and `:thread_end`. The events that need the interpreter and the JIT to
-//! run in a trace mode are refused when a TracePoint asking for them is
-//! enabled; that refusal is monoruby's own and is tested as such at the
-//! end.
+//! `TracePoint` (doc/tracepoint.md): the class; the events raised from
+//! the runtime's slow paths (`:raise`, `:class`, `:end`, `:thread_begin`
+//! and `:thread_end`); and the events of the ordinary execution path
+//! (`:call`, `:return`, `:b_call`, `:b_return`, `:line`, `:rescue`),
+//! for which the interpreter runs in a trace mode and the JIT stands
+//! aside. `:c_call` / `:c_return` and the rest are refused when a
+//! TracePoint asking for them is enabled; that refusal is monoruby's own
+//! and is tested as such at the end.
+//!
+//! The hooks keep to the events of this file's own methods
+//! (`t.path == __FILE__ && t.method_id`): a method of the core library
+//! that is written in Ruby here raises `:call` where CRuby raises
+//! `:c_call`, and the harness wraps the code differently on each side.
 
 extern crate monoruby;
 use monoruby::tests::*;
@@ -695,13 +702,645 @@ fn debug_frames_primitive() {
 
 // --- monoruby's own: the events of the later stages ---
 
+// --- :call / :return / :b_call / :b_return ---
+
+#[test]
+fn call_and_return_events() {
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:call, :return) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          e = [t.event, t.lineno - $tp_base, t.method_id, t.callee_id, t.defined_class.to_s, t.self.class.to_s, t.parameters]
+          e << t.return_value if t.event == :return
+          log << e
+        end
+        $tp_base = __LINE__
+        class TpCalls
+          def m(a, b = 2, *c, d:, e: 5, **f, &g)
+            x = a + b
+            yield x if g
+            x
+          end
+          alias m2 m
+          define_method(:dm) { |q, r = 1| q + r }
+          def self.cm = 42
+          def rec(n) = n == 0 ? 0 : rec(n - 1)
+          def early(x)
+            return :neg if x < 0
+            [1, 2].each do |i|
+              return i if i == x
+            end
+            :none
+          end
+          def to_s = "#<TpCalls>"
+        end
+        a = TpCalls.new
+        tp.enable
+        r = [a.m(1, d: 4) { |v| v + 1 }, a.m2(1, 2, 3, d: 1), a.dm(5), TpCalls.cm, a.rec(2),
+             a.early(-1), a.early(2), a.early(9), a.__send__(:m, 3, d: 0), a.method(:m2).call(4, d: 0)]
+        tp.disable
+        [r, log]
+        "##,
+    );
+}
+
+#[test]
+fn block_call_and_return_events() {
+    // `next` leaves a block where it ends, `break` and a `return` where
+    // they are written; a block running as a method raises both pairs.
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:call, :return, :b_call, :b_return) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          e = [t.event, t.lineno - $tp_base, t.method_id, t.parameters]
+          e << t.return_value if %i[return b_return].include?(t.event)
+          log << e
+        end
+        $tp_base = __LINE__
+        def tp_each(ary)
+          ary.each do |i|
+            next 0 if i == 1
+            return i * 10 if i == 3
+            i
+          end
+          :done
+        end
+        def tp_brk(ary)
+          ary.each { |i| break i if i == 2 }
+        end
+        def tp_lam
+          add = ->(a, b = 1) { a + b }
+          pr = proc { |a, (b, c), *d, k: 1, &e| next a }
+          l2 = lambda do |x|
+            break x * 2 if x > 0
+            0
+          end
+          [add.(1), pr.call(7, [8, 9]), l2.call(4), l2.call(-1)]
+        end
+        def tp_yield
+          yield 1, 2
+        end
+        def tp_nested
+          tp_yield { |a, b| tp_yield { |c| a + b + c } }
+        end
+        class TpBlockMethod
+          define_method(:dm) { |q, r = 1| q + r }
+        end
+        def tp_all = [tp_each([1, 2]), tp_each([1, 2, 3, 4]), tp_brk([1, 2, 3]), tp_lam, tp_nested, TpBlockMethod.new.dm(5)]
+        tp.enable
+        r = tp_all
+        tp.disable
+        [r, log]
+        "##,
+    );
+}
+
+#[test]
+fn return_events_of_unwound_frames() {
+    // A frame an exception or a `throw` passes through returns nil, on
+    // the line it was left at: the last line of an `ensure` that ran.
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:call, :return, :b_call, :b_return, :raise, :rescue) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          e = [t.event, t.lineno - $tp_base, t.method_id]
+          e << t.return_value.inspect if %i[return b_return].include?(t.event)
+          e << t.raised_exception.message if %i[raise rescue].include?(t.event)
+          log << e
+        end
+        $tp_base = __LINE__
+        def tp_deep(n)
+          raise ArgumentError, "deep #{n}" if n == 0
+          tp_deep(n - 1)
+        end
+        def tp_catcher
+          tp_deep(2)
+        rescue ArgumentError => e
+          e.message
+        end
+        def tp_blk
+          [1].each { |i| tp_deep(0) }
+        rescue => e
+          :blk
+        end
+        def tp_ens
+          tp_deep(0)
+        ensure
+          log_it = 1
+        end
+        def tp_ens2
+          begin
+            raise "x"
+          ensure
+            a = 1
+            b = 2
+          end
+          c = 3
+        end
+        def tp_no_match
+          begin
+            raise "x"
+          rescue ArgumentError
+            1
+          end
+          2
+        end
+        def tp_throw
+          catch(:tag) { [1].each { throw :tag, 5 } }
+        end
+        def tp_retry
+          n = 0
+          begin
+            n += 1
+            raise "again" if n < 3
+            n
+          rescue
+            retry
+          end
+        end
+        def tp_mod = (raise "m" rescue :rescued)
+        def tp_all = [tp_catcher, tp_blk, (tp_ens rescue :ens), (tp_ens2 rescue :ens2),
+                      (tp_no_match rescue :no_match), tp_throw, tp_retry, tp_mod]
+        tp.enable
+        r = tp_all
+        tp.disable
+        [r, log]
+        "##,
+    );
+}
+
+// --- :line / :rescue ---
+
+#[test]
+fn line_events() {
+    // One per statement that starts on a new line; a loop's own line
+    // once, however often it turns.
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:line) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          log << [t.lineno - $tp_base, t.method_id]
+        end
+        $tp_base = __LINE__
+        def tp_lines(n)
+          x = 0
+          i = 0
+          while i < n
+            i += 1
+            next if i == 1
+            x += i if i.odd?
+            x -= 1 unless i.odd?
+          end
+          y = case x
+              when 0 then :zero
+              when Integer
+                :int
+              else :other
+              end
+          z = if x > 100
+            1
+          elsif x > 1
+            2
+          else
+            3
+          end
+          until i == 0 do i -= 1 end
+          for k in 1..2
+            x += k
+          end
+          w = [x, y,
+               z].size
+          s = "a#{x}b"; t = s.size
+          begin
+            x += 1
+          end while x < 5
+          x > 3 ? :big : :small
+        end
+        def tp_one(v) = v + 1
+        def tp_blk
+          [1, 2].map { |q|
+            q + 1
+          }
+        end
+        def tp_all = [tp_lines(3), tp_lines(0), tp_one(1), tp_blk]
+        tp.enable
+        r = tp_all
+        tp.disable
+        [r, log]
+        "##,
+    );
+}
+
+#[test]
+fn line_events_report_the_first_line_evaluated() {
+    // The line of what the statement evaluates first, which is not the
+    // line it starts on for an assignment or a modifier `if` broken
+    // over lines.
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:line) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          log << t.lineno - $tp_base
+        end
+        $tp_base = __LINE__
+        def tp_first(x)
+          a =
+            [x].first
+          @b =
+            a + 1
+          c = [a,
+            @b].sum
+          d = if
+            a == 1
+            2
+          end
+          e = (
+            a
+          )
+          f = a ==
+            1 ?
+            2 : 3
+          g = [
+            a
+          ]
+          h = {
+            k: a
+          }
+          i = -
+            a
+          a +=
+            1
+          j = a &&
+            a.succ
+          k = a
+            .succ
+            .succ
+          l = a if
+            a > 1
+          case
+          when a == 3
+            1
+          when a == 2
+            m = 2
+          end
+          return a if
+            m
+          9
+        end
+        tp.enable
+        r = tp_first(1)
+        tp.disable
+        [r, log]
+        "##,
+    );
+}
+
+#[test]
+fn line_events_of_a_loop_in_a_block_called_from_rust() {
+    // A block a Rust method calls again and again runs in a frame at the
+    // same place each time: the loop it starts with is entered anew, and
+    // announces its line, on every call.
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:line) do |t|
+          log << t.lineno - $tp_base if t.path == __FILE__
+        end
+        $tp_base = __LINE__
+        tp.enable
+        [2, 1, 3].sort_by { |x|
+          while x > 0
+            x -= 1
+          end
+          x
+        }
+        { a: 1, b: 2 }.each_value { |x| while x > 0
+            x -= 1
+          end
+        }
+        tp.disable
+        log
+        "##,
+    );
+}
+
+#[test]
+fn line_and_rescue_events_around_begin() {
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:line, :rescue) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          e = [t.event, t.lineno - $tp_base]
+          e << t.raised_exception.message << t.binding.local_variable_get(:x) if t.event == :rescue
+          log << e
+        end
+        $tp_base = __LINE__
+        def tp_begin(x)
+          begin
+            x += 1
+            raise "a" if x == 2
+            raise ArgumentError, "b" if x == 3
+            raise TypeError, "c" if x == 4
+          rescue ArgumentError
+            x = -1
+          rescue TypeError, IOError => e
+            x = -2
+          rescue => e
+            x = -3
+          else
+            x = 0
+          ensure
+            x += 100
+          end
+          x
+        end
+        def tp_bare(x)
+          begin; raise "one line"; rescue; end
+          Integer("z") rescue 0
+        end
+        def tp_all = [tp_begin(0), tp_begin(1), tp_begin(2), tp_begin(3), tp_bare(0)]
+        tp.enable
+        r = tp_all
+        tp.disable
+        [r, log]
+        "##,
+    );
+}
+
+#[test]
+fn line_event_binding() {
+    // The binding of a `:line` reads and writes the frame it stopped.
+    run_test(
+        r##"
+        tp = TracePoint.new(:line) do |t|
+          next unless t.path == __FILE__ && t.method_id == :tp_bound
+          b = t.binding
+          b.local_variable_set(:x, b.local_variable_get(:x) + 10) if b.local_variable_get(:x)
+        end
+        def tp_bound
+          x = 1
+          y = x
+          z = x
+          [x, y, z]
+        end
+        30.times { tp_bound }
+        tp.enable
+        r = tp_bound
+        tp.disable
+        [r, tp_bound]
+        "##,
+    );
+}
+
+// --- trace mode and compiled code ---
+
+#[test]
+fn events_switched_from_compiled_frames() {
+    // Enabled and disabled from inside a compiled loop and a compiled
+    // block: the frames on the stack go on in the interpreter, and are
+    // compiled again once nothing is traced.
+    run_test(
+        r##"
+        $tp_log = []
+        $tp = TracePoint.new(:call, :return, :b_call, :b_return, :line) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          $tp_log << [t.event, t.lineno - $tp_base, t.method_id]
+        end
+        $tp_base = __LINE__
+        def tp_leaf(x) = x + 1
+        def tp_hot(n, at)
+          i = 0
+          s = 0
+          while i < n
+            $tp.enable if i == at
+            s += tp_leaf(i)
+            $tp.disable if i == at + 2
+            i += 1
+          end
+          s
+        end
+        def tp_blocks(n, at)
+          n.times.map do |i|
+            $tp.enable if i == at
+            r = tp_leaf(i)
+            $tp.disable if i == at + 1
+            r
+          end.sum
+        end
+        def tp_outer(n, at) = tp_hot(n, at) + tp_blocks(n, at)
+        r = []
+        30.times { r << tp_outer(40, -1) }
+        r << tp_outer(40, 20)
+        a = $tp_log.dup
+        $tp_log.clear
+        30.times { r << tp_outer(40, -1) }
+        r << $tp_log.size
+        $tp.enable
+        r << tp_outer(3, -1)
+        $tp.disable
+        [r, a, $tp_log]
+        "##,
+    );
+}
+
+#[test]
+fn trivial_methods_are_traced() {
+    // Methods the interpreter and the JIT answer without calling
+    // (a constant, an attribute, an empty body) are called in trace mode.
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:call, :return) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          log << [t.event, t.method_id, t.event == :return ? t.return_value.to_s : nil]
+        end
+        class TpTrivial
+          def initialize; @v = 7; end
+          def const = 42
+          def reader = @v
+          def empty; end
+          def me = self
+          def to_s = "TpTrivial"
+        end
+        def tp_trivial(o) = [o.const, o.reader, o.empty, o.me.to_s]
+        o = TpTrivial.new
+        r = []
+        30.times { r << tp_trivial(o) }
+        tp.enable
+        r << tp_trivial(o) << TpTrivial.new.const
+        tp.disable
+        30.times { r << tp_trivial(o) }
+        [r.uniq, log]
+        "##,
+    );
+}
+
+#[test]
+fn frame_event_hooks_that_raise() {
+    // The exception leaves from where the event was raised.
+    run_test(
+        r##"
+        def tp_victim(x)
+          y = x + 1
+          y * 2
+        end
+        r = []
+        %i[call line return].each do |ev|
+          n = 0
+          tp = TracePoint.new(ev) do |t|
+            next unless t.path == __FILE__ && t.method_id == :tp_victim
+            n += 1
+            raise "from #{t.event} #{n}" if n == 1
+          end
+          tp.enable
+          r << begin
+            tp_victim(1)
+          rescue => e
+            e.message
+          end
+          r << tp_victim(2)
+          tp.disable
+        end
+        r
+        "##,
+    );
+}
+
+#[test]
+fn frame_events_in_threads_and_fibers() {
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:call, :return, :b_call, :b_return) do |t|
+          next unless t.path == __FILE__ && t.method_id == :tp_work
+          log << [t.event, t.event.end_with?("return") ? t.return_value : nil]
+        end
+        def tp_work(x) = [x].map { |v| v * 2 }.first
+        f = Fiber.new do |x|
+          y = Fiber.yield tp_work(x)
+          tp_work(y)
+        end
+        tp.enable
+        r = [f.resume(1), f.resume(2), Thread.new { tp_work(3) }.value]
+        tp.disable
+        a = log.dup
+        log.clear
+        other = Thread.new { Thread.stop; tp_work(4) }
+        sleep 0.01 until other.status == "sleep"
+        tp.enable(target_thread: other)
+        r << tp_work(5)
+        other.run
+        r << other.value
+        tp.disable
+        [r, a, log]
+        "##,
+    );
+}
+
+// --- enable(target:, target_line:) ---
+
+#[test]
+fn enable_with_target() {
+    // The events of the target and of what is written inside it, after
+    // the hooks that have no target.
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:call, :return, :b_call, :b_return, :line) do |t|
+          log << [t.event, t.lineno - $tp_base, t.method_id]
+        end
+        every = TracePoint.new(:call) { |t| log << [:every, t.method_id] if t.path == __FILE__ && t.method_id }
+        $tp_base = __LINE__
+        class TpTarget
+          def foo(x)
+            y = bar(x)
+            [y].each { |v| bar(v) }
+            y
+          end
+          def bar(x) = x + 1
+          define_method(:dm) { |x| bar(x) }
+        end
+        o = TpTarget.new
+        r = []
+        tp.enable(target: o.method(:foo)) { r << o.foo(1) << o.bar(1) }
+        r << log.dup
+        log.clear
+        tp.enable(target: TpTarget.instance_method(:bar)) { every.enable { r << o.foo(1) } }
+        r << log.dup
+        log.clear
+        blk = proc { |x| x * 2 }
+        tp.enable(target: blk) { r << blk.call(2) << o.foo(1) }
+        tp.enable(target: o.method(:dm)) { r << o.dm(3) }
+        r << log.dup << tp.enabled?
+        "##,
+    );
+}
+
+#[test]
+fn enable_with_target_line() {
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:line, :call) { |t| log << [t.event, t.lineno - $tp_base] }
+        $tp_base = __LINE__
+        def tp_lined(n)
+          x = 0
+          n.times do |i|
+            x += i
+          end
+          x
+        end
+        r = []
+        tp.enable(target: method(:tp_lined), target_line: $tp_base + 4) { r << tp_lined(3) }
+        tp.enable(target: method(:tp_lined), target_line: ($tp_base + 2).to_f) { r << tp_lined(1) }
+        r << log
+        "##,
+    );
+}
+
+#[test]
+fn enable_with_target_errors() {
+    run_test(
+        r##"
+        def tp_plain; end
+        blk = proc { }
+        r = []
+        try = ->(&b) { begin; b.call; :none; rescue ArgumentError, TypeError => e; [e.class, e.message.downcase]; end }
+        call = TracePoint.new(:call) { }
+        line = TracePoint.new(:line) { }
+        r << try.() { call.enable(target: Object.new) { } }
+        r << try.() { call.enable(target: method(:puts)) { } }
+        r << try.() { call.enable(target: blk) { } }
+        r << try.() { TracePoint.new(:b_call) { }.enable(target: method(:tp_plain)) { } }
+        r << try.() { TracePoint.new(:raise) { }.enable(target: method(:tp_plain)) { } }
+        r << try.() { line.enable(target_line: 3) { } }
+        r << try.() { call.enable(target: method(:tp_plain), target_line: 1) { } }
+        r << try.() { line.enable(target: method(:tp_plain), target_line: "1") { } }
+        r << try.() { line.enable(target: method(:tp_plain), target_line: -1) { } }
+        r << try.() { line.enable(target: method(:tp_plain), target_line: 100_000) { } }
+        r << try.() { call.enable(target: method(:tp_plain)) { call.enable(target: method(:tp_plain)) { } } }
+        r << try.() { call.enable { call.enable(target: method(:tp_plain)) { } } }
+        r << try.() { call.enable(target: method(:tp_plain)) { call.enable { } } }
+        r << try.() { call.enable(target: method(:tp_plain)) { call.disable { } } }
+        r << [call.enabled?, line.enabled?]
+        "##,
+    );
+}
+
+// --- what is not there yet ---
+
 #[test]
 fn unsupported_events_are_refused_at_enable() {
     let v = run_test_no_result_check(
         r#"
         r = []
-        %i[line call return c_call c_return b_call b_return a_call a_return
-           fiber_switch script_compiled rescue].each do |ev|
+        %i[c_call c_return a_call a_return fiber_switch script_compiled].each do |ev|
           tp = TracePoint.new(ev) { }
           begin
             tp.enable
@@ -710,18 +1349,55 @@ fn unsupported_events_are_refused_at_enable() {
             r << e.message.delete_prefix("TracePoint events not supported yet: ") unless tp.enabled?
           end
         end
+        # With no event named, every event that is raised.
         all = TracePoint.new { }
-        r << (begin; all.enable; rescue NotImplementedError; :refused; end)
-        r << (begin; TracePoint.new(:raise) { }.enable(target: method(:p)); rescue NotImplementedError => e; e.message; end)
-        ok = TracePoint.new(:raise, :class, :end, :thread_begin, :thread_end) { }
+        r << all.enable << all.disable
+        ok = TracePoint.new(:line, :class, :end, :call, :return, :raise, :b_call, :b_return,
+                            :thread_begin, :thread_end, :rescue) { }
         r << ok.enable << ok.disable
-        expected = ["line", "call", "return", "c_call", "c_return", "b_call", "b_return",
-                    "call, c_call, b_call", "return, c_return, b_return",
-                    "fiber_switch", "script_compiled", "rescue", :refused,
-                    "TracePoint#enable with target: is not supported yet", false, true]
+        expected = ["c_call", "c_return", "c_call", "c_return", "fiber_switch", "script_compiled",
+                    false, true, false, true]
         raise "got #{r.inspect}" unless r == expected
         r.size
         "#,
     );
-    assert_eq!(v.try_fixnum(), Some(16));
+    assert_eq!(v.try_fixnum(), Some(10));
+}
+
+#[test]
+fn default_events_are_the_supported_ones() {
+    // `TracePoint.new { }`: CRuby raises `:c_call` and the others too.
+    let v = run_test_no_result_check(
+        r#"
+        seen = []
+        tp = TracePoint.new { |t| seen << t.event if t.path == __FILE__ }
+        def tp_default = [1].each { |x| raise "x" rescue x }
+        tp.enable { tp_default; Thread.new { }.join; class TpDefault; end }
+        expected = %i[b_call b_return call class end line raise rescue return]
+        raise "got #{seen.uniq.sort.inspect}" unless seen.uniq.sort == expected
+        seen.uniq.size
+        "#,
+    );
+    assert_eq!(v.try_fixnum(), Some(9));
+}
+
+#[test]
+fn the_runtime_tracepoint_code_is_not_traced() {
+    // `TracePoint#enable` and `#disable` are written in Ruby here: a
+    // tracer is not told about them.
+    let v = run_test_no_result_check(
+        r#"
+        seen = []
+        tp = TracePoint.new(:line, :call, :return, :b_call, :b_return) { |t| seen << t.path }
+        tp.enable
+        x = 1
+        tp.disable
+        tp.enable { x = 2 }
+        tp.enable(target_thread: Thread.current)
+        tp.disable
+        raise "got #{seen.uniq.inspect}" unless seen.uniq == [__FILE__]
+        seen.uniq.size
+        "#,
+    );
+    assert_eq!(v.try_fixnum(), Some(1));
 }

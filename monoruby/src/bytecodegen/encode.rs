@@ -102,7 +102,12 @@ impl<'a> BytecodeGen<'a> {
             .into_iter()
             .map(|s| (s.range, s.off))
             .collect();
+        let rescue_sites: Vec<_> = std::mem::take(&mut self.rescue_sites)
+            .into_iter()
+            .map(|(idx, reg, loc)| (idx as u32, self.slot_id(&reg), loc))
+            .collect();
         let info = self.iseq_mut();
+        info.rescue_sites = rescue_sites;
         info.set_replay_spans(spans);
         info.temp_num = temp_num;
         info.non_temp_num = non_temp_num;

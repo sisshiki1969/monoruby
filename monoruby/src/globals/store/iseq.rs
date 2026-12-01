@@ -263,6 +263,30 @@ impl std::ops::AddAssign for ISeqHeapSize {
 }
 
 ///
+/// An event trace mode raises in front of the instruction *idx*, with
+/// the line it is reported at (`builtins::tracepoint::TraceSites`).
+///
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TraceSite {
+    pub idx: u32,
+    pub line: u32,
+    pub kind: TraceSiteKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TraceSiteKind {
+    /// `:line`: a statement starts here on a line other than the last
+    /// one announced in this body (prism's `PM_NODE_FLAG_NEWLINE`).
+    Line,
+    /// `:rescue`: a `rescue` clause has matched; the exception is in the
+    /// slot.
+    Rescue(SlotId),
+    /// Not an event: the `Ret` of a `return` statement, whose line
+    /// `:return` reports.
+    Return,
+}
+
+///
 /// Information of instruction sequences.
 ///
 #[derive(Clone)]
@@ -468,6 +492,15 @@ pub struct ISeqInfo {
     /// singleton class. `None` until the iseq is installed.
     ///
     pub(crate) nested_definee: Option<ClassId>,
+    ///
+    /// Where a `rescue` clause of this body has matched, for
+    /// TracePoint's `:rescue`: the instruction the clause goes on with,
+    /// the slot of the exception, and where the event is reported. All
+    /// that compiling a body records for trace mode (`doc/tracepoint.md`
+    /// §4.8); `:line` sites are worked out from the sourcemap when lines
+    /// are first traced.
+    ///
+    pub(crate) rescue_sites: Vec<(u32, SlotId, Loc)>,
     ///
     /// The refinement set code written in this body resolves under, or
     /// `None` to inherit the enclosing body's (see
@@ -685,6 +718,7 @@ impl ISeqInfo {
             hint: ISeqHint::Normal,
             uses_block: false,
             nested_definee: None,
+            rescue_sites: Vec::new(),
             refinements: None,
             singleton_classdef: false,
             module_classdef: false,
@@ -719,6 +753,12 @@ impl ISeqInfo {
 
     pub(crate) fn func_id(&self) -> FuncId {
         self.func_id
+    }
+
+    /// Whether this iseq has compiled code that a call or a loop can
+    /// still enter.
+    pub(crate) fn has_jit_code(&self) -> bool {
+        !self.jit_entry.is_empty() || !self.loop_jit_info.is_empty() || self.jit_chain_head != 0
     }
 
     pub(crate) fn mother(&self) -> (ISeqId, usize) {

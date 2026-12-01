@@ -599,6 +599,12 @@ pub struct JitModule {
     ///
     vm_stack_overflow: DestLabel,
     dispatch: Box<[CodePtr; 256]>,
+    /// The handlers as `construct_vm` laid them out: what `dispatch` holds
+    /// outside trace mode (`Codegen::set_trace_level`).
+    vm_dispatch: Box<[CodePtr; 256]>,
+    /// The handlers trace mode's pre-instruction stub continues with:
+    /// `vm_dispatch` with a `LoopStart` that only polls.
+    trace_base: Box<[CodePtr; 256]>,
     bop_redefined_flags: DestLabel,
     /// One word, one bit per [`VmBop`]. A bit turns on once `Integer#<op>`
     /// is replaced; the VM handler for that operator tests its own bit and
@@ -1240,6 +1246,9 @@ pub struct Codegen {
     /// control-frame chain patching return addresses that were already
     /// patched.
     bop_eviction_pending: bool,
+    /// Trace mode's handlers, `(the pre-instruction stub, Init)`: see
+    /// [`Self::set_trace_level`].
+    trace_handlers: Option<(CodePtr, CodePtr)>,
     #[cfg(any(feature = "jit-log", feature = "jit-debug"))]
     pub(crate) jit_compile_time: std::time::Duration,
 }
@@ -1547,6 +1556,82 @@ impl Codegen {
         self.dispatch[180] = h.range_excl;
         self.dispatch[181] = h.concat;
         self.dispatch[182] = h.block_code;
+
+        // Trace mode (doc/tracepoint.md §5): the tables it switches
+        // between and its two handlers.
+        let handlers = *self.dispatch;
+        *self.vm_dispatch = handlers;
+        *self.trace_base = handlers;
+        self.trace_base[14] = self.gen_trace_loop_start();
+        let step = self.gen_trace_step();
+        let init = self.gen_trace_init();
+        self.trace_handlers = Some((step, init));
+    }
+
+    ///
+    /// Switch the interpreter between its ordinary handlers (*level* 0)
+    /// and trace mode's (`Store::trace_level`).
+    ///
+    /// Every handler ends in a jump through `dispatch`, read afresh each
+    /// time, so rewriting the entries redirects the interpreter of every
+    /// thread at its next instruction. In trace mode `Init` raises
+    /// `:call` / `:b_call` once the frame is set up; the stub in front of
+    /// `Ret` (level 1) or of every instruction (level 2) calls
+    /// `tracepoint::trace_step` and goes on to the real handler.
+    ///
+    pub(crate) fn set_trace_level(&mut self, level: u8) {
+        const INIT: usize = 172;
+        const RET: usize = 80;
+        let (step, init) = self.trace_handlers.expect("the VM is constructed");
+        match level {
+            0 => {
+                let handlers = *self.vm_dispatch;
+                *self.dispatch = handlers;
+            }
+            1 => {
+                let handlers = *self.trace_base;
+                *self.dispatch = handlers;
+                self.dispatch[INIT] = init;
+                self.dispatch[RET] = step;
+            }
+            _ => {
+                *self.dispatch = [step; 256];
+                self.dispatch[INIT] = init;
+            }
+        }
+    }
+
+    ///
+    /// Entering trace mode, after `Store::evict_all_jit_code`: no compiled
+    /// frame may go on running compiled code. The callers on every
+    /// thread's stack are converted now; a frame inside a helper that
+    /// pushed no frame leaves through its `CheckBOP`, and one stopped at a
+    /// safepoint poll through the poll (`ISeqInfo::bop_evictions`) — the
+    /// same three ways a redefined basic op takes.
+    ///
+    pub(crate) fn evict_compiled_frames(&mut self, cfp: Cfp) {
+        let addr = self
+            .jit
+            .get_label_address(&self.bop_redefined_flags)
+            .as_ptr() as *mut u32;
+        // SAFETY: the basic-op version word, a JIT data slot alive for the
+        // process and written only under the GVL.
+        unsafe { *addr = addr.read().wrapping_add(1) }
+        self.chain_deopt_all(cfp);
+    }
+
+    /// Convert the suspended compiled frames below *cfp* and those of every
+    /// other thread to interpreter frames.
+    fn chain_deopt_all(&mut self, cfp: Cfp) {
+        self.chain_deopt_into(cfp, None);
+        for exec in crate::scheduler::suspended_executors() {
+            // SAFETY: `suspended_executors` returns live, quiescent
+            // contexts; nothing runs on them until this thread
+            // lets go.
+            if let Some(cfp) = unsafe { exec.as_ref() }.try_cfp() {
+                self.chain_deopt_into(cfp, None);
+            }
+        }
     }
 
     pub fn new() -> Self {
@@ -1646,6 +1731,7 @@ impl Codegen {
             #[cfg(target_arch = "aarch64")]
             pending_cold_stubs: Vec::new(),
             bop_eviction_pending: false,
+            trace_handlers: None,
             #[cfg(any(feature = "jit-log", feature = "jit-debug"))]
             jit_compile_time: std::time::Duration::default(),
         };
@@ -2168,15 +2254,7 @@ impl Codegen {
                 // BOP redefinition is the one caller that must cross unit
                 // boundaries, so it walks to the bottom instead of passing a
                 // frame count (`JitContext::chain_deopt_frames`).
-                codegen.chain_deopt_into(cfp, None);
-                for exec in crate::scheduler::suspended_executors() {
-                    // SAFETY: `suspended_executors` returns live, quiescent
-                    // contexts; nothing runs on them until this thread
-                    // lets go.
-                    if let Some(cfp) = unsafe { exec.as_ref() }.try_cfp() {
-                        codegen.chain_deopt_into(cfp, None);
-                    }
-                }
+                codegen.chain_deopt_all(cfp);
             }
         });
     }

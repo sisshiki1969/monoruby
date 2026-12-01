@@ -1,8 +1,10 @@
 use super::*;
 use crate::alloc::GC;
-use crate::ast::SourceInfoRef;
+use crate::ast::{Loc, SourceInfoRef};
 use crate::bytecode::BytecodePtr;
 use crate::executor::Cfp;
+use crate::parser::SourceLines;
+use std::rc::Rc;
 
 //
 // TracePoint: the hook table, the events the runtime raises from its slow
@@ -13,14 +15,26 @@ use crate::executor::Cfp;
 /// CRuby's `rb_event_flag_t` bits (`ruby/internal/event.h`): the C API
 /// passes them through as they are.
 pub(crate) mod event {
+    pub const LINE: u32 = 0x0001;
     pub const CLASS: u32 = 0x0002;
     pub const END: u32 = 0x0004;
+    pub const CALL: u32 = 0x0008;
+    pub const RETURN: u32 = 0x0010;
     pub const RAISE: u32 = 0x0080;
+    pub const B_CALL: u32 = 0x0100;
+    pub const B_RETURN: u32 = 0x0200;
     pub const THREAD_BEGIN: u32 = 0x0400;
     pub const THREAD_END: u32 = 0x0800;
-    /// What this stage delivers. The others need the interpreter and the
-    /// JIT to run in a trace mode (doc/tracepoint.md §5).
-    pub const SUPPORTED: u32 = CLASS | END | RAISE | THREAD_BEGIN | THREAD_END;
+    pub const RESCUE: u32 = 0x4000;
+    /// The events of the ordinary execution path, which the interpreter
+    /// raises in its trace mode (`Store::trace_level`): those of a frame
+    /// entered or left (level 1) ...
+    pub const FRAME: u32 = CALL | RETURN | B_CALL | B_RETURN;
+    /// ... and those tied to an instruction (level 2).
+    pub const STEP: u32 = LINE | RESCUE;
+    /// What is delivered so far. `:c_call` / `:c_return` are the next
+    /// stage (doc/tracepoint.md §5).
+    pub const SUPPORTED: u32 = CLASS | END | RAISE | THREAD_BEGIN | THREAD_END | FRAME | STEP;
 }
 
 /// `(flag, name)` of every `TracePoint` event, in CRuby's bit order.
@@ -49,6 +63,56 @@ struct TraceHook {
     proc: Value,
     /// `enable(target_thread:)`: the only thread it fires on.
     thread: Option<Value>,
+    /// `enable(target:)`: the only code it fires in.
+    target: Option<Target>,
+}
+
+///
+/// `enable(target:, target_line:)`: a method or a block, with everything
+/// written inside it, and possibly one line of it.
+///
+/// CRuby turns the events on in the target's iseqs alone. Here the hook
+/// is on the table like any other and the frame of an event is compared
+/// with this.
+///
+struct Target {
+    source: SourceInfoRef,
+    start: usize,
+    end: usize,
+    line: Option<u32>,
+}
+
+impl Target {
+    fn covers(&self, info: &ISeqInfo) -> bool {
+        Rc::ptr_eq(&self.source, &info.sourceinfo)
+            && self.start <= info.loc.0
+            && info.loc.1 <= self.end
+    }
+
+    /// Whether the event *arg* is one of this target's. *first_line* is
+    /// the first line of the body it is raised in, when that is asked
+    /// for ([`first_line_for`]).
+    ///
+    /// With a line, CRuby turns on the events of the instructions on
+    /// that line: `:call` is on the first instruction of a body (not on
+    /// the line it reports, which is that of the `def`), every other
+    /// event on the instruction whose line it reports.
+    fn matches(&self, store: &Store, arg: &TraceArg, first_line: Option<u32>) -> bool {
+        let Some(iseq) = arg
+            .frame
+            .and_then(|frame| store[frame.lfp().func_id()].is_iseq())
+        else {
+            return false;
+        };
+        self.covers(&store[iseq])
+            && self.line.is_none_or(|line| {
+                if arg.event & (event::CALL | event::B_CALL) != 0 {
+                    first_line == Some(line)
+                } else {
+                    arg.source.as_ref().map(|(_, l)| *l) == Some(line as usize)
+                }
+            })
+    }
 }
 
 ///
@@ -63,6 +127,171 @@ pub(crate) struct TraceHooks {
     pub(crate) events: u32,
     /// Most recently enabled first, the order CRuby calls them in.
     hooks: Vec<TraceHook>,
+    /// Where the bodies stepped through so far raise `:line` and
+    /// `:rescue`.
+    sites: TraceSites,
+}
+
+///
+/// The [`TraceSite`]s of the iseqs trace mode has stepped through, in
+/// instruction order.
+///
+/// Compiling a body records its `:rescue` sites only
+/// (`ISeqInfo::rescue_sites`). Its `:line` sites are worked out here, the
+/// first time an instruction of it is stepped through: the source is
+/// parsed once more for the nodes prism gives the newline flag
+/// ([`SourceLines`]), and each is tied to its first instruction in the
+/// sourcemap. Kept once built: a body's bytecode does not change.
+///
+#[derive(Default)]
+struct TraceSites {
+    /// By the address of the `SourceInfo`, which the entry keeps alive.
+    sources: HashMap<usize, (SourceInfoRef, Rc<SourceLines>)>,
+    iseqs: HashMap<ISeqId, Rc<[TraceSite]>>,
+}
+
+impl TraceSites {
+    fn of(&mut self, store: &Store, iseq: ISeqId) -> Rc<[TraceSite]> {
+        if let Some(sites) = self.iseqs.get(&iseq) {
+            return sites.clone();
+        }
+        let info = &store[iseq];
+        let source = &info.sourceinfo;
+        if source.untraced {
+            return Rc::from([]);
+        }
+        let lines = self
+            .sources
+            .entry(Rc::as_ptr(source) as usize)
+            .or_insert_with(|| {
+                (
+                    source.clone(),
+                    Rc::new(SourceLines::new(source.code.as_bytes())),
+                )
+            })
+            .1
+            .clone();
+        let func = &store[info.func_id()];
+        let sites: Rc<[TraceSite]> =
+            Self::build(&lines, info, func.is_method() || func.is_classdef()).into();
+        self.iseqs.insert(iseq, sites.clone());
+        sites
+    }
+
+    ///
+    /// The sites of the body *info*, whose source has the nodes *src*.
+    ///
+    /// This replays what CRuby's compiler does (`pm_compile_node`): a
+    /// flagged node that starts on another line than the last flagged
+    /// node leaves a `:line` for the next instruction emitted, and the
+    /// event reports the line of that instruction. The sourcemap says
+    /// which node every instruction was emitted for, so the nodes an
+    /// instruction is the first of are those around it that the
+    /// instruction before it was not in. A statement that compiles to
+    /// nothing (a literal or a variable nothing reads) is never entered
+    /// and raises nothing, as on CRuby.
+    ///
+    /// *defined* is whether the body is one a statement of the enclosing
+    /// body defines (`def`, `class`): that statement has the same extent
+    /// as the body and is not part of it.
+    ///
+    fn build(src: &SourceLines, info: &ISeqInfo, defined: bool) -> Vec<TraceSite> {
+        const LOOP_START: u8 = 14;
+        const LOOP_END: u8 = 15;
+        const BR: u8 = 36;
+        const RET: u8 = 80;
+        let line = |offset: usize| info.sourceinfo.get_line(&Loc(offset, offset)).max(0) as u32;
+        let mut sites: Vec<_> = info
+            .rescue_sites
+            .iter()
+            .map(|&(idx, slot, loc)| TraceSite {
+                idx,
+                line: info.sourceinfo.get_line(&loc).max(0) as u32,
+                kind: TraceSiteKind::Rescue(slot),
+            })
+            .collect();
+        // The nodes the last instruction was in, outermost first.
+        let mut open: Vec<usize> = vec![];
+        let mut chain: Vec<usize> = vec![];
+        let mut last_line = None;
+        for (idx, loc) in info.sourcemap.iter().enumerate() {
+            let opcode = info.get_pc(BcIndex::from(idx)).opcode();
+            // A jump is no instruction of CRuby's at this place, and the
+            // loop markers are recorded under the body of their loop.
+            if *loc == Loc::default() || matches!(opcode, BR | LOOP_END) {
+                continue;
+            }
+            let idx = idx as u32;
+            if opcode == RET && src.is_return(*loc) {
+                sites.push(TraceSite {
+                    idx,
+                    line: line(loc.0),
+                    kind: TraceSiteKind::Return,
+                });
+            }
+            let mut node = src.innermost(*loc);
+            if opcode == LOOP_START {
+                // The first instruction of its loop, and of nothing
+                // inside it.
+                while let Some(i) = node
+                    && !src.node(i).is_loop
+                {
+                    node = src.parent(i);
+                }
+                if node.is_none() {
+                    continue;
+                }
+            }
+            chain.clear();
+            while let Some(i) = node {
+                let n = src.node(i);
+                let (start, end) = (n.start as usize, n.end as usize);
+                // A node around this body belongs to the enclosing one.
+                let around = start <= info.loc.0 && info.loc.1 <= end;
+                if around && (defined || (start, end) != (info.loc.0, info.loc.1)) {
+                    break;
+                }
+                chain.push(i);
+                node = src.parent(i);
+            }
+            chain.reverse();
+            let common = open
+                .iter()
+                .zip(chain.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            open.truncate(common);
+            let mut event = None;
+            for &i in &chain[common..] {
+                open.push(i);
+                let n = src.node(i);
+                if n.flagged {
+                    let started = line(n.start as usize);
+                    if last_line != Some(started) {
+                        last_line = Some(started);
+                        event = Some(line(n.report as usize));
+                    }
+                }
+            }
+            if let Some(line) = event {
+                sites.push(TraceSite {
+                    idx,
+                    line,
+                    kind: TraceSiteKind::Line,
+                });
+            }
+        }
+        // `:rescue` (the clause), then `:line` (its body), then the `Ret`.
+        sites.sort_by_key(|site| {
+            let order = match site.kind {
+                TraceSiteKind::Rescue(_) => 0,
+                TraceSiteKind::Line => 1,
+                TraceSiteKind::Return => 2,
+            };
+            (site.idx, order)
+        });
+        sites
+    }
 }
 
 impl TraceHooks {
@@ -83,6 +312,17 @@ impl TraceHooks {
     fn update(&mut self) {
         self.events = self.hooks.iter().fold(0, |acc, h| acc | h.events);
     }
+
+    /// The trace mode the enabled hooks need (`Store::trace_level`).
+    fn level(&self) -> u8 {
+        if self.events & event::STEP != 0 {
+            2
+        } else if self.events & event::FRAME != 0 {
+            1
+        } else {
+            0
+        }
+    }
 }
 
 ///
@@ -95,7 +335,8 @@ impl TraceHooks {
 pub(crate) struct TraceArg {
     event: u32,
     self_val: Value,
-    /// The raised exception of a `:raise`.
+    /// The raised exception of a `:raise` / `:rescue`, the value of a
+    /// `:return` / `:b_return`.
     value: Value,
     /// Where the event happened: `#path` and `#lineno`.
     source: Option<(SourceInfoRef, usize)>,
@@ -129,7 +370,7 @@ impl TraceArg {
 
 pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
     globals.define_builtin_class_func(kernel, "__tp_event_flag", tp_event_flag, 1);
-    globals.define_builtin_class_func(kernel, "__tp_enable", tp_enable, 4);
+    globals.define_builtin_class_func(kernel, "__tp_enable", tp_enable, 6);
     globals.define_builtin_class_func(kernel, "__tp_disable", tp_disable, 1);
     globals.define_builtin_class_func(kernel, "__tp_enabled", tp_enabled, 1);
     globals.define_builtin_class_func(kernel, "__tp_attr", tp_attr, 1);
@@ -148,6 +389,9 @@ fn tp_event_flag(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     let flag = match name.as_str() {
         "a_call" => 0x0008 | 0x0100 | 0x0020,
         "a_return" => 0x0010 | 0x0200 | 0x0040,
+        // `TracePoint.new` with no event: every event there is, which
+        // here is every event that is raised.
+        "__all" => event::SUPPORTED,
         name => match EVENT_NAMES.iter().find(|(_, n)| *n == name) {
             Some((flag, _)) => *flag,
             None => return Ok(Value::nil()),
@@ -180,7 +424,7 @@ fn unsupported_names(events: u32) -> Vec<&'static str> {
 /// nothing has not been told the truth.
 ///
 #[monoruby_builtin]
-fn tp_enable(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn tp_enable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let tp = lfp.arg(0);
     let events = lfp.arg(1).try_fixnum().unwrap_or(0) as u32;
     if globals.trace.is_enabled(tp) {
@@ -197,6 +441,13 @@ fn tp_enable(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
         ));
     }
     let thread = lfp.arg(3);
+    let (events, target) = if lfp.arg(4).is_nil() {
+        (events, None)
+    } else {
+        let line = lfp.arg(5).try_fixnum();
+        let (events, target) = target_of(globals, lfp.arg(4), events, line)?;
+        (events, Some(target))
+    };
     globals.trace.hooks.insert(
         0,
         TraceHook {
@@ -204,20 +455,105 @@ fn tp_enable(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
             events,
             proc: lfp.arg(2),
             thread: (!thread.is_nil()).then_some(thread),
+            target,
         },
     );
     globals.trace.update();
+    globals.set_trace_level(vm.cfp(), globals.trace.level());
     Ok(Value::bool(false))
+}
+
+///
+/// `enable(target: target, target_line: line)` of a `TracePoint` for
+/// *events*: the [`Target`], and those of the events that something in
+/// it raises. A `Method`, an `UnboundMethod` or a `Proc` written in Ruby
+/// is a target; `ArgumentError` when it would never fire.
+///
+fn target_of(
+    globals: &mut Globals,
+    target: Value,
+    events: u32,
+    line: Option<i64>,
+) -> Result<(u32, Target)> {
+    let (func_id, is_method) = if let Some(method) = target.is_method() {
+        (Some(method.func_id()), true)
+    } else if let Some(method) = target.is_umethod() {
+        (Some(method.func_id()), true)
+    } else if target.is_proc().is_some() {
+        (Some(target.as_proc_inner().func_id()), false)
+    } else {
+        (None, false)
+    };
+    // A method made of a block (`define_method`) is that block.
+    let func_id =
+        func_id.map(|func_id| globals.store[func_id].proc_method_body().unwrap_or(func_id));
+    let Some(iseq) = func_id.and_then(|func_id| globals.store[func_id].is_iseq()) else {
+        return Err(MonorubyErr::argumenterr(
+            "specified target is not supported",
+        ));
+    };
+    let info = &globals.store[iseq];
+    let target = Target {
+        source: info.sourceinfo.clone(),
+        start: info.loc.0,
+        end: info.loc.1,
+        // A line no code is on, a negative one included, matches nothing.
+        line: line.map(|line| u32::try_from(line).unwrap_or(u32::MAX)),
+    };
+    let on_line = |line: u32| target.line.is_none_or(|l| l == line);
+    let mut raised = 0;
+    for inner in globals.store.iseqs_where(|info| target.covers(info)) {
+        let sites = globals.trace.sites.of(&globals.store, inner);
+        let info = &globals.store[inner];
+        let func = &globals.store[info.func_id()];
+        let (call, ret) = if func.is_method() {
+            (event::CALL, event::RETURN)
+        } else if func.is_not_block() {
+            (0, 0)
+        } else if is_method && inner == iseq {
+            (event::CALL | event::B_CALL, event::RETURN | event::B_RETURN)
+        } else {
+            (event::B_CALL, event::B_RETURN)
+        };
+        if target.line.is_none() || first_line_of(&sites).is_some_and(on_line) {
+            raised |= call;
+        }
+        // A body runs off its end on the line it ends on.
+        let last = info.sourceinfo.get_line(&Loc(info.loc.1, info.loc.1));
+        if on_line(last.max(0) as u32) {
+            raised |= ret;
+        }
+        for site in sites.iter().filter(|site| on_line(site.line)) {
+            raised |= match site.kind {
+                TraceSiteKind::Line => event::LINE,
+                TraceSiteKind::Rescue(_) => event::RESCUE,
+                TraceSiteKind::Return => ret,
+            };
+        }
+    }
+    if events & raised == 0 {
+        return Err(MonorubyErr::argumenterr("can not enable any hooks"));
+    }
+    Ok((events & raised, target))
+}
+
+/// The line of the first `:line` of a body.
+fn first_line_of(sites: &[TraceSite]) -> Option<u32> {
+    sites
+        .iter()
+        .find(|site| site.kind == TraceSiteKind::Line)
+        .map(|site| site.line)
 }
 
 /// `Kernel.__tp_disable(tp)`: take *tp* off the hook table. Answers
 /// whether it was there.
 #[monoruby_builtin]
-fn tp_disable(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn tp_disable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let tp = lfp.arg(0);
     let before = globals.trace.hooks.len();
     globals.trace.hooks.retain(|h| h.tp.id() != tp.id());
     globals.trace.update();
+    globals.set_trace_level(vm.cfp(), globals.trace.level());
     Ok(Value::bool(globals.trace.hooks.len() != before))
 }
 
@@ -304,17 +640,31 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             Some(class) => class,
             None => Value::nil(),
         },
-        "raised_exception" if arg.event == event::RAISE => arg.value,
+        "raised_exception" if arg.event & (event::RAISE | event::RESCUE) != 0 => arg.value,
+        "return_value" if arg.event & (event::RETURN | event::B_RETURN) != 0 => arg.value,
         // CRuby answers nil for the two thread events, which have no
         // frame to take the parameters of, and refuses for the others.
         "parameters" if arg.event & (event::THREAD_BEGIN | event::THREAD_END) != 0 => Value::nil(),
+        // Those of the method or the block entered or left, as
+        // `Method#parameters` / `Proc#parameters` have them.
+        "parameters" if arg.event & event::FRAME != 0 => match arg.frame {
+            Some(frame) => {
+                let lfp = frame.lfp();
+                let func_id = lfp.func_id();
+                // A block that runs as a method takes its arguments as
+                // one.
+                let is_lambda =
+                    !globals.store[func_id].is_block_style() || lfp.meta().is_proc_method();
+                super::proc::build_parameters(globals, func_id, is_lambda)
+            }
+            None => Value::nil(),
+        },
         "binding" => match arg.site {
             Some((callee, frame, pc)) => frame_binding(vm, globals, callee, frame, pc),
             None => Value::nil(),
         },
-        // `#return_value`, `#parameters`, `#eval_script`,
-        // `#instruction_sequence`: none of the events raised so far has
-        // one.
+        // `#eval_script` and `#instruction_sequence` (`:script_compiled`
+        // is not raised), and an attribute the event does not have.
         _ => return Err(unsupported()),
     })
 }
@@ -437,14 +787,31 @@ fn fire(vm: &mut Executor, globals: &mut Globals, arg: TraceArg) -> Result<()> {
     let event = arg.event;
     let filtered = globals.trace.hooks.iter().any(|h| h.thread.is_some());
     let current = filtered.then(|| crate::scheduler::current_thread(vm).as_val().id());
-    let hooks: Vec<(Value, Value)> = globals
+    let lined = |h: &TraceHook| h.target.as_ref().is_some_and(|t| t.line.is_some());
+    let first_line =
+        if event & (event::CALL | event::B_CALL) != 0 && globals.trace.hooks.iter().any(lined) {
+            arg.frame
+                .and_then(|frame| globals.store[frame.lfp().func_id()].is_iseq())
+                .and_then(|iseq| first_line_of(&globals.trace.sites.of(&globals.store, iseq)))
+        } else {
+            None
+        };
+    let mut hooks: Vec<(Value, Value, bool)> = globals
         .trace
         .hooks
         .iter()
         .filter(|h| h.events & event != 0)
         .filter(|h| h.thread.is_none_or(|t| Some(t.id()) == current))
-        .map(|h| (h.tp, h.proc))
+        .filter(|h| {
+            h.target
+                .as_ref()
+                .is_none_or(|target| target.matches(&globals.store, &arg, first_line))
+        })
+        .map(|h| (h.tp, h.proc, h.target.is_some()))
         .collect();
+    // CRuby runs the hooks of the whole program before those of a target.
+    hooks.sort_by_key(|(_, _, targeted)| *targeted);
+    let hooks: Vec<(Value, Value)> = hooks.into_iter().map(|(tp, proc, _)| (tp, proc)).collect();
     if hooks.is_empty() {
         return Ok(());
     }
@@ -584,6 +951,247 @@ pub(crate) fn builtin_raised(vm: &mut Executor, globals: &mut Globals, func_id: 
         kernel::push_builtin_trace(vm, globals, &mut err, func_id);
         vm.set_error(err);
     }
+}
+
+//
+// Trace mode: the events of the ordinary execution path. The interpreter
+// calls these from its trace-mode handlers (`Codegen::set_trace_level`)
+// and from `handle_error`; no compiled frame runs while the mode is on.
+//
+
+/// An event of the Ruby frame *cfp*, stopped at *pc*.
+fn frame_arg(
+    globals: &Globals,
+    event: u32,
+    cfp: Cfp,
+    pc: BytecodePtr,
+    line: usize,
+    value: Value,
+) -> TraceArg {
+    let lfp = cfp.lfp();
+    let source = globals.store[lfp.func_id()]
+        .is_iseq()
+        .map(|iseq| (globals.store[iseq].sourceinfo.clone(), line));
+    TraceArg {
+        event,
+        self_val: lfp.self_val(),
+        value,
+        source,
+        frame: Some(cfp),
+        site: Some((None, cfp, pc)),
+    }
+}
+
+/// What entering or leaving the frame *cfp* raises: `(method event,
+/// block event)` out of *call* (`CALL | B_CALL` or `RETURN | B_RETURN`).
+///
+/// A method raises the first, a block the second, and a block running
+/// as a method (`define_method`) both, the block's inside the method's.
+/// A class body has `:class` / `:end`, and a script or an `eval` nothing.
+/// Neither has a frame of the runtime's own `TracePoint`.
+fn frame_events(globals: &Globals, cfp: Cfp, call: u32) -> (u32, u32) {
+    let lfp = cfp.lfp();
+    let func = &globals.store[lfp.func_id()];
+    let method = call & (event::CALL | event::RETURN);
+    let block = call & (event::B_CALL | event::B_RETURN);
+    if func
+        .is_iseq()
+        .is_some_and(|iseq| globals.store[iseq].sourceinfo.untraced)
+    {
+        (0, 0)
+    } else if func.is_method() {
+        (method, 0)
+    } else if !func.is_not_block() {
+        if lfp.meta().is_proc_method() {
+            (method, block)
+        } else {
+            (0, block)
+        }
+    } else {
+        (0, 0)
+    }
+}
+
+fn hook_result(vm: &mut Executor, res: Result<()>) -> Option<Value> {
+    match res {
+        Ok(()) => Some(Value::nil()),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
+}
+
+///
+/// Trace mode's `Init`, once the frame is set up: `:call` / `:b_call`,
+/// at the line the method or the block starts on.
+///
+pub(crate) extern "C" fn trace_enter(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    pc: BytecodePtr,
+) -> Option<Value> {
+    if vm.trace_active {
+        return Some(Value::nil());
+    }
+    // A new frame, though it may be where the last one was (a block a
+    // Rust method calls again and again).
+    vm.trace_prev = None;
+    let cfp = vm.cfp();
+    let (method, block) = frame_events(globals, cfp, event::CALL | event::B_CALL);
+    let events = globals.trace.events;
+    if (method | block) & events == 0 {
+        return Some(Value::nil());
+    }
+    let Some(iseq) = globals.store[cfp.lfp().func_id()].is_iseq() else {
+        return Some(Value::nil());
+    };
+    let info = &globals.store[iseq];
+    let line = info.sourceinfo.get_line(&info.loc) as usize;
+    let res = (|| {
+        for event in [method, block] {
+            if event & events != 0 {
+                let arg = frame_arg(globals, event, cfp, pc, line, Value::nil());
+                fire(vm, globals, arg)?;
+            }
+        }
+        Ok(())
+    })();
+    hook_result(vm, res)
+}
+
+///
+/// Trace mode's stub in front of the instruction at *pc*: its `:line` and
+/// `:rescue`, and `:return` / `:b_return` when it is the `Ret` of the
+/// frame.
+///
+pub(crate) extern "C" fn trace_step(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    pc: BytecodePtr,
+) -> Option<Value> {
+    if vm.trace_active {
+        return Some(Value::nil());
+    }
+    let res = step(vm, globals, pc);
+    hook_result(vm, res)
+}
+
+fn step(vm: &mut Executor, globals: &mut Globals, pc: BytecodePtr) -> Result<()> {
+    const LOOP_START: u8 = 14;
+    const RET: u8 = 80;
+    let cfp = vm.cfp();
+    let prev = vm.trace_prev.replace((cfp, pc));
+    let Some(iseq) = globals.store[cfp.lfp().func_id()].is_iseq() else {
+        return Ok(());
+    };
+    let opcode = pc.opcode();
+    let idx = globals.store[iseq].get_pc_index(Some(pc)).to_usize() as u32;
+    let sites = globals.trace.sites.of(&globals.store, iseq);
+    let first = sites.partition_point(|site| site.idx < idx);
+    let mut return_line = None;
+    for site in sites[first..].iter().take_while(|site| site.idx == idx) {
+        let (event, value) = match site.kind {
+            TraceSiteKind::Line => {
+                // A loop announces its line as it is entered. Its first
+                // instruction is also where every turn starts over: not
+                // when reached from further down the same frame.
+                if opcode == LOOP_START
+                    && prev.is_some_and(|(frame, from)| frame == cfp && from > pc)
+                {
+                    continue;
+                }
+                (event::LINE, Value::nil())
+            }
+            TraceSiteKind::Rescue(slot) => {
+                (event::RESCUE, cfp.lfp().register(slot).unwrap_or_default())
+            }
+            TraceSiteKind::Return => {
+                return_line = Some(site.line as usize);
+                continue;
+            }
+        };
+        if globals.trace.events & event != 0 {
+            let arg = frame_arg(globals, event, cfp, pc, site.line as usize, value);
+            fire(vm, globals, arg)?;
+        }
+    }
+    if opcode == RET {
+        let (method, block) = frame_events(globals, cfp, event::RETURN | event::B_RETURN);
+        if (method | block) & globals.trace.events != 0 {
+            // A body that runs off its end returns on the line it ends on.
+            let line = return_line.unwrap_or_else(|| {
+                let info = &globals.store[iseq];
+                info.sourceinfo.get_line(&Loc(info.loc.1, info.loc.1)) as usize
+            });
+            // `Ret`'s operand, the slot of the value.
+            let slot = SlotId((pc.op1() >> 32) as u16);
+            let value = cfp.lfp().register(slot).unwrap_or_default();
+            for event in [block, method] {
+                if event & globals.trace.events != 0 {
+                    let arg = frame_arg(globals, event, cfp, pc, line, value);
+                    fire(vm, globals, arg)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+///
+/// `:return` / `:b_return` for the Ruby frame `handle_error` is about to
+/// leave at *pc*: with *value*, the answer of a `return` that has reached
+/// its method, or unwinding with the pending exception or non-local exit
+/// (`None`: the value is nil, but for the block a `break` was written
+/// in, which returns what it breaks with). The caller has tested
+/// `globals.trace.events`.
+///
+/// A hook that raises replaces what the frame is left with: `Err` then
+/// says that the frame is unwinding with that exception.
+///
+pub(crate) fn frame_left(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    pc: BytecodePtr,
+    value: Option<Value>,
+) -> std::result::Result<(), ()> {
+    if vm.trace_active {
+        return Ok(());
+    }
+    let cfp = vm.cfp();
+    let func_id = cfp.lfp().func_id();
+    let Some(iseq) = globals.store[func_id].is_iseq() else {
+        return Ok(());
+    };
+    let (method, block) = frame_events(globals, cfp, event::RETURN | event::B_RETURN);
+    if (method | block) & globals.trace.events == 0 {
+        return Ok(());
+    }
+    let info = &globals.store[iseq];
+    let loc = info.sourcemap[info.get_pc_index(Some(pc)).to_usize()];
+    let line = info.sourceinfo.get_line(&loc) as usize;
+    let unwinding = value.is_none();
+    let value = value.unwrap_or_else(|| match vm.exception().map(|err| err.kind()) {
+        Some(MonorubyErrKind::BlockBreak(val, block_fid, _)) if *block_fid == func_id => *val,
+        _ => Value::nil(),
+    });
+    let mut res = Ok(());
+    for event in [block, method] {
+        if event & globals.trace.events != 0 && res.is_ok() {
+            let arg = frame_arg(globals, event, cfp, pc, line, value);
+            res = if unwinding {
+                vm.with_pending_error_held(|vm| fire(vm, globals, arg))
+            } else {
+                fire(vm, globals, arg)
+            };
+        }
+    }
+    res.map_err(|err| {
+        if unwinding {
+            vm.discard_error();
+        }
+        vm.set_error(err);
+    })
 }
 
 ///

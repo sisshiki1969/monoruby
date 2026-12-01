@@ -23,7 +23,9 @@ monoruby/                   # Workspace root
 │   │   ├── lib.rs          # Library root; re-exports public API
 │   │   ├── parser/         # prism → monoruby-AST bridge
 │   │   │   ├── mod.rs
-│   │   │   └── prism_backend.rs # Drives the `ruby-prism` crate
+│   │   │   ├── prism_backend.rs # Drives the `ruby-prism` crate
+│   │   │   └── trace_lines.rs   # Where TracePoint's `:line` goes (prism's newline
+│   │   │                        #   flag), parsed again only when lines are traced
 │   │   ├── ast/            # monoruby AST (node, lvar_collector, source_info, error,
 │   │   │                   #   deferred: the prism tree kept alive + unlowered def bodies)
 │   │   ├── alloc.rs        # Custom GC allocator (mark-and-sweep)
@@ -1011,6 +1013,12 @@ comment block and spell the variable `@__name` (and its accessor
 collide with a subclass's `@name`, and is writable on a frozen object —
 what a field of the C struct is in CRuby. The Rust side reads it as
 `IdentId::get_id("/__name")`. See `doc/hidden_ivars.md`.
+
+A file whose methods are C functions in CRuby and must not show up in a
+tracer (`builtins/tracepoint.rb`: `enable` / `disable`) carries
+`# monoruby-untraced: true` in the same comment block: its frames raise no
+TracePoint event of the execution path (`:call`, `:return`, `:line`, …).
+See `doc/tracepoint.md` §2.3.
 
 ### Safety Conventions
 
