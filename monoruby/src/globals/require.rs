@@ -126,15 +126,27 @@ fn has_loadable_ext(path: &std::path::Path) -> bool {
     }
 }
 
-/// The stem of a bare `.so` candidate (`etc.so`, no directory): the form
-/// that names an extension monoruby ships (`ext::find_extension`).
+/// The stem of a `.so` candidate that can name an extension monoruby
+/// ships (`ext::find_extension`): a bare one (`etc.so`), or one with a
+/// single plain directory (`digest/md5.so`, CRuby's layout for an
+/// extension of a library's family).
 fn bare_native_stem(cand: &std::path::Path) -> Option<String> {
-    if cand.extension().map(|e| e.as_bytes()) == Some(b"so")
-        && cand.parent().is_none_or(|p| p.as_os_str().is_empty())
-    {
-        Some(cand.file_stem()?.to_string_lossy().into_owned())
-    } else {
-        None
+    if cand.extension().map(|e| e.as_bytes()) != Some(b"so") {
+        return None;
+    }
+    let stem = cand.file_stem()?.to_string_lossy().into_owned();
+    match cand.parent() {
+        None => Some(stem),
+        Some(p) if p.as_os_str().is_empty() => Some(stem),
+        Some(p) => {
+            let mut comps = p.components();
+            match (comps.next(), comps.next()) {
+                (Some(std::path::Component::Normal(dir)), None) => {
+                    Some(format!("{}/{stem}", dir.to_string_lossy()))
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -584,10 +596,14 @@ impl Globals {
         // A bare `.so` candidate (`require "sqlite3_native.so"`, no
         // directory) names a native extension when one of that stem is
         // installed (`lib<stem>.so` next to the binary or in the install
-        // root's `ext/`, see `ext::find_extension`). Only the bare form:
-        // a gem's own `require "sqlite3/4.0/sqlite3_native"` must keep
+        // root's `ext/`, see `ext::find_extension`), and so does one with
+        // one directory for which `<ext dir>/<dir>/<stem>.so` exists
+        // (`digest/md5.so`, CRuby's own layout). Only those forms: a
+        // gem's own `require "sqlite3/4.0/sqlite3_native"` must keep
         // reaching the `.rb` stand-in (which is what requires the bare
         // `.so`), not jump to the library and skip the Ruby it carries.
+        // Asked before the `$LOAD_PATH` walk, so a host CRuby's
+        // `digest/md5.so` in its arch dir is never the answer.
         if let Some(stem) = bare_native_stem(cand)
             && let Some(p) = crate::ext::find_extension(&stem)
         {

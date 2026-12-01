@@ -302,9 +302,11 @@ fn install_extensions(install_root: &Path) {
         // Rust ones land (`<target dir>/<triple>/<profile>/`, three levels
         // above OUT_DIR), so that binary finds them too.
         let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        if let (Some(dir), Ok(entries)) = (out.ancestors().nth(3), fs::read_dir(capi_extensions_dir())) {
-            for e in entries.flatten() {
-                let _ = fs::copy(e.path(), dir.join(e.file_name()));
+        if let Some(dir) = out.ancestors().nth(3) {
+            for (src, rel) in capi_extension_files() {
+                let dst = dir.join(&rel);
+                let _ = fs::create_dir_all(dst.parent().unwrap());
+                let _ = fs::copy(src, dst);
             }
         }
         return;
@@ -318,32 +320,43 @@ fn install_extensions(install_root: &Path) {
     // the paths and de-duplicate on those rather than on the key's shape
     // (counting underscores in the name would quietly drop an extension
     // crate that has none).
-    let mut sources: Vec<PathBuf> = std::env::vars()
+    let mut sources: Vec<(PathBuf, PathBuf)> = std::env::vars()
         .filter(|(key, _)| key.starts_with("CARGO_CDYLIB_FILE_"))
-        .map(|(_, path)| PathBuf::from(path))
+        .filter_map(|(_, path)| {
+            let path = PathBuf::from(path);
+            let name = PathBuf::from(path.file_name()?);
+            Some((path, name))
+        })
         .collect();
     // The C extensions built against the C API layer
     // (`build_capi_extensions`) ship the same way.
-    if let Ok(dir) = fs::read_dir(capi_extensions_dir()) {
-        sources.extend(dir.flatten().map(|e| e.path()));
-    }
+    sources.extend(capi_extension_files());
     sources.sort();
     sources.dedup();
 
     let mut installed = vec![];
-    for src in sources {
-        let Some(name) = src.file_name() else { continue };
-        let dst = ext.join(name);
+    for (src, rel) in sources {
+        let dst = ext.join(&rel);
+        let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else {
+            continue;
+        };
+        if fs::create_dir_all(dir).is_err() {
+            continue;
+        }
         // A monoruby running from this root may have the old copy open;
         // replacing the directory entry (write beside, rename over) keeps
         // its mapping valid where writing in place would not.
-        let tmp = ext.join(format!(".{}.{}", name.to_string_lossy(), std::process::id()));
+        let tmp = dir.join(format!(
+            ".{}.{}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
         if fs::copy(&src, &tmp).is_ok() {
             if fs::rename(&tmp, &dst).is_err() {
                 let _ = fs::remove_file(&tmp);
                 continue;
             }
-            installed.push(name.to_string_lossy().into_owned());
+            installed.push(rel.to_string_lossy().into_owned());
         }
     }
     // Written last, and tracked as an input: deleting `ext/` (or the whole
@@ -448,6 +461,29 @@ fn install_cruby_header_names(include_dir: &Path) {
 /// `install_extensions` to ship.
 fn capi_extensions_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("capi_ext")
+}
+
+/// What `build_capi_extensions` left in `capi_extensions_dir`, each with
+/// its path relative to that directory: `digest.so` and, one level down,
+/// `digest/md5.so` (`require "digest/md5"`).
+fn capi_extension_files() -> Vec<(PathBuf, PathBuf)> {
+    let root = capi_extensions_dir();
+    let mut files = vec![];
+    let Ok(entries) = fs::read_dir(&root) else {
+        return files;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            for f in fs::read_dir(&path).into_iter().flatten().flatten() {
+                let rel = PathBuf::from(e.file_name()).join(f.file_name());
+                files.push((f.path(), rel));
+            }
+        } else {
+            files.push((path, PathBuf::from(e.file_name())));
+        }
+    }
+    files
 }
 
 /// Standard-library C extensions taken from CRuby (`monoruby_capi/ext/`,
@@ -571,6 +607,72 @@ fn build_capi_extensions(capi_dir: &Path) {
             linux: &["_GNU_SOURCE"],
             macos: &[],
         },
+        // CRuby 4.0.9's `ext/digest` (the digest gem 3.2.1): `digest.so`
+        // and one extension per algorithm under `digest/`, named as their
+        // `require` does (`ext::find_extension`). The algorithms are the
+        // bundled C implementations on every target (extconf.rb's
+        // `--with-bundled-<name>`; CRuby on macOS takes CommonCrypto's,
+        // which answer the same bytes).
+        Ext {
+            name: "digest",
+            dir: "digest",
+            files: &["digest.c"],
+            defines: &[],
+            zlib: false,
+            openssl: false,
+            linux: &[],
+            macos: &[],
+        },
+        Ext {
+            name: "digest/md5",
+            dir: "digest/md5",
+            files: &["md5init.c", "md5.c"],
+            defines: &["HAVE_SYS_CDEFS_H"],
+            zlib: false,
+            openssl: false,
+            linux: &[],
+            macos: &[],
+        },
+        Ext {
+            name: "digest/sha1",
+            dir: "digest/sha1",
+            files: &["sha1init.c", "sha1.c"],
+            defines: &["HAVE_SYS_CDEFS_H"],
+            zlib: false,
+            openssl: false,
+            linux: &[],
+            macos: &[],
+        },
+        Ext {
+            name: "digest/sha2",
+            dir: "digest/sha2",
+            files: &["sha2init.c", "sha2.c"],
+            defines: &["HAVE_SYS_CDEFS_H"],
+            zlib: false,
+            openssl: false,
+            linux: &[],
+            macos: &[],
+        },
+        Ext {
+            name: "digest/rmd160",
+            dir: "digest/rmd160",
+            files: &["rmd160init.c", "rmd160.c"],
+            defines: &["HAVE_SYS_CDEFS_H"],
+            zlib: false,
+            openssl: false,
+            linux: &[],
+            macos: &[],
+        },
+        Ext {
+            name: "digest/bubblebabble",
+            dir: "digest/bubblebabble",
+            files: &["bubblebabble.c"],
+            defines: &[],
+            zlib: false,
+            openssl: false,
+            linux: &[],
+            macos: &[],
+        },
         Ext {
             name: "openssl",
             dir: "openssl",
@@ -653,6 +755,8 @@ fn build_capi_extensions(capi_dir: &Path) {
             }
         };
         let so = dest.join(format!("{}.{dlext}", ext.name));
+        // `digest/md5`: the subdirectory `require "digest/md5"` looks in.
+        fs::create_dir_all(so.parent().unwrap()).unwrap();
         let mut link = build.get_compiler().to_command();
         if macos {
             link.args(["-dynamiclib", "-Wl,-undefined,dynamic_lookup"]);
