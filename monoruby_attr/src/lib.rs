@@ -35,9 +35,13 @@ pub fn monoruby_builtin(_attr: TokenStream, item: TokenStream) -> TokenStream {
                     // errors originating here (`Array#fetch` raising
                     // IndexError) and errors propagating through (a block
                     // this builtin invoked raised). The helper hides the
-                    // raise machinery and invocation trampolines.
+                    // raise machinery and invocation trampolines. A
+                    // `TracePoint` on `:raise` is told here as well.
                     crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, lfp.func_id());
                     vm.set_error(err);
+                    if globals.trace.events & crate::builtins::tracepoint::event::RAISE != 0 {
+                        crate::builtins::tracepoint::builtin_raised(vm, globals, lfp.func_id());
+                    }
                     None
                 }
             }

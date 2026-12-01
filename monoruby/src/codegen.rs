@@ -1127,6 +1127,10 @@ pub struct Codegen {
     #[cfg(target_arch = "aarch64")]
     pub(in crate::codegen) unit_recompile_counter: Option<u64>,
     vm_code_position: (Option<CodePtr>, usize, Option<CodePtr>, usize),
+    /// The invokers' code, inside the VM's: a frame whose return address
+    /// is here was entered from Rust, not from a call instruction
+    /// (`Self::convert_caller_for_capture`).
+    invoker_code: (CodePtr, CodePtr),
     vm_entry: DestLabel,
     vm_fetch: DestLabel,
     jit_class_guard_fail: DestLabel,
@@ -1556,6 +1560,7 @@ impl Codegen {
         let entry_panic = jit.entry_panic.clone();
         let get_class = jit.get_class();
         let init_stack_limit = jit.init_stack_limit();
+        let invokers_start = jit.get_current_address();
         let method_invoker = jit.method_invoker(false);
         let method_invoker_at_site = jit.method_invoker(true);
         let block_invoker = jit.block_invoker(false);
@@ -1565,6 +1570,7 @@ impl Codegen {
         let fiber_invoker = jit.fiber_invoker();
         let fiber_invoker_with_self = jit.fiber_invoker_with_self();
         let fiber_invoker_transfer = jit.fiber_invoker_transfer();
+        let invoker_code = (invokers_start, jit.get_current_address());
         let resume_fiber = jit.resume_fiber();
         let transfer_fiber = jit.transfer_fiber();
         let yield_fiber = jit.yield_fiber();
@@ -1608,6 +1614,7 @@ impl Codegen {
             unit_recompile_counter: None,
             vm_entry: entry_panic.clone(),
             vm_code_position: (None, 0, None, 0),
+            invoker_code,
             vm_fetch: entry_panic.clone(),
             jit_class_guard_fail: entry_panic.clone(),
             div_by_zero: entry_panic.clone(),
@@ -2339,6 +2346,37 @@ impl Codegen {
             let frames = site.frames as usize + 1;
             self.chain_deopt_into(callee, Some(frames));
         }
+    }
+}
+
+impl Codegen {
+    ///
+    /// The debug inspector and `TracePoint#binding` are about to capture
+    /// the frame *callee* was called from, which nothing announced to it
+    /// (`builtins::tracepoint::frame_binding`). Answers whether it can be:
+    ///
+    /// - a compiled frame suspended at a registered call site is converted
+    ///   to an interpreter frame ([`Self::convert_for_capture`]) and can;
+    /// - a frame the interpreter suspended at a call instruction can: the
+    ///   instruction reloads its frame pointer once the call returns;
+    /// - a frame that entered *callee* through an invoker cannot. It is in
+    ///   the middle of a runtime helper (an operator, `[]`, a conversion),
+    ///   compiled or interpreted, and goes on using the frame where it
+    ///   left it.
+    ///
+    pub(crate) fn convert_caller_for_capture(&mut self, callee: Cfp) -> bool {
+        let Some(ret) = (unsafe { callee.return_addr() }) else {
+            return false;
+        };
+        if self.check_vm_address(ret) {
+            let (start, end) = self.invoker_code;
+            return !(start..end).contains(&ret);
+        }
+        if self.chain_deopt_table.contains_key(&ret) {
+            self.convert_for_capture(callee);
+            return true;
+        }
+        false
     }
 }
 

@@ -646,6 +646,8 @@ pub struct Globals {
     /// `Kernel#trace_var` hooks: per global-variable name, the commands
     /// (Procs or Strings) fired after each Ruby-level assignment.
     pub(crate) gvar_traces: std::collections::HashMap<IdentId, Vec<Value>>,
+    /// The enabled `TracePoint`s (`builtins/tracepoint.rs`).
+    pub(crate) trace: crate::builtins::tracepoint::TraceHooks,
     /// The exact Integer the next `srand` reports as the previous seed.
     pub(crate) random_seed_obj: Value,
     /// Every root Fiber object ever materialized (`Fiber.current` at a
@@ -985,6 +987,7 @@ impl alloc::GC<RValue> for Globals {
         self.loaded_features.mark(alloc);
         self.store.mark(alloc);
         self.ext.mark(alloc);
+        self.trace.mark(alloc);
         self.gvars.mark_values(|v| v.mark(alloc));
         self.special_gvars.mark(|v| v.mark(alloc));
         self.gvar_traces
@@ -1286,6 +1289,7 @@ impl Globals {
             loading_features: std::collections::HashMap::default(),
             ext: crate::ext::ExtState::default(),
             gvar_traces: std::collections::HashMap::default(),
+            trace: Default::default(),
             random_seed_obj: Value::integer(0),
             root_fiber_objs: vec![],
             symbol_names: HashMap::default(),

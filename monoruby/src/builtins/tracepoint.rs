@@ -1,0 +1,735 @@
+use super::*;
+use crate::alloc::GC;
+use crate::ast::SourceInfoRef;
+use crate::bytecode::BytecodePtr;
+use crate::executor::Cfp;
+
+//
+// TracePoint: the hook table, the events the runtime raises from its slow
+// paths, and the primitives `builtins/tracepoint.rb` and the C API layer
+// (`ruby/debug.h`) are written on. See doc/tracepoint.md.
+//
+
+/// CRuby's `rb_event_flag_t` bits (`ruby/internal/event.h`): the C API
+/// passes them through as they are.
+pub(crate) mod event {
+    pub const CLASS: u32 = 0x0002;
+    pub const END: u32 = 0x0004;
+    pub const RAISE: u32 = 0x0080;
+    pub const THREAD_BEGIN: u32 = 0x0400;
+    pub const THREAD_END: u32 = 0x0800;
+    /// What this stage delivers. The others need the interpreter and the
+    /// JIT to run in a trace mode (doc/tracepoint.md §5).
+    pub const SUPPORTED: u32 = CLASS | END | RAISE | THREAD_BEGIN | THREAD_END;
+}
+
+/// `(flag, name)` of every `TracePoint` event, in CRuby's bit order.
+const EVENT_NAMES: [(u32, &str); 15] = [
+    (0x0001, "line"),
+    (0x0002, "class"),
+    (0x0004, "end"),
+    (0x0008, "call"),
+    (0x0010, "return"),
+    (0x0020, "c_call"),
+    (0x0040, "c_return"),
+    (0x0080, "raise"),
+    (0x0100, "b_call"),
+    (0x0200, "b_return"),
+    (0x0400, "thread_begin"),
+    (0x0800, "thread_end"),
+    (0x1000, "fiber_switch"),
+    (0x2000, "script_compiled"),
+    (0x4000, "rescue"),
+];
+
+/// One enabled `TracePoint`.
+struct TraceHook {
+    tp: Value,
+    events: u32,
+    proc: Value,
+    /// `enable(target_thread:)`: the only thread it fires on.
+    thread: Option<Value>,
+}
+
+///
+/// The enabled `TracePoint`s of the interpreter (`Globals::trace`).
+///
+/// `events` is the union of what they ask for: every place that raises an
+/// event tests its bit there first, which is one load and a branch for a
+/// program that traces nothing.
+///
+#[derive(Default)]
+pub(crate) struct TraceHooks {
+    pub(crate) events: u32,
+    /// Most recently enabled first, the order CRuby calls them in.
+    hooks: Vec<TraceHook>,
+}
+
+impl TraceHooks {
+    pub(crate) fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
+        for hook in &self.hooks {
+            hook.tp.mark(alloc);
+            hook.proc.mark(alloc);
+            if let Some(thread) = hook.thread {
+                thread.mark(alloc);
+            }
+        }
+    }
+
+    fn is_enabled(&self, tp: Value) -> bool {
+        self.hooks.iter().any(|h| h.tp.id() == tp.id())
+    }
+
+    fn update(&mut self) {
+        self.events = self.hooks.iter().fold(0, |acc, h| acc | h.events);
+    }
+}
+
+///
+/// What a running hook can ask its `TracePoint` about (`rb_trace_arg_t`).
+///
+/// The frame pointers are those of frames below the hook's own, which
+/// stay where they are while it runs.
+///
+#[derive(Debug)]
+pub(crate) struct TraceArg {
+    event: u32,
+    self_val: Value,
+    /// The raised exception of a `:raise`.
+    value: Value,
+    /// Where the event happened: `#path` and `#lineno`.
+    source: Option<(SourceInfoRef, usize)>,
+    /// The frame the event happened in, native or Ruby: `#method_id`,
+    /// `#callee_id` and `#defined_class`.
+    frame: Option<Cfp>,
+    /// The Ruby frame `#binding` captures: the frame above it (`None`
+    /// when the event stopped that very frame), the frame, and its pc.
+    site: Option<(Option<Cfp>, Cfp, BytecodePtr)>,
+}
+
+impl TraceArg {
+    pub(crate) fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
+        self.self_val.mark(alloc);
+        self.value.mark(alloc);
+    }
+
+    /// An event with no frame of its own: `:thread_begin` / `:thread_end`
+    /// (no source either) and `:class` / `:end`.
+    fn frameless(event: u32, self_val: Value, source: Option<(SourceInfoRef, usize)>) -> Self {
+        TraceArg {
+            event,
+            self_val,
+            value: Value::nil(),
+            source,
+            frame: None,
+            site: None,
+        }
+    }
+}
+
+pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
+    globals.define_builtin_class_func(kernel, "__tp_event_flag", tp_event_flag, 1);
+    globals.define_builtin_class_func(kernel, "__tp_enable", tp_enable, 4);
+    globals.define_builtin_class_func(kernel, "__tp_disable", tp_disable, 1);
+    globals.define_builtin_class_func(kernel, "__tp_enabled", tp_enabled, 1);
+    globals.define_builtin_class_func(kernel, "__tp_attr", tp_attr, 1);
+    globals.define_builtin_class_func(kernel, "__tp_allow_reentry", tp_allow_reentry, 0);
+    globals.define_builtin_class_func(kernel, "__debug_frames", debug_frames, 0);
+}
+
+/// `Kernel.__tp_event_flag(name)`: the bits of the event *name*
+/// (`symbol2event_flag`), or nil for a name that is no event.
+#[monoruby_builtin]
+fn tp_event_flag(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let Some(name) = lfp.arg(0).try_symbol() else {
+        return Ok(Value::nil());
+    };
+    let name = name.get_name();
+    let flag = match name.as_str() {
+        "a_call" => 0x0008 | 0x0100 | 0x0020,
+        "a_return" => 0x0010 | 0x0200 | 0x0040,
+        name => match EVENT_NAMES.iter().find(|(_, n)| *n == name) {
+            Some((flag, _)) => *flag,
+            None => return Ok(Value::nil()),
+        },
+    };
+    Ok(Value::integer(flag as i64))
+}
+
+/// The names of the events in *events* this stage cannot deliver.
+fn unsupported_names(events: u32) -> Vec<&'static str> {
+    let rest = events & !event::SUPPORTED;
+    let mut names: Vec<_> = EVENT_NAMES
+        .iter()
+        .filter(|(flag, _)| rest & flag != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    if rest & !0xffff != 0 {
+        // `RUBY_INTERNAL_EVENT_*` (object allocation, GC) from the C API.
+        names.push("internal events");
+    }
+    names
+}
+
+///
+/// `Kernel.__tp_enable(tp, events, proc, thread)`: put *tp* on the hook
+/// table. Answers whether it was there already (and then changes nothing).
+///
+/// A set of events with one this stage does not raise is refused rather
+/// than traced in part: a tracer that asked for `:call` and is told
+/// nothing has not been told the truth.
+///
+#[monoruby_builtin]
+fn tp_enable(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let tp = lfp.arg(0);
+    let events = lfp.arg(1).try_fixnum().unwrap_or(0) as u32;
+    if globals.trace.is_enabled(tp) {
+        return Ok(Value::bool(true));
+    }
+    let unsupported = unsupported_names(events);
+    if !unsupported.is_empty() {
+        return Err(MonorubyErr::not_implemented_err(
+            &globals.store,
+            format!(
+                "TracePoint events not supported yet: {}",
+                unsupported.join(", ")
+            ),
+        ));
+    }
+    let thread = lfp.arg(3);
+    globals.trace.hooks.insert(
+        0,
+        TraceHook {
+            tp,
+            events,
+            proc: lfp.arg(2),
+            thread: (!thread.is_nil()).then_some(thread),
+        },
+    );
+    globals.trace.update();
+    Ok(Value::bool(false))
+}
+
+/// `Kernel.__tp_disable(tp)`: take *tp* off the hook table. Answers
+/// whether it was there.
+#[monoruby_builtin]
+fn tp_disable(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let tp = lfp.arg(0);
+    let before = globals.trace.hooks.len();
+    globals.trace.hooks.retain(|h| h.tp.id() != tp.id());
+    globals.trace.update();
+    Ok(Value::bool(globals.trace.hooks.len() != before))
+}
+
+/// `Kernel.__tp_enabled(tp)`
+#[monoruby_builtin]
+fn tp_enabled(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(globals.trace.is_enabled(lfp.arg(0))))
+}
+
+///
+/// `Kernel.__tp_allow_reentry { }`: run the block with this context's
+/// hooks armed again, although it is called from inside one
+/// (`TracePoint.allow_reentry`).
+///
+#[monoruby_builtin]
+fn tp_allow_reentry(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    if !vm.trace_active {
+        return Err(MonorubyErr::runtimeerr("No need to allow reentrance."));
+    }
+    let bh = lfp.expect_block()?;
+    vm.trace_active = false;
+    let res = vm.invoke_block_once(globals, bh, &[]);
+    vm.trace_active = true;
+    res
+}
+
+///
+/// `Kernel.__tp_attr(name)`: the attribute *name* of the event whose hook
+/// is running, for the `TracePoint` accessors.
+///
+/// As in CRuby the event belongs to the execution context, not to one
+/// `TracePoint`: any `TracePoint` object answers for it while a hook runs,
+/// and none does outside (`access from outside`).
+///
+#[monoruby_builtin]
+fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let outside = || MonorubyErr::runtimeerr("access from outside");
+    let name = lfp.arg(0).try_symbol().map(|s| s.get_name());
+    // `:active`, for `#inspect`: the event, or nil outside a hook.
+    let probe = name.as_deref() == Some("active");
+    if !vm.trace_active {
+        return if probe {
+            Ok(Value::nil())
+        } else {
+            Err(outside())
+        };
+    }
+    let arg = vm.trace_args.last().ok_or_else(outside)?;
+    let unsupported = || MonorubyErr::runtimeerr("not supported by this event");
+    Ok(match name.as_deref().unwrap_or("") {
+        "event" | "active" => {
+            let name = EVENT_NAMES
+                .iter()
+                .find(|(flag, _)| *flag == arg.event)
+                .map_or("unknown", |(_, name)| *name);
+            Value::symbol_from_str(name)
+        }
+        "self" => arg.self_val,
+        "path" => match &arg.source {
+            Some((source, _)) => crate::globals::source_path_value(source),
+            None => Value::nil(),
+        },
+        "lineno" => Value::integer(arg.source.as_ref().map_or(0, |(_, line)| *line as i64)),
+        "method_id" => match arg
+            .frame
+            .and_then(|f| kernel::frame_method_names(&globals.store, f))
+        {
+            Some((name, _)) => Value::symbol(name),
+            None => Value::nil(),
+        },
+        "callee_id" => match arg
+            .frame
+            .and_then(|f| kernel::frame_method_names(&globals.store, f))
+        {
+            Some((_, name)) => Value::symbol(name),
+            None => Value::nil(),
+        },
+        "defined_class" => match arg.frame.and_then(|f| frame_defined_class(globals, f)) {
+            Some(class) => class,
+            None => Value::nil(),
+        },
+        "raised_exception" if arg.event == event::RAISE => arg.value,
+        // CRuby answers nil for the two thread events, which have no
+        // frame to take the parameters of, and refuses for the others.
+        "parameters" if arg.event & (event::THREAD_BEGIN | event::THREAD_END) != 0 => Value::nil(),
+        "binding" => match arg.site {
+            Some((callee, frame, pc)) => frame_binding(vm, globals, callee, frame, pc),
+            None => Value::nil(),
+        },
+        // `#return_value`, `#parameters`, `#eval_script`,
+        // `#instruction_sequence`: none of the events raised so far has
+        // one.
+        _ => return Err(unsupported()),
+    })
+}
+
+/// The class or module the method running in *frame* is defined in.
+fn frame_defined_class(globals: &Globals, frame: Cfp) -> Option<Value> {
+    let (name, _) = kernel::frame_method_names(&globals.store, frame)?;
+    let method_lfp = if frame.lfp().meta().is_native() {
+        frame.lfp()
+    } else {
+        frame.outermost_lfp()
+    };
+    let fid = method_lfp.func_id();
+    let self_class = method_lfp.self_val().class();
+    let owner = match globals.store.find_method_for_class(self_class, name) {
+        Ok((found, _, owner)) if found == fid => owner,
+        _ => *globals.store[fid].owner_class().first()?,
+    };
+    Some(globals.store.get_module(owner).as_val())
+}
+
+///
+/// The nearest Ruby frame from *start* outward: the frame above it, the
+/// frame, and the pc it is stopped at when that can be recovered.
+///
+/// A core method written in Ruby (`builtins/*.rb`) is a Ruby frame here,
+/// whatever it is in CRuby: what is Ruby in monoruby is traced as Ruby
+/// and what is Rust as C, by one rule (doc/tracepoint.md §3).
+///
+/// *pc* is the pc of *start* itself, known when the event stopped it.
+///
+fn ruby_level_frame(
+    globals: &Globals,
+    start: Cfp,
+    pc: Option<BytecodePtr>,
+) -> Option<(Option<Cfp>, Cfp, Option<BytecodePtr>)> {
+    let mut callee: Option<Cfp> = None;
+    let mut cfp = start;
+    let mut pc = pc;
+    loop {
+        if !cfp.lfp().meta().is_native() && globals.store[cfp.lfp().func_id()].is_iseq().is_some() {
+            let pc = pc.or_else(|| suspended_pc(globals, callee?, cfp));
+            return Some((callee, cfp, pc));
+        }
+        callee = Some(cfp);
+        pc = None;
+        cfp = cfp.prev()?;
+    }
+}
+
+/// `(source, line)` of *frame* stopped at *pc* (its first line without one).
+fn frame_source(
+    globals: &Globals,
+    frame: Cfp,
+    pc: Option<BytecodePtr>,
+) -> Option<(SourceInfoRef, usize)> {
+    let iseq = globals.store[frame.lfp().func_id()].is_iseq()?;
+    let info = &globals.store[iseq];
+    let loc = match pc {
+        Some(pc) => info.sourcemap[info.get_pc_index(Some(pc)).to_usize()],
+        None => info.loc,
+    };
+    Some((
+        info.sourceinfo.clone(),
+        info.sourceinfo.get_line(&loc) as usize,
+    ))
+}
+
+///
+/// A `Binding` on the Ruby frame *frame*, stopped at *pc* in the call
+/// that pushed *callee* (`None`: the running event stopped it), or nil
+/// where the frame cannot be captured in place.
+///
+/// A `Binding` moves the frame to the heap, and what runs in the frame
+/// afterwards has to follow it there. That holds for
+///
+/// - the frame an event stopped (`handle_error` reloads it),
+/// - a frame the interpreter suspended at a call instruction, and
+/// - a compiled frame suspended at a call site, which is converted to an
+///   interpreter frame here, as for `Kernel#binding` reached through a
+///   call the JIT did not know to be one.
+///
+/// It does not hold for a frame inside a runtime helper that called Ruby
+/// through an invoker (an operator, `[]`, a string interpolation), in
+/// either tier: such a frame answers nil, as a C frame does.
+///
+pub(crate) fn frame_binding(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    callee: Option<Cfp>,
+    frame: Cfp,
+    pc: BytecodePtr,
+) -> Value {
+    if let Some(callee) = callee
+        && !CODEGEN.with(|codegen| codegen.borrow_mut().convert_caller_for_capture(callee))
+    {
+        return Value::nil();
+    }
+    // Code eval'd against the Binding can reach raw parameter slots on
+    // the captured frame's outer chain (`Kernel#binding`).
+    if let Some(callee) = callee {
+        crate::codegen::runtime::materialize_lazy_forwarding(globals, callee);
+    }
+    let binding = Binding::from_outer(frame.lfp(), pc);
+    vm.rekey_promoted_deferrals();
+    binding.as_val()
+}
+
+///
+/// Call the hooks of *event*.
+///
+/// The caller has tested `globals.trace.events`. Nothing is called from
+/// inside a hook of the same context (`TracePoint.allow_reentry` aside),
+/// and `$!` is the hooks' own business: it is put back as it was.
+///
+fn fire(vm: &mut Executor, globals: &mut Globals, arg: TraceArg) -> Result<()> {
+    if vm.trace_active {
+        return Ok(());
+    }
+    let event = arg.event;
+    let filtered = globals.trace.hooks.iter().any(|h| h.thread.is_some());
+    let current = filtered.then(|| crate::scheduler::current_thread(vm).as_val().id());
+    let hooks: Vec<(Value, Value)> = globals
+        .trace
+        .hooks
+        .iter()
+        .filter(|h| h.events & event != 0)
+        .filter(|h| h.thread.is_none_or(|t| Some(t.id()) == current))
+        .map(|h| (h.tp, h.proc))
+        .collect();
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    // A hook can disable any of them, itself included, and so drop the
+    // table's reference to what is still to run.
+    let temp = vm.temp_len();
+    for (tp, proc) in &hooks {
+        vm.temp_push(*tp);
+        vm.temp_push(*proc);
+    }
+    vm.trace_args.push(arg);
+    vm.trace_active = true;
+    let errinfo = vm.errinfo();
+    let mut res = Ok(());
+    for (i, (tp, proc)) in hooks.into_iter().enumerate() {
+        if i != 0 && !globals.trace.is_enabled(tp) {
+            continue;
+        }
+        if let Err(mut err) = vm.invoke_proc(globals, proc.as_proc_inner(), &[tp]) {
+            // Raised with the hooks off: it is not announced once it is
+            // outside either.
+            err.raise_traced = true;
+            res = Err(err);
+            break;
+        }
+    }
+    vm.set_errinfo(errinfo);
+    vm.trace_active = false;
+    vm.trace_args.pop();
+    vm.temp_clear(temp);
+    res
+}
+
+///
+/// `:raise`, from `handle_error` on the first frame the pending exception
+/// reaches (the current one), stopped at *pc* when it is a Ruby frame.
+///
+/// The exception object has to exist for the hook to be handed it, so the
+/// pending error is turned into one here and goes on as a re-raise of
+/// that object. Its backtrace is still being collected as it unwinds: the
+/// hook sees one completed from the frames above, and the object gets its
+/// real one where it is caught, as without a hook.
+///
+/// Answers whether a hook raised: that exception is then the pending one.
+///
+pub(crate) fn raise(vm: &mut Executor, globals: &mut Globals, pc: Option<BytecodePtr>) -> bool {
+    {
+        let err = vm.exception().unwrap();
+        if err.raise_traced || !err.is_traced() || err.is_fatal() || err.is_would_block_interrupt()
+        {
+            return false;
+        }
+    }
+    let frame = vm.cfp();
+    let site = ruby_level_frame(globals, frame, pc);
+    // A native frame entered from a runtime helper rather than from a
+    // call instruction does not know its call site: leave the event to
+    // the Ruby frame below, which is stopped at a known pc.
+    if pc.is_none() && !matches!(site, Some((_, _, Some(_)))) {
+        return false;
+    }
+    let saved_trace = vm.exception().unwrap().trace.clone();
+    let explicit_cause = vm.exception().unwrap().explicit_cause;
+    let had_trace = vm
+        .exception()
+        .unwrap()
+        .original
+        .and_then(|o| o.is_exception().map(|ex| !ex.trace.is_empty()))
+        .unwrap_or(false);
+    vm.complete_backtrace_for_rescue(&globals.store);
+    let mut ex = vm.take_ex_obj(globals);
+    let Some(inner) = ex.is_exception() else {
+        // Not an exception object: nothing a hook could be handed.
+        return false;
+    };
+    let mut err = MonorubyErr::new_from_exception(inner).with_original(ex);
+    err.trace = saved_trace;
+    err.explicit_cause = explicit_cause;
+    err.raise_traced = true;
+    vm.set_error(err);
+    let bt_id = IdentId::get_id("/backtrace");
+    let had_backtrace = globals.store.get_ivar(ex, bt_id).is_some();
+
+    let source = site.and_then(|(_, f, pc)| frame_source(globals, f, pc));
+    let arg = TraceArg {
+        event: event::RAISE,
+        self_val: frame.lfp().self_val(),
+        value: ex,
+        source,
+        frame: Some(frame),
+        site: site.and_then(|(callee, f, pc)| Some((callee, f, pc?))),
+    };
+    let res = vm.with_pending_error_held(|vm| fire(vm, globals, arg));
+    if !had_trace && let Some(inner) = ex.is_exception_mut() {
+        inner.trace.clear();
+        // What a hook's `#backtrace` memoized is the provisional one.
+        if !had_backtrace && globals.store.get_ivar(ex, bt_id).is_some() {
+            let _ = globals.store.remove_ivar(ex, bt_id);
+        }
+    }
+    match res {
+        Ok(()) => false,
+        Err(err) => {
+            vm.discard_error();
+            vm.set_error(err);
+            true
+        }
+    }
+}
+
+/// Whether a native frame takes no `:raise` of its own: the raise
+/// machinery and the invocation trampolines, which CRuby runs without a
+/// frame. The event goes to the frame that called them.
+fn raise_passes_through(globals: &Globals, func_id: FuncId) -> bool {
+    kernel::is_transparent_native_frame(globals, func_id)
+        || kernel::is_raise_like(globals, func_id)
+        // `rb_method_missing` pops its frame before it raises as well.
+        || globals.store[func_id].name() == Some(IdentId::METHOD_MISSING)
+}
+
+///
+/// `:raise` for the exception leaving the native method *func_id*, whose
+/// frame is the current one and has just put its entry on the backtrace
+/// (`kernel::push_builtin_trace`): an exception no frame has announced
+/// yet is announced here, in the native frame, as CRuby announces it in
+/// the C frame. The caller has tested `globals.trace.events`.
+///
+/// Every `#[monoruby_builtin]` trampoline's error path ends in this when
+/// `:raise` is traced.
+///
+#[cold]
+#[inline(never)]
+pub(crate) fn builtin_raised(vm: &mut Executor, globals: &mut Globals, func_id: FuncId) {
+    if !raise_passes_through(globals, func_id) && raise(vm, globals, None) {
+        // A hook raised: that exception leaves this frame instead.
+        let mut err = vm.take_error();
+        kernel::push_builtin_trace(vm, globals, &mut err, func_id);
+        vm.set_error(err);
+    }
+}
+
+///
+/// `:class`, as a class or module body is entered. *func_id* is the body.
+///
+pub(crate) fn class_begin(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    func_id: FuncId,
+    self_val: Value,
+) -> Result<()> {
+    let source = globals.store[func_id].is_iseq().map(|iseq| {
+        let info = &globals.store[iseq];
+        (
+            info.sourceinfo.clone(),
+            info.sourceinfo.get_line(&info.loc) as usize,
+        )
+    });
+    fire(
+        vm,
+        globals,
+        TraceArg::frameless(event::CLASS, self_val, source),
+    )
+}
+
+///
+/// `:end`, as a class or module body is left: at its `end`, or, when it
+/// is *unwinding* with the pending exception, at the line that exception
+/// left it from (the line of `class` for a body that never ran).
+///
+pub(crate) fn class_end(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    func_id: FuncId,
+    self_val: Value,
+    unwinding: bool,
+) -> Result<()> {
+    let left_at = if unwinding {
+        // The body's own entry in the backtrace collected so far.
+        vm.exception().and_then(|err| {
+            err.trace.iter().rev().find_map(|(loc, fid, _)| {
+                (*fid == Some(func_id)).then_some(())?;
+                loc.as_ref().map(|(loc, _)| *loc)
+            })
+        })
+    } else {
+        None
+    };
+    let source = globals.store[func_id].is_iseq().map(|iseq| {
+        let info = &globals.store[iseq];
+        let loc = match left_at {
+            Some(loc) => loc,
+            None if unwinding => info.loc,
+            None => crate::ast::Loc(info.loc.1, info.loc.1),
+        };
+        (
+            info.sourceinfo.clone(),
+            info.sourceinfo.get_line(&loc) as usize,
+        )
+    });
+    let arg = TraceArg::frameless(event::END, self_val, source);
+    if unwinding {
+        vm.with_pending_error_held(|vm| fire(vm, globals, arg))
+    } else {
+        fire(vm, globals, arg)
+    }
+}
+
+///
+/// `:thread_begin` / `:thread_end`, in the thread itself.
+///
+pub(crate) fn thread_event(vm: &mut Executor, globals: &mut Globals, event: u32) -> Result<()> {
+    let thread = crate::scheduler::current_thread(vm).as_val();
+    fire(vm, globals, TraceArg::frameless(event, thread, None))
+}
+
+///
+/// `Kernel.__debug_frames`: one `[self, class, binding]` per frame of
+/// `Kernel.__caller_frames(0)`, for the debug inspector
+/// (`rb_debug_inspector_open`).
+///
+/// *class* is the class the frame's method is defined in (nil outside a
+/// method) and *binding* is nil for a native frame and for a Ruby frame
+/// that cannot be captured in place ([`frame_binding`]).
+///
+#[monoruby_builtin]
+fn debug_frames(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    // The frame an event's hook is running for: stopped by the event, so
+    // capturable as it stands, whatever is above it.
+    let stopped = match vm.trace_args.last() {
+        Some(TraceArg {
+            site: Some((None, frame, pc)),
+            ..
+        }) if vm.trace_active => Some((*frame, *pc)),
+        _ => None,
+    };
+    let temp = vm.temp_len();
+    let mut inner: Option<Cfp> = None;
+    let mut cfp = vm.cfp();
+    // Skip this primitive's own frame, as `__caller_frames(0)` does.
+    let mut visible = 0usize;
+    for _ in 0..65536usize {
+        let prev = cfp.prev();
+        let func_id = cfp.lfp().func_id();
+        if !kernel::is_transparent_native_frame(globals, func_id) {
+            if visible >= 1 {
+                let class = frame_defined_class(globals, cfp).unwrap_or_default();
+                let binding = if cfp.lfp().meta().is_native() {
+                    Value::nil()
+                } else if let Some((_, pc)) = stopped.filter(|(f, _)| *f == cfp) {
+                    frame_binding(vm, globals, None, cfp, pc)
+                } else if let Some(inner) = inner
+                    && let Some(pc) = suspended_pc(globals, inner, cfp)
+                {
+                    frame_binding(vm, globals, Some(inner), cfp, pc)
+                } else {
+                    Value::nil()
+                };
+                // `cfp` may have been moved to the heap just now.
+                let frame = Value::array_from_vec(vec![cfp.lfp().self_val(), class, binding]);
+                vm.temp_push(frame);
+            }
+            visible += 1;
+        }
+        match prev {
+            Some(prev) => {
+                inner = Some(cfp);
+                cfp = prev;
+            }
+            None => break,
+        }
+    }
+    let frames = vm.temp_values_from(temp);
+    vm.temp_clear(temp);
+    Ok(Value::array_from_vec(frames))
+}
+
+/// The pc the Ruby frame *frame* saved for the call that pushed *callee*,
+/// the frame right above it.
+fn suspended_pc(globals: &Globals, callee: Cfp, frame: Cfp) -> Option<BytecodePtr> {
+    let iseq = globals.store[frame.lfp().func_id()].is_iseq()?;
+    let info = &globals.store[iseq];
+    let slot = callee.caller_pc_slot();
+    if slot == 0 || slot % 8 != 0 {
+        return None;
+    }
+    // SAFETY: range-checked against the iseq's bytecode.
+    unsafe { BytecodePtr::from_raw(slot as *mut _) }.filter(|pc| info.contains_pc(*pc))
+}

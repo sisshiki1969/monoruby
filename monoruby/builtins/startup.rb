@@ -295,6 +295,11 @@ end
 require_relative 'capi_config'
 
 
+# TracePoint is loaded when it is first referenced (builtins/tracepoint.rb):
+# `defined?` and `Object.constants` report it, and a program that traces
+# nothing never reads the file.
+autoload :TracePoint, "#{__dir__}/tracepoint.rb"
+
 # ARGF is implemented in Rust (builtins/argf.rs); only the
 # Enumerable mix-in has to wait until the module exists.
 ARGF.class.include(Enumerable)

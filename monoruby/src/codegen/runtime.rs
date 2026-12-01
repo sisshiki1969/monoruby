@@ -1,4 +1,5 @@
 use super::*;
+use crate::builtins::tracepoint;
 use crate::executor::inline::ElementsOp;
 
 mod args;
@@ -598,7 +599,7 @@ pub(super) extern "C" fn enter_classdef<'a>(
     globals: &'a mut Globals,
     func_id: FuncId,
     self_value: Module,
-) -> &'a FuncData {
+) -> Option<&'a FuncData> {
     // The class definition's lexical context inherits from the
     // enclosing Ruby method. Walk past any builtin frames (Module#class_eval
     // string form, mspec, …) to find one — without this, the
@@ -632,17 +633,68 @@ pub(super) extern "C" fn enter_classdef<'a>(
     // This body's own iseq is the first place that knows the line of the
     // `class Foo` / `module Foo` keyword itself; `define_class`, running
     // before the frame existed, could only see the enclosing body's line.
+    let mut traced = false;
     if let Some(iseq) = globals.store[func_id].is_iseq() {
         let info = &globals.store[iseq];
+        // A `class << obj` body raises no `:class` / `:end`, as in CRuby.
+        traced = !info.singleton_classdef;
         let line = info.sourceinfo.get_line(&info.loc) as u32;
         let file = info.sourceinfo.file_name().to_string();
         vm.record_pending_const_loc(globals, file, line);
     }
-    globals.get_func_data(func_id)
+    // `:class`. The body's frame does not exist yet: the event is raised
+    // on its behalf, and an exception from a hook leaves the definition
+    // as one from the body would (`exit_classdef` still runs).
+    vm.classdef_bodies.push(traced.then_some(func_id));
+    if traced
+        && globals.trace.events & tracepoint::event::CLASS != 0
+        && let Err(err) = tracepoint::class_begin(vm, globals, func_id, self_value.as_val())
+    {
+        vm.set_error(err);
+        return None;
+    }
+    Some(globals.get_func_data(func_id))
 }
 
-pub(super) extern "C" fn exit_classdef(vm: &mut Executor, _globals: &mut Globals) {
+///
+/// Leave the class or module body `enter_classdef` entered. *result* is
+/// what the body answered, `None` if it raised (or was never run, a
+/// `:class` hook having raised). Answers the same, or `None` when an
+/// `:end` hook raised. `:end` is raised however the body is left.
+///
+pub(super) extern "C" fn exit_classdef(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    result: Option<Value>,
+) -> Option<Value> {
+    let body = vm.classdef_bodies.pop().flatten();
+    let mut result = result;
+    if globals.trace.events & tracepoint::event::END != 0
+        && let Some(body) = body
+    {
+        let class = globals.store.get_module(vm.context_class_id()).as_val();
+        match result {
+            Some(val) => {
+                let temp = vm.temp_len();
+                vm.temp_push(val);
+                if let Err(err) = tracepoint::class_end(vm, globals, body, class, false) {
+                    vm.set_error(err);
+                    result = None;
+                }
+                vm.temp_clear(temp);
+            }
+            // The body is left by an exception or a `throw`, which stays
+            // the pending one unless a hook raises.
+            None => {
+                if let Err(err) = tracepoint::class_end(vm, globals, body, class, true) {
+                    vm.discard_error();
+                    vm.set_error(err);
+                }
+            }
+        }
+    }
     vm.pop_class_context();
+    result
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4120,7 +4172,13 @@ pub(super) extern "C" fn defer_method_return_at(
 
 pub(super) extern "C" fn raise_err(vm: &mut Executor, err_val: Value) {
     match err_val.is_exception() {
-        Some(ex) => vm.set_error(MonorubyErr::new_from_exception(ex).with_original(err_val)),
+        Some(ex) => {
+            let mut err = MonorubyErr::new_from_exception(ex).with_original(err_val);
+            // The raise that brought it here going on, not a new one: no
+            // `:raise` of its own.
+            err.raise_traced = true;
+            vm.set_error(err)
+        }
         // The `Raise` opcode only re-raises an in-flight exception object
         // stashed in `err_reg` by the exception dispatcher, so a
         // non-exception value here means an internal invariant was

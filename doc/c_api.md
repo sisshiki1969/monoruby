@@ -1445,6 +1445,41 @@ md-5 / sha1 / sha2 による一括ハッシュ `String.__digest`、C API 層よ�
   `digest_library_matches_cruby` が #2334 の各項目と `$LOADED_FEATURES` を
   CRuby と比較する。
 
+### 3.30 `ruby/debug.h`: TracePoint と debug inspector（段階 22）
+
+`rails new` の Gemfile に入る debug と bindex（web-console の依存）が
+`ruby/debug.h` を使っており、ヘッダが無いためビルドできなかった（#2325）。
+TracePoint 本体（`doc/tracepoint.md`）と一緒に入れた。設計の詳細は
+そちらの §6。
+
+- **ヘッダ**: `include/ruby/debug.h`。`RUBY_EVENT_*`・`rb_event_flag_t`・
+  `rb_event_hook_func_t` は CRuby の `ruby/internal/event.h` と同じく
+  `ruby.h` から見える（値も同じ）。
+- **TracePoint**: `rb_tracepoint_new` は C 関数をブロックにした Proc を作って
+  `TracePoint.__new(flags, proc)` を呼ぶ（関数ポインタと `data` は
+  `rb_set_end_proc` と同じく Integer で運ぶ）。`rb_tracepoint_enable` /
+  `_disable` / `_enabled_p` は TracePoint のメソッド。`rb_tracearg_*` は
+  `Kernel.__tp_attr` を呼ぶ: イベントは実行コンテキストのものなので
+  `rb_trace_arg_t *` は何も運ばない。monoruby が上げないイベント
+  （`RUBY_EVENT_LINE` や `RUBY_INTERNAL_EVENT_NEWOBJ` など）を含む TracePoint は
+  `rb_tracepoint_enable` で NotImplementedError。
+- **debug inspector**: `rb_debug_inspector_open` が `caller_locations(0)` と
+  `Kernel.__debug_frames`（同じ並びのフレームごとの `[self, class, binding]`）
+  を取って関数を呼ぶ。Binding は Ruby のフレームでその場でキャプチャできる
+  ものだけ（コンパイル済みの呼び出し元は chain deopt で変換する）、
+  `rb_debug_inspector_frame_iseq_get` は常に nil。
+- **テスト**: `tests/capi/capi_trace.{c,rb}`（C のフック、`rb_tracearg_*`、
+  inspector、`:raise` のフックの中から inspector を開く bindex の形）を
+  CRuby と比較。ruby/spec `optional/capi` の `debug_spec` は全通過、
+  `tracepoint_spec` は `RUBY_EVENT_LINE` を使う 4 例が残る。
+- **gem**: bindex 0.8.1、debug_inspector 1.2.0、debug 1.11.1 の拡張が
+  monoruby の `gem install` でビルドでき、bindex と debug_inspector は CRuby と
+  同じ出力になる。debug は Ruby 側が `:line` の TracePoint と
+  `RubyVM::InstructionSequence` を使うので、デバッガとして動くのは
+  TracePoint の第 2 段以降。
+- **未実装**: `rb_profile_frames` の系列、`rb_add_event_hook` /
+  `rb_remove_event_hook` の系列、`rb_postponed_job_*`（§3.16 のスタブ）。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |
@@ -1511,6 +1546,7 @@ md-5 / sha1 / sha2 による一括ハッシュ `String.__digest`、C API 層よ�
 | 19 | データ型の残りの関数（String / Array / Hash / Set / Struct / Data / 数値 / Complex / ID）、`rb_str_encode` の ECONV フラグ、Float の範囲外の文言 | 済（§3.27、`tests/capi/capi_datatypes.c`、ruby/spec `optional/capi` 1255 → 1359 通過） |
 | 20 | Proc / Fiber / Thread / 例外 / IO / GC / プロセスの関数、`rb_str_format`・`rb_enumeratorize_with_size`・`rb_class_new`・`rb_define_class` の検査・`rb_undef_method`・`rb_define_const` の直し | 済（§3.28、`tests/capi/capi_procio.c`、ruby/spec `optional/capi` 1359 → 1422 通過） |
 | 21 | CRuby の `ext/digest` を層でビルドして同梱（`ext/digest` crate と Ruby 実装を削除）、入れ子の拡張（`digest/md5.so`）の解決とインストール、拡張をまたぐ Data、`RUBY` マクロ | 済（§3.29、ruby/spec `library/digest` 全通過） |
+| 22 | `ruby/debug.h`: TracePoint の C API（`rb_tracepoint_*`、`rb_tracearg_*`）、debug inspector（`rb_debug_inspector_*`）、`RUBY_EVENT_*` | 済（§3.30、`tests/capi/capi_trace.c`、bindex / debug_inspector / debug の拡張がビルド可、#2325） |
 
 ## 6. 既知の制約
 

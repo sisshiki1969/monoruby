@@ -30,6 +30,9 @@ impl Codegen {
             ret;
             goto:
             mov x(PC.0), x1;  // resume at the handler pc
+        // A `:raise` hook runs Ruby inside `handle_error` and can move this
+        // frame to the heap (`TracePoint#binding`, the debug inspector).
+            ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];
         );
         self.a64_fetch_and_dispatch();
     }

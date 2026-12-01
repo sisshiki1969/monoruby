@@ -104,6 +104,9 @@ impl JitModule {
         goto:
             movq r13, rdx;
         }
+        // A `:raise` hook runs Ruby inside `handle_error` and can move this
+        // frame to the heap (`TracePoint#binding`, the debug inspector).
+        self.restore_lfp();
         self.fetch_and_dispatch();
 
         let label = self.entry_panic.clone();

@@ -1178,6 +1178,17 @@ fn thread_body_exit(vm: &mut Executor, globals: &mut Globals, mut ret: u64) -> u
         if ret == 0 {
             render_exception_report(vm, globals);
         }
+        // `:thread_end`, in the thread itself once its body is done. An
+        // exception from a hook is dropped, as one from the exit hooks is.
+        if globals.trace.events & crate::builtins::tracepoint::event::THREAD_END != 0 {
+            let _ = vm.with_pending_error_held(|vm| {
+                crate::builtins::tracepoint::thread_event(
+                    vm,
+                    globals,
+                    crate::builtins::tracepoint::event::THREAD_END,
+                )
+            });
+        }
         vm.with_pending_error_held(|vm| run_thread_exit_hooks(vm, globals));
     });
     ret

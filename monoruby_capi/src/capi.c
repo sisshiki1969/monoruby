@@ -12340,3 +12340,197 @@ rb_frame_method_id_and_class(ID *idp, VALUE *klassp)
     }
     return 1;
 }
+
+/* ---------------------------------------------------------------------
+ * ruby/debug.h: TracePoint and the debug inspector
+ * --------------------------------------------------------------------- */
+
+#include "ruby/debug.h"
+
+/* A TracePoint's hook as a block: the C function and its data ride along
+ * as Integers, the TracePoint is what the block is called with. */
+static VALUE
+tracepoint_call(VALUE tpval, VALUE data, int argc, const VALUE *argv, VALUE blockarg)
+{
+    (void)argc;
+    (void)argv;
+    (void)blockarg;
+    void (*func)(VALUE, void *) =
+        (void (*)(VALUE, void *))(intptr_t)NUM2LONG(rb_ary_entry(data, 0));
+    func(tpval, (void *)(intptr_t)NUM2LONG(rb_ary_entry(data, 1)));
+    return Qnil;
+}
+
+static VALUE
+tracepoint_class(void)
+{
+    return rb_const_get(rb_cObject, rb_intern("TracePoint"));
+}
+
+VALUE
+rb_tracepoint_new(VALUE target_thread, rb_event_flag_t events, void (*func)(VALUE, void *),
+                  void *data)
+{
+    if (RTEST(target_thread))
+        rb_raise(rb_eNotImpError, "rb_tracepoint_new() with a target thread is not supported");
+    VALUE arg = rb_ary_new_from_args(2, LONG2NUM((long)(intptr_t)func),
+                                     LONG2NUM((long)(intptr_t)data));
+    VALUE hook = block_proc_new(tracepoint_call, arg, Qnil);
+    /* `TracePoint.__new(flags, proc)`: `TracePoint.new` past the event
+     * names (builtins/tracepoint.rb). */
+    return rb_funcall(tracepoint_class(), rb_intern("__new"), 2, UINT2NUM(events), hook);
+}
+
+/* CRuby answers Qundef from these two. */
+VALUE
+rb_tracepoint_enable(VALUE tpval)
+{
+    rb_funcall(tpval, rb_intern("enable"), 0);
+    return Qundef;
+}
+
+VALUE
+rb_tracepoint_disable(VALUE tpval)
+{
+    rb_funcall(tpval, rb_intern("disable"), 0);
+    return Qundef;
+}
+
+VALUE
+rb_tracepoint_enabled_p(VALUE tpval)
+{
+    return rb_funcall(tpval, rb_intern("enabled?"), 0);
+}
+
+/*
+ * The event of a running hook belongs to the thread, not to one
+ * TracePoint (any TracePoint answers for it), so the handle carries
+ * nothing: it is the TracePoint it was asked from, and every accessor
+ * goes to `Kernel.__tp_attr`, which raises outside a hook as the Ruby
+ * accessors do.
+ */
+static VALUE
+tracearg_attr(const char *name)
+{
+    return rb_funcall(rb_mKernel, rb_intern("__tp_attr"), 1, ID2SYM(rb_intern(name)));
+}
+
+rb_trace_arg_t *
+rb_tracearg_from_tracepoint(VALUE tpval)
+{
+    tracearg_attr("event");
+    return (rb_trace_arg_t *)tpval;
+}
+
+VALUE
+rb_tracearg_event(rb_trace_arg_t *trace_arg)
+{
+    (void)trace_arg;
+    return tracearg_attr("event");
+}
+
+rb_event_flag_t
+rb_tracearg_event_flag(rb_trace_arg_t *trace_arg)
+{
+    VALUE flag = rb_funcall(rb_mKernel, rb_intern("__tp_event_flag"), 1,
+                            rb_tracearg_event(trace_arg));
+    return NIL_P(flag) ? 0 : NUM2UINT(flag);
+}
+
+#define TRACEARG_ATTR(name)                      \
+    VALUE rb_tracearg_##name(rb_trace_arg_t *trace_arg) \
+    {                                            \
+        (void)trace_arg;                         \
+        return tracearg_attr(#name);             \
+    }
+TRACEARG_ATTR(lineno)
+TRACEARG_ATTR(path)
+TRACEARG_ATTR(parameters)
+TRACEARG_ATTR(method_id)
+TRACEARG_ATTR(callee_id)
+TRACEARG_ATTR(defined_class)
+TRACEARG_ATTR(binding)
+TRACEARG_ATTR(self)
+TRACEARG_ATTR(return_value)
+TRACEARG_ATTR(raised_exception)
+TRACEARG_ATTR(eval_script)
+TRACEARG_ATTR(instruction_sequence)
+/* Of the object allocation events, which are not raised. */
+TRACEARG_ATTR(object)
+#undef TRACEARG_ATTR
+
+/*
+ * The frames of the current thread, innermost first: `locations` is
+ * `caller_locations(0)` and `frames` one `[self, class, binding]` per
+ * entry of it (`Kernel.__debug_frames`). Both are taken when the
+ * inspector is opened, as CRuby collects its bindings then.
+ */
+struct rb_debug_inspector_struct {
+    VALUE locations;
+    VALUE frames;
+};
+
+VALUE
+rb_debug_inspector_open(rb_debug_inspector_func_t func, void *data)
+{
+    rb_debug_inspector_t dc;
+    dc.frames = rb_funcall(rb_mKernel, rb_intern("__debug_frames"), 0);
+    dc.locations = rb_funcall(rb_mKernel, rb_intern("caller_locations"), 1, INT2FIX(0));
+    return func(&dc, data);
+}
+
+VALUE
+rb_debug_inspector_backtrace_locations(const rb_debug_inspector_t *dc)
+{
+    return dc->locations;
+}
+
+static VALUE
+inspector_frame(const rb_debug_inspector_t *dc, long index, long field)
+{
+    if (index < 0 || index >= RARRAY_LEN(dc->locations))
+        rb_raise(rb_eArgError, "no such frame");
+    VALUE frame = rb_ary_entry(dc->frames, index);
+    return NIL_P(frame) ? Qnil : rb_ary_entry(frame, field);
+}
+
+VALUE
+rb_debug_inspector_frame_self_get(const rb_debug_inspector_t *dc, long index)
+{
+    return inspector_frame(dc, index, 0);
+}
+
+VALUE
+rb_debug_inspector_frame_class_get(const rb_debug_inspector_t *dc, long index)
+{
+    return inspector_frame(dc, index, 1);
+}
+
+VALUE
+rb_debug_inspector_frame_binding_get(const rb_debug_inspector_t *dc, long index)
+{
+    return inspector_frame(dc, index, 2);
+}
+
+VALUE
+rb_debug_inspector_frame_iseq_get(const rb_debug_inspector_t *dc, long index)
+{
+    inspector_frame(dc, index, 0);
+    return Qnil;
+}
+
+/* How deep the frame is, counted from the outermost one: only what two
+ * depths are relative to each other means anything. */
+VALUE
+rb_debug_inspector_frame_depth(const rb_debug_inspector_t *dc, long index)
+{
+    inspector_frame(dc, index, 0);
+    return LONG2NUM(RARRAY_LEN(dc->locations) - index);
+}
+
+VALUE
+rb_debug_inspector_current_depth(void)
+{
+    VALUE locs = rb_funcall(rb_mKernel, rb_intern("caller_locations"), 1, INT2FIX(0));
+    return LONG2NUM(RARRAY_LEN(locs));
+}

@@ -169,6 +169,11 @@ pub struct MonorubyErr {
     /// materialising a fresh one, preserving the object's identity and
     /// its instance variables (CRuby `raise exc` re-raises `exc` itself).
     pub original: Option<Value>,
+    /// Set once `:raise` has been announced for this exception (or must
+    /// not be): the internal re-raise that carries it out of an `ensure`
+    /// or past the `rescue` clauses that did not match is the same raise
+    /// going on (`builtins/tracepoint.rs`).
+    pub(crate) raise_traced: bool,
     /// An explicitly given `cause:` keyword (`Some(nil)` for `cause: nil`).
     /// When set, `take_ex_obj` records it as the exception's cause and
     /// suppresses the implicit `$!` chaining.
@@ -270,6 +275,7 @@ impl MonorubyErr {
             message,
             trace: vec![],
             original: None,
+            raise_traced: false,
             explicit_cause: None,
             payload: None,
             raw_message: None,
@@ -384,6 +390,7 @@ impl MonorubyErr {
             message: msg,
             trace,
             original: None,
+            raise_traced: false,
             explicit_cause: None,
             payload: None,
             raw_message: ex.raw_message.clone(),
@@ -416,6 +423,7 @@ impl MonorubyErr {
             message: msg,
             trace: vec![(Some((loc, sourceinfo)), func_id, None)],
             original: None,
+            raise_traced: false,
             explicit_cause: None,
             raw_message: None,
             payload: None,
