@@ -62,6 +62,7 @@ impl Codegen {
     }
 
     fn class_def_sub(&mut self) {
+        let leave = self.jit.label();
         self.vm_handle_error();
         // Save r15 below the pc so the cont-frame slot (CFP+24 of the
         // classdef frame created inside call_funcdata below) holds the
@@ -79,7 +80,11 @@ impl Codegen {
             movq rdi, rbx;  // &mut Executor
             movq rsi, r12;  // &mut Globals
             movq rax, (runtime::enter_classdef);
-            call rax; // rax <- &FuncData
+            call rax; // rax <- Option<&FuncData>
+            // None: a `:class` hook raised. Leave as a body that raised
+            // does.
+            testq rax, rax;
+            jeq  leave;
 
             movq r13, rax;
             movq rdi, [r13 + (FUNCDATA_META)];
@@ -94,18 +99,20 @@ impl Codegen {
         self.call_funcdata();
         // pop class context.
         monoasm!( &mut self.jit,
-            movq r15, rax;
+        leave:
+            movq rdx, rax; // the body's result, None if it raised
             movq rdi, rbx; // &mut Interp
             movq rsi, r12; // &mut Globals
             movq rax, (runtime::exit_classdef);
-            call rax;
-            movq rax, r15;
+            call rax; // rax <- the result, None if an `:end` hook raised
         );
         monoasm! { &mut self.jit,
             popq r13;
             addq r13, 16;
             popq r15;
         };
+        // An `:end` hook runs Ruby, which can move this frame to the heap.
+        self.restore_lfp();
         self.vm_handle_error();
         self.vm_store_r15(GP::Rax);
         self.fetch_and_dispatch();

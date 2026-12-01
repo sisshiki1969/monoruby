@@ -105,8 +105,9 @@ impl Codegen {
     /// func_id is read from `[pc+12]`.
     pub(in crate::codegen) fn a64_class_def_run(&mut self) {
         let skip = self.jit.label();
+        let leave = self.jit.label();
         let raise = self.entry_raise.clone();
-        // enter_classdef(vm, globals, func_id, self) -> &FuncData
+        // enter_classdef(vm, globals, func_id, self) -> Option<&FuncData>
         monoasm_arm64!(&mut self.jit,
             ldr w2, [x(PC.0), #(12)];  // func_id
             mov x3, x25;
@@ -119,6 +120,9 @@ impl Codegen {
             sub sp, sp, #(16);
             str x(PC.0), [sp];
             str x(ACC.0), [sp, #(8)];
+        // None (x0 is still the answer): a `:class` hook raised. Leave as
+        // a body that raised does.
+            cbz x0, leave;
         // frame setup: zero outer/svar/block; self = class; meta.
             mov x12, (0);
             stur x12, [sp, #(-((RSP_LOCAL_FRAME + LFP_OUTER) as i32))];
@@ -139,15 +143,17 @@ impl Codegen {
             blr x10;  // x0 = class body result
             ldur x10, [sp, #(-(RSP_CFP as i32))];
             str x10, [x(EXEC.0), #(EXECUTOR_CFP as u32)];
-        // restore caller LFP from its own frame (x29-relative)
-            ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];
-            mov x25, x0;  // save result across exit_classdef
-        // exit_classdef(vm, globals)
+            leave:
+        // exit_classdef(vm, globals, result) -> the result, None if the
+        // body or an `:end` hook raised
+            mov x2, x0;
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             mov x9, (runtime::exit_classdef as *const () as u64);
             blr x9;
-            mov x0, x25;  // restore result
+        // restore caller LFP from its own frame (x29-relative): after the
+        // hook, which runs Ruby and can move the frame to the heap
+            ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];
         // pop cont frame: restore PC + ACC
             ldr x(PC.0), [sp];
             ldr x(ACC.0), [sp, #(8)];

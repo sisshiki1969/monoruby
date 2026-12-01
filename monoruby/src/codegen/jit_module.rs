@@ -132,6 +132,7 @@ pub(super) extern "C" fn handle_error(
                 let dest = pc + (1 + disp as isize);
                 return ErrorReturn::goto(dest);
             }
+            let pc_ptr = pc;
             let pc = pc - bc_base;
             let mut lfp = vm.cfp().lfp();
             let iseq_id = *info;
@@ -267,6 +268,19 @@ pub(super) extern "C" fn handle_error(
             let loc = info.sourcemap[pc.to_usize()];
             let fid = info.func_id();
             vm.push_error_location(loc, sourceinfo, fid, lfp.self_val());
+            // `:raise`, on the first frame the exception reaches. The hook
+            // runs Ruby: it can move this frame to the heap (`tp.binding`,
+            // the debug inspector) and it can raise, which replaces the
+            // pending exception by one that left the hook in this frame.
+            if globals.trace.events & crate::builtins::tracepoint::event::RAISE != 0 {
+                let replaced = crate::builtins::tracepoint::raise(vm, globals, Some(pc_ptr));
+                lfp = vm.cfp().lfp();
+                if replaced {
+                    let sourceinfo = globals.store[iseq_id].sourceinfo.clone();
+                    vm.push_error_location(loc, sourceinfo, fid, lfp.self_val());
+                }
+            }
+            let info = &globals.store[iseq_id];
             // Fatal errors (Rust panics caught at an `extern "C"` boundary)
             // must never be caught by `rescue`, and we also skip `ensure`
             // since the interpreter/VM state may be inconsistent after a
@@ -323,6 +337,13 @@ pub(super) extern "C" fn handle_error(
             let mut err = vm.take_error();
             crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, meta.func_id());
             vm.set_error(err);
+            // `:raise` for an exception a native method raised: CRuby
+            // announces it in the C frame. The raise machinery and the
+            // invocation trampolines have no frame there, so the event
+            // waits for the frame that called them.
+            if globals.trace.events & crate::builtins::tracepoint::event::RAISE != 0 {
+                crate::builtins::tracepoint::builtin_raised(vm, globals, meta.func_id());
+            }
         }
         _ => unreachable!(),
     }

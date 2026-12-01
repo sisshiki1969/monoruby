@@ -512,6 +512,9 @@ extern "C" fn ext_method_trampoline(
             let mut err = vm.take_error();
             crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, fid);
             vm.set_error(err);
+            if globals.trace.events & crate::builtins::tracepoint::event::RAISE != 0 {
+                crate::builtins::tracepoint::builtin_raised(vm, globals, fid);
+            }
             None
         }
     }

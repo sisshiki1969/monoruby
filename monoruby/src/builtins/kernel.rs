@@ -1753,7 +1753,7 @@ fn location_base_label_of(
 /// `instance_exec` or `Integer#times`-style cfuncs, which do appear.
 /// `Method#call` is left off as well, which CRuby does show: the JIT
 /// compiles it in place with no frame, and the two tiers have to agree.
-fn is_transparent_native_frame(globals: &Globals, func_id: FuncId) -> bool {
+pub(crate) fn is_transparent_native_frame(globals: &Globals, func_id: FuncId) -> bool {
     let info = &globals.store[func_id];
     if info.is_iseq().is_some() {
         return false;
@@ -1823,7 +1823,7 @@ pub(crate) fn native_call_site(
 /// before raising (`rb_vm_pop_cfunc_frame`), so an explicit
 /// `Object.const_missing(:Zork)` starts its backtrace at the caller,
 /// as a missing constant does.
-fn is_raise_like(globals: &Globals, func_id: FuncId) -> bool {
+pub(crate) fn is_raise_like(globals: &Globals, func_id: FuncId) -> bool {
     let info = &globals.store[func_id];
     info.is_iseq().is_none()
         && info.name().is_some_and(|n| {
@@ -5133,6 +5133,22 @@ fn calling_method_name(
     let called = method_frame(caller, outer)
         .and_then(|f| called_entry(&globals.store, f, outer.self_val(), name));
     Value::symbol(called.map_or(name, pick))
+}
+
+///
+/// `(method_id, callee_id)` of the method running in the frame `cfp`, a
+/// native or a Ruby one (`TracePoint#method_id` / `#callee_id`). `None`
+/// outside a method.
+///
+pub(crate) fn frame_method_names(store: &Store, cfp: Cfp) -> Option<(IdentId, IdentId)> {
+    if cfp.lfp().meta().is_native() {
+        let name = store[cfp.lfp().func_id()].name()?;
+        return Some((name, name));
+    }
+    let (outer, name) = enclosing_method(store, cfp)?;
+    let called =
+        method_frame(cfp, outer).and_then(|f| called_entry(store, f, outer.self_val(), name));
+    Some((name, called.map_or(name, |(dispatched, _)| dispatched.name)))
 }
 
 /// The control frame that owns the method body `outer` — for a block,

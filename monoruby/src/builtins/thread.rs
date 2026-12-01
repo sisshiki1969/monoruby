@@ -896,7 +896,9 @@ fn thread_join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
     }
     // A thread that terminated with an exception re-raises it in the
     // joiner (CRuby).
-    if let Some(err) = self_.exception.clone() {
+    if let Some(mut err) = self_.exception.clone() {
+        // A raise of its own in this thread, as far as `:raise` goes.
+        err.raise_traced = false;
         return Err(err);
     }
     Ok(self_.as_val())
@@ -914,7 +916,8 @@ fn thread_value(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodeP
     let self_ = Thread::new(lfp.self_val());
     join(vm, globals, self_, None)?;
     let inner = &*self_;
-    if let Some(err) = inner.exception.clone() {
+    if let Some(mut err) = inner.exception.clone() {
+        err.raise_traced = false;
         return Err(err);
     }
     Ok(inner.result.unwrap_or_default())

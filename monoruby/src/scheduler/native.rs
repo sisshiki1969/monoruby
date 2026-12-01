@@ -519,7 +519,18 @@ fn run_body(globals: &mut Globals, mut thread: Thread) {
     // The outcome is handed to the exit hook as the result word, or 0
     // with the error pending on the executor, where the hook keeps it
     // rooted while it runs Ruby (#1880).
-    let ret = match handle.invoke_proc(globals, proc, &args) {
+    // `:thread_begin`, in the new thread before its body. A hook that
+    // raises ends the thread with that exception, the body not run.
+    let begun = if globals.trace.events & crate::builtins::tracepoint::event::THREAD_BEGIN != 0 {
+        crate::builtins::tracepoint::thread_event(
+            handle,
+            globals,
+            crate::builtins::tracepoint::event::THREAD_BEGIN,
+        )
+    } else {
+        Ok(())
+    };
+    let ret = match begun.and_then(|()| handle.invoke_proc(globals, proc, &args)) {
         Ok(v) => v.id(),
         Err(err) => {
             handle.set_error(err);

@@ -587,6 +587,19 @@ pub struct Executor {
     /// whoever its termination returns to (`rb_fiber_terminate`), as the
     /// value of the switch that brought it back.
     switch_value: Value,
+    /// The events whose hooks are running in this context, innermost
+    /// last (`builtins/tracepoint.rs`): more than one only inside a
+    /// `TracePoint.allow_reentry` block.
+    pub(crate) trace_args: Vec<crate::builtins::tracepoint::TraceArg>,
+    /// Set while a `TracePoint` hook runs in this context: no event is
+    /// raised from inside one, and the hook's `TracePoint` answers for
+    /// the last of [`Self::trace_args`].
+    pub(crate) trace_active: bool,
+    /// The class / module bodies being run in this context, innermost
+    /// last: what `runtime::exit_classdef` needs of the body
+    /// `enter_classdef` entered, for `:end`. `None` for a body that
+    /// raises no event (`class << obj`).
+    pub(crate) classdef_bodies: Vec<Option<FuncId>>,
 }
 
 impl std::default::Default for Executor {
@@ -639,6 +652,9 @@ impl std::default::Default for Executor {
             thread_root: None,
             root_fiber_obj: None,
             inherited_storage: None,
+            trace_args: Vec::new(),
+            trace_active: false,
+            classdef_bodies: Vec::new(),
         }
     }
 }
@@ -723,6 +739,9 @@ impl alloc::GC<RValue> for Executor {
         }
         for err in &self.held_errors {
             err.mark(alloc);
+        }
+        for arg in &self.trace_args {
+            arg.mark(alloc);
         }
     }
 }

@@ -18,6 +18,7 @@ impl Codegen {
         let lfp = GP::R14.a64().0; // x22
         let f_enter = runtime::enter_classdef as *const () as u64;
         let f_exit = runtime::exit_classdef as *const () as u64;
+        let leave = self.jit.label();
         // x25 <- self (callee-saved, survives the C calls). enter_classdef(
         // vm, globals, func_id, self) -> x0 = &FuncData; saved in x26.
         monoasm_arm64!(&mut self.jit,
@@ -30,7 +31,10 @@ impl Codegen {
             mov x9, (f_enter);
             blr x9;
             ldr x30, [sp], #16;
-            mov x26, x0;                                  // &FuncData
+            mov x26, x0;                                  // Option<&FuncData>
+            // None (x0 is still the answer): a `:class` hook raised. Leave
+            // as a body that raised does.
+            cbz x0, leave;
             // callee block/method frame fields below sp.
             mov x12, (0u64);
             ldr x10, [x26, #(FUNCDATA_META as u32)];
@@ -59,16 +63,17 @@ impl Codegen {
         if let Some(off) = dst_off {
             self.a64_frame_store(0, lfp, off);
         }
-        // pop class context: exit_classdef(vm, globals), preserving the result.
+        // pop class context: exit_classdef(vm, globals, result) -> the
+        // result, None if the body or an `:end` hook raised.
         monoasm_arm64!(&mut self.jit,
-            mov x25, x0;
+            leave:
+            mov x2, x0;
             mov x0, x19;
             mov x1, x20;
             str x30, [sp, #-16]!;
             mov x9, (f_exit);
             blr x9;
             ldr x30, [sp], #16;
-            mov x0, x25;
         );
         // Reload the pool (clobbered by the class body + exit_classdef) and pop
         // the save area before the final HandleError branch.

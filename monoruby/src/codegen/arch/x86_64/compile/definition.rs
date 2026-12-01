@@ -110,6 +110,7 @@ impl Codegen {
     }
 
     fn jit_class_def_sub(&mut self, func_id: FuncId, dst: Option<SlotId>, error: &DestLabel) {
+        let leave = self.jit.label();
         monoasm! { &mut self.jit,
             movq r15, rax; // r15 <- self
             movq rcx, rax; // rcx <- self
@@ -117,7 +118,11 @@ impl Codegen {
             movq rdi, rbx;  // &mut Executor
             movq rsi, r12;  // &mut Globals
             movq rax, (runtime::enter_classdef);
-            call rax; // rax <- &FuncData
+            call rax; // rax <- Option<&FuncData>
+            // None: a `:class` hook raised. Leave as a body that raised
+            // does.
+            testq rax, rax;
+            jeq  leave;
 
             movq r8, rax;
             movq rdi, [r8 + (FUNCDATA_META)];
@@ -133,12 +138,12 @@ impl Codegen {
         self.store_rax(dst);
         // pop class context.
         monoasm! { &mut self.jit,
-            movq r13, rax;
+        leave:
+            movq rdx, rax; // the body's result, None if it raised
             movq rdi, rbx; // &mut Interp
             movq rsi, r12; // &mut Globals
             movq rax, (runtime::exit_classdef);
-            call rax;
-            movq rax, r13;
+            call rax; // rax <- the result, None if an `:end` hook raised
         }
         self.handle_error(&error);
     }
