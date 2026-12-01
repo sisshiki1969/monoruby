@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-aa5df601.js";
+            window.path_to_searchindex_js = "searchindex-74e446aa.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3232,8 +3232,12 @@ ruby/spec が ~15,000 本 / ~300MB を吐いてタイムアウトした
 と <code>jit_compile_loop</code> が <code>Store::trace_level</code> を見る）。フックが全部外れれば
 表とヒントを戻し、コードは温まり直してコンパイルされる。フックが無効な限り
 コストがゼロという点でも BOP と同型である。</p>
-<p>例外の送出・クラス本体の出入り・スレッドの開始と終了のイベントは JIT の
-コードを通らない遅い経路で上がるので、この不変条件に関わらない。
+<p>例外の送出・クラス本体の出入り・スレッドの開始と終了・<code>eval</code> / <code>require</code> の
+コンパイル（<code>:script_compiled</code>）のイベントは JIT のコードを通らない遅い経路で
+上がるので、この不変条件に関わらない。<code>:fiber_switch</code> も関わらないが、こちらは
+理由が違う: JIT がフレーム無しで展開する <code>Fiber.yield</code> は、切り替えスタブから
+戻った所で <code>Globals::trace.events</code> のビットを<strong>実行時に見る</strong>（不変条件に
+せず、検査を 1 つ持つ。<code>doc/tracepoint.md</code> §4.11）。
 <code>Kernel#set_trace_func</code> は今もハンドラを受け取って返すだけのスタブ
 （<code>monoruby/builtins/kernel.rb</code>）で、<code>:c_call</code> / <code>:c_return</code> は未実装
 （<code>enable</code> で <code>NotImplementedError</code>）。</p>
@@ -6123,8 +6127,8 @@ GC-complete。</li>
 </ul>
 <h2 id="4-thread-api-の実装状況"><a class="header" href="#4-thread-api-の実装状況">4. Thread API の実装状況</a></h2>
 <p>ネイティブ(<code>builtins/thread.rs</code>、<code>init</code>):
-<code>Thread.new/start/fork</code>(カーネルスレッドを起動し、生成直後の <code>Thread.pass</code> で
-最初のタイムスライスを渡す)、<code>Thread.current/main/list/pass/stop</code>、
+<code>Thread.new/start/fork</code>(カーネルスレッドを起動して GVL の待ち行列に並べる。起動側は
+走り続け、最初のタイムスライスは起動側のブロック・pass・プリエンプトで渡る)、<code>Thread.current/main/list/pass/stop</code>、
 <code>Thread.kill(th)</code> / <code>Thread.exit</code>、<code>Thread.handle_interrupt</code> / <code>Thread.pending_interrupt?</code>、
 <code>#join(timeout)</code> / <code>#value</code>(終了例外を再 raise)、<code>#status</code>(“run” / “sleep” / false / nil)、
 <code>#alive?</code> / <code>#stop?</code>、<code>#wakeup</code> / <code>#run</code> / <code>#__wakeup_permit</code>(§5)、
@@ -6521,8 +6525,10 @@ thread+IO の各パターン、IO.select エッジ、fiber-local / thread-variab
 <li><code>Thread#initialize</code> → <code>scheduler::spawn</code> → <code>native::spawn</code>: GVL に <code>register</code>
 し、<code>Parker</code> を作り、<code>std::thread::Builder</code>(8 MiB スタック)でカーネルスレッドを
 起動。起動側は新スレッドが <strong>GVL の待ち行列に並ぶまで</strong> spin(<code>Gvl::is_waiting</code>)
-してから戻る。続く <code>Thread.pass</code> = <code>Gvl::yield_now</code> が新スレッドへロックを
-渡すので、生成直後に本体が最初の park まで走る。</li>
+してから戻る。GVL は起動側が持ったまま(CRuby と同じ、#2345):新スレッドの
+本体は起動側が次にブロックする・<code>Thread.pass</code> する・プリエンプトされる時点で
+初めて走るので、<code>Thread.new</code> の直後に <code>report_on_exception = false</code> などを
+設定できる。待ち行列に並び終えているので、その時点のロックは確実に新スレッドへ渡る。</li>
 <li>カーネルスレッド側(<code>thread_main</code>): <code>vm::adopt</code> で起動側の <code>Vm</code> を自分の
 <code>CURRENT</code> にし、<code>poll_flag::adopt</code> でポールワードを共有し、非同期シグナルを
 <code>pthread_sigmask</code> でブロック(→ プロセス向けシグナルはカーネルが main に配る)。
