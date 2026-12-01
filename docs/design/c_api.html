@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-87757c54.js";
+            window.path_to_searchindex_js = "../searchindex-fbb6a49c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1603,6 +1603,63 @@ monoruby の <code>gem install</code> でビルドでき、bindex と debug_insp
 <li><strong>未実装</strong>: <code>rb_profile_frames</code> の系列、<code>rb_add_event_hook</code> /
 <code>rb_remove_event_hook</code> の系列、<code>rb_postponed_job_*</code>（§3.16 のスタブ）。</li>
 </ul>
+<h3 id="331-rubyconfigh-を-cruby-の答えに揃える段階-23"><a class="header" href="#331-rubyconfigh-を-cruby-の答えに揃える段階-23">3.31 <code>ruby/config.h</code> を CRuby の答えに揃える（段階 23）</a></h3>
+<p>CRuby の <code>ruby/config.h</code> は configure がホストごとに書く約 490 個の
+<code>#define</code> で、層の config.h には <code>DLEXT</code> / <code>SOEXT</code>（#2333）を含めて 70 個ほど
+しかなかった（#2324）。拡張は <code>HAVE_*</code> や <code>NUM2MODET</code>・<code>rb_pid_t</code>・
+<code>NOINLINE</code> などを自前で確かめずに使うので、無い名前はコンパイルエラーか、
+CRuby と違うコードパスになる。</p>
+<ul>
+<li><strong>出どころ</strong>: CRuby 4.0 の x86_64-linux（4.0.9 のソースから）、
+aarch64-linux と arm64-darwin（Homebrew の 4.0.10 の bottle）の config.h。
+一つのヘッダで全ホストに答える:
+<ul>
+<li>ヘッダの <code>HAVE_*_H</code> は <code>__has_include</code>（このホストの答え）。CRuby が
+Linux だけ / macOS だけで探すヘッダはそこでだけ探す
+（<code>execinfo.h</code> は glibc にもあるが CRuby の Linux 版は定義しない）。</li>
+<li>型・関数の <code>HAVE_*</code> は CRuby のその OS での答え。glibc 2.17 より新しい
+関数（<code>getrandom</code>、<code>copy_file_range</code>、<code>statx</code>、<code>arc4random_buf</code>、
+librt から移った <code>timer_create</code> など）は出た版で <code>__GLIBC_PREREQ</code> を見る。
+答えの無い libc（musl など）はヘッダと型だけ。</li>
+<li>コンパイラの組み込み（<code>__builtin_*_overflow_p</code>、<code>__optimize__</code> 属性）は
+gcc だけ、関数の alias は Mach-O 以外だけ。無いときの <code>FUNC_MINIMIZED</code> /
+<code>RUBY_ALIAS_FUNCTION_TYPE</code> などは attributes.h の代替定義で、clang で
+ビルドされた macOS の CRuby と同じ展開になる。CRuby の答えは CRuby を
+ビルドしたコンパイラのものなので、Linux で clang を使って拡張を作ると
+ここだけ gcc 製の CRuby と違う（clang に無いものを約束しない）。</li>
+<li><code>HAVE_STDBOOL_H</code> は定義するがテストでは比べない。configure を作った
+autoconf の版で有無が変わる（リリース tarball からの 4.0.9 にはあり、
+ruby/setup-ruby の 4.0.9 には無い）。</li>
+<li>型の変換（<code>NUM2MODET</code>・<code>DEVT2NUM</code>・<code>RLIM2NUM</code>・<code>OFFT2NUM</code>・<code>CLOCKID2NUM</code>
+と <code>PRI_*_PREFIX</code>・<code>SIGNEDNESS_OF_*</code>）は OS ごと（macOS の <code>mode_t</code> は
+unsigned short、<code>dev_t</code> は int、<code>off_t</code> / <code>rlim_t</code> は long long）。
+ruby.h の重複していた定義（<code>PIDT2NUM</code>、<code>rb_pid_t</code> の typedef、
+<code>PRI_64_PREFIX</code> が常に <code>"l"</code> だったもの）はこちらに移した。</li>
+<li>属性マクロは拡張から見える CRuby の値、つまり
+<code>ruby/backward/2/attributes.h</code> が上書きした後の展開
+（<code>ALWAYS_INLINE(x)</code> は <code>inline</code> を含む、<code>DEPRECATED_BY</code> は <code>"by: "</code>）。</li>
+</ul>
+</li>
+<li><strong>入れないもの</strong>: libruby を表す名前。<code>HAVE_LIB*</code>（libruby がリンクする
+ライブラリ）、Linux の <code>crypt</code>（libcrypt にあり monoruby はリンクしない）、
+CRuby のソースを指す <code>THREAD_IMPL_H</code> / <code>COROUTINE_H</code> /
+<code>STACK_END_ADDRESS</code> / <code>SPT_TYPE</code> / <code>RB_DEFAULT_PARSER</code>。<code>USE_YJIT</code> /
+<code>USE_ZJIT</code> / <code>USE_MODULAR_GC</code> は 0。</li>
+<li><strong>順序</strong>: CRuby と同じく ruby.h は config.h を最初に（<code>RUBY_EXTCONF_H</code> より
+前、システムヘッダより前に）読む。config.h の feature-test マクロ
+（<code>_GNU_SOURCE</code>、<code>_DARWIN_C_SOURCE</code> など。<code>#ifndef</code> で囲んである）が
+システムヘッダに効くので、<code>HAVE_PIPE2</code> / <code>HAVE_MEMRCHR</code> が約束する宣言が
+見える。<code>ruby/st.h</code> と <code>ruby/assert.h</code> も config.h から始める。</li>
+<li><strong><code>RUBY_PLATFORM</code></strong>: build.rs がインストール先に
+<code>include/ruby/monoruby_platform.h</code> を書き、インタプリタの <code>RUBY_PLATFORM</code>
+（macOS の Darwin の版を含む）と同じ文字列にする。無いとき（ソース木を
+直接 <code>-I</code> したとき）は <code>globals::ruby_platform</code> の既定値。</li>
+<li><strong>テスト</strong>: <code>tests/capi/capi_config.{c,rb}</code> が CRuby の config.h の名前
+（上の除外を除く約 480 個）の展開、型の大きさ・符号・変換、属性マクロの
+使い方、feature-test マクロで見える宣言（<code>memrchr</code>・<code>pipe2</code>・
+<code>getresuid</code>・<code>major</code>）を CRuby と比較する。gcc の x86_64-linux では
+完全に一致する。</li>
+</ul>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
@@ -1676,6 +1733,7 @@ monoruby の <code>gem install</code> でビルドでき、bindex と debug_insp
 <tr><td>20</td><td>Proc / Fiber / Thread / 例外 / IO / GC / プロセスの関数、<code>rb_str_format</code>・<code>rb_enumeratorize_with_size</code>・<code>rb_class_new</code>・<code>rb_define_class</code> の検査・<code>rb_undef_method</code>・<code>rb_define_const</code> の直し</td><td>済（§3.28、<code>tests/capi/capi_procio.c</code>、ruby/spec <code>optional/capi</code> 1359 → 1422 通過）</td></tr>
 <tr><td>21</td><td>CRuby の <code>ext/digest</code> を層でビルドして同梱（<code>ext/digest</code> crate と Ruby 実装を削除）、入れ子の拡張（<code>digest/md5.so</code>）の解決とインストール、拡張をまたぐ Data、<code>RUBY</code> マクロ</td><td>済（§3.29、ruby/spec <code>library/digest</code> 全通過）</td></tr>
 <tr><td>22</td><td><code>ruby/debug.h</code>: TracePoint の C API（<code>rb_tracepoint_*</code>、<code>rb_tracearg_*</code>）、debug inspector（<code>rb_debug_inspector_*</code>）、<code>RUBY_EVENT_*</code></td><td>済（§3.30、<code>tests/capi/capi_trace.c</code>、bindex / debug_inspector / debug の拡張がビルド可、#2325）</td></tr>
+<tr><td>23</td><td><code>ruby/config.h</code> を CRuby 4.0 の答えに揃える（<code>HAVE_*</code>、型の変換と <code>PRI_*</code>、属性マクロ、feature-test マクロ、<code>RUBY_PLATFORM</code>）</td><td>済（§3.31、<code>tests/capi/capi_config.c</code>、#2324）</td></tr>
 </tbody>
 </table>
 </div>
