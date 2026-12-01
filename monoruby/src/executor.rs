@@ -2018,6 +2018,12 @@ impl Executor {
             ),
             // `Bundler.setup` ends `require`'s installed-gem fallback.
             ("/bundler/runtime.rb", "monoruby_hooks/bundler_runtime.rb"),
+            // `Bundler.setup` keeps the host's standard library out of
+            // the children's `RUBYLIB`.
+            (
+                "/bundler/shared_helpers.rb",
+                "monoruby_hooks/bundler_shared_helpers.rb",
+            ),
             // error_highlight's `RubyVM::AbstractSyntaxTree`
             // (`monoruby_hooks/error_highlight.rb`).
             (
