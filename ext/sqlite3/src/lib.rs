@@ -20,7 +20,6 @@
 use libsqlite3_src as sq;
 use monoruby_ext::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -231,6 +230,10 @@ struct DbHandle {
     /// `GROUP BY` keeps one entry per group in flight at a time, or all
     /// of them at once when SQLite groups by hash.
     aggregates: Vec<Option<Value>>,
+    /// The handler `busy_handler` installed, if any. Boxed so the address
+    /// SQLite holds as the handler's argument stays put; the block is
+    /// rooted through it by `mark`.
+    busy: Option<Box<BusyEntry>>,
 }
 
 native!(DbHandle, "SQLite3::Database", |h, m| {
@@ -240,10 +243,27 @@ native!(DbHandle, "SQLite3::Database", |h, m| {
     for a in h.aggregates.iter().flatten() {
         m.mark(*a);
     }
+    if let Some(b) = &h.busy {
+        m.mark(b.handler);
+    }
 });
+
+impl DbHandle {
+    /// Take the busy handler off the connection and drop it, before the
+    /// connection goes away: `close_v2` with statements still open
+    /// leaves a zombie that could otherwise call a freed entry.
+    fn clear_busy(&mut self) {
+        if self.busy.take().is_some() && !self.db.is_null() {
+            // SAFETY: a live connection; removing the handler touches no
+            // file and cannot fail.
+            unsafe { sq::sqlite3_busy_handler(self.db, None, std::ptr::null_mut()) };
+        }
+    }
+}
 
 impl Drop for DbHandle {
     fn drop(&mut self) {
+        self.clear_busy();
         if !self.db.is_null() {
             // SAFETY: our own connection. `close_v2` defers the free when
             // statements are still open, so the GC order does not matter.
@@ -604,6 +624,7 @@ fn sqlcipher_p(_: &mut Ctx, _: Value, _: &[Value], _: Block) -> Result<Value> {
 fn set_db(ctx: &mut Ctx, this: Value, db: *mut sq::sqlite3) -> Result<()> {
     match ctx.native::<DbHandle>(this) {
         Some(h) => {
+            h.clear_busy();
             h.db = db;
             Ok(())
         }
@@ -613,6 +634,7 @@ fn set_db(ctx: &mut Ctx, this: Value, db: *mut sq::sqlite3) -> Result<()> {
                 db,
                 funcs: vec![],
                 aggregates: vec![],
+                busy: None,
             },
         ),
     }
@@ -692,6 +714,7 @@ fn db_close(ctx: &mut Ctx, this: Value, _: &[Value], _: Block) -> Result<Value> 
     }
     // Clear the handle *before* releasing the GVL: the object must not be
     // closed twice if another thread reaches `close` while this one waits.
+    h.clear_busy();
     let db = std::mem::replace(&mut h.db, std::ptr::null_mut());
     h.funcs.clear();
     // `close_v2` never fails for a live handle; with statements still open
@@ -719,25 +742,106 @@ fn db_encoding(ctx: &mut Ctx, this: Value, _: &[Value], _: Block) -> Result<Valu
     Ok(ctx.str("UTF-8"))
 }
 
-/// Database#busy_timeout=(ms) -> nil
+/// Database#busy_timeout=(ms) -> self
+///
+/// SQLite's own sleeping handler replaces whatever `busy_handler` had
+/// installed, so the block is dropped too. The C extension answers self,
+/// which is what the `busy_timeout(ms)` spelling returns.
 fn db_busy_timeout_assign(ctx: &mut Ctx, this: Value, args: &[Value], _: Block) -> Result<Value> {
     let db = db_of(ctx, this)?;
     let ms = ctx.int(args[0])? as c_int;
     // SAFETY: a live connection.
     let rc = unsafe { sq::sqlite3_busy_timeout(db, ms) };
+    // The handler is gone from SQLite now; release the entry it held.
+    db_handle(ctx, this)?.busy = None;
     check(ctx, db, rc)?;
-    Ok(Value::nil())
+    Ok(this)
 }
 
-/// Database#busy_handler(&block) -> nil
+/// What SQLite hands `busy_invoke`: the connection, to find the step
+/// that is waiting, and the object to `call`.
+struct BusyEntry {
+    db: *mut sq::sqlite3,
+    handler: Value,
+}
+
+/// Database#busy_handler(handler = nil, &block) -> self
 ///
-/// Registering a Ruby block as SQLite's busy callback is not implemented;
-/// the block is remembered (as the previous bridge did) so a program that
-/// sets one still runs, driven by `busy_timeout`.
-fn db_busy_handler(ctx: &mut Ctx, this: Value, _: &[Value], _: Block) -> Result<Value> {
-    db_of(ctx, this)?;
-    ctx.ivar_set(this, "@busy_handler", Value::nil())?;
-    Ok(Value::nil())
+/// Install `handler` (or the block) as SQLite's busy callback: whenever a
+/// lock is held elsewhere, SQLite calls it with the number of times it has
+/// already been called for this lock, and gives up with `SQLITE_BUSY` once
+/// it answers `false` — any other answer retries. No handler (nil and no
+/// block) removes the current one. This is what the gem's
+/// `busy_handler_timeout=`, and so Rails' SQLite adapter, waits with.
+fn db_busy_handler(ctx: &mut Ctx, this: Value, args: &[Value], block: Block) -> Result<Value> {
+    if args.len() > 1 {
+        return Err(ctx.argument_error(format!(
+            "wrong number of arguments (given {}, expected 0..1)",
+            args.len()
+        )));
+    }
+    let db = db_of(ctx, this)?;
+    let mut handler = args.first().copied().unwrap_or(Value::nil());
+    if handler.is_nil() && block.is_given() {
+        handler = ctx.block_to_proc(block)?;
+    }
+    if handler.is_nil() {
+        // Removes `busy_timeout`'s handler too, as in the C extension.
+        // SAFETY: a live connection.
+        let rc = unsafe { sq::sqlite3_busy_handler(db, None, std::ptr::null_mut()) };
+        db_handle(ctx, this)?.busy = None;
+        check(ctx, db, rc)?;
+        return Ok(this);
+    }
+    let entry = Box::new(BusyEntry { db, handler });
+    let p = &*entry as *const BusyEntry as *mut c_void;
+    // Prepares and steps now register themselves (`with_callbacks`), so
+    // the handler can find the interpreter.
+    CALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: a live connection; `entry` stays in the `DbHandle` (at the
+    // same address) until the handler is replaced or removed.
+    let rc = unsafe { sq::sqlite3_busy_handler(db, Some(busy_invoke), p) };
+    // Replacing the old entry only after SQLite stopped pointing at it.
+    db_handle(ctx, this)?.busy = Some(entry);
+    check(ctx, db, rc)?;
+    Ok(this)
+}
+
+/// `xBusy`: SQLite calls this from inside a prepare or step that found
+/// the database locked; nonzero means "try again".
+///
+/// A handler that raises gives up the wait: the exception is stashed on
+/// the step, which answers it in place of the `BusyException` SQLite
+/// reports.
+unsafe extern "C" fn busy_invoke(p: *mut c_void, count: c_int) -> c_int {
+    // SAFETY: the `BusyEntry` registered with this handler, alive while
+    // it is registered. Copied out: the handler may replace itself.
+    let (db, handler) = unsafe {
+        let e = &*(p as *const BusyEntry);
+        (e.db, e.handler)
+    };
+    let Some(state) = current_call(db) else {
+        // Reached from a call this binding does not guard: no interpreter
+        // to re-enter, so give up as if no handler were set.
+        return 0;
+    };
+    // SAFETY: `with_callbacks` keeps it alive for the whole call.
+    let state = unsafe { &mut *state };
+    if state.error.is_some() {
+        return 0;
+    }
+    // SAFETY: the context of the method call running the step.
+    let mut ctx = unsafe { Ctx::from_raw(state.ctx) };
+    match ctx.funcall(handler, "call", &[Value::int(count as i64)], None) {
+        Ok(v) => (v != Value::FALSE) as c_int,
+        Err(_) => {
+            if let Some(ex) = ctx.error_take() {
+                ctx.temp_push(ex);
+                state.error = Some(ex);
+            }
+            0
+        }
+    }
 }
 
 /// Database#last_insert_row_id -> Integer
@@ -866,10 +970,17 @@ fn db_exec_batch(ctx: &mut Ctx, this: Value, args: &[Value], _: Block) -> Result
         }
         let mut stmt: *mut sq::sqlite3_stmt = std::ptr::null_mut();
         let mut tail: *const c_char = std::ptr::null();
-        // SAFETY: a live connection and a NUL-terminated remainder.
-        let rc = unsafe {
-            sq::sqlite3_prepare_v2(db, cur, (end - offset) as c_int, &mut stmt, &mut tail)
-        };
+        // Reading the schema can wait on a lock, so the busy handler may
+        // run here too.
+        let (rc, err) = with_callbacks(ctx, db, this, || {
+            // SAFETY: a live connection and a NUL-terminated remainder.
+            unsafe {
+                sq::sqlite3_prepare_v2(db, cur, (end - offset) as c_int, &mut stmt, &mut tail)
+            }
+        });
+        if let Some(e) = err {
+            return Err(ctx.raise_exception(e));
+        }
         check(ctx, db, rc)?;
         if stmt.is_null() {
             // Only whitespace or a comment was left.
@@ -878,12 +989,9 @@ fn db_exec_batch(ctx: &mut Ctx, this: Value, args: &[Value], _: Block) -> Result
         let guard = StmtHandle { stmt, done: false };
         loop {
             // A user function in this statement reaches the interpreter
-            // through this guard, as in `stmt_step`.
-            let mut call = CallGuard::new(ctx, db, this);
+            // as in `stmt_step`.
             // SAFETY: a live statement.
-            let rc = unsafe { sq::sqlite3_step(stmt) };
-            let err = call.take_error();
-            drop(call);
+            let (rc, err) = with_callbacks(ctx, db, this, || unsafe { sq::sqlite3_step(stmt) });
             if let Some(e) = err {
                 return Err(ctx.raise_exception(e));
             }
@@ -982,36 +1090,56 @@ struct CallState {
     /// The context of the method call the step runs in — valid for the
     /// whole step, callbacks and parks included.
     ctx: *mut MrContext,
-    /// The `SQLite3::Database` this step is running on, so an aggregate
-    /// callback can reach the instance table in its `DbHandle`. Rooted
-    /// for the whole step by whatever is being stepped: the statement
-    /// holds it in `@connection`, and `exec_batch` is a method on it.
-    db_obj: Value,
+    /// The object the call is made on: the `SQLite3::Database`
+    /// (`prepare`, `exec_batch`) or the `SQLite3::Statement` (`step`).
+    /// Rooted for the whole call by the method running it.
+    owner: Value,
+    /// The `SQLite3::Database` behind `owner`, so an aggregate callback
+    /// can reach the instance table in its `DbHandle`. Looked up the
+    /// first time a callback asks: a statement holds it in `@connection`,
+    /// and reading that on every step — most of which call nothing back —
+    /// would cost more than the step's own bookkeeping.
+    db_obj: Option<Value>,
     error: Option<Value>,
 }
 
-thread_local! {
-    /// The step in progress on each connection.
-    ///
-    /// Keyed by connection, and saved-and-restored rather than pushed
-    /// and popped, a leftover of the M:1 thread model, where a callback
-    /// that parked let another thread run on the same OS thread and finish
-    /// its own step first. Nesting on one connection — which SQLite
-    /// allows, and the C extension permits — still works, since the inner
-    /// guard restores the outer on the way out.
-    ///
-    /// Per kernel thread is right under the 1:1 thread model too: SQLite
-    /// calls a function back on the thread that is stepping, so the entry
-    /// a callback looks for is always on its own thread.
-    static CALLS: RefCell<HashMap<usize, *mut CallState>> = RefCell::new(HashMap::default());
+impl CallState {
+    /// The `SQLite3::Database` this call is running on.
+    fn db_obj(&mut self, ctx: &mut Ctx) -> Value {
+        if let Some(v) = self.db_obj {
+            return v;
+        }
+        let v = if ctx.native::<DbHandle>(self.owner).is_some() {
+            self.owner
+        } else {
+            ctx.ivar_get(self.owner, "@connection")
+        };
+        self.db_obj = Some(v);
+        v
+    }
 }
 
-/// Whether any user function has been defined, in any interpreter of
-/// the process.
+thread_local! {
+    /// The calls in progress on this kernel thread, innermost last, each
+    /// with its connection.
+    ///
+    /// A callback finds its call by connection, searching from the
+    /// innermost: nesting on one connection — which SQLite allows, and
+    /// the C extension permits — finds the inner call while it runs and
+    /// the outer one again once it is over. Per kernel thread is right
+    /// under the 1:1 thread model: SQLite calls back on the thread that
+    /// is stepping, so the entry a callback looks for is always on its
+    /// own thread. A short list, not a map: it holds one entry per
+    /// nesting level, and is pushed and popped once per step.
+    static CALLS: RefCell<Vec<(usize, *mut CallState)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether any user function or busy handler has been defined, in any
+/// interpreter of the process.
 ///
 /// `stmt_step` is the hot path — one call per row — and installing a
-/// guard costs an allocation and a map write. Almost no program
-/// defines a function, so the guard is skipped entirely while this
+/// guard costs a push and a pop of `CALLS`. A program that defines
+/// neither never pays for it: the guard is skipped entirely while this
 /// is zero, leaving that path exactly as it was.
 ///
 /// Process-wide, not per thread: a function defined on one Ruby `Thread`
@@ -1020,70 +1148,63 @@ thread_local! {
 /// functions, but nothing tells this counter which ones. Undercounting
 /// would skip a guard a callback needs, so the count is deliberately
 /// never reduced except when a registration fails outright.
-static FUNC_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Make the context reachable from a callback for the duration of a step,
-/// and take back any exception a callback left behind.
-///
-/// `None` when no function is defined: there is then nothing that could
-/// call back, so there is nothing to guard.
-struct CallGuard {
-    inner: Option<CallGuardInner>,
-}
-
-struct CallGuardInner {
-    db: usize,
-    prev: Option<*mut CallState>,
-    state: Box<CallState>,
-}
+static CALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether anything could call back, so a step needs a guard at all.
 fn guard_needed() -> bool {
-    FUNC_COUNT.load(Ordering::Relaxed) != 0
+    CALLBACK_COUNT.load(Ordering::Relaxed) != 0
 }
 
-impl CallGuard {
-    fn new(ctx: &mut Ctx, db: *mut sq::sqlite3, db_obj: Value) -> Self {
-        if !guard_needed() {
-            return Self { inner: None };
+/// Run `f` — a prepare or a step on `db`, made by a method on `owner` —
+/// with the context reachable from a callback, and take back any
+/// exception a callback left behind.
+///
+/// When nothing is defined that could call back, `f` just runs. Otherwise
+/// the state lives in this frame, which stays put for the whole call, so
+/// guarding costs no allocation: one push and one pop of `CALLS`.
+fn with_callbacks<R>(
+    ctx: &mut Ctx,
+    db: *mut sq::sqlite3,
+    owner: Value,
+    f: impl FnOnce() -> R,
+) -> (R, Option<Value>) {
+    if !guard_needed() {
+        return (f(), None);
+    }
+    let mut state = CallState {
+        ctx: ctx.raw(),
+        owner,
+        db_obj: None,
+        error: None,
+    };
+    let p: *mut CallState = &mut state;
+    CALLS.with(|c| c.borrow_mut().push((db as usize, p)));
+    // SQLite's C frames sit between here and every callback, which are
+    // `extern "C"`: a panic aborts rather than unwinding past this point,
+    // so the pop below always runs.
+    let r = f();
+    CALLS.with(|c| {
+        let mut c = c.borrow_mut();
+        // Always the last entry, unless a callback switched fibers in the
+        // middle of a step; removed by identity either way.
+        if let Some(at) = c.iter().rposition(|&(_, q)| std::ptr::eq(q, p)) {
+            c.remove(at);
         }
-        // Boxed so the address stays put however the map grows.
-        let mut state = Box::new(CallState {
-            ctx: ctx.raw(),
-            db_obj,
-            error: None,
-        });
-        let p: *mut CallState = &mut *state;
-        let db = db as usize;
-        let prev = CALLS.with(|c| c.borrow_mut().insert(db, p));
-        Self {
-            inner: Some(CallGuardInner { db, prev, state }),
-        }
-    }
-
-    /// The exception a callback raised during this step, if any.
-    fn take_error(&mut self) -> Option<Value> {
-        self.inner.as_mut().and_then(|i| i.state.error.take())
-    }
+    });
+    (r, state.error)
 }
 
-impl Drop for CallGuard {
-    fn drop(&mut self) {
-        let Some(i) = &self.inner else { return };
-        CALLS.with(|c| {
-            let mut c = c.borrow_mut();
-            match i.prev {
-                Some(p) => c.insert(i.db, p),
-                None => c.remove(&i.db),
-            };
-        });
-    }
-}
-
-/// The step running on `db`, or `None` when SQLite reached a callback
-/// from somewhere this binding does not guard.
+/// The innermost call running on `db`, or `None` when SQLite reached a
+/// callback from somewhere this binding does not guard.
 fn current_call(db: *mut sq::sqlite3) -> Option<*mut CallState> {
-    CALLS.with(|c| c.borrow().get(&(db as usize)).copied())
+    let db = db as usize;
+    CALLS.with(|c| {
+        c.borrow()
+            .iter()
+            .rev()
+            .find(|&&(d, _)| d == db)
+            .map(|&(_, p)| p)
+    })
 }
 
 /// A function argument as Ruby, by the same mapping the row readers use.
@@ -1308,8 +1429,9 @@ unsafe fn aggregate_instance(
     }
     // SAFETY: four bytes SQLite zeroed for us and keeps for this group.
     let slot = unsafe { *slot_ptr };
+    let db_obj = state.db_obj(ctx);
     if slot != 0
-        && let Some(inst) = db_handle(ctx, state.db_obj)?
+        && let Some(inst) = db_handle(ctx, db_obj)?
             .aggregates
             .get(slot as usize - 1)
             .copied()
@@ -1320,7 +1442,7 @@ unsafe fn aggregate_instance(
     // First row of this group: one instance of the proxy class, which
     // holds the caller's `FunctionProxy` as its context.
     let inst = ctx.funcall(klass, "new", &[], None)?;
-    let table = &mut db_handle(ctx, state.db_obj)?.aggregates;
+    let table = &mut db_handle(ctx, db_obj)?.aggregates;
     let index = match table.iter().position(|e| e.is_none()) {
         Some(i) => {
             table[i] = Some(inst);
@@ -1344,7 +1466,8 @@ unsafe fn aggregate_instance(
 unsafe fn release_aggregate(ctx: &mut Ctx, state: &mut CallState, slot_ptr: *mut u32) {
     // SAFETY: the caller's contract; the slot is one-based and non-zero.
     let slot = unsafe { *slot_ptr };
-    if let Some(h) = ctx.native::<DbHandle>(state.db_obj)
+    let db_obj = state.db_obj(ctx);
+    if let Some(h) = ctx.native::<DbHandle>(db_obj)
         && let Some(e) = h.aggregates.get_mut(slot as usize - 1)
     {
         *e = None;
@@ -1480,7 +1603,7 @@ fn db_define_aggregator(ctx: &mut Ctx, this: Value, args: &[Value], _: Block) ->
     // Rooted for as long as SQLite may instantiate it.
     db_handle(ctx, this)?.funcs.push(klass);
     let entry = Box::into_raw(Box::new(FuncEntry { value: klass }));
-    FUNC_COUNT.fetch_add(1, Ordering::Relaxed);
+    CALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: a live connection and a NUL-terminated name; `entry` goes
     // to SQLite, which gives it back to `func_destroy`.
     let rc = unsafe {
@@ -1500,7 +1623,7 @@ fn db_define_aggregator(ctx: &mut Ctx, this: Value, args: &[Value], _: Block) ->
         // `entry` is not ours to free: SQLite runs `xDestroy` on the
         // application data when the registration itself fails, so the
         // box has already been dropped by the time this is reached.
-        FUNC_COUNT.fetch_sub(1, Ordering::Relaxed);
+        CALLBACK_COUNT.fetch_sub(1, Ordering::Relaxed);
         check(ctx, db, rc)?;
     }
     Ok(this)
@@ -1560,8 +1683,8 @@ fn register_function(
         ctx.hash_set(funcs, k, proc_)?;
     }
     let entry = Box::into_raw(Box::new(FuncEntry { value: proc_ }));
-    // From here on `stmt_step` installs a guard: something can call back.
-    FUNC_COUNT.fetch_add(1, Ordering::Relaxed);
+    // From here on `stmt_step` registers itself: something can call back.
+    CALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: a live connection and a NUL-terminated name; `entry` is
     // handed to SQLite, which gives it back to `func_destroy`.
     let rc = unsafe {
@@ -1580,7 +1703,7 @@ fn register_function(
     if rc != sq::SQLITE_OK {
         // As above: a failed registration still runs `xDestroy`, so the
         // box is already gone and freeing it here would double-free.
-        FUNC_COUNT.fetch_sub(1, Ordering::Relaxed);
+        CALLBACK_COUNT.fetch_sub(1, Ordering::Relaxed);
         check(ctx, db, rc)?;
     }
     Ok(this)
@@ -1644,6 +1767,7 @@ fn db_statement_timeout_assign(
 /// process.
 fn db_discard(ctx: &mut Ctx, this: Value, _: &[Value], _: Block) -> Result<Value> {
     if let Some(h) = ctx.native::<DbHandle>(this) {
+        h.clear_busy();
         h.db = std::ptr::null_mut();
         h.funcs.clear();
     }
@@ -1662,11 +1786,22 @@ fn stmt_prepare(ctx: &mut Ctx, this: Value, args: &[Value], _: Block) -> Result<
         CString::new(sql.clone()).map_err(|_| ctx.argument_error("string contains a NUL byte"))?;
     let mut stmt: *mut sq::sqlite3_stmt = std::ptr::null_mut();
     let mut tail: *const c_char = std::ptr::null();
-    // SAFETY: a live connection and a NUL-terminated statement that
-    // outlives the call (SQLite keeps its own copy of the text).
-    let rc = unsafe {
-        sq::sqlite3_prepare_v2(db, buf.as_ptr(), sql.len() as c_int, &mut stmt, &mut tail)
-    };
+    // Preparing reads the schema, which can find the database locked and
+    // call the busy handler.
+    let (rc, err) = with_callbacks(ctx, db, args[0], || {
+        // SAFETY: a live connection and a NUL-terminated statement that
+        // outlives the call (SQLite keeps its own copy of the text).
+        unsafe {
+            sq::sqlite3_prepare_v2(db, buf.as_ptr(), sql.len() as c_int, &mut stmt, &mut tail)
+        }
+    });
+    if let Some(e) = err {
+        if !stmt.is_null() {
+            // SAFETY: just prepared, and never handed out.
+            unsafe { sq::sqlite3_finalize(stmt) };
+        }
+        return Err(ctx.raise_exception(e));
+    }
     if rc != sq::SQLITE_OK {
         // SAFETY: a live connection.
         let msg = unsafe { cstr_to_string(sq::sqlite3_errmsg(db)) }
@@ -1727,23 +1862,13 @@ fn stmt_step(ctx: &mut Ctx, this: Value, _: &[Value], _: Block) -> Result<Value>
     if stmt_handle(ctx, this)?.done {
         return Ok(Value::nil());
     }
-    // A user function reaches the interpreter through this guard, and
-    // leaves an exception on it rather than unwinding through SQLite.
+    // A user function or the busy handler reaches the interpreter
+    // through `with_callbacks`, and leaves an exception there rather than
+    // unwinding through SQLite.
     // SAFETY: a live statement.
     let db = unsafe { sq::sqlite3_db_handle(stmt) };
-    // The statement's connection, which an aggregate callback needs to
-    // reach its instance table. Read only when a callback is possible:
-    // this is one call per row, and an ivar lookup on it is not free.
-    let db_obj = if guard_needed() {
-        ctx.ivar_get(this, "@connection")
-    } else {
-        Value::nil()
-    };
-    let mut guard = CallGuard::new(ctx, db, db_obj);
     // SAFETY: a live statement.
-    let rc = unsafe { sq::sqlite3_step(stmt) };
-    let err = guard.take_error();
-    drop(guard);
+    let (rc, err) = with_callbacks(ctx, db, this, || unsafe { sq::sqlite3_step(stmt) });
     if let Some(e) = err {
         return Err(ctx.raise_exception(e));
     }
