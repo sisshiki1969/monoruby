@@ -22,6 +22,7 @@
 
 #undef RUBY_ASSERT
 #define RUBY_ASSERT(expr) assert(expr)
+#undef NO_SANITIZE /* CRuby's internal/sanitizers.h wrapper; no sanitizer here */
 #define NO_SANITIZE(x, y) y
 #ifndef PUREFUNC
 #define PUREFUNC(x) x

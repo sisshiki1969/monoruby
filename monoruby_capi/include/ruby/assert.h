@@ -2,6 +2,7 @@
 #define RUBY_ASSERT_H 1
 /* CRuby's assertion macros, as they are without RUBY_DEBUG: the checked
  * forms evaluate nothing, RUBY_ASSERT_ALWAYS uses the C library's. */
+#include "ruby/config.h"
 #include <assert.h>
 
 #define RUBY_ASSERT_ALWAYS(expr, ...) assert(expr)

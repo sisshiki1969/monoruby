@@ -35,10 +35,12 @@
 #ifndef MONORUBY_CAPI_RUBY_RUBY_H
 #define MONORUBY_CAPI_RUBY_RUBY_H 1
 
-/* As CRuby's ruby.h and ruby/defines.h: the header mkmf's `create_header`
- * writes (and names with -DRUBY_EXTCONF_H) comes before everything else,
- * so its HAVE_* answers are in force for an extension that does not
- * include it itself. */
+/* As CRuby's ruby/internal/config.h: ruby/config.h (whose feature-test
+ * macros have to precede every system header) and then the header mkmf's
+ * `create_header` writes (and names with -DRUBY_EXTCONF_H) come before
+ * everything else, so their HAVE_* answers are in force for an extension
+ * that does not include them itself. */
+#include "ruby/config.h"
 #ifdef RUBY_EXTCONF_H
 #include RUBY_EXTCONF_H
 #endif
@@ -84,7 +86,6 @@ extern "C" {
 #define RUBY 1
 #endif
 
-#include "ruby/config.h"
 #include "ruby/assert.h"
 
 /* ---- VALUE and ID ----------------------------------------------------- */
@@ -94,9 +95,6 @@ typedef uintptr_t ID;
 typedef intptr_t SIGNED_VALUE;
 typedef uintptr_t st_data_t;
 #define ST_DATA_T_DEFINED
-typedef pid_t rb_pid_t;
-typedef uid_t rb_uid_t;
-typedef gid_t rb_gid_t;
 
 /* ruby/defines.h's stringification helpers. */
 #define STRINGIZE(expr) STRINGIZE0(expr)
@@ -117,12 +115,7 @@ typedef st_data_t st_index_t;
 #define LONG_LONG long long
 #define PRI_INT_PREFIX ""
 #define PRI_LONG_PREFIX "l"
-#define PRI_LL_PREFIX "ll"
-#define PRI_64_PREFIX PRI_LONG_PREFIX
-#define PRI_SIZE_PREFIX "l"
-#define PRI_PTRDIFF_PREFIX "l"
-#define PRI_TIMET_PREFIX "l"
-#define PRI_OFFT_PREFIX "l"
+#define PRI_SHORT_PREFIX "h"
 #define PRIdSIZE PRI_SIZE_PREFIX "d"
 #define PRIiSIZE PRI_SIZE_PREFIX "i"
 #define PRIoSIZE PRI_SIZE_PREFIX "o"
@@ -947,8 +940,6 @@ rb_num2long_inline(VALUE v)
 #define LL2NUM(v) rb_ll2inum(v)
 #define ULL2NUM(v) rb_ull2inum(v)
 #define SIZET2NUM(v) ULONG2NUM(v)
-#define TIMET2NUM(v) LONG2NUM(v)
-#define NUM2TIMET(v) NUM2LONG(v)
 #define SSIZET2NUM(v) LONG2NUM(v)
 #define RB_SSIZE2NUM(v) SSIZET2NUM(v)
 #define RB_SIZE2NUM(v) SIZET2NUM(v)
@@ -965,17 +956,9 @@ rb_num2long_inline(VALUE v)
 #define RB_LL2NUM(v) LL2NUM(v)
 #define RB_ULL2NUM(v) ULL2NUM(v)
 #define RB_NUM2DBL(x) NUM2DBL(x)
-#ifndef PIDT2NUM
-#define PIDT2NUM(v) INT2NUM(v)
-#define NUM2PIDT(v) NUM2INT(v)
-#endif
-#ifndef UIDT2NUM
-#define UIDT2NUM(v) UINT2NUM(v)
-#define NUM2UIDT(v) NUM2UINT(v)
-#define GIDT2NUM(v) UINT2NUM(v)
-#define NUM2GIDT(v) NUM2UINT(v)
-#endif
-#define OFFT2NUM(v) LL2NUM(v)
+/* PIDT2NUM, OFFT2NUM, NUM2MODET and the other conversions of a system
+ * type are ruby/config.h's, as in CRuby. */
+#define USHORT2NUM(v) RB_INT2FIX((unsigned short)(v))
 #define CHR2FIX(x) RB_INT2FIX((long)((x) & 0xff))
 #define NUM2LONG(x) rb_num2long_inline((VALUE)(x))
 #define NUM2ULONG(x) rb_num2ulong((VALUE)(x))
@@ -989,7 +972,6 @@ rb_num2long_inline(VALUE v)
 #define NUM2ULL(x) rb_num2ull((VALUE)(x))
 #define NUM2SIZET(x) ((size_t)NUM2ULONG(x))
 #define NUM2SSIZET(x) ((ssize_t)NUM2LONG(x))
-#define NUM2OFFT(x) ((off_t)NUM2LL(x))
 #define NUM2DBL(x) rb_num2dbl((VALUE)(x))
 #define NUM2CHR(x) rb_num2chr((VALUE)(x))
 #define DBL2NUM(d) rb_float_new(d)

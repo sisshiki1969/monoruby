@@ -1481,6 +1481,61 @@ TracePoint 本体（`doc/tracepoint.md`）と一緒に入れた。設計の詳�
 - **未実装**: `rb_profile_frames` の系列、`rb_add_event_hook` /
   `rb_remove_event_hook` の系列、`rb_postponed_job_*`（§3.16 のスタブ）。
 
+### 3.31 `ruby/config.h` を CRuby の答えに揃える（段階 23）
+
+CRuby の `ruby/config.h` は configure がホストごとに書く約 490 個の
+`#define` で、層の config.h には `DLEXT` / `SOEXT`（#2333）を含めて 70 個ほど
+しかなかった（#2324）。拡張は `HAVE_*` や `NUM2MODET`・`rb_pid_t`・
+`NOINLINE` などを自前で確かめずに使うので、無い名前はコンパイルエラーか、
+CRuby と違うコードパスになる。
+
+- **出どころ**: CRuby 4.0 の x86_64-linux（4.0.9 のソースから）、
+  aarch64-linux と arm64-darwin（Homebrew の 4.0.10 の bottle）の config.h。
+  一つのヘッダで全ホストに答える:
+  - ヘッダの `HAVE_*_H` は `__has_include`（このホストの答え）。CRuby が
+    Linux だけ / macOS だけで探すヘッダはそこでだけ探す
+    （`execinfo.h` は glibc にもあるが CRuby の Linux 版は定義しない）。
+  - 型・関数の `HAVE_*` は CRuby のその OS での答え。glibc 2.17 より新しい
+    関数（`getrandom`、`copy_file_range`、`statx`、`arc4random_buf`、
+    librt から移った `timer_create` など）は出た版で `__GLIBC_PREREQ` を見る。
+    答えの無い libc（musl など）はヘッダと型だけ。
+  - コンパイラの組み込み（`__builtin_*_overflow_p`、`__optimize__` 属性）は
+    gcc だけ、関数の alias は Mach-O 以外だけ。無いときの `FUNC_MINIMIZED` /
+    `RUBY_ALIAS_FUNCTION_TYPE` などは attributes.h の代替定義で、clang で
+    ビルドされた macOS の CRuby と同じ展開になる。CRuby の答えは CRuby を
+    ビルドしたコンパイラのものなので、Linux で clang を使って拡張を作ると
+    ここだけ gcc 製の CRuby と違う（clang に無いものを約束しない）。
+  - `HAVE_STDBOOL_H` は定義するがテストでは比べない。configure を作った
+    autoconf の版で有無が変わる（リリース tarball からの 4.0.9 にはあり、
+    ruby/setup-ruby の 4.0.9 には無い）。
+  - 型の変換（`NUM2MODET`・`DEVT2NUM`・`RLIM2NUM`・`OFFT2NUM`・`CLOCKID2NUM`
+    と `PRI_*_PREFIX`・`SIGNEDNESS_OF_*`）は OS ごと（macOS の `mode_t` は
+    unsigned short、`dev_t` は int、`off_t` / `rlim_t` は long long）。
+    ruby.h の重複していた定義（`PIDT2NUM`、`rb_pid_t` の typedef、
+    `PRI_64_PREFIX` が常に `"l"` だったもの）はこちらに移した。
+  - 属性マクロは拡張から見える CRuby の値、つまり
+    `ruby/backward/2/attributes.h` が上書きした後の展開
+    （`ALWAYS_INLINE(x)` は `inline` を含む、`DEPRECATED_BY` は `"by: "`）。
+- **入れないもの**: libruby を表す名前。`HAVE_LIB*`（libruby がリンクする
+  ライブラリ）、Linux の `crypt`（libcrypt にあり monoruby はリンクしない）、
+  CRuby のソースを指す `THREAD_IMPL_H` / `COROUTINE_H` /
+  `STACK_END_ADDRESS` / `SPT_TYPE` / `RB_DEFAULT_PARSER`。`USE_YJIT` /
+  `USE_ZJIT` / `USE_MODULAR_GC` は 0。
+- **順序**: CRuby と同じく ruby.h は config.h を最初に（`RUBY_EXTCONF_H` より
+  前、システムヘッダより前に）読む。config.h の feature-test マクロ
+  （`_GNU_SOURCE`、`_DARWIN_C_SOURCE` など。`#ifndef` で囲んである）が
+  システムヘッダに効くので、`HAVE_PIPE2` / `HAVE_MEMRCHR` が約束する宣言が
+  見える。`ruby/st.h` と `ruby/assert.h` も config.h から始める。
+- **`RUBY_PLATFORM`**: build.rs がインストール先に
+  `include/ruby/monoruby_platform.h` を書き、インタプリタの `RUBY_PLATFORM`
+  （macOS の Darwin の版を含む）と同じ文字列にする。無いとき（ソース木を
+  直接 `-I` したとき）は `globals::ruby_platform` の既定値。
+- **テスト**: `tests/capi/capi_config.{c,rb}` が CRuby の config.h の名前
+  （上の除外を除く約 480 個）の展開、型の大きさ・符号・変換、属性マクロの
+  使い方、feature-test マクロで見える宣言（`memrchr`・`pipe2`・
+  `getresuid`・`major`）を CRuby と比較する。gcc の x86_64-linux では
+  完全に一致する。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |
@@ -1548,6 +1603,7 @@ TracePoint 本体（`doc/tracepoint.md`）と一緒に入れた。設計の詳�
 | 20 | Proc / Fiber / Thread / 例外 / IO / GC / プロセスの関数、`rb_str_format`・`rb_enumeratorize_with_size`・`rb_class_new`・`rb_define_class` の検査・`rb_undef_method`・`rb_define_const` の直し | 済（§3.28、`tests/capi/capi_procio.c`、ruby/spec `optional/capi` 1359 → 1422 通過） |
 | 21 | CRuby の `ext/digest` を層でビルドして同梱（`ext/digest` crate と Ruby 実装を削除）、入れ子の拡張（`digest/md5.so`）の解決とインストール、拡張をまたぐ Data、`RUBY` マクロ | 済（§3.29、ruby/spec `library/digest` 全通過） |
 | 22 | `ruby/debug.h`: TracePoint の C API（`rb_tracepoint_*`、`rb_tracearg_*`）、debug inspector（`rb_debug_inspector_*`）、`RUBY_EVENT_*` | 済（§3.30、`tests/capi/capi_trace.c`、bindex / debug_inspector / debug の拡張がビルド可、#2325） |
+| 23 | `ruby/config.h` を CRuby 4.0 の答えに揃える（`HAVE_*`、型の変換と `PRI_*`、属性マクロ、feature-test マクロ、`RUBY_PLATFORM`） | 済（§3.31、`tests/capi/capi_config.c`、#2324） |
 
 ## 6. 既知の制約
 
