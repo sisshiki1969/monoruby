@@ -1,3 +1,4 @@
+# monoruby-hidden-ivars: true
 # ffi_c.rb – monoruby replacement for ffi_c.so (the C extension of the ffi gem)
 #
 # When monoruby finds ffi_c.so in the load path it loads this file instead.
@@ -564,12 +565,22 @@ module FFI
 
     def initialize(type_or_address = 0, address = nil)
       if address.nil?
-        addr = type_or_address.respond_to?(:to_i) ? type_or_address.to_i : 0
+        address = type_or_address
         size = 0
       else
         # FFI::Pointer.new(type, address)  – type gives element size
+        size = if type_or_address.is_a?(FFI::Type) || type_or_address.is_a?(Class)
+                 type_or_address.size
+               else
+                 0
+               end
+      end
+      if address.is_a?(FFI::Pointer)
+        # Keeps the memory alive, as ffi's Pointer keeps its rbParent.
+        @__parent = address
+        addr = address.address
+      else
         addr = address.respond_to?(:to_i) ? address.to_i : 0
-        size = type_or_address.is_a?(FFI::Type) ? type_or_address.size : 0
       end
       super(addr, size)
     end
@@ -620,6 +631,8 @@ module FFI
                    type_obj.size
                  elsif type.is_a?(Integer)
                    type  # treat integer as byte count per element
+                 elsif type.respond_to?(:size)
+                   type.size  # an FFI::Struct class, as rbffi_type_size
                  else
                    1
                  end
@@ -660,6 +673,13 @@ module FFI
       else
         ptr
       end
+    end
+
+    # ffi's MemoryPointer.from_string: a NUL-terminated copy of +s+.
+    def self.from_string(s)
+      ptr = new(s.bytesize + 1, 1, false)
+      ptr.put_string(0, s)
+      ptr
     end
 
     def free
@@ -742,8 +762,13 @@ module FFI
   # =========================================================================
   class Function < Pointer
     attr_reader :return_type, :param_types
+    attr_accessor :__function_type # FFI.__callback_for
 
-    def initialize(return_type, param_types, address_or_proc, options = {})
+    def initialize(return_type, param_types, address_or_proc = nil, options = {}, &block)
+      if block
+        options = address_or_proc if address_or_proc.is_a?(Hash)
+        address_or_proc = block
+      end
       @return_type = FFI::Type.find(return_type)
       @param_types = param_types.map { |t| FFI::Type.find(t) }
 
@@ -755,39 +780,45 @@ module FFI
       @ret_code   = @return_type.type_code
 
       if address_or_proc.is_a?(Proc) || address_or_proc.is_a?(Method)
+        # A C function pointer that calls the proc (a libffi closure,
+        # `FFI.__closure_new`); calling the Function goes through C like any
+        # other, as it does with ffi_c.so.
         @callable = address_or_proc
-        super(0)
-      else
-        addr = address_or_proc.respond_to?(:to_i) ? address_or_proc.to_i : 0
-        super(addr)
-        # `___prepare` rejects signatures it cannot serve (too many
-        # arguments, a type code that is only meaningful per call). Those
-        # stay on the general `___call` path rather than becoming an error
-        # at definition time.
-        if addr != 0
-          begin
-            # Fold a `:string` return into the descriptor so the char*-to-
-            # String copy happens inside the same builtin as the call.
-            @returns_string = @return_type.equal?(FFI::Type::STRING)
-            flags = @returns_string ? PREPARE_RETURN_STRING : 0
-            # `attach_function ..., blocking: true` -- run the call with the
-            # GVL released, so a C function that blocks in
-            # the kernel does not freeze every other thread. Costs tens of
-            # microseconds per call, so it is the binding's decision, never a
-            # default.
-            flags |= PREPARE_BLOCKING if options[:blocking]
-            @prepared = Fiddle.___prepare(addr, @type_codes, @ret_code, flags)
-          rescue ArgumentError, RuntimeError
-            # The `___call` fallback hands back the raw pointer, so the
-            # string conversion goes back to `convert_result`.
-            @prepared = nil
-            @returns_string = false
-          end
+        @__closure = FFI.__closure_new(@return_type, @param_types, @callable)
+        address_or_proc = Fiddle.___closure_addr(@__closure)
+      end
+      addr = address_or_proc.respond_to?(:to_i) ? address_or_proc.to_i : 0
+      super(addr)
+      # `___prepare` rejects signatures it cannot serve (too many
+      # arguments, a type code that is only meaningful per call). Those
+      # stay on the general `___call` path rather than becoming an error
+      # at definition time.
+      if addr != 0
+        begin
+          # Fold a `:string` return into the descriptor so the char*-to-
+          # String copy happens inside the same builtin as the call.
+          @returns_string = @return_type.equal?(FFI::Type::STRING)
+          flags = @returns_string ? PREPARE_RETURN_STRING : 0
+          # `attach_function ..., blocking: true` -- run the call with the
+          # GVL released, so a C function that blocks in
+          # the kernel does not freeze every other thread. Costs tens of
+          # microseconds per call, so it is the binding's decision, never a
+          # default.
+          flags |= PREPARE_BLOCKING if options[:blocking]
+          @prepared = Fiddle.___prepare(addr, @type_codes, @ret_code, flags)
+        rescue ArgumentError, RuntimeError
+          # The `___call` fallback hands back the raw pointer, so the
+          # string conversion goes back to `convert_result`.
+          @prepared = nil
+          @returns_string = false
         end
       end
     end
 
-    def call(*args)
+    def call(*args, &blk)
+      if blk && args.length == @param_types.length - 1 && (i = __block_param_index)
+        args.insert(i, blk)
+      end
       if args.length != @param_types.length
         raise ArgumentError,
           "wrong number of arguments (given #{args.length}, expected #{@param_types.length})"
@@ -824,8 +855,11 @@ module FFI
       self
     end
 
+    # Release the closure of a Function made from a proc now rather than
+    # when it is collected (ffi_c.so's Function#free); a no-op otherwise.
     def free
-      # no-op for non-closure functions
+      Fiddle.___closure_free(@__closure) if @__closure
+      self
     end
 
     private
@@ -847,7 +881,10 @@ module FFI
     #
     # Signatures `___prepare` could not serve keep the old generic stub.
     def stub_source(mname)
-      return generic_stub_source(mname) unless @prepared
+      # A function with one callback parameter may take the callback as a
+      # block, in place of that argument (ffi_c.so's Call.c), which the
+      # fixed-arity stub cannot express.
+      return generic_stub_source(mname) unless @prepared && __block_param_index.nil?
 
       params = (0...@param_types.length).map { |i| "a#{i}" }
       sig    = params.join(", ")
@@ -867,14 +904,22 @@ module FFI
 
     def generic_stub_source(mname)
       <<-code
-        def self.#{mname}(*args)
-          @ffi_functions[#{mname.inspect}].call(*args)
+        def self.#{mname}(*args, &blk)
+          @ffi_functions[#{mname.inspect}].call(*args, &blk)
         end
 
-        def #{mname}(*args)
-          self.class.instance_variable_get(:@ffi_functions)[#{mname.inspect}].call(*args)
+        def #{mname}(*args, &blk)
+          self.class.instance_variable_get(:@ffi_functions)[#{mname.inspect}].call(*args, &blk)
         end
       code
+    end
+
+    # The position of the only callback parameter, which a block may stand
+    # for; nil when there is none or more than one.
+    def __block_param_index
+      return @__block_param_index if defined?(@__block_param_index)
+      idx = @param_types.each_index.select { |i| @param_types[i].is_a?(FFI::FunctionType) }
+      @__block_param_index = idx.size == 1 ? idx[0] : nil
     end
 
     # The call expression plus whatever the return type needs done to it.
@@ -891,6 +936,9 @@ module FFI
         call
       elsif @return_type.equal?(FFI::Type::POINTER)
         "FFI::Pointer.new(#{call})"
+      elsif @return_type.equal?(FFI::Type::BOOL)
+        # A C bool is one byte; the bits above it are not the callee's.
+        "(#{call} & 0xff) != 0"
       else
         call
       end
@@ -921,17 +969,15 @@ module FFI
         arg = type.to_native(arg, nil)
         return arg.is_a?(FFI::Pointer) ? arg.address : arg
       end
-      # A callback parameter takes a C function pointer (an FFI::Pointer or
-      # an attached FFI::Function) or nil. A Ruby block would need a libffi
-      # closure, which this stand-in cannot make yet (FFI::Closure): refuse
-      # it rather than hand C a NULL it would call.
-      if type.is_a?(FFI::FunctionType) &&
-         (arg.is_a?(Proc) || arg.is_a?(Method) ||
-          (arg.is_a?(FFI::Function) && arg.address == 0))
-        raise NotImplementedError,
-          "passing a Ruby block as an FFI callback is not yet supported in monoruby"
+      # A callback parameter takes a C function pointer: an FFI::Pointer, an
+      # FFI::Function, nil, or a proc, which becomes a closure cached on the
+      # proc for as long as the proc lives (ffi_c.so's callback_param).
+      if type.is_a?(FFI::FunctionType) && (arg.is_a?(Proc) || arg.is_a?(Method))
+        return FFI.__callback_for(type, arg).address
       end
-      if arg.nil?
+      if type.equal?(FFI::Type::BOOL)
+        arg ? 1 : 0
+      elsif arg.nil?
         0  # NULL pointer
       elsif type.equal?(FFI::Type::STRING)
         # Pass Ruby String as raw char* pointer
@@ -953,6 +999,8 @@ module FFI
         Fiddle.___read_string(result)
       elsif type.equal?(FFI::Type::POINTER)
         FFI::Pointer.new(result.to_i)
+      elsif type.equal?(FFI::Type::BOOL)
+        (result & 0xff) != 0
       else
         result
       end
@@ -989,8 +1037,112 @@ module FFI
       @return_type  = FFI::Type.find(return_type)
       @param_types  = param_types.map { |t| FFI::Type.find(t) }
       @block        = block
-      super(0)
-      raise NotImplementedError, "FFI::Closure is not yet supported in monoruby"
+      @__closure    = FFI.__closure_new(@return_type, @param_types, block)
+      super(Fiddle.___closure_addr(@__closure))
+    end
+
+    def free
+      Fiddle.___closure_free(@__closure)
+      self
+    end
+  end
+
+  # =========================================================================
+  # Callbacks: a Ruby callable as a C function pointer
+  #
+  # `Fiddle.___closure_new` makes a libffi closure that calls a callable
+  # with the raw C arguments (Integers, Floats) and stores what it returns
+  # as the C result. The callable here is a lambda converting both ways the
+  # way ffi_c.so's Function.c does: a pointer arrives as an FFI::Pointer, a
+  # string as a String (nil for NULL), a bool as true / false, a mapped
+  # type (a struct by reference, an enum) through its `from_native`; a
+  # pointer result is the address of an FFI::Pointer (or anything with
+  # `to_ptr`) and NULL for anything else.
+  #
+  # The callback runs only while this thread is inside a foreign call that
+  # holds the GVL (`src/builtins/fiddle.rs`): C that calls back from
+  # another thread, or from an `attach_function ..., blocking: true` call,
+  # gets 0 and a warning instead.
+  # =========================================================================
+
+  def self.__closure_new(ret_type, param_types, callable)
+    codes = param_types.map { |t| __callback_code(t) }
+    rcode = __callback_code(ret_type)
+    dispatch = lambda do |*raw|
+      argv = raw.each_with_index.map { |v, i| __from_native(param_types[i], v) }
+      __callback_ret(ret_type, callable.call(*argv))
+    end
+    Fiddle.___closure_new(codes, rcode, dispatch)
+  end
+
+  # The Function standing for `callable` as a C function of `type`, made
+  # once per proc and type and kept on the proc (as ffi_c.so keeps it in
+  # `@__ffi_callback__`), so the closure lives as long as the proc does.
+  def self.__callback_for(type, callable)
+    cache = callable.instance_variable_get(:@__ffi_callback__)
+    return cache if cache.is_a?(Function) && cache.__function_type.equal?(type)
+    if cache.is_a?(Hash) && (fn = cache[type])
+      return fn
+    end
+    fn = Function.new(type.return_type, type.param_types, callable)
+    fn.__function_type = type
+    if cache.nil?
+      callable.instance_variable_set(:@__ffi_callback__, fn)
+    else
+      cache = { cache.__function_type => cache } if cache.is_a?(Function)
+      cache[type] = fn
+      callable.instance_variable_set(:@__ffi_callback__, cache)
+    end
+    fn
+  end
+
+  def self.__callback_code(type)
+    type = type.native_type if type.is_a?(Type::Mapped)
+    code = type.respond_to?(:type_code) ? type.type_code : nil
+    unless code.is_a?(Integer)
+      raise NotImplementedError,
+        "monoruby's FFI cannot pass #{type.inspect} to or from a callback"
+    end
+    code
+  end
+
+  # A raw C value (an Integer or a Float, as Fiddle reads it) as the Ruby
+  # object ffi_c.so makes of it: for callback arguments and struct fields.
+  def self.__from_native(type, raw)
+    if type.is_a?(Type::Mapped)
+      type.from_native(__from_native(type.native_type, raw), nil)
+    elsif type.equal?(Type::STRING)
+      raw == 0 ? nil : Fiddle.___read_string(raw)
+    elsif type.equal?(Type::POINTER)
+      Pointer.new(raw)
+    elsif type.equal?(Type::BOOL)
+      raw != 0
+    elsif type.is_a?(FunctionType)
+      Function.new(type.return_type, type.param_types, Pointer.new(raw))
+    else
+      raw
+    end
+  end
+
+  def self.__callback_ret(type, val)
+    if type.equal?(Type::VOID)
+      nil
+    elsif type.is_a?(Type::Mapped)
+      __callback_ret(type.native_type, type.to_native(val, nil))
+    elsif type.equal?(Type::BOOL)
+      val ? 1 : 0
+    elsif type.equal?(Type::POINTER) || type.equal?(Type::STRING) || type.is_a?(FunctionType)
+      if val.is_a?(Pointer)
+        val.address
+      elsif val.respond_to?(:to_ptr)
+        val.to_ptr.address
+      elsif type.equal?(Type::STRING) && val.is_a?(String)
+        Fiddle.___str_addr(val)
+      else
+        0
+      end
+    else
+      val
     end
   end
 
@@ -1214,7 +1366,11 @@ module FFI
         esize = elem.size
         Array.new(type.length) { |i| Fiddle.___read(addr + i * esize, ecode) }
       else
-        Fiddle.___read(addr, type.type_code)
+        # A `:string` field reads as a String (nil for NULL), a pointer as
+        # an FFI::Pointer, a bool as true / false, a mapped type through its
+        # `from_native`, as ffi_c.so's Struct#[] does.
+        native = type.is_a?(FFI::Type::Mapped) ? type.native_type : type
+        FFI.__from_native(type, Fiddle.___read(addr, native.type_code))
       end
     end
 
@@ -1239,6 +1395,11 @@ module FFI
           Fiddle.___write(addr + i * esize, ecode, v)
         end
       else
+        if type.is_a?(FFI::Type::Mapped)
+          value = type.to_native(value, nil)
+          type = type.native_type
+        end
+        value = value ? 1 : 0 if type.equal?(FFI::Type::BOOL)
         if value.nil? && type.type_code == FFI::TYPE_VOIDP
           value = 0
         elsif value.is_a?(FFI::Pointer)

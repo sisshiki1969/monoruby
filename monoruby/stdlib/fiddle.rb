@@ -1,3 +1,4 @@
+# monoruby-hidden-ivars: true
 # Fiddle - Foreign Function Interface for Ruby
 #
 # This implementation mirrors CRuby's Fiddle standard library.
@@ -516,21 +517,99 @@ module Fiddle
   end
 
   # ---------------------------------------------------------------------------
-  # Fiddle::Closure – callback (proc called from C)
-  # Minimal stub: real closure support requires mmap + trampoline generation.
+  # Fiddle::Closure – a C function pointer that calls #call
+  #
+  # CRuby's closure.c over the `___closure_*` primitives (a libffi closure
+  # owned by a native `Fiddle::ClosureHandle`). A subclass defines `call`;
+  # fiddle/closure.rb's `BlockCaller` (from the fiddle gem) calls a block.
+  # The callback runs Ruby only while this thread is inside a foreign call
+  # holding the GVL (see `src/builtins/fiddle.rs`).
   # ---------------------------------------------------------------------------
   class Closure
     # fiddle/closure.rb reads these attributes.
     attr_reader :ctype, :args
 
-    def initialize(ret, args, abi = :default)
-      @ctype = ret
-      @args  = args
-      raise NotImplementedError, "Fiddle::Closure is not yet supported"
+    def initialize(ret, args, abi = Function::DEFAULT)
+      @ctype = __type_code(ret)
+      @args  = args.map { |t| __type_code(t) }
+      if @args.include?(Types::VOID)
+        raise ArgumentError, "void is not a valid argument type" unless @args == [Types::VOID]
+        @args = []
+      end
+      @__handle = Fiddle.___closure_new(@args, @ctype, method(:__dispatch))
+      @__addr = Fiddle.___closure_addr(@__handle)
     end
 
     def to_i
-      0
+      @__addr
+    end
+
+    def to_ptr
+      Pointer.new(@__addr)
+    end
+
+    def free
+      Fiddle.___closure_free(@__handle)
+      @__freed = true
+      nil
+    end
+
+    def freed?
+      @__freed ? true : false
+    end
+
+    # fiddle/closure.rb's half, which `require "fiddle"` loads in CRuby.
+    class << self
+      # A closure for the duration of the block, freed afterwards.
+      def create(*args)
+        return new(*args) unless block_given?
+        closure = new(*args)
+        begin
+          yield closure
+        ensure
+          closure.free
+        end
+      end
+    end
+
+    # A closure whose #call is a block.
+    class BlockCaller < Closure
+      def initialize(ctype, args, abi = Function::DEFAULT, &block)
+        super(ctype, args, abi)
+        @block = block
+      end
+
+      def call(*args)
+        @block.call(*args)
+      end
+    end
+
+    private
+
+    def __type_code(t)
+      case t
+      when Integer then t
+      when Symbol, String then Function.type_from_symbol(t.to_sym)
+      else Integer(t)
+      end
+    end
+
+    # As closure.c: pointers arrive as Fiddle::Pointer, a bool as true /
+    # false; the result goes back as an Integer address or 0 / 1.
+    def __dispatch(*raw)
+      argv = raw.each_with_index.map do |v, i|
+        case @args[i]
+        when Types::VOIDP then Pointer.new(v)
+        when Types::BOOL then v != 0
+        else v
+        end
+      end
+      ret = call(*argv)
+      case @ctype
+      when Types::VOIDP then ret.nil? ? 0 : (ret.is_a?(Integer) ? ret : ret.to_i)
+      when Types::BOOL then ret ? 1 : 0
+      else ret
+      end
     end
   end
 
