@@ -3,13 +3,12 @@ use monoruby::tests::*;
 
 // `OpenSSL::Digest`, `OpenSSL::HMAC`, `OpenSSL::PKCS5.pbkdf2_hmac` and
 // `OpenSSL::KDF` (CRuby's ext/openssl over the system OpenSSL, with
-// `OpenSSL::Digest` under monoruby's own `Digest::Class`) answer byte for
+// `OpenSSL::Digest` under `Digest::Class` of CRuby's ext/digest) answer byte for
 // byte what CRuby's openssl does (Rails signs cookies and derives keys
 // through them).
 
 #[test]
 fn openssl_digest_hmac_and_kdf_match_cruby() {
-    ensure_extension("digest_native");
     run_test_once(
         r##"
         require "openssl"
@@ -42,13 +41,10 @@ fn openssl_digest_hmac_and_kdf_match_cruby() {
     );
 }
 
-// HMAC and PBKDF2 are computed natively (`String.__hmac` /
-// `String.__pbkdf2_hmac`). The key-length boundaries are the interesting
-// part: HMAC hashes a key longer than the block and zero-pads a shorter
-// one, which used to be done in Ruby and is now the crate's job.
+// HMAC's key-length boundaries: HMAC hashes a key longer than the block
+// and zero-pads a shorter one.
 #[test]
 fn openssl_hmac_key_lengths_match_cruby() {
-    ensure_extension("digest_native");
     run_test_once(
         r##"
         require "openssl"
@@ -72,7 +68,6 @@ fn openssl_hmac_key_lengths_match_cruby() {
 // PBKDF2 against the RFC 6070 vectors plus the shapes Rails asks for.
 #[test]
 fn openssl_pbkdf2_matches_cruby() {
-    ensure_extension("digest_native");
     run_test_once(
         r##"
         require "openssl"
@@ -100,21 +95,9 @@ fn openssl_pbkdf2_matches_cruby() {
     );
 }
 
-// The native helpers reject an algorithm they do not implement rather
-// than hashing with the wrong one.
-#[test]
-fn native_hmac_pbkdf2_reject_unknown_algorithm() {
-    ensure_extension("digest_native");
-    run_test_error(r#"require "digest"; String.__digest("bogus", "data")"#);
-    run_test_error(r#"require "digest"; String.__hmac("bogus", "k", "d")"#);
-    run_test_error(r#"require "digest"; String.__pbkdf2_hmac("bogus", "p", "s", 1, 16)"#);
-    run_test_error(r#"require "digest"; String.__pbkdf2_hmac("sha256", "p", "s", 1, -1)"#);
-}
-
-// `Digest` itself (stdlib/digest*.rb over the extension's `String.__digest`).
+// `Digest` itself (CRuby's ext/digest, built against the C API layer).
 #[test]
 fn digest_matches_cruby() {
-    ensure_extension("digest_native");
     run_tests(&[
         r#"require 'digest'; Digest::MD5.hexdigest("The quick brown fox jumps over the lazy dog")"#,
         r#"require 'digest'; Digest::MD5.hexdigest("")"#,
@@ -139,4 +122,40 @@ fn digest_matches_cruby() {
         // SHA2 bit-length wrapper
         r#"require 'digest/sha2'; Digest::SHA2.new(512).update("abc").hexdigest"#,
     ]);
+}
+
+// #2334: the parts of the library CRuby's ext/digest has and the old
+// Ruby implementation lacked — `Digest.hexencode`, bubblebabble, RMD160,
+// `#==` with a `to_str` object, `#size`, the abstract-method errors — and
+// the feature names `require` records.
+#[test]
+fn digest_library_matches_cruby() {
+    run_test_once(
+        r##"
+        require "digest"
+        r = []
+        r << Digest.hexencode("\x01\xab") << Digest::VERSION
+        require "digest/bubblebabble"
+        r << Digest.bubblebabble("abc") << Digest::SHA1.bubblebabble("abc") << Digest::MD5.new.update("a").bubblebabble
+        require "digest/rmd160"
+        r << Digest::RMD160.hexdigest("abc") << Digest::RMD160.new.block_length
+        o = Object.new; def o.to_str = Digest::MD5.hexdigest("")
+        r << (Digest::MD5.new == o) << (Digest::MD5.new == Digest::MD5.new) << (Digest::MD5.new == 1)
+        r << (Digest::MD5.instance_method(:size) == Digest::MD5.instance_method(:length))
+        c = Class.new { include Digest::Instance }
+        %i[update finish reset block_length].each do |m|
+          r << (begin; c.new.__send__(m, *([""] if m == :update)); rescue => e; [e.class, e.message.sub(/0x\h+/, "")]; end)
+        end
+        r << (begin; c.new << "a"; rescue => e; e.class; end)
+        r << (begin; Digest::Base.new; rescue NotImplementedError => e; e.message; end)
+        r << (begin; Class.new(Digest::Base).new; rescue => e; [e.class, e.message]; end)
+        d = Digest::SHA256.new; d << "a"; e = d.dup; e << "b"
+        r << d.hexdigest << e.hexdigest << d.inspect << d.size << d.hexdigest!.size << d.to_s
+        r << Digest::SHA512.new.update("x" * 1000).digest.unpack1("H*")
+        r << Digest::SHA2.new(384).inspect << Digest::SHA2.new.block_length
+        r << $LOADED_FEATURES.grep(%r{digest}).map { |f| f[%r{digest.*}] }
+        r << $LOAD_PATH.resolve_feature_path("digest/md5").first
+        r
+        "##,
+    );
 }

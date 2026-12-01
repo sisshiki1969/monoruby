@@ -174,7 +174,8 @@ unicode-normalization = "0.1.25"
 unicode-segmentation = "1.13.2"
 libffi = "5.1.0"
 # The test harness keys its CRuby oracle on a SHA-256 of the code
-# (`tests::oracle::key_of`). `Digest` itself is the `ext/digest` extension.
+# (`tests::oracle::key_of`). `Digest` itself is CRuby's `ext/digest`
+# (`monoruby_capi/ext/digest`, built by build.rs).
 sha2 = "0.10"
 
 # macOS aarch64 (Apple Silicon): the bundled libffi-sys 4.1.0 fails to
@@ -210,7 +211,6 @@ psych_native = { path = "../ext/psych", artifact = "cdylib", lib = false, target
 nokogiri_native = { path = "../ext/nokogiri", artifact = "cdylib", lib = false, target = "target" }
 markly_native = { path = "../ext/markly", artifact = "cdylib", lib = false, target = "target" }
 bcrypt_native = { path = "../ext/bcrypt", artifact = "cdylib", lib = false, target = "target" }
-digest_native = { path = "../ext/digest", artifact = "cdylib", lib = false, target = "target" }
 
 [dev-dependencies]
 # For the integration tests that only spawn processes: importing these

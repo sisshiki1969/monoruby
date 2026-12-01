@@ -2987,7 +2987,9 @@ rb_ivar_defined(VALUE obj, ID id)
      * "defined" query, so a hidden one set to nil reads as undefined. */
     const char *name = rb_id2name(id);
     if (name[0] != '@')
-        return NIL_P(rb_iv_get(obj, name)) ? Qfalse : Qtrue;
+        /* rb_ivar_get's cached symbol: digest.c asks for its classes'
+         * `metadata` on every call. */
+        return NIL_P(rb_ivar_get(obj, id)) ? Qfalse : Qtrue;
     return rb_funcall(obj, rb_intern("instance_variable_defined?"), 1, ID2SYM(id));
 }
 
@@ -5581,7 +5583,12 @@ data_free(void *p)
     free(d);
 }
 
-static const MrNativeOps data_ops = { "Data", data_mark, data_free, NULL };
+/* Every extension links its own copy of this layer, so this table is a
+ * different pointer in each; the interpreter matches it by this name
+ * (`ext::same_payload_kind`), as CRuby has one T_DATA for every
+ * extension (digest/md5.so wraps the metadata digest.so reads). The
+ * number is `struct capi_data`'s layout: change it with the struct. */
+static const MrNativeOps data_ops = { "monoruby_capi Data 1", data_mark, data_free, NULL };
 
 /*
  * The classes that allocate through this layer: those given an alloc

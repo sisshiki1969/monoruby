@@ -9,7 +9,6 @@ use monoruby::tests::*;
 
 #[test]
 fn openssl_cipher_aes_matches_cruby() {
-    ensure_extension("digest_native");
     run_test_once(
         r##"
         require "openssl"
@@ -80,7 +79,6 @@ fn openssl_cipher_aes_matches_cruby() {
 
 #[test]
 fn message_encryptor_round_trip_like_rails() {
-    ensure_extension("digest_native");
     // The exact shape of ActiveSupport::MessageEncryptor's aes-256-gcm
     // path: PBKDF2-derived key, random iv, empty aad, 16-byte tag,
     // and a decrypt that must reproduce the message.

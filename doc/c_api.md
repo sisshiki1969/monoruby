@@ -1386,6 +1386,63 @@ Complex / ID のうち層に無かった関数を足した。これも `MrApi` �
   ruby/spec `optional/capi` は 1525 例・1359 通過から 1422 通過に
   （既に通っていた例で新たに落ちたものは無い）。
 
+### 3.29 digest も CRuby の C 拡張に（段階 21）
+
+`Digest` は `stdlib/digest.rb`（Ruby）と `ext/digest` crate（RustCrypto の
+md-5 / sha1 / sha2 による一括ハッシュ `String.__digest`、C API 層より前に
+書かれたもの）で、入力を全部バッファしてから最後にハッシュしていた。
+`Digest.hexencode`、`digest/bubblebabble`、`digest/rmd160` が無く、
+`#==` が `to_str` を持つ相手を見ず、`#size` が `#length` の別名でなく、
+`update` を定義しないクラスの `#<<` が NoMethodError になっていた
+（issue #2334、ruby/spec `library/digest` 13F 7E）。CRuby 4.0.9 の
+`ext/digest`（digest gem 3.2.1）をそのまま層でビルドして同梱する。
+
+- **ソース**: `monoruby_capi/ext/digest/`。`digest.c` と各アルゴリズムの
+  `*init.c` と C 実装は CRuby のまま。CommonCrypto 版（`*cc.h`、CRuby の
+  macOS 既定）は持たず、どのターゲットも同梱の C 実装をビルドする
+  （出力は同じ）。Ruby 側（`stdlib/digest.rb`、`digest/{version,loader}.rb`、
+  `digest/sha2.rb`、`digest/sha2/loader.rb`）も CRuby の `lib/` のまま。
+  `stdlib/digest/{md5,sha1}.rb` は消した（CRuby にも無い）。`ext/digest`
+  crate も削除し、使い手のいなかった `String.__hmac` / `__pbkdf2_hmac`
+  （OpenSSL が C 拡張になってからはテストだけが呼んでいた）も消えた。
+- **入れ子の拡張**: CRuby と同じく `digest.so` と
+  `digest/{md5,sha1,sha2,rmd160,bubblebabble}.so` の 6 つに分かれる。
+  `build.rs` は `Ext::name` の `/` をそのままサブディレクトリにし、
+  インストールも 1 段下までたどる（`capi_extension_files`）。`require` は
+  ディレクトリ 1 段の `.so` 候補（`digest/md5.so`）も、`<ext dir>/digest/md5.so`
+  があれば同梱の拡張として `$LOAD_PATH` の探索より前に答える
+  （`bare_native_stem` / `ext::find_extension`）。以前はここでホストの
+  CRuby の `digest/bubblebabble.so` に当たって LoadError になっていた。
+  `$LOAD_PATH.resolve_feature_path("digest/md5")` は CRuby と同じ `:so`、
+  `$LOADED_FEATURES` の並びも CRuby と同じになる。
+- **拡張をまたぐ Data**: `digest/md5.so` は自分のクラスの `metadata`
+  （`Data_Wrap_Struct(0, …)`）を作り、`digest.so` がそれを
+  `Data_Get_Struct` で読む。拡張はそれぞれ層の複製をリンクしているので、
+  Data の `MrNativeOps` が拡張ごとに別のポインタになり、`mr_native_data`
+  のポインタ比較では他の拡張の Data が読めなかった（`wrong argument
+  type … (expected Data)`）。層の表に `"monoruby_capi Data 1"` という名前
+  （数字は `struct capi_data` の版）を付け、`ext::same_payload_kind` は
+  同じ表か、どちらもこの名前の表なら同じ種類とみなす。CRuby の T_DATA は
+  拡張をまたいで一つなので、それに合わせたもの。Rust の拡張の表は
+  名前が違うので今まで通りポインタで区別される。
+- **層に足したもの**: `ruby/ruby.h` が `RUBY` を define する（CRuby の
+  `ruby/defines.h` と同じ。`sha2.h` などがこれで記号名の付け替えと整数型を
+  選ぶ）。`rb_ivar_defined` の隠し名（`@` で始まらない ID）は
+  `rb_ivar_get` のキャッシュ済みシンボルを通す（以前は毎回名前を作って
+  intern していた。digest.c は呼ぶたびにクラスの `metadata` を探す）。
+- **速さ**（release、`Digest::SHA256.hexdigest` に 33 バイト）: 1 回
+  13.1k Ir → 24.0k Ir。クラスメソッドから `new`・`initialize`・
+  `digest`・`reset`・`update`・`finish` と C 拡張どうしの `rb_funcall`
+  が続き、1 回の行き来が 2〜3k Ir かかる。1 MB の SHA-256 は RustCrypto
+  （SHA-NI）より 4〜5 倍遅く、CRuby とは同程度。逐次の `update` は
+  バッファしてから一括でハッシュしなくなったので速い（64 MB の SHA-1 で
+  約 2 倍）。Rails は既定で `OpenSSL::Digest` を使い、rubygems のハッシュも
+  OpenSSL なので、`Digest::*` を小さな入力で大量に呼ぶ経路は少ない。
+- **結果**: ruby/spec `library/digest` 129 例 0 失敗、`library/openssl`
+  も変わらず 0 失敗。`tests/openssl_digest.rs` の
+  `digest_library_matches_cruby` が #2334 の各項目と `$LOADED_FEATURES` を
+  CRuby と比較する。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |
@@ -1451,6 +1508,7 @@ Complex / ID のうち層に無かった関数を足した。これも `MrApi` �
 | 18 | アーキテクチャを変えずに足せる API（リフレクション、`rb_path_to_class`、`rb_exec_recursive` 系、警告カテゴリ、ArithmeticSequence、public 呼び出し、`rb_stdout` などのマクロ化、`rb_alloc_func_t`） | 済（§3.26、`tests/capi/capi_reflect.c`、ruby/spec `optional/capi` 822 → 1255 通過） |
 | 19 | データ型の残りの関数（String / Array / Hash / Set / Struct / Data / 数値 / Complex / ID）、`rb_str_encode` の ECONV フラグ、Float の範囲外の文言 | 済（§3.27、`tests/capi/capi_datatypes.c`、ruby/spec `optional/capi` 1255 → 1359 通過） |
 | 20 | Proc / Fiber / Thread / 例外 / IO / GC / プロセスの関数、`rb_str_format`・`rb_enumeratorize_with_size`・`rb_class_new`・`rb_define_class` の検査・`rb_undef_method`・`rb_define_const` の直し | 済（§3.28、`tests/capi/capi_procio.c`、ruby/spec `optional/capi` 1359 → 1422 通過） |
+| 21 | CRuby の `ext/digest` を層でビルドして同梱（`ext/digest` crate と Ruby 実装を削除）、入れ子の拡張（`digest/md5.so`）の解決とインストール、拡張をまたぐ Data、`RUBY` マクロ | 済（§3.29、ruby/spec `library/digest` 全通過） |
 
 ## 6. 既知の制約
 
