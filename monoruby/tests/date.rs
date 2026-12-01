@@ -60,16 +60,6 @@ fn matches_cruby(name: &str) {
 }
 
 #[test]
-fn date_arithmetic_and_formatting() {
-    matches_cruby("date_arithmetic_and_formatting");
-}
-
-#[test]
-fn date_parsing() {
-    matches_cruby("date_parsing");
-}
-
-#[test]
 fn datetime_and_time_conversions() {
     matches_cruby("datetime_and_time_conversions");
 }

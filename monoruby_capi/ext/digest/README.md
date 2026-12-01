@@ -19,7 +19,7 @@ too: `monoruby/stdlib/digest.rb`, `digest/version.rb`, `digest/loader.rb`
 
 To update: copy the same files from a newer CRuby and run the specs
 (`spec/ruby/library/digest`, `library/openssl`) and
-`cargo test --test integration openssl_digest`.
+`cargo test --test integration digest::`.
 
 The sources are distributed under CRuby's terms: the Ruby License
 (`COPYING`) or the 2-clause BSD License (`BSDL`), both reproduced here.

@@ -1441,7 +1441,7 @@ md-5 / sha1 / sha2 による一括ハッシュ `String.__digest`、C API 層よ�
   約 2 倍）。Rails は既定で `OpenSSL::Digest` を使い、rubygems のハッシュも
   OpenSSL なので、`Digest::*` を小さな入力で大量に呼ぶ経路は少ない。
 - **結果**: ruby/spec `library/digest` 129 例 0 失敗、`library/openssl`
-  も変わらず 0 失敗。`tests/openssl_digest.rs` の
+  も変わらず 0 失敗。`tests/digest.rs` の
   `digest_library_matches_cruby` が #2334 の各項目と `$LOADED_FEATURES` を
   CRuby と比較する。
 

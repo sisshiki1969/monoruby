@@ -20,7 +20,6 @@ mod markly;
 mod msgpack;
 mod nokogiri;
 mod ruby_bench_outputs;
-mod strptime;
 mod yajl;
 mod zstd;
 

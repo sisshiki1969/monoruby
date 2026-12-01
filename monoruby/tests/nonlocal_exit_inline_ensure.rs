@@ -1,6 +1,9 @@
 //! A `break` out of a block and a non-local `return` now replay their own
 //! frame's open `ensure` bodies inline, ahead of the exit, the way a local
-//! `return` always has (`emit_ret` → `gen_all_pending_ensures`).
+//! `return` always has (`emit_ret` → `gen_all_pending_ensures`). The
+//! plain shapes — a `break` / non-local `return` inside its own block's
+//! `begin`..`ensure` — are in `tests/exit_before_regions_value.rs`; the
+//! ones here add what surrounds them.
 //!
 //! Before, those two exits were the only ones that left the job to
 //! `handle_error`: the unwinder found the covering region, deferred the
@@ -20,53 +23,6 @@
 //! **twice**, which is exactly what the counts below pin down.
 extern crate monoruby;
 use monoruby::tests::*;
-
-/// The shape the whole thing is for: a `break` inside its own block's
-/// `begin`..`ensure`. The body must run once per iteration — the breaking
-/// one included, and not twice.
-#[test]
-fn a_break_runs_its_own_ensure_exactly_once() {
-    run_test(
-        r#"
-        $n = 0
-        def f(arr, t)
-          arr.each do |x|
-            begin
-              break x if x == t
-            ensure
-              $n += 1
-            end
-          end
-        end
-        r = []
-        40.times { r << f([1, 2, 3], 2) }
-        [r.uniq, $n]
-        "#,
-    );
-}
-
-/// The non-local `return` twin.
-#[test]
-fn a_method_return_runs_its_own_ensure_exactly_once() {
-    run_test(
-        r#"
-        $n = 0
-        def g(arr, t)
-          arr.each do |x|
-            begin
-              return x * 10 if x == t
-            ensure
-              $n += 1
-            end
-          end
-          :fell_through
-        end
-        r = []
-        40.times { r << g([1, 2, 3], 2) }
-        [r.uniq, $n]
-        "#,
-    );
-}
 
 /// Nested regions run innermost first, each exactly once.
 #[test]

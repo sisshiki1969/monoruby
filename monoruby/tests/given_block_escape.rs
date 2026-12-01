@@ -195,26 +195,3 @@ fn recursion_with_a_block_literal_that_is_never_yielded_to() {
         "#,
     );
 }
-
-/// The same method nested under itself through two different sites, with a
-/// float stored two outer levels up — the shape the recursion backstop
-/// must keep inlining, the inner `each` being a frame of the unit already.
-#[test]
-fn the_same_method_nested_through_two_sites_keeps_inlining() {
-    run_test(
-        r#"
-        def t2
-          a = 2.0
-          s = 0.0
-          i = 0
-          while i < 300
-            [1].each { [2].each { a *= 1.001 } }
-            s += a
-            i += 1
-          end
-          [s.round(6), a.round(6)]
-        end
-        t2
-        "#,
-    );
-}

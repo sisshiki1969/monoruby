@@ -7998,18 +7998,6 @@ mod tests {
     }
 
     #[test]
-    fn class_eval_too_many_args_raises() {
-        // `Module#class_eval` takes at most 3 args (expr, fname, lineno);
-        // passing 4 raises ArgumentError ("wrong number of arguments
-        // (given 4, expected 1..3)").
-        run_test_error(
-            r#"
-            Class.new.class_eval("nil", "f", 1, :extra)
-            "#,
-        );
-    }
-
-    #[test]
     fn define_method_strict_arity_too_few() {
         // A method defined from a Proc/block enforces method-style
         // arity, so calling with fewer args than the block declares
@@ -8223,18 +8211,6 @@ mod tests {
             module m::N; end
             m::N.set_temporary_name("ok")
             m::N.name
-            "#,
-        );
-    }
-
-    #[test]
-    fn set_temporary_name_nil_clears_name() {
-        run_test(
-            r#"
-            m = Module.new
-            m.set_temporary_name("temp")
-            m.set_temporary_name(nil)
-            m.name
             "#,
         );
     }

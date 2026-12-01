@@ -691,11 +691,15 @@ reproducible build. It performs two jobs:
      and strptime — have no stand-in any more: their real C extensions are
      rebuilt from the host gem's sources against the C API layer on first
      `require` (`stdlib/monoruby_hooks/host_extension.rb`) and were faster
-     than the Ruby stand-ins that used to replace them. All five are
-     pinned to the host CRuby by `gem_tests/tests/gems/{msgpack,yajl,strptime,coolio,zstd}.rs`
-     (CI installs the five gems); for the rebuilt three the tests let the
-     real binary do the build first (`prebuild_host_extension`), since the
-     in-process harness's `Gem.ruby` is the test executable.
+     than the Ruby stand-ins that used to replace them. cool.io and
+     zstd-ruby are pinned to the host CRuby by
+     `gem_tests/tests/gems/{coolio,zstd}.rs`; for the rebuilt three, which
+     run CRuby's own C code, `bin/test-gems` compares each gem on both and
+     `gem_tests/tests/gems/{msgpack,yajl}.rs` keep the few cases that
+     reach interpreter code nothing else does (CI installs the five gems).
+     Those tests let the real binary do the build first
+     (`prebuild_host_extension`), since the in-process harness's
+     `Gem.ruby` is the test executable.
 
    These files implement parts of the Ruby standard library in Ruby rather
    than Rust. Per-version namespacing keeps concurrent builds and multiple

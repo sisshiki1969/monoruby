@@ -8,7 +8,7 @@ result as `<install root>/ext/stringio.so` (`.dylib` on macOS), which
 `monoruby/stdlib/stringio.rb` requires. See `doc/c_api.md` §3.19.
 
 To update: copy the same file from a newer CRuby and run the specs
-(`spec/ruby/library/stringio`) and `cargo test --test stringio_encoding`.
+(`spec/ruby/library/stringio`).
 
 The sources are distributed under CRuby's terms: the Ruby License
 (`COPYING`) or the 2-clause BSD License (`BSDL`), both reproduced here.

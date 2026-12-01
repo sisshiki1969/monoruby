@@ -72,7 +72,10 @@ fn a_type_flip_widens_the_kept_view() {
 }
 
 /// Two levels of nesting: the inner block writes a local two frames out.
-/// The chain part of the home displacement crosses both frames.
+/// The chain part of the home displacement crosses both frames. It is
+/// also the same method nested under itself through two different sites
+/// that the recursion backstop must keep inlining (`given_block_escape.rs`),
+/// the inner `each` being a frame of the unit already.
 #[test]
 fn a_write_through_two_outer_levels() {
     run_test(

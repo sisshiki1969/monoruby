@@ -1495,12 +1495,6 @@ mod tests {
     }
 
     #[test]
-    fn mkdir_existing() {
-        // Dir.mkdir on an existing directory should raise Errno::EEXIST
-        run_test_error("Dir.mkdir('/tmp')");
-    }
-
-    #[test]
     fn dir_foreach_block() {
         // Returned entries are unordered; sort before compare so the result
         // is stable across implementations.

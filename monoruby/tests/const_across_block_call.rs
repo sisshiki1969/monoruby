@@ -227,6 +227,10 @@ fn an_accumulator_through_a_ruby_level_each() {
 /// all. Believing the caller's constant, the block's own `if` merge
 /// bridged it back into the caller's slot on every iteration but one —
 /// `[2.0, 2.0, 2.0, 3.0, 2.0, 2.0]` for `[2.0, 4.0, 6.0, 3.0, 5.0, 7.0]`.
+/// It is also the speculated-Float case of `tests/float_speculation.rs`:
+/// a compile-time-known Integer store into the speculated local must kill
+/// the speculation (poison → unspeculated recompile) and land as an
+/// Integer, not be smuggled in as `1.0`.
 #[test]
 fn a_block_entered_repeatedly_from_a_callee_loop() {
     run_test(
