@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-ae93be11.js";
+            window.path_to_searchindex_js = "searchindex-87757c54.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3033,7 +3033,7 @@ BOP eviction, block/method inlining and the GP pool are all symmetric.</p>
 <tr><td>I4</td><td>レシーバ／スロットの型・クラス</td><td>別クラスの値が流れてくる、Fixnum のオーバーフロー、<code>freeze</code></td><td>クラスガード／型ガード／<code>jo</code></td><td>deopt</td></tr>
 <tr><td>I5</td><td>フレームが未キャプチャ</td><td>ブロック・<code>Proc.new</code>・<code>binding</code>・<code>eval</code> によるヒープ昇格</td><td><code>GuardCapture</code>（meta のビット検査）</td><td>deopt</td></tr>
 <tr><td>I6</td><td><code>eval</code> 族がフレームを覗かない</td><td><code>eval</code> / <code>instance_eval</code> / <code>binding</code> の呼び出し</td><td><strong>コンパイル時に拒否</strong>（<code>Effect::EVAL</code>/<code>BINDING</code>）</td><td>そもそも投機しない</td></tr>
-<tr><td>I7</td><td>呼び出し・行イベントのフックが存在しない</td><td>（未サポート。<code>TracePoint</code> は遅い経路のイベントだけ）</td><td>該当イベントを求める TracePoint を <code>enable</code> で拒否</td><td>—</td></tr>
+<tr><td>I7</td><td>呼び出し・行イベントのフックが存在しない</td><td><code>:call</code> / <code>:return</code> / <code>:b_call</code> / <code>:b_return</code> / <code>:line</code> / <code>:rescue</code> を求める <code>TracePoint#enable</code></td><td><code>enable</code> / <code>disable</code> が trace mode を切り替える（<code>Store::trace_level</code>）</td><td>全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない</td></tr>
 <tr><td>I8</td><td>呼び出しが単相</td><td>2 つ目のレシーバクラスの到来</td><td>クラスガードのミス</td><td>一度だけ再コンパイル（多相形へ）／以後は素の deopt</td></tr>
 <tr><td>I9</td><td>遅延した実体（float・転送 rest/kwrest・定数）はフレームに無い</td><td>あらゆる側方退出・セーフポイント</td><td>— （破れではなく<strong>義務</strong>）</td><td>write-back で実体化してから戻る</td></tr>
 <tr><td>I10</td><td>GC がオブジェクトを動かさない</td><td>（現状の GC は非移動）</td><td>検知機構なし</td><td>—</td></tr>
@@ -3202,16 +3202,7 @@ JIT が <code>LoadIVarInline</code> / <code>StoreIVarHeap</code> をガード無
 ruby/spec が ~15,000 本 / ~300MB を吐いてタイムアウトした
 （<a href="#invalidating-compiled-code--and-repairing-it-instead"><code>jit_invalidation.md</code></a> §7）。</p>
 <h3 id="39-i7-tracepoint"><a class="header" href="#39-i7-tracepoint">3.9 I7: TracePoint</a></h3>
-<p>monoruby には行・呼び出しイベントのフックが<strong>無い</strong>。<code>Kernel#set_trace_func</code>
-は CRuby と同じ形（private instance method かつ module function）で存在
-するが、ハンドラを受け取って返すだけの no-op スタブ
-（<code>monoruby/builtins/kernel.rb</code>）である。<code>TracePoint</code> クラスはあるが
-（<code>doc/tracepoint.md</code>）、上げるのは例外の送出・クラス本体の出入り・スレッドの
-開始と終了という、JIT のコードを通らない遅い経路のイベントだけで、
-<code>:call</code> / <code>:return</code> / <code>:line</code> などを求める TracePoint は <code>enable</code> の時点で
-<code>NotImplementedError</code> にしている。したがって下の前提は今も成り立つ。</p>
-<p>これは単なる未実装ではなく、<strong>現在の最適化が寄りかかっている前提</strong>である。
-JIT は次のように「呼び出しが起きた事実」そのものを消している:</p>
+<p>JIT は「呼び出しが起きた事実」そのものを消している:</p>
 <ul>
 <li>trivial method fold — <code>ISeqHint::ConstReturn</code> / <code>SelfReturn</code> な callee の
 呼び出しを丸ごと消す。</li>
@@ -3220,12 +3211,31 @@ JIT は次のように「呼び出しが起きた事実」そのものを消し�
 <li>specialize — callee をコンパイル単位へ取り込む（フレーム自体は作るので
 バックトレースは保たれるが、呼び出し規約は消える）。</li>
 </ul>
-<p>イベントフックが入れば、これらは <code>:call</code> / <code>:return</code> / <code>:line</code> イベントを
-落とすことになり等価性を失う。これらのイベントを実装する場合は
-（<code>doc/tracepoint.md</code> §5 の第 2 段）、
-<strong>「フックが有効か」を新しいグローバル不変条件として立て</strong>、有効化時に
-全 JIT コードをエビクトする（I3 と同じ形）のが素直である。フックが無効な
-限りコストがゼロという点でも BOP と同型になる。</p>
+<p>どれも <code>:call</code> / <code>:return</code> / <code>:line</code> のイベントを落とす。そこで
+<strong>「これらのイベントを求めるフックが無い」をグローバルな不変条件</strong>とし、
+コンパイル済みコードは検査を 1 つも持たない。破れるのは <code>TracePoint#enable</code>
+（<code>:call</code> / <code>:return</code> / <code>:b_call</code> / <code>:b_return</code> / <code>:line</code> / <code>:rescue</code> の
+どれかを求めるもの）だけで、そのとき I3 と同じ形で、ただし全コードを対象に
+復帰する（<code>Globals::set_trace_level</code>、<code>doc/tracepoint.md</code> §4.5）:</p>
+<ol>
+<li>全 iseq のコンパイル済みコードを捨て、入口をウォームアップのスタブへ戻す。</li>
+<li>trivial ヒントを外す（Rust の invoker と <code>Class#new</code> もヒントを見て
+フレーム無しで答えるため）。</li>
+<li>BOP のバージョンワードを進め、全スレッドのコンパイル済みフレームを chain
+変換する。フレームを積まないヘルパの中のフレームは <code>CheckBOP</code> で、
+ポーリングで止まっているフレームはポーリングの deopt 出口で抜ける
+（BOP 再定義が使う 3 つの経路をそのまま使う）。</li>
+<li>インタプリタの <code>dispatch</code> 表をイベントを上げるハンドラへ差し替える。</li>
+</ol>
+<p>破れている間（trace mode）は<strong>何もコンパイルしない</strong>（<code>jit_profile_patch</code>
+と <code>jit_compile_loop</code> が <code>Store::trace_level</code> を見る）。フックが全部外れれば
+表とヒントを戻し、コードは温まり直してコンパイルされる。フックが無効な限り
+コストがゼロという点でも BOP と同型である。</p>
+<p>例外の送出・クラス本体の出入り・スレッドの開始と終了のイベントは JIT の
+コードを通らない遅い経路で上がるので、この不変条件に関わらない。
+<code>Kernel#set_trace_func</code> は今もハンドラを受け取って返すだけのスタブ
+（<code>monoruby/builtins/kernel.rb</code>）で、<code>:c_call</code> / <code>:c_return</code> は未実装
+（<code>enable</code> で <code>NotImplementedError</code>）。</p>
 <h3 id="310-i10-gc-がオブジェクトを動かさないこと"><a class="header" href="#310-i10-gc-がオブジェクトを動かさないこと">3.10 I10: GC がオブジェクトを動かさないこと</a></h3>
 <p>JIT コードは畳み込んだ <code>Value</code>（定数、シンボル、<code>ISeqHint::ConstReturn</code> の
 戻り値）を<strong>即値としてコードに埋め込む</strong>。現在の GC は非移動
@@ -13821,8 +13831,10 @@ TracePoint 本体（<code>doc/tracepoint.md</code>）と一緒に入れた。設
 <code>_disable</code> / <code>_enabled_p</code> は TracePoint のメソッド。<code>rb_tracearg_*</code> は
 <code>Kernel.__tp_attr</code> を呼ぶ: イベントは実行コンテキストのものなので
 <code>rb_trace_arg_t *</code> は何も運ばない。monoruby が上げないイベント
-（<code>RUBY_EVENT_LINE</code> や <code>RUBY_INTERNAL_EVENT_NEWOBJ</code> など）を含む TracePoint は
-<code>rb_tracepoint_enable</code> で NotImplementedError。</li>
+（<code>RUBY_EVENT_C_CALL</code> や <code>RUBY_INTERNAL_EVENT_NEWOBJ</code> など）を含む TracePoint は
+<code>rb_tracepoint_enable</code> で NotImplementedError。<code>RUBY_EVENT_LINE</code> / <code>CALL</code> /
+<code>RETURN</code> / <code>B_CALL</code> / <code>B_RETURN</code> は TracePoint の第 2 段（trace mode）で
+上がるようになった。</li>
 <li><strong>debug inspector</strong>: <code>rb_debug_inspector_open</code> が <code>caller_locations(0)</code> と
 <code>Kernel.__debug_frames</code>（同じ並びのフレームごとの <code>[self, class, binding]</code>）
 を取って関数を呼ぶ。Binding は Ruby のフレームでその場でキャプチャできる
@@ -13830,13 +13842,12 @@ TracePoint 本体（<code>doc/tracepoint.md</code>）と一緒に入れた。設
 <code>rb_debug_inspector_frame_iseq_get</code> は常に nil。</li>
 <li><strong>テスト</strong>: <code>tests/capi/capi_trace.{c,rb}</code>（C のフック、<code>rb_tracearg_*</code>、
 inspector、<code>:raise</code> のフックの中から inspector を開く bindex の形）を
-CRuby と比較。ruby/spec <code>optional/capi</code> の <code>debug_spec</code> は全通過、
-<code>tracepoint_spec</code> は <code>RUBY_EVENT_LINE</code> を使う 4 例が残る。</li>
+CRuby と比較。ruby/spec <code>optional/capi</code> の <code>debug_spec</code> と
+<code>tracepoint_spec</code> は全通過。</li>
 <li><strong>gem</strong>: bindex 0.8.1、debug_inspector 1.2.0、debug 1.11.1 の拡張が
 monoruby の <code>gem install</code> でビルドでき、bindex と debug_inspector は CRuby と
-同じ出力になる。debug は Ruby 側が <code>:line</code> の TracePoint と
-<code>RubyVM::InstructionSequence</code> を使うので、デバッガとして動くのは
-TracePoint の第 2 段以降。</li>
+同じ出力になる。debug は Ruby 側が <code>RubyVM::InstructionSequence</code> を
+使うので、デバッガとしてはまだ動かない。</li>
 <li><strong>未実装</strong>: <code>rb_profile_frames</code> の系列、<code>rb_add_event_hook</code> /
 <code>rb_remove_event_hook</code> の系列、<code>rb_postponed_job_*</code>（§3.16 のスタブ）。</li>
 </ul>
