@@ -451,8 +451,8 @@ impl Globals {
         entries: &[PathBuf],
     ) -> Option<PathBuf> {
         // What mkmf names the extension (`RbConfig::CONFIG["DLEXT"]`,
-        // `startup.rb`): `.so`, and `.bundle` on macOS — not
-        // `ext::DLEXT`, which is the suffix of monoruby's own `dylib`s.
+        // `startup.rb`, `ext::DLEXT`): `.so`, and `.bundle` on macOS,
+        // where a `.so` is still accepted.
         let natives: &[&str] = if cfg!(target_os = "macos") {
             &["bundle", "so"]
         } else {

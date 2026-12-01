@@ -29,17 +29,22 @@ module Gem
   # the runtime probe found, when there is one: its
   # `specifications/default` is what `Gem::Specification` enumerates
   # them from. (`MONORUBY_HOST_RUBYLIBPREFIX` is set by `Globals::new`
-  # from `GEM_PATH`; see builtins/startup.rb.)
+  # from `GEM_PATH`; see builtins/startup.rb.) Without one — `GEM_PATH`
+  # naming a project-local gem directory or a CI cache, or no host CRuby
+  # at all — they come from the copy the install root ships
+  # (`<root>/default_gems`, the vendored CRuby's, installed by build.rs),
+  # so they are known whatever `GEM_PATH` says, as on CRuby (#2330).
   def self.default_specifications_dir
     @default_specifications_dir ||= begin
       host = ENV["MONORUBY_HOST_RUBYLIBPREFIX"]
-      base =
-        if host && !host.empty?
-          File.join(host, "gems", RbConfig::CONFIG["ruby_version"])
-        else
-          default_dir
-        end
-      File.join(base, "specifications", "default")
+      dir = host && !host.empty? &&
+        File.join(host, "gems", RbConfig::CONFIG["ruby_version"], "specifications", "default")
+      if dir && File.directory?(dir)
+        dir
+      else
+        # This file is `<root>/{stub,lib}/rubygems/defaults/operating_system.rb`.
+        File.expand_path("../../../default_gems/specifications/default", __dir__)
+      end
     end
   end
 
