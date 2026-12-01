@@ -556,44 +556,6 @@ impl<'a> BytecodeGen<'a> {
                 // matched clause does, binding the exception or, without
                 // a `=> e`, its body.
                 let rescue_loc = assign.as_ref().map_or(body.loc, |assign| assign.loc);
-                if let Some(deref!(assign)) = assign {
-                    let loc = assign.loc;
-                    // `rescue => recv&.attr`: assign the caught exception via a
-                    // safe-navigation setter — skip the store when `recv` is nil.
-                    if matches!(&assign.kind,
-                        NodeKind::MethodCall { arglist, safe_nav: true, .. }
-                            if arglist.args.is_empty()
-                                && arglist.block.is_none()
-                                && arglist.kw_args.is_empty())
-                    {
-                        let NodeKind::MethodCall {
-                            receiver: deref!(receiver),
-                            method,
-                            ..
-                        } = assign.kind
-                        else {
-                            unreachable!()
-                        };
-                        let setter = self.ident(&format!("{method}="));
-                        let old = self.temp;
-                        let recv = self.push_expr(receiver)?.into();
-                        let skip = self.new_label();
-                        self.emit_nilbr(recv, skip, old);
-                        let arg = self.push().into();
-                        self.emit_mov(arg, err_reg);
-                        let callsite = CallSite::simple(setter, 1, arg, recv, None);
-                        self.emit_method_assign(callsite, loc);
-                        self.temp = old;
-                        self.apply_label(skip);
-                    } else {
-                        let (lhs, rest) = self.eval_lvalue(&assign)?;
-                        assert!(!rest);
-                        self.emit_assign(err_reg, lhs, None, loc);
-                    }
-                };
-                // Reclaim any scratch temps the capture target reserved so the
-                // exception-match branches below all record the same stack sp.
-                self.temp = match_temp;
                 let cont_pos = self.new_label();
                 let next_pos = self.new_label();
                 if !exception_list.is_empty() {
@@ -641,15 +603,59 @@ impl<'a> BytecodeGen<'a> {
                         vec![],
                         Loc::default(),
                     );
-                    self.gen_teq_condbr(std_err, err_reg, cont_pos, true, false)?;
+                    // The match of a clause, like one that names its
+                    // classes: the instruction TracePoint's `:rescue`
+                    // is raised from.
+                    self.gen_rescue_teq_condbr(std_err, err_reg, cont_pos, true)?;
                     self.emit_br(next_pos);
                 };
                 self.apply_label(cont_pos);
+                // Where the clause goes on once it has matched (binding
+                // the exception, the body, or the `$!` restore of an
+                // empty one): the matches in front of it are this
+                // clause's, and `:rescue` reports the clause.
+                self.rescue_sites.push((self.ir.len(), rescue_loc));
+                // `=> target` is assigned by the clause that matched,
+                // and by no other. `err_reg` is still live, and the
+                // target may reserve scratch temps above it
+                // (`rescue => self[:error]`: base, index, source).
+                self.temp = match_temp;
+                if let Some(deref!(assign)) = assign {
+                    let loc = assign.loc;
+                    // `rescue => recv&.attr`: assign the caught exception via a
+                    // safe-navigation setter — skip the store when `recv` is nil.
+                    if matches!(&assign.kind,
+                        NodeKind::MethodCall { arglist, safe_nav: true, .. }
+                            if arglist.args.is_empty()
+                                && arglist.block.is_none()
+                                && arglist.kw_args.is_empty())
+                    {
+                        let NodeKind::MethodCall {
+                            receiver: deref!(receiver),
+                            method,
+                            ..
+                        } = assign.kind
+                        else {
+                            unreachable!()
+                        };
+                        let setter = self.ident(&format!("{method}="));
+                        let old = self.temp;
+                        let recv = self.push_expr(receiver)?.into();
+                        let skip = self.new_label();
+                        self.emit_nilbr(recv, skip, old);
+                        let arg = self.push().into();
+                        self.emit_mov(arg, err_reg);
+                        let callsite = CallSite::simple(setter, 1, arg, recv, None);
+                        self.emit_method_assign(callsite, loc);
+                        self.temp = old;
+                        self.apply_label(skip);
+                    } else {
+                        let (lhs, rest) = self.eval_lvalue(&assign)?;
+                        assert!(!rest);
+                        self.emit_assign(err_reg, lhs, None, loc);
+                    }
+                };
                 self.temp = base;
-                // The clause has matched: `:rescue` is raised in front of
-                // whatever comes next (the body, or the `$!` restore of
-                // an empty one), with the exception still in `err_reg`.
-                self.rescue_sites.push((self.ir.len(), err_reg, rescue_loc));
                 self.rescue_depth += 1;
                 self.gen_expr(body, rescue_use)?;
                 self.rescue_depth -= 1;

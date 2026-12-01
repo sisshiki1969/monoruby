@@ -808,3 +808,48 @@ fn defined_probe_leaves_errinfo_untouched() {
         "#,
     );
 }
+
+#[test]
+fn rescue_target_is_assigned_by_the_matching_clause_only() {
+    // `rescue Klass => target` binds the exception once the clause has
+    // matched: a clause that does not match leaves the variable alone
+    // and calls no setter (#2350).
+    run_test(
+        r##"
+        class RescueRec
+          attr_reader :log
+          def initialize = @log = []
+          def v=(x); @log << [:v, x.message]; end
+          def []=(k, x); @log << [k, x.message]; end
+        end
+        def rescue_targets(k)
+          e = :orig
+          f = :orig
+          r = RescueRec.new
+          res = begin
+            begin
+              raise(k == 0 ? "runtime" : ArgumentError.new("argument"))
+            rescue TypeError => e
+              :type
+            rescue KeyError, IOError => r.v
+              :key
+            rescue *[EOFError] => r[:splat]
+              :splat
+            rescue ArgumentError => f
+              :argument
+            end
+          rescue => g
+            [:outer, g.message]
+          end
+          [res, e, f.is_a?(Exception) ? f.message : f, r.log]
+        end
+        def rescue_target_setters
+          r = RescueRec.new
+          a = (begin; raise "one"; rescue TypeError => r.v; rescue => r[:bare]; :bare; end)
+          b = (begin; raise TypeError, "two"; rescue TypeError => r.v; :type; rescue => r[:bare]; :bare; end)
+          [a, b, r.log]
+        end
+        [rescue_targets(0), rescue_targets(1), rescue_target_setters]
+        "##,
+    );
+}

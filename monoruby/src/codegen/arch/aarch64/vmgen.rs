@@ -126,7 +126,7 @@ impl Codegen {
         // RescueTEq: no fixnum fast path (a non-Module clause must
         // raise TypeError, so everything goes through the runtime
         // helper).
-        let teq_rescue = self.a64_op_cmp_generic(cmp_teq_rescue_values as *const () as u64);
+        let teq_rescue = self.a64_op_cmp_generic(runtime::rescue_teq as *const () as u64);
         let method_def = self.a64_op_method_def();
         let send_simple = self.a64_op_send(true);
         let send = self.a64_op_send(false);

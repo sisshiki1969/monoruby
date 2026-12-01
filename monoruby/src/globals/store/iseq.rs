@@ -278,9 +278,11 @@ pub(crate) enum TraceSiteKind {
     /// `:line`: a statement starts here on a line other than the last
     /// one announced in this body (prism's `PM_NODE_FLAG_NEWLINE`).
     Line,
-    /// `:rescue`: a `rescue` clause has matched; the exception is in the
-    /// slot.
-    Rescue(SlotId),
+    /// `:rescue`: where a `rescue` clause goes on once it has matched.
+    /// Not raised from here but by the match itself
+    /// (`runtime::rescue_matched`), in trace mode or out of it: the
+    /// site says which line the clause reports.
+    Rescue,
     /// Not an event: the `Ret` of a `return` statement, whose line
     /// `:return` reports.
     Return,
@@ -494,13 +496,14 @@ pub struct ISeqInfo {
     pub(crate) nested_definee: Option<ClassId>,
     ///
     /// Where a `rescue` clause of this body has matched, for
-    /// TracePoint's `:rescue`: the instruction the clause goes on with,
-    /// the slot of the exception, and where the event is reported. All
-    /// that compiling a body records for trace mode (`doc/tracepoint.md`
-    /// §4.8); `:line` sites are worked out from the sourcemap when lines
-    /// are first traced.
+    /// TracePoint's `:rescue`: the instruction the clause goes on with
+    /// (its matches are the ones in front of it, back to the clause
+    /// before), and where the event is reported. All that compiling a
+    /// body records for TracePoint (`doc/tracepoint.md` §4.8); `:line`
+    /// sites are worked out from the sourcemap when lines are first
+    /// traced.
     ///
-    pub(crate) rescue_sites: Vec<(u32, SlotId, Loc)>,
+    pub(crate) rescue_sites: Vec<(u32, Loc)>,
     ///
     /// The refinement set code written in this body resolves under, or
     /// `None` to inherit the enclosing body's (see

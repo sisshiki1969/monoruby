@@ -682,9 +682,9 @@ struct BytecodeGen<'a> {
     /// rescue clause (`$!` cannot have changed elsewhere).
     rescue_depth: usize,
     /// Where a matched `rescue` clause starts: the index of its first
-    /// instruction, the slot of the exception, and the clause. They
-    /// become the iseq's `rescue_sites` (TracePoint's `:rescue`).
-    rescue_sites: Vec<(usize, BcReg, Loc)>,
+    /// instruction, and the clause. They become the iseq's
+    /// `rescue_sites` (TracePoint's `:rescue`).
+    rescue_sites: Vec<(usize, Loc)>,
     /// The node being compiled: what an instruction emitted with no
     /// location of its own (a `Mov`, a literal, `Ret`) is recorded
     /// under, so that every instruction of a statement lies inside it in

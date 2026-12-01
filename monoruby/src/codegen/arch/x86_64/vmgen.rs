@@ -58,7 +58,7 @@ impl Codegen {
         self.vm_get_slot_value(GP::Rdi);
         self.vm_get_slot_value(GP::Rsi);
         self.vm_save_binary_integer(&generic);
-        self.vm_generic_binop(&generic, cmp_teq_rescue_values as _);
+        self.vm_generic_binop(&generic, runtime::rescue_teq as _);
         self.fetch_and_dispatch();
         label
     }

@@ -1,7 +1,8 @@
 //! `TracePoint` (doc/tracepoint.md): the class; the events raised from
 //! the runtime's slow paths (`:raise`, `:class`, `:end`, `:thread_begin`
-//! and `:thread_end`); and the events of the ordinary execution path
-//! (`:call`, `:return`, `:b_call`, `:b_return`, `:line`, `:rescue`),
+//! and `:thread_end`, and `:rescue`, raised by the match of a clause,
+//! which only the interpreter runs); and the events of the ordinary
+//! execution path (`:call`, `:return`, `:b_call`, `:b_return`, `:line`),
 //! for which the interpreter runs in a trace mode and the JIT stands
 //! aside. `:c_call` / `:c_return` and the rest are refused when a
 //! TracePoint asking for them is enabled; that refusal is monoruby's own
@@ -1069,6 +1070,252 @@ fn line_and_rescue_events_around_begin() {
         r = tp_all
         tp.disable
         [r, log]
+        "##,
+    );
+}
+
+#[test]
+fn rescue_events_of_every_clause_shape() {
+    // Raised by the match of the clause, in the interpreter, whether or
+    // not the frame was running compiled code: the methods are warm, and
+    // no trace mode is entered for `:rescue` alone.
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:rescue) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          log << [t.lineno - $tp_base, t.method_id, t.raised_exception.class, t.raised_exception.message, t.self.class]
+        end
+        $tp_base = __LINE__
+        class TpErr < StandardError; end
+        def tp_kinds(k)
+          begin
+            case k
+            when 0 then raise "bare"
+            when 1 then raise ArgumentError, "named"
+            when 2 then raise TypeError, "second of a list"
+            when 3 then raise IOError, "splat"
+            when 4 then raise TpErr, "subclass"
+            when 5 then raise Exception, "not caught here"
+            end
+            :none
+          rescue ArgumentError
+            :arg
+          rescue KeyError, TypeError => e
+            e.message
+          rescue *[EOFError, IOError] => e
+            :splat
+          rescue => e
+            :bare
+          end
+        end
+        def tp_loop_body(n)
+          begin
+            raise "loop"
+          rescue
+            i = 0
+            while i < n
+              i += 1
+            end
+            i
+          end
+        end
+        def tp_modifier(x) = (Integer(x) rescue -1)
+        def tp_retry
+          n = 0
+          begin
+            n += 1
+            raise "again #{n}" if n < 3
+            n
+          rescue
+            retry
+          end
+        end
+        def tp_nested
+          begin
+            begin
+              raise "inner"
+            rescue TypeError
+              :wrong
+            end
+          rescue => e
+            begin
+              raise ArgumentError, "in handler"
+            rescue ArgumentError => e2
+              [e.message, e2.message]
+            end
+          end
+        end
+        def tp_block = [1, 2].map { |v| begin; raise "blk #{v}"; rescue => e; e.message; end }
+        def tp_ensure_only
+          begin
+            begin
+              raise "through ensure"
+            ensure
+              1
+            end
+          rescue
+            :outer
+          end
+        end
+        def tp_empty
+          begin
+            raise "empty clause"
+          rescue
+          end
+        end
+        def tp_hot(n)
+          s = 0
+          i = 0
+          while i < n
+            begin
+              raise "hot" if i % 10 == 0
+              s += i
+            rescue
+              s -= 1
+            end
+            i += 1
+          end
+          s
+        end
+        def tp_callee(x) = x.zero? ? raise("deep") : x
+        def tp_caller(x)
+          tp_callee(x)
+        rescue => e
+          e.message
+        end
+        def tp_all
+          r = (0..4).map { |k| tp_kinds(k) }
+          r << (begin; tp_kinds(5); rescue Exception => e; e.message; end)
+          r << tp_loop_body(3) << tp_modifier("z") << tp_modifier("7") << tp_retry << tp_nested << tp_block
+          r << tp_ensure_only << tp_empty << tp_hot(40) << tp_caller(0) << tp_caller(1)
+        end
+        30.times { tp_all }
+        tp.enable
+        r = tp_all
+        tp.disable
+        [r, r == tp_all, log]
+        "##,
+    );
+}
+
+#[test]
+fn rescue_event_with_raise_binding_and_a_hook_that_raises() {
+    run_test(
+        r##"
+        $tp_base = __LINE__
+        def tp_one(x)
+          y = x * 2
+          begin
+            raise ArgumentError, "one" if x > 0
+            y
+          rescue ArgumentError => e
+            y + 1
+          end
+        end
+        def tp_two(x)
+          a = tp_one(x)
+          begin
+            raise "two"
+          rescue
+            [a, :two]
+          end
+        end
+        def tp_hook_raises
+          begin
+            begin
+              raise "first"
+            rescue => e
+              :not_reached
+            ensure
+              $tp_seen << :ensure
+            end
+          rescue TypeError => e
+            [e.message, e.cause&.message]
+          end
+        end
+        r = []
+        30.times { tp_two(1); tp_two(0) }
+        # With `:raise`, and the locals of the frame: the clause's own
+        # variable is assigned by the time the event is raised.
+        log = []
+        tp = TracePoint.new(:raise, :rescue) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          b = t.binding
+          log << [t.event, t.lineno - $tp_base, t.method_id, t.raised_exception.message, b.local_variables,
+                  (b.local_variable_get(:e)&.message if b.local_variable_defined?(:e))]
+          b.local_variable_set(:y, 100) if t.event == :rescue && t.method_id == :tp_one
+        end
+        tp.enable { r << tp_two(1) << tp_two(0) }
+        r << log
+        # A hook that raises: the clause is left with its exception.
+        $tp_seen = []
+        tp = TracePoint.new(:rescue) do |t|
+          next unless t.path == __FILE__ && t.method_id == :tp_hook_raises
+          $tp_seen << t.raised_exception.message
+          raise TypeError, "from hook" if t.raised_exception.message == "first"
+        end
+        tp.enable { r << tp_hook_raises }
+        r << $tp_seen << tp_two(1)
+        # A hook that rescues an exception of its own is not told about it.
+        n = 0
+        tp = TracePoint.new(:rescue) do |t|
+          n += 1
+          begin; raise "inside the hook"; rescue; end
+        end
+        tp.enable { r << tp_two(0) }
+        r << n
+        "##,
+    );
+}
+
+#[test]
+fn rescue_event_with_target() {
+    // With a line, the line picks among the `:line`s only: another event
+    // the target has somewhere is enough for `enable` to accept a line
+    // nothing is raised on.
+    run_test(
+        r##"
+        $tp_base = __LINE__
+        def tp_m(x)
+          y = x
+
+          begin
+            raise "z" if y
+          rescue
+            :r
+          end
+        end
+        def tp_plain(x)
+          x
+          # nothing here
+        end
+        def tp_outer(x)
+          tp_m(x)
+          begin; raise "outer"; rescue; end
+        end
+        30.times { tp_outer(1) }
+        r = []
+        log = []
+        tp = TracePoint.new(:rescue) { |t| log << [t.lineno - $tp_base, t.method_id] }
+        tp.enable(target: method(:tp_m)) { tp_outer(1) }
+        r << log
+        try = ->(m, events, off) {
+          log = []
+          tp = TracePoint.new(*events) { |t| log << [t.event, t.lineno - $tp_base] }
+          begin
+            tp.enable(target: method(m), target_line: $tp_base + off) { send(m, 1) }
+            log
+          rescue ArgumentError => e
+            e.message
+          end
+        }
+        r << try.(:tp_m, [:line], 3) << try.(:tp_m, [:line, :call], 3) << try.(:tp_m, [:line, :return], 3)
+        r << try.(:tp_m, [:line, :rescue], 3) << try.(:tp_m, [:line, :rescue], 6) << try.(:tp_m, [:line, :rescue], 7)
+        r << try.(:tp_plain, [:line, :rescue], 3) << try.(:tp_plain, [:line, :b_call], 3)
+        r << try.(:tp_plain, [:line, :call, :return], 13) << try.(:tp_plain, [:line, :call, :return], 11)
+        r << try.(:tp_plain, [:line, :call, :return], 10) << try.(:tp_plain, [:line, :call, :return], 12)
+        r << (begin; tp.enable(target: method(:tp_m), target_line: $tp_base + 7) { }; rescue ArgumentError => e; e.message; end)
         "##,
     );
 }

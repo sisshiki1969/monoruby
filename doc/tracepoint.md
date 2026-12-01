@@ -21,7 +21,8 @@ debug inspector）の設計。段階を分けて入れており、この文書�
 | `:class` / `:end` | 済 | `runtime::enter_classdef` / `exit_classdef` |
 | `:thread_begin` / `:thread_end` | 済 | `scheduler/native.rs`（本体の前）、`scheduler::thread_body_exit` |
 | `:call` `:return` `:b_call` `:b_return` | 済 | trace mode（§4.5）: `Init` の後、`Ret` の前、`handle_error`（巻き戻りで出るフレーム） |
-| `:line` `:rescue` | 済 | trace mode: 各命令の前のスタブ（§4.7、§4.8） |
+| `:line` | 済 | trace mode: 各命令の前のスタブ（§4.7） |
+| `:rescue` | 済 | `runtime::rescue_matched`（`rescue` 節の一致判定。インタプリタだけが実行する命令なので trace mode は要らない。§4.8） |
 | `:c_call` `:c_return` | 未（第 3 段） | Rust 製メソッドの呼び出し |
 | `:script_compiled` `:fiber_switch` | 未 | `:script_compiled` は iseq オブジェクトが無いと使い道が無い |
 
@@ -104,7 +105,8 @@ CRuby と同じく、イベントは個々の TracePoint ではなく実行コ�
 C 関数で、トレーサは自分を有効にしたメソッドの行を知らされない。ファイル
 先頭の `# monoruby-untraced: true`（`SourceInfo::untraced`）がその印で、
 このソースのフレームは `:call` / `:return` / `:b_call` / `:b_return` /
-`:line` / `:rescue` のどれも上げない（`frame_events`、`TraceSites::of`）。
+`:line` / `:rescue` のどれも上げない（`frame_events`、`TraceSites::of`、
+`rescued`）。
 `enable { }` のブロックは利用者のソースなので普通に上がる。
 
 ## 3. Ruby のフレームと C のフレーム
@@ -221,7 +223,7 @@ join した側で改めて上がる。
 
 ### 4.5 trace mode
 
-`:call` / `:return` / `:b_call` / `:b_return` / `:line` / `:rescue` は通常の
+`:call` / `:return` / `:b_call` / `:b_return` / `:line` は通常の
 実行経路の上にあるイベントで、JIT は呼び出しそのものを消す（trivial method の
 畳み込み、frameless 展開、インライン化）。そこで「これらのイベントを求める
 フックが無い」をグローバルな不変条件にし（`doc/jit_invariants.md` I7）、
@@ -231,7 +233,7 @@ join した側で改めて上がる。
 | --- | --- | --- |
 | 0 | 該当イベントを求める有効な TracePoint が無い | 通常のハンドラ |
 | 1 | `:call` `:return` `:b_call` `:b_return` のどれかが求められている | `Init` と `Ret` だけ trace 用 |
-| 2 | `:line` か `:rescue` が求められている | 全命令の前にスタブ |
+| 2 | `:line` が求められている | 全命令の前にスタブ |
 
 `TracePoint#enable` / `#disable` のたびに `Globals::set_trace_level` が表から
 レベルを計算し直す。
@@ -364,14 +366,41 @@ monoruby はこの規則を**バイトコードを作るときには何も記録
 
 ### 4.8 `:rescue`
 
-`rescue` 節が一致した後、節の本体の前に上がる。monoruby では一致の判定が
-バイトコード（`gen_rescue_teq_condbr`）なので、一致した先の最初の命令に
-サイトを置く。これだけはバイトコード生成が記録する
-（`BytecodeGen::rescue_sites` → `ISeqInfo::rescue_sites`、1 節につき
-`(命令番号, スロット, 位置)` の 1 要素。行に直すのもトレースするときである）。
-例外はスロットから読む（`TraceSiteKind::Rescue(slot)`）。`lineno` は
-`rescue => e` があればその行、無ければ節の本体の行（CRuby と同じ）。
-同じ命令に `:rescue` と `:line` があるときは `:rescue` が先。
+`rescue` 節が一致した後、節の本体の前に上がる。**trace mode は要らない**
+（レベル 0 のまま、コンパイル済みコードもそのまま走り続ける）。理由は
+monoruby の例外処理の形にある:
+
+- コンパイル済みコードで起きた例外は `entry_raise` から `handle_error` へ
+  出て、ハンドラがあればそのフレームは**インタプリタで**ハンドラから続く
+  （x86-64 / aarch64 とも）。JIT の基本ブロックのグラフにはハンドラへの
+  辺が無く、ハンドラのブロックはコンパイルされない。
+- 節の一致判定は専用の命令で、インタプリタしか実行しない: `RescueTEq`
+  （opcode 157。クラスを 1 つずつ。クラスを書かない `rescue` も
+  `::StandardError` に対するこの命令）と、`rescue *list` の `ArrayTEq`
+  （opcode 44）。`TraceIr::from_pc` はどちらも `unreachable!` である。
+
+そこで、この 2 つの命令のランタイムヘルパー（`runtime::rescue_teq` /
+`rescue_array_teq`）が、一致したときに `globals.trace.events` の `:rescue`
+ビットを見てフックを呼ぶ（`rescue_matched` → `tracepoint::rescued`）。
+追跡していないときのコストは、節が一致するたびにロードと分岐 1 つである。
+
+- 例外は命令のオペランド（`rhs`）。`rescue => e` の代入は一致した後、
+  つまりフックの後なので、フックの `binding` からは `e` はまだ前の値である
+  （CRuby と同じ。以前は代入が一致判定の前にあり、一致しない節でも代入
+  していた: #2350）。
+- `lineno` は `rescue => e` があればその行、無ければ節の本体の行（CRuby と
+  同じ）。バイトコード生成が節ごとに `(一致した先の最初の命令の番号, 位置)`
+  を記録してあり（`BytecodeGen::rescue_sites` → `ISeqInfo::rescue_sites`。
+  行に直すのはイベントを上げるとき）、一致判定の命令より後ろで最初のものが
+  その節である（節の一致判定は、その節の本体の直前に並ぶ）。
+- `:line` も追跡しているときは `:rescue` が先（一致判定は本体の最初の命令
+  より前にある）。
+- フックが例外を上げると、一致判定の命令で上がった例外になる（その節は
+  実行されず、外側の `ensure` / `rescue` へ行く）。
+
+第 2 段の最初の版は一致した先の最初の命令にサイトを置き、`:line` と同じ
+レベル 2 のスタブから上げていたので、`:rescue` だけのフックでも全コードを
+捨てていた。
 
 ### 4.9 `enable(target:)` / `enable(target:, target_line:)`
 
@@ -388,6 +417,10 @@ CRuby は対象の iseq の命令列にだけイベントを埋め込む。monor
 - `target_line:` は、その行を報告するイベントだけ。`:call` / `:b_call` は
   本体の最初の `:line` がその行のとき（CRuby は「その行の命令に付いた
   イベント」を有効にし、`:call` は本体の最初の命令に付いているため）。
+  ただし `can not enable any hooks` の判定で行が効くのは `:line` だけで
+  ある（CRuby の `iseq_add_local_tracepoint` は行で `:line` だけを外す）:
+  対象のどこかに `:line` 以外の求められたイベントがあれば、何も上がらない
+  行でも `enable` は通り、何も上がらない。
 - 対象付きのフックは対象無しのフックの後に呼ぶ（CRuby と同じ順）。
 - ネストした有効化、ブロック付きの `disable` などの検査とメッセージは
   CRuby と同じ（`tracepoint.rb`）。
@@ -400,7 +433,7 @@ CRuby は対象の iseq の命令列にだけイベントを埋め込む。monor
 1. **第 1 段（済）**: クラス、遅い経路のイベント、`ruby/debug.h`。VM と JIT の
    通常経路は無変更。
 2. **第 2 段（済）**: trace mode と `:call` `:return` `:b_call` `:b_return`
-   `:line` `:rescue`（§4.5〜§4.8）。当初は第 4 段にしていた
+   `:line`、および `:rescue`（§4.5〜§4.8）。当初は第 4 段にしていた
    `enable(target:)` / `target_line:` も、フィルタとして入れた（§4.9）。
 3. **第 3 段**: `:c_call` / `:c_return`（Rust 製メソッドの呼び出し。§3 の
    規則どおり）と、それを含む `:a_call` / `:a_return`。
@@ -513,12 +546,17 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   再入、フックが上げる例外、Binding への書き込み、コンパイル済みの呼び出し元、
   `target_thread`、クラス本体のあらゆる出方、スレッドのイベント、メソッドと
   ブロックの出入り（巻き戻りで出るフレームを含む）、`:line`（複数行の式、
-  ループ、`begin` / `rescue` / `ensure`）、コンパイル済みフレームの途中からの
+  ループ、`begin` / `rescue` / `ensure`）、`:rescue`（節のあらゆる形、
+  `:raise` との順、`binding`、例外を上げるフック、`target:`）、
+  コンパイル済みフレームの途中からの
   有効化と無効化、trivial メソッド、スレッドと Fiber、`enable(target:)` と
   `target_line:`。スナップショットオラクルで CRuby 4.0.9 と比較（JIT を温めた
   25 回の繰り返し込み。つまり毎回 trace mode に入って出る）。未対応イベントの
   拒否、イベント無しの `TracePoint.new`、`tracepoint.rb` を追跡しないことは
   monoruby 固有なので直接検査。
+- `monoruby/src/builtins/tracepoint.rs` の単体テスト — `:rescue` のフックでは
+  trace mode に入らずコンパイル済みコードが残ること、`:line` では消えること
+  （`Store::trace_level` と `ISeqInfo::has_jit_code` を直接見る）。
 - `monoruby/src/parser/trace_lines.rs` の単体テスト — どのノードがフラグ付きか。
 - `monoruby/tests/capi/capi_trace.{c,rb}` — 同じ C ソースを CRuby と monoruby
   でビルドして出力を比較（`tests/capi.rs`）。C のフック、`rb_tracearg_*`
@@ -554,3 +592,16 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   `:line` は全命令の前で Rust の関数を呼ぶので CRuby の 2 倍強かかる（iseq
   ごとにサイトのある命令だけを止めるようにすれば縮む。未着手）。フックを
   外した後は、捨てたコードが温まり直して元の速度に戻る。
+- `:rescue` を trace mode から外した効果（release。`:rescue` のフックを
+  有効にしたまま、`fib(27)` を 10 回、うち 5 回は `rescue` 節の中から）:
+
+  | | trace mode で上げていた版 | 一致判定から上げる版 | CRuby 4.0.9 | CRuby + YJIT |
+  | --- | ---: | ---: | ---: | ---: |
+  | フック無し | 0.019 | 0.019 | 0.118 | 0.020 |
+  | `:rescue` のフック（5 イベント） | 0.52 | 0.019 | 0.121 | 0.019 |
+
+  追跡していないときのコストは節の一致 1 回につき、クラスを書いた節で
+  約 16 Ir、クラスを書かない `rescue` で約 35 Ir（`RescueTEq` に揃えた分を
+  含む。`raise` + `rescue` 1 回の 0.3〜0.6%）。起動は +0.05%（約 11 万 Ir。
+  `bytecodegen` 内のインライン化のされ方が変わった分で、処理は増えて
+  いない）。
