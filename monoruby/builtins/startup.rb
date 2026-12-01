@@ -154,9 +154,13 @@ unless host_configured
   end
 end
 
+# The host CRuby's own library directory (`<rubylibprefix>/<api>`). It is
+# *not* RbConfig's `rubylibdir` (that is monoruby's own library, below),
+# but it is what the gem-prelude tail of `$LOAD_PATH` carries.
+host_rubylibdir = nil
 if host_rubylibprefix && !host_rubylibprefix.empty? && ruby_api_version && !ruby_api_version.empty?
+  host_rubylibdir = "#{host_rubylibprefix}/#{ruby_api_version}"
   RbConfig::CONFIG['rubylibprefix']  = host_rubylibprefix
-  RbConfig::CONFIG['rubylibdir']     = "#{host_rubylibprefix}/#{ruby_api_version}"
   RbConfig::CONFIG['sitedir']        = "#{host_rubylibprefix}/site_ruby"
   RbConfig::CONFIG['vendordir']      = "#{host_rubylibprefix}/vendor_ruby"
   # libdir is one level above rubylibprefix (rubylibprefix == libdir/ruby).
@@ -204,8 +208,8 @@ begin
   if (vendor = RbConfig::CONFIG['vendordir'])
     prelude << File.join(vendor, ver) << File.join(vendor, ver, arch) << vendor
   end
-  if (rubylib = RbConfig::CONFIG['rubylibdir'])
-    prelude << rubylib << File.join(rubylib, arch)
+  if host_rubylibdir
+    prelude << host_rubylibdir << File.join(host_rubylibdir, arch)
   end
   # CRuby's order puts sitelibdir/sitearchdir (== sitedir/ver{,/arch})
   # first; make sure the exact CONFIG values are covered too.
@@ -288,6 +292,25 @@ if __host_os == 'darwin'
     RbConfig::MAKEFILE_CONFIG['DLEXT'] = 'bundle'
     RbConfig::MAKEFILE_CONFIG['SOEXT'] = 'dylib'
   end
+end
+
+# `rubylibdir` / `rubyarchdir` (and `archdir`, its alias) are the library
+# monoruby actually loads: `<install root>/lib` and its arch subdirectory,
+# the first two `$LOAD_PATH` entries (`Globals::new`), not the host CRuby's
+# `<rubylibprefix>/<api>` that the vendored snapshot expands them to.
+# Code that narrows `$LOAD_PATH` to "the core library plus some gems"
+# builds it from these — bootsnap's `ExplicitRequire.with_gems`, which
+# loads msgpack that way — and with the host's directory there a `require
+# "rubygems"` inside the narrowed path found the host's rubygems.rb in
+# place of the one already loaded, whose `rbconfig.rb` then replaced
+# `RbConfig::CONFIG` wholesale. `Gem::BUNDLED_GEMS` reads them as "the
+# standard library" and rubygems' extension builder as "already on the
+# default load path"; both mean monoruby's own tree.
+begin
+  own_lib = File.join(File.dirname(__dir__), 'lib')
+  RbConfig::CONFIG['rubylibdir']  = own_lib
+  RbConfig::CONFIG['rubyarchdir'] = File.join(own_lib, RUBY_PLATFORM)
+  RbConfig::CONFIG['archdir']     = RbConfig::CONFIG['rubyarchdir']
 end
 
 # The keys mkmf builds a C extension with: header directory and the
