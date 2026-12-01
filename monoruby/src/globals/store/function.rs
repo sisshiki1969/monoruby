@@ -569,11 +569,11 @@ pub(crate) fn enum_yielder(
 #[monoruby_builtin]
 pub(crate) fn yielder(
     vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    vm.yield_fiber(lfp.arg(0))
+    vm.yield_fiber(globals, lfp.arg(0))
 }
 
 ///

@@ -220,9 +220,31 @@ impl JitModule {
                 movq [rax + (EXECUTOR_PARENT_FIBER)], rdi; // [child_vm.parent_fiber] <- vm
             }
         }
+        // `:fiber_switch` of a fiber that is starting, raised here on its
+        // own stack before its body has a frame. A hook that raises ends
+        // the fiber (rax = 0 with the exception pending on it).
+        let start = self.jit.label();
+        const _: () = assert!(crate::builtins::tracepoint::event::FIBER_SWITCH == 0x1000);
         monoasm! { &mut self.jit,
             movq rbx, rax;
             movq r12, rsi;
+            testb [r12 + (GLOBALS_TRACE_EVENTS as i32 + 1)], 0x10;
+            jeq  start;
+            pushq rdx;
+            pushq rcx;
+            pushq r8;
+            pushq r9;
+            movq rdi, rbx;
+            movq rsi, r12;
+            movq rax, (crate::builtins::tracepoint::fiber_started as *const () as u64);
+            call rax;
+            popq r9;
+            popq r8;
+            popq rcx;
+            popq rdx;
+            testq rax, rax;
+            jeq  error_exit;
+        start:
             xorq r10, r10;
         }
         self.invoker_frame_setup(true, with_self);

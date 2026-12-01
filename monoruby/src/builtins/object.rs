@@ -734,6 +734,7 @@ fn instance_eval_inner(
         // lexical class starts as the receiver's class as it is and
         // follows it from there; see `Executor::instance_eval_frame`.
         let receiver_class = self_val.class();
+        let script = super::tracepoint::eval_script(globals, args[0], &expr);
         let fid = globals.compile_script_eval(
             expr,
             path,
@@ -751,6 +752,9 @@ fn instance_eval_inner(
             info.instance_eval_class = Some(real_class);
         }
         vm.flush_compile_warnings(globals);
+        if let Some(script) = script {
+            super::tracepoint::script_compiled(vm, globals, script)?;
+        }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
         vm.invoke_block_with_self(globals, &proc, self_val, &[])
     } else {

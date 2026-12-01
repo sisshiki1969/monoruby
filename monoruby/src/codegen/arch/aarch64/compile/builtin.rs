@@ -35,15 +35,43 @@ impl Codegen {
     /// must not reach the switch stub — it would load SP through a null
     /// `parent_fiber` — so route it to the error helper instead (returns
     /// None with a FiberError set; the inline's handle_error picks it up).
-    pub(crate) fn emit_fiber_yield_call(&mut self, yield_fiber: u64, no_parent: u64) {
+    ///
+    /// The fiber is back when the stub returns. `:fiber_switch` is raised
+    /// there, in the fiber switched to, so its bit is tested after the
+    /// switch and `traced` (`fiber_yield_traced`) runs the hooks with what
+    /// the switch brought, the call site `pc` and the body `iseq` it is
+    /// in. Mirrors the x86 emit_fiber_yield_call.
+    pub(crate) fn emit_fiber_yield_call(
+        &mut self,
+        yield_fiber: u64,
+        no_parent: u64,
+        traced: u64,
+        pc: BytecodePtr,
+        iseq: usize,
+    ) {
         let none = self.jit.label();
         let exit = self.jit.label();
+        // Bit 12 of `TraceHooks::events`.
+        const _: () = assert!(crate::builtins::tracepoint::event::FIBER_SWITCH == 0x1000);
         monoasm_arm64!(&mut self.jit,
             mov x0, x19;          // vm (EXEC)
             mov x1, x3;           // value (Rsi)
             ldr x9, [x0, #(EXECUTOR_PARENT_FIBER as u32)];
             cbz x9, none;
             mov x9, (yield_fiber);
+            str x30, [sp, #-16]!;
+            blr x9;
+            ldr x30, [sp], #16;
+            mov x9, (GLOBALS_TRACE_EVENTS as u64);
+            add x9, x20, x9;      // x20: GLOBALS
+            ldr w9, [x9];
+            tbz x9, #(12), exit;
+            mov x1, x0;           // what the switch brought
+            mov x0, x19;          // vm (EXEC)
+            mov x2, x20;          // GLOBALS
+            mov x3, (pc.as_ptr() as u64);
+            mov x4, (iseq as u64);
+            mov x9, (traced);
             str x30, [sp, #-16]!;
             blr x9;
             ldr x30, [sp], #16;

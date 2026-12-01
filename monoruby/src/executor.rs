@@ -1346,13 +1346,14 @@ impl Executor {
         wrap: Option<Module>,
     ) -> Result<Value> {
         let Some(wrap) = wrap else {
-            return self.exec_script(globals, code, path);
+            return self.exec_script_inner(globals, code, path, true);
         };
         let res = crate::parser::parse_program(code, path);
         let res = self.warned(globals, res)?;
         let fid = bytecodegen::bytecode_compile_script(globals, res);
         self.flush_compile_warnings(globals);
         let fid = fid?;
+        self.script_compiled(globals)?;
         if let Some(iseq) = globals.store.iseq_mut(fid) {
             iseq.set_lexical_context(vec![wrap.id()]);
         }
@@ -1381,22 +1382,31 @@ impl Executor {
         globals: &mut Globals,
         code: impl Into<Vec<u8>>,
         path: &std::path::Path,
-        is_main: bool,
+        loaded: bool,
     ) -> Result<Value> {
         let res = crate::parser::parse_program(code, path);
         let res = self.warned(globals, res)?;
-        if is_main {
-            self.define_data(globals, path, res.data_offset);
-        }
         let fid = bytecodegen::bytecode_compile_script(globals, res);
         let fid = self.warned(globals, fid)?;
-        if is_main {
-            // Label its frames `<main>`, and let a first read of
-            // TOPLEVEL_BINDING find this frame to build over.
-            globals.store.set_main_script_fid(fid);
-        }
         self.flush_compile_warnings(globals);
+        // A file `require` / `load` runs; not one the embedder hands
+        // over (`exec_script`).
+        if loaded {
+            self.script_compiled(globals)?;
+        }
         self.eval_toplevel(globals, fid)
+    }
+
+    /// `:script_compiled` for a file `require` / `load` has compiled and
+    /// is about to run (`TracePoint#eval_script` is nil for one).
+    #[inline]
+    fn script_compiled(&mut self, globals: &mut Globals) -> Result<()> {
+        use crate::builtins::tracepoint;
+        if globals.trace.events & tracepoint::event::SCRIPT_COMPILED != 0 {
+            tracepoint::script_compiled(self, globals, Value::nil())
+        } else {
+            Ok(())
+        }
     }
 
     ///
@@ -3304,14 +3314,36 @@ impl Executor {
         self.exception.is_some()
     }
 
-    pub(crate) fn yield_fiber(&mut self, val: Value) -> Result<Value> {
+    pub(crate) fn yield_fiber(&mut self, globals: &mut Globals, val: Value) -> Result<Value> {
         if self.parent_fiber.is_none() {
             return Err(MonorubyErr::fibererr(
                 "attempt to yield on a not resumed fiber".to_string(),
             ));
         }
         let invoker = CODEGEN.with(|codegen| codegen.borrow().yield_fiber);
-        match invoker(self as _, val) {
+        let res = invoker(self as _, val);
+        // Back in this fiber. The untraced path hands the result straight
+        // on: a `Result` with a `MonorubyErr` in it is some 200 bytes to
+        // move.
+        if globals.trace.events & crate::builtins::tracepoint::event::FIBER_SWITCH == 0 {
+            return self.yielded_back(res);
+        }
+        self.yielded_back_traced(globals, res)
+    }
+
+    /// `:fiber_switch`, in front of what the switch back brought.
+    #[cold]
+    #[inline(never)]
+    fn yielded_back_traced(&mut self, globals: &mut Globals, res: Option<Value>) -> Result<Value> {
+        let res = self.yielded_back(res);
+        crate::builtins::tracepoint::fiber_switched(self, globals, res, None)
+    }
+
+    /// What the switch back into this fiber brought, from what the
+    /// switch stub answered.
+    #[inline(always)]
+    fn yielded_back(&mut self, res: Option<Value>) -> Result<Value> {
+        match res {
             Some(res) => Ok(res),
             // A null resume value is the exception-injection protocol
             // (`Fiber#raise` / `Fiber#kill` into a yielding fiber): the

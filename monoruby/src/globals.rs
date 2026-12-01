@@ -374,6 +374,11 @@ pub(crate) const GLOBALS_FUNCINFO: usize =
 pub(crate) const GLOBALS_CLASS_OBJECTS: usize =
     std::mem::offset_of!(Globals, store.classes.objects) + MONOVEC_PTR;
 
+/// Offset (from `&Globals`) of `TraceHooks::events`, the union of the
+/// `TracePoint` events hooks ask for: compiled code tests the bit of
+/// `:fiber_switch` there when an inlined `Fiber.yield` returns.
+pub(crate) const GLOBALS_TRACE_EVENTS: usize = std::mem::offset_of!(Globals, trace.events);
+
 /// Internal gvar name used by bytecodegen to save/restore `$!`
 /// (`Executor::errinfo`). `$!` itself is read-only from Ruby, so the
 /// generated save/restore code writes through this hooked entry instead.

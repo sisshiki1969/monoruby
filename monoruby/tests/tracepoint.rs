@@ -4,9 +4,11 @@
 //! which only the interpreter runs); and the events of the ordinary
 //! execution path (`:call`, `:return`, `:b_call`, `:b_return`, `:line`),
 //! for which the interpreter runs in a trace mode and the JIT stands
-//! aside. `:c_call` / `:c_return` and the rest are refused when a
-//! TracePoint asking for them is enabled; that refusal is monoruby's own
-//! and is tested as such at the end.
+//! aside. `:script_compiled` and `:fiber_switch` are raised by the
+//! runtime as well (the latter from compiled code too, which tests the
+//! event's bit where it yields in line). `:c_call` / `:c_return` are
+//! refused when a TracePoint asking for them is enabled; that refusal is
+//! monoruby's own and is tested as such at the end.
 //!
 //! The hooks keep to the events of this file's own methods
 //! (`t.path == __FILE__ && t.method_id`): a method of the core library
@@ -1527,6 +1529,445 @@ fn frame_events_in_threads_and_fibers() {
     );
 }
 
+// --- :script_compiled ---
+
+#[test]
+fn script_compiled_events_of_eval() {
+    // After the source is compiled and before it runs, in the method
+    // that compiled it: its String, the caller's line and frame.
+    run_test(
+        r##"
+        $tp_base = __LINE__
+        log = []
+        tp = TracePoint.new(:script_compiled) do |t|
+          next unless t.path == __FILE__
+          me = t.self
+          me = me.class if me.class == Object || me.class == Binding
+          log << [t.event, t.eval_script, t.lineno - $tp_base, t.method_id, t.callee_id, t.defined_class.inspect, me,
+                  t.binding.local_variable_defined?(:log)]
+        end
+        def tp_eval(src) = eval(src)
+        class TpSrc; def to_str = "20 + 1"; end
+        r = []
+        tp.enable
+        r << eval("1 + 1")
+        r << eval("2", nil, "named.rb", 77)
+        r << tp_eval("3")
+        r << binding.eval("4")
+        r << Kernel.eval("5")
+        r << eval("6", binding)
+        r << Object.new.instance_eval("7")
+        r << String.class_eval("8")
+        r << Comparable.class_eval("9")
+        r << eval("eval('10') + 1")
+        r << eval(TpSrc.new)
+        # Not compiled: a block, a source that does not parse.
+        r << Object.new.instance_eval { 11 }
+        r << String.class_eval { 12 }
+        r << begin; eval("1 +"); rescue SyntaxError; :syntax_error; end
+        tp.disable
+        r << eval("13")
+        r << log
+        "##,
+    );
+}
+
+#[test]
+fn script_compiled_events_of_files() {
+    // `require` (once per feature) and `load` (every time): no String.
+    run_test(
+        r##"
+        $tp_n = ($tp_n || 0) + 1
+        dir = "/tmp/tp_script_compiled_#{$$}_#{$tp_n}"
+        Dir.mkdir(dir)
+        File.write("#{dir}/tp_req.rb", "$tp_ran << :req\n")
+        File.write("#{dir}/tp_load.rb", "$tp_ran << :load\n")
+        File.write("#{dir}/tp_bad.rb", "1 +\n")
+        $tp_ran = []
+        log = []
+        tp = TracePoint.new(:script_compiled) do |t|
+          log << [t.event, t.eval_script, t.method_id, t.defined_class, t.self == self, $tp_ran.dup]
+        end
+        r = []
+        tp.enable
+        r << require("#{dir}/tp_req")
+        r << require("#{dir}/tp_req")
+        r << load("#{dir}/tp_load.rb")
+        r << load("#{dir}/tp_load.rb", true)
+        r << begin; load("#{dir}/tp_bad.rb"); rescue SyntaxError; :syntax_error; end
+        tp.disable
+        r << load("#{dir}/tp_load.rb")
+        Dir.children(dir).each { |f| File.delete("#{dir}/#{f}") }
+        Dir.rmdir(dir)
+        [r, log, $tp_ran]
+        "##,
+    );
+}
+
+#[test]
+fn script_compiled_event_attributes_and_a_hook_that_raises() {
+    run_test(
+        r##"
+        try = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        r = []
+        # A hook that raises: the source does not run.
+        ran = []
+        tp = TracePoint.new(:script_compiled) { |t| raise TypeError, "hook #{t.eval_script}" }
+        r << try.() { tp.enable { eval("ran << 1") } } << ran << tp.enabled?
+        r << try.() { tp.enable { Object.new.instance_eval("ran << 2") } } << ran
+        r << try.() { tp.enable { String.class_eval("ran << 3") } } << ran
+        r << try.() { tp.enable { binding.eval("ran << 4") } } << ran
+        r << try.() { tp.enable { eval("ran << 5", binding) } } << ran
+        # What the event has and has not.
+        tp = TracePoint.new(:script_compiled) do |t|
+          r << t.inspect.sub(/\A#<TracePoint:script_compiled .*:\d+>\z/, "ok")
+          r << try.() { t.return_value } << try.() { t.raised_exception } << try.() { t.parameters }
+          r << t.callee_id << t.binding.class
+        end
+        tp.enable { eval("1") }
+        r << try.() { tp.eval_script }
+        other = TracePoint.new(:raise) { |t| r << try.() { t.eval_script } << try.() { t.instruction_sequence } }
+        other.enable { raise "x" rescue nil }
+        # Nothing in a target raises it.
+        def tp_target = eval("1")
+        r << try.() { tp.enable(target: method(:tp_target)) { } }
+        both = TracePoint.new(:script_compiled, :call) { |t| r << t.event }
+        both.enable(target: method(:tp_target)) { tp_target }
+        # Events of the hooks' own evals are not raised.
+        n = 0
+        quiet = TracePoint.new(:script_compiled) { |t| n += 1; eval("1") }
+        quiet.enable { eval("2"); eval("3") }
+        r << n
+        "##,
+    );
+}
+
+#[test]
+fn script_compiled_has_no_instruction_sequence() {
+    // There is no `RubyVM::InstructionSequence` to hand out.
+    let v = run_test_no_result_check(
+        r#"
+        r = []
+        tp = TracePoint.new(:script_compiled) do |t|
+          begin
+            t.instruction_sequence
+          rescue NotImplementedError => e
+            r << e.message
+          end
+        end
+        tp.enable { eval("1") }
+        raise "got #{r.inspect}" unless r == ["TracePoint#instruction_sequence is not supported"]
+        r.size
+        "#,
+    );
+    assert_eq!(v.try_fixnum(), Some(1));
+}
+
+// --- :fiber_switch ---
+
+#[test]
+fn fiber_switch_events() {
+    // In the fiber switched to, right after the switch: a starting fiber
+    // has no frame yet, any other is inside the method it switched away
+    // in.
+    run_test(
+        r##"
+        $tp_base = __LINE__
+        main = Fiber.current
+        names = {}.compare_by_identity
+        names[main] = :main
+        log = []
+        tp = TracePoint.new(:fiber_switch) do |t|
+          log << [names[Fiber.current], t.lineno.zero? ? 0 : t.lineno - $tp_base, t.method_id, t.callee_id,
+                  t.defined_class.inspect, t.self == Thread.current, t.path == __FILE__, t.parameters]
+        end
+        def tp_drive(f) = [f.resume(1), f.resume(10), f.resume(100)]
+        f1 = Fiber.new do |x|
+          y = Fiber.yield(x + 1)
+          z = Fiber.yield(y + 1)
+          [:done, z]
+        end
+        names[f1] = :f1
+        r = []
+        tp.enable
+        r << tp_drive(f1)
+        tp.disable
+        a = log.dup
+        log.clear
+        # transfer, an exception that ends a fiber, Fiber#raise
+        f2 = Fiber.new do
+          f3 = Fiber.new { main.transfer(:from_f3) }
+          names[f3] = :f3
+          f3.transfer
+        end
+        names[f2] = :f2
+        f4 = Fiber.new { raise "boom" }
+        names[f4] = :f4
+        f5 = Fiber.new do
+          begin
+            Fiber.yield 1
+          rescue => e
+            Fiber.yield e.message
+          end
+          :f5_done
+        end
+        names[f5] = :f5
+        tp.enable
+        r << f2.transfer
+        r << begin; f4.resume; rescue => e; e.message; end
+        r << f5.resume << f5.raise("in") << f5.resume
+        tp.disable
+        b = log.dup
+        log.clear
+        # in another thread, and with the hook kept to one thread
+        tp.enable
+        r << Thread.new { names[Fiber.current] = :t_main; g = Fiber.new { Fiber.yield 5; 6 }; names[g] = :g; [g.resume, g.resume] }.value
+        tp.disable
+        c = log.dup
+        log.clear
+        f6 = Fiber.new { Fiber.yield 7; 8 }
+        names[f6] = :f6
+        other = Thread.new { Thread.stop; h = Fiber.new { 9 }; names[h] = :h; h.resume }
+        sleep 0.01 until other.status == "sleep"
+        tp.enable(target_thread: other)
+        r << f6.resume
+        other.run
+        r << other.value
+        tp.disable
+        [r, a, b, c, log]
+        "##,
+    );
+}
+
+#[test]
+fn fiber_switch_events_from_compiled_code() {
+    // `Fiber.yield` is compiled in line, with no frame: the event is the
+    // same, and a hook turned on while the fiber is suspended in the
+    // compiled yield is called when it is back.
+    run_test(
+        r##"
+        $tp_base = __LINE__
+        def tp_body(x)
+          y = Fiber.yield(x + 1)
+          z = Fiber.yield(y + 1)
+          [:done, z]
+        end
+        def tp_drive(f) = [f.resume(1), f.resume(10), f.resume(100)]
+        log = []
+        tp = TracePoint.new(:fiber_switch) do |t|
+          log << [t.lineno.zero? ? 0 : t.lineno - $tp_base, t.method_id, t.callee_id, t.defined_class.inspect, t.path == __FILE__]
+        end
+        r = []
+        40.times do |i|
+          f = Fiber.new { |x| tp_body(x) }
+          log.clear
+          if i.odd?
+            # Turned on while the fiber is suspended in a `Fiber.yield`.
+            f.resume(1)
+            tp.enable
+            res = [f.resume(10), f.resume(100)]
+            tp.disable
+          else
+            tp.enable
+            res = tp_drive(f)
+            tp.disable
+          end
+          r << [res, log.dup] if i < 2 || i >= 38
+        end
+        r << (r[0] == r[2]) << (r[1] == r[3])
+        # The same with several values and with none.
+        def tp_many = [Fiber.yield, Fiber.yield(1, 2), Fiber.yield(3)]
+        40.times do |i|
+          f = Fiber.new { tp_many }
+          log.clear
+          tp.enable
+          res = [f.resume, f.resume(:a), f.resume(:b), f.resume(:c)]
+          tp.disable
+          r << [res, log.dup] if i == 0 || i == 39
+        end
+        r << (r[-1] == r[-2])
+        r
+        "##,
+    );
+}
+
+#[test]
+fn fiber_switch_hooks_that_raise_and_attributes() {
+    run_test(
+        r##"
+        try = ->(&b) { begin; b.call; rescue Exception => e; [e.class, e.message]; end }
+        r = []
+        # A hook that raises: in a starting fiber it ends the fiber, and
+        # the resumer's own event replaces what the switch brought.
+        tp = TracePoint.new(:fiber_switch) { |t| raise TypeError, "hook #{t.method_id.inspect}" }
+        ran = []
+        f = Fiber.new { ran << :body; Fiber.yield 1; 2 }
+        r << try.() { tp.enable { f.resume } } << ran << f.alive? << tp.enabled?
+        seen = []
+        once = TracePoint.new(:fiber_switch) { |t| seen << t.method_id; raise TypeError, "start" if t.method_id.nil? }
+        f = Fiber.new { ran << :body; 1 }
+        r << try.() { once.enable { f.resume } } << ran << f.alive? << seen
+        # In a fiber that is back from Fiber.yield: raised there.
+        def tp_yields
+          Fiber.yield 1
+        rescue TypeError => e
+          Fiber.yield [:in_fiber, e.message]
+          :over
+        end
+        40.times do |i|
+          f = Fiber.new { tp_yields }
+          f.resume
+          back = TracePoint.new(:fiber_switch) { |t| raise TypeError, "back" if t.method_id == :yield }
+          res = try.() { back.enable { f.resume } }
+          r << res << f.alive? << f.resume if i == 0 || i == 39
+        end
+        # An exception that ends a fiber: the event, then the exception again.
+        log = []
+        both = TracePoint.new(:fiber_switch, :raise) { |t| log << [t.event, t.method_id, t.event == :raise ? t.raised_exception.message : nil] }
+        f = Fiber.new { raise "boom" }
+        r << try.() { both.enable { f.resume } } << log.dup
+        log.clear
+        g = Fiber.new { Fiber.new { raise "deep" }.transfer }
+        r << try.() { both.enable { g.resume } } << log.dup
+        # What the event has and has not, and where it is.
+        attr = TracePoint.new(:fiber_switch) do |t|
+          r << (t.inspect == "#<TracePoint:fiber_switch #{t.path}:#{t.lineno}>") << t.path.nil?
+          r << try.() { t.return_value } << try.() { t.raised_exception } << try.() { t.eval_script }
+          r << t.binding&.local_variable_defined?(:attr)
+        end
+        attr.enable { Fiber.new { }.resume }
+        def tp_target = Fiber.new { }.resume
+        r << try.() { attr.enable(target: method(:tp_target)) { } }
+        # Events of the hooks' own fibers are not raised.
+        n = 0
+        quiet = TracePoint.new(:fiber_switch) { |t| n += 1; Fiber.new { }.resume }
+        quiet.enable { Fiber.new { }.resume }
+        r << n
+        "##,
+    );
+}
+
+#[test]
+fn fiber_switch_events_of_external_enumeration() {
+    run_test(
+        r##"
+        log = []
+        tp = TracePoint.new(:fiber_switch) { |t| log << [t.method_id, t.defined_class, Fiber.current == $tp_main] }
+        $tp_main = Fiber.current
+        e = [1, 2, 3].each
+        g = Enumerator.new { |y| y << 1 << 2 }
+        r = []
+        tp.enable
+        r << e.next << e.next << e.peek
+        r << g.next << g.peek << g.next << begin; g.next; rescue StopIteration; :stop; end
+        tp.disable
+        # Internal iteration switches no fiber.
+        n = log.size
+        tp.enable
+        r << g.to_a << e.map { |x| x * 2 } << g.lazy.map { |x| x + 1 }.first(1) << [1, 2].each_slice(1).to_a
+        tp.disable
+        [r, log.size == n, log]
+        "##,
+    );
+}
+
+#[test]
+fn raise_events_across_fibers() {
+    // An exception that ends a fiber is raised again where the fiber was
+    // switched to from, and one `Fiber#raise` injects is raised in the
+    // fiber's `Fiber.yield`.
+    run_test(
+        r##"
+        $tp_base = __LINE__
+        log = []
+        tp = TracePoint.new(:raise) do |t|
+          log << [t.method_id, t.path == __FILE__ ? t.lineno - $tp_base : 0, t.raised_exception.message]
+        end
+        r = []
+        f = Fiber.new { raise "boom" }
+        tp.enable { f.resume rescue nil }
+        r << log.dup
+        log.clear
+        g = Fiber.new { Fiber.new { raise "deep" }.resume }
+        tp.enable { g.resume rescue nil }
+        r << log.dup
+        log.clear
+        t = Fiber.new { Fiber.new { raise "tr" }.transfer }
+        tp.enable { t.resume rescue nil }
+        r << log.dup
+        log.clear
+        h = Fiber.new { begin; Fiber.send(:yield, 1); rescue => e; 5; end }
+        h.resume
+        tp.enable { r << h.raise("in") }
+        r << log.dup
+        log.clear
+        e = Enumerator.new { |y| y << 1; raise "enum" }
+        tp.enable { e.next; (e.next rescue nil) }
+        r << log.map { |m, _, msg| [m, msg] }
+        log.clear
+        k = Fiber.new { Fiber.yield 1 }
+        k.resume
+        tp.enable { k.kill }
+        r << log.dup
+        "##,
+    );
+}
+
+#[test]
+fn hooks_and_fibers_made_in_hooks() {
+    // A fiber made by a hook raises no event, even after the hook is
+    // over; one made outside and run by a hook does.
+    run_test(
+        r##"
+        n = []
+        keep = []
+        tp = TracePoint.new(:fiber_switch, :raise) do |t|
+          n << [t.event, t.method_id]
+          if keep.empty?
+            f = Fiber.new { (raise "x" rescue nil); Fiber.yield 1; (raise "y" rescue nil); Fiber.yield 2; :end }
+            keep << f
+            n << [:in_hook, f.resume, (tp.event rescue $!.message)]
+          end
+        end
+        r = []
+        tp.enable { Fiber.new { }.resume }
+        r << n.dup
+        n.clear
+        # The hook is over: the fiber it made stays silent.
+        tp.enable { n << [:outside, keep[0].resume] }
+        r << n.dup
+        n.clear
+        # A fiber made outside and run inside a hook is traced.
+        g = Fiber.new { (raise "g1" rescue nil); Fiber.yield 1; (raise "g2" rescue nil); 2 }
+        tp2 = TracePoint.new(:raise) do |t|
+          n << [t.event, t.raised_exception.message]
+          n << [:in_hook, g.resume] if g.alive? && t.raised_exception.message == "outer"
+        end
+        tp2.enable { (raise "outer" rescue nil); n << [:outside, g.resume] }
+        r << n.dup
+        n.clear
+        # Made in a hook and started outside; made outside and started in one.
+        made = nil
+        outer = Fiber.new { (raise "o" rescue nil); :outer_done }
+        tp3 = TracePoint.new(:raise) do |t|
+          n << t.raised_exception.message
+          if t.raised_exception.message == "go"
+            made = Fiber.new { (raise "m" rescue nil); :made_done }
+            n << outer.resume
+          end
+        end
+        tp3.enable { (raise "go" rescue nil); n << made.resume }
+        r << n.dup
+        n.clear
+        # The fiber of an external enumeration first asked for in a hook.
+        e = [1, 2].each
+        tp4 = TracePoint.new(:fiber_switch) { |t| n << [t.method_id, (e.next rescue :err)] }
+        tp4.enable { Fiber.new { }.resume }
+        r << n
+        "##,
+    );
+}
+
 // --- enable(target:, target_line:) ---
 
 #[test]
@@ -1624,7 +2065,7 @@ fn unsupported_events_are_refused_at_enable() {
     let v = run_test_no_result_check(
         r#"
         r = []
-        %i[c_call c_return a_call a_return fiber_switch script_compiled].each do |ev|
+        %i[c_call c_return a_call a_return].each do |ev|
           tp = TracePoint.new(ev) { }
           begin
             tp.enable
@@ -1637,15 +2078,14 @@ fn unsupported_events_are_refused_at_enable() {
         all = TracePoint.new { }
         r << all.enable << all.disable
         ok = TracePoint.new(:line, :class, :end, :call, :return, :raise, :b_call, :b_return,
-                            :thread_begin, :thread_end, :rescue) { }
+                            :thread_begin, :thread_end, :fiber_switch, :script_compiled, :rescue) { }
         r << ok.enable << ok.disable
-        expected = ["c_call", "c_return", "c_call", "c_return", "fiber_switch", "script_compiled",
-                    false, true, false, true]
+        expected = ["c_call", "c_return", "c_call", "c_return", false, true, false, true]
         raise "got #{r.inspect}" unless r == expected
         r.size
         "#,
     );
-    assert_eq!(v.try_fixnum(), Some(10));
+    assert_eq!(v.try_fixnum(), Some(8));
 }
 
 #[test]
@@ -1656,13 +2096,13 @@ fn default_events_are_the_supported_ones() {
         seen = []
         tp = TracePoint.new { |t| seen << t.event if t.path == __FILE__ }
         def tp_default = [1].each { |x| raise "x" rescue x }
-        tp.enable { tp_default; Thread.new { }.join; class TpDefault; end }
-        expected = %i[b_call b_return call class end line raise rescue return]
+        tp.enable { tp_default; Thread.new { }.join; class TpDefault; end; eval("1"); Fiber.new { }.resume }
+        expected = %i[b_call b_return call class end fiber_switch line raise rescue return script_compiled]
         raise "got #{seen.uniq.sort.inspect}" unless seen.uniq.sort == expected
         seen.uniq.size
         "#,
     );
-    assert_eq!(v.try_fixnum(), Some(9));
+    assert_eq!(v.try_fixnum(), Some(11));
 }
 
 #[test]

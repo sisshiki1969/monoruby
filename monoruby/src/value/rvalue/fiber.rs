@@ -63,7 +63,18 @@ impl Drop for FiberInner {
         if let Some(stack) = self.stack {
             let layout = Layout::from_size_align(FIBER_STACK_SIZE, 4096).unwrap();
             unsafe {
-                libc::mprotect(stack.as_ptr() as _, 4096, libc::PROT_WRITE);
+                // The guard page goes back to the allocator readable *and*
+                // writable. `PROT_WRITE` alone happens to be readable on
+                // the hardware, but qemu-user records the page as
+                // write-only and then refuses it as the buffer of a
+                // `read(2)` (EFAULT) once malloc hands it out again: every
+                // later file read of the process could fail, which showed
+                // as a spurious `LoadError` at startup in the aarch64 runs.
+                libc::mprotect(
+                    stack.as_ptr() as _,
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
                 dealloc(stack.as_ptr(), layout);
             }
             self.stack = None;
@@ -228,9 +239,9 @@ impl Fiber {
             // applies (`|a|` receives `:first`, not `[:first]`).
             FiberState::Created => self.invoke_fiber(vm, globals, &arg0),
             FiberState::Suspended if self.executor().is_killed() => {
-                self.deliver_pending_kill(vm, true, arg0.peel())
+                self.deliver_pending_kill(vm, globals, true, arg0.peel())
             }
-            FiberState::Suspended => self.resume_fiber(vm, arg0.peel()),
+            FiberState::Suspended => self.resume_fiber(vm, globals, arg0.peel()),
             FiberState::Terminated => unreachable!(),
         }
     }
@@ -334,10 +345,10 @@ impl Fiber {
             FiberState::Created => {
                 self.prepare_activation(vm, return_to, false);
                 let res = self.invoke_fiber_inner(vm, globals, args, None, false);
-                self.receive_switch_back(vm, res)
+                self.receive_switch_back(vm, globals, res)
             }
             FiberState::Suspended if self.executor().is_killed() => {
-                self.deliver_pending_kill(vm, false, val)
+                self.deliver_pending_kill(vm, globals, false, val)
             }
             FiberState::Suspended => {
                 {
@@ -350,7 +361,7 @@ impl Fiber {
                 #[cfg(feature = "prof")]
                 crate::prof::set_executor(self.executor_ptr());
                 let res = invoker(vm as _, self.executor_mut(), val);
-                self.receive_switch_back(vm, res)
+                self.receive_switch_back(vm, globals, res)
             }
             FiberState::Terminated => unreachable!(),
         }
@@ -383,12 +394,13 @@ impl Fiber {
     pub(crate) fn deliver_pending_kill(
         &mut self,
         vm: &mut Executor,
+        globals: &mut Globals,
         resume_style: bool,
         val: Value,
     ) -> Result<Value> {
         self.executor_mut().set_switch_value(val);
         let err = MonorubyErr::new(MonorubyErrKind::FiberKill, "killed");
-        self.inject_error(vm, err, resume_style)
+        self.inject_error(vm, globals, err, resume_style)
     }
 
     /// The value a switch call evaluates to on the target side: nil for no
@@ -413,6 +425,7 @@ impl Fiber {
     pub(crate) fn inject_error(
         &mut self,
         vm: &mut Executor,
+        globals: &mut Globals,
         err: MonorubyErr,
         resume_style: bool,
     ) -> Result<Value> {
@@ -438,7 +451,7 @@ impl Fiber {
             #[cfg(feature = "prof")]
             crate::prof::set_executor(self.executor_ptr());
             let res = invoker(vm as _, self.executor_mut(), 0);
-            self.receive_switch_back(vm, res)
+            self.receive_switch_back(vm, globals, res)
         } else {
             // Transfer-style (fiber suspended in a transfer): same return
             // target computation as a transfer.
@@ -464,7 +477,7 @@ impl Fiber {
             #[cfg(feature = "prof")]
             crate::prof::set_executor(self.executor_ptr());
             let res = invoker(vm as _, self.executor_mut(), 0);
-            self.receive_switch_back(vm, res)
+            self.receive_switch_back(vm, globals, res)
         }
     }
 
@@ -477,9 +490,12 @@ impl Fiber {
     ) -> Result<Value> {
         let v = match self.state() {
             FiberState::Created => {
+                // Made for this very call: by a TracePoint hook when the
+                // call is in one (see `Fiber.new`).
+                self.executor_mut().trace_active = vm.trace_active;
                 self.invoke_fiber_with_self(vm, globals, &[], self_val.into())?
             }
-            FiberState::Suspended => self.resume_fiber(vm, val)?,
+            FiberState::Suspended => self.resume_fiber(vm, globals, val)?,
             FiberState::Terminated => {
                 return Err(MonorubyErr::stopiterationerr(
                     "iteration reached an end".to_string(),
@@ -504,7 +520,7 @@ impl Fiber {
             // returns nil) — NOT the yielder itself, which previously leaked a
             // `Yielder` into user code (e.g. `r << y.yield(1)`) and then
             // aborted the process when that value was inspected.
-            FiberState::Suspended => self.resume_fiber(vm, Value::nil()),
+            FiberState::Suspended => self.resume_fiber(vm, globals, Value::nil()),
             FiberState::Terminated => Err(MonorubyErr::stopiterationerr(
                 "iteration reached an end".to_string(),
             )),
@@ -560,7 +576,7 @@ impl Fiber {
         let vm_ptr = std::ptr::NonNull::new(vm as *mut Executor).unwrap();
         self.prepare_activation(vm, vm_ptr, true);
         let res = self.invoke_fiber_inner(vm, globals, arg, None, true);
-        self.receive_switch_back(vm, res)
+        self.receive_switch_back(vm, globals, res)
     }
 
     ///
@@ -578,7 +594,7 @@ impl Fiber {
         let vm_ptr = std::ptr::NonNull::new(vm as *mut Executor).unwrap();
         self.prepare_activation(vm, vm_ptr, true);
         let res = self.invoke_fiber_inner(vm, globals, arg, Some(self_val), true);
-        self.receive_switch_back(vm, res)
+        self.receive_switch_back(vm, globals, res)
     }
 
     fn invoke_fiber_inner(
@@ -599,6 +615,18 @@ impl Fiber {
             (false, true) => globals.invokers.fiber,
             (false, false) => globals.invokers.fiber_transfer,
         };
+        // A hook of `:fiber_switch` runs on the new fiber before its
+        // frame takes the arguments (`tracepoint::fiber_started`): they
+        // are kept alive from here meanwhile.
+        let temp = vm.temp_len();
+        if globals.trace.events & crate::builtins::tracepoint::event::FIBER_SWITCH != 0 {
+            for v in arg {
+                vm.temp_push(*v);
+            }
+            if let Some(self_val) = self_val {
+                vm.temp_push(self_val);
+            }
+        }
         let handle = self.executor_mut();
         handle.enter_root_svar_scope(root_lep);
         #[cfg(feature = "prof")]
@@ -614,10 +642,16 @@ impl Fiber {
         );
         #[cfg(feature = "prof")]
         crate::prof::set_executor(vm);
+        vm.temp_clear(temp);
         res
     }
 
-    pub(super) fn resume_fiber(&mut self, vm: &mut Executor, val: Value) -> Result<Value> {
+    pub(super) fn resume_fiber(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        val: Value,
+    ) -> Result<Value> {
         self.check_not_across_resume(vm)?;
         vm.set_resuming_fiber(std::ptr::NonNull::new(self.executor_ptr()));
         {
@@ -631,7 +665,7 @@ impl Fiber {
         #[cfg(feature = "prof")]
         crate::prof::set_executor(self.executor_ptr());
         let res = invoker(vm as _, self.executor_mut(), val);
-        self.receive_switch_back(vm, res)
+        self.receive_switch_back(vm, globals, res)
     }
 
     /// Guard the enumerator-internal resume path (which skips
@@ -683,7 +717,36 @@ impl Fiber {
         val
     }
 
-    fn receive_switch_back(&mut self, vm: &mut Executor, res: Option<Value>) -> Result<Value> {
+    fn receive_switch_back(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        res: Option<Value>,
+    ) -> Result<Value> {
+        // The untraced path hands the result straight on: a `Result`
+        // with a `MonorubyErr` in it is some 200 bytes to move.
+        if globals.trace.events & crate::builtins::tracepoint::event::FIBER_SWITCH == 0 {
+            return self.switched_back(vm, res);
+        }
+        self.switched_back_traced(vm, globals, res)
+    }
+
+    /// `:fiber_switch`, in the fiber switched (back) to, in front of
+    /// what the switch brought.
+    #[cold]
+    #[inline(never)]
+    fn switched_back_traced(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        res: Option<Value>,
+    ) -> Result<Value> {
+        let res = self.switched_back(vm, res);
+        crate::builtins::tracepoint::fiber_switched(vm, globals, res, None)
+    }
+
+    #[inline(always)]
+    fn switched_back(&mut self, vm: &mut Executor, res: Option<Value>) -> Result<Value> {
         #[cfg(feature = "prof")]
         crate::prof::set_executor(vm);
         vm.set_resuming_fiber(None);
@@ -722,10 +785,14 @@ impl Fiber {
             None => {
                 let killed = self.executor().is_killed();
                 if vm.has_error() {
-                    let err = vm.take_error();
+                    let mut err = vm.take_error();
                     if killed && matches!(err.kind(), MonorubyErrKind::FiberKill) {
                         Ok(self.killed_switch_value(vm))
                     } else {
+                        // Raised again on this side of the switch, as
+                        // CRuby's `fiber_switch` does (`rb_exc_raise`):
+                        // `:raise` is announced here once more.
+                        err.raise_traced = false;
                         Err(err)
                     }
                 } else if killed {
