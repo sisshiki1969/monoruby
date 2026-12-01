@@ -595,6 +595,10 @@ pub struct Executor {
     /// raised from inside one, and the hook's `TracePoint` answers for
     /// the last of [`Self::trace_args`].
     pub(crate) trace_active: bool,
+    /// The frame and the instruction trace mode last stepped through in
+    /// this context: a loop's `:line` is not raised again when its head
+    /// is reached from further down the same frame.
+    pub(crate) trace_prev: Option<(Cfp, BytecodePtr)>,
     /// The class / module bodies being run in this context, innermost
     /// last: what `runtime::exit_classdef` needs of the body
     /// `enter_classdef` entered, for `:end`. `None` for a body that
@@ -654,6 +658,7 @@ impl std::default::Default for Executor {
             inherited_storage: None,
             trace_args: Vec::new(),
             trace_active: false,
+            trace_prev: None,
             classdef_bodies: Vec::new(),
         }
     }

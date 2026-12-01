@@ -42,6 +42,21 @@ th.join
 T.disable(tp)
 p T.log.map { |e| [e[1], e[2], e[3], e[8] == th] }
 
+# --- the events of the execution path ---
+tp = T.tracer(T::FRAME)
+class Stepper
+  def run(x)
+    y = [x].map { |v| v + 1 }
+    y.first
+  end
+end
+stepper = Stepper.new
+def stepper.inspect = "#<Stepper>"
+T.enable(tp)
+stepper.run(1)
+T.disable(tp)
+T.log.each { |e| p e if e[4] == File.basename(__FILE__) && e[5] }
+
 # --- a Ruby block hook and a C hook together, and the errors ---
 tp = T.tracer(T::RAISE)
 seen = []

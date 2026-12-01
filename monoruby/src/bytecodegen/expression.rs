@@ -108,8 +108,9 @@ impl<'a> BytecodeGen<'a> {
     ///
     pub(super) fn gen_expr(&mut self, expr: Node, use_mode: UseMode2) -> Result<()> {
         let old = self.temp;
-        //let loc = expr.loc;
+        let outer = std::mem::replace(&mut self.cur_loc, expr.loc);
         self.gen_expr_inner(expr, use_mode)?;
+        self.cur_loc = outer;
         match use_mode {
             UseMode2::Push => {
                 assert_eq!(old + 1, self.temp);
@@ -132,6 +133,13 @@ impl<'a> BytecodeGen<'a> {
     /// `temp` is not moved.
     ///
     pub(super) fn gen_store_expr(&mut self, dst: BcReg, rhs: Node) -> Result<()> {
+        let outer = std::mem::replace(&mut self.cur_loc, rhs.loc);
+        let res = self.gen_store_expr_inner(dst, rhs);
+        self.cur_loc = outer;
+        res
+    }
+
+    fn gen_store_expr_inner(&mut self, dst: BcReg, rhs: Node) -> Result<()> {
         let loc = rhs.loc;
         match rhs.kind {
             NodeKind::Nil => self.emit_nil(dst),
@@ -390,7 +398,7 @@ impl<'a> BytecodeGen<'a> {
                 if self.return_escapes() {
                     return self.gen_method_return(val, UseMode2::Store(dst), loc);
                 } else {
-                    return self.gen_return(val, UseMode2::Store(dst));
+                    return self.gen_return(val, UseMode2::Store(dst), loc);
                 }
             }
             NodeKind::CompStmt(nodes) => {
@@ -862,7 +870,7 @@ impl<'a> BytecodeGen<'a> {
                         } else if self.outer.is_some() {
                             // `break` in a lambda exits the lambda with the
                             // value, like `return` (not a non-local break).
-                            self.gen_return(val, use_mode)?;
+                            self.gen_return(val, use_mode, loc)?;
                             return Ok(());
                         } else {
                             return Err(self.escape_from_eval("break", loc));
@@ -902,7 +910,7 @@ impl<'a> BytecodeGen<'a> {
                     Some(data) => data.clone(),
                     None => {
                         if self.is_block() {
-                            self.gen_return(val, use_mode)?;
+                            self.gen_return(val, use_mode, loc)?;
                             return Ok(());
                         } else {
                             return Err(self.escape_from_eval("next", loc));
@@ -988,7 +996,7 @@ impl<'a> BytecodeGen<'a> {
                 if self.return_escapes() {
                     self.gen_method_return(val, use_mode, loc)?;
                 } else {
-                    self.gen_return(val, use_mode)?;
+                    self.gen_return(val, use_mode, loc)?;
                 }
 
                 return Ok(());
@@ -2562,8 +2570,10 @@ impl<'a> BytecodeGen<'a> {
 // Flow control
 //
 impl<'a> BytecodeGen<'a> {
-    fn gen_return(&mut self, val: Node, use_mode: UseMode2) -> Result<()> {
+    fn gen_return(&mut self, val: Node, use_mode: UseMode2, loc: Loc) -> Result<()> {
+        let outer = self.ret_loc.replace(loc);
         self.gen_expr(val, UseMode2::Ret)?;
+        self.ret_loc = outer;
         if use_mode == UseMode2::Push {
             self.push();
         }

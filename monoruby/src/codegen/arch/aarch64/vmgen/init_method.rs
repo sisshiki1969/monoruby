@@ -8,6 +8,14 @@ impl Codegen {
     /// `+0` stack-offset, `+2` arg_num, `+4` reg_num. (x86 `vm_init`.)
     pub(in crate::codegen) fn a64_op_init_method(&mut self) -> CodePtr {
         let p = self.jit.get_current_address();
+        self.a64_init_method_body();
+        self.a64_fetch_and_dispatch();
+        p
+    }
+
+    /// `Init` up to its callee-entry poll (PC is past the instruction
+    /// afterwards), shared with trace mode's handler (`gen_trace_init`).
+    pub(in crate::codegen) fn a64_init_method_body(&mut self) {
         let skip = self.jit.label();
         let loop_ = self.jit.label();
         let dskip = self.jit.label();
@@ -107,6 +115,71 @@ impl Codegen {
         // frame-consistent poll point on every entry path (including
         // the poll-free Rust invokers).
         self.a64_vm_execute_gc();
+    }
+
+    ///
+    /// Trace mode's pre-instruction stub (`Codegen::set_trace_level`):
+    /// hand the instruction about to run to `tracepoint::trace_step`,
+    /// then go on to its real handler. (x86 `gen_trace_step`.)
+    ///
+    /// Entered where a handler is: PC at the instruction, x30 dead.
+    ///
+    pub(in crate::codegen) fn gen_trace_step(&mut self) -> CodePtr {
+        let p = self.jit.get_current_address();
+        let raise = self.entry_raise.clone();
+        let table = self.trace_base.as_ptr() as u64;
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x(EXEC.0);
+            mov x1, x(GLOBALS.0);
+            mov x2, x(PC.0);
+            mov x9, (crate::builtins::tracepoint::trace_step as *const () as u64);
+            blr x9;
+            // The hook runs Ruby: the frame can have moved to the heap.
+            ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];
+            cbz x0, raise;
+            // What `a64_fetch_and_dispatch` leaves for the handler.
+            mov  x(TBL.0), (table);
+            ldrb x(OP.0), [x(PC.0), #(OPECODE)];
+            ldr  x(TGT.0), [x(TBL.0), x(OP.0), lsl #3];
+            br   x(TGT.0);
+        );
+        p
+    }
+
+    ///
+    /// Trace mode's `Init`: the frame is set up as `a64_op_init_method`
+    /// does, and then `:call` / `:b_call` is raised. (x86 `gen_trace_init`.)
+    ///
+    pub(in crate::codegen) fn gen_trace_init(&mut self) -> CodePtr {
+        let p = self.jit.get_current_address();
+        let raise = self.entry_raise.clone();
+        let ok = self.jit.label();
+        self.a64_init_method_body();
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x(EXEC.0);
+            mov x1, x(GLOBALS.0);
+            sub x2, x(PC.0), #(16);
+            mov x9, (crate::builtins::tracepoint::trace_enter as *const () as u64);
+            blr x9;
+            ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];
+            cbnz x0, ok;
+            // `entry_raise` takes the pc of the raising instruction.
+            sub x(PC.0), x(PC.0), #(16);
+            b raise;
+            ok:
+        );
+        self.a64_fetch_and_dispatch();
+        p
+    }
+
+    /// Trace mode's `LoopStart`: the back-edge poll alone. (x86
+    /// `gen_trace_loop_start`.)
+    pub(in crate::codegen) fn gen_trace_loop_start(&mut self) -> CodePtr {
+        let p = self.jit.get_current_address();
+        self.a64_vm_execute_gc();
+        monoasm_arm64!(&mut self.jit,
+            add x(PC.0), x(PC.0), #(16);
+        );
         self.a64_fetch_and_dispatch();
         p
     }

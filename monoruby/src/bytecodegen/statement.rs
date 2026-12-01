@@ -489,13 +489,12 @@ impl<'a> BytecodeGen<'a> {
         // ensure region without being reused as scratch.
         let errinfo_save: Option<BcReg> = if !rescue.is_empty() || ensure.is_some() {
             let reg: BcReg = self.add_local(None).into();
-            self.emit(
-                BytecodeInst::LoadGvar {
-                    dst: reg,
-                    name: IdentId::get_id(crate::globals::ERRINFO_INTERNAL_GVAR),
-                },
-                Loc::default(),
-            );
+            // Not an instruction of any statement: the first one of the
+            // body is where a `:line` belongs.
+            self.emit_unplaced(BytecodeInst::LoadGvar {
+                dst: reg,
+                name: IdentId::get_id(crate::globals::ERRINFO_INTERNAL_GVAR),
+            });
             Some(reg)
         } else {
             None
@@ -553,6 +552,10 @@ impl<'a> BytecodeGen<'a> {
                 body: deref!(body),
             } in rescue
             {
+                // What `:rescue` reports: the line of the first thing a
+                // matched clause does, binding the exception or, without
+                // a `=> e`, its body.
+                let rescue_loc = assign.as_ref().map_or(body.loc, |assign| assign.loc);
                 if let Some(deref!(assign)) = assign {
                     let loc = assign.loc;
                     // `rescue => recv&.attr`: assign the caught exception via a
@@ -643,6 +646,10 @@ impl<'a> BytecodeGen<'a> {
                 };
                 self.apply_label(cont_pos);
                 self.temp = base;
+                // The clause has matched: `:rescue` is raised in front of
+                // whatever comes next (the body, or the `$!` restore of
+                // an empty one), with the exception still in `err_reg`.
+                self.rescue_sites.push((self.ir.len(), err_reg, rescue_loc));
                 self.rescue_depth += 1;
                 self.gen_expr(body, rescue_use)?;
                 self.rescue_depth -= 1;
@@ -700,7 +707,10 @@ impl<'a> BytecodeGen<'a> {
                 self.ensure.last_mut().unwrap().0 = region_body;
                 self.temp = saved;
             }
-            self.emit(BytecodeInst::Raise(err_reg), Loc::default());
+            // The frame is left where its `ensure` body ends: the line
+            // `:return` reports for it.
+            let reraise = ensure.as_ref().map_or(Loc::default(), |e| last_loc(e));
+            self.emit(BytecodeInst::Raise(err_reg), reraise);
 
             self.exception_table.push(ExceptionEntry {
                 region_id,
@@ -758,7 +768,7 @@ impl<'a> BytecodeGen<'a> {
                 self.gen_expr(ensure.clone(), UseMode2::NotUse)?;
                 self.rescue_depth -= 1;
                 self.ensure.last_mut().unwrap().0 = region_body;
-                self.emit(BytecodeInst::Raise(err_reg), Loc::default());
+                self.emit(BytecodeInst::Raise(err_reg), last_loc(ensure));
                 self.pop();
 
                 self.exception_table.push(ExceptionEntry {
@@ -802,6 +812,15 @@ impl<'a> BytecodeGen<'a> {
 
         Ok(())
     }
+}
+
+/// Where *body* ends: the end of its last statement.
+fn last_loc(body: &Node) -> Loc {
+    let end = match &body.kind {
+        NodeKind::CompStmt(nodes) => nodes.last().map_or(body.loc.1, |node| node.loc.1),
+        _ => body.loc.1,
+    };
+    Loc(end, end)
 }
 
 #[cfg(test)]

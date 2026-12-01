@@ -1595,6 +1595,13 @@ impl FuncInfo {
         self.data.set_codeptr(codeptr)
     }
 
+    /// Replace what a call of this function jumps to, leaving the entry
+    /// label (the wrapper) as it is: trace mode's detour around a
+    /// frameless wrapper (`Store::trace_unhint`).
+    pub(in crate::globals) fn set_codeptr(&mut self, codeptr: monoasm::CodePtr) {
+        self.data.set_codeptr(codeptr)
+    }
+
     #[cfg(feature = "perf")]
     pub(in crate::globals) fn set_wrapper_info(
         &mut self,

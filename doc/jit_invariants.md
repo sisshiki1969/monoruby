@@ -56,7 +56,7 @@ monoruby の JIT は、コンパイル時点で**まだ真である事実**を�
 | I4 | レシーバ／スロットの型・クラス | 別クラスの値が流れてくる、Fixnum のオーバーフロー、`freeze` | クラスガード／型ガード／`jo` | deopt |
 | I5 | フレームが未キャプチャ | ブロック・`Proc.new`・`binding`・`eval` によるヒープ昇格 | `GuardCapture`（meta のビット検査） | deopt |
 | I6 | `eval` 族がフレームを覗かない | `eval` / `instance_eval` / `binding` の呼び出し | **コンパイル時に拒否**（`Effect::EVAL`/`BINDING`） | そもそも投機しない |
-| I7 | 呼び出し・行イベントのフックが存在しない | （未サポート。`TracePoint` は遅い経路のイベントだけ） | 該当イベントを求める TracePoint を `enable` で拒否 | — |
+| I7 | 呼び出し・行イベントのフックが存在しない | `:call` / `:return` / `:b_call` / `:b_return` / `:line` / `:rescue` を求める `TracePoint#enable` | `enable` / `disable` が trace mode を切り替える（`Store::trace_level`） | 全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない |
 | I8 | 呼び出しが単相 | 2 つ目のレシーバクラスの到来 | クラスガードのミス | 一度だけ再コンパイル（多相形へ）／以後は素の deopt |
 | I9 | 遅延した実体（float・転送 rest/kwrest・定数）はフレームに無い | あらゆる側方退出・セーフポイント | — （破れではなく**義務**） | write-back で実体化してから戻る |
 | I10 | GC がオブジェクトを動かさない | （現状の GC は非移動） | 検知機構なし | — |
@@ -253,17 +253,7 @@ ruby/spec が ~15,000 本 / ~300MB を吐いてタイムアウトした
 
 ### 3.9 I7: TracePoint
 
-monoruby には行・呼び出しイベントのフックが**無い**。`Kernel#set_trace_func`
-は CRuby と同じ形（private instance method かつ module function）で存在
-するが、ハンドラを受け取って返すだけの no-op スタブ
-（`monoruby/builtins/kernel.rb`）である。`TracePoint` クラスはあるが
-（`doc/tracepoint.md`）、上げるのは例外の送出・クラス本体の出入り・スレッドの
-開始と終了という、JIT のコードを通らない遅い経路のイベントだけで、
-`:call` / `:return` / `:line` などを求める TracePoint は `enable` の時点で
-`NotImplementedError` にしている。したがって下の前提は今も成り立つ。
-
-これは単なる未実装ではなく、**現在の最適化が寄りかかっている前提**である。
-JIT は次のように「呼び出しが起きた事実」そのものを消している:
+JIT は「呼び出しが起きた事実」そのものを消している:
 
 - trivial method fold — `ISeqHint::ConstReturn` / `SelfReturn` な callee の
   呼び出しを丸ごと消す。
@@ -272,12 +262,32 @@ JIT は次のように「呼び出しが起きた事実」そのものを消し�
 - specialize — callee をコンパイル単位へ取り込む（フレーム自体は作るので
   バックトレースは保たれるが、呼び出し規約は消える）。
 
-イベントフックが入れば、これらは `:call` / `:return` / `:line` イベントを
-落とすことになり等価性を失う。これらのイベントを実装する場合は
-（`doc/tracepoint.md` §5 の第 2 段）、
-**「フックが有効か」を新しいグローバル不変条件として立て**、有効化時に
-全 JIT コードをエビクトする（I3 と同じ形）のが素直である。フックが無効な
-限りコストがゼロという点でも BOP と同型になる。
+どれも `:call` / `:return` / `:line` のイベントを落とす。そこで
+**「これらのイベントを求めるフックが無い」をグローバルな不変条件**とし、
+コンパイル済みコードは検査を 1 つも持たない。破れるのは `TracePoint#enable`
+（`:call` / `:return` / `:b_call` / `:b_return` / `:line` / `:rescue` の
+どれかを求めるもの）だけで、そのとき I3 と同じ形で、ただし全コードを対象に
+復帰する（`Globals::set_trace_level`、`doc/tracepoint.md` §4.5）:
+
+1. 全 iseq のコンパイル済みコードを捨て、入口をウォームアップのスタブへ戻す。
+2. trivial ヒントを外す（Rust の invoker と `Class#new` もヒントを見て
+   フレーム無しで答えるため）。
+3. BOP のバージョンワードを進め、全スレッドのコンパイル済みフレームを chain
+   変換する。フレームを積まないヘルパの中のフレームは `CheckBOP` で、
+   ポーリングで止まっているフレームはポーリングの deopt 出口で抜ける
+   （BOP 再定義が使う 3 つの経路をそのまま使う）。
+4. インタプリタの `dispatch` 表をイベントを上げるハンドラへ差し替える。
+
+破れている間（trace mode）は**何もコンパイルしない**（`jit_profile_patch`
+と `jit_compile_loop` が `Store::trace_level` を見る）。フックが全部外れれば
+表とヒントを戻し、コードは温まり直してコンパイルされる。フックが無効な限り
+コストがゼロという点でも BOP と同型である。
+
+例外の送出・クラス本体の出入り・スレッドの開始と終了のイベントは JIT の
+コードを通らない遅い経路で上がるので、この不変条件に関わらない。
+`Kernel#set_trace_func` は今もハンドラを受け取って返すだけのスタブ
+（`monoruby/builtins/kernel.rb`）で、`:c_call` / `:c_return` は未実装
+（`enable` で `NotImplementedError`）。
 
 ### 3.10 I10: GC がオブジェクトを動かさないこと
 

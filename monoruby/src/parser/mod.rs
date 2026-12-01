@@ -18,7 +18,9 @@ use crate::globals::MonorubyErr;
 
 mod parse_error;
 mod prism_backend;
+mod trace_lines;
 pub(crate) use parse_error::ErrorLevel;
+pub(crate) use trace_lines::SourceLines;
 
 /// Implicit `while gets ... end` wrap requested by the `-n` / `-p`
 /// command-line switches. Applied to exactly one parse — the main

@@ -2517,6 +2517,41 @@ impl Globals {
         });
     }
 
+    ///
+    /// Move the interpreter to trace mode *level* (`Store::trace_level`;
+    /// 0 leaves it). *cfp* is the running frame.
+    ///
+    /// Entering throws all compiled code away and turns every compiled
+    /// frame on a stack into an interpreter frame, as the redefinition of
+    /// a basic operation does for the code that inlined it
+    /// (doc/tracepoint.md §5, doc/jit_invariants.md I7); leaving only puts
+    /// the ordinary handlers back, and what is hot compiles again.
+    ///
+    pub(crate) fn set_trace_level(&mut self, cfp: Cfp, level: u8) {
+        let current = self.store.trace_level;
+        if current == level {
+            return;
+        }
+        self.store.trace_level = level;
+        CODEGEN.with(|codegen| {
+            let mut codegen = codegen.borrow_mut();
+            if current == 0 {
+                let stale = self.store.evict_all_jit_code();
+                // Before the hints go: the revert skips the frameless
+                // wrapper of a hinted method by its hint.
+                self.store.revert_evicted_entries(&mut codegen, &stale);
+                let vm_entry = codegen.vm_entry();
+                let vm_entry = codegen.jit.get_label_address(&vm_entry);
+                self.store.trace_unhint(vm_entry);
+                codegen.evict_compiled_frames(cfp);
+            }
+            codegen.set_trace_level(level);
+            if level == 0 {
+                self.store.trace_rehint();
+            }
+        });
+    }
+
     pub(crate) fn class_version_inc() {
         CODEGEN.with(|codegen| codegen.borrow_mut().class_version_inc());
     }

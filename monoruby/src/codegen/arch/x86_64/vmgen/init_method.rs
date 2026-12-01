@@ -22,6 +22,14 @@ impl Codegen {
     ///
     pub(super) fn vm_init(&mut self) -> CodePtr {
         let label = self.jit.get_current_address();
+        self.vm_init_body();
+        self.fetch_and_dispatch();
+        label
+    }
+
+    /// `Init` up to its callee-entry poll, shared with trace mode's
+    /// handler (`gen_trace_init`).
+    pub(in crate::codegen) fn vm_init_body(&mut self) {
         self.vm_init_func();
         self.fill_nil();
         self.fill_destruct();
@@ -36,8 +44,6 @@ impl Codegen {
         // frame. Closes the "JIT-compiled block body with no polls,
         // called from a native loop" preemption gap uniformly.
         self.vm_execute_gc();
-        self.fetch_and_dispatch();
-        label
     }
 
     ///

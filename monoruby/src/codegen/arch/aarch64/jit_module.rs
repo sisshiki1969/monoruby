@@ -116,6 +116,8 @@ impl JitModule {
             entry_panic,
             write_barrier,
             ivar_ty_observe,
+            vm_dispatch: dispatch.clone().into_boxed_slice().try_into().unwrap(),
+            trace_base: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             dispatch: dispatch.into_boxed_slice().try_into().unwrap(),
             bop_redefined_flags,
             bop_flags,

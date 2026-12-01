@@ -1,13 +1,16 @@
 # TracePoint
 
 `TracePoint` と、その C 側の入口である `ruby/debug.h`（TracePoint C API と
-debug inspector）の設計。段階を分けて入れており、この文書は**第 1 段**（遅い
-経路から上がるイベント）までを実装済みとして書く。残りの段階は §5。
+debug inspector）の設計。段階を分けて入れており、この文書は**第 2 段**（遅い
+経路から上がるイベントと、trace mode が上げる呼び出し・行のイベント）までを
+実装済みとして書く。残りの段階は §5。
 
 - 実装: `monoruby/src/builtins/tracepoint.rs`（フック表、イベントの発火、
   プリミティブ）、`monoruby/builtins/tracepoint.rb`（`TracePoint` クラス）、
-  `monoruby_capi/include/ruby/debug.h` と `monoruby_capi/src/capi.c` の末尾
-  （C API）。
+  `monoruby/src/parser/trace_lines.rs`（`:line` の位置を決めるためのノード表）、
+  `Codegen::set_trace_level` と各アーキテクチャの `gen_trace_*`（trace mode の
+  ハンドラ）、`monoruby_capi/include/ruby/debug.h` と
+  `monoruby_capi/src/capi.c` の末尾（C API）。
 - テスト: `monoruby/tests/tracepoint.rs`、`monoruby/tests/capi/capi_trace.{c,rb}`。
 
 ## 1. 何が動くか
@@ -17,21 +20,28 @@ debug inspector）の設計。段階を分けて入れており、この文書�
 | `:raise` | 済 | `handle_error`（例外が最初に到達したフレーム）、ネイティブメソッドのエラー出口 |
 | `:class` / `:end` | 済 | `runtime::enter_classdef` / `exit_classdef` |
 | `:thread_begin` / `:thread_end` | 済 | `scheduler/native.rs`（本体の前）、`scheduler::thread_body_exit` |
-| `:call` `:return` `:b_call` `:b_return` `:line` `:rescue` | 未（第 2 段） | インタプリタと JIT の trace mode が要る |
-| `:c_call` `:c_return` | 未（第 3 段） | 同上 |
+| `:call` `:return` `:b_call` `:b_return` | 済 | trace mode（§4.5）: `Init` の後、`Ret` の前、`handle_error`（巻き戻りで出るフレーム） |
+| `:line` `:rescue` | 済 | trace mode: 各命令の前のスタブ（§4.7、§4.8） |
+| `:c_call` `:c_return` | 未（第 3 段） | Rust 製メソッドの呼び出し |
 | `:script_compiled` `:fiber_switch` | 未 | `:script_compiled` は iseq オブジェクトが無いと使い道が無い |
 
 `TracePoint.new` はどのイベント名でも CRuby と同じ検査（未知の名前は
 ArgumentError、Symbol に変換できない引数は TypeError、ブロック無しは
 ArgumentError）で受け付ける。**未対応のイベントを含む TracePoint は `enable` の
-時点で `NotImplementedError`**（`TracePoint events not supported yet: line`）に
+時点で `NotImplementedError`**（`TracePoint events not supported yet: c_call`）に
 なる。一部だけ黙って上げないより、頼まれたものを上げられないと言う方が、
-デバッガやカバレッジツールの側で扱いやすい。`enable(target:)` と
-`enable(target_line:)` も未対応（第 4 段）で、`target:` は
-`NotImplementedError`、`target_line:` だけの指定は CRuby と同じ ArgumentError。
+デバッガやカバレッジツールの側で扱いやすい。`:a_call` / `:a_return` は
+`:c_call` / `:c_return` を含むので同じく拒否する。
 
-`Kernel#set_trace_func` は従来どおりハンドラを受け取って返すだけ（呼び出し・
-行イベントが無いので何も上げない）。
+**イベントを 1 つも書かない `TracePoint.new { }`** は、CRuby では「全イベント」
+（`RUBY_EVENT_TRACEPOINT_ALL`）である。monoruby では**対応済みの全イベント**に
+する（`Kernel.__tp_event_flag(:__all)`）。全イベントとして拒否すると、
+この形の TracePoint が段階が全部終わるまで使えないため。
+
+`enable(target:)` と `enable(target:, target_line:)` は動く（§4.9）。
+
+`Kernel#set_trace_func` は従来どおりハンドラを受け取って返すだけで、何も
+上げない（§5）。
 
 ## 2. 構成
 
@@ -49,15 +59,16 @@ pub(crate) struct TraceHooks {
 イベントを上げる場所はどれも最初に `globals.trace.events & BIT` を見る。
 何もトレースしていないプログラムが払うのはこのロードと分岐 1 つだけで、
 それも例外の送出・クラス本体の出入り・スレッドの開始と終了という元々遅い
-経路にしか無い。インタプリタのディスパッチにも JIT の出すコードにも手を
-入れていない（計測は §8）。表は GC のルート（`Globals::mark`）。
+経路にしか無い。呼び出し・行のイベントは trace mode（§4.5）の中でだけ
+上がり、trace mode の外ではインタプリタのハンドラも JIT の出すコードも
+導入前と同じである（計測は §8）。表は GC のルート（`Globals::mark`）。
 
 ビットの値は CRuby の `rb_event_flag_t`（`RUBY_EVENT_RAISE == 0x80` など）と
 同じにしてあり、C API はそのまま渡す。
 
 ### 2.2 実行コンテキストごとの状態
 
-`Executor` に 3 つ持つ。
+`Executor` に 4 つ持つ。
 
 - `trace_args: Vec<TraceArg>` — 走っているフックのイベント（CRuby の
   `rb_trace_arg_t`）。`TracePoint#lineno` などの属性はここから答える。
@@ -65,6 +76,8 @@ pub(crate) struct TraceHooks {
   上げない**（CRuby と同じ。`TracePoint.allow_reentry { }` の中だけ解除）。
 - `classdef_bodies` — 入っているクラス本体（`:end` を上げるかどうかと、その
   本体の FuncId）。
+- `trace_prev` — trace mode が最後に通った `(フレーム, pc)`。ループの `:line`
+  を 1 回だけ上げるために使う（§4.7）。
 
 CRuby と同じく、イベントは個々の TracePoint ではなく実行コンテキストのもの
 である。フックの中ではどの TracePoint オブジェクトに尋ねても同じ答えが返り、
@@ -73,18 +86,26 @@ CRuby と同じく、イベントは個々の TracePoint ではなく実行コ�
 ### 2.3 クラスは Ruby、起動時には読まない
 
 `TracePoint` クラスは `builtins/tracepoint.rb`。状態（イベントのビット、
-ブロック、対象スレッド）は隠しインスタンス変数（`doc/hidden_ivars.md`）。
+ブロック、対象スレッド、`target:` 付きで有効にしたか）は隠しインスタンス変数
+（`doc/hidden_ivars.md`）。
 `startup.rb` が `TracePoint` を autoload として登録するだけなので、定数に
 触れないプログラムはファイルを読まない。Rust 側は `Kernel` の特異メソッドと
 してプリミティブを出す:
 
 | プリミティブ | 役割 |
 | --- | --- |
-| `__tp_event_flag(sym)` | イベント名 → ビット（未知なら nil） |
-| `__tp_enable(tp, events, proc, thread)` / `__tp_disable(tp)` / `__tp_enabled(tp)` | フック表の出し入れ。未対応イベントの拒否はここ |
+| `__tp_event_flag(sym)` | イベント名 → ビット（未知なら nil。`:__all` は対応済みの全イベント） |
+| `__tp_enable(tp, events, proc, thread, target, target_line)` / `__tp_disable(tp)` / `__tp_enabled(tp)` | フック表の出し入れと trace mode の切り替え。未対応イベントの拒否と `target:` の解決はここ |
 | `__tp_attr(name)` | 走っているフックのイベントの属性 |
 | `__tp_allow_reentry { }` | `TracePoint.allow_reentry` |
 | `__debug_frames` | debug inspector 用。フレームごとの `[self, class, binding]`（§6） |
+
+**`tracepoint.rb` 自身はイベントを上げない。** CRuby の `enable` / `disable` は
+C 関数で、トレーサは自分を有効にしたメソッドの行を知らされない。ファイル
+先頭の `# monoruby-untraced: true`（`SourceInfo::untraced`）がその印で、
+このソースのフレームは `:call` / `:return` / `:b_call` / `:b_return` /
+`:line` / `:rescue` のどれも上げない（`frame_events`、`TraceSites::of`）。
+`enable { }` のブロックは利用者のソースなので普通に上がる。
 
 ## 3. Ruby のフレームと C のフレーム
 
@@ -101,9 +122,18 @@ CRuby では C（あるいは `Primitive` 付きの Ruby）でも、monoruby で
 なる。CRuby の区分に合わせるためにメソッドごとに印を付けることはしない。
 この点は CRuby との非互換として許容する（プロジェクトの決定、2026-12-01）。
 
-第 1 段で見える影響は `:raise` だけ: Rust 製メソッドが上げた例外は
-そのメソッドのフレームで、Ruby 製メソッド（`builtins/*.rb` を含む）が
-上げた例外はその Ruby フレームで報告される。
+見える影響:
+
+- `:raise` — Rust 製メソッドが上げた例外はそのメソッドのフレームで、Ruby 製
+  メソッド（`builtins/*.rb` を含む）が上げた例外はその Ruby フレームで
+  報告される。
+- `:call` / `:return` / `:line` — `[1, 2].each { }` は `Array#each` の
+  `:call`（`path` は `<internal:array>` の形）と、その本体の `:line`、ブロックの
+  `:b_call` を上げる。CRuby では `Array#each` は `:c_call`（4.0 では
+  `Primitive` 付きの Ruby で `:call` のものもある）。利用者のコードだけを
+  見たいフックは `tp.path` で絞る（デバッガやカバレッジツールが普通にやって
+  いること）。
+- Rust 製メソッドの呼び出しは、第 3 段までイベントが無い。
 
 ## 4. イベントごとの詳細
 
@@ -189,24 +219,195 @@ join した側で改めて上がる。
 `enable(target_thread:)`（ブロック付きの `enable` の既定値は現在のスレッド）
 は表の `thread` に入り、発火のときに現在のスレッドと比べる。
 
+### 4.5 trace mode
+
+`:call` / `:return` / `:b_call` / `:b_return` / `:line` / `:rescue` は通常の
+実行経路の上にあるイベントで、JIT は呼び出しそのものを消す（trivial method の
+畳み込み、frameless 展開、インライン化）。そこで「これらのイベントを求める
+フックが無い」をグローバルな不変条件にし（`doc/jit_invariants.md` I7）、
+破れている間は **trace mode** に入る。`Store::trace_level` がその状態:
+
+| レベル | 入る条件 | インタプリタ |
+| --- | --- | --- |
+| 0 | 該当イベントを求める有効な TracePoint が無い | 通常のハンドラ |
+| 1 | `:call` `:return` `:b_call` `:b_return` のどれかが求められている | `Init` と `Ret` だけ trace 用 |
+| 2 | `:line` か `:rescue` が求められている | 全命令の前にスタブ |
+
+`TracePoint#enable` / `#disable` のたびに `Globals::set_trace_level` が表から
+レベルを計算し直す。
+
+**入るとき（0 → 1, 2）** は BOP 再定義（I3）と同じ形で、範囲が全コードに
+なっただけである。
+
+1. `Store::evict_all_jit_code` — 全 iseq のコンパイル済みコードを捨て、
+   名前による無効化の索引を空にする。
+2. `Store::revert_evicted_entries` — 各メソッドの入口をウォームアップの
+   スタブへ戻す（BOP のエビクションから切り出した共通部）。
+3. `Store::trace_unhint` — trivial な本体のヒント（`ISeqHint`）を外す。
+   ヒント付きのメソッドは Rust の invoker と `Class#new` がフレーム無しで
+   答えてしまい、イベントが上がらないため。フレームレスのラッパを持つ
+   メソッドは入口を `vm_entry` に向ける。外したヒントと入口は覚えておき、
+   出るときに戻す（`trace_rehint`）。
+4. `Codegen::evict_compiled_frames` — BOP のバージョンワードを進め（フレームを
+   積まないヘルパの中にいるコンパイル済みフレームは `CheckBOP` で、
+   セーフポイントのポーリングで止まっているフレームはポーリングの deopt
+   出口で抜ける）、全スレッドのスタック上のコンパイル済みフレームを chain
+   deopt でインタプリタのフレームに変換する。
+
+**trace mode の間はコンパイルしない。** `jit_profile_patch` はカウンタを
+戻して帰り、`LoopStart` はポーリングだけの版（`gen_trace_loop_start`）に
+差し替える（通常のハンドラは、コンパイルを断られたループを「以後
+コンパイルしない」と印を付けてしまう）。
+
+**インタプリタの切り替え** は `dispatch` 表の書き換えだけである。どの
+ハンドラも次の命令を `dispatch` を引いて飛ぶので、表を書き換えれば全
+スレッドのインタプリタが次の命令から切り替わる。`Codegen` は 3 つの表を持つ:
+`vm_dispatch`（通常）、`trace_base`（通常 + ポーリングだけの `LoopStart`）、
+実際に引かれる `dispatch`。
+
+- レベル 1: `dispatch = trace_base`、`Init` → `gen_trace_init`、`Ret` →
+  `gen_trace_step`。
+- レベル 2: 全エントリが `gen_trace_step`、`Init` だけ `gen_trace_init`。
+- `gen_trace_init` は通常の `Init`（フレームの初期化とポーリング）の後で
+  `tracepoint::trace_enter` を呼ぶ。フックは Ruby を走らせ GC も起きるので、
+  フレームが出来上がってからでなければならない。
+- `gen_trace_step` は `tracepoint::trace_step(vm, globals, pc)` を呼び、
+  `trace_base` を引いて本来のハンドラへ飛ぶ。フックが `tp.binding` で
+  フレームをヒープへ移していることがあるので、戻ったら LFP を読み直す。
+  フックが例外を上げたら、その命令から送出する。
+
+**出るとき（→ 0）** は表を `vm_dispatch` に戻し、ヒントを戻すだけ。捨てた
+コードは温まり直して普通にコンパイルされる。
+
+制限: trace mode の間に定義されたメソッドには trivial ヒントが付かないまま
+になる（遅くなるだけ）。サスペンド中の Fiber のコンパイル済みフレームは
+変換されず、再開後もそのフレームの間はコンパイル済みコードが走る
+（その Fiber のそのフレームのイベントが落ちる。BOP 再定義と同じ制限）。
+
+### 4.6 `:call` / `:return` / `:b_call` / `:b_return`
+
+どのフレームが何を上げるか（`frame_events`）:
+
+| フレーム | 入るとき | 出るとき |
+| --- | --- | --- |
+| メソッド（`def`） | `:call` | `:return` |
+| ブロック、lambda | `:b_call` | `:b_return` |
+| `define_method` の本体（ブロックがメソッドとして走る） | `:call`、`:b_call` の順 | `:b_return`、`:return` の順 |
+| クラス本体、スクリプト、`eval` | 無し（クラス本体は `:class` / `:end`） | 無し |
+| `tracepoint.rb` のフレーム | 無し | 無し |
+
+- **入るとき**: `trace_enter`。`lineno` は `def` / ブロックの始まる行。
+  `tp.parameters` は `Method#parameters` / `Proc#parameters` と同じ
+  （`define_method` の本体は lambda として）。
+- **`Ret` で出るとき**: `trace_step` が `Ret` の前で上げる。`return_value` は
+  `Ret` のオペランドのスロット。`lineno` は、`return` 文（と lambda の `break`）
+  の `Ret` ならその文の行（`TraceSiteKind::Return`）、本体を最後まで走って
+  出るなら本体の終わりの行（`end` / `}` の行）。ブロックの `next` も終わりの
+  行（CRuby と同じ）。
+- **巻き戻りで出るとき**: 例外、`throw`、ブロックからの `return` / `break` で
+  フレームを出るのは `handle_error` で、行き先（`rescue` / `ensure`）がその
+  フレームに無いと分かったところで `tracepoint::frame_left` を呼ぶ。
+  `return_value` は nil、ただしメソッドに届いた `return` はその値、`break` を
+  書いたブロックの `:b_return` は `break` の値。`lineno` は出た命令の行。
+  `ensure` を通って出るフレームは `ensure` の最後の文の行になる（再送出の
+  `Raise` をそこに置いている）。
+- フックが例外を上げると、入るときはその `Init` から、出るときは保留中の
+  例外（や `return`）に置き換わってそのフレームから巻き戻る。
+
+### 4.7 `:line`
+
+CRuby のコンパイラ（`pm_compile_node`）は、prism が `PM_NODE_FLAG_NEWLINE` を
+付けたノード（文の並びの各要素と `if` / `unless`）に入るとき、「直前に
+イベントを出した行と違う行で始まるなら、次に出す命令に `:line` を付ける」
+という規則で行イベントを置く。イベントが報告する行はその**命令**の行である。
+
+monoruby はこの規則を**バイトコードを作るときには何も記録せず**、行を
+トレースするときに初めて再現する。コンパイル時に記録すると、トレースしない
+全プログラムが iseq ごとの表のメモリとコンパイル時間を払うことになる。
+必要な情報は既に iseq のソースマップ（命令ごとの `Loc`）にある。
+
+1. **ノード表**（`parser::SourceLines`）: iseq のソースを prism でもう一度
+   パースし、フラグ付きノードと、`while` / `until` / `for`、`return` /
+   `break` の範囲を集める。ソース 1 つにつき 1 回（`TraceSites::sources`）。
+   prism がフラグを付けないもの（`#{}` の中の 1 文、endless def の本体、
+   条件が静的リテラルの `if`）は CRuby と同じく対象外。
+2. **サイトの表**（`TraceSites::build`）: iseq の命令を先頭から順に見て、
+   各命令の `Loc` を含むノードの鎖（外側から内側）を前の命令の鎖と比べる。
+   **新しく入ったフラグ付きノード**があり、その開始行が直前に出した行と
+   違えば、その命令に Line サイトを置く。iseq ごとに 1 回（最初に
+   その iseq の命令を踏んだとき）。
+3. **実行時**（`step`）: レベル 2 のスタブが命令ごとに `trace_step` を呼び、
+   pc から命令番号を出してサイトの表を二分探索する。
+
+細部:
+
+- **報告する行**はノードの開始行ではなく、そのノードが最初に評価するものの
+  行（`report`）。代入は右辺、括弧は最初の文、配列・ハッシュは最初の要素
+  （全部が静的リテラルなら自分）、`if` は条件、メソッド呼び出しはレシーバ、
+  `&&` / `||` は左辺、`case` は対象か最初の `when` の条件、`return` は
+  最初の引数。複数行にまたがる式で CRuby と同じ行になる。
+- **命令にならない文はイベントを上げない**（使われないリテラルや変数だけの
+  文）。CRuby も同じ。入ったノードが無いので自然にそうなる。
+- **ループ**: `LoopStart` は一番内側のループノードの最初の命令として扱う
+  （ループ本体の中のノードには入れない）。ループの先頭は後退辺の行き先でも
+  あるので、`LoopStart` の Line サイトは「同じフレームのもっと後ろの命令から
+  来た」（`trace_prev`）ときには上げない。`Br` と `LoopEnd` はイベントを
+  運ばない（CRuby の対応する位置には命令が無い）。
+- **ソースマップを密にした**: これまで `Loc::default()` で出していた命令
+  （式の途中の補助的な命令）に、いまコンパイルしている式の位置
+  （`BytecodeGen::cur_loc`、`gen_expr` / `gen_store_expr` が設定）を入れる
+  ようにした。位置を持たないままの命令は `emit_unplaced`（`begin` の
+  `$!` 退避）だけ。バックトレースの行は命令ごとに明示した位置から出て
+  いるので変わらない。
+- **iseq 自身を含むノード**（ブロックを含む文など）は外側の本体のものなので
+  鎖から外す。`def` / `class` の本体と同じ範囲の文も同様。
+
+### 4.8 `:rescue`
+
+`rescue` 節が一致した後、節の本体の前に上がる。monoruby では一致の判定が
+バイトコード（`gen_rescue_teq_condbr`）なので、一致した先の最初の命令に
+サイトを置く。これだけはバイトコード生成が記録する
+（`BytecodeGen::rescue_sites` → `ISeqInfo::rescue_sites`、1 節につき
+`(命令番号, スロット, 位置)` の 1 要素。行に直すのもトレースするときである）。
+例外はスロットから読む（`TraceSiteKind::Rescue(slot)`）。`lineno` は
+`rescue => e` があればその行、無ければ節の本体の行（CRuby と同じ）。
+同じ命令に `:rescue` と `:line` があるときは `:rescue` が先。
+
+### 4.9 `enable(target:)` / `enable(target:, target_line:)`
+
+CRuby は対象の iseq の命令列にだけイベントを埋め込む。monoruby では
+**フック表の上のフィルタ**である（`Target`）: フックは他と同じく表に載り、
+イベントのフレームの iseq が対象の範囲（同じソース、対象の範囲に字句的に
+含まれる）にあるときだけ呼ばれる。
+
+- 対象は Ruby で書かれた `Method` / `UnboundMethod` / `Proc`（`define_method`
+  のメソッドはそのブロック）。それ以外は ArgumentError
+  `specified target is not supported`（CRuby と同じ）。
+- 対象とその中のブロックが上げ得るイベントだけに絞る。1 つも残らなければ
+  ArgumentError `can not enable any hooks`（例: メソッドに `:b_call` だけ）。
+- `target_line:` は、その行を報告するイベントだけ。`:call` / `:b_call` は
+  本体の最初の `:line` がその行のとき（CRuby は「その行の命令に付いた
+  イベント」を有効にし、`:call` は本体の最初の命令に付いているため）。
+- 対象付きのフックは対象無しのフックの後に呼ぶ（CRuby と同じ順）。
+- ネストした有効化、ブロック付きの `disable` などの検査とメッセージは
+  CRuby と同じ（`tracepoint.rb`）。
+
+対象付きでも trace mode は VM 全体で入る。対象の外のコードもインタプリタで
+走るので、CRuby の「対象以外は無コスト」にはならない。
+
 ## 5. 今後の段階
 
 1. **第 1 段（済）**: クラス、遅い経路のイベント、`ruby/debug.h`。VM と JIT の
    通常経路は無変更。
-2. **第 2 段: trace mode**。`:call` `:return` `:b_call` `:b_return` `:line`
-   `:rescue`。これらは通常経路の上にあるので、「フックが有効か」を新しい
-   グローバルな不変条件として立てる（`doc/jit_invariants.md` I7）:
-   有効化のときに全 JIT コードをエビクトし（BOP 再定義と同じ形、実行中の
-   フレームは chain 変換）、インタプリタはイベントを上げるディスパッチ表に
-   切り替え、JIT はコンパイルしないか、イベント付きのコードを出す。無効の
-   間のコストはゼロのまま。`:rescue` は `rescue` 節が一致した後に上がる
-   イベントで、monoruby ではその判定がバイトコード（`gen_rescue_teq_condbr`）
-   なので `handle_error` からは上げられず、ここに入る。
+2. **第 2 段（済）**: trace mode と `:call` `:return` `:b_call` `:b_return`
+   `:line` `:rescue`（§4.5〜§4.8）。当初は第 4 段にしていた
+   `enable(target:)` / `target_line:` も、フィルタとして入れた（§4.9）。
 3. **第 3 段**: `:c_call` / `:c_return`（Rust 製メソッドの呼び出し。§3 の
-   規則どおり）。
-4. **第 4 段**: `enable(target:)` / `target_line:`（iseq 単位の有効化）。
-
-`Kernel#set_trace_func` は第 2・3 段のイベントの上に載せる。
+   規則どおり）と、それを含む `:a_call` / `:a_return`。
+4. **その後**: `Kernel#set_trace_func`（`c-call` / `c-return` を含む全イベントを
+   渡す API なので第 3 段の上に載せる。それまでは何も上げないスタブのまま）、
+   `:script_compiled`、`:fiber_switch`、trace mode で走るコードをイベント付きで
+   コンパイルすること（いまはインタプリタだけ）。
 
 ## 6. C API（`ruby/debug.h`）
 
@@ -257,8 +458,8 @@ CRuby と同じく `ruby.h` から見える。
   CRuby と同じ結果になる。
 - **debug_inspector**: `DebugInspector.open { |dc| ... }`。
 - **debug** の C 拡張: ビルドでき、`DEBUGGER__.capture_frames` /
-  `frame_depth` が動く。gem の Ruby 側は `:line` などの TracePoint と
-  `RubyVM::InstructionSequence` を使うので、デバッガとして動くのは第 2 段以降。
+  `frame_depth` が動く。gem の Ruby 側は `RubyVM::InstructionSequence` を
+  使うので、デバッガとしてはまだ動かない。
 
 未実装: `rb_profile_frames` の系列、`rb_add_event_hook` の系列、postponed
 job。参照するだけならロードでき、呼ぶと `NotImplementedError`
@@ -268,7 +469,10 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
 
 意図したもの:
 
-- 未対応のイベントは `enable` で `NotImplementedError`（§1）。
+- 未対応のイベントは `enable` で `NotImplementedError`（§1）。イベントを
+  書かない `TracePoint.new { }` は対応済みの全イベント。
+- Ruby で書かれた core メソッド（`Array#each`、`Integer#times`、`Kernel#loop`
+  など）は `:call` / `:return` と本体の `:line` を上げる（§3）。
 - Ruby フレームと C フレームの区分は monoruby での実装言語で決まる（§3）。
   例: `Kernel#Integer` は monoruby では Rust なので、`Integer("z")` の `:raise`
   は `method_id == :Integer` の C フレームとして報告され、`path` は呼び出し元。
@@ -290,24 +494,63 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   `raise` を `exception reentered (fatal)` にする。monoruby はしない。
 - `TracePoint.singleton_methods(false)` に `:allocate` が入る（`allocate` を
   TypeError にするために定義しているため。`Thread` と同じ）。
+- `:line` は「命令にならない文は上げない」点は同じだが、何が命令にならないかは
+  コンパイラごとに違う。分かっている差: 値を使わない静的な配列リテラル
+  （`[1, 2]` だけの文）で monoruby は `:line` を上げる（monoruby は使わない
+  配列も作る命令を出し、CRuby は何も出さない）。
+  `ensure` 節の最後の文が値を使わない式のとき、CRuby はその行を次の
+  `leave` の行として報告する。`for` の本体が変数 1 つだけのとき。
+- UTF-8 として不正なバイトを含むソースは、保持しているソース文字列が
+  置換文字入り（`from_utf8_lossy`）なので、再パースしたノードの位置が
+  ソースマップとずれ、`:line` が落ちたりずれたりし得る。
+- `enable(target:)` でも対象の外のコードがインタプリタで走る（§4.9）。
+- trace mode に入った時点でサスペンド中の Fiber のコンパイル済みフレームは、
+  そのフレームを出るまでイベントを上げない（§4.5）。
 
 ## 8. 検証
 
 - `monoruby/tests/tracepoint.rs` — 属性、1 回の送出に 1 回、フックの順序と
   再入、フックが上げる例外、Binding への書き込み、コンパイル済みの呼び出し元、
-  `target_thread`、クラス本体のあらゆる出方、スレッドのイベント。スナップ
-  ショットオラクルで CRuby 4.0.9 と比較（JIT を温めた 25 回の繰り返し込み）。
-  未対応イベントの拒否だけは monoruby 固有なので直接検査。
+  `target_thread`、クラス本体のあらゆる出方、スレッドのイベント、メソッドと
+  ブロックの出入り（巻き戻りで出るフレームを含む）、`:line`（複数行の式、
+  ループ、`begin` / `rescue` / `ensure`）、コンパイル済みフレームの途中からの
+  有効化と無効化、trivial メソッド、スレッドと Fiber、`enable(target:)` と
+  `target_line:`。スナップショットオラクルで CRuby 4.0.9 と比較（JIT を温めた
+  25 回の繰り返し込み。つまり毎回 trace mode に入って出る）。未対応イベントの
+  拒否、イベント無しの `TracePoint.new`、`tracepoint.rb` を追跡しないことは
+  monoruby 固有なので直接検査。
+- `monoruby/src/parser/trace_lines.rs` の単体テスト — どのノードがフラグ付きか。
 - `monoruby/tests/capi/capi_trace.{c,rb}` — 同じ C ソースを CRuby と monoruby
-  でビルドして出力を比較（`tests/capi.rs`）。C のフック、`rb_tracearg_*`、
-  debug inspector、bindex と同じ「`:raise` のフックから inspector を開く」形。
-- ruby/spec: `core/tracepoint` は 79 例中 18 例（導入前は 0。残りは第 2 段の
-  イベントが要るものと、スレッドの開始順に依存する 2 例 = #2345）。
-  `optional/capi` の `debug_spec` は全通過、`tracepoint_spec` は
-  `RUBY_EVENT_LINE` を使う 4 例が残る。
-- コスト（何もトレースしていないとき。cachegrind の Ir、release、導入前 → 後）:
-  起動（`-e ''`）+0.11%、`benchmark/app_fib.rb` +0.04%、
-  `benchmark/so_nbody.rb` −0.02%。計装した遅い経路そのもののマイクロベンチ
-  では、Ruby の `raise` + `rescue` 1 回あたり約 30 Ir（+0.28%）、Rust 製
-  メソッドが上げる例外 1 回あたり約 50 Ir（+0.52%）、クラス本体の出入り 1 回
-  あたり約 80 Ir（+2.2%）。
+  でビルドして出力を比較（`tests/capi.rs`）。C のフック、`rb_tracearg_*`
+  （`return_value` を含む）、debug inspector、bindex と同じ「`:raise` の
+  フックから inspector を開く」形。
+- ruby/spec: `core/tracepoint` は 79 例中 75 例（第 1 段では 18）。残りは
+  `:script_compiled` が要る `eval_script`、`:c_call` の `inspect`、スレッドの
+  開始順に依存する 2 例（#2345）。`optional/capi` の `debug_spec` と
+  `tracepoint_spec` は全通過。
+- コスト（何もトレースしていないとき。cachegrind の Ir、release）:
+
+  | | 導入前 | 第 1 段 | 第 2 段 |
+  | --- | ---: | ---: | ---: |
+  | 起動（`-e ''`） | 234,256,509 | 234,520,271 (+0.11%) | 234,813,443 (+0.24%) |
+  | `benchmark/app_fib.rb` | 856,617,867 | 856,955,130 (+0.04%) | 856,930,129 (+0.04%) |
+  | `benchmark/so_nbody.rb` | 1,770,310,922 | 1,769,883,591 (−0.02%) | 1,770,137,149 (−0.01%) |
+
+  第 2 段の起動の増分（約 30 万 Ir）はバイトコード生成の側にある
+  （`cur_loc` の出し入れ、`rescue` 節の記録、`# monoruby-untraced` の検出。
+  検出は `# monoruby-hidden-ivars` と 1 回の走査にまとめてある）。実行中の
+  コードは変わらない。遅い経路のマイクロベンチは第 1 段から、Ruby の
+  `raise` + `rescue` 1 回あたり約 45 Ir（+0.4%。`handle_error` が出るフレームの
+  `:return` を見る分）、クラス本体の出入りは変わらず。
+- 速度（トレース中。`fib(27)`、release、秒。イベント数は CRuby と一致）:
+
+  | | monoruby | CRuby 4.0.9 | CRuby + YJIT |
+  | --- | ---: | ---: | ---: |
+  | トレース無し（`fib(32)`） | 0.020 | 0.148 | 0.020 |
+  | `:call` のフック（64 万イベント） | 0.062 | 0.046 | 0.046 |
+  | `:line` のフック（127 万イベント） | 0.176 | 0.078 | 0.081 |
+  | フックを外した後（`fib(32)`） | 0.019 | 0.130 | 0.148 |
+
+  `:line` は全命令の前で Rust の関数を呼ぶので CRuby の 2 倍強かかる（iseq
+  ごとにサイトのある命令だけを止めるようにすれば縮む。未着手）。フックを
+  外した後は、捨てたコードが温まり直して元の速度に戻る。

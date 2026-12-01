@@ -164,6 +164,76 @@ impl Codegen {
     }
 
     ///
+    /// Trace mode's pre-instruction stub (`Codegen::set_trace_level`):
+    /// hand the instruction about to run to `tracepoint::trace_step`,
+    /// then go on to its real handler.
+    ///
+    /// Entered where a handler is, so with `r13` past the instruction and
+    /// nothing else live. The hook runs Ruby: the frame can have moved to
+    /// the heap when it comes back (`TracePoint#binding`), and an
+    /// exception of the hook is raised from this instruction.
+    ///
+    pub(in crate::codegen) fn gen_trace_step(&mut self) -> CodePtr {
+        let label = self.jit.get_current_address();
+        let raise = self.entry_raise();
+        monoasm! { &mut self.jit,
+            movq rdi, rbx;
+            movq rsi, r12;
+            lea  rdx, [r13 - 16];
+            movq rax, (crate::builtins::tracepoint::trace_step);
+            call rax;
+        };
+        self.restore_lfp();
+        let table = self.trace_base.as_ptr();
+        monoasm! { &mut self.jit,
+            testq rax, rax;
+            jeq  raise;
+            // What `fetch_and_dispatch` leaves for the handler.
+            movq r15, (table);
+            movzxb rax, [r13 - 10];  // OPECODE - 16
+            jmp [r15 + rax * 8];
+        };
+        label
+    }
+
+    ///
+    /// Trace mode's `Init`: the frame is set up as `vm_init` does, and
+    /// then `:call` / `:b_call` is raised — not before, since the hook
+    /// runs Ruby (and so the collector) over this frame.
+    ///
+    pub(in crate::codegen) fn gen_trace_init(&mut self) -> CodePtr {
+        let label = self.jit.get_current_address();
+        let raise = self.entry_raise();
+        self.vm_init_body();
+        monoasm! { &mut self.jit,
+            movq rdi, rbx;
+            movq rsi, r12;
+            lea  rdx, [r13 - 16];
+            movq rax, (crate::builtins::tracepoint::trace_enter);
+            call rax;
+        };
+        self.restore_lfp();
+        monoasm! { &mut self.jit,
+            testq rax, rax;
+            jeq  raise;
+        };
+        self.fetch_and_dispatch();
+        label
+    }
+
+    ///
+    /// Trace mode's `LoopStart`: the back-edge poll alone. Nothing is
+    /// compiled in trace mode, and the ordinary handler would mark a loop
+    /// whose compile was declined as never to be compiled.
+    ///
+    pub(in crate::codegen) fn gen_trace_loop_start(&mut self) -> CodePtr {
+        let label = self.jit.get_current_address();
+        self.vm_execute_gc();
+        self.fetch_and_dispatch();
+        label
+    }
+
+    ///
     /// Emit the VM entry and every bytecode-opcode handler, returning their
     /// entry points. The arch-neutral [`Codegen::construct_vm`] lays the
     /// returned [`VmHandlers`] into the `dispatch` table.

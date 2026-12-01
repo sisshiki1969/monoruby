@@ -681,6 +681,19 @@ struct BytecodeGen<'a> {
     /// compiled: non-local exits restore `$!` only when they leave a
     /// rescue clause (`$!` cannot have changed elsewhere).
     rescue_depth: usize,
+    /// Where a matched `rescue` clause starts: the index of its first
+    /// instruction, the slot of the exception, and the clause. They
+    /// become the iseq's `rescue_sites` (TracePoint's `:rescue`).
+    rescue_sites: Vec<(usize, BcReg, Loc)>,
+    /// The node being compiled: what an instruction emitted with no
+    /// location of its own (a `Mov`, a literal, `Ret`) is recorded
+    /// under, so that every instruction of a statement lies inside it in
+    /// the sourcemap. TracePoint's `:line` sites are derived from that.
+    cur_loc: Loc,
+    /// The `return` statement being compiled: its `Ret` is recorded
+    /// under it rather than under the returned expression, which is how
+    /// `:return` tells it from a body running off its end.
+    ret_loc: Option<Loc>,
     /// One entry per enclosing `begin` region (innermost last): the
     /// region's `ensure` body (if any) and its `$!`-on-entry save slot
     /// (present when the region has rescue clauses). Non-local exits
@@ -765,6 +778,9 @@ impl<'a> BytecodeGen<'a> {
             ensure: vec![],
             scope_locals: vec![],
             rescue_depth: 0,
+            rescue_sites: vec![],
+            cur_loc: Loc::default(),
+            ret_loc: None,
             block_param,
             redo_label: Label(0),
             retry_labels: vec![],
@@ -930,7 +946,13 @@ impl<'a> BytecodeGen<'a> {
         }
 
         let ast = info.ast;
-        if !prologue_has_side_effects && let Some(hint) = self.hint(&ast, info.params.req_num()) {
+        // A hinted method is answered without a frame, so it would raise no
+        // `:call` in trace mode (`Store::trace_unhint`): a body compiled
+        // there simply goes without the hint.
+        if !prologue_has_side_effects
+            && self.store.trace_level == 0
+            && let Some(hint) = self.hint(&ast, info.params.req_num())
+        {
             self.store[self.iseq_id].hint = hint;
         }
         self.apply_label(self.redo_label);
@@ -1453,7 +1475,20 @@ impl<'a> BytecodeGen<'a> {
         self.labels.labels[label.0] = Some(pos);
     }
 
+    /// Emit *op* under no location at all: bookkeeping that belongs to
+    /// no node, which the `:line` sites must not take for the first
+    /// instruction of a statement.
+    fn emit_unplaced(&mut self, op: BytecodeInst) {
+        self.ir.push((op, Loc::default()));
+        self.sp.push(BcTemp(self.temp));
+    }
+
     fn emit(&mut self, op: BytecodeInst, loc: Loc) {
+        let loc = if loc == Loc::default() {
+            self.cur_loc
+        } else {
+            loc
+        };
         self.ir.push((op, loc));
         self.sp.push(BcTemp(self.temp));
     }
@@ -1609,7 +1644,8 @@ impl<'a> BytecodeGen<'a> {
             Some(ret) => ret,
             None => self.pop().into(),
         };
-        self.emit(BytecodeInst::Ret(ret), Loc::default());
+        let loc = self.ret_loc.unwrap_or_default();
+        self.emit(BytecodeInst::Ret(ret), loc);
         Ok(())
     }
 
