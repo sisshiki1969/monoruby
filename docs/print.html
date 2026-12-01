@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f7e95be7.js";
+            window.path_to_searchindex_js = "searchindex-54c02e62.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -13797,7 +13797,7 @@ intern していた。digest.c は呼ぶたびにクラスの <code>metadata</co
 約 2 倍）。Rails は既定で <code>OpenSSL::Digest</code> を使い、rubygems のハッシュも
 OpenSSL なので、<code>Digest::*</code> を小さな入力で大量に呼ぶ経路は少ない。</li>
 <li><strong>結果</strong>: ruby/spec <code>library/digest</code> 129 例 0 失敗、<code>library/openssl</code>
-も変わらず 0 失敗。<code>tests/openssl_digest.rs</code> の
+も変わらず 0 失敗。<code>tests/digest.rs</code> の
 <code>digest_library_matches_cruby</code> が #2334 の各項目と <code>$LOADED_FEATURES</code> を
 CRuby と比較する。</li>
 </ul>
