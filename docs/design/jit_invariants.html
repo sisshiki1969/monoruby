@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fbb6a49c.js";
+            window.path_to_searchindex_js = "../searchindex-aa5df601.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -237,7 +237,7 @@
 <tr><td>I4</td><td>レシーバ／スロットの型・クラス</td><td>別クラスの値が流れてくる、Fixnum のオーバーフロー、<code>freeze</code></td><td>クラスガード／型ガード／<code>jo</code></td><td>deopt</td></tr>
 <tr><td>I5</td><td>フレームが未キャプチャ</td><td>ブロック・<code>Proc.new</code>・<code>binding</code>・<code>eval</code> によるヒープ昇格</td><td><code>GuardCapture</code>（meta のビット検査）</td><td>deopt</td></tr>
 <tr><td>I6</td><td><code>eval</code> 族がフレームを覗かない</td><td><code>eval</code> / <code>instance_eval</code> / <code>binding</code> の呼び出し</td><td><strong>コンパイル時に拒否</strong>（<code>Effect::EVAL</code>/<code>BINDING</code>）</td><td>そもそも投機しない</td></tr>
-<tr><td>I7</td><td>呼び出し・行イベントのフックが存在しない</td><td><code>:call</code> / <code>:return</code> / <code>:b_call</code> / <code>:b_return</code> / <code>:line</code> / <code>:rescue</code> を求める <code>TracePoint#enable</code></td><td><code>enable</code> / <code>disable</code> が trace mode を切り替える（<code>Store::trace_level</code>）</td><td>全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない</td></tr>
+<tr><td>I7</td><td>呼び出し・行イベントのフックが存在しない</td><td><code>:call</code> / <code>:return</code> / <code>:b_call</code> / <code>:b_return</code> / <code>:line</code> を求める <code>TracePoint#enable</code></td><td><code>enable</code> / <code>disable</code> が trace mode を切り替える（<code>Store::trace_level</code>）</td><td>全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない</td></tr>
 <tr><td>I8</td><td>呼び出しが単相</td><td>2 つ目のレシーバクラスの到来</td><td>クラスガードのミス</td><td>一度だけ再コンパイル（多相形へ）／以後は素の deopt</td></tr>
 <tr><td>I9</td><td>遅延した実体（float・転送 rest/kwrest・定数）はフレームに無い</td><td>あらゆる側方退出・セーフポイント</td><td>— （破れではなく<strong>義務</strong>）</td><td>write-back で実体化してから戻る</td></tr>
 <tr><td>I10</td><td>GC がオブジェクトを動かさない</td><td>（現状の GC は非移動）</td><td>検知機構なし</td><td>—</td></tr>
@@ -418,8 +418,9 @@ ruby/spec が ~15,000 本 / ~300MB を吐いてタイムアウトした
 <p>どれも <code>:call</code> / <code>:return</code> / <code>:line</code> のイベントを落とす。そこで
 <strong>「これらのイベントを求めるフックが無い」をグローバルな不変条件</strong>とし、
 コンパイル済みコードは検査を 1 つも持たない。破れるのは <code>TracePoint#enable</code>
-（<code>:call</code> / <code>:return</code> / <code>:b_call</code> / <code>:b_return</code> / <code>:line</code> / <code>:rescue</code> の
-どれかを求めるもの）だけで、そのとき I3 と同じ形で、ただし全コードを対象に
+（<code>:call</code> / <code>:return</code> / <code>:b_call</code> / <code>:b_return</code> / <code>:line</code> の
+どれかを求めるもの。<code>:rescue</code> は節の一致判定というインタプリタしか実行しない
+命令から上がるので、この不変条件に関わらない）だけで、そのとき I3 と同じ形で、ただし全コードを対象に
 復帰する（<code>Globals::set_trace_level</code>、<code>doc/tracepoint.md</code> §4.5）:</p>
 <ol>
 <li>全 iseq のコンパイル済みコードを捨て、入口をウォームアップのスタブへ戻す。</li>
