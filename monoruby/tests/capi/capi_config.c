@@ -274,7 +274,9 @@ static const char *const MACROS[][2] = {
     E(HAVE_STATX),
     E(HAVE_STDALIGN_H),
     E(HAVE_STDATOMIC_H),
-    E(HAVE_STDBOOL_H),
+    /* HAVE_STDBOOL_H is left out: whether configure writes it depends on
+     * the autoconf that generated it (CRuby 4.0.9 built from the release
+     * tarball has it, ruby/setup-ruby's prebuilt 4.0.9 does not). */
     E(HAVE_STDINT_H),
     E(HAVE_STDIO_H),
     E(HAVE_STDLIB_H),
