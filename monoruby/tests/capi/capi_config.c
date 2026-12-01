@@ -407,6 +407,7 @@ static const char *const MACROS[][2] = {
     E(RBIMPL_ATTR_PACKED_STRUCT_END()),
     E(RB_THREAD_LOCAL_SPECIFIER),
     E(RSHIFT(x,y)),
+    E(RUBY_ALIAS_FUNCTION(prot, name, args)),
     E(RUBY_ALIAS_FUNCTION_TYPE(type, prot, name, args)),
     E(RUBY_ALIAS_FUNCTION_VOID(prot, name, args)),
     E(RUBY_FUNCTION_NAME_STRING),

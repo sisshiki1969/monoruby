@@ -1500,9 +1500,14 @@ CRuby と違うコードパスになる。
     librt から移った `timer_create` など）は出た版で `__GLIBC_PREREQ` を見る。
     答えの無い libc（musl など）はヘッダと型だけ。
   - コンパイラの組み込み（`__builtin_*_overflow_p`、`__optimize__` 属性）は
-    gcc だけ、関数の alias は Mach-O 以外だけ。CRuby の答えは CRuby を
-    ビルドしたコンパイラのものなので、clang で拡張を作るとここだけ CRuby と
-    違う（clang に無いものを約束しない）。
+    gcc だけ、関数の alias は Mach-O 以外だけ。無いときの `FUNC_MINIMIZED` /
+    `RUBY_ALIAS_FUNCTION_TYPE` などは attributes.h の代替定義で、clang で
+    ビルドされた macOS の CRuby と同じ展開になる。CRuby の答えは CRuby を
+    ビルドしたコンパイラのものなので、Linux で clang を使って拡張を作ると
+    ここだけ gcc 製の CRuby と違う（clang に無いものを約束しない）。
+  - `HAVE_STDBOOL_H` は定義するがテストでは比べない。configure を作った
+    autoconf の版で有無が変わる（リリース tarball からの 4.0.9 にはあり、
+    ruby/setup-ruby の 4.0.9 には無い）。
   - 型の変換（`NUM2MODET`・`DEVT2NUM`・`RLIM2NUM`・`OFFT2NUM`・`CLOCKID2NUM`
     と `PRI_*_PREFIX`・`SIGNEDNESS_OF_*`）は OS ごと（macOS の `mode_t` は
     unsigned short、`dev_t` は int、`off_t` / `rlim_t` は long long）。
