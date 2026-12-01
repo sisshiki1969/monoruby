@@ -1,0 +1,9 @@
+<li class="comment" id="<%= dom_id comment %>">
+  <span class="avatar" style="--hue: <%= hue_for(comment) %>" aria-hidden="true"><%= initial_of(comment.body) %></span>
+  <div class="comment-body">
+    <p><%= comment.body %></p>
+    <time datetime="<%= comment.created_at.iso8601 %>"><%= time_ago_in_words(comment.created_at) %> ago</time>
+  </div>
+  <%= button_to "×", post_comment_path(comment.post, comment), method: :delete,
+        class: "icon-btn", title: "Delete comment", aria: { label: "Delete comment" } %>
+</li>

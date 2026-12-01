@@ -65,6 +65,8 @@ Daily-updated pass statistics, compared with CRuby / TruffleRuby / JRuby, are pu
 
 The [Compatibility](https://sisshiki1969.github.io/monoruby/docs/compatibility.html) chapter of the documentation breaks the numbers down by category, explains how they are measured, and lists the behaviours that differ from CRuby by design.
 
+Ruby on Rails runs unmodified: [samples/rails](samples/rails/) generates a small blog with a stock `rails new` (default Gemfile, Puma, SQLite, Hotwire) and runs its tests and server on monoruby.
+
 ## Prerequisites
 
 ### Platform

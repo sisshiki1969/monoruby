@@ -1,0 +1,33 @@
+<% content_for :title, @post.title %>
+
+<article class="article glass" style="--hue: <%= hue_for(@post) %>">
+  <div class="cover cover-wide" aria-hidden="true"><span><%= initial_of(@post.title) %></span></div>
+
+  <div class="article-body">
+    <%= render @post %>
+
+    <div class="actions">
+      <%= link_to "← All posts", posts_path, class: "btn btn-ghost" %>
+      <span class="actions-spacer"></span>
+      <%= link_to "Edit", edit_post_path(@post), class: "btn btn-secondary" %>
+      <%= button_to "Delete", @post, method: :delete, class: "btn btn-danger",
+            form: { data: { turbo_confirm: "Delete this post and its comments?" } } %>
+    </div>
+  </div>
+</article>
+
+<section id="comments" class="comments glass">
+  <h2>Comments <span class="count"><%= @post.comments.size %></span></h2>
+
+  <ul class="comment-list">
+    <%= render(@post.comments.order(:created_at)) || tag.li("No comments yet. Be the first.", class: "empty") %>
+  </ul>
+
+  <%= form_with model: [ @post, Comment.new ], class: "comment-form" do |form| %>
+    <%= form.label :body, "Leave a comment", class: "label" %>
+    <%= form.textarea :body, rows: 3, placeholder: "Say something nice…", class: "input" %>
+    <div class="form-actions">
+      <%= form.submit "Post comment", class: "btn btn-primary" %>
+    </div>
+  <% end %>
+</section>

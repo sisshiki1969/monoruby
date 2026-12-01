@@ -1,0 +1,14 @@
+<article class="post-card" id="<%= dom_id post %>" style="--hue: <%= hue_for(post) %>">
+  <%= link_to post, class: "post-card-link" do %>
+    <div class="cover" aria-hidden="true"><span><%= initial_of(post.title) %></span></div>
+    <div class="post-card-body">
+      <time datetime="<%= post.created_at.iso8601 %>"><%= post.created_at.strftime("%B %-d, %Y") %></time>
+      <h2><%= post.title %></h2>
+      <p><%= truncate(post.body, length: 150) %></p>
+      <div class="post-card-meta">
+        <span class="chip"><%= pluralize(post.comments.size, "comment") %></span>
+        <span class="read-more">Read <span aria-hidden="true">→</span></span>
+      </div>
+    </div>
+  <% end %>
+</article>
