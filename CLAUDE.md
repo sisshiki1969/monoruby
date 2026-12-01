@@ -580,7 +580,11 @@ External crates (fetched from git):
   `sqlite3_aggregate_context`, which is C memory the collector cannot
   see. `SQLite3::Backup` (the online-backup API; Lobsters loads its file
   database into `:memory:` with it) wraps `sqlite3_backup_*` the same
-  way. A `collation` with a real comparator is still unsupported.
+  way. `busy_handler` (what `busy_handler_timeout=`, and so Rails'
+  adapter, waits on a locked database with) is a real SQLite busy
+  callback on the same guard, installed around `sqlite3_prepare_v2`
+  too, since reading the schema can find the database locked.
+  A `collation` with a real comparator is still unsupported.
 - `bcrypt` (crypt_blowfish-compatible) — the native half of the bcrypt
   gem: `String.__bcrypt_salt` / `__bcrypt_crypt` (**the `ext/bcrypt`
   extension**, `libbcrypt_native.so`) behind `gem/bcrypt_ext.rb`, which stands in for `bcrypt_ext.so` and

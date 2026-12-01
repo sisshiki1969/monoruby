@@ -484,15 +484,15 @@ fn sqlite3_unsupported_callbacks_refuse() {
         ]
         raise "got #{r.inspect}" unless r == expected
         # Accepted and remembered, but nothing is registered with SQLite:
-        # `enable_load_extension` has nothing to enable, and the three
-        # callbacks below are never called back into.
+        # `enable_load_extension` has nothing to enable, and the two
+        # callbacks below are never called back into. (`busy_handler` is
+        # real: see `sqlite3_busy_handler`.)
         r2 = []
         r2 << db.enable_load_extension(true)
         r2 << db.trace { |sql| sql }
         r2 << (db.authorizer = proc { 0 })
-        r2 << db.busy_handler { 0 }
         r2 << db.busy_timeout(50)
-        raise "got #{r2.inspect}" unless r2 == [nil, nil, r2[2], nil, nil] && r2[2].is_a?(Proc)
+        raise "got #{r2.inspect}" unless r2 == [nil, nil, r2[2], db] && r2[2].is_a?(Proc)
         # `discard` abandons the connection without closing it, which is
         # what the gem's fork safety does in a child.
         db.send(:discard)
@@ -500,7 +500,7 @@ fn sqlite3_unsupported_callbacks_refuse() {
         r.size + r2.size
         "##,
     );
-    assert_eq!(v.try_fixnum(), Some(7));
+    assert_eq!(v.try_fixnum(), Some(6));
 }
 
 /// The failure paths of opening a connection, and `open16`, which the
@@ -1002,6 +1002,84 @@ fn sqlite3_from_another_thread() {
         }.value
         res << Thread.new { begin; db.execute("select nosuch()"); rescue SQLite3::Exception => e; [e.class, e.message]; end }.value
         res << Thread.new { db.prepare("select ?").execute(7).to_a }.value
+        res
+        "##,
+    );
+}
+
+/// `busy_handler` is SQLite's busy callback: called with the number of
+/// times it has already been called for this lock, retrying until it
+/// answers `false` (nil retries too). It runs from inside a prepare that
+/// reads the schema as well as from a step; an exception it raises gives
+/// up the wait and is what the statement raises. `busy_timeout=`
+/// replaces it, `busy_handler(nil)` removes it, and anything answering
+/// `call` will do (#2328).
+#[test]
+fn sqlite3_busy_handler() {
+    ensure_extension("sqlite3_native");
+    run_test_once(
+        r##"
+        require "rubygems"
+        require "sqlite3"
+        require "tmpdir"
+        res = []
+        Dir.mktmpdir do |dir|
+          path = File.join(dir, "busy.db")
+          a = SQLite3::Database.new(path)
+          a.execute("create table t(x)")
+          # Opened before the lock is taken and never used, so its first
+          # prepare has to read the schema under the lock.
+          fresh = SQLite3::Database.new(path)
+          b = SQLite3::Database.new(path)
+          b.execute("select count(*) from t")
+          a.execute("begin exclusive")
+
+          calls = []
+          res << fresh.busy_handler { |c| calls << c; c < 3 }.equal?(fresh)
+          res << fresh.busy_timeout(1000).equal?(fresh)
+          fresh.busy_handler { |c| calls << c; c < 3 }
+          res << (begin; fresh.execute("select * from t"); rescue => e; e.class; end)
+          res << calls
+
+          calls = []
+          b.busy_handler { |c| calls << c; c < 2 ? nil : false }
+          res << (begin; b.execute("insert into t values (1)"); rescue => e; e.class; end)
+          res << calls
+
+          b.busy_handler { |c| raise "boom #{c}" }
+          res << (begin; b.execute("insert into t values (1)"); rescue => e; [e.class, e.message]; end)
+
+          callable = Object.new
+          def callable.call(c) = (a = (@seen ||= []); a << c; a.size < 2)
+          b.busy_handler(callable)
+          res << (begin; b.execute("insert into t values (1)"); rescue => e; e.class; end)
+          res << callable.instance_variable_get(:@seen)
+
+          calls = []
+          b.busy_handler { |c| calls << c; a.execute("commit") if c == 1; true }
+          b.execute("insert into t values (2)")
+          res << calls << b.execute("select x from t")
+
+          a.execute("begin exclusive")
+          b.busy_timeout = 5000
+          b.busy_handler(nil)
+          res << (begin; b.execute("insert into t values (3)"); rescue => e; e.class; end)
+          calls = []
+          b.busy_handler { |c| calls << c; false }
+          b.busy_timeout = 10
+          res << (begin; b.execute("insert into t values (3)"); rescue => e; e.class; end)
+          res << calls
+          res << (begin; b.busy_handler(1, 2); rescue => e; [e.class, e.message]; end)
+
+          # What `busy_handler_timeout=` (Rails' adapter) waits with: the
+          # lock is released by another thread while this one waits.
+          b.busy_handler_timeout = 5000
+          t = Thread.new { sleep 0.2; a.execute("commit") }
+          b.execute("insert into t values (4)")
+          t.join
+          res << b.execute("select x from t")
+          [a, b, fresh].each(&:close)
+        end
         res
         "##,
     );
