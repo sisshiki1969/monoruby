@@ -63,7 +63,18 @@ impl Drop for FiberInner {
         if let Some(stack) = self.stack {
             let layout = Layout::from_size_align(FIBER_STACK_SIZE, 4096).unwrap();
             unsafe {
-                libc::mprotect(stack.as_ptr() as _, 4096, libc::PROT_WRITE);
+                // The guard page goes back to the allocator readable *and*
+                // writable. `PROT_WRITE` alone happens to be readable on
+                // the hardware, but qemu-user records the page as
+                // write-only and then refuses it as the buffer of a
+                // `read(2)` (EFAULT) once malloc hands it out again: every
+                // later file read of the process could fail, which showed
+                // as a spurious `LoadError` at startup in the aarch64 runs.
+                libc::mprotect(
+                    stack.as_ptr() as _,
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
                 dealloc(stack.as_ptr(), layout);
             }
             self.stack = None;
