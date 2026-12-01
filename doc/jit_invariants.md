@@ -56,7 +56,7 @@ monoruby の JIT は、コンパイル時点で**まだ真である事実**を�
 | I4 | レシーバ／スロットの型・クラス | 別クラスの値が流れてくる、Fixnum のオーバーフロー、`freeze` | クラスガード／型ガード／`jo` | deopt |
 | I5 | フレームが未キャプチャ | ブロック・`Proc.new`・`binding`・`eval` によるヒープ昇格 | `GuardCapture`（meta のビット検査） | deopt |
 | I6 | `eval` 族がフレームを覗かない | `eval` / `instance_eval` / `binding` の呼び出し | **コンパイル時に拒否**（`Effect::EVAL`/`BINDING`） | そもそも投機しない |
-| I7 | 呼び出し・行イベントのフックが存在しない | `:call` / `:return` / `:b_call` / `:b_return` / `:line` / `:rescue` を求める `TracePoint#enable` | `enable` / `disable` が trace mode を切り替える（`Store::trace_level`） | 全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない |
+| I7 | 呼び出し・行イベントのフックが存在しない | `:call` / `:return` / `:b_call` / `:b_return` / `:line` を求める `TracePoint#enable` | `enable` / `disable` が trace mode を切り替える（`Store::trace_level`） | 全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない |
 | I8 | 呼び出しが単相 | 2 つ目のレシーバクラスの到来 | クラスガードのミス | 一度だけ再コンパイル（多相形へ）／以後は素の deopt |
 | I9 | 遅延した実体（float・転送 rest/kwrest・定数）はフレームに無い | あらゆる側方退出・セーフポイント | — （破れではなく**義務**） | write-back で実体化してから戻る |
 | I10 | GC がオブジェクトを動かさない | （現状の GC は非移動） | 検知機構なし | — |
@@ -265,8 +265,9 @@ JIT は「呼び出しが起きた事実」そのものを消している:
 どれも `:call` / `:return` / `:line` のイベントを落とす。そこで
 **「これらのイベントを求めるフックが無い」をグローバルな不変条件**とし、
 コンパイル済みコードは検査を 1 つも持たない。破れるのは `TracePoint#enable`
-（`:call` / `:return` / `:b_call` / `:b_return` / `:line` / `:rescue` の
-どれかを求めるもの）だけで、そのとき I3 と同じ形で、ただし全コードを対象に
+（`:call` / `:return` / `:b_call` / `:b_return` / `:line` の
+どれかを求めるもの。`:rescue` は節の一致判定というインタプリタしか実行しない
+命令から上がるので、この不変条件に関わらない）だけで、そのとき I3 と同じ形で、ただし全コードを対象に
 復帰する（`Globals::set_trace_level`、`doc/tracepoint.md` §4.5）:
 
 1. 全 iseq のコンパイル済みコードを捨て、入口をウォームアップのスタブへ戻す。

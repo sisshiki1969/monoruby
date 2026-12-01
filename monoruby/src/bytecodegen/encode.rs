@@ -104,7 +104,7 @@ impl<'a> BytecodeGen<'a> {
             .collect();
         let rescue_sites: Vec<_> = std::mem::take(&mut self.rescue_sites)
             .into_iter()
-            .map(|(idx, reg, loc)| (idx as u32, self.slot_id(&reg), loc))
+            .map(|(idx, loc)| (idx as u32, loc))
             .collect();
         let info = self.iseq_mut();
         info.rescue_sites = rescue_sites;

@@ -1069,7 +1069,52 @@ pub(super) extern "C" fn rescue_array_teq(
     lhs: Value,
     rhs: Value,
 ) -> Option<Value> {
-    array_teq_impl(vm, globals, lhs, rhs, op::cmp_teq_rescue_values)
+    let site_pc = vm.site_pc();
+    let res = array_teq_impl(vm, globals, lhs, rhs, op::cmp_teq_rescue_values)?;
+    rescue_matched(vm, globals, site_pc, rhs, res)
+}
+
+/// A `rescue` clause's match against one class (`RescueTEq`, opcode
+/// 157): `lhs === rhs`, *rhs* being the exception.
+pub(super) extern "C" fn rescue_teq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lhs: Value,
+    rhs: Value,
+    is_func_call: bool,
+) -> Option<Value> {
+    let site_pc = vm.site_pc();
+    let res = op::cmp_teq_rescue_values(vm, globals, lhs, rhs, is_func_call)?;
+    rescue_matched(vm, globals, site_pc, rhs, res)
+}
+
+///
+/// The answer *res* of a `rescue` clause's match at *site_pc*, raising
+/// TracePoint's `:rescue` when the clause has matched *exception*.
+///
+/// The two instructions that match a clause run in the interpreter
+/// only: compiled code has no edge into an exception handler, a frame
+/// that catches an exception goes on from `handle_error` interpreted.
+/// So this is the one place a clause matches, and a `:rescue` hook asks
+/// nothing of compiled code (doc/tracepoint.md §4.8).
+///
+fn rescue_matched(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    site_pc: usize,
+    exception: Value,
+    res: Value,
+) -> Option<Value> {
+    if globals.trace.events & tracepoint::event::RESCUE != 0 && res.as_bool() {
+        // SAFETY: the interpreter stored the pc of the instruction it
+        // called this helper for.
+        let pc = unsafe { BytecodePtr::from_raw(site_pc as *mut _) }?;
+        if let Err(err) = tracepoint::rescued(vm, globals, pc, exception) {
+            vm.set_error(err);
+            return None;
+        }
+    }
+    Some(res)
 }
 
 fn array_teq_impl(

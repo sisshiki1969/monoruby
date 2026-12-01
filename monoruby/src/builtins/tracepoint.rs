@@ -30,11 +30,14 @@ pub(crate) mod event {
     /// raises in its trace mode (`Store::trace_level`): those of a frame
     /// entered or left (level 1) ...
     pub const FRAME: u32 = CALL | RETURN | B_CALL | B_RETURN;
-    /// ... and those tied to an instruction (level 2).
-    pub const STEP: u32 = LINE | RESCUE;
+    /// ... and the one tied to an instruction (level 2). `:rescue` is
+    /// tied to one too, but to one only the interpreter runs
+    /// (`runtime::rescue_matched`): it needs no trace mode.
+    pub const STEP: u32 = LINE;
     /// What is delivered so far. `:c_call` / `:c_return` are the next
     /// stage (doc/tracepoint.md §5).
-    pub const SUPPORTED: u32 = CLASS | END | RAISE | THREAD_BEGIN | THREAD_END | FRAME | STEP;
+    pub const SUPPORTED: u32 =
+        CLASS | END | RAISE | RESCUE | THREAD_BEGIN | THREAD_END | FRAME | STEP;
 }
 
 /// `(flag, name)` of every `TracePoint` event, in CRuby's bit order.
@@ -127,8 +130,8 @@ pub(crate) struct TraceHooks {
     pub(crate) events: u32,
     /// Most recently enabled first, the order CRuby calls them in.
     hooks: Vec<TraceHook>,
-    /// Where the bodies stepped through so far raise `:line` and
-    /// `:rescue`.
+    /// Where the bodies stepped through so far (or looked into by
+    /// `enable(target:)`) raise `:line` and `:rescue`.
     sites: TraceSites,
 }
 
@@ -204,10 +207,10 @@ impl TraceSites {
         let mut sites: Vec<_> = info
             .rescue_sites
             .iter()
-            .map(|&(idx, slot, loc)| TraceSite {
+            .map(|&(idx, loc)| TraceSite {
                 idx,
                 line: info.sourceinfo.get_line(&loc).max(0) as u32,
-                kind: TraceSiteKind::Rescue(slot),
+                kind: TraceSiteKind::Rescue,
             })
             .collect();
         // The nodes the last instruction was in, outermost first.
@@ -281,10 +284,10 @@ impl TraceSites {
                 });
             }
         }
-        // `:rescue` (the clause), then `:line` (its body), then the `Ret`.
+        // In instruction order; a clause in front of its body's line.
         sites.sort_by_key(|site| {
             let order = match site.kind {
-                TraceSiteKind::Rescue(_) => 0,
+                TraceSiteKind::Rescue => 0,
                 TraceSiteKind::Line => 1,
                 TraceSiteKind::Return => 2,
             };
@@ -501,6 +504,9 @@ fn target_of(
         line: line.map(|line| u32::try_from(line).unwrap_or(u32::MAX)),
     };
     let on_line = |line: u32| target.line.is_none_or(|l| l == line);
+    // What something in the target raises at all, and what it raises on
+    // the line asked for.
+    let mut present = 0;
     let mut raised = 0;
     for inner in globals.store.iseqs_where(|info| target.covers(info)) {
         let sites = globals.trace.sites.of(&globals.store, inner);
@@ -515,6 +521,7 @@ fn target_of(
         } else {
             (event::B_CALL, event::B_RETURN)
         };
+        present |= call | ret;
         if target.line.is_none() || first_line_of(&sites).is_some_and(on_line) {
             raised |= call;
         }
@@ -523,15 +530,23 @@ fn target_of(
         if on_line(last.max(0) as u32) {
             raised |= ret;
         }
-        for site in sites.iter().filter(|site| on_line(site.line)) {
-            raised |= match site.kind {
+        for site in sites.iter() {
+            let event = match site.kind {
                 TraceSiteKind::Line => event::LINE,
-                TraceSiteKind::Rescue(_) => event::RESCUE,
+                TraceSiteKind::Rescue => event::RESCUE,
                 TraceSiteKind::Return => ret,
             };
+            if on_line(site.line) {
+                raised |= event;
+            }
+            present |= event & !event::LINE;
         }
     }
-    if events & raised == 0 {
+    // CRuby counts the instructions it turns an event on for, and the
+    // line picks among those of `:line` only: with another event that
+    // the target has somewhere, a line nothing is on is accepted, and
+    // nothing is raised.
+    if events & (raised | present) == 0 {
         return Err(MonorubyErr::argumenterr("can not enable any hooks"));
     }
     Ok((events & raised, target))
@@ -1061,9 +1076,8 @@ pub(crate) extern "C" fn trace_enter(
 }
 
 ///
-/// Trace mode's stub in front of the instruction at *pc*: its `:line` and
-/// `:rescue`, and `:return` / `:b_return` when it is the `Ret` of the
-/// frame.
+/// Trace mode's stub in front of the instruction at *pc*: its `:line`,
+/// and `:return` / `:b_return` when it is the `Ret` of the frame.
 ///
 pub(crate) extern "C" fn trace_step(
     vm: &mut Executor,
@@ -1091,7 +1105,7 @@ fn step(vm: &mut Executor, globals: &mut Globals, pc: BytecodePtr) -> Result<()>
     let first = sites.partition_point(|site| site.idx < idx);
     let mut return_line = None;
     for site in sites[first..].iter().take_while(|site| site.idx == idx) {
-        let (event, value) = match site.kind {
+        match site.kind {
             TraceSiteKind::Line => {
                 // A loop announces its line as it is entered. Its first
                 // instruction is also where every turn starts over: not
@@ -1101,18 +1115,23 @@ fn step(vm: &mut Executor, globals: &mut Globals, pc: BytecodePtr) -> Result<()>
                 {
                     continue;
                 }
-                (event::LINE, Value::nil())
             }
-            TraceSiteKind::Rescue(slot) => {
-                (event::RESCUE, cfp.lfp().register(slot).unwrap_or_default())
-            }
+            // Raised by the clause's match (`rescued`).
+            TraceSiteKind::Rescue => continue,
             TraceSiteKind::Return => {
                 return_line = Some(site.line as usize);
                 continue;
             }
-        };
-        if globals.trace.events & event != 0 {
-            let arg = frame_arg(globals, event, cfp, pc, site.line as usize, value);
+        }
+        if globals.trace.events & event::LINE != 0 {
+            let arg = frame_arg(
+                globals,
+                event::LINE,
+                cfp,
+                pc,
+                site.line as usize,
+                Value::nil(),
+            );
             fire(vm, globals, arg)?;
         }
     }
@@ -1136,6 +1155,43 @@ fn step(vm: &mut Executor, globals: &mut Globals, pc: BytecodePtr) -> Result<()>
         }
     }
     Ok(())
+}
+
+///
+/// `:rescue`: a `rescue` clause of the running frame has matched
+/// *exception*, at the match instruction *pc*. The caller has tested
+/// `globals.trace.events`.
+///
+/// Unlike the other events tied to an instruction this one is raised in
+/// trace mode and out of it alike, since the matches of a clause are
+/// instructions compiled code never runs (`runtime::rescue_matched`).
+/// The clause is the one whose body comes next: the first of the
+/// iseq's `rescue_sites` past the match.
+///
+pub(crate) fn rescued(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    pc: BytecodePtr,
+    exception: Value,
+) -> Result<()> {
+    if vm.trace_active {
+        return Ok(());
+    }
+    let cfp = vm.cfp();
+    let Some(iseq) = globals.store[cfp.lfp().func_id()].is_iseq() else {
+        return Ok(());
+    };
+    let info = &globals.store[iseq];
+    let idx = info.get_pc_index(Some(pc)).to_usize() as u32;
+    let sites = &info.rescue_sites;
+    let site = sites.get(sites.partition_point(|&(site, _)| site <= idx));
+    // Not in the runtime's own `TracePoint` code.
+    let Some(&(_, loc)) = site.filter(|_| !info.sourceinfo.untraced) else {
+        return Ok(());
+    };
+    let line = info.sourceinfo.get_line(&loc).max(0) as usize;
+    let arg = frame_arg(globals, event::RESCUE, cfp, pc, line, exception);
+    fire(vm, globals, arg)
 }
 
 ///
@@ -1340,4 +1396,91 @@ fn suspended_pc(globals: &Globals, callee: Cfp, frame: Cfp) -> Option<BytecodePt
     }
     // SAFETY: range-checked against the iseq's bytecode.
     unsafe { BytecodePtr::from_raw(slot as *mut _) }.filter(|pc| info.contains_pc(*pc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs *code* and answers its value and the names of the bodies
+    /// that have compiled code afterwards.
+    fn run(globals: &mut Globals, code: &str) -> (Value, Vec<String>) {
+        let res = globals
+            .run(code, std::path::Path::new("."))
+            .unwrap_or_else(|err| panic!("{err:?}"));
+        let compiled = globals
+            .store
+            .iseqs_where(|info| info.has_jit_code())
+            .into_iter()
+            .map(|iseq| globals.store[iseq].name())
+            .collect();
+        (res, compiled)
+    }
+
+    const HOT: &str = r##"
+        def tp_hot(n)
+          s = 0
+          i = 0
+          while i < n
+            begin
+              raise "hot" if i % 10 == 0
+              s += i
+            rescue
+              s -= 1
+            end
+            i += 1
+          end
+          s
+        end
+        $log = []
+        50.times { tp_hot(40) }
+    "##;
+
+    #[test]
+    fn rescue_hook_leaves_compiled_code_alone() {
+        // `:rescue` is raised by the interpreter's match of a clause: a
+        // hook for it enters no trace mode, and the compiled method keeps
+        // running compiled (it raises from compiled code, and its
+        // clause goes on interpreted, as with no hook).
+        let mut globals = Globals::new_test();
+        let (res, compiled) = run(
+            &mut globals,
+            &format!(
+                r##"{HOT}
+                $tp = TracePoint.new(:rescue, :raise) {{ |t| $log << [t.event, t.lineno] }}
+                $tp.enable
+                [tp_hot(40), $log.size, $log.uniq]
+                "##
+            ),
+        );
+        assert_eq!(
+            res.inspect(&globals.store),
+            "[716, 8, [[:raise, 7], [:rescue, 10]]]"
+        );
+        assert_eq!(globals.store.trace_level, 0);
+        assert_ne!(globals.trace.events & event::RESCUE, 0);
+        assert!(
+            compiled.iter().any(|name| name.contains("tp_hot")),
+            "{compiled:?}"
+        );
+    }
+
+    #[test]
+    fn line_hook_evicts_compiled_code() {
+        // The contrast: an event of the ordinary execution path.
+        let mut globals = Globals::new_test();
+        let (res, compiled) = run(
+            &mut globals,
+            &format!(
+                r##"{HOT}
+                $tp = TracePoint.new(:line) {{ |t| $log << t.lineno }}
+                $tp.enable
+                [tp_hot(40), $log.size > 100]
+                "##
+            ),
+        );
+        assert_eq!(res.inspect(&globals.store), "[716, true]");
+        assert_eq!(globals.store.trace_level, 2);
+        assert!(compiled.is_empty(), "{compiled:?}");
+    }
 }
