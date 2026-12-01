@@ -189,6 +189,7 @@ fn main() {
     // (`extensions/<arch>/<api>/<gem>`); the `cfg!` default omits it. On
     // Linux the `cfg!` default already equals the host string, so a missing
     // host Ruby costs nothing there.
+    let mut probed_platform = None;
     if let Some(ruby) = find_ruby()
         && let Ok(output) = Command::new(&ruby)
             .args(["-e", "print(RUBY_PLATFORM)"])
@@ -202,12 +203,14 @@ fn main() {
             // Human-facing breadcrumb (mirrors ruby_version above); the
             // runtime reads the baked-in env var, not this file.
             let _ = fs::write(lib_path.join("ruby_platform"), plat);
+            probed_platform = Some(plat.to_string());
         }
     }
 
     for (src, dst) in &sources {
         copy_dir_all(src, dst).unwrap();
     }
+    install_platform_header(&staging.join("include"), probed_platform.as_deref());
     install_cruby_header_names(&staging.join("include"));
     build_capi_archive(&staging.join("capi"));
     build_capi_stubs_archive(&staging.join("capi"));
@@ -425,6 +428,30 @@ fn build_capi_archive(capi_dir: &Path) {
              C extensions cannot be built with mkmf against this install"
         ),
     }
+}
+
+/// Write `include/ruby/monoruby_platform.h`, which `ruby/config.h` reads
+/// for `RUBY_PLATFORM`: the string the interpreter reports
+/// (`globals::ruby_platform`), so a C extension sees the same platform as
+/// Ruby code, the macOS Darwin version included.
+fn install_platform_header(include_dir: &Path, probed: Option<&str>) {
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let fallback = match (arch.as_str(), os.as_str()) {
+        ("aarch64", "macos") => "arm64-darwin",
+        ("x86_64", "macos") => "x86_64-darwin",
+        ("aarch64", _) => "aarch64-linux",
+        _ => "x86_64-linux",
+    };
+    let platform = probed.unwrap_or(fallback);
+    fs::write(
+        include_dir.join("ruby/monoruby_platform.h"),
+        format!(
+            "/* Written by build.rs: RUBY_PLATFORM as this monoruby reports it (ruby/config.h). */\n\
+             #define RUBY_PLATFORM \"{platform}\"\n"
+        ),
+    )
+    .unwrap();
 }
 
 /// Lay the CRuby public header *names* monoruby has no header of its own

@@ -14,10 +14,10 @@
 #ifndef MONORUBY_CAPI_RUBY_ST_H
 #define MONORUBY_CAPI_RUBY_ST_H 1
 
+#include "ruby/config.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <limits.h>
-#include "ruby/config.h"
 
 #ifdef __cplusplus
 extern "C" {

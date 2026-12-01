@@ -42,7 +42,7 @@ fn out_dir(flavor: &str) -> PathBuf {
 /// script: the stage 1 surface and the stage 2 one (TypedData, alloc
 /// functions, blocks from C, `rb_call_super`, Struct), and the stages
 /// after them.
-const FIXTURES: [&str; 15] = [
+const FIXTURES: [&str; 16] = [
     "capi_hello",
     "capi_data",
     "capi_st",
@@ -58,6 +58,7 @@ const FIXTURES: [&str; 15] = [
     "capi_datatypes",
     "capi_procio",
     "capi_trace",
+    "capi_config",
 ];
 
 /// The C++ extension source, built by the C++ compiler on both sides.
@@ -81,6 +82,10 @@ fn build_for_monoruby_once() -> Option<PathBuf> {
             .arg(root.join("monoruby_capi/include"))
             .arg("-I")
             .arg(root.join("monoruby_ext_sys/include"))
+            // After the source tree: what build.rs writes into the
+            // installed copy only (`ruby/monoruby_platform.h`).
+            .arg("-I")
+            .arg(Path::new(env!("MONORUBY_INSTALL_ROOT")).join("include"))
             .arg("-o")
             .arg(dir.join(format!("{name}.so")))
             .arg(manifest_dir().join(format!("tests/capi/{name}.c")))
