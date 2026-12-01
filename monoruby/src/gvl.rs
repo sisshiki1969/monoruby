@@ -115,9 +115,10 @@ impl Gvl {
     /// The thread is done for good. Must not hold the lock.
     pub(crate) fn unregister(&self, _th: GvlThread) {}
 
-    /// Whether `th` is queued for the lock right now. A spawner uses it
-    /// to hand a freshly started thread its first slice: once the new
-    /// thread is in the queue, a [`Gvl::yield_now`] reaches it.
+    /// Whether `th` is queued for the lock right now. A spawner waits
+    /// for it before returning, so that its next release of the lock (a
+    /// blocking call, [`Gvl::yield_now`], preemption) reaches the new
+    /// thread.
     pub(crate) fn is_waiting(&self, probe: &GvlWaitProbe) -> bool {
         self.state
             .lock()
