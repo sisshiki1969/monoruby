@@ -275,7 +275,9 @@ fn fiddle_call_inner(
     // SAFETY: `c_args` outlives the call below, and `cif` was built from the
     // same type codes the arguments were marshalled with.
     // `___call` has no descriptor, so no string-return folding.
-    let result = unsafe { call_with_cif(&cif, func, &ffi_args, ret_type_code, false)? };
+    let result = with_callback_context(vm, globals, || unsafe {
+        call_with_cif(&cif, func, &ffi_args, ret_type_code, false)
+    })?;
 
     // Keep c_args alive until here
     drop(ffi_args);
@@ -433,6 +435,9 @@ impl FfiWorkerCall {
     /// Perform the call. Runs without the GVL — must not touch the Ruby
     /// heap or any interpreter state.
     pub(crate) fn run(&self) -> i64 {
+        // A callback the C function makes from here must not run Ruby: this
+        // thread does not hold the GVL (see `closure_handler`).
+        let _no_ruby = CallbackContextGuard::enter(None);
         // SAFETY: see the `Send` justification above.
         let pf: &PreparedFn = unsafe { &*self.site };
         let ffi_args: SmallVec<[Arg; PREPARED_INLINE_ARGS]> =
@@ -630,7 +635,9 @@ fn fiddle_invoke(
 
     // SAFETY: `c_args` is still alive, and the CIF was built from the same
     // type codes these arguments were marshalled with.
-    let result = unsafe { call_with_cif(&pf.cif, pf.ptr, &ffi_args, pf.ret_code, pf.ret_as_string)? };
+    let result = with_callback_context(vm, globals, || unsafe {
+        call_with_cif(&pf.cif, pf.ptr, &ffi_args, pf.ret_code, pf.ret_as_string)
+    })?;
 
     // Keep the CArg storage alive until the call has returned.
     drop(ffi_args);
@@ -1042,6 +1049,320 @@ fn fiddle_free(
 // Module initialisation
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Closures: a C function pointer that calls a Ruby callable
+//
+// `___closure_new(arg_codes, ret_code, callable)` makes a libffi closure and
+// wraps it in a native object (`Fiddle::ClosureHandle`) that owns it and
+// marks the callable; `___closure_addr` is the function pointer to hand to C,
+// valid for as long as the handle is alive and not `___closure_free`d. The
+// Ruby layers (`Fiddle::Closure` in stdlib/fiddle.rb, FFI callbacks in
+// gem/ffi_c.rb) convert the raw arguments (Integers and Floats) to their own
+// objects and the result back.
+//
+// A callback runs Ruby only on a thread that is inside a foreign call made
+// with the GVL held (`___invoke` / `___call` of a non-blocking function),
+// which is what synchronous C APIs (`qsort`, libvips' `vips_argument_map`)
+// do. `with_callback_context` records that thread's `Executor` and `Globals`
+// for the duration of the call. A callback from any other thread, or from a
+// call that released the GVL, has no context: it warns once and returns 0.
+//
+// A Ruby exception (or `break` / `throw`) cannot unwind the C frames between
+// the closure and the foreign call. It is stashed, the callback returns 0,
+// later callbacks of the same call return 0 without running Ruby, and the
+// foreign call raises it once it returns — what the sqlite3 extension does
+// for `create_function`.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct CallbackContext {
+    vm: *mut Executor,
+    globals: *mut Globals,
+}
+
+thread_local! {
+    static CALLBACK_CONTEXT: std::cell::Cell<Option<CallbackContext>> =
+        const { std::cell::Cell::new(None) };
+    static CALLBACK_ERROR: std::cell::RefCell<Option<MonorubyErr>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets this thread's callback context and restores the previous one on
+/// drop, so nested foreign calls (a callback that calls C again) unwind
+/// correctly.
+struct CallbackContextGuard(Option<CallbackContext>);
+
+impl CallbackContextGuard {
+    fn enter(ctx: Option<CallbackContext>) -> Self {
+        Self(CALLBACK_CONTEXT.with(|c| c.replace(ctx)))
+    }
+}
+
+impl Drop for CallbackContextGuard {
+    fn drop(&mut self) {
+        CALLBACK_CONTEXT.with(|c| c.set(self.0));
+    }
+}
+
+/// Run a foreign call during which closures may call back into Ruby on this
+/// thread, and raise what a callback raised once it returns.
+fn with_callback_context(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    call: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    let outer_err = CALLBACK_ERROR.with(|e| e.borrow_mut().take());
+    let res = {
+        let _guard = CallbackContextGuard::enter(Some(CallbackContext {
+            vm: vm as *mut _,
+            globals: globals as *mut _,
+        }));
+        call()
+    };
+    let err = CALLBACK_ERROR.with(|e| std::mem::replace(&mut *e.borrow_mut(), outer_err));
+    match err {
+        Some(err) => Err(err),
+        None => res,
+    }
+}
+
+/// What a closure calls: the Ruby callable and its C signature.
+struct ClosureData {
+    callable: Value,
+    arg_codes: Vec<i64>,
+    ret_code: i64,
+}
+
+/// The payload of a `Fiddle::ClosureHandle`. `closure` borrows `data`
+/// (libffi hands the closure's userdata back to `closure_handler`), so it is
+/// declared first and dropped first.
+struct FiddleClosure {
+    closure: std::cell::RefCell<Option<libffi::middle::Closure<'static>>>,
+    data: Box<ClosureData>,
+}
+
+impl NativeData for FiddleClosure {
+    fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
+        crate::alloc::GC::mark(&self.data.callable, alloc);
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl FiddleClosure {
+    fn code_addr(&self) -> u64 {
+        match &*self.closure.borrow() {
+            Some(c) => *c.code_ptr() as usize as u64,
+            None => 0,
+        }
+    }
+}
+
+/// The raw C value of argument `i` as a Ruby Integer or Float.
+///
+/// SAFETY: `arg` points at a value of the C type `code` names, as libffi
+/// promises for a closure built from that signature.
+unsafe fn closure_arg_to_value(arg: *const c_void, code: i64) -> Value {
+    unsafe {
+        match code {
+            TYPE_CHAR => Value::integer(*(arg as *const i8) as i64),
+            TYPE_UCHAR => Value::integer(*(arg as *const u8) as i64),
+            TYPE_SHORT => Value::integer(*(arg as *const i16) as i64),
+            TYPE_USHORT => Value::integer(*(arg as *const u16) as i64),
+            TYPE_INT | TYPE_BOOL => Value::integer(*(arg as *const i32) as i64),
+            TYPE_UINT => Value::integer(*(arg as *const u32) as i64),
+            TYPE_LONG | TYPE_LONG_LONG => Value::integer(*(arg as *const i64)),
+            TYPE_ULONG | TYPE_ULONG_LONG | TYPE_VOIDP => {
+                Value::integer_from_u64(*(arg as *const u64))
+            }
+            TYPE_FLOAT => Value::float(*(arg as *const f32) as f64),
+            TYPE_DOUBLE => Value::float(*(arg as *const f64)),
+            _ => Value::nil(),
+        }
+    }
+}
+
+/// Store the callable's result in libffi's return buffer. Integral results
+/// narrower than a register are widened to `ffi_arg`, as libffi requires.
+///
+/// SAFETY: `result` is libffi's return buffer for a closure whose return
+/// type is `code` (at least `ffi_arg`-sized for the integral types).
+unsafe fn store_closure_result(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    result: *mut u64,
+    code: i64,
+    val: Value,
+) -> Result<()> {
+    if code == TYPE_VOID {
+        return Ok(());
+    }
+    let bits: u64 = match value_to_carg(vm, globals, val, code)? {
+        CArg::I8(v) => v as i64 as u64,
+        CArg::U8(v) => v as u64,
+        CArg::I16(v) => v as i64 as u64,
+        CArg::U16(v) => v as u64,
+        CArg::I32(v) => v as i64 as u64,
+        CArg::U32(v) => v as u64,
+        CArg::I64(v) => v as u64,
+        CArg::U64(v) => v,
+        CArg::F32(v) => {
+            unsafe { *(result as *mut f32) = v };
+            return Ok(());
+        }
+        CArg::F64(v) => v.to_bits(),
+    };
+    unsafe { *result = bits };
+    Ok(())
+}
+
+unsafe extern "C" fn closure_handler(
+    _cif: &libffi::low::ffi_cif,
+    result: &mut u64,
+    args: *const *const c_void,
+    data: &ClosureData,
+) {
+    *result = 0;
+    let Some(ctx) = CALLBACK_CONTEXT.with(|c| c.get()) else {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "monoruby: a C callback was called from a thread that is not in a foreign \
+                 call holding the GVL (another thread, or a blocking call); \
+                 it was not run and returned 0"
+            );
+        });
+        return;
+    };
+    if CALLBACK_ERROR.with(|e| e.borrow().is_some()) {
+        return;
+    }
+    // SAFETY: the context was set by `with_callback_context` on this thread,
+    // whose caller holds these two exclusively and does not touch them until
+    // the foreign call returns.
+    let (vm, globals) = unsafe { (&mut *ctx.vm, &mut *ctx.globals) };
+    let n = data.arg_codes.len();
+    let mut argv = Vec::with_capacity(n);
+    for (i, &code) in data.arg_codes.iter().enumerate() {
+        // SAFETY: libffi passes one pointer per declared argument.
+        let v = unsafe { closure_arg_to_value(*args.add(i), code) };
+        vm.temp_push(v);
+        argv.push(v);
+    }
+    let res = vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("call"),
+        data.callable,
+        &argv,
+        None,
+        None,
+    );
+    for _ in 0..n {
+        vm.temp_pop();
+    }
+    let res = res.and_then(|v| unsafe {
+        store_closure_result(vm, globals, result as *mut u64, data.ret_code, v)
+    });
+    if let Err(err) = res {
+        *result = 0;
+        CALLBACK_ERROR.with(|e| *e.borrow_mut() = Some(err));
+    }
+}
+
+/// ### Fiddle.___closure_new(arg_codes, ret_code, callable) -> ClosureHandle
+#[monoruby_builtin]
+fn fiddle_closure_new(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let codes_ary = lfp.arg(0).expect_array_ty(globals)?;
+    let arg_codes: Vec<i64> = codes_ary
+        .iter()
+        .map(|v| v.expect_integer(globals))
+        .collect::<Result<_>>()?;
+    let ret_code = lfp.arg(1).expect_integer(globals)?;
+    let callable = lfp.arg(2);
+    let arg_types = arg_codes
+        .iter()
+        .map(|&c| type_code_to_arg_ffi_type(c))
+        .collect::<Result<Vec<_>>>()?;
+    let cif = Cif::new(arg_types.into_iter(), type_code_to_ret_ffi_type(ret_code)?);
+    let data = Box::new(ClosureData {
+        callable,
+        arg_codes,
+        ret_code,
+    });
+    // SAFETY: `data` is boxed and owned by the same `FiddleClosure` as the
+    // closure, which is dropped first (field order), so the reference never
+    // outlives what it points to.
+    let data_ref: &'static ClosureData = unsafe { &*(&*data as *const ClosureData) };
+    let closure = libffi::middle::Closure::new(cif, closure_handler, data_ref);
+    let class_id = globals
+        .store
+        .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Fiddle"))
+        .and_then(|f| {
+            globals
+                .store
+                .get_constant_noautoload(f.as_class_id(), IdentId::get_id("ClosureHandle"))
+        })
+        .map(|c| c.as_class_id())
+        .unwrap_or(OBJECT_CLASS);
+    Ok(Value::new_native(
+        class_id,
+        Box::new(FiddleClosure {
+            closure: std::cell::RefCell::new(Some(closure)),
+            data,
+        }),
+    ))
+}
+
+fn expect_closure<'a>(globals: &Globals, v: &'a Value) -> Result<&'a FiddleClosure> {
+    v.try_native::<FiddleClosure>().ok_or_else(|| {
+        MonorubyErr::typeerr(format!(
+            "wrong argument type {} (expected Fiddle::ClosureHandle)",
+            v.get_real_class_name(&globals.store)
+        ))
+    })
+}
+
+/// ### Fiddle.___closure_addr(handle) -> Integer
+///
+/// The function pointer, or 0 once the closure has been freed.
+#[monoruby_builtin]
+fn fiddle_closure_addr(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let v = lfp.arg(0);
+    Ok(Value::integer_from_u64(
+        expect_closure(globals, &v)?.code_addr(),
+    ))
+}
+
+/// ### Fiddle.___closure_free(handle) -> nil
+///
+/// Release the closure now rather than when the handle is collected. As in
+/// CRuby, calling the function pointer afterwards is undefined.
+#[monoruby_builtin]
+fn fiddle_closure_free(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let v = lfp.arg(0);
+    expect_closure(globals, &v)?.closure.borrow_mut().take();
+    Ok(Value::nil())
+}
+
 pub(super) fn init(globals: &mut Globals) {
     let fiddle = globals.define_toplevel_module("Fiddle").id();
 
@@ -1054,6 +1375,12 @@ pub(super) fn init(globals: &mut Globals) {
     // Registering them once here also means the JIT inliners below
     // (`___read` / `___write`) benefit every caller rather than just Fiddle.
     globals.define_builtin_module_func(fiddle, "___call", fiddle_call, 4);
+    // Closures (C function pointers that call a Ruby callable).
+    let object = globals.store.object_class();
+    globals.define_class("ClosureHandle", object, fiddle);
+    globals.define_builtin_module_func(fiddle, "___closure_new", fiddle_closure_new, 3);
+    globals.define_builtin_module_func(fiddle, "___closure_addr", fiddle_closure_addr, 1);
+    globals.define_builtin_module_func(fiddle, "___closure_free", fiddle_closure_free, 1);
     // Prepared calls: build the CIF once, then invoke with the arguments
     // passed positionally (no Array, no per-call ffi_prep_cif).
     globals.define_builtin_module_func_with(fiddle, "___prepare", fiddle_prepare, 3, 4, false);
