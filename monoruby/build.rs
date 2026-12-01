@@ -95,6 +95,12 @@ fn main() {
         (PathBuf::from("../monoruby_capi/src"), staging.join("capi")),
         // `bin/gem`: the `gem` command, run as `monoruby <root>/bin/gem`.
         (PathBuf::from("bin"), staging.join("bin")),
+        // The default gems' specifications (and the few executables they
+        // carry), as CRuby's `make install` lays them out under
+        // `<rubylibprefix>/gems/<api>/`: what `Gem.default_specifications_dir`
+        // falls back to when no host CRuby's is found
+        // (`stdlib/rubygems/defaults/operating_system.rb`, #2330).
+        (PathBuf::from("vendor/ruby-default-gems"), staging.join("default_gems")),
     ];
 
     // Re-run when the installed sources change so edits to the vendored
@@ -593,8 +599,9 @@ fn build_capi_extensions(capi_dir: &Path) {
     let _ = fs::remove_dir_all(&dest);
     fs::create_dir_all(&dest).unwrap();
     let macos = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
-    // `ext::DLEXT`: the suffix `find_extension` looks for.
-    let dlext = if macos { "dylib" } else { "so" };
+    // `ext::DLEXT`: CRuby's own suffix for these libraries (`.bundle` on
+    // macOS), and the one `find_extension` looks for (#2342).
+    let dlext = if macos { "bundle" } else { "so" };
     for ext in EXTENSIONS {
         if ext.openssl && openssl.is_none() {
             println!(

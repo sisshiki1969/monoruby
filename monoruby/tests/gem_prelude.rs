@@ -222,3 +222,48 @@ end
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The default gems stay known when `GEM_PATH` names no host CRuby's gem
+/// directory (a project-local gem dir, a CI cache): their specifications
+/// then come from the copy the install root ships (`<root>/default_gems`,
+/// `Gem.default_specifications_dir` in
+/// `rubygems/defaults/operating_system.rb`), as CRuby keeps its own
+/// whatever `GEM_PATH` says (#2330). Without them `gem install rails`
+/// tried to install io-console, date, erb, … as ordinary gems.
+#[test]
+fn default_gems_without_a_host_gem_path() {
+    let dir = std::env::temp_dir().join(format!("monoruby-no-host-gems-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shipped = std::fs::read_dir(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor/ruby-default-gems/specifications/default"),
+    )
+    .unwrap()
+    .count();
+    let out = monoruby()
+        .env("GEM_HOME", &dir)
+        .env("GEM_PATH", &dir)
+        .env_remove("MONORUBY_GEM_PATH")
+        .env_remove("MONORUBY_HOST_GEM_PATH")
+        .arg("-e")
+        .arg(
+            r#"p Gem::Specification.select(&:default_gem?).size
+               p %w[io-console date erb json bundler].map { Gem::Specification.find_by_name(_1).default_gem? }
+               p File.executable?(Gem.bin_path("bundler", "bundle"))
+               p Gem.path.include?(Gem.default_specifications_dir)"#,
+        )
+        .output()
+        .expect("failed to spawn monoruby");
+    assert!(
+        out.status.success(),
+        "monoruby exited with {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("{shipped}\n[true, true, true, true, true]\ntrue\nfalse")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

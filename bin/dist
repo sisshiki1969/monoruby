@@ -63,7 +63,7 @@ fi
 rm -rf "$OUT"
 mkdir -p "$OUT/bin"
 cp target/release/monoruby target/release/irm "$OUT/bin/"
-for dir in builtins lib stub ext include capi; do
+for dir in builtins lib stub ext include capi default_gems; do
   cp -R "$ROOT/$dir" "$OUT/$dir"
 done
 # `bin/gem` lands next to the binary, so `bin/gem install …` works in

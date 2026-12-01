@@ -69,6 +69,26 @@ ruby -e 'Gem::Specification.default_stubs.each { |s| s.require_paths.each { |p| 
   copy_tree "$gd"
 done
 
+# The default gems' specifications (and the executables a few of them
+# carry: bundler's `bundle`, erb's `erb`, …), laid out as CRuby's
+# `make install` lays them under `<rubylibprefix>/gems/<api>/`. build.rs
+# installs the tree as `<install root>/default_gems/`, which
+# `Gem.default_specifications_dir` falls back to when no host CRuby's is
+# found (stdlib/rubygems/defaults/operating_system.rb), so the default
+# gems are known whatever `GEM_PATH` says (#2330).
+SPECS_DEST="monoruby/vendor/ruby-default-gems"
+rm -rf "$SPECS_DEST"
+mkdir -p "$SPECS_DEST/specifications/default"
+GEM_BASE=$(ruby -e 'print File.dirname(Gem.default_specifications_dir, 2)')
+cp "$GEM_BASE"/specifications/default/*.gemspec "$SPECS_DEST/specifications/default/"
+# Only the executables: a later `gem install` of a default gem's version
+# (json 2.18.0, say) fills the same `gems/<name>-<ver>` directory.
+ruby -e 'Gem::Specification.default_stubs.map(&:to_spec).each { |s| s.executables.each { |e| puts File.join(s.full_name, s.bindir, e) } }' \
+  | while IFS= read -r rel; do
+  mkdir -p "$SPECS_DEST/gems/$(dirname "$rel")"
+  cp "$GEM_BASE/gems/$rel" "$SPECS_DEST/gems/$rel"
+done
+
 echo "$RUBY_VER" > "$DEST/.ruby-version"
 # RUBY_RELEASE_DATE (and the year in RUBY_COPYRIGHT) of the same release,
 # baked by globals.rs so the two constants cannot drift apart.

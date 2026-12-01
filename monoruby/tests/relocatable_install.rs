@@ -119,10 +119,10 @@ fn the_installed_extensions_load() {
         );
     }
     // CRuby's own C extensions, built against the C API layer, are named
-    // as their `require` does.
+    // as their `require` does, with CRuby's `DLEXT` (#2342).
     for name in ["date_core", "stringio", "zlib", "bigdecimal", "socket"] {
         let dylib = if cfg!(target_os = "macos") {
-            format!("{name}.dylib")
+            format!("{name}.bundle")
         } else {
             format!("{name}.so")
         };

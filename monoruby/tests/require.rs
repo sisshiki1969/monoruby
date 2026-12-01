@@ -438,6 +438,23 @@ fn a_shipped_extension_is_not_searched_for_again() {
     );
 }
 
+// The C extensions monoruby ships (CRuby's own, built against the C API
+// layer) carry CRuby's `DLEXT`: `.so` on Linux, `.bundle` on macOS, where
+// they used to be `.dylib` and so showed up that way in
+// `$LOADED_FEATURES` (#2342). Live: the suffix is per platform.
+#[test]
+fn shipped_extensions_carry_cruby_dlext() {
+    run_test_once_live(
+        r#"
+        %w[rbconfig date etc zlib stringio].each { require _1 }
+        [$LOADED_FEATURES.map { File.basename(_1) }
+           .grep(/\A(date_core|etc|zlib|stringio)\.(so|bundle|dylib)\z/).sort,
+         File.extname($LOAD_PATH.resolve_feature_path("etc")[1]),
+         RbConfig::CONFIG["DLEXT"]]
+        "#,
+    );
+}
+
 // A `.so` on `$LOAD_PATH` that monoruby cannot load — here not a shared
 // library at all — is `dlopen`ed once per file stamp rather than once per
 // `require` (`Globals::is_capi_extension`); a rewritten file is asked

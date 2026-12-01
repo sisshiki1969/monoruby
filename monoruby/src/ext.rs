@@ -521,13 +521,27 @@ extern "C" fn ext_method_trampoline(
 // Loading
 // ---------------------------------------------------------------------
 
-pub(crate) const DLEXT: &str = if cfg!(target_os = "macos") {
+/// The suffix Cargo gives a `cdylib` (`lib<name>.<CDYLIB_EXT>`): the
+/// extensions written in Rust (`ext/psych`, `ext/sqlite3`, …).
+pub(crate) const CDYLIB_EXT: &str = if cfg!(target_os = "macos") {
     "dylib"
 } else {
     "so"
 };
 
-/// The directories searched for `lib<name>.<DLEXT>`, in order: the
+/// CRuby's `DLEXT` (`RbConfig::CONFIG["DLEXT"]`, `builtins/startup.rb`):
+/// the suffix of the C extensions built against the C API layer that
+/// monoruby ships (`<name>.<DLEXT>`, `build_capi_extensions` in
+/// `build.rs`), as CRuby names the same libraries — `date_core.bundle`
+/// on macOS, so `$LOADED_FEATURES` reads as it does there (#2342).
+pub(crate) const DLEXT: &str = if cfg!(target_os = "macos") {
+    "bundle"
+} else {
+    "so"
+};
+
+/// The directories searched for `lib<name>.<CDYLIB_EXT>` and
+/// `<name>.<DLEXT>`, in order: the
 /// `MONORUBY_EXT_PATH` entries, the running binary's directory (with its
 /// parent when the binary is a test executable in `deps/`, and its `deps/`
 /// when it is not — where `cargo build` leaves a workspace member's
@@ -570,7 +584,7 @@ pub fn add_search_dir(dir: PathBuf) {
 
 /// The shared library `require "<stem>.so"` loads, if one is installed.
 pub(crate) fn find_extension(stem: &str) -> Option<PathBuf> {
-    let file = format!("lib{stem}.{DLEXT}");
+    let file = format!("lib{stem}.{CDYLIB_EXT}");
     let plain = format!("{stem}.{DLEXT}");
     search_dirs()
         .into_iter()
@@ -584,7 +598,7 @@ pub(crate) fn is_extension_path(path: &Path) -> bool {
     let same = |a: &Path, b: &Path| {
         a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
     };
-    path.extension().is_some_and(|e| e == DLEXT)
+    path.extension().is_some_and(|e| e == CDYLIB_EXT || e == DLEXT)
         && path
             .parent()
             .is_some_and(|dir| search_dirs().iter().any(|d| same(d, dir)))
@@ -754,10 +768,11 @@ fn load_capi_extension(
 }
 
 /// Whether `path` carries a shared-library suffix (`.so`, `.bundle`, or
-/// monoruby's own `DLEXT`) — the only files `is_capi_extension` opens.
+/// a Rust extension's `CDYLIB_EXT`) — the only files `is_capi_extension`
+/// opens.
 pub(crate) fn has_native_lib_ext(path: &Path) -> bool {
     path.extension()
-        .is_some_and(|e| e == "so" || e == DLEXT || e == "bundle")
+        .is_some_and(|e| e == "so" || e == "bundle" || e == CDYLIB_EXT)
 }
 
 /// Whether the shared library at `path` was built against monoruby's
