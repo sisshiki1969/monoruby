@@ -77,6 +77,12 @@ extern "C" {
 #endif
 
 #define MONORUBY_CAPI 1
+/* ruby/defines.h: "this compilation unit includes Ruby's C API". The
+ * digest library's sha2.h keys its symbol renaming and integer types on
+ * it. */
+#ifndef RUBY
+#define RUBY 1
+#endif
 
 #include "ruby/config.h"
 #include "ruby/assert.h"

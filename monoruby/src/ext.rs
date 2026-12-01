@@ -569,12 +569,16 @@ pub fn add_search_dir(dir: PathBuf) {
 }
 
 /// The shared library `require "<stem>.so"` loads, if one is installed.
+/// A `stem` with a directory (`digest/md5`) names one of CRuby's C
+/// extensions laid out as CRuby installs them (`<ext dir>/digest/md5.so`);
+/// only the Rust crates carry the `lib` prefix, and none of them nests.
 pub(crate) fn find_extension(stem: &str) -> Option<PathBuf> {
-    let file = format!("lib{stem}.{DLEXT}");
     let plain = format!("{stem}.{DLEXT}");
+    let file = (!stem.contains('/')).then(|| format!("lib{stem}.{DLEXT}"));
     search_dirs()
         .into_iter()
-        .flat_map(|d| [d.join(&file), d.join(&plain)])
+        .flat_map(|d| [file.as_ref().map(|f| d.join(f)), Some(d.join(&plain))])
+        .flatten()
         .find(|p| p.is_file())
 }
 
@@ -584,10 +588,13 @@ pub(crate) fn is_extension_path(path: &Path) -> bool {
     let same = |a: &Path, b: &Path| {
         a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
     };
+    // `digest/md5.so` sits one directory below the one searched.
     path.extension().is_some_and(|e| e == DLEXT)
         && path
-            .parent()
-            .is_some_and(|dir| search_dirs().iter().any(|d| same(d, dir)))
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|dir| search_dirs().iter().any(|d| same(d, dir)))
 }
 
 /// The directories `find_extension` searches, canonicalized — monoruby's
@@ -2174,9 +2181,34 @@ unsafe extern "C" fn mr_native_data(
         return std::ptr::null_mut();
     };
     match obj.try_native::<ExtNative>() {
-        Some(n) if ops.is_null() || n.ops == ops => n.data,
+        Some(n) if ops.is_null() || same_payload_kind(n.ops, ops) => n.data,
         _ => std::ptr::null_mut(),
     }
+}
+
+/// Whether payloads under the tables `a` and `b` are of one kind: the
+/// same table, or two copies of the C API layer's Data table. Each C-API
+/// extension links its own copy of the layer (`libmonoruby_capi.a`), and
+/// a Data object made by one must read in another, as CRuby has one
+/// T_DATA for every extension: `digest/md5.so` wraps the metadata that
+/// `digest.so` reads. The layer's table carries a name no Rust extension
+/// uses, with the layout of its record in it.
+fn same_payload_kind(a: *const MrNativeOps, b: *const MrNativeOps) -> bool {
+    const CAPI_DATA: &std::ffi::CStr = c"monoruby_capi Data 1";
+    if a == b {
+        return true;
+    }
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    // SAFETY: an `MrNativeOps` names itself with a NUL-terminated string
+    // (or NULL) that lives as long as its extension, which is never
+    // unloaded.
+    let name = |o: *const MrNativeOps| unsafe {
+        let n = (*o).name;
+        (!n.is_null()).then(|| std::ffi::CStr::from_ptr(n))
+    };
+    name(a) == Some(CAPI_DATA) && name(b) == Some(CAPI_DATA)
 }
 
 unsafe extern "C" fn mr_native_set(

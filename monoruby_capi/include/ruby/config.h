@@ -18,6 +18,7 @@
 #define HAVE_LONG_LONG 1
 #define RUBY_INTEGER_UNIFICATION 1
 #define HAVE_STDARG_PROTOTYPES 1
+#define HAVE_PROTOTYPES 1
 #define RUBY_EXTERN extern
 #define RUBY_FUNC_EXPORTED __attribute__((__visibility__("default"))) extern
 #define RUBY_SYMBOL_EXPORT_BEGIN _Pragma("GCC visibility push(default)")
