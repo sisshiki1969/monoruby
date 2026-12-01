@@ -414,10 +414,11 @@ impl Executor {
         module: Module,
         name: IdentId,
     ) -> Result<Value> {
+        self.const_missing_count += 1;
         let res = self.at_const_read(globals, |vm, globals| {
             vm.invoke_method_inner(
                 globals,
-                IdentId::get_id("const_missing"),
+                IdentId::CONST_MISSING,
                 module.as_val(),
                 &[Value::symbol(name)],
                 None,

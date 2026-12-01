@@ -241,7 +241,7 @@ impl<'a> JitContext<'a> {
             // guard works). A staler cache would be unsound to fold against
             // that snapshot, so bail and let the VM refresh it.
             if cache.version as u64 != self.const_version() {
-                return Ok(CompileResult::Recompile(RecompileReason::NotCached));
+                return self.load_constant_not_cached(state, ir, dst, id);
             }
             // A self-dependent resolution (singleton-cref frame) is only
             // foldable when this compilation's self class matches — the
@@ -249,7 +249,7 @@ impl<'a> JitContext<'a> {
             match cache.self_class {
                 Some(sc) => {
                     if sc != self.store.const_self_key_for_class(self.self_class()) {
-                        return Ok(CompileResult::Recompile(RecompileReason::NotCached));
+                        return self.load_constant_not_cached(state, ir, dst, id);
                     }
                 }
                 None => {
@@ -260,7 +260,7 @@ impl<'a> JitContext<'a> {
                     // re-resolve rather than fold a value whose validity
                     // rests on a re-stampable static cref.
                     if self.iseq().in_singleton_lexical {
-                        return Ok(CompileResult::Recompile(RecompileReason::NotCached));
+                        return self.load_constant_not_cached(state, ir, dst, id);
                     }
                 }
             }
@@ -269,7 +269,7 @@ impl<'a> JitContext<'a> {
                 if let Some(base_class) = cache.base_class {
                     state.guard_const_base_class(ir, slot, base_class);
                 } else {
-                    return Ok(CompileResult::Recompile(RecompileReason::NotCached));
+                    return self.load_constant_not_cached(state, ir, dst, id);
                 }
             }
             self.guard_const_version(state, ir, cache.version);
@@ -291,8 +291,38 @@ impl<'a> JitContext<'a> {
             }
             Ok(CompileResult::Continue)
         } else {
-            Ok(CompileResult::Recompile(RecompileReason::NotCached))
+            self.load_constant_not_cached(state, ir, dst, id)
         }
+    }
+
+    ///
+    /// A constant site with no cache this compilation can fold. A site a
+    /// `const_missing` hook answered never gets one (the hook runs on every
+    /// evaluation), so it is compiled to a call of the resolver the VM
+    /// uses (`runtime::vm_get_constant`), which may run Ruby; any other
+    /// site is left to the VM to fill its cache, and recompiled.
+    ///
+    fn load_constant_not_cached(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        dst: SlotId,
+        id: ConstSiteId,
+    ) -> JitResult<CompileResult> {
+        if !self.store[id].uncacheable {
+            return Ok(CompileResult::Recompile(RecompileReason::NotCached));
+        }
+        state.flush_gp(ir);
+        if let Some(base) = self.store[id].base {
+            state.write_back_slots(ir, &[base]);
+        }
+        let error = ir.new_error(state);
+        ir.load_constant_generic(state, id);
+        ir.handle_error(error);
+        state.def_rax2acc(ir, dst);
+        state.unset_side_effect_guard();
+        self.check_bop_after_helper(state, ir);
+        Ok(CompileResult::Continue)
     }
 
     ///

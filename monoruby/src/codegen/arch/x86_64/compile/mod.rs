@@ -91,6 +91,7 @@ impl Codegen {
             | AsmInst::RangeCover { .. }
             | AsmInst::RangeOp { .. }
             | AsmInst::ConcatStr { .. }
+            | AsmInst::LoadConstGeneric { .. }
             | AsmInst::ToA { .. }
             | AsmInst::BlockCode { .. }
             | AsmInst::DeepCopyLit(..)
@@ -2044,6 +2045,34 @@ impl Codegen {
     ) -> bool {
         self.concat_string(arg, len, using_fpr, pc);
         true
+    }
+
+    /// rax <- `runtime::vm_get_constant(vm, globals, site, const_version)`
+    /// (`AsmInst::LoadConstGeneric`).
+    pub(in crate::codegen::jitgen) fn emit_load_const_generic(
+        &mut self,
+        site: ConstSiteId,
+        using_fpr: UsingFpr,
+        pc: BytecodePtr,
+    ) {
+        let const_version = self.const_version_label();
+        self.fpr_save(using_fpr);
+        monoasm!( &mut self.jit,
+            movq rdi, rbx;
+            movq rsi, r12;
+            movl rdx, (site.0);
+            movq rcx, [rip + const_version];
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            movq rax, (pc.as_ptr() as u64);
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
+            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
+            movq rax, [rbx + (EXECUTOR_CFP)];
+            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
+            movq rax, (runtime::vm_get_constant);
+            call rax;
+            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
+        );
+        self.fpr_restore(using_fpr);
     }
 
     /// rax <- `src` coerced to an Array (`Array(x)` / splat).
