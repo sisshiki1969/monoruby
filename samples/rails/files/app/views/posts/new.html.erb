@@ -1,0 +1,12 @@
+<% content_for :title, "New post" %>
+
+<section class="panel glass">
+  <p class="eyebrow">Write</p>
+  <h1 class="display">New <span class="gradient-text">post</span></h1>
+
+  <%= render "form", post: @post %>
+
+  <div class="actions">
+    <%= link_to "← Back to posts", posts_path, class: "btn btn-ghost" %>
+  </div>
+</section>

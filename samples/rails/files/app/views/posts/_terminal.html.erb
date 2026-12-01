@@ -1,0 +1,19 @@
+<%# What `bin/rails server` printed for the process serving this page. %>
+<figure class="terminal" aria-label="The server that rendered this page">
+  <div class="terminal-bar">
+    <span class="dot dot-red"></span><span class="dot dot-amber"></span><span class="dot dot-green"></span>
+    <figcaption>bin/rails server</figcaption>
+  </div>
+  <pre><code><span class="prompt">$</span> monoruby -v
+<span class="out"><%= RUBY_DESCRIPTION %></span>
+<span class="prompt">$</span> bin/rails server
+<span class="out">=&gt; Booting Puma
+=&gt; Rails <%= Rails.version %> application starting in <%= Rails.env %>
+Puma starting in single mode...
+* Puma version: <%= defined?(Puma::Const::PUMA_VERSION) ? Puma::Const::PUMA_VERSION : "-" %>
+* Environment: <%= Rails.env %>
+* PID: <%= Process.pid %>
+* Listening on http://<%= request.host_with_port %></span>
+<span class="hl">Started GET "<%= request.path %>"</span>
+<span class="out">Completed </span><span class="ok">200 OK</span><span class="cursor" aria-hidden="true"></span></code></pre>
+</figure>

@@ -1,0 +1,8 @@
+<div id="<%= dom_id post %>" class="post">
+  <p class="eyebrow">
+    <time datetime="<%= post.created_at.iso8601 %>"><%= post.created_at.strftime("%B %-d, %Y") %></time>
+    · <%= pluralize(post.comments.size, "comment") %>
+  </p>
+  <h1 class="display"><%= post.title %></h1>
+  <div class="prose"><%= simple_format(post.body) %></div>
+</div>

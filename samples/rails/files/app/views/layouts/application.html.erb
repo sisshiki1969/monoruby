@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <title><%= content_for(:title) || "Blog" %> · monoruby Blog</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="application-name" content="Blog">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="color-scheme" content="dark">
+    <%= csrf_meta_tags %>
+    <%= csp_meta_tag %>
+
+    <%= yield :head %>
+
+    <%# Enable PWA manifest for installable apps (make sure to enable in config/routes.rb too!) %>
+    <%#= tag.link rel: "manifest", href: pwa_manifest_path(format: :json) %>
+
+    <link rel="icon" href="/icon.png" type="image/png">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/icon.png">
+
+    <%# Web fonts; the stylesheet falls back to system fonts when offline. %>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,700;0,800;1,700&display=swap">
+
+    <%# Includes all stylesheet files in app/assets/stylesheets %>
+    <%= stylesheet_link_tag :app, "data-turbo-track": "reload" %>
+    <%= javascript_importmap_tags %>
+  </head>
+
+  <body>
+    <div class="aurora" aria-hidden="true"><span></span><span></span><span></span></div>
+
+    <header class="site-header">
+      <%= link_to root_path, class: "brand" do %>
+        <span class="brand-gem" aria-hidden="true"></span>
+        <span>mono<em>ruby</em> Blog</span>
+      <% end %>
+      <nav class="site-nav">
+        <%= link_to "Posts", posts_path, class: "nav-link" %>
+        <%= link_to "Write a post", new_post_path, class: "btn btn-primary btn-sm" %>
+      </nav>
+    </header>
+
+    <main class="container">
+      <% if notice.present? %>
+        <div class="toast toast-success" role="status"><%= notice %></div>
+      <% end %>
+      <% if alert.present? %>
+        <div class="toast toast-error" role="alert"><%= alert %></div>
+      <% end %>
+
+      <%= yield %>
+    </main>
+
+    <footer class="site-footer">
+      <div class="runtime" id="ruby-engine">
+        <span class="pulse" aria-hidden="true"></span>
+        <span>Served by <strong><%= ruby_runtime_name %></strong></span>
+        <code><%= RUBY_DESCRIPTION %></code>
+        <span class="runtime-sep" aria-hidden="true">·</span>
+        <span>Rails <%= Rails.version %></span>
+      </div>
+    </footer>
+  </body>
+</html>

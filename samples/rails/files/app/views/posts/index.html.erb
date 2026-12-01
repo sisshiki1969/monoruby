@@ -1,0 +1,47 @@
+<% content_for :title, "Posts" %>
+
+<section class="hero">
+  <div class="hero-text">
+    <p class="eyebrow">Ruby on Rails <%= Rails.version %> · on <%= ruby_runtime_name %></p>
+    <h1 class="display">Stories, <span class="gradient-text">compiled just in time.</span></h1>
+    <p class="lead">
+      Every page of this blog is rendered by a stock Rails app running on monoruby,
+      a Ruby implementation with its own JIT compiler, written from scratch in Rust.
+    </p>
+    <div class="hero-actions">
+      <%= link_to "Write a post", new_post_path, class: "btn btn-primary" %>
+      <%= link_to "monoruby on GitHub →", "https://github.com/sisshiki1969/monoruby", class: "btn btn-ghost" %>
+    </div>
+
+    <dl class="stats">
+      <div class="stat">
+        <dt>Posts</dt>
+        <dd><%= @posts.size %></dd>
+      </div>
+      <div class="stat">
+        <dt>Comments</dt>
+        <dd><%= @posts.sum { |post| post.comments.size } %></dd>
+      </div>
+      <div class="stat">
+        <dt>Ruby</dt>
+        <dd><%= RUBY_VERSION %></dd>
+      </div>
+    </dl>
+  </div>
+
+  <%= render "terminal" %>
+</section>
+
+<section id="posts" class="post-grid">
+  <% @posts.each do |post| %>
+    <%= render "card", post: post %>
+  <% end %>
+
+  <% if @posts.empty? %>
+    <div class="empty-state glass">
+      <p class="display">Nothing here yet.</p>
+      <p>Write the first post, or run <code>bin/rails db:seed</code>.</p>
+      <%= link_to "Write a post", new_post_path, class: "btn btn-primary" %>
+    </div>
+  <% end %>
+</section>

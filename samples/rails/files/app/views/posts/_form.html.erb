@@ -1,0 +1,27 @@
+<%= form_with(model: post, class: "form") do |form| %>
+  <% if post.errors.any? %>
+    <div class="form-errors" role="alert">
+      <h2><%= pluralize(post.errors.count, "error") %> prohibited this post from being saved:</h2>
+
+      <ul>
+        <% post.errors.each do |error| %>
+          <li><%= error.full_message %></li>
+        <% end %>
+      </ul>
+    </div>
+  <% end %>
+
+  <div class="field">
+    <%= form.label :title, class: "label" %>
+    <%= form.text_field :title, class: "input input-title", placeholder: "A title worth reading" %>
+  </div>
+
+  <div class="field">
+    <%= form.label :body, class: "label" %>
+    <%= form.textarea :body, rows: 10, class: "input", placeholder: "Tell your story…" %>
+  </div>
+
+  <div class="form-actions">
+    <%= form.submit class: "btn btn-primary" %>
+  </div>
+<% end %>
