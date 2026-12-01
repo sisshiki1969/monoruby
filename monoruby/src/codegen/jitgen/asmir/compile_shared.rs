@@ -384,6 +384,13 @@ impl Codegen {
             } => {
                 self.emit_concat_str(arg, len, using_fpr, pc);
             }
+            AsmInst::LoadConstGeneric {
+                site,
+                using_fpr,
+                pc,
+            } => {
+                self.emit_load_const_generic(site, using_fpr, pc);
+            }
             AsmInst::ToA {
                 src,
                 using_fpr,

@@ -798,6 +798,37 @@ fn random_formatter_wiring() {
         res
         "#,
     );
+    // #2338: `Random::Formatter#random_number` / `#rand` take a Range, and
+    // a limit that gives no value falls back to a float in [0, 1).
+    run_test_once(
+        r#"
+        require "securerandom"
+        def t; yield; rescue => e; [e.class, e.message]; end
+        res = []
+        res << t { (11...13).cover?(SecureRandom.random_number(11...13)) }
+        res << t { SecureRandom.random_number(12345678901234567890..12345678901234567895)
+                     .between?(12345678901234567890, 12345678901234567895) }
+        res << t { SecureRandom.random_number(0.6..0.9).between?(0.6, 0.9) }
+        res << t { SecureRandom.random_number(-5).class }
+        res << t { SecureRandom.random_number(-0.5).class }
+        res << t { SecureRandom.rand(11...13).class }
+        res << t { SecureRandom.random_number("x") }
+        res << t { SecureRandom.random_number(0).class }
+        res << t { SecureRandom.random_number(1..0).class }
+        res << t { SecureRandom.random_number(1...1).class }
+        res << t { SecureRandom.random_number(1.0..1.0) }
+        res << t { SecureRandom.random_number(1..) }
+        res << t { SecureRandom.random_number(Float::NAN) }
+        res << t { SecureRandom.random_number(-Float::MAX..Float::MAX).class }
+        res << t { SecureRandom.random_number(2**70).class }
+        res << t { SecureRandom.random_number(-(2**70)).class }
+        res << t { SecureRandom.random_number(1.5r) }
+        res << t { SecureRandom.random_number("a".."c") }
+        res << t { 1000.times.map { SecureRandom.random_number(3..5) }.uniq.sort }
+        res << t { 1000.times.map { SecureRandom.random_number(3...5) }.uniq.sort }
+        res
+        "#,
+    );
     // The Cipher error class ActiveRecord::Encryption rescues.
     run_test_once(
         r#"

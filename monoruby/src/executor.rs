@@ -437,6 +437,10 @@ pub struct Executor {
     /// reference, and nothing else a callee can reach says which
     /// instruction of the frame is running.
     const_read_site: Option<ConstSiteId>,
+    /// How many times a constant reference has fallen back to
+    /// `const_missing` on this thread (`ruby_vm_const_missing_count`). A
+    /// resolution during which it moved is not cached.
+    pub(crate) const_missing_count: u64,
     /// The encoding of the feature String the `require` / `load` about
     /// to run was given, which decides the encoding of the loaded file's
     /// path String in CRuby, and of its backtrace lines with it (#2090;
@@ -611,6 +615,7 @@ impl std::default::Default for Executor {
             autoload_require: false,
             feature_encoding: None,
             const_read_site: None,
+            const_missing_count: 0,
             hook_sites: Vec::new(),
             temp_stack: vec![],
             method_missing_style: MethodMissingStyle::Plain,
@@ -3516,9 +3521,19 @@ impl Executor {
                 .expect_namespace(&globals.store)?
                 .id()
         };
+        // The scope `A::B` of `A::B::C = v` is an ordinary read: each
+        // segment is looked up along the ancestors, with visibility
+        // enforced, and falls back to `const_missing`, as in
+        // `find_constant`.
         for constant in prefix {
+            let module = globals[parent].get_module();
+            if let Some(defining) =
+                Self::probe_constant_superclass_with_class(globals, module, constant)
+            {
+                check_constant_visibility(globals, defining, constant)?;
+            }
             parent = self
-                .get_constant_checked(globals, parent, constant)?
+                .get_qualified_constant_with_missing(globals, module, constant)?
                 .expect_namespace(&globals.store)?
                 .id();
         }

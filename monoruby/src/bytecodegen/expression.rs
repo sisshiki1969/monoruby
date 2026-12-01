@@ -575,15 +575,21 @@ impl<'a> BytecodeGen<'a> {
                 // A scoped constant `Scope::CONST op= rhs` has a scope
                 // (module part) expression that may carry side effects
                 // (`(x += 1; M)::C ||= v`), so it must be evaluated exactly
-                // once and reused for both the read and the store. A bare
-                // constant (`CONST op= rhs`, no parent) is side-effect-free
-                // to re-read, so it stays on the simpler path below.
+                // once and reused for both the read and the store. So does
+                // a constant path `A::B::C op= rhs`: resolving `A::B` can
+                // run Ruby (an autoload, a `const_missing` hook), and CRuby
+                // resolves it once (#2340). A bare constant (`CONST op=
+                // rhs`, `::CONST op= rhs`) is side-effect-free to re-read,
+                // so it stays on the simpler path below.
                 if matches!(
                     &lhs.kind,
                     NodeKind::Const(ConstInfo {
                         parent: Some(_),
                         ..
                     })
+                ) || matches!(
+                    &lhs.kind,
+                    NodeKind::Const(ConstInfo { prefix, .. }) if !prefix.is_empty()
                 ) {
                     return self.gen_scoped_const_op_assign(op, lhs, rhs, use_mode, loc);
                 }
@@ -1339,15 +1345,40 @@ impl<'a> BytecodeGen<'a> {
         // Evaluates the scope once and keeps it reserved as `base`.
         let (lhs_kind, rest) = self.eval_lvalue(&lhs)?;
         assert!(!rest);
-        let (toplevel, base, prefix, name) = match &lhs_kind {
+        let (mut lhs_kind, mut toplevel, mut base, mut prefix, name) = match lhs_kind {
             LvalueKind::Const {
                 toplevel,
                 parent,
-                prefix,
+                ref prefix,
                 name,
-            } => (*toplevel, *parent, prefix.clone(), *name),
+            } => (lhs_kind.clone(), toplevel, parent, prefix.clone(), name),
             _ => unreachable!(),
         };
+        // A constant path `A::B::C`: read the scope `A::B` once, into a
+        // temp, and use it as the runtime base of both the read and the
+        // store.
+        if base.is_none() && !prefix.is_empty() {
+            let scope: BcReg = self.push().into();
+            let scope_name = prefix.pop().unwrap();
+            self.emit(
+                BytecodeInst::LoadConst {
+                    dst: scope,
+                    base: None,
+                    toplevel,
+                    prefix: std::mem::take(&mut prefix),
+                    name: scope_name,
+                },
+                loc,
+            );
+            toplevel = false;
+            base = Some(scope);
+            lhs_kind = LvalueKind::Const {
+                toplevel,
+                parent: base,
+                prefix: vec![],
+                name,
+            };
+        }
         let cur = self.push().into();
         match op {
             BinOp::LOr | BinOp::LAnd => {

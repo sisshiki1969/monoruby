@@ -2500,10 +2500,14 @@ pub(crate) extern "C" fn vm_check_constant(
     }
     // The `||=` / `&&=` definedness check must not fire `const_missing`
     // (CRuby checks definedness only), so use the no-missing resolver.
+    let missing_count = vm.const_missing_count;
     match vm.find_constant_no_missing(globals, site_id) {
         Ok((value, base_class)) => {
-            globals.store.set_const_cache(
+            cache_constant(
+                vm,
+                globals,
                 site_id,
+                missing_count,
                 ConstCache {
                     version: const_version,
                     base_class,
@@ -2514,6 +2518,24 @@ pub(crate) extern "C" fn vm_check_constant(
             Some(value)
         }
         Err(_) => Some(Value::nil()),
+    }
+}
+
+/// Fill *site_id*'s inline cache with *cache* — unless a `const_missing`
+/// hook answered during the resolution (the count moved from
+/// *missing_count*): such an answer is not the constant's value, and
+/// CRuby calls the hook again on every evaluation.
+fn cache_constant(
+    vm: &Executor,
+    globals: &mut Globals,
+    site_id: ConstSiteId,
+    missing_count: u64,
+    cache: ConstCache,
+) {
+    if vm.const_missing_count == missing_count {
+        globals.store.set_const_cache(site_id, cache);
+    } else {
+        globals.store.set_const_site_uncacheable(site_id);
     }
 }
 
@@ -2541,10 +2563,14 @@ pub(crate) extern "C" fn vm_get_constant(
             return Some(cache.value);
         };
     }
+    let missing_count = vm.const_missing_count;
     match vm.find_constant(globals, site_id) {
         Ok((value, base_class)) => {
-            globals.store.set_const_cache(
+            cache_constant(
+                vm,
+                globals,
                 site_id,
+                missing_count,
                 ConstCache {
                     version: const_version,
                     base_class,

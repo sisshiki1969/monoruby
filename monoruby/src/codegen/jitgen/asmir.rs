@@ -1489,6 +1489,15 @@ impl AsmIr {
         });
     }
 
+    pub(super) fn load_constant_generic(&mut self, state: &AbstractFrame, site: ConstSiteId) {
+        let using_fpr = state.using_fpr_offset();
+        self.push(AsmInst::LoadConstGeneric {
+            site,
+            using_fpr,
+            pc: state.pc(),
+        });
+    }
+
     pub(super) fn concat_regexp(&mut self, state: &AbstractFrame, arg: SlotId, len: u16) {
         let using_fpr = state.using_fpr_offset();
         self.push(AsmInst::ConcatRegexp {
@@ -3811,6 +3820,16 @@ pub(super) enum AsmInst {
     ConcatStr {
         arg: SlotId,
         len: u16,
+        using_fpr: UsingFpr,
+        /// As in [`AsmInst::ArrayTEq`].
+        pc: BytecodePtr,
+    },
+    /// rax <- `runtime::vm_get_constant(vm, globals, site, const_version)`:
+    /// a constant read with nothing folded, for a site a `const_missing`
+    /// hook answers (`ConstSiteInfo::uncacheable`). May run Ruby; rax is
+    /// 0 on error.
+    LoadConstGeneric {
+        site: ConstSiteId,
         using_fpr: UsingFpr,
         /// As in [`AsmInst::ArrayTEq`].
         pc: BytecodePtr,

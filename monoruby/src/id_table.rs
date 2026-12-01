@@ -401,6 +401,9 @@ impl IdentId {
     /// each time.
     pub const GVAR_DEFAULT_EXTERNAL: IdentId = id!(223);
     pub const GVAR_DEFAULT_INTERNAL: IdentId = id!(224);
+    /// `const_missing`: run on every evaluation of a constant reference a
+    /// hook answers (its answer is never cached).
+    pub const CONST_MISSING: IdentId = id!(225);
 
     /// Name ↔ id pairing for the block above — the single source of truth:
     /// `IdentifierTable::new` interns from it, and [`Self::special_gvar_name`]
@@ -688,7 +691,7 @@ impl IdentifierTable {
     /// Slots the predefined ids occupy; new names are numbered after
     /// them. The ASCII range below `IdentId::PREDEFINED_FIRST` holds only
     /// the operators, the other slots there stay unnamed.
-    const PREDEFINED_LEN: usize = 224;
+    const PREDEFINED_LEN: usize = 225;
 
     pub(crate) fn new() -> Self {
         let mut table = IdentifierTable {
@@ -798,6 +801,7 @@ impl IdentifierTable {
         table.set_id("/receiver", IdentId::_RECEIVER);
         table.set_id("$DEFAULT_EXTERNAL", IdentId::GVAR_DEFAULT_EXTERNAL);
         table.set_id("$DEFAULT_INTERNAL", IdentId::GVAR_DEFAULT_INTERNAL);
+        table.set_id("const_missing", IdentId::CONST_MISSING);
         table
     }
 

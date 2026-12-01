@@ -959,6 +959,12 @@ impl Store {
     /// Populate a const site's inline cache, keeping the GC's side index of
     /// cache-holding sites in step. The only way a cache is created.
     ///
+    /// Record that a `const_missing` hook answered *site_id* (see
+    /// [`ConstSiteInfo::uncacheable`]).
+    pub(crate) fn set_const_site_uncacheable(&mut self, site_id: ConstSiteId) {
+        self.constsite_info[site_id.0 as usize].uncacheable = true;
+    }
+
     pub(crate) fn set_const_cache(&mut self, site_id: ConstSiteId, cache: ConstCache) {
         let site = &mut self.constsite_info[site_id.0 as usize];
         let first = site.cache.is_none();
@@ -2546,6 +2552,7 @@ impl Store {
             toplevel,
             source_loc,
             cache: None,
+            uncacheable: false,
         };
         let id = self.constsite_info.len();
         self.constsite_info.push(info);
@@ -3732,6 +3739,12 @@ pub struct ConstSiteInfo {
     pub source_loc: Option<(String, u32)>,
     /// Inline constant cache.
     pub cache: Option<ConstCache>, //(version, base_class, value)
+    /// A `const_missing` hook has answered (some segment of) this
+    /// reference. Its answer is never cached — CRuby calls the hook on
+    /// every evaluation (`vm_ic_update` drops the entry when
+    /// `ruby_vm_const_missing_count` moved) — so the JIT compiles the
+    /// site to a call of the runtime resolver instead of a folded value.
+    pub uncacheable: bool,
 }
 
 impl alloc::GC<RValue> for ConstSiteInfo {

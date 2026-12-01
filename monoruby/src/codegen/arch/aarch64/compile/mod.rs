@@ -3818,6 +3818,41 @@ impl Codegen {
         true
     }
 
+    /// x0 <- `runtime::vm_get_constant(vm, globals, site, const_version)`
+    /// (`AsmInst::LoadConstGeneric`; x86 `emit_load_const_generic`).
+    pub(in crate::codegen::jitgen) fn emit_load_const_generic(
+        &mut self,
+        site: ConstSiteId,
+        using_fpr: UsingFpr,
+        pc: BytecodePtr,
+    ) {
+        let cv_addr = self
+            .jit
+            .get_label_address(&self.const_version_label())
+            .as_ptr() as u64;
+        let f = runtime::vm_get_constant as *const () as u64;
+        self.emit_fpr_save(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x19;              // vm
+            mov x1, x20;              // globals
+            mov x2, (site.0 as u64);  // ConstSiteId
+            mov x11, (cv_addr);
+            ldr x3, [x11];            // const_version
+            str x30, [sp, #-16]!;
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            mov x10, (pc.as_ptr() as u64);
+            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
+            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
+            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
+            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
+            mov x9, (f);
+            blr x9;
+            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
+            ldr x30, [sp], #16;
+        );
+        self.emit_fpr_restore(using_fpr, false);
+    }
+
     /// rax <- `src` coerced to an Array: load slot `src`; if already an Array
     /// keep it, otherwise call runtime::to_a(vm, globals, val). Mirrors x86 to_a.
     pub(in crate::codegen::jitgen) fn emit_to_a(
