@@ -3091,6 +3091,7 @@
 775d8635fb7fe113ade374c0179881a4	"world"	m = Module.new do |mod|\n              mod.define_method(:hello) { "
 776068fb5a75af967139c99ca72fd131	3.14	class C; def to_f; 3.14; end; end; o = C.new\nFloat(o)
 7766681c09761e7b66d6fdb86feb1bae	[3.2, 1.6, 238.18399999999997, -267770.88, 924.0, -1124.0]	def f(d1, d2, x, y, s, c, p)\n          px = x - 100.0\n          py = y 
+7771979f2f7caefa4aefed1cf2243b3b	[1, :ne, :ne, 3, 1, 1, 9, 9, 4, 5, 5, "uninitialized constant CpK::Q", [0]]	$n = 0\n        module CpO\n          def self.const_missing(n)\n         
 777776d6fbd2c713fb0526b5cd6aebc1	["expected true or false as exception: 1", "expected true or false as exception: \\"true\\""]	res = []\n        [1, "true"].each do |bad|\n          begin\n            
 7783137d4cd2c70faf7f01584872ab95	"\\x04\\bo:\\bBar\\b:\\n@nameI\\"\\nhello\\x06:\\x06ET:\\v@valuei/:\\v@items[\\bi\\x06i\\ai\\b"	class Bar\n              def initialize\n                @name = "hel
 778b89eb473f320143b57466fe6c623b	2	[1, 2, 3].each.with_object(:m) { |v, m| break v if v == 2 }

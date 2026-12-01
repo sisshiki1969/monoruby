@@ -118,3 +118,49 @@ fn constant_store_scope_lookup() {
         "#,
     );
 }
+
+/// #2340: in `A::B::C op= v` the scope `A::B` is resolved once, for both
+/// the read and the store, as in CRuby — a `const_missing` hook answering
+/// it runs once.
+#[test]
+fn constant_path_op_assign_resolves_scope_once() {
+    run_test_once(
+        r#"
+        $n = 0
+        module CpO
+          def self.const_missing(n)
+            $n += 1
+            Module.new
+          end
+        end
+        res = []
+        CpO::A::B ||= 5
+        res << $n
+        begin
+          CpO::A::B &&= 5
+        rescue NameError
+          res << :ne
+        end
+        begin
+          CpO::A::B += 1
+        rescue NameError
+          res << :ne
+        end
+        res << $n
+        module CpK; module L; end; end
+        res << (CpK::L::M ||= 1) << (CpK::L::M ||= 2) << (CpK::L::M &&= 9) << CpK::L::M
+        res << (::CpK::L::N ||= 4) << (::CpK::N ||= 5) << CpK::N
+        begin
+          CpK::Q::R ||= 1
+        rescue NameError => e
+          res << e.message
+        end
+        def cp_f
+          CpK::L::Z ||= 0
+          CpK::L.send(:remove_const, :Z)
+        end
+        res << 30.times.map { cp_f }.uniq
+        res
+        "#,
+    );
+}
