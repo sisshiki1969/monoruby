@@ -398,9 +398,35 @@ impl JitModule {
                 str x0, [x6, #(EXECUTOR_PARENT_FIBER as u32)];  // child.parent_fiber = parent
             );
         }
+        // `:fiber_switch` of a fiber that is starting, raised here on its
+        // own stack before its body has a frame. A hook that raises ends
+        // the fiber (x0 = 0 with the exception pending on it). The
+        // arguments wait in callee-saved registers, which hold nothing of
+        // this fiber yet. Mirrors the x86 fiber_invoker_inner.
+        let start = self.jit.label();
+        let terminate = self.jit.label();
+        const _: () = assert!(crate::builtins::tracepoint::event::FIBER_SWITCH == 0x1000);
         monoasm_arm64!(&mut self.jit,
             mov x(EXEC.0), x6;  // EXEC = child_vm
             mov x(GLOBALS.0), x1;
+            mov x9, (GLOBALS_TRACE_EVENTS as u64);
+            add x9, x(GLOBALS.0), x9;
+            ldr w9, [x9];
+            tbz x9, #(12), start;
+            mov x25, x2;
+            mov x26, x3;
+            mov x27, x4;
+            mov x28, x5;
+            mov x0, x(EXEC.0);
+            mov x1, x(GLOBALS.0);
+            mov x9, (crate::builtins::tracepoint::fiber_started as *const () as u64);
+            blr x9;
+            mov x2, x25;
+            mov x3, x26;
+            mov x4, x27;
+            mov x5, x28;
+            cbz x0, terminate;
+        start:
         );
         self.a64_block_frame_setup(with_self);
         monoasm_arm64!(&mut self.jit,
@@ -411,6 +437,7 @@ impl JitModule {
         // let fiber_on_terminate mark this fiber dead, relay a pending
         // error, and name the return-target executor, then switch to it.
         monoasm_arm64!(&mut self.jit,
+        terminate:
             mov x21, x0;  // stash result across the call (restored from the
                           // target's stack by a64_pop_callee_save below)
             mov x0, x(EXEC.0);

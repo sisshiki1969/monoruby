@@ -4045,17 +4045,25 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
         } else {
             return Err(MonorubyErr::typeerr("Binding expected"));
         };
+        let script = tracepoint::eval_script(globals, lfp.arg(0), &expr);
         let compiled = globals.compile_script_binding(expr, fname, binding, lineno, src_encoding);
         // The source's warnings, whether it compiled or not: CRuby
         // prints them before it raises the SyntaxError of a source.
         vm.flush_compile_warnings(globals);
         compiled.map_err(downgrade_eval_fatal)?;
+        if let Some(script) = script {
+            tracepoint::script_compiled(vm, globals, script)?;
+        }
         vm.invoke_binding(globals, binding.binding().unwrap())
     } else {
         crate::codegen::runtime::convert_frame_for_capture(vm, cfp, outer_cfp)?;
+        let script = tracepoint::eval_script(globals, lfp.arg(0), &expr);
         let fid = globals.compile_script_eval(expr, fname, outer_cfp, None, lineno, src_encoding);
         vm.flush_compile_warnings(globals);
         let fid = fid.map_err(downgrade_eval_fatal)?;
+        if let Some(script) = script {
+            tracepoint::script_compiled(vm, globals, script)?;
+        }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
         // Isolate the eval's cref so toggles like `module_function`,
         // `private`, … set inside the eval'd source don't leak to

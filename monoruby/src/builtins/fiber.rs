@@ -296,6 +296,11 @@ fn fiber_new(
     let thread_root = Some(vm.thread_root_or_self());
     let mut inner = FiberInner::new(proc, owner, thread_root);
     inner.executor_mut().set_fiber_blocking(blocking);
+    // A fiber made by a TracePoint hook raises no event, ever: CRuby
+    // copies the execution context it is made in, "inside a hook"
+    // included. That is also what keeps a `:fiber_switch` hook that
+    // runs a fiber from calling itself without end.
+    inner.executor_mut().trace_active = vm.trace_active;
     let class_id = lfp.self_val().as_class_id();
     let obj = Value::new_fiber_with_class(inner, class_id);
     if let Some(st) = storage {
@@ -313,7 +318,7 @@ fn fiber_new(
 #[monoruby_builtin]
 fn fiber_yield(
     vm: &mut Executor,
-    _globals: &mut Globals,
+    globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
@@ -330,7 +335,7 @@ fn fiber_yield(
     } else {
         lfp.arg(0)
     };
-    vm.yield_fiber(val)
+    vm.yield_fiber(globals, val)
 }
 
 /// Out-of-line error path for the inlined `Fiber.yield`: yielding with
@@ -344,10 +349,44 @@ pub(crate) extern "C" fn fiber_yield_no_parent(vm: &mut Executor) -> Option<Valu
     None
 }
 
+///
+/// `:fiber_switch` for a fiber that is back from a `Fiber.yield` compiled
+/// code ran in line (`emit_fiber_yield_call`, which tests the event's bit
+/// after the switch stub returns): *res* is what the stub answered and
+/// *pc* the call site in the body *iseq* (that of a method inlined into
+/// the compiled frame, possibly), which stand in for the frame and the
+/// caller's pc that the interpreter's `Fiber.yield` has.
+///
+/// Null with the exception pending on *vm* when the switch brought one
+/// (which the compiled code's error exit reads there already) or when a
+/// hook raised.
+///
+pub(crate) extern "C" fn fiber_yield_traced(
+    vm: &mut Executor,
+    res: Option<Value>,
+    globals: &mut Globals,
+    pc: BytecodePtr,
+    iseq: ISeqId,
+) -> Option<Value> {
+    let res = match res {
+        Some(val) => Ok(val),
+        None if vm.has_error() => Err(vm.take_error()),
+        // An error of the switch itself: nothing to run a hook in front of.
+        None => return None,
+    };
+    match tracepoint::fiber_switched(vm, globals, res, Some((iseq, pc))) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
+}
+
 fn fiber_yield_inline(
     state: &mut AbstractState,
     ir: &mut AsmIr,
-    _: &JitContext,
+    ctx: &JitContext,
     store: &Store,
     callid: CallSiteId,
     _: Option<CachedClass>,
@@ -371,6 +410,7 @@ fn fiber_yield_inline(
     // The poll precedes the yield, so if it finds the body evicted the
     // interpreter resumes at this very call and performs the yield.
     let pc = state.pc();
+    let iseq: usize = ctx.iseq_id().into();
     state.exec_gc(ir, false, pc);
     let using_fpr = state.get_using_fpr(ir);
     let error = ir.new_error(state);
@@ -387,7 +427,8 @@ fn fiber_yield_inline(
     ir.inline(move |r#gen, _, _, _| {
         let yield_fiber = r#gen.yield_fiber as *const () as u64;
         let no_parent = fiber_yield_no_parent as *const () as u64;
-        r#gen.emit_fiber_yield_call(yield_fiber, no_parent)
+        let traced = fiber_yield_traced as *const () as u64;
+        r#gen.emit_fiber_yield_call(yield_fiber, no_parent, traced, pc, iseq)
     });
     ir.fpr_restore(using_fpr);
     ir.handle_error(error);
@@ -453,7 +494,7 @@ fn alive_p(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Resul
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/i/kill.html]
 #[monoruby_builtin]
-fn kill(vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_val = lfp.self_val();
     let mut fiber = initialized_fiber(self_val)?;
     if fiber.is_root() {
@@ -499,7 +540,7 @@ fn kill(vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     // nil.
     fiber.executor_mut().set_switch_value(Value::nil());
     let err = MonorubyErr::new(MonorubyErrKind::FiberKill, "killed");
-    fiber.inject_error(vm, err, resume_style)?;
+    fiber.inject_error(vm, globals, err, resume_style)?;
     Ok(self_val)
 }
 
@@ -582,11 +623,11 @@ fn fiber_raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
                 let exc = vm.take_ex_obj(globals);
                 return vm.with_temp_scope(|vm| {
                     vm.temp_push(exc);
-                    fiber.deliver_pending_kill(vm, resume_style, exc)?;
+                    fiber.deliver_pending_kill(vm, globals, resume_style, exc)?;
                     Ok(exc)
                 });
             }
-            fiber.inject_error(vm, err, resume_style)
+            fiber.inject_error(vm, globals, err, resume_style)
         }
     }
 }

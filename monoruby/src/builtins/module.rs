@@ -1218,6 +1218,7 @@ fn class_eval(
         };
 
         let src_encoding = crate::builtins::eval_src_encoding(args[0]);
+        let script = super::tracepoint::eval_script(globals, args[0], &expr);
         let fid = globals.compile_script_eval(
             expr,
             path,
@@ -1231,6 +1232,9 @@ fn class_eval(
         // a source that does not compile.
         vm.flush_compile_warnings(globals);
         let fid = fid?;
+        if let Some(script) = script {
+            super::tracepoint::script_compiled(vm, globals, script)?;
+        }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
         // class_eval "..." string form: runtime-only push, just like
         // the block form. The compiled eval body itself receives the

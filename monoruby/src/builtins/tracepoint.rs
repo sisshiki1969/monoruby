@@ -25,6 +25,8 @@ pub(crate) mod event {
     pub const B_RETURN: u32 = 0x0200;
     pub const THREAD_BEGIN: u32 = 0x0400;
     pub const THREAD_END: u32 = 0x0800;
+    pub const FIBER_SWITCH: u32 = 0x1000;
+    pub const SCRIPT_COMPILED: u32 = 0x2000;
     pub const RESCUE: u32 = 0x4000;
     /// The events of the ordinary execution path, which the interpreter
     /// raises in its trace mode (`Store::trace_level`): those of a frame
@@ -36,8 +38,16 @@ pub(crate) mod event {
     pub const STEP: u32 = LINE;
     /// What is delivered so far. `:c_call` / `:c_return` are the next
     /// stage (doc/tracepoint.md §5).
-    pub const SUPPORTED: u32 =
-        CLASS | END | RAISE | RESCUE | THREAD_BEGIN | THREAD_END | FRAME | STEP;
+    pub const SUPPORTED: u32 = CLASS
+        | END
+        | RAISE
+        | RESCUE
+        | THREAD_BEGIN
+        | THREAD_END
+        | FIBER_SWITCH
+        | SCRIPT_COMPILED
+        | FRAME
+        | STEP;
 }
 
 /// `(flag, name)` of every `TracePoint` event, in CRuby's bit order.
@@ -339,13 +349,18 @@ pub(crate) struct TraceArg {
     event: u32,
     self_val: Value,
     /// The raised exception of a `:raise` / `:rescue`, the value of a
-    /// `:return` / `:b_return`.
+    /// `:return` / `:b_return`, the source of a `:script_compiled` (nil
+    /// for a file).
     value: Value,
     /// Where the event happened: `#path` and `#lineno`.
     source: Option<(SourceInfoRef, usize)>,
     /// The frame the event happened in, native or Ruby: `#method_id`,
     /// `#callee_id` and `#defined_class`.
     frame: Option<Cfp>,
+    /// The native method the event happened in when compiled code runs it
+    /// without a frame (`Fiber.yield`): its name and the class it is
+    /// defined in, which stand in for *frame*.
+    inlined: Option<(IdentId, Value)>,
     /// The Ruby frame `#binding` captures: the frame above it (`None`
     /// when the event stopped that very frame), the frame, and its pc.
     site: Option<(Option<Cfp>, Cfp, BytecodePtr)>,
@@ -366,7 +381,29 @@ impl TraceArg {
             value: Value::nil(),
             source,
             frame: None,
+            inlined: None,
             site: None,
+        }
+    }
+
+    ///
+    /// An event raised inside the native method whose frame is *frame*
+    /// (`:script_compiled` in `eval` or `require`, `:fiber_switch` in
+    /// `Fiber#resume`): the method is that one and the place is where the
+    /// nearest Ruby frame called from, as for a `:raise` in a native
+    /// method.
+    ///
+    fn native(globals: &Globals, event: u32, frame: Cfp, self_val: Value, value: Value) -> Self {
+        let site = ruby_level_frame(globals, frame, None);
+        let source = site.and_then(|(_, f, pc)| frame_source(globals, f, pc));
+        TraceArg {
+            event,
+            self_val,
+            value,
+            source,
+            frame: Some(frame),
+            inlined: None,
+            site: site.and_then(|(callee, f, pc)| Some((callee, f, pc?))),
         }
     }
 }
@@ -637,6 +674,8 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             None => Value::nil(),
         },
         "lineno" => Value::integer(arg.source.as_ref().map_or(0, |(_, line)| *line as i64)),
+        "method_id" | "callee_id" if arg.inlined.is_some() => Value::symbol(arg.inlined.unwrap().0),
+        "defined_class" if arg.inlined.is_some() => arg.inlined.unwrap().1,
         "method_id" => match arg
             .frame
             .and_then(|f| kernel::frame_method_names(&globals.store, f))
@@ -657,9 +696,14 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         },
         "raised_exception" if arg.event & (event::RAISE | event::RESCUE) != 0 => arg.value,
         "return_value" if arg.event & (event::RETURN | event::B_RETURN) != 0 => arg.value,
-        // CRuby answers nil for the two thread events, which have no
-        // frame to take the parameters of, and refuses for the others.
-        "parameters" if arg.event & (event::THREAD_BEGIN | event::THREAD_END) != 0 => Value::nil(),
+        // CRuby answers nil for the two thread events and for a fiber
+        // switch, which have no frame to take the parameters of, and
+        // refuses for the others.
+        "parameters"
+            if arg.event & (event::THREAD_BEGIN | event::THREAD_END | event::FIBER_SWITCH) != 0 =>
+        {
+            Value::nil()
+        }
         // Those of the method or the block entered or left, as
         // `Method#parameters` / `Proc#parameters` have them.
         "parameters" if arg.event & event::FRAME != 0 => match arg.frame {
@@ -678,8 +722,16 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             Some((callee, frame, pc)) => frame_binding(vm, globals, callee, frame, pc),
             None => Value::nil(),
         },
-        // `#eval_script` and `#instruction_sequence` (`:script_compiled`
-        // is not raised), and an attribute the event does not have.
+        // The String an `eval` compiled, nil for a file.
+        "eval_script" if arg.event == event::SCRIPT_COMPILED => arg.value,
+        // There is no `RubyVM::InstructionSequence` to hand out.
+        "instruction_sequence" if arg.event == event::SCRIPT_COMPILED => {
+            return Err(MonorubyErr::not_implemented_err(
+                &globals.store,
+                "TracePoint#instruction_sequence is not supported".to_string(),
+            ));
+        }
+        // An attribute the event does not have.
         _ => return Err(unsupported()),
     })
 }
@@ -917,6 +969,7 @@ pub(crate) fn raise(vm: &mut Executor, globals: &mut Globals, pc: Option<Bytecod
         value: ex,
         source,
         frame: Some(frame),
+        inlined: None,
         site: site.and_then(|(callee, f, pc)| Some((callee, f, pc?))),
     };
     let res = vm.with_pending_error_held(|vm| fire(vm, globals, arg));
@@ -993,6 +1046,7 @@ fn frame_arg(
         value,
         source,
         frame: Some(cfp),
+        inlined: None,
         site: Some((None, cfp, pc)),
     }
 }
@@ -1317,6 +1371,136 @@ pub(crate) fn class_end(
 }
 
 ///
+/// What `#eval_script` answers for the `eval` of *code*, whose source is
+/// *bytes*: `None` when no hook asks for `:script_compiled`, which is all
+/// an untraced `eval` pays.
+///
+/// Taken before the source is compiled (the compiler consumes it) and
+/// handed to [`script_compiled`] afterwards.
+///
+#[inline]
+pub(crate) fn eval_script(globals: &Globals, code: Value, bytes: &[u8]) -> Option<Value> {
+    if globals.trace.events & event::SCRIPT_COMPILED == 0 {
+        return None;
+    }
+    Some(if code.is_rstring_inner().is_some() {
+        code
+    } else {
+        // What `#to_str` answered.
+        Value::string_from_vec(bytes.to_vec())
+    })
+}
+
+///
+/// `:script_compiled`: *script* (the String of an `eval`, nil for a file)
+/// has been compiled and is about to run. The caller has tested
+/// `globals.trace.events`.
+///
+/// Raised in the native method that compiled it, whose frame is the
+/// current one: `eval`, `instance_eval`, `class_eval`, `require`, `load`.
+/// A file loaded with no such frame (an autoload from a Ruby frame) is
+/// reported in the frame that needed it.
+///
+#[cold]
+#[inline(never)]
+pub(crate) fn script_compiled(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    script: Value,
+) -> Result<()> {
+    let Some(frame) = vm.try_cfp() else {
+        return Ok(());
+    };
+    let self_val = frame.lfp().self_val();
+    let arg = TraceArg::native(globals, event::SCRIPT_COMPILED, frame, self_val, script);
+    fire(vm, globals, arg)
+}
+
+///
+/// `:fiber_switch`, in the fiber switched to, right after the switch:
+/// *res* is what the switch brought, which the hooks run in front of (an
+/// exception it relays is raised after them, as in CRuby's
+/// `fiber_switch`). The caller has tested `globals.trace.events`.
+///
+/// The fiber is inside the method it switched away in (`Fiber#resume`,
+/// `Fiber.yield`, `Fiber#transfer`, ...), whose frame is the current
+/// one. *inlined* is the call site (the body it is in and its pc) of a
+/// `Fiber.yield` that compiled code ran without a frame: the event is then given the same method and
+/// place as the interpreter's, and no `#binding`, since the compiled
+/// frame cannot be captured from inside the yield.
+///
+/// A hook that raises replaces what the switch brought.
+///
+#[cold]
+#[inline(never)]
+pub(crate) fn fiber_switched(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    res: Result<Value>,
+    inlined: Option<(ISeqId, BytecodePtr)>,
+) -> Result<Value> {
+    let thread = crate::scheduler::current_thread(vm).as_val();
+    let arg = match (vm.try_cfp(), inlined) {
+        (None, _) => TraceArg::frameless(event::FIBER_SWITCH, thread, None),
+        (Some(frame), None) => {
+            let mut arg =
+                TraceArg::native(globals, event::FIBER_SWITCH, frame, thread, Value::nil());
+            if frame.lfp().func_id() == YIELDER_FUNCID {
+                // The fiber of an external enumeration, back in the block
+                // that hands a value to `Enumerator#next`: CRuby reports
+                // that method.
+                let owner = globals.store.get_module(ENUMERATOR_CLASS).as_val();
+                arg.inlined = Some((IdentId::get_id("next"), owner));
+            }
+            arg
+        }
+        (Some(_), Some((iseq, pc))) => {
+            let info = &globals.store[iseq];
+            let loc = info.sourcemap[info.get_pc_index(Some(pc)).to_usize()];
+            let line = info.sourceinfo.get_line(&loc) as usize;
+            let source = Some((info.sourceinfo.clone(), line));
+            let fiber = globals.store.get_module(FIBER_CLASS).as_val();
+            let owner = globals.store.get_module(fiber.class()).as_val();
+            TraceArg {
+                inlined: Some((IdentId::get_id("yield"), owner)),
+                ..TraceArg::frameless(event::FIBER_SWITCH, thread, source)
+            }
+        }
+    };
+    match res {
+        Ok(val) => {
+            let temp = vm.temp_len();
+            vm.temp_push(val);
+            let res = fire(vm, globals, arg);
+            vm.temp_clear(temp);
+            res.map(|()| val)
+        }
+        Err(err) => {
+            vm.set_error(err);
+            let res = vm.with_pending_error_held(|vm| fire(vm, globals, arg));
+            let err = vm.take_error();
+            res.and(Err(err))
+        }
+    }
+}
+
+///
+/// `:fiber_switch` of a fiber that is starting, called by the fiber
+/// invokers on the new fiber's stack before its body has a frame
+/// (`Invokers::fiber_traced`). Null when a hook raised: the exception is
+/// pending on the fiber and ends it.
+///
+pub(crate) extern "C" fn fiber_started(vm: &mut Executor, globals: &mut Globals) -> Option<Value> {
+    match fiber_switched(vm, globals, Ok(Value::nil()), None) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
+}
+
+///
 /// `:thread_begin` / `:thread_end`, in the thread itself.
 ///
 pub(crate) fn thread_event(vm: &mut Executor, globals: &mut Globals, event: u32) -> Result<()> {
@@ -1463,6 +1647,50 @@ mod tests {
             compiled.iter().any(|name| name.contains("tp_hot")),
             "{compiled:?}"
         );
+    }
+
+    #[test]
+    fn fiber_switch_and_script_compiled_hooks_leave_compiled_code_alone() {
+        // Both are raised by the runtime, `:fiber_switch` from the
+        // compiled `Fiber.yield` too (it tests the event's bit when the
+        // switch stub returns): no trace mode, nothing evicted.
+        let mut globals = Globals::new_test();
+        let (res, compiled) = run(
+            &mut globals,
+            r##"
+            def tp_gen(n)
+              i = 0
+              while i < n
+                Fiber.yield i
+                i += 1
+              end
+              :over
+            end
+            def tp_sum(n)
+              f = Fiber.new { tp_gen(n) }
+              s = 0
+              while (v = f.resume) != :over
+                s += v
+              end
+              s
+            end
+            50.times { tp_sum(40) }
+            $log = []
+            $tp = TracePoint.new(:fiber_switch, :script_compiled) { |t| $log << [t.event, t.method_id] }
+            $tp.enable
+            [tp_sum(40), eval("1 + 1"), $log.size, $log.tally.to_a]
+            "##,
+        );
+        assert_eq!(
+            res.inspect(&globals.store),
+            "[780, 2, 83, [[[:fiber_switch, nil], 1], [[:fiber_switch, :resume], 41], \
+             [[:fiber_switch, :yield], 40], [[:script_compiled, :eval], 1]]]"
+        );
+        assert_eq!(globals.store.trace_level, 0);
+        assert_ne!(globals.trace.events & event::FIBER_SWITCH, 0);
+        for name in ["tp_gen", "tp_sum"] {
+            assert!(compiled.iter().any(|n| n.contains(name)), "{compiled:?}");
+        }
     }
 
     #[test]

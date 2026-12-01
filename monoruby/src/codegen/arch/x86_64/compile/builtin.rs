@@ -1581,14 +1581,39 @@ impl Codegen {
     /// must not reach the switch stub — it would load rsp through a null
     /// `parent_fiber` — so route it to the error helper instead (returns
     /// None with a FiberError set; the inline's handle_error picks it up).
-    pub(crate) fn emit_fiber_yield_call(&mut self, yield_fiber: u64, no_parent: u64) {
+    ///
+    /// The fiber is back when the stub returns. `:fiber_switch` is raised
+    /// there, in the fiber switched to, so its bit is tested after the
+    /// switch (a hook enabled while this fiber was suspended counts) and
+    /// `traced` (`fiber_yield_traced`) runs the hooks with what the
+    /// switch brought, the call site `pc` and the body `iseq` it is in.
+    /// Compiled code is left as it is when the event is turned on.
+    pub(crate) fn emit_fiber_yield_call(
+        &mut self,
+        yield_fiber: u64,
+        no_parent: u64,
+        traced: u64,
+        pc: BytecodePtr,
+        iseq: usize,
+    ) {
         let none = self.jit.label();
         let exit = self.jit.label();
+        // Bit 12 of `TraceHooks::events`.
+        const _: () = assert!(crate::builtins::tracepoint::event::FIBER_SWITCH == 0x1000);
         monoasm! { &mut self.jit,
             movq rdi, rbx;
             cmpq [rdi + (EXECUTOR_PARENT_FIBER)], 0;
             jeq  none;
             movq rax, (yield_fiber);
+            call rax;
+            testb [r12 + (GLOBALS_TRACE_EVENTS as i32 + 1)], 0x10;
+            jeq  exit;
+            movq rdi, rbx;
+            movq rsi, rax;
+            movq rdx, r12;
+            movq rcx, (pc.as_ptr() as u64);
+            movq r8, (iseq as u64);
+            movq rax, (traced);
             call rax;
             jmp  exit;
         none:

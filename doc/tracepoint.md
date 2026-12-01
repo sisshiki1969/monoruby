@@ -2,8 +2,9 @@
 
 `TracePoint` と、その C 側の入口である `ruby/debug.h`（TracePoint C API と
 debug inspector）の設計。段階を分けて入れており、この文書は**第 2 段**（遅い
-経路から上がるイベントと、trace mode が上げる呼び出し・行のイベント）までを
-実装済みとして書く。残りの段階は §5。
+経路から上がるイベントと、trace mode が上げる呼び出し・行のイベント）と、
+ランタイムが上げる `:script_compiled` / `:fiber_switch` までを実装済みとして
+書く。残りの段階は §5。
 
 - 実装: `monoruby/src/builtins/tracepoint.rs`（フック表、イベントの発火、
   プリミティブ）、`monoruby/builtins/tracepoint.rb`（`TracePoint` クラス）、
@@ -23,8 +24,9 @@ debug inspector）の設計。段階を分けて入れており、この文書�
 | `:call` `:return` `:b_call` `:b_return` | 済 | trace mode（§4.5）: `Init` の後、`Ret` の前、`handle_error`（巻き戻りで出るフレーム） |
 | `:line` | 済 | trace mode: 各命令の前のスタブ（§4.7） |
 | `:rescue` | 済 | `runtime::rescue_matched`（`rescue` 節の一致判定。インタプリタだけが実行する命令なので trace mode は要らない。§4.8） |
+| `:script_compiled` | 済 | `eval` 系の組み込みと `require` / `load`（コンパイルの後、実行の前。§4.10） |
+| `:fiber_switch` | 済 | ファイバの切り替えから戻った側（Rust の切り替え関数、ファイバ invoker、コンパイル済みの `Fiber.yield`。§4.11） |
 | `:c_call` `:c_return` | 未（第 3 段） | Rust 製メソッドの呼び出し |
-| `:script_compiled` `:fiber_switch` | 未 | `:script_compiled` は iseq オブジェクトが無いと使い道が無い |
 
 `TracePoint.new` はどのイベント名でも CRuby と同じ検査（未知の名前は
 ArgumentError、Symbol に変換できない引数は TypeError、ブロック無しは
@@ -59,8 +61,8 @@ pub(crate) struct TraceHooks {
 
 イベントを上げる場所はどれも最初に `globals.trace.events & BIT` を見る。
 何もトレースしていないプログラムが払うのはこのロードと分岐 1 つだけで、
-それも例外の送出・クラス本体の出入り・スレッドの開始と終了という元々遅い
-経路にしか無い。呼び出し・行のイベントは trace mode（§4.5）の中でだけ
+それも例外の送出・クラス本体の出入り・スレッドの開始と終了・`eval` と
+`require`・ファイバの切り替えという元々遅い経路にしか無い。呼び出し・行のイベントは trace mode（§4.5）の中でだけ
 上がり、trace mode の外ではインタプリタのハンドラも JIT の出すコードも
 導入前と同じである（計測は §8）。表は GC のルート（`Globals::mark`）。
 
@@ -75,6 +77,14 @@ pub(crate) struct TraceHooks {
   `rb_trace_arg_t`）。`TracePoint#lineno` などの属性はここから答える。
 - `trace_active: bool` — フックの中にいる。**フックの中で起きたイベントは
   上げない**（CRuby と同じ。`TracePoint.allow_reentry { }` の中だけ解除）。
+  ファイバは `Executor` を 1 つずつ持つので、この状態はファイバごとである。
+  **フックの中で作ったファイバは、作られたときの状態（フックの中）を
+  引き継ぎ、フックが終わった後もイベントを上げない**（`Fiber.new` と、
+  外部列挙のファイバを作る最初の `Enumerator#next`）。CRuby が実行
+  コンテキストを写して作るのと同じ結果で、`:fiber_switch` のフックが
+  ファイバを動かしても自分を呼び続けることが無いのはこのため。フックの
+  外で作ったファイバをフックの中で動かした場合は、CRuby と同じくイベントが
+  上がる。
 - `classdef_bodies` — 入っているクラス本体（`:end` を上げるかどうかと、その
   本体の FuncId）。
 - `trace_prev` — trace mode が最後に通った `(フレーム, pc)`。ループの `:line`
@@ -428,6 +438,83 @@ CRuby は対象の iseq の命令列にだけイベントを埋め込む。monor
 対象付きでも trace mode は VM 全体で入る。対象の外のコードもインタプリタで
 走るので、CRuby の「対象以外は無コスト」にはならない。
 
+### 4.10 `:script_compiled`
+
+ソースをコンパイルした後、実行する前に上がる。**trace mode は要らない**。
+コンパイルはどれも Rust の組み込みの中で起きるので、そこで
+`globals.trace.events` のビットを見て `tracepoint::script_compiled` を呼ぶ
+だけである。
+
+| 入口 | 上げる場所 | `eval_script` |
+| --- | --- | --- |
+| `Kernel#eval`（Binding 付きを含む）、`Binding#eval` | `builtins/kernel.rs` `eval`、`builtins/binding.rs` `eval` | 渡した String |
+| `instance_eval(str)`、`class_eval(str)` / `module_eval(str)` | `builtins/object.rs`、`builtins/module.rs` | 渡した String |
+| `require` / `require_relative` / `load`（`load(path, true)` を含む） | `Executor::exec_script_inner` / `exec_script_with_wrap`（`load_impl` から） | nil |
+
+- イベントは**コンパイルした組み込みのフレーム**のものである（§3 の C
+  フレームと同じ形。`TraceArg::native`）: `method_id` は `:eval` /
+  `:instance_eval` / `:class_eval` / `:require` / `:load`、`self` はその
+  レシーバ、`path` / `lineno` は呼び出した Ruby フレームの位置、`binding` は
+  その Ruby フレーム。CRuby と同じ。
+- `eval_script` は渡された String そのもの（`#to_str` で変換された引数は
+  変換後の内容）。追跡していないときに String を作らないよう、コンパイルの
+  前に `tracepoint::eval_script`（ビットを見るだけ）で取っておく。
+- 構文エラーのソース、ブロックを渡した `instance_eval { }`、2 回目以降の
+  `require` では上がらない。フックが例外を上げると、そのソースは実行されない。
+- `instruction_sequence` は `NotImplementedError`
+  （`RubyVM::InstructionSequence` が無い）。
+- 埋め込み側が渡すスクリプト（`Executor::exec_script`）とメインスクリプトは
+  上げない。
+
+### 4.11 `:fiber_switch`
+
+**切り替えた先のファイバで、切り替えの直後に**上がる（CRuby の
+`fiber_switch` が `fiber_store` から戻った所、および `rb_fiber_start`）。
+`self` は現在の Thread。**trace mode は要らず、コンパイル済みコードも
+捨てない。**
+
+ファイバが「戻ってくる」場所は 4 つあり、それぞれでビットを見る:
+
+| 戻る場所 | 何から戻ったか | 上げる所 |
+| --- | --- | --- |
+| `FiberInner::receive_switch_back` | `Fiber#resume` / `#transfer` / `#raise` / `#kill`、`Enumerator#next` の側（相手が yield した、終了した、transfer で戻ってきた） | Rust。切り替え後の後始末（`switched_back`）の後 |
+| `Executor::yield_fiber` | `Fiber.yield`（組み込みとして呼ばれたもの）、外部列挙の yielder | Rust。スタブから戻った後 |
+| コンパイル済みの `Fiber.yield` | JIT がフレーム無しでインライン展開した yield（`fiber_yield_inline`） | 出したコードがスタブの戻りの後でビットを見て `fiber_yield_traced` を呼ぶ |
+| ファイバ invoker（`fiber_invoker_inner` / `a64_fiber_invoker`） | 新しいファイバの開始 | asm。スタックを切り替えた後、本体のフレームを作る前に `tracepoint::fiber_started` を呼ぶ |
+
+- **戻ってきたファイバ**は、切り替えて出ていったメソッドの中にいる。
+  イベントはそのネイティブフレームのもので（`TraceArg::native`）、
+  `method_id` は `:resume` / `:yield` / `:transfer` / `:raise`、`path` /
+  `lineno` / `binding` は呼び出した Ruby フレーム。**始まるファイバ**には
+  まだフレームが無いので、`method_id` / `path` / `binding` は nil、`lineno`
+  は 0。どちらも CRuby と同じ。`parameters` は nil。
+- **切り替えが運んできたものより先にフックが走る。** 例外で終わった
+  ファイバの例外や `Fiber#raise` の例外は、フックの後で上がる（CRuby と
+  同じ順）。フックが例外を上げると、それが切り替えの結果に取って代わる。
+  始まるファイバのフックが上げた例外はそのファイバを終わらせる（本体は
+  走らない）。
+- **コンパイル済みの `Fiber.yield`** にはネイティブフレームが無い。出した
+  コードはスタブから戻った後に `[r12 + GLOBALS_TRACE_EVENTS]` のビットを
+  見て（x86-64 は `testb` 1 つ、aarch64 は 4 命令）、立っていれば
+  `fiber_yield_traced(vm, 戻り値, globals, pc, iseq)` を呼ぶ。pc と iseq は
+  コンパイル時に分かっている呼び出し位置で、これでインタプリタのときと同じ
+  `method_id == :yield`・同じ行のイベントを組み立てる（`TraceArg::inlined`）。
+  ビットを**戻った後で**見るので、コンパイル済みの yield で中断している間に
+  フックを有効にしても、戻ったときに上がる。`binding` だけは nil になる
+  （yield の途中のコンパイル済みフレームはその場でキャプチャできない。
+  §4.2 のランタイムヘルパの中のフレームと同じ扱い）。
+- 新しいファイバのフックは、本体のフレームが引数を受け取る前に走る。
+  その間、引数と self は起動した側の `temp` スタックで生かす
+  （`FiberInner::invoke_fiber_inner`）。
+- 外部列挙（`Enumerator#next` / `#peek`）のファイバでも上がる。列挙側の
+  ファイバが yielder の中に戻ったときは、CRuby に合わせて `method_id` を
+  `:next` と報告する。内部イテレーション（`each`、`to_a`、lazy）はファイバを
+  切り替えないので上がらない。
+- あわせて、**ファイバを終わらせた例外の `:raise`** を CRuby と同じにした:
+  例外は切り替えで戻った側でもう一度上がる（`rb_exc_raise`）ので、
+  `Fiber#resume` などのフレームで `:raise` がもう 1 回上がる
+  （`switched_back` が `raise_traced` を倒す）。以前は最初の 1 回だけだった。
+
 ## 5. 今後の段階
 
 1. **第 1 段（済）**: クラス、遅い経路のイベント、`ruby/debug.h`。VM と JIT の
@@ -437,10 +524,12 @@ CRuby は対象の iseq の命令列にだけイベントを埋め込む。monor
    `enable(target:)` / `target_line:` も、フィルタとして入れた（§4.9）。
 3. **第 3 段**: `:c_call` / `:c_return`（Rust 製メソッドの呼び出し。§3 の
    規則どおり）と、それを含む `:a_call` / `:a_return`。
-4. **その後**: `Kernel#set_trace_func`（`c-call` / `c-return` を含む全イベントを
+4. **`:script_compiled` / `:fiber_switch`（済）**: どちらもランタイムの中で
+   起きるので、第 3 段を待たずに入れた（§4.10、§4.11）。
+5. **その後**: `Kernel#set_trace_func`（`c-call` / `c-return` を含む全イベントを
    渡す API なので第 3 段の上に載せる。それまでは何も上げないスタブのまま）、
-   `:script_compiled`、`:fiber_switch`、trace mode で走るコードをイベント付きで
-   コンパイルすること（いまはインタプリタだけ）。
+   trace mode で走るコードをイベント付きでコンパイルすること（いまは
+   インタプリタだけ）。
 
 ## 6. C API（`ruby/debug.h`）
 
@@ -510,6 +599,7 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   例: `Kernel#Integer` は monoruby では Rust なので、`Integer("z")` の `:raise`
   は `method_id == :Integer` の C フレームとして報告され、`path` は呼び出し元。
 - `rb_debug_inspector_frame_iseq_get` は常に nil（§6.2）。
+  `TracePoint#instruction_sequence` は `NotImplementedError`（§4.10）。
 
 実装上の制約によるもの:
 
@@ -539,6 +629,19 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
 - `enable(target:)` でも対象の外のコードがインタプリタで走る（§4.9）。
 - trace mode に入った時点でサスペンド中の Fiber のコンパイル済みフレームは、
   そのフレームを出るまでイベントを上げない（§4.5）。
+- `:script_compiled` の `method_id` は、`module_eval` で呼んでも
+  `:class_eval`（monoruby では別名。CRuby は別々に定義している）。
+  `require` の `path` / `lineno` は `require` を書いた場所（CRuby は rubygems
+  が `Kernel#require` を包んでいるので `kernel_require.rb` の行になる）。
+  autoload で読まれたファイルは、定数を参照した Ruby フレームのイベントに
+  なる（`require` のフレームが無い）。
+- `:fiber_switch` でコンパイル済みの `Fiber.yield` に戻ったとき、
+  `tp.binding` は nil（§4.11）。同じ場所に `Fiber#raise` で注入された例外の
+  `:raise` は、コンパイル済みのときは yield を書いた Ruby フレームのイベント
+  になる（`method_id` がそのメソッド。インタプリタと CRuby は `:yield`）。
+- 外部列挙のファイバの中の Ruby 製 core メソッド（`Array#each` など）の
+  フレームは Ruby フレームとして見える（§3）。CRuby では `path` が nil の所で
+  `<internal:array>` になる。
 
 ## 8. 検証
 
@@ -550,21 +653,26 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   `:raise` との順、`binding`、例外を上げるフック、`target:`）、
   コンパイル済みフレームの途中からの
   有効化と無効化、trivial メソッド、スレッドと Fiber、`enable(target:)` と
-  `target_line:`。スナップショットオラクルで CRuby 4.0.9 と比較（JIT を温めた
+  `target_line:`、`:script_compiled`（`eval` 系の全入口、`require` / `load`、
+  上がらない場合、属性、例外を上げるフック）、`:fiber_switch`（開始、
+  resume / yield / transfer、例外で終わるファイバ、`Fiber#raise`、別スレッド、
+  `target_thread`、コンパイル済みの `Fiber.yield`、中断中に有効化した場合、
+  例外を上げるフック、外部列挙）、ファイバをまたぐ `:raise`、フックの中で
+  作ったファイバ。スナップショットオラクルで CRuby 4.0.9 と比較（JIT を温めた
   25 回の繰り返し込み。つまり毎回 trace mode に入って出る）。未対応イベントの
   拒否、イベント無しの `TracePoint.new`、`tracepoint.rb` を追跡しないことは
   monoruby 固有なので直接検査。
-- `monoruby/src/builtins/tracepoint.rs` の単体テスト — `:rescue` のフックでは
-  trace mode に入らずコンパイル済みコードが残ること、`:line` では消えること
+- `monoruby/src/builtins/tracepoint.rs` の単体テスト — `:rescue` のフック、
+  `:fiber_switch` と `:script_compiled` のフックでは trace mode に入らず
+  コンパイル済みコードが残ること、`:line` では消えること
   （`Store::trace_level` と `ISeqInfo::has_jit_code` を直接見る）。
 - `monoruby/src/parser/trace_lines.rs` の単体テスト — どのノードがフラグ付きか。
 - `monoruby/tests/capi/capi_trace.{c,rb}` — 同じ C ソースを CRuby と monoruby
   でビルドして出力を比較（`tests/capi.rs`）。C のフック、`rb_tracearg_*`
   （`return_value` を含む）、debug inspector、bindex と同じ「`:raise` の
   フックから inspector を開く」形。
-- ruby/spec: `core/tracepoint` は 79 例中 75 例（第 1 段では 18）。残りは
-  `:script_compiled` が要る `eval_script`、`:c_call` の `inspect`、スレッドの
-  開始順に依存する 2 例（#2345）。`optional/capi` の `debug_spec` と
+- ruby/spec: `core/tracepoint` は 79 例中 78 例（第 1 段では 18）。残りは
+  `:c_call` の `inspect`。`optional/capi` の `debug_spec` と
   `tracepoint_spec` は全通過。
 - コスト（何もトレースしていないとき。cachegrind の Ir、release）:
 
@@ -605,3 +713,32 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   含む。`raise` + `rescue` 1 回の 0.3〜0.6%）。起動は +0.05%（約 11 万 Ir。
   `bytecodegen` 内のインライン化のされ方が変わった分で、処理は増えて
   いない）。
+- `:script_compiled` / `:fiber_switch` のコスト（release。cachegrind の Ir は
+  追跡していないときの、導入直前の master との差）:
+
+  | | 導入前 | 導入後 | 1 回あたり |
+  | --- | ---: | ---: | --- |
+  | 起動（`-e ''`） | 234,758,685 | 234,753,584 | |
+  | `Fiber#resume` + コンパイル済みの `Fiber.yield` を 20 万往復 | 456,559,032 | 458,451,588 (+0.41%) | 1 往復 +9.5 Ir（約 1,110 Ir 中） |
+  | `Enumerator#next` を 10 万回 | 370,079,823 | 373,371,659 (+0.89%) | 1 回 +33 Ir（約 1,350 Ir 中。大半は周辺のインライン化のされ方の変化） |
+  | `Fiber.new { 1 }.resume` を 2 万回 | 982,286,392 | 983,250,400 (+0.10%) | 1 回 +48 Ir |
+  | `eval("1 + 1")` を 2 万回 | 1,186,246,662 | 1,185,330,742 (−0.08%) | 差なし |
+  | `benchmark/app_fib.rb` | 856,884,615 | 856,828,368 (−0.01%) | |
+  | `benchmark/so_nbody.rb` | 1,770,134,772 | 1,770,194,065 (+0.00%) | |
+
+  コンパイル済みの `Fiber.yield` に足したのは `testb` と分岐 1 つ。Rust 側は、
+  追跡していないとき `Result<Value>`（`MonorubyErr` を含むので約 200 バイト）
+  を余計に動かさないよう、ビットを見てから結果を作る関数を末尾で呼ぶ形に
+  してある（素直に書いた最初の版は 1 往復 +47 Ir だった）。
+
+  フックを有効にしたとき（秒。`fib(27)` を 10 回と、その間に resume と
+  `eval` を 1 回ずつ / resume + yield を 20 万往復。イベント数は CRuby と
+  一致）:
+
+  | | monoruby | CRuby 4.0.9 | CRuby + YJIT |
+  | --- | ---: | ---: | ---: |
+  | フック無し | 0.019 / 0.019 | 0.119 / 0.017 | 0.018 / 0.024 |
+  | `:fiber_switch` のフック（40 万イベント） | 0.019 / 0.052 | 0.118 / 0.033 | 0.018 / 0.039 |
+  | `:script_compiled` のフック（10 イベント） | 0.019 / 0.019 | 0.120 / 0.017 | 0.018 / 0.025 |
+
+  どちらのフックでも `fib` はコンパイル済みのまま走る。
