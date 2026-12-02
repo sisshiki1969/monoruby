@@ -543,7 +543,7 @@ fn run_body(globals: &mut Globals, mut thread: Thread) {
     // still holds, answers the fibers that joined it through a scheduler.
     let ret = super::thread_body_exit(handle, globals, ret);
     #[cfg(feature = "prof")]
-    crate::prof::set_executor(std::ptr::null());
+    crate::prof::leave_thread();
     handle.set_terminated();
     finalize(globals, thread, (ret != 0).then(|| Value::from_u64(ret)));
 }

@@ -707,7 +707,7 @@ function viewOverview(root) {
   if (M.modes.cpu) {
     tiles.append(tile("Sampled time", fmtMs(M.wall * 1000), "wall; " + fmtMs(M.cpuTime * 1000) + " CPU"));
     tiles.append(tile("CPU samples", fmtInt(M.samples),
-      (M.clock === "wall" ? "main thread's wall clock" : "process CPU clock") + ", " + fmtMs(MS_PER_SAMPLE) + " each"));
+      (M.clock === "wall" ? "main thread's wall clock" : "each Ruby thread's CPU clock") + ", " + fmtMs(MS_PER_SAMPLE) + " each"));
   }
   if (D.objects) tiles.append(tile("Objects allocated", fmtCompact(D.objects.total), "counted exactly"));
   if (D.gc) {

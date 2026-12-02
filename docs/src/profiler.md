@@ -150,7 +150,7 @@ code and 263 in the collector, which ran for the vectors it allocates.
 | `MONORUBY_PROF` | Comma list of `cpu`, `alloc`, `malloc`, or `all` | (off) |
 | `MONORUBY_PROF_OUT` | Write `PREFIX.txt`, `PREFIX.html` and `PREFIX.{cpu,alloc,malloc}.folded` | report on stderr, nothing else |
 | `MONORUBY_PROF_INLINE` | `1`: show callees the JIT inlined without a frame as frames of their own, marked `[inlined]` | (off: counted as the method they were inlined into) |
-| `MONORUBY_PROF_CLOCK` | `wall`: the main thread's wall clock, at a high resolution. `cpu`: the process's CPU time on every thread, at the kernel tick's resolution (often 4 ms) | `wall` |
+| `MONORUBY_PROF_CLOCK` | `wall`: the main thread's wall clock, at a high resolution. `cpu`: each Ruby thread's own CPU time (worker threads included), at the kernel tick's resolution (often 4 ms) | `wall` |
 | `MONORUBY_PROF_HZ` | Sampling rate | 1000 |
 | `MONORUBY_PROF_ALLOC_EVERY` | Record the stack of every N-th object allocation (the counts are exact regardless) | 64 |
 | `MONORUBY_PROF_MALLOC_EVERY` | Record the stacks of every N-th `malloc` | 64 |
