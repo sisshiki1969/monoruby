@@ -127,14 +127,23 @@ fn ractor_new_warns_once() {
 }
 
 #[test]
-// Under gc-stress every safepoint collects, so the latest collection is
-// seldom the one `GC.start` asked for (CRuby under `GC.stress = true`
-// answers `gc_by: :newobj` likewise).
-#[cfg_attr(
-    feature = "gc-stress",
-    ignore = "gc-stress collects at every safepoint"
-)]
 fn gc_latest_gc_info() {
+    // Under gc-stress every safepoint collects, so the latest collection
+    // is seldom the one `GC.start` asked for (CRuby under
+    // `GC.stress = true` answers `gc_by: :newobj` likewise): there, only
+    // the answers that do not depend on which collection came last are
+    // compared.
+    let (values, gc_by) = if cfg!(feature = "gc-stress") {
+        (
+            "info.values_at(:need_major_by, :have_finalizer, :state)",
+            "[:method, :newobj].include?(GC.latest_gc_info(:gc_by))",
+        )
+    } else {
+        (
+            "info.values_at(:major_by, :need_major_by, :gc_by, :have_finalizer, :immediate_sweep, :state)",
+            "GC.latest_gc_info(:gc_by)",
+        )
+    };
     run_test_once(&format!(
         r##"
         {CAP}
@@ -144,8 +153,8 @@ fn gc_latest_gc_info() {
         info = GC.latest_gc_info
         [
           info.keys,
-          info.values_at(:major_by, :need_major_by, :gc_by, :have_finalizer, :immediate_sweep, :state),
-          GC.latest_gc_info(:gc_by),
+          {values},
+          {gc_by},
           GC.latest_gc_info(nil).keys == info.keys,
           GC.latest_gc_info(h).equal?(h),
           h.keys.first(2),
