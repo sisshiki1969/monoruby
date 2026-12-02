@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-06a8f7d8.js";
+            window.path_to_searchindex_js = "../searchindex-8d24d865.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -495,13 +495,14 @@ old 世代の参照辺をもう一度全走査するコストがそのまま乗�
 マイナーは old 世代が空の状態から始まるため、シードマークの利得も失われていた。</p>
 <p>維持に伴い、<strong>死んだ old セルのビットを畳む場所</strong>が変わる:</p>
 <ul>
-<li><code>sweep</code>:各ビットマップ語で <code>old_bits &amp;= mark_bits</code> とし、落ちたビット数を
-<code>old_count</code> から引く(<code>retire_dead_old</code>)。解放セルは free list 経由で
-<strong>若い</strong>オブジェクトとして再利用されるので、古いビットが残っていると次のマイナーで
-seed-mark され、新しいオブジェクトの子が一度も走査されない。</li>
-<li><code>salvage_empty_pages</code>:全セルが死んだページは <code>sweep</code> の前に <code>pages</code> から外れる
-ため、ここで <code>old_count</code> を減らし <code>clear_old_bits()</code> する。</li>
-<li>適応的メジャー閾値 <code>old_major_threshold</code> の再計算は<strong>スイープ後</strong>に行う
+<li><code>prepare_sweep</code>(マーク直後、収集の停止中):全ページの各ビットマップ語で
+<code>old_bits &amp;= mark_bits</code> とし、落ちたビット数を <code>old_count</code> から引く
+(<code>retire_dead_old</code>)。セルの解放そのものは遅延 sweep(§9)に回すが、old の
+ビットはここで確定させる。解放セルは free list 経由で<strong>若い</strong>オブジェクトとして
+再利用されるので、古いビットが残っていると次のマイナーで seed-mark され、新しい
+オブジェクトの子が一度も走査されない。全セルが死んだページはビットが全部落ちる
+(<code>clear_old_bits</code> と同じ)。</li>
+<li>適応的メジャー閾値 <code>old_major_threshold</code> の再計算は <code>prepare_sweep</code> の後に行う
 (生きている old 世代を基準にするため)。</li>
 </ul>
 <p>remembered set は、マイナーの <code>mark_remembered</code> に加えて、メジャーでは
@@ -719,21 +720,68 @@ res = src.flat_map { |rf, gf, bf| (0...64).map { |i| [i * rf, i * gf, i * bf] } 
 未ルート一時値、古いフレームスロット)にある。</p>
 <hr>
 <h2 id="9-スイープと空きページの回収"><a class="header" href="#9-スイープと空きページの回収">9. スイープと空きページの回収</a></h2>
-<h3 id="スイープsweep-allocrs"><a class="header" href="#スイープsweep-allocrs">スイープ(<code>sweep</code>, <code>alloc.rs</code>)</a></h3>
-<p>ページごとに <code>mark_bits</code> を 64 ビット単位で走査(<code>sweep_bits</code>)。未マークセルを
-<code>free()</code>(型に応じて <code>ManuallyDrop::drop</code>;<code>rvalue.rs</code>)してフリーリストに連結。
-<code>trailing_ones</code> でマーク済みの連続領域を一気に飛ばす最適化がある。最後に
-<code>self.free</code> がフリーリスト先頭に、<code>free_list_count</code> が回収数になる。</p>
-<p><code>free()</code> は多重呼び出しに耐える(<code>is_live()</code> を先頭で確認)。フリーリスト上のセルは
-次のスイープでもう一度 free されうるため。</p>
-<h3 id="空きページの回収salvage_empty_pages-allocrs"><a class="header" href="#空きページの回収salvage_empty_pages-allocrs">空きページの回収(<code>salvage_empty_pages</code>, <code>alloc.rs</code>)</a></h3>
-<p>スイープ前に、全セルが未マーク(<code>all_dead</code>)のページを <code>pages</code> から外して
-中身をドロップし <code>free_pages</code> へ戻す。以後の割り当てで再利用される。</p>
-<p><code>free_pages</code> のうち予備(稼働中ページ数の 1/8、最低 2 枚:
+<h3 id="遅延スイープprepare_sweep--lazy_sweep_step-allocrs"><a class="header" href="#遅延スイープprepare_sweep--lazy_sweep_step-allocrs">遅延スイープ(<code>prepare_sweep</code> / <code>lazy_sweep_step</code>, <code>alloc.rs</code>)</a></h3>
+<p>スイープは<strong>遅延</strong>である(CRuby の lazy sweep と同じ考え方)。収集の停止中に行うのは
+<code>prepare_sweep</code> だけで、マークビットから「何が死んだか」を決めるが、セルを解放
+するのはバンプ割り当て中のカレントページだけである。</p>
+<ul>
+<li>全セルが死んだページ → <code>pages</code> から外して <code>salvage_pending</code> へ(セルは未ドロップ)。</li>
+<li>死んだセルを含むページ → <code>unswept</code> へ。<code>unswept_free</code> に未マーク数を足す。</li>
+<li>全セルが生きているページ → スイープ不要。</li>
+</ul>
+<p>前サイクルのフリーリストは捨てる(その上のセルも未マークなので、ページのスイープで
+もう一度つながる)。以後、割り当て(<code>Allocator::alloc</code>)はフリーリストが空になると
+<code>lazy_sweep_step</code> で <code>unswept</code> のページを 1 枚ずつスイープし(<code>sweep_page</code>)、
+セルが返ってきた時点で止まる。<code>unswept</code> が尽きてから初めてバンプ割り当てに進むので、
+GC のトリガー(ページ圧)の進み方は以前の一括スイープと変わらない。JIT のインライン
+割り当て(フリーリスト pop → カレントページのバンプ)はそのままで、フリーリストが
+空のときの実行時フォールバックがスイープを進める。</p>
+<p>各ページのスイープは <code>mark_bits</code> を 64 ビット単位で走査し(<code>sweep_bits</code>)、未マーク
+セルを <code>free()</code>(型に応じて <code>ManuallyDrop::drop</code>;<code>rvalue.rs</code>)してフリーリストに
+連結する。<code>trailing_ones</code> でマーク済みの連続領域を一気に飛ばす。<code>free()</code> は
+多重呼び出しに耐える(<code>is_live()</code> を先頭で確認)。前サイクルのフリーリスト上のセルは
+もう一度 free されるため。<code>total_freed_objects</code> は <code>free()</code> の前にヘッダが生きていた
+セルだけを数える。</p>
+<p>未スイープのページには <code>Page::sweep_pending</code> が立つ。その上の未マークセルは
+「死んでいるがヘッダはまだ生きている」ので、次の 3 か所が遅延を意識する。</p>
+<ul>
+<li><strong>次の収集</strong>:<code>gc()</code> は最初に <code>finish_sweep</code> で残りを全部スイープする(マークビットを
+リセットする前に)。<code>gc-verify</code> の再マークの前も同様。</li>
+<li><strong>ヒープ走査</strong>:<code>for_each_live</code>(<code>ObjectSpace.each_object</code>、終了時の File フラッシュ)
+は先に <code>finish_sweep</code> する。</li>
+<li><strong>トレースしない表</strong>:fstring 表(<code>value/rvalue/fstring.rs</code>)はエントリを弱く持つ。
+マークで死んだと分かった String を、スイープ前に Ruby コードへ再び渡すと、その後の
+スイープが新しい保持者の下で解放してしまう。<code>alloc::is_unswept_garbage</code>
+(ページの <code>sweep_pending</code> と mark ビットを見る)で、そのエントリは無いものとして
+扱い、差し替える。また、スイープはどの割り当ての中でも走りうる(= 死んだ fstring の
+<code>forget</code> が走る)ので、表の borrow を持ったまま割り当ててはいけない(<code>intern</code> は
+<code>make()</code> を borrow の外で呼ぶ)。</li>
+</ul>
+<p>ドロップ(<code>RValue::free</code>)が任意の割り当ての中で走るようになった点は、C 拡張の dfree
+を割り当ての中で走らせる CRuby と同じ制約である。ドロップの中で割り当てや他の
+オブジェクトへのアクセスをしてはいけない(一括スイープでも既に同じ制約があった)。</p>
+<p><code>GC.start(immediate_sweep: true)</code>(既定)は収集の後に <code>complete_sweep</code> を呼び、
+スイープと全滅ページのドロップを済ませてから戻る。malloc 圧だけで要求された収集
+(<code>GC.start</code> でもページ圧でも stress でもない)は、前回のゴミが残っていれば、まず
+<code>finish_sweep</code> と全滅ページのドロップを行い、それで malloc が閾値を下回れば収集
+せずに戻る。malloc の閾値は収集の終わりに(未解放のバッファ込みの量から)設定し、
+スイープ完了時にその時点の量から計算し直して下げる(上げはしない)。遅延スイープの
+時間は <code>GC.stat(:time)</code> / <code>:sweeping_time</code> に含める(CRuby と同じ)。停止時間は
+<code>GC::Profiler</code> の <code>GC_TIME</code> に出る。</p>
+<p>Rails のサンプル(<code>samples/rails</code> の /posts、puma 1 スレッド)では、1 回の停止が
+中央値 23 ms → 3.2 ms(最大 45 ms → 11〜17 ms)、wrk -c1 の p99 が 28 ms → 7 ms
+になった。GC の合計時間は 11% 減った。</p>
+<h3 id="空きページの回収salvage_pending--take_free_page-allocrs"><a class="header" href="#空きページの回収salvage_pending--take_free_page-allocrs">空きページの回収(<code>salvage_pending</code> / <code>take_free_page</code>, <code>alloc.rs</code>)</a></h3>
+<p>全セルが死んだページは <code>prepare_sweep</code> で <code>pages</code> から外れ、<code>salvage_pending</code> に
+セルを持ったまま並ぶ。ドロップがページのスイープ代の大半なので、ドロップは
+ページが再び要るとき(<code>take_free_page</code> は <code>salvage_pending</code> を最優先に取り、
+その場でドロップする)、OS に返すとき、または上記の malloc 起因の要求のときに行う。
+ドロップ済みのページは <code>free_pages</code> にある。</p>
+<p><code>free_pages</code> と <code>salvage_pending</code> を合わせた予備(稼働中ページ数の 1/8、最低 2 枚:
 <code>FREE_PAGE_RESERVE_FRACTION</code> / <code>FREE_PAGE_RESERVE_MIN</code>)を超えた分は
 <code>release_excess_free_pages</code> が OS に返す(<code>released_pages</code> へ移し、Linux は
 <code>madvise(MADV_DONTNEED)</code>、macOS は <code>MADV_FREE_REUSABLE</code>)。アドレスはアリーナ予約内に
-留まり、<code>free_pages</code> が尽きたときに <code>take_free_page</code> が(macOS では <code>MADV_FREE_REUSE</code>
+留まり、<code>salvage_pending</code> と <code>free_pages</code> が尽きたときに <code>take_free_page</code> が(macOS では <code>MADV_FREE_REUSE</code>
 を打って)再び稼働に戻す。返したページの中身は不定だが、稼働に戻るページは
 <code>clear_old_bits</code> とバンプ割り当てが読む前にすべて書き直すので問題ない。</p>
 <p>空きページを常駐させたままにすると、ワークロードのピーク時のヒープがそのまま
@@ -821,7 +869,8 @@ stderr へ出力して abort する(<code>alloc.rs</code> の <code>malloc_hard_
 <hr>
 <h2 id="14-まとめ"><a class="header" href="#14-まとめ">14. まとめ</a></h2>
 <ul>
-<li>monoruby の GC は <strong>非移動・単一スレッド・stop-the-world の世代別 mark &amp; sweep</strong>。</li>
+<li>monoruby の GC は <strong>非移動・単一スレッドの世代別 mark &amp; sweep</strong>。マークは
+stop-the-world、スイープは割り当てが進める<strong>遅延スイープ</strong>(§9)。</li>
 <li>256KB ページ + マーク/old の 2 枚のビットマップ(mark-external)で、非移動と
 世代別を両立。ページはアドレスマスクで O(1) 逆引き。</li>
 <li>割り当てはフリーリスト → バンプ。ページ圧力の閾値到達で poll ワードの GC レーンを立て、
