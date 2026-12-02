@@ -167,7 +167,7 @@ fn live_objects(
     let gc_was_on = Globals::gc_enable(false);
     let mut found: Vec<Value> = vec![];
     crate::alloc::ALLOC.with(|alloc| {
-        alloc.borrow().for_each_live(|rv| {
+        alloc.borrow_mut().for_each_live(|rv| {
             // A frame is the interpreter's own bookkeeping, not a Ruby
             // object; CRuby hides its equivalents from this walk too.
             //

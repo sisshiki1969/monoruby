@@ -14,11 +14,20 @@
 //! String's cell is freed (`RValue::free`, the way CRuby's `rb_str_free`
 //! deletes from its table).
 //!
-//! An entry may name a String nothing references any more, until the
-//! next collection sweeps it. Handing that String out again is sound:
-//! its cell has not been freed (the sweep that frees it removes the
-//! entry in the same step, with no Ruby code in between), and an
-//! fstring is a bare frozen String, with nothing behind it to trace.
+//! An entry may name a String nothing references any more. Until a
+//! collection finds it dead, handing it out again is sound: an fstring
+//! is a bare frozen String, with nothing behind it to trace. Once a
+//! collection has found it dead it must not be: the sweep is lazy
+//! (`Allocator::lazy_sweep_step`), so Ruby code runs between the mark
+//! that condemned the String and the sweep that frees it, and a String
+//! handed out in between would be freed under its new holder. Such an
+//! entry is treated as absent (`alloc::is_unswept_garbage`) and
+//! replaced; the sweep that frees the old String leaves the new entry
+//! alone, since `forget` removes only an entry naming the cell it frees.
+//!
+//! A sweep can run inside any allocation, and so drop an fstring (and
+//! call `forget`) there: nothing may allocate while it holds the table's
+//! borrow.
 //!
 //! The key is the 64-bit hash of the content, computed once per
 //! operation and never hashed again. Two contents with one hash share a
@@ -69,19 +78,32 @@ fn has_content(v: Value, bytes: &[u8], enc: Encoding) -> bool {
     s.encoding() == enc && s.as_bytes() == bytes
 }
 
+/// Whether the table's entry `v` is garbage a lazy sweep has yet to
+/// free: such an entry is no longer there.
+fn is_dead(v: Value) -> bool {
+    crate::alloc::is_unswept_garbage(v.rvalue())
+}
+
 fn lookup_hashed(hash: u64, bytes: &[u8], enc: Encoding) -> Option<Value> {
     FSTRINGS.with_borrow(|t| {
         t.table
             .get(&hash)
             .copied()
-            .filter(|v| has_content(*v, bytes, enc))
+            .filter(|v| !is_dead(*v) && has_content(*v, bytes, enc))
     })
 }
 
 fn insert_hashed(hash: u64, v: Value) {
     debug_assert!(v.rvalue().is_fstr());
     FSTRINGS.with_borrow_mut(|t| {
-        t.table.entry(hash).or_insert(v);
+        t.table
+            .entry(hash)
+            .and_modify(|e| {
+                if is_dead(*e) {
+                    *e = v
+                }
+            })
+            .or_insert(v);
     });
 }
 
@@ -94,29 +116,21 @@ pub(crate) fn lookup(bytes: &[u8], enc: Encoding) -> Option<Value> {
 /// `make` answers — a frozen bare String of that content with the
 /// fstring bit set — which becomes it.
 ///
-/// `make` runs under the table's borrow, in the slot the one probe
-/// found. It allocates, and an allocation never collects (it requests a
-/// collection, which runs at a safepoint), so `forget` cannot re-enter
-/// the table from under it.
+/// `make` runs outside the table's borrow: it allocates, and an
+/// allocation may sweep, which drops dead fstrings and so calls `forget`
+/// on the table. A sweep only takes entries out, so the slot the probe
+/// found empty (or dead) is still free for `make`'s String afterwards,
+/// and a slot another live content holds is still held.
 pub(crate) fn intern(bytes: &[u8], enc: Encoding, make: impl FnOnce() -> Value) -> Value {
-    use std::collections::hash_map::Entry;
     let hash = content_hash(bytes, enc);
-    FSTRINGS.with_borrow_mut(|t| match t.table.entry(hash) {
-        Entry::Occupied(e) => {
-            let v = *e.get();
-            // Another content with this hash keeps the slot.
-            if has_content(v, bytes, enc) {
-                v
-            } else {
-                make()
-            }
-        }
-        Entry::Vacant(e) => {
-            let v = make();
-            debug_assert!(v.rvalue().is_fstr());
-            *e.insert(v)
-        }
-    })
+    if let Some(v) = lookup_hashed(hash, bytes, enc) {
+        return v;
+    }
+    let v = make();
+    debug_assert!(v.rvalue().is_fstr());
+    // Another live content with this hash keeps the slot.
+    insert_hashed(hash, v);
+    v
 }
 
 /// Record `v` — a frozen bare String with the fstring bit set, whose

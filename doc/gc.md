@@ -337,13 +337,14 @@ old 世代の参照辺をもう一度全走査するコストがそのまま乗�
 
 維持に伴い、**死んだ old セルのビットを畳む場所**が変わる:
 
-- `sweep`:各ビットマップ語で `old_bits &= mark_bits` とし、落ちたビット数を
-  `old_count` から引く(`retire_dead_old`)。解放セルは free list 経由で
-  **若い**オブジェクトとして再利用されるので、古いビットが残っていると次のマイナーで
-  seed-mark され、新しいオブジェクトの子が一度も走査されない。
-- `salvage_empty_pages`:全セルが死んだページは `sweep` の前に `pages` から外れる
-  ため、ここで `old_count` を減らし `clear_old_bits()` する。
-- 適応的メジャー閾値 `old_major_threshold` の再計算は**スイープ後**に行う
+- `prepare_sweep`(マーク直後、収集の停止中):全ページの各ビットマップ語で
+  `old_bits &= mark_bits` とし、落ちたビット数を `old_count` から引く
+  (`retire_dead_old`)。セルの解放そのものは遅延 sweep(§9)に回すが、old の
+  ビットはここで確定させる。解放セルは free list 経由で**若い**オブジェクトとして
+  再利用されるので、古いビットが残っていると次のマイナーで seed-mark され、新しい
+  オブジェクトの子が一度も走査されない。全セルが死んだページはビットが全部落ちる
+  (`clear_old_bits` と同じ)。
+- 適応的メジャー閾値 `old_major_threshold` の再計算は `prepare_sweep` の後に行う
   (生きている old 世代を基準にするため)。
 
 remembered set は、マイナーの `mark_remembered` に加えて、メジャーでは
@@ -595,26 +596,76 @@ res = src.flat_map { |rf, gf, bf| (0...64).map { |i| [i * rf, i * gf, i * bf] } 
 
 ## 9. スイープと空きページの回収
 
-### スイープ(`sweep`, `alloc.rs`)
+### 遅延スイープ(`prepare_sweep` / `lazy_sweep_step`, `alloc.rs`)
 
-ページごとに `mark_bits` を 64 ビット単位で走査(`sweep_bits`)。未マークセルを
-`free()`(型に応じて `ManuallyDrop::drop`;`rvalue.rs`)してフリーリストに連結。
-`trailing_ones` でマーク済みの連続領域を一気に飛ばす最適化がある。最後に
-`self.free` がフリーリスト先頭に、`free_list_count` が回収数になる。
+スイープは**遅延**である(CRuby の lazy sweep と同じ考え方)。収集の停止中に行うのは
+`prepare_sweep` だけで、マークビットから「何が死んだか」を決めるが、セルを解放
+するのはバンプ割り当て中のカレントページだけである。
 
-`free()` は多重呼び出しに耐える(`is_live()` を先頭で確認)。フリーリスト上のセルは
-次のスイープでもう一度 free されうるため。
+- 全セルが死んだページ → `pages` から外して `salvage_pending` へ(セルは未ドロップ)。
+- 死んだセルを含むページ → `unswept` へ。`unswept_free` に未マーク数を足す。
+- 全セルが生きているページ → スイープ不要。
 
-### 空きページの回収(`salvage_empty_pages`, `alloc.rs`)
+前サイクルのフリーリストは捨てる(その上のセルも未マークなので、ページのスイープで
+もう一度つながる)。以後、割り当て(`Allocator::alloc`)はフリーリストが空になると
+`lazy_sweep_step` で `unswept` のページを 1 枚ずつスイープし(`sweep_page`)、
+セルが返ってきた時点で止まる。`unswept` が尽きてから初めてバンプ割り当てに進むので、
+GC のトリガー(ページ圧)の進み方は以前の一括スイープと変わらない。JIT のインライン
+割り当て(フリーリスト pop → カレントページのバンプ)はそのままで、フリーリストが
+空のときの実行時フォールバックがスイープを進める。
 
-スイープ前に、全セルが未マーク(`all_dead`)のページを `pages` から外して
-中身をドロップし `free_pages` へ戻す。以後の割り当てで再利用される。
+各ページのスイープは `mark_bits` を 64 ビット単位で走査し(`sweep_bits`)、未マーク
+セルを `free()`(型に応じて `ManuallyDrop::drop`;`rvalue.rs`)してフリーリストに
+連結する。`trailing_ones` でマーク済みの連続領域を一気に飛ばす。`free()` は
+多重呼び出しに耐える(`is_live()` を先頭で確認)。前サイクルのフリーリスト上のセルは
+もう一度 free されるため。`total_freed_objects` は `free()` の前にヘッダが生きていた
+セルだけを数える。
 
-`free_pages` のうち予備(稼働中ページ数の 1/8、最低 2 枚:
+未スイープのページには `Page::sweep_pending` が立つ。その上の未マークセルは
+「死んでいるがヘッダはまだ生きている」ので、次の 3 か所が遅延を意識する。
+
+- **次の収集**:`gc()` は最初に `finish_sweep` で残りを全部スイープする(マークビットを
+  リセットする前に)。`gc-verify` の再マークの前も同様。
+- **ヒープ走査**:`for_each_live`(`ObjectSpace.each_object`、終了時の File フラッシュ)
+  は先に `finish_sweep` する。
+- **トレースしない表**:fstring 表(`value/rvalue/fstring.rs`)はエントリを弱く持つ。
+  マークで死んだと分かった String を、スイープ前に Ruby コードへ再び渡すと、その後の
+  スイープが新しい保持者の下で解放してしまう。`alloc::is_unswept_garbage`
+  (ページの `sweep_pending` と mark ビットを見る)で、そのエントリは無いものとして
+  扱い、差し替える。また、スイープはどの割り当ての中でも走りうる(= 死んだ fstring の
+  `forget` が走る)ので、表の borrow を持ったまま割り当ててはいけない(`intern` は
+  `make()` を borrow の外で呼ぶ)。
+
+ドロップ(`RValue::free`)が任意の割り当ての中で走るようになった点は、C 拡張の dfree
+を割り当ての中で走らせる CRuby と同じ制約である。ドロップの中で割り当てや他の
+オブジェクトへのアクセスをしてはいけない(一括スイープでも既に同じ制約があった)。
+
+`GC.start(immediate_sweep: true)`(既定)は収集の後に `complete_sweep` を呼び、
+スイープと全滅ページのドロップを済ませてから戻る。malloc 圧だけで要求された収集
+(`GC.start` でもページ圧でも stress でもない)は、前回のゴミが残っていれば、まず
+`finish_sweep` と全滅ページのドロップを行い、それで malloc が閾値を下回れば収集
+せずに戻る。malloc の閾値は収集の終わりに(未解放のバッファ込みの量から)設定し、
+スイープ完了時にその時点の量から計算し直して下げる(上げはしない)。遅延スイープの
+時間は `GC.stat(:time)` / `:sweeping_time` に含める(CRuby と同じ)。停止時間は
+`GC::Profiler` の `GC_TIME` に出る。
+
+Rails のサンプル(`samples/rails` の /posts、puma 1 スレッド)では、1 回の停止が
+中央値 23 ms → 3.2 ms(最大 45 ms → 11〜17 ms)、wrk -c1 の p99 が 28 ms → 7 ms
+になった。GC の合計時間は 11% 減った。
+
+### 空きページの回収(`salvage_pending` / `take_free_page`, `alloc.rs`)
+
+全セルが死んだページは `prepare_sweep` で `pages` から外れ、`salvage_pending` に
+セルを持ったまま並ぶ。ドロップがページのスイープ代の大半なので、ドロップは
+ページが再び要るとき(`take_free_page` は `salvage_pending` を最優先に取り、
+その場でドロップする)、OS に返すとき、または上記の malloc 起因の要求のときに行う。
+ドロップ済みのページは `free_pages` にある。
+
+`free_pages` と `salvage_pending` を合わせた予備(稼働中ページ数の 1/8、最低 2 枚:
 `FREE_PAGE_RESERVE_FRACTION` / `FREE_PAGE_RESERVE_MIN`)を超えた分は
 `release_excess_free_pages` が OS に返す(`released_pages` へ移し、Linux は
 `madvise(MADV_DONTNEED)`、macOS は `MADV_FREE_REUSABLE`)。アドレスはアリーナ予約内に
-留まり、`free_pages` が尽きたときに `take_free_page` が(macOS では `MADV_FREE_REUSE`
+留まり、`salvage_pending` と `free_pages` が尽きたときに `take_free_page` が(macOS では `MADV_FREE_REUSE`
 を打って)再び稼働に戻す。返したページの中身は不定だが、稼働に戻るページは
 `clear_old_bits` とバンプ割り当てが読む前にすべて書き直すので問題ない。
 
@@ -703,7 +754,8 @@ stderr へ出力して abort する(`alloc.rs` の `malloc_hard_limit`)。OOM �
 
 ## 14. まとめ
 
-- monoruby の GC は **非移動・単一スレッド・stop-the-world の世代別 mark & sweep**。
+- monoruby の GC は **非移動・単一スレッドの世代別 mark & sweep**。マークは
+  stop-the-world、スイープは割り当てが進める**遅延スイープ**(§9)。
 - 256KB ページ + マーク/old の 2 枚のビットマップ(mark-external)で、非移動と
   世代別を両立。ページはアドレスマスクで O(1) 逆引き。
 - 割り当てはフリーリスト → バンプ。ページ圧力の閾値到達で poll ワードの GC レーンを立て、
