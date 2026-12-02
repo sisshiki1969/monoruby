@@ -719,6 +719,11 @@ pub struct MrApi {
     /// `Encoding::CompatibilityError`), without a dispatch. 0, or -1
     /// with an error pending.
     pub str_append: unsafe extern "C" fn(ctx: *mut MrContext, dst: MrValue, src: MrValue) -> c_int,
+    /// `rb_str_new(NULL, len)`: an ASCII-8BIT String of `len` bytes whose
+    /// contents are unspecified, as CRuby leaves them, with room for the
+    /// terminator `RSTRING_PTR` writes. The caller writes the bytes it
+    /// keeps (a `recv` buffer) and `rb_str_set_len`s the rest away.
+    pub bytes_new_uninit: unsafe extern "C" fn(ctx: *mut MrContext, len: usize) -> MrValue,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

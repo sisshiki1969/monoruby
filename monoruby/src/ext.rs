@@ -941,6 +941,7 @@ pub(crate) static MR_API: MrApi = MrApi {
     ivar_get_sym: mr_ivar_get_sym,
     ivar_set_sym: mr_ivar_set_sym,
     str_append: mr_str_append,
+    bytes_new_uninit: mr_bytes_new_uninit,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -1921,6 +1922,30 @@ unsafe extern "C" fn mr_bytes_new(_: *mut MrContext, ptr: *const u8, len: usize)
     // SAFETY: the table's contract.
     let bytes = unsafe { slice(ptr, len) };
     Value::bytes_from_slice(bytes).id()
+}
+
+/// `rb_str_new(NULL, len)`: `len` bytes left as the allocator hands them
+/// out, as CRuby's `str_new0` leaves them, and one more for the
+/// terminator. Filling them would write every page of puma's 64 KiB
+/// `read_nonblock` buffer, of which `recv` writes a few hundred bytes;
+/// after glibc has trimmed the heap top, each of those pages is a fresh
+/// page fault. A short buffer (inline in the String) is zeroed: that
+/// costs nothing.
+unsafe extern "C" fn mr_bytes_new_uninit(_: *mut MrContext, len: usize) -> MrValue {
+    // `len` comes from a non-negative C `long`, so this cannot overflow.
+    let cap = len + 1;
+    if cap <= 64 {
+        let mut v = vec![0u8; cap];
+        v.truncate(len);
+        return Value::bytes(v).id();
+    }
+    let mut v = Vec::<u8>::with_capacity(cap);
+    // SAFETY: `len < cap` bytes are allocated. They are not initialized:
+    // the C API hands this buffer to an extension that writes what it
+    // keeps (CRuby gives it the same unspecified bytes), and `u8` has no
+    // invalid bit pattern.
+    unsafe { v.set_len(len) };
+    Value::bytes(v).id()
 }
 
 unsafe extern "C" fn mr_str_ptr(ctx: *mut MrContext, v: MrValue, len: *mut usize) -> *const u8 {
@@ -3553,6 +3578,40 @@ mod tests {
             assert_eq!(ask(raising, "x", 0), -1);
             failed(ctx);
             assert_eq!(ask(raising, "to_s", 0), 1);
+        }
+    }
+
+    /// `bytes_new_uninit` (`rb_str_new(NULL, len)`): `len` bytes with
+    /// room for the terminator, so `RSTRING_PTR` (`str_rptr`) neither
+    /// moves nor grows the buffer; a short one is zeroed.
+    #[test]
+    fn abi_bytes_new_uninit() {
+        let mut globals = Globals::new_test();
+        let mut vm = Executor::init(&mut globals, "abi_bytes_new_uninit").unwrap();
+        let mut ctx = make_ctx(&mut vm, &mut globals, None, None);
+        let ctx = &mut ctx as *mut MrContext;
+        // SAFETY: a live context over this test's interpreter; no
+        // safepoint runs between creating a value and reading it.
+        unsafe {
+            for len in [0usize, 10, 63, 64, 1024, 65536] {
+                let s = val(mr_bytes_new_uninit(ctx, len)).unwrap();
+                assert_eq!(s.as_rstring_inner().len(), len);
+                assert_eq!(s.as_rstring_inner().encoding(), Encoding::Ascii8);
+                if len < 64 {
+                    assert!(s.as_rstring_inner().as_bytes().iter().all(|&b| b == 0));
+                }
+                let before = s.as_rstring_inner().as_bytes().as_ptr();
+                let mut n = 0;
+                let p = mr_str_rptr(ctx, s.id(), &mut n);
+                assert_eq!(n, len);
+                if len > 32 {
+                    assert_eq!(
+                        p as *const u8, before,
+                        "RSTRING_PTR moved the {len}-byte buffer"
+                    );
+                }
+                assert_eq!(*p.add(len), 0);
+            }
         }
     }
 

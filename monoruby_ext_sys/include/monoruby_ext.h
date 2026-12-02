@@ -264,6 +264,7 @@ struct MrApi {
     MrValue (*ivar_get_sym)(MrContext *, MrValue obj, MrSym sym);  /* ivar_get with an interned name */
     int     (*ivar_set_sym)(MrContext *, MrValue obj, MrSym sym, MrValue v);  /* ivar_set with an interned name; -1 error */
     int     (*str_append)(MrContext *, MrValue dst, MrValue src);  /* rb_str_buf_append as String#<<, no dispatch; -1 error */
+    MrValue (*bytes_new_uninit)(MrContext *, size_t len);  /* rb_str_new(NULL, len): contents unspecified, room for the NUL */
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

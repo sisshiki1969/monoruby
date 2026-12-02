@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 pub struct RurubyAlloc;
 
-unsafe impl GlobalAlloc for RurubyAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        #[cfg(feature = "prof")]
-        let _phase = crate::prof::enter_malloc(layout.size());
+impl RurubyAlloc {
+    /// What `alloc` and `alloc_zeroed` do before handing the request on:
+    /// the hard cap and the malloc-driven GC trigger.
+    #[inline(always)]
+    fn before_alloc(layout: &Layout) {
         // Optional hard cap (MONORUBY_MALLOC_HARD_LIMIT): abort with a
         // report instead of letting a runaway allocation OOM-kill the
         // machine. Checked against layout.size() itself too, so even a
@@ -32,6 +33,14 @@ unsafe impl GlobalAlloc for RurubyAlloc {
         }
         #[cfg(feature = "gc-log")]
         malloc_stats::record_alloc(layout.size());
+    }
+}
+
+unsafe impl GlobalAlloc for RurubyAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(feature = "prof")]
+        let _phase = crate::prof::enter_malloc(layout.size());
+        Self::before_alloc(&layout);
         #[cfg(feature = "mimalloc")]
         unsafe {
             mimalloc::MiMalloc.alloc(layout)
@@ -39,6 +48,25 @@ unsafe impl GlobalAlloc for RurubyAlloc {
         #[cfg(not(feature = "mimalloc"))]
         unsafe {
             System.alloc(layout)
+        }
+    }
+
+    /// Overridden so that a zeroed buffer reaches `calloc`, which skips
+    /// the `memset` for memory fresh from the kernel (already zero). The
+    /// default would `alloc` and then write every byte, faulting in each
+    /// page of a large buffer even when the caller only ever writes the
+    /// first few (`rb_str_new(NULL, 65536)` for a `recv`).
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        #[cfg(feature = "prof")]
+        let _phase = crate::prof::enter_malloc(layout.size());
+        Self::before_alloc(&layout);
+        #[cfg(feature = "mimalloc")]
+        unsafe {
+            mimalloc::MiMalloc.alloc_zeroed(layout)
+        }
+        #[cfg(not(feature = "mimalloc"))]
+        unsafe {
+            System.alloc_zeroed(layout)
         }
     }
 

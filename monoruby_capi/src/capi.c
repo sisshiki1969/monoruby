@@ -3978,13 +3978,19 @@ rb_str_new(const char *ptr, long len)
     if (!ptr && len > 0) {
         /* `len` zero bytes, with room for the terminator RSTRING_PTR
          * writes: made from a zeroed buffer at once when it is small, which
-         * spares growing the String twice (recv buffers). */
+         * spares growing the String twice (recv buffers). A larger one is
+         * left unfilled, as CRuby leaves it, with room for the terminator,
+         * so RSTRING_PTR does not reallocate it either and the pages the
+         * extension never writes are never touched (puma reads with
+         * read_nonblock(65536) on every request). */
         static const uint8_t zeros[1024];
         if ((size_t)len < sizeof(zeros)) {
             VALUE s = check(api->bytes_new(ctx(), zeros, (size_t)len + 1));
             check_rc(api->str_resize(ctx(), M(s), (size_t)len));
             return s;
         }
+        if (HAVE_API(bytes_new_uninit))
+            return check(api->bytes_new_uninit(ctx(), (size_t)len));
         VALUE s = check(api->bytes_new(ctx(), (const uint8_t *)"", 0));
         check_rc(api->str_resize(ctx(), M(s), (size_t)len));
         return s;
