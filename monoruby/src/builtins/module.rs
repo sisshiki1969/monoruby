@@ -1230,8 +1230,7 @@ fn class_eval(
         // The parse's warnings, before the body runs — as `eval` and
         // `instance_eval` print theirs — and before the SyntaxError of
         // a source that does not compile.
-        vm.flush_compile_warnings(globals);
-        let fid = fid?;
+        let fid = vm.flush_compile_warnings_with(globals, fid)?;
         if let Some(script) = script {
             super::tracepoint::script_compiled(vm, globals, script)?;
         }

@@ -1302,8 +1302,7 @@ impl Executor {
             globals.store.compile_warnings.truncate(len);
             crate::parser::take_error_warnings();
         }
-        self.flush_compile_warnings(globals);
-        let data_offset = data_offset?;
+        let data_offset = self.flush_compile_warnings_with(globals, data_offset)?;
         self.define_data(globals, path, data_offset);
         self.invoke_binding(globals, binding.binding().unwrap())
     }
@@ -1351,8 +1350,7 @@ impl Executor {
         let res = crate::parser::parse_program(code, path);
         let res = self.warned(globals, res)?;
         let fid = bytecodegen::bytecode_compile_script(globals, res);
-        self.flush_compile_warnings(globals);
-        let fid = fid?;
+        let fid = self.flush_compile_warnings_with(globals, fid)?;
         self.script_compiled(globals)?;
         if let Some(iseq) = globals.store.iseq_mut(fid) {
             iseq.set_lexical_context(vec![wrap.id()]);
@@ -1510,8 +1508,31 @@ impl Executor {
     ///
     pub(crate) fn warned<T>(&mut self, globals: &mut Globals, res: Result<T>) -> Result<T> {
         if res.is_err() {
-            self.flush_compile_warnings(globals);
+            return self.flush_compile_warnings_with(globals, res);
         }
+        res
+    }
+
+    ///
+    /// [`Self::flush_compile_warnings`] while *res*, the outcome of a
+    /// parse or compile, waits in a Rust local, which the collector does
+    /// not scan. Printing a warning runs Ruby (`Warning.warn`) and
+    /// allocates, so a collection can come in between, and the error of
+    /// a source that does not parse carries a `Value`: the String of its
+    /// `SyntaxError#path`, made when the error was. The error's values
+    /// are rooted on the temp stack for the flush.
+    ///
+    pub(crate) fn flush_compile_warnings_with<T>(
+        &mut self,
+        globals: &mut Globals,
+        res: Result<T>,
+    ) -> Result<T> {
+        let len = self.temp_len();
+        if let Err(err) = &res {
+            err.for_each_value(|v| self.temp_push(v));
+        }
+        self.flush_compile_warnings(globals);
+        self.temp_clear(len);
         res
     }
 

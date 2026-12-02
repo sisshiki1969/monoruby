@@ -3373,7 +3373,6 @@ fn io_class_read(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    use std::io::{Read, Seek, SeekFrom};
     // Keep the path as raw bytes: an errno message must quote the path
     // exactly as given, even when it is not valid UTF-8.
     let filename = super::file::bytes_to_pathbuf(
@@ -3381,8 +3380,28 @@ fn io_class_read(
     );
 
     // The options come in as keywords (`mode:`, `encoding:`, …), which
-    // `open_kw_hash` folds back into one Hash.
-    let opts = super::file::open_kw_hash(vm, globals, lfp)?.map(|h| h.as_hash());
+    // `open_kw_hash` folds back into one Hash: a fresh one, held only by
+    // a Rust local, while reading the options can warn (`Warning.warn`
+    // runs Ruby). Root it on the temp stack for the whole read.
+    let opts = super::file::open_kw_hash(vm, globals, lfp)?;
+    let len = vm.temp_len();
+    if let Some(h) = opts {
+        vm.temp_push(h);
+    }
+    let res = io_class_read_with(vm, globals, lfp, filename, opts.map(|h| h.as_hash()));
+    vm.temp_clear(len);
+    res
+}
+
+/// [`io_class_read`] once the path and the options Hash are in hand.
+fn io_class_read_with(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    filename: std::path::PathBuf,
+    opts: Option<crate::value::Hashmap>,
+) -> Result<Value> {
+    use std::io::{Read, Seek, SeekFrom};
     // CRuby validates the offset before the length, so
     // `IO.read(path, -1, -1)` reports the offset.
     // offset = arg2 (Integer); nil / absent => 0.
@@ -6986,31 +7005,13 @@ fn set_encoding(
         .rev()
         .find_map(|i| lfp.try_arg(i).and_then(|a| a.try_hash_ty()));
     validate_newline_option(vm, globals, self_, opts)?;
-    let arg0 = coerce_enc_arg(vm, globals, lfp.arg(0))?;
-    let arg1 = match lfp.try_arg(1) {
-        Some(a) if !a.is_nil() && a.try_hash_ty().is_none() => {
-            Some(coerce_enc_arg(vm, globals, a)?)
-        }
-        _ => None,
-    };
-    // `set_encoding(nil, enc)` is a TypeError: the external encoding
-    // has to be given before the internal one.
-    if arg0.is_nil() && arg1.is_some() {
-        return Err(MonorubyErr::typeerr(
-            "no implicit conversion of nil into String",
-        ));
-    }
-    // CRuby resolves each name through `StringValueCStr`, so an
-    // embedded NUL is rejected before the name is looked up at all.
-    for a in [Some(arg0), arg1].into_iter().flatten() {
-        if let Some(s) = a.is_rstring_inner()
-            && s.as_bytes().contains(&0)
-        {
-            return Err(MonorubyErr::argumenterr("invalid encoding name (NUL byte)"));
-        }
-    }
-    let de = enc_default_external_obj(globals);
-    let names = encoding_set_names(vm, globals, Some(arg0).filter(|v| !v.is_nil()), arg1, de)?;
+    // A `#to_str` answer is a fresh String that only a Rust local holds,
+    // and the next coercion runs Ruby again: root each answer on the
+    // temp stack until the names have been resolved.
+    let len = vm.temp_len();
+    let res = set_encoding_names(vm, globals, lfp);
+    vm.temp_clear(len);
+    let (names, de, takes_opts) = res?;
     let (ext, int) = (names.ext, names.int);
     let readable = self_.as_io_inner().is_readable();
     let writable = self_.as_io_inner().is_writable();
@@ -7025,10 +7026,6 @@ fn set_encoding(
     // String; a lone Encoding or nil drops `replace:` and ignores the
     // Hash. The `invalid:` / `undef:` choices already made stay either
     // way — CRuby only ever sets those bits.
-    let takes_opts = arg0.is_str().is_some()
-        || lfp
-            .try_arg(1)
-            .is_some_and(|a| !a.is_nil() && a.try_hash_ty().is_none());
     let (prev, _) = io_ecopts(globals, self_);
     let ecopts =
         super::encoding::io_read_ecopts(globals, prev, if takes_opts { opts } else { None })?;
@@ -7054,6 +7051,50 @@ fn set_encoding(
         io.as_io_inner_mut().set_newline(nl);
     }
     Ok(self_)
+}
+
+/// The coercion and name resolution of [`set_encoding`]'s arguments;
+/// the caller clears the temp stack this roots the coerced names on.
+/// Answers the names, the default external encoding, and whether the
+/// options Hash is read (`io_encoding_set`; see the caller).
+fn set_encoding_names(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+) -> Result<(EncNames, Value, bool)> {
+    let arg0 = coerce_enc_arg(vm, globals, lfp.arg(0))?;
+    vm.temp_push(arg0);
+    let arg1 = match lfp.try_arg(1) {
+        Some(a) if !a.is_nil() && a.try_hash_ty().is_none() => {
+            let a = coerce_enc_arg(vm, globals, a)?;
+            vm.temp_push(a);
+            Some(a)
+        }
+        _ => None,
+    };
+    // `set_encoding(nil, enc)` is a TypeError: the external encoding
+    // has to be given before the internal one.
+    if arg0.is_nil() && arg1.is_some() {
+        return Err(MonorubyErr::typeerr(
+            "no implicit conversion of nil into String",
+        ));
+    }
+    // CRuby resolves each name through `StringValueCStr`, so an
+    // embedded NUL is rejected before the name is looked up at all.
+    for a in [Some(arg0), arg1].into_iter().flatten() {
+        if let Some(s) = a.is_rstring_inner()
+            && s.as_bytes().contains(&0)
+        {
+            return Err(MonorubyErr::argumenterr("invalid encoding name (NUL byte)"));
+        }
+    }
+    let de = enc_default_external_obj(globals);
+    let names = encoding_set_names(vm, globals, Some(arg0).filter(|v| !v.is_nil()), arg1, de)?;
+    let takes_opts = arg0.is_str().is_some()
+        || lfp
+            .try_arg(1)
+            .is_some_and(|a| !a.is_nil() && a.try_hash_ty().is_none());
+    Ok((names, de, takes_opts))
 }
 
 /// Check the `newline:` option `IO#set_encoding` accepts: one of the
