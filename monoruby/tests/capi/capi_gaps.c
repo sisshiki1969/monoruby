@@ -93,6 +93,32 @@ g_strings(VALUE self)
     return rb_ary_new_from_args(4, s, rb_enc_from_encoding(rb_enc_get(s)), b, rb_enc_from_encoding(rb_enc_get(b)));
 }
 
+/* rb_enc_str_buf_cat appends in place when the encodings agree or the
+ * text is ASCII between ASCII-compatible encodings, and keeps the
+ * receiver's encoding then; otherwise string.c's rules decide. */
+static VALUE
+g_buf_cat(VALUE self)
+{
+    (void)self;
+    VALUE bin = rb_str_buf_new(0);
+    rb_enc_str_buf_cat(bin, "\xff", 1, rb_ascii8bit_encoding());
+    rb_enc_str_buf_cat(bin, "GET /", 5, rb_utf8_encoding());
+    VALUE us = rb_usascii_str_new_cstr("a");
+    rb_enc_str_buf_cat(us, "bc", 2, rb_utf8_encoding());
+    VALUE u8 = rb_utf8_str_new_cstr("x");
+    rb_enc_str_buf_cat(u8, "\xc3\xa9", 2, rb_utf8_encoding());
+    rb_enc_str_buf_cat(u8, "yz", 2, rb_ascii8bit_encoding());
+    VALUE us2 = rb_usascii_str_new_cstr("a");
+    rb_enc_str_buf_cat(us2, "\xc3\xa9", 2, rb_utf8_encoding());
+    VALUE res = rb_ary_new();
+    VALUE strs[4] = {bin, us, u8, us2};
+    for (int i = 0; i < 4; i++) {
+        rb_ary_push(res, strs[i]);
+        rb_ary_push(res, rb_enc_from_encoding(rb_enc_get(strs[i])));
+    }
+    return res;
+}
+
 static VALUE
 enc_or_nil(rb_encoding *e)
 {
@@ -262,6 +288,7 @@ Init_capi_gaps(void)
     rb_define_singleton_method(m, "flags", g_flags, 0);
     rb_define_singleton_method(m, "beg_len", g_beg_len, 3);
     rb_define_singleton_method(m, "strings", g_strings, 0);
+    rb_define_singleton_method(m, "buf_cat", g_buf_cat, 0);
     rb_define_singleton_method(m, "extract", g_extract, 1);
     rb_define_singleton_method(m, "hidden", g_hidden, 1);
     rb_define_singleton_method(m, "misc", g_misc, 0);

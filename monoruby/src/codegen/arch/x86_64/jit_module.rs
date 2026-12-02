@@ -47,7 +47,7 @@ impl JitModule {
         }
         let dispatch = vec![entry_unimpl; 256];
         let mut j = Self {
-            jit,
+            jit: Jit(jit),
             class_version,
             unit_version_patch_sites: Vec::new(),
             version_imm_sites: std::collections::HashMap::default(),

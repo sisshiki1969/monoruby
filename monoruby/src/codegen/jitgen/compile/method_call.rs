@@ -4282,6 +4282,13 @@ impl AbstractState {
                     // into the rest slot (keeps the frame GC-safe).
                     self.write_back_range(ir, args + req + opt, rest_len as u16);
                     ir.u64torsp_offset(NIL_VALUE, ofs);
+                } else if rest_len == 0 && callee.native_rest_optional() {
+                    // A variadic native takes an empty overflow as `None`
+                    // (`Lfp::variadic_args`), as the runtime binding does
+                    // (`runtime::args`): an empty Array here was one
+                    // allocation per call of every C extension method
+                    // declared with arity -1 (`StringIO#write`).
+                    ir.zero2rsp_offset(ofs);
                 } else {
                     self.fetch_rest_for_callee(ir, args + req + opt, rest_len, ofs);
                 }
@@ -4708,6 +4715,49 @@ impl AbstractState {
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    /// A JIT-compiled call of a variadic native (`define_builtin_func_rest`,
+    /// a C function of arity -1) whose arguments all fit the fixed slots
+    /// hands the callee no overflow Array, as the interpreter's binding
+    /// does: no allocation per call. Puma's `k.start_with?("HTTP_")` in a
+    /// `Hash#each` block was 26 Arrays per request.
+    #[test]
+    fn variadic_native_without_overflow_allocates_nothing() {
+        let res = run_test_no_result_check(
+            r#"# frozen_string_literal: true
+            def f(s) = s.start_with?("ab")
+            def g(a) = a.push(1)
+            def h(s) = s.send(:start_with?, "x")
+            a = []
+            30.times { f("abc"); g(a); h("abc"); a.clear }
+            x = GC.stat(:total_allocated_objects)
+            100.times { f("abc"); g(a); h("abc"); a.clear }
+            GC.stat(:total_allocated_objects) - x
+            "#,
+        );
+        assert_eq!(res.try_fixnum(), Some(0));
+    }
+
+    /// The same calls, with no arguments, with the fixed slots filled and
+    /// with an overflow, give the interpreter's answers once compiled.
+    #[test]
+    fn variadic_native_arguments_under_jit() {
+        run_test(
+            r#"
+            res = []
+            p = proc { |*a| a.sum }
+            o = Object.new
+            30.times do |i|
+              res << "abc".start_with? << "abc".start_with?("x", "a")
+              res << [].push << [].push(1, 2, 3, 4, 5, 6, 7, 8)
+              res << [].push(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, i)
+              res << p.call << p.call(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, i)
+              res << o.instance_exec(i) { |x| x } << 1.send(:+, i)
+            end
+            res
+            "#,
+        );
+    }
 
     /// Source-routed forward of an elided rest into an *optional*-parameter callee:
     /// the forwarded count is statically known per specialization, so the

@@ -479,8 +479,68 @@ pub(crate) mod placement_shadow {
 /// all sites with the unit's real version before the code is published.
 pub(crate) const VERSION_IMM_SENTINEL: i32 = 0x8000_0000u32 as i32;
 
+/// The JIT's code memory: monoasm's `JitMemory`, with every call that
+/// writes or publishes code also moving [`CODE_EPOCH`]: `finalize` and
+/// `set_executable` (which every write is followed by on aarch64, for the
+/// I-cache), and the in-place patches `apply_jmp_patch_address` and
+/// `mark_dirty` (which on x86-64 need no `set_executable` to take effect,
+/// and are not always followed by one). A thread taking the GVL
+/// serializes its instruction stream only when the epoch moved since it
+/// last did (`gvl.rs`), so a handoff between threads that only run code
+/// already seen (puma's reactor and worker, once warm) skips the `cpuid`,
+/// which exits to the hypervisor in a VM.
+pub struct Jit(JitMemory);
+
+impl Jit {
+    pub(crate) fn finalize(&mut self) {
+        self.0.finalize();
+        code_published();
+    }
+
+    pub(crate) fn set_executable(&mut self) {
+        self.0.set_executable();
+        code_published();
+    }
+
+    pub(crate) fn mark_dirty(&mut self, ptr: *const u8, len: usize) {
+        self.0.mark_dirty(ptr, len);
+        code_published();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn apply_jmp_patch_address(&mut self, patch_point: CodePtr, jmp_dest: &DestLabel) {
+        self.0.apply_jmp_patch_address(patch_point, jmp_dest);
+        code_published();
+    }
+}
+
+impl std::ops::Deref for Jit {
+    type Target = JitMemory;
+    fn deref(&self) -> &JitMemory {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Jit {
+    fn deref_mut(&mut self) -> &mut JitMemory {
+        &mut self.0
+    }
+}
+
+/// Moves each time JIT code is written, patched or published. Starts at 1, so a thread whose last seen epoch is the
+/// initial 0 serializes on its first acquire.
+pub(crate) static CODE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn code_published() {
+    // Release: a thread that reads the new epoch (Acquire, in
+    // `Gvl::on_acquired`) also sees the code written before it. The GVL
+    // handoff orders the two anyway; this keeps the epoch correct alone.
+    CODE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 pub struct JitModule {
-    pub(crate) jit: JitMemory,
+    pub(crate) jit: Jit,
     class_version: DestLabel,
     /// The JIT's own class-version word. Compiled units snapshot and guard
     /// against *this* word, not `class_version`: the VM's word moves on
@@ -613,7 +673,7 @@ pub struct JitModule {
 }
 
 impl std::ops::Deref for JitModule {
-    type Target = JitMemory;
+    type Target = Jit;
     fn deref(&self) -> &Self::Target {
         &self.jit
     }
