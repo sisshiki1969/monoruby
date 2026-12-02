@@ -18,6 +18,7 @@ pub(super) fn init(globals: &mut Globals) {
     // Internals the Ruby-level `GC.start` / `GC.config` in
     // `builtins/gc.rb` drive; see there for why they are split.
     globals.define_builtin_module_func(klass, "__request_gc", request_gc, 1);
+    globals.define_builtin_module_func(klass, "__complete_sweep", complete_sweep, 0);
     globals.define_builtin_module_func(klass, "__allow_full_mark", allow_full_mark, 0);
     globals.define_builtin_module_func(klass, "__latest_gc_major", latest_gc_major, 0);
     globals.define_builtin_module_func(klass, "__allow_full_mark=", set_allow_full_mark, 1);
@@ -190,6 +191,16 @@ fn count(_vm: &mut Executor, _globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) 
 #[monoruby_builtin]
 fn request_gc(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     crate::alloc::request_gc(lfp.arg(0).as_bool());
+    Ok(Value::nil())
+}
+
+/// `GC.start(immediate_sweep: true)`: the collection `GC.start` caused
+/// left most of its sweep to the allocator (lazy sweep); finish it now,
+/// so everything the collection found dead is reclaimed by the time
+/// `GC.start` returns, as on CRuby.
+#[monoruby_builtin]
+fn complete_sweep(_vm: &mut Executor, _globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    crate::alloc::ALLOC.with(|alloc| alloc.borrow_mut().complete_sweep());
     Ok(Value::nil())
 }
 
@@ -962,6 +973,84 @@ mod tests {
             depths << chain_depth(s) { |x| x.nxt }
 
             depths
+            "##,
+        );
+    }
+
+    #[test]
+    fn a_collection_leaves_the_sweep_to_the_allocator() {
+        // The pause is the mark plus the page being filled: everything
+        // else the collection found dead is reclaimed afterwards, by the
+        // allocator or by `GC.start(immediate_sweep: true)`.
+        let mut globals = crate::Globals::new_test();
+        let res = globals.run(
+            r#"
+            a = Array.new(200_000) { |i| [i] }
+            b = Array.new(200_000) { |i| i.even? ? [i] : nil }
+            a = nil
+            b = nil
+            GC.start(immediate_sweep: false)
+            nil
+            "#
+            .to_string(),
+            std::path::Path::new("."),
+        );
+        assert!(res.is_ok(), "{:?}", res.err());
+        crate::alloc::ALLOC.with(|a| {
+            let mut a = a.borrow_mut();
+            // Under per-safepoint stress the program's own tail collects
+            // again, so what is left pending is not the point there.
+            if !cfg!(feature = "gc-stress") {
+                assert!(a.garbage_pending(), "the collection swept everything itself");
+            }
+            let before = a.total_freed();
+            a.complete_sweep();
+            assert!(!a.garbage_pending());
+            if !cfg!(feature = "gc-stress") {
+                // `b`'s odd half at least, which died scattered among
+                // survivors. (Most of `a`'s pages died whole; the ones
+                // past the free-page reserve are released to the OS, and
+                // their cells dropped, within the collection.)
+                assert!(a.total_freed() >= before + 100_000, "{} -> {}", before, a.total_freed());
+            }
+        });
+    }
+
+    #[test]
+    fn each_object_does_not_see_unswept_garbage() {
+        // A dead cell on a page waiting for its sweep still has a live
+        // header; the heap walk must finish the sweep before reading it.
+        run_test_once(
+            r##"
+            class LazyFoo; def initialize(i) = @i = i; end
+            a = Array.new(100_000) { |i| LazyFoo.new(i) }
+            keep = a.each_slice(1000).map(&:first)
+            a = nil
+            GC.start(immediate_sweep: false)
+            n = ObjectSpace.each_object(LazyFoo).count
+            [n >= 100, n < 1_000]
+            "##,
+        );
+    }
+
+    #[test]
+    fn the_fstring_table_does_not_resurrect_unswept_garbage() {
+        // The table is weak: a key copy a dead Hash held is still in it
+        // after the mark that found it dead, until its page is swept.
+        // Handing it to a new Hash would have that sweep free a key the
+        // new Hash holds.
+        run_test_once(
+            r##"
+            h = {}
+            20_000.times { |i| h["lazykey#{i}"] = i }
+            h = nil
+            GC.start(immediate_sweep: false)
+            h2 = {}
+            20_000.times { |i| h2["lazykey#{i}"] = i }
+            junk = nil
+            300_000.times { |i| junk = "junk#{i}" }
+            GC.start
+            h2.keys.each_with_index.all? { |k, i| k == "lazykey#{i}" && k.frozen? }
             "##,
         );
     }

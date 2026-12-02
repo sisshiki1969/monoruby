@@ -717,6 +717,7 @@
 191fb9b97f7511e2b57d567935998d83	"para\\n\\n"	r, w = IO.pipe\n            t = Thread.new { r.gets("") }\n          
 19283f7083003bdacf7130238deda875	[[0, 1, 2, 3, 3], [0, 1, 2, 2], [0, 1, 2, 3, 3], [0, 1, 2, 2], [0, 1, 2, 3, 3], [[0, 1, 2], 12], [[0, 1, 2], 12]]	__a = [];__a << (a = []; for i in 0..3; a << i; end; a << i; a);__a << (a = []; 
 192bc2f9a15a0a1177aabafcd859ebbf	[true, 999]	class K\n          def initialize(redef) = @redef = redef\n          def 
+1932eb401ee82f7f01e4bbb573f32ae3	[true, true]	class LazyFoo; def initialize(i) = @i = i; end\n            a = Arra
 1935f10b0e4d0764836d6c6ce6b0c427	["Symbol", "Integer", "Float", "String", nil, nil, nil, 1, [1, 2], [1, 2, 3], false, "nil"]	__a = [];__a << (:sym.class.to_s);__a << (5.class.to_s);__a << (5.7.class.to_s);
 1939d383b30ecab72909a9b81c6a2753	[[97, 63, 98], "a?b", "!", :invalid_byte_sequence]	(g=->(s, enc){ s.dup.force_encoding(enc) }; [\n              g.call("a\\xffb", "UT
 194251d9883bf0e69677072b575fa54f	[true, true, false, false, true, true, true, false, false, false, true, false, false, true, true]	__a = [];__a << (Complex(1, 2) == Complex(1, 2));__a << (Complex(1.0, 2.0) == Co
@@ -1567,6 +1568,7 @@
 3a4a3fd8d76c29f29774b570dd11adcd	[true, :ok, 42, 42, :called]	res = []\n        class DMNest\n          define_method(:dm) { def dm_nes
 3a627a207187cb926b435817e25a58e0	[["/\\\\x{A4A2}/", "EUC-JP", "/\\u3042/", "UTF-8"], [[47, 164, 162, 47], "EUC-JP", [47, 92, 117, 51, 48, 52, 50, 47], "UTF-8"], [[47, 92, 120, 123, 65, 52, 65, 50, 125, 47], "EUC-JP", [47, 92, 117, 51, 48, 52, 50, 47], "UTF-8"]]	r = Regexp.new("\\xa4\\xa2".dup.force_encoding("EUC-JP"))\n         
 3a751f1f0c70888ef13253fe7a2a3839	["#<X1:0x @a=1>", "#<X2:0x @a=BBB, @b=2>", "#<X3:0x>", ["TypeError", "Expected #instance_variables_to_inspect to return an Array or nil, but it returned Integer"], "#<X5:0x @a=1>", "#<Y:0x @o=Z, @z=1>", "#<Y:0x @o=Z>"]	require "monitor"\n  class B; def inspect; "BBB"; end; end\n  class U; def insp
+3a7a581de205b3e790fbdeb96a58135c	true	h = {}\n            20_000.times { |i| h["lazykey#{i}"] = i }\n      
 3a86304e984db2674104969862cee0a1	[ExtObj, true, true, true, [:foo], [], [], :m, ExtM, "#<Method: ExtObj(ExtM)#foo()>", "#<ExtObj:X>", "#<ExtObj:X @a=1>", "undefined method 'ext_zork' for #<ExtObj:X>", [], false, [ExtM, ExtObj], true, ExtObj, true, :m, ExtObj, [:n, :m], :n, [:bar, :foo], [ExtN, ExtM, ExtObj], false]	module ExtM; def foo = :m; end\n        module ExtN; def bar = :n; def f
 3a93a9fe00364f7041508a5bef1a5fa1	[(1.0+0i), (8+2i)]	Complex(8,2).coerce(1.0)
 3a9569a8795dc8a2c0179897e136e75b	[["boom"], 40]	$log = []\n        def mid\n          begin\n            raise "boom"\n    

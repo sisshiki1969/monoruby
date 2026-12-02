@@ -26,6 +26,8 @@ module GC
     end
     # For `latest_gc_info`: the collection this call caused.
     @__method_gc_count = count if count != before
+    # The collection swept only what it had to; reclaim the rest now.
+    __complete_sweep if immediate_sweep
     nil
   end
 

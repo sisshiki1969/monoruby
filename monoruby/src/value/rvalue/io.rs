@@ -97,7 +97,7 @@ pub fn flush_std_streams() {
 pub(crate) fn flush_open_files() {
     let mut files = vec![];
     crate::alloc::ALLOC.with(|alloc| {
-        alloc.borrow().for_each_live(|rv| {
+        alloc.borrow_mut().for_each_live(|rv| {
             if rv.ty() == ObjTy::IO {
                 files.push(Value::from_rvalue_ref(rv));
             }

@@ -519,7 +519,28 @@ pub(crate) fn request_gc(force_major: bool) {
     if force_major {
         GC_FORCE_MAJOR.with(|f| f.set(true));
     }
+    ALLOC.with(|alloc| alloc.borrow_mut().explicit_request = true);
     crate::poll_flag::set_gc();
+}
+
+/// Whether `cell` is garbage the collector has found but not reclaimed
+/// yet: it sits on a page still waiting for its lazy sweep and was not
+/// marked. Nothing can reach such a cell except a table that does not
+/// trace its entries (the fstring table), which must not hand it out
+/// again — the sweep is about to free it. Reads the page header behind
+/// the cell, so it needs no borrow of the allocator.
+pub(crate) fn is_unswept_garbage<T: GCBox>(cell: &T) -> bool {
+    let ptr = cell as *const T;
+    let page = (ptr as usize & !(ALLOC_SIZE - 1)) as *const Page<T>;
+    // SAFETY: every `T` lives in a page of the arena, which starts at an
+    // `ALLOC_SIZE` boundary, and the page header fields are only read.
+    unsafe {
+        if !(*page).sweep_pending {
+            return false;
+        }
+        let index = (*page).get_index(ptr);
+        (*page).mark_bits[index / 64] & (1 << (index % 64)) == 0
+    }
 }
 
 /// Request a GC at the next VM safepoint when live malloc has crossed the
@@ -881,6 +902,33 @@ pub struct Allocator<T: GCBox> {
     released_pages: VecDeque<PageRef<T>>,
     /// Pages released to the OS so far (monotonic; `GC.stat`-style).
     total_released_pages: usize,
+    /// Lazy sweep: the pages of `pages` the last collection left to be
+    /// swept, in the order the allocator sweeps them; `sweep_cursor` is
+    /// the next one. A collection decides what is dead (the mark bits)
+    /// but reclaims only the current page; every other page with a dead
+    /// cell is swept by the allocator when the free list runs dry
+    /// (`lazy_sweep_step`), one page at a time, or all at once by
+    /// [`Allocator::finish_sweep`]. Each page waiting here has
+    /// `Page::sweep_pending` set. Pages put into service after the
+    /// collection are never on this list: their cells were handed out
+    /// after the mark, and their mark bits mean nothing.
+    unswept: Vec<PageRef<T>>,
+    sweep_cursor: usize,
+    /// Cells the pages still waiting in `unswept` will put on the free
+    /// list (their unmarked cells), so the stats and `has_room_for`
+    /// count them as free already.
+    unswept_free: usize,
+    /// All-dead pages that left `pages` at a collection but whose cells
+    /// have not been dropped yet (`Page::sweep_pending` set). Dropping a
+    /// page's cells is most of what sweeping it costs, so this is done
+    /// when the page is needed again (`take_free_page`), when it is
+    /// released to the OS, or when a malloc-driven collection request
+    /// asks for the memory those cells hold (`gc`).
+    salvage_pending: VecDeque<PageRef<T>>,
+    /// `GC.start` asked for this collection (see [`request_gc`]): it must
+    /// collect even if finishing the previous sweep already brought
+    /// malloc under its threshold.
+    explicit_request: bool,
     /// Counter of GC execution.
     total_gc_counter: usize,
     /// Counter of minor (young-generation) GC executions. Always 0 until
@@ -1337,7 +1385,7 @@ impl<T: GCBox> Allocator<T> {
         // seed before it is read, so it needs no such pre-zeroing.)
         // SAFETY: `ptr` points at `ALLOC_SIZE` bytes of owned arena; only
         // the `old_bits` field is written here.
-        unsafe { (*ptr.as_ptr()).clear_old_bits() };
+        unsafe { (*ptr.as_ptr()).enter_service() };
         Allocator {
             arena_base: ptr,
             arena_pages,
@@ -1352,6 +1400,11 @@ impl<T: GCBox> Allocator<T> {
             free_pages: VecDeque::new(),
             released_pages: VecDeque::new(),
             total_released_pages: 0,
+            unswept: Vec::new(),
+            sweep_cursor: 0,
+            unswept_free: 0,
+            salvage_pending: VecDeque::new(),
+            explicit_request: false,
             total_gc_counter: 0,
             minor_gc_count: 0,
             major_gc_count: 0,
@@ -1499,7 +1552,9 @@ impl<T: GCBox> Allocator<T> {
     /// (sweeped objects in the previous GC cycle.)
     ///
     pub fn free_count(&self) -> usize {
-        self.free_list_count
+        // The cells still waiting for their lazy sweep are free already
+        // as far as the collection is concerned.
+        self.free_list_count + self.unswept_free
     }
 
     ///
@@ -1556,7 +1611,7 @@ impl<T: GCBox> Allocator<T> {
     /// Pages salvaged by a previous sweep and waiting to be reused
     /// (CRuby's `heap_empty_pages`).
     pub fn empty_page_count(&self) -> usize {
-        self.free_pages.len() + self.released_pages.len()
+        self.free_pages.len() + self.released_pages.len() + self.salvage_pending.len()
     }
 
     /// Salvaged pages currently handed back to the OS (a subset of
@@ -1602,7 +1657,7 @@ impl<T: GCBox> Allocator<T> {
     /// Slots that can still be handed out without putting another page
     /// into service: the free list plus the tail of the current page.
     pub fn allocatable_slots(&self) -> usize {
-        self.free_list_count + (DATA_LEN - self.used_in_current)
+        self.free_count() + (DATA_LEN - self.used_in_current)
     }
 
     /// Whether `n` more objects fit in the arena with no collection in
@@ -1622,7 +1677,7 @@ impl<T: GCBox> Allocator<T> {
         let head = self.head_page.as_ptr() as usize;
         let fresh = self.arena_pages - ((head - base) / ALLOC_SIZE + 1);
         let fresh = fresh.min(physical_memory() / ALLOC_SIZE);
-        let pages = fresh + self.free_pages.len() + self.released_pages.len();
+        let pages = fresh + self.empty_page_count();
         n <= self.allocatable_slots() + pages * DATA_LEN
     }
 
@@ -1752,7 +1807,12 @@ impl<T: GCBox> Allocator<T> {
     /// never been handed out, so the walk stops there rather than
     /// reading uninitialised memory.
     ///
-    pub(crate) fn for_each_live(&self, mut f: impl FnMut(&T)) {
+    /// The last collection's sweep is finished first: a dead cell on a
+    /// page still waiting for it has a live header, and must not be
+    /// handed out again.
+    ///
+    pub(crate) fn for_each_live(&mut self, mut f: impl FnMut(&T)) {
+        self.finish_sweep();
         for pinfo in self.pages.iter() {
             // SAFETY: every page in `pages` is live and fully handed
             // out, and the cells are only read.
@@ -1791,6 +1851,13 @@ impl<T: GCBox> Allocator<T> {
     pub(crate) fn alloc(&mut self, data: T) -> *mut T {
         self.total_allocated_objects += 1;
 
+        // The free list ran dry while the last collection's garbage is
+        // still unswept: sweep pages until one gives back a cell, before
+        // carving out fresh ones.
+        if self.free.is_none() && self.sweep_cursor < self.unswept.len() {
+            self.lazy_sweep_step();
+        }
+
         if let Some(gcbox) = self.free {
             // Allocate from the free list.
             let gcbox = gcbox.as_ptr();
@@ -1828,7 +1895,7 @@ impl<T: GCBox> Allocator<T> {
             // later minor GC's seed correct. (`mark_bits` is reset by the
             // next major clear / minor seed.)
             // SAFETY: `current_page` is a live, owned page.
-            unsafe { self.current_page.as_mut().clear_old_bits() };
+            unsafe { self.current_page.as_mut().enter_service() };
             unsafe { self.current_page.as_ref().get_first_cell() }
         } else {
             // Bump allocation.
@@ -1888,6 +1955,29 @@ impl<T: GCBox> Allocator<T> {
             // would send every subsequent safepoint through this no-op.
             self.ack_gc_request();
             return;
+        }
+        let explicit = std::mem::take(&mut self.explicit_request);
+        let pressure = self.pages_since_gc >= self.gc_trigger_pages();
+        let had_garbage = self.garbage_pending();
+        // The mark below resets the mark bits the pending sweep reads.
+        self.finish_sweep();
+        // Neither `GC.start`, nor the arena filling up, nor a stress mode
+        // asked for this collection, so malloc did — and the previous
+        // collection's garbage was still holding buffers it had found
+        // dead. Free those first; that may be all the request needed.
+        if had_garbage
+            && !explicit
+            && !pressure
+            && !self.stress
+            && !cfg!(feature = "gc-stress")
+            && !all_major_forced()
+            && !GC_FORCE_MAJOR.with(|f| f.get())
+        {
+            self.drop_salvage_pending();
+            if malloc_amount() < malloc_gc_threshold() {
+                crate::poll_flag::clear_gc();
+                return;
+            }
         }
         #[cfg(feature = "prof")]
         let _phase = crate::prof::phase(crate::prof::Phase::Gc);
@@ -2006,12 +2096,11 @@ impl<T: GCBox> Allocator<T> {
         let mark_elapsed = clock.map(|(_, t)| t.elapsed());
         #[cfg(feature = "prof")]
         let prof_mark = prof_start.elapsed();
-        self.salvage_empty_pages();
-        self.sweep();
+        self.prepare_sweep();
         // Re-arm the adaptive trigger relative to the *live* old
         // generation: major again once it has grown by
-        // `OLD_GROWTH_FACTOR` (floored). Computed after sweep, which is
-        // where dead old cells leave `old_count`.
+        // `OLD_GROWTH_FACTOR` (floored). Computed after `prepare_sweep`,
+        // which is where dead old cells leave `old_count`.
         if kind == GcKind::Major {
             self.old_major_threshold = (self.old_count * OLD_GROWTH_FACTOR).max(OLD_OBJECT_FLOOR);
         }
@@ -2024,6 +2113,8 @@ impl<T: GCBox> Allocator<T> {
         // slot and the `is_live` assertion in `RValue::mark` fires.
         #[cfg(feature = "gc-verify")]
         if kind == GcKind::Minor {
+            // The re-mark resets the mark bits the lazy sweep reads.
+            self.finish_sweep();
             self.clear_mark();
             // Every mark bit is gone, so this re-mark must reach everything —
             // including the metadata entries a minor is allowed to skip
@@ -2438,100 +2529,25 @@ impl<T: GCBox> Allocator<T> {
     }
 
     ///
-    /// Salvage empty pages and put into `free_pages`.
+    /// The sweep half of a collection, run right after the mark. It
+    /// decides everything the mark bits say — which cells died, which
+    /// pages died whole, what leaves the old generation — but reclaims
+    /// only the page bump allocation is carving out of. The rest is left
+    /// to the allocator (`lazy_sweep_step`), so the pause is the mark
+    /// plus one page, however much of the heap died. CRuby sweeps lazily
+    /// for the same reason.
     ///
-    fn salvage_empty_pages(&mut self) {
-        let len = self.pages.len();
-        for i in 0..len {
-            unsafe {
-                // We must check from the last page, because the page can be removed during iteration.
-                if self.pages[len - i - 1].as_ref().all_dead() {
-                    let mut page = self.pages.remove(len - i - 1);
-                    // Every cell here is dead, and the page leaves
-                    // `self.pages` before `sweep` runs — so this is the
-                    // only chance to retire the old-generation accounting
-                    // of the old cells that died on it. (`sweep` does the
-                    // same for dead old cells on pages that stay.)
-                    let stale_old = page.as_ref().old_count();
-                    debug_assert!(stale_old <= self.old_count);
-                    self.old_count = self.old_count.saturating_sub(stale_old);
-                    page.as_mut().clear_old_bits();
-                    page.as_mut().drop_inner_cells();
-                    self.free_pages.push_back(page);
-                    self.total_freed_pages += 1;
-                    #[cfg(feature = "gc-debug")]
-                    eprintln!("salvage: {:?}", page);
-                }
-            }
-        }
-        self.release_excess_free_pages();
-    }
-
-    /// The salvaged pages kept resident: see [`FREE_PAGE_RESERVE_FRACTION`].
-    fn free_page_reserve(&self) -> usize {
-        (self.page_count() / FREE_PAGE_RESERVE_FRACTION)
-            .max(FREE_PAGE_RESERVE_MIN)
-            .max(self.gc_trigger_pages() as usize)
-    }
-
-    /// Hand every salvaged page beyond the reserve back to the OS. The
-    /// pages stay in the arena (on `released_pages`) and come back into
-    /// service after the resident ones are used up.
-    fn release_excess_free_pages(&mut self) {
-        let reserve = self.free_page_reserve();
-        while self.free_pages.len() > reserve {
-            let page = self.free_pages.pop_back().unwrap();
-            release_page(page);
-            self.released_pages.push_back(page);
-            self.total_released_pages += 1;
-        }
-    }
-
-    /// A salvaged page for reuse: a resident one first, else one that was
-    /// released to the OS (its memory is reclaimed on the way).
-    fn take_free_page(&mut self) -> Option<PageRef<T>> {
-        if let Some(page) = self.free_pages.pop_front() {
-            return Some(page);
-        }
-        let page = self.released_pages.pop_front()?;
-        reclaim_page(page);
-        Some(page)
-    }
-
+    /// - A page whose cells all died leaves `pages` for
+    ///   `salvage_pending`; its cells are dropped when the page is
+    ///   needed again.
+    /// - A page with a dead cell goes on `unswept`.
+    /// - A page whose cells all survived needs no sweep at all.
     ///
-    /// Sweep unmarked cells.
+    /// Either way the old-generation bits of the dead cells are retired
+    /// here, so `old_count` (and the major trigger computed from it) is
+    /// exact the moment the collection ends.
     ///
-    fn sweep(&mut self) {
-        fn sweep_bits<T: GCBox>(
-            bit: usize,
-            mut map: u64,
-            ptr: &mut *mut T,
-            head: &mut *mut T,
-            log: &mut Option<Vec<usize>>,
-        ) -> usize {
-            let mut c = 0;
-            let min = map.trailing_ones() as usize;
-            *ptr = unsafe { (*ptr).add(min) };
-            map = map.checked_shr(min as u32).unwrap_or(0);
-            for _ in min..bit {
-                if map & 1 == 0 {
-                    unsafe {
-                        (**head).set_next(*ptr);
-                        *head = *ptr;
-                        (**ptr).free();
-                        (**ptr).set_next_none();
-                        c += 1;
-                    }
-                    if let Some(log) = log {
-                        log.push(*ptr as usize);
-                    }
-                }
-                *ptr = unsafe { (*ptr).add(1) };
-                map >>= 1;
-            }
-            c
-        }
-
+    fn prepare_sweep(&mut self) {
         /// Retire the old-generation bits of the dead cells in one
         /// bitmap word, returning how many there were.
         ///
@@ -2539,7 +2555,7 @@ impl<T: GCBox> Allocator<T> {
         /// fresh *young* object, so its `old_bits` entry must not
         /// survive it: a stale bit would seed-mark the reused cell in the
         /// next minor GC, which would then never scan the new object's
-        /// children. Now that a major keeps `old_bits`, sweep is where
+        /// children. Now that a major keeps `old_bits`, this is where
         /// dead old cells leave both the bitmap and `old_count`.
         #[inline]
         fn retire_dead_old(old: &mut u64, live: u64) -> usize {
@@ -2551,57 +2567,290 @@ impl<T: GCBox> Allocator<T> {
             dead_old.count_ones() as usize
         }
 
-        let mut c = 0;
+        debug_assert!(self.sweep_cursor == self.unswept.len());
         let mut demoted = 0;
-        let mut anchor = T::new_invalid();
-        let head = &mut ((&mut anchor) as *mut T);
-        let mut log = if free_log_enabled() {
-            Some(Vec::new())
-        } else {
-            None
-        };
-
-        for pinfo in self.pages.iter_mut() {
-            unsafe {
-                let page = pinfo.as_mut();
-                let mut ptr = page.get_first_cell();
-                for w in 0..SIZE - 1 {
-                    let map = page.mark_bits[w];
-                    demoted += retire_dead_old(&mut page.old_bits[w], map);
-                    c += sweep_bits(64, map, &mut ptr, head, &mut log);
-                }
+        let mut unswept = std::mem::take(&mut self.unswept);
+        unswept.clear();
+        let mut unswept_free = 0;
+        let mut salvaged = std::mem::take(&mut self.salvage_pending);
+        let before = salvaged.len();
+        self.pages.retain_mut(|pref| {
+            // SAFETY: every page in `pages` is live and owned.
+            let page = unsafe { pref.as_mut() };
+            let mut live = 0;
+            for w in 0..SIZE - 1 {
+                let map = page.mark_bits[w];
+                demoted += retire_dead_old(&mut page.old_bits[w], map);
+                live += map.count_ones() as usize;
             }
-        }
+            if live == 0 {
+                page.sweep_pending = true;
+                salvaged.push_back(*pref);
+                #[cfg(feature = "gc-debug")]
+                eprintln!("salvage: {:?}", page);
+                return false;
+            }
+            if live < DATA_LEN {
+                page.sweep_pending = true;
+                unswept.push(*pref);
+                unswept_free += DATA_LEN - live;
+            }
+            true
+        });
+        self.total_freed_pages += salvaged.len() - before;
+        self.salvage_pending = salvaged;
+        self.unswept = unswept;
+        self.sweep_cursor = 0;
+        self.unswept_free = unswept_free;
 
-        let mut ptr = unsafe { self.current_page.as_ref().get_first_cell() };
+        // The previous cycle's free list is dropped: every cell on it is
+        // unmarked, so it is linked again when its page is swept.
+        self.free = None;
+        self.free_list_count = 0;
+
+        // The current page is swept now. Bump allocation keeps carving
+        // out of it after the collection, and the cells it hands out
+        // would read as garbage to a later sweep of the page.
         assert!(self.used_in_current <= DATA_LEN);
+        let mut anchor = T::new_invalid();
+        let mut head = (&mut anchor) as *mut T;
+        let mut log = free_log_enabled().then(Vec::new);
         let i = self.used_in_current / 64;
         let bit = self.used_in_current % 64;
+        // SAFETY: `current_page` is live and owned.
         let page = unsafe { self.current_page.as_mut() };
-
+        let mut ptr = page.get_first_cell();
+        let mut c = 0;
+        let mut freed = 0;
         for w in 0..i {
             let map = page.mark_bits[w];
             demoted += retire_dead_old(&mut page.old_bits[w], map);
-            c += sweep_bits(64, map, &mut ptr, head, &mut log);
+            sweep_bits(64, map, &mut ptr, &mut head, &mut log, &mut c, &mut freed);
         }
-
         if i < SIZE - 1 {
             let map = page.mark_bits[i];
             // Cells at or past `used_in_current` have never been handed
             // out, so their old bits are clear and the whole-word mask is
             // as accurate as the partial sweep below it.
             demoted += retire_dead_old(&mut page.old_bits[i], map);
-            c += sweep_bits(bit, map, &mut ptr, head, &mut log);
+            sweep_bits(bit, map, &mut ptr, &mut head, &mut log, &mut c, &mut freed);
         }
-
         debug_assert!(demoted <= self.old_count);
         self.old_count = self.old_count.saturating_sub(demoted);
         self.free = anchor.next();
-        // Cells that were already on the free list are swept again (the
-        // sweep is idempotent), so they appear in both counts: what this
-        // collection actually reclaimed is the growth of the list.
-        self.total_freed_objects += c.saturating_sub(self.free_list_count);
         self.free_list_count = c;
+        self.total_freed_objects += freed;
+        self.flush_free_log(log);
+        if self.unswept.is_empty() {
+            self.on_sweep_complete();
+        }
+        self.release_excess_free_pages();
+    }
+
+    ///
+    /// Sweep one page of `unswept`: link its unmarked cells, dropping
+    /// what they hold, onto the free list.
+    ///
+    fn sweep_page(&mut self, mut pref: PageRef<T>) {
+        let mut anchor = T::new_invalid();
+        let mut head = (&mut anchor) as *mut T;
+        let mut log = free_log_enabled().then(Vec::new);
+        let mut c = 0;
+        let mut freed = 0;
+        // SAFETY: a page on `unswept` is in `pages`: live and owned.
+        let page = unsafe { pref.as_mut() };
+        debug_assert!(page.sweep_pending);
+        let mut ptr = page.get_first_cell();
+        for w in 0..SIZE - 1 {
+            let map = page.mark_bits[w];
+            sweep_bits(64, map, &mut ptr, &mut head, &mut log, &mut c, &mut freed);
+        }
+        page.sweep_pending = false;
+        if c != 0 {
+            // `head` is the page's last free cell: the list so far
+            // follows it.
+            if let Some(next) = self.free {
+                // SAFETY: `head` is a cell of this page just linked.
+                unsafe { (*head).set_next(next.as_ptr()) };
+            }
+            self.free = anchor.next();
+        }
+        self.free_list_count += c;
+        debug_assert!(c <= self.unswept_free);
+        self.unswept_free -= c;
+        self.total_freed_objects += freed;
+        self.flush_free_log(log);
+    }
+
+    /// Whether the last collection's garbage still has pages to sweep.
+    pub(crate) fn sweep_pending(&self) -> bool {
+        self.sweep_cursor < self.unswept.len()
+    }
+
+    /// Whether any garbage a collection found is still unreclaimed: a
+    /// page waiting for its sweep, or an all-dead page still holding its
+    /// cells.
+    pub(crate) fn garbage_pending(&self) -> bool {
+        self.sweep_pending() || !self.salvage_pending.is_empty()
+    }
+
+    ///
+    /// The allocator's share of the sweep: the free list is empty, so
+    /// sweep pages until one gives back a cell.
+    ///
+    #[cold]
+    #[inline(never)]
+    fn lazy_sweep_step(&mut self) {
+        #[cfg(feature = "prof")]
+        let _phase = crate::prof::phase(crate::prof::Phase::Gc);
+        let started = self.measure_time.then(std::time::Instant::now);
+        while self.free.is_none() && self.sweep_cursor < self.unswept.len() {
+            let page = self.unswept[self.sweep_cursor];
+            self.sweep_cursor += 1;
+            self.sweep_page(page);
+        }
+        if !self.sweep_pending() {
+            self.on_sweep_complete();
+        }
+        self.account_sweep_time(started);
+    }
+
+    ///
+    /// Sweep every page the last collection left unswept. A collection
+    /// does this first, since it is about to reset the mark bits the
+    /// pending sweep reads, and so does anything that walks the heap's
+    /// cells (`for_each_live`): an unswept dead cell still has a live
+    /// header.
+    ///
+    pub(crate) fn finish_sweep(&mut self) {
+        if !self.sweep_pending() {
+            return;
+        }
+        #[cfg(feature = "prof")]
+        let _phase = crate::prof::phase(crate::prof::Phase::Gc);
+        let started = self.measure_time.then(std::time::Instant::now);
+        while self.sweep_cursor < self.unswept.len() {
+            let page = self.unswept[self.sweep_cursor];
+            self.sweep_cursor += 1;
+            self.sweep_page(page);
+        }
+        self.on_sweep_complete();
+        self.account_sweep_time(started);
+    }
+
+    ///
+    /// `GC.start(immediate_sweep: true)`: finish the sweep and drop the
+    /// cells of every all-dead page too, so the collection has given
+    /// back everything it found dead by the time `GC.start` returns.
+    ///
+    pub(crate) fn complete_sweep(&mut self) {
+        self.finish_sweep();
+        self.drop_salvage_pending();
+    }
+
+    /// Drop the cells of every all-dead page still holding them, and
+    /// keep the pages for reuse (or release them past the reserve).
+    fn drop_salvage_pending(&mut self) {
+        if self.salvage_pending.is_empty() {
+            return;
+        }
+        let started = self.measure_time.then(std::time::Instant::now);
+        while let Some(page) = self.salvage_pending.pop_front() {
+            self.drop_pending_page(page);
+            self.free_pages.push_back(page);
+        }
+        self.release_excess_free_pages();
+        self.rearm_malloc_threshold();
+        self.account_sweep_time(started);
+    }
+
+    /// Drop the cells of an all-dead page taken off `salvage_pending`.
+    fn drop_pending_page(&mut self, mut page: PageRef<T>) {
+        // SAFETY: a salvaged page is owned and no live object is on it.
+        let page = unsafe { page.as_mut() };
+        debug_assert!(page.sweep_pending);
+        self.total_freed_objects += page.drop_inner_cells();
+        page.sweep_pending = false;
+    }
+
+    /// The sweep of the last collection is done: every dead cell it
+    /// found is back on the free list (or on an all-dead page).
+    fn on_sweep_complete(&mut self) {
+        debug_assert_eq!(self.unswept_free, 0);
+        self.unswept.clear();
+        self.sweep_cursor = 0;
+        self.unswept_free = 0;
+        self.rearm_malloc_threshold();
+    }
+
+    /// The collection set the malloc trigger from the amount it saw,
+    /// which still counted the buffers of the cells it had not swept.
+    /// Once those are freed the amount is the live one, and the trigger
+    /// comes down to what an eager sweep would have set (never up).
+    fn rearm_malloc_threshold(&mut self) {
+        let malloced = malloc_amount();
+        let next = malloced + (malloced / 2).max(MALLOC_THRESHOLD);
+        MALLOC_GC_THRESHOLD.fetch_min(next, Ordering::Relaxed);
+    }
+
+    /// Count a stretch of sweeping done outside the collection's pause
+    /// as GC time, as CRuby counts its lazy sweep.
+    fn account_sweep_time(&mut self, started: Option<std::time::Instant>) {
+        if let Some(t) = started {
+            let ns = t.elapsed().as_nanos() as u64;
+            self.gc_time_ns += ns;
+            self.sweep_time_ns += ns;
+        }
+    }
+
+    /// The salvaged pages kept resident: see [`FREE_PAGE_RESERVE_FRACTION`].
+    fn free_page_reserve(&self) -> usize {
+        (self.page_count() / FREE_PAGE_RESERVE_FRACTION)
+            .max(FREE_PAGE_RESERVE_MIN)
+            .max(self.gc_trigger_pages() as usize)
+    }
+
+    /// Hand every salvaged page beyond the reserve back to the OS. The
+    /// pages stay in the arena (on `released_pages`) and come back into
+    /// service after the resident ones are used up. Pages whose cells
+    /// were dropped already go first; an all-dead page still holding its
+    /// cells drops them on the way.
+    fn release_excess_free_pages(&mut self) {
+        let reserve = self.free_page_reserve();
+        while self.free_pages.len() + self.salvage_pending.len() > reserve {
+            let page = match self.free_pages.pop_back() {
+                Some(page) => page,
+                None => {
+                    let page = self.salvage_pending.pop_back().unwrap();
+                    self.drop_pending_page(page);
+                    page
+                }
+            };
+            release_page(page);
+            self.released_pages.push_back(page);
+            self.total_released_pages += 1;
+        }
+    }
+
+    /// A salvaged page for reuse: an all-dead page still holding its
+    /// cells first (dropping them now frees what they hold), then a
+    /// resident one, else one that was released to the OS (its memory
+    /// is reclaimed on the way).
+    fn take_free_page(&mut self) -> Option<PageRef<T>> {
+        if let Some(page) = self.salvage_pending.pop_front() {
+            self.drop_pending_page(page);
+            return Some(page);
+        }
+        if let Some(page) = self.free_pages.pop_front() {
+            return Some(page);
+        }
+        let page = self.released_pages.pop_front()?;
+        reclaim_page(page);
+        Some(page)
+    }
+
+    /// Record the cells a sweep just freed in the forensics ring buffer.
+    fn flush_free_log(&mut self, log: Option<Vec<usize>>) {
         if let Some(log) = log {
             let gc = self.total_gc_counter as u32;
             let kind = self.current_kind;
@@ -2755,6 +3004,44 @@ fn reclaim_page<T>(page: PageRef<T>) {
     let _ = page;
 }
 
+/// Sweep the first `bit` cells of one bitmap word, starting at `*ptr`:
+/// each unmarked cell is dropped (`free`, which does nothing to a cell
+/// that is free already) and linked after `*head`. `c` counts the cells
+/// linked, `freed` the ones that held an object until now.
+#[inline]
+fn sweep_bits<T: GCBox>(
+    bit: usize,
+    mut map: u64,
+    ptr: &mut *mut T,
+    head: &mut *mut T,
+    log: &mut Option<Vec<usize>>,
+    c: &mut usize,
+    freed: &mut usize,
+) {
+    let min = map.trailing_ones() as usize;
+    *ptr = unsafe { (*ptr).add(min) };
+    map = map.checked_shr(min as u32).unwrap_or(0);
+    for _ in min..bit {
+        if map & 1 == 0 {
+            // SAFETY: `*ptr` is a cell of the page being swept and
+            // `*head` the cell linked before it (or the anchor).
+            unsafe {
+                (**head).set_next(*ptr);
+                *head = *ptr;
+                *freed += (**ptr).is_alive() as usize;
+                (**ptr).free();
+                (**ptr).set_next_none();
+            }
+            *c += 1;
+            if let Some(log) = log {
+                log.push(*ptr as usize);
+            }
+        }
+        *ptr = unsafe { (*ptr).add(1) };
+        map >>= 1;
+    }
+}
+
 ///
 /// Heap page struct.
 ///
@@ -2770,6 +3057,11 @@ struct Page<T> {
     /// `doc/gc.md`). Adding it must keep
     /// `size_of::<Page<T>>() <= ALLOC_SIZE` (asserted in `Allocator::new`).
     old_bits: [u64; SIZE - 1],
+    /// The page is waiting for its lazy sweep (on `Allocator::unswept`,
+    /// or all dead on `Allocator::salvage_pending`): its unmarked cells
+    /// are garbage that has not been dropped yet. See
+    /// [`is_unswept_garbage`].
+    sweep_pending: bool,
 }
 
 impl<T: GCBox> std::fmt::Debug for Page<T> {
@@ -2784,12 +3076,29 @@ impl<T: GCBox> Page<T> {
     ///
     /// Drop all T in the page.
     ///
-    fn drop_inner_cells(&self) {
+    fn drop_inner_cells(&self) -> usize {
+        let mut freed = 0;
         let mut ptr = self.get_first_cell();
         for _ in 0..DATA_LEN {
-            unsafe { (*ptr).free() };
+            unsafe {
+                freed += (*ptr).is_alive() as usize;
+                (*ptr).free()
+            };
             ptr = unsafe { ptr.add(1) };
         }
+        freed
+    }
+
+    ///
+    /// Reset the page's generation state as it (re-)enters service: a
+    /// fresh arena page is uninitialised, and a salvaged one may carry
+    /// stale old bits, which would seed-mark a reused cell in the next
+    /// minor GC. (`mark_bits` is reset by the next major clear / minor
+    /// seed, and read before that only while `sweep_pending` is set.)
+    ///
+    fn enter_service(&mut self) {
+        self.clear_old_bits();
+        self.sweep_pending = false;
     }
 
     ///
@@ -2837,15 +3146,9 @@ impl<T: GCBox> Page<T> {
     ///
     /// Number of old-generation cells in this page (popcount of `old_bits`).
     ///
+    #[cfg(any(feature = "gc-log", feature = "gc-debug"))]
     fn old_count(&self) -> usize {
         self.old_bits.iter().map(|w| w.count_ones() as usize).sum()
-    }
-
-    ///
-    /// Check whether all objects were dead.
-    ///
-    fn all_dead(&self) -> bool {
-        self.mark_bits.iter().all(|bits| *bits == 0)
     }
 }
 
