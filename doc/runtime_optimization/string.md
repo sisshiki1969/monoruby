@@ -183,7 +183,7 @@ Hash キーのコピーは CRuby の `rb_fstring` と同じく**内容ごとに 
 `value/rvalue/fstring.rs` の `FstringTable`（`vm::FSTRINGS`）が持つ。
 プールに入る String もキーのコピーもここに登録され、プールはそのうち
 リテラルと `-str` の分を root として握るだけになる。テーブルは mark されず、
-エントリはセルが解放されるとき（`RValue::free` の STRING 腕が `FSTR_BIT` を
+エントリはセルが解放されるとき（`RValue::release_owned` の STRING 腕が `FSTR_BIT` を
 見て `fstring::forget`）に外す。全ての死んだセルは `free` を通るので、
 テーブルが解放済みのセルを指すことは無い。
 

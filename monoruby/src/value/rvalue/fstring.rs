@@ -11,8 +11,8 @@
 //! stores a million distinct keys and drops the Hash would keep every
 //! one of them. So the collector does not trace this table: an entry is
 //! found by content while its String is alive and taken out when the
-//! String's cell is freed (`RValue::free`, the way CRuby's `rb_str_free`
-//! deletes from its table).
+//! String's cell is freed (`RValue::release_owned`, the way CRuby's
+//! `rb_str_free` deletes from its table).
 //!
 //! An entry may name a String nothing references any more. Until a
 //! collection finds it dead, handing it out again is sound: an fstring

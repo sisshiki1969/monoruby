@@ -3073,6 +3073,17 @@ pub struct RStringInner {
     cr: Cell<CodeRange>,
 }
 
+impl RStringInner {
+    /// Whether dropping this string frees anything: an owned buffer on
+    /// the heap. A view borrows its root's, and a short string lives in
+    /// the cell. The sweep's test (`RValue::owns_memory`).
+    #[inline(always)]
+    pub(super) fn owns_buffer(&self) -> bool {
+        // SAFETY: tag-discriminated; `owned` is the live variant.
+        !self.content.is_shared() && unsafe { self.content.owned.spilled() }
+    }
+}
+
 impl Drop for RStringInner {
     fn drop(&mut self) {
         if !self.content.is_shared() {

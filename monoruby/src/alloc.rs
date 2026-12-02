@@ -752,7 +752,18 @@ pub trait GCRoot<T: GCBox>: GC<T> {
 }
 
 pub trait GCBox: PartialEq {
-    fn free(&mut self);
+    ///
+    /// Drop what a dead cell holds, for the sweep; answers whether the
+    /// cell held an object (`false`: it was on the free list already,
+    /// and nothing is done).
+    ///
+    /// The header is left for the caller to overwrite: the sweep links
+    /// the cell into the free list, which is the one store it takes to
+    /// make the cell read as free. Called once per dead cell of every
+    /// collection, so the common case — a cell that owns no memory
+    /// outside itself — has to be a few inlined instructions.
+    ///
+    fn release(&mut self) -> bool;
 
     /// Whether this cell holds an object rather than sitting on the
     /// free list. A free cell's header is a `next` pointer, so the two
@@ -1294,10 +1305,11 @@ fn arena_exhausted(pages: usize) -> ! {
 /// back (resident-at-exit matched the peak almost exactly).
 ///
 /// So sweep it: run every live cell's destructor, then unmap the arena.
-/// `RValue::free` is idempotent — it ends by zeroing the header word that
-/// `is_live` reads — so a page that a previous salvage already dropped
-/// costs a scan and nothing else, and a cell that is merely on the free
-/// list is skipped.
+/// A cell is released once — `drop_inner_cells` zeroes the header of
+/// each one `RValue::release` dropped, and the sweep overwrites it with
+/// the free list's link — so a page that a previous salvage already
+/// dropped costs a scan and nothing else, and a cell that is merely on
+/// the free list is skipped.
 ///
 /// This runs when the thread's TLS destructors do, which is after the
 /// interpreter that used the heap is gone: `Globals` is a local of the
@@ -2619,13 +2631,18 @@ impl<T: GCBox> Allocator<T> {
         let bit = self.used_in_current % 64;
         // SAFETY: `current_page` is live and owned.
         let page = unsafe { self.current_page.as_mut() };
-        let mut ptr = page.get_first_cell();
+        let first = page.get_first_cell();
         let mut c = 0;
         let mut freed = 0;
         for w in 0..i {
             let map = page.mark_bits[w];
             demoted += retire_dead_old(&mut page.old_bits[w], map);
-            sweep_bits(64, map, &mut ptr, &mut head, &mut log, &mut c, &mut freed);
+            // SAFETY: word `w` covers cells `w * 64 ..` of the page.
+            let base = unsafe { first.add(w * 64) };
+            if let Some(log) = &mut log {
+                log_swept(64, map, base, log);
+            }
+            sweep_bits(64, map, base, &mut head, &mut c, &mut freed);
         }
         if i < SIZE - 1 {
             let map = page.mark_bits[i];
@@ -2633,10 +2650,18 @@ impl<T: GCBox> Allocator<T> {
             // out, so their old bits are clear and the whole-word mask is
             // as accurate as the partial sweep below it.
             demoted += retire_dead_old(&mut page.old_bits[i], map);
-            sweep_bits(bit, map, &mut ptr, &mut head, &mut log, &mut c, &mut freed);
+            // SAFETY: as above.
+            let base = unsafe { first.add(i * 64) };
+            if let Some(log) = &mut log {
+                log_swept(bit, map, base, log);
+            }
+            sweep_bits(bit, map, base, &mut head, &mut c, &mut freed);
         }
         debug_assert!(demoted <= self.old_count);
         self.old_count = self.old_count.saturating_sub(demoted);
+        // SAFETY: `head` is the anchor or the last cell just linked; the
+        // list ends there.
+        unsafe { (*head).set_next_none() };
         self.free = anchor.next();
         self.free_list_count = c;
         self.total_freed_objects += freed;
@@ -2660,18 +2685,35 @@ impl<T: GCBox> Allocator<T> {
         // SAFETY: a page on `unswept` is in `pages`: live and owned.
         let page = unsafe { pref.as_mut() };
         debug_assert!(page.sweep_pending);
-        let mut ptr = page.get_first_cell();
+        let first = page.get_first_cell();
+        // A dead cell's line is rarely in the cache (nothing has read it
+        // since it died), and the miss, not the handful of instructions
+        // per cell, is what a sweep costs. The bitmap names the cells of
+        // the next word before the loop gets there, so their misses are
+        // started one word ahead and overlap with this word's work.
+        prefetch_dead(page.mark_bits[0], first);
         for w in 0..SIZE - 1 {
             let map = page.mark_bits[w];
-            sweep_bits(64, map, &mut ptr, &mut head, &mut log, &mut c, &mut freed);
+            // SAFETY: word `w` covers cells `w * 64 ..` of the page.
+            let base = unsafe { first.add(w * 64) };
+            if let Some(log) = &mut log {
+                log_swept(64, map, base, log);
+            }
+            if w + 1 < SIZE - 1 {
+                prefetch_dead(page.mark_bits[w + 1], base.wrapping_add(64));
+            }
+            sweep_bits(64, map, base, &mut head, &mut c, &mut freed);
         }
         page.sweep_pending = false;
         if c != 0 {
             // `head` is the page's last free cell: the list so far
             // follows it.
-            if let Some(next) = self.free {
-                // SAFETY: `head` is a cell of this page just linked.
-                unsafe { (*head).set_next(next.as_ptr()) };
+            // SAFETY: `head` is a cell of this page just linked.
+            unsafe {
+                match self.free {
+                    Some(next) => (*head).set_next(next.as_ptr()),
+                    None => (*head).set_next_none(),
+                }
             }
             self.free = anchor.next();
         }
@@ -3004,41 +3046,66 @@ fn reclaim_page<T>(page: PageRef<T>) {
     let _ = page;
 }
 
-/// Sweep the first `bit` cells of one bitmap word, starting at `*ptr`:
-/// each unmarked cell is dropped (`free`, which does nothing to a cell
+/// Sweep the first `bit` cells of one bitmap word, whose first cell is
+/// `base`: each unmarked cell is released (which does nothing to a cell
 /// that is free already) and linked after `*head`. `c` counts the cells
 /// linked, `freed` the ones that held an object until now.
-#[inline]
-fn sweep_bits<T: GCBox>(
+///
+/// Only the unmarked cells are visited, and each costs one store: the
+/// link written into the cell before it. The last cell linked is left
+/// with its old header, so the caller must end the list at `*head`.
+#[inline(always)]
+pub(crate) fn sweep_bits<T: GCBox>(
     bit: usize,
-    mut map: u64,
-    ptr: &mut *mut T,
+    map: u64,
+    base: *mut T,
     head: &mut *mut T,
-    log: &mut Option<Vec<usize>>,
     c: &mut usize,
     freed: &mut usize,
 ) {
-    let min = map.trailing_ones() as usize;
-    *ptr = unsafe { (*ptr).add(min) };
-    map = map.checked_shr(min as u32).unwrap_or(0);
-    for _ in min..bit {
-        if map & 1 == 0 {
-            // SAFETY: `*ptr` is a cell of the page being swept and
-            // `*head` the cell linked before it (or the anchor).
-            unsafe {
-                (**head).set_next(*ptr);
-                *head = *ptr;
-                *freed += (**ptr).is_alive() as usize;
-                (**ptr).free();
-                (**ptr).set_next_none();
-            }
-            *c += 1;
-            if let Some(log) = log {
-                log.push(*ptr as usize);
-            }
+    debug_assert!(bit <= 64);
+    let mut dead = if bit == 64 {
+        !map
+    } else {
+        !map & ((1u64 << bit) - 1)
+    };
+    *c += dead.count_ones() as usize;
+    while dead != 0 {
+        let i = dead.trailing_zeros() as usize;
+        dead &= dead - 1;
+        // SAFETY: `base.add(i)` is a cell of the page being swept and
+        // `*head` the cell linked before it (or the anchor).
+        unsafe {
+            let cell = base.add(i);
+            *freed += (*cell).release() as usize;
+            (**head).set_next(cell);
+            *head = cell;
         }
-        *ptr = unsafe { (*ptr).add(1) };
-        map >>= 1;
+    }
+}
+
+/// Start fetching the cache line of every unmarked cell of one bitmap
+/// word whose first cell is `base`, ahead of [`sweep_bits`] on the same
+/// word. One word ahead measured best (lee's sweep 67 -> 54 ms, rubykon's
+/// 277 -> 259 ms; two to eight words ahead gave back part of that).
+#[inline(always)]
+fn prefetch_dead<T>(map: u64, base: *mut T) {
+    let mut dead = !map;
+    while dead != 0 {
+        let i = dead.trailing_zeros() as usize;
+        dead &= dead - 1;
+        prefetch_read(base.wrapping_add(i) as *const u8);
+    }
+}
+
+/// The addresses [`sweep_bits`] links for the same arguments, for the
+/// forensics log (`free_log_enabled`): kept out of the sweep's loop.
+#[cold]
+pub(crate) fn log_swept<T>(bit: usize, map: u64, base: *mut T, log: &mut Vec<usize>) {
+    for i in 0..bit {
+        if map >> i & 1 == 0 {
+            log.push(base.wrapping_add(i) as usize);
+        }
     }
 }
 
@@ -3080,9 +3147,14 @@ impl<T: GCBox> Page<T> {
         let mut freed = 0;
         let mut ptr = self.get_first_cell();
         for _ in 0..DATA_LEN {
+            // SAFETY: `ptr` walks the page's own cells. A released cell
+            // is not linked anywhere (the page is reused whole), so its
+            // header is cleared here: it must not read as an object.
             unsafe {
-                freed += (*ptr).is_alive() as usize;
-                (*ptr).free()
+                if (*ptr).release() {
+                    (*ptr).set_next_none();
+                    freed += 1;
+                }
             };
             ptr = unsafe { ptr.add(1) };
         }

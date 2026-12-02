@@ -268,8 +268,9 @@ impl Drop for ArrayInner {
     fn drop(&mut self) {
         // Only a spilled buffer owns an allocation, and `Value` is `Copy`,
         // so an inline array has nothing to drop. Testing for it here keeps
-        // the sweep (`RValue::free`, once per dead array) from depending on
-        // whether the `SmallVec` drop glue happens to be inlined into it.
+        // the sweep (`RValue::release_owned`, once per dead array that
+        // may own a buffer) from depending on whether the `SmallVec` drop
+        // glue happens to be inlined into it.
         if self.owned_spilled() {
             // SAFETY: tag-discriminated; `owned` is the live variant, and
             // it is dropped exactly once, here.
@@ -346,9 +347,17 @@ impl ArrayInner {
 
     /// Owned, with the elements on the heap (not in the inline buffer) —
     /// the only buffer that can be moved into a root and viewed.
+    #[inline(always)]
     fn owned_spilled(&self) -> bool {
         // SAFETY: tag-discriminated; `owned` is the live variant.
         !self.0.is_shared() && unsafe { self.0.owned.spilled() }
+    }
+
+    /// Whether dropping this array frees anything: the sweep's test
+    /// (`RValue::owns_memory`), the same one `Drop` makes.
+    #[inline(always)]
+    pub(super) fn owns_buffer(&self) -> bool {
+        self.owned_spilled()
     }
 
     fn from_shared(root: Value, ptr: *const Value, len: usize) -> Self {
