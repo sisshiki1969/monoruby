@@ -289,11 +289,30 @@ thread_local! {
     static MALLOC_DELTA: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Everything this thread has passed to [`malloc_account`], never
+    /// flushed or reset: what a test reads to see its own allocations
+    /// and frees, which `MALLOC_AMOUNT` mixes with those of every other
+    /// test running in the process.
+    static THREAD_MALLOC_NET: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Net tracked bytes the calling thread has allocated (and not freed)
+/// through the global allocator so far. A difference of two reads is
+/// exactly what the thread allocated minus what it freed in between.
+#[cfg(test)]
+pub(crate) fn thread_malloc_net() -> isize {
+    THREAD_MALLOC_NET.with(|n| n.get())
+}
+
 /// Record `delta` bytes of tracked malloc growth (negative: shrinkage).
 /// Returns the new shared total when this call flushed a batch of growth,
 /// which is the only time the GC trigger needs checking.
 #[inline]
 fn malloc_account(delta: isize) -> Option<usize> {
+    #[cfg(test)]
+    let _ = THREAD_MALLOC_NET.try_with(|n| n.set(n.get() + delta));
     match MALLOC_DELTA.try_with(|d| {
         let v = d.get() + delta;
         if v.abs() < MALLOC_FLUSH {

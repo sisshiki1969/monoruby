@@ -3570,15 +3570,22 @@ mod release_tests {
 
     const BIG: usize = 8 << 20;
 
-    /// Release *rv*, which owns a buffer of `BIG` bytes, and check that
-    /// the buffer went back to the allocator.
-    fn sweep_big(rv: RValue) {
-        let held = crate::alloc::malloc_amount();
+    /// Build a cell owning a buffer of at least `BIG` bytes, release it,
+    /// and check that the buffer went back to the allocator. The bytes
+    /// are counted per thread (`alloc::thread_malloc_net`), so what the
+    /// other tests of this process allocate meanwhile does not show.
+    fn sweep_big(make: impl FnOnce() -> RValue) {
+        let before = crate::alloc::thread_malloc_net();
+        let rv = make();
+        let held = crate::alloc::thread_malloc_net();
+        assert!(
+            held - before >= BIG as isize,
+            "the cell owns {}",
+            held - before
+        );
         assert!(!sweep(rv), "a cell owning {BIG} bytes took the plain path");
-        let left = crate::alloc::malloc_amount();
-        // Other tests of this process allocate meanwhile, but not half
-        // of `BIG` between the two reads.
-        assert!(left + BIG / 2 <= held, "{held} -> {left}: the buffer leaked");
+        let left = crate::alloc::thread_malloc_net();
+        assert_eq!(left, before, "{} bytes leaked", left - before);
     }
 
     #[test]
@@ -3587,13 +3594,19 @@ mod release_tests {
         assert!(sweep(RValue::new_object(OBJECT_CLASS)));
         assert!(sweep(RValue::new_float(1.0e300)));
         assert!(sweep(RValue::new_range(v, v, false)));
-        assert!(sweep(RValue::new_complex(Real::from(1i64), Real::from(2i64))));
+        assert!(sweep(RValue::new_complex(
+            Real::from(1i64),
+            Real::from(2i64)
+        )));
         // Payloads still in their inline form.
         assert!(sweep(RValue::new_array(ArrayInner::from_slice(&[v, v, v]))));
         assert!(sweep(RValue::new_array(ArrayInner::new())));
         assert!(sweep(RValue::new_string_from_str("short")));
         assert!(sweep(RValue::new_hash(RubyMap::default())));
-        assert!(sweep(RValue::new_struct_obj(OBJECT_CLASS, STRUCT_INLINE_SLOTS)));
+        assert!(sweep(RValue::new_struct_obj(
+            OBJECT_CLASS,
+            STRUCT_INLINE_SLOTS
+        )));
     }
 
     #[test]
@@ -3603,15 +3616,22 @@ mod release_tests {
         assert!(!sweep(RValue::new_array(ArrayInner::from_slice(
             &[v; ARRAY_INLINE_CAPA + 1]
         ))));
-        assert!(!sweep(RValue::new_string("x".repeat(STRING_INLINE_CAP + 1))));
+        assert!(!sweep(RValue::new_string(
+            "x".repeat(STRING_INLINE_CAP + 1)
+        )));
         assert!(!sweep(RValue::new_struct_obj(
             OBJECT_CLASS,
             STRUCT_INLINE_SLOTS + 1
         )));
         // A Hash with a default is boxed from the start.
-        assert!(!sweep(RValue::new_hash_with_class_and_default(HASH_CLASS, v)));
+        assert!(!sweep(RValue::new_hash_with_class_and_default(
+            HASH_CLASS, v
+        )));
         // An ivar table makes any type own memory, a plain one too.
-        assert!(!sweep(RValue::new_object_with_ivar_capacity(OBJECT_CLASS, 4)));
+        assert!(!sweep(RValue::new_object_with_ivar_capacity(
+            OBJECT_CLASS,
+            4
+        )));
         let mut f = RValue::new_float(1.0e300);
         f.var_table = Some(Box::new(MonoVec::with_capacity(4)));
         assert!(!sweep(f));
@@ -3624,17 +3644,18 @@ mod release_tests {
 
     #[test]
     fn released_buffers_go_back_to_the_allocator() {
-        let mut bytes = Vec::with_capacity(BIG);
-        bytes.push(b'x');
-        sweep_big(RValue::new_bytes(bytes));
-
-        let mut elems = Vec::with_capacity(BIG / 8);
-        elems.push(Value::nil());
-        sweep_big(RValue::new_array(ArrayInner::from_vec(elems)));
-
-        sweep_big(RValue::new_struct_obj(OBJECT_CLASS, BIG / 8));
-
-        sweep_big(RValue::new_object_with_ivar_capacity(OBJECT_CLASS, BIG / 8));
+        sweep_big(|| {
+            let mut bytes = Vec::with_capacity(BIG);
+            bytes.push(b'x');
+            RValue::new_bytes(bytes)
+        });
+        sweep_big(|| {
+            let mut elems = Vec::with_capacity(BIG / 8);
+            elems.push(Value::nil());
+            RValue::new_array(ArrayInner::from_vec(elems))
+        });
+        sweep_big(|| RValue::new_struct_obj(OBJECT_CLASS, BIG / 8));
+        sweep_big(|| RValue::new_object_with_ivar_capacity(OBJECT_CLASS, BIG / 8));
     }
 
     #[test]
@@ -3676,7 +3697,10 @@ mod release_tests {
             // The forensics log names the same cells.
             let mut log = vec![];
             crate::alloc::log_swept(bit, map, base, &mut log);
-            let addrs: Vec<usize> = dead.iter().map(|i| base.wrapping_add(*i) as usize).collect();
+            let addrs: Vec<usize> = dead
+                .iter()
+                .map(|i| base.wrapping_add(*i) as usize)
+                .collect();
             assert_eq!(log, addrs);
         }
     }
