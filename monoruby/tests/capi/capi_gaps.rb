@@ -27,6 +27,7 @@ end
 p G.beg_len(3, 5, 0), G.beg_len("x", 5, 0)
 
 p G.strings
+p G.buf_cat
 [nil, {}, { external_encoding: "UTF-8" }, { encoding: "EUC-JP" }, { encoding: "UTF-8:EUC-JP" },
  { external_encoding: Encoding::Shift_JIS, internal_encoding: "UTF-8" },
  { external_encoding: "UTF-8", internal_encoding: "UTF-8" }].each { |o| p [o, G.extract(o)] }

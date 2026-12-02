@@ -12,12 +12,16 @@
 //! waiter, FIFO, and a yielding holder joins the back of the queue.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// One kernel thread's handle on the lock. Created by
 /// [`Gvl::register`], holds a parking slot the handoff wakes.
 pub(crate) struct GvlThread {
     slot: Arc<Slot>,
+    /// The [`CODE_EPOCH`](crate::codegen::CODE_EPOCH) this thread last
+    /// serialized its instruction stream at (0: never).
+    seen_code_epoch: AtomicU64,
 }
 
 /// A view of a [`GvlThread`]'s queue position, for the thread that
@@ -100,6 +104,7 @@ impl Gvl {
         };
         let main = GvlThread {
             slot: Arc::new(Slot::new()),
+            seen_code_epoch: AtomicU64::new(0),
         };
         (gvl, main)
     }
@@ -109,6 +114,7 @@ impl Gvl {
     pub(crate) fn register(&self) -> GvlThread {
         GvlThread {
             slot: Arc::new(Slot::new()),
+            seen_code_epoch: AtomicU64::new(0),
         }
     }
 
@@ -229,14 +235,19 @@ impl Gvl {
     /// The holder that just left may have written or patched JIT code
     /// (a compile, an entry jump reverted by a basic-op redefinition, a
     /// version word re-stamped by a salvage); it flushed on its side.
-    /// This side serializes before it can execute any of it. Every
-    /// acquire that follows another thread's hold pays the one
-    /// instruction rather than tracking which releases followed a write:
-    /// that handoff is a futex wake, and there is no list of
-    /// code-writing sites to keep complete. Re-taking the lock nobody
-    /// else held in between skips it (`State::last`).
-    fn on_acquired(&self, _th: &GvlThread) {
-        serialize_instruction_stream();
+    /// This side serializes before it can execute any of it — but only
+    /// when code was written since this thread last serialized: every
+    /// write goes through `codegen::Jit` (emission ends in `finalize`,
+    /// a patch is `apply_jmp_patch_address` or `mark_dirty`), and each of
+    /// those moves `CODE_EPOCH`. Re-taking the lock nobody else held in between
+    /// skips even the check (`State::last`). A warm server's threads hand
+    /// the lock back and forth without compiling anything, and `cpuid`
+    /// costs several microseconds in a VM.
+    fn on_acquired(&self, th: &GvlThread) {
+        let epoch = crate::codegen::CODE_EPOCH.load(Ordering::Acquire);
+        if th.seen_code_epoch.swap(epoch, Ordering::Relaxed) != epoch {
+            serialize_instruction_stream();
+        }
     }
 }
 

@@ -5262,10 +5262,28 @@ rb_enc_str_new(const char *ptr, long len, rb_encoding *enc)
     return rb_enc_associate(rb_str_new(ptr, len), enc);
 }
 
-/* `ptr` taken as `enc` and appended with String#<<'s encoding rules. */
+static int has_nonascii(const char *ptr, long len);
+
+/* `ptr` taken as `enc` and appended with String#<<'s encoding rules.
+ * The cases string.c's rb_enc_cr_str_buf_cat appends in place without a
+ * change of encoding: `str` is already in `enc`, or the bytes are ASCII
+ * and both encodings are ASCII-compatible. Those append the bytes
+ * directly; only the rest builds a String for `<<` to negotiate.
+ * StringIO#write takes this path for every write to a binmode buffer
+ * (puma's IOBuffer: ten writes per response). */
 VALUE
 rb_enc_str_buf_cat(VALUE str, const char *ptr, long len, rb_encoding *enc)
 {
+    if (len < 0)
+        rb_raise(rb_eArgError, "negative string size (or size too big)");
+    if (HAVE_API(str_cat) && RB_TYPE_P(str, T_STRING)) {
+        rb_encoding *str_enc = rb_enc_get(str);
+        if (str_enc == enc ||
+            (rb_enc_asciicompat(str_enc) && rb_enc_asciicompat(enc) && !has_nonascii(ptr, len))) {
+            check_rc(api->str_cat(ctx(), M(str), (const uint8_t *)ptr, (size_t)len));
+            return str;
+        }
+    }
     return rb_str_buf_append(str, rb_enc_str_new(ptr, len, enc));
 }
 
