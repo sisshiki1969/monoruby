@@ -3978,7 +3978,10 @@ rb_str_new(const char *ptr, long len)
     if (!ptr && len > 0) {
         /* `len` zero bytes, with room for the terminator RSTRING_PTR
          * writes: made from a zeroed buffer at once when it is small, which
-         * spares growing the String twice (recv buffers). */
+         * spares growing the String twice (recv buffers). A larger one is
+         * grown by `str_resize`, which allocates `len + 1` bytes, so
+         * RSTRING_PTR does not reallocate it either (puma reads with
+         * read_nonblock(65536) on every request). */
         static const uint8_t zeros[1024];
         if ((size_t)len < sizeof(zeros)) {
             VALUE s = check(api->bytes_new(ctx(), zeros, (size_t)len + 1));

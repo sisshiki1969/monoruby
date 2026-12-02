@@ -4158,6 +4158,19 @@ impl RStringInner {
     /// (the extension wrote them through `c_str_ptr`: json's parser fills
     /// an `rb_str_buf_new` buffer and then `rb_str_set_len`s it); growing
     /// past the capacity pads with NUL bytes.
+    ///
+    /// Growing past the capacity allocates `len + 1` bytes, or twice the
+    /// old capacity when that is more: the extra byte is the terminator
+    /// `c_str_ptr_read` writes, so the `RSTRING_PTR` that follows (a
+    /// `recv` into `rb_str_new(NULL, len)`) finds room for it instead of
+    /// reallocating and copying the whole buffer. `SmallVec`'s own growth
+    /// rounds to a power of two, so a 64 KiB `len` used to get exactly
+    /// 64 KiB and the terminator then doubled it to 128 KiB — the size at
+    /// which glibc's allocator starts returning the heap top to the kernel,
+    /// so puma's `read_nonblock(65536)` paid for fresh pages on every
+    /// request. Doubling keeps repeated growth (StringIO's writes)
+    /// amortized. An empty buffer is replaced by a `calloc`ed one rather
+    /// than grown and filled.
     pub(crate) fn resize_keep_capacity(&mut self, len: usize) {
         self.cr.set(CodeRange::Unknown);
         let buf = self.owned_mut();
@@ -4169,7 +4182,24 @@ impl RStringInner {
             // and `u8` has no invalid bit pattern.
             unsafe { buf.set_len(len) };
         } else {
-            buf.resize(len, 0);
+            let want = len
+                .checked_add(1)
+                .expect("string length overflow")
+                .max(buf.capacity().saturating_mul(2));
+            if buf.is_empty() {
+                // A fresh buffer (`rb_str_new(NULL, len)`,
+                // `rb_str_buf_new`): zeroed by `calloc`, which leaves
+                // memory fresh from the kernel untouched, where filling
+                // it here would fault in every page of a 64 KiB `recv`
+                // buffer that the kernel then writes a few hundred bytes
+                // of.
+                let mut v = vec![0u8; want];
+                v.truncate(len);
+                *buf = SmallVec::from_vec(v);
+            } else {
+                buf.reserve_exact(want - buf.len());
+                buf.resize(len, 0);
+            }
         }
     }
 
@@ -8319,6 +8349,35 @@ mod encoding_tests {
 
         let s = RStringInner::from_string_scanned("カナ".to_string());
         assert_eq!(s.cr.get(), CodeRange::Valid);
+    }
+
+    /// `rb_str_new(NULL, len)` is an empty string `resize_keep_capacity`d
+    /// to `len`: the buffer must already hold the terminator
+    /// `RSTRING_PTR` writes, so that does not reallocate (and copy) it.
+    #[test]
+    fn resize_keep_capacity_leaves_room_for_the_terminator() {
+        for len in [33, 1000, 4096, 65536] {
+            let mut s = RStringInner::from_encoding(b"", Encoding::Ascii8);
+            s.resize_keep_capacity(len);
+            assert_eq!(s.len(), len);
+            assert!(s.as_bytes().iter().all(|&b| b == 0));
+            let cap = s.owned_mut().capacity();
+            assert!(
+                cap > len && cap <= len.max(32) * 2 + 1,
+                "len {len}, cap {cap}"
+            );
+            let before = s.owned_mut().as_ptr();
+            let (ptr, n) = s.c_str_ptr_read();
+            assert_eq!(n, len);
+            assert_eq!(ptr as *const u8, before, "RSTRING_PTR reallocated at {len}");
+            assert_eq!(s.owned_mut().capacity(), cap);
+        }
+        // Repeated growth still doubles.
+        let mut s = RStringInner::from_encoding(b"", Encoding::Ascii8);
+        s.resize_keep_capacity(100);
+        let cap = s.owned_mut().capacity();
+        s.resize_keep_capacity(cap + 1);
+        assert!(s.owned_mut().capacity() >= cap * 2);
     }
 
     #[test]
