@@ -17,8 +17,10 @@
 //! - `MONORUBY_PROF_HZ` — CPU sampling rate (default 1000).
 //! - `MONORUBY_PROF_CLOCK` — `wall` (default): a high-resolution timer
 //!   on the main thread's wall clock, so time blocked in a syscall shows
-//!   up as samples in it; `cpu`: the process's CPU time (`ITIMER_PROF`,
-//!   every thread, but only as fine as the kernel tick, often 4 ms).
+//!   up as samples in it; `cpu`: CPU time, every thread that runs Ruby
+//!   (a `CLOCK_THREAD_CPUTIME_ID` timer per thread, so each thread is
+//!   sampled for the time it spends on a CPU), but only as fine as the
+//!   kernel tick, often 4 ms.
 //! - `MONORUBY_PROF_ALLOC_EVERY` — record the full stack of every N-th
 //!   object allocation (default 64; the per-class / per-method counts are
 //!   exact regardless).
@@ -91,8 +93,8 @@ pub(crate) struct Config {
     pub malloc: bool,
     hz: u32,
     /// Sample on the main thread's wall clock (a high-resolution timer)
-    /// rather than on the process's CPU time (`ITIMER_PROF`, whose
-    /// resolution is the kernel tick, typically 4 ms).
+    /// rather than on each Ruby thread's CPU time (a thread CPU-time
+    /// timer, whose resolution is the kernel tick, typically 4 ms).
     wall: bool,
     /// Charge samples and allocations in a frameless-inlined callee's code
     /// to the callee (`MONORUBY_PROF_INLINE`).
@@ -230,6 +232,10 @@ thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
     static MALLOC_TICK: Cell<u64> = const { Cell::new(0) };
     static ALLOC_TICK: Cell<u64> = const { Cell::new(0) };
+    /// This thread's CPU-time sampling timer (`MONORUBY_PROF_CLOCK=cpu`),
+    /// a `timer_t` as returned by `timer_create`.
+    #[cfg(target_os = "linux")]
+    static CPU_TIMER: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 ///
@@ -289,11 +295,31 @@ pub(crate) fn set_executor(exec: *const Executor) {
 
 ///
 /// This OS thread starts running Ruby on *exec*: remember the thread's own
-/// stack bounds, which the sampler reads without probing.
+/// stack bounds, which the sampler reads without probing, and in the
+/// CPU-time mode start sampling the thread once the main program runs
+/// (the main thread's timer is armed by [`start`]).
 ///
 pub(crate) fn enter_thread(exec: *const Executor) {
     set_executor(exec);
     note_stack();
+    #[cfg(target_os = "linux")]
+    if CPU_RUNNING.load(Ordering::Relaxed)
+        && !config().wall
+        && OWNER_PID.load(Ordering::Relaxed) == std::process::id() as usize
+    {
+        // (A forked child reports nothing, so its threads are not sampled.)
+        arm_thread_cpu_timer(config());
+    }
+}
+
+///
+/// This OS thread stops running Ruby (a Ruby thread's body has ended):
+/// forget its executor and stop sampling it.
+///
+pub(crate) fn leave_thread() {
+    #[cfg(target_os = "linux")]
+    disarm_thread_cpu_timer();
+    set_executor(std::ptr::null());
 }
 
 /// Remember the calling OS thread's stack bounds.
@@ -664,6 +690,10 @@ extern "C" fn on_sigprof(_sig: libc::c_int, _info: *mut libc::siginfo_t, ctx: *m
     // SAFETY: `__errno_location` is this thread's errno; `ctx` is the
     // `ucontext_t` the kernel handed an `SA_SIGINFO` handler.
     unsafe {
+        // A thread whose timer outlived `finish` (still running at exit).
+        if !CPU_RUNNING.load(Ordering::Relaxed) {
+            return;
+        }
         let errno = *libc::__errno_location();
         let uc = ctx as *const libc::ucontext_t;
         #[cfg(target_arch = "x86_64")]
@@ -716,44 +746,101 @@ static WALL_TIMER: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_os = "linux")]
 fn arm_timer(cfg: &Config) {
-    let nsec = 1_000_000_000 / cfg.hz.max(1) as i64;
-    let interval = libc::timespec {
-        tv_sec: nsec / 1_000_000_000,
-        tv_nsec: nsec % 1_000_000_000,
-    };
-    // SAFETY: timer_create(2) / setitimer(2) with fully initialized
+    if !cfg.wall {
+        arm_thread_cpu_timer(cfg);
+        return;
+    }
+    let interval = sampling_interval(cfg);
+    // SAFETY: timer_create(2) / timer_settime(2) with fully initialized
     // arguments; the timer is owned by this module.
     unsafe {
-        if cfg.wall {
-            let mut sev: libc::sigevent = std::mem::zeroed();
-            sev.sigev_notify = libc::SIGEV_THREAD_ID;
-            sev.sigev_signo = libc::SIGPROF;
-            sev.sigev_notify_thread_id = libc::gettid();
-            let mut timer: libc::timer_t = std::mem::zeroed();
-            if libc::timer_create(libc::CLOCK_MONOTONIC, &mut sev, &mut timer) != 0 {
-                eprintln!(
-                    "monoruby prof: timer_create failed ({})",
-                    std::io::Error::last_os_error()
-                );
-                return;
-            }
-            let spec = libc::itimerspec {
-                it_interval: interval,
-                it_value: interval,
-            };
-            libc::timer_settime(timer, 0, &spec, std::ptr::null_mut());
-            WALL_TIMER.store(timer as usize, Ordering::Relaxed);
-        } else {
-            let tv = libc::timeval {
-                tv_sec: interval.tv_sec,
-                tv_usec: (interval.tv_nsec / 1000).max(1) as _,
-            };
-            let it = libc::itimerval {
-                it_interval: tv,
-                it_value: tv,
-            };
-            libc::setitimer(libc::ITIMER_PROF, &it, std::ptr::null_mut());
+        let mut sev: libc::sigevent = std::mem::zeroed();
+        sev.sigev_notify = libc::SIGEV_THREAD_ID;
+        sev.sigev_signo = libc::SIGPROF;
+        sev.sigev_notify_thread_id = libc::gettid();
+        let mut timer: libc::timer_t = std::mem::zeroed();
+        if libc::timer_create(libc::CLOCK_MONOTONIC, &mut sev, &mut timer) != 0 {
+            eprintln!(
+                "monoruby prof: timer_create failed ({})",
+                std::io::Error::last_os_error()
+            );
+            return;
         }
+        let spec = libc::itimerspec {
+            it_interval: interval,
+            it_value: interval,
+        };
+        libc::timer_settime(timer, 0, &spec, std::ptr::null_mut());
+        WALL_TIMER.store(timer as usize, Ordering::Relaxed);
+    }
+}
+
+/// The sampling interval of *cfg*'s rate.
+#[cfg(target_os = "linux")]
+fn sampling_interval(cfg: &Config) -> libc::timespec {
+    let nsec = 1_000_000_000 / cfg.hz.max(1) as i64;
+    libc::timespec {
+        tv_sec: nsec / 1_000_000_000,
+        tv_nsec: nsec % 1_000_000_000,
+    }
+}
+
+///
+/// Start sampling the calling thread on its own CPU time: a
+/// `CLOCK_THREAD_CPUTIME_ID` timer whose `SIGPROF` is delivered to this
+/// thread. A process-wide `ITIMER_PROF` would not do: a Ruby thread's
+/// kernel thread blocks the asynchronous signals, so the kernel hands the
+/// process-directed `SIGPROF` to the main thread, and a server whose main
+/// thread waits in `Thread#join` while worker threads run would have
+/// every sample land in the join.
+///
+#[cfg(target_os = "linux")]
+fn arm_thread_cpu_timer(cfg: &Config) {
+    if CPU_TIMER.try_with(|t| t.get().is_some()).unwrap_or(true) {
+        return;
+    }
+    let interval = sampling_interval(cfg);
+    // SAFETY: pthread_sigmask(2) / timer_create(2) / timer_settime(2) with
+    // fully initialized arguments; the timer belongs to this thread and
+    // is deleted by `disarm_thread_cpu_timer`.
+    unsafe {
+        // A Ruby thread's kernel thread blocks the asynchronous signals so
+        // that process-directed ones reach the main thread
+        // (`scheduler::native::block_async_signals`). The timer's signal
+        // is directed at this thread and the profiler owns `SIGPROF`, so
+        // let it through here, or it would stay pending forever.
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGPROF);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        let mut sev: libc::sigevent = std::mem::zeroed();
+        sev.sigev_notify = libc::SIGEV_THREAD_ID;
+        sev.sigev_signo = libc::SIGPROF;
+        sev.sigev_notify_thread_id = libc::gettid();
+        let mut timer: libc::timer_t = std::mem::zeroed();
+        if libc::timer_create(libc::CLOCK_THREAD_CPUTIME_ID, &mut sev, &mut timer) != 0 {
+            eprintln!(
+                "monoruby prof: timer_create failed ({})",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let spec = libc::itimerspec {
+            it_interval: interval,
+            it_value: interval,
+        };
+        libc::timer_settime(timer, 0, &spec, std::ptr::null_mut());
+        let _ = CPU_TIMER.try_with(|t| t.set(Some(timer as usize)));
+    }
+}
+
+/// Stop sampling the calling thread's CPU time.
+#[cfg(target_os = "linux")]
+fn disarm_thread_cpu_timer() {
+    if let Some(timer) = CPU_TIMER.try_with(|t| t.take()).unwrap_or(None) {
+        // SAFETY: deletes the timer `arm_thread_cpu_timer` created on
+        // this thread.
+        unsafe { libc::timer_delete(timer as libc::timer_t) };
     }
 }
 
@@ -767,8 +854,10 @@ fn disarm_timer(cfg: &Config) {
                 libc::timer_delete(t as libc::timer_t);
             }
         } else {
-            let zero: libc::itimerval = std::mem::zeroed();
-            libc::setitimer(libc::ITIMER_PROF, &zero, std::ptr::null_mut());
+            // The other threads' timers are deleted as their threads end
+            // (`leave_thread`); one still running at exit finds
+            // `CPU_RUNNING` cleared and its samples dropped.
+            disarm_thread_cpu_timer();
         }
     }
 }
@@ -2003,7 +2092,7 @@ pub(crate) fn finish(globals: &Globals) {
         return;
     }
     #[cfg(target_os = "linux")]
-    if CPU_RUNNING.load(Ordering::Relaxed) {
+    if CPU_RUNNING.swap(false, Ordering::Relaxed) {
         disarm_timer(config());
     }
     let clock = CLOCK0
@@ -2174,7 +2263,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
             if cfg.wall {
                 "main thread's wall"
             } else {
-                "process CPU"
+                "each Ruby thread's CPU"
             },
             cfg.hz,
         );
@@ -2843,6 +2932,55 @@ mod tests {
             .exe_name(elf_functions as *const () as usize)
             .expect("own function not in the executable's symbols");
         assert!(name.contains("prof::elf_functions"), "{name}");
+    }
+
+    /// The CPU-time mode samples each thread on its own CPU clock: arming
+    /// on a thread that blocks the asynchronous signals, as a Ruby
+    /// thread's kernel thread does, lets `SIGPROF` through there and
+    /// leaves one timer per thread until it is disarmed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cpu_timer_is_per_thread_and_reaches_a_blocking_thread() {
+        // 1 Hz: the test thread never runs long enough for it to fire.
+        let cfg = Config {
+            cpu: true,
+            alloc: false,
+            malloc: false,
+            hz: 1,
+            wall: false,
+            inline: false,
+            alloc_every: 64,
+            malloc_every: 64,
+            out: None,
+            top: 30,
+            buf_words: 0,
+        };
+        std::thread::spawn(move || {
+            // SAFETY: signal-mask and timer queries on this thread only.
+            unsafe {
+                let mut all: libc::sigset_t = std::mem::zeroed();
+                libc::sigfillset(&mut all);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
+                arm_thread_cpu_timer(&cfg);
+                let timer = CPU_TIMER.get().expect("no timer armed");
+                let mut cur: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur);
+                assert_eq!(0, libc::sigismember(&cur, libc::SIGPROF));
+                assert_eq!(1, libc::sigismember(&cur, libc::SIGINT));
+                let mut spec: libc::itimerspec = std::mem::zeroed();
+                assert_eq!(0, libc::timer_gettime(timer as libc::timer_t, &mut spec));
+                assert_eq!(1, spec.it_interval.tv_sec);
+                // arming twice keeps the one timer
+                arm_thread_cpu_timer(&cfg);
+                assert_eq!(Some(timer), CPU_TIMER.get());
+                disarm_thread_cpu_timer();
+                assert!(CPU_TIMER.get().is_none());
+                assert_ne!(0, libc::timer_gettime(timer as libc::timer_t, &mut spec));
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(CPU_TIMER.get().is_none());
     }
 
     /// A thread leaving Ruby hands `null` (the native thread's exit):

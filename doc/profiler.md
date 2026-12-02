@@ -30,7 +30,7 @@ change; measured with cachegrind it is within ±0.4% Ir of master
 | Variable | Meaning | Default |
 |---|---|---|
 | `MONORUBY_PROF` | Comma list of `cpu`, `alloc`, `malloc`, or `all` | (off) |
-| `MONORUBY_PROF_CLOCK` | `wall`: a high-resolution timer on the main thread's wall clock. `cpu`: the process's CPU time (`ITIMER_PROF`), every thread, but only as fine as the kernel tick (often 4 ms, i.e. ~250 Hz) | `wall` |
+| `MONORUBY_PROF_CLOCK` | `wall`: a high-resolution timer on the main thread's wall clock. `cpu`: CPU time, every thread that runs Ruby, each on its own CPU clock (one `CLOCK_THREAD_CPUTIME_ID` timer per thread), but only as fine as the kernel tick (often 4 ms, i.e. ~250 Hz) | `wall` |
 | `MONORUBY_PROF_HZ` | Sampling rate | 1000 |
 | `MONORUBY_PROF_ALLOC_EVERY` | Record the whole stack of every N-th object allocation (the per-class / per-method counts are exact regardless) | 64 |
 | `MONORUBY_PROF_MALLOC_EVERY` | Record the stacks of every N-th `malloc` | 64 |
@@ -262,7 +262,15 @@ then as `object+offset`.
   is set. A method JIT unit that inlines callees shows up as one row in
   "JIT units" either way.
 - The wall-clock mode samples the main thread only. `MONORUBY_PROF_CLOCK=cpu`
-  samples whichever thread is on the CPU, at the kernel tick's rate.
+  samples every thread that runs Ruby (the main program and each `Thread`'s
+  body) for the time it spends on a CPU, at the kernel tick's rate: each such
+  thread arms a timer on its own CPU clock (`prof::enter_thread`, deleted by
+  `prof::leave_thread`), whose `SIGPROF` is directed at that thread and
+  unblocked there. A process-wide `ITIMER_PROF` would not do: a `Thread`'s
+  kernel thread blocks the asynchronous signals so that process-directed ones
+  reach the main thread, so every sample of a server (puma) used to land in
+  the main thread's `Thread#join`. Native threads that never run Ruby are not
+  sampled.
 - The program's boot (`Executor::init`'s prelude) runs before the timer is
   armed; its `malloc`s are sampled, with no Ruby frame.
 - `SIGPROF` belongs to the profiler while `cpu` is on; a Ruby
