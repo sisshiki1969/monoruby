@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-74e446aa.js";
+            window.path_to_searchindex_js = "searchindex-06a8f7d8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -315,7 +315,7 @@ code and 263 in the collector, which ran for the vectors it allocates.
 <tr><td><code>MONORUBY_PROF</code></td><td>Comma list of <code>cpu</code>, <code>alloc</code>, <code>malloc</code>, or <code>all</code></td><td>(off)</td></tr>
 <tr><td><code>MONORUBY_PROF_OUT</code></td><td>Write <code>PREFIX.txt</code>, <code>PREFIX.html</code> and <code>PREFIX.{cpu,alloc,malloc}.folded</code></td><td>report on stderr, nothing else</td></tr>
 <tr><td><code>MONORUBY_PROF_INLINE</code></td><td><code>1</code>: show callees the JIT inlined without a frame as frames of their own, marked <code>[inlined]</code></td><td>(off: counted as the method they were inlined into)</td></tr>
-<tr><td><code>MONORUBY_PROF_CLOCK</code></td><td><code>wall</code>: the main thread’s wall clock, at a high resolution. <code>cpu</code>: the process’s CPU time on every thread, at the kernel tick’s resolution (often 4 ms)</td><td><code>wall</code></td></tr>
+<tr><td><code>MONORUBY_PROF_CLOCK</code></td><td><code>wall</code>: the main thread’s wall clock, at a high resolution. <code>cpu</code>: each Ruby thread’s own CPU time (worker threads included), at the kernel tick’s resolution (often 4 ms)</td><td><code>wall</code></td></tr>
 <tr><td><code>MONORUBY_PROF_HZ</code></td><td>Sampling rate</td><td>1000</td></tr>
 <tr><td><code>MONORUBY_PROF_ALLOC_EVERY</code></td><td>Record the stack of every N-th object allocation (the counts are exact regardless)</td><td>64</td></tr>
 <tr><td><code>MONORUBY_PROF_MALLOC_EVERY</code></td><td>Record the stacks of every N-th <code>malloc</code></td><td>64</td></tr>

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-74e446aa.js";
+            window.path_to_searchindex_js = "../searchindex-06a8f7d8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -206,7 +206,7 @@ change; measured with cachegrind it is within ±0.4% Ir of master
 </thead>
 <tbody>
 <tr><td><code>MONORUBY_PROF</code></td><td>Comma list of <code>cpu</code>, <code>alloc</code>, <code>malloc</code>, or <code>all</code></td><td>(off)</td></tr>
-<tr><td><code>MONORUBY_PROF_CLOCK</code></td><td><code>wall</code>: a high-resolution timer on the main thread’s wall clock. <code>cpu</code>: the process’s CPU time (<code>ITIMER_PROF</code>), every thread, but only as fine as the kernel tick (often 4 ms, i.e. ~250 Hz)</td><td><code>wall</code></td></tr>
+<tr><td><code>MONORUBY_PROF_CLOCK</code></td><td><code>wall</code>: a high-resolution timer on the main thread’s wall clock. <code>cpu</code>: CPU time, every thread that runs Ruby, each on its own CPU clock (one <code>CLOCK_THREAD_CPUTIME_ID</code> timer per thread), but only as fine as the kernel tick (often 4 ms, i.e. ~250 Hz)</td><td><code>wall</code></td></tr>
 <tr><td><code>MONORUBY_PROF_HZ</code></td><td>Sampling rate</td><td>1000</td></tr>
 <tr><td><code>MONORUBY_PROF_ALLOC_EVERY</code></td><td>Record the whole stack of every N-th object allocation (the per-class / per-method counts are exact regardless)</td><td>64</td></tr>
 <tr><td><code>MONORUBY_PROF_MALLOC_EVERY</code></td><td>Record the stacks of every N-th <code>malloc</code></td><td>64</td></tr>
@@ -414,7 +414,15 @@ go to the method they were inlined into unless <code>MONORUBY_PROF_INLINE=1</cod
 is set. A method JIT unit that inlines callees shows up as one row in
 “JIT units” either way.</li>
 <li>The wall-clock mode samples the main thread only. <code>MONORUBY_PROF_CLOCK=cpu</code>
-samples whichever thread is on the CPU, at the kernel tick’s rate.</li>
+samples every thread that runs Ruby (the main program and each <code>Thread</code>’s
+body) for the time it spends on a CPU, at the kernel tick’s rate: each such
+thread arms a timer on its own CPU clock (<code>prof::enter_thread</code>, deleted by
+<code>prof::leave_thread</code>), whose <code>SIGPROF</code> is directed at that thread and
+unblocked there. A process-wide <code>ITIMER_PROF</code> would not do: a <code>Thread</code>’s
+kernel thread blocks the asynchronous signals so that process-directed ones
+reach the main thread, so every sample of a server (puma) used to land in
+the main thread’s <code>Thread#join</code>. Native threads that never run Ruby are not
+sampled.</li>
 <li>The program’s boot (<code>Executor::init</code>’s prelude) runs before the timer is
 armed; its <code>malloc</code>s are sampled, with no Ruby frame.</li>
 <li><code>SIGPROF</code> belongs to the profiler while <code>cpu</code> is on; a Ruby
