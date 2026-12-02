@@ -138,8 +138,7 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
     let binding = Binding::try_new(lfp.self_val()).expect("self is Binding");
     let script = super::tracepoint::eval_script(globals, lfp.arg(0), &expr);
     let compiled = globals.compile_script_binding(expr, fname, binding, lineno, src_encoding);
-    vm.flush_compile_warnings(globals);
-    compiled?;
+    vm.flush_compile_warnings_with(globals, compiled)?;
     if let Some(script) = script {
         super::tracepoint::script_compiled(vm, globals, script)?;
     }

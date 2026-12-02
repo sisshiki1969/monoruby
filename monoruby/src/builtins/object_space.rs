@@ -703,10 +703,12 @@ mod tests {
              ancestors.find { |h| h.inspect.include?(hidden.inspect) }.nil?]
             "#,
             // The block is free to allocate: the walk hands back a
-            // snapshot rather than iterating the live heap.
+            // snapshot rather than iterating the live heap. The instances
+            // are held, so a collection before the walk (any safepoint,
+            // under gc-stress) cannot take them.
             r#"
             k = Class.new
-            3.times { k.new }
+            held = Array.new(3) { k.new }
             seen = 0
             ObjectSpace.each_object(k) { |o| seen += 1; 200.times { Object.new } }
             seen >= 3

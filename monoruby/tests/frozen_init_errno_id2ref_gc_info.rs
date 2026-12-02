@@ -127,6 +127,13 @@ fn ractor_new_warns_once() {
 }
 
 #[test]
+// Under gc-stress every safepoint collects, so the latest collection is
+// seldom the one `GC.start` asked for (CRuby under `GC.stress = true`
+// answers `gc_by: :newobj` likewise).
+#[cfg_attr(
+    feature = "gc-stress",
+    ignore = "gc-stress collects at every safepoint"
+)]
 fn gc_latest_gc_info() {
     run_test_once(&format!(
         r##"
