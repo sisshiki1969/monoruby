@@ -902,6 +902,98 @@ fn frameless_keyword_materialize() {
 }
 
 #[test]
+fn frameless_optional_bodies() {
+    // A call site that leaves optional positionals out writes `None` into
+    // their window slots, so the default prologue is a static branch; one
+    // that gives them binds them like required ones. Defaults that read an
+    // earlier parameter, build an object, set a flag local, or call a
+    // method; optional parameters mixed with keywords.
+    run_test(
+        r##"
+        def o1(a, b = 10) = a + b
+        def o2(a = 1, b = a * 2) = [a, b]
+        def flag(n = (none = true; nil)) = none ? :none : n
+        def call_d(x = [1, 2].size) = x
+        def kw(a, b = 2, c: 3) = a + b + c
+        def fl(x = 1.5, y = x * 2) = x + y
+        res = []
+        40.times do |i|
+          res << o1(i) << o1(i, 1) << o1(i, i * 0.5)
+          res << o2 << o2(i) << o2(i, :x)
+          res << flag << flag(i) << flag(nil)
+          res << call_d << call_d(i)
+          res << kw(i) << kw(i, 1) << kw(i, c: 5) << kw(i, 1, c: 5)
+          res << fl << fl(i * 0.25) << fl(1.0, i)
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn frameless_optional_redo_and_errors() {
+    // An optional argument whose type changes takes the redo; a raise in
+    // a default reports the callee's frame; a wrong positional count is
+    // never compiled frameless (the generic path raises).
+    run_test(
+        r##"
+        def add(a, b = 1) = a + b
+        def div(a, b = 0) = a / b
+        res = []
+        60.times do |i|
+          x = case i % 4
+              when 0 then i
+              when 1 then i * 0.5
+              when 2 then "s#{i}"
+              else [i]
+              end
+          res << add(x, x) << (x.is_a?(String) || x.is_a?(Array) ? 0 : add(x))
+          begin
+            res << div(100, i % 5 + 1) << div(i)
+          rescue ZeroDivisionError => e
+            res << e.backtrace_locations.map(&:label).include?("Object#div")
+          end
+        end
+        begin; add; rescue ArgumentError => e; res << e.message; end
+        begin; add(1, 2, 3); rescue ArgumentError => e; res << e.message; end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn frameless_optional_materialize() {
+    // The deopt comes after the ivar store (the `+` overflows once), so the
+    // window becomes a real frame with a left-out optional slot already
+    // holding its default, and the callee finishes in the interpreter. The
+    // same for an `initialize` with an optional parameter (`P.new`).
+    run_test(
+        r##"
+        class C
+          def initialize = (@n = 0; @k = 0)
+          attr_reader :n, :k
+          def acc(x, y = 1) = (@n += 1; @k = x + y)
+          def acc2(x, y = (@n += 1; 2)) = (@k = x + y)
+        end
+        class P
+          def initialize(x, y = x + 1) = (@a = x; @b = y + 1)
+          attr_reader :a, :b
+        end
+        c = C.new
+        res = []
+        80.times do |i|
+          x = i == 70 ? 2**62 : i
+          res << c.acc(x) << c.acc(x, 3) << c.acc2(x) << c.acc2(x, 5)
+          p = P.new(x)
+          res << p.a << p.b << P.new(i, 2).b
+          GC.start if i == 71
+        end
+        res << c.n << c.k
+        "##,
+    );
+}
+
+#[test]
 fn frameless_chain_past_the_framed_depth_limit() {
     // A five-deep chain of frameless callees, entered from a block nested
     // in another block: the chain is longer than the framed specialization
