@@ -125,14 +125,20 @@ fn marshal_load(
 // as `mt_at`, the fallback for an instance whose state ivar is missing
 // (e.g. an allocated-but-uninitialized object).
 
+// The hidden ivar names, interned once: `IdentId::get_id` takes the
+// identifier table's lock and hashes the name (~170 Ir), and a draw
+// reads these five times — most of a `Random#rand` call.
 fn ivar_seed() -> IdentId {
-    IdentId::get_id("/random_seed")
+    static ID: std::sync::OnceLock<IdentId> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| IdentId::get_id("/random_seed"))
 }
 fn ivar_cnt() -> IdentId {
-    IdentId::get_id("/random_cnt")
+    static ID: std::sync::OnceLock<IdentId> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| IdentId::get_id("/random_cnt"))
 }
 fn ivar_state() -> IdentId {
-    IdentId::get_id("/random_state")
+    static ID: std::sync::OnceLock<IdentId> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| IdentId::get_id("/random_state"))
 }
 
 fn load_state(globals: &Globals, self_: Value) -> (Value, u64) {
@@ -480,6 +486,10 @@ fn rand(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 enum RandReq {
     /// `rand` — a Float in `[0, 1)`.
     Real,
+    /// `rand(int)` with a positive Fixnum — an Integer in `[0, max)`,
+    /// drawn as CRuby's `rand_int` draws a Fixnum limit
+    /// (`random_ulong_limited`), without the BigInt round trip.
+    SmallInt(u64),
     /// `rand(int)` — an Integer in `[0, max)`.
     Int(num::BigInt),
     /// `rand(float)` — a Float in `[0, max)` (`0.0` means `[0, 1)`).
@@ -550,6 +560,11 @@ fn prepare_rand(vm: &mut Executor, globals: &mut Globals, arg: Option<Value>) ->
         }
         return Ok(RandReq::FloatMax(max));
     }
+    if let Some(max) = arg.try_fixnum()
+        && max > 0
+    {
+        return Ok(RandReq::SmallInt(max as u64));
+    }
     // Integer maximum (Fixnum or Bignum), or anything #to_int-coercible.
     let max = match arg.unpack() {
         RV::Fixnum(_) | RV::BigInt(_) => arg,
@@ -569,6 +584,7 @@ fn prepare_rand(vm: &mut Executor, globals: &mut Globals, arg: Option<Value>) ->
 fn draw_rand<M: MtDraw>(mt: &mut M, c: &mut u64, req: RandReq) -> Value {
     match req {
         RandReq::Real => Value::float(next_real(mt, c)),
+        RandReq::SmallInt(max) => Value::integer(ulong_limited(mt, c, max - 1) as i64),
         RandReq::Int(big) => rand_int(mt, c, &big),
         RandReq::FloatMax(max) => {
             let f = next_real(mt, c);
@@ -796,6 +812,22 @@ fn random_bytes_inner(vm: &mut Executor, globals: &mut Globals, size_arg: Value)
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    #[test]
+    fn rand_fixnum_limit_stream() {
+        // A positive Fixnum limit draws through `ulong_limited`, which
+        // must consume the generator exactly as CRuby's `rand_int` does
+        // (and as `Kernel#rand` and a Bignum limit do).
+        run_test(
+            r##"
+            srand(42); a = 20.times.map { Random.rand(7) }
+            srand(42); b = 20.times.map { rand(7) }
+            r = Random.new(3); c = [r.rand(1000), r.rand(2**70), r.rand(1), r.rand(2**62 - 1), r.rand(5)]
+            def e = (yield rescue "#{$!.class}: #{$!.message}")
+            [a, a == b, c, e { Random.rand(0) }, e { Random.rand(-3) }, e { Random.new(1).rand(-1) }]
+            "##,
+        );
+    }
 
     #[test]
     fn random() {

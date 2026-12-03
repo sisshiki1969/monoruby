@@ -2352,10 +2352,15 @@ impl RValue {
     }
 
     pub(super) fn new_hash_with_class_and_default(class_id: ClassId, default: Value) -> Self {
-        Self::new_hash_with_class(
-            class_id,
-            HashmapInner::new_with_default(RubyMap::default(), default),
-        )
+        // `Hash.new` / `Set.new` without a default: the empty inline form
+        // directly. Going through an empty `RubyMap` first and dropping it
+        // cost ~100 Ir of a 505 Ir `Hash.new`.
+        let inner = if default.is_nil() {
+            HashmapInner::default()
+        } else {
+            HashmapInner::new_with_default(RubyMap::default(), default)
+        };
+        Self::new_hash_with_class(class_id, inner)
     }
 
     pub(super) fn new_hash_with_class_and_default_proc(

@@ -129,9 +129,11 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         &["exception"],
         false,
     );
+    // `Float()` itself is Ruby (builtins/kernel.rb): a Float or an
+    // Integer argument returns there. Everything else lands here.
     globals.define_builtin_module_func_with_kw(
         kernel_class,
-        "Float",
+        "__float",
         kernel_float,
         1,
         1,
@@ -2443,9 +2445,10 @@ fn kernel_integer_inner(
     } else {
         None
     };
-    if base.is_some() && !matches!(arg0.unpack(), RV::String(_)) {
-        // With an explicit base only Strings (and #to_str convertibles)
-        // are acceptable.
+    // With an explicit base only Strings (and #to_str convertibles) are
+    // acceptable. Base 0 is "no base": `Integer(5, 0)` is 5, as CRuby's
+    // `rb_convert_to_integer` only checks the type for a nonzero base.
+    if matches!(base, Some(b) if b != 0) && !matches!(arg0.unpack(), RV::String(_)) {
         *hard = true;
         if let Some(s) = arg0.check_string_type(vm, globals)? {
             let s = s.as_rstring_inner();
@@ -10642,6 +10645,40 @@ mod tests {
         run_test_with_prelude(
             r#"Integer(o)"#,
             r#"class C; def to_int; 42; end; end; o = C.new"#,
+        );
+    }
+
+    #[test]
+    fn kernel_integer_base_zero() {
+        // Base 0 is "no base": only a nonzero base insists on a String.
+        run_test(
+            r##"
+            def e = (yield rescue "#{$!.class}: #{$!.message}")
+            [Integer(5, 0), Integer(5.7, 0), Integer("0x1A", 0), e { Integer(5, 10) },
+             e { Integer(nil, 0) }, e { Integer(Object.new, 0) }, Integer("12", 0, exception: false)]
+            "##,
+        );
+    }
+
+    #[test]
+    fn kernel_float_ruby_fast_path() {
+        // `Float()` is Ruby (builtins/kernel.rb): a Float or an Integer
+        // returns there, everything else goes to the native `__float`.
+        run_test(
+            r##"
+            def e = (yield rescue "#{$!.class}: #{$!.message}")
+            nan = Float::NAN
+            [Float(1.5), Float(3), Float(-2**70), Float(2**70), Float("1.5"), Float(" 1e3 "),
+             Float(Rational(1, 2)), Float(nan).equal?(nan), Float(1.5, exception: false),
+             Float(3, exception: false), Float("x", exception: false), Float(nil, exception: false),
+             e { Float("x") }, e { Float(nil) }, e { Float(1.5, exception: nil) },
+             e { Float(3, exception: 1) }, Kernel.Float(2), method(:Float).arity,
+             method(:Float).parameters]
+            "##,
+        );
+        run_test_with_prelude(
+            r#"Float(o)"#,
+            r#"class C; def to_f; 4.5; end; end; o = C.new"#,
         );
     }
 

@@ -60,11 +60,12 @@ class Integer
     self < 0
   end
 
-  # abs and magnitude are defined in Rust for correctness with BigInt edge cases
-  # def abs
-  #   self < 0 ? -self : self
-  # end
-  # alias magnitude abs
+  # Ruby so that the JIT inlines it: a native call costs ~100 Ir, this
+  # ~30. `-self` of the most negative Fixnum gives the Bignum 2**62.
+  def abs
+    self < 0 ? -self : self
+  end
+  alias magnitude abs
 
   def integer?
     true
