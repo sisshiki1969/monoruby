@@ -1046,20 +1046,47 @@ impl alloc::GC<RValue> for RValue {
     }
 }
 
-impl alloc::GCBox for RValue {
+impl RValue {
     ///
-    /// Free RValue slot.
+    /// Whether the payload of the object whose header word is *header*
+    /// may own memory outside its cell, or needs anything else done when
+    /// the object dies (an fstring leaves its table). `false` is a
+    /// promise that dropping the payload would do nothing; `true` only
+    /// sends the cell to [`Self::release_owned`], which is always right.
     ///
-    /// note that free() can be called for already free'd rvalue's, because slots in free list
-    /// are free'd in the next sweep phase once more.
-    ///
-    fn is_alive(&self) -> bool {
-        self.header.is_live()
+    #[inline(always)]
+    fn owns_memory(&self, header: u64) -> bool {
+        let ty = (header >> 16) as u8;
+        if ty < 64 && PLAIN_TYPE_MASK >> ty & 1 != 0 {
+            return false;
+        }
+        // SAFETY: each arm reads the union variant of the object's type.
+        unsafe {
+            if ty == ObjTy::ARRAY.0.get() {
+                // A view owns nothing, and neither does an inline buffer.
+                self.kind.array.owns_buffer()
+            } else if ty == ObjTy::STRING.0.get() {
+                header as u16 & FSTR_BIT != 0 || self.kind.string.owns_buffer()
+            } else if ty == ObjTy::HASH.0.get() {
+                // Inline pairs are plain Values (see `drop_hash_body`).
+                hash::flags_is_boxed((header >> 24) as u8)
+            } else if ty == ObjTy::STRUCT.0.get() {
+                self.kind.struct_inner.owns_buffer()
+            } else {
+                true
+            }
+        }
     }
 
-    fn free(&mut self) {
+    ///
+    /// [`alloc::GCBox::release`] for a cell that may own memory outside
+    /// itself: drop the payload by its type, and the ivar table.
+    ///
+    #[inline(never)]
+    fn release_owned(&mut self) -> bool {
+        // A LIVE flag over no type: not an object ([`Header::is_live`]).
         if !self.header.is_live() {
-            return;
+            return false;
         }
         // SAFETY: Type is verified via ty() before dropping. ManuallyDrop::drop is called only on
         // the union variant matching the object's actual type, ensuring proper cleanup.
@@ -1110,11 +1137,44 @@ impl alloc::GCBox for RValue {
                 ObjTy::ARITHMETIC_SEQUENCE => {
                     ManuallyDrop::drop(&mut self.kind.arithmetic_sequence)
                 }
+                // The plain types (`PLAIN_TYPES`), here for their ivar
+                // table only.
                 _ => {}
             }
-            self.set_next_none();
             self.var_table = None;
         }
+        true
+    }
+}
+
+impl alloc::GCBox for RValue {
+    ///
+    /// Free RValue slot.
+    ///
+    /// note that free() can be called for already free'd rvalue's, because slots in free list
+    /// are free'd in the next sweep phase once more.
+    ///
+    fn is_alive(&self) -> bool {
+        self.header.is_live()
+    }
+
+    #[inline(always)]
+    fn release(&mut self) -> bool {
+        // One read of the header word tells a free cell — a `next` link
+        // (cells are 64-byte aligned) or zero — from an object, and gives
+        // the object's type and flags.
+        let header = self.header.bits();
+        if header & 0b1 == 0 {
+            return false;
+        }
+        // Most dead cells own nothing outside themselves: no ivar table,
+        // and a payload that is plain words or still in its inline form.
+        // There is nothing to drop then, and no reason to leave the
+        // sweep's loop.
+        if self.var_table.is_none() && !self.owns_memory(header) {
+            return true;
+        }
+        self.release_owned()
     }
 
     fn next(&self) -> Option<std::ptr::NonNull<RValue>> {
@@ -3122,6 +3182,50 @@ struct Metadata {
     class: Option<ClassId>,
 }
 
+/// The types whose payload is plain words: nothing to drop, so the sweep
+/// releases such a cell (when it has no ivar table) without a call
+/// (`RValue::owns_memory`). A type belongs here only if the assertions
+/// below hold for its payload; leaving one out is always correct, it
+/// goes through `RValue::release_owned`.
+const PLAIN_TYPES: [ObjTy; 7] = [
+    ObjTy::OBJECT,
+    ObjTy::FLOAT,
+    ObjTy::RANGE,
+    ObjTy::PROC,
+    ObjTy::METHOD,
+    ObjTy::UMETHOD,
+    ObjTy::COMPLEX,
+];
+
+/// [`PLAIN_TYPES`] as a bit per `ObjTy` value.
+const PLAIN_TYPE_MASK: u64 = {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < PLAIN_TYPES.len() {
+        let ty = PLAIN_TYPES[i].0.get();
+        assert!(ty < 64);
+        mask |= 1 << ty;
+        i += 1;
+    }
+    mask
+};
+
+const _: () = {
+    assert!(!std::mem::needs_drop::<[Option<Value>; OBJECT_INLINE_IVAR]>());
+    assert!(!std::mem::needs_drop::<f64>());
+    assert!(!std::mem::needs_drop::<RangeInner>());
+    assert!(!std::mem::needs_drop::<ProcInner>());
+    assert!(!std::mem::needs_drop::<MethodInner>());
+    assert!(!std::mem::needs_drop::<UMethodInner>());
+    assert!(!std::mem::needs_drop::<ComplexInner>());
+    // `Header::bits`, and how `RValue::release` reads it.
+    assert!(std::mem::offset_of!(Metadata, ty_flags) == 3);
+    assert!(std::mem::align_of::<RValue>() >= 2);
+    assert!(std::mem::size_of::<Metadata>() == 8);
+    assert!(std::mem::size_of::<Header>() == 8);
+    assert!(std::mem::offset_of!(Metadata, flag) == 0);
+};
+
 // The C API layer's `rb_type` reads a cell's kind straight from this
 // header (`monoruby_capi/include/ruby/ruby.h`, `RB_MONORUBY_CELL_*`).
 const _: () = {
@@ -3166,6 +3270,14 @@ impl Header {
 
     fn is_live(&self) -> bool {
         unsafe { self.meta.flag & 0b1 == 1 && self.meta.ty.is_some() }
+    }
+
+    /// The header as one word, for the sweep ([`RValue::release`]).
+    #[inline(always)]
+    fn bits(&self) -> u64 {
+        // SAFETY: both fields of the union are eight initialized bytes
+        // (`Metadata` has no padding, asserted below).
+        unsafe { std::mem::transmute::<Header, u64>(*self) }
     }
 
     /// A copy of this header for a newborn object (`#dup` / `#clone` /
@@ -3430,5 +3542,166 @@ mod header_flag_tests {
         assert!(h.is_wb_armed(), "re-arming after set self-clean failed");
         assert!(h.is_old(), "barrier flips must not touch OLD");
         assert_eq!(h.age(), 0, "barrier flips must not touch the age");
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::alloc::GCBox;
+
+    /// Release *rv* as the sweep does a dead cell, and answer whether it
+    /// took the path without a call (nothing to drop). Checks on the way
+    /// that the cell reads as free afterwards, whatever its header then
+    /// holds: zero, or the link to the next free cell.
+    fn sweep(mut rv: RValue) -> bool {
+        let plain = rv.var_table.is_none() && !rv.owns_memory(rv.header.bits());
+        assert!(rv.release(), "an object must count as freed");
+        // The sweep's part: the header becomes the free list's link.
+        rv.set_next_none();
+        assert!(!rv.release(), "a free cell is not freed twice");
+        assert!(!rv.release_owned());
+        let mut other = RValue::new_invalid();
+        rv.set_next(&mut other);
+        assert!(!rv.release(), "a linked free cell is not freed twice");
+        assert!(!rv.release_owned());
+        plain
+    }
+
+    const BIG: usize = 8 << 20;
+
+    /// Build a cell owning a buffer of at least `BIG` bytes, release it,
+    /// and check that the buffer went back to the allocator. The bytes
+    /// are counted per thread (`alloc::thread_malloc_net`), so what the
+    /// other tests of this process allocate meanwhile does not show.
+    fn sweep_big(make: impl FnOnce() -> RValue) {
+        let before = crate::alloc::thread_malloc_net();
+        let rv = make();
+        let held = crate::alloc::thread_malloc_net();
+        assert!(
+            held - before >= BIG as isize,
+            "the cell owns {}",
+            held - before
+        );
+        assert!(!sweep(rv), "a cell owning {BIG} bytes took the plain path");
+        let left = crate::alloc::thread_malloc_net();
+        assert_eq!(left, before, "{} bytes leaked", left - before);
+    }
+
+    #[test]
+    fn cells_owning_nothing_are_released_in_place() {
+        let v = Value::integer(1);
+        assert!(sweep(RValue::new_object(OBJECT_CLASS)));
+        assert!(sweep(RValue::new_float(1.0e300)));
+        assert!(sweep(RValue::new_range(v, v, false)));
+        assert!(sweep(RValue::new_complex(
+            Real::from(1i64),
+            Real::from(2i64)
+        )));
+        // Payloads still in their inline form.
+        assert!(sweep(RValue::new_array(ArrayInner::from_slice(&[v, v, v]))));
+        assert!(sweep(RValue::new_array(ArrayInner::new())));
+        assert!(sweep(RValue::new_string_from_str("short")));
+        assert!(sweep(RValue::new_hash(RubyMap::default())));
+        assert!(sweep(RValue::new_struct_obj(
+            OBJECT_CLASS,
+            STRUCT_INLINE_SLOTS
+        )));
+    }
+
+    #[test]
+    fn cells_owning_memory_go_through_the_drop() {
+        let v = Value::integer(1);
+        assert!(!sweep(RValue::new_int128(1 << 100)));
+        assert!(!sweep(RValue::new_array(ArrayInner::from_slice(
+            &[v; ARRAY_INLINE_CAPA + 1]
+        ))));
+        assert!(!sweep(RValue::new_string(
+            "x".repeat(STRING_INLINE_CAP + 1)
+        )));
+        assert!(!sweep(RValue::new_struct_obj(
+            OBJECT_CLASS,
+            STRUCT_INLINE_SLOTS + 1
+        )));
+        // A Hash with a default is boxed from the start.
+        assert!(!sweep(RValue::new_hash_with_class_and_default(
+            HASH_CLASS, v
+        )));
+        // An ivar table makes any type own memory, a plain one too.
+        assert!(!sweep(RValue::new_object_with_ivar_capacity(
+            OBJECT_CLASS,
+            4
+        )));
+        let mut f = RValue::new_float(1.0e300);
+        f.var_table = Some(Box::new(MonoVec::with_capacity(4)));
+        assert!(!sweep(f));
+        // An fstring owns its table entry, whatever its length. (This
+        // one was never interned: `forget` finds nothing to remove.)
+        let mut s = RValue::new_string_from_str("short");
+        s.header.set_fstr();
+        assert!(!sweep(s));
+    }
+
+    #[test]
+    fn released_buffers_go_back_to_the_allocator() {
+        sweep_big(|| {
+            let mut bytes = Vec::with_capacity(BIG);
+            bytes.push(b'x');
+            RValue::new_bytes(bytes)
+        });
+        sweep_big(|| {
+            let mut elems = Vec::with_capacity(BIG / 8);
+            elems.push(Value::nil());
+            RValue::new_array(ArrayInner::from_vec(elems))
+        });
+        sweep_big(|| RValue::new_struct_obj(OBJECT_CLASS, BIG / 8));
+        sweep_big(|| RValue::new_object_with_ivar_capacity(OBJECT_CLASS, BIG / 8));
+    }
+
+    #[test]
+    fn the_sweep_links_exactly_the_unmarked_cells() {
+        // (cells of the word to sweep, mark bits). Cells 1 and 4 are
+        // marked; the last case sweeps a whole word, whose cells past
+        // the eighth are marked.
+        for (bit, map) in [(8, 0b0001_0010u64), (3, 0b0001_0010), (64, !0b1110_1101)] {
+            let mut cells: Vec<RValue> = (0..8).map(|_| RValue::new_object(OBJECT_CLASS)).collect();
+            // Cell 6 is on the previous cycle's free list: unmarked, and
+            // not an object.
+            cells[6].set_next_none();
+            let base = cells.as_mut_ptr();
+            let mut anchor = RValue::new_invalid();
+            let mut head = &mut anchor as *mut RValue;
+            let (mut linked, mut freed) = (0, 0);
+            crate::alloc::sweep_bits(bit, map, base, &mut head, &mut linked, &mut freed);
+            // The caller ends the list at the last cell linked.
+            // SAFETY: `head` is the anchor or one of `cells`.
+            unsafe { (*head).set_next_none() };
+
+            let dead: Vec<usize> = (0..bit.min(8)).filter(|i| map >> i & 1 == 0).collect();
+            let mut list = vec![];
+            let mut next = anchor.next();
+            while let Some(cell) = next {
+                // SAFETY: the list threads through `cells` only.
+                unsafe {
+                    list.push(cell.as_ptr().offset_from(base) as usize);
+                    next = cell.as_ref().next();
+                }
+            }
+            assert_eq!(list, dead, "bit {bit}");
+            assert_eq!(linked, dead.len());
+            assert_eq!(freed, dead.iter().filter(|i| **i != 6).count());
+            for (i, cell) in cells.iter().enumerate() {
+                assert_eq!(cell.is_alive(), !dead.contains(&i) && i != 6, "cell {i}");
+            }
+
+            // The forensics log names the same cells.
+            let mut log = vec![];
+            crate::alloc::log_swept(bit, map, base, &mut log);
+            let addrs: Vec<usize> = dead
+                .iter()
+                .map(|i| base.wrapping_add(*i) as usize)
+                .collect();
+            assert_eq!(log, addrs);
+        }
     }
 }

@@ -27,6 +27,15 @@ const _: () = assert!(STRUCT_INLINE_SLOTS == 5);
 #[repr(transparent)]
 pub struct StructInner(SmallVec<[Value; STRUCT_INLINE_SLOTS]>);
 
+impl StructInner {
+    /// Whether dropping the slots frees anything: only a spilled buffer
+    /// does. The sweep's test (`RValue::owns_memory`).
+    #[inline(always)]
+    pub(super) fn owns_buffer(&self) -> bool {
+        self.0.spilled()
+    }
+}
+
 impl alloc::GC<RValue> for StructInner {
     fn mark(&self, alloc: &mut Allocator<RValue>) {
         for v in self.0.iter() {

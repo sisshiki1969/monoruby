@@ -1054,4 +1054,124 @@ mod tests {
             "##,
         );
     }
+
+    /// A program that leaves garbage of every kind the sweep tells apart
+    /// (payload in the cell or outside it, an ivar table or none)
+    /// scattered among survivors of the same kinds, so that no page
+    /// dies whole. Everything is alive when it ends: `keep` holds one
+    /// object in four, and `all = nil` kills the rest together.
+    fn mixed_garbage(rounds: usize) -> String {
+        format!(
+            r##"
+            SweepS = Struct.new(:a, :b)
+            SweepL = Struct.new(:a, :b, :c, :d, :e, :f, :g, :h)
+            class SweepP
+              def initialize(i) = @i = i
+              def v = @i
+            end
+            class SweepQ
+              def initialize(i)
+                @a = @b = @c = @d = @e = @f = @g = @h = i
+              end
+              def v = @a + @h
+            end
+            make = [
+              ->(i) {{ SweepP.new(i) }},
+              ->(i) {{ SweepQ.new(i) }},
+              ->(i) {{ i * 1.0e200 }},
+              ->(i) {{ (i..i + 2) }},
+              ->(i) {{ proc {{ i }} }},
+              ->(i) {{ i.method(:+) }},
+              ->(i) {{ i.method(:+).unbind }},
+              ->(i) {{ Complex(i, 1) }},
+              ->(i) {{ Rational(i, 7) }},
+              ->(i) {{ (1 << 80) + i }},
+              ->(i) {{ [i, i] }},
+              ->(i) {{ Array.new(12, i) }},
+              ->(i) {{ Array.new(12, i)[2, 8] }},
+              ->(i) {{ "s#{{i}}" }},
+              ->(i) {{ "a long string #{{i}} " * 4 }},
+              ->(i) {{ ("a long string #{{i}} " * 4)[3, 50] }},
+              ->(i) {{ {{ a: i }} }},
+              ->(i) {{ {{ a: i, b: i, c: i, d: i, e: i }} }},
+              ->(i) {{ {{ "key#{{i}}" => i }} }},
+              ->(i) {{ SweepS.new(i, i) }},
+              ->(i) {{ SweepL.new(i, i, i, i, i, i, i, i) }},
+              ->(i) {{ o = Object.new; o.instance_variable_set(:@extra, i); o }},
+            ]
+            keep = []
+            all = []
+            {rounds}.times do |i|
+              make.each_with_index do |m, k|
+                o = m.(i)
+                all << o
+                keep << o if (i + k) % 4 == 0
+              end
+            end
+            "##
+        )
+    }
+
+    #[test]
+    fn the_sweep_spares_the_survivors_of_every_kind() {
+        // The allocator sweeps the pages as the loop below asks for
+        // cells, and reuses what it frees: a cell released by mistake
+        // would be overwritten under its holder.
+        let rounds = if cfg!(feature = "gc-stress") {
+            60
+        } else {
+            2_000
+        };
+        let code = mixed_garbage(rounds)
+            + r##"
+            all = nil
+            GC.start(immediate_sweep: false)
+            junk = nil
+            150_000.times { |i| junk = [i, i.to_s] }
+            GC.start
+            keep.map { |o|
+              case o
+              when Proc then o.call
+              when Method then o.call(1)
+              when UnboundMethod then o.name
+              when SweepP, SweepQ then o.v
+              when Struct then o.to_a
+              when Hash, Array, String, Numeric, Range then o
+              else o.instance_variable_get(:@extra)
+              end
+            }.inspect.bytes.sum
+            "##;
+        run_test_once(&code);
+    }
+
+    #[test]
+    fn the_sweep_counts_the_dead_of_every_kind() {
+        let rounds = if cfg!(feature = "gc-stress") {
+            60
+        } else {
+            2_000
+        };
+        let mut globals = crate::Globals::new_test();
+        let res = globals.run(
+            mixed_garbage(rounds)
+                + r##"
+                before = GC.stat(:total_freed_objects)
+                all = nil
+                GC.start(immediate_sweep: false)
+                before
+                "##,
+            std::path::Path::new("."),
+        );
+        let before = res.unwrap().try_fixnum().unwrap() as usize;
+        crate::alloc::ALLOC.with(|a| {
+            let mut a = a.borrow_mut();
+            // Whatever part of the sweep the allocator has not done yet.
+            a.complete_sweep();
+            assert!(!a.garbage_pending());
+            // Three of four objects of each of the 22 kinds died in that
+            // collection, among survivors, and not before it.
+            let freed = a.total_freed() - before;
+            assert!(freed >= rounds * 22 * 3 / 4, "freed {freed}");
+        });
+    }
 }
