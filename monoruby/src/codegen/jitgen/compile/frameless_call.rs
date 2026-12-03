@@ -212,9 +212,11 @@ const FRAMELESS_CHAIN_BUDGET: usize = 160;
 /// Can the call `callid` to *iseq_id* be tried frameless?
 ///
 /// The callee must be a plain method — no outer frame, no block
-/// parameter, required positionals only, no exception handler — small, and built only of instructions that need no frame of their own.
-/// The call site must pass exactly those positionals, and at most a
-/// literal block (see "Iterators" above).
+/// parameter, required and optional positionals only, no exception
+/// handler — small, and built only of instructions that need no frame of
+/// their own. The call site must pass every required positional and any
+/// number of the optional ones, and at most a literal block (see
+/// "Iterators" above).
 ///
 pub(super) fn eligible(
     store: &Store,
@@ -228,7 +230,7 @@ pub(super) fn eligible(
     iseq.outer.is_none()
         && callee_shape_ok(store, func_id, iseq_id, true)
         && call_site_ok(store, func_id, callid, true, true)
-        && cs.pos_num == func.req_num()
+        && (func.req_num()..=func.reqopt_num()).contains(&cs.pos_num)
         && body_ok(store, iseq_id, false, cs.block_fid.is_some())
 }
 
@@ -256,18 +258,20 @@ pub(super) fn yield_eligible(
 /// The callee's parameter list and body shape: no block parameter,
 /// required positionals only, no exception handler, small.
 ///
-/// With *keywords*, named keyword parameters (required or with a
-/// default) are allowed too: the call site binds them from its literal
-/// keywords as plain slot stores (`fill_window`), and the specialized
-/// entry knows statically which ones were given (`LinkMode::from_caller`
-/// binds a missing one `None`), so the body's `CheckLocal` prologue is a
-/// static branch. A `**kwrest` would need a `Hash`, and stays framed.
+/// With *keywords* (a method, not a block), optional positionals and
+/// named keyword parameters (required or with a default) are allowed
+/// too: the call site binds them as plain slot stores (`fill_window`),
+/// and the specialized entry knows statically which ones were given
+/// (`LinkMode::from_caller` binds a missing one `None`), so the body's
+/// `CheckLocal` prologue is a static branch and only the defaults this
+/// call site needs are compiled. A `**kwrest` would need a `Hash`, and
+/// stays framed.
 fn callee_shape_ok(store: &Store, func_id: FuncId, iseq_id: ISeqId, keywords: bool) -> bool {
     let iseq = &store[iseq_id];
     let func = &store[func_id];
     !(iseq.block_param().is_some()
         || (!keywords && !func.meta().is_simple())
-        || func.opt_num() != 0
+        || (!keywords && func.opt_num() != 0)
         || func.post_num() != 0
         || func.is_rest()
         || func.kw_rest().is_some()
@@ -853,8 +857,9 @@ impl AbstractState {
 
     ///
     /// The window counterpart of `set_arguments` for the one call shape a
-    /// frameless callee accepts (`eligible`): `self` and the required
-    /// positionals, plus the header when the compiled body reads it
+    /// frameless callee accepts (`eligible`): `self`, the positionals
+    /// given and a `None` for each optional one left out, the keywords,
+    /// plus the header when the compiled body reads it
     /// (*reads_header*, `AsmIr::reads_frame_header`; a materializing exit
     /// writes the header itself, so nothing else needs it). Same order as
     /// `set_arguments`: the GP-pool residents go straight to their slots
@@ -875,9 +880,11 @@ impl AbstractState {
         let callee = &store[callee_fid];
         let callsite = &store[callid];
         let args = callsite.args;
-        let req = callee.req_num();
+        // The positionals given: every required one and a prefix of the
+        // optional ones (`eligible`).
+        let req = callsite.pos_num;
         debug_assert_eq!(delta % 8, 0);
-        debug_assert_eq!(callsite.pos_num, req);
+        debug_assert!((callee.req_num()..=callee.reqopt_num()).contains(&req));
         // The callee's slot `s` as this frame's pseudo slot; the header
         // words are the (negative) slots above `self`.
         let window = |s: i32| SlotId((s + delta / 8) as u16);
@@ -937,6 +944,14 @@ impl AbstractState {
             if let Some(src) = self.take_virtual(slot) {
                 self.discard_dead_elements(src, slot);
             }
+        }
+        // An optional positional the call site leaves out gets the `None`
+        // (0) its default prologue tests for, as a missing keyword does
+        // below: bound `None` in the callee's entry too, so the prologue
+        // is static, but a materializing exit before the default is
+        // assigned must find the frame the interpreter would have built.
+        for i in req..callee.reqopt_num() {
+            ir.push(AsmInst::U64ToStack(0, window(1 + i as i32)));
         }
         // The keyword parameters, from the call site's literal keywords
         // (`set_arguments`'s keyword fill). A constant is not stored, as
