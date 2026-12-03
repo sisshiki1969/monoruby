@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-8d24d865.js";
+            window.path_to_searchindex_js = "../../searchindex-a1f8385b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -345,7 +345,7 @@ Broken は <code>iter_char_bytes</code> を歩く。</li>
 <code>value/rvalue/fstring.rs</code> の <code>FstringTable</code>（<code>vm::FSTRINGS</code>）が持つ。
 プールに入る String もキーのコピーもここに登録され、プールはそのうち
 リテラルと <code>-str</code> の分を root として握るだけになる。テーブルは mark されず、
-エントリはセルが解放されるとき（<code>RValue::free</code> の STRING 腕が <code>FSTR_BIT</code> を
+エントリはセルが解放されるとき（<code>RValue::release_owned</code> の STRING 腕が <code>FSTR_BIT</code> を
 見て <code>fstring::forget</code>）に外す。全ての死んだセルは <code>free</code> を通るので、
 テーブルが解放済みのセルを指すことは無い。</p>
 <p>キーは内容（バイト列 + エンコーディング）の 64 ビット Fx ハッシュそのもので、

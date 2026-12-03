@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-8d24d865.js";
+            window.path_to_searchindex_js = "searchindex-a1f8385b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -5881,12 +5881,37 @@ res = src.flat_map { |rf, gf, bf| (0...64).map { |i| [i * rf, i * gf, i * bf] } 
 GC のトリガー(ページ圧)の進み方は以前の一括スイープと変わらない。JIT のインライン
 割り当て(フリーリスト pop → カレントページのバンプ)はそのままで、フリーリストが
 空のときの実行時フォールバックがスイープを進める。</p>
-<p>各ページのスイープは <code>mark_bits</code> を 64 ビット単位で走査し(<code>sweep_bits</code>)、未マーク
-セルを <code>free()</code>(型に応じて <code>ManuallyDrop::drop</code>;<code>rvalue.rs</code>)してフリーリストに
-連結する。<code>trailing_ones</code> でマーク済みの連続領域を一気に飛ばす。<code>free()</code> は
-多重呼び出しに耐える(<code>is_live()</code> を先頭で確認)。前サイクルのフリーリスト上のセルは
-もう一度 free されるため。<code>total_freed_objects</code> は <code>free()</code> の前にヘッダが生きていた
-セルだけを数える。</p>
+<p>各ページのスイープは <code>mark_bits</code> を 64 ビット単位で読み、ビットを反転して<strong>未マークの
+セルだけ</strong>を <code>trailing_zeros</code> で順にたどる(<code>sweep_bits</code>)。セルごとに <code>release()</code>
+(<code>rvalue.rs</code>)を呼んでからフリーリストに連結する。連結は「1 つ前のセルのヘッダに
+このセルのアドレスを書く」1 回の書き込みで、最後のセルだけ呼び出し側がリストの
+終端(またはそれまでのリスト)につなぐ。</p>
+<p><code>release()</code> はセルが持っているものを捨て、セルがオブジェクトだったかどうかを返す
+(ヘッダは書き換えない。連結が上書きする)。ヘッダを 1 回読めば、空きセル(<code>next</code>
+ポインタか 0。どちらも最下位ビットが 0)かオブジェクトかが分かり、型とフラグも
+同じ語から取れる。前サイクルのフリーリスト上のセルはもう一度通るが、ここで <code>false</code>
+を返して連結し直されるだけである。<code>total_freed_objects</code> は <code>true</code> の数を数える。</p>
+<p>死んだセルの大半はセルの外に何も持たない。ivar 表が無く、ペイロードが</p>
+<ul>
+<li>ただの語である型(<code>PLAIN_TYPES</code>:OBJECT / FLOAT / RANGE / PROC / METHOD / UMETHOD /
+COMPLEX。ペイロードが <code>needs_drop</code> でないことを const アサートで固定している)、</li>
+<li>まだインライン形の Array / String / Struct / Hash(Array と String はビューも含む。
+String は fstring でないこと)</li>
+</ul>
+<p>のどちらかなら、ドロップしても何も起きないので、<code>release()</code> はループの中で <code>true</code> を
+返して終わる(<code>RValue::owns_memory</code>)。それ以外だけが関数呼び出し
+(<code>RValue::release_owned</code>、型に応じた <code>ManuallyDrop::drop</code> と ivar 表の解放)に進む。
+<code>owns_memory</code> が <code>true</code> を返しすぎても遅くなるだけで正しい。rubykon では死んだセル
+545 万個のうち呼び出しに進むのは約 6% で、スイープの命令数は 4.03 億 → 2.6 億に
+なった。</p>
+<p>ただしスイープの時間を決めているのは命令数ではなく<strong>キャッシュミス</strong>である。死んだ
+セルは死んでから誰にも読まれていないので、そのヘッダの行はほぼキャッシュに無い
+(rubykon では <code>sweep_page</code> だけでプログラム全体の D1 読み込みミスの 25%)。上の
+命令数の削減だけでは壁時計は変わらなかった。そこで <code>sweep_page</code> は、次のビットマップ語の
+未マークセルを 1 語先行してプリフェッチする(<code>prefetch_dead</code>)。ビットマップが
+次に触るセルのアドレスを先に教えてくれるので、ミスが今の語の処理と重なる。距離は
+1 語が最良だった(スイープ時間:lee 67 → 54 ms、rubykon 277 → 259 ms。2〜8 語先では
+効果が減る)。</p>
 <p>未スイープのページには <code>Page::sweep_pending</code> が立つ。その上の未マークセルは
 「死んでいるがヘッダはまだ生きている」ので、次の 3 か所が遅延を意識する。</p>
 <ul>
@@ -5902,7 +5927,7 @@ GC のトリガー(ページ圧)の進み方は以前の一括スイープと変
 <code>forget</code> が走る)ので、表の borrow を持ったまま割り当ててはいけない(<code>intern</code> は
 <code>make()</code> を borrow の外で呼ぶ)。</li>
 </ul>
-<p>ドロップ(<code>RValue::free</code>)が任意の割り当ての中で走るようになった点は、C 拡張の dfree
+<p>ドロップ(<code>RValue::release</code>)が任意の割り当ての中で走るようになった点は、C 拡張の dfree
 を割り当ての中で走らせる CRuby と同じ制約である。ドロップの中で割り当てや他の
 オブジェクトへのアクセスをしてはいけない(一括スイープでも既に同じ制約があった)。</p>
 <p><code>GC.start(immediate_sweep: true)</code>(既定)は収集の後に <code>complete_sweep</code> を呼び、
@@ -5943,7 +5968,7 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 <li>バッファの末尾 1 ワードに wrapper の <code>Value</code> を置く(LFP_OUTER の 1 つ上)。
 <code>Lfp::mark</code> はそれを辿って wrapper をマークし、wrapper の <code>mark</code> が
 フレームの中身(<code>mark_contents</code>)をマークする。</li>
-<li>フレームに到達できなくなれば、スイープが wrapper の <code>free()</code> でバッファを解放する。</li>
+<li>フレームに到達できなくなれば、スイープが wrapper の <code>release()</code> でバッファを解放する。</li>
 </ul>
 <hr>
 <h2 id="11-malloc-連動トリガ外部バッファ圧"><a class="header" href="#11-malloc-連動トリガ外部バッファ圧">11. malloc 連動トリガ(外部バッファ圧)</a></h2>
@@ -11668,7 +11693,7 @@ Broken は <code>iter_char_bytes</code> を歩く。</li>
 <code>value/rvalue/fstring.rs</code> の <code>FstringTable</code>（<code>vm::FSTRINGS</code>）が持つ。
 プールに入る String もキーのコピーもここに登録され、プールはそのうち
 リテラルと <code>-str</code> の分を root として握るだけになる。テーブルは mark されず、
-エントリはセルが解放されるとき（<code>RValue::free</code> の STRING 腕が <code>FSTR_BIT</code> を
+エントリはセルが解放されるとき（<code>RValue::release_owned</code> の STRING 腕が <code>FSTR_BIT</code> を
 見て <code>fstring::forget</code>）に外す。全ての死んだセルは <code>free</code> を通るので、
 テーブルが解放済みのセルを指すことは無い。</p>
 <p>キーは内容（バイト列 + エンコーディング）の 64 ビット Fx ハッシュそのもので、
