@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-efc0fca7.js";
+            window.path_to_searchindex_js = "searchindex-b700cdfd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -1949,7 +1949,7 @@ move-only generator closure. An <code>LInst</code> is built, encoded once and dr
 <tr><td>GC / ivars</td><td><code>WriteBarrier</code>, <code>IvarTyCheck</code>, <code>IvarUnset</code>, <code>NilIfZero</code></td></tr>
 <tr><td>Guards (carry a side-exit label)</td><td><code>GuardClass</code>, <code>GuardClassIn</code>, <code>BrClassNe</code>, <code>BrClassNotIn</code>, <code>KindOfConst</code>, <code>ClassInToBool</code>, <code>GuardArrayTy</code>, <code>GuardFrozen</code>, <code>GuardConstBaseClass</code>, <code>GuardConstVersion</code>, <code>GuardCapture</code>, <code>BrIfNotCaptured</code>, <code>CheckBOP</code></td></tr>
 <tr><td>Integer arithmetic</td><td><code>IntegerBinOp</code>, <code>IntegerBinOpImm</code>, <code>IntegerDouble</code>, <code>IntegerSucc</code>, <code>FixnumNeg</code>, <code>FixnumBitNot</code></td></tr>
-<tr><td>Floating point</td><td><code>FprMove</code>, <code>F64ToFpr</code>, <code>FixnumToFpr</code>, <code>FprToStack</code>, <code>FprSwap</code>, <code>FloatToFpr</code>, <code>I64ToBoth</code>, <code>FloatBinOp</code>, <code>FloatUnOp</code>, <code>MathSqrt</code>, <code>FloatCmp</code>, <code>FloatCmpFlags</code>, <code>FloatCondBr</code>, <code>FprSave</code>, <code>FprRestore</code>, <code>CFunc_F_F</code>, <code>CFunc_FF_F</code>, <code>FloatRetStore</code>, <code>FloatRetLoad</code>, <code>FloatArgMove</code></td></tr>
+<tr><td>Floating point</td><td><code>FprMove</code>, <code>F64ToFpr</code>, <code>FixnumToFpr</code>, <code>FprToStack</code>, <code>FprSwap</code>, <code>FloatToFpr</code>, <code>I64ToBoth</code>, <code>FloatBinOp</code>, <code>FloatBinOpImm</code>, <code>FloatUnOp</code>, <code>MathSqrt</code>, <code>FloatCmp</code>, <code>FloatCmpImm</code>, <code>FloatCmpFlags</code>, <code>FloatCmpFlagsImm</code>, <code>FloatCondBr</code>, <code>FprSave</code>, <code>FprRestore</code>, <code>CFunc_F_F</code>, <code>CFunc_FF_F</code>, <code>FloatRetStore</code>, <code>FloatRetLoad</code>, <code>FloatArgMove</code></td></tr>
 <tr><td>Control</td><td><code>HandleError</code>, <code>InlineRet</code>, <code>MethodRet</code>, <code>ChainExit</code>, <code>SideExit { kind }</code>, <code>DeoptTrampoline</code> (x86-64 <code>deopt</code> builds)</td></tr>
 <tr><td>Ordering pseudo-ops</td><td><code>SelectPage</code>, <code>BindLabel</code>, <code>SourcePos</code></td></tr>
 <tr><td>Carrier</td><td><code>Inline(InlineProcedure)</code></td></tr>
