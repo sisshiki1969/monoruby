@@ -66,6 +66,38 @@ module Gem
     (__monoruby_rubygems_default_path + host.reject(&:empty?)).uniq
   end
 
+  class << self
+    alias_method :__monoruby_rubygems_load_path_insert_index, :load_path_insert_index
+  end
+
+  ##
+  # Where activated gems' paths go in `$LOAD_PATH`, and the end of the
+  # prefix whose files beat a default gem in `Kernel#require` ("-I beats a
+  # default gem"). rubygems takes the first entry tagged
+  # `@gem_prelude_index` (sitelibdir). On CRuby everything before it came
+  # from `-I` / `RUBYLIB`, and the stdlib (rubylibdir) sits after it.
+  # monoruby's own `lib/`, `lib/<arch>` and `ext/` stand where rubylibdir
+  # stands, but come first (ahead of the host's site_ruby, which can hold
+  # a `gem update --system`'s rubygems) and untagged (ruby/spec wants
+  # nothing before sitelibdir tagged). Counting them as `-I` dirs made
+  # `require "json"` load the vendored `json.rb` without activating the
+  # json gem a dependency (activesupport's `json >= 0`) asked for. The
+  # next `require "json/ext/parser"` then activated json 3.x and took its
+  # `parser.so` / `generator.so`, mixing two versions. So the index is
+  # the first of monoruby's own directories, as rubylibdir's is on CRuby.
+  def self.load_path_insert_index
+    index = __monoruby_rubygems_load_path_insert_index
+    # This file is `<root>/{stub,lib}/rubygems/defaults/operating_system.rb`.
+    root = File.expand_path("../../..", __dir__)
+    own = [
+      File.join(root, "lib"),
+      File.join(root, "lib", RbConfig::CONFIG["arch"]),
+      File.join(root, "ext"),
+    ]
+    own_index = $LOAD_PATH.index { |path| own.include?(File.expand_path(path)) }
+    own_index && own_index < index ? own_index : index
+  end
+
   ##
   # `--user-install` is kept apart from CRuby's user gems for the same
   # reason: `monoruby` in place of the engine name (`ruby`).

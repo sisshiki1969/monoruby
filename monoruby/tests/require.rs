@@ -609,3 +609,75 @@ fn loaded_features_lists_a_file_after_its_requires() {
         "#,
     );
 }
+
+// monoruby's own `lib/`, `lib/<arch>` and `ext/` stand where CRuby's
+// rubylibdir stands, so rubygems must not count them among the `-I` dirs
+// that "beat a default gem" (`Gem.load_path_insert_index`, overridden in
+// `stdlib/rubygems/defaults/operating_system.rb`). It did: `require
+// "json"` then loaded the vendored `json.rb` without activating the json
+// gem a dependency asked for, and the next `require "json/ext/parser"`
+// activated json 3.x mid-load and mixed the two versions.
+#[test]
+fn monoruby_lib_is_not_an_include_dir_for_rubygems() {
+    let dir = std::env::temp_dir().join(format!("monoruby-insert-index-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_monoruby"))
+        .arg("-I")
+        .arg(&dir)
+        .arg("-e")
+        .arg(
+            r#"
+            require "rubygems"
+            i = Gem.load_path_insert_index
+            p [$LOAD_PATH[0...i] == [$LOAD_PATH[0]], File.basename($LOAD_PATH[i])]
+            "#,
+        )
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"[true, "lib"]"#);
+}
+
+// An absolute `require` of `<$LOAD_PATH entry>/<feature>` resolves like
+// the bare feature when monoruby has a stand-in for it: bootsnap turns
+// every `require` into an absolute one, by `$LOAD_PATH` order, so without
+// this a gem's own Ruby half (a precompiled sqlite3 gem's `sqlite3.rb`,
+// json's `json/ext/parser.rb`) got past the stub pin.
+#[test]
+fn absolute_require_of_a_stand_in_name_gets_the_stand_in() {
+    let dir = std::env::temp_dir().join(format!("monoruby-abs-stand-in-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("strscan.rb"), "raise 'not the stand-in'\n").unwrap();
+    std::fs::write(dir.join("mrb_plain.rb"), "MRB_PLAIN = 1\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_monoruby"))
+        .arg("-I")
+        .arg(&dir)
+        .arg("-e")
+        .arg(
+            r#"
+            dir = $LOAD_PATH[0]
+            r = [require(File.join(dir, "strscan")), require("strscan"),
+                 StringScanner.new("ab").scan(/a/),
+                 require(File.join(dir, "mrb_plain")), MRB_PLAIN,
+                 $LOADED_FEATURES.any? { _1.start_with?(dir) && _1.end_with?("/strscan.rb") }]
+            p r
+            "#,
+        )
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"[true, false, "a", true, 1, false]"#
+    );
+}
