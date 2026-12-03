@@ -9439,10 +9439,17 @@ rb_thread_register_exiting(void)
 
 /* ---- rb_fdset_t ------------------------------------------------------ */
 
+/* The bytes of a set that holds descriptors `0 .. count - 1`: CRuby's
+ * `howmany(count, NFDBITS)` words, never less than a plain fd_set. A set's
+ * buffer always holds at least `fdset_bytes(fds->maxfd)` bytes, so this is
+ * what rb_fd_zero clears and rb_thread_fd_select copies. (It once took a
+ * count but rounded as for an index, one word more than `fdset_resize`
+ * had allocated whenever `maxfd` was a multiple of 64: past FD_SETSIZE,
+ * those calls wrote 8 bytes beyond the buffer, #2376.) */
 static size_t
-fdset_bytes(int maxfd)
+fdset_bytes(int count)
 {
-    size_t words = ((size_t)maxfd + NFDBITS) / NFDBITS;
+    size_t words = ((size_t)(count < 0 ? 0 : count) + NFDBITS - 1) / NFDBITS;
     size_t n = words * sizeof(fd_mask);
     return n < sizeof(fd_set) ? sizeof(fd_set) : n;
 }
@@ -9471,10 +9478,11 @@ rb_fd_zero(rb_fdset_t *fds)
         memset(fds->fdset, 0, fdset_bytes(fds->maxfd));
 }
 
+/* Make room for descriptor `n` (an index, so `n + 1` descriptors). */
 static void
 fdset_resize(int n, rb_fdset_t *fds)
 {
-    size_t m = fdset_bytes(n);
+    size_t m = fdset_bytes(n + 1);
     size_t o = fdset_bytes(fds->maxfd);
     if (m > o) {
         fd_set *p = realloc(fds->fdset, m);

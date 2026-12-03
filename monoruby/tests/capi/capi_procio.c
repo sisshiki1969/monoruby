@@ -345,6 +345,79 @@ cloexec(VALUE self)
     return out;
 }
 
+/* rb_fdset_t past FD_SETSIZE, at the word boundaries (#2376). The
+ * layer once sized a set for `maxfd` one word larger than it had
+ * allocated whenever `maxfd` was a multiple of 64, so rb_fd_zero, the
+ * rb_fd_set that followed and rb_thread_fd_select wrote 8 bytes past
+ * the buffer. A block allocated right behind each set makes such a
+ * write corrupt the heap (glibc aborts on its free). */
+static VALUE
+fdsets(VALUE self)
+{
+    static const int fds[] = {3, 63, 64, 1023, 1024, 1087, 1088, 1150, 1151, 1152, 2047};
+    VALUE out = rb_ary_new();
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+        int fd = fds[i];
+        rb_fdset_t a, b;
+        rb_fd_init(&a);
+        rb_fd_init(&b);
+        rb_fd_set(fd, &a);
+        void *behind = malloc(64);
+        memset(behind, 0x5a, 64);
+        rb_fd_zero(&a);
+        rb_fd_set(fd, &a);
+        rb_fd_set(fd + 1, &a);
+        rb_fd_dup(&b, &a);
+        rb_fd_clr(fd, &a);
+        VALUE row = rb_ary_new();
+        rb_ary_push(row, INT2FIX(fd));
+        rb_ary_push(row, rb_fd_isset(fd, &a) ? Qtrue : Qfalse);
+        rb_ary_push(row, rb_fd_isset(fd + 1, &a) ? Qtrue : Qfalse);
+        rb_ary_push(row, rb_fd_isset(fd - 1, &a) ? Qtrue : Qfalse);
+        rb_ary_push(row, rb_fd_isset(fd, &b) ? Qtrue : Qfalse);
+        rb_ary_push(row, rb_fd_isset(fd + 1, &b) ? Qtrue : Qfalse);
+        rb_ary_push(row, rb_fd_isset(fd + 2, &b) ? Qtrue : Qfalse);
+        rb_ary_push(out, row);
+        free(behind);
+        rb_fd_term(&a);
+        rb_fd_term(&b);
+    }
+    /* select(2) over descriptors 1150 and 1151, so `max` is 1152 (a
+     * multiple of 64): a pipe with a byte in it, readable and writable.
+     * Skipped (on both interpreters alike) where the descriptor limit
+     * does not reach that far. */
+    int p[2];
+    if (pipe(p) != 0)
+        return out;
+    int r = dup2(p[0], 1150), w = dup2(p[1], 1151);
+    close(p[0]);
+    close(p[1]);
+    if (r != 1150 || w != 1151) {
+        if (r >= 0) close(r);
+        if (w >= 0) close(w);
+        rb_ary_push(out, ID2SYM(rb_intern("select_skipped")));
+        return out;
+    }
+    if (write(w, "x", 1) != 1)
+        rb_sys_fail("write");
+    rb_fdset_t rs, ws;
+    rb_fd_init(&rs);
+    rb_fd_init(&ws);
+    rb_fd_set(r, &rs);
+    void *behind = malloc(64);
+    rb_fd_set(w, &ws);
+    struct timeval tv = {0, 0};
+    int n = rb_thread_fd_select(w + 1, &rs, &ws, NULL, &tv);
+    rb_ary_push(out, rb_ary_new_from_args(3, INT2FIX(n), rb_fd_isset(r, &rs) ? Qtrue : Qfalse,
+                                          rb_fd_isset(w, &ws) ? Qtrue : Qfalse));
+    free(behind);
+    rb_fd_term(&rs);
+    rb_fd_term(&ws);
+    close(r);
+    close(w);
+    return out;
+}
+
 /* GC */
 
 static VALUE
@@ -533,6 +606,7 @@ Init_capi_procio(void)
     rb_define_module_function(m, "io_get_open_file", io_get_open_file, 1);
     rb_define_module_function(m, "io_open_descriptor", io_open_descriptor, 1);
     rb_define_module_function(m, "cloexec", cloexec, 0);
+    rb_define_module_function(m, "fdsets", fdsets, 0);
     rb_define_module_function(m, "gc_misc", gc_misc, 0);
     rb_define_module_function(m, "latest_gc_info", latest_gc_info, 1);
     rb_define_module_function(m, "finalizers", finalizers, 3);
