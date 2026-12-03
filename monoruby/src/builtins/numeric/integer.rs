@@ -172,9 +172,11 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(INTEGER_CLASS, "eql?", eql_, 1);
     // `abs` / `magnitude` are Ruby (builtins/integer.rb).
     globals.define_builtin_func_with(INTEGER_CLASS, "pow", pow, 1, 2, false);
-    globals.define_builtin_func_with(INTEGER_CLASS, "floor", int_floor, 0, 1, false);
-    globals.define_builtin_func_with(INTEGER_CLASS, "ceil", int_ceil, 0, 1, false);
-    globals.define_builtin_func_with(INTEGER_CLASS, "truncate", int_truncate, 0, 1, false);
+    // `floor` / `ceil` / `truncate` are Ruby (builtins/integer.rb): with
+    // no digit count they are the receiver, and a count comes here.
+    globals.define_private_builtin_func(INTEGER_CLASS, "__floor", int_floor, 1);
+    globals.define_private_builtin_func(INTEGER_CLASS, "__ceil", int_ceil, 1);
+    globals.define_private_builtin_func(INTEGER_CLASS, "__truncate", int_truncate, 1);
     // Any keyword is taken (`kw_rest`): `int_round` returns the receiver
     // before it looks at them when no digit count is given.
     globals.define_builtin_func_with_kw(INTEGER_CLASS, "round", int_round, 0, 1, false, &[], true);
@@ -1922,6 +1924,21 @@ fn format_bigint_base(n: &BigInt, base: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integer_floor_ceil_truncate_ruby() {
+        // The receiver itself with no digit count; a count goes to the
+        // native `__floor` & co.
+        run_test(
+            r##"
+            def e = (yield rescue "#{$!.class}: #{$!.message} #{$!.backtrace_locations.first.label}")
+            xs = [0, 1234, -1234, 2**62 - 1, -(2**62), 2**70, -(2**70)]
+            r = xs.map { |x| [x.floor, x.ceil, x.truncate, x.floor(-2), x.ceil(-2), x.truncate(-2), x.floor(2)] }
+            r << [e { 5.floor(nil) }, e { 5.ceil("x") }, e { 5.truncate(1, 2) }, 5.floor(1.5), 5.method(:ceil).arity]
+            r
+            "##,
+        );
+    }
+
     #[test]
     fn integer_abs_ruby() {
         // `abs` / `magnitude` are Ruby (builtins/integer.rb).
