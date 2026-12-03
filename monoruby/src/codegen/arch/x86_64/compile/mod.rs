@@ -1114,34 +1114,6 @@ impl Codegen {
                 self.fpr_restore(using_fpr);
                 self.store_fpr_into_xmm(dst, base);
             }
-            // Speculated-unboxed outer local (doc/chain_deopt.md §5 step 5):
-            // one f64 move against the speculating frame's FP save/spill
-            // area, `[rbp + offset + disp]` (offset pre-resolved by the
-            // DynVarOffset pass), through the xmm0 scratch.
-            LInst::LoadDynVarSpecF {
-                offset,
-                disp,
-                dst,
-                base,
-            } => {
-                let off = offset as i32 + disp - fdisp();
-                monoasm!( &mut self.jit,
-                    vmovq xmm0, [rbp + (off)];
-                );
-                self.store_fpr_into_xmm(dst, base);
-            }
-            LInst::StoreDynVarSpecF {
-                offset,
-                disp,
-                src,
-                base,
-            } => {
-                let off = offset as i32 + disp - fdisp();
-                self.load_fpr_into_xmm0(src, base);
-                monoasm!( &mut self.jit,
-                    vmovq [rbp + (off)], xmm0;
-                );
-            }
             LInst::GuardCapture { deopt } => self.guard_capture(&deopt),
             LInst::BrIfNotCaptured { dest } => {
                 monoasm! { &mut self.jit,
