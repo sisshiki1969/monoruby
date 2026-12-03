@@ -734,10 +734,11 @@ pub(in crate::codegen) enum LInst {
         dst: FPReg,
         base: usize,
     },
-    /// `dst <- <op> dst` in an FP register (`Neg` flips the sign bit; `Pos` is a
-    /// no-op).
+    /// `dst <- <op> src` in FP registers (`Neg` flips the sign bit; `Pos`
+    /// copies). `src` and `dst` may be the same register.
     FloatUnOp {
         kind: UnOpK,
+        src: FPReg,
         dst: FPReg,
         base: usize,
     },

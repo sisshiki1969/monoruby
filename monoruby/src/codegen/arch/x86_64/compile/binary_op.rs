@@ -364,24 +364,21 @@ impl Codegen {
     /// - xmm(*dst*): dst
     ///
     /// ### destroy
-    /// - caller save registers
-    /// - stack
-    ///
+    /// - xmm0, xmm1
     ///
     /// Lower `dst <- lhs op rhs` where each operand may be a
-    /// pool-allocated phys xmm or a stack-spilled `VirtFPReg`. The
-    /// strategy mirrors the pattern documented in the spill design:
+    /// pool-allocated phys xmm or a stack-spilled `VirtFPReg`, with the
+    /// three-operand AVX form `vop work, lhs_reg, rhs_reg/m64`:
     ///
-    /// 1. Pick `work` xmm = phys `dst` or scratch `xmm0` (when `dst`
-    ///    is spilled).
-    /// 2. Get `rhs` into a phys reg = its own phys (when not
-    ///    spilled, and not aliasing `work` for non-commutative ops)
-    ///    or scratch `xmm1`.
-    /// 3. Load `lhs` into `work` (memory operand if spilled, plain
-    ///    `movq` if not, no-op if `lhs` already lives in `work`).
-    /// 4. Run the SSE op `work, rhs_reg` register-to-register so
-    ///    every kind (commutative or not) follows the same shape.
-    /// 5. Store-back `work` to the spill slot when `dst` was spilled.
+    /// 1. `work` = phys `dst`, or scratch `xmm0` when `dst` is spilled.
+    ///    The destination may alias either source: AVX reads both before
+    ///    writing, so no copy is needed for any kind.
+    /// 2. `lhs` must be a register (VEX.vvvv): its own phys, or a load
+    ///    into scratch `xmm1` when spilled. For a commutative kind with
+    ///    only `lhs` spilled, the operands swap instead and `lhs` is read
+    ///    straight from its slot.
+    /// 3. `rhs` is its phys register or its spill slot as a memory operand.
+    /// 4. Store-back `work` to the spill slot when `dst` was spilled.
     ///
     pub(super) fn float_binop(
         &mut self,
@@ -402,54 +399,42 @@ impl Codegen {
         };
         let commutative = matches!(kind, BinOpK::Add | BinOpK::Mul);
 
-        // Step 2: route `rhs` into a phys reg distinct from `work`
-        // for non-commutative kinds (otherwise the `op` would lose
-        // `lhs` after the mov in step 3). Scratch xmm1 is the
-        // fallback when `rhs` is spilled or the alias would clobber.
-        let rhs_phys = match rhs_loc {
-            FPRegLoc::Xmm(p) if p == work && !commutative => {
-                // Save rhs to xmm1 before we overwrite `work` with
-                // `lhs`.
-                monoasm!( &mut self.jit,
-                    movq xmm1, xmm(p);
-                );
-                1
-            }
+        // Step 2: the register source and the register-or-memory source.
+        let (src1, src2) = match (lhs_loc, rhs_loc) {
+            (FPRegLoc::Spill(_), FPRegLoc::Xmm(_)) if commutative => (rhs_loc, lhs_loc),
+            _ => (lhs_loc, rhs_loc),
+        };
+        let src1 = match src1 {
             FPRegLoc::Xmm(p) => p,
             FPRegLoc::Spill(off) => {
                 monoasm!( &mut self.jit,
-                    movq xmm1, [rbp - (off)];
+                    vmovq xmm1, [rbp - (off)];
                 );
                 1
             }
         };
 
-        // Step 3: load `lhs` into `work` (skip when already there).
-        let lhs_in_work = matches!(lhs_loc, FPRegLoc::Xmm(p) if p == work);
-        if !lhs_in_work {
-            match lhs_loc {
-                FPRegLoc::Xmm(p) => monoasm!( &mut self.jit,
-                    movq xmm(work), xmm(p);
-                ),
-                FPRegLoc::Spill(off) => monoasm!( &mut self.jit,
-                    movq xmm(work), [rbp - (off)];
-                ),
-            }
+        // Step 3: run the op.
+        macro_rules! op3 {
+            ($($src2:tt)*) => {
+                match kind {
+                    BinOpK::Add => monoasm!( &mut self.jit, vaddsd xmm(work), xmm(src1), $($src2)*; ),
+                    BinOpK::Sub => monoasm!( &mut self.jit, vsubsd xmm(work), xmm(src1), $($src2)*; ),
+                    BinOpK::Mul => monoasm!( &mut self.jit, vmulsd xmm(work), xmm(src1), $($src2)*; ),
+                    BinOpK::Div => monoasm!( &mut self.jit, vdivsd xmm(work), xmm(src1), $($src2)*; ),
+                    _ => unreachable!(),
+                }
+            };
+        }
+        match src2 {
+            FPRegLoc::Xmm(p) => op3!(xmm(p)),
+            FPRegLoc::Spill(off) => op3!([rbp - (off)]),
         }
 
-        // Step 4: run the op register-to-register.
-        match kind {
-            BinOpK::Add => monoasm!( &mut self.jit, addsd xmm(work), xmm(rhs_phys); ),
-            BinOpK::Sub => monoasm!( &mut self.jit, subsd xmm(work), xmm(rhs_phys); ),
-            BinOpK::Mul => monoasm!( &mut self.jit, mulsd xmm(work), xmm(rhs_phys); ),
-            BinOpK::Div => monoasm!( &mut self.jit, divsd xmm(work), xmm(rhs_phys); ),
-            _ => unreachable!(),
-        }
-
-        // Step 5: store-back if `dst` was spilled.
+        // Step 4: store-back if `dst` was spilled.
         if let Some(off) = dst_spill_off {
             monoasm!( &mut self.jit,
-                movq [rbp - (off)], xmm(work);
+                vmovq [rbp - (off)], xmm(work);
             );
         }
     }
@@ -485,18 +470,18 @@ impl Codegen {
         // can be xmm or memory. Pick the cheapest combination.
         match (l_loc, r_loc) {
             (FPRegLoc::Xmm(lp), FPRegLoc::Xmm(rp)) => monoasm! { &mut self.jit,
-                ucomisd xmm(lp), xmm(rp);
+                vucomisd xmm(lp), xmm(rp);
             },
             (FPRegLoc::Xmm(lp), FPRegLoc::Spill(r_off)) => monoasm! { &mut self.jit,
-                ucomisd xmm(lp), [rbp - (r_off)];
+                vucomisd xmm(lp), [rbp - (r_off)];
             },
             (FPRegLoc::Spill(l_off), FPRegLoc::Xmm(rp)) => monoasm! { &mut self.jit,
-                movq xmm0, [rbp - (l_off)];
-                ucomisd xmm0, xmm(rp);
+                vmovq xmm0, [rbp - (l_off)];
+                vucomisd xmm0, xmm(rp);
             },
             (FPRegLoc::Spill(l_off), FPRegLoc::Spill(r_off)) => monoasm! { &mut self.jit,
-                movq xmm0, [rbp - (l_off)];
-                ucomisd xmm0, [rbp - (r_off)];
+                vmovq xmm0, [rbp - (l_off)];
+                vucomisd xmm0, [rbp - (r_off)];
             },
         }
     }

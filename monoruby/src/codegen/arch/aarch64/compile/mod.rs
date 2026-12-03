@@ -2560,18 +2560,18 @@ impl Codegen {
                 }
                 self.a64_fpr_commit(dst, 0, base);
             }
-            LInst::FloatUnOp { kind, dst, base } => match kind {
+            LInst::FloatUnOp {
+                kind,
+                src,
+                dst,
+                base,
+            } => match kind {
                 UnOpK::Neg => {
-                    let p = self.a64_fpr_read(dst, 0, base);
-                    monoasm_arm64!(&mut self.jit,
-                        fmov x9, d(p);
-                        mov x10, (0x8000_0000_0000_0000u64);
-                        eor x9, x9, x10;
-                        fmov d(p), x9;
-                    );
+                    let s = self.a64_fpr_read(src, 0, base);
+                    let d = self.a64_fpr_wtmp(dst, 0, base);
+                    monoasm_arm64!(&mut self.jit, fneg d(d), d(s););
                     self.a64_fpr_commit(dst, 0, base);
                 }
-                UnOpK::Pos => {}
                 _ => unreachable!(),
             },
             LInst::FloatCmp { kind, lhs, rhs, base } => {

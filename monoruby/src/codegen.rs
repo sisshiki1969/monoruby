@@ -1695,6 +1695,8 @@ impl Codegen {
     }
 
     pub fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        require_avx();
         let mut jit = JitModule::new();
         let pair = jit.get_address_pair();
 
@@ -2979,5 +2981,18 @@ pub(crate) mod jit_stats {
             "  spec  recompiles  other:           {}",
             g(&RECOMPILE_SPEC_OTHER)
         );
+    }
+}
+
+/// The x86-64 backend (VM tier and JIT alike) emits its floating-point and
+/// 128-bit moves VEX-encoded, so it needs AVX: stop with a message rather
+/// than an illegal-instruction trap on a CPU without it (some pre-2020
+/// Pentium / Celeron / Atom parts). `is_x86_feature_detected!` also checks
+/// that the OS saves the ymm state (OSXSAVE / XCR0).
+#[cfg(target_arch = "x86_64")]
+fn require_avx() {
+    if !std::arch::is_x86_feature_detected!("avx") {
+        eprintln!("monoruby: this CPU does not support AVX, which monoruby on x86-64 requires.");
+        std::process::exit(1);
     }
 }

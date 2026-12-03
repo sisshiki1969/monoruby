@@ -532,7 +532,7 @@ impl Codegen {
         monoasm! { &mut self.jit,
             testq R(r), 0b010;
             jz    heap;
-            xorps xmm(dst), xmm(dst);
+            vxorps xmm(dst), xmm(dst), xmm(dst);
         }
         if reg == GP::Rax {
             monoasm! { &mut self.jit,
@@ -557,7 +557,7 @@ impl Codegen {
             andq rdi, (-4);
             orq rdi, rax;
             rolq rdi, 61;
-            movq xmm(dst), rdi;
+            vmovq xmm(dst), rdi;
         exit:
         }
 
@@ -569,7 +569,7 @@ impl Codegen {
             self.jit.bind_label(heap);
             self.guard_rvalue(reg, FLOAT_CLASS, side_exit);
             monoasm! {&mut self.jit,
-                movq xmm(dst), [R(r) + (RVALUE_OFFSET_KIND)];
+                vmovq xmm(dst), [R(r) + (RVALUE_OFFSET_KIND)];
                 jmp  exit;
             }
             self.jit.select_page(0);
@@ -581,7 +581,7 @@ impl Codegen {
             self.jit.bind_label(heap);
             self.guard_rvalue(reg, FLOAT_CLASS, side_exit);
             monoasm! {&mut self.jit,
-                movq xmm(dst), [R(r) + (RVALUE_OFFSET_KIND)];
+                vmovq xmm(dst), [R(r) + (RVALUE_OFFSET_KIND)];
             }
             self.jit.bind_label(skip);
         }
@@ -648,7 +648,7 @@ mod tests {
         let x = 2;
         r#gen.float_to_f64(GP::Rdi, x, &side_exit);
         monoasm!( &mut r#gen.jit,
-            movq xmm0, xmm(x);
+            vmovaps xmm0, xmm(x);
             ret;
         );
         r#gen.jit.finalize();
@@ -682,7 +682,7 @@ mod tests {
         let x = VirtFPReg(0);
         gen.numeric_val_to_f64(GP::Rdi, x, &side_exit);
         monoasm!( &mut gen.jit,
-            movq xmm0, xmm(x.enc());
+            vmovaps xmm0, xmm(x.enc());
             ret;
         );
         gen.jit.finalize();

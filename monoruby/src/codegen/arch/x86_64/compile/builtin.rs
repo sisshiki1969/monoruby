@@ -1421,13 +1421,13 @@ impl Codegen {
             // within the 64-byte cell).
             InlineAlloc::Object => {
                 monoasm! { &mut self.jit,
-                    xorps xmm0, xmm0;
+                    vxorps xmm0, xmm0, xmm0;
                 }
                 let mut k = 0;
                 while k + 1 < OBJECT_INLINE_IVAR {
                     let off = RVALUE_OFFSET_KIND as i32 + (k as i32) * 8;
                     monoasm! { &mut self.jit,
-                        movups [rax + (off)], xmm0;
+                        vmovups [rax + (off)], xmm0;
                     }
                     k += 2;
                 }
@@ -1451,12 +1451,12 @@ impl Codegen {
                 if len >= 3 {
                     let nil_pair = self.nil_pair.clone();
                     monoasm! { &mut self.jit,
-                        movups xmm0, [rip + nil_pair];
+                        vmovups xmm0, [rip + nil_pair];
                     }
                     while k + 1 < len {
                         let off = RVALUE_OFFSET_INLINE as i32 + (k as i32) * 8;
                         monoasm! { &mut self.jit,
-                            movups [rax + (off)], xmm0;
+                            vmovups [rax + (off)], xmm0;
                         }
                         k += 2;
                     }
@@ -1503,9 +1503,11 @@ impl Codegen {
     /// `Float#to_i`: truncate `fsrc` to i64, tag as fixnum in rdi, deopt on
     /// out-of-fixnum overflow.
     pub(crate) fn emit_float_to_int(&mut self, fsrc: FPReg, deopt: &DestLabel, base: usize) {
-        self.load_fpr_into_xmm0(fsrc, base);
+        match PhysMap::new(base).resolve(fsrc) {
+            FPRegLoc::Xmm(p) => monoasm! { &mut self.jit, vcvttsd2siq rdi, xmm(p); },
+            FPRegLoc::Spill(off) => monoasm! { &mut self.jit, vcvttsd2siq rdi, [rbp - (off)]; },
+        }
         monoasm! { &mut self.jit,
-            cvttsd2siq rdi, xmm0;
             addq  rdi, rdi;
             jo    deopt;
             orq   rdi, 1;
@@ -1520,16 +1522,16 @@ impl Codegen {
     pub(crate) fn guard_fpr_nonzero(&mut self, fsrc: FPReg, deopt: &DestLabel, base: usize) {
         let ok = self.jit.label();
         monoasm! { &mut self.jit,
-            xorps xmm0, xmm0;
+            vxorps xmm0, xmm0, xmm0;
         }
         // ucomisd's first operand must be a register; the second may be
         // memory, and equality does not depend on the order.
         match PhysMap::new(base).resolve(fsrc) {
             FPRegLoc::Xmm(p) => monoasm! { &mut self.jit,
-                ucomisd xmm(p), xmm0;
+                vucomisd xmm(p), xmm0;
             },
             FPRegLoc::Spill(off) => monoasm! { &mut self.jit,
-                ucomisd xmm0, [rbp - (off)];
+                vucomisd xmm0, [rbp - (off)];
             },
         }
         // ZF=1, PF=0: equal. ZF=1, PF=1: unordered.
@@ -1679,7 +1681,7 @@ impl Codegen {
             sarq rdi, 1;
             testq rdi, rdi;
             jz deopt;
-            movq xmm0, [rdi];
+            vmovq xmm0, [rdi];
         }
         self.store_fpr_into_xmm(fret, base);
     }
@@ -1714,7 +1716,7 @@ impl Codegen {
             sarq rdi, 1;
             testq rdi, rdi;
             jz deopt;
-            movq [rdi], xmm0;
+            vmovq [rdi], xmm0;
         }
     }
 
@@ -1775,7 +1777,7 @@ impl Codegen {
     /// `fret`.
     pub(crate) fn emit_io_buffer_read_f64(&mut self, fret: FPReg, deopt: &DestLabel, base: usize) {
         self.emit_io_buffer_addr(8, false, deopt);
-        monoasm! { &mut self.jit, movq xmm0, [rax]; }
+        monoasm! { &mut self.jit, vmovq xmm0, [rax]; }
         self.store_fpr_into_xmm(fret, base);
     }
 
@@ -1832,7 +1834,7 @@ impl Codegen {
         self.load_fpr_into_xmm0(xsrc, base);
         self.emit_io_buffer_addr(8, true, deopt);
         monoasm! { &mut self.jit,
-            movq [rax], xmm0;
+            vmovq [rax], xmm0;
             movq rax, rcx;
             addq rax, rax;
             orq rax, 1;

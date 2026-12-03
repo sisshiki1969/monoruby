@@ -2465,8 +2465,10 @@ pub(super) enum AsmInst {
         binary_fpr: (FPReg, FPReg),
         dst: FPReg,
     },
+    /// `dst <- <op> src`. `src` and `dst` may be the same register.
     FloatUnOp {
         kind: UnOpK,
+        src: FPReg,
         dst: FPReg,
     },
 
@@ -4415,7 +4417,7 @@ impl AsmInst {
                 dst,
                 ..
             } => vec![*l, *r, *dst],
-            Self::FloatUnOp { dst, .. } => vec![*dst],
+            Self::FloatUnOp { src, dst, .. } => vec![*src, *dst],
             Self::F64ToFpr(_, x) => vec![*x],
             Self::I64ToBoth(_, _, x) => vec![*x],
             Self::FprToStack(x, _) => vec![*x],
@@ -4479,7 +4481,7 @@ impl AsmInst {
                 "{:?} = {:?} {:?} {:?}",
                 dst, binary_fpr.0, kind, binary_fpr.1
             ),
-            Self::FloatUnOp { kind, dst } => format!("{:?} = {:?} {:?}", dst, kind, dst),
+            Self::FloatUnOp { kind, src, dst } => format!("{:?} = {:?} {:?}", dst, kind, src),
 
             Self::F64ToFpr(f, dst) => format!("{:?} = {}", dst, f),
             Self::I64ToBoth(i, slot, fpr) => format!("{:?}:{:?} = {i}", slot, fpr),

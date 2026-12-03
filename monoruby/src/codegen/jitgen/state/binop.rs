@@ -1023,9 +1023,10 @@ impl AbstractState {
 
     ///
     /// `Float#-@` / `Float#+@`: fold a state-known flonum when the result is
-    /// itself a flonum immediate, else copy the operand into the destination
-    /// fpr (pinned across the allocation, as everywhere else) and, for
-    /// `-@`, flip the sign bit in xmm.
+    /// itself a flonum immediate, else write the operand's (`+@`) or its
+    /// sign-flipped (`-@`) value into the destination fpr (the source is
+    /// pinned across the allocation, as everywhere else) in one
+    /// non-destructive instruction.
     ///
     pub(crate) fn unop_float(
         &mut self,
@@ -1046,8 +1047,14 @@ impl AbstractState {
             self.pin_fpr(fsrc);
             let dst = self.def_F(dst);
             self.unpin_fpr(fsrc);
-            ir.fpr_move(fsrc, dst);
-            ir.push(AsmInst::FloatUnOp { kind, dst });
+            match kind {
+                UnOpK::Pos => ir.fpr_move(fsrc, dst),
+                _ => ir.push(AsmInst::FloatUnOp {
+                    kind,
+                    src: fsrc,
+                    dst,
+                }),
+            }
         }
     }
 

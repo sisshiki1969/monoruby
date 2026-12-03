@@ -1661,7 +1661,7 @@ impl JitModule {
         for (x, b) in using_fpr.iter().enumerate() {
             if *b {
                 monoasm!( &mut self.jit,
-                    movq [rsp + (pad + 8 * i)], xmm(x as u64 + 2);
+                    vmovq [rsp + (pad + 8 * i)], xmm(x as u64 + 2);
                 );
                 i += 1;
             }
@@ -1685,7 +1685,7 @@ impl JitModule {
         for (x, b) in using_fpr.iter().enumerate() {
             if *b {
                 monoasm!( &mut self.jit,
-                    movq xmm(x as u64 + 2), [rsp + (pad + 8 * i)];
+                    vmovq xmm(x as u64 + 2), [rsp + (pad + 8 * i)];
                 );
                 i += 1;
             }
@@ -1752,13 +1752,13 @@ impl JitModule {
         if fpr.0 < pool {
             let p = fpr.0 as u64 + 2;
             monoasm!( &mut self.jit,
-                movq xmm0, xmm(p);
+                vmovaps xmm0, xmm(p);
             );
         } else {
             let n = fpr.0 - pool;
             let off = (base as i32) - 24 + 8 * (n as i32) + fdisp();
             monoasm!( &mut self.jit,
-                movq xmm0, [rbp - (off)];
+                vmovq xmm0, [rbp - (off)];
             );
         }
     }
@@ -1773,13 +1773,13 @@ impl JitModule {
         if fpr.0 < pool {
             let p = fpr.0 as u64 + 2;
             monoasm!( &mut self.jit,
-                movq xmm1, xmm(p);
+                vmovaps xmm1, xmm(p);
             );
         } else {
             let n = fpr.0 - pool;
             let off = (base as i32) - 24 + 8 * (n as i32) + fdisp();
             monoasm!( &mut self.jit,
-                movq xmm1, [rbp - (off)];
+                vmovq xmm1, [rbp - (off)];
             );
         }
     }
@@ -1793,13 +1793,13 @@ impl JitModule {
         if fpr.0 < pool {
             let p = fpr.0 as u64 + 2;
             monoasm!( &mut self.jit,
-                movq xmm(p), xmm0;
+                vmovaps xmm(p), xmm0;
             );
         } else {
             let n = fpr.0 - pool;
             let off = (base as i32) - 24 + 8 * (n as i32) + fdisp();
             monoasm!( &mut self.jit,
-                movq [rbp - (off)], xmm0;
+                vmovq [rbp - (off)], xmm0;
             );
         }
     }
@@ -2077,11 +2077,11 @@ impl JitModule {
             match i {
                 Some(i) => {
                     let off = 32 + 8 * i as i32;
-                    monoasm! { &mut *self, movq xmm0, [rdi + (off)]; }
+                    monoasm! { &mut *self, vmovq xmm0, [rdi + (off)]; }
                 }
                 None => {
                     let off = (base as i32) - 24 + 8 * ((fpr.0 - PHYS_FPR_POOL) as i32);
-                    monoasm! { &mut *self, movq xmm0, [rsi - (off)]; }
+                    monoasm! { &mut *self, vmovq xmm0, [rsi - (off)]; }
                 }
             }
             // `f64_to_val` can allocate a heap Float, so keep the frame
@@ -2802,7 +2802,7 @@ fn float_test2() {
     );
     r#gen.integer_val_to_f64(GP::Rdi, x);
     monoasm!(&mut r#gen.jit,
-        movq xmm0, xmm(x);
+        vmovaps xmm0, xmm(x);
         popq rbp;
         ret;
     );

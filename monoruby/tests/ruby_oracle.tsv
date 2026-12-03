@@ -1924,6 +1924,7 @@
 4804dbad6891c718e5096ff82ef60c7c	["#<Method:", "#<Method:"]	module Mod; def bar; end; end\n            class Foo; include Mod; e
 4806b2df31d1910107eef6e23c081f94	5	def make_counter\n          count = 0\n          inc = Proc.new { count +
 4809f86e3cb154a71c2a25ab98b158e3	1448	class FmBase\n          attr_reader :got\n        end\n        classes = 1
+481348dade8593df3108c388af790707	[5.5677643628300215, 31.0, 34.937003937005905, 30.999999999999996, 114, -31, 3, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 100000.0, 10000000000.0, 20000000000.0, 10000000000.0, 37000000000, -10000000000, 10000000000, Math::DomainError, 1000000000000000019884624838656, true]	def s(a, b)\n          q = Math.sqrt(a)\n          w = Math.sqrt(a * b)\n 
 48137d524869d91770282ec59ace6ebb	"US-ASCII"	a = "abc".encode("euc-jp"); /#{a}/.encoding.to_s
 481cf7ee829f9d14883f40a8ed8b476e	[[false, [:st, 3, true]], [false, [:st, 4, true]], [true, [:st, 5, true]], [true, [:st, 6, true], [:st, 6, true]], [[true, [:st, 7, true]], [:st, 7, true]], [[:st, 8, true], [:st, 7, true]], ["", [:st, 9, true]], ["", [:st, 10, true]], [[:st, 11, true]], [false, [:st, 12, true]], [false, [:st, 13, true]], [[:pid, 0], [:pid, 0], [:pid, 0], [:pid, 0], [:pid, 0], [:pid, 0], [:pid, 0], [:pid, 0], [:pid, 0]]]	class Sched\n              def initialize = @log = []\n              
 482fe57af7a0767de6479316a00ed916	6	Thread.new(1, 2, 3) { |a, b, c| a + b + c }.value
@@ -2913,6 +2914,7 @@
 6f98980d5cbb51c068a37faf61f29ca0	[["EUC-JP"], ["UTF-8"], ["ISO-8859-1"]]	(d="/tmp/mono_ec_#{Process.pid}"; Dir.mkdir(d); File.write("#{d}/a", ""); names=
 6f9a21b16eccd94c397c19f2c70977ab	[450.0, 1.5]	def call_block\n          yield\n        end\n        def c1\n          k =
 6f9e3eb9473b85b89a35086c448b5d42	true	obj = Object.new\n            begin; obj.nope_method; rescue NoMetho
+6fa218c32113cda58096b424e413390a	[14.5, -14.5, 14.5, 29.0, 0.0, -14.5, 0.0, -0.0, 0.0, 0.0, 0.0, -0.0, -0.0, 0.0, -0.0, -0.0, 0.0, 0.0, Infinity, -Infinity, Infinity, Infinity, NaN, -Infinity, -2.5, 2.5, -2.5, -5.0, 0.0, 2.5]	def neg(x)\n          y = -x\n          z = -y\n          [x, y, z, x - y,
 6fb70e1ac677ec5293ce90caf3afcdf5	true	Time.utc(2000,1,1,0,0,0,500000).subsec > 0
 6fbdf22dd19163ffa996600cbd775daa	[["OnlyHash", 1, :hit, :hit, true, 1], ["OnlyHash", 18, :hit, :hit, true, 18], ["OnlyEql", 1, nil, :hit, false, 1], ["OnlyEql", 18, nil, :hit, false, 18], ["Plain", 1, :hit, :hit, true, 1], ["Plain", 18, :hit, :hit, true, 18], ["Both", 1, :hit, :hit, true, 1], ["Both", 18, :hit, :hit, true, 18], ["stored-plain", 1, :plain, nil], ["stored-plain", 18, :plain, nil], ["delete", 1, 0]]	class OnlyHash < String; def hash; object_id; end; end\n        class On
 6fd7a2503b2b0d8020435a1135d8760a	["extended:Bar"]	$res = []\n        module Foo\n          def self.extended(base)\n        
@@ -3270,6 +3272,7 @@
 7d387fb696ce28657f06c143c2462aae	[true, true, false, true]	__a = [];__a << (a = "foo".freeze; b = a.-@; a.equal?(b));__a << (a = +"foo"; b 
 7d4fb0ea252c3834303824e7d9f4f7c8	false	arr = [1, 2]; x = *arr; x.equal?(arr)
 7d566060f439422030b6a00d4ff60ee1	true	Integer.instance_method(:inspect) == Integer.instance_method(:to_s)
+7d60cc2da654001daa578441d322f1c0	[23.75, 45.5, 19.75, 5.6875, 1080.625, 14.0625, 43.5, 8.0, 1066.5625, 348.0, 15.75, 89.0, 21064.609375, -342.3125, 68.61111111111111, 103.0625, -21064.609375, 22.771967416101756, -23486.440972222223, 21167.671875, 84999.99485163402, -5571.410446581512, 79428.5844050525, -90571.40529821554, 2018749.877726308, -0.008166693234370795, -21167.671875, 21167, -2.5, -7.0, -6.5, -0.875, 17.5, -5.625, -9.0, 8.0, 23.125, -72.0, -10.5, -16.0, -150.3125, 71.125, -1.6666666666666667, -21.625, 150.3125, 3.640054944640259, -118.54166666666667, -171.9375, -1021.3371554458151, -224.61343901531137, -1245.9505944611265, 796.7237164305038, 2553.342888614538, 0.0311646535073212, 171.9375, -171]	def many(x)\n          a = x + 1.0; b = x * 2.0; c = x - 3.0; d = x / 4.
 7d6854cd651142049c443c4e92d72f00	50	x = 10\n        eval("x * 5")\n        
 7d735c813693382a1b0336954d0c89f2	40000	class Lib; def twice(n); n + n; end; end\n        $lib = Lib.new\n       
 7d8b0536aa2c8c96c141de63562053a8	[16, 8]	f = proc { |x| x * x }; g = proc { |x| x + x }; [(f << g).call(2), (g << f).call
@@ -4866,6 +4869,7 @@ b9a1050c1afeca64589ff13f70296957	[["UTF-8", ["Encoding::InvalidByteSequenceError
 b9a3cf79facba89ba9427e8a3927bcc8	[[["a", 1], ["b", 2], ["c", 3]], [["a", 1], ["b", 2], ["c", 3]], [["a", 1], ["b", 2], ["c", 3]]]	h = { "b" => 2, "a" => 1, "c" => 3 }\n            [\n              h.
 b9a7a07ccfa8e547bb15218d8ea8a606	:ok	c = Class.new do\n              def foo; :foo; end\n            end\n 
 b9a8e93ca294ef22a9d91b72fa37855f	"gen"	(Enumerator.new { |y| raise "gen" }.each { }) rescue $!.message
+b9b2f43fa81714ae9a4fc47b7fe87b62	[0.9918032786885246, 31.241803278688526, 0.0, 0.031746031746031744, 30.25, NaN, NaN, NaN, NaN, NaN, 1.0, 1.0e+300, 0.0, 1.0e-300, 1.0e+300]	def f(a, b)\n          b = a - b      # dst = rhs, non-commutative\n     
 b9bab7fc09b02f93e145954f03c5f632	[7509, 5, 63, 0, 100]	KEY = "k63"\n        \n\n        h = {}\n        acc = 0\n        64.times d
 b9d0bb24d8e59b753392e15d0f9a39ea	[3, 0, [[:line, 4], [:line, 4], [:line, 4], [:call, 1], [:line, 2]]]	log = []\n        tp = TracePoint.new(:line, :call) { |t| log << [t.even
 b9d2ce01aa234a9fb269739a0d7b45f9	[[30, 2], 2, 3]	def with_block(a)\n          a.map { |x| yield x }\n        end\n        d
