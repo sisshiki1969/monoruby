@@ -3,6 +3,32 @@ class Float
     self
   end
 
+  # With no digit count: the truncation `__to_i` (`to_i`, compiled in
+  # line), one step down or up when it is on the wrong side. NaN and the
+  # infinities raise in `__to_i` as they do in CRuby's `floor` (a native
+  # call costs ~175 Ir, this ~25). A count goes to the native `__floor`
+  # & co (src/builtins/numeric/float.rs).
+  def floor(ndigits = (none = true; nil))
+    if none
+      i = __to_i
+      return i > self ? i - 1 : i
+    end
+    __floor(ndigits)
+  end
+
+  def ceil(ndigits = (none = true; nil))
+    if none
+      i = __to_i
+      return i < self ? i + 1 : i
+    end
+    __ceil(ndigits)
+  end
+
+  def truncate(ndigits = (none = true; nil))
+    return __to_i if none
+    __truncate(ndigits)
+  end
+
   def zero?
     self == 0.0
   end

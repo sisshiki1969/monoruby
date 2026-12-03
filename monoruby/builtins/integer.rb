@@ -67,6 +67,24 @@ class Integer
   end
   alias magnitude abs
 
+  # With no digit count, the receiver itself: Ruby so that the JIT
+  # answers it in line (a native call costs ~85 Ir). A count goes to the
+  # native `__floor` & co (src/builtins/numeric/integer.rs).
+  def floor(ndigits = (none = true; nil))
+    return self if none
+    __floor(ndigits)
+  end
+
+  def ceil(ndigits = (none = true; nil))
+    return self if none
+    __ceil(ndigits)
+  end
+
+  def truncate(ndigits = (none = true; nil))
+    return self if none
+    __truncate(ndigits)
+  end
+
   def integer?
     true
   end

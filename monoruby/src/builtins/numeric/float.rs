@@ -38,6 +38,23 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         inline_gen2!(float_toi),
         0,
     );
+    // What builtins/float.rb's `floor` / `ceil` / `truncate` convert
+    // with: `to_i` with the same inline code under a private `__` name of
+    // its own, which a program redefining `to_i` does not change and
+    // which leaves no frame in a backtrace (`push_builtin_trace`).
+    let to_i_fid = globals.define_builtin_inline_func(
+        FLOAT_CLASS,
+        "__to_i",
+        toi,
+        inline_gen2!(float_toi),
+        0,
+    );
+    globals.add_method(
+        FLOAT_CLASS,
+        IdentId::get_id("__to_i"),
+        to_i_fid,
+        Visibility::Private,
+    );
     globals.define_basic_op_inline(FLOAT_CLASS, "+", add, float_binop_gen(BinOpK::Add), 1);
     globals.define_basic_op_inline(FLOAT_CLASS, "-", sub, float_binop_gen(BinOpK::Sub), 1);
     globals.define_basic_op_inline(FLOAT_CLASS, "*", mul, float_binop_gen(BinOpK::Mul), 1);
@@ -110,9 +127,12 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         1,
     );
     globals.define_builtin_func(FLOAT_CLASS, "<=>", cmp, 1);
-    globals.define_builtin_func_with(FLOAT_CLASS, "floor", floor, 0, 1, false);
-    globals.define_builtin_func_with(FLOAT_CLASS, "ceil", ceil, 0, 1, false);
-    globals.define_builtin_func_with(FLOAT_CLASS, "truncate", truncate, 0, 1, false);
+    // `floor` / `ceil` / `truncate` are Ruby (builtins/float.rb): with no
+    // digit count they are `__to_i` and a comparison, which the JIT
+    // compiles in line; a count comes here.
+    globals.define_private_builtin_func(FLOAT_CLASS, "__floor", floor, 1);
+    globals.define_private_builtin_func(FLOAT_CLASS, "__ceil", ceil, 1);
+    globals.define_private_builtin_func(FLOAT_CLASS, "__truncate", truncate, 1);
     globals.define_builtin_func_with_kw(FLOAT_CLASS, "round", round, 0, 1, false, &["half"], false);
     globals.define_builtin_func(FLOAT_CLASS, "finite?", finite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "infinite?", infinite, 0);
@@ -1371,6 +1391,29 @@ fn float_to_s(
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    #[test]
+    fn float_floor_ceil_truncate_ruby() {
+        // Ruby over `__to_i` with no digit count: negative zero and
+        // fractions, values past the Fixnum range, NaN and the infinities
+        // (raised in `__to_i`, reported at `floor`), a digit count, a
+        // `to_i` redefinition that must not leak in.
+        run_test(
+            r##"
+            def e = (yield rescue "#{$!.class}: #{$!.message} #{$!.backtrace_locations.first.label}")
+            xs = [-0.0, -0.5, 0.5, -0.3, 2.0, 1e20, -1e20, 1.0e-300, -1.0e-300,
+                  4503599627370495.5, 2.0**62, -(2.0**62), 2.0**62 - 512, 12.5, -12.5]
+            r = xs.map { |x| [x.floor, x.ceil, x.truncate] }
+            r << [4.75.floor(1), 4.75.ceil(1), 4.75.truncate(1), 4.7.ceil(-1), 1234.5.floor(-2)]
+            r << [Float::NAN, Float::INFINITY, -Float::INFINITY].map { |x| [e { x.floor }, e { x.ceil }, e { x.truncate }] }
+            r << [e { 1.5.floor(nil) }, e { 1.5.ceil("x") }, 1.5.method(:floor).arity, 1.5.method(:truncate).arity]
+            class Float; alias __orig_to_i to_i; def to_i = 0; end
+            r << [12.5.floor, -12.5.ceil, 7.9.truncate]
+            class Float; alias to_i __orig_to_i; end
+            r
+            "##,
+        );
+    }
 
     #[test]
     fn angle() {

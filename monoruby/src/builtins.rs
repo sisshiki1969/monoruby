@@ -313,7 +313,7 @@ pub(crate) fn init_leaf_builtins(globals: &mut Globals) {
         (INTEGER_CLASS, false, &["to_s"], IntArgs),
         (SYMBOL_CLASS, false, &["to_s"], Always),
         (ARRAY_CLASS, false, &["empty?", "size", "length"], Always),
-        (ARRAY_CLASS, false, &["first", "last", "pop", "shift"], IntArgs),
+        (ARRAY_CLASS, false, &["__first", "__last", "pop", "shift"], IntArgs),
         (HASH_CLASS, false, &["empty?", "size", "length"], Always),
         (
             STRING_CLASS,

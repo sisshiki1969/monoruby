@@ -158,8 +158,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func_rest(ARRAY_CLASS, "zip", zip);
     globals.define_builtin_funcs_with(ARRAY_CLASS, "inject", &["reduce"], inject, 0, 2, false);
     globals.define_builtin_func_with(ARRAY_CLASS, "join", join, 0, 1, false);
-    globals.define_builtin_func_with(ARRAY_CLASS, "first", first, 0, 1, false);
-    globals.define_builtin_func_with(ARRAY_CLASS, "last", last, 0, 1, false);
+    // `first` / `last` are Ruby (builtins/array.rb), as in CRuby's
+    // array.rb: the no-argument form is `__aref(0)` / `__aref(-1)` there,
+    // which the JIT inlines, and `first(n)` / `last(n)` come here.
+    globals.define_private_builtin_func(ARRAY_CLASS, "__first", first, 1);
+    globals.define_private_builtin_func(ARRAY_CLASS, "__last", last, 1);
     globals.define_builtin_func_with(ARRAY_CLASS, "fetch", fetch, 1, 2, false);
     globals.define_builtin_func(ARRAY_CLASS, "take", take, 1);
     globals.define_builtin_func_with(ARRAY_CLASS, "sum", sum, 0, 1, false);
@@ -275,8 +278,6 @@ fn init_recv_escape(globals: &mut Globals) {
         ("max", RecvEscape::elements(ElementsOp::Max)),
         ("size", RecvEscape::elements(ElementsOp::Size)),
         ("empty?", RecvEscape::elements(ElementsOp::Empty)),
-        ("first", RecvEscape::elements(ElementsOp::First)),
-        ("last", RecvEscape::elements(ElementsOp::Last)),
         ("[]", RecvEscape::transparent()),
         ("include?", RecvEscape::transparent()),
         ("minmax", RecvEscape::transparent()),
@@ -305,6 +306,28 @@ fn init_recv_escape(globals: &mut Globals) {
             .check_method_for_class(ARRAY_CLASS, IdentId::get_id(name))
             .and_then(|e| e.func_id())
             .unwrap();
+        globals.store.set_recv_escape(fid, *info);
+    }
+}
+
+///
+/// The receiver escape summaries of the `Array` methods builtins/array.rb
+/// defines (see [`init_recv_escape`]), set once startup.rb has loaded it,
+/// so they land on the resolved Ruby methods. `first(n)` / `last(n)` hand
+/// the receiver to `__first` / `__last`, which only read it.
+///
+pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
+    use crate::executor::inline::{ElementsOp, RecvEscape};
+    let table: &[(&str, RecvEscape)] = &[
+        ("first", RecvEscape::elements(ElementsOp::First)),
+        ("last", RecvEscape::elements(ElementsOp::Last)),
+    ];
+    for (name, info) in table {
+        let fid = globals
+            .store
+            .check_method_for_class(ARRAY_CLASS, IdentId::get_id(name))
+            .and_then(|e| e.func_id())
+            .unwrap_or_else(|| panic!("Array#{name} is not defined"));
         globals.store.set_recv_escape(fid, *info);
     }
 }
@@ -5628,6 +5651,31 @@ fn insert(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    #[test]
+    fn array_first_last_ruby() {
+        // `first` / `last` are Ruby over `__aref` and the native
+        // `__first` / `__last`: no argument, an Integer count, a coerced
+        // count, errors, an Array subclass overriding `[]` (not
+        // consulted, as in CRuby), and the method's signature.
+        run_test(
+            r##"
+            class S < Array
+              def [](*) = :overridden
+              def size = 100
+            end
+            class N; def to_int = 2; end
+            def e = (yield rescue "#{$!.class}: #{$!.message}")
+            a = [1, 2, 3]
+            s = S[4, 5, 6]
+            [a.first, a.last, [].first, [].last, a.first(0), a.first(2), a.last(2),
+             a.first(9), a.last(9), a.first(2.9), a.last(N.new), s.first, s.last,
+             s.first(2), s.first(2).class, s.last(1).class,
+             e { a.first(-1) }, e { a.last(-1) }, e { a.first("x") }, e { a.first(1, 2) },
+             a.method(:first).parameters, a.method(:last).arity]
+            "##,
+        );
+    }
 
     #[test]
     fn array_new_via_class_new() {
