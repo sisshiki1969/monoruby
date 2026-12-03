@@ -90,6 +90,12 @@ MONORUBY=ruby samples/rails/smoke.sh /tmp/blog-cruby 3457
 Arguments after the app directory go to `rails new`, e.g.
 `samples/rails/setup.sh /tmp/blog --skip-kamal`.
 
+## Benchmarking it
+
+[benchmark/puma](../../benchmark/puma) measures this app (and a bare Rack
+app) under puma on monoruby, CRuby+YJIT and CRuby, and writes an HTML report
+with charts. Its `setup` generates the app once per Ruby for that.
+
 ## Known limitations
 
 - `debugger` (the debug gem) raises when it is reached

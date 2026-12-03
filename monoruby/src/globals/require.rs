@@ -152,6 +152,33 @@ fn bare_native_stem(cand: &std::path::Path) -> Option<String> {
 
 /// The stub pin: monoruby's own stand-ins, searched ahead of `$LOAD_PATH`
 /// (see `Globals::search_candidate`).
+/// The file names (last components) of every stand-in under the stub
+/// tree, read once per process: a cheap first test for whether an
+/// absolute `require` can name a stand-in at all
+/// (`stand_in_override_of_absolute`).
+fn stand_in_file_names() -> &'static std::collections::HashSet<std::ffi::OsString> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<std::ffi::OsString>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        fn walk(dir: &std::path::Path, out: &mut std::collections::HashSet<std::ffi::OsString>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.insert(entry.file_name());
+                }
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        walk(stub_dir(), &mut names);
+        names
+    })
+}
+
 pub(crate) fn stub_dirs() -> [PathBuf; 2] {
     let stub_root = stub_dir();
     [stub_root.to_path_buf(), stub_root.join(ruby_platform())]
@@ -235,6 +262,14 @@ impl Globals {
                 let canon = lexically_normalize(&cand);
                 if self.is_feature_provided(&cand) || self.is_feature_provided(&canon) {
                     return Ok(RequireLoad::AlreadyLoaded(canon));
+                }
+                if canon.is_file()
+                    && let Some(built) = self.stand_in_override_of_absolute(vm, &canon)
+                {
+                    if self.is_feature_provided(&built) {
+                        return Ok(RequireLoad::AlreadyLoaded(built));
+                    }
+                    return self.require_lib_file(built);
                 }
                 if canon.is_file() {
                     return self.require_lib_file(canon);
@@ -525,6 +560,85 @@ impl Globals {
         false
     }
 
+    /// What replaces the stand-in for `cand` (a feature name with its
+    /// extension, `json/ext/parser.rb`) when a gem built against
+    /// monoruby's C API layer provides it on `$LOAD_PATH`.
+    fn built_override_of_stand_in(
+        &self,
+        cand: &std::path::Path,
+        entries: &[PathBuf],
+    ) -> Option<PathBuf> {
+        if let Some(ext) = self.built_extension_on_load_path(cand, entries) {
+            // The gem's own Ruby half next to the extension, when the
+            // request was for the `.rb` form: strscan's `lib/strscan.rb`
+            // requires `strscan.so` and then the Ruby methods
+            // (`scan_integer`) on top of it, so it is what
+            // `require "strscan"` resolves to on CRuby too.
+            if cand.extension().map(|e| e.as_bytes()) == Some(b"rb")
+                && let Some(dir) = ext.parent()
+                && let Some(rb) = self.probe(dir, cand)
+            {
+                return Some(rb);
+            }
+            return Some(ext);
+        }
+        // The same for a Ruby file of such a gem that has no extension of
+        // its own name: json's `lib/json.rb` and `lib/json/common.rb` must
+        // come from the gem whose `parser.so` / `generator.so` monoruby
+        // built, not from the stand-in tree (another version's Ruby
+        // half), once that gem is activated.
+        self.built_gem_file_on_load_path(cand, entries)
+    }
+
+    /// For an absolute path that a bare feature name resolves through —
+    /// `<dir>/<feature>` with `<dir>` monoruby's `lib/` or `stub/`
+    /// (build.rs lays `stdlib/` and `gem/` down in both) or a `$LOAD_PATH`
+    /// entry — when monoruby has a stand-in for `<feature>`: the file
+    /// the bare name resolves to (`search_candidate`'s stub branch), if
+    /// that is another file.
+    ///
+    /// bootsnap resolves every `require` to an absolute path itself, by
+    /// `$LOAD_PATH` order and an `.rb` anywhere before any `.so`, so the
+    /// stub pin never saw them. Under a bundle that meant
+    /// `require "json/ext/parser"` reaching `<root>/lib/json/ext/parser.rb`
+    /// (the 2.18.0 stand-in) instead of json 3.x's built `parser.so`, and
+    /// `require "sqlite3"` reaching a precompiled sqlite3 gem's
+    /// `lib/sqlite3.rb`, whose Ruby half expects that gem's own
+    /// `sqlite3_native.so` (built for CRuby), not the stand-in's.
+    fn stand_in_override_of_absolute(
+        &mut self,
+        vm: &mut Executor,
+        path: &std::path::Path,
+    ) -> Option<PathBuf> {
+        // Every `require_relative` comes here too: a file whose name no
+        // stand-in has is answered without touching `$LOAD_PATH`.
+        if !path
+            .file_name()
+            .is_some_and(|name| stand_in_file_names().contains(name))
+        {
+            return None;
+        }
+        let entries = self.load_path_entries(vm);
+        let rels = [lib_dir(), stub_dir()]
+            .into_iter()
+            .chain(entries.iter().map(|e| e.as_path()))
+            .filter_map(|dir| path.strip_prefix(dir).ok())
+            .collect::<Vec<_>>();
+        for rel in rels {
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let Some(stand_in) = stub_dirs().iter().find_map(|dir| self.probe(dir, rel)) else {
+                continue;
+            };
+            let target = self
+                .built_override_of_stand_in(rel, &entries)
+                .unwrap_or(stand_in);
+            return (target != path).then_some(target);
+        }
+        None
+    }
+
     /// Search one concrete candidate (`x.rb` / `x.so` form) through the
     /// stub pin, the host-bundler override, and `$LOAD_PATH`. The
     /// returned path joins the *canonicalized* directory with the
@@ -567,28 +681,8 @@ impl Globals {
                 // and a gem whose extension dir is on `$LOAD_PATH` — an
                 // activated gem from monoruby's own gem home — asked for
                 // that one, so it wins over the stand-in.
-                if let Some(ext) = self.built_extension_on_load_path(cand, entries) {
-                    // The gem's own Ruby half next to the extension, when
-                    // the request was for the `.rb` form: strscan's
-                    // `lib/strscan.rb` requires `strscan.so` and then the
-                    // Ruby methods (`scan_integer`) on top of it, so it is
-                    // what `require "strscan"` resolves to on CRuby too.
-                    if cand.extension().map(|e| e.as_bytes()) == Some(b"rb")
-                        && let Some(dir) = ext.parent()
-                        && let Some(rb) = self.probe(dir, cand)
-                    {
-                        return Some(rb);
-                    }
-                    return Some(ext);
-                }
-                // The same for a Ruby file of such a gem that has no
-                // extension of its own name: json's `lib/json.rb` and
-                // `lib/json/common.rb` must come from the gem whose
-                // `parser.so` / `generator.so` monoruby built, not from
-                // the stand-in tree (another version's Ruby half), once
-                // that gem is activated.
-                if let Some(rb) = self.built_gem_file_on_load_path(cand, entries) {
-                    return Some(rb);
+                if let Some(built) = self.built_override_of_stand_in(cand, entries) {
+                    return Some(built);
                 }
                 return Some(p);
             }

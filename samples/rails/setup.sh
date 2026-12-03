@@ -41,12 +41,15 @@ gem=("$monoruby" "$("$monoruby" -e '
   print gem')")
 
 if ! "$monoruby" -e 'gem "rails", ARGV[0]' "$rails_version" 2> /dev/null; then
-  echo "== installing rails ($rails_version) for monoruby"
+  echo "== installing rails ($rails_version) for $monoruby"
   "${gem[@]}" install rails --version "$rails_version" --no-document
 fi
 
-# `gem install` puts the `rails` executable next to monoruby (Gem.bindir).
-rails="$("$monoruby" -e 'print Gem.bindir')/rails"
+# The `rails` executable is railties'. Ask for it by gem rather than looking
+# in Gem.bindir: when the rails monoruby found is a host CRuby's (its gem
+# directories are on monoruby's Gem.path), the check above installs nothing
+# and monoruby's Gem.bindir has no `rails`.
+rails="$("$monoruby" -e 'print Gem.bin_path("railties", "rails", ARGV[0])' "$rails_version")"
 
 echo "== $monoruby $rails new $app -m $here/template.rb"
 "$monoruby" "$rails" new "$app" -m "$here/template.rb" "$@"
