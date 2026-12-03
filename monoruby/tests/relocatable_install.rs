@@ -170,13 +170,14 @@ fn a_relocated_tree_finds_its_own_ruby_and_extensions() {
     // The three Ruby trees are symlinks here, so the files loaded from
     // them resolve to somewhere outside the tree; they are monoruby's own
     // all the same (#2152): no `__` helper of `builtins/` is listed, and a
-    // builtin's frame is an internal one.
+    // builtin's frame shows at its caller's line, as CRuby's own internal
+    // frames do.
     assert_eq!(
         run(
             &dir,
             r#"e = ([1].each { raise "x" } rescue $!)
                p [Kernel.private_instance_methods.grep(/\A__/).size,
-                  e.backtrace.any? { |l| l.start_with?("<internal:array>:") },
+                  e.backtrace.any? { |l| l.start_with?("-e:1:in 'Array#each'") },
                   e.backtrace.none? { |l| l.include?("/builtins/") }]"#
         ),
         "[3, true, true]"

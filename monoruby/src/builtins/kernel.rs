@@ -1499,6 +1499,26 @@ fn caller_frames(
                     ))
                 })
             };
+            // A frame of builtins/*.rb, or a native frame called from
+            // one, shows where the Ruby code outside them called in
+            // (see `caller_site_outside_builtins`).
+            let resolved = match resolved {
+                Some(r) if crate::globals::is_builtins_path(&r.0.path) => {
+                    let start = if globals.store[func_id].is_iseq().is_some() {
+                        Some(cfp)
+                    } else {
+                        prev_cfp
+                    };
+                    start
+                        .and_then(|c| caller_site_outside_builtins(globals, c))
+                        .map(|(loc, source)| {
+                            let line = source.get_line(&loc);
+                            (source, line, Some(loc))
+                        })
+                        .or(Some(r))
+                }
+                r => r,
+            };
             let frame = match resolved {
                 Some((source, line, site)) => {
                     let path = crate::globals::display_path(&source).into_owned();
@@ -1818,6 +1838,28 @@ pub(crate) fn native_call_site(
     Some((info.sourcemap[idx], info.sourceinfo.clone()))
 }
 
+///
+/// Where CRuby shows the frame `cfp` when it is one of the methods
+/// builtins/*.rb defines (C functions in CRuby): at its caller's line, as
+/// a C frame, and past that caller too while it is one of them as well
+/// (CRuby 3.4 and later show their own `<internal:...>` frames so, e.g.
+/// `-e:1:in 'Integer#times'`). `None` when a caller on the way is not a
+/// resolvable iseq frame.
+///
+pub(crate) fn caller_site_outside_builtins(
+    globals: &Globals,
+    mut cfp: crate::executor::Cfp,
+) -> Option<(crate::ast::Loc, crate::ast::SourceInfoRef)> {
+    for _ in 0..65536usize {
+        let (loc, source) = native_call_site(globals, cfp)?;
+        if !crate::globals::is_builtins_path(&source.path) {
+            return Some((loc, source));
+        }
+        cfp = cfp.prev()?;
+    }
+    None
+}
+
 /// Whether a native frame is the raise machinery itself. CRuby's
 /// backtraces never show `Kernel#raise` / `Kernel#fail` — the raised
 /// exception is attributed to the Ruby frame that called them. The
@@ -1860,7 +1902,20 @@ pub(crate) fn push_builtin_trace(
         return;
     }
     let originating = err.trace().is_empty();
-    match native_call_site(globals, vm.cfp()) {
+    let site = native_call_site(globals, vm.cfp());
+    // A `__`-named native helper called from builtins/*.rb is a step of
+    // a method CRuby writes in C (`Kernel#Float` calling `__float`), or
+    // a `Primitive` of one of its own `<internal:...>` methods: no frame
+    // of its own in CRuby, so none here.
+    if let Some((_, source)) = &site
+        && crate::globals::is_builtins_path(&source.path)
+        && globals.store[fid]
+            .name()
+            .is_some_and(|n| n.get_name().starts_with("__"))
+    {
+        return;
+    }
+    match site {
         Some((loc, source)) => {
             err.push_trace_with_self(loc, source, fid, vm.cfp().lfp().self_val())
         }
@@ -2008,16 +2063,30 @@ fn walk_backtrace(
                         ))
                     })
                     .unwrap_or_else(|| info.get_location());
+                let mut enc = crate::globals::path_encoding(&info.sourceinfo);
+                // A frame of builtins/*.rb shows where the Ruby code
+                // outside them called in (see `caller_site_outside_builtins`).
+                let loc = match crate::globals::is_builtins_path(&info.sourceinfo.path)
+                    .then(|| caller_site_outside_builtins(globals, cfp))
+                    .flatten()
+                {
+                    Some((l, source)) => {
+                        enc = crate::globals::path_encoding(&source);
+                        format!(
+                            "{}:{}",
+                            crate::globals::display_path(&source),
+                            source.get_line(&l)
+                        )
+                    }
+                    None => loc,
+                };
                 let desc = label(func_id, frame_self);
                 // CRuby 3.4+ delimits the label with single quotes
                 // ("…:in '<main>'") instead of the legacy backticks;
                 // monoruby targets Ruby 4.0 so we follow suit. Keeps
                 // `caller_locations` (which regex-parses these
                 // strings) able to extract the label.
-                v.push(crate::globals::backtrace_line(
-                    line(&loc, &desc),
-                    crate::globals::path_encoding(&info.sourceinfo),
-                ));
+                v.push(crate::globals::backtrace_line(line(&loc, &desc), enc));
             } else if include_native {
                 let desc = label(func_id, frame_self);
                 // CRuby renders a C frame at its *call site*: the

@@ -530,6 +530,9 @@ impl MonorubyErr {
     }
 
     pub fn push_trace(&mut self, loc: Loc, sourceinfo: SourceInfoRef, fid: FuncId) {
+        if crate::globals::is_builtins_path(&sourceinfo.path) {
+            return self.trace.push((None, Some(fid), None));
+        }
         self.locate_native_frames(loc, &sourceinfo);
         self.trace.push((Some((loc, sourceinfo)), Some(fid), None));
     }
@@ -543,14 +546,23 @@ impl MonorubyErr {
         fid: FuncId,
         frame_self: Value,
     ) {
-        self.locate_native_frames(loc, &sourceinfo);
         let hint = Store::label_hint(Some(frame_self));
+        if crate::globals::is_builtins_path(&sourceinfo.path) {
+            return self.trace.push((None, Some(fid), hint));
+        }
+        self.locate_native_frames(loc, &sourceinfo);
         self.trace.push((Some((loc, sourceinfo)), Some(fid), hint));
     }
 
     ///
     /// Give the native frames just above the frame being pushed its
     /// position.
+    ///
+    /// A frame at a position in the `builtins/` tree is pushed the same
+    /// way, waiting: CRuby (3.4 and later) shows the frames of its own
+    /// `<internal:...>` Ruby methods at their caller's line, as C frames
+    /// (`-e:1:in 'Integer#times'`), and the methods builtins/*.rb defines
+    /// are C functions there. So is a native frame called from one.
     ///
     /// A C frame has no line of its own: CRuby shows it at the line the
     /// nearest Ruby frame below it is stopped at (`-e:1:in 'Array#=='`).

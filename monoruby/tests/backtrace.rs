@@ -239,3 +239,34 @@ fn autoload_require_caller_is_at_the_reference() {
         "#,
     );
 }
+
+#[test]
+fn builtin_ruby_frames_show_at_the_callers_line() {
+    // The methods builtins/*.rb defines are C functions in CRuby, and
+    // CRuby (3.4+) shows its own `<internal:...>` frames at the caller's
+    // line too: `Integer#times`, `Array#each` / `#map`, `Kernel#Float`
+    // and `Array#first` show where they were called, nested ones the
+    // outermost caller's line, and a `__` helper (`__float`, `__first`)
+    // has no frame. The same for `caller` / `caller_locations`.
+    run_test_once(
+        r##"
+        def strip(locs) = locs.map { |l| [l.path == __FILE__, l.lineno, l.label] }
+        def bt
+          yield
+        rescue => e
+          [e.message, strip(e.backtrace_locations.first(4)),
+           e.backtrace.first(3).map { |l| l.sub(/\A.*:(\d+:in )/, '\1') }]
+        end
+        def here = caller_locations(0, 4)
+        res = []
+        res << bt { 1.times { raise "a" } }
+        res << bt { [1].map { [2].each { raise "b" } } }
+        res << bt { Float("zz") }
+        res << bt { [1, 2].first(-1) }
+        res << bt { [1, 2].last("x") }
+        res << strip([1].map { here }.first)
+        res << [1].each { res << caller(0, 2).map { |l| l.sub(/\A.*:(\d+:in )/, '\1') } }
+        res
+        "##,
+    );
+}

@@ -120,7 +120,8 @@ fn real_root() -> &'static std::path::Path {
 /// install root is spelled (#2152). Through a symlink they used to count
 /// as user code: the `__` helpers were listed among `Kernel`'s methods,
 /// the loops of `Array#each` / `#map` ran on a redefined `Integer#<`, and
-/// their frames showed the install path instead of `<internal:array>`.
+/// their frames showed the install path instead of the caller's line
+/// (`-e:2:in 'Array#each'`, as CRuby shows its own internal frames).
 #[test]
 fn builtins_are_internal_under_a_symlinked_root() {
     // What CRuby answers too.
@@ -153,10 +154,16 @@ fn builtins_are_internal_under_a_symlinked_root() {
     let args = ["--disable=gems", "-e", FRAMES];
     let (linked, _) = run_with_root(&link, &args, "symlinked root");
     let (real, _) = run_with_root(real_root(), &args, "real root");
+    let ruby = Command::new(monoruby_test_support::ruby_path())
+        .args(args)
+        .output()
+        .unwrap();
+    let ruby = String::from_utf8_lossy(&ruby.stdout);
     assert!(
-        real.contains("<internal:array>:"),
-        "Array#each should have an internal frame: {real}"
+        real.contains("-e:2:in 'Array#each'"),
+        "Array#each should show at its caller's line: {real}"
     );
+    assert_eq!(real, ruby, "the real root's frames should be CRuby's");
     assert_eq!(linked, real, "frames depend on the root's spelling");
     let _ = std::fs::remove_dir_all(&dir);
 }
