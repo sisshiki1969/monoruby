@@ -734,6 +734,15 @@ pub(in crate::codegen) enum LInst {
         dst: FPReg,
         base: usize,
     },
+    /// `dst <- lhs <op> rhs` with a constant `rhs` (x86-64: a `[rip + c]`
+    /// memory operand; aarch64: materialized in scratch `d1`).
+    FloatBinOpImm {
+        kind: BinOpK,
+        lhs: FPReg,
+        rhs: f64,
+        dst: FPReg,
+        base: usize,
+    },
     /// `dst <- <op> src` in FP registers (`Neg` flips the sign bit; `Pos`
     /// copies). `src` and `dst` may be the same register.
     FloatUnOp {
@@ -772,6 +781,19 @@ pub(in crate::codegen) enum LInst {
         kind: CmpKind,
         lhs: FPReg,
         rhs: FPReg,
+        base: usize,
+    },
+    /// [`Self::FloatCmp`] against the constant `rhs`.
+    FloatCmpImm {
+        kind: CmpKind,
+        lhs: FPReg,
+        rhs: f64,
+        base: usize,
+    },
+    /// [`Self::FloatCmpFlags`] against the constant `rhs`.
+    FloatCmpFlagsImm {
+        lhs: FPReg,
+        rhs: f64,
         base: usize,
     },
     /// Set the condition flags from the float compare `lhs <=> rhs`

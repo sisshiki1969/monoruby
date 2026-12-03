@@ -27,6 +27,27 @@ enum FloatBinOpPlan {
     Fold(f64),
     /// The fpr path: load operands into fpr, allocate the destination, emit.
     FprOp,
+    /// One operand is a constant: only `var` is loaded into an fpr, and the
+    /// constant `imm` is the op's right operand as it stands
+    /// (`FloatBinOpImm`). The constant may come from the left side for a
+    /// commutative op.
+    ImmRhs(ImmOperand),
+}
+
+///
+/// A float binary op or comparison with exactly one constant operand:
+/// the variable operand to load, and the constant, which the backend reads
+/// from memory instead of an fpr. `swapped` when the constant was the
+/// left operand.
+///
+#[derive(Clone, Copy)]
+struct ImmOperand {
+    var: SlotId,
+    class: FOpClass,
+    imm_slot: SlotId,
+    imm_class: FOpClass,
+    imm: f64,
+    swapped: bool,
 }
 
 fn cmp<T>(kind: CmpKind, lhs: T, rhs: T) -> bool
@@ -585,9 +606,50 @@ impl AbstractState {
             && Immediate::flonum(result).is_some()
         {
             FloatBinOpPlan::Fold(result)
+        } else if let Some(op) = self.imm_operand(info, matches!(kind, BinOpK::Add | BinOpK::Mul)) {
+            FloatBinOpPlan::ImmRhs(op)
         } else {
             FloatBinOpPlan::FprOp
         }
+    }
+
+    ///
+    /// The [`ImmOperand`] of *info* when exactly one operand is a numeric
+    /// constant: the right one, or the left one when *swappable*.
+    ///
+    fn imm_operand(&self, info: FBinOpInfo, swappable: bool) -> Option<ImmOperand> {
+        match (self.coerce_C_f64(info.lhs), self.coerce_C_f64(info.rhs)) {
+            (None, Some(imm)) => Some(ImmOperand {
+                var: info.lhs,
+                class: info.lhs_class,
+                imm_slot: info.rhs,
+                imm_class: info.rhs_class,
+                imm,
+                swapped: false,
+            }),
+            (Some(imm), None) if swappable => Some(ImmOperand {
+                var: info.rhs,
+                class: info.rhs_class,
+                imm_slot: info.lhs,
+                imm_class: info.lhs_class,
+                imm,
+                swapped: true,
+            }),
+            _ => None,
+        }
+    }
+
+    ///
+    /// Load the variable operand of *op* into an fpr; the constant stays a
+    /// constant (its slot keeps `C`), read only for liveness.
+    ///
+    fn load_imm_operand(&mut self, ir: &mut AsmIr, op: ImmOperand) -> FPReg {
+        let fpr = self.fetch_float_assume(ir, op.var, op.class);
+        match op.imm_class {
+            FOpClass::Float => self.use_as_float(op.imm_slot),
+            FOpClass::Integer => self.use_as_value(op.imm_slot),
+        }
+        fpr
     }
 
     pub(crate) fn binop_float(&mut self, ir: &mut AsmIr, kind: BinOpK, dst: Option<SlotId>, info: FBinOpInfo) {
@@ -602,6 +664,24 @@ impl AbstractState {
                 let (lhs, rhs, dst) = self.load_binary_ret_fpr(ir, dst, info);
                 if let Some(dst) = dst {
                     ir.fpr_binop(kind, lhs, rhs, dst);
+                }
+            }
+            FloatBinOpPlan::ImmRhs(op) => {
+                let lhs = self.load_imm_operand(ir, op);
+                // As in `load_binary_ret_fpr`: in place only when nothing
+                // else holds the operand's fpr, and the operand pinned while
+                // the destination is allocated.
+                self.pin_fpr(lhs);
+                let dst = dst.map(|dst| {
+                    if dst == op.var && !self.fpr_shared(lhs, dst) {
+                        self.def_F_with_fpr(dst, lhs)
+                    } else {
+                        self.def_F(dst)
+                    }
+                });
+                self.unpin_fpr(lhs);
+                if let Some(dst) = dst {
+                    ir.fpr_binop_imm(kind, lhs, op.imm, dst);
                 }
             }
         }
@@ -782,12 +862,18 @@ impl AbstractState {
             return;
         };
         self.guard_float_cmp_exact(ir, info);
-        let binary_fpr = self.load_binary_fpr(ir, info);
-        ir.push(AsmInst::FloatCmp {
-            kind,
-            lhs: binary_fpr.0,
-            rhs: binary_fpr.1,
-        });
+        if let Some(op) = self.imm_operand(info, true) {
+            let lhs = self.load_imm_operand(ir, op);
+            let kind = if op.swapped { int_range::flip(kind) } else { kind };
+            ir.push(AsmInst::FloatCmpImm { kind, lhs, rhs: op.imm });
+        } else {
+            let binary_fpr = self.load_binary_fpr(ir, info);
+            ir.push(AsmInst::FloatCmp {
+                kind,
+                lhs: binary_fpr.0,
+                rhs: binary_fpr.1,
+            });
+        }
         self.def_rax2acc(ir, dst);
     }
 
@@ -1160,6 +1246,15 @@ impl AbstractState {
         // only in a GP register (an ivar just loaded) must be read from
         // there (`FprLoad::FromStack`'s `gp`), not from its stale home.
         self.guard_float_cmp_exact(ir, info);
+        if let Some(op) = self.imm_operand(info, true) {
+            let lhs = self.load_imm_operand(ir, op);
+            self.gp_regfile.invalidate(dst);
+            self.flush_gp_keep_pin(ir);
+            ir.push(AsmInst::FloatCmpFlagsImm { lhs, rhs: op.imm });
+            self.def_C(dst, Value::nil());
+            let kind = if op.swapped { int_range::flip(kind) } else { kind };
+            return Some(CondFlags::Float(kind));
+        }
         let mode = self.load_binary_fpr(ir, info);
         self.gp_regfile.invalidate(dst);
         self.flush_gp_keep_pin(ir);

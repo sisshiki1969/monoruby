@@ -314,6 +314,7 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::FprMove(..)
             | AsmInst::FprSwap(..)
             | AsmInst::FloatBinOp { .. }
+            | AsmInst::FloatBinOpImm { .. }
             | AsmInst::FloatUnOp { .. }
             | AsmInst::F64ToFpr(..)
             | AsmInst::I64ToBoth(..)
@@ -336,10 +337,12 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::IntegerCmpReg { .. }
             | AsmInst::IntegerCmpImm { .. }
             | AsmInst::FloatCmp { .. }
+            | AsmInst::FloatCmpImm { .. }
             | AsmInst::CmpFlags { .. }
             | AsmInst::CmpImmFlags { .. }
             | AsmInst::TestBitFlags { .. }
             | AsmInst::FloatCmpFlags { .. }
+            | AsmInst::FloatCmpFlagsImm { .. }
             | AsmInst::FixnumNeg { .. }
             | AsmInst::FixnumBitNot { .. }
             | AsmInst::BoolBinOp { .. }
@@ -1772,6 +1775,13 @@ impl AsmIr {
             rhs: binary_fpr.1,
         });
     }
+
+    /// `dst <- lhs <op> rhs` with a constant `rhs`, which the backend reads
+    /// as a memory operand from the constant pool (x86-64) instead of
+    /// loading it into an FP register first.
+    pub(super) fn fpr_binop_imm(&mut self, kind: BinOpK, lhs: FPReg, rhs: f64, dst: FPReg) {
+        self.push(AsmInst::FloatBinOpImm { kind, lhs, rhs, dst });
+    }
 }
 
 ///
@@ -2463,6 +2473,14 @@ pub(super) enum AsmInst {
     FloatBinOp {
         kind: BinOpK,
         binary_fpr: (FPReg, FPReg),
+        dst: FPReg,
+    },
+    /// `dst <- lhs <op> rhs` where `rhs` is a constant: no FP register
+    /// holds it (x86-64 reads it as `[rip + const]`).
+    FloatBinOpImm {
+        kind: BinOpK,
+        lhs: FPReg,
+        rhs: f64,
         dst: FPReg,
     },
     /// `dst <- <op> src`. `src` and `dst` may be the same register.
@@ -3497,6 +3515,12 @@ pub(super) enum AsmInst {
         lhs: FPReg,
         rhs: FPReg,
     },
+    /// [`Self::FloatCmp`] against the constant `rhs`.
+    FloatCmpImm {
+        kind: CmpKind,
+        lhs: FPReg,
+        rhs: f64,
+    },
     ///
     /// Flag-setting integer compare `cmp lhs, rhs`: no result register, only
     /// the CPU condition flags, which the following [`Self::BrFlags`] reads.
@@ -3530,6 +3554,11 @@ pub(super) enum AsmInst {
     FloatCmpFlags {
         lhs: FPReg,
         rhs: FPReg,
+    },
+    /// [`Self::FloatCmpFlags`] against the constant `rhs`.
+    FloatCmpFlagsImm {
+        lhs: FPReg,
+        rhs: f64,
     },
     ///
     /// Conditional branch on the condition flags a preceding flag-setting
@@ -4417,6 +4446,7 @@ impl AsmInst {
                 dst,
                 ..
             } => vec![*l, *r, *dst],
+            Self::FloatBinOpImm { lhs, dst, .. } => vec![*lhs, *dst],
             Self::FloatUnOp { src, dst, .. } => vec![*src, *dst],
             Self::F64ToFpr(_, x) => vec![*x],
             Self::I64ToBoth(_, _, x) => vec![*x],
@@ -4457,6 +4487,7 @@ impl AsmInst {
             Self::CFunc_FF_F { lhs, rhs, dst, .. } => vec![*lhs, *rhs, *dst],
             Self::FloatCmp { lhs, rhs, .. } => vec![*lhs, *rhs],
             Self::FloatCmpFlags { lhs, rhs } => vec![*lhs, *rhs],
+            Self::FloatCmpImm { lhs, .. } | Self::FloatCmpFlagsImm { lhs, .. } => vec![*lhs],
             _ => vec![],
         }
     }
@@ -4481,6 +4512,9 @@ impl AsmInst {
                 "{:?} = {:?} {:?} {:?}",
                 dst, binary_fpr.0, kind, binary_fpr.1
             ),
+            Self::FloatBinOpImm { kind, lhs, rhs, dst } => {
+                format!("{:?} = {:?} {:?} {rhs}", dst, lhs, kind)
+            }
             Self::FloatUnOp { kind, src, dst } => format!("{:?} = {:?} {:?}", dst, kind, src),
 
             Self::F64ToFpr(f, dst) => format!("{:?} = {}", dst, f),

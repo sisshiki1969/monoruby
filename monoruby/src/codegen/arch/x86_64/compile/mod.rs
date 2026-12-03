@@ -115,10 +115,13 @@ impl Codegen {
             | AsmInst::IntegerBinOpImm { .. }
             | AsmInst::IntegerDouble { .. }
             | AsmInst::FloatBinOp { .. }
+            | AsmInst::FloatBinOpImm { .. }
             | AsmInst::FloatUnOp { .. }
             | AsmInst::I64ToBoth(..)
             | AsmInst::FloatCmp { .. }
+            | AsmInst::FloatCmpImm { .. }
             | AsmInst::FloatCmpFlags { .. }
+            | AsmInst::FloatCmpFlagsImm { .. }
             | AsmInst::Ret
             | AsmInst::MethodRet(..)
             | AsmInst::BlockBreak(..)
@@ -1076,6 +1079,26 @@ impl Codegen {
                 self.setflag_float(kind);
             }
             LInst::FloatCmpFlags { lhs, rhs, base } => self.cmp_float((lhs, rhs), base),
+            LInst::FloatBinOpImm {
+                kind,
+                lhs,
+                rhs,
+                dst,
+                base,
+            } => self.float_binop_imm(kind, dst, lhs, rhs, base),
+            LInst::FloatCmpImm {
+                kind,
+                lhs,
+                rhs,
+                base,
+            } => {
+                monoasm! { &mut self.jit,
+                    xorq rax, rax;
+                };
+                self.cmp_float_imm(lhs, rhs, base);
+                self.setflag_float(kind);
+            }
+            LInst::FloatCmpFlagsImm { lhs, rhs, base } => self.cmp_float_imm(lhs, rhs, base),
             LInst::FloatCondBr { kind, brkind, dest } => self.condbr_float(kind, dest, brkind),
             // ---- FP pool save/restore + FP C-calls ---------------------------
             LInst::FprSave { using_fpr, cont } => self.fpr_save_with_cont(using_fpr, cont),

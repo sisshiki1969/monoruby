@@ -612,6 +612,11 @@ impl Codegen {
                 rhs,
                 base: frame.base_stack_offset,
             }),
+            AsmInst::FloatCmpFlagsImm { lhs, rhs } => self.encode_linst(LInst::FloatCmpFlagsImm {
+                lhs,
+                rhs,
+                base: frame.base_stack_offset,
+            }),
             // Branch on the flags the preceding flag-setting instruction left.
             AsmInst::BrFlags {
                 flags,
@@ -645,6 +650,13 @@ impl Codegen {
                 dst,
                 base: frame.base_stack_offset,
             }),
+            AsmInst::FloatBinOpImm { kind, lhs, rhs, dst } => self.encode_linst(LInst::FloatBinOpImm {
+                kind,
+                lhs,
+                rhs,
+                dst,
+                base: frame.base_stack_offset,
+            }),
             AsmInst::FloatUnOp { kind, src, dst } => self.encode_linst(LInst::FloatUnOp {
                 kind,
                 src,
@@ -663,6 +675,12 @@ impl Codegen {
             // picks NaN-correct condition codes (x86 ucomisd + setp tricks,
             // aarch64 fcmp + MI/LS conditions).
             AsmInst::FloatCmp { kind, lhs, rhs } => self.encode_linst(LInst::FloatCmp {
+                kind,
+                lhs,
+                rhs,
+                base: frame.base_stack_offset,
+            }),
+            AsmInst::FloatCmpImm { kind, lhs, rhs } => self.encode_linst(LInst::FloatCmpImm {
                 kind,
                 lhs,
                 rhs,
