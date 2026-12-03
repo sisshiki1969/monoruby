@@ -291,6 +291,23 @@ module Kernel
     end
   end
 
+  # `Kernel#Float`, Ruby as CRuby's kernel.rb version is: the common
+  # call is the one whose argument already is the answer (or an Integer),
+  # and here the JIT folds that class test into the caller instead of
+  # calling a native (149 -> 33 Ir for `Float(1.5)`). Parsing a String,
+  # `to_f` coercion and the check of a non-boolean `exception:` are the
+  # native `__float` (src/builtins/kernel.rs). `Integer()` stays native:
+  # its fast case is a single class test there too, and a Ruby wrapper
+  # only added the wrapper's cost to the String case.
+  def Float(arg, exception: true)
+    if exception == true
+      return arg if arg.instance_of?(Float)
+      return arg.to_f if arg.instance_of?(Integer)
+      return __float(arg)
+    end
+    __float(arg, exception: exception)
+  end
+
   # `Kernel#print` is a native builtin (see builtins/kernel.rs): it
   # delegates to `$stdout.print` but additionally writes `$_` when
   # called with no arguments, which a pure-Ruby definition can't do

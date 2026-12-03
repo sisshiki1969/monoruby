@@ -170,9 +170,7 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func_with(INTEGER_CLASS, "to_s", to_s, 0, 1, false);
     globals.define_builtin_alias(INTEGER_CLASS, "inspect", "to_s");
     globals.define_builtin_func(INTEGER_CLASS, "eql?", eql_, 1);
-    // `magnitude` is a true alias of `abs` (ruby/spec core/integer/magnitude_spec.rb).
-    globals.define_builtin_func(INTEGER_CLASS, "abs", abs, 0);
-    globals.define_builtin_alias(INTEGER_CLASS, "magnitude", "abs");
+    // `abs` / `magnitude` are Ruby (builtins/integer.rb).
     globals.define_builtin_func_with(INTEGER_CLASS, "pow", pow, 1, 2, false);
     globals.define_builtin_func_with(INTEGER_CLASS, "floor", int_floor, 0, 1, false);
     globals.define_builtin_func_with(INTEGER_CLASS, "ceil", int_ceil, 0, 1, false);
@@ -1495,33 +1493,6 @@ fn zero_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 }
 
 ///
-/// ### Integer#abs
-///
-/// - abs -> Integer
-///
-/// Returns the absolute value of the integer.
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/abs.html]
-#[monoruby_builtin]
-fn abs(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(match lfp.self_val().unpack() {
-        RV::Fixnum(i) => match i.checked_neg() {
-            Some(neg) if i < 0 => Value::integer(neg),
-            None if i < 0 => Value::bigint(-BigInt::from(i)),
-            _ => lfp.self_val(),
-        },
-        RV::BigInt(b) => {
-            if b < &BigInt::ZERO {
-                Value::bigint(-b)
-            } else {
-                lfp.self_val()
-            }
-        }
-        _ => unreachable!(),
-    })
-}
-
-///
 /// ### Integer#pow
 ///
 /// - pow(other) -> Numeric
@@ -1587,6 +1558,16 @@ fn pow10(n: u32) -> BigInt {
     BigInt::from(10u64).pow(n)
 }
 
+/// A Fixnum receiver and `10^neg` as `i128`s, for the digit counts whose
+/// power of ten fits an `i64` (1..=18). A Fixnum's magnitude is below
+/// 2^62, so every quotient and product below stays inside `i128` and the
+/// BigInt arithmetic (a few hundred Ir and several allocations per call)
+/// is only needed for a Bignum receiver or a larger digit count.
+fn fixnum_and_pow10(lfp: Lfp, neg: u32) -> Option<(i128, i128)> {
+    let x = lfp.self_val().try_fixnum()?;
+    (neg <= 18).then(|| (x as i128, 10i128.pow(neg)))
+}
+
 ///
 /// ### Integer#floor
 ///
@@ -1604,6 +1585,9 @@ fn int_floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
         return Ok(lfp.self_val());
     }
     let neg = (-ndigits) as u32;
+    if let Some((x, d)) = fixnum_and_pow10(lfp, neg) {
+        return Ok(Value::from_i128(x.div_euclid(d) * d));
+    }
     let d = pow10(neg);
     let val = self_to_bigint(lfp);
     // Ruby integer division floors toward negative infinity.
@@ -1628,6 +1612,9 @@ fn int_ceil(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
         return Ok(lfp.self_val());
     }
     let neg = (-ndigits) as u32;
+    if let Some((x, d)) = fixnum_and_pow10(lfp, neg) {
+        return Ok(Value::from_i128(-((-x).div_euclid(d)) * d));
+    }
     let d = pow10(neg);
     let val = self_to_bigint(lfp);
     let quot = num::integer::div_ceil(val, d.clone());
@@ -1656,6 +1643,9 @@ fn int_truncate(
         return Ok(lfp.self_val());
     }
     let neg = (-ndigits) as u32;
+    if let Some((x, d)) = fixnum_and_pow10(lfp, neg) {
+        return Ok(Value::from_i128(x / d * d));
+    }
     let d = pow10(neg);
     let val = self_to_bigint(lfp);
     // Truncate toward zero.
@@ -1711,6 +1701,20 @@ fn int_round(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
         return Ok(lfp.self_val());
     }
     let neg = (-ndigits) as u32;
+    if let Some((x, d)) = fixnum_and_pow10(lfp, neg) {
+        use crate::value::RoundHalf;
+        let (quot, rem) = (x.abs() / d, x.abs() % d);
+        let half_d = d / 2;
+        let up = rem > half_d
+            || (rem == half_d
+                && match half {
+                    Some(RoundHalf::Down) => false,
+                    Some(RoundHalf::Even) => quot % 2 != 0,
+                    _ => true,
+                });
+        let r = (quot + up as i128) * d;
+        return Ok(Value::from_i128(if x < 0 { -r } else { r }));
+    }
     let d = pow10(neg);
     let val = self_to_bigint(lfp);
     let is_neg = val < BigInt::ZERO;
@@ -1918,6 +1922,35 @@ fn format_bigint_base(n: &BigInt, base: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integer_abs_ruby() {
+        // `abs` / `magnitude` are Ruby (builtins/integer.rb).
+        run_test(
+            r#"
+            [5.abs, (-5).abs, 0.abs, (-2**62).abs, (-2**62 + 1).abs, (2**62 - 1).abs,
+             (-2**64).abs, (2**64).abs, (-3).magnitude, 3.method(:magnitude).owner,
+             3.method(:abs).arity]
+            "#,
+        );
+    }
+
+    #[test]
+    fn integer_round_negative_digits_fixnum() {
+        // The i128 fast path of round / floor / ceil / truncate for a
+        // Fixnum and 1..=18 digits, against the BigInt path beyond it.
+        run_test(
+            r#"
+            xs = [12345, -12345, 15, 25, -15, -25, 35, -35, 4611686018427387903,
+                  -4611686018427387904, 0, 5, -5, 10**17 * 5, -(10**17 * 5), 10**18 - 1]
+            xs.flat_map do |x|
+              [-1, -2, -17, -18, -19, -20].map do |d|
+                [x.round(d), x.round(d, half: :even), x.round(d, half: :down),
+                 x.round(d, half: :up), x.floor(d), x.ceil(d), x.truncate(d)]
+              end
+            end
+            "#,
+        );
+    }
     use crate::tests::*;
 
     #[test]
