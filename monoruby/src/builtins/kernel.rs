@@ -1432,7 +1432,11 @@ fn caller_frames(
     // truncate); the bound is only a runaway guard.
     for _ in 0..65536usize {
         let prev_cfp = cfp.prev();
-        let transparent = is_transparent_native_frame(globals, cfp.lfp().func_id());
+        // A `__` helper hides from the output only: the frames `level`
+        // skips (the walk's own `__caller_frames` / `__backtrace` among
+        // them) are counted as they always were.
+        let transparent = is_transparent_native_frame(globals, cfp.lfp().func_id())
+            || (visible >= level && is_hidden_builtin_helper(globals, cfp));
         if !transparent && {
             let i = visible;
             visible += 1;
@@ -1860,6 +1864,20 @@ pub(crate) fn caller_site_outside_builtins(
     None
 }
 
+/// Whether the frame `cfp` is a `__`-named native helper called from
+/// builtins/*.rb: a step of a method CRuby writes in C, or a `Primitive`
+/// of one of its own `<internal:...>` methods, so no frame of its own in
+/// CRuby's backtraces (see `push_builtin_trace`).
+pub(crate) fn is_hidden_builtin_helper(globals: &Globals, cfp: crate::executor::Cfp) -> bool {
+    let info = &globals.store[cfp.lfp().func_id()];
+    info.is_iseq().is_none()
+        && info
+            .name()
+            .is_some_and(|n| n.get_name().starts_with("__"))
+        && native_call_site(globals, cfp)
+            .is_some_and(|(_, source)| crate::globals::is_builtins_path(&source.path))
+}
+
 /// Whether a native frame is the raise machinery itself. CRuby's
 /// backtraces never show `Kernel#raise` / `Kernel#fail` — the raised
 /// exception is attributed to the Ruby frame that called them. The
@@ -2006,7 +2024,11 @@ fn walk_backtrace(
     let mut visible = 0usize;
     for _ in 0..max_frames * 4 {
         let prev_cfp = cfp.prev();
-        let transparent = is_transparent_native_frame(globals, cfp.lfp().func_id());
+        // A `__` helper hides from the output only: the frames `level`
+        // skips (the walk's own `__caller_frames` / `__backtrace` among
+        // them) are counted as they always were.
+        let transparent = is_transparent_native_frame(globals, cfp.lfp().func_id())
+            || (visible >= level && is_hidden_builtin_helper(globals, cfp));
         if visible >= max_frames + level {
             break;
         }
@@ -2094,29 +2116,17 @@ fn walk_backtrace(
                 // saved into this frame's cont-slot when it made the
                 // call. Fall back to `<internal>` when the outer frame
                 // isn't a resolvable iseq (invoker boundary).
-                let loc = prev_cfp.and_then(|outer| {
-                    let outer_fid = outer.lfp().func_id();
-                    let iseq = globals.store[outer_fid].is_iseq()?;
-                    let info = &globals.store[iseq];
-                    let slot = cfp.caller_pc_slot();
-                    if slot == 0 || slot % 8 != 0 {
-                        return None;
-                    }
-                    // SAFETY: validated against the bytecode span below.
-                    let pc = unsafe { crate::bytecode::BytecodePtr::from_raw(slot as *mut _)? };
-                    if !info.contains_pc(pc) {
-                        return None;
-                    }
-                    let idx = info.get_pc_index(Some(pc)).to_usize();
-                    let loc = info.sourcemap[idx];
-                    Some((
+                // Called from builtins/*.rb, it shows where the Ruby code
+                // outside them called in, as a builtins frame does.
+                let loc = caller_site_outside_builtins(globals, cfp).map(|(l, source)| {
+                    (
                         format!(
                             "{}:{}",
-                            crate::globals::display_path(&info.sourceinfo),
-                            info.sourceinfo.get_line(&loc)
+                            crate::globals::display_path(&source),
+                            source.get_line(&l)
                         ),
-                        crate::globals::path_encoding(&info.sourceinfo),
-                    ))
+                        crate::globals::path_encoding(&source),
+                    )
                 });
                 v.push(match loc {
                     Some((l, enc)) => crate::globals::backtrace_line(line(&l, &desc), enc),
