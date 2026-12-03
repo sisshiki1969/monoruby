@@ -654,6 +654,10 @@ fn absolute_require_of_a_stand_in_name_gets_the_stand_in() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("strscan.rb"), "raise 'not the stand-in'\n").unwrap();
     std::fs::write(dir.join("mrb_plain.rb"), "MRB_PLAIN = 1\n").unwrap();
+    // A stand-in's file name under another path: no stand-in for
+    // `sub/strscan.rb`, so it is the file itself that loads.
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("strscan.rb"), "MRB_SUB = 1\n").unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_monoruby"))
         .arg("-I")
         .arg(&dir)
@@ -661,10 +665,11 @@ fn absolute_require_of_a_stand_in_name_gets_the_stand_in() {
         .arg(
             r#"
             dir = $LOAD_PATH[0]
-            r = [require(File.join(dir, "strscan")), require("strscan"),
+            r = [require(File.join(dir, "strscan")), require("strscan"), require(File.join(dir, "strscan")),
                  StringScanner.new("ab").scan(/a/),
                  require(File.join(dir, "mrb_plain")), MRB_PLAIN,
-                 $LOADED_FEATURES.any? { _1.start_with?(dir) && _1.end_with?("/strscan.rb") }]
+                 $LOADED_FEATURES.any? { _1.start_with?(dir) && _1.end_with?("/strscan.rb") },
+                 require(File.join(dir, "sub", "strscan")), MRB_SUB]
             p r
             "#,
         )
@@ -678,6 +683,6 @@ fn absolute_require_of_a_stand_in_name_gets_the_stand_in() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        r#"[true, false, "a", true, 1, false]"#
+        r#"[true, false, false, "a", true, 1, false, true, 1]"#
     );
 }

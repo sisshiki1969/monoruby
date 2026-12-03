@@ -480,3 +480,62 @@ LoadError: SO returned 5 from Init_capi_status
 "
     );
 }
+
+/// An extension built against the layer, on `$LOAD_PATH` under the name
+/// of a monoruby stand-in, wins over the stand-in: with the gem's Ruby
+/// half next to it, `require "strscan"` loads that `.rb` (which then
+/// requires the `.so`), and without one it loads the `.so` itself
+/// (`Globals::built_override_of_stand_in`).
+#[test]
+fn capi_extension_replaces_a_stand_in_of_its_name() {
+    let root = manifest_dir().join("..");
+    let base = out_dir("stand_in");
+    let src = base.join("strscan.c");
+    std::fs::write(
+        &src,
+        "#include <ruby.h>\n\
+         void Init_strscan(void) { rb_define_const(rb_cObject, \"MRB_BUILT_STRSCAN\", INT2FIX(1)); }\n",
+    )
+    .unwrap();
+    let with_rb = base.join("with_rb");
+    let bare = base.join("bare");
+    for dir in [&with_rb, &bare] {
+        std::fs::create_dir_all(dir).unwrap();
+        let Ok(status) = Command::new(cc())
+            .args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror"])
+            .arg("-I")
+            .arg(root.join("monoruby_capi/include"))
+            .arg("-I")
+            .arg(root.join("monoruby_ext_sys/include"))
+            .arg("-I")
+            .arg(Path::new(env!("MONORUBY_INSTALL_ROOT")).join("include"))
+            .arg("-o")
+            .arg(dir.join("strscan.so"))
+            .arg(&src)
+            .arg(root.join("monoruby_capi/src/capi.c"))
+            .arg(root.join("monoruby_capi/src/st.c"))
+            .status()
+        else {
+            eprintln!("skipped: no C compiler");
+            return;
+        };
+        assert!(status.success(), "building strscan.c against monoruby_capi failed");
+    }
+    std::fs::write(
+        with_rb.join("strscan.rb"),
+        "require \"strscan.so\"\nMRB_RUBY_HALF = 1\n",
+    )
+    .unwrap();
+    let script = r#"
+        p require("strscan")
+        p [defined?(MRB_BUILT_STRSCAN), defined?(MRB_RUBY_HALF), defined?(StringScanner)]
+        p $LOADED_FEATURES.select { _1.start_with?($LOAD_PATH[0]) }.map { File.basename(_1) }
+    "#;
+    let out = run(monoruby(&with_rb).args(["-e", script]));
+    assert_eq!(
+        out,
+        "true\n[\"constant\", \"constant\", nil]\n[\"strscan.so\", \"strscan.rb\"]\n"
+    );
+    let out = run(monoruby(&bare).args(["-e", script]));
+    assert_eq!(out, "true\n[\"constant\", nil, nil]\n[\"strscan.so\"]\n");
+}
