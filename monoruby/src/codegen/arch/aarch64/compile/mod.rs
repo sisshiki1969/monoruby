@@ -1695,6 +1695,15 @@ impl Codegen {
     /// Register holding `src`'s value, ready to read: its pool register if
     /// resident (no code emitted), otherwise the spill loaded into scratch
     /// `dreg`.
+    /// Materialize the constant `f` in scratch `d<dreg>` (through x9).
+    fn a64_f64_to_scratch(&mut self, f: f64, dreg: u32) {
+        let bits = f.to_bits();
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (bits);
+            fmov d(dreg), x9;
+        );
+    }
+
     fn a64_fpr_read(&mut self, src: FPReg, dreg: u32, base: usize) -> u32 {
         match PhysMap::new(base).resolve(src) {
             FPRegLoc::Xmm(p) => p as u32,
@@ -2560,6 +2569,21 @@ impl Codegen {
                 }
                 self.a64_fpr_commit(dst, 0, base);
             }
+            LInst::FloatBinOpImm { kind, lhs, rhs, dst, base } => {
+                // The constant goes through scratch d1 (no FP memory operand
+                // on aarch64); it still takes no pool register.
+                let ld = self.a64_fpr_read(lhs, 0, base);
+                self.a64_f64_to_scratch(rhs, 1);
+                let dd = self.a64_fpr_wtmp(dst, 0, base);
+                match kind {
+                    BinOpK::Add => monoasm_arm64!(&mut self.jit, fadd d(dd), d(ld), d1;),
+                    BinOpK::Sub => monoasm_arm64!(&mut self.jit, fsub d(dd), d(ld), d1;),
+                    BinOpK::Mul => monoasm_arm64!(&mut self.jit, fmul d(dd), d(ld), d1;),
+                    BinOpK::Div => monoasm_arm64!(&mut self.jit, fdiv d(dd), d(ld), d1;),
+                    _ => unreachable!(),
+                }
+                self.a64_fpr_commit(dst, 0, base);
+            }
             LInst::FloatUnOp {
                 kind,
                 src,
@@ -2591,6 +2615,24 @@ impl Codegen {
                 let lp = self.a64_fpr_read(lhs, 0, base);
                 let rp = self.a64_fpr_read(rhs, 1, base);
                 monoasm_arm64!(&mut self.jit, fcmp d(lp), d(rp););
+            }
+            LInst::FloatCmpImm { kind, lhs, rhs, base } => {
+                let lp = self.a64_fpr_read(lhs, 0, base);
+                self.a64_f64_to_scratch(rhs, 1);
+                monoasm_arm64!(&mut self.jit, fcmp d(lp), d1;);
+                let cond = a64_float_cond_for_cmp(kind, BrKind::BrIf);
+                let rax = GP::Rax.a64();
+                self.jit.cset(rax, cond);
+                monoasm_arm64!(&mut self.jit,
+                    lsl x(rax.0), x(rax.0), #(3u32);
+                    mov x9, (FALSE_VALUE);
+                    orr x(rax.0), x(rax.0), x9;
+                );
+            }
+            LInst::FloatCmpFlagsImm { lhs, rhs, base } => {
+                let lp = self.a64_fpr_read(lhs, 0, base);
+                self.a64_f64_to_scratch(rhs, 1);
+                monoasm_arm64!(&mut self.jit, fcmp d(lp), d1;);
             }
             LInst::FloatCondBr { kind, brkind, dest } => {
                 let cond = a64_float_cond_for_cmp(kind, brkind);

@@ -438,6 +438,47 @@ impl Codegen {
             );
         }
     }
+
+    ///
+    /// `dst <- lhs <op> rhs` with a constant `rhs`, read straight from the
+    /// constant pool: `vaddsd dst, lhs, [rip + c]`. No FP register holds
+    /// the constant and no load precedes the op.
+    ///
+    pub(super) fn float_binop_imm(
+        &mut self,
+        kind: BinOpK,
+        dst: FPReg,
+        lhs: FPReg,
+        rhs: f64,
+        base_stack_offset: usize,
+    ) {
+        let (work, dst_spill_off) = match PhysMap::new(base_stack_offset).resolve(dst) {
+            FPRegLoc::Xmm(p) => (p, None),
+            FPRegLoc::Spill(off) => (0u64, Some(off)),
+        };
+        let src1 = match PhysMap::new(base_stack_offset).resolve(lhs) {
+            FPRegLoc::Xmm(p) => p,
+            FPRegLoc::Spill(off) => {
+                monoasm!( &mut self.jit,
+                    vmovq xmm1, [rbp - (off)];
+                );
+                1
+            }
+        };
+        let c = self.jit.const_f64(rhs);
+        match kind {
+            BinOpK::Add => monoasm!( &mut self.jit, vaddsd xmm(work), xmm(src1), [rip + c]; ),
+            BinOpK::Sub => monoasm!( &mut self.jit, vsubsd xmm(work), xmm(src1), [rip + c]; ),
+            BinOpK::Mul => monoasm!( &mut self.jit, vmulsd xmm(work), xmm(src1), [rip + c]; ),
+            BinOpK::Div => monoasm!( &mut self.jit, vdivsd xmm(work), xmm(src1), [rip + c]; ),
+            _ => unreachable!(),
+        }
+        if let Some(off) = dst_spill_off {
+            monoasm!( &mut self.jit,
+                vmovq [rbp - (off)], xmm(work);
+            );
+        }
+    }
 }
 
 macro_rules! cmp_main {
@@ -482,6 +523,20 @@ impl Codegen {
             (FPRegLoc::Spill(l_off), FPRegLoc::Spill(r_off)) => monoasm! { &mut self.jit,
                 vmovq xmm0, [rbp - (l_off)];
                 vucomisd xmm0, [rbp - (r_off)];
+            },
+        }
+    }
+
+    /// `lhs <=> rhs` for a constant `rhs`: `vucomisd lhs, [rip + c]`.
+    pub(super) fn cmp_float_imm(&mut self, lhs: FPReg, rhs: f64, base_stack_offset: usize) {
+        let c = self.jit.const_f64(rhs);
+        match PhysMap::new(base_stack_offset).resolve(lhs) {
+            FPRegLoc::Xmm(lp) => monoasm! { &mut self.jit,
+                vucomisd xmm(lp), [rip + c];
+            },
+            FPRegLoc::Spill(l_off) => monoasm! { &mut self.jit,
+                vmovq xmm0, [rbp - (l_off)];
+                vucomisd xmm0, [rip + c];
             },
         }
     }

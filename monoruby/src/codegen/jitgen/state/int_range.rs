@@ -333,7 +333,7 @@ fn negate(kind: CmpKind) -> CmpKind {
 }
 
 /// The same test with the operands swapped.
-fn flip(kind: CmpKind) -> CmpKind {
+pub(super) fn flip(kind: CmpKind) -> CmpKind {
     match kind {
         CmpKind::Lt => CmpKind::Gt,
         CmpKind::Gt => CmpKind::Lt,
