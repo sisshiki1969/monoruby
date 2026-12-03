@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a1f8385b.js";
+            window.path_to_searchindex_js = "searchindex-efc0fca7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -213,7 +213,7 @@ prebuilt binary, or a build from source.</p>
 <tr><th>Platform</th><th>Status</th></tr>
 </thead>
 <tbody>
-<tr><td>x86-64 Linux</td><td>Fully supported (VM + JIT). Primary CI target.</td></tr>
+<tr><td>x86-64 Linux</td><td>Fully supported (VM + JIT). Primary CI target. Needs a CPU with AVX: the generated code is VEX-encoded (monoruby exits with a message at startup otherwise).</td></tr>
 <tr><td>aarch64 macOS (Apple Silicon)</td><td>Fully supported (VM + JIT). CI runs natively on <code>macos-latest</code>.</td></tr>
 <tr><td>aarch64 Linux</td><td>Supported (VM + JIT). Exercised by the manual <code>gc-stress</code> workflow on <code>ubuntu-24.04-arm</code>.</td></tr>
 </tbody>
@@ -1949,7 +1949,7 @@ move-only generator closure. An <code>LInst</code> is built, encoded once and dr
 <tr><td>GC / ivars</td><td><code>WriteBarrier</code>, <code>IvarTyCheck</code>, <code>IvarUnset</code>, <code>NilIfZero</code></td></tr>
 <tr><td>Guards (carry a side-exit label)</td><td><code>GuardClass</code>, <code>GuardClassIn</code>, <code>BrClassNe</code>, <code>BrClassNotIn</code>, <code>KindOfConst</code>, <code>ClassInToBool</code>, <code>GuardArrayTy</code>, <code>GuardFrozen</code>, <code>GuardConstBaseClass</code>, <code>GuardConstVersion</code>, <code>GuardCapture</code>, <code>BrIfNotCaptured</code>, <code>CheckBOP</code></td></tr>
 <tr><td>Integer arithmetic</td><td><code>IntegerBinOp</code>, <code>IntegerBinOpImm</code>, <code>IntegerDouble</code>, <code>IntegerSucc</code>, <code>FixnumNeg</code>, <code>FixnumBitNot</code></td></tr>
-<tr><td>Floating point</td><td><code>FprMove</code>, <code>F64ToFpr</code>, <code>FixnumToFpr</code>, <code>FprToStack</code>, <code>FprSwap</code>, <code>FloatToFpr</code>, <code>I64ToBoth</code>, <code>FloatBinOp</code>, <code>FloatUnOp</code>, <code>MathSqrt</code>, <code>FloatCmp</code>, <code>FloatCmpFlags</code>, <code>FloatCondBr</code>, <code>FprSave</code>, <code>FprRestore</code>, <code>CFunc_F_F</code>, <code>CFunc_FF_F</code>, <code>FloatRetStore</code>, <code>FloatRetLoad</code>, <code>FloatArgMove</code>, <code>LoadDynVarSpecF</code>, <code>StoreDynVarSpecF</code></td></tr>
+<tr><td>Floating point</td><td><code>FprMove</code>, <code>F64ToFpr</code>, <code>FixnumToFpr</code>, <code>FprToStack</code>, <code>FprSwap</code>, <code>FloatToFpr</code>, <code>I64ToBoth</code>, <code>FloatBinOp</code>, <code>FloatUnOp</code>, <code>MathSqrt</code>, <code>FloatCmp</code>, <code>FloatCmpFlags</code>, <code>FloatCondBr</code>, <code>FprSave</code>, <code>FprRestore</code>, <code>CFunc_F_F</code>, <code>CFunc_FF_F</code>, <code>FloatRetStore</code>, <code>FloatRetLoad</code>, <code>FloatArgMove</code></td></tr>
 <tr><td>Control</td><td><code>HandleError</code>, <code>InlineRet</code>, <code>MethodRet</code>, <code>ChainExit</code>, <code>SideExit { kind }</code>, <code>DeoptTrampoline</code> (x86-64 <code>deopt</code> builds)</td></tr>
 <tr><td>Ordering pseudo-ops</td><td><code>SelectPage</code>, <code>BindLabel</code>, <code>SourcePos</code></td></tr>
 <tr><td>Carrier</td><td><code>Inline(InlineProcedure)</code></td></tr>
@@ -4132,9 +4132,9 @@ its unit’s root runs the walk over its unit’s suspended frames before it
 resumes the interpreter (§8.5).</li>
 <li><strong>Unboxed outer locals.</strong> A specialized block reads and writes an outer
 frame’s <code>Float</code> local directly in that frame’s FP save / spill area
-(<code>LInst::LoadDynVarSpecF</code> / <code>StoreDynVarSpecF</code>, a single <code>f64</code> move at
-<code>[rbp/x29 + offset + disp]</code>). The claims are part of the abstract state
-(<code>doc/trace_chain_joins.md</code> §5). The frame’s slot does not hold the
+(<code>AsmInst::LoadOuterFprHomeF</code> / <code>StoreOuterFprHomeF</code>, a single <code>f64</code>
+move to or from the outer frame’s FP home). The claims are part of the
+abstract state (<code>doc/trace_chain_joins.md</code> §5). The frame’s slot does not hold the
 value meanwhile, so step 4 is what keeps a deopt below such a block
 sound: the walk boxes the value back into the slot before the
 interpreter can read it.</li>

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a1f8385b.js";
+            window.path_to_searchindex_js = "../searchindex-efc0fca7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -272,9 +272,9 @@ its unit’s root runs the walk over its unit’s suspended frames before it
 resumes the interpreter (§8.5).</li>
 <li><strong>Unboxed outer locals.</strong> A specialized block reads and writes an outer
 frame’s <code>Float</code> local directly in that frame’s FP save / spill area
-(<code>LInst::LoadDynVarSpecF</code> / <code>StoreDynVarSpecF</code>, a single <code>f64</code> move at
-<code>[rbp/x29 + offset + disp]</code>). The claims are part of the abstract state
-(<code>doc/trace_chain_joins.md</code> §5). The frame’s slot does not hold the
+(<code>AsmInst::LoadOuterFprHomeF</code> / <code>StoreOuterFprHomeF</code>, a single <code>f64</code>
+move to or from the outer frame’s FP home). The claims are part of the
+abstract state (<code>doc/trace_chain_joins.md</code> §5). The frame’s slot does not hold the
 value meanwhile, so step 4 is what keeps a deopt below such a block
 sound: the walk boxes the value back into the slot before the
 interpreter can read it.</li>

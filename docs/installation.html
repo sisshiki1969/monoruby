@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-a1f8385b.js";
+            window.path_to_searchindex_js = "searchindex-efc0fca7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -188,7 +188,7 @@ prebuilt binary, or a build from source.</p>
 <tr><th>Platform</th><th>Status</th></tr>
 </thead>
 <tbody>
-<tr><td>x86-64 Linux</td><td>Fully supported (VM + JIT). Primary CI target.</td></tr>
+<tr><td>x86-64 Linux</td><td>Fully supported (VM + JIT). Primary CI target. Needs a CPU with AVX: the generated code is VEX-encoded (monoruby exits with a message at startup otherwise).</td></tr>
 <tr><td>aarch64 macOS (Apple Silicon)</td><td>Fully supported (VM + JIT). CI runs natively on <code>macos-latest</code>.</td></tr>
 <tr><td>aarch64 Linux</td><td>Supported (VM + JIT). Exercised by the manual <code>gc-stress</code> workflow on <code>ubuntu-24.04-arm</code>.</td></tr>
 </tbody>
