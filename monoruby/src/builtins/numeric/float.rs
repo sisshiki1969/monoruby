@@ -133,7 +133,9 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_private_builtin_func(FLOAT_CLASS, "__floor", floor, 1);
     globals.define_private_builtin_func(FLOAT_CLASS, "__ceil", ceil, 1);
     globals.define_private_builtin_func(FLOAT_CLASS, "__truncate", truncate, 1);
-    globals.define_builtin_func_with_kw(FLOAT_CLASS, "round", round, 0, 1, false, &["half"], false);
+    // `round` is Ruby too: a digit count or `half:` comes here as
+    // (ndigits, half), 0 and nil when not given.
+    globals.define_private_builtin_func(FLOAT_CLASS, "__round", round, 2);
     globals.define_builtin_func(FLOAT_CLASS, "finite?", finite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "infinite?", infinite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "nan?", nan, 0);
@@ -1137,24 +1139,29 @@ pub(super) fn parse_half_mode(
     if v.is_nil() {
         return Ok(None);
     }
-    let name = if let Some(sym) = v.try_symbol() {
-        Some(sym.get_name().into_bytes())
+    fn mode(name: &[u8]) -> Option<RoundHalf> {
+        [
+            (&b"up"[..], RoundHalf::Up),
+            (b"down", RoundHalf::Down),
+            (b"even", RoundHalf::Even),
+        ]
+        .into_iter()
+        .find_map(|(n, m)| name.eq_ignore_ascii_case(n).then_some(m))
+    }
+    // The Symbol is read in the table, with no copy: `round(half: :even)`
+    // is the common spelling.
+    let found = if let Some(sym) = v.try_symbol() {
+        sym.with_ident_name(|name, _| mode(name.as_bytes()))
     } else if let Some(s) = v.is_rstring_inner() {
-        Some(s.as_bytes().to_vec())
+        mode(s.as_bytes())
     } else if let Some(s) = crate::coerce::check_funcall(vm, globals, v, IdentId::TO_STR)? {
-        s.is_rstring_inner().map(|s| s.as_bytes().to_vec())
+        s.is_rstring_inner().and_then(|s| mode(s.as_bytes()))
     } else {
         None
     };
-    match name
-        .as_deref()
-        .map(|name| name.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some(b"up") => Ok(Some(RoundHalf::Up)),
-        Some(b"down") => Ok(Some(RoundHalf::Down)),
-        Some(b"even") => Ok(Some(RoundHalf::Even)),
-        _ => {
+    match found {
+        Some(m) => Ok(Some(m)),
+        None => {
             let shown = vm.obj_as_string(globals, v)?;
             Err(MonorubyErr::argumenterr(format!(
                 "invalid rounding mode: {}",
@@ -1391,6 +1398,31 @@ fn float_to_s(
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+
+    #[test]
+    fn float_round_ruby() {
+        // `round` is Ruby: with no digit count and no `half:`, the
+        // truncation and a step on a fraction of at least a half; the
+        // rest goes to the native `__round`.
+        run_test(
+            r##"
+            def e = (yield rescue "#{$!.class}: #{$!.message}")
+            vals = [0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5,
+                    0.49999999999999994, -0.49999999999999994,
+                    4503599627370495.5, -4503599627370495.5, 1e20, -1e20,
+                    2.0**62, -(2.0**62), 12.345, -12.345, 2.0**63]
+            [vals.map { |v| v.round }, vals.map { |v| v.round.class },
+             2.5.round(half: :even), 2.5.round(half: :down), 2.5.round(half: nil),
+             2.5.round(half: "up"), 12.345.round(2), 12.345.round(-1),
+             12.5.round(0, half: :even),
+             e { Float::NAN.round }, e { Float::INFINITY.round },
+             e { (-Float::INFINITY).round }, Float::NAN.round(1).nan?,
+             e { 1.5.round(nil) }, e { 1.5.round(half: :foo) },
+             e { 1.5.round(foo: 1) }, e { 1.5.round(1, 2) },
+             1.5.method(:round).arity]
+            "##,
+        );
+    }
 
     #[test]
     fn float_floor_ceil_truncate_ruby() {

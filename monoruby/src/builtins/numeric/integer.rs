@@ -178,8 +178,21 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_private_builtin_func(INTEGER_CLASS, "__ceil", int_ceil, 1);
     globals.define_private_builtin_func(INTEGER_CLASS, "__truncate", int_truncate, 1);
     // Any keyword is taken (`kw_rest`): `int_round` returns the receiver
-    // before it looks at them when no digit count is given.
-    globals.define_builtin_func_with_kw(INTEGER_CLASS, "round", int_round, 0, 1, false, &[], true);
+    // before it looks at them when no digit count is given. Not Ruby like
+    // `floor`: a `**kw` would build a Hash per call and keep the body
+    // framed, so the argument-less call is inlined here instead.
+    globals.define_builtin_inline_funcs_with_kw(
+        INTEGER_CLASS,
+        "round",
+        &[],
+        int_round,
+        inline_gen2!(integer_round),
+        0,
+        1,
+        false,
+        &[],
+        true,
+    );
 }
 
 /// ### Integer#chr
@@ -297,6 +310,28 @@ fn integer_succ(
     ir.integer_succ(GP::Rdi, deopt);
     state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
     set_range(state, dst, range);
+    true
+}
+
+/// `Integer#round` with no argument at all: the receiver.
+fn integer_round(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    _: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let callsite = &store[callid];
+    if !callsite.is_simple() || callsite.pos_num != 0 {
+        return false;
+    }
+    let CallSiteInfo { dst, recv, .. } = *callsite;
+    if let Some(dst) = dst {
+        state.load(ir, recv, GP::Rdi);
+        state.def_reg2acc(ir, GP::Rdi, dst);
+    }
     true
 }
 
@@ -1924,6 +1959,20 @@ fn format_bigint_base(n: &BigInt, base: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integer_round_inline() {
+        // An argument-less `round` is the receiver, compiled in line; any
+        // other call site takes the native path.
+        run_test(
+            r##"
+            def e = (yield rescue "#{$!.class}: #{$!.message}")
+            [5.round, -7.round, (10**20).round, (2**62).round, 12.round(-1),
+             15.round(-1, half: :even), 12.round(half: :even, ndigits: 1),
+             e { 12.round(1, foo: 2) }, 1.method(:round).arity]
+            "##,
+        );
+    }
+
     #[test]
     fn integer_floor_ceil_truncate_ruby() {
         // The receiver itself with no digit count; a count goes to the
