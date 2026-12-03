@@ -15,7 +15,8 @@ class Integer
     self > 0
   end
 
-  # floor, ceil, round, truncate are implemented in Rust (integer.rs)
+  # floor, ceil, truncate are below; round is Rust (integer.rs), its
+  # argument-less call compiled in line.
 
   def times
     return self.to_enum(:times) { self > 0 ? self : 0 } unless block_given?

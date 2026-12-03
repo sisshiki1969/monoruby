@@ -29,6 +29,18 @@ class Float
     __truncate(ndigits)
   end
 
+  # Halves away from zero: the truncation, one step out when the
+  # fraction (`self - i`, exact) is at least a half. A digit count or a
+  # `half:` mode goes to the native `__round`.
+  def round(ndigits = (none = true; nil), half: nil)
+    if none && half.nil?
+      i = __to_i
+      f = self - i
+      return f >= 0.5 ? i + 1 : (f <= -0.5 ? i - 1 : i)
+    end
+    __round(none ? 0 : ndigits, half)
+  end
+
   def zero?
     self == 0.0
   end

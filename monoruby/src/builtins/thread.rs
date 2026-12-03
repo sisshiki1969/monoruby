@@ -2862,6 +2862,31 @@ mod tests {
     }
 
     #[test]
+    fn thread_backtrace_parked_in_builtin_ruby() {
+        // A thread parked inside a method of builtins/*.rb (`Queue#pop`
+        // ends in the native `Thread.__stop`): the `__` helper has no
+        // frame, and no frame shows a builtins path — they are at the
+        // caller's line, as CRuby shows its C methods. (The steps between
+        // are Ruby here and C in CRuby, so only these properties compare.)
+        run_test_once(
+            r#"
+            q = Queue.new
+            t = Thread.new { q.pop }
+            Thread.pass while t.status != "sleep"
+            bt = t.backtrace
+            locs = t.backtrace_locations
+            t.kill
+            t.join
+            [
+              bt.none? { |l| l.include?("__stop") || l.include?("<internal") },
+              bt.last(2).map { |l| l[/in '.*'/] },
+              locs.map(&:lineno).uniq.size,
+            ]
+            "#,
+        );
+    }
+
+    #[test]
     fn thread_backtrace_locations_first_frame() {
         // The receiver's own #backtrace_locations call is the first
         // location, rendered at its call site; [1..] matches
