@@ -111,9 +111,9 @@ store itself (§8.2).
    resumes the interpreter (§8.5).
 5. **Unboxed outer locals.** A specialized block reads and writes an outer
    frame's `Float` local directly in that frame's FP save / spill area
-   (`LInst::LoadDynVarSpecF` / `StoreDynVarSpecF`, a single `f64` move at
-   `[rbp/x29 + offset + disp]`). The claims are part of the abstract state
-   (`doc/trace_chain_joins.md` §5). The frame's slot does not hold the
+   (`AsmInst::LoadOuterFprHomeF` / `StoreOuterFprHomeF`, a single `f64`
+   move to or from the outer frame's FP home). The claims are part of the
+   abstract state (`doc/trace_chain_joins.md` §5). The frame's slot does not hold the
    value meanwhile, so step 4 is what keeps a deopt below such a block
    sound: the walk boxes the value back into the slot before the
    interpreter can read it.

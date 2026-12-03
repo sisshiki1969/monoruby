@@ -71,7 +71,7 @@ move-only generator closure. An `LInst` is built, encoded once and dropped.
 | GC / ivars | `WriteBarrier`, `IvarTyCheck`, `IvarUnset`, `NilIfZero` |
 | Guards (carry a side-exit label) | `GuardClass`, `GuardClassIn`, `BrClassNe`, `BrClassNotIn`, `KindOfConst`, `ClassInToBool`, `GuardArrayTy`, `GuardFrozen`, `GuardConstBaseClass`, `GuardConstVersion`, `GuardCapture`, `BrIfNotCaptured`, `CheckBOP` |
 | Integer arithmetic | `IntegerBinOp`, `IntegerBinOpImm`, `IntegerDouble`, `IntegerSucc`, `FixnumNeg`, `FixnumBitNot` |
-| Floating point | `FprMove`, `F64ToFpr`, `FixnumToFpr`, `FprToStack`, `FprSwap`, `FloatToFpr`, `I64ToBoth`, `FloatBinOp`, `FloatUnOp`, `MathSqrt`, `FloatCmp`, `FloatCmpFlags`, `FloatCondBr`, `FprSave`, `FprRestore`, `CFunc_F_F`, `CFunc_FF_F`, `FloatRetStore`, `FloatRetLoad`, `FloatArgMove`, `LoadDynVarSpecF`, `StoreDynVarSpecF` |
+| Floating point | `FprMove`, `F64ToFpr`, `FixnumToFpr`, `FprToStack`, `FprSwap`, `FloatToFpr`, `I64ToBoth`, `FloatBinOp`, `FloatUnOp`, `MathSqrt`, `FloatCmp`, `FloatCmpFlags`, `FloatCondBr`, `FprSave`, `FprRestore`, `CFunc_F_F`, `CFunc_FF_F`, `FloatRetStore`, `FloatRetLoad`, `FloatArgMove` |
 | Control | `HandleError`, `InlineRet`, `MethodRet`, `ChainExit`, `SideExit { kind }`, `DeoptTrampoline` (x86-64 `deopt` builds) |
 | Ordering pseudo-ops | `SelectPage`, `BindLabel`, `SourcePos` |
 | Carrier | `Inline(InlineProcedure)` |

@@ -194,7 +194,10 @@ impl Codegen {
     pub(in crate::codegen) fn integer_val_to_f64(&mut self, reg: GP, dst: u64) {
         monoasm!(&mut self.jit,
             sarq R(reg as _), 1;
-            cvtsi2sdq xmm(dst), R(reg as _);
+            // The zero idiom breaks the dependency on `dst`'s old value,
+            // whose upper half the conversion would otherwise merge.
+            vxorps xmm(dst), xmm(dst), xmm(dst);
+            vcvtsi2sdq xmm(dst), xmm(dst), R(reg as _);
         );
     }
 

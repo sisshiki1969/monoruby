@@ -46,12 +46,12 @@ impl Codegen {
             // give most of the saving back.
             let nil_pair = self.nil_pair.clone();
             monoasm!( &mut self.jit,
-                movups xmm0, [rip + nil_pair];
+                vmovups xmm0, [rip + nil_pair];
             );
             let mut i = 0;
             while i + 1 < clear_len {
                 monoasm!( &mut self.jit,
-                    movups [rbp - (ofs(i + 1))], xmm0;
+                    vmovups [rbp - (ofs(i + 1))], xmm0;
                 );
                 i += 2;
             }

@@ -479,7 +479,10 @@ impl Codegen {
                 }
             }
             // Math.sqrt: ucomisd sets PF for NaN and CF for val < 0. NaN -> sqrt,
-            // negative -> deopt.
+            // negative -> deopt. The source is read in place (a spilled one
+            // through xmm0) and `vsqrtsd` writes the result's register
+            // directly; it takes the upper half from the source too, so it
+            // depends on nothing else.
             LInst::MathSqrt {
                 fsrc,
                 fret,
@@ -487,19 +490,30 @@ impl Codegen {
                 base,
             } => {
                 let do_sqrt = self.jit.label();
-                self.load_fpr_into_xmm0(fsrc, base);
+                let s = match PhysMap::new(base).resolve(fsrc) {
+                    FPRegLoc::Xmm(p) => p,
+                    FPRegLoc::Spill(off) => {
+                        monoasm!( &mut self.jit, vmovq xmm0, [rbp - (off)]; );
+                        0
+                    }
+                };
                 monoasm!( &mut self.jit,
-                    xorpd xmm1, xmm1;
-                    ucomisd xmm0, xmm1;
+                    vxorpd xmm1, xmm1, xmm1;
+                    vucomisd xmm(s), xmm1;
                     jp do_sqrt;
                     jb deopt;
                 do_sqrt:
                 );
                 if let Some(fret) = fret {
-                    monoasm!( &mut self.jit,
-                        sqrtsd xmm0, xmm0;
-                    );
-                    self.store_fpr_into_xmm(fret, base);
+                    match PhysMap::new(base).resolve(fret) {
+                        FPRegLoc::Xmm(d) => monoasm!( &mut self.jit,
+                            vsqrtsd xmm(d), xmm(s), xmm(s);
+                        ),
+                        FPRegLoc::Spill(off) => monoasm!( &mut self.jit,
+                            vsqrtsd xmm0, xmm(s), xmm(s);
+                            vmovq [rbp - (off)], xmm0;
+                        ),
+                    }
                 }
             }
             // Integer#succ: tagged +1 (= +2), deopt on signed overflow.
@@ -862,18 +876,18 @@ impl Codegen {
                         PhysMap::new(base).resolve(dst),
                     ) {
                         (FPRegLoc::Xmm(s), FPRegLoc::Xmm(d)) => monoasm!( &mut self.jit,
-                            movq xmm(d), xmm(s);
+                            vmovaps xmm(d), xmm(s);
                         ),
                         (FPRegLoc::Xmm(s), FPRegLoc::Spill(d_off)) => monoasm!( &mut self.jit,
-                            movq [rbp - (d_off)], xmm(s);
+                            vmovq [rbp - (d_off)], xmm(s);
                         ),
                         (FPRegLoc::Spill(s_off), FPRegLoc::Xmm(d)) => monoasm!( &mut self.jit,
-                            movq xmm(d), [rbp - (s_off)];
+                            vmovq xmm(d), [rbp - (s_off)];
                         ),
                         (FPRegLoc::Spill(s_off), FPRegLoc::Spill(d_off)) => {
                             monoasm!( &mut self.jit,
-                                movq xmm0, [rbp - (s_off)];
-                                movq [rbp - (d_off)], xmm0;
+                                vmovq xmm0, [rbp - (s_off)];
+                                vmovq [rbp - (d_off)], xmm0;
                             )
                         }
                     }
@@ -883,11 +897,11 @@ impl Codegen {
                 let f_const = self.jit.const_f64(f);
                 match PhysMap::new(base).resolve(dst) {
                     FPRegLoc::Xmm(p) => monoasm!( &mut self.jit,
-                        movq xmm(p), [rip + f_const];
+                        vmovq xmm(p), [rip + f_const];
                     ),
                     FPRegLoc::Spill(off) => monoasm!( &mut self.jit,
-                        movq xmm0, [rip + f_const];
-                        movq [rbp - (off)], xmm0;
+                        vmovq xmm0, [rip + f_const];
+                        vmovq [rbp - (off)], xmm0;
                     ),
                 }
             }
@@ -899,7 +913,7 @@ impl Codegen {
                 self.integer_val_to_f64(src, work);
                 if let Some(off) = spill_off {
                     monoasm!( &mut self.jit,
-                        movq [rbp - (off)], xmm(work);
+                        vmovq [rbp - (off)], xmm(work);
                     );
                 }
             }
@@ -909,14 +923,14 @@ impl Codegen {
             LInst::FloatRetStore { src, base } => {
                 match src {
                     OuterFprSrc::Fpr(src) => match PhysMap::new(base).resolve(src) {
-                        FPRegLoc::Xmm(p) => monoasm!( &mut self.jit, movq xmm1, xmm(p); ),
+                        FPRegLoc::Xmm(p) => monoasm!( &mut self.jit, vmovaps xmm1, xmm(p); ),
                         FPRegLoc::Spill(off) => {
-                            monoasm!( &mut self.jit, movq xmm1, [rbp - (off)]; )
+                            monoasm!( &mut self.jit, vmovq xmm1, [rbp - (off)]; )
                         }
                     },
                     OuterFprSrc::Imm(bits) => monoasm!( &mut self.jit,
                         movq rax, (bits);
-                        movq xmm1, rax;
+                        vmovq xmm1, rax;
                     ),
                 }
                 // The call site tests rax for the error signal; the value
@@ -931,13 +945,13 @@ impl Codegen {
                     unreachable!("float-argument destination is not pool-resident: {dst:?}")
                 };
                 match s {
-                    FPRegLoc::Xmm(p) => monoasm!( &mut self.jit, movq xmm(d), xmm(p); ),
-                    FPRegLoc::Spill(off) => monoasm!( &mut self.jit, movq xmm(d), [rbp - (off)]; ),
+                    FPRegLoc::Xmm(p) => monoasm!( &mut self.jit, vmovaps xmm(d), xmm(p); ),
+                    FPRegLoc::Spill(off) => monoasm!( &mut self.jit, vmovq xmm(d), [rbp - (off)]; ),
                 }
             }
             LInst::FloatRetLoad { dst, base } => match PhysMap::new(base).resolve(dst) {
-                FPRegLoc::Xmm(p) => monoasm!( &mut self.jit, movq xmm(p), xmm1; ),
-                FPRegLoc::Spill(off) => monoasm!( &mut self.jit, movq [rbp - (off)], xmm1; ),
+                FPRegLoc::Xmm(p) => monoasm!( &mut self.jit, vmovaps xmm(p), xmm1; ),
+                FPRegLoc::Spill(off) => monoasm!( &mut self.jit, vmovq [rbp - (off)], xmm1; ),
             },
             LInst::FprSwap { lhs, rhs, base } => {
                 if lhs != rhs {
@@ -946,26 +960,26 @@ impl Codegen {
                         PhysMap::new(base).resolve(rhs),
                     ) {
                         (FPRegLoc::Xmm(lp), FPRegLoc::Xmm(rp)) => monoasm!( &mut self.jit,
-                            movq xmm0, xmm(lp);
-                            movq xmm(lp), xmm(rp);
-                            movq xmm(rp), xmm0;
+                            vmovaps xmm0, xmm(lp);
+                            vmovaps xmm(lp), xmm(rp);
+                            vmovaps xmm(rp), xmm0;
                         ),
                         (FPRegLoc::Xmm(lp), FPRegLoc::Spill(r_off)) => monoasm!( &mut self.jit,
-                            movq xmm0, [rbp - (r_off)];
-                            movq [rbp - (r_off)], xmm(lp);
-                            movq xmm(lp), xmm0;
+                            vmovq xmm0, [rbp - (r_off)];
+                            vmovq [rbp - (r_off)], xmm(lp);
+                            vmovaps xmm(lp), xmm0;
                         ),
                         (FPRegLoc::Spill(l_off), FPRegLoc::Xmm(rp)) => monoasm!( &mut self.jit,
-                            movq xmm0, [rbp - (l_off)];
-                            movq [rbp - (l_off)], xmm(rp);
-                            movq xmm(rp), xmm0;
+                            vmovq xmm0, [rbp - (l_off)];
+                            vmovq [rbp - (l_off)], xmm(rp);
+                            vmovaps xmm(rp), xmm0;
                         ),
                         (FPRegLoc::Spill(l_off), FPRegLoc::Spill(r_off)) => {
                             monoasm!( &mut self.jit,
-                                movq xmm0, [rbp - (l_off)];
-                                movq xmm1, [rbp - (r_off)];
-                                movq [rbp - (r_off)], xmm0;
-                                movq [rbp - (l_off)], xmm1;
+                                vmovq xmm0, [rbp - (l_off)];
+                                vmovq xmm1, [rbp - (r_off)];
+                                vmovq [rbp - (r_off)], xmm0;
+                                vmovq [rbp - (l_off)], xmm1;
                             )
                         }
                     }
@@ -991,7 +1005,7 @@ impl Codegen {
                 self.float_to_f64(src, work, &deopt);
                 if let Some(off) = spill_off {
                     monoasm!( &mut self.jit,
-                        movq [rbp - (off)], xmm(work);
+                        vmovq [rbp - (off)], xmm(work);
                     );
                 }
             }
@@ -1002,11 +1016,11 @@ impl Codegen {
                 }
                 match PhysMap::new(base).resolve(dst) {
                     FPRegLoc::Xmm(p) => monoasm!( &mut self.jit,
-                        movq xmm(p), [rip + f];
+                        vmovq xmm(p), [rip + f];
                     ),
                     FPRegLoc::Spill(off) => monoasm!( &mut self.jit,
-                        movq xmm0, [rip + f];
-                        movq [rbp - (off)], xmm0;
+                        vmovq xmm0, [rip + f];
+                        vmovq [rbp - (off)], xmm0;
                     ),
                 }
             }
@@ -1020,21 +1034,33 @@ impl Codegen {
             } => {
                 self.float_binop(kind, dst, (lhs, rhs), base);
             }
-            LInst::FloatUnOp { kind, dst, base } => match kind {
+            LInst::FloatUnOp {
+                kind,
+                src,
+                dst,
+                base,
+            } => match kind {
+                // `dst <- src ^ sign bit`, with no copy of `src` first.
                 UnOpK::Neg => {
                     let imm = self.jit.const_i64(0x8000_0000_0000_0000u64 as i64);
+                    let s = match PhysMap::new(base).resolve(src) {
+                        FPRegLoc::Xmm(p) => p,
+                        FPRegLoc::Spill(off) => {
+                            monoasm!( &mut self.jit, vmovq xmm0, [rbp - (off)]; );
+                            0
+                        }
+                    };
                     match PhysMap::new(base).resolve(dst) {
-                        FPRegLoc::Xmm(p) => monoasm!( &mut self.jit,
-                            xorps xmm(p), [rip + imm];
+                        FPRegLoc::Xmm(d) => monoasm!( &mut self.jit,
+                            vxorps xmm(d), xmm(s), [rip + imm];
                         ),
                         FPRegLoc::Spill(off) => monoasm!( &mut self.jit,
-                            movq  xmm0, [rbp - (off)];
-                            xorps xmm0, [rip + imm];
-                            movq  [rbp - (off)], xmm0;
+                            vxorps xmm0, xmm(s), [rip + imm];
+                            vmovq  [rbp - (off)], xmm0;
                         ),
                     }
                 }
-                UnOpK::Pos => {}
+                // `+@` is an `FprMove`.
                 _ => unreachable!(),
             },
             LInst::FloatCmp {
@@ -1087,34 +1113,6 @@ impl Codegen {
                 );
                 self.fpr_restore(using_fpr);
                 self.store_fpr_into_xmm(dst, base);
-            }
-            // Speculated-unboxed outer local (doc/chain_deopt.md §5 step 5):
-            // one f64 move against the speculating frame's FP save/spill
-            // area, `[rbp + offset + disp]` (offset pre-resolved by the
-            // DynVarOffset pass), through the xmm0 scratch.
-            LInst::LoadDynVarSpecF {
-                offset,
-                disp,
-                dst,
-                base,
-            } => {
-                let off = offset as i32 + disp - fdisp();
-                monoasm!( &mut self.jit,
-                    movq xmm0, [rbp + (off)];
-                );
-                self.store_fpr_into_xmm(dst, base);
-            }
-            LInst::StoreDynVarSpecF {
-                offset,
-                disp,
-                src,
-                base,
-            } => {
-                let off = offset as i32 + disp - fdisp();
-                self.load_fpr_into_xmm0(src, base);
-                monoasm!( &mut self.jit,
-                    movq [rbp + (off)], xmm0;
-                );
             }
             LInst::GuardCapture { deopt } => self.guard_capture(&deopt),
             LInst::BrIfNotCaptured { dest } => {
@@ -1700,7 +1698,7 @@ impl Codegen {
         if simd_nil {
             let nil_pair = self.nil_pair.clone();
             monoasm! { &mut self.jit,
-                movups xmm0, [rip + nil_pair];
+                vmovups xmm0, [rip + nil_pair];
             }
         }
         for i in 0..HASH_INLINE_CAP {
@@ -1709,7 +1707,7 @@ impl Codegen {
             let val_off = (pair + HASH_INLINE_VALUE_OFFSET) as i32;
             if i >= len && simd_nil {
                 monoasm! { &mut self.jit,
-                    movups [rax + (pair as i32)], xmm0;
+                    vmovups [rax + (pair as i32)], xmm0;
                 }
             } else if i < len {
                 let key = SlotId(args.0 + 2 * i as u16);
@@ -3667,7 +3665,7 @@ impl Codegen {
         match src {
             OuterFprSrc::Fpr(src) => match PhysMap::new(base).resolve(src) {
                 FPRegLoc::Xmm(p) => monoasm! { &mut self.jit,
-                    movq [rbp + (disp)], xmm(p);
+                    vmovq [rbp + (disp)], xmm(p);
                 },
                 FPRegLoc::Spill(off) => monoasm! { &mut self.jit,
                     movq rax, [rbp - (off)];
@@ -3698,7 +3696,7 @@ impl Codegen {
         let disp = i32::try_from(disp).expect("outer home displacement out of i32 range") - fdisp();
         self.float_to_f64(src, 0, deopt);
         monoasm! { &mut self.jit,
-            movq [rbp + (disp)], xmm0;
+            vmovq [rbp + (disp)], xmm0;
         }
     }
 
@@ -3718,7 +3716,7 @@ impl Codegen {
         let disp = i32::try_from(disp).expect("outer home displacement out of i32 range") - fdisp();
         let f64_to_val = self.f64_to_val.clone();
         monoasm! { &mut self.jit,
-            movq xmm0, [rbp + (disp)];
+            vmovq xmm0, [rbp + (disp)];
             call f64_to_val;
         }
         self.store_dyn_var_specialized(offset, reg, GP::Rax);
@@ -3736,7 +3734,7 @@ impl Codegen {
             i32::try_from(disp).expect("outer fpr home displacement out of i32 range") - fdisp();
         match PhysMap::new(base).resolve(dst) {
             FPRegLoc::Xmm(p) => monoasm! { &mut self.jit,
-                movq xmm(p), [rbp + (disp)];
+                vmovq xmm(p), [rbp + (disp)];
             },
             FPRegLoc::Spill(off) => monoasm! { &mut self.jit,
                 movq rax, [rbp + (disp)];

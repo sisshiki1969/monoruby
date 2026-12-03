@@ -734,10 +734,11 @@ pub(in crate::codegen) enum LInst {
         dst: FPReg,
         base: usize,
     },
-    /// `dst <- <op> dst` in an FP register (`Neg` flips the sign bit; `Pos` is a
-    /// no-op).
+    /// `dst <- <op> src` in FP registers (`Neg` flips the sign bit; `Pos`
+    /// copies). `src` and `dst` may be the same register.
     FloatUnOp {
         kind: UnOpK,
+        src: FPReg,
         dst: FPReg,
         base: usize,
     },
@@ -816,24 +817,6 @@ pub(in crate::codegen) enum LInst {
         rhs: FPReg,
         dst: FPReg,
         using_fpr: UsingFpr,
-        base: usize,
-    },
-    /// fpr(dst) = the f64 at `[rbp/x29 + offset + disp]` — a
-    /// speculated-unboxed outer local's home in the speculating frame's FP
-    /// save/spill area (doc/chain_deopt.md §5 step 5). `offset` is the
-    /// pre-resolved frame-chain distance, `disp` the in-frame displacement.
-    LoadDynVarSpecF {
-        offset: usize,
-        disp: i32,
-        dst: FPReg,
-        base: usize,
-    },
-    /// The f64 at `[rbp/x29 + offset + disp]` = fpr(src) — the store half
-    /// of [`LInst::LoadDynVarSpecF`].
-    StoreDynVarSpecF {
-        offset: usize,
-        disp: i32,
-        src: FPReg,
         base: usize,
     },
     // ---- macro-ops -----------------------------------------------------------

@@ -645,8 +645,9 @@ impl Codegen {
                 dst,
                 base: frame.base_stack_offset,
             }),
-            AsmInst::FloatUnOp { kind, dst } => self.encode_linst(LInst::FloatUnOp {
+            AsmInst::FloatUnOp { kind, src, dst } => self.encode_linst(LInst::FloatUnOp {
                 kind,
+                src,
                 dst,
                 base: frame.base_stack_offset,
             }),

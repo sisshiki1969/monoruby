@@ -71,7 +71,7 @@ Ruby on Rails runs unmodified: [samples/rails](samples/rails/) generates a small
 
 ### Platform
 
-- x86-64 Linux
+- x86-64 Linux — the CPU must support AVX (every Intel / AMD x86-64 since 2011 but some low-end Pentium / Celeron / Atom parts); monoruby stops with a message at startup otherwise.
 - aarch64 — macOS on Apple Silicon is fully supported (VM + JIT); CI runs natively on GitHub's Apple Silicon (`macos-latest`) runners. Linux arm64 works as well.
 
 ## How to run

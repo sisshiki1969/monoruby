@@ -8,7 +8,7 @@ prebuilt binary, or a build from source.
 
 | Platform | Status |
 | --- | --- |
-| x86-64 Linux | Fully supported (VM + JIT). Primary CI target. |
+| x86-64 Linux | Fully supported (VM + JIT). Primary CI target. Needs a CPU with AVX: the generated code is VEX-encoded (monoruby exits with a message at startup otherwise). |
 | aarch64 macOS (Apple Silicon) | Fully supported (VM + JIT). CI runs natively on `macos-latest`. |
 | aarch64 Linux | Supported (VM + JIT). Exercised by the manual `gc-stress` workflow on `ubuntu-24.04-arm`. |
 

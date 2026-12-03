@@ -103,10 +103,10 @@ impl Codegen {
             subq rax, 1;
             jz   l1;
         even:
-            movups xmm0, [rip + nil_pair];
+            vmovups xmm0, [rip + nil_pair];
         l0:
             // slots `rax - 1` and `rax` (counted from r15).
-            movups [r15 + rax * 8 - 8], xmm0;
+            vmovups [r15 + rax * 8 - 8], xmm0;
             subq rax, 2;
             jne  l0;
         l1:
