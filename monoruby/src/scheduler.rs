@@ -993,6 +993,14 @@ fn finalize_common(globals: &mut Globals, mut thread: Thread) {
     SCHEDULER.with(|s| {
         let mut s = s.borrow_mut();
         thread.state = ThreadState::Dead;
+        // Close the wake pipe now rather than when the collector frees
+        // the Thread object: a dead thread never parks again, and every
+        // waker writes under the GVL, which this thread holds, after
+        // checking for a parked state (`wake_parked`). Kept until the
+        // object died, a program starting many short-lived threads held
+        // two descriptors per finished one; ruby/spec's library run went
+        // past fd 1024 that way (#2376).
+        thread.parker = None;
         let joiners = std::mem::take(&mut thread.joiners);
         for j in joiners {
             if j.state() == ThreadState::Joining {

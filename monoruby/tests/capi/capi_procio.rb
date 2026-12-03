@@ -82,6 +82,7 @@ Dir.mktmpdir do |dir|
 end
 p P.io_open_descriptor(path)
 p P.cloexec
+P.fdsets.each { |row| p row }
 
 # GC
 p P.gc_misc
