@@ -107,6 +107,20 @@ class Array
   # those are Enumerable's methods in CRuby, whose `enum_size` does call
   # `size`.
 
+  # `first` / `last` as CRuby's array.rb writes them: the no-argument
+  # form never leaves Ruby, so the JIT compiles it to an element load
+  # (`a.first` 81 -> ~25 Ir), and `first(n)` goes to the native
+  # `__first` (builtins/array.rs).
+  def first(n = (none = true; nil))
+    return __aref(0) if none
+    __first(n)
+  end
+
+  def last(n = (none = true; nil))
+    return __aref(-1) if none
+    __last(n)
+  end
+
   def each
     return self.to_enum(:each) { __size } unless block_given?
     i = 0

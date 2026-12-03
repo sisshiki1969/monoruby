@@ -846,6 +846,7 @@ impl Executor {
             globals.store.record_array_each_fid();
             // Likewise, the `Range` methods range.rb defines exist only now.
             crate::builtins::range::init_recv_escape_ruby(globals);
+            crate::builtins::array::init_recv_escape_ruby(globals);
             crate::builtins::init_leaf_builtins(globals);
         }
         // TOPLEVEL_BINDING: registered as a *lazy* constant — defined
