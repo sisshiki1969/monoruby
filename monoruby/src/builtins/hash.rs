@@ -6892,6 +6892,29 @@ mod tests {
     }
 
     #[test]
+    fn hash_take_table_internal() {
+        // The internal helper behind `transform_keys!` (no CRuby
+        // comparison): a non-Hash argument raises TypeError, the receiver
+        // itself moves nothing, and a move keeps the receiver's default.
+        let v = run_test_no_result_check(
+            r#"
+            r = []
+            r << ({}.__take_table(1) rescue $!.class)
+            h = {a: 1}
+            r << h.__take_table(h) << h
+            d = Hash.new(7)
+            src = {x: 1, y: 2, z: 3, w: 4}
+            r << d.__take_table(src) << d << d[:q] << src
+            r.inspect
+            "#,
+        );
+        assert_eq!(
+            "[TypeError, false, {a: 1}, true, {x: 1, y: 2, z: 3, w: 4}, 7, {}]",
+            v.as_str()
+        );
+    }
+
+    #[test]
     fn hash_get_or_key_inlined_error_arm() {
         // The error arm of the *inlined* helper (`hashgetorkey`): warm the
         // call site with good keys first — an error on the very first
