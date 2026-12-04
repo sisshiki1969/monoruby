@@ -1112,6 +1112,68 @@ where
         self.core.tombstone_index(index, dead_key, dead_value, e, g)
     }
 
+    /// Is the index table still unbuilt (a small map found by a scan)?
+    #[inline]
+    pub fn is_linear(&self) -> bool {
+        self.core.is_linear()
+    }
+
+    /// Remove the entry `eq` finds under `hash`, leaving a tombstone in an
+    /// indexed map (O(1)) and shifting a linear map's few entries down.
+    /// Answers the position, the value and whether a tombstone was left.
+    #[inline]
+    pub fn remove_prehashed_with_tombstone(
+        &mut self,
+        hash: usize,
+        eq: impl FnMut(&K) -> bool,
+        dead_key: K,
+        dead_value: V,
+        e: &mut E,
+        g: &mut G,
+    ) -> Result<Option<(usize, V, bool)>, R> {
+        Ok(self
+            .core
+            .remove_full_prehashed_with_tombstone(HashValue(hash), eq, dead_key, dead_value, e, g)?
+            .map(|(i, _, v, t)| (i, v, t)))
+    }
+
+    /// [`Self::remove_prehashed_with_tombstone`] for a key hashed and
+    /// compared by its own traits.
+    pub fn remove_with_tombstone<Q>(
+        &mut self,
+        key: &Q,
+        dead_key: K,
+        dead_value: V,
+        e: &mut E,
+        g: &mut G,
+    ) -> Result<Option<(usize, V, bool)>, R>
+    where
+        Q: ?Sized + RubyHash<E, G, R> + Equivalent<K, E, G, R>,
+    {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let hash = self.hash(key, e, g)?;
+        Ok(self
+            .core
+            .remove_full_with_tombstone(hash, key, dead_key, dead_value, e, g)?
+            .map(|(i, _, v, t)| (i, v, t)))
+    }
+
+    /// The entry at `index`, removed as
+    /// [`Self::remove_prehashed_with_tombstone`] removes one.
+    pub fn remove_index_with_tombstone(
+        &mut self,
+        index: usize,
+        dead_key: K,
+        dead_value: V,
+        e: &mut E,
+        g: &mut G,
+    ) -> Result<Option<(K, V, bool)>, R> {
+        self.core
+            .remove_index_with_tombstone(index, dead_key, dead_value, e, g)
+    }
+
     /// Drop every entry whose key `is_dead` and rebuild the index table
     /// over the survivors.
     pub fn compact_tombstones(&mut self, is_dead: impl Fn(&K) -> bool) {

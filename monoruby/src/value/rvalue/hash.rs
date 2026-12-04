@@ -52,9 +52,12 @@ const ITER_MAX: u8 = 3;
 // decide what a dead entry means — the sentinel cannot leak by omission.
 // Dead entries are unreachable through lookups (the index table drops
 // them in `rubymap::tombstone_remove`), every iterator filters them, the
-// `__live_at` intrinsic reports them false, and the next mutating
-// operation outside an iteration compacts them away
-// ([`HashRefMut::compact_if_dirty`]).
+// `__live_at` intrinsic reports them false. A delete or shift outside an
+// iteration leaves one too once the map has an index table (O(1) instead
+// of shifting every later entry down), and they are compacted away when
+// they come to outnumber the live entries
+// ([`HashRefMut::compact_if_sparse`]); `head` remembers how many dead
+// entries lead the vector, so `shift` and the walks skip them.
 const _: () = assert!(std::mem::size_of::<Option<Value>>() == 8);
 const _: () = assert!(std::mem::size_of::<Option<IdentKey>>() == 8);
 /// The *inline* hash is identity-keyed (`compare_by_identity`).
@@ -69,6 +72,10 @@ pub(crate) const INLINE_CAP: usize = 3;
 
 /// Capacity of the map an inline hash is promoted to (see `promote`).
 const PROMOTED_CAP: usize = 8;
+
+/// Tombstones a hash keeps before [`HashRefMut::compact_if_sparse`]
+/// considers compacting.
+const SPARSE_MIN_DEAD: usize = 8;
 
 /// The most pairs CRuby keeps in an `ar_table` (`RHASH_AR_TABLE_MAX_SIZE`),
 /// which decides how a walk treats a pair appended under it
@@ -324,13 +331,18 @@ pub(crate) struct BoxedHash {
     iter_lev: std::cell::Cell<u32>,
     /// Tombstoned entries currently sitting in the entry vector: a delete
     /// while `iter_lev > 0` cannot compact (positions must stay stable
-    /// under the live traversal), so the entry stays in place with its key
-    /// overwritten by `None` and this count goes up. The
-    /// live size is the entry count minus this; the next mutating
-    /// operation outside an iteration compacts and resets it. A `Cell`
+    /// under the live traversal), and a delete from an indexed map leaves
+    /// one rather than shifting the later entries down, so the entry stays
+    /// in place with its key overwritten by `None` and this count goes up.
+    /// The live size is the entry count minus this; a compaction
+    /// (`compact_if_sparse`) resets it. A `Cell`
     /// because `Hash#delete` reaches here through the same shared-borrow
     /// discipline as `iter_lev`.
     dead: std::cell::Cell<u32>,
+    /// Every entry before this position is dead: where `shift` starts
+    /// looking for the first live entry, so draining a hash from the
+    /// front is O(1) per pair. Reset to 0 by a compaction.
+    head: std::cell::Cell<u32>,
 }
 
 impl BoxedHash {
@@ -340,6 +352,7 @@ impl BoxedHash {
             default: None,
             iter_lev: std::cell::Cell::new(0),
             dead: std::cell::Cell::new(0),
+            head: std::cell::Cell::new(0),
         }
     }
 }
@@ -556,6 +569,7 @@ impl HashmapInner {
                     default: default.map(Box::new),
                     iter_lev: std::cell::Cell::new(0),
                     dead: std::cell::Cell::new(0),
+                    head: std::cell::Cell::new(0),
                 }),
             },
         )
@@ -1193,6 +1207,16 @@ impl<'a> HashRef<'a> {
         }
     }
 
+    /// Where a positional walk may start: every entry before it is dead.
+    #[inline]
+    pub(crate) fn walk_head(&self) -> usize {
+        if self.is_inline() {
+            0
+        } else {
+            self.boxed().head.get() as usize
+        }
+    }
+
     /// The raw entry-vector length, tombstones included — the exclusive
     /// upper bound for a position-indexed walk (`__entry_count`). Equals
     /// [`Self::len`] whenever no tombstones are outstanding.
@@ -1725,6 +1749,7 @@ impl<'a> HashRef<'a> {
                     default: b.default.clone(),
                     iter_lev: std::cell::Cell::new(0),
                     dead: std::cell::Cell::new(0),
+                    head: std::cell::Cell::new(0),
                 }),
             }
         }
@@ -1964,6 +1989,7 @@ impl<'a> HashRefMut<'a> {
             default: None,
             iter_lev: std::cell::Cell::new(iter_depth),
             dead: std::cell::Cell::new(0),
+            head: std::cell::Cell::new(0),
         };
         *self.body_mut() = HashBody {
             boxed: ManuallyDrop::new(boxed),
@@ -2066,7 +2092,7 @@ impl<'a> HashRefMut<'a> {
             // `update`'s, leaves them where they are — the index table
             // holds only the live positions, so they stay out of reach.)
             if !self.as_ref().iter_active() {
-                self.compact_if_dirty();
+                self.compact_if_sparse();
             } else if !COPY && self.observes(k, globals) {
                 return self.store_observed(k, v, vm, globals);
             } else if !self.as_ref().contains_key(k, vm, globals)? {
@@ -2213,7 +2239,7 @@ impl<'a> HashRefMut<'a> {
         // A new key. The key's methods may have started a traversal that
         // is still open (an external enumerator), or left tombstones.
         if !self.as_ref().iter_active() {
-            self.compact_if_dirty();
+            self.compact_if_sparse();
         } else if !ITER_OK {
             return Err(MonorubyErr::runtimeerr(
                 "can't add a new key into hash during iteration",
@@ -2299,16 +2325,15 @@ impl<'a> HashRefMut<'a> {
         Ok(v)
     }
 
-    /// Compact any tombstones left by a finished (or broken-out-of)
-    /// traversal. Must run before any operation that walks or rebuilds the
-    /// raw buckets as if all were live — insertion (whose index-table
-    /// growth re-inserts every bucket), `compare_by_identity`'s rebuild —
-    /// and is called from every such `&mut` entry point. Never called with
-    /// a traversal live: the callers either raise on iteration first or
-    /// take the tombstoning branch instead.
+    /// Compact every tombstone, however few. Must run before an operation
+    /// that rebuilds the raw buckets as if all were live
+    /// (`compare_by_identity`'s rebuild). Never called with a traversal
+    /// live: the callers raise on iteration first. Insertion, `delete`
+    /// and `shift` only compact when the tombstones have piled up
+    /// ([`Self::compact_if_sparse`]).
     ///
-    /// The test is inlined into every caller (it is on the path of each
-    /// insertion); the compaction itself is not.
+    /// The test is inlined into every caller; the compaction itself is
+    /// not.
     #[inline(always)]
     fn compact_if_dirty(&mut self) {
         if self.is_inline() || self.boxed_mut().dead.get() == 0 {
@@ -2327,6 +2352,59 @@ impl<'a> HashRefMut<'a> {
             HashContent::IdentMap(m) => m.compact_tombstones(|k| k.is_none()),
         }
         b.dead.set(0);
+        b.head.set(0);
+    }
+
+    /// Compact when the tombstones outnumber the live entries (and are
+    /// more than a handful): a deletion leaves a tombstone in O(1), and
+    /// this O(n) pass runs only after Ω(n) of them, so both stay
+    /// amortized O(1) and the entry vector at most twice the live size.
+    /// A linear map (no index table) always compacts: its tombstones can
+    /// only come from a traversal, there are at most a few entries, and
+    /// building its index table later must not take a dead entry in.
+    /// Never with a traversal live.
+    #[inline(always)]
+    fn compact_if_sparse(&mut self) {
+        if self.is_inline() {
+            return;
+        }
+        let b = self.boxed_mut();
+        let dead = b.dead.get() as usize;
+        if dead == 0 {
+            return;
+        }
+        let (len, linear) = match &b.content {
+            HashContent::Map(m) => (m.len(), m.is_linear()),
+            HashContent::IdentMap(m) => (m.len(), m.is_linear()),
+        };
+        if linear || (dead > SPARSE_MIN_DEAD && dead > len - dead) {
+            self.compact_dirty();
+        }
+    }
+
+    /// Count a tombstone left at `index` outside a traversal, move `head`
+    /// past it when it was the first live entry, and compact if the
+    /// tombstones have come to outnumber the live entries.
+    #[inline]
+    fn note_tombstone_at(&mut self, index: usize) {
+        let dead = &self.boxed_mut().dead;
+        dead.set(dead.get() + 1);
+        if index <= self.boxed_mut().head.get() as usize {
+            self.advance_head();
+        }
+        self.compact_if_sparse();
+    }
+
+    /// Move `head` over the dead entries in front of it. Amortized O(1):
+    /// it only moves forward until a compaction resets it.
+    #[cold]
+    fn advance_head(&mut self) {
+        let count = self.as_ref().entry_count();
+        let mut h = self.boxed_mut().head.get() as usize;
+        while h < count && !self.as_ref().live_at(h) {
+            h += 1;
+        }
+        self.boxed_mut().head.set(h as u32);
     }
 
     pub fn remove(
@@ -2354,44 +2432,62 @@ impl<'a> HashRefMut<'a> {
         // cleared the Hash). `pos_with_hash` answers a position nothing
         // has run since.
         let iterating = self.as_ref().iter_active();
-        if !iterating {
-            self.compact_if_dirty();
-            if !self.is_inline() {
-                // No traversal and no tombstone: a key that is settled
-                // without a call is taken out by the map's own probe.
-                match &mut self.boxed_mut().content {
-                    HashContent::Map(m) => {
-                        if k.is_packed_value() {
-                            let (hash, zero) = packed_digest_zero(m.hasher(), k);
-                            if !zero {
-                                return m.shift_remove_prehashed_with(
-                                    hash,
-                                    |ek| *ek == Some(k),
-                                    vm,
-                                    globals,
-                                );
-                            }
-                        } else if let Some(s) = k.is_plain_rstring_inner() {
-                            let hash = string_digest(m.hasher(), s);
-                            return m.shift_remove_prehashed_with(
+        if !iterating && !self.is_inline() {
+            // No traversal: a key that is settled without a call is taken
+            // out by the map's own probe, leaving a tombstone (O(1)).
+            let removed = match &mut self.boxed_mut().content {
+                HashContent::Map(m) => {
+                    if k.is_packed_value() {
+                        let (hash, zero) = packed_digest_zero(m.hasher(), k);
+                        if !zero {
+                            Some(m.remove_prehashed_with_tombstone(
                                 hash,
-                                |ek| string_key_eq(ek, k, s),
+                                |ek| *ek == Some(k),
+                                None,
+                                Value::nil(),
                                 vm,
                                 globals,
-                            );
-                        } else if let Some(hash) = unasked_digest(k, globals) {
-                            return m.shift_remove_prehashed_with(
-                                hash,
-                                |ek| unasked_key_eq(ek, k),
-                                vm,
-                                globals,
-                            );
+                            )?)
+                        } else {
+                            None
                         }
-                    }
-                    HashContent::IdentMap(m) => {
-                        return m.shift_remove(&IdentKey(k), vm, globals);
+                    } else if let Some(s) = k.is_plain_rstring_inner() {
+                        let hash = string_digest(m.hasher(), s);
+                        Some(m.remove_prehashed_with_tombstone(
+                            hash,
+                            |ek| string_key_eq(ek, k, s),
+                            None,
+                            Value::nil(),
+                            vm,
+                            globals,
+                        )?)
+                    } else if let Some(hash) = unasked_digest(k, globals) {
+                        Some(m.remove_prehashed_with_tombstone(
+                            hash,
+                            |ek| unasked_key_eq(ek, k),
+                            None,
+                            Value::nil(),
+                            vm,
+                            globals,
+                        )?)
+                    } else {
+                        None
                     }
                 }
+                HashContent::IdentMap(m) => {
+                    Some(m.remove_with_tombstone(&IdentKey(k), None, Value::nil(), vm, globals)?)
+                }
+            };
+            if let Some(removed) = removed {
+                return Ok(match removed {
+                    Some((i, v, tombstoned)) => {
+                        if tombstoned {
+                            self.note_tombstone_at(i);
+                        }
+                        Some(v)
+                    }
+                    None => None,
+                });
             }
         }
         let found = if self.observes(k, globals) {
@@ -2412,29 +2508,17 @@ impl<'a> HashRefMut<'a> {
             self.delete_at(i, vm, globals)?;
         } else if self.is_inline() {
             self.inline_remove_at(i);
-        } else if self.boxed_mut().dead.get() != 0 {
-            // The key's own methods traversed the Hash and deleted from
-            // it: the entries cannot be shifted over a tombstone, so this
-            // one joins them and all go together.
-            match &mut self.boxed_mut().content {
-                HashContent::Map(m) => {
-                    m.tombstone_index(i, None, Value::nil(), vm, globals)?;
-                }
-                HashContent::IdentMap(m) => {
-                    m.tombstone_index(i, None, Value::nil(), vm, globals)?;
-                }
-            }
-            let dead = &self.boxed_mut().dead;
-            dead.set(dead.get() + 1);
-            self.compact_dirty();
         } else {
-            match &mut self.boxed_mut().content {
-                HashContent::Map(m) => {
-                    m.shift_remove_index(i, vm, globals)?;
-                }
-                HashContent::IdentMap(m) => {
-                    m.shift_remove_index(i, vm, globals)?;
-                }
+            let tombstoned = match &mut self.boxed_mut().content {
+                HashContent::Map(m) => m
+                    .remove_index_with_tombstone(i, None, Value::nil(), vm, globals)?
+                    .is_some_and(|(_, _, t)| t),
+                HashContent::IdentMap(m) => m
+                    .remove_index_with_tombstone(i, None, Value::nil(), vm, globals)?
+                    .is_some_and(|(_, _, t)| t),
+            };
+            if tombstoned {
+                self.note_tombstone_at(i);
             }
         }
         Ok(Some(v))
@@ -2508,6 +2592,7 @@ impl<'a> HashRefMut<'a> {
                 HashContent::IdentMap(m) => m.clear(),
             }
             self.boxed_mut().dead.set(0);
+            self.boxed_mut().head.set(0);
         } else {
             // Give the boxed storage back — an emptied, default-less
             // hash is small again by definition. An identity-compared
@@ -2617,7 +2702,8 @@ impl<'a> HashRefMut<'a> {
                 let ident = self.as_ref().is_compare_by_identity();
                 self.promote(ident, vm, globals)?;
             }
-            let first_live = (0..self.as_ref().entry_count())
+            let start = self.boxed_mut().head.get() as usize;
+            let first_live = (start..self.as_ref().entry_count())
                 .find(|&i| self.as_ref().live_at(i))
                 .expect("len > 0 implies a live entry");
             let removed = match &mut self.boxed_mut().content {
@@ -2641,17 +2727,27 @@ impl<'a> HashRefMut<'a> {
             let v = self.inline_remove_at(0);
             return Ok(Some((k, v)));
         }
-        self.compact_if_dirty();
-        // Just compacted, so entry 0 is live (`Some`) — `len > 0` was
-        // checked above.
-        match &mut self.boxed_mut().content {
+        // The first live entry is at or after `head`. A linear map's few
+        // entries shift down over it; an indexed map leaves a tombstone
+        // and moves `head` past it, so draining from the front is O(1)
+        // per pair.
+        let start = self.boxed_mut().head.get() as usize;
+        let first_live = (start..self.as_ref().entry_count())
+            .find(|&i| self.as_ref().live_at(i))
+            .expect("len > 0 implies a live entry");
+        let (k, v, tombstoned) = match &mut self.boxed_mut().content {
             HashContent::Map(m) => m
-                .shift_remove_index(0, vm, globals)
-                .map(|opt| opt.map(|(k, v)| (k.expect("compacted"), v))),
+                .remove_index_with_tombstone(first_live, None, Value::nil(), vm, globals)?
+                .map(|(k, v, t)| (k.expect("a live entry"), v, t)),
             HashContent::IdentMap(m) => m
-                .shift_remove_index(0, vm, globals)
-                .map(|opt| opt.map(|(k, v)| (k.expect("compacted").0, v))),
+                .remove_index_with_tombstone(first_live, None, Value::nil(), vm, globals)?
+                .map(|(k, v, t)| (k.expect("a live entry").0, v, t)),
         }
+        .expect("first_live is in range");
+        if tombstoned {
+            self.note_tombstone_at(first_live);
+        }
+        Ok(Some((k, v)))
     }
 
     /// Set the default value. A non-nil default needs the boxed form
@@ -2755,6 +2851,8 @@ impl<'a> HashRefMut<'a> {
                 self.set_flags(f | IDENT_BIT);
             } else if !self.as_ref().is_compare_by_identity() {
                 self.boxed_mut().content = HashContent::IdentMap(Box::new(RubyMap::default()));
+                self.boxed_mut().dead.set(0);
+                self.boxed_mut().head.set(0);
             }
         } else if self.is_inline() {
             let f = self.flags();
@@ -2762,6 +2860,8 @@ impl<'a> HashRefMut<'a> {
         } else if self.as_ref().is_compare_by_identity() {
             if self.boxed_mut().default.is_some() {
                 self.boxed_mut().content = HashContent::Map(Box::new(RubyMap::default()));
+                self.boxed_mut().dead.set(0);
+                self.boxed_mut().head.set(0);
             } else {
                 self.install(
                     0,
@@ -2971,6 +3071,12 @@ impl Hashmap {
     #[inline]
     pub(crate) fn entry_at(&self, index: usize) -> Option<(Value, Value)> {
         self.inner().entry_at(index)
+    }
+
+    /// See [`HashRef::walk_head`].
+    #[inline]
+    pub(crate) fn walk_head(&self) -> usize {
+        self.inner().walk_head()
     }
 
     /// See [`HashRef::entry_count`].

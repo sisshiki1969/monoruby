@@ -39,8 +39,10 @@ class Hash
       # large Hash's walk goes on to them (CRuby's st_table), a small
       # one's does not (ar_table), and one that has outgrown that size
       # raises. Asked once the bound is reached, it costs the walk nothing
-      # per pair.
-      i = 0
+      # per pair. A large Hash drained from the front (`shift`, `delete`
+      # of the first pair) leads with tombstones; the walk starts past
+      # them (`__walk_head`). A small one has none worth a call to skip.
+      i = __entry_count > 8 ? __walk_head : 0
       # A literal block that splits the pair anyway (`{ |k, v| }`) takes
       # key and value straight from the yield's argument temporaries: the
       # JIT yields `[k, v]` without building it (`CallSiteInfo::yield_expanded`).
@@ -72,7 +74,7 @@ class Hash
     return to_enum(:each_key) { size } unless block_given?
     guard = __iter_begin
     begin
-      i = 0
+      i = __entry_count > 8 ? __walk_head : 0
       bound = __entry_count
       while i < bound
         while i < bound
@@ -91,7 +93,7 @@ class Hash
     return to_enum(:each_value) { size } unless block_given?
     guard = __iter_begin
     begin
-      i = 0
+      i = __entry_count > 8 ? __walk_head : 0
       bound = __entry_count
       while i < bound
         while i < bound
@@ -141,7 +143,7 @@ class Hash
     # raises or breaks.
     guard = __iter_begin
     begin
-      i = 0
+      i = __entry_count > 8 ? __walk_head : 0
       bound = __entry_count
       while i < bound
         while i < bound
@@ -193,7 +195,7 @@ class Hash
     h = __new_hash_with_capacity(size)
     guard = __iter_begin
     begin
-      i = 0
+      i = __entry_count > 8 ? __walk_head : 0
       if hash && block_given?
         bound = __entry_count
         while i < bound
@@ -272,7 +274,7 @@ class Hash
     # while the snapshot is taken.
     log = Array.new(size0 * 3)
     n = 0
-    i = 0
+    i = __entry_count > 8 ? __walk_head : 0
     while i < bound
       if __live_at(i)
         log[n] = __key_at(i)
@@ -331,7 +333,7 @@ class Hash
     # Did the block change the receiver's keys?
     same = size == size0 && __entry_count == bound
     if same
-      i = 0
+      i = __entry_count > 8 ? __walk_head : 0
       j = 0
       while i < bound
         if __live_at(i)
@@ -401,7 +403,7 @@ class Hash
     raise FrozenError.new("can't modify frozen Hash: #{inspect}", receiver: self) if frozen?
     guard = __iter_begin
     begin
-      i = 0
+      i = __entry_count > 8 ? __walk_head : 0
       bound = __entry_count
       while i < bound
         while i < bound

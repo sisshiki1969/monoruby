@@ -841,6 +841,103 @@ impl<K, V, E, G, R> IndexMapCore<K, V, E, G, R> {
         Ok(Some((key, value)))
     }
 
+    /// Is the index table still unbuilt (at most [`AR_MAX`] entries, found
+    /// by a linear scan)?
+    #[inline]
+    pub(crate) fn is_linear(&self) -> bool {
+        self.linear
+    }
+
+    /// Remove the entry `eq` finds under `hash`: an indexed map leaves a
+    /// tombstone (`dead_key` / `dead_value`) in its place, which is O(1);
+    /// a linear map, whose few entries carry no index table, shifts them
+    /// down. Answers the position, the key, the value and whether a
+    /// tombstone was left.
+    #[inline]
+    pub(crate) fn remove_full_prehashed_with_tombstone(
+        &mut self,
+        hash: HashValue,
+        mut eq: impl FnMut(&K) -> bool,
+        dead_key: K,
+        dead_value: V,
+        e: &mut E,
+        g: &mut G,
+    ) -> Result<Option<(usize, K, V, bool)>, R> {
+        if self.linear {
+            for i in 0..self.entries.len() {
+                let entry = &self.entries[i];
+                if entry.hash == hash && eq(&entry.key) {
+                    let entry = self.entries.remove(i);
+                    return Ok(Some((i, entry.key, entry.value, false)));
+                }
+            }
+            return Ok(None);
+        }
+        let entries = &self.entries;
+        let eq = |&i: &usize, _: &mut E, _: &mut G| Ok(eq(&entries[i].key));
+        Ok(match self.indices.find_entry(hash.get(), eq, e, g)? {
+            Ok(entry) => {
+                let (index, _) = entry.remove();
+                let bucket = &mut self.entries[index];
+                let key = std::mem::replace(&mut bucket.key, dead_key);
+                let value = std::mem::replace(&mut bucket.value, dead_value);
+                Some((index, key, value, true))
+            }
+            Err(_) => None,
+        })
+    }
+
+    /// [`Self::remove_full_prehashed_with_tombstone`] for a key compared by
+    /// its own `Equivalent`.
+    pub(crate) fn remove_full_with_tombstone<Q>(
+        &mut self,
+        hash: HashValue,
+        key: &Q,
+        dead_key: K,
+        dead_value: V,
+        e: &mut E,
+        g: &mut G,
+    ) -> Result<Option<(usize, K, V, bool)>, R>
+    where
+        Q: ?Sized + Equivalent<K, E, G, R>,
+    {
+        if self.linear {
+            return Ok(match self.linear_find(hash, key, e, g)? {
+                Some(i) => {
+                    let entry = self.entries.remove(i);
+                    Some((i, entry.key, entry.value, false))
+                }
+                None => None,
+            });
+        }
+        Ok(self
+            .tombstone_remove_full(hash, key, dead_key, dead_value, e, g)?
+            .map(|(i, k, v)| (i, k, v, true)))
+    }
+
+    /// The entry at `index`, removed as
+    /// [`Self::remove_full_prehashed_with_tombstone`] removes one.
+    pub(crate) fn remove_index_with_tombstone(
+        &mut self,
+        index: usize,
+        dead_key: K,
+        dead_value: V,
+        e: &mut E,
+        g: &mut G,
+    ) -> Result<Option<(K, V, bool)>, R> {
+        if self.linear {
+            return Ok(if index < self.entries.len() {
+                let entry = self.entries.remove(index);
+                Some((entry.key, entry.value, false))
+            } else {
+                None
+            });
+        }
+        Ok(self
+            .tombstone_index(index, dead_key, dead_value, e, g)?
+            .map(|(k, v)| (k, v, true)))
+    }
+
     /// Rebuild this core with every key passed through `f`, preserving the
     /// stored hashes, the entry order, and the index table (which stores
     /// positions, not keys, so it moves verbatim). Sound only when `f`
@@ -1135,7 +1232,11 @@ fn reserve_entries<K, V, E, G, R>(
     if try_add > additional && entries.try_reserve_exact(try_add).is_ok() {
         return;
     }
-    entries.reserve_exact(additional);
+    // The sync-up target is at or below the length: tombstones hold
+    // places in the vector that the indices no longer count. Grow
+    // geometrically then, or a vector carrying tombstones would be
+    // reallocated (and copied) on every insert.
+    entries.reserve(additional);
 }
 
 impl<'a, K, V, E, G, R> RefMut<'a, K, V, E, G, R> {
