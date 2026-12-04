@@ -119,6 +119,9 @@ pub(super) fn init(globals: &mut Globals) {
         inline_gen2!(hash_live_at),
         1,
     );
+    // Where such a walk starts: the entries before it are all dead
+    // (left by `shift` / `delete` of the first pair).
+    globals.define_builtin_func(HASH_CLASS, "__walk_head", walk_head, 0);
     // The bound of such a walk at its end, once the entry count has moved
     // under it (a pair `tally` appended): rare, so not inlined.
     globals.define_builtin_func(HASH_CLASS, "__walk_bound", walk_bound, 1);
@@ -1860,6 +1863,21 @@ fn set_value_at(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecode
 #[monoruby_builtin]
 fn iter_begin(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     Ok(Value::bool(lfp.self_val().as_hash().iter_incr()))
+}
+
+///
+/// ### Hash#__walk_head (internal)
+///
+/// The first position a positional walk needs to look at.
+///
+#[monoruby_builtin]
+fn walk_head(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(Value::integer(lfp.self_val().as_hash().walk_head() as i64))
 }
 
 ///

@@ -71,13 +71,24 @@ boxed map を作らない**。
 
 `BoxedHash` は `Box<RubyMap<Option<Value>, Value>>`（`compare_by_identity` なら
 `Option<IdentKey>` キーの別インスタンス）とデフォルト値／デフォルト proc、
-反復深度、tombstone 数を持つ。
+反復深度、tombstone 数、先頭の死んだエントリ数（`head`）を持つ。
 
 `rubymap` は順序保持マップ（hashbrown のインデックステーブル + エントリ Vec）
 で、Ruby の挿入順序保持セマンティクスをそのまま表現する。反復中の `delete` は
 エントリを **tombstone**（キーを `None`）にして位置を保ち、`Option<Value>` の
 niche によりキーワードがゼロなら死んだエントリ、という判定が機械語からも
-できる。反復が終わった後の最初の変更操作が `compact_if_dirty` で詰める。
+できる。
+
+**索引表を持つマップ（8 エントリ超）では、反復中でない `delete` / `shift` も
+tombstone を置く。** 後続のエントリを詰めて索引表の位置を振り直すと 1 回 O(n)
+になるため（10 万ペアを `shift` で空にするのに 17 秒かかっていた）。詰め直しは
+tombstone が 8 を超え、かつ生きたエントリ数を超えたときだけ
+（`compact_if_sparse`、delete・shift・新キー挿入の時点で判定）なので、削除も
+詰め直しも償却 O(1) で、エントリ配列は生きた数の 2 倍以内に収まる。`head` は
+「これより前は全部死んでいる」位置で、`shift` と Ruby 側の位置ループ
+（`__walk_head` から始める）が先頭の tombstone を飛ばす。線形マップ（≤ 8）は
+数十バイトの memmove で済むので今までどおり詰め、走査が残した tombstone も
+次の変更で詰める（索引表を作るときに死んだエントリを入れないため）。
 
 **Rust 側の走査は 2 種類ある（#2155）。** ステップの間に Ruby コード（ブロック、
 キーの `#hash` / `#eql?`、値の `#==` / `#inspect`）が走りうる走査は
@@ -224,6 +235,7 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 | プリミティブ | 役割 |
 |---|---|
 | `__entry_count` | エントリ配列の生の長さ（tombstone 込み） |
+| `__walk_head` | 位置ループの開始位置。これより前は全部 tombstone（`shift` 後の `each` / `first` を O(1) にする） |
 | `__live_at(i)` | 位置 i が生きているか |
 | `__key_at(i)` / `__value_at(i)` | O(1) の位置参照。範囲外・tombstone は nil（エラー経路が無いので `while` ループに境界機構が要らない） |
 | `__set_value_at(i, v)` | 位置指定の値上書き。ダイジェストもプローブも走らない |
@@ -491,7 +503,7 @@ boxed Hash の実体（インデックステーブルとエントリ Vec）は g
 |---|---|---|
 | 表現の段階 | `ar_table`（≤ 8、線形、ハッシュ値格納）→ `st_table` | **≤ 3 ペアは RValue のペイロードに直置き（ヒープ確保ゼロ）** → boxed の線形領域（≤ 8、`AR_MAX`、CRuby と同じ閾値）→ hashbrown の索引領域。線形→索引はエントリ `Vec` を共有したまま index table を作るだけで、`ar`→`st` のような作り直しは無い |
 | 挿入順序 | `st_table` のエントリ配列 | `rubymap`（IndexMap 系）: エントリ `Vec` + 位置の index table。観測される順序は同じ |
-| 反復中の変更 | 追加は例外、`delete` は許可（`RHASH_ITER_LEV`） | 同じ規則（既存キーの更新は許可）。機構は tombstone + `dead` カウンタ + `compact_if_dirty`。inline hash は tombstone を置く前に boxed へ昇格する。深度は inline が 2 ビット飽和、boxed が `Cell<u32>` |
+| 反復中の変更 | 追加は例外、`delete` は許可（`RHASH_ITER_LEV`） | 同じ規則（既存キーの更新は許可）。機構は tombstone + `dead` カウンタ。tombstone は反復外の `delete` / `shift` でも置き、生きた数を超えたら詰める（§1.2）。inline hash は tombstone を置く前に boxed へ昇格する。深度は inline が 2 ビット飽和、boxed が `Cell<u32>` |
 | 走査の実装 | `rb_hash_foreach`（C のコールバックループ） | `each` は Ruby の位置ループ（§1.6）。JIT がブロックごと展開するため |
 | String キーの複製 | `rb_hash_key_str` が fstring テーブルに**インターン**（Hash 間で共有） | 同じ。`Value::frozen_hash_key` が内容の fstring を引き（`Store::fstring`）、無ければ frozen コピーを作って弱いテーブルに登録する（string.md §3.1）。特異クラスやインスタンス変数を持つキーは素の frozen コピー。コピーするのは CRuby（`hash_aset_str`）と同じく**新しいキーのときだけ**で、既存キーへの格納は格納済みのキーを残して何も確保しない（`HashRefMut::aset`） |
 | String キーの比較・ハッシュ | 内容のみ、`String#hash` は dispatch しない。クラスが `String` ちょうどのときだけバイト比較で短絡（`rb_any_cmp` / `any_hash`） | 同じ規則（`Value::eql`、`string_key_eq`）。ただしバイト比較は `RStringInner::eq` で**エンコーディングを見ない**。CRuby の `rb_str_hash` は非 ASCII 文字列でエンコーディング index を混ぜる |
@@ -510,6 +522,7 @@ boxed Hash の実体（インデックステーブルとエントリ Vec）は g
 |---|---|
 | `monoruby/tests/hash_probe_jit.rs` | 機械語 probe: hit / miss / default 値 / default proc / nil・true・false キー / tombstone / 索引・inline・identity への委譲（**call であって exit ではない**）/ クラスガード / 線形↔索引の成長 / String キー（線形・索引・frozen 同一）/ サブクラスキー / String → Symbol のクラス変化 |
 | `monoruby/tests/hash_string_keys.rs` | boxed と inline の String キー経路: 往復、混在、サブクラス、エンコーディング（バイト比較）、tombstone、`compare_by_identity`、`string_subclass_key_dispatches_eql` |
+| `monoruby/tests/hash_tombstone.rs` | 反復外の `delete` / `shift` が置く tombstone: 全順序の削除、LRU / キュー、詰め直しの境界、tombstone を抱えた Hash の読み出し・変更（dup / Marshal / `rehash` / `replace` / `compare_by_identity` / `tally` / 走査中の削除）、線形マップの成長、Set、JIT |
 | `monoruby/tests/hash_compare_by_identity.rs` | identity hash は String キーを複製しない、通常 hash は複製して freeze する |
 | `monoruby/tests/hash_seed.rs` | `#hash` がプロセス間で変わり、プロセス内で安定 |
 | `rubymap/src/lib.rs`（`raw_probe`, `layout_matches_the_safe_api`, `niche_carrying_keys_reorder_the_bucket`） | JIT が使う生オフセットでの探索が `find_inner` と同じ答えになること |
