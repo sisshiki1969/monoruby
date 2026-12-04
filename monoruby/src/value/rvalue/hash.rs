@@ -3260,6 +3260,60 @@ impl Hashmap {
         self.0.write_barrier_bulk();
     }
 
+    /// Move `src`'s whole table into the receiver and leave `src` an
+    /// empty inline hash, copying no entry (`Hash#transform_keys!`
+    /// builds its result in a fresh hash and adopts it). The receiver
+    /// keeps its default value / proc and its ruby2_keywords flag; the
+    /// identity mode comes with the table, as in `Hash#replace`.
+    ///
+    /// Answers `false` and moves nothing when either hash is being
+    /// iterated (a live traversal walks the receiver's entries by
+    /// position, so they must stay where they are) or both are the same
+    /// hash.
+    pub fn take_table(
+        &mut self,
+        mut src: Hashmap,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> Result<bool> {
+        if self.0.id() == src.0.id() || self.iter_active() || src.iter_active() {
+            return Ok(false);
+        }
+        let default_proc = self.defalut_proc();
+        let default_value = self.default_value();
+        let (flags, body) = {
+            let mut s = src.0.as_hashmap_inner_mut();
+            let flags = s.flags();
+            let body = std::mem::replace(
+                s.body_mut(),
+                HashBody {
+                    inline: empty_pairs(),
+                },
+            );
+            // Empty inline, not compared by identity; r2k stays.
+            s.set_flags(flags & R2K_BIT);
+            (flags, body)
+        };
+        {
+            let mut m = self.0.as_hashmap_inner_mut();
+            m.install(flags & REP_MASK, body);
+            let f = m.flags();
+            m.set_flags((f & !IDENT_BIT) | (flags & IDENT_BIT));
+            if !m.is_inline() {
+                // The adopted table's own default (none, for a fresh
+                // hash) gives way to the receiver's, restored below.
+                m.boxed_mut().default = None;
+            }
+        }
+        self.0.write_barrier_bulk();
+        if let Some(p) = default_proc {
+            self.set_defalut_proc(p, vm, globals)?;
+        } else if let Some(v) = default_value {
+            self.set_defalut_value(v, vm, globals)?;
+        }
+        Ok(true)
+    }
+
     /// Set / clear the ruby2_keywords flag (a plain bit — no GC edge,
     /// so no write barrier is needed).
     pub(crate) fn set_ruby2_keywords_flag(&mut self) {

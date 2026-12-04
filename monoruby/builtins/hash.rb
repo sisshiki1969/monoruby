@@ -238,32 +238,139 @@ class Hash
     h
   end
 
+  # CRuby (`rb_hash_transform_keys_bang`) snapshots the pairs into a flat
+  # array and then, pair by pair, deletes the old key (unless an earlier
+  # pair already produced it) and stores the new one in place. Here the
+  # snapshot pairs are mapped into a fresh table, which then replaces the
+  # receiver's (`__take_table` moves it, copying nothing). That gives
+  # CRuby's result whenever no new key is another original key of the
+  # receiver: each pair is then removed and re-appended in order, which is
+  # the order of the fresh table. No `[k, v]` Array per pair, no `delete`
+  # (which shifts the entries behind it) and no new-keys Hash.
+  #
+  # The snapshot keeps each new key next to its pair, so that the cases
+  # the fresh table cannot express fall back to CRuby's in-place steps
+  # with the block never called twice for a pair:
+  # - a new key that is another original key (`{a: 1, b: 2}.
+  #   transform_keys!(&:succ)`): CRuby updates that key where it stands,
+  #   so every pair goes through the in-place steps, the mapped ones with
+  #   their logged keys;
+  # - a `break` / exception out of the block: CRuby leaves the pairs done
+  #   so far transformed in place, so those go through the steps;
+  # - a block that added or removed keys of the receiver, or a caller
+  #   iterating it (`__take_table` answers false): all of them, so the
+  #   block's changes are kept and a new key raises under iteration.
   def transform_keys!(hash = (no_arg = true; nil))
     hash = __to_hash_type(hash) unless no_arg
-    blk = block_given?
-    return to_enum(:transform_keys!) { size } unless blk || hash
+    return to_enum(:transform_keys!) { size } unless block_given? || hash
     raise FrozenError.new("can't modify frozen Hash: #{inspect}", receiver: self) if frozen?
-    # Snapshot the original pairs up front so a new key that collides with
-    # a not-yet-processed original key can't corrupt its value, and track
-    # the keys we produce so we never delete one we just created (e.g.
-    # `{a:1,b:2}.transform_keys!(&:succ)` must not let `a`→`b` clobber the
-    # original `b`). A `break` in the block exits mid-loop, leaving the
-    # partial in-place result — matching CRuby.
-    new_keys = {}
-    new_keys.compare_by_identity if compare_by_identity?
-    to_a.each do |k, v|
-      nk = if hash&.key?(k)
+    return self if empty?
+    ident = compare_by_identity?
+    size0 = size
+    bound = __entry_count
+    # Old key, value, new key: three slots per pair. No Ruby code runs
+    # while the snapshot is taken.
+    log = Array.new(size0 * 3)
+    n = 0
+    i = 0
+    while i < bound
+      if __live_at(i)
+        log[n] = __key_at(i)
+        log[n + 1] = __value_at(i)
+        n += 3
+      end
+      i += 1
+    end
+    h = __new_hash_with_capacity(size0)
+    h.compare_by_identity if ident
+    j = 0
+    finished = false
+    begin
+      if hash && block_given?
+      while j < n
+        k = log[j]
+        nk = hash.key?(k) ? hash[k] : yield(k)
+        log[j + 2] = nk
+        break if !nk.equal?(k) && key?(nk) && (ident || !nk.eql?(k))
+        h[nk] = log[j + 1]
+        j += 3
+      end
+      elsif hash
+      while j < n
+        k = log[j]
+        nk = hash.__get_or_key(k)
+        log[j + 2] = nk
+        break if !nk.equal?(k) && key?(nk) && (ident || !nk.eql?(k))
+        h[nk] = log[j + 1]
+        j += 3
+      end
+      else
+      while j < n
+        k = log[j]
+        nk = yield(k)
+        log[j + 2] = nk
+        break if !nk.equal?(k) && key?(nk) && (ident || !nk.eql?(k))
+        h[nk] = log[j + 1]
+        j += 3
+      end
+      end
+      finished = true
+    ensure
+      # A break / raise out of the block at pair j.
+      __transform_keys_in_place(log, j, j, hash, ident) unless finished
+    end
+    if j < n
+      # A new key that is another original key, at pair j.
+      if block_given?
+        __transform_keys_in_place(log, j + 3, n, hash, ident) { |k| yield(k) }
+      else
+        __transform_keys_in_place(log, j + 3, n, hash, ident)
+      end
+      return self
+    end
+    # Did the block change the receiver's keys?
+    same = size == size0 && __entry_count == bound
+    if same
+      i = 0
+      j = 0
+      while i < bound
+        if __live_at(i)
+          unless __key_at(i).equal?(log[j])
+            same = false
+            break
+          end
+          j += 3
+        end
+        i += 1
+      end
+    end
+    __transform_keys_in_place(log, n, n, hash, ident) unless same && __take_table(h)
+    self
+  end
+
+  # CRuby's in-place `transform_keys!` steps over the snapshot pairs in
+  # `log` below slot `stop`: those below slot `mapped` take their logged
+  # new key, the others are mapped here.
+  private def __transform_keys_in_place(log, mapped, stop, hash, ident)
+    seen = {}
+    seen.compare_by_identity if ident
+    j = 0
+    while j < stop
+      k = log[j]
+      nk = if j < mapped
+        log[j + 2]
+      elsif hash&.key?(k)
         hash[k]
-      elsif blk
+      elsif block_given?
         yield(k)
       else
         k
       end
-      delete(k) unless new_keys.key?(k)
-      self[nk] = v
-      new_keys[nk] = true
+      delete(k) unless seen.key?(k)
+      self[nk] = log[j + 1]
+      seen[nk] = true
+      j += 3
     end
-    self
   end
 
   # The keys don't change, so instead of inserting into a fresh hash
