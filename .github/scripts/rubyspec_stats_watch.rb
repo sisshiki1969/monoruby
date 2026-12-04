@@ -19,7 +19,9 @@
 #
 # One issue per (source, category-or-job), labelled `rubyspec-stats`, keyed
 # by an HTML comment in the body. The same finding on newer results adds a
-# comment; a source that recovers closes its issue.
+# comment; a source that recovers closes its issue. Results already reported
+# in an issue that was since closed (by the fix PR's `Fixes #N`, before the
+# source ran again) are not reported a second time.
 #
 # Env: GITHUB_TOKEN (needed for writes; reads work without it within the
 # anonymous rate limit), GITHUB_REPOSITORY (issue repo), DRY_RUN=1 (print
@@ -237,6 +239,14 @@ def open_issues
   api(:get, "/repos/#{ISSUE_REPO}/issues?state=open&labels=#{LABEL}&per_page=100").reject { |i| i['pull_request'] }
 end
 
+# Closed issues of the label, newest first. A fix PR that says `Fixes #N`
+# closes the issue as soon as it merges, before the source has run again
+# on the fixed monoruby; the next watch run then still sees the old empty
+# results and must not open a fresh issue for a finding already reported.
+def closed_issues
+  api(:get, "/repos/#{ISSUE_REPO}/issues?state=closed&labels=#{LABEL}&per_page=100").reject { |i| i['pull_request'] }
+end
+
 def already_reported?(issue, id)
   return true if issue['body'].to_s.include?(id_of(id))
 
@@ -262,6 +272,7 @@ def main
 
   ensure_label if findings.any?
   issues = open_issues
+  closed = nil
   summary = []
 
   findings.each do |f|
@@ -275,6 +286,9 @@ def main
               "comment on ##{issue['number']} (#{f[:repo]} #{f[:kind]})")
         summary << "#{f[:repo]} #{f[:kind]}: still empty, commented on ##{issue['number']}"
       end
+    elsif (issue = (closed ||= closed_issues).find { |i| i['body'].to_s.include?(key) && already_reported?(i, f[:id]) })
+      summary << "#{f[:repo]} #{f[:kind]}: still empty on the results already reported in ##{issue['number']} " \
+                 '(closed); waiting for a newer run'
     else
       created = write(:post, "/repos/#{ISSUE_REPO}/issues", { title: f[:title], body: body, labels: [LABEL] },
                       "open issue: #{f[:title]}")
