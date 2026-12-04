@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-b700cdfd.js";
+            window.path_to_searchindex_js = "../../searchindex-80c606fc.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -242,12 +242,22 @@ boxed map を作らない</strong>。</p>
 <h3 id="12-boxed-表現"><a class="header" href="#12-boxed-表現">1.2 boxed 表現</a></h3>
 <p><code>BoxedHash</code> は <code>Box&lt;RubyMap&lt;Option&lt;Value&gt;, Value&gt;&gt;</code>（<code>compare_by_identity</code> なら
 <code>Option&lt;IdentKey&gt;</code> キーの別インスタンス）とデフォルト値／デフォルト proc、
-反復深度、tombstone 数を持つ。</p>
+反復深度、tombstone 数、先頭の死んだエントリ数（<code>head</code>）を持つ。</p>
 <p><code>rubymap</code> は順序保持マップ（hashbrown のインデックステーブル + エントリ Vec）
 で、Ruby の挿入順序保持セマンティクスをそのまま表現する。反復中の <code>delete</code> は
 エントリを <strong>tombstone</strong>（キーを <code>None</code>）にして位置を保ち、<code>Option&lt;Value&gt;</code> の
 niche によりキーワードがゼロなら死んだエントリ、という判定が機械語からも
-できる。反復が終わった後の最初の変更操作が <code>compact_if_dirty</code> で詰める。</p>
+できる。</p>
+<p><strong>索引表を持つマップ（8 エントリ超）では、反復中でない <code>delete</code> / <code>shift</code> も
+tombstone を置く。</strong> 後続のエントリを詰めて索引表の位置を振り直すと 1 回 O(n)
+になるため（10 万ペアを <code>shift</code> で空にするのに 17 秒かかっていた）。詰め直しは
+tombstone が 8 を超え、かつ生きたエントリ数を超えたときだけ
+（<code>compact_if_sparse</code>、delete・shift・新キー挿入の時点で判定）なので、削除も
+詰め直しも償却 O(1) で、エントリ配列は生きた数の 2 倍以内に収まる。<code>head</code> は
+「これより前は全部死んでいる」位置で、<code>shift</code> と Ruby 側の位置ループ
+（<code>__walk_head</code> から始める）が先頭の tombstone を飛ばす。線形マップ（≤ 8）は
+数十バイトの memmove で済むので今までどおり詰め、走査が残した tombstone も
+次の変更で詰める（索引表を作るときに死んだエントリを入れないため）。</p>
 <p><strong>Rust 側の走査は 2 種類ある（#2155）。</strong> ステップの間に Ruby コード（ブロック、
 キーの <code>#hash</code> / <code>#eql?</code>、値の <code>#==</code> / <code>#inspect</code>）が走りうる走査は
 <code>Hashmap::walk</code> を使う。CRuby の <code>rb_hash_foreach</code> と同じく、反復ガードの下で
@@ -383,6 +393,7 @@ Rust の builtin が要素ごとにブロックを起動すると 1 要素ごと
 </thead>
 <tbody>
 <tr><td><code>__entry_count</code></td><td>エントリ配列の生の長さ（tombstone 込み）</td></tr>
+<tr><td><code>__walk_head</code></td><td>位置ループの開始位置。これより前は全部 tombstone（<code>shift</code> 後の <code>each</code> / <code>first</code> を O(1) にする）</td></tr>
 <tr><td><code>__live_at(i)</code></td><td>位置 i が生きているか</td></tr>
 <tr><td><code>__key_at(i)</code> / <code>__value_at(i)</code></td><td>O(1) の位置参照。範囲外・tombstone は nil（エラー経路が無いので <code>while</code> ループに境界機構が要らない）</td></tr>
 <tr><td><code>__set_value_at(i, v)</code></td><td>位置指定の値上書き。ダイジェストもプローブも走らない</td></tr>
@@ -645,7 +656,7 @@ CRuby と同じ側で、<code>assoc</code> / <code>rassoc</code> は<strong>引�
 <tbody>
 <tr><td>表現の段階</td><td><code>ar_table</code>（≤ 8、線形、ハッシュ値格納）→ <code>st_table</code></td><td><strong>≤ 3 ペアは RValue のペイロードに直置き（ヒープ確保ゼロ）</strong> → boxed の線形領域（≤ 8、<code>AR_MAX</code>、CRuby と同じ閾値）→ hashbrown の索引領域。線形→索引はエントリ <code>Vec</code> を共有したまま index table を作るだけで、<code>ar</code>→<code>st</code> のような作り直しは無い</td></tr>
 <tr><td>挿入順序</td><td><code>st_table</code> のエントリ配列</td><td><code>rubymap</code>（IndexMap 系）: エントリ <code>Vec</code> + 位置の index table。観測される順序は同じ</td></tr>
-<tr><td>反復中の変更</td><td>追加は例外、<code>delete</code> は許可（<code>RHASH_ITER_LEV</code>）</td><td>同じ規則（既存キーの更新は許可）。機構は tombstone + <code>dead</code> カウンタ + <code>compact_if_dirty</code>。inline hash は tombstone を置く前に boxed へ昇格する。深度は inline が 2 ビット飽和、boxed が <code>Cell&lt;u32&gt;</code></td></tr>
+<tr><td>反復中の変更</td><td>追加は例外、<code>delete</code> は許可（<code>RHASH_ITER_LEV</code>）</td><td>同じ規則（既存キーの更新は許可）。機構は tombstone + <code>dead</code> カウンタ。tombstone は反復外の <code>delete</code> / <code>shift</code> でも置き、生きた数を超えたら詰める（§1.2）。inline hash は tombstone を置く前に boxed へ昇格する。深度は inline が 2 ビット飽和、boxed が <code>Cell&lt;u32&gt;</code></td></tr>
 <tr><td>走査の実装</td><td><code>rb_hash_foreach</code>（C のコールバックループ）</td><td><code>each</code> は Ruby の位置ループ（§1.6）。JIT がブロックごと展開するため</td></tr>
 <tr><td>String キーの複製</td><td><code>rb_hash_key_str</code> が fstring テーブルに<strong>インターン</strong>（Hash 間で共有）</td><td>同じ。<code>Value::frozen_hash_key</code> が内容の fstring を引き（<code>Store::fstring</code>）、無ければ frozen コピーを作って弱いテーブルに登録する（string.md §3.1）。特異クラスやインスタンス変数を持つキーは素の frozen コピー。コピーするのは CRuby（<code>hash_aset_str</code>）と同じく<strong>新しいキーのときだけ</strong>で、既存キーへの格納は格納済みのキーを残して何も確保しない（<code>HashRefMut::aset</code>）</td></tr>
 <tr><td>String キーの比較・ハッシュ</td><td>内容のみ、<code>String#hash</code> は dispatch しない。クラスが <code>String</code> ちょうどのときだけバイト比較で短絡（<code>rb_any_cmp</code> / <code>any_hash</code>）</td><td>同じ規則（<code>Value::eql</code>、<code>string_key_eq</code>）。ただしバイト比較は <code>RStringInner::eq</code> で<strong>エンコーディングを見ない</strong>。CRuby の <code>rb_str_hash</code> は非 ASCII 文字列でエンコーディング index を混ぜる</td></tr>
@@ -668,6 +679,7 @@ CRuby と同じ側で、<code>assoc</code> / <code>rassoc</code> は<strong>引�
 <tbody>
 <tr><td><code>monoruby/tests/hash_probe_jit.rs</code></td><td>機械語 probe: hit / miss / default 値 / default proc / nil・true・false キー / tombstone / 索引・inline・identity への委譲（<strong>call であって exit ではない</strong>）/ クラスガード / 線形↔索引の成長 / String キー（線形・索引・frozen 同一）/ サブクラスキー / String → Symbol のクラス変化</td></tr>
 <tr><td><code>monoruby/tests/hash_string_keys.rs</code></td><td>boxed と inline の String キー経路: 往復、混在、サブクラス、エンコーディング（バイト比較）、tombstone、<code>compare_by_identity</code>、<code>string_subclass_key_dispatches_eql</code></td></tr>
+<tr><td><code>monoruby/tests/hash_tombstone.rs</code></td><td>反復外の <code>delete</code> / <code>shift</code> が置く tombstone: 全順序の削除、LRU / キュー、詰め直しの境界、tombstone を抱えた Hash の読み出し・変更（dup / Marshal / <code>rehash</code> / <code>replace</code> / <code>compare_by_identity</code> / <code>tally</code> / 走査中の削除）、線形マップの成長、Set、JIT</td></tr>
 <tr><td><code>monoruby/tests/hash_compare_by_identity.rs</code></td><td>identity hash は String キーを複製しない、通常 hash は複製して freeze する</td></tr>
 <tr><td><code>monoruby/tests/hash_seed.rs</code></td><td><code>#hash</code> がプロセス間で変わり、プロセス内で安定</td></tr>
 <tr><td><code>rubymap/src/lib.rs</code>（<code>raw_probe</code>, <code>layout_matches_the_safe_api</code>, <code>niche_carrying_keys_reorder_the_bucket</code>）</td><td>JIT が使う生オフセットでの探索が <code>find_inner</code> と同じ答えになること</td></tr>
