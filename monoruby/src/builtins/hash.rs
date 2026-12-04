@@ -139,6 +139,9 @@ pub(super) fn init(globals: &mut Globals) {
     // allocation for the Ruby-side bulk builders (to_h / transform_*),
     // skipping the inline→boxed→indexed growth ladder.
     globals.define_builtin_func(HASH_CLASS, "__new_hash_with_capacity", new_hash_with_capacity, 1);
+    // `Hash#transform_keys!` (builtins/hash.rb) builds its result in a fresh
+    // hash and adopts that table here, copying no entry.
+    globals.define_builtin_func(HASH_CLASS, "__take_table", take_table, 1);
     // The table copy + positional value store behind `Hash#transform_values(!)`
     // (builtins/hash.rb): the keys never change, so the result is a dup of the
     // table whose value slots are overwritten in place — no per-pair digest,
@@ -1778,6 +1781,27 @@ fn new_hash_with_capacity(
 ) -> Result<Value> {
     let n = lfp.arg(0).coerce_to_int_i64(vm, globals)?.max(0) as usize;
     Ok(Value::hash_with_capacity(n))
+}
+
+///
+/// ### Hash#__take_table (internal)
+///
+/// - __take_table(hash) -> bool
+///
+/// Move *hash*'s table into the receiver, leaving *hash* empty; the
+/// receiver keeps its default. `false` (nothing moved) while either is
+/// being iterated.
+#[monoruby_builtin]
+fn take_table(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let mut h = lfp.self_val().as_hash_mut(&globals.store)?;
+    let Some(src) = lfp.arg(0).try_hash_ty() else {
+        return Err(MonorubyErr::no_implicit_conversion(
+            &globals.store,
+            lfp.arg(0),
+            HASH_CLASS,
+        ));
+    };
+    Ok(Value::bool(h.take_table(src, vm, globals)?))
 }
 
 ///
@@ -6727,6 +6751,57 @@ mod tests {
             // Enumerator when neither a block nor a hash is given.
             r#"{a: 1}.transform_keys!.class.name"#,
         ]);
+    }
+
+    #[test]
+    fn hash_transform_keys_bang_fresh_table() {
+        // The walk maps into a fresh table and moves it into the receiver;
+        // a new key that is another original key, a break / raise, or a
+        // caller iterating the receiver go through CRuby's in-place steps.
+        run_tests(&[
+            r#"{a: 1, b: 2}.transform_keys!(&:to_s)"#,
+            r#"{a: 1, b: 2}.transform_keys! { |k| k == :a ? :b : :z }"#,
+            r#"{c: 0, a: 1, b: 2}.transform_keys! { |k| {a: :b, c: :c, b: :z}[k] }"#,
+            r#"{c: 0, a: 1, b: 2, d: 5, e: 6}.transform_keys! { |k| {a: :b, c: :c, b: :z}[k] || k.to_s }"#,
+            r#"{a: 1, b: 2, c: 3}.transform_keys! { |k| k == :a ? :x : k }"#,
+            r#"{a: 1, b: 2, c: 3, d: 4}.transform_keys! { |_| :a }"#,
+            r#"{a: 1, b: 2, c: 3, d: 4}.transform_keys!({a: :b})"#,
+            r#"{a: 1, b: 2}.transform_keys!({a: :A}) { |k| k.to_s }"#,
+            r#"{a: 1, b: 2, c: 3}.transform_keys!({a: :c}) { |k| k.to_s }"#,
+            r#"h = Hash.new(5); h.merge!(a: 1).transform_keys!(&:to_s); [h, h.default, h[:q]]"#,
+            r#"h = Hash.new(5); h.merge!(a: 1, b: 2, c: 3, d: 4, e: 5).transform_keys!(&:to_s); [h, h.default]"#,
+            r#"h = Hash.new { |_, k| k }; h.merge!(a: 1).transform_keys!(&:to_s); [h, h[:zz]]"#,
+            r#"h = {}.compare_by_identity; h["a"] = 1; h.transform_keys!(&:upcase); [h, h.compare_by_identity?]"#,
+            r#"h = {}.compare_by_identity; s = "x"; h[s] = 1; h["y"] = 2; h.transform_keys! { |k| k == "y" ? s : k + "!" }; [h, h.compare_by_identity?]"#,
+            r#"h = {a: 1, b: 2, c: 3, d: 4, e: 5}; r = h.transform_keys! { |k| break :brk if k == :d; k.succ }; [h, r]"#,
+            r#"h = {a: 1, b: 2, c: 3}; r = (h.transform_keys! { |k| raise "x" if k == :c; k.to_s } rescue $!.message); [h, r]"#,
+            r#"h = {a: 1, b: 2}; r = (h.each { h.transform_keys!(&:to_s) } rescue [$!.class, $!.message]); [h, r]"#,
+            r#"h = {a: 1, b: 2}; r = (h.each { h.transform_keys! { |k| k } } rescue $!.class); [h, r]"#,
+            r#"h = {"a" => 1}; h.transform_keys!(&:upcase); [h, h.keys[0].frozen?]"#,
+            r#"({}.freeze.transform_keys!(&:to_s) rescue $!.class)"#,
+            r#"{}.transform_keys!(&:to_s)"#,
+            r#"e = {a: 1, b: 2}.transform_keys!; [e.size, e.each(&:upcase)]"#,
+            r#"(1..20).to_h { [_1, _1] }.transform_keys! { |k| k * 2 }"#,
+            r#"(1..20).to_h { [_1, _1] }.transform_keys! { |k| k + 100 }"#,
+            r#"(1..20).to_h { [_1.to_s, _1] }.transform_keys!(&:to_sym)"#,
+            r#"o = Object.new; def o.to_hash = {a: :z}; {a: 1, b: 2}.transform_keys!(o)"#,
+            // The block changes the receiver's keys: CRuby's steps keep them.
+            r#"h = {a: 1, b: 2, c: 3}; h.transform_keys! { |k| h.delete(:b); k.to_s }; h"#,
+            r#"h = {a: 1, b: 2, c: 3}; h.transform_keys! { |k| h[:z] = 9 if k == :a; k.to_s }; h"#,
+            r#"h = {a: 1, b: 2, c: 3}; h.transform_keys! { |k| (h.delete(:c); h[:y] = 7) if k == :a; k.to_s }; h"#,
+            r#"h = {a: 1, b: 2, c: 3}; h.transform_keys! { |k| h[:c] = 30 if k == :a; k.to_s }; h"#,
+        ]);
+        // Compiled: the walk and the table move under the JIT.
+        run_test(
+            r#"
+            r = []
+            r << {"a" => 1, "b" => 2, "c" => 3, "d" => 4}.transform_keys!(&:to_sym)
+            r << {a: 1, b: 2, c: 3, d: 4}.transform_keys!(&:succ)
+            r << {a: 1, b: 2}.transform_keys!({a: :A})
+            h = Hash.new(0); h[:x] = 1; h.transform_keys!(&:to_s); r << h << h["q"]
+            r
+            "#,
+        );
     }
 
     #[test]
