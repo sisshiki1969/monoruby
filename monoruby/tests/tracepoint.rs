@@ -2320,3 +2320,60 @@ fn set_trace_func_and_the_thread_trace_funcs() {
         "#,
     );
 }
+
+#[test]
+fn c_events_skip_send_and_proc_call_and_survive_an_integer_redefinition() {
+    // `send` and `Proc#call` have no frame of their own in CRuby: only
+    // the method they call is seen. A `!=` whose `==` is missing goes to
+    // `method_missing`; a `:c_return` hook that raises for a method that
+    // raised replaces its exception; an `Integer` operator redefined while
+    // C calls are traced stays redefined afterwards.
+    run_test_once(
+        r#"
+        class TpNoEq < BasicObject
+          undef_method :==
+        end
+        log = []
+        seen = %i[size send __send__ call !=]
+        tp = TracePoint.new(:c_call, :c_return) { |t| log << [t.event, t.method_id] if t.path == __FILE__ && seen.include?(t.method_id) }
+        pr = proc { |x| x }
+        r = tp.enable do
+          a = [1].send(:size)
+          b = pr.call(2)
+          c = pr.(3)
+          d = begin; TpNoEq.new != 1; rescue NoMethodError => e; e.name; end
+          [a, b, c, d]
+        end
+        r2 = []
+        tp2 = TracePoint.new(:c_return) do |t|
+          next unless t.path == __FILE__ && t.method_id == :fetch
+          r2 << [t.method_id, t.return_value]
+          raise "late"
+        end
+        begin
+          tp2.enable { [].fetch(1) }
+        rescue => e
+          r2 << e.class << e.message
+        end
+        def tp_sub(a, b) = a - b
+        30.times { tp_sub(5, 3) }
+        r3 = []
+        tp3 = TracePoint.new(:c_call) { }
+        tp3.enable
+        class Integer
+          alias_method :tp_orig_sub, :-
+          def -(o) = 42
+        end
+        r3 << tp_sub(5, 3)
+        tp3.disable
+        r3 << tp_sub(5, 3)
+        30.times { tp_sub(5, 3) }
+        r3 << tp_sub(5, 3)
+        class Integer
+          alias_method :-, :tp_orig_sub
+        end
+        r3 << tp_sub(5, 3)
+        [r, log, r2, r3]
+        "#,
+    );
+}

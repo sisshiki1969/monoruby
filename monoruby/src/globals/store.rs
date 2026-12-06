@@ -883,34 +883,34 @@ impl Store {
         if func.is_iseq().is_some() || matches!(func.kind, FuncKind::Proc(_)) {
             return;
         }
-        let Some(entry) = func.codeptr() else {
-            return;
-        };
-        if entry == stub {
-            return;
+        if let Some(entry) = func.codeptr()
+            && entry != stub
+        {
+            let i = func_id.get() as usize;
+            if self.native_trace_entries.len() <= i {
+                self.native_trace_entries.resize(i + 1, None);
+            }
+            self.native_trace_entries[i] = Some(entry);
+            self[func_id].set_codeptr(stub);
         }
-        let i = func_id.get() as usize;
-        if self.native_trace_entries.len() <= i {
-            self.native_trace_entries.resize(i + 1, None);
-        }
-        self.native_trace_entries[i] = Some(entry);
-        self[func_id].set_codeptr(stub);
     }
 
     /// Undo [`Self::trace_natives`].
     pub(crate) fn untrace_natives(&mut self) {
-        let Some(stub) = self.native_trace_stub.take() else {
-            return;
-        };
+        // Called only when C calls are traced (`Globals::set_native_trace`),
+        // and every entry kept is the one the stub stands for: a method's
+        // entry is set again only by its definition, which keeps the new
+        // one here (`trace_native`).
+        let stub = self.native_trace_stub.take();
+        debug_assert!(stub.is_some());
         for (i, entry) in std::mem::take(&mut self.native_trace_entries)
             .into_iter()
             .enumerate()
         {
             if let Some(entry) = entry {
                 let func_id = FuncId::new(i as u32);
-                if self[func_id].codeptr() == Some(stub) {
-                    self[func_id].set_codeptr(entry);
-                }
+                debug_assert_eq!(self[func_id].codeptr(), stub);
+                self[func_id].set_codeptr(entry);
             }
         }
     }

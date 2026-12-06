@@ -1690,14 +1690,14 @@ impl Codegen {
         let addr = self.jit.get_label_address(&self.bop_flags).as_ptr() as *mut u64;
         // SAFETY: the basic-op flag word, a JIT data slot alive for the
         // process and written only under the GVL.
+        // Called only when the state changes (`Globals::set_native_trace`).
         unsafe {
             if traced {
-                if self.traced_bop_flags.is_none() {
-                    self.traced_bop_flags = Some(addr.read());
-                    *addr = !0;
-                }
-            } else if let Some(saved) = self.traced_bop_flags.take() {
-                *addr = saved;
+                debug_assert!(self.traced_bop_flags.is_none());
+                self.traced_bop_flags = Some(addr.read());
+                *addr = !0;
+            } else {
+                *addr = self.traced_bop_flags.take().unwrap();
             }
         }
     }
