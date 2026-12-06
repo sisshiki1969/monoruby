@@ -1546,13 +1546,11 @@ impl Globals {
         // (`truffleruby 24.1.0, like ruby 3.2.4, …`, `jruby 9.4.8.0
         // (3.1.4) …`).
         let git_revision = option_env!("MONORUBY_GIT_REVISION");
-        let ruby_description = match git_revision {
-            Some(rev) => format!(
-                "{pcg_name} {pcg_version} (like ruby {ruby_version}) (revision {}) [{platform}]",
-                &rev[..rev.len().min(10)]
-            ),
-            None => format!("{pcg_name} {pcg_version} (like ruby {ruby_version}) [{platform}]"),
-        };
+        let revision = git_revision
+            .map(|rev| format!(" (revision {})", &rev[..rev.len().min(10)]))
+            .unwrap_or_default();
+        let ruby_description =
+            format!("{pcg_name} {pcg_version} (like ruby {ruby_version}){revision} [{platform}]");
         let mut ruby_description = Value::string(ruby_description);
         let mut ruby_engine = Value::string_from_str("ruby");
         let mut ruby_version_val = Value::string_from_str(&ruby_version);
