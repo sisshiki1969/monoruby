@@ -627,6 +627,20 @@ impl Executor {
     ) -> Result<bool> {
         let lhs = lfp.self_val();
         let rhs = lfp.arg(0);
+        if globals.store.native_traced() {
+            // C calls are traced: `==` is a call of its own, which raises
+            // its `:c_call` / `:c_return` as `rb_funcall` does in CRuby.
+            let res = match globals
+                .store
+                .funcall_eq(lhs.class(), Globals::class_version())
+            {
+                Some(func_id) => {
+                    self.invoke_func_inner(globals, func_id, lhs, &[rhs], None, None)?
+                }
+                None => self.eq_method_missing(globals, lhs, rhs)?,
+            };
+            return Ok(!res.as_bool());
+        }
         let Some(class) = dispatched_eq_class(lhs) else {
             return Ok(!self.eq_values_funcall(globals, lhs, rhs)?.as_bool());
         };
@@ -839,14 +853,18 @@ impl Executor {
         // instead of a method-table probe per comparison. That memo knows
         // nothing of refinements, so a scope that activated some asks the
         // lookup — a refinement can define `!=` as well.
-        if self.in_refined_scope(globals)
+        // While C calls are traced, `BasicObject#!=` is called as well,
+        // as CRuby calls it then (and it calls `==`).
+        let traced = globals.store.native_traced() && !self.in_internal_builtin();
+        if traced
+            || self.in_refined_scope(globals)
             || globals
                 .store
                 .custom_neq(lhs.class(), Globals::class_version())
                 .is_some()
         {
             let func_id = self.find_method_at_site(globals, lhs, IdentId::_NEQ, is_func_call)?;
-            if Some(func_id) != globals.store.default_neq() {
+            if traced || Some(func_id) != globals.store.default_neq() {
                 return self
                     .at_site(|vm| vm.invoke_func_inner(globals, func_id, lhs, &[rhs], None, None));
             }

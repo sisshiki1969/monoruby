@@ -474,6 +474,7 @@ fn ne(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Re
         && !globals
             .store
             .basic_op_globally_redefined_for(STRING_CLASS, IdentId::_EQ)
+        && !globals.store.native_traced()
     {
         return Ok(Value::bool(*lhs != *rhs));
     }

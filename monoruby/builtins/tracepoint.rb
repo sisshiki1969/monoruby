@@ -27,7 +27,14 @@ class TracePoint
         # RUBY_EVENT_TRACEPOINT_ALL, as far as the events are raised.
         flags = ::Kernel.__tp_event_flag(:__all)
       else
-        events.each { |event| flags |= __event_flag(event) }
+        # Not `each`: Array#each is Ruby, and its frames would raise the
+        # events of the hooks that are enabled (as would those of every
+        # Ruby-written core method called from here).
+        i = 0
+        while i < events.size
+          flags |= __event_flag(events[i])
+          i += 1
+        end
       end
       ::Kernel.raise ::ArgumentError, "must be called with a block" unless blk
       __new(flags, blk)
@@ -60,6 +67,36 @@ class TracePoint
 
     alias __allocate allocate
     private :__allocate
+
+    # The events and names of a trace func (`set_trace_func`), CRuby's
+    # RUBY_EVENT_ALL.
+    TRACE_FUNC_EVENTS = {
+      line: "line", class: "class", end: "end", call: "call", return: "return",
+      c_call: "c-call", c_return: "c-return", raise: "raise",
+    }.freeze
+    private_constant :TRACE_FUNC_EVENTS
+
+    # `set_trace_func` (*thread* nil) / `Thread#set_trace_func`, or
+    # `Thread#add_trace_func` (*add*): each trace func is a TracePoint of
+    # its own, kept here by the thread it is for (:all for every thread).
+    def __trace_func(handler, thread, add)
+      funcs = (@__trace_funcs ||= {})
+      key = thread || :all
+      unless add
+        old = funcs.delete(key) || []
+        i = 0
+        while i < old.size
+          old[i].disable
+          i += 1
+        end
+        return if handler.nil?
+      end
+      tp = new(*TRACE_FUNC_EVENTS.keys) do |t|
+        handler.call(TRACE_FUNC_EVENTS[t.event], t.path, t.lineno, t.method_id, t.binding, t.defined_class)
+      end
+      tp.enable(target_thread: thread)
+      (funcs[key] ||= []) << tp
+    end
 
     def allocate
       ::Kernel.raise ::TypeError, "allocator undefined for #{self}"

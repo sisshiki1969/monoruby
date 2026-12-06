@@ -193,6 +193,52 @@ impl Codegen {
     }
 
     ///
+    /// The traced stub of `:c_call` / `:c_return`: what every native
+    /// method (an attribute or `Struct` accessor included) is entered
+    /// through while they are traced (`Globals::set_native_trace`).
+    ///
+    /// Entered as the method's own wrapper is, with its frame pushed:
+    /// `tracepoint::native_enter` raises `:c_call` and answers the
+    /// method's own entry (0 when a hook raised), which is called with
+    /// the call-site pc of a with-pc builtin back in rcx, and
+    /// `tracepoint::native_leave` raises `:c_return` on what it answered.
+    /// The callee frame below the caller's `rsp` is stepped over first,
+    /// as `gen_native_func_wrapper` does, since the hooks run Ruby.
+    ///
+    pub(in crate::codegen) fn gen_native_trace_stub(&mut self) -> CodePtr {
+        let entry = self.jit.get_current_address();
+        let error = self.jit.label();
+        self.attr_wrapper_prologue();
+        monoasm!( &mut self.jit,
+            // The call-site pc, twice to keep `rsp` 16-byte aligned.
+            pushq rcx;
+            pushq rcx;
+            movq rdi, rbx;
+            movq rsi, r12;
+            movq rdx, r14;
+            movq rax, (crate::builtins::tracepoint::native_enter);
+            call rax;
+            testq rax, rax;
+            jeq  error;
+            movq rcx, [rsp];
+            call rax;
+            movq rdi, rbx;
+            movq rsi, r12;
+            movq rdx, r14;
+            movq rcx, rax;
+            movq rax, (crate::builtins::tracepoint::native_leave);
+            call rax;
+            leave;
+            ret;
+        error:
+            xorq rax, rax;
+            leave;
+            ret;
+        );
+        entry
+    }
+
+    ///
     /// Generate attr_reader.
     ///
     /// The wrapper calls into Rust, so it must first step `rsp` past the

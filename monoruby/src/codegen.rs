@@ -1309,6 +1309,13 @@ pub struct Codegen {
     /// Trace mode's handlers, `(the pre-instruction stub, Init)`: see
     /// [`Self::set_trace_level`].
     trace_handlers: Option<(CodePtr, CodePtr)>,
+    /// The stub every native method is entered through while `:c_call` /
+    /// `:c_return` are traced (`Globals::set_native_trace`), made the
+    /// first time it is needed.
+    native_trace_stub: Option<CodePtr>,
+    /// While C calls are traced, `bop_flags` has every bit set: this is
+    /// the word it goes back to, with what was redefined meanwhile.
+    traced_bop_flags: Option<u64>,
     #[cfg(any(feature = "jit-log", feature = "jit-debug"))]
     pub(crate) jit_compile_time: std::time::Duration,
 }
@@ -1662,6 +1669,40 @@ impl Codegen {
     }
 
     ///
+    /// The traced stub of `:c_call` / `:c_return` (`gen_native_trace_stub`).
+    ///
+    pub(crate) fn native_trace_stub(&mut self) -> CodePtr {
+        if let Some(stub) = self.native_trace_stub {
+            return stub;
+        }
+        let stub = self.gen_native_trace_stub();
+        self.jit.finalize();
+        self.native_trace_stub = Some(stub);
+        stub
+    }
+
+    ///
+    /// While C calls are traced (*traced*), every VM handler with an
+    /// inline basic operation takes its generic path, which calls the
+    /// method (`VmBop`); afterwards each is back to what was redefined.
+    ///
+    pub(crate) fn set_bop_flags_traced(&mut self, traced: bool) {
+        let addr = self.jit.get_label_address(&self.bop_flags).as_ptr() as *mut u64;
+        // SAFETY: the basic-op flag word, a JIT data slot alive for the
+        // process and written only under the GVL.
+        // Called only when the state changes (`Globals::set_native_trace`).
+        unsafe {
+            if traced {
+                debug_assert!(self.traced_bop_flags.is_none());
+                self.traced_bop_flags = Some(addr.read());
+                *addr = !0;
+            } else {
+                *addr = self.traced_bop_flags.take().unwrap();
+            }
+        }
+    }
+
+    ///
     /// Entering trace mode, after `Store::evict_all_jit_code`: no compiled
     /// frame may go on running compiled code. The callers on every
     /// thread's stack are converted now; a frame inside a helper that
@@ -1794,6 +1835,8 @@ impl Codegen {
             pending_cold_stubs: Vec::new(),
             bop_eviction_pending: false,
             trace_handlers: None,
+            native_trace_stub: None,
+            traced_bop_flags: None,
             #[cfg(any(feature = "jit-log", feature = "jit-debug"))]
             jit_compile_time: std::time::Duration::default(),
         };
@@ -2069,6 +2112,9 @@ impl Codegen {
         if let Some(bop) = bop {
             let addr = self.jit.get_label_address(&self.bop_flags).as_ptr() as *mut u64;
             unsafe { *addr |= bop.bit() }
+            if let Some(saved) = &mut self.traced_bop_flags {
+                *saved |= bop.bit();
+            }
         }
         // Whether any compiled body actually went stale -- and so whether the
         // OSR loop entries have to stop being taken -- is the caller's

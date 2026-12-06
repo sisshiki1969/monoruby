@@ -1,10 +1,11 @@
 # TracePoint
 
 `TracePoint` と、その C 側の入口である `ruby/debug.h`（TracePoint C API と
-debug inspector）の設計。段階を分けて入れており、この文書は**第 2 段**（遅い
-経路から上がるイベントと、trace mode が上げる呼び出し・行のイベント）と、
-ランタイムが上げる `:script_compiled` / `:fiber_switch` までを実装済みとして
-書く。残りの段階は §5。
+debug inspector）の設計。段階を分けて入れており、この文書は**第 3 段**（遅い
+経路から上がるイベント、trace mode が上げる呼び出し・行のイベント、Rust 製
+メソッドの `:c_call` / `:c_return`）と、ランタイムが上げる
+`:script_compiled` / `:fiber_switch`、`set_trace_func` までを実装済みとして
+書く。残りは §5。
 
 - 実装: `monoruby/src/builtins/tracepoint.rs`（フック表、イベントの発火、
   プリミティブ）、`monoruby/builtins/tracepoint.rb`（`TracePoint` クラス）、
@@ -26,28 +27,26 @@ debug inspector）の設計。段階を分けて入れており、この文書�
 | `:rescue` | 済 | `runtime::rescue_matched`（`rescue` 節の一致判定。インタプリタだけが実行する命令なので trace mode は要らない。§4.8） |
 | `:script_compiled` | 済 | `eval` 系の組み込みと `require` / `load`（コンパイルの後、実行の前。§4.10） |
 | `:fiber_switch` | 済 | ファイバの切り替えから戻った側（Rust の切り替え関数、ファイバ invoker、コンパイル済みの `Fiber.yield`。§4.11） |
-| `:c_call` `:c_return` | 未（第 3 段） | Rust 製メソッドの呼び出し |
+| `:c_call` `:c_return` | 済 | Rust 製メソッドの呼び出し。トレース中は全ネイティブメソッドを共通のスタブ経由で呼ぶ（§4.14） |
 
 `TracePoint.new` はどのイベント名でも CRuby と同じ検査（未知の名前は
 ArgumentError、Symbol に変換できない引数は TypeError、ブロック無しは
-ArgumentError）で受け付ける。**未対応のイベントを含む TracePoint は `enable` の
-時点で `NotImplementedError`**（`TracePoint events not supported yet: c_call`）に
-なる。一部だけ黙って上げないより、頼まれたものを上げられないと言う方が、
-デバッガやカバレッジツールの側で扱いやすい。`:a_call` / `:a_return` は
-`:c_call` / `:c_return` を含むので同じく拒否する。
+ArgumentError）で受け付ける。`TracePoint` のイベントはすべて上がる
+（`:a_call` / `:a_return` は `:call` `:b_call` `:c_call` / `:return`
+`:b_return` `:c_return` の組）。未対応のイベントを含む TracePoint を `enable`
+の時点で `NotImplementedError` にする仕組み（`event::SUPPORTED`）は、C API の
+`RUBY_INTERNAL_EVENT_*` のために残っている。
 
-**イベントを 1 つも書かない `TracePoint.new { }`** は、CRuby では「全イベント」
-（`RUBY_EVENT_TRACEPOINT_ALL`）である。monoruby では**対応済みの全イベント**に
-する（`Kernel.__tp_event_flag(:__all)`）。全イベントとして拒否すると、
-この形の TracePoint が段階が全部終わるまで使えないため。
+**イベントを 1 つも書かない `TracePoint.new { }`** は、CRuby と同じく
+全イベント（`RUBY_EVENT_TRACEPOINT_ALL`、`Kernel.__tp_event_flag(:__all)`）。
 
 `enable(target:)` と `enable(target:, target_line:)` は動く（§4.9）。
 `TracePoint#instruction_sequence` は命令列オブジェクト
 `TracePoint::InstructionSequence` を返す（§4.12）。これと `objspace` の代わりで
 debug gem がデバッガとして動く（§6.3）。
 
-`Kernel#set_trace_func` は従来どおりハンドラを受け取って返すだけで、何も
-上げない（§5）。
+`Kernel#set_trace_func` / `Thread#set_trace_func` / `Thread#add_trace_func` も
+動く（§4.15）。
 
 ## 2. 構成
 
@@ -148,7 +147,12 @@ CRuby では C（あるいは `Primitive` 付きの Ruby）でも、monoruby で
   `Primitive` 付きの Ruby で `:call` のものもある）。利用者のコードだけを
   見たいフックは `tp.path` で絞る（デバッガやカバレッジツールが普通にやって
   いること）。
-- Rust 製メソッドの呼び出しは、第 3 段までイベントが無い。
+- `:c_call` / `:c_return` — Rust 製メソッド（属性と `Struct` のアクセサを
+  含む）の呼び出しが上げる。Ruby 製の core メソッドの中から呼ばれた Rust 製
+  メソッドも上げ、`path` はその `<internal:...>` になる（`Array#each` の中の
+  `size` など。CRuby では `each` の 1 組だけ）。逆に CRuby で Ruby、
+  monoruby で Rust のもの（`Kernel#Integer`、`Integer#-@` など）は
+  `:c_call` になる。
 
 ## 4. イベントごとの詳細
 
@@ -579,6 +583,88 @@ CRuby 用の分岐に入って失敗する）ので、命令列は
 （CRuby の pc はプロローグの後の最初の命令）。debug gem の `bt` /
 `up` / `down` やステップの位置はこれを読む。
 
+### 4.14 `:c_call` / `:c_return`
+
+Rust で書かれたメソッド（§3）の出入り。呼び出しは JIT の中で一番形を変える
+（基本演算の展開、`Array#[]` などのインライン生成、属性と `Struct` の
+アクセサの展開、呼び出しの畳み込み）ので、`:call` と同じく trace mode の
+レベル 1 に入って全コンパイル済みコードを捨てる（§4.5）。そのうえで
+インタプリタ側に 2 つの切り替えを入れる（`Globals::set_native_trace`。
+`enable` / `disable` のたびに表から決め直す）。
+
+1. **全ネイティブメソッドの入口を共通のスタブにする。**
+   ネイティブメソッドは `FuncData::codeptr` を、呼び出し側が積んだフレームの
+   上で呼ばれる（invoker、`call_funcdata`）。そこで、フックが有る間は
+   iseq でも Proc でもない全関数の `codeptr` を 1 本のスタブ
+   （`Codegen::native_trace_stub`、`gen_native_trace_stub`。x86-64 と
+   aarch64）に差し替え、元の入口を `Store::native_trace_entries` に覚えて
+   おく（`Store::trace_natives`）。トレース中に定義されたメソッド
+   （`attr_reader` など）も `gen_wrapper` の後で同じく差し替える。
+   スタブは次の 3 つを順に呼ぶ。
+   - `tracepoint::native_enter(vm, globals, lfp)`。`:c_call` を上げ、
+     元の入口を返す（フックが例外を上げたら 0 を返し、スタブはそのまま
+     エラーで帰る。CRuby と同じく `:c_return` は上がらない）。
+   - 元の入口。呼び出し側から来たレジスタ（x86-64 の `rcx`、aarch64 の
+     `x3` = 呼び出し位置の pc）をそのまま渡す。
+   - `tracepoint::native_leave(vm, globals, lfp, result)`。値が
+     あれば `:c_return`（`return_value` はその値）。例外で抜けたときも、
+     保留中のエラーを抱えたまま（`with_pending_error_held`）`return_value`
+     nil で上げる。CRuby と同じく `:raise` の後になる。`:c_return` の
+     フックが上げた例外は保留中のエラーを置き換える。
+
+   `disable` では覚えておいた入口を全部戻す（`untrace_natives`）。
+   トレース中に入口が変わるのはメソッドの定義だけで、そのときは新しい
+   入口を覚え直している。
+2. **基本演算の高速経路を止める。** インタプリタは `1 + 2` や `a[0]` を
+   メソッドを呼ばずに計算する（`bop_flags` を見て、再定義されていなければ
+   その場で計算）。トレース中は `bop_flags` の語を全ビット立てた値にして
+   全ハンドラが一般経路（メソッドを呼ぶ）を通るようにし、Rust 側の判定
+   （`BasicOpTable::redefined` / `redefined_pair`）も「再定義あり」と
+   答えるようにする（`traced`）。CRuby もトレース中は `opt_plus` などを
+   使わずにメソッドを呼ぶ。例外は `<=>`（`Array#sort` などライブラリの中の
+   比較で、CRuby の C も呼ばない）と、リテラルの `.freeze`
+   （`opt_str_freeze`）。トレース中に本当に再定義された演算は、保存して
+   ある語にもビットを足す（`set_bop_redefine`）ので、`disable` の後も
+   再定義として効く。`a != b` は `BasicObject#!=` を呼び、その中の `==` も
+   `rb_funcall` と同じく呼び出しとして上がる（`ne_values_vis`、
+   `default_ne_in_frame`）。
+
+**上げないもの**（`native_traced`）:
+
+- フックの実行中（`trace_active`）。
+- `send` / `__send__` / `public_send`、`Proc#call` / `===` / `yield` /
+  `[]` / `()`。CRuby ではフレームを持たずに対象を呼ぶ（`vm_call_opt_send`
+  など）ので、対象の呼び出しだけが見える。
+- `builtins/*.rb` から呼ぶ `__` で始まる Rust のヘルパ
+  （`kernel::is_hidden_builtin_helper`。CRuby の `Primitive` に当たる）。
+- `# monoruby-untraced` なソース（`tracepoint.rb`）からの呼び出し（§2.3）。
+
+**属性**: `method_id` / `callee_id` / `defined_class` / `self` /
+`parameters` はそのメソッドのもの（ネイティブのフレームから取る）、
+`path` / `lineno` は呼び出した Ruby のフレームの位置、`binding` は nil
+（CRuby と同じ）。
+
+**`enable(target:)`** は CRuby と同じく C のイベントを上げない（対象の
+命令のイベントだけを有効にする）。求めても例外にはならない。
+
+### 4.15 `set_trace_func`
+
+`Kernel#set_trace_func(proc)` / `Thread#set_trace_func(proc)` /
+`Thread#add_trace_func(proc)` は Rust のメソッドで（CRuby と同じく C の
+メソッドなので、自分の `c-call` / `c-return` が見える）、ハンドラを
+TracePoint に載せるのは `TracePoint.__trace_func`
+（`builtins/tracepoint.rb`）。イベントは `line` `class` `end` `call` `return`
+`c-call` `c-return` `raise` で、ハンドラには
+`(event, path, lineno, method_id, binding, defined_class)` を渡す（`b_call` 等は
+渡さない。CRuby と同じ）。`set_trace_func` はプログラム全体の、
+`Thread#set_trace_func` はそのスレッドのハンドラを入れ替え（nil で外す）、
+`add_trace_func` は足す。足したハンドラは新しいものから呼ばれる（フック表の
+順）。最初のイベントは自分を有効にした `set_trace_func` の `c-return`
+（スタブを通っていない呼び出しなので `trace_func` が手で上げる）、最後は
+外す `set_trace_func(nil)` の `c-call`。Proc でも nil でもない引数は
+TypeError（`trace_func needs to be Proc`）。`add_trace_func` は nil も
+TypeError。
+
 ## 5. 今後の段階
 
 1. **第 1 段（済）**: クラス、遅い経路のイベント、`ruby/debug.h`。VM と JIT の
@@ -586,14 +672,13 @@ CRuby 用の分岐に入って失敗する）ので、命令列は
 2. **第 2 段（済）**: trace mode と `:call` `:return` `:b_call` `:b_return`
    `:line`、および `:rescue`（§4.5〜§4.8）。当初は第 4 段にしていた
    `enable(target:)` / `target_line:` も、フィルタとして入れた（§4.9）。
-3. **第 3 段**: `:c_call` / `:c_return`（Rust 製メソッドの呼び出し。§3 の
-   規則どおり）と、それを含む `:a_call` / `:a_return`。
+3. **第 3 段（済）**: `:c_call` / `:c_return`（Rust 製メソッドの呼び出し。§3 の
+   規則どおり）と、それを含む `:a_call` / `:a_return`（§4.14）。
 4. **`:script_compiled` / `:fiber_switch`（済）**: どちらもランタイムの中で
    起きるので、第 3 段を待たずに入れた（§4.10、§4.11）。
-5. **その後**: `Kernel#set_trace_func`（`c-call` / `c-return` を含む全イベントを
-   渡す API なので第 3 段の上に載せる。それまでは何も上げないスタブのまま）、
-   trace mode で走るコードをイベント付きでコンパイルすること（いまは
-   インタプリタだけ）。
+5. **`set_trace_func`（済）**: 第 3 段の上に載せた（§4.15）。
+6. **その後**: trace mode で走るコードをイベント付きでコンパイルすること
+   （いまはインタプリタだけ）、`:line` を安くすること（§8）。
 
 ## 6. C API（`ruby/debug.h`）
 
@@ -661,13 +746,17 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
 
 意図したもの:
 
-- 未対応のイベントは `enable` で `NotImplementedError`（§1）。イベントを
-  書かない `TracePoint.new { }` は対応済みの全イベント。
 - Ruby で書かれた core メソッド（`Array#each`、`Integer#times`、`Kernel#loop`
   など）は `:call` / `:return` と本体の `:line` を上げる（§3）。
 - Ruby フレームと C フレームの区分は monoruby での実装言語で決まる（§3）。
   例: `Kernel#Integer` は monoruby では Rust なので、`Integer("z")` の `:raise`
   は `method_id == :Integer` の C フレームとして報告され、`path` は呼び出し元。
+  同じ理由で、`Integer#-@` や `Kernel#Integer` は `:c_call` を上げ、Ruby 製の
+  core メソッド（`Array#each`、`Class#new`）の中で呼ばれた Rust 製メソッドの
+  `:c_call` が `<internal:...>` の位置で見える（§3）。そのため、フックが
+  要素を足していく配列に Ruby 製の core メソッド（`Array#tally` など）を
+  トレース中に使うと、走査の中の呼び出しが配列を伸ばし続けて終わらない
+  （CRuby では C なので起きない。`:line` のフックでも同じ）。
 - 命令列は `RubyVM::InstructionSequence` ではなく
   `TracePoint::InstructionSequence`（§4.12）。`rescue` / `ensure` 節は別の
   命令列にならない。
@@ -676,6 +765,12 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   `#<none>:0` と出る所）。#2386 と同じ原因。
 
 実装上の制約によるもの:
+
+- 別名で呼んだ Rust 製メソッドの `:c_call` の `callee_id` は元の名前
+  （`alias foo size` の `foo` で呼んでも `:size`）。共通の実装を持つ双子
+  （`String#size` と `#length`）も片方の名前になる。
+- `raise` が例外を作るときに CRuby が呼ぶ `exception` / `initialize` /
+  `backtrace` の `:c_call` は上がらない（Rust の中で直接作る）。
 
 - `:class` / `:end` の `tp.binding` は nil（本体のフレームの外で上げている）。
   CRuby は本体の Binding。
@@ -735,23 +830,30 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   作ったファイバ、フックの中の `caller_locations` / `caller` の行、
   `load` / `require` したファイルと `eval` の 1 行目の `:line`、
   `:script_compiled` の命令列（種類、位置、引数、イベントの行、子。CRuby 側は
-  `to_a` から同じ形にして比べる）、`objspace`。スナップショットオラクルで CRuby 4.0.9 と比較（JIT を温めた
-  25 回の繰り返し込み。つまり毎回 trace mode に入って出る）。未対応イベントの
-  拒否、イベント無しの `TracePoint.new`、`tracepoint.rb` を追跡しないこと、
-  `TracePoint::InstructionSequence.of` と `enable(target: iseq)`、debug gem 用の
-  `ObjectSpace.each_iseq` / `DEBUGGER__::RubyVM` は monoruby 固有なので直接検査。
+  `to_a` から同じ形にして比べる）、`objspace`、`:c_call` / `:c_return`（JIT を
+  温めた後の演算子・インデックス・属性・`Struct` のアクセサ、`!=` の中の
+  `==`、`send` / `Proc#call`、例外で抜ける場合と例外を上げるフック、
+  `target:`、トレース中に定義したメソッド、トレース中の演算子の再定義）、
+  `set_trace_func` と `Thread#set_trace_func` / `#add_trace_func`。
+  スナップショットオラクルで CRuby 4.0.9 と比較（JIT を温めた
+  25 回の繰り返し込み。つまり毎回 trace mode に入って出る）。全イベントを
+  受け付けること、イベント無しの `TracePoint.new`、`tracepoint.rb` を追跡
+  しないこと、`TracePoint::InstructionSequence.of` と `enable(target: iseq)`、
+  debug gem 用の `ObjectSpace.each_iseq` / `DEBUGGER__::RubyVM` は直接検査。
 - `monoruby/src/builtins/tracepoint.rs` の単体テスト — `:rescue` のフック、
   `:fiber_switch` と `:script_compiled` のフックでは trace mode に入らず
   コンパイル済みコードが残ること、`:line` では消えること
-  （`Store::trace_level` と `ISeqInfo::has_jit_code` を直接見る）。
+  （`Store::trace_level` と `ISeqInfo::has_jit_code` を直接見る）、
+  `:c_call` で消え、`disable` でネイティブの入口と基本演算の判定が戻って
+  再びコンパイルされること。
 - `monoruby/src/parser/trace_lines.rs` の単体テスト — どのノードがフラグ付きか。
 - `monoruby/tests/capi/capi_trace.{c,rb}` — 同じ C ソースを CRuby と monoruby
   でビルドして出力を比較（`tests/capi.rs`）。C のフック、`rb_tracearg_*`
   （`return_value` を含む）、debug inspector（フレームごとの命令列を
   `rb_iseq_realpath(rb_iseqw_to_iseq(iseq))` まで）、bindex と同じ「`:raise` の
   フックから inspector を開く」形。
-- ruby/spec: `core/tracepoint` は 79 例中 78 例（第 1 段では 18）。残りは
-  `:c_call` の `inspect`。`optional/capi` の `debug_spec` と
+- ruby/spec: `core/tracepoint` は 79 例すべて（第 1 段では 18）、
+  `core/kernel/set_trace_func_spec` も全通過。`optional/capi` の
   `tracepoint_spec` は全通過。
 - コスト（何もトレースしていないとき。cachegrind の Ir、release）:
 
@@ -821,3 +923,29 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   | `:script_compiled` のフック（10 イベント） | 0.019 / 0.019 | 0.120 / 0.017 | 0.018 / 0.025 |
 
   どちらのフックでも `fib` はコンパイル済みのまま走る。
+- `:c_call` / `:c_return` と `set_trace_func` のコスト（release）。追跡して
+  いないときの cachegrind の Ir（導入直前の master 0065118 との差）:
+
+  | | 導入前 | 導入後 | |
+  | --- | ---: | ---: | --- |
+  | 起動（`-e ''`） | 238,101,482 | 237,598,737 (−0.21%) | |
+  | `benchmark/app_fib.rb` | 859,857,750 | 859,769,229 (−0.01%) | |
+  | `benchmark/so_nbody.rb` | 1,738,579,323 | 1,739,048,297 (+0.03%) | |
+  | 6 種の値に対する `x != "a"` を 20 万回 | 344,496,813 | 345,423,449 (+0.27%) | 1 回 +4.6 Ir（`BasicObject#!=` が `native_traced` を見る分） |
+
+  インタプリタと JIT のコードは変わらない（切り替えは `codeptr` と
+  `bop_flags` の書き換えだけ）。
+
+  フックを有効にしたとき（秒。`fib(27)` の間だけ有効にし、外した後に
+  `fib(32)`。イベント数は CRuby と一致）:
+
+  | | monoruby | CRuby 4.0.9 | CRuby + YJIT |
+  | --- | ---: | ---: | ---: |
+  | `:c_call` / `:c_return` のフック（318 万イベント） | 0.57 | 0.25 | 0.25 |
+  | 外した後（`fib(32)`） | 0.022 | 0.46 | 0.32 |
+  | `set_trace_func`（508 万イベント） | 5.3 | 1.04 | 1.01 |
+  | 外した後（`fib(32)`） | 0.024 | 0.33 | 0.35 |
+
+  `:c_call` は 1 イベントあたり CRuby の 2 倍強。`set_trace_func` は 5 倍で、
+  1 イベントごとにハンドラへ渡す 6 つの属性を `Kernel.__tp_attr` で 1 つずつ
+  取り、`binding` を作るため（属性をまとめて取る入口を作れば縮む。未着手）。

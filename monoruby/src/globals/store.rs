@@ -184,6 +184,11 @@ pub struct Store {
     /// event), with the entry of each such method's frameless wrapper.
     trace_saved_hints: Vec<(ISeqId, ISeqHint)>,
     trace_saved_entries: Vec<(FuncId, monoasm::CodePtr)>,
+    /// While `:c_call` / `:c_return` are traced, the traced stub every
+    /// native method is entered through (`Globals::set_native_trace`)...
+    native_trace_stub: Option<monoasm::CodePtr>,
+    /// ... and each such method's own entry, by `FuncId`.
+    native_trace_entries: Vec<Option<monoasm::CodePtr>>,
     ///
     /// Every literal `Value` any bytecode holds, in one flat pool.
     ///
@@ -854,6 +859,74 @@ impl Store {
         }
     }
 
+    ///
+    /// Enter every method written in Rust (an attribute or `Struct`
+    /// accessor included) through *stub*, the traced stub of
+    /// `:c_call` / `:c_return`, keeping its own entry for the stub
+    /// ([`Self::native_trace_entry`]).
+    ///
+    pub(crate) fn trace_natives(&mut self, stub: monoasm::CodePtr) {
+        self.native_trace_stub = Some(stub);
+        self.native_trace_entries = vec![None; self.functions.function_len()];
+        for i in 1..self.functions.function_len() {
+            self.trace_native(FuncId::new(i as u32));
+        }
+    }
+
+    /// [`Self::trace_natives`] for one method, defined while the stub is
+    /// in place (`Globals::gen_wrapper`).
+    pub(crate) fn trace_native(&mut self, func_id: FuncId) {
+        let Some(stub) = self.native_trace_stub else {
+            return;
+        };
+        let func = &self[func_id];
+        if func.is_iseq().is_some() || matches!(func.kind, FuncKind::Proc(_)) {
+            return;
+        }
+        if let Some(entry) = func.codeptr()
+            && entry != stub
+        {
+            let i = func_id.get() as usize;
+            if self.native_trace_entries.len() <= i {
+                self.native_trace_entries.resize(i + 1, None);
+            }
+            self.native_trace_entries[i] = Some(entry);
+            self[func_id].set_codeptr(stub);
+        }
+    }
+
+    /// Undo [`Self::trace_natives`].
+    pub(crate) fn untrace_natives(&mut self) {
+        // Called only when C calls are traced (`Globals::set_native_trace`),
+        // and every entry kept is the one the stub stands for: a method's
+        // entry is set again only by its definition, which keeps the new
+        // one here (`trace_native`).
+        let stub = self.native_trace_stub.take();
+        debug_assert!(stub.is_some());
+        for (i, entry) in std::mem::take(&mut self.native_trace_entries)
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(entry) = entry {
+                let func_id = FuncId::new(i as u32);
+                debug_assert_eq!(self[func_id].codeptr(), stub);
+                self[func_id].set_codeptr(entry);
+            }
+        }
+    }
+
+    /// Whether the native methods are entered through the traced stub.
+    pub(crate) fn native_traced(&self) -> bool {
+        self.native_trace_stub.is_some()
+    }
+
+    /// The own entry of the native method *func_id*, which the traced
+    /// stub stands in front of.
+    pub(crate) fn native_trace_entry(&self, func_id: FuncId) -> monoasm::CodePtr {
+        self.native_trace_entries[func_id.get() as usize]
+            .expect("a native method entered through the traced stub")
+    }
+
     /// Withdraw every unit of *iseq_id* from the index (its records are
     /// being dropped). A scan of the unit table: eviction is rare.
     pub(crate) fn jit_forget_iseq(&mut self, iseq_id: ISeqId) {
@@ -1091,6 +1164,8 @@ impl Store {
             trace_level: 0,
             trace_saved_hints: vec![],
             trace_saved_entries: vec![],
+            native_trace_stub: None,
+            native_trace_entries: vec![],
             literals: vec![],
             jit_iseqs: vec![],
             jit_method_deps: HashMap::default(),
@@ -1315,6 +1390,11 @@ impl Store {
     /// themselves — their own definitions are exactly the ones the table
     /// names, so arming any earlier reports the interpreter monkey-patching
     /// itself. See `basic_op::BasicOpTable`.
+    /// See `BasicOpTable::set_traced`.
+    pub(crate) fn set_basic_ops_traced(&mut self, traced: bool) {
+        self.basic_ops.set_traced(traced);
+    }
+
     pub(crate) fn arm_basic_ops(&mut self) {
         // Snapshot what every pair resolves to right now. The mixin
         // checks compare against this baseline, so that including a
