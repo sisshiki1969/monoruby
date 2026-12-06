@@ -1082,10 +1082,13 @@ long rb_monoruby_rstring_len(VALUE str);
  * the bytes are inline (at word 1, up to RB_MONORUBY_STR_INLINE_CAP of
  * them); past that the bytes are on the heap, pointer at word 1 and
  * length at word 2. A shared view keeps its pointer and length in the
- * same two words and RB_MONORUBY_STR_SHARED_TAG in word 0. ext.rs
- * asserts the numbers. Anything that is not a String cell, and the
- * cases that need the interpreter (a buffer with no room for the
- * terminating NUL), go through the functions.
+ * same two words, RB_MONORUBY_STR_SHARED_TAG in word 0 and the String
+ * cell that owns the buffer in word 3 (its root: never a view and always
+ * on the heap, so its words 0 to 2 are capacity, pointer and length).
+ * string.rs asserts the numbers. Anything that is not a String cell, and
+ * the cases that need the interpreter (a buffer with no room for the
+ * terminating NUL, a view that does not end where its root does), go
+ * through the functions.
  */
 #define RB_MONORUBY_CELL_KIND_OFFSET 16
 #define RB_MONORUBY_STR_INLINE_CAP 32
@@ -1110,15 +1113,22 @@ rb_monoruby_rstring_len_fast(VALUE str)
 }
 
 /* NUL-terminated as the interpreter's `c_str_ptr_read` leaves it: the
- * byte past the end is written when the buffer has room for it. */
+ * byte past the end is written when the buffer has room for it. A
+ * shared view is handed out in place when it ends where its root's bytes
+ * end: the root keeps a NUL in the spare byte after them (string.rs
+ * `terminate_root`), and its buffer never moves (#2398). */
 static inline char *
 rb_monoruby_rstring_ptr_fast(VALUE str)
 {
     uintptr_t *w = (uintptr_t *)rb_monoruby_str_words(str);
     if (w) {
         uintptr_t cap = w[0];
-        if (cap == RB_MONORUBY_STR_SHARED_TAG)
-            return (char *)w[1];
+        if (cap == RB_MONORUBY_STR_SHARED_TAG) {
+            const uintptr_t *r = (const uintptr_t *)((const char *)w[3] + RB_MONORUBY_CELL_KIND_OFFSET);
+            if (r[2] < r[0] && w[1] + w[2] == r[1] + r[2])
+                return (char *)w[1];
+            return rb_monoruby_rstring_ptr(str);
+        }
         if (cap < RB_MONORUBY_STR_INLINE_CAP) {
             char *p = (char *)(w + 1);
             p[cap] = 0;

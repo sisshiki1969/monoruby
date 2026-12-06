@@ -954,7 +954,14 @@ stringio / zlib は C 拡張のまま。
     済みのコードレンジを使う（`Encoding.compatible?` 自体も速くなった）。
   - `RSTRING_PTR` / `RSTRING_LEN` はヘッダの static inline で String セルを
     直接読む（inline / heap / 共有の 3 形、それ以外は関数に落ちる）。
-    レイアウトは `string.rs` の const assert で固定。`rb_enc_get` は
+    レイアウトは `string.rs` の const assert で固定。`RSTRING_PTR` は
+    CRuby と同じく常に NUL 終端を返す（#2398）: 共有の根は予備バイトが
+    あればそこに NUL を置き（`terminate_root`。文字列リテラルのテンプレート
+    だけは予備バイトを足す）、根の末尾で終わる共有ビューはその場で返す。
+    根の途中で終わるビュー（CRuby は中間の部分文字列を共有しない）と、
+    予備バイトのない根のビューは関数側で一度だけ自前のバッファにコピー
+    する。根のバッファは再確保しない（ビューと Rust 側の `&str` が指して
+    いる）。`rb_enc_get` は
     String のエンコーディングタグ（+ ペイロード）をキーにした 64 要素の
     表を引く。
   - `rb_reg_prepare_re`: 7 ビットの subject には core の `engine_for` /

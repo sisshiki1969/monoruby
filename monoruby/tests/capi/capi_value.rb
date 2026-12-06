@@ -174,3 +174,16 @@ vbs = "\xff".b; p V.buf_append(vbs, "x"), vbs.encoding
 p((V.buf_append(+"\u00e9", "\xff".b) rescue $!.class))
 p((V.buf_append("lit".freeze, "x") rescue $!.class))
 vt = +"ab"; p V.buf_append(vt, vt)
+# RSTRING_PTR is NUL-terminated: string literals of every length, slices
+# of a longer string (head, middle, tail), a frozen string and its slices
+p((20..80).map { |n| [n, V.nul_after(eval("'" + "a" * n + "'"))] }.reject { |_, v| v == true })
+vn = "x" * 100 + "y" * 100
+p V.nul_after(vn), V.nul_after(vn.byteslice(0, 60)), V.nul_after(vn.byteslice(10, 50)), V.nul_after(vn.byteslice(150, 50))
+p V.nul_after(vn[40, 120]), V.nul_after(vn), V.ptr_stable(vn), V.ptr_stable(vn.byteslice(5, 100))
+vf = ("q" * 64 + "r" * 64).freeze
+p V.nul_after(vf.byteslice(1, 63)), V.nul_after(vf.byteslice(64, 64)), V.ptr_stable(+vf)
+vl = "the slice of a literal string that is longer than the inline capacity"
+p V.nul_after(vl), V.nul_after(vl[4, 40]), V.nul_after(vl[4..]), vl
+vz = "a" * 50 + "\0" + "b" * 50
+vg = +""; 4.times { vg << "g" * 30 }; vg.freeze
+p V.nul_after(vz[0, 50]), V.nul_after(vz[51, 50]), V.nul_after(vg[2, 60]), V.nul_after(vg[2..]), V.ptr_stable(vg[1..])

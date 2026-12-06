@@ -3166,6 +3166,7 @@ const _: () = {
     assert!(std::mem::offset_of!(SharedContent, tag) == 0);
     assert!(std::mem::offset_of!(SharedContent, ptr) == 8);
     assert!(std::mem::offset_of!(SharedContent, len) == 16);
+    assert!(std::mem::offset_of!(SharedContent, root) == 24);
     assert!(STRING_TY_OFFSET == 56);
     // RB_MONORUBY_ENC_PAYLOAD_TAGS: the variants that carry a payload.
     assert!(Encoding::Ascii8.tag() == 0);
@@ -4163,6 +4164,43 @@ impl RStringInner {
         (ptr, len)
     }
 
+    /// `RSTRING_PTR` as `ext.rs`'s `str_rptr` hands it out: the bytes of
+    /// a shared view in place when a NUL follows them, otherwise
+    /// [`Self::c_str_ptr_read`]'s owned, terminated buffer.
+    ///
+    /// A view's bytes must not move from one call to the next while
+    /// nothing writes to the string: C code does pointer arithmetic
+    /// across calls (stringio's `ptr->pos = e - RSTRING_PTR(str)`, its
+    /// `rb_str_subseq` in between making the string a view of a root).
+    /// A root with a spare byte after its bytes keeps a NUL there
+    /// (`terminate_root`), and a root's buffer is frozen, so a view that
+    /// ends where such a root ends — or at a byte of the root that is
+    /// NUL — is terminated for as long as it stays a view. Any other
+    /// view (the middle of a buffer, or the end of one with no spare
+    /// byte) is copied out once, as CRuby never shares the middle of a
+    /// buffer (its `SHARABLE_MIDDLE_SUBSTRING` is off) and every string
+    /// it hands out is terminated (#2398).
+    pub(crate) fn c_rptr(&mut self) -> (*mut u8, usize) {
+        if self.content.is_shared() {
+            // SAFETY: tag-discriminated.
+            let sc = unsafe { self.content.shared };
+            let root = sc.root.as_rstring_inner();
+            debug_assert!(root.owned_spilled());
+            let base = root.as_ptr();
+            // SAFETY: a view lies inside its root's bytes.
+            let end = unsafe { sc.ptr.add(sc.len).offset_from(base) } as usize;
+            let terminated = if end < root.len() {
+                root.as_bytes()[end] == 0
+            } else {
+                end < root.owned_capacity()
+            };
+            if terminated {
+                return (sc.ptr as *mut u8, sc.len);
+            }
+        }
+        self.c_str_ptr_read()
+    }
+
     /// Set the length to `len` — CRuby's `rb_str_resize` /
     /// `rb_str_set_len` for a C extension. Truncating keeps the buffer;
     /// growing within the buffer's capacity keeps the bytes already there
@@ -4797,6 +4835,13 @@ impl RStringInner {
             self.ty,
             self.cr.get() as u8,
         ))
+    }
+
+    /// The owned buffer's capacity (not for a shared view).
+    fn owned_capacity(&self) -> usize {
+        debug_assert!(!self.content.is_shared());
+        // SAFETY: tag-discriminated; `owned` is the live variant.
+        unsafe { self.content.owned.capacity() }
     }
 
     fn owned_spilled(&self) -> bool {
@@ -5514,7 +5559,7 @@ pub(crate) fn string_substring(mut parent: Value, start: usize, end: usize) -> V
     // (an inline copy is at most STRING_INLINE_CAP bytes and cheaper
     // than a root allocation + GC edge).
     if len > STRING_INLINE_CAP && (inner.is_shared() || inner.owned_spilled()) {
-        let (root, base) = ensure_shared_root(&mut parent);
+        let (root, base) = ensure_shared_root(&mut parent, false);
         // SAFETY: `base..base+parent.len()` is a live range of the
         // root's heap buffer and `start..end` is within it.
         let ptr = unsafe { base.add(start) };
@@ -5548,7 +5593,7 @@ pub(crate) fn string_snapshot(mut receiver: Value) -> Value {
         inner.is_shared() || inner.owned_spilled()
     };
     if shareable {
-        let (root, base) = ensure_shared_root(&mut receiver);
+        let (root, base) = ensure_shared_root(&mut receiver, false);
         let view_len = receiver.as_rstring_inner().len();
         let root_inner = root.as_rstring_inner();
         if base == root_inner.as_ptr() && view_len == root_inner.len() {
@@ -5611,12 +5656,43 @@ pub(crate) fn share_string_buffer(v: &mut Value) {
     let Some(inner) = v.is_rstring_inner() else {
         return;
     };
-    if inner.content.is_shared() || v.is_frozen() || inner.owned_spilled() {
-        let _ = ensure_shared_root(v);
+    if !inner.content.is_shared() && (v.is_frozen() || inner.owned_spilled()) {
+        let _ = ensure_shared_root(v, true);
     }
 }
 
-fn ensure_shared_root(parent: &mut Value) -> (Value, *const u8) {
+/// Put a NUL in the spare capacity right after a shared root's bytes, so
+/// that a view ending where its root ends can be handed to C as a
+/// terminated string without a copy (`RStringInner::c_rptr`, the
+/// header's `RSTRING_PTR`). The root is frozen from here on, so the byte
+/// stays; a root with no spare byte has none, and `c_rptr` tells the two
+/// apart by the capacity.
+///
+/// A buffer with no spare byte is grown for the NUL only when `grow`
+/// says so: a literal's template, at its first evaluation
+/// (`value_deep_copy`), whose buffer nothing borrows. Anywhere else the
+/// buffer must not move: Rust callers hold a `&str` into a string while
+/// they slice it (`MatchDataInner::snapshot`, `string_snapshot`), a
+/// frozen string may already be the root of views, and the first slice
+/// of a string would pay for a reallocation (~330 Ir for a 400-byte
+/// `x * 2`). A view of such a root is copied out by `c_rptr` instead.
+/// `reserve_exact`: `reserve` would round a large buffer up to the next
+/// power of two.
+fn terminate_root(buf: &mut SmallVec<[u8; STRING_INLINE_CAP]>, grow: bool) {
+    debug_assert!(buf.spilled());
+    if buf.capacity() == buf.len() {
+        if !grow {
+            return;
+        }
+        buf.reserve_exact(1);
+    }
+    let len = buf.len();
+    // SAFETY: there is room for one byte past `len`; writing spare
+    // capacity does not change the contents.
+    unsafe { *buf.as_mut_ptr().add(len) = 0 };
+}
+
+fn ensure_shared_root(parent: &mut Value, grow: bool) -> (Value, *const u8) {
     {
         let inner = parent.as_rstring_inner();
         if inner.content.is_shared() {
@@ -5625,7 +5701,14 @@ fn ensure_shared_root(parent: &mut Value) -> (Value, *const u8) {
             return (sc.root, sc.ptr);
         }
         if parent.is_frozen() {
-            return (*parent, inner.as_ptr());
+            if inner.owned_spilled() {
+                // SAFETY: tag-discriminated; `owned` is the live variant.
+                terminate_root(
+                    unsafe { &mut parent.as_rstring_inner_mut().content.owned },
+                    false,
+                );
+            }
+            return (*parent, parent.as_rstring_inner().as_ptr());
         }
     }
     // Move the heap buffer out of `parent` into a hidden root.
@@ -5637,7 +5720,8 @@ fn ensure_shared_root(parent: &mut Value) -> (Value, *const u8) {
         let inner = parent.as_rstring_inner_mut();
         debug_assert!(inner.owned_spilled());
         // SAFETY: tag-discriminated; `owned` is the live variant.
-        let buf = std::mem::take(unsafe { &mut *inner.content.owned });
+        let mut buf = std::mem::take(unsafe { &mut *inner.content.owned });
+        terminate_root(&mut buf, grow);
         (buf, inner.ty, inner.cr.get())
     };
     let mut root = Value::string_from_inner(RStringInner::from(buf, ty, cr));

@@ -2827,25 +2827,21 @@ unsafe extern "C" fn mr_str_modify(ctx: *mut MrContext, v: MrValue) -> c_int {
 
 /// `RSTRING_PTR`: a String's own NUL-terminated buffer (`str_cptr`)
 /// unless it is a view into a shared buffer (a slice of a longer string
-/// shares it, and so does the string it was taken from), whose bytes are
+/// shares it, and so does the string it was taken from, and a string
+/// literal shares its template's) that a NUL follows, whose bytes are
 /// handed out in place: detaching it here would move the bytes on every
 /// call and break the pointer arithmetic C code does across calls
-/// (stringio's `ptr->pos = e - RSTRING_PTR(str)`). As in CRuby, writing
-/// through it needs `rb_str_modify` (`str_cptr`) first, which is also
-/// what drops the cached code range: a read keeps it.
+/// (stringio's `ptr->pos = e - RSTRING_PTR(str)`). A view of the middle
+/// of a buffer is copied out once (`RStringInner::c_rptr`, #2398). As in
+/// CRuby, writing through it needs `rb_str_modify` (`str_cptr`) first,
+/// which is also what drops the cached code range: a read keeps it.
 unsafe extern "C" fn mr_str_rptr(ctx: *mut MrContext, v: MrValue, len: *mut usize) -> *mut u8 {
     // SAFETY: the table's contract.
     let (vm, globals) = unsafe { parts(ctx) };
     let Some(mut s) = string_arg(vm, globals, v) else {
         return std::ptr::null_mut();
     };
-    let inner = s.as_rstring_inner_mut();
-    let (ptr, n) = if inner.is_shared() {
-        let bytes = inner.as_bytes();
-        (bytes.as_ptr() as *mut u8, bytes.len())
-    } else {
-        inner.c_str_ptr_read()
-    };
+    let (ptr, n) = s.as_rstring_inner_mut().c_rptr();
     if !len.is_null() {
         // SAFETY: `len` is the caller's slot.
         unsafe { *len = n };

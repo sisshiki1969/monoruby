@@ -4178,12 +4178,14 @@ rb_str_buf_append(VALUE str, VALUE str2)
     }
     /* The cases string.c appends without a change of encoding: the same
      * encoding, or ASCII-only text onto an ASCII-compatible string. */
-    if (HAVE_API(str_cat) && HAVE_API(str_rptr) && str != str2 && RB_TYPE_P(str, T_STRING)) {
+    if (HAVE_API(str_cat) && str != str2 && RB_TYPE_P(str, T_STRING)) {
         rb_encoding *e1 = rb_enc_get(str), *e2 = rb_enc_get(str2);
         if (e1 == e2 ||
             (rb_enc_asciicompat(e1) && rb_enc_str_coderange(str2) == ENC_CODERANGE_7BIT)) {
+            /* The bytes as they are: no terminator is needed, so a view
+             * of the middle of a buffer is not copied out. */
             size_t len;
-            const uint8_t *p = api->str_rptr(ctx(), M(str2), &len);
+            const uint8_t *p = api->str_ptr(ctx(), M(str2), &len);
             if (!p)
                 capi_unwind();
             check_rc(api->str_cat(ctx(), M(str), p, len));
