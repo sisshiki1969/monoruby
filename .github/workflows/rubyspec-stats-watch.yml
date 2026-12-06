@@ -4,6 +4,12 @@ name: rubyspec-stats watch
 # publishes empty monoruby results -- a category that hung or crashed and
 # shows as 0% -- or when its monoruby job did not succeed at all, and closes
 # the issue again once results recover. See .github/scripts/rubyspec_stats_watch.rb.
+#
+# The chart job redraws the README's ruby/spec chart (doc/rubyspec_stats.svg)
+# and the table in docs/src/compatibility.md from the fork's results with
+# bin/rubyspec-stats-chart, and commits them to master when the numbers
+# moved. A push made with GITHUB_TOKEN starts no workflow, so it dispatches
+# the docs book's publish itself.
 
 on:
   schedule:
@@ -19,15 +25,58 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
   watch:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@v4
       - run: ruby .github/scripts/rubyspec_stats_watch.rb
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
+
+  chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0.9"
+      - run: ruby bin/rubyspec-stats-chart
+      - name: Commit and push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- doc/rubyspec_stats.svg docs/src/compatibility.md; then
+            echo "no change"
+            exit 0
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            git diff --stat
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add doc/rubyspec_stats.svg docs/src/compatibility.md
+          git commit -m "Update the ruby/spec chart from rubyspec-stats ($(date -u +%F))"
+          for i in 1 2 3 4; do
+            if git push origin HEAD:master; then
+              gh workflow run docs.yml --ref master
+              exit 0
+            fi
+            sleep $((2 ** i))
+            git pull --rebase origin master
+          done
+          exit 1

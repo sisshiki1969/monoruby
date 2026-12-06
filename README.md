@@ -28,24 +28,28 @@ Ruby implementation with yet another JIT compiler written in Rust.
 
 ## Compatibility
 
-Conformance with Ruby has improved dramatically over the course of 2026, driven by an extensive [ruby/spec](https://github.com/ruby/spec)-based compliance effort.
-As of 2026-12-06, [rubyspec-stats](https://sisshiki1969.github.io/rubyspec-stats/) (daily-updated pass statistics) reports:
+[![ruby/spec pass rate](./doc/rubyspec_stats.svg)](https://sisshiki1969.github.io/rubyspec-stats/)
 
-| Spec group | Pass rate | Passing / examples |
-| --- | ---: | ---: |
-| Command-line | **100%** | 175 / 175 |
-| Language | **100%** | 2948 / 2948 |
-| Core library | **99.9%** | 23257 / 23279 |
-| Standard library | **95.8%** | 6347 / 6626 |
-| Security | **100%** | 34 / 34 |
-| C-API | **87.2%** | 1456 / 1670 |
-| **Total** | **98.5%** | 34217 / 34730 |
+[ruby/spec](https://github.com/ruby/spec) results from [rubyspec-stats](https://sisshiki1969.github.io/rubyspec-stats/) (updated daily); see [Compatibility](https://sisshiki1969.github.io/monoruby/docs/compatibility.html) for the per-category numbers, how they are measured, and the behaviours that differ from CRuby by design.
 
-The core and library specs are also re-run on every interpreter change, with per-category tables, on the project portal's [core](https://sisshiki1969.github.io/monoruby/spec/) and [library](https://sisshiki1969.github.io/monoruby/library/) dashboards.
+Ruby on Rails runs unmodified: [samples/rails](samples/rails/) generates a small blog with a stock `rails new` and runs its tests and server on monoruby.
 
-The [Compatibility](https://sisshiki1969.github.io/monoruby/docs/compatibility.html) chapter of the documentation breaks the numbers down by category, explains how they are measured, and lists the behaviours that differ from CRuby by design.
+## Benchmark
 
-Ruby on Rails runs unmodified: [samples/rails](samples/rails/) generates a small blog with a stock `rails new` (default Gemfile, Puma, SQLite, Hotwire) and runs its tests and server on monoruby.
+### Optcarrot
+
+fps (frames per second; higher is better) of [optcarrot](https://github.com/mame/optcarrot) from the start of the run to the 3000th frame of `Lan_Master.nes` — JIT warm-up as well as steady-state speed. A one-off measurement on a single x86-64 machine; see [Benchmark](https://sisshiki1969.github.io/monoruby/docs/benchmarks.html#optcarrot-fps-history) for how to reproduce it.
+
+![optcarrot_fps_history](./doc/optcarrot_fps_history.png)
+
+- ruby 4.0.9 +YJIT +PRISM [x86_64-linux]
+- truffleruby 40.0.0 (2026-09-17) like ruby 4.0.2 Oracle GraalVM JVM [x86_64-linux]
+- truffleruby 40.0.0 (2026-09-17) like ruby 4.0.2 Oracle GraalVM Native [x86_64-linux]
+- monoruby 0.3.0 (revision 0065118e34) [x86_64-linux]
+
+### Other benchmarks
+
+The full [ruby-bench](https://github.com/ruby/ruby-bench) suite is re-measured against YJIT and ZJIT on every interpreter change: see the dashboards for [x86-64](https://sisshiki1969.github.io/monoruby/bench/) and [aarch64](https://sisshiki1969.github.io/monoruby/bench-arm64/).
 
 ## Prerequisites
 
@@ -109,50 +113,3 @@ steps:
 
 It uses a prebuilt release binary when one exists and otherwise builds from source and caches the result.
 See [Prebuilt binaries](https://sisshiki1969.github.io/monoruby/docs/installation.html#prebuilt-binaries) for the details and the full list of inputs and outputs.
-
-## Benchmark
-
-Up-to-date benchmark results (ruby-bench, re-measured on every interpreter change) and the ruby/spec compliance dashboards are published on [the project portal](https://sisshiki1969.github.io/monoruby/).
-
-The [Benchmarks](https://sisshiki1969.github.io/monoruby/docs/benchmarks.html) chapter of the documentation explains the measurement methodology and how to reproduce a run locally. The optcarrot chart below is a one-off measurement on a single x86-64 machine.
-
-### Optcarrot benchmark
-
-Several Ruby implementations described below were measured by [optcarrot](https://github.com/mame/optcarrot) benchmark.
-
-#### Optcarrot fps history (0-3000 frames)
-
-The chart shows how the fps (frames per second; the higher the better) of each implementation evolves from the start of the run to the 3000th frame of `Lan_Master.nes`, so it shows the JIT warm-up as well as the steady-state speed.
-
-![optcarrot_fps_history](./doc/optcarrot_fps_history.png)
-
-#### Versions of used Rubies
-
-- ruby 4.0.9 +YJIT +PRISM [x86_64-linux]
-- truffleruby 40.0.0 (2026-09-17) like ruby 4.0.2 Oracle GraalVM JVM [x86_64-linux]
-- truffleruby 40.0.0 (2026-09-17) like ruby 4.0.2 Oracle GraalVM Native [x86_64-linux]
-- monoruby 0.3.0 (revision 0065118e34) [x86_64-linux]
-
-#### How to measure
-
-The chart is produced by [`bin/opt.rb`](bin/opt.rb). It expects:
-
-- an [optcarrot](https://github.com/mame/optcarrot) checkout next to this repository (`../optcarrot`);
-- [rbenv](https://github.com/rbenv/rbenv) with the compared Rubies installed (`4.0.9`, `truffleruby+graalvm-40.0.0` and `truffleruby-40.0.0`; edit the `read(...)` lines at the end of the script to compare others), and a `ruby` on `PATH` for the interpreter-only run.
-
-Run it from the repository root:
-
-```sh
-git clone https://github.com/mame/optcarrot.git ../optcarrot
-bin/opt.rb          # or e.g. `bin/opt.rb --opt`: extra arguments are passed to optcarrot
-```
-
-The script installs the current checkout with `cargo install --path monoruby`, then runs
-
-```sh
-<ruby> ../optcarrot/bin/optcarrot -b --print-fps-history -f 3000 [ARGS] ../optcarrot/examples/Lan_Master.nes
-```
-
-on monoruby, monoruby `--no-jit`, ruby 4.0.9 `--yjit`, `ruby` (no JIT), TruffleRuby (JVM) and TruffleRuby (Native), one after another.
-For each it prints the version, the overall fps and the checksum (the checksum must agree across implementations), and at the end it writes `result.csv` in the current directory: one row per frame, one column of fps values per implementation.
-The chart above is a line chart of that file.

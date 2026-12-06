@@ -1,0 +1,218 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#
+# Draws doc/rubyspec_stats.svg, the README's ruby/spec chart: a donut of the
+# total (passing / failing / erroring / not reached) and one ring per spec
+# group, from the daily results rubyspec-stats publishes. The table between
+# the RUBYSPEC-STATS markers of docs/src/compatibility.md is rewritten from
+# the same numbers.
+#
+#   bin/rubyspec-stats-chart [--date YYYY-MM-DD] [--force]
+#
+# A file whose numbers did not change is left alone, date included, so the
+# daily run in .github/workflows/rubyspec-stats-watch.yml commits only when
+# something moved. A group with no results (its mspec run hung or crashed;
+# the same workflow reports that as an issue) stops the update rather than
+# drawing a 0% for it, unless --force is given.
+#
+# The numbers are computed as rubyspec-stats' own page computes them
+# (analyze_per_file.rb --mri-totals): each group is divided by the number of
+# examples CRuby runs, or monoruby's own count when that is larger, and the
+# examples monoruby never reached (a spec file that crashed or timed out
+# before its examples ran) count as errors -- shown here as "not reached".
+
+require 'net/http'
+require 'uri'
+require 'yaml'
+
+SOURCE = 'sisshiki1969/rubyspec-stats'
+SITE = 'https://sisshiki1969.github.io/rubyspec-stats/'
+GROUPS = [
+  ['command_line', 'Command-line'],
+  ['language', 'Language'],
+  ['core', 'Core library'],
+  ['library', 'Standard library'],
+  ['security', 'Security'],
+  ['capi', 'C-API'],
+].freeze
+
+args = ARGV.dup
+date = (i = args.index('--date')) ? args.slice!(i, 2)[1] : Time.now.utc.strftime('%Y-%m-%d')
+force = args.delete('--force')
+abort "usage: #{$0} [--date YYYY-MM-DD] [--force]" unless args.empty?
+ROOT = File.expand_path('..', __dir__)
+SVG_PATH = File.join(ROOT, 'doc/rubyspec_stats.svg')
+DOCS_PATH = File.join(ROOT, 'docs/src/compatibility.md')
+DOCS_BEGIN = '<!-- BEGIN RUBYSPEC-STATS'
+DOCS_END = '<!-- END RUBYSPEC-STATS -->'
+
+def fetch_yml(impl, group)
+  uri = URI("https://raw.githubusercontent.com/#{SOURCE}/master/#{impl}/#{group}.yml")
+  res = Net::HTTP.get_response(uri)
+  raise "#{uri}: HTTP #{res.code}" unless res.is_a?(Net::HTTPSuccess)
+
+  data = YAML.safe_load(res.body) || {}
+  %w[examples failures errors tagged].to_h { |k| [k.to_sym, data[k].to_i] }
+end
+
+empty = []
+rows = GROUPS.map do |group, label|
+  mono = fetch_yml('monoruby', group)
+  empty << group if mono[:examples].zero?
+  mri = fetch_yml('ruby', group)
+  examples = [mono[:examples], mri[:examples]].max
+  missing = examples - mono[:examples] + mono[:tagged]
+  passing = examples - mono[:failures] - mono[:errors] - missing
+  { label: label, examples: examples, passing: passing,
+    failures: mono[:failures], errors: mono[:errors], missing: missing }
+end
+total = %i[examples passing failures errors missing].to_h { |k| [k, rows.sum { |r| r[k] }] }
+if !empty.empty? && !force
+  puts "no results for #{empty.join(', ')} on #{SOURCE}; not updating (--force to draw them as 0%)"
+  exit
+end
+
+def pct(n, d)
+  r = 100.0 * n / d
+  return '100%' if n == d
+
+  # As rubyspec-stats rounds, but never up to a 100% that is not one.
+  format('%.1f%%', [r.round(1), 99.9].min)
+end
+
+# An SVG arc path on the circle (cx, cy, r) from angle a0 to a1, in degrees
+# clockwise from 12 o'clock.
+def arc(cx, cy, r, a0, a1)
+  pt = ->(a) { t = (a - 90) * Math::PI / 180; [(cx + r * Math.cos(t)).round(2), (cy + r * Math.sin(t)).round(2)] }
+  if a1 - a0 >= 359.99 # a full circle: two half arcs
+    x0, y0 = pt[0]
+    x1, y1 = pt[180]
+    return "M#{x0} #{y0} A#{r} #{r} 0 1 1 #{x1} #{y1} A#{r} #{r} 0 1 1 #{x0} #{y0}"
+  end
+  x0, y0 = pt[a0]
+  x1, y1 = pt[a1]
+  "M#{x0} #{y0} A#{r} #{r} 0 #{a1 - a0 > 180 ? 1 : 0} 1 #{x1} #{y1}"
+end
+
+def num(n) = n.to_s.reverse.scan(/\d{1,3}/).join(',').reverse
+
+# ---------------------------------------------------------------------------
+
+W = 900
+H = 330
+FONT = %(font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif")
+svg = []
+svg << %(<svg xmlns="http://www.w3.org/2000/svg" width="#{W}" height="#{H}" viewBox="0 0 #{W} #{H}" #{FONT} role="img" aria-labelledby="t d">)
+svg << %(<title id="t">monoruby ruby/spec pass rate: #{pct(total[:passing], total[:examples])}</title>)
+svg << %(<desc id="d">#{rows.map { |r| "#{r[:label]} #{r[:passing]}/#{r[:examples]}" }.join(', ')}; as of #{date}, from rubyspec-stats.</desc>)
+svg << <<~STYLE.chomp
+  <style>
+    .card { fill: #ffffff; stroke: rgba(11,11,11,0.10); }
+    .t1 { fill: #191919; } .t2 { fill: #666666; }
+    .track { stroke: #e7e7e7; } .rule { stroke: #e7e7e7; }
+    .pass { stroke: #0aac23; } .fail { stroke: #dc3c3d; }
+    .err { stroke: #f18a59; } .miss { stroke: #a8a8a8; }
+    .pass-f { fill: #0aac23; } .fail-f { fill: #dc3c3d; }
+    .err-f { fill: #f18a59; } .miss-f { fill: #a8a8a8; }
+    text { font-variant-numeric: tabular-nums; }
+    @media (prefers-color-scheme: dark) {
+      .card { fill: #191919; stroke: rgba(255,255,255,0.10); }
+      .t1 { fill: #efefef; } .t2 { fill: #9c9c9c; }
+      .track { stroke: #303030; } .rule { stroke: #303030; }
+      .miss { stroke: #6b6b6b; } .miss-f { fill: #6b6b6b; }
+    }
+  </style>
+STYLE
+svg << %(<rect class="card" x="0.5" y="0.5" width="#{W - 1}" height="#{H - 1}" rx="12"/>)
+svg << %(<text class="t1" x="28" y="40" font-size="18" font-weight="600">ruby/spec pass rate</text>)
+svg << %(<text class="t2" x="#{W - 28}" y="40" font-size="13" text-anchor="end">as of #{date} · rubyspec-stats, against CRuby's example counts</text>)
+
+# Total donut, clockwise from 12 o'clock. A non-zero segment gets at least
+# a couple of degrees so that a sliver of failures stays visible (taken out
+# of the passing segment), and segments are separated by a surface gap.
+cx = 150
+cy = 190
+r = 96
+sw = 26
+segs = [[:passing, 'pass'], [:failures, 'fail'], [:errors, 'err'], [:missing, 'miss']]
+degs = segs.map { |k, _| total[k].zero? ? 0.0 : [360.0 * total[k] / total[:examples], 2.5].max }
+degs[0] -= degs.sum - 360.0
+gap = 360.0 * 2 / (2 * Math::PI * r) # 2px at the ring's centre line
+from = 0.0
+segs.zip(degs).each do |(_, cls), deg|
+  next if deg.zero?
+
+  svg << %(<path class="#{cls}" d="#{arc(cx, cy, r, from + gap / 2, from + deg - gap / 2)}" fill="none" stroke-width="#{sw}"/>)
+  from += deg
+end
+svg << %(<text class="t1" x="#{cx}" y="#{cy + 6}" font-size="34" font-weight="700" text-anchor="middle">#{pct(total[:passing], total[:examples])}</text>)
+svg << %(<text class="t2" x="#{cx}" y="#{cy + 30}" font-size="13" text-anchor="middle">of #{num(total[:examples])} examples</text>)
+
+# Breakdown of the total.
+lx = 290
+ly = 118
+[
+  [:passing, 'pass', 'Passing'],
+  [:failures, 'fail', 'Failures'],
+  [:errors, 'err', 'Errors'],
+  [:missing, 'miss', 'Not reached'],
+].each_with_index do |(k, cls, label), i|
+  y = ly + i * 34
+  svg << %(<rect class="#{cls}-f" x="#{lx}" y="#{y - 11}" width="12" height="12" rx="3"/>)
+  svg << %(<text class="t1" x="#{lx + 22}" y="#{y}" font-size="14">#{label}</text>)
+  svg << %(<text class="t1" x="#{lx + 210}" y="#{y}" font-size="14" font-weight="600" text-anchor="end">#{num(total[k])}</text>)
+end
+y = ly + 4 * 34 - 14
+svg << %(<line class="rule" x1="#{lx}" y1="#{y}" x2="#{lx + 210}" y2="#{y}" stroke-width="1"/>)
+svg << %(<text class="t2" x="#{lx + 22}" y="#{y + 22}" font-size="14">Total</text>)
+svg << %(<text class="t2" x="#{lx + 210}" y="#{y + 22}" font-size="14" text-anchor="end">#{num(total[:examples])}</text>)
+
+# One ring per group.
+gx = 560
+gy = 92
+rr = 12
+rows.each_with_index do |row, i|
+  y = gy + i * 39
+  ratio = row[:passing].to_f / row[:examples]
+  svg << %(<circle class="track" cx="#{gx + rr}" cy="#{y}" r="#{rr}" fill="none" stroke-width="5"/>)
+  svg << %(<path class="pass" d="#{arc(gx + rr, y, rr, 0, 360 * ratio)}" fill="none" stroke-width="5" stroke-linecap="butt"/>)
+  svg << %(<text class="t1" x="#{gx + 2 * rr + 14}" y="#{y + 5}" font-size="14">#{row[:label]}</text>)
+  svg << %(<text class="t2" x="#{gx + 252}" y="#{y + 5}" font-size="13" text-anchor="end">#{num(row[:passing])} / #{num(row[:examples])}</text>)
+  svg << %(<text class="t1" x="#{W - 28}" y="#{y + 5}" font-size="14" font-weight="600" text-anchor="end">#{pct(row[:passing], row[:examples])}</text>)
+end
+svg << '</svg>'
+
+svg = svg.join("\n") + "\n"
+
+# The docs table.
+table = []
+table << "#{DOCS_BEGIN}: generated by bin/rubyspec-stats-chart -->"
+table << "As of #{date}, [rubyspec-stats](#{SITE}) reports (the README's chart,"
+table << '`doc/rubyspec_stats.svg`, is drawn from the same numbers):'
+table << ''
+table << '| Spec group | Examples | Passing | Failures | Errors | Not reached | Pass rate |'
+table << '| --- | ---: | ---: | ---: | ---: | ---: | ---: |'
+(rows + [total.merge(label: '**Total**')]).each do |row|
+  table << "| #{row[:label]} | #{%i[examples passing failures errors missing].map { |k| row[k] }.join(' | ')} | " \
+           "**#{pct(row[:passing], row[:examples])}** |"
+end
+table << DOCS_END
+docs = File.read(DOCS_PATH)
+b = docs.index(DOCS_BEGIN) or abort "#{DOCS_PATH}: no #{DOCS_BEGIN} marker"
+e = docs.index(DOCS_END, b) or abort "#{DOCS_PATH}: no #{DOCS_END} marker"
+docs = docs[0, b] + table.join("\n") + docs[(e + DOCS_END.size)..]
+
+# Write a file only when more than its date changed.
+def update(path, content, date)
+  undated = ->(text) { text.gsub(/\d{4}-\d{2}-\d{2}/, 'DATE') }
+  old = File.exist?(path) ? File.read(path) : nil
+  if old && undated[old] == undated[content]
+    puts "#{path}: unchanged"
+  else
+    File.write(path, content)
+    puts "#{path}: updated (#{date})"
+  end
+end
+update(SVG_PATH, svg, date)
+update(DOCS_PATH, docs, date)
+puts "#{pct(total[:passing], total[:examples])} (#{total[:passing]} / #{total[:examples]})"
