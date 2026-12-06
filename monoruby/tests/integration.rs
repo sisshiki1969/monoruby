@@ -24,6 +24,7 @@ mod array_initialize;
 mod array_loop_seed;
 mod array_needless_allocations;
 mod array_own_storage;
+mod array_predicates_ruby;
 mod array_shared_slice;
 mod attr_scope_visibility;
 mod autoload;
