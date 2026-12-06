@@ -48,6 +48,28 @@ module Gem
     end
   end
 
+  ##
+  # The default gems' stubs carry the directory their gems live in, and
+  # rubygems takes it to be `Gem.default_dir`: on CRuby that is where
+  # `specifications/default` is. Here `default_dir` is monoruby's own gem
+  # home and the specifications are the host CRuby's or the install
+  # root's, so the stubs would point into the gem home, where no default
+  # gem is. A full `Gem::Specification` takes its `base_dir` from the
+  # file it was loaded from (two levels above `specifications/default`)
+  # and is right; Bundler's `StubSpecification` keeps the stub's, so under
+  # Bundler `Gem.bin_path("erb", "erb")` named a missing file and a
+  # binstub of a default gem's executable raised LoadError (#2382). Give
+  # the stubs the directory their specifications are in.
+  class Specification
+    def self.default_stubs(pattern = "*.gemspec")
+      base_dir = File.dirname(File.dirname(Gem.default_specifications_dir))
+      gems_dir = File.join base_dir, "gems"
+      gemspec_stubs_in(Gem.default_specifications_dir, pattern) do |path|
+        Gem::StubSpecification.default_gemspec_stub(path, base_dir, gems_dir)
+      end
+    end
+  end
+
   class << self
     alias_method :__monoruby_rubygems_default_path, :default_path
   end
