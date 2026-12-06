@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-297d4af8.js";
+            window.path_to_searchindex_js = "../searchindex-2cf9dc31.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1591,15 +1591,17 @@ TracePoint 本体（<code>doc/tracepoint.md</code>）と一緒に入れた。設
 <code>Kernel.__debug_frames</code>（同じ並びのフレームごとの <code>[self, class, binding]</code>）
 を取って関数を呼ぶ。Binding は Ruby のフレームでその場でキャプチャできる
 ものだけ（コンパイル済みの呼び出し元は chain deopt で変換する）、
-<code>rb_debug_inspector_frame_iseq_get</code> は常に nil。</li>
+<code>rb_debug_inspector_frame_iseq_get</code> は Ruby のフレームの命令列オブジェクト
+（<code>TracePoint::InstructionSequence</code>、<code>doc/tracepoint.md</code> §4.12）。debug gem が
+使う <code>rb_iseqw_to_iseq</code> / <code>rb_iseq_realpath</code> / <code>rb_iseq_path</code> もある
+（<code>rb_iseq_t *</code> はそのオブジェクト）。</li>
 <li><strong>テスト</strong>: <code>tests/capi/capi_trace.{c,rb}</code>（C のフック、<code>rb_tracearg_*</code>、
 inspector、<code>:raise</code> のフックの中から inspector を開く bindex の形）を
 CRuby と比較。ruby/spec <code>optional/capi</code> の <code>debug_spec</code> と
 <code>tracepoint_spec</code> は全通過。</li>
 <li><strong>gem</strong>: bindex 0.8.1、debug_inspector 1.2.0、debug 1.11.1 の拡張が
 monoruby の <code>gem install</code> でビルドでき、bindex と debug_inspector は CRuby と
-同じ出力になる。debug は Ruby 側が <code>RubyVM::InstructionSequence</code> を
-使うので、デバッガとしてはまだ動かない。</li>
+同じ出力になる。debug はデバッガとして動く（<code>doc/tracepoint.md</code> §6.3）。</li>
 <li><strong>未実装</strong>: <code>rb_profile_frames</code> の系列、<code>rb_add_event_hook</code> /
 <code>rb_remove_event_hook</code> の系列、<code>rb_postponed_job_*</code>（§3.16 のスタブ）。</li>
 </ul>
