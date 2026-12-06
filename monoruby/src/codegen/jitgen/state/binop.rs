@@ -300,6 +300,38 @@ impl AbstractState {
             self.binop_integer_imm_inner(ir, kind, dst, lhs, s, dst_range, true);
             return;
         }
+        // Bitwise ops with a constant on either side: the constant goes into
+        // the instruction as an immediate applied to the tagged value. `&` and
+        // `|` take the tagged constant `2k+1` (`(2a+1) & (2k+1) = 2(a&k)+1`),
+        // `^` takes `2k` (`(2a+1) ^ 2k = 2(a^k)+1`), so the result is tagged
+        // with no fix-up. Only when that fits a sign-extended 32-bit immediate.
+        if matches!(kind, BinOpK::BitAnd | BinOpK::BitOr | BinOpK::BitXor) {
+            let var_lit = if let Some(k) = self.is_fixnum_literal(rhs) {
+                Some((lhs, rhs, k.get()))
+            } else if let Some(k) = self.is_fixnum_literal(lhs) {
+                Some((rhs, lhs, k.get()))
+            } else {
+                None
+            };
+            if let Some((var, lit, k)) = var_lit {
+                let operand = if kind == BinOpK::BitXor {
+                    k.checked_mul(2)
+                } else {
+                    k.checked_mul(2).and_then(|v| v.checked_add(1))
+                };
+                if let Some(imm) = operand.and_then(|v| i32::try_from(v).ok()) {
+                    let var_range = self.int_range(var);
+                    let lit_range = self.int_range(lit);
+                    let dst_range = if kind == BinOpK::BitAnd {
+                        IntRange::bit_and(var_range, lit_range)
+                    } else {
+                        IntRange::bit_or(var_range, lit_range)
+                    };
+                    self.binop_integer_imm_inner(ir, kind, dst, var, imm, dst_range, true);
+                    return;
+                }
+            }
+        }
         // The operands' ranges, read before `dst` (possibly one of them) is
         // redefined (`doc/jit_int_range.md`).
         let lhs_range = self.int_range(lhs);

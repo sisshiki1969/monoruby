@@ -203,3 +203,25 @@ fn div_by_power_of_two() {
         "##,
     );
 }
+
+/// `&` / `|` / `^` with a fixnum constant on either side compile to an
+/// immediate applied to the tagged value: negative constants, the edge of
+/// the 32-bit immediate, constants past it (register form), values at the
+/// fixnum boundary, and a masked index whose range bounds an array access.
+#[test]
+fn bitwise_immediate_forms() {
+    run_test(
+        r##"
+        a = [10, 20, 30, 40]
+        out = []
+        [0, 1, -1, 2, 255, 256, -256, 12345678, -12345678, (1 << 62) - 1,
+         -(1 << 62), 0x7fff_ffff].each do |x|
+          out << [x & 1, x & 255, 1 & x, x | 4, 8 | x, x ^ 3, 5 ^ x, x & -2,
+                  x | -8, x ^ -1, x & 0x3fff_ffff, x & 0x4000_0000,
+                  x ^ (1 << 30), x & 0xffffffff, -(1 << 30) ^ x]
+          out << a[x & 3]
+        end
+        out
+        "##,
+    );
+}
