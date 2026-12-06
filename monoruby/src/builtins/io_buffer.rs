@@ -435,11 +435,59 @@ fn set_value(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 // bounds check and one typed load/store against the buffer's cached data
 // pointer (`IoBufferInner`'s fast view). Little-endian integer types and
 // `:f64` are inlined; the big-endian and `:f32` forms, and every buffer
-// without a stable data pointer, take the builtin. The 64-bit integer
-// types deopt to the builtin for values that need a Bignum, and the
-// narrower `set_value` types for values outside CRuby's conversion
-// window, so the builtin still raises the exact error.
+// without a stable data pointer, take the builtin. The narrower
+// `set_value` types deopt to the builtin for values outside CRuby's
+// conversion window, so the builtin still raises the exact error.
+//
+// The 64-bit integer types answer a value that needs a Bignum out of
+// line, through the helpers below, rather than by deopting. wasm code
+// keeps every `i64` in a `:u64` slot, so a negative one (or any value of
+// 2^62 and up) is no rarity there: dewasm's DOOM left its `i64` loads
+// and stores ~140k times in 1,200 ticks, and since the class never
+// changes (Integer either way) nothing recompiled them away. The helpers
+// run no Ruby code, and the Bignum allocation does not collect, so the
+// call is as safe in a frameless body as a leaf builtin's.
 // ---------------------------------------------------------------------------
+
+/// Cold path of an inlined `get_value(:u64, ..)`: the loaded bits as an
+/// Integer, a Bignum when they do not fit a fixnum.
+pub(crate) extern "C" fn io_buffer_u64_value(raw: u64) -> Value {
+    Value::integer_from_u64(raw)
+}
+
+/// Cold path of an inlined `get_value(:s64, ..)`.
+pub(crate) extern "C" fn io_buffer_s64_value(raw: u64) -> Value {
+    Value::integer(raw as i64)
+}
+
+/// What [`io_buffer_u64_bits`] / [`io_buffer_s64_bits`] answer, in two
+/// registers (rax:rdx / x0:x1): the bits to store, and whether there are
+/// any.
+#[repr(C)]
+pub(crate) struct IoBufferBits {
+    bits: u64,
+    ok: u64,
+}
+
+/// Cold path of an inlined `set_value(:u64, .., v)` whose `v` is not a
+/// fixnum: an Integer inside `NUM2ULL`'s window `[-2^63, 2^64)` gives its
+/// two's-complement bits. Anything else (out of the window, a Float, an
+/// object answering `to_int`) is `ok: 0`, and the store deopts to the
+/// builtin, which converts or raises.
+pub(crate) extern "C" fn io_buffer_u64_bits(v: Value) -> IoBufferBits {
+    match v.as_i128() {
+        Some(i) if (-(1i128 << 63)..(1i128 << 64)).contains(&i) => IoBufferBits { bits: i as u64, ok: 1 },
+        _ => IoBufferBits { bits: 0, ok: 0 },
+    }
+}
+
+/// [`io_buffer_u64_bits`] for `:s64`: `NUM2LL`'s window is `i64`.
+pub(crate) extern "C" fn io_buffer_s64_bits(v: Value) -> IoBufferBits {
+    match v.as_i128().and_then(|i| i64::try_from(i).ok()) {
+        Some(i) => IoBufferBits { bits: i as u64, ok: 1 },
+        None => IoBufferBits { bits: 0, ok: 0 },
+    }
+}
 
 /// The (width, kind) of a `get_value` / `set_value` type-symbol literal in
 /// `slot` that the JIT inlines, or `None` for anything the builtin keeps.
@@ -491,11 +539,21 @@ fn get_value_inline(
         }
         _ => {
             let signed = kind == ValKind::Signed;
+            // A 64-bit value that needs a Bignum is built out of line.
+            let big = match (width, signed) {
+                (8, false) => io_buffer_u64_value as *const () as u64,
+                (8, true) => io_buffer_s64_value as *const () as u64,
+                _ => 0,
+            };
             ir.inline(move |r#gen, _, labels, _| {
                 let d = r#gen.deopt_label(labels, deopt, DeoptCause::Value(GP::Rsi));
-                r#gen.emit_io_buffer_read_int(width, signed, &d);
+                r#gen.emit_io_buffer_read_int(width, signed, big, &d);
             });
-            state.def_reg2acc_fixnum(ir, GP::Rax, dst);
+            if width == 8 {
+                state.def_rax2acc(ir, dst);
+            } else {
+                state.def_reg2acc_fixnum(ir, GP::Rax, dst);
+            }
         }
     }
     true
@@ -559,18 +617,34 @@ fn set_value_inline(
             });
         }
         _ => {
-            state.load(ir, recv, GP::Rdi);
-            state.load_fixnum(ir, args + 1usize, GP::Rsi);
             let signed = kind == ValKind::Signed;
             // Read the value's link mode *before* `load_fixnum` materializes
             // it: a constant it can see settles the store's range window here
             // rather than in five instructions per store.
             let check_range = !constant_fits_write_window(state, val_slot, signed);
-            state.load_fixnum(ir, val_slot, GP::Rdx);
+            // A 64-bit store takes any Integer: a value not proven a
+            // fixnum is tested in line, and a Bignum's bits come from the
+            // helper out of line. Loaded first, as for `:f64`: boxing a
+            // value held in an fpr may go through rdi.
+            let big = if width == 8 && !state.is_fixnum(val_slot) {
+                state.load(ir, val_slot, GP::Rdx);
+                if signed {
+                    io_buffer_s64_bits as *const () as u64
+                } else {
+                    io_buffer_u64_bits as *const () as u64
+                }
+            } else {
+                0
+            };
+            state.load(ir, recv, GP::Rdi);
+            state.load_fixnum(ir, args + 1usize, GP::Rsi);
+            if big == 0 {
+                state.load_fixnum(ir, val_slot, GP::Rdx);
+            }
             let deopt = ir.new_deopt(state);
             ir.inline(move |r#gen, _, labels, _| {
                 let d = r#gen.deopt_label(labels, deopt, DeoptCause::Value(GP::Rsi));
-                r#gen.emit_io_buffer_write_int(width, signed, check_range, &d);
+                r#gen.emit_io_buffer_write_int(width, signed, check_range, big, &d);
             });
         }
     }
@@ -1868,6 +1942,48 @@ mod tests {
     /// through rdi. With the receiver loaded into rdi first, the store read
     /// the float's bits as the buffer. The block above never reaches that
     /// path: its own arithmetic leaves the value in an fpr already.
+    /// The 64-bit types out of line: dewasm's shape — tiny accessor
+    /// methods (compiled frameless into their caller) whose `:u64` / `:s64`
+    /// slots see fixnums and Bignums alike at the same sites, so the
+    /// inlined access answers a Bignum through its helper instead of
+    /// leaving the compiled code. Covers both signs and both windows'
+    /// edges, a value that is not an Integer (deopts to the builtin, which
+    /// converts it), the out-of-window Bignums the builtin raises on, and
+    /// float registers live across the helper call.
+    #[test]
+    fn io_buffer_64bit_bignum_paths() {
+        run_test(
+            r##"
+            class Mem
+              def initialize = (@b = IO::Buffer.new(64))
+              def ld(a) = @b.get_value(:u64, a)
+              def lds(a) = @b.get_value(:s64, a)
+              def st(a, v) = @b.set_value(:u64, a, v)
+              def sts(a, v) = @b.set_value(:s64, a, v)
+            end
+            m = Mem.new
+            vals = [0, 1, -1, 2**62 - 1, 2**62, -2**62, -2**62 - 1, 2**63 - 1, -2**63, 2**63, 2**64 - 1, 12345]
+            er = ->(&blk) { begin; blk.call; rescue => e; [e.class, e.message]; end }
+            res = []
+            f = 1.5
+            30.times do |i|
+              v = vals[i % vals.size]
+              g = f * i
+              res << m.st(0, v) << m.ld(0) << m.lds(0)
+              res << m.sts(8, v % 2**63) << m.lds(8) << m.ld(8)
+              res << m.st(16, v & (2**64 - 1)) << m.ld(16)
+              res << (g + 0.25)
+            end
+            10.times do |i|
+              res << er.call { m.st(24, 2**64 + i) } << er.call { m.st(24, -2**63 - 1 - i) }
+              res << er.call { m.sts(24, 2**63 + i) } << er.call { m.sts(24, -2**63 - 1 - i) }
+              res << m.st(32, 2.0**62 + i * 1024) << m.ld(32) << m.sts(40, -3.75) << m.lds(40)
+            end
+            res
+            "##,
+        );
+    }
+
     #[test]
     fn io_buffer_set_value_f64_argument() {
         run_test(

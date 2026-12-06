@@ -1972,10 +1972,17 @@ impl Codegen {
 
     /// Inlined `IO::Buffer#get_value` for a little-endian integer type —
     /// aarch64 twin of x86 `emit_io_buffer_read_int`. Loads through the
-    /// address from `emit_io_buffer_addr` and tags the value as a fixnum in
-    /// x0; a 64-bit value that needs a Bignum deopts (as in
-    /// `emit_fiddle_read_int`).
-    pub(crate) fn emit_io_buffer_read_int(&mut self, width: u8, signed: bool, deopt: &DestLabel) {
+    /// address from `emit_io_buffer_addr` and answers the Integer in x0; a
+    /// 64-bit value that needs a Bignum is built out of line by `big(raw)`,
+    /// with the caller-saved FP and GP pools and the live temps preserved
+    /// (`big` is 0 for the narrower types, which are always fixnums).
+    pub(crate) fn emit_io_buffer_read_int(
+        &mut self,
+        width: u8,
+        signed: bool,
+        big: u64,
+        deopt: &DestLabel,
+    ) {
         self.emit_io_buffer_addr(width, false, deopt);
         match (width, signed) {
             (1, true) => monoasm_arm64!(&mut self.jit,
@@ -1989,16 +1996,62 @@ impl Codegen {
             (8, _) => monoasm_arm64!(&mut self.jit, ldr x0, [x0];),
             _ => unreachable!(),
         }
-        if width == 8 {
-            monoasm_arm64!(&mut self.jit, adds x0, x0, x0;);
-            self.jit.bcond_label(monoasm::Cond::Vs, deopt);
-            if !signed {
-                self.jit.bcond_label(monoasm::Cond::Mi, deopt);
-            }
-        } else {
-            monoasm_arm64!(&mut self.jit, lsl x0, x0, #(1););
+        if width != 8 {
+            monoasm_arm64!(&mut self.jit,
+                lsl x0, x0, #(1);
+                add x0, x0, #(1);
+            );
+            return;
         }
-        monoasm_arm64!(&mut self.jit, add x0, x0, #(1););
+        let bignum = self.jit.label();
+        let done = self.jit.label();
+        // x1 (the end offset) is dead on a read: keep the raw bits there.
+        monoasm_arm64!(&mut self.jit,
+            mov x1, x0;
+            adds x0, x0, x0;
+        );
+        self.jit.bcond_label(monoasm::Cond::Vs, &bignum);
+        if !signed {
+            self.jit.bcond_label(monoasm::Cond::Mi, &bignum);
+        }
+        monoasm_arm64!(&mut self.jit,
+            add x0, x0, #(1);
+            b done;
+        );
+        // In line rather than on the cold page: aarch64's b.cond cannot
+        // reach it (see `emit_string_setbyte`). The save frame is that
+        // function's, rounded up to keep sp 16-byte aligned.
+        self.jit.bind_label(bignum);
+        monoasm_arm64!(&mut self.jit,
+            sub sp, sp, #(128);
+            str d2, [sp, #(0)];
+            str d3, [sp, #(8)];
+            str d4, [sp, #(16)];
+            str d5, [sp, #(24)];
+            str d6, [sp, #(32)];
+            str d7, [sp, #(40)];
+            stp x2, x3, [sp, #(48)];
+            stp x4, x5, [sp, #(64)];
+            stp x6, x7, [sp, #(80)];
+            str x8, [sp, #(96)];
+            mov x0, x1;
+            str x30, [sp, #-16]!;
+            mov x9, (big);
+            blr x9;
+            ldr x30, [sp], #16;
+            ldr d2, [sp, #(0)];
+            ldr d3, [sp, #(8)];
+            ldr d4, [sp, #(16)];
+            ldr d5, [sp, #(24)];
+            ldr d6, [sp, #(32)];
+            ldr d7, [sp, #(40)];
+            ldp x2, x3, [sp, #(48)];
+            ldp x4, x5, [sp, #(64)];
+            ldp x6, x7, [sp, #(80)];
+            ldr x8, [sp, #(96)];
+            add sp, sp, #(128);
+        );
+        self.jit.bind_label(done);
     }
 
     /// Inlined `IO::Buffer#get_value(:f64, offset)` — aarch64 twin of x86
@@ -2010,18 +2063,27 @@ impl Codegen {
     }
 
     /// Inlined `IO::Buffer#set_value` for a little-endian integer type —
-    /// aarch64 twin of x86 `emit_io_buffer_write_int`: the tagged fixnum
-    /// value is in Rdx (x2); narrower-than-64-bit types deopt outside
-    /// CRuby's `NUM2UINT` / `NUM2INT` window. Returns `offset + width`
-    /// tagged in x0.
+    /// aarch64 twin of x86 `emit_io_buffer_write_int`: the value is in Rdx
+    /// (x2), a tagged fixnum unless `big` is non-zero (a 64-bit type whose
+    /// value the JIT could not prove a fixnum), when a non-fixnum's bits
+    /// come from `big(v)` out of line and its refusal deopts.
+    /// Narrower-than-64-bit types deopt outside CRuby's `NUM2UINT` /
+    /// `NUM2INT` window. Returns `offset + width` tagged in x0.
     pub(crate) fn emit_io_buffer_write_int(
         &mut self,
         width: u8,
         signed: bool,
         check_range: bool,
+        big: u64,
         deopt: &DestLabel,
     ) {
         self.emit_io_buffer_addr(width, true, deopt);
+        let bignum = self.jit.label();
+        let store = self.jit.label();
+        let done = self.jit.label();
+        if big != 0 {
+            monoasm_arm64!(&mut self.jit, tbz x2, #(0), bignum;);
+        }
         monoasm_arm64!(&mut self.jit, asr x2, x2, #(1););
         if width < 8 && check_range {
             let limit: u64 = if signed { 1 << 32 } else { (1 << 32) + (1 << 31) };
@@ -2033,6 +2095,7 @@ impl Codegen {
             );
             self.jit.bcond_label(monoasm::Cond::Hs, deopt);
         }
+        self.jit.bind_label(store.clone());
         match width {
             1 => monoasm_arm64!(&mut self.jit, strb w2, [x0];),
             2 => monoasm_arm64!(&mut self.jit, strh w2, [x0];),
@@ -2044,6 +2107,50 @@ impl Codegen {
             add x0, x1, x1;
             add x0, x0, #(1);
         );
+        if big != 0 {
+            monoasm_arm64!(&mut self.jit, b done;);
+            // Out of line, in line (see the read): the helper answers the
+            // bits in x0 and the verdict in x1; x0 (the address) and x1
+            // (the end offset) are saved with the pools.
+            self.jit.bind_label(bignum);
+            monoasm_arm64!(&mut self.jit,
+                sub sp, sp, #(128);
+                str d2, [sp, #(0)];
+                str d3, [sp, #(8)];
+                str d4, [sp, #(16)];
+                str d5, [sp, #(24)];
+                str d6, [sp, #(32)];
+                str d7, [sp, #(40)];
+                stp x0, x1, [sp, #(48)];
+                stp x4, x5, [sp, #(64)];
+                stp x6, x7, [sp, #(80)];
+                str x8, [sp, #(96)];
+                mov x0, x2;
+                str x30, [sp, #-16]!;
+                mov x9, (big);
+                blr x9;
+                ldr x30, [sp], #16;
+                mov x2, x0;
+                mov x9, x1;
+                ldr d2, [sp, #(0)];
+                ldr d3, [sp, #(8)];
+                ldr d4, [sp, #(16)];
+                ldr d5, [sp, #(24)];
+                ldr d6, [sp, #(32)];
+                ldr d7, [sp, #(40)];
+                ldp x0, x1, [sp, #(48)];
+                ldp x4, x5, [sp, #(64)];
+                ldp x6, x7, [sp, #(80)];
+                ldr x8, [sp, #(96)];
+                add sp, sp, #(128);
+            );
+            let d = deopt.clone();
+            monoasm_arm64!(&mut self.jit,
+                cbz x9, d;
+                b store;
+            );
+            self.jit.bind_label(done);
+        }
     }
 
     /// Inlined `IO::Buffer#set_value(:f64, offset, value)` — aarch64 twin
