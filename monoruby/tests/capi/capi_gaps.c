@@ -7,7 +7,10 @@
  * use: snprintf(NULL, 0, ...) for the length, a positive rb_str_capacity,
  * rb_check_symbol_cstr, rb_obj_encoding, alloca, an alloc function keeping
  * its own object in the payload, ruby_vm_at_exit; and what bootsnap and
- * io-console use: DLEXT / DLEXT_MAXLEN / SOEXT and InitVM. Built against CRuby and monoruby by
+ * io-console use: DLEXT / DLEXT_MAXLEN / SOEXT and InitVM; and encoding
+ * indices as Encoding.list positions, rb_define_dummy_encoding,
+ * rb_enc_alias and rb_enc_associate on a Regexp (ruby/spec's
+ * capi/encoding_spec). Built against CRuby and monoruby by
  * tests/capi.rs; the output must be identical.
  */
 #include <ruby.h>
@@ -270,6 +273,47 @@ g_dlext(VALUE self)
                                 rb_str_new_cstr(SOEXT));
 }
 
+/* An encoding's index, by name and by object, and the round trip
+ * through rb_enc_from_index. */
+static VALUE
+g_enc_index(VALUE self, VALUE name)
+{
+    (void)self;
+    int i = rb_enc_find_index(StringValueCStr(name));
+    int j = rb_to_encoding_index(name);
+    rb_encoding *e = rb_enc_from_index(i);
+    return rb_ary_new_from_args(3, INT2FIX(i), INT2FIX(j), INT2FIX(e ? rb_enc_to_index(e) : -1));
+}
+
+static VALUE
+g_enc_name(VALUE self, VALUE idx)
+{
+    (void)self;
+    rb_encoding *e = rb_enc_from_index(NUM2INT(idx));
+    return e ? rb_str_new_cstr(rb_enc_name(e)) : Qnil;
+}
+
+static VALUE
+g_define_dummy(VALUE self, VALUE name)
+{
+    (void)self;
+    return INT2FIX(rb_define_dummy_encoding(StringValueCStr(name)));
+}
+
+static VALUE
+g_enc_alias(VALUE self, VALUE alias, VALUE orig)
+{
+    (void)self;
+    return INT2FIX(rb_enc_alias(StringValueCStr(alias), StringValueCStr(orig)));
+}
+
+static VALUE
+g_associate(VALUE self, VALUE obj, VALUE name)
+{
+    (void)self;
+    return rb_enc_associate(obj, rb_enc_find(StringValueCStr(name)));
+}
+
 void InitVM_capi_gaps(void);
 void
 InitVM_capi_gaps(void)
@@ -297,6 +341,11 @@ Init_capi_gaps(void)
     rb_define_singleton_method(m, "freeze", g_freeze, 1);
     rb_define_singleton_method(m, "append_num", g_append_num, 2);
     rb_define_singleton_method(m, "symbols", g_symbols, 1);
+    rb_define_singleton_method(m, "enc_index", g_enc_index, 1);
+    rb_define_singleton_method(m, "enc_name", g_enc_name, 1);
+    rb_define_singleton_method(m, "define_dummy", g_define_dummy, 1);
+    rb_define_singleton_method(m, "enc_alias", g_enc_alias, 2);
+    rb_define_singleton_method(m, "associate", g_associate, 2);
     VALUE c = rb_define_class_under(m, "SelfRef", rb_cObject);
     rb_define_alloc_func(c, g_selfref_alloc);
     rb_define_method(c, "check", g_selfref_check, 0);

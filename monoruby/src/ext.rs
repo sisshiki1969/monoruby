@@ -942,6 +942,8 @@ pub(crate) static MR_API: MrApi = MrApi {
     ivar_set_sym: mr_ivar_set_sym,
     str_append: mr_str_append,
     bytes_new_uninit: mr_bytes_new_uninit,
+    enc_define_dummy: mr_enc_define_dummy,
+    enc_alias: mr_enc_alias,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -1947,6 +1949,60 @@ unsafe extern "C" fn mr_bytes_new(_: *mut MrContext, ptr: *const u8, len: usize)
 /// after glibc has trimmed the heap top, each of those pages is a fresh
 /// page fault. A short buffer (inline in the String) is zeroed: that
 /// costs nothing.
+/// `rb_define_dummy_encoding`: the new encoding's index, or -1 with an
+/// error pending (the name is taken or invalid, or there are 256
+/// encodings already).
+unsafe extern "C" fn mr_enc_define_dummy(ctx: *mut MrContext, name: *const c_char) -> c_int {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    // SAFETY: the table's contract: `name` is a C string.
+    let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        set_err(
+            vm,
+            MonorubyErr::argumenterr("invalid encoding name (non ASCII)"),
+        );
+        return -1;
+    };
+    match crate::builtins::encoding::define_dummy_encoding(globals, name) {
+        Ok(index) => index as c_int,
+        Err(e) => {
+            set_err(vm, e);
+            -1
+        }
+    }
+}
+
+/// `rb_enc_alias`: the index of the encoding `orig` names, now also
+/// named `alias`; -1 when `orig` names nothing (no error), -2 with an
+/// error pending (`alias` is taken or invalid).
+unsafe extern "C" fn mr_enc_alias(
+    ctx: *mut MrContext,
+    alias: *const c_char,
+    orig: *const c_char,
+) -> c_int {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    // SAFETY: the table's contract: both are C strings.
+    let (Ok(alias), Ok(orig)) = (
+        unsafe { CStr::from_ptr(alias) }.to_str(),
+        unsafe { CStr::from_ptr(orig) }.to_str(),
+    ) else {
+        set_err(
+            vm,
+            MonorubyErr::argumenterr("invalid encoding name (non ASCII)"),
+        );
+        return -2;
+    };
+    match crate::builtins::encoding::alias_encoding(globals, alias, orig) {
+        Ok(Some(index)) => index as c_int,
+        Ok(None) => -1,
+        Err(e) => {
+            set_err(vm, e);
+            -2
+        }
+    }
+}
+
 unsafe extern "C" fn mr_bytes_new_uninit(_: *mut MrContext, len: usize) -> MrValue {
     // `len` comes from a non-negative C `long`, so this cannot overflow.
     let cap = len + 1;
@@ -2927,9 +2983,26 @@ fn enc_of_cname(name: *const c_char) -> Option<Encoding> {
 /// `rb_enc_associate`: `force_encoding(name)` without the method call. 0
 /// done; -1 with an error pending (not a String, frozen); -2 when `name`
 /// is not one this resolves (the caller falls back to `force_encoding`).
+///
+/// A Regexp takes the encoding too, as CRuby's `ENCODING_SET` gives it
+/// one: what `Regexp#encoding` answers changes, and nothing else (the
+/// pattern is not compiled again). A frozen one is a FrozenError.
 unsafe extern "C" fn mr_str_set_enc(ctx: *mut MrContext, v: MrValue, name: *const c_char) -> c_int {
     // SAFETY: the table's contract.
     let (vm, globals) = unsafe { parts(ctx) };
+    if let Some(mut re) =
+        val(v).filter(|r| r.try_rvalue().is_some_and(|rv| rv.ty() == ObjTy::REGEXP))
+    {
+        let Some(enc) = enc_of_cname(name) else {
+            return -2;
+        };
+        if let Err(e) = re.ensure_not_frozen(&globals.store) {
+            set_err(vm, e);
+            return -1;
+        }
+        re.as_regexp_inner_mut().set_declared_encoding(enc);
+        return 0;
+    }
     let Some(mut s) = string_arg(vm, globals, v) else {
         return -1;
     };
@@ -3323,6 +3396,80 @@ mod tests {
         let c = claim_capi_instance(&path, open(), other).unwrap();
         assert_ne!(a, c);
         assert_eq!(c, claim_capi_instance(&path, open(), other).unwrap());
+    }
+
+    /// `enc_define_dummy` and `enc_alias` (`rb_define_dummy_encoding`,
+    /// `rb_enc_alias`), and `str_set_enc` on a Regexp.
+    #[test]
+    fn abi_encodings() {
+        let mut globals = Globals::new_test();
+        let res = globals
+            .run(
+                r#"$capi_keep = [/re/.dup, /re/]"#,
+                std::path::Path::new("."),
+            )
+            .unwrap();
+        let mut vm = Executor::init(&mut globals, "abi_encodings").unwrap();
+        let items: Vec<Value> = res.as_array_inner().iter().copied().collect();
+        let (re, frozen) = (items[0], items[1]);
+        let mut ctx = make_ctx(&mut vm, &mut globals, None, None);
+        let ctx = &mut ctx as *mut MrContext;
+        // SAFETY: a live context over this test's interpreter; every
+        // value is rooted by `$capi_keep`.
+        unsafe {
+            let failed = |ctx: *mut MrContext| {
+                let (vm, _) = parts(ctx);
+                assert!(vm.has_error());
+                vm.take_error();
+            };
+            // The new encoding is the last of `Encoding.list`.
+            let n = mr_enc_define_dummy(ctx, c"ABI-DUMMY".as_ptr());
+            assert_eq!(n as usize, parts(ctx).1.encoding_list().len() - 1);
+            let dummy = Encoding::try_from_str("abi-dummy").unwrap();
+            assert_eq!(dummy.name(), "ABI-DUMMY");
+            assert!(!dummy.is_ascii_compatible());
+            assert_eq!(mr_enc_define_dummy(ctx, c"abi-dummy".as_ptr()), -1);
+            failed(ctx);
+            assert_eq!(mr_enc_define_dummy(ctx, c"\xff".as_ptr()), -1);
+            failed(ctx);
+            // An alias answers the index of what it names.
+            assert_eq!(
+                mr_enc_alias(ctx, c"ABI-ALIAS".as_ptr(), c"ABI-DUMMY".as_ptr()),
+                n
+            );
+            assert_eq!(
+                mr_enc_alias(ctx, c"ABI-ALIAS2".as_ptr(), c"NO-SUCH".as_ptr()),
+                -1
+            );
+            assert!(!parts(ctx).0.has_error());
+            assert_eq!(
+                mr_enc_alias(ctx, c"abi-alias".as_ptr(), c"UTF-8".as_ptr()),
+                -2
+            );
+            failed(ctx);
+            assert_eq!(mr_enc_alias(ctx, c"\xff".as_ptr(), c"UTF-8".as_ptr()), -2);
+            failed(ctx);
+            // A Regexp takes an encoding; a frozen one refuses it.
+            assert_eq!(mr_str_set_enc(ctx, re.id(), c"ASCII-8BIT".as_ptr()), 0);
+            assert_eq!(re.as_regexp_inner().declared_encoding(), Encoding::Ascii8);
+            assert_eq!(
+                mr_str_set_enc(ctx, re.id(), c"NO-SUCH-ENCODING".as_ptr()),
+                -2
+            );
+            assert_eq!(mr_str_set_enc(ctx, frozen.id(), c"UTF-8".as_ptr()), -1);
+            failed(ctx);
+            // The 256th encoding is the last.
+            let mut i = 0;
+            loop {
+                let name = std::ffi::CString::new(format!("ABI-MANY-{i}")).unwrap();
+                if mr_enc_define_dummy(ctx, name.as_ptr()) < 0 {
+                    break;
+                }
+                i += 1;
+            }
+            failed(ctx);
+            assert_eq!(parts(ctx).1.encoding_list().len(), 256);
+        }
     }
 
     /// The table's String / call / global entries on the inputs the

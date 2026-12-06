@@ -1431,6 +1431,63 @@ pub(crate) const OTHER_ENC_NAMES: &[&str] = &[
     "ISO-2022-JP-KDDI",
 ];
 
+/// The dummy encodings defined at run time (`rb_define_dummy_encoding`
+/// from a C extension), as the [`Encoding::Other`] payloads after
+/// [`OTHER_ENC_NAMES`]'s: CRuby builds one as a replica of ASCII-8BIT
+/// flagged dummy, which is what an `Other` encoding is (raw bytes, not
+/// ASCII-compatible, the name preserved).
+///
+/// The table is per process, as an `Encoding`'s name is; which of these
+/// names an interpreter knows is its own `Encoding.list`
+/// (`Globals::encoding_list`). A name is added once and kept, so its
+/// payload stays the same for every interpreter that defines it.
+static DYNAMIC_DUMMY_NAMES: std::sync::RwLock<Vec<&'static str>> =
+    std::sync::RwLock::new(Vec::new());
+/// `DYNAMIC_DUMMY_NAMES.len()`, read without the lock: a name lookup
+/// that misses every static table asks it first, and it is nearly
+/// always 0.
+static DYNAMIC_DUMMY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The run-time dummy encoding named `name` (ASCII case ignored, as
+/// every encoding name lookup ignores it).
+pub(crate) fn dynamic_dummy_encoding(name: &str) -> Option<Encoding> {
+    if DYNAMIC_DUMMY_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    let names = DYNAMIC_DUMMY_NAMES.read().unwrap();
+    let i = names.iter().position(|n| n.eq_ignore_ascii_case(name))?;
+    Some(Encoding::Other((OTHER_ENC_NAMES.len() + i) as u8))
+}
+
+/// The run-time dummy encoding for `name`, added to the table when it
+/// is not there yet. `None` once the `u8` payload space is used up.
+pub(crate) fn define_dynamic_dummy_encoding(name: &str) -> Option<Encoding> {
+    if let Some(enc) = dynamic_dummy_encoding(name) {
+        return Some(enc);
+    }
+    let mut names = DYNAMIC_DUMMY_NAMES.write().unwrap();
+    let i = OTHER_ENC_NAMES.len() + names.len();
+    if i > u8::MAX as usize {
+        return None;
+    }
+    names.push(Box::leak(name.to_string().into_boxed_str()));
+    DYNAMIC_DUMMY_COUNT.store(names.len(), std::sync::atomic::Ordering::Release);
+    Some(Encoding::Other(i as u8))
+}
+
+/// `name` is a dummy encoding defined at run time.
+pub(crate) fn is_dynamic_dummy_name(name: &str) -> bool {
+    dynamic_dummy_encoding(name).is_some()
+}
+
+/// The name of an [`Encoding::Other`] payload.
+fn other_encoding_name(i: u8) -> &'static str {
+    match OTHER_ENC_NAMES.get(i as usize) {
+        Some(name) => name,
+        None => DYNAMIC_DUMMY_NAMES.read().unwrap()[i as usize - OTHER_ENC_NAMES.len()],
+    }
+}
+
 /// `(display name, `Encoding::<CONST>` suffix)` for
 /// [`Encoding::NamedByte`] variants — ASCII-compatible byte
 /// encodings monoruby name-preserves but has no native codec for.
@@ -2352,7 +2409,7 @@ impl Encoding {
     /// hyphenated forms users see in `Encoding#to_s`.
     pub fn name(self) -> &'static str {
         match self {
-            Encoding::Other(i) => OTHER_ENC_NAMES[i as usize],
+            Encoding::Other(i) => other_encoding_name(i),
             Encoding::NamedByte(i) => NAMED_BYTE_ENCODINGS[i as usize].0,
             Encoding::Ascii8 => "ASCII-8BIT",
             Encoding::Utf8(i) => UTF8_VARIANTS[i as usize].0,
@@ -2534,6 +2591,14 @@ impl Encoding {
     /// `init_encoding`'s constant table; unknown names raise
     /// `ArgumentError` matching CRuby.
     pub fn try_from_str(s: &str) -> Result<Self> {
+        match Self::try_from_static_name(s) {
+            Ok(enc) => Ok(enc),
+            // A dummy encoding an extension defined at run time.
+            Err(err) => dynamic_dummy_encoding(s).ok_or(err),
+        }
+    }
+
+    fn try_from_static_name(s: &str) -> Result<Self> {
         // CRuby resolves a name through `StringValueCStr`, so an
         // embedded NUL is rejected before any table is consulted, with
         // a message of its own.

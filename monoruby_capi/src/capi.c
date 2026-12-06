@@ -4974,7 +4974,13 @@ range_component_beg_len(VALUE b, VALUE e, int excl, long *begp, long *lenp, long
  * Encodings
  * --------------------------------------------------------------------- */
 
+/* By index: CRuby's index of an encoding is its position in
+ * `Encoding.list` (ASCII-8BIT, UTF-8 and US-ASCII are 0, 1 and 2), and
+ * the interpreter lists them in CRuby's order, so an extension sees the
+ * numbers it would see there. Filled as the encodings are first met;
+ * `enc_registered` lists the filled slots. */
 static rb_encoding *encodings[256];
+static int enc_registered[256];
 static int n_encodings;
 
 static const MrOnigApi *
@@ -4986,15 +4992,29 @@ enc_onig(void)
     return t;
 }
 
+/* The position of the encoding named `name` in `Encoding.list`. */
+static int
+enc_list_index(const char *name)
+{
+    VALUE enc = rb_funcall(rb_cEncoding, rb_intern("find"), 1, rb_str_new_cstr(name));
+    VALUE list = rb_funcall(rb_cEncoding, rb_intern("list"), 0);
+    VALUE idx = rb_funcall(list, rb_intern("index"), 1, enc);
+    return NIL_P(idx) ? -1 : NUM2INT(idx);
+}
+
 static rb_encoding *
 enc_register(const char *name)
 {
     for (int i = 0; i < n_encodings; i++) {
-        if (strcmp(encodings[i]->name, name) == 0)
-            return encodings[i];
+        rb_encoding *enc = encodings[enc_registered[i]];
+        if (strcmp(enc->name, name) == 0)
+            return enc;
     }
-    if (n_encodings == 256)
-        rb_raise(rb_eEncodingError, "too many encodings");
+    int idx = enc_list_index(name);
+    if (idx < 0 || idx >= 256)
+        rb_raise(rb_eArgError, "unknown encoding name - %s", name);
+    if (encodings[idx])
+        return encodings[idx];
     rb_encoding *enc = malloc(sizeof(rb_encoding));
     char *copy = malloc(strlen(name) + 1);
     if (!enc || !copy)
@@ -5004,8 +5024,9 @@ enc_register(const char *name)
      * the codec itself; only the name and the index are the layer's. */
     *enc = *(const OnigEncodingType *)enc_onig()->encoding(copy);
     enc->name = copy;
-    enc->ruby_encoding_index = n_encodings;
-    encodings[n_encodings++] = enc;
+    enc->ruby_encoding_index = idx;
+    encodings[idx] = enc;
+    enc_registered[n_encodings++] = idx;
     return enc;
 }
 
@@ -5222,9 +5243,15 @@ rb_encoding *
 rb_enc_from_index(int idx)
 {
     enc_init();
-    if (idx < 0 || idx >= n_encodings)
+    if (idx < 0 || idx >= 256)
         return NULL;
-    return encodings[idx];
+    if (encodings[idx])
+        return encodings[idx];
+    VALUE enc = rb_ary_entry(rb_funcall(rb_cEncoding, rb_intern("list"), 0), idx);
+    if (NIL_P(enc))
+        return NULL;
+    VALUE name = rb_funcall(enc, rb_intern("name"), 0);
+    return enc_register(StringValueCStr(name));
 }
 
 VALUE
@@ -5262,7 +5289,7 @@ rb_enc_associate(VALUE obj, rb_encoding *enc)
         if (!RB_TYPE_P(obj, T_REGEXP) && !RB_TYPE_P(obj, T_FILE) && !RB_TYPE_P(obj, T_DATA))
             rb_raise(rb_eArgError, "cannot set encoding on non-encoding capable object");
     }
-    if (HAVE_API(str_set_enc) && RB_TYPE_P(obj, T_STRING)) {
+    if (HAVE_API(str_set_enc) && (RB_TYPE_P(obj, T_STRING) || RB_TYPE_P(obj, T_REGEXP))) {
         int rc = api->str_set_enc(ctx(), M(obj), name);
         if (rc == 0)
             return obj;
@@ -7697,27 +7724,30 @@ rb_enc_nth(const char *p, const char *e, long nth, rb_encoding *enc)
     return (char *)(p > e ? e : p);
 }
 
-/* monoruby's encodings are a fixed set (string.rs `Encoding`), so an
- * extension cannot add one at run time. A name that already names an
- * encoding is refused as CRuby refuses it. */
+/* A replica of ASCII-8BIT flagged dummy, appended to `Encoding.list`
+ * (so its index is the list's last), as CRuby defines one. */
 int
 rb_define_dummy_encoding(const char *name)
 {
-    if (rb_enc_find_index(name) >= 0)
-        rb_raise(rb_eArgError, "encoding %s is already registered", name);
-    rb_raise(rb_eNotImpError, "rb_define_dummy_encoding() is not supported: monoruby cannot define an encoding at run time");
-    UNREACHABLE_RETURN(-1);
+    if (!HAVE_API(enc_define_dummy))
+        rb_raise(rb_eNotImpError, "rb_define_dummy_encoding() is not supported by this monoruby");
+    int idx = api->enc_define_dummy(ctx(), name);
+    if (idx < 0)
+        capi_unwind();
+    return idx;
 }
 
+/* CRuby's order: an alias that is already a name is an ArgumentError
+ * before `orig` is looked at, and an unknown `orig` is -1. */
 int
 rb_enc_alias(const char *alias, const char *orig)
 {
-    if (rb_enc_find_index(orig) < 0)
-        return -1;
-    if (rb_enc_find_index(alias) >= 0)
-        rb_raise(rb_eArgError, "encoding %s is already registered", alias);
-    rb_raise(rb_eNotImpError, "rb_enc_alias() is not supported: monoruby cannot add an encoding alias at run time");
-    UNREACHABLE_RETURN(-1);
+    if (!HAVE_API(enc_alias))
+        rb_raise(rb_eNotImpError, "rb_enc_alias() is not supported by this monoruby");
+    int idx = api->enc_alias(ctx(), alias, orig);
+    if (idx == -2)
+        capi_unwind();
+    return idx;
 }
 
 /* ---- ruby/util.h ------------------------------------------------------ */

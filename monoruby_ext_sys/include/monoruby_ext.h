@@ -246,7 +246,7 @@ struct MrApi {
     uint8_t *(*str_rptr)(MrContext *, MrValue v, size_t *len);   /* RSTRING_PTR: str_cptr, or a shared view's bytes in place */
     MrValue (*str_subseq)(MrContext *, MrValue v, int64_t beg, int64_t len); /* rb_str_subseq (clamped) */
     const char *(*str_enc_name)(MrContext *, MrValue v);             /* encoding name, one static pointer per encoding */
-    int     (*str_set_enc)(MrContext *, MrValue v, const char *name);  /* force_encoding: 0, -1 error, -2 unresolved */
+    int     (*str_set_enc)(MrContext *, MrValue v, const char *name);  /* force_encoding (a Regexp too): 0, -1 error, -2 unresolved */
     int     (*str_coderange)(MrContext *, MrValue v);  /* 1 7bit, 2 valid, 3 broken, -1 error */
     MrValue (*str_dup)(MrContext *, MrValue v);  /* rb_str_dup */
     int64_t (*str_capacity)(MrContext *, MrValue v);  /* rb_str_capacity, -1 error */
@@ -265,6 +265,8 @@ struct MrApi {
     int     (*ivar_set_sym)(MrContext *, MrValue obj, MrSym sym, MrValue v);  /* ivar_set with an interned name; -1 error */
     int     (*str_append)(MrContext *, MrValue dst, MrValue src);  /* rb_str_buf_append as String#<<, no dispatch; -1 error */
     MrValue (*bytes_new_uninit)(MrContext *, size_t len);  /* rb_str_new(NULL, len): contents unspecified, room for the NUL */
+    int     (*enc_define_dummy)(MrContext *, const char *name);  /* rb_define_dummy_encoding: the index; -1 error */
+    int     (*enc_alias)(MrContext *, const char *alias, const char *orig);  /* rb_enc_alias: orig's index; -1 orig unknown, -2 error */
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

@@ -567,6 +567,13 @@ pub struct Globals {
     /// `Encoding`, memoized on first use — the reverse of the above,
     /// resolved through the constant table once instead of per call.
     encoding_objects: HashMap<crate::value::rvalue::Encoding, Value>,
+    /// `Encoding.list`: every encoding object, in CRuby's order, whose
+    /// position is the encoding's index (`rb_enc_to_index`). The
+    /// encodings an extension defines at run time are appended.
+    encoding_list: Vec<Value>,
+    /// The aliases an extension added at run time (`rb_enc_alias`), as
+    /// `(alias, canonical name)`.
+    encoding_aliases: Vec<(String, String)>,
     /// library directries.
     load_path: Value,
     /// `lib/` directories of the host's installed (non-default) gems,
@@ -1009,6 +1016,9 @@ impl alloc::GC<RValue> for Globals {
         for v in &self.encoding_object_roots {
             v.mark(alloc);
         }
+        for v in &self.encoding_list {
+            v.mark(alloc);
+        }
         // The argv array and the bound ARGF object outlive any
         // reassignment of the `ARGV` / `ARGF` constants, so from then on
         // they are reachable only from here.
@@ -1282,6 +1292,8 @@ impl Globals {
             encoding_of_object: HashMap::default(),
             encoding_object_roots: vec![],
             encoding_objects: HashMap::default(),
+            encoding_list: vec![],
+            encoding_aliases: vec![],
             load_path: Value::array_empty(),
             gem_lib_dirs: vec![],
             random: Box::new(Prng::new()),
@@ -2752,6 +2764,24 @@ impl Globals {
 
     pub(crate) fn cache_encoding_object(&mut self, enc: crate::value::rvalue::Encoding, obj: Value) {
         self.encoding_objects.insert(enc, obj);
+    }
+
+    /// `Encoding.list`, in index order.
+    pub(crate) fn encoding_list(&self) -> &[Value] {
+        &self.encoding_list
+    }
+
+    pub(crate) fn push_encoding(&mut self, obj: Value) {
+        self.encoding_list.push(obj);
+    }
+
+    /// The aliases added at run time, as `(alias, canonical name)`.
+    pub(crate) fn encoding_aliases(&self) -> &[(String, String)] {
+        &self.encoding_aliases
+    }
+
+    pub(crate) fn add_encoding_alias(&mut self, alias: String, canonical: String) {
+        self.encoding_aliases.push((alias, canonical));
     }
 }
 
