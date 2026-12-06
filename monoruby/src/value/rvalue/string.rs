@@ -4219,6 +4219,16 @@ impl RStringInner {
     /// requires — clearing the code range on every read would rescan
     /// the whole string at the next regexp match (strscan).
     pub(crate) fn c_str_ptr_read(&mut self) -> (*mut u8, usize) {
+        if self.content.is_shared() {
+            // Detach with the terminator's byte already there, rather than
+            // copying at the exact length and growing the copy at once.
+            let bytes = self.content.as_slice();
+            let mut owned = SmallVec::with_capacity(bytes.len() + 1);
+            owned.extend_from_slice(bytes);
+            // Plain assignment: the old value is shared, so RStringInner's
+            // Drop has nothing to release for it.
+            self.content = StringContent::from_owned(owned);
+        }
         let buf = self.owned_mut();
         buf.reserve(1);
         let len = buf.len();
@@ -5703,10 +5713,12 @@ pub(crate) fn check_string_not_modified(recv: Value, expected_len: usize) -> Res
 /// * already a sharer  → its existing root.
 /// * frozen            → `parent` is its own root (the buffer can
 ///   never be reallocated; chilled strings are mutable-with-warning
-///   and do NOT qualify).
-/// * mutable + spilled → move the buffer into a fresh hidden frozen
-///   root and turn `parent` into the first sharer; later mutations of
-///   `parent` copy-on-write via `owned_mut`.
+///   and do NOT qualify), provided its buffer has a spare byte for the
+///   NUL `RSTRING_PTR` keeps after the bytes (#2410).
+/// * mutable + spilled, or frozen with an exact-fit buffer → move the
+///   buffer into a fresh hidden frozen root and turn `parent` into the
+///   first sharer; later mutations of `parent` copy-on-write via
+///   `owned_mut`.
 ///
 /// The caller must guarantee `parent` is a spilled-or-shared String.
 ///
@@ -5765,12 +5777,23 @@ fn ensure_shared_root(parent: &mut Value, grow: bool) -> (Value, *const u8) {
             let sc = unsafe { inner.content.shared };
             return (sc.root, sc.ptr);
         }
-        if parent.is_frozen() {
+        // A frozen string serves as its own root, unless its buffer has
+        // no spare byte for the NUL `RSTRING_PTR` writes after the bytes
+        // (#2410): handing it to C would then grow the buffer and move it
+        // out from under its views. Such a buffer moves to a hidden root
+        // like a mutable string's (the address stays, so a `&str` a Rust
+        // caller holds into it stays valid), the string becomes a view of
+        // it, and `RSTRING_PTR` copies the string out once (`c_rptr`).
+        // A literal's template (`grow`) gets the byte instead: nothing
+        // borrows it and nothing views it yet.
+        if parent.is_frozen()
+            && (!inner.owned_spilled() || grow || inner.owned_capacity() > inner.len())
+        {
             if inner.owned_spilled() {
                 // SAFETY: tag-discriminated; `owned` is the live variant.
                 terminate_root(
                     unsafe { &mut parent.as_rstring_inner_mut().content.owned },
-                    false,
+                    grow,
                 );
             }
             return (*parent, parent.as_rstring_inner().as_ptr());
@@ -9335,18 +9358,81 @@ mod shared_string_tests {
         let _ = &mut parent2;
     }
 
+    /// A frozen String of `src`'s bytes whose buffer holds `spare` bytes
+    /// past them.
+    fn frozen_string_with_spare(src: &[u8], spare: usize) -> Value {
+        let mut bytes = Vec::with_capacity(src.len() + spare);
+        bytes.extend_from_slice(src);
+        if spare == 0 {
+            bytes = bytes.into_boxed_slice().into_vec();
+        }
+        let mut s = Value::string_from_inner(RStringInner::from(
+            SmallVec::from_vec(bytes),
+            Encoding::Ascii8,
+            CodeRange::Valid,
+        ));
+        assert_eq!(s.as_rstring_inner().owned_capacity(), src.len() + spare);
+        s.set_frozen();
+        s
+    }
+
     #[test]
     fn frozen_parent_is_its_own_root() {
         let _globals = Globals::new_test();
-        let src: String = ('0'..='9').cycle().take(120).collect();
-        let mut parent = Value::string(src.clone());
-        parent.set_frozen();
+        let src: Vec<u8> = (b'0'..=b'9').cycle().take(120).collect();
+        let parent = frozen_string_with_spare(&src, 8);
         let child = string_substring(parent, 0, 100);
         assert!(child.as_rstring_inner().is_shared());
         // No hidden root was created: the frozen parent serves directly.
         assert_eq!(child.as_rstring_inner().shared_root(), Some(parent));
         assert!(!parent.as_rstring_inner().is_shared());
-        assert_eq!(child.as_rstring_inner().as_bytes(), &src.as_bytes()[0..100]);
+        assert_eq!(child.as_rstring_inner().as_bytes(), &src[0..100]);
+    }
+
+    /// #2410: a frozen String whose buffer has no room for the NUL is not
+    /// made the root of its slices, since `RSTRING_PTR` would grow (and
+    /// move) the buffer under them. The buffer moves to a hidden root at
+    /// the same address, and the string becomes a view of it.
+    #[test]
+    fn frozen_exact_fit_parent_gets_a_hidden_root() {
+        let _globals = Globals::new_test();
+        let src: Vec<u8> = (b'a'..=b'z').cycle().take(128).collect();
+        let mut parent = frozen_string_with_spare(&src, 0);
+        let addr = parent.as_rstring_inner().as_ptr();
+        let mut child = string_substring(parent, 64, 128);
+        let root = child.as_rstring_inner().shared_root().unwrap();
+        assert_ne!(root, parent);
+        assert!(parent.is_frozen());
+        assert_eq!(parent.as_rstring_inner().shared_root(), Some(root));
+        assert_eq!(root.as_rstring_inner().as_ptr(), addr);
+        assert_eq!(parent.as_rstring_inner().as_ptr(), addr);
+        assert_eq!(child.as_rstring_inner().as_ptr(), unsafe { addr.add(64) });
+
+        // RSTRING_PTR of the parent copies it out, terminated; the root
+        // and the slice keep the old buffer.
+        let (p, n) = parent.as_rstring_inner_mut().c_rptr();
+        assert_eq!(n, 128);
+        assert_ne!(p as *const u8, addr);
+        assert_eq!(unsafe { *p.add(n) }, 0);
+        assert_eq!(unsafe { std::slice::from_raw_parts(p, n) }, &src[..]);
+        assert!(!parent.as_rstring_inner().is_shared());
+        assert_eq!(root.as_rstring_inner().as_ptr(), addr);
+        assert_eq!(child.as_rstring_inner().as_ptr(), unsafe { addr.add(64) });
+        assert_eq!(child.as_rstring_inner().as_bytes(), &src[64..128]);
+        // ...once: the copy has the spare byte, so the parent is its own
+        // root from here on, and its pointer stays.
+        let (p2, _) = parent.as_rstring_inner_mut().c_rptr();
+        assert_eq!(p2, p);
+        let child2 = string_substring(parent, 10, 100);
+        assert_eq!(child2.as_rstring_inner().shared_root(), Some(parent));
+        let (p3, _) = parent.as_rstring_inner_mut().c_rptr();
+        assert_eq!(p3, p);
+
+        // The slice ends where the exact-fit root ends: copied out too.
+        let (q, m) = child.as_rstring_inner_mut().c_rptr();
+        assert_eq!(m, 64);
+        assert_eq!(unsafe { *q.add(m) }, 0);
+        assert_eq!(unsafe { std::slice::from_raw_parts(q, m) }, &src[64..128]);
     }
 
     #[test]

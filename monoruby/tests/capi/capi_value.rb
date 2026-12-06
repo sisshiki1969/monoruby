@@ -187,3 +187,11 @@ p V.nul_after(vl), V.nul_after(vl[4, 40]), V.nul_after(vl[4..]), vl
 vz = "a" * 50 + "\0" + "b" * 50
 vg = +""; 4.times { vg << "g" * 30 }; vg.freeze
 p V.nul_after(vz[0, 50]), V.nul_after(vz[51, 50]), V.nul_after(vg[2, 60]), V.nul_after(vg[2..]), V.ptr_stable(vg[1..])
+# RSTRING_PTR of a frozen string whose buffer has no spare byte does not
+# move the buffer its slices view (#2410)
+vx = ("q" * 64 + "r" * 64).freeze
+vy = vx.byteslice(64, 64)
+p V.nul_after(vx), V.nul_after(vx), V.ptr_stable(vx)
+GC.start
+vw = "z" * 200
+p vy == "r" * 64, vy[0, 8], vx.byteslice(0, 64) == "q" * 64, vw.size
