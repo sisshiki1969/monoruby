@@ -267,3 +267,82 @@ fn default_gems_without_a_host_gem_path() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// monoruby with no host CRuby's gem directory to take bundler from: the
+/// vendored bundler is used, and it reads data files next to its Ruby
+/// code. `bin/vendor-ruby-stdlib` used to copy only `*.rb`, so `bundle
+/// init` (and `bundle binstubs`, `bundle gem`) failed with ENOENT on
+/// `bundler/templates/…` (#2352). And a default gem's executable is found
+/// under Bundler: the default gems' stubs used to point into monoruby's
+/// own gem home (`Gem.default_dir`), so a binstub of `erb` raised
+/// LoadError (#2382).
+#[test]
+fn vendored_bundler_without_a_host_gem_path() {
+    let dir =
+        std::env::temp_dir().join(format!("monoruby-vendored-bundler-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (home, gems, app) = (dir.join("home"), dir.join("gems"), dir.join("app"));
+    for d in [&home, &gems, &app] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let run = |code: &str, args: &[&str]| {
+        let out = monoruby()
+            .current_dir(&app)
+            .env("HOME", &home)
+            .env("GEM_HOME", &gems)
+            .env("GEM_PATH", &gems)
+            .env_remove("MONORUBY_GEM_PATH")
+            .env_remove("MONORUBY_HOST_GEM_PATH")
+            .env_remove("BUNDLE_GEMFILE")
+            .env_remove("BUNDLER_SETUP")
+            .arg("-e")
+            .arg(code)
+            .args(args)
+            .output()
+            .expect("failed to spawn monoruby");
+        assert!(
+            out.status.success(),
+            "monoruby exited with {:?}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    // `bundle init` renders bundler/templates/Gemfile.
+    run(r#"load Gem.bin_path("bundler", "bundle")"#, &["init"]);
+    let gemfile = std::fs::read_to_string(app.join("Gemfile")).unwrap();
+    assert!(
+        gemfile.contains(r#"source "https://rubygems.org""#),
+        "{gemfile}"
+    );
+    // The other data files the vendored stdlib carries.
+    assert_eq!(
+        run(
+            r#"lib = File.dirname($LOAD_PATH.resolve_feature_path("bundler")[1])
+               p %w[templates/Executable templates/newgem/Gemfile.tt man/bundle-install.1].map { File.file?(File.join(lib, "bundler", _1)) }
+               require "rubygems/request"
+               p Gem::Request.get_cert_files.map { File.basename(_1) }"#,
+            &[],
+        )
+        .trim(),
+        "[true, true, true]\n[\"GlobalSign.pem\"]"
+    );
+    // A default gem's executable, under Bundler.
+    std::fs::write(
+        app.join("Gemfile"),
+        "source \"https://rubygems.org\"\ngem \"erb\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            r#"require "bundler/setup"
+               spec = Gem.loaded_specs["erb"]
+               p spec.default_gem?, File.file?(Gem.bin_path("erb", "erb")), File.directory?(spec.full_gem_path)"#,
+            &[],
+        )
+        .trim(),
+        "true\ntrue\ntrue"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
