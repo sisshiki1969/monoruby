@@ -62,3 +62,59 @@ fn rbconfig_native_suffixes_match_the_host() {
     };
     assert_eq!(got, expected, "DLEXT,SOEXT for this host");
 }
+
+// #2354: the vendored rbconfig.rb expands every key from the snapshot's
+// prefix when it loads; startup.rb resets the base keys, and everything
+// derived from them (`sitelibdir`, `sitearchdir`, `vendorlibdir`,
+// `includedir`, MAKEFILE_CONFIG's `prefix`, ...) must follow, as it does
+// on CRuby — `sitelibdir` / `sitearchdir` are in `$LOAD_PATH`.
+#[test]
+fn rbconfig_derived_dirs_follow_the_base_keys() {
+    monoruby::tests::run_test_once(
+        r##"
+        require "rbconfig"
+        c = RbConfig::CONFIG
+        mk = RbConfig::MAKEFILE_CONFIG
+        [c["sitelibdir"] == "#{c["sitedir"]}/#{c["ruby_version"]}",
+         c["sitearchdir"] == "#{c["sitelibdir"]}/#{c["sitearch"]}",
+         c["vendorlibdir"] == "#{c["vendordir"]}/#{c["ruby_version"]}",
+         c["vendorarchdir"] == "#{c["vendorlibdir"]}/#{c["sitearch"]}",
+         c["includedir"] == "#{c["prefix"]}/include",
+         c["archincludedir"] == "#{c["includedir"]}/#{c["arch"]}",
+         c["datadir"] == "#{c["prefix"]}/share",
+         c["archlibdir"] == "#{c["libdir"]}/#{c["arch"]}",
+         c["rubyarchprefix"] == "#{c["rubylibprefix"]}/#{c["arch"]}",
+         c["RUBY_EXEC_PREFIX"] == c["exec_prefix"],
+         mk["prefix"] == c["prefix"],
+         RbConfig.expand(mk["sitearchdir"].dup) == c["sitearchdir"],
+         $LOAD_PATH.include?(c["sitelibdir"]),
+         $LOAD_PATH.include?(c["sitearchdir"])]
+        "##,
+    );
+}
+
+// #2354: with no host CRuby, the gem-prelude tail of `$LOAD_PATH` carries
+// no `<install root>/lib/ruby/<api>` (a directory that does not exist:
+// monoruby's own library is `<root>/lib`), and the site directories are
+// the install root's.
+#[test]
+fn rbconfig_no_host_load_path_tail() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_monoruby"))
+        .env("MONORUBY_GEM_PATH", "")
+        .env_remove("GEM_PATH")
+        .env_remove("MONORUBY_HOST_GEM_PATH")
+        .env_remove("MONORUBY_HOST_RUBYLIBPREFIX")
+        .env_remove("MONORUBY_HOST_RUBY_API_VERSION")
+        .arg("--disable=gems")
+        .arg("-e")
+        .arg(
+            r##"c = RbConfig::CONFIG
+            bogus = "#{c["rubylibdir"]}/ruby/#{c["ruby_version"]}"
+            print [!$LOAD_PATH.include?(bogus) && !$LOAD_PATH.include?("#{bogus}/#{c["arch"]}"),
+                   c["sitelibdir"].start_with?(c["rubylibprefix"])].inspect"##,
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[true, true]");
+}

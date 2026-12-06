@@ -1466,8 +1466,12 @@ rb_yield_values2(int argc, const VALUE *argv)
 {
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
     MrValue r = api->yield_block(saved->ctx, saved->block, argc, mr_args(argc, argv, small));
     capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
     return check(r);
 }
 
@@ -1543,8 +1547,12 @@ rb_proc_call_with_block(VALUE proc, int argc, const VALUE *argv, VALUE passed_pr
         return rb_funcall_with_block(proc, rb_intern("call"), argc, argv, passed_proc);
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
     MrValue r = api->proc_call(saved->ctx, M(proc), argc, mr_args(argc, argv, small));
     capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
     return check(r);
 }
 
@@ -6089,8 +6097,12 @@ rb_call_super(int argc, const VALUE *argv)
 {
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
     MrValue r = api->call_super(saved->ctx, argc, mr_args(argc, argv, small), saved->block);
     capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
     return check(r);
 }
 
@@ -6246,9 +6258,13 @@ rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func
     VALUE proc = block_proc_new(bl_proc, data2, current_block_proc());
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
     MrValue r = api->funcall_sym(saved->ctx, M(obj), (MrSym)mid, argc,
                                  mr_args(argc, argv, small), M(proc));
     capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
     return iterate_call(r);
 }
 
@@ -8928,6 +8944,20 @@ io_sync_out(struct capi_io *e)
         consumed = 0;
     if (e->fptr.fd == e->fd0 && e->fptr.mode == e->mode0 && consumed == 0)
         return 0;
+    if (e->fptr.fd == e->fd0) {
+        /* The extension kept the descriptor. If the object no longer has
+         * it -- Ruby code closed or reopened the IO since the last sync,
+         * on a path that did not refresh this struct -- the object's state
+         * wins: writing the stale descriptor back would attach a closed
+         * (or by now reused) fd to it (#2358). */
+        MrIoState st;
+        if (api->io_state(ctx(), M(e->obj), &st) != 0)
+            return -1;
+        if (st.fd != e->fd0) {
+            io_fill(e, &st);
+            return 0;
+        }
+    }
     if (api->io_update(ctx(), M(e->obj), e->fptr.fd, e->fptr.mode, (size_t)consumed) != 0)
         return -1;
     return io_sync_in(e);
