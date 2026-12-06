@@ -1352,7 +1352,7 @@ impl Executor {
         let res = self.warned(globals, res)?;
         let fid = bytecodegen::bytecode_compile_script(globals, res);
         let fid = self.flush_compile_warnings_with(globals, fid)?;
-        self.script_compiled(globals)?;
+        self.script_compiled(globals, fid)?;
         if let Some(iseq) = globals.store.iseq_mut(fid) {
             iseq.set_lexical_context(vec![wrap.id()]);
         }
@@ -1391,7 +1391,7 @@ impl Executor {
         // A file `require` / `load` runs; not one the embedder hands
         // over (`exec_script`).
         if loaded {
-            self.script_compiled(globals)?;
+            self.script_compiled(globals, fid)?;
         }
         self.eval_toplevel(globals, fid)
     }
@@ -1399,10 +1399,10 @@ impl Executor {
     /// `:script_compiled` for a file `require` / `load` has compiled and
     /// is about to run (`TracePoint#eval_script` is nil for one).
     #[inline]
-    fn script_compiled(&mut self, globals: &mut Globals) -> Result<()> {
+    fn script_compiled(&mut self, globals: &mut Globals, fid: FuncId) -> Result<()> {
         use crate::builtins::tracepoint;
         if globals.trace.events & tracepoint::event::SCRIPT_COMPILED != 0 {
-            tracepoint::script_compiled(self, globals, Value::nil())
+            tracepoint::script_compiled(self, globals, Value::nil(), Some(fid))
         } else {
             Ok(())
         }
@@ -2059,6 +2059,9 @@ impl Executor {
                 "/did_you_mean/core_ext/name_error.rb",
                 "monoruby_hooks/did_you_mean.rb",
             ),
+            // The debug gem's instruction sequences, which its debug.so
+            // provides only on CRuby (`monoruby_hooks/debug_session.rb`).
+            ("/debug/session.rb", "monoruby_hooks/debug_session.rb"),
         ];
         for (suffix, feature) in LOAD_HOOKS {
             if path.to_str().is_some_and(|p| p.ends_with(suffix)) {
@@ -4172,6 +4175,15 @@ impl Executor {
     /// [`Self::hook_sites`].
     pub(crate) fn hook_site(&self) -> Option<&HookSite> {
         self.hook_sites.last()
+    }
+
+    /// Run *f* with *site* as the innermost hook site (see
+    /// [`Self::hook_sites`]).
+    pub(crate) fn with_hook_site<T>(&mut self, site: HookSite, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.hook_sites.push(site);
+        let res = f(self);
+        self.hook_sites.pop();
+        res
     }
 
     /// Register a singleton method and invoke the singleton_method_added hook.

@@ -1232,7 +1232,7 @@ fn class_eval(
         // a source that does not compile.
         let fid = vm.flush_compile_warnings_with(globals, fid)?;
         if let Some(script) = script {
-            super::tracepoint::script_compiled(vm, globals, script)?;
+            super::tracepoint::script_compiled(vm, globals, script, Some(fid))?;
         }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
         // class_eval "..." string form: runtime-only push, just like

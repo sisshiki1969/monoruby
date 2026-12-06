@@ -136,9 +136,28 @@ t_bindings(VALUE self)
     return rb_debug_inspector_open(collect_bindings, NULL);
 }
 
-/* `[label, self, class, has a binding]` of every frame, and first the
- * instruction sequence of the innermost one, a C frame: nil. (A Ruby
- * frame has one in CRuby and none in monoruby.) */
+/* Not in a public header: debug.gem declares them itself, to turn a
+ * frame's instruction sequence into its file. */
+typedef struct rb_iseq_struct rb_iseq_t;
+const rb_iseq_t *rb_iseqw_to_iseq(VALUE iseqw);
+VALUE rb_iseq_realpath(const rb_iseq_t *iseq);
+
+/* What a frame's instruction sequence says: nil for a C frame, else
+ * `[label, first_lineno, file name]`, the file name through
+ * `rb_iseq_realpath` as debug.gem reads it. */
+static VALUE
+iseq_summary(VALUE iseq)
+{
+    if (NIL_P(iseq)) return Qnil;
+    VALUE realpath = rb_iseq_realpath(rb_iseqw_to_iseq(iseq));
+    return rb_ary_new_from_args(3, rb_funcall(iseq, rb_intern("label"), 0),
+                                rb_funcall(iseq, rb_intern("first_lineno"), 0),
+                                rb_funcall(rb_cFile, rb_intern("basename"), 1, realpath));
+}
+
+/* `[label, self, class, has a binding, instruction sequence]` of every
+ * frame, and first the instruction sequence of the innermost one, a C
+ * frame: nil. */
 static VALUE
 inspect_frames(const rb_debug_inspector_t *dc, void *data)
 {
@@ -153,6 +172,7 @@ inspect_frames(const rb_debug_inspector_t *dc, void *data)
         rb_ary_push(entry, rb_debug_inspector_frame_self_get(dc, i));
         rb_ary_push(entry, rb_debug_inspector_frame_class_get(dc, i));
         rb_ary_push(entry, NIL_P(rb_debug_inspector_frame_binding_get(dc, i)) ? Qfalse : Qtrue);
+        rb_ary_push(entry, iseq_summary(rb_debug_inspector_frame_iseq_get(dc, i)));
         rb_ary_push(frames, entry);
     }
     return frames;

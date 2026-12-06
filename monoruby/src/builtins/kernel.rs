@@ -4140,7 +4140,7 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
         vm.flush_compile_warnings_with(globals, compiled)
             .map_err(downgrade_eval_fatal)?;
         if let Some(script) = script {
-            tracepoint::script_compiled(vm, globals, script)?;
+            tracepoint::script_compiled(vm, globals, script, binding.func_id())?;
         }
         vm.invoke_binding(globals, binding.binding().unwrap())
     } else {
@@ -4151,7 +4151,7 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
             .flush_compile_warnings_with(globals, fid)
             .map_err(downgrade_eval_fatal)?;
         if let Some(script) = script {
-            tracepoint::script_compiled(vm, globals, script)?;
+            tracepoint::script_compiled(vm, globals, script, Some(fid))?;
         }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
         // Isolate the eval's cref so toggles like `module_function`,

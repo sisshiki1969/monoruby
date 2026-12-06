@@ -109,7 +109,11 @@ class TracePoint
         end
       end
     end
-    ::Kernel.__tp_enable(self, @__events, @__proc, target_thread, target, target_line)
+    if ::TracePoint::InstructionSequence === target
+      ::Kernel.__tp_enable(self, @__events, @__proc, target_thread, nil, target_line, target.__id)
+    else
+      ::Kernel.__tp_enable(self, @__events, @__proc, target_thread, target, target_line, nil)
+    end
     @__thread = target_thread
     @__targeted = !target.nil?
     return previous unless blk
@@ -129,7 +133,7 @@ class TracePoint
     begin
       yield
     ensure
-      ::Kernel.__tp_enable(self, @__events, @__proc, nil, nil, nil) if previous
+      ::Kernel.__tp_enable(self, @__events, @__proc, nil, nil, nil, nil) if previous
     end
   end
 
@@ -200,7 +204,8 @@ class TracePoint
   end
 
   def instruction_sequence
-    ::Kernel.__tp_attr(:instruction_sequence)
+    id = ::Kernel.__tp_attr(:instruction_sequence)
+    id && InstructionSequence.__of_id(id)
   end
 
   private
@@ -217,5 +222,118 @@ class TracePoint
     @__thread = nil
     @__targeted = false
     ::Kernel.__tp_disable(self)
+  end
+end
+
+#
+# A compiled body: what CRuby's `RubyVM::InstructionSequence` is to a
+# debugger, over the primitives of src/builtins/iseq.rs. monoruby has no
+# `RubyVM` (libraries take it to mean CRuby's VM), so this is reached
+# through `TracePoint#instruction_sequence`, the debug inspector
+# (`rb_debug_inspector_frame_iseq_get`), `.of`, and `ObjectSpace.each_iseq`
+# once the debug gem is loaded (`monoruby_hooks/debug_breakpoint.rb`).
+#
+# What is here is what a debugger asks of one: where it is, what is in
+# it, and the lines a `TracePoint` can be enabled on in it
+# (`traceable_lines_norec`, which the debug gem otherwise works out of
+# `RubyVM::InstructionSequence#to_a`). There is no bytecode to show:
+# `#to_a`, `#disasm` and compiling are not offered. One object stands for
+# a body, as CRuby has one per iseq.
+#
+class TracePoint::InstructionSequence
+  @__cache = ::ObjectSpace::WeakMap.new
+
+  class << self
+    undef_method :new
+    undef_method :allocate
+
+    # The body of the Proc, Method or UnboundMethod *body*: nil for a
+    # native one.
+    def of(body)
+      id = ::Kernel.__iseq_of(body)
+      id && __of_id(id)
+    end
+
+    # Every body there is, in the order they were compiled.
+    def __each
+      ::Kernel.__iseq_ids.each { |id| yield __of_id(id) }
+      nil
+    end
+
+    def __of_id(id)
+      @__cache[id] ||= __allocate_for(id)
+    end
+
+    private
+
+    def __allocate_for(id)
+      iseq = ::Class.instance_method(:allocate).bind_call(self)
+      iseq.__send__(:__setup, id)
+      iseq
+    end
+  end
+
+  def __id = @__id
+
+  def path = __info[0]
+  def absolute_path = __info[1]
+  def label = __info[2]
+  def base_label = __info[3]
+  def first_lineno = __info[9]
+  def first_line = __info[4]
+  def last_line = __info[6]
+  def type = __info[8]
+
+  # `[first_lineno, first_column, last_lineno, last_column]`.
+  def code_location = __info[4, 4]
+
+  def each_child
+    return to_enum(:each_child) unless block_given?
+    ::Kernel.__iseq_children(@__id).each { |id| yield ::TracePoint::InstructionSequence.__of_id(id) }
+    self
+  end
+
+  # The names of the parameters, `*` / `**` / `&` of anonymous ones left
+  # out (the debug gem's `iseq_parameters_symbols`).
+  def parameters_symbols
+    ::Kernel.__iseq_params(@__id).filter_map do |param|
+      name = param[1]
+      name if name && name != :* && name != :** && name != :&
+    end
+  end
+
+  # Adds to *lines* (line => events) the events this body can raise,
+  # each line's last first, as the debug gem reads them out of
+  # `RubyVM::InstructionSequence#to_a`.
+  def traceable_lines_norec(lines)
+    events = ::Kernel.__iseq_events(@__id)
+    i = 0
+    while i < events.size
+      line = events[i]
+      lines[line] = [events[i + 1], *lines[line]]
+      i += 2
+    end
+    lines
+  end
+
+  def traceable_lines_rec(lines)
+    each_child { |child| child.traceable_lines_rec(lines) }
+    traceable_lines_norec(lines)
+  end
+
+  def inspect
+    "<#{__builtin_class_name(self)}:#{label}@#{path}:#{first_lineno}>"
+  end
+  alias to_s inspect
+
+  private
+
+  def __setup(id)
+    @__id = id
+    @__info = nil
+  end
+
+  def __info
+    @__info ||= ::Kernel.__iseq_info(@__id)
   end
 end

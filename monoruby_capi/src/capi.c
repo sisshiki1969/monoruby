@@ -12523,8 +12523,8 @@ TRACEARG_ATTR(object)
 
 /*
  * The frames of the current thread, innermost first: `locations` is
- * `caller_locations(0)` and `frames` one `[self, class, binding]` per
- * entry of it (`Kernel.__debug_frames`). Both are taken when the
+ * `caller_locations(0)` and `frames` one `[self, class, binding, iseq]`
+ * per entry of it (`Kernel.__debug_frames`). Both are taken when the
  * inspector is opened, as CRuby collects its bindings then.
  */
 struct rb_debug_inspector_struct {
@@ -12574,11 +12574,41 @@ rb_debug_inspector_frame_binding_get(const rb_debug_inspector_t *dc, long index)
     return inspector_frame(dc, index, 2);
 }
 
+/* The frame's body as a `TracePoint::InstructionSequence` (monoruby has
+ * no RubyVM::InstructionSequence); nil for a C frame. */
 VALUE
 rb_debug_inspector_frame_iseq_get(const rb_debug_inspector_t *dc, long index)
 {
-    inspector_frame(dc, index, 0);
-    return Qnil;
+    VALUE id = inspector_frame(dc, index, 3);
+    if (NIL_P(id)) return Qnil;
+    VALUE klass = rb_path2class("TracePoint::InstructionSequence");
+    return rb_funcall(klass, rb_intern("__of_id"), 1, id);
+}
+
+/* debug.gem's non-MRI build turns a frame's iseq into its realpath
+ * through these two. An "rb_iseq_t *" here is the handle object itself
+ * (a TracePoint::InstructionSequence, cached per iseq, so it stays the
+ * same object while the frame lives). */
+typedef struct rb_iseq_struct rb_iseq_t;
+
+const rb_iseq_t *
+rb_iseqw_to_iseq(VALUE iseqw)
+{
+    return (const rb_iseq_t *)iseqw;
+}
+
+VALUE
+rb_iseq_realpath(const rb_iseq_t *iseq)
+{
+    if (iseq == NULL) return Qnil;
+    return rb_funcall((VALUE)iseq, rb_intern("absolute_path"), 0);
+}
+
+VALUE
+rb_iseq_path(const rb_iseq_t *iseq)
+{
+    if (iseq == NULL) return Qnil;
+    return rb_funcall((VALUE)iseq, rb_intern("path"), 0);
 }
 
 /* How deep the frame is, counted from the outermost one: only what two
