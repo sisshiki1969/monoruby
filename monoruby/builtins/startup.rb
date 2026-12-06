@@ -185,17 +185,12 @@ if host_rubylibprefix && !host_rubylibprefix.empty? && ruby_api_version && !ruby
   RbConfig::CONFIG['ENABLE_SHARED']  = 'yes' if host_configured
 end
 
-# The Unicode version RbConfig reports is the one the *regexp engine's*
-# property tables were generated from (CRuby: Onigmo's enc/unicode). The
-# vendored rbconfig snapshot carries the host CRuby's value, but the Onigmo
-# monoruby bundles ships the Unicode 12.1 tables — it knows
-# `\p{Emoji_Presentation}` but not the later property aliases
-# (`\p{EPres}`, `\p{ExtPict}`, …). Report the bundled tables' version so
-# gems that pick "native" regexps by version (unicode-emoji,
-# unicode-display_width) fall back to their portable tables instead of
-# tripping over an unknown property name at load.
-RbConfig::CONFIG['UNICODE_VERSION'] = '12.1.0'
-RbConfig::CONFIG['UNICODE_EMOJI_VERSION'] = '12.1'
+# RbConfig's UNICODE_VERSION / UNICODE_EMOJI_VERSION are the versions the
+# *regexp engine's* property tables were generated from (CRuby: Onigmo's
+# enc/unicode/<version>/). The vendored rbconfig snapshot's values stand:
+# the Onigmo monoruby bundles compiles CRuby's own tables of the pinned
+# release (`onigmo_regex::UNICODE_VERSION`, checked against the snapshot
+# by the `rbconfig_unicode_version_is_the_engines` test).
 
 # Everything else the vendored rbconfig.rb expanded from the snapshot's
 # prefix at load time -- `sitelibdir` / `sitearchdir` (which go into
