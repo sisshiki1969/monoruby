@@ -118,3 +118,44 @@ fn rbconfig_no_host_load_path_tail() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "[true, true]");
 }
+
+// #2401: `archdir` (= `rubyarchdir`) is the directory the standard
+// library's C extensions are in, as on CRuby (ruby/spec looks for
+// `etc.<DLEXT>` there), and it is on `$LOAD_PATH`.
+#[test]
+fn rbconfig_archdir_holds_the_c_extensions() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_monoruby"))
+        .arg("--disable=gems")
+        .arg("-e")
+        .arg(
+            r##"c = RbConfig::CONFIG
+            a = c["archdir"]
+            print [a == c["rubyarchdir"], File.directory?(a),
+                   File.exist?("#{a}/etc.#{c["DLEXT"]}"),
+                   $LOAD_PATH.include?(a),
+                   $LOAD_PATH.resolve_feature_path("etc")[1] == "#{a}/etc.#{c["DLEXT"]}"].inspect"##,
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let got = String::from_utf8_lossy(&out.stdout);
+    if monoruby::tests::extensions_installed() {
+        assert_eq!(got, "[true, true, true, true, true]");
+    } else {
+        // A cross build installs no extension (`build.rs`).
+        assert!(got.starts_with("[true, true, "), "{got}");
+    }
+}
+
+// #2402: `RUBY_DESCRIPTION` names the Ruby version monoruby conforms to,
+// and the platform, as CRuby's does.
+#[test]
+fn ruby_description_contains_version_and_platform() {
+    monoruby::tests::run_test_once(
+        r##"
+        [RUBY_DESCRIPTION.include?(RUBY_VERSION),
+         RUBY_DESCRIPTION.include?(RUBY_PLATFORM),
+         RUBY_DESCRIPTION.frozen?]
+        "##,
+    );
+}

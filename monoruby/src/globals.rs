@@ -1563,14 +1563,18 @@ impl Globals {
         // The commit build.rs found at HEAD, if the source tree was a git
         // checkout. Like CRuby, `RUBY_DESCRIPTION` carries its first 10 hex
         // digits and `RUBY_REVISION` the full hash.
+        //
+        // `RUBY_DESCRIPTION` names the Ruby version monoruby conforms to
+        // as well as its own (#2402): ruby/spec checks that it contains
+        // `RUBY_VERSION`, and other implementations say it the same way
+        // (`truffleruby 24.1.0, like ruby 3.2.4, …`, `jruby 9.4.8.0
+        // (3.1.4) …`).
         let git_revision = option_env!("MONORUBY_GIT_REVISION");
-        let ruby_description = match git_revision {
-            Some(rev) => format!(
-                "{pcg_name} {pcg_version} (revision {}) [{platform}]",
-                &rev[..rev.len().min(10)]
-            ),
-            None => format!("{pcg_name} {pcg_version} [{platform}]"),
-        };
+        let revision = git_revision
+            .map(|rev| format!(" (revision {})", &rev[..rev.len().min(10)]))
+            .unwrap_or_default();
+        let ruby_description =
+            format!("{pcg_name} {pcg_version} (like ruby {ruby_version}){revision} [{platform}]");
         let mut ruby_description = Value::string(ruby_description);
         let mut ruby_engine = Value::string_from_str("ruby");
         let mut ruby_version_val = Value::string_from_str(&ruby_version);
@@ -2324,7 +2328,7 @@ impl Globals {
     }
 
     /// The `RUBY_DESCRIPTION` string (e.g.
-    /// `monoruby 0.3.0 (revision 9837586a6d) [x86_64-linux]`),
+    /// `monoruby 0.3.0 (like ruby 4.0.9) (revision 9837586a6d) [x86_64-linux]`),
     /// printed by the `-v` / `--version` command-line switches.
     pub fn ruby_description(&self) -> String {
         self.top_string_constant("RUBY_DESCRIPTION")
