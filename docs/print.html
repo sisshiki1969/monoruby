@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-2779d588.js";
+            window.path_to_searchindex_js = "searchindex-297d4af8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -887,6 +887,9 @@ both engines, each measured as YJIT’s time over its own. <code>latest.json</co
 <code>data/history.csv</code> next to each dashboard hold the raw numbers if you want
 to plot them yourself.</li>
 </ul>
+<p>The README’s benchmark chart (<code>doc/bench_vs_yjit.svg</code>) is a handful of these
+benchmarks from the latest x86-64 run, drawn by <code>bin/bench-chart</code> and
+refreshed daily by the <code>chart</code> job of <code>.github/workflows/rubyspec-stats-watch.yml</code>.</p>
 <p>As a snapshot: on the x86-64 run of commit <code>a29f308</code> (2026-11-08), 77 of the
 79 benchmarks produced a ratio on both interpreters; over those the geometric
 mean was <strong>1.55× YJIT</strong>, with monoruby ahead on 49 of them. (ZJIT, measured
@@ -909,7 +912,7 @@ match what you have installed.</p>
 <tr><td><code>bin/compare</code></td><td>Comparing <strong>two git refs of monoruby</strong> against each other — <code>bin/compare HEAD~1 HEAD</code> by default, over <code>app_fib</code>, <code>so_nbody</code>, <code>so_mandelbrot</code>, <code>quick_sort</code>, <code>integer</code>, <code>vm_send</code>, <code>vm_block</code>, <code>vm_yield</code></td></tr>
 <tr><td><code>bin/ruby-bench</code></td><td>The full yjit-bench suite (expects a <code>../ruby-bench</code> checkout), the same harness CI uses</td></tr>
 <tr><td><code>bin/optcarrot</code></td><td>optcarrot on ruby, <code>ruby --yjit</code> and monoruby in turn (expects <code>../optcarrot</code>)</td></tr>
-<tr><td><code>bin/opt.rb</code></td><td>optcarrot fps history over 3000 frames on monoruby, CRuby and TruffleRuby, written to <code>result.csv</code> — the data behind the README’s fps-history chart (see the README for its prerequisites)</td></tr>
+<tr><td><code>bin/opt.rb</code></td><td>optcarrot fps history over 3000 frames on monoruby, CRuby and TruffleRuby, written to <code>result.csv</code> — the data behind the README’s fps-history chart (see <a href="#optcarrot-fps-history">below</a>)</td></tr>
 <tr><td><code>bin/index</code></td><td>Array / Hash element access (<code>benchmark/index.yaml</code>)</td></tr>
 <tr><td><code>bin/inline</code></td><td>Integer and Math methods, i.e. the inline-asm builtins, also run with <code>--no-jit</code> for contrast</td></tr>
 <tr><td><code>bin/ivar</code></td><td>Instance-variable get/set, generic and <code>attr_</code>-generated</td></tr>
@@ -931,6 +934,34 @@ target/release/monoruby benchmark/app_fib.rb
 <p>Benchmark scripts and their benchmark-driver YAML configs live in
 <code>benchmark/</code>. Passing <code>--no-jit</code> gives you the VM-only baseline for the same
 script, which is often more informative than an absolute number.</p>
+<h2 id="optcarrot-fps-history"><a class="header" href="#optcarrot-fps-history">Optcarrot fps history</a></h2>
+<p>The README’s optcarrot chart plots the fps (frames per second) of each
+implementation from the start of an <a href="https://github.com/mame/optcarrot">optcarrot</a>
+run to its 3000th frame of <code>Lan_Master.nes</code>, so it shows JIT warm-up as well
+as steady-state speed. It is a one-off measurement on a single x86-64 machine,
+produced by <a href="https://github.com/sisshiki1969/monoruby/blob/master/bin/opt.rb"><code>bin/opt.rb</code></a>.
+The script expects:</p>
+<ul>
+<li>an optcarrot checkout next to this repository (<code>../optcarrot</code>);</li>
+<li><a href="https://github.com/rbenv/rbenv">rbenv</a> with the compared Rubies installed
+(<code>4.0.9</code>, <code>truffleruby+graalvm-40.0.0</code> and <code>truffleruby-40.0.0</code>; edit the
+<code>read(...)</code> lines at the end of the script to compare others), and a <code>ruby</code>
+on <code>PATH</code> for the interpreter-only run.</li>
+</ul>
+<p>Run it from the repository root:</p>
+<pre><code class="language-sh">git clone https://github.com/mame/optcarrot.git ../optcarrot
+bin/opt.rb          # or e.g. `bin/opt.rb --opt`: extra arguments are passed to optcarrot
+</code></pre>
+<p>The script installs the current checkout with <code>cargo install --path monoruby</code>,
+then runs</p>
+<pre><code class="language-sh">&lt;ruby&gt; ../optcarrot/bin/optcarrot -b --print-fps-history -f 3000 [ARGS] ../optcarrot/examples/Lan_Master.nes
+</code></pre>
+<p>on monoruby, monoruby <code>--no-jit</code>, ruby 4.0.9 <code>--yjit</code>, <code>ruby</code> (no JIT),
+TruffleRuby (JVM) and TruffleRuby (Native), one after another. For each it
+prints the version, the overall fps and the checksum (the checksum must agree
+across implementations), and at the end it writes <code>result.csv</code> in the current
+directory: one row per frame, one column of fps values per implementation.
+The README’s chart is a line chart of that file.</p>
 <h2 id="profiling"><a class="header" href="#profiling">Profiling</a></h2>
 <p>monoruby has a profiler of its own that knows about Ruby frames and the
 runtime’s tiers — see <a href="#built-in-profiler">Built-in Profiler</a>, which includes a live
@@ -1147,28 +1178,31 @@ dashboards.</p>
 <code>latest.json</code> / <code>data/history.csv</code> behind it. The core dashboard also
 publishes per-branch pages for branches under active spec work.</p>
 <h2 id="where-things-stand"><a class="header" href="#where-things-stand">Where things stand</a></h2>
-<p>As of 2026-12-06, <a href="https://sisshiki1969.github.io/rubyspec-stats/">rubyspec-stats</a>
-reports:</p>
+<!-- BEGIN RUBYSPEC-STATS: generated by bin/rubyspec-stats-chart -->
+<p>As of 2026-12-06, <a href="https://sisshiki1969.github.io/rubyspec-stats/">rubyspec-stats</a> reports (the README’s chart,
+<code>doc/rubyspec_stats.svg</code>, is drawn from the same numbers):</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Spec group</th><th style="text-align: right">Examples (CRuby)</th><th style="text-align: right">Passing</th><th style="text-align: right">Pass rate</th></tr>
+<tr><th>Spec group</th><th style="text-align: right">Examples</th><th style="text-align: right">Passing</th><th style="text-align: right">Failures</th><th style="text-align: right">Errors</th><th style="text-align: right">Not reached</th><th style="text-align: right">Pass rate</th></tr>
 </thead>
 <tbody>
-<tr><td>Command-line</td><td style="text-align: right">175</td><td style="text-align: right">175</td><td style="text-align: right"><strong>100%</strong></td></tr>
-<tr><td>Language</td><td style="text-align: right">2946</td><td style="text-align: right">2948</td><td style="text-align: right"><strong>100%</strong></td></tr>
-<tr><td>Core library</td><td style="text-align: right">23279</td><td style="text-align: right">23257</td><td style="text-align: right"><strong>99.9%</strong></td></tr>
-<tr><td>Standard library</td><td style="text-align: right">6626</td><td style="text-align: right">6347</td><td style="text-align: right"><strong>95.8%</strong></td></tr>
-<tr><td>Security</td><td style="text-align: right">34</td><td style="text-align: right">34</td><td style="text-align: right"><strong>100%</strong></td></tr>
-<tr><td>C-API</td><td style="text-align: right">1670</td><td style="text-align: right">1456</td><td style="text-align: right"><strong>87.2%</strong></td></tr>
-<tr><td><strong>Total</strong></td><td style="text-align: right">34730</td><td style="text-align: right">34217</td><td style="text-align: right"><strong>98.5%</strong></td></tr>
+<tr><td>Command-line</td><td style="text-align: right">175</td><td style="text-align: right">175</td><td style="text-align: right">0</td><td style="text-align: right">0</td><td style="text-align: right">0</td><td style="text-align: right"><strong>100%</strong></td></tr>
+<tr><td>Language</td><td style="text-align: right">2948</td><td style="text-align: right">2948</td><td style="text-align: right">0</td><td style="text-align: right">0</td><td style="text-align: right">0</td><td style="text-align: right"><strong>100%</strong></td></tr>
+<tr><td>Core library</td><td style="text-align: right">23279</td><td style="text-align: right">23257</td><td style="text-align: right">14</td><td style="text-align: right">5</td><td style="text-align: right">3</td><td style="text-align: right"><strong>99.9%</strong></td></tr>
+<tr><td>Standard library</td><td style="text-align: right">6626</td><td style="text-align: right">6347</td><td style="text-align: right">7</td><td style="text-align: right">35</td><td style="text-align: right">237</td><td style="text-align: right"><strong>95.8%</strong></td></tr>
+<tr><td>Security</td><td style="text-align: right">34</td><td style="text-align: right">34</td><td style="text-align: right">0</td><td style="text-align: right">0</td><td style="text-align: right">0</td><td style="text-align: right"><strong>100%</strong></td></tr>
+<tr><td>C-API</td><td style="text-align: right">1670</td><td style="text-align: right">1456</td><td style="text-align: right">66</td><td style="text-align: right">14</td><td style="text-align: right">134</td><td style="text-align: right"><strong>87.2%</strong></td></tr>
+<tr><td><strong>Total</strong></td><td style="text-align: right">34732</td><td style="text-align: right">34217</td><td style="text-align: right">87</td><td style="text-align: right">54</td><td style="text-align: right">374</td><td style="text-align: right"><strong>98.5%</strong></td></tr>
 </tbody>
 </table>
 </div>
+<!-- END RUBYSPEC-STATS -->
 <p>rubyspec-stats runs every implementation against the same ruby/spec checkout
 and divides by the number of examples CRuby runs (or the implementation’s
 own count, if that is larger), so an example monoruby never reaches — a spec
-file that crashes or times out before its examples run — counts as a failure.
+file that crashes or times out before its examples run — counts as a failure
+(the “Not reached” column).
 That is why its <code>library</code> rate is lower than the portal’s library dashboard,
 which divides by the examples that actually ran (6347 / 6389, 99.3%, at commit
 <code>0065118</code> on 2026-12-04).</p>
