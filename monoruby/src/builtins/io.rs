@@ -173,6 +173,9 @@ pub(super) fn init(globals: &mut Globals) {
     {
         globals.set_constant_by_str(IO_CLASS, "RSYNC", Value::integer(libc::O_RSYNC as i64));
         globals.set_constant_by_str(IO_CLASS, "DIRECT", Value::integer(libc::O_DIRECT as i64));
+        globals.set_constant_by_str(IO_CLASS, "NOATIME", Value::integer(libc::O_NOATIME as i64));
+        // `O_TMPFILE`: an unnamed file in the directory opened (#2396).
+        globals.set_constant_by_str(IO_CLASS, "TMPFILE", Value::integer(libc::O_TMPFILE as i64));
     }
     // (IO::SEEK_SET / SEEK_CUR / SEEK_END are already defined elsewhere
     //  in startup; do not re-define here.)

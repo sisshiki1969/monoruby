@@ -1160,9 +1160,22 @@ impl Globals {
     ) -> Result<()> {
         // `rb_undef` searches the module's own ancestry: a module cannot
         // undefine `to_s`, which it has not got (#1966).
-        self.store
+        // A visibility shadow found first counts as the method (#2391).
+        if self
+            .store
             .find_instance_method(class_id, method, RefinementSetId::EMPTY)
-            .map_err(|_| MonorubyErr::undef_method_name_error(&self.store, method, class_id))?;
+            .is_err()
+            && !self
+                .store
+                .classes
+                .module_has_visibility_shadow(self.store.classes.get_module(class_id), method)
+        {
+            return Err(MonorubyErr::undef_method_name_error(
+                &self.store,
+                method,
+                class_id,
+            ));
+        }
         self.add_empty_method(class_id, method, Visibility::Undefined);
         Ok(())
     }

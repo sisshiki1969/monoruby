@@ -8,6 +8,7 @@
 #include <ruby.h>
 #include <ruby/re.h>
 #include <ruby/encoding.h>
+#include <ruby/digest.h>
 #include <string.h>
 
 /* CRuby exports onig_region_memsize (re.c) but declares it in no public
@@ -288,6 +289,69 @@ re_long2int_overflow(VALUE self)
     return INT2FIX(rb_long2int(1L << 40));
 }
 
+/* ruby/encoding.h's Onigmo side: rb_encoding is OnigEncodingType, so
+ * onigmo.h's macros and the rb_enc_isXXX functions work on it. */
+static VALUE
+re_enc(VALUE self, VALUE str)
+{
+    (void)self;
+    rb_encoding *enc = rb_enc_get(str);
+    const char *p = RSTRING_PTR(str), *e = RSTRING_END(str);
+    VALUE out = rb_ary_new();
+    rb_ary_push(out, ONIGENC_IS_UNICODE(enc) ? Qtrue : Qfalse);
+    rb_ary_push(out, rb_enc_isspace(' ', enc) ? Qtrue : Qfalse);
+    rb_ary_push(out, rb_enc_isspace('x', enc) ? Qtrue : Qfalse);
+    rb_ary_push(out, rb_enc_isalnum('7', enc) ? Qtrue : Qfalse);
+    rb_ary_push(out, rb_enc_isalnum('-', enc) ? Qtrue : Qfalse);
+    rb_ary_push(out, rb_enc_isupper('Q', enc) ? Qtrue : Qfalse);
+    rb_ary_push(out, INT2FIX(ONIGENC_MBC_MAXLEN(enc)));
+    rb_ary_push(out, LONG2NUM(rb_enc_nth(p, e, 2, enc) - p));
+    rb_ary_push(out, LONG2NUM(rb_enc_nth(p, e, 100, enc) - p));
+    rb_ary_push(out, LONG2NUM(rb_enc_strlen(p, e, enc)));
+    rb_ary_push(out, UINT2NUM(rb_enc_mbc_to_codepoint(p, e, enc)));
+    rb_ary_push(out, UINT2NUM(rb_enc_mbc_to_codepoint(p, p, enc)));
+    if (p < e) {
+        OnigUChar fold[ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM];
+        const OnigUChar *q = (const OnigUChar *)p;
+        int r = ONIGENC_MBC_CASE_FOLD(enc, ONIGENC_CASE_FOLD, &q, (const OnigUChar *)e, fold);
+        rb_ary_push(out, rb_ary_new3(2, r > 0 ? rb_enc_str_new((char *)fold, r, enc) : Qnil,
+                                     LONG2NUM((const char *)q - p)));
+    }
+    char buf[ONIGENC_CODE_TO_MBC_MAXLEN];
+    rb_ary_push(out, INT2FIX(rb_enc_mbcput(0x41, buf, enc)));
+    rb_ary_push(out, rb_locale_encindex() >= 0 && rb_filesystem_encindex() >= 0 ? Qtrue : Qfalse);
+    return out;
+}
+
+static VALUE
+re_codelen(VALUE self, VALUE code, VALUE encoding)
+{
+    (void)self;
+    return INT2FIX(rb_enc_codelen(NUM2INT(code), rb_to_encoding(encoding)));
+}
+
+static VALUE
+re_associate(VALUE self, VALUE obj)
+{
+    (void)self;
+    return rb_enc_associate(obj, rb_utf8_encoding());
+}
+
+static VALUE
+re_enc_raise(VALUE self, VALUE encoding)
+{
+    (void)self;
+    rb_enc_raise(rb_to_encoding(encoding), rb_eArgError, "%s", "boom");
+    return Qnil;
+}
+
+static VALUE
+re_digest_api(VALUE self)
+{
+    (void)self;
+    return INT2FIX(RUBY_DIGEST_API_VERSION);
+}
+
 void
 Init_capi_re(void)
 {
@@ -303,6 +367,11 @@ Init_capi_re(void)
     rb_define_singleton_method(mRe, "misc", re_misc, 1);
     rb_define_singleton_method(mRe, "mbclen", re_mbclen, 1);
     rb_define_singleton_method(mRe, "long2int_overflow", re_long2int_overflow, 0);
+    rb_define_singleton_method(mRe, "enc", re_enc, 1);
+    rb_define_singleton_method(mRe, "codelen", re_codelen, 2);
+    rb_define_singleton_method(mRe, "associate", re_associate, 1);
+    rb_define_singleton_method(mRe, "enc_raise", re_enc_raise, 1);
+    rb_define_singleton_method(mRe, "digest_api", re_digest_api, 0);
     rb_define_const(mRe, "OLD", INT2FIX(1));
     rb_deprecate_constant(mRe, "OLD");
 }

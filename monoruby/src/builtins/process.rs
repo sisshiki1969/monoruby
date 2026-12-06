@@ -163,6 +163,7 @@ pub(super) fn init(globals: &mut Globals) {
         set_clock_const!("CLOCK_BOOTTIME", libc::CLOCK_BOOTTIME);
         set_clock_const!("CLOCK_REALTIME_ALARM", libc::CLOCK_REALTIME_ALARM);
         set_clock_const!("CLOCK_BOOTTIME_ALARM", libc::CLOCK_BOOTTIME_ALARM);
+        set_clock_const!("CLOCK_TAI", libc::CLOCK_TAI);
     }
     #[cfg(target_os = "macos")]
     set_clock_const!("CLOCK_UPTIME_RAW", libc::CLOCK_UPTIME_RAW);

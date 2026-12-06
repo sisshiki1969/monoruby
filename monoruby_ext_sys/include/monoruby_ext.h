@@ -286,6 +286,9 @@ typedef struct MrOnigApi {
     int     (*number_of_captures)(const void *reg);
     int     (*number_of_capture_histories)(const void *reg);
     int     (*error_code_to_str)(uint8_t *buf, ptrdiff_t code);
+    /* appended for ruby/encoding.h: the interpreter's OnigEncodingType for an
+       encoding name (ASCII-8BIT's when Onigmo has no codec for it); never NULL */
+    const void *(*encoding)(const char *name);
 } MrOnigApi;
 
 #ifdef __cplusplus

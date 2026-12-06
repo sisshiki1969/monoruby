@@ -113,6 +113,12 @@ if __exe
   prefix = File.dirname(bindir)
   RbConfig::CONFIG['prefix'] = prefix
   RbConfig::CONFIG['exec_prefix'] = prefix
+  # `TOPDIR` is the installed prefix; the vendored file's detection
+  # (above) leaves it nil, which is how CRuby says "not installed, run
+  # from the build directory" (#2395). rubygems' installer falls back to
+  # the same `dirname(bindir)` when it is nil.
+  RbConfig.send(:remove_const, :TOPDIR)
+  RbConfig.const_set(:TOPDIR, prefix)
 end
 
 

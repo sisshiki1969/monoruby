@@ -1,8 +1,14 @@
 /*
  * ruby/encoding.h — monoruby's CRuby-compatible encoding API.
  *
- * An rb_encoding is a record the C API layer keeps per encoding name;
- * rb_enc_name reads its name as CRuby's macro does. The index of an
+ * An rb_encoding is Onigmo's OnigEncodingType, as in CRuby. The C API
+ * layer keeps one record per encoding name: a copy of the interpreter's
+ * Onigmo codec for that encoding (ASCII-8BIT's for one Onigmo has no
+ * codec for, as CRuby replicates ASCII-8BIT for a dummy encoding), with
+ * the name and the layer's index written in. So onigmo.h's macros
+ * (ONIGENC_MBC_CASE_FOLD, ONIGENC_IS_UNICODE, ONIGENC_IS_CODE_CTYPE, ...)
+ * and the rb_enc_isXXX functions below run the interpreter's own Onigmo
+ * code. rb_enc_name reads the name as CRuby's macro does. The index of an
  * encoding is the layer's own: 0, 1 and 2 are ASCII-8BIT, UTF-8 and
  * US-ASCII, as in CRuby.
  */
@@ -10,18 +16,30 @@
 #define MONORUBY_CAPI_RUBY_ENCODING_H 1
 
 #include "ruby/ruby.h"
+#include "ruby/onigmo.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct rb_encoding {
-    const char *name;
-    int index;
-} rb_encoding;
+typedef OnigEncodingType rb_encoding;
 
 #define rb_enc_name(enc) ((enc)->name)
-#define rb_enc_to_index(enc) ((enc) ? (enc)->index : 0)
+#define rb_enc_to_index(enc) ((enc) ? (enc)->ruby_encoding_index : 0)
+
+/* CRuby's ruby/internal/encoding/ctype.h: Onigmo's character types of a
+ * code point in an encoding. */
+static inline int rb_enc_isascii(OnigCodePoint c, rb_encoding *enc) { (void)enc; return ONIGENC_IS_CODE_ASCII(c); }
+static inline int rb_enc_isalpha(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_ALPHA(enc, c); }
+static inline int rb_enc_islower(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_LOWER(enc, c); }
+static inline int rb_enc_isupper(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_UPPER(enc, c); }
+static inline int rb_enc_iscntrl(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_CNTRL(enc, c); }
+static inline int rb_enc_ispunct(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_PUNCT(enc, c); }
+static inline int rb_enc_isalnum(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_ALNUM(enc, c); }
+static inline int rb_enc_isprint(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_PRINT(enc, c); }
+static inline int rb_enc_isspace(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_SPACE(enc, c); }
+static inline int rb_enc_isdigit(OnigCodePoint c, rb_encoding *enc) { return ONIGENC_IS_CODE_DIGIT(enc, c); }
+#define rb_enc_isctype(c, t, enc) ONIGENC_IS_CODE_CTYPE((enc), (c), (t))
 #define ENCODING_GET(obj) rb_enc_get_index((VALUE)(obj))
 #define ENCODING_SET(obj, i) rb_enc_set_index((VALUE)(obj), (i))
 /* CRuby reads the index out of the object header; here every form asks
@@ -120,7 +138,13 @@ int rb_enc_unicode_p(rb_encoding *enc);
 int rb_enc_dummy_p(rb_encoding *enc);
 void rb_must_asciicompat(VALUE str);
 NORETURN(void rb_enc_raise(rb_encoding *enc, VALUE exc, const char *fmt, ...));
-#define rb_enc_mbc_to_codepoint(p, e, enc) rb_enc_codepoint_len((p), (e), NULL, (enc))
+/* Onigmo's decoder, as CRuby's inline function: 0 for an empty range, the
+ * raw byte for a truncated character, never an exception. */
+static inline OnigCodePoint
+rb_enc_mbc_to_codepoint(const char *p, const char *e, rb_encoding *enc)
+{
+    return ONIGENC_MBC_TO_CODE(enc, (const OnigUChar *)p, (const OnigUChar *)e);
+}
 #define rb_enc_codepoint(p, e, enc) rb_enc_codepoint_len((p), (e), NULL, (enc))
 /* `rb_enc_precise_mbclen` answers in Onigmo's encoding, as CRuby's does:
  * the length when a character is found, -1 for an invalid sequence, and
@@ -200,6 +224,13 @@ VALUE rb_enc_uint_chr(unsigned int code, rb_encoding *enc);
 int rb_monoruby_enc_mbcput(unsigned int c, void *buf, rb_encoding *enc);
 #define rb_enc_mbcput(c, buf, enc) rb_monoruby_enc_mbcput((unsigned int)(c), (buf), (enc))
 rb_encoding *rb_find_encoding(VALUE enc);
+int rb_locale_encindex(void);
+int rb_filesystem_encindex(void);
+char *rb_enc_nth(const char *p, const char *e, long nth, rb_encoding *enc);
+/* Encodings are a fixed set in monoruby: these two raise
+ * NotImplementedError for a name that is not registered yet. */
+int rb_define_dummy_encoding(const char *name);
+int rb_enc_alias(const char *alias, const char *orig);
 char *rb_enc_left_char_head(const char *s, const char *p, const char *e, rb_encoding *enc);
 char *rb_enc_right_char_head(const char *s, const char *p, const char *e, rb_encoding *enc);
 char *rb_enc_prev_char(const char *s, const char *p, const char *e, rb_encoding *enc);

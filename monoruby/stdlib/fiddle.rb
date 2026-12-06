@@ -235,11 +235,17 @@ module Fiddle
 
     # -- memory read ---------------------------------------------------------
 
+    # One argument reads the byte at offset as a C `char`, as CRuby's
+    # does (`INT2NUM(*((char *)ptr + offset))`): signed, except where
+    # `char` is unsigned (aarch64 Linux) (#2392).
+    BYTE_TYPE = RUBY_PLATFORM.match?(/\A(aarch64|arm64)-linux/) ? Fiddle::Types::UCHAR : Fiddle::Types::CHAR
+    private_constant :BYTE_TYPE
+
     def [](offset, len = nil)
       if len
         Fiddle.___read_bytes(@ptr + offset, len)
       else
-        Fiddle.___read(@ptr + offset, Fiddle::Types::UCHAR).chr
+        Fiddle.___read(@ptr + offset, BYTE_TYPE)
       end
     end
 
