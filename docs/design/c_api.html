@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ff7cad86.js";
+            window.path_to_searchindex_js = "../searchindex-b4e76cc3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1103,7 +1103,11 @@ CRuby と同じく常に NUL 終端を返す（#2398）: 共有の根は予備�
 根の途中で終わるビュー（CRuby は中間の部分文字列を共有しない）と、
 予備バイトのない根のビューは関数側で一度だけ自前のバッファにコピー
 する。根のバッファは再確保しない（ビューと Rust 側の <code>&amp;str</code> が指して
-いる）。<code>rb_enc_get</code> は
+いる）。凍結文字列は自身が根になるが、予備バイトのない（容量ぴったりの）
+ものは自身を根にせず、可変の文字列と同じくバッファを同じアドレスのまま
+隠し根に移して自身もビューになる。自身が根だと <code>RSTRING_PTR</code> が NUL の
+ためにバッファを広げ、切り出したビューが解放済みメモリを読むため
+（#2410）。<code>rb_enc_get</code> は
 String のエンコーディングタグ（+ ペイロード）をキーにした 64 要素の
 表を引く。</li>
 <li><code>rb_reg_prepare_re</code>: 7 ビットの subject には core の <code>engine_for</code> /
