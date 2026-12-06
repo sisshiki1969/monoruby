@@ -49,16 +49,16 @@ puts
 read(nil, "monoruby -v", 'monoruby --no-jit', list)
 puts
 
-read("3.4.2", "ruby --jit -v", 'ruby --jit', list)
+read("4.0.9", "ruby --yjit -v", 'ruby --yjit', list)
 puts
 
 read(nil, "ruby -v", 'ruby', list)
 puts
 
-read("truffleruby+graalvm-24.2.0", "ruby -v", 'ruby', list)
+read("truffleruby+graalvm-40.0.0", "ruby -v", 'ruby', list)
 puts
 
-read("truffleruby-24.2.0", "ruby -v", 'ruby', list)
+read("truffleruby-40.0.0", "ruby -v", 'ruby', list)
 puts
 
 f = list.map do |line|

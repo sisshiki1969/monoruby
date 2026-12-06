@@ -22,7 +22,7 @@ See [Installation and Build](installation.md) for prebuilt binaries, the GitHub 
 
 ## Related resources
 
-- [README](https://github.com/sisshiki1969/monoruby#readme) — features and the monthly changelog
+- [README](https://github.com/sisshiki1969/monoruby#readme) — features, installation and the optcarrot benchmark
 - [Benchmark dashboard](https://sisshiki1969.github.io/monoruby/bench/) — continuously updated yjit-bench comparison, re-run on every push to `master` that touches the interpreter
 - [ruby/spec dashboard](https://sisshiki1969.github.io/monoruby/spec/) — spec compliance for this repository
 - [rubyspec-stats](https://sisshiki1969.github.io/rubyspec-stats/) — daily ruby/spec pass rates across Ruby implementations

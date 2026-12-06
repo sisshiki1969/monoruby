@@ -115,7 +115,7 @@ const STOP_AT = /^## Prerequisites/m;
 // The README's own link bullets are the GitHub-side equivalent of the list
 // above (there "Repository" would be a self-link, here "Project portal" is),
 // so the portal renders the README *around* them: the title, badges and
-// intro before the markers, then `## What's New` onward after.
+// intro before the markers, then the rest (up to `## Prerequisites`) after.
 // Prefix-matched: either marker may carry a trailing note before its `-->`.
 const LINKS_BEGIN = "<!-- BEGIN PORTAL-LINKS";
 const LINKS_END = "<!-- END PORTAL-LINKS";
