@@ -525,6 +525,18 @@ impl Codegen {
             );
             return;
         }
+        if matches!(kind, BinOpK::BitAnd | BinOpK::BitOr | BinOpK::BitXor) {
+            // The tagged-operand immediate (see `LInst::IntegerBinOpImm`),
+            // through x9: aarch64's logical immediates are bitmask patterns
+            // only. The result is tagged, nothing can overflow.
+            monoasm_arm64!(&mut self.jit, mov x9, (imm as i64););
+            match kind {
+                BinOpK::BitAnd => monoasm_arm64!(&mut self.jit, and x(l), x(l), x9;),
+                BinOpK::BitOr => monoasm_arm64!(&mut self.jit, orr x(l), x(l), x9;),
+                _ => monoasm_arm64!(&mut self.jit, eor x(l), x(l), x9;),
+            }
+            return;
+        }
         let v = imm as i64;
         // Normalize to a non-negative magnitude: `add -k` == `sub k`.
         let (add, mag) = match kind {
