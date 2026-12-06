@@ -314,6 +314,119 @@ class Array
     res
   end
 
+  # `any?`, `all?`, `find` and the block form of `count` are Array's own
+  # in CRuby (`rb_ary_any_p`, `rb_ary_all_p`, `rb_ary_find`,
+  # `rb_ary_count`), and `inject` is Enumerable's. They are Ruby here so
+  # that the JIT compiles the block into the loop. Like CRuby's, they
+  # re-read the size every step, so a block that grows or shrinks the
+  # receiver is followed. The block-less `any?` / `all?` are native
+  # (`__any_truthy?` / `__all_truthy?`): nothing runs between the
+  # elements, and the native scan is about half the cost per element of
+  # a JIT-compiled `while` loop.
+  def any?(pattern = (no_pattern = true; nil))
+    if !no_pattern
+      warn "given block not used", uplevel: 1 if block_given?
+      i = 0
+      while i < __size
+        return true if pattern === __aref(i)
+        i += 1
+      end
+    elsif block_given?
+      i = 0
+      while i < __size
+        return true if yield(__aref(i))
+        i += 1
+      end
+    else
+      return __any_truthy?
+    end
+    false
+  end
+
+  def all?(pattern = (no_pattern = true; nil))
+    if !no_pattern
+      warn "given block not used", uplevel: 1 if block_given?
+      i = 0
+      while i < __size
+        return false unless pattern === __aref(i)
+        i += 1
+      end
+    elsif block_given?
+      i = 0
+      while i < __size
+        return false unless yield(__aref(i))
+        i += 1
+      end
+    else
+      return __all_truthy?
+    end
+    true
+  end
+
+  # `ifnone`, when given and not nil, is called once nothing matched. An
+  # Enumerator carries the argument only when one was given (CRuby:
+  # `[1].find(nil)` is `#<Enumerator: [1]:find(nil)>`).
+  def find(ifnone = (no_ifnone = true; nil))
+    unless block_given?
+      return no_ifnone ? self.to_enum(__frame_this_func) : self.to_enum(__frame_this_func, ifnone)
+    end
+    i = 0
+    while i < __size
+      x = __aref(i)
+      return x if yield(x)
+      i += 1
+    end
+    ifnone.nil? ? nil : ifnone.call
+  end
+  __define_twin :detect, :find
+
+  # `count(item)` is `__count_eq` (`rb_equal` with the element as the
+  # receiver, as `include?`).
+  def count(item = (no_item = true; nil))
+    unless no_item
+      warn "given block not used", uplevel: 1 if block_given?
+      return __count_eq(item)
+    end
+    return __size unless block_given?
+    n = 0
+    i = 0
+    while i < __size
+      n += 1 if yield(__aref(i))
+      i += 1
+    end
+    n
+  end
+
+  # The block form walks the storage; `inject(sym)` / `inject(init, sym)`
+  # are `__inject`, which runs Enumerable's itself for a subclass with
+  # its own `each` (#2219), as the block form does here. A block given
+  # with both arguments is ignored, with a warning only under `$VERBOSE`
+  # (CRuby's `rb_warning`).
+  def inject(init = (no_init = true; nil), op = (no_op = true; nil))
+    unless no_op
+      warn "given block not used", uplevel: 1 if block_given? && $VERBOSE
+      return __inject(init, op)
+    end
+    unless block_given?
+      return no_init ? __inject : __inject(init)
+    end
+    return (no_init ? super() : super(init)) unless __each_basic?
+    if no_init
+      return nil if __size == 0
+      acc = __aref(0)
+      i = 1
+    else
+      acc = init
+      i = 0
+    end
+    while i < __size
+      acc = yield(acc, __aref(i))
+      i += 1
+    end
+    acc
+  end
+  __define_twin :reduce, :inject
+
   # `none?`, `one?` and `take_while` are Array's own in CRuby
   # (`rb_ary_none_p`, `rb_ary_one_p`, `rb_ary_take_while`), which walk
   # the storage and never call `each` (#2219).
