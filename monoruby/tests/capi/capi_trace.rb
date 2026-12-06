@@ -84,9 +84,9 @@ mine = ["CapiTrace.frames", "Object#frames_here", "Object#outer_frames", "<main>
 main = self
 frames = outer_frames
 p frames.shift
-frames.each do |label, slf, klass, bound|
+frames.each do |label, slf, klass, bound, iseq|
   next unless mine.include?(label)
-  p [label, slf.equal?(main) ? :main : slf, klass, bound]
+  p [label, slf.equal?(main) ? :main : slf, klass, bound, iseq]
 end
 
 def bindings_here(secret)

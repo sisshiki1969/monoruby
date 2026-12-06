@@ -754,7 +754,7 @@ fn instance_eval_inner(
         }
         vm.flush_compile_warnings(globals);
         if let Some(script) = script {
-            super::tracepoint::script_compiled(vm, globals, script)?;
+            super::tracepoint::script_compiled(vm, globals, script, Some(fid))?;
         }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
         vm.invoke_block_with_self(globals, &proc, self_val, &[])

@@ -111,11 +111,13 @@
 <script>
 const README_URL =
   "https://raw.githubusercontent.com/sisshiki1969/monoruby/master/README.md";
+const IMAGE_BASE =
+  "https://cdn.jsdelivr.net/gh/sisshiki1969/monoruby@master/";
 const STOP_AT = /^## Prerequisites/m;
 // The README's own link bullets are the GitHub-side equivalent of the list
 // above (there "Repository" would be a self-link, here "Project portal" is),
 // so the portal renders the README *around* them: the title, badges and
-// intro before the markers, then `## What's New` onward after.
+// intro before the markers, then the rest (up to `## Prerequisites`) after.
 // Prefix-matched: either marker may carry a trailing note before its `-->`.
 const LINKS_BEGIN = "<!-- BEGIN PORTAL-LINKS";
 const LINKS_END = "<!-- END PORTAL-LINKS";
@@ -138,6 +140,15 @@ const LINKS_END = "<!-- END PORTAL-LINKS";
       // Markers gone from the README: show all of it rather than nothing.
       head.innerHTML = render(md);
       body.innerHTML = "";
+    }
+    // The README's images are repository paths (./doc/…), which resolve on
+    // GitHub but not here; serve them from the repository through jsDelivr,
+    // which (unlike raw.githubusercontent.com) gives an SVG its image type.
+    for (const img of document.querySelectorAll("#readme-head img, #readme-body img")) {
+      const src = img.getAttribute("src") || "";
+      if (!/^([a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(src)) {
+        img.src = IMAGE_BASE + src.replace(/^\.\//, "");
+      }
     }
   } catch (e) {
     head.innerHTML =

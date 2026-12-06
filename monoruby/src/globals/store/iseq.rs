@@ -316,6 +316,15 @@ pub struct ISeqInfo {
     ///
     pub(crate) is_eval: bool,
     ///
+    /// Whether this ISeq is the body of any `eval`-family string
+    /// (`Kernel#eval`, `Binding#eval`, `class_eval` / `instance_eval`
+    /// with a string). Such a body is a transparent frame in a
+    /// backtrace: it is labelled like the frame the eval was written in,
+    /// and does not count as a block level. Unlike [`Self::is_eval`],
+    /// receiver-anchored evals keep it (#2360).
+    ///
+    pub(crate) eval_body: bool,
+    ///
     /// Name of this function.
     ///
     name: Option<IdentId>,
@@ -685,6 +694,7 @@ impl ISeqInfo {
             mother,
             outer,
             is_eval: false,
+            eval_body: false,
             name,
             bytecode: None,
             loc,

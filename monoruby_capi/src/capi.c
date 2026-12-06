@@ -1466,8 +1466,12 @@ rb_yield_values2(int argc, const VALUE *argv)
 {
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
     MrValue r = api->yield_block(saved->ctx, saved->block, argc, mr_args(argc, argv, small));
     capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
     return check(r);
 }
 
@@ -1543,8 +1547,12 @@ rb_proc_call_with_block(VALUE proc, int argc, const VALUE *argv, VALUE passed_pr
         return rb_funcall_with_block(proc, rb_intern("call"), argc, argv, passed_proc);
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
     MrValue r = api->proc_call(saved->ctx, M(proc), argc, mr_args(argc, argv, small));
     capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
     return check(r);
 }
 
@@ -6089,8 +6097,12 @@ rb_call_super(int argc, const VALUE *argv)
 {
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
     MrValue r = api->call_super(saved->ctx, argc, mr_args(argc, argv, small), saved->block);
     capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
     return check(r);
 }
 
@@ -6246,9 +6258,13 @@ rb_block_call(VALUE obj, ID mid, int argc, const VALUE *argv, rb_block_call_func
     VALUE proc = block_proc_new(bl_proc, data2, current_block_proc());
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
     MrValue r = api->funcall_sym(saved->ctx, M(obj), (MrSym)mid, argc,
                                  mr_args(argc, argv, small), M(proc));
     capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
     return iterate_call(r);
 }
 
@@ -8928,6 +8944,20 @@ io_sync_out(struct capi_io *e)
         consumed = 0;
     if (e->fptr.fd == e->fd0 && e->fptr.mode == e->mode0 && consumed == 0)
         return 0;
+    if (e->fptr.fd == e->fd0) {
+        /* The extension kept the descriptor. If the object no longer has
+         * it -- Ruby code closed or reopened the IO since the last sync,
+         * on a path that did not refresh this struct -- the object's state
+         * wins: writing the stale descriptor back would attach a closed
+         * (or by now reused) fd to it (#2358). */
+        MrIoState st;
+        if (api->io_state(ctx(), M(e->obj), &st) != 0)
+            return -1;
+        if (st.fd != e->fd0) {
+            io_fill(e, &st);
+            return 0;
+        }
+    }
     if (api->io_update(ctx(), M(e->obj), e->fptr.fd, e->fptr.mode, (size_t)consumed) != 0)
         return -1;
     return io_sync_in(e);
@@ -12493,8 +12523,8 @@ TRACEARG_ATTR(object)
 
 /*
  * The frames of the current thread, innermost first: `locations` is
- * `caller_locations(0)` and `frames` one `[self, class, binding]` per
- * entry of it (`Kernel.__debug_frames`). Both are taken when the
+ * `caller_locations(0)` and `frames` one `[self, class, binding, iseq]`
+ * per entry of it (`Kernel.__debug_frames`). Both are taken when the
  * inspector is opened, as CRuby collects its bindings then.
  */
 struct rb_debug_inspector_struct {
@@ -12544,11 +12574,41 @@ rb_debug_inspector_frame_binding_get(const rb_debug_inspector_t *dc, long index)
     return inspector_frame(dc, index, 2);
 }
 
+/* The frame's body as a `TracePoint::InstructionSequence` (monoruby has
+ * no RubyVM::InstructionSequence); nil for a C frame. */
 VALUE
 rb_debug_inspector_frame_iseq_get(const rb_debug_inspector_t *dc, long index)
 {
-    inspector_frame(dc, index, 0);
-    return Qnil;
+    VALUE id = inspector_frame(dc, index, 3);
+    if (NIL_P(id)) return Qnil;
+    VALUE klass = rb_path2class("TracePoint::InstructionSequence");
+    return rb_funcall(klass, rb_intern("__of_id"), 1, id);
+}
+
+/* debug.gem's non-MRI build turns a frame's iseq into its realpath
+ * through these two. An "rb_iseq_t *" here is the handle object itself
+ * (a TracePoint::InstructionSequence, cached per iseq, so it stays the
+ * same object while the frame lives). */
+typedef struct rb_iseq_struct rb_iseq_t;
+
+const rb_iseq_t *
+rb_iseqw_to_iseq(VALUE iseqw)
+{
+    return (const rb_iseq_t *)iseqw;
+}
+
+VALUE
+rb_iseq_realpath(const rb_iseq_t *iseq)
+{
+    if (iseq == NULL) return Qnil;
+    return rb_funcall((VALUE)iseq, rb_intern("absolute_path"), 0);
+}
+
+VALUE
+rb_iseq_path(const rb_iseq_t *iseq)
+{
+    if (iseq == NULL) return Qnil;
+    return rb_funcall((VALUE)iseq, rb_intern("path"), 0);
 }
 
 /* How deep the frame is, counted from the outermost one: only what two

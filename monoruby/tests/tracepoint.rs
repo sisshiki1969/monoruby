@@ -1534,6 +1534,23 @@ fn frame_events_in_threads_and_fibers() {
 // --- :script_compiled ---
 
 #[test]
+fn script_compiled_method_id_of_module_eval() {
+    // `module_eval` is a method of its own, not an alias of `class_eval`
+    // (#2360).
+    run_test_once(
+        r##"
+        log = []
+        tp = TracePoint.new(:script_compiled) { |t| log << [t.method_id, t.callee_id] }
+        tp.enable
+        String.module_eval("1")
+        String.class_eval("2")
+        tp.disable
+        log
+        "##,
+    );
+}
+
+#[test]
 fn script_compiled_events_of_eval() {
     // After the source is compiled and before it runs, in the method
     // that compiled it: its String, the caller's line and frame.
@@ -1644,25 +1661,202 @@ fn script_compiled_event_attributes_and_a_hook_that_raises() {
     );
 }
 
+// The same description of an instruction sequence on both sides: CRuby's
+// `RubyVM::InstructionSequence` through `to_a`, monoruby's through the
+// methods the debug gem calls (there is no `RubyVM` here).
+const ISEQ_DESC: &str = r##"
+def tp_iseq_desc(is, out = [], depth = 0)
+  lines = {}
+  if defined?(RubyVM::InstructionSequence)
+    a = is.to_a
+    line = 0
+    a[13].each do |e|
+      case e
+      when Integer then line = e
+      when Symbol then (lines[line] = [e, *lines[line]]) if e.to_s.start_with?("RUBY_EVENT_")
+      end
+    end
+    type, cl = a[9], a[4][:code_location]
+    params = a[10][0...a[4][:arg_size]].select { _1.is_a?(Symbol) && !%i[* ** &].include?(_1) }
+  else
+    is.traceable_lines_norec(lines)
+    type, cl, params = is.type, is.code_location, is.parameters_symbols
+  end
+  path = is.path.start_with?("(eval at ") ? "(eval)" : File.basename(is.path)
+  out << [depth, type, path, File.basename(is.absolute_path || "-"), is.label,
+          is.base_label, is.first_lineno, cl, params, lines]
+  is.each_child { |c| tp_iseq_desc(c, out, depth + 1) }
+  out
+end
+"##;
+
 #[test]
-fn script_compiled_has_no_instruction_sequence() {
-    // There is no `RubyVM::InstructionSequence` to hand out.
+fn script_compiled_instruction_sequence() {
+    // The instruction sequence of a loaded file and of an `eval`, and the
+    // ones inside them: their kinds, places, parameters and the lines
+    // their events can be raised at.
+    run_test_once(&format!(
+        r##"
+        {ISEQ_DESC}
+        dir = "/tmp/tp_iseq_#{{$$}}"
+        Dir.mkdir(dir)
+        File.write("#{{dir}}/tp_iseq.rb", <<~'SRC')
+          class TpIseqCalc
+            def foo(a, b = 1, *r, k:, **kw, &blk)
+              x = a * 2
+              [1, 2].each do |i|
+                x += i
+              end
+              x + 1
+            end
+          end
+          def tp_iseq_bar = 1
+          def tp_iseq_empty
+          end
+          def tp_iseq_qux
+            [1].each do |x|
+              y = x
+            end
+            :ok
+          end
+        SRC
+        seen = []
+        tp = TracePoint.new(:script_compiled) {{ |t| seen << t.instruction_sequence }}
+        tp.enable
+        load("#{{dir}}/tp_iseq.rb")
+        eval("1.times {{ |j| j + 1 }}\ndef tp_iseq_in_eval(z) = z")
+        tp.disable
+        File.delete("#{{dir}}/tp_iseq.rb")
+        Dir.rmdir(dir)
+        seen.map {{ tp_iseq_desc(_1) }}
+        "##
+    ));
+}
+
+#[test]
+fn hook_caller_locations_report_the_traced_line() {
+    // Inside a hook, the frame the event stopped is at the event's line,
+    // as `caller_locations` and `caller` see it.
+    run_test_once(
+        r##"
+        $tp_base = __LINE__
+        def tp_cl_empty
+        end
+        def tp_cl_sum
+          a = 1
+          b = 2
+          a + b
+        end
+        def tp_cl_rescue
+          [1].each do |x|
+            y = x
+          end
+          raise "e"
+        rescue => e
+          :ok
+        end
+        out = []
+        tp = TracePoint.new(:call, :line, :return, :b_call, :b_return, :raise, :rescue) do |t|
+          next unless t.path == __FILE__ && t.method_id
+          out << [t.event, t.lineno - $tp_base, caller_locations(1, 1)[0].lineno - $tp_base,
+                  caller(1, 1)[0][/:(\d+):/, 1].to_i - $tp_base]
+        end
+        tp.enable
+        tp_cl_empty
+        tp_cl_sum
+        tp_cl_rescue
+        tp.disable
+        out
+        "##,
+    );
+}
+
+#[test]
+fn line_events_of_a_loaded_file() {
+    // The first line of a `load`ed or `require`d file, or of an `eval`,
+    // raises `:line` too.
+    run_test_once(
+        r##"
+        dir = "/tmp/tp_line_load_#{$$}"
+        Dir.mkdir(dir)
+        File.write("#{dir}/tp_line_a.rb", "x = 1\ny = x + 1\n")
+        File.write("#{dir}/tp_line_b.rb", "$tp_line_b = 3\n")
+        log = []
+        tp = TracePoint.new(:line) { |t| log << [File.basename(t.path), t.lineno] if t.path.start_with?(dir) }
+        tp.enable
+        load("#{dir}/tp_line_a.rb")
+        require("#{dir}/tp_line_b")
+        tp.disable
+        tp = TracePoint.new(:line) { |t| log << [:eval, t.lineno] if t.path.start_with?("(eval at ") }
+        tp.enable
+        eval("a = 1\nb = a + 1")
+        eval("c = 2", nil, "(eval at named)", 10)
+        tp.disable
+        Dir.children(dir).each { |f| File.delete("#{dir}/#{f}") }
+        Dir.rmdir(dir)
+        log
+        "##,
+    );
+}
+
+#[test]
+fn instruction_sequences_for_the_debugger() {
+    // monoruby's own: what stands for `RubyVM::InstructionSequence`
+    // (`TracePoint::InstructionSequence`), and what the debug gem's load
+    // hook adds (`ObjectSpace.each_iseq`, `DEBUGGER__::RubyVM`).
     let v = run_test_no_result_check(
         r#"
         r = []
-        tp = TracePoint.new(:script_compiled) do |t|
-          begin
-            t.instruction_sequence
-          rescue NotImplementedError => e
-            r << e.message
-          end
+        def tp_dbg_target(a)
+          b = a + 1
+          b * 2
         end
-        tp.enable { eval("1") }
-        raise "got #{r.inspect}" unless r == ["TracePoint#instruction_sequence is not supported"]
+        is = TracePoint::InstructionSequence.of(method(:tp_dbg_target))
+        r << is.equal?(TracePoint::InstructionSequence.of(method(:tp_dbg_target)))
+        r << [is.label, is.first_lineno - __LINE__, is.type, is.path == __FILE__]
+        r << is.inspect.start_with?("<TracePoint::InstructionSequence:tp_dbg_target@")
+        r << (TracePoint::InstructionSequence.new rescue :no_new)
+        r << (TracePoint::InstructionSequence.of(1) rescue $!.class)
+        r << TracePoint::InstructionSequence.of(proc { 1 }).type
+        r << TracePoint::InstructionSequence.of(method(:puts))
+        # `enable(target: iseq)`, as a breakpoint on a method line.
+        seen = []
+        tp = TracePoint.new(:line) { |t| seen << t.lineno - __LINE__ }
+        tp.enable(target: is, target_line: is.first_lineno + 2) do
+          tp_dbg_target(1)
+          [1].each { |x| x }
+        end
+        r << seen
+        # The debug gem's hook.
+        r << defined?(ObjectSpace.each_iseq)
+        module DEBUGGER__; end
+        require "monoruby_hooks/debug_session"
+        r << ObjectSpace.each_iseq.any? { _1.equal?(is) }
+        r << ObjectSpace.each_iseq.none? { _1.path.include?("/builtins/") }
+        r << DEBUGGER__.module_eval("RubyVM::InstructionSequence").equal?(TracePoint::InstructionSequence)
+        r << defined?(::RubyVM)
+        expected = [true, ["tp_dbg_target", -6, :method, true], true, :no_new, TypeError, :block, nil,
+                    [-12], nil, true, true, true, nil]
+        raise "got #{r.inspect}" unless r == expected
         r.size
         "#,
     );
-    assert_eq!(v.try_fixnum(), Some(1));
+    assert_eq!(v.try_fixnum(), Some(13));
+}
+
+#[test]
+fn objspace_allocation_info_without_tracing() {
+    // `require "objspace"` loads; nothing is traced, so every allocation
+    // question answers nil, as on CRuby.
+    run_test_once(
+        r##"
+        require "objspace"
+        o = Object.new
+        [ObjectSpace.allocation_sourcefile(o), ObjectSpace.allocation_sourceline(o),
+         ObjectSpace.allocation_class_path(o), ObjectSpace.allocation_method_id(o),
+         ObjectSpace.allocation_generation(o)]
+        "##,
+    );
 }
 
 // --- :fiber_switch ---

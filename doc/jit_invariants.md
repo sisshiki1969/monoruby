@@ -293,8 +293,8 @@ JIT は「呼び出しが起きた事実」そのものを消している:
 `:c_call` / `:c_return` もこの不変条件に入る（JIT は基本演算・属性・
 `Struct` のアクセサを展開する）。求められている間は加えて、全ネイティブ
 メソッドの入口を共通のスタブに差し替え、インタプリタの基本演算の高速経路を
-止める（`Globals::set_native_trace`、`doc/tracepoint.md` §4.12）。
-`Kernel#set_trace_func` はその上に載った TracePoint である（§4.13）。
+止める（`Globals::set_native_trace`、`doc/tracepoint.md` §4.14）。
+`Kernel#set_trace_func` はその上に載った TracePoint である（§4.15）。
 
 ### 3.10 I10: GC がオブジェクトを動かさないこと
 

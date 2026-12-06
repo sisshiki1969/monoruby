@@ -27,7 +27,7 @@ debug inspector）の設計。段階を分けて入れており、この文書�
 | `:rescue` | 済 | `runtime::rescue_matched`（`rescue` 節の一致判定。インタプリタだけが実行する命令なので trace mode は要らない。§4.8） |
 | `:script_compiled` | 済 | `eval` 系の組み込みと `require` / `load`（コンパイルの後、実行の前。§4.10） |
 | `:fiber_switch` | 済 | ファイバの切り替えから戻った側（Rust の切り替え関数、ファイバ invoker、コンパイル済みの `Fiber.yield`。§4.11） |
-| `:c_call` `:c_return` | 済 | Rust 製メソッドの呼び出し。トレース中は全ネイティブメソッドを共通のスタブ経由で呼ぶ（§4.12） |
+| `:c_call` `:c_return` | 済 | Rust 製メソッドの呼び出し。トレース中は全ネイティブメソッドを共通のスタブ経由で呼ぶ（§4.14） |
 
 `TracePoint.new` はどのイベント名でも CRuby と同じ検査（未知の名前は
 ArgumentError、Symbol に変換できない引数は TypeError、ブロック無しは
@@ -41,9 +41,12 @@ ArgumentError）で受け付ける。`TracePoint` のイベントはすべて上
 全イベント（`RUBY_EVENT_TRACEPOINT_ALL`、`Kernel.__tp_event_flag(:__all)`）。
 
 `enable(target:)` と `enable(target:, target_line:)` は動く（§4.9）。
+`TracePoint#instruction_sequence` は命令列オブジェクト
+`TracePoint::InstructionSequence` を返す（§4.12）。これと `objspace` の代わりで
+debug gem がデバッガとして動く（§6.3）。
 
 `Kernel#set_trace_func` / `Thread#set_trace_func` / `Thread#add_trace_func` も
-動く（§4.13）。
+動く（§4.15）。
 
 ## 2. 構成
 
@@ -424,7 +427,9 @@ CRuby は対象の iseq の命令列にだけイベントを埋め込む。monor
 含まれる）にあるときだけ呼ばれる。
 
 - 対象は Ruby で書かれた `Method` / `UnboundMethod` / `Proc`（`define_method`
-  のメソッドはそのブロック）。それ以外は ArgumentError
+  のメソッドはそのブロック）と、命令列オブジェクト
+  `TracePoint::InstructionSequence`（§4.12。debug gem の行ブレークポイントは
+  これを `target:` に、行を `target_line:` に渡す）。それ以外は ArgumentError
   `specified target is not supported`（CRuby と同じ）。
 - 対象とその中のブロックが上げ得るイベントだけに絞る。1 つも残らなければ
   ArgumentError `can not enable any hooks`（例: メソッドに `:b_call` だけ）。
@@ -465,8 +470,8 @@ CRuby は対象の iseq の命令列にだけイベントを埋め込む。monor
   前に `tracepoint::eval_script`（ビットを見るだけ）で取っておく。
 - 構文エラーのソース、ブロックを渡した `instance_eval { }`、2 回目以降の
   `require` では上がらない。フックが例外を上げると、そのソースは実行されない。
-- `instruction_sequence` は `NotImplementedError`
-  （`RubyVM::InstructionSequence` が無い）。
+- `instruction_sequence` はコンパイルしたスクリプト（ファイル、`eval` の
+  ソース）の命令列オブジェクト（§4.12）。
 - 埋め込み側が渡すスクリプト（`Executor::exec_script`）とメインスクリプトは
   上げない。
 
@@ -519,7 +524,66 @@ CRuby は対象の iseq の命令列にだけイベントを埋め込む。monor
   `Fiber#resume` などのフレームで `:raise` がもう 1 回上がる
   （`switched_back` が `raise_traced` を倒す）。以前は最初の 1 回だけだった。
 
-### 4.12 `:c_call` / `:c_return`
+### 4.12 命令列オブジェクト（`TracePoint::InstructionSequence`）
+
+debug gem はブレークポイントを置くコードを命令列で探す
+（`ObjectSpace.each_iseq`、`iseq.traceable_lines_norec`、
+`enable(target: iseq, target_line:)`）。monoruby には `RubyVM` が無い
+（ライブラリは `defined?(RubyVM)` を「CRuby の VM」の意味で使う。bootsnap は
+`RubyVM::InstructionSequence.load_iseq` を使い、debug の extconf.rb は
+CRuby 用の分岐に入って失敗する）ので、命令列は
+**`TracePoint::InstructionSequence`**（`builtins/tracepoint.rb`）として
+渡す。中身は iseq の番号（`ISeqId`）だけで、iseq ごとに 1 つ
+（`ObjectSpace::WeakMap` でキャッシュ）。`new` / `allocate` は無い。
+
+- 情報は `builtins/iseq.rs` の `Kernel.__iseq_*` から取る:
+  `path` / `absolute_path`（`eval` は nil）/ `label` / `base_label` /
+  `first_lineno` / `code_location`（`first_line` / `last_line`）/ `type`
+  （`:main` `:top` `:eval` `:method` `:class` `:block`）/ `each_child`（字句的に
+  直接含まれる本体、ソース順）/ `parameters_symbols` /
+  `traceable_lines_norec` / `traceable_lines_rec`（`{行 => [イベント名, ...]}`。
+  `:line` は TraceSites（§4.7）と同じもの、入口と出口のイベントは本体の
+  最初の `:line` の行と `end` の行）。値は CRuby の `to_a` から debug gem が
+  読むものと同じ（ファイルとメインの `first_lineno` は 0、`eval` の `label` は
+  `<compiled>` も含めて）。
+- 入手先: `TracePoint#instruction_sequence`（`:script_compiled`）、
+  `TracePoint::InstructionSequence.of(method / proc)`、
+  `rb_debug_inspector_frame_iseq_get`（§6.2）、それと
+  `ObjectSpace.each_iseq`。
+- builtins/*.rb の本体（Ruby で書いた core メソッド）、
+  `# monoruby-untraced: true` のファイルの本体は C 関数の代わりなので、
+  命令列を持たない（nil。§3 の C フレームと同じ扱い）。
+- `ObjectSpace.each_iseq` と debug gem の `RubyVM` は
+  `stdlib/monoruby_hooks/debug_session.rb` が定義する。gem の
+  `debug/session.rb` を読んだ直後に `Executor::run_load_hooks` が読む
+  （どのコピーの gem でも）。`RubyVM` は `DEBUGGER__` の private 定数
+  （error_highlight の `RubyVM` と同じ形）で、外からは見えない。
+- debug gem の C 拡張（非 MRI 用のビルド）がフレームのファイルを得るのに使う
+  `rb_iseqw_to_iseq` / `rb_iseq_realpath`（と `rb_iseq_path`）は C API 層に
+  ある。`rb_iseq_t *` は命令列オブジェクトそのもの。
+- CRuby との差: `rescue` / `ensure` 節は別の命令列にならない（本体の命令列に
+  含まれる）。debug gem は行で探すので、節の中の行にもブレークポイントは
+  置ける。
+
+### 4.13 フックの中のバックトレース
+
+フックは止まったフレームの上でブロックとして走る。`caller_locations` /
+`caller` / `Thread#backtrace` は呼び出し元フレームの行を「そのフレームが
+次のフレームを呼んだ pc」から求めるので、フックを普通に呼ぶと、止まった
+フレームは行を持たない（以前は本体の先頭行、`1` などになった）。`fire` は
+フックを
+
+- 命令に付いたイベント（`:line`、`:call` / `:b_call`、`:raise` など）では、
+  その pc を呼び出し位置として（`Executor::at_site_pc`）、
+- 命令の無い行のイベント（`:return` / `:b_return` は `end` の行、`:rescue`
+  は節の行、行の無い本体の `:call` は `def` の行）では、その行を
+  `HookSite::Line` として（`method_added` 型のフックと同じ仕組み）
+
+呼ぶ。`:call` / `:b_call` のフレームは本体の最初の `:line` の命令に立つ
+（CRuby の pc はプロローグの後の最初の命令）。debug gem の `bt` /
+`up` / `down` やステップの位置はこれを読む。
+
+### 4.14 `:c_call` / `:c_return`
 
 Rust で書かれたメソッド（§3）の出入り。呼び出しは JIT の中で一番形を変える
 （基本演算の展開、`Array#[]` などのインライン生成、属性と `Struct` の
@@ -548,8 +612,9 @@ Rust で書かれたメソッド（§3）の出入り。呼び出しは JIT の�
      nil で上げる。CRuby と同じく `:raise` の後になる。`:c_return` の
      フックが上げた例外は保留中のエラーを置き換える。
 
-   `disable` では、`codeptr` が今もスタブを指している関数だけ元に戻す
-   （`untrace_natives`）。
+   `disable` では覚えておいた入口を全部戻す（`untrace_natives`）。
+   トレース中に入口が変わるのはメソッドの定義だけで、そのときは新しい
+   入口を覚え直している。
 2. **基本演算の高速経路を止める。** インタプリタは `1 + 2` や `a[0]` を
    メソッドを呼ばずに計算する（`bop_flags` を見て、再定義されていなければ
    その場で計算）。トレース中は `bop_flags` の語を全ビット立てた値にして
@@ -582,7 +647,7 @@ Rust で書かれたメソッド（§3）の出入り。呼び出しは JIT の�
 **`enable(target:)`** は CRuby と同じく C のイベントを上げない（対象の
 命令のイベントだけを有効にする）。求めても例外にはならない。
 
-### 4.13 `set_trace_func`
+### 4.15 `set_trace_func`
 
 `Kernel#set_trace_func(proc)` / `Thread#set_trace_func(proc)` /
 `Thread#add_trace_func(proc)` は Rust のメソッドで（CRuby と同じく C の
@@ -608,10 +673,10 @@ TypeError。
    `:line`、および `:rescue`（§4.5〜§4.8）。当初は第 4 段にしていた
    `enable(target:)` / `target_line:` も、フィルタとして入れた（§4.9）。
 3. **第 3 段（済）**: `:c_call` / `:c_return`（Rust 製メソッドの呼び出し。§3 の
-   規則どおり）と、それを含む `:a_call` / `:a_return`（§4.12）。
+   規則どおり）と、それを含む `:a_call` / `:a_return`（§4.14）。
 4. **`:script_compiled` / `:fiber_switch`（済）**: どちらもランタイムの中で
    起きるので、第 3 段を待たずに入れた（§4.10、§4.11）。
-5. **`set_trace_func`（済）**: 第 3 段の上に載せた（§4.13）。
+5. **`set_trace_func`（済）**: 第 3 段の上に載せた（§4.15）。
 6. **その後**: trace mode で走るコードをイベント付きでコンパイルすること
    （いまはインタプリタだけ）、`:line` を安くすること（§8）。
 
@@ -641,7 +706,7 @@ CRuby と同じく `ruby.h` から見える。
 
 - `locations` = `caller_locations(0)`
 - `frames` = `Kernel.__debug_frames`（`locations` と同じフレームの並びで、
-  1 フレームにつき `[self, class, binding]`）
+  1 フレームにつき `[self, class, binding, iseq]`）
 
 を取り、`func(dc, data)` を呼ぶ。2 つは同じ歩き方（透過ネイティブフレームを
 飛ばす規則も同じ）なので添字が揃う。
@@ -652,8 +717,10 @@ CRuby と同じく `ruby.h` から見える。
   なるので、送出したフレームから外側の Binding が並ぶ（bindex の使い方）。
 - `rb_debug_inspector_frame_class_get` はフレームのメソッドが定義されている
   クラス（メソッドの外は nil）。
-- `rb_debug_inspector_frame_iseq_get` は**常に nil**（InstructionSequence
-  オブジェクトが無い）。
+- `rb_debug_inspector_frame_iseq_get` は Ruby のフレームでは命令列
+  オブジェクト（§4.12）、C / Rust のフレームと Ruby で書いた core メソッドの
+  フレームでは nil。命令列の無いフレームは Binding も nil（CRuby の C
+  フレームと同じ）。
 - `rb_debug_inspector_frame_depth` / `rb_debug_inspector_current_depth` は
   相対的な深さとしてだけ意味を持つ（CRuby と同じく差を取って使う）。
 
@@ -663,9 +730,13 @@ CRuby と同じく `ruby.h` から見える。
   Binding を付ける。`Exception#bindings` と `Skiptrace.current_bindings` が
   CRuby と同じ結果になる。
 - **debug_inspector**: `DebugInspector.open { |dc| ... }`。
-- **debug** の C 拡張: ビルドでき、`DEBUGGER__.capture_frames` /
-  `frame_depth` が動く。gem の Ruby 側は `RubyVM::InstructionSequence` を
-  使うので、デバッガとしてはまだ動かない。
+- **debug**（1.11.1）: C 拡張がビルドでき、命令列オブジェクト（§4.12）と
+  `objspace` の代わり（`stdlib/objspace.rb`: `allocation_*` は追跡していない
+  ときの CRuby と同じく nil を返す。残りは #1951）で、デバッガとして動く。
+  `debugger` / `binding.break` で止まり、`p` / `info locals` / `bt` / `up` /
+  `down` / `n` / `s` / `finish` / `b 行` / `watch` / `c` の出力と止まる位置は
+  CRuby 4.0.9 と同じ（Rails の `bin/rails runner` の中でも）。`trace call`
+  は `:c_call` が要るので第 3 段待ち。
 
 未実装: `rb_profile_frames` の系列、`rb_add_event_hook` の系列、postponed
 job。参照するだけならロードでき、呼ぶと `NotImplementedError`
@@ -686,8 +757,12 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   要素を足していく配列に Ruby 製の core メソッド（`Array#tally` など）を
   トレース中に使うと、走査の中の呼び出しが配列を伸ばし続けて終わらない
   （CRuby では C なので起きない。`:line` のフックでも同じ）。
-- `rb_debug_inspector_frame_iseq_get` は常に nil（§6.2）。
-  `TracePoint#instruction_sequence` は `NotImplementedError`（§4.10）。
+- 命令列は `RubyVM::InstructionSequence` ではなく
+  `TracePoint::InstructionSequence`（§4.12）。`rescue` / `ensure` 節は別の
+  命令列にならない。
+- debug inspector の `backtrace_locations` で、C フレームの位置が呼び出し元の
+  行になる（CRuby は path が nil、行が 0。debug gem の `bt` では
+  `#<none>:0` と出る所）。#2386 と同じ原因。
 
 実装上の制約によるもの:
 
@@ -752,14 +827,19 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   resume / yield / transfer、例外で終わるファイバ、`Fiber#raise`、別スレッド、
   `target_thread`、コンパイル済みの `Fiber.yield`、中断中に有効化した場合、
   例外を上げるフック、外部列挙）、ファイバをまたぐ `:raise`、フックの中で
-  作ったファイバ、`:c_call` / `:c_return`（JIT を温めた後の演算子・
-  インデックス・属性・`Struct` のアクセサ、`!=` の中の `==`、例外で抜ける
-  場合と例外を上げるフック、`target:`、トレース中に定義したメソッド、
-  トレース中の演算子の再定義）、`set_trace_func` と
-  `Thread#set_trace_func` / `#add_trace_func`。スナップショットオラクルで CRuby 4.0.9 と比較（JIT を温めた
+  作ったファイバ、フックの中の `caller_locations` / `caller` の行、
+  `load` / `require` したファイルと `eval` の 1 行目の `:line`、
+  `:script_compiled` の命令列（種類、位置、引数、イベントの行、子。CRuby 側は
+  `to_a` から同じ形にして比べる）、`objspace`、`:c_call` / `:c_return`（JIT を
+  温めた後の演算子・インデックス・属性・`Struct` のアクセサ、`!=` の中の
+  `==`、`send` / `Proc#call`、例外で抜ける場合と例外を上げるフック、
+  `target:`、トレース中に定義したメソッド、トレース中の演算子の再定義）、
+  `set_trace_func` と `Thread#set_trace_func` / `#add_trace_func`。
+  スナップショットオラクルで CRuby 4.0.9 と比較（JIT を温めた
   25 回の繰り返し込み。つまり毎回 trace mode に入って出る）。全イベントを
   受け付けること、イベント無しの `TracePoint.new`、`tracepoint.rb` を追跡
-  しないことは直接検査。
+  しないこと、`TracePoint::InstructionSequence.of` と `enable(target: iseq)`、
+  debug gem 用の `ObjectSpace.each_iseq` / `DEBUGGER__::RubyVM` は直接検査。
 - `monoruby/src/builtins/tracepoint.rs` の単体テスト — `:rescue` のフック、
   `:fiber_switch` と `:script_compiled` のフックでは trace mode に入らず
   コンパイル済みコードが残ること、`:line` では消えること
@@ -769,7 +849,8 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
 - `monoruby/src/parser/trace_lines.rs` の単体テスト — どのノードがフラグ付きか。
 - `monoruby/tests/capi/capi_trace.{c,rb}` — 同じ C ソースを CRuby と monoruby
   でビルドして出力を比較（`tests/capi.rs`）。C のフック、`rb_tracearg_*`
-  （`return_value` を含む）、debug inspector、bindex と同じ「`:raise` の
+  （`return_value` を含む）、debug inspector（フレームごとの命令列を
+  `rb_iseq_realpath(rb_iseqw_to_iseq(iseq))` まで）、bindex と同じ「`:raise` の
   フックから inspector を開く」形。
 - ruby/spec: `core/tracepoint` は 79 例すべて（第 1 段では 18）、
   `core/kernel/set_trace_func_spec` も全通過。`optional/capi` の

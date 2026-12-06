@@ -54,6 +54,7 @@ mod thread;
 pub(crate) use thread::fiber_local_table;
 mod time;
 pub(crate) mod tracepoint;
+pub(crate) mod iseq;
 mod prism;
 mod true_class;
 mod warning;
@@ -173,6 +174,7 @@ pub(crate) fn init_builtins(globals: &mut Globals) {
     symbol::init(globals);
     binding::init(globals);
     tracepoint::init(globals, kernel.id());
+    iseq::init(globals, kernel.id());
     dir::init(globals);
     match_data::init(globals);
     set::init(globals);

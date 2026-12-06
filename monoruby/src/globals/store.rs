@@ -2014,7 +2014,7 @@ impl Store {
                 }
                 // An eval body is a transparent frame: CRuby labels it
                 // exactly like the frame the eval was written in.
-                if iseq.is_eval
+                if iseq.eval_body
                     && let Some(outer) = iseq.outer
                 {
                     return self.describe_func(self[outer].func_id(), hint, label);
@@ -2032,7 +2032,7 @@ impl Store {
                     {
                         break;
                     }
-                    if !outer_iseq.is_eval {
+                    if !outer_iseq.eval_body {
                         depth += 1;
                     }
                     base = outer_iseq.outer;
@@ -2469,6 +2469,7 @@ impl Store {
         let (fid, compile_info) = self.new_block(outer, compile_info, true, loc, result.source_info)?;
         let iseq = self[fid].is_iseq().unwrap();
         self[iseq].is_eval = true;
+        self[iseq].eval_body = true;
         Ok((fid, compile_info))
     }
 

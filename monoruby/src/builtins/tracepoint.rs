@@ -192,8 +192,15 @@ impl TraceSites {
             .1
             .clone();
         let func = &store[info.func_id()];
+        // A script's body (a file, an `eval`) is all of its source, though
+        // its own extent is that of its first statement.
+        let extent = if func.is_toplevel() || info.is_eval || func.name() == Some(IdentId::_MAIN) {
+            (0, source.code.len())
+        } else {
+            (info.loc.0, info.loc.1)
+        };
         let sites: Rc<[TraceSite]> =
-            Self::build(&lines, info, func.is_method() || func.is_classdef()).into();
+            Self::build(&lines, info, extent, func.is_method() || func.is_classdef()).into();
         self.iseqs.insert(iseq, sites.clone());
         sites
     }
@@ -211,11 +218,17 @@ impl TraceSites {
     /// nothing (a literal or a variable nothing reads) is never entered
     /// and raises nothing, as on CRuby.
     ///
-    /// *defined* is whether the body is one a statement of the enclosing
-    /// body defines (`def`, `class`): that statement has the same extent
-    /// as the body and is not part of it.
+    /// *extent* is the first and the last byte of the body. *defined* is
+    /// whether the body is one a statement of the enclosing body defines
+    /// (`def`, `class`): that statement has the same extent as the body
+    /// and is not part of it.
     ///
-    fn build(src: &SourceLines, info: &ISeqInfo, defined: bool) -> Vec<TraceSite> {
+    fn build(
+        src: &SourceLines,
+        info: &ISeqInfo,
+        extent: (usize, usize),
+        defined: bool,
+    ) -> Vec<TraceSite> {
         const LOOP_START: u8 = 14;
         const LOOP_END: u8 = 15;
         const BR: u8 = 36;
@@ -267,8 +280,8 @@ impl TraceSites {
                 let n = src.node(i);
                 let (start, end) = (n.start as usize, n.end as usize);
                 // A node around this body belongs to the enclosing one.
-                let around = start <= info.loc.0 && info.loc.1 <= end;
-                if around && (defined || (start, end) != (info.loc.0, info.loc.1)) {
+                let around = start <= extent.0 && extent.1 <= end;
+                if around && (defined || (start, end) != extent) {
                     break;
                 }
                 chain.push(i);
@@ -371,6 +384,8 @@ pub(crate) struct TraceArg {
     /// The Ruby frame `#binding` captures: the frame above it (`None`
     /// when the event stopped that very frame), the frame, and its pc.
     site: Option<(Option<Cfp>, Cfp, BytecodePtr)>,
+    /// The body a `:script_compiled` compiled: `#instruction_sequence`.
+    script: Option<ISeqId>,
 }
 
 impl TraceArg {
@@ -390,6 +405,7 @@ impl TraceArg {
             frame: None,
             inlined: None,
             site: None,
+            script: None,
         }
     }
 
@@ -411,13 +427,14 @@ impl TraceArg {
             frame: Some(frame),
             inlined: None,
             site: site.and_then(|(callee, f, pc)| Some((callee, f, pc?))),
+            script: None,
         }
     }
 }
 
 pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
     globals.define_builtin_class_func(kernel, "__tp_event_flag", tp_event_flag, 1);
-    globals.define_builtin_class_func(kernel, "__tp_enable", tp_enable, 6);
+    globals.define_builtin_class_func(kernel, "__tp_enable", tp_enable, 7);
     globals.define_builtin_class_func(kernel, "__tp_disable", tp_disable, 1);
     globals.define_builtin_class_func(kernel, "__tp_enabled", tp_enabled, 1);
     globals.define_builtin_class_func(kernel, "__tp_attr", tp_attr, 1);
@@ -557,11 +574,17 @@ fn tp_enable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
         ));
     }
     let thread = lfp.arg(3);
-    let (events, target) = if lfp.arg(4).is_nil() {
+    // The target is an object, or the id of the body behind a
+    // `TracePoint::InstructionSequence`.
+    let iseq = lfp
+        .try_arg(6)
+        .and_then(|id| id.try_fixnum())
+        .and_then(|id| super::iseq::iseq_of_id(globals, id));
+    let (events, target) = if lfp.arg(4).is_nil() && iseq.is_none() {
         (events, None)
     } else {
         let line = lfp.arg(5).try_fixnum();
-        let (events, target) = target_of(globals, lfp.arg(4), events, line)?;
+        let (events, target) = target_of(globals, lfp.arg(4), iseq, events, line)?;
         (events, Some(target))
     };
     globals.trace.hooks.insert(
@@ -584,15 +607,20 @@ fn tp_enable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// `enable(target: target, target_line: line)` of a `TracePoint` for
 /// *events*: the [`Target`], and those of the events that something in
 /// it raises. A `Method`, an `UnboundMethod` or a `Proc` written in Ruby
-/// is a target; `ArgumentError` when it would never fire.
+/// is a target, and so is any body *target_iseq* names (a
+/// `TracePoint::InstructionSequence`, the script's own included);
+/// `ArgumentError` when it would never fire.
 ///
 fn target_of(
     globals: &mut Globals,
     target: Value,
+    target_iseq: Option<ISeqId>,
     events: u32,
     line: Option<i64>,
 ) -> Result<(u32, Target)> {
-    let (func_id, is_method) = if let Some(method) = target.is_method() {
+    let (func_id, is_method) = if let Some(iseq) = target_iseq {
+        (Some(globals.store[iseq].func_id()), false)
+    } else if let Some(method) = target.is_method() {
         (Some(method.func_id()), true)
     } else if let Some(method) = target.is_umethod() {
         (Some(method.func_id()), true)
@@ -811,13 +839,12 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         },
         // The String an `eval` compiled, nil for a file.
         "eval_script" if arg.event == event::SCRIPT_COMPILED => arg.value,
-        // There is no `RubyVM::InstructionSequence` to hand out.
-        "instruction_sequence" if arg.event == event::SCRIPT_COMPILED => {
-            return Err(MonorubyErr::not_implemented_err(
-                &globals.store,
-                "TracePoint#instruction_sequence is not supported".to_string(),
-            ));
-        }
+        // The id of the body compiled, which `builtins/tracepoint.rb`
+        // hands out as a `TracePoint::InstructionSequence`.
+        "instruction_sequence" if arg.event == event::SCRIPT_COMPILED => match arg.script {
+            Some(iseq) => Value::integer(iseq.get() as i64),
+            None => Value::nil(),
+        },
         // An attribute the event does not have.
         _ => return Err(unsupported()),
     })
@@ -927,6 +954,24 @@ pub(crate) fn frame_binding(
     binding.as_val()
 }
 
+/// Where a backtrace taken in a hook shows the frame the event stopped
+/// (`fire`).
+enum HookFrameSite {
+    /// The pc of the instruction it stopped at.
+    Pc(usize),
+    /// A line no instruction need be on.
+    Line(crate::executor::HookSite),
+}
+
+/// Whether *pc* is the first instruction of *cfp*'s body: where
+/// `trace_enter` leaves a body that has no line of its own (`def m; end`),
+/// whose `:call` stands at the `def`'s line. The pc carries none.
+fn at_entry(globals: &Globals, cfp: Cfp, pc: BytecodePtr) -> bool {
+    globals.store[cfp.lfp().func_id()]
+        .is_iseq()
+        .is_some_and(|iseq| globals.store[iseq].get_pc(BcIndex::from(0)) == pc)
+}
+
 ///
 /// Call the hooks of *event*.
 ///
@@ -975,6 +1020,33 @@ fn fire(vm: &mut Executor, globals: &mut Globals, arg: TraceArg) -> Result<()> {
         vm.temp_push(*tp);
         vm.temp_push(*proc);
     }
+    // Where a backtrace taken in the hook shows the frame the event
+    // stopped. Without this the frame would have no line of its own
+    // there: the hook's block is pushed by an invoker, which leaves no pc
+    // under it.
+    //
+    // As a rule that is the instruction the frame stopped at, left under
+    // the block as a send leaves its pc (`Executor::at_site_pc`).
+    // `:return` / `:b_return` are on the line the body ends on, and
+    // `:rescue` on its clause's, which no instruction need be on: that
+    // line travels as a hook site instead (`Executor::with_hook_site`),
+    // as a `method_added`'s does.
+    let site = match (&arg.site, &arg.source) {
+        (Some((None, cfp, pc)), Some((source, line)))
+            if *cfp == vm.cfp()
+                && (event & (event::RETURN | event::B_RETURN | event::RESCUE) != 0
+                    || at_entry(globals, *cfp, *pc)) =>
+        {
+            Some(HookFrameSite::Line(crate::executor::HookSite::Line(
+                source.file_name().into_owned(),
+                *line as u32,
+            )))
+        }
+        (Some((None, cfp, pc)), _) if *cfp == vm.cfp() => {
+            Some(HookFrameSite::Pc(pc.as_ptr() as usize))
+        }
+        _ => None,
+    };
     vm.trace_args.push(arg);
     vm.trace_active = true;
     let errinfo = vm.errinfo();
@@ -983,7 +1055,13 @@ fn fire(vm: &mut Executor, globals: &mut Globals, arg: TraceArg) -> Result<()> {
         if i != 0 && !globals.trace.is_enabled(tp) {
             continue;
         }
-        if let Err(mut err) = vm.invoke_proc(globals, proc.as_proc_inner(), &[tp]) {
+        let mut run = |vm: &mut Executor| vm.invoke_proc(globals, proc.as_proc_inner(), &[tp]);
+        let res_hook = match &site {
+            Some(HookFrameSite::Pc(pc)) => vm.at_site_pc(*pc, run),
+            Some(HookFrameSite::Line(line)) => vm.with_hook_site(line.clone(), run),
+            None => run(vm),
+        };
+        if let Err(mut err) = res_hook {
             // Raised with the hooks off: it is not announced once it is
             // outside either.
             err.raise_traced = true;
@@ -1057,6 +1135,7 @@ pub(crate) fn raise(vm: &mut Executor, globals: &mut Globals, pc: Option<Bytecod
         frame: Some(frame),
         inlined: None,
         site: site.and_then(|(callee, f, pc)| Some((callee, f, pc?))),
+        script: None,
     };
     let res = vm.with_pending_error_held(|vm| fire(vm, globals, arg));
     if !had_trace && let Some(inner) = ex.is_exception_mut() {
@@ -1134,6 +1213,7 @@ fn frame_arg(
         frame: Some(cfp),
         inlined: None,
         site: Some((None, cfp, pc)),
+        script: None,
     }
 }
 
@@ -1184,7 +1264,7 @@ fn hook_result(vm: &mut Executor, res: Result<()>) -> Option<Value> {
 pub(crate) extern "C" fn trace_enter(
     vm: &mut Executor,
     globals: &mut Globals,
-    pc: BytecodePtr,
+    _pc: BytecodePtr,
 ) -> Option<Value> {
     if vm.trace_active {
         return Some(Value::nil());
@@ -1203,6 +1283,18 @@ pub(crate) extern "C" fn trace_enter(
     };
     let info = &globals.store[iseq];
     let line = info.sourceinfo.get_line(&info.loc) as usize;
+    // The frame stands at the first line of its body (CRuby's pc is on
+    // the first instruction past the prologue), for a backtrace or the
+    // Binding of a hook: not at `Init`, which carries the `def`'s line.
+    // A body with no line (`def m; end`) stands at that line, as on CRuby.
+    let pc = globals
+        .trace
+        .sites
+        .of(&globals.store, iseq)
+        .iter()
+        .find(|site| site.kind == TraceSiteKind::Line)
+        .map(|site| globals.store[iseq].get_pc(BcIndex::from(site.idx as usize)))
+        .unwrap_or_else(|| globals.store[iseq].get_pc(BcIndex::from(0)));
     let res = (|| {
         for event in [method, block] {
             if event & events != 0 {
@@ -1587,7 +1679,7 @@ pub(crate) fn eval_script(globals: &Globals, code: Value, bytes: &[u8]) -> Optio
 
 ///
 /// `:script_compiled`: *script* (the String of an `eval`, nil for a file)
-/// has been compiled and is about to run. The caller has tested
+/// has been compiled into the body *compiled* and is about to run. The caller has tested
 /// `globals.trace.events`.
 ///
 /// Raised in the native method that compiled it, whose frame is the
@@ -1601,12 +1693,16 @@ pub(crate) fn script_compiled(
     vm: &mut Executor,
     globals: &mut Globals,
     script: Value,
+    compiled: Option<FuncId>,
 ) -> Result<()> {
     let Some(frame) = vm.try_cfp() else {
         return Ok(());
     };
     let self_val = frame.lfp().self_val();
-    let arg = TraceArg::native(globals, event::SCRIPT_COMPILED, frame, self_val, script);
+    let arg = TraceArg {
+        script: compiled.and_then(|fid| globals.store[fid].is_iseq()),
+        ..TraceArg::native(globals, event::SCRIPT_COMPILED, frame, self_val, script)
+    };
     fire(vm, globals, arg)
 }
 
@@ -1703,13 +1799,73 @@ pub(crate) fn thread_event(vm: &mut Executor, globals: &mut Globals, event: u32)
 }
 
 ///
-/// `Kernel.__debug_frames`: one `[self, class, binding]` per frame of
-/// `Kernel.__caller_frames(0)`, for the debug inspector
+/// The events a `TracePoint` can be enabled for in the body *iseq*, each
+/// with its line, in the order CRuby's instruction list carries them
+/// (`RubyVM::InstructionSequence#to_a`'s body, which the debug gem reads
+/// for the lines a breakpoint can go on): each `:line`, the body's entry
+/// (`:call` / `:b_call` / `:class`) on its first line, its explicit
+/// returns and its exit (`:return` / `:b_return` / `:end`) on the line it
+/// ends on. A script or an `eval` has its `:line`s alone.
+///
+pub(crate) fn traceable_events(globals: &mut Globals, iseq: ISeqId) -> Vec<(u32, u32)> {
+    let sites = globals.trace.sites.of(&globals.store, iseq);
+    let info = &globals.store[iseq];
+    let func = &globals.store[info.func_id()];
+    let (enter, leave) = if func.is_method() {
+        (event::CALL, event::RETURN)
+    } else if func.is_classdef() {
+        (event::CLASS, event::END)
+    } else if func.is_not_block() || super::iseq::is_script(globals, iseq) {
+        (0, 0)
+    } else {
+        (event::B_CALL, event::B_RETURN)
+    };
+    let mut events: Vec<(u32, u32)> = vec![];
+    let mut push = |line: u32, event: u32| {
+        if event != 0 && !events.contains(&(line, event)) {
+            events.push((line, event));
+        }
+    };
+    for site in sites.iter() {
+        if site.kind == TraceSiteKind::Line {
+            push(site.line, event::LINE);
+        }
+    }
+    let first =
+        first_line_of(&sites).unwrap_or_else(|| info.sourceinfo.get_line(&info.loc).max(0) as u32);
+    push(first, enter);
+    for site in sites.iter() {
+        if site.kind == TraceSiteKind::Return {
+            push(site.line, leave);
+        }
+    }
+    let last = info
+        .sourceinfo
+        .get_line(&Loc(info.loc.1, info.loc.1))
+        .max(0) as u32;
+    push(last, leave);
+    events
+}
+
+/// The name of the event *flag*.
+pub(crate) fn event_name(flag: u32) -> &'static str {
+    EVENT_NAMES
+        .iter()
+        .find(|(f, _)| *f == flag)
+        .map_or("unknown", |(_, name)| *name)
+}
+
+///
+/// `Kernel.__debug_frames`: one `[self, class, binding, iseq]` per frame
+/// of `Kernel.__caller_frames(0)`, for the debug inspector
 /// (`rb_debug_inspector_open`).
 ///
 /// *class* is the class the frame's method is defined in (nil outside a
 /// method) and *binding* is nil for a native frame and for a Ruby frame
-/// that cannot be captured in place ([`frame_binding`]).
+/// that cannot be captured in place ([`frame_binding`]). *iseq* is the id
+/// of the frame's body, which the C API hands out as a
+/// `TracePoint::InstructionSequence`: nil where CRuby has a C frame
+/// ([`super::iseq::frame_iseq_id`]).
 ///
 #[monoruby_builtin]
 fn debug_frames(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
@@ -1733,7 +1889,11 @@ fn debug_frames(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr
         if !kernel::is_transparent_native_frame(globals, func_id) {
             if visible >= 1 {
                 let class = frame_defined_class(globals, cfp).unwrap_or_default();
-                let binding = if cfp.lfp().meta().is_native() {
+                let iseq = super::iseq::frame_iseq_id(globals, cfp);
+                // A frame with no iseq (a native method, or a builtin
+                // written in Ruby, which stands for a C function) has no
+                // binding either, as a C frame has none on CRuby.
+                let binding = if iseq.is_nil() {
                     Value::nil()
                 } else if let Some((_, pc)) = stopped.filter(|(f, _)| *f == cfp) {
                     frame_binding(vm, globals, None, cfp, pc)
@@ -1745,7 +1905,7 @@ fn debug_frames(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr
                     Value::nil()
                 };
                 // `cfp` may have been moved to the heap just now.
-                let frame = Value::array_from_vec(vec![cfp.lfp().self_val(), class, binding]);
+                let frame = Value::array_from_vec(vec![cfp.lfp().self_val(), class, binding, iseq]);
                 vm.temp_push(frame);
             }
             visible += 1;

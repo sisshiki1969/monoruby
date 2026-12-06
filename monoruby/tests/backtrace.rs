@@ -270,3 +270,38 @@ fn builtin_ruby_frames_show_at_the_callers_line() {
         "##,
     );
 }
+
+/// The body of a string `class_eval` / `module_eval` / `instance_eval` is
+/// labelled like the frame the eval was written in, as `Kernel#eval`'s
+/// is, and does not count as a block level for blocks inside it; the
+/// frame of `module_eval` / `module_exec` is labelled with that name, not
+/// `class_eval` / `class_exec` (#2360).
+#[test]
+fn backtrace_labels_of_receiver_evals() {
+    run_test_once(
+        r##"
+        def bt = yield.backtrace.first(2).map { |l| l.sub(/\A.*?:\d+:in /, "") }
+        res = []
+        res << bt { begin; eval("raise 'x'"); rescue => e; e; end }
+        res << bt { begin; String.class_eval("raise 'x'"); rescue => e; e; end }
+        res << bt { begin; String.module_eval("raise 'x'"); rescue => e; e; end }
+        res << bt { begin; Object.new.instance_eval("raise 'x'"); rescue => e; e; end }
+        res << bt { begin; binding.eval("raise 'x'"); rescue => e; e; end }
+        def bt_m = String.class_eval("raise 'x'")
+        res << bt { begin; bt_m; rescue => e; e; end }
+        class BtFoo; def self.k = class_eval("raise 'x'"); end
+        res << bt { begin; BtFoo.k; rescue => e; e; end }
+        res << bt { begin; String.class_eval("[1].each { raise 'x' }"); rescue => e; e; end }
+        def bt_m2 = String.class_eval("[1].each { [2].each { raise 'x' } }")
+        res << bt { begin; bt_m2; rescue => e; e; end }
+        def bt_m3 = Object.new.instance_eval("caller_locations(0, 1)[0].label")
+        res << bt_m3
+        res << bt { begin; String.module_exec { raise 'y' }; rescue => e; e; end }
+        res << bt { begin; String.class_exec { raise 'y' }; rescue => e; e; end }
+        res << (String.method(:module_eval) == String.method(:class_eval))
+        res << (String.method(:module_exec) == String.method(:class_exec))
+        res << [String.method(:module_eval).original_name, String.method(:module_exec).original_name]
+        res
+        "##,
+    );
+}

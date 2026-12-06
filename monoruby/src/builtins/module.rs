@@ -74,26 +74,26 @@ pub(super) fn init(globals: &mut Globals) {
     // "expected 0..3"; the function does its own arity check below
     // and produces the CRuby-compatible "expected 1..3" message that
     // ruby/spec asserts on.
-    globals.define_builtin_funcs_with_effect(
-        MODULE_CLASS,
-        "class_eval",
-        &["module_eval"],
-        class_eval,
-        0,
-        0,
-        true,
-        Effect::EVAL,
-    );
-    globals.define_builtin_funcs_with_effect(
-        MODULE_CLASS,
-        "class_exec",
-        &["module_exec"],
-        class_exec,
-        0,
-        0,
-        true,
-        Effect::EVAL,
-    );
+    // `module_eval` / `module_exec` are methods of their own over the same
+    // functions (CRuby defines all four with `rb_define_method`), so that
+    // their frames are labelled with their own names (#2360).
+    for (name, func) in [
+        ("class_eval", class_eval as BuiltinFn),
+        ("module_eval", class_eval),
+        ("class_exec", class_exec),
+        ("module_exec", class_exec),
+    ] {
+        globals.define_builtin_funcs_with_effect(
+            MODULE_CLASS,
+            name,
+            &[],
+            func,
+            0,
+            0,
+            true,
+            Effect::EVAL,
+        );
+    }
     globals.define_builtin_func(MODULE_CLASS, "ancestors", ancestors, 0);
     globals.define_builtin_func(MODULE_CLASS, "subclasses", subclasses, 0);
     globals.define_builtin_func_with(MODULE_CLASS, "const_defined?", const_defined, 1, 2, false);
@@ -1232,7 +1232,7 @@ fn class_eval(
         // a source that does not compile.
         let fid = vm.flush_compile_warnings_with(globals, fid)?;
         if let Some(script) = script {
-            super::tracepoint::script_compiled(vm, globals, script)?;
+            super::tracepoint::script_compiled(vm, globals, script, Some(fid))?;
         }
         let proc = ProcData::new(outer_cfp.lfp(), fid);
         // class_eval "..." string form: runtime-only push, just like
