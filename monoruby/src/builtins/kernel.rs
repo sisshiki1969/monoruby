@@ -289,6 +289,12 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // it reports the alias actually dispatched at the call site.
     globals.define_builtin_module_func(kernel_class, "__callee__", callee_, 0);
     globals.define_private_builtin_func(kernel_class, "__frame_this_func", frame_this_func, 0);
+    globals.define_private_builtin_func(
+        kernel_class,
+        "__rbconfig_dependents",
+        rbconfig_dependents,
+        2,
+    );
     globals.define_builtin_module_func_with(kernel_class, "catch", catch_, 0, 1, false);
     globals.define_builtin_module_func_with(kernel_class, "throw", throw_, 1, 2, false);
     globals.define_builtin_func(kernel_class, "__assert", assert, 2);
@@ -5179,6 +5185,71 @@ fn callee_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) 
     Ok(calling_method_name(vm, globals, |(dispatched, _)| {
         dispatched.name
     }))
+}
+
+///
+/// Kernel.#__rbconfig_dependents (internal)
+///
+/// - __rbconfig_dependents(config, keys) -> Array
+///
+/// The keys of the unexpanded RbConfig hash *config* (`MAKEFILE_CONFIG`)
+/// whose values refer, through `$(name)` / `${name}` and directly or not,
+/// to one of *keys*, which are left out: what `RbConfig.fire_update!`
+/// re-expands, for several keys at once. `builtins/startup.rb` rebases
+/// the vendored snapshot's directories with it (#2354); the walk is here
+/// because in Ruby it cost as much as the rest of the rebase together.
+#[monoruby_builtin]
+fn rbconfig_dependents(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let config = lfp.arg(0).expect_hash_ty(&globals.store)?;
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let mut work: Vec<String> = vec![];
+    for k in lfp.arg(1).expect_array_ty(&globals.store)?.iter() {
+        let k = k.expect_str(&globals.store)?.to_string();
+        if seen.insert(k.clone()) {
+            work.push(k);
+        }
+    }
+    // name -> the keys whose value refers to it
+    let mut users: HashMap<&str, Vec<(Value, &str)>> = HashMap::default();
+    let entries: Vec<(Value, Value)> = config.iter().collect();
+    for (k, v) in &entries {
+        let (Some(key), Some(val)) = (k.is_str(), v.is_str()) else {
+            continue;
+        };
+        let bytes = val.as_bytes();
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'$' && (bytes[i + 1] == b'(' || bytes[i + 1] == b'{') {
+                let close = if bytes[i + 1] == b'(' { b')' } else { b'}' };
+                let start = i + 2;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != close && bytes[j] != b':' {
+                    j += 1;
+                }
+                users.entry(&val[start..j]).or_default().push((*k, key));
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let mut deps = vec![];
+    while let Some(name) = work.pop() {
+        if let Some(us) = users.get(name.as_str()) {
+            for &(k, key) in us {
+                if seen.insert(key.to_string()) {
+                    deps.push(k);
+                    work.push(key.to_string());
+                }
+            }
+        }
+    }
+    Ok(Value::array_from_vec(deps))
 }
 
 ///

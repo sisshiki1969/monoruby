@@ -63,7 +63,7 @@ match what you have installed.
 | `bin/compare` | Comparing **two git refs of monoruby** against each other — `bin/compare HEAD~1 HEAD` by default, over `app_fib`, `so_nbody`, `so_mandelbrot`, `quick_sort`, `integer`, `vm_send`, `vm_block`, `vm_yield` |
 | `bin/ruby-bench` | The full yjit-bench suite (expects a `../ruby-bench` checkout), the same harness CI uses |
 | `bin/optcarrot` | optcarrot on ruby, `ruby --yjit` and monoruby in turn (expects `../optcarrot`) |
-| `bin/opt.rb` | optcarrot fps history over 3000 frames, the data behind the fps-history charts |
+| `bin/opt.rb` | optcarrot fps history over 3000 frames on monoruby, CRuby and TruffleRuby, written to `result.csv` — the data behind the README's fps-history chart (see the README for its prerequisites) |
 | `bin/index` | Array / Hash element access (`benchmark/index.yaml`) |
 | `bin/inline` | Integer and Math methods, i.e. the inline-asm builtins, also run with `--no-jit` for contrast |
 | `bin/ivar` | Instance-variable get/set, generic and `attr_`-generated |

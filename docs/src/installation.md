@@ -31,13 +31,31 @@ steps:
   - run: monoruby my_script.rb
 ```
 
-The action downloads a release asset when one exists for the ref and platform
-(seconds), and otherwise builds from source once per monoruby revision ×
-runner OS/arch and caches the result with `actions/cache`. Automatic builds
-cover x86-64 Linux; Linux arm64 and macOS arm64 assets are published on demand
-by dispatching the `release binaries` workflow. See the [README's action
-section](https://github.com/sisshiki1969/monoruby#using-monoruby-in-github-actions)
-for the full input/output table.
+The action first tries to download a prebuilt binary attached to a GitHub
+release, which installs in seconds: release tags use their own release's
+assets, while `@master` / `@nightly` use the rolling `nightly` prerelease,
+rebuilt on every master push (so it can lag a just-pushed HEAD by one build,
+~15 min). Automatic builds cover x86-64 Linux only; assets for Linux arm64 and
+macOS arm64 are published on demand by dispatching the `release binaries`
+workflow with the wanted tag and targets. When no asset exists for the
+ref/platform — or `prefer-prebuilt: 'false'` is set — the action falls back to
+building monoruby from source on the first run for each monoruby revision ×
+runner OS/arch and caches the resulting binary and runtime tree with
+`actions/cache`, so subsequent runs restore in seconds. Linux (x64/arm64) and
+macOS (Apple Silicon) hosted runners are supported either way.
+
+Inputs and outputs:
+
+| Name                         | Kind   | Description                                                  |
+| ---------------------------- | ------ | ------------------------------------------------------------ |
+| `prefer-prebuilt` (`'true'`) | input  | Set to `'false'` to skip release assets and build the exact ref |
+| `cache` (`'true'`)           | input  | Set to `'false'` to disable the source-build cache           |
+| `cache-version` (`'v1'`)     | input  | Mixed into the cache key; bump to discard existing caches    |
+| `rubyspec` (`'false'`)       | input  | Set to `'true'` to also set up a ruby/spec + mspec workspace (`spec/ruby`, `spec/mspec`) for running the specs against the installed monoruby |
+| `prebuilt`                   | output | `'true'` if a prebuilt release asset was used                |
+| `cache-hit`                  | output | `'true'` if the built binary was restored from cache         |
+| `monoruby-version`           | output | Output of `monoruby --version`                               |
+| `ruby-version`               | output | `RUBY_VERSION` reported by the installed monoruby            |
 
 Each asset is a tarball containing `bin/monoruby`, `bin/irm`, and the
 `monoruby-home/v<version>/` runtime tree described under [What the build

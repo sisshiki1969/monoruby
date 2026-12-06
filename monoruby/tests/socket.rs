@@ -96,3 +96,34 @@ fn socket_unix_and_addrinfo() {
         "#,
     );
 }
+
+/// `Socket.pair` with a block closes both sockets in an ensure; a block
+/// that closed them itself must not get them closed a second time. The
+/// C API layer used to write a stale `rb_io_t` back after `rb_yield`
+/// (which did not sync it), attaching the closed descriptor again — and
+/// so closing whatever file had reused that number since (#2358).
+#[test]
+fn socket_pair_block_closes_sockets_itself() {
+    run_test_once(
+        r#"
+        require "socket"
+        res = []
+        res << Socket.pair(:UNIX, :STREAM) { |a, b| a.close; b.close; :ok }
+        pipe = nil
+        Socket.pair(:UNIX, :STREAM) do |a, b|
+          a.close; b.close
+          pipe = IO.pipe
+        end
+        r, w = pipe
+        res << [r.closed?, w.closed?]
+        res << (w.write("hello") rescue $!.class)
+        w.close
+        res << (r.read rescue $!.class)
+        r.close
+        pair = nil
+        res << Socket.pair(:UNIX, :STREAM) { |a, b| pair = [a, b]; a.write("x"); b.read(1) }
+        res << pair.map(&:closed?)
+        res
+        "#,
+    );
+}
