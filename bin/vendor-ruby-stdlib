@@ -41,6 +41,12 @@ EXCLUDE_RE='^(json|date|digest|stringio|strscan|psych|yaml|zlib|openssl|bigdecim
 rm -rf "$DEST"
 mkdir -p "$DEST"
 
+# Every file but the shared objects: the stdlib's Ruby code, and the data
+# files some of it reads next to itself — bundler's templates (`bundle
+# init`, `bundle binstubs`, `bundle gem`) and man pages (`bundle help`),
+# rubygems' pinned rubygems.org CA (`rubygems/ssl_certs`). Copying only
+# `*.rb` left those out, and a monoruby with no host CRuby to take
+# bundler from failed with ENOENT (#2352).
 copy_tree() {
   local src="$1"
   [ -d "$src" ] || return 0
@@ -49,7 +55,7 @@ copy_tree() {
     if [[ "$rel" =~ $EXCLUDE_RE ]]; then continue; fi
     mkdir -p "$DEST/$(dirname "$rel")"
     cp "$f" "$DEST/$rel"
-  done < <(find "$src" -name '*.rb' -type f -print0)
+  done < <(find "$src" -type f ! -name '*.so' ! -name '*.bundle' -print0)
 }
 
 echo "Pinning to CRuby $RUBY_VER"
@@ -94,3 +100,5 @@ echo "$RUBY_VER" > "$DEST/.ruby-version"
 # baked by globals.rs so the two constants cannot drift apart.
 echo "$RUBY_DATE" > "$DEST/.ruby-release-date"
 echo "Vendored $(find "$DEST" -name '*.rb' | wc -l) files into $DEST (pinned $RUBY_VER)"
+echo "Data files (not .rb), by directory:"
+find "$DEST" -type f ! -name '*.rb' ! -name '.ruby-*' | sed "s#^$DEST/##; s#/[^/]*\$##" | sort | uniq -c
