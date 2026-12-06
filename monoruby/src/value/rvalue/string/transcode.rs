@@ -8932,4 +8932,5 @@ pub(crate) fn is_cruby_dummy_name(name: &str) -> bool {
     DUMMY
         .iter()
         .any(|d| d.len() == name.len() && d.bytes().zip(name.iter()).all(|(d, &n)| d == norm(n)))
+        || std::str::from_utf8(name).is_ok_and(super::is_dynamic_dummy_name)
 }

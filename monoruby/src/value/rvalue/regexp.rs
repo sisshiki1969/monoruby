@@ -365,6 +365,12 @@ impl RegexpInner {
         self.declared_encoding
     }
 
+    /// `rb_enc_associate` on a Regexp (CRuby's `ENCODING_SET`): the
+    /// encoding it reports changes, and nothing else.
+    pub(crate) fn set_declared_encoding(&mut self, enc: crate::value::Encoding) {
+        self.declared_encoding = enc;
+    }
+
     /// This regexp's own timeout in nanoseconds, 0 when it has none.
     pub fn timeout_nanos(&self) -> u64 {
         self.timeout
