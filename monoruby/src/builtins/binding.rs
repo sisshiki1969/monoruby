@@ -140,7 +140,7 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
     let compiled = globals.compile_script_binding(expr, fname, binding, lineno, src_encoding);
     vm.flush_compile_warnings_with(globals, compiled)?;
     if let Some(script) = script {
-        super::tracepoint::script_compiled(vm, globals, script)?;
+        super::tracepoint::script_compiled(vm, globals, script, binding.func_id())?;
     }
     vm.invoke_binding(globals, binding.binding().unwrap())
 }
