@@ -10,10 +10,12 @@
 //! (`stdlib/monoruby_hooks/debug_breakpoint.rb`).
 //!
 //! A handle carries the body's `ISeqId` as an Integer; every primitive
-//! here takes one and checks it. Bodies of the runtime's own Ruby
-//! (`builtins/*.rb`) have none, as CRuby's C functions have no iseq: the
-//! backtraces already show their frames as C frames (at the caller's
-//! line).
+//! here takes one and checks it. The core methods written in Ruby
+//! (`builtins/*.rb`) have one like any Ruby method, as CRuby's own
+//! `<internal:*.rb>` methods do (`Kernel#tap`): which core methods are
+//! Ruby differs between the two, and that difference is accepted
+//! (`doc/tracepoint.md` §3). Only the runtime's own `TracePoint`
+//! (`# monoruby-untraced`) has none.
 //!
 
 use super::*;
@@ -30,11 +32,11 @@ pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
     globals.define_builtin_class_func(kernel, "__iseq_of", iseq_of, 1);
 }
 
-/// Whether the body *iseq* can be handed out: not one of the runtime's
-/// own, and with a source to point into.
+/// Whether the body *iseq* can be handed out: not the runtime's own
+/// `TracePoint` (`# monoruby-untraced`), and with a source to point into.
 fn is_visible(globals: &Globals, iseq: ISeqId) -> bool {
     let source = &globals.store[iseq].sourceinfo;
-    !source.untraced && !source.code.is_empty() && !crate::globals::is_builtins_path(&source.path)
+    !source.untraced && !source.code.is_empty()
 }
 
 /// The body whose id is *id*, when it can be handed out.
@@ -48,8 +50,8 @@ pub(crate) fn iseq_of_id(globals: &Globals, id: i64) -> Option<ISeqId> {
 }
 
 /// The id of the body the frame *cfp* runs, for the debug inspector: nil
-/// for a native frame and for the runtime's own Ruby, as CRuby has a C
-/// frame for both.
+/// for a native frame, as CRuby has none for a C frame, and for the
+/// runtime's own `TracePoint`.
 pub(crate) fn frame_iseq_id(globals: &Globals, cfp: Cfp) -> Value {
     match globals.store[cfp.lfp().func_id()].is_iseq() {
         Some(iseq) if is_visible(globals, iseq) => Value::integer(iseq.get() as i64),

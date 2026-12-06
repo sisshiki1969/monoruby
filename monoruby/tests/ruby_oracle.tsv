@@ -5915,6 +5915,7 @@ de521c9dde3d5c4cdfdcda53477a4a7a	[7, 11, [:v, :v=, :w, :w=]]	c = class A\n      
 de57150bfa4b34df0976085e285fdbdc	[5.5, 15.0, 33.75, 1]	def call_block\n      yield\n    end\n    def call_block_twice\n      yield\n   
 de5a4e569bd38c06b6e7b6cdfd9b0b7e	[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]	def helper\n          yield 1\n          yield 2\n        end\n        clas
 de66948e25a28714509d336867317012	""	require 'stringio'\n            old_stderr = $stderr\n            old
+de691d065d1f3df90c9fca1f153c030e	[true, true, true, true, true]	require "prettyprint"\n            require "tmpdir"\n            um =
 de798d02c5c298e75dec774c3d08450b	["REFINED", "1", "[1]", "REFINED"]	module BopToS\n              refine(Integer) { def to_s; "REFINED"; 
 de843191b7cf70fda5d2c0247eafdc75	[true, false, false, false, false, true, true, false, false, false, false, true, true, true, true, 2, true, true, true, true, true, true, [true, true, false, 2000], [true, 123456789], :te]	__a = [];__a << (Time.utc(1970) == Time.utc(1970));__a << (Time.utc(1970) == Tim
 de8f2a99d0a0ebbc8d17c6ce43050021	["line 1\\nline 2\\n", "a\\nb\\n", "ends\\n", "noend\\n", "1\\n2\\n3\\n", "\\n", ""]	require 'stringio'\n        def cap; $stderr = StringIO.new; yield; s = 

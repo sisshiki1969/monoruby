@@ -550,9 +550,12 @@ CRuby 用の分岐に入って失敗する）ので、命令列は
   `TracePoint::InstructionSequence.of(method / proc)`、
   `rb_debug_inspector_frame_iseq_get`（§6.2）、それと
   `ObjectSpace.each_iseq`。
-- builtins/*.rb の本体（Ruby で書いた core メソッド）、
-  `# monoruby-untraced: true` のファイルの本体は C 関数の代わりなので、
-  命令列を持たない（nil。§3 の C フレームと同じ扱い）。
+- builtins/*.rb の本体（Ruby で書いた core メソッド）も、ほかの Ruby の
+  メソッドと同じく命令列を持つ（path は `<internal:array>` の形、
+  `absolute_path` は nil）。CRuby も自分の `<internal:*.rb>` のメソッド
+  （`Kernel#tap` など）には命令列を返す。どの core メソッドが Ruby かは
+  CRuby と違い、その差は許容する（§3）。命令列を持たないのは
+  `# monoruby-untraced: true` のファイル（`tracepoint.rb`）の本体だけ。
 - `ObjectSpace.each_iseq` と debug gem の `RubyVM` は
   `stdlib/monoruby_hooks/debug_session.rb` が定義する。gem の
   `debug/session.rb` を読んだ直後に `Executor::run_load_hooks` が読む
@@ -717,9 +720,9 @@ CRuby と同じく `ruby.h` から見える。
   なるので、送出したフレームから外側の Binding が並ぶ（bindex の使い方）。
 - `rb_debug_inspector_frame_class_get` はフレームのメソッドが定義されている
   クラス（メソッドの外は nil）。
-- `rb_debug_inspector_frame_iseq_get` は Ruby のフレームでは命令列
-  オブジェクト（§4.12）、C / Rust のフレームと Ruby で書いた core メソッドの
-  フレームでは nil。命令列の無いフレームは Binding も nil（CRuby の C
+- `rb_debug_inspector_frame_iseq_get` は Ruby のフレーム（Ruby で書いた
+  core メソッドのフレームを含む）では命令列オブジェクト（§4.12）、C / Rust
+  のフレームでは nil。命令列の無いフレームは Binding も nil（CRuby の C
   フレームと同じ）。
 - `rb_debug_inspector_frame_depth` / `rb_debug_inspector_current_depth` は
   相対的な深さとしてだけ意味を持つ（CRuby と同じく差を取って使う）。
@@ -762,7 +765,14 @@ job。参照するだけならロードでき、呼ぶと `NotImplementedError`
   命令列にならない。
 - debug inspector の `backtrace_locations` で、C フレームの位置が呼び出し元の
   行になる（CRuby は path が nil、行が 0。debug gem の `bt` では
-  `#<none>:0` と出る所）。#2386 と同じ原因。
+  `#<none>:0` と出る所）。
+- Ruby で書いた core メソッド（`Array#each` など）のフレームは、debug
+  inspector で Binding と命令列を持ち、Binding の `source_location` は
+  `<internal:array>` の行、`backtrace_locations` は呼び出し元の行になる。
+  CRuby でも Ruby で書かれた内部メソッドは同じ（YJIT の `Array#each`、
+  `Kernel#tap`）。ruby/spec の `optional/capi/debug_spec.rb` の
+  「matches the locations in rb_debug_inspector_backtrace_locations」は
+  これで落ちる（spec 自身も YJIT のときはこの確認を飛ばす。#2386）。
 
 実装上の制約によるもの:
 

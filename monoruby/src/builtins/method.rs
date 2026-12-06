@@ -536,12 +536,8 @@ fn source_location(
     Ok(iseq_source_location(&globals.store, method.func_id()).unwrap_or_else(Value::nil))
 }
 
-/// `[path, line]` for a method's iseq, or `nil` for a Rust-builtin /
-/// internal method. monoruby implements many core methods in Ruby
-/// under `~/.monoruby/`; CRuby's equivalents are C functions whose
-/// `source_location` is `nil` (or an `<internal:…>` marker), so we
-/// report `nil` for anything defined in that internal library rather
-/// than leaking an absolute install path.
+/// `[path, line]` for a method's iseq, or `nil` for a method written in
+/// Rust.
 fn iseq_source_location(store: &Store, func_id: FuncId) -> Option<Value> {
     let (path, line) = source_path_line(store, func_id)?;
     Some(Value::array2(Value::string(path), Value::integer(line)))
@@ -564,14 +560,13 @@ pub(crate) fn source_path_line(store: &Store, func_id: FuncId) -> Option<(String
             (sourceinfo, *loc)
         }
     };
-    // The bootstrap `builtins/` tree renders as `<internal:NAME>` —
-    // truthy, like CRuby's `Kernel.instance_method(:tap).source_location`
-    // (`["<internal:kernel>", …]`); other internal-library paths stay
-    // nil rather than leaking an absolute install path.
+    // The bootstrap `builtins/` tree renders as `<internal:NAME>`, like
+    // CRuby's `Kernel.instance_method(:tap).source_location`
+    // (`["<internal:kernel>", …]`). Everything else reports the path it
+    // was loaded from, the vendored standard library and the gems in
+    // monoruby's gem home (both under the install root) included, as
+    // CRuby reports its own `lib/ruby/4.0.0/...`.
     let path = crate::globals::display_path(sourceinfo).to_string();
-    if path.contains("/.monoruby/") {
-        return None;
-    }
     Some((path, sourceinfo.get_line(&loc) as i64))
 }
 
@@ -1238,6 +1233,34 @@ mod tests {
         um = Integer.instance_method(:to_s)
         um.source_location
         "##,
+        );
+    }
+
+    #[test]
+    fn library_and_gem_source_location() {
+        // A method of the standard library, and of a file under a
+        // `.monoruby` directory (monoruby's gem home is
+        // `~/.monoruby/gems/<api>`), reports the path it was loaded from,
+        // as CRuby's do.
+        run_test_once(
+            r##"
+            require "prettyprint"
+            require "tmpdir"
+            um = PrettyPrint.instance_method(:text)
+            loc = um.source_location
+            r = [loc[0].end_with?("/prettyprint.rb"), File.exist?(loc[0]),
+                 loc[1].is_a?(Integer), um.inspect.end_with?(" #{loc[0]}:#{loc[1]}>")]
+            Dir.mktmpdir do |dir|
+              home = File.join(dir, ".monoruby", "gems")
+              Dir.mkdir(File.join(dir, ".monoruby"))
+              Dir.mkdir(home)
+              path = File.join(home, "srcloc_gem.rb")
+              File.write(path, "module SrclocGem\n  def self.bar; end\nend\n")
+              require path
+              r << (SrclocGem.method(:bar).source_location == [path, 2])
+            end
+            r
+            "##,
         );
     }
 

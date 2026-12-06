@@ -1864,7 +1864,7 @@ pub(crate) fn event_name(flag: u32) -> &'static str {
 /// method) and *binding* is nil for a native frame and for a Ruby frame
 /// that cannot be captured in place ([`frame_binding`]). *iseq* is the id
 /// of the frame's body, which the C API hands out as a
-/// `TracePoint::InstructionSequence`: nil where CRuby has a C frame
+/// `TracePoint::InstructionSequence`: nil for a native frame
 /// ([`super::iseq::frame_iseq_id`]).
 ///
 #[monoruby_builtin]
@@ -1890,9 +1890,8 @@ fn debug_frames(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr
             if visible >= 1 {
                 let class = frame_defined_class(globals, cfp).unwrap_or_default();
                 let iseq = super::iseq::frame_iseq_id(globals, cfp);
-                // A frame with no iseq (a native method, or a builtin
-                // written in Ruby, which stands for a C function) has no
-                // binding either, as a C frame has none on CRuby.
+                // A frame with no iseq (a native method) has no binding
+                // either, as a C frame has none on CRuby.
                 let binding = if iseq.is_nil() {
                     Value::nil()
                 } else if let Some((_, pc)) = stopped.filter(|(f, _)| *f == cfp) {
