@@ -3467,7 +3467,9 @@ pub(super) enum AsmInst {
     /// untag adjustment (`(2a+1) ± 2k = 2(a±k)+1`), overflow still detected.
     /// For `Div`, `imm` is a shift count `s` (the divisor is `2^s`, `s >= 1`):
     /// the floored quotient is `(2a+1) >> s | 1` (arithmetic shift), which
-    /// cannot overflow and never deopts. Computes in place
+    /// cannot overflow and never deopts. For `BitAnd` / `BitOr`, `imm` is the
+    /// tagged constant `2k+1`, for `BitXor` it is `2k`: applied to the tagged
+    /// value as it is, the result needs no re-tag. Computes in place
     /// in the `dst` position (the lowering moves `lhs` into `dst` first when
     /// they differ).
     ///

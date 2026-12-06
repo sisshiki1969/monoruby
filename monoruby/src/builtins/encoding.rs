@@ -129,6 +129,117 @@ pub(super) fn canonical_encoding_name(name: &str) -> &'static str {
     }
 }
 
+/// CRuby 4.0's `Encoding.list`, by canonical name: an encoding's index
+/// (`rb_enc_to_index`, what a C extension sees) is its position here.
+/// The first twelve are CRuby's preserved indices
+/// (`RUBY_ENCINDEX_ASCII_8BIT` … `RUBY_ENCINDEX_Windows_31J`); the rest
+/// is the order its encoding database registers them in.
+const CRUBY_ENCODING_ORDER: &[&str] = &[
+    "ASCII-8BIT",
+    "UTF-8",
+    "US-ASCII",
+    "UTF-16BE",
+    "UTF-16LE",
+    "UTF-32BE",
+    "UTF-32LE",
+    "UTF-16",
+    "UTF-32",
+    "UTF8-MAC",
+    "EUC-JP",
+    "Windows-31J",
+    "Big5",
+    "Big5-HKSCS",
+    "Big5-UAO",
+    "CESU-8",
+    "CP949",
+    "Emacs-Mule",
+    "EUC-KR",
+    "EUC-TW",
+    "GB18030",
+    "GBK",
+    "ISO-8859-1",
+    "ISO-8859-2",
+    "ISO-8859-3",
+    "ISO-8859-4",
+    "ISO-8859-5",
+    "ISO-8859-6",
+    "ISO-8859-7",
+    "ISO-8859-8",
+    "ISO-8859-9",
+    "ISO-8859-10",
+    "ISO-8859-11",
+    "ISO-8859-13",
+    "ISO-8859-14",
+    "ISO-8859-15",
+    "ISO-8859-16",
+    "KOI8-R",
+    "KOI8-U",
+    "Shift_JIS",
+    "Windows-1250",
+    "Windows-1251",
+    "Windows-1252",
+    "Windows-1253",
+    "Windows-1254",
+    "Windows-1257",
+    "IBM437",
+    "IBM720",
+    "IBM737",
+    "IBM775",
+    "CP850",
+    "IBM852",
+    "CP852",
+    "IBM855",
+    "CP855",
+    "IBM857",
+    "IBM860",
+    "IBM861",
+    "IBM862",
+    "IBM863",
+    "IBM864",
+    "IBM865",
+    "IBM866",
+    "IBM869",
+    "Windows-1258",
+    "GB1988",
+    "macCentEuro",
+    "macCroatian",
+    "macCyrillic",
+    "macGreek",
+    "macIceland",
+    "macRoman",
+    "macRomania",
+    "macThai",
+    "macTurkish",
+    "macUkraine",
+    "CP950",
+    "CP951",
+    "IBM037",
+    "stateless-ISO-2022-JP",
+    "eucJP-ms",
+    "CP51932",
+    "EUC-JIS-2004",
+    "GB2312",
+    "GB12345",
+    "ISO-2022-JP",
+    "ISO-2022-JP-2",
+    "CP50220",
+    "CP50221",
+    "Windows-1256",
+    "Windows-1255",
+    "TIS-620",
+    "Windows-874",
+    "MacJapanese",
+    "UTF-7",
+    "UTF8-DoCoMo",
+    "SJIS-DoCoMo",
+    "UTF8-KDDI",
+    "SJIS-KDDI",
+    "ISO-2022-JP-KDDI",
+    "stateless-ISO-2022-JP-KDDI",
+    "UTF8-SoftBank",
+    "SJIS-SoftBank",
+];
+
 pub(super) fn init_encoding(globals: &mut Globals) {
     let enc = globals.define_class_under_obj("Encoding");
     let val = Value::object(enc.id());
@@ -433,6 +544,37 @@ pub(super) fn init_encoding(globals: &mut Globals) {
         .collect();
     globals.retain_encoding_objects(|v| constants.contains(&v.id()));
 
+    // `Encoding.list`, in CRuby's order, so that an encoding's index is
+    // its position in the list as there.
+    let objects: Vec<(String, Value)> = globals
+        .store
+        .get_constant_names(enc.id())
+        .into_iter()
+        .filter_map(|name| globals.store.get_constant_noautoload(enc.id(), name))
+        .filter(|v| is_encoding_object(globals, *v))
+        .filter_map(|v| Some((encoding_object_name(globals, v)?, v)))
+        .collect();
+    let mut list: Vec<Value> = CRUBY_ENCODING_ORDER
+        .iter()
+        .filter_map(|name| objects.iter().find(|(n, _)| n == name).map(|(_, v)| *v))
+        .collect();
+    debug_assert_eq!(list.len(), CRUBY_ENCODING_ORDER.len());
+    // Anything not in CRuby's list (there should be nothing) comes last,
+    // by name.
+    let mut rest: Vec<&(String, Value)> = objects
+        .iter()
+        .filter(|(_, v)| !list.iter().any(|w| w.id() == v.id()))
+        .collect();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, v) in rest {
+        if !list.iter().any(|w| w.id() == v.id()) {
+            list.push(*v);
+        }
+    }
+    for v in list {
+        globals.push_encoding(v);
+    }
+
     // Encoding::CompatibilityError < EncodingError < StandardError.
     // The fourth `define_class` argument is the *lexical parent* —
     // pass `enc.id()` so `Module#name` walks back through `Encoding`
@@ -693,7 +835,13 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     globals
         .store
         .add_empty_method(meta, IdentId::NEW, Visibility::Undefined);
-    globals.set_constant_by_str(enc.id(), "UNICODE_VERSION", frozen_usascii("17.0.0"));
+    // The version of the regexp engine's Unicode tables, as in CRuby
+    // (`enc/unicode/<version>/casefold.h`).
+    globals.set_constant_by_str(
+        enc.id(),
+        "UNICODE_VERSION",
+        frozen_usascii(onigmo_regex::UNICODE_VERSION),
+    );
     // Freeze the objects and the names they hand out (`name` / `to_s`
     // answer the `_ENCODING` string itself), now that every constant
     // is registered.
@@ -4466,37 +4614,114 @@ fn enc_err_readagain_bytes(
 /// [https://docs.ruby-lang.org/ja/latest/method/Encoding/s/list.html]
 #[monoruby_builtin]
 fn enc_list(_vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    // In CRuby's order: an encoding's position here is its index.
+    Ok(Value::array_from_iter(
+        globals.encoding_list().iter().copied(),
+    ))
+}
+
+/// CRuby's `ENCODING_LIST_CAPA`: no more encodings than this.
+const ENCODING_LIST_CAPA: usize = 256;
+/// CRuby's `ENCODING_NAMELEN_MAX`: no longer encoding name than this.
+const ENCODING_NAMELEN_MAX: usize = 63;
+
+/// CRuby's `enc_check_addable`: `name` names nothing yet (an encoding,
+/// an alias, or one of the names that stand for a setting) and is a
+/// valid encoding name.
+fn check_encoding_addable(globals: &Globals, name: &str) -> Result<()> {
+    if known_encoding_name(globals, name).is_some() || dynamic_alias_object(globals, name).is_some()
+    {
+        return Err(MonorubyErr::argumenterr(format!(
+            "encoding {name} is already registered"
+        )));
+    }
+    if name.len() > ENCODING_NAMELEN_MAX {
+        return Err(MonorubyErr::argumenterr(format!(
+            "invalid encoding name: {name}"
+        )));
+    }
+    Ok(())
+}
+
+/// CRuby's `set_encoding_const`: the `Encoding::<NAME>` constants a new
+/// name contributes. A constant that is already there stays.
+fn set_encoding_consts(globals: &mut Globals, name: &str, obj: Value) {
     let enc_class = encoding_class(globals);
-    // Every `Encoding::*` constant whose value is an `Encoding`
-    // instance, listed once per distinct encoding object (aliases such
-    // as `BINARY`/`ASCII-8BIT` share an object, so they collapse to a
-    // single entry). The error subclasses (`CompatibilityError`, …) are
-    // `Class` values and are filtered out by the class check.
-    let names = globals.store.get_constant_names(enc_class);
-    let mut seen: Vec<u64> = Vec::new();
-    let mut out: Vec<(String, Value)> = Vec::new();
-    for name in names {
-        if let Some(v) = globals.store.get_constant_noautoload(enc_class, name) {
-            if is_encoding_object(globals, v) {
-                let id = v.id();
-                if !seen.contains(&id) {
-                    seen.push(id);
-                    let ename = globals
-                        .store
-                        .get_ivar(v, IdentId::_ENCODING)
-                        .and_then(|s| s.is_str().map(|s| s.to_string()))
-                        .unwrap_or_default();
-                    out.push((ename, v));
-                }
-            }
+    for c in encoding_const_names(name) {
+        if globals
+            .store
+            .get_constant_noautoload(enc_class, IdentId::get_id(&c))
+            .is_none()
+        {
+            globals.set_constant_by_str(enc_class, &c, obj);
         }
     }
-    // `constants` is backed by a `HashMap`; sort by canonical name for
-    // a stable, reproducible order.
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(Value::array_from_vec(
-        out.into_iter().map(|(_, v)| v).collect(),
-    ))
+}
+
+/// `rb_define_dummy_encoding`: a new dummy encoding named `name` (a
+/// replica of ASCII-8BIT, flagged dummy), appended to `Encoding.list`
+/// and given its constants. Answers its index.
+pub(crate) fn define_dummy_encoding(globals: &mut Globals, name: &str) -> Result<usize> {
+    check_encoding_addable(globals, name)?;
+    let too_many = |globals: &Globals| {
+        MonorubyErr::encoding_error_with_store(
+            &globals.store,
+            format!("too many encoding (> {ENCODING_LIST_CAPA})"),
+        )
+    };
+    if globals.encoding_list().len() >= ENCODING_LIST_CAPA {
+        return Err(too_many(globals));
+    }
+    let Some(enc) = crate::value::define_dynamic_dummy_encoding(name) else {
+        return Err(too_many(globals));
+    };
+    let obj = Value::object(encoding_class(globals));
+    globals
+        .store
+        .set_ivar(
+            obj,
+            IdentId::_NAME,
+            Value::string_usascii_from_str(&format!("#<Encoding:{name} (dummy)>")),
+        )
+        .unwrap();
+    globals
+        .store
+        .set_ivar(
+            obj,
+            IdentId::_ENCODING,
+            Value::string_usascii_from_str(name),
+        )
+        .unwrap();
+    globals.register_encoding_object(obj, enc);
+    globals.cache_encoding_object(enc, obj);
+    globals.push_encoding(obj);
+    set_encoding_consts(globals, name, obj);
+    Ok(globals.encoding_list().len() - 1)
+}
+
+/// `rb_enc_alias`: `alias` becomes another name of the encoding `orig`
+/// names. Answers the encoding's index, or `None` when `orig` names
+/// nothing.
+pub(crate) fn alias_encoding(
+    globals: &mut Globals,
+    alias: &str,
+    orig: &str,
+) -> Result<Option<usize>> {
+    check_encoding_addable(globals, alias)?;
+    let Some(obj) = find_encoding_object(globals, orig) else {
+        return Ok(None);
+    };
+    let Some(index) = globals
+        .encoding_list()
+        .iter()
+        .position(|v| v.id() == obj.id())
+    else {
+        return Ok(None);
+    };
+    let canonical = encoding_object_name(globals, obj).unwrap_or_default();
+    globals.add_encoding_alias(alias.to_string(), canonical);
+    set_encoding_consts(globals, alias, obj);
+    Ok(Some(index))
 }
 
 /// `str_find_encindex_0`: an encoding name held in a String of a
@@ -4629,15 +4854,11 @@ pub(super) fn find_encoding_object(globals: &Globals, name: &str) -> Option<Valu
     // The canonical name of every registered encoding, so
     // `Encoding.find(e.name)` round-trips for *every* encoding in
     // `Encoding.list`.
-    for cname in globals.store.get_constant_names(enc_class) {
-        if let Some(v) = globals.store.get_constant_noautoload(enc_class, cname)
-            && is_encoding_object(globals, v)
-            && encoding_object_name_is(globals, v, &canonical)
-        {
-            return Some(v);
-        }
-    }
-    None
+    globals
+        .encoding_list()
+        .iter()
+        .copied()
+        .find(|v| encoding_object_name_is(globals, *v, &canonical))
 }
 
 /// The canonical name `name` stands for, when `name` is one of the
@@ -4657,20 +4878,19 @@ fn known_encoding_name(globals: &Globals, name: &str) -> Option<String> {
             return Some(canonical.to_string());
         }
     }
-    let enc_class = encoding_class(globals);
-    for cname in globals.store.get_constant_names(enc_class) {
-        if let Some(v) = globals.store.get_constant_noautoload(enc_class, cname)
-            && is_encoding_object(globals, v)
-            && let Some(es) = globals
-                .store
-                .get_ivar(v, IdentId::_ENCODING)
-                .and_then(|ev| ev.is_str().map(|s| s.to_string()))
-            && es.eq_ignore_ascii_case(name)
-        {
-            return Some(es);
-        }
+    // An alias an extension added at run time.
+    if let Some((_, canonical)) = globals
+        .encoding_aliases()
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+    {
+        return Some(canonical.clone());
     }
-    None
+    globals
+        .encoding_list()
+        .iter()
+        .filter_map(|v| encoding_object_name(globals, *v))
+        .find(|es| es.eq_ignore_ascii_case(name))
 }
 
 /// `v`'s canonical name (its `_ENCODING` ivar) is `name`, compared the
@@ -4893,7 +5113,7 @@ fn enc_aliases(
     }
     for (alias, canonical) in dynamic_encoding_aliases(globals) {
         map.insert(
-            frozen_usascii(alias),
+            frozen_usascii(&alias),
             frozen_usascii(&canonical),
             vm,
             globals,
@@ -4909,7 +5129,7 @@ fn enc_aliases(
 /// `Encoding#names` and `Encoding.find` all agree.
 const DYNAMIC_ALIASES: &[&str] = &["locale", "external", "filesystem", "internal"];
 
-fn dynamic_encoding_aliases(globals: &mut Globals) -> Vec<(&'static str, String)> {
+fn dynamic_encoding_aliases(globals: &mut Globals) -> Vec<(String, String)> {
     fn canonical_of(globals: &Globals, v: Value) -> Option<String> {
         globals
             .store
@@ -4940,8 +5160,10 @@ fn dynamic_encoding_aliases(globals: &mut Globals) -> Vec<(&'static str, String)
                 "internal" => internal.clone()?,
                 _ => external.clone(),
             };
-            Some((*alias, target))
+            Some((alias.to_string(), target))
         })
+        // And the aliases an extension added at run time.
+        .chain(globals.encoding_aliases().iter().cloned())
         .collect()
 }
 
@@ -5094,18 +5316,15 @@ fn enc_name_list(
     }
     // Also include the canonical name of every encoding exposed by
     // `Encoding.list` so `name_list` is a superset of it (spec:
-    // "name_list includes all non-dummy encodings").
-    let enc_class = encoding_class(globals);
-    for cname in globals.store.get_constant_names(enc_class) {
-        if let Some(v) = globals.store.get_constant_noautoload(enc_class, cname)
-            && is_encoding_object(globals, v)
-            && let Some(es) = globals
-                .store
-                .get_ivar(v, IdentId::_ENCODING)
-                .and_then(|ev| ev.is_str().map(|s| s.to_string()))
-        {
+    // "name_list includes all non-dummy encodings"), and the aliases
+    // added at run time.
+    for v in globals.encoding_list() {
+        if let Some(es) = encoding_object_name(globals, *v) {
             add(&mut names, &mut seen, &es);
         }
+    }
+    for (alias, _) in globals.encoding_aliases() {
+        add(&mut names, &mut seen, alias);
     }
     Ok(Value::array_from_iter(names.into_iter()))
 }
@@ -5138,7 +5357,7 @@ fn enc_names(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     }
     for (alias, target) in dynamic_encoding_aliases(globals) {
         if target.eq_ignore_ascii_case(&canonical) {
-            names.push(frozen_usascii(alias));
+            names.push(frozen_usascii(&alias));
         }
     }
     Ok(Value::array_from_iter(names.into_iter()))
@@ -5509,7 +5728,12 @@ pub(super) fn encoding_object_ascii_compatible(globals: &Globals, enc: Value) ->
     // escaped string, and every open asks this of what it will read.
     match globals.store.get_ivar(enc, IdentId::_ENCODING) {
         Some(v) => match v.is_str() {
-            Some(s) => is_ascii_compatible_name(s.as_bytes()),
+            // A dummy encoding defined at run time is a replica of
+            // ASCII-8BIT flagged dummy, which `rb_enc_asciicompat` says
+            // no to.
+            Some(s) => {
+                is_ascii_compatible_name(s.as_bytes()) && !crate::value::is_dynamic_dummy_name(s)
+            }
             None => true,
         },
         None => true,
@@ -5545,6 +5769,28 @@ fn is_dummy_encoding(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// RbConfig's UNICODE_VERSION / UNICODE_EMOJI_VERSION come from the
+    /// vendored rbconfig snapshot of the pinned CRuby, and name the
+    /// versions of its regexp engine's Unicode tables. The Onigmo linked
+    /// here must carry tables of the same versions (#2405: they were
+    /// 12.1 against 4.0.9's 17.0): move them with the pin.
+    #[test]
+    fn rbconfig_unicode_version_is_the_engines() {
+        let rbconfig = include_str!("../../vendor/ruby-stdlib/x86_64-linux/rbconfig.rb");
+        let value = |key: &str| {
+            let prefix = format!("  CONFIG[\"{key}\"] = \"");
+            rbconfig
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix.as_str())?.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("no {key} in rbconfig.rb"))
+        };
+        assert_eq!(value("UNICODE_VERSION"), onigmo_regex::UNICODE_VERSION);
+        assert_eq!(
+            value("UNICODE_EMOJI_VERSION"),
+            onigmo_regex::UNICODE_EMOJI_VERSION
+        );
+    }
+
     /// Every object with a record in `Globals::encoding_of_object` is an
     /// `Encoding` constant and is kept alive. The records are keyed by
     /// address: one left for an object that was replaced under its name
@@ -6868,6 +7114,16 @@ mod tests {
             r#""Ruby".force_encoding(Encoding::ISO_8859_1).encoding == Encoding::ISO_8859_1"#,
             r#""Ruby".force_encoding(Encoding::UTF_16LE).encoding == Encoding::UTF_16LE"#,
         ]);
+    }
+
+    #[test]
+    fn encoding_list_is_in_cruby_order() {
+        // An encoding's index, what a C extension sees, is its position
+        // here, so the order is CRuby's own and not the names sorted.
+        run_test_once("Encoding.list.map(&:name)");
+        run_test_once(
+            "Encoding.list.each_with_index.all? { |e, i| Encoding.find(e.name).equal?(Encoding.list[i]) }",
+        );
     }
 
     #[test]

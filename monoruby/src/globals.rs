@@ -187,6 +187,18 @@ pub(crate) fn is_install_tree_path(path: &std::path::Path) -> bool {
         .any(|dir| path.starts_with(dir))
 }
 
+/// Whether *path* (canonical) is a file of the Ruby trees that stand in
+/// for CRuby's C: `builtins/` (core classes, `RbConfig`, the preludes)
+/// and `stub/` (the stand-ins for C extensions, pinned ahead of
+/// `$LOAD_PATH`). `--enable-frozen-string-literal` passes these by, as
+/// it passes by CRuby's C and its prelude, which is compiled when CRuby
+/// is built (#2384). The vendored stdlib under `lib/` is CRuby's own
+/// Ruby, which the flag reaches on CRuby too.
+pub(crate) fn is_core_stand_in_path(path: &std::path::Path) -> bool {
+    let tree = install_tree();
+    path.starts_with(&tree.builtins) || path.starts_with(&tree.stub)
+}
+
 /// The install root and the three Ruby trees in it, each canonical.
 struct InstallTree {
     root: PathBuf,
@@ -567,6 +579,13 @@ pub struct Globals {
     /// `Encoding`, memoized on first use — the reverse of the above,
     /// resolved through the constant table once instead of per call.
     encoding_objects: HashMap<crate::value::rvalue::Encoding, Value>,
+    /// `Encoding.list`: every encoding object, in CRuby's order, whose
+    /// position is the encoding's index (`rb_enc_to_index`). The
+    /// encodings an extension defines at run time are appended.
+    encoding_list: Vec<Value>,
+    /// The aliases an extension added at run time (`rb_enc_alias`), as
+    /// `(alias, canonical name)`.
+    encoding_aliases: Vec<(String, String)>,
     /// library directries.
     load_path: Value,
     /// `lib/` directories of the host's installed (non-default) gems,
@@ -1009,6 +1028,9 @@ impl alloc::GC<RValue> for Globals {
         for v in &self.encoding_object_roots {
             v.mark(alloc);
         }
+        for v in &self.encoding_list {
+            v.mark(alloc);
+        }
         // The argv array and the bound ARGF object outlive any
         // reassignment of the `ARGV` / `ARGF` constants, so from then on
         // they are reachable only from here.
@@ -1282,6 +1304,8 @@ impl Globals {
             encoding_of_object: HashMap::default(),
             encoding_object_roots: vec![],
             encoding_objects: HashMap::default(),
+            encoding_list: vec![],
+            encoding_aliases: vec![],
             load_path: Value::array_empty(),
             gem_lib_dirs: vec![],
             random: Box::new(Prng::new()),
@@ -1539,14 +1563,18 @@ impl Globals {
         // The commit build.rs found at HEAD, if the source tree was a git
         // checkout. Like CRuby, `RUBY_DESCRIPTION` carries its first 10 hex
         // digits and `RUBY_REVISION` the full hash.
+        //
+        // `RUBY_DESCRIPTION` names the Ruby version monoruby conforms to
+        // as well as its own (#2402): ruby/spec checks that it contains
+        // `RUBY_VERSION`, and other implementations say it the same way
+        // (`truffleruby 24.1.0, like ruby 3.2.4, …`, `jruby 9.4.8.0
+        // (3.1.4) …`).
         let git_revision = option_env!("MONORUBY_GIT_REVISION");
-        let ruby_description = match git_revision {
-            Some(rev) => format!(
-                "{pcg_name} {pcg_version} (revision {}) [{platform}]",
-                &rev[..rev.len().min(10)]
-            ),
-            None => format!("{pcg_name} {pcg_version} [{platform}]"),
-        };
+        let revision = git_revision
+            .map(|rev| format!(" (revision {})", &rev[..rev.len().min(10)]))
+            .unwrap_or_default();
+        let ruby_description =
+            format!("{pcg_name} {pcg_version} (like ruby {ruby_version}){revision} [{platform}]");
         let mut ruby_description = Value::string(ruby_description);
         let mut ruby_engine = Value::string_from_str("ruby");
         let mut ruby_version_val = Value::string_from_str(&ruby_version);
@@ -2300,7 +2328,7 @@ impl Globals {
     }
 
     /// The `RUBY_DESCRIPTION` string (e.g.
-    /// `monoruby 0.3.0 (revision 9837586a6d) [x86_64-linux]`),
+    /// `monoruby 0.3.0 (like ruby 4.0.9) (revision 9837586a6d) [x86_64-linux]`),
     /// printed by the `-v` / `--version` command-line switches.
     pub fn ruby_description(&self) -> String {
         self.top_string_constant("RUBY_DESCRIPTION")
@@ -2752,6 +2780,24 @@ impl Globals {
 
     pub(crate) fn cache_encoding_object(&mut self, enc: crate::value::rvalue::Encoding, obj: Value) {
         self.encoding_objects.insert(enc, obj);
+    }
+
+    /// `Encoding.list`, in index order.
+    pub(crate) fn encoding_list(&self) -> &[Value] {
+        &self.encoding_list
+    }
+
+    pub(crate) fn push_encoding(&mut self, obj: Value) {
+        self.encoding_list.push(obj);
+    }
+
+    /// The aliases added at run time, as `(alias, canonical name)`.
+    pub(crate) fn encoding_aliases(&self) -> &[(String, String)] {
+        &self.encoding_aliases
+    }
+
+    pub(crate) fn add_encoding_alias(&mut self, alias: String, canonical: String) {
+        self.encoding_aliases.push((alias, canonical));
     }
 }
 

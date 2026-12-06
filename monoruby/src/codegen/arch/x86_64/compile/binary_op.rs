@@ -185,6 +185,23 @@ impl Codegen {
             );
             return;
         }
+        match kind {
+            // The tagged-operand immediate (see `LInst::IntegerBinOpImm`):
+            // the result is tagged, nothing can overflow.
+            BinOpK::BitAnd => {
+                monoasm!( &mut self.jit, andq R(lhs_r), (imm); );
+                return;
+            }
+            BinOpK::BitOr => {
+                monoasm!( &mut self.jit, orq R(lhs_r), (imm); );
+                return;
+            }
+            BinOpK::BitXor => {
+                monoasm!( &mut self.jit, xorq R(lhs_r), (imm); );
+                return;
+            }
+            _ => {}
+        }
         if no_overflow {
             // Proven a fixnum by the operand's range: no overflow check.
             match kind {

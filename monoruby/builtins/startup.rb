@@ -185,17 +185,12 @@ if host_rubylibprefix && !host_rubylibprefix.empty? && ruby_api_version && !ruby
   RbConfig::CONFIG['ENABLE_SHARED']  = 'yes' if host_configured
 end
 
-# The Unicode version RbConfig reports is the one the *regexp engine's*
-# property tables were generated from (CRuby: Onigmo's enc/unicode). The
-# vendored rbconfig snapshot carries the host CRuby's value, but the Onigmo
-# monoruby bundles ships the Unicode 12.1 tables — it knows
-# `\p{Emoji_Presentation}` but not the later property aliases
-# (`\p{EPres}`, `\p{ExtPict}`, …). Report the bundled tables' version so
-# gems that pick "native" regexps by version (unicode-emoji,
-# unicode-display_width) fall back to their portable tables instead of
-# tripping over an unknown property name at load.
-RbConfig::CONFIG['UNICODE_VERSION'] = '12.1.0'
-RbConfig::CONFIG['UNICODE_EMOJI_VERSION'] = '12.1'
+# RbConfig's UNICODE_VERSION / UNICODE_EMOJI_VERSION are the versions the
+# *regexp engine's* property tables were generated from (CRuby: Onigmo's
+# enc/unicode/<version>/). The vendored rbconfig snapshot's values stand:
+# the Onigmo monoruby bundles compiles CRuby's own tables of the pinned
+# release (`onigmo_regex::UNICODE_VERSION`, checked against the snapshot
+# by the `rbconfig_unicode_version_is_the_engines` test).
 
 # Everything else the vendored rbconfig.rb expanded from the snapshot's
 # prefix at load time -- `sitelibdir` / `sitearchdir` (which go into
@@ -317,8 +312,9 @@ RbConfig::CONFIG['host_os']    = __host_os
 RbConfig::CONFIG['host_cpu']   = __host_cpu
 RbConfig::CONFIG['target_os']  = __host_os
 RbConfig::CONFIG['target_cpu'] = __host_cpu
-RbConfig::CONFIG['arch']       = RUBY_PLATFORM
-RbConfig::CONFIG['sitearch']   = RUBY_PLATFORM
+# RUBY_PLATFORM is frozen, and no RbConfig value is (#2384).
+RbConfig::CONFIG['arch']       = RUBY_PLATFORM.dup
+RbConfig::CONFIG['sitearch']   = RUBY_PLATFORM.dup
 RbConfig::CONFIG['target']     = "#{__host_cpu}-pc-#{__host_os}"
 RbConfig::CONFIG['host']       = "#{__host_cpu}-pc-#{__host_os}"
 
@@ -337,8 +333,10 @@ if __host_os == 'darwin'
 end
 
 # `rubylibdir` / `rubyarchdir` (and `archdir`, its alias) are the library
-# monoruby actually loads: `<install root>/lib` and its arch subdirectory,
-# the first two `$LOAD_PATH` entries (`Globals::new`), not the host CRuby's
+# monoruby actually loads: `<install root>/lib`, and `<install root>/ext`,
+# where the standard library's C extensions (`etc.so`, `zlib.so`,
+# `date_core.so`, ...) are, as they are in CRuby's archdir (#2401) — all
+# three on `$LOAD_PATH` (`Globals::new`) — not the host CRuby's
 # `<rubylibprefix>/<api>` that the vendored snapshot expands them to.
 # Code that narrows `$LOAD_PATH` to "the core library plus some gems"
 # builds it from these — bootsnap's `ExplicitRequire.with_gems`, which
@@ -347,11 +345,15 @@ end
 # place of the one already loaded, whose `rbconfig.rb` then replaced
 # `RbConfig::CONFIG` wholesale. `Gem::BUNDLED_GEMS` reads them as "the
 # standard library" and rubygems' extension builder as "already on the
-# default load path"; both mean monoruby's own tree.
+# default load path"; both mean monoruby's own tree. `<install root>/lib/
+# <arch>` stays on `$LOAD_PATH` for the `rbconfig.rb` / `rbconfig/sizeof.rb`
+# it holds, but no extension is there, so it is not the archdir (ruby/spec
+# looks for `etc.so` in it, and `Gem::BUNDLED_GEMS` takes a feature
+# resolved under it for the standard library's).
 begin
-  own_lib = File.join(File.dirname(__dir__), 'lib')
-  RbConfig::CONFIG['rubylibdir']  = own_lib
-  RbConfig::CONFIG['rubyarchdir'] = File.join(own_lib, RUBY_PLATFORM)
+  root = File.dirname(__dir__)
+  RbConfig::CONFIG['rubylibdir']  = File.join(root, 'lib')
+  RbConfig::CONFIG['rubyarchdir'] = File.join(root, 'ext')
   RbConfig::CONFIG['archdir']     = RbConfig::CONFIG['rubyarchdir']
 end
 

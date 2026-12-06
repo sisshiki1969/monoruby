@@ -621,6 +621,8 @@ pub struct MrApi {
     pub str_enc_name: unsafe extern "C" fn(ctx: *mut MrContext, v: MrValue) -> *const c_char,
     /// `force_encoding(name)`: 0; -1 with an error pending (frozen, not a
     /// String); -2 when `name` is not resolved here (ask Ruby instead).
+    /// A Regexp takes the encoding too (`rb_enc_associate`, CRuby's
+    /// `ENCODING_SET`): `Regexp#encoding` answers it from then on.
     pub str_set_enc: unsafe extern "C" fn(ctx: *mut MrContext, v: MrValue, name: *const c_char) -> c_int,
     /// A String's code range, computed and cached: 1 7-bit, 2 valid,
     /// 3 broken; -1 with a TypeError pending for a non-String.
@@ -724,6 +726,20 @@ pub struct MrApi {
     /// terminator `RSTRING_PTR` writes. The caller writes the bytes it
     /// keeps (a `recv` buffer) and `rb_str_set_len`s the rest away.
     pub bytes_new_uninit: unsafe extern "C" fn(ctx: *mut MrContext, len: usize) -> MrValue,
+    /// `rb_define_dummy_encoding`: define a dummy encoding named `name`
+    /// (a replica of ASCII-8BIT, flagged dummy), appended to
+    /// `Encoding.list` and given its `Encoding::` constants. Its index,
+    /// or -1 with an error pending (the name is taken: ArgumentError;
+    /// 256 encodings already: EncodingError).
+    pub enc_define_dummy: unsafe extern "C" fn(ctx: *mut MrContext, name: *const c_char) -> c_int,
+    /// `rb_enc_alias`: make `alias` another name of the encoding `orig`
+    /// names. The encoding's index; -1 when `orig` names nothing (no
+    /// error); -2 with an error pending (`alias` is taken).
+    pub enc_alias: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        alias: *const c_char,
+        orig: *const c_char,
+    ) -> c_int,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

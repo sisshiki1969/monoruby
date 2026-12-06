@@ -134,10 +134,10 @@ module Gem
       # `$LOAD_PATH`: bootsnap loads msgpack inside
       # `Bootsnap::ExplicitRequire.with_gems`, which leaves only that gem's
       # paths and `RbConfig::CONFIG["rubylibdir"]` / `["archdir"]`. Those
-      # are monoruby's own `lib/` and its arch subdirectory
-      # (`builtins/startup.rb`), but not the install root's `ext/`, and a
-      # caller may narrow it further still. Put all three back in front
-      # for the duration.
+      # are monoruby's own `lib/` and the install root's `ext/`
+      # (`builtins/startup.rb`), but not `lib/<arch>`, and a caller may
+      # narrow it further still. Put all three back in front for the
+      # duration.
       def with_own_load_path
         root = File.dirname(RbConfig::CONFIG["rubyhdrdir"])
         lib = File.join(root, "lib")

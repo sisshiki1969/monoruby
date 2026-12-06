@@ -168,8 +168,22 @@ String 自身のバッファを返す。書き込み可能で、`rb_str_new(NULL
   ように 1 プロセスで複数のインタプリタを作ると後のものが勝つ（`Init_`
   はインタプリタごとに走る）。ネイティブ拡張全般の既知の制約
   （`native_extension_loading.md` §6.2）。
-- `rb_encoding` は名前ごとの小さな記録。添字 0/1/2 は CRuby と同じく
-  ASCII-8BIT / UTF-8 / US-ASCII。
+- `rb_encoding` は名前ごとの小さな記録。添字は CRuby と同じく
+  `Encoding.list` での位置（0/1/2 が ASCII-8BIT / UTF-8 / US-ASCII、
+  以下 `RUBY_ENCINDEX_*` の順）。`Encoding.list` 自体を CRuby 4.0 の
+  順序で返す（`builtins/encoding.rs` の `CRUBY_ENCODING_ORDER`）ので、
+  拡張が見る番号は CRuby と一致する。層は最初に出会ったときに
+  `Encoding.list.index` で添字を求めて記録する。
+- `rb_define_dummy_encoding` / `rb_enc_alias` は ABI の
+  `enc_define_dummy` / `enc_alias`。ダミーは CRuby と同じく ASCII-8BIT の
+  複製に dummy 印を付けたもので、`Encoding::Other` の静的な表の後ろの
+  ペイロード（プロセス共通の名前表、`string.rs` の
+  `DYNAMIC_DUMMY_NAMES`）を割り当て、`Encoding.list` の末尾に足して
+  定数も作る。257 個目は `EncodingError`（"too many encoding (> 256)"）。
+  別名は `Encoding.find` / `aliases` / `name_list` / `#names` に現れる。
+- `rb_enc_associate` 系は Regexp にも効く（Ruby 4.0 の挙動。凍結した
+  Regexp は FrozenError）: `Regexp#encoding` の答えだけが変わり、
+  パターンはコンパイルし直さない（CRuby の `ENCODING_SET` と同じ）。
 - `rb_thread_call_without_gvl` は `call_blocking_ubf`（GVL を外して、呼んだ
   カーネルスレッド上で実行）。
   ubf は呼び出しの間 `ThreadInner::blocking_ubf` に記録され、そのスレッドへの
@@ -954,7 +968,18 @@ stringio / zlib は C 拡張のまま。
     済みのコードレンジを使う（`Encoding.compatible?` 自体も速くなった）。
   - `RSTRING_PTR` / `RSTRING_LEN` はヘッダの static inline で String セルを
     直接読む（inline / heap / 共有の 3 形、それ以外は関数に落ちる）。
-    レイアウトは `string.rs` の const assert で固定。`rb_enc_get` は
+    レイアウトは `string.rs` の const assert で固定。`RSTRING_PTR` は
+    CRuby と同じく常に NUL 終端を返す（#2398）: 共有の根は予備バイトが
+    あればそこに NUL を置き（`terminate_root`。文字列リテラルのテンプレート
+    だけは予備バイトを足す）、根の末尾で終わる共有ビューはその場で返す。
+    根の途中で終わるビュー（CRuby は中間の部分文字列を共有しない）と、
+    予備バイトのない根のビューは関数側で一度だけ自前のバッファにコピー
+    する。根のバッファは再確保しない（ビューと Rust 側の `&str` が指して
+    いる）。凍結文字列は自身が根になるが、予備バイトのない（容量ぴったりの）
+    ものは自身を根にせず、可変の文字列と同じくバッファを同じアドレスのまま
+    隠し根に移して自身もビューになる。自身が根だと `RSTRING_PTR` が NUL の
+    ためにバッファを広げ、切り出したビューが解放済みメモリを読むため
+    （#2410）。`rb_enc_get` は
     String のエンコーディングタグ（+ ペイロード）をキーにした 64 要素の
     表を引く。
   - `rb_reg_prepare_re`: 7 ビットの subject には core の `engine_for` /
@@ -1564,7 +1589,7 @@ CRuby と違うコードパスになる。
 | `funcall_kw` | `rb_funcallv_kw` 系 |
 | `str_rptr` | `RSTRING_PTR` の読み取り専用版: 共有バッファの String をコピーせずに読む |
 | `str_subseq` / `str_dup` / `str_capacity` | `rb_str_subseq` / `rb_str_dup` / `rb_str_capacity` |
-| `str_enc_name` / `str_set_enc` / `str_coderange` | `rb_enc_get`（プロセス寿命の名前ポインタ）/ `rb_enc_associate` / `rb_enc_str_coderange`（キャッシュ付き） |
+| `str_enc_name` / `str_set_enc` / `str_coderange` | `rb_enc_get`（プロセス寿命の名前ポインタ）/ `rb_enc_associate`（Regexp にも）/ `rb_enc_str_coderange`（キャッシュ付き） |
 | `thread_current` / `thread_local_aref` | `rb_thread_current` / `rb_thread_local_aref` をディスパッチなしで（§3.20） |
 | `obj_freeze` | `rb_obj_freeze` を `Kernel#freeze` の呼び出しなしで |
 | `io_state` / `io_update` | 層の `struct rb_io` と IO オブジェクトの同期（§3.22） |
@@ -1575,6 +1600,7 @@ CRuby と違うコードパスになる。
 | `hash_aref` | `rb_hash_aref`: `[]` を呼ばずに引く（CRuby と同じく、`Hash` のサブクラスが `[]` を再定義していても使わない）。キーがなければ `default` メソッドの答えで、`default` が組み込みのままなら既定値・既定の proc を直接読む（`Hash#[]` も同じ経路、`builtins::hash::hash_aref`）。以前は `[]` の funcall で、キーがないとさらに `default` を dispatch していた（liquid-c の環境探索は 1 回 1,600 Ir → 620 Ir） |
 | `ivar_get_sym` / `ivar_set_sym` | `rb_ivar_get` / `rb_ivar_set` / `rb_attr_get` を名前の文字列に戻さずに。`@` のない名前（隠し ivar、liquid-c の `vm` など）は `/` 付きの名前にした ID を層が小さなキャッシュに持つ。以前は毎回名前を組み立てて intern し直していた（1 回 550 Ir） |
 | `str_append` | `rb_str_buf_append`（`rb_str_append` も）: `String#<<` に String を渡したときと同じ処理を呼び出しなしで（frozen 判定、エンコーディングの合わせ方、`Encoding::CompatibilityError`）。以前はエンコーディングを ABI で 3 回問い合わせてから追記していた（1 回 890 Ir → 510 Ir） |
+| `enc_define_dummy` / `enc_alias` | `rb_define_dummy_encoding` / `rb_enc_alias`: 実行時のダミーエンコーディングと別名（§3.6） |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。

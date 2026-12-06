@@ -64,3 +64,47 @@ p r.check
 p G::SelfRef.allocate.check
 # bootsnap / io-console: ruby/config.h's DLEXT family, InitVM
 p G.dlext
+
+# An encoding's index is its position in Encoding.list, as in CRuby.
+p Encoding.list.map(&:name)
+%w[ASCII-8BIT UTF-8 US-ASCII UTF-16 UTF8-MAC EUC-JP Windows-31J IBM437 SJIS-SoftBank BINARY SJIS].each do |n|
+  p [n, G.enc_index(n), Encoding.list.index(Encoding.find(n))]
+end
+p (0...Encoding.list.size).all? { |i| G.enc_name(i) == Encoding.list[i].name }, G.enc_name(Encoding.list.size)
+
+# rb_define_dummy_encoding
+i = G.define_dummy("CAPI-DUMMY")
+p i == Encoding.list.size - 1, G.enc_name(i), G.enc_index("capi-dummy")
+d = Encoding.find("capi-dummy")
+p d, d.name, d.dummy?, d.ascii_compatible?, d.equal?(Encoding::CAPI_DUMMY), d.names
+s = "ab".dup.force_encoding("CAPI-DUMMY")
+p s.encoding, s.encoding.equal?(d), s.valid_encoding?, s.bytes, s.b == "ab"
+p Encoding.name_list.include?("CAPI-DUMMY"), Encoding.list.last
+p (G.define_dummy("capi-dummy") rescue [$!.class, $!.message])
+p (G.define_dummy("utf-8") rescue [$!.class, $!.message])
+p (G.define_dummy("x" * 64) rescue [$!.class, $!.message])
+
+# rb_enc_alias
+p G.enc_alias("CAPI-ALIAS", "UTF-8") == Encoding.list.index(Encoding::UTF_8)
+p Encoding.find("capi-alias"), Encoding::CAPI_ALIAS, Encoding.aliases["CAPI-ALIAS"]
+p Encoding::UTF_8.names.include?("CAPI-ALIAS"), Encoding.name_list.include?("CAPI-ALIAS")
+p "x".dup.force_encoding("CAPI-ALIAS").encoding
+p G.enc_alias("CAPI-ALIAS2", "NO-SUCH"), (Encoding.find("CAPI-ALIAS2") rescue $!.class)
+p (G.enc_alias("capi-alias", "US-ASCII") rescue [$!.class, $!.message])
+p G.enc_alias("CAPI-DUMMY-ALIAS", "CAPI-DUMMY") == i, Encoding.find("CAPI-DUMMY-ALIAS")
+
+# rb_enc_associate on a Regexp (Ruby 4.0: it sets the encoding)
+r = /re/.dup
+G.associate(r, "ASCII-8BIT")
+p r.encoding, r.source, r =~ "are"
+G.associate(r, "UTF-8")
+p r.encoding
+p (G.associate(/re/, "UTF-8") rescue $!.class)
+
+# The 256th encoding is the last.
+n = 0
+begin
+  loop { G.define_dummy("CAPI-MANY-#{n += 1}") }
+rescue EncodingError => e
+  p e.class, e.message, Encoding.list.size, G.enc_index("CAPI-MANY-#{n - 1}")
+end

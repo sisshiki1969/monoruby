@@ -681,6 +681,12 @@ fn debug_frames_primitive() {
         # and the frame that called it have.
         native = catch(:x) { Kernel.__debug_frames }
         r << native.take(3).map { |_, c, b| [c, b.class] }
+        # A core method written in Ruby is a Ruby frame: it has a Binding
+        # and an iseq, at its own `<internal:...>` line (#2386).
+        inside = nil
+        [1].each { inside = Kernel.__debug_frames }
+        each = inside[1]
+        r << [each[1], each[2].class, each[2].source_location[0], each[3].class]
         # From a `:raise` hook: the hook's block, then the frame the event
         # stopped, which is captured as it stands.
         seen = nil
@@ -697,12 +703,13 @@ fn debug_frames_primitive() {
         raiser = seen.find { |_, _, b| b&.local_variable_defined?(:local) }
         r << raiser[2].local_variable_get(:local) << raiser[1]
         expected = [true, DbgHolder, 30, DbgHolder, [:x],
-                    [[nil, Binding], [Kernel, NilClass], [nil, Binding]], 58, Object]
+                    [[nil, Binding], [Kernel, NilClass], [nil, Binding]],
+                    [Array, Binding, "<internal:array>", Integer], 58, Object]
         raise "got #{r.inspect}" unless r == expected
         r.size
         "#,
     );
-    assert_eq!(v.try_fixnum(), Some(8));
+    assert_eq!(v.try_fixnum(), Some(9));
 }
 
 // --- monoruby's own: the events of the later stages ---
@@ -1833,15 +1840,19 @@ fn instruction_sequences_for_the_debugger() {
         require "monoruby_hooks/debug_session"
         r << ObjectSpace.each_iseq.any? { _1.equal?(is) }
         r << ObjectSpace.each_iseq.none? { _1.path.include?("/builtins/") }
+        # A core method written in Ruby has one, as CRuby's `Kernel#tap` has.
+        tap = TracePoint::InstructionSequence.of(Kernel.instance_method(:tap))
+        r << [tap.path, tap.absolute_path, tap.label, tap.type]
+        r << ObjectSpace.each_iseq.any? { _1.path == "<internal:kernel>" }
         r << DEBUGGER__.module_eval("RubyVM::InstructionSequence").equal?(TracePoint::InstructionSequence)
         r << defined?(::RubyVM)
         expected = [true, ["tp_dbg_target", -6, :method, true], true, :no_new, TypeError, :block, nil,
-                    [-12], nil, true, true, true, nil]
+                    [-12], nil, true, true, ["<internal:kernel>", nil, "tap", :method], true, true, nil]
         raise "got #{r.inspect}" unless r == expected
         r.size
         "#,
     );
-    assert_eq!(v.try_fixnum(), Some(13));
+    assert_eq!(v.try_fixnum(), Some(15));
 }
 
 #[test]

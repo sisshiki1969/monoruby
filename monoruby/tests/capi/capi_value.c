@@ -434,6 +434,29 @@ v_buf_append(VALUE self, VALUE a, VALUE b)
     return rb_str_buf_append(a, b);
 }
 
+/* RSTRING_PTR / StringValuePtr: the byte past the end is a NUL (#2398);
+ * the answer is the byte found there when it is not. */
+static VALUE
+v_nul_after(VALUE self, VALUE s)
+{
+    (void)self;
+    const char *p = StringValuePtr(s);
+    long n = RSTRING_LEN(s);
+    return p[n] == '\0' ? Qtrue : INT2FIX((unsigned char)p[n]);
+}
+
+/* Whether RSTRING_PTR answers the same pointer twice, a slice taken of
+ * the string in between. */
+static VALUE
+v_ptr_stable(VALUE self, VALUE s)
+{
+    (void)self;
+    const char *p1 = RSTRING_PTR(s);
+    rb_str_subseq(s, 3, RSTRING_LEN(s) - 6);
+    const char *p2 = RSTRING_PTR(s);
+    return p1 == p2 && p2[RSTRING_LEN(s)] == '\0' ? Qtrue : Qfalse;
+}
+
 void
 Init_capi_value(void)
 {
@@ -474,6 +497,8 @@ Init_capi_value(void)
     rb_define_singleton_method(mV, "ivar_set", v_ivar_set, 3);
     rb_define_singleton_method(mV, "attr_get", v_attr_get, 2);
     rb_define_singleton_method(mV, "buf_append", v_buf_append, 2);
+    rb_define_singleton_method(mV, "nul_after", v_nul_after, 1);
+    rb_define_singleton_method(mV, "ptr_stable", v_ptr_stable, 1);
     VALUE cHolder = rb_define_class_under(mV, "Holder", rb_cObject);
     rb_define_alloc_func(cHolder, holder_alloc);
     rb_define_method(cHolder, "set", holder_set, 1);
