@@ -317,8 +317,9 @@ RbConfig::CONFIG['host_os']    = __host_os
 RbConfig::CONFIG['host_cpu']   = __host_cpu
 RbConfig::CONFIG['target_os']  = __host_os
 RbConfig::CONFIG['target_cpu'] = __host_cpu
-RbConfig::CONFIG['arch']       = RUBY_PLATFORM
-RbConfig::CONFIG['sitearch']   = RUBY_PLATFORM
+# RUBY_PLATFORM is frozen, and no RbConfig value is (#2384).
+RbConfig::CONFIG['arch']       = RUBY_PLATFORM.dup
+RbConfig::CONFIG['sitearch']   = RUBY_PLATFORM.dup
 RbConfig::CONFIG['target']     = "#{__host_cpu}-pc-#{__host_os}"
 RbConfig::CONFIG['host']       = "#{__host_cpu}-pc-#{__host_os}"
 

@@ -611,9 +611,13 @@ fn try_prism_inner(
         .and_then(|name| crate::value::Encoding::try_from_str(name).ok())
         .unwrap_or(crate::value::Encoding::UTF8);
     // Per-file magic comment wins; otherwise fall back to the
-    // `--enable/--disable-frozen-string-literal` process default.
-    let frozen_string_literal: Option<bool> = detect_frozen_string_literal(code)
-        .or_else(super::frozen_string_literal_default);
+    // `--enable/--disable-frozen-string-literal` process default, which
+    // monoruby's own startup and stand-in files do not take: they are
+    // C in CRuby, out of the flag's reach (#2384).
+    let frozen_string_literal: Option<bool> = detect_frozen_string_literal(code).or_else(|| {
+        super::frozen_string_literal_default()
+            .filter(|_| !crate::globals::is_core_stand_in_path(&path))
+    });
 
     // SourceInfo's copy of the source is display-only (error carets,
     // `get_line`), so a binary source with invalid UTF-8 bytes is

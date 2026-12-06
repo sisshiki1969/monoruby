@@ -335,6 +335,33 @@ fn feature_switches() {
     );
 }
 
+/// `--enable-frozen-string-literal` reaches the program's own files
+/// (the main script and what it requires), but not monoruby's startup
+/// files, which are C in CRuby: no `RbConfig::CONFIG` value comes out
+/// frozen, with or without the flag (#2384).
+#[test]
+fn frozen_string_literal_flag_leaves_startup_files_alone() {
+    let lib = write_temp("cli_fsl_lib.rb", "def cli_fsl_lit = 'lib'\n");
+    let script = write_temp(
+        "cli_fsl_main.rb",
+        &format!(
+            "require {:?}\n\
+             require 'rbconfig'\n\
+             p ['main'.frozen?, cli_fsl_lit.frozen?]\n\
+             p RbConfig::CONFIG.select {{ |_, v| v.is_a?(String) && v.frozen? }}.keys\n\
+             p RbConfig::CONFIG['host_os'].frozen?\n",
+            lib.to_str().unwrap()
+        ),
+    );
+    let out = stdout_of(monoruby().args([
+        "--enable-frozen-string-literal",
+        script.to_str().unwrap(),
+    ]));
+    assert_eq!(out, "[true, true]\n[]\nfalse\n");
+    let out = stdout_of(monoruby().arg(script.to_str().unwrap()));
+    assert_eq!(out, "[false, false]\n[]\nfalse\n");
+}
+
 #[test]
 fn backtrace_limit_truncates_report() {
     let script = write_temp(
