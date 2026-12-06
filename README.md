@@ -36,6 +36,10 @@ Ruby on Rails runs unmodified: [samples/rails](samples/rails/) generates a small
 
 ## Benchmark
 
+[![Speed relative to YJIT](./doc/bench_vs_yjit.svg)](https://sisshiki1969.github.io/monoruby/bench/)
+
+Selected [ruby-bench](https://github.com/ruby/ruby-bench) results from the latest x86-64 run of the [benchmark dashboard](https://sisshiki1969.github.io/monoruby/bench/), as speed relative to CRuby 4.0.9 + YJIT; see [Benchmark](https://sisshiki1969.github.io/monoruby/docs/benchmarks.html) for the methodology.
+
 ### Optcarrot
 
 fps (frames per second; higher is better) of [optcarrot](https://github.com/mame/optcarrot) from the start of the run to the 3000th frame of `Lan_Master.nes` — JIT warm-up as well as steady-state speed. A one-off measurement on a single x86-64 machine; see [Benchmark](https://sisshiki1969.github.io/monoruby/docs/benchmarks.html#optcarrot-fps-history) for how to reproduce it.
@@ -49,7 +53,7 @@ fps (frames per second; higher is better) of [optcarrot](https://github.com/mame
 
 ### Other benchmarks
 
-The full [ruby-bench](https://github.com/ruby/ruby-bench) suite is re-measured against YJIT and ZJIT on every interpreter change: see the dashboards for [x86-64](https://sisshiki1969.github.io/monoruby/bench/) and [aarch64](https://sisshiki1969.github.io/monoruby/bench-arm64/).
+The full ruby-bench suite is re-measured against YJIT and ZJIT on every interpreter change: see the dashboards for [x86-64](https://sisshiki1969.github.io/monoruby/bench/) and [aarch64](https://sisshiki1969.github.io/monoruby/bench-arm64/).
 
 ## Prerequisites
 

@@ -5,11 +5,13 @@ name: rubyspec-stats watch
 # shows as 0% -- or when its monoruby job did not succeed at all, and closes
 # the issue again once results recover. See .github/scripts/rubyspec_stats_watch.rb.
 #
-# The chart job redraws the README's ruby/spec chart (doc/rubyspec_stats.svg)
-# and the table in docs/src/compatibility.md from the fork's results with
-# bin/rubyspec-stats-chart, and commits them to master when the numbers
-# moved. A push made with GITHUB_TOKEN starts no workflow, so it dispatches
-# the docs book's publish itself.
+# The chart job redraws the README's charts -- ruby/spec (doc/rubyspec_stats.svg
+# and the table in docs/src/compatibility.md, from the fork's results, with
+# bin/rubyspec-stats-chart) and the benchmarks against YJIT
+# (doc/bench_vs_yjit.svg, from the x86-64 benchmark dashboard, with
+# bin/bench-chart) -- and commits them to master when the numbers moved.
+# A push made with GITHUB_TOKEN starts no workflow, so it dispatches the
+# docs book's publish itself.
 
 on:
   schedule:
@@ -54,12 +56,13 @@ jobs:
         with:
           ruby-version: "4.0.9"
       - run: ruby bin/rubyspec-stats-chart
+      - run: ruby bin/bench-chart
       - name: Commit and push
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if git diff --quiet -- doc/rubyspec_stats.svg docs/src/compatibility.md; then
+          if git diff --quiet -- doc/rubyspec_stats.svg doc/bench_vs_yjit.svg docs/src/compatibility.md; then
             echo "no change"
             exit 0
           fi
@@ -69,8 +72,8 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add doc/rubyspec_stats.svg docs/src/compatibility.md
-          git commit -m "Update the ruby/spec chart from rubyspec-stats ($(date -u +%F))"
+          git add doc/rubyspec_stats.svg doc/bench_vs_yjit.svg docs/src/compatibility.md
+          git commit -m "Update the README charts from rubyspec-stats and the benchmark dashboard ($(date -u +%F))"
           for i in 1 2 3 4; do
             if git push origin HEAD:master; then
               gh workflow run docs.yml --ref master

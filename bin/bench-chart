@@ -1,0 +1,157 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#
+# Draws doc/bench_vs_yjit.svg, the README's benchmark chart: for a few
+# ruby-bench benchmarks, the speed of ZJIT (ruby-head) and monoruby relative
+# to CRuby + YJIT, as horizontal bars. The numbers are the latest x86-64 run
+# of the benchmark dashboard (https://sisshiki1969.github.io/monoruby/bench/,
+# produced by .github/workflows/bench.yml).
+#
+#   bin/bench-chart
+#
+# A file whose numbers did not change is left alone, so the daily run in
+# .github/workflows/rubyspec-stats-watch.yml commits only when something
+# moved.
+
+require 'json'
+require 'net/http'
+require 'uri'
+
+DATA_URL = 'https://sisshiki1969.github.io/monoruby/bench/latest.json'
+BENCHMARKS = %w[activerecord lobsters psych-load railsbench matmul nbody nqueens sudoku optcarrot].freeze
+OUT = File.expand_path('../doc/bench_vs_yjit.svg', __dir__)
+
+abort "usage: #{$0}" unless ARGV.empty?
+
+res = Net::HTTP.get_response(URI(DATA_URL))
+raise "#{DATA_URL}: HTTP #{res.code}" unless res.is_a?(Net::HTTPSuccess)
+
+data = JSON.parse(res.body)
+by_name = data['benchmarks'].to_h { |b| [b['name'], b] }
+date = data['timestamp'][0, 10]
+
+# Speed relative to YJIT, YJIT's time over the engine's own: 1.0 is parity,
+# higher is faster. nil when either run failed.
+def ratio(b, engine)
+  return nil if b.nil? || b['yjit_failed'] || b["#{engine}_failed"]
+
+  yjit = b['yjit_ms']
+  own = b["#{engine}_ms"]
+  yjit && own && own.positive? ? yjit / own : nil
+end
+
+rows = BENCHMARKS.map do |name|
+  b = by_name[name] or warn "#{name}: not in #{DATA_URL}"
+  { name: name, yjit: b && !b['yjit_failed'] ? 1.0 : nil, zjit: ratio(b, 'zjit'), monoruby: ratio(b, 'monoruby') }
+end
+
+# ---------------------------------------------------------------------------
+
+SERIES = [
+  [:yjit, 'yjit', 'CRuby 4.0.9 + YJIT'],
+  [:zjit, 'zjit', 'CRuby HEAD + ZJIT'],
+  [:monoruby, 'mono', 'monoruby'],
+].freeze
+
+W = 900
+LABEL_W = 150
+X0 = LABEL_W + 20
+X1 = W - 80
+TOP = 112
+PITCH = 44
+BAR_H = 9
+BAR_GAP = 2
+H = TOP + rows.size * PITCH + 44
+max = rows.flat_map { |r| [r[:zjit], r[:monoruby], 1.0] }.compact.max
+scale_max = [(max * 2).ceil / 2.0, 1.5].max
+x_of = ->(v) { X0 + (X1 - X0) * v / scale_max }
+f = ->(v) { format('%.2f', v) }
+
+FONT = %(font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif")
+svg = []
+svg << %(<svg xmlns="http://www.w3.org/2000/svg" width="#{W}" height="#{H}" viewBox="0 0 #{W} #{H}" #{FONT} role="img" aria-labelledby="t d">)
+svg << %(<title id="t">Speed relative to CRuby + YJIT (higher is better)</title>)
+svg << %(<desc id="d">#{rows.map { |r| "#{r[:name]}: ZJIT #{r[:zjit] ? f[r[:zjit]] : 'failed'}x, monoruby #{r[:monoruby] ? f[r[:monoruby]] : 'failed'}x" }.join('; ')}. ruby-bench on x86-64, #{date}, commit #{data['commit']}.</desc>)
+svg << <<~STYLE.chomp
+  <style>
+    .card { fill: #ffffff; stroke: rgba(11,11,11,0.10); }
+    .t1 { fill: #191919; } .t2 { fill: #666666; }
+    .grid { stroke: #e7e7e7; } .base { stroke: #c2c2c2; } .par { stroke: #666666; }
+    .yjit { fill: #f47230; } .zjit { fill: #00b894; } .mono { fill: #257de0; }
+    text { font-variant-numeric: tabular-nums; }
+    @media (prefers-color-scheme: dark) {
+      .card { fill: #191919; stroke: rgba(255,255,255,0.10); }
+      .t1 { fill: #efefef; } .t2 { fill: #9c9c9c; }
+      .grid { stroke: #303030; } .base { stroke: #474747; } .par { stroke: #9c9c9c; }
+      .yjit { fill: #e76624; } .zjit { fill: #00a888; } .mono { fill: #338ced; }
+    }
+  </style>
+STYLE
+svg << %(<rect class="card" x="0.5" y="0.5" width="#{W - 1}" height="#{H - 1}" rx="12"/>)
+svg << %(<text class="t1" x="28" y="40" font-size="18" font-weight="600">Speed relative to YJIT</text>)
+svg << %(<text class="t2" x="#{W - 28}" y="40" font-size="13" text-anchor="end">higher is better · ruby-bench, x86-64 · #{date} · commit #{data['commit']}</text>)
+
+# Legend.
+lx = 28
+SERIES.each do |_, cls, label|
+  svg << %(<rect class="#{cls}" x="#{lx}" y="62" width="12" height="12" rx="3"/>)
+  svg << %(<text class="t1" x="#{lx + 18}" y="73" font-size="13">#{label}</text>)
+  lx += 18 + label.size * 7.4 + 26
+end
+
+# Grid: one line per 0.5x, labelled per 1x; the 1x line (parity with YJIT)
+# stands out.
+plot_top = TOP - 14
+plot_bottom = TOP + rows.size * PITCH - 14
+(0..(scale_max * 2).to_i).each do |i|
+  v = i / 2.0
+  x = x_of[v].round(1)
+  cls = v.zero? ? 'base' : (v == 1.0 ? 'par' : 'grid')
+  dash = v == 1.0 ? ' stroke-dasharray="4 3"' : ''
+  svg << %(<line class="#{cls}" x1="#{x}" y1="#{plot_top}" x2="#{x}" y2="#{plot_bottom}" stroke-width="1"#{dash}/>)
+  next unless v == v.floor
+
+  svg << %(<text class="t2" x="#{x}" y="#{plot_bottom + 18}" font-size="12" text-anchor="middle">#{v.to_i}×</text>)
+end
+
+# Bars: each group is YJIT, ZJIT, monoruby from the top, square at the
+# baseline and rounded at the data end.
+bar = lambda do |cls, y, v|
+  x = x_of[v]
+  r = 3.0
+  w = x - X0
+  r = [r, w / 2].min
+  %(<path class="#{cls}" d="M#{X0} #{y}H#{(x - r).round(2)}Q#{x.round(2)} #{y} #{x.round(2)} #{(y + r).round(2)}) +
+    %(V#{(y + BAR_H - r).round(2)}Q#{x.round(2)} #{y + BAR_H} #{(x - r).round(2)} #{y + BAR_H}H#{X0}Z"/>)
+end
+rows.each_with_index do |row, i|
+  gy = TOP + i * PITCH - 14
+  label_y = gy + (3 * BAR_H + 2 * BAR_GAP) / 2.0 + 5
+  svg << %(<text class="t1" x="#{LABEL_W}" y="#{label_y}" font-size="14" text-anchor="end">#{row[:name]}</text>)
+  SERIES.each_with_index do |(key, cls, _), j|
+    y = gy + j * (BAR_H + BAR_GAP)
+    v = row[key]
+    if v.nil?
+      svg << %(<text class="t2" x="#{X0 + 4}" y="#{y + BAR_H - 1}" font-size="11">failed</text>)
+      next
+    end
+    svg << bar[cls, y, v]
+    # YJIT is 1.00 by definition; the other two carry their value, kept
+    # clear of the 1x line when the bar ends near it.
+    next if key == :yjit
+
+    lx = x_of[v] + 6
+    lx = [x_of[v], x_of[1.0]].max + 6 if (x_of[v] - x_of[1.0]).abs < 40
+    weight = key == :monoruby ? ' font-weight="600"' : ''
+    svg << %(<text class="#{key == :monoruby ? 't1' : 't2'}" x="#{lx.round(1)}" y="#{y + BAR_H}" font-size="11"#{weight}>#{f[v]}×</text>)
+  end
+end
+svg << '</svg>'
+svg = svg.join("\n") + "\n"
+
+if File.exist?(OUT) && File.read(OUT) == svg
+  puts "#{OUT}: unchanged"
+else
+  File.write(OUT, svg)
+  puts "#{OUT}: updated (#{date}, #{data['commit']})"
+end

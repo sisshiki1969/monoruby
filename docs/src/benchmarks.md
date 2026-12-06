@@ -42,6 +42,10 @@ Methodology, from `.github/workflows/bench.yml`:
   `data/history.csv` next to each dashboard hold the raw numbers if you want
   to plot them yourself.
 
+The README's benchmark chart (`doc/bench_vs_yjit.svg`) is a handful of these
+benchmarks from the latest x86-64 run, drawn by `bin/bench-chart` and
+refreshed daily by the `chart` job of `.github/workflows/rubyspec-stats-watch.yml`.
+
 As a snapshot: on the x86-64 run of commit `a29f308` (2026-11-08), 77 of the
 79 benchmarks produced a ratio on both interpreters; over those the geometric
 mean was **1.55× YJIT**, with monoruby ahead on 49 of them. (ZJIT, measured
