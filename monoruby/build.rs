@@ -212,6 +212,13 @@ fn main() {
     }
     install_platform_header(&staging.join("include"), probed_platform.as_deref());
     install_cruby_header_names(&staging.join("include"));
+    // CRuby installs ext/digest's header as `ruby/digest.h`, the API a
+    // C extension implements a `Digest::Base` algorithm against (#2393).
+    fs::copy(
+        "../monoruby_capi/ext/digest/digest.h",
+        staging.join("include/ruby/digest.h"),
+    )
+    .unwrap();
     build_capi_archive(&staging.join("capi"));
     build_capi_stubs_archive(&staging.join("capi"));
     build_capi_extensions(&staging.join("capi"));

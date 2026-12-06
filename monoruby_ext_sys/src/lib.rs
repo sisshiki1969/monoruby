@@ -799,6 +799,10 @@ pub struct MrOnigApi {
     /// `OnigErrorInfo` (only `onig_new` produces one, and the extension
     /// never compiles a pattern of its own through this table).
     pub error_code_to_str: unsafe extern "C" fn(buf: *mut u8, code: isize) -> c_int,
+    /// The interpreter's `OnigEncodingType` for an encoding name
+    /// (ASCII-8BIT's when Onigmo has no codec for it); never null. The C
+    /// API layer copies it into the `rb_encoding` record of that name.
+    pub encoding: unsafe extern "C" fn(name: *const c_char) -> *const c_void,
 }
 
 unsafe impl Sync for MrOnigApi {}

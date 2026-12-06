@@ -1465,6 +1465,21 @@ mod onig_shim {
         // extension's contract; no `OnigErrorInfo` follows.
         unsafe { o::onig_error_code_to_str(buf, code) }
     }
+    /// The Onigmo codec behind the encoding `name` names: the one a
+    /// regexp is matched under (`onigmo_encoding_for`), UTF-8's for the
+    /// UTF-8 family, and ASCII-8BIT's for the rest (US-ASCII, the dummy
+    /// encodings, an unknown name), as CRuby builds a dummy encoding as
+    /// a replica of ASCII-8BIT.
+    pub(super) unsafe extern "C" fn encoding(name: *const c_char) -> *const c_void {
+        use crate::value::Encoding as E;
+        let onig = match enc_of_cname(name) {
+            Some(E::Utf8(_)) => o::OnigmoEncoding::UTF8,
+            Some(enc) => crate::value::RegexpInner::onigmo_encoding_for(enc)
+                .unwrap_or(o::OnigmoEncoding::ASCII),
+            None => o::OnigmoEncoding::ASCII,
+        };
+        onig.as_type() as *const c_void
+    }
 }
 
 static MR_ONIG_API: MrOnigApi = MrOnigApi {
@@ -1484,6 +1499,7 @@ static MR_ONIG_API: MrOnigApi = MrOnigApi {
     number_of_captures: onig_shim::number_of_captures,
     number_of_capture_histories: onig_shim::number_of_capture_histories,
     error_code_to_str: onig_shim::error_code_to_str,
+    encoding: onig_shim::encoding,
 };
 
 unsafe extern "C" fn mr_onig_api() -> *const MrOnigApi {

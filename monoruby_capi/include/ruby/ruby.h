@@ -902,8 +902,8 @@ int rb_long2int(long n);
 /* re.c: the byte offset of x[0..m] in y[0..n], or -1 (enc is unused:
  * the search is on bytes, as CRuby's is for every ASCII-compatible
  * encoding). */
-struct rb_encoding;
-long rb_memsearch(const void *x, long m, const void *y, long n, struct rb_encoding *enc);
+struct OnigEncodingTypeST; /* rb_encoding, ruby/encoding.h */
+long rb_memsearch(const void *x, long m, const void *y, long n, struct OnigEncodingTypeST *enc);
 unsigned long rb_num2uint(VALUE v);
 long rb_fix2int(VALUE v);
 unsigned long rb_fix2uint(VALUE v);

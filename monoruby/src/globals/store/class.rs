@@ -1790,6 +1790,28 @@ impl ClassInfoTable {
     /// either: with no ancestor of the module to supply the body, CRuby
     /// reports the name as undefined.
     ///
+    ///
+    /// Whether the first entry for *name* in *module*'s own ancestry (the
+    /// module and what it includes or prepends) is a visibility shadow.
+    /// `rb_undef` finds such an entry (CRuby's ZSUPER method entry) and
+    /// undefines it, though no ancestor of the module supplies its body,
+    /// so `Kernel.dup` after `module Kernel; private :m; end` can
+    /// undefine `m` (delegate.rb does, #2391).
+    ///
+    pub(crate) fn module_has_visibility_shadow(&self, mut module: Module, name: IdentId) -> bool {
+        loop {
+            if !module.has_origin()
+                && let Some(entry) = self[module.id()].methods.get(&name)
+            {
+                return entry.is_visibility_shadow();
+            }
+            module = match module.superclass() {
+                Some(next) if next.is_iclass() => next,
+                _ => return false,
+            };
+        }
+    }
+
     pub(super) fn search_module_method_refined(
         &self,
         module: Module,

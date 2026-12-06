@@ -4977,6 +4977,15 @@ range_component_beg_len(VALUE b, VALUE e, int excl, long *begp, long *lenp, long
 static rb_encoding *encodings[256];
 static int n_encodings;
 
+static const MrOnigApi *
+enc_onig(void)
+{
+    static const MrOnigApi *t;
+    if (!t)
+        t = api->onig_api();
+    return t;
+}
+
 static rb_encoding *
 enc_register(const char *name)
 {
@@ -4991,8 +5000,11 @@ enc_register(const char *name)
     if (!enc || !copy)
         rb_memerror();
     strcpy(copy, name);
+    /* The interpreter's Onigmo codec for the name, as CRuby's record is
+     * the codec itself; only the name and the index are the layer's. */
+    *enc = *(const OnigEncodingType *)enc_onig()->encoding(copy);
     enc->name = copy;
-    enc->index = n_encodings;
+    enc->ruby_encoding_index = n_encodings;
     encodings[n_encodings++] = enc;
     return enc;
 }
@@ -5172,7 +5184,7 @@ int
 rb_enc_get_index(VALUE obj)
 {
     rb_encoding *enc = rb_enc_get(obj);
-    return enc ? enc->index : -1;
+    return enc ? enc->ruby_encoding_index : -1;
 }
 
 void
@@ -5203,7 +5215,7 @@ int
 rb_enc_find_index(const char *name)
 {
     rb_encoding *enc = rb_enc_find(name);
-    return enc ? enc->index : -1;
+    return enc ? enc->ruby_encoding_index : -1;
 }
 
 rb_encoding *
@@ -5235,13 +5247,21 @@ int
 rb_to_encoding_index(VALUE enc)
 {
     rb_encoding *e = rb_to_encoding(enc);
-    return e ? e->index : -1;
+    return e ? e->ruby_encoding_index : -1;
 }
 
 VALUE
 rb_enc_associate(VALUE obj, rb_encoding *enc)
 {
     const char *name = enc ? enc->name : "ASCII-8BIT";
+    if (!RB_TYPE_P(obj, T_STRING)) {
+        /* CRuby's rb_enc_associate_index: a frozen object (a Symbol, an
+         * immediate) is a FrozenError, and only a String, Regexp, IO or
+         * Data object carries an encoding. */
+        rb_check_frozen(obj);
+        if (!RB_TYPE_P(obj, T_REGEXP) && !RB_TYPE_P(obj, T_FILE) && !RB_TYPE_P(obj, T_DATA))
+            rb_raise(rb_eArgError, "cannot set encoding on non-encoding capable object");
+    }
     if (HAVE_API(str_set_enc) && RB_TYPE_P(obj, T_STRING)) {
         int rc = api->str_set_enc(ctx(), M(obj), name);
         if (rc == 0)
@@ -5366,7 +5386,7 @@ rb_str_conv_enc(VALUE str, rb_encoding *from, rb_encoding *to)
      * ASCII-8BIT), only a relabelled copy. */
     if ((rb_enc_asciicompat(to) && rb_enc_asciicompat(from) &&
          rb_enc_str_coderange(str) == ENC_CODERANGE_7BIT) ||
-        to->index == 0) {
+        to->ruby_encoding_index == 0) {
         if (rb_enc_get(str) != to) {
             str = rb_str_dup(str);
             rb_enc_associate(str, to);
@@ -5424,11 +5444,12 @@ rb_enc_asciicompat(rb_encoding *enc)
 {
     if (!enc)
         return 0;
-    if (enc->index >= 0 && enc->index < 256 && enc_asciicompat_cache[enc->index])
-        return enc_asciicompat_cache[enc->index] == 1;
+    int idx = enc->ruby_encoding_index;
+    if (idx >= 0 && idx < 256 && enc_asciicompat_cache[idx])
+        return enc_asciicompat_cache[idx] == 1;
     int r = RTEST(rb_funcall(rb_enc_from_encoding(enc), rb_intern("ascii_compatible?"), 0));
-    if (enc->index >= 0 && enc->index < 256)
-        enc_asciicompat_cache[enc->index] = r ? 1 : 2;
+    if (idx >= 0 && idx < 256)
+        enc_asciicompat_cache[idx] = r ? 1 : 2;
     return r;
 }
 
@@ -7507,7 +7528,7 @@ rb_enc_check(VALUE str1, VALUE str2)
 static int
 enc_is_utf8(rb_encoding *enc)
 {
-    return enc && enc->index == rb_utf8_encindex();
+    return enc && enc->ruby_encoding_index == rb_utf8_encindex();
 }
 
 int
@@ -7535,6 +7556,11 @@ rb_enc_mbclen(const char *p, const char *e, rb_encoding *enc)
 long
 rb_enc_strlen(const char *p, const char *e, rb_encoding *enc)
 {
+    /* A fixed-width encoding counts a trailing partial character as one,
+     * as CRuby's enc_strlen does. */
+    int minlen = rb_enc_mbminlen(enc);
+    if (p < e && minlen > 1 && minlen == rb_enc_mbmaxlen(enc))
+        return (long)((e - p + minlen - 1) / minlen);
     long n = 0;
     while (p < e) {
         p += rb_enc_mbclen(p, e, enc);
@@ -7546,15 +7572,12 @@ rb_enc_strlen(const char *p, const char *e, rb_encoding *enc)
 int
 rb_enc_codelen(int code, rb_encoding *enc)
 {
-    if (!enc_is_utf8(enc))
-        return 1;
-    if (code < 0x80)
-        return 1;
-    if (code < 0x800)
-        return 2;
-    if (code < 0x10000)
-        return 3;
-    return 4;
+    if (!enc)
+        enc = rb_ascii8bit_encoding();
+    int n = ONIGENC_CODE_TO_MBCLEN(enc, (OnigCodePoint)code);
+    if (n == 0)
+        rb_raise(rb_eArgError, "invalid codepoint 0x%x in %s", (unsigned int)code, rb_enc_name(enc));
+    return n;
 }
 
 unsigned int
@@ -7615,7 +7638,7 @@ rb_enc_mbmaxlen(rb_encoding *enc)
 int
 rb_enc_unicode_p(rb_encoding *enc)
 {
-    return enc_is_utf8(enc);
+    return enc && ONIGENC_IS_UNICODE(enc);
 }
 
 int
@@ -7635,12 +7658,66 @@ rb_must_asciicompat(VALUE str)
 void
 rb_enc_raise(rb_encoding *enc, VALUE exc, const char *fmt, ...)
 {
-    (void)enc;
     va_list ap;
     va_start(ap, fmt);
     VALUE msg = rb_vsprintf(fmt, ap);
     va_end(ap);
+    /* The message is in enc, as CRuby's rb_enc_vsprintf makes it. */
+    if (enc)
+        rb_enc_associate(msg, enc);
     rb_exc_raise(rb_exc_new_str(exc, msg));
+}
+
+int
+rb_locale_encindex(void)
+{
+    return rb_enc_to_index(rb_locale_encoding());
+}
+
+int
+rb_filesystem_encindex(void)
+{
+    return rb_enc_to_index(rb_filesystem_encoding());
+}
+
+/* The start of the nth character from p (e when there are fewer), as
+ * CRuby's str_nth_len finds it. */
+char *
+rb_enc_nth(const char *p, const char *e, long nth, rb_encoding *enc)
+{
+    int maxlen = rb_enc_mbmaxlen(enc);
+    if (maxlen == 1) {
+        p += nth;
+    } else if (maxlen == rb_enc_mbminlen(enc)) {
+        p += nth * maxlen;
+    } else {
+        while (p < e && nth-- > 0)
+            p += rb_enc_mbclen(p, e, enc);
+    }
+    return (char *)(p > e ? e : p);
+}
+
+/* monoruby's encodings are a fixed set (string.rs `Encoding`), so an
+ * extension cannot add one at run time. A name that already names an
+ * encoding is refused as CRuby refuses it. */
+int
+rb_define_dummy_encoding(const char *name)
+{
+    if (rb_enc_find_index(name) >= 0)
+        rb_raise(rb_eArgError, "encoding %s is already registered", name);
+    rb_raise(rb_eNotImpError, "rb_define_dummy_encoding() is not supported: monoruby cannot define an encoding at run time");
+    UNREACHABLE_RETURN(-1);
+}
+
+int
+rb_enc_alias(const char *alias, const char *orig)
+{
+    if (rb_enc_find_index(orig) < 0)
+        return -1;
+    if (rb_enc_find_index(alias) >= 0)
+        rb_raise(rb_eArgError, "encoding %s is already registered", alias);
+    rb_raise(rb_eNotImpError, "rb_enc_alias() is not supported: monoruby cannot add an encoding alias at run time");
+    UNREACHABLE_RETURN(-1);
 }
 
 /* ---- ruby/util.h ------------------------------------------------------ */
@@ -8178,7 +8255,7 @@ rb_reg_region_copy(struct re_registers *to, const struct re_registers *from)
 }
 
 long
-rb_memsearch(const void *x0, long m, const void *y0, long n, struct rb_encoding *enc)
+rb_memsearch(const void *x0, long m, const void *y0, long n, rb_encoding *enc)
 {
     const unsigned char *x = x0, *y = y0;
     (void)enc;
@@ -8739,7 +8816,7 @@ rb_str_conv_enc_opts(VALUE str, rb_encoding *from, rb_encoding *to, int ecflags,
         return str;
     if ((rb_enc_asciicompat(to) && rb_enc_asciicompat(from) &&
          rb_enc_str_coderange(str) == ENC_CODERANGE_7BIT) ||
-        to->index == 0) {
+        to->ruby_encoding_index == 0) {
         if (rb_enc_get(str) != to) {
             str = rb_str_dup(str);
             rb_enc_associate(str, to);
