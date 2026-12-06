@@ -101,7 +101,7 @@ is the entry point.
 | [`c_api.md`](c_api.md) | JA | reference | The CRuby-compatible C API (`monoruby_capi/`): a C extension written for CRuby rebuilt against monoruby's `ruby.h` and loaded with a plain `require`. Why API- not ABI-compatible, why the `rb_*` layer is C linked into each extension, how `rb_raise` longjmps only across the extension's own frames, how every VALUE handed to C stays rooted for the call, TypedData / alloc funcs, mkmf and `gem install`, and the standard-library C extensions built on it. |
 | [`nokogiri.md`](nokogiri.md) | JA | design record | Nokogiri on monoruby: the C extension rewritten in Rust over the bundled libxml2 (`libxml2-src`), the object / lifetime model, what is implemented, versus a C-API layer or a pure-Rust engine. |
 
-Images: [`optcarrot_fps_history.png`](optcarrot_fps_history.png).
+Images: [`optcarrot_fps_history.png`](optcarrot_fps_history.png), [`rubyspec_stats.svg`](rubyspec_stats.svg) (drawn by `bin/rubyspec-stats-chart`), [`bench_vs_yjit.svg`](bench_vs_yjit.svg) (drawn by `bin/bench-chart`).
 
 ---
 

@@ -42,6 +42,10 @@ Methodology, from `.github/workflows/bench.yml`:
   `data/history.csv` next to each dashboard hold the raw numbers if you want
   to plot them yourself.
 
+The README's benchmark chart (`doc/bench_vs_yjit.svg`) is a handful of these
+benchmarks from the latest x86-64 run, drawn by `bin/bench-chart` and
+refreshed daily by the `chart` job of `.github/workflows/rubyspec-stats-watch.yml`.
+
 As a snapshot: on the x86-64 run of commit `a29f308` (2026-11-08), 77 of the
 79 benchmarks produced a ratio on both interpreters; over those the geometric
 mean was **1.55× YJIT**, with monoruby ahead on 49 of them. (ZJIT, measured
@@ -63,7 +67,7 @@ match what you have installed.
 | `bin/compare` | Comparing **two git refs of monoruby** against each other — `bin/compare HEAD~1 HEAD` by default, over `app_fib`, `so_nbody`, `so_mandelbrot`, `quick_sort`, `integer`, `vm_send`, `vm_block`, `vm_yield` |
 | `bin/ruby-bench` | The full yjit-bench suite (expects a `../ruby-bench` checkout), the same harness CI uses |
 | `bin/optcarrot` | optcarrot on ruby, `ruby --yjit` and monoruby in turn (expects `../optcarrot`) |
-| `bin/opt.rb` | optcarrot fps history over 3000 frames on monoruby, CRuby and TruffleRuby, written to `result.csv` — the data behind the README's fps-history chart (see the README for its prerequisites) |
+| `bin/opt.rb` | optcarrot fps history over 3000 frames on monoruby, CRuby and TruffleRuby, written to `result.csv` — the data behind the README's fps-history chart (see [below](#optcarrot-fps-history)) |
 | `bin/index` | Array / Hash element access (`benchmark/index.yaml`) |
 | `bin/inline` | Integer and Math methods, i.e. the inline-asm builtins, also run with `--no-jit` for contrast |
 | `bin/ivar` | Instance-variable get/set, generic and `attr_`-generated |
@@ -89,6 +93,42 @@ target/release/monoruby benchmark/app_fib.rb
 Benchmark scripts and their benchmark-driver YAML configs live in
 `benchmark/`. Passing `--no-jit` gives you the VM-only baseline for the same
 script, which is often more informative than an absolute number.
+
+## Optcarrot fps history
+
+The README's optcarrot chart plots the fps (frames per second) of each
+implementation from the start of an [optcarrot](https://github.com/mame/optcarrot)
+run to its 3000th frame of `Lan_Master.nes`, so it shows JIT warm-up as well
+as steady-state speed. It is a one-off measurement on a single x86-64 machine,
+produced by [`bin/opt.rb`](https://github.com/sisshiki1969/monoruby/blob/master/bin/opt.rb).
+The script expects:
+
+- an optcarrot checkout next to this repository (`../optcarrot`);
+- [rbenv](https://github.com/rbenv/rbenv) with the compared Rubies installed
+  (`4.0.9`, `truffleruby+graalvm-40.0.0` and `truffleruby-40.0.0`; edit the
+  `read(...)` lines at the end of the script to compare others), and a `ruby`
+  on `PATH` for the interpreter-only run.
+
+Run it from the repository root:
+
+```sh
+git clone https://github.com/mame/optcarrot.git ../optcarrot
+bin/opt.rb          # or e.g. `bin/opt.rb --opt`: extra arguments are passed to optcarrot
+```
+
+The script installs the current checkout with `cargo install --path monoruby`,
+then runs
+
+```sh
+<ruby> ../optcarrot/bin/optcarrot -b --print-fps-history -f 3000 [ARGS] ../optcarrot/examples/Lan_Master.nes
+```
+
+on monoruby, monoruby `--no-jit`, ruby 4.0.9 `--yjit`, `ruby` (no JIT),
+TruffleRuby (JVM) and TruffleRuby (Native), one after another. For each it
+prints the version, the overall fps and the checksum (the checksum must agree
+across implementations), and at the end it writes `result.csv` in the current
+directory: one row per frame, one column of fps values per implementation.
+The README's chart is a line chart of that file.
 
 ## Profiling
 
