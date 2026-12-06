@@ -523,19 +523,6 @@ module Kernel
 end
 
 module Kernel
-  # `set_trace_func`: monoruby has no line-event tracing hooks; accept and
-  # remember the handler so the method exists with CRuby's shape (private
-  # instance method / public module function). `nil` clears it.
-  def set_trace_func(handler)
-    unless handler.nil? || handler.is_a?(Proc)
-      raise TypeError, "trace_func needs to be Proc"
-    end
-    handler
-  end
-  module_function :set_trace_func
-end
-
-module Kernel
   # `fail` is a true alias of `raise`: ruby/spec compares the
   # UnboundMethod/Method objects for equality.
   __define_twin :fail, :raise

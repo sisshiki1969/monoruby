@@ -20,6 +20,8 @@ pub(crate) mod event {
     pub const END: u32 = 0x0004;
     pub const CALL: u32 = 0x0008;
     pub const RETURN: u32 = 0x0010;
+    pub const C_CALL: u32 = 0x0020;
+    pub const C_RETURN: u32 = 0x0040;
     pub const RAISE: u32 = 0x0080;
     pub const B_CALL: u32 = 0x0100;
     pub const B_RETURN: u32 = 0x0200;
@@ -36,8 +38,12 @@ pub(crate) mod event {
     /// tied to one too, but to one only the interpreter runs
     /// (`runtime::rescue_matched`): it needs no trace mode.
     pub const STEP: u32 = LINE;
-    /// What is delivered so far. `:c_call` / `:c_return` are the next
-    /// stage (doc/tracepoint.md §5).
+    /// The calls of methods written in Rust (attribute and `Struct`
+    /// accessors among them): trace mode level 1, with every native
+    /// method entered through the traced stub
+    /// (`Globals::set_native_trace`).
+    pub const NATIVE: u32 = C_CALL | C_RETURN;
+    /// Every event `TracePoint` has (`RUBY_EVENT_TRACEPOINT_ALL`).
     pub const SUPPORTED: u32 = CLASS
         | END
         | RAISE
@@ -47,6 +53,7 @@ pub(crate) mod event {
         | FIBER_SWITCH
         | SCRIPT_COMPILED
         | FRAME
+        | NATIVE
         | STEP;
 }
 
@@ -330,7 +337,7 @@ impl TraceHooks {
     fn level(&self) -> u8 {
         if self.events & event::STEP != 0 {
             2
-        } else if self.events & event::FRAME != 0 {
+        } else if self.events & (event::FRAME | event::NATIVE) != 0 {
             1
         } else {
             0
@@ -416,6 +423,76 @@ pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
     globals.define_builtin_class_func(kernel, "__tp_attr", tp_attr, 1);
     globals.define_builtin_class_func(kernel, "__tp_allow_reentry", tp_allow_reentry, 0);
     globals.define_builtin_class_func(kernel, "__debug_frames", debug_frames, 0);
+    globals.define_builtin_module_func(kernel, "set_trace_func", set_trace_func, 1);
+    globals.define_builtin_func(THREAD_CLASS, "set_trace_func", thread_set_trace_func, 1);
+    globals.define_builtin_func(THREAD_CLASS, "add_trace_func", thread_add_trace_func, 1);
+}
+
+///
+/// `set_trace_func` / `Thread#set_trace_func` / `Thread#add_trace_func`:
+/// *handler* (nil: none) for the whole program or for *thread*, put on
+/// `TracePoint`s by `TracePoint.__trace_func` (builtins/tracepoint.rb).
+///
+/// Written in Rust as they are in C in CRuby, so that the call that turns
+/// a trace func on or off is a C call it sees.
+///
+fn trace_func(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    handler: Value,
+    thread: Value,
+    add: bool,
+) -> Result<Value> {
+    if !(handler.is_nil() && !add) && handler.is_proc().is_none() {
+        return Err(MonorubyErr::typeerr("trace_func needs to be Proc"));
+    }
+    let class = vm.get_constant_checked(globals, OBJECT_CLASS, IdentId::get_id("TracePoint"))?;
+    let was_traced = globals.store.native_traced();
+    vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__trace_func"),
+        class,
+        &[handler, thread, Value::bool(add)],
+        None,
+        None,
+    )?;
+    // The first event a trace func sees is the return of the call that
+    // set it, which was not entered through the traced stub.
+    if !was_traced && globals.trace.events & event::C_RETURN != 0 && native_traced(vm, globals) {
+        let arg = native_arg(globals, event::C_RETURN, vm.cfp(), handler);
+        fire(vm, globals, arg)?;
+    }
+    Ok(handler)
+}
+
+#[monoruby_builtin]
+fn set_trace_func(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    trace_func(vm, globals, lfp.arg(0), Value::nil(), false)
+}
+
+#[monoruby_builtin]
+fn thread_set_trace_func(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    trace_func(vm, globals, lfp.arg(0), lfp.self_val(), false)
+}
+
+#[monoruby_builtin]
+fn thread_add_trace_func(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    trace_func(vm, globals, lfp.arg(0), lfp.self_val(), true)
 }
 
 /// `Kernel.__tp_event_flag(name)`: the bits of the event *name*
@@ -429,8 +506,7 @@ fn tp_event_flag(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     let flag = match name.as_str() {
         "a_call" => 0x0008 | 0x0100 | 0x0020,
         "a_return" => 0x0010 | 0x0200 | 0x0040,
-        // `TracePoint.new` with no event: every event there is, which
-        // here is every event that is raised.
+        // `TracePoint.new` with no event: every event there is.
         "__all" => event::SUPPORTED,
         name => match EVENT_NAMES.iter().find(|(_, n)| *n == name) {
             Some((flag, _)) => *flag,
@@ -500,6 +576,7 @@ fn tp_enable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
     );
     globals.trace.update();
     globals.set_trace_level(vm.cfp(), globals.trace.level());
+    globals.set_native_trace(globals.trace.events & event::NATIVE != 0);
     Ok(Value::bool(false))
 }
 
@@ -579,6 +656,10 @@ fn target_of(
             present |= event & !event::LINE;
         }
     }
+    // CRuby enables only the events of the target's instructions: a C
+    // method's are not among them. Asking for them is no error, and
+    // nothing is raised.
+    present |= event::NATIVE;
     // CRuby counts the instructions it turns an event on for, and the
     // line picks among those of `:line` only: with another event that
     // the target has somewhere, a line nothing is on is accepted, and
@@ -606,6 +687,7 @@ fn tp_disable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     globals.trace.hooks.retain(|h| h.tp.id() != tp.id());
     globals.trace.update();
     globals.set_trace_level(vm.cfp(), globals.trace.level());
+    globals.set_native_trace(globals.trace.events & event::NATIVE != 0);
     Ok(Value::bool(globals.trace.hooks.len() != before))
 }
 
@@ -695,7 +777,9 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             None => Value::nil(),
         },
         "raised_exception" if arg.event & (event::RAISE | event::RESCUE) != 0 => arg.value,
-        "return_value" if arg.event & (event::RETURN | event::B_RETURN) != 0 => arg.value,
+        "return_value" if arg.event & (event::RETURN | event::B_RETURN | event::C_RETURN) != 0 => {
+            arg.value
+        }
         // CRuby answers nil for the two thread events and for a fiber
         // switch, which have no frame to take the parameters of, and
         // refuses for the others.
@@ -706,7 +790,7 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         }
         // Those of the method or the block entered or left, as
         // `Method#parameters` / `Proc#parameters` have them.
-        "parameters" if arg.event & event::FRAME != 0 => match arg.frame {
+        "parameters" if arg.event & (event::FRAME | event::NATIVE) != 0 => match arg.frame {
             Some(frame) => {
                 let lfp = frame.lfp();
                 let func_id = lfp.func_id();
@@ -718,6 +802,9 @@ fn tp_attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             }
             None => Value::nil(),
         },
+        // CRuby hands a C method's events no binding: the method has no
+        // Ruby frame to capture, and its caller is not where the event is.
+        "binding" if arg.event & event::NATIVE != 0 => Value::nil(),
         "binding" => match arg.site {
             Some((callee, frame, pc)) => frame_binding(vm, globals, callee, frame, pc),
             None => Value::nil(),
@@ -863,7 +950,7 @@ fn fire(vm: &mut Executor, globals: &mut Globals, arg: TraceArg) -> Result<()> {
         } else {
             None
         };
-    let mut hooks: Vec<(Value, Value, bool)> = globals
+    let mut hooks: smallvec::SmallVec<[(Value, Value, bool); 4]> = globals
         .trace
         .hooks
         .iter()
@@ -878,14 +965,13 @@ fn fire(vm: &mut Executor, globals: &mut Globals, arg: TraceArg) -> Result<()> {
         .collect();
     // CRuby runs the hooks of the whole program before those of a target.
     hooks.sort_by_key(|(_, _, targeted)| *targeted);
-    let hooks: Vec<(Value, Value)> = hooks.into_iter().map(|(tp, proc, _)| (tp, proc)).collect();
     if hooks.is_empty() {
         return Ok(());
     }
     // A hook can disable any of them, itself included, and so drop the
     // table's reference to what is still to run.
     let temp = vm.temp_len();
-    for (tp, proc) in &hooks {
+    for (tp, proc, _) in &hooks {
         vm.temp_push(*tp);
         vm.temp_push(*proc);
     }
@@ -893,7 +979,7 @@ fn fire(vm: &mut Executor, globals: &mut Globals, arg: TraceArg) -> Result<()> {
     vm.trace_active = true;
     let errinfo = vm.errinfo();
     let mut res = Ok(());
-    for (i, (tp, proc)) in hooks.into_iter().enumerate() {
+    for (i, (tp, proc, _)) in hooks.into_iter().enumerate() {
         if i != 0 && !globals.trace.is_enabled(tp) {
             continue;
         }
@@ -1209,6 +1295,114 @@ fn step(vm: &mut Executor, globals: &mut Globals, pc: BytecodePtr) -> Result<()>
         }
     }
     Ok(())
+}
+
+//
+// `:c_call` / `:c_return`. While a hook asks for either, every method
+// written in Rust is entered through one traced stub
+// (`Codegen::native_trace_stub`, installed by `Globals::set_native_trace`):
+// it calls `native_enter` with the native frame pushed, the method's own
+// entry, then `native_leave` with what it answered.
+//
+
+///
+/// Whether the native method of the current frame raises `:c_call` /
+/// `:c_return`.
+///
+/// Not when a hook is running, nor for what CRuby calls without a frame
+/// of its own (`send`, `Proc#call`: the target is what is called), nor
+/// for a `__` helper of `builtins/*.rb` (a `Primitive`, or a step of a
+/// method that is C in CRuby), nor for a call made by the runtime's own
+/// `TracePoint` (`# monoruby-untraced`).
+///
+fn native_traced(vm: &Executor, globals: &Globals) -> bool {
+    if vm.trace_active {
+        return false;
+    }
+    let cfp = vm.cfp();
+    let func_id = cfp.lfp().func_id();
+    if globals.store.is_object_send(func_id) {
+        return false;
+    }
+    let info = &globals.store[func_id];
+    if info.owner_class().first() == Some(&PROC_CLASS)
+        && let Some(name) = info.name()
+        && name
+            .with_utf8_name(|name| matches!(name, "call" | "===" | "yield" | "[]" | "()"))
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    if kernel::is_hidden_builtin_helper(globals, cfp) {
+        return false;
+    }
+    !cfp.prev().is_some_and(|caller| {
+        globals.store[caller.lfp().func_id()]
+            .is_iseq()
+            .is_some_and(|iseq| globals.store[iseq].sourceinfo.untraced)
+    })
+}
+
+/// The `:c_call` / `:c_return` of the native frame *cfp*: the method is
+/// that one, the place where the nearest Ruby frame called from.
+fn native_arg(globals: &Globals, event: u32, cfp: Cfp, value: Value) -> TraceArg {
+    TraceArg::native(globals, event, cfp, cfp.lfp().self_val(), value)
+}
+
+///
+/// The traced stub's way in, with the frame of the native method pushed
+/// (*lfp* is its frame): `:c_call`, then the method's own entry for the
+/// stub to call, or 0 when a hook raised (the error is pending).
+///
+pub(crate) extern "C" fn native_enter(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> u64 {
+    let entry = globals.store.native_trace_entry(lfp.func_id());
+    if globals.trace.events & event::C_CALL != 0 && native_traced(vm, globals) {
+        debug_assert_eq!(vm.cfp().lfp(), lfp);
+        let arg = native_arg(globals, event::C_CALL, vm.cfp(), Value::nil());
+        if let Err(err) = fire(vm, globals, arg) {
+            vm.set_error(err);
+            return 0;
+        }
+    }
+    entry.as_ptr() as u64
+}
+
+///
+/// The traced stub's way out: `:c_return` with *result*, what the native
+/// method answered (`None`: it raised, and the error is pending; CRuby
+/// raises `:c_return` then too, with a nil value, as the frame unwinds).
+/// Answers what the stub returns: a hook's exception replaces the result.
+///
+pub(crate) extern "C" fn native_leave(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _lfp: Lfp,
+    result: Option<Value>,
+) -> Option<Value> {
+    if globals.trace.events & event::C_RETURN == 0 || !native_traced(vm, globals) {
+        return result;
+    }
+    let cfp = vm.cfp();
+    match result {
+        Some(value) => {
+            let arg = native_arg(globals, event::C_RETURN, cfp, value);
+            match fire(vm, globals, arg) {
+                Ok(()) => Some(value),
+                Err(err) => {
+                    vm.set_error(err);
+                    None
+                }
+            }
+        }
+        None => {
+            let arg = native_arg(globals, event::C_RETURN, cfp, Value::nil());
+            if let Err(err) = vm.with_pending_error_held(|vm| fire(vm, globals, arg)) {
+                vm.discard_error();
+                vm.set_error(err);
+            }
+            None
+        }
+    }
 }
 
 ///
@@ -1710,5 +1904,51 @@ mod tests {
         assert_eq!(res.inspect(&globals.store), "[716, true]");
         assert_eq!(globals.store.trace_level, 2);
         assert!(compiled.is_empty(), "{compiled:?}");
+    }
+
+    #[test]
+    fn c_call_hook_evicts_compiled_code_and_disable_restores_the_natives() {
+        // While C calls are traced every native is called through the
+        // stub and the basic ops are calls; disabling puts both back, and
+        // the method compiles again.
+        let mut globals = Globals::new_test();
+        let (res, compiled) = run(
+            &mut globals,
+            &format!(
+                r##"{HOT}
+                $tp = TracePoint.new(:c_call) {{ |t| $log << t.method_id }}
+                $tp.enable
+                r = tp_hot(40)
+                # A copy: `Array#tally` is Ruby here, and the `Array#[]` it
+                # calls would grow the log it walks.
+                log = $log.dup
+                [r, log.tally.sort]
+                "##
+            ),
+        );
+        assert_eq!(
+            res.inspect(&globals.store),
+            "[716, [[:%, 40], [:+, 76], [:-, 4], [:<, 41], [:==, 40], [:===, 4], [:dup, 1], [:raise, 4]]]"
+        );
+        assert!(globals.store.native_traced());
+        assert!(globals.store.basic_op_redefined());
+        assert!(compiled.is_empty(), "{compiled:?}");
+        let (res, compiled) = run(
+            &mut globals,
+            r##"
+            $tp.disable
+            $log.clear
+            50.times { tp_hot(40) }
+            [tp_hot(40), $log]
+            "##,
+        );
+        assert_eq!(res.inspect(&globals.store), "[716, []]");
+        assert!(!globals.store.native_traced());
+        assert!(!globals.store.basic_op_redefined());
+        assert_eq!(globals.store.trace_level, 0);
+        assert!(
+            compiled.iter().any(|name| name.contains("tp_hot")),
+            "{compiled:?}"
+        );
     }
 }

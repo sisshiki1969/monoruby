@@ -1871,9 +1871,7 @@ pub(crate) fn caller_site_outside_builtins(
 pub(crate) fn is_hidden_builtin_helper(globals: &Globals, cfp: crate::executor::Cfp) -> bool {
     let info = &globals.store[cfp.lfp().func_id()];
     info.is_iseq().is_none()
-        && info
-            .name()
-            .is_some_and(|n| n.get_name().starts_with("__"))
+        && info.name().is_some_and(|n| n.name_starts_with(b"__"))
         && native_call_site(globals, cfp)
             .is_some_and(|(_, source)| crate::globals::is_builtins_path(&source.path))
 }

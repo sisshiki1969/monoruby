@@ -337,6 +337,50 @@ impl Codegen {
         stub
     }
 
+    ///
+    /// The traced stub of `:c_call` / `:c_return` (x86
+    /// `gen_native_trace_stub`): `tracepoint::native_enter`, the method's
+    /// own entry it answers (0: a hook raised) with the call-site pc back
+    /// in x3, then `tracepoint::native_leave` on what the method answered.
+    ///
+    pub(in crate::codegen) fn gen_native_trace_stub(&mut self) -> CodePtr {
+        let entry = self.jit.get_current_address();
+        let error = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            stp x29, x30, [sp, #(-16)]!;
+            mov x29, sp;
+        );
+        self.a64_reserve_callee_frame();
+        monoasm_arm64!(&mut self.jit,
+            // The call-site pc of a with-pc builtin.
+            str x3, [sp, #(-16)]!;
+            mov x0, x(EXEC.0);
+            mov x1, x(GLOBALS.0);
+            mov x2, x(LFP.0);
+            mov x9, (crate::builtins::tracepoint::native_enter as *const () as u64);
+            blr x9;
+            cbz x0, error;
+            mov x10, x0;
+            ldr x3, [sp];
+            blr x10;
+            mov x3, x0;
+            mov x0, x(EXEC.0);
+            mov x1, x(GLOBALS.0);
+            mov x2, x(LFP.0);
+            mov x9, (crate::builtins::tracepoint::native_leave as *const () as u64);
+            blr x9;
+            mov sp, x29;
+            ldp x29, x30, [sp], #(16);
+            ret;
+        error:
+            mov x0, #(0);
+            mov sp, x29;
+            ldp x29, x30, [sp], #(16);
+            ret;
+        );
+        entry
+    }
+
     /// attr_reader: return `self.@ivar_name` via the cached ivar accessor.
     pub(in crate::codegen) fn a64_gen_attr_reader(&mut self, ivar_name: IdentId) {
         // Per-method inline cache (InstanceVarCache, 8 bytes, init -1 = miss).

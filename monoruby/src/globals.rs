@@ -2514,6 +2514,9 @@ impl Globals {
             let entry = codegen.gen_wrapper(self, func_id);
             let codeptr = codegen.jit.get_label_address(&entry);
             self.store[func_id].set_entry(entry, codeptr);
+            // Defined while C calls are traced: entered through the
+            // traced stub as well.
+            self.store.trace_native(func_id);
             #[cfg(feature = "perf")]
             {
                 let info = codegen.get_wrapper_info(pair);
@@ -2555,6 +2558,33 @@ impl Globals {
                 self.store.trace_rehint();
             }
         });
+    }
+
+    ///
+    /// Raise `:c_call` / `:c_return` (*on*) or stop.
+    ///
+    /// Every method written in Rust is then entered through the traced
+    /// stub (`Store::trace_natives`), and every basic operation counts as
+    /// redefined, so that the interpreter calls `Integer#+` or `Array#[]`
+    /// rather than computing it, as CRuby does while C calls are traced.
+    /// Nothing is compiled meanwhile: the events need trace mode
+    /// (`TraceHooks::level`), which the caller has entered.
+    ///
+    pub(crate) fn set_native_trace(&mut self, on: bool) {
+        if self.store.native_traced() == on {
+            return;
+        }
+        CODEGEN.with(|codegen| {
+            let mut codegen = codegen.borrow_mut();
+            if on {
+                let stub = codegen.native_trace_stub();
+                self.store.trace_natives(stub);
+            } else {
+                self.store.untrace_natives();
+            }
+            codegen.set_bop_flags_traced(on);
+        });
+        self.store.set_basic_ops_traced(on);
     }
 
     pub(crate) fn class_version_inc() {

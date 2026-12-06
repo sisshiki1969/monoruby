@@ -198,6 +198,11 @@ pub(crate) struct BasicOpTable {
     /// A redefined `==` of nil / true / false, which marks their `===`
     /// pair too, does not set it.
     case_dispatch_off: bool,
+    /// Every pair counts as replaced while `:c_call` / `:c_return` are
+    /// traced: `1 + 2` and `ary[0]` are then real calls, as CRuby makes
+    /// them when C calls are traced (`Globals::set_native_trace`). The
+    /// table itself is left as it is, and comes back as it was.
+    traced: bool,
 }
 
 impl BasicOpTable {
@@ -219,6 +224,7 @@ impl BasicOpTable {
             armed_funcs: HashMap::default(),
             pending_warnings: Vec::new(),
             case_dispatch_off: false,
+            traced: false,
         }
     }
 
@@ -321,12 +327,21 @@ impl BasicOpTable {
 
     /// Whether *anything* has been replaced. The cheap gate.
     pub(crate) fn redefined(&self) -> bool {
-        self.redefined
+        self.redefined || self.traced
+    }
+
+    /// See [`Self::traced`](BasicOpTable).
+    pub(crate) fn set_traced(&mut self, traced: bool) {
+        self.traced = traced;
     }
 
     /// Whether this exact pair has been replaced.
     pub(crate) fn redefined_pair(&self, class_id: ClassId, name: IdentId) -> bool {
-        self.redefined && self.redefined_set.contains(&(class_id, name))
+        // `<=>` is no instruction: what tests it is the library's own
+        // ordering (`Array#sort`), which CRuby's C keeps doing inline. Nor
+        // is a literal's `.freeze` turned into a call (`opt_str_freeze`).
+        (self.traced && name != IdentId::_CMP && name != IdentId::FREEZE)
+            || (self.redefined && self.redefined_set.contains(&(class_id, name)))
     }
 
     /// Take the pairs replaced since the last call, for the

@@ -7,8 +7,10 @@
 //! aside. `:script_compiled` and `:fiber_switch` are raised by the
 //! runtime as well (the latter from compiled code too, which tests the
 //! event's bit where it yields in line). `:c_call` / `:c_return` are
-//! refused when a TracePoint asking for them is enabled; that refusal is
-//! monoruby's own and is tested as such at the end.
+//! raised by a stub every native method is called through while they
+//! are traced, with the basic-op fast paths of the interpreter off, so
+//! that `1 + 2` is a call of `Integer#+` as in CRuby; `set_trace_func`
+//! is a TracePoint for all of its events.
 //!
 //! The hooks keep to the events of this file's own methods
 //! (`t.path == __FILE__ && t.method_id`): a method of the core library
@@ -2058,51 +2060,44 @@ fn enable_with_target_errors() {
     );
 }
 
-// --- what is not there yet ---
+// --- every event is accepted ---
 
 #[test]
-fn unsupported_events_are_refused_at_enable() {
+fn every_event_is_accepted_at_enable() {
     let v = run_test_no_result_check(
         r#"
         r = []
         %i[c_call c_return a_call a_return].each do |ev|
           tp = TracePoint.new(ev) { }
-          begin
-            tp.enable
-            r << [ev, :enabled]
-          rescue NotImplementedError => e
-            r << e.message.delete_prefix("TracePoint events not supported yet: ") unless tp.enabled?
-          end
+          r << tp.enable << tp.disable
         end
         # With no event named, every event that is raised.
         all = TracePoint.new { }
         r << all.enable << all.disable
-        ok = TracePoint.new(:line, :class, :end, :call, :return, :raise, :b_call, :b_return,
-                            :thread_begin, :thread_end, :fiber_switch, :script_compiled, :rescue) { }
-        r << ok.enable << ok.disable
-        expected = ["c_call", "c_return", "c_call", "c_return", false, true, false, true]
+        expected = [false, true] * 5
         raise "got #{r.inspect}" unless r == expected
         r.size
         "#,
     );
-    assert_eq!(v.try_fixnum(), Some(8));
+    assert_eq!(v.try_fixnum(), Some(10));
 }
 
 #[test]
 fn default_events_are_the_supported_ones() {
-    // `TracePoint.new { }`: CRuby raises `:c_call` and the others too.
+    // `TracePoint.new { }`: every event, `:c_call` / `:c_return` too.
     let v = run_test_no_result_check(
         r#"
         seen = []
         tp = TracePoint.new { |t| seen << t.event if t.path == __FILE__ }
         def tp_default = [1].each { |x| raise "x" rescue x }
         tp.enable { tp_default; Thread.new { }.join; class TpDefault; end; eval("1"); Fiber.new { }.resume }
-        expected = %i[b_call b_return call class end fiber_switch line raise rescue return script_compiled]
+        expected = %i[b_call b_return c_call c_return call class end fiber_switch line raise rescue
+                      return script_compiled]
         raise "got #{seen.uniq.sort.inspect}" unless seen.uniq.sort == expected
         seen.uniq.size
         "#,
     );
-    assert_eq!(v.try_fixnum(), Some(11));
+    assert_eq!(v.try_fixnum(), Some(13));
 }
 
 #[test]
@@ -2112,7 +2107,7 @@ fn the_runtime_tracepoint_code_is_not_traced() {
     let v = run_test_no_result_check(
         r#"
         seen = []
-        tp = TracePoint.new(:line, :call, :return, :b_call, :b_return) { |t| seen << t.path }
+        tp = TracePoint.new(:line, :call, :return, :b_call, :b_return, :c_call, :c_return) { |t| seen << t.path }
         tp.enable
         x = 1
         tp.disable
@@ -2124,4 +2119,204 @@ fn the_runtime_tracepoint_code_is_not_traced() {
         "#,
     );
     assert_eq!(v.try_fixnum(), Some(1));
+}
+
+// --- :c_call / :c_return ---
+
+#[test]
+fn c_events_of_operators_accessors_and_structs() {
+    // Warmed up first, so the method is compiled when the hook comes:
+    // enabling evicts it, and every operator, accessor and Struct member
+    // of it is a call of its own, as in CRuby.
+    run_test_once(
+        r#"
+        $tp_base = __LINE__
+        class TpC; attr_accessor :x; end
+        TpS = Struct.new(:a) unless defined?(TpS)
+        def tp_ops(x, a, h, s, c)
+          y = x + 2
+          z = a[0]
+          w = 1.5 * x
+          e = "a" == "b"
+          n = x != 3
+          l = x < 2
+          q = nil.nil?
+          h[1] = 2
+          v = h[1]
+          a << 4
+          c.x = 3
+          u = c.x
+          s.a = 5
+          t = s.a
+          [y, z, w, e, n, l, q, v, u, t, a.size, !e]
+        end
+        s = TpS.new(1)
+        c = TpC.new
+        30.times { tp_ops(1, [1, 2], {}, s, c) }
+        log = []
+        tp = TracePoint.new(:c_call, :c_return) do |t|
+          next unless t.path == __FILE__
+          log << [t.event, t.method_id, t.callee_id, t.defined_class, t.lineno - $tp_base, t.self.class,
+                  t.binding, (t.return_value if t.event == :c_return), t.parameters]
+        end
+        r = tp.enable { tp_ops(1, [1, 2], {}, s, c) }
+        [r, r == tp_ops(1, [1, 2], {}, s, c), log]
+        "#,
+    );
+}
+
+#[test]
+fn c_return_on_an_exception_and_a_raising_hook() {
+    // A native method left by an exception raises `:c_return` after
+    // `:raise`, with nil for its value; a `:c_call` hook that raises
+    // leaves no `:c_return`, a `:c_return` hook that raises replaces the
+    // value.
+    run_test_once(
+        r#"
+        $tp_base = __LINE__
+        def tp_fetch(a) = a.fetch(1)
+        log = []
+        tp = TracePoint.new(:c_call, :c_return, :raise) do |t|
+          next unless t.path == __FILE__
+          # How CRuby's `raise` builds the exception.
+          next if %i[initialize exception backtrace new].include?(t.method_id)
+          log << [t.event, t.method_id, t.lineno - $tp_base, (t.return_value if t.event == :c_return)]
+        end
+        tp.enable do
+          begin
+            tp_fetch([])
+          rescue IndexError
+          end
+          "ab".upcase
+        end
+        r = []
+        tp2 = TracePoint.new(:c_call, :c_return) do |t|
+          next unless t.path == __FILE__
+          r << [t.event, t.method_id]
+          raise "hook" if t.event == :c_call && t.method_id == :upcase
+        end
+        begin
+          tp2.enable { "ab".upcase }
+        rescue => e
+          r << e.message << tp2.enabled?
+        end
+        tp2.disable
+        r3 = []
+        tp3 = TracePoint.new(:c_return) do |t|
+          next unless t.path == __FILE__
+          r3 << t.method_id
+          raise "late" if t.method_id == :upcase
+        end
+        begin
+          tp3.enable { "ab".upcase }
+        rescue => e
+          r3 << e.message
+        end
+        tp3.disable
+        [log, r, r3]
+        "#,
+    );
+}
+
+#[test]
+fn c_events_of_a_targeted_tracepoint_and_of_a_method_defined_while_tracing() {
+    // `enable(target:)` raises no C event (CRuby enables the target's
+    // instruction events only); an attribute reader defined while C
+    // calls are traced is traced too, and is fast again afterwards.
+    run_test_once(
+        r#"
+        def tp_t(a) = a.size + 1
+        log = []
+        tp = TracePoint.new(:call, :return, :c_call, :c_return) { |t| log << [t.event, t.method_id] }
+        tp.enable(target: method(:tp_t)) { tp_t([1]) }
+        late = []
+        tp2 = TracePoint.new(:c_call, :c_return) { |t| late << [t.event, t.method_id] if t.path == __FILE__ && t.method_id == :v }
+        tp2.enable
+        class TpLate
+          attr_reader :v
+        end
+        o = TpLate.allocate
+        o.instance_variable_set(:@v, 7)
+        x = o.v
+        tp2.disable
+        y = o.v
+        s = 0
+        i = 0
+        while i < 300
+          s += i * 2 - 1
+          i += 1
+        end
+        [log, late, x, y, s]
+        "#,
+    );
+}
+
+#[test]
+fn an_operator_redefined_while_c_calls_are_traced() {
+    // The basic-op fast paths are off while C calls are traced; a
+    // redefinition made meanwhile is still in force once they are back.
+    run_test_once(
+        r#"
+        def tp_mul(a, b) = a * b
+        30.times { tp_mul(1.5, 2.0) }
+        r = []
+        tp = TracePoint.new(:c_call) { }
+        tp.enable
+        r << tp_mul(1.5, 2.0)
+        class Float
+          alias_method :tp_orig_mul, :*
+          def *(o) = 42
+        end
+        r << tp_mul(1.5, 2.0)
+        tp.disable
+        r << tp_mul(1.5, 2.0)
+        30.times { tp_mul(1.5, 2.0) }
+        r << tp_mul(1.5, 2.0)
+        class Float
+          alias_method :*, :tp_orig_mul
+        end
+        r << tp_mul(1.5, 2.0)
+        r
+        "#,
+    );
+}
+
+#[test]
+fn set_trace_func_and_the_thread_trace_funcs() {
+    run_test_once(
+        r#"
+        $tp_base = __LINE__
+        class TpK
+          def m(a) = a.to_s
+        end
+        k = TpK.new
+        # How CRuby's `raise` builds the exception.
+        internal = %i[initialize exception backtrace]
+        r = []
+        set_trace_func proc { |ev, file, line, id, bnd, klass|
+          next unless file == __FILE__ && id && !internal.include?(id)
+          r << [ev, line - $tp_base, id, bnd.class, klass]
+        }
+        k.m(1)
+        begin; raise IndexError; rescue IndexError; end
+        set_trace_func nil
+        th = Thread.current
+        r2 = []
+        th.set_trace_func proc { |ev, file, line, id| r2 << [ev, line - $tp_base, id] if file == __FILE__ && id }
+        "a".upcase
+        th.set_trace_func nil
+        r3 = []
+        th.add_trace_func proc { |ev, file, line, id| r3 << [ev, id] if file == __FILE__ && id }
+        th.add_trace_func proc { |ev, file, line, id| r3 << [:second, ev] if file == __FILE__ && id }
+        "a".upcase
+        th.set_trace_func nil
+        errs = [set_trace_func(nil)]
+        begin; set_trace_func(1); rescue TypeError => e; errs << e.message; end
+        begin; th.add_trace_func(nil); rescue TypeError => e; errs << e.message; end
+        r4 = []
+        set_trace_func proc { |ev, file, line, id| r4 << ev if file == __FILE__; set_trace_func(nil) if ev == "c-call" }
+        "a".upcase
+        [r, r2, r3, errs, r4]
+        "#,
+    );
 }

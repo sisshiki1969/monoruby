@@ -56,7 +56,7 @@ monoruby の JIT は、コンパイル時点で**まだ真である事実**を�
 | I4 | レシーバ／スロットの型・クラス | 別クラスの値が流れてくる、Fixnum のオーバーフロー、`freeze` | クラスガード／型ガード／`jo` | deopt |
 | I5 | フレームが未キャプチャ | ブロック・`Proc.new`・`binding`・`eval` によるヒープ昇格 | `GuardCapture`（meta のビット検査） | deopt |
 | I6 | `eval` 族がフレームを覗かない | `eval` / `instance_eval` / `binding` の呼び出し | **コンパイル時に拒否**（`Effect::EVAL`/`BINDING`） | そもそも投機しない |
-| I7 | 呼び出し・行イベントのフックが存在しない | `:call` / `:return` / `:b_call` / `:b_return` / `:line` を求める `TracePoint#enable` | `enable` / `disable` が trace mode を切り替える（`Store::trace_level`） | 全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない |
+| I7 | 呼び出し・行イベントのフックが存在しない | `:call` / `:return` / `:b_call` / `:b_return` / `:c_call` / `:c_return` / `:line` を求める `TracePoint#enable`（`set_trace_func` を含む） | `enable` / `disable` が trace mode を切り替える（`Store::trace_level`） | 全コード破棄 + 実行中フレームの chain 変換、trace mode の間はコンパイルしない |
 | I8 | 呼び出しが単相 | 2 つ目のレシーバクラスの到来 | クラスガードのミス | 一度だけ再コンパイル（多相形へ）／以後は素の deopt |
 | I9 | 遅延した実体（float・転送 rest/kwrest・定数）はフレームに無い | あらゆる側方退出・セーフポイント | — （破れではなく**義務**） | write-back で実体化してから戻る |
 | I10 | GC がオブジェクトを動かさない | （現状の GC は非移動） | 検知機構なし | — |
@@ -290,9 +290,11 @@ JIT は「呼び出しが起きた事実」そのものを消している:
 理由が違う: JIT がフレーム無しで展開する `Fiber.yield` は、切り替えスタブから
 戻った所で `Globals::trace.events` のビットを**実行時に見る**（不変条件に
 せず、検査を 1 つ持つ。`doc/tracepoint.md` §4.11）。
-`Kernel#set_trace_func` は今もハンドラを受け取って返すだけのスタブ
-（`monoruby/builtins/kernel.rb`）で、`:c_call` / `:c_return` は未実装
-（`enable` で `NotImplementedError`）。
+`:c_call` / `:c_return` もこの不変条件に入る（JIT は基本演算・属性・
+`Struct` のアクセサを展開する）。求められている間は加えて、全ネイティブ
+メソッドの入口を共通のスタブに差し替え、インタプリタの基本演算の高速経路を
+止める（`Globals::set_native_trace`、`doc/tracepoint.md` §4.12）。
+`Kernel#set_trace_func` はその上に載った TracePoint である（§4.13）。
 
 ### 3.10 I10: GC がオブジェクトを動かさないこと
 
