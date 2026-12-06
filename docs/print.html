@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d7783b39.js";
+            window.path_to_searchindex_js = "searchindex-ff7cad86.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -13484,7 +13484,14 @@ CRuby と同じ <code>inspect</code>（前後 5 バイトをバイナリとし�
 済みのコードレンジを使う（<code>Encoding.compatible?</code> 自体も速くなった）。</li>
 <li><code>RSTRING_PTR</code> / <code>RSTRING_LEN</code> はヘッダの static inline で String セルを
 直接読む（inline / heap / 共有の 3 形、それ以外は関数に落ちる）。
-レイアウトは <code>string.rs</code> の const assert で固定。<code>rb_enc_get</code> は
+レイアウトは <code>string.rs</code> の const assert で固定。<code>RSTRING_PTR</code> は
+CRuby と同じく常に NUL 終端を返す（#2398）: 共有の根は予備バイトが
+あればそこに NUL を置き（<code>terminate_root</code>。文字列リテラルのテンプレート
+だけは予備バイトを足す）、根の末尾で終わる共有ビューはその場で返す。
+根の途中で終わるビュー（CRuby は中間の部分文字列を共有しない）と、
+予備バイトのない根のビューは関数側で一度だけ自前のバッファにコピー
+する。根のバッファは再確保しない（ビューと Rust 側の <code>&amp;str</code> が指して
+いる）。<code>rb_enc_get</code> は
 String のエンコーディングタグ（+ ペイロード）をキーにした 64 要素の
 表を引く。</li>
 <li><code>rb_reg_prepare_re</code>: 7 ビットの subject には core の <code>engine_for</code> /
