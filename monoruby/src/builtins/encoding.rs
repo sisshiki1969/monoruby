@@ -835,7 +835,13 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     globals
         .store
         .add_empty_method(meta, IdentId::NEW, Visibility::Undefined);
-    globals.set_constant_by_str(enc.id(), "UNICODE_VERSION", frozen_usascii("17.0.0"));
+    // The version of the regexp engine's Unicode tables, as in CRuby
+    // (`enc/unicode/<version>/casefold.h`).
+    globals.set_constant_by_str(
+        enc.id(),
+        "UNICODE_VERSION",
+        frozen_usascii(onigmo_regex::UNICODE_VERSION),
+    );
     // Freeze the objects and the names they hand out (`name` / `to_s`
     // answer the `_ENCODING` string itself), now that every constant
     // is registered.
@@ -5763,6 +5769,28 @@ fn is_dummy_encoding(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// RbConfig's UNICODE_VERSION / UNICODE_EMOJI_VERSION come from the
+    /// vendored rbconfig snapshot of the pinned CRuby, and name the
+    /// versions of its regexp engine's Unicode tables. The Onigmo linked
+    /// here must carry tables of the same versions (#2405: they were
+    /// 12.1 against 4.0.9's 17.0): move them with the pin.
+    #[test]
+    fn rbconfig_unicode_version_is_the_engines() {
+        let rbconfig = include_str!("../../vendor/ruby-stdlib/x86_64-linux/rbconfig.rb");
+        let value = |key: &str| {
+            let prefix = format!("  CONFIG[\"{key}\"] = \"");
+            rbconfig
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix.as_str())?.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("no {key} in rbconfig.rb"))
+        };
+        assert_eq!(value("UNICODE_VERSION"), onigmo_regex::UNICODE_VERSION);
+        assert_eq!(
+            value("UNICODE_EMOJI_VERSION"),
+            onigmo_regex::UNICODE_EMOJI_VERSION
+        );
+    }
+
     /// Every object with a record in `Globals::encoding_of_object` is an
     /// `Encoding` constant and is kept alive. The records are keyed by
     /// address: one left for an object that was replaced under its name

@@ -4315,4 +4315,24 @@ re = Regexp.new(u.("(?<n>a)(b)"))
                 end"#,
         );
     }
+
+    /// The Unicode tables are CRuby 4.0.9's 17.0 ones, not Onigmo's
+    /// 12.1 (#2405).
+    #[test]
+    fn regexp_unicode_17_tables() {
+        run_test_once(
+            r#"require "rbconfig"
+            [RbConfig::CONFIG.values_at("UNICODE_VERSION", "UNICODE_EMOJI_VERSION"),
+             Encoding::UNICODE_VERSION,
+             "\u{31350}".match?(/\p{Han}/), "\u{1FAD0}".match?(/\p{Assigned}/),
+             %w[13.0 14.0 15.0 15.1 16.0 17.0].map { |v| Regexp.new("\\p{Age=#{v}}").match?("\u{1FAEA}") },
+             %w[Chorasmian Vithkuqi Kawi Nag_Mundari Garay Sidetic Tolong_Siki Beria_Erfe
+                In_CJK_Unified_Ideographs_Extension_J EPres ExtPict EBase InCB=Linker
+                ID_Compat_Math_Start Modifier_Combining_Mark].map { |n|
+               (Regexp.new("\\p{#{n}}").match?("a") rescue $!.class.to_s) },
+             "\u{2C5F}".match?(/\u{2C2F}/i), "\u{A7C0}".match?(/\u{A7C1}/i),
+             "\u{1E922}".match?(/\u{1E900}/i), "\u{10570}".match?(/\u{10597}/i),
+             "\u{1F6DD}\u{1FAE8}\u{1FACE}".scan(/\p{Emoji_Presentation}/).size]"#,
+        );
+    }
 }
