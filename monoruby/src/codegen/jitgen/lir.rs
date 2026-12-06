@@ -627,7 +627,9 @@ pub(in crate::codegen) enum LInst {
     /// the instruction's immediate operand. `imm` is the **doubled untagged**
     /// constant `2k`: the tagged identity `(2a+1) ± 2k = 2(a±k)+1` needs no
     /// untag adjustment, and the overflow flag is preserved (`2a+1 ± 2k`
-    /// overflows i64 iff `a ± k` overflows i63). Add/Sub only.
+    /// overflows i64 iff `a ± k` overflows i63). For `Div`, `imm` is instead
+    /// the shift count `s` of a `2^s` divisor: `sar s; or 1` on the tagged
+    /// value, the floored quotient, never overflowing.
     IntegerBinOpImm {
         kind: BinOpK,
         lhs: GP,

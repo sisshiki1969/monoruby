@@ -285,6 +285,21 @@ impl AbstractState {
                 return;
             }
         }
+        // Division by a positive power-of-two constant `2^s`: Ruby's floored
+        // quotient is an arithmetic right shift, which on the tagged value
+        // is `(2a+1) >> s | 1` — no `idiv`, no divide-by-zero check, and it
+        // cannot overflow. `imm` carries the shift count `s`.
+        if kind == BinOpK::Div
+            && let Some(k) = self.is_fixnum_literal(rhs)
+            && let k = k.get()
+            && k > 1
+            && (k as u64).is_power_of_two()
+        {
+            let s = k.trailing_zeros() as i32;
+            let dst_range = IntRange::div(self.int_range(lhs), self.int_range(rhs));
+            self.binop_integer_imm_inner(ir, kind, dst, lhs, s, dst_range, true);
+            return;
+        }
         // The operands' ranges, read before `dst` (possibly one of them) is
         // redefined (`doc/jit_int_range.md`).
         let lhs_range = self.int_range(lhs);
@@ -404,6 +419,21 @@ impl AbstractState {
         let lhs_range = self.int_range(lhs);
         let dst_range = IntRange::add_imm(lhs_range, k);
         let no_overflow = IntRange::add_imm_cannot_overflow(lhs_range, k);
+        self.binop_integer_imm_inner(ir, kind, dst, lhs, imm, dst_range, no_overflow);
+    }
+
+    /// Emit an `AsmInst::IntegerBinOpImm` for `dst = lhs <kind> imm`, with
+    /// the result's range and overflow proof already worked out.
+    fn binop_integer_imm_inner(
+        &mut self,
+        ir: &mut AsmIr,
+        kind: BinOpK,
+        dst: Option<SlotId>,
+        lhs: SlotId,
+        imm: i32,
+        dst_range: IntRange,
+        no_overflow: bool,
+    ) {
         let (lhs_gp, lhs_guard) = self.gp_ensure(ir, lhs, &[]);
         // Plan and reserve the result register before the snapshot, then
         // snapshot, then clear — the same three steps as `binop_integer_gp`.

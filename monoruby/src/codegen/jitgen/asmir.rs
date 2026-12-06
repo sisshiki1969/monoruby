@@ -3461,10 +3461,13 @@ pub(super) enum AsmInst {
         no_overflow: bool,
     },
     ///
-    /// Immediate-form fixnum `dst = lhs <kind> imm2k` (`Add`/`Sub` only).
-    /// `imm` is the doubled untagged constant `2k`, folded straight into the
-    /// instruction: no register materialization and no untag adjustment
-    /// (`(2a+1) ± 2k = 2(a±k)+1`), overflow still detected. Computes in place
+    /// Immediate-form fixnum `dst = lhs <kind> imm2k` (`Add`/`Sub`/`Div`).
+    /// For `Add`/`Sub`, `imm` is the doubled untagged constant `2k`, folded
+    /// straight into the instruction: no register materialization and no
+    /// untag adjustment (`(2a+1) ± 2k = 2(a±k)+1`), overflow still detected.
+    /// For `Div`, `imm` is a shift count `s` (the divisor is `2^s`, `s >= 1`):
+    /// the floored quotient is `(2a+1) >> s | 1` (arithmetic shift), which
+    /// cannot overflow and never deopts. Computes in place
     /// in the `dst` position (the lowering moves `lhs` into `dst` first when
     /// they differ).
     ///

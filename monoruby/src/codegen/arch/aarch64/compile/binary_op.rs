@@ -513,6 +513,18 @@ impl Codegen {
         no_overflow: bool,
     ) {
         let l = lhs.a64().0;
+        if kind == BinOpK::Div {
+            // Floored division by `2^imm`: arithmetic shift of the tagged
+            // value, then retag. Never overflows. Twin of x86.
+            debug_assert!((1..=62).contains(&imm));
+            let s = imm as u32;
+            monoasm_arm64!(&mut self.jit,
+                asr x(l), x(l), #(s);
+                mov x9, (1);
+                orr x(l), x(l), x9;
+            );
+            return;
+        }
         let v = imm as i64;
         // Normalize to a non-negative magnitude: `add -k` == `sub k`.
         let (add, mag) = match kind {
