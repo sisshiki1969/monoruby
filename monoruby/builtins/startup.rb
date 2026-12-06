@@ -191,6 +191,39 @@ end
 RbConfig::CONFIG['UNICODE_VERSION'] = '12.1.0'
 RbConfig::CONFIG['UNICODE_EMOJI_VERSION'] = '12.1'
 
+# Everything else the vendored rbconfig.rb expanded from the snapshot's
+# prefix at load time -- `sitelibdir` / `sitearchdir` (which go into
+# `$LOAD_PATH` below), `vendorlibdir`, `archlibdir`, `includedir`,
+# `datadir`, `mandir`, ... -- still names the snapshotting machine's
+# directories (#2354), and so does MAKEFILE_CONFIG, which mkmf writes into
+# a Makefile. Put the base keys set above into MAKEFILE_CONFIG and expand
+# every key that refers to them, directly or not, again: what
+# `RbConfig.fire_update!` does for one key, done once for all of them
+# (`__rbconfig_dependents` walks the references natively; in Ruby the walk
+# cost three times the rest of the rebase). `arch` goes in too, so the
+# `*archdir`s carry the running platform. The keys set *after* this
+# (`rubylibdir` / `rubyarchdir`, `arch`, `DLEXT`, ...) are set on the
+# expanded result.
+begin
+  mk = RbConfig::MAKEFILE_CONFIG
+  conf = RbConfig::CONFIG
+  base = {}
+  %w[prefix exec_prefix bindir libdir rubylibprefix sitedir vendordir].each do |k|
+    base[k] = conf[k]
+  end
+  base['RUBY_EXEC_PREFIX'] = conf['exec_prefix']
+  base['arch'] = RUBY_PLATFORM
+  base.each do |k, v|
+    mk[k] = v.dup
+    conf[k] = v.dup
+  end
+  deps = __rbconfig_dependents(mk, base.keys)
+  # Reset every dependent to its unexpanded form first, then expand: a
+  # key expanded early must not read a dependency's stale value.
+  deps.each { |k| conf[k] = mk[k].dup }
+  deps.each { |k| RbConfig.expand(conf[k]) }
+end
+
 # CRuby's default $LOAD_PATH ends with the "gem prelude" tail — the
 # site_ruby / vendor_ruby / rubylib directories derived from RbConfig,
 # each entry carrying @gem_prelude_index (rubygems uses it to splice
@@ -208,7 +241,10 @@ begin
   if (vendor = RbConfig::CONFIG['vendordir'])
     prelude << File.join(vendor, ver) << File.join(vendor, ver, arch) << vendor
   end
-  if host_rubylibdir
+  # Without a host CRuby it would be `<install root>/lib/ruby/<api>`,
+  # which does not exist (monoruby's own library is `<root>/lib`, already
+  # at the head of `$LOAD_PATH`).
+  if host_rubylibdir && host_configured
     prelude << host_rubylibdir << File.join(host_rubylibdir, arch)
   end
   # CRuby's order puts sitelibdir/sitearchdir (== sitedir/ver{,/arch})

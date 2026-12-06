@@ -1532,6 +1532,23 @@ fn frame_events_in_threads_and_fibers() {
 // --- :script_compiled ---
 
 #[test]
+fn script_compiled_method_id_of_module_eval() {
+    // `module_eval` is a method of its own, not an alias of `class_eval`
+    // (#2360).
+    run_test_once(
+        r##"
+        log = []
+        tp = TracePoint.new(:script_compiled) { |t| log << [t.method_id, t.callee_id] }
+        tp.enable
+        String.module_eval("1")
+        String.class_eval("2")
+        tp.disable
+        log
+        "##,
+    );
+}
+
+#[test]
 fn script_compiled_events_of_eval() {
     // After the source is compiled and before it runs, in the method
     // that compiled it: its String, the caller's line and frame.
