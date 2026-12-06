@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9025bfda.js";
+            window.path_to_searchindex_js = "searchindex-d7783b39.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12716,8 +12716,22 @@ String 自身のバッファを返す。書き込み可能で、<code>rb_str_new
 ように 1 プロセスで複数のインタプリタを作ると後のものが勝つ（<code>Init_</code>
 はインタプリタごとに走る）。ネイティブ拡張全般の既知の制約
 （<code>native_extension_loading.md</code> §6.2）。</li>
-<li><code>rb_encoding</code> は名前ごとの小さな記録。添字 0/1/2 は CRuby と同じく
-ASCII-8BIT / UTF-8 / US-ASCII。</li>
+<li><code>rb_encoding</code> は名前ごとの小さな記録。添字は CRuby と同じく
+<code>Encoding.list</code> での位置（0/1/2 が ASCII-8BIT / UTF-8 / US-ASCII、
+以下 <code>RUBY_ENCINDEX_*</code> の順）。<code>Encoding.list</code> 自体を CRuby 4.0 の
+順序で返す（<code>builtins/encoding.rs</code> の <code>CRUBY_ENCODING_ORDER</code>）ので、
+拡張が見る番号は CRuby と一致する。層は最初に出会ったときに
+<code>Encoding.list.index</code> で添字を求めて記録する。</li>
+<li><code>rb_define_dummy_encoding</code> / <code>rb_enc_alias</code> は ABI の
+<code>enc_define_dummy</code> / <code>enc_alias</code>。ダミーは CRuby と同じく ASCII-8BIT の
+複製に dummy 印を付けたもので、<code>Encoding::Other</code> の静的な表の後ろの
+ペイロード（プロセス共通の名前表、<code>string.rs</code> の
+<code>DYNAMIC_DUMMY_NAMES</code>）を割り当て、<code>Encoding.list</code> の末尾に足して
+定数も作る。257 個目は <code>EncodingError</code>（“too many encoding (&gt; 256)”）。
+別名は <code>Encoding.find</code> / <code>aliases</code> / <code>name_list</code> / <code>#names</code> に現れる。</li>
+<li><code>rb_enc_associate</code> 系は Regexp にも効く（Ruby 4.0 の挙動。凍結した
+Regexp は FrozenError）: <code>Regexp#encoding</code> の答えだけが変わり、
+パターンはコンパイルし直さない（CRuby の <code>ENCODING_SET</code> と同じ）。</li>
 <li><code>rb_thread_call_without_gvl</code> は <code>call_blocking_ubf</code>（GVL を外して、呼んだ
 カーネルスレッド上で実行）。
 ubf は呼び出しの間 <code>ThreadInner::blocking_ubf</code> に記録され、そのスレッドへの
@@ -14081,7 +14095,7 @@ CRuby のソースを指す <code>THREAD_IMPL_H</code> / <code>COROUTINE_H</code
 | <code>funcall_kw</code> | <code>rb_funcallv_kw</code> 系 |
 | <code>str_rptr</code> | <code>RSTRING_PTR</code> の読み取り専用版: 共有バッファの String をコピーせずに読む |
 | <code>str_subseq</code> / <code>str_dup</code> / <code>str_capacity</code> | <code>rb_str_subseq</code> / <code>rb_str_dup</code> / <code>rb_str_capacity</code> |
-| <code>str_enc_name</code> / <code>str_set_enc</code> / <code>str_coderange</code> | <code>rb_enc_get</code>（プロセス寿命の名前ポインタ）/ <code>rb_enc_associate</code> / <code>rb_enc_str_coderange</code>（キャッシュ付き） |
+| <code>str_enc_name</code> / <code>str_set_enc</code> / <code>str_coderange</code> | <code>rb_enc_get</code>（プロセス寿命の名前ポインタ）/ <code>rb_enc_associate</code>（Regexp にも）/ <code>rb_enc_str_coderange</code>（キャッシュ付き） |
 | <code>thread_current</code> / <code>thread_local_aref</code> | <code>rb_thread_current</code> / <code>rb_thread_local_aref</code> をディスパッチなしで（§3.20） |
 | <code>obj_freeze</code> | <code>rb_obj_freeze</code> を <code>Kernel#freeze</code> の呼び出しなしで |
 | <code>io_state</code> / <code>io_update</code> | 層の <code>struct rb_io</code> と IO オブジェクトの同期（§3.22） |
@@ -14091,7 +14105,8 @@ CRuby のソースを指す <code>THREAD_IMPL_H</code> / <code>COROUTINE_H</code
 | <code>obj_respond_to</code> | <code>rb_respond_to</code> / <code>rb_obj_respond_to</code>（と、それを使う <code>rb_check_funcall</code>）: 組み込みの <code>respond_to?</code> なら呼び出さずにメソッド表と <code>respond_to_missing?</code> で答える。プログラムが定義した <code>respond_to?</code> は CRuby の <code>vm_respond_to</code> と同じ引数（<code>priv</code> 指定かつ 1 引数でないときだけ第 2 引数）で呼ぶ。以前は毎回 <code>respond_to?</code> の funcall で、liquid-c は 1 レンダリングあたり 60,900 回 × 約 1,300 Ir を払っていた |
 | <code>hash_aref</code> | <code>rb_hash_aref</code>: <code>[]</code> を呼ばずに引く（CRuby と同じく、<code>Hash</code> のサブクラスが <code>[]</code> を再定義していても使わない）。キーがなければ <code>default</code> メソッドの答えで、<code>default</code> が組み込みのままなら既定値・既定の proc を直接読む（<code>Hash#[]</code> も同じ経路、<code>builtins::hash::hash_aref</code>）。以前は <code>[]</code> の funcall で、キーがないとさらに <code>default</code> を dispatch していた（liquid-c の環境探索は 1 回 1,600 Ir → 620 Ir） |
 | <code>ivar_get_sym</code> / <code>ivar_set_sym</code> | <code>rb_ivar_get</code> / <code>rb_ivar_set</code> / <code>rb_attr_get</code> を名前の文字列に戻さずに。<code>@</code> のない名前（隠し ivar、liquid-c の <code>vm</code> など）は <code>/</code> 付きの名前にした ID を層が小さなキャッシュに持つ。以前は毎回名前を組み立てて intern し直していた（1 回 550 Ir） |
-| <code>str_append</code> | <code>rb_str_buf_append</code>（<code>rb_str_append</code> も）: <code>String#&lt;&lt;</code> に String を渡したときと同じ処理を呼び出しなしで（frozen 判定、エンコーディングの合わせ方、<code>Encoding::CompatibilityError</code>）。以前はエンコーディングを ABI で 3 回問い合わせてから追記していた（1 回 890 Ir → 510 Ir） |</p>
+| <code>str_append</code> | <code>rb_str_buf_append</code>（<code>rb_str_append</code> も）: <code>String#&lt;&lt;</code> に String を渡したときと同じ処理を呼び出しなしで（frozen 判定、エンコーディングの合わせ方、<code>Encoding::CompatibilityError</code>）。以前はエンコーディングを ABI で 3 回問い合わせてから追記していた（1 回 890 Ir → 510 Ir） |
+| <code>enc_define_dummy</code> / <code>enc_alias</code> | <code>rb_define_dummy_encoding</code> / <code>rb_enc_alias</code>: 実行時のダミーエンコーディングと別名（§3.6） |</p>
 <p>あわせて <code>ary_push</code> / <code>hash_set</code> が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。</p>
 <h2 id="5-段階計画"><a class="header" href="#5-段階計画">5. 段階計画</a></h2>
