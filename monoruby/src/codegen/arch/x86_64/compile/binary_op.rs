@@ -174,6 +174,17 @@ impl Codegen {
     ) {
         let lhs_r = lhs as u64;
         assert_eq!(0, self.jit.get_page());
+        if kind == BinOpK::Div {
+            // Floored division by `2^imm`: shift the tagged value
+            // arithmetically, then retag (`(2a+1) >> s` has the quotient in
+            // bits 63:1). Never overflows.
+            debug_assert!((1..=62).contains(&imm));
+            monoasm!( &mut self.jit,
+                sarq R(lhs_r), (imm);
+                orq R(lhs_r), 1;
+            );
+            return;
+        }
         if no_overflow {
             // Proven a fixnum by the operand's range: no overflow check.
             match kind {

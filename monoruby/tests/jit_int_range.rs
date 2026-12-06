@@ -180,3 +180,26 @@ fn join_at_loop_head() {
         "##,
     );
 }
+
+/// Division by a power-of-two constant compiles to an arithmetic shift:
+/// the quotient is floored for negative dividends, exact at the fixnum
+/// boundary, and a non-negative dividend's range carries over (the
+/// quotient indexes an array below without a fix-up).
+#[test]
+fn div_by_power_of_two() {
+    run_test(
+        r##"
+        PAGE = 65536
+        a = (0..40).to_a
+        out = []
+        [0, 1, -1, 3, -3, 65535, 65536, -65536, -65537, 123456789, -123456789,
+         (1 << 62) - 1, -(1 << 62)].each do |x|
+          out << [x / PAGE, x / 2, x / 4, x / (1 << 61), x / 1]
+          y = x & 0xff
+          out << a[y / 8]
+        end
+        out << [7.5 / 2, 2**70 / PAGE, -(2**70) / 2]
+        out
+        "##,
+    );
+}
