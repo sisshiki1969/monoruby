@@ -1748,10 +1748,18 @@ impl Codegen {
     }
 
     /// Inlined `IO::Buffer#get_value` for a little-endian integer type:
-    /// receiver in rdi, tagged offset in rsi; the value, tagged as a fixnum,
-    /// in rax. A 64-bit value that needs a Bignum deopts to the builtin
-    /// (the same checked doubling as `emit_fiddle_read_int`).
-    pub(crate) fn emit_io_buffer_read_int(&mut self, width: u8, signed: bool, deopt: &DestLabel) {
+    /// receiver in rdi, tagged offset in rsi; the value, as an Integer, in
+    /// rax. A 64-bit value that needs a Bignum is answered on the cold page
+    /// by `big(raw)` (`io_buffer_{u,s}64_value`), with every other
+    /// caller-saved register preserved; narrower types are always fixnums
+    /// (`big` is 0 for them).
+    pub(crate) fn emit_io_buffer_read_int(
+        &mut self,
+        width: u8,
+        signed: bool,
+        big: u64,
+        deopt: &DestLabel,
+    ) {
         self.emit_io_buffer_addr(width, false, deopt);
         match (width, signed) {
             (1, true) => monoasm! { &mut self.jit, movsxb rax, [rax]; },
@@ -1763,14 +1771,40 @@ impl Codegen {
             (8, _) => monoasm! { &mut self.jit, movq rax, [rax]; },
             _ => unreachable!(),
         }
-        monoasm! { &mut self.jit, addq rax, rax; }
-        if width == 8 {
-            monoasm! { &mut self.jit, jo deopt; }
-            if !signed {
-                monoasm! { &mut self.jit, js deopt; }
+        if width != 8 {
+            monoasm! { &mut self.jit,
+                addq rax, rax;
+                orq rax, 1;
             }
+            return;
         }
-        monoasm! { &mut self.jit, orq rax, 1; }
+        let bignum = self.jit.label();
+        let done = self.jit.label();
+        // rcx (the end offset) is dead on a read: keep the raw bits there
+        // for the cold path.
+        monoasm! { &mut self.jit,
+            movq rcx, rax;
+            addq rax, rax;
+            jo bignum;
+        }
+        if !signed {
+            monoasm! { &mut self.jit, js bignum; }
+        }
+        monoasm! { &mut self.jit,
+            orq rax, 1;
+        done:
+        }
+        self.jit.select_page(1);
+        self.jit.bind_label(bignum);
+        self.jit.save_registers();
+        monoasm! { &mut self.jit,
+            movq rdi, rcx;
+            movq rax, (big);
+            call rax;
+        }
+        self.jit.restore_registers();
+        monoasm! { &mut self.jit, jmp done; }
+        self.jit.select_page(0);
     }
 
     /// Inlined `IO::Buffer#get_value(:f64, offset)`: the double lands in
@@ -1782,11 +1816,16 @@ impl Codegen {
     }
 
     /// Inlined `IO::Buffer#set_value` for a little-endian integer type:
-    /// receiver in rdi, tagged offset in rsi, tagged fixnum value in rdx.
-    /// Types narrower than 64 bits take CRuby's `NUM2UINT` / `NUM2INT`
-    /// window (`[-2^31, 2^32)` / `[-2^31, 2^31)`) and deopt outside it, where
-    /// the builtin raises; the low `width` bytes are stored. Returns
-    /// `offset + width` as a fixnum in rax, as the builtin does.
+    /// receiver in rdi, tagged offset in rsi, value in rdx — a tagged
+    /// fixnum, or, when `big` is non-zero (a 64-bit type whose value the
+    /// JIT could not prove a fixnum), any Value. Types narrower than 64
+    /// bits take CRuby's `NUM2UINT` / `NUM2INT` window (`[-2^31, 2^32)` /
+    /// `[-2^31, 2^31)`) and deopt outside it, where the builtin raises; the
+    /// low `width` bytes are stored. A non-fixnum 64-bit value gets its
+    /// bits on the cold page from `big(v)` (`io_buffer_{u,s}64_bits`),
+    /// which declines anything but an Integer inside the type's window —
+    /// that deopts, before anything was stored. Returns `offset + width`
+    /// as a fixnum in rax, as the builtin does.
     ///
     /// `check_range` is what the caller could not settle at compile time. A
     /// value it can see (a literal, or a slot the JIT folded to one) decides
@@ -1798,9 +1837,18 @@ impl Codegen {
         width: u8,
         signed: bool,
         check_range: bool,
+        big: u64,
         deopt: &DestLabel,
     ) {
         self.emit_io_buffer_addr(width, true, deopt);
+        let bignum = self.jit.label();
+        let store = self.jit.label();
+        if big != 0 {
+            monoasm! { &mut self.jit,
+                testq rdx, 1;
+                jz bignum;
+            }
+        }
         monoasm! { &mut self.jit, sarq rdx, 1; }
         if width < 8 && check_range {
             // rdi / rsi are free once the address is formed; r8-r11 are
@@ -1814,6 +1862,7 @@ impl Codegen {
                 jae deopt;
             }
         }
+        self.jit.bind_label(store.clone());
         match width {
             1 => monoasm! { &mut self.jit, movb [rax], rdx; },
             2 => monoasm! { &mut self.jit, movw [rax], rdx; },
@@ -1825,6 +1874,31 @@ impl Codegen {
             movq rax, rcx;
             addq rax, rax;
             orq rax, 1;
+        }
+        if big != 0 {
+            // The helper answers in rax:rdx; the save area's rdx and rdi
+            // slots (`save_registers`) take the bits and the verdict, so
+            // the restore puts them where the store and the test want
+            // them. The address rides in rsi (free once formed), saved.
+            self.jit.select_page(1);
+            self.jit.bind_label(bignum);
+            monoasm! { &mut self.jit, movq rsi, rax; }
+            self.jit.save_registers();
+            monoasm! { &mut self.jit,
+                movq rdi, rdx;
+                movq rax, (big);
+                call rax;
+                movq [rsp + 128], rax;
+                movq [rsp + 112], rdx;
+            }
+            self.jit.restore_registers();
+            monoasm! { &mut self.jit,
+                movq rax, rsi;
+                testq rdi, rdi;
+                jz deopt;
+                jmp store;
+            }
+            self.jit.select_page(0);
         }
     }
 
