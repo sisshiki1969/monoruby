@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-80c606fc.js";
+            window.path_to_searchindex_js = "searchindex-2779d588.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -244,7 +244,7 @@ match what you have installed.</p>
 <tr><td><code>bin/compare</code></td><td>Comparing <strong>two git refs of monoruby</strong> against each other — <code>bin/compare HEAD~1 HEAD</code> by default, over <code>app_fib</code>, <code>so_nbody</code>, <code>so_mandelbrot</code>, <code>quick_sort</code>, <code>integer</code>, <code>vm_send</code>, <code>vm_block</code>, <code>vm_yield</code></td></tr>
 <tr><td><code>bin/ruby-bench</code></td><td>The full yjit-bench suite (expects a <code>../ruby-bench</code> checkout), the same harness CI uses</td></tr>
 <tr><td><code>bin/optcarrot</code></td><td>optcarrot on ruby, <code>ruby --yjit</code> and monoruby in turn (expects <code>../optcarrot</code>)</td></tr>
-<tr><td><code>bin/opt.rb</code></td><td>optcarrot fps history over 3000 frames, the data behind the fps-history charts</td></tr>
+<tr><td><code>bin/opt.rb</code></td><td>optcarrot fps history over 3000 frames on monoruby, CRuby and TruffleRuby, written to <code>result.csv</code> — the data behind the README’s fps-history chart (see the README for its prerequisites)</td></tr>
 <tr><td><code>bin/index</code></td><td>Array / Hash element access (<code>benchmark/index.yaml</code>)</td></tr>
 <tr><td><code>bin/inline</code></td><td>Integer and Math methods, i.e. the inline-asm builtins, also run with <code>--no-jit</code> for contrast</td></tr>
 <tr><td><code>bin/ivar</code></td><td>Instance-variable get/set, generic and <code>attr_</code>-generated</td></tr>

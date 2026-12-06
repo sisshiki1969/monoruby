@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-80c606fc.js";
+            window.path_to_searchindex_js = "searchindex-2779d588.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -208,13 +208,36 @@ selects the version:</p>
   - uses: sisshiki1969/monoruby@master # or a release tag
   - run: monoruby my_script.rb
 </code></pre>
-<p>The action downloads a release asset when one exists for the ref and platform
-(seconds), and otherwise builds from source once per monoruby revision ×
-runner OS/arch and caches the result with <code>actions/cache</code>. Automatic builds
-cover x86-64 Linux; Linux arm64 and macOS arm64 assets are published on demand
-by dispatching the <code>release binaries</code> workflow. See the <a href="https://github.com/sisshiki1969/monoruby#using-monoruby-in-github-actions">README’s action
-section</a>
-for the full input/output table.</p>
+<p>The action first tries to download a prebuilt binary attached to a GitHub
+release, which installs in seconds: release tags use their own release’s
+assets, while <code>@master</code> / <code>@nightly</code> use the rolling <code>nightly</code> prerelease,
+rebuilt on every master push (so it can lag a just-pushed HEAD by one build,
+~15 min). Automatic builds cover x86-64 Linux only; assets for Linux arm64 and
+macOS arm64 are published on demand by dispatching the <code>release binaries</code>
+workflow with the wanted tag and targets. When no asset exists for the
+ref/platform — or <code>prefer-prebuilt: 'false'</code> is set — the action falls back to
+building monoruby from source on the first run for each monoruby revision ×
+runner OS/arch and caches the resulting binary and runtime tree with
+<code>actions/cache</code>, so subsequent runs restore in seconds. Linux (x64/arm64) and
+macOS (Apple Silicon) hosted runners are supported either way.</p>
+<p>Inputs and outputs:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Kind</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>prefer-prebuilt</code> (<code>'true'</code>)</td><td>input</td><td>Set to <code>'false'</code> to skip release assets and build the exact ref</td></tr>
+<tr><td><code>cache</code> (<code>'true'</code>)</td><td>input</td><td>Set to <code>'false'</code> to disable the source-build cache</td></tr>
+<tr><td><code>cache-version</code> (<code>'v1'</code>)</td><td>input</td><td>Mixed into the cache key; bump to discard existing caches</td></tr>
+<tr><td><code>rubyspec</code> (<code>'false'</code>)</td><td>input</td><td>Set to <code>'true'</code> to also set up a ruby/spec + mspec workspace (<code>spec/ruby</code>, <code>spec/mspec</code>) for running the specs against the installed monoruby</td></tr>
+<tr><td><code>prebuilt</code></td><td>output</td><td><code>'true'</code> if a prebuilt release asset was used</td></tr>
+<tr><td><code>cache-hit</code></td><td>output</td><td><code>'true'</code> if the built binary was restored from cache</td></tr>
+<tr><td><code>monoruby-version</code></td><td>output</td><td>Output of <code>monoruby --version</code></td></tr>
+<tr><td><code>ruby-version</code></td><td>output</td><td><code>RUBY_VERSION</code> reported by the installed monoruby</td></tr>
+</tbody>
+</table>
+</div>
 <p>Each asset is a tarball containing <code>bin/monoruby</code>, <code>bin/irm</code>, and the
 <code>monoruby-home/v&lt;version&gt;/</code> runtime tree described under <a href="#what-the-build-installs">What the build
 installs</a> below. Because the binary bakes in the

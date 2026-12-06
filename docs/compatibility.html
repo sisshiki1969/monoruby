@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-80c606fc.js";
+            window.path_to_searchindex_js = "searchindex-2779d588.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -192,7 +192,7 @@ dashboards.</p>
 <tbody>
 <tr><td><a href="https://sisshiki1969.github.io/monoruby/spec/">ruby/spec core</a></td><td>The <code>core/</code> group — the built-in classes and modules</td></tr>
 <tr><td><a href="https://sisshiki1969.github.io/monoruby/library/">ruby/spec library</a></td><td>The <code>library/</code> group — the standard library</td></tr>
-<tr><td><a href="https://sisshiki1969.github.io/rubyspec-stats/">rubyspec-stats</a></td><td>Daily pass rates for monoruby, CRuby, TruffleRuby and JRuby side by side</td></tr>
+<tr><td><a href="https://sisshiki1969.github.io/rubyspec-stats/">rubyspec-stats</a></td><td>Daily pass rates for monoruby against CRuby</td></tr>
 </tbody>
 </table>
 </div>
@@ -200,23 +200,33 @@ dashboards.</p>
 <code>latest.json</code> / <code>data/history.csv</code> behind it. The core dashboard also
 publishes per-branch pages for branches under active spec work.</p>
 <h2 id="where-things-stand"><a class="header" href="#where-things-stand">Where things stand</a></h2>
-<p>As of commit <code>ebfcdca</code> (2026-11-08):</p>
+<p>As of 2026-12-06, <a href="https://sisshiki1969.github.io/rubyspec-stats/">rubyspec-stats</a>
+reports:</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Group</th><th style="text-align: right">Examples</th><th style="text-align: right">Passing</th><th style="text-align: right">Pass rate</th><th style="text-align: right">Categories at 100%</th></tr>
+<tr><th>Spec group</th><th style="text-align: right">Examples (CRuby)</th><th style="text-align: right">Passing</th><th style="text-align: right">Pass rate</th></tr>
 </thead>
 <tbody>
-<tr><td><code>core</code></td><td style="text-align: right">23264</td><td style="text-align: right">23159</td><td style="text-align: right"><strong>99.6%</strong></td><td style="text-align: right">49 / 59</td></tr>
-<tr><td><code>library</code></td><td style="text-align: right">6384</td><td style="text-align: right">6287</td><td style="text-align: right"><strong>98.5%</strong></td><td style="text-align: right">42 / 59</td></tr>
+<tr><td>Command-line</td><td style="text-align: right">175</td><td style="text-align: right">175</td><td style="text-align: right"><strong>100%</strong></td></tr>
+<tr><td>Language</td><td style="text-align: right">2946</td><td style="text-align: right">2948</td><td style="text-align: right"><strong>100%</strong></td></tr>
+<tr><td>Core library</td><td style="text-align: right">23279</td><td style="text-align: right">23257</td><td style="text-align: right"><strong>99.9%</strong></td></tr>
+<tr><td>Standard library</td><td style="text-align: right">6626</td><td style="text-align: right">6347</td><td style="text-align: right"><strong>95.8%</strong></td></tr>
+<tr><td>Security</td><td style="text-align: right">34</td><td style="text-align: right">34</td><td style="text-align: right"><strong>100%</strong></td></tr>
+<tr><td>C-API</td><td style="text-align: right">1670</td><td style="text-align: right">1456</td><td style="text-align: right"><strong>87.2%</strong></td></tr>
+<tr><td><strong>Total</strong></td><td style="text-align: right">34730</td><td style="text-align: right">34217</td><td style="text-align: right"><strong>98.5%</strong></td></tr>
 </tbody>
 </table>
 </div>
-<p>Additionally, as of July 2026 monoruby passed 100% of the command-line specs
-and 99.6% of the language specs. Those two groups have no dashboard of their
-own, so that figure is not re-measured on every push the way the two above
-are.</p>
-<p>Both numbers are the result of a sustained compliance push through 2026:</p>
+<p>rubyspec-stats runs every implementation against the same ruby/spec checkout
+and divides by the number of examples CRuby runs (or the implementation’s
+own count, if that is larger), so an example monoruby never reaches — a spec
+file that crashes or times out before its examples run — counts as a failure.
+That is why its <code>library</code> rate is lower than the portal’s library dashboard,
+which divides by the examples that actually ran (6347 / 6389, 99.3%, at commit
+<code>0065118</code> on 2026-12-04).</p>
+<p>Both the core and library numbers are the result of a sustained compliance
+push through 2026 (portal dashboards; examples that ran):</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -225,33 +235,23 @@ are.</p>
 <tbody>
 <tr><td>2026-04-27</td><td><code>7d2dd48</code></td><td><code>core</code></td><td style="text-align: right">22520</td><td style="text-align: right">59.5%</td></tr>
 <tr><td>2026-08-31</td><td><code>a13bfe0</code></td><td><code>core</code></td><td style="text-align: right">23029</td><td style="text-align: right">97.6%</td></tr>
-<tr><td>2026-11-08</td><td><code>ebfcdca</code></td><td><code>core</code></td><td style="text-align: right">23264</td><td style="text-align: right"><strong>99.6%</strong></td></tr>
+<tr><td>2026-11-08</td><td><code>ebfcdca</code></td><td><code>core</code></td><td style="text-align: right">23264</td><td style="text-align: right">99.6%</td></tr>
+<tr><td>2026-12-04</td><td><code>0065118</code></td><td><code>core</code></td><td style="text-align: right">23292</td><td style="text-align: right"><strong>99.9%</strong></td></tr>
 <tr><td>2026-07-22</td><td><code>f27e893</code></td><td><code>library</code></td><td style="text-align: right">5334</td><td style="text-align: right">57.6%</td></tr>
-<tr><td>2026-11-08</td><td><code>ebfcdca</code></td><td><code>library</code></td><td style="text-align: right">6384</td><td style="text-align: right"><strong>98.5%</strong></td></tr>
+<tr><td>2026-11-08</td><td><code>ebfcdca</code></td><td><code>library</code></td><td style="text-align: right">6384</td><td style="text-align: right">98.5%</td></tr>
+<tr><td>2026-12-04</td><td><code>0065118</code></td><td><code>library</code></td><td style="text-align: right">6389</td><td style="text-align: right"><strong>99.3%</strong></td></tr>
 </tbody>
 </table>
 </div>
-<p>In <code>core</code>, only nine categories are below 100% at all, and eight of those are
-within half a percent of it — <code>filetest</code> 98.9%, <code>time</code> 99.4%, <code>io</code> 99.5% over
-1666 examples, <code>process</code> 99.5%, <code>file</code> 99.6%, <code>hash</code> and <code>module</code> 99.8%,
-<code>kernel</code> 99.9%. The largest categories are clean: <code>string</code> 100% over 3963
-examples, <code>array</code> 100% over 2910, <code>encoding</code> 100%.</p>
-<p>The one substantial gap is deliberate. <code>tracepoint</code> sits at 0% over 79
-examples because TracePoint is not implemented — the JIT’s speculation
-assumes its absence, see <a href="design/jit_invariants.html">Invariants compiled code speculates
-on</a>. (<code>ruby</code> reports 0% too, but it contains no
-examples.)</p>
-<p><code>library</code> was the frontier and no longer is: it went from 57.6% to 98.5% over
-2026, and the step that did most of the work was the CRuby-compatible C API
-layer landed in October. Libraries CRuby backs with a C extension now run
-that extension rather than a stand-in, and the categories that used to sit
-near zero are complete — <code>stringio</code>, <code>net-ftp</code>, <code>net-http</code>, <code>bigdecimal</code>,
-<code>date</code> and <code>stringscanner</code> are all at 100%, and <code>socket</code> is at 99.9% over
-1861 examples, the group’s largest. What is left is small and scattered:
-<code>etc</code> 54.0% (50 examples), <code>monitor</code> 75.0% (12), <code>cgi</code> 76.7% (43), <code>digest</code>
-87.1% (124), <code>rbconfig</code> 87.5% (24), <code>securerandom</code> 88.1% (42), <code>erb</code> 92.5%
-(53), <code>prime</code> 92.6% (68), <code>delegate</code> 95.9% (74) and <code>tempfile</code> 97.8% (45).
-<code>coverage</code>, <code>readline</code> and <code>win32ole</code> report 0% but contain no examples.</p>
+<p><code>library</code> was the frontier: it went from 57.6% to over 99% of the examples
+that run in 2026, and the step that did most of the work was the
+CRuby-compatible C API layer landed in October. Libraries CRuby backs with a
+C extension now run that extension rather than a stand-in. The C-API group
+measures that layer directly, by building ruby/spec’s own C extensions
+against it.</p>
+<p>The per-category breakdown, with a history chart for each, is on the
+<a href="https://sisshiki1969.github.io/monoruby/spec/">core</a> and
+<a href="https://sisshiki1969.github.io/monoruby/library/">library</a> dashboards.</p>
 <h2 id="how-the-numbers-are-produced"><a class="header" href="#how-the-numbers-are-produced">How the numbers are produced</a></h2>
 <p>Both dashboards come from the same workflow shape
 (<code>.github/workflows/spec-core.yml</code> and <code>spec-library.yml</code>):</p>
