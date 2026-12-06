@@ -1,14 +1,9 @@
 # Changelog
 
-Monthly highlights of monoruby's development, with representative PRs. The
-README carries the most recent two months; this page is the full record.
+Monthly highlights of monoruby's development, with representative PRs.
 
-> **Maintenance.** This page is the single source of truth. A scheduled
-> Routine appends the previous month on the 1st of each month, then runs
-> `bin/sync-changelog-readme`, which copies the two newest month sections
-> verbatim into the README between its `LATEST-MONTHS` markers. The README's
-> month text is generated — edit this page instead, and re-run the script
-> (`bin/sync-changelog-readme --check` verifies the two are in sync).
+> **Maintenance.** A scheduled Routine appends the previous month on the 1st
+> of each month.
 
 ## 2026
 
