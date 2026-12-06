@@ -49,7 +49,7 @@ end
 
 SERIES = [
   [:yjit, 'yjit', 'CRuby 4.0.9 + YJIT'],
-  [:zjit, 'zjit', 'CRuby HEAD + ZJIT'],
+  [:zjit, 'zjit', 'CRuby + ZJIT (HEAD)'],
   [:monoruby, 'mono', 'monoruby'],
 ].freeze
 

@@ -20,9 +20,9 @@
 <rect class="yjit" x="28" y="62" width="12" height="12" rx="3"/>
 <text class="t1" x="46" y="73" font-size="13">CRuby 4.0.9 + YJIT</text>
 <rect class="zjit" x="205.20000000000002" y="62" width="12" height="12" rx="3"/>
-<text class="t1" x="223.20000000000002" y="73" font-size="13">CRuby HEAD + ZJIT</text>
-<rect class="mono" x="375.0" y="62" width="12" height="12" rx="3"/>
-<text class="t1" x="393.0" y="73" font-size="13">monoruby</text>
+<text class="t1" x="223.20000000000002" y="73" font-size="13">CRuby + ZJIT (HEAD)</text>
+<rect class="mono" x="389.8" y="62" width="12" height="12" rx="3"/>
+<text class="t1" x="407.8" y="73" font-size="13">monoruby</text>
 <line class="base" x1="170.0" y1="98" x2="170.0" y2="494" stroke-width="1"/>
 <text class="t2" x="170.0" y="512" font-size="12" text-anchor="middle">0×</text>
 <line class="grid" x1="251.3" y1="98" x2="251.3" y2="494" stroke-width="1"/>
