@@ -5161,6 +5161,7 @@ c2503e86ac4c05d72d4831a4b959b5dc	[0, 0, 0, 0, [true, true, TypeError, 1, 1], [tr
 c2528d574fb48c1f52a49fb0e4226ee9	[3, [1, 2, 3]]	def m(a)\n          log = []\n          begin\n            a.each do |x|\n 
 c257bb9e864287f47978774c855dc69c	"UTF-8"	def f(e); e.name; end; f(__ENCODING__)
 c25d1e02a9b1364bbe0e38115a82052b	[9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99, 108, 117, 126, 135, 144, 153, 162, 171, 180, 189, 198, 207, 216, 225, 234, 243, 252, 261, 270, 279.5, 289.0, 298.5, 308.0, 317.5, 327.0, 336.5, 346.0, 355.5, 365.0, 365.0]	class C\n          def initialize = @n = 0\n          attr_reader :n\n    
+c25e8188f943dc2be619c8da990e4390	[true, true, true]	[RUBY_DESCRIPTION.include?(RUBY_VERSION),\n         RUBY_DESCRIPTION.inc
 c2602a52eebfca0c9fd99f6f7ef3e606	[["break from proc-closure", :break, 7], ["unexpected return", :return, 8], [:out, :v], [LocalJumpError, 9], 3, "break from proc-closure", "unexpected return", ["3", "b", "in", "o", "out", "r", "t1", "t2"]]	$lj = []\n        def lj_b; proc { begin; break 7; rescue LocalJumpError
 c261d781b9877973a753350ce81c1a13	[9, true, 9]	it = 5; binding.local_variable_set(:it, 9); [binding.local_variable_get(:it), bi
 c2708afab52e1e5431f46e7675aa4630	[["Encoding::InvalidByteSequenceError", "\\"\\\\xED\\\\xA0\\\\x80\\" followed by \\"z\\" on CESU-8"], [97, 239, 191, 189, 122], [[97, 63], [98]], [[97, 63, 98], []], [[97, 237, 160, 189, 237, 184, 128, 98], []]]	__a = [];__a << (\n              begin\n                Encoding::Converter.new("C

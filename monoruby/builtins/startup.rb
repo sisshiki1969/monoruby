@@ -337,8 +337,10 @@ if __host_os == 'darwin'
 end
 
 # `rubylibdir` / `rubyarchdir` (and `archdir`, its alias) are the library
-# monoruby actually loads: `<install root>/lib` and its arch subdirectory,
-# the first two `$LOAD_PATH` entries (`Globals::new`), not the host CRuby's
+# monoruby actually loads: `<install root>/lib`, and `<install root>/ext`,
+# where the standard library's C extensions (`etc.so`, `zlib.so`,
+# `date_core.so`, ...) are, as they are in CRuby's archdir (#2401) — all
+# three on `$LOAD_PATH` (`Globals::new`) — not the host CRuby's
 # `<rubylibprefix>/<api>` that the vendored snapshot expands them to.
 # Code that narrows `$LOAD_PATH` to "the core library plus some gems"
 # builds it from these — bootsnap's `ExplicitRequire.with_gems`, which
@@ -347,11 +349,15 @@ end
 # place of the one already loaded, whose `rbconfig.rb` then replaced
 # `RbConfig::CONFIG` wholesale. `Gem::BUNDLED_GEMS` reads them as "the
 # standard library" and rubygems' extension builder as "already on the
-# default load path"; both mean monoruby's own tree.
+# default load path"; both mean monoruby's own tree. `<install root>/lib/
+# <arch>` stays on `$LOAD_PATH` for the `rbconfig.rb` / `rbconfig/sizeof.rb`
+# it holds, but no extension is there, so it is not the archdir (ruby/spec
+# looks for `etc.so` in it, and `Gem::BUNDLED_GEMS` takes a feature
+# resolved under it for the standard library's).
 begin
-  own_lib = File.join(File.dirname(__dir__), 'lib')
-  RbConfig::CONFIG['rubylibdir']  = own_lib
-  RbConfig::CONFIG['rubyarchdir'] = File.join(own_lib, RUBY_PLATFORM)
+  root = File.dirname(__dir__)
+  RbConfig::CONFIG['rubylibdir']  = File.join(root, 'lib')
+  RbConfig::CONFIG['rubyarchdir'] = File.join(root, 'ext')
   RbConfig::CONFIG['archdir']     = RbConfig::CONFIG['rubyarchdir']
 end
 
