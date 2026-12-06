@@ -243,7 +243,7 @@ struct MrApi {
     MrValue (*gvar_get)(MrContext *, const char *name);                  /* rb_gv_get: `$name` with its hook */
     int     (*gvar_set)(MrContext *, const char *name, MrValue v);       /* rb_gv_set: -1 with an error pending */
     MrValue (*funcall_kw)(MrContext *, MrValue recv, MrSym sym, int argc, const MrValue *argv, MrValue block, int kw_splat); /* last of argv as keywords */
-    uint8_t *(*str_rptr)(MrContext *, MrValue v, size_t *len);   /* RSTRING_PTR: str_cptr, or a shared view's bytes in place */
+    uint8_t *(*str_rptr)(MrContext *, MrValue v, size_t *len);   /* RSTRING_PTR: str_cptr, or a NUL-followed shared view's bytes in place */
     MrValue (*str_subseq)(MrContext *, MrValue v, int64_t beg, int64_t len); /* rb_str_subseq (clamped) */
     const char *(*str_enc_name)(MrContext *, MrValue v);             /* encoding name, one static pointer per encoding */
     int     (*str_set_enc)(MrContext *, MrValue v, const char *name);  /* force_encoding (a Regexp too): 0, -1 error, -2 unresolved */
