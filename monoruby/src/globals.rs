@@ -187,6 +187,18 @@ pub(crate) fn is_install_tree_path(path: &std::path::Path) -> bool {
         .any(|dir| path.starts_with(dir))
 }
 
+/// Whether *path* (canonical) is a file of the Ruby trees that stand in
+/// for CRuby's C: `builtins/` (core classes, `RbConfig`, the preludes)
+/// and `stub/` (the stand-ins for C extensions, pinned ahead of
+/// `$LOAD_PATH`). `--enable-frozen-string-literal` passes these by, as
+/// it passes by CRuby's C and its prelude, which is compiled when CRuby
+/// is built (#2384). The vendored stdlib under `lib/` is CRuby's own
+/// Ruby, which the flag reaches on CRuby too.
+pub(crate) fn is_core_stand_in_path(path: &std::path::Path) -> bool {
+    let tree = install_tree();
+    path.starts_with(&tree.builtins) || path.starts_with(&tree.stub)
+}
+
 /// The install root and the three Ruby trees in it, each canonical.
 struct InstallTree {
     root: PathBuf,
