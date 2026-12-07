@@ -252,6 +252,16 @@ module Kernel
   end
   module_function :__warn_deprecated_here
 
+  # Internal: CRuby's `rb_warn` for the Rust runtime (`Executor::ruby_warn`)
+  # and `__warn_caller`. `msg` already carries its `file:line: warning: `
+  # prefix. Silent under `$VERBOSE = nil` (`-W0`), otherwise handed to
+  # `Warning.warn`, so an override of it sees the warning.
+  def __rb_warn(msg)
+    Warning.warn("#{msg}\n") unless $VERBOSE.nil?
+    nil
+  end
+  module_function :__rb_warn
+
   # Internal: `rb_category_warn(RB_WARN_CATEGORY_PERFORMANCE, ...)`.
   # Silent unless `Warning[:performance]` is on; not gated on $VERBOSE.
   def __warn_performance(msg)

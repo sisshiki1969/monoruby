@@ -2530,7 +2530,9 @@ fn inject(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
             (name, self_[0], 1usize)
         }
     } else {
-        return Err(MonorubyErr::argumenterr("wrong number of arguments"));
+        // No block and no operation: CRuby's
+        // `rb_check_arity(argc, block ? 0 : 1, 2)`.
+        return Err(MonorubyErr::wrong_number_of_arg_range(0, 1..=2));
     };
     let sym = match name {
         super::kernel::CheckedName::Id(id) => id,

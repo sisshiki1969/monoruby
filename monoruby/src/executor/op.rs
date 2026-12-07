@@ -1505,8 +1505,18 @@ impl Executor {
         }
     }
 
-    /// Emit a Ruby warning by writing to `$stderr`.
+    /// Emit a Ruby warning: CRuby's `rb_warn`. Once `builtins/*.rb` has
+    /// loaded it goes through `Kernel#__rb_warn`, which is silent under
+    /// `$VERBOSE = nil` and hands the message to `Warning.warn` (#2415).
+    /// During bootstrap the message is written to `$stderr` as it is.
     pub(crate) fn ruby_warn(&mut self, globals: &mut Globals, msg: &str) -> Result<()> {
+        let main = globals.main_object;
+        let rb_warn = IdentId::get_id("__rb_warn");
+        if globals.store.check_method(main, rb_warn).is_some() {
+            let msg_val = Value::string(msg.to_string());
+            self.invoke_method_inner(globals, rb_warn, main, &[msg_val], None, None)?;
+            return Ok(());
+        }
         let stderr_id = IdentId::get_id("$stderr");
         let stderr = globals.get_gvar(stderr_id).unwrap_or(Value::nil());
         let write_id = IdentId::get_id("write");

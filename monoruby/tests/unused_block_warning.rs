@@ -1,0 +1,61 @@
+//! "given block not used" warnings of Ruby-written builtins carry the
+//! caller's location (#2415), and `inject` / `reduce` report CRuby's
+//! block-dependent arity (#2416).
+use monoruby::tests::*;
+
+#[test]
+fn unused_block_warnings_have_the_callers_location() {
+    run_test_once(
+        r##"
+        $w = []
+        def Warning.warn(msg, **)
+          m = msg.match(/\A(.*?):(\d+): (.*)\z/m)
+          $w << (m ? [m[2].to_i - $base, m[3]] : [nil, msg])
+        end
+        e = (1..2).each_entry
+        $base = __LINE__
+        [1].none?(1) {}
+        [1].one?(1) {}
+        {a: 1}.any?(1) {}
+        {a: 1}.all?(1) {}
+        e.any?(1) {}
+        e.none?(1) {}
+        e.one?(1) {}
+        e.all?(1) {}
+        e.count(1) {}
+        [1].each_entry.find_index(1) {}
+        [1].rindex(1) {}
+        [1].any?(1) {}
+        [1].all?(1) {}
+        [1].count(1) {}
+        [1].inject(1, :+) {}
+        (1..2).inject(1, :+) {}
+        {a: 1}.inject(1, :itself.to_proc) rescue nil
+        $VERBOSE = true
+        [1].inject(1, :+) {}
+        (1..2).inject(1, :+) {}
+        $VERBOSE = false
+        $w
+        "##,
+    );
+}
+
+#[test]
+fn inject_arity_depends_on_the_block() {
+    run_test_once(
+        r##"
+        r = []
+        s = Struct.new(:a).new(1)
+        [[1], {a: 1}, (1..2), (1..2).each_entry, s].each do |o|
+          r << (begin; o.inject; rescue ArgumentError => e; e.message; end)
+          r << (begin; o.reduce; rescue ArgumentError => e; e.message; end)
+          r << (begin; o.inject(1, :+, 3) {}; rescue ArgumentError => e; e.message; end)
+          r << (begin; o.inject {}; rescue ArgumentError => e; e.class; end)
+        end
+        [(1..2), {a: 1}, s].each do |o|
+          r << (begin; o.inject(1, :+, 3); rescue ArgumentError => e; e.message; end)
+        end
+        r
+        "##,
+    );
+}

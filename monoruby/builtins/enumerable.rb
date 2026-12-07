@@ -73,7 +73,9 @@ module Enumerable
     sym = nil
     case args.size
     when 0
-      raise ArgumentError, "no block given" unless block_given?
+      # CRuby's `rb_check_arity(argc, block ? 0 : 1, 2)`: with no block
+      # the operation is required.
+      raise ArgumentError, "wrong number of arguments (given 0, expected 1..2)" unless block_given?
     when 1
       a = args[0]
       if block_given?
@@ -83,12 +85,13 @@ module Enumerable
         sym = __inject_name(a)
       end
     when 2
-      warn "given block not used", uplevel: 1 if block_given?
+      # `rb_warning`: only under `$VERBOSE`.
+      __warn_caller "warning: given block not used" if block_given? && $VERBOSE
       has_init = true
       init = args[0]
       sym = __inject_name(args[1])
     else
-      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..2)"
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected #{block_given? ? 0 : 1}..2)"
     end
 
     acc = init
@@ -250,7 +253,7 @@ module Enumerable
       nil
     else
       raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)" if args.size > 1
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       # When given a value, block is ignored (matches CRuby) — search by
       # `rb_equal`, which finds an element that *is* the target whatever
       # its `==` answers.
@@ -345,7 +348,7 @@ module Enumerable
       if pattern.size != 1
         raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
       end
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       pat = pattern[0]
       __gather_each do |x|
         return true if pat === x
@@ -367,7 +370,7 @@ module Enumerable
       if pattern.size != 1
         raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
       end
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       pat = pattern[0]
       __gather_each do |x|
         return false if pat === x
@@ -390,7 +393,7 @@ module Enumerable
       if pattern.size != 1
         raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
       end
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       pat = pattern[0]
       __gather_each do |x|
         if pat === x
@@ -666,7 +669,7 @@ module Enumerable
 
   def count(*args)
     if !args.empty?
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       target = args[0]
       n = 0
       __gather_each { |x| n += 1 if x == target }
@@ -801,7 +804,7 @@ module Enumerable
       if pattern.size != 1
         raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
       end
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       pat = pattern[0]
       __gather_each { |x| return false unless pat === x }
     elsif block_given?

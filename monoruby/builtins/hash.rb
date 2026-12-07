@@ -462,7 +462,7 @@ class Hash
   def any?(*pattern)
     if !pattern.empty?
       raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)" if pattern.size != 1
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       pat = pattern[0]
       each { |k, v| return true if pat === [k, v] }
     elsif block_given?
@@ -476,7 +476,7 @@ class Hash
   def all?(*pattern)
     if !pattern.empty?
       raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)" if pattern.size != 1
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       pat = pattern[0]
       each { |k, v| return false unless pat === [k, v] }
     elsif block_given?
