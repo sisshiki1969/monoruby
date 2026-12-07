@@ -325,7 +325,7 @@ class Array
   # a JIT-compiled `while` loop.
   def any?(pattern = (no_pattern = true; nil))
     if !no_pattern
-      warn "given block not used", uplevel: 1 if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       i = 0
       while i < __size
         return true if pattern === __aref(i)
@@ -345,7 +345,7 @@ class Array
 
   def all?(pattern = (no_pattern = true; nil))
     if !no_pattern
-      warn "given block not used", uplevel: 1 if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       i = 0
       while i < __size
         return false unless pattern === __aref(i)
@@ -384,7 +384,7 @@ class Array
   # receiver, as `include?`).
   def count(item = (no_item = true; nil))
     unless no_item
-      warn "given block not used", uplevel: 1 if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       return __count_eq(item)
     end
     return __size unless block_given?
@@ -404,7 +404,7 @@ class Array
   # (CRuby's `rb_warning`).
   def inject(init = (no_init = true; nil), op = (no_op = true; nil))
     unless no_op
-      warn "given block not used", uplevel: 1 if block_given? && $VERBOSE
+      __warn_caller "warning: given block not used" if block_given? && $VERBOSE
       return __inject(init, op)
     end
     unless block_given?
@@ -435,7 +435,7 @@ class Array
       raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
     end
     if !pattern.empty?
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       pat = pattern[0]
       i = 0
       while i < __size
@@ -465,7 +465,7 @@ class Array
     return false if __size == 0
     found = false
     if !pattern.empty?
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       pat = pattern[0]
       i = 0
       while i < __size
@@ -848,7 +848,7 @@ class Array
 
   def rindex(val = (no_val = true; nil))
     unless no_val
-      warn "warning: given block not used" if block_given?
+      __warn_caller "warning: given block not used" if block_given?
       i = __size - 1
       while i >= 0
         if i >= __size

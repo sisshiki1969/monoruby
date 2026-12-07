@@ -311,6 +311,7 @@ mod tracepoint;
 mod type_error_names;
 mod uncaught_report_bytes_tty_locale;
 mod unnamed_class_layout_instance_exec;
+mod unused_block_warning;
 mod usascii_8bit_symbol;
 mod var_site_cache;
 mod variables;
