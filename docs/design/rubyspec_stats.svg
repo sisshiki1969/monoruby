@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="330" viewBox="0 0 900 330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
-<title id="t">monoruby ruby/spec pass rate: 98.5%</title>
-<desc id="d">Command-line 175/175, Language 2948/2948, Core library 23257/23279, Standard library 6347/6626, Security 34/34, C-API 1456/1670; as of 2026-12-06, from rubyspec-stats.</desc>
+<title id="t">monoruby ruby/spec pass rate: 99.0%</title>
+<desc id="d">Command-line 175/175, Language 2948/2948, Core library 23277/23294, Standard library 6363/6626, Security 34/34, C-API 1596/1675; as of 2026-12-07, from rubyspec-stats.</desc>
 <style>
   .card { fill: #ffffff; stroke: rgba(11,11,11,0.10); }
   .t1 { fill: #191919; } .t2 { fill: #666666; }
@@ -19,28 +19,28 @@
 </style>
 <rect class="card" x="0.5" y="0.5" width="899" height="329" rx="12"/>
 <text class="t1" x="28" y="40" font-size="18" font-weight="600">ruby/spec pass rate</text>
-<text class="t2" x="872" y="40" font-size="13" text-anchor="end">as of 2026-12-06 · rubyspec-stats, against CRuby's example counts</text>
-<path class="pass" d="M151.0 94.01 A96 96 0 1 1 134.2 95.31" fill="none" stroke-width="26"/>
-<path class="fail" d="M136.18 95.0 A96 96 0 0 1 138.34 94.71" fill="none" stroke-width="26"/>
-<path class="err" d="M140.33 94.49 A96 96 0 0 1 142.51 94.29" fill="none" stroke-width="26"/>
-<path class="miss" d="M144.51 94.16 A96 96 0 0 1 149.0 94.01" fill="none" stroke-width="26"/>
-<text class="t1" x="150" y="196" font-size="34" font-weight="700" text-anchor="middle">98.5%</text>
-<text class="t2" x="150" y="220" font-size="13" text-anchor="middle">of 34,732 examples</text>
+<text class="t2" x="872" y="40" font-size="13" text-anchor="end">as of 2026-12-07 · rubyspec-stats, against CRuby's example counts</text>
+<path class="pass" d="M151.0 94.01 A96 96 0 1 1 136.48 94.96" fill="none" stroke-width="26"/>
+<path class="fail" d="M138.46 94.7 A96 96 0 0 1 140.64 94.46" fill="none" stroke-width="26"/>
+<path class="err" d="M142.63 94.28 A96 96 0 0 1 144.81 94.14" fill="none" stroke-width="26"/>
+<path class="miss" d="M146.81 94.05 A96 96 0 0 1 149.0 94.01" fill="none" stroke-width="26"/>
+<text class="t1" x="150" y="196" font-size="34" font-weight="700" text-anchor="middle">99.0%</text>
+<text class="t2" x="150" y="220" font-size="13" text-anchor="middle">of 34,752 examples</text>
 <rect class="pass-f" x="290" y="107" width="12" height="12" rx="3"/>
 <text class="t1" x="312" y="118" font-size="14">Passing</text>
-<text class="t1" x="500" y="118" font-size="14" font-weight="600" text-anchor="end">34,217</text>
+<text class="t1" x="500" y="118" font-size="14" font-weight="600" text-anchor="end">34,393</text>
 <rect class="fail-f" x="290" y="141" width="12" height="12" rx="3"/>
 <text class="t1" x="312" y="152" font-size="14">Failures</text>
-<text class="t1" x="500" y="152" font-size="14" font-weight="600" text-anchor="end">87</text>
+<text class="t1" x="500" y="152" font-size="14" font-weight="600" text-anchor="end">93</text>
 <rect class="err-f" x="290" y="175" width="12" height="12" rx="3"/>
 <text class="t1" x="312" y="186" font-size="14">Errors</text>
-<text class="t1" x="500" y="186" font-size="14" font-weight="600" text-anchor="end">54</text>
+<text class="t1" x="500" y="186" font-size="14" font-weight="600" text-anchor="end">81</text>
 <rect class="miss-f" x="290" y="209" width="12" height="12" rx="3"/>
 <text class="t1" x="312" y="220" font-size="14">Not reached</text>
-<text class="t1" x="500" y="220" font-size="14" font-weight="600" text-anchor="end">374</text>
+<text class="t1" x="500" y="220" font-size="14" font-weight="600" text-anchor="end">185</text>
 <line class="rule" x1="290" y1="240" x2="500" y2="240" stroke-width="1"/>
 <text class="t2" x="312" y="262" font-size="14">Total</text>
-<text class="t2" x="500" y="262" font-size="14" text-anchor="end">34,732</text>
+<text class="t2" x="500" y="262" font-size="14" text-anchor="end">34,752</text>
 <circle class="track" cx="572" cy="92" r="12" fill="none" stroke-width="5"/>
 <path class="pass" d="M572.0 80.0 A12 12 0 1 1 572.0 104.0 A12 12 0 1 1 572.0 80.0" fill="none" stroke-width="5" stroke-linecap="butt"/>
 <text class="t1" x="598" y="97" font-size="14">Command-line</text>
@@ -52,23 +52,23 @@
 <text class="t2" x="812" y="136" font-size="13" text-anchor="end">2,948 / 2,948</text>
 <text class="t1" x="872" y="136" font-size="14" font-weight="600" text-anchor="end">100%</text>
 <circle class="track" cx="572" cy="170" r="12" fill="none" stroke-width="5"/>
-<path class="pass" d="M572.0 158.0 A12 12 0 1 1 571.93 158.0" fill="none" stroke-width="5" stroke-linecap="butt"/>
+<path class="pass" d="M572.0 158.0 A12 12 0 1 1 571.94 158.0" fill="none" stroke-width="5" stroke-linecap="butt"/>
 <text class="t1" x="598" y="175" font-size="14">Core library</text>
-<text class="t2" x="812" y="175" font-size="13" text-anchor="end">23,257 / 23,279</text>
+<text class="t2" x="812" y="175" font-size="13" text-anchor="end">23,277 / 23,294</text>
 <text class="t1" x="872" y="175" font-size="14" font-weight="600" text-anchor="end">99.9%</text>
 <circle class="track" cx="572" cy="209" r="12" fill="none" stroke-width="5"/>
-<path class="pass" d="M572.0 197.0 A12 12 0 1 1 568.86 197.42" fill="none" stroke-width="5" stroke-linecap="butt"/>
+<path class="pass" d="M572.0 197.0 A12 12 0 1 1 569.04 197.37" fill="none" stroke-width="5" stroke-linecap="butt"/>
 <text class="t1" x="598" y="214" font-size="14">Standard library</text>
-<text class="t2" x="812" y="214" font-size="13" text-anchor="end">6,347 / 6,626</text>
-<text class="t1" x="872" y="214" font-size="14" font-weight="600" text-anchor="end">95.8%</text>
+<text class="t2" x="812" y="214" font-size="13" text-anchor="end">6,363 / 6,626</text>
+<text class="t1" x="872" y="214" font-size="14" font-weight="600" text-anchor="end">96.0%</text>
 <circle class="track" cx="572" cy="248" r="12" fill="none" stroke-width="5"/>
 <path class="pass" d="M572.0 236.0 A12 12 0 1 1 572.0 260.0 A12 12 0 1 1 572.0 236.0" fill="none" stroke-width="5" stroke-linecap="butt"/>
 <text class="t1" x="598" y="253" font-size="14">Security</text>
 <text class="t2" x="812" y="253" font-size="13" text-anchor="end">34 / 34</text>
 <text class="t1" x="872" y="253" font-size="14" font-weight="600" text-anchor="end">100%</text>
 <circle class="track" cx="572" cy="287" r="12" fill="none" stroke-width="5"/>
-<path class="pass" d="M572.0 275.0 A12 12 0 1 1 563.35 278.68" fill="none" stroke-width="5" stroke-linecap="butt"/>
+<path class="pass" d="M572.0 275.0 A12 12 0 1 1 568.5 275.52" fill="none" stroke-width="5" stroke-linecap="butt"/>
 <text class="t1" x="598" y="292" font-size="14">C-API</text>
-<text class="t2" x="812" y="292" font-size="13" text-anchor="end">1,456 / 1,670</text>
-<text class="t1" x="872" y="292" font-size="14" font-weight="600" text-anchor="end">87.2%</text>
+<text class="t2" x="812" y="292" font-size="13" text-anchor="end">1,596 / 1,675</text>
+<text class="t1" x="872" y="292" font-size="14" font-weight="600" text-anchor="end">95.3%</text>
 </svg>
