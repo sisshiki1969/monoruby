@@ -247,6 +247,7 @@ mod refinement_funcall;
 mod refinement_inline;
 mod regexp_ascii_engine;
 mod regexp_binary_subject;
+mod regexp_extended_grapheme;
 mod regexp_once;
 mod relocatable_install;
 mod replayed_ensure_raise;
