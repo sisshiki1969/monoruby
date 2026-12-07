@@ -425,6 +425,9 @@ class Array
     end
     acc
   end
+  # CRuby's `rb_scan_args(argc, argv, block ? "02" : "11", …)`: an arity
+  # error reports 0..2 with a block and 1..2 without one.
+  __block_arity :inject, 0..2, 1..2
   __define_twin :reduce, :inject
 
   # `none?`, `one?` and `take_while` are Array's own in CRuby

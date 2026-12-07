@@ -1387,6 +1387,36 @@ impl FuncInfo {
         self.ext.params.set_native_rest_optional();
     }
 
+    /// The block-dependent positional arity (`BlockArity`), if this
+    /// function has one.
+    pub(crate) fn block_arity(&self) -> Option<BlockArity> {
+        self.ext.params.block_arity()
+    }
+
+    /// Give this function a block-dependent positional arity. The
+    /// union of the two ranges must be the range it was defined with,
+    /// which is what the argument binder enforces, and it must have no
+    /// `*rest`, which lifts the upper bound.
+    pub(crate) fn set_block_arity(
+        &mut self,
+        with_block: std::ops::RangeInclusive<usize>,
+        without_block: std::ops::RangeInclusive<usize>,
+    ) -> Result<()> {
+        let arity = BlockArity::new(with_block, without_block);
+        let declared = (self.min_positional_args(), self.max_positional_args());
+        if self.is_rest() || arity.union() != declared {
+            return Err(MonorubyErr::argumenterr(format!(
+                "block-dependent arity {:?} does not cover the declared range {}..{}{}",
+                arity.union(),
+                declared.0,
+                declared.1,
+                if self.is_rest() { "+" } else { "" }
+            )));
+        }
+        self.ext.params.set_block_arity(arity);
+        Ok(())
+    }
+
     ///
     /// Static callee-frame layout for a D1 source-routed forwarding call
     /// (`def f(...) = g(...)` whose `...` rest was deferred).

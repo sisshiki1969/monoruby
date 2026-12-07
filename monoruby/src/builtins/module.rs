@@ -63,6 +63,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(MODULE_CLASS, "singleton_class?", singleton_class_, 0);
     globals.define_builtin_func(MODULE_CLASS, "alias_method", alias_method, 2);
     globals.define_private_builtin_func(MODULE_CLASS, "__define_twin", define_twin, 2);
+    globals.define_private_builtin_func(MODULE_CLASS, "__block_arity", block_arity, 3);
     globals.define_builtin_func_rest(MODULE_CLASS, "attr", attr);
     globals.define_builtin_func_rest(MODULE_CLASS, "attr_accessor", attr_accessor);
     globals.define_builtin_func_rest(MODULE_CLASS, "attr_reader", attr_reader);
@@ -551,6 +552,49 @@ fn define_twin(
     let old_name = lfp.arg(1).expect_symbol_or_string(&globals.store)?;
     vm.define_alias(globals, class_id, new_name, old_name, true)?;
     Ok(Value::symbol(new_name))
+}
+
+///
+/// ### Module#__block_arity (internal)
+///
+/// - __block_arity(name, with_block, without_block) -> Symbol
+///
+/// Records that the method *name* of this module, written in Ruby,
+/// accepts the positional counts *with_block* (an inclusive Range) when
+/// called with a block and *without_block* without one, as a CRuby
+/// method checking its arguments with
+/// `rb_check_arity(argc, rb_block_given_p() ? m : n, …)` does. Its
+/// parameters must accept exactly the union of the two. The
+/// body still checks a count inside that union; this only makes the
+/// argument binder report the right range for one outside it
+/// (`BlockArity`).
+#[monoruby_builtin]
+fn block_arity(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let class_id = lfp.self_val().as_class_id();
+    let name = lfp.arg(0).expect_symbol_or_string(&globals.store)?;
+    let range = |v: Value| -> Result<std::ops::RangeInclusive<usize>> {
+        let count = |v: Value| v.try_fixnum().filter(|n| *n >= 0).map(|n| n as usize);
+        v.is_range()
+            .filter(|r| !r.exclude_end())
+            .and_then(|r| Some(count(r.start())?..=count(r.end())?))
+            .ok_or_else(|| {
+                MonorubyErr::argumenterr("__block_arity: an inclusive Range of counts expected")
+            })
+    };
+    let with_block = range(lfp.arg(1))?;
+    let without_block = range(lfp.arg(2))?;
+    let func_id = globals
+        .store
+        .own_method_entry(class_id, name)
+        .and_then(|entry| entry.func_id())
+        .ok_or_else(|| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?;
+    globals.store[func_id].set_block_arity(with_block, without_block)?;
+    Ok(Value::symbol(name))
 }
 
 ///
