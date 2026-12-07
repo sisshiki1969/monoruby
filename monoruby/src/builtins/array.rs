@@ -58,7 +58,8 @@ pub(super) fn init(globals: &mut Globals) {
         inline_gen2!(array_dup_inline),
         0,
     );
-    globals.define_builtin_func_with(ARRAY_CLASS, "count", count, 0, 1, false);
+    // `count` is Ruby (builtins/array.rb); `count(item)` comes here.
+    globals.define_private_builtin_func(ARRAY_CLASS, "__count_eq", count, 1);
     globals.define_builtin_inline_func(
         ARRAY_CLASS,
         "empty?",
@@ -156,7 +157,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func_with(ARRAY_CLASS, "fill", fill, 0, 3, false);
     globals.define_builtin_func(ARRAY_CLASS, "drop", drop, 1);
     globals.define_builtin_func_rest(ARRAY_CLASS, "zip", zip);
-    globals.define_builtin_funcs_with(ARRAY_CLASS, "inject", &["reduce"], inject, 0, 2, false);
+    // `inject` / `reduce` are Ruby (builtins/array.rb); the `inject(sym)` /
+    // `inject(init, sym)` forms come here.
+    globals.define_private_builtin_func_with(ARRAY_CLASS, "__inject", inject, 0, 2, false);
     globals.define_builtin_func_with(ARRAY_CLASS, "join", join, 0, 1, false);
     // `first` / `last` are Ruby (builtins/array.rb), as in CRuby's
     // array.rb: the no-argument form is `__aref(0)` / `__aref(-1)` there,
@@ -182,9 +185,10 @@ pub(super) fn init(globals: &mut Globals) {
     //globals.define_builtin_func(ARRAY_CLASS, "each_with_index", each_with_index, 0);
     //globals.define_builtin_funcs(ARRAY_CLASS, "map", &["collect"], map, 0);
     //globals.define_builtin_funcs(ARRAY_CLASS, "map!", &["collect!"], map_, 0);
-    globals.define_builtin_func_with(ARRAY_CLASS, "all?", all_, 0, 1, false);
-    globals.define_builtin_func_with(ARRAY_CLASS, "any?", any_, 0, 1, false);
-    globals.define_builtin_funcs_with(ARRAY_CLASS, "detect", &["find"], detect, 0, 1, false);
+    // `all?` / `any?` / `find` / `detect` are Ruby (builtins/array.rb);
+    // the block-less, pattern-less `any?` / `all?` come here.
+    globals.define_private_builtin_func(ARRAY_CLASS, "__any_truthy?", any_truthy, 0);
+    globals.define_private_builtin_func(ARRAY_CLASS, "__all_truthy?", all_truthy, 0);
     globals.define_builtin_func_with(ARRAY_CLASS, "rfind", rfind, 0, 1, false);
     globals.define_builtin_func(ARRAY_CLASS, "grep", grep, 1);
     globals.define_builtin_func(ARRAY_CLASS, "include?", include_, 1);
@@ -282,12 +286,9 @@ fn init_recv_escape(globals: &mut Globals) {
         ("include?", RecvEscape::transparent()),
         ("minmax", RecvEscape::transparent()),
         ("sum", RecvEscape::transparent()),
-        ("count", RecvEscape::transparent()),
         ("join", RecvEscape::transparent()),
         ("pack", RecvEscape::transparent()),
         ("hash", RecvEscape::transparent()),
-        ("any?", RecvEscape::transparent()),
-        ("all?", RecvEscape::transparent()),
         ("sort", RecvEscape::transparent()),
         ("take", RecvEscape::transparent()),
         ("drop", RecvEscape::transparent()),
@@ -314,13 +315,17 @@ fn init_recv_escape(globals: &mut Globals) {
 /// The receiver escape summaries of the `Array` methods builtins/array.rb
 /// defines (see [`init_recv_escape`]), set once startup.rb has loaded it,
 /// so they land on the resolved Ruby methods. `first(n)` / `last(n)` hand
-/// the receiver to `__first` / `__last`, which only read it.
+/// the receiver to `__first` / `__last`, and `count(item)` to `__count_eq`,
+/// which only read it.
 ///
 pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
     use crate::executor::inline::{ElementsOp, RecvEscape};
     let table: &[(&str, RecvEscape)] = &[
         ("first", RecvEscape::elements(ElementsOp::First)),
         ("last", RecvEscape::elements(ElementsOp::Last)),
+        ("count", RecvEscape::transparent()),
+        ("any?", RecvEscape::transparent()),
+        ("all?", RecvEscape::transparent()),
     ];
     for (name, info) in table {
         let fid = globals
@@ -4103,88 +4108,24 @@ fn map_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     }
 }*/
 
-fn all_any_inner(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    is_all: bool,
-) -> Result<Value> {
-    let self_val = lfp.self_val();
-    if let Some(pattern) = lfp.try_arg(0) {
-        // Pattern form: all?(pattern) / any?(pattern) — block is ignored
-        if lfp.block().is_some() {
-            vm.ruby_warn_caller(globals, "warning: given block not used")?;
-        }
-        let mut i = 0;
-        while i < self_val.as_array().len() {
-            let elem = self_val.as_array()[i];
-            if op::cmp_teq_values_bool(vm, globals, pattern, elem)? != is_all {
-                return Ok(Value::bool(!is_all));
-            };
-            i += 1;
-        }
-    } else if let Some(bh) = lfp.block() {
-        let data = vm.get_block_data(globals, bh)?;
-        let mut i = 0;
-        while i < self_val.as_array().len() {
-            let elem = self_val.as_array()[i];
-            if vm.invoke_block(globals, &data, &[elem])?.as_bool() != is_all {
-                return Ok(Value::bool(!is_all));
-            };
-            i += 1;
-        }
-    } else {
-        let mut i = 0;
-        while i < self_val.as_array().len() {
-            let elem = self_val.as_array()[i];
-            if elem.as_bool() != is_all {
-                return Ok(Value::bool(!is_all));
-            };
-            i += 1;
-        }
-    }
-    Ok(Value::bool(is_all))
+///
+/// `Array#__any_truthy?` (internal): `any?` without a block or a pattern.
+///
+#[monoruby_builtin]
+fn any_truthy(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(
+        lfp.self_val().as_array().iter().any(|v| v.as_bool()),
+    ))
 }
 
 ///
-/// #### Array#all?
+/// `Array#__all_truthy?` (internal): `all?` without a block or a pattern.
 ///
-/// - all? -> bool
-/// - all? {|item| ... } -> bool
-/// - all?(pattern) -> bool
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/all=3f.html]
 #[monoruby_builtin]
-fn all_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    all_any_inner(vm, globals, lfp, true)
-}
-
-///
-/// #### Array#any?
-///
-/// - any? -> bool
-/// - any? {|item| ... } -> bool
-/// - any?(pattern) -> bool
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/any=3f.html]
-#[monoruby_builtin]
-fn any_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    all_any_inner(vm, globals, lfp, false)
-}
-
-///
-/// ### Array#find
-/// ### Array#detect
-///
-/// - find(ifnone = nil) {|item| ... } -> object
-/// - detect(ifnone = nil) {|item| ... } -> object
-/// - find(ifnone = nil) -> Enumerator
-/// - detect(ifnone = nil) -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/detect.html]
-#[monoruby_builtin]
-fn detect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    array_find(vm, globals, lfp, pc, false)
+fn all_truthy(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(
+        lfp.self_val().as_array().iter().all(|v| v.as_bool()),
+    ))
 }
 
 ///
