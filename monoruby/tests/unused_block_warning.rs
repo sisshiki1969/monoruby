@@ -59,3 +59,18 @@ fn inject_arity_depends_on_the_block() {
         "##,
     );
 }
+
+#[test]
+fn rb_warn_propagates_an_exception_from_warning_warn() {
+    run_test_once(
+        r##"
+        def Warning.warn(msg, **) = raise(RuntimeError, "from #{msg.sub(/\A.*?: /, "").chomp}")
+        r = []
+        r << (begin; Array.new(2, 1) {}; rescue => e; e.message; end)
+        r << (begin; [1].none?(1) {}; rescue => e; e.message; end)
+        r << (begin; [1].any?(1) {}; rescue => e; e.message; end)
+        r << (begin; {a: 1}.any?(1) {}; rescue => e; e.message; end)
+        r
+        "##,
+    );
+}
