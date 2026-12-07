@@ -1861,6 +1861,59 @@ pub(crate) struct ParamsInfo {
     /// is left `None` when nothing overflows the `VARIADIC_CAP` fixed
     /// slots, instead of an empty Array — see `Lfp::variadic_args`.
     native_rest_optional: bool,
+    /// The positional ranges of a method whose accepted argument count
+    /// depends on whether a block is given (`Array#fill`, `String#sub`,
+    /// `Array#inject`). See `BlockArity`.
+    block_arity: Option<BlockArity>,
+}
+
+///
+/// The positional arity of a method that, like CRuby's
+/// `rb_check_arity(argc, rb_block_given_p() ? m : n, …)`, accepts a
+/// different number of arguments with and without a block.
+///
+/// The method is registered with the union of the two ranges, so the
+/// argument binder lets every count either form accepts reach the body,
+/// which checks the block-dependent bounds itself. A count outside the
+/// union never gets there: the binder raises, and it takes the range it
+/// reports from here, by whether the call passed a block, so that the
+/// message reads as CRuby's (`[1].fill(1, 2, 3, 4)` "expected 1..3",
+/// with a block "expected 0..2"). Only that error path reads it.
+///
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BlockArity {
+    with_block: (u16, u16),
+    without_block: (u16, u16),
+}
+
+impl BlockArity {
+    pub(crate) fn new(
+        with_block: std::ops::RangeInclusive<usize>,
+        without_block: std::ops::RangeInclusive<usize>,
+    ) -> Self {
+        Self {
+            with_block: (*with_block.start() as u16, *with_block.end() as u16),
+            without_block: (*without_block.start() as u16, *without_block.end() as u16),
+        }
+    }
+
+    /// The smallest and largest counts either form accepts.
+    pub(crate) fn union(&self) -> (usize, usize) {
+        (
+            self.with_block.0.min(self.without_block.0) as usize,
+            self.with_block.1.max(self.without_block.1) as usize,
+        )
+    }
+
+    /// The range a call with (`block_given`) or without a block accepts.
+    pub(crate) fn range(&self, block_given: bool) -> std::ops::RangeInclusive<usize> {
+        let (min, max) = if block_given {
+            self.with_block
+        } else {
+            self.without_block
+        };
+        min as usize..=max as usize
+    }
 }
 
 impl ParamsInfo {
@@ -1881,6 +1934,7 @@ impl ParamsInfo {
     ) -> Self {
         ParamsInfo {
             native_rest_optional: false,
+            block_arity: None,
             required_num,
             optional_num,
             rest,
@@ -1915,6 +1969,7 @@ impl ParamsInfo {
     pub fn new_attr_writer() -> Self {
         ParamsInfo {
             native_rest_optional: false,
+            block_arity: None,
             required_num: 1,
             optional_num: 0,
             rest: None,
@@ -1942,6 +1997,7 @@ impl ParamsInfo {
         let kw_num = kw_names.len();
         ParamsInfo {
             native_rest_optional: false,
+            block_arity: None,
             required_num: min,
             optional_num: max - min,
             rest: if rest {
@@ -2037,6 +2093,15 @@ impl ParamsInfo {
 
     pub(crate) fn set_native_rest_optional(&mut self) {
         self.native_rest_optional = true;
+    }
+
+    /// See the `block_arity` field.
+    pub(crate) fn block_arity(&self) -> Option<BlockArity> {
+        self.block_arity
+    }
+
+    pub(crate) fn set_block_arity(&mut self, arity: BlockArity) {
+        self.block_arity = Some(arity);
     }
 
     /// Like `is_rest`, but only returns the position when `rest` is

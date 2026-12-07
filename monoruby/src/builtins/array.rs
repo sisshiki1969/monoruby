@@ -154,7 +154,11 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_private_builtin_func(ARRAY_CLASS, "__each_basic?", each_basic, 0);
     globals.define_builtin_func(ARRAY_CLASS, "clear", clear, 0);
-    globals.define_builtin_func_with(ARRAY_CLASS, "fill", fill, 0, 3, false);
+    // `rb_scan_args(argc, argv, block ? "02" : "12", …)` in CRuby.
+    let fill_fid = globals.define_builtin_func_with(ARRAY_CLASS, "fill", fill, 0, 3, false);
+    globals.store[fill_fid]
+        .set_block_arity(0..=2, 1..=3)
+        .unwrap();
     globals.define_builtin_func(ARRAY_CLASS, "drop", drop, 1);
     globals.define_builtin_func_rest(ARRAY_CLASS, "zip", zip);
     // `inject` / `reduce` are Ruby (builtins/array.rb); the `inject(sym)` /

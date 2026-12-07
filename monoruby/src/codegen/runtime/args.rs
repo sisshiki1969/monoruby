@@ -92,6 +92,7 @@ pub(crate) fn set_frame_arguments_simple(
     pos_num: usize,
 ) -> Result<()> {
     let callee_fid = callee_lfp.func_id();
+    set_frame_block_for_arity(globals, callid, callee_fid, callee_lfp, caller_lfp);
 
     positional_simple(vm, globals, callee_fid, src, pos_num, callee_lfp)?;
     let callee = &globals.store[callee_fid];
@@ -150,6 +151,30 @@ pub(crate) fn set_frame_block(caller: &CallSiteInfo, callee_lfp: Lfp, caller_lfp
 }
 
 ///
+/// Store the call's block in the callee frame ahead of the arguments
+/// when *callee_fid*'s accepted count depends on it (`BlockArity`).
+///
+/// The binder reads the frame's block slot to report such a method's
+/// arity error (`fill_positional_args`). The interpreter stores the block
+/// before binding (`vm_handle_arguments`), but JIT code writes it with
+/// the rest of the frame only after the arguments are bound
+/// (`SetupMethodFrame` follows `SetArguments`), so the slot would still
+/// hold whatever the last call left there; the JIT's binding entries
+/// call this first. Any other callee costs the one flag test.
+///
+pub(crate) fn set_frame_block_for_arity(
+    globals: &Globals,
+    callid: CallSiteId,
+    callee_fid: FuncId,
+    callee_lfp: Lfp,
+    caller_lfp: Lfp,
+) {
+    if globals.store[callee_fid].block_arity().is_some() {
+        set_frame_block(&globals.store[callid], callee_lfp, caller_lfp);
+    }
+}
+
+///
 /// Set self and positional arguments for the callee frame.
 ///
 pub(crate) extern "C" fn jit_generic_set_arguments(
@@ -163,6 +188,7 @@ pub(crate) extern "C" fn jit_generic_set_arguments(
     let src = caller_lfp.register_ptr(globals[callid].recv);
     let dst = callee_lfp.register_ptr(SlotId::self_());
     unsafe { *dst = *src };
+    set_frame_block_for_arity(globals, callid, callee_fid, callee_lfp, caller_lfp);
     let res = resolve_lazy_forwarding(vm, globals, callid, callee_lfp, callee_fid, caller_lfp, true)
         .and_then(|done| {
             if done {
@@ -209,6 +235,7 @@ pub(crate) extern "C" fn jit_forwarded_set_arguments(
     let src0 = caller_lfp.register_ptr(globals[callid].recv);
     let dst0 = callee_lfp.register_ptr(SlotId::self_());
     unsafe { *dst0 = *src0 };
+    set_frame_block_for_arity(globals, callid, callee_fid, callee_lfp, caller_lfp);
 
     match forwarded_set_arguments_core(vm, globals, callid, callee_lfp, callee_fid, caller_lfp) {
         Ok(_) => Some(Value::nil()),
@@ -363,8 +390,7 @@ fn lazy_forward_fill(
     for i in (sp + 1)..pos_args {
         buf.push(unsafe { *args_ptr.sub(i) });
     }
-    let dst = callee_lfp.register_ptr(SlotId(1));
-    fill_positional_args1(dst, &globals.store[callee_fid], &buf)?;
+    fill_positional_args1(callee_lfp, &globals.store[callee_fid], &buf)?;
     store_empty_kw_rest(globals, callee_lfp, callee_fid);
     Ok(())
 }
@@ -685,8 +711,7 @@ fn forwarded_set_arguments_core(
         for i in (sp + 1)..pos_args {
             buf.push(unsafe { *args_ptr.sub(i) });
         }
-        let dst = callee_lfp.register_ptr(SlotId(1));
-        fill_positional_args1(dst, &globals.store[callee_fid], &buf)?;
+        fill_positional_args1(callee_lfp, &globals.store[callee_fid], &buf)?;
         store_empty_kw_rest(globals, callee_lfp, callee_fid);
         Ok(())
     } else {
@@ -868,14 +893,12 @@ fn set_callee_frame_arguments(
             && !callee.ruby2_keywords()
         {
             let src = caller_lfp.register_ptr(callsite.args) as *const Value;
-            let dst = callee_lfp.register_ptr(SlotId(1));
-            return fill_positional_args2(dst, callee, src, callsite.pos_num);
+            return fill_positional_args2(callee_lfp, callee, src, callsite.pos_num);
         }
     }
 
     coerce_hash_splat_args(vm, globals, callid, caller_lfp)?;
     let src = caller_lfp.register_ptr(globals[callid].args) as *mut Value;
-    let dst = callee_lfp.register_ptr(SlotId(1));
     let pos_args = globals[callid].pos_num;
 
     // `**nil` forbids keywords: reject any passed keyword up front, before
@@ -994,7 +1017,7 @@ fn set_callee_frame_arguments(
     if let Some(coerced) = coerced {
         let ary = coerced.try_array_ty().unwrap();
         fill_positional_args(
-            dst,
+            callee_lfp,
             &globals[callee_fid],
             ary.as_ref().as_ptr(),
             ary.len(),
@@ -1004,9 +1027,9 @@ fn set_callee_frame_arguments(
         && let Some((ptr, len)) = check_single_arg_expand(splat_pos, pos_args, src, ex)
     {
         // single array argument expansion for blocks
-        fill_positional_args(dst, &globals[callee_fid], ptr, len, true)?;
+        fill_positional_args(callee_lfp, &globals[callee_fid], ptr, len, true)?;
     } else if splat_pos.is_empty() && ex.is_none() {
-        fill_positional_args2(dst, &globals[callee_fid], src, pos_args)?;
+        fill_positional_args2(callee_lfp, &globals[callee_fid], src, pos_args)?;
     } else if pos_args == 1
         && ex.is_none()
         && splat_pos == &[0]
@@ -1016,17 +1039,17 @@ fn set_callee_frame_arguments(
         if r2k_promote && let [head @ .., last] = slice && r2k_hash(*last) {
             if callee_takes_kw {
                 r2k_kw = Some(*last);
-                fill_positional_args1(dst, &globals[callee_fid], head)?;
+                fill_positional_args1(callee_lfp, &globals[callee_fid], head)?;
             } else if callee_r2k {
-                fill_positional_args1(dst, &globals[callee_fid], slice)?;
+                fill_positional_args1(callee_lfp, &globals[callee_fid], slice)?;
             } else {
                 let mut buf: smallvec::SmallVec<[Value; 8]> =
                     smallvec::SmallVec::from_slice(head);
                 buf.push(r2k_unflagged_copy(*last));
-                fill_positional_args1(dst, &globals[callee_fid], &buf)?;
+                fill_positional_args1(callee_lfp, &globals[callee_fid], &buf)?;
             }
         } else {
-            fill_positional_args1(dst, &globals[callee_fid], slice)?;
+            fill_positional_args1(callee_lfp, &globals[callee_fid], slice)?;
         }
     } else {
         // Forwarding (`g(x, ...)` / `super(x, ...)`) and other splat
@@ -1070,7 +1093,7 @@ fn set_callee_frame_arguments(
             }
         }
 
-        fill_positional_args1(dst, &globals[callee_fid], &buf)?;
+        fill_positional_args1(callee_lfp, &globals[callee_fid], &buf)?;
     }
 
     // fill keyword arguments
@@ -1093,13 +1116,11 @@ pub(crate) fn positional_invoker(
     upward: bool,
     ex: Option<Value>,
 ) -> Result<()> {
-    let dst = callee_lfp.register_ptr(SlotId(1));
-
     // single array argument expansion for blocks
     if callee.single_arg_expand()
         && let Some((ptr, len)) = check_single_arg_expand(&vec![], pos_args, args, ex)
     {
-        return fill_positional_args(dst, callee, ptr, len, true);
+        return fill_positional_args(callee_lfp, callee, ptr, len, true);
     }
     if let Some(ex) = ex {
         let mut buf: Vec<Value> = unsafe {
@@ -1115,9 +1136,9 @@ pub(crate) fn positional_invoker(
             }
         };
         buf.push(ex);
-        fill_positional_args1(dst, callee, &buf)
+        fill_positional_args1(callee_lfp, callee, &buf)
     } else {
-        fill_positional_args(dst, callee, args, pos_args, upward)
+        fill_positional_args(callee_lfp, callee, args, pos_args, upward)
     }
 }
 
@@ -1161,26 +1182,35 @@ pub(crate) fn bind_variadic_native(
     true
 }
 
-fn fill_positional_args1(dst: *mut Option<Value>, callee: &FuncInfo, buf: &[Value]) -> Result<()> {
-    fill_positional_args(dst, callee, buf.as_ptr(), buf.len(), true)
+fn fill_positional_args1(callee_lfp: Lfp, callee: &FuncInfo, buf: &[Value]) -> Result<()> {
+    fill_positional_args(callee_lfp, callee, buf.as_ptr(), buf.len(), true)
 }
 
 fn fill_positional_args2(
-    dst: *mut Option<Value>,
+    callee_lfp: Lfp,
     callee: &FuncInfo,
     ptr: *const Value,
     len: usize,
 ) -> Result<()> {
-    fill_positional_args(dst, callee, ptr, len, false)
+    fill_positional_args(callee_lfp, callee, ptr, len, false)
 }
 
+///
+/// Bind `buf_len` positional values at `buf_ptr` to the parameters of
+/// *callee*, whose frame is *callee_lfp*.
+///
+/// The frame's block slot must already hold the call's block, as every
+/// caller arranges: an arity error of a method with a block-dependent
+/// arity (`BlockArity`) reads it to pick the range it reports.
+///
 fn fill_positional_args(
-    dst: *mut Option<Value>,
+    callee_lfp: Lfp,
     callee: &FuncInfo,
     buf_ptr: *const Value,
     buf_len: usize,
     upward: bool,
 ) -> Result<()> {
+    let dst = callee_lfp.register_ptr(SlotId(1));
     fn fill(dst: *mut Option<Value>, start: usize, end: usize, val: Option<Value>) {
         unsafe { std::slice::from_raw_parts_mut(dst.sub(end).add(1), end - start).fill(val) }
     }
@@ -1243,11 +1273,11 @@ fn fill_positional_args(
     }
     if !is_block_style && (buf_len < min_args || (buf_len > max_args && !callee.is_explicit_rest()))
     {
-        return Err(wrong_number_of_arg_with_kw(
-            callee,
-            buf_len,
-            min_args..=max_args,
-        ));
+        let range = match callee.block_arity() {
+            Some(arity) => arity.range(callee_lfp.block().is_some()),
+            None => min_args..=max_args,
+        };
+        return Err(wrong_number_of_arg_with_kw(callee, buf_len, range));
     }
 
     let opt_pos = callee.req_num();
@@ -1356,7 +1386,6 @@ fn positional_simple(
     pos_num: usize,
     callee_lfp: Lfp,
 ) -> Result<()> {
-    let dst = callee_lfp.register_ptr(SlotId(1));
     let pos_args = pos_num;
 
     // Block auto-splat: a single non-Array argument to a multi-param block
@@ -1368,7 +1397,7 @@ fn positional_simple(
         if let Some(coerced) = block_arg_to_ary(vm, globals, unsafe { *src })? {
             let ary = coerced.try_array_ty().unwrap();
             return fill_positional_args(
-                dst,
+                callee_lfp,
                 &globals.store[callee_fid],
                 ary.as_ref().as_ptr(),
                 ary.len(),
@@ -1382,16 +1411,15 @@ fn positional_simple(
     if callee.single_arg_expand()
         && let Some((ptr, len)) = check_single_arg_expand(&[], pos_args, src, None)
     {
-        return fill_positional_args(dst, callee, ptr, len, true);
+        return fill_positional_args(callee_lfp, callee, ptr, len, true);
     }
 
-    fill_positional_args2(dst, callee, src, pos_args)
+    fill_positional_args2(callee_lfp, callee, src, pos_args)
 }
 
 fn positional_send_splat(callee: &FuncInfo, src: *const Value, callee_lfp: Lfp) -> Result<()> {
-    let dst = callee_lfp.register_ptr(SlotId(1));
     let ary = unsafe { *src }.try_array_ty().unwrap();
-    fill_positional_args1(dst, callee, ary[1..].as_ref())
+    fill_positional_args1(callee_lfp, callee, ary[1..].as_ref())
 }
 
 ///
@@ -1799,8 +1827,7 @@ fn invoker_arguments_inner(
         && !info.forbid_keyword()
         && !info.single_arg_expand()
     {
-        let dst = callee_lfp.register_ptr(SlotId(1));
-        fill_positional_args(dst, info, args, arg_num, upward)?;
+        fill_positional_args(callee_lfp, info, args, arg_num, upward)?;
         return Ok(Value::nil());
     }
 

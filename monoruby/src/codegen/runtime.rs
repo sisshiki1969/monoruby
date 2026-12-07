@@ -2691,11 +2691,12 @@ pub(super) extern "C" fn vm_handle_arguments(
     callee_lfp: Lfp,
     callid: CallSiteId,
 ) -> Option<Value> {
+    // The block goes in first: the binder reads it to report the arity
+    // error of a method whose accepted count depends on the block
+    // (`BlockArity`).
+    set_frame_block(&globals.store[callid], callee_lfp, caller_lfp);
     match set_frame_arguments(vm, globals, callee_lfp, caller_lfp, callid) {
-        Ok(_) => {
-            set_frame_block(&globals.store[callid], callee_lfp, caller_lfp);
-            Some(Value::nil())
-        }
+        Ok(_) => Some(Value::nil()),
         Err(mut err) => {
             err.push_callee_trace(&globals.store, callee_lfp.func_id());
             vm.set_error(err);
@@ -2711,6 +2712,13 @@ pub(super) extern "C" fn jit_handle_arguments_no_block(
     callee_lfp: Lfp,
     callid: CallSiteId,
 ) -> Option<Value> {
+    args::set_frame_block_for_arity(
+        globals,
+        callid,
+        callee_lfp.func_id(),
+        callee_lfp,
+        caller_lfp,
+    );
     match set_frame_arguments(vm, globals, callee_lfp, caller_lfp, callid) {
         Ok(_) => Some(Value::nil()),
         Err(mut err) => {
@@ -2856,6 +2864,13 @@ pub(super) extern "C" fn jit_handle_arguments_no_block_for_send_splat(
         return None;
     }
     let src = caller_lfp.register_ptr(globals.store[callid].args) as _;
+    args::set_frame_block_for_arity(
+        globals,
+        callid,
+        callee_lfp.func_id(),
+        callee_lfp,
+        caller_lfp,
+    );
     match set_frame_arguments_send_splat(globals, callee_lfp, src) {
         Ok(_) => Some(Value::nil()),
         Err(err) => {

@@ -86,8 +86,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func_rest(STRING_CLASS, "rstrip!", rstrip_);
     globals.define_builtin_func_rest(STRING_CLASS, "lstrip", lstrip);
     globals.define_builtin_func_rest(STRING_CLASS, "lstrip!", lstrip_);
-    globals.define_builtin_func_with(STRING_CLASS, "sub", sub, 1, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "sub!", sub_, 1, 2, false);
+    // `rb_check_arity(argc, rb_block_given_p() ? 1 : 2, 2)` in CRuby.
+    for (name, func) in [("sub", sub as BuiltinFn), ("sub!", sub_)] {
+        let fid = globals.define_builtin_func_with(STRING_CLASS, name, func, 1, 2, false);
+        globals.store[fid].set_block_arity(1..=2, 2..=2).unwrap();
+    }
     globals.define_builtin_func_with(STRING_CLASS, "gsub", gsub, 1, 2, false);
     globals.define_builtin_func_with(STRING_CLASS, "gsub!", gsub_, 1, 2, false);
     globals.define_builtin_func(STRING_CLASS, "scan", scan, 1);
@@ -5086,9 +5089,6 @@ fn sub_main(
     check_string_pattern_valid(lfp.arg(0))?;
     check_pattern_encoding_compat(&self_val.as_rstring_inner(), lfp.arg(0), globals)?;
     if let Some(arg1) = lfp.try_arg(1) {
-        if lfp.block().is_some() {
-            eprintln!("warning: default value argument supersedes block");
-        }
         if arg1.try_hash_ty().is_some() {
             let (subject, view) = pattern_subject(globals, self_val, lfp.arg(0))?;
             let res =
@@ -5776,9 +5776,6 @@ fn gsub_main(
     let self_enc = self_val.as_rstring_inner().encoding();
     let self_mapped = self_val.as_rstring_inner().needs_byte_mapping();
     if let Some(arg1) = lfp.try_arg(1) {
-        if lfp.block().is_some() {
-            eprintln!("warning: default value argument supersedes block");
-        }
         if arg1.try_hash_ty().is_some() {
             // Hash form: a miss runs the hash's `default` (a default
             // proc, or a redefinition), which may mutate the receiver,
