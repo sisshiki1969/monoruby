@@ -74,3 +74,26 @@ fn rb_warn_propagates_an_exception_from_warning_warn() {
         "##,
     );
 }
+
+/// Before `builtins/kernel.rb` has defined `Kernel#__rb_warn`, a runtime
+/// warning goes straight to `$stderr` (monoruby only: CRuby has no such
+/// window to test).
+#[test]
+fn rb_warn_before_the_ruby_helper_exists_writes_to_stderr() {
+    let v = run_test_no_result_check(
+        r##"
+        module Kernel
+          alias_method :__rb_warn_saved, :__rb_warn
+          remove_method :__rb_warn
+        end
+        def Warning.warn(*) = raise("Warning.warn must not be called")
+        out = Object.new
+        def out.write(s) = ($got = s)
+        $stderr = out
+        [1].none?(1) {}
+        $stderr = STDERR
+        $got.match?(/\A.*:\d+: warning: given block not used\n\z/)
+        "##,
+    );
+    assert!(v.as_bool());
+}
