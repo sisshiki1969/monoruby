@@ -12,8 +12,12 @@
 #      trees build.rs installed (builtins, stdlib, stubs), the extensions,
 #      and the shared libraries they need (glibc, libgcc), with a launcher,
 #   3. packs that tree into OUT_DIR/site/monoruby.bundle (+ an index), and
-#   4. puts the page and unkernel's browser files (from npm, the version
-#      in UNKERNEL_VERSION) next to it.
+#   4. puts the page, its examples and unkernel's browser files (from npm,
+#      the version in UNKERNEL_VERSION) next to it, and
+#   5. unless DOOM=0, fetches what the Doom example runs, DOOM Ruby
+#      (github.com/khasinski/doom at DOOM_COMMIT, GPL-2.0) and Freedoom's
+#      levels (FREEDOOM_VERSION, BSD), and packs them as a second bundle,
+#      which the page downloads when that example first runs.
 #
 # Serve OUT_DIR/site with samples/web/serve.mjs. See README.md.
 set -euo pipefail
@@ -22,6 +26,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 out="${1:-$repo/target/web}"
 unkernel="${UNKERNEL_VERSION:-0.3.0-261207-8a09fc1}"
+doom_commit="${DOOM_COMMIT:-89c9252980663a00b6f12484ccb4cb559ac79e17}"
+freedoom="${FREEDOOM_VERSION:-0.13.0}"
 target=aarch64-unknown-linux-gnu
 
 say() { printf '\033[1;34m[web]\033[0m %s\n' "$*"; }
@@ -138,6 +144,37 @@ dist="$out/npm/node_modules/unkernel/dist"
 mkdir -p "$out/site/unkernel"
 cp -R "$dist/web.mjs" "$dist/_chunks" "$dist/unkernel.wasm" "$out/site/unkernel/"
 cp "$here/index.html" "$out/site/index.html"
+# The examples the page fetches: its own, and two of the repository's
+# benchmarks as they stand.
+mkdir -p "$out/site/examples"
+cp "$here"/examples/*.rb benchmark/so_mandelbrot.rb benchmark/app_aobench.rb "$out/site/examples/"
+
+# ---- 5. Doom ----------------------------------------------------------
+# Kept in OUT_DIR/doom between runs: 24 MB of download the first time.
+if [ "${DOOM:-1}" != 0 ]; then
+  need git "for DOOM Ruby; DOOM=0 leaves the Doom example out"
+  doom="$out/doom"
+  mkdir -p "$doom/tree"
+  if [ "$(cat "$doom/commit" 2> /dev/null)" != "$doom_commit" ]; then
+    say "fetching DOOM Ruby ($doom_commit)"
+    rm -rf "$doom/src" "$doom/tree/lib"
+    git init -q "$doom/src"
+    git -C "$doom/src" fetch -q --depth 1 https://github.com/khasinski/doom.git "$doom_commit"
+    git -C "$doom/src" checkout -q FETCH_HEAD
+    cp -R "$doom/src/lib" "$doom/tree/lib"
+    cp "$doom/src/LICENSE" "$doom/tree/LICENSE-doom-ruby"
+    echo "$doom_commit" > "$doom/commit"
+  fi
+  if [ "$(cat "$doom/freedoom" 2> /dev/null)" != "$freedoom" ]; then
+    say "fetching Freedoom $freedoom"
+    node "$here/freedoom.mjs" "$freedoom" "$doom/freedoom-$freedoom" freedoom1.wad COPYING.txt
+    cp "$doom/freedoom-$freedoom/freedoom1.wad" "$doom/tree/freedoom1.wad"
+    cp "$doom/freedoom-$freedoom/COPYING.txt" "$doom/tree/COPYING-freedoom.txt"
+    echo "$freedoom" > "$doom/freedoom"
+  fi
+  say "packing $out/site/doom.bundle"
+  node "$here/pack.mjs" "$doom/tree" "$out/site" doom
+fi
 
 say "done: $(du -sh "$out/site" | cut -f1) in $out/site"
 echo
