@@ -150,7 +150,7 @@ code and 263 in the collector, which ran for the vectors it allocates.
 | `MONORUBY_PROF` | Comma list of `cpu`, `alloc`, `malloc`, or `all` | (off) |
 | `MONORUBY_PROF_OUT` | Write `PREFIX.txt`, `PREFIX.html` and `PREFIX.{cpu,alloc,malloc}.folded` | report on stderr, nothing else |
 | `MONORUBY_PROF_INLINE` | `1`: show callees the JIT inlined without a frame as frames of their own, marked `[inlined]` | (off: counted as the method they were inlined into) |
-| `MONORUBY_PROF_CLOCK` | `wall`: the main thread's wall clock, at a high resolution. `cpu`: each Ruby thread's own CPU time (worker threads included), at the kernel tick's resolution (often 4 ms) | `wall` |
+| `MONORUBY_PROF_CLOCK` | `wall`: each Ruby thread's wall clock while it runs, at a high resolution, and every wait (for the GVL, blocked, parked) recorded whole. `cpu`: each Ruby thread's own CPU time, at the kernel tick's resolution (often 4 ms), without waits | `wall` |
 | `MONORUBY_PROF_HZ` | Sampling rate | 1000 |
 | `MONORUBY_PROF_ALLOC_EVERY` | Record the stack of every N-th object allocation (the counts are exact regardless) | 64 |
 | `MONORUBY_PROF_MALLOC_EVERY` | Record the stacks of every N-th `malloc` | 64 |
@@ -166,13 +166,20 @@ code and 263 in the collector, which ran for the vectors it allocates.
   writes nothing either.
 - **`cpu` is Linux only**, and a `prof` build has so far been tried on Linux
   only (x86-64, and aarch64 under qemu); the other modes do not depend on the
-  OS. The wall clock samples the main thread; use `MONORUBY_PROF_CLOCK=cpu`
-  for a program whose work is on other threads.
-- **Several threads**: every record knows the thread it was made on. The
-  report ends with a *threads* table (samples by tier, objects, `malloc`s
-  per thread), and the page gets a thread menu at the top, which narrows
-  every tab and the time line to one thread, a **Threads** tab, and
-  *Threads as roots* in the flame graph.
+  OS.
+- **Several threads**: every thread that runs Ruby is sampled, and every
+  record knows the thread it was made on. The report ends with a *threads*
+  table (samples by tier, objects, `malloc`s per thread), and the page
+  gets a thread menu at the top, which narrows every tab and the time line
+  to one thread, a **Threads** tab with a lane per thread across the run,
+  and *Threads as roots* in the flame graph.
+- **Waits**: on the wall clock a thread that waits is not sampled; the
+  wait is recorded whole instead, as one of five kinds: waiting for the
+  GVL, a blocking call without it, `sleep` / `Queue` / `Mutex`,
+  `Thread#join`, IO. The report has a *waits* section, the waits count in
+  the time line and the flame graph as tiers of their own, and the
+  *Waits* button at the top of the page hides them. Where a server's
+  worker threads spend their time waiting for each other shows up there.
 - **`SIGPROF` belongs to the profiler** while `cpu` is on: a Ruby
   `trap("PROF")` would replace its handler.
 - The profiler complements the older measurement features rather than

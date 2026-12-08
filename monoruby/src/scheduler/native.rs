@@ -274,7 +274,11 @@ pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
         publish_main_exec(vm);
     }
     release();
+    #[cfg(feature = "prof")]
+    let wait = crate::prof::wait_begin();
     let r = f();
+    #[cfg(feature = "prof")]
+    crate::prof::wait_end(wait, crate::prof::Wait::Blocking);
     acquire(cur);
     let inner = &mut *cur;
     inner.state = ThreadState::Runnable;
@@ -627,9 +631,20 @@ fn park(
         Some(std::io::Error::from_raw_os_error(libc::EINTR))
     } else {
         release();
+        #[cfg(feature = "prof")]
+        let wait = crate::prof::wait_begin();
         // SAFETY: pfds is a valid array of pollfd for the duration of the call.
         let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout_ms) };
         let err = (ret < 0).then(std::io::Error::last_os_error);
+        #[cfg(feature = "prof")]
+        crate::prof::wait_end(
+            wait,
+            match state {
+                ThreadState::Joining => crate::prof::Wait::Join,
+                ThreadState::IoWaiting => crate::prof::Wait::Io,
+                _ => crate::prof::Wait::Sleep,
+            },
+        );
         acquire(cur);
         err
     };
