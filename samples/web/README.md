@@ -25,21 +25,26 @@ node samples/web/serve.mjs  # http://127.0.0.1:8765/
 
 `setup.sh` builds monoruby for aarch64 Linux (about four minutes the first
 time), downloads unkernel from npm (the version in `UNKERNEL_VERSION`,
-pinned in the script; a prerelease, so expect to move it), and writes a
-static site of about 55 MB (about 20 MB over the wire with gzip):
+pinned in the script; a prerelease, so expect to move it) and what the Doom
+example runs (below; `DOOM=0` leaves it out), and writes a static site of
+about 83 MB (about 30 MB over the wire with gzip; 55 MB and 20 MB without
+Doom):
 
 | File | |
 | --- | --- |
 | `index.html` | [the page](index.html): an editor with examples, Run / Stop, the output |
 | `monoruby.bundle`, `monoruby.index.json` | the monoruby tree as one file plus an index ([pack.mjs](pack.mjs)) |
 | `unkernel/` | unkernel's browser SDK and `unkernel.wasm`, the kernel |
+| `examples/` | the longer examples: [this directory's](examples), and `benchmark/so_mandelbrot.rb` and `benchmark/app_aobench.rb` as they stand |
+| `doom.bundle`, `doom.index.json` | DOOM Ruby and a Freedoom WAD, fetched by the page when the Doom example first runs |
 
 Any static file server can serve it; [serve.mjs](serve.mjs) is one with
 nothing to install. The browser needs WebAssembly JSPI: Chrome or Edge 137+,
 Firefox 153+, Safari 27+.
 
 [smoke.mjs](smoke.mjs) runs every example of the page in headless Chromium
-and fails unless each exits 0 (it needs the `playwright` package):
+and fails unless each exits 0 (it needs the `playwright` package; about two
+minutes, most of them aobench):
 
 ```sh
 node samples/web/smoke.mjs
@@ -72,10 +77,54 @@ spawns `/opt/monoruby/monoruby main.rb` on pipes, appending what arrives on
 stdout and stderr to the output.
 
 Standard output that starts as a binary Netpbm image (`P4`, `P5` or `P6`)
-is drawn on a canvas instead, row by row as the bytes arrive. That is what
-the "Mandelbrot (image)" example relies on: it is `benchmark/so_mandelbrot.rb`
-as it stands, which prints a 600 × 600 PBM bitmap (about 2 s here, start
-included).
+is drawn on a canvas instead, row by row as the bytes arrive. Three
+examples rely on that (times in headless Chromium, start included):
+
+| Example | Program | Output | Time |
+| --- | --- | --- | ---: |
+| Mandelbrot in color | [examples/mandelbrot_color.rb](examples/mandelbrot_color.rb) | 600 × 400 PPM | 2.3 s |
+| Mandelbrot, so_mandelbrot | `benchmark/so_mandelbrot.rb`, as it stands | 600 × 600 PBM | 2.3 s |
+| aobench | `benchmark/app_aobench.rb`, as it stands | 256 × 256 PPM | 74 s |
+
+aobench takes 2.5 s natively: it is all `Vec.new`, `rand` and `Math.sqrt`,
+the kind of code the emulator is slowest on (see below). Its rows appear as
+they are rendered.
+
+Standard output that starts as a BMP image (uncompressed; 8 bits a pixel
+with a palette, or 24 or 32) is drawn too, and every further BMP replaces
+the one before, so a program that keeps writing them is animated. With an
+example marked `keys` in the page, standard input stays open, and the keys
+pressed while the image has the focus arrive on it as lines: `+KeyW` when a
+key goes down and `-KeyW` when it comes up, in the names of the browser's
+`KeyboardEvent.code`.
+
+### Doom
+
+Those two together are enough of a display and a keyboard for
+[DOOM Ruby](https://github.com/khasinski/doom), a port of the 1993 engine
+to plain Ruby (software renderer, game simulation and all). On a desktop
+its front end is a Gosu window; [examples/doom.rb](examples/doom.rb) is a
+front end for this page instead, about 200 lines: it reads the key lines,
+hands the engine one `Ticcmd` per tic at 35 tics a second, and writes each
+320 × 240 frame as an 8-bit BMP (`framebuffer.pack("C*")` behind a header
+that carries the WAD's palette). There is no sound, menu, automap or
+intermission screen; a finished level goes straight to the next.
+
+`setup.sh` fetches the engine from GitHub at a pinned commit
+(`DOOM_COMMIT`) and the levels and graphics from the
+[Freedoom](https://freedoom.github.io) release (`FREEDOOM_VERSION`,
+`freedoom1.wad`, 29 MB; [freedoom.mjs](freedoom.mjs) takes it out of the
+zip), and packs both as `doom.bundle`, which the page mounts at `/opt/doom`
+the first time the example runs, with both licenses next to them.
+`DOOM=0 samples/web/setup.sh` skips all of it; running the example then
+fails with a line that says so.
+
+In headless Chromium the level loads in about 5 s and the first frames take
+half a second each while monoruby's JIT compiles the renderer (the compiler
+is emulated too); after about 15 s it settles at 10 to 12 frames a second.
+Natively the same front end runs at the engine's 35. Per frame, under
+unkernel in Node: 83 ms in the renderer (3.6 ms natively), 19 ms packing and
+writing the frame, 3.3 ms a tic.
 
 ## What to expect
 
@@ -105,6 +154,10 @@ guest, so only the standard library and what monoruby vendors).
 
 ## Licenses
 
-Nothing of unkernel is checked in: `setup.sh` downloads it. If you publish
-the generated site, note that `unkernel.wasm` is a Linux kernel (GPL-2.0)
-and `glibc/` is LGPL, so the page needs to say where their sources are.
+Nothing of unkernel, DOOM Ruby or Freedoom is checked in: `setup.sh`
+downloads them. If you publish the generated site, note that `unkernel.wasm`
+is a Linux kernel (GPL-2.0), `glibc/` is LGPL and DOOM Ruby is GPL-2.0, so
+the page needs to say where their sources are, and that Freedoom's license
+(BSD, `COPYING.txt` in its release) asks for its copyright notice to go
+with the WAD. "Doom" is a trademark of id Software; no part of the original
+game's data is used.

@@ -4,12 +4,16 @@
 //
 // Starts serve.mjs on a free port, opens the page, runs each example with
 // the JIT and one again with --no-jit, and fails unless each exits 0
-// with some output (for an image: every row drawn, and not blank). With
-// SCREENSHOT=file.png it saves the page showing the image example. Needs
-// the `playwright` package (resolved the CommonJS way, so a global install
-// on NODE_PATH does) and its Chromium.
+// with some output (for an image: every row or a frame drawn, and not
+// blank). An example that takes keys runs without a keyboard, which the
+// Doom one answers with a short walk; it is skipped if setup.sh left it
+// out (DOOM=0). With SCREENSHOT=DIR it saves the page after each image
+// example as DIR/<example>.png. Needs the `playwright` package (resolved
+// the CommonJS way, so a global install on NODE_PATH does) and its
+// Chromium.
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
+import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,6 +44,7 @@ try {
   const error = await page.evaluate(() => window.monoruby.error);
   if (error) throw new Error(`the page did not start: ${error}`);
   console.log(await page.textContent("#status"));
+  await page.evaluate(() => { window.monoruby.noKeys = true; });
 
   const run = async (label) => {
     await page.click("#run");
@@ -56,18 +61,24 @@ try {
         return { dark, pixels: data.length / 4 };
       });
     }
-    const produced = last.image
-      ? last.image.rows === last.image.height && ink.dark > 0 && ink.dark < ink.pixels
-      : (last.output ?? "").trim() !== "";
+    const drawn = last.image && (last.image.frames ?? 0) + (last.image.rows === last.image.height ? 1 : 0) > 0;
+    const produced = last.image ? drawn && ink.dark > 0 && ink.dark < ink.pixels : (last.output ?? "").trim() !== "";
     const ok = last.end?.type === "exit" && last.end.code === 0 && produced;
     if (!ok) failed++;
     console.log(`\n== ${label}: ${ok ? "ok" : "FAILED"} (${await page.textContent("#status")})`);
     if (last.image) console.log(`${JSON.stringify(last.image)}, ${ink.dark} of ${ink.pixels} pixels dark`);
     console.log((last.output ?? last.error).trimEnd());
-    if (last.image && process.env.SCREENSHOT) await page.screenshot({ path: process.env.SCREENSHOT, fullPage: true });
+    if (last.image && process.env.SCREENSHOT) {
+      const file = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") + ".png";
+      await page.screenshot({ path: path.join(process.env.SCREENSHOT, file), fullPage: true });
+    }
   };
   const examples = await page.$$eval("#example option", (options) => options.map((o) => o.value));
   for (const name of examples) {
+    if (name.startsWith("Doom") && !fs.existsSync(path.join(site, "doom.bundle"))) {
+      console.log(`\n== ${name}: skipped (no doom.bundle)`);
+      continue;
+    }
     await page.selectOption("#example", name);
     await run(name);
   }

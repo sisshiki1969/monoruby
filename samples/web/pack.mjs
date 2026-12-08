@@ -1,17 +1,17 @@
 // Pack a directory into one file the page can fetch:
 //
-//   node pack.mjs TREE OUT_DIR
+//   node pack.mjs TREE OUT_DIR [NAME]
 //
-// writes OUT_DIR/monoruby.bundle (every file's bytes, back to back) and
-// OUT_DIR/monoruby.index.json ([path, offset, size, mode] per file, and
-// [path, target] per symbolic link). The page slices the bundle into an
-// in-memory file system (index.html).
+// writes OUT_DIR/NAME.bundle (every file's bytes, back to back) and
+// OUT_DIR/NAME.index.json ([path, offset, size, mode] per file, and
+// [path, target] per symbolic link); NAME is "monoruby" unless given. The
+// page slices the bundle into an in-memory file system (index.html).
 import fs from "node:fs";
 import path from "node:path";
 
-const [tree, outDir] = process.argv.slice(2);
+const [tree, outDir, name = "monoruby"] = process.argv.slice(2);
 if (!tree || !outDir) {
-  console.error("usage: node pack.mjs TREE OUT_DIR");
+  console.error("usage: node pack.mjs TREE OUT_DIR [NAME]");
   process.exit(1);
 }
 
@@ -39,6 +39,6 @@ const walk = (dir) => {
 walk(tree);
 
 fs.mkdirSync(outDir, { recursive: true });
-fs.writeFileSync(path.join(outDir, "monoruby.bundle"), Buffer.concat(chunks));
-fs.writeFileSync(path.join(outDir, "monoruby.index.json"), JSON.stringify({ files, links }));
+fs.writeFileSync(path.join(outDir, `${name}.bundle`), Buffer.concat(chunks));
+fs.writeFileSync(path.join(outDir, `${name}.index.json`), JSON.stringify({ files, links }));
 console.log(`${files.length} files, ${links.length} links, ${(offset / 2 ** 20).toFixed(1)} MiB`);
