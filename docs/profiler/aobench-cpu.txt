@@ -1,8 +1,8 @@
 
-==================== monoruby prof (3.293 s) ====================
+==================== monoruby prof (3.091 s) ====================
 
----- CPU: 3193 samples, main thread's wall clock at 1000 Hz ----
-sampled run: 3.195 s wall, 3.181 s CPU; one sample = 1.001 ms (effective 999 Hz)
+---- CPU: 3051 samples, each Ruby thread's wall clock at 1000 Hz ----
+sampled run: 3.051 s wall, 3.048 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
   # Every sample is in exactly one tier: the runtime phase its thread was in
@@ -10,14 +10,14 @@ where the time went
   # where its PC was (a JIT unit's code, the VM's code, other JIT memory, or
   # Rust / libc code).
   tier                                 samples       %
-  JIT code                                1961   61.4%
-  VM interpreter                             1    0.0%
-  JIT stubs / invokers / wrappers          174    5.4%
-  builtins / runtime (Rust, libc)          710   22.2%
-  GC                                       311    9.7%
-  JIT compile                               25    0.8%
-  parse / bytecodegen                        1    0.0%
-  malloc / free                             10    0.3%
+  JIT code                                1925   63.1%
+  VM interpreter                             6    0.2%
+  JIT stubs / invokers / wrappers          132    4.3%
+  builtins / runtime (Rust, libc)          898   29.4%
+  GC                                        53    1.7%
+  JIT compile                               23    0.8%
+  malloc / free                             13    0.4%
+  outside Ruby (no Ruby frame)               1    0.0%
 
 methods by self time (top 30)
   # self: samples whose newest Ruby frame is the method: its own code and the
@@ -28,54 +28,49 @@ methods by self time (top 30)
   #   JIT compile, parse, malloc / free, the profiler).
   # A frameless-inlined callee has no frame: it counts as the method it was inlined into (MONORUBY_PROF_INLINE=1 tells them apart).
      self      %   total      %    jit    vm  stub native    gc  comp parse mallc  prof  method
-     1347  42.2%    1348  42.2%    974     0    97     12   263     0     0     1     0  Sphere#intersect (app_aobench.rb:75)
-      970  30.4%    2869  89.9%    547     0    28    395     0     0     0     0     0  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
-      380  11.9%     380  11.9%    321     0    21      0    37     1     0     0     0  Plane#intersect (app_aobench.rb:106)
-      234   7.3%     234   7.3%      0     0    19    215     0     0     0     0     0  Kernel#rand (native)
-       57   1.8%    3192 100.0%     47     0     0      0    10     0     0     0     0  Integer#times (integer.rb:20)
-       37   1.2%    3084  96.6%     27     0     2      0     0     8     0     0     0  block (4 levels) in Scene#render (app_aobench.rb:244)
-       35   1.1%      35   1.1%     25     0     4      4     0     1     0     1     0  Object#otherBasis (app_aobench.rb:162)
-       34   1.1%      74   2.3%      0     1     0     30     0     0     0     3     0  Kernel#print (native)
-       24   0.8%      40   1.3%      0     0     0     24     0     0     0     0     0  IO#print (native)
-       16   0.5%      16   0.5%      0     0     2     11     0     0     0     3     0  IO#write (native)
-       15   0.5%    3183  99.7%      4     0     0      7     0     4     0     0     0  block (2 levels) in Scene#render (app_aobench.rb:239)
-       11   0.3%      15   0.5%      1     0     0      8     0     2     0     0     0  Class#new (class.rb:17)
-       10   0.3%    2915  91.3%      9     0     0      0     0     1     0     0     0  block in Scene#ambient_occlusion (app_aobench.rb:204)
-        9   0.3%    2982  93.4%      5     0     1      0     0     2     0     1     0  Scene#ambient_occlusion (app_aobench.rb:192)
-        4   0.1%    3192 100.0%      0     0     0      0     0     4     0     0     0  block in Scene#render (app_aobench.rb:238)
+     1149  37.7%    1149  37.7%    956     0    70     91    32     0     0     0     0  Sphere#intersect (app_aobench.rb:75)
+     1066  34.9%    2719  89.1%    541     0    18    493    13     1     0     0     0  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
+      330  10.8%     330  10.8%    300     0    24      2     4     0     0     0     0  Plane#intersect (app_aobench.rb:106)
+      232   7.6%     232   7.6%      3     0    12    217     0     0     0     0     0  Kernel#rand (native)
+       50   1.6%    2937  96.3%     29     1     2      7     2     8     0     1     0  block (4 levels) in Scene#render (app_aobench.rb:244)
+       48   1.6%    3050 100.0%     46     1     0      0     1     0     0     0     0  Integer#times (integer.rb:21)
+       47   1.5%      76   2.5%      0     3     0     44     0     0     0     0     0  Kernel#print (native)
+       33   1.1%      33   1.1%     21     0     5      4     1     1     0     1     0  Object#otherBasis (app_aobench.rb:162)
+       29   1.0%      29   1.0%      0     1     1     19     0     0     0     8     0  IO#write (native)
+       18   0.6%    3041  99.7%      8     0     0      7     0     2     0     1     0  block (2 levels) in Scene#render (app_aobench.rb:239)
+       13   0.4%    2828  92.7%     10     0     0      0     0     2     0     1     0  Scene#ambient_occlusion (app_aobench.rb:192)
+        9   0.3%      15   0.5%      2     0     0      6     0     0     0     1     0  Class#new (class.rb:17)
+        7   0.2%    3050 100.0%      0     0     0      0     0     7     0     0     0  block in Scene#render (app_aobench.rb:238)
+        6   0.2%       6   0.2%      0     0     0      6     0     0     0     0     0  Array#__init_fill (native)
+        6   0.2%    2756  90.3%      5     0     0      0     0     1     0     0     0  block in Scene#ambient_occlusion (app_aobench.rb:204)
+        5   0.2%    2943  96.5%      4     0     0      0     0     1     0     0     0  block (3 levels) in Scene#render (app_aobench.rb:243)
         2   0.1%       2   0.1%      0     0     0      2     0     0     0     0     0  Integer#chr (native)
-        2   0.1%       2   0.1%      0     0     0      2     0     0     0     0     0  Array#__init_fill (native)
-        2   0.1%       4   0.1%      1     0     0      0     1     0     0     0     0  Array#initialize (array.rb:43)
-        2   0.1%    3090  96.8%      0     0     0      0     0     2     0     0     0  block (3 levels) in Scene#render (app_aobench.rb:243)
-        1   0.0%       0   0.0%      0     0     0      0     0     0     1     0     0  <no ruby frame>
-        1   0.0%       1   0.0%      0     0     0      0     0     0     0     1     0  Vec#vsub (app_aobench.rb:36)
+        1   0.0%       0   0.0%      0     0     0      0     0     0     0     0     0  <no ruby frame>
 
 methods by total time (top 30)
   # Samples with the method anywhere on the Ruby stack: the method and
   # everything it called. A recursive method is counted once per sample.
     total      %  method
-     3192 100.0%  Integer#times (integer.rb:20)
-     3192 100.0%  <main> (app_aobench.rb:1)
-     3192 100.0%  Scene#render (app_aobench.rb:236)
-     3192 100.0%  block in Scene#render (app_aobench.rb:238)
-     3183  99.7%  block (2 levels) in Scene#render (app_aobench.rb:239)
-     3090  96.8%  block (3 levels) in Scene#render (app_aobench.rb:243)
-     3084  96.6%  block (4 levels) in Scene#render (app_aobench.rb:244)
-     2982  93.4%  Scene#ambient_occlusion (app_aobench.rb:192)
-     2915  91.3%  block in Scene#ambient_occlusion (app_aobench.rb:204)
-     2869  89.9%  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
-     1348  42.2%  Sphere#intersect (app_aobench.rb:75)
-      380  11.9%  Plane#intersect (app_aobench.rb:106)
-      234   7.3%  Kernel#rand (native)
-       74   2.3%  Kernel#print (native)
-       40   1.3%  IO#print (native)
-       35   1.1%  Object#otherBasis (app_aobench.rb:162)
-       16   0.5%  IO#write (native)
+     3050 100.0%  Integer#times (integer.rb:21)
+     3050 100.0%  <main> (app_aobench.rb:1)
+     3050 100.0%  Scene#render (app_aobench.rb:236)
+     3050 100.0%  block in Scene#render (app_aobench.rb:238)
+     3041  99.7%  block (2 levels) in Scene#render (app_aobench.rb:239)
+     2943  96.5%  block (3 levels) in Scene#render (app_aobench.rb:243)
+     2937  96.3%  block (4 levels) in Scene#render (app_aobench.rb:244)
+     2828  92.7%  Scene#ambient_occlusion (app_aobench.rb:192)
+     2756  90.3%  block in Scene#ambient_occlusion (app_aobench.rb:204)
+     2719  89.1%  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
+     1149  37.7%  Sphere#intersect (app_aobench.rb:75)
+      330  10.8%  Plane#intersect (app_aobench.rb:106)
+      232   7.6%  Kernel#rand (native)
+       76   2.5%  Kernel#print (native)
+       33   1.1%  Object#otherBasis (app_aobench.rb:162)
+       29   1.0%  IO#write (native)
        15   0.5%  Class#new (class.rb:17)
-        4   0.1%  Array#initialize (array.rb:43)
+        6   0.2%  Array#__init_fill (native)
+        6   0.2%  Array#initialize (array.rb:43)
         2   0.1%  Integer#chr (native)
-        2   0.1%  Array#__init_fill (native)
-        1   0.0%  Vec#vsub (app_aobench.rb:36)
         1   0.0%  Isect#initialize (app_aobench.rb:141)
 
 JIT units by samples in their code (top 30)
@@ -84,111 +79,113 @@ JIT units by samples in their code (top 30)
   # the unit are part of it; the runtime functions it calls are not.
   # code: the unit's machine code size.
   samples      %      code  kind   method <class of self>
-      961  30.1%    31579B  method Sphere#intersect (app_aobench.rb:75) <Sphere>
-      604  18.9%    49986B  method Scene#ambient_occlusion (app_aobench.rb:192) <Scene>
-      313   9.8%    11571B  method Plane#intersect (app_aobench.rb:106) <Plane>
-       25   0.8%    46001B  method Object#otherBasis (app_aobench.rb:162) <Scene>
-       15   0.5%    61223B  method block in Scene#render (app_aobench.rb:238) <Scene>
-       13   0.4%    10317B  method Sphere#intersect (app_aobench.rb:75) <Sphere>
-       13   0.4%    54163B  method block in Scene#render (app_aobench.rb:238) <Scene>
-        6   0.2%     6988B  method Plane#intersect (app_aobench.rb:106) <Plane>
-        6   0.2%    51159B  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
-        5   0.2%    58203B  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
+      942  30.9%    31511B  method Sphere#intersect (app_aobench.rb:75) <Sphere>
+      606  19.9%    48914B  method Scene#ambient_occlusion (app_aobench.rb:192) <Scene>
+      299   9.8%    11419B  method Plane#intersect (app_aobench.rb:106) <Plane>
+       31   1.0%    60121B  method block in Scene#render (app_aobench.rb:238) <Scene>
+       20   0.7%    45961B  method Object#otherBasis (app_aobench.rb:162) <Scene>
+       11   0.4%    10253B  method Sphere#intersect (app_aobench.rb:75) <Sphere>
+        6   0.2%    57180B  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
+        5   0.2%    50276B  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
+        2   0.1%    53233B  method block in Scene#render (app_aobench.rb:238) <Scene>
+        1   0.0%     6892B  method Plane#intersect (app_aobench.rb:106) <Plane>
+        1   0.0%    44851B  method block (3 levels) in Scene#render (app_aobench.rb:243) <Scene>
+        1   0.0%    45512B  method Object#otherBasis (app_aobench.rb:162) <Scene>
 
 native functions by self samples (top 30)
   # Samples outside generated code, by the Rust / C function the PC was in
   # (not its callers), with the tier the sample was counted in.
      self      %  [tier] function
-      248   7.8%  [gc] <monoruby::value::rvalue::RValue as monoruby::alloc::GCBox>::free
-      144   4.5%  [native] monoruby::builtins::kernel::rand
-      132   4.1%  [native] do_sin
-       83   2.6%  [native] do_cos
-       71   2.2%  [native] <monoruby::globals::prng::Mt>::next_u32
-       58   1.8%  [native] __cos_fma
-       51   1.6%  [native] reduce_sincos
-       35   1.1%  [gc] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::gc::<monoruby::executor::Root>
-       25   0.8%  [native] libc_feholdsetround_sse_ctx
-       19   0.6%  [native] <monoruby::id_table::IdentId>::get_id
-       19   0.6%  [native] <monoruby::value::rvalue::RValue>::pack
-       18   0.6%  [native] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::alloc
-       17   0.5%  [native] __sin_fma
-        6   0.2%  [native] monoruby::builtins::math::extern_cos
-        6   0.2%  [native] monoruby::builtins::math::extern_sin
-        6   0.2%  [native] monoruby::codegen::runtime::args::handle_invoker_arguments
-        5   0.2%  [gc] <monoruby::globals::store::Store as monoruby::alloc::GC<monoruby::value::rvalue::RValue>>::mark
-        5   0.2%  [gc] <monoruby::globals::store::iseq::ISeqInfo as monoruby::alloc::GC<monoruby::value::rvalue::RValue>>::mark
-        5   0.2%  [native] <monoruby::executor::Executor>::find_method
-        5   0.2%  [native] do_sincos
-        4   0.1%  [compile] __memcpy_avx512_unaligned_erms
-        4   0.1%  [native] monoruby::builtins::io::io_write_method
-        3   0.1%  [compile] <monoasm::jit_memory::JitMemory>::encode
-        3   0.1%  [gc] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::mark
-        3   0.1%  [gc] <monoruby::globals::store::class::ClassInfo as monoruby::alloc::GC<monoruby::value::rvalue::RValue>>::mark
-        3   0.1%  [native] <monoruby::globals::store::GlobalMethodCache>::get
-        3   0.1%  [native] <monoruby::vm::ALLOC::{closure#0} as core::ops::function::FnOnce<(&monoruby::vm::Vm,)>>::call_once
-        2   0.1%  [gc] <hashbrown::raw::RawIterRange<(monoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState)>>::fold_impl::<<hashbrown::map::Iter<monoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState> as core::iter::traits::iterator::Iterator>::fold<(), <std::collections::hash::map::Values<monoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState> as core::iter::traits::iterator::Iterator>::fold<(), core::iter::traits::iterator::Iterator::for_each::call<&monoruby::globals::store::class::constants::ConstState, <monoruby::globals::store::class::ClassInfo as monoruby::alloc::GC<monoruby::value::rvalue::RValue>>::mark::{closure#0}>::{closure#0}>::{closure#0}>::{closure#0}, ()>
-        2   0.1%  [gc] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::drain_mark_queue
-        2   0.1%  [gc] __memcpy_avx512_unaligned_erms
+      219   7.2%  [native] <monoruby::alloc::Page<monoruby::value::rvalue::RValue>>::drop_inner_cells
+      148   4.9%  [native] monoruby::builtins::kernel::rand
+      113   3.7%  [native] do_sin
+       84   2.8%  [native] do_cos
+       69   2.3%  [native] <monoruby::globals::prng::Mt>::next_u32
+       61   2.0%  [native] reduce_sincos
+       44   1.4%  [native] __cos_fma
+       25   0.8%  [gc] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::sweep_page
+       18   0.6%  [native] libc_feholdsetround_sse_ctx
+       14   0.5%  [native] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::alloc
+       14   0.5%  [native] <monoruby::value::rvalue::RValue>::pack
+       12   0.4%  [native] __sin_fma
+        7   0.2%  [native] <monoruby::id_table::IdentId>::get_id
+        7   0.2%  [native] monoruby::builtins::math::extern_sin
+        6   0.2%  [gc] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::gc::<monoruby::executor::Root>
+        6   0.2%  [gc] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::mark
+        6   0.2%  [gc] <monoruby::globals::store::Store as monoruby::alloc::GC<monoruby::value::rvalue::RValue>>::mark
+        6   0.2%  [native] monoruby::builtins::array::init_fill
+        6   0.2%  [native] monoruby::codegen::runtime::args::fill_positional_args
+        5   0.2%  [native] <monoruby::globals::gvar::GvarTable>::get_simple
+        5   0.2%  [native] <monoruby::value::rvalue::io::NewlineMode>::apply
+        4   0.1%  [native] <monoruby::value::rvalue::io::IoInner>::write
+        4   0.1%  [native] monoruby::builtins::kernel::print
+        4   0.1%  [native] monoruby::builtins::math::extern_cos
+        4   0.1%  [native] monoruby::codegen::runtime::args::handle_invoker_arguments
+        4   0.1%  [native] monoruby::globals::store::class::default_alloc_func
+        3   0.1%  [gc] <alloc::vec::Vec<core::ptr::non_null::NonNull<monoruby::alloc::Page<monoruby::value::rvalue::RValue>>>>::retain_mut::<<monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::prepare_sweep::{closure#0}>
+        3   0.1%  [malloc] __GI___libc_malloc
+        3   0.1%  [native] <monoruby::alloc::RurubyAlloc as core::alloc::global::GlobalAlloc>::alloc
+        3   0.1%  [native] <monoruby::executor::Executor>::find_method_in
 
----- JIT: 41 compiles (4 loop, 0 abandoned), 30.447 ms, 765424 bytes of code ----
+---- JIT: 43 compiles (4 loop, 0 abandoned), 29.751 ms, 765345 bytes of code ----
 
 compiles by time (top 30)
   # The slowest compilations. One row per compilation: a method compiled
   # twice is two rows.
           time     code  kind   method <class of self>
-      4.555 ms   54163B  method block in Scene#render (app_aobench.rb:238) <Scene>
-      4.339 ms   61223B  method block in Scene#render (app_aobench.rb:238) <Scene>
-      3.528 ms   51159B  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
-      2.303 ms   58203B  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
-      2.299 ms   49986B  method Scene#ambient_occlusion (app_aobench.rb:192) <Scene>
-      1.607 ms   38495B  method block (3 levels) in Scene#render (app_aobench.rb:243) <Scene>
-      1.078 ms   45571B  method block (3 levels) in Scene#render (app_aobench.rb:243) <Scene>
-      0.988 ms   46001B  method Object#otherBasis (app_aobench.rb:162) <Scene>
-      0.946 ms   45552B  method Object#otherBasis (app_aobench.rb:162) <Scene>
-      0.919 ms   36053B  method block in Scene#ambient_occlusion (app_aobench.rb:204) <Scene>
-      0.846 ms   35502B  method block (4 levels) in Scene#render (app_aobench.rb:244) <Scene>
-      0.713 ms   43868B  method Object#otherBasis (app_aobench.rb:162) <Scene>
-      0.702 ms   42211B  method block (4 levels) in Scene#render (app_aobench.rb:244) <Scene>
-      0.670 ms   31579B  method Sphere#intersect (app_aobench.rb:75) <Sphere>
-      0.513 ms   32246B  method block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205) <Scene>
-      0.371 ms   11571B  method Plane#intersect (app_aobench.rb:106) <Plane>
-      0.357 ms   10317B  method Sphere#intersect (app_aobench.rb:75) <Sphere>
-      0.320 ms    3049B  method Vec#vsub (app_aobench.rb:36) <Vec>
-      0.280 ms    3911B  method block in <module:Errno> (error.rb:137) <#<Class:Errno>>
-      0.272 ms    6988B  method Plane#intersect (app_aobench.rb:106) <Plane>
-      0.254 ms    2459B  loop   Hash#each (hash.rb:26) <Hash>
-      0.210 ms    2209B  method Array#each (array.rb:94) <Array>
-      0.203 ms    1844B  method Class#new (class.rb:17) <#<Class:Vec>>
-      0.196 ms    3924B  method Class#new (class.rb:17) <#<Class:Isect>>
-      0.190 ms    2204B  loop   Hash#each_value (hash.rb:76) <Hash>
-      0.168 ms    6579B  method Vec#vnormalize (app_aobench.rb:54) <Vec>
-      0.157 ms    2026B  loop   Array#each (array.rb:94) <Array>
-      0.154 ms    5126B  method block in RbConfig.expand (rbconfig.rb:310) <#<Class:RbConfig>>
-      0.154 ms    2204B  method block in <module:RbConfig> (rbconfig.rb:299) <#<Class:RbConfig>>
-      0.150 ms    1460B  loop   Integer#times (integer.rb:20) <Integer>
+      7.117 ms   53233B  method block in Scene#render (app_aobench.rb:238) <Scene>
+      4.315 ms   60121B  method block in Scene#render (app_aobench.rb:238) <Scene>
+      3.003 ms   48914B  method Scene#ambient_occlusion (app_aobench.rb:192) <Scene>
+      2.697 ms   50276B  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
+      1.980 ms   57180B  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
+      1.175 ms   37947B  method block (3 levels) in Scene#render (app_aobench.rb:243) <Scene>
+      1.109 ms   35202B  method block in Scene#ambient_occlusion (app_aobench.rb:204) <Scene>
+      1.057 ms   44851B  method block (3 levels) in Scene#render (app_aobench.rb:243) <Scene>
+      0.813 ms   45961B  method Object#otherBasis (app_aobench.rb:162) <Scene>
+      0.774 ms   45512B  method Object#otherBasis (app_aobench.rb:162) <Scene>
+      0.661 ms   35029B  method block (4 levels) in Scene#render (app_aobench.rb:244) <Scene>
+      0.646 ms   41570B  method block (4 levels) in Scene#render (app_aobench.rb:244) <Scene>
+      0.559 ms   31511B  method Sphere#intersect (app_aobench.rb:75) <Sphere>
+      0.555 ms   43876B  method Object#otherBasis (app_aobench.rb:162) <Scene>
+      0.506 ms   31479B  method block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205) <Scene>
+      0.242 ms   11419B  method Plane#intersect (app_aobench.rb:106) <Plane>
+      0.220 ms   10253B  method Sphere#intersect (app_aobench.rb:75) <Sphere>
+      0.206 ms    3014B  method Vec#vsub (app_aobench.rb:36) <Vec>
+      0.204 ms    6544B  method Vec#vnormalize (app_aobench.rb:54) <Vec>
+      0.189 ms    6161B  method block in RbConfig.expand (rbconfig.rb:310) <#<Class:RbConfig>>
+      0.164 ms    6892B  method Plane#intersect (app_aobench.rb:106) <Plane>
+      0.164 ms    4240B  method block in <module:Errno> (error.rb:132) <#<Class:Errno>>
+      0.124 ms    3758B  method Class#new (class.rb:17) <#<Class:Array>>
+      0.120 ms    1836B  method Class#new (class.rb:17) <#<Class:Vec>>
+      0.105 ms    2536B  loop   Hash#each (hash.rb:26) <Hash>
+      0.099 ms    2301B  method Array#each (array.rb:124) <Array>
+      0.096 ms    2152B  loop   Array#each (array.rb:124) <Array>
+      0.094 ms    4321B  method Vec#vcross (app_aobench.rb:40) <Vec>
+      0.082 ms    2501B  method block in <module:RbConfig> (rbconfig.rb:299) <#<Class:RbConfig>>
+      0.072 ms    2279B  loop   Hash#each_value (hash.rb:92) <Hash>
 
 compiled more than once (top 30)
   # Recompiles: the same method or loop compiled again for the same class of
   # self, with the time all its compilations took together.
   times     total time  kind   method <class of self>
-      3 x     2.646 ms  method Object#otherBasis (app_aobench.rb:162) <Scene>
-      2 x     8.894 ms  method block in Scene#render (app_aobench.rb:238) <Scene>
-      2 x     5.832 ms  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
-      2 x     2.685 ms  method block (3 levels) in Scene#render (app_aobench.rb:243) <Scene>
-      2 x     1.548 ms  method block (4 levels) in Scene#render (app_aobench.rb:244) <Scene>
-      2 x     1.027 ms  method Sphere#intersect (app_aobench.rb:75) <Sphere>
-      2 x     0.643 ms  method Plane#intersect (app_aobench.rb:106) <Plane>
+      3 x     2.142 ms  method Object#otherBasis (app_aobench.rb:162) <Scene>
+      2 x    11.433 ms  method block in Scene#render (app_aobench.rb:238) <Scene>
+      2 x     4.676 ms  method block (2 levels) in Scene#render (app_aobench.rb:239) <Scene>
+      2 x     2.232 ms  method block (3 levels) in Scene#render (app_aobench.rb:243) <Scene>
+      2 x     1.306 ms  method block (4 levels) in Scene#render (app_aobench.rb:244) <Scene>
+      2 x     0.780 ms  method Sphere#intersect (app_aobench.rb:75) <Sphere>
+      2 x     0.406 ms  method Plane#intersect (app_aobench.rb:106) <Plane>
 
----- GC: 556 collections, 322.408 ms ----
+---- GC: 553 collections, 26.506 ms ----
 
 collections by kind
   # Every collection, timed. time = mark + sweep; us/GC = time per collection;
   # marked/GC = objects marked (found live) per collection.
   kind    count      time ms      mark ms     sweep ms      us/GC  marked/GC
-  minor     548      316.773       21.157      295.617      578.1         81
-  major       8        5.635        1.245        4.390      704.4       3629
+  minor     545       25.145       17.950        7.195       46.1         45
+  major       8        1.361        1.214        0.147      170.1       3210
 
 heap at exit
   # The object heap when the report was written.
-  31 pages, 62 live objects after the last GC, 80414840 objects allocated in all
+  33 pages, 28 live objects after the last GC, 80218364 objects allocated in all
 ==================================================================

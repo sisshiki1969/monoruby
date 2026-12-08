@@ -22,6 +22,7 @@
   --t0: #2a78d6; --t1: #eb6834; --t2: #1baf7a; --t3: #eda100; --t4: #e87ba4;
   --t5: #008300; --t6: #6250d6; --t7: #e34948; --t8: #898781; --t9: #c3c2b7;
   --on-t3: #0b0b0b;
+  --t10: #a35fc9; --t11: #2f9fbf; --t12: #d9d2b4; --t13: #bfae7a; --t14: #8fc7ae;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -32,6 +33,7 @@
     --t0: #3987e5; --t1: #d95926; --t2: #199e70; --t3: #c98500; --t4: #d55181;
     --t5: #0ca30c; --t6: #9085e9; --t7: #e66767; --t8: #898781; --t9: #55544f;
     --on-t3: #ffffff;
+    --t10: #a879cf; --t11: #3a95ae; --t12: #5f5a47; --t13: #7d714b; --t14: #4c8a70;
   }
 }
 :root[data-theme="dark"] {
@@ -42,6 +44,7 @@
   --t0: #3987e5; --t1: #d95926; --t2: #199e70; --t3: #c98500; --t4: #d55181;
   --t5: #0ca30c; --t6: #9085e9; --t7: #e66767; --t8: #898781; --t9: #55544f;
   --on-t3: #ffffff;
+  --t10: #a879cf; --t11: #3a95ae; --t12: #5f5a47; --t13: #7d714b; --t14: #4c8a70;
 }
 * { box-sizing: border-box; }
 html { color-scheme: light dark; }
@@ -51,11 +54,13 @@ body {
 }
 code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .wrap { max-width: 1500px; margin: 0 auto; padding: 16px 20px 48px; }
-header.top { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 12px; }
+header.top { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 16px; margin-bottom: 12px; }
 header.top h1 { font-size: 16px; margin: 0 0 2px; font-weight: 650; }
 header.top .cmd { color: var(--ink2); word-break: break-all; }
 header.top .info { color: var(--muted); margin-top: 2px; }
-header.top .grow { flex: 1; min-width: 0; }
+header.top .grow { flex: 1 1 420px; min-width: 0; }
+header.top select { max-width: 340px; }
+header.top button[aria-pressed="true"] { background: var(--accent-wash); }
 button, select, input[type="search"] {
   font: inherit; color: var(--ink); background: var(--surface);
   border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; height: 28px;
@@ -134,6 +139,9 @@ tbody tr.click { cursor: pointer; }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; height: 26px; }
 .seg button[aria-pressed="true"] { background: var(--accent-wash); font-weight: 650; }
+.row > button[aria-pressed="true"] { background: var(--accent-wash); font-weight: 650; }
+.life { position: relative; width: 140px; min-width: 140px; height: 8px; border-radius: 4px; background: var(--wash); }
+.life > i { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: var(--accent); min-width: 2px; }
 </style>
 </head>
 <body>
@@ -144,6 +152,8 @@ tbody tr.click { cursor: pointer; }
       <div class="cmd mono" id="cmd"></div>
       <div class="info" id="info"></div>
     </div>
+    <button id="waits" aria-pressed="true" title="Count the time threads spent waiting (GVL, blocking calls, sleep / Queue / Mutex, join, IO)" hidden>Waits: shown</button>
+    <select id="thread" aria-label="Thread" title="Look at one thread: every tab and the time line follow" hidden></select>
     <button id="theme" title="Switch between the system's, the light and the dark theme">Theme: auto</button>
   </header>
   <div id="warnings"></div>
@@ -162,7 +172,7 @@ tbody tr.click { cursor: pointer; }
   <main id="view"></main>
 </div>
 <div id="tip" hidden></div>
-<script id="data" type="application/json">{"version":1,"meta":{"command":"monoruby app_aobench.rb","monoruby":"0.3.0","target":"x86_64-linux","epoch":1794823615,"elapsed":3.293287,"wall":3.195363,"cpuTime":3.181420,"modes":{"cpu":true,"alloc":false,"malloc":false},"clock":"wall","hz":1000,"samples":3193,"buckets":300,"inline":false,"inlineBodies":0,"dropped":0},"tiers":[["jit","JIT code"],["vm","VM interpreter"],["stub","JIT stubs / invokers / wrappers"],["native","builtins / runtime (Rust, libc)"],["gc","GC"],["compile","JIT compile"],["parse","parse / bytecodegen"],["malloc","malloc / free"],["prof","the profiler itself"],["noruby","outside Ruby (no Ruby frame)"]],"funcs":[["\u003cmain\u003e","app_aobench.rb:1"],["Scene#render","app_aobench.rb:236"],["Integer#times","/root/.monoruby/v0.3.0/builtins/integer.rb:20"],["block in Scene#render","app_aobench.rb:238"],["block (2 levels) in Scene#render","app_aobench.rb:239"],["block (3 levels) in Scene#render","app_aobench.rb:243"],["block (4 levels) in Scene#render","app_aobench.rb:244"],["Class#new","/root/.monoruby/v0.3.0/builtins/class.rb:17"],["Isect#initialize","app_aobench.rb:141"],["Kernel#print",""],["IO#print",""],["IO#write",""],["Sphere#intersect","app_aobench.rb:75"],["Plane#intersect","app_aobench.rb:106"],["Vec#vsub","app_aobench.rb:36"],["Scene#ambient_occlusion","app_aobench.rb:192"],["block in Scene#ambient_occlusion","app_aobench.rb:204"],["block (2 levels) in Scene#ambient_occlusion","app_aobench.rb:205"],["Object#otherBasis","app_aobench.rb:162"],["Kernel#rand",""],["Array#initialize","/root/.monoruby/v0.3.0/builtins/array.rb:43"],["Array#__init_fill",""],["Integer#chr",""],["block in \u003cmodule:Errno\u003e","/root/.monoruby/v0.3.0/builtins/error.rb:137"],["Array#each","/root/.monoruby/v0.3.0/builtins/array.rb:94"],["block in \u003cmodule:RbConfig\u003e","/root/.monoruby/v0.3.0/lib/rbconfig.rb:299"],["Hash#each","/root/.monoruby/v0.3.0/builtins/hash.rb:26"],["RbConfig.expand","/root/.monoruby/v0.3.0/lib/rbconfig.rb:309"],["block in \u003cmodule:RbConfig\u003e","/root/.monoruby/v0.3.0/lib/rbconfig.rb:327"],["block in RbConfig.expand","/root/.monoruby/v0.3.0/lib/rbconfig.rb:310"],["Hash#each_value","/root/.monoruby/v0.3.0/builtins/hash.rb:76"],["block in RbConfig.fire_update!","/root/.monoruby/v0.3.0/lib/rbconfig.rb:355"],["block in RbConfig.fire_update!","/root/.monoruby/v0.3.0/lib/rbconfig.rb:357"],["block in RbConfig.fire_update!","/root/.monoruby/v0.3.0/lib/rbconfig.rb:358"],["Vec#vdot","app_aobench.rb:46"],["Object#clamp","app_aobench.rb:151"],["Vec#vnormalize","app_aobench.rb:54"],["Vec#vcross","app_aobench.rb:40"]],"syms":["\u003cmonoruby::globals::store::Store\u003e::new_callsite","\u003cmonoruby::codegen::jitgen::asmir::AsmIr\u003e::inline::\u003cmonoruby::builtins::class::gen_class_allocate_inline::{closure#1}\u003e","\u003cmonoasm::jit_memory::JitMemory\u003e::modrm","\u003cmonoasm::jit_memory::JitMemory\u003e::enc_rexw_digit","\u003chashbrown::raw::RawTable\u003c(monoruby::basic_block::BasicBlockId, (bool, alloc::vec::Vec\u003c(usize, monoruby::executor::SlotId)\u003e))\u003e\u003e::reserve_rehash::\u003chashbrown::map::make_hasher\u003cmonoruby::basic_block::BasicBlockId, (bool, alloc::vec::Vec\u003c(usize, monoruby::executor::SlotId)\u003e), core::hash::BuildHasherDefault\u003cfxhash::FxHasher\u003e\u003e::{closure#0}\u003e","\u003cmonoasm::jit_memory::JitMemory\u003e::encode","\u003calloc::rc::Rc\u003cmonoruby::codegen::jitgen::state::AbstractFrame\u003e\u003e::make_mut","\u003cmonoruby::codegen::jitgen::context::JitContext\u003e::load_constant","\u003cmonoruby::codegen::jitgen::WriteBack as core::hash::Hash\u003e::hash::\u003cfxhash::FxHasher\u003e","core::ptr::drop_glue::\u003cmonoruby::codegen::jitgen::state::AbstractFrame\u003e","\u003csmallvec::SmallVec\u003c[monoruby::value::Value; 5]\u003e as core::iter::traits::collect::Extend\u003cmonoruby::value::Value\u003e\u003e::extend::\u003ccore::iter::adapters::cloned::Cloned\u003ccore::iter::adapters::rev::Rev\u003ccore::slice::iter::Iter\u003cmonoruby::value::Value\u003e\u003e\u003e\u003e","\u003cmonoruby::value::rvalue::io::IoInner\u003e::write","\u003cmonoruby::executor::Executor\u003e::find_method","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::alloc","\u003cmonoruby::id_table::IdentId\u003e::get_id","\u003cmonoruby::globals::store::class::ClassInfo as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark","\u003cmonoruby::value::rvalue::RValue as monoruby::alloc::GCBox\u003e::free","monoruby::codegen::runtime::args::handle_invoker_arguments","\u003cmonoruby::executor::Executor\u003e::invoke_func","__memcpy_avx512_unaligned_erms","monoruby::builtins::kernel::print","\u003cmonoruby::codegen::jitgen::state::AbstractFrame\u003e::def_rax2acc::\u003cmonoruby::executor::SlotId\u003e","\u003cmonoruby::codegen::jitgen::context::JitContext\u003e::new_branch","monoruby::builtins::io::io_write_method","monoruby::builtins::io::bytes_for_write","monoruby::prof::enter_malloc_slow","\u003cmonoruby::executor::Root as monoruby::alloc::GCRoot\u003cmonoruby::value::rvalue::RValue\u003e\u003e::clear_weak_refs","monoruby::builtins::io::print","\u003cmonoruby::value::rvalue::RValue\u003e::pack","\u003chashbrown::raw::RawIterRange\u003c(monoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState)\u003e\u003e::fold_impl::\u003c\u003chashbrown::map::Iter\u003cmonoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState\u003e as core::iter::traits::iterator::Iterator\u003e::fold\u003c(), \u003cstd::collections::hash::map::Values\u003cmonoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState\u003e as core::iter::traits::iterator::Iterator\u003e::fold\u003c(), core::iter::traits::iterator::Iterator::for_each::call\u003c\u0026monoruby::globals::store::class::constants::ConstState, \u003cmonoruby::globals::store::class::ClassInfo as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark::{closure#0}\u003e::{closure#0}\u003e::{closure#0}\u003e::{closure#0}, ()\u003e","monoruby::codegen::runtime::args::fill_positional_args","unlink_chunk","core::ptr::drop_glue::\u003cmonoruby::codegen::jitgen::WriteBack\u003e","\u003cmonoruby::codegen::jitgen::context::JitContext\u003e::gen_bridges_for_branches","_int_malloc","\u003cmonoruby::codegen::jitgen::context::JitContext\u003e::ivar_ty_for_load","do_sin","__GI___libc_free","\u003cmonoruby::codegen::jitgen::context::JitContext\u003e::specialized_iseq","\u003cmonoruby::codegen::jitgen::asmir::AsmInst\u003e::fpr_operands","\u003ccore::iter::adapters::flatten::FlatMap\u003ccore::ops::range::Range\u003cusize\u003e, core::iter::adapters::map::Map\u003ccore::iter::adapters::filter::Filter\u003ccore::slice::iter::Iter\u003cmonoruby::codegen::jitgen::gp_alloc::Holder\u003e, \u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::pairs\u003c\u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::dirty_residents::{closure#0}\u003e::{closure#0}::{closure#0}\u003e, \u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::pairs\u003c\u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::dirty_residents::{closure#0}\u003e::{closure#0}::{closure#1}\u003e, \u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::pairs\u003c\u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::dirty_residents::{closure#0}\u003e::{closure#0}\u003e as core::iter::traits::iterator::Iterator\u003e::next","monoruby::codegen::runtime::create_array","do_cos","reduce_sincos","\u003cmonoruby::globals::prng::Mt\u003e::next_u32","monoruby::builtins::kernel::rand","\u003cmonoruby::globals::store::Store as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark","__cos_fma","monoruby::value::rvalue::io::stdout_buf","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::gc::\u003cmonoruby::executor::Root\u003e","__memcmp_evex_movbe","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark","libc_feholdsetround_sse_ctx","monoruby::codegen::runtime::args::set_frame_arguments","\u003cmonoruby::vm::ALLOC::{closure#0} as core::ops::function::FnOnce\u003c(\u0026monoruby::vm::Vm,)\u003e\u003e::call_once","monoruby::globals::store::class::default_alloc_func","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::drain_mark_queue","\u003cmonoruby::codegen::jitgen::state::slot::SlotState\u003e::discard::\u003cmonoruby::executor::SlotId\u003e","\u003cmonoruby::codegen::jitgen::state::slot::LinkMode\u003e::guarded","\u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile as core::clone::Clone\u003e::clone","\u003cmonoruby::value::rvalue::array::Array\u003e::set_index","monoruby::builtins::math::extern_sin","__sin_fma","\u003cmonoruby::alloc::RurubyAlloc as core::alloc::global::GlobalAlloc\u003e::alloc","\u003cmonoruby::globals::store::GlobalMethodCache\u003e::get","\u003cmonoruby::executor::Executor as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark","\u003cmonoruby::value::rvalue::RValue as monoruby::alloc::GCBox\u003e::mark_children","\u003cmonoruby::globals::store::Store\u003e::check_method_for_class_with_version","do_sincos","\u003cmonoruby::value::rvalue::io::NewlineMode\u003e::apply","libc.so.6+0xeca50","__GI___libc_malloc","monoruby::builtins::array::init_fill","_int_free","monoruby::builtins::math::extern_cos","monoruby::builtins::array::array_alloc_func","\u003cmonoruby::value::Value\u003e::as_array_mut","\u003cmonoruby::globals::store::iseq::ISeqInfo as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark","\u003cmonoruby::globals::gvar::SpecialGvars\u003e::mark::\u003c\u003cmonoruby::globals::Globals as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark::{closure#1}\u003e","\u003cmonoruby::executor::Executor\u003e::invoke_method_inner_vis","__GI___clock_gettime","\u003csmallvec::SmallVec\u003c[monoruby::value::Value; 5]\u003e\u003e::resize","__rustc::__rust_no_alloc_shim_is_unstable_v2"],"classes":["#\u003cClass:Errno\u003e","Array","#\u003cClass:RbConfig\u003e","Hash","#\u003cClass:Vec\u003e","Vec","#\u003cClass:Ray\u003e","Sphere","#\u003cClass:Isect\u003e","Integer","Scene","Plane","#\u003cClass:Array\u003e"],"cpu":{"stacks":[[6,0,-1,0],[5,1,-1,0,0,1,2,3,2,4,2,5,2,6,7,8,7],[5,2,-1,0,0,1,2,3,2,4,2,5,2,6,7],[5,3,-1,0,0,1,2,3,2,4,2,5,2,6],[5,4,-1,0,0,1,2,3,2,4,2,5],[5,5,-1,0,0,1,2,3,2,4,2,5],[5,6,-1,0,0,1,2,3,2,4],[5,7,-1,0,0,1,2,3,2,4],[5,8,-1,0,0,1,2,3,2,4],[5,9,-1,0,0,1,2,3,2,4],[3,10,-1,0,0,1,2,3,2,4],[3,11,-1,0,0,1,2,3,2,4,9,10,11],[0,-1,15,0,0,1,2,3,2,4,2,5,2,6,12],[3,12,-1,0,0,1,2,3,2,4,9,10],[0,-1,23,0,0,1,2,3,2,4,2,5,2,6],[3,13,-1,0,0,1,2,3,2,4,9,10],[0,-1,20,0,0,1,2,3,2,4,2,5,2,6,13],[3,14,-1,0,0,1,2,3,2,4,9],[4,15,-1,0,0,1,2,3,2,4,2,5,2,6,12],[4,16,-1,0,0,1,2,3,2,4,2,5,2,6,12],[3,13,-1,0,0,1,2,3,2,4],[4,16,-1,0,0,1,2,3,2],[3,17,-1,0,0,1,2,3,2,4,9,10],[0,-1,23,0,0,1,2,3,2,4,2],[3,18,-1,0,0,1,2,3,2,4,9],[3,19,-1,0,0,1,2,3,2,4,9],[3,20,-1,0,0,1,2,3,2,4,9],[5,21,-1,0,0,1,2,3],[5,22,-1,0,0,1,2,3],[5,19,-1,0,0,1,2,3],[3,17,-1,0,0,1,2,3,2,4,9],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,12],[0,-1,24,0,0,1,2,3,2,4,2,5,2,6],[0,-1,24,0,0,1,2,3,2,4],[0,-1,24,0,0,1,2,3,2,4,2,5,2],[3,23,-1,0,0,1,2,3,2,4,9,10,11],[3,24,-1,0,0,1,2,3,2,4,9,10,11],[7,25,-1,0,0,1,2,3,2,4,9,10,11],[4,26,-1,0,0,1,2,3,2],[3,27,-1,0,0,1,2,3,2,4,9,10],[3,28,-1,0,0,1,2,3,2,4,9],[4,29,-1,0,0,1,2,3,2,4,2,5,2,6,12],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6],[3,30,-1,0,0,1,2,3,2,4,9,10],[7,31,-1,0,0,1,2,3,2,4,2,5,2,6,12,14],[7,32,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[5,33,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16],[5,19,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[3,12,-1,0,0,1,2,3,2,4,9],[7,34,-1,0,0,1,2,3,2,4,2,5,2,6,15],[5,35,-1,0,0,1,2,3,2,4,2,5,2,6,15],[5,5,-1,0,0,1,2,3,2,4,2,5,2,6,15],[0,-1,27,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[3,36,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[7,37,-1,0,0,1,2,3,2,4,9,10,11],[4,16,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[5,38,-1,0,0,1,2,3,2,4,2,5,2,6],[5,39,-1,0,0,1,2,3,2,4,2,5,2,6],[5,40,-1,0,0,1,2,3,2,4,2,5,2,6],[0,-1,30,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[3,41,-1,0,0,1,2,3,2,4],[0,-1,33,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[0,-1,27,0,0,1,2,3,2,4,2,5,2,6,12],[3,42,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[0,-1,33,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2],[5,5,-1,0,0,1,2,3,2,4,2,5,2,6,15,18],[3,43,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[7,34,-1,0,0,1,2,3,2,4,2,5,2,6,15,18],[3,44,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,19],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[0,-1,36,0,0,1,2,3,2,4,2,5,2,6],[3,45,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,19],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[0,-1,36,0,0,1,2,3,2,4,2,5,2],[0,-1,39,0,0,1,2,3,2,4,2,5,2,6,15,18],[4,46,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[3,47,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[4,16,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[3,48,-1,0,0,1,2,3,2,4,9,10,11],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,19],[4,49,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[4,16,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2],[3,50,-1,0,0,1,2,3,2,4,9],[4,51,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[0,-1,36,0,0,1,2,3,2,4],[3,14,-1,0,0,1,2,3,2,4,9,10],[0,-1,33,0,0,1,2,3,2,4,2,5,2,6,15,2],[4,49,-1,0,0,1,2,3,2,4,2,5,2,6,13],[3,52,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[3,53,-1,0,0,1,2,3,2,4],[3,54,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,15],[3,55,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[0,-1,33,0,0,1,2,3,2,4,2,5,2,6,15,7,20],[0,-1,33,0,0,1,2,3,2,4,2,5,2,6,15,2,16],[4,56,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[4,29,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2],[5,57,-1,0,0,1,2,3,2,4,2,5,2,6],[5,58,-1,0,0,1,2,3,2,4,2,5,2,6],[5,59,-1,0,0,1,2,3,2,4,2,5,2,6],[5,19,-1,0,0,1,2,3,2,4,2,5,2,6],[3,60,-1,0,0,1,2,3,2,4,2,5,2,6,15,18],[3,61,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[4,56,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[3,28,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[3,62,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[0,-1,40,0,0,1,2,3,2,4,2,5,2,6],[7,63,-1,0,0,1,2,3,2,4,9,10,11],[3,64,-1,0,0,1,2,3,2,4,9],[4,65,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[3,13,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,15,18],[4,16,-1,0,0,1,2,3,2,4,2,5,2,6,15,2],[0,-1,30,0,0,1,2,3,2,4,2,5,2,6,13],[4,49,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[4,66,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[3,67,-1,0,0,1,2,3,2,4,9],[3,28,-1,0,0,1,2,3,2,4,2,5,2,6,15,7],[3,67,-1,0,0,1,2,3,2,4,9,10],[0,-1,33,0,0,1,2,3,2,4,2,5,2,6,15,7],[3,68,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[0,-1,33,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[0,-1,33,0,0,1,2,3,2,4,2,5,2,6,15],[3,28,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[2,-1,-1,0,0,1,2,3,2,4,9,10,11],[3,28,-1,0,0,1,2,3,2,4,9,10],[3,69,-1,0,0,1,2,3,2,4,9,10,11],[4,70,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[4,46,-1,0,0,1,2,3,2,4,2,5,2,6,12],[7,71,-1,0,0,1,2,3,2,4,9],[4,16,-1,0,0,1,2,3,2,4,2,5,2,6,15,7,20],[4,19,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[3,72,-1,0,0,1,2,3,2,4,2,5,2,6,15,7,20,21],[7,73,-1,0,0,1,2,3,2,4,9],[3,74,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[3,75,-1,0,0,1,2,3,2,4,2,5,2,6,15,7],[3,76,-1,0,0,1,2,3,2,4,2,5,2,6,15,18],[4,46,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[4,77,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[0,-1,40,0,0,1,2,3,2,4,2,5,2,6,13],[3,28,-1,0,0,1,2,3,2,4,22],[4,78,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[3,54,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[4,51,-1,0,0,1,2,3,2,4,2,5,2,6,15,2],[3,13,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17],[3,79,-1,0,0,1,2,3,2,4,9,10],[3,13,-1,0,0,1,2,3,2,4,2,5,2,6,15,7],[4,80,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[4,15,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,13],[0,-1,40,0,0,1,2,3,2],[0,-1,40,0,0,1,2,3,2,4,2],[4,15,-1,0,0,1,2,3,2,4,2,5,2,6,15,2,16,2,17,12],[3,81,-1,0,0,1,2,3,2,4,2,5,2,6,15,18],[3,79,-1,0,0,1,2,3,2,4,9],[3,82,-1,0,0,1,2,3,2,4,9,10,11],[1,-1,-1,0,0,1,2,3,2,4,9]],"buckets":[[0,1,1,1,2,1,3,1,4,1,5,1,6,1,7,1,8,1,9,1,10,1],[11,1,12,2,13,1,14,1,15,2,16,1,17,1,18,1,19,1],[12,4,14,1,16,3,20,1,21,1],[12,1,14,3,19,1,22,1,23,1,24,1,25,1,26,1,27,1],[12,1,16,1,28,1,29,2,30,1,31,1,32,2,33,1,34,1],[12,2,13,1,17,1,31,1,32,2,33,1,34,1,35,1],[12,1,16,1,31,1,32,2,33,1,34,1,36,1,37,1,38,1,39,1],[12,2,40,1,41,1,42,1,43,1,44,1,45,1,46,1,47,1,48,1],[49,1,50,1,51,1,52,1,53,1,54,1,55,1,56,1,57,1,58,1],[52,5,59,2,60,1,61,2,62,1],[17,1,52,3,53,1,55,2,61,1,63,1,64,1,65,1],[52,1,53,1,55,2,59,1,61,2,63,1,66,2],[52,9,61,1,67,1],[52,5,59,1,61,3,66,1,68,1],[52,4,55,2,59,2,61,1,69,1],[52,2,55,2,59,1,61,1,62,1,63,1,70,1,71,1,72,1],[52,3,55,1,59,1,61,2,71,2,73,1],[52,3,53,1,59,1,61,3,69,1,71,1,74,1],[52,4,53,1,59,2,61,2,62,1,71,1],[52,2,59,2,61,2,71,1,75,1,76,1,77,1],[17,1,40,1,52,1,53,2,55,2,68,1,71,1,76,1,78,1],[10,1,52,3,59,1,61,1,66,2,71,1,76,1,79,1],[52,1,53,1,55,1,59,1,61,3,64,1,72,1,77,1],[52,1,53,1,59,5,71,2,72,1,80,1],[31,1,52,4,53,1,59,1,64,1,74,1,81,1,82,1],[17,1,52,4,53,1,59,1,61,2,62,1],[52,4,59,3,61,2,76,1,77,1],[52,3,53,1,59,1,61,1,63,1,72,1,76,1,83,1,84,1],[52,5,59,2,71,2,72,1],[21,1,52,3,61,2,66,1,72,1,85,1,86,1,87,1],[52,3,55,2,59,1,61,2,63,1,79,1],[21,1,32,1,52,1,53,2,59,3,61,2,72,1],[52,5,61,3,80,1,88,1,89,1],[52,1,53,1,55,1,59,2,61,1,66,3,72,1],[52,1,59,4,61,4,76,2],[52,4,55,2,61,3,68,1,71,1],[52,5,59,1,61,2,70,1,90,1],[52,1,55,1,61,4,63,2,64,1,74,1,79,1],[52,2,55,1,59,2,61,3,71,1,72,1,80,1],[52,3,61,1,62,1,71,2,91,1,92,1,93,1],[22,1,52,6,61,1,94,1,95,1,96,1],[52,4,55,1,59,3,61,2,96,1],[52,1,59,1,61,3,63,1,69,1,72,1,81,1,97,1],[52,5,55,1,59,1,61,2,71,1,88,1],[52,1,53,1,55,1,59,2,60,1,61,1,71,2,79,1],[52,4,55,1,61,1,71,1,88,1,98,1,99,1,100,1],[52,3,53,1,55,1,59,1,64,1,69,1,70,1,71,1,101,1],[52,1,53,1,59,1,61,4,71,1,80,1,102,1],[31,1,52,4,55,2,59,1,61,3],[52,1,55,1,61,1,69,1,71,4,72,1,76,1,79,1],[52,3,53,1,61,4,62,1,68,1],[52,4,55,2,61,3,63,1,103,1],[52,4,61,2,72,1,76,1,96,1,104,1,105,1],[52,2,53,2,55,1,68,1,74,1,79,1,106,1,107,1],[52,2,53,2,55,1,59,1,61,3,62,1,63,1],[52,1,55,1,59,2,61,2,62,1,63,1,71,1,72,1,80,1],[13,1,52,6,55,1,59,1,108,1],[52,3,59,1,61,2,66,1,68,1,96,1,109,1,110,1],[52,3,53,1,55,1,72,2,74,1,76,1,111,1],[17,1,52,3,55,1,59,1,61,1,66,1,72,1,79,1,112,1],[52,4,53,1,55,1,59,2,61,1,68,1,111,1],[52,5,59,2,61,1,107,1,113,1],[52,2,55,1,59,1,61,2,68,1,72,1,76,1,86,1,94,1],[52,3,55,1,59,1,61,4,62,1,96,1],[52,2,59,2,61,2,74,1,76,1,80,1,114,1],[52,4,55,1,59,2,61,1,72,2,79,1],[42,1,52,3,53,1,55,1,59,1,64,1,68,1,88,1,111,1],[52,1,55,2,59,1,61,5,72,1],[52,3,55,1,61,3,64,2,68,1,79,1],[52,3,55,1,61,2,63,1,71,1,72,1,74,1,88,1],[52,4,61,1,64,1,66,2,106,1,115,1],[52,3,53,1,55,1,59,1,61,1,64,1,66,1,76,1,88,1],[52,2,53,1,61,3,71,1,72,1,74,1,77,1],[52,4,53,1,59,1,61,1,62,1,63,1,71,1,77,1],[52,4,55,1,59,2,61,1,71,2,116,1],[52,5,55,2,61,2,71,1],[52,5,55,1,59,1,61,2,64,1,66,1],[52,4,53,2,59,1,61,2,71,1,80,1],[52,2,61,4,68,1,90,1,96,1,117,1],[52,4,55,2,61,4,118,1],[52,5,55,1,59,1,61,1,71,1,72,1,119,1],[52,5,61,2,63,1,80,1,114,1],[52,3,55,1,61,5,71,1,88,1],[52,3,53,1,55,2,59,1,61,1,62,1,66,1,71,1],[40,1,52,2,53,2,55,1,59,1,61,1,68,1,96,1],[36,1,52,4,53,1,55,1,61,2,63,1,72,1],[52,5,59,1,61,1,71,1,72,1,77,1],[52,3,59,2,61,3,63,1,71,1,77,1],[52,2,53,1,55,1,59,1,63,2,64,1,71,1,72,1,107,1],[52,5,53,1,55,1,61,2,96,1],[52,3,53,1,59,1,61,2,71,2,80,1,96,1],[52,3,55,1,59,1,61,4,66,1,114,1],[17,1,52,1,53,1,55,2,61,1,63,1,66,1,88,1,118,1],[52,7,55,1,61,1,72,1,106,1],[52,2,59,2,61,2,63,1,71,3,96,1],[52,3,59,1,61,2,63,1,71,1,96,1,103,1],[52,4,59,1,61,3,77,1,96,1,106,1],[52,1,53,1,59,2,61,2,68,1,71,1,79,1,120,1,121,1],[52,4,55,2,61,2,79,1,122,1],[52,5,55,3,61,2,123,1],[52,6,55,1,61,1,68,1,77,1],[52,2,53,2,55,1,59,1,63,1,68,2,69,1,74,1],[52,4,59,1,61,1,63,1,68,1,76,1,86,1,112,1],[52,3,55,1,59,2,61,3,77,1],[52,4,59,1,61,3,63,1,71,1,72,1],[52,5,59,1,61,2,66,1,76,1,79,1],[52,5,61,4,71,1],[52,3,55,2,61,4,71,1,79,1],[15,1,52,2,59,3,61,2,78,1,86,1,105,1],[52,1,55,1,61,5,63,1,112,1,124,1],[52,5,55,1,61,4,80,1],[52,4,53,1,55,1,61,3,71,2],[52,5,59,1,61,2,71,1,123,1],[52,6,53,2,63,1,76,1,88,1],[52,6,55,1,59,1,61,1,88,1],[52,3,59,1,61,1,66,1,68,1,71,3,125,1],[52,4,61,3,63,1,66,1,72,1,88,1],[52,2,53,1,59,4,61,3],[52,6,59,1,63,2,126,1,127,1],[22,1,35,1,52,3,53,1,55,1,59,1,64,1,94,1,128,1],[52,2,53,4,59,1,71,1,76,1,107,1],[52,3,53,1,59,1,61,2,63,1,66,1,72,1,74,1],[52,3,53,2,55,2,59,1,61,1,111,1,121,1],[52,5,61,1,63,1,69,1,72,1,76,1],[52,3,53,2,55,2,59,1,61,1,63,1,68,1],[52,5,53,2,63,1,68,1,71,1,129,1],[17,1,52,2,55,1,59,1,63,1,71,1,72,1,105,1,130,1],[52,5,59,2,61,2,71,1,131,1],[52,3,53,1,55,1,59,2,61,1,69,1,71,1],[52,7,55,1,59,1,61,2],[52,6,53,1,59,2,61,1,71,1],[52,4,55,1,61,1,63,1,64,1,66,1,114,1],[52,2,55,1,59,1,61,4,63,1,114,1,132,1],[52,3,59,2,61,3,68,1,72,1,76,1],[52,1,59,1,61,6,72,1,74,1],[17,1,52,1,53,1,55,1,59,1,61,2,63,1,72,1,76,1,88,1],[52,4,53,1,55,1,61,1,63,1,71,1,74,1,88,1],[52,2,55,1,61,2,63,1,71,1,88,1,105,1,114,1],[52,6,61,1,68,1,80,1,85,1,103,1],[52,6,55,1,59,1,61,1,68,1,96,1],[53,2,59,1,61,1,63,3,71,1,76,1,106,1],[35,1,52,5,55,2,61,1,68,2],[52,2,53,1,55,1,59,2,61,1,63,2,76,1],[19,1,52,3,61,3,68,1,69,1,71,1,76,1],[52,2,55,1,59,2,61,2,72,1,79,1,111,1,124,1],[52,3,53,1,55,1,59,1,61,1,63,1,66,1,77,1],[52,4,59,1,61,2,63,1,68,1,106,1,133,1],[52,3,53,2,55,1,59,2,61,1,88,1,121,1],[52,2,59,1,61,4,69,1,71,1,134,1],[52,4,53,1,64,1,68,1,72,1,76,1,77,1,135,1],[52,1,53,1,59,1,61,2,64,1,68,1,71,1,72,2,77,1],[52,5,53,1,59,1,61,1,74,1,135,1],[52,3,53,1,55,1,59,1,61,1,71,2,76,1,96,1],[52,2,53,1,55,1,59,1,61,2,71,2,80,1,107,1],[17,1,52,4,59,1,61,1,71,2,121,1],[52,3,59,5,72,2,80,1],[52,6,53,3,63,1,71,1],[53,2,59,2,61,1,71,2,76,1,79,1,136,1],[52,2,55,1,61,1,64,1,66,2,71,1,74,1,107,1,114,1],[52,4,53,1,55,1,59,1,61,2,96,1],[52,4,53,1,59,1,61,2,68,1,72,1,80,1],[52,2,59,2,61,3,69,2,74,1,85,1],[52,2,55,1,61,2,71,1,72,2,105,1,137,1],[52,4,53,1,59,2,61,1,76,1,135,1,138,1],[52,8,59,1,76,1,115,1],[52,6,55,1,59,1,61,2],[52,4,53,1,55,1,59,2,61,2,74,1],[52,6,59,1,68,1,74,1,76,1,77,1],[52,4,61,1,72,3,74,1,132,1],[52,4,55,1,59,1,61,4,63,1],[52,4,61,4,68,1,72,1,80,1],[52,3,55,1,59,1,61,1,68,3,71,1],[52,6,55,1,61,1,72,2,94,1],[52,2,53,1,55,1,59,2,63,1,66,1,72,1,124,1],[52,5,59,2,61,1,69,1,71,1,139,1],[52,4,55,1,59,3,61,1,72,1,76,1],[52,3,55,1,59,2,61,1,64,1,72,1,74,1],[52,1,53,1,59,1,61,6,72,1,80,1],[52,4,55,1,59,1,61,2,63,1,68,1,96,1],[52,3,53,1,61,1,68,1,69,1,71,2,80,1],[52,3,55,2,59,2,61,1,68,1,71,1,72,1],[26,1,52,5,55,1,61,3,76,1],[52,3,55,1,59,1,61,3,66,1,68,1],[59,1,61,3,64,1,68,2,71,1,88,1,96,1,140,1],[52,4,55,2,59,1,61,2,63,1,141,1],[52,4,59,1,61,3,103,1,142,1],[52,3,53,2,61,2,72,1,80,1,86,1,94,1],[52,2,55,1,59,1,61,1,63,1,69,1,71,1,76,1,77,1],[52,5,53,1,55,1,61,1,68,1,74,1,143,1],[52,5,59,1,61,2,66,1,107,1,144,1],[52,1,53,1,55,1,61,1,63,1,72,1,76,2,106,1,145,1],[52,3,55,1,61,5,66,1,72,1],[52,5,55,1,59,1,61,1,71,1,74,1,80,1],[52,2,55,1,59,1,61,3,66,1,72,2],[52,5,59,1,61,3,63,1,139,1],[52,3,53,1,55,1,59,2,61,1,71,1,72,1,96,1],[52,3,55,1,59,1,61,3,71,1,125,1],[52,2,61,3,63,1,71,2,80,1,106,1,111,1],[52,2,55,1,59,1,61,2,69,1,71,1,76,1,107,1,146,1],[52,4,61,2,64,1,68,1,71,1,139,1],[52,6,55,1,59,1,64,1,68,1,71,1],[52,5,55,1,61,2,63,1,77,1],[52,3,53,1,59,3,61,2,72,1,83,1],[52,4,53,1,55,1,61,3,63,1,88,1],[17,1,52,1,59,1,61,2,62,1,64,1,66,1,71,1,115,1],[52,2,55,1,59,1,61,4,72,1,96,1,113,1],[52,2,53,2,55,1,59,2,61,2,63,1,71,1],[52,2,53,1,55,1,61,3,71,1,72,1,76,1],[39,1,52,2,55,1,61,1,66,3,76,2,88,1],[52,4,53,1,55,1,61,1,71,2,76,2],[52,5,55,1,59,1,61,2,76,1],[52,6,55,1,59,1,64,1,72,1,79,1],[20,1,52,1,55,1,61,4,64,1,71,1,72,2],[52,2,55,1,59,2,61,1,68,1,106,1,112,1,147,1],[52,3,55,1,59,1,61,1,63,2,66,1,71,1,76,1],[52,2,61,2,68,1,71,2,75,1,106,1,133,1],[22,1,52,2,53,3,55,1,61,2,64,1,85,1],[52,3,53,1,61,2,63,1,68,1,71,1,80,1,106,1],[52,2,55,2,59,1,61,1,68,1,71,1,72,1,74,1],[52,9,61,1,80,1],[52,4,59,2,61,1,71,1,76,1,77,1,145,1],[52,6,61,2,77,1,88,1],[52,2,55,1,59,1,61,4,71,1,72,1,88,1],[52,2,61,6,68,1,71,1,77,1],[52,4,59,2,61,3,71,1],[52,3,53,1,55,1,59,1,61,1,66,1,77,1,107,1,118,1],[43,1,52,1,55,2,61,4,71,1,76,1,114,1],[52,3,53,1,55,1,61,4,72,1],[52,2,55,1,59,3,62,1,66,2,71,2],[52,3,53,2,59,1,61,2,64,1,77,1],[17,1,52,3,55,1,61,1,63,1,69,1,76,1,80,1,103,1],[52,3,55,1,61,3,63,2,66,1,71,1],[52,2,53,2,59,2,61,2,72,1,77,1],[52,3,53,1,59,1,61,1,63,1,72,1,79,1,139,1,148,1],[52,3,55,1,59,3,61,1,68,1,71,1,123,1],[52,4,59,1,61,2,63,1,69,1,149,1],[52,2,55,1,59,4,63,1,66,2,76,1],[52,3,53,1,55,2,59,1,68,3,69,1],[52,3,53,1,55,1,59,1,61,1,68,1,71,1,88,1],[52,2,55,1,59,2,61,4,72,1,76,1],[52,1,55,1,59,3,61,2,71,2,76,1,150,1],[52,2,53,1,55,1,59,1,61,3,68,2],[52,4,55,1,59,3,76,1,77,1,107,1],[52,3,59,1,61,2,68,1,71,2,74,1],[52,2,55,1,59,3,61,1,71,2,72,1,85,1],[52,4,55,1,59,2,61,1,76,1,77,1,109,1],[52,2,55,1,59,1,61,3,72,2,151,1],[19,1,52,1,59,1,61,4,69,1,72,2,76,1],[52,4,53,1,55,1,59,2,61,3],[40,1,52,5,61,1,71,1,72,1,80,1],[52,2,55,2,59,2,61,3,64,1,72,1],[52,4,55,1,61,3,64,1,69,1,80,1],[55,1,59,4,61,1,63,1,64,1,69,1,74,1],[52,2,55,1,59,2,61,2,63,1,68,1,76,1,106,1],[52,2,53,1,55,1,61,5,72,1,111,1],[52,2,55,1,61,2,63,1,66,1,72,1,76,1,123,1],[35,1,52,2,55,1,59,1,61,2,69,2,74,1,137,1],[52,5,55,1,59,1,61,1,71,1,76,1],[52,1,55,1,59,2,61,2,63,1,71,2,72,1,152,1],[52,5,53,1,61,2,66,1,71,1,80,1],[52,3,55,2,59,1,61,1,71,1,118,1,145,1],[52,2,59,1,61,1,62,1,68,2,71,1,80,1,106,1,123,1],[52,4,53,1,55,1,59,2,61,2,88,1],[31,1,52,3,55,1,59,3,72,1,103,1],[52,3,53,1,55,1,59,1,61,2,63,2,107,1],[53,1,55,1,59,4,61,2,72,1,86,1,153,1],[52,5,59,1,61,2,72,1,75,1],[52,4,55,1,59,1,63,1,69,1,72,1,114,1,135,1],[52,5,55,1,59,1,61,2,63,1,71,1],[55,1,59,2,61,3,71,1,79,2,107,1],[52,3,55,2,59,1,61,5],[52,5,53,1,55,1,61,2,72,1],[52,5,55,1,61,1,71,1,92,1,106,2],[52,2,53,1,55,1,59,1,61,4,66,1,134,1],[52,5,53,1,59,1,61,1,71,1,76,1],[52,6,59,1,61,1,68,1,80,1,121,1],[52,3,55,1,59,1,61,4,63,1,154,1],[22,1,52,3,53,1,55,1,59,1,68,1,147,1,155,1],[52,2,55,2,59,1,61,1,71,4,88,1],[52,4,53,1,55,1,61,1,63,1,68,1,69,1,106,1],[52,2,55,2,59,1,61,2,63,1,66,1,96,1],[52,3,59,3,61,2,62,1,68,1,72,1],[52,1,53,1,55,1,59,2,61,3,71,2,136,1],[52,5,59,1,61,2,63,1,139,1],[52,1,53,1,55,2,59,2,64,1,66,1,71,1,94,2],[52,2,53,2,64,1,68,2,80,1,86,1,156,1],[52,4,53,1,59,2,61,1,62,1,68,1,72,1],[52,2,53,1,61,1,66,1,68,1,71,1,76,1,77,1,135,1,141,1],[17,1,52,4,55,1,62,3,80,1],[52,1,53,1,55,1,59,1,61,2,63,2,68,1,71,1,145,1],[52,1,55,2,59,2,61,2,63,2,71,1,76,1],[52,2,55,1,59,1,66,2,68,1,69,1,88,1,109,1],[52,2,53,1,55,1,59,1,61,2,66,1,71,1,72,1,96,1],[52,4,55,1,59,2,61,3,85,1],[52,4,61,4,64,1,80,1],[52,2,55,2,59,2,61,2,76,1,88,1,106,1],[52,4,55,2,59,1,61,3,64,1],[52,2,53,1,59,3,61,4],[48,1,52,1,59,1,61,2,68,1,69,1,71,1,77,1,94,2],[52,3,53,2,61,3,77,1,135,1]]},"alloc":{"stacks":[],"buckets":[]},"malloc":{"stacks":[],"buckets":[]},"jit":{"compiles":41,"loops":4,"failed":0,"ns":30446648,"codeBytes":765424,"units":[[23,0,0,3911,280318,0],[24,1,1,2026,156954,0],[25,2,0,2204,153744,0],[26,3,1,2459,254440,0],[27,2,0,4319,139246,0],[28,2,0,1201,34474,0],[29,2,0,5126,154023,0],[30,3,1,2204,190100,0],[31,2,0,2181,104993,0],[24,1,0,2209,209814,0],[32,2,0,3104,114874,0],[33,2,0,2122,54576,0],[7,4,0,1844,203180,0],[34,5,0,2070,90904,0],[7,6,0,1628,77055,0],[12,7,0,10317,357330,0],[7,8,0,3924,195911,0],[2,9,1,1460,149847,0],[2,9,0,2037,96504,0],[6,10,0,35502,846388,0],[13,11,0,6988,272016,0],[35,10,0,908,47295,0],[5,10,0,38495,1607237,0],[4,10,0,51159,3528385,0],[3,10,0,54163,4554553,0],[14,5,0,3049,319963,0],[36,5,0,6579,168199,0],[12,7,0,31579,670069,0],[17,10,0,32246,512520,0],[16,10,0,36053,919321,0],[13,11,0,11571,371046,0],[7,12,0,3822,107869,0],[37,5,0,4349,135676,0],[15,10,0,49986,2299249,0],[18,10,0,43868,712543,0],[6,10,0,42211,702058,0],[4,10,0,58203,2303208,0],[5,10,0,45571,1077935,0],[18,10,0,45552,945825,0],[18,10,0,46001,987908,0],[3,10,0,61223,4339098,0]]},"gc":{"kinds":[{"kind":"minor","count":548,"ns":316773308,"markNs":21156521,"marked":44207},{"kind":"major","count":8,"ns":5635009,"markNs":1244594,"marked":29032}],"pages":31,"live":62,"allocated":80414840}}</script>
+<script id="data" type="application/json">{"version":1,"meta":{"command":"monoruby app_aobench.rb","monoruby":"0.3.0","target":"x86_64-linux","epoch":1796744483,"elapsed":3.091413,"wall":3.051157,"cpuTime":3.048056,"modes":{"cpu":true,"alloc":false,"malloc":false},"clock":"wall","hz":1000,"samples":3051,"buckets":300,"span":3.063860,"msPerSample":1.000000,"waitTier":10,"inline":false,"inlineBodies":0,"dropped":0},"tiers":[["jit","JIT code"],["vm","VM interpreter"],["stub","JIT stubs / invokers / wrappers"],["native","builtins / runtime (Rust, libc)"],["gc","GC"],["compile","JIT compile"],["parse","parse / bytecodegen"],["malloc","malloc / free"],["prof","the profiler itself"],["noruby","outside Ruby (no Ruby frame)"],["gvl","waiting for the GVL"],["blocking","blocking call without the GVL"],["sleep","sleep / Queue / Mutex / ConditionVariable"],["join","Thread#join / #value"],["io","waiting for IO"]],"funcs":[["\u003cmain\u003e","app_aobench.rb:1"],["Scene#render","app_aobench.rb:236"],["Integer#times","/root/.monoruby/v0.3.0/builtins/integer.rb:21"],["block in Scene#render","app_aobench.rb:238"],["block (2 levels) in Scene#render","app_aobench.rb:239"],["block (3 levels) in Scene#render","app_aobench.rb:243"],["block (4 levels) in Scene#render","app_aobench.rb:244"],["Class#new","/root/.monoruby/v0.3.0/builtins/class.rb:17"],["Isect#initialize","app_aobench.rb:141"],["Kernel#print",""],["Sphere#intersect","app_aobench.rb:75"],["Integer#chr",""],["Plane#intersect","app_aobench.rb:106"],["IO#write",""],["Scene#ambient_occlusion","app_aobench.rb:192"],["block in Scene#ambient_occlusion","app_aobench.rb:204"],["block (2 levels) in Scene#ambient_occlusion","app_aobench.rb:205"],["Kernel#rand",""],["Object#otherBasis","app_aobench.rb:162"],["Array#initialize","/root/.monoruby/v0.3.0/builtins/array.rb:43"],["Array#__init_fill",""],["block in \u003cmodule:Errno\u003e","/root/.monoruby/v0.3.0/builtins/error.rb:132"],["Array#each","/root/.monoruby/v0.3.0/builtins/array.rb:124"],["block in \u003cmodule:RbConfig\u003e","/root/.monoruby/v0.3.0/lib/rbconfig.rb:299"],["Hash#each","/root/.monoruby/v0.3.0/builtins/hash.rb:26"],["RbConfig.expand","/root/.monoruby/v0.3.0/lib/rbconfig.rb:309"],["block in \u003cmodule:RbConfig\u003e","/root/.monoruby/v0.3.0/lib/rbconfig.rb:327"],["block in RbConfig.expand","/root/.monoruby/v0.3.0/lib/rbconfig.rb:310"],["Hash#each_value","/root/.monoruby/v0.3.0/builtins/hash.rb:92"],["block in \u003ctop (required)\u003e","/root/.monoruby/v0.3.0/builtins/startup.rb:224"],["block in \u003ctop (required)\u003e","/root/.monoruby/v0.3.0/builtins/startup.rb:225"],["block in RbConfig.fire_update!","/root/.monoruby/v0.3.0/lib/rbconfig.rb:355"],["block in RbConfig.fire_update!","/root/.monoruby/v0.3.0/lib/rbconfig.rb:357"],["block in RbConfig.fire_update!","/root/.monoruby/v0.3.0/lib/rbconfig.rb:358"],["Vec#vdot","app_aobench.rb:46"],["Object#clamp","app_aobench.rb:151"],["Vec#vsub","app_aobench.rb:36"],["Vec#vnormalize","app_aobench.rb:54"],["Vec#vcross","app_aobench.rb:40"]],"syms":["__GI___libc_free","__memcpy_avx512_unaligned_erms","\u003ccore::iter::adapters::flatten::FlatMap\u003ccore::ops::range::Range\u003cusize\u003e, core::iter::adapters::map::Map\u003ccore::iter::adapters::filter::Filter\u003ccore::slice::iter::Iter\u003cmonoruby::codegen::jitgen::gp_alloc::Holder\u003e, \u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::pairs\u003c\u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::dirty_residents::{closure#0}\u003e::{closure#0}::{closure#0}\u003e, \u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::pairs\u003c\u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::dirty_residents::{closure#0}\u003e::{closure#0}::{closure#1}\u003e, \u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::pairs\u003c\u003cmonoruby::codegen::jitgen::gp_alloc::GpRegFile\u003e::dirty_residents::{closure#0}\u003e::{closure#0}\u003e as core::iter::traits::iterator::Iterator\u003e::next","\u003cmonoruby::codegen::jitgen::state::slot::SlotState\u003e::discard_keeping_links","core::ptr::drop_glue::\u003cmonoruby::codegen::jitgen::asmir::AsmIr\u003e","_int_malloc","\u003cmonoruby::value::rvalue::RValue\u003e::pack","\u003cmonoruby::globals::gvar::GvarTable\u003e::get_simple","\u003cmonoruby::executor::Executor\u003e::find_method_in","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::alloc","\u003cmonoruby::alloc::Page\u003cmonoruby::value::rvalue::RValue\u003e\u003e::drop_inner_cells","\u003cmonoruby::executor::Executor\u003e::invoke_method_in","\u003cmonoruby::alloc::RurubyAlloc as core::alloc::global::GlobalAlloc\u003e::alloc","\u003cmonoruby::globals::store::class::ClassInfo\u003e::get_ivarid","\u003cmonoruby::codegen::jitgen::state::AbstractFrame\u003e::clear_above","\u003cmonoruby::codegen::jitgen::state::AbstractFrame\u003e::load","\u003cmonoruby::globals::store::Store\u003e::is_simple_call","core::ptr::drop_glue::\u003cmonoruby::codegen::jitgen::WriteBack\u003e","monoruby::builtins::io::io_print","\u003cmonoruby::id_table::IdentId\u003e::get_id","monoruby::prof::enter_malloc_slow","\u003cmonoruby::value::rvalue::io::IoInner\u003e::write","monoruby::codegen::runtime::chain_deopt","\u003cmonoasm::jit_memory::MemPage\u003e::emitl","\u003chashbrown::raw::RawTable\u003c(monoruby::basic_block::BasicBlockId, (bool, alloc::vec::Vec\u003c(usize, monoruby::executor::SlotId)\u003e))\u003e\u003e::remove_entry::\u003chashbrown::map::equivalent_key\u003cmonoruby::basic_block::BasicBlockId, monoruby::basic_block::BasicBlockId, (bool, alloc::vec::Vec\u003c(usize, monoruby::executor::SlotId)\u003e)\u003e::{closure#0}\u003e","do_sin","core::ptr::drop_glue::\u003cmonoruby::codegen::jitgen::asmir::AsmInst\u003e","\u003cmonoasm::jit_memory::JitMemory\u003e::modrm","reduce_sincos","\u003cmonoasm::jit_memory::JitMemory\u003e::encode","\u003cmonoruby::globals::store::Store as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark","\u003cmonoruby::globals::prng::Mt\u003e::next_u32","monoruby::codegen::runtime::create_array","unlink_chunk","do_cos","_int_free","monoruby::builtins::kernel::rand","libc_feholdsetround_sse_ctx","__cos_fma","__memcmp_evex_movbe","__sin_fma","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::sweep_page","monoruby::builtins::array::init_fill","monoruby::codegen::runtime::vm_handle_arguments","__GI___libc_malloc","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark","monoruby::executor::execute_gc","\u003cmonoruby::vm::ALLOC::{closure#0} as core::ops::function::FnOnce\u003c(\u0026monoruby::vm::Vm,)\u003e\u003e::call_once","monoruby::builtins::kernel::print","libc.so.6+0x198680","\u003cmonoruby::codegen::jitgen::context::JitContext\u003e::compile_specialized_func_uncached","\u003cmonoruby::codegen::jitgen::state::slot::LinkMode\u003e::guarded","\u003cmonoruby::codegen::jitgen::context::JitContext\u003e::specialized_iseq","monoruby::builtins::math::extern_cos","monoruby::builtins::io::io_write_method","libm.so.6+0x7bad0","monoruby::codegen::runtime::args::fill_positional_args","libc_feresetround_sse","monoruby::scheduler::has_other_live_threads","\u003cmonoruby::value::rvalue::io::NewlineMode\u003e::apply","\u003csmallvec::SmallVec\u003c[monoruby::value::Value; 5]\u003e as core::iter::traits::collect::Extend\u003cmonoruby::value::Value\u003e\u003e::extend::\u003ccore::iter::adapters::copied::Copied\u003ccore::iter::adapters::rev::Rev\u003ccore::slice::iter::Iter\u003cmonoruby::value::Value\u003e\u003e\u003e\u003e","\u003calloc::vec::Vec\u003ccore::ptr::non_null::NonNull\u003cmonoruby::alloc::Page\u003cmonoruby::value::rvalue::RValue\u003e\u003e\u003e\u003e::retain_mut::\u003c\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::prepare_sweep::{closure#0}\u003e","monoruby::builtins::math::extern_sin","monoruby::codegen::runtime::args::handle_invoker_arguments","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::lazy_sweep_step","\u003cmonoruby::fork::ForkableRwLock\u003cmonoruby::id_table::IdentifierTable\u003e\u003e::get","\u003cmonoruby::value::rvalue::RValue\u003e::new_object_with_ivar_capacity","\u003cmonoruby::globals::store::class::ClassInfo as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark","_mid_memalign","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::gc::\u003cmonoruby::executor::Root\u003e","do_sincos","\u003cmonoruby::globals::store::GlobalMethodCache\u003e::get","\u003chashbrown::raw::RawIterRange\u003c(alloc::boxed::Box\u003c[u8]\u003e, monoruby::value::Value)\u003e\u003e::fold_impl::\u003c\u003chashbrown::map::Iter\u003calloc::boxed::Box\u003c[u8]\u003e, monoruby::value::Value\u003e as core::iter::traits::iterator::Iterator\u003e::fold\u003c(), \u003cstd::collections::hash::map::Values\u003calloc::boxed::Box\u003c[u8]\u003e, monoruby::value::Value\u003e as core::iter::traits::iterator::Iterator\u003e::fold\u003c(), \u0026mut core::iter::traits::iterator::Iterator::for_each::call\u003c\u0026monoruby::value::Value, \u003cmonoruby::globals::store::Store as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark::{closure#5}\u003e::{closure#0}\u003e::{closure#0}\u003e::{closure#0}, ()\u003e","libc.so.6+0x1a1e80","monoruby::builtins::array::array_alloc_func","\u003chashbrown::raw::RawIterRange\u003c(monoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState)\u003e\u003e::fold_impl::\u003c\u003chashbrown::map::Iter\u003cmonoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState\u003e as core::iter::traits::iterator::Iterator\u003e::fold\u003c(), \u003cstd::collections::hash::map::Values\u003cmonoruby::id_table::IdentId, monoruby::globals::store::class::constants::ConstState\u003e as core::iter::traits::iterator::Iterator\u003e::fold\u003c(), core::iter::traits::iterator::Iterator::for_each::call\u003c\u0026monoruby::globals::store::class::constants::ConstState, \u003cmonoruby::globals::store::class::ClassInfo as monoruby::alloc::GC\u003cmonoruby::value::rvalue::RValue\u003e\u003e::mark::{closure#0}\u003e::{closure#0}\u003e::{closure#0}\u003e::{closure#0}, ()\u003e","monoruby::globals::store::class::default_alloc_func","\u003csmallvec::SmallVec\u003c[monoruby::value::Value; 5]\u003e\u003e::resize","libc.so.6+0xeca10","monoruby::value::rvalue::io::stdout_buf","\u003cmonoruby::value::rvalue::array::Array\u003e::set_index","\u003cmonoruby::alloc::Allocator\u003cmonoruby::value::rvalue::RValue\u003e\u003e::for_each_live::\u003cmonoruby::value::rvalue::io::flush_open_files::{closure#0}::{closure#0}\u003e"],"classes":["#\u003cClass:Errno\u003e","Array","#\u003cClass:RbConfig\u003e","Hash","#\u003cClass:main\u003e","#\u003cClass:Vec\u003e","Vec","#\u003cClass:Ray\u003e","Sphere","#\u003cClass:Isect\u003e","Integer","Scene","Plane","#\u003cClass:Array\u003e"],"cpu":{"stacks":[[7,0,-1,0,0,1,2,3,2,4,2,5,2,6,7,8,7],[5,1,-1,0,0,1,2,3,2,4,2,5,2,6],[5,2,-1,0,0,1,2,3,2,4,2,5],[5,3,-1,0,0,1,2,3,2,4],[5,4,-1,0,0,1,2,3,2,4],[7,5,-1,0,0,1,2,3,2,4],[3,6,-1,0,0,1,2,3,2,4,9],[0,-1,25,0,0,1,2,3,2,4,2,5,2,6],[3,7,-1,0,0,1,2,3,2,4,9],[0,-1,17,0,0,1,2,3,2,4,2,5,2,6,10],[3,8,-1,0,0,1,2,3,2,4,9],[3,9,-1,0,0,1,2,3,2,4,9],[3,9,-1,0,0,1,2,3,2,4],[3,6,-1,0,0,1,2,3,2,4],[3,10,-1,0,0,1,2,3,2,4,2,5,2,6,10],[3,11,-1,0,0,1,2,3,2,4,9],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6],[3,6,-1,0,0,1,2,3,2,4,11],[3,10,-1,0,0,1,2,3,2,4,2,5,2,6],[5,1,-1,0,0,1,2,3],[5,12,-1,0,0,1,2,3],[5,13,-1,0,0,1,2,3],[5,14,-1,0,0,1,2,3],[5,15,-1,0,0,1,2,3],[5,16,-1,0,0,1,2,3],[5,17,-1,0,0,1,2,3],[3,18,-1,0,0,1,2,3,2,4,9],[0,-1,22,0,0,1,2,3,2,4,2,5,2,6,12],[3,19,-1,0,0,1,2,3,2,4,9],[0,-1,26,0,0,1,2,3,2,4,2,5,2,6],[0,-1,26,0,0,1,2,3,2,4,2,5],[7,20,-1,0,0,1,2,3,2,4,9,13],[3,21,-1,0,0,1,2,3,2,4,9,13],[3,22,-1,0,0,1,2,3,2,4,2,5,2,6],[5,23,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[5,24,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15],[3,25,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[0,-1,29,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[5,26,-1,0,0,1,2,3,2,4,2,5,2,6,14],[7,5,-1,0,0,1,2,3,2,4,2,5,2,6,14],[5,27,-1,0,0,1,2,3,2,4,2,5,2,6,14],[5,14,-1,0,0,1,2,3,2,4,2,5,2,6],[3,28,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[5,12,-1,0,0,1,2,3,2,4,2,5,2,6],[5,29,-1,0,0,1,2,3,2,4,2,5,2,6],[4,30,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,10,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[0,-1,35,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[3,31,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,17],[3,32,-1,0,0,1,2,3,2,4],[0,-1,32,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,12],[7,33,-1,0,0,1,2,3,2,4,2,5,2,6],[3,34,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[7,35,-1,0,0,1,2,3,2,4,2,5,2,6,14,18],[3,36,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,17],[0,-1,40,0,0,1,2,3,2,4,2,5,2,6,14,18],[3,37,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[5,29,-1,0,0,1,2,3,2,4,2,5,2,6,14,18],[3,6,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[0,-1,29,0,0,1,2,3,2,4,2,5,2,6,10],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,10,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,38,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,12],[0,-1,38,0,0,1,2,3,2,4,2,5,2,6],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,12],[3,39,-1,0,0,1,2,3,2,4,9],[3,40,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[4,41,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[0,-1,35,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2],[0,-1,35,0,0,1,2,3,2,4,2,5,2,6,14],[0,-1,35,0,0,1,2,3,2,4,2,5,2,6,14,2],[0,-1,39,0,0,1,2,3,2,4,2,5,2,6],[0,-1,35,0,0,1,2,3,2,4,2,5,2,6,14,2,15],[3,42,-1,0,0,1,2,3,2,4,2,5,2,6,14,7,19,20],[3,9,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,17],[3,43,-1,0,0,1,2,3,2,4],[7,44,-1,0,0,1,2,3,2,4,9,13],[3,10,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,12],[4,45,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[0,-1,41,0,0,1,2,3,2,4,2,5,2,6,14,18],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[3,46,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,47,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,10],[1,-1,-1,0,0,1,2,3,2],[0,-1,32,0,0,1,2,3,2,4,2,5,2,6,12],[1,-1,-1,0,0,1,2,3,2,4,9],[1,-1,-1,0,0,1,2,3,2,4,2,5,2,6],[0,-1,38,0,0,1,2,3,2,4,2,5,2],[0,-1,38,0,0,1,2,3,2,4],[3,48,-1,0,0,1,2,3,2,4,9],[3,49,-1,0,0,1,2,3,2,4,9],[3,10,-1,0,0,1,2,3,2,4,2,5,2,6,14,18],[3,9,-1,0,0,1,2,3,2,4,2,5,2,6,14,7],[5,50,-1,0,0,1,2,3,2,4,2,5,2,6],[5,51,-1,0,0,1,2,3,2,4,2,5,2,6],[5,52,-1,0,0,1,2,3,2,4,2,5,2,6],[5,19,-1,0,0,1,2,3,2,4,2,5,2,6],[3,6,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[4,45,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,12],[3,53,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[4,41,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,12],[3,54,-1,0,0,1,2,3,2,4,9,13],[2,-1,-1,0,0,1,2,3,2,4,2,5,2,6,14,18],[3,55,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[0,-1,42,0,0,1,2,3,2,4,2,5,2,6],[3,56,-1,0,0,1,2,3,2,4,9],[3,57,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[3,58,-1,0,0,1,2,3,2,4,9,13],[0,-1,42,0,0,1,2,3,2,4],[3,59,-1,0,0,1,2,3,2,4,9,13],[4,41,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[0,-1,42,0,0,1,2,3,2,4,2],[3,12,-1,0,0,1,2,3,2,4,9,13],[3,60,-1,0,0,1,2,3,2,4],[4,61,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[7,12,-1,0,0,1,2,3,2,4,9,13],[3,9,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[1,-1,-1,0,0,1,2,3,2,4,9,13],[3,62,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[3,63,-1,0,0,1,2,3,2,4,9],[3,6,-1,0,0,1,2,3,2,4,2,5,2,6,14,7],[4,41,-1,0,0,1,2,3,2,4,2,5,2,6],[0,-1,35,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,17],[4,64,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[7,0,-1,0,0,1,2,3,2,4,9,13],[0,-1,35,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,65,-1,0,0,1,2,3,2,4,9],[3,66,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[0,-1,35,0,0,1,2,3,2,4,2,5,2,6,14,7],[4,67,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[2,-1,-1,0,0,1,2,3,2,4,9,13],[0,-1,42,0,0,1,2,3,2,4,2,5],[3,9,-1,0,0,1,2,3,2,4,2,5,2,6,10],[7,68,-1,0,0,1,2,3,2,4,9,13],[4,69,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[4,45,-1,0,0,1,2,3,2,4,2,5,2,6,14,2],[0,-1,42,0,0,1,2,3,2],[3,70,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[3,71,-1,0,0,1,2,3,2,4,9],[4,72,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,73,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[3,74,-1,0,0,1,2,3,2,4,2,5,2,6,14,7],[3,1,-1,0,0,1,2,3,2,4,9,13],[4,75,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,12],[3,76,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,77,-1,0,0,1,2,3,2,4,2,5,2,6,14,18],[4,41,-1,0,0,1,2,3,2,4,2,5,2,6,14,18],[3,66,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[3,76,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16],[4,78,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,20,-1,0,0,1,2,3,2,4,9,13],[3,79,-1,0,0,1,2,3,2,4,9,13],[4,67,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,12],[3,80,-1,0,0,1,2,3,2,4,2,5,2,6,14,18],[4,1,-1,0,0,1,2,3,2,4,2,5,2,6,14,2,15,2,16,10],[3,76,-1,0,0,1,2,3,2,4,2,5,2,6],[9,81,-1,0]],"threads":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"buckets":[[0,1,1,1,2,1,3,1,4,1,5,1,6,1,7,1,8,1,9,1],[7,3,9,1,10,1,11,1,12,1,13,1,14,1,15,1],[7,1,9,1,16,1,17,1,18,1,19,1,20,1,21,1,22,1,23,1],[9,2,14,1,24,1,25,1,26,1,27,1,28,1,29,1,30,1],[6,1,9,4,14,2,18,2,31,1,32,1],[6,1,9,2,14,2,33,1,34,1,35,1,36,1,37,1],[10,1,37,2,38,1,39,1,40,1,41,1,42,1,43,1,44,1],[37,2,45,1,46,1,47,2,48,1,49,1,50,2],[37,3,47,2,50,1,51,1,52,1,53,1,54,1],[37,5,42,1,47,2,50,1,55,1,56,1],[36,1,37,1,42,1,47,1,50,3,54,1,57,1,58,1],[37,1,47,1,48,2,50,1,59,1,60,2,61,1,62,1],[37,1,46,1,47,3,50,2,56,1,63,1,64,1],[37,6,42,1,47,1,50,1,59,1],[37,4,42,1,47,1,54,1,62,1,63,1,64,1,65,1],[37,3,47,3,48,1,52,1,63,1,66,1],[36,1,37,2,42,1,47,3,52,1,60,1,62,1],[8,1,36,1,37,1,42,2,47,1,54,1,60,1,62,1,66,1],[36,1,37,4,46,1,47,2,50,1,60,1,67,1],[37,3,47,2,48,1,50,1,54,1,68,1,69,1],[37,4,47,4,50,1,59,1],[37,3,47,3,70,1,71,2,72,1],[28,1,36,1,37,2,47,1,50,1,54,1,73,1,74,1,75,1],[37,3,46,1,47,3,50,1,71,1,76,1,77,1],[37,1,46,1,47,2,50,2,52,1,64,1,69,1,78,1],[37,3,46,1,47,1,50,2,59,1,60,1,61,1],[37,4,47,3,50,2,61,1],[36,2,37,3,42,1,47,1,50,2,79,1],[37,2,46,1,47,5,50,1,61,1,80,1],[37,3,42,1,47,3,52,1,59,1,60,1],[37,3,47,2,50,1,54,1,59,1,62,1,64,1],[50,1,52,2,54,1,61,1,68,1,81,1,82,1,83,1,84,1],[36,1,37,5,47,1,48,1,50,1,85,1],[37,3,42,1,47,4,50,1,54,1,86,1],[37,3,47,2,50,2,54,1,61,1,79,1],[37,2,46,1,47,2,48,2,50,1,54,1,61,1],[36,1,37,2,46,2,47,1,48,1,50,2,87,1],[6,1,36,1,37,1,45,1,47,2,50,2,52,1,60,1,88,1],[17,1,36,1,37,1,47,2,48,1,54,1,60,1,68,1,89,1],[37,5,47,2,50,1,62,1,80,1],[37,2,42,2,47,3,54,1,76,1,90,1],[37,4,42,1,47,2,54,1,91,1,92,1],[37,5,47,1,60,1,61,1,93,1,94,1,95,1],[37,5,46,1,47,2,52,1,88,1],[36,1,50,1,52,2,62,1,69,1,96,1,97,1,98,1,99,1],[28,1,37,4,47,2,48,1,52,1,54,1],[37,4,46,1,47,2,50,1,100,1,101,1],[37,8,52,1,62,1,67,1],[37,4,46,1,47,2,50,1,54,1,102,1],[37,1,46,1,47,1,50,3,54,2,81,1,103,1],[37,4,46,1,50,2,54,1,75,1,104,1],[37,3,47,2,50,1,52,1,54,2,61,1,69,1],[37,3,46,2,47,2,50,1,54,1,105,1],[37,2,46,2,47,1,48,1,54,1,60,1,106,1,107,1],[37,3,42,1,47,1,50,1,52,1,62,1,67,1,69,1],[37,1,46,1,47,4,48,1,50,1,56,1,60,1],[37,1,42,1,47,2,52,2,62,1,68,1,87,1,95,1,108,1],[36,1,37,1,42,1,50,2,52,2,60,1,69,1,109,1],[37,5,47,2,48,1,60,1,109,1],[37,2,46,1,47,2,52,2,54,1,61,1,110,1],[37,2,47,4,52,2,59,1,61,1],[37,3,46,1,47,3,50,1,52,1,54,1,62,1],[37,3,47,2,48,1,52,1,61,1,75,1,76,1],[42,2,46,1,47,2,48,2,52,2,105,1],[37,3,47,2,50,2,52,1,60,1,62,1],[36,1,37,6,47,2,54,1,60,1],[36,1,37,5,42,2,47,1,50,1],[37,3,47,3,50,1,54,1,107,1,111,1],[36,1,37,3,50,3,63,1,69,1,110,1],[37,2,47,2,54,1,61,1,62,1,63,1,81,1,112,1],[37,3,46,1,47,1,50,1,52,1,54,2,56,1,113,1],[37,2,42,1,47,3,50,1,61,1,62,1,82,1],[37,2,46,1,47,1,50,2,52,1,54,1,60,1,114,1],[37,5,47,3,52,1,82,1],[37,4,47,1,50,3,115,1,116,1],[37,5,42,1,47,2,54,1,117,1,118,1],[37,2,42,2,46,1,47,2,48,1,59,1,94,1],[36,1,37,1,46,1,47,3,50,1,60,1,92,1,119,1],[37,6,47,1,61,1,81,1,85,1],[37,5,46,1,47,1,48,1,54,1,60,1],[36,2,37,5,54,1,60,1,65,1,120,1],[36,1,37,5,47,2,60,1,61,1],[36,1,37,3,46,1,47,3,50,1,61,1],[32,1,37,3,46,1,47,1,50,2,73,1,76,1],[37,5,47,1,50,2,54,1,62,1,121,1],[37,3,47,2,52,1,54,1,61,2,70,1],[36,1,37,3,46,1,47,3,54,1,87,1],[36,1,37,1,42,1,47,4,50,1,113,1,122,1],[37,5,46,1,47,2,54,1,58,1],[37,2,47,2,50,3,52,1,54,2,68,1],[36,1,37,3,47,3,50,2,123,1],[37,2,47,2,50,1,52,2,54,2,107,1],[42,1,45,1,47,4,50,2,54,1,87,1],[37,3,47,3,50,1,52,1,61,1,113,1],[37,4,47,4,50,1,59,1,82,1],[37,6,47,2,50,1,54,1],[36,1,37,2,42,2,46,1,47,1,50,1,52,1,68,1],[37,2,47,1,48,1,50,2,52,1,54,1,56,1,124,1],[36,2,37,4,42,1,47,3,60,1],[37,4,46,1,47,3,54,1,71,1],[36,1,37,4,47,2,48,1,50,1,52,1],[36,3,37,3,47,2,54,1,78,1],[36,1,37,4,42,1,47,1,48,1,50,1,125,1],[37,8,47,1,69,1,112,1],[37,6,46,1,47,2,60,1],[37,4,42,1,47,3,50,1,54,1],[36,1,37,4,47,1,61,1,63,1,111,1,126,1],[37,5,47,2,50,1,63,1,127,1],[37,3,47,4,63,1,81,1,116,1,122,1],[37,2,47,2,50,1,52,1,54,1,61,1,108,1,128,1],[37,2,42,1,47,2,48,1,50,1,62,2,129,1],[36,1,37,1,47,1,50,2,54,2,76,1,92,1,130,1],[36,2,37,2,47,4,50,1,54,1,61,1],[36,1,37,6,47,1,50,1,54,1],[37,4,47,2,50,1,54,1,67,1,76,1],[37,5,42,1,47,2,54,1,71,1],[37,2,42,1,47,2,50,2,54,2,61,1],[37,2,47,6,60,1,61,1,131,1],[37,4,46,1,50,1,52,1,67,1,107,1,132,1],[36,1,37,3,47,1,52,1,54,3,60,1],[37,4,47,1,50,1,52,1,62,1,63,1,117,1],[37,3,42,1,47,3,48,1,54,1,61,1],[28,1,37,4,46,1,47,1,48,1,50,2,54,1],[37,3,46,1,47,1,50,1,52,1,54,2,62,1],[37,5,47,2,82,1,122,1,133,1],[37,4,47,2,50,1,52,1,54,1,61,1],[37,3,42,1,46,1,47,1,50,1,54,1,102,1,134,1],[37,3,42,1,47,4,48,1,50,1,54,1],[37,4,42,1,46,1,47,1,50,2,61,1],[37,3,47,1,52,1,61,1,62,2,113,1,135,1],[36,1,37,6,42,1,50,1,61,1],[36,2,37,2,47,1,48,1,50,2,56,1,74,1,136,1],[37,2,47,2,50,2,54,3,62,1],[37,2,46,2,47,3,48,1,50,1,52,1],[37,3,50,2,62,2,71,1,81,1,134,1],[36,1,37,4,47,2,50,2,56,1],[36,1,37,4,47,3,50,2,61,1],[37,2,47,1,50,1,56,2,60,1,70,1,115,1,137,1],[36,1,37,2,48,2,50,2,52,1,60,1,61,1],[36,1,37,1,46,1,47,5,50,1,60,1],[36,1,37,4,47,1,50,2,52,1,69,1],[37,2,46,3,47,1,50,1,54,2,61,1,138,1],[8,1,37,4,47,2,50,1,54,1,61,1],[36,1,37,3,46,1,47,2,48,1,50,1,61,1],[36,1,37,1,46,1,47,1,50,4,69,1,139,1],[36,1,37,3,47,4,50,1,54,1,70,1],[37,8,46,1,56,1],[36,2,37,1,46,3,47,1,50,2,54,1],[37,3,42,1,46,1,47,2,50,2,107,1],[37,3,42,1,46,1,47,2,50,1,54,1,69,1],[37,4,47,3,50,2,60,1,137,1],[37,4,42,1,46,2,48,1,69,1,84,1],[36,1,37,3,47,1,50,1,54,1,67,1,81,1,140,1],[36,1,37,4,45,1,46,3,47,1],[16,1,36,1,37,2,47,2,52,1,54,2,70,1],[36,1,37,4,46,1,47,1,54,1,60,1,61,2],[37,3,46,1,47,5,52,1],[37,2,47,1,50,1,52,1,54,2,60,1,63,1,106,1],[37,2,47,2,49,1,60,1,61,2,69,1,83,1],[37,5,46,1,62,1,67,1,81,1,107,1,128,1],[37,2,46,1,47,2,52,1,54,2,70,1,78,1],[36,2,37,3,47,1,50,1,52,1,111,1,141,1],[37,3,46,1,47,3,50,1,54,1,137,1],[36,1,37,2,46,2,50,3,61,1,69,1],[37,3,42,1,48,2,50,2,62,1,69,1,82,1],[37,3,42,1,47,1,48,1,50,2,62,1,142,1],[37,2,47,1,50,1,54,1,56,1,60,1,63,1,113,1,124,1],[37,4,46,1,47,4,105,1],[37,7,46,1,54,1,61,1],[42,1,47,3,50,1,54,1,61,3,70,1,141,1],[36,1,37,4,47,1,50,1,52,1,87,1,143,1],[37,2,46,1,47,1,48,1,50,2,52,1,69,1,144,1],[37,3,47,2,54,1,61,1,68,1,69,1,108,1],[37,2,46,1,47,4,62,1,69,1,75,1],[28,1,37,2,47,3,48,1,50,2,81,1,107,1],[36,1,37,4,42,1,47,1,54,1,71,1,113,1],[37,4,46,1,47,1,50,1,76,1,87,1,117,1],[37,2,46,1,47,3,50,1,52,2,54,1],[36,1,37,3,46,2,47,3,54,1,81,1],[37,3,47,2,54,1,59,1,63,1,67,1,68,1],[36,1,37,2,46,2,47,3,54,1,60,1],[36,2,37,3,47,2,62,1,73,1,145,1],[28,1,37,5,47,1,62,1,88,1,111,1],[36,1,37,4,47,2,48,1,50,1,54,1,102,1],[37,3,46,1,47,1,50,2,54,1,74,1,122,1],[36,1,37,3,47,2,50,1,52,1,81,1,109,1],[37,5,47,2,50,1,61,1,76,1],[37,4,47,4,59,1,104,1],[18,1,37,3,47,1,50,2,54,1,60,1,67,1,82,1],[37,5,42,1,47,4],[37,2,47,2,50,1,54,1,60,1,62,1,63,1,119,1],[37,5,46,1,50,2,54,1,69,1],[36,1,37,5,47,2,52,1,60,1,63,1],[37,2,47,1,48,2,50,2,74,1,107,1,112,1],[36,1,37,3,46,1,47,1,50,1,52,1,87,1,146,1],[37,3,46,2,47,3,48,1,54,1],[37,3,47,4,50,1,61,1,107,1],[36,1,37,3,46,1,48,2,50,2,56,1,60,1],[37,1,47,1,48,1,50,1,54,1,60,1,61,1,69,1,82,1,121,1],[46,1,47,4,48,1,60,2,74,1,95,1],[36,1,47,3,50,2,54,2,62,1,69,1],[36,1,37,2,42,1,47,3,52,1,87,1,107,1],[36,1,37,2,46,1,48,1,50,1,54,1,61,1,69,1,82,1,125,1],[37,3,47,2,50,1,54,1,87,1,113,1,147,1],[37,3,46,1,47,2,50,2,63,1,148,1],[36,1,37,2,45,1,47,1,50,1,54,1,58,1,61,1,111,1],[37,3,46,1,47,3,50,2,52,1,107,1],[36,1,37,3,42,1,47,2,50,2,82,1],[37,4,42,1,50,1,54,1,61,1,62,1,81,1],[37,3,46,1,47,3,60,2,85,1],[37,4,47,1,54,1,60,2,62,1,67,1],[37,3,46,1,47,3,48,1,54,1,61,1,74,1],[37,2,47,3,48,1,61,2,82,1,87,1],[37,5,46,2,52,1,59,1,60,1],[37,1,47,2,50,2,54,3,61,1,107,1],[36,1,37,2,50,2,52,1,60,2,61,1,119,1],[37,2,46,1,47,5,50,2,121,1],[37,4,47,2,48,1,52,1,60,1,108,1],[37,5,47,2,52,1,54,1,123,1],[37,6,48,1,50,2,81,1],[37,6,46,1,47,1,59,1,60,2],[36,1,37,1,46,2,47,2,50,1,52,1,107,1,113,1],[37,4,47,5,56,1],[37,4,48,2,50,2,52,1,60,1],[36,1,37,2,47,4,48,1,50,2],[36,1,37,3,47,2,50,2,54,1,56,1,61,1],[36,2,37,2,47,1,54,2,69,1,70,1,92,1],[37,5,47,2,50,1,52,1,62,1],[37,4,47,5,50,1],[37,3,46,1,47,4,50,1,54,1],[32,1,36,3,37,3,42,1,47,2,54,1],[37,5,46,1,47,2,118,1,131,1],[37,1,47,1,48,1,50,1,54,1,56,1,62,1,71,1,82,1,149,1],[37,2,45,1,46,2,47,2,54,1,60,2],[37,6,46,2,47,1,56,1],[37,4,46,2,47,1,50,1,52,1,81,1,111,1],[8,1,37,3,50,2,52,1,54,1,67,1,150,1],[37,3,46,1,47,2,50,2,54,1,80,1],[37,3,47,1,50,1,60,1,62,1,63,1,87,1,121,1],[36,1,37,2,47,2,50,2,61,3,71,1],[37,1,46,1,47,3,50,3,54,1,76,1],[37,4,42,1,47,1,50,2,60,1,107,1],[14,1,37,1,42,1,47,2,50,2,54,1,82,1,121,1],[10,1,37,3,50,3,52,1,69,1,140,1],[36,1,37,3,46,1,47,1,54,1,60,1,82,1,105,1,107,1],[36,2,37,1,47,1,48,1,50,2,62,1,63,1,69,1],[36,1,46,3,47,2,50,2,81,1,82,1],[36,1,37,5,46,1,47,3],[36,1,37,5,47,2,54,1,80,1],[37,3,47,1,50,1,52,1,59,1,62,1,111,1,113,1,151,1],[18,1,37,2,46,2,50,2,56,1,59,1,60,1],[37,3,47,2,50,2,52,1,62,1,73,1],[28,1,37,1,46,1,47,2,48,1,50,1,54,3],[36,1,37,4,46,1,47,4,69,1],[37,2,46,1,47,4,50,3],[37,3,46,1,47,2,48,1,50,1,54,2],[36,1,37,4,46,1,47,1,48,1,52,1,61,1],[36,1,37,3,47,1,50,1,61,1,76,1,81,2],[37,4,46,1,50,2,54,1,61,1,108,1,128,1],[37,5,52,1,61,1,107,1,114,1,152,1],[36,1,37,5,47,2,54,1,61,1],[37,5,47,1,50,2,54,1,71,1],[36,1,37,7,46,1,47,1],[37,2,42,1,46,1,47,3,50,2,66,1,87,1],[37,1,46,1,47,1,50,1,54,2,60,1,63,1,82,1,107,1],[36,2,37,5,47,2,52,1],[37,3,42,1,47,2,48,1,50,1,54,1,61,1],[36,2,37,4,47,2,50,1,62,1,105,1],[36,1,37,2,47,4,50,1,61,1,153,1],[37,3,47,3,52,2,60,1,69,1],[37,4,47,2,48,1,50,1,52,1,154,1],[46,1,47,3,48,1,50,4,137,1],[36,1,37,4,42,2,47,1,48,1,50,1,69,1],[37,4,46,1,47,2,48,1,50,1,54,1],[36,1,37,4,47,2,50,1,73,1,137,1],[37,5,50,1,70,1,76,1,85,1,112,1],[37,2,46,1,47,3,48,1,52,1,121,1,155,1],[37,6,46,1,47,1,50,1,54,1,113,1],[8,1,37,4,42,1,50,1,59,1,63,1,121,1],[37,2,47,2,48,1,50,1,60,1,63,1,100,1,156,1],[37,3,47,3,50,1,60,1,107,1,134,1],[36,1,37,4,50,1,54,1,56,1,68,1,82,1],[37,5,42,1,46,2,47,1,69,1,87,1],[36,1,37,4,47,1,61,2,70,1,108,1],[37,2,47,3,48,1,50,1,60,1,67,1,69,1],[37,5,50,1,54,1,81,1,113,1,137,1],[37,4,46,1,47,4,157,1,158,1],[37,1,46,2,47,1,50,2,54,2,81,1,112,1],[37,1,46,1,47,1,50,2,54,1,59,1,87,1,115,1,119,1],[37,4,47,2,50,3,62,1],[36,1,37,3,47,3,50,1,61,1,82,1],[37,7,50,1,60,1,81,1,113,1],[37,2,46,1,47,2,52,2,54,1,61,1,63,1],[32,1,36,1,37,1,42,1,47,1,50,2,71,1,102,1,147,1],[37,2,47,2,50,1,54,1,60,1,62,1,69,1,141,1],[36,3,37,1,47,2,48,1,50,2,76,1],[36,3,37,4,47,1,54,1,63,1,125,1],[37,3,47,1,48,2,50,1,54,1,59,1,61,1],[37,5,60,1,62,1,159,1]]},"alloc":{"stacks":[],"threads":[],"buckets":[]},"malloc":{"stacks":[],"threads":[],"buckets":[]},"jit":{"compiles":43,"loops":4,"failed":0,"ns":29751185,"codeBytes":765345,"units":[[21,0,0,4240,163674,0],[22,1,1,2152,96380,0],[23,2,0,2501,81600,0],[24,3,1,2536,104852,0],[25,2,0,4208,67612,0],[26,2,0,1167,18159,0],[27,2,0,6161,189018,0],[28,3,1,2279,71951,0],[29,4,0,3763,60447,0],[30,4,0,2896,44674,0],[31,2,0,2119,50965,0],[22,1,0,2301,98681,0],[32,2,0,3758,47404,0],[33,2,0,2449,30132,0],[7,5,0,1836,120021,0],[34,6,0,2046,45561,0],[7,7,0,1620,32845,0],[10,8,0,10253,220212,0],[7,9,0,3860,67666,0],[2,10,1,1581,52875,0],[2,10,0,2142,56798,0],[6,11,0,35029,660606,0],[12,12,0,6892,164328,0],[35,11,0,867,29280,0],[5,11,0,37947,1175177,0],[4,11,0,50276,2696790,0],[3,11,0,53233,7117385,0],[36,6,0,3014,206014,0],[37,6,0,6544,203696,0],[10,8,0,31511,559461,0],[16,11,0,31479,506196,0],[15,11,0,35202,1108941,0],[12,12,0,11419,242137,0],[7,13,0,3758,123892,0],[38,6,0,4321,93949,0],[14,11,0,48914,3003028,0],[18,11,0,43876,554728,0],[6,11,0,41570,645533,0],[4,11,0,57180,1979512,0],[5,11,0,44851,1056580,0],[18,11,0,45512,774394,0],[18,11,0,45961,812658,0],[3,11,0,60121,4315373,0]]},"gc":{"kinds":[{"kind":"minor","count":545,"ns":25145284,"markNs":17950171,"marked":24497},{"kind":"major","count":8,"ns":1361088,"markNs":1213751,"marked":25682}],"pages":33,"live":28,"allocated":80218364},"threads":[[0,"main",2763,0.000,-1]]}</script>
 <script>
 "use strict";
 const D = JSON.parse(document.getElementById("data").textContent);
@@ -171,7 +181,23 @@ const NB = Math.max(1, M.buckets | 0);
 const NT = D.tiers.length;
 // One CPU sample's worth of the sampled clock, in ms.
 const SPAN = M.clock === "wall" ? M.wall : M.cpuTime;
-const MS_PER_SAMPLE = M.samples ? SPAN * 1000 / M.samples : 0;
+const MS_PER_SAMPLE = M.msPerSample != null ? M.msPerSample : M.samples ? SPAN * 1000 / M.samples : 0;
+// The tiers from WAIT_TIER on are a waiting thread's (the wall-clock mode
+// records each wait whole, as the samples its time is worth).
+const WAIT_TIER = M.waitTier != null ? M.waitTier : NT;
+const isWait = (t) => t >= WAIT_TIER;
+// The time line is wall time, cut into equal buckets, whatever the clock
+// the samples were taken on (pages of older profiles: the sampled clock).
+const TL_SPAN = M.span != null ? M.span : SPAN;
+// The threads that ran Ruby: [number, name, tid, start ms, end ms (-1: at
+// exit)]; number -1 is the records of threads that never ran Ruby.
+const THREADS = D.threads || [];
+const threadOf = (no) => THREADS.find((t) => t[0] === no);
+function threadLabel(no) {
+  const t = threadOf(no);
+  if (no < 0) return t ? t[1] : "(other threads)";
+  return "#" + no + " " + (t ? t[1] : "");
+}
 
 //
 // Small helpers
@@ -222,8 +248,9 @@ function basename(loc) {
 // Profiles: the stacks of one kind of event
 //
 // A stack is `head` words, the number of frameless-inlined frames at its
-// top, and its Ruby frames, oldest first. A bucket is a flat list of
-// (stack, count) pairs, or (stack, count, weight) triples.
+// top, and its Ruby frames, oldest first; `threads` has the thread of each
+// stack. A bucket is a flat list of (stack, count) pairs, or (stack, count,
+// weight) triples.
 //
 const PROFILES = {
   cpu: { src: D.cpu, head: 3, stride: 2, on: M.modes.cpu && D.cpu.stacks.length > 0 },
@@ -254,16 +281,22 @@ const metricKeys = () => Object.keys(METRICS).filter((k) => PROFILES[METRICS[k].
 const state = {
   tab: null,
   range: [0, NB],          // buckets [a, b)
+  thread: null,            // a thread's number, or null: all of them
+  waits: true,             // count the time threads spent waiting
   metric: null,
-  flame: { reverse: false, search: "", zoom: null },
+  flame: { reverse: false, search: "", zoom: null, threads: false },
   methods: { selected: null, filter: "" },
 };
 const ranged = () => state.range[0] !== 0 || state.range[1] !== NB;
+// Whether stack *i* of profile *p* is in the selected thread.
+const inThread = (p, i) => (state.thread === null || !p.src.threads || p.src.threads[i] === state.thread) &&
+  (state.waits || p !== PROFILES.cpu || !isWait(p.src.stacks[i][0]));
+const hasWaits = () => PROFILES.cpu.on && D.cpu.stacks.some((s) => isWait(s[0]));
 
-// The value of every stack of *metric* in the selected range.
+// The value of every stack of *metric* in the selected range and thread.
 const valueCache = new Map();
 function values(metricKey) {
-  const key = metricKey + "|" + state.range;
+  const key = metricKey + "|" + state.range + "|" + state.thread + "|" + state.waits;
   let v = valueCache.get(key);
   if (v) return v;
   const m = METRICS[metricKey], p = PROFILES[m.profile];
@@ -272,7 +305,7 @@ function values(metricKey) {
   const hi = Math.min(state.range[1], p.src.buckets.length);
   for (let b = state.range[0]; b < hi; b++) {
     const row = p.src.buckets[b];
-    for (let i = 0; i < row.length; i += p.stride) v[row[i]] += row[i + off];
+    for (let i = 0; i < row.length; i += p.stride) if (inThread(p, row[i])) v[row[i]] += row[i + off];
   }
   if (valueCache.size > 12) valueCache.clear();
   valueCache.set(key, v);
@@ -281,17 +314,21 @@ function values(metricKey) {
 const sum = (a) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; };
 
 // Frames: a key packs what a frame is and its index.
-const K = { RUBY: 0, INLINED: 1, TIER: 2, SYM: 3, CLASS: 4, SITE: 5 };
+const K = { RUBY: 0, INLINED: 1, TIER: 2, SYM: 3, CLASS: 4, SITE: 5, THREAD: 6 };
 const KSHIFT = 1 << 24;
 const kkind = (k) => Math.floor(k / KSHIFT), kid = (k) => k % KSHIFT;
 const frameCache = {};
 // The frames of every stack of a profile, root first, with the leaves that
-// say what the sample was (tier and native function; class; call site).
-function framesOf(profile) {
-  if (frameCache[profile]) return frameCache[profile];
+// say what the sample was (tier and native function; class; call site),
+// and with *threads* the stack's thread as its root.
+function framesOf(profile, threads) {
+  const ck = profile + "|" + !!threads;
+  if (frameCache[ck]) return frameCache[ck];
   const p = PROFILES[profile];
-  const out = p.src.stacks.map((s) => {
+  const out = p.src.stacks.map((s, si) => {
     const ninl = s[p.head], n = s.length - p.head - 1, f = [];
+    // a thread number is >= -1: shift it so that the key stays >= 0
+    if (threads && p.src.threads) f.push(K.THREAD * KSHIFT + p.src.threads[si] + 1);
     for (let i = 0; i < n; i++) {
       f.push((i >= n - ninl ? K.INLINED : K.RUBY) * KSHIFT + s[p.head + 1 + i]);
     }
@@ -305,7 +342,7 @@ function framesOf(profile) {
     }
     return f;
   });
-  return frameCache[profile] = out;
+  return frameCache[ck] = out;
 }
 function frameName(k) {
   const id = kid(k);
@@ -315,6 +352,7 @@ function frameName(k) {
     case K.TIER: return "[" + D.tiers[id][1] + "]";
     case K.SYM: case K.SITE: return D.syms[id];
     case K.CLASS: return D.classes[id];
+    case K.THREAD: return "[thread " + threadLabel(id - 1) + "]";
   }
   return "?";
 }
@@ -327,6 +365,7 @@ function frameSub(k) {
     case K.SYM: return "Rust / C function the PC was in";
     case K.SITE: return "Rust / C function that asked for the memory";
     case K.CLASS: return "class of the allocated object";
+    case K.THREAD: { const t = threadOf(id - 1); return t && t[2] ? "OS thread " + t[2] : "thread"; }
   }
   return "";
 }
@@ -444,7 +483,8 @@ function metricSelect(onchange) {
   s.addEventListener("change", () => { state.metric = s.value; onchange(); });
   return s;
 }
-const rangeNote = () => ranged() ? " In the selected part of the run." : "";
+const rangeNote = () => (ranged() ? " In the selected part of the run." : "") +
+  (state.thread !== null ? " Thread " + threadLabel(state.thread) + " only." : "");
 
 //
 // Aggregates
@@ -477,6 +517,7 @@ function methodStats(metricKey) {
 }
 function tierTotals() {
   const v = values("cpu"), t = new Float64Array(NT);
+  // (v is 0 for the stacks of the other threads)
   D.cpu.stacks.forEach((s, i) => { t[s[0]] += v[i]; });
   return t;
 }
@@ -503,20 +544,24 @@ function mixBar(tiers) {
 //
 const tl = { canvas: document.getElementById("tl"), drag: null, hover: -1, series: null, only: -1 };
 function timelineSeries() {
-  if (tl.series) return tl.series;
+  if (tl.series && tl.series.thread === state.thread && tl.series.waits === state.waits) return tl.series;
   const tiers = Array.from({ length: NB }, () => new Float64Array(NT));
   D.cpu.buckets.forEach((row, b) => {
-    for (let i = 0; i < row.length; i += 2) tiers[b][D.cpu.stacks[row[i]][0]] += row[i + 1];
+    for (let i = 0; i < row.length; i += 2) {
+      if (inThread(PROFILES.cpu, row[i])) tiers[b][D.cpu.stacks[row[i]][0]] += row[i + 1];
+    }
   });
   const per = (p, off) => {
     const a = new Float64Array(NB);
-    p.src.buckets.forEach((row, b) => { for (let i = 0; i < row.length; i += p.stride) a[b] += row[i + off]; });
+    p.src.buckets.forEach((row, b) => {
+      for (let i = 0; i < row.length; i += p.stride) if (inThread(p, row[i])) a[b] += row[i + off];
+    });
     return a;
   };
   const extra = [];
   if (PROFILES.alloc.on) extra.push({ label: "objects", data: per(PROFILES.alloc, 1), fmt: fmtCompact });
   if (PROFILES.malloc.on) extra.push({ label: "malloc", data: per(PROFILES.malloc, 2), fmt: fmtBytes });
-  return tl.series = { tiers, extra };
+  return tl.series = { tiers, extra, thread: state.thread, waits: state.waits };
 }
 const TL = { left: 62, right: 8, top: 4, plot: 168, axis: 18, rowH: 20 };
 function drawTimeline() {
@@ -563,11 +608,11 @@ function drawTimeline() {
   const axisY = TL.top + TL.plot;
   g.fillStyle = css("--axis"); g.fillRect(x0, axisY, pw, 1);
   g.textAlign = "center";
-  if (SPAN > 0) {
+  if (TL_SPAN > 0) {
     const steps = [1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600];
-    const step = steps.find((v) => SPAN / v <= Math.max(2, pw / 90)) || 600;
-    for (let t = 0; t <= SPAN + 1e-9; t += step) {
-      const x = x0 + t / SPAN * pw;
+    const step = steps.find((v) => TL_SPAN / v <= Math.max(2, pw / 90)) || 600;
+    for (let t = 0; t <= TL_SPAN + 1e-9; t += step) {
+      const x = x0 + t / TL_SPAN * pw;
       g.fillStyle = css("--axis"); g.fillRect(Math.round(x), axisY, 1, 4);
       g.fillStyle = muted;
       g.textAlign = x < x0 + 14 ? "left" : x > x0 + pw - 14 ? "right" : "center";
@@ -610,13 +655,13 @@ function bucketAt(ev) {
   const pw = r.width - TL.left - TL.right;
   return Math.max(0, Math.min(NB - 1, Math.floor((ev.clientX - r.left - TL.left) / pw * NB)));
 }
-const bucketTime = (b) => b / NB * SPAN * 1000;
+const bucketTime = (b) => b / NB * TL_SPAN * 1000;
 function setRange(a, b) {
   state.range = [a, b];
   state.flame.zoom = null;
   document.getElementById("tl-reset").hidden = !ranged();
   document.getElementById("tl-range").textContent = ranged()
-    ? fmtMs(bucketTime(a)) + " – " + fmtMs(bucketTime(b)) + " of " + fmtMs(SPAN * 1000) : "";
+    ? fmtMs(bucketTime(a)) + " – " + fmtMs(bucketTime(b)) + " of " + fmtMs(TL_SPAN * 1000) : "";
   drawTimeline();
   render();
 }
@@ -707,7 +752,11 @@ function viewOverview(root) {
   if (M.modes.cpu) {
     tiles.append(tile("Sampled time", fmtMs(M.wall * 1000), "wall; " + fmtMs(M.cpuTime * 1000) + " CPU"));
     tiles.append(tile("CPU samples", fmtInt(M.samples),
-      (M.clock === "wall" ? "main thread's wall clock" : "process CPU clock") + ", " + fmtMs(MS_PER_SAMPLE) + " each"));
+      (M.clock === "wall" ? "each Ruby thread's wall clock" : "each Ruby thread's CPU clock") + ", " + fmtMs(MS_PER_SAMPLE) + " each"));
+  }
+  if (THREADS.length > 1) {
+    const n = THREADS.filter((t) => t[0] >= 0).length;
+    tiles.append(tile("Threads", fmtInt(n), n === 1 ? "ran Ruby" : "ran Ruby; see the Threads tab"));
   }
   if (D.objects) tiles.append(tile("Objects allocated", fmtCompact(D.objects.total), "counted exactly"));
   if (D.gc) {
@@ -743,13 +792,19 @@ function viewOverview(root) {
   }
   if (D.objects) {
     const by = new Map();
-    for (const [, c, n] of D.objects.exact) by.set(c, (by.get(c) || 0) + n);
+    let all = 0;
+    for (const [, c, n, t] of D.objects.exact) {
+      if (state.thread !== null && t !== state.thread) continue;
+      by.set(c, (by.get(c) || 0) + n);
+      all += n;
+    }
     const rows = [...by].map(([c, n]) => ({ c, n })).sort((a, b) => b.n - a.n).slice(0, 12);
-    grid.append(card("Most allocated classes", "Every object allocation of the whole run, counted exactly.",
+    grid.append(card("Most allocated classes", "Every object allocation of the whole run, counted exactly." +
+      (state.thread !== null ? " Thread " + threadLabel(state.thread) + " only." : ""),
       makeTable("topclass", [
         { label: "Class", get: (r) => D.classes[r.c], wrap: true },
         { label: "Objects", num: true, get: (r) => r.n, fmt: fmtInt },
-        { label: "%", num: true, get: (r) => r.n, fmt: (n) => fmtPct(n, D.objects.total), bar: { max: rows.length ? rows[0].n : 0 } },
+        { label: "%", num: true, get: (r) => r.n, fmt: (n) => fmtPct(n, all), bar: { max: rows.length ? rows[0].n : 0 } },
       ], rows, { sort: 1 })));
   }
   if (D.gc) grid.append(gcCard());
@@ -777,7 +832,7 @@ function gcCard() {
 const ROW = 19;
 const flame = { tree: null, key: "", nodes: [], byDepth: [], hover: null, canvas: null };
 function buildTree(metricKey, reverse) {
-  const m = METRICS[metricKey], v = values(metricKey), frames = framesOf(m.profile);
+  const m = METRICS[metricKey], v = values(metricKey), frames = framesOf(m.profile, state.flame.threads);
   const root = { k: -1, v: 0, self: 0, ch: new Map(), parent: null, d: -1 };
   for (let i = 0; i < frames.length; i++) {
     const w = v[i];
@@ -806,7 +861,7 @@ function buildTree(metricKey, reverse) {
   return { root, nodes, byDepth };
 }
 function flameTree() {
-  const key = state.metric + "|" + state.range + "|" + state.flame.reverse;
+  const key = state.metric + "|" + state.range + "|" + state.flame.reverse + "|" + state.thread + "|" + state.flame.threads + "|" + state.waits;
   if (flame.key !== key) {
     Object.assign(flame, buildTree(state.metric, state.flame.reverse), { key });
     state.flame.zoom = null;
@@ -822,7 +877,7 @@ function frameFill(k) {
   }
 }
 function frameInk(k) {
-  if (kkind(k) === K.TIER) return kid(k) === 3 ? css("--on-t3") : kid(k) === 9 ? css("--ink") : "#ffffff";
+  if (kkind(k) === K.TIER) return kid(k) === 3 || kid(k) >= 12 ? css("--on-t3") : kid(k) === 9 ? css("--ink") : "#ffffff";
   if (kkind(k) === K.CLASS || kkind(k) === K.SITE) return "#ffffff";
   return css("--ink");
 }
@@ -979,7 +1034,12 @@ function viewFlame(root) {
       : "The Ruby stack of one malloc in " + D.mallocTotals.every + ", then the Rust function that asked for the memory. Counts are scaled up.")
     + " Width is " + m.unit + "; the widest child is on the left." + rangeNote();
   root.append(card(null, null,
-    el("div", { class: "row" }, metricSelect(render), seg, search, matched, el("span", { class: "grow" }),
+    el("div", { class: "row" }, metricSelect(render), seg,
+      THREADS.length > 1 ? el("button", {
+        text: "Threads as roots", title: "Split the graph by thread: each thread's stacks under a frame of its own",
+        "aria-pressed": String(state.flame.threads), onclick: () => { state.flame.threads = !state.flame.threads; render(); },
+      }) : null,
+      search, matched, el("span", { class: "grow" }),
       el("button", { text: "Reset zoom", onclick: () => { state.flame.zoom = null; redraw(); } })),
     el("div", { class: "cap", style: "margin-top:8px", text: caption }),
     legend, crumbs,
@@ -1190,7 +1250,15 @@ function viewObjects(root) {
   // exact for the whole run; from the sampled stacks for a part of it
   let triples, total, note;
   if (!ranged() || !PROFILES.alloc.on) {
-    triples = O.exact; total = O.total;
+    // [method, class, objects, thread]: one row per thread
+    const by = new Map();
+    for (const [f, c, n, t] of O.exact) {
+      if (state.thread !== null && t !== state.thread) continue;
+      const key = f + "|" + c;
+      by.set(key, (by.get(key) || 0) + n);
+    }
+    triples = [...by].map(([k, n]) => { const [f, c] = k.split("|").map(Number); return [f, c, n]; });
+    total = triples.reduce((a, t) => a + t[2], 0);
     note = "Every object allocation of the whole run, counted exactly. The JIT's inline allocation is off while they are counted, so the times of this run are not representative.";
   } else {
     const v = values("alloc"), by = new Map();
@@ -1203,6 +1271,7 @@ function viewObjects(root) {
     total = triples.reduce((a, t) => a + t[2], 0);
     note = "In the selected part of the run: estimates from the stacks recorded for one allocation in " + O.every + ".";
   }
+  if (state.thread !== null) note += " Thread " + threadLabel(state.thread) + " only.";
   root.append(el("div", { class: "tiles" },
     tile(ranged() ? "Objects allocated (estimate)" : "Objects allocated", fmtCompact(total), fmtInt(total)),
     D.gc ? tile("GC collections", fmtInt(D.gc.kinds.reduce((a, k) => a + k.count, 0)), fmtNs(D.gc.kinds.reduce((a, k) => a + k.ns, 0)) + ", whole run") : null,
@@ -1287,12 +1356,216 @@ function viewMalloc(root) {
 }
 
 //
+// Threads
+//
+// Per thread, in the selected range: CPU samples by tier, and the value of
+// the other metrics (every thread, whatever thread is selected).
+function threadTotals() {
+  const by = new Map();
+  const row = (t) => by.get(t) || by.set(t, { t, tiers: new Float64Array(NT), cpu: 0, alloc: 0, mcalls: 0, mbytes: 0 }).get(t);
+  const walk = (p, f) => {
+    const hi = Math.min(state.range[1], p.src.buckets.length);
+    for (let b = state.range[0]; b < hi; b++) {
+      const r = p.src.buckets[b];
+      for (let i = 0; i < r.length; i += p.stride) f(row(p.src.threads[r[i]]), r, i);
+    }
+  };
+  if (PROFILES.cpu.on) walk(PROFILES.cpu, (x, r, i) => {
+    const t = D.cpu.stacks[r[i]][0];
+    x.tiers[t] += r[i + 1];
+    if (!isWait(t)) x.cpu += r[i + 1];
+  });
+  if (PROFILES.alloc.on) walk(PROFILES.alloc, (x, r, i) => { x.alloc += r[i + 1]; });
+  if (PROFILES.malloc.on) walk(PROFILES.malloc, (x, r, i) => { x.mcalls += r[i + 1]; x.mbytes += r[i + 2]; });
+  // the exact object counts, for the whole run
+  if (D.objects && !ranged()) {
+    for (const x of by.values()) x.alloc = 0;
+    for (const [, , n, t] of D.objects.exact) row(t).alloc += n;
+  }
+  return by;
+}
+function lifeBar(t) {
+  const span = TL_SPAN * 1000, a = Math.max(0, t[3]), b = t[4] < 0 ? span : Math.min(span, t[4]);
+  const box = el("div", { class: "life", role: "img", "aria-label": "ran from " + fmtMs(a) + " to " + (t[4] < 0 ? "exit" : fmtMs(b)) });
+  if (span > 0) box.append(el("i", { style: "left:" + (a / span * 100).toFixed(2) + "%;width:" + (Math.max(0, b - a) / span * 100).toFixed(2) + "%" }));
+  return box;
+}
+function setThread(no) {
+  state.thread = no;
+  state.flame.zoom = null;
+  const sel = document.getElementById("thread");
+  sel.value = no === null ? "all" : String(no);
+  drawTimeline();
+  render();
+}
+// One row per thread: its samples in each bucket of the time line, as
+// their mix of tiers (running and waiting), drawn like the time line.
+const SW = { left: 170, right: 8, row: 18, gap: 4, axis: 18 };
+function swimlanes(rows) {
+  const per = new Map(THREADS.map((t) => [t[0], Array.from({ length: NB }, () => new Float64Array(NT))]));
+  D.cpu.buckets.forEach((row, b) => {
+    for (let i = 0; i < row.length; i += 2) {
+      const lane = per.get(D.cpu.threads[row[i]]);
+      if (lane) lane[b][D.cpu.stacks[row[i]][0]] += row[i + 1];
+    }
+  });
+  const order = THREADS.map((t) => t[0]);
+  const canvas = el("canvas", { tabindex: "0", "aria-label": "Threads over time, by tier" });
+  const H = order.length * (SW.row + SW.gap) + SW.axis;
+  const draw = () => {
+    const dpr = window.devicePixelRatio || 1, W = canvas.clientWidth;
+    canvas.style.height = H + "px";
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    const g = canvas.getContext("2d");
+    g.scale(dpr, dpr);
+    const x0 = SW.left, pw = W - SW.left - SW.right, bw = pw / NB;
+    g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle";
+    const colors = D.tiers.map((_, t) => tierColor(t));
+    order.forEach((no, r) => {
+      const y = r * (SW.row + SW.gap);
+      const sel = state.thread === no;
+      g.fillStyle = sel ? css("--ink") : css("--ink2");
+      g.textAlign = "right";
+      let label = threadLabel(no);
+      if (g.measureText(label).width > SW.left - 12) {
+        while (label.length > 4 && g.measureText(label + "…").width > SW.left - 12) label = label.slice(0, -1);
+        label += "…";
+      }
+      g.fillText(label, x0 - 8, y + SW.row / 2);
+      g.fillStyle = css("--wash"); g.fillRect(x0, y, pw, SW.row);
+      const lane = per.get(no);
+      for (let b = 0; b < NB; b++) {
+        const tot = sum(lane[b]);
+        if (!tot) continue;
+        const xa = Math.round(x0 + b * bw), w = Math.max(1, Math.round(x0 + (b + 1) * bw) - xa - (bw >= 6 ? 1 : 0));
+        let yy = y + SW.row;
+        for (let t = 0; t < NT; t++) {
+          if (!lane[b][t] || (!state.waits && isWait(t))) continue;
+          const h = lane[b][t] / tot * SW.row;
+          g.fillStyle = colors[t]; g.fillRect(xa, yy - h, w, h);
+          yy -= h;
+        }
+      }
+      if (sel) { g.fillStyle = css("--accent"); g.fillRect(x0 - 4, y, 2, SW.row); }
+    });
+    const axisY = order.length * (SW.row + SW.gap);
+    g.fillStyle = css("--axis"); g.fillRect(x0, axisY, pw, 1);
+    if (TL_SPAN > 0) {
+      const steps = [1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600];
+      const step = steps.find((v) => TL_SPAN / v <= Math.max(2, pw / 90)) || 600;
+      g.fillStyle = css("--muted");
+      for (let t = 0; t <= TL_SPAN + 1e-9; t += step) {
+        const x = x0 + t / TL_SPAN * pw;
+        g.textAlign = x < x0 + 14 ? "left" : x > x0 + pw - 14 ? "right" : "center";
+        g.fillText(step < 1 ? (t * 1000).toFixed(0) + " ms" : t.toFixed(0) + " s", x, axisY + 11);
+      }
+    }
+  };
+  const at = (ev) => {
+    const r = canvas.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+    const row = Math.floor(y / (SW.row + SW.gap)), pw = r.width - SW.left - SW.right;
+    if (row < 0 || row >= order.length) return null;
+    const b = Math.floor((x - SW.left) / pw * NB);
+    return { no: order[row], b: b >= 0 && b < NB ? b : -1 };
+  };
+  canvas.addEventListener("pointermove", (ev) => {
+    const h = at(ev);
+    if (!h) return hideTip();
+    showTip(ev, (tp) => {
+      tp.append(el("div", { class: "h", text: threadLabel(h.no) }));
+      if (h.b < 0) return;
+      const lane = per.get(h.no)[h.b], tot = sum(lane);
+      tp.append(el("div", { class: "sub", text: fmtMs(bucketTime(h.b)) + " – " + fmtMs(bucketTime(h.b + 1)) }));
+      const rs = [];
+      for (let t = 0; t < NT; t++) if (lane[t]) rs.push([tierColor(t), fmtMs(lane[t] * MS_PER_SAMPLE), D.tiers[t][1]]);
+      if (!tot) rs.push([null, "", "nothing recorded"]);
+      tipRows(tp, rs);
+    });
+  });
+  canvas.addEventListener("pointerleave", hideTip);
+  canvas.addEventListener("click", (ev) => { const h = at(ev); if (h) setThread(state.thread === h.no ? null : h.no); });
+  const legend = el("div", { class: "legend" });
+  const tt = new Float64Array(NT);
+  for (const lane of per.values()) for (const b of lane) for (let t = 0; t < NT; t++) tt[t] += b[t];
+  for (let t = 0; t < NT; t++) if (tt[t]) legend.append(el("span", null, el("i", { class: "sw", style: "background:var(--t" + t + ")" }), D.tiers[t][1]));
+  const c = card("Threads over time",
+    "Each thread's records in each part of the run, by tier: what it was running, and what it waited for. The whole run, whatever part is selected above; click a row to look at that thread only.",
+    legend, el("div", { style: "margin-top:6px" }, canvas));
+  requestAnimationFrame(draw);
+  swimlanes.redraw = draw;
+  return c;
+}
+function viewThreads(root) {
+  const by = threadTotals();
+  const rows = THREADS.map((t) => Object.assign({ info: t }, by.get(t[0]) || { t: t[0], tiers: new Float64Array(NT), cpu: 0, alloc: 0, mcalls: 0, mbytes: 0 }));
+  const all = (k) => rows.reduce((a, r) => a + r[k], 0);
+  const cpuAll = all("cpu");
+  const waits = hasWaits();
+  const waited = (r, ...k) => k.reduce((a, j) => a + r.tiers[WAIT_TIER + j], 0) * MS_PER_SAMPLE;
+  const cols = [
+    { label: "#", num: true, get: (r) => r.t, fmt: (n) => n < 0 ? "–" : "#" + n },
+    { label: "Thread", get: (r) => r.info[1], wrap: true },
+    { label: "OS thread", num: true, get: (r) => r.info[2], fmt: (n) => n ? String(n) : "–" },
+    { label: "Ran", get: (r) => r.info[3], cell: (r) => el("td", { title: fmtMs(Math.max(0, r.info[3])) + " – " + (r.info[4] < 0 ? "exit" : fmtMs(r.info[4])) }, lifeBar(r.info)) },
+  ];
+  if (PROFILES.cpu.on) {
+    cols.push(
+      { label: waits ? "Running samples" : "CPU samples", num: true, get: (r) => r.cpu, fmt: fmtInt },
+      { label: waits ? "Running" : "Time", num: true, get: (r) => r.cpu, fmt: (n) => fmtMs(n * MS_PER_SAMPLE) },
+      { label: "%", num: true, get: (r) => r.cpu, fmt: (n) => fmtPct(n, cpuAll), bar: { max: Math.max(0, ...rows.map((r) => r.cpu)) } });
+    if (waits) {
+      cols.push(
+        { label: "GVL wait", num: true, get: (r) => waited(r, 0), fmt: fmtMs, title: "waiting for another thread to hand over the GVL" },
+        { label: "Blocked", num: true, get: (r) => waited(r, 1), fmt: fmtMs, title: "in a call without the GVL (a blocking syscall or extension call)" },
+        { label: "Parked", num: true, get: (r) => waited(r, 2, 3, 4), fmt: fmtMs, title: "sleep, Queue, Mutex, ConditionVariable, Thread#join, IO" });
+    }
+    cols.push({ label: "By tier", cell: (r) => el("td", null, sum(r.tiers) ? mixBar(r.tiers) : null) });
+  }
+  if (D.objects) cols.push({ label: ranged() ? "Objects (est.)" : "Objects", num: true, get: (r) => r.alloc, fmt: fmtInt });
+  if (PROFILES.malloc.on) {
+    cols.push({ label: "malloc calls (est.)", num: true, get: (r) => r.mcalls, fmt: fmtInt },
+      { label: "malloc bytes (est.)", num: true, get: (r) => r.mbytes, fmt: fmtBytes });
+  }
+  if (PROFILES.cpu.on && NB > 1) root.append(swimlanes(rows));
+  root.append(card("Threads",
+    "Each OS thread that ran Ruby: #0 is the main thread, then the Ruby threads in the order they started; named by Thread#name when they ended, else by their block's location. " +
+    (M.modes.cpu ? (M.clock === "wall"
+      ? (waits ? "Each thread is sampled on the wall clock while it runs, and every wait is recorded whole: running + waiting is the thread's time. "
+        : "Each thread is sampled on the wall clock while it runs. ")
+      : "Each thread is sampled for the CPU time it used. ") : "") +
+    "Ran: the part of the time line it ran Ruby in. Click a row to look at that thread only; everything else in the page follows." + (ranged() ? " In the selected part of the run." : ""),
+    makeTable("threads", cols, rows, { sort: PROFILES.cpu.on ? 4 : 0, selected: (r) => r.t === state.thread, onRow: (r) => setThread(r.t === state.thread ? null : r.t) })));
+}
+function initWaits() {
+  if (!hasWaits()) return;
+  const btn = document.getElementById("waits");
+  btn.hidden = false;
+  btn.addEventListener("click", () => {
+    state.waits = !state.waits;
+    btn.setAttribute("aria-pressed", String(state.waits));
+    btn.textContent = "Waits: " + (state.waits ? "shown" : "hidden");
+    state.flame.zoom = null;
+    drawTimeline();
+    render();
+  });
+}
+function initThreads() {
+  if (THREADS.length < 2) return;
+  const sel = document.getElementById("thread");
+  sel.hidden = false;
+  sel.append(el("option", { value: "all", text: "All threads" }));
+  for (const t of THREADS) sel.append(el("option", { value: String(t[0]), text: threadLabel(t[0]) }));
+  sel.addEventListener("change", () => setThread(sel.value === "all" ? null : Number(sel.value)));
+}
+
+//
 // Shell
 //
 const TABS = [
   ["overview", "Overview", viewOverview, () => true],
   ["flame", "Flame graph", viewFlame, () => metricKeys().length > 0],
   ["methods", "Methods", viewMethods, () => metricKeys().length > 0],
+  ["threads", "Threads", viewThreads, () => THREADS.length > 1],
   ["native", "Native functions", viewNative, () => PROFILES.cpu.on],
   ["jit", "JIT", viewJit, () => !!D.jit],
   ["objects", "Objects & GC", viewObjects, () => !!D.objects],
@@ -1351,9 +1624,11 @@ function init() {
   const want = location.hash.slice(1);
   state.tab = TABS.some((t) => t[0] === want && t[3]()) ? want : "overview";
   initTimeline();
+  initThreads();
+  initWaits();
   initTheme();
   render();
-  new ResizeObserver(() => { drawTimeline(); drawFlame(); }).observe(document.querySelector(".wrap"));
+  new ResizeObserver(() => { drawTimeline(); drawFlame(); if (state.tab === "threads" && swimlanes.redraw) swimlanes.redraw(); }).observe(document.querySelector(".wrap"));
 }
 init();
 </script>

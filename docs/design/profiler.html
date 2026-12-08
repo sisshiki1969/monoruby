@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-6d000d8e.js";
+            window.path_to_searchindex_js = "../searchindex-1a71a07e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -228,8 +228,9 @@ profile as a page to explore in a browser. It is one self-contained file
 binary) with the run’s data in it — so it needs no server and no network,
 and can be copied, attached or archived as it is. Light and dark follow
 the system (or the button at the top right).</p>
-<p>Two pages to try, written by real runs (optcarrot with all three profiles,
-aobench with <code>cpu</code> alone), are on the documentation site:
+<p>Three pages to try, written by real runs (optcarrot with all three
+profiles, aobench with <code>cpu</code> alone, a puma server with three worker
+threads), are on the documentation site:
 <a href="https://sisshiki1969.github.io/monoruby/docs/profiler.html">https://sisshiki1969.github.io/monoruby/docs/profiler.html</a>.</p>
 <ul>
 <li><strong>Time line</strong> (when <code>cpu</code> is on) — the run cut into up to 300 equal
@@ -291,7 +292,7 @@ was made at, so the records of every thread line up whatever clock the
 samples were taken on; the number of buckets comes from the number of CPU
 samples, so the time line needs <code>cpu</code>, and without it there is one bucket
 and no time line. Sizes are modest: the page of a
-600-frame optcarrot run with all three profiles is about 240 KB, 65 KB of
+600-frame optcarrot run with all three profiles is about 250 KB, 80 KB of
 it the viewer.</p>
 <p>The report is written at process exit, after <code>at_exit</code> handlers and
 finalizers. <code>exit!</code>, <code>exec</code> and a crash write nothing; a forked child
