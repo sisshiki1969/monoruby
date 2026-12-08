@@ -32,7 +32,10 @@
   pre { min-height: 180px; max-height: 60vh; overflow: auto; background: var(--term-bg); color: var(--term-ink); white-space: pre-wrap; overflow-wrap: anywhere; }
   pre .err { color: var(--term-err); }
   canvas { display: block; max-width: 100%; height: auto; margin: 0 0 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; image-rendering: pixelated; }
-  canvas[hidden], canvas:not([hidden]) + pre:empty { display: none; }
+  .screen { position: relative; width: fit-content; max-width: 100%; }
+  .screen:has(canvas[hidden]), .screen:has(canvas:not([hidden])) + pre:empty { display: none; }
+  #fps { position: absolute; top: 9px; right: 9px; padding: 1px 8px; border-radius: 5px; background: rgb(0 0 0 / 0.65); color: #fff;
+         font: 13px/1.5 var(--mono); font-variant-numeric: tabular-nums; pointer-events: none; }
   canvas.keys { cursor: pointer; }
   canvas.keys:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
   #status { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; margin-left: auto; text-align: right; }
@@ -60,7 +63,10 @@
     <label><input type="checkbox" id="nojit"> <code>--no-jit</code></label>
     <span id="status" role="status" aria-live="polite">loading…</span>
   </div>
-  <canvas id="image" hidden tabindex="-1" aria-label="Image the program wrote to standard output"></canvas>
+  <div class="screen">
+    <canvas id="image" hidden tabindex="-1" aria-label="Image the program wrote to standard output"></canvas>
+    <output id="fps" hidden aria-label="Frames a second"></output>
+  </div>
   <pre id="out" aria-label="Program output"></pre>
 
   <footer>
@@ -341,6 +347,7 @@ class BmpFrames {
     this.length = 0;
     this.header = null; // of the frame drawn last: { width, height }
     this.frames = 0;
+    this.times = []; // when the frames of the last two seconds were drawn
     this.error = null; // why the first image cannot be drawn: it is text then
     this.broken = false; // a later image cannot: what follows is dropped
   }
@@ -403,8 +410,17 @@ class BmpFrames {
     return { at, end: at + end, width, height, bits, stride, colors, palette: at + palette, pixels: at + pixels, topDown: signed < 0 };
   }
 
+  // Frames drawn a second, over the last two seconds; null before the
+  // second frame and once they have stopped coming.
+  rate(now = performance.now()) {
+    const times = this.times;
+    while (times.length && times[0] < now - 2000) times.shift();
+    return times.length < 2 ? null : ((times.length - 1) * 1000) / (times.at(-1) - times[0]);
+  }
+
   draw(frame) {
     const { width, height, bits, stride } = frame;
+    this.times.push(performance.now());
     if (this.canvas.width !== width || this.canvas.height !== height || !this.image) {
       this.canvas.width = width;
       this.canvas.height = height;
@@ -571,14 +587,15 @@ try {
       // With no keyboard to send, `gets` reads end of file.
       if (example.keys && !state.noKeys) stopKeys = sendKeys($("image"), proc.stdin);
       else await proc.stdin.close();
-      // While frames arrive, say how fast (over the last second or so).
+      // While frames arrive, say how fast, on the image and in the status.
       let frames = null;
-      let seen = 0;
       ticker = setInterval(() => {
-        if (!frames?.frames) return;
-        status(`running… frame ${frames.frames}, ${frames.frames - seen} frames a second`);
-        seen = frames.frames;
-      }, 1000);
+        const rate = frames?.rate?.();
+        $("fps").hidden = rate == null;
+        if (rate == null) return;
+        $("fps").textContent = `${rate.toFixed(1)} fps`;
+        status(`running… frame ${frames.frames}, ${rate.toFixed(1)} fps`);
+      }, 500);
       const [drawn] = await Promise.all([
         pump(proc.stdout, { canvas: $("image"), onImage: (image) => { frames = image; } }),
         pump(proc.stderr, { className: "err" }),
@@ -594,6 +611,7 @@ try {
       state.last = { error: String(e) };
     }
     clearInterval(ticker);
+    $("fps").hidden = true;
     stopKeys?.();
     proc = null;
     $("run").disabled = false;
