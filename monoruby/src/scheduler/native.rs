@@ -906,9 +906,14 @@ pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
         if cur.is_some() {
             s.main = cur;
         }
-        // The parent's kernel threads do not exist here; the handles
-        // are dropped, never joined.
-        s.native_joins.clear();
+        // The parent's kernel threads do not exist here, so their handles
+        // are neither joined nor dropped: dropping a `JoinHandle` is
+        // `pthread_detach`, which would write into a thread descriptor on
+        // a stack `fork` has already reclaimed in the child (a SIGSEGV
+        // once three threads had finished, #2423).
+        for (_, handle) in s.native_joins.drain(..) {
+            std::mem::forget(handle);
+        }
     });
     if let Some(mut cur) = cur {
         // The wake pipe is shared with the parent (fork copies the fd

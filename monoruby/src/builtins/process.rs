@@ -3532,6 +3532,26 @@ mod new_api_tests {
         );
     }
 
+    /// A fork after other threads have finished: the child must not
+    /// touch their kernel threads' handles, which name threads of the
+    /// parent (#2423: with three of them the child died of SIGSEGV in
+    /// `pthread_detach` before it ran any Ruby).
+    #[test]
+    fn fork_after_threads_have_finished() {
+        run_test_once(
+            r#"
+            res = []
+            [1, 3, 8].each do |n|
+              n.times.map { Thread.new { 1 } }.each(&:join)
+              pid = fork { exit!(Thread.list.size == 1 ? 7 : 1) }
+              st = Process.wait2(pid)[1]
+              res << [st.signaled?, st.exitstatus]
+            end
+            res
+            "#,
+        );
+    }
+
     /// A fork while another thread keeps taking and releasing the GVL
     /// (`Thread.pass`): the child must neither inherit that thread nor
     /// a lock it held at the instant of the fork. The child is the
