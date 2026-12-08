@@ -301,30 +301,11 @@ fn main() {
 /// `psych_native.so` and could not `require "psych"`, which rubygems
 /// does to read any gem's metadata.
 ///
-/// Skipped when cross-compiling: the artifacts are then for the target
-/// platform and the install root belongs to the host's binary, which
-/// would no longer be able to load them. A cross build's own binary
-/// finds them next to itself in `target/<triple>/<profile>/` instead.
+/// A cross build does not install them: the artifacts are then for the
+/// target platform and the install root belongs to the host's binary,
+/// which would no longer be able to load them. They go next to the cross
+/// binary instead (`target/<triple>/<profile>/`), where it looks first.
 fn install_extensions(install_root: &Path) {
-    if cross_compiling() {
-        // The C extensions linked here have no artifact of their own for
-        // Cargo to place: put them next to the cross binary, where the
-        // Rust ones land (`<target dir>/<triple>/<profile>/`, three levels
-        // above OUT_DIR), so that binary finds them too.
-        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        if let Some(dir) = out.ancestors().nth(3) {
-            for (src, rel) in capi_extension_files() {
-                let dst = dir.join(&rel);
-                let _ = fs::create_dir_all(dst.parent().unwrap());
-                let _ = fs::copy(src, dst);
-            }
-        }
-        return;
-    }
-    let ext = install_root.join("ext");
-    if fs::create_dir_all(&ext).is_err() {
-        return;
-    }
     // Cargo names each artifact twice — `CARGO_CDYLIB_FILE_<CRATE>` and
     // its `_<lib name>` suffixed twin — with the same value, so collect
     // the paths and de-duplicate on those rather than on the key's shape
@@ -344,28 +325,29 @@ fn install_extensions(install_root: &Path) {
     sources.sort();
     sources.dedup();
 
+    if cross_compiling() {
+        // Neither kind has a place of its own the cross binary looks in:
+        // the C extensions are linked by this script, and an artifact
+        // dependency stays under `build/`. Put both next to the binary
+        // (`<target dir>/<triple>/<profile>/`, the first directory
+        // `ext::search_dirs` names), so that one `cargo build --target`
+        // leaves a monoruby that can `require "date"` and `"psych"`.
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        if let Some(dir) = profile_dir(&out) {
+            for (src, rel) in sources {
+                place_extension(&src, &dir.join(rel));
+            }
+        }
+        return;
+    }
+    let ext = install_root.join("ext");
+    if fs::create_dir_all(&ext).is_err() {
+        return;
+    }
+
     let mut installed = vec![];
     for (src, rel) in sources {
-        let dst = ext.join(&rel);
-        let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else {
-            continue;
-        };
-        if fs::create_dir_all(dir).is_err() {
-            continue;
-        }
-        // A monoruby running from this root may have the old copy open;
-        // replacing the directory entry (write beside, rename over) keeps
-        // its mapping valid where writing in place would not.
-        let tmp = dir.join(format!(
-            ".{}.{}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        if fs::copy(&src, &tmp).is_ok() {
-            if fs::rename(&tmp, &dst).is_err() {
-                let _ = fs::remove_file(&tmp);
-                continue;
-            }
+        if place_extension(&src, &ext.join(&rel)) {
             installed.push(rel.to_string_lossy().into_owned());
         }
     }
@@ -387,6 +369,35 @@ fn install_extensions(install_root: &Path) {
         ext.join(".build-stamp"),
         format!("{profile}\n{}", installed.join("\n")),
     );
+}
+
+/// Copy the extension `src` to `dst`, creating `dst`'s directory.
+///
+/// A monoruby running from there may have the old copy open, and Cargo
+/// may have hard-linked `dst` to an artifact of its own (a `cargo build
+/// -p <extension crate>` does, next to the binary); replacing the
+/// directory entry (write beside, rename over) keeps the mapping valid
+/// and the artifact untouched where writing in place would not.
+fn place_extension(src: &Path, dst: &Path) -> bool {
+    let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else {
+        return false;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let tmp = dir.join(format!(
+        ".{}.{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    if fs::copy(src, &tmp).is_err() {
+        return false;
+    }
+    if fs::rename(&tmp, dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 /// Compile the C API layer (`monoruby_capi/src/capi.c`) into
@@ -1051,6 +1062,19 @@ fn build_capi_stubs_archive(capi_dir: &Path) {
 
 /// Is this build producing artifacts for a platform other than the one
 /// it runs on? Cargo tells the build script both.
+/// `<target dir>/[<triple>/]<profile>/`, where Cargo puts the binaries,
+/// from this build script's OUT_DIR: the parent of the `build/` directory
+/// OUT_DIR is in. Counting levels would not do: Cargo has laid `build/`
+/// out as `build/<pkg>-<hash>/out` and, with the pinned toolchain, lays
+/// it out as `build/<pkg>/<hash>/out`.
+fn profile_dir(out_dir: &Path) -> Option<&Path> {
+    out_dir
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+}
+
 fn cross_compiling() -> bool {
     std::env::var("TARGET").ok() != std::env::var("HOST").ok()
 }

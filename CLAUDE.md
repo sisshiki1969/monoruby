@@ -786,8 +786,10 @@ bin/dist --tar                  # a relocatable tree + tar.gz in target/dist/
   unlike the Ruby trees these artifacts are per-profile, so the last build
   wins: a debug `cargo test` leaves debug extensions where a release
   `bin/install` had put release ones (correct, just slower — the stamp's
-  first line says which). A cross build installs none of them; it tells
-  the tests so through `MONORUBY_EXT_INSTALLED`.
+  first line says which). A cross build installs none of them (it tells
+  the tests so through `MONORUBY_EXT_INSTALLED`) and puts them next to
+  the cross binary instead, `target/<triple>/<profile>/`, where the
+  binary looks first.
 - The install root also carries `include/` and `capi/` (the C API layer's
   headers, `capi.c`, and `libmonoruby_capi.a` compiled by `build.rs` with
   the `cc` crate) and `bin/gem`, so `extconf.rb` builds and
