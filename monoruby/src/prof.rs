@@ -46,7 +46,9 @@
 //! runtime is active (GC, JIT compilation, parsing / bytecode generation,
 //! the global allocator). A sample is the phase, the machine PC, the
 //! `FuncId`s of the Ruby frames (the `cfp` chain, newest first) and a few
-//! native return addresses (the frame-pointer chain).
+//! native return addresses (the frame-pointer chain). Every record also
+//! carries the number of the OS thread it was made on ([`ThreadInfo`]) and
+//! when ([`now_ns`]), for the per-thread table and the viewer's time line.
 //!
 //! The CPU sampler takes it in the `SIGPROF` handler, so every read of a
 //! frame goes through [`Reader`]: addresses in the interrupted thread's
@@ -81,7 +83,7 @@ use std::io::Write;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 //
 // Configuration
@@ -197,6 +199,8 @@ pub(crate) fn init() {
         note_stack();
         ACTIVE.store(true, Ordering::Relaxed);
         let _ = START.set(std::time::Instant::now());
+        T0_NS.store(now_ns(), Ordering::Relaxed);
+        number_thread("main".to_string());
         buf_init(cfg.buf_words);
         ALLOC_ON.store(cfg.alloc, Ordering::Relaxed);
         INLINE_ON.store(cfg.inline, Ordering::Relaxed);
@@ -231,6 +235,9 @@ thread_local! {
     /// allocations are not sampled.
     static BUSY: Cell<bool> = const { Cell::new(false) };
     static MALLOC_TICK: Cell<u64> = const { Cell::new(0) };
+    /// The profiler's number for this OS thread ([`ThreadInfo::no`]);
+    /// [`OTHER_THREAD`] for a thread that never ran Ruby.
+    static THREAD_NO: Cell<u32> = const { Cell::new(OTHER_THREAD) };
     static ALLOC_TICK: Cell<u64> = const { Cell::new(0) };
     /// This thread's CPU-time sampling timer (`MONORUBY_PROF_CLOCK=cpu`),
     /// a `timer_t` as returned by `timer_create`.
@@ -293,15 +300,29 @@ pub(crate) fn set_executor(exec: *const Executor) {
     EXEC.set(NonNull::new(exec as _).map(ExecutorRef));
 }
 
+/// Whether anything is being profiled (the callers of [`enter_thread`]
+/// and [`leave_thread`] build a thread's label only then).
+#[inline]
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 ///
 /// This OS thread starts running Ruby on *exec*: remember the thread's own
-/// stack bounds, which the sampler reads without probing, and in the
-/// CPU-time mode start sampling the thread once the main program runs
+/// stack bounds, which the sampler reads without probing, give it its
+/// number (*label* says which Ruby thread it is, for the report), and in
+/// the CPU-time mode start sampling the thread once the main program runs
 /// (the main thread's timer is armed by [`start`]).
 ///
-pub(crate) fn enter_thread(exec: *const Executor) {
+pub(crate) fn enter_thread(exec: *const Executor, label: Option<String>) {
     set_executor(exec);
     note_stack();
+    if let Some(label) = label
+        && active()
+        && THREAD_NO.get() == OTHER_THREAD
+    {
+        number_thread(label);
+    }
     #[cfg(target_os = "linux")]
     if CPU_RUNNING.load(Ordering::Relaxed)
         && !config().wall
@@ -316,11 +337,85 @@ pub(crate) fn enter_thread(exec: *const Executor) {
 /// This OS thread stops running Ruby (a Ruby thread's body has ended):
 /// forget its executor and stop sampling it.
 ///
-pub(crate) fn leave_thread() {
+pub(crate) fn leave_thread(name: Option<String>) {
     #[cfg(target_os = "linux")]
     disarm_thread_cpu_timer();
     set_executor(std::ptr::null());
+    // What the thread does from here on (its finalization) is still its own,
+    // so it keeps its number; its counts are merged now, while it has it.
+    let _ = ALLOC_TABLE.try_with(|t| t.merge());
+    let no = THREAD_NO.get();
+    if no != OTHER_THREAD
+        && let Some(t) = THREADS.lock().unwrap().iter_mut().find(|t| t.no == no)
+    {
+        t.end = Some(now_ns());
+        if let Some(name) = name {
+            t.name = name;
+        }
+    }
 }
+
+/// The thread number of records made on a thread that never ran Ruby.
+const OTHER_THREAD: u32 = (1 << 24) - 1;
+
+/// A thread that ran Ruby while the profiler was on.
+struct ThreadInfo {
+    /// 0 for the main thread, then 1, 2, ... in the order the threads
+    /// started running Ruby.
+    no: u32,
+    /// The kernel thread id.
+    tid: i64,
+    /// `Thread#name` when the thread ended, else where its block is.
+    name: String,
+    /// When it started and ended ([`now_ns`]); `None`: still running at
+    /// exit.
+    start: u64,
+    end: Option<u64>,
+}
+
+static THREADS: Mutex<Vec<ThreadInfo>> = Mutex::new(Vec::new());
+static NEXT_THREAD: AtomicU32 = AtomicU32::new(1);
+
+/// Number the calling OS thread (the first one is the main thread).
+fn number_thread(name: String) {
+    let no = if THREADS.lock().unwrap().is_empty() {
+        0
+    } else {
+        NEXT_THREAD
+            .fetch_add(1, Ordering::Relaxed)
+            .min(OTHER_THREAD - 1)
+    };
+    THREAD_NO.set(no);
+    #[cfg(target_os = "linux")]
+    // SAFETY: gettid(2) has no preconditions.
+    let tid = unsafe { libc::gettid() } as i64;
+    #[cfg(not(target_os = "linux"))]
+    let tid = 0;
+    THREADS.lock().unwrap().push(ThreadInfo {
+        no,
+        tid,
+        name,
+        start: now_ns(),
+        end: None,
+    });
+}
+
+/// The monotonic clock in ns: the time stamp of a record.
+/// `clock_gettime` is async-signal-safe (and a vDSO call on Linux).
+#[inline]
+fn now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: plain clock_gettime(2).
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// [`now_ns`] when profiling started ([`init`]), then when sampling
+/// started ([`start`]): the origin of the viewer's time line.
+static T0_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Remember the calling OS thread's stack bounds.
 fn note_stack() {
@@ -358,8 +453,10 @@ fn note_stack() {
 // threads) never write the same words.
 //
 // Record layout:
-//   w0  has_site << 63 | kind << 56 | phase << 48 | native_len << 32 | ruby_len
+//   w0  has_site << 63 | kind << 56 | phase << 48 | native_len << 40
+//         | thread << 16 | ruby_len
 //   w1  CPU: the PC; ALLOC: the ClassId; MALLOC: the size
+//   w2  when ([`now_ns`])
 //   ..  ruby_len FuncIds, newest frame first
 //   ..  native_len return addresses, innermost first
 //   ..  has_site: the JIT code the newest Ruby frame was running (`site_of`)
@@ -371,6 +468,8 @@ const KIND_MALLOC: u64 = 3;
 
 const MAX_RUBY: usize = 256;
 const MAX_NATIVE: usize = 16;
+/// The words of a record before its stacks.
+const HEADER: usize = 3;
 
 static BUF: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
 static BUF_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -403,7 +502,9 @@ fn buf_push(kind: u64, phase: u8, w1: u64, ruby: &[u64], native: &[u64], site: O
     if buf.is_null() {
         return;
     }
-    let len = 2 + ruby.len() + native.len() + site.is_some() as usize;
+    let len = HEADER + ruby.len() + native.len() + site.is_some() as usize;
+    let thread = THREAD_NO.try_with(|t| t.get()).unwrap_or(OTHER_THREAD);
+    let now = now_ns();
     let pos = BUF_POS.fetch_add(len, Ordering::Relaxed);
     if pos + len > BUF_LEN.load(Ordering::Relaxed) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -416,13 +517,16 @@ fn buf_push(kind: u64, phase: u8, w1: u64, ruby: &[u64], native: &[u64], site: O
         *p = (site.is_some() as u64) << 63
             | kind << 56
             | (phase as u64) << 48
-            | (native.len() as u64) << 32
+            | (native.len() as u64) << 40
+            | (thread as u64) << 16
             | ruby.len() as u64;
         *p.add(1) = w1;
-        std::ptr::copy_nonoverlapping(ruby.as_ptr(), p.add(2), ruby.len());
-        std::ptr::copy_nonoverlapping(native.as_ptr(), p.add(2 + ruby.len()), native.len());
+        *p.add(2) = now;
+        let p = p.add(HEADER);
+        std::ptr::copy_nonoverlapping(ruby.as_ptr(), p, ruby.len());
+        std::ptr::copy_nonoverlapping(native.as_ptr(), p.add(ruby.len()), native.len());
         if let Some(site) = site {
-            *p.add(2 + ruby.len() + native.len()) = site;
+            *p.add(ruby.len() + native.len()) = site;
         }
     }
 }
@@ -868,12 +972,13 @@ fn disarm_timer(cfg: &Config) {
 ///
 pub(crate) fn start(exec: *const Executor) {
     init();
-    enter_thread(exec);
+    enter_thread(exec, None);
     let cfg = config();
     if !cfg.cpu || CPU_RUNNING.swap(true, Ordering::Relaxed) {
         return;
     }
     *CLOCK0.lock().unwrap() = Some((std::time::Instant::now(), cpu_seconds()));
+    T0_NS.store(now_ns(), Ordering::Relaxed);
     #[cfg(target_os = "linux")]
     {
         // SAFETY: installs a handler that only touches thread-locals,
@@ -898,8 +1003,13 @@ pub(crate) fn start(exec: *const Executor) {
 /// (allocating method's FuncId, ClassId, site) -> count, merged from the
 /// per-thread tables when a thread ends and at [`finish`]. The site is
 /// [`site_of`] the allocation with `MONORUBY_PROF_INLINE`, else 0.
-static ALLOCS: Mutex<Option<fxhash::FxHashMap<(Option<FuncId>, u32, u64), u64>>> = Mutex::new(None);
+static ALLOCS: Mutex<Option<fxhash::FxHashMap<AllocKey, u64>>> = Mutex::new(None);
 
+/// (thread, allocating method, class, site).
+type AllocKey = (u32, Option<FuncId>, u32, u64);
+
+/// One thread's counts, by (allocating method, class, site); merged into
+/// [`ALLOCS`] with the thread's number when the thread ends.
 #[derive(Default)]
 struct AllocTable(std::cell::RefCell<fxhash::FxHashMap<(Option<FuncId>, u32, u64), u64>>);
 
@@ -909,10 +1019,11 @@ impl AllocTable {
         if mine.is_empty() {
             return;
         }
+        let thread = THREAD_NO.try_with(|t| t.get()).unwrap_or(OTHER_THREAD);
         let mut g = ALLOCS.lock().unwrap();
         let g = g.get_or_insert_with(Default::default);
-        for (k, n) in mine {
-            *g.entry(k).or_insert(0) += n;
+        for ((f, c, site), n) in mine {
+            *g.entry((thread, f, c, site)).or_insert(0) += n;
         }
     }
 }
@@ -1402,9 +1513,10 @@ struct Record<'a> {
     native: &'a [u64],
     /// [`site_of`] the sample (0: none, or not recorded).
     site: u64,
-    /// CPU samples taken before this record: its place on the viewer's
-    /// time line (the buffer is in the order things happened).
-    tick: u32,
+    /// The thread it was made on ([`ThreadInfo::no`]).
+    thread: u32,
+    /// When ([`now_ns`]).
+    time: u64,
 }
 
 fn records() -> Vec<Record<'static>> {
@@ -1421,29 +1533,28 @@ fn records() -> Vec<Record<'static>> {
     // any more: the timer is off and the hooks are disabled.
     let words = unsafe { std::slice::from_raw_parts(buf, end) };
     let mut i = 0;
-    let mut tick = 0;
-    while i + 2 <= words.len() {
+    while i + HEADER <= words.len() {
         let h = words[i];
-        let nr = (h & 0xffff_ffff) as usize;
-        let nn = ((h >> 32) & 0xffff) as usize;
+        let nr = (h & 0xffff) as usize;
+        let thread = ((h >> 16) & 0xff_ffff) as u32;
+        let nn = ((h >> 40) & 0xff) as usize;
         let kind = (h >> 56) & 0x7f;
         let ns = (h >> 63) as usize;
-        if kind == 0 || i + 2 + nr + nn + ns > words.len() {
+        if kind == 0 || i + HEADER + nr + nn + ns > words.len() {
             break;
         }
+        let st = i + HEADER;
         v.push(Record {
             kind,
             phase: ((h >> 48) & 0xff) as u8,
             w1: words[i + 1],
-            ruby: &words[i + 2..i + 2 + nr],
-            native: &words[i + 2 + nr..i + 2 + nr + nn],
-            site: if ns == 1 { words[i + 2 + nr + nn] } else { 0 },
-            tick,
+            ruby: &words[st..st + nr],
+            native: &words[st + nr..st + nr + nn],
+            site: if ns == 1 { words[st + nr + nn] } else { 0 },
+            thread,
+            time: words[i + 2],
         });
-        if kind == KIND_CPU {
-            tick += 1;
-        }
-        i += 2 + nr + nn + ns;
+        i += HEADER + nr + nn + ns;
     }
     v
 }
@@ -1868,20 +1979,25 @@ impl Interner {
 ///
 #[derive(Default)]
 struct Stacks {
-    index: HashMap<Vec<u32>, u32>,
+    index: HashMap<(u32, Vec<u32>), u32>,
     stacks: Vec<Vec<u32>>,
+    /// The thread of each stack ([`ThreadInfo::no`]): the same frames on
+    /// two threads are two stacks.
+    threads: Vec<u32>,
     /// Per bucket, per stack: how many, and their weight (bytes).
     buckets: Vec<HashMap<u32, (u64, u64)>>,
 }
 
 impl Stacks {
-    fn add(&mut self, bucket: usize, stack: Vec<u32>, n: u64, weight: u64) {
-        let id = match self.index.get(&stack) {
+    fn add(&mut self, bucket: usize, thread: u32, stack: Vec<u32>, n: u64, weight: u64) {
+        let key = (thread, stack);
+        let id = match self.index.get(&key) {
             Some(i) => *i,
             None => {
                 let i = self.stacks.len() as u32;
-                self.index.insert(stack.clone(), i);
-                self.stacks.push(stack);
+                self.stacks.push(key.1.clone());
+                self.threads.push(thread);
+                self.index.insert(key, i);
                 i
             }
         };
@@ -1894,9 +2010,11 @@ impl Stacks {
     }
 
     ///
-    /// `"stacks":[[head.., frames..],..],"buckets":[[stack,n(,weight),..],..]`:
-    /// a bucket is a flat list of *(stack, count)* pairs, or of *(stack,
-    /// count, weight)* triples if the profile is *weighted*.
+    /// `"stacks":[[head.., frames..],..],"threads":[thread,..],
+    /// "buckets":[[stack,n(,weight),..],..]`: a bucket is a flat list of
+    /// *(stack, count)* pairs, or of *(stack, count, weight)* triples if
+    /// the profile is *weighted*; a stack's thread is -1 for a thread
+    /// that never ran Ruby.
     ///
     fn json(&self, out: &mut String, weighted: bool) {
         use std::fmt::Write;
@@ -1917,6 +2035,13 @@ impl Stacks {
                 }
             }
             out.push(']');
+        }
+        out.push_str("],\"threads\":[");
+        for (i, t) in self.threads.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            json_thread(out, *t);
         }
         out.push_str("],\"buckets\":[");
         for (i, b) in self.buckets.iter().enumerate() {
@@ -1941,10 +2066,23 @@ impl Stacks {
     }
 }
 
+/// A thread number in the viewer's data (-1: [`OTHER_THREAD`]).
+fn json_thread(out: &mut String, t: u32) {
+    use std::fmt::Write;
+    if t == OTHER_THREAD {
+        out.push_str("-1");
+    } else {
+        let _ = write!(out, "{t}");
+    }
+}
+
 /// The data of the viewer, collected while the report is written.
 struct View {
-    /// CPU samples in all: the clock of the time line.
+    /// CPU samples in all: how finely the time line is cut.
     ticks: u64,
+    /// The time line: from *t0* ([`now_ns`]) for *span* ns.
+    t0: u64,
+    span: u64,
     /// `FuncId` -> index into `func_rows`.
     funcs: HashMap<u32, u32>,
     /// A function's name and location.
@@ -1960,9 +2098,11 @@ struct View {
 }
 
 impl View {
-    fn new(ticks: u64) -> Self {
+    fn new(ticks: u64, t0: u64, span: u64) -> Self {
         View {
             ticks,
+            t0,
+            span,
             funcs: HashMap::default(),
             func_rows: vec![],
             syms: Interner::default(),
@@ -1978,13 +2118,16 @@ impl View {
         (self.ticks as usize / MIN_BUCKET_SAMPLES).clamp(1, MAX_BUCKETS)
     }
 
-    /// The bucket of a record taken after *tick* CPU samples.
-    fn bucket(&self, tick: u32) -> usize {
+    /// The bucket of a record made at *time* ([`now_ns`]): the time line
+    /// is cut into equal spans of wall time, whatever the clock samples
+    /// were taken on, so that the records of every thread line up.
+    fn bucket(&self, time: u64) -> usize {
         let n = self.buckets();
-        if self.ticks == 0 {
+        if self.span == 0 {
             0
         } else {
-            ((tick as u64 * n as u64 / self.ticks) as usize).min(n - 1)
+            let t = time.saturating_sub(self.t0) as u128;
+            ((t * n as u128 / self.span as u128) as usize).min(n - 1)
         }
     }
 
@@ -2121,6 +2264,140 @@ pub(crate) fn finish(globals: &Globals) {
     }
 }
 
+///
+/// The threads section: one row per thread that ran Ruby (and one for
+/// the records of threads that never did), and the viewer's thread list,
+/// `"threads":[[number, name, tid, start ms, end ms (-1: at exit)],..]`
+/// on the time line's clock.
+///
+fn threads_report(
+    out: &mut String,
+    cfg: &Config,
+    view: Option<&mut View>,
+    cpu: &HashMap<u32, [u64; TIERS.len()]>,
+    objects: &HashMap<u32, u64>,
+    malloc: &HashMap<u32, (u64, u64)>,
+) {
+    use std::fmt::Write;
+    let t0 = T0_NS.load(Ordering::Relaxed);
+    let mut threads: Vec<(u32, String, i64, u64, Option<u64>)> = THREADS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| (t.no, t.name.clone(), t.tid, t.start, t.end))
+        .collect();
+    threads.sort_by_key(|t| t.0);
+    let other = cpu.contains_key(&OTHER_THREAD)
+        || objects.contains_key(&OTHER_THREAD)
+        || malloc.contains_key(&OTHER_THREAD);
+    if other {
+        threads.push((
+            OTHER_THREAD,
+            "(threads that never ran Ruby)".to_string(),
+            0,
+            t0,
+            None,
+        ));
+    }
+    let ms = |t: u64| t.saturating_sub(t0) as f64 * 1e-6;
+    if let Some(view) = view {
+        let mut s = "\"threads\":[".to_string();
+        for (i, (no, name, tid, start, end)) in threads.iter().enumerate() {
+            if i != 0 {
+                s.push(',');
+            }
+            s.push('[');
+            json_thread(&mut s, *no);
+            s.push(',');
+            json_str(&mut s, name);
+            let _ = write!(
+                s,
+                ",{tid},{:.3},{}]",
+                ms(*start),
+                end.map_or("-1".to_string(), |e| format!("{:.3}", ms(e)))
+            );
+        }
+        s.push(']');
+        view.sections.push(s);
+    }
+    if threads.len() < 2 {
+        return;
+    }
+    let total: u64 = cpu.values().flatten().sum();
+    let _ = writeln!(out);
+    let _ = writeln!(out, "---- threads: {} ----", threads.len() - other as usize);
+    table(
+        out,
+        "threads",
+        &[
+            "Each OS thread that ran Ruby: #0 is the main thread, then the Ruby threads",
+            "in the order they started. samples / jit .. other: its CPU samples, by tier",
+            "(native = stubs + builtins / runtime; other = parse, malloc, profiler, no",
+            "Ruby frame). objects: exact; malloc: estimated calls (-: not profiled).",
+            "from / to: ms from the start of sampling; \"exit\": still running at exit.",
+        ],
+        &format!(
+            "  {:>4} {:>8} {:>6} {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>10} {:>9} {:>9} {:>9} {:>8}  thread",
+            "#",
+            "samples",
+            "%",
+            "jit",
+            "vm",
+            "native",
+            "gc",
+            "compile",
+            "other",
+            "objects",
+            "malloc",
+            "from ms",
+            "to ms",
+            "tid"
+        ),
+    );
+    for (no, name, tid, start, end) in &threads {
+        let t = cpu.get(no).copied().unwrap_or_default();
+        let at = |tier: Tier| t[tier as usize];
+        let n: u64 = t.iter().sum();
+        let native = at(Tier::Stub) + at(Tier::Native);
+        let other = at(Tier::Parse) + at(Tier::Malloc) + at(Tier::Prof) + at(Tier::NoRuby);
+        let _ = writeln!(
+            out,
+            "  {:>4} {:>8} {:>5.1}% {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>10} {:>9} {:>9} {:>9} {:>8}  {}",
+            if *no == OTHER_THREAD {
+                "-".to_string()
+            } else {
+                format!("#{no}")
+            },
+            n,
+            pct(n, total),
+            at(Tier::JitCode),
+            at(Tier::Vm),
+            native,
+            at(Tier::Gc),
+            at(Tier::JitCompile),
+            other,
+            if cfg.alloc {
+                objects.get(no).copied().unwrap_or(0).to_string()
+            } else {
+                "-".to_string()
+            },
+            if cfg.malloc {
+                malloc.get(no).map_or(0, |m| m.0).to_string()
+            } else {
+                "-".to_string()
+            },
+            format!("{:.1}", ms(*start)),
+            end.map_or("exit".to_string(), |e| format!("{:.1}", ms(e))),
+            if *tid == 0 {
+                "-".to_string()
+            } else {
+                tid.to_string()
+            },
+            name
+        );
+    }
+}
+
 fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut String) {
     use std::fmt::Write;
     let store = &globals.store;
@@ -2150,10 +2427,20 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         cache: HashMap::default(),
     };
     let mut syms = Symbols::new();
-    let mut view = cfg
-        .out
-        .as_ref()
-        .map(|_| View::new(records.iter().filter(|r| r.kind == KIND_CPU).count() as u64));
+    let mut view = cfg.out.as_ref().map(|_| {
+        let t0 = T0_NS.load(Ordering::Relaxed);
+        View::new(
+            records.iter().filter(|r| r.kind == KIND_CPU).count() as u64,
+            t0,
+            now_ns().saturating_sub(t0),
+        )
+    });
+
+    // Per thread: CPU samples by tier, objects (exact), malloc calls and
+    // bytes (estimated).
+    let mut thread_cpu: HashMap<u32, [u64; TIERS.len()]> = HashMap::default();
+    let mut thread_objects: HashMap<u32, u64> = HashMap::default();
+    let mut thread_malloc: HashMap<u32, (u64, u64)> = HashMap::default();
 
     let _ = writeln!(out);
     let _ = writeln!(
@@ -2219,6 +2506,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                 }
             };
             add(&mut tiers, tier, 1);
+            thread_cpu.entry(r.thread).or_insert([0; TIERS.len()])[tier as usize] += 1;
             let (frames, inlined) = inlines.frames(r, &names);
             let leaf = frames.first().copied().unwrap_or(0) as u32;
             if inlined != 0 {
@@ -2253,7 +2541,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                     unit.map_or(NONE, |u| u as u32),
                 ];
                 let stack = view.stack(&head, &frames, inlined, &names);
-                view.cpu.add(view.bucket(r.tick), stack, 1, 0);
+                view.cpu.add(view.bucket(r.time), r.thread, stack, 1, 0);
             }
         }
         let _ = writeln!(out);
@@ -2571,8 +2859,13 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         let _ = ALLOC_TABLE.try_with(|t| t.merge());
         // A frameless callee's allocations are its own.
         let mut allocs: HashMap<(u32, u32), u64> = HashMap::default();
-        for ((f, c, site), n) in ALLOCS.lock().unwrap().take().unwrap_or_default() {
-            add(&mut allocs, (inlines.allocator(f, site), c), n);
+        // (method, class, thread) -> objects, for the viewer
+        let mut allocs_by_thread: HashMap<(u32, u32, u32), u64> = HashMap::default();
+        for ((t, f, c, site), n) in ALLOCS.lock().unwrap().take().unwrap_or_default() {
+            let f = inlines.allocator(f, site);
+            add(&mut allocs, (f, c), n);
+            add(&mut allocs_by_thread, (f, c, t), n);
+            add(&mut thread_objects, t, n);
         }
         let total: u64 = allocs.values().sum();
         let mut by_class: HashMap<u32, u64> = HashMap::default();
@@ -2662,15 +2955,15 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                 let head = [view.classes.get(&cname)];
                 let stack = view.stack(&head, &frames, inlined, &names);
                 view.alloc
-                    .add(view.bucket(r.tick), stack, cfg.alloc_every, 0);
+                    .add(view.bucket(r.time), r.thread, stack, cfg.alloc_every, 0);
             }
             write_folded(&format!("{prefix}.alloc.folded"), &folded);
-            // The exact counts: `[method (-1: none), class, objects]`.
+            // The exact counts: `[method (-1: none), class, objects, thread]`.
             let mut s = format!(
                 "\"objects\":{{\"total\":{total},\"every\":{},\"exact\":[",
                 cfg.alloc_every
             );
-            for (i, ((f, c), n)) in sorted(&allocs).into_iter().enumerate() {
+            for (i, ((f, c, t), n)) in sorted(&allocs_by_thread).into_iter().enumerate() {
                 if i != 0 {
                     s.push(',');
                 }
@@ -2682,7 +2975,9 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                 } else {
                     -1
                 };
-                let _ = write!(s, "[{f},{},{n}]", view.classes.get(&cname));
+                let _ = write!(s, "[{f},{},{n},", view.classes.get(&cname));
+                json_thread(&mut s, t);
+                s.push(']');
             }
             s.push_str("]}");
             view.sections.push(s);
@@ -2790,6 +3085,9 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
             let e = by_func.entry(leaf).or_default();
             e.0 += cfg.malloc_every;
             e.1 += r.w1 * cfg.malloc_every;
+            let e = thread_malloc.entry(r.thread).or_default();
+            e.0 += cfg.malloc_every;
+            e.1 += r.w1 * cfg.malloc_every;
             let site = r
                 .native
                 .iter()
@@ -2808,7 +3106,8 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                 let head = [view.syms.get(&site)];
                 let stack = view.stack(&head, &frames, inlined, &names);
                 view.malloc.add(
-                    view.bucket(r.tick),
+                    view.bucket(r.time),
+                    r.thread,
                     stack,
                     cfg.malloc_every,
                     r.w1 * cfg.malloc_every,
@@ -2886,6 +3185,14 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
             write_folded(&format!("{prefix}.malloc.folded"), &folded);
         }
     }
+    threads_report(
+        out,
+        cfg,
+        view.as_mut(),
+        &thread_cpu,
+        &thread_objects,
+        &thread_malloc,
+    );
     let _ = writeln!(
         out,
         "=================================================================="
@@ -2897,7 +3204,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         let (wall, cpu) = clock.unwrap_or_default();
         let _ = write!(
             meta,
-            ",\"monoruby\":\"{}\",\"target\":\"{}-{}\",\"epoch\":{},\"elapsed\":{:.6},\"wall\":{wall:.6},\"cpuTime\":{cpu:.6},\"modes\":{{\"cpu\":{},\"alloc\":{},\"malloc\":{}}},\"clock\":\"{}\",\"hz\":{},\"samples\":{},\"buckets\":{},\"inline\":{},\"inlineBodies\":{},\"dropped\":{dropped}}}",
+            ",\"monoruby\":\"{}\",\"target\":\"{}-{}\",\"epoch\":{},\"elapsed\":{:.6},\"wall\":{wall:.6},\"cpuTime\":{cpu:.6},\"modes\":{{\"cpu\":{},\"alloc\":{},\"malloc\":{}}},\"clock\":\"{}\",\"hz\":{},\"samples\":{},\"buckets\":{},\"span\":{:.6},\"inline\":{},\"inlineBodies\":{},\"dropped\":{dropped}}}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::ARCH,
             std::env::consts::OS,
@@ -2912,6 +3219,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
             cfg.hz,
             view.ticks,
             view.buckets(),
+            view.span as f64 * 1e-9,
             cfg.inline,
             inlines.bodies.len(),
         );
@@ -3010,8 +3318,11 @@ mod tests {
             &[0x1000, 0x2000],
             None,
         );
+        THREAD_NO.set(5);
         buf_push(KIND_CPU, Phase::Run as u8, 0xdead, &[], &[], Some(0xbeef));
+        THREAD_NO.set(OTHER_THREAD - 1);
         buf_push(KIND_ALLOC, Phase::Prof as u8, 7, &[9], &[], Some(0));
+        THREAD_NO.set(OTHER_THREAD);
         let r = records();
         assert_eq!(before + 3, r.len());
         let a = &r[before];
@@ -3028,6 +3339,12 @@ mod tests {
         );
         let c = &r[before + 2];
         assert_eq!((KIND_ALLOC, 7, &[9][..], 0), (c.kind, c.w1, c.ruby, c.site));
+        // the thread each was made on, and when
+        assert_eq!(
+            [OTHER_THREAD, 5, OTHER_THREAD - 1],
+            [a.thread, b.thread, c.thread]
+        );
+        assert!(a.time != 0 && a.time <= b.time && b.time <= c.time);
     }
 
     #[test]
@@ -3122,48 +3439,52 @@ mod tests {
     #[test]
     fn stacks_are_interned_and_counted_by_bucket() {
         let mut s = Stacks::default();
-        s.add(0, vec![1, NONE, 0, 7, 8], 1, 0);
-        s.add(2, vec![1, NONE, 0, 7, 8], 2, 10);
-        s.add(2, vec![0, 3, 1, 7], 64, 640);
-        s.add(2, vec![0, 3, 1, 7], 64, 160);
+        s.add(0, 0, vec![1, NONE, 0, 7, 8], 1, 0);
+        s.add(2, 0, vec![1, NONE, 0, 7, 8], 2, 10);
+        s.add(2, 0, vec![0, 3, 1, 7], 64, 640);
+        s.add(2, 0, vec![0, 3, 1, 7], 64, 160);
+        // the same frames on another thread, and on one that never ran Ruby
+        s.add(1, 2, vec![0, 3, 1, 7], 1, 1);
+        s.add(1, OTHER_THREAD, vec![0, 3, 1, 7], 1, 1);
         let mut out = String::new();
         s.json(&mut out, false);
         assert_eq!(
-            r#""stacks":[[1,-1,0,7,8],[0,3,1,7]],"buckets":[[0,1],[],[0,2,1,128]]"#,
+            r#""stacks":[[1,-1,0,7,8],[0,3,1,7],[0,3,1,7],[0,3,1,7]],"threads":[0,0,2,-1],"buckets":[[0,1],[2,1,3,1],[0,2,1,128]]"#,
             out
         );
         out.clear();
         s.json(&mut out, true);
         assert_eq!(
-            r#""stacks":[[1,-1,0,7,8],[0,3,1,7]],"buckets":[[0,1,0],[],[0,2,10,1,128,800]]"#,
+            r#""stacks":[[1,-1,0,7,8],[0,3,1,7],[0,3,1,7],[0,3,1,7]],"threads":[0,0,2,-1],"buckets":[[0,1,0],[2,1,1,3,1,1],[0,2,10,1,128,800]]"#,
             out
         );
     }
 
     #[test]
-    fn time_line_buckets_follow_the_cpu_samples() {
+    fn time_line_buckets_cut_the_run_into_equal_times() {
         // no CPU samples: everything is in the one bucket
-        let v = View::new(0);
-        assert_eq!((1, 0), (v.buckets(), v.bucket(0)));
+        let v = View::new(0, 1000, 0);
+        assert_eq!((1, 0), (v.buckets(), v.bucket(5000)));
         // too few for a time line
-        assert_eq!(1, View::new(12).buckets());
-        let v = View::new(80);
+        assert_eq!(1, View::new(12, 0, 1000).buckets());
+        // 80 samples: ten buckets of 100 ns from t0 = 1000
+        let v = View::new(80, 1000, 1000);
         assert_eq!(10, v.buckets());
-        assert_eq!([0, 0, 1, 9], [0, 7, 8, 79].map(|t| v.bucket(t)));
-        // a record after the last sample
-        assert_eq!(9, v.bucket(80));
-        let v = View::new(1_000_000);
+        assert_eq!([0, 0, 1, 9], [1000, 1099, 1100, 1999].map(|t| v.bucket(t)));
+        // a record before t0 (the boot), or after the end
+        assert_eq!([0, 9], [10, 2000].map(|t| v.bucket(t)));
+        let v = View::new(1_000_000, 0, u64::MAX / 2);
         assert_eq!(MAX_BUCKETS, v.buckets());
-        assert_eq!(MAX_BUCKETS - 1, v.bucket(999_999));
+        assert_eq!(MAX_BUCKETS - 1, v.bucket(u64::MAX / 2 - 1));
     }
 
     #[test]
     fn viewer_data_is_one_json_object() {
-        let mut v = View::new(16);
+        let mut v = View::new(16, 0, 1000);
         let a = v.syms.get("memmove");
         assert_eq!(a, v.syms.get("memmove"));
         assert_eq!(1, v.classes.get("Array") + v.classes.get("<Class:\"x\">"));
-        v.cpu.add(v.bucket(9), vec![3, a, NONE, 0], 1, 0);
+        v.cpu.add(v.bucket(990), 0, vec![3, a, NONE, 0], 1, 0);
         v.sections.push("\"gc\":{}".to_string());
         let json = v.json("{\"samples\":16}");
         assert!(json.starts_with(
@@ -3172,7 +3493,7 @@ mod tests {
         assert!(json.contains(
             ",\"syms\":[\"memmove\"],\"classes\":[\"Array\",\"\\u003cClass:\\\"x\\\"\\u003e\"],"
         ));
-        assert!(json.contains(",\"cpu\":{\"stacks\":[[3,0,-1,0]],\"buckets\":[[],[0,1]]},\"alloc\":{\"stacks\":[],\"buckets\":[]},"));
+        assert!(json.contains(",\"cpu\":{\"stacks\":[[3,0,-1,0]],\"threads\":[0],\"buckets\":[[],[0,1]]},\"alloc\":{\"stacks\":[],\"threads\":[],\"buckets\":[]},"));
         assert!(json.ends_with(",\"gc\":{}}"));
         // balanced, and nothing a browser would take for markup
         assert_eq!(

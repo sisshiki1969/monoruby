@@ -510,7 +510,10 @@ fn run_body(globals: &mut Globals, mut thread: Thread) {
     let handle = unsafe { &mut *handle };
     let proc = unsafe { &*proc };
     #[cfg(feature = "prof")]
-    crate::prof::enter_thread(handle);
+    crate::prof::enter_thread(
+        handle,
+        crate::prof::active().then(|| prof_thread_label(&thread)),
+    );
     // This kernel thread's stack is the primary context of the body:
     // the same budget as the process main thread's.
     handle.init_stack_limit(globals);
@@ -543,9 +546,25 @@ fn run_body(globals: &mut Globals, mut thread: Thread) {
     // still holds, answers the fibers that joined it through a scheduler.
     let ret = super::thread_body_exit(handle, globals, ret);
     #[cfg(feature = "prof")]
-    crate::prof::leave_thread();
+    crate::prof::leave_thread(crate::prof::active().then(|| prof_thread_label(&thread)));
     handle.set_terminated();
     finalize(globals, thread, (ret != 0).then(|| Value::from_u64(ret)));
+}
+
+/// How the profiler's report names *thread*: `Thread#name`, else
+/// `Thread#to_s`'s object id and the body block's location.
+#[cfg(feature = "prof")]
+fn prof_thread_label(thread: &Thread) -> String {
+    let name = thread.name.and_then(|v| v.is_str().map(str::to_string));
+    let location = thread
+        .spawn_location
+        .and_then(|v| v.is_str().map(str::to_string));
+    match (name, location) {
+        (Some(n), Some(l)) => format!("{n} ({l})"),
+        (Some(n), None) => n,
+        (None, Some(l)) => format!("#<Thread:0x{:016x} {l}>", thread.id() << 1),
+        (None, None) => format!("#<Thread:0x{:016x}>", thread.id() << 1),
+    }
 }
 
 /// Park the current thread `cur` — which holds the GVL — until it is
