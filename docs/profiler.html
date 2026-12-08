@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6750f627.js";
+            window.path_to_searchindex_js = "searchindex-6d000d8e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -315,7 +315,7 @@ code and 263 in the collector, which ran for the vectors it allocates.
 <tr><td><code>MONORUBY_PROF</code></td><td>Comma list of <code>cpu</code>, <code>alloc</code>, <code>malloc</code>, or <code>all</code></td><td>(off)</td></tr>
 <tr><td><code>MONORUBY_PROF_OUT</code></td><td>Write <code>PREFIX.txt</code>, <code>PREFIX.html</code> and <code>PREFIX.{cpu,alloc,malloc}.folded</code></td><td>report on stderr, nothing else</td></tr>
 <tr><td><code>MONORUBY_PROF_INLINE</code></td><td><code>1</code>: show callees the JIT inlined without a frame as frames of their own, marked <code>[inlined]</code></td><td>(off: counted as the method they were inlined into)</td></tr>
-<tr><td><code>MONORUBY_PROF_CLOCK</code></td><td><code>wall</code>: the main thread’s wall clock, at a high resolution. <code>cpu</code>: each Ruby thread’s own CPU time (worker threads included), at the kernel tick’s resolution (often 4 ms)</td><td><code>wall</code></td></tr>
+<tr><td><code>MONORUBY_PROF_CLOCK</code></td><td><code>wall</code>: each Ruby thread’s wall clock while it runs, at a high resolution, and every wait (for the GVL, blocked, parked) recorded whole. <code>cpu</code>: each Ruby thread’s own CPU time, at the kernel tick’s resolution (often 4 ms), without waits</td><td><code>wall</code></td></tr>
 <tr><td><code>MONORUBY_PROF_HZ</code></td><td>Sampling rate</td><td>1000</td></tr>
 <tr><td><code>MONORUBY_PROF_ALLOC_EVERY</code></td><td>Record the stack of every N-th object allocation (the counts are exact regardless)</td><td>64</td></tr>
 <tr><td><code>MONORUBY_PROF_MALLOC_EVERY</code></td><td>Record the stacks of every N-th <code>malloc</code></td><td>64</td></tr>
@@ -333,13 +333,20 @@ finalizers. <code>exit!</code>, <code>exec</code> and a crash write nothing, and
 writes nothing either.</li>
 <li><strong><code>cpu</code> is Linux only</strong>, and a <code>prof</code> build has so far been tried on Linux
 only (x86-64, and aarch64 under qemu); the other modes do not depend on the
-OS. The wall clock samples the main thread; use <code>MONORUBY_PROF_CLOCK=cpu</code>
-for a program whose work is on other threads.</li>
-<li><strong>Several threads</strong>: every record knows the thread it was made on. The
-report ends with a <em>threads</em> table (samples by tier, objects, <code>malloc</code>s
-per thread), and the page gets a thread menu at the top, which narrows
-every tab and the time line to one thread, a <strong>Threads</strong> tab, and
-<em>Threads as roots</em> in the flame graph.</li>
+OS.</li>
+<li><strong>Several threads</strong>: every thread that runs Ruby is sampled, and every
+record knows the thread it was made on. The report ends with a <em>threads</em>
+table (samples by tier, objects, <code>malloc</code>s per thread), and the page
+gets a thread menu at the top, which narrows every tab and the time line
+to one thread, a <strong>Threads</strong> tab with a lane per thread across the run,
+and <em>Threads as roots</em> in the flame graph.</li>
+<li><strong>Waits</strong>: on the wall clock a thread that waits is not sampled; the
+wait is recorded whole instead, as one of five kinds: waiting for the
+GVL, a blocking call without it, <code>sleep</code> / <code>Queue</code> / <code>Mutex</code>,
+<code>Thread#join</code>, IO. The report has a <em>waits</em> section, the waits count in
+the time line and the flame graph as tiers of their own, and the
+<em>Waits</em> button at the top of the page hides them. Where a server’s
+worker threads spend their time waiting for each other shows up there.</li>
 <li><strong><code>SIGPROF</code> belongs to the profiler</strong> while <code>cpu</code> is on: a Ruby
 <code>trap("PROF")</code> would replace its handler.</li>
 <li>The profiler complements the older measurement features rather than
