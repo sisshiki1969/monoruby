@@ -69,13 +69,14 @@ Things to try in it:
 - **Drag over the first 300 ms of the time line.** Every table and flame
   graph on the page is recomputed for just that part, and it is a different
   program from the steady state: optcarrot is building its lookup tables
-  (`Array#transpose`, `PPU#setup_lut`), the JIT compiler takes a fifth of the
-  samples, and JIT code only a quarter instead of 70%. A click, or *Whole
-  run*, clears the selection.
+  (`Array#transpose`, `PPU#setup_lut`), the JIT compiler takes 14% of the
+  samples, and JIT code under a third instead of three quarters. A click,
+  or *Whole run*, clears the selection.
 - **Click *JIT compile* in the legend above the time line.** The other
   tiers turn gray and the compiler's share stands on the baseline, so the
-  bursts of compiling are easy to find: most of them in the first 500 ms,
-  and a tall one at 600 ms. A second click brings the other tiers back.
+  bursts of compiling are easy to find: most of them in the first 320 ms,
+  and a tall one at about 450 ms. A second click brings the other tiers
+  back.
 - **[Flame graph](profiler/optcarrot.html#flame).** Ruby frames are neutral;
   the colored frame under each stack is the tier the sample was counted in.
   `Optcarrot::PPU#render_pixel` is in italics and marked `[inlined]`: the JIT
@@ -95,7 +96,7 @@ Things to try in it:
   method, every collection timed, and `malloc` by Ruby method and by Rust
   call site.
 
-The page is one file with the run's data in it (about 240 KB here, 65 KB of
+The page is one file with the run's data in it (about 250 KB here, 80 KB of
 it the viewer), so it needs no server and no network and can be attached to
 an issue or archived as it is. The same run's text report is
 [optcarrot.txt](profiler/optcarrot.txt).
@@ -112,43 +113,96 @@ cd benchmark
 MONORUBY_PROF=cpu MONORUBY_PROF_OUT=aobench-cpu monoruby app_aobench.rb
 ```
 
-**[Open the aobench page](profiler/aobench-cpu.html)** (93 KB), or read
-[its text report](profiler/aobench-cpu.txt), which starts like this:
+**[Open the aobench page](profiler/aobench-cpu.html)** (110 KB), or read
+[its text report](profiler/aobench-cpu.txt), which starts like this (the
+lines of each table's caption left out):
 
 ```text
----- CPU: 3193 samples, main thread's wall clock at 1000 Hz ----
-sampled run: 3.195 s wall, 3.181 s CPU; one sample = 1.001 ms (effective 999 Hz)
+---- CPU: 3051 samples, each Ruby thread's wall clock at 1000 Hz ----
+sampled run: 3.051 s wall, 3.048 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
   tier                                 samples       %
-  JIT code                                1961   61.4%
-  VM interpreter                             1    0.0%
-  JIT stubs / invokers / wrappers          174    5.4%
-  builtins / runtime (Rust, libc)          710   22.2%
-  GC                                       311    9.7%
-  JIT compile                               25    0.8%
-  parse / bytecodegen                        1    0.0%
-  malloc / free                             10    0.3%
+  JIT code                                1925   63.1%
+  VM interpreter                             6    0.2%
+  JIT stubs / invokers / wrappers          132    4.3%
+  builtins / runtime (Rust, libc)          898   29.4%
+  GC                                        53    1.7%
+  JIT compile                               23    0.8%
+  malloc / free                             13    0.4%
+  outside Ruby (no Ruby frame)               1    0.0%
 
 methods by self time (top 30)
      self      %   total      %    jit    vm  stub native    gc  ...  method
-     1347  42.2%    1348  42.2%    974     0    97     12   263  ...  Sphere#intersect (app_aobench.rb:75)
-      970  30.4%    2869  89.9%    547     0    28    395     0  ...  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
-      380  11.9%     380  11.9%    321     0    21      0    37  ...  Plane#intersect (app_aobench.rb:106)
-      234   7.3%     234   7.3%      0     0    19    215     0  ...  Kernel#rand (native)
+     1149  37.7%    1149  37.7%    956     0    70     91    32  ...  Sphere#intersect (app_aobench.rb:75)
+     1066  34.9%    2719  89.1%    541     0    18    493    13  ...  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
+      330  10.8%     330  10.8%    300     0    24      2     4  ...  Plane#intersect (app_aobench.rb:106)
+      232   7.6%     232   7.6%      3     0    12    217     0  ...  Kernel#rand (native)
 ```
 
 Every sample is in exactly one tier, and a method's self time is split by
-tier: `Sphere#intersect` spent 974 of its 1347 samples in its own compiled
-code and 263 in the collector, which ran for the vectors it allocates.
-`Kernel#rand` is a native method and a frame of its own.
+tier: `Sphere#intersect` spent 956 of its 1149 samples in its own compiled
+code, 91 in the runtime and 32 in the collector, which ran for the vectors
+it allocates. `Kernel#rand` is a native method and a frame of its own.
+
+## A third example: a server's threads
+
+A program with threads is profiled the same way: every thread that runs
+Ruby has a sampling timer of its own, and on the wall clock each wait —
+for the GVL, in a call that released it, parked in `sleep` / `Queue` /
+`Mutex` / `join` / IO — is recorded whole, with the stack it waited at and
+how long it took. The page below is puma serving the "hello" app of
+`benchmark/puma/` with three worker threads, under five seconds of `wrk`
+load:
+
+```sh
+cd benchmark/puma/hello
+MONORUBY_PROF=cpu MONORUBY_PROF_OUT=puma-hello \
+    monoruby "$(ruby -e 'print Gem.bin_path("puma", "puma")')" \
+    -t 3:3 -b tcp://127.0.0.1:9292 config.ru
+# in another shell, then Ctrl-C the server
+wrk -t2 -c16 -d5s http://127.0.0.1:9292/
+```
+
+**[Open the puma page on its Threads tab](profiler/puma-hello.html#threads)**
+(370 KB), or read [its text report](profiler/puma-hello.txt).
+
+<iframe src="profiler/puma-hello.html#threads" title="monoruby profiler viewer: puma with three worker threads" loading="lazy" style="width: 100%; height: 1150px; border: 1px solid var(--table-border-color); border-radius: 6px;"></iframe>
+
+What it shows:
+
+- **Threads over time** has one lane per thread, colored by what the thread
+  was doing in each part of the run: running (by tier, as in the time line)
+  or waiting (by kind). The three workers (`puma srv tp 001` … `003`) and
+  the reactor are purple most of the time: *waiting for the GVL*. Each
+  worker ran for 1.1–1.2 s of the 5.2 s and waited for the GVL for
+  2.9–3.0 s, more than twice as long; the reactor waited 3.6 s. Four busy
+  threads share one GVL, so each spends most of its life waiting for its
+  turn: the server is bound by the work done under the GVL, not by the
+  number of threads.
+- **The table under it** sums the same per thread: running, *GVL wait*,
+  *Blocked* (in a call without the GVL, the reactor's `NIO::Selector#select`)
+  and *Parked* (a worker waiting for the next request in `Thread.__stop`,
+  the main thread in `Thread#join`). Running plus waiting is the thread's
+  whole life. Click a row, or pick a thread in the menu at the top, and
+  every tab is narrowed to that thread.
+- **The *Waits* button at the top** takes the waits out again, so the time
+  line, the flame graph and the methods show the running samples alone —
+  where the CPU time went, as on a single thread. With them in, the flame
+  graph shows *which* call each wait came from: switch it to
+  **Callers** to start from the `waiting for the GVL` frame.
+- **The text report** has a *waits* section, by kind and by method and call
+  site, and a *threads* table; `PREFIX.wait.folded` has the wait stacks in
+  microseconds. The running samples' top method is
+  `BasicSocket#setsockopt`, 17% of them: a real finding, not yet looked
+  into.
 
 ## Options
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `MONORUBY_PROF` | Comma list of `cpu`, `alloc`, `malloc`, or `all` | (off) |
-| `MONORUBY_PROF_OUT` | Write `PREFIX.txt`, `PREFIX.html` and `PREFIX.{cpu,alloc,malloc}.folded` | report on stderr, nothing else |
+| `MONORUBY_PROF_OUT` | Write `PREFIX.txt`, `PREFIX.html` and `PREFIX.{cpu,alloc,malloc,wait}.folded` | report on stderr, nothing else |
 | `MONORUBY_PROF_INLINE` | `1`: show callees the JIT inlined without a frame as frames of their own, marked `[inlined]` | (off: counted as the method they were inlined into) |
 | `MONORUBY_PROF_CLOCK` | `wall`: each Ruby thread's wall clock while it runs, at a high resolution, and every wait (for the GVL, blocked, parked) recorded whole. `cpu`: each Ruby thread's own CPU time, at the kernel tick's resolution (often 4 ms), without waits | `wall` |
 | `MONORUBY_PROF_HZ` | Sampling rate | 1000 |
@@ -168,18 +222,15 @@ code and 263 in the collector, which ran for the vectors it allocates.
   only (x86-64, and aarch64 under qemu); the other modes do not depend on the
   OS.
 - **Several threads**: every thread that runs Ruby is sampled, and every
-  record knows the thread it was made on. The report ends with a *threads*
-  table (samples by tier, objects, `malloc`s per thread), and the page
-  gets a thread menu at the top, which narrows every tab and the time line
-  to one thread, a **Threads** tab with a lane per thread across the run,
-  and *Threads as roots* in the flame graph.
-- **Waits**: on the wall clock a thread that waits is not sampled; the
-  wait is recorded whole instead, as one of five kinds: waiting for the
-  GVL, a blocking call without it, `sleep` / `Queue` / `Mutex`,
-  `Thread#join`, IO. The report has a *waits* section, the waits count in
-  the time line and the flame graph as tiers of their own, and the
-  *Waits* button at the top of the page hides them. Where a server's
-  worker threads spend their time waiting for each other shows up there.
+  record knows the thread it was made on; see [the puma
+  example](#a-third-example-a-servers-threads). Native threads that never
+  run Ruby are not sampled.
+- **Waits are not sampled** — a signal would cut a thread's wait short and
+  change what the program does — but recorded whole, on the wall clock
+  only: `MONORUBY_PROF_CLOCK=cpu` has the running samples alone. Recording
+  them costs a little: the puma server above served about 7% fewer
+  requests a second on the wall clock than unprofiled, 2% fewer on the CPU
+  clock.
 - **`SIGPROF` belongs to the profiler** while `cpu` is on: a Ruby
   `trap("PROF")` would replace its handler.
 - The profiler complements the older measurement features rather than
@@ -187,5 +238,6 @@ code and 263 in the collector, which ran for the vectors it allocates.
   `deopt`, `gc-log` and `perf` — see
   [Development and Build Options](development.md#cargo-features).
 
-The two example pages were written by monoruby 0.3.0 at commit `eb09379` on
-x86-64 Linux; the numbers in them are that machine's.
+The three example pages were written by monoruby 0.3.0 at commit `7893deb`
+(with this page's viewer fixes) on x86-64 Linux, puma 8.1.4 for the third;
+the numbers in them are that machine's.

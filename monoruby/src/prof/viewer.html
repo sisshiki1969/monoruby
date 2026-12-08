@@ -54,11 +54,11 @@ body {
 }
 code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .wrap { max-width: 1500px; margin: 0 auto; padding: 16px 20px 48px; }
-header.top { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 12px; }
+header.top { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 16px; margin-bottom: 12px; }
 header.top h1 { font-size: 16px; margin: 0 0 2px; font-weight: 650; }
 header.top .cmd { color: var(--ink2); word-break: break-all; }
 header.top .info { color: var(--muted); margin-top: 2px; }
-header.top .grow { flex: 1; min-width: 0; }
+header.top .grow { flex: 1 1 420px; min-width: 0; }
 header.top select { max-width: 340px; }
 header.top button[aria-pressed="true"] { background: var(--accent-wash); }
 button, select, input[type="search"] {
@@ -752,7 +752,7 @@ function viewOverview(root) {
   if (M.modes.cpu) {
     tiles.append(tile("Sampled time", fmtMs(M.wall * 1000), "wall; " + fmtMs(M.cpuTime * 1000) + " CPU"));
     tiles.append(tile("CPU samples", fmtInt(M.samples),
-      (M.clock === "wall" ? "main thread's wall clock" : "each Ruby thread's CPU clock") + ", " + fmtMs(MS_PER_SAMPLE) + " each"));
+      (M.clock === "wall" ? "each Ruby thread's wall clock" : "each Ruby thread's CPU clock") + ", " + fmtMs(MS_PER_SAMPLE) + " each"));
   }
   if (THREADS.length > 1) {
     const n = THREADS.filter((t) => t[0] >= 0).length;
@@ -1531,7 +1531,7 @@ function viewThreads(root) {
     "Each OS thread that ran Ruby: #0 is the main thread, then the Ruby threads in the order they started; named by Thread#name when they ended, else by their block's location. " +
     (M.modes.cpu ? (M.clock === "wall"
       ? (waits ? "Each thread is sampled on the wall clock while it runs, and every wait is recorded whole: running + waiting is the thread's time. "
-        : "The wall clock samples the main thread only (MONORUBY_PROF_CLOCK=cpu samples every thread). ")
+        : "Each thread is sampled on the wall clock while it runs. ")
       : "Each thread is sampled for the CPU time it used. ") : "") +
     "Ran: the part of the time line it ran Ruby in. Click a row to look at that thread only; everything else in the page follows." + (ranged() ? " In the selected part of the run." : ""),
     makeTable("threads", cols, rows, { sort: PROFILES.cpu.on ? 4 : 0, selected: (r) => r.t === state.thread, onRow: (r) => setThread(r.t === state.thread ? null : r.t) })));

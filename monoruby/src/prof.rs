@@ -184,6 +184,11 @@ static OWNER_PID: AtomicUsize = AtomicUsize::new(0);
 static INIT: std::sync::Once = std::sync::Once::new();
 static START: OnceLock<std::time::Instant> = OnceLock::new();
 
+/// The command line, read at [`init`]: a program that sets its process
+/// title (puma) writes over `argv`'s memory, which `std::env::args`
+/// reads, so at exit it would read the title instead.
+static COMMAND: OnceLock<String> = OnceLock::new();
+
 ///
 /// Read the configuration and prepare the sample buffer. Idempotent; the
 /// CPU timer itself is armed by [`start`], once the main program runs.
@@ -199,6 +204,7 @@ pub(crate) fn init() {
         note_stack();
         ACTIVE.store(true, Ordering::Relaxed);
         let _ = START.set(std::time::Instant::now());
+        let _ = COMMAND.set(std::env::args().collect::<Vec<_>>().join(" "));
         T0_NS.store(now_ns(), Ordering::Relaxed);
         number_thread("main".to_string());
         buf_init(cfg.buf_words);
@@ -2801,8 +2807,13 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         {
             let _ = writeln!(
                 out,
-                "sampled run: {wall:.3} s wall, {cpu:.3} s CPU; one sample = {:.3} ms of one thread's wall clock, while it runs (waits are below)",
+                "sampled run: {wall:.3} s wall, {cpu:.3} s CPU; one sample = {:.3} ms of one thread's wall clock, while it runs{}",
                 1e3 / cfg.hz.max(1) as f64,
+                if WAITS.load(Ordering::Relaxed) > 0 {
+                    " (waits are below)"
+                } else {
+                    ""
+                },
             );
         } else if let Some((wall, cpu)) = clock {
             let span = cpu;
@@ -3571,7 +3582,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
 
     if let (Some(prefix), Some(view)) = (&cfg.out, &view) {
         let mut meta = "{\"command\":".to_string();
-        json_str(&mut meta, &std::env::args().collect::<Vec<_>>().join(" "));
+        json_str(&mut meta, COMMAND.get().map_or("", |c| c.as_str()));
         let (wall, cpu) = clock.unwrap_or_default();
         let _ = write!(
             meta,

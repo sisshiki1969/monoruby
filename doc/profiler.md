@@ -53,8 +53,9 @@ binary) with the run's data in it — so it needs no server and no network,
 and can be copied, attached or archived as it is. Light and dark follow
 the system (or the button at the top right).
 
-Two pages to try, written by real runs (optcarrot with all three profiles,
-aobench with `cpu` alone), are on the documentation site:
+Three pages to try, written by real runs (optcarrot with all three
+profiles, aobench with `cpu` alone, a puma server with three worker
+threads), are on the documentation site:
 <https://sisshiki1969.github.io/monoruby/docs/profiler.html>.
 
 - **Time line** (when `cpu` is on) — the run cut into up to 300 equal
@@ -117,7 +118,7 @@ was made at, so the records of every thread line up whatever clock the
 samples were taken on; the number of buckets comes from the number of CPU
 samples, so the time line needs `cpu`, and without it there is one bucket
 and no time line. Sizes are modest: the page of a
-600-frame optcarrot run with all three profiles is about 240 KB, 65 KB of
+600-frame optcarrot run with all three profiles is about 250 KB, 80 KB of
 it the viewer.
 
 The report is written at process exit, after `at_exit` handlers and
