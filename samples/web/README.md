@@ -122,6 +122,8 @@ fails with a line that says so.
 In headless Chromium the level loads in about 5 s and the first frames take
 half a second each while monoruby's JIT compiles the renderer (the compiler
 is emulated too); after about 15 s it settles at 10 to 12 frames a second.
+The page shows the rate (frames it drew, over the last two seconds) in the
+corner of the image and in the status line.
 Natively the same front end runs at the engine's 35. Per frame, under
 unkernel in Node: 83 ms in the renderer (3.6 ms natively), 19 ms packing and
 writing the frame, 3.3 ms a tic.
