@@ -173,11 +173,15 @@ impl Gvl {
             *th.slot.granted.lock().unwrap() = false;
             st.waiters.push_back(th.slot.clone());
         }
+        #[cfg(feature = "prof")]
+        let wait = crate::prof::wait_begin();
         let mut granted = th.slot.granted.lock().unwrap();
         while !*granted {
             granted = th.slot.wake.wait(granted).unwrap();
         }
         drop(granted);
+        #[cfg(feature = "prof")]
+        crate::prof::wait_end(wait, crate::prof::Wait::Gvl);
         self.on_acquired(th);
     }
 
@@ -224,11 +228,15 @@ impl Gvl {
         };
         *next.granted.lock().unwrap() = true;
         next.wake.notify_one();
+        #[cfg(feature = "prof")]
+        let wait = crate::prof::wait_begin();
         let mut granted = th.slot.granted.lock().unwrap();
         while !*granted {
             granted = th.slot.wake.wait(granted).unwrap();
         }
         drop(granted);
+        #[cfg(feature = "prof")]
+        crate::prof::wait_end(wait, crate::prof::Wait::Gvl);
         self.on_acquired(th);
     }
 

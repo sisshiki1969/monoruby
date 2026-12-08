@@ -239,10 +239,14 @@ thread_local! {
     /// [`OTHER_THREAD`] for a thread that never ran Ruby.
     static THREAD_NO: Cell<u32> = const { Cell::new(OTHER_THREAD) };
     static ALLOC_TICK: Cell<u64> = const { Cell::new(0) };
-    /// This thread's CPU-time sampling timer (`MONORUBY_PROF_CLOCK=cpu`),
-    /// a `timer_t` as returned by `timer_create`.
+    /// This thread's sampling timer, a `timer_t` as returned by
+    /// `timer_create`.
     #[cfg(target_os = "linux")]
-    static CPU_TIMER: Cell<Option<usize>> = const { Cell::new(None) };
+    static TIMER: Cell<Option<usize>> = const { Cell::new(None) };
+    /// What was left of [`TIMER`]'s countdown when the thread started to
+    /// wait ([`pause_thread_timer`]).
+    #[cfg(target_os = "linux")]
+    static TIMER_LEFT: Cell<Option<libc::itimerspec>> = const { Cell::new(None) };
 }
 
 ///
@@ -262,6 +266,12 @@ pub(crate) enum Phase {
     Malloc = 4,
     /// The profiler's own bookkeeping (allocation hooks, malloc stacks).
     Prof = 5,
+    /// The phases of a wait record ([`Wait`]).
+    GvlWait = 6,
+    Blocking = 7,
+    Sleep = 8,
+    Join = 9,
+    IoWait = 10,
 }
 
 /// Whether anything is being profiled: without it a phase change is not
@@ -325,11 +335,10 @@ pub(crate) fn enter_thread(exec: *const Executor, label: Option<String>) {
     }
     #[cfg(target_os = "linux")]
     if CPU_RUNNING.load(Ordering::Relaxed)
-        && !config().wall
         && OWNER_PID.load(Ordering::Relaxed) == std::process::id() as usize
     {
         // (A forked child reports nothing, so its threads are not sampled.)
-        arm_thread_cpu_timer(config());
+        arm_thread_timer(config());
     }
 }
 
@@ -339,7 +348,7 @@ pub(crate) fn enter_thread(exec: *const Executor, label: Option<String>) {
 ///
 pub(crate) fn leave_thread(name: Option<String>) {
     #[cfg(target_os = "linux")]
-    disarm_thread_cpu_timer();
+    disarm_thread_timer();
     set_executor(std::ptr::null());
     // What the thread does from here on (its finalization) is still its own,
     // so it keeps its number; its counts are merged now, while it has it.
@@ -465,6 +474,9 @@ fn note_stack() {
 const KIND_CPU: u64 = 1;
 const KIND_ALLOC: u64 = 2;
 const KIND_MALLOC: u64 = 3;
+/// A wait of the wall-clock mode: w1 is how long it took (ns), the phase
+/// what it waited for.
+const KIND_WAIT: u64 = 4;
 
 const MAX_RUBY: usize = 256;
 const MAX_NATIVE: usize = 16;
@@ -844,41 +856,6 @@ fn cpu_seconds() -> f64 {
     ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
 }
 
-/// The POSIX timer of the wall-clock mode.
-#[cfg(target_os = "linux")]
-static WALL_TIMER: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(target_os = "linux")]
-fn arm_timer(cfg: &Config) {
-    if !cfg.wall {
-        arm_thread_cpu_timer(cfg);
-        return;
-    }
-    let interval = sampling_interval(cfg);
-    // SAFETY: timer_create(2) / timer_settime(2) with fully initialized
-    // arguments; the timer is owned by this module.
-    unsafe {
-        let mut sev: libc::sigevent = std::mem::zeroed();
-        sev.sigev_notify = libc::SIGEV_THREAD_ID;
-        sev.sigev_signo = libc::SIGPROF;
-        sev.sigev_notify_thread_id = libc::gettid();
-        let mut timer: libc::timer_t = std::mem::zeroed();
-        if libc::timer_create(libc::CLOCK_MONOTONIC, &mut sev, &mut timer) != 0 {
-            eprintln!(
-                "monoruby prof: timer_create failed ({})",
-                std::io::Error::last_os_error()
-            );
-            return;
-        }
-        let spec = libc::itimerspec {
-            it_interval: interval,
-            it_value: interval,
-        };
-        libc::timer_settime(timer, 0, &spec, std::ptr::null_mut());
-        WALL_TIMER.store(timer as usize, Ordering::Relaxed);
-    }
-}
-
 /// The sampling interval of *cfg*'s rate.
 #[cfg(target_os = "linux")]
 fn sampling_interval(cfg: &Config) -> libc::timespec {
@@ -890,23 +867,29 @@ fn sampling_interval(cfg: &Config) -> libc::timespec {
 }
 
 ///
-/// Start sampling the calling thread on its own CPU time: a
-/// `CLOCK_THREAD_CPUTIME_ID` timer whose `SIGPROF` is delivered to this
-/// thread. A process-wide `ITIMER_PROF` would not do: a Ruby thread's
-/// kernel thread blocks the asynchronous signals, so the kernel hands the
-/// process-directed `SIGPROF` to the main thread, and a server whose main
-/// thread waits in `Thread#join` while worker threads run would have
+/// Start sampling the calling thread: a timer whose `SIGPROF` is
+/// delivered to this thread, on the wall clock (`CLOCK_MONOTONIC`) or on
+/// the thread's own CPU time (`CLOCK_THREAD_CPUTIME_ID`). One timer per
+/// thread rather than one for the process: a Ruby thread's kernel thread
+/// blocks the asynchronous signals, so the kernel would hand a
+/// process-directed `SIGPROF` to the main thread, and a server whose
+/// main thread waits in `Thread#join` while worker threads run would have
 /// every sample land in the join.
 ///
 #[cfg(target_os = "linux")]
-fn arm_thread_cpu_timer(cfg: &Config) {
-    if CPU_TIMER.try_with(|t| t.get().is_some()).unwrap_or(true) {
+fn arm_thread_timer(cfg: &Config) {
+    if TIMER.try_with(|t| t.get().is_some()).unwrap_or(true) {
         return;
     }
     let interval = sampling_interval(cfg);
+    let clock = if cfg.wall {
+        libc::CLOCK_MONOTONIC
+    } else {
+        libc::CLOCK_THREAD_CPUTIME_ID
+    };
     // SAFETY: pthread_sigmask(2) / timer_create(2) / timer_settime(2) with
     // fully initialized arguments; the timer belongs to this thread and
-    // is deleted by `disarm_thread_cpu_timer`.
+    // is deleted by `disarm_thread_timer`.
     unsafe {
         // A Ruby thread's kernel thread blocks the asynchronous signals so
         // that process-directed ones reach the main thread
@@ -922,7 +905,7 @@ fn arm_thread_cpu_timer(cfg: &Config) {
         sev.sigev_signo = libc::SIGPROF;
         sev.sigev_notify_thread_id = libc::gettid();
         let mut timer: libc::timer_t = std::mem::zeroed();
-        if libc::timer_create(libc::CLOCK_THREAD_CPUTIME_ID, &mut sev, &mut timer) != 0 {
+        if libc::timer_create(clock, &mut sev, &mut timer) != 0 {
             eprintln!(
                 "monoruby prof: timer_create failed ({})",
                 std::io::Error::last_os_error()
@@ -934,37 +917,191 @@ fn arm_thread_cpu_timer(cfg: &Config) {
             it_value: interval,
         };
         libc::timer_settime(timer, 0, &spec, std::ptr::null_mut());
-        let _ = CPU_TIMER.try_with(|t| t.set(Some(timer as usize)));
+        let _ = TIMER.try_with(|t| t.set(Some(timer as usize)));
     }
 }
 
-/// Stop sampling the calling thread's CPU time.
+/// Stop sampling the calling thread. The other threads' timers are
+/// deleted as their threads end (`leave_thread`); one still running at
+/// exit finds `CPU_RUNNING` cleared and its samples dropped.
 #[cfg(target_os = "linux")]
-fn disarm_thread_cpu_timer() {
-    if let Some(timer) = CPU_TIMER.try_with(|t| t.take()).unwrap_or(None) {
-        // SAFETY: deletes the timer `arm_thread_cpu_timer` created on
-        // this thread.
+fn disarm_thread_timer() {
+    if let Some(timer) = TIMER.try_with(|t| t.take()).unwrap_or(None) {
+        // SAFETY: deletes the timer `arm_thread_timer` created on this
+        // thread.
         unsafe { libc::timer_delete(timer as libc::timer_t) };
     }
 }
 
+///
+/// Pause (*on* = false) or resume the calling thread's timer. A waiting
+/// thread is not sampled: a signal would end its `poll` / futex wait
+/// early (`EINTR`) and change what the program does; the wait is
+/// recorded once, as a whole, instead ([`wait_end`]). The countdown to
+/// the next sample is kept across the wait, so that a thread that runs
+/// in stretches shorter than the interval (a server's request between
+/// two waits) is still sampled for the time it runs.
+///
 #[cfg(target_os = "linux")]
-fn disarm_timer(cfg: &Config) {
-    // SAFETY: stops the timer `arm_timer` started.
-    unsafe {
-        if cfg.wall {
-            let t = WALL_TIMER.swap(0, Ordering::Relaxed);
-            if t != 0 {
-                libc::timer_delete(t as libc::timer_t);
+fn pause_thread_timer(on: bool) {
+    let Some(timer) = TIMER.try_with(|t| t.get()).unwrap_or(None) else {
+        return;
+    };
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let mut spec = libc::itimerspec {
+        it_interval: zero,
+        it_value: zero,
+    };
+    if on {
+        spec = match TIMER_LEFT.try_with(|t| t.take()).unwrap_or(None) {
+            Some(left) => left,
+            None => {
+                let interval = sampling_interval(config());
+                libc::itimerspec {
+                    it_interval: interval,
+                    it_value: interval,
+                }
             }
-        } else {
-            // The other threads' timers are deleted as their threads end
-            // (`leave_thread`); one still running at exit finds
-            // `CPU_RUNNING` cleared and its samples dropped.
-            disarm_thread_cpu_timer();
+        };
+        // SAFETY: timer_settime(2) on this thread's own timer.
+        unsafe { libc::timer_settime(timer as libc::timer_t, 0, &spec, std::ptr::null_mut()) };
+    } else {
+        let mut old = spec;
+        // SAFETY: timer_settime(2) on this thread's own timer; `old`
+        // receives what was left of the countdown.
+        unsafe { libc::timer_settime(timer as libc::timer_t, 0, &spec, &mut old) };
+        // (0: paused already, or about to fire; the next resume starts
+        // a full interval)
+        if old.it_value.tv_sec != 0 || old.it_value.tv_nsec != 0 {
+            let _ = TIMER_LEFT.try_with(|t| t.set(Some(old)));
         }
     }
 }
+
+//
+// Waiting threads (the wall-clock mode)
+//
+
+/// Waits are recorded (the wall-clock mode samples every thread).
+static WAITS_ON: AtomicBool = AtomicBool::new(false);
+
+/// What a thread is waiting for (the phase of its wait record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// For the GVL, held by another thread.
+    Gvl,
+    /// In a region without the GVL: a syscall that blocks in the kernel
+    /// (`flock`, `waitpid`, `getaddrinfo`) or a blocking foreign /
+    /// extension call (`scheduler::without_gvl`).
+    Blocking,
+    /// Parked in `Kernel#sleep`, `Thread.stop`, `Queue#pop`, `Mutex#lock`,
+    /// `ConditionVariable#wait`.
+    Sleep,
+    /// Parked in `Thread#join` / `#value`.
+    Join,
+    /// Parked until an fd is ready (`IO#read`, `IO.select`, `accept`).
+    Io,
+}
+
+impl Wait {
+    fn phase(self) -> Phase {
+        match self {
+            Wait::Gvl => Phase::GvlWait,
+            Wait::Blocking => Phase::Blocking,
+            Wait::Sleep => Phase::Sleep,
+            Wait::Join => Phase::Join,
+            Wait::Io => Phase::IoWait,
+        }
+    }
+}
+
+///
+/// The calling thread starts to wait. Returns when it started (`None`:
+/// nothing is recorded), for [`wait_end`].
+///
+#[inline]
+pub(crate) fn wait_begin() -> Option<u64> {
+    if !WAITS_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    wait_begin_slow()
+}
+
+/// `errno`, which a wait hook must leave as the wait left it.
+#[cfg(target_os = "linux")]
+fn errno() -> i32 {
+    // SAFETY: `__errno_location` is this thread's errno.
+    unsafe { *libc::__errno_location() }
+}
+
+#[cfg(target_os = "linux")]
+fn set_errno(e: i32) {
+    // SAFETY: as in `errno`.
+    unsafe { *libc::__errno_location() = e };
+}
+
+#[inline(never)]
+fn wait_begin_slow() -> Option<u64> {
+    if THREAD_NO.try_with(|t| t.get()).unwrap_or(OTHER_THREAD) == OTHER_THREAD
+        || EXEC.try_with(|e| e.get()).unwrap_or(None).is_none()
+    {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let e = errno();
+        pause_thread_timer(false);
+        set_errno(e);
+    }
+    Some(now_ns())
+}
+
+///
+/// The wait [`wait_begin`] started is over: record it, with the Ruby
+/// stack it was made from (which cannot have changed while the thread
+/// waited) and the native callers that say what it waited in, and
+/// sample the thread again.
+///
+#[inline]
+pub(crate) fn wait_end(start: Option<u64>, what: Wait) {
+    if let Some(start) = start {
+        wait_end_slow(start, what);
+    }
+}
+
+#[inline(never)]
+fn wait_end_slow(start: u64, what: Wait) {
+    #[cfg(target_os = "linux")]
+    let e = errno();
+    let ns = now_ns().saturating_sub(start);
+    if BUSY.try_with(|b| !b.replace(true)).unwrap_or(false) {
+        let _phase = phase(what.phase());
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        take_sample(
+            KIND_WAIT,
+            ns,
+            Reader::trusted(),
+            Reader::trusted(),
+            current_fp(),
+            MAX_NATIVE,
+            None,
+        );
+        let _ = BUSY.try_with(|b| b.set(false));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if CPU_RUNNING.load(Ordering::Relaxed) {
+            pause_thread_timer(true);
+        }
+        set_errno(e);
+    }
+}
+
+/// Waits recorded.
+static WAITS: AtomicUsize = AtomicUsize::new(0);
 
 ///
 /// The main program starts on *exec*: from here on its thread is
@@ -990,7 +1127,8 @@ pub(crate) fn start(exec: *const Executor) {
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(libc::SIGPROF, &sa, std::ptr::null_mut());
         }
-        arm_timer(cfg);
+        WAITS_ON.store(cfg.wall, Ordering::Relaxed);
+        arm_thread_timer(cfg);
     }
     #[cfg(not(target_os = "linux"))]
     eprintln!("monoruby prof: CPU sampling is only supported on Linux");
@@ -1458,9 +1596,14 @@ enum Tier {
     Malloc,
     Prof,
     NoRuby,
+    GvlWait,
+    Blocking,
+    Sleep,
+    Join,
+    IoWait,
 }
 
-const TIERS: [Tier; 10] = [
+const TIERS: [Tier; 15] = [
     Tier::JitCode,
     Tier::Vm,
     Tier::Stub,
@@ -1471,7 +1614,15 @@ const TIERS: [Tier; 10] = [
     Tier::Malloc,
     Tier::Prof,
     Tier::NoRuby,
+    Tier::GvlWait,
+    Tier::Blocking,
+    Tier::Sleep,
+    Tier::Join,
+    Tier::IoWait,
 ];
+
+/// The first of the tiers of a waiting thread (the wall-clock mode).
+const FIRST_WAIT_TIER: Tier = Tier::GvlWait;
 
 impl Tier {
     fn label(self) -> &'static str {
@@ -1486,6 +1637,11 @@ impl Tier {
             Tier::Malloc => "malloc / free",
             Tier::Prof => "the profiler itself",
             Tier::NoRuby => "outside Ruby (no Ruby frame)",
+            Tier::GvlWait => "waiting for the GVL",
+            Tier::Blocking => "blocking call without the GVL",
+            Tier::Sleep => "sleep / Queue / Mutex / ConditionVariable",
+            Tier::Join => "Thread#join / #value",
+            Tier::IoWait => "waiting for IO",
         }
     }
 
@@ -1501,6 +1657,22 @@ impl Tier {
             Tier::Malloc => "malloc",
             Tier::Prof => "prof",
             Tier::NoRuby => "noruby",
+            Tier::GvlWait => "gvl",
+            Tier::Blocking => "blocking",
+            Tier::Sleep => "sleep",
+            Tier::Join => "join",
+            Tier::IoWait => "io",
+        }
+    }
+
+    /// The tier of a wait record's phase.
+    fn of_wait(phase: u8) -> Tier {
+        match phase {
+            p if p == Phase::GvlWait as u8 => Tier::GvlWait,
+            p if p == Phase::Blocking as u8 => Tier::Blocking,
+            p if p == Phase::Join as u8 => Tier::Join,
+            p if p == Phase::IoWait as u8 => Tier::IoWait,
+            _ => Tier::Sleep,
         }
     }
 }
@@ -1811,6 +1983,24 @@ impl Symbols {
 }
 
 /// Native frames that only pass an allocation through.
+/// Whether *name* is a frame of the waiting machinery itself: a wait's
+/// site is its first native caller that is not.
+fn is_wait_plumbing(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "monoruby::prof::",
+        "<monoruby::prof::",
+        "monoruby::gvl::",
+        "<monoruby::gvl::",
+        "monoruby::scheduler::",
+        "<monoruby::scheduler::",
+        "core::",
+        "<core::",
+        "std::",
+        "<std::",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
 fn is_alloc_plumbing(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "monoruby::prof::",
@@ -1984,12 +2174,17 @@ struct Stacks {
     /// The thread of each stack ([`ThreadInfo::no`]): the same frames on
     /// two threads are two stacks.
     threads: Vec<u32>,
-    /// Per bucket, per stack: how many, and their weight (bytes).
-    buckets: Vec<HashMap<u32, (u64, u64)>>,
+    /// Per bucket, per stack: how many (a wait counts as the samples its
+    /// time is worth, a fraction), and their weight (bytes).
+    buckets: Vec<HashMap<u32, (f64, u64)>>,
 }
 
 impl Stacks {
     fn add(&mut self, bucket: usize, thread: u32, stack: Vec<u32>, n: u64, weight: u64) {
+        self.add_frac(bucket, thread, stack, n as f64, weight);
+    }
+
+    fn add_frac(&mut self, bucket: usize, thread: u32, stack: Vec<u32>, n: f64, weight: u64) {
         let key = (thread, stack);
         let id = match self.index.get(&key) {
             Some(i) => *i,
@@ -2049,13 +2244,17 @@ impl Stacks {
                 out.push(',');
             }
             let mut v: Vec<_> = b.iter().collect();
-            v.sort();
+            v.sort_by_key(|(s, _)| **s);
             out.push('[');
             for (j, (s, (n, w))) in v.into_iter().enumerate() {
                 if j != 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{s},{n}");
+                if n.fract() == 0.0 {
+                    let _ = write!(out, "{s},{n}");
+                } else {
+                    let _ = write!(out, "{s},{:.3}", n);
+                }
                 if weighted {
                     let _ = write!(out, ",{w}");
                 }
@@ -2129,6 +2328,25 @@ impl View {
             let t = time.saturating_sub(self.t0) as u128;
             ((t * n as u128 / self.span as u128) as usize).min(n - 1)
         }
+    }
+
+    /// The buckets the span *[start, end]* lies in, each with the part
+    /// of the span in it.
+    fn spread(&self, start: u64, end: u64) -> Vec<(usize, f64)> {
+        let (a, b) = (self.bucket(start), self.bucket(end));
+        if a == b || end <= start {
+            return vec![(b, 1.0)];
+        }
+        let n = self.buckets() as u128;
+        let edge = |i: usize| self.t0 + (i as u128 * self.span as u128 / n) as u64;
+        (a..=b)
+            .map(|i| {
+                let lo = start.max(edge(i));
+                let hi = if i == b { end } else { end.min(edge(i + 1)) };
+                (i, hi.saturating_sub(lo) as f64 / (end - start) as f64)
+            })
+            .filter(|(_, p)| *p > 0.0)
+            .collect()
     }
 
     fn func(&mut self, f: u32, names: &Names) -> u32 {
@@ -2236,7 +2454,8 @@ pub(crate) fn finish(globals: &Globals) {
     }
     #[cfg(target_os = "linux")]
     if CPU_RUNNING.swap(false, Ordering::Relaxed) {
-        disarm_timer(config());
+        WAITS_ON.store(false, Ordering::Relaxed);
+        disarm_thread_timer();
     }
     let clock = CLOCK0
         .lock()
@@ -2277,6 +2496,7 @@ fn threads_report(
     cpu: &HashMap<u32, [u64; TIERS.len()]>,
     objects: &HashMap<u32, u64>,
     malloc: &HashMap<u32, (u64, u64)>,
+    waits: &HashMap<u32, [u64; TIERS.len()]>,
 ) {
     use std::fmt::Write;
     let t0 = T0_NS.load(Ordering::Relaxed);
@@ -2335,9 +2555,11 @@ fn threads_report(
             "(native = stubs + builtins / runtime; other = parse, malloc, profiler, no",
             "Ruby frame). objects: exact; malloc: estimated calls (-: not profiled).",
             "from / to: ms from the start of sampling; \"exit\": still running at exit.",
+            "gvl / blocked / parked: ms waiting for the GVL, in a call without it, and",
+            "parked (sleep, Queue, Mutex, join, IO); wall-clock mode only (-: not recorded).",
         ],
         &format!(
-            "  {:>4} {:>8} {:>6} {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>10} {:>9} {:>9} {:>9} {:>8}  thread",
+            "  {:>4} {:>8} {:>6} {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8}  thread",
             "#",
             "samples",
             "%",
@@ -2351,6 +2573,9 @@ fn threads_report(
             "malloc",
             "from ms",
             "to ms",
+            "gvl",
+            "blocked",
+            "parked",
             "tid"
         ),
     );
@@ -2360,9 +2585,20 @@ fn threads_report(
         let n: u64 = t.iter().sum();
         let native = at(Tier::Stub) + at(Tier::Native);
         let other = at(Tier::Parse) + at(Tier::Malloc) + at(Tier::Prof) + at(Tier::NoRuby);
+        let w = waits.get(no).copied().unwrap_or_default();
+        let wait_ms = |tiers: &[Tier]| {
+            if cfg.cpu && cfg.wall {
+                format!(
+                    "{:.1}",
+                    tiers.iter().map(|t| w[*t as usize]).sum::<u64>() as f64 * 1e-6
+                )
+            } else {
+                "-".to_string()
+            }
+        };
         let _ = writeln!(
             out,
-            "  {:>4} {:>8} {:>5.1}% {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>10} {:>9} {:>9} {:>9} {:>8}  {}",
+            "  {:>4} {:>8} {:>5.1}% {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8}  {}",
             if *no == OTHER_THREAD {
                 "-".to_string()
             } else {
@@ -2388,6 +2624,9 @@ fn threads_report(
             },
             format!("{:.1}", ms(*start)),
             end.map_or("exit".to_string(), |e| format!("{:.1}", ms(e))),
+            wait_ms(&[Tier::GvlWait]),
+            wait_ms(&[Tier::Blocking]),
+            wait_ms(&[Tier::Sleep, Tier::Join, Tier::IoWait]),
             if *tid == 0 {
                 "-".to_string()
             } else {
@@ -2441,6 +2680,8 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
     let mut thread_cpu: HashMap<u32, [u64; TIERS.len()]> = HashMap::default();
     let mut thread_objects: HashMap<u32, u64> = HashMap::default();
     let mut thread_malloc: HashMap<u32, (u64, u64)> = HashMap::default();
+    // ns waited, by tier
+    let mut thread_wait: HashMap<u32, [u64; TIERS.len()]> = HashMap::default();
 
     let _ = writeln!(out);
     let _ = writeln!(
@@ -2470,7 +2711,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         let cpu: Vec<_> = records.iter().filter(|r| r.kind == KIND_CPU).collect();
         let total = cpu.len() as u64;
         let mut tiers: HashMap<Tier, u64> = HashMap::default();
-        let mut self_by: HashMap<u32, [u64; 10]> = HashMap::default();
+        let mut self_by: HashMap<u32, [u64; TIERS.len()]> = HashMap::default();
         let mut total_by: HashMap<u32, u64> = HashMap::default();
         let mut unit_by: HashMap<usize, u64> = HashMap::default();
         // (frameless callee, the function whose frame it ran in) -> self
@@ -2512,7 +2753,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
             if inlined != 0 {
                 add(&mut inlined_by, (leaf, frames[inlined] as u32), 1);
             }
-            self_by.entry(leaf).or_insert([0; 10])
+            self_by.entry(leaf).or_insert([0; TIERS.len()])
                 [TIERS.iter().position(|t| *t == tier).unwrap()] += 1;
             seen.clear();
             for f in &frames {
@@ -2549,14 +2790,22 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
             out,
             "---- CPU: {total} samples, {} clock at {} Hz ----",
             if cfg.wall {
-                "main thread's wall"
+                "each Ruby thread's wall"
             } else {
                 "each Ruby thread's CPU"
             },
             cfg.hz,
         );
-        if let Some((wall, cpu)) = clock {
-            let span = if cfg.wall { wall } else { cpu };
+        if let Some((wall, cpu)) = clock
+            && cfg.wall
+        {
+            let _ = writeln!(
+                out,
+                "sampled run: {wall:.3} s wall, {cpu:.3} s CPU; one sample = {:.3} ms of one thread's wall clock, while it runs (waits are below)",
+                1e3 / cfg.hz.max(1) as f64,
+            );
+        } else if let Some((wall, cpu)) = clock {
+            let span = cpu;
             let _ = writeln!(
                 out,
                 "sampled run: {wall:.3} s wall, {cpu:.3} s CPU; one sample = {:.3} ms (effective {:.0} Hz)",
@@ -2745,6 +2994,127 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         }
         if let Some(prefix) = &cfg.out {
             write_folded(&format!("{prefix}.cpu.folded"), &folded);
+        }
+    }
+
+    //
+    // Waits (the wall-clock mode)
+    //
+    if cfg.cpu && cfg.wall {
+        let waits: Vec<_> = records.iter().filter(|r| r.kind == KIND_WAIT).collect();
+        // what a wait's time is worth in samples
+        let per_sample = 1e9 / cfg.hz.max(1) as f64;
+        // tier -> (waits, ns, longest ns)
+        let mut by_tier: HashMap<Tier, (u64, u64, u64)> = HashMap::default();
+        // (tier, newest Ruby frame, native site) -> (waits, ns)
+        let mut by_site: HashMap<(Tier, u32, String), (u64, u64)> = HashMap::default();
+        let mut folded: HashMap<String, u64> = HashMap::default();
+        for r in &waits {
+            let tier = Tier::of_wait(r.phase);
+            let ns = r.w1;
+            let e = by_tier.entry(tier).or_default();
+            e.0 += 1;
+            e.1 += ns;
+            e.2 = e.2.max(ns);
+            thread_wait.entry(r.thread).or_insert([0; TIERS.len()])[tier as usize] += ns;
+            let (frames, inlined) = inlines.frames(r, &names);
+            let leaf = frames.first().copied().unwrap_or(0) as u32;
+            let site = r
+                .native
+                .iter()
+                .map(|a| syms.caller(*a as usize))
+                .find(|n| !is_wait_plumbing(n))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let e = by_site.entry((tier, leaf, site.clone())).or_default();
+            e.0 += 1;
+            e.1 += ns;
+            if let Some(view) = &mut view {
+                let mut s = inlines.folded(r, &mut names);
+                s += &format!(";[{}];{}", tier.short(), sanitize(&site));
+                add(&mut folded, s, ns / 1000);
+                let head = [
+                    TIERS.iter().position(|t| *t == tier).unwrap() as u32,
+                    view.syms.get(&site),
+                    NONE,
+                ];
+                let stack = view.stack(&head, &frames, inlined, &names);
+                for (b, part) in view.spread(r.time.saturating_sub(ns), r.time) {
+                    view.cpu
+                        .add_frac(b, r.thread, stack.clone(), ns as f64 * part / per_sample, 0);
+                }
+            }
+        }
+        if !waits.is_empty() {
+            let total: u64 = by_tier.values().map(|e| e.1).sum();
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "---- waits: {} waits, {:.3} s of thread time ----",
+                waits.len(),
+                total as f64 * 1e-9
+            );
+            table(
+                out,
+                "waits by kind",
+                &[
+                    "A thread that waits is not sampled (a signal would cut its wait short);",
+                    "each wait is recorded once, with its Ruby stack and how long it took.",
+                    "blocking: a region without the GVL (a syscall that blocks in the kernel,",
+                    "or a blocking extension call, which may also be computing).",
+                ],
+                &format!(
+                    "  {:42} {:>9} {:>12} {:>6} {:>10} {:>10}",
+                    "kind", "waits", "ms", "%", "mean us", "max ms"
+                ),
+            );
+            for t in TIERS {
+                if let Some((n, ns, max)) = by_tier.get(&t) {
+                    let _ = writeln!(
+                        out,
+                        "  {:42} {:>9} {:>12.3} {:>5.1}% {:>10.1} {:>10.3}",
+                        t.label(),
+                        n,
+                        *ns as f64 * 1e-6,
+                        pct(*ns, total),
+                        *ns as f64 * 1e-3 / *n as f64,
+                        *max as f64 * 1e-6
+                    );
+                }
+            }
+            table(
+                out,
+                &format!("waits by method and site (top {})", cfg.top),
+                &[
+                    "The newest Ruby frame of the waiting thread, and the first native caller",
+                    "outside the waiting machinery (what it waited in).",
+                ],
+                &format!(
+                    "  {:>12} {:>6} {:>9}  {:8} method <- site",
+                    "ms", "%", "waits", "kind"
+                ),
+            );
+            let mut rows: Vec<_> = by_site.into_iter().collect();
+            rows.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(&b.0)));
+            for ((tier, f, site), (n, ns)) in rows.into_iter().take(cfg.top) {
+                let name = if f == 0 {
+                    "<no ruby frame>".to_string()
+                } else {
+                    names.func(f as u64)
+                };
+                let _ = writeln!(
+                    out,
+                    "  {:>12.3} {:>5.1}% {:>9}  {:8} {} <- {}",
+                    ns as f64 * 1e-6,
+                    pct(ns, total),
+                    n,
+                    tier.short(),
+                    name,
+                    site
+                );
+            }
+            if let Some(prefix) = &cfg.out {
+                write_folded(&format!("{prefix}.wait.folded"), &folded);
+            }
         }
     }
 
@@ -3192,6 +3562,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         &thread_cpu,
         &thread_objects,
         &thread_malloc,
+        &thread_wait,
     );
     let _ = writeln!(
         out,
@@ -3204,7 +3575,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         let (wall, cpu) = clock.unwrap_or_default();
         let _ = write!(
             meta,
-            ",\"monoruby\":\"{}\",\"target\":\"{}-{}\",\"epoch\":{},\"elapsed\":{:.6},\"wall\":{wall:.6},\"cpuTime\":{cpu:.6},\"modes\":{{\"cpu\":{},\"alloc\":{},\"malloc\":{}}},\"clock\":\"{}\",\"hz\":{},\"samples\":{},\"buckets\":{},\"span\":{:.6},\"inline\":{},\"inlineBodies\":{},\"dropped\":{dropped}}}",
+            ",\"monoruby\":\"{}\",\"target\":\"{}-{}\",\"epoch\":{},\"elapsed\":{:.6},\"wall\":{wall:.6},\"cpuTime\":{cpu:.6},\"modes\":{{\"cpu\":{},\"alloc\":{},\"malloc\":{}}},\"clock\":\"{}\",\"hz\":{},\"samples\":{},\"buckets\":{},\"span\":{:.6},\"msPerSample\":{:.6},\"waitTier\":{},\"inline\":{},\"inlineBodies\":{},\"dropped\":{dropped}}}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::ARCH,
             std::env::consts::OS,
@@ -3220,6 +3591,12 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
             view.ticks,
             view.buckets(),
             view.span as f64 * 1e-9,
+            if cfg.wall {
+                1e3 / cfg.hz.max(1) as f64
+            } else {
+                cpu * 1e3 / view.ticks.max(1) as f64
+            },
+            FIRST_WAIT_TIER as usize,
             cfg.inline,
             inlines.bodies.len(),
         );
@@ -3269,8 +3646,8 @@ mod tests {
                 let mut all: libc::sigset_t = std::mem::zeroed();
                 libc::sigfillset(&mut all);
                 libc::pthread_sigmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
-                arm_thread_cpu_timer(&cfg);
-                let timer = CPU_TIMER.get().expect("no timer armed");
+                arm_thread_timer(&cfg);
+                let timer = TIMER.get().expect("no timer armed");
                 let mut cur: libc::sigset_t = std::mem::zeroed();
                 libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur);
                 assert_eq!(0, libc::sigismember(&cur, libc::SIGPROF));
@@ -3279,16 +3656,101 @@ mod tests {
                 assert_eq!(0, libc::timer_gettime(timer as libc::timer_t, &mut spec));
                 assert_eq!(1, spec.it_interval.tv_sec);
                 // arming twice keeps the one timer
-                arm_thread_cpu_timer(&cfg);
-                assert_eq!(Some(timer), CPU_TIMER.get());
-                disarm_thread_cpu_timer();
-                assert!(CPU_TIMER.get().is_none());
+                arm_thread_timer(&cfg);
+                assert_eq!(Some(timer), TIMER.get());
+                disarm_thread_timer();
+                assert!(TIMER.get().is_none());
                 assert_ne!(0, libc::timer_gettime(timer as libc::timer_t, &mut spec));
             }
         })
         .join()
         .unwrap();
-        assert!(CPU_TIMER.get().is_none());
+        assert!(TIMER.get().is_none());
+    }
+
+    /// A wait pauses the thread's timer and keeps what was left of its
+    /// countdown, so a thread that runs in short stretches between waits
+    /// is still sampled; the resume restarts it from there.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_wait_keeps_the_timer_countdown() {
+        let cfg = Config {
+            cpu: true,
+            alloc: false,
+            malloc: false,
+            hz: 1,
+            wall: true,
+            inline: false,
+            alloc_every: 64,
+            malloc_every: 64,
+            out: None,
+            top: 30,
+            buf_words: 0,
+        };
+        std::thread::spawn(move || {
+            let gettime = |timer: usize| {
+                // SAFETY: timer_gettime(2) on this thread's own timer.
+                unsafe {
+                    let mut spec: libc::itimerspec = std::mem::zeroed();
+                    assert_eq!(0, libc::timer_gettime(timer as libc::timer_t, &mut spec));
+                    spec
+                }
+            };
+            let ns = |t: libc::timespec| t.tv_sec as i64 * 1_000_000_000 + t.tv_nsec as i64;
+            arm_thread_timer(&cfg);
+            let timer = TIMER.get().expect("no timer armed");
+            let before = ns(gettime(timer).it_value);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            pause_thread_timer(false);
+            let left = TIMER_LEFT.get().expect("no countdown saved");
+            assert!(ns(left.it_value) > 0 && ns(left.it_value) < before - 10_000_000);
+            assert_eq!(1, left.it_interval.tv_sec);
+            // paused: nothing counts down while the thread waits
+            assert_eq!(0, ns(gettime(timer).it_value));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            pause_thread_timer(true);
+            assert!(TIMER_LEFT.get().is_none());
+            let now = gettime(timer);
+            assert!(ns(now.it_value) <= ns(left.it_value) && ns(now.it_value) > 0);
+            assert_eq!(1, now.it_interval.tv_sec);
+            disarm_thread_timer();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Each kind of wait has a tier of its own.
+    #[test]
+    fn waits_have_their_own_tiers() {
+        let tiers = [Wait::Gvl, Wait::Blocking, Wait::Sleep, Wait::Join, Wait::Io]
+            .map(|w| Tier::of_wait(w.phase() as u8));
+        assert_eq!(
+            [
+                Tier::GvlWait,
+                Tier::Blocking,
+                Tier::Sleep,
+                Tier::Join,
+                Tier::IoWait
+            ],
+            tiers
+        );
+        assert!(tiers.iter().all(|t| *t >= FIRST_WAIT_TIER));
+    }
+
+    /// A wait is shared out between the buckets of the time line it
+    /// spans, by the part of it in each.
+    #[test]
+    fn a_wait_is_spread_over_the_buckets_it_spans() {
+        // 10 buckets of 100 ns from t0 = 1000
+        let view = View::new(10 * MIN_BUCKET_SAMPLES as u64, 1000, 1000);
+        assert_eq!(10, view.buckets());
+        assert_eq!(vec![(3, 1.0)], view.spread(1310, 1390));
+        let parts = view.spread(1050, 1250);
+        assert_eq!(vec![(0, 0.25), (1, 0.5), (2, 0.25)], parts);
+        let whole: f64 = view.spread(1001, 1999).iter().map(|(_, p)| p).sum();
+        assert!((whole - 1.0).abs() < 1e-9);
+        // past the end: the last bucket
+        assert_eq!(vec![(9, 1.0)], view.spread(5000, 6000));
     }
 
     /// A thread leaving Ruby hands `null` (the native thread's exit):

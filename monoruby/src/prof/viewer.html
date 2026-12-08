@@ -22,6 +22,7 @@
   --t0: #2a78d6; --t1: #eb6834; --t2: #1baf7a; --t3: #eda100; --t4: #e87ba4;
   --t5: #008300; --t6: #6250d6; --t7: #e34948; --t8: #898781; --t9: #c3c2b7;
   --on-t3: #0b0b0b;
+  --t10: #a35fc9; --t11: #2f9fbf; --t12: #d9d2b4; --t13: #bfae7a; --t14: #8fc7ae;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -32,6 +33,7 @@
     --t0: #3987e5; --t1: #d95926; --t2: #199e70; --t3: #c98500; --t4: #d55181;
     --t5: #0ca30c; --t6: #9085e9; --t7: #e66767; --t8: #898781; --t9: #55544f;
     --on-t3: #ffffff;
+    --t10: #a879cf; --t11: #3a95ae; --t12: #5f5a47; --t13: #7d714b; --t14: #4c8a70;
   }
 }
 :root[data-theme="dark"] {
@@ -42,6 +44,7 @@
   --t0: #3987e5; --t1: #d95926; --t2: #199e70; --t3: #c98500; --t4: #d55181;
   --t5: #0ca30c; --t6: #9085e9; --t7: #e66767; --t8: #898781; --t9: #55544f;
   --on-t3: #ffffff;
+  --t10: #a879cf; --t11: #3a95ae; --t12: #5f5a47; --t13: #7d714b; --t14: #4c8a70;
 }
 * { box-sizing: border-box; }
 html { color-scheme: light dark; }
@@ -57,6 +60,7 @@ header.top .cmd { color: var(--ink2); word-break: break-all; }
 header.top .info { color: var(--muted); margin-top: 2px; }
 header.top .grow { flex: 1; min-width: 0; }
 header.top select { max-width: 340px; }
+header.top button[aria-pressed="true"] { background: var(--accent-wash); }
 button, select, input[type="search"] {
   font: inherit; color: var(--ink); background: var(--surface);
   border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; height: 28px;
@@ -148,6 +152,7 @@ tbody tr.click { cursor: pointer; }
       <div class="cmd mono" id="cmd"></div>
       <div class="info" id="info"></div>
     </div>
+    <button id="waits" aria-pressed="true" title="Count the time threads spent waiting (GVL, blocking calls, sleep / Queue / Mutex, join, IO)" hidden>Waits: shown</button>
     <select id="thread" aria-label="Thread" title="Look at one thread: every tab and the time line follow" hidden></select>
     <button id="theme" title="Switch between the system's, the light and the dark theme">Theme: auto</button>
   </header>
@@ -176,7 +181,11 @@ const NB = Math.max(1, M.buckets | 0);
 const NT = D.tiers.length;
 // One CPU sample's worth of the sampled clock, in ms.
 const SPAN = M.clock === "wall" ? M.wall : M.cpuTime;
-const MS_PER_SAMPLE = M.samples ? SPAN * 1000 / M.samples : 0;
+const MS_PER_SAMPLE = M.msPerSample != null ? M.msPerSample : M.samples ? SPAN * 1000 / M.samples : 0;
+// The tiers from WAIT_TIER on are a waiting thread's (the wall-clock mode
+// records each wait whole, as the samples its time is worth).
+const WAIT_TIER = M.waitTier != null ? M.waitTier : NT;
+const isWait = (t) => t >= WAIT_TIER;
 // The time line is wall time, cut into equal buckets, whatever the clock
 // the samples were taken on (pages of older profiles: the sampled clock).
 const TL_SPAN = M.span != null ? M.span : SPAN;
@@ -273,18 +282,21 @@ const state = {
   tab: null,
   range: [0, NB],          // buckets [a, b)
   thread: null,            // a thread's number, or null: all of them
+  waits: true,             // count the time threads spent waiting
   metric: null,
   flame: { reverse: false, search: "", zoom: null, threads: false },
   methods: { selected: null, filter: "" },
 };
 const ranged = () => state.range[0] !== 0 || state.range[1] !== NB;
 // Whether stack *i* of profile *p* is in the selected thread.
-const inThread = (p, i) => state.thread === null || !p.src.threads || p.src.threads[i] === state.thread;
+const inThread = (p, i) => (state.thread === null || !p.src.threads || p.src.threads[i] === state.thread) &&
+  (state.waits || p !== PROFILES.cpu || !isWait(p.src.stacks[i][0]));
+const hasWaits = () => PROFILES.cpu.on && D.cpu.stacks.some((s) => isWait(s[0]));
 
 // The value of every stack of *metric* in the selected range and thread.
 const valueCache = new Map();
 function values(metricKey) {
-  const key = metricKey + "|" + state.range + "|" + state.thread;
+  const key = metricKey + "|" + state.range + "|" + state.thread + "|" + state.waits;
   let v = valueCache.get(key);
   if (v) return v;
   const m = METRICS[metricKey], p = PROFILES[m.profile];
@@ -532,7 +544,7 @@ function mixBar(tiers) {
 //
 const tl = { canvas: document.getElementById("tl"), drag: null, hover: -1, series: null, only: -1 };
 function timelineSeries() {
-  if (tl.series && tl.series.thread === state.thread) return tl.series;
+  if (tl.series && tl.series.thread === state.thread && tl.series.waits === state.waits) return tl.series;
   const tiers = Array.from({ length: NB }, () => new Float64Array(NT));
   D.cpu.buckets.forEach((row, b) => {
     for (let i = 0; i < row.length; i += 2) {
@@ -549,7 +561,7 @@ function timelineSeries() {
   const extra = [];
   if (PROFILES.alloc.on) extra.push({ label: "objects", data: per(PROFILES.alloc, 1), fmt: fmtCompact });
   if (PROFILES.malloc.on) extra.push({ label: "malloc", data: per(PROFILES.malloc, 2), fmt: fmtBytes });
-  return tl.series = { tiers, extra, thread: state.thread };
+  return tl.series = { tiers, extra, thread: state.thread, waits: state.waits };
 }
 const TL = { left: 62, right: 8, top: 4, plot: 168, axis: 18, rowH: 20 };
 function drawTimeline() {
@@ -849,7 +861,7 @@ function buildTree(metricKey, reverse) {
   return { root, nodes, byDepth };
 }
 function flameTree() {
-  const key = state.metric + "|" + state.range + "|" + state.flame.reverse + "|" + state.thread + "|" + state.flame.threads;
+  const key = state.metric + "|" + state.range + "|" + state.flame.reverse + "|" + state.thread + "|" + state.flame.threads + "|" + state.waits;
   if (flame.key !== key) {
     Object.assign(flame, buildTree(state.metric, state.flame.reverse), { key });
     state.flame.zoom = null;
@@ -865,7 +877,7 @@ function frameFill(k) {
   }
 }
 function frameInk(k) {
-  if (kkind(k) === K.TIER) return kid(k) === 3 ? css("--on-t3") : kid(k) === 9 ? css("--ink") : "#ffffff";
+  if (kkind(k) === K.TIER) return kid(k) === 3 || kid(k) >= 12 ? css("--on-t3") : kid(k) === 9 ? css("--ink") : "#ffffff";
   if (kkind(k) === K.CLASS || kkind(k) === K.SITE) return "#ffffff";
   return css("--ink");
 }
@@ -1358,7 +1370,11 @@ function threadTotals() {
       for (let i = 0; i < r.length; i += p.stride) f(row(p.src.threads[r[i]]), r, i);
     }
   };
-  if (PROFILES.cpu.on) walk(PROFILES.cpu, (x, r, i) => { x.cpu += r[i + 1]; x.tiers[D.cpu.stacks[r[i]][0]] += r[i + 1]; });
+  if (PROFILES.cpu.on) walk(PROFILES.cpu, (x, r, i) => {
+    const t = D.cpu.stacks[r[i]][0];
+    x.tiers[t] += r[i + 1];
+    if (!isWait(t)) x.cpu += r[i + 1];
+  });
   if (PROFILES.alloc.on) walk(PROFILES.alloc, (x, r, i) => { x.alloc += r[i + 1]; });
   if (PROFILES.malloc.on) walk(PROFILES.malloc, (x, r, i) => { x.mcalls += r[i + 1]; x.mbytes += r[i + 2]; });
   // the exact object counts, for the whole run
@@ -1382,11 +1398,110 @@ function setThread(no) {
   drawTimeline();
   render();
 }
+// One row per thread: its samples in each bucket of the time line, as
+// their mix of tiers (running and waiting), drawn like the time line.
+const SW = { left: 170, right: 8, row: 18, gap: 4, axis: 18 };
+function swimlanes(rows) {
+  const per = new Map(THREADS.map((t) => [t[0], Array.from({ length: NB }, () => new Float64Array(NT))]));
+  D.cpu.buckets.forEach((row, b) => {
+    for (let i = 0; i < row.length; i += 2) {
+      const lane = per.get(D.cpu.threads[row[i]]);
+      if (lane) lane[b][D.cpu.stacks[row[i]][0]] += row[i + 1];
+    }
+  });
+  const order = THREADS.map((t) => t[0]);
+  const canvas = el("canvas", { tabindex: "0", "aria-label": "Threads over time, by tier" });
+  const H = order.length * (SW.row + SW.gap) + SW.axis;
+  const draw = () => {
+    const dpr = window.devicePixelRatio || 1, W = canvas.clientWidth;
+    canvas.style.height = H + "px";
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    const g = canvas.getContext("2d");
+    g.scale(dpr, dpr);
+    const x0 = SW.left, pw = W - SW.left - SW.right, bw = pw / NB;
+    g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle";
+    const colors = D.tiers.map((_, t) => tierColor(t));
+    order.forEach((no, r) => {
+      const y = r * (SW.row + SW.gap);
+      const sel = state.thread === no;
+      g.fillStyle = sel ? css("--ink") : css("--ink2");
+      g.textAlign = "right";
+      let label = threadLabel(no);
+      if (g.measureText(label).width > SW.left - 12) {
+        while (label.length > 4 && g.measureText(label + "…").width > SW.left - 12) label = label.slice(0, -1);
+        label += "…";
+      }
+      g.fillText(label, x0 - 8, y + SW.row / 2);
+      g.fillStyle = css("--wash"); g.fillRect(x0, y, pw, SW.row);
+      const lane = per.get(no);
+      for (let b = 0; b < NB; b++) {
+        const tot = sum(lane[b]);
+        if (!tot) continue;
+        const xa = Math.round(x0 + b * bw), w = Math.max(1, Math.round(x0 + (b + 1) * bw) - xa - (bw >= 6 ? 1 : 0));
+        let yy = y + SW.row;
+        for (let t = 0; t < NT; t++) {
+          if (!lane[b][t] || (!state.waits && isWait(t))) continue;
+          const h = lane[b][t] / tot * SW.row;
+          g.fillStyle = colors[t]; g.fillRect(xa, yy - h, w, h);
+          yy -= h;
+        }
+      }
+      if (sel) { g.fillStyle = css("--accent"); g.fillRect(x0 - 4, y, 2, SW.row); }
+    });
+    const axisY = order.length * (SW.row + SW.gap);
+    g.fillStyle = css("--axis"); g.fillRect(x0, axisY, pw, 1);
+    if (TL_SPAN > 0) {
+      const steps = [1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600];
+      const step = steps.find((v) => TL_SPAN / v <= Math.max(2, pw / 90)) || 600;
+      g.fillStyle = css("--muted");
+      for (let t = 0; t <= TL_SPAN + 1e-9; t += step) {
+        const x = x0 + t / TL_SPAN * pw;
+        g.textAlign = x < x0 + 14 ? "left" : x > x0 + pw - 14 ? "right" : "center";
+        g.fillText(step < 1 ? (t * 1000).toFixed(0) + " ms" : t.toFixed(0) + " s", x, axisY + 11);
+      }
+    }
+  };
+  const at = (ev) => {
+    const r = canvas.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+    const row = Math.floor(y / (SW.row + SW.gap)), pw = r.width - SW.left - SW.right;
+    if (row < 0 || row >= order.length) return null;
+    const b = Math.floor((x - SW.left) / pw * NB);
+    return { no: order[row], b: b >= 0 && b < NB ? b : -1 };
+  };
+  canvas.addEventListener("pointermove", (ev) => {
+    const h = at(ev);
+    if (!h) return hideTip();
+    showTip(ev, (tp) => {
+      tp.append(el("div", { class: "h", text: threadLabel(h.no) }));
+      if (h.b < 0) return;
+      const lane = per.get(h.no)[h.b], tot = sum(lane);
+      tp.append(el("div", { class: "sub", text: fmtMs(bucketTime(h.b)) + " – " + fmtMs(bucketTime(h.b + 1)) }));
+      const rs = [];
+      for (let t = 0; t < NT; t++) if (lane[t]) rs.push([tierColor(t), fmtMs(lane[t] * MS_PER_SAMPLE), D.tiers[t][1]]);
+      if (!tot) rs.push([null, "", "nothing recorded"]);
+      tipRows(tp, rs);
+    });
+  });
+  canvas.addEventListener("pointerleave", hideTip);
+  canvas.addEventListener("click", (ev) => { const h = at(ev); if (h) setThread(state.thread === h.no ? null : h.no); });
+  const legend = el("div", { class: "legend" });
+  const tt = new Float64Array(NT);
+  for (const lane of per.values()) for (const b of lane) for (let t = 0; t < NT; t++) tt[t] += b[t];
+  for (let t = 0; t < NT; t++) if (tt[t]) legend.append(el("span", null, el("i", { class: "sw", style: "background:var(--t" + t + ")" }), D.tiers[t][1]));
+  const c = card("Threads over time",
+    "Each thread's records in each part of the run, by tier: what it was running, and what it waited for. The whole run, whatever part is selected above; click a row to look at that thread only.",
+    legend, el("div", { style: "margin-top:6px" }, canvas));
+  requestAnimationFrame(draw);
+  swimlanes.redraw = draw;
+  return c;
+}
 function viewThreads(root) {
   const by = threadTotals();
   const rows = THREADS.map((t) => Object.assign({ info: t }, by.get(t[0]) || { t: t[0], tiers: new Float64Array(NT), cpu: 0, alloc: 0, mcalls: 0, mbytes: 0 }));
   const all = (k) => rows.reduce((a, r) => a + r[k], 0);
   const cpuAll = all("cpu");
+  const waits = hasWaits();
+  const waited = (r, ...k) => k.reduce((a, j) => a + r.tiers[WAIT_TIER + j], 0) * MS_PER_SAMPLE;
   const cols = [
     { label: "#", num: true, get: (r) => r.t, fmt: (n) => n < 0 ? "–" : "#" + n },
     { label: "Thread", get: (r) => r.info[1], wrap: true },
@@ -1395,21 +1510,44 @@ function viewThreads(root) {
   ];
   if (PROFILES.cpu.on) {
     cols.push(
-      { label: "CPU samples", num: true, get: (r) => r.cpu, fmt: fmtInt },
-      { label: "Time", num: true, get: (r) => r.cpu, fmt: (n) => fmtMs(n * MS_PER_SAMPLE) },
-      { label: "%", num: true, get: (r) => r.cpu, fmt: (n) => fmtPct(n, cpuAll), bar: { max: Math.max(0, ...rows.map((r) => r.cpu)) } },
-      { label: "By tier", cell: (r) => el("td", null, r.cpu ? mixBar(r.tiers) : null) });
+      { label: waits ? "Running samples" : "CPU samples", num: true, get: (r) => r.cpu, fmt: fmtInt },
+      { label: waits ? "Running" : "Time", num: true, get: (r) => r.cpu, fmt: (n) => fmtMs(n * MS_PER_SAMPLE) },
+      { label: "%", num: true, get: (r) => r.cpu, fmt: (n) => fmtPct(n, cpuAll), bar: { max: Math.max(0, ...rows.map((r) => r.cpu)) } });
+    if (waits) {
+      cols.push(
+        { label: "GVL wait", num: true, get: (r) => waited(r, 0), fmt: fmtMs, title: "waiting for another thread to hand over the GVL" },
+        { label: "Blocked", num: true, get: (r) => waited(r, 1), fmt: fmtMs, title: "in a call without the GVL (a blocking syscall or extension call)" },
+        { label: "Parked", num: true, get: (r) => waited(r, 2, 3, 4), fmt: fmtMs, title: "sleep, Queue, Mutex, ConditionVariable, Thread#join, IO" });
+    }
+    cols.push({ label: "By tier", cell: (r) => el("td", null, sum(r.tiers) ? mixBar(r.tiers) : null) });
   }
   if (D.objects) cols.push({ label: ranged() ? "Objects (est.)" : "Objects", num: true, get: (r) => r.alloc, fmt: fmtInt });
   if (PROFILES.malloc.on) {
     cols.push({ label: "malloc calls (est.)", num: true, get: (r) => r.mcalls, fmt: fmtInt },
       { label: "malloc bytes (est.)", num: true, get: (r) => r.mbytes, fmt: fmtBytes });
   }
+  if (PROFILES.cpu.on && NB > 1) root.append(swimlanes(rows));
   root.append(card("Threads",
     "Each OS thread that ran Ruby: #0 is the main thread, then the Ruby threads in the order they started; named by Thread#name when they ended, else by their block's location. " +
-    (M.modes.cpu ? (M.clock === "wall" ? "The wall clock samples the main thread only (MONORUBY_PROF_CLOCK=cpu samples every thread). " : "Each thread is sampled for the CPU time it used. ") : "") +
+    (M.modes.cpu ? (M.clock === "wall"
+      ? (waits ? "Each thread is sampled on the wall clock while it runs, and every wait is recorded whole: running + waiting is the thread's time. "
+        : "The wall clock samples the main thread only (MONORUBY_PROF_CLOCK=cpu samples every thread). ")
+      : "Each thread is sampled for the CPU time it used. ") : "") +
     "Ran: the part of the time line it ran Ruby in. Click a row to look at that thread only; everything else in the page follows." + (ranged() ? " In the selected part of the run." : ""),
     makeTable("threads", cols, rows, { sort: PROFILES.cpu.on ? 4 : 0, selected: (r) => r.t === state.thread, onRow: (r) => setThread(r.t === state.thread ? null : r.t) })));
+}
+function initWaits() {
+  if (!hasWaits()) return;
+  const btn = document.getElementById("waits");
+  btn.hidden = false;
+  btn.addEventListener("click", () => {
+    state.waits = !state.waits;
+    btn.setAttribute("aria-pressed", String(state.waits));
+    btn.textContent = "Waits: " + (state.waits ? "shown" : "hidden");
+    state.flame.zoom = null;
+    drawTimeline();
+    render();
+  });
 }
 function initThreads() {
   if (THREADS.length < 2) return;
@@ -1487,9 +1625,10 @@ function init() {
   state.tab = TABS.some((t) => t[0] === want && t[3]()) ? want : "overview";
   initTimeline();
   initThreads();
+  initWaits();
   initTheme();
   render();
-  new ResizeObserver(() => { drawTimeline(); drawFlame(); }).observe(document.querySelector(".wrap"));
+  new ResizeObserver(() => { drawTimeline(); drawFlame(); if (state.tab === "threads" && swimlanes.redraw) swimlanes.redraw(); }).observe(document.querySelector(".wrap"));
 }
 init();
 </script>

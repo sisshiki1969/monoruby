@@ -30,7 +30,7 @@ change; measured with cachegrind it is within ±0.4% Ir of master
 | Variable | Meaning | Default |
 |---|---|---|
 | `MONORUBY_PROF` | Comma list of `cpu`, `alloc`, `malloc`, or `all` | (off) |
-| `MONORUBY_PROF_CLOCK` | `wall`: a high-resolution timer on the main thread's wall clock. `cpu`: CPU time, every thread that runs Ruby, each on its own CPU clock (one `CLOCK_THREAD_CPUTIME_ID` timer per thread), but only as fine as the kernel tick (often 4 ms, i.e. ~250 Hz) | `wall` |
+| `MONORUBY_PROF_CLOCK` | `wall`: every thread that runs Ruby, each on a high-resolution wall-clock timer of its own while it runs, and every wait (for the GVL, in a call without it, parked) recorded whole ([below](#waits-the-wall-clock-mode)). `cpu`: CPU time, every thread that runs Ruby, each on its own CPU clock (one `CLOCK_THREAD_CPUTIME_ID` timer per thread), but only as fine as the kernel tick (often 4 ms, i.e. ~250 Hz); no waits | `wall` |
 | `MONORUBY_PROF_HZ` | Sampling rate | 1000 |
 | `MONORUBY_PROF_ALLOC_EVERY` | Record the whole stack of every N-th object allocation (the per-class / per-method counts are exact regardless) | 64 |
 | `MONORUBY_PROF_MALLOC_EVERY` | Record the stacks of every N-th `malloc` | 64 |
@@ -84,9 +84,17 @@ aobench with `cpu` alone), are on the documentation site:
 - **Threads** (when more than one thread ran Ruby) — one row per
   thread: its name (`Thread#name` when it ended, else its block's
   location), its OS thread id, the part of the time line it ran in, its
-  CPU samples with their mix of tiers, its objects and `malloc`s. Click a
-  row to pick the thread out (the same as the menu). The flame graph's
-  **Threads as roots** splits the graph by thread.
+  CPU samples with their mix of tiers, its objects and `malloc`s, and in
+  the wall-clock mode how long it ran, waited for the GVL, was blocked in
+  a call without it and was parked. Above the table, **Threads over
+  time** draws one lane per thread across the run, each bucket colored by
+  what the thread was doing: running (by tier) or waiting (by kind). Click
+  a row or a lane to pick the thread out (the same as the menu). The flame
+  graph's **Threads as roots** splits the graph by thread.
+- **Waits** (the button at the top, in the wall-clock mode) — waits are
+  part of the time line, the flame graph and the tables, as tiers of
+  their own; *hidden* leaves the running samples alone, as a CPU-clock
+  profile would show them.
 - **Methods** — self and total per method for the same four measures,
   sortable, with the self time's mix of tiers as a bar. Selecting a
   method shows its callers, its callees and what its self time (or its
@@ -148,7 +156,39 @@ table: per thread, its CPU samples by tier, its objects (exact) and
 the number of the OS thread it was made on (0 for the main thread, then 1,
 2, … in the order the Ruby threads started; records of threads that never
 ran Ruby, such as the allocator's, form a row of their own). The other
-tables are the sum over all threads.
+tables are the sum over all threads. In the wall-clock mode the table also
+has each thread's time waiting for the GVL (`gvl`), in a call without it
+(`blocked`) and parked (`parked`): with its samples, that is the thread's
+whole life.
+
+### Waits (the wall-clock mode)
+
+In the wall-clock mode every thread that runs Ruby is sampled on its own
+wall clock while it runs, and every time it waits the wait is recorded
+once, whole: its kind, its Ruby stack when it began and how long it took.
+A waiting thread is not signalled — a `SIGPROF` would end its `poll` or
+futex wait early (`EINTR`) and change what the program does — so its
+timer is paused for the wait and resumed with the countdown it had left,
+which keeps a thread that runs in stretches shorter than the interval (a
+server's request between two waits) sampled for the time it runs. The
+kinds are:
+
+| Kind | Where |
+|---|---|
+| waiting for the GVL | `Gvl::acquire`'s slow path and `Gvl::yield_now`, while another thread holds it |
+| blocking call without the GVL | `scheduler::without_gvl`: a syscall that blocks in the kernel (`flock`, `waitpid`, `getaddrinfo`) or a blocking extension call, which may also be computing |
+| sleep / Queue / Mutex / ConditionVariable | parked (`scheduler::park`) in `sleep`, `Thread.stop`, `Queue#pop`, `Mutex#lock`, `ConditionVariable#wait` |
+| Thread#join / #value | parked in a join |
+| waiting for IO | parked until an fd is ready (`IO#read`, `IO.select`, `accept`) |
+
+The report's **waits** section has the waits by kind (count, total, mean
+and longest) and by method and call site, and `PREFIX.wait.folded` has
+their stacks in microseconds; the report's other CPU tables are the
+running samples alone. In the page's time line, flame graph and methods
+tables, a wait counts as the samples it would have been had the
+thread been sampled (its duration over the interval), in its kind's tier,
+spread over the buckets it spans, so a thread's running and waiting add up
+to its time. The page's *Waits* button takes them out again.
 
 ### JIT
 
@@ -282,17 +322,23 @@ then as `object+offset`.
   go to the method they were inlined into unless `MONORUBY_PROF_INLINE=1`
   is set. A method JIT unit that inlines callees shows up as one row in
   "JIT units" either way.
-- The wall-clock mode samples the main thread only: a program whose main
-  thread waits in `Thread#join` shows the join. `MONORUBY_PROF_CLOCK=cpu`
-  samples every thread that runs Ruby (the main program and each `Thread`'s
-  body) for the time it spends on a CPU, at the kernel tick's rate: each such
-  thread arms a timer on its own CPU clock (`prof::enter_thread`, deleted by
-  `prof::leave_thread`), whose `SIGPROF` is directed at that thread and
-  unblocked there. A process-wide `ITIMER_PROF` would not do: a `Thread`'s
-  kernel thread blocks the asynchronous signals so that process-directed ones
-  reach the main thread, so every sample of a server (puma) used to land in
-  the main thread's `Thread#join`. Native threads that never run Ruby are not
-  sampled.
+- Both clocks sample every thread that runs Ruby (the main program and
+  each `Thread`'s body): each such thread arms a timer of its own
+  (`prof::enter_thread`, deleted by `prof::leave_thread`), on
+  `CLOCK_MONOTONIC` in the wall-clock mode and on its CPU clock with
+  `MONORUBY_PROF_CLOCK=cpu`, whose `SIGPROF` is directed at that thread
+  and unblocked there. A process-wide timer would not do: a `Thread`'s
+  kernel thread blocks the asynchronous signals so that process-directed
+  ones reach the main thread, so every sample of a server (puma) used to
+  land in the main thread's `Thread#join`. Native threads that never run
+  Ruby are not sampled.
+- Waits cost a record each. On a puma "hello" server (3 workers, about
+  9,000 waits a second) the wall-clock mode served 7% fewer requests a
+  second than the same binary unprofiled, the CPU clock (no waits) 2%
+  fewer. A program with one thread pays only for its own sleeps and IO
+  waits.
+- A "blocking call without the GVL" is time off the GVL, not necessarily
+  idle: an extension that releases the GVL to compute is in it too.
 - The program's boot (`Executor::init`'s prelude) runs before the timer is
   armed; its `malloc`s are sampled, with no Ruby frame.
 - `SIGPROF` belongs to the profiler while `cpu` is on; a Ruby
