@@ -30,7 +30,7 @@ static site of about 55 MB (about 20 MB over the wire with gzip):
 
 | File | |
 | --- | --- |
-| `index.html` | [the page](index.html): an editor, Run / Stop, the output |
+| `index.html` | [the page](index.html): an editor with examples, Run / Stop, the output |
 | `monoruby.bundle`, `monoruby.index.json` | the monoruby tree as one file plus an index ([pack.mjs](pack.mjs)) |
 | `unkernel/` | unkernel's browser SDK and `unkernel.wasm`, the kernel |
 
@@ -70,6 +70,12 @@ The page fetches the bundle, slices it into an in-memory file system
 for each run writes the program to a fresh directory under `/work` and
 spawns `/opt/monoruby/monoruby main.rb` on pipes, appending what arrives on
 stdout and stderr to the output.
+
+Standard output that starts as a binary Netpbm image (`P4`, `P5` or `P6`)
+is drawn on a canvas instead, row by row as the bytes arrive. That is what
+the "Mandelbrot (image)" example relies on: it is `benchmark/so_mandelbrot.rb`
+as it stands, which prints a 600 × 600 PBM bitmap (about 2 s here, start
+included).
 
 ## What to expect
 
