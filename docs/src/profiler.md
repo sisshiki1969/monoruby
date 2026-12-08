@@ -168,6 +168,11 @@ code and 263 in the collector, which ran for the vectors it allocates.
   only (x86-64, and aarch64 under qemu); the other modes do not depend on the
   OS. The wall clock samples the main thread; use `MONORUBY_PROF_CLOCK=cpu`
   for a program whose work is on other threads.
+- **Several threads**: every record knows the thread it was made on. The
+  report ends with a *threads* table (samples by tier, objects, `malloc`s
+  per thread), and the page gets a thread menu at the top, which narrows
+  every tab and the time line to one thread, a **Threads** tab, and
+  *Threads as roots* in the flame graph.
 - **`SIGPROF` belongs to the profiler** while `cpu` is on: a Ruby
   `trap("PROF")` would replace its handler.
 - The profiler complements the older measurement features rather than
