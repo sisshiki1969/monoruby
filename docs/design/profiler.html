@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-e35891c2.js";
+            window.path_to_searchindex_js = "../searchindex-6750f627.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -233,7 +233,7 @@ aobench with <code>cpu</code> alone), are on the documentation site:
 <a href="https://sisshiki1969.github.io/monoruby/docs/profiler.html">https://sisshiki1969.github.io/monoruby/docs/profiler.html</a>.</p>
 <ul>
 <li><strong>Time line</strong> (when <code>cpu</code> is on) — the run cut into up to 300 equal
-buckets of CPU samples, each drawn as its mix of tiers, with the objects
+spans of wall time, each drawn as its CPU samples’ mix of tiers, with the objects
 allocated and the bytes <code>malloc</code>ed in each below. <strong>Drag over a part of
 it</strong> and every table and flame graph on the page is recomputed for that
 part: the warm-up apart from the steady state, one GC burst, the
@@ -242,6 +242,9 @@ selection. <strong>Click a tier in the legend</strong> to pick it out: it moves 
 the bottom of each bar in its own color, so its share reads off the
 axis, and the other tiers turn gray; a second click (or Escape) brings
 them back.</li>
+<li><strong>Thread</strong> (the menu at the top, when more than one thread ran Ruby)
+— look at one thread: the time line and every tab are recomputed for
+its records alone, as for a part of the run.</li>
 <li><strong>Overview</strong> — the totals, the tiers, the hottest methods, the most
 allocated classes, the collector.</li>
 <li><strong>Flame graph</strong> — of CPU time, objects allocated, <code>malloc</code> calls or
@@ -253,6 +256,12 @@ and marked <code>[inlined]</code>. Click a frame to zoom into it, type in the bo
 to highlight frames by name (and read off their share), and switch to
 <strong>Callers</strong> to turn the graph over: leaves at the top, their callers
 below — who is responsible for <code>memmove</code>, or for the <code>[GC]</code> tier.</li>
+<li><strong>Threads</strong> (when more than one thread ran Ruby) — one row per
+thread: its name (<code>Thread#name</code> when it ended, else its block’s
+location), its OS thread id, the part of the time line it ran in, its
+CPU samples with their mix of tiers, its objects and <code>malloc</code>s. Click a
+row to pick the thread out (the same as the menu). The flame graph’s
+<strong>Threads as roots</strong> splits the graph by thread.</li>
 <li><strong>Methods</strong> — self and total per method for the same four measures,
 sortable, with the self time’s mix of tiers as a bar. Selecting a
 method shows its callers, its callees and what its self time (or its
@@ -268,10 +277,12 @@ the whole run, but for a selected part of the run they are estimates from
 the sampled stacks (one allocation in <code>MONORUBY_PROF_ALLOC_EVERY</code>), and
 the page says so. And nothing is cut to <code>MONORUBY_PROF_TOP</code> rows.</p>
 <p>The data is the stacks themselves, not the tables: every distinct stack
-once (<code>View</code> in <code>prof.rs</code> describes the format), and per bucket of the
-time line how often each occurred. A record’s bucket is the number of CPU
-samples taken before it, so the time line needs <code>cpu</code>; without it there
-is one bucket and no time line. Sizes are modest: the page of a
+once per thread (<code>View</code> in <code>prof.rs</code> describes the format), and per bucket
+of the time line how often each occurred. A record’s bucket is the time it
+was made at, so the records of every thread line up whatever clock the
+samples were taken on; the number of buckets comes from the number of CPU
+samples, so the time line needs <code>cpu</code>, and without it there is one bucket
+and no time line. Sizes are modest: the page of a
 600-frame optcarrot run with all three profiles is about 240 KB, 65 KB of
 it the viewer.</p>
 <p>The report is written at process exit, after <code>at_exit</code> handlers and
@@ -299,6 +310,14 @@ time is spent in, with their code size.</li>
 <li><strong>native functions by self samples</strong> — the symbol the PC was in, for
 every sample outside generated code, tagged with its tier.</li>
 </ul>
+<h3 id="threads"><a class="header" href="#threads">Threads</a></h3>
+<p>When more than one thread ran Ruby, the report ends with a <strong>threads</strong>
+table: per thread, its CPU samples by tier, its objects (exact) and
+<code>malloc</code> calls (estimated), when it ran and its name. Every record carries
+the number of the OS thread it was made on (0 for the main thread, then 1,
+2, … in the order the Ruby threads started; records of threads that never
+ran Ruby, such as the allocator’s, form a row of their own). The other
+tables are the sum over all threads.</p>
 <h3 id="jit"><a class="header" href="#jit">JIT</a></h3>
 <p>Every compile (with or without <code>cpu</code>): count, loop compiles, abandoned
 compiles, total compile time and code size; the slowest compiles; and the
@@ -413,7 +432,8 @@ then as <code>object+offset</code>.</p>
 go to the method they were inlined into unless <code>MONORUBY_PROF_INLINE=1</code>
 is set. A method JIT unit that inlines callees shows up as one row in
 “JIT units” either way.</li>
-<li>The wall-clock mode samples the main thread only. <code>MONORUBY_PROF_CLOCK=cpu</code>
+<li>The wall-clock mode samples the main thread only: a program whose main
+thread waits in <code>Thread#join</code> shows the join. <code>MONORUBY_PROF_CLOCK=cpu</code>
 samples every thread that runs Ruby (the main program and each <code>Thread</code>’s
 body) for the time it spends on a CPU, at the kernel tick’s rate: each such
 thread arms a timer on its own CPU clock (<code>prof::enter_thread</code>, deleted by
