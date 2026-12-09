@@ -5,7 +5,8 @@
 // Starts serve.mjs on a free port (or, given a URL, uses the site that is
 // already there), opens the page, checks that it became cross-origin
 // isolated and booted on several CPUs, runs each example with
-// the JIT and one again with --no-jit, and fails unless each exits 0
+// the JIT and one again with --no-jit and with the JIT log (unless
+// setup.sh left that build out, JITLOG=0), and fails unless each exits 0
 // with some output (for an image: every row or a frame drawn, and not
 // blank). An example that takes keys runs without a keyboard, which the
 // Doom one answers with a short walk; it is skipped if setup.sh left it
@@ -109,6 +110,24 @@ try {
   await page.selectOption("#example", examples[1]);
   await page.check("#nojit");
   await run(`${examples[1]}, --no-jit`);
+  await page.uncheck("#nojit");
+  // The build that logs what the JIT compiles, when setup.sh made one
+  // (JITLOG=0 leaves it out): the log goes to its own pane, and the
+  // program's output stays what it was.
+  if (await page.isVisible("#jitlog")) {
+    await page.check("#jitlog");
+    await run(`${examples[1]}, JIT log`);
+    const log = (await page.evaluate(() => window.monoruby.last.log)) ?? "";
+    const units = log.split("\n").filter((line) => line.startsWith("==> start")).length;
+    console.log(`${log.length} bytes of log, ${units} compilations`);
+    if (!units || !(await page.isVisible("#log"))) {
+      failed++;
+      console.log("FAILED: the JIT log pane did not show a compilation");
+    }
+    await page.uncheck("#jitlog");
+  } else {
+    console.log("\n== JIT log: skipped (no jitlog bundle)");
+  }
 } finally {
   await browser.close();
   server?.kill();

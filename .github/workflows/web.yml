@@ -4,7 +4,7 @@ name: web playground
 # a Linux kernel compiled to WebAssembly), built and published as
 # https://sisshiki1969.github.io/monoruby/playground/
 #
-# It is not rebuilt on every push: each build is a new 14 MB bundle in the
+# It is not rebuilt on every push: each build is 20 MB of new bundles in the
 # gh-pages branch's history. It runs when the demo itself changes, and by
 # hand (`gh workflow run web.yml`) to bring the published monoruby up to
 # date. A pull request that touches the demo gets the build and the smoke

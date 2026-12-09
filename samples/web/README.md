@@ -26,17 +26,20 @@ samples/web/setup.sh        # build, stage, pack: target/web/site
 node samples/web/serve.mjs  # http://127.0.0.1:8765/
 ```
 
-`setup.sh` builds monoruby for aarch64 Linux (about four minutes the first
-time), downloads unkernel from npm (the version in `UNKERNEL_VERSION`,
+`setup.sh` builds monoruby for aarch64 Linux, twice (about four minutes
+each the first time; the second build has the `jit-log` feature, for the
+page's [JIT log](#the-jit-log), and `JITLOG=0` leaves it out), downloads
+unkernel from npm (the version in `UNKERNEL_VERSION`,
 pinned in the script; a prerelease, so expect to move it) and what the Doom
 example runs (below; `DOOM=0` leaves it out), and writes a static site of
-about 41 MB (31 MB without Doom; the two bundles are gzipped already):
+about 46 MB (36 MB without Doom; the bundles are gzipped already):
 
 | File | |
 | --- | --- |
 | `index.html` | [the page](index.html): an editor with examples, Run / Stop, the output |
 | `sw.js` | [a service worker](sw.js) that makes the page cross-origin isolated ([Several CPUs](#several-cpus)) |
 | `monoruby.bundle.gz`, `monoruby.index.json` | the monoruby tree as one gzipped file plus an index ([pack.mjs](pack.mjs)): 39 MB, 14 MB packed |
+| `jitlog.bundle.gz`, `jitlog.index.json` | the monoruby binary built with `jit-log`, fetched by the page when a program first runs with "JIT log" ticked: 13 MB, 6 MB packed |
 | `unkernel/` | unkernel's browser SDK and `unkernel.wasm`, the kernel |
 | `examples/` | the longer examples, [this directory's](examples) |
 | `doom.bundle.gz`, `doom.index.json` | DOOM Ruby and a Freedoom WAD, fetched by the page when the Doom example first runs |
@@ -47,8 +50,9 @@ headers; [serve.mjs](serve.mjs) is one with nothing to install. The browser
 needs WebAssembly JSPI: Chrome or Edge 137+, Firefox 153+, Safari 27+.
 
 [smoke.mjs](smoke.mjs) runs every example of the page in headless Chromium
-and fails unless each exits 0, and unless the page got several CPUs where
-the machine has four threads (it needs the `playwright` package; about
+and fails unless each exits 0, unless a run with "JIT log" shows a
+compilation, and unless the page got several CPUs where the machine has
+four threads (it needs the `playwright` package; about
 three minutes, most of them aobench). Given a URL instead of a directory,
 it tests a site that is already served:
 
@@ -128,6 +132,21 @@ example marked `keys` in the page, standard input stays open, and the keys
 pressed while the image has the focus arrive on it as lines: `+KeyW` when a
 key goes down and `-KeyW` when it comes up, in the names of the browser's
 `KeyboardEvent.code`.
+
+### The JIT log
+
+monoruby's `jit-log` cargo feature makes the JIT report every compilation
+on standard error as it happens: which method, block or loop, for which
+class of `self`, how many instructions, how many bytes of machine code and
+how long it took, and at exit a summary of the time spent compiling, the
+recompilations and the guards that were repaired in place. It is a build
+option with no switch at run time, so the site carries a second binary,
+which the page fetches only when a program first runs with "JIT log"
+ticked and starts on the same tree (the launcher runs the binary
+`MONORUBY_BINARY` names in place of `bin/monoruby`). Standard error then
+goes to a pane of its own below the output, as it arrives; the pane keeps
+the last megabyte, since a long run logs much more (the Doom example's
+three-second walk compiles about 280 units and logs 0.8 MB).
 
 ### Several CPUs
 
