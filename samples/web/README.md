@@ -51,7 +51,8 @@ needs WebAssembly JSPI: Chrome or Edge 137+, Firefox 153+, Safari 27+.
 
 [smoke.mjs](smoke.mjs) runs every example of the page in headless Chromium
 and fails unless each exits 0, unless a run with "JIT log" shows a
-compilation, and unless the page got several CPUs where the machine has
+compilation, unless Doom drew frames in forked processes where it has
+several CPUs, and unless the page got several CPUs where the machine has
 four threads (it needs the `playwright` package; about
 three minutes, most of them aobench). Given a URL instead of a directory,
 it tests a site that is already served:
@@ -131,7 +132,9 @@ the one before, so a program that keeps writing them is animated. With an
 example marked `keys` in the page, standard input stays open, and the keys
 pressed while the image has the focus arrive on it as lines: `+KeyW` when a
 key goes down and `-KeyW` when it comes up, in the names of the browser's
-`KeyboardEvent.code`.
+`KeyboardEvent.code`, each followed by the time of the event in
+milliseconds on the page's clock (`+KeyW 5120.3`), for a program that reads
+them late.
 
 ### The JIT log
 
@@ -177,7 +180,7 @@ Those two together are enough of a display and a keyboard for
 [DOOM Ruby](https://github.com/khasinski/doom), a port of the 1993 engine
 to plain Ruby (software renderer, game simulation and all). On a desktop
 its front end is a Gosu window; [examples/doom.rb](examples/doom.rb) is a
-front end for this page instead, about 200 lines: it reads the key lines,
+front end for this page instead, under 500 lines: it reads the key lines,
 hands the engine one `Ticcmd` per tic at 35 tics a second, and writes each
 320 × 240 frame as an 8-bit BMP (`framebuffer.pack("C*")` behind a header
 that carries the WAD's palette). There is no sound, menu, automap or
@@ -197,11 +200,33 @@ the first time the example runs, with both licenses next to them.
 `DOOM=0 samples/web/setup.sh` skips all of it; running the example then
 fails with a line that says so.
 
+A frame is nearly all drawing: on one CPU, of 123 ms, the renderer takes
+112, a tic of the game 5, and the frame's way out (`pack`, the pipe, the
+page's canvas) under 1. So where the guest has more than one CPU
+([Several CPUs](#several-cpus)), the front end forks a process per frame,
+two or three at once: each draws the world as it was when it was forked,
+writes its picture after the one before it (a pipe from each to the next
+keeps the order) and exits, while the parent goes on with the tics and the
+keys. What a child learns is lost with it, the code monoruby's JIT compiled
+there above all, so the parent draws the first frames itself, one in
+sixteen after that, and a few more whenever a forked frame takes much
+longer than those before it, which is what something new in view looks
+like. Played from a script for a minute on two CPUs (Node.js, 2026-12-09,
+a 4-vCPU machine), that drew 588 and 747 frames against 372 and 437 by one
+process, 16 to 18 a second at the end; in headless Chromium on the same
+machine the gain was within the noise between runs. `?cpus=1` is one
+process, as before.
+
+Keys are read once per frame at worst, and a slow frame is several tics, so
+each key event is applied at the tic its time falls in: a key held for a
+third of a frame moves the player for a third of that frame's tics.
+
 In headless Chromium the level loads in about 5 s and the first frames take
 half a second each while monoruby's JIT compiles the renderer (the compiler
-is emulated too); after about 15 s it settles at 10 to 12 frames a second.
-The page shows the rate (frames it drew, over the last two seconds) in the
-corner of the image and in the status line.
+is emulated too); after about 20 s it settles at 6 to 12 frames a second,
+depending on the machine more than on anything else. The page shows the
+rate (frames it drew, over the last two seconds) in the corner of the image
+and in the status line.
 Natively the same front end runs at the engine's 35. Per frame, under
 unkernel in Node: 83 ms in the renderer (3.6 ms natively), 19 ms packing and
 writing the frame, 3.3 ms a tic.

@@ -106,6 +106,15 @@ try {
     }
     await page.selectOption("#example", name);
     await run(name);
+    // With more than one CPU, Doom draws its frames in forked processes
+    // once the first few are out, and says so when it ends.
+    if (name.startsWith("Doom") && start.cpus > 1) {
+      const output = (await page.evaluate(() => window.monoruby.last.output)) ?? "";
+      if (!/drawn by \d+ forked processes/.test(output)) {
+        failed++;
+        console.log(`FAILED: ${start.cpus} CPUs, but no frame was drawn by a forked process`);
+      }
+    }
   }
   await page.selectOption("#example", examples[1]);
   await page.check("#nojit");

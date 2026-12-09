@@ -728,6 +728,39 @@ fn pack_single_numeric(
     ))))
 }
 
+/// `pack("C*")` / `pack("c*")` of an Array that holds only Fixnums: how a
+/// program turns bytes it computed one by one into a String (a frame
+/// buffer, a decoded image, a checksum's input), often tens of thousands
+/// at a time. Each element is its low eight bits, as the general path's
+/// `coerce_to_pack_u64` makes of a Fixnum, but that path pays a coercion
+/// and a slice append per element (9 ns natively, and far more for an
+/// emulated CPU) where a byte store will do.
+///
+/// Declines, having raised nothing and run no Ruby code, when an element
+/// is anything else (a Float, a bignum, an object with `to_int`, `nil`
+/// for the TypeError), and the general path starts over.
+fn pack_bytes(ary: &[Value], template: &str) -> Option<Value> {
+    if !matches!(template, "C*" | "c*") {
+        return None;
+    }
+    if !ary.iter().all(|v| v.is_fixnum()) {
+        return None;
+    }
+    // Two passes, each a loop the compiler can vectorize, where one with
+    // an early exit and a checked push is neither.
+    let bytes: Vec<u8> = ary
+        .iter()
+        .map(|v| v.try_fixnum().map_or(0, |i| i as u8))
+        .collect();
+    let buf = StringBuf::from_vec(bytes);
+    let cr = Encoding::Ascii8.classify(&buf);
+    Some(Value::string_from_inner(RStringInner::from_buf_cr(
+        buf,
+        Encoding::Ascii8,
+        cr,
+    )))
+}
+
 /// A run of padding longer than this (`x`, `@`) is asked of the
 /// allocator before it is written.
 const PAD_PROBE: usize = 1 << 24;
@@ -759,10 +792,13 @@ pub(crate) fn pack(
 ) -> Result<Value> {
     // `buffer: nil` is the keyword's default.
     let buffer = buffer.filter(|b| !b.is_nil());
-    if buffer.is_none()
-        && let Some(result) = pack_single_numeric(vm, globals, ary, template)
-    {
-        return result;
+    if buffer.is_none() {
+        if let Some(result) = pack_single_numeric(vm, globals, ary, template) {
+            return result;
+        }
+        if let Some(result) = pack_bytes(ary, template) {
+            return Ok(result);
+        }
     }
     let template = parse_template(template, false)?;
     // Validate the `buffer:` keyword. pack writes *into* the buffer
