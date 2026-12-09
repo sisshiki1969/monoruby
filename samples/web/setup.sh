@@ -11,15 +11,20 @@
 #   2. stages a relocatable tree in OUT_DIR/tree: the binary, the Ruby
 #      trees build.rs installed (builtins, stdlib, stubs), the extensions,
 #      and the shared libraries they need (glibc, libgcc), with a launcher,
-#   3. packs that tree into OUT_DIR/site/monoruby.bundle (+ an index), and
+#   3. packs that tree into OUT_DIR/site/monoruby.bundle.gz (+ an index),
 #   4. puts the page, its examples and unkernel's browser files (from npm,
-#      the version in UNKERNEL_VERSION) next to it, and
+#      the version in UNKERNEL_VERSION) next to it,
 #   5. unless DOOM=0, fetches what the Doom example runs, DOOM Ruby
 #      (github.com/khasinski/doom at DOOM_COMMIT, GPL-2.0) and Freedoom's
 #      levels (FREEDOOM_VERSION, BSD), and packs them as a second bundle,
-#      which the page downloads when that example first runs.
+#      which the page downloads when that example first runs, and
+#   6. writes OUT_DIR/site/NOTICE.txt and licenses/: what the site
+#      carries, in which version, under which license, and where the
+#      source of each part is.
 #
-# Serve OUT_DIR/site with samples/web/serve.mjs. See README.md.
+# OUT_DIR/site is the whole site, static files only: serve it with
+# samples/web/serve.mjs, or publish it as it is (.github/workflows/web.yml
+# does, to GitHub Pages). See README.md.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -100,6 +105,7 @@ resolve() { # print the path of a library the toolchain links against
   path="$("$cc" -print-file-name="$1")"
   [ "$path" != "$1" ] && [ -e "$path" ] && echo "$path"
 }
+: > "$out/libs.tsv" # name and where it came from, for NOTICE.txt
 pending=$(find "$tree/bin" "$tree/ext" -type f)
 while [ -n "$pending" ]; do
   next=
@@ -108,6 +114,7 @@ while [ -n "$pending" ]; do
       [ -e "$tree/glibc/$lib" ] && continue
       if src="$(resolve "$lib")"; then
         cp -L "$src" "$tree/glibc/$lib"
+        printf '%s\t%s\n' "$lib" "$(realpath "$src")" >> "$out/libs.tsv"
         next="$next $tree/glibc/$lib"
       else
         echo "samples/web/setup.sh: warning: $lib (needed by $elf) not found" >&2
@@ -134,7 +141,7 @@ LAUNCHER
 chmod +x "$tree/monoruby"
 
 # ---- 3. pack ----------------------------------------------------------
-say "packing $out/site/monoruby.bundle"
+say "packing $out/site/monoruby.bundle.gz"
 node "$here/pack.mjs" "$tree" "$out/site"
 
 # ---- 4. the page and unkernel -----------------------------------------
@@ -144,10 +151,9 @@ dist="$out/npm/node_modules/unkernel/dist"
 mkdir -p "$out/site/unkernel"
 cp -R "$dist/web.mjs" "$dist/_chunks" "$dist/unkernel.wasm" "$out/site/unkernel/"
 cp "$here/index.html" "$out/site/index.html"
-# The examples the page fetches: its own, and two of the repository's
-# benchmarks as they stand.
+# The examples the page fetches.
 mkdir -p "$out/site/examples"
-cp "$here"/examples/*.rb benchmark/so_mandelbrot.rb benchmark/app_aobench.rb "$out/site/examples/"
+cp "$here"/examples/*.rb "$out/site/examples/"
 
 # ---- 5. Doom ----------------------------------------------------------
 # Kept in OUT_DIR/doom between runs: 24 MB of download the first time.
@@ -172,9 +178,110 @@ if [ "${DOOM:-1}" != 0 ]; then
     cp "$doom/freedoom-$freedoom/COPYING.txt" "$doom/tree/COPYING-freedoom.txt"
     echo "$freedoom" > "$doom/freedoom"
   fi
-  say "packing $out/site/doom.bundle"
+  say "packing $out/site/doom.bundle.gz"
   node "$here/pack.mjs" "$doom/tree" "$out/site" doom
 fi
+
+# ---- 6. the notice ----------------------------------------------------
+# The site hands out other people's binaries: the Linux kernel and BusyBox
+# in unkernel.wasm (GPL-2.0), the build host's C library (LGPL), DOOM Ruby
+# (GPL-2.0). Their licenses ask that the license text and a pointer to the
+# source travel with them.
+say "writing $out/site/NOTICE.txt"
+licenses="$out/site/licenses"
+mkdir -p "$licenses/monoruby" "$licenses/unkernel"
+cp LICENSE-MIT LICENSE-APACHE "$licenses/monoruby/"
+cp "$out/npm/node_modules/unkernel/"{LICENSE,LICENSE-MIT,THIRD-PARTY.md} "$licenses/unkernel/"
+commit="$(git rev-parse HEAD 2> /dev/null || echo unknown)"
+if [ -n "$(git status --porcelain 2> /dev/null | head -1)" ]; then
+  commit="$commit, with local changes"
+fi
+{
+  cat << NOTICE
+monoruby in the browser: what this site is made of
+==================================================
+
+Built by samples/web/setup.sh of https://github.com/sisshiki1969/monoruby
+(commit $commit) on $(date -u +%Y-%m-%d).
+Everything is a static file; the license texts are under licenses/.
+
+index.html, examples/
+    The page and its examples, part of monoruby (below). The aobench
+    example is a color variant of aobench by Syoyo Fujita
+    (https://github.com/syoyo/aobench), as its header says.
+
+monoruby.bundle.gz
+    monoruby $version for aarch64 Linux: the binary, its extensions and the
+    Ruby files it loads. MIT OR Apache-2.0 (licenses/monoruby/).
+    Source: https://github.com/sisshiki1969/monoruby at the commit above.
+    The tree is what \`cargo install\` installs. It includes the standard
+    library and default gems of CRuby $(cat monoruby/vendor/ruby-stdlib/.ruby-version) (Ruby License or
+    BSD-2-Clause; monoruby/vendor/ and monoruby_capi/ext/ in the source),
+    and its extensions link the C libraries the repository vendors or
+    Cargo.lock names (Onigmo, prism, libxml2, libxslt, SQLite, zlib, zstd
+    and others, all under permissive licenses that are in their sources).
+
+    glibc/ in the bundle holds the shared libraries the binary needs,
+    copied unmodified from the machine that built the site. The file,
+    the package it came from (source package and version in brackets),
+    and where that package's copyright file is here:
+
+NOTICE
+  packages=
+  while IFS="$(printf '\t')" read -r lib src; do
+    # dpkg knows a file by the path its package installed it at, which on
+    # a merged-/usr system may be the one without the /usr.
+    pkg="$( (dpkg -S "$src" || dpkg -S "${src#/usr}") 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    if [ -n "$pkg" ]; then
+      printf '        %-26s %s\n' "$lib" "$(dpkg-query -W -f '${Package} ${Version} [${source:Package} ${source:Version}]' "$pkg")"
+      case " $packages " in *" $pkg "*) ;; *) packages="$packages $pkg" ;; esac
+    else
+      printf '        %-26s %s\n' "$lib" "(no package: $src)"
+    fi
+  done < "$out/libs.tsv"
+  echo
+  for pkg in $packages; do
+    if [ -e "/usr/share/doc/$pkg/copyright" ]; then
+      mkdir -p "$licenses/packages"
+      cp -L "/usr/share/doc/$pkg/copyright" "$licenses/packages/$pkg.copyright"
+      printf '        licenses/packages/%s.copyright\n' "$pkg"
+    fi
+  done
+  cat << NOTICE
+
+    The C library is the GNU C Library, LGPL-2.1-or-later; libgcc_s is
+    GCC's runtime, GPL-3.0-or-later with the GCC Runtime Library
+    Exception. Their sources are the source packages named in brackets,
+    from the distribution's archive (for Ubuntu,
+    https://launchpad.net/ubuntu/+source/<source package>/<version>).
+
+unkernel/
+    unkernel $unkernel, the npm package's browser files, unmodified
+    (https://www.npmjs.com/package/unkernel). Its SDK is MIT; unkernel.wasm
+    is the Linux kernel with unkernel's patches and a BusyBox userland,
+    GPL-2.0. licenses/unkernel/ has the package's LICENSE (the GPL's
+    text), LICENSE-MIT and THIRD-PARTY.md, which lists every part and its
+    source. The source of all of it, and how it is built:
+    https://github.com/pithings/unkernel
+NOTICE
+  if [ "${DOOM:-1}" != 0 ]; then
+    mkdir -p "$licenses/doom"
+    cp "$out/doom/tree/LICENSE-doom-ruby" "$out/doom/tree/COPYING-freedoom.txt" "$licenses/doom/"
+    cat << NOTICE
+
+doom.bundle.gz
+    What the Doom example runs, both unmodified:
+    DOOM Ruby, a port of the Doom engine to Ruby by Chris Hasinski,
+    GPL-2.0 (licenses/doom/LICENSE-doom-ruby). Source:
+    https://github.com/khasinski/doom at commit $doom_commit
+    Freedoom $freedoom, the levels and graphics (freedoom1.wad),
+    BSD-3-Clause (licenses/doom/COPYING-freedoom.txt). Source:
+    https://github.com/freedoom/freedoom at tag v$freedoom
+    Doom is a registered trademark of id Software; this site is not
+    affiliated with it.
+NOTICE
+  fi
+} > "$out/site/NOTICE.txt"
 
 say "done: $(du -sh "$out/site" | cut -f1) in $out/site"
 echo

@@ -4,9 +4,10 @@
 //
 // SITE_DIR defaults to target/web/site (what setup.sh writes), PORT to
 // 8765. It listens on 127.0.0.1 only. Any static server does, as long as
-// it sends `application/wasm` for the kernel; this one also sends the
-// cross-origin isolation headers, which the page does not need today but
-// unkernel's worker and multi-CPU modes do.
+// it sends `application/wasm` for the kernel, and this one sends nothing
+// a plain static host does not: no cross-origin isolation headers, which
+// the page does not need (unkernel's worker and multi-CPU modes would),
+// so what runs here runs on GitHub Pages.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -21,6 +22,11 @@ const types = {
   ".js": "text/javascript",
   ".json": "application/json",
   ".wasm": "application/wasm",
+  ".gz": "application/gzip",
+  ".rb": "text/plain; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
+  ".copyright": "text/plain; charset=utf-8",
 };
 
 if (!fs.existsSync(path.join(root, "index.html"))) {
@@ -40,8 +46,6 @@ http
     res.writeHead(200, {
       "content-type": types[path.extname(file)] ?? "application/octet-stream",
       "content-length": fs.statSync(file).size,
-      "cross-origin-opener-policy": "same-origin",
-      "cross-origin-embedder-policy": "require-corp",
     });
     fs.createReadStream(file).pipe(res);
   })

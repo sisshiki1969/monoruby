@@ -34,7 +34,7 @@ Ruby implementation with yet another JIT compiler written in Rust.
 
 Ruby on Rails runs unmodified: [samples/rails](samples/rails/) generates a small blog with a stock `rails new` and runs its tests and server on monoruby.
 
-monoruby also runs in a browser tab, JIT included: [samples/web](samples/web/) boots the aarch64 Linux build on [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly.
+monoruby also runs in a browser tab, JIT included: [try it](https://sisshiki1969.github.io/monoruby/playground/). [samples/web](samples/web/) boots the aarch64 Linux build on [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly.
 
 ## Benchmark
 

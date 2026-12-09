@@ -40,6 +40,8 @@
   canvas.keys:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
   #status { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; margin-left: auto; text-align: right; }
   footer { color: var(--muted); font-size: 13px; margin-top: 22px; max-width: 80ch; }
+  footer + footer { margin-top: 10px; }
+  footer a { color: inherit; }
 </style>
 </head>
 <body>
@@ -76,14 +78,20 @@
     roughly a tenth to a twentieth of native speed: the JIT's aarch64 code is itself translated to
     WebAssembly. Needs a browser with WebAssembly JSPI (Chrome or Edge 137+, Firefox 153+, Safari 27+).
   </footer>
+  <footer>
+    <a href="https://github.com/sisshiki1969/monoruby">monoruby</a> is MIT or Apache-2.0; this page is
+    <a href="https://github.com/sisshiki1969/monoruby/tree/master/samples/web">samples/web</a> of its repository.
+    What else it downloads (the Linux kernel and BusyBox inside unkernel, the GNU C library, and for the Doom example
+    DOOM Ruby and Freedoom), under which licenses and where the source of each is:
+    <a href="NOTICE.txt">NOTICE.txt</a>.
+  </footer>
 </main>
 
 <script type="module">
 import { checkSupport, createKernel, MemoryFs } from "./unkernel/web.mjs";
 
 // An example is its source, or `{ file }` for one that is a file of the
-// site: setup.sh copies those from examples/ and from the repository's
-// benchmark/ (so_mandelbrot.rb and app_aobench.rb, as they stand). With
+// site, which setup.sh copies from examples/. With
 // `keys`, standard input stays open and carries the keys pressed on the
 // image; `mount` is a second bundle ([guest path, name]) the program
 // needs, fetched when it first runs.
@@ -102,8 +110,7 @@ puts format("%.3f s", clock - t)
 # Tick --no-jit and run again to compare.
 `,
   "Mandelbrot in color (image)": { file: "examples/mandelbrot_color.rb" },
-  "Mandelbrot, so_mandelbrot (image)": { file: "examples/so_mandelbrot.rb" },
-  "aobench (image, takes a minute)": { file: "examples/app_aobench.rb" },
+  "aobench in color (image, takes a minute)": { file: "examples/aobench_color.rb" },
   "Doom (click the image, then use the keys)": { file: "examples/doom.rb", keys: true, mount: ["/opt/doom", "doom"] },
   "Mandelbrot (text)": `40.times do |y|
   puts (0...78).map { |x|
@@ -177,24 +184,43 @@ for (const name of Object.keys(EXAMPLES)) $("example").add(new Option(name));
 $("example").onchange = show;
 show();
 
-// A tree as setup.sh packed it, one blob and an index into it: monoruby's,
-// or what an example needs next to it.
+// A tree as setup.sh packed it, one gzipped blob and an index into it:
+// monoruby's, or what an example needs next to it.
 async function fetchTree(name = "monoruby") {
   const listing = await fetch(`${name}.index.json`);
   if (!listing.ok) throw new Error(`${name}.index.json: HTTP ${listing.status}`);
   const index = await listing.json();
-  const res = await fetch(`${name}.bundle`);
-  if (!res.ok) throw new Error(`${name}.bundle: HTTP ${res.status}`);
-  const total = Number(res.headers.get("content-length")) || index.files.reduce((n, f) => n + f[2], 0);
+  const res = await fetch(`${name}.bundle.gz`);
+  if (!res.ok) throw new Error(`${name}.bundle.gz: HTTP ${res.status}`);
+  const total = index.files.reduce((n, f) => Math.max(n, f[1] + f[2]), 0);
   const bytes = new Uint8Array(total);
+  // A server that sends the file with `Content-Encoding: gzip` has the
+  // browser inflate it; the first two bytes tell which it was.
+  const reader = res.body.getReader();
+  const first = await reader.read();
+  const packed = !first.done && first.value[0] === 0x1f && first.value[1] === 0x8b;
+  const raw = new ReadableStream({
+    start(controller) {
+      if (!first.done) controller.enqueue(first.value);
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+  const mb = (n) => (n / 2 ** 20).toFixed(0);
   let got = 0;
-  for (const reader = res.body.getReader(); ; ) {
-    const { done, value } = await reader.read();
+  for (const inflated = (packed ? raw.pipeThrough(new DecompressionStream("gzip")) : raw).getReader(); ; ) {
+    const { done, value } = await inflated.read();
     if (done) break;
+    if (got + value.length > total) throw new Error(`${name}.bundle.gz is longer than its index says`);
     bytes.set(value, got);
     got += value.length;
-    status(`downloading ${name}… ${(got / 2 ** 20).toFixed(0)} / ${(total / 2 ** 20).toFixed(0)} MB`);
+    status(`downloading ${name}… ${mb(got)} / ${mb(total)} MB`);
   }
+  if (got !== total) throw new Error(`${name}.bundle.gz ends after ${got} of ${total} bytes`);
   const fs = new MemoryFs();
   for (const [path, offset, size, mode] of index.files) {
     fs.writeFile("/" + path, bytes.subarray(offset, offset + size), { mode });
@@ -576,7 +602,7 @@ try {
       if (example.mount && !mounted.has(example.mount[0])) {
         const [path, name] = example.mount;
         const tree = await fetchTree(name).catch((e) => {
-          throw new Error(`no ${name}.bundle to mount at ${path} (${e.message}); setup.sh leaves it out with ${name.toUpperCase()}=0`);
+          throw new Error(`no ${name}.bundle.gz to mount at ${path} (${e.message}); setup.sh leaves it out with ${name.toUpperCase()}=0`);
         });
         await vm.mount(path, tree);
         mounted.add(path);

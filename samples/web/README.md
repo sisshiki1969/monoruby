@@ -12,6 +12,9 @@ the demo runs the ordinary `aarch64-unknown-linux-gnu` build, and the machine
 code monoruby's JIT writes at run time is aarch64 code that unkernel's
 emulator translates to WebAssembly in turn.
 
+**Live: <https://sisshiki1969.github.io/monoruby/playground/>** (what
+[Publishing](#publishing) below puts there).
+
 ## Running it
 
 You need Node.js (for `npm` and the scripts; any current version) and, on a
@@ -27,28 +30,50 @@ node samples/web/serve.mjs  # http://127.0.0.1:8765/
 time), downloads unkernel from npm (the version in `UNKERNEL_VERSION`,
 pinned in the script; a prerelease, so expect to move it) and what the Doom
 example runs (below; `DOOM=0` leaves it out), and writes a static site of
-about 83 MB (about 30 MB over the wire with gzip; 55 MB and 20 MB without
-Doom):
+about 41 MB (31 MB without Doom; the two bundles are gzipped already):
 
 | File | |
 | --- | --- |
 | `index.html` | [the page](index.html): an editor with examples, Run / Stop, the output |
-| `monoruby.bundle`, `monoruby.index.json` | the monoruby tree as one file plus an index ([pack.mjs](pack.mjs)) |
+| `monoruby.bundle.gz`, `monoruby.index.json` | the monoruby tree as one gzipped file plus an index ([pack.mjs](pack.mjs)): 39 MB, 14 MB packed |
 | `unkernel/` | unkernel's browser SDK and `unkernel.wasm`, the kernel |
-| `examples/` | the longer examples: [this directory's](examples), and `benchmark/so_mandelbrot.rb` and `benchmark/app_aobench.rb` as they stand |
-| `doom.bundle`, `doom.index.json` | DOOM Ruby and a Freedoom WAD, fetched by the page when the Doom example first runs |
+| `examples/` | the longer examples, [this directory's](examples) |
+| `doom.bundle.gz`, `doom.index.json` | DOOM Ruby and a Freedoom WAD, fetched by the page when the Doom example first runs |
+| `NOTICE.txt`, `licenses/` | what the site carries, under which licenses, and where the sources are ([Licenses](#licenses)) |
 
-Any static file server can serve it; [serve.mjs](serve.mjs) is one with
-nothing to install. The browser needs WebAssembly JSPI: Chrome or Edge 137+,
-Firefox 153+, Safari 27+.
+Any static file server can serve it, from any path, with no particular
+headers; [serve.mjs](serve.mjs) is one with nothing to install. The browser
+needs WebAssembly JSPI: Chrome or Edge 137+, Firefox 153+, Safari 27+.
 
 [smoke.mjs](smoke.mjs) runs every example of the page in headless Chromium
-and fails unless each exits 0 (it needs the `playwright` package; about two
-minutes, most of them aobench):
+and fails unless each exits 0 (it needs the `playwright` package; about
+three minutes, most of them aobench). Given a URL instead of a directory,
+it tests a site that is already served:
 
 ```sh
 node samples/web/smoke.mjs
+node samples/web/smoke.mjs https://sisshiki1969.github.io/monoruby/playground/
 ```
+
+## Publishing
+
+[.github/workflows/web.yml](../../.github/workflows/web.yml) builds the
+site on a native arm64 runner (no cross toolchain, and `openssl` is in the
+tree), runs `smoke.mjs` on it, and commits it to the `gh-pages` branch as
+`playground/`, next to the documentation and the benchmark pages, so it is
+served at <https://sisshiki1969.github.io/monoruby/playground/>. It runs
+when `samples/web/` changes on `master` and when dispatched by hand
+(`gh workflow run web.yml`), which is how the published monoruby is brought
+up to date: it is not rebuilt on every push, since each build adds about
+15 MB to that branch's history. A pull request that touches `samples/web/`
+gets the build and the smoke test without the publishing step.
+
+GitHub Pages serves the files as they are, which is all the page needs. Two
+details: the branch has a `.nojekyll` file at its root, without which Pages
+drops `unkernel/_chunks/` (Jekyll ignores names that start with `_`), and
+the bundles are gzipped by `pack.mjs` and inflated by the page
+(`DecompressionStream`), because a static host compresses text and
+JavaScript but not a file of no type it knows.
 
 ## How it works
 
@@ -70,25 +95,27 @@ The launcher starts the interpreter through the tree's own dynamic loader
 `MONORUBY_INSTALL_ROOT`, because the process's executable is then the loader
 and monoruby could not find its tree from its own path.
 
-The page fetches the bundle, slices it into an in-memory file system
+The page fetches the bundle, inflates it, slices it into an in-memory file system
 (unkernel's `MemoryFs`, served to the guest over 9p), boots the kernel, and
 for each run writes the program to a fresh directory under `/work` and
 spawns `/opt/monoruby/monoruby main.rb` on pipes, appending what arrives on
 stdout and stderr to the output.
 
 Standard output that starts as a binary Netpbm image (`P4`, `P5` or `P6`)
-is drawn on a canvas instead, row by row as the bytes arrive. Three
+is drawn on a canvas instead, row by row as the bytes arrive. Two
 examples rely on that (times in headless Chromium, start included):
 
 | Example | Program | Output | Time |
 | --- | --- | --- | ---: |
 | Mandelbrot in color | [examples/mandelbrot_color.rb](examples/mandelbrot_color.rb) | 600 × 400 PPM | 2.3 s |
-| Mandelbrot, so_mandelbrot | `benchmark/so_mandelbrot.rb`, as it stands | 600 × 600 PBM | 2.3 s |
-| aobench | `benchmark/app_aobench.rb`, as it stands | 256 × 256 PPM | 74 s |
+| aobench in color | [examples/aobench_color.rb](examples/aobench_color.rb) | 256 × 256 PPM | 74 to 107 s |
 
-aobench takes 2.5 s natively: it is all `Vec.new`, `rand` and `Math.sqrt`,
-the kind of code the emulator is slowest on (see below). Its rows appear as
-they are rendered.
+The aobench one is `benchmark/app_aobench.rb` with color added (colored
+spheres, a checkerboard floor, a sky, and ambient light that carries the
+color of what it comes from) and the benchmark's ray counts; it costs what
+the benchmark costs, 2.5 to 4 s natively on the same machine. It is all
+`Vec.new`, `rand` and `Math.sqrt`, the kind of code the emulator is slowest
+on (see below). Its rows appear as they are rendered.
 
 Standard output that starts as a BMP image (uncompressed; 8 bits a pixel
 with a palette, or 24 or 32) is drawn too, and every further BMP replaces
@@ -114,7 +141,7 @@ intermission screen; a finished level goes straight to the next.
 (`DOOM_COMMIT`) and the levels and graphics from the
 [Freedoom](https://freedoom.github.io) release (`FREEDOOM_VERSION`,
 `freedoom1.wad`, 29 MB; [freedoom.mjs](freedoom.mjs) takes it out of the
-zip), and packs both as `doom.bundle`, which the page mounts at `/opt/doom`
+zip), and packs both as `doom.bundle.gz`, which the page mounts at `/opt/doom`
 the first time the example runs, with both licenses next to them.
 `DOOM=0 samples/web/setup.sh` skips all of it; running the example then
 fails with a line that says so.
@@ -157,9 +184,13 @@ guest, so only the standard library and what monoruby vendors).
 ## Licenses
 
 Nothing of unkernel, DOOM Ruby or Freedoom is checked in: `setup.sh`
-downloads them. If you publish the generated site, note that `unkernel.wasm`
-is a Linux kernel (GPL-2.0), `glibc/` is LGPL and DOOM Ruby is GPL-2.0, so
-the page needs to say where their sources are, and that Freedoom's license
-(BSD, `COPYING.txt` in its release) asks for its copyright notice to go
-with the WAD. "Doom" is a trademark of id Software; no part of the original
-game's data is used.
+downloads them. The generated site hands them out, though, and
+`unkernel.wasm` is a Linux kernel with BusyBox (GPL-2.0), `glibc/` in the
+bundle is the build host's C library (LGPL) and DOOM Ruby is GPL-2.0, all
+of which ask that their license and a pointer to their source go with the
+binary, and Freedoom's license (BSD) that its copyright notice go with the
+WAD. So `setup.sh` writes `NOTICE.txt`, which names each part, its version
+(for the C library, the distribution package it was copied from), its
+license and where its source is, and puts the license texts under
+`licenses/`; the page links to it. "Doom" is a trademark of id Software; no
+part of the original game's data is used.
