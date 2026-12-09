@@ -3,7 +3,8 @@
 //   node samples/web/smoke.mjs [SITE_DIR | URL]
 //
 // Starts serve.mjs on a free port (or, given a URL, uses the site that is
-// already there), opens the page, runs each example with
+// already there), opens the page, checks that it became cross-origin
+// isolated and booted on several CPUs, runs each example with
 // the JIT and one again with --no-jit, and fails unless each exits 0
 // with some output (for an image: every row or a frame drawn, and not
 // blank). An example that takes keys runs without a keyboard, which the
@@ -45,10 +46,28 @@ try {
   const page = await browser.newPage();
   page.on("pageerror", (e) => console.log("page error:", String(e)));
   await page.goto(url);
-  await page.waitForFunction(() => window.monoruby?.ready || window.monoruby?.error, null, { timeout: 120_000 });
-  const error = await page.evaluate(() => window.monoruby.error);
-  if (error) throw new Error(`the page did not start: ${error}`);
+  // The page loads itself again once, through its service worker, to
+  // become cross-origin isolated: ask until an answer comes back.
+  let start = null;
+  for (const deadline = Date.now() + 120_000; !start && Date.now() < deadline; ) {
+    start = await page
+      .evaluate(() => {
+        const { ready, error, cpus, isolated } = window.monoruby ?? {};
+        return ready || error ? { error, cpus, isolated } : null;
+      })
+      .catch(() => null); // navigating
+    if (!start) await page.waitForTimeout(200);
+  }
+  if (!start) throw new Error("the page did not start in two minutes");
+  if (start.error) throw new Error(`the page did not start: ${start.error}`);
   console.log(await page.textContent("#status"));
+  // Chromium can always be isolated; a machine with fewer than four
+  // threads is given one CPU without it (`?cpus=1` asks for that too).
+  const threads = await page.evaluate(() => navigator.hardwareConcurrency);
+  if (!new URL(page.url()).searchParams.has("cpus") && threads >= 4 && !(start.isolated && start.cpus > 1)) {
+    failed++;
+    console.log(`FAILED: ${threads} threads, but the guest has ${start.cpus} CPU and the page is ${start.isolated ? "" : "not "}isolated`);
+  }
   await page.evaluate(() => { window.monoruby.noKeys = true; });
 
   const run = async (label) => {
