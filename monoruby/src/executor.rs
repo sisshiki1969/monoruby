@@ -2402,7 +2402,10 @@ impl Executor {
     /// here carries (CRuby's binding keeps its frame's cref): `None` when
     /// the frame has none (the top level, a method body).
     pub(crate) fn current_cref(&self) -> Option<Cref> {
-        self.lexical_class.last().and_then(|crefs| crefs.last()).copied()
+        self.lexical_class
+            .last()
+            .and_then(|crefs| crefs.last())
+            .copied()
     }
 
     /// Run *f* — the body of an `eval` with a Binding — under the cref
@@ -6451,7 +6454,11 @@ impl Executor {
             let outer = outer.move_frame_to_heap();
             self.rekey_promoted_deferrals();
             self.materialize_escaped_block_handlers(globals, outer, pc);
-            return Ok(Proc::from_outer(outer, fid, pc));
+            let mut proc = Proc::from_outer(outer, fid, pc);
+            // The block's cref, as near as it can be told: the one the
+            // block is materialized under (`Proc#binding`, #2436).
+            proc.set_cref(self.current_cref());
+            return Ok(proc);
         }
         // `to_proc` fallback (Method#to_proc, user classes with #to_proc,
         // ...).
@@ -6619,7 +6626,9 @@ impl Executor {
         let outer_lfp = self.cfp().lfp().move_frame_to_heap();
         self.rekey_promoted_deferrals();
         self.materialize_escaped_block_handlers(globals, outer_lfp, pc);
-        Proc::from_outer(outer_lfp, func_id, pc)
+        let mut proc = Proc::from_outer(outer_lfp, func_id, pc);
+        proc.set_cref(self.current_cref());
+        proc
     }
 
     /// A caller-relative (fixnum-encoded) block handler stored in a
@@ -7305,6 +7314,81 @@ pub(crate) struct Cref {
     /// `class_exec` / `instance_eval` / `instance_exec` push with
     /// `is_lexical = false`.
     pub(crate) is_lexical: bool,
+}
+
+/// A cref as an object with no room for a whole [`Cref`] keeps it
+/// (`ProcInner`): `Option<Option<Cref>>` in 16 bytes — `None` when none
+/// was recorded, `Some(None)` for a frame without a cref.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PackedCref {
+    receiver: Option<Value>,
+    class: Option<ClassId>,
+    /// 0: not recorded, 1: no cref, 2: a class, 3: a receiver.
+    tag: u8,
+    module_function: bool,
+    visibility: u8,
+    is_lexical: bool,
+}
+
+impl PackedCref {
+    pub(crate) const NOT_RECORDED: Self = Self {
+        receiver: None,
+        class: None,
+        tag: 0,
+        module_function: false,
+        visibility: 0,
+        is_lexical: false,
+    };
+
+    pub(crate) fn pack(cref: Option<Option<Cref>>) -> Self {
+        let Some(cref) = cref else {
+            return Self::NOT_RECORDED;
+        };
+        let Some(cref) = cref else {
+            return Self {
+                tag: 1,
+                ..Self::NOT_RECORDED
+            };
+        };
+        let (tag, class, receiver) = match cref.context {
+            DefinitionContext::Class(class) => (2, Some(class), None),
+            DefinitionContext::Receiver(receiver) => (3, None, Some(receiver)),
+        };
+        Self {
+            receiver,
+            class,
+            tag,
+            module_function: cref.module_function,
+            visibility: cref.visibility as u8,
+            is_lexical: cref.is_lexical,
+        }
+    }
+
+    pub(crate) fn unpack(self) -> Option<Option<Cref>> {
+        let context = match self.tag {
+            0 => return None,
+            1 => return Some(None),
+            2 => DefinitionContext::Class(self.class.unwrap()),
+            _ => DefinitionContext::Receiver(self.receiver.unwrap()),
+        };
+        let visibility = match self.visibility {
+            0 => Visibility::Public,
+            1 => Visibility::Protected,
+            2 => Visibility::Private,
+            _ => Visibility::Undefined,
+        };
+        Some(Some(Cref {
+            context,
+            module_function: self.module_function,
+            visibility,
+            is_lexical: self.is_lexical,
+        }))
+    }
+
+    /// The receiver an `instance_eval` cref holds, for the GC.
+    pub(crate) fn receiver(&self) -> Option<Value> {
+        self.receiver
+    }
 }
 
 /// A cref marks the receiver an `instance_eval` one holds.

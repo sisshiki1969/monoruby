@@ -823,7 +823,7 @@ mod tests {
     }
 
     /// Code evaluated against a Binding runs under the cref of the frame
-    /// the Binding was made in, not the caller's (#2429): a `def` there
+    /// the Binding was made in, not the caller's (#2429, #2436): a `def` there
     /// lands where the same `def` written at that point would.
     #[test]
     fn binding_eval_defines_in_the_bindings_cref() {
@@ -870,6 +870,30 @@ mod tests {
             b = o.instance_eval { binding }
             eval("K2 = 2", b)
             [Object.const_defined?(:K2), o.singleton_class.const_defined?(:K2, false)]
+            "#,
+        );
+        // `Proc#binding`: the cref the block was made under (#2436).
+        run_test_once(
+            r#"
+            class E; end
+            pr = E.class_eval { proc {} }
+            eval("def prm = 1", pr.binding)
+            class G; P = proc {}; end
+            eval("def gm = 1", G::P.binding)
+            o = Object.new
+            q = o.instance_eval { proc {} }
+            q.binding.eval("def om = 1")
+            def m(&b) = b
+            class G2; P = m { }; L = -> {}; end
+            eval("def g2m = 1", G2::P.binding)
+            eval("def g2l = 1", G2::L.binding)
+            $tp = proc {}
+            class D; eval("def dm = 1", $tp.binding); end
+            class J; private; P = proc {}; end
+            eval("def jm = 1", J::P.binding)
+            [E.instance_methods(false), G.instance_methods(false), o.singleton_methods,
+             G2.instance_methods(false).sort, D.instance_methods(false),
+             Object.private_method_defined?(:dm), J.private_instance_methods(false)]
             "#,
         );
         // Made and evaluated over and over (the JIT compiles the loop).

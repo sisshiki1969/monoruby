@@ -2752,6 +2752,7 @@
 67d9779ae7baebb23fd2e1f34232d6e2	0	$c = 0\n            def bump; $c += 1; self; end\n            defined
 67d9f8b69f6a016eade0a68a270498d3	" world"	s = "hello world"; s.bytesplice(0..4, "ABCDE", 0..-100); s
 68012a75455c8cbce0dde64787d1d483	[[198], ["hello world, this is"], ["hello world, this is the conte"], ["hello world, this is the conte"]]	class GCBuf\n              def to_str\n                GC.start\n     
+680dbda09ecf833147c96d7b3362508e	[[:prm], [:gm], [:om], [:g2l, :g2m], [], true, [:jm]]	class E; end\n            pr = E.class_eval { proc {} }\n            
 681e3c0d02b02a91a999281604e81c60	"Ruby"	"ruby".send(:sub, /./, "R")\n        
 681edfa207a4866583a4aa448e38ae18	[4, [:it2, 1], :mm, [:super, 1], :send, :fwd, [:iexec, 5], :outer, :slice]	class BrkFoo\n          def it; yield 1; :no; end\n          def it2(&b) 
 681fd3ccba5816796a6f87e5163660da	["US-ASCII", "US-ASCII", "US-ASCII"]	s = "abc".dup.force_encoding("US-ASCII")\n              s.rpartiti
