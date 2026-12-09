@@ -2,7 +2,7 @@ monoruby in the browser: what this site is made of
 ==================================================
 
 Built by samples/web/setup.sh of https://github.com/sisshiki1969/monoruby
-(commit 51f3121aa4f483197a88703459714ef74da29e74) on 2026-12-09.
+(commit f63d3e7b839b2ea69388091fcdfde42be427c72b) on 2026-12-09.
 Everything is a static file; the license texts are under licenses/.
 
 index.html, examples/
@@ -42,6 +42,10 @@ monoruby.bundle.gz
     Exception. Their sources are the source packages named in brackets,
     from the distribution's archive (for Ubuntu,
     https://launchpad.net/ubuntu/+source/<source package>/<version>).
+
+jitlog.bundle.gz
+    The same monoruby binary built with its `jit-log` feature (the
+    page's "JIT log"), from the same source under the same licenses.
 
 unkernel/
     unkernel 0.3.0-261207-8a09fc1, the npm package's browser files, unmodified
