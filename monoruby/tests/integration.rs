@@ -225,6 +225,7 @@ mod numbered_param;
 mod numeric_step_keywords;
 mod opt_case_huge_unit;
 mod outer_float_write_through;
+mod pack_bytes;
 mod pack_single_directive;
 mod pic_shared_target;
 mod predefined_gvar;
