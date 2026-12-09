@@ -50,7 +50,7 @@
   <p class="lede">
     The aarch64 Linux build of monoruby, interpreter and JIT compiler alike, runs here unmodified on
     <a href="https://github.com/pithings/unkernel">unkernel</a>: a Linux kernel compiled to WebAssembly
-    that emulates only the user program's CPU. Everything runs in this tab.
+    that emulates only the user program's CPU. Everything runs in this tab, on up to four CPUs.
   </p>
 
   <div class="bar">
@@ -112,6 +112,31 @@ puts format("%.3f s", clock - t)
   "Mandelbrot in color (image)": { file: "examples/mandelbrot_color.rb" },
   "aobench in color (image, takes a minute)": { file: "examples/aobench_color.rb" },
   "Doom (click the image, then use the keys)": { file: "examples/doom.rb", keys: true, mount: ["/opt/doom", "doom"] },
+  "Processes in parallel (fork)": `require "etc"
+
+def fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+cpus = Etc.nprocessors
+puts "#{cpus} CPU#{"s" if cpus > 1}"
+fib(20) # compiled before the fork: the children inherit the machine code
+
+t = clock
+fib(32)
+one = clock - t
+puts format("fib(32) here: %.2f s", one)
+
+n = [cpus, 2].max
+t = clock
+n.times.map { fork { fib(32) } }.each { |pid| Process.wait(pid) }
+all = clock - t
+puts format("in %d processes at once: %.2f s, %.1f times as fast as one after another", n, all, n * one / all)
+
+# Threads take turns instead: monoruby has a global VM lock, as CRuby has.
+t = clock
+n.times.map { Thread.new { fib(32) } }.each(&:join)
+puts format("in %d threads: %.2f s", n, clock - t)
+`,
   "Mandelbrot (text)": `40.times do |y|
   puts (0...78).map { |x|
     c = Complex((x - 54) / 30.0, (y - 20) / 16.0)
@@ -565,19 +590,65 @@ function sendKeys(canvas, stdin) {
   };
 }
 
-// What a test (smoke.mjs) reads: `ready`, `error`, and the last run. It
+// How many CPUs the guest gets: `?cpus=N`, or half the machine's threads,
+// at most four (more add little, and each costs memory and boot time).
+function wantedCpus() {
+  const asked = new URLSearchParams(location.search).get("cpus");
+  if (asked !== null) return Math.max(1, Math.floor(Number(asked)) || 1);
+  return Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+}
+
+// Several CPUs are several workers on one shared memory, which a browser
+// gives only to a cross-origin isolated page. That takes two response
+// headers; where the server does not send them (GitHub Pages cannot), a
+// service worker adds them (sw.js), and the page has to be loaded again
+// through it, once. True when the page is isolated; false when it cannot
+// be, in which case the guest runs on one CPU on this thread.
+async function isolate() {
+  const tried = "monoruby-isolating";
+  if (self.crossOriginIsolated) {
+    sessionStorage.removeItem(tried);
+    return true;
+  }
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return false;
+  if (sessionStorage.getItem(tried)) {
+    // Loaded through the service worker, and still not isolated.
+    sessionStorage.removeItem(tried);
+    return false;
+  }
+  try {
+    await navigator.serviceWorker.register("sw.js");
+    await navigator.serviceWorker.ready;
+  } catch {
+    return false;
+  }
+  sessionStorage.setItem(tried, "1");
+  location.reload();
+  return new Promise(() => {}); // the page is on its way out
+}
+
+// What a test (smoke.mjs) reads: `ready`, `error`, the CPUs the guest has
+// (and whether the page is cross-origin isolated), and the last run. It
 // sets `noKeys` to run an example that takes keys without a keyboard.
-const state = (window.monoruby = { ready: false, error: null, last: null });
+const state = (window.monoruby = { ready: false, error: null, last: null, cpus: 0, isolated: false });
 
 try {
   const support = await checkSupport();
   if (!support.ok) throw new Error(support.problems.join("; "));
+  const wanted = wantedCpus();
+  state.isolated = wanted > 1 && (await isolate());
   const started = performance.now();
   const tree = await fetchTree();
   const work = new MemoryFs();
   status("booting Linux…");
-  const vm = await createKernel({ mounts: { "/opt/monoruby": tree, "/work": work } });
+  // On several CPUs the kernel runs in workers, off this thread; on one,
+  // on this thread, as it must where the page is not isolated.
+  const vm = await createKernel({
+    ...(state.isolated ? { worker: true, cpus: wanted } : {}),
+    mounts: { "/opt/monoruby": tree, "/work": work },
+  });
   state.vm = vm;
+  state.cpus = vm.stats().cpus;
   let proc = null;
   let runs = 0;
   const mounted = new Set();
@@ -646,7 +717,7 @@ try {
   $("stop").onclick = () => proc?.kill("KILL");
 
   $("run").disabled = false;
-  status(`ready in ${seconds(performance.now() - started)}`);
+  status(`ready in ${seconds(performance.now() - started)}, ${state.cpus} CPU${state.cpus > 1 ? "s" : ""}`);
   state.ready = true;
 } catch (e) {
   status(`cannot start: ${e.message}`);
