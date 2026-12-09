@@ -4140,7 +4140,10 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
         if let Some(script) = script {
             tracepoint::script_compiled(vm, globals, script, binding.func_id())?;
         }
-        vm.invoke_binding(globals, binding.binding().unwrap())
+        let cref = binding.cref;
+        vm.with_binding_cref(cref, |vm| {
+            vm.invoke_binding(globals, binding.binding().unwrap())
+        })
     } else {
         crate::codegen::runtime::convert_frame_for_capture(vm, cfp, outer_cfp)?;
         let script = tracepoint::eval_script(globals, lfp.arg(0), &expr);

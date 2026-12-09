@@ -488,6 +488,7 @@ fn run_body(globals: &mut Globals, mut thread: Thread) {
         let inner = &mut *thread;
         debug_assert_eq!(inner.state(), ThreadState::Created);
         inner.native_tid = Some(super::current_kernel_tid());
+        super::set_initial_native_name(inner);
         // Killed / raised into before the body ran: dies unstarted, the
         // first queued interrupt deciding how (FIFO).
         match inner.pending.pop_front() {

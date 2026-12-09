@@ -32,7 +32,14 @@ pub struct BindingInner {
     binding_lfp: Option<Lfp>,
     outer_lfp: Lfp,
     pub(crate) pc: Option<BytecodePtr>,
+    /// The cref of the frame the Binding was made in, which code
+    /// evaluated against it runs under (`Executor::with_binding_cref`):
+    /// `Some(None)` for a frame with none (the top level, a method body),
+    /// `None` when it was not recorded.
+    pub(crate) cref: Option<Option<Cref>>,
 }
+
+const _: () = assert!(std::mem::size_of::<BindingInner>() <= 48);
 
 impl alloc::GC<RValue> for BindingInner {
     fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
@@ -40,6 +47,9 @@ impl alloc::GC<RValue> for BindingInner {
             binding.mark(alloc)
         } else {
             self.outer_lfp.mark(alloc)
+        }
+        if let Some(Some(cref)) = self.cref {
+            cref.mark(alloc);
         }
     }
 }
@@ -50,6 +60,7 @@ impl BindingInner {
             binding_lfp: None,
             outer_lfp,
             pc,
+            cref: None,
         }
     }
 

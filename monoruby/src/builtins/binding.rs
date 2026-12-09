@@ -142,7 +142,10 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
     if let Some(script) = script {
         super::tracepoint::script_compiled(vm, globals, script, binding.func_id())?;
     }
-    vm.invoke_binding(globals, binding.binding().unwrap())
+    let cref = binding.cref;
+    vm.with_binding_cref(cref, |vm| {
+        vm.invoke_binding(globals, binding.binding().unwrap())
+    })
 }
 
 #[monoruby_builtin]
@@ -817,6 +820,67 @@ mod tests {
         end
         "#,
         )
+    }
+
+    /// Code evaluated against a Binding runs under the cref of the frame
+    /// the Binding was made in, not the caller's (#2429): a `def` there
+    /// lands where the same `def` written at that point would.
+    #[test]
+    fn binding_eval_defines_in_the_bindings_cref() {
+        // `instance_eval { binding }`: singleton methods of the receiver
+        // (what Rack::Builder evaluates config.ru with).
+        run_test_once(
+            r#"
+            o = Object.new
+            b = o.instance_eval { binding }
+            eval("def quux = 5", b)
+            b.eval("def quux2 = 6")
+            [o.singleton_methods.sort, Object.private_method_defined?(:quux), o.quux + o.quux2]
+            "#,
+        );
+        // A class body's and a `class_eval` block's: that class.
+        run_test_once(
+            r#"
+            class C; B = binding; end
+            class E; end
+            bb = E.class_eval { binding }
+            eval("def cm = 1; K1 = 1", C::B)
+            eval("def em = 1", bb)
+            [C.instance_methods(false), C.const_defined?(:K1, false), E.instance_methods(false)]
+            "#,
+        );
+        // TOPLEVEL_BINDING: a private method of Object, wherever it is
+        // evaluated; a method body's: the method's cref.
+        run_test_once(
+            r#"
+            def meth = binding
+            class D
+              eval("def topm = 1", TOPLEVEL_BINDING)
+              eval("def fm = 1", meth)
+            end
+            [D.instance_methods(false), Object.private_method_defined?(:topm),
+             Object.method_defined?(:topm), Object.method_defined?(:fm)]
+            "#,
+        );
+        // A constant goes to the lexical scope, which `instance_eval`
+        // does not change.
+        run_test_once(
+            r#"
+            o = Object.new
+            b = o.instance_eval { binding }
+            eval("K2 = 2", b)
+            [Object.const_defined?(:K2), o.singleton_class.const_defined?(:K2, false)]
+            "#,
+        );
+        // Made and evaluated over and over (the JIT compiles the loop).
+        run_test(
+            r#"
+            o = Object.new
+            b = o.instance_eval { binding }
+            eval("def m1 = 7", b)
+            o.m1 + (o.instance_eval { binding }).eval("self.m1")
+            "#,
+        );
     }
 
     #[test]

@@ -680,9 +680,7 @@ impl alloc::GC<RValue> for Executor {
         // free it.
         for crefs in &self.lexical_class {
             for cref in crefs {
-                if let DefinitionContext::Receiver(v) = cref.context {
-                    v.mark(alloc);
-                }
+                cref.mark(alloc);
             }
         }
         // Pending error: `MonorubyErrKind` variants carry packed Values
@@ -1171,7 +1169,9 @@ impl Executor {
                 Lfp::heap_frame(globals.main_object, globals.store[fid].meta())
             });
         self.rekey_promoted_deferrals();
-        let binding = Value::new_binding(lfp, None);
+        let mut binding = Value::new_binding(lfp, None);
+        // The top level's cref: none, wherever it is evaluated.
+        binding.as_binding_inner_mut().cref = Some(None);
         globals.set_constant(OBJECT_CLASS, toplevel_binding_id(), binding);
         binding
     }
@@ -2396,6 +2396,35 @@ impl Executor {
         } else {
             false
         }
+    }
+
+    /// The cref of the current execution point, which a `Binding` made
+    /// here carries (CRuby's binding keeps its frame's cref): `None` when
+    /// the frame has none (the top level, a method body).
+    pub(crate) fn current_cref(&self) -> Option<Cref> {
+        self.lexical_class.last().and_then(|crefs| crefs.last()).copied()
+    }
+
+    /// Run *f* — the body of an `eval` with a Binding — under the cref
+    /// the Binding captured, in a cref frame of its own, so that a `def`,
+    /// a constant or a visibility toggle there acts on the Binding's
+    /// scope and not on the caller's (#2429): `binding` taken in an
+    /// `instance_eval` block defines singleton methods of its receiver,
+    /// `TOPLEVEL_BINDING` on Object wherever it is evaluated. A Binding
+    /// that captured no cref (`Proc#binding`, …) runs under the
+    /// caller's, as before.
+    pub(crate) fn with_binding_cref<R>(
+        &mut self,
+        cref: Option<Option<Cref>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(cref) = cref else {
+            return f(self);
+        };
+        self.lexical_class.push(cref.into_iter().collect());
+        let res = f(self);
+        self.lexical_class.pop();
+        res
     }
 
     /// Pop the cref pushed by `push_eval_cref`. Pass through the
@@ -6638,7 +6667,8 @@ impl Executor {
         // "eval with binding requires a Ruby method context" and
         // `Binding#local_variables` aborted the process on `as_iseq`.
         let lfp = self.cfp().prev().unwrap().nearest_ruby_frame().lfp();
-        let binding = Binding::from_outer(lfp, pc);
+        let mut binding = Binding::from_outer(lfp, pc);
+        binding.cref = Some(self.current_cref());
         self.rekey_promoted_deferrals();
         binding
     }
@@ -7255,7 +7285,7 @@ pub(crate) fn check_constant_visibility(
 
 /// The default definee context for `def`.
 #[derive(Clone, Copy, Debug)]
-enum DefinitionContext {
+pub(crate) enum DefinitionContext {
     /// A normal class/module context. `def` defines a method on this class.
     Class(ClassId),
     /// An `instance_eval`/`instance_exec` context. `def` defines a singleton method
@@ -7264,7 +7294,7 @@ enum DefinitionContext {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Cref {
+pub(crate) struct Cref {
     pub(crate) context: DefinitionContext,
     pub(crate) module_function: bool,
     pub(crate) visibility: Visibility,
@@ -7275,6 +7305,15 @@ struct Cref {
     /// `class_exec` / `instance_eval` / `instance_exec` push with
     /// `is_lexical = false`.
     pub(crate) is_lexical: bool,
+}
+
+/// A cref marks the receiver an `instance_eval` one holds.
+impl alloc::GC<RValue> for Cref {
+    fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
+        if let DefinitionContext::Receiver(v) = self.context {
+            v.mark(alloc);
+        }
+    }
 }
 
 impl Cref {
