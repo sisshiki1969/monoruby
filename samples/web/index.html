@@ -568,20 +568,23 @@ async function pump(stream, { className, canvas, onImage, to } = {}) {
 
 // The keys pressed on the image, as lines for a program's standard input:
 // "+KeyW" when a key goes down and "-KeyW" when it comes up, in the names
-// of KeyboardEvent.code. Returns what stops it.
+// of KeyboardEvent.code, and the time of the event. Returns what stops it.
 function sendKeys(canvas, stdin) {
   const writer = stdin.getWriter();
   const held = new Set();
-  const send = (line) => writer.write(line + "\n").catch(() => {});
+  // With each, when it happened, in milliseconds on this page's clock: a
+  // program that reads them a frame late can still tell how long a key
+  // was down.
+  const send = (line, at = performance.now()) => writer.write(`${line} ${at.toFixed(1)}\n`).catch(() => {});
   const down = (e) => {
     if (e.metaKey || e.altKey || e.code === "Tab" || /^F\d+$/.test(e.code)) return; // the browser's
     e.preventDefault();
-    if (!held.has(e.code)) send("+" + e.code);
+    if (!held.has(e.code)) send("+" + e.code, e.timeStamp);
     held.add(e.code);
   };
   const up = (e) => {
     e.preventDefault();
-    if (held.delete(e.code)) send("-" + e.code);
+    if (held.delete(e.code)) send("-" + e.code, e.timeStamp);
   };
   const release = () => {
     for (const code of held) send("-" + code);
