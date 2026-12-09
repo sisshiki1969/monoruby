@@ -7,7 +7,9 @@
 # OUT_DIR defaults to target/web (git-ignored). The script
 #   1. builds monoruby and its extensions for aarch64-unknown-linux-gnu
 #      (a cross build on any other host; bin/setup-aarch64-cross provides
-#      the toolchain),
+#      the toolchain), and unless JITLOG=0 a second binary with the
+#      `jit-log` feature, which the page fetches (a bundle of its own,
+#      jitlog.bundle.gz) and runs when its "JIT log" box is ticked,
 #   2. stages a relocatable tree in OUT_DIR/tree: the binary, the Ruby
 #      trees build.rs installed (builtins, stdlib, stubs), the extensions,
 #      and the shared libraries they need (glibc, libgcc), with a launcher,
@@ -54,8 +56,7 @@ if [ "$(uname -sm)" = "Linux aarch64" ]; then
   # Native: build.rs installs the extensions into the install root.
   cc=cc
   tool=
-  say "building monoruby (native aarch64)"
-  cargo build --release --bin monoruby
+  cross=
   bin="target/release/monoruby"
   ext="$root/ext"
 else
@@ -67,11 +68,25 @@ else
     echo "samples/web/setup.sh: rust target $target is not installed (run bin/setup-aarch64-cross)" >&2
     exit 1
   fi
-  say "building monoruby for $target"
-  cargo build --release --target "$target" --bin monoruby
+  cross="--target $target"
   bin="target/$target/release/monoruby"
   ext="target/$target/release"
 fi
+# The logging binary first, so that the plain one is what the target
+# directory (and, natively, the install root) is left with. Cargo keeps
+# both variants of the crate, so neither build redoes the other's work
+# the next time.
+mkdir -p "$out"
+rm -f "$out/monoruby-jit-log"
+if [ "${JITLOG:-1}" != 0 ]; then
+  say "building monoruby with the jit-log feature${cross:+ for $target}"
+  # shellcheck disable=SC2086
+  cargo build --release $cross --bin monoruby --features jit-log
+  cp "$bin" "$out/monoruby-jit-log"
+fi
+say "building monoruby${cross:+ for $target}"
+# shellcheck disable=SC2086
+cargo build --release $cross --bin monoruby
 need "${tool}readelf" "binutils"
 need "${tool}strip" "binutils"
 if [ ! -d "$root/builtins" ]; then
@@ -130,19 +145,31 @@ fi
 
 # The launcher. MONORUBY_INSTALL_ROOT, because the process's executable
 # is the loader, not bin/monoruby; an empty MONORUBY_LOAD_PATH, because
-# there is no host CRuby to probe for gems in the guest.
+# there is no host CRuby to probe for gems in the guest. MONORUBY_BINARY
+# names another build of the interpreter to run on this tree (the page's
+# "JIT log" one).
 cat > "$tree/monoruby" << 'LAUNCHER'
 #!/bin/sh
 root="$(cd "$(dirname "$0")" && pwd)"
 export MONORUBY_INSTALL_ROOT="$root"
 export MONORUBY_LOAD_PATH="${MONORUBY_LOAD_PATH-}"
-exec "$root/glibc/ld-linux-aarch64.so.1" --library-path "$root/glibc" "$root/bin/monoruby" "$@"
+exec "$root/glibc/ld-linux-aarch64.so.1" --library-path "$root/glibc" "${MONORUBY_BINARY:-$root/bin/monoruby}" "$@"
 LAUNCHER
 chmod +x "$tree/monoruby"
 
 # ---- 3. pack ----------------------------------------------------------
 say "packing $out/site/monoruby.bundle.gz"
 node "$here/pack.mjs" "$tree" "$out/site"
+# The logging build, alone in a bundle that only a run with "JIT log"
+# fetches: it shares everything else with the tree above.
+if [ -e "$out/monoruby-jit-log" ]; then
+  say "packing $out/site/jitlog.bundle.gz"
+  rm -rf "$out/jitlog"
+  mkdir -p "$out/jitlog"
+  cp "$out/monoruby-jit-log" "$out/jitlog/monoruby"
+  "${tool}strip" "$out/jitlog/monoruby"
+  node "$here/pack.mjs" "$out/jitlog" "$out/site" jitlog
+fi
 
 # ---- 4. the page and unkernel -----------------------------------------
 say "fetching unkernel@$unkernel from npm"
@@ -254,6 +281,16 @@ NOTICE
     Exception. Their sources are the source packages named in brackets,
     from the distribution's archive (for Ubuntu,
     https://launchpad.net/ubuntu/+source/<source package>/<version>).
+NOTICE
+  if [ -e "$out/site/jitlog.bundle.gz" ]; then
+    cat << NOTICE
+
+jitlog.bundle.gz
+    The same monoruby binary built with its \`jit-log\` feature (the
+    page's "JIT log"), from the same source under the same licenses.
+NOTICE
+  fi
+  cat << NOTICE
 
 unkernel/
     unkernel $unkernel, the npm package's browser files, unmodified

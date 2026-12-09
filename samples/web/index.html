@@ -31,6 +31,7 @@
   textarea { height: 300px; resize: vertical; border: 1px solid var(--line); background: var(--panel); color: var(--ink); white-space: pre; overflow: auto; }
   pre { min-height: 180px; max-height: 60vh; overflow: auto; background: var(--term-bg); color: var(--term-ink); white-space: pre-wrap; overflow-wrap: anywhere; }
   pre .err { color: var(--term-err); }
+  #log { min-height: 0; height: 40vh; margin-top: 10px; font-size: 12px; white-space: pre; overflow-wrap: normal; color: #b9c4d6; }
   canvas { display: block; max-width: 100%; height: auto; margin: 0 0 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; image-rendering: pixelated; }
   .screen { position: relative; width: fit-content; max-width: 100%; }
   .screen:has(canvas[hidden]), .screen:has(canvas:not([hidden])) + pre:empty { display: none; }
@@ -63,6 +64,7 @@
     <button id="run" class="primary" disabled>Run</button>
     <button id="stop" disabled>Stop</button>
     <label><input type="checkbox" id="nojit"> <code>--no-jit</code></label>
+    <label id="jitlog-box" hidden><input type="checkbox" id="jitlog"> JIT log</label>
     <span id="status" role="status" aria-live="polite">loading…</span>
   </div>
   <div class="screen">
@@ -70,11 +72,13 @@
     <output id="fps" hidden aria-label="Frames a second"></output>
   </div>
   <pre id="out" aria-label="Program output"></pre>
+  <pre id="log" hidden aria-label="JIT compiler log (standard error)"></pre>
 
   <footer>
     Each run starts a new <code>monoruby</code> process in the guest. Standard output that is a binary
     Netpbm image (<code>P4</code>, <code>P5</code>, <code>P6</code>) or a sequence of BMP images is drawn instead of printed;
-    the Doom example also gets the keys pressed on its image as lines on standard input. Expect a second of startup and
+    the Doom example also gets the keys pressed on its image as lines on standard input. With "JIT log" ticked, the program
+    runs on a build that logs every compilation to standard error as it happens, shown below the output. Expect a second of startup and
     roughly a tenth to a twentieth of native speed: the JIT's aarch64 code is itself translated to
     WebAssembly. Needs a browser with WebAssembly JSPI (Chrome or Edge 137+, Firefox 153+, Safari 27+).
   </footer>
@@ -254,14 +258,25 @@ async function fetchTree(name = "monoruby") {
   return fs;
 }
 
-// Append text to the output.
-function print(text, className) {
+// Append text to the output, or to another pane. A pane keeps the last
+// megabyte or so: the JIT log of a long run is much longer.
+const PANE_LIMIT = 1 << 20;
+function print(text, className, pane = $("out")) {
   if (!text) return;
   const span = document.createElement("span");
   if (className) span.className = className;
   span.textContent = text;
-  $("out").append(span);
-  $("out").scrollTop = $("out").scrollHeight;
+  pane.append(span);
+  pane.shown = (pane.shown ?? 0) + text.length;
+  while (pane.shown > PANE_LIMIT && pane.firstChild !== span) {
+    pane.shown -= pane.firstChild.textContent.length;
+    pane.firstChild.remove();
+  }
+  pane.scrollTop = pane.scrollHeight;
+}
+function clear(pane) {
+  pane.textContent = "";
+  pane.shown = 0;
 }
 
 // A binary Netpbm image (P4 bitmap, P5 greymap, P6 pixmap) arriving in
@@ -501,11 +516,11 @@ class BmpFrames {
   }
 }
 
-// Read a stream to its end: text is appended to the output as it
-// arrives; with `canvas`, a Netpbm image or BMP images are drawn there
-// instead, and what drew them is returned (and given to `onImage` as
-// soon as it is known).
-async function pump(stream, { className, canvas, onImage } = {}) {
+// Read a stream to its end: text is appended to the output (or the pane
+// `to`) as it arrives; with `canvas`, a Netpbm image or BMP images are
+// drawn there instead, and what drew them is returned (and given to
+// `onImage` as soon as it is known).
+async function pump(stream, { className, canvas, onImage, to } = {}) {
   const decoder = new TextDecoder();
   let head = new Uint8Array(0); // until there is enough to tell an image
   let image = null;
@@ -540,14 +555,14 @@ async function pump(stream, { className, canvas, onImage } = {}) {
         onImage?.(null);
       }
     }
-    if (!image) print(decoder.decode(value, { stream: true }), className);
+    if (!image) print(decoder.decode(value, { stream: true }), className, to);
   }
   if (image && !image.header) {
     // The stream ended inside what looked like a header.
     head = image.bytes.subarray(0, image.length);
     image = null;
   }
-  print(decoder.decode(head), className);
+  print(decoder.decode(head), className, to);
   return image;
 }
 
@@ -652,11 +667,17 @@ try {
   let proc = null;
   let runs = 0;
   const mounted = new Set();
+  const JITLOG = "/opt/monoruby-jit-log";
 
   $("run").onclick = async () => {
     $("run").disabled = true;
     $("stop").disabled = false;
-    $("out").textContent = "";
+    // With "JIT log", the build that reports every compilation on
+    // standard error, which then has a pane of its own.
+    const logging = $("jitlog").checked;
+    clear($("out"));
+    clear($("log"));
+    $("log").hidden = !logging;
     $("image").hidden = true;
     await shown;
     const example = EXAMPLES[$("example").value];
@@ -678,9 +699,20 @@ try {
         await vm.mount(path, tree);
         mounted.add(path);
       }
+      // The logging build is fetched when first asked for, and run on
+      // the same tree (the launcher takes MONORUBY_BINARY).
+      const env = {};
+      if (logging) {
+        if (!mounted.has(JITLOG)) {
+          const tree = await fetchTree("jitlog");
+          await vm.mount(JITLOG, tree);
+          mounted.add(JITLOG);
+        }
+        env.MONORUBY_BINARY = `${JITLOG}/monoruby`;
+      }
       began = performance.now();
       status("running…");
-      proc = await vm.spawn("/opt/monoruby/monoruby", args, { pty: false, user: "root", cwd: `/work${cwd}` });
+      proc = await vm.spawn("/opt/monoruby/monoruby", args, { pty: false, user: "root", cwd: `/work${cwd}`, env });
       // With no keyboard to send, `gets` reads end of file.
       if (example.keys && !state.noKeys) stopKeys = sendKeys($("image"), proc.stdin);
       else await proc.stdin.close();
@@ -695,14 +727,14 @@ try {
       }, 500);
       const [drawn] = await Promise.all([
         pump(proc.stdout, { canvas: $("image"), onImage: (image) => { frames = image; } }),
-        pump(proc.stderr, { className: "err" }),
+        pump(proc.stderr, logging ? { to: $("log") } : { className: "err" }),
       ]);
       const end = await proc.ended;
       const image = drawn?.summary ?? null;
       const how = end.type === "exit" ? `exit ${end.code}` : `${end.type}${end.signal ? " " + end.signal : ""}`;
       const what = image ? `, ${image.name} image ${image.width} × ${image.height}${image.frames > 1 ? `, ${image.frames} frames` : ""}` : "";
       status(`${how} in ${seconds(performance.now() - began)}${what}`);
-      state.last = { end, output: $("out").textContent, image, ms: performance.now() - began };
+      state.last = { end, output: $("out").textContent, log: $("log").textContent, image, ms: performance.now() - began };
     } catch (e) {
       status(`failed: ${e.message}`);
       state.last = { error: String(e) };
@@ -715,6 +747,8 @@ try {
     $("stop").disabled = true;
   };
   $("stop").onclick = () => proc?.kill("KILL");
+  // setup.sh leaves the logging build out with JITLOG=0.
+  fetch("jitlog.index.json", { method: "HEAD" }).then((found) => { $("jitlog-box").hidden = !found.ok; }, () => {});
 
   $("run").disabled = false;
   status(`ready in ${seconds(performance.now() - started)}, ${state.cpus} CPU${state.cpus > 1 ? "s" : ""}`);
