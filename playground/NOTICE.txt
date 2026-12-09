@@ -2,7 +2,7 @@ monoruby in the browser: what this site is made of
 ==================================================
 
 Built by samples/web/setup.sh of https://github.com/sisshiki1969/monoruby
-(commit f63d3e7b839b2ea69388091fcdfde42be427c72b) on 2026-12-09.
+(commit 37f79e751d7e2bf436f28469245256393b4913b0) on 2026-12-09.
 Everything is a static file; the license texts are under licenses/.
 
 index.html, examples/
