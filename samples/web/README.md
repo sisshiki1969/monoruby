@@ -35,6 +35,7 @@ about 41 MB (31 MB without Doom; the two bundles are gzipped already):
 | File | |
 | --- | --- |
 | `index.html` | [the page](index.html): an editor with examples, Run / Stop, the output |
+| `sw.js` | [a service worker](sw.js) that makes the page cross-origin isolated ([Several CPUs](#several-cpus)) |
 | `monoruby.bundle.gz`, `monoruby.index.json` | the monoruby tree as one gzipped file plus an index ([pack.mjs](pack.mjs)): 39 MB, 14 MB packed |
 | `unkernel/` | unkernel's browser SDK and `unkernel.wasm`, the kernel |
 | `examples/` | the longer examples, [this directory's](examples) |
@@ -46,7 +47,8 @@ headers; [serve.mjs](serve.mjs) is one with nothing to install. The browser
 needs WebAssembly JSPI: Chrome or Edge 137+, Firefox 153+, Safari 27+.
 
 [smoke.mjs](smoke.mjs) runs every example of the page in headless Chromium
-and fails unless each exits 0 (it needs the `playwright` package; about
+and fails unless each exits 0, and unless the page got several CPUs where
+the machine has four threads (it needs the `playwright` package; about
 three minutes, most of them aobench). Given a URL instead of a directory,
 it tests a site that is already served:
 
@@ -68,12 +70,14 @@ up to date: it is not rebuilt on every push, since each build adds about
 15 MB to that branch's history. A pull request that touches `samples/web/`
 gets the build and the smoke test without the publishing step.
 
-GitHub Pages serves the files as they are, which is all the page needs. Two
-details: the branch has a `.nojekyll` file at its root, without which Pages
-drops `unkernel/_chunks/` (Jekyll ignores names that start with `_`), and
+GitHub Pages serves the files as they are, which is all the page needs.
+Three details: the branch has a `.nojekyll` file at its root, without which
+Pages drops `unkernel/_chunks/` (Jekyll ignores names that start with `_`);
 the bundles are gzipped by `pack.mjs` and inflated by the page
 (`DecompressionStream`), because a static host compresses text and
-JavaScript but not a file of no type it knows.
+JavaScript but not a file of no type it knows; and the headers that
+several CPUs need, which Pages cannot be told to send, come from a service
+worker (next section).
 
 ## How it works
 
@@ -125,6 +129,29 @@ pressed while the image has the focus arrive on it as lines: `+KeyW` when a
 key goes down and `-KeyW` when it comes up, in the names of the browser's
 `KeyboardEvent.code`.
 
+### Several CPUs
+
+unkernel can boot its SMP kernel on several CPUs, each a WebAssembly
+instance in a worker of its own on one shared memory, and the page asks for
+half the machine's threads, at most four (`?cpus=N` asks for N; `?cpus=1`
+is the kernel on the page's own thread, as before). Shared memory is given
+only to a cross-origin isolated page, which takes two response headers
+(`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy:
+require-corp`), so the page registers [sw.js](sw.js), a service worker
+that adds them to every response within its directory, and loads itself
+once more through it. The first visit therefore loads twice, before
+anything large is fetched. Where that fails (no service workers, a private
+window that refuses them), the page runs on one CPU.
+
+What several CPUs buy is processes: the "Processes in parallel" example
+forks one `fib(32)` per CPU, and in headless Chromium four of them took
+0.51 s on four CPUs against 1.57 s on one (2026-12-09, a 4-vCPU machine).
+Ruby threads do not gain, since monoruby has a global VM lock as CRuby
+has: four threads take as long as four runs one after another, on one CPU
+or four. A single process pays a little for the SMP kernel (a run of the
+"Hello" example went from 2.9 s to 3.5 s), and the kernel no longer shares
+the page's thread, so the page stays responsive while a program runs.
+
 ### Doom
 
 Those two together are enough of a display and a keyboard for
@@ -135,7 +162,12 @@ front end for this page instead, about 200 lines: it reads the key lines,
 hands the engine one `Ticcmd` per tic at 35 tics a second, and writes each
 320 × 240 frame as an 8-bit BMP (`framebuffer.pack("C*")` behind a header
 that carries the WAD's palette). There is no sound, menu, automap or
-intermission screen; a finished level goes straight to the next.
+intermission screen; a finished level goes straight to the next. The front
+end also replaces one method of the engine, the monsters' sight check: the
+engine's is flat (only walls and closed doors block it), so a monster in a
+pit saw, and shot, a player whom the edge of the floor above hid from it,
+and the player was hit by nothing in view. The replacement follows floor
+and ceiling heights the way the original game's `P_CheckSight` does.
 
 `setup.sh` fetches the engine from GitHub at a pinned commit
 (`DOOM_COMMIT`) and the levels and graphics from the

@@ -150,7 +150,7 @@ npm install --silent --no-save --no-package-lock --prefix "$out/npm" "unkernel@$
 dist="$out/npm/node_modules/unkernel/dist"
 mkdir -p "$out/site/unkernel"
 cp -R "$dist/web.mjs" "$dist/_chunks" "$dist/unkernel.wasm" "$out/site/unkernel/"
-cp "$here/index.html" "$out/site/index.html"
+cp "$here/index.html" "$here/sw.js" "$out/site/"
 # The examples the page fetches.
 mkdir -p "$out/site/examples"
 cp "$here"/examples/*.rb "$out/site/examples/"

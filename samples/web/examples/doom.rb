@@ -36,6 +36,62 @@ $LOAD_PATH.unshift File.join(home, "lib")
   platform/window_logic
 ].each { |file| require "doom/#{file}" }
 
+# The engine's sight check is flat: a wall or a closed door blocks it, a
+# difference in height never does, so a monster down in a pit sees, and
+# shoots, a player whom the edge of the floor hides from it (and it from
+# the player: being shot by nothing in view). This one also follows the
+# heights, as the original game's P_CheckSight does: looking from the
+# monster's eyes, every step in a floor or a ceiling on the way narrows
+# the range of slopes that is still open, and when nothing of the target
+# is left in it, the target is out of sight.
+module SightWithHeight
+  BODY = 56.0       # how tall the target is
+  EYE = BODY * 0.75 # where the looker's eyes are
+
+  def has_line_of_sight?(x1, y1, x2, y2)
+    from = @map.sector_at(x1, y1)
+    to = @map.sector_at(x2, y2)
+    return super unless from && to
+
+    eye = from.floor_height + EYE
+    bottom = to.floor_height - eye # slopes: heights over the whole distance
+    top = bottom + BODY
+    dx = x2 - x1
+    dy = y2 - y1
+    @map.linedefs.each do |line|
+      a = @map.vertices[line.v1]
+      b = @map.vertices[line.v2]
+      ex = b.x - a.x
+      ey = b.y - a.y
+      denom = (dx * ey) - (dy * ex)
+      next if denom.abs < 0.001
+
+      along = (((a.x - x1) * ey) - ((a.y - y1) * ex)).to_f / denom # of the sight line
+      across = (((a.x - x1) * dy) - ((a.y - y1) * dx)).to_f / denom # of the wall
+      next unless along > 0.0 && along < 1.0 && across >= 0.0 && across <= 1.0
+      return false if line.sidedef_left == 0xFFFF
+
+      front = @map.sectors[@map.sidedefs[line.sidedef_right].sector]
+      back = @map.sectors[@map.sidedefs[line.sidedef_left].sector]
+      floor = [front.floor_height, back.floor_height].max
+      ceiling = [front.ceiling_height, back.ceiling_height].min
+      return false if ceiling - floor < 1
+
+      if front.floor_height != back.floor_height
+        slope = (floor - eye) / along
+        bottom = slope if slope > bottom
+      end
+      if front.ceiling_height != back.ceiling_height
+        slope = (ceiling - eye) / along
+        top = slope if slope < top
+      end
+      return false if top <= bottom
+    end
+    true
+  end
+end
+Doom::Game::MonsterAI.prepend(SightWithHeight)
+
 class Front
   WIDTH = Doom::Render::SCREEN_WIDTH
   HEIGHT = Doom::Render::SCREEN_HEIGHT
