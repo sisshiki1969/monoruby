@@ -1,0 +1,140 @@
+name: web playground
+
+# The browser demo of samples/web (monoruby for aarch64 Linux on unkernel,
+# a Linux kernel compiled to WebAssembly), built and published as
+# https://sisshiki1969.github.io/monoruby/playground/
+#
+# It is not rebuilt on every push: each build is a new 14 MB bundle in the
+# gh-pages branch's history. It runs when the demo itself changes, and by
+# hand (`gh workflow run web.yml`) to bring the published monoruby up to
+# date. A pull request that touches the demo gets the build and the smoke
+# test, not the publishing job.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - "samples/web/**"
+      - ".github/workflows/web.yml"
+  pull_request:
+    paths:
+      - "samples/web/**"
+      - ".github/workflows/web.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    # A native arm64 runner: the site carries the aarch64 Linux build, so
+    # there is no cross toolchain to set up, and the tree gets the system's
+    # OpenSSL, which a cross build has none of.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+
+      - name: Neutralise the cross-compile config on native arm64
+        # `.cargo/config.toml` pins this triple to the x86-64-host cross
+        # linker and a qemu runner; here it is the host (see gc-stress.yml).
+        run: |
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=env" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build the site
+        run: samples/web/setup.sh "$RUNNER_TEMP/web"
+
+      - name: Show what it carries
+        run: |
+          cat "$RUNNER_TEMP/web/site/NOTICE.txt"
+          du -ah "$RUNNER_TEMP/web/site" | sort -k2
+
+      - name: Run every example in headless Chromium
+        run: |
+          npm install --silent --no-save --no-package-lock --prefix "$RUNNER_TEMP/playwright" playwright
+          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/playwright/node_modules" node samples/web/smoke.mjs "$RUNNER_TEMP/web/site"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: ${{ runner.temp }}/web/site
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: site
+
+      - name: Publish to gh-pages /playground/
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          test -f site/index.html
+          test -f site/unkernel/_chunks/core.mjs
+
+          GH_PAGES_DIR="$RUNNER_TEMP/gh-pages"
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+
+          if git ls-remote --exit-code --heads "$REPO_URL" gh-pages > /dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "$REPO_URL" "$GH_PAGES_DIR"
+          else
+            mkdir -p "$GH_PAGES_DIR"
+            git -C "$GH_PAGES_DIR" init -b gh-pages
+            git -C "$GH_PAGES_DIR" remote add origin "$REPO_URL"
+          fi
+
+          rm -rf "$GH_PAGES_DIR/playground"
+          cp -r site "$GH_PAGES_DIR/playground"
+          # Without this file at the root, Pages runs the branch through
+          # Jekyll, which drops names that start with "_": unkernel/_chunks/.
+          # Nothing else on the branch is Jekyll input.
+          touch "$GH_PAGES_DIR/.nojekyll"
+
+          cd "$GH_PAGES_DIR"
+          git add -A playground .nojekyll
+          if git diff --cached --quiet; then
+            echo "No playground changes to publish."
+            exit 0
+          fi
+          git commit -m "playground: publish from ${GITHUB_SHA}"
+
+          # The docs, bench and spec workflows push to gh-pages too:
+          # rebase and retry on a race.
+          for i in 0 1 2 3 4; do
+            if git push -u origin gh-pages; then
+              echo "Published: https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/playground/"
+              exit 0
+            fi
+            git pull --rebase origin gh-pages || true
+            sleep $((2 ** i))
+          done
+          echo "could not push to gh-pages" >&2
+          exit 1
