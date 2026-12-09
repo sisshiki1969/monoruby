@@ -1,0 +1,657 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>monoruby in the browser</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1c1a; --muted: #6b6860; --line: #d9d6cc;
+    --accent: #b3261e; --accent-ink: #ffffff; --term-bg: #17181c; --term-ink: #e8e6df; --term-err: #f0a8a0;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #131417; --panel: #1b1c21; --ink: #ecebe6; --muted: #a09d94; --line: #33353d; --accent: #e5625a; --accent-ink: #17181c; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 20px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .lede { color: var(--muted); margin: 0 0 20px; max-width: 70ch; }
+  .lede a { color: inherit; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin: 10px 0; }
+  label { color: var(--muted); font-size: 14px; }
+  select, button { font: inherit; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 6px 12px; }
+  button { cursor: pointer; min-width: 76px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  textarea, pre { width: 100%; margin: 0; border-radius: 8px; font: 13.5px/1.5 var(--mono); padding: 14px 16px; tab-size: 2; }
+  textarea { height: 300px; resize: vertical; border: 1px solid var(--line); background: var(--panel); color: var(--ink); white-space: pre; overflow: auto; }
+  pre { min-height: 180px; max-height: 60vh; overflow: auto; background: var(--term-bg); color: var(--term-ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre .err { color: var(--term-err); }
+  canvas { display: block; max-width: 100%; height: auto; margin: 0 0 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; image-rendering: pixelated; }
+  .screen { position: relative; width: fit-content; max-width: 100%; }
+  .screen:has(canvas[hidden]), .screen:has(canvas:not([hidden])) + pre:empty { display: none; }
+  #fps { position: absolute; top: 9px; right: 9px; padding: 1px 8px; border-radius: 5px; background: rgb(0 0 0 / 0.65); color: #fff;
+         font: 13px/1.5 var(--mono); font-variant-numeric: tabular-nums; pointer-events: none; }
+  canvas.keys { cursor: pointer; }
+  canvas.keys:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #status { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; margin-left: auto; text-align: right; }
+  footer { color: var(--muted); font-size: 13px; margin-top: 22px; max-width: 80ch; }
+  footer + footer { margin-top: 10px; }
+  footer a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>monoruby in the browser</h1>
+  <p class="lede">
+    The aarch64 Linux build of monoruby, interpreter and JIT compiler alike, runs here unmodified on
+    <a href="https://github.com/pithings/unkernel">unkernel</a>: a Linux kernel compiled to WebAssembly
+    that emulates only the user program's CPU. Everything runs in this tab.
+  </p>
+
+  <div class="bar">
+    <label for="example">Example</label>
+    <select id="example"></select>
+  </div>
+  <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Ruby program"></textarea>
+
+  <div class="bar">
+    <button id="run" class="primary" disabled>Run</button>
+    <button id="stop" disabled>Stop</button>
+    <label><input type="checkbox" id="nojit"> <code>--no-jit</code></label>
+    <span id="status" role="status" aria-live="polite">loading…</span>
+  </div>
+  <div class="screen">
+    <canvas id="image" hidden tabindex="-1" aria-label="Image the program wrote to standard output"></canvas>
+    <output id="fps" hidden aria-label="Frames a second"></output>
+  </div>
+  <pre id="out" aria-label="Program output"></pre>
+
+  <footer>
+    Each run starts a new <code>monoruby</code> process in the guest. Standard output that is a binary
+    Netpbm image (<code>P4</code>, <code>P5</code>, <code>P6</code>) or a sequence of BMP images is drawn instead of printed;
+    the Doom example also gets the keys pressed on its image as lines on standard input. Expect a second of startup and
+    roughly a tenth to a twentieth of native speed: the JIT's aarch64 code is itself translated to
+    WebAssembly. Needs a browser with WebAssembly JSPI (Chrome or Edge 137+, Firefox 153+, Safari 27+).
+  </footer>
+  <footer>
+    <a href="https://github.com/sisshiki1969/monoruby">monoruby</a> is MIT or Apache-2.0; this page is
+    <a href="https://github.com/sisshiki1969/monoruby/tree/master/samples/web">samples/web</a> of its repository.
+    What else it downloads (the Linux kernel and BusyBox inside unkernel, the GNU C library, and for the Doom example
+    DOOM Ruby and Freedoom), under which licenses and where the source of each is:
+    <a href="NOTICE.txt">NOTICE.txt</a>.
+  </footer>
+</main>
+
+<script type="module">
+import { checkSupport, createKernel, MemoryFs } from "./unkernel/web.mjs";
+
+// An example is its source, or `{ file }` for one that is a file of the
+// site, which setup.sh copies from examples/. With
+// `keys`, standard input stays open and carries the keys pressed on the
+// image; `mount` is a second bundle ([guest path, name]) the program
+// needs, fetched when it first runs.
+const EXAMPLES = {
+  "Hello": `puts RUBY_DESCRIPTION
+puts "#{RUBY_PLATFORM}, #{\`uname -sr\`.chomp}"
+puts "pid #{Process.pid}, #{Dir.pwd}"
+`,
+  "fib (JIT on and off)": `def fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+t = clock
+puts "fib(30) = #{fib(30)}"
+puts format("%.3f s", clock - t)
+# Tick --no-jit and run again to compare.
+`,
+  "Mandelbrot in color (image)": { file: "examples/mandelbrot_color.rb" },
+  "aobench in color (image, takes a minute)": { file: "examples/aobench_color.rb" },
+  "Doom (click the image, then use the keys)": { file: "examples/doom.rb", keys: true, mount: ["/opt/doom", "doom"] },
+  "Mandelbrot (text)": `40.times do |y|
+  puts (0...78).map { |x|
+    c = Complex((x - 54) / 30.0, (y - 20) / 16.0)
+    z = 0i
+    n = 0
+    n += 1 while z.abs2 < 4 && n < 60 && (z = z * z + c)
+    " .:-=+*#%@"[n * 9 / 60]
+  }.join
+end
+`,
+  "Standard library": `require "json"
+require "yaml"
+require "set"
+require "digest"
+require "time"
+
+data = { "name" => "monoruby", "tiers" => %w[vm jit], "now" => Time.now.utc.iso8601 }
+puts JSON.pretty_generate(data)
+puts data.to_yaml
+puts Digest::SHA256.hexdigest("monoruby")
+puts Set[3, 1, 2].sort.inspect
+`,
+  "Threads, fibers, fork": `queue = Queue.new
+workers = 3.times.map do |i|
+  Thread.new { 3.times { |n| queue << "thread #{i}: #{n}"; sleep 0.01 } }
+end
+workers.each(&:join)
+puts queue.size.times.map { queue.pop }.sort
+
+fib = Enumerator.new { |y| a, b = 0, 1; loop { y << a; a, b = b, a + b } }
+puts fib.lazy.select(&:even?).first(8).inspect
+
+pid = fork { puts "child #{Process.pid} of #{Process.ppid}"; exit 7 }
+Process.wait(pid)
+puts "parent #{Process.pid} saw exit status #{$?.exitstatus}"
+`,
+};
+
+const $ = (id) => document.getElementById(id);
+const status = (text) => { $("status").textContent = text; };
+const seconds = (ms) => (ms / 1000).toFixed(2) + " s";
+
+// Put the selected example in the editor. `shown` settles once it is
+// there, which Run waits for.
+const fetched = new Map();
+function source(name) {
+  const example = EXAMPLES[name];
+  if (typeof example === "string") return Promise.resolve(example);
+  if (!fetched.has(name)) {
+    const load = async () => {
+      const res = await fetch(example.file);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.text();
+    };
+    fetched.set(name, load().catch((e) => {
+      fetched.delete(name);
+      return `# cannot load ${example.file}: ${e.message}\n`;
+    }));
+  }
+  return fetched.get(name);
+}
+let shown = Promise.resolve();
+function show() {
+  const name = $("example").value;
+  shown = source(name).then((text) => {
+    if ($("example").value === name) $("code").value = text;
+  });
+}
+for (const name of Object.keys(EXAMPLES)) $("example").add(new Option(name));
+$("example").onchange = show;
+show();
+
+// A tree as setup.sh packed it, one gzipped blob and an index into it:
+// monoruby's, or what an example needs next to it.
+async function fetchTree(name = "monoruby") {
+  const listing = await fetch(`${name}.index.json`);
+  if (!listing.ok) throw new Error(`${name}.index.json: HTTP ${listing.status}`);
+  const index = await listing.json();
+  const res = await fetch(`${name}.bundle.gz`);
+  if (!res.ok) throw new Error(`${name}.bundle.gz: HTTP ${res.status}`);
+  const total = index.files.reduce((n, f) => Math.max(n, f[1] + f[2]), 0);
+  const bytes = new Uint8Array(total);
+  // A server that sends the file with `Content-Encoding: gzip` has the
+  // browser inflate it; the first two bytes tell which it was.
+  const reader = res.body.getReader();
+  const first = await reader.read();
+  const packed = !first.done && first.value[0] === 0x1f && first.value[1] === 0x8b;
+  const raw = new ReadableStream({
+    start(controller) {
+      if (!first.done) controller.enqueue(first.value);
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+  const mb = (n) => (n / 2 ** 20).toFixed(0);
+  let got = 0;
+  for (const inflated = (packed ? raw.pipeThrough(new DecompressionStream("gzip")) : raw).getReader(); ; ) {
+    const { done, value } = await inflated.read();
+    if (done) break;
+    if (got + value.length > total) throw new Error(`${name}.bundle.gz is longer than its index says`);
+    bytes.set(value, got);
+    got += value.length;
+    status(`downloading ${name}… ${mb(got)} / ${mb(total)} MB`);
+  }
+  if (got !== total) throw new Error(`${name}.bundle.gz ends after ${got} of ${total} bytes`);
+  const fs = new MemoryFs();
+  for (const [path, offset, size, mode] of index.files) {
+    fs.writeFile("/" + path, bytes.subarray(offset, offset + size), { mode });
+  }
+  for (const [path, target] of index.links) fs.writeLink("/" + path, target);
+  return fs;
+}
+
+// Append text to the output.
+function print(text, className) {
+  if (!text) return;
+  const span = document.createElement("span");
+  if (className) span.className = className;
+  span.textContent = text;
+  $("out").append(span);
+  $("out").scrollTop = $("out").scrollHeight;
+}
+
+// A binary Netpbm image (P4 bitmap, P5 greymap, P6 pixmap) arriving in
+// pieces, drawn on the canvas row by row as its bytes come in.
+class NetpbmImage {
+  static NAMES = { P4: "PBM", P5: "PGM", P6: "PPM" };
+
+  // Whether `bytes` start such an image; null while there are too few.
+  static starts(bytes) {
+    if (bytes.length < 3) return null;
+    return bytes[0] === 0x50 && bytes[1] >= 0x34 && bytes[1] <= 0x36 && " \t\r\n".includes(String.fromCharCode(bytes[2]));
+  }
+
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.bytes = new Uint8Array(1 << 16);
+    this.length = 0;
+    this.header = null; // { format, width, height, maxval, offset, rowBytes }
+    this.rows = 0; // rows drawn so far
+    this.error = null; // why this is not an image after all
+  }
+
+  get summary() {
+    if (!this.header) return null;
+    const { format, width, height } = this.header;
+    return { format, name: NetpbmImage.NAMES[format], width, height, rows: this.rows };
+  }
+
+  push(chunk) {
+    if (this.error) return;
+    if (this.length + chunk.length > this.bytes.length) {
+      const grown = new Uint8Array(Math.max(this.bytes.length * 2, this.length + chunk.length));
+      grown.set(this.bytes.subarray(0, this.length));
+      this.bytes = grown;
+    }
+    this.bytes.set(chunk, this.length);
+    this.length += chunk.length;
+    if (!this.header && !this.readHeader()) return;
+    this.draw();
+  }
+
+  // The header: the magic number, then width, height and (but for P4) the
+  // maximum value, separated by white space and "#" comments, then one
+  // white-space byte. False while it is still incomplete.
+  readHeader() {
+    const format = String.fromCharCode(this.bytes[0], this.bytes[1]);
+    const fields = [];
+    let at = 2;
+    while (fields.length < (format === "P4" ? 2 : 3)) {
+      for (;;) {
+        if (at >= this.length) return false;
+        const c = this.bytes[at];
+        if (c === 0x23) { // "#": to the end of the line
+          while (at < this.length && this.bytes[at] !== 0x0a) at++;
+        } else if (c === 0x20 || (c >= 0x09 && c <= 0x0d)) {
+          at++;
+        } else {
+          break;
+        }
+      }
+      let digits = "";
+      while (at < this.length && this.bytes[at] >= 0x30 && this.bytes[at] <= 0x39) digits += String.fromCharCode(this.bytes[at++]);
+      if (at >= this.length) return false; // the number may go on
+      if (!digits) return this.fail("not a Netpbm header");
+      fields.push(Number(digits));
+    }
+    const [width, height, maxval = 1] = fields;
+    if (!(width > 0 && height > 0 && width * height <= 1 << 24)) return this.fail(`unsupported image size ${width} x ${height}`);
+    if (maxval < 1 || maxval > 255) return this.fail(`unsupported maximum value ${maxval}`);
+    const rowBytes = format === "P4" ? Math.ceil(width / 8) : format === "P5" ? width : width * 3;
+    this.header = { format, width, height, maxval, offset: at + 1, rowBytes };
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.canvas.style.width = "";
+    this.canvas.hidden = false;
+    this.context = this.canvas.getContext("2d");
+    this.context.clearRect(0, 0, width, height);
+    return true;
+  }
+
+  fail(message) {
+    this.error = message;
+    return false;
+  }
+
+  // Draw the rows that are complete and not drawn yet.
+  draw() {
+    const { format, width, height, maxval, offset, rowBytes } = this.header;
+    const complete = Math.min(height, Math.floor((this.length - offset) / rowBytes));
+    if (complete <= this.rows) return;
+    const pixels = this.context.createImageData(width, complete - this.rows);
+    const data = pixels.data;
+    let out = 0;
+    for (let y = this.rows; y < complete; y++) {
+      const row = offset + y * rowBytes;
+      for (let x = 0; x < width; x++, out += 4) {
+        let r, g, b;
+        if (format === "P4") {
+          r = g = b = (this.bytes[row + (x >> 3)] >> (7 - (x & 7))) & 1 ? 0 : 255; // a set bit is black
+        } else if (format === "P5") {
+          r = g = b = (this.bytes[row + x] * 255) / maxval;
+        } else {
+          r = (this.bytes[row + 3 * x] * 255) / maxval;
+          g = (this.bytes[row + 3 * x + 1] * 255) / maxval;
+          b = (this.bytes[row + 3 * x + 2] * 255) / maxval;
+        }
+        data[out] = r;
+        data[out + 1] = g;
+        data[out + 2] = b;
+        data[out + 3] = 255;
+      }
+    }
+    this.context.putImageData(pixels, 0, this.rows);
+    this.rows = complete;
+  }
+}
+
+// Uncompressed BMP images (8 bits a pixel with a palette, 24 or 32
+// without) one after another: each is drawn over the last when its
+// bytes are complete, so a program that keeps writing them is animated.
+class BmpFrames {
+  // Whether `bytes` start such an image; null while there are too few.
+  static starts(bytes) {
+    if (bytes.length < 2) return null;
+    if (bytes[0] !== 0x42 || bytes[1] !== 0x4d) return false;
+    if (bytes.length < 18) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return view.getUint32(6, true) === 0 && [40, 52, 56, 108, 124].includes(view.getUint32(14, true));
+  }
+
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.bytes = new Uint8Array(1 << 17);
+    this.length = 0;
+    this.header = null; // of the frame drawn last: { width, height }
+    this.frames = 0;
+    this.times = []; // when the frames of the last two seconds were drawn
+    this.error = null; // why the first image cannot be drawn: it is text then
+    this.broken = false; // a later image cannot: what follows is dropped
+  }
+
+  get summary() {
+    if (!this.header) return null;
+    return { format: "BMP", name: "BMP", ...this.header, frames: this.frames };
+  }
+
+  push(chunk) {
+    if (this.error || this.broken) return;
+    if (this.length + chunk.length > this.bytes.length) {
+      const grown = new Uint8Array(Math.max(this.bytes.length * 2, this.length + chunk.length));
+      grown.set(this.bytes.subarray(0, this.length));
+      this.bytes = grown;
+    }
+    this.bytes.set(chunk, this.length);
+    this.length += chunk.length;
+    let at = 0;
+    for (;;) {
+      const frame = this.parse(at);
+      if (frame === null) break; // incomplete
+      if (!frame) {
+        if (this.frames) this.broken = true;
+        else this.error = "not a BMP this page draws";
+        return;
+      }
+      // Behind already? Then only the newest complete frame is worth drawing.
+      if (!this.parse(frame.end)) this.draw(frame);
+      this.frames++;
+      this.header = { width: frame.width, height: frame.height };
+      at = frame.end;
+    }
+    this.bytes.copyWithin(0, at, this.length);
+    this.length -= at;
+  }
+
+  // The image starting at `at`: null while its bytes are incomplete, false
+  // if it is not one this draws.
+  parse(at) {
+    const have = this.length - at;
+    if (have < 54) return have > 0 && BmpFrames.starts(this.bytes.subarray(at, this.length)) === false ? false : null;
+    const view = new DataView(this.bytes.buffer, at, have);
+    if (view.getUint16(0, true) !== 0x4d42) return false;
+    const pixels = view.getUint32(10, true);
+    const info = view.getUint32(14, true);
+    const width = view.getInt32(18, true);
+    const signed = view.getInt32(22, true);
+    const height = Math.abs(signed);
+    const bits = view.getUint16(28, true);
+    const compression = view.getUint32(30, true);
+    if (compression !== 0 || ![8, 24, 32].includes(bits)) return false;
+    if (!(width > 0 && height > 0 && width * height <= 1 << 24)) return false;
+    const stride = ((bits * width + 31) >> 5) << 2;
+    const colors = bits === 8 ? view.getUint32(46, true) || 256 : 0;
+    const palette = 14 + info;
+    if (colors > 256 || pixels < palette + colors * 4) return false;
+    const end = pixels + stride * height;
+    if (have < end) return null;
+    return { at, end: at + end, width, height, bits, stride, colors, palette: at + palette, pixels: at + pixels, topDown: signed < 0 };
+  }
+
+  // Frames drawn a second, over the last two seconds; null before the
+  // second frame and once they have stopped coming.
+  rate(now = performance.now()) {
+    const times = this.times;
+    while (times.length && times[0] < now - 2000) times.shift();
+    return times.length < 2 ? null : ((times.length - 1) * 1000) / (times.at(-1) - times[0]);
+  }
+
+  draw(frame) {
+    const { width, height, bits, stride } = frame;
+    this.times.push(performance.now());
+    if (this.canvas.width !== width || this.canvas.height !== height || !this.image) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+      this.canvas.style.width = width < 480 ? `${width * 2}px` : ""; // a 320-pixel screen is small today
+      this.context = this.canvas.getContext("2d");
+      this.image = this.context.createImageData(width, height);
+      this.rgba = new Uint32Array(this.image.data.buffer);
+    }
+    this.canvas.hidden = false;
+    const bytes = this.bytes;
+    const rgba = this.rgba; // little-endian words: 0xAABBGGRR
+    const lookup = new Uint32Array(256);
+    for (let i = 0, p = frame.palette; i < frame.colors; i++, p += 4) {
+      lookup[i] = 0xff000000 | (bytes[p] << 16) | (bytes[p + 1] << 8) | bytes[p + 2];
+    }
+    for (let y = 0; y < height; y++) {
+      let from = frame.pixels + (frame.topDown ? y : height - 1 - y) * stride;
+      let to = y * width;
+      if (bits === 8) {
+        for (let x = 0; x < width; x++) rgba[to++] = lookup[bytes[from++]];
+      } else {
+        const step = bits >> 3;
+        for (let x = 0; x < width; x++, from += step) rgba[to++] = 0xff000000 | (bytes[from] << 16) | (bytes[from + 1] << 8) | bytes[from + 2];
+      }
+    }
+    this.context.putImageData(this.image, 0, 0);
+  }
+}
+
+// Read a stream to its end: text is appended to the output as it
+// arrives; with `canvas`, a Netpbm image or BMP images are drawn there
+// instead, and what drew them is returned (and given to `onImage` as
+// soon as it is known).
+async function pump(stream, { className, canvas, onImage } = {}) {
+  const decoder = new TextDecoder();
+  let head = new Uint8Array(0); // until there is enough to tell an image
+  let image = null;
+  let decided = !canvas;
+  for (const reader = stream.getReader(); ; ) {
+    let { done, value } = await reader.read();
+    if (done) break;
+    if (!decided) {
+      const joined = new Uint8Array(head.length + value.length);
+      joined.set(head);
+      joined.set(value, head.length);
+      const kinds = [NetpbmImage, BmpFrames].map((kind) => [kind, kind.starts(joined)]);
+      const kind = kinds.find(([, starts]) => starts)?.[0];
+      if (!kind && kinds.some(([, starts]) => starts === null)) {
+        head = joined;
+        continue;
+      }
+      decided = true;
+      head = new Uint8Array(0);
+      value = joined;
+      if (kind) {
+        image = new kind(canvas);
+        onImage?.(image);
+      }
+    }
+    if (image) {
+      image.push(value);
+      if (image.error) {
+        // Text after all ("P4 is a format"): print what was held back.
+        value = image.bytes.subarray(0, image.length);
+        image = null;
+        onImage?.(null);
+      }
+    }
+    if (!image) print(decoder.decode(value, { stream: true }), className);
+  }
+  if (image && !image.header) {
+    // The stream ended inside what looked like a header.
+    head = image.bytes.subarray(0, image.length);
+    image = null;
+  }
+  print(decoder.decode(head), className);
+  return image;
+}
+
+// The keys pressed on the image, as lines for a program's standard input:
+// "+KeyW" when a key goes down and "-KeyW" when it comes up, in the names
+// of KeyboardEvent.code. Returns what stops it.
+function sendKeys(canvas, stdin) {
+  const writer = stdin.getWriter();
+  const held = new Set();
+  const send = (line) => writer.write(line + "\n").catch(() => {});
+  const down = (e) => {
+    if (e.metaKey || e.altKey || e.code === "Tab" || /^F\d+$/.test(e.code)) return; // the browser's
+    e.preventDefault();
+    if (!held.has(e.code)) send("+" + e.code);
+    held.add(e.code);
+  };
+  const up = (e) => {
+    e.preventDefault();
+    if (held.delete(e.code)) send("-" + e.code);
+  };
+  const release = () => {
+    for (const code of held) send("-" + code);
+    held.clear();
+  };
+  const focus = () => canvas.focus();
+  canvas.tabIndex = 0;
+  canvas.classList.add("keys");
+  canvas.addEventListener("keydown", down);
+  canvas.addEventListener("keyup", up);
+  canvas.addEventListener("blur", release);
+  canvas.addEventListener("click", focus);
+  return () => {
+    canvas.removeEventListener("keydown", down);
+    canvas.removeEventListener("keyup", up);
+    canvas.removeEventListener("blur", release);
+    canvas.removeEventListener("click", focus);
+    canvas.classList.remove("keys");
+    canvas.tabIndex = -1;
+    writer.close().catch(() => {});
+  };
+}
+
+// What a test (smoke.mjs) reads: `ready`, `error`, and the last run. It
+// sets `noKeys` to run an example that takes keys without a keyboard.
+const state = (window.monoruby = { ready: false, error: null, last: null });
+
+try {
+  const support = await checkSupport();
+  if (!support.ok) throw new Error(support.problems.join("; "));
+  const started = performance.now();
+  const tree = await fetchTree();
+  const work = new MemoryFs();
+  status("booting Linux…");
+  const vm = await createKernel({ mounts: { "/opt/monoruby": tree, "/work": work } });
+  state.vm = vm;
+  let proc = null;
+  let runs = 0;
+  const mounted = new Set();
+
+  $("run").onclick = async () => {
+    $("run").disabled = true;
+    $("stop").disabled = false;
+    $("out").textContent = "";
+    $("image").hidden = true;
+    await shown;
+    const example = EXAMPLES[$("example").value];
+    // A directory per run: the guest caches a file's size and content for
+    // up to a second, so a rewritten /work/main.rb could be read stale.
+    if (runs) work.rm(`/${runs}`, { recursive: true, force: true });
+    const cwd = `/${++runs}`;
+    work.writeFile(`${cwd}/main.rb`, $("code").value);
+    const args = [...($("nojit").checked ? ["--no-jit"] : []), "main.rb"];
+    let began = performance.now();
+    let stopKeys = null;
+    let ticker = null;
+    try {
+      if (example.mount && !mounted.has(example.mount[0])) {
+        const [path, name] = example.mount;
+        const tree = await fetchTree(name).catch((e) => {
+          throw new Error(`no ${name}.bundle.gz to mount at ${path} (${e.message}); setup.sh leaves it out with ${name.toUpperCase()}=0`);
+        });
+        await vm.mount(path, tree);
+        mounted.add(path);
+      }
+      began = performance.now();
+      status("running…");
+      proc = await vm.spawn("/opt/monoruby/monoruby", args, { pty: false, user: "root", cwd: `/work${cwd}` });
+      // With no keyboard to send, `gets` reads end of file.
+      if (example.keys && !state.noKeys) stopKeys = sendKeys($("image"), proc.stdin);
+      else await proc.stdin.close();
+      // While frames arrive, say how fast, on the image and in the status.
+      let frames = null;
+      ticker = setInterval(() => {
+        const rate = frames?.rate?.();
+        $("fps").hidden = rate == null;
+        if (rate == null) return;
+        $("fps").textContent = `${rate.toFixed(1)} fps`;
+        status(`running… frame ${frames.frames}, ${rate.toFixed(1)} fps`);
+      }, 500);
+      const [drawn] = await Promise.all([
+        pump(proc.stdout, { canvas: $("image"), onImage: (image) => { frames = image; } }),
+        pump(proc.stderr, { className: "err" }),
+      ]);
+      const end = await proc.ended;
+      const image = drawn?.summary ?? null;
+      const how = end.type === "exit" ? `exit ${end.code}` : `${end.type}${end.signal ? " " + end.signal : ""}`;
+      const what = image ? `, ${image.name} image ${image.width} × ${image.height}${image.frames > 1 ? `, ${image.frames} frames` : ""}` : "";
+      status(`${how} in ${seconds(performance.now() - began)}${what}`);
+      state.last = { end, output: $("out").textContent, image, ms: performance.now() - began };
+    } catch (e) {
+      status(`failed: ${e.message}`);
+      state.last = { error: String(e) };
+    }
+    clearInterval(ticker);
+    $("fps").hidden = true;
+    stopKeys?.();
+    proc = null;
+    $("run").disabled = false;
+    $("stop").disabled = true;
+  };
+  $("stop").onclick = () => proc?.kill("KILL");
+
+  $("run").disabled = false;
+  status(`ready in ${seconds(performance.now() - started)}`);
+  state.ready = true;
+} catch (e) {
+  status(`cannot start: ${e.message}`);
+  state.error = String(e.stack ?? e);
+}
+</script>
+</body>
+</html>

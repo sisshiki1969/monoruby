@@ -1,0 +1,64 @@
+monoruby in the browser: what this site is made of
+==================================================
+
+Built by samples/web/setup.sh of https://github.com/sisshiki1969/monoruby
+(commit 869475ab7a03d79344d13e9ad5a83cbfc195a5b8) on 2026-12-09.
+Everything is a static file; the license texts are under licenses/.
+
+index.html, examples/
+    The page and its examples, part of monoruby (below). The aobench
+    example is a color variant of aobench by Syoyo Fujita
+    (https://github.com/syoyo/aobench), as its header says.
+
+monoruby.bundle.gz
+    monoruby 0.3.0 for aarch64 Linux: the binary, its extensions and the
+    Ruby files it loads. MIT OR Apache-2.0 (licenses/monoruby/).
+    Source: https://github.com/sisshiki1969/monoruby at the commit above.
+    The tree is what `cargo install` installs. It includes the standard
+    library and default gems of CRuby 4.0.9 (Ruby License or
+    BSD-2-Clause; monoruby/vendor/ and monoruby_capi/ext/ in the source),
+    and its extensions link the C libraries the repository vendors or
+    Cargo.lock names (Onigmo, prism, libxml2, libxslt, SQLite, zlib, zstd
+    and others, all under permissive licenses that are in their sources).
+
+    glibc/ in the bundle holds the shared libraries the binary needs,
+    copied unmodified from the machine that built the site. The file,
+    the package it came from (source package and version in brackets),
+    and where that package's copyright file is here:
+
+        libgcc_s.so.1              libgcc-s1 14.2.0-4ubuntu2~24.04.1 [gcc-14 14.2.0-4ubuntu2~24.04.1]
+        libm.so.6                  libc6 2.39-0ubuntu8.12 [glibc 2.39-0ubuntu8.12]
+        libc.so.6                  libc6 2.39-0ubuntu8.12 [glibc 2.39-0ubuntu8.12]
+        ld-linux-aarch64.so.1      libc6 2.39-0ubuntu8.12 [glibc 2.39-0ubuntu8.12]
+        libssl.so.3                libssl3t64 3.0.13-0ubuntu3.16 [openssl 3.0.13-0ubuntu3.16]
+        libcrypto.so.3             libssl3t64 3.0.13-0ubuntu3.16 [openssl 3.0.13-0ubuntu3.16]
+
+        licenses/packages/libgcc-s1.copyright
+        licenses/packages/libc6.copyright
+        licenses/packages/libssl3t64.copyright
+
+    The C library is the GNU C Library, LGPL-2.1-or-later; libgcc_s is
+    GCC's runtime, GPL-3.0-or-later with the GCC Runtime Library
+    Exception. Their sources are the source packages named in brackets,
+    from the distribution's archive (for Ubuntu,
+    https://launchpad.net/ubuntu/+source/<source package>/<version>).
+
+unkernel/
+    unkernel 0.3.0-261207-8a09fc1, the npm package's browser files, unmodified
+    (https://www.npmjs.com/package/unkernel). Its SDK is MIT; unkernel.wasm
+    is the Linux kernel with unkernel's patches and a BusyBox userland,
+    GPL-2.0. licenses/unkernel/ has the package's LICENSE (the GPL's
+    text), LICENSE-MIT and THIRD-PARTY.md, which lists every part and its
+    source. The source of all of it, and how it is built:
+    https://github.com/pithings/unkernel
+
+doom.bundle.gz
+    What the Doom example runs, both unmodified:
+    DOOM Ruby, a port of the Doom engine to Ruby by Chris Hasinski,
+    GPL-2.0 (licenses/doom/LICENSE-doom-ruby). Source:
+    https://github.com/khasinski/doom at commit 89c9252980663a00b6f12484ccb4cb559ac79e17
+    Freedoom 0.13.0, the levels and graphics (freedoom1.wad),
+    BSD-3-Clause (licenses/doom/COPYING-freedoom.txt). Source:
+    https://github.com/freedoom/freedoom at tag v0.13.0
+    Doom is a registered trademark of id Software; this site is not
+    affiliated with it.
