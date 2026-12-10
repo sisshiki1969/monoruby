@@ -250,9 +250,11 @@ fn des_crypt(password: &[u8], salt: &[u8]) -> Option<String> {
 #[monoruby_builtin]
 fn crypt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
-    let password = self_.expect_bytes(&globals.store)?.to_vec();
-    // `#to_str` is honoured on the salt, and only on the salt.
+    // `#to_str` is honoured on the salt, and only on the salt — before
+    // the password is read, as `rb_str_crypt` does: the conversion may
+    // change the receiver (#2442).
     let salt_inner = lfp.arg(0).coerce_to_rstring(vm, globals)?;
+    let password = self_.expect_bytes(&globals.store)?.to_vec();
     // `mustnot_wchar`: the C `crypt` reads bytes, so a wide-character
     // encoding on either side is refused before anything else.
     for enc in [self_.as_rstring_inner().encoding(), salt_inner.encoding()] {

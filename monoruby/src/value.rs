@@ -1100,6 +1100,21 @@ impl Value {
         vm: &mut Executor,
         globals: &mut Globals,
     ) -> Result<()> {
+        self.warn_chilled_mutation_at(vm, globals, None)
+    }
+
+    ///
+    /// [`warn_chilled_mutation`](Self::warn_chilled_mutation) with the
+    /// warning's `file:line` given, for a mutation the runtime makes on
+    /// behalf of a Ruby frame whose pc it cannot read (`def s.m`). `None`
+    /// attributes it to the running frame, as `caller` sees it.
+    ///
+    pub(crate) fn warn_chilled_mutation_at(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        at: Option<String>,
+    ) -> Result<()> {
         // A chilled string that was later `freeze`d raises FrozenError
         // without the chilled warning (CRuby behaves the same).
         if self.is_chilled() && !self.is_frozen() {
@@ -1107,9 +1122,9 @@ impl Value {
             let origin = string_origin(self.id());
             self.clear_chilled();
             if literal_born {
-                emit_chilled_literal_mutation_warning(vm, globals, origin)?;
+                emit_chilled_literal_mutation_warning(vm, globals, origin, at)?;
             } else {
-                emit_chilled_string_mutation_warning(vm, globals, *self)?;
+                emit_chilled_string_mutation_warning(vm, globals, *self, at)?;
             }
         }
         Ok(())
@@ -1246,6 +1261,18 @@ impl Value {
                 && let Some(origin) = string_origin(val.id())
             {
                 record_string_origin(v.id(), origin);
+            }
+        } else if debug_frozen_string_log()
+            && let Some(template) = val.try_array_ty()
+            && let Some(copy) = v.try_array_ty()
+        {
+            // The chilled String elements of an all-literal Array.
+            for (t, c) in template.iter().zip(copy.iter()) {
+                if t.is_chilled_literal()
+                    && let Some(origin) = string_origin(t.id())
+                {
+                    record_string_origin(c.id(), origin);
+                }
             }
         }
         v
@@ -2247,43 +2274,75 @@ pub(crate) fn emit_chilled_literal_mutation_warning(
     vm: &mut Executor,
     globals: &mut Globals,
     origin: Option<String>,
+    at: Option<String>,
 ) -> Result<()> {
     if !globals.warning_category_enabled(WarningCategory::Deprecated) {
         return Ok(());
     }
-    let msg = if debug_frozen_string_log() {
-        let mut msg = "warning: literal string will be frozen in the future\n".to_string();
-        if let Some(origin) = origin {
-            msg.push_str(&format!("{origin}: warning: the string was created here\n"));
-        }
-        msg
+    if debug_frozen_string_log() {
+        let detail = origin.map(|origin| format!("{origin}: info: the string was created here"));
+        warn_deprecated_here(
+            vm,
+            globals,
+            "literal string will be frozen in the future",
+            detail,
+            at,
+        )
     } else {
-        "warning: literal string will be frozen in the future \
-         (run with --debug-frozen-string-literal for more information)\n"
-            .to_string()
-    };
-    let stderr = globals
-        .get_gvar(IdentId::get_id("$stderr"))
-        .unwrap_or(Value::nil());
-    if stderr.is_nil() {
+        warn_deprecated_here(
+            vm,
+            globals,
+            "literal string will be frozen in the future \
+             (run with --debug-frozen-string-literal for more information)",
+            None,
+            at,
+        )
+    }
+}
+
+///
+/// CRuby's `rb_category_warn(RB_WARN_CATEGORY_DEPRECATED, ...)` from
+/// the runtime: `file:line: warning: msg` (the Ruby frame running, or the
+/// call site of the builtin that is running), with an optional second
+/// line, through `Kernel#warn(category: :deprecated)` so `$VERBOSE`,
+/// `Warning[:deprecated]` and a `Warning.warn` override all apply
+/// (#2441).
+///
+fn warn_deprecated_here(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    msg: &str,
+    detail: Option<String>,
+    at: Option<String>,
+) -> Result<()> {
+    let main = globals.main_object;
+    if let Some(at) = at {
+        let mut msg = format!("{at}: warning: {msg}");
+        if let Some(detail) = detail {
+            msg.push('\n');
+            msg.push_str(&detail);
+        }
+        return vm.warn_deprecated(globals, &msg);
+    }
+    let helper = IdentId::get_id("__warn_deprecated_here");
+    // Silent during bootstrap, before the helper is defined: the
+    // interpreter's own files make no chilled strings.
+    if globals.store.check_method(main, helper).is_none() {
         return Ok(());
     }
-    vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("write"),
-        stderr,
-        &[Value::string(msg)],
-        None,
-        None,
-    )?;
+    let mut args = vec![Value::string_from_str(msg)];
+    if let Some(detail) = detail {
+        args.push(Value::string(detail));
+    }
+    vm.invoke_method_inner(globals, helper, main, &args, None, None)?;
     Ok(())
 }
 
 ///
 /// Emit the CRuby-compatible deprecation warning for mutating a chilled
 /// string (one returned by `Symbol#to_s`). Gated by `Warning[:deprecated]`;
-/// writes to Ruby-level `$stderr` so that mspec's `complain` matcher can
-/// capture it. The chilled flag should be cleared on the caller *before*
+/// goes through `Warning.warn`, whose default writes to Ruby-level
+/// `$stderr`, so that mspec's `complain` matcher can capture it. The chilled flag should be cleared on the caller *before*
 /// invoking this helper so that failing tests still leave the string in a
 /// consistent state.
 ///
@@ -2291,6 +2350,7 @@ pub(crate) fn emit_chilled_string_mutation_warning(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
+    at: Option<String>,
 ) -> Result<()> {
     if !globals.warning_category_enabled(WarningCategory::Deprecated) {
         return Ok(());
@@ -2322,25 +2382,10 @@ pub(crate) fn emit_chilled_string_mutation_warning(
         None => return Ok(()),
     };
     let msg = format!(
-        "warning: string returned by {}.to_s will be frozen in the future\n",
+        "string returned by {}.to_s will be frozen in the future",
         inspect_symbol(sym, globals.store.inspect_escape())
     );
-    let stderr = globals
-        .get_gvar(IdentId::get_id("$stderr"))
-        .unwrap_or(Value::nil());
-    if stderr.is_nil() {
-        return Ok(());
-    }
-    let msg_val = Value::string(msg);
-    vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("write"),
-        stderr,
-        &[msg_val],
-        None,
-        None,
-    )?;
-    Ok(())
+    warn_deprecated_here(vm, globals, &msg, None, at)
 }
 
 ///

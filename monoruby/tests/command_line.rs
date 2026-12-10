@@ -362,6 +362,59 @@ fn frozen_string_literal_flag_leaves_startup_files_alone() {
     assert_eq!(out, "[false, false]\n[]\nfalse\n");
 }
 
+/// `--debug-frozen-string-literal`: a chilled-string mutation warning
+/// names where the mutation happened and, on a second line, where the
+/// literal was created, an Array literal's elements and a `def s.m` on
+/// one included, and goes to `Warning.warn` as one `:deprecated` message
+/// (#2440, #2441). The expected text is CRuby 4.0.9's.
+#[test]
+fn debug_frozen_string_literal_names_both_sites() {
+    let script = write_temp(
+        "cli_debug_fsl.rb",
+        r#"a = ["x", "y"]
+a[1] << "q"
+s = "lit"
+s << "z"
+t = :sym.to_s
+t << "w"
+5.times { |i| b = ["p", "q"]; b[0] << "r" if i == 2 }
+module Warning
+  def self.warn(m, category: nil) = $stdout.print([m, category].inspect, "\n")
+end
+u = "v"
+u << "w"
+w = "d"
+def w.m; end
+"#,
+    );
+    let path = script.to_str().unwrap();
+    let out = run(monoruby().args(["-W:deprecated", "--debug-frozen-string-literal", path]));
+    let f = "cli_debug_fsl.rb";
+    let stderr = String::from_utf8_lossy(&out.stderr).replace(path, f);
+    let stdout = String::from_utf8_lossy(&out.stdout).replace(path, f);
+    assert_eq!(
+        stderr,
+        format!(
+            "{f}:2: warning: literal string will be frozen in the future\n\
+             {f}:1: info: the string was created here\n\
+             {f}:4: warning: literal string will be frozen in the future\n\
+             {f}:3: info: the string was created here\n\
+             {f}:6: warning: string returned by :sym.to_s will be frozen in the future\n\
+             {f}:7: warning: literal string will be frozen in the future\n\
+             {f}:7: info: the string was created here\n"
+        )
+    );
+    assert_eq!(
+        stdout,
+        format!(
+            "[\"{f}:12: warning: literal string will be frozen in the future\\n\
+             {f}:11: info: the string was created here\\n\", :deprecated]\n\
+             [\"{f}:14: warning: literal string will be frozen in the future\\n\
+             {f}:13: info: the string was created here\\n\", :deprecated]\n"
+        )
+    );
+}
+
 #[test]
 fn backtrace_limit_truncates_report() {
     let script = write_temp(

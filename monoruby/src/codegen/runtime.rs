@@ -3389,9 +3389,21 @@ pub(super) extern "C" fn singleton_define_method(
     }
     // `def s.m` gives `s` a singleton class, which CRuby counts as a
     // mutation of a chilled String.
+    // The `def` line is the new method's own first line: this frame's pc
+    // is not readable from here.
     let mut recv = obj;
     if recv.is_rstring().is_some()
-        && let Err(err) = recv.warn_chilled_mutation(vm, globals)
+        && let Err(err) = {
+            let at = globals.store[func].is_iseq().map(|iseq| {
+                let info = &globals.store[iseq];
+                format!(
+                    "{}:{}",
+                    info.sourceinfo.file_name(),
+                    info.sourceinfo.get_line(&info.loc)
+                )
+            });
+            recv.warn_chilled_mutation_at(vm, globals, at)
+        }
     {
         vm.set_error(err);
         return None;
