@@ -107,16 +107,18 @@ pub(in crate::codegen::jitgen) struct GpRegFile {
     age: [u64; GP_ALLOC_LEN],
     /// FIFO clock for victim selection.
     clock: u64,
-    /// The loop pin (see [`LoopPin`]), when this block lies in a loop that
-    /// keeps one of its locals in a register across its blocks.
-    pin: Option<LoopPin>,
+    /// The loop pins (see [`LoopPin`]), when this block lies in a loop that
+    /// keeps some of its locals in registers across its blocks. Pin `k`
+    /// lives in `PIN_REGS[k]`.
+    pins: Pins,
 }
 
 /// A local an innermost loop keeps in a fixed register across the loop's
 /// blocks, so that reading it costs no reload at each block entry.
 ///
 /// The register is taken out of the allocatable set for the whole loop (it
-/// is never a victim and never computed into), and holds a **clean** copy:
+/// is never a victim and never computed into, except as the pinned local's
+/// own register), and holds a **clean** copy:
 /// `valid` says the register equals the slot's current (boxed) value. It is
 /// invalidated by a redefinition of the slot and by every full flush (the
 /// operation that follows may clobber the caller-saved registers), and
@@ -127,6 +129,13 @@ pub(in crate::codegen::jitgen) struct GpRegFile {
 /// It is not part of the state's identity (`PartialEq` / `Hash`): the
 /// loop fixpoint and the memo compare abstract states, and the pin only
 /// changes which register a read finds the value in.
+///
+/// A loop has up to [`MAX_PINS`] pins. With two, only two registers stay
+/// allocatable, fewer than an op with two loaded operands and a distinct
+/// result needs: an allocation that finds no register then *drops* the
+/// last pin for the rest of the block (`GpRegFile::drop_last_pin`), its
+/// register joining the allocatable set. The next block of the loop gets
+/// the pin back through the edge's reload (`AbstractFrame::bridge_pin`).
 #[derive(Clone, Copy, Debug)]
 pub(in crate::codegen::jitgen) struct LoopPin {
     pub reg: GP,
@@ -134,9 +143,18 @@ pub(in crate::codegen::jitgen) struct LoopPin {
     pub valid: bool,
 }
 
-/// The register a loop pin lives in: the last of the allocatable set, the
-/// one `find_free` hands out last.
-pub(in crate::codegen::jitgen) const PIN_REG: GP = GP::R11;
+/// The most locals one loop pins.
+pub(in crate::codegen::jitgen) const MAX_PINS: usize = 2;
+
+/// The registers the loop pins live in, in pin order: the last of the
+/// allocatable set, the ones `find_free` hands out last.
+pub(in crate::codegen::jitgen) const PIN_REGS: [GP; MAX_PINS] = [GP::R11, GP::R10];
+
+/// The pins of a register file, pin `k` in `PIN_REGS[k]`.
+pub(in crate::codegen::jitgen) type Pins = [Option<LoopPin>; MAX_PINS];
+
+/// The locals a loop pins, in pin order.
+pub(in crate::codegen::jitgen) type PinSlots = [Option<SlotId>; MAX_PINS];
 
 impl Clone for GpRegFile {
     fn clone(&self) -> Self {
@@ -152,7 +170,7 @@ impl Clone for GpRegFile {
             }),
             age: self.age,
             clock: self.clock,
-            pin: self.pin,
+            pins: self.pins,
         }
     }
 }
@@ -185,43 +203,65 @@ impl GpRegFile {
             holders: std::array::from_fn(|_| Holders::new()),
             age: [0; GP_ALLOC_LEN],
             clock: 0,
-            pin: None,
+            pins: [None; MAX_PINS],
         }
     }
 
-    /// The loop pin, if any.
-    pub(in crate::codegen::jitgen) fn pin(&self) -> Option<LoopPin> {
-        self.pin
+    /// The loop pins.
+    pub(in crate::codegen::jitgen) fn pins(&self) -> Pins {
+        self.pins
     }
 
-    /// Install (or drop) the loop pin. A pin whose register still caches
+    /// Install (or drop) the loop pins. A pin whose register still caches
     /// slots would hand the register out twice, so the file must hold
-    /// nothing in it.
-    pub(in crate::codegen::jitgen) fn set_pin(&mut self, pin: Option<LoopPin>) {
-        if let Some(p) = pin {
+    /// nothing in them.
+    pub(in crate::codegen::jitgen) fn set_pins(&mut self, pins: Pins) {
+        for p in pins.iter().flatten() {
             debug_assert!(self.holders[Self::index_of(p.reg)].is_empty());
         }
-        self.pin = pin;
+        self.pins = pins;
     }
 
-    /// The pin's register may be clobbered: its copy is no longer valid.
+    fn pin_mut(&mut self, reg: GP) -> Option<&mut LoopPin> {
+        self.pins.iter_mut().flatten().find(|p| p.reg == reg)
+    }
+
+    /// The pin registers may be clobbered: their copies are no longer valid.
     pub(in crate::codegen::jitgen) fn invalidate_pin(&mut self) {
-        if let Some(p) = &mut self.pin {
+        for p in self.pins.iter_mut().flatten() {
             p.valid = false;
         }
     }
 
-    /// The pin's register now holds its slot's value.
-    pub(in crate::codegen::jitgen) fn validate_pin(&mut self) {
-        if let Some(p) = &mut self.pin {
+    /// The pin register `reg` now holds its slot's value.
+    pub(in crate::codegen::jitgen) fn validate_pin(&mut self, reg: GP) {
+        if let Some(p) = self.pin_mut(reg) {
             p.valid = true;
         }
     }
 
-    /// The pinned slot when its copy is stale (a read should reload it
-    /// into the pin register).
+    /// Drop the last pin for the rest of the block, handing its register to
+    /// the allocator. Its copy is clean, so nothing is owed; a holder the
+    /// register has (the pinned local computed into it) becomes an ordinary
+    /// one. Returns false when the file has no pin left.
+    fn drop_last_pin(&mut self) -> bool {
+        match self.pins.iter_mut().rev().find(|p| p.is_some()) {
+            Some(p) => {
+                *p = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The pin register of `slot` when its copy is stale (a read should
+    /// reload it into the pin register).
     pub(in crate::codegen::jitgen) fn stale_pin_of(&self, slot: SlotId) -> Option<GP> {
-        let p = self.pin.filter(|p| p.slot == slot && !p.valid)?;
+        let p = self
+            .pins
+            .iter()
+            .flatten()
+            .find(|p| p.slot == slot && !p.valid)?;
         // Only the pinned slot itself is ever bound to the pin register,
         // and redefining it dropped that holder with the pin's validity.
         debug_assert!(self.holders[Self::index_of(p.reg)].is_empty());
@@ -229,17 +269,15 @@ impl GpRegFile {
     }
 
     /// The pin register, when an op defining `dst` may compute into it:
-    /// `dst` is the pinned local, and the register carries no dirty value
+    /// `dst` is a pinned local, and the register carries no dirty value
     /// (a deopt snapshot taken before the op may list a dirty holder, and
     /// would store the overwritten register).
     pub(in crate::codegen::jitgen) fn pin_dst(&self, dst: Option<SlotId>) -> Option<GP> {
-        let p = self.pin?;
-        (Some(p.slot) == dst && self.holders[Self::index_of(p.reg)].iter().all(|h| !h.dirty))
+        let p = self.pins.iter().flatten().find(|p| Some(p.slot) == dst)?;
+        self.holders[Self::index_of(p.reg)]
+            .iter()
+            .all(|h| !h.dirty)
             .then_some(p.reg)
-    }
-
-    fn pin_reg(&self) -> Option<GP> {
-        self.pin.map(|p| p.reg)
     }
 
     /// The register a holder caches `slot` in. That is the pin register
@@ -251,7 +289,7 @@ impl GpRegFile {
     }
 
     pub(in crate::codegen::jitgen) fn is_pin_reg(&self, reg: GP) -> bool {
-        self.pin_reg() == Some(reg)
+        self.pins.iter().flatten().any(|p| p.reg == reg)
     }
 
     /// True when no register is occupied (the common case — flushing then is a
@@ -302,17 +340,20 @@ impl GpRegFile {
     }
 
     /// The block-boundary flush: like [`Self::take_dirty_spills`], but the
-    /// pin survives (nothing runs between the flush and the next block
-    /// that could clobber it). Also answers a holder of the pinned slot
-    /// when the pin is stale, for the caller to copy into the pin register
-    /// after the spills.
+    /// pins survive (nothing runs between the flush and the next block
+    /// that could clobber them). Also answers, for each stale pin, a holder
+    /// of its slot as `(holder, pin register)`, for the caller to copy into
+    /// the pin register after the spills.
     pub(in crate::codegen::jitgen) fn take_dirty_spills_keep_pin(
         &mut self,
-    ) -> (Vec<(GP, SlotId)>, Option<GP>) {
+    ) -> (Vec<(GP, SlotId)>, Vec<(GP, GP)>) {
         let refill = self
-            .pin
+            .pins
+            .iter()
+            .flatten()
             .filter(|p| !p.valid)
-            .and_then(|p| self.holder_reg_of(p.slot));
+            .filter_map(|p| self.holder_reg_of(p.slot).map(|src| (src, p.reg)))
+            .collect();
         let spills = self.dirty_residents();
         for h in self.holders.iter_mut() {
             h.clear();
@@ -332,7 +373,7 @@ impl GpRegFile {
     /// True when `reg` holds no resident (free for immediate reuse).
     #[cfg(test)]
     pub(in crate::codegen::jitgen) fn is_free(&self, reg: GP) -> bool {
-        self.pin_reg() != Some(reg) && self.holders[Self::index_of(reg)].is_empty()
+        !self.is_pin_reg(reg) && self.holders[Self::index_of(reg)].is_empty()
     }
 
     /// True when `slot` is the **only** slot `reg` caches. An op may compute in
@@ -360,8 +401,10 @@ impl GpRegFile {
     /// [`Self::holder_reg_of`] instead.
     pub(in crate::codegen::jitgen) fn reg_of(&self, slot: SlotId) -> Option<GP> {
         self.holder_reg_of(slot).or_else(|| {
-            self.pin
-                .filter(|p| p.valid && p.slot == slot)
+            self.pins
+                .iter()
+                .flatten()
+                .find(|p| p.valid && p.slot == slot)
                 .map(|p| p.reg)
         })
     }
@@ -387,10 +430,27 @@ impl GpRegFile {
     }
 
     /// `GP_ALLOC_SET[i]` may not be handed out: an operand register of the
-    /// current op, or the loop pin's.
+    /// current op, or a loop pin's.
     fn excluded(&self, pinned: &[GP], i: usize) -> bool {
         let reg = GP_ALLOC_SET[i];
-        pinned.contains(&reg) || self.pin_reg() == Some(reg)
+        pinned.contains(&reg) || self.is_pin_reg(reg)
+    }
+
+    /// The oldest register that may be handed out, dropping loop pins (last
+    /// first) while there is none.
+    fn victim(&mut self, pinned: &[GP]) -> usize {
+        loop {
+            if let Some(i) = (0..GP_ALLOC_SET.len())
+                .filter(|&i| !self.excluded(pinned, i))
+                .min_by_key(|&i| self.age[i])
+            {
+                return i;
+            }
+            assert!(
+                self.drop_last_pin(),
+                "more pinned registers than the allocatable set"
+            );
+        }
     }
 
     /// Online allocation primitive for the codegen driver: return a register
@@ -403,10 +463,7 @@ impl GpRegFile {
         if let Some(reg) = self.find_free(pinned) {
             return (reg, vec![]);
         }
-        let victim_idx = (0..GP_ALLOC_SET.len())
-            .filter(|&i| !self.excluded(pinned, i))
-            .min_by_key(|&i| self.age[i])
-            .expect("more pinned registers than the allocatable set");
+        let victim_idx = self.victim(pinned);
         let reg = GP_ALLOC_SET[victim_idx];
         (reg, self.evict_reg(reg))
     }
@@ -418,8 +475,8 @@ impl GpRegFile {
     /// On the pin register this drops the pin's copy (the op is about to
     /// overwrite the register); the pin holds nothing dirty.
     pub(in crate::codegen::jitgen) fn evict_reg(&mut self, reg: GP) -> Vec<(GP, SlotId)> {
-        if self.pin_reg() == Some(reg) {
-            self.invalidate_pin();
+        if let Some(p) = self.pin_mut(reg) {
+            p.valid = false;
         }
         let idx = Self::index_of(reg);
         let spills = self.holders[idx]
@@ -444,9 +501,7 @@ impl GpRegFile {
         let idx = Self::index_of(reg);
         self.holders[idx].push(Holder { slot, dirty });
         self.age[idx] = age;
-        if let Some(p) = &mut self.pin
-            && p.reg == reg
-        {
+        if let Some(p) = self.pin_mut(reg) {
             debug_assert_eq!(p.slot, slot, "the pin register holds its own slot only");
             p.valid = true;
         }
@@ -487,8 +542,8 @@ impl GpRegFile {
         sp: SlotId,
         dst: Option<SlotId>,
     ) -> bool {
-        // The pin register is never computed into.
-        self.pin_reg() != Some(reg)
+        // A pin register is never computed into.
+        !self.is_pin_reg(reg)
             && self.holders[Self::index_of(reg)]
             .iter()
             .all(|h| h.slot == slot || h.slot >= sp || Some(h.slot) == dst)
@@ -517,10 +572,7 @@ impl GpRegFile {
         {
             return vec![];
         }
-        let victim_idx = (0..GP_ALLOC_SET.len())
-            .filter(|&i| !self.excluded(pinned, i))
-            .min_by_key(|&i| self.age[i])
-            .expect("more pinned registers than the allocatable set");
+        let victim_idx = self.victim(pinned);
         self.evict_reg(GP_ALLOC_SET[victim_idx])
     }
 }
@@ -534,10 +586,10 @@ impl GpRegFile {
                 h.retain(|held| held.slot != slot);
             }
         }
-        if let Some(p) = &mut self.pin
-            && p.slot == slot
-        {
-            p.valid = false;
+        for p in self.pins.iter_mut().flatten() {
+            if p.slot == slot {
+                p.valid = false;
+            }
         }
     }
 
@@ -548,10 +600,10 @@ impl GpRegFile {
                 h.retain(|held| held.slot < sp);
             }
         }
-        if let Some(p) = &mut self.pin
-            && p.slot >= sp
-        {
-            p.valid = false;
+        for p in self.pins.iter_mut().flatten() {
+            if p.slot >= sp {
+                p.valid = false;
+            }
         }
     }
 }
@@ -590,6 +642,40 @@ mod tests {
         // The flush stores the copy only.
         assert_eq!(rf.take_dirty_spills(), vec![(R8, sl(2))]);
         assert!(rf.is_empty());
+    }
+
+    /// With two loop pins only R8 and R9 are allocatable. An op whose two
+    /// operands hold them and that wants a distinct result register drops
+    /// the second pin (R10) for the rest of the block and gets its register;
+    /// the first pin stays. With both pin registers pinned as operands too,
+    /// the first pin goes as well.
+    #[test]
+    fn register_pressure_drops_the_last_pin() {
+        let pin = |reg, slot| {
+            Some(LoopPin {
+                reg,
+                slot: sl(slot),
+                valid: true,
+            })
+        };
+        let mut rf = GpRegFile::new();
+        rf.set_pins([pin(GP::R11, 1), pin(R10, 2)]);
+        assert_eq!(rf.reg_of(sl(2)), Some(R10));
+        rf.bind(R8, sl(3), true);
+        rf.bind(R9, sl(4), false);
+        let (reg, spills) = rf.alloc_reg(&[R8, R9]);
+        assert_eq!(reg, R10);
+        assert!(spills.is_empty());
+        assert!(rf.pins()[1].is_none());
+        assert_eq!(rf.reg_of(sl(2)), None);
+        assert!(rf.is_pin_reg(GP::R11));
+        assert!(!rf.is_pin_reg(R10));
+        // The pin register is an ordinary one now.
+        rf.bind(R10, sl(5), true);
+        let spills = rf.reserve(&[R8, R9, R10], sl(100), None);
+        assert!(rf.pins()[0].is_none());
+        assert!(spills.is_empty());
+        assert_eq!(rf.dirty_residents().len(), 2);
     }
 
     /// Evicting a shared register owes one store per dirty holder, and a

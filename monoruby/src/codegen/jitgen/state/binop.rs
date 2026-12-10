@@ -620,7 +620,7 @@ impl AbstractState {
         // rest of the loop's blocks find it.
         if let Some(gp) = self.gp_regfile.stale_pin_of(slot) {
             ir.stack2reg(slot, gp);
-            self.gp_regfile.validate_pin();
+            self.gp_regfile.validate_pin(gp);
             return (gp, !self.is_fixnum(slot));
         }
         let (gp, spills) = self.gp_regfile.alloc_reg(pinned);

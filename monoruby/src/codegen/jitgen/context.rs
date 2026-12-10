@@ -659,7 +659,7 @@ pub(super) struct JitStackFrame {
     /// `(loop_start, loop_end)`, the local its blocks keep in the pin
     /// register. Chosen by the loop-entry merge.
     ///
-    loop_pins: Vec<(BasicBlockId, BasicBlockId, SlotId)>,
+    loop_pins: Vec<(BasicBlockId, BasicBlockId, crate::codegen::jitgen::gp_alloc::PinSlots)>,
     ///
     /// Kept-claim surrender per return path (join unification): one entry
     /// per plain `Ret` this frame compiled, recorded so the caller's
@@ -902,25 +902,28 @@ impl Clone for JitStackFrame {
 }
 
 impl JitStackFrame {
-    /// Record the pinned local of the loop `start..=end` (`None` drops it).
+    /// Record the pinned locals of the loop `start..=end` (all `None`
+    /// drops them).
     pub(super) fn set_loop_pin(
         &mut self,
         start: BasicBlockId,
         end: BasicBlockId,
-        slot: Option<SlotId>,
+        slots: crate::codegen::jitgen::gp_alloc::PinSlots,
     ) {
         self.loop_pins.retain(|(s, _, _)| *s != start);
-        if let Some(slot) = slot {
-            self.loop_pins.push((start, end, slot));
+        if slots.iter().any(Option::is_some) {
+            self.loop_pins.push((start, end, slots));
         }
     }
 
-    /// The local pinned in the loop *bb* belongs to, if any.
-    pub(super) fn loop_pin_of(&self, bb: BasicBlockId) -> Option<SlotId> {
+    /// The locals pinned in the loop *bb* belongs to (all `None` outside a
+    /// pinned loop).
+    pub(super) fn loop_pin_of(&self, bb: BasicBlockId) -> crate::codegen::jitgen::gp_alloc::PinSlots {
         self.loop_pins
             .iter()
             .find(|(s, e, _)| *s <= bb && bb <= *e)
-            .map(|(_, _, slot)| *slot)
+            .map(|(_, _, slots)| *slots)
+            .unwrap_or([None; crate::codegen::jitgen::gp_alloc::MAX_PINS])
     }
 
     ///

@@ -26,7 +26,7 @@ impl<'a> JitContext<'a> {
                 // No elided object crosses a block boundary
                 // (`settle_entries`): a stray one is built here.
                 let mut ir = AsmIr::new(self);
-                let src_pin = state.gp_regfile.pin();
+                let src_pin = state.gp_regfile.pins();
                 self.materialize_all(&mut state, &mut ir);
                 state.gen_bridge_all(&mut ir, &target, pc, &self.chain_surrender_table());
                 AbstractFrame::bridge_pin(src_pin, &mut ir, target.last().unwrap());
@@ -337,7 +337,7 @@ impl<'a> JitContext<'a> {
             let pin = if self.iseq().bb_info.loops_within(loop_start, loop_end).len() == 1 {
                 self.loop_pin_candidate(loop_start, loop_end)
             } else {
-                None
+                [None; crate::codegen::jitgen::gp_alloc::MAX_PINS]
             };
             self.current_frame_mut()
                 .set_loop_pin(loop_start, loop_end, pin);
@@ -500,7 +500,7 @@ impl<'a> JitContext<'a> {
                     ir.note_analysis_deopt();
                 }
             } else {
-                let src_pin = state.gp_regfile.pin();
+                let src_pin = state.gp_regfile.pins();
                 state.gen_bridge_all(&mut ir, target, pc, &surrender);
                 AbstractFrame::bridge_pin(src_pin, &mut ir, target.last().unwrap());
             }
@@ -710,16 +710,18 @@ impl<'a> JitContext<'a> {
     }
 
     ///
-    /// The local the innermost loop `loop_start..=loop_end` pins
-    /// (`gp_alloc::LoopPin`): the one read most often as an Integer
+    /// The locals the innermost loop `loop_start..=loop_end` pins
+    /// (`gp_alloc::LoopPin`): the ones read most often as an Integer
     /// operand — of an integer `BinOp` / `BinCmp`, or as the index of an
-    /// `Array` element access — if it is read at least twice.
+    /// `Array` element access — each read at least twice, most-read first.
     ///
     fn loop_pin_candidate(
         &self,
         loop_start: BasicBlockId,
         loop_end: BasicBlockId,
-    ) -> Option<SlotId> {
+    ) -> crate::codegen::jitgen::gp_alloc::PinSlots {
+        use crate::codegen::jitgen::gp_alloc::MAX_PINS;
+        let none = [None; MAX_PINS];
         let iseq = self.iseq();
         let local_num = self.local_num();
         let block_param = iseq.block_param_slot();
@@ -773,17 +775,19 @@ impl<'a> JitContext<'a> {
                     // A call flushes the register file, the pin with it:
                     // in a loop that calls, the pin would be reloaded on
                     // every edge and only takes a register away.
-                    TraceIr::MethodCall { .. } | TraceIr::Yield { .. } => return None,
+                    TraceIr::MethodCall { .. } | TraceIr::Yield { .. } => return none,
                     _ => {}
                 }
             }
             pos = pos + 1;
         }
-        counts
-            .into_iter()
-            .filter(|(_, n)| *n >= 2)
-            .max_by_key(|(s, n)| (*n, std::cmp::Reverse(s.0)))
-            .map(|(s, _)| s)
+        counts.retain(|(_, n)| *n >= 2);
+        counts.sort_by_key(|(s, n)| (std::cmp::Reverse(*n), s.0));
+        let mut pins = none;
+        for (k, (s, _)) in counts.into_iter().take(MAX_PINS).enumerate() {
+            pins[k] = Some(s);
+        }
+        pins
     }
 
     ///
