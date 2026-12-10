@@ -4102,8 +4102,9 @@ pub(super) enum AsmInst {
         wb: bool,
     },
     ///
-    /// Guard that the object in *rdi* is not frozen.
-    /// If frozen, deoptimize to interpreter (which will raise FrozenError).
+    /// Guard that the object in *rdi* is neither frozen nor a chilled
+    /// String. If it is, deoptimize to the interpreter (which raises
+    /// FrozenError, or warns about the chilled String and stores).
     ///
     /// #### in
     /// - rdi: &RValue

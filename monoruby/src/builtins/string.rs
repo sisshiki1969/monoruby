@@ -3435,7 +3435,7 @@ fn split(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         }
         return match lfp.block() {
             Some(bh) => {
-                split_yield(vm, globals, bh, v, self_, None)?;
+                split_yield(vm, globals, bh, v, false, self_, None)?;
                 Ok(lfp.self_val())
             }
             None => Ok(Value::array_from_vec(v)),
@@ -3590,7 +3590,7 @@ fn split(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         let fields = split_awk_wide(&self_.as_rstring_inner(), lim);
         return match lfp.block() {
             Some(bh) => {
-                split_yield(vm, globals, bh, fields, self_, None)?;
+                split_yield(vm, globals, bh, fields, false, self_, None)?;
                 Ok(lfp.self_val())
             }
             None => Ok(Value::array_from_vec(fields)),
@@ -3900,47 +3900,63 @@ fn split(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 
     // Trailing field: pushed unless the string is empty, or the limit
     // is the default (0) and nothing is left (`beg == len`).
-    if len > 0 && (lim > 0 || len > beg || lim < 0) {
+    let trailing = len > 0 && (lim > 0 || len > beg || lim < 0);
+    if trailing {
         push(&mut out, &mut ec, &hay[beg..len]);
     }
 
     match lfp.block() {
         Some(bh) => {
-            split_yield(vm, globals, bh, out, self_, sep_string)?;
+            let sep = sep_string.map(|sep| (sep, trailing));
+            split_yield(vm, globals, bh, out, lim == 0, self_, sep)?;
             Ok(lfp.self_val())
         }
         None => Ok(Value::array_from_vec(out)),
     }
 }
 
-/// `split`'s block form. CRuby yields each field as it cuts it and runs
-/// `str_mod_check` after each yield (`SPLIT_STR`): a receiver whose
-/// length the block changed is `RuntimeError: string modified`, and so
-/// is a String separator's (`sep`, checked in the String-separator walk
-/// only, as CRuby checks it). The fields here are cut before the first
-/// yield, from the receiver as it was, so nothing the block does can
-/// reach a buffer the walk still reads.
+/// `split`'s block form. CRuby yields the fields as it cuts them, one
+/// `SPLIT_STR` at a time, and after each runs `str_mod_check` against
+/// snapshots taken before the first (ruby/ruby#20626): any change to
+/// the receiver is `RuntimeError: string modified`, and so is one to a
+/// String separator — checked in the String-separator walk only, and
+/// not after the trailing field (`sep: Some((sep, trailing))`), as CRuby
+/// checks it. With the default limit (`deferred_empties`) an empty field
+/// is held back and yielded only in front of the next non-empty one, in
+/// the same `SPLIT_STR`, so no check follows it. The fields here are cut
+/// before the first yield, from the receiver as it was, so nothing the
+/// block does can reach a buffer the walk still reads.
 fn split_yield(
     vm: &mut Executor,
     globals: &mut Globals,
     bh: BlockHandler,
     fields: Vec<Value>,
+    deferred_empties: bool,
     recv: Value,
-    sep: Option<Value>,
+    sep: Option<(Value, bool)>,
 ) -> Result<()> {
-    let recv_len = recv.as_rstring_inner().len();
-    let sep_len = sep.map(|sep| sep.as_rstring_inner().len());
     let ary = Value::array_from_vec(fields);
     vm.with_temp_scope(|vm| {
         vm.temp_push(ary);
+        let recv_snap = take_str_snapshot(vm, recv);
+        let sep_snap = sep.map(|(sep, trailing)| (sep, take_str_snapshot(vm, sep), trailing));
         let data = vm.get_block_data(globals, bh)?;
+        let count = ary.as_array().len();
         // The Array is this call's own, never handed to Ruby, so its
         // elements stay put while the block runs.
-        for &field in ary.as_array().iter() {
+        for i in 0..count {
+            let field = ary.as_array()[i];
+            // Read before the yield: the block may change the field.
+            let held_back = deferred_empties && field.as_rstring_inner().is_empty();
             vm.invoke_block(globals, &data, &[field])?;
-            check_string_not_modified(recv, recv_len)?;
-            if let (Some(sep), Some(sep_len)) = (sep, sep_len) {
-                check_string_not_modified(sep, sep_len)?;
+            if held_back {
+                continue;
+            }
+            recv_snap.check(recv)?;
+            if let Some((sep, snap, trailing)) = &sep_snap
+                && !(*trailing && i + 1 == count)
+            {
+                snap.check(*sep)?;
             }
         }
         Ok(())
@@ -6071,8 +6087,6 @@ fn scan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             Some(bh) => Some(vm.get_block_data(globals, bh)?),
             None => None,
         };
-        // The length a block must leave the receiver at (`str_mod_check`).
-        let recv_len = lfp.self_val().as_rstring_inner().len();
         let mut pattern = lfp.arg(0);
         if pattern.is_regex().is_none() && pattern.is_rstring().is_none() {
             // `get_pat_quoted`: anything else is turned into a String by
@@ -6081,19 +6095,17 @@ fn scan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             pattern = pattern.coerce_to_pattern_string(vm, globals)?;
             vm.temp_push(pattern);
         }
-        scan_pattern(vm, globals, lfp, pattern, recv_len, data.as_ref())
+        scan_pattern(vm, globals, lfp, pattern, data.as_ref())
     })
 }
 
 /// [`scan`] once its block is resolved (`data`) and its pattern is a
-/// Regexp or a String (`arg0`, rooted); `recv_len` is the receiver's
-/// length before the pattern was converted.
+/// Regexp or a String (`arg0`, rooted).
 fn scan_pattern(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     arg0: Value,
-    recv_len: usize,
     data: Option<&ProcData>,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
@@ -6115,6 +6127,9 @@ fn scan_pattern(
     // temp stack.
     let subject_val = string_snapshot(self_);
     vm.set_match_haystack(subject_val);
+    // What a block must leave the receiver as (`str_mod_check`), taken
+    // once the pattern is converted, as ruby/ruby#20626 takes it.
+    let snap = StrSnapshot::new(self_, subject_val);
     // A String pattern over a receiver monoruby walks itself is a
     // literal search that has to align to characters — in Shift_JIS the
     // trail byte of `"\x81A"` is not the letter `A` (#1458). The regex
@@ -6152,7 +6167,7 @@ fn scan_pattern(
                         vm.invoke_block(globals, data, &[cut((start, end))])?;
                         // `str_mod_check`, as the regex walk runs it
                         // (`scan_block_loop`).
-                        check_string_not_modified(self_, recv_len)?;
+                        snap.check(self_)?;
                     }
                     Ok(())
                 })();
@@ -6186,7 +6201,7 @@ fn scan_pattern(
             Ok(Value::array_from_vec(vec))
         }
         Some(data) => {
-            scan_with_block(vm, globals, re, self_, recv_len, subject_val, data, arg0)?;
+            scan_with_block(vm, globals, re, self_, snap, subject_val, data, arg0)?;
             Ok(lfp.self_val())
         }
     }
@@ -6197,7 +6212,7 @@ fn scan_with_block(
     globals: &mut Globals,
     re: &RegexpInner,
     recv: Value,
-    recv_len: usize,
+    snap: StrSnapshot,
     subject: Value,
     data: &ProcData,
     pattern: Value,
@@ -6218,7 +6233,7 @@ fn scan_with_block(
         globals,
         re,
         recv,
-        recv_len,
+        snap,
         subject,
         data,
         regexp_pattern,
@@ -6233,7 +6248,7 @@ fn scan_block_loop(
     globals: &mut Globals,
     re: &RegexpInner,
     recv: Value,
-    recv_len: usize,
+    snap: StrSnapshot,
     subject_val: Value,
     data: &ProcData,
     regexp_pattern: bool,
@@ -6241,9 +6256,9 @@ fn scan_block_loop(
 ) -> Result<()> {
     // `subject_val` is frozen (stable buffer) and temp-rooted by the
     // caller, so this borrow stays valid across `invoke_block`. Matching
-    // runs on the snapshot; the *live* receiver `recv` is checked after
-    // each block call for a length other than `recv_len`, to raise
-    // "string modified" like CRuby.
+    // runs on the snapshot; the *live* receiver `recv` is checked against
+    // `snap` after each block call, to raise "string modified" like
+    // CRuby (`str_mod_check`).
     let inner = subject_val.as_rstring_inner();
     let view;
     let subject = match re.native_subject(inner, &globals.store, regexp_pattern)? {
@@ -6292,7 +6307,7 @@ fn scan_block_loop(
                 vm.invoke_block(globals, data, &[val])?;
             }
         }
-        check_string_not_modified(recv, recv_len)?;
+        snap.check(recv)?;
         last = Some(spans);
         pos = if end > start {
             end
@@ -8035,12 +8050,15 @@ fn lines(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     let receiver = lfp.self_val();
     let chomp = lfp.try_arg(1).map(|v| v.as_bool()).unwrap_or(false);
     // Zero-copy shared (CoW) line views, built eagerly before any block.
-    let lines =
-        vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, lfp.try_arg(0), chomp))?;
     if let Some(bh) = lfp.block() {
-        vm.invoke_block_iter1_rooted(globals, bh, lines)?;
+        vm.with_temp_scope(|vm| {
+            let (lines, sep) = build_lines(vm, globals, receiver, lfp.try_arg(0), chomp)?;
+            yield_lines(vm, globals, bh, lines, sep)
+        })?;
         Ok(receiver)
     } else {
+        let (lines, _) =
+            vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, lfp.try_arg(0), chomp))?;
         Ok(Value::array_from_vec(lines))
     }
 }
@@ -8056,17 +8074,7 @@ fn lines(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 fn bytes(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let receiver = lfp.self_val();
     if let Some(bh) = lfp.block() {
-        // The block may change the receiver, so each byte is read from
-        // it as it is now, by index — CRuby's `rb_str_enumerate_bytes`
-        // walk, which sees what the block wrote and stops at the
-        // current end. An iterator over the bytes would keep reading a
-        // buffer the block may have freed.
-        let data = vm.get_block_data(globals, bh)?;
-        let mut i = 0;
-        while let Some(b) = receiver.as_rstring_inner().as_bytes().get(i).copied() {
-            vm.invoke_block(globals, &data, &[Value::integer(b as i64)])?;
-            i += 1;
-        }
+        yield_live_bytes(vm, globals, receiver, bh)?;
         Ok(receiver)
     } else {
         Ok(Value::array_from_iter(
@@ -8076,6 +8084,25 @@ fn bytes(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
                 .map(|b| Value::integer(*b as i64)),
         ))
     }
+}
+
+/// The block may change the receiver, so each byte is read from it as
+/// it is now, by index — CRuby's `rb_str_enumerate_bytes` walk, which
+/// sees what the block wrote and stops at the current end. An iterator
+/// over the bytes would keep reading a buffer the block may have freed.
+fn yield_live_bytes(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    receiver: Value,
+    bh: BlockHandler,
+) -> Result<()> {
+    let data = vm.get_block_data(globals, bh)?;
+    let mut i = 0;
+    while let Some(b) = receiver.as_rstring_inner().as_bytes().get(i).copied() {
+        vm.invoke_block(globals, &data, &[Value::integer(b as i64)])?;
+        i += 1;
+    }
+    Ok(())
 }
 
 ///
@@ -8645,9 +8672,10 @@ fn each_line(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
         let chomp = lfp.try_arg(1).map(|v| v.as_bool()).unwrap_or(false);
         // Zero-copy shared (CoW) line views, built eagerly before the
         // block runs so each view references the frozen root buffer.
-        let lines =
-            vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, lfp.try_arg(0), chomp))?;
-        vm.invoke_block_iter1_rooted(globals, bh, lines)?;
+        vm.with_temp_scope(|vm| {
+            let (lines, sep) = build_lines(vm, globals, receiver, lfp.try_arg(0), chomp)?;
+            yield_lines(vm, globals, bh, lines, sep)
+        })?;
         Ok(receiver)
     } else {
         let mut args = vec![];
@@ -8709,13 +8737,17 @@ fn coerce_separator(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Res
 }
 
 /// mutation would invalidate the slice the ranges index into.
+///
+/// Also answers the separator a block must leave as it was (CRuby
+/// snapshots it, ruby/ruby#20626): the explicit one, as converted,
+/// unless it makes the receiver one line or splits it into paragraphs.
 fn line_ranges(
     vm: &mut Executor,
     globals: &mut Globals,
     receiver: Value,
     rs_arg: Option<Value>,
     chomp: bool,
-) -> Result<Vec<std::ops::Range<usize>>> {
+) -> Result<(Vec<std::ops::Range<usize>>, Option<Value>)> {
     enum Sep {
         Whole,
         Default,
@@ -8726,6 +8758,7 @@ fn line_ranges(
         /// matches nothing (#1502).
         Str(Value),
     }
+    let mut checked = None;
     let sep = match rs_arg {
         // No explicit separator: the default is `$/`. Its "\n" default
         // (and the unset state) keeps the default-newline behaviour
@@ -8764,6 +8797,9 @@ fn line_ranges(
             }
             let sep = coerce_separator(vm, globals, arg)?;
             let bytes = sep.as_rstring_inner().as_bytes();
+            if !bytes.is_empty() {
+                checked = Some(sep);
+            }
             if bytes == b"\n" {
                 // An explicit `"\n"` is the default separator, not just
                 // a one-byte one: `rb_str_enumerate_lines` takes the
@@ -8798,8 +8834,9 @@ fn line_ranges(
                 sep_inner.encoding(),
             ));
         }
-        return Ok(split_with_separator_ranges_aligned(
-            &inner, &sep_inner, chomp,
+        return Ok((
+            split_with_separator_ranges_aligned(&inner, &sep_inner, chomp),
+            checked,
         ));
     }
     let mapped = inner.needs_byte_mapping();
@@ -8832,7 +8869,7 @@ fn line_ranges(
         Sep::Str(_) => unreachable!(),
     };
     if !mapped {
-        return Ok(ranges);
+        return Ok((ranges, checked));
     }
     // Surrogate space: convert view-byte ranges back to receiver-byte
     // ranges (one view *char* is one receiver byte).
@@ -8849,7 +8886,7 @@ fn line_ranges(
         view_pos = r.end;
         out.push(start..byte_pos);
     }
-    Ok(out)
+    Ok((out, checked))
 }
 
 /// Build the line Values for `String#lines` / `#each_line` as zero-copy
@@ -8862,7 +8899,7 @@ fn build_lines(
     receiver: Value,
     rs_arg: Option<Value>,
     chomp: bool,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, Option<LinesSep>)> {
     // A separator that is not a String (or nil) yet is converted with
     // the receiver already frozen (`rb_str_new_frozen` first).
     let receiver = match rs_arg {
@@ -8878,7 +8915,7 @@ fn build_lines(
         match enc.name() {
             "UTF-16" | "UTF-32" => {
                 let len = receiver.as_rstring_inner().len();
-                return Ok(vec![string_substring(receiver, 0, len)]);
+                return Ok((vec![string_substring(receiver, 0, len)], None));
             }
             name => {
                 return Err(MonorubyErr::converter_not_found_error(
@@ -8888,11 +8925,63 @@ fn build_lines(
             }
         }
     }
-    let ranges = line_ranges(vm, globals, receiver, rs_arg, chomp)?;
-    Ok(ranges
+    let (ranges, sep) = line_ranges(vm, globals, receiver, rs_arg, chomp)?;
+    // CRuby checks the separator after each line its search found, and
+    // the receiver ends in one exactly when there is no rest after them.
+    let sep = sep.map(|sep| LinesSep {
+        sep,
+        last_checked: receiver
+            .as_rstring_inner()
+            .as_bytes()
+            .ends_with(sep.as_rstring_inner().as_bytes()),
+    });
+    let lines = ranges
         .into_iter()
         .map(|r| string_substring(receiver, r.start, r.end))
-        .collect())
+        .collect();
+    Ok((lines, sep))
+}
+
+/// The separator `each_line`'s block must leave as it was, and whether
+/// the last line came from a hit of it (rather than being the rest of
+/// the receiver after the last hit, which CRuby yields unchecked).
+#[derive(Clone, Copy)]
+struct LinesSep {
+    sep: Value,
+    last_checked: bool,
+}
+
+/// Yield `lines` (built by [`build_lines`]) to `bh`, checking the
+/// separator against a snapshot after each line that came from a hit of
+/// it (`str_mod_check(rs, &rs_snap)` in `rb_str_enumerate_lines`, with
+/// ruby/ruby#20626): a block that changed it is `RuntimeError: string
+/// modified`. Runs inside the caller's temp scope.
+fn yield_lines(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    bh: BlockHandler,
+    lines: Vec<Value>,
+    sep: Option<LinesSep>,
+) -> Result<()> {
+    let Some(LinesSep { sep, last_checked }) = sep else {
+        return vm.invoke_block_iter1_rooted(globals, bh, lines);
+    };
+    vm.temp_push(sep);
+    let base = vm.temp_len();
+    for &line in &lines {
+        vm.temp_push(line);
+    }
+    let snap = take_str_snapshot(vm, sep);
+    let data = vm.get_block_data(globals, bh)?;
+    let count = lines.len();
+    for i in 0..count {
+        let line = vm.temp_at(base + i);
+        vm.invoke_block(globals, &data, &[line])?;
+        if i + 1 < count || last_checked {
+            snap.check(sep)?;
+        }
+    }
+    Ok(())
 }
 
 /// Default-newline splitter (CRuby treats the unspecified separator as
@@ -12960,6 +13049,28 @@ fn each_char(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
 /// `String#ord` reads them: a Unicode scalar for the Unicode encodings,
 /// the character's big-endian byte image for the other multibyte ones,
 /// the byte for a single-byte encoding).
+/// `each_codepoint`'s block form (`rb_str_enumerate_codepoints`): a
+/// receiver that is its bytes (`single_byte_optimizable`) is walked as
+/// `each_byte` walks it, reading the receiver as the block leaves it;
+/// any other is walked over the codepoints it had on entry (CRuby walks
+/// a frozen copy).
+fn yield_codepoints(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    bh: BlockHandler,
+) -> Result<()> {
+    let single_byte = {
+        let inner = recv.as_rstring_inner();
+        inner.is_ascii_only() || !multibyte_encoding(inner.encoding())
+    };
+    if single_byte {
+        return yield_live_bytes(vm, globals, recv, bh);
+    }
+    let codes = codepoint_values(&recv.as_rstring_inner())?;
+    vm.invoke_block_iter1(globals, bh, codes.into_iter())
+}
+
 fn codepoint_values(inner: &RStringInner) -> Result<Vec<Value>> {
     let enc = inner.encoding();
     let bytes = inner.as_bytes();
@@ -13003,12 +13114,13 @@ fn codepoint_values(inner: &RStringInner) -> Result<Vec<Value>> {
 #[monoruby_builtin]
 fn codepoints(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
-    let codes = codepoint_values(&self_.as_rstring_inner())?;
     if let Some(bh) = lfp.block() {
-        vm.invoke_block_iter1(globals, bh, codes.into_iter())?;
+        yield_codepoints(vm, globals, self_, bh)?;
         Ok(lfp.self_val())
     } else {
-        Ok(Value::array_from_vec(codes))
+        Ok(Value::array_from_vec(codepoint_values(
+            &self_.as_rstring_inner(),
+        )?))
     }
 }
 
@@ -13028,8 +13140,7 @@ fn each_codepoint(
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     if let Some(bh) = lfp.block() {
-        let codes = codepoint_values(&self_.as_rstring_inner())?;
-        vm.invoke_block_iter1(globals, bh, codes.into_iter())?;
+        yield_codepoints(vm, globals, self_, bh)?;
         Ok(lfp.self_val())
     } else {
         // `char_length` falls back to the byte count for broken bytes,
@@ -13436,10 +13547,19 @@ fn scrub_block_result(globals: &Globals, result: Value, enc: Encoding) -> Result
 /// The block may change `recv` — even free the buffer it had — so the
 /// walk runs over a copy of the bytes taken before the first yield,
 /// and after each yield the receiver is checked as CRuby's
-/// `enc_str_scrub` checks it (`str_mod_check`): a length other than the
-/// one it started with is `RuntimeError: string modified`, raised
-/// before the block's answer is looked at.
+/// `enc_str_scrub` checks it (`str_mod_check`, with the snapshot of
+/// ruby/ruby#20626): any change to it is `RuntimeError: string
+/// modified`, raised before the block's answer is looked at.
 fn scrub_inner_with_block(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    bh: BlockHandler,
+) -> Result<RStringInner> {
+    vm.with_temp_scope(|vm| scrub_walk_with_block(vm, globals, recv, bh))
+}
+
+fn scrub_walk_with_block(
     vm: &mut Executor,
     globals: &mut Globals,
     recv: Value,
@@ -13454,13 +13574,13 @@ fn scrub_inner_with_block(
         (inner.as_bytes().to_vec(), inner.encoding())
     };
     let bytes = &bytes[..];
-    let recv_len = bytes.len();
+    let snap = take_str_snapshot(vm, recv);
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let data = vm.get_block_data(globals, bh)?;
     let replace = |vm: &mut Executor, globals: &mut Globals, bad: &[u8], out: &mut Vec<u8>| {
         let bad_arg = Value::string_from_inner(RStringInner::from_encoding(bad, enc));
         let result = vm.invoke_block(globals, &data, &[bad_arg])?;
-        check_string_not_modified(recv, recv_len)?;
+        snap.check(recv)?;
         out.extend_from_slice(&scrub_block_result(globals, result, enc)?);
         Ok::<(), MonorubyErr>(())
     };
@@ -14990,30 +15110,40 @@ mod tests {
         run_test_no_result_check(r###""plain".encode(xml: :text)"###);
     }
 
+    /// Run `code` once and compare its value's `inspect` with `expected`,
+    /// which CRuby 4.0.9 with ruby/ruby#20626 (the snapshot answer to Ruby
+    /// Bug #22740) printed: the released 4.0.9 misses a change to the
+    /// receiver that keeps its length, so it is no oracle here.
+    fn run_test_following_20626(code: &str, expected: &str) {
+        let v = run_test_no_result_check(&format!("(begin\n{code}\nend).inspect"));
+        assert_eq!(expected, v.as_str());
+    }
+
+    /// A block (or a Hash default proc) that changes the receiver during
+    /// `scan` / `gsub` is `RuntimeError: "string modified"` — a new
+    /// length, and since ruby/ruby#20626 a same-length edit or one that
+    /// moves the buffer too; mutating a different String, or nothing,
+    /// is not. Expectations from CRuby 4.0.9 with that change applied.
     #[test]
     fn scan_gsub_string_modified() {
-        // A block (or hash default_proc) that changes the receiver's
-        // *length* during scan/gsub must raise `RuntimeError: "string
-        // modified"`, matching CRuby; same-length in-place edits and
-        // mutating a different string must NOT raise. Differential via
-        // begin/rescue so the test compares both the raise and the
-        // non-raise against CRuby.
-        run_tests(&[
-            // length-changing mutations → raise
-            r##"begin; s="a b c".dup; s.scan(/\w/){ s << "x" }; :ok; rescue => e; e.class; end"##,
-            r##"begin; s="a b c".dup; s.gsub(/\w/){ s << "x"; "Q" }; :ok; rescue => e; e.class; end"##,
-            r##"begin; s="a b c".dup; s.gsub!(/\w/){ s << "x"; "Q" }; :ok; rescue => e; e.class; end"##,
-            r##"begin; s=("a "*30).dup; h=Hash.new{|_,_k| s<<"zz"; "Q"}; s.gsub(/\w/,h); :ok; rescue => e; e.class; end"##,
-            r##"begin; s=("a "*40).dup; s.gsub(/a/){ s << ("X"*200); "Q" }; :ok; rescue => e; e.class; end"##,
-            // same-length / no-op mutations → no raise
-            r##"begin; s="a b c".dup; s.scan(/\w/){ s[0]="Z" }; :ok; rescue => e; e.class; end"##,
-            r##"begin; s="a b c".dup; s.scan(/\w/){ s.upcase! }; :ok; rescue => e; e.class; end"##,
-            r##"begin; s=("a"*100).dup; s.gsub(/a/){ s.replace("b"*100); "Q" }; :ok; rescue => e; e.class; end"##,
-            r##"begin; s="a b c".dup; t=s.dup; s.scan(/\w/){ t << "x" }; :ok; rescue => e; e.class; end"##,
-            r##"begin; s="a b c".dup; s.scan(/\w/){ |m| m }; :ok; rescue => e; e.class; end"##,
-            // grow-then-shrink back to same length within one block → no raise
-            r##"begin; s=("a"*20).dup; s.gsub(/a/){ s << "x"; s.chop!; "Q" }; :ok; rescue => e; e.class; end"##,
-        ]);
+        run_test_following_20626(
+            r##"
+[
+(begin; s="a b c".dup; s.scan(/\w/){ s << "x" }; :ok; rescue => e; e.class; end),
+(begin; s="a b c".dup; s.gsub(/\w/){ s << "x"; "Q" }; :ok; rescue => e; e.class; end),
+(begin; s="a b c".dup; s.gsub!(/\w/){ s << "x"; "Q" }; :ok; rescue => e; e.class; end),
+(begin; s=("a "*30).dup; h=Hash.new{|_,_k| s<<"zz"; "Q"}; s.gsub(/\w/,h); :ok; rescue => e; e.class; end),
+(begin; s=("a "*40).dup; s.gsub(/a/){ s << ("X"*200); "Q" }; :ok; rescue => e; e.class; end),
+(begin; s="a b c".dup; s.scan(/\w/){ s[0]="Z" }; :ok; rescue => e; e.class; end),
+(begin; s="a b c".dup; s.scan(/\w/){ s.upcase! }; :ok; rescue => e; e.class; end),
+(begin; s=("a"*100).dup; s.gsub(/a/){ s.replace("b"*100); "Q" }; :ok; rescue => e; e.class; end),
+(begin; s="a b c".dup; t=s.dup; s.scan(/\w/){ t << "x" }; :ok; rescue => e; e.class; end),
+(begin; s="a b c".dup; s.scan(/\w/){ |m| m }; :ok; rescue => e; e.class; end),
+(begin; s=("a"*20).dup; s.gsub(/a/){ s << "x"; s.chop!; "Q" }; :ok; rescue => e; e.class; end)
+]
+            "##,
+            r#"[RuntimeError, RuntimeError, RuntimeError, RuntimeError, RuntimeError, RuntimeError, RuntimeError, RuntimeError, :ok, :ok, :ok]"#,
+        );
     }
 
     #[test]
@@ -20852,20 +20982,25 @@ mod tests {
         ]);
     }
 
+    /// `sub!` runs `str_mod_check` after the yield and raises on any
+    /// change to the receiver (ruby/ruby#20626); `sub` works from a copy
+    /// taken before it and never raises. Expectations from CRuby 4.0.9
+    /// with that change applied.
     #[test]
     fn sub_with_a_block_that_mutates_the_receiver() {
-        // `sub!` runs CRuby's `str_mod_check` after the yield and raises
-        // on a resize; `sub` works from a copy taken before it and never
-        // raises.
-        run_tests(&[
-            r#"s = "hello".dup; (s.sub!(/l/) { s << "x"; "y" } rescue [$!.class, $!.message])"#,
-            r#"s = "hello".dup; [s.sub(/l/) { s << "x"; "y" }, s]"#,
-            r#"s = "hello".dup; [s.sub(//) { s[0] = "x"; "" }, s]"#,
-            r#"s = "hello".dup; [(s.sub!(//) { s[0] = "x"; "" } rescue [$!.class, $!.message]), s]"#,
-            r#"s = "hello".dup; (s.gsub(/l/) { s << "x"; "y" } rescue [$!.class, $!.message])"#,
-            // The ordinary block forms are untouched.
-            r#"["hello".sub(/l/) { |m| m.upcase }, "hello".dup.sub!(/l+/) { "_" }, "hello".sub(/z/) { "!" }]"#,
-        ]);
+        run_test_following_20626(
+            r##"
+[
+(s = "hello".dup; (s.sub!(/l/) { s << "x"; "y" } rescue [$!.class, $!.message])),
+(s = "hello".dup; [s.sub(/l/) { s << "x"; "y" }, s]),
+(s = "hello".dup; [s.sub(//) { s[0] = "x"; "" }, s]),
+(s = "hello".dup; [(s.sub!(//) { s[0] = "x"; "" } rescue [$!.class, $!.message]), s]),
+(s = "hello".dup; (s.gsub(/l/) { s << "x"; "y" } rescue [$!.class, $!.message])),
+(["hello".sub(/l/) { |m| m.upcase }, "hello".dup.sub!(/l+/) { "_" }, "hello".sub(/z/) { "!" }])
+]
+            "##,
+            r#"[[RuntimeError, "string modified"], ["heylo", "hellox"], ["hello", "xello"], [[RuntimeError, "string modified"], "xello"], [RuntimeError, "string modified"], ["heLlo", "he_o", "hello"]]"#,
+        );
     }
 
     #[test]
@@ -21484,13 +21619,14 @@ mod tests {
 
     /// `String#scan` turns a pattern that answers `to_str` into a String
     /// pattern first, as `get_pat_quoted` does: the receiver is read as
-    /// that `to_str` left it, a block that changes the receiver's length
-    /// from what it was on entry raises "string modified", and the answer
-    /// is searched as a String pattern is (aligned to the receiver's
+    /// that `to_str` left it and snapshotted after it (ruby/ruby#20626),
+    /// so only a block's change is "string modified", and the answer is
+    /// searched as a String pattern is (aligned to the receiver's
     /// characters, a broken one refused, encodings checked).
+    /// Expectations from CRuby 4.0.9 with ruby/ruby#20626 applied.
     #[test]
     fn scan_converts_the_pattern_first() {
-        run_test_once(
+        run_test_following_20626(
             r##"
             def t; [:ok, yield]; rescue Exception => e; [e.class, e.message]; end
             class TS
@@ -21514,7 +21650,9 @@ mod tests {
             r << t { "abc".scan(TS.new("a".encode("UTF-16LE"))) }
             r << t { "a\xffb".dup.force_encoding("UTF-8").scan(1) }
             r
+            
             "##,
+            r#"[[:ok, [["b", "b", "b", "b", "b"], "ababbbb"]], [:ok, [["b", "b", "b", "b", "b"], "ababbbb"]], [:ok, [["b", "b", "b", "b"], "bbbb"]], [:ok, [[], ""]], [:ok, [[], nil]], [Encoding::CompatibilityError, "incompatible character encodings: Shift_JIS and BINARY (ASCII-8BIT)"], [RegexpError, "invalid multibyte character: /\\xFF/"], [:ok, ["\xFF", "\xFF"]], [Encoding::CompatibilityError, "incompatible character encodings: UTF-8 and UTF-16LE"], [TypeError, "wrong argument type Integer (expected Regexp)"]]"#,
         );
     }
 
@@ -21587,11 +21725,12 @@ mod tests {
 
     /// `String#scan`'s walk by character (a String pattern over Shift_JIS,
     /// EUC-JP, UTF-16 or UTF-32) raises "string modified" once a block has
-    /// changed the receiver's length, as the regex walk does; it used to
-    /// yield every match regardless.
+    /// changed the receiver, as the regex walk does — a same-length edit
+    /// included (ruby/ruby#20626). Expectations from CRuby 4.0.9 with
+    /// that change applied.
     #[test]
     fn scan_char_aligned_raises_string_modified() {
-        run_test_once(
+        run_test_following_20626(
             r##"
             def t; [:ok, yield]; rescue Exception => e; [e.class, e.message]; end
             class TS
@@ -21611,18 +21750,22 @@ mod tests {
               r << t { s.scan(b) { a << _1; s[0] = "c".encode(enc) }; s.size } + [a.size]
             end
             r
+            
             "##,
+            r#"[[RuntimeError, "string modified", 1], [RuntimeError, "string modified", 1], [:ok, 8, 5], [RuntimeError, "string modified", 1], [RuntimeError, "string modified", 1], [RuntimeError, "string modified", 1], [:ok, 8, 5], [RuntimeError, "string modified", 1], [RuntimeError, "string modified", 1], [RuntimeError, "string modified", 1], [:ok, 8, 5], [RuntimeError, "string modified", 1], [RuntimeError, "string modified", 1], [RuntimeError, "string modified", 1], [:ok, 8, 5], [RuntimeError, "string modified", 1]]"#,
         );
     }
 
     /// `String#scrub` with a block walked the receiver's own buffer across
     /// the yields, so a block that replaced the receiver left the walk
     /// reading freed memory (#2439). It walks a copy now, and checks the
-    /// receiver after each yield as CRuby's `enc_str_scrub` does: a new
-    /// length is "string modified", a same-length edit is not.
+    /// receiver after each yield as `enc_str_scrub` does with the
+    /// snapshot of ruby/ruby#20626: any change — a new length, a
+    /// same-length edit, a new encoding — is "string modified".
+    /// Expectations from CRuby 4.0.9 with that change applied.
     #[test]
     fn scrub_block_survives_a_changed_receiver() {
-        run_test_once(
+        run_test_following_20626(
             r##"
             def t; [:ok, yield]; rescue Exception => e; [e.class, e.message]; end
             junk = -> { 30.times { "Z" * 300 } }
@@ -21651,7 +21794,9 @@ mod tests {
             s = ("a\xFFb" * 2).force_encoding("UTF-8")
             r << t { x = s.scrub { s.force_encoding("BINARY"); "?" }; [x, s.encoding.name] }
             r
+            
             "##,
+            r#"[[RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [:ok, "a?ba?b"], [RuntimeError, "string modified"]]"#,
         );
     }
 
@@ -21777,10 +21922,12 @@ mod tests {
     /// taken before the lookup, which can run Ruby (a default proc, the
     /// value's `to_s`) that frees it (#2439). `sub!` also checks the
     /// receiver once the answer has been turned into a String, as
-    /// `rb_str_sub_bang` does (`rb_obj_as_string`, then `str_mod_check`).
+    /// `rb_str_sub_bang` does (`rb_obj_as_string`, then `str_mod_check`),
+    /// against the snapshot of ruby/ruby#20626. Expectations from CRuby
+    /// 4.0.9 with that change applied.
     #[test]
     fn sub_checks_the_receiver_after_ruby_ran() {
-        run_test_once(
+        run_test_following_20626(
             r##"
             def t; [:ok, yield]; rescue Exception => e; [e.class, e.message]; end
             def to_s_that(&b) = Object.new.tap { |o| o.define_singleton_method(:to_s) { b.(); "o" } }
@@ -21803,7 +21950,9 @@ mod tests {
             s = "a" * 100
             r << t { s.gsub!(/a/) { to_s_that { s.replace("q") } }; s.size }
             r
+            
             "##,
+            r#"[[:ok, 100], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [:ok, 100], [RuntimeError, "string modified"]]"#,
         );
     }
 
@@ -21979,6 +22128,136 @@ mod tests {
               a = ["abc", "def", 1]
               [a.map(&:frozen?), ["abc"][0].equal?("abc"), 2.times.map { ["q"][0] }.uniq.size, (+a[0]).equal?(a[0])]
             RUBY
+            "##,
+        );
+    }
+
+    /// Any change a block makes to the receiver (or to a String
+    /// separator) of `gsub`, `sub!`, `scan`, `split`, `each_line` and
+    /// `scrub` is `RuntimeError: string modified` — a same-length edit and
+    /// a new encoding included — as with the snapshot of ruby/ruby#20626
+    /// (Ruby Bug #22740, #2443).
+    #[test]
+    fn a_block_that_changes_the_receiver_is_detected() {
+        run_test_following_20626(
+            r##"
+            def t; [:ok, yield]; rescue Exception => e; [e.class, e.message]; end
+            r = []
+            # The reproduction of #2443.
+            r << t { s = +"aaaa"; s.gsub(/a/) { s[1] = "b"; "x" } }
+            r << t { s = "a" * 1000; s.gsub(/a/) { s[1] = "b"; "x" }.size }
+            r << t { s = "a" * 1000; s.sub!(/a/) { s[1] = "b"; "x" }; s[0, 4] }
+            r << t { s = +"aaaa"; a = []; s.scan(/a/) { a << _1; s[1] = "b" }; a }
+            r << t { s = "a" * 1000; a = []; s.scan(/a/) { a << _1; s[1] = "b" }; a.size }
+            r << t { s = +"a,b,c"; a = []; s.split(",") { a << _1; s.replace("x,y,z") }; a }
+            r << t { sep = +",,"; a = []; "a,,b,,c".split(sep) { a << _1; sep.replace(";;") }; a }
+            # Same bytes written back: a short receiver compares equal, a long one
+            # has moved to a buffer of its own (CRuby: the pointer moved).
+            [4, 1000].each do |n|
+              r << t { s = "a" * n; s.gsub(/a/) { s[-1] = "a"; "x" }.size }
+              r << t { s = "a" * n; s.scan(/a/) { s[-1] = "a" }.size }
+              r << t { s = "a" * n; s.gsub!(/a/) { s[-1] = "b"; "x" } }
+              r << t { s = "a" * n; s.gsub("a") { s[-1] = "b"; "x" } }
+              r << t { s = "a" * n; s.gsub(/a/, Hash.new { s[-1] = "b"; "x" }) }
+              r << t { s = "a" * n; s.gsub("a", Hash.new { s[-1] = "b"; "x" }) }
+              r << t { s = "a" * n; s.gsub(/a/) { s.force_encoding(Encoding::BINARY); "x" } }
+              r << t { s = "a" * n; s.scan(/a/) { s.force_encoding(Encoding::BINARY) } }
+              [["a ", nil], ["a,", ","], ["a,", /,/], ["a", ""]].each do |unit, sep|
+                r << t { s = unit * n; s.split(sep) { s[-1] = "b" } }
+                r << t { s = unit * n; s.split(sep) { s.force_encoding(Encoding::BINARY) } }
+              end
+            end
+            # `sub` works on a copy; `sub!` checks, with a block, a Hash, a String pattern.
+            r << t { s = +"aaaa"; [s.sub(/a/) { s[1] = "b"; "x" }, s] }
+            r << t { s = +"aaaa"; s.sub!(/a/) { s[1] = "a"; "x" }; s }
+            r << t { s = +"aaaa"; s.sub!("a") { s[1] = "b"; "x" }; s }
+            r << t { s = +"aaaa"; s.sub!(/a/, Hash.new { s[1] = "b"; "x" }); s }
+            # A chilled literal is snapshotted, a frozen String needs none.
+            r << t { s = "abc"; s.gsub(/b/) { s[0] = "q"; "B" } }
+            r << t { s = "x".freeze; s.gsub(/x/) { "y" } }
+            r << t { s = +"abc"; s.gsub(/b/) { s.replace("qbc"); "B" } }
+            # The split separator: checked after each field its search found, not
+            # after the trailing one; the receiver after every field.
+            r << t { sep = +","; a = []; "a,b,c".split(sep) { a << _1; sep[0] = ";" if _1 == "c" }; a }
+            r << t { sep = +","; a = []; "a,b,c".split(sep) { a << _1; sep[0] = ";" if _1 == "b" }; a }
+            r << t { sep = +","; a = []; "a,b,c,,".split(sep, -1) { a << _1; sep[0] = ";" if _1 == "" }; a }
+            r << t { sep = +","; a = []; "a,b,c".split(sep, 2) { a << _1; sep[0] = ";" }; a }
+            r << t { sep = +","; "a,b,c".split(sep) { sep.force_encoding(Encoding::BINARY) } }
+            r << t { s = +"abc"; a = []; s.split(/b/) { a << _1; s[0] = "q" if _1 == "c" }; a }
+            r << t { s = +"a,b,c"; o = Object.new; o.define_singleton_method(:to_str) { s[0] = "z"; "," }; a = []; s.split(o) { a << _1 }; [a, s] }
+            # `each_line`'s separator, likewise; the receiver is never checked.
+            r << t { sep = +","; a = []; "a,b,c".each_line(sep) { a << _1; sep[0] = ";" }; a }
+            r << t { sep = +","; a = []; "a,b,c".each_line(sep) { a << _1; sep[0] = ";" if _1 == "c" }; a }
+            r << t { sep = +","; a = []; "a,b,c,".each_line(sep, chomp: true) { a << _1; sep[0] = ";" if _1 == "c" }; a }
+            r << t { sep = +","; a = []; "a,b,c".each_line(sep) { a << _1; sep.force_encoding(Encoding::BINARY) }; a }
+            r << t { sep = +"\n"; a = []; "a\nb\r\n".each_line(sep, chomp: true) { a << _1; sep[0] = ";" if _1 == "b" }; a }
+            r << t { sep = +""; a = []; "a\n\nb\n\nc".each_line(sep) { a << _1; sep << ";" }; a }
+            r << t { o = Object.new; sep = +","; o.define_singleton_method(:to_str) { sep }; a = []; "a,b,c".each_line(o) { a << _1; sep[0] = ";" }; a }
+            r << t { s = +"a\nb\nc"; a = []; s.each_line { a << _1; s[0] = "z" }; [a, s] }
+            # `scrub`.
+            r << t { s = "\xFFabc\xE3\x80".dup.force_encoding("UTF-8"); s.scrub { s.setbyte(1, 0x78); "?" } }
+            r << t { s = "\xFFabc\xE3\x80".dup.force_encoding("UTF-8"); s.scrub { s.setbyte(1, 0x61); "?" } }
+            r << t { s = "\xFFabc\xE3\x80".dup.force_encoding("UTF-8"); s.scrub { s.force_encoding("BINARY"); "?" } }
+            r << t { s = "\x00\xD8\x42\x30".dup.force_encoding(Encoding::UTF_16LE); s.scrub { s.setbyte(2, 0x43); "?\x00".dup.force_encoding("UTF-16LE") } }
+            r << t { s = "\xFF" + "a" * 100 + "\xFF"; s.scrub! { s.setbyte(1, 0x62); "?" }; s.size }
+            r
+            "##,
+            r#"[[RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [:ok, 4], [:ok, 4], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [:ok, ["xaaa", "abaa"]], [:ok, "xaaa"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [:ok, "y"], [RuntimeError, "string modified"], [:ok, ["a", "b", "c"]], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [:ok, [["z", "b", "c"], "z,b,c"]], [RuntimeError, "string modified"], [:ok, ["a,", "b,", "c"]], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [:ok, ["a\n\n", "b\n\n", "c"]], [RuntimeError, "string modified"], [:ok, [["a\n", "b\n", "c"], "z\nb\nc"]], [RuntimeError, "string modified"], [:ok, "?abc?"], [RuntimeError, "string modified"], [RuntimeError, "string modified"], [RuntimeError, "string modified"]]"#,
+        );
+    }
+
+    /// `each_codepoint` walks a receiver that is its bytes (7-bit, or in a
+    /// single-byte encoding) as `each_byte` does, reading what the block
+    /// left (`rb_str_enumerate_bytes`); any other over its codepoints on
+    /// entry (#2443).
+    #[test]
+    fn each_codepoint_of_single_byte_receivers_reads_them_live() {
+        run_test_once(
+            r##"
+            r = []
+            s = +"abc"; a = []; s.each_codepoint { a << _1; s.replace("xyz" * 2) }; r << a
+            s = +"abc"; a = []; s.each_codepoint { a << _1; s.replace("xy") }; r << a
+            s = +"aéc"; a = []; s.each_codepoint { a << _1; s.replace("xyz" * 2) }; r << a
+            s = "abc".b; a = []; s.each_codepoint { a << _1; s.replace("\xff\xfe".b) }; r << a
+            s = "ab\xff".dup.force_encoding("ISO-8859-1"); a = []; s.each_codepoint { a << _1; s << "!" if a.size < 4 }; r << a
+            r
+            "##,
+        );
+    }
+
+    /// `@ivar =` on a chilled String warns as `instance_variable_set` does
+    /// (`rb_ivar_set` runs the chilled check), from the interpreter, from
+    /// JIT-compiled code (the frozen guard deoptimizes on a chilled
+    /// receiver too) and through `attr_writer` (#2445).
+    #[test]
+    fn ivar_assignment_on_a_chilled_string_warns() {
+        run_test_once(
+            r##"
+            msgs = []
+            Warning.singleton_class.alias_method(:__orig_warn, :warn)
+            Warning.define_singleton_method(:warn) { |m, category: nil| msgs << [m.sub(/\A.*?:(\d+):/, '\1:'), category] }
+            Warning[:deprecated] = true
+            z = "x"
+            z.instance_eval { @a = 1 }
+            y = :sym.to_s
+            y.instance_eval { @b = 2 }
+            class String
+              def __set_c(v) = @c = v
+              attr_writer :__d
+            end
+            ivars = []
+            30.times do |i|
+              s = "lit"
+              s.__set_c(i)
+              s.__d = i
+              s.__set_c(i)
+              ivars << s.instance_variables
+            end
+            f = "frozen".freeze
+            e = (f.instance_eval { @a = 1 } rescue $!.class)
+            Warning.singleton_class.alias_method(:warn, :__orig_warn)
+            Warning[:deprecated] = false
+            [msgs.tally, z.instance_variables, y.instance_variables, ivars.uniq, e]
             "##,
         );
     }
