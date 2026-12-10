@@ -5697,12 +5697,18 @@ pub(crate) fn string_snapshot(mut receiver: Value) -> Value {
 /// signal that matches CRuby here — monoruby reallocates the buffer on
 /// in-place same-length edits (copy-on-write detach), so a pointer
 /// comparison would over-trigger on mutations CRuby treats as in place.
+#[inline]
 pub(crate) fn check_string_not_modified(recv: Value, expected_len: usize) -> Result<()> {
     if recv.as_rstring_inner().len() != expected_len {
-        Err(MonorubyErr::runtimeerr("string modified"))
+        Err(string_modified())
     } else {
         Ok(())
     }
+}
+
+#[cold]
+fn string_modified() -> MonorubyErr {
+    MonorubyErr::runtimeerr("string modified")
 }
 
 ///
