@@ -3201,6 +3201,10 @@ pub(super) enum AsmInst {
     /// `array_index` call is dispatched in `gen_array_index`.
     ArrayIndex {
         kind: ArrayIndexKind,
+        /// Receives the element (nil when out of range): a pool register the
+        /// caller binds as the result's resident, so a consumer in the same
+        /// block reads it without a stack round trip.
+        dst: GP,
     },
     /// §20 (B): array integer-index **assign** (`ary[idx] = src`). Typed twin of
     /// `ArrayIndex`; carries the `using_fpr` save-set and the generic-path error

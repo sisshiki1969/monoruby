@@ -33,16 +33,23 @@ pub(crate) fn array_integer_index(
         idx: SlotId,
     ) {
         self.load_array_ty(ir, store, base, GP::Rdi);
-        if let Some(idx) = self.is_u16(idx) {
-            ir.push(AsmInst::ArrayIndex {
-                kind: ArrayIndexKind::U16(idx),
-            });
+        let kind = if let Some(idx) = self.is_u16(idx) {
+            ArrayIndexKind::U16(idx)
         } else {
             let kind = self.fixnum_index_kind(idx);
             self.load_fixnum(ir, idx, GP::Rsi);
-            ir.push(AsmInst::ArrayIndex { kind });
-        }
-        self.def_rax2acc(ir, dst);
+            kind
+        };
+        // The element goes straight into a pool register, bound as `dst`'s
+        // (dirty) resident: an integer op in the same block consumes it
+        // without the store and reload through `dst`'s home, and a dead
+        // temporary is never stored at all. The lowering touches no pool
+        // register, so the other residents survive; `alloc_gp_for` comes
+        // after the operand loads, which may read residents (a victim it
+        // spills keeps its value in the register until the store).
+        let gp = self.alloc_gp_for(ir, dst, Guarded::Value);
+        ir.push(AsmInst::ArrayIndex { kind, dst: gp });
+        self.bind_gp_resident(gp, dst);
     }
 
     ///
