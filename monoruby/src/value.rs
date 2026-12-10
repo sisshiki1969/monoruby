@@ -2306,7 +2306,7 @@ pub(crate) fn emit_chilled_literal_mutation_warning(
 /// call site of the builtin that is running), with an optional second
 /// line, through `Kernel#warn(category: :deprecated)` so `$VERBOSE`,
 /// `Warning[:deprecated]` and a `Warning.warn` override all apply
-/// (#2441). Bare on `$stderr` during bootstrap, before the helper exists.
+/// (#2441).
 ///
 fn warn_deprecated_here(
     vm: &mut Executor,
@@ -2325,41 +2325,24 @@ fn warn_deprecated_here(
         return vm.warn_deprecated(globals, &msg);
     }
     let helper = IdentId::get_id("__warn_deprecated_here");
-    if globals.store.check_method(main, helper).is_some() {
-        let mut args = vec![Value::string_from_str(msg)];
-        if let Some(detail) = detail {
-            args.push(Value::string(detail));
-        }
-        vm.invoke_method_inner(globals, helper, main, &args, None, None)?;
+    // Silent during bootstrap, before the helper is defined: the
+    // interpreter's own files make no chilled strings.
+    if globals.store.check_method(main, helper).is_none() {
         return Ok(());
     }
-    let stderr = globals
-        .get_gvar(IdentId::get_id("$stderr"))
-        .unwrap_or(Value::nil());
-    if stderr.is_nil() {
-        return Ok(());
-    }
-    let mut line = format!("warning: {msg}\n");
+    let mut args = vec![Value::string_from_str(msg)];
     if let Some(detail) = detail {
-        line.push_str(&detail);
-        line.push('\n');
+        args.push(Value::string(detail));
     }
-    vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("write"),
-        stderr,
-        &[Value::string(line)],
-        None,
-        None,
-    )?;
+    vm.invoke_method_inner(globals, helper, main, &args, None, None)?;
     Ok(())
 }
 
 ///
 /// Emit the CRuby-compatible deprecation warning for mutating a chilled
 /// string (one returned by `Symbol#to_s`). Gated by `Warning[:deprecated]`;
-/// writes to Ruby-level `$stderr` so that mspec's `complain` matcher can
-/// capture it. The chilled flag should be cleared on the caller *before*
+/// goes through `Warning.warn`, whose default writes to Ruby-level
+/// `$stderr`, so that mspec's `complain` matcher can capture it. The chilled flag should be cleared on the caller *before*
 /// invoking this helper so that failing tests still leave the string in a
 /// consistent state.
 ///
