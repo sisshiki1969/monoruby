@@ -1711,13 +1711,13 @@ impl Codegen {
             // `ir.inline` closures, so `AsmInst` is `Clone`). The per-arch
             // index-register setup + `array_index*` call lives in
             // `gen_array_index*`.
-            AsmInst::ArrayIndex { kind } => {
+            AsmInst::ArrayIndex { kind, dst } => {
                 self.lower_via_inline(
                     store,
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.gen_array_index(kind);
+                        cg.gen_array_index(kind, dst);
                     },
                 );
             }

@@ -133,3 +133,75 @@ fn pinned_local_seen_by_a_thread() {
         "#,
     );
 }
+
+#[test]
+fn two_pinned_locals_under_register_pressure() {
+    // `i` and `j` are both pinned (R11, R10). `s / (t + i)` loads two
+    // operands into the two registers left and wants a distinct result
+    // register, so the block hands the second pin's register over; the
+    // next block of the loop reloads the pin. The last call starts `j`
+    // at 2**61, so `j * 2` overflows into a Bignum and deopts with both
+    // pins live.
+    run_test(
+        r#"
+        def f(n, j)
+          i = 0
+          s = 1
+          t = 7
+          while i < n && j > 0
+            a = s / (t + i)
+            b = s * t - a * (j % 13)
+            s = (s + a - b + i * (j % 5)) % 1000003
+            s += 1 if j * 2 < 0
+            i += 1
+            j -= 1
+          end
+          [s, i, j]
+        end
+        res = 30.times.map { |k| f(50 + k, 100) }
+        res << f(10, 2**61)
+        res
+        "#,
+    );
+}
+
+#[test]
+fn array_element_lands_in_a_register() {
+    // The element `a[i]` goes straight into a GP register (no store and
+    // reload of its slot); an index past either end gives nil there.
+    // Inline (<= 5 elements), heap and shared-view Arrays take the same
+    // branchless path; writes go through the generic path for a shared
+    // view (copy first) and a frozen Array (FrozenError).
+    run_test(
+        r#"
+        def sum(a)
+          s = 0
+          i = -a.size - 2
+          while i < a.size + 2
+            s += (a[i] || 100) * 3
+            i += 1
+          end
+          s
+        end
+        def bump(a)
+          i = 0
+          while i < a.size
+            a[i] = a[i] + 1
+            i += 1
+          end
+          a
+        rescue => e
+          e.class
+        end
+        heap = (0..20).to_a
+        view = heap[2, 15]
+        res = []
+        30.times do
+          res << sum([1, 2, 3]) << sum(heap) << sum(view)
+          res << bump([1, 2]).sum << bump(heap).sum << bump(view).sum
+        end
+        res << heap << view << bump([1, 2, 3].freeze)
+        res
+        "#,
+    );
+}

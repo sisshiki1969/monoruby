@@ -11,38 +11,38 @@ impl Codegen {
     /// - rsi: index non-negative i64
     ///
     /// ### out
-    /// - rax: result Value
+    /// - dst: result Value (nil when out of range)
     ///
-    pub(crate) fn array_index(&mut self, out_range: &DestLabel) {
+    /// ### destroy
+    /// - rax, rdi
+    ///
+    pub(crate) fn array_index(&mut self, out_range: &DestLabel, dst: GP) {
+        let d = dst as u64;
         let exit = self.jit.label();
-        let heap = self.jit.label();
+        // Inline and heap storage meet without a branch: both the length and
+        // the element base are selected by the `capa > ARRAY_INLINE_CAPA`
+        // test (the `cmov` sources are fields of the RValue itself, so they
+        // are always readable). A heap Array used to leave for the cold page
+        // and come back, two taken branches per access.
         monoasm! { &mut self.jit,
             movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
             cmpq rax, (ARRAY_INLINE_CAPA);
-            jgt  heap;
-            // inline
+            cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
+            // `lea` leaves the flags alone.
+            lea  rdi, [rdi + (RVALUE_OFFSET_INLINE)];
+            cmovgtq rdi, [rdi + (RVALUE_OFFSET_HEAP_PTR as i32 - RVALUE_OFFSET_INLINE as i32)];
             // rsi must be a positive integer.
             cmpq rax, rsi;
             // upper bound check
             jle  out_range;
-            movq rax, [rdi + rsi * 8 + (RVALUE_OFFSET_INLINE)];
+            movq R(d), [rdi + rsi * 8];
         exit:
         }
 
         self.jit.select_page(1);
         monoasm! { &mut self.jit,
-        heap:
-            // heap
-            // rsi must be a positive integer.
-            movq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
-            cmpq rax, rsi;
-            // upper bound check
-            jle  out_range;
-            movq rdi, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
-            movq rax, [rdi + rsi * 8];
-            jmp exit;
         out_range:
-            movl rax, (NIL_VALUE);
+            movl R(d), (NIL_VALUE);
             jmp  exit;
         }
         self.jit.select_page(0);
@@ -67,21 +67,30 @@ impl Codegen {
         wb: bool,
     ) {
         let exit = self.jit.label();
-        let heap = self.jit.label();
 
         monoasm! { &mut self.jit,
             // A frozen receiver raises `FrozenError` from the generic path.
             testb [rdi + (RVALUE_OFFSET_FLAG as i32)], (0b10);
             jnz  generic;
             movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
+            // A shared view must not be written in place: its `ptr` is the
+            // root's buffer, which its other views read. The generic path
+            // copies it first (`owned_mut`). The tag is never an inline
+            // length, so the test needs no storage check before it.
+            movq rcx, (ARRAY_SHARED_TAG);
+            cmpq rax, rcx;
+            jeq  generic;
+            // Inline and heap storage meet without a branch (see
+            // `array_index`); `rdi` stays the Array for the barrier.
             cmpq rax, (ARRAY_INLINE_CAPA);
-            jgt  heap;
-            // inline
+            cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
+            lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
+            cmovgtq rcx, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
             // rsi must be a positive integer.
             cmpq rax, rsi;
             // upper bound check
             jle  generic;
-            movq [rdi + rsi * 8 + (RVALUE_OFFSET_INLINE)], rdx;
+            movq [rcx + rsi * 8], rdx;
         };
         // Write barrier: rdi = the array (parent), rdx = stored value.
         if wb {
@@ -92,29 +101,6 @@ impl Codegen {
         };
 
         self.jit.select_page(1);
-        monoasm! { &mut self.jit,
-        heap:
-            // A shared view must not be written in place: its `ptr` is the
-            // root's buffer, which its other views read. The generic path
-            // copies it first (`owned_mut`).
-            movq rcx, (ARRAY_SHARED_TAG);
-            cmpq rax, rcx;
-            jeq  generic;
-            movq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
-            // upper range check
-            cmpq rax, rsi;
-            jle generic;
-        };
-        // Write barrier before `rdi` is repointed at the heap buffer:
-        // rdi = the array (parent), rdx = stored value.
-        if wb {
-            self.emit_write_barrier_rdi(GP::Rdx);
-        }
-        monoasm! { &mut self.jit,
-            movq rdi, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
-            movq [rdi + rsi * 8], rdx;
-            jmp  exit;
-        };
         self.jit.bind_label(generic.clone());
         self.fpr_save(using_fpr);
         monoasm! { &mut self.jit,
@@ -137,21 +123,21 @@ impl Codegen {
     /// The index-register setup + `array_index` call that used to live in the
     /// `ir.inline(|gen| …)` closure, now driven by the typed `ArrayIndexKind`.
     ///
-    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind) {
+    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
         match kind {
             ArrayIndexKind::U16(idx) => {
                 let out_range = self.jit.label();
                 monoasm! { &mut self.jit,
                     movl rsi, (idx);
                 }
-                self.array_index(&out_range);
+                self.array_index(&out_range, dst);
             }
             ArrayIndexKind::NonNegFixnum => {
                 let generic = self.jit.label();
                 monoasm! { &mut self.jit,
                     sarq  rsi, 1;
                 };
-                self.array_index(&generic);
+                self.array_index(&generic, dst);
             }
             ArrayIndexKind::Fixnum => {
                 let generic = self.jit.label();
@@ -163,7 +149,7 @@ impl Codegen {
                     js   negative;
                 checked:
                 };
-                self.array_index(&generic);
+                self.array_index(&generic, dst);
 
                 self.jit.select_page(1);
                 self.jit.bind_label(negative);

@@ -31,38 +31,39 @@ impl Codegen {
     /// - Rsi (x3): index, non-negative i64
     ///
     /// ### out
-    /// - Rax (x0): result Value (NIL when out of range)
+    /// - dst: result Value (NIL when out of range)
     ///
-    pub(crate) fn array_index(&mut self, out_range: &DestLabel) {
-        // Unlike x86, the cold (heap / out-of-range) blocks are laid out inline
-        // on the same page: aarch64 b/b.cond can't reach monoasm's second page
-        // (it is mapped far past the ±128 MB branch range).
+    /// ### destroy
+    /// - x0, x9, x10, x11
+    ///
+    pub(crate) fn array_index(&mut self, out_range: &DestLabel, dst: GP) {
+        let d = dst.a64().0;
+        // Inline and heap storage meet without a branch: the length and the
+        // element base are both selected by the `capa > ARRAY_INLINE_CAPA`
+        // test (every load is a field of the RValue itself). A heap Array
+        // used to branch to its own block and back, two taken branches per
+        // access. The out-of-range block is laid out inline: aarch64
+        // b/b.cond can't reach monoasm's second page (it is mapped far past
+        // the ±128 MB branch range).
         let exit = self.jit.label();
-        let heap = self.jit.label();
         let out_range = out_range.clone();
         monoasm_arm64! { &mut self.jit,
             ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+            ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+            ldr x10, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+            add x11, x4, #(RVALUE_OFFSET_INLINE as u32);
             cmp x0, #(ARRAY_INLINE_CAPA as u32);
-            b.gt heap;
-            // inline: x3 (index) is a non-negative integer.
-            cmp x0, x3;                              // capa vs index
-            b.le out_range;                          // index >= capa -> out of range
-            add x9, x4, x3, lsl #3;
-            ldr x0, [x9, #(RVALUE_OFFSET_INLINE as u32)];
-            b exit;
-        }
-        self.jit.bind_label(heap);
-        monoasm_arm64! { &mut self.jit,
-            ldr x0, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+            csel x0, x9, x0, gt;                     // length
+            csel x9, x10, x11, gt;                   // element base
+            // x3 (index) is a non-negative integer.
             cmp x0, x3;
-            b.le out_range;
-            ldr x4, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
-            ldr x0, [x4, x3, lsl #3];
+            b.le out_range;                          // index >= len -> out of range
+            ldr x(d), [x9, x3, lsl #3];
             b exit;
         }
         self.jit.bind_label(out_range);
         monoasm_arm64! { &mut self.jit,
-            mov x0, #(NIL_VALUE as u32);
+            mov x(d), (NIL_VALUE);
         }
         self.jit.bind_label(exit); // out_range falls through to exit
     }
@@ -86,54 +87,41 @@ impl Codegen {
         error: &DestLabel,
         wb: bool,
     ) {
-        // Cold (heap / generic-C-call) blocks laid out inline; see array_index
-        // for why select_page can't be used on aarch64.
+        // The generic C-call block is laid out inline; see array_index for
+        // why select_page can't be used on aarch64.
         let exit = self.jit.label();
-        let heap = self.jit.label();
         let generic = generic.clone();
         monoasm_arm64! { &mut self.jit,
             // A frozen receiver raises `FrozenError` from the generic path.
             ldrb w9, [x4, #(RVALUE_OFFSET_FLAG as u32)];
             tbnz x9, #(1), generic;
             ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+            // A shared view must not be written in place: its `ptr` is the
+            // root's buffer, which its other views read. The generic path
+            // copies it first (`owned_mut`). The tag is never an inline
+            // length, so the test needs no storage check before it.
+            mov x9, (ARRAY_SHARED_TAG as u64);
+            cmp x0, x9;
+            b.eq generic;
+            // Inline and heap storage meet without a branch (see
+            // `array_index`); x4 stays the Array for the barrier.
+            ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+            ldr x10, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+            add x11, x4, #(RVALUE_OFFSET_INLINE as u32);
             cmp x0, #(ARRAY_INLINE_CAPA as u32);
-            b.gt heap;
-            // inline: x3 (index) is a non-negative integer.
+            csel x0, x9, x0, gt;                     // length
+            csel x9, x10, x11, gt;                   // element base
+            // x3 (index) is a non-negative integer.
             cmp x0, x3;
-            b.le generic;                            // index >= capa -> generic
-            add x9, x4, x3, lsl #3;
-            str x2, [x9, #(RVALUE_OFFSET_INLINE as u32)];  // src (Rdx) -> slot
+            b.le generic;                            // index >= len -> generic
+            add x9, x9, x3, lsl #3;
+            str x2, [x9];                            // src (Rdx) -> slot
         }
         // Write barrier: x4 (Rdi) = the array (parent), x2 (Rdx) = stored value.
         if wb {
             self.emit_write_barrier(GP::Rdi, GP::Rdx);
         }
         monoasm_arm64! { &mut self.jit, b exit; }
-        self.jit.bind_label(heap);
-        // A shared view must not be written in place: its `ptr` is the
-        // root's buffer, which its other views read. The generic path
-        // copies it first (`owned_mut`).
-        monoasm_arm64! { &mut self.jit,
-            mov x9, (ARRAY_SHARED_TAG as u64);
-            cmp x0, x9;
-            b.eq generic;
-        }
-        monoasm_arm64! { &mut self.jit,
-            ldr x0, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
-            cmp x0, x3;
-            b.le generic;
-        }
-        // Write barrier before `x4` (Rdi) is repointed at the heap buffer:
-        // x4 = the array (parent), x2 (Rdx) = stored value.
-        if wb {
-            self.emit_write_barrier(GP::Rdi, GP::Rdx);
-        }
-        monoasm_arm64! { &mut self.jit,
-            ldr x4, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
-            add x9, x4, x3, lsl #3;
-            str x2, [x9];
-            b exit;
-        }
         self.jit.bind_label(generic);
         self.emit_fpr_save(using_fpr, false);
         // set_array_integer_index(base, index, vm, globals, src). Source regs at
@@ -161,21 +149,21 @@ impl Codegen {
     /// (aarch64). The index-register setup + `array_index` call that used to live
     /// in the `ir.inline(|gen| …)` closure, driven by the typed `ArrayIndexKind`.
     ///
-    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind) {
+    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
         match kind {
             ArrayIndexKind::U16(idx) => {
                 let out_range = self.jit.label();
                 monoasm_arm64! { &mut self.jit,
                     mov x3, (idx as u64);   // index (already non-negative)
                 }
-                self.array_index(&out_range);
+                self.array_index(&out_range, dst);
             }
             ArrayIndexKind::NonNegFixnum => {
                 let generic = self.jit.label();
                 monoasm_arm64! { &mut self.jit,
                     asr x3, x3, #1;         // untag index (proven non-negative)
                 }
-                self.array_index(&generic);
+                self.array_index(&generic, dst);
             }
             ArrayIndexKind::Fixnum => {
                 // Single-page layout (no select_page — see Codegen::array_index):
@@ -195,7 +183,7 @@ impl Codegen {
                     b generic;              // past the start -> out of range
                 }
                 self.jit.bind_label(checked.clone());
-                self.array_index(&generic);
+                self.array_index(&generic, dst);
             }
         }
     }

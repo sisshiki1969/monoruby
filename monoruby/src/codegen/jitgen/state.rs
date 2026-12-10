@@ -727,16 +727,19 @@ impl AbstractState {
     /// entry starts from that entry's own frame, still shared with the
     /// entry until its bridge is done, and writing the pin it already has
     /// (none, outside a pinned loop) would copy the frame for nothing.
-    pub(in crate::codegen::jitgen) fn set_entry_pin(&mut self, slot: Option<SlotId>) {
+    pub(in crate::codegen::jitgen) fn set_entry_pin(
+        &mut self,
+        slots: crate::codegen::jitgen::gp_alloc::PinSlots,
+    ) {
         let frame: &AbstractFrame = self;
-        let (new, old) = (frame.entry_pin(slot), frame.gp_regfile.pin());
-        let same = match (new, old) {
+        let (new, old) = (frame.entry_pin(slots), frame.gp_regfile.pins());
+        let same = new.iter().zip(old.iter()).all(|pair| match pair {
             (None, None) => true,
             (Some(a), Some(b)) => a.reg == b.reg && a.slot == b.slot && a.valid == b.valid,
             _ => false,
-        };
+        });
         if !same {
-            std::ops::DerefMut::deref_mut(self).set_entry_pin(slot);
+            std::ops::DerefMut::deref_mut(self).set_entry_pin(slots);
         }
     }
 
@@ -1475,23 +1478,31 @@ impl AbstractFrame {
         }
     }
 
-    /// Install the loop pin of a block's entry state: `slot` is the local
-    /// the enclosing loop pins (`None` outside a pinned loop). The entry
-    /// state claims the pin register valid wherever the slot's home is
+    /// Install the loop pins of a block's entry state: `slots` are the
+    /// locals the enclosing loop pins (none outside a pinned loop). The
+    /// entry state claims a pin register valid wherever the slot's home is
     /// current, and every edge into the block makes it so
     /// ([`Self::bridge_pin`]).
-    pub(in crate::codegen::jitgen) fn set_entry_pin(&mut self, slot: Option<SlotId>) {
-        let pin = self.entry_pin(slot);
-        self.gp_regfile.set_pin(pin);
+    pub(in crate::codegen::jitgen) fn set_entry_pin(
+        &mut self,
+        slots: crate::codegen::jitgen::gp_alloc::PinSlots,
+    ) {
+        let pins = self.entry_pin(slots);
+        self.gp_regfile.set_pins(pins);
     }
 
-    /// The pin [`Self::set_entry_pin`] installs for `slot`.
-    fn entry_pin(&self, slot: Option<SlotId>) -> Option<crate::codegen::jitgen::gp_alloc::LoopPin> {
-        use crate::codegen::jitgen::gp_alloc::{LoopPin, PIN_REG};
-        slot.map(|slot| LoopPin {
-            reg: PIN_REG,
-            slot,
-            valid: matches!(self.mode(slot), LinkMode::S(_) | LinkMode::Sf(_, _)),
+    /// The pins [`Self::set_entry_pin`] installs for `slots`.
+    fn entry_pin(
+        &self,
+        slots: crate::codegen::jitgen::gp_alloc::PinSlots,
+    ) -> crate::codegen::jitgen::gp_alloc::Pins {
+        use crate::codegen::jitgen::gp_alloc::{LoopPin, PIN_REGS};
+        std::array::from_fn(|k| {
+            slots[k].map(|slot| LoopPin {
+                reg: PIN_REGS[k],
+                slot,
+                valid: matches!(self.mode(slot), LinkMode::S(_) | LinkMode::Sf(_, _)),
+            })
         })
     }
 
@@ -1505,17 +1516,25 @@ impl AbstractFrame {
     /// `src` is the edge's own pin, taken before the bridge consumed its
     /// state.
     pub(in crate::codegen::jitgen) fn bridge_pin(
-        src: Option<crate::codegen::jitgen::gp_alloc::LoopPin>,
+        src: crate::codegen::jitgen::gp_alloc::Pins,
         ir: &mut AsmIr,
         target: &SlotState,
     ) {
-        let Some(p) = target.gp_regfile.pin().filter(|p| p.valid) else {
-            return;
-        };
-        let carried = ir.is_empty()
-            && src.is_some_and(|q| q.valid && q.slot == p.slot && q.reg == p.reg);
-        if !carried {
-            ir.stack2reg(p.slot, p.reg);
+        // Whether the bridge emitted nothing is decided once, before the
+        // first reload: a reload into one pin register clobbers no other.
+        let empty = ir.is_empty();
+        for p in target.gp_regfile.pins().into_iter().flatten() {
+            if !p.valid {
+                continue;
+            }
+            let carried = empty
+                && src
+                    .iter()
+                    .flatten()
+                    .any(|q| q.valid && q.slot == p.slot && q.reg == p.reg);
+            if !carried {
+                ir.stack2reg(p.slot, p.reg);
+            }
         }
     }
 
@@ -1531,11 +1550,9 @@ impl AbstractFrame {
         for (reg, slot) in spills {
             ir.reg2stack(reg, slot);
         }
-        if let Some(src) = refill
-            && let Some(pin) = self.gp_regfile.pin()
-        {
-            ir.reg_move(src, pin.reg);
-            self.gp_regfile.validate_pin();
+        for (src, pin) in refill {
+            ir.reg_move(src, pin);
+            self.gp_regfile.validate_pin(pin);
         }
     }
 
