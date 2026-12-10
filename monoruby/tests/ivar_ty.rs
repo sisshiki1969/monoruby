@@ -220,3 +220,104 @@ fn ivar_ty_unrun_division_fills_its_cache() {
         "#,
     );
 }
+
+// A slot that has only ever held `nil` is loaded as the constant `nil`
+// (`JitContext::ivar_nil_only`): the branch it guards is compiled away.
+// These pin each way the first non-nil write can reach a unit that
+// folded it.
+
+#[test]
+fn ivar_nil_only_widened_by_callee() {
+    run_test_once(
+        r#"
+        class M
+          def initialize; @mon = nil; @hits = 0; end
+          def hook(i); @mon = ->(x) { x * 2 } if i == 250; end
+          def step(i)
+            hook(i)
+            if @mon
+              @hits += @mon.call(i)
+            end
+            @hits
+          end
+        end
+        m = M.new
+        r = 0
+        400.times { |i| r = m.step(i) }
+        r
+        "#,
+    );
+}
+
+#[test]
+fn ivar_nil_only_widened_in_loop() {
+    run_test_once(
+        r#"
+        class L
+          def initialize; @stop = nil; end
+          def stop! = @stop = :done
+          def run
+            i = 0
+            while i < 1000
+              return [i, @stop] if @stop
+              stop! if i == 700
+              i += 1
+            end
+            [i, @stop]
+          end
+        end
+        l = L.new
+        a = L.new.run
+        b = L.new.run
+        [a, b]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_nil_only_attr_reader() {
+    run_test_once(
+        r#"
+        class N
+          attr_reader :tag, :anchor
+          def initialize(t); @tag = nil; @anchor = t; end
+        end
+        def f(n) = n.tag ? n.tag.to_s : "none"
+        def g(a)
+          r = []
+          a.each { |n| r << f(n) }
+          r
+        end
+        a = Array.new(10) { |i| N.new(i) }
+        x = nil
+        300.times { |i| x = g(a) }
+        a[3].instance_variable_set(:@tag, :x)
+        [x, g(a)]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_nil_only_widened_by_another_thread() {
+    run_test_once(
+        r#"
+        class F
+          attr_accessor :flag
+          def initialize; @flag = nil; end
+          def wait
+            i = 0
+            while i < 500_000_000
+              break if @flag
+              i += 1
+            end
+            [i < 500_000_000, @flag]
+          end
+        end
+        f = F.new
+        t = Thread.new { sleep 0.05; f.flag = true }
+        r = f.wait
+        t.join
+        r
+        "#,
+    );
+}
