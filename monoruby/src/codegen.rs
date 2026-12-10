@@ -6,6 +6,7 @@ use monoasm::*;
 // it directly instead.
 #[cfg(target_arch = "x86_64")]
 use monoasm_macro::monoasm;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 mod compiler;
@@ -87,14 +88,48 @@ thread_local! {
     });
 }
 
-#[cfg(not(test))]
-const COUNT_START_COMPILE: i32 = 20;
-#[cfg(test)]
-const COUNT_START_COMPILE: i32 = 5;
-#[cfg(not(test))]
-const COUNT_LOOP_START_COMPILE: i32 = 100;
-#[cfg(test)]
-const COUNT_LOOP_START_COMPILE: i32 = 15;
+/// Calls before a method is compiled, and loop iterations before a loop
+/// is. They were 20 and 100: on ruby-bench that compiled many methods that
+/// never became hot and fixed their types from too few calls, and 60 / 300
+/// cut the instructions of a 4-iteration run by 1.5% on average (ruby-lsp
+/// 6%, activerecord 4%) without making any benchmark slower.
+const DEFAULT_COUNT_START_COMPILE: i32 = 60;
+const DEFAULT_COUNT_LOOP_START_COMPILE: i32 = 300;
+
+/// The thresholds in force, process-wide. The test harness sets the old
+/// ones (`set_jit_thresholds`): its `run_test` runs a snippet 25 times and
+/// expects the methods in it to be compiled by then.
+static JIT_CALL_THRESHOLD: AtomicI32 = AtomicI32::new(if cfg!(test) {
+    5
+} else {
+    DEFAULT_COUNT_START_COMPILE
+});
+static JIT_LOOP_THRESHOLD: AtomicI32 = AtomicI32::new(if cfg!(test) {
+    15
+} else {
+    DEFAULT_COUNT_LOOP_START_COMPILE
+});
+
+fn count_start_compile() -> i32 {
+    JIT_CALL_THRESHOLD.load(Ordering::Relaxed)
+}
+
+fn count_loop_start_compile() -> i32 {
+    JIT_LOOP_THRESHOLD.load(Ordering::Relaxed)
+}
+
+///
+/// Set the method and loop JIT thresholds for the whole process.
+///
+/// The loop threshold is an immediate in the VM's loop handler, emitted
+/// when an interpreter instance's `Codegen` is created, so this must run
+/// before the process's first instance is (the test harness calls it
+/// first thing in `Globals::new_test`).
+///
+pub(crate) fn set_jit_thresholds(call: i32, loop_: i32) {
+    JIT_CALL_THRESHOLD.store(call, Ordering::Relaxed);
+    JIT_LOOP_THRESHOLD.store(loop_, Ordering::Relaxed);
+}
 const COUNT_RECOMPILE_ARECV_CLASS: i32 = 5;
 const COUNT_DEOPT_RECOMPILE: i32 = 10;
 /// See `Codegen::recompile_counts`.

@@ -76,7 +76,7 @@ impl Codegen {
                     // path — fires regardless of the flag.
                     self.a64_far_branch(&vm_entry, false);
                 } else {
-                    let counter_addr = Box::into_raw(Box::new(COUNT_START_COMPILE)) as u64;
+                    let counter_addr = Box::into_raw(Box::new(count_start_compile())) as u64;
                     let entry_addr = self.jit.get_label_address(&entry).as_ptr() as u64;
                     self.jit_stubs.insert(
                         entry_addr,

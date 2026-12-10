@@ -1253,7 +1253,7 @@ impl Codegen {
     /// counter at `[PC+0]` (i32) and the compiled-loop codeptr at `[PC+8]`
     /// (written by `compile_partial` via `BytecodePtr::write2`). When the
     /// codeptr is set, jump straight into the compiled loop. Otherwise bump the
-    /// counter and, once it reaches `COUNT_LOOP_START_COMPILE`, call
+    /// counter and, once it reaches `count_loop_start_compile()`, call
     /// `jit_compile_loop` to compile the loop body. A captured (on-heap /
     /// invalidated) frame skips the JIT — its locals may be aliased on the
     /// heap, which the register-caching JIT can't honour.
@@ -1310,7 +1310,7 @@ impl Codegen {
             ldr w11, [x(PC.0)];            // per-loop hit counter (i32)
             add w11, w11, #(1);
             str w11, [x(PC.0)];
-            cmp w11, #(COUNT_LOOP_START_COMPILE);
+            cmp w11, #(count_loop_start_compile());
         );
         self.jit.bcond_label(Cond::Ge, &compile);
         monoasm_arm64!(&mut self.jit,

@@ -131,7 +131,7 @@ JIT がガード無しで基本演算を仮定するのは、整数・浮動小�
 3. **無効化** — `set_bop_redefine` は `Store::evict_jit_code_for_bop(class,
    name)` で、その組に依存した iseq（`depends_on_bop`）**だけ**のコードを
    捨てる（`evict_jit_code`）。捨てたメソッドは `Codegen::rearm_jit_stub` が
-   wrapper のウォームアップ stub を戻してカウンタを `COUNT_START_COMPILE` に
+   wrapper のウォームアップ stub を戻してカウンタを `count_start_compile()` に
    再装填するので、次のウォームアップで再コンパイルされる。ループ本体は
    `clear_loop_jit_entries` がバイトコード内 `LoopStart` の `[pc+8]` を
    クリアする。このオペランドは三値（`0` = 未コンパイル、`1` = コンパイルが
