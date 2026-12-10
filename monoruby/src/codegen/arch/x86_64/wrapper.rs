@@ -109,7 +109,7 @@ impl Codegen {
         let vm_entry = self.vm_entry();
         let entry = self.jit.label();
         let entry_addr = self.jit.get_current_address().as_ptr() as u64;
-        let (cont, counter) = self.gen_compile_patch(&vm_entry, &entry, COUNT_START_COMPILE);
+        let (cont, counter) = self.gen_compile_patch(&vm_entry, &entry, count_start_compile());
         self.jit_stubs.insert(entry_addr, JitStub { cont, counter });
     }
 

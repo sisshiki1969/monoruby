@@ -1631,7 +1631,7 @@ impl ISeqInfo {
     /// The profile is a small bounded set: a class must be sampled
     /// `PROFILE_THRESHOLD` times before it is considered hot. Because the
     /// sampler runs only when the stub's warm-up counter expires (every
-    /// `COUNT_START_COMPILE` calls), a receiver class that is used for just a
+    /// `count_start_compile()` calls), a receiver class that is used for just a
     /// single call — e.g. every `Class.new` object in a hot loop — is sampled
     /// at most once and is evicted by later classes, so it never reaches the
     /// threshold and is never compiled for. A genuinely hot (mono- or modestly

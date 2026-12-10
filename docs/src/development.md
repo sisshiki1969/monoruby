@@ -394,9 +394,11 @@ Linux `perf`.
 
 ## JIT thresholds
 
-A function is compiled after **20 calls** (`COUNT_START_COMPILE`) and a loop
-after **100 iterations** (`COUNT_LOOP_START_COMPILE`). Both drop to 5 and 15
-in test builds, so tests reach compiled code without long warm-up loops.
+A function is compiled after **60 calls** and a loop after **300
+iterations** (`DEFAULT_COUNT_START_COMPILE` / `DEFAULT_COUNT_LOOP_START_COMPILE`
+in `codegen.rs`). The integration-test harness lowers them to 20 and 100
+(`Globals::new_test`), since `run_test` runs a snippet 25 times and expects
+it compiled by then, and the crate's unit tests use 5 and 15.
 
 ## Vendored and pinned dependencies
 

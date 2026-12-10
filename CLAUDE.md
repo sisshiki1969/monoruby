@@ -317,7 +317,7 @@ bytecodegen           (register-based bytecode; lowers each deferred body at
     │
     ▼
 Executor (VM)         (interpreted execution)
-    │  when hot (≥20 calls / ≥100 loop iters)
+    │  when hot (≥60 calls / ≥300 loop iters)
     ▼
 JIT: TraceIR          (type-annotated IR from inline caches)
     │
@@ -418,8 +418,10 @@ reaches it sets `r13` first (`yield` and class bodies get an
 
 **Threshold values**:
 
-- Method JIT: ≥ 20 calls (`COUNT_START_COMPILE`, 5 in test mode)
-- Loop JIT: ≥ 100 iterations (`COUNT_LOOP_START_COMPILE`, 15 in test mode)
+- Method JIT: ≥ 60 calls (`count_start_compile()`; the integration-test harness
+  sets 20 in `Globals::new_test`, the crate's unit tests use 5)
+- Loop JIT: ≥ 300 iterations (`count_loop_start_compile()`; 100 under the
+  harness, 15 in unit tests)
 
 **`CODEGEN`** is a `RefCell<Codegen>` singleton held by the interpreter
 instance (`vm::Vm`, see "Interpreter instance" below).

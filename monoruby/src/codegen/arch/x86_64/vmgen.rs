@@ -1198,7 +1198,7 @@ impl Codegen {
                 jmp  cont;
             count:
                 addl [r13 - 16], 1;
-                cmpl [r13 - 16], (COUNT_LOOP_START_COMPILE);
+                cmpl [r13 - 16], (count_loop_start_compile());
                 jae   compile;
             };
         };

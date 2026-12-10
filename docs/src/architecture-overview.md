@@ -16,7 +16,7 @@ bytecodegen/            register-based bytecode
     │
     ▼
 Executor (VM)           interpreted execution, machine-code VM tier
-    │  when hot (≥20 calls / ≥100 loop iterations)
+    │  when hot (≥60 calls / ≥300 loop iterations)
     ▼
 JIT: TraceIR            type-annotated IR built from inline-cache feedback
     │
@@ -33,7 +33,7 @@ monoasm                 self-made dynamic assembler
 Native machine code
 ```
 
-Ruby source is parsed by [prism](https://github.com/ruby/prism) (consumed as the `ruby-prism` crate) and converted into monoruby's own AST. The AST is compiled into register-based bytecode, which the VM executes. Hot methods (≥ 20 calls) and hot loops (≥ 100 iterations) are handed to the JIT, which uses runtime type feedback to produce specialized machine code, falling back to the VM through deoptimization when its assumptions are invalidated. See [JIT Compiler](jit-compiler.md) for details.
+Ruby source is parsed by [prism](https://github.com/ruby/prism) (consumed as the `ruby-prism` crate) and converted into monoruby's own AST. The AST is compiled into register-based bytecode, which the VM executes. Hot methods (≥ 60 calls) and hot loops (≥ 300 iterations) are handed to the JIT, which uses runtime type feedback to produce specialized machine code, falling back to the VM through deoptimization when its assumptions are invalidated. See [JIT Compiler](jit-compiler.md) for details.
 
 ## Execution tiers
 

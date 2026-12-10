@@ -2,8 +2,8 @@ monoruby executes bytecode in the VM until code gets hot, then compiles it to sp
 
 ## When compilation triggers
 
-- **Method JIT** — after ≥ 20 calls (`COUNT_START_COMPILE`; 5 in test mode)
-- **Loop JIT** — after ≥ 100 iterations of a loop (`COUNT_LOOP_START_COMPILE`; 15 in test mode), compiling the enclosing method from the loop entry
+- **Method JIT** — after ≥ 60 calls (`count_start_compile()`; 20 under the integration-test harness, 5 in unit tests)
+- **Loop JIT** — after ≥ 300 iterations of a loop (`count_loop_start_compile()`; 100 under the harness, 15 in unit tests), compiling the enclosing method from the loop entry
 
 Each function starts behind a small *wrapper* that decrements a counter and enters the VM until the counter expires, then compiles the function and patches the wrapper to jump to the compiled code.
 

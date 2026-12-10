@@ -1636,6 +1636,12 @@ impl Globals {
     }
 
     pub fn new_test() -> Self {
+        // The integration tests were written against the old thresholds:
+        // `run_test` runs a snippet 25 times and expects the methods in it
+        // compiled by then. (The crate's own unit tests keep their lower
+        // `cfg(test)` values.)
+        #[cfg(not(test))]
+        crate::codegen::set_jit_thresholds(20, 100);
         Self::pin_test_nss_to_files();
         let mut globals = Globals::new(1, false, true);
         // The reference CRuby is spawned with `-E UTF-8`; pin this side

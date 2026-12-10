@@ -80,7 +80,7 @@ impl Codegen {
             let counter = self.jit.get_label_address(&stub.counter).as_ptr() as *mut i32;
             // SAFETY: the stub's counter is a 4-byte JIT data word the stub
             // itself decrements in place, alive for the process.
-            unsafe { *counter = COUNT_START_COMPILE };
+            unsafe { *counter = count_start_compile() };
             self.jit.apply_jmp_patch_address(entry, &stub.cont);
         }
         #[cfg(target_arch = "aarch64")]
@@ -89,7 +89,7 @@ impl Codegen {
             // (`ISeqInfo::drop_jit_code`), so the wrapper is counting again.
             // SAFETY: heap-leaked i32 created by `gen_wrapper`, alive for the
             // process; written under the GVL like every JIT word.
-            unsafe { *(stub.counter as *mut i32) = COUNT_START_COMPILE };
+            unsafe { *(stub.counter as *mut i32) = count_start_compile() };
         }
         true
     }
@@ -1128,7 +1128,7 @@ pub(in crate::codegen) extern "C" fn jit_profile_patch(
     // stub counts down again, and compiles once the mode is left.
     if globals.store.trace_level != 0 {
         // SAFETY: as below, the calling stub's own counter.
-        unsafe { *counter_addr = COUNT_START_COMPILE };
+        unsafe { *counter_addr = count_start_compile() };
         return;
     }
     let self_class = lfp.self_val().class();
@@ -1146,14 +1146,14 @@ pub(in crate::codegen) extern "C" fn jit_profile_patch(
         });
     } else {
         // Not hot yet — keep interpreting and sample again later, after the
-        // interval the stub was armed with: `COUNT_START_COMPILE` for the
+        // interval the stub was armed with: `count_start_compile()` for the
         // wrapper's stub of a method with no compiled body yet, and
         // `COUNT_RECOMPILE_ARECV_CLASS` for the stub at the end of a
         // class-guard chain, i.e. once some self class is compiled (that
         // stub used to be re-armed with the wrapper's interval too, so a
         // second class took 5 + 20 calls instead of 5 + 5).
         let rearm = if !globals.store[iseq_id].has_jit_entry() {
-            COUNT_START_COMPILE
+            count_start_compile()
         } else {
             COUNT_RECOMPILE_ARECV_CLASS
         };
