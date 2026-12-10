@@ -3000,6 +3000,33 @@ pub(crate) fn spans_of(region: &onigmo_regex::Region) -> Spans {
     (0..region.len()).map(|i| region.pos(i)).collect()
 }
 
+/// The bytes `sub` / `sub!` splice the replacement into, once the block
+/// or the hash lookup has run. `sub` works on a copy of the receiver
+/// (`before`, taken before any Ruby ran), so it answers for that copy
+/// whatever the receiver became. `sub!` first runs CRuby's
+/// `str_mod_check` — a receiver whose length is no longer `owner_len`
+/// is `RuntimeError: string modified` — and then splices into the
+/// receiver's bytes as they are now, so a same-length change shows, as
+/// in CRuby. A mapped subject is a surrogate view, not the receiver's
+/// bytes, so only the direct walk can re-read.
+fn sub_haystack(
+    owner: Value,
+    owner_len: usize,
+    before: Vec<u8>,
+    mapped: bool,
+    bang: bool,
+) -> Result<Vec<u8>> {
+    if !bang {
+        return Ok(before);
+    }
+    crate::value::rvalue::string::check_string_not_modified(owner, owner_len)?;
+    Ok(if mapped {
+        before
+    } else {
+        owner.as_rstring_inner().as_bytes().to_vec()
+    })
+}
+
 /// Save `spans` (a match over `subject`) as `$~`; `owner` is the String
 /// Value whose bytes `subject` walks — a byte subject's raw bytes, or
 /// the string a text view was cut from. `origin` is the Regexp that
@@ -3232,19 +3259,11 @@ impl RegexpInner {
             );
             let owner_len = owner.as_rstring_inner().len();
             let result = vm.invoke_block_once(globals, bh, &[matched])?;
-            let haystack = if bang {
-                crate::value::rvalue::string::check_string_not_modified(owner, owner_len)?;
-                // A mapped subject is a surrogate view, not the
-                // receiver's bytes, so only the direct walk can re-read.
-                if mapped {
-                    before
-                } else {
-                    owner.as_rstring_inner().as_bytes().to_vec()
-                }
-            } else {
-                before
-            };
+            // The answer's `to_s` runs before the receiver is checked
+            // (`rb_obj_as_string`, then `str_mod_check`): it is Ruby too,
+            // and may change the receiver as the block may.
             let rep_inner = block_result_to_inner(vm, globals, result, mapped)?;
+            let haystack = sub_haystack(owner, owner_len, before, mapped, bang)?;
             let res = RStringInner::sub_splice(
                 &globals.store,
                 &haystack,
@@ -3438,6 +3457,12 @@ impl RegexpInner {
     /// that any user-defined `default` / `default_proc` fires; values
     /// are coerced via `to_s`. `owner` is the String Value `subject`
     /// walks (for `$~`).
+    ///
+    /// The lookup can run Ruby (a default proc, a redefined `default`,
+    /// the value's `to_s`) that changes the receiver `subject` borrows,
+    /// so the splice runs over a copy of its bytes, as
+    /// [`Self::replace_one_block`]'s does, and `sub!` checks the
+    /// receiver the way it checks it after a block.
     pub(crate) fn replace_one_hash(
         vm: &mut Executor,
         globals: &mut Globals,
@@ -3445,6 +3470,7 @@ impl RegexpInner {
         subject: &Subject,
         owner: Value,
         hash_val: Value,
+        bang: bool,
     ) -> Result<(RStringInner, bool)> {
         Self::with_coerced_regexp(vm, globals, re_val, |re, vm, globals| {
             let mut region = ScratchRegion::take();
@@ -3456,12 +3482,20 @@ impl RegexpInner {
             let (start, end) = spans[0].unwrap();
             save_spans(vm, subject, &spans, owner, MatchOrigin::of(re_val));
             let key = subject.chunk(None, start..end);
-            let rep_inner = lookup_hash_replacement(vm, globals, hash_val, key, subject.mapped())?;
-            let res = RStringInner::sub_splice(
-                &globals.store,
-                subject.as_bytes(),
+            let before = subject.as_bytes().to_vec();
+            let (view_enc, is_ascii, mapped) = (
                 subject.view_encoding(),
                 subject.is_ascii(),
+                subject.mapped(),
+            );
+            let owner_len = owner.as_rstring_inner().len();
+            let rep_inner = lookup_hash_replacement(vm, globals, hash_val, key, mapped)?;
+            let haystack = sub_haystack(owner, owner_len, before, mapped, bang)?;
+            let res = RStringInner::sub_splice(
+                &globals.store,
+                &haystack,
+                view_enc,
+                is_ascii,
                 start..end,
                 &rep_inner,
             )?;

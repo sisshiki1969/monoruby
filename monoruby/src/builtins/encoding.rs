@@ -1373,8 +1373,9 @@ pub(super) fn encode(
     let opts = parse_transcode_opts(lfp, &globals.store);
     let fallback = parse_fallback_opt(lfp);
     let src_bytes = self_val.as_rstring_inner().as_bytes().to_vec();
-    let bytes =
-        transcode_with_fallback(vm, globals, &src_bytes, src_enc, dst_enc, &opts, fallback)?;
+    let bytes = transcode_with_fallback(
+        vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
+    )?;
     Ok(Value::string_from_inner(
         crate::value::RStringInner::from_encoding_scanned(&bytes, dst_enc),
     ))
@@ -1413,8 +1414,9 @@ pub(super) fn encode_(
     let opts = parse_transcode_opts(lfp, &globals.store);
     let fallback = parse_fallback_opt(lfp);
     let src_bytes = self_val.as_rstring_inner().as_bytes().to_vec();
-    let bytes =
-        transcode_with_fallback(vm, globals, &src_bytes, src_enc, dst_enc, &opts, fallback)?;
+    let bytes = transcode_with_fallback(
+        vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
+    )?;
     self_val.replace_with_inner(crate::value::RStringInner::from_encoding_scanned(
         &bytes, dst_enc,
     ));
@@ -1622,9 +1624,16 @@ fn is_undefined_conversion_error(store: &Store, err: &MonorubyErr) -> bool {
 /// result goes through `#to_str` (never `#to_s`); a replacement the
 /// destination cannot encode raises `ArgumentError: too big fallback
 /// string`, all per CRuby.
+///
+/// `src_bytes` is a copy of `source`'s bytes, so the fallback (Ruby
+/// code) cannot pull them from under the walk; `source` itself is
+/// checked after each call as `transcode_loop` checks it — a length
+/// other than the one it started with is `RuntimeError: string
+/// modified`.
 fn transcode_with_fallback(
     vm: &mut Executor,
     globals: &mut Globals,
+    source: Value,
     src_bytes: &[u8],
     src_enc: crate::value::Encoding,
     dst_enc: crate::value::Encoding,
@@ -1687,6 +1696,7 @@ fn transcode_with_fallback(
                     None,
                     None,
                 )?;
+                crate::value::rvalue::check_string_not_modified(source, src_bytes.len())?;
                 if rep.is_nil() {
                     return Err(cerr);
                 }
