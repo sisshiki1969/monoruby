@@ -233,6 +233,13 @@ impl Codegen {
             }
         }
         match expect.mono_class() {
+            // One value so far: only that value leaves the state as it is.
+            _ if let Some(v) = expect.const_value() => {
+                monoasm! { &mut self.jit,
+                    cmpq R(r), (v.id() as i64 as i32);
+                    jne  cold;
+                }
+            }
             None => {
                 monoasm! { &mut self.jit,
                     jmp cold;
