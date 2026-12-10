@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1a71a07e.js";
+            window.path_to_searchindex_js = "searchindex-b08f0897.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -192,7 +192,7 @@ bytecodegen/            register-based bytecode
     │
     ▼
 Executor (VM)           interpreted execution, machine-code VM tier
-    │  when hot (≥20 calls / ≥100 loop iterations)
+    │  when hot (≥60 calls / ≥300 loop iterations)
     ▼
 JIT: TraceIR            type-annotated IR built from inline-cache feedback
     │
@@ -208,7 +208,7 @@ monoasm                 self-made dynamic assembler
     ▼
 Native machine code
 </code></pre>
-<p>Ruby source is parsed by <a href="https://github.com/ruby/prism">prism</a> (consumed as the <code>ruby-prism</code> crate) and converted into monoruby’s own AST. The AST is compiled into register-based bytecode, which the VM executes. Hot methods (≥ 20 calls) and hot loops (≥ 100 iterations) are handed to the JIT, which uses runtime type feedback to produce specialized machine code, falling back to the VM through deoptimization when its assumptions are invalidated. See <a href="jit-compiler.html">JIT Compiler</a> for details.</p>
+<p>Ruby source is parsed by <a href="https://github.com/ruby/prism">prism</a> (consumed as the <code>ruby-prism</code> crate) and converted into monoruby’s own AST. The AST is compiled into register-based bytecode, which the VM executes. Hot methods (≥ 60 calls) and hot loops (≥ 300 iterations) are handed to the JIT, which uses runtime type feedback to produce specialized machine code, falling back to the VM through deoptimization when its assumptions are invalidated. See <a href="jit-compiler.html">JIT Compiler</a> for details.</p>
 <h2 id="execution-tiers"><a class="header" href="#execution-tiers">Execution tiers</a></h2>
 <ul>
 <li><strong>VM tier</strong> — the bytecode executor. Its dispatch loop and operation handlers are themselves emitted as machine code through monoasm (per target architecture), rather than being a Rust <code>match</code> loop.</li>

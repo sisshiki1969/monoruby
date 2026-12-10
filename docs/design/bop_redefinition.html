@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1a71a07e.js";
+            window.path_to_searchindex_js = "../searchindex-b08f0897.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -296,7 +296,7 @@ Rust ヘルパへ直行する。通常の実行ではこの検査のコストは
 入る（self class をまたいで union）。</li>
 <li><strong>無効化</strong> — <code>set_bop_redefine</code> は <code>Store::evict_jit_code_for_bop(class, name)</code> で、その組に依存した iseq（<code>depends_on_bop</code>）<strong>だけ</strong>のコードを
 捨てる（<code>evict_jit_code</code>）。捨てたメソッドは <code>Codegen::rearm_jit_stub</code> が
-wrapper のウォームアップ stub を戻してカウンタを <code>COUNT_START_COMPILE</code> に
+wrapper のウォームアップ stub を戻してカウンタを <code>count_start_compile()</code> に
 再装填するので、次のウォームアップで再コンパイルされる。ループ本体は
 <code>clear_loop_jit_entries</code> がバイトコード内 <code>LoopStart</code> の <code>[pc+8]</code> を
 クリアする。このオペランドは三値（<code>0</code> = 未コンパイル、<code>1</code> = コンパイルが

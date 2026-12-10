@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1a71a07e.js";
+            window.path_to_searchindex_js = "searchindex-b08f0897.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -790,9 +790,11 @@ runtime tier, allocations, GC, JIT compiles and <code>malloc</code> call sites, 
 report and as an HTML page. <a href="#profiling">Benchmarks</a> covers
 Linux <code>perf</code>.</p>
 <h2 id="jit-thresholds"><a class="header" href="#jit-thresholds">JIT thresholds</a></h2>
-<p>A function is compiled after <strong>20 calls</strong> (<code>COUNT_START_COMPILE</code>) and a loop
-after <strong>100 iterations</strong> (<code>COUNT_LOOP_START_COMPILE</code>). Both drop to 5 and 15
-in test builds, so tests reach compiled code without long warm-up loops.</p>
+<p>A function is compiled after <strong>60 calls</strong> and a loop after <strong>300
+iterations</strong> (<code>DEFAULT_COUNT_START_COMPILE</code> / <code>DEFAULT_COUNT_LOOP_START_COMPILE</code>
+in <code>codegen.rs</code>). The integration-test harness lowers them to 20 and 100
+(<code>Globals::new_test</code>), since <code>run_test</code> runs a snippet 25 times and expects
+it compiled by then, and the crate’s unit tests use 5 and 15.</p>
 <h2 id="vendored-and-pinned-dependencies"><a class="header" href="#vendored-and-pinned-dependencies">Vendored and pinned dependencies</a></h2>
 <p><code>hashbrown/</code> is a workspace member (a local fork). <code>smallvec</code> is also a fork
 but is consumed as a git dependency rather than in-tree.</p>
@@ -1474,7 +1476,7 @@ bytecodegen/            register-based bytecode
     │
     ▼
 Executor (VM)           interpreted execution, machine-code VM tier
-    │  when hot (≥20 calls / ≥100 loop iterations)
+    │  when hot (≥60 calls / ≥300 loop iterations)
     ▼
 JIT: TraceIR            type-annotated IR built from inline-cache feedback
     │
@@ -1490,7 +1492,7 @@ monoasm                 self-made dynamic assembler
     ▼
 Native machine code
 </code></pre>
-<p>Ruby source is parsed by <a href="https://github.com/ruby/prism">prism</a> (consumed as the <code>ruby-prism</code> crate) and converted into monoruby’s own AST. The AST is compiled into register-based bytecode, which the VM executes. Hot methods (≥ 20 calls) and hot loops (≥ 100 iterations) are handed to the JIT, which uses runtime type feedback to produce specialized machine code, falling back to the VM through deoptimization when its assumptions are invalidated. See <a href="#jit-compiler">JIT Compiler</a> for details.</p>
+<p>Ruby source is parsed by <a href="https://github.com/ruby/prism">prism</a> (consumed as the <code>ruby-prism</code> crate) and converted into monoruby’s own AST. The AST is compiled into register-based bytecode, which the VM executes. Hot methods (≥ 60 calls) and hot loops (≥ 300 iterations) are handed to the JIT, which uses runtime type feedback to produce specialized machine code, falling back to the VM through deoptimization when its assumptions are invalidated. See <a href="#jit-compiler">JIT Compiler</a> for details.</p>
 <h2 id="execution-tiers"><a class="header" href="#execution-tiers">Execution tiers</a></h2>
 <ul>
 <li><strong>VM tier</strong> — the bytecode executor. Its dispatch loop and operation handlers are themselves emitted as machine code through monoasm (per target architecture), rather than being a Rust <code>match</code> loop.</li>
@@ -1610,8 +1612,8 @@ Native machine code
 <p>monoruby executes bytecode in the VM until code gets hot, then compiles it to specialized machine code. This page is an overview; the detailed documents are <a href="#stub-code-for-jited-code-generated-by-compiler"><code>doc/jit.md</code></a> (stub code), <a href="#unified-low-level-ir-lir"><code>doc/lir.md</code></a> (the low-level IR), <a href="#inline-asm-function"><code>doc/inline.md</code></a> (inline builtins), <a href="#jit-の不変条件--何を前提に投機し破れたらどう戻るか"><code>doc/jit_invariants.md</code></a> (what compiled code speculates on) and <a href="#invalidating-compiled-code--and-repairing-it-instead"><code>doc/jit_invalidation.md</code></a> (version guards and salvage).</p>
 <h2 id="when-compilation-triggers"><a class="header" href="#when-compilation-triggers">When compilation triggers</a></h2>
 <ul>
-<li><strong>Method JIT</strong> — after ≥ 20 calls (<code>COUNT_START_COMPILE</code>; 5 in test mode)</li>
-<li><strong>Loop JIT</strong> — after ≥ 100 iterations of a loop (<code>COUNT_LOOP_START_COMPILE</code>; 15 in test mode), compiling the enclosing method from the loop entry</li>
+<li><strong>Method JIT</strong> — after ≥ 60 calls (<code>count_start_compile()</code>; 20 under the integration-test harness, 5 in unit tests)</li>
+<li><strong>Loop JIT</strong> — after ≥ 300 iterations of a loop (<code>count_loop_start_compile()</code>; 100 under the harness, 15 in unit tests), compiling the enclosing method from the loop entry</li>
 </ul>
 <p>Each function starts behind a small <em>wrapper</em> that decrements a counter and enters the VM until the counter expires, then compiles the function and patches the wrapper to jump to the compiled code.</p>
 <h2 id="ir-pipeline"><a class="header" href="#ir-pipeline">IR pipeline</a></h2>
@@ -3966,7 +3968,7 @@ Rust ヘルパへ直行する。通常の実行ではこの検査のコストは
 入る（self class をまたいで union）。</li>
 <li><strong>無効化</strong> — <code>set_bop_redefine</code> は <code>Store::evict_jit_code_for_bop(class, name)</code> で、その組に依存した iseq（<code>depends_on_bop</code>）<strong>だけ</strong>のコードを
 捨てる（<code>evict_jit_code</code>）。捨てたメソッドは <code>Codegen::rearm_jit_stub</code> が
-wrapper のウォームアップ stub を戻してカウンタを <code>COUNT_START_COMPILE</code> に
+wrapper のウォームアップ stub を戻してカウンタを <code>count_start_compile()</code> に
 再装填するので、次のウォームアップで再コンパイルされる。ループ本体は
 <code>clear_loop_jit_entries</code> がバイトコード内 <code>LoopStart</code> の <code>[pc+8]</code> を
 クリアする。このオペランドは三値（<code>0</code> = 未コンパイル、<code>1</code> = コンパイルが

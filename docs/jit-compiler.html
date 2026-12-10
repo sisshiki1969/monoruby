@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1a71a07e.js";
+            window.path_to_searchindex_js = "searchindex-b08f0897.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -180,8 +180,8 @@
                         <p>monoruby executes bytecode in the VM until code gets hot, then compiles it to specialized machine code. This page is an overview; the detailed documents are <a href="design/jit.html"><code>doc/jit.md</code></a> (stub code), <a href="design/lir.html"><code>doc/lir.md</code></a> (the low-level IR), <a href="design/inline.html"><code>doc/inline.md</code></a> (inline builtins), <a href="design/jit_invariants.html"><code>doc/jit_invariants.md</code></a> (what compiled code speculates on) and <a href="design/jit_invalidation.html"><code>doc/jit_invalidation.md</code></a> (version guards and salvage).</p>
 <h2 id="when-compilation-triggers"><a class="header" href="#when-compilation-triggers">When compilation triggers</a></h2>
 <ul>
-<li><strong>Method JIT</strong> — after ≥ 20 calls (<code>COUNT_START_COMPILE</code>; 5 in test mode)</li>
-<li><strong>Loop JIT</strong> — after ≥ 100 iterations of a loop (<code>COUNT_LOOP_START_COMPILE</code>; 15 in test mode), compiling the enclosing method from the loop entry</li>
+<li><strong>Method JIT</strong> — after ≥ 60 calls (<code>count_start_compile()</code>; 20 under the integration-test harness, 5 in unit tests)</li>
+<li><strong>Loop JIT</strong> — after ≥ 300 iterations of a loop (<code>count_loop_start_compile()</code>; 100 under the harness, 15 in unit tests), compiling the enclosing method from the loop entry</li>
 </ul>
 <p>Each function starts behind a small <em>wrapper</em> that decrements a counter and enters the VM until the counter expires, then compiles the function and patches the wrapper to jump to the compiled code.</p>
 <h2 id="ir-pipeline"><a class="header" href="#ir-pipeline">IR pipeline</a></h2>
