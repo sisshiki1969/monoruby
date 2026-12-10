@@ -57,6 +57,7 @@ impl Codegen {
             | AsmInst::Br(..)
             | AsmInst::BrClassNe(..)
             | AsmInst::BrFlags { .. }
+            | AsmInst::ColdBranch { .. }
             | AsmInst::CheckLocal(..)
             | AsmInst::OptCase { .. }
             | AsmInst::GuardClass(..)
@@ -1283,6 +1284,65 @@ impl Codegen {
             // arch-neutral fallback, which dispatches to the per-arch `emit_*`.
             other => self.encode_linst_macro(other),
         }
+    }
+
+    ///
+    /// The out-of-line half of `AsmInst::ColdBranch`, on the cold page:
+    /// count the rare side (the `u32` at *cold* from *branch*), then go to
+    /// *recompile* once the counts call the side cold (*watch*) or no
+    /// longer call it cold (a pruned side; `Bytecode::cold_branch_side`),
+    /// to *other* until then. Returns the stub's entry, for the branch.
+    ///
+    pub(in crate::codegen::jitgen) fn emit_cold_branch_stub(
+        &mut self,
+        branch: BytecodePtr,
+        cold: i32,
+        recompile: DestLabel,
+        other: DestLabel,
+        watch: bool,
+    ) -> DestLabel {
+        use crate::bytecode::{BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, COLD_BRANCH_SHIFT};
+        let stub = self.jit.label();
+        let base = branch.as_ptr() as u64;
+        assert_eq!(0, self.jit.get_page());
+        self.jit.select_page(1);
+        monoasm!( &mut self.jit,
+        stub:
+            movq rax, (base);
+            addl [rax + (cold)], 1;
+            movl rdi, [rax + (BRANCH_TAKEN_COUNT)];
+            movl rsi, [rax + (BRANCH_NOT_TAKEN_COUNT)];
+            addq rdi, rsi;
+            movl rax, [rax + (cold)];
+            shlq rax, (COLD_BRANCH_SHIFT);
+            cmpq rax, rdi;
+        );
+        if watch {
+            monoasm!( &mut self.jit, jle recompile; );
+        } else {
+            monoasm!( &mut self.jit, jgt recompile; );
+        }
+        monoasm!( &mut self.jit,
+            jmp  other;
+        );
+        self.jit.select_page(0);
+        stub
+    }
+
+    ///
+    /// Count a branch side in compiled code: add one to the `u32` at
+    /// *offset* from *branch* (`bytecode::BRANCH_TAKEN_COUNT`).
+    ///
+    pub(in crate::codegen::jitgen) fn emit_branch_count(
+        &mut self,
+        branch: BytecodePtr,
+        offset: i32,
+    ) {
+        let addr = branch.as_ptr() as u64 + offset as u64;
+        monoasm!( &mut self.jit,
+            movq rax, (addr);
+            addl [rax], 1;
+        );
     }
 
     /// [lfp - slot] <- reg

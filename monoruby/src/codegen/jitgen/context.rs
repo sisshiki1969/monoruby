@@ -201,6 +201,12 @@ pub(in crate::codegen) struct AsmInfo {
     ///
     pub(super) self_fresh: bool,
     ///
+    /// A framed callee specialized at a call site where it could not be
+    /// frameless only because of a branch side that runs rarely: the
+    /// side is watched (`ColdSide::Watch`, `JitContext::frameless_watch`).
+    ///
+    pub(super) watch_branches: bool,
+    ///
     /// A frameless callee whose receiver is its caller's own `self` (same
     /// object, so same class): the caller's entry check of `self`'s heap
     /// ivar table covers this frame too (`Codegen::self_ivars_prepared`).
@@ -341,6 +347,7 @@ impl AsmInfo {
             jit_type: self.jit_type.clone(),
             frameless: self.frameless,
             self_fresh: self.self_fresh,
+            watch_branches: self.watch_branches,
             self_is_callers: self.self_is_callers,
             specialize_level: self.specialize_level,
             iseq_id: self.iseq_id,
@@ -970,6 +977,7 @@ impl JitStackFrame {
                 jit_type,
                 frameless: false,
                 self_fresh: false,
+                watch_branches: false,
                 self_is_callers: false,
                 specialize_level,
                 iseq_id,
@@ -1362,8 +1370,10 @@ pub(crate) struct JitContext<'a> {
     /// Callees whose frameless compile was abandoned in this unit
     /// (`compile/frameless_call.rs`): not tried frameless again, so a
     /// callee that is not frameless costs one failed attempt, not one per
-    /// call site and nesting level.
-    pub(super) frameless_rejected: std::collections::HashSet<ISeqId>,
+    /// call site and nesting level. The value says whether the other call
+    /// sites of the unit specialize it framed to watch its rare branch
+    /// sides (`JitContext::frameless_watch`).
+    pub(super) frameless_rejected: HashMap<ISeqId, bool>,
     /// The bytecodes of the frameless bodies compiled so far in the
     /// frameless chain being built (`FRAMELESS_CHAIN_BUDGET` in
     /// `compile/frameless_call.rs`).
@@ -1379,6 +1389,23 @@ pub(crate) struct JitContext<'a> {
     /// How many times a body was refused because this unit had already
     /// abandoned it somewhere else (`frameless_refused`).
     pub(super) frameless_unit_refusals: usize,
+    /// A frameless body being compiled leaves a branch side its
+    /// interpreter counts call cold (`Bytecode::cold_branch_side`) for the
+    /// interpreter (`AsmInst::ColdBranch`). Set for the second attempt at a
+    /// frameless callee whose first one needed a frame
+    /// (`try_frameless_iseq`): a cold side is mostly where the frame is
+    /// needed (a `Fiber.yield`, a `raise`), and elsewhere an exit would only
+    /// cost.
+    pub(super) prune_cold_branches: bool,
+    /// Where the last frameless compile that was abandoned committed its
+    /// violation, when a basic block did: the callee and the block
+    /// (`try_frameless_iseq` asks whether pruning would cut it off).
+    pub(super) frameless_violation_at: Option<(ISeqId, BasicBlockId)>,
+    /// Set by a frameless attempt that failed (`try_frameless_iseq`)
+    /// when the callee needed its frame only on branch sides that run
+    /// rarely: the call site then specializes it framed, watching them
+    /// (`AsmInfo::watch_branches`). Taken by that frame's creation.
+    pub(super) frameless_watch: bool,
     /// Set by `inline_class_new` for the frameless compile it is about to
     /// start: the callee's `self` is the object just allocated, so its
     /// frame is marked `AsmInfo::self_fresh`. Taken by the frame's
@@ -1410,7 +1437,7 @@ pub(crate) struct JitContext<'a> {
     pub(in crate::codegen) frameless_failed: FramelessFailed,
     /// See `frameless_failed`. Only the code generation pass's list is
     /// kept; an analysis walk abandons the same compiles.
-    pub(in crate::codegen) frameless_new_failures: Vec<FramelessSite>,
+    pub(in crate::codegen) frameless_new_failures: Vec<(FramelessSite, bool)>,
     /// The locals whose float stores from an inlined block are not
     /// deferred in this compilation — see [`NoDeferral`].
     pub(in crate::codegen) no_deferral: std::rc::Rc<NoDeferral>,
@@ -1524,6 +1551,9 @@ impl<'a> JitContext<'a> {
             frameless_budget_rejected: Default::default(),
             frameless_budget_hits: 0,
             frameless_unit_refusals: 0,
+            prune_cold_branches: false,
+            frameless_violation_at: None,
+            frameless_watch: false,
             pending_fresh_self: false,
             pending_given_symbol: None,
             pending_class_new_redo: None,
@@ -1613,6 +1643,9 @@ impl<'a> JitContext<'a> {
             frameless_budget_rejected: Default::default(),
             frameless_budget_hits: 0,
             frameless_unit_refusals: 0,
+            prune_cold_branches: self.prune_cold_branches,
+            frameless_violation_at: None,
+            frameless_watch: false,
             pending_fresh_self: false,
             pending_given_symbol: None,
             pending_class_new_redo: None,

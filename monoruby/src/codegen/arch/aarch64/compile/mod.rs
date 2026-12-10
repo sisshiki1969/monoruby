@@ -255,6 +255,65 @@ impl Codegen {
         entry
     }
 
+    /// The out-of-line half of `AsmInst::ColdBranch` (x86
+    /// `emit_cold_branch_stub`): count the rare side (the `u32` at *cold*
+    /// from *branch*), then go to *recompile* once the counts call the
+    /// side cold (*watch*) or no longer call it cold (a pruned side;
+    /// `Bytecode::cold_branch_side`), to *other* until then. Returns the
+    /// stub's entry, for the branch.
+    pub(in crate::codegen::jitgen) fn emit_cold_branch_stub(
+        &mut self,
+        branch: BytecodePtr,
+        cold: i32,
+        recompile: DestLabel,
+        other: DestLabel,
+        watch: bool,
+    ) -> DestLabel {
+        use crate::bytecode::{BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, COLD_BRANCH_SHIFT};
+        let base = branch.as_ptr() as u64;
+        self.a64_cold_stub(move |cg| {
+            let stay = cg.jit.label();
+            monoasm_arm64!(&mut cg.jit,
+                mov x9, (base);
+                ldr w10, [x9, #(cold as u32)];
+                add w10, w10, #(1);
+                str w10, [x9, #(cold as u32)];
+                ldr w11, [x9, #(BRANCH_TAKEN_COUNT as u32)];
+                ldr w12, [x9, #(BRANCH_NOT_TAKEN_COUNT as u32)];
+                add x11, x11, x12;
+                lsl x10, x10, #(COLD_BRANCH_SHIFT);
+                cmp x10, x11;
+            );
+            let cond = if watch {
+                monoasm::Cond::Gt
+            } else {
+                monoasm::Cond::Le
+            };
+            cg.jit.bcond_label(cond, &stay);
+            monoasm_arm64!(&mut cg.jit,
+                b recompile;
+            stay:
+                b other;
+            );
+        })
+    }
+
+    /// Count a branch side in compiled code: add one to the `u32` at
+    /// *offset* from *branch* (`bytecode::BRANCH_TAKEN_COUNT`).
+    pub(in crate::codegen::jitgen) fn emit_branch_count(
+        &mut self,
+        branch: BytecodePtr,
+        offset: i32,
+    ) {
+        let addr = branch.as_ptr() as u64 + offset as u64;
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (addr);
+            ldr w10, [x9];
+            add w10, w10, #(1);
+            str w10, [x9];
+        );
+    }
+
     /// Inside a side-exit island: if the oldest hot-path branch to a stub
     /// of `stubs[from..]` not yet bound (`oldest_fresh`) is falling out of
     /// reach, bind every such stub's entry here to a `b successor` thunk.

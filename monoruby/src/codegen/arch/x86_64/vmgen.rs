@@ -13,7 +13,7 @@ mod variables;
 /// call site polymorphic so the JIT can read it back via
 /// `BytecodePtr::opcode_sub()`.
 const OPCODE_SUB: i64 = 7 - 16;
-use crate::bytecode::OPCODE_SUB_POLY;
+use crate::bytecode::{BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, OPCODE_SUB_POLY};
 
 macro_rules! vm_cmp_opt {
   ($op:ident, $bop:ident) => {
@@ -1841,16 +1841,26 @@ impl Codegen {
         label
     }
 
+    // `CondBr` counts which way it goes in its second word
+    // (`bytecode::BRANCH_TAKEN_COUNT`); `r13` is past the instruction once
+    // `fetch2` has run.
     fn vm_condbr(&mut self, branch: &DestLabel) -> CodePtr {
         let label = self.jit.get_current_address();
+        let taken = self.jit.label();
         self.fetch2();
         self.vm_get_slot_value(GP::R15);
         monoasm! { &mut self.jit,
             orq r15, 0x10;
             cmpq r15, (FALSE_VALUE);
-            jne branch;
+            jne taken;
+            addl [r13 - (16 - BRANCH_NOT_TAKEN_COUNT)], 1;
         };
         self.fetch_and_dispatch();
+        monoasm! { &mut self.jit,
+        taken:
+            addl [r13 - (16 - BRANCH_TAKEN_COUNT)], 1;
+            jmp branch;
+        };
         label
     }
 
@@ -1868,14 +1878,21 @@ impl Codegen {
 
     fn vm_condnotbr(&mut self, branch: &DestLabel) -> CodePtr {
         let label = self.jit.get_current_address();
+        let taken = self.jit.label();
         self.fetch2();
         self.vm_get_slot_value(GP::R15);
         monoasm! { &mut self.jit,
             orq r15, 0x10;
             cmpq r15, (FALSE_VALUE);
-            jeq branch;
+            jeq taken;
+            addl [r13 - (16 - BRANCH_NOT_TAKEN_COUNT)], 1;
         };
         self.fetch_and_dispatch();
+        monoasm! { &mut self.jit,
+        taken:
+            addl [r13 - (16 - BRANCH_TAKEN_COUNT)], 1;
+            jmp branch;
+        };
         label
     }
 

@@ -532,7 +532,7 @@ impl Codegen {
     ///
     /// Remember the frameless compiles a finished compilation abandoned.
     ///
-    pub(super) fn note_frameless_failures(&mut self, failures: Vec<jitgen::FramelessSite>) {
+    pub(super) fn note_frameless_failures(&mut self, failures: Vec<(jitgen::FramelessSite, bool)>) {
         if !failures.is_empty() {
             std::rc::Rc::make_mut(&mut self.frameless_failed).extend(failures);
         }

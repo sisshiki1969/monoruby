@@ -55,6 +55,7 @@ Two things to know before reading:
 | [`polymorphic_call.md`](polymorphic_call.md) | JA | reference | Receiver-polymorphic call sites: the VM's polymorphism detection and the polymorphic method cache (PMC), the class-set guard, the N-way PIC, binary-operator and `[]` dispatch, the generic-send residual, and the open questions (merge precision, union types). |
 | [`bop_redefinition.md`](bop_redefinition.md) | JA | reference | What licenses inlining `1 + 2` and what happens when Ruby revokes it: the `(class, op)` table, detection (including mixins and refinements), the VM's per-operator flag word, per-iseq JIT eviction and on-stack conversion, and how Ruby-written builtins are kept out of a redefinition's reach. Contrasted with CRuby. |
 | [`chain_deopt.md`](chain_deopt.md) | EN | reference | Converting a whole suspended chain of compiled frames to interpreter frames in one step, without touching machine code: the per-site conversion stub, the shared continuation stub, the escalation count that bounds the walk to one compilation unit, and its callers (basic-op redefinition on every thread, side exits, captures). |
+| [`cold_branches.md`](cold_branches.md) | EN | reference | Branch counts in the bytecode, and how the JIT uses them: a callee that needs a frame only on a cold branch side is compiled frameless with that side left to the interpreter, the side's exit recompiles once it warms up, and a framed callee watches a rare side until it turns cold. |
 
 ## Runtime services
 

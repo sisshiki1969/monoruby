@@ -151,6 +151,7 @@ impl<'a> JitContext<'a> {
             // rest of its body — and the frameless callees inside it — has
             // been compiled for nothing.
             if violated && self.current_frame().frameless {
+                self.frameless_violation_at = Some((self.iseq_id(), bbid));
                 self.discard_frame();
                 return Err(CompileError);
             }
@@ -1667,7 +1668,8 @@ impl<'a> JitContext<'a> {
                 // fall-through reaches here.
                 if !(opt_ && self.take_condbr_done(bc_pos)) {
                     let dest_bb = self.iseq().get_bb(bc_pos + 1 + disp);
-                    if self.emit_cond_branch(state, ir, cond_, bc_pos, dest_bb, brkind) {
+                    let cold = self.cold_side(bc_pos);
+                    if self.emit_cond_branch(state, ir, cond_, bc_pos, dest_bb, brkind, cold) {
                         return Ok(CompileResult::Branch(dest_bb));
                     }
                 }
@@ -1923,6 +1925,13 @@ impl<'a> JitContext<'a> {
     /// statically taken — nothing was emitted, and the caller transfers
     /// control; `false` when execution may fall through.
     ///
+    /// *cold* is what to do with the branch's rare side (`cold_side`). A
+    /// pruned side leaves for the interpreter (`AsmInst::ColdBranch`)
+    /// instead of being compiled; a pruned fall-through makes the branch
+    /// taken for the code after it, so `state` becomes the taken side's
+    /// and the result is `true`.
+    ///
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_cond_branch(
         &mut self,
         state: &mut AbstractState,
@@ -1931,17 +1940,12 @@ impl<'a> JitContext<'a> {
         pos: BcIndex,
         dest_bb: BasicBlockId,
         brkind: BrKind,
+        cold: Option<ColdSide>,
     ) -> bool {
         // The taken edge leaves from the `CondBr`, whose stack top a
         // dispatch arm (still inside the producer) has not reached yet.
         let sp = self.iseq().get_sp(pos);
         if let Some((flags, narrow, int_cmp)) = self.take_cond_flags(cond) {
-            let dest = self.label();
-            ir.push(AsmInst::BrFlags {
-                flags,
-                brkind,
-                dest,
-            });
             let mut side_state = state.clone();
             // The producer said what each side of the branch proves about
             // a slot (the receiver of a class predicate): the taken side
@@ -1961,6 +1965,16 @@ impl<'a> JitContext<'a> {
                 state.narrow_int_cmp(&ops, !taken);
             }
             side_state.set_next_sp(sp);
+            if let Some(cold) = cold {
+                let cond = ColdCond::Flags(flags, brkind);
+                return self.cold_branch_split(state, side_state, ir, cond, pos, dest_bb, cold);
+            }
+            let dest = self.label();
+            ir.push(AsmInst::BrFlags {
+                flags,
+                brkind,
+                dest,
+            });
             self.new_side_branch(pos, dest_bb, side_state, dest);
             return false;
         }
@@ -1985,8 +1999,160 @@ impl<'a> JitContext<'a> {
             state.set_S_with_guard(cond, fallthrough);
         }
         side_state.set_next_sp(sp);
+        if let Some(cold) = cold {
+            let cond = ColdCond::Truthy(brkind);
+            return self.cold_branch_split(state, side_state, ir, cond, pos, dest_bb, cold);
+        }
         self.gen_cond_br(side_state, ir, pos, dest_bb, brkind);
         false
+    }
+
+    ///
+    /// What to do with the less frequent side of the branch at *pos*, if
+    /// anything (`ColdSide`):
+    ///
+    /// - In a frameless body compiled with cold sides pruned
+    ///   (`prune_cold_branches`), a side the interpreter saw run at most
+    ///   once in 2^`COLD_BRANCH_SHIFT` executions
+    ///   (`Bytecode::cold_branch_side`) is pruned: it leaves for the
+    ///   interpreter.
+    /// - In a framed callee that failed to be frameless only because of a
+    ///   rare side (`AsmInfo::watch_branches`), a side that runs rarely but not that
+    ///   rarely is watched: the compiled code keeps counting both sides,
+    ///   and recompiles the unit once the side has turned cold, so that
+    ///   the callee is tried frameless again. Without it the counts stop
+    ///   where the interpreter left them: optcarrot's `PPU#wait_one_clock`
+    ///   reaches `Fiber.yield` once in 17 calls while the game boots and
+    ///   once in 12,000 after, and the unit that left it framed at boot
+    ///   would keep it framed for good.
+    ///
+    pub(super) fn cold_side(&self, pos: BcIndex) -> Option<ColdSide> {
+        let pc = self.iseq().get_pc(pos);
+        if self.in_frameless_frame() {
+            if !self.prune_cold_branches {
+                return None;
+            }
+            return pc.cold_branch_side().map(ColdSide::Prune);
+        }
+        if !self.current_frame().watch_branches {
+            return None;
+        }
+        pc.watch_branch_side().map(ColdSide::Watch)
+    }
+
+    ///
+    /// The cold side of the branch at *pos* leaves for the interpreter, or
+    /// is watched (`cold_side`); the compile goes on with the warm one.
+    /// *state* is the fall-through's state, *side_state* the taken side's.
+    /// Returns `true` when the code after this continues on the taken
+    /// side (a pruned fall-through): `state` is then the taken side's,
+    /// and the caller transfers control.
+    ///
+    #[allow(clippy::too_many_arguments)]
+    fn cold_branch_split(
+        &mut self,
+        state: &mut AbstractState,
+        side_state: AbstractState,
+        ir: &mut AsmIr,
+        cond: ColdCond,
+        pos: BcIndex,
+        dest_bb: BasicBlockId,
+        cold: ColdSide,
+    ) -> bool {
+        match cold {
+            ColdSide::Prune(true) => {
+                let pc = self.iseq().get_bb_pc(dest_bb);
+                self.cold_branch(ir, &side_state, pc, cond, pos, true);
+                false
+            }
+            ColdSide::Prune(false) => {
+                let pc = self.iseq().get_pc(pos + 1);
+                self.cold_branch(ir, state, pc, cond.invert(), pos, false);
+                *state = side_state;
+                true
+            }
+            ColdSide::Watch(true) => {
+                let side = self.label();
+                let pc = self.iseq().get_bb_pc(dest_bb);
+                let recompile = self.cold_branch_recompile(ir, &side_state, pc);
+                ir.push(AsmInst::ColdBranch {
+                    cond,
+                    branch: self.iseq().get_pc(pos),
+                    cold_taken: true,
+                    exit: ColdExit::Watch {
+                        recompile,
+                        resume: side,
+                    },
+                });
+                self.new_side_branch(pos, dest_bb, side_state, side);
+                false
+            }
+            ColdSide::Watch(false) => {
+                // The rare fall-through is reached from the stub, which
+                // comes back after the warm side's branch.
+                let side = self.label();
+                let back = self.label();
+                let pc = self.iseq().get_pc(pos + 1);
+                let recompile = self.cold_branch_recompile(ir, state, pc);
+                ir.push(AsmInst::ColdBranch {
+                    cond: cond.invert(),
+                    branch: self.iseq().get_pc(pos),
+                    cold_taken: false,
+                    exit: ColdExit::Watch {
+                        recompile,
+                        resume: back,
+                    },
+                });
+                ir.push(AsmInst::Br(side));
+                self.new_side_branch(pos, dest_bb, side_state, side);
+                ir.push(AsmInst::Label(back));
+                false
+            }
+        }
+    }
+
+    ///
+    /// Leave for the interpreter at *pc*, with *cold_state*, when *cond*
+    /// holds: the pruned cold side of the branch at *pos*
+    /// (`AsmInst::ColdBranch`). The exit recompiles the unit once the
+    /// counts stop calling the side cold (`RecompileReason::ColdBranch`),
+    /// and the recompile then compiles it.
+    ///
+    fn cold_branch(
+        &mut self,
+        ir: &mut AsmIr,
+        cold_state: &AbstractState,
+        pc: BytecodePtr,
+        cond: ColdCond,
+        pos: BcIndex,
+        cold_taken: bool,
+    ) {
+        let deopt = ir.new_deopt_with_pc(cold_state, pc);
+        let recompile = self.cold_branch_recompile(ir, cold_state, pc);
+        ir.push(AsmInst::ColdBranch {
+            cond,
+            branch: self.iseq().get_pc(pos),
+            cold_taken,
+            exit: ColdExit::Prune { deopt, recompile },
+        });
+    }
+
+    ///
+    /// The exit of a cold branch side that recompiles the unit
+    /// (`RecompileReason::ColdBranch`), resuming the interpreter at *pc*.
+    ///
+    fn cold_branch_recompile(
+        &self,
+        ir: &mut AsmIr,
+        state: &AbstractState,
+        pc: BytecodePtr,
+    ) -> AsmDeopt {
+        match self.recv_miss_recompile_target() {
+            Some(target) => {
+                ir.new_recompile_deopt_with_pc(state, pc, RecompileReason::ColdBranch, target)
+            }
+            None => ir.new_deopt_with_pc(state, pc),
+        }
     }
 
     /// `side_state` is the abstract state of the branch-taken side — the

@@ -3582,6 +3582,23 @@ pub(super) enum AsmInst {
         dest: JitLabel,
     },
     ///
+    /// A conditional branch with a rare side (`JitContext::cold_side`):
+    /// when *cond* holds, count that side in the `branch` instruction's
+    /// counts (`bytecode::BRANCH_TAKEN_COUNT`; *cold_taken* says which
+    /// side it is) and go on as *exit* says. Falls through on the other
+    /// side, counting it, so that the counts keep the ratio the
+    /// interpreter would have seen.
+    ///
+    /// ### destroy
+    /// - rax, rdi, rsi (x86-64); x9 - x12 (aarch64)
+    ///
+    ColdBranch {
+        cond: ColdCond,
+        branch: BytecodePtr,
+        cold_taken: bool,
+        exit: ColdExit,
+    },
+    ///
     /// Generic binary operation through a `BinaryOpFn` C helper.
     ///
     /// Calls `func(vm, globals, lhs, rhs) -> Option<Value>`; the
@@ -4916,6 +4933,26 @@ impl Codegen {
             jeq   error;
         }
     }
+}
+
+///
+/// Where an [`AsmInst::ColdBranch`] goes once it has counted its rare side.
+///
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ColdExit {
+    /// The side is pruned (`ColdSide::Prune`): leave through *recompile*
+    /// once the counts no longer call it cold, through *deopt* until then.
+    Prune {
+        deopt: AsmDeopt,
+        recompile: AsmDeopt,
+    },
+    /// The side is compiled at *resume* (`ColdSide::Watch`): leave through
+    /// *recompile* once the counts call it cold, go on to *resume* until
+    /// then.
+    Watch {
+        recompile: AsmDeopt,
+        resume: JitLabel,
+    },
 }
 
 ///

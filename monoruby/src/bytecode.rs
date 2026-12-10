@@ -117,6 +117,70 @@ impl Bytecode {
         ClassId::from((self.op2.0 >> 32) as u32).map(CachedClass::from_class)
     }
 
+    ///
+    /// Is this a conditional branch the interpreter counts
+    /// ([`BRANCH_TAKEN_COUNT`]): `CondBr` (opcodes 4 / 5, and 12 / 13
+    /// after a comparison)?
+    ///
+    pub(crate) fn is_counted_branch(&self) -> bool {
+        matches!((self.op1 >> 48) as u8, 4 | 5 | 12 | 13)
+    }
+
+    ///
+    /// How often a counted branch ([`Self::is_counted_branch`]) went each
+    /// way: `(taken, not_taken)`.
+    ///
+    pub(crate) fn branch_counts(&self) -> (u32, u32) {
+        (self.op2.0 as u32, (self.op2.0 >> 32) as u32)
+    }
+
+    ///
+    /// The rare side of a counted branch that is not cold
+    /// ([`Self::cold_branch_side`]) but ran at most once in
+    /// 2^[`WATCH_BRANCH_SHIFT`] executions of a branch that ran at least
+    /// [`COLD_BRANCH_MIN_WARM`] times, if it has one: `Some(true)` for the
+    /// taken side. A framed callee that failed to be frameless only because
+    /// of such a side watches it (`ColdSide::Watch`).
+    ///
+    pub(crate) fn watch_branch_side(&self) -> Option<bool> {
+        if self.cold_branch_side().is_some() {
+            return None;
+        }
+        let (taken, not_taken) = self.branch_counts();
+        let total = taken as u64 + not_taken as u64;
+        if total < COLD_BRANCH_MIN_WARM as u64 {
+            return None;
+        }
+        let (rare, rare_taken) = if taken <= not_taken {
+            (taken, true)
+        } else {
+            (not_taken, false)
+        };
+        ((rare as u64) << WATCH_BRANCH_SHIFT <= total).then_some(rare_taken)
+    }
+
+    ///
+    /// The side of a counted branch the counts call cold, if either:
+    /// `Some(true)` for the taken side, `Some(false)` for the
+    /// fall-through. A side is cold when it ran at most once in
+    /// 2^[`COLD_BRANCH_SHIFT`] of all the branch's executions, and the
+    /// other side at least [`COLD_BRANCH_MIN_WARM`] times. The exit of a
+    /// pruned side (`AsmInst::ColdBranch`) applies the same test, so a side
+    /// it lets through compiles again at the next compile.
+    ///
+    pub(crate) fn cold_branch_side(&self) -> Option<bool> {
+        let (taken, not_taken) = self.branch_counts();
+        let total = taken as u64 + not_taken as u64;
+        let cold = |n: u32| (n as u64) << COLD_BRANCH_SHIFT <= total;
+        if cold(taken) && not_taken >= COLD_BRANCH_MIN_WARM {
+            Some(true)
+        } else if cold(not_taken) && taken >= COLD_BRANCH_MIN_WARM {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     pub fn cached_version(&self) -> u32 {
         let op = self.op2.0;
         (op >> 32) as u32
@@ -297,6 +361,26 @@ impl std::ops::Add<isize> for BytecodePtr {
         BytecodePtr::new(unsafe { self.as_ptr().offset(rhs) })
     }
 }
+
+/// A conditional branch (`CondBr`; see `Bytecode::is_counted_branch`) has
+/// no use for its second word, and the
+/// interpreter counts in it how the branch goes: the byte offset, from the
+/// instruction, of the `u32` counting the taken side. The fall-through's
+/// count follows ([`BRANCH_NOT_TAKEN_COUNT`]). The JIT reads the counts to
+/// prune a cold side of a frameless body (`AsmInst::ColdBranch`), whose
+/// compiled code keeps both counts going. They wrap.
+pub const BRANCH_TAKEN_COUNT: i32 = 8;
+/// See [`BRANCH_TAKEN_COUNT`].
+pub const BRANCH_NOT_TAKEN_COUNT: i32 = 12;
+/// A branch side is cold while it ran at most once in `1 << COLD_BRANCH_SHIFT`
+/// executions of the branch (`Bytecode::cold_branch_side`).
+pub const COLD_BRANCH_SHIFT: u32 = 10;
+/// ... and the other side at least this often.
+pub const COLD_BRANCH_MIN_WARM: u32 = 16;
+/// A branch side that is not cold but ran at most once in
+/// `1 << WATCH_BRANCH_SHIFT` executions is watched
+/// (`Bytecode::watch_branch_side`).
+pub const WATCH_BRANCH_SHIFT: u32 = 3;
 
 /// `opcode_sub` bit: the site's receiver / operand class changed (set by the
 /// interpreter's inline-cache slow paths).

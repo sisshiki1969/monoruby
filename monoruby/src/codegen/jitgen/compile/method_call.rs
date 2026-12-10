@@ -1670,6 +1670,8 @@ impl<'a> JitContext<'a> {
                 // at a hundred sites (ruby-lsp's `Loader#load_nodes` and its
                 // `load_varuint`) by ten.
                 let callee_loops = self.store[iseq].bb_info.has_loop();
+                // Set by a failed `try_frameless_iseq` below.
+                self.frameless_watch = false;
                 if recv_class_proven
                     && !callee_loops
                     && !self.in_dispatch_arm()
@@ -1823,7 +1825,13 @@ impl<'a> JitContext<'a> {
                 // Inside a dispatch arm, specialization is off: the arm
                 // cannot back out of a `CompileError`, and a `Cease` return
                 // would leave it with no path to the merge.
-                if (((specializable || forwarded_initialize)
+                // A loop-free callee that could not be frameless here
+                // only because of a branch side that runs rarely
+                // (`watch_may_help`) is specialized framed, so that it
+                // watches that side (`AsmInfo::watch_branches`).
+                let watch =
+                    std::mem::take(&mut self.frameless_watch) && !callee_loops && !callee_in_unit;
+                if (((specializable || forwarded_initialize || watch)
                     && !callee_in_unit
                     && (forward_exempt || self.specialize_level() < SPECIALIZE_DEPTH_LIMIT))
                     || block_exempt
@@ -1844,6 +1852,7 @@ impl<'a> JitContext<'a> {
                         return Ok(res);
                     }
                     self.pending_given_symbol = symbol_block;
+                    self.frameless_watch = watch;
                     let res = self.specialized_iseq(
                         state,
                         ir,
@@ -1855,8 +1864,9 @@ impl<'a> JitContext<'a> {
                         None,
                         false,
                     );
-                    // A replayed compile makes no frame to take it.
+                    // A replayed compile makes no frame to take them.
                     self.pending_given_symbol = None;
+                    self.frameless_watch = false;
                     return res;
                 }
                 (func_id, None, func_id)
@@ -2723,6 +2733,9 @@ impl<'a> JitContext<'a> {
                 );
                 self.pending_fresh_self = false;
                 self.pending_class_new_redo = None;
+                // `initialize` behind `new` is not specialized framed to
+                // watch its sides.
+                self.frameless_watch = false;
                 match res {
                     Some(CompileResult::Continue) => {}
                     // The body needs a frame after all (or does not come
@@ -3349,6 +3362,7 @@ impl<'a> JitContext<'a> {
     ) -> JitResult<SpecializedCompileResult> {
         let mut frame = self.new_specialized_frame(iseq_id, outer, args_info, self_class);
         frame.asm_info.frameless = frameless;
+        frame.asm_info.watch_branches = std::mem::take(&mut self.frameless_watch) && !frameless;
         // Only for a loop-free body: the proof is carried from block to
         // block in bytecode order (`compile_basic_block`), which a back
         // edge would bypass.

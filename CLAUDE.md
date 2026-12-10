@@ -435,7 +435,9 @@ instance (`vm::Vm`, see "Interpreter instance" below).
 
 **Recompilation** reasons (`RecompileReason`, `executor.rs`): `NotCached`,
 `MethodNotFound`, `IvarIdNotFound`, `ClassVersionGuardFailed`,
-`BecamePolymorphic`, `ConstVersionGuardFailed`.
+`BecamePolymorphic`, `ConstVersionGuardFailed`, `ColdBranch` (a branch
+side the JIT left to the interpreter as cold has started to run, or a
+watched rare side has turned cold; `doc/cold_branches.md`).
 
 **Salvage** — a version-guard failure usually does *not* recompile. Both
 version counters are global, so any `def` or `X = 1` anywhere moves them;
