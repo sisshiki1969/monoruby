@@ -368,6 +368,105 @@ pub(crate) fn current_kernel_tid() -> i64 {
     }
 }
 
+/// The size of a kernel thread name, terminating NUL included
+/// (CRuby's `THREAD_NAME_MAX`): `TASK_COMM_LEN` on Linux,
+/// `MAXTHREADNAMESIZE` on Darwin.
+#[cfg(target_os = "linux")]
+const THREAD_NAME_MAX: usize = 16;
+#[cfg(target_os = "macos")]
+const THREAD_NAME_MAX: usize = 64;
+
+/// Give `thread`'s kernel thread the name *name*, so that `ps -L`,
+/// `top -H`, `perf` and `/proc/<pid>/task/<tid>/comm` show it, as
+/// CRuby's `Thread#name=` does (`native_set_another_thread_name`): cut
+/// to `THREAD_NAME_MAX - 1` bytes, nil naming it "". A thread whose
+/// body has not been dispatched yet gets its name when it is
+/// (`set_initial_native_name`), a dead one none, and the main thread,
+/// which has no body, keeps the process's name (CRuby names only a
+/// thread it started, `threadptr_initialized`). Darwin can name only
+/// the calling thread, so there another thread's name is left alone,
+/// as on CRuby.
+///
+/// Called under the GVL: a thread that is not dead has not finalized,
+/// so its kernel thread, and so its id, are still its own.
+pub(crate) fn set_native_thread_name(thread: Thread, name: &[u8]) {
+    if thread.is_dead() || thread.proc().is_none() {
+        return;
+    }
+    let Some(tid) = thread.native_tid else {
+        return;
+    };
+    let len = name.len().min(THREAD_NAME_MAX - 1);
+    let name = &name[..len];
+    if tid == current_kernel_tid() {
+        set_current_native_name(name);
+        return;
+    }
+    // glibc's `pthread_setname_np` names another thread by writing its
+    // `comm`, which needs no `pthread_t`. One `write(2)`, even of no
+    // bytes: that is what names it "".
+    #[cfg(target_os = "linux")]
+    if let Ok(mut comm) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/self/task/{tid}/comm"))
+    {
+        use std::io::Write;
+        let _ = comm.write(name);
+    }
+}
+
+/// Name the calling kernel thread *name* (at most `THREAD_NAME_MAX - 1`
+/// bytes, with no NUL).
+fn set_current_native_name(name: &[u8]) {
+    let mut buf = [0u8; THREAD_NAME_MAX];
+    let len = name.len().min(THREAD_NAME_MAX - 1);
+    buf[..len].copy_from_slice(&name[..len]);
+    // SAFETY: `buf` is NUL-terminated and outlives the call, which
+    // copies it.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::pthread_setname_np(libc::pthread_self(), buf.as_ptr() as *const libc::c_char);
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::pthread_setname_np(buf.as_ptr() as *const libc::c_char);
+    }
+}
+
+/// Name the calling kernel thread, which is about to run `thread`'s
+/// body, as CRuby's `native_set_thread_name` does: `Thread#name` when
+/// one was set before the body was dispatched, else the body block's
+/// location as `basename:line`, its last fitting byte replaced by `*`
+/// when it is too long.
+pub(crate) fn set_initial_native_name(thread: &ThreadInner) {
+    if let Some(name) = thread
+        .name
+        .and_then(|v| v.is_rstring_inner().map(|s| s.as_bytes().to_vec()))
+    {
+        set_current_native_name(&name);
+        return;
+    }
+    let Some(loc) = thread
+        .spawn_location
+        .and_then(|v| v.is_str().map(str::to_string))
+    else {
+        return;
+    };
+    let Some((path, line)) = loc.rsplit_once(':') else {
+        return;
+    };
+    let base = match path.rsplit_once('/') {
+        Some((_, base)) if !base.is_empty() => base,
+        _ => path,
+    };
+    let mut name = format!("{base}:{line}").into_bytes();
+    if name.len() >= THREAD_NAME_MAX {
+        name.truncate(THREAD_NAME_MAX - 1);
+        name[THREAD_NAME_MAX - 2] = b'*';
+    }
+    set_current_native_name(&name);
+}
+
 /// `Thread#native_thread_id`: the kernel thread `thread` runs on, or
 /// `None` once it is dead (and until its body has been dispatched).
 pub(crate) fn native_thread_id(thread: Thread) -> Option<i64> {

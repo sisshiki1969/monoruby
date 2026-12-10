@@ -52,7 +52,12 @@ pub struct ProcInner {
     /// arity (#1556). It sits in `ProcInner`'s existing tail padding,
     /// so the `RValue` does not grow.
     arity_override: i32,
+    /// The cref the block was made under, which `Proc#binding` hands
+    /// on (#2436); not recorded for an internal proc.
+    cref: PackedCref,
 }
+
+const _: () = assert!(std::mem::size_of::<ProcInner>() <= 48);
 
 impl alloc::GC<RValue> for ProcInner {
     fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
@@ -60,6 +65,9 @@ impl alloc::GC<RValue> for ProcInner {
             outer_lfp.mark(alloc);
         }
         self.self_value.mark(alloc);
+        if let Some(receiver) = self.cref.receiver() {
+            receiver.mark(alloc);
+        }
     }
 }
 
@@ -80,7 +88,19 @@ impl ProcInner {
             self_value,
             pc,
             arity_override: Self::NO_ARITY_OVERRIDE,
+            cref: PackedCref::NOT_RECORDED,
         }
+    }
+
+    /// The cref the block was made under (`None` when not recorded).
+    pub(crate) fn cref(&self) -> Option<Option<Cref>> {
+        self.cref.unpack()
+    }
+
+    /// Record the cref the block is made under. Only on a Proc just
+    /// made (young), so no write barrier is needed for its receiver.
+    pub(crate) fn set_cref(&mut self, cref: Option<Cref>) {
+        self.cref = PackedCref::pack(Some(cref));
     }
 
     /// The arity to report, when it is not the block's own.

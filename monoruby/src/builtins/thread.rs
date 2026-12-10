@@ -1057,6 +1057,9 @@ fn thread_set_name(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) 
         copy.set_frozen();
         Some(copy)
     };
+    // The kernel thread takes the name too; nil names it "" (CRuby).
+    let bytes = name.is_rstring_inner().map_or(&[][..], |s| s.as_bytes());
+    scheduler::set_native_thread_name(thread, bytes);
     Ok(name)
 }
 
@@ -3085,6 +3088,45 @@ mod tests {
             r = t.native_thread_id != Thread.current.native_thread_id
             t.kill
             t.join
+            r
+            "#,
+        );
+    }
+
+    /// `Thread#name=` names the kernel thread too, cut to 15 bytes, and
+    /// nil names it "" (#2431); a thread named before its body runs
+    /// takes the name when it does, and an unnamed one is named after
+    /// the body block's location (`basename:line`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_name_names_the_kernel_thread() {
+        run_test_once(
+            r#"
+            def comm(t) = File.read("/proc/self/task/#{t.native_thread_id}/comm").chomp
+            r = []
+            t = Thread.new { sleep }
+            Thread.pass until t.status == "sleep"
+            r << comm(t).match?(/\A[^\/]+:\d+\z/)
+            t.name = "worker 001"
+            r << comm(t)
+            t.name = "a-very-long-thread-name-here"
+            r << comm(t)
+            t.name = nil
+            r << comm(t)
+            t.name = "あいうえおか"
+            r << comm(t).b
+            u = Thread.new { Thread.current.name = "self-named"; sleep }
+            Thread.pass until u.status == "sleep"
+            r << comm(u)
+            q = Queue.new
+            v = Thread.new { q.pop; sleep }
+            v.name = "pre"
+            q << 1
+            Thread.pass until v.status == "sleep"
+            r << comm(v)
+            [t, u, v].each { it.kill; it.join }
+            v.name = "dead"
+            r << v.name
             r
             "#,
         );
