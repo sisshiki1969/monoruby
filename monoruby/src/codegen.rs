@@ -2645,6 +2645,14 @@ extern "C" fn set_instance_var_with_cache(
     cache: &mut InstanceVarCache,
 ) -> Option<Value> {
     let class_id = base.class();
+    // `rb_ivar_set` runs the chilled check first: a chilled String warns
+    // once, as for a mutation, and is then an ordinary String.
+    if base.try_rvalue().is_some_and(|rv| rv.is_chilled()) && !name.is_hidden_ivar() {
+        if let Err(err) = warn_chilled_ivar_set(vm, globals, base) {
+            vm.set_error(err);
+            return None;
+        }
+    }
     // A hidden slot is not state `freeze` protects: a frozen Mutex still
     // locks. (Such a `self` is a heap object: an immediate has no method
     // that stores into one.)
@@ -2672,6 +2680,12 @@ extern "C" fn set_instance_var_with_cache(
     *cache = new_cache;
     rval.set_ivar_by_ivarid(ivar_id, val);
     Some(val)
+}
+
+#[cold]
+#[inline(never)]
+fn warn_chilled_ivar_set(vm: &mut Executor, globals: &mut Globals, mut base: Value) -> Result<()> {
+    base.warn_chilled_mutation(vm, globals)
 }
 
 extern "C" fn stack_overflow(executor: &mut Executor) -> Option<Value> {

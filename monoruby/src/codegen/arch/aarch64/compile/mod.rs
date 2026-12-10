@@ -2305,9 +2305,9 @@ impl Codegen {
                 let rdi = GP::Rdi.a64().0;
                 monoasm_arm64!(&mut self.jit,
                     ldrb w9, [x(rdi), #(RVALUE_OFFSET_FLAG as u32)];
-                    mov x10, (0b10);
-                    and x9, x9, x10;       // isolate the frozen bit
-                    cbnz x9, deopt;        // frozen -> deopt
+                    mov x10, (0b110);
+                    and x9, x9, x10;       // isolate the frozen and chilled bits
+                    cbnz x9, deopt;        // frozen or chilled -> deopt
                 );
             }
             // Constant-load base-class guard.

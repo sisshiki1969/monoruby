@@ -5691,12 +5691,108 @@ pub(crate) fn string_snapshot(mut receiver: Value) -> Value {
     }
 }
 
-/// CRuby's `str_mod_check`: raise `RuntimeError: "string modified"` when
-/// the receiver's byte length changed during a block iteration
-/// (`String#scan` / `#gsub` with a block or hash). Length is the only
-/// signal that matches CRuby here — monoruby reallocates the buffer on
-/// in-place same-length edits (copy-on-write detach), so a pointer
-/// comparison would over-trigger on mutations CRuby treats as in place.
+/// CRuby's `str_mod_check` with the snapshot of ruby/ruby#20626 (Ruby
+/// Bug #22740): what a String looked like before a block or a Ruby
+/// callback ran, so that afterwards a change to it is `RuntimeError:
+/// "string modified"`. CRuby 4.0.9 compares the length and the buffer
+/// address only, which misses a same-length edit of a String whose
+/// buffer stays where it is; the snapshot also compares the encoding
+/// and, when the buffer has not moved, the bytes.
+///
+/// The checks are CRuby's, in its order:
+/// * the length changed, or the buffer moved — a String that shares
+///   its buffer with the snapshot's copy moves to a buffer of its own
+///   on the first write (copy-on-write), as a shared CRuby String does;
+/// * the encoding changed;
+/// * the bytes differ from the copy's — compared only when the copy
+///   does not share the receiver's buffer.
+///
+/// The copy is kept inline up to 64 bytes, as CRuby keeps it; a longer
+/// String's copy is `string_snapshot(recv)`, which shares the
+/// receiver's buffer when it can, so an untouched long receiver costs
+/// a few loads and compares. A frozen receiver cannot change and keeps
+/// nothing. The holder roots the copy (`SameBuffer` / `Apart`) for as
+/// long as it checks against it.
+#[derive(Clone, Copy)]
+pub(crate) struct StrSnapshot {
+    ptr: *const u8,
+    len: usize,
+    enc: Encoding,
+    copy: SnapCopy,
+}
+
+#[derive(Clone, Copy)]
+enum SnapCopy {
+    /// A frozen receiver: nothing to compare.
+    Frozen,
+    /// The copy shares the receiver's buffer: while the receiver has not
+    /// moved, its bytes are the copy's.
+    SameBuffer,
+    /// The first `len` bytes of the receiver as they were.
+    Inline([u8; StrSnapshot::INLINE]),
+    /// The bytes of a rooted frozen copy, which stay where they are.
+    Apart(*const u8),
+}
+
+impl StrSnapshot {
+    const INLINE: usize = 64;
+
+    /// The snapshot of `recv`, whose frozen copy taken just now is `copy`
+    /// (the result of [`string_snapshot`]`(recv)`).
+    pub(crate) fn new(recv: Value, copy: Value) -> Self {
+        let inner = recv.as_rstring_inner();
+        let ptr = inner.as_bytes().as_ptr();
+        let copy = if recv.is_frozen() {
+            SnapCopy::Frozen
+        } else {
+            let orig = copy.as_rstring_inner().as_bytes().as_ptr();
+            if orig == ptr {
+                SnapCopy::SameBuffer
+            } else {
+                SnapCopy::Apart(orig)
+            }
+        };
+        Self {
+            ptr,
+            len: inner.len(),
+            enc: inner.encoding(),
+            copy,
+        }
+    }
+
+    /// `str_mod_check`: `recv` is still what it was when the snapshot
+    /// was taken.
+    #[inline]
+    pub(crate) fn check(&self, recv: Value) -> Result<()> {
+        let inner = recv.as_rstring_inner();
+        let bytes = inner.as_bytes();
+        if bytes.len() != self.len || bytes.as_ptr() != self.ptr {
+            return Err(string_modified());
+        }
+        let same = match &self.copy {
+            SnapCopy::Frozen => return Ok(()),
+            SnapCopy::SameBuffer => true,
+            SnapCopy::Inline(buf) => buf[..self.len] == *bytes,
+            SnapCopy::Apart(orig) => {
+                // SAFETY: the holder roots the frozen copy, whose `len`
+                // bytes stay at `orig` for as long as it lives.
+                let orig = unsafe { std::slice::from_raw_parts(*orig, self.len) };
+                orig == bytes
+            }
+        };
+        if !same || inner.encoding() != self.enc {
+            return Err(string_modified());
+        }
+        Ok(())
+    }
+}
+
+/// CRuby's length check for a source String that Ruby code may have
+/// changed while it was being read: `String#encode`'s `fallback:`
+/// (`transcode_loop`) raises `RuntimeError: "string modified"` when the
+/// length moved. (The buffer address CRuby also compares has no
+/// counterpart here: monoruby moves a buffer on same-length edits that
+/// CRuby makes in place.)
 #[inline]
 pub(crate) fn check_string_not_modified(recv: Value, expected_len: usize) -> Result<()> {
     if recv.as_rstring_inner().len() != expected_len {
@@ -5704,6 +5800,27 @@ pub(crate) fn check_string_not_modified(recv: Value, expected_len: usize) -> Res
     } else {
         Ok(())
     }
+}
+
+/// Take a [`StrSnapshot`] of `recv`. A copy too long to keep inline is
+/// rooted on the temp stack of the current `with_temp_scope` (or until
+/// the caller clears it).
+pub(crate) fn take_str_snapshot(vm: &mut Executor, recv: Value) -> StrSnapshot {
+    let inner = recv.as_rstring_inner();
+    let len = inner.len();
+    if !recv.is_frozen() && len <= StrSnapshot::INLINE {
+        let mut buf = [0u8; StrSnapshot::INLINE];
+        buf[..len].copy_from_slice(inner.as_bytes());
+        return StrSnapshot {
+            ptr: inner.as_bytes().as_ptr(),
+            len,
+            enc: inner.encoding(),
+            copy: SnapCopy::Inline(buf),
+        };
+    }
+    let copy = string_snapshot(recv);
+    vm.temp_push(copy);
+    StrSnapshot::new(recv, copy)
 }
 
 #[cold]

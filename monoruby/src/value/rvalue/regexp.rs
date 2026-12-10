@@ -3004,27 +3004,14 @@ pub(crate) fn spans_of(region: &onigmo_regex::Region) -> Spans {
 /// or the hash lookup has run. `sub` works on a copy of the receiver
 /// (`before`, taken before any Ruby ran), so it answers for that copy
 /// whatever the receiver became. `sub!` first runs CRuby's
-/// `str_mod_check` — a receiver whose length is no longer `owner_len`
-/// is `RuntimeError: string modified` — and then splices into the
-/// receiver's bytes as they are now, so a same-length change shows, as
-/// in CRuby. A mapped subject is a surrogate view, not the receiver's
-/// bytes, so only the direct walk can re-read.
-fn sub_haystack(
-    owner: Value,
-    owner_len: usize,
-    before: Vec<u8>,
-    mapped: bool,
-    bang: bool,
-) -> Result<Vec<u8>> {
-    if !bang {
-        return Ok(before);
+/// `str_mod_check` against `snap`, the receiver as it was before the
+/// Ruby ran — any change to it is `RuntimeError: string modified` — and
+/// so splices into bytes that are still `before`'s.
+fn sub_haystack(owner: Value, snap: Option<StrSnapshot>, before: Vec<u8>) -> Result<Vec<u8>> {
+    if let Some(snap) = snap {
+        snap.check(owner)?;
     }
-    crate::value::rvalue::string::check_string_not_modified(owner, owner_len)?;
-    Ok(if mapped {
-        before
-    } else {
-        owner.as_rstring_inner().as_bytes().to_vec()
-    })
+    Ok(before)
 }
 
 /// Save `spans` (a match over `subject`) as `$~`; `owner` is the String
@@ -3223,15 +3210,14 @@ impl RegexpInner {
     /// One replacement driven by a block. `bang` selects `sub!`'s
     /// contract over `sub`'s: CRuby's `sub!` runs `str_mod_check` after
     /// the yield and raises `RuntimeError: "string modified"` when the
-    /// block resized the receiver, while `sub` works from a copy and
-    /// reports whatever the copy says.
+    /// block changed the receiver at all (the snapshot of
+    /// ruby/ruby#20626), while `sub` works from a copy and reports
+    /// whatever the copy says.
     ///
     /// The splice always runs over bytes copied out before the yield:
     /// `subject` borrows the receiver's live buffer, which a block that
-    /// mutates the receiver may reallocate. `sub!` then re-reads the
-    /// live bytes once the length check has passed, so an in-place
-    /// same-length mutation from the block is visible to it as it is in
-    /// CRuby.
+    /// mutates the receiver may reallocate. Once `sub!`'s check has
+    /// passed, those bytes are still the receiver's.
     pub(crate) fn replace_one_block(
         vm: &mut Executor,
         globals: &mut Globals,
@@ -3257,13 +3243,15 @@ impl RegexpInner {
                 subject.is_ascii(),
                 subject.mapped(),
             );
-            let owner_len = owner.as_rstring_inner().len();
-            let result = vm.invoke_block_once(globals, bh, &[matched])?;
-            // The answer's `to_s` runs before the receiver is checked
-            // (`rb_obj_as_string`, then `str_mod_check`): it is Ruby too,
-            // and may change the receiver as the block may.
-            let rep_inner = block_result_to_inner(vm, globals, result, mapped)?;
-            let haystack = sub_haystack(owner, owner_len, before, mapped, bang)?;
+            let (rep_inner, haystack) = vm.with_temp_scope(|vm| {
+                let snap = bang.then(|| take_str_snapshot(vm, owner));
+                let result = vm.invoke_block_once(globals, bh, &[matched])?;
+                // The answer's `to_s` runs before the receiver is checked
+                // (`rb_obj_as_string`, then `str_mod_check`): it is Ruby
+                // too, and may change the receiver as the block may.
+                let rep_inner = block_result_to_inner(vm, globals, result, mapped)?;
+                Ok::<_, MonorubyErr>((rep_inner, sub_haystack(owner, snap, before)?))
+            })?;
             let res = RStringInner::sub_splice(
                 &globals.store,
                 &haystack,
@@ -3303,9 +3291,10 @@ impl RegexpInner {
     ///
     /// Matching and splicing run against a frozen snapshot of `recv`, so
     /// they cannot read freed memory if the block reallocates the
-    /// receiver (no use-after-free). The live `recv` is length-checked
-    /// after each block call: a length change raises
-    /// `RuntimeError: "string modified"`, matching CRuby.
+    /// receiver (no use-after-free). The live `recv` is checked against
+    /// the snapshot after each block call (`str_mod_check`, as
+    /// ruby/ruby#20626 has it): any change raises `RuntimeError: "string
+    /// modified"`.
     pub(crate) fn replace_all_block(
         vm: &mut Executor,
         globals: &mut Globals,
@@ -3390,7 +3379,7 @@ impl RegexpInner {
                 Subject::of(&view, inner)
             }
         };
-        let recv_len = recv.as_rstring_inner().len();
+        let snap = StrSnapshot::new(recv, snapshot);
         let data = vm.get_block_data(globals, bh)?;
         // The result is built as CRuby's `str_gsub` builds it: after
         // each yield, the stretch since the previous match and then
@@ -3433,7 +3422,7 @@ impl RegexpInner {
             save_spans(vm, &subject, &spans, snapshot, origin);
             last_spans = Some(spans);
             let result = vm.invoke_block(globals, &data, &[matched])?;
-            check_string_not_modified(recv, recv_len)?;
+            snap.check(recv)?;
             let replace = block_result_to_inner(vm, globals, result, subject.mapped())?;
             buf.append_stretch(&globals.store, &bytes[copied..start], enc, seven_bit)?;
             buf.append_inner(&globals.store, &replace)?;
@@ -3488,9 +3477,11 @@ impl RegexpInner {
                 subject.is_ascii(),
                 subject.mapped(),
             );
-            let owner_len = owner.as_rstring_inner().len();
-            let rep_inner = lookup_hash_replacement(vm, globals, hash_val, key, mapped)?;
-            let haystack = sub_haystack(owner, owner_len, before, mapped, bang)?;
+            let (rep_inner, haystack) = vm.with_temp_scope(|vm| {
+                let snap = bang.then(|| take_str_snapshot(vm, owner));
+                let rep_inner = lookup_hash_replacement(vm, globals, hash_val, key, mapped)?;
+                Ok::<_, MonorubyErr>((rep_inner, sub_haystack(owner, snap, before)?))
+            })?;
             let res = RStringInner::sub_splice(
                 &globals.store,
                 &haystack,
@@ -3506,8 +3497,8 @@ impl RegexpInner {
     /// Replaces all non-overlapping matches in `recv` using hash lookup.
     /// Like `replace_all_block`: matches against a frozen snapshot (no
     /// use-after-free if a hash `default_proc` mutates the receiver) and
-    /// raises "string modified" on a live length change after each
-    /// lookup, matching CRuby.
+    /// raises "string modified" on any change to the receiver after each
+    /// lookup (`str_mod_check`, as ruby/ruby#20626 has it).
     pub(crate) fn replace_all_hash(
         vm: &mut Executor,
         globals: &mut Globals,
@@ -3700,7 +3691,7 @@ impl RegexpInner {
                 Subject::of(&view, inner)
             }
         };
-        let recv_len = recv.as_rstring_inner().len();
+        let snap = StrSnapshot::new(recv, snapshot);
         // Built as `replace_all_block_inner` builds its result: appended
         // after each lookup, which may run Ruby (a default proc).
         let (bytes, enc, seven_bit) = (
@@ -3733,7 +3724,7 @@ impl RegexpInner {
             save_spans(vm, &subject, &spans, snapshot, MatchOrigin::of(re_val));
             let replacement =
                 lookup_hash_replacement(vm, globals, hash_val, key, subject.mapped())?;
-            check_string_not_modified(recv, recv_len)?;
+            snap.check(recv)?;
             buf.append_stretch(&globals.store, &bytes[copied..start], enc, seven_bit)?;
             buf.append_inner(&globals.store, &replacement)?;
             copied = end;

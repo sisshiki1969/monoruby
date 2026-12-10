@@ -59,8 +59,8 @@ pub use string::{
     STRING_TY_OFFSET, STRING_TY_PAYLOAD_OFFSET, STRING_TY_PAYLOAD_TAG, map_bytes_to_utf8,
 };
 pub(crate) use string::{
-    STRING_SHARED_TAG, StringBuf, buf_append, check_string_not_modified, share_string_buffer,
-    string_snapshot, string_substring,
+    STRING_SHARED_TAG, StrSnapshot, StringBuf, buf_append, check_string_not_modified,
+    share_string_buffer, string_snapshot, string_substring, take_str_snapshot,
 };
 pub use struct_inner::{STRUCT_INLINE_SLOTS, StructInner};
 pub use thread::*;

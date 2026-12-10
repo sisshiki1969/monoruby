@@ -43,11 +43,10 @@ impl Codegen {
 
 impl Codegen {
     ///
-    /// Guard that the object in *rdi* is not frozen.
-    ///
-    /// Check bit 1 of the flag field at RVALUE_OFFSET_FLAG.
-    /// If the object is frozen, call the runtime to set a FrozenError
-    /// and jump to the error side exit.
+    /// Guard that the object in *rdi* is neither frozen nor a chilled
+    /// String: bits 1 and 2 of the flag field at RVALUE_OFFSET_FLAG.
+    /// Either deoptimizes, and the interpreter raises the FrozenError or
+    /// warns about the chilled String.
     ///
     /// #### in
     /// - rdi: &RValue (also the Value, since lower bits are 0 for heap objects)
@@ -56,8 +55,11 @@ impl Codegen {
     /// - rsi (only on frozen path)
     ///
     pub(super) fn guard_frozen(&mut self, deopt: &DestLabel) {
+        // Frozen (0b10) or chilled (0b100): a store into a chilled
+        // String's ivar warns first (`rb_ivar_set`), which the
+        // interpreter does.
         monoasm! { &mut self.jit,
-            testb [rdi + (RVALUE_OFFSET_FLAG as i32)], (0b10);
+            testb [rdi + (RVALUE_OFFSET_FLAG as i32)], (0b110);
             jnz  deopt;
         }
     }
