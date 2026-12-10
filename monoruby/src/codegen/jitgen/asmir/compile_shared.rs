@@ -624,20 +624,43 @@ impl Codegen {
                 dest,
             } => {
                 let target = frame.resolve_label(&mut self.jit, dest);
-                match flags {
-                    CondFlags::Int(kind) => {
-                        let mut cond = LCond::from_int_cmp(kind).unwrap_or(LCond::Eq);
-                        if brkind == BrKind::BrIfNot {
-                            cond = cond.invert();
-                        }
-                        self.encode_linst(LInst::CondBr { cond, target });
+                self.encode_br_flags(flags, brkind, target);
+            }
+            // A branch whose cold side leaves for the interpreter: the
+            // branch goes to an out-of-line stub that counts the cold side
+            // and picks the exit; the warm side is counted where it falls
+            // through.
+            AsmInst::ColdBranch {
+                cond,
+                branch,
+                cold_taken,
+                exit,
+            } => {
+                use crate::bytecode::{BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT};
+                let cause = DeoptCause::Static("ColdBranch");
+                let (cold, warm) = if cold_taken {
+                    (BRANCH_TAKEN_COUNT, BRANCH_NOT_TAKEN_COUNT)
+                } else {
+                    (BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT)
+                };
+                let (recompile, other, watch) = match exit {
+                    ColdExit::Prune { deopt, recompile } => {
+                        (recompile, self.deopt_label(labels, deopt, cause), false)
                     }
-                    CondFlags::Float(kind) => self.encode_linst(LInst::FloatCondBr {
-                        kind,
-                        brkind,
-                        dest: target,
+                    ColdExit::Watch { recompile, resume } => {
+                        (recompile, frame.resolve_label(&mut self.jit, resume), true)
+                    }
+                };
+                let recompile = self.deopt_label(labels, recompile, cause);
+                let stub = self.emit_cold_branch_stub(branch, cold, recompile, other, watch);
+                match cond {
+                    ColdCond::Flags(flags, brkind) => self.encode_br_flags(flags, brkind, stub),
+                    ColdCond::Truthy(brkind) => self.encode_linst(LInst::BranchTruthy {
+                        negate: brkind == BrKind::BrIfNot,
+                        target: stub,
                     }),
                 }
+                self.emit_branch_count(branch, warm);
             }
             AsmInst::FloatBinOp {
                 kind,
@@ -1970,6 +1993,27 @@ impl Codegen {
         {
             let _ = cause;
             labels.raw_deopt(idx).clone()
+        }
+    }
+
+    ///
+    /// Branch to *target* when the condition flags read as *flags* say
+    /// *brkind* (`AsmInst::BrFlags`).
+    ///
+    fn encode_br_flags(&mut self, flags: CondFlags, brkind: BrKind, target: DestLabel) {
+        match flags {
+            CondFlags::Int(kind) => {
+                let mut cond = LCond::from_int_cmp(kind).unwrap_or(LCond::Eq);
+                if brkind == BrKind::BrIfNot {
+                    cond = cond.invert();
+                }
+                self.encode_linst(LInst::CondBr { cond, target });
+            }
+            CondFlags::Float(kind) => self.encode_linst(LInst::FloatCondBr {
+                kind,
+                brkind,
+                dest: target,
+            }),
         }
     }
 

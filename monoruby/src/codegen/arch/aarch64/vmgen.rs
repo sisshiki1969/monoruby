@@ -5,7 +5,7 @@
 
 use super::*;
 use monoasm_macro::monoasm_arm64;
-use crate::bytecode::OPCODE_SUB_POLY;
+use crate::bytecode::{BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, OPCODE_SUB_POLY};
 
 mod definition;
 pub mod init_method;
@@ -454,6 +454,17 @@ impl Codegen {
         );
         self.a64_fetch_and_dispatch();
         p
+    }
+
+    /// Count a `CondBr`'s way (`bytecode::BRANCH_TAKEN_COUNT`): add one to
+    /// the `u32` at *offset* from the instruction (`PC`). Clobbers x12; the
+    /// shared `branch` tail reads only x10.
+    fn a64_count_branch(&mut self, offset: i32) {
+        monoasm_arm64!(&mut self.jit,
+            ldr w12, [x(PC.0), #(offset as u32)];
+            add w12, w12, #(1);
+            str w12, [x(PC.0), #(offset as u32)];
+        );
     }
 
     /// op 23 `BlockArg`: block_arg(vm, globals, lfp, pc) -> dst `[pc+4]`.
@@ -1355,6 +1366,7 @@ impl Codegen {
     /// Conditional branch (op 4/12 `condbr`, op 5/13 `condnotbr`). Bytecode:
     /// `+0` disp (i32), `+4` cond slot. Truthiness: `(v | 0x10) != FALSE_VALUE`
     /// (both nil and false collapse to FALSE_VALUE). `not` = branch-if-falsy.
+    /// `+8` / `+12` count the taken / fall-through side (`a64_count_branch`).
     pub(in crate::codegen) fn a64_op_condbr(&mut self, branch: &DestLabel, not: bool) -> CodePtr {
         let p = self.jit.get_current_address();
         monoasm_arm64!(&mut self.jit,
@@ -1368,11 +1380,16 @@ impl Codegen {
             cmp x12, #(FALSE_VALUE as u32);
         );
         let cond = if not { Cond::Eq } else { Cond::Ne };
-        self.jit.bcond_label(cond, branch);
+        let taken = self.jit.label();
+        self.jit.bcond_label(cond, &taken);
+        self.a64_count_branch(BRANCH_NOT_TAKEN_COUNT);
         monoasm_arm64!(&mut self.jit,
             add x(PC.0), x(PC.0), #(16);
         );
         self.a64_fetch_and_dispatch();
+        self.jit.bind_label(taken);
+        self.a64_count_branch(BRANCH_TAKEN_COUNT);
+        monoasm_arm64!(&mut self.jit, b branch;);
         p
     }
 

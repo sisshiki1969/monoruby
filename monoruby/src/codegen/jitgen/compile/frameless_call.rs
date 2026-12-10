@@ -255,6 +255,48 @@ pub(super) fn yield_eligible(
         && body_ok(store, iseq_id, true, false)
 }
 
+///
+/// Is the basic block *target* of *iseq* reached from its entry without
+/// taking a branch side the counts call cold (`Bytecode::cold_branch_side`),
+/// nor, with *watched*, a rare one (`Bytecode::watch_branch_side`)? The
+/// edges a frameless body compiled with cold sides pruned leaves out
+/// (`JitContext::cold_side`).
+///
+fn reached_when_pruned(iseq: &ISeqInfo, target: BasicBlockId, watched: bool) -> bool {
+    let info = &iseq.bb_info;
+    let mut seen = vec![false; info.len()];
+    let mut stack = vec![BasicBlockId::new(0)];
+    while let Some(bb) = stack.pop() {
+        if std::mem::replace(&mut seen[bb.index()], true) {
+            continue;
+        }
+        if bb == target {
+            return true;
+        }
+        let end = info[bb].end;
+        let last = iseq.get_pc(end);
+        let cold = if last.is_counted_branch() {
+            last.cold_branch_side()
+                .or_else(|| watched.then(|| last.watch_branch_side()).flatten())
+        } else {
+            None
+        };
+        let fallthrough =
+            (end.to_usize() + 1 < iseq.bytecode().len()).then(|| info.get_bb_id(end + 1));
+        for &succ in info.succ(bb) {
+            let pruned = match cold {
+                Some(true) => Some(succ) != fallthrough,
+                Some(false) => Some(succ) == fallthrough,
+                None => false,
+            };
+            if !pruned {
+                stack.push(succ);
+            }
+        }
+    }
+    false
+}
+
 /// The callee's parameter list and body shape: no block parameter,
 /// required positionals only, no exception handler, small.
 ///
@@ -514,7 +556,7 @@ impl<'a> JitContext<'a> {
     /// `frameless_reject` must know that its failure is second-hand.
     ///
     pub(super) fn frameless_refused(&mut self, iseq: ISeqId) -> bool {
-        if self.frameless_rejected.contains(&iseq) {
+        if self.frameless_rejected.contains_key(&iseq) {
             self.frameless_unit_refusals += 1;
             true
         } else if self
@@ -551,14 +593,14 @@ impl<'a> JitContext<'a> {
     /// does not try that one there again, and so may well get through
     /// here.
     ///
-    fn frameless_reject(&mut self, site: FramelessSite, entry: FramelessEntry) {
+    fn frameless_reject(&mut self, site: FramelessSite, entry: FramelessEntry, watch: bool) {
         let iseq = site.1;
         if self.frameless_budget_hits != entry.budget_hits {
             self.frameless_budget_rejected.insert(iseq, entry.chain_bc);
         } else {
-            self.frameless_rejected.insert(iseq);
+            self.frameless_rejected.insert(iseq, watch);
             if self.frameless_unit_refusals == entry.unit_refusals {
-                self.frameless_new_failures.push(site);
+                self.frameless_new_failures.push((site, watch));
             }
         }
     }
@@ -600,6 +642,13 @@ impl<'a> JitContext<'a> {
         let callsite = &self.store[callid];
         let mut h = std::collections::hash_map::DefaultHasher::new();
         recv_class.hash(&mut h);
+        // Which branch sides the counts call cold: a compile that failed
+        // with a side compiled may succeed with it pruned.
+        for bc in self.store[iseq].bytecode() {
+            if bc.is_counted_branch() {
+                bc.cold_branch_side().hash(&mut h);
+            }
+        }
         for i in 0..callsite.pos_num {
             state.class(callsite.args + i).hash(&mut h);
         }
@@ -622,36 +671,104 @@ impl<'a> JitContext<'a> {
         iseq: ISeqId,
     ) -> Option<CompileResult> {
         let site = self.frameless_site(state, callid, iseq, Some(recv_class));
-        if self.frameless_refused(iseq) || self.frameless_failed.contains(&site) {
+        if self.frameless_refused(iseq) {
+            self.frameless_watch = self.frameless_rejected.get(&iseq).copied().unwrap_or(false);
+            return None;
+        }
+        if let Some(&watch) = self.frameless_failed.get(&site) {
+            self.frameless_watch = watch;
             return None;
         }
         let entry = self.frameless_entry();
         let chain_save = self.frameless_chain_enter(iseq)?;
+        let chain_entered = self.frameless_chain_bc;
         // The same rollback as `method_call_with_residual`'s.
         let ir_save = ir.save();
         let state_save = state.clone();
         let depth = self.stack_frame_len();
         let unfrozen_save = (self.unfrozen_slots.clone(), self.instr_unfrozen.clone());
         let spec_len = self.specialized_methods_len();
-        match self.specialized_iseq(
-            state, ir, callid, recv_class, func_id, iseq, true, None, true,
-        ) {
-            Ok(res) => Some(res),
-            Err(_) => {
-                assert_eq!(
-                    self.stack_frame_len(),
-                    depth,
-                    "a rolled-back frameless compile left frames on the specialization stack"
-                );
-                ir.restore(ir_save);
-                self.specialized_methods_truncate(spec_len);
-                *state = state_save;
-                (self.unfrozen_slots, self.instr_unfrozen) = unfrozen_save;
-                self.discard_cond_results();
-                self.frameless_reject(site, entry);
-                self.frameless_chain_bc = chain_save;
-                None
+        let mut prune = self.prune_cold_branches;
+        loop {
+            let outer_prune = std::mem::replace(&mut self.prune_cold_branches, prune);
+            self.frameless_violation_at = None;
+            let res = self.specialized_iseq(
+                state, ir, callid, recv_class, func_id, iseq, true, None, true,
+            );
+            self.prune_cold_branches = outer_prune;
+            if let Ok(res) = res {
+                return Some(res);
             }
+            assert_eq!(
+                self.stack_frame_len(),
+                depth,
+                "a rolled-back frameless compile left frames on the specialization stack"
+            );
+            ir.restore(ir_save);
+            self.specialized_methods_truncate(spec_len);
+            *state = state_save.clone();
+            (self.unfrozen_slots, self.instr_unfrozen) = unfrozen_save.clone();
+            self.discard_cond_results();
+            let violation = self.frameless_violation_at.take();
+            if !prune && self.pruning_may_help(iseq, violation) {
+                prune = true;
+                self.frameless_chain_bc = chain_entered;
+                continue;
+            }
+            let watch = self.watch_may_help(iseq, violation);
+            self.frameless_reject(site, entry, watch);
+            self.frameless_chain_bc = chain_save;
+            self.frameless_watch = watch;
+            return None;
+        }
+    }
+
+    ///
+    /// Could a frameless compile of *iseq* that needed a frame succeed
+    /// with the branch sides the interpreter's counts call cold
+    /// (`Bytecode::cold_branch_side`) left to the interpreter
+    /// (`prune_cold_branches`)? Not when it has no such side, nor when
+    /// the block where it needed the frame (*violation*,
+    /// `frameless_violation_at`) is still reached without them.
+    ///
+    fn pruning_may_help(&self, iseq: ISeqId, violation: Option<(ISeqId, BasicBlockId)>) -> bool {
+        let iseq_info = &self.store[iseq];
+        if !iseq_info
+            .bytecode()
+            .iter()
+            .any(|bc| bc.is_counted_branch() && bc.cold_branch_side().is_some())
+        {
+            return false;
+        }
+        match violation {
+            Some((at, bb)) if at == iseq => !reached_when_pruned(iseq_info, bb, false),
+            _ => true,
+        }
+    }
+
+    ///
+    /// Would *iseq*, which could not be frameless, be frameless once a
+    /// rare side it has (`Bytecode::watch_branch_side`) turned cold? Only
+    /// when the block where it needed the frame (*violation*) is cut off
+    /// by pruning the cold and the rare sides together. The call site
+    /// then specializes the callee framed rather than calling it, so that
+    /// its copy in the unit watches the rare side and recompiles the unit
+    /// once it has turned cold (`ColdSide::Watch`): the unit is what has
+    /// to try the callee frameless again, and the callee's own compiled
+    /// body cannot tell it to.
+    ///
+    fn watch_may_help(&self, iseq: ISeqId, violation: Option<(ISeqId, BasicBlockId)>) -> bool {
+        let iseq_info = &self.store[iseq];
+        if !iseq_info
+            .bytecode()
+            .iter()
+            .any(|bc| bc.is_counted_branch() && bc.watch_branch_side().is_some())
+        {
+            return false;
+        }
+        match violation {
+            Some((at, bb)) if at == iseq => !reached_when_pruned(iseq_info, bb, true),
+            _ => false,
         }
     }
 
@@ -670,33 +787,47 @@ impl<'a> JitContext<'a> {
         iseq: ISeqId,
     ) -> Option<CompileResult> {
         let site = self.frameless_site(state, callid, iseq, None);
-        if self.frameless_refused(iseq) || self.frameless_failed.contains(&site) {
+        if self.frameless_refused(iseq) || self.frameless_failed.contains_key(&site) {
             return None;
         }
         let entry = self.frameless_entry();
         let chain_save = self.frameless_chain_enter(iseq)?;
+        let chain_entered = self.frameless_chain_bc;
         let ir_save = ir.save();
         let state_save = state.clone();
         let depth = self.stack_frame_len();
         let unfrozen_save = (self.unfrozen_slots.clone(), self.instr_unfrozen.clone());
         let spec_len = self.specialized_methods_len();
-        match self.compile_yield_frameless(state, ir, callid, block, iseq) {
-            Ok(res) => Some(res),
-            Err(_) => {
-                assert_eq!(
-                    self.stack_frame_len(),
-                    depth,
-                    "a rolled-back frameless yield left frames on the specialization stack"
-                );
-                ir.restore(ir_save);
-                self.specialized_methods_truncate(spec_len);
-                *state = state_save;
-                (self.unfrozen_slots, self.instr_unfrozen) = unfrozen_save;
-                self.discard_cond_results();
-                self.frameless_reject(site, entry);
-                self.frameless_chain_bc = chain_save;
-                None
+        // Tried again with cold sides pruned, as `try_frameless_iseq`.
+        let mut prune = self.prune_cold_branches;
+        loop {
+            let outer_prune = std::mem::replace(&mut self.prune_cold_branches, prune);
+            self.frameless_violation_at = None;
+            let res = self.compile_yield_frameless(state, ir, callid, block, iseq);
+            self.prune_cold_branches = outer_prune;
+            if let Ok(res) = res {
+                return Some(res);
             }
+            assert_eq!(
+                self.stack_frame_len(),
+                depth,
+                "a rolled-back frameless yield left frames on the specialization stack"
+            );
+            ir.restore(ir_save);
+            self.specialized_methods_truncate(spec_len);
+            *state = state_save.clone();
+            (self.unfrozen_slots, self.instr_unfrozen) = unfrozen_save.clone();
+            self.discard_cond_results();
+            let violation = self.frameless_violation_at.take();
+            if !prune && self.pruning_may_help(iseq, violation) {
+                prune = true;
+                self.frameless_chain_bc = chain_entered;
+                continue;
+            }
+            // A block is not specialized framed to watch its sides.
+            self.frameless_reject(site, entry, false);
+            self.frameless_chain_bc = chain_save;
+            return None;
         }
     }
 

@@ -178,8 +178,15 @@ impl<'a> JitContext<'a> {
             if !self.cond_flags_pending() {
                 arm.flush_gp(ir);
             }
-            if self.emit_cond_branch(&mut arm, ir, sink.cond, sink.pos, sink.dest_bb, sink.brkind)
-            {
+            if self.emit_cond_branch(
+                &mut arm,
+                ir,
+                sink.cond,
+                sink.pos,
+                sink.dest_bb,
+                sink.brkind,
+                None,
+            ) {
                 // Statically taken: this arm leaves for the branch target.
                 arm.flush_gp(ir);
                 let dest = self.label();

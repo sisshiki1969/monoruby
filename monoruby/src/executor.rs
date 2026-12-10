@@ -7583,6 +7583,12 @@ pub enum RecompileReason {
     /// moves too: the recompile bakes the current count, so a body whose
     /// code is still valid stops deopting there.
     BopRedefined = 10,
+    /// A frameless body left a branch side to the interpreter because its
+    /// counts called it cold (`AsmInst::ColdBranch`), and the side has run
+    /// often enough since that they no longer do. The exit only takes
+    /// this way once they say so; the recompile then compiles the side
+    /// (usually giving the callee its frame back).
+    ColdBranch = 11,
 }
 
 impl RecompileReason {

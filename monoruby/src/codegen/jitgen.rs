@@ -34,8 +34,9 @@ use trace_ir::*;
 pub(in crate::codegen) type FramelessSite = (CallSiteId, ISeqId, u64);
 
 /// The frameless compiles that were abandoned — see
-/// `Codegen::frameless_failed`.
-pub(in crate::codegen) type FramelessFailed = std::rc::Rc<HashSet<FramelessSite>>;
+/// `Codegen::frameless_failed` — each with whether the callee needed its
+/// frame only on branch sides that run rarely (`JitContext::frameless_watch`).
+pub(in crate::codegen) type FramelessFailed = std::rc::Rc<HashMap<FramelessSite, bool>>;
 
 pub mod asmir;
 mod compile;
@@ -120,6 +121,47 @@ pub(crate) enum CondFlags {
     /// Float flags (`ucomisd` / `fcmp`): the predicate is `kind`, NaN-aware
     /// (an unordered result is false for everything but `!=`).
     Float(CmpKind),
+}
+
+///
+/// When an [`AsmInst::ColdBranch`] leaves: the condition its branch takes
+/// the cold side on.
+///
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ColdCond {
+    /// The condition flags a flag-setting instruction left, read as
+    /// `AsmInst::BrFlags` reads them.
+    Flags(CondFlags, BrKind),
+    /// The Ruby truthiness of `rax`, as `AsmInst::CondBr`.
+    Truthy(BrKind),
+}
+
+///
+/// What the compile does with the rare side of a counted branch
+/// (`JitContext::cold_side`). The `bool` is `true` when that side is the
+/// branch's taken one.
+///
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ColdSide {
+    /// Leave it to the interpreter (a frameless body).
+    Prune(bool),
+    /// Compile it, count both sides, and recompile once it has turned
+    /// cold (a framed callee that could be frameless).
+    Watch(bool),
+}
+
+impl ColdCond {
+    /// The condition that holds exactly when `self` does not.
+    pub(crate) fn invert(self) -> Self {
+        let inv = |brkind| match brkind {
+            BrKind::BrIf => BrKind::BrIfNot,
+            BrKind::BrIfNot => BrKind::BrIf,
+        };
+        match self {
+            Self::Flags(flags, brkind) => Self::Flags(flags, inv(brkind)),
+            Self::Truthy(brkind) => Self::Truthy(inv(brkind)),
+        }
+    }
 }
 
 ///
