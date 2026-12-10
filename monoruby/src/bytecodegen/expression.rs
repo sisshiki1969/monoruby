@@ -161,7 +161,11 @@ impl<'a> BytecodeGen<'a> {
             NodeKind::Array(nodes, false) => self.gen_array(dst, nodes, loc)?,
             NodeKind::Hash(nodes, splat) => self.gen_hash(dst, nodes, splat, loc)?,
             NodeKind::RegExp(nodes, op, false) => self.gen_regexp(dst, nodes, op, loc)?,
-            NodeKind::Array(_, true) | NodeKind::Range { is_const: true, .. } => {
+            NodeKind::Array(nodes, true) => {
+                let val = self.const_array_literal(&nodes);
+                self.emit_literal(dst, val);
+            }
+            NodeKind::Range { is_const: true, .. } => {
                 let val = Value::from_const_ast(&rhs, self.source_encoding());
                 self.emit_literal(dst, val);
             }
@@ -2190,6 +2194,43 @@ impl<'a> BytecodeGen<'a> {
             }
             _ => Value::from_const_ast(node, enc),
         }
+    }
+
+    /// The template of an all-literal Array (`["a", 1, :b]`, `%w[x y]`),
+    /// which every evaluation deep-copies. A String element is what the
+    /// same literal standing alone would be: the interned frozen string
+    /// under `frozen_string_literal: true` (kept as is by the copy, so
+    /// every evaluation answers the same object, as CRuby's fstring),
+    /// otherwise a chilled template whose per-evaluation copies carry
+    /// the chilled mark (#2440).
+    fn const_array_literal(&mut self, nodes: &[Node]) -> Value {
+        let enc = self.source_encoding();
+        let elems: Vec<Value> = nodes
+            .iter()
+            .map(|node| {
+                let (bytes, enc): (&[u8], _) = match &node.kind {
+                    NodeKind::String(s) => (s.as_bytes(), enc),
+                    NodeKind::Bytes(b) => (b, enc),
+                    NodeKind::EncodedString(b, name) => (
+                        b,
+                        crate::value::Encoding::try_from_str(name)
+                            .unwrap_or(crate::value::Encoding::UTF8),
+                    ),
+                    _ => return Value::from_const_ast(node, enc),
+                };
+                if self.frozen_string_literal() {
+                    let v = self.store.intern_frozen_str(bytes, enc);
+                    self.record_literal_origin(v, node.loc);
+                    v
+                } else {
+                    self.chill_literal_template(
+                        Value::string_from_source_bytes(bytes, enc),
+                        node.loc,
+                    )
+                }
+            })
+            .collect();
+        Value::array_from_vec(elems)
     }
 
     /// The value `Value` of a static pair (see `is_static_hash_value`).

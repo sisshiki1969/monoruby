@@ -1889,7 +1889,17 @@ impl RValue {
                         // capacity (`[0, 1, …, 9]`) is copied on every
                         // evaluation, and growing from empty cost three
                         // reallocations per copy — 80% of the copy.
-                        let v: Vec<Value> = self.as_array().iter().map(|e| e.deep_copy()).collect();
+                        // A frozen element (an fstring literal under
+                        // `frozen_string_literal: true`) is the same
+                        // object at every evaluation.
+                        let v: Vec<Value> = self
+                            .as_array()
+                            .iter()
+                            .map(|e| match e.try_rvalue() {
+                                Some(rv) if !rv.is_frozen() => e.deep_copy(),
+                                _ => *e,
+                            })
+                            .collect();
                         ObjKind::array(ArrayInner::from_vec(v))
                     }
                     ObjTy::RANGE => {

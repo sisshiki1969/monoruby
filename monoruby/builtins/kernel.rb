@@ -246,7 +246,8 @@ module Kernel
   # prefix), with an optional second line already carrying its own
   # `file:line: warning:` prefix.
   def __warn_deprecated_here(msg, detail = nil)
-    msg = "#{caller(1, 1)&.first&.sub(/:in .*\z/, "")}: warning: #{msg}"
+    at = caller(1, 1)&.first&.sub(/:in .*\z/, "")
+    msg = at ? "#{at}: warning: #{msg}" : "warning: #{msg}"
     msg += "\n#{detail}" if detail
     warn(msg, category: :deprecated)
   end

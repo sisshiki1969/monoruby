@@ -1295,12 +1295,19 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     let lhs = self_.as_rstring_inner();
     let enc = lhs.encoding();
     if let Some(i) = lfp.arg(0).try_fixnum() {
+        // The length is converted before the receiver is read
+        // (`rb_str_aref_m`: both `NUM2LONG`s, then `rb_str_substr`): its
+        // `to_int` may change the receiver.
+        let len = match lfp.try_arg(1) {
+            Some(arg1) => Some(arg1.num2long(vm, globals)?),
+            None => None,
+        };
         let index = match lhs.conv_char_index(i) {
             Some(i) => i,
             None => return Ok(Value::nil()),
         };
-        if let Some(arg1) = lfp.try_arg(1) {
-            let len = match arg1.num2long(vm, globals)? {
+        if let Some(len) = len {
+            let len = match len {
                 0 => return Ok(string_substring(self_, 0, 0)),
                 i if i < 0 => return Ok(Value::nil()),
                 i => i as usize,
@@ -1414,12 +1421,16 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         // a non-Integer, a RangeError for a Bignum, and a message of
         // its own for nil.
         let i = arg0.num2long(vm, globals)?;
+        let len = match lfp.try_arg(1) {
+            Some(arg1) => Some(arg1.num2long(vm, globals)?),
+            None => None,
+        };
         let index = match lhs.conv_char_index(i) {
             Some(i) => i,
             None => return Ok(Value::nil()),
         };
-        if let Some(arg1) = lfp.try_arg(1) {
-            let len = match arg1.num2long(vm, globals)? {
+        if let Some(len) = len {
+            let len = match len {
                 0 => return Ok(string_substring(self_, 0, 0)),
                 i if i < 0 => return Ok(Value::nil()),
                 i => i as usize,
@@ -1881,7 +1892,7 @@ fn index_assign(
                 } else {
                     match conv_index(idx, char_len) {
                         Some(i) => i,
-                        None => return Err(MonorubyErr::indexerr("index out of range")),
+                        None => return Err(index_out_of_string(idx)),
                     }
                 };
                 let len = match len {
@@ -1945,6 +1956,12 @@ fn index_assign(
     Ok(arg_val)
 }
 
+/// CRuby's `rb_str_update_1` IndexError for an Integer index outside
+/// the receiver.
+fn index_out_of_string(idx: i64) -> MonorubyErr {
+    MonorubyErr::indexerr(format!("index {idx} out of string"))
+}
+
 /// Integer-index assignment (`s[idx] = val` / `s[idx, len] = val`), the
 /// length already converted and checked not to be negative.
 /// Allows the special case `""[0] = "..."` and `s[length] = "..."`
@@ -1962,7 +1979,7 @@ fn index_assign_by_int(
     } else {
         match conv_index(idx, char_len) {
             Some(i) => i,
-            None => return Err(MonorubyErr::indexerr("index out of range")),
+            None => return Err(index_out_of_string(idx)),
         }
     };
     let byte_start = lhs
@@ -2024,26 +2041,26 @@ fn locate_regex_match(
         MatchOrigin::Regexp(re.as_val()),
     );
     let total = spans.len();
-    let idx = if let Some(nth) = nth_arg {
-        let n = nth.num2long(vm, globals)?;
-        if n < 0 {
-            // Negative indexing counts from the end of the capture
-            // groups (group 0 being the full match is *not* a valid
-            // target this way — CRuby raises `IndexError` for
-            // `s[/a(b)/, -2]` because -2 would resolve to group 0).
-            let resolved = total as i64 + n;
-            if resolved < 1 {
-                return Err(MonorubyErr::indexerr("index out of range"));
-            }
-            resolved as usize
-        } else {
-            n as usize
+    let n = match nth_arg {
+        Some(nth) => nth.num2long(vm, globals)?,
+        None => 0,
+    };
+    let out_of_regexp = || MonorubyErr::indexerr(format!("index {n} out of regexp"));
+    let idx = if n < 0 {
+        // Negative indexing counts from the end of the capture
+        // groups (group 0 being the full match is *not* a valid
+        // target this way — CRuby raises `IndexError` for
+        // `s[/a(b)/, -2]` because -2 would resolve to group 0).
+        let resolved = total as i64 + n;
+        if resolved < 1 {
+            return Err(out_of_regexp());
         }
+        resolved as usize
     } else {
-        0
+        n as usize
     };
     if idx >= total {
-        return Err(MonorubyErr::indexerr("index out of range"));
+        return Err(out_of_regexp());
     }
     match spans[idx] {
         Some(span) => Ok(span),
@@ -2749,9 +2766,8 @@ pub(crate) fn string_start_with(
     owner: Value,
     args: &[Value],
 ) -> Result<Value> {
-    let self_enc = self_inner.encoding();
-    let self_bytes = self_inner.as_bytes();
     for v in args.iter() {
+        let self_enc = self_inner.encoding();
         if let Some(re) = v.is_regex() {
             // A Regexp prefix walks characters, so a receiver that is
             // broken under its own encoding is refused first — with its
@@ -2787,6 +2803,10 @@ pub(crate) fn string_start_with(
             continue;
         }
         let arg_inner = coerce_to_rstring_inner(v, vm, globals)?;
+        // Read after the conversion, whose `to_str` may have changed the
+        // receiver (`rb_str_start_with`'s `StringValue` comes first).
+        let self_enc = self_inner.encoding();
+        let self_bytes = self_inner.as_bytes();
         check_encoding_compat(self_enc, self_bytes, &arg_inner, globals)?;
         let arg_bytes = arg_inner.as_bytes();
         if self_bytes.starts_with(arg_bytes) {
@@ -2819,8 +2839,6 @@ pub(crate) fn string_end_with(
     self_inner: &RStringInner,
     args: &[Value],
 ) -> Result<Value> {
-    let self_enc = self_inner.encoding();
-    let self_bytes = self_inner.as_bytes();
     for v in args.iter() {
         if v.is_regex().is_some() {
             return Err(MonorubyErr::typeerr(
@@ -2828,6 +2846,9 @@ pub(crate) fn string_end_with(
             ));
         }
         let arg_inner = coerce_to_rstring_inner(v, vm, globals)?;
+        // Read after the conversion, as `start_with?` does.
+        let self_enc = self_inner.encoding();
+        let self_bytes = self_inner.as_bytes();
         check_encoding_compat(self_enc, self_bytes, &arg_inner, globals)?;
         let arg_bytes = arg_inner.as_bytes();
         if self_bytes.ends_with(arg_bytes) {
@@ -3954,12 +3975,29 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         res
     }
     let self_ = lfp.self_val();
+    // An index or length that is not an Integer yet is converted before
+    // the receiver is read, as `rb_str_slice_bang` does (`NUM2LONG` on
+    // both, then the cut): its `to_int` may change the receiver. A
+    // Regexp, a Range or a lone String keep their own routes below.
+    let mut arg0 = lfp.arg(0);
+    let mut arg1 = lfp.try_arg(1);
+    if arg0.is_regex().is_none() {
+        let index_form =
+            arg1.is_some() || (arg0.is_range().is_none() && arg0.is_rstring().is_none());
+        if index_form && arg0.try_fixnum().is_none() {
+            arg0 = Value::integer(arg0.num2long(vm, globals)?);
+        }
+        if let Some(a1) = arg1
+            && a1.try_fixnum().is_none()
+        {
+            arg1 = Some(Value::integer(a1.num2long(vm, globals)?));
+        }
+    }
     // Non-UTF-8 receiver: resolve the character index/range with the
     // encoding-aware `get_range`, return the removed substring (tagged
     // with the receiver's encoding) and splice it out byte-wise. Only
     // the Integer / Integer+len / Range forms (Regexp / String-needle
     // on non-UTF-8 remain documented follow-ups).
-    let arg0 = lfp.arg(0);
     // A receiver whose bytes are broken for its own encoding takes the
     // byte route too: `get_range` walks the declared encoding and
     // counts each invalid byte as one character, where rebuilding a
@@ -3977,7 +4015,7 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
                 Some(i) => i,
                 None => return Ok(Value::nil()),
             };
-            if let Some(a1) = lfp.try_arg(1) {
+            if let Some(a1) = arg1 {
                 match a1.num2long(vm, globals)? {
                     l if l < 0 => return Ok(Value::nil()),
                     l => (idx, l as usize),
@@ -3998,7 +4036,7 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
             }
         };
         let r = self_.as_rstring_inner().get_range(start, count);
-        if r.is_empty() && lfp.try_arg(1).is_none() && arg0.try_fixnum().is_some() {
+        if r.is_empty() && arg1.is_none() && arg0.try_fixnum().is_some() {
             return Ok(Value::nil());
         }
         let removed = RStringInner::from_encoding(&self_.as_rstring_inner()[r.clone()], enc);
@@ -4014,7 +4052,7 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     if let Some(re) = arg0.is_regex() {
         // The capture: a number, or a group name (String / Symbol) —
         // checked against the pattern before anything is matched.
-        let (nth, members) = match lfp.try_arg(1) {
+        let (nth, members) = match arg1 {
             None => (0, None),
             Some(arg1) => {
                 let name = if let Some(name) = arg1.is_rstring_inner() {
@@ -4094,7 +4132,7 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     // byte search aligned to the receiver's characters, whatever the
     // receiver's encoding (#1959) — and the result is a copy of the
     // *argument*, its encoding included.
-    if lfp.try_arg(1).is_none()
+    if arg1.is_none()
         && let Some(needle) = arg0.is_rstring_inner()
     {
         check_pattern_encoding_compat(self_.as_rstring_inner(), arg0, globals)?;
@@ -4107,12 +4145,12 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         return Ok(Value::string_from_inner(removed));
     }
     let lhs = self_.expect_string(globals)?;
-    if let Some(i) = lfp.arg(0).try_fixnum() {
+    if let Some(i) = arg0.try_fixnum() {
         let index = match conv_index(i, lhs.chars().count()) {
             Some(i) => i,
             None => return Ok(Value::nil()),
         };
-        if let Some(arg1) = lfp.try_arg(1) {
+        if let Some(arg1) = arg1 {
             let len = match arg1.num2long(vm, globals)? {
                 i if i < 0 => return Ok(Value::nil()),
                 i => i as usize,
@@ -4127,7 +4165,7 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
                 Ok(Value::nil())
             }
         }
-    } else if let Some(info) = lfp.arg(0).is_range() {
+    } else if let Some(info) = arg0.is_range() {
         let char_len = lhs.chars().count();
         let (start_raw, end_raw) = range_bounds(vm, globals, info)?;
         let (start, len) =
@@ -4140,13 +4178,12 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     } else {
         // Anything else is an index (`NUM2LONG`) — a String with a
         // second argument included, which is a TypeError.
-        let arg0 = lfp.arg(0);
         let i = arg0.num2long(vm, globals)?;
         let index = match conv_index(i, lhs.chars().count()) {
             Some(i) => i,
             None => return Ok(Value::nil()),
         };
-        if let Some(arg1) = lfp.try_arg(1) {
+        if let Some(arg1) = arg1 {
             let len = match arg1.num2long(vm, globals)? {
                 i if i < 0 => return Ok(Value::nil()),
                 i => i as usize,
@@ -6754,17 +6791,24 @@ fn string_index(
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/byteindex.html]
 #[monoruby_builtin]
 fn byteindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    // `rb_str_byteindex_m` reads the receiver's length, converts the
+    // offset and checks it against that length, and only then searches
+    // the receiver as it is now: the offset's `to_int` may have changed
+    // it (#2442).
+    let slen = lfp.self_val().as_rstring_inner().len();
+    let offset = match lfp.try_arg(1) {
+        Some(arg1) => Some(arg1.num2long(vm, globals)?),
+        None => None,
+    };
     let self_ = lfp.self_val();
     let given = self_.is_rstring().unwrap();
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_);
     check_pattern_encoding_compat(&given, lfp.arg(0), globals)?;
     let haystack = given.as_bytes();
-    let byte_offset = if let Some(arg1) = lfp.try_arg(1) {
-        let offset = arg1.num2long(vm, globals)?;
+    let byte_offset = if let Some(offset) = offset {
         if offset < 0 {
-            let len = haystack.len() as i64;
-            let pos = len + offset;
+            let pos = slen as i64 + offset;
             if pos < 0 {
                 // CRuby clears `$~` when a Regexp pattern is handed an
                 // offset that wraps past the start of the string, before
@@ -6779,7 +6823,7 @@ fn byteindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
     } else {
         0
     };
-    if byte_offset > haystack.len() {
+    if byte_offset > slen || byte_offset > haystack.len() {
         // Same for an offset past the end of the string.
         return Ok(clear_backref_for_regexp(vm, lfp.arg(0)));
     }
@@ -6861,6 +6905,12 @@ fn byteindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/byterindex.html]
 #[monoruby_builtin]
 fn byterindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    // The length, then the offset, as `byteindex` (`rb_str_byterindex_m`).
+    let slen = lfp.self_val().as_rstring_inner().len();
+    let offset = match lfp.try_arg(1) {
+        Some(arg1) => Some(arg1.num2long(vm, globals)?),
+        None => None,
+    };
     let self_ = lfp.self_val();
     let given = self_.is_rstring().unwrap();
     // Enable zero-copy $~ haystack snapshots (CoW).
@@ -6869,10 +6919,9 @@ fn byterindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     let haystack = given.as_bytes();
     let bytesize = haystack.len();
 
-    let byte_offset = if let Some(arg1) = lfp.try_arg(1) {
-        let offset = arg1.num2long(vm, globals)?;
+    let mut byte_offset = if let Some(offset) = offset {
         if offset < 0 {
-            let pos = bytesize as i64 + offset;
+            let pos = slen as i64 + offset;
             if pos < 0 {
                 // CRuby clears `$~` when a Regexp pattern is handed an
                 // offset that wraps past the start of the string, before
@@ -6881,17 +6930,26 @@ fn byterindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
                 return Ok(clear_backref_for_regexp(vm, lfp.arg(0)));
             }
             pos as usize
-        } else if offset as usize > bytesize {
+        } else if offset as usize > slen {
             // CRuby clamps a too-large rindex offset to bytesize so
             // empty-pattern probes (`"a".byterindex("", 10) == 1`)
             // still match against the full string.
-            bytesize
+            slen
         } else {
             offset as usize
         }
     } else {
-        bytesize
+        slen
     };
+    if byte_offset > bytesize {
+        // The receiver shrank under the offset's `to_int`: a Regexp
+        // search from past the end fails (`rb_reg_search`), a String one
+        // starts from the end (`rb_str_byterindex`).
+        if lfp.arg(0).is_regex().is_some() {
+            return Ok(clear_backref_for_regexp(vm, lfp.arg(0)));
+        }
+        byte_offset = bytesize;
+    }
 
     // String needle: plain reverse byte search — `$~` untouched
     // (issue #721), broken receivers allowed, encoding-aware
@@ -7977,7 +8035,8 @@ fn lines(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     let receiver = lfp.self_val();
     let chomp = lfp.try_arg(1).map(|v| v.as_bool()).unwrap_or(false);
     // Zero-copy shared (CoW) line views, built eagerly before any block.
-    let lines = build_lines(vm, globals, receiver, lfp.try_arg(0), chomp)?;
+    let lines =
+        vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, lfp.try_arg(0), chomp))?;
     if let Some(bh) = lfp.block() {
         vm.invoke_block_iter1_rooted(globals, bh, lines)?;
         Ok(receiver)
@@ -8586,7 +8645,8 @@ fn each_line(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
         let chomp = lfp.try_arg(1).map(|v| v.as_bool()).unwrap_or(false);
         // Zero-copy shared (CoW) line views, built eagerly before the
         // block runs so each view references the frozen root buffer.
-        let lines = build_lines(vm, globals, receiver, lfp.try_arg(0), chomp)?;
+        let lines =
+            vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, lfp.try_arg(0), chomp))?;
         vm.invoke_block_iter1_rooted(globals, bh, lines)?;
         Ok(receiver)
     } else {
@@ -8803,6 +8863,12 @@ fn build_lines(
     rs_arg: Option<Value>,
     chomp: bool,
 ) -> Result<Vec<Value>> {
+    // A separator that is not a String (or nil) yet is converted with
+    // the receiver already frozen (`rb_str_new_frozen` first).
+    let receiver = match rs_arg {
+        Some(rs) if !rs.is_nil() && !all_strings([rs]) => receiver_copy(vm, receiver),
+        _ => receiver,
+    };
     // Dummy encodings (CRuby): the wide ones (UTF-16 / UTF-32 without
     // endianness) have no visible line structure — the whole string is
     // one line; the byte-oriented ones (UTF-7, …) fail converting the
@@ -11021,6 +11087,45 @@ impl SmallCaseBuf {
 }
 
 ///
+/// Whether every argument of a non-bang `tr` / `tr_s` / `delete` /
+/// `squeeze` / `lines` is a String already. When one is not, CRuby
+/// copies the receiver before it converts the arguments (`str_duplicate`,
+/// `rb_str_new_frozen`), so a `to_str` that changes the receiver does not
+/// change the answer (#2442): see [`receiver_copy`].
+///
+#[inline(always)]
+fn all_strings(args: impl IntoIterator<Item = Value>) -> bool {
+    args.into_iter().all(|arg| arg.is_rstring().is_some())
+}
+
+///
+/// A copy of the receiver for a walk whose arguments still convert,
+/// rooted on the temp stack: call it inside [`Executor::with_temp_scope`].
+///
+fn receiver_copy(vm: &mut Executor, self_: Value) -> Value {
+    let copy = Value::string_from_inner(self_.as_rstring_inner().clone());
+    vm.temp_push(copy);
+    copy
+}
+
+///
+/// Run `f` over a rooted copy of the receiver ([`receiver_copy`]): the
+/// out-of-line path of a method one of whose arguments converts.
+///
+#[cold]
+#[inline(never)]
+fn converting_on_a_copy(
+    vm: &mut Executor,
+    lfp: Lfp,
+    f: impl FnOnce(&mut Executor, Value) -> Result<Value>,
+) -> Result<Value> {
+    vm.with_temp_scope(|vm| {
+        let self_ = receiver_copy(vm, lfp.self_val());
+        f(vm, self_)
+    })
+}
+
+///
 /// ### String#delete
 ///
 /// - delete(*strs) -> String
@@ -11028,8 +11133,14 @@ impl SmallCaseBuf {
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/delete.html]
 #[monoruby_builtin]
 fn delete(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let result = delete_compute(vm, globals, self_, lfp.arg(0).as_array())?;
+    let args = lfp.arg(0).as_array();
+    if !all_strings(args.iter().copied()) {
+        return converting_on_a_copy(vm, lfp, |vm, self_| {
+            let result = delete_compute(vm, globals, self_, args)?;
+            Ok(Value::string_from_inner(result))
+        });
+    }
+    let result = delete_compute(vm, globals, lfp.self_val(), args)?;
     Ok(Value::string_from_inner(result))
 }
 
@@ -11179,7 +11290,14 @@ fn transform_result(res: &str, self_val: Value, mapped: bool) -> Value {
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/tr.html]
 #[monoruby_builtin]
 fn tr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
+    if all_strings([lfp.arg(0), lfp.arg(1)]) {
+        return tr_body(vm, globals, lfp, lfp.self_val());
+    }
+    converting_on_a_copy(vm, lfp, |vm, self_| tr_body(vm, globals, lfp, self_))
+}
+
+#[inline]
+fn tr_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, self_: Value) -> Result<Value> {
     let inner = self_.as_rstring_inner();
     check_tr_arg_encodings(globals, &inner, lfp.arg(0), lfp.arg(1))?;
     // `#tr` walks characters only where the encoding has them.
@@ -11276,7 +11394,14 @@ fn tr_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/tr_s.html]
 #[monoruby_builtin]
 fn tr_s(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
+    if all_strings([lfp.arg(0), lfp.arg(1)]) {
+        return tr_s_body(vm, globals, lfp, lfp.self_val());
+    }
+    converting_on_a_copy(vm, lfp, |vm, self_| tr_s_body(vm, globals, lfp, self_))
+}
+
+#[inline]
+fn tr_s_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, self_: Value) -> Result<Value> {
     let inner = self_.as_rstring_inner();
     check_tr_arg_encodings(globals, &inner, lfp.arg(0), lfp.arg(1))?;
     // `#tr_s` squeezes, which CRuby refuses on any broken receiver.
@@ -11917,8 +12042,13 @@ fn count(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/squeeze.html]
 #[monoruby_builtin]
 fn squeeze(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let inner = squeeze_compute(vm, globals, self_, lfp.arg(0))?;
+    if !all_strings(lfp.arg(0).as_array().iter().copied()) {
+        return converting_on_a_copy(vm, lfp, |vm, self_| {
+            let inner = squeeze_compute(vm, globals, self_, lfp.arg(0))?;
+            Ok(Value::string_from_inner(inner))
+        });
+    }
+    let inner = squeeze_compute(vm, globals, lfp.self_val(), lfp.arg(0))?;
     Ok(Value::string_from_inner(inner))
 }
 
@@ -13170,7 +13300,7 @@ fn scrub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     let scrubbed = if let Some(bh) = lfp.block() {
         scrub_inner_with_block(vm, globals, self_, bh)?
     } else {
-        let repl = scrub_replacement(globals, lfp, inner.encoding())?;
+        let repl = scrub_replacement(vm, globals, lfp, inner.encoding())?;
         inner.scrub(&repl)?
     };
     Ok(Value::string_from_inner(scrubbed))
@@ -13199,7 +13329,7 @@ fn scrub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         scrub_inner_with_block(vm, globals, self_, bh)?
     } else {
         let inner = self_.as_rstring_inner();
-        let repl = scrub_replacement(globals, lfp, inner.encoding())?;
+        let repl = scrub_replacement(vm, globals, lfp, inner.encoding())?;
         inner.scrub(&repl)?
     };
     // The receiver is being modified, so it must not be frozen. CRuby
@@ -13222,21 +13352,22 @@ fn scrub_one_way_only(lfp: Lfp) -> Result<()> {
     Ok(())
 }
 
-fn scrub_replacement(globals: &mut Globals, lfp: Lfp, self_enc: Encoding) -> Result<RStringInner> {
+fn scrub_replacement(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    self_enc: Encoding,
+) -> Result<RStringInner> {
     if let Some(arg) = lfp.try_arg(0) {
         if arg.is_nil() {
             return Ok(default_scrub_replacement(self_enc));
         }
         // Any String will do — a replacement written in the
         // receiver's own encoding is exactly what CRuby accepts, and
-        // asking for UTF-8 here refused it (#1599).
-        let Some(r_inner) = arg.is_rstring_inner() else {
-            return Err(MonorubyErr::no_implicit_conversion(
-                &globals.store,
-                arg,
-                STRING_CLASS,
-            ));
-        };
+        // asking for UTF-8 here refused it (#1599) — and anything that
+        // converts to one by `to_str` (`str_compat_and_valid`'s
+        // `StringValue`, #2442).
+        let r_inner = arg.coerce_to_rstring(vm, globals)?;
         let r_enc = r_inner.encoding();
         if !r_inner.is_valid_encoding() {
             return Err(MonorubyErr::argumenterr(
@@ -21808,6 +21939,149 @@ mod tests {
               t.() { r = +"abc"; i = Object.new; i.define_singleton_method(:to_int) { r << "x" * 100; 1 }; s = +"hello"; s[i] = r; s },
               t.() { s = +"hello"; i = Object.new; i.define_singleton_method(:to_int) { s << "!!"; 1 }; s[i] = "X"; s },
             ]
+            "##,
+        );
+    }
+
+    /// The String elements of an all-literal Array are what the literal
+    /// standing alone is: chilled without a pragma (`+s` copies, a
+    /// mutation warns), the one fstring under `frozen_string_literal:
+    /// true` (#2440).
+    #[test]
+    fn array_literal_strings_are_chilled() {
+        run_test_once(
+            r##"
+            msgs = []
+            Warning.singleton_class.alias_method(:__orig_warn, :warn)
+            Warning.define_singleton_method(:warn) { |m, category: nil| msgs << [m.sub(/\A.*?:(\d+):/, '\1:'), category] }
+            Warning[:deprecated] = true
+            r = []
+            a = ["abc", "def", 1, :x]
+            r << a[0, 2].map { |s| (+s).equal?(s) }
+            b = %w[w1 w2]
+            r << (+b[0]).equal?(b[0])
+            r << a.map(&:frozen?)
+            r << 2.times.map { ["lit"][0] }.then { |x, y| x.equal?(y) }
+            a[0] << "x"
+            a[0] << "y"
+            r << a[0]
+            r << ["abc", "def"][0]
+            r << msgs
+            Warning.singleton_class.alias_method(:warn, :__orig_warn)
+            Warning[:deprecated] = false
+            r
+            "##,
+        );
+        run_test_once(
+            r##"
+            eval(<<~RUBY)
+              # frozen_string_literal: true
+              a = ["abc", "def", 1]
+              [a.map(&:frozen?), ["abc"][0].equal?("abc"), 2.times.map { ["q"][0] }.uniq.size, (+a[0]).equal?(a[0])]
+            RUBY
+            "##,
+        );
+    }
+
+    /// The chilled-mutation warnings name where the mutation happened and
+    /// go through `Warning.warn` with the `:deprecated` category (#2441).
+    #[test]
+    fn chilled_warnings_carry_the_location() {
+        run_test_once(
+            r##"
+            msgs = []
+            Warning.singleton_class.alias_method(:__orig_warn, :warn)
+            Warning.define_singleton_method(:warn) { |m, category: nil| msgs << [m.sub(/\A.*?:(\d+):/, '\1:'), category] }
+            Warning[:deprecated] = true
+            x = "lit"
+            x << "y"
+            y = :sym.to_s
+            y << "z"
+            def m(s) = s.concat("q")
+            m("abc")
+            z = "w"
+            def z.foo; end
+            w = "v"
+            w.singleton_class
+            Warning.singleton_class.alias_method(:warn, :__orig_warn)
+            Warning[:deprecated] = false
+            msgs
+            "##,
+        );
+    }
+
+    /// Methods that CRuby runs on a copy of the receiver taken before
+    /// the arguments' `to_str` / `to_int` (`tr`, `tr_s`, `delete`,
+    /// `squeeze`, `lines`, `each_line`), and those that convert first and
+    /// then read the receiver as it is (`[]`, `slice!`, `byteindex`,
+    /// `byterindex`, `start_with?`, `end_with?`, `crypt`, `scrub` with a
+    /// `to_str` replacement), when the conversion changes the receiver
+    /// (#2442).
+    #[test]
+    fn conversion_before_or_after_reading_the_receiver() {
+        run_test_once(
+            r##"
+            def t; [:ok, yield]; rescue Exception => e; [e.class, e.message]; end
+            def conv(m, v, &b) = Object.new.tap { |o| o.define_singleton_method(m) { b.(); v } }
+            r = []
+            s = "abc" * 100; r << t { s.tr(conv(:to_str, "a") { s.replace("q") }, "x").size }
+            s = "abc" * 100; r << t { s.tr("a", conv(:to_str, "x") { s.replace("q") }).size }
+            s = "abc" * 100; r << t { s.tr_s(conv(:to_str, "a") { s.replace("q") }, "x").size }
+            s = "abc" * 100; r << t { s.delete(conv(:to_str, "b") { s.replace("q") }).size }
+            s = "abc" * 100; r << t { s.squeeze(conv(:to_str, "b") { s.replace("q") }).size }
+            s = "abc" * 100; r << t { s.lines(conv(:to_str, "b") { s.replace("q") }).size }
+            s = "abc" * 100; r << t { s.each_line(conv(:to_str, "b") { s.replace("q") }).to_a.size }
+            s = "abc" * 100; r << t { a = []; s.each_line(conv(:to_str, "b") { s.replace("q") }) { a << _1 }; a.size }
+            s = "abc" * 100; r << t { [s.slice!(2, conv(:to_int, 5) { s.replace("q") }), s.size] }
+            s = "abc" * 100; r << t { [s.slice!(conv(:to_int, 5) { s.replace("qwertyu") }), s] }
+            s = "abc" * 100; r << t { [s.slice!(conv(:to_int, 1) { s.replace("qwertyu") }, 2), s] }
+            s = "abcé" * 100; r << t { [s.slice!(conv(:to_int, 1) { s.replace("qwértyu") }, 2), s] }
+            s = "abc" * 100; r << t { s.slice!(0..1, 1) }
+            s = "abc" * 100; r << t { s[2, conv(:to_int, 5) { s.replace("q") }] }
+            s = "abc" * 100; r << t { s[conv(:to_int, 1) { s.replace("qwertyu") }, 2] }
+            s = "abc" * 100; r << t { s[conv(:to_int, 5) { s.replace("q") }] = "z"; s }
+            s = +"q"; r << t { s[-5] = "z" }
+            s = +"ab"; r << t { s[/a/, 3] = "z" }
+            s = +"ab"; r << t { s[/a(b)/, -3] = "z" }
+            [-2, 0, 1, 5, 299, -299].each do |off|
+              s = "abc" * 100; r << t { s.byteindex("b", conv(:to_int, off) { s.replace("qb") }) }
+              s = "abc" * 100; r << t { s.byteindex(/b/, conv(:to_int, off) { s.replace("qb") }) }
+              s = "abc" * 100; r << t { s.byterindex("b", conv(:to_int, off) { s.replace("qb") }) }
+              s = "abc" * 100; r << t { s.byterindex(/b/, conv(:to_int, off) { s.replace("qb") }) }
+              s = +"qb"; r << t { s.byterindex("b", conv(:to_int, off) { s.replace("abc" * 100) }) }
+              s = +"qb"; r << t { s.byteindex("b", conv(:to_int, off) { s.replace("abc" * 100) }) }
+            end
+            s = "abc" * 100; r << t { s.start_with?(conv(:to_str, "q") { s.replace("qwe") }) }
+            s = "abc" * 100; r << t { s.end_with?(conv(:to_str, "e") { s.replace("qwe") }) }
+            s = "abc" * 100; r << t { s.crypt(conv(:to_str, "ab") { s.replace("qwe") }) }
+            s = ("a\xFFb" * 2).force_encoding("UTF-8"); r << t { s.scrub(conv(:to_str, "?") { }) }
+            s = ("a\xFFb" * 2).force_encoding("UTF-8"); r << t { s.scrub(conv(:to_str, "?") { s.replace("zz") }) }
+            s = ("a\xFFb" * 2).force_encoding("UTF-8"); r << t { s.scrub!(conv(:to_str, "?") { }); s }
+            s = ("a\xFFb" * 2).force_encoding("UTF-8"); r << t { s.scrub(Object.new) }
+            r
+            "##,
+        );
+    }
+
+    /// The copy `tr` / `delete` / `lines` walk is made before the
+    /// arguments' `to_str` runs, and is held only by the builtin: a
+    /// collection in the conversion must not free it.
+    #[test]
+    fn receiver_copy_survives_gc_in_to_str() {
+        run_test_once(
+            r##"
+            def conv(v) = Object.new.tap { |o| o.define_singleton_method(:to_str) { GC.start; v } }
+            r = []
+            3.times do
+              s = "abc" * 50
+              r << s.tr(conv("a"), conv("x")).size
+              r << s.tr_s(conv("a"), "x").size
+              r << s.delete(conv("b")).size
+              r << s.squeeze(conv("c")).size
+              r << s.lines(conv("b")).size
+              r << s.each_line(conv("b")).to_a.last
+            end
+            r
             "##,
         );
     }
