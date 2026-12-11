@@ -120,6 +120,12 @@ const EXC_UNINITIALIZED: u8 = 1;
 const EXC_RECEIVER_FIRST: u8 = 2;
 pub const RVALUE_OFFSET_CLASS: usize = std::mem::offset_of!(RValue, header.meta.class);
 pub const RVALUE_OFFSET_VAR: usize = std::mem::offset_of!(RValue, var_table);
+
+/// The fewest slots a new ivar var-table gets. An object that spills one
+/// ivar past its inline slots usually spills a few more, one store at a
+/// time; with room for them already in the table, those stores take the
+/// JIT's in-place fast path instead of a runtime call each.
+const VAR_TABLE_MIN_CAPA: usize = 4;
 pub const RVALUE_OFFSET_KIND: usize = std::mem::offset_of!(RValue, kind);
 pub const RVALUE_OFFSET_ARY_CAPA: usize = RVALUE_OFFSET_KIND + smallvec::OFFSET_CAPA;
 pub const RVALUE_OFFSET_INLINE: usize = RVALUE_OFFSET_KIND + smallvec::OFFSET_INLINE;
@@ -1792,13 +1798,13 @@ impl RValue {
         match &mut self.var_table {
             Some(v) => {
                 if v.len() <= i {
-                    v.resize(i + 1);
+                    v.resize_to_capacity(i + 1);
                 }
                 v[i] = Some(val);
             }
             None => {
-                let mut v = MonoVec::with_capacity(i + 1);
-                v.resize(i + 1);
+                let mut v = MonoVec::with_capacity((i + 1).max(VAR_TABLE_MIN_CAPA));
+                v.resize_to_capacity(i + 1);
                 v[i] = Some(val);
                 self.var_table = Some(Box::new(v));
             }
@@ -1809,11 +1815,11 @@ impl RValue {
     pub(crate) fn extend_ivar(&mut self, heap_len: usize) {
         match &mut self.var_table {
             Some(v) => {
-                v.resize(heap_len);
+                v.resize_to_capacity(heap_len);
             }
             None => {
-                let mut v = MonoVec::with_capacity(heap_len);
-                v.resize(heap_len);
+                let mut v = MonoVec::with_capacity(heap_len.max(VAR_TABLE_MIN_CAPA));
+                v.resize_to_capacity(heap_len);
                 self.var_table = Some(Box::new(v));
             }
         }
