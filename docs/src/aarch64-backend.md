@@ -14,7 +14,7 @@ Everything above machine-code emission is shared. The arch-neutral dispatcher lo
 
 ## Full coverage
 
-Every `AsmInst` and every side exit is lowered on aarch64. Displacements that fit are folded into `ldur`/`stur`/scaled `ldr`/`str`, and larger frame/field/sp offsets are **materialized through reserved scratch registers** (`x9`/`x10`). The `bool` "decline" return still present in some lowering signatures is vestigial: it is always `true`.
+Every `AsmInst` and every side exit is lowered on aarch64. Displacements that fit are folded into `ldur`/`stur`/scaled `ldr`/`str`, and larger frame/field/sp offsets are **materialized through reserved scratch registers** (`x9`/`x10`). No lowering function returns a "decline" signal.
 
 ## Register mapping
 

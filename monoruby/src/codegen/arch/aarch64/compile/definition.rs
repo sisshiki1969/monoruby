@@ -95,7 +95,7 @@ impl Codegen {
         is_module: bool,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         let sc_off = superclass.map(|s| conv(s) as u32);
         let base_off = base.map(|b| conv(b) as u32);
         let dst_off = dst.map(|d| conv(d) as u32);
@@ -128,7 +128,6 @@ impl Codegen {
         self.a64_fpr_reload(using_fpr);
         self.emit_handle_error(error);
         self.a64_jit_class_def_sub(func_id, dst_off, using_fpr, error);
-        true
     }
 
     /// `SingletonClassDef`: `class << obj; … end`. Like `class_def` but the
@@ -140,7 +139,7 @@ impl Codegen {
         func_id: FuncId,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         let base_off = conv(base) as u32;
         let dst_off = dst.map(|d| conv(d) as u32);
         let lfp = GP::R14.a64().0; // x22
@@ -159,13 +158,12 @@ impl Codegen {
         self.a64_fpr_reload(using_fpr);
         self.emit_handle_error(error);
         self.a64_jit_class_def_sub(func_id, dst_off, using_fpr, error);
-        true
     }
 
     /// `undef`-method via runtime::undef_method(vm=x19, globals=x20, id). Bails
     /// when an xmm pool register is live (no aarch64 xmm save around C calls
     /// yet); lr is preserved across the `blr`.
-    pub(in crate::codegen::jitgen) fn emit_undef_method(&mut self, undef: IdentId, using_fpr: UsingFpr) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_undef_method(&mut self, undef: IdentId, using_fpr: UsingFpr) {
         let f = runtime::undef_method as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -178,7 +176,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// `CheckExit`: runtime::check_nonlocal_exit(vm, globals, kind, val). The
@@ -189,7 +186,7 @@ impl Codegen {
         kind: NonlocalExitKind,
         val: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off_val = val.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::check_nonlocal_exit as *const () as u64;
@@ -207,7 +204,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// Alias a method via runtime::alias_method(vm, globals, old, new) where
@@ -220,7 +216,7 @@ impl Codegen {
         new: SlotId,
         old: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off_old = old.0 as u32 * 8 + LFP_SELF as u32;
         let off_new = new.0 as u32 * 8 + LFP_SELF as u32;
@@ -239,7 +235,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// `def name; … end` — runtime::define_method(vm, globals, name, func_id).
@@ -252,7 +247,7 @@ impl Codegen {
         func_id: FuncId,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         let f = runtime::define_method as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -267,7 +262,6 @@ impl Codegen {
         );
         self.emit_fpr_restore(using_fpr, false);
         self.emit_handle_error(error);
-        true
     }
 
     /// `def obj.name; … end` — runtime::singleton_define_method(vm, globals,
@@ -281,7 +275,7 @@ impl Codegen {
         func_id: FuncId,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off = obj.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::singleton_define_method as *const () as u64;
@@ -301,6 +295,5 @@ impl Codegen {
         );
         self.emit_fpr_restore(using_fpr, false);
         self.emit_handle_error(error);
-        true
     }
 }

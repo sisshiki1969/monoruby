@@ -11,7 +11,7 @@ impl Codegen {
         id: ConstSiteId,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         let error = error.clone();
         let cv_addr = self
             .jit
@@ -39,6 +39,5 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             cbz x0, error;              // None -> error
         );
-        true
     }
 }

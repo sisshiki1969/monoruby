@@ -41,7 +41,7 @@ impl Codegen {
         labels: &SideExitLabels,
         inst: AsmInst,
         class_version: DestLabel,
-    ) -> bool {
+    ) {
         match inst {
             // Handled by the arch-neutral `compile_asmir` dispatcher.
             AsmInst::BcIndex(..)
@@ -317,7 +317,6 @@ impl Codegen {
                 );
             }
         }
-        true
     }
 
     // ---- emission primitives (x86-64) -------------------------------------
@@ -1366,9 +1365,8 @@ impl Codegen {
         write_back: WriteBack,
         error: &DestLabel,
         base: usize,
-    ) -> bool {
+    ) {
         self.jit_check_stack(&write_back, error, base);
-        true
     }
 
     /// GC safepoint. Always succeeds on x86 (see `emit_check_stack`).
@@ -1388,9 +1386,8 @@ impl Codegen {
         error: &DestLabel,
         deopt: &DestLabel,
         base: usize,
-    ) -> bool {
+    ) {
         self.jit_execute_gc(&write_back, error, deopt, base);
-        true
     }
 
     /// Store the accumulator to a constant and bump the global constant
@@ -1401,10 +1398,9 @@ impl Codegen {
         id: ConstSiteId,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         self.store_constant(id, using_fpr);
         self.handle_error(error);
-        true
     }
 
     // ---- variable-access primitives (x86-64) ------------------------------
@@ -1417,27 +1413,24 @@ impl Codegen {
         name: IdentId,
         cache: u64,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.load_gvar(name, cache, using_fpr);
-        true
     }
 
     /// `rax <- $!`. The whole of `AsmInst::LoadErrinfo`: `$!` is a plain
     /// `Value` field of the `Executor` that rbx already points at.
-    pub(in crate::codegen::jitgen) fn emit_load_errinfo(&mut self) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_load_errinfo(&mut self) {
         monoasm! { &mut self.jit,
             movq rax, [rbx + (EXECUTOR_ERRINFO)];
         };
-        true
     }
 
     /// `$! <- src`. The whole of `AsmInst::StoreErrinfo`.
-    pub(in crate::codegen::jitgen) fn emit_store_errinfo(&mut self, src: SlotId) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_store_errinfo(&mut self, src: SlotId) {
         monoasm! { &mut self.jit,
             movq rax, [rbp - (jrbp_local(src))];
             movq [rbx + (EXECUTOR_ERRINFO)], rax;
         };
-        true
     }
 
     /// $gvar <- src.
@@ -1447,9 +1440,8 @@ impl Codegen {
         cache: u64,
         src: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.store_gvar(name, cache, src, using_fpr);
-        true
     }
 
     /// rax <- @@cvar.
@@ -1458,21 +1450,18 @@ impl Codegen {
         name: IdentId,
         cache: u64,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.load_cvar(name, cache, using_fpr);
-        true
     }
 
     /// rax <- dynamic (outer-frame) local.
-    pub(in crate::codegen::jitgen) fn emit_load_dyn_var(&mut self, src: DynVar) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_load_dyn_var(&mut self, src: DynVar) {
         self.load_dyn_var(src);
-        true
     }
 
     /// dynamic (outer-frame) local <- src.
-    pub(in crate::codegen::jitgen) fn emit_store_dyn_var(&mut self, dst: DynVar, src: GP) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_store_dyn_var(&mut self, dst: DynVar, src: GP) {
         self.store_dyn_var(dst, src);
-        true
     }
 
     // ---- runtime allocation primitives (x86-64) ---------------------------
@@ -1481,18 +1470,13 @@ impl Codegen {
     // overflow).
 
     /// rax <- Array of the `len` slots starting at `src`.
-    pub(in crate::codegen::jitgen) fn emit_create_array(
-        &mut self,
-        src: SlotId,
-        len: usize,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_create_array(&mut self, src: SlotId, len: usize) {
         monoasm!( &mut self.jit,
             lea  rdi, [r14 - (jconv(src))];
             movq rsi, (len);
             movq rax, (runtime::create_array);
             call rax;
         );
-        true
     }
 
     /// rax <- Array literal (splat-aware) via the call site.
@@ -1501,7 +1485,7 @@ impl Codegen {
         callid: CallSiteId,
         inline: Option<(SlotId, u16)>,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         match inline {
             // Inline the common case (small no-splat literal) when the
             // allocator free-list addresses were captured at startup.
@@ -1510,7 +1494,6 @@ impl Codegen {
             }
             _ => self.new_array(callid, using_fpr),
         }
-        true
     }
 
     /// Inline GC-cell allocation, shared by every inline constructor (array
@@ -1711,13 +1694,12 @@ impl Codegen {
         args: SlotId,
         len: usize,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         if len <= HASH_INLINE_CAP && !self.alloc_free_head_addr.is_null() {
             self.new_hash_inline(args, len, using_fpr);
         } else {
             self.new_hash(args, len, using_fpr);
         }
-        true
     }
 
     /// Inline allocation of a small (`0..=HASH_INLINE_CAP` pairs) Hash
@@ -1828,7 +1810,7 @@ impl Codegen {
         len: u16,
         min: MinMaxOp,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let f = min.func();
         self.fpr_save(using_fpr);
         self.caller_slot_addr(base, args, GP::Rdx);
@@ -1840,7 +1822,6 @@ impl Codegen {
             call rax;
         );
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// rax <- Array of the `len` slots at `src`, addressed in the frame
@@ -1851,7 +1832,7 @@ impl Codegen {
         src: SlotId,
         len: u16,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         self.caller_slot_addr(base, src, GP::Rdi);
         monoasm!( &mut self.jit,
@@ -1860,7 +1841,6 @@ impl Codegen {
             call rax;
         );
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// rax <- the value of `slot`, addressed in the frame `base` names
@@ -1869,12 +1849,11 @@ impl Codegen {
         &mut self,
         base: SlotBase,
         slot: SlotId,
-    ) -> bool {
+    ) {
         self.caller_slot_addr(base, slot, GP::Rax);
         monoasm!( &mut self.jit,
             movq rax, [rax];
         );
-        true
     }
 
     /// rax <- the Hash in `hash` after inserting the `len` key/value pairs
@@ -1885,7 +1864,7 @@ impl Codegen {
         args: SlotId,
         len: usize,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
             movq rdi, rbx;
@@ -1901,7 +1880,6 @@ impl Codegen {
             movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
         );
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// rax <- the Array in `dst` after concatenating the Array in `src`
@@ -1911,7 +1889,7 @@ impl Codegen {
         dst: SlotId,
         src: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
             movq rdi, rbx;
@@ -1926,7 +1904,6 @@ impl Codegen {
             movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
         );
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// rax <- Range(start, end, exclude_end).
@@ -1936,11 +1913,10 @@ impl Codegen {
         end: SlotId,
         exclude_end: bool,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.load_rdi(start);
         self.load_rsi(end);
         self.new_range(exclude_end, using_fpr);
-        true
     }
 
     /// rax <- Range(start, end, exclude_end) of an elided object
@@ -1951,7 +1927,7 @@ impl Codegen {
         end: RangeEnd,
         exclude_end: bool,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         self.load_range_end(GP::Rdi, start);
         self.load_range_end(GP::Rsi, end);
@@ -1961,7 +1937,6 @@ impl Codegen {
             call rax;
         };
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// `cmpq rdi, endpoint` — a Fixnum endpoint compares as a tagged word
@@ -2001,7 +1976,7 @@ impl Codegen {
         pure: bool,
         flags: bool,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let slow = self.jit.label();
         let no = self.jit.label();
         let exit = self.jit.label();
@@ -2033,7 +2008,7 @@ impl Codegen {
             }
             self.cmp_range_end(end);
             self.jit.bind_label(exit);
-            return true;
+            return;
         }
         if inline {
             monoasm! { &mut self.jit,
@@ -2072,7 +2047,7 @@ impl Codegen {
         if pure {
             self.jit.bind_label(slow);
             self.jit.bind_label(exit);
-            return true;
+            return;
         }
         self.jit.bind_label(slow);
         self.fpr_save(using_fpr);
@@ -2088,7 +2063,6 @@ impl Codegen {
         };
         self.fpr_restore(using_fpr);
         self.jit.bind_label(exit);
-        true
     }
 
     /// rax <- `(start..end).op` on an elided Range through the helper
@@ -2101,7 +2075,7 @@ impl Codegen {
         exclude_end: bool,
         fid: FuncId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         self.load_range_end(GP::Rdx, start);
         self.load_range_end(GP::Rcx, end);
@@ -2113,7 +2087,6 @@ impl Codegen {
             call rax;
         };
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// rax <- the `len` slots at `arg` concatenated into a String.
@@ -2123,9 +2096,8 @@ impl Codegen {
         len: u16,
         using_fpr: UsingFpr,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         self.concat_string(arg, len, using_fpr, pc);
-        true
     }
 
     /// rax <- `runtime::vm_get_constant(vm, globals, site, const_version)`
@@ -2165,9 +2137,8 @@ impl Codegen {
         deopt: DestLabel,
         version: u32,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         self.to_a(src, using_fpr, dst, deopt, version, pc);
-        true
     }
 
     /// rax <- `runtime::jit_block_code(vm, globals, [src], set, pc)`: the
@@ -2256,23 +2227,19 @@ impl Codegen {
     /// `NewArray`) is copied inline: its deep copy is just a header, the
     /// inline length, and the element words. Everything else calls
     /// `value_deep_copy`.
-    pub(in crate::codegen::jitgen) fn emit_deep_copy_lit(
-        &mut self,
-        v: Value,
-        using_fpr: UsingFpr,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_deep_copy_lit(&mut self, v: Value, using_fpr: UsingFpr) {
         if self.emit_inline_string_lit(v, using_fpr) {
-            return true;
+            return;
         }
         if self.emit_heap_array_lit(v, using_fpr) {
-            return true;
+            return;
         }
         let Some(elems) = v
             .inline_copyable_array()
             .filter(|_| !self.alloc_free_head_addr.is_null())
         else {
             self.deepcopy_literal(v, using_fpr);
-            return true;
+            return;
         };
         let slow = self.jit.label();
         let cont = self.jit.label();
@@ -2296,7 +2263,6 @@ impl Codegen {
         monoasm! { &mut self.jit,
         cont:
         }
-        true
     }
 
     ///
@@ -2862,7 +2828,7 @@ impl Codegen {
         callid: CallSiteId,
         fid: FuncId,
         offset: usize,
-    ) -> bool {
+    ) {
         monoasm! { &mut self.jit,
             movq rdi, rbx;
             movq rsi, r12;
@@ -2874,18 +2840,11 @@ impl Codegen {
             call rax;
             addq rsp, (offset);
         }
-        true
     }
 
     /// Integer comparison; result Value lands in the accumulator.
-    pub(in crate::codegen::jitgen) fn emit_integer_cmp(
-        &mut self,
-        kind: CmpKind,
-        lhs: GP,
-        rhs: GP,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_integer_cmp(&mut self, kind: CmpKind, lhs: GP, rhs: GP) {
         self.integer_cmp(kind, lhs, rhs);
-        true
     }
 
     /// Integer comparison against a tagged immediate; result Value lands in
@@ -2895,9 +2854,8 @@ impl Codegen {
         kind: CmpKind,
         lhs: GP,
         imm: i32,
-    ) -> bool {
+    ) {
         self.integer_cmp_imm(kind, lhs, imm);
-        true
     }
 
     /// Method epilogue: tear down the frame and return.
@@ -3041,9 +2999,8 @@ impl Codegen {
         &mut self,
         info: FnInitInfo,
         prologue_offset: PrologueOffset,
-    ) -> bool {
+    ) {
         self.init_func(&info, prologue_offset.unwrap_concrete());
-        true
     }
 
     /// Per-method ivar-cache preparation: ensure the heap ivar table is large
@@ -3086,10 +3043,7 @@ impl Codegen {
     }
 
     /// Loop-JIT entry stack setup: pin `rsp` to this frame's canonical depth.
-    pub(in crate::codegen::jitgen) fn emit_loop_jit_rsp_bump(
-        &mut self,
-        offset: LoopRspOffset,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_loop_jit_rsp_bump(&mut self, offset: LoopRspOffset) {
         // Pin rather than subtract, for the same reason aarch64 does: this
         // body is reached from *either* producer of a frame — the VM's
         // `init_method`, which reserves the iseq's local area and knows
@@ -3105,7 +3059,6 @@ impl Codegen {
         let below = offset.unwrap_concrete();
         debug_assert_eq!(0, fdisp(), "a frameless body has no loop");
         monoasm! { &mut self.jit, lea rsp, [rbp - (below as i32)]; }
-        true
     }
 
     /// Load a heap-spilled instance variable into `dst`, substituting
@@ -3116,9 +3069,8 @@ impl Codegen {
         is_object_ty: bool,
         self_: bool,
         dst: GP,
-    ) -> bool {
+    ) {
         self.load_ivar_heap(ivarid, is_object_ty, self_, dst);
-        true
     }
 
     /// `undef`-method via runtime::undef_method(vm, globals, id).
@@ -3126,7 +3078,7 @@ impl Codegen {
         &mut self,
         undef: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
             movq rdi, rbx;
@@ -3136,7 +3088,6 @@ impl Codegen {
             call rax;
         );
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// `CheckExit`: runtime::check_nonlocal_exit(vm, globals, kind, val). The
@@ -3147,7 +3098,7 @@ impl Codegen {
         kind: NonlocalExitKind,
         val: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
             movq rdi, rbx;
@@ -3158,7 +3109,6 @@ impl Codegen {
             call rax;
         );
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// Alias a global var via runtime::alias_global_var(globals, new, old).
@@ -3167,7 +3117,7 @@ impl Codegen {
         new: IdentId,
         old: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
             movq rdi, r12;          // &mut Globals
@@ -3177,7 +3127,6 @@ impl Codegen {
             call rax;
         );
         self.fpr_restore(using_fpr);
-        true
     }
 
     /// Check class-variable existence via runtime::check_class_var.
@@ -3186,9 +3135,8 @@ impl Codegen {
         name: IdentId,
         cache: u64,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.check_cvar(name, cache, using_fpr);
-        true
     }
 
     /// @@cvar <- src via runtime::set_class_var.
@@ -3198,9 +3146,8 @@ impl Codegen {
         cache: u64,
         src: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.store_cvar(name, cache, src, using_fpr);
-        true
     }
 
     /// Alias a method via runtime::alias_method (old/new read from frame slots).
@@ -3209,7 +3156,7 @@ impl Codegen {
         new: SlotId,
         old: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
             movq rdi, rbx;
@@ -3220,7 +3167,6 @@ impl Codegen {
             call rax;
         );
         self.fpr_restore(using_fpr);
-        true
     }
 
     // ---- defined? runtime-call family (delegate to the existing helpers) ----
@@ -3229,18 +3175,16 @@ impl Codegen {
         &mut self,
         dst: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.defined_yield(dst, using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_defined_super(
         &mut self,
         dst: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.defined_super(dst, using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_defined_gvar(
@@ -3248,9 +3192,8 @@ impl Codegen {
         dst: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.defined_gvar(dst, name, using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_defined_cvar(
@@ -3258,9 +3201,8 @@ impl Codegen {
         dst: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.defined_cvar(dst, name, using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_defined_const(
@@ -3268,9 +3210,8 @@ impl Codegen {
         dst: SlotId,
         siteid: ConstSiteId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.defined_const(dst, siteid, using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_defined_method(
@@ -3279,9 +3220,8 @@ impl Codegen {
         recv: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.defined_method(dst, recv, name, using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_defined_ivar(
@@ -3289,9 +3229,8 @@ impl Codegen {
         dst: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.defined_ivar(dst, name, using_fpr);
-        true
     }
 
     // ---- generic binary-op runtime calls (delegate to the helpers) ----
@@ -3304,9 +3243,8 @@ impl Codegen {
         is_func_call: bool,
         pc: BytecodePtr,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.generic_binop(lhs, rhs, func, is_func_call, pc, using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_array_teq(
@@ -3315,18 +3253,12 @@ impl Codegen {
         rhs: SlotId,
         using_fpr: UsingFpr,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         self.array_teq(lhs, rhs, using_fpr, pc);
-        true
     }
 
-    pub(in crate::codegen::jitgen) fn emit_array_any(
-        &mut self,
-        reg: SlotId,
-        using_fpr: UsingFpr,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_array_any(&mut self, reg: SlotId, using_fpr: UsingFpr) {
         self.array_any(reg, using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_opt_eq_cmp(
@@ -3338,9 +3270,8 @@ impl Codegen {
         is_func_call: bool,
         pc: BytecodePtr,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         self.opt_eq_cmp(lhs, rhs, kind, func, is_func_call, pc, using_fpr);
-        true
     }
 
     // ---- regexp build / kw-rest fixup runtime calls ----
@@ -3351,12 +3282,11 @@ impl Codegen {
         len: u16,
         using_fpr: UsingFpr,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         self.concat_regexp(arg, len, using_fpr, pc);
-        true
     }
 
-    pub(in crate::codegen::jitgen) fn emit_check_kw_rest(&mut self, slot: SlotId) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_check_kw_rest(&mut self, slot: SlotId) {
         let exit = self.jit.label();
         monoasm! { &mut self.jit,
             cmpq [rbp - (jrbp_local(slot))], (NIL_VALUE);
@@ -3366,7 +3296,6 @@ impl Codegen {
             movq [rbp - (jrbp_local(slot))], rax;
         exit:
         };
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_expand_array(
@@ -3378,7 +3307,7 @@ impl Codegen {
         bop: DestLabel,
         version: u32,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         let rest = if let Some(rest_pos) = rest_pos {
             rest_pos + 1
         } else {
@@ -3430,7 +3359,6 @@ impl Codegen {
         if let Some(exit) = fast {
             self.jit.bind_label(exit);
         }
-        true
     }
 
     ///
@@ -3518,10 +3446,9 @@ impl Codegen {
         func_id: FuncId,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         self.method_def(name, func_id, using_fpr);
         self.handle_error(error);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_singleton_method_def(
@@ -3531,10 +3458,9 @@ impl Codegen {
         func_id: FuncId,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         self.singleton_method_def(obj, name, func_id, using_fpr);
         self.handle_error(error);
-        true
     }
 
     // ---- exception / non-local control flow (former per-arch arms) ----
@@ -3542,7 +3468,7 @@ impl Codegen {
     // The `_loop_jit_spill_bytes` params mirror the aarch64 twins, which undo
     // the loop-JIT sp-bump before resuming the VM. x86's VM frame is
     // rbp-relative, so a stale rsp is harmless and the bump is ignored here.
-    pub(in crate::codegen::jitgen) fn emit_raise(&mut self, _loop_jit_spill_bytes: usize) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_raise(&mut self, _loop_jit_spill_bytes: usize) {
         let raise = self.entry_raise();
         monoasm! { &mut self.jit,
             movq rdi, rbx;
@@ -3551,14 +3477,13 @@ impl Codegen {
             call rax;
             jmp  raise;
         };
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_retry(
         &mut self,
         pc: BytecodePtr,
         _loop_jit_spill_bytes: usize,
-    ) -> bool {
+    ) {
         let raise = self.entry_raise();
         monoasm! { &mut self.jit,
             movq r13, ((pc + 1).as_ptr());
@@ -3567,14 +3492,13 @@ impl Codegen {
             call rax;
             jmp  raise;
         };
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_redo(
         &mut self,
         pc: BytecodePtr,
         _loop_jit_spill_bytes: usize,
-    ) -> bool {
+    ) {
         let raise = self.entry_raise();
         monoasm! { &mut self.jit,
             movq r13, ((pc + 1).as_ptr());
@@ -3583,7 +3507,6 @@ impl Codegen {
             call rax;
             jmp  raise;
         };
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_ensure_end(
@@ -3741,8 +3664,8 @@ impl Codegen {
         src: OuterFprSrc,
         disp: Option<i64>,
         base: usize,
-    ) -> bool {
-        let Some(disp) = disp else { return true };
+    ) {
+        let Some(disp) = disp else { return };
         let disp =
             i32::try_from(disp).expect("outer fpr home displacement out of i32 range") - fdisp();
         match src {
@@ -3760,7 +3683,6 @@ impl Codegen {
                 movq [rbp + (disp)], rax;
             },
         }
-        true
     }
 
     /// Stage-C loop-entry init: guard that the Value in `src` is a Float
@@ -3812,7 +3734,7 @@ impl Codegen {
         dst: FPReg,
         disp: i64,
         base: usize,
-    ) -> bool {
+    ) {
         let disp =
             i32::try_from(disp).expect("outer fpr home displacement out of i32 range") - fdisp();
         match PhysMap::new(base).resolve(dst) {
@@ -3824,7 +3746,6 @@ impl Codegen {
                 movq [rbp - (off)], rax;
             },
         }
-        true
     }
 
     ///
@@ -3850,7 +3771,7 @@ impl Codegen {
         callee: usize,
         expect: usize,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         debug_assert_eq!(0, fdisp(), "a frameless body has no spliced exit");
         let raise = self.entry_raise();
         let f = match kind {
@@ -3876,7 +3797,6 @@ impl Codegen {
             movq rax, (tag);
         };
         self.method_return_specialized(callee);
-        true
     }
 
     ///
@@ -3890,13 +3810,12 @@ impl Codegen {
         &mut self,
         kind: SplicedExitKind,
         dest: &DestLabel,
-    ) -> bool {
+    ) {
         let tag = kind.outer_tag();
         monoasm! { &mut self.jit,
             cmpq rax, (tag);
             jeq  dest;
         };
-        true
     }
 
     // ---- generic yield (former per-arch arm) ----
@@ -3907,10 +3826,9 @@ impl Codegen {
         simple: Option<(SlotId, usize)>,
         error: &DestLabel,
         evict: AsmEvict,
-    ) -> bool {
+    ) {
         let return_addr = self.gen_yield(callid, simple, error);
         self.set_deopt_with_return_addr(return_addr, evict);
-        true
     }
 
     // ---- &block forwarding (former per-arch arms) ----
@@ -3920,11 +3838,10 @@ impl Codegen {
         ret: SlotId,
         outer: usize,
         slot: SlotId,
-    ) -> bool {
+    ) {
         self.get_method_lfp(outer);
         self.block_arg_proxy(outer, slot);
         self.store_rax(ret);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn emit_block_arg(
@@ -3934,11 +3851,10 @@ impl Codegen {
         call_site_bc_ptr: BytecodePtr,
         error: &DestLabel,
         forward: bool,
-    ) -> bool {
+    ) {
         self.block_arg(using_fpr, call_site_bc_ptr, forward);
         self.handle_error(error);
         self.store_rax(ret);
-        true
     }
 
     // ---- heap instance-variable store (former per-arch arm) ----
@@ -3950,8 +3866,7 @@ impl Codegen {
         is_object_ty: bool,
         using_fpr: UsingFpr,
         wb: bool,
-    ) -> bool {
+    ) {
         self.store_ivar_heap(src, ivarid, is_object_ty, using_fpr, wb);
-        true
     }
 }

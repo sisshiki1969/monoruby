@@ -6,8 +6,7 @@ impl Codegen {
     /// Inline fixnum binary op. Fixnums are tagged `2n+1`; signed 64-bit
     /// overflow of the tagged arithmetic == fixnum overflow, so we branch to
     /// `deopt` on the V flag. Result is left in `lhs`'s register, mirroring x86
-    /// `integer_binop`. Every `BinOpK` is lowered; the `bool` return is
-    /// vestigial (see the crate-level note in `arch/aarch64/compile/mod.rs`).
+    /// `integer_binop`. Every `BinOpK` is lowered.
     pub(super) fn a64_integer_binop(
         &mut self,
         lhs: GP,
@@ -15,7 +14,7 @@ impl Codegen {
         kind: BinOpK,
         deopt: &DestLabel,
         no_overflow: bool,
-    ) -> bool {
+    ) {
         let l = lhs.a64().0;
         let r = rhs.a64().0;
         match kind {
@@ -116,7 +115,6 @@ impl Codegen {
             // (mirrors x86 `integer_binop`'s `_ => unreachable!()`).
             _ => unreachable!(),
         }
-        true
     }
 
     /// Inlined `Integer#>>` / `Integer#<<` by a constant shift amount (the
@@ -587,15 +585,9 @@ impl Codegen {
     }
 
     /// Integer comparison; result Value lands in the accumulator.
-    pub(in crate::codegen::jitgen) fn emit_integer_cmp(
-        &mut self,
-        kind: CmpKind,
-        lhs: GP,
-        rhs: GP,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_integer_cmp(&mut self, kind: CmpKind, lhs: GP, rhs: GP) {
         self.a64_cmp_integer(lhs, rhs);
         self.a64_flag_to_bool(kind);
-        true
     }
 
     /// Integer comparison against a tagged immediate (`2k+1`); result Value
@@ -605,14 +597,13 @@ impl Codegen {
         kind: CmpKind,
         lhs: GP,
         imm: i32,
-    ) -> bool {
+    ) {
         let l = lhs.a64().0;
         monoasm_arm64!(&mut self.jit,
             mov x9, (imm as i64 as u64);
             cmp x(l), x9;
         );
         self.a64_flag_to_bool(kind);
-        true
     }
 
     /// Generic binary-op C-call (no receiver-class guard), mirroring the VM's
@@ -626,7 +617,7 @@ impl Codegen {
         is_func_call: bool,
         pc: BytecodePtr,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off_l = lhs.0 as u32 * 8 + LFP_SELF as u32;
         let off_r = rhs.0 as u32 * 8 + LFP_SELF as u32;
@@ -653,7 +644,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// `==` / `!=` with an inline immediate fast path (mirrors the x86
@@ -674,7 +664,7 @@ impl Codegen {
         is_func_call: bool,
         pc: BytecodePtr,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off_l = lhs.0 as u32 * 8 + LFP_SELF as u32;
         let off_r = rhs.0 as u32 * 8 + LFP_SELF as u32;
@@ -738,7 +728,6 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
         done:
         );
-        true
     }
 
     /// Load a `FPReg` (pool reg or spill slot) into `d0`.

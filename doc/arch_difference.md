@@ -39,15 +39,14 @@ each `AsmInst` by one of two routes:
    `GuardConstVersionSpecialized`, `RecompileDeoptSpecialized`,
    `SetArgumentsForwarded`); its wildcard arm is `unreachable!()`.
 
-### The `bool` return is vestigial
+### No "decline" return
 
-`compile_asmir` and many emission helpers return a `bool`, once the "decline
-this compile" signal. **Both backends always return `true`**: aarch64
-lowers everything too — large frame / field / sp offsets are materialized
-through scratch registers, and the `...`-forwarding deferral is lowered
-there as well (`a64_set_arguments_forwarded_deferred`). The driver chain
-(`gen_asm` / `gen_machine_code` / `jit_compile`) does not act on the result;
-the `bool` stays only because changing the signatures to `()` is churn.
+`compile_asmir` and the emission helpers once returned a `bool`, the
+"decline this compile" signal. Both backends lower everything — on aarch64
+large frame / field / sp offsets are materialized through scratch
+registers, and the `...`-forwarding deferral is lowered there as well
+(`a64_set_arguments_forwarded_deferred`) — so the `bool` was always `true`
+and nothing acted on it. It was removed in 2026-12; they return `()`.
 
 ---
 
@@ -234,7 +233,7 @@ prologue and only the latter has already reserved the unit's spill region.
 
 > x86-64 and aarch64 share the entire AsmIR front-end *and* full AsmInst
 > coverage — aarch64 lowers everything (large immediates via scratch
-> registers), so the `bool` bail return is vestigial. What remains is
+> registers), so no compile is ever declined. What remains is
 > non-coverage: different **code-installation** mechanisms (branch patching
 > vs indirect slots) and **cold-code placement** (page 1 vs in-stream
 > islands, which buys aarch64 the `as_pure_deopt` collapse), and aarch64's **branch-range**
