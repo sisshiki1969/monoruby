@@ -24,9 +24,15 @@ One word per (class, `IvarId`) — `IvarTy`:
 | `FLOAT` | Float (flonum or heap) |
 | `BOOL` | `true` / `false` |
 | `CLASS` | an object of exactly one class, its id in bits 32..63 |
+| `CONST` | one value: a Fixnum, `true` or `false` whose `Value` bits fit an `i32`, kept sign-extended in bits 32..63 |
 | `TOP` | anything |
 
 plus a nil bit. A state only widens: joining a second kind gives Top.
+The first non-nil write of a value that fits gives `CONST` rather than
+`FIXNUM` / `BOOL`; a second, different value of the same kind widens it
+to that kind (`CONST(1)` + `2` = `FIXNUM`, `CONST(true)` + `false` =
+`BOOL`), and of another kind to Top. To everything that only asks for a
+class (typed loads, `mono_class`), `CONST` is `Integer` or `true|false`.
 
 The class is the object's class at the time of the store (`Value::class`),
 so the instances of a singleton class have their own states.
@@ -102,7 +108,7 @@ metaclass creation from disabling `Hash`, `Array` and `Object`.
 A state with the nil bit and no kind (`IvarTy::is_nil_only`: `nil` was
 written, nothing else ever was) says more than a type: every instance of
 the class holds `nil` there, or has the slot unset, which reads as `nil`
-too. A load from such a slot (`JitContext::ivar_nil_only`, for `LoadIvar`
+too. A load from such a slot (`JitContext::ivar_const`, for `LoadIvar`
 on self and for an inlined `attr_reader`) is the constant `nil`: no memory
 access, and a branch on it (`if @monitor`) is folded away. It records the
 state and re-checks the class version under the same rule as a typed
@@ -111,6 +117,30 @@ load, so the first non-nil write recompiles the unit.
 A state that has seen nothing at all (`Empty` without the nil bit) is not
 folded: the `nil` that `initialize` writes first would only throw the unit
 away.
+
+## Slots that only ever held one value
+
+A `CONST` state without the nil bit (`Lee::Matrix`'s `@width = 75`,
+rubykon's `@size = 19`, a flag that is always `false`) folds a load the
+same way (`JitContext::ivar_const`): the destination is the constant, so
+`y * @width + x` multiplies by an immediate and `if @flag` disappears.
+Unlike `nil`, the constant is not what an *unset* slot reads, and an
+instance can be seen before `initialize` wrote the slot (or after
+`remove_instance_variable`). So the load still reads the slot and checks
+it is set (`IvarUnset`: record `nil`, deoptimize) — only the value is not
+kept. The fold therefore pays where the constant feeds an operation or a
+branch, and is about even with a typed load where it is only passed on.
+For an inlined `attr_reader` the fold is limited to an inline slot, where
+an unset slot is a raw 0 in the object itself.
+
+A store check against a `CONST` state compares for equality, and
+registers a dependency (as a check against an empty state does): once
+the state has a second value, the check would call out on every write
+of it, so the unit is recompiled instead.
+
+A `CONST` state is a bet that stays true for the run. A slot that holds
+one value for a while and then another (a parser flag that is set late)
+costs one recompile of each unit that folded it.
 
 ## Stale store checks
 
@@ -122,7 +152,8 @@ replaces). Instead the slow path first reads the live state word
 (`ivar_ty::state_word`, a copy of the state at a fixed address) and accepts
 the value without the call if the state is now Top, or the value is nil
 and the state has the nil bit. Only a check compiled against an empty
-state registers a dependency, to be recompiled with a real one.
+state, or a `CONST` one, registers a dependency, to be recompiled with a
+real one.
 
 ## Seeing the states
 

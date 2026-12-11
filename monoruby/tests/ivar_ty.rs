@@ -321,3 +321,169 @@ fn ivar_nil_only_widened_by_another_thread() {
         "#,
     );
 }
+
+#[test]
+fn ivar_const_widened_by_callee() {
+    run_test_once(
+        r#"
+        class M
+          def initialize; @mode = 3; @hits = 0; end
+          def hook(i); @mode = 7 if i == 250; end
+          def step(i)
+            hook(i)
+            @hits += @mode
+            @hits
+          end
+        end
+        m = M.new
+        r = 0
+        400.times { |i| r = m.step(i) }
+        r
+        "#,
+    );
+}
+
+#[test]
+fn ivar_const_widened_in_loop() {
+    run_test_once(
+        r#"
+        class L
+          def initialize; @limit = 1000; @neg = -4; end
+          def shrink! = @limit = 10
+          def run
+            i = 0
+            s = 0
+            while i < @limit
+              shrink! if i == 700
+              s += @neg
+              i += 1
+            end
+            [i, s, @limit]
+          end
+        end
+        a = L.new.run
+        b = L.new.run
+        [a, b]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_const_bools_widened_by_another_thread() {
+    run_test_once(
+        r#"
+        class F
+          attr_accessor :stop
+          def initialize; @stop = false; @on = true; end
+          def wait
+            i = 0
+            while i < 500_000_000
+              break if @stop
+              i += 1 if @on
+            end
+            [i < 500_000_000, @stop, @on]
+          end
+        end
+        f = F.new
+        t = Thread.new { sleep 0.05; f.stop = true }
+        r = f.wait
+        t.join
+        r
+        "#,
+    );
+}
+
+#[test]
+fn ivar_const_unset_slot() {
+    run_test_once(
+        r#"
+        class U
+          attr_reader :on
+          def initialize(set); @pad = 0; @on = true if set; end
+          def on? = @on
+        end
+        def f(u) = [u.on?, u.on]
+        a = Array.new(10) { U.new(true) }
+        x = nil
+        300.times { x = a.map { |u| f(u) } }
+        [x[0], f(U.new(false)), f(U.new(true))]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_const_attr_reader() {
+    run_test_once(
+        r#"
+        class Mx
+          attr_reader :width
+          def initialize(w = 75); @width = w; end
+        end
+        def area(m, h) = m.width * h
+        def g(a)
+          s = 0
+          a.each_with_index { |m, i| s += area(m, i) }
+          s
+        end
+        a = Array.new(10) { Mx.new }
+        x = nil
+        300.times { x = g(a) }
+        a[3] = Mx.new(80)
+        [x, g(a)]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_const_store_check() {
+    run_test_once(
+        r#"
+        class S
+          def initialize; @x = 1; end
+          def set(v) = @x = v
+          def x = @x
+          def twice = @x * 2
+        end
+        s = S.new
+        r = []
+        300.times { s.set(1); r << s.twice }
+        s.set(2)
+        r << s.twice
+        300.times { |i| s.set(i); r << s.twice }
+        [r.sum, s.x]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_const_heap_slots() {
+    run_test_once(
+        r#"
+        class H
+          def initialize
+            @a = 1; @b = 2; @c = 3; @d = 4; @e = 5; @f = 6; @g = 7; @h = 8
+            @k = 9
+          end
+          def k! = @k = 10
+          def sum(i)
+            k! if i == 250
+            @a + @k
+          end
+        end
+        class A < Array
+          def initialize; super(); @w = 5; end
+          def w = @w
+          def chg! = @w = 6
+          def calc(i)
+            chg! if i == 250
+            @w * 2
+          end
+        end
+        h = H.new
+        a = A.new
+        r = 0
+        400.times { |i| r += h.sum(i) + a.calc(i) }
+        [r, H.new.sum(0), A.new.w]
+        "#,
+    );
+}

@@ -12,8 +12,40 @@ impl<'a> JitContext<'a> {
         ivarid: IvarId,
     ) {
         assert!(!self_class.is_always_frozen());
-        if self.ivar_nil_only(state, ir, self_class, ivarid) {
-            state.def_C(dst, Value::nil());
+        if let Some(v) = self.ivar_const(state, ir, self_class, ivarid) {
+            if !v.is_nil() {
+                // The constant holds for every slot that is set; an unset
+                // one reads nil, which the state has not seen. Check that
+                // the slot is set (recording the nil and deoptimizing if
+                // not), without keeping the value.
+                let deopt = ir.new_deopt(state);
+                let is_object_ty = self.self_ty() == Some(ObjTy::OBJECT);
+                let inline = is_object_ty && ivarid.is_inline();
+                if inline {
+                    ir.self2reg(GP::Rdi);
+                    ir.push(AsmInst::LoadIVarInline {
+                        ivarid,
+                        dst: GP::Rax,
+                        nil_if_unset: false,
+                    });
+                } else {
+                    ir.self_ivar_base();
+                    ir.push(AsmInst::LoadSelfIVarHeap {
+                        ivarid,
+                        is_object_ty,
+                        dst: GP::Rax,
+                        nil_if_unset: false,
+                    });
+                    self.set_ivar_heap_accessed();
+                }
+                ir.push(AsmInst::IvarUnset {
+                    reg: GP::Rax,
+                    ivarid,
+                    self_obj: !inline,
+                    deopt,
+                });
+            }
+            state.def_C(dst, v);
             return;
         }
         let typed = self.ivar_ty_for_load(state, ir, self_class, ivarid);
@@ -150,29 +182,36 @@ impl<'a> JitContext<'a> {
         Some(typed)
     }
 
-    /// Is ivar *ivarid* of every *class* instance `nil` (nothing but `nil`
-    /// ever written to it)? Then a load is the constant `nil` and needs no
-    /// memory access: the assumption is recorded like a typed load's, and
-    /// a later non-nil write recompiles the unit. A state that has never
-    /// seen even a `nil` is left alone, so that the first `nil` written
-    /// into it does not throw away the unit.
-    pub(super) fn ivar_nil_only(
+    /// The one value ivar *ivarid* of every *class* instance holds, if
+    /// every write so far wrote that value: `nil` (nothing but `nil` ever
+    /// written; an unset slot reads `nil` too), or the value of a
+    /// `Const` state without the nil bit (a set slot holds it; the caller
+    /// checks that the slot is set). A load is then that constant: the
+    /// assumption is recorded like a typed load's, and a write of any
+    /// other value recompiles the unit. A state that has never seen
+    /// even a `nil` is left alone, so that the first `nil` written into it
+    /// does not throw away the unit.
+    pub(super) fn ivar_const(
         &mut self,
         state: &mut AbstractState,
         ir: &mut AsmIr,
         class: ClassId,
         ivarid: IvarId,
-    ) -> bool {
+    ) -> Option<Value> {
         let ty = crate::ivar_ty::ivar_ty(class, ivarid);
-        if !ty.is_nil_only() {
-            return false;
-        }
+        let v = if ty.is_nil_only() {
+            Value::nil()
+        } else if !ty.nil() {
+            ty.const_value()?
+        } else {
+            return None;
+        };
         if !state.ivar_ty_guard() {
             state.force_class_version_recheck();
             self.guard_class_version(state, ir, true);
         }
         self.assume_ivar_ty(class, ivarid, ty);
-        true
+        Some(v)
     }
 
     fn assume_ivar_ty(&mut self, class: ClassId, ivarid: IvarId, ty: crate::ivar_ty::IvarTy) {
@@ -215,7 +254,10 @@ impl<'a> JitContext<'a> {
         // a later point can find colder, more polymorphic call sites than
         // the code it replaces. Only a check with nothing to compare
         // against (no write seen yet) asks for one, to get a real state.
-        if expect.mono_class().is_none() {
+        // A check against a `Const` state is recompiled too: once the
+        // state has a second value, the check would call out on every
+        // write but the first value's.
+        if expect.mono_class().is_none() || expect.const_value().is_some() {
             self.assume_ivar_ty(class, ivarid, expect);
         }
     }
@@ -229,6 +271,10 @@ impl<'a> JitContext<'a> {
         use crate::codegen::jitgen::state::NonNil;
         if let LinkMode::C(v) = state.mode(slot) {
             return expect.joined(v) == expect;
+        }
+        if expect.const_value().is_some() {
+            // Only the one value conforms, and only a constant proves it.
+            return false;
         }
         let mono = expect.mono_class();
         let class_ok = |c: ClassId| match mono {

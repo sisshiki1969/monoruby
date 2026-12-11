@@ -238,6 +238,14 @@ impl Codegen {
             self.jit.bcond_label(monoasm::Cond::Eq, &ok);
         }
         match expect.mono_class() {
+            // One value so far: only that value leaves the state as it is.
+            _ if let Some(v) = expect.const_value() => {
+                monoasm_arm64!(&mut self.jit,
+                    mov x9, (v.id());
+                    cmp x(r), x9;
+                );
+                self.jit.bcond_label(monoasm::Cond::Ne, &cold);
+            }
             None => monoasm_arm64!(&mut self.jit, b cold;),
             Some(class) => {
                 self.a64_guard_class(src, CachedClass::from_class(class), &cold);

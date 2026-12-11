@@ -45,6 +45,7 @@ impl std::fmt::Debug for IvarTy {
             Self::FLOAT => write!(f, "Float{nil}"),
             Self::BOOL => write!(f, "Bool{nil}"),
             Self::CLASS => write!(f, "Class({:?}){nil}", self.class_id()),
+            Self::CONST => write!(f, "Const({:?}){nil}", self.const_value()),
             _ => write!(f, "Top"),
         }
     }
@@ -64,6 +65,10 @@ impl IvarTy {
     const FLOAT: u64 = 2;
     const BOOL: u64 = 3;
     const CLASS: u64 = 4;
+    /// Every non-nil write so far wrote the same immediate (a Fixnum,
+    /// `true` or `false`), whose `Value` bits fit in an `i32`: kept
+    /// sign-extended in bits 32..63.
+    const CONST: u64 = 5;
     const TOP_TAG: u64 = 7;
     pub(crate) const NIL_BIT: u64 = 0b1000;
 
@@ -92,12 +97,37 @@ impl IvarTy {
     /// Top.
     pub(crate) fn mono_class(self) -> Option<ClassId> {
         match self.tag() {
+            Self::CONST => Some(if self.const_bits().is_fixnum() {
+                INTEGER_CLASS
+            } else {
+                BOOL_CLASS
+            }),
             Self::FIXNUM => Some(INTEGER_CLASS),
             Self::FLOAT => Some(FLOAT_CLASS),
             Self::BOOL => Some(BOOL_CLASS),
             Self::CLASS => Some(self.class_id()),
             _ => None,
         }
+    }
+
+    /// The one value every non-nil write so far wrote, if they agreed on
+    /// one (a Fixnum, `true` or `false`). With [`Self::nil`] the slot may
+    /// also hold `nil`.
+    pub(crate) fn const_value(self) -> Option<Value> {
+        (self.tag() == Self::CONST).then(|| self.const_bits())
+    }
+
+    fn const_bits(self) -> Value {
+        Value::from_u64((self.0 >> 32) as i32 as i64 as u64)
+    }
+
+    /// The [`IvarTy::CONST`] state of a write of *val* alone, if *val* is
+    /// an immediate whose bits fit.
+    fn const_of(val: Value) -> Option<u64> {
+        let bits = val.id();
+        let fits = bits as i64 == bits as i32 as i64;
+        ((val.is_fixnum() || bits == TRUE_VALUE || bits == FALSE_VALUE) && fits)
+            .then(|| Self::CONST | ((bits as u32 as u64) << 32))
     }
 
     /// The class of a [`IvarTy::CLASS`] state whose instances are heap
@@ -157,8 +187,18 @@ impl IvarTy {
             Kind::Nil => Self(self.0 | Self::NIL_BIT),
             Kind::Top => Self::TOP,
             Kind::Mono(k) => {
+                let nil = self.0 & Self::NIL_BIT;
                 if self.tag() == Self::EMPTY {
-                    Self(k | (self.0 & Self::NIL_BIT))
+                    Self(Self::const_of(val).unwrap_or(k) | nil)
+                } else if self.tag() == Self::CONST {
+                    if Self::const_of(val) == Some(self.0 & !Self::NIL_BIT) {
+                        self
+                    } else if Self::kind_of(self.const_bits()) == Kind::Mono(k) {
+                        // A second value of the same kind.
+                        Self(k | nil)
+                    } else {
+                        Self::TOP
+                    }
                 } else if self.0 & !Self::NIL_BIT == k {
                     self
                 } else {
@@ -371,6 +411,7 @@ pub(crate) fn describe(store: &crate::globals::Store, class: ClassId, id: IvarId
     match ty.mono_class() {
         Some(c) => {
             let name = match ty.tag() {
+                IvarTy::CONST => format!("={}", ty.const_bits().debug(store)),
                 IvarTy::FIXNUM => "Integer".to_string(),
                 IvarTy::BOOL => "true|false".to_string(),
                 _ => store.debug_class_name(c),
@@ -459,9 +500,23 @@ mod tests {
         assert!(t.nil() && t.is_nil_or_empty());
         let t = t.join(Value::integer(1));
         assert_eq!(Some(INTEGER_CLASS), t.mono_class());
+        assert_eq!(Some(Value::integer(1)), t.const_value());
         assert!(t.nil());
+        assert_eq!(t, t.join(Value::integer(1)));
         let t = t.join(Value::integer(2));
         assert_eq!(Some(INTEGER_CLASS), t.mono_class());
+        assert_eq!(None, t.const_value());
+        assert!(t.nil());
+        let n = IvarTy::default().join(Value::integer(-5));
+        assert_eq!(Some(Value::integer(-5)), n.const_value());
+        assert!(!n.nil());
+        assert!(n.join(Value::bool(true)).is_top());
+        let huge = IvarTy::default().join(Value::integer(1 << 40));
+        assert_eq!(None, huge.const_value());
+        assert_eq!(Some(INTEGER_CLASS), huge.mono_class());
+        let f = IvarTy::default().join(Value::bool(false));
+        assert_eq!(Some(Value::bool(false)), f.const_value());
+        assert_eq!(Some(BOOL_CLASS), f.mono_class());
         let t2 = t.join(Value::float(1.0));
         assert!(t2.is_top());
         assert!(t2.join(Value::integer(3)).is_top());

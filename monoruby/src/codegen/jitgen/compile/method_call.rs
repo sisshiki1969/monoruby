@@ -2265,12 +2265,38 @@ impl<'a> JitContext<'a> {
             } else {
                 return CompileResult::Recompile(RecompileReason::IvarIdNotFound);
             };
-            if dst.is_some() && self.ivar_nil_only(state, ir, recv_class.id(), ivarid) {
-                state.def_C(dst, Value::nil());
+            let is_object_ty = self.store[recv_class.id()].is_object_ty_instance();
+            // A slot whose every write wrote one value. A non-nil one is
+            // folded only for an inline slot, where an unset slot reads
+            // as 0 and can be told apart.
+            let foldable = match crate::ivar_ty::ivar_ty(recv_class.id(), ivarid) {
+                ty if ty.is_nil_only() => true,
+                ty => is_object_ty && ivarid.is_inline() && ty.const_value().is_some(),
+            };
+            if dst.is_some()
+                && foldable
+                && let Some(v) = self.ivar_const(state, ir, recv_class.id(), ivarid)
+            {
+                if !v.is_nil() {
+                    // rdi still holds the receiver (a class-version
+                    // re-check above clobbers rax only).
+                    let deopt = ir.new_deopt(state);
+                    ir.push(AsmInst::LoadIVarInline {
+                        ivarid,
+                        dst: GP::R15,
+                        nil_if_unset: false,
+                    });
+                    ir.push(AsmInst::IvarUnset {
+                        reg: GP::R15,
+                        ivarid,
+                        self_obj: false,
+                        deopt,
+                    });
+                }
+                state.def_C(dst, v);
                 self.restore_unfrozen(dst);
                 return CompileResult::Continue;
             }
-            let is_object_ty = self.store[recv_class.id()].is_object_ty_instance();
             if is_object_ty && ivarid.is_inline() {
                 let typed = if dst.is_some() {
                     self.ivar_ty_for_load(state, ir, recv_class.id(), ivarid)
