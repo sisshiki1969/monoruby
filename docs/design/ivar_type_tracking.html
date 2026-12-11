@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b08f0897.js";
+            window.path_to_searchindex_js = "../searchindex-af27a3ae.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -267,6 +267,18 @@ relied on it. Only classes some state has recorded count: an object of a
 class no state has ever named cannot be in an ivar whose loads are typed
 by it, which keeps the startup singletons (<code>ENV</code>, <code>ARGV</code>, <code>main</code>) and
 metaclass creation from disabling <code>Hash</code>, <code>Array</code> and <code>Object</code>.</p>
+<h2 id="slots-that-only-ever-held-nil"><a class="header" href="#slots-that-only-ever-held-nil">Slots that only ever held nil</a></h2>
+<p>A state with the nil bit and no kind (<code>IvarTy::is_nil_only</code>: <code>nil</code> was
+written, nothing else ever was) says more than a type: every instance of
+the class holds <code>nil</code> there, or has the slot unset, which reads as <code>nil</code>
+too. A load from such a slot (<code>JitContext::ivar_nil_only</code>, for <code>LoadIvar</code>
+on self and for an inlined <code>attr_reader</code>) is the constant <code>nil</code>: no memory
+access, and a branch on it (<code>if @monitor</code>) is folded away. It records the
+state and re-checks the class version under the same rule as a typed
+load, so the first non-nil write recompiles the unit.</p>
+<p>A state that has seen nothing at all (<code>Empty</code> without the nil bit) is not
+folded: the <code>nil</code> that <code>initialize</code> writes first would only throw the unit
+away.</p>
 <h2 id="stale-store-checks"><a class="header" href="#stale-store-checks">Stale store checks</a></h2>
 <p>A store check compiled against a monomorphic state is still correct after
 the state widens; it only takes the slow path more often. So a widening
