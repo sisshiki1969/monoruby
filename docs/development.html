@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-af27a3ae.js";
+            window.path_to_searchindex_js = "searchindex-978ad442.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -196,10 +196,9 @@ run time with <code>--no-jit</code>. (The old <code>jit</code> / <code>jit_x86</
 <tr><th>Feature</th><th>Effect</th></tr>
 </thead>
 <tbody>
-<tr><td><code>emit-bc</code></td><td>Dump bytecode to stderr (implies <code>dump-bc</code>, <code>dump-traceir</code>)</td></tr>
-<tr><td><code>emit-asm</code></td><td>Dump generated machine code to stderr (implies <code>dump-bc</code>, <code>dump-traceir</code>, <code>jit-log</code>)</td></tr>
-<tr><td><code>emit-cfg</code></td><td>Write each JIT-compiled function’s control-flow graph to <code>.cfg/fid-&lt;id&gt;.dot</code> (implies <code>dump-bc</code>, <code>dump-traceir</code>)</td></tr>
-<tr><td><code>dump-bc</code></td><td>Enable the bytecode dumper</td></tr>
+<tr><td><code>emit-bc</code></td><td>Dump bytecode to stderr (implies <code>dump-traceir</code>)</td></tr>
+<tr><td><code>emit-asm</code></td><td>Dump generated machine code to stderr (implies <code>dump-traceir</code>, <code>jit-log</code>)</td></tr>
+<tr><td><code>emit-cfg</code></td><td>Write each JIT-compiled function’s control-flow graph to <code>.cfg/fid-&lt;id&gt;.dot</code> (implies <code>dump-traceir</code>)</td></tr>
 <tr><td><code>dump-traceir</code></td><td>Enable the TraceIR dumper</td></tr>
 <tr><td><code>dump-require</code></td><td>Log <code>require</code> / <code>load</code> file resolution</td></tr>
 </tbody>
@@ -214,7 +213,7 @@ run time with <code>--no-jit</code>. (The old <code>jit</code> / <code>jit_x86</
 <tbody>
 <tr><td><code>jit-log</code></td><td>Log JIT compilation events</td></tr>
 <tr><td><code>jit-debug</code></td><td>Detailed JIT debug output (implies <code>dump-traceir</code>)</td></tr>
-<tr><td><code>deopt</code></td><td>Log deoptimizations (implies <code>jit-log</code>, <code>dump-bc</code>, <code>dump-traceir</code>)</td></tr>
+<tr><td><code>deopt</code></td><td>Log deoptimizations (implies <code>jit-log</code>, <code>dump-traceir</code>)</td></tr>
 <tr><td><code>chain-deopt-log</code></td><td>Trace every chain-deopt escalation to stderr. Deliberately <strong>not</strong> implied by <code>deopt</code> / <code>profile</code>: it fires hundreds of thousands of times per activerecord iteration and once wrote 160 MB of stderr in five iterations</td></tr>
 <tr><td><code>profile</code></td><td>Collect deopt / recompile statistics (implies <code>dump-traceir</code> for the deopt-site table, but not the bytecode dumps)</td></tr>
 <tr><td><code>perf</code></td><td>Emit perf-compatible symbol maps so JIT frames get names</td></tr>
