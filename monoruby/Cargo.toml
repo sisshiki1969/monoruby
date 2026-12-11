@@ -60,11 +60,18 @@ profile = ["dump-traceir"]
 # slower than release, hiding the very costs a measurement build should show.
 chain-deopt-log = []
 # Route `RurubyAlloc`'s delegation to mimalloc instead of the system (glibc)
-# allocator. Everything else — the MALLOC_AMOUNT accounting, the GC trigger,
-# the hard limit — is unchanged, so an A/B against a default build varies
-# exactly one thing. Motivated by the activerecord profile: 582k allocs +
-# 582k frees per steady iteration, 18% of CPU inside glibc (half of it in
-# free-side consolidate/unlink, which mimalloc's design does not have).
+# allocator. On by default (see `default` below). Everything else — the
+# MALLOC_AMOUNT accounting, the GC trigger, the hard limit — is the same
+# either way, so a build without it (`--no-default-features --features
+# bundled-sqlite3,bundled-zlib,bundled-zstd`) is an A/B that varies exactly
+# one thing. Motivated by the activerecord profile: 582k allocs + 582k frees
+# per steady iteration, 18% of CPU inside glibc (half of it in free-side
+# consolidate/unlink, which mimalloc's design does not have). Measured on
+# ruby-bench (x86-64, 2026-12-11): activerecord 1.29x, psych-load 1.24x,
+# hexapdf 1.09x (and 1456 -> 937 MiB RSS), liquid-render 1.03x, mail 1.01x.
+# Only Rust allocations go through it: the C API layer's `ruby_xmalloc` and
+# friends call libc's `malloc` / `free` directly, so no pointer crosses
+# from one allocator to the other.
 mimalloc = ["dep:mimalloc"]
 perf = []
 # The built-in profiler (`src/prof.rs`): CPU samples attributed to Ruby
@@ -93,8 +100,10 @@ dump-require = []
 # `default-features = false`: selecting `system` means
 # `--no-default-features --features "system-zlib,bundled-sqlite3,…"`,
 # which `bin/install` composes. psych and nokogiri have no such choice
-# (a Rust port, and a patched libxml2 the FFI mirrors).
-default = ["bundled-sqlite3", "bundled-zlib", "bundled-zstd"]
+# (a Rust port, and a patched libxml2 the FFI mirrors). `mimalloc` (above)
+# is the global allocator's backend, also on by default; a
+# `--no-default-features` build names it too to keep it.
+default = ["bundled-sqlite3", "bundled-zlib", "bundled-zstd", "mimalloc"]
 bundled-sqlite3 = ["sqlite3_native/bundled"]
 system-sqlite3 = ["sqlite3_native/system"]
 bundled-zlib = ["libz-sys/static"]
@@ -112,9 +121,8 @@ system-zstd = ["zstd_native/system"]
 # against; `system-zlib` links the platform's shared zlib.
 libz-sys = { version = "1.1", default-features = false, features = ["libc"] }
 
-# Phase-1 locality experiment: size-class-segregated backend for the global
-# allocator (see the `mimalloc` feature below). Optional; default builds
-# keep the system allocator.
+# Size-class-segregated backend for the global allocator (see the
+# `mimalloc` feature above). Optional, but in the default feature set.
 mimalloc = { version = "0.1", optional = true }
 clap = { version = "4.6.1", features = ["derive"] }
 rustyline = "18.0.0"

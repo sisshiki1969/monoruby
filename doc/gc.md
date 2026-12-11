@@ -725,7 +725,10 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 アロケータ自身が外部バッファ量を追跡する:
 
 - `RurubyAlloc`(`#[global_allocator]`, `alloc.rs`)が `alloc`/`dealloc` で
-  `MALLOC_AMOUNT` を増減。
+  `MALLOC_AMOUNT` を増減。実際の確保は既定で mimalloc に委ねる(`mimalloc`
+  フィーチャ。既定フィーチャを外したビルドではシステムの malloc)。C API 層の
+  `ruby_xmalloc` などは libc の `malloc`/`free` を直接呼ぶので、二つの
+  アロケータの間でポインタは行き来しない。
 - **`MALLOC_TRACK_LIMIT = 64MB` 以上の確保は無視**。これは JIT メモリ予約
   (monoasm が起動時に 3 × 256MB を確保)のような一過性インフラ確保を除外するため。
   無視すると閾値が GB 級に張り付き、通常の String/Array/Hash 成長で永遠に GC が
