@@ -2234,10 +2234,15 @@ impl RValue {
         RValue {
             header: Header::new(class_id, ObjTy::OBJECT),
             kind: ObjKind::object(),
+            // The slots are filled up to the capacity (all `None`), so the
+            // constructor's first store to each one meets the JIT's length
+            // check and writes in place instead of calling into the runtime.
             var_table: if spill == 0 {
                 None
             } else {
-                Some(Box::new(MonoVec::with_capacity(spill)))
+                let mut v = MonoVec::with_capacity(spill);
+                v.resize_to_capacity(spill);
+                Some(Box::new(v))
             },
         }
     }

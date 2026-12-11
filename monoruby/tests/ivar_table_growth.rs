@@ -103,3 +103,42 @@ fn ivar_table_growth_on_non_object_receivers() {
         "##,
     );
 }
+
+// Once a class has seen its ivars, `new` allocates the heap var-table at
+// that size up front, with every slot already in place, so the first
+// store to each slot takes the fast path. Ivars the class knows of but
+// this object never set must still look unset.
+#[test]
+fn ivar_table_growth_presized_by_the_class() {
+    run_test(
+        r##"
+        class Rec
+          def initialize(n, full)
+            @a = n; @b = n; @c = n; @d = n; @e = n; @f = n
+            @g = n; @h = "h#{n}"
+            if full
+              @i = n; @j = [n]; @k = n; @l = n
+            end
+          end
+          def vals = [@a, @h, @i, @j, @l]
+        end
+        res = []
+        i = 0
+        while i < 300
+          r = Rec.new(i, i.even?)
+          res << r.vals if i % 100 >= 98
+          i += 1
+        end
+        r = Rec.new(7, false)
+        res << r.instance_variables
+        res << r.instance_variable_defined?(:@i)
+        res << r.instance_variable_get(:@l)
+        r.instance_variable_set(:@l, :set)
+        res << r.instance_variables
+        res << r.dup.instance_variables
+        res << r.remove_instance_variable(:@h)
+        res << r.instance_variables
+        res
+        "##,
+    );
+}
