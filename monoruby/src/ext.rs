@@ -2618,12 +2618,23 @@ unsafe fn funcall_id(
         return MR_UNDEF;
     };
     let n = argc.max(0) as usize;
-    let args: smallvec::SmallVec<[Value; 8]> = (0..n)
+    let raw: &[MrValue] = if n == 0 {
+        &[]
+    } else {
         // SAFETY: as above — `argv` points at `argc` values.
-        .map(|i| unsafe { *argv.add(i) })
-        .filter_map(val)
-        .collect();
-    match vm.invoke_method_inner(globals, method, recv, &args, block_handler(block), None) {
+        unsafe { std::slice::from_raw_parts(argv, n) }
+    };
+    let owned: smallvec::SmallVec<[Value; 8]>;
+    let args: &[Value] = if raw.iter().all(|&bits| bits != MR_UNDEF && bits != 0) {
+        // SAFETY: `Value` is a `repr(transparent)` `NonZeroU64` and every
+        // element was just found non-zero; the slice lives as long as the
+        // caller's `argv`, which outlives this call.
+        unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const Value, n) }
+    } else {
+        owned = raw.iter().copied().filter_map(val).collect();
+        &owned
+    };
+    match vm.invoke_method_inner(globals, method, recv, args, block_handler(block), None) {
         Ok(v) => v.id(),
         Err(e) => {
             set_err(vm, e);
