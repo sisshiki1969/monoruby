@@ -651,7 +651,7 @@ fn exc_init(globals: &mut Globals, mut self_: Value, msg: Option<Value>) {
 /// `mesg` stays nil, so `Marshal.dump` writes nil and the default is
 /// US-ASCII).
 ///
-fn set_mesg_or_default(ex: &mut MonorubyErr, msg: Option<Value>, class_id: ClassId) {
+pub(crate) fn set_mesg_or_default(ex: &mut MonorubyErr, msg: Option<Value>, class_id: ClassId) {
     match msg.filter(|msg| !msg.is_nil()) {
         Some(msg) => set_mesg(ex, msg),
         None => {

@@ -39,6 +39,7 @@ mod random;
 pub(crate) mod range;
 mod regexp;
 pub(crate) use module::{autoload_feature_in_flight, autoload_pending, autoload_running_here};
+pub(crate) use exception::{mesg_value, set_mesg_or_default};
 pub(crate) use regexp::{
     check_match_encoding, check_regexp_preprocess, regexp_inner_from_parts,
     regexp_inner_from_string,

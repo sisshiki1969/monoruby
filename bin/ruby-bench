@@ -13,7 +13,7 @@
 # them cannot `require "psych"` or `"zlib"` — which rubygems does for every
 # gem-backed benchmark, so activerecord, chunky-png, erubi-rails, fluentd,
 # hexapdf, lobsters and the rest die with "cannot load such file --
-# psych_native.so" before their first iteration.
+# psych.so" before their first iteration.
 bin/install || exit 1
 # cd ../ruby-bench && ./run_benchmarks.rb --once -e "monoruby" -e "yjit::ruby --yjit" "$@"
 cd ../ruby-bench && ./run_benchmarks.rb --rss --harness=harness-warmup -e "monoruby" -e "yjit::ruby --yjit" "$@"

@@ -95,7 +95,7 @@ see `doc/native_extension_loading.md` §7) and mounts it at `/opt/monoruby`:
 /opt/monoruby/bin/monoruby    the interpreter, an aarch64 glibc executable
 /opt/monoruby/builtins, lib, stub, default_gems
 /opt/monoruby/ext             the extensions: date_core.so, stringio.so, zlib.so,
-                              libpsych_native.so, ...
+                              psych.so, libsqlite3_native.so, ...
 /opt/monoruby/glibc           ld-linux-aarch64.so.1, libc.so.6, libm.so.6, libgcc_s.so.1
 ```
 

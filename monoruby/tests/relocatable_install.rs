@@ -99,7 +99,6 @@ fn the_installed_extensions_load() {
     };
     let ext = root.join("ext");
     for name in [
-        "psych_native",
         "zstd_native",
         "sqlite3_native",
         "nokogiri_native",
@@ -122,6 +121,7 @@ fn the_installed_extensions_load() {
     for name in [
         "date_core",
         "stringio",
+        "psych",
         "zlib",
         "bigdecimal",
         "socket",

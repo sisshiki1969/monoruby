@@ -525,7 +525,7 @@ extern "C" fn ext_method_trampoline(
 // ---------------------------------------------------------------------
 
 /// The suffix Cargo gives a `cdylib` (`lib<name>.<CDYLIB_EXT>`): the
-/// extensions written in Rust (`ext/psych`, `ext/sqlite3`, …).
+/// extensions written in Rust (`ext/sqlite3`, `ext/zstd`, …).
 pub(crate) const CDYLIB_EXT: &str = if cfg!(target_os = "macos") {
     "dylib"
 } else {
@@ -2167,6 +2167,35 @@ unsafe extern "C" fn mr_hash_aref(ctx: *mut MrContext, hash: MrValue, key: MrVal
     }
 }
 
+/// CRuby keeps an exception's message in its hidden instance variable
+/// `mesg`, and C reads and writes it there (`rb_attr_get(e, "mesg")`;
+/// psych's `build_exception` does `rb_iv_set(e, "mesg", m)` on an
+/// exception it allocated). Here the message is a field of the
+/// exception: answer `Some` when *name* is that variable of an
+/// exception *obj*.
+fn exception_mesg(obj: Value, name: IdentId) -> bool {
+    obj.is_exception().is_some() && name == IdentId::get_id("/mesg")
+}
+
+fn ivar_get_value(globals: &Globals, obj: Value, name: IdentId) -> Value {
+    if exception_mesg(obj, name) {
+        return crate::builtins::mesg_value(&globals.store, obj);
+    }
+    globals.store.get_ivar(obj, name).unwrap_or(Value::nil())
+}
+
+fn ivar_set_value(globals: &mut Globals, mut obj: Value, name: IdentId, v: Value) -> Result<()> {
+    if exception_mesg(obj, name) {
+        if obj.is_frozen() {
+            return Err(MonorubyErr::cant_modify_frozen(&globals.store, obj));
+        }
+        let class_id = obj.class();
+        crate::builtins::set_mesg_or_default(obj.is_exception_mut().unwrap(), Some(v), class_id);
+        return Ok(());
+    }
+    globals.store.set_ivar(obj, name, v)
+}
+
 unsafe extern "C" fn mr_ivar_get_sym(ctx: *mut MrContext, obj: MrValue, sym: MrSym) -> MrValue {
     // SAFETY: the table's contract.
     let (_, globals) = unsafe { parts(ctx) };
@@ -2174,11 +2203,7 @@ unsafe extern "C" fn mr_ivar_get_sym(ctx: *mut MrContext, obj: MrValue, sym: MrS
     if sym == MR_NO_SYM {
         return Value::nil().id();
     }
-    globals
-        .store
-        .get_ivar(obj, IdentId::from(sym))
-        .unwrap_or(Value::nil())
-        .id()
+    ivar_get_value(globals, obj, IdentId::from(sym)).id()
 }
 
 unsafe extern "C" fn mr_ivar_set_sym(
@@ -2199,7 +2224,7 @@ unsafe extern "C" fn mr_ivar_set_sym(
         );
         return -1;
     }
-    match globals.store.set_ivar(obj, IdentId::from(sym), v) {
+    match ivar_set_value(globals, obj, IdentId::from(sym), v) {
         Ok(()) => 0,
         Err(e) => {
             set_err(vm, e);
@@ -2235,11 +2260,7 @@ unsafe extern "C" fn mr_ivar_get(
     let (_, globals) = unsafe { parts(ctx) };
     let name = unsafe { cstr(name) };
     let Some(obj) = val(obj) else { return MR_UNDEF };
-    globals
-        .store
-        .get_ivar(obj, IdentId::get_id(name))
-        .unwrap_or(Value::nil())
-        .id()
+    ivar_get_value(globals, obj, IdentId::get_id(name)).id()
 }
 
 unsafe extern "C" fn mr_ivar_set(
@@ -2254,7 +2275,7 @@ unsafe extern "C" fn mr_ivar_set(
     let (Some(obj), Some(v)) = (val(obj), val(v)) else {
         return -1;
     };
-    match globals.store.set_ivar(obj, IdentId::get_id(name), v) {
+    match ivar_set_value(globals, obj, IdentId::get_id(name), v) {
         Ok(()) => 0,
         Err(e) => {
             set_err(vm, e);
