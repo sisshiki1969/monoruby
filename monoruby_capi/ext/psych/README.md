@@ -17,7 +17,7 @@ macros a `config.h` would carry; `build.rs` passes them as `-D`.
 result as `<install root>/ext/psych.so` (`.bundle` on macOS), where
 `require 'psych.so'` -- from `monoruby/gem/psych.rb`, the gem's own
 `lib/psych.rb` -- finds it. The gem's Ruby half is vendored unmodified
-under `monoruby/gem/psych/`. See `doc/c_api.md` §3.30.
+under `monoruby/gem/psych/`. See `doc/c_api.md` §3.32.
 
 To update: copy the same files from a newer psych gem (and libyaml
 release), re-vendor the gem's `lib/` to match, and run
