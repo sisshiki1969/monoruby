@@ -2810,6 +2810,8 @@ pub(super) enum AsmInst {
     /// ivar buffer there. No code on aarch64, whose base register is x24.
     ///
     ReleaseSelfIVarBase {
+        // Read by the x86-64 lowering only.
+        #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
         pc: BytecodePtr,
     },
     ///
@@ -3699,6 +3701,8 @@ pub(super) enum AsmInst {
     /// - rax
     ///
     GuardConstVersionSpecialized {
+        // x86-64 compares against it; aarch64 reloads the global word.
+        #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
         const_version: usize,
         idx: usize,
         deopt: AsmDeopt,

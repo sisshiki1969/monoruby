@@ -3814,10 +3814,12 @@ pub(super) extern "C" fn defined_yield(vm: &mut Executor, _globals: &mut Globals
 
 // error handling
 
+#[cfg(target_arch = "x86_64")]
 pub(super) extern "C" fn panic(_: &mut Executor, _: &mut Globals) {
     panic!("panic in jit code.");
 }
 
+#[cfg(target_arch = "x86_64")]
 pub(super) extern "C" fn err_divide_by_zero(vm: &mut Executor) {
     vm.err_divide_by_zero();
 }

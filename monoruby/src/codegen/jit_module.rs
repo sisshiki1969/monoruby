@@ -24,6 +24,7 @@ impl JitModule {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 pub(in crate::codegen) extern "C" fn unimplemented_inst(
     vm: &mut Executor,
     _: &mut Globals,
