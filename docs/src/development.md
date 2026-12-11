@@ -19,10 +19,9 @@ run time with `--no-jit`. (The old `jit` / `jit_x86` build cfgs and the
 
 | Feature | Effect |
 | --- | --- |
-| `emit-bc` | Dump bytecode to stderr (implies `dump-bc`, `dump-traceir`) |
-| `emit-asm` | Dump generated machine code to stderr (implies `dump-bc`, `dump-traceir`, `jit-log`) |
-| `emit-cfg` | Write each JIT-compiled function's control-flow graph to `.cfg/fid-<id>.dot` (implies `dump-bc`, `dump-traceir`) |
-| `dump-bc` | Enable the bytecode dumper |
+| `emit-bc` | Dump bytecode to stderr (implies `dump-traceir`) |
+| `emit-asm` | Dump generated machine code to stderr (implies `dump-traceir`, `jit-log`) |
+| `emit-cfg` | Write each JIT-compiled function's control-flow graph to `.cfg/fid-<id>.dot` (implies `dump-traceir`) |
 | `dump-traceir` | Enable the TraceIR dumper |
 | `dump-require` | Log `require` / `load` file resolution |
 
@@ -32,7 +31,7 @@ run time with `--no-jit`. (The old `jit` / `jit_x86` build cfgs and the
 | --- | --- |
 | `jit-log` | Log JIT compilation events |
 | `jit-debug` | Detailed JIT debug output (implies `dump-traceir`) |
-| `deopt` | Log deoptimizations (implies `jit-log`, `dump-bc`, `dump-traceir`) |
+| `deopt` | Log deoptimizations (implies `jit-log`, `dump-traceir`) |
 | `chain-deopt-log` | Trace every chain-deopt escalation to stderr. Deliberately **not** implied by `deopt` / `profile`: it fires hundreds of thousands of times per activerecord iteration and once wrote 160 MB of stderr in five iterations |
 | `profile` | Collect deopt / recompile statistics (implies `dump-traceir` for the deopt-site table, but not the bytecode dumps) |
 | `perf` | Emit perf-compatible symbol maps so JIT frames get names |

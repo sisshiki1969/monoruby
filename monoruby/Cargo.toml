@@ -25,13 +25,12 @@ path = "tests/integration.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-dump-bc = []
 dump-traceir = []
-emit-asm = ["dump-bc", "dump-traceir", "jit-log"]
-emit-bc = ["dump-bc", "dump-traceir"]
+emit-asm = ["dump-traceir", "jit-log"]
+emit-bc = ["dump-traceir"]
 jit-log = []
 jit-debug = ["dump-traceir"]
-deopt = ["jit-log", "dump-bc", "dump-traceir"]
+deopt = ["jit-log", "dump-traceir"]
 gc-log = []
 gc-debug = []
 gc-stress = []
@@ -51,7 +50,7 @@ stress-spill-pool = []
 # ever climb. Off by default until benchmarked on both architectures.
 fixpoint-join = []
 # Counters only: `profile` needs `TraceIr::format` for its deopt-site table,
-# not the bytecode dumps `dump-bc` brings.
+# not the bytecode dumps `emit-bc` brings.
 profile = ["dump-traceir"]
 # Trace every chain-deopt escalation to stderr. Opt-in, and deliberately not
 # implied by `deopt` / `profile`: escalation is a per-side-exit runtime
@@ -82,21 +81,7 @@ prof = ["dep:backtrace"]
 # build against CRuby would silently agree. Nothing else should use it: such
 # a build reads and writes cells CRuby does not have.
 no-cjk-tables = []
-# §5 Layer-② extraction: stage-1 *placement shadow*. Records, in emission order,
-# every physical FP placement that ③ commits (one entry per `PhysMap::resolve`),
-# producing a per-`jit_compile` fingerprint of the FPReg→FPRegLoc lowering. The
-# P2/P3 separation (① virtual-reg assignment vs ② physical allocation) is gated
-# on this fingerprint staying byte-identical between the baseline greedy
-# allocator and the separated ②. Default-off; zero cost in shipping builds.
-shadow-placement = []
-# §5 Layer-② extraction, step P2: relocate the physical FP-placement *policy*
-# (pool-vs-spill) out of ③ (`PhysMap::resolve`) into an explicit ②
-# (`codegen::phys_alloc`) table-backed function, leaving ③ policy-free (look up
-# the virtual fpr's physical slot, apply the frame base). Byte-identical to the
-# formula it replaces (verified via `shadow-placement` digests); the seam where
-# P4's loop-aware allocator swaps in. Default-off until the M1 A/B gate clears.
-phys-table = []
-emit-cfg = ["dump-bc", "dump-traceir", "dep:html-escape"]
+emit-cfg = ["dump-traceir", "dep:html-escape"]
 dump-require = []
 
 # Which C library each extension that carries one is built against.

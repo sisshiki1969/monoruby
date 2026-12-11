@@ -506,9 +506,11 @@ impl<'a> BytecodeGen<'a> {
             | NodeKind::SingletonClassDef { .. }
             | NodeKind::Redo
             | NodeKind::Retry
+            | NodeKind::AliasGlobalVar(..)
             | NodeKind::DiscardLhs => {}
             NodeKind::CompStmt(nodes)
-            | NodeKind::InterporatedString(nodes)
+            | NodeKind::UndefMethod(nodes)
+            | NodeKind::InterpolatedString(nodes)
             | NodeKind::Array(nodes, ..)
             | NodeKind::RegExp(nodes, ..) => {
                 nodes.iter_mut().for_each(|n| self.level_down(n, level));
@@ -549,9 +551,6 @@ impl<'a> BytecodeGen<'a> {
                 if let Some(n2) = n2 {
                     self.level_down(n2, level);
                 }
-            }
-            NodeKind::UndefMethod(deref!(n1)) => {
-                self.level_down(n1, level);
             }
             NodeKind::If {
                 cond: n1,

@@ -310,17 +310,13 @@ impl PhysMap {
     ///
     /// Resolve a virtual FP register to its physical location.
     ///
-    /// ③ is **policy-free**: it asks ② ([`phys_alloc::slot`], feature
-    /// `phys-table`) for the virtual fpr's frame-independent physical slot, then
-    /// applies this frame's `base_stack_offset` to turn a spill-slot index into a
-    /// concrete `[rbp/x29 - off]`. Without the feature it falls back to the
-    /// historical inline formula (byte-identical).
+    /// ③ is **policy-free**: it takes the virtual fpr's frame-independent
+    /// physical slot from [`physical_slot`], then applies this frame's
+    /// `base_stack_offset` to turn a spill-slot index into a concrete
+    /// `[rbp/x29 - off]`.
     ///
     pub(crate) fn resolve(&self, reg: FPReg) -> FPRegLoc {
-        let loc = self.apply_base(physical_slot(reg));
-        #[cfg(feature = "shadow-placement")]
-        placement_shadow::record(loc);
-        loc
+        self.apply_base(physical_slot(reg))
     }
 
     ///
@@ -343,7 +339,7 @@ impl PhysMap {
 /// A *frame-independent* physical placement for a virtual FP register: either a
 /// physical `xmm` register, or the `n`-th f64 spill slot (turned into a concrete
 /// `base`-relative offset by [`PhysMap::apply_base`]). This is the unit ②
-/// ([`phys_alloc`]) assigns; ③ ([`PhysMap::resolve`]) only applies the frame base.
+/// ([`physical_slot`]) assigns; ③ ([`PhysMap::resolve`]) only applies the frame base.
 ///
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PhysSlot {
@@ -352,70 +348,17 @@ pub(crate) enum PhysSlot {
 }
 
 ///
-/// ② physical-placement policy for a virtual fpr (P2). With feature `phys-table`
-/// this routes through the explicit table in [`phys_alloc`]; otherwise it is the
-/// inline pool-vs-spill formula. Both are byte-identical: id `< PHYS_FPR_POOL` →
+/// ② physical-placement policy for a virtual fpr: id `< PHYS_FPR_POOL` →
 /// `xmm{id+2}`, else spill-slot `id - PHYS_FPR_POOL`.
 ///
 #[inline]
 fn physical_slot(reg: FPReg) -> PhysSlot {
-    #[cfg(feature = "phys-table")]
-    {
-        phys_alloc::slot(reg.0)
+    let i = reg.0;
+    if i < PHYS_FPR_POOL {
+        PhysSlot::Xmm(i as u64 + 2)
+    } else {
+        PhysSlot::Spill(i - PHYS_FPR_POOL)
     }
-    #[cfg(not(feature = "phys-table"))]
-    {
-        phys_alloc::policy(reg.0)
-    }
-}
-
-///
-/// **②** — the physical FP-register allocation policy, extracted out of ③ (P2,
-/// §25). [`policy`] is the placement rule formerly hardcoded in
-/// `PhysMap::resolve`; with feature `phys-table` it is memoised into an explicit
-/// per-compilation table ([`slot`]) — the seam where P4's loop-aware allocator
-/// later installs a non-formula assignment, leaving ③ untouched.
-///
-mod phys_alloc {
-    use super::{PHYS_FPR_POOL, PhysSlot};
-
-    ///
-    /// The placement rule: virtual fpr `i` → its frame-independent physical slot.
-    ///
-    pub(super) fn policy(i: usize) -> PhysSlot {
-        if i < PHYS_FPR_POOL {
-            PhysSlot::Xmm(i as u64 + 2)
-        } else {
-            PhysSlot::Spill(i - PHYS_FPR_POOL)
-        }
-    }
-
-    #[cfg(feature = "phys-table")]
-    mod table {
-        use super::super::PhysSlot;
-        use std::cell::RefCell;
-
-        thread_local! {
-            /// ②'s explicit placement table, grown lazily by [`super::slot`]. The
-            /// formula part is frame-independent, so a single table serves a whole
-            /// compilation (and beyond — the policy is deterministic).
-            static TABLE: RefCell<Vec<PhysSlot>> = const { RefCell::new(Vec::new()) };
-        }
-
-        pub(in super::super) fn slot(i: usize) -> PhysSlot {
-            TABLE.with(|t| {
-                let mut t = t.borrow_mut();
-                while t.len() <= i {
-                    let n = t.len();
-                    t.push(super::policy(n));
-                }
-                t[i]
-            })
-        }
-    }
-
-    #[cfg(feature = "phys-table")]
-    pub(super) use table::slot;
 }
 
 ///
@@ -430,81 +373,6 @@ mod phys_alloc {
 pub(super) enum FPRegLoc {
     Xmm(u64),
     Spill(i32),
-}
-
-///
-/// Stage-1 *placement shadow* (feature `shadow-placement`, off by default).
-///
-/// Records, in emission order, every physical FP placement that ③ commits — one
-/// entry per [`PhysMap::resolve`] call. A `begin`/`take` bracket around a
-/// `jit_compile` yields a `Vec<FPRegLoc>` fingerprint of that compilation's
-/// FPReg→FPRegLoc lowering. This is the oracle for the P2/P3 separation: the
-/// fingerprint produced by the baseline greedy allocator and by the separated ②
-/// must be byte-identical (`Vec` equality). Recording lives behind the single
-/// `resolve` chokepoint, so it captures *exactly* what the backends emit, on
-/// both arches, with zero plumbing.
-///
-#[cfg(feature = "shadow-placement")]
-pub(crate) mod placement_shadow {
-    use super::FPRegLoc;
-    use std::cell::RefCell;
-
-    thread_local! {
-        static SHADOW: RefCell<Option<Vec<FPRegLoc>>> = const { RefCell::new(None) };
-    }
-
-    ///
-    /// Start recording the ordered placement fingerprint. Pairs with [`take`].
-    ///
-    pub(crate) fn begin() {
-        SHADOW.with(|s| *s.borrow_mut() = Some(Vec::new()));
-    }
-
-    ///
-    /// Stop recording and return the fingerprint, or `None` if not recording.
-    ///
-    pub(crate) fn take() -> Option<Vec<FPRegLoc>> {
-        SHADOW.with(|s| s.borrow_mut().take())
-    }
-
-    ///
-    /// Append one placement to the active fingerprint (no-op when not recording).
-    ///
-    pub(crate) fn record(loc: FPRegLoc) {
-        SHADOW.with(|s| {
-            if let Some(log) = s.borrow_mut().as_mut() {
-                log.push(loc);
-            }
-        });
-    }
-
-    ///
-    /// Compact FNV-1a-64 digest of a placement fingerprint, for per-compilation
-    /// A/B logging (a full `Vec<FPRegLoc>` is unwieldy in stderr; the digest
-    /// diverges iff any placement diverges, which is all the P3 gate needs).
-    ///
-    pub(crate) fn digest(fp: &[FPRegLoc]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |x: u64| {
-            for b in x.to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        for loc in fp {
-            match *loc {
-                FPRegLoc::Xmm(x) => {
-                    mix(0);
-                    mix(x);
-                }
-                FPRegLoc::Spill(o) => {
-                    mix(1);
-                    mix(o as u64);
-                }
-            }
-        }
-        h
-    }
 }
 
 /// Emission-time placeholder for a class-version guard's imm32
@@ -2732,58 +2600,6 @@ mod tests {
                 FPRegLoc::Xmm(_) => panic!("spill id {id} should be a stack slot"),
             }
         }
-    }
-
-    // Stage-1 placement-shadow harness check: `begin`/`record`/`take` must
-    // capture the exact ordered sequence of `PhysMap::resolve` outputs, and two
-    // identical resolve passes must produce identical fingerprints (the
-    // determinism the P3 baseline-vs-② byte-compare relies on).
-    #[cfg(feature = "shadow-placement")]
-    #[test]
-    fn placement_shadow_fingerprint() {
-        let pm = PhysMap::new(256);
-        let regs = [
-            FPReg(0),
-            FPReg(3),
-            FPReg(PHYS_FPR_POOL),
-            FPReg(PHYS_FPR_POOL + 2),
-            FPReg(1),
-        ];
-        // Reference fingerprint computed without recording.
-        let reference: Vec<FPRegLoc> = regs.iter().map(|&r| pm.resolve(r)).collect();
-
-        placement_shadow::begin();
-        for &r in &regs {
-            let _ = pm.resolve(r);
-        }
-        let first = placement_shadow::take().expect("recording was active");
-        assert_eq!(first, reference, "fingerprint must match resolve order");
-
-        // Determinism: a second pass yields a byte-identical fingerprint.
-        placement_shadow::begin();
-        for &r in &regs {
-            let _ = pm.resolve(r);
-        }
-        let second = placement_shadow::take().unwrap();
-        assert_eq!(first, second, "placement fingerprint must be deterministic");
-
-        // After `take`, recording is off: `resolve` must not panic or capture.
-        let _ = pm.resolve(FPReg(0));
-        assert!(placement_shadow::take().is_none());
-
-        // Digest: stable for equal streams, order-sensitive (so a reordered
-        // placement — which would change ③'s machine code — is detected).
-        assert_eq!(
-            placement_shadow::digest(&first),
-            placement_shadow::digest(&second)
-        );
-        let mut reordered = reference.clone();
-        reordered.reverse();
-        assert_ne!(
-            placement_shadow::digest(&reference),
-            placement_shadow::digest(&reordered),
-            "digest must be order-sensitive"
-        );
     }
 
     #[test]

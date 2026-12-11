@@ -49,7 +49,7 @@ JIT code keeps no fixed accumulator register; `r15` is the VM tier's accumulator
 
 | Cargo feature | Output |
 | --- | --- |
-| `dump-bc` / `emit-bc` | bytecode |
+| `emit-bc` | bytecode |
 | `dump-traceir` | TraceIR |
 | `emit-asm` | generated assembly |
 | `emit-cfg` | control-flow graph per compiled function (DOT) |

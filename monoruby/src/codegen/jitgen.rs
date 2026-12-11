@@ -924,11 +924,6 @@ impl Codegen {
         // is atomic at one version). Cleared here so an earlier aborted
         // compile can't leak stale labels into this unit's list.
         self.unit_version_patch_sites.clear();
-        // Stage-1 placement shadow (§24): bracket the whole ③ emission (the
-        // `gen_machine_code` driver recurses into inlined callees, so one
-        // begin/take pair captures the entire compilation unit's FP placement).
-        #[cfg(feature = "shadow-placement")]
-        crate::codegen::placement_shadow::begin();
         self.gen_machine_code(
             frame.asm_info,
             store,
@@ -937,16 +932,6 @@ impl Codegen {
             class_version_label.clone(),
             (iseq_id, self_class, position),
         );
-        #[cfg(feature = "shadow-placement")]
-        if let Some(fp) = crate::codegen::placement_shadow::take() {
-            eprintln!(
-                "[shadow] iseq={:?} type={} n={} digest={:#018x}",
-                iseq_id,
-                if position.is_some() { "loop" } else { "entry" },
-                fp.len(),
-                crate::codegen::placement_shadow::digest(&fp),
-            );
-        }
         // x86 finalizes the freshly emitted code here (the old `gen_machine_code`
         // did this internally); aarch64's outer caller (`compile` /
         // `compile_partial` / `compile_patch`) finalizes after any trailing
