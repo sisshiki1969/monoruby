@@ -2782,6 +2782,19 @@ mod tests {
             r
         "##,
         );
+        // A reference (or any global) as a call argument inside `defined?`
+        // keeps the call's "method" answer when it is defined.
+        run_test(
+            r##"
+            r = []
+            /z/ =~ ""
+            $defined_arg_gvar = 1
+            r << [defined?(p($1)), defined?(p($&)), defined?(p($defined_arg_gvar)), defined?(p($defined_arg_none))]
+            "xaby" =~ /(a)(b)/
+            r << [defined?(p($1)), defined?(p($3)), defined?(p($&)), defined?(p($+))]
+            r
+        "##,
+        );
     }
 
     #[test]

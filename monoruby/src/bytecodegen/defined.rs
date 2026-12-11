@@ -413,15 +413,15 @@ impl<'a> BytecodeGen<'a> {
             }
             NodeKind::GlobalVar(name) => {
                 let name = self.ident(&name);
-                self.emit(BytecodeInst::DefinedGvar { dst: ret, name }, node.loc);
+                self.check_defined_gvar(name, nil_label, node.loc);
             }
             NodeKind::NthRef(Some(n)) => {
                 let name = self.ident(&format!("${n}"));
-                self.emit(BytecodeInst::DefinedGvar { dst: ret, name }, node.loc);
+                self.check_defined_gvar(name, nil_label, node.loc);
             }
             NodeKind::BackRef(c) => {
                 let name = self.ident(&format!("${c}"));
-                self.emit(BytecodeInst::DefinedGvar { dst: ret, name }, node.loc);
+                self.check_defined_gvar(name, nil_label, node.loc);
             }
             NodeKind::ClassVar(name) => {
                 let name = self.ident(&name);
@@ -433,6 +433,20 @@ impl<'a> BytecodeGen<'a> {
             _ => {}
         };
         Ok(())
+    }
+}
+
+impl<'a> BytecodeGen<'a> {
+    /// A global variable inside a `defined?` operand (e.g. the argument in
+    /// `defined?(p($x))`): jump to `nil_label` when it is undefined, and
+    /// otherwise leave the answer already in `ret` alone. `DefinedGvar`
+    /// writes "global-variable" or `nil`, so it gets a scratch register of
+    /// its own rather than `ret`.
+    fn check_defined_gvar(&mut self, name: IdentId, nil_label: Label, loc: Loc) {
+        let tmp: BcReg = self.push().into();
+        self.emit(BytecodeInst::DefinedGvar { dst: tmp, name }, loc);
+        self.emit(BytecodeInst::NilBr(tmp, nil_label), loc);
+        self.pop();
     }
 }
 
