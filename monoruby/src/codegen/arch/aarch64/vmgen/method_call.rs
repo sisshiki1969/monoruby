@@ -301,6 +301,12 @@ impl Codegen {
         // method is called straight from this frame, with no block frame
         // between (`yield_symbol_proc`).
             cbz x1, symbol;
+        );
+        // Forward an outer frame already moved to the heap to its live
+        // copy, as the x86-64 `vm_yield` does (`get_proc_data`). Clobbers
+        // X9-X11 only; X1 (the FuncId) survives.
+        self.a64_resolve_invalidated_outer(0);
+        monoasm_arm64!(&mut self.jit,
             mov x25, x0;  // X25 = outer (callee-saved across later calls)
         // get_func_data from func_id (X1) -> X15
             lsl x10, x1, #(32);

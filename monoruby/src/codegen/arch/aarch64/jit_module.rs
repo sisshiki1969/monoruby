@@ -13,6 +13,30 @@ use super::*;
 use monoasm_macro::monoasm_arm64;
 
 impl JitModule {
+    /// If the outer LFP in `x(reg)` points at a stack frame already promoted to
+    /// the heap (its Meta `kind` byte at `[lfp - 1]` has the `invalidated` bit
+    /// 0b1000 set), forward the pointer to the live heap copy stored in the
+    /// owning CFP's LFP slot (`[lfp + 8]`). Null `reg` (default ProcData on a
+    /// no-block error) is left as-is. Mirrors x86 `resolve_invalidated_outer`.
+    ///
+    /// ### destroy
+    /// - x9, x10, x11
+    pub(in crate::codegen) fn a64_resolve_invalidated_outer(&mut self, reg: u32) {
+        let skip = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            cbz x(reg), skip;             // null outer -> leave (error checked later)
+            sub x10, x(reg), #(1u32);
+            ldrb w9, [x10];               // Meta.kind byte
+            mov x11, (0b1000u64);
+            tst x9, x11;                  // invalidated bit?
+        );
+        self.jit.bcond_label(monoasm::Cond::Eq, &skip); // clear -> not promoted
+        monoasm_arm64!(&mut self.jit,
+            ldr x(reg), [x(reg), #(8u32)]; // forward to heap copy (cfp.lfp slot)
+            skip:
+        );
+    }
+
     /// Fetch the opcode and dispatch through the 256-entry table.
     ///
     /// x86: `movq r15,(table); movzxb rax,[r13+OPECODE]; addq r13,16;
