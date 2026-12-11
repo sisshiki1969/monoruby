@@ -98,6 +98,18 @@ impl<T> MonoVec<T> {
         }
     }
 
+    /// Grow to at least `min_len` slots, then take in the rest of the
+    /// buffer, whose capacity is a power of two. The extra slots are zero
+    /// (`None` for the ivar tables), and they let the next stores past the
+    /// old end find their slot in place: the JIT's heap-ivar fast paths
+    /// check the length, so a table grown one slot at a time sends every
+    /// new ivar of an object through the runtime call.
+    pub fn resize_to_capacity(&mut self, min_len: usize) {
+        self.resize(min_len);
+        let cap = self.buf.capacity();
+        self.resize(cap);
+    }
+
     fn extend(&mut self, n: usize) {
         self.reserve(n);
 
@@ -341,5 +353,26 @@ mod monovec_drop_tests {
             v.push(Owner(Box::new(1)));
         }
         assert_eq!(1, DROPPED.load(Ordering::SeqCst));
+    }
+
+    /// `resize_to_capacity` takes in the whole power-of-two buffer, and
+    /// the slots past the requested length read as unset.
+    #[test]
+    fn resize_to_capacity_fills_the_buffer() {
+        // A niche-optional element, as the ivar tables use: zero is `None`.
+        use std::num::NonZeroU64;
+        let three = NonZeroU64::new(3);
+        let mut v: MonoVec<Option<NonZeroU64>> = MonoVec::with_capacity(4);
+        v.resize_to_capacity(1);
+        assert_eq!(4, v.len());
+        assert!(v.iter().all(|s| s.is_none()));
+        v[3] = three;
+        v.resize_to_capacity(5);
+        assert_eq!(8, v.len());
+        assert_eq!(three, v[3]);
+        assert!(v[4..].iter().all(|s| s.is_none()));
+        // Already long enough: nothing changes.
+        v.resize_to_capacity(2);
+        assert_eq!(8, v.len());
     }
 }

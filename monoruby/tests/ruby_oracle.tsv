@@ -553,6 +553,7 @@
 12e11860c844ad3040338f5dbaac4d96	[RuntimeError, "stop", ["Object#spin", "Object#outer"]]	def spin(x, lim)\n          i = 0\n          while i < lim\n            i 
 12e99c84613123a5cb062c5fd0fbc38e	[-42, -42]	__a = [];__a << (a=42; b=-a);__a << (a=42; a; b=-a);__a
 12f4445fdce0953cbd5cbdad7cd45815	[[false, false, false], [2, 1, 2], 2, 2, 2, 2, false, 2, [false, false, 2], [true, true, 1, 1, 1], [false, 2]]	require "set"\n            a = "あ"\n            b = a.dup.force_encod
+12f7919b0188adfd57c02b6a5fa54c64	[[:@t1, :@t2, :@t3, :@t4, :@t5], [:@t1, :@t2, :@t3, :@t4, :@t5], 14, nil, 5, false]	def tag(o, n)\n          o.instance_variable_set(:@t1, n)\n          o.in
 12f9391c89c11935d8348e594acea735	[[10, 2, 3]]	class C\n          def f(a, b, c)\n            $res << [a, b, c]\n        
 130bd1a7f21b5653162bef9f08d80536	[9, nil, 3, 0]	__a = [];__a << ("blablabla".index("", 9));__a << ("blablabla".index("", 10));__
 130c3ca6bf8ec4fd7170e0e2e1fcd2af	[Complex, -6, -3, -11, 9, -6, (1/8), 8, -81, (1/512), "1/1", 9, 8]	__a = [];__a << (((-1) ** 0.5).class);__a << (p ~5);__a << (p ~5 + 3);__a << (a 
@@ -2305,6 +2306,7 @@
 55e0c5f6cdca1e7736c6f5a8ef3c31a9	[[[:a, 1], [:b, 2], [:a, 1], [:b, 2]], [[:a, 1], [:b, 2]], [[:a, 1], [:b, 2]]]	S = Struct.new(:a, :b)\n               s = S.new(1, 2)\n               r = []\n    
 55f0fc54d8a7b9fc5936d77ffe989680	true	File.absolute_path?("/tmp")
 56038da008a973f6fabe8d8e55d4ebe0	[:locked, true]	require 'fcntl'\n        DARWIN = RUBY_PLATFORM.include?("darwin")\n     
+5605ade5c1fbf9b10366eb7014134724	[[894, 9], [1495, 17], 5, [:@v1, :@v2, :@v3, :@v4, :@v5, :@v6, :@v7, :@v8, :@v9, :@v10, :@v11, :@v13, :@v14, :@v15, :@v16, :@v17], false, 7, 17]	class Wide\n          def initialize(n)\n            @v1 = n; @v2 = n; @v
 5625d0e94e4d1bc9b84e2742fce64c08	true	class Foo\n              def initialize\n                @a = 1\n     
 562f4d8b35d5fe503594b38617eafdc0	[[[:missing, :arrives]], [:defined], [[:missing, :arrives]]]	class Late\n          def method_missing(name, *args) = [:missing, name]
 56326ab031d4496ec9eae67d56e8d09b	["invalid value for Float(): \\"\\"", "invalid value for Float(): \\"nan\\"", "invalid value for Float(): \\"inf\\"", "invalid value for Float(): \\"10__10\\"", "invalid value for Float(): \\"_1.0\\"", "invalid value for Float(): \\"1.0_\\"", "invalid value for Float(): \\"0b1\\"", "invalid value for Float(): \\"10e10.5\\""]	__a = [];__a << (begin; Float(""); rescue ArgumentError => e; e.message; end);__
@@ -2606,6 +2608,7 @@
 618dbff5bb318c45c0cbcadad310f756	"pow 3"	class Foo\n              def **(other)\n                "pow #{other}
 618ecbb4360bccbc54f0229f14106586	[2, [1, 2, 3], [true, false, true], [1, 3], [false, true], [false, true], [1, 2, 3], [false, true, 0], [1, 2, 3], [1, 2, 3], [2, 3], [1], [1, 4], [true, false, true, false], [true, false, false], [1, 2, 3, 4], [1, 2], [4, 5], true, [2, 4, 6], [3, 3]]	__a = [];__a << (\n    s = Set.new\n    s.add(1)\n    s.add(2)\n    s.add(1)\n    s.s
 61999c6ea193c221146e7ca8536ca661	[1, 0, 7, 8, false, true, false, "File", true, true, "A", "B"]	require 'tmpdir'\n            f1 = File.join(Dir.tmpdir, "argf_t1_#{
+61afd3dbc81da6b0b9d7ec1b748a67b2	[["g99", [99], 108, nil, nil], ["g199", [199], 208, nil, nil], ["g299", [299], 308, nil, nil], [:@a, :@b, :@c, :@d, :@e, :@f, :@g, :@h, :@i, :@j], false, nil, [:@a, :@b, :@c, :@d, :@e, :@f, :@g, :@h, :@i, :@j, :@l], [:@a, :@b, :@c, :@d, :@e, :@f, :@g, :@h, :@i, :@j, :@l], :late]	class Node\n          attr_accessor :a, :b, :c, :d, :e, :f, :g, :h, :i, 
 61c0d3358404d8b3ec51225d2fe11ce4	ArgumentError	class Integer; def <=>(o); :OVERRIDDEN; end; end\n            begin\n
 61ca633bbddf6f3a3abdfcd1b7b2093d	[31, 32, 33, 34, true, false, 4]	def frameless(a) = a.max + a.size\n        def framed(a, b = 1) = a.max 
 61d6a9b0085afd6c0cbfefe4fc3fe618	[true, true, true, Hash]	klass = Class.new(Hash)\n            [\n              klass[].instanc
