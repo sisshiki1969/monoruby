@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-9794f837.js";
+            window.path_to_searchindex_js = "../searchindex-b0690d57.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -832,7 +832,10 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 アロケータ自身が外部バッファ量を追跡する:</p>
 <ul>
 <li><code>RurubyAlloc</code>(<code>#[global_allocator]</code>, <code>alloc.rs</code>)が <code>alloc</code>/<code>dealloc</code> で
-<code>MALLOC_AMOUNT</code> を増減。</li>
+<code>MALLOC_AMOUNT</code> を増減。実際の確保は既定で mimalloc に委ねる(<code>mimalloc</code>
+フィーチャ。既定フィーチャを外したビルドではシステムの malloc)。C API 層の
+<code>ruby_xmalloc</code> などは libc の <code>malloc</code>/<code>free</code> を直接呼ぶので、二つの
+アロケータの間でポインタは行き来しない。</li>
 <li><strong><code>MALLOC_TRACK_LIMIT = 64MB</code> 以上の確保は無視</strong>。これは JIT メモリ予約
 (monoasm が起動時に 3 × 256MB を確保)のような一過性インフラ確保を除外するため。
 無視すると閾値が GB 級に張り付き、通常の String/Array/Hash 成長で永遠に GC が

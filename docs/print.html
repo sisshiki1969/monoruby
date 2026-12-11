@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9794f837.js";
+            window.path_to_searchindex_js = "searchindex-b0690d57.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6122,7 +6122,10 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 アロケータ自身が外部バッファ量を追跡する:</p>
 <ul>
 <li><code>RurubyAlloc</code>(<code>#[global_allocator]</code>, <code>alloc.rs</code>)が <code>alloc</code>/<code>dealloc</code> で
-<code>MALLOC_AMOUNT</code> を増減。</li>
+<code>MALLOC_AMOUNT</code> を増減。実際の確保は既定で mimalloc に委ねる(<code>mimalloc</code>
+フィーチャ。既定フィーチャを外したビルドではシステムの malloc)。C API 層の
+<code>ruby_xmalloc</code> などは libc の <code>malloc</code>/<code>free</code> を直接呼ぶので、二つの
+アロケータの間でポインタは行き来しない。</li>
 <li><strong><code>MALLOC_TRACK_LIMIT = 64MB</code> 以上の確保は無視</strong>。これは JIT メモリ予約
 (monoasm が起動時に 3 × 256MB を確保)のような一過性インフラ確保を除外するため。
 無視すると閾値が GB 級に張り付き、通常の String/Array/Hash 成長で永遠に GC が
@@ -11583,9 +11586,11 @@ boxed 専用の入口を用意すれば数 ns 縮む見込み。</p>
 救えるワークロードは限られる。</p>
 <h3 id="46-rvalue-の中身のアロケータ別件だが-hash-に効く"><a class="header" href="#46-rvalue-の中身のアロケータ別件だが-hash-に効く">4.6 RValue の中身のアロケータ（別件だが Hash に効く）</a></h3>
 <p>boxed Hash の実体（インデックステーブルとエントリ Vec）は glibc malloc
-経由で、activerecord では malloc/free 系だけで 15 % を占める。<code>mimalloc</code>
-フィーチャの既定化 A/B は Hash に限らない話だが、Hash の生成・成長が多い
-ワークロードにはここが効く。</p>
+経由だった頃、activerecord では malloc/free 系だけで 15 % を占めていた。
+<code>mimalloc</code> フィーチャを既定にした（<code>doc/gc.md</code> §11）。2026-12-11 の
+ruby-bench（x86-64）では activerecord が 1.29 倍、psych-load が 1.24 倍に
+なった。Hash に限らない話だが、Hash の生成・成長が多いワークロードには
+ここが効く。</p>
 <hr>
 <h2 id="5---eql--hash-の意味論"><a class="header" href="#5---eql--hash-の意味論">5. <code>==</code> / <code>eql?</code> / <code>hash</code> の意味論</a></h2>
 <ul>
