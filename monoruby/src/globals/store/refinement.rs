@@ -188,6 +188,7 @@ impl Store {
     /// one that does — is the untouched fast path, global method cache
     /// and all. Only a non-empty set walks the chain uncached.
     ///
+    #[inline]
     pub(crate) fn check_method_with_refinements(
         &self,
         class_id: ClassId,
@@ -218,7 +219,10 @@ impl Store {
         // its own; the unrefined path knows how to unify `TrueClass` and
         // `FalseClass` for it, and `Executor::find_method` retries with
         // the receiver's real class — which does walk the refined chain.
-        let Some(module) = self[class_id].try_get_module().filter(|_| !set.is_empty()) else {
+        if set.is_empty() {
+            return self.check_method_for_class_with_version(class_id, name, class_version);
+        }
+        let Some(module) = self[class_id].try_get_module() else {
             return self.check_method_for_class_with_version(class_id, name, class_version);
         };
         self.classes
