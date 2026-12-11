@@ -325,6 +325,18 @@ impl<'a> BytecodeGen<'a> {
                 let name = self.ident(&name);
                 self.emit_load_gvar(dst.into(), name, loc);
             }
+            NodeKind::NthRef(Some(n)) => {
+                let name = self.ident(&format!("${n}"));
+                self.emit_load_gvar(dst.into(), name, loc);
+            }
+            NodeKind::NthRef(None) => {
+                let dst = self.get_reg(dst.into());
+                self.emit_nil(dst);
+            }
+            NodeKind::BackRef(c) => {
+                let name = self.ident(&format!("${c}"));
+                self.emit_load_gvar(dst.into(), name, loc);
+            }
             NodeKind::ClassVar(name) => {
                 let name = self.ident(&name);
                 self.emit_load_cvar(dst.into(), name, loc);
@@ -515,6 +527,8 @@ impl<'a> BytecodeGen<'a> {
             | NodeKind::InstanceVar(_)
             | NodeKind::ClassVar(_)
             | NodeKind::GlobalVar(_)
+            | NodeKind::NthRef(_)
+            | NodeKind::BackRef(_)
             | NodeKind::SourceEncoding => {
                 let ret = self.push().into();
                 self.gen_store_expr(ret, expr)?;
@@ -2738,6 +2752,47 @@ mod tests {
             end
             o = c.new
             [o.respond_to?(:a), o.respond_to?(:b), o.respond_to?(:cc), o.d]
+        "##,
+        );
+    }
+
+    #[test]
+    fn numbered_and_back_references() {
+        run_test(
+            r##"
+            r = []
+            /z/ =~ "" # no match: clears `$~` left by an earlier run
+            r << [$1, $&, defined?($1), defined?($&)]
+            "xaby" =~ /(a)(b)/
+            r << [$1, $2, $3, $&, $`, $', $+]
+            r << [defined?($1), defined?($3), defined?($&), defined?($+)]
+            r << $4294967296
+            r
+        "##,
+        );
+        // `defined?` on a call whose receiver is a reference, and on a
+        // reference too large for any group.
+        run_test(
+            r##"
+            r = []
+            /z/ =~ ""
+            r << [defined?($1.size), defined?($&.size), defined?($4294967296)]
+            "xaby" =~ /(a)(b)/
+            r << [defined?($1.size), defined?($3.size), defined?($&.size), defined?($+.size)]
+            r
+        "##,
+        );
+        // A reference (or any global) as a call argument inside `defined?`
+        // keeps the call's "method" answer when it is defined.
+        run_test(
+            r##"
+            r = []
+            /z/ =~ ""
+            $defined_arg_gvar = 1
+            r << [defined?(p($1)), defined?(p($&)), defined?(p($defined_arg_gvar)), defined?(p($defined_arg_none))]
+            "xaby" =~ /(a)(b)/
+            r << [defined?(p($1)), defined?(p($3)), defined?(p($&)), defined?(p($+))]
+            r
         "##,
         );
     }

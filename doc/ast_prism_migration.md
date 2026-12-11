@@ -35,13 +35,17 @@ prism の木を生かしたまま持つ仕組みはすでにあるので、そ�
 - `undef a, b, c` を `NodeKind::UndefMethod(Vec<Node>)` 一つにまとめた（以前は
   1 名ずつの `CompStmt`、空なら `Nil`）。
 
-### 第 2 段: 特殊グローバル変数
+### 第 2 段（実施済み）: 番号付き参照と後方参照
 
-`$1`〜`$n` と `$~ $& $' $` $+` は現在 `GlobalVar("$1")` のような文字列で表し、
-実行時に名前で振り分けている。prism の `NumberedReferenceReadNode` /
-`BackReferenceReadNode` に対応する `NthRef(u32)` / `BackRef(kind)` を作り、
-bytecodegen で直接専用命令（または専用の実行時呼び出し）に落とす。
-文字列比較が消え、JIT からも種類が見えるようになる。
+- prism の `NumberedReferenceReadNode` / `BackReferenceReadNode` に合わせて
+  `NodeKind::NthRef(Option<u32>)`（`$1`, `$2`, ...）と `NodeKind::BackRef(char)`
+  （`$&`, `` $` ``, `$'`, `$+`）を作った。以前はどちらも `GlobalVar("$1")` の文字列だった。
+  `None` は捕獲グループの番号として大きすぎる参照で、常に `nil` を読む。
+- `$~` は prism でも通常のグローバル変数（`GlobalVariableReadNode`）なので `GlobalVar` のまま。
+- bytecodegen は今のところ、これらを従来と同じ名前の `LoadGvar` / `DefinedGvar` に落とす。
+  実行時は `$1`〜`$9` などをフック付きのグローバル変数として名前で引いている。
+  専用命令にして実行時の名前引きをなくすのは、x86_64 と aarch64 の両方の
+  VM と JIT に手を入れる別の作業として残す。
 
 ### 第 3 段: 文字列・シンボル系
 

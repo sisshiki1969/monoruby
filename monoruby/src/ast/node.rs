@@ -66,6 +66,12 @@ pub enum NodeKind {
     SourceEncoding,
     InstanceVar(String),
     GlobalVar(String),
+    /// `$1`, `$2`, ... (prism's `NumberedReferenceReadNode`). `None` is a
+    /// reference too large for any capture group, which always reads `nil`.
+    NthRef(Option<u32>),
+    /// `$&`, `` $` ``, `$'`, `$+` (prism's `BackReferenceReadNode`): the
+    /// character after the `$`.
+    BackRef(char),
     ClassVar(String),
     /// Boxed: see [`ConstInfo`]. Inline it and every one of the hundred
     /// `NodeKind`s grows to its width.
