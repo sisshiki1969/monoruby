@@ -273,12 +273,10 @@ impl JitModule {
     /// Block invoker. AAPCS64 in: x0 exec, x1 globals, x2 &ProcData,
     /// x3 self (dummy unless `with_self`), x4 args, x5 len, x6 kw.
     /// `self` for a plain block comes from the captured outer frame.
-    /// TODO(aarch64): resolve_invalidated_outer (heap-promoted outer frames).
     /// Set up the callee block frame from a `&ProcData` in x2 (self in x3 when
     /// `with_self`). Produces fdata in X9 and meta in X14, and writes self /
     /// outer / block / svar / meta into the new frame. Shared by the
     /// block and fiber invokers.
-    /// TODO(aarch64): resolve_invalidated_outer (heap-promoted outer frames).
     pub(in crate::codegen) fn a64_block_frame_setup(&mut self, with_self: bool) {
         let fdata = X9;
         if with_self {
@@ -304,6 +302,14 @@ impl JitModule {
             ldr x3, [x2, #(runtime::PROCDATA_OUTER as u32)];  // X3 = outer lfp
             ldr w2, [x2, #(runtime::PROCDATA_FUNCID as u32)];  // X2 = func_id
         );
+        // ProcData.outer may have been cached while the owner frame was
+        // still on the stack (a native iterator fetches the ProcData once,
+        // then invokes it per element) and been invalidated since by
+        // `move_frame_to_heap`, e.g. by a `proc { }` the block made on its
+        // first run. Forward to the heap copy so every run sees the live
+        // outer. Twin of the x86-64 `invoker_frame_setup`. Clobbers X9-X11,
+        // which hold nothing yet.
+        self.a64_resolve_invalidated_outer(3);
         self.a64_get_func_data_x2(); // fdata = X9 (clobbers X10, X11)
         let fb = X12;
         monoasm_arm64!(&mut self.jit,
