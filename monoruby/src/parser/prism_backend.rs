@@ -2496,14 +2496,13 @@ impl<'pr> Lowerer<'pr> {
             prism::Node::BackReferenceReadNode { .. } => {
                 // `$&`, `` $` ``, `$'`, `$+`.
                 let n = node.as_back_reference_read_node().unwrap();
+                // prism names one as `$` and a single character.
                 let name = self.constant_name(&n.name())?;
-                let mut chars = name.strip_prefix('$').unwrap_or(&name).chars();
-                let kind = match (chars.next(), chars.next()) {
-                    (Some(c), None) => NodeKind::BackRef(c),
-                    // Not a shape prism produces; keep the name as is.
-                    _ => NodeKind::GlobalVar(name),
-                };
-                Node { kind, loc }
+                let c = name.chars().nth(1).unwrap();
+                Node {
+                    kind: NodeKind::BackRef(c),
+                    loc,
+                }
             }
             prism::Node::SourceFileNode { .. } => {
                 // `__FILE__` — the source path inlined as a String

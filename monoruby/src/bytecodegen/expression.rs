@@ -2770,6 +2770,18 @@ mod tests {
             r
         "##,
         );
+        // `defined?` on a call whose receiver is a reference, and on a
+        // reference too large for any group.
+        run_test(
+            r##"
+            r = []
+            /z/ =~ ""
+            r << [defined?($1.size), defined?($&.size), defined?($4294967296)]
+            "xaby" =~ /(a)(b)/
+            r << [defined?($1.size), defined?($3.size), defined?($&.size), defined?($+.size)]
+            r
+        "##,
+        );
     }
 
     #[test]
