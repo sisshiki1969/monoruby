@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-978ad442.js";
+            window.path_to_searchindex_js = "../searchindex-9794f837.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -201,11 +201,17 @@ class for the whole run.</p>
 <tr><td><code>FLOAT</code></td><td>Float (flonum or heap)</td></tr>
 <tr><td><code>BOOL</code></td><td><code>true</code> / <code>false</code></td></tr>
 <tr><td><code>CLASS</code></td><td>an object of exactly one class, its id in bits 32..63</td></tr>
+<tr><td><code>CONST</code></td><td>one value: a Fixnum, <code>true</code> or <code>false</code> whose <code>Value</code> bits fit an <code>i32</code>, kept sign-extended in bits 32..63</td></tr>
 <tr><td><code>TOP</code></td><td>anything</td></tr>
 </tbody>
 </table>
 </div>
-<p>plus a nil bit. A state only widens: joining a second kind gives Top.</p>
+<p>plus a nil bit. A state only widens: joining a second kind gives Top.
+The first non-nil write of a value that fits gives <code>CONST</code> rather than
+<code>FIXNUM</code> / <code>BOOL</code>; a second, different value of the same kind widens it
+to that kind (<code>CONST(1)</code> + <code>2</code> = <code>FIXNUM</code>, <code>CONST(true)</code> + <code>false</code> =
+<code>BOOL</code>), and of another kind to Top. To everything that only asks for a
+class (typed loads, <code>mono_class</code>), <code>CONST</code> is <code>Integer</code> or <code>true|false</code>.</p>
 <p>The class is the object’s class at the time of the store (<code>Value::class</code>),
 so the instances of a singleton class have their own states.</p>
 <h2 id="where-stores-are-observed"><a class="header" href="#where-stores-are-observed">Where stores are observed</a></h2>
@@ -271,7 +277,7 @@ metaclass creation from disabling <code>Hash</code>, <code>Array</code> and <cod
 <p>A state with the nil bit and no kind (<code>IvarTy::is_nil_only</code>: <code>nil</code> was
 written, nothing else ever was) says more than a type: every instance of
 the class holds <code>nil</code> there, or has the slot unset, which reads as <code>nil</code>
-too. A load from such a slot (<code>JitContext::ivar_nil_only</code>, for <code>LoadIvar</code>
+too. A load from such a slot (<code>JitContext::ivar_const</code>, for <code>LoadIvar</code>
 on self and for an inlined <code>attr_reader</code>) is the constant <code>nil</code>: no memory
 access, and a branch on it (<code>if @monitor</code>) is folded away. It records the
 state and re-checks the class version under the same rule as a typed
@@ -279,6 +285,26 @@ load, so the first non-nil write recompiles the unit.</p>
 <p>A state that has seen nothing at all (<code>Empty</code> without the nil bit) is not
 folded: the <code>nil</code> that <code>initialize</code> writes first would only throw the unit
 away.</p>
+<h2 id="slots-that-only-ever-held-one-value"><a class="header" href="#slots-that-only-ever-held-one-value">Slots that only ever held one value</a></h2>
+<p>A <code>CONST</code> state without the nil bit (<code>Lee::Matrix</code>’s <code>@width = 75</code>,
+rubykon’s <code>@size = 19</code>, a flag that is always <code>false</code>) folds a load the
+same way (<code>JitContext::ivar_const</code>): the destination is the constant, so
+<code>y * @width + x</code> multiplies by an immediate and <code>if @flag</code> disappears.
+Unlike <code>nil</code>, the constant is not what an <em>unset</em> slot reads, and an
+instance can be seen before <code>initialize</code> wrote the slot (or after
+<code>remove_instance_variable</code>). So the load still reads the slot and checks
+it is set (<code>IvarUnset</code>: record <code>nil</code>, deoptimize) — only the value is not
+kept. The fold therefore pays where the constant feeds an operation or a
+branch, and is about even with a typed load where it is only passed on.
+For an inlined <code>attr_reader</code> the fold is limited to an inline slot, where
+an unset slot is a raw 0 in the object itself.</p>
+<p>A store check against a <code>CONST</code> state compares for equality, and
+registers a dependency (as a check against an empty state does): once
+the state has a second value, the check would call out on every write
+of it, so the unit is recompiled instead.</p>
+<p>A <code>CONST</code> state is a bet that stays true for the run. A slot that holds
+one value for a while and then another (a parser flag that is set late)
+costs one recompile of each unit that folded it.</p>
 <h2 id="stale-store-checks"><a class="header" href="#stale-store-checks">Stale store checks</a></h2>
 <p>A store check compiled against a monomorphic state is still correct after
 the state widens; it only takes the slow path more often. So a widening
@@ -288,7 +314,8 @@ replaces). Instead the slow path first reads the live state word
 (<code>ivar_ty::state_word</code>, a copy of the state at a fixed address) and accepts
 the value without the call if the state is now Top, or the value is nil
 and the state has the nil bit. Only a check compiled against an empty
-state registers a dependency, to be recompiled with a real one.</p>
+state, or a <code>CONST</code> one, registers a dependency, to be recompiled with a
+real one.</p>
 <h2 id="seeing-the-states"><a class="header" href="#seeing-the-states">Seeing the states</a></h2>
 <p>A build with <code>--features emit-asm</code> prints, next to each ivar load and
 store in the listing, the slot’s state as the compile saw it
