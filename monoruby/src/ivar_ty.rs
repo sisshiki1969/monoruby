@@ -116,6 +116,12 @@ impl IvarTy {
         self.tag() == Self::EMPTY
     }
 
+    /// `nil` was written and nothing else was: every instance holds `nil`
+    /// in this slot or has it unset, which reads as `nil` too.
+    pub(crate) fn is_nil_only(self) -> bool {
+        self.0 == Self::NIL_BIT
+    }
+
     #[inline]
     fn kind_of(val: Value) -> Kind {
         if let Some(rv) = val.try_rvalue() {

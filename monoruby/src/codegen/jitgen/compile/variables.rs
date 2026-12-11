@@ -12,6 +12,10 @@ impl<'a> JitContext<'a> {
         ivarid: IvarId,
     ) {
         assert!(!self_class.is_always_frozen());
+        if self.ivar_nil_only(state, ir, self_class, ivarid) {
+            state.def_C(dst, Value::nil());
+            return;
+        }
         let typed = self.ivar_ty_for_load(state, ir, self_class, ivarid);
         let guarded = typed.map_or(Guarded::Value, |(g, _)| g);
         // Allocate a pool register and load the ivar value straight into it (a
@@ -144,6 +148,31 @@ impl<'a> JitContext<'a> {
         }
         self.assume_ivar_ty(class, ivarid, ty);
         Some(typed)
+    }
+
+    /// Is ivar *ivarid* of every *class* instance `nil` (nothing but `nil`
+    /// ever written to it)? Then a load is the constant `nil` and needs no
+    /// memory access: the assumption is recorded like a typed load's, and
+    /// a later non-nil write recompiles the unit. A state that has never
+    /// seen even a `nil` is left alone, so that the first `nil` written
+    /// into it does not throw away the unit.
+    pub(super) fn ivar_nil_only(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        class: ClassId,
+        ivarid: IvarId,
+    ) -> bool {
+        let ty = crate::ivar_ty::ivar_ty(class, ivarid);
+        if !ty.is_nil_only() {
+            return false;
+        }
+        if !state.ivar_ty_guard() {
+            state.force_class_version_recheck();
+            self.guard_class_version(state, ir, true);
+        }
+        self.assume_ivar_ty(class, ivarid, ty);
+        true
     }
 
     fn assume_ivar_ty(&mut self, class: ClassId, ivarid: IvarId, ty: crate::ivar_ty::IvarTy) {

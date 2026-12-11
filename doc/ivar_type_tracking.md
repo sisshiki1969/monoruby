@@ -97,6 +97,21 @@ class no state has ever named cannot be in an ivar whose loads are typed
 by it, which keeps the startup singletons (`ENV`, `ARGV`, `main`) and
 metaclass creation from disabling `Hash`, `Array` and `Object`.
 
+## Slots that only ever held nil
+
+A state with the nil bit and no kind (`IvarTy::is_nil_only`: `nil` was
+written, nothing else ever was) says more than a type: every instance of
+the class holds `nil` there, or has the slot unset, which reads as `nil`
+too. A load from such a slot (`JitContext::ivar_nil_only`, for `LoadIvar`
+on self and for an inlined `attr_reader`) is the constant `nil`: no memory
+access, and a branch on it (`if @monitor`) is folded away. It records the
+state and re-checks the class version under the same rule as a typed
+load, so the first non-nil write recompiles the unit.
+
+A state that has seen nothing at all (`Empty` without the nil bit) is not
+folded: the `nil` that `initialize` writes first would only throw the unit
+away.
+
 ## Stale store checks
 
 A store check compiled against a monomorphic state is still correct after

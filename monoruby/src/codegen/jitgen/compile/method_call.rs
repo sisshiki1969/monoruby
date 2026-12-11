@@ -2265,6 +2265,11 @@ impl<'a> JitContext<'a> {
             } else {
                 return CompileResult::Recompile(RecompileReason::IvarIdNotFound);
             };
+            if dst.is_some() && self.ivar_nil_only(state, ir, recv_class.id(), ivarid) {
+                state.def_C(dst, Value::nil());
+                self.restore_unfrozen(dst);
+                return CompileResult::Continue;
+            }
             let is_object_ty = self.store[recv_class.id()].is_object_ty_instance();
             if is_object_ty && ivarid.is_inline() {
                 let typed = if dst.is_some() {
