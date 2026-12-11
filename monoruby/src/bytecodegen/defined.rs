@@ -430,7 +430,7 @@ fn defined_str(node: &Node) -> &'static str {
         | NodeKind::String(_)
         | NodeKind::Bytes(_)
         | NodeKind::EncodedString(..)
-        | NodeKind::InterporatedString(_)
+        | NodeKind::InterpolatedString(_)
         | NodeKind::RegExp(..)
         | NodeKind::Range { .. }
         | NodeKind::Hash { .. }
@@ -438,6 +438,7 @@ fn defined_str(node: &Node) -> &'static str {
         | NodeKind::Array(..)
         | NodeKind::Lambda(_)
         | NodeKind::AliasMethod(..)
+        | NodeKind::AliasGlobalVar(..)
         | NodeKind::UndefMethod(..)
         | NodeKind::If { .. }
         | NodeKind::While { .. }

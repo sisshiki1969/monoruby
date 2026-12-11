@@ -943,19 +943,18 @@ Modes via `MONORUBY_TEST_ORACLE`:
 
 | Feature             | Effect                                                                 |
 | ------------------- | ---------------------------------------------------------------------- |
-| `dump-bc`           | Dump bytecode to stderr                                                |
 | `dump-traceir`      | Dump TraceIR to stderr                                                 |
-| `emit-asm`          | Dump generated assembly (implies `dump-bc`, `dump-traceir`, `jit-log`) |
-| `emit-bc`           | Emit bytecode (implies `dump-bc`, `dump-traceir`)                      |
-| `emit-cfg`          | Emit CFG in DOT format (implies `dump-bc`, `dump-traceir`)             |
+| `emit-asm`          | Dump generated assembly (implies `dump-traceir`, `jit-log`)            |
+| `emit-bc`           | Dump bytecode to stderr (implies `dump-traceir`)                       |
+| `emit-cfg`          | Emit CFG in DOT format (implies `dump-traceir`)                        |
 | `jit-log`           | Log JIT compilation events                                             |
 | `jit-debug`         | Detailed JIT debug output (implies `dump-traceir`)                     |
-| `deopt`             | Log deoptimizations (implies `jit-log`, `dump-bc`, `dump-traceir`)     |
+| `deopt`             | Log deoptimizations (implies `jit-log`, `dump-traceir`)                |
 | `gc-log`            | Log GC statistics at exit                                              |
 | `gc-debug`          | GC debug assertions                                                    |
 | `gc-stress`         | Force a GC at every safepoint, unconditionally (stress test)           |
 | `stress-spill-pool` | Shrink `PHYS_FPR_POOL` to 2 to stress the FP-register spill paths      |
-| `profile`           | Collect deopt/recompile statistics (implies `dump-bc`, `dump-traceir`) |
+| `profile`           | Collect deopt/recompile statistics (implies `dump-traceir`)            |
 | `perf`              | Emit perf-compatible symbol maps                                       |
 | `prof`              | Built-in profiler, selected by `MONORUBY_PROF=cpu,alloc,malloc`; `MONORUBY_PROF_OUT=PREFIX` also writes `PREFIX.html`, a self-contained viewer (`doc/profiler.md`) |
 | `dump-require`      | Log `require`/`load` file resolution                                   |

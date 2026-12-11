@@ -185,10 +185,6 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(ARRAY_CLASS, "sort_by!", sort_by_, 0);
     globals.define_builtin_func(ARRAY_CLASS, "sort_by", sort_by, 0);
     globals.define_builtin_func(ARRAY_CLASS, "group_by", group_by, 0);
-    //globals.define_builtin_func(ARRAY_CLASS, "each", each, 0);
-    //globals.define_builtin_func(ARRAY_CLASS, "each_with_index", each_with_index, 0);
-    //globals.define_builtin_funcs(ARRAY_CLASS, "map", &["collect"], map, 0);
-    //globals.define_builtin_funcs(ARRAY_CLASS, "map!", &["collect!"], map_, 0);
     // `all?` / `any?` / `find` / `detect` are Ruby (builtins/array.rb);
     // the block-less, pattern-less `any?` / `all?` come here.
     globals.define_private_builtin_func(ARRAY_CLASS, "__any_truthy?", any_truthy, 0);
@@ -4036,83 +4032,6 @@ fn group_by_inner(
     Ok(())
 }
 
-/*///
-/// ### Array#each
-///
-/// - each -> Enumerator
-/// - each {|item| .... } -> self
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/each.html]
-#[monoruby_builtin]
-fn each(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ary = lfp.self_val().as_array();
-    if let Some(bh) = lfp.block() {
-        vm.invoke_block_iter1(globals, bh, ary.iter().cloned())?;
-        Ok(ary.into())
-    } else {
-        vm.generate_enumerator(IdentId::EACH, lfp.self_val(), vec![])
-    }
-}*/
-
-/*///
-/// ### Enumerable#each_with_index
-///
-/// - each_with_index([NOT SUPPORTED]*args) -> Enumerator
-/// - each_with_index([NOT SUPPORTED]*args) {|item, index| ... } -> self
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/each_with_index.html]
-#[monoruby_builtin]
-fn each_with_index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ary = lfp.self_val().as_array();
-    if let Some(bh) = lfp.block() {
-        vm.invoke_block_iter_with_index1(globals, bh, ary.iter().cloned())?;
-        Ok(ary.into())
-    } else {
-        vm.generate_enumerator(IdentId::get_id("each_with_index"), lfp.self_val(), vec![])
-    }
-}*/
-
-/*/// ### Array#map
-///
-/// - map {|item| ... } -> [object]
-/// - map -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/collect.html]
-#[monoruby_builtin]
-fn map(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ary = lfp.self_val().as_array();
-    let size_hint = ary.len();
-    let iter = ary.iter().cloned();
-    if let Some(bh) = lfp.block() {
-        vm.invoke_block_map1(globals, bh, iter, size_hint)
-    } else {
-        let id = IdentId::get_id("map");
-        vm.generate_enumerator(id, lfp.self_val(), vec![])
-    }
-}*/
-
-/*/// ### Array#map!
-///
-/// - collect! {|item| ..} -> self
-/// - map! {|item| ..} -> self
-/// - collect! -> Enumerator
-/// - map! -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/collect=21.html]
-#[monoruby_builtin]
-fn map_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ary = lfp.self_val().as_array();
-    let size_hint = ary.len();
-    let iter = ary.iter().cloned();
-    if let Some(bh) = lfp.block() {
-        let mut res = vm.invoke_block_map1(globals, bh, iter, size_hint)?;
-        RValue::swap_kind(lfp.self_val().rvalue_mut(), res.rvalue_mut());
-        Ok(lfp.self_val())
-    } else {
-        let id = IdentId::get_id("map!");
-        vm.generate_enumerator(id, lfp.self_val(), vec![])
-    }
-}*/
 
 ///
 /// `Array#__any_truthy?` (internal): `any?` without a block or a pattern.

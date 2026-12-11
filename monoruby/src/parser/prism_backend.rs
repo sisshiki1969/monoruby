@@ -1577,11 +1577,11 @@ impl<'pr> Lowerer<'pr> {
             prism::Node::InterpolatedXStringNode { .. } => {
                 // `` `echo #{x}` `` — same `Command(...)` wrapper as
                 // the static form, but the inner node is an
-                // `InterporatedString` (note ruruby's misspelling).
+                // `InterpolatedString`.
                 let n = node.as_interpolated_x_string_node().unwrap();
                 let parts = self.lower_interp_parts(n.parts())?;
                 let inner = Node {
-                    kind: NodeKind::InterporatedString(parts),
+                    kind: NodeKind::InterpolatedString(parts),
                     loc,
                 };
                 Node {
@@ -1605,12 +1605,12 @@ impl<'pr> Lowerer<'pr> {
             }
             prism::Node::InterpolatedSymbolNode { .. } => {
                 // ruruby has no dedicated InterpolatedSymbol variant —
-                // it desugars `:"foo#{x}"` to `(InterporatedString
+                // it desugars `:"foo#{x}"` to `(InterpolatedString
                 // ["foo", x]).to_sym`. Match that.
                 let n = node.as_interpolated_symbol_node().unwrap();
                 let parts = self.lower_interp_parts(n.parts())?;
                 let inner = Node {
-                    kind: NodeKind::InterporatedString(parts),
+                    kind: NodeKind::InterpolatedString(parts),
                     loc,
                 };
                 Node {
@@ -2274,46 +2274,27 @@ impl<'pr> Lowerer<'pr> {
                 }
             }
             prism::Node::AliasGlobalVariableNode { .. } => {
-                // `alias $foo $bar` — ruruby reuses `AliasMethod` and
-                // expects its operands to be `Symbol("$foo") /
-                // Symbol("$bar")`; bytecodegen pattern-matches on the
-                // `$` prefix to emit `AliasGvar` instead of
-                // `AliasMethod`. Convert the Prism
-                // `GlobalVariableReadNode`s accordingly.
+                // `alias $foo $bar` — its own node, so that a method alias
+                // whose symbols merely start with `$` (`alias :$a :$b`)
+                // stays a method alias.
                 let n = node.as_alias_global_variable_node().unwrap();
-                let new_name = global_var_alias_target(&n.new_name())?;
-                let old_name = global_var_alias_target(&n.old_name())?;
+                let new_name = global_var_alias_name(&n.new_name())?;
+                let old_name = global_var_alias_name(&n.old_name())?;
                 Node {
-                    kind: NodeKind::AliasMethod(Box::new(new_name), Box::new(old_name)),
+                    kind: NodeKind::AliasGlobalVar(new_name, old_name),
                     loc,
                 }
             }
             prism::Node::UndefNode { .. } => {
                 let n = node.as_undef_node().unwrap();
-                // ruruby's `UndefMethod(Box<Node>)` only carries a
-                // single name; Prism's UndefNode can list multiple
-                // (`undef foo, bar`). Wrap each in its own UndefMethod
-                // and emit them as a CompStmt so bytecodegen sees
-                // them in source order.
-                let mut nodes: Vec<Node> = Vec::new();
-                for name in n.names().iter() {
-                    let lowered = self.lower_node(&name)?;
-                    let inner_loc = lowered.loc;
-                    nodes.push(Node {
-                        kind: NodeKind::UndefMethod(Box::new(lowered)),
-                        loc: inner_loc,
-                    });
-                }
-                match nodes.len() {
-                    0 => Node {
-                        kind: NodeKind::Nil,
-                        loc,
-                    },
-                    1 => nodes.pop().unwrap(),
-                    _ => Node {
-                        kind: NodeKind::CompStmt(nodes),
-                        loc,
-                    },
+                let names = n
+                    .names()
+                    .iter()
+                    .map(|name| self.lower_node(&name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Node {
+                    kind: NodeKind::UndefMethod(names),
+                    loc,
                 }
             }
             prism::Node::CaseNode { .. } => {
@@ -3577,7 +3558,7 @@ impl<'pr> Lowerer<'pr> {
         })
     }
 
-    /// `"foo #{expr} bar #@x"` -> `InterporatedString([String("foo "),
+    /// `"foo #{expr} bar #@x"` -> `InterpolatedString([String("foo "),
     /// <expr>, String(" bar "), InstanceVar("@x")])`. ruruby drops
     /// embed wrappers entirely: a single-statement `#{...}` inlines
     /// the expression directly, multi-statement `#{a; b}` collapses
@@ -4821,7 +4802,7 @@ impl<'pr> Lowerer<'pr> {
             });
         }
         Ok(Node {
-            kind: NodeKind::InterporatedString(parts),
+            kind: NodeKind::InterpolatedString(parts),
             loc,
         })
     }
@@ -6867,19 +6848,11 @@ fn symbol_name(bytes: &[u8]) -> IdentName {
     }
 }
 
-/// Convert a Prism global-variable reference (the kind that appears
-/// on either side of `alias $foo $bar`) into the
-/// `Symbol("$foo")`-shape ruruby uses for `NodeKind::AliasMethod`
-/// operands, including the `$`/`$1`/`$~` etc. prefixes that
-/// bytecodegen later pattern-matches to pick `AliasGvar`.
-fn global_var_alias_target(node: &prism::Node<'_>) -> Result<Node, MonorubyErr> {
-    let loc = location_to_loc(&node.location());
-    let bytes = node.location().as_slice();
-    match std::str::from_utf8(bytes) {
-        Ok(s) => Ok(Node {
-            kind: NodeKind::Symbol(IdentName::Utf8(s.to_owned())),
-            loc,
-        }),
+/// The name of one side of `alias $foo $bar`, as spelled in the source
+/// with its sigil (`$foo`, `$1`, `$~` ...), for `NodeKind::AliasGlobalVar`.
+fn global_var_alias_name(node: &prism::Node<'_>) -> Result<String, MonorubyErr> {
+    match std::str::from_utf8(node.location().as_slice()) {
+        Ok(s) => Ok(s.to_owned()),
         Err(_) => Err(MonorubyErr::fatal(
             "prism lowerer: non-utf8 global variable name",
         )),

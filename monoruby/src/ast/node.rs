@@ -35,7 +35,7 @@ pub enum NodeKind {
     /// `"UTF-8"` or `"ASCII-8BIT"`, lowercased aliases also accepted
     /// by the consumer.
     EncodedString(Vec<u8>, &'static str),
-    InterporatedString(Vec<Node>),
+    InterpolatedString(Vec<Node>),
     Command(Box<Node>),
     /// A symbol literal's name as the source spelled it: UTF-8 text, or
     /// the raw bytes of a non-UTF-8 source (`:\x87]` in Windows-31J),
@@ -152,8 +152,15 @@ pub enum NodeKind {
 
     Defined(Box<Node>),
     Super(Option<Box<ArgList>>),
+    /// `alias new old` for methods: each operand is a `Symbol` or a
+    /// dynamic symbol expression.
     AliasMethod(Box<Node>, Box<Node>), // (new_method, old_method)
-    UndefMethod(Box<Node>),            // (new_method, old_method)
+    /// `alias $new $old` (prism's `AliasGlobalVariableNode`): both names
+    /// as spelled, sigil included (`"$new"`, `"$1"`).
+    AliasGlobalVar(String, String), // (new_gvar, old_gvar)
+    /// `undef a, b, ...` (prism's `UndefNode`): the names in source order,
+    /// each a `Symbol` or a dynamic symbol expression.
+    UndefMethod(Vec<Node>),
     DiscardLhs,
 }
 

@@ -1045,7 +1045,7 @@ impl<'a> BytecodeGen<'a> {
                 self.gen_singleton_class_def(singleton, info, use_mode, loc)?;
                 return Ok(());
             }
-            NodeKind::InterporatedString(nodes) => {
+            NodeKind::InterpolatedString(nodes) => {
                 // The operand list follows CRuby's prism compiler
                 // (`pm_interpolated_node_compile` + the `concatstrings`
                 // peephole), since what `rb_str_concat_literals` answers
@@ -1136,88 +1136,51 @@ impl<'a> BytecodeGen<'a> {
                 return Ok(());
             }
             NodeKind::AliasMethod(deref!(new), deref!(old)) => {
-                if let (NodeKind::Symbol(new_name), NodeKind::Symbol(old_name)) =
-                    (&new.kind, &old.kind)
-                {
-                    if let (Some(new_name), Some(old_name)) = (new_name.as_str(), old_name.as_str())
-                        && new_name.starts_with('$')
-                        && old_name.starts_with('$')
-                    {
-                        // Global variable alias: resolve names at compile
-                        // time and emit a dedicated AliasGvar instruction.
-                        let new_id = self.ident(new_name);
-                        let old_id = self.ident(old_name);
-                        self.emit(
-                            BytecodeInst::AliasGvar {
-                                new: new_id,
-                                old: old_id,
-                            },
-                            loc,
-                        );
-                        self.push_nil();
-                        // fall through to use_mode handling at end of match
-                    } else {
-                        let new = self.push_expr(new)?;
-                        let old = self.push_expr(old)?;
-                        self.temp -= 2;
-                        self.emit(
-                            BytecodeInst::AliasMethod {
-                                new: new.into(),
-                                old: old.into(),
-                            },
-                            loc,
-                        );
-                        self.push_nil();
-                    }
-                } else {
-                    let new = self.push_expr(new)?;
-                    let old = self.push_expr(old)?;
-                    self.temp -= 2;
-                    self.emit(
-                        BytecodeInst::AliasMethod {
-                            new: new.into(),
-                            old: old.into(),
-                        },
-                        loc,
-                    );
-                    self.push_nil();
-                }
-                //match use_mode {
-                //    UseMode2::Ret => {
-                //        self.push_nil();
-                //        self.emit_ret(None)?;
-                //    }
-                //    UseMode2::NotUse => {}
-                //    UseMode2::Push => {
-                //        self.push_nil();
-                //    }
-                //    _ => unreachable!(),
-                //}
-                //return Ok(());
+                let new = self.push_expr(new)?;
+                let old = self.push_expr(old)?;
+                self.temp -= 2;
+                self.emit(
+                    BytecodeInst::AliasMethod {
+                        new: new.into(),
+                        old: old.into(),
+                    },
+                    loc,
+                );
+                self.push_nil();
             }
-            NodeKind::UndefMethod(deref!(undef)) => {
-                if let NodeKind::Symbol(name) = &undef.kind {
-                    let temp = self.temp;
-                    let undef = self.symbol_id(name);
-                    self.temp = temp;
-                    self.emit(BytecodeInst::UndefMethod { undef }, loc);
-                } else {
-                    // Dynamic name, e.g. `undef :"#{expr}"`. The static
-                    // `UndefMethod` instruction bakes in an `IdentId`, so
-                    // lower this to an implicit-self `undef_method(<expr>)`
-                    // call (Module#undef_method coerces String/Symbol),
-                    // matching CRuby. `undef` evaluates to nil, so discard
-                    // the call result and push nil like the static path.
-                    let arglist = ArgList::from_args(vec![undef]);
-                    self.gen_method_call(
-                        IdentId::get_id("undef_method"),
-                        None,
-                        arglist,
-                        false,
-                        false,
-                        UseMode2::NotUse,
-                        loc,
-                    )?;
+            NodeKind::AliasGlobalVar(new, old) => {
+                // Resolve both names at compile time.
+                let new = self.ident(&new);
+                let old = self.ident(&old);
+                self.emit(BytecodeInst::AliasGvar { new, old }, loc);
+                self.push_nil();
+            }
+            NodeKind::UndefMethod(names) => {
+                for undef in names {
+                    let undef_loc = undef.loc;
+                    if let NodeKind::Symbol(name) = &undef.kind {
+                        let temp = self.temp;
+                        let undef = self.symbol_id(name);
+                        self.temp = temp;
+                        self.emit(BytecodeInst::UndefMethod { undef }, undef_loc);
+                    } else {
+                        // Dynamic name, e.g. `undef :"#{expr}"`. The static
+                        // `UndefMethod` instruction bakes in an `IdentId`, so
+                        // lower this to an implicit-self `undef_method(<expr>)`
+                        // call (Module#undef_method coerces String/Symbol),
+                        // matching CRuby. The call's result is discarded:
+                        // `undef` evaluates to nil.
+                        let arglist = ArgList::from_args(vec![undef]);
+                        self.gen_method_call(
+                            IdentId::get_id("undef_method"),
+                            None,
+                            arglist,
+                            false,
+                            false,
+                            UseMode2::NotUse,
+                            undef_loc,
+                        )?;
+                    }
                 }
                 self.push_nil();
             }
@@ -2760,6 +2723,46 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn undef_several_names() {
+        // `undef a, b, :"#{c}"`: static and dynamic names, in source order.
+        run_test(
+            r##"
+            c = Class.new do
+              def a; 1; end
+              def b; 2; end
+              def cc; 3; end
+              def d; 4; end
+              undef a, b, :"#{'c' * 2}"
+            end
+            o = c.new
+            [o.respond_to?(:a), o.respond_to?(:b), o.respond_to?(:cc), o.d]
+        "##,
+        );
+    }
+
+    #[test]
+    fn alias_method_with_gvar_like_symbols() {
+        // A *method* alias whose symbols start with `$` is still a method
+        // alias; only `alias $new $old` aliases a global variable.
+        run_test(
+            r##"
+            c = Class.new do
+              define_method(:"$a") { 42 }
+              alias :$b :$a
+            end
+            [c.new.send(:"$b"), c.instance_methods(false).sort]
+        "##,
+        );
+        run_test(
+            r##"
+            $alias_src = 7
+            alias $alias_dst $alias_src
+            $alias_dst
+        "##,
+        );
+    }
     #[test]
     fn source_encoding_pseudo_variable() {
         // `__ENCODING__` evaluates to the source `Encoding` object (UTF-8
