@@ -499,6 +499,8 @@ impl<'a> BytecodeGen<'a> {
             | NodeKind::SourceEncoding
             | NodeKind::InstanceVar(_)
             | NodeKind::GlobalVar(_)
+            | NodeKind::NthRef(_)
+            | NodeKind::BackRef(_)
             | NodeKind::ClassVar(_)
             | NodeKind::MethodDef(..)
             | NodeKind::SingletonMethodDef(..)

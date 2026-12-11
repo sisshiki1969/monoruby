@@ -19,6 +19,16 @@ impl<'a> BytecodeGen<'a> {
                     node.loc,
                 );
             }
+            NodeKind::NthRef(Some(n)) => {
+                let name = self.ident(&format!("${n}"));
+                self.emit(BytecodeInst::DefinedGvar { dst, name }, node.loc);
+            }
+            NodeKind::BackRef(c) => {
+                let name = self.ident(&format!("${c}"));
+                self.emit(BytecodeInst::DefinedGvar { dst, name }, node.loc);
+            }
+            // A reference too large for any capture group is never defined.
+            NodeKind::NthRef(None) => self.emit_nil(dst),
             _ => {
                 let res = defined_str(&node);
                 // CRuby returns a frozen String from `defined?`.
@@ -405,6 +415,14 @@ impl<'a> BytecodeGen<'a> {
                 let name = self.ident(&name);
                 self.emit(BytecodeInst::DefinedGvar { dst: ret, name }, node.loc);
             }
+            NodeKind::NthRef(Some(n)) => {
+                let name = self.ident(&format!("${n}"));
+                self.emit(BytecodeInst::DefinedGvar { dst: ret, name }, node.loc);
+            }
+            NodeKind::BackRef(c) => {
+                let name = self.ident(&format!("${c}"));
+                self.emit(BytecodeInst::DefinedGvar { dst: ret, name }, node.loc);
+            }
             NodeKind::ClassVar(name) => {
                 let name = self.ident(&name);
                 self.emit(BytecodeInst::DefinedCvar { dst: ret, name }, node.loc);
@@ -468,7 +486,7 @@ fn defined_str(node: &Node) -> &'static str {
         NodeKind::MulAssign(..) | NodeKind::AssignOp(..) => "assignment",
         NodeKind::LocalVar(..) => "local-variable",
         NodeKind::InstanceVar(..) => "instance-variable",
-        NodeKind::GlobalVar(..) => "global-variable",
+        NodeKind::GlobalVar(..) | NodeKind::NthRef(_) | NodeKind::BackRef(_) => "global-variable",
         // CRuby uses a space (not a hyphen) for class variables.
         NodeKind::ClassVar(..) => "class variable",
         NodeKind::Const(ConstInfo { .. }) => "constant",

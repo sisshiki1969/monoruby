@@ -2461,19 +2461,15 @@ impl<'pr> Lowerer<'pr> {
                 }
             }
             prism::Node::NumberedReferenceReadNode { .. } => {
-                // `$1` / `$2` etc. ruruby treats these as ordinary
-                // global variables ($1 lookups eventually go through
-                // the regex match data); match that.
+                // `$1` / `$2` etc.
                 let n = node.as_numbered_reference_read_node().unwrap();
                 // `number()` is a `u32`, so a too-big reference like
-                // `$4294967296` wraps to 0 — which would masquerade as
-                // `$0` (the program name). A real `$0` is never a
+                // `$4294967296` wraps to 0. A real `$0` is never a
                 // *numbered* reference, so `number() == 0` can only be
-                // that overflow; recover the true digits from the source
-                // so the name resolves to `nil` (an out-of-range capture)
-                // instead of the program name. prism has already emitted
-                // the "too big for a number variable" warning.
-                let name = if n.number() == 0 {
+                // that overflow: such a reference always reads `nil`.
+                // prism has already emitted the "too big for a number
+                // variable" warning.
+                let number = if n.number() == 0 {
                     let raw = node.location().as_slice();
                     let name = String::from_utf8_lossy(raw).into_owned();
                     // CRuby's parser warns (default level) that the
@@ -2488,24 +2484,26 @@ impl<'pr> Lowerer<'pr> {
                         ),
                         false,
                     ));
-                    name
+                    None
                 } else {
-                    format!("${}", n.number())
+                    Some(n.number())
                 };
                 Node {
-                    kind: NodeKind::GlobalVar(name),
+                    kind: NodeKind::NthRef(number),
                     loc,
                 }
             }
             prism::Node::BackReferenceReadNode { .. } => {
-                // `$~`, `$&`, `$'`, `` $` ``, `$+` — ruruby exposes
-                // these as plain global variables with the sigil
-                // included.
+                // `$&`, `` $` ``, `$'`, `$+`.
                 let n = node.as_back_reference_read_node().unwrap();
-                Node {
-                    kind: NodeKind::GlobalVar(self.constant_name(&n.name())?),
-                    loc,
-                }
+                let name = self.constant_name(&n.name())?;
+                let mut chars = name.strip_prefix('$').unwrap_or(&name).chars();
+                let kind = match (chars.next(), chars.next()) {
+                    (Some(c), None) => NodeKind::BackRef(c),
+                    // Not a shape prism produces; keep the name as is.
+                    _ => NodeKind::GlobalVar(name),
+                };
+                Node { kind, loc }
             }
             prism::Node::SourceFileNode { .. } => {
                 // `__FILE__` — the source path inlined as a String
