@@ -460,9 +460,11 @@ boxed 専用の入口を用意すれば数 ns 縮む見込み。
 ### 4.6 RValue の中身のアロケータ（別件だが Hash に効く）
 
 boxed Hash の実体（インデックステーブルとエントリ Vec）は glibc malloc
-経由で、activerecord では malloc/free 系だけで 15 % を占める。`mimalloc`
-フィーチャの既定化 A/B は Hash に限らない話だが、Hash の生成・成長が多い
-ワークロードにはここが効く。
+経由だった頃、activerecord では malloc/free 系だけで 15 % を占めていた。
+`mimalloc` フィーチャを既定にした（`doc/gc.md` §11）。2026-12-11 の
+ruby-bench（x86-64）では activerecord が 1.29 倍、psych-load が 1.24 倍に
+なった。Hash に限らない話だが、Hash の生成・成長が多いワークロードには
+ここが効く。
 
 ---
 
