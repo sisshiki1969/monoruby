@@ -1563,6 +1563,37 @@ CRuby と違うコードパスになる。
   `getresuid`・`major`）を CRuby と比較する。gcc の x86_64-linux では
   完全に一致する。
 
+### 3.32 psych も gem の C 拡張に（段階 24）
+
+`Psych` の C 側は、Rust の拡張 `ext/psych`（crate `psych_native`）が
+`gem/psych/psych.rb` という代役の下で libyaml-safer（libyaml 0.2.5 の Rust
+への移植）を動かしていた。psych gem 5.3.1（CRuby 4.0.9 が同梱する版）の
+`ext/psych` をそのまま層でビルドして同梱し、代役と Rust の拡張を消した。
+
+- **ソース**: `monoruby_capi/ext/psych/`。`psych*.c` / `psych*.h` は gem の
+  `ext/psych` のまま（MIT）。libyaml 0.2.5 の `yaml.h` と `src/*.c` を
+  `yaml/` に置き、拡張にそのままコンパイルして入れる（MIT、`yaml/License`）。
+  ホストの libyaml は要らない。libyaml 自身のビルドが `config.h` で足すのは
+  版のマクロだけなので、`build.rs` が `-D` で渡す。Ruby 側の `gem/psych.rb`
+  と `gem/psych/` は gem の `lib/` そのままになった（`require 'psych.so'`
+  が `<install root>/ext/psych.so` に当たる）。
+- **層に足したもの**: 例外の隠しインスタンス変数 `mesg`。CRuby は例外の
+  メッセージを `mesg` に持ち、psych の `build_exception` は
+  `rb_obj_alloc` した例外に `rb_iv_set(e, "mesg", m)` する。monoruby では
+  メッセージは例外のフィールドなので、ABI の `ivar_get` / `ivar_set`
+  （`_sym` も）は例外の `/mesg` をそこへつなぐ（`ext::ivar_get_value` /
+  `ivar_set_value`。nil はクラス名に戻る）。以前はこれが通らず、
+  `YAML.unsafe_load` した例外のメッセージがクラス名になっていた。
+- **速さ**（release、psych-load の YAML 3 ファイルを 1 周 `Psych.load`、
+  callgrind の定常値）: 113.4M Ir → 110.2M Ir（−2.8%）。libyaml-safer は
+  同じ構文解析に C の libyaml の約 2 倍の Ir を使っていた。イベントごとの
+  `rb_funcall` 2 回と文字列生成で層を越える分（約 5.7M）は残るが、それを
+  差し引いても速い。同じ C の libyaml を Rust の拡張から呼ぶ形は 104.1M
+  だったが、CRuby の C 拡張をそのまま使う方針を採った。
+- **結果**: `tests/psych.rs`・`tests/yaml_scalars.rs` は変更なしで通る
+  （出力は CRuby の oracle と一致）。`tests/capi/capi_value.rb` が例外の
+  `mesg` の読み書きを CRuby と比べる。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |

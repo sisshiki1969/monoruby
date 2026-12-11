@@ -167,6 +167,13 @@ V.ivar_set(vo, "@vis", 1); V.ivar_set(vo, "hid", 2)
 p V.ivar_get(vo, "@vis"), V.ivar_get(vo, "hid"), V.attr_get(vo, "@vis"), V.attr_get(vo, "hid"), V.ivar_get(vo, "@none")
 p vo.instance_variables, vo.instance_variable_get(:@vis)
 p((V.ivar_set(vo.freeze, "@vis", 3) rescue $!.class))
+# An exception's message is its hidden `mesg` (psych's build_exception
+# sets it on an allocated exception; nil means the class name).
+ve = RuntimeError.allocate
+V.ivar_set(ve, "mesg", "set from C")
+p ve.message, V.attr_get(ve, "mesg"), V.ivar_get(RuntimeError.new("given"), "mesg"), V.attr_get(KeyError.new, "mesg")
+V.ivar_set(ve, "mesg", nil); p ve.message, V.attr_get(ve, "mesg")
+p((V.ivar_set(RuntimeError.new("f").freeze, "mesg", "x") rescue $!.class))
 # rb_str_buf_append: String#<< with a String
 vs = +"abc"; p V.buf_append(vs, "def"), vs.encoding
 vu = +"a\u00e9"; p V.buf_append(vu, "x".b), vu.encoding

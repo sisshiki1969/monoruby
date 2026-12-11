@@ -1,9 +1,9 @@
 extern crate monoruby;
 use monoruby::tests::*;
 
-// Psych: the psych 5.3.1 gem's Ruby half (gem/psych) over
-// `src/builtins/yaml.rs` (libyaml-safer, a port of libyaml 0.2.5) in
-// place of the C extension. Every expectation is the CRuby oracle's:
+// Psych: the psych 5.3.1 gem, its Ruby half (gem/psych) over its own C
+// extension built against the C API layer, with libyaml 0.2.5 compiled
+// in (monoruby_capi/ext/psych). Every expectation is the CRuby oracle's:
 // the parse events, the node tree, `load` / `safe_load` /
 // `unsafe_load`, the scalar scanner's types, `dump` byte for byte
 // (quoting, folding, indentation, tags), the error classes and
@@ -12,7 +12,6 @@ use monoruby::tests::*;
 
 #[test]
 fn psych_loads_like_cruby() {
-    ensure_extension("psych_native");
     run_test_once(
         r##"
         require "yaml"
@@ -52,7 +51,6 @@ fn psych_loads_like_cruby() {
 
 #[test]
 fn psych_dumps_like_cruby() {
-    ensure_extension("psych_native");
     run_test_once(
         r##"
         require "yaml"
@@ -94,7 +92,6 @@ fn psych_dumps_like_cruby() {
 
 #[test]
 fn psych_event_api_like_cruby() {
-    ensure_extension("psych_native");
     run_test_once(
         r##"
         require "yaml"
@@ -173,7 +170,6 @@ fn psych_event_api_like_cruby() {
 /// thread of its own (#2268), and `YAML.dump` / `load` on a thread.
 #[test]
 fn psych_emitter_across_threads() {
-    ensure_extension("psych_native");
     run_test_once(
         r##"
         require "yaml"

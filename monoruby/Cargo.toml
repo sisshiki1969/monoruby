@@ -99,8 +99,9 @@ dump-require = []
 # pair per extension and the artifact dependency takes
 # `default-features = false`: selecting `system` means
 # `--no-default-features --features "system-zlib,bundled-sqlite3,…"`,
-# which `bin/install` composes. psych and nokogiri have no such choice
-# (a Rust port, and a patched libxml2 the FFI mirrors). `mimalloc` (above)
+# which `bin/install` composes. nokogiri has no such choice (a patched
+# libxml2 the FFI mirrors), and psych.so (a C extension of the C API
+# layer, build.rs) compiles its libyaml in. `mimalloc` (above)
 # is the global allocator's backend, also on by default; a
 # `--no-default-features` build names it too to keep it.
 default = ["bundled-sqlite3", "bundled-zlib", "bundled-zstd", "mimalloc"]
@@ -193,14 +194,13 @@ cc = "1.0"
 # and hands `build.rs` its path in `CARGO_CDYLIB_FILE_<NAME>`, which is
 # what lets the build script install them into the same root as the
 # vendored stdlib — so `cargo install --path monoruby` alone produces an
-# install that can `require "psych"`, instead of one that needs a second
+# install that can `require "sqlite3"`, instead of one that needs a second
 # step to copy them. `lib = false`: the interpreter links none of them,
 # it dlopens them (doc/native_extension_loading.md). `target = "target"`:
 # built for the target platform, not the build host, so a cross build
 # produces extensions its own binary can load.
 sqlite3_native = { path = "../ext/sqlite3", artifact = "cdylib", lib = false, target = "target", default-features = false }
 zstd_native = { path = "../ext/zstd", artifact = "cdylib", lib = false, target = "target", default-features = false }
-psych_native = { path = "../ext/psych", artifact = "cdylib", lib = false, target = "target" }
 nokogiri_native = { path = "../ext/nokogiri", artifact = "cdylib", lib = false, target = "target" }
 markly_native = { path = "../ext/markly", artifact = "cdylib", lib = false, target = "target" }
 bcrypt_native = { path = "../ext/bcrypt", artifact = "cdylib", lib = false, target = "target" }

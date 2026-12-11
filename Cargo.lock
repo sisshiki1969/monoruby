@@ -906,12 +906,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libyaml-safer"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d325b93a27b93b93b7cf4a57d681c5b6a4d8f910e695db989c055eb1e4f657df"
-
-[[package]]
 name = "libz-sys"
 version = "1.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1041,7 +1035,6 @@ dependencies = [
  "num",
  "onigmo-regex",
  "paste",
- "psych_native",
  "ruby-prism",
  "rubymap",
  "rustyline",
@@ -1347,14 +1340,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "psych_native"
-version = "0.1.0"
-dependencies = [
- "libyaml-safer",
- "monoruby-ext",
 ]
 
 [[package]]

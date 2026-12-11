@@ -12,7 +12,7 @@
 //! the gem (CI installs `erubi`, `chunky_png` and the rubocop gems), and
 //! the psych one skips on a host whose libyaml predates 0.2.3.
 
-use monoruby_test_support::{build_extension as ensure_extension, ruby_path};
+use monoruby_test_support::ruby_path;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -90,10 +90,8 @@ fn compare(bench: &str, gems: &[&str], script: &str) {
     ruby.args(["-E", "UTF-8", "-e", script]);
     let expected = run(ruby, &cwd);
     let mut mono = Command::new(env!("CARGO_BIN_FILE_MONORUBY_monoruby"));
-    // The Rust extensions the programs load (psych) come from the test
-    // build; zlib (every fingerprint here is a `Zlib.crc32`) is CRuby's
-    // zlib.c, installed with the binary's own root.
-    mono.env("MONORUBY_EXT_PATH", ensure_extension("psych_native"));
+    // psych and zlib (every fingerprint here is a `Zlib.crc32`) are
+    // CRuby's C extensions, installed with the binary's own root.
     mono.args(["-e", script]);
     let got = run(mono, &cwd);
     eprintln!("ruby:\n{expected}\nmonoruby:\n{got}");
@@ -241,8 +239,8 @@ fn psych_loads_like_cruby() {
     //
     // The emitted text is only comparable against a libyaml that has the
     // 0.2.3 fix suppressing the trailing space after an empty block
-    // mapping value (`meet.jitsi: ` against `meet.jitsi:`). libyaml-safer,
-    // which monoruby drives, is a port of 0.2.5 and has it; Ubuntu 22.04
+    // mapping value (`meet.jitsi: ` against `meet.jitsi:`). The libyaml
+    // monoruby's psych.so compiles in is 0.2.5 and has it; Ubuntu 22.04
     // still ships 0.2.2, which does not, and there the dumps differ by one
     // byte per such key. The CI runners (Ubuntu 24.04, Homebrew) are on
     // 0.2.5, so this only skips on an old host.

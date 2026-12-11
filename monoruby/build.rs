@@ -256,7 +256,7 @@ fn main() {
     // `ext/` is not ours: `bin/install` puts the dynamically loaded
     // extensions there after `cargo install` (see `ext::search_dirs`). Carry
     // it over into the new tree, or every reinstall of the Ruby sources
-    // would leave the installed binary without `psych_native.so`,
+    // would leave the installed binary without `psych.so`,
     // `sqlite3_native.so`, … It is moved in only after the tree was hashed, so
     // it never takes part in the stamp.
     let ext = install_root.join("ext");
@@ -598,6 +598,30 @@ fn build_capi_extensions(capi_dir: &Path) {
             dir: "stringio",
             files: &["stringio.c"],
             defines: &[],
+            zlib: false,
+            openssl: false,
+            linux: &[],
+            macos: &[],
+        },
+        // The psych gem 5.3.1's `ext/psych` (what CRuby 4.0.9 bundles) with
+        // libyaml 0.2.5 compiled in (`yaml/`, its `yaml.h` next to psych's
+        // sources), so no host libyaml is needed. libyaml's own build only
+        // adds the version macros a `config.h` would carry.
+        Ext {
+            name: "psych",
+            dir: "psych",
+            files: &[
+                "psych.c", "psych_emitter.c", "psych_parser.c", "psych_to_ruby.c",
+                "psych_yaml_tree.c", "yaml/api.c", "yaml/dumper.c", "yaml/emitter.c",
+                "yaml/loader.c", "yaml/parser.c", "yaml/reader.c", "yaml/scanner.c",
+                "yaml/writer.c",
+            ],
+            defines: &[
+                "YAML_VERSION_MAJOR=0",
+                "YAML_VERSION_MINOR=2",
+                "YAML_VERSION_PATCH=5",
+                "YAML_VERSION_STRING=\"0.2.5\"",
+            ],
             zlib: false,
             openssl: false,
             linux: &[],
