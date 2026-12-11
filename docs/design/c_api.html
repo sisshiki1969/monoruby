@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b0690d57.js";
+            window.path_to_searchindex_js = "../searchindex-57c04973.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1686,6 +1686,36 @@ CRuby のソースを指す <code>THREAD_IMPL_H</code> / <code>COROUTINE_H</code
 使い方、feature-test マクロで見える宣言（<code>memrchr</code>・<code>pipe2</code>・
 <code>getresuid</code>・<code>major</code>）を CRuby と比較する。gcc の x86_64-linux では
 完全に一致する。</li>
+</ul>
+<h3 id="332-psych-も-gem-の-c-拡張に段階-24"><a class="header" href="#332-psych-も-gem-の-c-拡張に段階-24">3.32 psych も gem の C 拡張に（段階 24）</a></h3>
+<p><code>Psych</code> の C 側は、Rust の拡張 <code>ext/psych</code>（crate <code>psych_native</code>）が
+<code>gem/psych/psych.rb</code> という代役の下で libyaml-safer（libyaml 0.2.5 の Rust
+への移植）を動かしていた。psych gem 5.3.1（CRuby 4.0.9 が同梱する版）の
+<code>ext/psych</code> をそのまま層でビルドして同梱し、代役と Rust の拡張を消した。</p>
+<ul>
+<li><strong>ソース</strong>: <code>monoruby_capi/ext/psych/</code>。<code>psych*.c</code> / <code>psych*.h</code> は gem の
+<code>ext/psych</code> のまま（MIT）。libyaml 0.2.5 の <code>yaml.h</code> と <code>src/*.c</code> を
+<code>yaml/</code> に置き、拡張にそのままコンパイルして入れる（MIT、<code>yaml/License</code>）。
+ホストの libyaml は要らない。libyaml 自身のビルドが <code>config.h</code> で足すのは
+版のマクロだけなので、<code>build.rs</code> が <code>-D</code> で渡す。Ruby 側の <code>gem/psych.rb</code>
+と <code>gem/psych/</code> は gem の <code>lib/</code> そのままになった（<code>require 'psych.so'</code>
+が <code>&lt;install root&gt;/ext/psych.so</code> に当たる）。</li>
+<li><strong>層に足したもの</strong>: 例外の隠しインスタンス変数 <code>mesg</code>。CRuby は例外の
+メッセージを <code>mesg</code> に持ち、psych の <code>build_exception</code> は
+<code>rb_obj_alloc</code> した例外に <code>rb_iv_set(e, "mesg", m)</code> する。monoruby では
+メッセージは例外のフィールドなので、ABI の <code>ivar_get</code> / <code>ivar_set</code>
+（<code>_sym</code> も）は例外の <code>/mesg</code> をそこへつなぐ（<code>ext::ivar_get_value</code> /
+<code>ivar_set_value</code>。nil はクラス名に戻る）。以前はこれが通らず、
+<code>YAML.unsafe_load</code> した例外のメッセージがクラス名になっていた。</li>
+<li><strong>速さ</strong>（release、psych-load の YAML 3 ファイルを 1 周 <code>Psych.load</code>、
+callgrind の定常値）: 113.4M Ir → 110.2M Ir（−2.8%）。libyaml-safer は
+同じ構文解析に C の libyaml の約 2 倍の Ir を使っていた。イベントごとの
+<code>rb_funcall</code> 2 回と文字列生成で層を越える分（約 5.7M）は残るが、それを
+差し引いても速い。同じ C の libyaml を Rust の拡張から呼ぶ形は 104.1M
+だったが、CRuby の C 拡張をそのまま使う方針を採った。</li>
+<li><strong>結果</strong>: <code>tests/psych.rs</code>・<code>tests/yaml_scalars.rs</code> は変更なしで通る
+（出力は CRuby の oracle と一致）。<code>tests/capi/capi_value.rb</code> が例外の
+<code>mesg</code> の読み書きを CRuby と比べる。</li>
 </ul>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
