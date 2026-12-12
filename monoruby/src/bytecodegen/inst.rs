@@ -195,7 +195,8 @@ pub(super) enum BytecodeInst {
         rhs: BcReg,
         /// Splatted `rescue *list` clause: each element must be a
         /// Class or Module (TypeError otherwise) and `===` dispatches
-        /// with funcall semantics. Encoded as opcode 44 instead of 40.
+        /// with funcall semantics. Encoded as `RescueArrayTEq` instead of
+        /// `ArrayTEq`.
         rescue_clause: bool,
     },
     /// `rescue` clause match: `lhs = lhs === rhs` where `lhs` (the

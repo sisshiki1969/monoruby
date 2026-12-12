@@ -200,7 +200,7 @@ impl<'a> BytecodeGen<'a> {
                 incoming.push(bc_pos, dst);
                 let op1 = dst - bc_pos - 1;
                 // terminal inst.
-                Bytecode::from(enc_l(3, op1 as u32))
+                Bytecode::from(enc_l(Opcode::Br.u16(), op1 as u32))
             }
             BytecodeInst::CondBr(reg, dst, optimizable, kind) => {
                 // 4, 5, 12, 13
@@ -209,12 +209,12 @@ impl<'a> BytecodeGen<'a> {
                 incoming.push(bc_pos, bc_pos + 1);
                 let op1 = self.slot_id(&reg);
                 let op2 = dst - bc_pos - 1;
-                let kind = kind as u16;
-                let op = enc_wl(
-                    if optimizable { 12 + kind } else { 4 + kind },
-                    op1.0,
-                    op2 as u32,
-                );
+                let base = if optimizable {
+                    Opcode::OptCondBr
+                } else {
+                    Opcode::CondBr
+                };
+                let op = enc_wl(base.u16() + kind as u16, op1.0, op2 as u32);
                 Bytecode::from(op)
             }
             BytecodeInst::NilBr(reg, dst) => {
@@ -224,7 +224,7 @@ impl<'a> BytecodeGen<'a> {
                 incoming.push(bc_pos, bc_pos + 1);
                 let op1 = self.slot_id(&reg);
                 let op2 = dst - bc_pos - 1;
-                let op = enc_wl(37, op1.0, op2 as u32);
+                let op = enc_wl(Opcode::NilBr.u16(), op1.0, op2 as u32);
                 Bytecode::from(op)
             }
             BytecodeInst::CheckLocal(local, dst) => {
@@ -234,12 +234,12 @@ impl<'a> BytecodeGen<'a> {
                 incoming.push(bc_pos, dst);
                 incoming.push(bc_pos, bc_pos + 1);
                 let op2 = dst - bc_pos - 1;
-                Bytecode::from(enc_wl(20, op1.0, op2 as u32))
+                Bytecode::from(enc_wl(Opcode::CheckLocal.u16(), op1.0, op2 as u32))
             }
             BytecodeInst::CheckKwRest(local) => {
                 // 19
                 let op1 = self.slot_id(&local);
-                Bytecode::from(enc_wl(19, op1.0, 0))
+                Bytecode::from(enc_wl(Opcode::CheckKwRest.u16(), op1.0, 0))
             }
             BytecodeInst::OptCase {
                 reg,
@@ -267,88 +267,96 @@ impl<'a> BytecodeGen<'a> {
                 let id = self.store.new_optcase(min, max, branch_table, offsets);
                 let op1 = self.slot_id(&reg);
                 // terminal inst.
-                Bytecode::from(enc_wl(36, op1.0, id.get()))
+                Bytecode::from(enc_wl(Opcode::OptCase.u16(), op1.0, id.get()))
             }
             BytecodeInst::Ret(reg) => {
                 // 80
                 let op1 = self.slot_id(&reg);
                 // terminal inst.
-                Bytecode::from(enc_w(80, op1.0))
+                Bytecode::from(enc_w(Opcode::Ret.u16(), op1.0))
             }
             BytecodeInst::MethodRet(reg) => {
                 // 81
                 let op1 = self.slot_id(&reg);
                 // terminal inst.
-                Bytecode::from(enc_w(81, op1.0))
+                Bytecode::from(enc_w(Opcode::MethodRet.u16(), op1.0))
             }
             BytecodeInst::BlockBreak(reg) => {
                 // 82
                 let op1 = self.slot_id(&reg);
                 // terminal inst.
-                Bytecode::from(enc_w(82, op1.0))
+                Bytecode::from(enc_w(Opcode::BlockBreak.u16(), op1.0))
             }
             BytecodeInst::CheckExit(kind, reg) => {
                 // 89
                 let op1 = self.slot_id(&reg);
-                Bytecode::from(enc_ww(89, op1.0, kind as u16))
+                Bytecode::from(enc_ww(Opcode::CheckExit.u16(), op1.0, kind as u16))
             }
             BytecodeInst::Raise(reg) => {
                 // 83
                 let op1 = self.slot_id(&reg);
                 // terminal inst.
-                Bytecode::from(enc_w(83, op1.0))
+                Bytecode::from(enc_w(Opcode::Raise.u16(), op1.0))
             }
             BytecodeInst::Retry(dst) => {
                 // 84
                 let dst = self[dst];
                 let op1 = dst - bc_pos - 1;
                 // terminal inst.
-                Bytecode::from(enc_l(84, op1 as u32))
+                Bytecode::from(enc_l(Opcode::Retry.u16(), op1 as u32))
             }
             BytecodeInst::Redo(dst) => {
                 // 87
                 let dst = self[dst];
                 let op1 = dst - bc_pos - 1;
                 // terminal inst.
-                Bytecode::from(enc_l(87, op1 as u32))
+                Bytecode::from(enc_l(Opcode::Redo.u16(), op1 as u32))
             }
             BytecodeInst::LoopStart => {
                 // 14
-                Bytecode::from(enc_l(14, 0))
+                Bytecode::from(enc_l(Opcode::LoopStart.u16(), 0))
             }
             BytecodeInst::LoopEnd => {
                 // 15
                 incoming.push(bc_pos, bc_pos + 1);
-                Bytecode::from(enc_l(15, 0))
+                Bytecode::from(enc_l(Opcode::LoopEnd.u16(), 0))
             }
             BytecodeInst::SingletonMethodDef { obj, name, func_id } => {
                 // 1
                 let op1 = self.slot_id(&obj);
-                Bytecode::from_with_func_name_id(enc_wl(1, op1.0, 0), Some(name), func_id)
+                Bytecode::from_with_func_name_id(
+                    enc_wl(Opcode::SingletonMethodDef.u16(), op1.0, 0),
+                    Some(name),
+                    func_id,
+                )
             }
             BytecodeInst::MethodDef { name, func_id } => {
                 // 2
-                Bytecode::from_with_func_name_id(enc_l(2, 0), Some(name), func_id)
+                Bytecode::from_with_func_name_id(
+                    enc_l(Opcode::MethodDef.u16(), 0),
+                    Some(name),
+                    func_id,
+                )
             }
             BytecodeInst::Lambda { dst, func_id } => {
                 // 38
                 let op1 = self.slot_id(&dst);
-                Bytecode::from(enc_wl(38, op1.0, func_id.get()))
+                Bytecode::from(enc_wl(Opcode::Lambda.u16(), op1.0, func_id.get()))
             }
             BytecodeInst::FrozenLiteral(dst, val) => {
                 // 6
                 let op1 = self.slot_id(&dst);
-                Bytecode::from_with_value(enc_wl(6, op1.0, 0), val)
+                Bytecode::from_with_value(enc_wl(Opcode::FrozenLiteral.u16(), op1.0, 0), val)
             }
             BytecodeInst::Literal(reg, val) => {
                 // 7
                 let op1 = self.slot_id(&reg);
-                Bytecode::from_with_value(enc_wl(7, op1.0, 0), val)
+                Bytecode::from_with_value(enc_wl(Opcode::Literal.u16(), op1.0, 0), val)
             }
             BytecodeInst::StringFreeze(reg, val) => {
                 // 8
                 let op1 = self.slot_id(&reg);
-                Bytecode::from_with_value(enc_wl(8, op1.0, 0), val)
+                Bytecode::from_with_value(enc_wl(Opcode::StringFreeze.u16(), op1.0, 0), val)
             }
             BytecodeInst::LoadConst {
                 dst,
@@ -361,7 +369,7 @@ impl<'a> BytecodeGen<'a> {
                 let op1 = self.slot_id(&dst);
                 let base = base.map(|base| self.slot_id(&base));
                 let op2 = self.store.new_constsite(base, name, prefix, toplevel);
-                Bytecode::from(enc_wl(10, op1.0, op2.0))
+                Bytecode::from(enc_wl(Opcode::LoadConst.u16(), op1.0, op2.0))
             }
             BytecodeInst::StoreConst {
                 src,
@@ -383,17 +391,17 @@ impl<'a> BytecodeGen<'a> {
                     toplevel,
                     Some((file, line)),
                 );
-                Bytecode::from(enc_wl(11, op1.0, op2.0))
+                Bytecode::from(enc_wl(Opcode::StoreConst.u16(), op1.0, op2.0))
             }
             BytecodeInst::LoadIvar(reg, name) => {
                 // 16
                 let op1 = self.slot_id(&reg);
-                Bytecode::from(enc_wl(16, op1.0, name.get()))
+                Bytecode::from(enc_wl(Opcode::LoadIvar.u16(), op1.0, name.get()))
             }
             BytecodeInst::StoreIvar(reg, name) => {
                 // 17
                 let op1 = self.slot_id(&reg);
-                Bytecode::from(enc_wl(17, op1.0, name.get()))
+                Bytecode::from(enc_wl(Opcode::StoreIvar.u16(), op1.0, name.get()))
             }
             BytecodeInst::CheckConst {
                 dst,
@@ -406,7 +414,7 @@ impl<'a> BytecodeGen<'a> {
                 let op1 = self.slot_id(&dst);
                 let base = base.map(|base| self.slot_id(&base));
                 let op2 = self.store.new_constsite(base, name, prefix, toplevel);
-                Bytecode::from(enc_wl(18, op1.0, op2.0))
+                Bytecode::from(enc_wl(Opcode::CheckConst.u16(), op1.0, op2.0))
             }
             BytecodeInst::ClassDef {
                 ret,
@@ -429,7 +437,7 @@ impl<'a> BytecodeGen<'a> {
                     Some(r) => self.slot_id(&r),
                 };
                 Bytecode::from_with_func_name_id(
-                    enc_www(70, op1.0, op2.0, op3.0),
+                    enc_www(Opcode::ClassDef.u16(), op1.0, op2.0, op3.0),
                     Some(name),
                     func_id,
                 )
@@ -449,12 +457,21 @@ impl<'a> BytecodeGen<'a> {
                     None => SlotId::new(0),
                     Some(r) => self.slot_id(&r),
                 };
-                Bytecode::from_with_func_name_id(enc_www(71, op1.0, op2.0, 0), Some(name), func_id)
+                Bytecode::from_with_func_name_id(
+                    enc_www(Opcode::ModuleDef.u16(), op1.0, op2.0, 0),
+                    Some(name),
+                    func_id,
+                )
             }
             BytecodeInst::BlockArgProxy(dst, outer, slot) => {
                 // 21
                 let op1 = self.slot_id(&dst);
-                Bytecode::from(enc_www(21, op1.0, outer as u16, slot.0))
+                Bytecode::from(enc_www(
+                    Opcode::BlockArgProxy.u16(),
+                    op1.0,
+                    outer as u16,
+                    slot.0,
+                ))
             }
             BytecodeInst::SingletonClassDef { ret, base, func_id } => {
                 // 22
@@ -463,54 +480,70 @@ impl<'a> BytecodeGen<'a> {
                     Some(ret) => self.slot_id(&ret),
                 };
                 let op2 = self.slot_id(&base);
-                Bytecode::from_with_func_name_id(enc_wl(22, op1.0, op2.0 as u32), None, func_id)
+                Bytecode::from_with_func_name_id(
+                    enc_wl(Opcode::SingletonClassDef.u16(), op1.0, op2.0 as u32),
+                    None,
+                    func_id,
+                )
             }
             BytecodeInst::BlockArg(dst, outer, slot) => {
                 // 23
                 let op1 = self.slot_id(&dst);
-                Bytecode::from(enc_www(23, op1.0, outer as u16, slot.0))
+                Bytecode::from(enc_www(Opcode::BlockArg.u16(), op1.0, outer as u16, slot.0))
             }
             BytecodeInst::CheckCvar { dst, name } => {
                 // 24
                 let op1 = self.slot_id(&dst);
-                Bytecode::from(enc_wl(24, op1.0, name.get()))
+                Bytecode::from(enc_wl(Opcode::CheckCvar.u16(), op1.0, name.get()))
             }
             BytecodeInst::LoadGvar { dst, name } => {
                 // 25
                 let op1 = self.slot_id(&dst);
-                Bytecode::from(enc_wl(25, op1.0, name.get()))
+                Bytecode::from(enc_wl(Opcode::LoadGvar.u16(), op1.0, name.get()))
             }
             BytecodeInst::StoreGvar { val, name } => {
                 // 26
                 let op1 = self.slot_id(&val);
-                Bytecode::from(enc_wl(26, op1.0, name.get()))
+                Bytecode::from(enc_wl(Opcode::StoreGvar.u16(), op1.0, name.get()))
             }
             BytecodeInst::LoadCvar { dst, name } => {
                 // 27
                 let op1 = self.slot_id(&dst);
-                Bytecode::from(enc_wl(27, op1.0, name.get()))
+                Bytecode::from(enc_wl(Opcode::LoadCvar.u16(), op1.0, name.get()))
             }
             BytecodeInst::StoreCvar { val, name } => {
                 // 29
                 let op1 = self.slot_id(&val);
-                Bytecode::from(enc_wl(29, op1.0, name.get()))
+                Bytecode::from(enc_wl(Opcode::StoreCvar.u16(), op1.0, name.get()))
             }
             BytecodeInst::MethodCall(deref!(callsite)) => {
                 // 30, 31
-                let opcode = if callsite.is_simple() { 30 } else { 31 };
+                let opcode = if callsite.is_simple() {
+                    Opcode::SendSimple
+                } else {
+                    Opcode::Send
+                };
                 self.encode_call(opcode, callsite, bc_pos)?
             }
             BytecodeInst::Super(deref!(callsite)) => {
                 // 32, 33
-                let opcode = if callsite.is_simple() { 32 } else { 33 };
+                let opcode = if callsite.is_simple() {
+                    Opcode::SuperSimple
+                } else {
+                    Opcode::Super
+                };
                 self.encode_call(opcode, callsite, bc_pos)?
             }
             BytecodeInst::Yield(deref!(callsite)) => {
                 // 34, 35
-                let opcode = if callsite.is_simple() { 34 } else { 35 };
+                let opcode = if callsite.is_simple() {
+                    Opcode::YieldSimple
+                } else {
+                    Opcode::Yield
+                };
                 self.encode_call(opcode, callsite, bc_pos)?
             }
-            BytecodeInst::InlineCache => self.encode_cache(130)?,
+            BytecodeInst::InlineCache => self.encode_cache()?,
             BytecodeInst::UnOp {
                 kind,
                 dst: ret,
@@ -523,7 +556,7 @@ impl<'a> BytecodeGen<'a> {
                 self.store
                     .new_callsite_map_entry(self.iseq_id, bc_pos, callid);
                 Bytecode::from_with_class_and_version(
-                    enc_ww(121 + kind as u16, op1.0, op2.0),
+                    enc_ww(Opcode::Pos.u16() + kind as u16, op1.0, op2.0),
                     None,
                     -1i32 as u32,
                 )
@@ -537,12 +570,17 @@ impl<'a> BytecodeGen<'a> {
                     self.new_callsite(CallSite::binary(Some(name), lhs, rhs, ret), bc_pos)?;
                 self.store
                     .new_callsite_map_entry(self.iseq_id, bc_pos, callid);
-                Bytecode::from_with_class2(enc_www(160 + kind as u16, op1.0, op2.0, op3.0))
+                Bytecode::from_with_class2(enc_www(
+                    Opcode::Add.u16() + kind as u16,
+                    op1.0,
+                    op2.0,
+                    op3.0,
+                ))
             }
             BytecodeInst::RescueTEq { lhs, rhs } => {
                 let op1 = self.slot_id(&lhs);
                 let op2 = self.slot_id(&rhs);
-                Bytecode::from_with_class2(enc_www(157, op1.0, op1.0, op2.0))
+                Bytecode::from_with_class2(enc_www(Opcode::RescueTEq.u16(), op1.0, op1.0, op2.0))
             }
             BytecodeInst::CaseTEq { lhs, rhs } => {
                 let op1 = self.slot_id(&lhs);
@@ -553,16 +591,16 @@ impl<'a> BytecodeGen<'a> {
                 )?;
                 self.store
                     .new_callsite_map_entry(self.iseq_id, bc_pos, callid);
-                Bytecode::from_with_class2(enc_www(158, op1.0, op1.0, op2.0))
+                Bytecode::from_with_class2(enc_www(Opcode::TEqDispatch.u16(), op1.0, op1.0, op2.0))
             }
             BytecodeInst::Cmp(kind, ret, (lhs, rhs), optimizable) => {
                 let op1 = ret.map_or(SlotId::self_(), |ret| self.slot_id(&ret));
                 let op2 = self.slot_id(&lhs);
                 let op3 = self.slot_id(&rhs);
                 let op = if optimizable {
-                    enc_www(150 + kind as u16, op1.0, op2.0, op3.0)
+                    enc_www(Opcode::OptEq.u16() + kind as u16, op1.0, op2.0, op3.0)
                 } else {
-                    enc_www(140 + kind as u16, op1.0, op2.0, op3.0)
+                    enc_www(Opcode::Eq.u16() + kind as u16, op1.0, op2.0, op3.0)
                 };
                 let name = kind.into();
                 let callid =
@@ -581,7 +619,7 @@ impl<'a> BytecodeGen<'a> {
                 )?;
                 self.store
                     .new_callsite_map_entry(self.iseq_id, bc_pos, callid);
-                Bytecode::from_with_class2(enc_www(132, op1.0, op2.0, op3.0))
+                Bytecode::from_with_class2(enc_www(Opcode::Index.u16(), op1.0, op2.0, op3.0))
             }
             BytecodeInst::StoreIndex { base, index, src } => {
                 let op1 = self.slot_id(&src);
@@ -593,30 +631,30 @@ impl<'a> BytecodeGen<'a> {
                 )?;
                 self.store
                     .new_callsite_map_entry(self.iseq_id, bc_pos, callid);
-                Bytecode::from_with_class2(enc_www(133, op1.0, op2.0, op3.0))
+                Bytecode::from_with_class2(enc_www(Opcode::IndexAssign.u16(), op1.0, op2.0, op3.0))
             }
             BytecodeInst::Array(ret, deref!(callsite)) => {
                 // 39
                 let op1 = self.slot_id(&ret);
                 let callid = self.new_callsite(callsite, bc_pos)?;
-                Bytecode::from(enc_wl(39, op1.0, callid.get()))
+                Bytecode::from(enc_wl(Opcode::Array.u16(), op1.0, callid.get()))
             }
             BytecodeInst::ArrayConcat { dst, src } => {
                 // 41
                 let op1 = self.slot_id(&dst);
                 let op2 = self.slot_id(&src);
-                Bytecode::from(enc_ww(41, op1.0, op2.0))
+                Bytecode::from(enc_ww(Opcode::ArrayConcat.u16(), op1.0, op2.0))
             }
             BytecodeInst::HashInsert { hash, args, len } => {
                 // 42
                 let op1 = self.slot_id(&hash);
                 let op2 = self.slot_id(&args);
-                Bytecode::from(enc_www(42, op1.0, op2.0, len))
+                Bytecode::from(enc_www(Opcode::HashInsert.u16(), op1.0, op2.0, len))
             }
             BytecodeInst::DefinedYield { dst } => {
                 // 64
                 let op1 = self.slot_id(&dst);
-                Bytecode::from(enc_www(64, op1.0, 0, 0))
+                Bytecode::from(enc_www(Opcode::DefinedYield.u16(), op1.0, 0, 0))
             }
             BytecodeInst::DefinedConst {
                 ret,
@@ -629,39 +667,47 @@ impl<'a> BytecodeGen<'a> {
                 let op1 = self.slot_id(&ret);
                 let base = base.map(|base| self.slot_id(&base));
                 let op2 = self.store.new_constsite(base, name, prefix, toplevel);
-                Bytecode::from_u32(enc_www(65, op1.0, 0, 0), op2.0)
+                Bytecode::from_u32(enc_www(Opcode::DefinedConst.u16(), op1.0, 0, 0), op2.0)
             }
             BytecodeInst::DefinedMethod { ret, recv, name } => {
                 // 66
                 let op1 = self.slot_id(&ret);
                 let op2 = self.slot_id(&recv);
-                Bytecode::from_u32(enc_www(66, op1.0, op2.0, 0), name.get())
+                Bytecode::from_u32(
+                    enc_www(Opcode::DefinedMethod.u16(), op1.0, op2.0, 0),
+                    name.get(),
+                )
             }
             BytecodeInst::DefinedGvar { dst, name } => {
                 // 67
                 let op1 = self.slot_id(&dst);
-                Bytecode::from_u32(enc_www(67, op1.0, 0, 0), name.get())
+                Bytecode::from_u32(enc_www(Opcode::DefinedGvar.u16(), op1.0, 0, 0), name.get())
             }
             BytecodeInst::DefinedIvar { ret, name } => {
                 // 68
                 let op1 = self.slot_id(&ret);
-                Bytecode::from_u32(enc_www(68, op1.0, 0, 0), name.get())
+                Bytecode::from_u32(enc_www(Opcode::DefinedIvar.u16(), op1.0, 0, 0), name.get())
             }
             BytecodeInst::DefinedCvar { dst, name } => {
                 // 88
                 let op1 = self.slot_id(&dst);
-                Bytecode::from_u32(enc_www(88, op1.0, 0, 0), name.get())
+                Bytecode::from_u32(enc_www(Opcode::DefinedCvar.u16(), op1.0, 0, 0), name.get())
             }
             BytecodeInst::DefinedSuper { dst } => {
                 // 69
                 let op1 = self.slot_id(&dst);
-                Bytecode::from_u32(enc_www(69, op1.0, 0, 0), 0)
+                Bytecode::from_u32(enc_www(Opcode::DefinedSuper.u16(), op1.0, 0, 0), 0)
             }
-            BytecodeInst::EnsureEnd => Bytecode::from(enc_w(85, 0)),
+            BytecodeInst::EnsureEnd => Bytecode::from(enc_w(Opcode::EnsureEnd.u16(), 0)),
             BytecodeInst::ConcatRegexp(ret, arg, len) => {
                 let op1 = ret.map_or(SlotId::self_(), |ret| self.slot_id(&ret));
                 let op2 = self.slot_id(&BcReg::from(arg));
-                Bytecode::from(enc_www(86, op1.0, op2.0, len as u16))
+                Bytecode::from(enc_www(
+                    Opcode::ConcatRegexp.u16(),
+                    op1.0,
+                    op2.0,
+                    len as u16,
+                ))
             }
 
             BytecodeInst::ArrayTEq {
@@ -671,24 +717,28 @@ impl<'a> BytecodeGen<'a> {
             } => {
                 let op1 = self.slot_id(&lhs);
                 let op2 = self.slot_id(&rhs);
-                let opcode = if rescue_clause { 44 } else { 40 };
-                Bytecode::from(enc_www(opcode, 0, op1.0, op2.0))
+                let opcode = if rescue_clause {
+                    Opcode::RescueArrayTEq
+                } else {
+                    Opcode::ArrayTEq
+                };
+                Bytecode::from(enc_www(opcode.u16(), 0, op1.0, op2.0))
             }
             BytecodeInst::ArrayAny { reg } => {
                 let op1 = self.slot_id(&reg);
-                Bytecode::from(enc_www(43, 0, op1.0, 0))
+                Bytecode::from(enc_www(Opcode::ArrayAny.u16(), 0, op1.0, 0))
             }
             BytecodeInst::LoadDynVar { dst, src, outer } => {
                 let op1 = self.slot_id(&dst);
                 let op2 = self.slot_id(&src);
                 let op3 = outer as u16;
-                Bytecode::from(enc_www(148, op1.0, op2.0, op3))
+                Bytecode::from(enc_www(Opcode::LoadDynVar.u16(), op1.0, op2.0, op3))
             }
             BytecodeInst::StoreDynVar { dst, outer, src } => {
                 let op1 = self.slot_id(&dst);
                 let op2 = outer as u16;
                 let op3 = self.slot_id(&src);
-                Bytecode::from(enc_www(149, op1.0, op2, op3.0))
+                Bytecode::from(enc_www(Opcode::StoreDynVar.u16(), op1.0, op2, op3.0))
             }
             BytecodeInst::InitMethod(fn_info) => {
                 // Second word: destructured-param slot range —
@@ -698,7 +748,7 @@ impl<'a> BytecodeGen<'a> {
                 let op2 = ((fn_info.block_param_slot as u64) << 32)
                     | ((fn_info.destruct_len as u64) << 16)
                     | (fn_info.destruct_start as u64);
-                Bytecode::from_u64(enc_www_fn_info(172, &fn_info), op2)
+                Bytecode::from_u64(enc_www_fn_info(Opcode::InitMethod.u16(), &fn_info), op2)
             }
             BytecodeInst::ExpandArray(src, dst, len, rest_pos) => {
                 let op1 = self.slot_id(&src);
@@ -708,37 +758,39 @@ impl<'a> BytecodeGen<'a> {
                 } else {
                     0
                 };
-                Bytecode::from_u16(enc_www(173, op1.0, op2.0, len), rest)
+                Bytecode::from_u16(enc_www(Opcode::ExpandArray.u16(), op1.0, op2.0, len), rest)
             }
-            BytecodeInst::UndefMethod { undef } => Bytecode::from(enc_wl(174, 0, undef.get())),
+            BytecodeInst::UndefMethod { undef } => {
+                Bytecode::from(enc_wl(Opcode::UndefMethod.u16(), 0, undef.get()))
+            }
             BytecodeInst::AliasMethod { new, old } => {
                 let op1 = self.slot_id(&new);
                 let op2 = self.slot_id(&old);
-                Bytecode::from(enc_ww(175, op1.0, op2.0))
+                Bytecode::from(enc_ww(Opcode::AliasMethod.u16(), op1.0, op2.0))
             }
             BytecodeInst::AliasGvar { new, old } => {
                 // 28 (recycled from former LoadSvar opcode slot)
-                Bytecode::from_u32(enc_wl(28, 0, new.get()), old.get())
+                Bytecode::from_u32(enc_wl(Opcode::AliasGvar.u16(), 0, new.get()), old.get())
             }
             BytecodeInst::Hash { ret, args, len } => {
                 let op1 = self.slot_id(&ret);
                 let op2 = self.slot_id(&args);
-                Bytecode::from(enc_www(176, op1.0, op2.0, len))
+                Bytecode::from(enc_www(Opcode::Hash.u16(), op1.0, op2.0, len))
             }
             BytecodeInst::ToA { dst, src } => {
                 let op1 = self.slot_id(&dst);
                 let op2 = self.slot_id(&src);
-                Bytecode::from(enc_ww(177, op1.0, op2.0))
+                Bytecode::from(enc_ww(Opcode::ToA.u16(), op1.0, op2.0))
             }
             BytecodeInst::BlockCode { dst, src } => {
                 let op1 = self.slot_id(&dst);
                 let op2 = self.slot_id(&src);
-                Bytecode::from(enc_ww(182, op1.0, op2.0))
+                Bytecode::from(enc_ww(Opcode::BlockCode.u16(), op1.0, op2.0))
             }
             BytecodeInst::Mov(dst, src) => {
                 let op1 = self.slot_id(&dst);
                 let op2 = self.slot_id(&src);
-                Bytecode::from(enc_ww(178, op1.0, op2.0))
+                Bytecode::from(enc_ww(Opcode::Mov.u16(), op1.0, op2.0))
             }
             BytecodeInst::Range {
                 ret,
@@ -749,12 +801,17 @@ impl<'a> BytecodeGen<'a> {
                 let op1 = self.slot_id(&ret);
                 let op2 = self.slot_id(&start);
                 let op3 = self.slot_id(&end);
-                Bytecode::from(enc_www(179 + u16::from(exclude_end), op1.0, op2.0, op3.0))
+                Bytecode::from(enc_www(
+                    Opcode::RangeIncl.u16() + u16::from(exclude_end),
+                    op1.0,
+                    op2.0,
+                    op3.0,
+                ))
             }
             BytecodeInst::ConcatStr(ret, arg, len) => {
                 let op1 = ret.map_or(SlotId::self_(), |ret| self.slot_id(&ret));
                 let op2 = self.slot_id(&BcReg::from(arg));
-                Bytecode::from(enc_www(181, op1.0, op2.0, len as u16))
+                Bytecode::from(enc_www(Opcode::ConcatStr.u16(), op1.0, op2.0, len as u16))
             }
         };
         Ok(bc)
@@ -762,7 +819,7 @@ impl<'a> BytecodeGen<'a> {
 
     fn encode_call(
         &mut self,
-        opcode: u16,
+        opcode: Opcode,
         callsite: CallSite,
         bc_pos: BcIndex,
     ) -> Result<Bytecode> {
@@ -877,7 +934,7 @@ impl<'a> BytecodeGen<'a> {
             );
             self.store.set_yield_expanded(callid, expanded);
         }
-        let op1 = enc_wl(opcode, ret, callid.get());
+        let op1 = enc_wl(opcode.u16(), ret, callid.get());
         let op2 = enc_www(
             0,
             self.slot_id(&recv).0,
@@ -887,9 +944,9 @@ impl<'a> BytecodeGen<'a> {
         Ok(Bytecode::from_u64(op1, op2))
     }
 
-    fn encode_cache(&self, opcode: u16) -> Result<Bytecode> {
+    fn encode_cache(&self) -> Result<Bytecode> {
         Ok(Bytecode::from_with_class_and_version(
-            enc_wl(opcode, 0, 0),
+            enc_wl(Opcode::InlineCache.u16(), 0, 0),
             None,
             -1i32 as u32,
         ))

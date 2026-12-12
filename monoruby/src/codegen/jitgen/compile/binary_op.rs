@@ -910,7 +910,7 @@ impl<'a> JitContext<'a> {
         // form whatever the profile says. Arithmetic sites only.
         overflowed: bool,
         bc_pos: BcIndex,
-        // The fused comparison (opcodes 150–156, followed by the `CondBr`
+        // The fused comparison (`OptEq ..= OptTEq`, followed by the `CondBr`
         // that consumes it).
         fused: bool,
     ) -> JitResult<BinaryLowering> {
@@ -966,7 +966,7 @@ impl<'a> JitContext<'a> {
         // compare answers as the dispatch would.)
         if case_semantics
             && matches!(binop, BinaryOp::Cmp(CmpKind::TEq))
-            && state.pc().opcode() == 158
+            && state.pc().op() == Some(Opcode::TEqDispatch)
             && lhs_class.is_none_or(|c| !self.basic_op_assumable(c, IdentId::_TEQ))
         {
             state.flush_gp(ir);
@@ -1439,7 +1439,7 @@ impl<'a> JitContext<'a> {
         rhs: SlotId,
         ic: Option<(CachedClass, CachedClass)>,
         polymorphic: bool,
-        // Only the following `CondBr` reads the result (opcodes 150–156):
+        // Only the following `CondBr` reads the result (`OptEq ..= OptTEq`):
         // case/when semantics for `===`, and the inline compare may answer
         // in the condition flags.
         fused: bool,
@@ -1539,7 +1539,7 @@ impl<'a> JitContext<'a> {
             }
             // case/when `===` is funcall regardless (the helper forces it).
             Some(CmpKind::TEq) if case_semantics => {
-                let func = if state.pc().opcode() == 158 {
+                let func = if state.pc().op() == Some(Opcode::TEqDispatch) {
                     crate::executor::op::cmp_teq_dispatch_values
                 } else {
                     crate::executor::op::cmp_teq_case_values

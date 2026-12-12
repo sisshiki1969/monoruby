@@ -1250,109 +1250,109 @@ impl std::ops::DerefMut for Codegen {
 /// general yield path; aarch64 uses one handler for both) — modelled as two
 /// fields so the shared mapping is arch-agnostic.
 pub(crate) struct VmHandlers {
-    pub singleton_method_def: CodePtr, // 1
-    pub method_def: CodePtr,           // 2
-    pub br_inst: CodePtr,              // 3
-    pub condbr: CodePtr,               // 4, 12
-    pub condnotbr: CodePtr,            // 5, 13
-    pub immediate: CodePtr,            // 6
-    pub literal: CodePtr,              // 7
-    pub string_freeze: CodePtr,        // 8
-    pub load_const: CodePtr,           // 10
-    pub store_const: CodePtr,          // 11
-    pub loop_start: CodePtr,           // 14
-    pub loop_end: CodePtr,             // 15
-    pub load_ivar: CodePtr,            // 16
-    pub store_ivar: CodePtr,           // 17
-    pub check_const: CodePtr,          // 18
-    pub check_kw_rest: CodePtr,        // 19
-    pub check_local: CodePtr,          // 20
-    pub block_arg_proxy: CodePtr,      // 21
-    pub singleton_class_def: CodePtr,  // 22
-    pub block_arg: CodePtr,            // 23
-    pub check_cvar: CodePtr,           // 24
-    pub load_gvar: CodePtr,            // 25
-    pub store_gvar: CodePtr,           // 26
-    pub load_cvar: CodePtr,            // 27
-    pub alias_gvar: CodePtr,           // 28
-    pub store_cvar: CodePtr,           // 29
-    pub send_simple: CodePtr,          // 30, 32
-    pub send: CodePtr,                 // 31, 33
-    pub yield_: CodePtr,               // 34
-    pub yield2: CodePtr,               // 35
-    pub optcase: CodePtr,              // 36
-    pub nilbr: CodePtr,                // 37
-    pub lambda: CodePtr,               // 38
-    pub array: CodePtr,                // 39
-    pub array_teq: CodePtr,            // 40
-    pub array_concat: CodePtr,         // 41
-    pub hash_insert: CodePtr,          // 42
-    pub array_any: CodePtr,            // 43
-    pub rescue_array_teq: CodePtr,     // 44
-    pub defined_yield: CodePtr,        // 64
-    pub defined_const: CodePtr,        // 65
-    pub defined_method: CodePtr,       // 66
-    pub defined_gvar: CodePtr,         // 67
-    pub defined_ivar: CodePtr,         // 68
-    pub defined_super: CodePtr,        // 69
-    pub class_def: CodePtr,            // 70
-    pub module_def: CodePtr,           // 71
-    pub ret: CodePtr,                  // 80
-    pub method_ret: CodePtr,           // 81
-    pub block_break: CodePtr,          // 82
-    pub raise_err: CodePtr,            // 83
-    pub retry: CodePtr,                // 84
-    pub ensure_end: CodePtr,           // 85
-    pub concat_regexp: CodePtr,        // 86
-    pub redo: CodePtr,                 // 87
-    pub defined_cvar: CodePtr,         // 88
-    pub check_exit: CodePtr,           // 89
-    pub pos: CodePtr,                  // 121
-    pub neg: CodePtr,                  // 122
-    pub bitnot: CodePtr,               // 123
-    pub not: CodePtr,                  // 124
-    pub index: CodePtr,                // 132
-    pub index_assign: CodePtr,         // 133
-    pub eq: CodePtr,                   // 140, 150
-    pub ne: CodePtr,                   // 141, 151
-    pub lt: CodePtr,                   // 142, 152
-    pub le: CodePtr,                   // 143, 153
-    pub gt: CodePtr,                   // 144, 154
-    pub ge: CodePtr,                   // 145, 155
-    pub teq: CodePtr,                  // 146
-    /// TEq with case/when's funcall semantics (opcode 156 only —
-    /// the optimizable TEq that case/when emits).
+    pub singleton_method_def: CodePtr,
+    pub method_def: CodePtr,
+    pub br_inst: CodePtr,
+    pub condbr: CodePtr,
+    pub condnotbr: CodePtr,
+    pub immediate: CodePtr,
+    pub literal: CodePtr,
+    pub string_freeze: CodePtr,
+    pub load_const: CodePtr,
+    pub store_const: CodePtr,
+    pub loop_start: CodePtr,
+    pub loop_end: CodePtr,
+    pub load_ivar: CodePtr,
+    pub store_ivar: CodePtr,
+    pub check_const: CodePtr,
+    pub check_kw_rest: CodePtr,
+    pub check_local: CodePtr,
+    pub block_arg_proxy: CodePtr,
+    pub singleton_class_def: CodePtr,
+    pub block_arg: CodePtr,
+    pub check_cvar: CodePtr,
+    pub load_gvar: CodePtr,
+    pub store_gvar: CodePtr,
+    pub load_cvar: CodePtr,
+    pub alias_gvar: CodePtr,
+    pub store_cvar: CodePtr,
+    pub send_simple: CodePtr,
+    pub send: CodePtr,
+    pub yield_: CodePtr,
+    pub yield2: CodePtr,
+    pub optcase: CodePtr,
+    pub nilbr: CodePtr,
+    pub lambda: CodePtr,
+    pub array: CodePtr,
+    pub array_teq: CodePtr,
+    pub array_concat: CodePtr,
+    pub hash_insert: CodePtr,
+    pub array_any: CodePtr,
+    pub rescue_array_teq: CodePtr,
+    pub defined_yield: CodePtr,
+    pub defined_const: CodePtr,
+    pub defined_method: CodePtr,
+    pub defined_gvar: CodePtr,
+    pub defined_ivar: CodePtr,
+    pub defined_super: CodePtr,
+    pub class_def: CodePtr,
+    pub module_def: CodePtr,
+    pub ret: CodePtr,
+    pub method_ret: CodePtr,
+    pub block_break: CodePtr,
+    pub raise_err: CodePtr,
+    pub retry: CodePtr,
+    pub ensure_end: CodePtr,
+    pub concat_regexp: CodePtr,
+    pub redo: CodePtr,
+    pub defined_cvar: CodePtr,
+    pub check_exit: CodePtr,
+    pub pos: CodePtr,
+    pub neg: CodePtr,
+    pub bitnot: CodePtr,
+    pub not: CodePtr,
+    pub index: CodePtr,
+    pub index_assign: CodePtr,
+    pub eq: CodePtr,
+    pub ne: CodePtr,
+    pub lt: CodePtr,
+    pub le: CodePtr,
+    pub gt: CodePtr,
+    pub ge: CodePtr,
+    pub teq: CodePtr,
+    /// TEq with case/when's funcall semantics (`OptTEq` only — the
+    /// optimizable TEq that case/when emits).
     pub teq_case: CodePtr,
-    /// TEq for rescue-clause matching (opcode 157): validates that
+    /// TEq for rescue-clause matching (`RescueTEq`): validates that
     /// the clause is a Class/Module, then dispatches like `teq_case`.
     pub teq_rescue: CodePtr,
-    /// TEq of a `case` whose `when` values are all literals (opcode 158,
-    /// `CaseTEq`): CRuby's `opt_case_dispatch` compare.
+    /// TEq of a `case` whose `when` values are all literals
+    /// (`TEqDispatch`): CRuby's `opt_case_dispatch` compare.
     pub teq_dispatch: CodePtr,
-    pub load_dvar: CodePtr,    // 148
-    pub store_dvar: CodePtr,   // 149
-    pub add: CodePtr,          // 160
-    pub sub: CodePtr,          // 161
-    pub mul: CodePtr,          // 162
-    pub div: CodePtr,          // 163
-    pub bitor: CodePtr,        // 164
-    pub bitand: CodePtr,       // 165
-    pub bitxor: CodePtr,       // 166
-    pub rem: CodePtr,          // 167
-    pub pow: CodePtr,          // 168
-    pub shl: CodePtr,          // 169
-    pub shr: CodePtr,          // 170
-    pub init: CodePtr,         // 172
-    pub expand_array: CodePtr, // 173
-    pub undef_method: CodePtr, // 174
-    pub alias_method: CodePtr, // 175
-    pub hash: CodePtr,         // 176
-    pub to_a: CodePtr,         // 177
-    pub mov: CodePtr,          // 178
-    pub range_incl: CodePtr,   // 179
-    pub range_excl: CodePtr,   // 180
-    pub concat: CodePtr,       // 181
-    pub block_code: CodePtr,   // 182
+    pub load_dvar: CodePtr,
+    pub store_dvar: CodePtr,
+    pub add: CodePtr,
+    pub sub: CodePtr,
+    pub mul: CodePtr,
+    pub div: CodePtr,
+    pub bitor: CodePtr,
+    pub bitand: CodePtr,
+    pub bitxor: CodePtr,
+    pub rem: CodePtr,
+    pub pow: CodePtr,
+    pub shl: CodePtr,
+    pub shr: CodePtr,
+    pub init: CodePtr,
+    pub expand_array: CodePtr,
+    pub undef_method: CodePtr,
+    pub alias_method: CodePtr,
+    pub hash: CodePtr,
+    pub to_a: CodePtr,
+    pub mov: CodePtr,
+    pub range_incl: CodePtr,
+    pub range_excl: CodePtr,
+    pub concat: CodePtr,
+    pub block_code: CodePtr,
 }
 
 impl Codegen {
@@ -1410,123 +1410,123 @@ impl Codegen {
         // later walk skips it instead of replaying a stale write-back over
         // slots the interpreter may have updated since.
         self.gen_chain_cont_stub();
-        self.dispatch[1] = h.singleton_method_def;
-        self.dispatch[2] = h.method_def;
-        self.dispatch[3] = h.br_inst;
-        self.dispatch[4] = h.condbr;
-        self.dispatch[5] = h.condnotbr;
-        self.dispatch[6] = h.immediate;
-        self.dispatch[7] = h.literal;
-        self.dispatch[8] = h.string_freeze;
-        self.dispatch[10] = h.load_const;
-        self.dispatch[11] = h.store_const;
-        self.dispatch[12] = h.condbr;
-        self.dispatch[13] = h.condnotbr;
-        self.dispatch[14] = h.loop_start;
-        self.dispatch[15] = h.loop_end;
-        self.dispatch[16] = h.load_ivar;
-        self.dispatch[17] = h.store_ivar;
-        self.dispatch[18] = h.check_const;
-        self.dispatch[19] = h.check_kw_rest;
-        self.dispatch[20] = h.check_local;
-        self.dispatch[21] = h.block_arg_proxy;
-        self.dispatch[22] = h.singleton_class_def;
-        self.dispatch[23] = h.block_arg;
-        self.dispatch[24] = h.check_cvar;
-        self.dispatch[25] = h.load_gvar;
-        self.dispatch[26] = h.store_gvar;
-        self.dispatch[27] = h.load_cvar;
-        self.dispatch[28] = h.alias_gvar;
-        self.dispatch[29] = h.store_cvar;
-        self.dispatch[30] = h.send_simple;
-        self.dispatch[31] = h.send;
-        self.dispatch[32] = h.send_simple;
-        self.dispatch[33] = h.send;
-        self.dispatch[34] = h.yield_;
-        self.dispatch[35] = h.yield2;
-        self.dispatch[36] = h.optcase;
-        self.dispatch[37] = h.nilbr;
-        self.dispatch[38] = h.lambda;
-        self.dispatch[39] = h.array;
-        self.dispatch[40] = h.array_teq;
-        self.dispatch[41] = h.array_concat;
-        self.dispatch[42] = h.hash_insert;
-        self.dispatch[43] = h.array_any;
-        self.dispatch[44] = h.rescue_array_teq;
+        self.dispatch[Opcode::SingletonMethodDef.index()] = h.singleton_method_def;
+        self.dispatch[Opcode::MethodDef.index()] = h.method_def;
+        self.dispatch[Opcode::Br.index()] = h.br_inst;
+        self.dispatch[Opcode::CondBr.index()] = h.condbr;
+        self.dispatch[Opcode::CondNotBr.index()] = h.condnotbr;
+        self.dispatch[Opcode::FrozenLiteral.index()] = h.immediate;
+        self.dispatch[Opcode::Literal.index()] = h.literal;
+        self.dispatch[Opcode::StringFreeze.index()] = h.string_freeze;
+        self.dispatch[Opcode::LoadConst.index()] = h.load_const;
+        self.dispatch[Opcode::StoreConst.index()] = h.store_const;
+        self.dispatch[Opcode::OptCondBr.index()] = h.condbr;
+        self.dispatch[Opcode::OptCondNotBr.index()] = h.condnotbr;
+        self.dispatch[Opcode::LoopStart.index()] = h.loop_start;
+        self.dispatch[Opcode::LoopEnd.index()] = h.loop_end;
+        self.dispatch[Opcode::LoadIvar.index()] = h.load_ivar;
+        self.dispatch[Opcode::StoreIvar.index()] = h.store_ivar;
+        self.dispatch[Opcode::CheckConst.index()] = h.check_const;
+        self.dispatch[Opcode::CheckKwRest.index()] = h.check_kw_rest;
+        self.dispatch[Opcode::CheckLocal.index()] = h.check_local;
+        self.dispatch[Opcode::BlockArgProxy.index()] = h.block_arg_proxy;
+        self.dispatch[Opcode::SingletonClassDef.index()] = h.singleton_class_def;
+        self.dispatch[Opcode::BlockArg.index()] = h.block_arg;
+        self.dispatch[Opcode::CheckCvar.index()] = h.check_cvar;
+        self.dispatch[Opcode::LoadGvar.index()] = h.load_gvar;
+        self.dispatch[Opcode::StoreGvar.index()] = h.store_gvar;
+        self.dispatch[Opcode::LoadCvar.index()] = h.load_cvar;
+        self.dispatch[Opcode::AliasGvar.index()] = h.alias_gvar;
+        self.dispatch[Opcode::StoreCvar.index()] = h.store_cvar;
+        self.dispatch[Opcode::SendSimple.index()] = h.send_simple;
+        self.dispatch[Opcode::Send.index()] = h.send;
+        self.dispatch[Opcode::SuperSimple.index()] = h.send_simple;
+        self.dispatch[Opcode::Super.index()] = h.send;
+        self.dispatch[Opcode::YieldSimple.index()] = h.yield_;
+        self.dispatch[Opcode::Yield.index()] = h.yield2;
+        self.dispatch[Opcode::OptCase.index()] = h.optcase;
+        self.dispatch[Opcode::NilBr.index()] = h.nilbr;
+        self.dispatch[Opcode::Lambda.index()] = h.lambda;
+        self.dispatch[Opcode::Array.index()] = h.array;
+        self.dispatch[Opcode::ArrayTEq.index()] = h.array_teq;
+        self.dispatch[Opcode::ArrayConcat.index()] = h.array_concat;
+        self.dispatch[Opcode::HashInsert.index()] = h.hash_insert;
+        self.dispatch[Opcode::ArrayAny.index()] = h.array_any;
+        self.dispatch[Opcode::RescueArrayTEq.index()] = h.rescue_array_teq;
 
-        self.dispatch[64] = h.defined_yield;
-        self.dispatch[65] = h.defined_const;
-        self.dispatch[66] = h.defined_method;
-        self.dispatch[67] = h.defined_gvar;
-        self.dispatch[68] = h.defined_ivar;
-        self.dispatch[69] = h.defined_super;
-        self.dispatch[70] = h.class_def;
-        self.dispatch[71] = h.module_def;
-        self.dispatch[80] = h.ret;
-        self.dispatch[81] = h.method_ret;
-        self.dispatch[82] = h.block_break;
-        self.dispatch[83] = h.raise_err;
-        self.dispatch[84] = h.retry;
-        self.dispatch[85] = h.ensure_end;
-        self.dispatch[86] = h.concat_regexp;
-        self.dispatch[87] = h.redo;
-        self.dispatch[88] = h.defined_cvar;
-        self.dispatch[89] = h.check_exit;
+        self.dispatch[Opcode::DefinedYield.index()] = h.defined_yield;
+        self.dispatch[Opcode::DefinedConst.index()] = h.defined_const;
+        self.dispatch[Opcode::DefinedMethod.index()] = h.defined_method;
+        self.dispatch[Opcode::DefinedGvar.index()] = h.defined_gvar;
+        self.dispatch[Opcode::DefinedIvar.index()] = h.defined_ivar;
+        self.dispatch[Opcode::DefinedSuper.index()] = h.defined_super;
+        self.dispatch[Opcode::ClassDef.index()] = h.class_def;
+        self.dispatch[Opcode::ModuleDef.index()] = h.module_def;
+        self.dispatch[Opcode::Ret.index()] = h.ret;
+        self.dispatch[Opcode::MethodRet.index()] = h.method_ret;
+        self.dispatch[Opcode::BlockBreak.index()] = h.block_break;
+        self.dispatch[Opcode::Raise.index()] = h.raise_err;
+        self.dispatch[Opcode::Retry.index()] = h.retry;
+        self.dispatch[Opcode::EnsureEnd.index()] = h.ensure_end;
+        self.dispatch[Opcode::ConcatRegexp.index()] = h.concat_regexp;
+        self.dispatch[Opcode::Redo.index()] = h.redo;
+        self.dispatch[Opcode::DefinedCvar.index()] = h.defined_cvar;
+        self.dispatch[Opcode::CheckExit.index()] = h.check_exit;
 
-        self.dispatch[121] = h.pos;
-        self.dispatch[122] = h.neg;
-        self.dispatch[123] = h.bitnot;
-        self.dispatch[124] = h.not;
+        self.dispatch[Opcode::Pos.index()] = h.pos;
+        self.dispatch[Opcode::Neg.index()] = h.neg;
+        self.dispatch[Opcode::BitNot.index()] = h.bitnot;
+        self.dispatch[Opcode::Not.index()] = h.not;
 
-        self.dispatch[132] = h.index;
-        self.dispatch[133] = h.index_assign;
+        self.dispatch[Opcode::Index.index()] = h.index;
+        self.dispatch[Opcode::IndexAssign.index()] = h.index_assign;
 
-        self.dispatch[140] = h.eq;
-        self.dispatch[141] = h.ne;
-        self.dispatch[142] = h.lt;
-        self.dispatch[143] = h.le;
-        self.dispatch[144] = h.gt;
-        self.dispatch[145] = h.ge;
-        self.dispatch[146] = h.teq;
+        self.dispatch[Opcode::Eq.index()] = h.eq;
+        self.dispatch[Opcode::Ne.index()] = h.ne;
+        self.dispatch[Opcode::Lt.index()] = h.lt;
+        self.dispatch[Opcode::Le.index()] = h.le;
+        self.dispatch[Opcode::Gt.index()] = h.gt;
+        self.dispatch[Opcode::Ge.index()] = h.ge;
+        self.dispatch[Opcode::TEq.index()] = h.teq;
 
-        self.dispatch[148] = h.load_dvar;
-        self.dispatch[149] = h.store_dvar;
+        self.dispatch[Opcode::LoadDynVar.index()] = h.load_dvar;
+        self.dispatch[Opcode::StoreDynVar.index()] = h.store_dvar;
 
-        self.dispatch[150] = h.eq;
-        self.dispatch[151] = h.ne;
-        self.dispatch[152] = h.lt;
-        self.dispatch[153] = h.le;
-        self.dispatch[154] = h.gt;
-        self.dispatch[155] = h.ge;
+        self.dispatch[Opcode::OptEq.index()] = h.eq;
+        self.dispatch[Opcode::OptNe.index()] = h.ne;
+        self.dispatch[Opcode::OptLt.index()] = h.lt;
+        self.dispatch[Opcode::OptLe.index()] = h.le;
+        self.dispatch[Opcode::OptGt.index()] = h.gt;
+        self.dispatch[Opcode::OptGe.index()] = h.ge;
         // The optimizable TEq opcode is only emitted for case/when and
         // rescue matching, whose `===` uses funcall semantics.
-        self.dispatch[156] = h.teq_case;
-        self.dispatch[157] = h.teq_rescue;
-        self.dispatch[158] = h.teq_dispatch;
+        self.dispatch[Opcode::OptTEq.index()] = h.teq_case;
+        self.dispatch[Opcode::RescueTEq.index()] = h.teq_rescue;
+        self.dispatch[Opcode::TEqDispatch.index()] = h.teq_dispatch;
 
-        self.dispatch[160] = h.add;
-        self.dispatch[161] = h.sub;
-        self.dispatch[162] = h.mul;
-        self.dispatch[163] = h.div;
-        self.dispatch[164] = h.bitor;
-        self.dispatch[165] = h.bitand;
-        self.dispatch[166] = h.bitxor;
-        self.dispatch[167] = h.rem;
-        self.dispatch[168] = h.pow;
-        self.dispatch[169] = h.shl;
-        self.dispatch[170] = h.shr;
+        self.dispatch[Opcode::Add.index()] = h.add;
+        self.dispatch[Opcode::Sub.index()] = h.sub;
+        self.dispatch[Opcode::Mul.index()] = h.mul;
+        self.dispatch[Opcode::Div.index()] = h.div;
+        self.dispatch[Opcode::BitOr.index()] = h.bitor;
+        self.dispatch[Opcode::BitAnd.index()] = h.bitand;
+        self.dispatch[Opcode::BitXor.index()] = h.bitxor;
+        self.dispatch[Opcode::Rem.index()] = h.rem;
+        self.dispatch[Opcode::Pow.index()] = h.pow;
+        self.dispatch[Opcode::Shl.index()] = h.shl;
+        self.dispatch[Opcode::Shr.index()] = h.shr;
 
-        self.dispatch[172] = h.init;
-        self.dispatch[173] = h.expand_array;
-        self.dispatch[174] = h.undef_method;
-        self.dispatch[175] = h.alias_method;
-        self.dispatch[176] = h.hash;
-        self.dispatch[177] = h.to_a;
-        self.dispatch[178] = h.mov;
-        self.dispatch[179] = h.range_incl;
-        self.dispatch[180] = h.range_excl;
-        self.dispatch[181] = h.concat;
-        self.dispatch[182] = h.block_code;
+        self.dispatch[Opcode::InitMethod.index()] = h.init;
+        self.dispatch[Opcode::ExpandArray.index()] = h.expand_array;
+        self.dispatch[Opcode::UndefMethod.index()] = h.undef_method;
+        self.dispatch[Opcode::AliasMethod.index()] = h.alias_method;
+        self.dispatch[Opcode::Hash.index()] = h.hash;
+        self.dispatch[Opcode::ToA.index()] = h.to_a;
+        self.dispatch[Opcode::Mov.index()] = h.mov;
+        self.dispatch[Opcode::RangeIncl.index()] = h.range_incl;
+        self.dispatch[Opcode::RangeExcl.index()] = h.range_excl;
+        self.dispatch[Opcode::ConcatStr.index()] = h.concat;
+        self.dispatch[Opcode::BlockCode.index()] = h.block_code;
 
         // Trace mode (doc/tracepoint.md §5): the tables it switches
         // between and its two handlers.
@@ -1551,8 +1551,8 @@ impl Codegen {
     /// `tracepoint::trace_step` and goes on to the real handler.
     ///
     pub(crate) fn set_trace_level(&mut self, level: u8) {
-        const INIT: usize = 172;
-        const RET: usize = 80;
+        const INIT: usize = Opcode::InitMethod.index();
+        const RET: usize = Opcode::Ret.index();
         let (step, init) = self.trace_handlers.expect("the VM is constructed");
         match level {
             0 => {

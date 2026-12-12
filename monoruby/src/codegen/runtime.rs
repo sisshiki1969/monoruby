@@ -400,11 +400,10 @@ pub(crate) fn entered_by(globals: &Globals, cfp: executor::Cfp) -> Option<(bool,
     if !globals.store[iseq].contains_pc(pc) {
         return None;
     }
-    // Send-family opcodes (bytecodegen/encode.rs): 30/31 = method call,
-    // 32/33 = super, 34/35 = yield. op1's low 32 bits carry the CallSiteId.
-    match pc.opcode() {
-        30..=31 => Some((false, CallSiteId(pc.op1() as u32))),
-        32..=33 => Some((true, CallSiteId(pc.op1() as u32))),
+    // Method call / super (bytecodegen/encode.rs): op1's low 32 bits
+    // carry the CallSiteId.
+    match pc.op() {
+        Some(op) if op.is_send() => Some((op.is_super(), CallSiteId(pc.op1() as u32))),
         _ => None,
     }
 }
@@ -1059,7 +1058,7 @@ pub(super) extern "C" fn array_teq(
     array_teq_impl(vm, globals, lhs, rhs, op::cmp_teq_case_values)
 }
 
-/// `rescue *list` clause match (opcode 44): like `array_teq`, but each
+/// `rescue *list` clause match (`RescueArrayTEq`): like `array_teq`, but each
 /// element must be a Class or Module — `cmp_teq_rescue_values` raises
 /// CRuby's "class or module required for rescue clause" TypeError
 /// otherwise.
@@ -4064,10 +4063,11 @@ fn callee_of_within_barrier(vm: &Executor, target: Lfp) -> Option<Option<executo
 /// `false`, and the unwinder decides at the defining frame as before.
 ///
 fn left_receiving_call(globals: &Globals, callee: executor::Cfp, block_fid: FuncId) -> bool {
-    // Send-family opcodes (bytecodegen/encode.rs): 30/31 = method call,
-    // 32/33 = super; op1's low 32 bits carry the CallSiteId.
-    suspended_pc(globals, callee).is_some_and(|pc| match pc.opcode() {
-        30..=33 => globals.store[CallSiteId(pc.op1() as u32)].block_fid != Some(block_fid),
+    // Method call / super: op1's low 32 bits carry the CallSiteId.
+    suspended_pc(globals, callee).is_some_and(|pc| match pc.op() {
+        Some(op) if op.is_send() => {
+            globals.store[CallSiteId(pc.op1() as u32)].block_fid != Some(block_fid)
+        }
         _ => true,
     })
 }

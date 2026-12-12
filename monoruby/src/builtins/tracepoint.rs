@@ -229,10 +229,11 @@ impl TraceSites {
         extent: (usize, usize),
         defined: bool,
     ) -> Vec<TraceSite> {
-        const LOOP_START: u8 = 14;
-        const LOOP_END: u8 = 15;
-        const BR: u8 = 36;
-        const RET: u8 = 80;
+        const LOOP_START: u8 = Opcode::LoopStart.u8();
+        const LOOP_END: u8 = Opcode::LoopEnd.u8();
+        // Skipped below with the loop end: the `case` jump table.
+        const OPT_CASE: u8 = Opcode::OptCase.u8();
+        const RET: u8 = Opcode::Ret.u8();
         let line = |offset: usize| info.sourceinfo.get_line(&Loc(offset, offset)).max(0) as u32;
         let mut sites: Vec<_> = info
             .rescue_sites
@@ -251,7 +252,7 @@ impl TraceSites {
             let opcode = info.get_pc(BcIndex::from(idx)).opcode();
             // A jump is no instruction of CRuby's at this place, and the
             // loop markers are recorded under the body of their loop.
-            if *loc == Loc::default() || matches!(opcode, BR | LOOP_END) {
+            if *loc == Loc::default() || matches!(opcode, OPT_CASE | LOOP_END) {
                 continue;
             }
             let idx = idx as u32;
@@ -1324,8 +1325,8 @@ pub(crate) extern "C" fn trace_step(
 }
 
 fn step(vm: &mut Executor, globals: &mut Globals, pc: BytecodePtr) -> Result<()> {
-    const LOOP_START: u8 = 14;
-    const RET: u8 = 80;
+    const LOOP_START: u8 = Opcode::LoopStart.u8();
+    const RET: u8 = Opcode::Ret.u8();
     let cfp = vm.cfp();
     let prev = vm.trace_prev.replace((cfp, pc));
     let Some(iseq) = globals.store[cfp.lfp().func_id()].is_iseq() else {
