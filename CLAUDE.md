@@ -57,7 +57,10 @@ monoruby/                   # Workspace root
 │   │   │   ├── arch.rs     # target_arch switch (x86_64 / aarch64)
 │   │   │   ├── arch/       # Per-arch backends (VM-tier + JIT emission), mirrored
 │   │   │   │   ├── x86_64/ # {codegen,jit_module,invoker,wrapper,vmgen(+vmgen/),
-│   │   │   │   │           #  compile(+compile/),guard}  ← JIT lowering: compile,guard
+│   │   │   │   │           #  compile(+compile/),guard,jitgen,deoptimize}
+│   │   │   │   │           #  ← JIT lowering: compile,guard; jitgen = the x86
+│   │   │   │   │           #  half of codegen/jitgen.rs (write-back, side exits,
+│   │   │   │   │           #  handle_error, chain-replay stub), deoptimize
 │   │   │   │   └── aarch64/# {codegen,jit_module,invoker,wrapper,vmgen,compile,guard}
 │   │   │   ├── runtime/    # JIT runtime helpers
 │   │   │   └── jitgen/     # Bytecode → TraceIR → AsmIR (arch-neutral front-end)

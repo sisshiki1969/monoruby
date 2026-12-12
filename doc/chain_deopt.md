@@ -286,7 +286,7 @@ must convert frames across unit boundaries. A capture
 
 | Piece | Location |
 |---|---|
-| `ChainExitSpec` (compile time), `ChainReplay`, `gen_chain_replay_stub` (x86-64) | `jitgen.rs` (aarch64 form in `arch/aarch64/compile/mod.rs`) |
+| `ChainExitSpec` (compile time), `ChainReplay`, `gen_chain_replay_stub` (x86-64) | `jitgen.rs`; the stub in `arch/x86_64/jitgen.rs` (aarch64 form in `arch/aarch64/compile/mod.rs`) |
 | `AsmInst::ChainExit` (registration, no code) | `jitgen/asmir.rs`; lowered in `jitgen/asmir/compile_shared.rs` |
 | `LInst::ChainExit` | `jitgen/lir.rs` |
 | Producers (call, specialized call, yield, specialized yield) | `AbstractState::chain_exit`, `jitgen/compile/method_call.rs` |

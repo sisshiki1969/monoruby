@@ -17,7 +17,8 @@ builtin.
 Source: `codegen/jitgen/compile/escape.rs`; the state half in
 `state/slot.rs` (`SlotState::virtuals`, `LinkMode::from_caller`) and
 `state.rs`; the side-exit half in `WriteBack::virtual_obj`
-(`codegen/jitgen.rs`, and `a64_gen_virtual_materialize` on aarch64); the
+(`codegen/jitgen.rs`; emitted by `gen_virtual_materialize` in
+`codegen/arch/x86_64/jitgen.rs`, and `a64_gen_virtual_materialize` on aarch64); the
 summaries in `builtins/array.rs` and `builtins/range.rs`
 (`init_recv_escape`, `init_recv_escape_ruby`) and `executor/inline.rs`
 (`RecvEscape`, `ElementsOp`); the Range runtime helpers in
