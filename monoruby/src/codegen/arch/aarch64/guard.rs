@@ -16,7 +16,7 @@ impl Codegen {
         reg: GP,
         class_id: CachedClass,
         fail: &DestLabel,
-    ) -> bool {
+    ) {
         let r = reg.a64().0;
         let fail = fail.clone();
         match class_id.id() {
@@ -73,7 +73,6 @@ impl Codegen {
                 self.a64_guard_rvalue(r, class_id.id(), &fail);
             }
         }
-        true
     }
 
     /// Method-entry variant of [`a64_guard_class`] for the class-guard stub:

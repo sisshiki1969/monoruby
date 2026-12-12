@@ -16,7 +16,7 @@ impl Codegen {
         &mut self,
         info: FnInitInfo,
         prologue_offset: PrologueOffset,
-    ) -> bool {
+    ) {
         debug_assert_eq!(0, fdisp(), "a frameless body has no prologue");
         let lfp = GP::R14.a64().0;
         let prologue_bytes = prologue_offset.unwrap_concrete();
@@ -59,7 +59,6 @@ impl Codegen {
             monoasm_arm64!(&mut self.jit, mov x9, (0u64););
             self.a64_frame_store(9, lfp, off);
         }
-        true
     }
 
     /// Per-method ivar-cache prep: when the method accesses heap ivars, ensure

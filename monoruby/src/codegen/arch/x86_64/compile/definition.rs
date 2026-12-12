@@ -24,7 +24,7 @@ impl Codegen {
         is_module: bool,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         // r9 <- base: Option<Value>
         if let Some(base) = base {
@@ -51,7 +51,6 @@ impl Codegen {
         self.handle_error(&error);
         self.jit_class_def_sub(func_id, dst, error);
         self.fpr_restore(using_fpr);
-        true
     }
 
     pub(in crate::codegen::jitgen) fn singleton_class_def(
@@ -61,7 +60,7 @@ impl Codegen {
         func_id: FuncId,
         using_fpr: UsingFpr,
         error: &DestLabel,
-    ) -> bool {
+    ) {
         self.fpr_save(using_fpr);
         monoasm! { &mut self.jit,
             movq rdx, [rbp - (jrbp_local(base))];  // rdx <- name
@@ -73,7 +72,6 @@ impl Codegen {
         self.handle_error(&error);
         self.jit_class_def_sub(func_id, dst, error);
         self.fpr_restore(using_fpr);
-        true
     }
 
     pub(super) fn method_def(&mut self, name: IdentId, func_id: FuncId, using_fpr: UsingFpr) {

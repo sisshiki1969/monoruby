@@ -17,7 +17,7 @@ impl Codegen {
         &mut self,
         dst: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off = dst.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::defined_yield as *const () as u64;
@@ -32,7 +32,6 @@ impl Codegen {
         );
         self.a64_frame_store(0, lfp, off); // -> dst
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// "super" if super is callable, else nil. result -> dst.
@@ -40,7 +39,7 @@ impl Codegen {
         &mut self,
         dst: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off = dst.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::defined_super as *const () as u64;
@@ -55,7 +54,6 @@ impl Codegen {
         );
         self.a64_frame_store(0, lfp, off);
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// "global-variable" if $name exists, else nil. result -> dst.
@@ -64,7 +62,7 @@ impl Codegen {
         dst: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off = dst.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::defined_gvar as *const () as u64;
@@ -80,7 +78,6 @@ impl Codegen {
         );
         self.a64_frame_store(0, lfp, off);
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// "class variable" if @@name exists, else nil. result -> dst.
@@ -89,7 +86,7 @@ impl Codegen {
         dst: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off = dst.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::defined_cvar as *const () as u64;
@@ -105,7 +102,6 @@ impl Codegen {
         );
         self.a64_frame_store(0, lfp, off);
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// defined?(Const): runtime writes the result through the `dst` out-pointer.
@@ -114,7 +110,7 @@ impl Codegen {
         dst: SlotId,
         siteid: ConstSiteId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off = dst.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::defined_const as *const () as u64;
@@ -132,7 +128,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// defined?(recv.name): runtime writes the result through `dst`.
@@ -142,7 +137,7 @@ impl Codegen {
         recv: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off_dst = dst.0 as u32 * 8 + LFP_SELF as u32;
         let off_recv = recv.0 as u32 * 8 + LFP_SELF as u32;
@@ -162,7 +157,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// defined?(@name): runtime writes the result through `dst`.
@@ -171,7 +165,7 @@ impl Codegen {
         dst: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off = dst.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::defined_ivar as *const () as u64;
@@ -189,6 +183,5 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 }

@@ -7,8 +7,8 @@
 //! source-routed `SetArgumentsForwarded` copy (`a64_set_arguments_forwarded_deferred`)
 //! and the deopt-time rebuild of an elided object whose elements are in the
 //! caller's frame (`a64_gen_virtual_materialize`, `VirtualSrc::CallerSlots`).
-//! So aarch64 never bails out of JIT compilation; `compile_asmir`'s `bool` is
-//! vestigial. See `doc/aarch64-jitgen-plan.md`.
+//! So aarch64 never bails out of JIT compilation. See
+//! `doc/aarch64-jitgen-plan.md`.
 
 use super::*;
 use crate::alloc::{BUMP_INLINE_LIMIT, CELL_SIZE_SHIFT, PAGE_DATA_OFFSET};
@@ -2998,7 +2998,7 @@ impl Codegen {
         write_back: WriteBack,
         error: &DestLabel,
         base: usize,
-    ) -> bool {
+    ) {
         let error = error.clone();
         let ok = self.jit.label();
         monoasm_arm64!(&mut self.jit,
@@ -3018,7 +3018,6 @@ impl Codegen {
             b error;
         );
         self.jit.bind_label(ok);
-        true
     }
 
     /// Safepoint poll: if any lane of the poll word is set (GC request,
@@ -3047,7 +3046,7 @@ impl Codegen {
         error: &DestLabel,
         deopt: &DestLabel,
         base: usize,
-    ) -> bool {
+    ) {
         let error = error.clone();
         let deopt = deopt.clone();
         let cont = self.jit.label();
@@ -3067,7 +3066,6 @@ impl Codegen {
             cbnz x9, slow;        // any lane set -> poll
         );
         self.jit.bind_label(cont);
-        true
     }
 
     /// The poll's slow path (see `emit_exec_gc`), laid down in a side-exit
@@ -3161,7 +3159,7 @@ impl Codegen {
 
     /// rax <- Array built from the `len` slots starting at `src`.
     /// create_array(ptr=&slot[src], len). No xmm save (matches x86).
-    pub(in crate::codegen::jitgen) fn emit_create_array(&mut self, src: SlotId, len: usize) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_create_array(&mut self, src: SlotId, len: usize) {
         let lfp = GP::R14.a64().0;
         let off = src.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::create_array as *const () as u64;
@@ -3173,7 +3171,6 @@ impl Codegen {
             blr x9;                   // result in x0
             ldr x30, [sp], #16;
         );
-        true
     }
 
     /// rax <- Array literal via gen_array(vm, globals, callid, &self).
@@ -3182,7 +3179,7 @@ impl Codegen {
         callid: CallSiteId,
         inline: Option<(SlotId, u16)>,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         match inline {
             // Inline the common case (small no-splat literal) when the
             // allocator free-list addresses were captured at startup.
@@ -3191,7 +3188,6 @@ impl Codegen {
             }
             _ => self.new_array_runtime(callid, using_fpr),
         }
-        true
     }
 
     /// rax(x0) <- Array literal (splat-aware) via the runtime call site.
@@ -3426,7 +3422,7 @@ impl Codegen {
         len: u16,
         min: MinMaxOp,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let f = min.func() as u64;
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -3442,7 +3438,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// x0 <- Array of the `len` slots at `src`, addressed in the frame
@@ -3453,7 +3448,7 @@ impl Codegen {
         src: SlotId,
         len: u16,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let f = runtime::create_array as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         self.a64_caller_slot_addr(base, src, 0); // x0 = &slot[src]
@@ -3465,7 +3460,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// x0 <- the value of `slot`, addressed in the frame `base` names
@@ -3474,10 +3468,9 @@ impl Codegen {
         &mut self,
         base: SlotBase,
         slot: SlotId,
-    ) -> bool {
+    ) {
         self.a64_caller_slot_addr(base, slot, 0);
         monoasm_arm64!(&mut self.jit, ldr x0, [x0];);
-        true
     }
 
     /// x0 <- Hash literal from the `len` key/value slots at `args`.
@@ -3486,13 +3479,12 @@ impl Codegen {
         args: SlotId,
         len: usize,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         if len <= HASH_INLINE_CAP && !self.alloc_free_head_addr.is_null() {
             self.new_hash_inline(args, len, using_fpr);
         } else {
             self.new_hash_runtime(args, len, using_fpr);
         }
-        true
     }
 
     /// x0 <- Hash literal via gen_hash(vm, globals, &slot[args], len).
@@ -3611,7 +3603,7 @@ impl Codegen {
         args: SlotId,
         len: usize,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let args_off = args.0 as u32 * 8 + LFP_SELF as u32;
         let hash_off = hash.0 as u32 * 8 + LFP_SELF as u32;
@@ -3635,7 +3627,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// rax <- the Array in `dst` after concatenating the Array in `src`,
@@ -3645,7 +3636,7 @@ impl Codegen {
         dst: SlotId,
         src: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let dst_off = dst.0 as u32 * 8 + LFP_SELF as u32;
         let src_off = src.0 as u32 * 8 + LFP_SELF as u32;
@@ -3668,7 +3659,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// rax <- Range via gen_range(start, end, vm, globals, exclude_end).
@@ -3678,7 +3668,7 @@ impl Codegen {
         end: SlotId,
         exclude_end: bool,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let soff = start.0 as u32 * 8 + LFP_SELF as u32;
         let eoff = end.0 as u32 * 8 + LFP_SELF as u32;
@@ -3700,7 +3690,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// x0 <- Range(start, end, exclude_end) of an elided object
@@ -3711,7 +3700,7 @@ impl Codegen {
         end: RangeEnd,
         exclude_end: bool,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let f = runtime::create_range as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         self.a64_load_range_end(0, start);
@@ -3724,7 +3713,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// `cmp x0, endpoint` through x9 (twin of x86 `cmp_range_end`): false
@@ -3754,7 +3742,7 @@ impl Codegen {
         pure: bool,
         flags: bool,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let f = runtime::range_cover as *const () as u64;
         let slow = self.jit.label();
@@ -3780,7 +3768,7 @@ impl Codegen {
             }
             self.a64_cmp_range_end(end);
             self.jit.bind_label(exit);
-            return true;
+            return;
         }
         if inline {
             self.a64_frame_load(0, lfp, conv(arg) as u32);
@@ -3809,7 +3797,7 @@ impl Codegen {
         if pure {
             self.jit.bind_label(slow);
             self.jit.bind_label(exit);
-            return true;
+            return;
         }
         self.jit.bind_label(slow);
         self.emit_fpr_save(using_fpr, false);
@@ -3827,7 +3815,6 @@ impl Codegen {
         );
         self.emit_fpr_restore(using_fpr, false);
         self.jit.bind_label(exit);
-        true
     }
 
     /// x0 <- `(start..end).op` on an elided Range through
@@ -3840,7 +3827,7 @@ impl Codegen {
         exclude_end: bool,
         fid: FuncId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let f = runtime::range_op_fn(op) as u64;
         self.emit_fpr_save(using_fpr, false);
         self.a64_load_range_end(2, start);
@@ -3855,7 +3842,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// rax <- the `len` slots at `arg` concatenated into a String via
@@ -3867,7 +3853,7 @@ impl Codegen {
         len: u16,
         using_fpr: UsingFpr,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off = arg.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::concatenate_string as *const () as u64;
@@ -3892,7 +3878,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// x0 <- `runtime::vm_get_constant(vm, globals, site, const_version)`
@@ -3940,7 +3925,7 @@ impl Codegen {
         deopt: DestLabel,
         version: u32,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off = src.0 as u32 * 8 + LFP_SELF as u32;
         let toa = self.jit.label();
@@ -4002,7 +3987,6 @@ impl Codegen {
             b deopt;
             done:
         );
-        true
     }
 
     /// rax <- `runtime::jit_block_code(vm, globals, [src], set, pc)`.
@@ -4110,16 +4094,12 @@ impl Codegen {
     /// `NewArray`) is copied inline: its deep copy is just a header, the
     /// inline length, and the element words. Everything else calls
     /// `value_deep_copy`.
-    pub(in crate::codegen::jitgen) fn emit_deep_copy_lit(
-        &mut self,
-        v: Value,
-        using_fpr: UsingFpr,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_deep_copy_lit(&mut self, v: Value, using_fpr: UsingFpr) {
         if self.emit_inline_string_lit(v, using_fpr) {
-            return true;
+            return;
         }
         if self.emit_heap_array_lit(v, using_fpr) {
-            return true;
+            return;
         }
         if let Some(elems) = v
             .inline_copyable_array()
@@ -4146,10 +4126,9 @@ impl Codegen {
             self.jit.bind_label(slow);
             self.deep_copy_lit_call(v, using_fpr);
             self.jit.bind_label(cont);
-            return true;
+            return;
         }
         self.deep_copy_lit_call(v, using_fpr);
-        true
     }
 
     ///
@@ -4257,9 +4236,9 @@ impl Codegen {
     /// bottom (`[sp, sp+16)`) and the fp saves are placed *above* it,
     /// so the call-site pc store (`ContFramePc`, `[sp]`) and the
     /// callee never touch a live saved float.
-    pub(in crate::codegen::jitgen) fn emit_fpr_save(&mut self, using_fpr: UsingFpr, cont: bool) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_fpr_save(&mut self, using_fpr: UsingFpr, cont: bool) {
         if using_fpr.not_any() && !cont {
-            return true;
+            return;
         }
         let pad = if cont { CONTINUATION_FRAME_SIZE } else { 0 } as u32;
         let sp_offset = using_fpr.offset() as u32 + pad;
@@ -4273,13 +4252,12 @@ impl Codegen {
                 i += 1;
             }
         }
-        true
     }
 
     /// Restore the live FP pool registers and pop the save area after a C-call.
-    pub(in crate::codegen::jitgen) fn emit_fpr_restore(&mut self, using_fpr: UsingFpr, cont: bool) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_fpr_restore(&mut self, using_fpr: UsingFpr, cont: bool) {
         if using_fpr.not_any() && !cont {
-            return true;
+            return;
         }
         let pad = if cont { CONTINUATION_FRAME_SIZE } else { 0 } as u32;
         let sp_offset = using_fpr.offset() as u32 + pad;
@@ -4293,7 +4271,6 @@ impl Codegen {
             }
         }
         monoasm_arm64!(&mut self.jit, add sp, sp, #(sp_offset););
-        true
     }
 
     /// Reload the live FP pool registers from the save area *without* popping
@@ -4555,10 +4532,7 @@ impl Codegen {
 
     /// Loop-JIT entry stack setup: pin `sp` to this frame's canonical depth
     /// (`a64_addr_sub` materializes an out-of-immediate-range offset).
-    pub(in crate::codegen::jitgen) fn emit_loop_jit_rsp_bump(
-        &mut self,
-        offset: LoopRspOffset,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_loop_jit_rsp_bump(&mut self, offset: LoopRspOffset) {
         // This body is reached by `loop_start` from *either* producer of a
         // Ruby frame, and inherits that frame's `sp`. The two do not reserve
         // the same thing: the VM's `init_method` reserves the iseq's
@@ -4580,7 +4554,6 @@ impl Codegen {
         let below = offset.unwrap_concrete();
         self.a64_addr_sub(10, 29, below as u32);
         monoasm_arm64!(&mut self.jit, mov sp, x10;);
-        true
     }
 
     /// `lhs === rhs` for an Array lhs via runtime::array_teq (x0=vm, x1=globals,
@@ -4591,7 +4564,7 @@ impl Codegen {
         rhs: SlotId,
         using_fpr: UsingFpr,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off_l = lhs.0 as u32 * 8 + LFP_SELF as u32;
         let off_r = rhs.0 as u32 * 8 + LFP_SELF as u32;
@@ -4617,16 +4590,11 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// `any element truthy` for the array in `reg` via runtime::array_any
     /// (x0=vm, x1=globals, x2=val); Value result in x0. Cannot raise.
-    pub(in crate::codegen::jitgen) fn emit_array_any(
-        &mut self,
-        reg: SlotId,
-        using_fpr: UsingFpr,
-    ) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_array_any(&mut self, reg: SlotId, using_fpr: UsingFpr) {
         let lfp = GP::R14.a64().0;
         let off = reg.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::array_any as *const () as u64;
@@ -4643,7 +4611,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// Build a Regexp from the `len` interpolated parts based at slot `arg` via
@@ -4657,7 +4624,7 @@ impl Codegen {
         len: u16,
         using_fpr: UsingFpr,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off = arg.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::concatenate_regexp as *const () as u64;
@@ -4682,7 +4649,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// Multiple-assignment array expansion via
@@ -4701,7 +4667,7 @@ impl Codegen {
         bop: DestLabel,
         version: u32,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         let rest = if let Some(rest_pos) = rest_pos {
             rest_pos as u64 + 1
         } else {
@@ -4758,7 +4724,6 @@ impl Codegen {
         if let Some(exit) = fast {
             self.jit.bind_label(exit);
         }
-        true
     }
 
     ///
@@ -4847,7 +4812,7 @@ impl Codegen {
     /// `raise` — runtime::raise_err(vm, err_val) then unwind. The value to
     /// raise is in the accumulator scratch (GP::Rax = x0), so it is moved into
     /// x1 *before* x0 is overwritten with the executor.
-    pub(in crate::codegen::jitgen) fn emit_raise(&mut self, loop_jit_spill_bytes: usize) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_raise(&mut self, loop_jit_spill_bytes: usize) {
         let raise = self.entry_raise();
         let acc = GP::Rax.a64().0; // x0
         let f = runtime::raise_err as *const () as u64;
@@ -4861,7 +4826,6 @@ impl Codegen {
         );
         self.a64_undo_loop_rsp_bump(loop_jit_spill_bytes);
         self.a64_far_branch(&raise, false);
-        true
     }
 
     /// `retry` — set PC (x21) to `pc + 1`, call runtime::err_retry(vm), unwind.
@@ -4869,7 +4833,7 @@ impl Codegen {
         &mut self,
         pc: BytecodePtr,
         loop_jit_spill_bytes: usize,
-    ) -> bool {
+    ) {
         let raise = self.entry_raise();
         // Point PC at the retry instruction itself: aarch64's `entry_raise`
         // forwards PC to `handle_error` unchanged (x86 subtracts one bytecode),
@@ -4889,7 +4853,6 @@ impl Codegen {
         );
         self.a64_undo_loop_rsp_bump(loop_jit_spill_bytes);
         self.a64_far_branch(&raise, false);
-        true
     }
 
     /// `redo` — like `retry` but runtime::err_redo(vm).
@@ -4897,7 +4860,7 @@ impl Codegen {
         &mut self,
         pc: BytecodePtr,
         loop_jit_spill_bytes: usize,
-    ) -> bool {
+    ) {
         let raise = self.entry_raise();
         // PC at the redo instruction itself (see `emit_retry` for why).
         let pcv = pc.as_ptr() as u64;
@@ -4912,7 +4875,6 @@ impl Codegen {
         );
         self.a64_undo_loop_rsp_bump(loop_jit_spill_bytes);
         self.a64_far_branch(&raise, false);
-        true
     }
 
     /// End of an `ensure` clause — runtime::ensure_end(vm) returns a nonzero
@@ -4924,7 +4886,7 @@ impl Codegen {
         loop_jit_spill_bytes: usize,
         spliced_break: Option<LSplicedArm>,
         spliced_ret: Option<LSplicedArm>,
-    ) -> bool {
+    ) {
         let raise = self.entry_raise();
         debug_assert_eq!(0, fdisp(), "a frameless body has no ensure");
         let cont = self.jit.label();
@@ -4954,7 +4916,7 @@ impl Codegen {
             );
             self.a64_far_branch(&raise, false);
             self.jit.bind_label(cont.clone());
-            return true;
+            return;
         }
         // Spliced form (#1185) — mirrors x86 `emit_ensure_end`: the runtime
         // dispatch classifies the deferred unwind (x0 = code, x1 = value);
@@ -5048,7 +5010,6 @@ impl Codegen {
         );
         self.a64_far_branch(&raise, false);
         self.jit.bind_label(cont.clone());
-        true
     }
 
     /// Stage 1' write-through — mirror of x86 `emit_store_outer_fpr_home_f`:
@@ -5065,8 +5026,8 @@ impl Codegen {
         src: OuterFprSrc,
         disp: Option<i64>,
         base: usize,
-    ) -> bool {
-        let Some(disp) = disp else { return true };
+    ) {
+        let Some(disp) = disp else { return };
         // The outer frame is `disp` above the frame being emitted.
         let disp = disp - fdisp() as i64;
         match src {
@@ -5087,7 +5048,6 @@ impl Codegen {
                 );
             }
         }
-        true
     }
 
     /// Stage 1'' surrender write — mirror of x86
@@ -5100,7 +5060,7 @@ impl Codegen {
         disp: i64,
         offset: usize,
         reg: SlotId,
-    ) -> bool {
+    ) {
         let f64_to_val_addr = self.jit.get_label_address(&self.f64_to_val).as_ptr() as u64;
         let disp = disp - fdisp() as i64;
         monoasm_arm64!(&mut self.jit,
@@ -5111,7 +5071,6 @@ impl Codegen {
             blr x9;              // x0 = Value
         );
         self.store_dyn_var_specialized(offset, reg, GP::Rax);
-        true
     }
 
     /// Stage 3a home read — mirror of x86 `emit_load_outer_fpr_home_f`:
@@ -5121,7 +5080,7 @@ impl Codegen {
         dst: FPReg,
         disp: i64,
         base: usize,
-    ) -> bool {
+    ) {
         let disp = disp - fdisp() as i64;
         monoasm_arm64!(&mut self.jit,
             mov x10, (disp as u64);
@@ -5129,7 +5088,6 @@ impl Codegen {
             ldr d0, [x10];
         );
         self.a64_fpr_save(dst, 0, base); // d0 -> dst (pool fmov or spill store)
-        true
     }
 
     /// Stage-C loop-entry init — mirror of x86
@@ -5142,7 +5100,7 @@ impl Codegen {
         src: GP,
         disp: i64,
         deopt: &DestLabel,
-    ) -> bool {
+    ) {
         let r = src.a64().0;
         let rdi = GP::Rdi.a64().0;
         let disp = disp - fdisp() as i64;
@@ -5180,7 +5138,6 @@ impl Codegen {
             add x10, x29, x10;
             str d0, [x10];
         );
-        true
     }
 
     /// `SplicedExitToOuter` (#1185, stage 2) — mirror of x86
@@ -5197,7 +5154,7 @@ impl Codegen {
         callee: usize,
         expect: usize,
         pc: BytecodePtr,
-    ) -> bool {
+    ) {
         let raise = self.entry_raise();
         let f = match kind {
             SplicedExitKind::Break => runtime::defer_block_break_at as *const () as u64,
@@ -5230,7 +5187,6 @@ impl Codegen {
             mov x0, (tag);
         );
         self.method_return_specialized(callee);
-        true
     }
 
     /// The host-side half: branch to *dest* when x0 carries this kind's
@@ -5239,11 +5195,10 @@ impl Codegen {
         &mut self,
         kind: SplicedExitKind,
         dest: &DestLabel,
-    ) -> bool {
+    ) {
         let tag = kind.outer_tag();
         monoasm_arm64!(&mut self.jit, cmp x0, #(tag as u32););
         self.jit.bcond_label(monoasm::Cond::Eq, dest);
-        true
     }
 
     /// `dst <- sp + (ofs - RSP_LOCAL_FRAME)` (the absolute callee-slot address).
@@ -5289,7 +5244,7 @@ impl Codegen {
         labels: &SideExitLabels,
         inst: AsmInst,
         class_version: DestLabel,
-    ) -> bool {
+    ) {
         // The specialized (inlined-frame) AsmInst family is lowered here; every
         // other variant is handled by the shared `compile_asmir` dispatcher, so
         // the wildcard below is `unreachable!()` rather than a bail.
@@ -5375,7 +5330,7 @@ impl Codegen {
                 let offset = store[callee_fid].get_offset();
                 // D1 source-routed: the whole bind is a compile-time
                 // constant (see `forwarded_deferred_layout`).
-                return match deferred_src {
+                match deferred_src {
                     Some((src, len)) => {
                         let layout = store[callee_fid]
                             .forwarded_deferred_layout(lead_num, len as usize);
@@ -5385,7 +5340,7 @@ impl Codegen {
                             kw_route.map(|route| (store[callee_fid].kw_reg_pos(), route));
                         self.a64_set_arguments_forwarded_deferred(
                             offset, recv, args, lead_num, src, layout, kw_route,
-                        )
+                        );
                     }
                     // Eager (rest Array materialized): the callee is req-only
                     // (the front-end routes optional-taking eager forwards to
@@ -5407,15 +5362,14 @@ impl Codegen {
                             lead_num,
                             expected_len,
                             kwrest_guard,
-                        )
+                        );
                     }
-                };
+                }
             }
             // Every other AsmInst variant is handled by the shared
             // `compile_asmir` dispatcher before reaching here, so the wildcard
             // is unreachable (mirrors x86 `compile_asmir_arch`'s wildcard).
             _ => unreachable!("handled by the shared compile_asmir dispatcher"),
         }
-        true
     }
 }

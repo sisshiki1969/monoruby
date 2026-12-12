@@ -1280,6 +1280,7 @@ impl ISeqInfo {
         self.class_dispatch = Some(dispatch);
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn dump_jit_enntry(&self) {
         eprintln!("{:?}", self.jit_entry);
     }

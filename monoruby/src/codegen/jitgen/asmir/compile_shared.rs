@@ -25,11 +25,8 @@ impl Codegen {
     ///
     /// Lower one `AsmInst`. The single entry point both backends' drivers call.
     ///
-    /// Both backends lower every `AsmInst`, so this never bails — the `bool`
-    /// it (and the per-arch emission primitives) returns is always `true` and
-    /// is ignored by the callers. It is kept only because flipping ~80 dispatch
-    /// arms and ~100 leaf emitters to `()` is pure churn; the driver chain
-    /// (`gen_asm` / `gen_machine_code` / `jit_compile`) no longer acts on it.
+    /// Both backends lower every `AsmInst`, so this never bails and returns
+    /// nothing (it once returned a "decline this compile" `bool`).
     ///
     pub(in crate::codegen::jitgen) fn compile_asmir(
         &mut self,
@@ -38,7 +35,7 @@ impl Codegen {
         labels: &SideExitLabels,
         inst: AsmInst,
         class_version: DestLabel,
-    ) -> bool {
+    ) {
         match inst {
             // Source-position record (no machine code).
             AsmInst::BcIndex(i) => {
@@ -1937,10 +1934,9 @@ impl Codegen {
             }
             // Not a shared instruction: hand off to the per-arch backend.
             other => {
-                return self.compile_asmir_arch(store, frame, labels, other, class_version);
+                self.compile_asmir_arch(store, frame, labels, other, class_version);
             }
         }
-        true
     }
 
     ///

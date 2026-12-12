@@ -242,11 +242,13 @@ pub(crate) fn set_fdisp(disp: i32) -> i32 {
 }
 
 /// `conv` for the frame being emitted: `[r14 - jconv(slot)]`.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn jconv(reg: SlotId) -> i32 {
     conv(reg) + fdisp()
 }
 
 /// `rbp_local` for the frame being emitted: `[rbp - jrbp_local(slot)]`.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn jrbp_local(reg: SlotId) -> i32 {
     rbp_local(reg) + fdisp()
 }

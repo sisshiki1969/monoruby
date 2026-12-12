@@ -941,7 +941,7 @@ impl Codegen {
     /// the callee frame. Returns rax==0 (None) on error (followed by a
     /// HandleError in the IR). `offset` (callee frame size, 16-aligned) is
     /// reserved below sp around the call (large frames go through `a64_sp_*`).
-    pub(super) fn a64_set_arguments(&mut self, callid: CallSiteId, fid: FuncId, offset: usize) -> bool {
+    pub(super) fn a64_set_arguments(&mut self, callid: CallSiteId, fid: FuncId, offset: usize) {
         let f = crate::runtime::jit_generic_set_arguments as *const () as u64;
         monoasm_arm64!(&mut self.jit,
             mov x0, x19;                       // vm
@@ -960,7 +960,6 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             ldr x30, [sp], #16;                // restore LR
         );
-        true
     }
 
     /// Lower `YieldArrayExpand`: block-style single-Array auto-splat with the
@@ -1063,7 +1062,7 @@ impl Codegen {
         src: SlotId,
         layout: ForwardedLayout,
         kw_route: Option<(SlotId, Box<[Option<SlotId>]>)>,
-    ) -> bool {
+    ) {
         // Fixed lowering temps (x9..x15 are never GP-mapped; x10 is the
         // internal scratch of `a64_frame_load/store`, so it is left free):
         //   x13 = callee LFP base (sp - RSP_LOCAL_FRAME), stable across the copy
@@ -1162,7 +1161,6 @@ impl Codegen {
                 }
             }
         }
-        true
     }
 
     /// Lower the *eager* (non-deferred) `SetArgumentsForwarded` fast path: the
@@ -1188,7 +1186,7 @@ impl Codegen {
         lead_num: usize,
         expected_len: usize,
         kwrest_guard: Option<SlotId>,
-    ) -> bool {
+    ) {
         const CLFP: u32 = 13;
         const VAL: u32 = 12;
         const ARR: u32 = 11;
@@ -1265,7 +1263,6 @@ impl Codegen {
         self.jit.bind_label(fallback);
         self.jit_set_arguments_forwarded_helper(callid, fid, offset);
         self.jit.bind_label(done);
-        true
     }
 
     /// Lower `SetArgumentsForwardedHelper`: same asm shape as
@@ -1278,7 +1275,7 @@ impl Codegen {
         callid: CallSiteId,
         fid: FuncId,
         offset: usize,
-    ) -> bool {
+    ) {
         let f = crate::runtime::jit_forwarded_set_arguments as *const () as u64;
         monoasm_arm64!(&mut self.jit,
             mov x0, x19;                       // vm
@@ -1297,7 +1294,6 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             ldr x30, [sp], #16;                // restore LR
         );
-        true
     }
 
     /// Lower `Call` (the call itself): set the callee LFP, push a control
@@ -1896,7 +1892,7 @@ impl Codegen {
     /// Hash (runtime::empty_hash, no args, result in x0). Mirrors the x86 inline
     /// path (no xmm save — no xmm is live at kw-rest setup). Bails on an
     /// out-of-range frame offset.
-    pub(in crate::codegen::jitgen) fn emit_check_kw_rest(&mut self, slot: SlotId) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_check_kw_rest(&mut self, slot: SlotId) {
         let lfp = GP::R14.a64().0; // x22
         let off = slot.0 as u32 * 8 + LFP_SELF as u32;
         let exit = self.jit.label();
@@ -1916,7 +1912,6 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
         exit:
         );
-        true
     }
 
     /// Lower the generic `Yield` (block call whose target is resolved at runtime
@@ -1940,7 +1935,7 @@ impl Codegen {
         simple: Option<(SlotId, usize)>,
         error: &DestLabel,
         evict: AsmEvict,
-    ) -> bool {
+    ) {
         // Closely mirrors the proven VM `a64_op_yield`. x25/x26 are callee-saved
         // and used by neither the JIT global set (x19-x23) nor JIT'd code, so
         // they survive the C calls and hold the outer LFP / funcdata. The
@@ -2152,7 +2147,6 @@ impl Codegen {
         }
         self.jit.bind_label(done);
         self.set_deopt_with_return_addr(return_addr, evict);
-        true
     }
 
     // ---- callee-frame argument stores ([sp + (ofs - RSP_LOCAL_FRAME)]) ------
@@ -2169,7 +2163,7 @@ impl Codegen {
         ret: SlotId,
         outer: usize,
         slot: SlotId,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let rax = GP::Rax.a64().0; // x0
         let off = ret.0 as u32 * 8 + LFP_SELF as u32;
@@ -2209,7 +2203,6 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit, exit:);
         // store_rax(ret): [lfp - off] <- x0
         self.a64_frame_store(rax, lfp, off);
-        true
     }
 
     /// `&block` captured as a Proc value: runtime::block_arg(vm, globals, lfp,
@@ -2228,7 +2221,7 @@ impl Codegen {
         call_site_bc_ptr: BytecodePtr,
         error: &DestLabel,
         forward: bool,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off = ret.0 as u32 * 8 + LFP_SELF as u32;
         let cs = call_site_bc_ptr.as_ptr() as u64;
@@ -2254,6 +2247,5 @@ impl Codegen {
         self.emit_handle_error(error);
         let rax = GP::Rax.a64().0;
         self.a64_frame_store(rax, lfp, off); // ret <- Proc
-        true
     }
 }

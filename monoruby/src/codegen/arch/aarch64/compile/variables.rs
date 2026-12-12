@@ -59,7 +59,7 @@ impl Codegen {
         name: IdentId,
         cache: u64,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let f = runtime::get_global_var as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -73,27 +73,24 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// `x0 <- $!`. The whole of `AsmInst::LoadErrinfo`: `$!` is a plain
     /// `Value` field of the `Executor` that x19 already points at.
-    pub(in crate::codegen::jitgen) fn emit_load_errinfo(&mut self) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_load_errinfo(&mut self) {
         monoasm_arm64!(&mut self.jit,
             ldr x0, [x19, #(EXECUTOR_ERRINFO as u32)];
         );
-        true
     }
 
     /// `$! <- src`. The whole of `AsmInst::StoreErrinfo`.
-    pub(in crate::codegen::jitgen) fn emit_store_errinfo(&mut self, src: SlotId) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_store_errinfo(&mut self, src: SlotId) {
         let lfp = GP::R14.a64().0;
         let off = src.0 as u32 * 8 + LFP_SELF as u32;
         self.a64_frame_load(0, lfp, off); // x0 = val (from slot)
         monoasm_arm64!(&mut self.jit,
             str x0, [x19, #(EXECUTOR_ERRINFO as u32)];
         );
-        true
     }
 
     /// $gvar <- src via runtime::set_global_var(vm, globals, name, val,
@@ -104,7 +101,7 @@ impl Codegen {
         cache: u64,
         src: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0;
         let off = src.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::set_global_var as *const () as u64;
@@ -123,7 +120,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// rax <- @@cvar via runtime::get_class_var(vm, globals, name, cache);
@@ -133,7 +129,7 @@ impl Codegen {
         name: IdentId,
         cache: u64,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let f = runtime::get_class_var as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -147,23 +143,21 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// rax <- dynamic (outer-frame) local. Walk `outer` outer-LFP links
     /// (LFP_OUTER == 0, so `[lfp]` is the next outer frame), then load the slot.
     /// Mirrors x86 `load_dyn_var`.
-    pub(in crate::codegen::jitgen) fn emit_load_dyn_var(&mut self, src: DynVar) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_load_dyn_var(&mut self, src: DynVar) {
         let lfp = GP::R14.a64().0;
         let off = src.reg.0 as u32 * 8 + LFP_SELF as u32;
         let rax = GP::Rax.a64().0;
         self.a64_get_outer(src.outer, lfp, rax);
         self.a64_frame_load(rax, rax, off);
-        true
     }
 
     /// dynamic (outer-frame) local <- src. Symmetric to `emit_load_dyn_var`.
-    pub(in crate::codegen::jitgen) fn emit_store_dyn_var(&mut self, dst: DynVar, src: GP) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_store_dyn_var(&mut self, dst: DynVar, src: GP) {
         let lfp = GP::R14.a64().0;
         let off = dst.reg.0 as u32 * 8 + LFP_SELF as u32;
         let s = src.a64().0;
@@ -173,7 +167,6 @@ impl Codegen {
         // register it is.
         self.a64_get_outer(dst.outer, lfp, 9);
         self.a64_frame_store(s, 9, off);
-        true
     }
 
     ///
@@ -357,7 +350,7 @@ impl Codegen {
         is_object_ty: bool,
         using_fpr: UsingFpr,
         wb: bool,
-    ) -> bool {
+    ) {
         let ivar = ivarid.get() as u32;
         let idx = if is_object_ty {
             ivar - OBJECT_INLINE_IVAR as u32
@@ -409,7 +402,6 @@ impl Codegen {
         );
         self.emit_fpr_restore(using_fpr, false);
         monoasm_arm64!(&mut self.jit, exit:);
-        true
     }
 
     /// Load a heap-spilled instance variable into the accumulator (x23). Unless
@@ -422,7 +414,7 @@ impl Codegen {
         is_object_ty: bool,
         self_: bool,
         dst: GP,
-    ) -> bool {
+    ) {
         let ivar = ivarid.get() as u32;
         let idx = if is_object_ty {
             ivar - OBJECT_INLINE_IVAR as u32
@@ -455,12 +447,11 @@ impl Codegen {
             mov x(dst), (NIL_VALUE);
         exit:
         );
-        true
     }
 
     /// Alias a global var via runtime::alias_global_var(globals=x20, new, old).
     /// Bails when an xmm pool register is live.
-    pub(in crate::codegen::jitgen) fn emit_alias_gvar(&mut self, new: IdentId, old: IdentId, using_fpr: UsingFpr) -> bool {
+    pub(in crate::codegen::jitgen) fn emit_alias_gvar(&mut self, new: IdentId, old: IdentId, using_fpr: UsingFpr) {
         let f = runtime::alias_global_var as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -473,7 +464,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// Check class variable existence via runtime::check_class_var(vm, globals,
@@ -484,7 +474,7 @@ impl Codegen {
         name: IdentId,
         cache: u64,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let f = runtime::check_class_var as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -498,7 +488,6 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 
     /// @@cvar <- src via runtime::set_class_var(vm, globals, name, val). The
@@ -511,7 +500,7 @@ impl Codegen {
         cache: u64,
         src: SlotId,
         using_fpr: UsingFpr,
-    ) -> bool {
+    ) {
         let lfp = GP::R14.a64().0; // x22
         let off = src.0 as u32 * 8 + LFP_SELF as u32;
         let f = runtime::set_class_var as *const () as u64;
@@ -530,6 +519,5 @@ impl Codegen {
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
-        true
     }
 }

@@ -1102,8 +1102,9 @@ pub struct Codegen {
     invoker_code: (CodePtr, CodePtr),
     vm_entry: DestLabel,
     vm_fetch: DestLabel,
+    #[cfg(target_arch = "x86_64")]
     jit_class_guard_fail: DestLabel,
-
+    #[cfg(target_arch = "x86_64")]
     div_by_zero: DestLabel,
     ///
     /// Get class id.
@@ -1707,7 +1708,9 @@ impl Codegen {
             vm_code_position: (None, 0, None, 0),
             invoker_code,
             vm_fetch: entry_panic.clone(),
+            #[cfg(target_arch = "x86_64")]
             jit_class_guard_fail: entry_panic.clone(),
+            #[cfg(target_arch = "x86_64")]
             div_by_zero: entry_panic.clone(),
             get_class,
             init_stack_limit,

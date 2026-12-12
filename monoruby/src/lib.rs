@@ -3,12 +3,6 @@
 #![feature(iter_next_chunk)]
 #![feature(step_trait)]
 #![feature(coverage_attribute)]
-// The aarch64 backend carries the JIT subsystem's pure-Rust support code
-// (threshold constants, FP-register allocation types, JIT runtime arg-handling
-// helpers, etc.) but not all of the x86-only asm-emitting parts, leaving some
-// of these helpers unreferenced there. Allow that here rather than
-// arch-gating each one individually.
-#![cfg_attr(target_arch = "aarch64", allow(dead_code, unused_mut))]
 
 /// Wrap a JIT inline-method generator for the `define_builtin_inline_*`
 /// registrars. On x86-64 it boxes the generator. The inline asm of these
@@ -112,6 +106,7 @@ const STRING_INLINE_CAP: usize = 32;
 /// (ActiveRecord's boot nests far beyond the old 64 KiB budget); the
 /// enclosing native stack still leaves ≥1 MiB of headroom for the Rust
 /// frames of builtins running beneath the deepest Ruby frame.
+#[cfg(target_arch = "x86_64")]
 const MAIN_STACK_SIZE: usize = 1024 * 1024;
 /// Ruby-frame stack budget for fiber contexts, whose stacks
 /// are fixed 256 KiB allocations (`FIBER_STACK_SIZE`)

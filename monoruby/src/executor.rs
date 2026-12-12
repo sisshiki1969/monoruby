@@ -146,6 +146,7 @@ pub fn terminate_with_signal(signo: i32) -> ! {
 /// slot (== 0) and the JIT passes the call site's compile-time constant.
 pub type BinaryOpFn =
     extern "C" fn(&mut Executor, &mut Globals, Value, Value, bool) -> Option<Value>;
+#[cfg(target_arch = "x86_64")]
 pub type UnaryOpFn = extern "C" fn(&mut Executor, &mut Globals, Value, bool) -> Option<Value>;
 
 pub(crate) const RSP_LOCAL_FRAME: i32 = 40;
