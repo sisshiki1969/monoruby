@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d2862c7e.js";
+            window.path_to_searchindex_js = "../searchindex-007218fd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -288,7 +288,7 @@ the lexical-parent chain.</p>
 <hr>
 <h2 id="3-where-each-resolution-layer-would-have-broken"><a class="header" href="#3-where-each-resolution-layer-would-have-broken">3. Where each resolution layer would have broken</a></h2>
 <h3 id="31-global-method-cache"><a class="header" href="#31-global-method-cache">3.1 Global method cache</a></h3>
-<p><code>Store::check_method_for_class_with_version</code> (<code>globals/store.rs</code>)</p>
+<p><code>Store::lookup_method</code> → <code>Store::lookup_cached</code> (<code>globals/store.rs</code>)</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>let mut cache = self.method_cache.borrow_mut();
@@ -327,7 +327,7 @@ anyway, because <code>using</code> is a load-time event, not a hot-path one.</p>
 </span>fn jit_check_method(&amp;self, class_id: ClassId, name: IdentId) -&gt; Option&lt;(FuncId, Visibility)&gt; {
     let class_version = self.class_version();
     let entry = self.store
-        .check_method_for_class_with_version(class_id, name, class_version)?;
+        .lookup_method(class_id, name, RefinementSetId::EMPTY, class_version)?;
     Some((entry.func_id()?, entry.visibility()))
 }
 <span class="boring">}</span></code></pre>
@@ -477,8 +477,9 @@ per scope during startup, never in a loop.</p>
 (<code>no_to_str</code>, <code>neq_basic_at</code>, …) <strong>keep their existing key</strong>, and simply
 refuse to serve a name in <code>refined_names</code>;</li>
 <li>those names — and only those — take
-the refined search (<code>Store::search_method_refined</code> and the
-<code>find_method_for_*_refined</code> entries in <code>globals/store/class.rs</code>).</li>
+the refined search (<code>ClassInfoTable::search_method_from</code> with the
+scope’s refinements, reached through <code>Store::lookup_method</code> and the
+<code>find_method_for_*</code> entries given a non-empty set).</li>
 </ul>
 <p>A program that refines <code>String#blank?</code> pays nothing on <code>Array#each</code>,
 <code>Integer#+</code>, or any of the other tens of thousands of call sites. The tax
