@@ -131,4 +131,34 @@ mod tests {
         "#,
         );
     }
+
+    #[test]
+    fn deprecated_constant_goes_through_warning_warn() {
+        // #2469: the warning reaches an override of `Warning.warn` with
+        // its category, as CRuby's `rb_category_warn` delivers it, for a
+        // read and for `remove_const`; `$VERBOSE = nil` silences it and
+        // so does `Warning[:deprecated] = false`.
+        run_test_once(
+            r#"
+            $w = []
+            def Warning.warn(m, category: :none) = ($w << [m.sub(/\A.+?:\d+: /, ""), category])
+            Warning[:deprecated] = true
+            class A; X = 1; Y = 2; Z = 3; end
+            A.deprecate_constant(:X, :Y, :Z)
+            A::X
+            A.const_get(:X)
+            A.send(:remove_const, :Y)
+            v = $VERBOSE
+            $VERBOSE = nil
+            A::X
+            $VERBOSE = v
+            Warning[:deprecated] = false
+            A::Z
+            Warning[:deprecated] = true
+            def Warning.warn(m) = ($w << [m.sub(/\A.+?:\d+: /, ""), :arity1])
+            A::Z
+            $w
+        "#,
+        );
+    }
 }

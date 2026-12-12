@@ -2423,8 +2423,11 @@ pub(crate) fn emit_verbose_warning(
 ///
 /// Emit the CRuby-compatible "constant ... is deprecated" warning when
 /// reading a constant marked via `Module#deprecate_constant`. Gated by
-/// `Warning[:deprecated]`; writes to Ruby-level `$stderr` so mspec's
-/// `should complain` matcher captures it. `qualified_name` is the full
+/// `Warning[:deprecated]`, and delivered as CRuby's
+/// `rb_category_warn(RB_WARN_CATEGORY_DEPRECATED, ...)` is: through
+/// `Warning.warn(msg, category: :deprecated)` (`Kernel#__warn_deprecated`),
+/// so an override of `Warning.warn` sees it with its category, and silent
+/// under `$VERBOSE = nil` (#2469). `qualified_name` is the full
 /// `OwnerName::ConstantName` path that CRuby includes in the message.
 ///
 pub(crate) fn emit_deprecated_constant_warning(
@@ -2440,22 +2443,7 @@ pub(crate) fn emit_deprecated_constant_warning(
         .const_read_location(globals)
         .map_or(String::new(), |loc| format!("{loc}: "));
     let msg = format!("{at}warning: constant {qualified_name} is deprecated\n");
-    let stderr = globals
-        .get_gvar(IdentId::get_id("$stderr"))
-        .unwrap_or(Value::nil());
-    if stderr.is_nil() {
-        return Ok(());
-    }
-    let msg_val = Value::string(msg);
-    vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("write"),
-        stderr,
-        &[msg_val],
-        None,
-        None,
-    )?;
-    Ok(())
+    vm.warn_deprecated(globals, &msg)
 }
 
 ///
