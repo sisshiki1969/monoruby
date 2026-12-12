@@ -2545,9 +2545,10 @@ impl<'a> JitContext<'a> {
         // not a gate here.
         let init_fid = self
             .store
-            .check_method_for_class_with_version(
+            .lookup_method(
                 class_id,
                 IdentId::INITIALIZE,
+                RefinementSetId::EMPTY,
                 self.class_version(),
             )
             .and_then(|e| e.func_id());

@@ -861,7 +861,10 @@ fn frame_defined_class(globals: &Globals, frame: Cfp) -> Option<Value> {
     };
     let fid = method_lfp.func_id();
     let self_class = method_lfp.self_val().class();
-    let owner = match globals.store.find_method_for_class(self_class, name) {
+    let owner = match globals
+        .store
+        .find_method_for_class(self_class, name, RefinementSetId::EMPTY)
+    {
         Ok((found, _, owner)) if found == fid => owner,
         _ => *globals.store[fid].owner_class().first()?,
     };

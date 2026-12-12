@@ -180,13 +180,7 @@ impl Store {
     }
 
     ///
-    /// Resolve *name* for a receiver of class *class_id* as seen from a
-    /// scope whose activated refinements are *set*.
-    ///
-    /// The `set.is_empty()` case — every call site in a program that
-    /// never refines anything, and every call site outside a `using` in
-    /// one that does — is the untouched fast path, global method cache
-    /// and all. Only a non-empty set walks the chain uncached.
+    /// [`Self::lookup_method`] at the current class version.
     ///
     #[inline]
     pub(crate) fn check_method_with_refinements(
@@ -195,38 +189,7 @@ impl Store {
         name: IdentId,
         set: RefinementSetId,
     ) -> Option<MethodTableEntry> {
-        self.check_method_with_refinements_with_version(
-            class_id,
-            name,
-            set,
-            Globals::class_version(),
-        )
-    }
-
-    /// [`Self::check_method_with_refinements`] with the class version
-    /// supplied by the caller: the unrefined fallback is version-stamped,
-    /// and `Globals::class_version()` borrows the CODEGEN RefCell, which
-    /// is unavailable during JIT compilation (use
-    /// `JitContext::class_version()` there).
-    pub(crate) fn check_method_with_refinements_with_version(
-        &self,
-        class_id: ClassId,
-        name: IdentId,
-        set: RefinementSetId,
-        class_version: u32,
-    ) -> Option<MethodTableEntry> {
-        // `BOOL_CLASS` is an internal lookup key with no module object of
-        // its own; the unrefined path knows how to unify `TrueClass` and
-        // `FalseClass` for it, and `Executor::find_method` retries with
-        // the receiver's real class — which does walk the refined chain.
-        if set.is_empty() {
-            return self.check_method_for_class_with_version(class_id, name, class_version);
-        }
-        let Some(module) = self[class_id].try_get_module() else {
-            return self.check_method_for_class_with_version(class_id, name, class_version);
-        };
-        self.classes
-            .search_method_refined(module, name, self.refinements.entries(set))
+        self.lookup_method(class_id, name, set, Globals::class_version())
     }
 
     ///
@@ -252,7 +215,7 @@ impl Store {
         };
         let found =
             self.classes
-                .search_module_method_refined(module, name, self.refinements.entries(set));
+                .search_method_from(module, name, self.refinements.entries(set), true);
         match self[class_id].refined_class() {
             Some(refined) if found.is_none() => self.check_instance_method(refined, name, set),
             _ => found,

@@ -1480,7 +1480,12 @@ impl<'a> JitContext<'a> {
         // already holds mutably.
         let builtin = self
             .store
-            .check_method_for_class_with_version(MODULE_CLASS, IdentId::_TEQ, self.class_version())?
+            .lookup_method(
+                MODULE_CLASS,
+                IdentId::_TEQ,
+                RefinementSetId::EMPTY,
+                self.class_version(),
+            )?
             .func_id()?;
         (fid == builtin && matches!(self.store[fid].kind, FuncKind::Builtin { .. })).then_some(fid)
     }

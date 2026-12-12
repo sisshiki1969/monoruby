@@ -1205,7 +1205,7 @@ impl Globals {
             _ => class_id,
         };
         let (func_id, visibility, _) = self
-            .find_method_for_class(source_class, old_name)
+            .find_method_for_class(source_class, old_name, RefinementSetId::EMPTY)
             .map_err(|_| MonorubyErr::method_name_error(&self.store, old_name, class_id, None))?;
         // The alias inherits the *source* method's original definition
         // name, so chained aliases all report the root: `Method#name`

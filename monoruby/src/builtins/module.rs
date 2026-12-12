@@ -3985,7 +3985,11 @@ pub(super) fn ruby2_keywords_mark(
         // no keyword params / `**kw`, no post-rest requireds);
         // otherwise emit CRuby's "Skipping set of ruby2_keywords flag
         // for <name> (...)" compatibility warning.
-        if let Ok((func_id, _, _)) = globals.store.find_method_for_class(class_id, name) {
+        if let Ok((func_id, _, _)) =
+            globals
+                .store
+                .find_method_for_class(class_id, name, RefinementSetId::EMPTY)
+        {
             match ruby2_keywords_skip_reason(globals, func_id) {
                 Some(reason) => {
                     let msg = format!(
@@ -4469,7 +4473,7 @@ fn module_function(
     // ... then the public copy on the singleton (callable as `M.name`).
     for &name in &names {
         let func_id = globals
-            .find_method_for_class(class_id, name)
+            .find_method_for_class(class_id, name, RefinementSetId::EMPTY)
             .map_err(|_| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?
             .0;
         vm.add_singleton_method(globals, class_id, name, func_id, Visibility::Public)?;

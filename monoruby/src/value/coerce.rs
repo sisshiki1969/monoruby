@@ -857,7 +857,7 @@ pub(crate) fn check_funcall_args(
     let default_fid = |globals: &Globals, class: ClassId, name: IdentId| {
         globals
             .store
-            .check_method_for_class_with_version(class, name, class_version)
+            .lookup_method(class, name, RefinementSetId::EMPTY, class_version)
             .and_then(|e| e.func_id())
     };
     let user_fid = |globals: &Globals, method: IdentId, class: ClassId| {

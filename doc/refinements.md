@@ -146,7 +146,7 @@ the lexical-parent chain.
 
 ### 3.1 Global method cache
 
-`Store::check_method_for_class_with_version` (`globals/store.rs`)
+`Store::lookup_method` → `Store::lookup_cached` (`globals/store.rs`)
 
 ```rust
 let mut cache = self.method_cache.borrow_mut();
@@ -197,7 +197,7 @@ anyway, because `using` is a load-time event, not a hot-path one.
 fn jit_check_method(&self, class_id: ClassId, name: IdentId) -> Option<(FuncId, Visibility)> {
     let class_version = self.class_version();
     let entry = self.store
-        .check_method_for_class_with_version(class_id, name, class_version)?;
+        .lookup_method(class_id, name, RefinementSetId::EMPTY, class_version)?;
     Some((entry.func_id()?, entry.visibility()))
 }
 ```
@@ -374,8 +374,9 @@ This is typically a handful of symbols. Then:
   (`no_to_str`, `neq_basic_at`, …) **keep their existing key**, and simply
   refuse to serve a name in `refined_names`;
 - those names — and only those — take
-  the refined search (`Store::search_method_refined` and the
-  `find_method_for_*_refined` entries in `globals/store/class.rs`).
+  the refined search (`ClassInfoTable::search_method_from` with the
+  scope's refinements, reached through `Store::lookup_method` and the
+  `find_method_for_*` entries given a non-empty set).
 
 A program that refines `String#blank?` pays nothing on `Array#each`,
 `Integer#+`, or any of the other tens of thousands of call sites. The tax

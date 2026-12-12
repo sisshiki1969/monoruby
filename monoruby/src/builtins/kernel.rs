@@ -734,7 +734,8 @@ fn argf_gets_override(globals: &mut Globals, argf: Value) -> Option<FuncId> {
     {
         return fid;
     }
-    let fid = match globals.find_method_for_object(argf, IdentId::get_id("gets")) {
+    let gets = IdentId::get_id("gets");
+    let fid = match globals.find_method_for_object(argf, gets, RefinementSetId::EMPTY) {
         Ok((fid, _, owner)) if owner != argf.real_class(&globals.store).id() => Some(fid),
         _ => None,
     };
@@ -7164,7 +7165,7 @@ fn respond_to_answer(
     // was). A visibility change alone (`private :evaluate`) is not caught;
     // the single-class fold never was either.
     let entry =
-        store.check_method_for_class_with_version(class.id(), method_name, ctx.class_version());
+        store.lookup_method(class.id(), method_name, RefinementSetId::EMPTY, ctx.class_version());
     ctx.assume_resolution(class, method_name, entry.as_ref().and_then(|e| e.func_id()));
     if let Some(entry) = entry
         && (include_all || entry.is_public())
@@ -7180,9 +7181,10 @@ fn respond_to_answer(
     // value. The class_version guard upstream catches any later override
     // that would change the resolution.
     let fid = store
-        .check_method_for_class_with_version(
+        .lookup_method(
             class.id(),
             IdentId::RESPOND_TO_MISSING_,
+            RefinementSetId::EMPTY,
             ctx.class_version(),
         )
         .and_then(|e| e.func_id());
@@ -7509,7 +7511,7 @@ fn method_object_impl(
 ) -> Result<Value> {
     match globals
         .store
-        .find_method_for_object_refined(receiver, method_name, set)
+        .find_method_for_object(receiver, method_name, set)
     {
         Ok((func_id, visi, owner)) if !public_only || visi == Visibility::Public => {
             let original_name = globals
@@ -7622,7 +7624,10 @@ fn singleton_method(
     let Some(singleton) = globals.store.has_singleton_like(receiver) else {
         return Err(undefined());
     };
-    let Ok((func_id, _, owner)) = globals.store.find_method_for_class(singleton.id(), method_name)
+    let Ok((func_id, _, owner)) =
+        globals
+            .store
+            .find_method_for_class(singleton.id(), method_name, RefinementSetId::EMPTY)
     else {
         return Err(undefined());
     };

@@ -109,7 +109,7 @@ pub const REFINEMENT_CLASS: ClassId = ClassId::new(61);
 /// Bignum-visited sites (it exists to block exactly the sites the old
 /// vocabulary could not describe). Method resolution for the tag
 /// delegates to `INTEGER_CLASS` (see
-/// `check_method_for_class_with_version`); the JIT never emits an inline
+/// `Store::lookup_method`); the JIT never emits an inline
 /// arm or a class guard for it — a Bignum-profiled receiver takes the
 /// generic call, which is where a heap Integer wants to be anyway.
 pub const BIGNUM_CLASS: ClassId = ClassId::new(62);
@@ -1750,46 +1750,9 @@ impl ClassInfoTable {
     /// This fn checks whole superclass chain everytime called.
     ///
     pub(super) fn search_method(&self, module: Module, name: IdentId) -> Option<MethodTableEntry> {
-        self.search_method_refined(module, name, &[])
+        self.search_method_from(module, name, &[], false)
     }
 
-    ///
-    /// [`Self::search_method`] with a scope's activated refinements in
-    /// play.
-    ///
-    /// A refinement sits immediately ahead of the position it refines, so
-    /// the walk probes it just before each module's own table. That keeps
-    /// a subclass's real method ahead of a refinement of its *superclass*,
-    /// which a two-phase "refinements first, then the chain" search would
-    /// get wrong.
-    ///
-    /// `refinements` is empty for every scope that activated nothing, and
-    /// the loop then costs one `is_empty` test per position.
-    ///
-    pub(super) fn search_method_refined(
-        &self,
-        module: Module,
-        name: IdentId,
-        refinements: &[(ClassId, ClassId)],
-    ) -> Option<MethodTableEntry> {
-        self.search_method_from(module, name, refinements, false)
-    }
-
-    ///
-    /// The search reflection does on a *module* (`Module#instance_method`,
-    /// `undef_method`): the module itself and the modules it includes or
-    /// prepends, and nothing further.
-    ///
-    /// A module's ancestors hold no class, so CRuby's
-    /// `Comparable.instance_method(:to_s)` is a NameError. monoruby links
-    /// every module's internal superclass to `Object` — that link is what
-    /// lets a `module_function` body or a module's own singleton method
-    /// reach `Kernel` — so the ordinary walk would answer `Kernel#to_s`
-    /// here (#1966). This one stops where the chain leaves the include
-    /// classes. A `public :to_s` in the module body is no definition
-    /// either: with no ancestor of the module to supply the body, CRuby
-    /// reports the name as undefined.
-    ///
     ///
     /// Whether the first entry for *name* in *module*'s own ancestry (the
     /// module and what it includes or prepends) is a visibility shadow.
@@ -1812,16 +1775,34 @@ impl ClassInfoTable {
         }
     }
 
-    pub(super) fn search_module_method_refined(
-        &self,
-        module: Module,
-        name: IdentId,
-        refinements: &[(ClassId, ClassId)],
-    ) -> Option<MethodTableEntry> {
-        self.search_method_from(module, name, refinements, true)
-    }
-
-    fn search_method_from(
+    ///
+    /// The one uncached walk of *module*'s ancestor chain for *name*;
+    /// [`Self::search_method`] and [`Self::search_method_by_class_id`] are
+    /// it with no refinements, and the method cache
+    /// (`Store::lookup_method`) fills from it.
+    ///
+    /// *refinements* are a scope's activated refinements. A refinement
+    /// sits immediately ahead of the position it refines, so the walk
+    /// probes it just before each module's own table. That keeps a
+    /// subclass's real method ahead of a refinement of its *superclass*,
+    /// which a two-phase "refinements first, then the chain" search would
+    /// get wrong. `refinements` is empty for every scope that activated
+    /// nothing, and the loop then costs one `is_empty` test per position.
+    ///
+    /// *within_module* is the search reflection does on a *module*
+    /// (`Module#instance_method`, `undef_method`): the module itself and
+    /// the modules it includes or prepends, and nothing further. A
+    /// module's ancestors hold no class, so CRuby's
+    /// `Comparable.instance_method(:to_s)` is a NameError. monoruby links
+    /// every module's internal superclass to `Object` — that link is what
+    /// lets a `module_function` body or a module's own singleton method
+    /// reach `Kernel` — so the ordinary walk would answer `Kernel#to_s`
+    /// here (#1966). This one stops where the chain leaves the include
+    /// classes. A `public :to_s` in the module body is no definition
+    /// either: with no ancestor of the module to supply the body, CRuby
+    /// reports the name as undefined.
+    ///
+    pub(super) fn search_method_from(
         &self,
         mut module: Module,
         name: IdentId,
@@ -3007,23 +2988,15 @@ impl Store {
     }
 
     ///
-    /// Find method *name* for object *obj*.
+    /// Find method *name* for object *obj* as seen from a scope whose
+    /// activated refinements are *set* (`RefinementSetId::EMPTY` for
+    /// none). The reflective entry points (`Object#method`,
+    /// `respond_to?`, …) resolve through their *caller's* set, since
+    /// Ruby 4.0 has them honour refinements.
     ///
     /// If not found, return MethodNotFound error.
     ///
     pub(crate) fn find_method_for_object(
-        &self,
-        obj: Value,
-        func_name: IdentId,
-    ) -> Result<(FuncId, Visibility, ClassId)> {
-        self.find_method_for_object_refined(obj, func_name, RefinementSetId::EMPTY)
-    }
-
-    /// [`Self::find_method_for_object`] as seen from a scope whose
-    /// activated refinements are *set*. The reflective entry points
-    /// (`Object#method`, `respond_to?`, …) resolve through their
-    /// *caller's* set, since Ruby 4.0 has them honour refinements.
-    pub(crate) fn find_method_for_object_refined(
         &self,
         obj: Value,
         func_name: IdentId,
@@ -3040,21 +3013,13 @@ impl Store {
     }
 
     ///
-    /// Find method *name* for object *obj*.
+    /// Find the instance method *name* of *class* as seen from a scope
+    /// whose activated refinements are *set* (`RefinementSetId::EMPTY`
+    /// for none).
     ///
     /// If not found, return MethodNotFound error.
     ///
     pub(crate) fn find_method_for_class(
-        &self,
-        class: ClassId,
-        func_name: IdentId,
-    ) -> Result<(FuncId, Visibility, ClassId)> {
-        self.find_method_for_class_refined(class, func_name, RefinementSetId::EMPTY)
-    }
-
-    /// [`Self::find_method_for_class`] as seen from a scope whose
-    /// activated refinements are *set* (`Module#instance_method`).
-    pub(crate) fn find_method_for_class_refined(
         &self,
         class: ClassId,
         func_name: IdentId,
@@ -3073,7 +3038,7 @@ impl Store {
 
     /// The instance method *func_name* of *class* as reflection names it
     /// (`Module#instance_method`, `#public_instance_method`,
-    /// `#undef_method`): [`Self::find_method_for_class_refined`] for a
+    /// `#undef_method`): [`Self::find_method_for_class`] for a
     /// class, and for a module only what the module and the modules mixed
     /// into it define (see [`Self::check_instance_method`]).
     pub(crate) fn find_instance_method(
@@ -3147,7 +3112,7 @@ impl Store {
             // about the module (`undefined method 'x' for class 'C'`),
             // not the NoMethodError of a call (#1952).
             let (func_id, inherited_vis, _) = self
-                .find_method_for_class(class_id, *name)
+                .find_method_for_class(class_id, *name, RefinementSetId::EMPTY)
                 .map_err(|_| MonorubyErr::method_name_error(self, *name, class_id, None))?;
             // A visibility shadow copies the *inherited* func_id, which goes
             // stale if the inherited method has since been redefined. Resolve
