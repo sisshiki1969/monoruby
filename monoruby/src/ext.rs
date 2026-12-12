@@ -944,6 +944,7 @@ pub(crate) static MR_API: MrApi = MrApi {
     bytes_new_uninit: mr_bytes_new_uninit,
     enc_define_dummy: mr_enc_define_dummy,
     enc_alias: mr_enc_alias,
+    ary_new_from_values: mr_ary_new_from_values,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -1933,7 +1934,7 @@ unsafe extern "C" fn mr_float_get(ctx: *mut MrContext, v: MrValue, out: *mut f64
 unsafe extern "C" fn mr_str_new(_: *mut MrContext, ptr: *const u8, len: usize) -> MrValue {
     // SAFETY: the table's contract.
     let bytes = unsafe { slice(ptr, len) };
-    Value::string_from_vec(bytes.to_vec()).id()
+    Value::string_from_inner(crate::value::RStringInner::from_slice_scanned(bytes)).id()
 }
 
 unsafe extern "C" fn mr_bytes_new(_: *mut MrContext, ptr: *const u8, len: usize) -> MrValue {
@@ -2059,6 +2060,31 @@ unsafe extern "C" fn mr_sym_to_str(ctx: *mut MrContext, v: MrValue) -> MrValue {
 
 unsafe extern "C" fn mr_ary_new(_: *mut MrContext) -> MrValue {
     Value::array_empty().id()
+}
+
+/// `ary_new_from_values`: one Array holding `len` values, built in one
+/// copy rather than by a push per element. MR_UNDEF among them is an
+/// error (a TypeError pending) and answers MR_UNDEF.
+unsafe extern "C" fn mr_ary_new_from_values(
+    ctx: *mut MrContext,
+    ptr: *const MrValue,
+    len: usize,
+) -> MrValue {
+    if len == 0 {
+        return Value::array_empty().id();
+    }
+    // SAFETY: the table's contract: `len` values at `ptr`.
+    let vals = unsafe { std::slice::from_raw_parts(ptr, len) };
+    if vals.contains(&MR_UNDEF) {
+        // SAFETY: the table's contract.
+        let (vm, _) = unsafe { parts(ctx) };
+        set_err(vm, MonorubyErr::typeerr("undefined value in an Array"));
+        return MR_UNDEF;
+    }
+    // SAFETY: `Value` is a transparent `NonZeroU64` and none of the
+    // values is zero (MR_UNDEF), so the bits are valid `Value`s.
+    let vals = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const Value, len) };
+    Value::array_from_slice(vals).id()
 }
 
 unsafe extern "C" fn mr_ary_push(ctx: *mut MrContext, ary: MrValue, v: MrValue) -> c_int {
@@ -3802,6 +3828,47 @@ mod tests {
                     );
                 }
                 assert_eq!(*p.add(len), 0);
+            }
+        }
+    }
+
+    /// `ary_new_from_values` builds the Array in one call, and refuses
+    /// `MR_UNDEF` among the elements; `str_new` tags its bytes UTF-8
+    /// when they are valid UTF-8 and ASCII-8BIT otherwise.
+    #[test]
+    fn abi_ary_new_from_values_str_new() {
+        let mut globals = Globals::new_test();
+        let mut vm = Executor::init(&mut globals, "abi_ary_new_from_values").unwrap();
+        let mut ctx = make_ctx(&mut vm, &mut globals, None, None);
+        let ctx = &mut ctx as *mut MrContext;
+        // SAFETY: a live context over this test's interpreter; no
+        // safepoint runs between creating a value and reading it.
+        unsafe {
+            let empty = val(mr_ary_new_from_values(ctx, std::ptr::null(), 0)).unwrap();
+            assert_eq!(empty.as_array().len(), 0);
+            for n in [1usize, 5, 6, 40] {
+                let vals: Vec<MrValue> = (0..n).map(|i| Value::i32(i as i32).id()).collect();
+                let a = val(mr_ary_new_from_values(ctx, vals.as_ptr(), n)).unwrap();
+                let a = a.as_array();
+                assert_eq!(a.len(), n);
+                for (i, v) in a.iter().enumerate() {
+                    assert_eq!(v.try_fixnum(), Some(i as i64));
+                }
+            }
+            let bad = [Value::nil().id(), MR_UNDEF];
+            assert_eq!(mr_ary_new_from_values(ctx, bad.as_ptr(), 2), MR_UNDEF);
+            let vm = &mut *((*ctx).vm as *mut Executor);
+            assert!(vm.has_error());
+            vm.take_error();
+
+            for (bytes, enc) in [
+                (&b"abc"[..], Encoding::UTF8),
+                ("caf\u{e9}".as_bytes(), Encoding::UTF8),
+                (&b"\xff\x00"[..], Encoding::Ascii8),
+            ] {
+                let s = val(mr_str_new(ctx, bytes.as_ptr(), bytes.len())).unwrap();
+                assert_eq!(s.as_rstring_inner().as_bytes(), bytes);
+                assert_eq!(s.as_rstring_inner().encoding(), enc);
             }
         }
     }

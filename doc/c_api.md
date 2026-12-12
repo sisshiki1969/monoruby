@@ -1469,6 +1469,18 @@ md-5 / sha1 / sha2 による一括ハッシュ `String.__digest`、C API 層よ�
   も変わらず 0 失敗。`tests/digest.rs` の
   `digest_library_matches_cruby` が #2334 の各項目と `$LOADED_FEATURES` を
   CRuby と比較する。
+- **SHA-2 は libcrypto で**（2026-12）: `build.rs` が OpenSSL を見つけたら
+  （`openssl_link`、`openssl.so` と同じもの）、`digest/sha2.so` を
+  `-DSHA2_USE_OPENSSL` で libcrypto の `SHA256_*` / `SHA512_*` の上に
+  ビルドする（`Ext::openssl_variant`）。`sha2/sha2ossl.h` は digest gem 3.0
+  まで（CRuby 2.x）あったヘッダをそのまま戻したもので、`sha2init.c` に
+  その `#if` 分岐を戻したのが CRuby のファイルへの唯一の変更。OpenSSL 3 では
+  非推奨の低レベル API だが残っており、SHA-NI / AVX2 のアセンブリで走る。
+  コンパイルかリンクに失敗したとき、OpenSSL が無いときは今まで通り同梱の
+  `sha2.c`。Rails の ETag（`Rack::ETag`）は毎レスポンスの本体を
+  `Digest::SHA256` にかけるので効く: 4 KB で 14.1 → 4.3 µs、83 KB で
+  265 → 54 µs（CRuby の `Digest::SHA256` は同梱 C のままで 12.6 / 250 µs）。
+  MD5 / SHA1 / RMD160 は同梱 C のまま。
 
 ### 3.30 `ruby/debug.h`: TracePoint と debug inspector（段階 22）
 
@@ -1632,6 +1644,7 @@ CRuby と違うコードパスになる。
 | `ivar_get_sym` / `ivar_set_sym` | `rb_ivar_get` / `rb_ivar_set` / `rb_attr_get` を名前の文字列に戻さずに。`@` のない名前（隠し ivar、liquid-c の `vm` など）は `/` 付きの名前にした ID を層が小さなキャッシュに持つ。以前は毎回名前を組み立てて intern し直していた（1 回 550 Ir） |
 | `str_append` | `rb_str_buf_append`（`rb_str_append` も）: `String#<<` に String を渡したときと同じ処理を呼び出しなしで（frozen 判定、エンコーディングの合わせ方、`Encoding::CompatibilityError`）。以前はエンコーディングを ABI で 3 回問い合わせてから追記していた（1 回 890 Ir → 510 Ir） |
 | `enc_define_dummy` / `enc_alias` | `rb_define_dummy_encoding` / `rb_enc_alias`: 実行時のダミーエンコーディングと別名（§3.6） |
+| `ary_new_from_values` | 値の並びから Array を一度に作る（`monoruby_ext` の `Ctx::ary_from`）。sqlite3 拡張は 1 行ぶんの列をこれで Array にする。以前は `ary_new` のあと列ごとに `ary_push` で、1 行 8 列なら ABI を 9 回渡っていた |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。

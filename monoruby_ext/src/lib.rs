@@ -416,7 +416,21 @@ impl Ctx {
         Value(unsafe { (self.api().ary_new)(self.raw) })
     }
 
+    /// A new Array of `items`, built in one call.
     pub fn ary_from(&self, items: &[Value]) -> Value {
+        if !items.contains(&Value(MR_UNDEF)) {
+            // SAFETY: a live context; `Value` is a transparent `MrValue`,
+            // so `items` is `items.len()` of them.
+            return Value(unsafe {
+                (self.api().ary_new_from_values)(
+                    self.raw,
+                    items.as_ptr() as *const MrValue,
+                    items.len(),
+                )
+            });
+        }
+        // An undefined value is not a value: leave it out, as a push of
+        // one is refused.
         let a = self.ary_new();
         for v in items {
             let _ = self.ary_push(a, *v);

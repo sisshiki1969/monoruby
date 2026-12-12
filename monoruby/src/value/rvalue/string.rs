@@ -5032,15 +5032,28 @@ impl RStringInner {
     /// bytes, so we fold the SevenBit/Valid classification into the
     /// same pass.
     pub fn from_vec_scanned(vec: Vec<u8>) -> Self {
-        let (enc, cr) = if vec.is_ascii() {
+        let (enc, cr) = Self::detect_utf8_or_binary(&vec);
+        RStringInner::from(SmallVec::from_vec(vec), enc, cr)
+    }
+
+    /// `from_vec_scanned` from borrowed bytes: one copy, straight into
+    /// the inline buffer when they fit, with no intermediate `Vec` (the
+    /// extension ABI's `str_new` builds every String a native method
+    /// returns this way).
+    pub fn from_slice_scanned(slice: &[u8]) -> Self {
+        let (enc, cr) = Self::detect_utf8_or_binary(slice);
+        RStringInner::from(SmallVec::from_slice(slice), enc, cr)
+    }
+
+    fn detect_utf8_or_binary(bytes: &[u8]) -> (Encoding, CodeRange) {
+        if bytes.is_ascii() {
             (Encoding::UTF8, CodeRange::SevenBit)
-        } else if std::str::from_utf8(&vec).is_ok() {
+        } else if std::str::from_utf8(bytes).is_ok() {
             (Encoding::UTF8, CodeRange::Valid)
         } else {
             // Ascii8 — every byte is "valid" under the binary tag.
             (Encoding::Ascii8, CodeRange::Valid)
-        };
-        RStringInner::from(SmallVec::from_vec(vec), enc, cr)
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8] {

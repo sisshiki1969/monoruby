@@ -740,6 +740,11 @@ pub struct MrApi {
         alias: *const c_char,
         orig: *const c_char,
     ) -> c_int,
+    /// A new Array of the `len` values at `ptr`, in one copy (a row of
+    /// a result set, say, where a push per column cost ~120 Ir each).
+    /// MR_UNDEF with a TypeError pending if any of them is MR_UNDEF.
+    pub ary_new_from_values:
+        unsafe extern "C" fn(ctx: *mut MrContext, ptr: *const MrValue, len: usize) -> MrValue,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object
