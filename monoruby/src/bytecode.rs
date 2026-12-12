@@ -2,6 +2,9 @@ use crate::codegen::jitgen::trace_ir::{MethodCache, MethodCacheEntry};
 
 use super::*;
 
+mod opcode;
+pub(crate) use opcode::Opcode;
+
 ///
 /// an index of bytecode instruction.
 ///
@@ -101,6 +104,12 @@ pub struct Bytecode {
 }
 
 impl Bytecode {
+    /// The opcode of this instruction as an [`Opcode`] (`None` for a
+    /// number no instruction has).
+    pub(crate) fn op(&self) -> Option<Opcode> {
+        Opcode::from_u8((self.op1 >> 48) as u8)
+    }
+
     pub fn op1(&self) -> u64 {
         self.op1
     }
@@ -119,11 +128,14 @@ impl Bytecode {
 
     ///
     /// Is this a conditional branch the interpreter counts
-    /// ([`BRANCH_TAKEN_COUNT`]): `CondBr` (opcodes 4 / 5, and 12 / 13
-    /// after a comparison)?
+    /// ([`BRANCH_TAKEN_COUNT`]): `CondBr` / `CondNotBr`, and their fused
+    /// forms after a comparison (`OptCondBr` / `OptCondNotBr`)?
     ///
     pub(crate) fn is_counted_branch(&self) -> bool {
-        matches!((self.op1 >> 48) as u8, 4 | 5 | 12 | 13)
+        matches!(
+            self.op(),
+            Some(Opcode::CondBr | Opcode::CondNotBr | Opcode::OptCondBr | Opcode::OptCondNotBr)
+        )
     }
 
     ///
@@ -438,24 +450,24 @@ impl BytecodePtr {
 
     ///
     /// The constant site this instruction reads through, when it is a
-    /// constant read (`LoadConst`, opcode 10, or `CheckConst`, 18; see
-    /// `TraceIr::from_pc`).
+    /// constant read (`LoadConst` or `CheckConst`; see `TraceIr::from_pc`).
     ///
     pub(crate) fn const_read_site(&self) -> Option<ConstSiteId> {
-        matches!(self.opcode(), 10 | 18).then(|| ConstSiteId(self.op1 as u32))
+        matches!(self.op(), Some(Opcode::LoadConst | Opcode::CheckConst))
+            .then(|| ConstSiteId(self.op1 as u32))
     }
 
     ///
     /// Whether this instruction only ever runs inside an exception
-    /// handler: the `rescue` clause matches (`RescueTEq`, opcode 157, and
-    /// the splatted-clause `ArrayTEq`, opcode 44). The JIT's basic-block
+    /// handler: the `rescue` clause matches (`RescueTEq`, and the
+    /// splatted-clause `RescueArrayTEq`). The JIT's basic-block
     /// graph has no edge into handler blocks, so `TraceIr::from_pc`
     /// refuses them; a *linear* scan over a bytecode range (a loop body,
     /// an `ensure` body) that may span a handler steps over them with
     /// this test instead.
     ///
     pub(crate) fn is_handler_only(&self) -> bool {
-        matches!(self.opcode(), 44 | 157)
+        matches!(self.op(), Some(Opcode::RescueArrayTEq | Opcode::RescueTEq))
     }
 
     ///
@@ -532,17 +544,6 @@ impl BytecodePtr {
             MethodCache::None
         }
     }
-
-    //pub fn write_method_cache(self, cache: &MethodCacheEntry) {
-    //    let p = self.as_ptr() as *mut u8;
-    //    // SAFETY: Writing method cache data at specific offsets within the bytecode
-    //    // instruction. The bytecode structure has sufficient space for these writes.
-    //    unsafe {
-    //        (p.add(8) as *mut Option<FuncId>).write(Some(cache.func_id));
-    //        (p.add(24) as *mut Option<ClassId>).write(Some(cache.recv_class));
-    //        (p.add(28) as *mut u32).write(cache.version);
-    //    }
-    //}
 }
 
 impl BytecodePtr {
@@ -554,9 +555,9 @@ impl BytecodePtr {
     }
 
     pub(crate) fn next(&self) -> BytecodePtr {
-        match self.opcode() {
-            // MethodCall, Yield, and Super have an extra instruction (InlineCache)
-            30..=35 => *self + 2,
+        // A send-family instruction is followed by its `InlineCache`.
+        match self.op() {
+            Some(op) if op.has_inline_cache() => *self + 2,
             _ => *self + 1,
         }
     }

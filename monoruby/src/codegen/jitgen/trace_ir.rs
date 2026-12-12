@@ -393,40 +393,53 @@ impl TraceIr {
         let op1 = pc.op1();
         let op2 = pc.op2();
         let opcode = pc.opcode();
+        let Some(op) = Opcode::from_u8(opcode) else {
+            unreachable!("{:016x}", op1)
+        };
         if opcode & 0xc0 == 0 {
             let (op1_w, op1_l) = dec_wl(op1);
-            match opcode {
-                1 => TraceIr::SingletonMethodDef {
+            match op {
+                Opcode::SingletonMethodDef => TraceIr::SingletonMethodDef {
                     obj: SlotId::new(op1_w),
                     name: IdentId::from(op2 as u32),
                     func_id: FuncId::new((op2 >> 32) as u32),
                 },
-                2 => TraceIr::MethodDef {
+                Opcode::MethodDef => TraceIr::MethodDef {
                     name: IdentId::from((op2) as u32),
                     func_id: FuncId::new((op2 >> 32) as u32),
                 },
-                3 => TraceIr::Br(op1_l as i32),
-                4 => TraceIr::CondBr(SlotId::new(op1_w), op1_l as i32, false, BrKind::BrIf),
-                5 => TraceIr::CondBr(SlotId::new(op1_w), op1_l as i32, false, BrKind::BrIfNot),
-                6 => TraceIr::FrozenLiteral(SlotId::new(op1_w), Value::from_u64(op2)),
-                7 => TraceIr::Literal(SlotId::new(op1_w), Value::from_u64(op2)),
-                8 => TraceIr::StringFreeze(SlotId::new(op1_w), Value::from_u64(op2)),
-                10 | 18 => TraceIr::LoadConst(SlotId::new(op1_w), ConstSiteId(op1_l)),
-                11 => TraceIr::StoreConst(SlotId::new(op1_w), ConstSiteId(op1_l)),
-                12..=13 => TraceIr::CondBr(
+                Opcode::Br => TraceIr::Br(op1_l as i32),
+                Opcode::CondBr => {
+                    TraceIr::CondBr(SlotId::new(op1_w), op1_l as i32, false, BrKind::BrIf)
+                }
+                Opcode::CondNotBr => {
+                    TraceIr::CondBr(SlotId::new(op1_w), op1_l as i32, false, BrKind::BrIfNot)
+                }
+                Opcode::FrozenLiteral => {
+                    TraceIr::FrozenLiteral(SlotId::new(op1_w), Value::from_u64(op2))
+                }
+                Opcode::Literal => TraceIr::Literal(SlotId::new(op1_w), Value::from_u64(op2)),
+                Opcode::StringFreeze => {
+                    TraceIr::StringFreeze(SlotId::new(op1_w), Value::from_u64(op2))
+                }
+                Opcode::LoadConst | Opcode::CheckConst => {
+                    TraceIr::LoadConst(SlotId::new(op1_w), ConstSiteId(op1_l))
+                }
+                Opcode::StoreConst => TraceIr::StoreConst(SlotId::new(op1_w), ConstSiteId(op1_l)),
+                Opcode::OptCondBr | Opcode::OptCondNotBr => TraceIr::CondBr(
                     SlotId::new(op1_w),
                     op1_l as i32,
                     true,
-                    BrKind::from(opcode - 12),
+                    BrKind::from(opcode - Opcode::OptCondBr.u8()),
                 ),
-                14 => TraceIr::LoopStart {
+                Opcode::LoopStart => TraceIr::LoopStart {
                     #[cfg(feature = "dump-traceir")]
                     counter: op1_l,
                     #[cfg(feature = "dump-traceir")]
                     jit_addr: pc.into_jit_addr(),
                 },
-                15 => TraceIr::LoopEnd,
-                16 => TraceIr::LoadIvar(
+                Opcode::LoopEnd => TraceIr::LoopEnd,
+                Opcode::LoadIvar => TraceIr::LoadIvar(
                     SlotId::new(op1_w),
                     IdentId::from(op1_l),
                     // An ivar cache holds the receiver's *object* class —
@@ -439,7 +452,7 @@ impl TraceIr {
                         None
                     },
                 ),
-                17 => TraceIr::StoreIvar(
+                Opcode::StoreIvar => TraceIr::StoreIvar(
                     SlotId::new(op1_w),
                     IdentId::from(op1_l),
                     if let Some(class) = pc.cached_class0() {
@@ -449,46 +462,46 @@ impl TraceIr {
                         None
                     },
                 ),
-                19 => TraceIr::CheckKwRest(SlotId::new(op1_w)),
-                20 => TraceIr::CheckLocal(SlotId::new(op1_w), op1_l as i32),
-                21 => {
+                Opcode::CheckKwRest => TraceIr::CheckKwRest(SlotId::new(op1_w)),
+                Opcode::CheckLocal => TraceIr::CheckLocal(SlotId::new(op1_w), op1_l as i32),
+                Opcode::BlockArgProxy => {
                     let (dst, outer, slot) = dec_www(op1);
                     TraceIr::BlockArgProxy(SlotId::new(dst), outer as usize, SlotId::new(slot))
                 }
-                22 => TraceIr::SingletonClassDef {
+                Opcode::SingletonClassDef => TraceIr::SingletonClassDef {
                     dst: SlotId::from(op1_w),
                     base: SlotId::new(op1_l as u16),
                     func_id: FuncId::new((op2 >> 32) as u32),
                 },
-                23 => {
+                Opcode::BlockArg => {
                     let (dst, outer, slot) = dec_www(op1);
                     TraceIr::BlockArg(SlotId::new(dst), outer as usize, SlotId::new(slot))
                 }
-                24 => TraceIr::CheckCvar {
+                Opcode::CheckCvar => TraceIr::CheckCvar {
                     dst: SlotId::new(op1_w),
                     name: IdentId::from(op1_l),
                 },
-                25 => TraceIr::LoadGvar {
+                Opcode::LoadGvar => TraceIr::LoadGvar {
                     dst: SlotId::new(op1_w),
                     name: IdentId::from(op1_l),
                 },
-                26 => TraceIr::StoreGvar {
+                Opcode::StoreGvar => TraceIr::StoreGvar {
                     src: SlotId::new(op1_w),
                     name: IdentId::from(op1_l),
                 },
-                27 => TraceIr::LoadCvar {
+                Opcode::LoadCvar => TraceIr::LoadCvar {
                     dst: SlotId::new(op1_w),
                     name: IdentId::from(op1_l),
                 },
-                28 => TraceIr::AliasGvar {
+                Opcode::AliasGvar => TraceIr::AliasGvar {
                     new: IdentId::from(op1_l),
                     old: IdentId::from(op2 as u32),
                 },
-                29 => TraceIr::StoreCvar {
+                Opcode::StoreCvar => TraceIr::StoreCvar {
                     src: SlotId::new(op1_w),
                     name: IdentId::from(op1_l),
                 },
-                30..=33 => {
+                Opcode::SendSimple | Opcode::Send | Opcode::SuperSimple | Opcode::Super => {
                     let callid = op1_l.into();
                     let polymorphic = pc.polymorphic();
                     let cache = pc.method_cache_state();
@@ -498,10 +511,10 @@ impl TraceIr {
                         cache,
                     }
                 }
-                34..=35 => TraceIr::Yield {
+                Opcode::YieldSimple | Opcode::Yield => TraceIr::Yield {
                     callid: op1_l.into(),
                 },
-                36 => {
+                Opcode::OptCase => {
                     let optid = OptCaseId::from(op1_l);
                     let OptCaseInfo {
                         min,
@@ -522,33 +535,33 @@ impl TraceIr {
                         branch_table,
                     }
                 }
-                37 => TraceIr::NilBr(SlotId::new(op1_w), op1_l as i32),
-                38 => TraceIr::Lambda,
-                39 => TraceIr::Array {
+                Opcode::NilBr => TraceIr::NilBr(SlotId::new(op1_w), op1_l as i32),
+                Opcode::Lambda => TraceIr::Lambda,
+                Opcode::Array => TraceIr::Array {
                     dst: SlotId::new(op1_w),
                     callid: CallSiteId::from(op1_l),
                 },
-                40 => {
+                Opcode::ArrayTEq => {
                     let (_, op1_w2, op1_w3) = dec_www(op1);
                     TraceIr::ArrayTEq {
                         lhs: SlotId::new(op1_w2),
                         rhs: SlotId::new(op1_w3),
                     }
                 }
-                43 => {
+                Opcode::ArrayAny => {
                     let (_, op1_w2, _) = dec_www(op1);
                     TraceIr::ArrayAny {
                         reg: SlotId::new(op1_w2),
                     }
                 }
-                41 => {
+                Opcode::ArrayConcat => {
                     let (op1_w1, op1_w2, _) = dec_www(op1);
                     TraceIr::ArrayConcat {
                         dst: SlotId::new(op1_w1),
                         src: SlotId::new(op1_w2),
                     }
                 }
-                42 => {
+                Opcode::HashInsert => {
                     let (op1_w1, op1_w2, op1_w3) = dec_www(op1);
                     TraceIr::HashInsert {
                         hash: SlotId::new(op1_w1),
@@ -560,58 +573,62 @@ impl TraceIr {
             }
         } else {
             let (op1_w1, op2_w2, op3_w3) = dec_www(op1);
-            match opcode {
-                64 => TraceIr::DefinedYield {
+            match op {
+                Opcode::DefinedYield => TraceIr::DefinedYield {
                     dst: SlotId::new(op1_w1),
                 },
-                65 => TraceIr::DefinedConst {
+                Opcode::DefinedConst => TraceIr::DefinedConst {
                     dst: SlotId::new(op1_w1),
                     siteid: ConstSiteId(op2 as u32),
                 },
-                66 => TraceIr::DefinedMethod {
+                Opcode::DefinedMethod => TraceIr::DefinedMethod {
                     dst: SlotId::new(op1_w1),
                     recv: SlotId::new(op2_w2),
                     name: IdentId::from(op2 as u32),
                 },
-                67 => TraceIr::DefinedGvar {
+                Opcode::DefinedGvar => TraceIr::DefinedGvar {
                     dst: SlotId::new(op1_w1),
                     name: IdentId::from(op2 as u32),
                 },
-                68 => TraceIr::DefinedIvar {
+                Opcode::DefinedIvar => TraceIr::DefinedIvar {
                     dst: SlotId::new(op1_w1),
                     name: IdentId::from(op2 as u32),
                 },
-                69 => TraceIr::DefinedSuper {
+                Opcode::DefinedSuper => TraceIr::DefinedSuper {
                     dst: SlotId::new(op1_w1),
                 },
-                70 => TraceIr::ClassDef {
+                Opcode::ClassDef => TraceIr::ClassDef {
                     dst: SlotId::from(op1_w1),
                     base: SlotId::from(op2_w2),
                     superclass: SlotId::from(op3_w3),
                     name: IdentId::from((op2) as u32),
                     func_id: FuncId::new((op2 >> 32) as u32),
                 },
-                71 => TraceIr::ModuleDef {
+                Opcode::ModuleDef => TraceIr::ModuleDef {
                     dst: SlotId::from(op1_w1),
                     base: SlotId::from(op2_w2),
                     name: IdentId::from(op2 as u32),
                     func_id: FuncId::new((op2 >> 32) as u32),
                 },
-                80 => TraceIr::Ret(SlotId::new(op1_w1)),
-                81 => TraceIr::MethodRet(SlotId::new(op1_w1)),
-                82 => TraceIr::BlockBreak(SlotId::new(op1_w1)),
-                83 => TraceIr::Raise(SlotId::new(op1_w1)),
-                89 => TraceIr::CheckExit(NonlocalExitKind::from(op2_w2), SlotId::new(op1_w1)),
-                84 => TraceIr::Retry,
-                85 => TraceIr::EnsureEnd,
-                87 => TraceIr::Redo,
-                86 => TraceIr::ConcatRegexp(SlotId::from(op1_w1), SlotId::new(op2_w2), op3_w3),
-                88 => TraceIr::DefinedCvar {
+                Opcode::Ret => TraceIr::Ret(SlotId::new(op1_w1)),
+                Opcode::MethodRet => TraceIr::MethodRet(SlotId::new(op1_w1)),
+                Opcode::BlockBreak => TraceIr::BlockBreak(SlotId::new(op1_w1)),
+                Opcode::Raise => TraceIr::Raise(SlotId::new(op1_w1)),
+                Opcode::CheckExit => {
+                    TraceIr::CheckExit(NonlocalExitKind::from(op2_w2), SlotId::new(op1_w1))
+                }
+                Opcode::Retry => TraceIr::Retry,
+                Opcode::EnsureEnd => TraceIr::EnsureEnd,
+                Opcode::Redo => TraceIr::Redo,
+                Opcode::ConcatRegexp => {
+                    TraceIr::ConcatRegexp(SlotId::from(op1_w1), SlotId::new(op2_w2), op3_w3)
+                }
+                Opcode::DefinedCvar => TraceIr::DefinedCvar {
                     dst: SlotId::new(op1_w1),
                     name: IdentId::from(op2 as u32),
                 },
-                121..=124 => {
-                    let kind = UnOpK::from(opcode - 121);
+                Opcode::Pos | Opcode::Neg | Opcode::BitNot | Opcode::Not => {
+                    let kind = UnOpK::from(opcode - Opcode::Pos.u8());
                     let dst = SlotId::new(op1_w1);
                     let src = SlotId::new(op2_w2);
                     TraceIr::UnOp {
@@ -622,8 +639,8 @@ impl TraceIr {
                         _polymorphic: pc.polymorphic(),
                     }
                 }
-                130 => TraceIr::InlineCache,
-                132 => TraceIr::Index {
+                Opcode::InlineCache => TraceIr::InlineCache,
+                Opcode::Index => TraceIr::Index {
                     _dst: SlotId::new(op1_w1),
                     base: SlotId::new(op2_w2),
                     idx: SlotId::new(op3_w3),
@@ -636,7 +653,7 @@ impl TraceIr {
                     },
                     polymorphic: pc.polymorphic(),
                 },
-                133 => TraceIr::IndexAssign {
+                Opcode::IndexAssign => TraceIr::IndexAssign {
                     base: SlotId::new(op2_w2),
                     idx: SlotId::new(op3_w3),
                     src: SlotId::new(op1_w1),
@@ -649,8 +666,14 @@ impl TraceIr {
                     },
                     _polymorphic: pc.polymorphic(),
                 },
-                140..=146 => {
-                    let kind = CmpKind::from(opcode - 140);
+                Opcode::Eq
+                | Opcode::Ne
+                | Opcode::Lt
+                | Opcode::Le
+                | Opcode::Gt
+                | Opcode::Ge
+                | Opcode::TEq => {
+                    let kind = CmpKind::from(opcode - Opcode::Eq.u8());
                     let dst = SlotId::from(op1_w1);
                     let lhs = SlotId::new(op2_w2);
                     let rhs = SlotId::new(op3_w3);
@@ -672,14 +695,14 @@ impl TraceIr {
                     }
                 }
 
-                148 => TraceIr::LoadDynVar(
+                Opcode::LoadDynVar => TraceIr::LoadDynVar(
                     SlotId::new(op1_w1),
                     DynVar {
                         reg: SlotId::new(op2_w2),
                         outer: op3_w3 as usize,
                     },
                 ),
-                149 => TraceIr::StoreDynVar(
+                Opcode::StoreDynVar => TraceIr::StoreDynVar(
                     DynVar {
                         reg: SlotId::new(op1_w1),
                         outer: op2_w2 as usize,
@@ -689,11 +712,18 @@ impl TraceIr {
                 // 158: CaseTEq, a fused TEq whose generic fallback is the
                 // `opt_case_dispatch` compare (`compile_binary` reads the
                 // opcode back for that).
-                150..=156 | 158 => {
-                    let kind = if opcode == 158 {
+                Opcode::OptEq
+                | Opcode::OptNe
+                | Opcode::OptLt
+                | Opcode::OptLe
+                | Opcode::OptGt
+                | Opcode::OptGe
+                | Opcode::OptTEq
+                | Opcode::TEqDispatch => {
+                    let kind = if op == Opcode::TEqDispatch {
                         CmpKind::TEq
                     } else {
-                        CmpKind::from(opcode - 150)
+                        CmpKind::from(opcode - Opcode::OptEq.u8())
                     };
                     let dst = SlotId::from(op1_w1);
                     let lhs = SlotId::new(op2_w2);
@@ -715,14 +745,14 @@ impl TraceIr {
                         fused: true,
                     }
                 }
-                44 => {
+                Opcode::RescueArrayTEq => {
                     // Rescue-splat clause match: handler-side only,
-                    // same invariant as opcode 157 below.
+                    // same invariant as `RescueTEq` below.
                     unreachable!(
                         "rescue-splat ArrayTEq is handler-side only; the JIT does not visit exception-handler blocks"
                     )
                 }
-                157 => {
+                Opcode::RescueTEq => {
                     // RescueTEq: the rescue-clause match. It only ever
                     // executes inside an exception handler, and the
                     // JIT's BB graph has no edge into handler blocks
@@ -735,8 +765,18 @@ impl TraceIr {
                         "RescueTEq is handler-side only; the JIT does not visit exception-handler blocks"
                     )
                 }
-                160..=170 => {
-                    let kind = BinOpK::from(opcode - 160);
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::BitOr
+                | Opcode::BitAnd
+                | Opcode::BitXor
+                | Opcode::Rem
+                | Opcode::Pow
+                | Opcode::Shl
+                | Opcode::Shr => {
+                    let kind = BinOpK::from(opcode - Opcode::Add.u8());
                     let dst = SlotId::from(op1_w1);
                     let lhs = SlotId::new(op2_w2);
                     let rhs = SlotId::new(op3_w3);
@@ -758,7 +798,7 @@ impl TraceIr {
                     }
                 }
 
-                172 => TraceIr::InitMethod(FnInitInfo {
+                Opcode::InitMethod => TraceIr::InitMethod(FnInitInfo {
                     reg_num: op1_w1 as usize,
                     arg_num: op2_w2 as usize,
                     stack_offset: op3_w3 as usize,
@@ -766,46 +806,48 @@ impl TraceIr {
                     destruct_len: ((op2 >> 16) as u16) as usize,
                     block_param_slot: (op2 >> 32) as u16,
                 }),
-                173 => TraceIr::ExpandArray {
+                Opcode::ExpandArray => TraceIr::ExpandArray {
                     src: SlotId::new(op1_w1),
                     dst: (SlotId::new(op2_w2), op3_w3, {
                         let rest = op2 as u16;
                         if rest == 0 { None } else { Some(rest - 1) }
                     }),
                 },
-                174 => {
+                Opcode::UndefMethod => {
                     let undef = IdentId::from(dec_wl(op1).1);
                     TraceIr::UndefMethod { undef }
                 }
-                175 => TraceIr::AliasMethod {
+                Opcode::AliasMethod => TraceIr::AliasMethod {
                     new: SlotId::new(op1_w1),
                     old: SlotId::new(op2_w2),
                 },
-                176 => TraceIr::Hash {
+                Opcode::Hash => TraceIr::Hash {
                     dst: SlotId::new(op1_w1),
                     args: SlotId::new(op2_w2),
                     len: op3_w3,
                 },
-                177 => TraceIr::ToA {
+                Opcode::ToA => TraceIr::ToA {
                     dst: SlotId::new(op1_w1),
                     src: SlotId::new(op2_w2),
                 },
-                182 => TraceIr::BlockCode {
+                Opcode::BlockCode => TraceIr::BlockCode {
                     dst: SlotId::new(op1_w1),
                     src: SlotId::new(op2_w2),
                 },
-                178 => TraceIr::Mov(SlotId::new(op1_w1), SlotId::new(op2_w2)),
-                179..=180 => TraceIr::Range {
+                Opcode::Mov => TraceIr::Mov(SlotId::new(op1_w1), SlotId::new(op2_w2)),
+                Opcode::RangeIncl | Opcode::RangeExcl => TraceIr::Range {
                     dst: SlotId::new(op1_w1),
                     start: SlotId::new(op2_w2),
                     end: SlotId::new(op3_w3),
-                    exclude_end: match opcode - 179 {
+                    exclude_end: match opcode - Opcode::RangeIncl.u8() {
                         0 => false,
                         1 => true,
                         _ => unreachable!(),
                     },
                 },
-                181 => TraceIr::ConcatStr(SlotId::from(op1_w1), SlotId::new(op2_w2), op3_w3),
+                Opcode::ConcatStr => {
+                    TraceIr::ConcatStr(SlotId::from(op1_w1), SlotId::new(op2_w2), op3_w3)
+                }
                 _ => unreachable!("{:016x}", op1),
             }
         }
@@ -828,12 +870,16 @@ pub(crate) type ReadSlots = smallvec::SmallVec<[SlotId; 8]>;
 impl TraceIr {
     ///
     /// Whether the instruction at *pc* only ever executes inside an
-    /// exception handler (the rescue-clause matches, opcodes 44 and 157):
+    /// exception handler (the rescue-clause matches, `RescueArrayTEq` and
+    /// `RescueTEq`):
     /// `from_pc` refuses to decode one, since the JIT never visits a
     /// handler block, so a table over a whole iseq skips it.
     ///
     pub(crate) fn is_handler_only(pc: BytecodePtr) -> bool {
-        matches!(pc.opcode(), 44 | 157)
+        matches!(
+            Opcode::from_u8(pc.opcode()),
+            Some(Opcode::RescueArrayTEq | Opcode::RescueTEq)
+        )
     }
 
     ///

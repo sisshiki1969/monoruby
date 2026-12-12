@@ -5017,14 +5017,14 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
     // (#2181). The block is the method's, whichever of its blocks yields.
     // The VM's yield and the generic compiled one enter the method from a
     // runtime helper (`yield_symbol_proc`), which leaves no call site in
-    // the frame; a yield compiled as a call leaves its own (opcodes 34
-    // and 35).
+    // the frame; a yield compiled as a call leaves its own (`YieldSimple`
+    // / `Yield`).
     let block_symbol = || symbol_of_block(caller.outermost_lfp().block()?.get());
     let Some((site, opcode)) = call_site_at(store, iseq_id, method_cfp) else {
         return direct(block_symbol()?);
     };
     let site = &store[site];
-    if matches!(opcode, 34 | 35) {
+    if matches!(opcode, Some(Opcode::YieldSimple | Opcode::Yield)) {
         return direct(block_symbol()?);
     }
     let Some(name) = site.name else {
@@ -5145,7 +5145,7 @@ pub(super) fn invoked_name(
 ///
 /// The call site in `iseq_id` that entered `method_cfp`. The frame holds
 /// the pc of the call instruction, or of the inline-cache word after it
-/// (opcode 130, which only follows a call, `super` or `yield`). The
+/// (`InlineCache`, which only follows a call, `super` or `yield`). The
 /// instruction *before* the saved pc is never tried otherwise: it can be
 /// a one-word instruction with a call site of its own (`a + b`, `a[i]`),
 /// which is not the one that entered the frame.
@@ -5155,7 +5155,11 @@ pub(super) fn call_site_id(store: &Store, iseq_id: ISeqId, method_cfp: Cfp) -> O
 }
 
 /// [`call_site_id`], with the opcode of the instruction at the site.
-fn call_site_at(store: &Store, iseq_id: ISeqId, method_cfp: Cfp) -> Option<(CallSiteId, u8)> {
+fn call_site_at(
+    store: &Store,
+    iseq_id: ISeqId,
+    method_cfp: Cfp,
+) -> Option<(CallSiteId, Option<Opcode>)> {
     let info = &store[iseq_id];
     let slot = method_cfp.caller_pc_slot() as usize;
     if slot == 0 || slot % std::mem::align_of::<Bytecode>() != 0 {
@@ -5168,11 +5172,11 @@ fn call_site_at(store: &Store, iseq_id: ISeqId, method_cfp: Cfp) -> Option<(Call
         info.contains_pc(pc).then_some(pc)
     };
     let mut pc = inside(slot)?;
-    if pc.opcode() == 130 {
+    if pc.op() == Some(Opcode::InlineCache) {
         pc = inside(slot.checked_sub(std::mem::size_of::<Bytecode>())?)?;
     }
     let id = store.get_callsite_id(iseq_id, info.get_pc_index(Some(pc)))?;
-    Some((id, pc.opcode()))
+    Some((id, pc.op()))
 }
 
 ///

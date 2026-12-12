@@ -318,7 +318,10 @@ fn handle_error_inner(
             // the exit instruction itself is rescued by the regions around
             // it (see `ISeqInfo::invalid_exit_dest`).
             let invalid_exit = matches!(vm.exception().unwrap().kind(), MonorubyErrKind::LocalJump)
-                && matches!(info.get_pc(pc).opcode(), 81 | 82);
+                && matches!(
+                    info.get_pc(pc).op(),
+                    Some(Opcode::MethodRet | Opcode::BlockBreak)
+                );
             let dest = if invalid_exit {
                 info.invalid_exit_dest(pc)
             } else {

@@ -1116,7 +1116,7 @@ impl JitStackFrame {
 ///
 /// A conditional branch that consumes the result of the instruction being
 /// compiled: the `CondBr` bytecodegen marked optimizable right after a
-/// comparison (`Cmp`, opcodes 150–156) or a method call, testing that
+/// comparison (`Cmp`, `OptEq ..= OptTEq`) or a method call, testing that
 /// instruction's `dst` and nothing else.
 ///
 /// The producing instruction's arm in `compile_instruction` installs it

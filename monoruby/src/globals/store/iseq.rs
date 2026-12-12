@@ -785,7 +785,7 @@ impl ISeqInfo {
         self.bytecode = Some(Box::into_pin(bc.into_boxed_slice()));
     }
 
-    /// True if this ISeq contains a `BlockArg` bytecode (opcode 23) —
+    /// True if this ISeq contains a `BlockArg` bytecode —
     /// the `&block` forwarding / materialisation operation. Methods
     /// with BlockArg must not be JIT-specialised (inlined) into their
     /// callers because BlockArg triggers `move_frame_to_heap` on an
@@ -794,7 +794,7 @@ impl ISeqInfo {
     /// after the capture point would silently diverge between stack
     /// tombstone and heap.
     ///
-    /// A `BlockArgProxy` (opcode 21) with `outer > 0` counts too: it
+    /// A `BlockArgProxy` with `outer > 0` counts too: it
     /// forwards a proxy, but falls back to materializing the Proc when
     /// the frame depth does not fit one (`Executor::forward_block_param`).
     pub(crate) fn has_block_arg(&self) -> bool {
@@ -803,16 +803,16 @@ impl ISeqInfo {
         };
         bc.iter().any(|b| {
             let op1 = b.op1();
-            match (op1 >> 48) as u8 {
-                23 => true,
-                21 => (op1 >> 16) as u16 != 0,
+            match b.op() {
+                Some(Opcode::BlockArg) => true,
+                Some(Opcode::BlockArgProxy) => (op1 >> 16) as u16 != 0,
                 _ => false,
             }
         })
     }
 
     ///
-    /// Whether this iseq contains a `Redo` op (opcode 87), i.e. a `redo`
+    /// Whether this iseq contains a `Redo` op, i.e. a `redo`
     /// targeting a `while`/`until` loop body.
     ///
     /// The loop (partial) JIT declines to compile such an iseq: a `redo`
@@ -825,7 +825,7 @@ impl ISeqInfo {
     pub(crate) fn contains_redo(&self) -> bool {
         self.bytecode
             .as_ref()
-            .is_some_and(|bc| bc.iter().any(|b| (b.op1() >> 48) as u8 == 87))
+            .is_some_and(|bc| bc.iter().any(|b| b.op() == Some(Opcode::Redo)))
     }
 
     ///
@@ -881,15 +881,6 @@ impl ISeqInfo {
     pub(crate) fn bytecode(&self) -> &[Bytecode] {
         self.bytecode.as_ref().unwrap()
     }
-
-    ///
-    /// True iff the body contains exactly one method-call instruction
-    /// (opcodes 30..=33 in the short instruction class — the only
-    /// `TraceIr::MethodCall` encoding). Used by the D1 forwarding-rest
-    /// gate: a `...`-forwarding method's rest can only appear in a
-    /// forwarding-call argument position, so a single call means the
-    /// synthetic rest is consumed exactly once.
-    ///
 
     ///
     /// Get length of bytecode.
@@ -1488,11 +1479,8 @@ impl ISeqInfo {
     /// warm-up.
     ///
     fn clear_loop_jit_entries(&self) {
-        // `LoopStart`. The opcode is spelled out the same way `TraceIr::from`
-        // reads it back.
-        const LOOP_START: u8 = 14;
         for bc in self.bytecode() {
-            if (bc.op1() >> 48) as u8 != LOOP_START {
+            if bc.op() != Some(Opcode::LoopStart) {
                 continue;
             }
             match bc.op2() {
@@ -1690,11 +1678,17 @@ impl Store {
         };
         bc.iter().any(|b| {
             let op1 = b.op1();
-            match (op1 >> 48) as u8 {
-                // BlockArgProxy / BlockArg, Super, Yield.
-                21 | 23 | 32..=35 => true,
-                // MethodCall: look into the literal it passes, if any.
-                30 | 31 => {
+            match b.op() {
+                Some(
+                    Opcode::BlockArgProxy
+                    | Opcode::BlockArg
+                    | Opcode::SuperSimple
+                    | Opcode::Super
+                    | Opcode::YieldSimple
+                    | Opcode::Yield,
+                ) => true,
+                // Method call: look into the literal it passes, if any.
+                Some(Opcode::SendSimple | Opcode::Send) => {
                     let callid = CallSiteId::from(op1 as u32);
                     self[callid]
                         .block_fid
