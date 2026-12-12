@@ -7,12 +7,23 @@ pub mod init_method;
 mod method_call;
 mod variables;
 
-/// Byte offset (relative to `r13`, which points at the *next* bytecode)
-/// of the current instruction's `opcode_sub` byte. Mirrors the constant
-/// of the same name in `method_call.rs`; writing `1` here marks the
-/// call site polymorphic so the JIT can read it back via
-/// `BytecodePtr::opcode_sub()`.
-const OPCODE_SUB: i64 = 7 - 16;
+// Fields of the current instruction, as byte offsets from `r13`, which
+// points at the *next* instruction (`bytecode::layout`).
+/// The `opcode_sub` profile byte; or-ing `OPCODE_SUB_POLY` in marks the
+/// site polymorphic for the JIT (`BytecodePtr::opcode_sub()`).
+const OPCODE_SUB: i64 = (OPCODE_SUB_BYTE - BC_SIZE) as i64;
+/// An operator site's cached operand classes.
+const CLASS1: i64 = (CACHED_CLASS1 - BC_SIZE) as i64;
+const CLASS2: i64 = (CACHED_CLASS2 - BC_SIZE) as i64;
+/// `LoopStart`'s iteration counter and compiled-loop entry.
+const LOOP_COUNT: i64 = (LOOP_COUNTER - BC_SIZE) as i64;
+const LOOP_ENTRY: i64 = (LOOP_JIT_ENTRY - BC_SIZE) as i64;
+/// The instruction's own cache word (constant and variable sites).
+const CACHE: i64 = (CACHE_WORD - BC_SIZE) as i64;
+use crate::bytecode::layout::{
+    BC_SIZE, CACHE_WORD, CACHED_CLASS1, CACHED_CLASS2, LOOP_COUNTER, LOOP_JIT_ENTRY,
+    OPCODE_SUB_BYTE,
+};
 use crate::bytecode::{BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, OPCODE_SUB_POLY};
 
 macro_rules! vm_cmp_opt {
@@ -793,8 +804,8 @@ impl Codegen {
             movl  rax, (BIGNUM_CLASS.u32());
         keep:
             // r8 <- cached class (0 if the inline cache is empty)
-            movl  r8, [r13 - 8];
-            movl  [r13 - 8], rax;
+            movl  r8, [r13 + (CLASS1)];
+            movl  [r13 + (CLASS1)], rax;
             testq r8, r8;
             jeq   record;      // first population: record without the flag
             cmpl  r8, rax;
@@ -851,8 +862,8 @@ impl Codegen {
             movl  rax, (BIGNUM_CLASS.u32());
         keep_l:
             // r8 <- cached lhs class (0 if the inline cache is empty)
-            movl  r8, [r13 - 8];
-            movl  [r13 - 8], rax;
+            movl  r8, [r13 + (CLASS1)];
+            movl  [r13 + (CLASS1)], rax;
             xchgq rdi, rsi;
             //movq  rdi, rsi;
             call  get_class;
@@ -863,8 +874,8 @@ impl Codegen {
             movl  rax, (BIGNUM_CLASS.u32());
         keep_r:
             // r9 <- cached rhs class
-            movl  r9, [r13 - 4];
-            movl  [r13 - 4], rax;
+            movl  r9, [r13 + (CLASS2)];
+            movl  [r13 + (CLASS2)], rax;
             xchgq rdi, rsi;
             // Polymorphic detection: once the cache is populated
             // (cached lhs class != 0), if either operand's class
@@ -874,9 +885,9 @@ impl Codegen {
             // class guard.
             testq r8, r8;
             jeq   record;      // first population: record without the flag
-            cmpl  r8, [r13 - 8];
+            cmpl  r8, [r13 + (CLASS1)];
             jne   set_poly;
-            cmpl  r9, [r13 - 4];
+            cmpl  r9, [r13 + (CLASS2)];
             jne   set_poly;
             jmp   skip;
         set_poly:
@@ -912,8 +923,8 @@ impl Codegen {
     fn vm_lhs_integer(&mut self) {
         let int_class: u32 = INTEGER_CLASS.into();
         monoasm! { &mut self.jit,
-            movl  [r13 - 8], (int_class);
-            movl  [r13 - 4], (int_class);
+            movl  [r13 + (CLASS1)], (int_class);
+            movl  [r13 + (CLASS2)], (int_class);
         };
     }
 
@@ -937,16 +948,16 @@ impl Codegen {
         let stamp = self.jit.label();
         let done = self.jit.label();
         monoasm! { &mut self.jit,
-            cmpl  [r13 - 8], 0;
+            cmpl  [r13 + (CLASS1)], 0;
             jeq   stamp;           // first population: record without the flag
-            cmpl  [r13 - 8], (int_class);
+            cmpl  [r13 + (CLASS1)], (int_class);
             jne   generic;         // displacing a non-Integer pair: full save
-            cmpl  [r13 - 4], (int_class);
+            cmpl  [r13 + (CLASS2)], (int_class);
             jne   generic;
             jmp   done;            // steady state: already Integer/Integer
         stamp:
-            movl  [r13 - 8], (int_class);
-            movl  [r13 - 4], (int_class);
+            movl  [r13 + (CLASS1)], (int_class);
+            movl  [r13 + (CLASS2)], (int_class);
         done:
         };
     }
@@ -1189,7 +1200,7 @@ impl Codegen {
             // the aarch64 `vm_loop_start`, which has carried the sentinel
             // all along (`clear_loop_jit_entries` already preserves it).
             monoasm! { &mut self.jit,
-                movq rax, [r13 - 8];
+                movq rax, [r13 + (LOOP_ENTRY)];
                 cmpq rax, 1;
                 jbe  low;
                 jmp rax;
@@ -1197,8 +1208,8 @@ impl Codegen {
                 jne  count;
                 jmp  cont;
             count:
-                addl [r13 - 16], 1;
-                cmpl [r13 - 16], (count_loop_start_compile());
+                addl [r13 + (LOOP_COUNT)], 1;
+                cmpl [r13 + (LOOP_COUNT)], (count_loop_start_compile());
                 jae   compile;
             };
         };

@@ -5,6 +5,9 @@
 
 use super::*;
 use monoasm_macro::monoasm_arm64;
+use crate::bytecode::layout::{
+    CACHED_CLASS1, CACHED_CLASS2, LOOP_COUNTER, LOOP_JIT_ENTRY, OPCODE_SUB_BYTE,
+};
 use crate::bytecode::{BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, OPCODE_SUB_POLY};
 
 mod definition;
@@ -1308,7 +1311,7 @@ impl Codegen {
             ldrb x10, [x10];
             tbnz x10, #(7), cont;
             tbnz x10, #(3), cont;
-            ldr x10, [x(PC.0), #(8)];      // codeptr slot (0 / 1-sentinel / codeptr)
+            ldr x10, [x(PC.0), #(LOOP_JIT_ENTRY as u32)];      // codeptr slot (0 / 1-sentinel / codeptr)
             cbz x10, count;                // 0 -> count toward the threshold
             cmp x10, #(1);
         );
@@ -1318,9 +1321,9 @@ impl Codegen {
             add x(PC.0), x(PC.0), #(16);   // PC past loop_start (x86 r13 convention)
             br x10;                         // real codeptr -> enter the compiled loop
             count:
-            ldr w11, [x(PC.0)];            // per-loop hit counter (i32)
+            ldr w11, [x(PC.0), #(LOOP_COUNTER as u32)];            // per-loop hit counter (i32)
             add w11, w11, #(1);
-            str w11, [x(PC.0)];
+            str w11, [x(PC.0), #(LOOP_COUNTER as u32)];
             cmp w11, #(count_loop_start_compile());
         );
         self.jit.bcond_label(Cond::Ge, &compile);
@@ -1337,11 +1340,11 @@ impl Codegen {
             mov x2, x(PC.0);               // pc (loop_start)
             mov x9, (f);
             blr x9;
-            ldr x10, [x(PC.0), #(8)];      // codeptr written on success, else 0
+            ldr x10, [x(PC.0), #(LOOP_JIT_ENTRY as u32)];      // codeptr written on success, else 0
             cbnz x10, enter;
             // Bail: stamp the sentinel so this loop is never re-compiled.
             mov x10, #(1);
-            str x10, [x(PC.0), #(8)];
+            str x10, [x(PC.0), #(LOOP_JIT_ENTRY as u32)];
             b cont;
         );
         p
@@ -1547,7 +1550,7 @@ impl Codegen {
         let record = self.jit.label();
         let keep = self.jit.label();
         monoasm_arm64!(&mut self.jit,
-            ldr w10, [x(PC.0), #(8)]; // old classid1 (0 = cache empty)
+            ldr w10, [x(PC.0), #(CACHED_CLASS1 as u32)]; // old classid1 (0 = cache empty)
             // Stash the operand: `get_class` clobbers x2 for immediate
             // receivers, and the representation refinement below needs its
             // fixnum bit. x11 is in this helper's clobber set and is not
@@ -1564,16 +1567,16 @@ impl Codegen {
             tbnz x11, #(0), keep;
             mov x0, (BIGNUM_CLASS.u32() as u64);
         keep:
-            str w0, [x(PC.0), #(8)];  // classid1
+            str w0, [x(PC.0), #(CACHED_CLASS1 as u32)];  // classid1
             cbz w10, record;          // first population: record, no flag
             cmp w10, w0;
         );
         self.jit.bcond_label(Cond::Eq, &skip);
         monoasm_arm64!(&mut self.jit,
-            ldrb w11, [x(PC.0), #(7)];
+            ldrb w11, [x(PC.0), #(OPCODE_SUB_BYTE as u32)];
             tbnz w11, #(OPCODE_SUB_POLY.trailing_zeros()), record; // already stamped
             add w11, w11, #(OPCODE_SUB_POLY as u32);
-            strb w11, [x(PC.0), #(7)]; // opcode_sub |= POLY
+            strb w11, [x(PC.0), #(OPCODE_SUB_BYTE as u32)]; // opcode_sub |= POLY
             record:
             // Feed the call site's polymorphic method cache — population and
             // transitions only. The operand (x2) is already documented as
@@ -1602,8 +1605,8 @@ impl Codegen {
             // them (x10 = old classid1, x12 = old classid2; 0 = cache empty),
             // for polymorphic detection. get_class only touches x0/x1/x2/x9/lr,
             // so x10/x12/x13/x14 survive across the calls below.
-            ldr w10, [x(PC.0), #(8)];   // old classid1
-            ldr w12, [x(PC.0), #(12)];  // old classid2
+            ldr w10, [x(PC.0), #(CACHED_CLASS1 as u32)];   // old classid1
+            ldr w12, [x(PC.0), #(CACHED_CLASS2 as u32)];  // old classid2
             mov x0, x13;
             bl get_class;             // x0 = class(lhs)
             // Representation refinement (see `BIGNUM_CLASS`): a heap
@@ -1619,7 +1622,7 @@ impl Codegen {
             tbnz x13, #(0), keep_l;
             mov x0, (BIGNUM_CLASS.u32() as u64);
         keep_l:
-            str w0, [x(PC.0), #(8)];  // classid1
+            str w0, [x(PC.0), #(CACHED_CLASS1 as u32)];  // classid1
             mov x0, x14;
             bl get_class;             // x0 = class(rhs)
             cmp w0, #(INTEGER_CLASS.u32());
@@ -1629,29 +1632,29 @@ impl Codegen {
             tbnz x14, #(0), keep_r;
             mov x0, (BIGNUM_CLASS.u32() as u64);
         keep_r:
-            str w0, [x(PC.0), #(12)]; // classid2
+            str w0, [x(PC.0), #(CACHED_CLASS2 as u32)]; // classid2
             // Polymorphic detection (mirrors x86 `vm_save_binary_class`): once
             // the cache is populated (old classid1 != 0), if either operand's
             // class changed, mark the site polymorphic (opcode_sub = 1, offset
             // +7) so the JIT emits a non-deoptimizing dispatch instead of a
             // monomorphic class guard.
             cbz w10, record;            // first population: record, no flag
-            ldr w11, [x(PC.0), #(8)];
+            ldr w11, [x(PC.0), #(CACHED_CLASS1 as u32)];
             cmp w10, w11;
         );
         self.jit.bcond_label(Cond::Ne, &set_poly);
         monoasm_arm64!(&mut self.jit,
-            ldr w11, [x(PC.0), #(12)];
+            ldr w11, [x(PC.0), #(CACHED_CLASS2 as u32)];
             cmp w12, w11;
         );
         self.jit.bcond_label(Cond::Ne, &set_poly);
         monoasm_arm64!(&mut self.jit,
             b skip;
             set_poly:
-            ldrb w11, [x(PC.0), #(7)];
+            ldrb w11, [x(PC.0), #(OPCODE_SUB_BYTE as u32)];
             tbnz w11, #(OPCODE_SUB_POLY.trailing_zeros()), record; // already stamped
             add w11, w11, #(OPCODE_SUB_POLY as u32);
-            strb w11, [x(PC.0), #(7)];  // opcode_sub |= POLY
+            strb w11, [x(PC.0), #(OPCODE_SUB_BYTE as u32)];  // opcode_sub |= POLY
             record:
             // Feed the call site's polymorphic method cache — population and
             // transitions only, never the steady state. Preserve the operand
@@ -1695,13 +1698,13 @@ impl Codegen {
         let stamp = self.jit.label();
         let done = self.jit.label();
         monoasm_arm64!(&mut self.jit,
-            ldr w10, [x(PC.0), #(8)];   // cached classid1 (0 = empty)
+            ldr w10, [x(PC.0), #(CACHED_CLASS1 as u32)];   // cached classid1 (0 = empty)
             cbz w10, stamp;             // first population: record, no flag
             cmp w10, #(int_class);
         );
         self.jit.bcond_label(Cond::Ne, generic);
         monoasm_arm64!(&mut self.jit,
-            ldr w10, [x(PC.0), #(12)];  // cached classid2
+            ldr w10, [x(PC.0), #(CACHED_CLASS2 as u32)];  // cached classid2
             cmp w10, #(int_class);
         );
         self.jit.bcond_label(Cond::Ne, generic);
@@ -1709,8 +1712,8 @@ impl Codegen {
             b done;                     // steady state: already Integer/Integer
             stamp:
             mov x10, (int_class);
-            str w10, [x(PC.0), #(8)];   // classid1
-            str w10, [x(PC.0), #(12)];  // classid2
+            str w10, [x(PC.0), #(CACHED_CLASS1 as u32)];   // classid1
+            str w10, [x(PC.0), #(CACHED_CLASS2 as u32)];  // classid2
             done:
         );
     }

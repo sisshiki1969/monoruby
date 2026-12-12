@@ -1,6 +1,10 @@
 use super::*;
 use monoasm_macro::monoasm_arm64;
 use crate::bytecode::OPCODE_SUB_POLY;
+use crate::bytecode::layout::{
+    IC_CLASS, IC_FUNCID, IC_VERSION, OPCODE_SUB_BYTE, SEND_ARG, SEND_CALLSITE_ID, SEND_LEN,
+    SEND_POS_NUM, SEND_RECV, SEND_RET,
+};
 
 impl Codegen {
 
@@ -10,9 +14,9 @@ impl Codegen {
     /// directly; otherwise the slow path calls `find_method` and refills the
     /// cache (FuncId/class/version via [`Self::a64_save_method_cache`]), which
     /// also lets the JIT specialize the site. A cached FuncId of 0 means
-    /// method_missing. Handles the simple case (no kw/block/splat). Bytecode
-    /// (32 bytes): `+0` callid, `+4` ret slot, `+8` pos_num, `+10` arg slot,
-    /// `+12` recv slot; inline cache `+16` FuncId, `+24` class, `+28` version.
+    /// method_missing. Handles the simple case (no kw/block/splat). The send
+    /// and its inline cache (32 bytes) are laid out as `bytecode::layout`'s
+    /// `SEND_*` / `IC_*` say.
     pub(in crate::codegen) fn a64_op_send(&mut self, is_simple: bool) -> CodePtr {
         let p = self.jit.get_current_address();
         let mm = self.jit.label();
@@ -45,7 +49,7 @@ impl Codegen {
             sub sp, sp, #(16);
             str x(PC.0), [sp];
         // receiver
-            ldrh x10, [x(PC.0), #(12)];
+            ldrh x10, [x(PC.0), #(SEND_RECV as u32)];
         );
         self.a64_load_slot(X10, X4, X11); // X4 = recv
         // callee self slot
@@ -60,21 +64,21 @@ impl Codegen {
         // preserved but recv is reloaded from its slot where needed).
             mov x0, x4;
             bl get_class;
-            ldr w11, [x(PC.0), #(24)];  // CACHED_CLASS
+            ldr w11, [x(PC.0), #(IC_CLASS as u32)];  // CACHED_CLASS
             cmp w0, w11;
         );
         self.jit.bcond_label(Cond::Ne, &slow_class); // class mismatch (maybe polymorphic)
         monoasm_arm64!(&mut self.jit,
             mov x11, (cv_addr);
             ldr w11, [x11];             // current class_version
-            ldr w12, [x(PC.0), #(28)];  // CACHED_VERSION
+            ldr w12, [x(PC.0), #(IC_VERSION as u32)];  // CACHED_VERSION
             cmp w11, w12;
         );
         self.jit.bcond_label(Cond::Ne, &slow_ver); // version mismatch -> plain refill
         monoasm_arm64!(&mut self.jit,
         // cache hit: load the cached FuncId. 0 means method_missing was cached.
             exec:
-            ldr w0, [x(PC.0), #(16)];   // CACHED_FUNCID
+            ldr w0, [x(PC.0), #(IC_FUNCID as u32)];   // CACHED_FUNCID
             cbz x0, mm;
         // get_func_data: X15 = funcinfo_base + funcid*64 + FUNCINFO_DATA
             lsl x10, x0, #(6);
@@ -93,7 +97,7 @@ impl Codegen {
         // the fast positional-copy path when the callee is also simple and
         // arity matches. The full-send opcodes always go generic so that
         // set_frame_block / splat / keyword handling runs.
-            ldrh x9, [x(PC.0), #(8)];  // pos_num
+            ldrh x9, [x(PC.0), #(SEND_POS_NUM as u32)];  // pos_num
         );
         if is_simple {
             monoasm_arm64!(&mut self.jit,
@@ -111,7 +115,7 @@ impl Codegen {
         // --- simple path: zero block + copy positional args directly ---
         monoasm_arm64!(&mut self.jit,
             stur x12, [sp, #(-((RSP_LOCAL_FRAME + LFP_BLOCK) as i32))];  // block = 0
-            ldrh x10, [x(PC.0), #(10)];  // arg slot
+            ldrh x10, [x(PC.0), #(SEND_ARG as u32)];  // arg slot
             neg x10, x10;
             add x10, x(LFP.0), x10, lsl #(3);
             sub x10, x10, #(LFP_SELF as u32);  // args base (caller)
@@ -147,7 +151,7 @@ impl Codegen {
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             mov x2, x(LFP.0);  // caller lfp
-            ldr w4, [x(PC.0)];  // callid
+            ldr w4, [x(PC.0), #(SEND_CALLSITE_ID as u32)];  // callid
             mov x9, (runtime::vm_handle_arguments as *const () as u64);
             blr x9;
             mov x15, x26;  // restore funcdata ptr
@@ -187,8 +191,8 @@ impl Codegen {
             ldr x(PC.0), [sp];
             add sp, sp, #(16);
             cbz x0, raise;  // result 0 => error
-            ldrh x10, [x(PC.0), #(4)];  // ret slot
-            add x(PC.0), x(PC.0), #(32);
+            ldrh x10, [x(PC.0), #(SEND_RET as u32)];  // ret slot
+            add x(PC.0), x(PC.0), #(SEND_LEN as u32);
             cbz x10, skip;
             neg x10, x10;
             add x11, x(LFP.0), x10, lsl #(3);
@@ -206,7 +210,7 @@ impl Codegen {
         // stack copy, so reload it from the cfp (x86 `restore_lfp`).
         monoasm_arm64!(&mut self.jit,
             mm:
-            ldrh x10, [x(PC.0), #(12)];  // recv slot
+            ldrh x10, [x(PC.0), #(SEND_RECV as u32)];  // recv slot
         );
         self.a64_slot_value(X10);
         monoasm_arm64!(&mut self.jit,
@@ -214,7 +218,7 @@ impl Codegen {
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             mov x3, x(LFP.0);
-            ldr w4, [x(PC.0)];  // callid
+            ldr w4, [x(PC.0), #(SEND_CALLSITE_ID as u32)];  // callid
             mov x9, (crate::codegen::runtime::invoke_method_missing as *const () as u64);
             blr x9;
             ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];
@@ -236,16 +240,16 @@ impl Codegen {
         // the class still matched, so a stale class_version is not polymorphism.
         monoasm_arm64!(&mut self.jit,
             slow_class:
-            ldr w11, [x(PC.0), #(16)];  // CACHED_FUNCID
+            ldr w11, [x(PC.0), #(IC_FUNCID as u32)];  // CACHED_FUNCID
             cbz w11, slow_ver;          // nothing cached yet -> first resolution
-            ldrb w11, [x(PC.0), #(7)];
+            ldrb w11, [x(PC.0), #(OPCODE_SUB_BYTE as u32)];
             tbnz w11, #(OPCODE_SUB_POLY.trailing_zeros()), slow_ver; // already stamped
             add w11, w11, #(OPCODE_SUB_POLY as u32);
-            strb w11, [x(PC.0), #(7)];  // opcode_sub |= POLY
+            strb w11, [x(PC.0), #(OPCODE_SUB_BYTE as u32)];  // opcode_sub |= POLY
             slow_ver:
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
-            ldr w2, [x(PC.0)];  // callid
+            ldr w2, [x(PC.0), #(SEND_CALLSITE_ID as u32)];  // callid
         // reload recv from the callee self slot (get_class/find_method clobber
         // the caller-saved receiver register; recv was stored there above).
             ldur x3, [sp, #(-((RSP_LOCAL_FRAME + LFP_SELF) as i32))];
@@ -339,7 +343,7 @@ impl Codegen {
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             mov x2, x(LFP.0);  // caller lfp
-            ldr w4, [x(PC.0)];  // callid
+            ldr w4, [x(PC.0), #(SEND_CALLSITE_ID as u32)];  // callid
             mov x9, (runtime::vm_handle_arguments as *const () as u64);
             blr x9;
             mov x15, x26;
@@ -364,8 +368,8 @@ impl Codegen {
             ldr x(PC.0), [sp];
             add sp, sp, #(16);
             cbz x0, raise;
-            ldrh x10, [x(PC.0), #(4)];  // ret slot
-            add x(PC.0), x(PC.0), #(32);
+            ldrh x10, [x(PC.0), #(SEND_RET as u32)];  // ret slot
+            add x(PC.0), x(PC.0), #(SEND_LEN as u32);
             cbz x10, skip;
             neg x10, x10;
             add x11, x(LFP.0), x10, lsl #(3);
@@ -382,7 +386,7 @@ impl Codegen {
             mov x4, x0;                 // outer: the symbol's frame
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
-            ldr w2, [x(PC.0)];          // callid
+            ldr w2, [x(PC.0), #(SEND_CALLSITE_ID as u32)];          // callid
             mov x3, x(LFP.0);
             mov x9, (runtime::yield_symbol_proc as *const () as u64);
             blr x9;
@@ -409,13 +413,13 @@ impl Codegen {
             .get_label_address(&self.class_version_label())
             .as_ptr() as u64;
         monoasm_arm64!(&mut self.jit,
-            str w0, [x(PC.0), #(16)];   // CACHED_FUNCID (low 32 bits)
+            str w0, [x(PC.0), #(IC_FUNCID as u32)];   // CACHED_FUNCID (low 32 bits)
             lsr x1, x0, #(32);
-            str w1, [x(PC.0), #(24)];   // CACHED_CLASS (cache tag)
+            str w1, [x(PC.0), #(IC_CLASS as u32)];   // CACHED_CLASS (cache tag)
             mov x11, (cv_addr);
             ldr w1, [x11];              // class_version (i32)
-            str w1, [x(PC.0), #(28)];   // CACHED_VERSION
-            ldr w0, [x(PC.0), #(16)];   // X0 = FuncId (u32, zero-ext)
+            str w1, [x(PC.0), #(IC_VERSION as u32)];   // CACHED_VERSION
+            ldr w0, [x(PC.0), #(IC_FUNCID as u32)];   // X0 = FuncId (u32, zero-ext)
         );
     }
 }

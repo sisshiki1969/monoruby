@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::alloc::{BUMP_INLINE_LIMIT, CELL_SIZE_SHIFT, PAGE_DATA_OFFSET};
+use crate::bytecode::layout::OPCODE_SUB_BYTE;
 use crate::codegen::jitgen::asmir::ArrayIndexKind;
 use crate::codegen::jitgen::asmir::compile_shared::{
     extend_ivar, set_array_integer_index, set_ivar, unreachable,
@@ -852,7 +853,7 @@ impl Codegen {
             // possibly beyond a `tbz`'s reach.
             let out = self.jit.label();
             if reason == RecompileReason::BecamePolymorphic {
-                let poly_byte = pc.as_ptr() as u64 + 7;
+                let poly_byte = pc.as_ptr() as u64 + OPCODE_SUB_BYTE as u64;
                 monoasm_arm64!(&mut self.jit,
                     mov x9, (poly_byte);
                     ldrb w9, [x9];
@@ -864,7 +865,7 @@ impl Codegen {
             if let Some(bit) = reason.site_stamp() {
                 // x9/x10 are lowering scratch; the bit is set-once, so an `add`
                 // behind a `tbnz` is the `or` (`orr` has no immediate form here).
-                let poly_byte = pc.as_ptr() as u64 + 7;
+                let poly_byte = pc.as_ptr() as u64 + OPCODE_SUB_BYTE as u64;
                 let stamped = self.jit.label();
                 monoasm_arm64!(&mut self.jit,
                     mov x9, (poly_byte);
@@ -992,7 +993,7 @@ impl Codegen {
         let cont = self.jit.label();
         if let Some((reason, target)) = recompile {
             if reason == RecompileReason::BecamePolymorphic {
-                let poly_byte = pc.as_ptr() as u64 + 7;
+                let poly_byte = pc.as_ptr() as u64 + OPCODE_SUB_BYTE as u64;
                 monoasm_arm64!(&mut self.jit,
                     mov x9, (poly_byte);
                     ldrb w9, [x9];
@@ -1004,7 +1005,7 @@ impl Codegen {
             if let Some(bit) = reason.site_stamp() {
                 // x9/x10 are lowering scratch; the bit is set-once, so an `add`
                 // behind a `tbnz` is the `or` (`orr` has no immediate form here).
-                let poly_byte = pc.as_ptr() as u64 + 7;
+                let poly_byte = pc.as_ptr() as u64 + OPCODE_SUB_BYTE as u64;
                 let stamped = self.jit.label();
                 monoasm_arm64!(&mut self.jit,
                     mov x9, (poly_byte);
@@ -2798,7 +2799,7 @@ impl Codegen {
                     // class every Integer alike.) Mirrors the x86 gate in
                     // `side_exit_with_label`.
                     if reason == RecompileReason::BecamePolymorphic {
-                        let poly_byte = pc.as_ptr() as u64 + 7;
+                        let poly_byte = pc.as_ptr() as u64 + OPCODE_SUB_BYTE as u64;
                         monoasm_arm64!(&mut self.jit,
                             mov x9, (poly_byte);
                             ldrb w9, [x9];
@@ -2810,7 +2811,7 @@ impl Codegen {
                     if let Some(bit) = reason.site_stamp() {
                         // x9/x10 are lowering scratch; the bit is set-once, so an `add`
                         // behind a `tbnz` is the `or` (`orr` has no immediate form here).
-                        let poly_byte = pc.as_ptr() as u64 + 7;
+                        let poly_byte = pc.as_ptr() as u64 + OPCODE_SUB_BYTE as u64;
                         let stamped = self.jit.label();
                         monoasm_arm64!(&mut self.jit,
                             mov x9, (poly_byte);

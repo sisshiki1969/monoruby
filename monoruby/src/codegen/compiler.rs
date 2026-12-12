@@ -206,6 +206,7 @@ impl Codegen {
 
     #[cfg(target_arch = "x86_64")]
     pub(super) fn gen_compile_loop(&mut self, entry: &DestLabel, cont: &DestLabel) {
+        use crate::bytecode::layout::{BC_SIZE, LOOP_JIT_ENTRY};
         let run = self.jit.label();
         monoasm!( &mut self.jit,
         entry:
@@ -214,7 +215,7 @@ impl Codegen {
             lea  rdx, [r13 - 16];
             movq rax, (jit_compile_loop);
             call rax;
-            movq rax, [r13 - 8];
+            movq rax, [r13 + ((LOOP_JIT_ENTRY - BC_SIZE) as i64)];
             testq rax, rax;
             jne run;
             // The compile bailed (codeptr unpublished): stamp the
@@ -222,7 +223,7 @@ impl Codegen {
             // this loop again — without it, the counter sitting past the
             // threshold re-ran the (aborting) compiler on every single
             // iteration. Mirrors the aarch64 `vm_loop_start` bail path.
-            movq [r13 - 8], 1;
+            movq [r13 + ((LOOP_JIT_ENTRY - BC_SIZE) as i64)], 1;
             jmp cont;
         run:
             jmp rax;

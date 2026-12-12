@@ -1,5 +1,6 @@
 use super::*;
 use monoasm_macro::monoasm_arm64;
+use crate::bytecode::layout::CACHE_WORD;
 
 impl Codegen {
 
@@ -82,7 +83,7 @@ impl Codegen {
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             ldr w2, [x(PC.0)];  // name
-            add x3, x(PC.0), #(8);  // &cache
+            add x3, x(PC.0), #(CACHE_WORD as u32);  // &cache
             mov x9, (runtime::check_class_var as *const () as u64);
             blr x9;
         );
@@ -99,7 +100,7 @@ impl Codegen {
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             ldr w2, [x(PC.0)];  // name
-            add x3, x(PC.0), #(8);  // &cache
+            add x3, x(PC.0), #(CACHE_WORD as u32);  // &cache
             mov x9, (runtime::get_global_var as *const () as u64);
             blr x9;
         );
@@ -116,7 +117,7 @@ impl Codegen {
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             ldr w2, [x(PC.0)];  // name
-            add x3, x(PC.0), #(8);  // &cache
+            add x3, x(PC.0), #(CACHE_WORD as u32);  // &cache
             mov x9, (runtime::get_class_var as *const () as u64);
             blr x9;
         );
@@ -137,7 +138,7 @@ impl Codegen {
         );
         self.a64_slot_value(X3); // val
         monoasm_arm64!(&mut self.jit,
-            add x4, x(PC.0), #(8);  // &cache
+            add x4, x(PC.0), #(CACHE_WORD as u32);  // &cache
             mov x9, (set_fn);
             blr x9;
             ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];  // reload LFP (see `a64_checked_store_next`)
@@ -172,7 +173,7 @@ impl Codegen {
             ldur x0, [x(LFP.0), #(-(LFP_SELF as i32))];  // base = self
             ldr w1, [x(PC.0)];  // name
             mov x2, x(GLOBALS.0);
-            add x3, x(PC.0), #(8);  // &cache
+            add x3, x(PC.0), #(CACHE_WORD as u32);  // &cache
             mov x9, (get_instance_var_with_cache as *const () as u64);
             blr x9;
             ldrh x10, [x(PC.0), #(4)];  // dst slot
@@ -202,7 +203,7 @@ impl Codegen {
         self.a64_slot_value(X10);
         monoasm_arm64!(&mut self.jit,
             mov x4, x10;  // val
-            add x5, x(PC.0), #(8);  // &cache
+            add x5, x(PC.0), #(CACHE_WORD as u32);  // &cache
             mov x9, (set_instance_var_with_cache as *const () as u64);
             blr x9;
             ldur x(LFP.0), [x29, #(-((BP_CFP + CFP_LFP) as i32))];  // reload LFP (see `a64_checked_store_next`)
