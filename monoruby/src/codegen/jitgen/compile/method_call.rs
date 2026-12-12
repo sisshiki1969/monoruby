@@ -859,7 +859,7 @@ impl<'a> JitContext<'a> {
         // record it, so a definition of the name reaches this unit
         // (`Store::jit_method_changed`) and a salvage re-checks that it is
         // still missing.
-        self.inline_method_cache.push(InlineCacheEntry {
+        self.deps.inline_method_cache.push(InlineCacheEntry {
             recv_class,
             name: callsite.name,
             refinements: self.refinements(),
@@ -937,7 +937,7 @@ impl<'a> JitContext<'a> {
             return Ok(CompileResult::Deopt);
         }
         let callsite = &self.store[callid];
-        self.inline_method_cache.push(InlineCacheEntry {
+        self.deps.inline_method_cache.push(InlineCacheEntry {
             recv_class,
             name: callsite.name,
             refinements: self.refinements(),
@@ -1196,7 +1196,7 @@ impl<'a> JitContext<'a> {
                         let visibility = self
                             .jit_check_call(class, callsite.name)
                             .map(|(_, visibility)| visibility);
-                        self.inline_method_cache.push(InlineCacheEntry {
+                        self.deps.inline_method_cache.push(InlineCacheEntry {
                             recv_class: class,
                             name: callsite.name,
                             refinements: self.refinements(),
@@ -1675,7 +1675,7 @@ impl<'a> JitContext<'a> {
                 // `load_varuint`) by ten.
                 let callee_loops = self.store[iseq].bb_info.has_loop();
                 // Set by a failed `try_frameless_iseq` below.
-                self.frameless_watch = false;
+                self.frameless.watch = false;
                 if recv_class_proven
                     && !callee_loops
                     && !self.in_dispatch_arm()
@@ -1834,7 +1834,7 @@ impl<'a> JitContext<'a> {
                 // (`watch_may_help`) is specialized framed, so that it
                 // watches that side (`AsmInfo::watch_branches`).
                 let watch =
-                    std::mem::take(&mut self.frameless_watch) && !callee_loops && !callee_in_unit;
+                    std::mem::take(&mut self.frameless.watch) && !callee_loops && !callee_in_unit;
                 if (((specializable || forwarded_initialize || watch)
                     && !callee_in_unit
                     && (forward_exempt || self.specialize_level() < SPECIALIZE_DEPTH_LIMIT))
@@ -1856,7 +1856,7 @@ impl<'a> JitContext<'a> {
                         return Ok(res);
                     }
                     self.pending_given_symbol = symbol_block;
-                    self.frameless_watch = watch;
+                    self.frameless.watch = watch;
                     let res = self.specialized_iseq(
                         state,
                         ir,
@@ -1870,7 +1870,7 @@ impl<'a> JitContext<'a> {
                     );
                     // A replayed compile makes no frame to take them.
                     self.pending_given_symbol = None;
-                    self.frameless_watch = false;
+                    self.frameless.watch = false;
                     return res;
                 }
                 (func_id, None, func_id)
@@ -2655,9 +2655,9 @@ impl<'a> JitContext<'a> {
         // (its body compiles only after the allocation is emitted).
         let ir_save = ir.save();
         let state_save = state.clone();
-        let cache_len = self.inline_method_cache.len();
+        let cache_len = self.deps.inline_method_cache.len();
         let spec_len = self.specialized_methods_len();
-        self.inline_method_cache.push(InlineCacheEntry {
+        self.deps.inline_method_cache.push(InlineCacheEntry {
             recv_class: CachedClass::from_class(class_id),
             name: Some(IdentId::INITIALIZE),
             refinements: self.refinements(),
@@ -2771,7 +2771,7 @@ impl<'a> JitContext<'a> {
                 self.pending_class_new_redo = None;
                 // `initialize` behind `new` is not specialized framed to
                 // watch its sides.
-                self.frameless_watch = false;
+                self.frameless.watch = false;
                 match res {
                     Some(CompileResult::Continue) => {}
                     // The body needs a frame after all (or does not come
@@ -2784,7 +2784,7 @@ impl<'a> JitContext<'a> {
                         ir.restore(ir_save);
                         self.specialized_methods_truncate(spec_len);
                         *state = state_save;
-                        self.inline_method_cache.truncate(cache_len);
+                        self.deps.inline_method_cache.truncate(cache_len);
                         return false;
                     }
                 }
@@ -3398,7 +3398,7 @@ impl<'a> JitContext<'a> {
     ) -> JitResult<SpecializedCompileResult> {
         let mut frame = self.new_specialized_frame(iseq_id, outer, args_info, self_class);
         frame.asm_info.frameless = frameless;
-        frame.asm_info.watch_branches = std::mem::take(&mut self.frameless_watch) && !frameless;
+        frame.asm_info.watch_branches = std::mem::take(&mut self.frameless.watch) && !frameless;
         // Only for a loop-free body: the proof is carried from block to
         // block in bytecode order (`compile_basic_block`), which a back
         // edge would bypass.

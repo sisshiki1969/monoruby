@@ -196,8 +196,8 @@ impl<'a> JitContext<'a> {
             self.record_bop_dep(CachedClass::from_class(FALSE_CLASS), op);
             return;
         }
-        if !self.bop_deps.contains(&(class.id(), op)) {
-            self.bop_deps.push((class.id(), op));
+        if !self.deps.bop_deps.contains(&(class.id(), op)) {
+            self.deps.bop_deps.push((class.id(), op));
         }
     }
 
@@ -936,7 +936,7 @@ impl<'a> JitContext<'a> {
             && let Some(target) = state.is_class_or_module_literal(lhs)
             && let Some(func_id) = self.inline_module_teq(target)
         {
-            self.inline_method_cache.push(InlineCacheEntry {
+            self.deps.inline_method_cache.push(InlineCacheEntry {
                 recv_class: target.as_val().class_for_ic(),
                 name: Some(IdentId::_TEQ),
                 refinements: self.refinements(),

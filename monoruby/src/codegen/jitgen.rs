@@ -35,7 +35,7 @@ pub(in crate::codegen) type FramelessSite = (CallSiteId, ISeqId, u64);
 
 /// The frameless compiles that were abandoned — see
 /// `Codegen::frameless_failed` — each with whether the callee needed its
-/// frame only on branch sides that run rarely (`JitContext::frameless_watch`).
+/// frame only on branch sides that run rarely (`FramelessPolicy::watch`).
 pub(in crate::codegen) type FramelessFailed = std::rc::Rc<HashMap<FramelessSite, bool>>;
 
 pub mod asmir;
@@ -822,12 +822,12 @@ impl Codegen {
                 vec![],
             );
             ctx.loop_hoist_disabled = self.loop_hoist_disabled();
-            ctx.frameless_failed = self.frameless_failed();
+            ctx.frameless.failed = self.frameless_failed();
             ctx.no_deferral = std::rc::Rc::new(no_deferral.clone());
             let frame = ctx.traceir_to_asmir(frame, None);
             // Only now: every walk of this compilation answered from the
-            // same set (`JitContext::frameless_failed`).
-            self.note_frameless_failures(std::mem::take(&mut ctx.frameless_new_failures));
+            // same set (`FramelessPolicy::failed`).
+            self.note_frameless_failures(std::mem::take(&mut ctx.frameless.new_failures));
             let mut frame = frame?;
 
             // Now that every frame's `stack_offset` has been finalised
@@ -851,16 +851,16 @@ impl Codegen {
         };
         let specialized_info = SpecializedCodeInfo::from(&frame);
 
-        let mut inline_cache = std::mem::take(&mut ctx.inline_method_cache);
-        inline_cache.extend(ctx.inline_cache_extra.take());
-        let ancestry_deps = ctx.ancestry_deps.take();
-        let singleton_deps = std::mem::take(&mut ctx.singleton_deps);
-        let ivar_ty_deps = std::mem::take(&mut ctx.ivar_ty_deps);
-        let const_folds = std::mem::take(&mut ctx.const_fold_cache);
+        let mut inline_cache = std::mem::take(&mut ctx.deps.inline_method_cache);
+        inline_cache.extend(ctx.deps.inline_cache_extra.take());
+        let ancestry_deps = ctx.deps.ancestry_deps.take();
+        let singleton_deps = std::mem::take(&mut ctx.deps.singleton_deps);
+        let ivar_ty_deps = std::mem::take(&mut ctx.deps.ivar_ty_deps);
+        let const_folds = std::mem::take(&mut ctx.deps.const_fold_cache);
         // The basic-op invariants this body inlined without a runtime guard.
         // Handed back so the iseq can remember what a later redefinition
         // would actually invalidate (see `JitContext::assume_basic_op`).
-        let bop_deps = std::mem::take(&mut ctx.bop_deps);
+        let bop_deps = std::mem::take(&mut ctx.deps.bop_deps);
 
         // Front-end (TraceIR→AsmIR) is arch-neutral and has run by here. The
         // shared `gen_machine_code` driver then drives the per-arch `gen_asm`
