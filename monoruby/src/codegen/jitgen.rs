@@ -872,9 +872,12 @@ impl Codegen {
         // The unit's single const-version snapshot word: only materialized
         // when the body folded a constant (otherwise no const guard exists
         // and there is nothing to patch). All const guards in the unit —
-        // children included — read this one word.
-        let const_version_label = (!const_folds.is_empty())
-            .then(|| self.jit.const_i64(const_version as _));
+        // children included — read this one word. Like the class version,
+        // the guards compare the JIT's word (`jit_const_version`), not the
+        // VM's `const_version` the context validated the caches with.
+        let jit_const_version = self.jit_const_version();
+        let const_version_label =
+            (!const_folds.is_empty()).then(|| self.jit.const_i64(jit_const_version as _));
         self.unit_const_version = const_version_label.clone();
         // Every `**kwrest` call site's table, for the same reason: laid down
         // now so the emission site can name it by address.
@@ -969,6 +972,11 @@ impl Codegen {
                     name_epochs.push((name, crate::globals::const_epoch::name_epoch(name)));
                 }
             }
+        }
+        // A later definition of any of these names fails this unit's
+        // guards (and only those names: `Codegen::invalidate_const_name`).
+        if let Some(word) = &const_version_label {
+            self.register_const_names(word, name_epochs.iter().map(|(n, _)| *n));
         }
         let const_map = ConstSalvageMap {
             name_epochs,

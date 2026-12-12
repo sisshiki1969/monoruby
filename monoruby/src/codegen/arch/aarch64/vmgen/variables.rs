@@ -245,11 +245,11 @@ impl Codegen {
     }
 
     /// op 11 `StoreConst`: define constant ConstSiteId `[pc+0]` <- slot
-    /// `[pc+4]`, bumping const_version. (x86 `vm_store_const`.)
+    /// `[pc+4]`; `set_constant` invalidates by the constant's name. (x86
+    /// `vm_store_const`.)
     pub(in crate::codegen) fn a64_op_store_const(&mut self) -> CodePtr {
         let p = self.jit.get_current_address();
         let raise = self.entry_raise.clone();
-        let cv_addr = self.jit.get_label_address(&self.const_version_label()).as_ptr() as u64;
         monoasm_arm64!(&mut self.jit,
             ldr w2, [x(PC.0)];  // ConstSiteId
             ldrh x10, [x(PC.0), #(4)];  // src slot
@@ -257,11 +257,6 @@ impl Codegen {
         self.a64_slot_value(X10);
         monoasm_arm64!(&mut self.jit,
             mov x3, x10;  // val
-        // const_version += 1
-            mov x11, (cv_addr);
-            ldr x12, [x11];
-            add x12, x12, #(1);
-            str x12, [x11];
             mov x0, x(EXEC.0);
             mov x1, x(GLOBALS.0);
             mov x9, (runtime::set_constant as *const () as u64);

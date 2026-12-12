@@ -1051,7 +1051,7 @@ fn salvage_const(
         .salvage_const_unit(iseq_id, self_class, loop_index)
     {
         ConstSalvage::Healed(word) => {
-            let version = Globals::const_version();
+            let version = Globals::jit_const_version();
             CODEGEN.with(|codegen| {
                 codegen.borrow_mut().set_const_version(version, &word);
             });

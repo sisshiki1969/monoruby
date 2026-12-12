@@ -308,7 +308,7 @@ impl<'a> JitContext<'a> {
     ) -> JitResult<CompileResult> {
         state.discard(dst);
 
-        if let Some(cache) = &self.store[id].cache {
+        if let Some(cache) = self.store.const_cache(id) {
             // Only fold a cache that was resolved at the compile-time const
             // version. The global const version is monotonic, so a single
             // `GuardConstVersion` against that snapshot validates every

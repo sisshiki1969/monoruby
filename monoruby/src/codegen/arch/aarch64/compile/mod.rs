@@ -2395,7 +2395,7 @@ impl Codegen {
             } => {
                 let gv_addr = self
                     .jit
-                    .get_label_address(&self.const_version_label())
+                    .get_label_address(&self.jit_const_version_label())
                     .as_ptr() as u64;
                 let unit_word = self
                     .unit_const_version
@@ -5286,7 +5286,7 @@ impl Codegen {
                 });
                 let gv_addr = self
                     .jit
-                    .get_label_address(&self.const_version_label())
+                    .get_label_address(&self.jit_const_version_label())
                     .as_ptr() as u64;
                 let unit_word = self
                     .unit_const_version

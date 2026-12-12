@@ -623,6 +623,7 @@ impl ClassInfoTable {
         name: IdentId,
         val: Value,
     ) {
+        self.const_name_changed(name);
         // Preserve the previous visibility / deprecation flags if we're
         // overwriting an existing entry, so that `M::X = 1;
         // private_constant :X; M::X = 2` keeps :X private (and likewise

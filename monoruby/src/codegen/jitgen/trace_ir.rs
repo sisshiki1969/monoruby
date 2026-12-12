@@ -1300,7 +1300,7 @@ impl TraceIr {
                 format!(
                     "{:36} [{}]",
                     op1,
-                    match &store[id].cache {
+                    match store.const_cache(id) {
                         None => "<INVALID>".to_string(),
                         Some(cache) => cache.value.debug(store),
                     }

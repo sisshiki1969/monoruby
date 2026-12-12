@@ -4,8 +4,9 @@ use monoasm_macro::monoasm_arm64;
 impl Codegen {
 
     /// Store the accumulator to a constant via set_constant(vm, globals, id,
-    /// val), bumping the global constant version. Bails (`false`) if any xmm is
-    /// live (no FP save/restore yet). Mirrors x86 `store_constant` + error check.
+    /// val), which invalidates by the constant's name
+    /// (`ClassInfoTable::const_name_changed`). Mirrors x86 `store_constant` + error
+    /// check.
     pub(in crate::codegen::jitgen) fn emit_store_constant(
         &mut self,
         id: ConstSiteId,
@@ -13,10 +14,6 @@ impl Codegen {
         error: &DestLabel,
     ) {
         let error = error.clone();
-        let cv_addr = self
-            .jit
-            .get_label_address(&self.const_version_label())
-            .as_ptr() as u64;
         let f = runtime::set_constant as *const () as u64;
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -24,10 +21,6 @@ impl Codegen {
             mov x0, x19;                // vm
             mov x1, x20;                // globals
             mov x2, (id.0 as u64);      // ConstSiteId
-            mov x9, (cv_addr);
-            ldr x10, [x9];
-            add x10, x10, #(1u32);
-            str x10, [x9];              // bump global const version
             str x30, [sp, #-16]!;
             mov x9, (f);
             blr x9;

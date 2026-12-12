@@ -100,6 +100,7 @@ impl JitModule {
         // that operator (see `VmBop`).
         let bop_flags = jit.data_i64(0);
         let const_version = jit.data_i64(1);
+        let jit_const_version = jit.data_i64(1);
         // The poll word (poll_flag.rs). Under `gc-stress` the GC lane
         // starts armed so the very first safepoint collects.
         let poll_flag = jit.data_i32(if cfg!(feature = "gc-stress") {
@@ -132,6 +133,7 @@ impl JitModule {
             version_imm_sites: std::collections::HashMap::default(),
             jit_class_version,
             const_version,
+            jit_const_version,
             poll_flag,
             entry_raise,
             exec_gc,

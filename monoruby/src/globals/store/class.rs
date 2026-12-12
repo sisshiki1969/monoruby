@@ -3698,7 +3698,7 @@ impl Store {
             }
             // Tier 2: only a VM cache already refreshed at the current
             // version can prove the fold still exact.
-            let stale = match &self[site.id].cache {
+            let stale = match self.const_cache(site.id) {
                 None => true,
                 Some(cur) if cur.version as u64 != current_version => true,
                 Some(_) => false,
@@ -3710,7 +3710,7 @@ impl Store {
                 );
                 return ConstSalvage::Defer;
             }
-            let cur = self[site.id].cache.as_ref().unwrap();
+            let cur = self.const_cache(site.id).unwrap();
             if cur.value != site.cache.value
                 || cur.base_class != site.cache.base_class
                 || cur.self_class != site.cache.self_class

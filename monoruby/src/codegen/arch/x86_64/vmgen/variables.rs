@@ -63,7 +63,6 @@ impl Codegen {
     pub(super) fn vm_store_const(&mut self) -> CodePtr {
         let label = self.jit.get_current_address();
         let raise = self.entry_raise();
-        let const_version = self.const_version_label();
         self.fetch2();
         self.vm_get_slot_value(GP::R15);
         monoasm! { &mut self.jit,
@@ -71,7 +70,7 @@ impl Codegen {
             movq rcx, r15;  // val: Value
             movq rdi, rbx;  // &mut Interp
             movq rsi, r12;  // &mut Globals
-            addq [rip + const_version], 1;
+            // `set_constant` invalidates by the constant's name.
             movq rax, (runtime::set_constant);
             call rax;
             // A hook (`method_added`, `const_added`) may have moved this
