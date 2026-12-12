@@ -1,15 +1,20 @@
 use super::*;
 
-const CALLSITE_ID: i64 = 0 - 16;
-const RET_REG: i64 = 4 - 16;
-const OPCODE_SUB: i64 = 7 - 16;
 use crate::bytecode::OPCODE_SUB_POLY;
-const POS_NUM: i64 = 8 - 16;
-const ARG_REG: i64 = 10 - 16;
-const RECV_REG: i64 = 12 - 16;
-const CACHED_FUNCID: i64 = 16 - 16;
-const CACHED_CLASS: i64 = 24 - 16;
-const CACHED_VERSION: i64 = 28 - 16;
+use crate::bytecode::layout::{
+    IC_CLASS, IC_FUNCID, IC_VERSION, SEND_ARG, SEND_CALLSITE_ID, SEND_POS_NUM, SEND_RECV, SEND_RET,
+};
+
+// The send instruction's fields and its inline cache, as byte offsets from
+// `r13`, which points one instruction past the send (`bytecode::layout`).
+const CALLSITE_ID: i64 = (SEND_CALLSITE_ID - BC_SIZE) as i64;
+const RET_REG: i64 = (SEND_RET - BC_SIZE) as i64;
+const POS_NUM: i64 = (SEND_POS_NUM - BC_SIZE) as i64;
+const ARG_REG: i64 = (SEND_ARG - BC_SIZE) as i64;
+const RECV_REG: i64 = (SEND_RECV - BC_SIZE) as i64;
+const CACHED_FUNCID: i64 = (IC_FUNCID - BC_SIZE) as i64;
+const CACHED_CLASS: i64 = (IC_CLASS - BC_SIZE) as i64;
+const CACHED_VERSION: i64 = (IC_VERSION - BC_SIZE) as i64;
 
 impl Codegen {
     ///

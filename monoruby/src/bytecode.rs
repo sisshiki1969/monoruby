@@ -2,6 +2,7 @@ use crate::codegen::jitgen::trace_ir::{MethodCache, MethodCacheEntry};
 
 use super::*;
 
+pub(crate) mod layout;
 mod opcode;
 pub(crate) use opcode::Opcode;
 
@@ -551,13 +552,15 @@ impl BytecodePtr {
     /// `StoreGvar` / `LoadCvar` / `StoreCvar` keep their site cache — what
     /// the JIT passes the runtime for it (the VM passes `pc + 8`).
     pub(crate) fn cache_word_addr(&self) -> u64 {
-        self.as_ptr() as u64 + 8
+        self.as_ptr() as u64 + layout::CACHE_WORD as u64
     }
 
     pub(crate) fn next(&self) -> BytecodePtr {
         // A send-family instruction is followed by its `InlineCache`.
         match self.op() {
-            Some(op) if op.has_inline_cache() => *self + 2,
+            Some(op) if op.has_inline_cache() => {
+                *self + (layout::SEND_LEN / layout::BC_SIZE) as isize
+            }
             _ => *self + 1,
         }
     }

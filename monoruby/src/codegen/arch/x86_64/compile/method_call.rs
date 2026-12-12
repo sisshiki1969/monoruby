@@ -1084,7 +1084,7 @@ impl Codegen {
         // `call_funcdata` hands a with-pc builtin `r13 - 16` as the call
         // site's bytecode pointer.
         monoasm! { &mut self.jit,
-            movq r13, (pc.as_ptr() as u64 + 16);
+            movq r13, (pc.as_ptr() as u64 + crate::bytecode::layout::BC_SIZE as u64);
         }
         let return_addr = self.call_funcdata();
         self.set_deopt_with_return_addr(return_addr, evict);

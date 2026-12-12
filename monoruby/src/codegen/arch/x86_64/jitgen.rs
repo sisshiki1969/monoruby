@@ -912,7 +912,7 @@ impl Codegen {
         // the `BIGNUM_CLASS` tag, so a Bignum miss *is* a class change
         // there and heals into the dispatch; the gate still protects
         // the send-side exits, whose ICs class every Integer alike.)
-        let poly_byte = pc.as_ptr() as usize + 7;
+        let poly_byte = pc.as_ptr() as usize + crate::bytecode::layout::OPCODE_SUB_BYTE as usize;
         if reason == RecompileReason::BecamePolymorphic {
             monoasm!( &mut self.jit,
                 movq rax, (poly_byte);

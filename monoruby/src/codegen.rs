@@ -35,7 +35,7 @@ use crate::bytecodegen::inst::*;
 use crate::codegen::jitgen::SpecializedCodeInfo;
 use crate::executor::*;
 
-const OPECODE: i64 = 6;
+const OPECODE: i64 = crate::bytecode::layout::OPCODE_BYTE as i64;
 
 pub(crate) type MethodInvoker = extern "C" fn(
     &mut Executor,

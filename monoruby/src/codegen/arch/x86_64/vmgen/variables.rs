@@ -22,7 +22,7 @@ impl Codegen {
         };
         self.vm_handle_error();
         monoasm! { &mut self.jit,
-            movq [r13 - 8], rax;
+            movq [r13 + (CACHE)], rax;
         };
         self.vm_store_r15(GP::Rax);
         self.fetch_and_dispatch();
@@ -48,7 +48,7 @@ impl Codegen {
         };
         self.vm_handle_error();
         monoasm! { &mut self.jit,
-            movq [r13 - 8], rax;
+            movq [r13 + (CACHE)], rax;
         };
         self.vm_store_r15(GP::Rax);
         self.fetch_and_dispatch();
@@ -96,7 +96,7 @@ impl Codegen {
             movq rsi, rdi; // name: IdentId
             movq rdi, [r14 - (LFP_SELF)];  // base: Value
             movq rdx, r12; // &mut Globals
-            lea rcx, [r13 - 8]; // &mut ClassId
+            lea rcx, [r13 + (CACHE)]; // &mut ClassId
             movq rax, (get_instance_var_with_cache);
             call rax;
         };
@@ -120,7 +120,7 @@ impl Codegen {
             movq rsi, r12; //&mut Globals
             movq rdx, [r14 - (LFP_SELF)];  // base: Value
             movq r8, r15;     // val: Value
-            lea r9, [r13 - 8]; // &mut ClassId
+            lea r9, [r13 + (CACHE)]; // &mut ClassId
             movq rax, (set_instance_var_with_cache);
             call rax;
         };
@@ -149,7 +149,7 @@ impl Codegen {
             movl rdx, rdi; // name: IdentId
             movq rdi, rbx; // &mut Executor
             movq rsi, r12; // &mut Globals
-            lea rcx, [r13 - 8]; // &mut cache word
+            lea rcx, [r13 + (CACHE)]; // &mut cache word
             movq rax, (runtime::get_class_var);
             call rax;
         };
@@ -179,7 +179,7 @@ impl Codegen {
             movl rdx, rdi; // name: IdentId
             movq rdi, rbx; // &mut Executor
             movq rsi, r12; // &mut Globals
-            lea rcx, [r13 - 8]; // &mut cache word
+            lea rcx, [r13 + (CACHE)]; // &mut cache word
             movq rax, (runtime::check_class_var);
             call rax;
         };
@@ -210,7 +210,7 @@ impl Codegen {
             movq rdi, rbx; // &mut Executor
             movq rsi, r12; // &mut Globals
             movq rcx, r15;  // dst: Value
-            lea r8, [r13 - 8]; // &mut cache word
+            lea r8, [r13 + (CACHE)]; // &mut cache word
             movq rax, (runtime::set_class_var);
             call rax;
         };
@@ -238,7 +238,7 @@ impl Codegen {
             movl rdx, rdi; // name: IdentId
             movq rdi, rbx; // &mut Executor
             movq rsi, r12; // &mut Globals
-            lea rcx, [r13 - 8]; // &mut cache word
+            lea rcx, [r13 + (CACHE)]; // &mut cache word
             movq rax, (runtime::get_global_var);
             call rax;
         };
@@ -268,7 +268,7 @@ impl Codegen {
             movq rdi, rbx;  // &mut Executor
             movq rsi, r12;  // &mut Globals
             movq rcx, r15;  // val: Value
-            lea r8, [r13 - 8]; // &mut cache word
+            lea r8, [r13 + (CACHE)]; // &mut cache word
             movq rax, (runtime::set_global_var);
             call rax;
         };
