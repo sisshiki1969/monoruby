@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d0806aa3.js";
+            window.path_to_searchindex_js = "../searchindex-08aa56b3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -302,7 +302,7 @@ generic な C 呼び出しの残余に振り分ける（<code>binary_dispatch</c
 （<code>compile/index.rs</code>）。</p>
 <h2 id="7-pmc-の記録と-profile-ダンプ"><a class="header" href="#7-pmc-の記録と-profile-ダンプ">7. PMC の記録と profile ダンプ</a></h2>
 <ul>
-<li><strong>格納</strong>: <code>CallSiteInfo::pmc: PolyCache</code>（<code>globals/store.rs</code>）。最大
+<li><strong>格納</strong>: <code>CallSiteInfo::pmc: PolyCache</code>（<code>globals/store/sites.rs</code>）。最大
 <code>PMC_WAYS</code> = 4 エントリの <code>PolyCacheEntry { recv, arg, fid, count }</code> と、
 5 個目以降の観測を数える overflow カウンタ（megamorphic）。キーは
 <strong>MethodCall / UnOp = レシーバのみ、BinOp / Cmp / Index / StoreIndex =
