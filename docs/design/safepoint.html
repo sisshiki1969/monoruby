@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1ab016ba.js";
+            window.path_to_searchindex_js = "../searchindex-4fe702d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -324,7 +324,7 @@ VM tier との違いは、退避すべきライブレジスタ集合が<strong>�
 <li><strong>VM tier</strong>: entry poll は直前の <code>fill_nil</code> で残スロットを nil 詰め済み。JIT のように
 レジスタキャッシュを持たないので、追加退避は基本的に不要(<code>execute_gc_inner</code> の
 <code>write_back</code> クロージャは VM 経路では空)。</li>
-<li><strong>JIT tier</strong>: <code>gen_write_back</code>(<code>jitgen.rs</code>)が、その poll 地点の抽象状態が示す
+<li><strong>JIT tier</strong>: <code>gen_write_back</code>(x86-64 は <code>arch/x86_64/jitgen.rs</code>)が、その poll 地点の抽象状態が示す
 「レジスタに載っている生きたスロット」をスタックへ書き出す。これにより GC ルート走査
 (<code>Executor::mark</code> が <code>lfp()</code> のスロットを辿る、<code>doc/gc.md</code> §8)がレジスタ値を取りこぼさない。</li>
 </ul>

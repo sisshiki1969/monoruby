@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1ab016ba.js";
+            window.path_to_searchindex_js = "../searchindex-4fe702d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -193,7 +193,8 @@ builtin.</p>
 <p>Source: <code>codegen/jitgen/compile/escape.rs</code>; the state half in
 <code>state/slot.rs</code> (<code>SlotState::virtuals</code>, <code>LinkMode::from_caller</code>) and
 <code>state.rs</code>; the side-exit half in <code>WriteBack::virtual_obj</code>
-(<code>codegen/jitgen.rs</code>, and <code>a64_gen_virtual_materialize</code> on aarch64); the
+(<code>codegen/jitgen.rs</code>; emitted by <code>gen_virtual_materialize</code> in
+<code>codegen/arch/x86_64/jitgen.rs</code>, and <code>a64_gen_virtual_materialize</code> on aarch64); the
 summaries in <code>builtins/array.rs</code> and <code>builtins/range.rs</code>
 (<code>init_recv_escape</code>, <code>init_recv_escape_ruby</code>) and <code>executor/inline.rs</code>
 (<code>RecvEscape</code>, <code>ElementsOp</code>); the Range runtime helpers in

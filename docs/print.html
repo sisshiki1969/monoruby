@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1ab016ba.js";
+            window.path_to_searchindex_js = "searchindex-4fe702d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2486,7 +2486,7 @@ kw Hash は次を<strong>除き</strong> Ruby から決して観測されない:
 <li>フレームが capture される（<code>binding</code>、<code>eval</code>、外側 proc、zsuper 等）</li>
 </ul>
 <p>これは JIT が float を XMM に保持し deopt 時のみ stack へ書き戻す
-<strong>WriteBack</strong>（<code>codegen/jitgen.rs::gen_write_back_for_deopt</code>、<code>doc/jit.md</code>）と
+<strong>WriteBack</strong>（<code>codegen/arch/x86_64/jitgen.rs::gen_write_back_for_deopt</code>、<code>doc/jit.md</code>）と
 同型の「遅延実体化（lazy materialization）」問題である。実装はこの観察を
 両ティアで別々に具体化している:</p>
 <ul>
@@ -2815,7 +2815,7 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 <tr><td><code>codegen/jitgen/compile.rs</code>（<code>CheckKwRest</code>）</td><td>空 Hash 生成の省略</td></tr>
 <tr><td><code>codegen/jitgen/asmir.rs</code></td><td><code>SetArgumentsForwarded</code> / <code>…Helper</code></td></tr>
 <tr><td><code>arch/{x86_64,aarch64}/compile/…</code></td><td>上記の lowering、deopt 実体化</td></tr>
-<tr><td><code>codegen/jitgen.rs::gen_write_back_for_deopt</code></td><td><code>virtual_obj</code> / <code>forward_kwrest</code> の実体化</td></tr>
+<tr><td><code>codegen/arch/x86_64/jitgen.rs::gen_write_back_for_deopt</code></td><td><code>virtual_obj</code> / <code>forward_kwrest</code> の実体化</td></tr>
 <tr><td><code>codegen/runtime/args.rs</code></td><td>専用ヘルパ、lazy 規約（マーカー / 解決 / 実体化）、<code>SmallVec</code> 化</td></tr>
 <tr><td><code>globals.rs</code>（eval）・<code>builtins/kernel.rs</code>（binding）</td><td>マーカーの強制実体化</td></tr>
 </tbody>
@@ -4392,7 +4392,7 @@ must convert frames across unit boundaries. A capture
 <tr><th>Piece</th><th>Location</th></tr>
 </thead>
 <tbody>
-<tr><td><code>ChainExitSpec</code> (compile time), <code>ChainReplay</code>, <code>gen_chain_replay_stub</code> (x86-64)</td><td><code>jitgen.rs</code> (aarch64 form in <code>arch/aarch64/compile/mod.rs</code>)</td></tr>
+<tr><td><code>ChainExitSpec</code> (compile time), <code>ChainReplay</code>, <code>gen_chain_replay_stub</code> (x86-64)</td><td><code>jitgen.rs</code>; the stub in <code>arch/x86_64/jitgen.rs</code> (aarch64 form in <code>arch/aarch64/compile/mod.rs</code>)</td></tr>
 <tr><td><code>AsmInst::ChainExit</code> (registration, no code)</td><td><code>jitgen/asmir.rs</code>; lowered in <code>jitgen/asmir/compile_shared.rs</code></td></tr>
 <tr><td><code>LInst::ChainExit</code></td><td><code>jitgen/lir.rs</code></td></tr>
 <tr><td>Producers (call, specialized call, yield, specialized yield)</td><td><code>AbstractState::chain_exit</code>, <code>jitgen/compile/method_call.rs</code></td></tr>
@@ -4793,7 +4793,8 @@ builtin.</p>
 <p>Source: <code>codegen/jitgen/compile/escape.rs</code>; the state half in
 <code>state/slot.rs</code> (<code>SlotState::virtuals</code>, <code>LinkMode::from_caller</code>) and
 <code>state.rs</code>; the side-exit half in <code>WriteBack::virtual_obj</code>
-(<code>codegen/jitgen.rs</code>, and <code>a64_gen_virtual_materialize</code> on aarch64); the
+(<code>codegen/jitgen.rs</code>; emitted by <code>gen_virtual_materialize</code> in
+<code>codegen/arch/x86_64/jitgen.rs</code>, and <code>a64_gen_virtual_materialize</code> on aarch64); the
 summaries in <code>builtins/array.rs</code> and <code>builtins/range.rs</code>
 (<code>init_recv_escape</code>, <code>init_recv_escape_ruby</code>) and <code>executor/inline.rs</code>
 (<code>RecvEscape</code>, <code>ElementsOp</code>); the Range runtime helpers in
@@ -7268,7 +7269,7 @@ VM tier との違いは、退避すべきライブレジスタ集合が<strong>�
 <li><strong>VM tier</strong>: entry poll は直前の <code>fill_nil</code> で残スロットを nil 詰め済み。JIT のように
 レジスタキャッシュを持たないので、追加退避は基本的に不要(<code>execute_gc_inner</code> の
 <code>write_back</code> クロージャは VM 経路では空)。</li>
-<li><strong>JIT tier</strong>: <code>gen_write_back</code>(<code>jitgen.rs</code>)が、その poll 地点の抽象状態が示す
+<li><strong>JIT tier</strong>: <code>gen_write_back</code>(x86-64 は <code>arch/x86_64/jitgen.rs</code>)が、その poll 地点の抽象状態が示す
 「レジスタに載っている生きたスロット」をスタックへ書き出す。これにより GC ルート走査
 (<code>Executor::mark</code> が <code>lfp()</code> のスロットを辿る、<code>doc/gc.md</code> §8)がレジスタ値を取りこぼさない。</li>
 </ul>

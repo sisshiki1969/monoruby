@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1ab016ba.js";
+            window.path_to_searchindex_js = "../searchindex-4fe702d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -427,7 +427,7 @@ must convert frames across unit boundaries. A capture
 <tr><th>Piece</th><th>Location</th></tr>
 </thead>
 <tbody>
-<tr><td><code>ChainExitSpec</code> (compile time), <code>ChainReplay</code>, <code>gen_chain_replay_stub</code> (x86-64)</td><td><code>jitgen.rs</code> (aarch64 form in <code>arch/aarch64/compile/mod.rs</code>)</td></tr>
+<tr><td><code>ChainExitSpec</code> (compile time), <code>ChainReplay</code>, <code>gen_chain_replay_stub</code> (x86-64)</td><td><code>jitgen.rs</code>; the stub in <code>arch/x86_64/jitgen.rs</code> (aarch64 form in <code>arch/aarch64/compile/mod.rs</code>)</td></tr>
 <tr><td><code>AsmInst::ChainExit</code> (registration, no code)</td><td><code>jitgen/asmir.rs</code>; lowered in <code>jitgen/asmir/compile_shared.rs</code></td></tr>
 <tr><td><code>LInst::ChainExit</code></td><td><code>jitgen/lir.rs</code></td></tr>
 <tr><td>Producers (call, specialized call, yield, specialized yield)</td><td><code>AbstractState::chain_exit</code>, <code>jitgen/compile/method_call.rs</code></td></tr>

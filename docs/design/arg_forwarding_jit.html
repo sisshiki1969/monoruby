@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1ab016ba.js";
+            window.path_to_searchindex_js = "../searchindex-4fe702d9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -220,7 +220,7 @@ kw Hash は次を<strong>除き</strong> Ruby から決して観測されない:
 <li>フレームが capture される（<code>binding</code>、<code>eval</code>、外側 proc、zsuper 等）</li>
 </ul>
 <p>これは JIT が float を XMM に保持し deopt 時のみ stack へ書き戻す
-<strong>WriteBack</strong>（<code>codegen/jitgen.rs::gen_write_back_for_deopt</code>、<code>doc/jit.md</code>）と
+<strong>WriteBack</strong>（<code>codegen/arch/x86_64/jitgen.rs::gen_write_back_for_deopt</code>、<code>doc/jit.md</code>）と
 同型の「遅延実体化（lazy materialization）」問題である。実装はこの観察を
 両ティアで別々に具体化している:</p>
 <ul>
@@ -549,7 +549,7 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 <tr><td><code>codegen/jitgen/compile.rs</code>（<code>CheckKwRest</code>）</td><td>空 Hash 生成の省略</td></tr>
 <tr><td><code>codegen/jitgen/asmir.rs</code></td><td><code>SetArgumentsForwarded</code> / <code>…Helper</code></td></tr>
 <tr><td><code>arch/{x86_64,aarch64}/compile/…</code></td><td>上記の lowering、deopt 実体化</td></tr>
-<tr><td><code>codegen/jitgen.rs::gen_write_back_for_deopt</code></td><td><code>virtual_obj</code> / <code>forward_kwrest</code> の実体化</td></tr>
+<tr><td><code>codegen/arch/x86_64/jitgen.rs::gen_write_back_for_deopt</code></td><td><code>virtual_obj</code> / <code>forward_kwrest</code> の実体化</td></tr>
 <tr><td><code>codegen/runtime/args.rs</code></td><td>専用ヘルパ、lazy 規約（マーカー / 解決 / 実体化）、<code>SmallVec</code> 化</td></tr>
 <tr><td><code>globals.rs</code>（eval）・<code>builtins/kernel.rs</code>（binding）</td><td>マーカーの強制実体化</td></tr>
 </tbody>
