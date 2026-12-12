@@ -440,18 +440,9 @@ binop!((bitand, "&"), (bitor, "|"), (bitxor, "^"));
 fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let lhs = lfp.self_val();
     let rhs = lfp.arg(0);
-    let b = match (lhs.unpack(), rhs.unpack()) {
-        (RV::Fixnum(l), RV::Fixnum(r)) => l == r,
-        (RV::Fixnum(l), RV::BigInt(r)) => BigInt::from(l) == *r,
-        (RV::Fixnum(l), RV::Float(r)) => {
-            super::super::op::fixnum_cmp_float(l, r) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::BigInt(l), RV::Fixnum(r)) => *l == BigInt::from(r),
-        (RV::BigInt(l), RV::BigInt(r)) => l == r,
-        (RV::BigInt(l), RV::Float(r)) => {
-            super::super::op::bigint_cmp_float(l, r) == Some(std::cmp::Ordering::Equal)
-        }
-        _ => {
+    let b = match super::super::op::num_eq(lhs, rhs) {
+        Some(b) => b,
+        None => {
             // Reverse dispatch: try rhs == lhs
             let result = vm.eq_values_funcall(globals, rhs, lhs)?;
             return Ok(Value::bool(result.as_bool()));
@@ -470,22 +461,11 @@ fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let lhs = lfp.self_val();
     let rhs = lfp.arg(0);
-    let ord = match (lhs.unpack(), rhs.unpack()) {
-        (RV::Fixnum(lhs), RV::Fixnum(rhs)) => lhs.cmp(&rhs),
-        (RV::Fixnum(lhs), RV::BigInt(rhs)) => BigInt::from(lhs).cmp(rhs),
-        (RV::Fixnum(lhs), RV::Float(rhs)) => match super::super::op::fixnum_cmp_float(lhs, rhs) {
-            Some(ord) => ord,
-            None => {
-                return Ok(Value::nil());
-            }
-        },
-        (RV::BigInt(lhs), RV::Fixnum(rhs)) => lhs.cmp(&BigInt::from(rhs)),
-        (RV::BigInt(lhs), RV::BigInt(rhs)) => lhs.cmp(rhs),
-        (RV::BigInt(lhs), RV::Float(rhs)) => match super::super::op::bigint_cmp_float(lhs, rhs) {
-            Some(ord) => ord,
-            None => return Ok(Value::nil()),
-        },
-        _ => {
+    let ord = match super::super::op::num_cmp(lhs, rhs) {
+        Some(Some(ord)) => ord,
+        // A NaN.
+        Some(None) => return Ok(Value::nil()),
+        None => {
             // `rb_num_coerce_cmp`: `rhs.coerce(lhs)`, asked as
             // `rb_check_funcall` asks (a redefined `respond_to?` is
             // consulted); exceptions propagate.
