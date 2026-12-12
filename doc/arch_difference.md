@@ -35,8 +35,10 @@ each `AsmInst` by one of two routes:
    `a64_integer_binop`, …). Only the emitted bytes differ per arch. A
    runtime call whose arguments are only the executor, the globals,
    immediates and frame slots is one `LInst::CallRuntime` built in
-   `compile_shared.rs` (the `defined?` family, `undef` / `alias`, global
-   and class variables, `ConcatStr`, `ConcatRegexp`, `LoadConstGeneric`),
+   `compile_shared.rs` (the `defined?` family, `undef` / `alias`,
+   `MethodDef` / `SingletonMethodDef`, global and class variables,
+   `ConcatStr`, `ConcatRegexp`, `LoadConstGeneric`, `GenericBinOp`,
+   `ArrayTEq`, `ArrayAny`, `HashInsert`, `ArrayConcat`),
    so it has no per-arch `emit_*` at all.
 2. **Per-arch arm** — the `other =>` fallthrough calls `compile_asmir_arch`
    (each backend's `compile/mod.rs`). On both arches it handles the *same

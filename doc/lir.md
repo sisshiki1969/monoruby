@@ -85,8 +85,9 @@ registers saved around it and the result in `GP::Rax` (`rax` / `x0`).
 (`Executor::site_pc`) and `helper_cfp` brackets the call with
 `Executor::jit_helper_cfp`, for a helper that may run Ruby. The runtime
 calls whose arguments are only these (the `defined?` family, `undef` /
-`alias`, global and class variables, string and regexp interpolation, the
-generic constant load) are lowered once, in `compile_shared.rs`, instead of
+`alias`, `def` / `def obj.m`, global and class variables, string and regexp
+interpolation, the generic constant load, the generic binary operator,
+`Array#===` / `any?`, chunked Array and Hash literals) are lowered once, in `compile_shared.rs`, instead of
 by a pair of per-arch `emit_*` functions.
 
 `SideExit` is the cold handler a guard branches to. Its `LSideExitKind` is

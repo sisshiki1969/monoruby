@@ -2141,6 +2141,18 @@ impl Codegen {
         });
     }
 
+    /// A runtime call that may run Ruby but reports no pc of its own: it
+    /// brackets the call with `Executor::jit_helper_cfp`.
+    fn call_runtime_helper(&mut self, func: u64, args: Vec<LArg>, using_fpr: UsingFpr) {
+        self.encode_linst(LInst::CallRuntime {
+            func,
+            args,
+            using_fpr,
+            site_pc: None,
+            helper_cfp: true,
+        });
+    }
+
     /// `[dst] <- result`.
     fn store_runtime_result(&mut self, dst: SlotId) {
         self.encode_linst(LInst::Store {
@@ -2312,6 +2324,119 @@ impl Codegen {
             LArg::Imm(cache),
         ];
         self.call_runtime(runtime::get_class_var as *const () as u64, args, using_fpr);
+    }
+
+    /// result <- `func(vm, globals, [lhs], [rhs], is_func_call)`: a binary
+    /// operator through its generic runtime function.
+    fn emit_generic_binop(
+        &mut self,
+        lhs: SlotId,
+        rhs: SlotId,
+        func: crate::executor::BinaryOpFn,
+        is_func_call: bool,
+        pc: BytecodePtr,
+        using_fpr: UsingFpr,
+    ) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Mem(LMem::Slot(lhs)),
+            LArg::Mem(LMem::Slot(rhs)),
+            LArg::Imm(is_func_call as u64),
+        ];
+        self.call_runtime_at(func as u64, args, using_fpr, pc);
+    }
+
+    /// result <- `runtime::array_teq(vm, globals, [lhs], [rhs])`.
+    fn emit_array_teq(&mut self, lhs: SlotId, rhs: SlotId, using_fpr: UsingFpr, pc: BytecodePtr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Mem(LMem::Slot(lhs)),
+            LArg::Mem(LMem::Slot(rhs)),
+        ];
+        self.call_runtime_at(runtime::array_teq as *const () as u64, args, using_fpr, pc);
+    }
+
+    /// result <- whether any element of the Array in [reg] is truthy
+    /// (`runtime::array_any(vm, globals, [reg])`).
+    fn emit_array_any(&mut self, reg: SlotId, using_fpr: UsingFpr) {
+        let args = vec![LArg::Executor, LArg::Globals, LArg::Mem(LMem::Slot(reg))];
+        self.call_runtime(runtime::array_any as *const () as u64, args, using_fpr);
+    }
+
+    /// `def name`: `runtime::define_method(vm, globals, name, func_id)`; an
+    /// error goes to *error*.
+    fn emit_method_def(
+        &mut self,
+        name: IdentId,
+        func_id: FuncId,
+        using_fpr: UsingFpr,
+        error: &DestLabel,
+    ) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(name.get() as u64),
+            LArg::Imm(func_id.get() as u64),
+        ];
+        self.call_runtime(runtime::define_method as *const () as u64, args, using_fpr);
+        self.encode_linst(LInst::HandleError {
+            error: error.clone(),
+        });
+    }
+
+    /// `def obj.name`: `runtime::singleton_define_method(vm, globals, name,
+    /// func_id, [obj])`; an error goes to *error*.
+    fn emit_singleton_method_def(
+        &mut self,
+        obj: SlotId,
+        name: IdentId,
+        func_id: FuncId,
+        using_fpr: UsingFpr,
+        error: &DestLabel,
+    ) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(name.get() as u64),
+            LArg::Imm(func_id.get() as u64),
+            LArg::Mem(LMem::Slot(obj)),
+        ];
+        self.call_runtime(
+            runtime::singleton_define_method as *const () as u64,
+            args,
+            using_fpr,
+        );
+        self.encode_linst(LInst::HandleError {
+            error: error.clone(),
+        });
+    }
+
+    /// result <- the Hash in [hash] after inserting the `len` key/value
+    /// pairs at `args` (a chunked Hash literal), through
+    /// `runtime::hash_insert(vm, globals, &[args], len, [hash])`.
+    fn emit_hash_insert(&mut self, hash: SlotId, args: SlotId, len: usize, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Addr(LMem::Slot(args)),
+            LArg::Imm(len as u64),
+            LArg::Mem(LMem::Slot(hash)),
+        ];
+        self.call_runtime_helper(runtime::hash_insert as *const () as u64, args, using_fpr);
+    }
+
+    /// result <- the Array in [dst] after concatenating the Array in [src]
+    /// (a chunked Array literal), through `runtime::array_concat`.
+    fn emit_array_concat(&mut self, dst: SlotId, src: SlotId, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Mem(LMem::Slot(dst)),
+            LArg::Mem(LMem::Slot(src)),
+        ];
+        self.call_runtime_helper(runtime::array_concat as *const () as u64, args, using_fpr);
     }
 
     // ---- defined? ----
