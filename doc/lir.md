@@ -60,6 +60,7 @@ move-only generator closure. An `LInst` is built, encoded once and dropped.
 | `LOperand` | `Reg(VReg)` or `Imm(i64)`, an ALU / compare source the encoder folds or materializes. |
 | `LMem` | A logical memory location with an **unbounded** displacement: `Slot(SlotId)` (frame slot), `LfpSlot(SlotId)` (always addressed through the LFP, so it follows a frame moved to the heap), `Field { base, disp }` (object field), `RspRel { disp }` (callee argument slot). |
 | `LCond` | Signed integer condition `Eq/Ne/Lt/Le/Gt/Ge`. |
+| `LArg` | One argument of `CallRuntime`: `Executor`, `Globals`, `Imm(u64)`, `Mem(LMem)` (a frame slot's value), `Addr(LMem)` (its address) or `LabelWord(DestLabel)` (the word at a code-buffer label). |
 
 ### Instructions
 
@@ -73,8 +74,21 @@ move-only generator closure. An `LInst` is built, encoded once and dropped.
 | Integer arithmetic | `IntegerBinOp`, `IntegerBinOpImm`, `IntegerDouble`, `IntegerSucc`, `FixnumNeg`, `FixnumBitNot` |
 | Floating point | `FprMove`, `F64ToFpr`, `FixnumToFpr`, `FprToStack`, `FprSwap`, `FloatToFpr`, `I64ToBoth`, `FloatBinOp`, `FloatBinOpImm`, `FloatUnOp`, `MathSqrt`, `FloatCmp`, `FloatCmpImm`, `FloatCmpFlags`, `FloatCmpFlagsImm`, `FloatCondBr`, `FprSave`, `FprRestore`, `CFunc_F_F`, `CFunc_FF_F`, `FloatRetStore`, `FloatRetLoad`, `FloatArgMove` |
 | Control | `HandleError`, `InlineRet`, `MethodRet`, `ChainExit`, `SideExit { kind }`, `DeoptTrampoline` (x86-64 `deopt` builds) |
+| Runtime call | `CallRuntime { func, args, using_fpr, site_pc, helper_cfp }` |
 | Ordering pseudo-ops | `SelectPage`, `BindLabel`, `SourcePos` |
 | Carrier | `Inline(InlineProcedure)` |
+
+`CallRuntime` calls a runtime function with up to six `LArg`s in C-ABI
+order (`rdi`..`r9` on x86-64, `x0`..`x5` on aarch64), the live FP pool
+registers saved around it and the result in `GP::Rax` (`rax` / `x0`).
+`site_pc` records the instruction's pc for the helper
+(`Executor::site_pc`) and `helper_cfp` brackets the call with
+`Executor::jit_helper_cfp`, for a helper that may run Ruby. The runtime
+calls whose arguments are only these (the `defined?` family, `undef` /
+`alias`, `def` / `def obj.m`, global and class variables, string and regexp
+interpolation, the generic constant load, the generic binary operator,
+`Array#===` / `any?`, chunked Array and Hash literals) are lowered once, in `compile_shared.rs`, instead of
+by a pair of per-arch `emit_*` functions.
 
 `SideExit` is the cold handler a guard branches to. Its `LSideExitKind` is
 `Deopt { chain }`, `Evict`, `RecompileDeopt { reason, target, chain }`,

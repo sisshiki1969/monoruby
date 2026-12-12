@@ -74,39 +74,6 @@ impl Codegen {
         self.fpr_restore(using_fpr);
     }
 
-    pub(super) fn method_def(&mut self, name: IdentId, func_id: FuncId, using_fpr: UsingFpr) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx; // &mut Interp
-            movq rsi, r12; // &Globals
-            movq rdx, (u32::from(name)); // IdentId
-            movq rcx, (u32::from(func_id)); // FuncId
-            movq rax, (runtime::define_method);
-            call rax;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
-    pub(super) fn singleton_method_def(
-        &mut self,
-        obj: SlotId,
-        name: IdentId,
-        func_id: FuncId,
-        using_fpr: UsingFpr,
-    ) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx; // &mut Interp
-            movq rsi, r12; // &Globals
-            movq rdx, (u32::from(name)); // IdentId
-            movq rcx, (u32::from(func_id)); // FuncId
-            movq r8, [rbp - (jrbp_local(obj))];
-            movq rax, (runtime::singleton_define_method);
-            call rax;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
     fn jit_class_def_sub(&mut self, func_id: FuncId, dst: Option<SlotId>, error: &DestLabel) {
         let leave = self.jit.label();
         monoasm! { &mut self.jit,

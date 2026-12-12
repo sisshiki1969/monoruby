@@ -606,46 +606,6 @@ impl Codegen {
         self.a64_flag_to_bool(kind);
     }
 
-    /// Generic binary-op C-call (no receiver-class guard), mirroring the VM's
-    /// call_binop convention: x0=vm, x1=globals, x2=lhs, x3=rhs; Option<Value>
-    /// result in x0. Bails on a live xmm pool reg or an out-of-range offset.
-    pub(in crate::codegen::jitgen) fn emit_generic_binop(
-        &mut self,
-        lhs: SlotId,
-        rhs: SlotId,
-        func: crate::executor::BinaryOpFn,
-        is_func_call: bool,
-        pc: BytecodePtr,
-        using_fpr: UsingFpr,
-    ) {
-        let lfp = GP::R14.a64().0; // x22
-        let off_l = lhs.0 as u32 * 8 + LFP_SELF as u32;
-        let off_r = rhs.0 as u32 * 8 + LFP_SELF as u32;
-        let f = func as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                 // vm
-            mov x1, x20;                 // globals
-        );
-        self.a64_frame_load(2, lfp, off_l); // x2 = lhs
-        self.a64_frame_load(3, lfp, off_r); // x3 = rhs
-        monoasm_arm64!(&mut self.jit,
-            mov x4, (is_func_call as u64); // is_func_call
-            // The operator's pc, for the helper (`Executor::site_pc`).
-            mov x9, (pc.as_ptr() as u64);
-            str x9, [x19, #(EXECUTOR_SITE_PC as u32)];
-            str x30, [sp, #-16]!;
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
-            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            mov x9, (f);
-            blr x9;
-            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
     /// `==` / `!=` with an inline immediate fast path (mirrors the x86
     /// `opt_eq_cmp`). If BOTH operands are non-heap, non-flonum immediates the
     /// Ruby result is exact bit (identity) equality, produced inline via

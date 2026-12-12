@@ -52,29 +52,6 @@ impl Codegen {
     // gvar/cvar go through a runtime C call; dynvar walks the outer-LFP chain.
     // All bail (`false`) on a live xmm / out-of-range offset (no FP save yet).
 
-    /// rax <- $gvar via runtime::get_global_var(vm, globals, name, cache);
-    /// `cache` is the address of the site's cache word.
-    pub(in crate::codegen::jitgen) fn emit_load_gvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        using_fpr: UsingFpr,
-    ) {
-        let f = runtime::get_global_var as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                  // vm (Executor)
-            mov x1, x20;                  // globals
-            mov x2, (name.get() as u64); // name (IdentId)
-            mov x3, (cache);              // &cache word
-            str x30, [sp, #-16]!;         // save LR across the call
-            mov x9, (f);
-            blr x9;                       // result in x0 (= rax)
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
     /// `x0 <- $!`. The whole of `AsmInst::LoadErrinfo`: `$!` is a plain
     /// `Value` field of the `Executor` that x19 already points at.
     pub(in crate::codegen::jitgen) fn emit_load_errinfo(&mut self) {
@@ -91,58 +68,6 @@ impl Codegen {
         monoasm_arm64!(&mut self.jit,
             str x0, [x19, #(EXECUTOR_ERRINFO as u32)];
         );
-    }
-
-    /// $gvar <- src via runtime::set_global_var(vm, globals, name, val,
-    /// cache).
-    pub(in crate::codegen::jitgen) fn emit_store_gvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        src: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        let lfp = GP::R14.a64().0;
-        let off = src.0 as u32 * 8 + LFP_SELF as u32;
-        let f = runtime::set_global_var as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                  // vm (Executor)
-            mov x1, x20;                  // globals
-            mov x2, (name.get() as u64); // name (IdentId)
-            mov x4, (cache);              // &cache word
-        );
-        self.a64_frame_load(3, lfp, off); // x3 = val (from slot)
-        monoasm_arm64!(&mut self.jit,
-            str x30, [sp, #-16]!;
-            mov x9, (f);
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
-    /// rax <- @@cvar via runtime::get_class_var(vm, globals, name, cache);
-    /// `cache` is the address of the site's cache word.
-    pub(in crate::codegen::jitgen) fn emit_load_cvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        using_fpr: UsingFpr,
-    ) {
-        let f = runtime::get_class_var as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                  // vm
-            mov x1, x20;                  // globals
-            mov x2, (name.get() as u64); // name
-            mov x3, (cache);              // &cache word
-            str x30, [sp, #-16]!;
-            mov x9, (f);
-            blr x9;                       // result in x0
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
     }
 
     /// rax <- dynamic (outer-frame) local. Walk `outer` outer-LFP links
@@ -449,75 +374,4 @@ impl Codegen {
         );
     }
 
-    /// Alias a global var via runtime::alias_global_var(globals=x20, new, old).
-    /// Bails when an xmm pool register is live.
-    pub(in crate::codegen::jitgen) fn emit_alias_gvar(&mut self, new: IdentId, old: IdentId, using_fpr: UsingFpr) {
-        let f = runtime::alias_global_var as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x20;                 // globals
-            mov x1, (new.get() as u64);  // new IdentId
-            mov x2, (old.get() as u64);  // old IdentId
-            str x30, [sp, #-16]!;
-            mov x9, (f);
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
-    /// Check class variable existence via runtime::check_class_var(vm, globals,
-    /// name, cache); the looked-up Value lands in x0. Bails when an xmm pool
-    /// register is live (no xmm save around the C call yet).
-    pub(in crate::codegen::jitgen) fn emit_check_cvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        using_fpr: UsingFpr,
-    ) {
-        let f = runtime::check_class_var as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                  // vm (Executor)
-            mov x1, x20;                  // globals
-            mov x2, (name.get() as u64); // name (IdentId)
-            mov x3, (cache);              // &cache word
-            str x30, [sp, #-16]!;
-            mov x9, (f);
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
-    /// @@cvar <- src via runtime::set_class_var(vm, globals, name, val). The
-    /// Option<Value> result (None == error) is checked by a following
-    /// HandleError. Bails when an xmm pool register is live or the slot offset
-    /// exceeds the 12-bit scaled load immediate.
-    pub(in crate::codegen::jitgen) fn emit_store_cvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        src: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        let lfp = GP::R14.a64().0; // x22
-        let off = src.0 as u32 * 8 + LFP_SELF as u32;
-        let f = runtime::set_class_var as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                  // vm (Executor)
-            mov x1, x20;                  // globals
-            mov x2, (name.get() as u64); // name (IdentId)
-            mov x4, (cache);              // &cache word
-        );
-        self.a64_frame_load(3, lfp, off); // x3 = val (from slot)
-        monoasm_arm64!(&mut self.jit,
-            str x30, [sp, #-16]!;
-            mov x9, (f);
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
 }

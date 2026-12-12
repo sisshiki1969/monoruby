@@ -3,7 +3,6 @@ use super::*;
 mod binary_op;
 mod builtin;
 mod constants;
-mod defined;
 mod definition;
 mod index;
 mod init_method;
@@ -14,7 +13,7 @@ use super::compile_shared::{extend_ivar, unreachable};
 use crate::alloc::{BUMP_INLINE_LIMIT, CELL_SIZE_SHIFT, PAGE_DATA_OFFSET};
 use crate::codegen::jitgen::deopt_log::DeoptCause;
 use crate::codegen::jitgen::lir::{
-    LAluOp, LCond, LInst, LMem, LOperand, LReg, LSideExitKind, LSplicedArm, Lir,
+    LAluOp, LArg, LCond, LInst, LMem, LOperand, LReg, LSideExitKind, LSplicedArm, Lir,
 };
 
 /// Resolve a LIR register operand to its x86 register number. The scratch
@@ -1279,10 +1278,84 @@ impl Codegen {
                     exit_id,
                 ),
             },
+            LInst::CallRuntime {
+                func,
+                args,
+                using_fpr,
+                site_pc,
+                helper_cfp,
+            } => self.encode_call_runtime(func, args, using_fpr, site_pc, helper_cfp),
             // Macro-ops (irreducible runtime-call shapes) are delegated to the
             // arch-neutral fallback, which dispatches to the per-arch `emit_*`.
             other => self.encode_linst_macro(other),
         }
+    }
+
+    /// `LInst::CallRuntime`: the arguments go to `rdi`, `rsi`, `rdx`, `rcx`,
+    /// `r8` and `r9`, the result comes back in `rax`.
+    fn encode_call_runtime(
+        &mut self,
+        func: u64,
+        args: Vec<LArg>,
+        using_fpr: UsingFpr,
+        site_pc: Option<BytecodePtr>,
+        helper_cfp: bool,
+    ) {
+        const ARG_REGS: [u64; 6] = [7, 6, 2, 1, 8, 9];
+        assert!(args.len() <= ARG_REGS.len());
+        self.fpr_save(using_fpr);
+        for (arg, r) in args.into_iter().zip(ARG_REGS) {
+            match arg {
+                LArg::Executor => monoasm!( &mut self.jit, movq R(r), rbx; ),
+                LArg::Globals => monoasm!( &mut self.jit, movq R(r), r12; ),
+                LArg::Imm(i) if i <= u32::MAX as u64 => {
+                    monoasm!( &mut self.jit, movl R(r), (i); )
+                }
+                LArg::Imm(i) => monoasm!( &mut self.jit, movq R(r), (i); ),
+                LArg::Mem(LMem::Slot(slot)) => {
+                    monoasm!( &mut self.jit, movq R(r), [rbp - (jrbp_local(slot))]; )
+                }
+                LArg::Mem(LMem::LfpSlot(slot)) => {
+                    monoasm!( &mut self.jit, movq R(r), [r14 - (jconv(slot))]; )
+                }
+                LArg::Addr(LMem::Slot(slot)) => {
+                    monoasm!( &mut self.jit, lea R(r), [rbp - (jrbp_local(slot))]; )
+                }
+                LArg::Addr(LMem::LfpSlot(slot)) => {
+                    monoasm!( &mut self.jit, lea R(r), [r14 - (jconv(slot))]; )
+                }
+                LArg::LabelWord(label) => {
+                    monoasm!( &mut self.jit, movq R(r), [rip + label]; )
+                }
+                LArg::Mem(mem) | LArg::Addr(mem) => {
+                    unreachable!("CallRuntime: a frame slot is expected, got {mem:?}")
+                }
+            }
+        }
+        if let Some(pc) = site_pc {
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            monoasm!( &mut self.jit,
+                movq rax, (pc.as_ptr() as u64);
+                movq [rbx + (EXECUTOR_SITE_PC)], rax;
+            );
+        }
+        if helper_cfp {
+            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
+            monoasm!( &mut self.jit,
+                movq rax, [rbx + (EXECUTOR_CFP)];
+                movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
+            );
+        }
+        monoasm!( &mut self.jit,
+            movq rax, (func);
+            call rax;
+        );
+        if helper_cfp {
+            monoasm!( &mut self.jit,
+                movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
+            );
+        }
+        self.fpr_restore(using_fpr);
     }
 
     ///
@@ -1404,18 +1477,6 @@ impl Codegen {
     }
 
     // ---- variable-access primitives (x86-64) ------------------------------
-    // All delegate to the existing helpers and always succeed (the bool result
-    // exists for the aarch64 twins, which bail on a live xmm / range overflow).
-
-    /// rax <- $gvar.
-    pub(in crate::codegen::jitgen) fn emit_load_gvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        using_fpr: UsingFpr,
-    ) {
-        self.load_gvar(name, cache, using_fpr);
-    }
 
     /// `rax <- $!`. The whole of `AsmInst::LoadErrinfo`: `$!` is a plain
     /// `Value` field of the `Executor` that rbx already points at.
@@ -1431,27 +1492,6 @@ impl Codegen {
             movq rax, [rbp - (jrbp_local(src))];
             movq [rbx + (EXECUTOR_ERRINFO)], rax;
         };
-    }
-
-    /// $gvar <- src.
-    pub(in crate::codegen::jitgen) fn emit_store_gvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        src: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        self.store_gvar(name, cache, src, using_fpr);
-    }
-
-    /// rax <- @@cvar.
-    pub(in crate::codegen::jitgen) fn emit_load_cvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        using_fpr: UsingFpr,
-    ) {
-        self.load_cvar(name, cache, using_fpr);
     }
 
     /// rax <- dynamic (outer-frame) local.
@@ -1856,56 +1896,6 @@ impl Codegen {
         );
     }
 
-    /// rax <- the Hash in `hash` after inserting the `len` key/value pairs
-    /// at `args` (chunked Hash literal).
-    pub(in crate::codegen::jitgen) fn emit_hash_insert(
-        &mut self,
-        hash: SlotId,
-        args: SlotId,
-        len: usize,
-        using_fpr: UsingFpr,
-    ) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            lea  rdx, [rbp - (jrbp_local(args))];
-            movq rcx, (len);
-            movq r8, [rbp - (jrbp_local(hash))];
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            movq rax, [rbx + (EXECUTOR_CFP)];
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
-            movq rax, (runtime::hash_insert);
-            call rax;
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
-    /// rax <- the Array in `dst` after concatenating the Array in `src`
-    /// (chunked Array literal).
-    pub(in crate::codegen::jitgen) fn emit_array_concat(
-        &mut self,
-        dst: SlotId,
-        src: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            movq rdx, [rbp - (jrbp_local(dst))];
-            movq rcx, [rbp - (jrbp_local(src))];
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            movq rax, [rbx + (EXECUTOR_CFP)];
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
-            movq rax, (runtime::array_concat);
-            call rax;
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
     /// rax <- Range(start, end, exclude_end).
     pub(in crate::codegen::jitgen) fn emit_new_range(
         &mut self,
@@ -2086,45 +2076,6 @@ impl Codegen {
             movq rax, (runtime::range_op_fn(op));
             call rax;
         };
-        self.fpr_restore(using_fpr);
-    }
-
-    /// rax <- the `len` slots at `arg` concatenated into a String.
-    pub(in crate::codegen::jitgen) fn emit_concat_str(
-        &mut self,
-        arg: SlotId,
-        len: u16,
-        using_fpr: UsingFpr,
-        pc: BytecodePtr,
-    ) {
-        self.concat_string(arg, len, using_fpr, pc);
-    }
-
-    /// rax <- `runtime::vm_get_constant(vm, globals, site, const_version)`
-    /// (`AsmInst::LoadConstGeneric`).
-    pub(in crate::codegen::jitgen) fn emit_load_const_generic(
-        &mut self,
-        site: ConstSiteId,
-        using_fpr: UsingFpr,
-        pc: BytecodePtr,
-    ) {
-        let const_version = self.const_version_label();
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            movl rdx, (site.0);
-            movq rcx, [rip + const_version];
-            // The instruction's pc, for the helper (`Executor::site_pc`).
-            movq rax, (pc.as_ptr() as u64);
-            movq [rbx + (EXECUTOR_SITE_PC)], rax;
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            movq rax, [rbx + (EXECUTOR_CFP)];
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
-            movq rax, (runtime::vm_get_constant);
-            call rax;
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
-        );
         self.fpr_restore(using_fpr);
     }
 
@@ -2427,80 +2378,6 @@ impl Codegen {
     }
 
     ///
-    /// Compare `lhs and `rhs` with "===" and return the result in rax.
-    ///
-    /// If `lhs` is Array, compare `rhs` and each element of `lhs`.
-    ///
-    fn array_teq(&mut self, lhs: SlotId, rhs: SlotId, using_fpr: UsingFpr, pc: BytecodePtr) {
-        self.fpr_save(using_fpr);
-        self.load_rdx(lhs);
-        self.load_rcx(rhs);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            // The instruction's pc, for the helper (`Executor::site_pc`).
-            movq rax, (pc.as_ptr() as u64);
-            movq [rbx + (EXECUTOR_SITE_PC)], rax;
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            movq rax, [rbx + (EXECUTOR_CFP)];
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
-            movq rax, (runtime::array_teq);
-            call rax;
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
-    /// `any element truthy` for the array in `reg` via runtime::array_any
-    /// (rdi=vm, rsi=globals, rdx=val); result Value in rax. Cannot raise.
-    fn array_any(&mut self, reg: SlotId, using_fpr: UsingFpr) {
-        self.fpr_save(using_fpr);
-        self.load_rdx(reg);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            movq rax, (runtime::array_any);
-            call rax;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
-    ///
-    /// Call a generic `BinaryOpFn` C helper with no receiver-class
-    /// guard. Mirrors the VM's `call_binop` calling convention
-    /// (rdi=&Executor, rsi=&Globals, rdx=lhs, rcx=rhs); result
-    /// `Option<Value>` in rax.
-    ///
-    fn generic_binop(
-        &mut self,
-        lhs: SlotId,
-        rhs: SlotId,
-        func: crate::executor::BinaryOpFn,
-        is_func_call: bool,
-        pc: BytecodePtr,
-        using_fpr: UsingFpr,
-    ) {
-        self.fpr_save(using_fpr);
-        self.load_rdx(lhs);
-        self.load_rcx(rhs);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            movq r8, (is_func_call as u64);
-            // The operator's pc, for the helper (`Executor::site_pc`).
-            movq rax, (pc.as_ptr() as u64);
-            movq [rbx + (EXECUTOR_SITE_PC)], rax;
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            movq rax, [rbx + (EXECUTOR_CFP)];
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
-            movq rax, (func);
-            call rax;
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
-    ///
     /// `==` / `!=` with an inline immediate fast path.
     ///
     /// `rdx = lhs`, `rcx = rhs`. If BOTH are non-heap, non-flonum
@@ -2636,26 +2513,6 @@ impl Codegen {
         self.fpr_restore(using_fpr);
     }
 
-    fn concat_string(&mut self, arg: SlotId, len: u16, using_fpr: UsingFpr, pc: BytecodePtr) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            lea rdx, [rbp - (jrbp_local(arg))];
-            movq rcx, (len);
-            // The instruction's pc, for the helper (`Executor::site_pc`).
-            movq rax, (pc.as_ptr() as u64);
-            movq [rbx + (EXECUTOR_SITE_PC)], rax;
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            movq rax, [rbx + (EXECUTOR_CFP)];
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
-            movq rax, (runtime::concatenate_string);
-            call rax;
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
     fn to_a(
         &mut self,
         src: SlotId,
@@ -2706,26 +2563,6 @@ impl Codegen {
             jmp  deopt;
         );
         self.select_page(0);
-    }
-
-    fn concat_regexp(&mut self, arg: SlotId, len: u16, using_fpr: UsingFpr, pc: BytecodePtr) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            lea rdx, [rbp - (jrbp_local(arg))];
-            movq rcx, (len);
-            // The instruction's pc, for the helper (`Executor::site_pc`).
-            movq rax, (pc.as_ptr() as u64);
-            movq [rbx + (EXECUTOR_SITE_PC)], rax;
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            movq rax, [rbx + (EXECUTOR_CFP)];
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
-            movq rax, (runtime::concatenate_regexp);
-            call rax;
-            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
-        );
-        self.fpr_restore(using_fpr);
     }
 
     ///
@@ -3073,193 +2910,9 @@ impl Codegen {
         self.load_ivar_heap(ivarid, is_object_ty, self_, dst);
     }
 
-    /// `undef`-method via runtime::undef_method(vm, globals, id).
-    pub(in crate::codegen::jitgen) fn emit_undef_method(
-        &mut self,
-        undef: IdentId,
-        using_fpr: UsingFpr,
-    ) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            movl rdx, (undef.get());
-            movq rax, (runtime::undef_method);
-            call rax;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
-    /// `CheckExit`: runtime::check_nonlocal_exit(vm, globals, kind, val). The
-    /// Option<Value> result (None == error) is checked by the trailing
-    /// HandleError.
-    pub(in crate::codegen::jitgen) fn emit_check_exit(
-        &mut self,
-        kind: NonlocalExitKind,
-        val: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            movl rdx, (kind as u32);
-            movq rcx, [r14 - (jconv(val))];
-            movq rax, (runtime::check_nonlocal_exit);
-            call rax;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
-    /// Alias a global var via runtime::alias_global_var(globals, new, old).
-    pub(in crate::codegen::jitgen) fn emit_alias_gvar(
-        &mut self,
-        new: IdentId,
-        old: IdentId,
-        using_fpr: UsingFpr,
-    ) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, r12;          // &mut Globals
-            movl rsi, (new.get());  // new IdentId
-            movl rdx, (old.get());  // old IdentId
-            movq rax, (runtime::alias_global_var);
-            call rax;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
-    /// Check class-variable existence via runtime::check_class_var.
-    pub(in crate::codegen::jitgen) fn emit_check_cvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        using_fpr: UsingFpr,
-    ) {
-        self.check_cvar(name, cache, using_fpr);
-    }
-
-    /// @@cvar <- src via runtime::set_class_var.
-    pub(in crate::codegen::jitgen) fn emit_store_cvar(
-        &mut self,
-        name: IdentId,
-        cache: u64,
-        src: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        self.store_cvar(name, cache, src, using_fpr);
-    }
-
-    /// Alias a method via runtime::alias_method (old/new read from frame slots).
-    pub(in crate::codegen::jitgen) fn emit_alias_method(
-        &mut self,
-        new: SlotId,
-        old: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        self.fpr_save(using_fpr);
-        monoasm!( &mut self.jit,
-            movq rdi, rbx;
-            movq rsi, r12;
-            movq rdx, [r14 - (jconv(old))];
-            movq rcx, [r14 - (jconv(new))];
-            movq rax, (runtime::alias_method);
-            call rax;
-        );
-        self.fpr_restore(using_fpr);
-    }
-
     // ---- defined? runtime-call family (delegate to the existing helpers) ----
 
-    pub(in crate::codegen::jitgen) fn emit_defined_yield(
-        &mut self,
-        dst: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        self.defined_yield(dst, using_fpr);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_defined_super(
-        &mut self,
-        dst: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        self.defined_super(dst, using_fpr);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_defined_gvar(
-        &mut self,
-        dst: SlotId,
-        name: IdentId,
-        using_fpr: UsingFpr,
-    ) {
-        self.defined_gvar(dst, name, using_fpr);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_defined_cvar(
-        &mut self,
-        dst: SlotId,
-        name: IdentId,
-        using_fpr: UsingFpr,
-    ) {
-        self.defined_cvar(dst, name, using_fpr);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_defined_const(
-        &mut self,
-        dst: SlotId,
-        siteid: ConstSiteId,
-        using_fpr: UsingFpr,
-    ) {
-        self.defined_const(dst, siteid, using_fpr);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_defined_method(
-        &mut self,
-        dst: SlotId,
-        recv: SlotId,
-        name: IdentId,
-        using_fpr: UsingFpr,
-    ) {
-        self.defined_method(dst, recv, name, using_fpr);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_defined_ivar(
-        &mut self,
-        dst: SlotId,
-        name: IdentId,
-        using_fpr: UsingFpr,
-    ) {
-        self.defined_ivar(dst, name, using_fpr);
-    }
-
     // ---- generic binary-op runtime calls (delegate to the helpers) ----
-
-    pub(in crate::codegen::jitgen) fn emit_generic_binop(
-        &mut self,
-        lhs: SlotId,
-        rhs: SlotId,
-        func: crate::executor::BinaryOpFn,
-        is_func_call: bool,
-        pc: BytecodePtr,
-        using_fpr: UsingFpr,
-    ) {
-        self.generic_binop(lhs, rhs, func, is_func_call, pc, using_fpr);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_array_teq(
-        &mut self,
-        lhs: SlotId,
-        rhs: SlotId,
-        using_fpr: UsingFpr,
-        pc: BytecodePtr,
-    ) {
-        self.array_teq(lhs, rhs, using_fpr, pc);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_array_any(&mut self, reg: SlotId, using_fpr: UsingFpr) {
-        self.array_any(reg, using_fpr);
-    }
 
     pub(in crate::codegen::jitgen) fn emit_opt_eq_cmp(
         &mut self,
@@ -3275,16 +2928,6 @@ impl Codegen {
     }
 
     // ---- regexp build / kw-rest fixup runtime calls ----
-
-    pub(in crate::codegen::jitgen) fn emit_concat_regexp(
-        &mut self,
-        arg: SlotId,
-        len: u16,
-        using_fpr: UsingFpr,
-        pc: BytecodePtr,
-    ) {
-        self.concat_regexp(arg, len, using_fpr, pc);
-    }
 
     pub(in crate::codegen::jitgen) fn emit_check_kw_rest(&mut self, slot: SlotId) {
         let exit = self.jit.label();
@@ -3439,29 +3082,6 @@ impl Codegen {
     }
 
     // ---- method definition (the former per-arch arms, verbatim) ----
-
-    pub(in crate::codegen::jitgen) fn emit_method_def(
-        &mut self,
-        name: IdentId,
-        func_id: FuncId,
-        using_fpr: UsingFpr,
-        error: &DestLabel,
-    ) {
-        self.method_def(name, func_id, using_fpr);
-        self.handle_error(error);
-    }
-
-    pub(in crate::codegen::jitgen) fn emit_singleton_method_def(
-        &mut self,
-        obj: SlotId,
-        name: IdentId,
-        func_id: FuncId,
-        using_fpr: UsingFpr,
-        error: &DestLabel,
-    ) {
-        self.singleton_method_def(obj, name, func_id, using_fpr);
-        self.handle_error(error);
-    }
 
     // ---- exception / non-local control flow (former per-arch arms) ----
 

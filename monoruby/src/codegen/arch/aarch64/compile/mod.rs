@@ -19,7 +19,7 @@ use crate::codegen::jitgen::asmir::compile_shared::{
 };
 use crate::codegen::jitgen::lir::{
     LSplicedArm,
-    LAluOp, LCond, LInst, LMem, LOperand, LReg, LSideExitKind, Lir,
+    LAluOp, LArg, LCond, LInst, LMem, LOperand, LReg, LSideExitKind, Lir,
 };
 
 /// Resolve a LIR register operand to its aarch64 register number. The scratch
@@ -58,7 +58,6 @@ fn a64_base_disp(base: u32) -> u32 {
 mod binary_op;
 mod builtin;
 mod constants;
-mod defined;
 mod definition;
 mod index;
 mod init_method;
@@ -2855,10 +2854,84 @@ impl Codegen {
                     exit_id,
                 ),
             },
+            LInst::CallRuntime {
+                func,
+                args,
+                using_fpr,
+                site_pc,
+                helper_cfp,
+            } => self.encode_call_runtime(func, args, using_fpr, site_pc, helper_cfp),
             // Macro-ops (irreducible runtime-call shapes) are delegated to the
             // arch-neutral fallback, which dispatches to the per-arch `emit_*`.
             other => self.encode_linst_macro(other),
         }
+    }
+
+    /// `LInst::CallRuntime`: the arguments go to `x0`..`x5`, the result comes
+    /// back in `x0`. Frame slots are LFP-relative here, so `LMem::Slot` and
+    /// `LMem::LfpSlot` address the same word.
+    fn encode_call_runtime(
+        &mut self,
+        func: u64,
+        args: Vec<LArg>,
+        using_fpr: UsingFpr,
+        site_pc: Option<BytecodePtr>,
+        helper_cfp: bool,
+    ) {
+        assert!(args.len() <= 6);
+        let lfp = GP::R14.a64().0; // x22
+        let slot_off = |slot: SlotId| slot.0 as u32 * 8 + LFP_SELF as u32;
+        self.emit_fpr_save(using_fpr, false);
+        for (r, arg) in args.into_iter().enumerate() {
+            let r = r as u32;
+            match arg {
+                LArg::Executor => monoasm_arm64!(&mut self.jit, mov x(r), x19;),
+                LArg::Globals => monoasm_arm64!(&mut self.jit, mov x(r), x20;),
+                LArg::Imm(i) => monoasm_arm64!(&mut self.jit, mov x(r), (i);),
+                LArg::Mem(LMem::Slot(slot) | LMem::LfpSlot(slot)) => {
+                    self.a64_frame_load(r, lfp, slot_off(slot))
+                }
+                LArg::Addr(LMem::Slot(slot) | LMem::LfpSlot(slot)) => {
+                    self.a64_addr_sub(r, lfp, slot_off(slot))
+                }
+                LArg::LabelWord(label) => {
+                    let addr = self.jit.get_label_address(&label).as_ptr() as u64;
+                    monoasm_arm64!(&mut self.jit,
+                        mov x11, (addr);
+                        ldr x(r), [x11];
+                    );
+                }
+                LArg::Mem(mem) | LArg::Addr(mem) => {
+                    unreachable!("CallRuntime: a frame slot is expected, got {mem:?}")
+                }
+            }
+        }
+        monoasm_arm64!(&mut self.jit, str x30, [sp, #-16]!;);
+        if let Some(pc) = site_pc {
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            monoasm_arm64!(&mut self.jit,
+                mov x10, (pc.as_ptr() as u64);
+                str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
+            );
+        }
+        if helper_cfp {
+            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
+            monoasm_arm64!(&mut self.jit,
+                ldr x10, [x19, #(EXECUTOR_CFP as u32)];
+                str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
+            );
+        }
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (func);
+            blr x9;
+        );
+        if helper_cfp {
+            monoasm_arm64!(&mut self.jit,
+                str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
+            );
+        }
+        monoasm_arm64!(&mut self.jit, ldr x30, [sp], #16;);
+        self.emit_fpr_restore(using_fpr, false);
     }
 
     /// Emit `addr <- base - off` (a byte offset into a frame).
@@ -3596,73 +3669,6 @@ impl Codegen {
         self.jit.bind_label(cont);
     }
 
-    /// rax <- the Hash in `hash` after inserting the `len` key/value pairs
-    /// at `args`, via hash_insert(vm, globals, &slot[args], len, hash)
-    /// (chunked Hash literal).
-    pub(in crate::codegen::jitgen) fn emit_hash_insert(
-        &mut self,
-        hash: SlotId,
-        args: SlotId,
-        len: usize,
-        using_fpr: UsingFpr,
-    ) {
-        let lfp = GP::R14.a64().0;
-        let args_off = args.0 as u32 * 8 + LFP_SELF as u32;
-        let hash_off = hash.0 as u32 * 8 + LFP_SELF as u32;
-        let f = runtime::hash_insert as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;              // vm
-            mov x1, x20;              // globals
-        );
-        self.a64_addr_sub(2, lfp, args_off); // x2 = &slot[args]
-        self.a64_frame_load(4, lfp, hash_off); // x4 = hash value
-        monoasm_arm64!(&mut self.jit,
-            mov x3, (len as u64);
-            str x30, [sp, #-16]!;
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
-            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            mov x9, (f);
-            blr x9;
-            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
-    /// rax <- the Array in `dst` after concatenating the Array in `src`,
-    /// via array_concat(vm, globals, dst, src) (chunked Array literal).
-    pub(in crate::codegen::jitgen) fn emit_array_concat(
-        &mut self,
-        dst: SlotId,
-        src: SlotId,
-        using_fpr: UsingFpr,
-    ) {
-        let lfp = GP::R14.a64().0;
-        let dst_off = dst.0 as u32 * 8 + LFP_SELF as u32;
-        let src_off = src.0 as u32 * 8 + LFP_SELF as u32;
-        let f = runtime::array_concat as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;              // vm
-            mov x1, x20;              // globals
-        );
-        self.a64_frame_load(2, lfp, dst_off); // x2 = dst value
-        self.a64_frame_load(3, lfp, src_off); // x3 = src value
-        monoasm_arm64!(&mut self.jit,
-            str x30, [sp, #-16]!;
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
-            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            mov x9, (f);
-            blr x9;
-            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
     /// rax <- Range via gen_range(start, end, vm, globals, exclude_end).
     pub(in crate::codegen::jitgen) fn emit_new_range(
         &mut self,
@@ -3841,77 +3847,6 @@ impl Codegen {
             str x30, [sp, #-16]!;
             mov x9, (f);
             blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
-    /// rax <- the `len` slots at `arg` concatenated into a String via
-    /// concatenate_string(vm, globals, &slot[arg], len). Result is Option<Value>
-    /// (followed by a HandleError in the IR).
-    pub(in crate::codegen::jitgen) fn emit_concat_str(
-        &mut self,
-        arg: SlotId,
-        len: u16,
-        using_fpr: UsingFpr,
-        pc: BytecodePtr,
-    ) {
-        let lfp = GP::R14.a64().0;
-        let off = arg.0 as u32 * 8 + LFP_SELF as u32;
-        let f = runtime::concatenate_string as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;              // vm
-            mov x1, x20;              // globals
-        );
-        self.a64_addr_sub(2, lfp, off); // x2 = &slot[arg]
-        monoasm_arm64!(&mut self.jit,
-            mov x3, (len as u64);
-            str x30, [sp, #-16]!;
-            // The instruction's pc, for the helper (`Executor::site_pc`).
-            mov x10, (pc.as_ptr() as u64);
-            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
-            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            mov x9, (f);
-            blr x9;
-            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
-    /// x0 <- `runtime::vm_get_constant(vm, globals, site, const_version)`
-    /// (`AsmInst::LoadConstGeneric`; x86 `emit_load_const_generic`).
-    pub(in crate::codegen::jitgen) fn emit_load_const_generic(
-        &mut self,
-        site: ConstSiteId,
-        using_fpr: UsingFpr,
-        pc: BytecodePtr,
-    ) {
-        let cv_addr = self
-            .jit
-            .get_label_address(&self.const_version_label())
-            .as_ptr() as u64;
-        let f = runtime::vm_get_constant as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;              // vm
-            mov x1, x20;              // globals
-            mov x2, (site.0 as u64);  // ConstSiteId
-            mov x11, (cv_addr);
-            ldr x3, [x11];            // const_version
-            str x30, [sp, #-16]!;
-            // The instruction's pc, for the helper (`Executor::site_pc`).
-            mov x10, (pc.as_ptr() as u64);
-            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
-            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            mov x9, (f);
-            blr x9;
-            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
             ldr x30, [sp], #16;
         );
         self.emit_fpr_restore(using_fpr, false);
@@ -4556,101 +4491,6 @@ impl Codegen {
         let below = offset.unwrap_concrete();
         self.a64_addr_sub(10, 29, below as u32);
         monoasm_arm64!(&mut self.jit, mov sp, x10;);
-    }
-
-    /// `lhs === rhs` for an Array lhs via runtime::array_teq (x0=vm, x1=globals,
-    /// x2=lhs, x3=rhs); Option<Value> result in x0. Bails as above.
-    pub(in crate::codegen::jitgen) fn emit_array_teq(
-        &mut self,
-        lhs: SlotId,
-        rhs: SlotId,
-        using_fpr: UsingFpr,
-        pc: BytecodePtr,
-    ) {
-        let lfp = GP::R14.a64().0;
-        let off_l = lhs.0 as u32 * 8 + LFP_SELF as u32;
-        let off_r = rhs.0 as u32 * 8 + LFP_SELF as u32;
-        let f = runtime::array_teq as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                 // vm
-            mov x1, x20;                 // globals
-        );
-        self.a64_frame_load(2, lfp, off_l); // x2 = lhs
-        self.a64_frame_load(3, lfp, off_r); // x3 = rhs
-        monoasm_arm64!(&mut self.jit,
-            str x30, [sp, #-16]!;
-            // The instruction's pc, for the helper (`Executor::site_pc`).
-            mov x10, (pc.as_ptr() as u64);
-            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
-            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            mov x9, (f);
-            blr x9;
-            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
-    /// `any element truthy` for the array in `reg` via runtime::array_any
-    /// (x0=vm, x1=globals, x2=val); Value result in x0. Cannot raise.
-    pub(in crate::codegen::jitgen) fn emit_array_any(&mut self, reg: SlotId, using_fpr: UsingFpr) {
-        let lfp = GP::R14.a64().0;
-        let off = reg.0 as u32 * 8 + LFP_SELF as u32;
-        let f = runtime::array_any as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                 // vm
-            mov x1, x20;                 // globals
-        );
-        self.a64_frame_load(2, lfp, off); // x2 = val
-        monoasm_arm64!(&mut self.jit,
-            str x30, [sp, #-16]!;
-            mov x9, (f);
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
-    }
-
-    /// Build a Regexp from the `len` interpolated parts based at slot `arg` via
-    /// runtime::concatenate_regexp (x0=vm, x1=globals, x2=&arg, x3=len);
-    /// Option<Value> result in x0. The runtime reads `arg, arg-1, …` (descending
-    /// addresses), matching the x86 `lea rdx,[rbp-rbp_local(arg)]`. Bails on a
-    /// live xmm pool reg or an out-of-range frame offset.
-    pub(in crate::codegen::jitgen) fn emit_concat_regexp(
-        &mut self,
-        arg: SlotId,
-        len: u16,
-        using_fpr: UsingFpr,
-        pc: BytecodePtr,
-    ) {
-        let lfp = GP::R14.a64().0; // x22
-        let off = arg.0 as u32 * 8 + LFP_SELF as u32;
-        let f = runtime::concatenate_regexp as *const () as u64;
-        self.emit_fpr_save(using_fpr, false);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;                 // vm
-            mov x1, x20;                 // globals
-        );
-        self.a64_addr_sub(2, lfp, off);  // x2 = &arg (slot address)
-        monoasm_arm64!(&mut self.jit,
-            mov x3, (len as u64);        // len
-            str x30, [sp, #-16]!;
-            // The instruction's pc, for the helper (`Executor::site_pc`).
-            mov x10, (pc.as_ptr() as u64);
-            str x10, [x19, #(EXECUTOR_SITE_PC as u32)];
-            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
-            ldr x10, [x19, #(EXECUTOR_CFP as u32)];
-            str x10, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            mov x9, (f);
-            blr x9;
-            str xzr, [x19, #(EXECUTOR_JIT_HELPER_CFP as u32)];
-            ldr x30, [sp], #16;
-        );
-        self.emit_fpr_restore(using_fpr, false);
     }
 
     /// Multiple-assignment array expansion via
