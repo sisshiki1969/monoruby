@@ -10,28 +10,42 @@ use num::{Signed, Zero};
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_class_under_obj("Random").id();
-    globals.define_builtin_class_func_with(klass, "srand", random_srand, 0, 1, false);
-    globals.define_builtin_class_func_with(klass, "rand", random_rand, 0, 1, false);
-    globals.define_builtin_class_func_with(klass, "random_number", random_rand, 0, 1, false);
+    globals.define_builtin(
+        klass,
+        builtin("srand", random_srand, 0).max(1).class_method(),
+    );
+    globals.define_builtin(klass, builtin("rand", random_rand, 0).max(1).class_method());
+    globals.define_builtin(
+        klass,
+        builtin("random_number", random_rand, 0)
+            .max(1)
+            .class_method(),
+    );
     globals.define_builtin_class_func(klass, "urandom", urandom, 1);
     globals.define_builtin_class_func(klass, "bytes", random_bytes, 1);
     globals.define_builtin_class_func(klass, "new_seed", new_seed, 0);
-    globals.define_private_builtin_func_with(klass, "initialize", random_init_m, 0, 1, false);
-    globals.define_private_builtin_func(klass, "initialize_copy", random_init_copy, 1);
-    globals.define_builtin_func_with(klass, "rand", rand, 0, 1, false);
+    globals.define_builtin(
+        klass,
+        builtin("initialize", random_init_m, 0).max(1).private(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("initialize_copy", random_init_copy, 1).private(),
+    );
+    globals.define_builtin(klass, builtin("rand", rand, 0).max(1));
     // CRuby defines `Random::Formatter#random_number` in C (random.c) and the
     // stdlib `random/formatter` builds its helpers on it; binding it here on
     // the instance side (the class side is bound above) keeps the vendored
     // formatter working for `Random.new.alphanumeric` etc. The Formatter
     // module wiring itself lives in `builtins/random.rb`.
-    globals.define_builtin_func_with(klass, "random_number", rand, 0, 1, false);
+    globals.define_builtin(klass, builtin("random_number", rand, 0).max(1));
     globals.define_builtin_func(klass, "bytes", instance_bytes, 1);
     globals.define_builtin_func(klass, "seed", inst_seed, 0);
-    globals.define_private_builtin_func(klass, "state", inst_state, 0);
+    globals.define_builtin(klass, builtin("state", inst_state, 0).private());
     globals.define_builtin_func(klass, "==", inst_eq, 1);
     // CRuby keeps both halves of the Marshal protocol private on Random.
-    globals.define_private_builtin_func(klass, "marshal_dump", marshal_dump, 0);
-    globals.define_private_builtin_func(klass, "marshal_load", marshal_load, 1);
+    globals.define_builtin(klass, builtin("marshal_dump", marshal_dump, 0).private());
+    globals.define_builtin(klass, builtin("marshal_load", marshal_load, 1).private());
 }
 
 /// The number of words in the Mersenne-Twister state table. CRuby's

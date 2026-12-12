@@ -7,8 +7,16 @@ pub(crate) fn init(globals: &mut Globals) {
     // both raise). Subclasses created via `Struct.new(:a, :b, ...)` get the
     // default allocator installed in `define_struct_class`.
     globals.store[STRUCT_CLASS].clear_alloc_func();
-    globals.define_builtin_class_func_rest(STRUCT_CLASS, "new", struct_new);
-    globals.define_builtin_class_func_rest(STRUCT_CLASS, "initialize", struct_initialize);
+    globals.define_builtin(
+        STRUCT_CLASS,
+        builtin("new", struct_new, 0).rest().class_method(),
+    );
+    globals.define_builtin(
+        STRUCT_CLASS,
+        builtin("initialize", struct_initialize, 0)
+            .rest()
+            .class_method(),
+    );
 
     // Instance-level initialize lives on Struct itself (private, matching
     // CRuby) so that a user's `def initialize ... super(...) end` inside a
@@ -20,15 +28,12 @@ pub(crate) fn init(globals: &mut Globals) {
     // calls like `T.new(a: 1, b: 2)` are distinguishable from a literal
     // positional Hash `T.new({a: 1, b: 2})` — the former unpacks into
     // members, the latter is a single positional argument.
-    let init_fid = globals.define_private_builtin_func_with_kw(
+    let init_fid = globals.define_builtin(
         STRUCT_CLASS,
-        "initialize",
-        initialize,
-        0,
-        0,
-        true,
-        &[],
-        true,
+        builtin("initialize", initialize, 0)
+            .rest()
+            .kw_rest()
+            .private(),
     );
     globals.store.record_struct_initialize_fid(init_fid);
 
@@ -43,10 +48,10 @@ pub(crate) fn init(globals: &mut Globals) {
     // (`RSTRUCT_GET`), never through the member accessors, so a
     // subclass overriding `name` still gets its stored `name` from
     // `to_h` (Rails' `ParamsWrapper::Options` relies on that).
-    globals.define_builtin_funcs(STRUCT_CLASS, "size", &["length"], size, 0);
-    globals.define_private_builtin_func(STRUCT_CLASS, "__members", members_raw, 0);
-    globals.define_private_builtin_func(STRUCT_CLASS, "__slot_get", slot_get, 1);
-    globals.define_private_builtin_func(STRUCT_CLASS, "__slot_set", slot_set, 2);
+    globals.define_builtin(STRUCT_CLASS, builtin("size", size, 0).aliases(&["length"]));
+    globals.define_builtin(STRUCT_CLASS, builtin("__members", members_raw, 0).private());
+    globals.define_builtin(STRUCT_CLASS, builtin("__slot_get", slot_get, 1).private());
+    globals.define_builtin(STRUCT_CLASS, builtin("__slot_set", slot_set, 2).private());
 }
 
 fn slot_index(globals: &Globals, self_val: Value, idx: Value) -> Result<usize> {

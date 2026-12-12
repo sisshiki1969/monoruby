@@ -76,15 +76,14 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.set_constant_by_str(IO_BUFFER_CLASS, "HOST_ENDIAN", Value::bool(true));
 
-    globals.define_builtin_class_func_with(IO_BUFFER_CLASS, "for", buffer_for, 1, 1, false);
-    globals.define_builtin_class_func(IO_BUFFER_CLASS, "string", buffer_string, 1);
-    globals.define_private_builtin_func_with(
+    globals.define_builtin(
         IO_BUFFER_CLASS,
-        "initialize",
-        initialize,
-        0,
-        2,
-        false,
+        builtin("for", buffer_for, 1).class_method(),
+    );
+    globals.define_builtin_class_func(IO_BUFFER_CLASS, "string", buffer_string, 1);
+    globals.define_builtin(
+        IO_BUFFER_CLASS,
+        builtin("initialize", initialize, 0).max(2).private(),
     );
     globals.define_builtin_func(IO_BUFFER_CLASS, "size", size, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "valid?", valid_, 0);
@@ -98,21 +97,27 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_BUFFER_CLASS, "readonly?", readonly_, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "locked?", locked_, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "locked", locked_block, 0);
-    globals.define_builtin_func_with(IO_BUFFER_CLASS, "get_string", get_string, 0, 3, false);
-    globals.define_builtin_func_with(IO_BUFFER_CLASS, "set_string", set_string, 1, 4, false);
-    globals.define_builtin_func_with(IO_BUFFER_CLASS, "copy", copy, 1, 4, false);
-    globals.define_private_builtin_func(IO_BUFFER_CLASS, "initialize_copy", initialize_copy, 1);
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("get_string", get_string, 0).max(3));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("set_string", set_string, 1).max(4));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("copy", copy, 1).max(4));
+    globals.define_builtin(
+        IO_BUFFER_CLASS,
+        builtin("initialize_copy", initialize_copy, 1).private(),
+    );
     globals.define_builtin_func(IO_BUFFER_CLASS, "free", free, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "transfer", transfer, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "resize", resize, 1);
-    globals.define_builtin_func_with(IO_BUFFER_CLASS, "slice", slice, 0, 2, false);
-    globals.define_builtin_func_with(IO_BUFFER_CLASS, "clear", clear, 0, 3, false);
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("slice", slice, 0).max(2));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("clear", clear, 0).max(3));
     globals.define_builtin_func(IO_BUFFER_CLASS, "__address", __address, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "to_s", to_s, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "inspect", inspect, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "<=>", cmp, 1);
     globals.define_builtin_func(IO_BUFFER_CLASS, "hexdump", hexdump, 0);
-    globals.define_builtin_class_func_with(IO_BUFFER_CLASS, "map", buffer_map, 1, 4, false);
+    globals.define_builtin(
+        IO_BUFFER_CLASS,
+        builtin("map", buffer_map, 1).max(4).class_method(),
+    );
     globals.define_builtin_func(IO_BUFFER_CLASS, "&", bit_and, 1);
     globals.define_builtin_func(IO_BUFFER_CLASS, "|", bit_or, 1);
     globals.define_builtin_func(IO_BUFFER_CLASS, "^", bit_xor, 1);
@@ -121,23 +126,17 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_BUFFER_CLASS, "or!", bit_or_inplace, 1);
     globals.define_builtin_func(IO_BUFFER_CLASS, "xor!", bit_xor_inplace, 1);
     globals.define_builtin_func(IO_BUFFER_CLASS, "not!", bit_not_inplace, 0);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         IO_BUFFER_CLASS,
-        "get_value",
-        get_value,
-        inline_gen2!(get_value_inline),
-        2,
+        builtin("get_value", get_value, 2).inline(inline_gen2!(get_value_inline)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         IO_BUFFER_CLASS,
-        "set_value",
-        set_value,
-        inline_gen2!(set_value_inline),
-        3,
+        builtin("set_value", set_value, 3).inline(inline_gen2!(set_value_inline)),
     );
-    globals.define_builtin_func_with(IO_BUFFER_CLASS, "each", each, 1, 3, false);
-    globals.define_builtin_func_with(IO_BUFFER_CLASS, "values", values, 1, 3, false);
-    globals.define_builtin_func_with(IO_BUFFER_CLASS, "each_byte", each_byte, 0, 2, false);
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("each", each, 1).max(3));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("values", values, 1).max(3));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin("each_byte", each_byte, 0).max(2));
 }
 
 /// A get/set_value type symbol: byte width, kind, endianness.

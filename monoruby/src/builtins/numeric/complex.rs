@@ -16,30 +16,46 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     );
     globals.define_builtin_func(COMPLEX_CLASS, "==", eq, 1);
     globals.define_builtin_func(COMPLEX_CLASS, "<=>", cmp, 1);
-    globals.define_builtin_class_func_with(COMPLEX_CLASS, "polar", complex_polar, 1, 2, false);
-    globals.define_builtin_class_funcs_with(
+    globals.define_builtin(
         COMPLEX_CLASS,
-        "rect",
-        &["rectangular"],
-        complex_rect,
-        1,
-        2,
-        false,
+        builtin("polar", complex_polar, 1).max(2).class_method(),
     );
-    globals.define_builtin_funcs(COMPLEX_CLASS, "abs", &["magnitude"], abs, 0);
+    globals.define_builtin(
+        COMPLEX_CLASS,
+        builtin("rect", complex_rect, 1)
+            .max(2)
+            .aliases(&["rectangular"])
+            .class_method(),
+    );
+    globals.define_builtin(
+        COMPLEX_CLASS,
+        builtin("abs", abs, 0).aliases(&["magnitude"]),
+    );
     globals.define_builtin_func(COMPLEX_CLASS, "abs2", abs2, 0);
-    globals.define_builtin_funcs(COMPLEX_CLASS, "rect", &["rectangular"], rect, 0);
+    globals.define_builtin(
+        COMPLEX_CLASS,
+        builtin("rect", rect, 0).aliases(&["rectangular"]),
+    );
     globals.define_builtin_func(COMPLEX_CLASS, "real", real, 0);
-    globals.define_builtin_funcs(COMPLEX_CLASS, "imaginary", &["imag"], imaginary, 0);
-    globals.define_builtin_funcs(COMPLEX_CLASS, "conjugate", &["conj"], conjugate, 0);
-    globals.define_builtin_funcs(COMPLEX_CLASS, "angle", &["arg", "phase"], angle, 0);
+    globals.define_builtin(
+        COMPLEX_CLASS,
+        builtin("imaginary", imaginary, 0).aliases(&["imag"]),
+    );
+    globals.define_builtin(
+        COMPLEX_CLASS,
+        builtin("conjugate", conjugate, 0).aliases(&["conj"]),
+    );
+    globals.define_builtin(
+        COMPLEX_CLASS,
+        builtin("angle", angle, 0).aliases(&["arg", "phase"]),
+    );
     globals.define_builtin_func(COMPLEX_CLASS, "polar", polar_instance, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "to_c", to_c, 0);
     // `Complex#/` and `Complex#quo` are the same (aliased) method in CRuby
     // (`Complex.instance_method(:quo) == Complex.instance_method(:/)`), so
     // register one implementation under both names.
-    globals.define_builtin_funcs(COMPLEX_CLASS, "/", &["quo"], div, 1);
-    globals.define_builtin_func_with(COMPLEX_CLASS, "rationalize", rationalize, 0, 1, false);
+    globals.define_builtin(COMPLEX_CLASS, builtin("/", div, 1).aliases(&["quo"]));
+    globals.define_builtin(COMPLEX_CLASS, builtin("rationalize", rationalize, 0).max(1));
     globals.define_builtin_func(COMPLEX_CLASS, "real?", real_q, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "finite?", finite_q, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "infinite?", infinite_q, 0);

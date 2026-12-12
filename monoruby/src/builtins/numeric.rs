@@ -21,7 +21,7 @@ pub(super) fn init(globals: &mut Globals) {
     rational::init(globals, numeric);
     // The binary arithmetic operators are NOT defined on `Numeric` in
     // CRuby — each concrete subclass owns its own. `Integer`/`Float`/
-    // `Rational` already do (`define_basic_op` in their `init`), so `super`
+    // `Rational` already do (`builtin(..).basic_op()` in their `init`), so `super`
     // from a redefined `Integer#+` must reach `Numeric`, find nothing, and
     // raise `NoMethodError` (issue #716). `Complex` is the only built-in
     // that lacked its own, so re-root the generic coerce-based `add`/`sub`/
@@ -44,8 +44,14 @@ pub(super) fn init(globals: &mut Globals) {
     // and declines for anything but Integer / Float, which keeps Rational and
     // Complex on the builtin body. `~` belongs to Integer alone (CRuby has no
     // `Numeric#~`), so it is registered in `integer::init`.
-    globals.define_builtin_inline_unary_func(NUMERIC_CLASS, "+@", pos, numeric_pos_gen());
-    globals.define_builtin_funcs(NUMERIC_CLASS, "angle", &["arg", "phase"], angle, 0);
+    globals.define_builtin(
+        NUMERIC_CLASS,
+        builtin("+@", pos, 0).inline_unary(numeric_pos_gen()),
+    );
+    globals.define_builtin(
+        NUMERIC_CLASS,
+        builtin("angle", angle, 0).aliases(&["arg", "phase"]),
+    );
 }
 
 macro_rules! binop {

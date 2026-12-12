@@ -25,7 +25,7 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(RATIONAL_CLASS, "+", add, 1);
     globals.define_builtin_func(RATIONAL_CLASS, "-", sub, 1);
     globals.define_builtin_func(RATIONAL_CLASS, "*", mul, 1);
-    globals.define_builtin_funcs(RATIONAL_CLASS, "/", &["quo"], div, 1);
+    globals.define_builtin(RATIONAL_CLASS, builtin("/", div, 1).aliases(&["quo"]));
     globals.define_builtin_func(RATIONAL_CLASS, "**", pow, 1);
     globals.define_builtin_func(RATIONAL_CLASS, "-@", neg, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "abs", abs, 0);
@@ -34,18 +34,12 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(RATIONAL_CLASS, "negative?", negative_, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "hash", hash, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "eql?", eql_, 1);
-    globals.define_builtin_func_with(RATIONAL_CLASS, "floor", rat_floor, 0, 1, false);
-    globals.define_builtin_func_with(RATIONAL_CLASS, "ceil", rat_ceil, 0, 1, false);
-    globals.define_builtin_func_with(RATIONAL_CLASS, "truncate", rat_truncate, 0, 1, false);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(RATIONAL_CLASS, builtin("floor", rat_floor, 0).max(1));
+    globals.define_builtin(RATIONAL_CLASS, builtin("ceil", rat_ceil, 0).max(1));
+    globals.define_builtin(RATIONAL_CLASS, builtin("truncate", rat_truncate, 0).max(1));
+    globals.define_builtin(
         RATIONAL_CLASS,
-        "round",
-        rat_round,
-        0,
-        1,
-        false,
-        &["half"],
-        false,
+        builtin("round", rat_round, 0).max(1).kw(&["half"]),
     );
     globals.define_builtin_class_func(RATIONAL_CLASS, "__allocate", allocate, 2);
     globals.store[RATIONAL_CLASS].clear_alloc_func();

@@ -16,28 +16,30 @@ pub(super) fn init(globals: &mut Globals) {
     // flattened subclass keywords into the third positional slot, where
     // they were silently taken as the `exclude_end` flag.
     globals.store[RANGE_CLASS].set_alloc_func(range_alloc_func);
-    globals.define_private_builtin_func_with(
+    globals.define_builtin(
         RANGE_CLASS,
-        "initialize",
-        range_initialize,
-        2,
-        3,
-        false,
+        builtin("initialize", range_initialize, 2).max(3).private(),
     );
-    globals.define_builtin_inline_func(RANGE_CLASS, "begin", begin, inline_gen2!(range_begin), 0);
-    globals.define_builtin_func_with(RANGE_CLASS, "first", first, 0, 1, false);
-    globals.define_builtin_inline_func(RANGE_CLASS, "end", end, inline_gen2!(range_end), 0);
-    globals.define_builtin_func_with(RANGE_CLASS, "last", last, 0, 1, false);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         RANGE_CLASS,
-        "exclude_end?",
-        exclude_end,
-        inline_gen2!(range_exclude_end),
-        0,
+        builtin("begin", begin, 0).inline(inline_gen2!(range_begin)),
+    );
+    globals.define_builtin(RANGE_CLASS, builtin("first", first, 0).max(1));
+    globals.define_builtin(
+        RANGE_CLASS,
+        builtin("end", end, 0).inline(inline_gen2!(range_end)),
+    );
+    globals.define_builtin(RANGE_CLASS, builtin("last", last, 0).max(1));
+    globals.define_builtin(
+        RANGE_CLASS,
+        builtin("exclude_end?", exclude_end, 0).inline(inline_gen2!(range_exclude_end)),
     );
     globals.define_builtin_func(RANGE_CLASS, "each", each, 0);
     //globals.define_builtin_func(RANGE_CLASS, "reject", reject, 0);
-    globals.define_builtin_funcs(RANGE_CLASS, "include?", &["member?"], include_, 1);
+    globals.define_builtin(
+        RANGE_CLASS,
+        builtin("include?", include_, 1).aliases(&["member?"]),
+    );
     globals.define_builtin_func(RANGE_CLASS, "__cover_num_q", cover_num_q, 1);
     globals.define_builtin_func(RANGE_CLASS, "__str_include_char_q", str_include_char_q, 1);
     globals.define_builtin_func(RANGE_CLASS, "===", teq, 1);
@@ -48,7 +50,7 @@ pub(super) fn init(globals: &mut Globals) {
     // apply, and the Ruby side falls through to `Enumerable`.
     globals.define_builtin_func(RANGE_CLASS, "__builtin_map", map, 0);
     globals.define_builtin_func(RANGE_CLASS, "__builtin_flat_map", flat_map, 0);
-    globals.define_builtin_funcs(RANGE_CLASS, "entries", &["to_a"], toa, 0);
+    globals.define_builtin(RANGE_CLASS, builtin("entries", toa, 0).aliases(&["to_a"]));
     globals.define_builtin_func(RANGE_CLASS, "min", min, 0);
     globals.define_builtin_func(RANGE_CLASS, "max", max, 0);
     // Fast paths kept reachable from the Ruby-level min/max overrides

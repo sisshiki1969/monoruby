@@ -15,6 +15,7 @@ mod require;
 mod store;
 #[cfg(any(feature = "deopt", feature = "profile"))]
 pub(crate) use dump::log_deoptimize;
+pub(crate) use method::builtin;
 pub use error::*;
 
 /// The class-variable resolution state (CRuby's `global_cvar_state`).
@@ -1446,17 +1447,13 @@ impl Globals {
         // (`method(:to_s).owner == main.singleton_class`), and copies of
         // main (`clone`, `Kernel#load` with `wrap`) keep them through the
         // copied singleton class.
-        globals.define_builtin_singleton_func(
+        globals.define_builtin_singleton(
             main_object,
-            "to_s",
-            crate::builtins::kernel::main_to_s,
-            0,
+            builtin("to_s", crate::builtins::kernel::main_to_s, 0),
         );
-        globals.define_builtin_singleton_func(
+        globals.define_builtin_singleton(
             main_object,
-            "inspect",
-            crate::builtins::kernel::main_to_s,
-            0,
+            builtin("inspect", crate::builtins::kernel::main_to_s, 0),
         );
 
         // Load library path. Resolution chain mirrors the GEM_PATH

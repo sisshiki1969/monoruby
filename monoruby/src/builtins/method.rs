@@ -13,17 +13,13 @@ pub(super) fn init(globals: &mut Globals) {
     // (`lfp.try_arg(1)`) and forwarded to the target method as keywords,
     // so `m.call(a: 1)` reaches `def foo(a:)` / `def foo(**kw)` correctly
     // instead of degrading into a positional Hash.
-    globals.define_builtin_inline_funcs_with_kw(
+    globals.define_builtin(
         METHOD_CLASS,
-        "call",
-        &["[]", "==="],
-        call,
-        inline_gen2!(method_object_call),
-        0,
-        0,
-        true,
-        &[],
-        true,
+        builtin("call", call, 0)
+            .aliases(&["[]", "==="])
+            .rest()
+            .kw_rest()
+            .inline(inline_gen2!(method_object_call)),
     );
     globals.define_builtin_func(METHOD_CLASS, "arity", arity, 0);
     globals.define_builtin_func(METHOD_CLASS, "to_proc", to_proc, 0);
@@ -35,25 +31,37 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(METHOD_CLASS, "super_method", super_method, 0);
     globals.define_builtin_func(METHOD_CLASS, "unbind", unbind, 0);
     globals.define_builtin_func(METHOD_CLASS, "parameters", parameters, 0);
-    globals.define_builtin_funcs(METHOD_CLASS, "inspect", &["to_s"], inspect, 0);
+    globals.define_builtin(
+        METHOD_CLASS,
+        builtin("inspect", inspect, 0).aliases(&["to_s"]),
+    );
     globals.define_builtin_func(METHOD_CLASS, "hash", method_hash, 0);
-    globals.define_builtin_funcs(METHOD_CLASS, "==", &["eql?"], method_eq, 1);
+    globals.define_builtin(METHOD_CLASS, builtin("==", method_eq, 1).aliases(&["eql?"]));
 
     globals.define_builtin_class_under_obj("UnboundMethod", UMETHOD_CLASS, ObjTy::METHOD);
     globals.store[UMETHOD_CLASS].clear_alloc_func();
     globals.define_builtin_func(UMETHOD_CLASS, "arity", uarity, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "bind", bind, 1);
     // rest + kw_rest, like Method#call: keywords forward as keywords.
-    globals.define_builtin_func_with_kw(UMETHOD_CLASS, "bind_call", bind_call, 0, 0, true, &[], true);
+    globals.define_builtin(
+        UMETHOD_CLASS,
+        builtin("bind_call", bind_call, 0).rest().kw_rest(),
+    );
     globals.define_builtin_func(UMETHOD_CLASS, "source_location", usource_location, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "name", uname, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "original_name", uoriginal_name, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "owner", uowner, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "super_method", usuper_method, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "parameters", uparameters, 0);
-    globals.define_builtin_funcs(UMETHOD_CLASS, "inspect", &["to_s"], uinspect, 0);
+    globals.define_builtin(
+        UMETHOD_CLASS,
+        builtin("inspect", uinspect, 0).aliases(&["to_s"]),
+    );
     globals.define_builtin_func(UMETHOD_CLASS, "hash", umethod_hash, 0);
-    globals.define_builtin_funcs(UMETHOD_CLASS, "==", &["eql?"], umethod_eq, 1);
+    globals.define_builtin(
+        UMETHOD_CLASS,
+        builtin("==", umethod_eq, 1).aliases(&["eql?"]),
+    );
 }
 
 ///

@@ -30,25 +30,13 @@ pub(super) fn init(globals: &mut Globals) {
         implicit_parameter_get,
         1,
     );
-    globals.define_builtin_funcs_with_effect(
+    globals.define_builtin(
         BINDING_CLASS,
-        "local_variable_set",
-        &[],
-        local_variable_set,
-        2,
-        2,
-        false,
-        Effect::EVAL,
+        builtin("local_variable_set", local_variable_set, 2).effect(Effect::EVAL),
     );
-    globals.define_builtin_funcs_with_effect(
+    globals.define_builtin(
         BINDING_CLASS,
-        "eval",
-        &[],
-        eval,
-        1,
-        3,
-        false,
-        Effect::EVAL,
+        builtin("eval", eval, 1).max(3).effect(Effect::EVAL),
     );
 }
 

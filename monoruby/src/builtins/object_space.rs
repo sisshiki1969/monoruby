@@ -40,7 +40,7 @@ pub(super) fn init(globals: &mut Globals) {
     // allocate — and so to collect — without walking a map that is
     // being mutated underneath it.
     globals.define_builtin_func(weakmap, "__entries", weakmap_entries, 0);
-    globals.define_builtin_func_with(weakmap, "delete", weakmap_delete, 1, 1, false);
+    globals.define_builtin(weakmap, builtin("delete", weakmap_delete, 1));
     globals.define_builtin_func(weakmap, "inspect", weakmap_inspect, 0);
     globals.define_builtin_func(weakmap, "to_s", weakmap_inspect, 0);
 
@@ -59,7 +59,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(weakkeymap, "[]=", weakkeymap_index_assign, 2);
     globals.define_builtin_func(weakkeymap, "getkey", weakkeymap_getkey, 1);
     globals.define_builtin_func(weakkeymap, "key?", weakkeymap_key_p, 1);
-    globals.define_builtin_func_with(weakkeymap, "delete", weakkeymap_delete, 1, 1, false);
+    globals.define_builtin(weakkeymap, builtin("delete", weakkeymap_delete, 1));
     globals.define_builtin_func(weakkeymap, "clear", weakkeymap_clear, 0);
     globals.define_builtin_func(weakkeymap, "inspect", weakkeymap_inspect, 0);
     // No `#size` and no `#to_s`: CRuby's WeakKeyMap has exactly `[]`,
@@ -69,13 +69,11 @@ pub(super) fn init(globals: &mut Globals) {
     // The heap walk behind `ObjectSpace.each_object`. It answers a
     // snapshot Array, which the Ruby half yields from — see there for
     // why iteration cannot walk the heap directly.
-    globals.define_builtin_module_func_with(
+    globals.define_builtin(
         object_space,
-        "__live_objects",
-        live_objects,
-        0,
-        1,
-        false,
+        builtin("__live_objects", live_objects, 0)
+            .max(1)
+            .module_function(),
     );
     globals.define_builtin_module_func(object_space, "__id2ref_immediate", id2ref_immediate, 1);
 }

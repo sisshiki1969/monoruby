@@ -1,39 +1,304 @@
 use super::*;
 
+/// How a builtin is bound to the class it is defined on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltinBinding {
+    /// An instance method of the class.
+    Method,
+    /// A method of the class's metaclass (`def self.m`).
+    ClassMethod,
+    /// `module_function`: a private instance method plus a public
+    /// method of the metaclass, both the same `FuncId`.
+    ModuleFunction,
+}
+
+/// What kind of native function a builtin's body is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltinKind {
+    Plain,
+    /// A basic operation (`Integer#+` …): its redefinition evicts the
+    /// code that inlined it (`doc/bop_redefinition.md`).
+    BasicOp,
+    /// A body with side effects on the caller's frame (`Effect`).
+    Effect(Effect),
+    /// Any number of positionals in fixed slots, an overflow boxed
+    /// (`Lfp::variadic_args`), so a call builds no rest Array.
+    Variadic,
+}
+
+///
+/// One builtin method: its name and aliases, its Rust body, its
+/// parameters, how it is bound and what the JIT knows about it.
+/// [`Globals::define_builtin`] registers it.
+///
+/// ```ignore
+/// globals.define_builtin(ARRAY_CLASS, builtin("shift", shift, 0).max(1));
+/// globals.define_builtin(
+///     ARRAY_CLASS,
+///     builtin("[]", index, 1).max(2).aliases(&["slice"]).inline(inline_gen2!(array_index)),
+/// );
+/// ```
+///
+pub(crate) struct BuiltinDef<'a> {
+    name: &'a str,
+    address: BuiltinFn,
+    aliases: &'a [&'a str],
+    min: usize,
+    max: usize,
+    rest: bool,
+    kw: &'a [&'a str],
+    kw_rest: bool,
+    visi: Visibility,
+    binding: BuiltinBinding,
+    kind: BuiltinKind,
+    inline: Option<inline::InlineFuncInfo>,
+}
+
+///
+/// A builtin method *name* whose body is *address*, taking exactly
+/// *arity* positional arguments; the [`BuiltinDef`] methods change the
+/// rest.
+///
+pub(crate) fn builtin(name: &str, address: BuiltinFn, arity: usize) -> BuiltinDef<'_> {
+    BuiltinDef {
+        name,
+        address,
+        aliases: &[],
+        min: arity,
+        max: arity,
+        rest: false,
+        kw: &[],
+        kw_rest: false,
+        visi: Visibility::Public,
+        binding: BuiltinBinding::Method,
+        kind: BuiltinKind::Plain,
+        inline: None,
+    }
+}
+
+impl<'a> BuiltinDef<'a> {
+    /// Up to *max* positionals: those past the arity are optional.
+    pub(crate) fn max(mut self, max: usize) -> Self {
+        self.max = max;
+        self
+    }
+
+    /// A rest parameter (`*args`) after the positionals.
+    pub(crate) fn rest(mut self) -> Self {
+        self.rest = true;
+        self
+    }
+
+    /// Keyword parameters, all optional.
+    pub(crate) fn kw(mut self, kw: &'a [&'a str]) -> Self {
+        self.kw = kw;
+        self
+    }
+
+    /// A keyword rest parameter (`**kw`).
+    pub(crate) fn kw_rest(mut self) -> Self {
+        self.kw_rest = true;
+        self
+    }
+
+    /// More names bound to the same `FuncId`. These are not aliases in
+    /// the `rb_define_alias` sense ([`Globals::define_builtin_alias`]):
+    /// `Method#==` holds between them, but each names itself.
+    pub(crate) fn aliases(mut self, aliases: &'a [&'a str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    pub(crate) fn private(mut self) -> Self {
+        self.visi = Visibility::Private;
+        self
+    }
+
+    /// A method of the class's metaclass.
+    pub(crate) fn class_method(mut self) -> Self {
+        self.binding = BuiltinBinding::ClassMethod;
+        self
+    }
+
+    /// A `module_function`: private instance method and public
+    /// metaclass method in one.
+    pub(crate) fn module_function(mut self) -> Self {
+        self.binding = BuiltinBinding::ModuleFunction;
+        self
+    }
+
+    /// A basic operation (see [`BuiltinKind::BasicOp`]).
+    pub(crate) fn basic_op(mut self) -> Self {
+        self.kind = BuiltinKind::BasicOp;
+        self
+    }
+
+    pub(crate) fn effect(mut self, effect: Effect) -> Self {
+        self.kind = BuiltinKind::Effect(effect);
+        self
+    }
+
+    /// Any number of positionals past the arity, without a rest Array
+    /// (see [`BuiltinKind::Variadic`]).
+    pub(crate) fn variadic(mut self) -> Self {
+        self.max = crate::executor::frame::VARIADIC_CAP;
+        self.rest = true;
+        self.kind = BuiltinKind::Variadic;
+        self
+    }
+
+    /// A generator the JIT inlines in place of a call.
+    pub(crate) fn inline(self, inline_gen: Box<InlineGen>) -> Self {
+        self.with_inline(inline::InlineFuncInfo::new_inline_gen(inline_gen))
+    }
+
+    /// A unary-operator generator (see [`InlineGenUnary`]).
+    pub(crate) fn inline_unary(self, inline_gen: Box<InlineGenUnary>) -> Self {
+        self.with_inline(inline::InlineFuncInfo::new_inline_gen_unary(inline_gen))
+    }
+
+    /// A binary-operator generator (see [`InlineGenBinary`]).
+    pub(crate) fn inline_binary(self, inline_gen: Box<InlineGenBinary>) -> Self {
+        self.with_inline(inline::InlineFuncInfo::new_inline_gen_binary(inline_gen))
+    }
+
+    /// The JIT calls *f* on an unboxed Float.
+    pub(crate) fn inline_cfunc_f_f(self, f: unsafe extern "C" fn(f64) -> f64) -> Self {
+        self.with_inline(inline::InlineFuncInfo::new_cfunc_f_f(f))
+    }
+
+    /// The JIT calls *f* on two unboxed Floats.
+    pub(crate) fn inline_cfunc_ff_f(self, f: extern "C" fn(f64, f64) -> f64) -> Self {
+        self.with_inline(inline::InlineFuncInfo::new_cfunc_ff_f(f))
+    }
+
+    fn with_inline(mut self, info: inline::InlineFuncInfo) -> Self {
+        self.inline = Some(info);
+        self
+    }
+}
+
 // Define builtin functions.
 
 impl Globals {
-    fn new_builtin_fn(
+    ///
+    /// Register the builtin *def* on *class_id* and return its `FuncId`.
+    ///
+    pub(crate) fn define_builtin(&mut self, class_id: ClassId, def: BuiltinDef) -> FuncId {
+        let BuiltinDef {
+            name,
+            address,
+            aliases,
+            min,
+            max,
+            rest,
+            kw,
+            kw_rest,
+            visi,
+            binding,
+            kind,
+            inline,
+        } = def;
+        let func_id = match kind {
+            BuiltinKind::Plain | BuiltinKind::Variadic => self
+                .store
+                .new_builtin_func(name, address, min, max, rest, kw, kw_rest),
+            BuiltinKind::BasicOp => {
+                assert!(
+                    kw.is_empty() && !kw_rest,
+                    "{name}: a basic op takes no keywords"
+                );
+                self.store
+                    .new_basic_op(name.to_string(), address, min, max, rest)
+            }
+            BuiltinKind::Effect(effect) => {
+                assert!(kw.is_empty() && !kw_rest, "{name}: keywords with an effect");
+                self.store.new_builtin_func_with_effect(
+                    name.to_string(),
+                    address,
+                    min,
+                    max,
+                    rest,
+                    effect,
+                )
+            }
+        };
+        match binding {
+            BuiltinBinding::Method | BuiltinBinding::ClassMethod => {
+                let class_id = if binding == BuiltinBinding::ClassMethod {
+                    self.store.get_metaclass(class_id).id()
+                } else {
+                    class_id
+                };
+                self.gen_wrapper(func_id);
+                let method_name = IdentId::get_id(name);
+                // The methods Ruby makes private whatever the definition
+                // says (`initialize` and its copy hooks,
+                // `respond_to_missing?`), so that
+                // `NameError.instance_methods(false)` does not list them.
+                let own_visi = if is_always_private_method(method_name) {
+                    Visibility::Private
+                } else {
+                    visi
+                };
+                self.add_method(class_id, method_name, func_id, own_visi);
+                for alias in aliases {
+                    self.add_method(class_id, IdentId::get_id(alias), func_id, visi);
+                }
+            }
+            BuiltinBinding::ModuleFunction => {
+                self.new_builtin_module_fn(class_id, name, func_id);
+                for alias in aliases {
+                    self.new_builtin_module_fn(class_id, alias, func_id);
+                }
+            }
+        }
+        if kind == BuiltinKind::Variadic {
+            self.store[func_id].set_native_variadic();
+        }
+        if let Some(info) = inline {
+            self.store.inline_info.add_inline(func_id, info);
+        }
+        func_id
+    }
+
+    /// [`Self::define_builtin`] on the singleton class of *obj*.
+    pub(crate) fn define_builtin_singleton(&mut self, obj: Value, def: BuiltinDef) -> FuncId {
+        let class_id = self.store.get_singleton(obj).unwrap().id();
+        self.define_builtin(class_id, def)
+    }
+
+    /// `define_builtin(class_id, builtin(name, address, arity))`.
+    pub(crate) fn define_builtin_func(
         &mut self,
         class_id: ClassId,
         name: &str,
         address: BuiltinFn,
-        visi: Visibility,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw: &[&str],
-        kw_rest: bool,
+        arity: usize,
     ) -> FuncId {
-        let func_id = self
-            .store
-            .new_builtin_func(name, address, min, max, rest, kw, kw_rest);
-        let method_name = IdentId::get_id(name);
-        self.gen_wrapper(func_id);
-        // The methods Ruby makes private whatever the definition says
-        // (`rb_scope_visibility_test` aside: `initialize` and its copy
-        // hooks, `respond_to_missing?`), so that
-        // `NameError.instance_methods(false)` does not list them.
-        let visi = match name {
-            "initialize"
-            | "initialize_copy"
-            | "initialize_clone"
-            | "initialize_dup"
-            | "respond_to_missing?" => Visibility::Private,
-            _ => visi,
-        };
-        self.add_method(class_id, method_name, func_id, visi);
-        func_id
+        self.define_builtin(class_id, builtin(name, address, arity))
+    }
+
+    /// `define_builtin(class_id, builtin(name, address, arity).class_method())`.
+    pub(crate) fn define_builtin_class_func(
+        &mut self,
+        class_id: ClassId,
+        name: &str,
+        address: BuiltinFn,
+        arity: usize,
+    ) -> FuncId {
+        self.define_builtin(class_id, builtin(name, address, arity).class_method())
+    }
+
+    /// `define_builtin(class_id, builtin(name, address, arity).module_function())`.
+    pub(crate) fn define_builtin_module_func(
+        &mut self,
+        class_id: ClassId,
+        name: &str,
+        address: BuiltinFn,
+        arity: usize,
+    ) -> FuncId {
+        self.define_builtin(class_id, builtin(name, address, arity).module_function())
     }
 
     /// A native function in no method table: callable only by whoever
@@ -55,105 +320,11 @@ impl Globals {
         func_id
     }
 
-    fn new_builtin_fn_rest(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        visi: Visibility,
-    ) -> FuncId {
-        self.new_builtin_fn(class_id, name, address, visi, 0, 0, true, &[], false)
-    }
-
-    fn new_basic_op(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        visi: Visibility,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        let func_id = self
-            .store
-            .new_basic_op(name.to_string(), address, min, max, rest);
-        let method_name = IdentId::get_id(name);
-        self.gen_wrapper(func_id);
-        self.add_method(class_id, method_name, func_id, visi);
-        func_id
-    }
-
-    fn new_builtin_fn_with_effect(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        visi: Visibility,
-        min: usize,
-        max: usize,
-        rest: bool,
-        effect: Effect,
-    ) -> FuncId {
-        let func_id = self.store.new_builtin_func_with_effect(
-            name.to_string(),
-            address,
-            min,
-            max,
-            rest,
-            effect,
-        );
-        let method_name = IdentId::get_id(name);
-        self.gen_wrapper(func_id);
-        self.add_method(class_id, method_name, func_id, visi);
-        func_id
-    }
-
-    fn new_builtin_fns(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        visi: Visibility,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw: &[&str],
-        kw_rest: bool,
-    ) -> FuncId {
-        let fid = self.new_builtin_fn(class_id, name, address, visi, min, max, rest, kw, kw_rest);
-        for alias in alias {
-            self.add_method(class_id, IdentId::get_id(alias), fid, visi);
-        }
-        fid
-    }
-
-    fn new_builtin_fns_with_effect(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        visi: Visibility,
-        min: usize,
-        max: usize,
-        rest: bool,
-        effect: Effect,
-    ) -> FuncId {
-        let fid =
-            self.new_builtin_fn_with_effect(class_id, name, address, visi, min, max, rest, effect);
-        for alias in alias {
-            self.add_method(class_id, IdentId::get_id(alias), fid, visi);
-        }
-        fid
-    }
-
     /// CRuby's `rb_define_alias`: *new* names the method *old* of
     /// *class_id* as an alias of it, so `original_name` (and the name an
     /// Enumerator made through it records) is *old*'s (#2282). A builtin
     /// CRuby defines under a second name with `rb_define_method` instead is
-    /// an alias name of `define_builtin_funcs`, which names itself.
+    /// a name given by [`BuiltinDef::aliases`], which names itself.
     pub(crate) fn define_builtin_alias(&mut self, class_id: ClassId, new: &str, old: &str) {
         self.alias_method_for_class(class_id, IdentId::get_id(new), IdentId::get_id(old), false)
             .unwrap_or_else(|_| panic!("define_builtin_alias: no method {old}"));
@@ -192,109 +363,6 @@ impl Globals {
         func_id
     }
 
-    pub(crate) fn define_builtin_func(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Public,
-            arg_num,
-            arg_num,
-            false,
-            &[],
-            false,
-        )
-    }
-
-    pub(crate) fn define_private_builtin_func(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Private,
-            arg_num,
-            arg_num,
-            false,
-            &[],
-            false,
-        )
-    }
-
-    pub(crate) fn define_basic_op(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        self.new_basic_op(
-            class_id,
-            name,
-            address,
-            Visibility::Public,
-            arg_num,
-            arg_num,
-            false,
-        )
-    }
-
-    pub(crate) fn define_builtin_funcs(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        self.define_builtin_funcs_with_kw(
-            class_id,
-            name,
-            alias,
-            address,
-            arg_num,
-            arg_num,
-            false,
-            &[],
-            false,
-        )
-    }
-
-    pub(crate) fn define_builtin_funcs_with_effect(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-        effect: Effect,
-    ) -> FuncId {
-        self.new_builtin_fns_with_effect(
-            class_id,
-            name,
-            alias,
-            address,
-            Visibility::Public,
-            min,
-            max,
-            rest,
-            effect,
-        )
-    }
-
     /// A native body that is entered only by its `FuncId` — a `Proc`
     /// body or an Enumerator adapter — and so is deliberately **not**
     /// a method of any class. Registering these on `Object` under the
@@ -314,757 +382,6 @@ impl Globals {
             .new_builtin_func("", address, min, max, rest, kw, kw_rest);
         self.gen_wrapper(func_id);
         func_id
-    }
-
-    pub(crate) fn define_builtin_func_rest(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-    ) -> FuncId {
-        self.define_builtin_funcs_with_kw(class_id, name, &[], address, 0, 0, true, &[], false)
-    }
-
-    pub(crate) fn define_builtin_funcs_rest(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-    ) -> FuncId {
-        self.define_builtin_funcs_with_kw(class_id, name, alias, address, 0, 0, true, &[], false)
-    }
-
-    /// A native taking any number of positional arguments without a rest
-    /// Array: the first `VARIADIC_CAP` land in fixed slots and only an
-    /// overflow is boxed (`Lfp::variadic_args`). `min` is enforced by the
-    /// binder as for any native.
-    pub(crate) fn define_builtin_func_variadic(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-    ) -> FuncId {
-        self.define_builtin_funcs_variadic(class_id, name, &[], address, min)
-    }
-
-    pub(crate) fn define_builtin_funcs_variadic(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        min: usize,
-    ) -> FuncId {
-        let fid = self.define_builtin_funcs_with_kw(
-            class_id,
-            name,
-            alias,
-            address,
-            min,
-            crate::executor::frame::VARIADIC_CAP,
-            true,
-            &[],
-            false,
-        );
-        self.store[fid].set_native_variadic();
-        fid
-    }
-
-    pub(crate) fn define_builtin_func_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        self.define_builtin_funcs_with_kw(class_id, name, &[], address, min, max, rest, &[], false)
-    }
-
-    pub(crate) fn define_builtin_funcs_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        self.define_builtin_funcs_with_kw(
-            class_id,
-            name,
-            alias,
-            address,
-            min,
-            max,
-            rest,
-            &[],
-            false,
-        )
-    }
-
-    pub(crate) fn define_builtin_funcs_with_kw(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw: &[&str],
-        kw_rest: bool,
-    ) -> FuncId {
-        self.new_builtin_fns(
-            class_id,
-            name,
-            alias,
-            address,
-            Visibility::Public,
-            min,
-            max,
-            rest,
-            kw,
-            kw_rest,
-        )
-    }
-
-    pub(crate) fn define_builtin_func_with_kw(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw_names: &[&str],
-        kw_rest: bool,
-    ) -> FuncId {
-        self.define_builtin_funcs_with_kw(
-            class_id,
-            name,
-            &[],
-            address,
-            min,
-            max,
-            rest,
-            kw_names,
-            kw_rest,
-        )
-    }
-
-    pub(crate) fn define_private_builtin_func_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Private,
-            min,
-            max,
-            rest,
-            &[],
-            false,
-        )
-    }
-
-    pub(crate) fn define_private_builtin_func_rest(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-    ) -> FuncId {
-        self.new_builtin_fn_rest(class_id, name, address, Visibility::Private)
-    }
-
-    pub(crate) fn define_private_builtin_func_with_kw(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw_names: &[&str],
-        kw_rest: bool,
-    ) -> FuncId {
-        self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Private,
-            min,
-            max,
-            rest,
-            kw_names,
-            kw_rest,
-        )
-    }
-
-    pub(crate) fn define_builtin_module_func(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        let func_id =
-            self.store
-                .new_builtin_func(name, address, arg_num, arg_num, false, &[], false);
-        self.new_builtin_module_fn(class_id, name, func_id);
-        func_id
-    }
-
-    pub(crate) fn define_builtin_module_func_rest(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-    ) -> FuncId {
-        let func_id = self
-            .store
-            .new_builtin_func(name, address, 0, 0, true, &[], false);
-        self.new_builtin_module_fn(class_id, name, func_id);
-        func_id
-    }
-
-    /// Like `define_builtin_module_func_with`, but also registers
-    /// `aliases` sharing the SAME FuncId, so `Process.method(:waitpid) ==
-    /// Process.method(:wait)` holds (Method#== compares FuncIds).
-    pub(crate) fn define_builtin_module_funcs_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        aliases: &[&str],
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        let func_id = self
-            .store
-            .new_builtin_func(name, address, min, max, rest, &[], false);
-        self.new_builtin_module_fn(class_id, name, func_id);
-        for alias in aliases {
-            self.new_builtin_module_fn(class_id, alias, func_id);
-        }
-        func_id
-    }
-
-    pub(crate) fn define_builtin_module_func_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        let func_id = self
-            .store
-            .new_builtin_func(name, address, min, max, rest, &[], false);
-        self.new_builtin_module_fn(class_id, name, func_id);
-        func_id
-    }
-
-    pub(crate) fn define_builtin_module_func_with_kw(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw: &[&str],
-        kw_rest: bool,
-    ) -> FuncId {
-        let func_id = self
-            .store
-            .new_builtin_func(name, address, min, max, rest, kw, kw_rest);
-        self.new_builtin_module_fn(class_id, name, func_id);
-        func_id
-    }
-
-    pub(crate) fn define_builtin_module_func_with_effect(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-        effect: Effect,
-    ) -> FuncId {
-        let func_id = self.store.new_builtin_func_with_effect(
-            name.to_string(),
-            address,
-            min,
-            max,
-            rest,
-            effect,
-        );
-        self.new_builtin_module_fn(class_id, name, func_id);
-        func_id
-    }
-
-    pub(crate) fn define_builtin_inline_func(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        inline_gen: Box<InlineGen>,
-        arg_num: usize,
-    ) -> FuncId {
-        self.define_builtin_inline_funcs(class_id, name, &[], address, inline_gen, arg_num)
-    }
-
-    pub(crate) fn define_basic_op_inline(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        inline_gen: Box<InlineGenBinary>,
-        arg_num: usize,
-    ) -> FuncId {
-        let fid = self.define_basic_op(class_id, name, address, arg_num);
-        self.store.inline_info.add_inline(
-            fid,
-            inline::InlineFuncInfo::new_inline_gen_binary(inline_gen),
-        );
-        fid
-    }
-
-    /// Registers a unary-operator builtin plus its generator (see
-    /// [`InlineGenUnary`]) — the unary mirror of
-    /// [`define_builtin_inline_binary_funcs`](Self::define_builtin_inline_binary_funcs).
-    pub(crate) fn define_builtin_inline_unary_func(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        inline_gen: Box<InlineGenUnary>,
-    ) -> FuncId {
-        let fid = self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Public,
-            0,
-            0,
-            false,
-            &[],
-            false,
-        );
-        self.store.inline_info.add_inline(
-            fid,
-            inline::InlineFuncInfo::new_inline_gen_unary(inline_gen),
-        );
-        fid
-    }
-
-    /// Like [`define_builtin_inline_funcs`](Self::define_builtin_inline_funcs),
-    /// but registers a binary-operator generator (see [`InlineGenBinary`]).
-    pub(crate) fn define_builtin_inline_binary_funcs(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        inline_gen: Box<InlineGenBinary>,
-        arg_num: usize,
-    ) -> FuncId {
-        let fid = self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Public,
-            arg_num,
-            arg_num,
-            false,
-            &[],
-            false,
-        );
-        self.store.inline_info.add_inline(
-            fid,
-            inline::InlineFuncInfo::new_inline_gen_binary(inline_gen),
-        );
-        for alias in alias {
-            self.add_method(class_id, IdentId::get_id(alias), fid, Visibility::Public);
-        }
-        fid
-    }
-
-    pub(crate) fn define_builtin_inline_funcs(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        inline_gen: Box<InlineGen>,
-        arg_num: usize,
-    ) -> FuncId {
-        self.define_builtin_inline_funcs_with(
-            class_id, name, alias, address, inline_gen, arg_num, arg_num, false,
-        )
-    }
-
-    pub(crate) fn define_builtin_inline_func_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        inline_gen: Box<InlineGen>,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        self.define_builtin_inline_funcs_with(
-            class_id,
-            name,
-            &[],
-            address,
-            inline_gen,
-            min,
-            max,
-            rest,
-        )
-    }
-
-    pub(crate) fn define_builtin_inline_funcs_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        inline_gen: Box<InlineGen>,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        self.define_builtin_inline_funcs_with_kw(
-            class_id,
-            name,
-            alias,
-            address,
-            inline_gen,
-            min,
-            max,
-            rest,
-            &[],
-            false,
-        )
-    }
-
-    pub(crate) fn define_builtin_inline_funcs_with_kw(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        inline_gen: Box<InlineGen>,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw_names: &[&str],
-        kw_rest: bool,
-    ) -> FuncId {
-        let fid = self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Public,
-            min,
-            max,
-            rest,
-            kw_names,
-            kw_rest,
-        );
-        let info = inline::InlineFuncInfo::new_inline_gen(inline_gen);
-        self.store.inline_info.add_inline(fid, info);
-        for alias in alias {
-            self.add_method(class_id, IdentId::get_id(alias), fid, Visibility::Public);
-        }
-        fid
-    }
-
-    pub(crate) fn define_builtin_class_func(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.define_builtin_func(class_id, name, address, arg_num)
-    }
-
-    pub(crate) fn define_builtin_class_func_with_effect(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        effect: Effect,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.define_builtin_funcs_with_effect(class_id, name, &[], address, min, max, false, effect)
-    }
-
-    pub(crate) fn define_builtin_class_funcs(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.define_builtin_funcs(class_id, name, alias, address, arg_num)
-    }
-
-    pub(crate) fn define_builtin_class_func_rest(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.new_builtin_fn_rest(class_id, name, address, Visibility::Public)
-    }
-
-    /// Rest-args class method registered under `name` and each `alias`,
-    /// all sharing one `FuncId` (so `Method#==` sees them as aliases).
-    pub(crate) fn define_builtin_class_funcs_rest(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        let fid = self.new_builtin_fn_rest(class_id, name, address, Visibility::Public);
-        for alias in alias {
-            self.add_method(class_id, IdentId::get_id(alias), fid, Visibility::Public);
-        }
-        fid
-    }
-
-    pub(crate) fn define_builtin_class_func_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Public,
-            min,
-            max,
-            rest,
-            &[],
-            false,
-        )
-    }
-
-    pub(crate) fn define_builtin_class_func_with_kw(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw_names: &[&str],
-        kw_rest: bool,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.new_builtin_fn(
-            class_id,
-            name,
-            address,
-            Visibility::Public,
-            min,
-            max,
-            rest,
-            kw_names,
-            kw_rest,
-        )
-    }
-
-    pub(crate) fn define_builtin_class_funcs_with(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.new_builtin_fns(
-            class_id,
-            name,
-            alias,
-            address,
-            Visibility::Public,
-            min,
-            max,
-            rest,
-            &[],
-            false,
-        )
-    }
-
-    /// Keyword-taking class method registered under `name` and each
-    /// `alias`, all sharing one `FuncId`.
-    pub(crate) fn define_builtin_class_funcs_with_kw(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-        kw_names: &[&str],
-        kw_rest: bool,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.new_builtin_fns(
-            class_id,
-            name,
-            alias,
-            address,
-            Visibility::Public,
-            min,
-            max,
-            rest,
-            kw_names,
-            kw_rest,
-        )
-    }
-
-    pub(crate) fn define_builtin_class_inline_func(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        inline_gen: Box<InlineGen>,
-        arg_num: usize,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.define_builtin_inline_func(class_id, name, address, inline_gen, arg_num)
-    }
-
-    pub(crate) fn define_builtin_class_inline_func_rest(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        inline_gen: Box<InlineGen>,
-    ) -> FuncId {
-        let class_id = self.store.get_metaclass(class_id).id();
-        self.define_builtin_inline_func_with(class_id, name, address, inline_gen, 0, 0, true)
-    }
-
-    pub(crate) fn define_builtin_singleton_func(
-        &mut self,
-        obj: Value,
-        name: &str,
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        let class_id = self.store.get_singleton(obj).unwrap().id();
-        self.define_builtin_func(class_id, name, address, arg_num)
-    }
-
-    /// Like `define_builtin_singleton_func`, but binds `alias` to the same
-    /// `FuncId`, so `obj.method(:a) == obj.method(:b)` as in CRuby
-    /// (`ENV.filter!` / `ENV.select!`).
-    pub(crate) fn define_builtin_singleton_funcs(
-        &mut self,
-        obj: Value,
-        name: &str,
-        alias: &[&str],
-        address: BuiltinFn,
-        arg_num: usize,
-    ) -> FuncId {
-        let class_id = self.store.get_singleton(obj).unwrap().id();
-        self.define_builtin_funcs(class_id, name, alias, address, arg_num)
-    }
-
-    pub(crate) fn define_builtin_singleton_func_with(
-        &mut self,
-        obj: Value,
-        name: &str,
-        address: BuiltinFn,
-        min: usize,
-        max: usize,
-        rest: bool,
-    ) -> FuncId {
-        let class_id = self.store.get_singleton(obj).unwrap().id();
-        self.define_builtin_func_with(class_id, name, address, min, max, rest)
-    }
-
-    pub(crate) fn define_builtin_module_inline_func(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        inline_gen: Box<InlineGen>,
-        arg_num: usize,
-    ) -> FuncId {
-        let fid = self.define_builtin_module_func(class_id, name, address, arg_num);
-        let info = inline::InlineFuncInfo::new_inline_gen(inline_gen);
-        self.store.inline_info.add_inline(fid, info);
-        fid
-    }
-
-    pub(crate) fn define_builtin_module_cfunc_f_f(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        f: unsafe extern "C" fn(f64) -> f64,
-        arg_num: usize,
-    ) -> FuncId {
-        let fid = self.define_builtin_module_func(class_id, name, address, arg_num);
-        let info = inline::InlineFuncInfo::new_cfunc_f_f(f);
-        self.store.inline_info.add_inline(fid, info);
-        fid
-    }
-
-    pub(crate) fn define_builtin_cfunc_ff_f(
-        &mut self,
-        class_id: ClassId,
-        name: &str,
-        address: BuiltinFn,
-        f: extern "C" fn(f64, f64) -> f64,
-        arg_num: usize,
-    ) -> FuncId {
-        let fid = self.define_builtin_func(class_id, name, address, arg_num);
-        let info = inline::InlineFuncInfo::new_cfunc_ff_f(f);
-        self.store.inline_info.add_inline(fid, info);
-        fid
     }
 
     pub(crate) fn define_proc_method(&mut self, proc: Proc) -> FuncId {

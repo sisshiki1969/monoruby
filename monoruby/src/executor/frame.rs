@@ -924,7 +924,7 @@ impl Lfp {
     }
 
     /// The positional arguments of a variadic native
-    /// (`define_builtin_func_variadic`): the leading ones sit in the
+    /// (`BuiltinDef::variadic`): the leading ones sit in the
     /// `VARIADIC_CAP` fixed slots (`None` past the last one passed), and
     /// only when more were passed does slot `VARIADIC_CAP` hold an Array
     /// with the overflow — so a call within the cap allocates nothing.

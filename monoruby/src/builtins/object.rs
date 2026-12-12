@@ -27,12 +27,9 @@ pub(super) fn init_kernel(globals: &mut Globals, kernel_class: ClassId) {
         globals.define_builtin_func(class_id, "===", case_eq, 1);
     }
     globals.define_builtin_func(kernel_class, "freeze", freeze, 0);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         kernel_class,
-        "frozen?",
-        frozen,
-        inline_gen2!(object_frozen),
-        0,
+        builtin("frozen?", frozen, 0).inline(inline_gen2!(object_frozen)),
     );
 }
 
@@ -42,94 +39,76 @@ pub(super) fn init(globals: &mut Globals) {
     // Bootstrap-only default constructor (overridden by startup.rb with the
     // Ruby `def initialize; end`, whose `ISeqHint::ConstReturn` lets the JIT
     // fold the call away). Needed before basic_object.rb loads.
-    globals.define_private_builtin_func(BASIC_OBJECT_CLASS, "initialize", bo_initialize, 0);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "__id__",
-        object_id,
-        inline_gen2!(object_object_id),
-        0,
+        builtin("initialize", bo_initialize, 0).private(),
+    );
+    globals.define_builtin(
+        BASIC_OBJECT_CLASS,
+        builtin("__id__", object_id, 0).inline(inline_gen2!(object_object_id)),
     );
     // `equal?` is an alias of `==` on BasicObject (they share one method
     // entry/FuncId), so `BasicObject.instance_method(:equal?) ==
     // BasicObject.instance_method(:==)` holds — see ruby/spec
     // core/basicobject/equal_spec.rb.
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "==",
-        &["equal?"],
-        eq,
-        inline_gen2!(super::symbol::symbol_eq),
-        1,
+        builtin("==", eq, 1)
+            .aliases(&["equal?"])
+            .inline(inline_gen2!(super::symbol::symbol_eq)),
     );
-    globals.define_builtin_inline_func(BASIC_OBJECT_CLASS, "!", not_, inline_gen2!(object_not), 0);
-    let neq_fid = globals.define_builtin_inline_func(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "!=",
-        ne,
-        inline_gen2!(object_ne),
-        1,
+        builtin("!", not_, 0).inline(inline_gen2!(object_not)),
+    );
+    let neq_fid = globals.define_builtin(
+        BASIC_OBJECT_CLASS,
+        builtin("!=", ne, 1).inline(inline_gen2!(object_ne)),
     );
     globals.store.set_default_neq(neq_fid);
-    globals.define_builtin_funcs_with_effect(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "instance_eval",
-        &[],
-        instance_eval,
-        0,
-        0,
-        true,
-        Effect::EVAL,
+        builtin("instance_eval", instance_eval, 0)
+            .rest()
+            .effect(Effect::EVAL),
     );
-    let instance_exec_fid = globals.define_builtin_funcs_with_effect(
+    let instance_exec_fid = globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "instance_exec",
-        &[],
-        instance_exec,
-        0,
-        crate::executor::frame::VARIADIC_CAP,
-        true,
-        Effect::EVAL,
+        builtin("instance_exec", instance_exec, 0)
+            .max(crate::executor::frame::VARIADIC_CAP)
+            .rest()
+            .effect(Effect::EVAL),
     );
     globals.store[instance_exec_fid].set_native_variadic();
 
-    let send_fid = globals.define_builtin_inline_funcs_with_kw(
+    let send_fid = globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "__send__",
-        &[],
-        crate::builtins::send,
-        inline_gen2!(crate::builtins::object_send),
-        0,
-        crate::executor::frame::VARIADIC_CAP,
-        true,
-        &[],
-        true,
+        builtin("__send__", crate::builtins::send, 0)
+            .max(crate::executor::frame::VARIADIC_CAP)
+            .rest()
+            .kw_rest()
+            .inline(inline_gen2!(crate::builtins::object_send)),
     );
     globals.store[send_fid].set_native_variadic();
     globals.store.record_object_send_fid(send_fid);
-    globals.define_private_builtin_func_rest(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "method_missing",
-        bo_method_missing,
+        builtin("method_missing", bo_method_missing, 0)
+            .rest()
+            .private(),
     );
     // hook methods (no-op by default, overridden by startup.rb)
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "singleton_method_added",
-        bo_noop_hook,
-        1,
+        builtin("singleton_method_added", bo_noop_hook, 1).private(),
     );
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "singleton_method_removed",
-        bo_noop_hook,
-        1,
+        builtin("singleton_method_removed", bo_noop_hook, 1).private(),
     );
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        "singleton_method_undefined",
-        bo_noop_hook,
-        1,
+        builtin("singleton_method_undefined", bo_noop_hook, 1).private(),
     );
 }
 

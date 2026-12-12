@@ -29,52 +29,45 @@ pub(super) fn init(globals: &mut Globals) {
         .define_dotted_class("ARGF.class", Some(object_class), ObjTy::ARGF);
     let argf_class = klass.id();
 
-    globals.define_builtin_class_func_rest(argf_class, "new", argf_new);
+    globals.define_builtin(
+        argf_class,
+        builtin("new", argf_new, 0).rest().class_method(),
+    );
 
-    globals.define_builtin_func_with_kw(argf_class, "gets", gets, 0, 2, false, &["chomp"], true);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         argf_class,
-        "readline",
-        readline,
-        0,
-        2,
-        false,
-        &["chomp"],
-        true,
+        builtin("gets", gets, 0).max(2).kw(&["chomp"]).kw_rest(),
     );
-    globals.define_builtin_funcs_with_kw(
+    globals.define_builtin(
         argf_class,
-        "readlines",
-        &["to_a"],
-        readlines,
-        0,
-        2,
-        false,
-        &["chomp"],
-        true,
+        builtin("readline", readline, 0)
+            .max(2)
+            .kw(&["chomp"])
+            .kw_rest(),
     );
-    globals.define_builtin_funcs_with_kw(
+    globals.define_builtin(
         argf_class,
-        "each_line",
-        &["each", "lines"],
-        each_line,
-        0,
-        2,
-        false,
-        &["chomp"],
-        true,
+        builtin("readlines", readlines, 0)
+            .max(2)
+            .aliases(&["to_a"])
+            .kw(&["chomp"])
+            .kw_rest(),
     );
-    globals.define_builtin_func_with(argf_class, "read", read, 0, 2, false);
-    globals.define_builtin_func_with(argf_class, "readpartial", readpartial, 1, 2, false);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         argf_class,
-        "read_nonblock",
-        read_nonblock,
-        1,
-        2,
-        false,
-        &["exception"],
-        false,
+        builtin("each_line", each_line, 0)
+            .max(2)
+            .aliases(&["each", "lines"])
+            .kw(&["chomp"])
+            .kw_rest(),
+    );
+    globals.define_builtin(argf_class, builtin("read", read, 0).max(2));
+    globals.define_builtin(argf_class, builtin("readpartial", readpartial, 1).max(2));
+    globals.define_builtin(
+        argf_class,
+        builtin("read_nonblock", read_nonblock, 1)
+            .max(2)
+            .kw(&["exception"]),
     );
     globals.define_builtin_func(argf_class, "getc", getc, 0);
     globals.define_builtin_func(argf_class, "readchar", readchar, 0);
@@ -84,35 +77,38 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(argf_class, "each_char", each_char, 0);
     globals.define_builtin_func(argf_class, "each_codepoint", each_codepoint, 0);
 
-    globals.define_builtin_funcs(argf_class, "eof?", &["eof"], eof_p, 0);
-    globals.define_builtin_funcs(argf_class, "pos", &["tell"], pos, 0);
+    globals.define_builtin(argf_class, builtin("eof?", eof_p, 0).aliases(&["eof"]));
+    globals.define_builtin(argf_class, builtin("pos", pos, 0).aliases(&["tell"]));
     globals.define_builtin_func(argf_class, "pos=", pos_assign, 1);
-    globals.define_builtin_func_with(argf_class, "seek", seek, 1, 2, false);
+    globals.define_builtin(argf_class, builtin("seek", seek, 1).max(2));
     globals.define_builtin_func(argf_class, "rewind", rewind, 0);
     globals.define_builtin_func(argf_class, "close", close, 0);
     globals.define_builtin_func(argf_class, "closed?", closed_p, 0);
     globals.define_builtin_func(argf_class, "skip", skip, 0);
 
     globals.define_builtin_func(argf_class, "argv", argv, 0);
-    globals.define_builtin_funcs(argf_class, "filename", &["path"], filename, 0);
-    globals.define_builtin_funcs(argf_class, "fileno", &["to_i"], fileno, 0);
-    globals.define_builtin_funcs(argf_class, "file", &["to_io"], file, 0);
+    globals.define_builtin(
+        argf_class,
+        builtin("filename", filename, 0).aliases(&["path"]),
+    );
+    globals.define_builtin(argf_class, builtin("fileno", fileno, 0).aliases(&["to_i"]));
+    globals.define_builtin(argf_class, builtin("file", file, 0).aliases(&["to_io"]));
     globals.define_builtin_func(argf_class, "lineno", lineno, 0);
     globals.define_builtin_func(argf_class, "lineno=", lineno_assign, 1);
-    globals.define_builtin_funcs(argf_class, "to_s", &["inspect"], to_s, 0);
+    globals.define_builtin(argf_class, builtin("to_s", to_s, 0).aliases(&["inspect"]));
 
     globals.define_builtin_func(argf_class, "binmode", binmode, 0);
     globals.define_builtin_func(argf_class, "binmode?", binmode_p, 0);
-    globals.define_builtin_func_rest(argf_class, "set_encoding", set_encoding);
+    globals.define_builtin(argf_class, builtin("set_encoding", set_encoding, 0).rest());
     globals.define_builtin_func(argf_class, "external_encoding", external_encoding, 0);
     globals.define_builtin_func(argf_class, "internal_encoding", internal_encoding, 0);
     globals.define_builtin_func(argf_class, "inplace_mode", inplace_mode, 0);
     globals.define_builtin_func(argf_class, "inplace_mode=", inplace_mode_assign, 1);
 
-    globals.define_builtin_func_rest(argf_class, "write", write);
-    globals.define_builtin_func_rest(argf_class, "print", print);
-    globals.define_builtin_func_rest(argf_class, "printf", printf);
-    globals.define_builtin_func_rest(argf_class, "puts", puts);
+    globals.define_builtin(argf_class, builtin("write", write, 0).rest());
+    globals.define_builtin(argf_class, builtin("print", print, 0).rest());
+    globals.define_builtin(argf_class, builtin("printf", printf, 0).rest());
+    globals.define_builtin(argf_class, builtin("puts", puts, 0).rest());
     globals.define_builtin_func(argf_class, "putc", putc, 1);
 
     // The one process-wide instance, sharing the `ARGV` array as its

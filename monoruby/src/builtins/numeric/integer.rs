@@ -18,180 +18,167 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // "new")`): NoMethodError, not the allocator's TypeError (#2092).
     let integer_meta = globals.store.get_metaclass(INTEGER_CLASS).id();
     globals.add_empty_method(integer_meta, IdentId::NEW, Visibility::Undefined);
-    globals.define_builtin_func_with(INTEGER_CLASS, "chr", chr, 0, 1, false);
+    globals.define_builtin(INTEGER_CLASS, builtin("chr", chr, 0).max(1));
     globals.define_builtin_func(INTEGER_CLASS, "hash", hash, 0);
     // `next` is a true alias of `succ`.
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "succ",
-        &["next"],
-        succ,
-        inline_gen2!(integer_succ),
-        0,
+        builtin("succ", succ, 0)
+            .aliases(&["next"])
+            .inline(inline_gen2!(integer_succ)),
     );
-    globals.define_builtin_inline_func(INTEGER_CLASS, "to_f", to_f, inline_gen2!(integer_tof), 0);
-    globals.define_basic_op_inline(INTEGER_CLASS, "+", add, integer_binop_gen(BinOpK::Add), 1);
-    globals.define_basic_op_inline(INTEGER_CLASS, "-", sub, integer_binop_gen(BinOpK::Sub), 1);
-    globals.define_basic_op_inline(INTEGER_CLASS, "*", mul, integer_binop_gen(BinOpK::Mul), 1);
-    globals.define_basic_op_inline(INTEGER_CLASS, "/", div, integer_binop_gen(BinOpK::Div), 1);
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("to_f", to_f, 0).inline(inline_gen2!(integer_tof)),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("+", add, 1)
+            .basic_op()
+            .inline_binary(integer_binop_gen(BinOpK::Add)),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("-", sub, 1)
+            .basic_op()
+            .inline_binary(integer_binop_gen(BinOpK::Sub)),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("*", mul, 1)
+            .basic_op()
+            .inline_binary(integer_binop_gen(BinOpK::Mul)),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("/", div, 1)
+            .basic_op()
+            .inline_binary(integer_binop_gen(BinOpK::Div)),
+    );
     // `modulo` is a true alias of `%` (ruby/spec core/integer/modulo_spec.rb).
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "%",
-        &["modulo"],
-        int_rem,
-        inline_gen2!(integer_rem),
-        1,
+        builtin("%", int_rem, 1)
+            .aliases(&["modulo"])
+            .inline(inline_gen2!(integer_rem)),
     );
-    globals.define_builtin_inline_func(INTEGER_CLASS, "**", int_pow, inline_gen2!(integer_pow), 1);
-    globals.define_private_builtin_func(INTEGER_CLASS, "__fdiv_coerce", int_fdiv_coerce, 1);
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "&",
-        &[],
-        bitand,
-        integer_binop_gen(BinOpK::BitAnd),
-        1,
+        builtin("**", int_pow, 1).inline(inline_gen2!(integer_pow)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "|",
-        &[],
-        bitor,
-        integer_binop_gen(BinOpK::BitOr),
-        1,
+        builtin("__fdiv_coerce", int_fdiv_coerce, 1).private(),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "^",
-        &[],
-        bitxor,
-        integer_binop_gen(BinOpK::BitXor),
-        1,
+        builtin("&", bitand, 1).inline_binary(integer_binop_gen(BinOpK::BitAnd)),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("|", bitor, 1).inline_binary(integer_binop_gen(BinOpK::BitOr)),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("^", bitxor, 1).inline_binary(integer_binop_gen(BinOpK::BitXor)),
     );
     globals.define_builtin_func(INTEGER_CLASS, "divmod", divmod, 1);
-    globals.define_builtin_inline_unary_func(INTEGER_CLASS, "-@", super::neg, integer_neg_gen());
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("-@", super::neg, 0).inline_unary(integer_neg_gen()),
+    );
     // `~` is Integer's alone — CRuby has no `Numeric#~`, so `~1.5` must be a
     // NoMethodError rather than resolving up the ancestry.
-    globals.define_builtin_inline_unary_func(INTEGER_CLASS, "~", super::bitnot, integer_bitnot_gen());
-    globals.define_builtin_inline_func(INTEGER_CLASS, ">>", shr, inline_gen2!(integer_shr), 1);
-    globals.define_builtin_inline_func(INTEGER_CLASS, "<<", shl, inline_gen2!(integer_shl), 1);
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("~", super::bitnot, 0).inline_unary(integer_bitnot_gen()),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin(">>", shr, 1).inline(inline_gen2!(integer_shr)),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("<<", shl, 1).inline(inline_gen2!(integer_shl)),
+    );
     // `===` is a true alias of `==` (ruby/spec core/integer/case_compare_spec.rb).
     // The alias shares the FuncId, so a `===` site fires the Eq generator —
     // identical semantics for Integer.
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "==",
-        &[],
-        eq,
-        integer_cmp_gen(CmpKind::Eq),
-        1,
+        builtin("==", eq, 1).inline_binary(integer_cmp_gen(CmpKind::Eq)),
     );
     // `Integer#===` is a method of its own over the same function, as in
     // CRuby (`rb_define_method(rb_cInteger, "===", rb_int_equal, 1)`): a
     // backtrace frame is labelled with the function's own name.
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "===",
-        &[],
-        eq,
-        integer_cmp_gen(CmpKind::Eq),
-        1,
+        builtin("===", eq, 1).inline_binary(integer_cmp_gen(CmpKind::Eq)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        ">=",
-        &[],
-        ge,
-        integer_cmp_gen(CmpKind::Ge),
-        1,
+        builtin(">=", ge, 1).inline_binary(integer_cmp_gen(CmpKind::Ge)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        ">",
-        &[],
-        gt,
-        integer_cmp_gen(CmpKind::Gt),
-        1,
+        builtin(">", gt, 1).inline_binary(integer_cmp_gen(CmpKind::Gt)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "<=",
-        &[],
-        le,
-        integer_cmp_gen(CmpKind::Le),
-        1,
+        builtin("<=", le, 1).inline_binary(integer_cmp_gen(CmpKind::Le)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "<",
-        &[],
-        lt,
-        integer_cmp_gen(CmpKind::Lt),
-        1,
+        builtin("<", lt, 1).inline_binary(integer_cmp_gen(CmpKind::Lt)),
     );
     globals.define_builtin_func(INTEGER_CLASS, "<=>", cmp, 1);
-    globals.define_builtin_inline_func_with(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "[]",
-        index,
-        inline_gen2!(integer_index),
-        1,
-        2,
-        false,
+        builtin("[]", index, 1)
+            .max(2)
+            .inline(inline_gen2!(integer_index)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "even?",
-        even_,
-        inline_gen2!(integer_pred(IntegerPred::Even)),
-        0,
+        builtin("even?", even_, 0).inline(inline_gen2!(integer_pred(IntegerPred::Even))),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "odd?",
-        odd_,
-        inline_gen2!(integer_pred(IntegerPred::Odd)),
-        0,
+        builtin("odd?", odd_, 0).inline(inline_gen2!(integer_pred(IntegerPred::Odd))),
     );
     globals.define_builtin_func(INTEGER_CLASS, "nonzero?", nonzero_, 0);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "zero?",
-        zero_,
-        inline_gen2!(integer_pred(IntegerPred::Zero)),
-        0,
+        builtin("zero?", zero_, 0).inline(inline_gen2!(integer_pred(IntegerPred::Zero))),
     );
     globals.define_builtin_func(INTEGER_CLASS, "size", size, 0);
     globals.define_builtin_func(INTEGER_CLASS, "bit_length", bit_length, 0);
     // `inspect` is a true alias of `to_s` (shares one FuncId), so
     // `Integer.instance_method(:inspect) == Integer.instance_method(:to_s)`
     // holds — see ruby/spec core/integer/inspect_spec.rb.
-    globals.define_builtin_func_with(INTEGER_CLASS, "to_s", to_s, 0, 1, false);
+    globals.define_builtin(INTEGER_CLASS, builtin("to_s", to_s, 0).max(1));
     globals.define_builtin_alias(INTEGER_CLASS, "inspect", "to_s");
     globals.define_builtin_func(INTEGER_CLASS, "eql?", eql_, 1);
     // `abs` / `magnitude` are Ruby (builtins/integer.rb).
-    globals.define_builtin_func_with(INTEGER_CLASS, "pow", pow, 1, 2, false);
+    globals.define_builtin(INTEGER_CLASS, builtin("pow", pow, 1).max(2));
     // `floor` / `ceil` / `truncate` are Ruby (builtins/integer.rb): with
     // no digit count they are the receiver, and a count comes here.
-    globals.define_private_builtin_func(INTEGER_CLASS, "__floor", int_floor, 1);
-    globals.define_private_builtin_func(INTEGER_CLASS, "__ceil", int_ceil, 1);
-    globals.define_private_builtin_func(INTEGER_CLASS, "__truncate", int_truncate, 1);
+    globals.define_builtin(INTEGER_CLASS, builtin("__floor", int_floor, 1).private());
+    globals.define_builtin(INTEGER_CLASS, builtin("__ceil", int_ceil, 1).private());
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin("__truncate", int_truncate, 1).private(),
+    );
     // Any keyword is taken (`kw_rest`): `int_round` returns the receiver
     // before it looks at them when no digit count is given. Not Ruby like
     // `floor`: a `**kw` would build a Hash per call and keep the body
     // framed, so the argument-less call is inlined here instead.
-    globals.define_builtin_inline_funcs_with_kw(
+    globals.define_builtin(
         INTEGER_CLASS,
-        "round",
-        &[],
-        int_round,
-        inline_gen2!(integer_round),
-        0,
-        1,
-        false,
-        &[],
-        true,
+        builtin("round", int_round, 0)
+            .max(1)
+            .kw_rest()
+            .inline(inline_gen2!(integer_round)),
     );
 }
 

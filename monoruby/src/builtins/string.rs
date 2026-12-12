@@ -29,23 +29,17 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(STRING_CLASS, "+@", uplus, 0);
     globals.define_builtin_func(STRING_CLASS, "*", mul, 1);
     globals.define_builtin_func(STRING_CLASS, "hash", hash, 0);
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         STRING_CLASS,
-        "==",
-        &["eql?"],
-        eq,
-        inline_gen2!(string_eq_gen),
-        1,
+        builtin("==", eq, 1)
+            .aliases(&["eql?"])
+            .inline(inline_gen2!(string_eq_gen)),
     );
     // A method of its own over the same function, as in CRuby
     // (`rb_define_method(rb_cString, "===", rb_str_equal, 1)`).
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         STRING_CLASS,
-        "===",
-        &[],
-        eq,
-        inline_gen2!(string_eq_gen),
-        1,
+        builtin("===", eq, 1).inline(inline_gen2!(string_eq_gen)),
     );
     globals.define_builtin_func(STRING_CLASS, "<=>", cmp, 1);
     globals.define_builtin_func(STRING_CLASS, "casecmp", casecmp, 1);
@@ -54,7 +48,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(STRING_CLASS, ">", gt, 1);
     globals.define_builtin_func(STRING_CLASS, "<=", le, 1);
     globals.define_builtin_func(STRING_CLASS, "<", lt, 1);
-    globals.define_builtin_inline_func(STRING_CLASS, "<<", shl, inline_gen2!(string_shl_gen), 1);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("<<", shl, 1).inline(inline_gen2!(string_shl_gen)),
+    );
     // Hidden primitive behind the Ruby-level `String#concat`/`#append`: it
     // must not dispatch through `<<`, which a subclass may alias *to*
     // `concat` (ActiveSupport::SafeBuffer) — that would recurse forever.
@@ -67,149 +64,126 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(STRING_CLASS, "__erb_escape_html", erb_escape_html, 0);
     globals.define_builtin_func(STRING_CLASS, "%", rem, 1);
     globals.define_builtin_func(STRING_CLASS, "=~", match_, 1);
-    globals.define_builtin_funcs_with(STRING_CLASS, "[]", &["slice"], index, 1, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "[]=", index_assign, 2, 3, false);
-    globals.define_builtin_func_variadic(STRING_CLASS, "start_with?", start_with, 0);
-    globals.define_builtin_func_variadic(STRING_CLASS, "end_with?", end_with, 0);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("[]", index, 1).max(2).aliases(&["slice"]),
+    );
+    globals.define_builtin(STRING_CLASS, builtin("[]=", index_assign, 2).max(3));
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("start_with?", start_with, 0).variadic(),
+    );
+    globals.define_builtin(STRING_CLASS, builtin("end_with?", end_with, 0).variadic());
     globals.define_builtin_func(STRING_CLASS, "include?", include_, 1);
     globals.define_builtin_func(STRING_CLASS, "delete_prefix!", delete_prefix_, 1);
     globals.define_builtin_func(STRING_CLASS, "delete_prefix", delete_prefix, 1);
-    globals.define_builtin_func_with(STRING_CLASS, "split", split, 0, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "slice!", slice_, 1, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "chomp", chomp, 0, 1, false);
-    globals.define_builtin_func_with(STRING_CLASS, "chomp!", chomp_, 0, 1, false);
-    globals.define_builtin_func_rest(STRING_CLASS, "strip", strip);
+    globals.define_builtin(STRING_CLASS, builtin("split", split, 0).max(2));
+    globals.define_builtin(STRING_CLASS, builtin("slice!", slice_, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin("chomp", chomp, 0).max(1));
+    globals.define_builtin(STRING_CLASS, builtin("chomp!", chomp_, 0).max(1));
+    globals.define_builtin(STRING_CLASS, builtin("strip", strip, 0).rest());
     globals.define_builtin_func(STRING_CLASS, "chop", chop, 0);
     globals.define_builtin_func(STRING_CLASS, "chop!", chop_, 0);
-    globals.define_builtin_func_rest(STRING_CLASS, "strip!", strip_);
-    globals.define_builtin_func_rest(STRING_CLASS, "rstrip", rstrip);
-    globals.define_builtin_func_rest(STRING_CLASS, "rstrip!", rstrip_);
-    globals.define_builtin_func_rest(STRING_CLASS, "lstrip", lstrip);
-    globals.define_builtin_func_rest(STRING_CLASS, "lstrip!", lstrip_);
+    globals.define_builtin(STRING_CLASS, builtin("strip!", strip_, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("rstrip", rstrip, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("rstrip!", rstrip_, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("lstrip", lstrip, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("lstrip!", lstrip_, 0).rest());
     // `rb_check_arity(argc, rb_block_given_p() ? 1 : 2, 2)` in CRuby.
     for (name, func) in [("sub", sub as BuiltinFn), ("sub!", sub_)] {
-        let fid = globals.define_builtin_func_with(STRING_CLASS, name, func, 1, 2, false);
+        let fid = globals.define_builtin(STRING_CLASS, builtin(name, func, 1).max(2));
         globals.store[fid].set_block_arity(1..=2, 2..=2).unwrap();
     }
-    globals.define_builtin_func_with(STRING_CLASS, "gsub", gsub, 1, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "gsub!", gsub_, 1, 2, false);
+    globals.define_builtin(STRING_CLASS, builtin("gsub", gsub, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin("gsub!", gsub_, 1).max(2));
     globals.define_builtin_func(STRING_CLASS, "scan", scan, 1);
-    globals.define_builtin_func_with(STRING_CLASS, "match", string_match, 1, 2, false);
+    globals.define_builtin(STRING_CLASS, builtin("match", string_match, 1).max(2));
     globals.define_builtin_func(STRING_CLASS, "partition", partition, 1);
     globals.define_builtin_func(STRING_CLASS, "rpartition", rpartition, 1);
-    globals.define_builtin_func_with(STRING_CLASS, "match?", string_match_, 1, 2, false);
+    globals.define_builtin(STRING_CLASS, builtin("match?", string_match_, 1).max(2));
     globals.define_builtin_func(STRING_CLASS, "__strscan_match", string_strscan_match, 3);
-    globals.define_builtin_func_with(STRING_CLASS, "index", string_index, 1, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "rindex", string_rindex, 1, 2, false);
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(STRING_CLASS, builtin("index", string_index, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin("rindex", string_rindex, 1).max(2));
+    globals.define_builtin(
         STRING_CLASS,
-        "length",
-        &["size"],
-        length,
-        inline_gen2!(string_length_gen),
-        0,
+        builtin("length", length, 0)
+            .aliases(&["size"])
+            .inline(inline_gen2!(string_length_gen)),
     );
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         STRING_CLASS,
-        "bytesize",
-        &[],
-        bytesize,
-        inline_gen2!(string_bytesize),
-        0,
+        builtin("bytesize", bytesize, 0).inline(inline_gen2!(string_bytesize)),
     );
     globals.define_builtin_func(STRING_CLASS, "ord", ord, 0);
     globals.define_builtin_func(STRING_CLASS, "chr", chr, 0);
-    globals.define_builtin_func_rest(STRING_CLASS, "append_as_bytes", append_as_bytes);
-    globals.define_builtin_func_with(STRING_CLASS, "ljust", ljust, 1, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "rjust", rjust, 1, 2, false);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         STRING_CLASS,
-        "lines",
-        lines,
-        0,
-        1,
-        false,
-        &["chomp"],
-        false,
+        builtin("append_as_bytes", append_as_bytes, 0).rest(),
+    );
+    globals.define_builtin(STRING_CLASS, builtin("ljust", ljust, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin("rjust", rjust, 1).max(2));
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("lines", lines, 0).max(1).kw(&["chomp"]),
     );
     globals.define_builtin_func(STRING_CLASS, "bytes", bytes, 0);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         STRING_CLASS,
-        "getbyte",
-        getbyte,
-        inline_gen2!(string_getbyte),
-        1,
+        builtin("getbyte", getbyte, 1).inline(inline_gen2!(string_getbyte)),
     );
-    globals.define_builtin_func_with(STRING_CLASS, "byteslice", byteslice, 1, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "bytesplice", bytesplice, 2, 5, false);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(STRING_CLASS, builtin("byteslice", byteslice, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin("bytesplice", bytesplice, 2).max(5));
+    globals.define_builtin(
         STRING_CLASS,
-        "setbyte",
-        setbyte,
-        inline_gen2!(string_setbyte),
-        2,
+        builtin("setbyte", setbyte, 2).inline(inline_gen2!(string_setbyte)),
     );
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         STRING_CLASS,
-        "each_line",
-        each_line,
-        0,
-        1,
-        false,
-        &["chomp"],
-        false,
+        builtin("each_line", each_line, 0).max(1).kw(&["chomp"]),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         STRING_CLASS,
-        "empty?",
-        empty,
-        inline_gen2!(string_empty_gen),
-        0,
+        builtin("empty?", empty, 0).inline(inline_gen2!(string_empty_gen)),
     );
-    globals.define_builtin_func_with(STRING_CLASS, "to_i", to_i, 0, 1, false);
+    globals.define_builtin(STRING_CLASS, builtin("to_i", to_i, 0).max(1));
     globals.define_builtin_func(STRING_CLASS, "to_f", to_f, 0);
     globals.define_builtin_func(STRING_CLASS, "hex", hex, 0);
     globals.define_builtin_func(STRING_CLASS, "oct", oct, 0);
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         STRING_CLASS,
-        "to_sym",
-        &["intern"],
-        to_sym,
-        inline_gen2!(string_to_sym_gen),
-        0,
+        builtin("to_sym", to_sym, 0)
+            .aliases(&["intern"])
+            .inline(inline_gen2!(string_to_sym_gen)),
     );
     globals.define_builtin_func(STRING_CLASS, "-@", string_uminus, 0);
     globals.define_builtin_alias(STRING_CLASS, "dedup", "-@");
-    globals.define_builtin_func_rest(STRING_CLASS, "upcase", upcase);
-    globals.define_builtin_func_rest(STRING_CLASS, "upcase!", upcase_);
-    globals.define_builtin_func_rest(STRING_CLASS, "downcase", downcase);
-    globals.define_builtin_func_rest(STRING_CLASS, "downcase!", downcase_);
-    globals.define_builtin_func_rest(STRING_CLASS, "capitalize", capitalize);
-    globals.define_builtin_func_rest(STRING_CLASS, "capitalize!", capitalize_);
-    globals.define_builtin_func_rest(STRING_CLASS, "swapcase", swapcase);
-    globals.define_builtin_func_rest(STRING_CLASS, "swapcase!", swapcase_);
-    globals.define_builtin_func_with(STRING_CLASS, "delete", delete, 0, 0, true);
-    globals.define_builtin_func_with(STRING_CLASS, "delete!", delete_, 0, 0, true);
-    globals.define_builtin_func_rest(STRING_CLASS, "squeeze", squeeze);
-    globals.define_builtin_func_rest(STRING_CLASS, "squeeze!", squeeze_);
+    globals.define_builtin(STRING_CLASS, builtin("upcase", upcase, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("upcase!", upcase_, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("downcase", downcase, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("downcase!", downcase_, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("capitalize", capitalize, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("capitalize!", capitalize_, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("swapcase", swapcase, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("swapcase!", swapcase_, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("delete", delete, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("delete!", delete_, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("squeeze", squeeze, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("squeeze!", squeeze_, 0).rest());
     globals.define_builtin_func(STRING_CLASS, "tr", tr, 2);
     globals.define_builtin_func(STRING_CLASS, "tr!", tr_, 2);
     globals.define_builtin_func(STRING_CLASS, "tr_s", tr_s, 2);
     globals.define_builtin_func(STRING_CLASS, "tr_s!", tr_s_, 2);
-    globals.define_builtin_func_rest(STRING_CLASS, "count", count);
-    globals.define_builtin_func_with(STRING_CLASS, "sum", sum, 0, 1, false);
+    globals.define_builtin(STRING_CLASS, builtin("count", count, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin("sum", sum, 0).max(1));
     globals.define_builtin_func(STRING_CLASS, "replace", replace, 1);
     globals.define_builtin_func(STRING_CLASS, "reverse", reverse, 0);
     globals.define_builtin_func(STRING_CLASS, "reverse!", reverse_, 0);
-    globals.define_private_builtin_func_with_kw(
+    globals.define_builtin(
         STRING_CLASS,
-        "initialize",
-        initialize,
-        0,
-        1,
-        false,
-        &["encoding", "capacity"],
-        false,
+        builtin("initialize", initialize, 0)
+            .max(1)
+            .kw(&["encoding", "capacity"])
+            .private(),
     );
     globals.define_builtin_func(STRING_CLASS, "chars", chars, 0);
     globals.define_builtin_func(STRING_CLASS, "each_char", each_char, 0);
@@ -222,59 +196,36 @@ pub(super) fn init(globals: &mut Globals) {
         each_grapheme_cluster,
         0,
     );
-    globals.define_builtin_func_with(STRING_CLASS, "center", center, 1, 2, false);
-    globals.define_builtin_funcs(STRING_CLASS, "next", &["succ"], next, 0);
-    globals.define_builtin_funcs(STRING_CLASS, "next!", &["succ!"], next_mut, 0);
+    globals.define_builtin(STRING_CLASS, builtin("center", center, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin("next", next, 0).aliases(&["succ"]));
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("next!", next_mut, 0).aliases(&["succ!"]),
+    );
     globals.define_builtin_func(STRING_CLASS, "encoding", super::encoding::str_encoding, 0);
     globals.define_builtin_func(STRING_CLASS, "b", super::encoding::b, 0);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         STRING_CLASS,
-        "encode",
-        super::encoding::encode,
-        0,
-        2,
-        false,
-        &[],
-        true,
+        builtin("encode", super::encoding::encode, 0)
+            .max(2)
+            .kw_rest(),
     );
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         STRING_CLASS,
-        "encode!",
-        super::encoding::encode_,
-        0,
-        2,
-        false,
-        &[],
-        true,
+        builtin("encode!", super::encoding::encode_, 0)
+            .max(2)
+            .kw_rest(),
     );
-    globals.define_builtin_func_with_kw(
-        STRING_CLASS,
-        "unpack1",
-        unpack1,
-        1,
-        1,
-        false,
-        &["offset"],
-        false,
-    );
-    globals.define_builtin_func_with_kw(
-        STRING_CLASS,
-        "unpack",
-        unpack,
-        1,
-        1,
-        false,
-        &["offset"],
-        false,
-    );
-    globals.define_builtin_func_with(STRING_CLASS, "byteindex", byteindex, 1, 2, false);
-    globals.define_builtin_func_with(STRING_CLASS, "byterindex", byterindex, 1, 2, false);
+    globals.define_builtin(STRING_CLASS, builtin("unpack1", unpack1, 1).kw(&["offset"]));
+    globals.define_builtin(STRING_CLASS, builtin("unpack", unpack, 1).kw(&["offset"]));
+    globals.define_builtin(STRING_CLASS, builtin("byteindex", byteindex, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin("byterindex", byterindex, 1).max(2));
     globals.define_builtin_func(STRING_CLASS, "to_c", to_c, 0);
     globals.define_builtin_func(STRING_CLASS, "to_r", to_r, 0);
     globals.define_builtin_func(STRING_CLASS, "dump", dump, 0);
     globals.define_builtin_func(STRING_CLASS, "undump", undump, 0);
-    globals.define_builtin_func_with(STRING_CLASS, "scrub", scrub, 0, 1, false);
-    globals.define_builtin_func_with(STRING_CLASS, "scrub!", scrub_, 0, 1, false);
+    globals.define_builtin(STRING_CLASS, builtin("scrub", scrub, 0).max(1));
+    globals.define_builtin(STRING_CLASS, builtin("scrub!", scrub_, 0).max(1));
     globals.define_builtin_func(
         STRING_CLASS,
         "force_encoding",
@@ -288,29 +239,17 @@ pub(super) fn init(globals: &mut Globals) {
         0,
     );
     globals.define_builtin_func(STRING_CLASS, "ascii_only?", super::encoding::ascii_only, 0);
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         STRING_CLASS,
-        "unicode_normalize",
-        unicode_normalize,
-        0,
-        1,
-        false,
+        builtin("unicode_normalize", unicode_normalize, 0).max(1),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         STRING_CLASS,
-        "unicode_normalize!",
-        unicode_normalize_,
-        0,
-        1,
-        false,
+        builtin("unicode_normalize!", unicode_normalize_, 0).max(1),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         STRING_CLASS,
-        "unicode_normalized?",
-        unicode_normalized_p,
-        0,
-        1,
-        false,
+        builtin("unicode_normalized?", unicode_normalized_p, 0).max(1),
     );
 
     super::encoding::init_encoding(globals);

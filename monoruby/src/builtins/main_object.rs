@@ -6,26 +6,22 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     let main = globals.main_object;
-    globals.define_builtin_singleton_func_with(main, "include", include, 0, 0, true);
+    globals.define_builtin_singleton(main, builtin("include", include, 0).rest());
     // CRuby exposes `public` / `private` (and `protected`) as
     // singleton methods of `main` that delegate to the Object class
     // — the receiver of top-level `def`. Names are coerced via
     // Symbol/String, an Array argument is accepted, and the result is
     // the original argument value (per spec parity with `Module#public`).
-    globals.define_builtin_singleton_func_with(main, "public", main_public, 0, 0, true);
-    globals.define_builtin_singleton_func_with(main, "private", main_private, 0, 0, true);
-    globals.define_builtin_singleton_func(main, "using", main_using, 1);
+    globals.define_builtin_singleton(main, builtin("public", main_public, 0).rest());
+    globals.define_builtin_singleton(main, builtin("private", main_private, 0).rest());
+    globals.define_builtin_singleton(main, builtin("using", main_using, 1));
     // CRuby's main object responds to a private `ruby2_keywords`
     // (no-op). monoruby doesn't propagate keyword splat metadata, so
     // we register a private no-op method that swallows its args.
     let main_singleton_id = globals.store.get_singleton(main).unwrap().id();
-    let func_id = globals.define_builtin_func_with(
+    let func_id = globals.define_builtin(
         main_singleton_id,
-        "ruby2_keywords",
-        main_ruby2_keywords,
-        0,
-        0,
-        true,
+        builtin("ruby2_keywords", main_ruby2_keywords, 0).rest(),
     );
     globals
         .change_method_visibility_for_class(
@@ -36,15 +32,11 @@ pub(super) fn init(globals: &mut Globals) {
         .unwrap();
     let _ = func_id;
     let singleton_class_id = globals.store.get_singleton(main).unwrap().id();
-    globals.define_builtin_funcs_with_effect(
+    globals.define_builtin(
         singleton_class_id,
-        "define_method",
-        &[],
-        main_define_method,
-        1,
-        2,
-        false,
-        Effect::CAPTURE,
+        builtin("define_method", main_define_method, 1)
+            .max(2)
+            .effect(Effect::CAPTURE),
     );
 }
 

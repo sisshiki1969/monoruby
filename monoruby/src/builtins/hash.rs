@@ -30,46 +30,37 @@ pub(super) fn init(globals: &mut Globals) {
     // path keeps subclass-overridden `initialize` (positional *and*
     // keyword arguments) working.
     globals.store[HASH_CLASS].set_alloc_func(hash_alloc_func);
-    globals.define_builtin_class_func_rest(HASH_CLASS, "[]", hash_bracket);
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("[]", hash_bracket, 0).rest().class_method(),
+    );
     globals.define_builtin_class_func(HASH_CLASS, "try_convert", try_convert, 1);
     globals.define_builtin_class_func(HASH_CLASS, "ruby2_keywords_hash", ruby2_keywords_hash, 1);
     globals.define_builtin_class_func(HASH_CLASS, "ruby2_keywords_hash?", ruby2_keywords_hash_p, 1);
 
     // `capacity:` (kw slot `try_arg(1)`) is a pure allocation hint: it is
     // converted as CRuby converts it, and otherwise ignored.
-    globals.define_private_builtin_func_with_kw(
+    globals.define_builtin(
         HASH_CLASS,
-        "initialize",
-        initialize,
-        0,
-        1,
-        false,
-        &["capacity"],
-        false,
+        builtin("initialize", initialize, 0)
+            .max(1)
+            .kw(&["capacity"])
+            .private(),
     );
-    globals.define_builtin_inline_func_with(
+    globals.define_builtin(
         HASH_CLASS,
-        "default",
-        default,
-        inline_gen2!(hash_default_value),
-        0,
-        1,
-        false,
+        builtin("default", default, 0)
+            .max(1)
+            .inline(inline_gen2!(hash_default_value)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "default_proc",
-        default_proc,
-        inline_gen2!(hash_default_proc),
-        0,
+        builtin("default_proc", default_proc, 0).inline(inline_gen2!(hash_default_proc)),
     );
     globals.define_builtin_func(HASH_CLASS, "default_proc=", default_proc_assign, 1);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "default=",
-        default_assign,
-        inline_gen2!(hash_default_assign),
-        1,
+        builtin("default=", default_assign, 1).inline(inline_gen2!(hash_default_assign)),
     );
     globals.define_builtin_func(HASH_CLASS, "==", eq, 1);
     globals.define_builtin_func(HASH_CLASS, "eql?", eql, 1);
@@ -79,24 +70,21 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(HASH_CLASS, "<=", le, 1);
     globals.define_builtin_func(HASH_CLASS, ">", gt, 1);
     globals.define_builtin_func(HASH_CLASS, ">=", ge, 1);
-    globals.define_builtin_inline_func(HASH_CLASS, "[]", index, inline_gen2!(hash_index), 1);
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("[]", index, 1).inline(inline_gen2!(hash_index)),
+    );
     // Positional entry access, used by Ruby-level iteration written as a
     // `while` loop over indices instead of an `each` block. Internal: the
     // index is a position in the hash's own entry order, which is not part of
     // the public Ruby interface.
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "__key_at",
-        key_at,
-        inline_gen2!(hash_key_at),
-        1,
+        builtin("__key_at", key_at, 1).inline(inline_gen2!(hash_key_at)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "__value_at",
-        value_at,
-        inline_gen2!(hash_value_at),
-        1,
+        builtin("__value_at", value_at, 1).inline(inline_gen2!(hash_value_at)),
     );
     // The raw entry-vector length (tombstones included) and the per-position
     // liveness test — with `__key_at`/`__value_at`, the parts of the
@@ -105,19 +93,13 @@ pub(super) fn init(globals: &mut Globals) {
     // entry in place (positions must stay stable under the walk), so the
     // walk bounds itself with `__entry_count` and skips dead positions via
     // `__live_at`.
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "__entry_count",
-        entry_count,
-        inline_gen2!(hash_entry_count),
-        0,
+        builtin("__entry_count", entry_count, 0).inline(inline_gen2!(hash_entry_count)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "__live_at",
-        live_at,
-        inline_gen2!(hash_live_at),
-        1,
+        builtin("__live_at", live_at, 1).inline(inline_gen2!(hash_live_at)),
     );
     // Where such a walk starts: the entries before it are all dead
     // (left by `shift` / `delete` of the first pair).
@@ -131,12 +113,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(HASH_CLASS, "__pairs", pairs, 0);
     // The block-shape question `Hash#map` (builtins/hash.rb) asks about its
     // own block, answered without capturing it into a Proc.
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "__block_splits_pair?",
-        block_splits_pair,
-        inline_gen2!(hash_block_splits_pair),
-        0,
+        builtin("__block_splits_pair?", block_splits_pair, 0)
+            .inline(inline_gen2!(hash_block_splits_pair)),
     );
     // A fresh, empty Hash pre-sized for n entries — the result-hash
     // allocation for the Ruby-side bulk builders (to_h / transform_*),
@@ -154,34 +134,22 @@ pub(super) fn init(globals: &mut Globals) {
     // `Hash#transform_keys(map)` walk. Inlined like `Hash#[]` (a direct
     // call skipping the method frame), so the mapping step is a single
     // probe with no builtin dispatch.
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "__get_or_key",
-        get_or_key,
-        inline_gen2!(hash_get_or_key),
-        1,
+        builtin("__get_or_key", get_or_key, 1).inline(inline_gen2!(hash_get_or_key)),
     );
     globals.define_builtin_func(HASH_CLASS, "__set_value_at", set_value_at, 2);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "__iter_begin",
-        iter_begin,
-        inline_gen2!(hash_iter_begin_gen),
-        0,
+        builtin("__iter_begin", iter_begin, 0).inline(inline_gen2!(hash_iter_begin_gen)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "__iter_end",
-        iter_end,
-        inline_gen2!(hash_iter_end_gen),
-        1,
+        builtin("__iter_end", iter_end, 1).inline(inline_gen2!(hash_iter_end_gen)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "[]=",
-        index_assign,
-        inline_gen2!(hash_index_assign),
-        2,
+        builtin("[]=", index_assign, 2).inline(inline_gen2!(hash_index_assign)),
     );
     globals.define_builtin_func(HASH_CLASS, "clear", clear, 0);
     globals.define_builtin_func(HASH_CLASS, "replace", replace, 1);
@@ -189,21 +157,28 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(HASH_CLASS, "rehash", rehash, 0);
     globals.define_builtin_func(HASH_CLASS, "delete", delete, 1);
     // collect/map: implemented in Ruby (builtins/hash.rb) for arity adaptation and subclass support
-    globals.define_builtin_funcs(HASH_CLASS, "each", &["each_pair"], each, 0);
+    globals.define_builtin(HASH_CLASS, builtin("each", each, 0).aliases(&["each_pair"]));
     // each_key / each_value: implemented in Ruby (builtins/hash.rb) on the
     // live positional walk, so a hot call site can inline both the method
     // and the block (same reasoning as `each`).
-    globals.define_builtin_funcs(HASH_CLASS, "select", &["filter"], select, 0);
-    globals.define_builtin_funcs(HASH_CLASS, "select!", &["filter!"], select_, 0);
-    globals.define_builtin_inline_func(HASH_CLASS, "empty?", empty_, inline_gen2!(hash_empty), 0);
-    globals.define_builtin_func_with(HASH_CLASS, "fetch", fetch, 1, 2, false);
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         HASH_CLASS,
-        "include?",
-        &["has_key?", "key?", "member?"],
-        include,
-        inline_gen2!(hash_include_gen),
-        1,
+        builtin("select", select, 0).aliases(&["filter"]),
+    );
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("select!", select_, 0).aliases(&["filter!"]),
+    );
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("empty?", empty_, 0).inline(inline_gen2!(hash_empty)),
+    );
+    globals.define_builtin(HASH_CLASS, builtin("fetch", fetch, 1).max(2));
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("include?", include, 1)
+            .aliases(&["has_key?", "key?", "member?"])
+            .inline(inline_gen2!(hash_include_gen)),
     );
     globals.define_builtin_func(HASH_CLASS, "inspect", inspect, 0);
     globals.define_builtin_alias(HASH_CLASS, "to_s", "inspect");
@@ -211,16 +186,17 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(HASH_CLASS, "rassoc", rassoc, 1);
     globals.define_builtin_func(HASH_CLASS, "invert", invert, 0);
     globals.define_builtin_func(HASH_CLASS, "keys", keys, 0);
-    globals.define_builtin_func_rest(HASH_CLASS, "merge", merge);
-    globals.define_builtin_funcs_rest(HASH_CLASS, "merge!", &["update"], merge_);
-    globals.define_builtin_func(HASH_CLASS, "__merge_kwd", merge_kwd, 1);
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(HASH_CLASS, builtin("merge", merge, 0).rest());
+    globals.define_builtin(
         HASH_CLASS,
-        "size",
-        &["length"],
-        size,
-        inline_gen2!(hash_size),
-        0,
+        builtin("merge!", merge_, 0).aliases(&["update"]).rest(),
+    );
+    globals.define_builtin_func(HASH_CLASS, "__merge_kwd", merge_kwd, 1);
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("size", size, 0)
+            .aliases(&["length"])
+            .inline(inline_gen2!(hash_size)),
     );
     globals.define_builtin_func(HASH_CLASS, "delete_if", delete_if, 0);
     globals.define_builtin_func(HASH_CLASS, "reject", reject, 0);
@@ -229,28 +205,22 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(HASH_CLASS, "sort", sort, 0);
     globals.define_builtin_func(HASH_CLASS, "store", index_assign, 2);
     globals.define_builtin_func(HASH_CLASS, "key", key, 1);
-    globals.define_builtin_funcs(HASH_CLASS, "has_value?", &["value?"], has_value, 1);
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin("has_value?", has_value, 1).aliases(&["value?"]),
+    );
     globals.define_builtin_func(HASH_CLASS, "keep_if", keep_if, 0);
     globals.define_builtin_func(HASH_CLASS, "values", values, 0);
-    globals.define_builtin_funcs_with_kw(
+    globals.define_builtin(
         HASH_CLASS,
-        "clone",
-        &["dup"],
-        clone,
-        0,
-        1,
-        false,
-        &[],
-        false,
+        builtin("clone", clone, 0).max(1).aliases(&["dup"]),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         HASH_CLASS,
-        "compare_by_identity?",
-        compare_by_identity_,
-        inline_gen2!(hash_compare_by_identity),
-        0,
+        builtin("compare_by_identity?", compare_by_identity_, 0)
+            .inline(inline_gen2!(hash_compare_by_identity)),
     );
-    globals.define_builtin_func_rest(HASH_CLASS, "values_at", values_at);
+    globals.define_builtin(HASH_CLASS, builtin("values_at", values_at, 0).rest());
     globals.define_builtin_func(HASH_CLASS, "to_h", to_h, 0);
 
     // ENV is a plain Object (extended with Enumerable in
@@ -264,52 +234,58 @@ pub(super) fn init(globals: &mut Globals) {
         .store
         .set_ivar(env, IdentId::get_id("/__env"), Value::bool(true))
         .unwrap();
-    globals.define_builtin_singleton_func(env, "size", env_size, 0);
-    globals.define_builtin_singleton_func(env, "length", env_size, 0);
-    globals.define_builtin_singleton_func(env, "empty?", env_empty, 0);
-    globals.define_builtin_singleton_func_with(env, "fetch", env_fetch, 1, 2, false);
-    globals.define_builtin_singleton_func(env, "[]", env_index, 1);
-    globals.define_builtin_singleton_func(env, "[]=", env_index_assign, 2);
-    globals.define_builtin_singleton_func(env, "store", env_index_assign, 2);
-    globals.define_builtin_singleton_func(env, "delete", env_delete, 1);
-    globals.define_builtin_singleton_func(env, "to_hash", env_to_hash, 0);
-    globals.define_builtin_singleton_func(env, "to_h", env_to_h, 0);
-    globals.define_builtin_singleton_func(env, "to_s", env_to_s, 0);
-    globals.define_builtin_singleton_func(env, "rehash", env_rehash, 0);
-    globals.define_builtin_singleton_func(env, "assoc", env_assoc, 1);
-    globals.define_builtin_singleton_func(env, "rassoc", env_rassoc, 1);
-    globals.define_builtin_singleton_func(env, "key", env_key, 1);
+    globals.define_builtin_singleton(env, builtin("size", env_size, 0));
+    globals.define_builtin_singleton(env, builtin("length", env_size, 0));
+    globals.define_builtin_singleton(env, builtin("empty?", env_empty, 0));
+    globals.define_builtin_singleton(env, builtin("fetch", env_fetch, 1).max(2));
+    globals.define_builtin_singleton(env, builtin("[]", env_index, 1));
+    globals.define_builtin_singleton(env, builtin("[]=", env_index_assign, 2));
+    globals.define_builtin_singleton(env, builtin("store", env_index_assign, 2));
+    globals.define_builtin_singleton(env, builtin("delete", env_delete, 1));
+    globals.define_builtin_singleton(env, builtin("to_hash", env_to_hash, 0));
+    globals.define_builtin_singleton(env, builtin("to_h", env_to_h, 0));
+    globals.define_builtin_singleton(env, builtin("to_s", env_to_s, 0));
+    globals.define_builtin_singleton(env, builtin("rehash", env_rehash, 0));
+    globals.define_builtin_singleton(env, builtin("assoc", env_assoc, 1));
+    globals.define_builtin_singleton(env, builtin("rassoc", env_rassoc, 1));
+    globals.define_builtin_singleton(env, builtin("key", env_key, 1));
     for name in ["has_key?", "include?", "key?", "member?"] {
-        globals.define_builtin_singleton_func(env, name, env_has_key, 1);
+        globals.define_builtin_singleton(env, builtin(name, env_has_key, 1));
     }
     for name in ["has_value?", "value?"] {
-        globals.define_builtin_singleton_func(env, name, env_has_value, 1);
+        globals.define_builtin_singleton(env, builtin(name, env_has_value, 1));
     }
-    globals.define_builtin_singleton_func_with(env, "merge!", env_merge_bang, 0, 0, true);
-    globals.define_builtin_singleton_func_with(env, "update", env_merge_bang, 0, 0, true);
-    globals.define_builtin_singleton_func(env, "replace", env_replace, 1);
+    globals.define_builtin_singleton(env, builtin("merge!", env_merge_bang, 0).rest());
+    globals.define_builtin_singleton(env, builtin("update", env_merge_bang, 0).rest());
+    globals.define_builtin_singleton(env, builtin("replace", env_replace, 1));
     // The destructive methods. Each removal is an `unsetenv`, so the
     // variable also leaves the environment a child process inherits.
-    globals.define_builtin_singleton_func(env, "clear", env_clear, 0);
-    globals.define_builtin_singleton_func(env, "shift", env_shift, 0);
-    globals.define_builtin_singleton_func(env, "delete_if", env_delete_if, 0);
-    globals.define_builtin_singleton_func(env, "reject!", env_reject_bang, 0);
-    globals.define_builtin_singleton_func(env, "keep_if", env_keep_if, 0);
-    globals.define_builtin_singleton_funcs(env, "select!", &["filter!"], env_select_bang, 0);
+    globals.define_builtin_singleton(env, builtin("clear", env_clear, 0));
+    globals.define_builtin_singleton(env, builtin("shift", env_shift, 0));
+    globals.define_builtin_singleton(env, builtin("delete_if", env_delete_if, 0));
+    globals.define_builtin_singleton(env, builtin("reject!", env_reject_bang, 0));
+    globals.define_builtin_singleton(env, builtin("keep_if", env_keep_if, 0));
+    globals.define_builtin_singleton(
+        env,
+        builtin("select!", env_select_bang, 0).aliases(&["filter!"]),
+    );
     // The readers. They all hand out fresh frozen copies, transcoded to
     // `Encoding.default_internal` when one is set (the environment's own
     // bytes are taken to be in the locale encoding).
-    globals.define_builtin_singleton_funcs(env, "each_pair", &["each"], env_each_pair, 0);
-    globals.define_builtin_singleton_func(env, "each_key", env_each_key, 0);
-    globals.define_builtin_singleton_func(env, "each_value", env_each_value, 0);
-    globals.define_builtin_singleton_func(env, "keys", env_keys, 0);
-    globals.define_builtin_singleton_func(env, "values", env_values, 0);
-    globals.define_builtin_singleton_func(env, "to_a", env_to_a, 0);
-    globals.define_builtin_singleton_func(env, "invert", env_invert, 0);
-    globals.define_builtin_singleton_funcs(env, "select", &["filter"], env_select, 0);
-    globals.define_builtin_singleton_func(env, "reject", env_reject, 0);
-    globals.define_builtin_singleton_func_with(env, "values_at", env_values_at, 0, 0, true);
-    globals.define_builtin_singleton_func_with(env, "slice", env_slice, 0, 0, true);
+    globals.define_builtin_singleton(
+        env,
+        builtin("each_pair", env_each_pair, 0).aliases(&["each"]),
+    );
+    globals.define_builtin_singleton(env, builtin("each_key", env_each_key, 0));
+    globals.define_builtin_singleton(env, builtin("each_value", env_each_value, 0));
+    globals.define_builtin_singleton(env, builtin("keys", env_keys, 0));
+    globals.define_builtin_singleton(env, builtin("values", env_values, 0));
+    globals.define_builtin_singleton(env, builtin("to_a", env_to_a, 0));
+    globals.define_builtin_singleton(env, builtin("invert", env_invert, 0));
+    globals.define_builtin_singleton(env, builtin("select", env_select, 0).aliases(&["filter"]));
+    globals.define_builtin_singleton(env, builtin("reject", env_reject, 0));
+    globals.define_builtin_singleton(env, builtin("values_at", env_values_at, 0).rest());
+    globals.define_builtin_singleton(env, builtin("slice", env_slice, 0).rest());
 }
 
 ///

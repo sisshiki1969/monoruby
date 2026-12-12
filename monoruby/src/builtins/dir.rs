@@ -9,52 +9,46 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_class_under_obj("Dir").id();
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         klass,
-        "glob",
-        glob,
-        1,
-        2,
-        false,
-        &["base", "sort", "flags"],
-        false,
+        builtin("glob", glob, 1)
+            .max(2)
+            .kw(&["base", "sort", "flags"])
+            .class_method(),
     );
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         klass,
-        "[]",
-        glob2,
-        0,
-        0,
-        true,
-        &["base", "sort"],
-        false,
+        builtin("[]", glob2, 0)
+            .rest()
+            .kw(&["base", "sort"])
+            .class_method(),
     );
-    globals.define_builtin_class_func_with(klass, "home", home, 0, 1, false);
-    globals.define_builtin_class_funcs(klass, "pwd", &["getwd"], pwd, 0);
-    globals.define_builtin_class_func_with(klass, "chdir", chdir, 0, 1, false);
+    globals.define_builtin(klass, builtin("home", home, 0).max(1).class_method());
+    globals.define_builtin(
+        klass,
+        builtin("pwd", pwd, 0).aliases(&["getwd"]).class_method(),
+    );
+    globals.define_builtin(klass, builtin("chdir", chdir, 0).max(1).class_method());
     globals.define_builtin_class_func(klass, "exist?", exist, 1);
-    globals.define_builtin_class_func_with(klass, "mkdir", mkdir, 1, 2, false);
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(klass, builtin("mkdir", mkdir, 1).max(2).class_method());
+    globals.define_builtin(
         klass,
-        "entries",
-        entries,
-        1,
-        1,
-        false,
-        &["encoding"],
-        false,
+        builtin("entries", entries, 1)
+            .kw(&["encoding"])
+            .class_method(),
     );
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         klass,
-        "foreach",
-        foreach,
-        1,
-        1,
-        false,
-        &["encoding"],
-        false,
+        builtin("foreach", foreach, 1)
+            .kw(&["encoding"])
+            .class_method(),
     );
-    globals.define_builtin_class_funcs(klass, "rmdir", &["delete", "unlink"], rmdir, 1);
+    globals.define_builtin(
+        klass,
+        builtin("rmdir", rmdir, 1)
+            .aliases(&["delete", "unlink"])
+            .class_method(),
+    );
 
     // Methods that need libc syscalls or external state. The rest of Dir's
     // surface (initialize/open/read/close/pos/each/children/empty? …) lives
@@ -63,7 +57,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(klass, "fchdir", fchdir, 1);
     globals.define_builtin_class_func(klass, "chroot", chroot, 1);
     // Behind `Dir#chdir` (dir.rb), which checks the frozen flag first.
-    globals.define_builtin_func_with(klass, "__chdir", dir_inst_chdir, 0, 0, false);
+    globals.define_builtin(klass, builtin("__chdir", dir_inst_chdir, 0));
     // fd-backed internals for builtins/dir.rb: every Dir instance holds a
     // real O_DIRECTORY descriptor so `fileno`, `Dir.for_fd`, and the
     // close(2)-level double-close detection behave like CRuby's DIR*.

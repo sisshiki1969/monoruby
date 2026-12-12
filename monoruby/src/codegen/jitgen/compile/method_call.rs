@@ -4766,7 +4766,7 @@ impl AbstractState {
 mod tests {
     use crate::tests::*;
 
-    /// A JIT-compiled call of a variadic native (`define_builtin_func_rest`,
+    /// A JIT-compiled call of a variadic native (`BuiltinDef::rest`,
     /// a C function of arity -1) whose arguments all fit the fixed slots
     /// hands the callee no overflow Array, as the interpreter's binding
     /// does: no allocation per call. Puma's `k.start_with?("HTTP_")` in a

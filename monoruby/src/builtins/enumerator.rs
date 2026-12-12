@@ -12,56 +12,58 @@ pub(super) fn init(globals: &mut Globals) {
     // `#initialize` with a different arity and still be built by the
     // inherited `new`. Positional args are forwarded verbatim; the
     // 0..1 arity check lives in `Enumerator#initialize`.
-    globals.define_builtin_class_func_rest(ENUMERATOR_CLASS, "new", enumerator_new);
-    globals.define_private_builtin_func_with(
+    globals.define_builtin(
         ENUMERATOR_CLASS,
-        "initialize",
-        enumerator_initialize,
-        0,
-        1,
-        false,
+        builtin("new", enumerator_new, 0).rest().class_method(),
+    );
+    globals.define_builtin(
+        ENUMERATOR_CLASS,
+        builtin("initialize", enumerator_initialize, 0)
+            .max(1)
+            .private(),
     );
     // Same function under a stable private name: `Enumerator::Lazy`'s own
     // constructors need the *Enumerator* initializer even though they
     // override `#initialize`, and Ruby has no way to spell
     // `super` outside the overriding method itself.
-    globals.define_private_builtin_func_with(
+    globals.define_builtin(
         ENUMERATOR_CLASS,
-        "__enumerator_init__",
-        enumerator_initialize,
-        0,
-        1,
-        false,
+        builtin("__enumerator_init__", enumerator_initialize, 0)
+            .max(1)
+            .private(),
     );
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         ENUMERATOR_CLASS,
-        "initialize_copy",
-        enumerator_initialize_copy,
-        1,
+        builtin("initialize_copy", enumerator_initialize_copy, 1).private(),
     );
-    globals.define_private_builtin_func_with(
+    globals.define_builtin(
         ENUMERATOR_CLASS,
-        "__enum_init_method__",
-        enum_init_method,
-        3,
-        4,
-        false,
+        builtin("__enum_init_method__", enum_init_method, 3)
+            .max(4)
+            .private(),
     );
     // `#with_index` / `#with_object` are Ruby (`builtins/enumerator.rb`):
     // for a source the JIT can see through they call it directly, and
     // come here for every other one.
-    globals.define_private_builtin_func(ENUMERATOR_CLASS, "__with_index", with_index, 1);
-    globals.define_private_builtin_func(ENUMERATOR_CLASS, "__with_object", with_object, 1);
-    globals.define_private_builtin_func(ENUMERATOR_CLASS, "__direct_source", direct_source, 0);
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         ENUMERATOR_CLASS,
-        "__source_receiver",
-        source_receiver,
-        0,
+        builtin("__with_index", with_index, 1).private(),
+    );
+    globals.define_builtin(
+        ENUMERATOR_CLASS,
+        builtin("__with_object", with_object, 1).private(),
+    );
+    globals.define_builtin(
+        ENUMERATOR_CLASS,
+        builtin("__direct_source", direct_source, 0).private(),
+    );
+    globals.define_builtin(
+        ENUMERATOR_CLASS,
+        builtin("__source_receiver", source_receiver, 0).private(),
     );
     globals.define_builtin_func(ENUMERATOR_CLASS, "next", next, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "next_values", next_values, 0);
-    globals.define_builtin_func_rest(ENUMERATOR_CLASS, "each", each);
+    globals.define_builtin(ENUMERATOR_CLASS, builtin("each", each, 0).rest());
     globals.define_builtin_func(ENUMERATOR_CLASS, "peek", peek, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "peek_values", peek_values, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "rewind", rewind, 0);
@@ -83,7 +85,7 @@ pub(super) fn init(globals: &mut Globals) {
         None::<ObjTy>,
     );
     globals.define_builtin_func(YIELDER_CLASS, "<<", yielder_push, 1);
-    globals.define_builtin_func_rest(YIELDER_CLASS, "yield", yielder_yield);
+    globals.define_builtin(YIELDER_CLASS, builtin("yield", yielder_yield, 0).rest());
 
     let object_class = globals.object_class();
     globals.define_builtin_class(
@@ -93,15 +95,13 @@ pub(super) fn init(globals: &mut Globals) {
         ENUMERATOR_CLASS,
         ObjTy::GENERATOR,
     );
-    globals.define_builtin_class_func_with_effect(
+    globals.define_builtin(
         GENERATOR_CLASS,
-        "new",
-        generator_new,
-        0,
-        0,
-        Effect::CAPTURE,
+        builtin("new", generator_new, 0)
+            .class_method()
+            .effect(Effect::CAPTURE),
     );
-    globals.define_builtin_func_rest(GENERATOR_CLASS, "each", generator_each);
+    globals.define_builtin(GENERATOR_CLASS, builtin("each", generator_each, 0).rest());
 }
 
 /// Which of the two Enumerators standing behind an

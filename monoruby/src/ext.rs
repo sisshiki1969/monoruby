@@ -1775,22 +1775,16 @@ fn define_ext_method(
     let private = flags & MR_METHOD_PRIVATE != 0;
     // A variadic method takes its arguments in fixed slots, with only an
     // overflow boxed (`Lfp::variadic_args`), so a call allocates no Array.
-    let cap = crate::executor::frame::VARIADIC_CAP;
-    let fid = match (argc == MR_ARGC_VARIADIC, singleton, private) {
-        (false, false, false) => globals.define_builtin_func(class_id, name, t, argc as usize),
-        (false, false, true) => {
-            globals.define_private_builtin_func(class_id, name, t, argc as usize)
-        }
-        (false, true, _) => globals.define_builtin_class_func(class_id, name, t, argc as usize),
-        (true, false, false) => globals.define_builtin_func_with(class_id, name, t, 0, cap, true),
-        (true, false, true) => {
-            globals.define_private_builtin_func_with(class_id, name, t, 0, cap, true)
-        }
-        (true, true, _) => globals.define_builtin_class_func_with(class_id, name, t, 0, cap, true),
+    let def = if argc == MR_ARGC_VARIADIC {
+        builtin(name, t, 0).variadic()
+    } else {
+        builtin(name, t, argc as usize)
     };
-    if argc == MR_ARGC_VARIADIC {
-        globals.store[fid].set_native_variadic();
-    }
+    let fid = match (singleton, private) {
+        (false, false) => globals.define_builtin(class_id, def),
+        (false, true) => globals.define_builtin(class_id, def.private()),
+        (true, _) => globals.define_builtin(class_id, def.class_method()),
+    };
     globals.ext.methods.insert(fid, ExtMethod { f, argc });
 }
 

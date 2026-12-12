@@ -6,7 +6,7 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_toplevel_module("GC").id();
-    globals.define_builtin_module_func_with(klass, "stat", stat, 0, 1, false);
+    globals.define_builtin(klass, builtin("stat", stat, 0).max(1).module_function());
     globals.define_builtin_module_func(klass, "enable", enable, 0);
     globals.define_builtin_module_func(klass, "disable", disable, 0);
     globals.define_builtin_module_func(klass, "count", count, 0);

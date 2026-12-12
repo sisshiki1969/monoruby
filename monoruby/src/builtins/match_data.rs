@@ -15,33 +15,35 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(MATCHDATA_CLASS, "allocate", allocate_undefined, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "captures", captures, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "to_a", to_a, 0);
-    globals.define_builtin_func_with(MATCHDATA_CLASS, "[]", index, 1, 2, false);
+    globals.define_builtin(MATCHDATA_CLASS, builtin("[]", index, 1).max(2));
     globals.define_builtin_func(MATCHDATA_CLASS, "begin", match_begin, 1);
     globals.define_builtin_func(MATCHDATA_CLASS, "end", match_end, 1);
-    globals.define_builtin_func_with(MATCHDATA_CLASS, "named_captures", named_captures, 0, 1, false);
-    globals.define_builtin_funcs(MATCHDATA_CLASS, "size", &["length"], size, 0);
+    globals.define_builtin(
+        MATCHDATA_CLASS,
+        builtin("named_captures", named_captures, 0).max(1),
+    );
+    globals.define_builtin(
+        MATCHDATA_CLASS,
+        builtin("size", size, 0).aliases(&["length"]),
+    );
     globals.define_builtin_func(MATCHDATA_CLASS, "regexp", regexp_, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "string", string_, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "pre_match", pre_match, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "post_match", post_match, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "offset", offset, 1);
     globals.define_builtin_func(MATCHDATA_CLASS, "names", names, 0);
-    globals.define_builtin_func_rest(MATCHDATA_CLASS, "values_at", values_at);
+    globals.define_builtin(MATCHDATA_CLASS, builtin("values_at", values_at, 0).rest());
     globals.define_builtin_func(MATCHDATA_CLASS, "deconstruct", deconstruct, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "match", match_, 1);
     globals.define_builtin_func(MATCHDATA_CLASS, "match_length", match_length, 1);
     globals.define_builtin_func(MATCHDATA_CLASS, "bytebegin", bytebegin, 1);
     globals.define_builtin_func(MATCHDATA_CLASS, "byteend", byteend, 1);
     globals.define_builtin_func(MATCHDATA_CLASS, "byteoffset", byteoffset, 1);
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         MATCHDATA_CLASS,
-        "deconstruct_keys",
-        deconstruct_keys_md,
-        1,
-        1,
-        false,
+        builtin("deconstruct_keys", deconstruct_keys_md, 1),
     );
-    globals.define_builtin_funcs(MATCHDATA_CLASS, "==", &["eql?"], eq, 1);
+    globals.define_builtin(MATCHDATA_CLASS, builtin("==", eq, 1).aliases(&["eql?"]));
     globals.define_builtin_func(MATCHDATA_CLASS, "hash", hash, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "inspect", inspect, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "to_s", to_s, 0);
