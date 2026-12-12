@@ -130,14 +130,14 @@ class Thread
     __group || ThreadGroup::Default
   end
 
-  # CRuby's Thread#to_s: `#<Thread:0xADDR[@name][ file:line] status>`.
-  # ruby/spec interpolates this into the
+  # CRuby's Thread#to_s: `#<Thread:0xADDR[@name][ file:line] status>`,
+  # the class's own name for a subclass, and the status in its detailed
+  # form (`sleep_forever`, `dead`). ruby/spec interpolates this into the
   # report_on_exception output matchers, so the `#<Thread:` prefix and
   # the status word matter.
   def to_s
-    st = status
-    st = "dead" unless st
-    s = +"#<Thread:#{format('0x%016x', object_id << 1)}"
+    st = __status_detail
+    s = +"#<#{self.class}:#{format('0x%016x', object_id << 1)}"
     name = self.name
     loc = __spawn_location
     s << "@#{name}" if name

@@ -1958,7 +1958,7 @@ pub(crate) fn push_builtin_trace(
 /// `<internal>:in 'label'` (Thread#backtrace wants the parked builtin —
 /// e.g. `TCPServer#accept` — visible), while `Kernel#caller` skips
 /// them, keeping its established output.
-pub(super) fn collect_backtrace(
+pub(crate) fn collect_backtrace(
     globals: &Globals,
     start_cfp: crate::executor::Cfp,
     level: usize,

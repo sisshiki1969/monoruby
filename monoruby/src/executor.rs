@@ -438,6 +438,13 @@ pub struct Executor {
     /// reference, and nothing else a callee can reach says which
     /// instruction of the frame is running.
     const_read_site: Option<ConstSiteId>,
+    /// The `&obj` block argument whose conversion is running, innermost,
+    /// as the frame that wrote it and the instruction's pc. A warning
+    /// the conversion protocol raises (a one-parameter `respond_to?`,
+    /// #2446) reports that line: like a constant reference, the
+    /// conversion runs before the call it feeds stores a pc anywhere a
+    /// callee can read it.
+    block_arg_site: Option<(Lfp, BytecodePtr)>,
     /// How many times a constant reference has fallen back to
     /// `const_missing` on this thread (`ruby_vm_const_missing_count`). A
     /// resolution during which it moved is not cached.
@@ -633,6 +640,7 @@ impl std::default::Default for Executor {
             autoload_require: false,
             feature_encoding: None,
             const_read_site: None,
+            block_arg_site: None,
             const_missing_count: 0,
             hook_sites: Vec::new(),
             temp_stack: vec![],
@@ -6512,6 +6520,42 @@ impl Executor {
             "no implicit conversion of {} into Proc",
             obj.get_real_class_name(&globals.store)
         )))
+    }
+
+    /// [`Self::block_arg_to_proc_in`] for the `&obj` written at *pc* of
+    /// the running frame, which a warning raised on the way reports as
+    /// its location ([`Self::block_arg_location`]).
+    pub(crate) fn block_arg_to_proc_at(
+        &mut self,
+        globals: &mut Globals,
+        obj: Value,
+        set: RefinementSetId,
+        pc: BytecodePtr,
+    ) -> Result<Proc> {
+        let outer = self.block_arg_site.replace((self.cfp().lfp(), pc));
+        let res = self.block_arg_to_proc_in(globals, obj, set);
+        self.block_arg_site = outer;
+        res
+    }
+
+    /// The `file:line` of the `&obj` whose conversion the running frame
+    /// is in the middle of, if it is one ([`Self::block_arg_to_proc_at`]).
+    pub(crate) fn block_arg_location(&self, globals: &Globals) -> Option<String> {
+        let (lfp, pc) = self.block_arg_site?;
+        if self.cfp().lfp() != lfp {
+            return None;
+        }
+        let iseq_id = globals.store[lfp.func_id()].is_iseq()?;
+        let info = &globals.store[iseq_id];
+        if !info.contains_pc(pc) {
+            return None;
+        }
+        let loc = &info.sourcemap[info.get_pc_index(Some(pc)).to_usize()];
+        Some(format!(
+            "{}:{}",
+            info.sourceinfo.file_name(),
+            info.sourceinfo.get_line(loc)
+        ))
     }
 
     /// The block of the frame `lfp`, a method some levels out from the

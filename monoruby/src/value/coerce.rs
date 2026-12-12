@@ -875,8 +875,9 @@ pub(crate) fn check_funcall_args(
     let mut respond: i8 = -1;
     // 1. A user-redefined respond_to? vetoes the whole probe.
     if let Some(fid) = user_fid(globals, respond_to, OBJECT_CLASS) {
+        let argc = respond_to_probe_argc(vm, globals, recv, fid, name)?;
         let responds = vm
-            .invoke_func_inner(globals, fid, recv, &probe_args, None, None)?
+            .invoke_func_inner(globals, fid, recv, &probe_args[..argc], None, None)?
             .as_bool();
         if !responds {
             return Ok(None);
@@ -935,6 +936,67 @@ pub(crate) fn check_funcall_args(
         }
         Err(err) => Err(err),
     }
+}
+
+/// How many arguments the conversion protocol hands a user-defined
+/// `respond_to?` (*fid*) when it asks about *name* — CRuby's
+/// `vm_respond_to(..., priv = TRUE)`: by the method's arity, `2`
+/// (`name, include_all = true`) unless it takes exactly one, the
+/// deprecated signature, which is asked with the name alone after a
+/// warning. An arity above 2 is an `ArgumentError`.
+fn respond_to_probe_argc(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    fid: FuncId,
+    name: IdentId,
+) -> Result<usize> {
+    match globals.store[fid].arity() {
+        1 => {
+            warn_one_param_respond_to(vm, globals, recv, fid, name)?;
+            Ok(1)
+        }
+        n if n > 2 => Err(MonorubyErr::argumenterr(format!(
+            "respond_to? must accept 1 or 2 arguments (requires {n})"
+        ))),
+        _ => Ok(2),
+    }
+}
+
+/// CRuby's deprecation warning for a `respond_to?` (*rt_fid*) that takes
+/// one parameter, asked by `rb_check_funcall` whether *recv* answers to
+/// *name*: `C#respond_to?(:name) uses the deprecated method signature,
+/// which takes one parameter`, the receiver itself (through `to_s`) and
+/// `.` in place of `C#` when it has a singleton class, and a second line
+/// pointing at the definition. Nothing is built, and so no `to_s` is
+/// called, unless `Warning[:deprecated]` is on.
+pub(crate) fn warn_one_param_respond_to(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    rt_fid: FuncId,
+    name: IdentId,
+) -> Result<()> {
+    if !globals.warning_category_enabled(crate::globals::WarningCategory::Deprecated) {
+        return Ok(());
+    }
+    let class = recv.class();
+    let desc = if globals.store[class].get_module().is_singleton().is_some() {
+        let s = vm.invoke_method_inner(globals, IdentId::TO_S, recv, &[], None, None)?;
+        format!("{}.", s.to_s(&globals.store))
+    } else {
+        format!("{}#", class.get_name(&globals.store))
+    };
+    let msg = format!(
+        "{desc}respond_to?(:{}) uses the deprecated method signature, which takes one parameter",
+        name.get_name()
+    );
+    let detail = crate::builtins::method_source_path_line(&globals.store, rt_fid)
+        .map(|(path, line)| format!("{path}:{line}: warning: respond_to? is defined here"));
+    // At the `&obj` being converted, when that is what asks; otherwise
+    // the Ruby frame running (the call site of a builtin).
+    let at = vm.block_arg_location(globals);
+    crate::value::warn_deprecated_here(vm, globals, &msg, detail, at)
 }
 
 /// CRuby's `do_coerce(&x, &y, err)`: `y.coerce(x)`, asked with

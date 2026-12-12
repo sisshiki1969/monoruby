@@ -2308,7 +2308,7 @@ pub(crate) fn emit_chilled_literal_mutation_warning(
 /// `Warning[:deprecated]` and a `Warning.warn` override all apply
 /// (#2441).
 ///
-fn warn_deprecated_here(
+pub(crate) fn warn_deprecated_here(
     vm: &mut Executor,
     globals: &mut Globals,
     msg: &str,

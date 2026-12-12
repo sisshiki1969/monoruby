@@ -561,9 +561,9 @@ Ruby `Thread` 1 つにカーネルスレッド 1 つを割り当てる。
 ### 12.3 park / unpark
 
 ```
-park(cur, state, fds, deadline):        // GVL を持って呼ぶ
+park(cur, state, fds, deadline, deadly): // GVL を持って呼ぶ
   state / park_indefinite / resume_exec を記録; main なら main_exec を publish
-  fds も deadline も無い park なら deadlock 検査(12.4)
+  deadly で fds も deadline も無い park なら deadlock 検査(12.4)
   release(GVL)
   poll([wake_fd] + fds, timeout)
   acquire(GVL)                          // ここから書き手は居ない
@@ -591,10 +591,24 @@ unpark し、起きた側は stream が閉じているのを見て `IOError`(CRu
 
 ### 12.4 デッドロック検出と停止
 
-スケジューラループは無いので **park の入口で** 判定する: 自分が deadline も fd も無い park に入ろうと
-していて、他の生存スレッドがすべて同じ状態(`park_indefinite`)なら
+スケジューラループは無いので **park の入口で** 判定する: 自分が deadline も fd も無い
+"deadly" な park に入ろうとしていて、他の生存スレッドがすべて同じ状態(`park_indefinite`)なら
 `fatal "No live threads left. Deadlock?"`。main 自身なら即 `Err`、他スレッドなら
-main の `pending` に `Raise(fatal)` を積んで unpark する。判定は park の入口だけ
+main の `pending` に `Raise(fatal)` を積んで unpark する。deadly なのは CRuby の
+`rb_thread_sleep_deadly`(`SLEEP_DEADLOCKABLE`)に当たる待ち — `Thread.stop`、
+`Thread.__stop` の上の `Queue#pop` / `Mutex#lock` / `ConditionVariable#wait`、
+期限なしの `#join` — だけで、期限なしの `Kernel#sleep` は CRuby の
+`rb_thread_sleep_forever` と同じく数えない(シグナルで起こされるのを待つ待ちなので、
+`Thread.new { sleep }.join` はデッドロックにならず待ち続ける、#2476)。
+`Thread#inspect` はこの `park_indefinite` なスレッドを `sleep_forever` と表示する
+(`Thread#status` は `"sleep"` のまま、#2477)。
+
+メッセージの後ろには CRuby の `debug_deadlock_check` と同じ形のダンプが付く(#2314):
+生存スレッド数と sleep 数、検出したスレッドと main の control block のアドレス、
+続いて main から順に各スレッドの `inspect`、`rb_thread_t:`(`ThreadInner` のアドレス)、
+`native:`(カーネルスレッド id)、`int:0`、そのスレッドを `#join` で待つスレッド
+(`depended by:`)、バックトレース。CRuby が Mutex 待ちのスレッドに付ける
+` mutex:N cond:N` は出さない(Mutex は Ruby で、待ちはただの park)。判定は park の入口だけ
 なので、待っている間に他のスレッドが死んで残りが全員 park 中になっても起きない —
 CRuby も同じ(`rb_check_deadlock` は `sleep_forever` の入口でしか呼ばれない)。
 GVL 待ちや `without_gvl` 中のスレッドは `Runnable` なのでデッドロックではない。

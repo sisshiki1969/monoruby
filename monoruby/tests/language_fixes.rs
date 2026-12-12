@@ -1354,6 +1354,42 @@ fn break_from_a_proc_called_in_its_defining_frame_is_rescued_in_the_block() {
 }
 
 #[test]
+fn block_pass_one_parameter_respond_to_warns() {
+    // #2446: the conversion protocol asks a user `respond_to?` by its
+    // arity: one parameter is asked with the name alone after a
+    // deprecation warning (at the converting line), more than two is
+    // an ArgumentError, anything else gets `name, true`.
+    run_test_once(
+        r##"
+        require "stringio"
+        def cap; $stderr = StringIO.new; yield; s = $stderr.string; $stderr = STDERR; s; end
+        class C2446; def respond_to?(m) = true; end
+        class D2446; def respond_to?(a, b, c) = true; end
+        class E2446; def respond_to?(*a) = ($args = a; true); end
+        class F2446; def respond_to?() = true; end
+        o = Object.new
+        def o.to_s = "OBJ"
+        def o.respond_to?(m) = false
+        rel = ->(s, line) { s.lines.map { |l| l.sub(/\A.*?:(\d+): warning: /) { "#{$1.to_i - line}: " } } }
+        r = []
+        Warning[:deprecated] = true
+        s = cap { r << ([1].map(&C2446.new) rescue $!.inspect) }; line = __LINE__
+        r << rel.(s, line)
+        s = cap { r << (("a" + C2446.new) rescue $!.inspect) }; line = __LINE__
+        r << rel.(s, line)
+        s = cap { r << ([1].map(&o) rescue $!.inspect) }; line = __LINE__
+        r << rel.(s, line)
+        r << ([1].map(&D2446.new) rescue $!.inspect)
+        r << ([1].map(&E2446.new) rescue $!.inspect) << $args
+        r << ([1].map(&F2446.new) rescue $!.inspect)
+        Warning[:deprecated] = false
+        r << cap { r << ([1].map(&C2446.new) rescue $!.inspect) }
+        r
+        "##,
+    );
+}
+
+#[test]
 fn defined_method_one_parameter_respond_to_warns() {
     // The deprecated one-parameter `respond_to?`: warned about (naming
     // `Class#` or, for a singleton method, the receiver's `to_s` + `.`)
