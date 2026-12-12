@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-57c04973.js";
+            window.path_to_searchindex_js = "searchindex-1ab016ba.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -1795,7 +1795,7 @@ codegen/arch/aarch64/           aarch64 backend: same structure, mirrored file l
 </code></pre>
 <p>Everything above machine-code emission is shared. The arch-neutral dispatcher lowers each <code>AsmInst</code> either into arch-neutral <strong>LIR</strong> (<code>LInst</code>), which each architecture encodes with its own <code>encode_linst</code>, or by calling a per-arch emission helper (<code>emit_*</code>, <code>guard_class</code> / <code>a64_guard_class</code>, <code>integer_binop</code> / <code>a64_integer_binop</code>, …). Both are selected by <code>cfg(target_arch)</code>, with no dynamic dispatch. Machine code is emitted with the <a href="https://github.com/sisshiki1969/monoasm">monoasm</a> dynamic assembler, which provides both <code>monoasm!</code> (x86-64) and <code>monoasm_arm64!</code> DSLs. See <a href="#unified-low-level-ir-lir">Unified low-level IR</a>.</p>
 <h2 id="full-coverage"><a class="header" href="#full-coverage">Full coverage</a></h2>
-<p>Every <code>AsmInst</code> and every side exit is lowered on aarch64. Displacements that fit are folded into <code>ldur</code>/<code>stur</code>/scaled <code>ldr</code>/<code>str</code>, and larger frame/field/sp offsets are <strong>materialized through reserved scratch registers</strong> (<code>x9</code>/<code>x10</code>). The <code>bool</code> “decline” return still present in some lowering signatures is vestigial: it is always <code>true</code>.</p>
+<p>Every <code>AsmInst</code> and every side exit is lowered on aarch64. Displacements that fit are folded into <code>ldur</code>/<code>stur</code>/scaled <code>ldr</code>/<code>str</code>, and larger frame/field/sp offsets are <strong>materialized through reserved scratch registers</strong> (<code>x9</code>/<code>x10</code>). No lowering function returns a “decline” signal.</p>
 <h2 id="register-mapping"><a class="header" href="#register-mapping">Register mapping</a></h2>
 <div class="table-wrapper">
 <table>
@@ -2885,14 +2885,13 @@ four</em> specialized variants (<code>GuardClassVersionSpecialized</code>,
 <code>GuardConstVersionSpecialized</code>, <code>RecompileDeoptSpecialized</code>,
 <code>SetArgumentsForwarded</code>); its wildcard arm is <code>unreachable!()</code>.</li>
 </ol>
-<h3 id="the-bool-return-is-vestigial"><a class="header" href="#the-bool-return-is-vestigial">The <code>bool</code> return is vestigial</a></h3>
-<p><code>compile_asmir</code> and many emission helpers return a <code>bool</code>, once the “decline
-this compile” signal. <strong>Both backends always return <code>true</code></strong>: aarch64
-lowers everything too — large frame / field / sp offsets are materialized
-through scratch registers, and the <code>...</code>-forwarding deferral is lowered
-there as well (<code>a64_set_arguments_forwarded_deferred</code>). The driver chain
-(<code>gen_asm</code> / <code>gen_machine_code</code> / <code>jit_compile</code>) does not act on the result;
-the <code>bool</code> stays only because changing the signatures to <code>()</code> is churn.</p>
+<h3 id="no-decline-return"><a class="header" href="#no-decline-return">No “decline” return</a></h3>
+<p><code>compile_asmir</code> and the emission helpers once returned a <code>bool</code>, the
+“decline this compile” signal. Both backends lower everything — on aarch64
+large frame / field / sp offsets are materialized through scratch
+registers, and the <code>...</code>-forwarding deferral is lowered there as well
+(<code>a64_set_arguments_forwarded_deferred</code>) — so the <code>bool</code> was always <code>true</code>
+and nothing acted on it. It was removed in 2026-12; they return <code>()</code>.</p>
 <hr>
 <h2 id="2-asminst-coverage--full-on-both-arches"><a class="header" href="#2-asminst-coverage--full-on-both-arches">2. AsmInst coverage — full on both arches</a></h2>
 <p>Every <code>AsmInst</code> variant is lowered on both arches, almost all through the
@@ -3069,7 +3068,7 @@ range). x86 has no such limit.</li>
 <blockquote>
 <p>x86-64 and aarch64 share the entire AsmIR front-end <em>and</em> full AsmInst
 coverage — aarch64 lowers everything (large immediates via scratch
-registers), so the <code>bool</code> bail return is vestigial. What remains is
+registers), so no compile is ever declined. What remains is
 non-coverage: different <strong>code-installation</strong> mechanisms (branch patching
 vs indirect slots) and <strong>cold-code placement</strong> (page 1 vs in-stream
 islands, which buys aarch64 the <code>as_pure_deopt</code> collapse), and aarch64’s <strong>branch-range</strong>

@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-57c04973.js";
+            window.path_to_searchindex_js = "searchindex-1ab016ba.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -187,7 +187,7 @@ codegen/arch/aarch64/           aarch64 backend: same structure, mirrored file l
 </code></pre>
 <p>Everything above machine-code emission is shared. The arch-neutral dispatcher lowers each <code>AsmInst</code> either into arch-neutral <strong>LIR</strong> (<code>LInst</code>), which each architecture encodes with its own <code>encode_linst</code>, or by calling a per-arch emission helper (<code>emit_*</code>, <code>guard_class</code> / <code>a64_guard_class</code>, <code>integer_binop</code> / <code>a64_integer_binop</code>, …). Both are selected by <code>cfg(target_arch)</code>, with no dynamic dispatch. Machine code is emitted with the <a href="https://github.com/sisshiki1969/monoasm">monoasm</a> dynamic assembler, which provides both <code>monoasm!</code> (x86-64) and <code>monoasm_arm64!</code> DSLs. See <a href="design/lir.html">Unified low-level IR</a>.</p>
 <h2 id="full-coverage"><a class="header" href="#full-coverage">Full coverage</a></h2>
-<p>Every <code>AsmInst</code> and every side exit is lowered on aarch64. Displacements that fit are folded into <code>ldur</code>/<code>stur</code>/scaled <code>ldr</code>/<code>str</code>, and larger frame/field/sp offsets are <strong>materialized through reserved scratch registers</strong> (<code>x9</code>/<code>x10</code>). The <code>bool</code> “decline” return still present in some lowering signatures is vestigial: it is always <code>true</code>.</p>
+<p>Every <code>AsmInst</code> and every side exit is lowered on aarch64. Displacements that fit are folded into <code>ldur</code>/<code>stur</code>/scaled <code>ldr</code>/<code>str</code>, and larger frame/field/sp offsets are <strong>materialized through reserved scratch registers</strong> (<code>x9</code>/<code>x10</code>). No lowering function returns a “decline” signal.</p>
 <h2 id="register-mapping"><a class="header" href="#register-mapping">Register mapping</a></h2>
 <div class="table-wrapper">
 <table>
