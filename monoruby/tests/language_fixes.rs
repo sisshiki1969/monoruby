@@ -702,6 +702,45 @@ fn module_def_in_class_eval_block_uses_def_site_lexical_scope() {
 }
 
 #[test]
+fn accessor_reached_through_forwarding_calls_the_wrapper() {
+    // `delegate` (ActiveSupport) makes `def name(...) = target.name(...)`;
+    // when `name` is an attr/Struct reader, the hot site has a splat, a
+    // `**` and a block argument. Such a site calls the accessor's wrapper
+    // (it used to deopt on every call); the wrapper binds the arguments
+    // as the VM does, so an empty forward reads the ivar and a non-empty
+    // one raises ArgumentError.
+    run_test(
+        r#"
+        class FwdR
+          attr_reader :options
+          attr_writer :w
+          def initialize = @options = {a: 1}
+          def get_w = @w
+        end
+        FwdS = Struct.new(:x, :y)
+        class FwdD
+          def initialize(r, s) = (@r = r; @s = s)
+          def options(...) = @r.options(...)
+          def opts2(*a, **k, &b) = @r.options(*a, **k, &b)
+          def sx(*a, **k, &b) = @s.x(*a, **k, &b)
+          def blk = @r.options { 1 }
+          def bad(*a) = @r.options(*a)
+        end
+        r = FwdR.new
+        s = FwdS.new(1, 2)
+        d = FwdD.new(r, s)
+        res = [d.options, d.opts2, d.blk, d.sx]
+        res << (d.bad(1) rescue $!.message)
+        res << (d.opts2(1, 2) rescue $!.message)
+        res << (d.sx(1) rescue $!.message)
+        res << (d.opts2(k: 1) rescue $!.message)
+        res << d.opts2 { :ignored }
+        res
+        "#,
+    );
+}
+
+#[test]
 fn accessor_called_with_wrong_arity_does_not_abort_jit() {
     // A callsite that resolves to an attr_reader/attr_writer but does not
     // have the canonical accessor shape (extra argument, block, ...) is a
