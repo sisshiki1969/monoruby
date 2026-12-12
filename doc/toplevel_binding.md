@@ -113,8 +113,8 @@ source never mentions the constant — yields the empty binding.
 | Lazy constant slot | `ConstStateKind::LazyToplevelBinding`, `globals/store/class/constants.rs` |
 | Registration at startup | `Executor::init`, `executor.rs` |
 | First-read hook | `Executor::get_constant`, `executor/constants.rs` |
-| Building the binding | `Executor::materialize_toplevel_binding`, `executor.rs` |
-| Fast path + static scan | `Executor::try_exec_main_script_plain`, `executor.rs` |
+| Building the binding | `Executor::materialize_toplevel_binding`, `executor/script.rs` |
+| Fast path + static scan | `Executor::try_exec_main_script_plain`, `executor/script.rs` |
 | Binding path (unchanged) | `Globals::compile_main_script_binding`, `globals.rs` |
 | `<main>` backtrace label | `Store::func_description_for`, `globals/store.rs` (keyed by the recorded main-script `FuncId`, since a plain main body is otherwise indistinguishable from a required file's toplevel) |
 | Tests | `monoruby/tests/main_script.rs` |
