@@ -11,12 +11,17 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store[SYMBOL_CLASS].clear_alloc_func();
     globals.define_builtin_class_func(SYMBOL_CLASS, "all_symbols", all_symbols, 0);
     globals.define_builtin_func(SYMBOL_CLASS, "<=>", cmp, 1);
-    globals.define_builtin_inline_func(SYMBOL_CLASS, "===", eq, inline_gen2!(symbol_eq), 1);
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("===", eq, 1).inline(inline_gen2!(symbol_eq)),
+    );
     // No `Symbol#!=`, as in CRuby: `sym != x` is `BasicObject#!=`, whose
     // inline generator (`object_ne`) compares the two words while `==`
     // still resolves to this builtin.
-    let eq_fid =
-        globals.define_builtin_inline_func(SYMBOL_CLASS, "==", eq, inline_gen2!(symbol_eq), 1);
+    let eq_fid = globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("==", eq, 1).inline(inline_gen2!(symbol_eq)),
+    );
     globals.store.set_symbol_eq_fid(eq_fid);
     globals.define_builtin_func(SYMBOL_CLASS, "to_s", sym_to_s, 0);
     globals.define_builtin_func(SYMBOL_CLASS, "name", sym_name, 0);
@@ -32,26 +37,44 @@ pub(super) fn init(globals: &mut Globals) {
     // the same reason). `current_lep` skips native frames, so delegating
     // to the `String#…` builtin from here writes `$~` to the caller.
     globals.define_builtin_func(SYMBOL_CLASS, "=~", sym_match_op, 1);
-    globals.define_builtin_funcs_with(SYMBOL_CLASS, "[]", &["slice"], sym_aref, 1, 2, false);
-    globals.define_builtin_func_with(SYMBOL_CLASS, "match", sym_match, 1, 2, false);
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("[]", sym_aref, 1).max(2).aliases(&["slice"]),
+    );
+    globals.define_builtin(SYMBOL_CLASS, builtin("match", sym_match, 1).max(2));
     // The rest of the String-like methods. They are native for a
     // different reason: CRuby runs them on the Symbol's own name
     // (`rb_sym2str`), so a program that redefines `Symbol#to_s` does not
     // change what `:a.upcase` or `:a.size` answer (#1929) — which a
     // `to_s.upcase.to_sym` in Ruby cannot promise.
-    globals.define_builtin_func_with(SYMBOL_CLASS, "match?", sym_match_p, 1, 2, false);
-    globals.define_builtin_funcs(SYMBOL_CLASS, "length", &["size"], sym_length, 0);
+    globals.define_builtin(SYMBOL_CLASS, builtin("match?", sym_match_p, 1).max(2));
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("length", sym_length, 0).aliases(&["size"]),
+    );
     globals.define_builtin_func(SYMBOL_CLASS, "empty?", sym_empty, 0);
     globals.define_builtin_func(SYMBOL_CLASS, "encoding", sym_encoding, 0);
-    globals.define_builtin_func_rest(SYMBOL_CLASS, "upcase", sym_upcase);
-    globals.define_builtin_func_rest(SYMBOL_CLASS, "downcase", sym_downcase);
-    globals.define_builtin_func_rest(SYMBOL_CLASS, "capitalize", sym_capitalize);
-    globals.define_builtin_func_rest(SYMBOL_CLASS, "swapcase", sym_swapcase);
-    globals.define_builtin_funcs(SYMBOL_CLASS, "succ", &["next"], sym_succ, 0);
+    globals.define_builtin(SYMBOL_CLASS, builtin("upcase", sym_upcase, 0).rest());
+    globals.define_builtin(SYMBOL_CLASS, builtin("downcase", sym_downcase, 0).rest());
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("capitalize", sym_capitalize, 0).rest(),
+    );
+    globals.define_builtin(SYMBOL_CLASS, builtin("swapcase", sym_swapcase, 0).rest());
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("succ", sym_succ, 0).aliases(&["next"]),
+    );
     globals.define_builtin_func(SYMBOL_CLASS, "casecmp", sym_casecmp, 1);
     globals.define_builtin_func(SYMBOL_CLASS, "casecmp?", sym_casecmp_p, 1);
-    globals.define_builtin_func_variadic(SYMBOL_CLASS, "start_with?", sym_start_with, 0);
-    globals.define_builtin_func_variadic(SYMBOL_CLASS, "end_with?", sym_end_with, 0);
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("start_with?", sym_start_with, 0).variadic(),
+    );
+    globals.define_builtin(
+        SYMBOL_CLASS,
+        builtin("end_with?", sym_end_with, 0).variadic(),
+    );
     // Symbol.new is undefined (raises NoMethodError). Insert the undef
     // tombstone directly: `Class#new` is now the Ruby trampoline defined
     // later by startup.rb, so there is no `new` to look up yet — but the

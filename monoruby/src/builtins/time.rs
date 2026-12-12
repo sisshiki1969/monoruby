@@ -225,70 +225,61 @@ pub(super) fn init(globals: &mut Globals) {
     // then dispatch `#initialize`. Routing through the one true dispatch
     // path keeps subclass-overridden `initialize` (positional *and*
     // keyword arguments) working.
-    globals.define_private_builtin_func_with_kw(
+    globals.define_builtin(
         TIME_CLASS,
-        "initialize",
-        time_initialize,
-        0,
-        7,
-        false,
-        &["in", "precision"],
-        false,
+        builtin("initialize", time_initialize, 0)
+            .max(7)
+            .kw(&["in", "precision"])
+            .private(),
     );
-    globals.define_builtin_class_funcs_with(TIME_CLASS, "local", &[], time_local, 1, 10, false);
-    globals.define_builtin_class_funcs_with(TIME_CLASS, "utc", &[], time_gm, 1, 10, false);
+    globals.define_builtin(
+        TIME_CLASS,
+        builtin("local", time_local, 1).max(10).class_method(),
+    );
+    globals.define_builtin(
+        TIME_CLASS,
+        builtin("utc", time_gm, 1).max(10).class_method(),
+    );
     // `Time.mktime` / `.gm` are `rb_define_alias`es of `.local` / `.utc`.
     let time_meta = globals.store.get_metaclass(TIME_CLASS).id();
     globals.define_builtin_alias(time_meta, "mktime", "local");
     globals.define_builtin_alias(time_meta, "gm", "utc");
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         TIME_CLASS,
-        "now",
-        time_now,
-        0,
-        7,
-        false,
-        &["in"],
-        false,
+        builtin("now", time_now, 0)
+            .max(7)
+            .kw(&["in"])
+            .class_method(),
     );
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         TIME_CLASS,
-        "at",
-        time_at,
-        1,
-        3,
-        false,
-        &["in"],
-        false,
+        builtin("at", time_at, 1).max(3).kw(&["in"]).class_method(),
     );
     globals.store[TIME_CLASS].set_alloc_func(time_alloc_func);
 
-    globals.define_builtin_funcs(TIME_CLASS, "gmtime", &["utc"], gmtime, 0);
-    globals.define_builtin_funcs(TIME_CLASS, "gmt?", &["utc?"], gmt_, 0);
+    globals.define_builtin(TIME_CLASS, builtin("gmtime", gmtime, 0).aliases(&["utc"]));
+    globals.define_builtin(TIME_CLASS, builtin("gmt?", gmt_, 0).aliases(&["utc?"]));
     globals.define_builtin_func(TIME_CLASS, "inspect", inspect, 0);
-    globals.define_builtin_func_with(TIME_CLASS, "localtime", localtime, 0, 1, false);
+    globals.define_builtin(TIME_CLASS, builtin("localtime", localtime, 0).max(1));
     globals.define_builtin_func(TIME_CLASS, "strftime", strftime, 1);
     globals.define_builtin_func(TIME_CLASS, "to_s", to_s, 0);
     globals.define_builtin_func(TIME_CLASS, "year", year, 0);
-    globals.define_builtin_funcs(TIME_CLASS, "month", &["mon"], month, 0);
-    globals.define_builtin_funcs(TIME_CLASS, "day", &["mday"], day, 0);
+    globals.define_builtin(TIME_CLASS, builtin("month", month, 0).aliases(&["mon"]));
+    globals.define_builtin(TIME_CLASS, builtin("day", day, 0).aliases(&["mday"]));
     globals.define_builtin_func(TIME_CLASS, "yday", yday, 0);
     globals.define_builtin_func(TIME_CLASS, "wday", wday, 0);
     globals.define_builtin_func(TIME_CLASS, "hour", hour, 0);
     globals.define_builtin_func(TIME_CLASS, "min", min_, 0);
     globals.define_builtin_func(TIME_CLASS, "sec", sec_, 0);
-    globals.define_builtin_funcs(TIME_CLASS, "usec", &["tv_usec"], usec, 0);
-    globals.define_builtin_funcs(TIME_CLASS, "nsec", &["tv_nsec"], nsec, 0);
+    globals.define_builtin(TIME_CLASS, builtin("usec", usec, 0).aliases(&["tv_usec"]));
+    globals.define_builtin(TIME_CLASS, builtin("nsec", nsec, 0).aliases(&["tv_nsec"]));
     globals.define_builtin_func(TIME_CLASS, "subsec", subsec, 0);
-    globals.define_builtin_funcs(TIME_CLASS, "to_i", &["tv_sec"], to_i, 0);
+    globals.define_builtin(TIME_CLASS, builtin("to_i", to_i, 0).aliases(&["tv_sec"]));
     globals.define_builtin_func(TIME_CLASS, "to_f", to_f, 0);
     globals.define_builtin_func(TIME_CLASS, "to_r", to_r, 0);
-    globals.define_builtin_funcs(
+    globals.define_builtin(
         TIME_CLASS,
-        "utc_offset",
-        &["gmt_offset", "gmtoff"],
-        utc_offset,
-        0,
+        builtin("utc_offset", utc_offset, 0).aliases(&["gmt_offset", "gmtoff"]),
     );
     globals.define_builtin_func(TIME_CLASS, "-", sub, 1);
     globals.define_builtin_func(TIME_CLASS, "+", add, 1);
@@ -307,29 +298,25 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(TIME_CLASS, "thursday?", thursday_q, 0);
     globals.define_builtin_func(TIME_CLASS, "friday?", friday_q, 0);
     globals.define_builtin_func(TIME_CLASS, "saturday?", saturday_q, 0);
-    globals.define_builtin_funcs(TIME_CLASS, "dst?", &["isdst"], dst_q, 0);
+    globals.define_builtin(TIME_CLASS, builtin("dst?", dst_q, 0).aliases(&["isdst"]));
     globals.define_builtin_func(TIME_CLASS, "zone", zone, 0);
-    globals.define_builtin_funcs(TIME_CLASS, "getutc", &["getgm"], getutc, 0);
-    globals.define_builtin_func_with(TIME_CLASS, "getlocal", getlocal, 0, 1, false);
+    globals.define_builtin(TIME_CLASS, builtin("getutc", getutc, 0).aliases(&["getgm"]));
+    globals.define_builtin(TIME_CLASS, builtin("getlocal", getlocal, 0).max(1));
     globals.define_builtin_func(TIME_CLASS, "to_a", to_a, 0);
-    globals.define_builtin_func_with(TIME_CLASS, "xmlschema", iso8601, 0, 1, false);
+    globals.define_builtin(TIME_CLASS, builtin("xmlschema", iso8601, 0).max(1));
     globals.define_builtin_alias(TIME_CLASS, "iso8601", "xmlschema");
     globals.define_builtin_func(TIME_CLASS, "asctime", asctime, 0);
     globals.define_builtin_func(TIME_CLASS, "ctime", asctime, 0);
-    globals.define_builtin_func_with(TIME_CLASS, "floor", floor_, 0, 1, false);
-    globals.define_builtin_func_with(TIME_CLASS, "ceil", ceil_, 0, 1, false);
-    globals.define_builtin_func_with(TIME_CLASS, "round", round_, 0, 1, false);
-    globals.define_builtin_func_with(
+    globals.define_builtin(TIME_CLASS, builtin("floor", floor_, 0).max(1));
+    globals.define_builtin(TIME_CLASS, builtin("ceil", ceil_, 0).max(1));
+    globals.define_builtin(TIME_CLASS, builtin("round", round_, 0).max(1));
+    globals.define_builtin(
         TIME_CLASS,
-        "deconstruct_keys",
-        deconstruct_keys_,
-        1,
-        1,
-        false,
+        builtin("deconstruct_keys", deconstruct_keys_, 1),
     );
     // CRuby's `Time#_dump(limit=0)` accepts the marshal recursion limit;
     // Marshal.dump passes it, so allow the optional argument (ignored).
-    globals.define_private_builtin_func_with(TIME_CLASS, "_dump", _dump, 0, 1, false);
+    globals.define_builtin(TIME_CLASS, builtin("_dump", _dump, 0).max(1).private());
     globals.define_builtin_class_func(TIME_CLASS, "_load", _load, 1);
     // Mark `_load` private at the metaclass level so
     // `Time.private_methods.include?(:_load)` is true and `Time._load(...)`

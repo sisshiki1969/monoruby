@@ -10,12 +10,9 @@ pub(super) fn init(globals: &mut Globals) {
     // `NilClass` answers `nil?` itself (`rb_true`), ahead of `Kernel#nil?`:
     // reflection sees `NilClass` as the owner. The same body and inline
     // generator as Kernel's, which compare the receiver against nil.
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         NIL_CLASS,
-        "nil?",
-        super::kernel::nil,
-        inline_gen2!(super::kernel::kernel_nil),
-        0,
+        builtin("nil?", super::kernel::nil, 0).inline(inline_gen2!(super::kernel::kernel_nil)),
     );
 }
 

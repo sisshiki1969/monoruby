@@ -15,7 +15,7 @@ pub(super) fn init(globals: &mut Globals) {
     //  - 3 args: obj + io + limit.
     // The recursion limit is accepted for API parity but not enforced
     // (cyclic structures are resolved through the object link table).
-    globals.define_builtin_module_func_with(klass, "dump", dump, 1, 3, false);
+    globals.define_builtin(klass, builtin("dump", dump, 1).max(3).module_function());
     // CRuby: Marshal.load(source, proc=nil). The optional proc is
     // called once per loaded value during traversal; ignored here
     // because the spec set that depends on the arity passes nil
@@ -24,8 +24,13 @@ pub(super) fn init(globals: &mut Globals) {
     // CRuby: Marshal.load(source, proc = nil, freeze: false). With
     // `freeze: true`, every reconstructed object (except classes and
     // modules) is frozen in place, deeply.
-    let load_fid =
-        globals.define_builtin_module_func_with_kw(klass, "load", load, 1, 2, false, &["freeze"], false);
+    let load_fid = globals.define_builtin(
+        klass,
+        builtin("load", load, 1)
+            .max(2)
+            .kw(&["freeze"])
+            .module_function(),
+    );
     // `Marshal.restore` is a true alias of `Marshal.load` (same FuncId),
     // so `Marshal.method(:restore) == Marshal.method(:load)`.
     globals.define_builtin_module_func_alias(klass, "restore", load_fid);

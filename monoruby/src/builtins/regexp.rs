@@ -6,35 +6,36 @@ use super::*;
 
 pub(crate) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("Regexp", REGEXP_CLASS, ObjTy::REGEXP);
-    globals.define_builtin_class_funcs_with_kw(
+    globals.define_builtin(
         REGEXP_CLASS,
-        "new",
-        &["compile"],
-        regexp_new,
-        1,
-        2,
-        false,
-        &[TIMEOUT_KW],
-        false,
+        builtin("new", regexp_new, 1)
+            .max(2)
+            .aliases(&["compile"])
+            .kw(&[TIMEOUT_KW])
+            .class_method(),
     );
-    globals.define_builtin_class_funcs(REGEXP_CLASS, "escape", &["quote"], regexp_escape, 1);
-    globals.define_builtin_class_func_rest(REGEXP_CLASS, "union", regexp_union);
-    globals.define_builtin_class_func_with(
+    globals.define_builtin(
         REGEXP_CLASS,
-        "last_match",
-        regexp_last_match,
-        0,
-        1,
-        false,
+        builtin("escape", regexp_escape, 1)
+            .aliases(&["quote"])
+            .class_method(),
+    );
+    globals.define_builtin(
+        REGEXP_CLASS,
+        builtin("union", regexp_union, 0).rest().class_method(),
+    );
+    globals.define_builtin(
+        REGEXP_CLASS,
+        builtin("last_match", regexp_last_match, 0)
+            .max(1)
+            .class_method(),
     );
     globals.define_builtin_class_func(REGEXP_CLASS, "try_convert", regexp_try_convert, 1);
-    globals.define_builtin_class_func_with(
+    globals.define_builtin(
         REGEXP_CLASS,
-        "linear_time?",
-        regexp_linear_time_p,
-        1,
-        2,
-        false,
+        builtin("linear_time?", regexp_linear_time_p, 1)
+            .max(2)
+            .class_method(),
     );
     // Regexp::TimeoutError < RegexpError — raised when a match runs past
     // `Regexp.timeout` / `Regexp.new(timeout:)`. Registered here rather
@@ -58,7 +59,7 @@ pub(crate) fn init(globals: &mut Globals) {
     globals.define_builtin_func(REGEXP_CLASS, "=~", regexp_match, 1);
     globals.define_builtin_func(REGEXP_CLASS, "~", regexp_tilde, 0);
     globals.define_builtin_func(REGEXP_CLASS, "===", teq, 1);
-    globals.define_builtin_funcs(REGEXP_CLASS, "==", &["eql?"], regexp_eq, 1);
+    globals.define_builtin(REGEXP_CLASS, builtin("==", regexp_eq, 1).aliases(&["eql?"]));
     globals.define_builtin_func(REGEXP_CLASS, "hash", regexp_hash, 0);
     globals.define_builtin_func(REGEXP_CLASS, "source", source, 0);
     globals.define_builtin_func(REGEXP_CLASS, "options", options, 0);
@@ -66,8 +67,8 @@ pub(crate) fn init(globals: &mut Globals) {
     globals.define_builtin_func(REGEXP_CLASS, "encoding", encoding, 0);
     globals.define_builtin_func(REGEXP_CLASS, "fixed_encoding?", fixed_encoding_p, 0);
     globals.define_builtin_func(REGEXP_CLASS, "named_captures", named_captures, 0);
-    globals.define_builtin_func_with(REGEXP_CLASS, "match?", match_, 1, 2, false);
-    globals.define_builtin_func_with(REGEXP_CLASS, "match", rmatch, 1, 2, false);
+    globals.define_builtin(REGEXP_CLASS, builtin("match?", match_, 1).max(2));
+    globals.define_builtin(REGEXP_CLASS, builtin("match", rmatch, 1).max(2));
     globals.define_builtin_func(REGEXP_CLASS, "names", names, 0);
     globals.define_builtin_func(REGEXP_CLASS, "timeout", regexp_inst_timeout, 0);
     // `Regexp#initialize` is a private method that always raises:
@@ -75,15 +76,12 @@ pub(crate) fn init(globals: &mut Globals) {
     // - `TypeError` otherwise (CRuby treats every monoruby Regexp as
     //   "already initialized" since `Regexp.new` is the sole entry
     //   point and produces a fully-built instance).
-    let init_id = globals.define_private_builtin_func_with_kw(
+    let init_id = globals.define_builtin(
         REGEXP_CLASS,
-        "initialize",
-        regexp_initialize,
-        1,
-        2,
-        false,
-        &[TIMEOUT_KW],
-        false,
+        builtin("initialize", regexp_initialize, 1)
+            .max(2)
+            .kw(&[TIMEOUT_KW])
+            .private(),
     );
     let _ = init_id;
     globals.store[REGEXP_CLASS].set_alloc_func(regexp_alloc_func);

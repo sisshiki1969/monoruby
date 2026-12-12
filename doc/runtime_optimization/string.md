@@ -326,7 +326,7 @@ JIT の `TraceIr::ConcatStr` → `AsmInst::ConcatStr` → `LInst::CallRuntime`
   （CRuby 準拠: 交渉できないエンコーディングの同一バイト列は不一致）。右辺
   が String でなく `to_str` に**応答する**なら（`store.no_to_str` で判定、
   `to_str` 自体は呼ばない）`rhs == self` を dispatch する。
-- `!=` は基本演算（`define_basic_op`）で、CRuby に `String#!=` は無いので
+- `!=` は基本演算（`BuiltinDef::basic_op`）で、CRuby に `String#!=` は無いので
   上記の逆 dispatch を含む厳密な否定になっている（右辺が `to_str` と独自
   `==` の両方を持つ場合に素のバイト比較だと乖離する）。
 - `<=>` はバイト比較に**エンコーディング序数のタイブレーク**（CRuby の

@@ -134,7 +134,10 @@ pub(super) fn init(globals: &mut Globals) {
     // through the unified `Class#allocate` path.
     globals.store[CLASS_CLASS].set_alloc_func(class_alloc_func);
     // class methods
-    globals.define_builtin_class_func_with(CLASS_CLASS, "new", class_new, 0, 1, false);
+    globals.define_builtin(
+        CLASS_CLASS,
+        builtin("new", class_new, 0).max(1).class_method(),
+    );
 
     // instance methods. The default `Class#allocate` consults the receiver
     // class's `ClassInfo.alloc_func`, raising TypeError when None.
@@ -147,12 +150,9 @@ pub(super) fn init(globals: &mut Globals) {
     // see `gen_class_allocate_inline`) instead of the native trampoline,
     // and the allocated object's class is recorded for monomorphic
     // downstream dispatch.
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         CLASS_CLASS,
-        "allocate",
-        allocate,
-        inline_gen2!(gen_class_allocate()),
-        0,
+        builtin("allocate", allocate, 0).inline(inline_gen2!(gen_class_allocate())),
     );
     // Private, non-overridable internal allocator that the Ruby
     // `Class#new` (startup.rb) calls. Users override `allocate`, not
@@ -160,12 +160,9 @@ pub(super) fn init(globals: &mut Globals) {
     // semantics while still being a Ruby trampoline. Carries the
     // inline-asm generator so the allocation inside a specialized
     // `Class#new` is emitted as a direct `call` (no native trampoline).
-    let alloc_fid = globals.define_builtin_inline_func(
+    let alloc_fid = globals.define_builtin(
         CLASS_CLASS,
-        "__builtin_allocate__",
-        allocate,
-        inline_gen2!(gen_class_allocate()),
-        0,
+        builtin("__builtin_allocate__", allocate, 0).inline(inline_gen2!(gen_class_allocate())),
     );
     globals.add_method(
         CLASS_CLASS,
@@ -195,16 +192,15 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(CLASS_CLASS, "attached_object", attached_object, 0);
     // Class#initialize is private and raises TypeError for already-initialized classes.
     // Class.allocate creates an "uninitialized" class (no superclass, no name).
-    globals.define_private_builtin_func_with(
+    globals.define_builtin(
         CLASS_CLASS,
-        "initialize",
-        class_initialize,
-        0,
-        1,
-        false,
+        builtin("initialize", class_initialize, 0).max(1).private(),
     );
     // hook method (no-op by default, overridden by startup.rb)
-    globals.define_private_builtin_func(CLASS_CLASS, "inherited", class_noop_hook, 1);
+    globals.define_builtin(
+        CLASS_CLASS,
+        builtin("inherited", class_noop_hook, 1).private(),
+    );
 
     // CRuby explicitly undefines a handful of `Module`-only methods on
     // `Class` so e.g. `Class.new.send(:append_features, …)` raises

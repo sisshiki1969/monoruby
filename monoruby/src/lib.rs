@@ -4,8 +4,8 @@
 #![feature(step_trait)]
 #![feature(coverage_attribute)]
 
-/// Wrap a JIT inline-method generator for the `define_builtin_inline_*`
-/// registrars. On x86-64 it boxes the generator. The inline asm of these
+/// Wrap a JIT inline-method generator for `BuiltinDef::inline`
+/// (`globals/method.rs`). On x86-64 it boxes the generator. The inline asm of these
 /// generators has not been ported to aarch64, so there it registers the
 /// universal `noinline_gen` instead — it declines to inline, falling back to a
 /// normal method call, without ever naming `$f`.

@@ -50,45 +50,41 @@ pub(super) fn init(globals: &mut Globals) {
         arithmetic_sequence_build,
         4,
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        "__set_origin",
-        set_origin,
-        3,
-        4,
-        false,
+        builtin("__set_origin", set_origin, 3).max(4),
     );
-    globals.define_private_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__origin", origin, 0);
-    globals.define_private_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__seq_receiver", seq_receiver, 0);
-    globals.define_private_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__cached_enum", cached_enum, 1);
-    globals.define_private_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__cache_enum", cache_enum, 2);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        "begin",
-        begin,
-        inline_gen2!(as_begin_inline),
-        0,
+        builtin("__origin", origin, 0).private(),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        "end",
-        end,
-        inline_gen2!(as_end_inline),
-        0,
+        builtin("__seq_receiver", seq_receiver, 0).private(),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        "step",
-        step,
-        inline_gen2!(as_step_inline),
-        0,
+        builtin("__cached_enum", cached_enum, 1).private(),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        "exclude_end?",
-        exclude_end,
-        inline_gen2!(as_exclude_end_inline),
-        0,
+        builtin("__cache_enum", cache_enum, 2).private(),
+    );
+    globals.define_builtin(
+        ARITHMETIC_SEQUENCE_CLASS,
+        builtin("begin", begin, 0).inline(inline_gen2!(as_begin_inline)),
+    );
+    globals.define_builtin(
+        ARITHMETIC_SEQUENCE_CLASS,
+        builtin("end", end, 0).inline(inline_gen2!(as_end_inline)),
+    );
+    globals.define_builtin(
+        ARITHMETIC_SEQUENCE_CLASS,
+        builtin("step", step, 0).inline(inline_gen2!(as_step_inline)),
+    );
+    globals.define_builtin(
+        ARITHMETIC_SEQUENCE_CLASS,
+        builtin("exclude_end?", exclude_end, 0).inline(inline_gen2!(as_exclude_end_inline)),
     );
     // `each` is intentionally NOT registered here — it's defined in
     // `builtins/arithmetic_sequence.rb` (Ruby) so monoruby's JIT can
@@ -96,8 +92,8 @@ pub(super) fn init(globals: &mut Globals) {
     // discussion in PR comments.
     globals.define_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "size", size, 0);
     globals.define_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__float_step", float_step, 0);
-    globals.define_builtin_func_with(ARITHMETIC_SEQUENCE_CLASS, "first", first, 0, 1, false);
-    globals.define_builtin_func_with(ARITHMETIC_SEQUENCE_CLASS, "last", last, 0, 1, false);
+    globals.define_builtin(ARITHMETIC_SEQUENCE_CLASS, builtin("first", first, 0).max(1));
+    globals.define_builtin(ARITHMETIC_SEQUENCE_CLASS, builtin("last", last, 0).max(1));
     // `Array#[]` with a sequence as its index. Not a method of the class in
     // CRuby, hence the internal name.
     globals.define_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__slice_array", index_op, 1);

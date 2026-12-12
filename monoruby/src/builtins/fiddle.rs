@@ -1383,28 +1383,29 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(fiddle, "___closure_free", fiddle_closure_free, 1);
     // Prepared calls: build the CIF once, then invoke with the arguments
     // passed positionally (no Array, no per-call ffi_prep_cif).
-    globals.define_builtin_module_func_with(fiddle, "___prepare", fiddle_prepare, 3, 4, false);
-    globals.define_builtin_module_func_with(
+    globals.define_builtin(
         fiddle,
-        "___invoke",
-        fiddle_invoke,
-        1,
-        1 + PREPARED_INLINE_ARGS,
-        false,
+        builtin("___prepare", fiddle_prepare, 3)
+            .max(4)
+            .module_function(),
     );
-    globals.define_builtin_module_inline_func(
+    globals.define_builtin(
         fiddle,
-        "___read",
-        fiddle_read,
-        inline_gen2!(fiddle_read_inline),
-        2,
+        builtin("___invoke", fiddle_invoke, 1)
+            .max(1 + PREPARED_INLINE_ARGS)
+            .module_function(),
     );
-    globals.define_builtin_module_inline_func(
+    globals.define_builtin(
         fiddle,
-        "___write",
-        fiddle_write,
-        inline_gen2!(fiddle_write_inline),
-        3,
+        builtin("___read", fiddle_read, 2)
+            .module_function()
+            .inline(inline_gen2!(fiddle_read_inline)),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin("___write", fiddle_write, 3)
+            .module_function()
+            .inline(inline_gen2!(fiddle_write_inline)),
     );
     globals.define_builtin_module_func(fiddle, "___read_string", fiddle_read_string, 1);
     globals.define_builtin_module_func(fiddle, "___read_bytes", fiddle_read_bytes, 2);
@@ -1415,9 +1416,19 @@ pub(super) fn init(globals: &mut Globals) {
     // dlopen / dlsym / malloc (implementations live in kernel.rs, but they
     // belong to the same primitive set, so expose them here too — a facade
     // then needs no namespace other than `Fiddle`).
-    globals.define_builtin_module_func_with(fiddle, "___dlopen", kernel::dlopen, 1, 2, false);
+    globals.define_builtin(
+        fiddle,
+        builtin("___dlopen", kernel::dlopen, 1)
+            .max(2)
+            .module_function(),
+    );
     globals.define_builtin_module_func(fiddle, "___dlsym", kernel::dlsym, 2);
-    globals.define_builtin_module_func_with(fiddle, "___malloc", kernel::malloc, 1, 2, false);
+    globals.define_builtin(
+        fiddle,
+        builtin("___malloc", kernel::malloc, 1)
+            .max(2)
+            .module_function(),
+    );
 
     // SIZEOF constants for x86-64 Linux
     for (name, size) in [

@@ -32,33 +32,47 @@ pub(super) fn init(globals: &mut Globals) {
     // through the singleton chain, and so does monoruby. The
     // File-specific copy that used to live here silently ignored
     // `mode:` / `external_encoding:` and never consumed a `BOM|` mark.
-    globals.define_builtin_class_func_with(file, "binread", file_binread, 1, 3, false);
+    globals.define_builtin(
+        file,
+        builtin("binread", file_binread, 1).max(3).class_method(),
+    );
 
     // IO class methods that share semantics with File.* class methods.
     // (IO.write / IO.binwrite live in builtins/io.rb.)
-    globals.define_builtin_class_func_with(IO_CLASS, "binread", file_binread, 1, 3, false);
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("binread", file_binread, 1).max(3).class_method(),
+    );
     globals.define_builtin_class_func(IO_CLASS, "try_convert", io_try_convert, 1);
-    globals.define_builtin_class_func_rest(file, "join", file_join);
-    globals.define_builtin_class_func_with(file, "expand_path", file_expand_path, 1, 2, false);
-    globals.define_builtin_class_func_with(file, "dirname", file_dirname, 1, 2, false);
-    globals.define_builtin_class_func_with(file, "basename", file_basename, 1, 2, false);
+    globals.define_builtin(file, builtin("join", file_join, 0).rest().class_method());
+    globals.define_builtin(
+        file,
+        builtin("expand_path", file_expand_path, 1)
+            .max(2)
+            .class_method(),
+    );
+    globals.define_builtin(
+        file,
+        builtin("dirname", file_dirname, 1).max(2).class_method(),
+    );
+    globals.define_builtin(
+        file,
+        builtin("basename", file_basename, 1).max(2).class_method(),
+    );
     globals.define_builtin_class_func(file, "extname", file_extname, 1);
     globals.define_builtin_class_func(file, "path", file_path, 1);
-    globals.define_builtin_class_func_with(file, "realpath", realpath, 1, 2, false);
+    globals.define_builtin(file, builtin("realpath", realpath, 1).max(2).class_method());
     // `File.new` / `File.open` are `IO.new` / `IO.open` (builtins/io.rb),
     // as in CRuby: allocate + `initialize`. The options arrive as one
     // `**opts` Hash rather than as named keyword slots: those two reach
     // this through a `(...)` forward, which the JIT binds without a
     // generic re-parse only for a callee that declares no keyword names.
-    globals.define_private_builtin_func_with_kw(
+    globals.define_builtin(
         file,
-        "initialize",
-        file_initialize,
-        1,
-        3,
-        false,
-        &[],
-        true,
+        builtin("initialize", file_initialize, 1)
+            .max(3)
+            .kw_rest()
+            .private(),
     );
 
     globals.define_builtin_class_func(file, "directory?", directory_, 1);
@@ -92,19 +106,36 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(file, "writable_real?", writable_, 1);
     globals.define_builtin_module_func(file_test, "writable_real?", writable_, 1);
 
-    globals.define_builtin_func_rest(file, "write", write);
+    globals.define_builtin(file, builtin("write", write, 0).rest());
     globals.define_builtin_func(file, "size", size, 0);
     globals.define_builtin_func(file, "truncate", file_truncate_instance, 1);
     globals.define_builtin_func(file, "flock", flock_, 1);
 
-    globals.define_builtin_class_func_with(file, "umask", umask, 0, 1, false);
-    globals.define_builtin_class_funcs_with(file, "fnmatch", &["fnmatch?"], fnmatch, 2, 3, false);
-    globals.define_builtin_class_func_with(file, "absolute_path", absolute_path, 1, 2, false);
+    globals.define_builtin(file, builtin("umask", umask, 0).max(1).class_method());
+    globals.define_builtin(
+        file,
+        builtin("fnmatch", fnmatch, 2)
+            .max(3)
+            .aliases(&["fnmatch?"])
+            .class_method(),
+    );
+    globals.define_builtin(
+        file,
+        builtin("absolute_path", absolute_path, 1)
+            .max(2)
+            .class_method(),
+    );
     globals.define_builtin_class_func(file, "absolute_path?", absolute_path_, 1);
     globals.define_builtin_class_func(file, "split", file_split, 1);
-    globals.define_builtin_class_funcs_rest(file, "delete", &["unlink"], delete);
-    globals.define_builtin_class_func_rest(file, "chmod", chmod);
-    globals.define_builtin_class_func_rest(file, "lchmod", lchmod);
+    globals.define_builtin(
+        file,
+        builtin("delete", delete, 0)
+            .aliases(&["unlink"])
+            .rest()
+            .class_method(),
+    );
+    globals.define_builtin(file, builtin("chmod", chmod, 0).rest().class_method());
+    globals.define_builtin(file, builtin("lchmod", lchmod, 0).rest().class_method());
     globals.define_builtin_class_func(file, "symlink", file_symlink, 2);
     // `File.readlines` is `IO.readlines` (builtins/io.rs), inherited.
 
@@ -153,16 +184,27 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(file, "link", file_link, 2);
     globals.define_builtin_class_func(file, "rename", file_rename, 2);
     globals.define_builtin_class_func(file, "truncate", file_truncate, 2);
-    globals.define_builtin_class_func_with(file, "realdirpath", file_realdirpath, 1, 2, false);
+    globals.define_builtin(
+        file,
+        builtin("realdirpath", file_realdirpath, 1)
+            .max(2)
+            .class_method(),
+    );
 
     globals.define_builtin_class_func(file, "identical?", identical_, 2);
     globals.define_builtin_module_func(file_test, "identical?", identical_, 2);
 
-    globals.define_builtin_class_func_rest(file, "utime", utime);
-    globals.define_builtin_class_func_rest(file, "lutime", lutime);
-    globals.define_builtin_class_func_rest(file, "chown", file_chown);
-    globals.define_builtin_class_func_rest(file, "lchown", file_lchown);
-    globals.define_builtin_class_func_with(file, "mkfifo", file_mkfifo, 1, 2, false);
+    globals.define_builtin(file, builtin("utime", utime, 0).rest().class_method());
+    globals.define_builtin(file, builtin("lutime", lutime, 0).rest().class_method());
+    globals.define_builtin(file, builtin("chown", file_chown, 0).rest().class_method());
+    globals.define_builtin(
+        file,
+        builtin("lchown", file_lchown, 0).rest().class_method(),
+    );
+    globals.define_builtin(
+        file,
+        builtin("mkfifo", file_mkfifo, 1).max(2).class_method(),
+    );
 
     globals.define_builtin_class_func(file, "atime", file_atime, 1);
     globals.define_builtin_class_func(file, "mtime", file_mtime, 1);
@@ -184,11 +226,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(file, "stat", file_instance_stat, 0);
     globals.define_builtin_func(file, "lstat", file_instance_lstat, 0);
 
-    globals.define_builtin_singleton_func(
+    globals.define_builtin_singleton(
         globals.get_load_path(),
-        "resolve_feature_path",
-        resolve_feature_path,
-        1,
+        builtin("resolve_feature_path", resolve_feature_path, 1),
     );
 }
 

@@ -10,141 +10,154 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("IO", IO_CLASS, ObjTy::IO);
     // `IO.new` and `IO.open` are Ruby (builtins/io.rb): allocate, then
     // dispatch `initialize`, as Class#new does it.
-    globals.define_private_builtin_func_with_kw(
+    globals.define_builtin(
         IO_CLASS,
-        "initialize",
-        io_initialize,
-        1,
-        2,
-        false,
-        &[],
-        true,
+        builtin("initialize", io_initialize, 1)
+            .max(2)
+            .kw_rest()
+            .private(),
     );
     globals.store[IO_CLASS].set_alloc_func(io_alloc_func);
     globals.define_builtin_func(IO_CLASS, "<<", shl, 1);
-    globals.define_builtin_func_with(IO_CLASS, "puts", puts, 0, 0, true);
-    globals.define_builtin_func_with(IO_CLASS, "print", print, 0, 0, true);
-    globals.define_builtin_func_rest(IO_CLASS, "printf", printf);
+    globals.define_builtin(IO_CLASS, builtin("puts", puts, 0).rest());
+    globals.define_builtin(IO_CLASS, builtin("print", print, 0).rest());
+    globals.define_builtin(IO_CLASS, builtin("printf", printf, 0).rest());
     globals.define_builtin_func(IO_CLASS, "flush", flush, 0);
     globals.define_builtin_func(IO_CLASS, "inspect", io_inspect, 0);
-    globals.define_builtin_func_with_kw(IO_CLASS, "gets", gets, 0, 2, false, &["chomp"], true);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         IO_CLASS,
-        "readline",
-        readline,
-        0,
-        2,
-        false,
-        &["chomp"],
-        true,
+        builtin("gets", gets, 0).max(2).kw(&["chomp"]).kw_rest(),
     );
-    globals.define_builtin_funcs(IO_CLASS, "isatty", &["tty?"], isatty, 0);
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("readline", readline, 0)
+            .max(2)
+            .kw(&["chomp"])
+            .kw_rest(),
+    );
+    globals.define_builtin(IO_CLASS, builtin("isatty", isatty, 0).aliases(&["tty?"]));
     globals.define_builtin_func(IO_CLASS, "close", close, 0);
     globals.define_builtin_func(IO_CLASS, "close_write", close_write, 0);
     globals.define_builtin_func(IO_CLASS, "close_read", close_read, 0);
     globals.define_builtin_func(IO_CLASS, "closed?", closed_, 0);
     globals.define_builtin_func(IO_CLASS, "sync", io_sync, 0);
     globals.define_builtin_func(IO_CLASS, "sync=", assign_sync, 1);
-    globals.define_builtin_func_with(IO_CLASS, "seek", seek, 1, 2, false);
-    globals.define_builtin_func_with(IO_CLASS, "read", read, 0, 2, false);
+    globals.define_builtin(IO_CLASS, builtin("seek", seek, 1).max(2));
+    globals.define_builtin(IO_CLASS, builtin("read", read, 0).max(2));
     // `IO.read(path, length = nil, offset = 0, **opts)`: the options are
     // keywords only, so a fourth positional Hash is an ArgumentError.
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         IO_CLASS,
-        "read",
-        io_class_read,
-        1,
-        3,
-        false,
-        super::file::OPEN_KW,
-        true,
+        builtin("read", io_class_read, 1)
+            .max(3)
+            .kw(super::file::OPEN_KW)
+            .kw_rest()
+            .class_method(),
     );
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         IO_CLASS,
-        "readlines",
-        io_class_readlines,
-        1,
-        3,
-        false,
-        &[],
-        true,
+        builtin("readlines", io_class_readlines, 1)
+            .max(3)
+            .kw_rest()
+            .class_method(),
     );
-    globals.define_builtin_class_func_with(IO_CLASS, "sysopen", io_sysopen, 1, 3, false);
-    globals.define_builtin_class_func_with(IO_CLASS, "pipe", io_pipe, 0, 3, false);
-    globals.define_builtin_class_func_rest(IO_CLASS, "popen", io_popen);
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("sysopen", io_sysopen, 1).max(3).class_method(),
+    );
+    globals.define_builtin(IO_CLASS, builtin("pipe", io_pipe, 0).max(3).class_method());
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("popen", io_popen, 0).rest().class_method(),
+    );
     globals.define_builtin_func(IO_CLASS, "pid", io_pid, 0);
     globals.define_builtin_func(IO_CLASS, "fileno", io_fileno, 0);
     globals.define_builtin_alias(IO_CLASS, "to_i", "fileno");
-    globals.define_builtin_func_with(IO_CLASS, "fcntl", io_fcntl, 1, 2, false);
-    globals.define_builtin_func_with(IO_CLASS, "ioctl", io_ioctl, 1, 2, false);
+    globals.define_builtin(IO_CLASS, builtin("fcntl", io_fcntl, 1).max(2));
+    globals.define_builtin(IO_CLASS, builtin("ioctl", io_ioctl, 1).max(2));
     globals.define_builtin_func(IO_CLASS, "initialize_copy", io_initialize_copy, 1);
-    globals.define_builtin_func_with_kw(IO_CLASS, "reopen", io_reopen, 1, 2, false, &[], true);
+    globals.define_builtin(IO_CLASS, builtin("reopen", io_reopen, 1).max(2).kw_rest());
     globals.define_builtin_func(IO_CLASS, "to_io", io_to_io, 0);
-    globals.define_builtin_func_with(IO_CLASS, "write", io_write_method, 0, 0, true);
-    globals.define_builtin_func_with(IO_CLASS, "syswrite", io_syswrite, 1, 1, false);
-    globals.define_builtin_func_with(IO_CLASS, "pread", io_pread, 2, 3, false);
+    globals.define_builtin(IO_CLASS, builtin("write", io_write_method, 0).rest());
+    globals.define_builtin(IO_CLASS, builtin("syswrite", io_syswrite, 1));
+    globals.define_builtin(IO_CLASS, builtin("pread", io_pread, 2).max(3));
     globals.define_builtin_func(IO_CLASS, "pwrite", io_pwrite, 2);
-    globals.define_builtin_func_with(IO_CLASS, "sysread", io_sysread, 1, 2, false);
-    globals.define_builtin_func_with(IO_CLASS, "readpartial", io_readpartial, 1, 2, false);
-    globals.define_builtin_func_with_kw(
-        IO_CLASS, "read_nonblock", io_read_nonblock, 1, 2, false, &["exception"], false,
-    );
-    globals.define_builtin_func_with_kw(
-        IO_CLASS, "write_nonblock", io_write_nonblock, 1, 1, false, &["exception"], false,
-    );
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(IO_CLASS, builtin("sysread", io_sysread, 1).max(2));
+    globals.define_builtin(IO_CLASS, builtin("readpartial", io_readpartial, 1).max(2));
+    globals.define_builtin(
         IO_CLASS,
-        "readlines",
-        io_readlines,
-        0,
-        2,
-        false,
-        &["chomp"],
-        true,
+        builtin("read_nonblock", io_read_nonblock, 1)
+            .max(2)
+            .kw(&["exception"]),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("write_nonblock", io_write_nonblock, 1).kw(&["exception"]),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("readlines", io_readlines, 0)
+            .max(2)
+            .kw(&["chomp"])
+            .kw_rest(),
     );
     globals.define_builtin_func(IO_CLASS, "binmode", io_binmode, 0);
     globals.define_builtin_func(IO_CLASS, "binmode?", io_binmode_, 0);
     globals.define_builtin_func(IO_CLASS, "autoclose=", io_autoclose_set, 1);
     globals.define_builtin_func(IO_CLASS, "autoclose?", io_autoclose_, 0);
-    globals.define_builtin_func_with(IO_CLASS, "advise", io_advise, 1, 3, false);
-    globals.define_builtin_funcs(IO_CLASS, "pos", &["tell"], io_pos, 0);
+    globals.define_builtin(IO_CLASS, builtin("advise", io_advise, 1).max(3));
+    globals.define_builtin(IO_CLASS, builtin("pos", io_pos, 0).aliases(&["tell"]));
     globals.define_builtin_func(IO_CLASS, "pos=", io_pos_set, 1);
     globals.define_builtin_func(IO_CLASS, "rewind", io_rewind, 0);
-    globals.define_builtin_funcs(IO_CLASS, "eof?", &["eof"], io_eof_, 0);
+    globals.define_builtin(IO_CLASS, builtin("eof?", io_eof_, 0).aliases(&["eof"]));
     globals.define_builtin_func(IO_CLASS, "getbyte", io_getbyte, 0);
     globals.define_builtin_func(IO_CLASS, "getc", io_getc, 0);
     globals.define_builtin_func(IO_CLASS, "ungetc", io_ungetc, 1);
     globals.define_builtin_func(IO_CLASS, "ungetbyte", io_ungetbyte, 1);
-    globals.define_builtin_func_with(IO_CLASS, "sysseek", io_sysseek, 1, 2, false);
+    globals.define_builtin(IO_CLASS, builtin("sysseek", io_sysseek, 1).max(2));
     globals.define_builtin_func(IO_CLASS, "lineno", io_lineno, 0);
     globals.define_builtin_func(IO_CLASS, "lineno=", io_lineno_set, 1);
-    globals.define_builtin_funcs(IO_CLASS, "path", &["to_path"], io_path, 0);
+    globals.define_builtin(IO_CLASS, builtin("path", io_path, 0).aliases(&["to_path"]));
     globals.define_builtin_func(IO_CLASS, "fsync", io_fsync, 0);
     globals.define_builtin_func(IO_CLASS, "fdatasync", io_fdatasync, 0);
     globals.define_builtin_func(IO_CLASS, "close_on_exec?", io_close_on_exec_, 0);
     globals.define_builtin_func(IO_CLASS, "close_on_exec=", io_close_on_exec_set, 1);
-    globals.define_builtin_class_func_with(IO_CLASS, "select", io_select, 1, 4, false);
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         IO_CLASS,
-        "foreach",
-        io_foreach,
-        1,
-        3,
-        false,
-        &[],
-        true,
+        builtin("select", io_select, 1).max(4).class_method(),
     );
-    globals.define_builtin_class_func_with(IO_CLASS, "copy_stream", io_copy_stream, 2, 4, false);
-    globals.define_builtin_func_with(IO_CLASS, "set_encoding", set_encoding, 1, 3, false);
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("foreach", io_foreach, 1)
+            .max(3)
+            .kw_rest()
+            .class_method(),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("copy_stream", io_copy_stream, 2)
+            .max(4)
+            .class_method(),
+    );
+    globals.define_builtin(IO_CLASS, builtin("set_encoding", set_encoding, 1).max(3));
     globals.define_builtin_func(IO_CLASS, "set_encoding_by_bom", set_encoding_by_bom, 0);
     globals.define_builtin_func(IO_CLASS, "external_encoding", external_encoding, 0);
     globals.define_builtin_func(IO_CLASS, "internal_encoding", internal_encoding, 0);
-    globals.define_builtin_func_rest(IO_CLASS, "wait", io_wait);
+    globals.define_builtin(IO_CLASS, builtin("wait", io_wait, 0).rest());
     globals.define_builtin_func(IO_CLASS, "timeout", io_timeout, 0);
     globals.define_builtin_func(IO_CLASS, "timeout=", io_set_timeout, 1);
-    globals.define_builtin_func_with(IO_CLASS, "wait_readable", io_wait_readable, 0, 1, false);
-    globals.define_builtin_func_with(IO_CLASS, "wait_writable", io_wait_writable, 0, 1, false);
-    globals.define_builtin_func_with(IO_CLASS, "wait_priority", io_wait_priority, 0, 1, false);
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("wait_readable", io_wait_readable, 0).max(1),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("wait_writable", io_wait_writable, 0).max(1),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin("wait_priority", io_wait_priority, 0).max(1),
+    );
     // IO::READABLE / WRITABLE / PRIORITY event masks (same values as POSIX
     // POLLIN / POLLOUT / POLLPRI; these are the constants ruby/spec's
     // `library/io-wait` expects).

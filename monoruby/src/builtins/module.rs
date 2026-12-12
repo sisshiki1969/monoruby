@@ -11,49 +11,38 @@ pub(super) fn init(globals: &mut Globals) {
     // and reinstalls its own alloc_func in `class.rs::init`.
     globals.store[MODULE_CLASS].clear_alloc_func();
     // class methods
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         MODULE_CLASS,
-        "new",
-        module_new,
-        0,
-        0,
-        true,
-        &[],
-        true,
+        builtin("new", module_new, 0)
+            .rest()
+            .kw_rest()
+            .class_method(),
     );
     // Default `Module#initialize`: yields to the block. Private, so it's
     // only callable via Module.new/allocate+initialize. Subclasses of
     // Module (e.g. AcceptsMultiparameterTime in ActiveModel) override
     // this; `module_new` above invokes whichever `initialize` is in
     // effect for the receiver class.
-    globals.define_private_builtin_func_with_kw(
+    globals.define_builtin(
         MODULE_CLASS,
-        "initialize",
-        module_initialize,
-        0,
-        0,
-        true,
-        &[],
-        true,
+        builtin("initialize", module_initialize, 0)
+            .rest()
+            .kw_rest()
+            .private(),
     );
     globals.define_builtin_class_func(MODULE_CLASS, "nesting", module_nesting, 0);
-    globals.define_builtin_class_func_with(
+    globals.define_builtin(
         MODULE_CLASS,
-        "constants",
-        module_class_constants,
-        0,
-        1,
-        false,
+        builtin("constants", module_class_constants, 0)
+            .max(1)
+            .class_method(),
     );
 
     // instance methods
     // Two modules are equal only when they are the same object.
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         MODULE_CLASS,
-        "==",
-        eq,
-        inline_gen2!(super::symbol::symbol_eq),
-        1,
+        builtin("==", eq, 1).inline(inline_gen2!(super::symbol::symbol_eq)),
     );
     globals.define_builtin_func(MODULE_CLASS, "===", teq, 1);
     globals.define_builtin_func(MODULE_CLASS, "<", lt, 1);
@@ -62,14 +51,23 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(MODULE_CLASS, ">=", ge, 1);
     globals.define_builtin_func(MODULE_CLASS, "singleton_class?", singleton_class_, 0);
     globals.define_builtin_func(MODULE_CLASS, "alias_method", alias_method, 2);
-    globals.define_private_builtin_func(MODULE_CLASS, "__define_twin", define_twin, 2);
-    globals.define_private_builtin_func(MODULE_CLASS, "__block_arity", block_arity, 3);
-    globals.define_builtin_func_rest(MODULE_CLASS, "attr", attr);
-    globals.define_builtin_func_rest(MODULE_CLASS, "attr_accessor", attr_accessor);
-    globals.define_builtin_func_rest(MODULE_CLASS, "attr_reader", attr_reader);
-    globals.define_builtin_func_rest(MODULE_CLASS, "attr_writer", attr_writer);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("__define_twin", define_twin, 2).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("__block_arity", block_arity, 3).private(),
+    );
+    globals.define_builtin(MODULE_CLASS, builtin("attr", attr, 0).rest());
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("attr_accessor", attr_accessor, 0).rest(),
+    );
+    globals.define_builtin(MODULE_CLASS, builtin("attr_reader", attr_reader, 0).rest());
+    globals.define_builtin(MODULE_CLASS, builtin("attr_writer", attr_writer, 0).rest());
     globals.define_builtin_func(MODULE_CLASS, "autoload", autoload, 2);
-    globals.define_builtin_func_with(MODULE_CLASS, "autoload?", autoload_query, 1, 2, false);
+    globals.define_builtin(MODULE_CLASS, builtin("autoload?", autoload_query, 1).max(2));
     // Registered as a rest-arg builtin so that the dispatch layer
     // doesn't pre-format the arity error with monoruby's default
     // "expected 0..3"; the function does its own arity check below
@@ -84,80 +82,65 @@ pub(super) fn init(globals: &mut Globals) {
         ("class_exec", class_exec),
         ("module_exec", class_exec),
     ] {
-        globals.define_builtin_funcs_with_effect(
+        globals.define_builtin(
             MODULE_CLASS,
-            name,
-            &[],
-            func,
-            0,
-            0,
-            true,
-            Effect::EVAL,
+            builtin(name, func, 0).rest().effect(Effect::EVAL),
         );
     }
     globals.define_builtin_func(MODULE_CLASS, "ancestors", ancestors, 0);
     globals.define_builtin_func(MODULE_CLASS, "subclasses", subclasses, 0);
-    globals.define_builtin_func_with(MODULE_CLASS, "const_defined?", const_defined, 1, 2, false);
-    globals.define_builtin_func_with(MODULE_CLASS, "const_get", const_get, 1, 2, false);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("const_defined?", const_defined, 1).max(2),
+    );
+    globals.define_builtin(MODULE_CLASS, builtin("const_get", const_get, 1).max(2));
     globals.define_builtin_func(MODULE_CLASS, "const_missing", const_missing, 1);
     globals.define_builtin_func(MODULE_CLASS, "const_set", const_set, 2);
-    globals.define_private_builtin_func(MODULE_CLASS, "remove_const", remove_const, 1);
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         MODULE_CLASS,
-        "const_source_location",
-        const_source_location,
-        1,
-        2,
-        false,
+        builtin("remove_const", remove_const, 1).private(),
     );
-    globals.define_builtin_func_with(MODULE_CLASS, "constants", constants, 0, 1, false);
-    globals.define_builtin_funcs_with_effect(
+    globals.define_builtin(
         MODULE_CLASS,
-        "define_method",
-        &[],
-        define_method,
-        1,
-        2,
-        false,
-        Effect::CAPTURE,
+        builtin("const_source_location", const_source_location, 1).max(2),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(MODULE_CLASS, builtin("constants", constants, 0).max(1));
+    globals.define_builtin(
         MODULE_CLASS,
-        "instance_methods",
-        instance_methods,
-        0,
-        1,
-        false,
+        builtin("define_method", define_method, 1)
+            .max(2)
+            .effect(Effect::CAPTURE),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         MODULE_CLASS,
-        "private_instance_methods",
-        private_instance_methods,
-        0,
-        1,
-        false,
+        builtin("instance_methods", instance_methods, 0).max(1),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         MODULE_CLASS,
-        "protected_instance_methods",
-        protected_instance_methods,
-        0,
-        1,
-        false,
+        builtin("private_instance_methods", private_instance_methods, 0).max(1),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         MODULE_CLASS,
-        "public_instance_methods",
-        public_instance_methods,
-        0,
-        1,
-        false,
+        builtin("protected_instance_methods", protected_instance_methods, 0).max(1),
     );
-    globals.define_builtin_func_rest(MODULE_CLASS, "include", include);
-    globals.define_private_builtin_func(MODULE_CLASS, "append_features", append_features, 1);
-    globals.define_private_builtin_func(MODULE_CLASS, "extend_object", extend_object, 1);
-    globals.define_builtin_func_rest(MODULE_CLASS, "prepend", prepend);
-    globals.define_private_builtin_func(MODULE_CLASS, "prepend_features", prepend_features, 1);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("public_instance_methods", public_instance_methods, 0).max(1),
+    );
+    globals.define_builtin(MODULE_CLASS, builtin("include", include, 0).rest());
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("append_features", append_features, 1).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("extend_object", extend_object, 1).private(),
+    );
+    globals.define_builtin(MODULE_CLASS, builtin("prepend", prepend, 0).rest());
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("prepend_features", prepend_features, 1).private(),
+    );
     globals.define_builtin_func(
         MODULE_CLASS,
         "undefined_instance_methods",
@@ -173,35 +156,38 @@ pub(super) fn init(globals: &mut Globals) {
         public_instance_method,
         1,
     );
-    globals.define_builtin_func_rest(MODULE_CLASS, "remove_method", remove_method);
-    globals.define_builtin_func_rest(MODULE_CLASS, "undef_method", undef_method);
-    globals.define_builtin_func_with(MODULE_CLASS, "method_defined?", method_defined, 1, 2, false);
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         MODULE_CLASS,
-        "private_method_defined?",
-        private_method_defined,
-        1,
-        2,
-        false,
+        builtin("remove_method", remove_method, 0).rest(),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         MODULE_CLASS,
-        "public_method_defined?",
-        public_method_defined,
-        1,
-        2,
-        false,
+        builtin("undef_method", undef_method, 0).rest(),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         MODULE_CLASS,
-        "protected_method_defined?",
-        protected_method_defined,
-        1,
-        2,
-        false,
+        builtin("method_defined?", method_defined, 1).max(2),
     );
-    globals.define_builtin_func_rest(MODULE_CLASS, "private_class_method", private_class_method);
-    globals.define_builtin_func_rest(MODULE_CLASS, "public_class_method", public_class_method);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("private_method_defined?", private_method_defined, 1).max(2),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("public_method_defined?", public_method_defined, 1).max(2),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("protected_method_defined?", protected_method_defined, 1).max(2),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("private_class_method", private_class_method, 0).rest(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("public_class_method", public_class_method, 0).rest(),
+    );
     globals.define_builtin_func(MODULE_CLASS, "class_variable_set", class_variable_set, 2);
     globals.define_builtin_func(MODULE_CLASS, "class_variable_get", class_variable_get, 1);
     globals.define_builtin_func(
@@ -216,23 +202,51 @@ pub(super) fn init(globals: &mut Globals) {
         remove_class_variable,
         1,
     );
-    globals.define_builtin_func_with(MODULE_CLASS, "class_variables", class_variables, 0, 1, false);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("class_variables", class_variables, 0).max(1),
+    );
     globals.define_builtin_func(MODULE_CLASS, "included_modules", included_modules, 0);
-    globals.define_builtin_func_rest(MODULE_CLASS, "public_constant", public_constant);
-    globals.define_builtin_func_rest(MODULE_CLASS, "private_constant", private_constant);
-    globals.define_builtin_func_rest(MODULE_CLASS, "deprecate_constant", deprecate_constant);
-    globals.define_private_builtin_func_rest(MODULE_CLASS, "ruby2_keywords", ruby2_keywords);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("public_constant", public_constant, 0).rest(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("private_constant", private_constant, 0).rest(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("deprecate_constant", deprecate_constant, 0).rest(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("ruby2_keywords", ruby2_keywords, 0)
+            .rest()
+            .private(),
+    );
     globals.define_builtin_func(MODULE_CLASS, "to_s", tos, 0);
     globals.define_builtin_alias(MODULE_CLASS, "inspect", "to_s");
     globals.define_builtin_func(MODULE_CLASS, "name", name, 0);
     globals.define_builtin_func(MODULE_CLASS, "set_temporary_name", set_temporary_name, 1);
     // private methods
-    globals.define_private_builtin_func_rest(MODULE_CLASS, "module_function", module_function);
-    globals.define_private_builtin_func_rest(MODULE_CLASS, "private", private);
-    globals.define_private_builtin_func_rest(MODULE_CLASS, "protected", protected);
-    globals.define_private_builtin_func_rest(MODULE_CLASS, "public", public);
-    globals.define_private_builtin_func(MODULE_CLASS, "using", using, 1);
-    globals.define_private_builtin_func(MODULE_CLASS, "refine", refine, 1);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("module_function", module_function, 0)
+            .rest()
+            .private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("private", private, 0).rest().private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("protected", protected, 0).rest().private(),
+    );
+    globals.define_builtin(MODULE_CLASS, builtin("public", public, 0).rest().private());
+    globals.define_builtin(MODULE_CLASS, builtin("using", using, 1).private());
+    globals.define_builtin(MODULE_CLASS, builtin("refine", refine, 1).private());
     globals.define_builtin_func(MODULE_CLASS, "refinements", refinements, 0);
     globals.define_builtin_class_func(MODULE_CLASS, "used_refinements", used_refinements, 0);
     globals.define_builtin_class_func(MODULE_CLASS, "used_modules", used_modules, 0);
@@ -246,12 +260,9 @@ pub(super) fn init(globals: &mut Globals) {
         ObjTy::MODULE,
     );
     globals.define_builtin_func(REFINEMENT_CLASS, "target", refinement_target, 0);
-    globals.define_builtin_funcs(
+    globals.define_builtin(
         REFINEMENT_CLASS,
-        "to_s",
-        &["inspect"],
-        refinement_tos,
-        0,
+        builtin("to_s", refinement_tos, 0).aliases(&["inspect"]),
     );
     // A refinement is not a mixin: CRuby undefines the hooks that would
     // let one be included / extended, and makes `include` / `prepend`
@@ -259,17 +270,47 @@ pub(super) fn init(globals: &mut Globals) {
     for m in ["append_features", "prepend_features", "extend_object"] {
         let _ = globals.undef_method_for_class(REFINEMENT_CLASS, IdentId::get_id(m));
     }
-    globals.define_builtin_func_rest(REFINEMENT_CLASS, "include", refinement_include);
-    globals.define_builtin_func_rest(REFINEMENT_CLASS, "prepend", refinement_include);
-    globals.define_builtin_func_rest(REFINEMENT_CLASS, "import_methods", import_methods);
+    globals.define_builtin(
+        REFINEMENT_CLASS,
+        builtin("include", refinement_include, 0).rest(),
+    );
+    globals.define_builtin(
+        REFINEMENT_CLASS,
+        builtin("prepend", refinement_include, 0).rest(),
+    );
+    globals.define_builtin(
+        REFINEMENT_CLASS,
+        builtin("import_methods", import_methods, 0).rest(),
+    );
     // hook methods (no-op by default, overridden by startup.rb)
-    globals.define_private_builtin_func(MODULE_CLASS, "method_added", module_noop_hook, 1);
-    globals.define_private_builtin_func(MODULE_CLASS, "method_removed", module_noop_hook, 1);
-    globals.define_private_builtin_func(MODULE_CLASS, "method_undefined", module_noop_hook, 1);
-    globals.define_private_builtin_func(MODULE_CLASS, "included", module_noop_hook, 1);
-    globals.define_private_builtin_func(MODULE_CLASS, "prepended", module_noop_hook, 1);
-    globals.define_private_builtin_func(MODULE_CLASS, "extended", module_noop_hook, 1);
-    globals.define_private_builtin_func(MODULE_CLASS, "const_added", module_noop_hook, 1);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("method_added", module_noop_hook, 1).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("method_removed", module_noop_hook, 1).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("method_undefined", module_noop_hook, 1).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("included", module_noop_hook, 1).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("prepended", module_noop_hook, 1).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("extended", module_noop_hook, 1).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin("const_added", module_noop_hook, 1).private(),
+    );
 }
 
 /// No-op hook for method_added/removed/undefined, included/prepended/extended, const_added.

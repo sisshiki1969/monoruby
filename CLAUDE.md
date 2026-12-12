@@ -1004,10 +1004,15 @@ feature have been removed — backend selection is purely by `target_arch`.
        // ...
    }
    ```
-2. Register it in `init_builtins()` (or the class initializer) using helpers like:
-   - `globals.define_builtin_func(class_id, "method_name", method_name, arity)`
-   - `globals.define_builtin_func_rest(class_id, "method_name", method_name)`
-   - `globals.define_builtin_class_func(class_id, "method_name", method_name, arity)`
+2. Register it in `init_builtins()` (or the class initializer) with
+   `globals.define_builtin(class_id, builtin("method_name", method_name, arity))`,
+   where `builtin(..)` returns a `BuiltinDef` (`globals/method.rs`) whose
+   methods say the rest: `.max(n)` (optional positionals), `.rest()`,
+   `.kw(&[..])`, `.kw_rest()`, `.aliases(&[..])`, `.private()`,
+   `.class_method()`, `.module_function()`, `.variadic()`, `.effect(e)`,
+   `.basic_op()`, `.inline(gen)`. `define_builtin_func` /
+   `define_builtin_class_func` / `define_builtin_module_func` are
+   shorthands for the plain fixed-arity case.
 
 ### State of a built-in class written in Ruby
 

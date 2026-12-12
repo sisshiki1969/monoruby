@@ -8,8 +8,8 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("Set", SET_CLASS, ObjTy::HASH);
-    globals.define_builtin_class_func_rest(SET_CLASS, "[]", set_index);
-    globals.define_builtin_class_func_rest(SET_CLASS, "new", new);
+    globals.define_builtin(SET_CLASS, builtin("[]", set_index, 0).rest().class_method());
+    globals.define_builtin(SET_CLASS, builtin("new", new, 0).rest().class_method());
     globals.store[SET_CLASS].set_alloc_func(set_alloc_func);
 
     globals.define_builtin_func(SET_CLASS, "<<", add, 1);
@@ -19,8 +19,11 @@ pub(super) fn init(globals: &mut Globals) {
     // (`rb_define_alias(rb_cSet, "===", "include?")`), which is what
     // `Method#original_name` and `#inspect` report — builtins/set.rb
     // re-declares the alias groups of this table as true aliases.
-    globals.define_builtin_funcs(SET_CLASS, "include?", &["member?", "==="], teq, 1);
-    globals.define_builtin_funcs(SET_CLASS, "size", &["length"], size, 0);
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("include?", teq, 1).aliases(&["member?", "==="]),
+    );
+    globals.define_builtin(SET_CLASS, builtin("size", size, 0).aliases(&["length"]));
     globals.define_builtin_func(SET_CLASS, "empty?", empty_, 0);
     globals.define_builtin_func(SET_CLASS, "clear", clear, 0);
     globals.define_builtin_func(SET_CLASS, "delete", delete, 1);
@@ -29,21 +32,36 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(SET_CLASS, "to_a", to_a, 0);
     // One FuncId, so that `Set#to_s` and `Set#inspect` compare equal as
     // Method objects.
-    globals.define_builtin_funcs(SET_CLASS, "inspect", &["to_s"], set_inspect, 0);
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("inspect", set_inspect, 0).aliases(&["to_s"]),
+    );
     // No `dup` / `clone` of its own, as in CRuby: `Kernel#dup` copies the
     // table (and its comparison mode) and then runs this.
-    globals.define_private_builtin_func(SET_CLASS, "initialize_copy", initialize_copy, 1);
-    globals.define_builtin_func_rest(SET_CLASS, "merge", merge);
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("initialize_copy", initialize_copy, 1).private(),
+    );
+    globals.define_builtin(SET_CLASS, builtin("merge", merge, 0).rest());
     globals.define_builtin_func(SET_CLASS, "subtract", subtract, 1);
     globals.define_builtin_func(SET_CLASS, "replace", replace, 1);
-    globals.define_builtin_funcs(SET_CLASS, "&", &["intersection"], intersection, 1);
-    globals.define_builtin_funcs(SET_CLASS, "|", &["+", "union"], union_, 1);
-    globals.define_builtin_funcs(SET_CLASS, "-", &["difference"], difference, 1);
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("&", intersection, 1).aliases(&["intersection"]),
+    );
+    globals.define_builtin(SET_CLASS, builtin("|", union_, 1).aliases(&["+", "union"]));
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("-", difference, 1).aliases(&["difference"]),
+    );
     globals.define_builtin_func(SET_CLASS, "^", symmetric_difference, 1);
     globals.define_builtin_func(SET_CLASS, "==", eq, 1);
     globals.define_builtin_func(SET_CLASS, "eql?", eq, 1);
-    globals.define_builtin_funcs(SET_CLASS, "subset?", &["<="], subset_, 1);
-    globals.define_builtin_funcs(SET_CLASS, "superset?", &[">="], superset_, 1);
+    globals.define_builtin(SET_CLASS, builtin("subset?", subset_, 1).aliases(&["<="]));
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("superset?", superset_, 1).aliases(&[">="]),
+    );
     globals.define_builtin_func(SET_CLASS, "proper_subset?", proper_subset_, 1);
     globals.define_builtin_func(SET_CLASS, "proper_superset?", proper_superset_, 1);
     globals.define_builtin_func(SET_CLASS, "<", proper_subset_, 1);
@@ -53,12 +71,18 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(SET_CLASS, "intersect?", intersect_, 1);
     globals.define_builtin_func(SET_CLASS, "delete_if", delete_if, 0);
     globals.define_builtin_func(SET_CLASS, "keep_if", keep_if, 0);
-    globals.define_builtin_funcs(SET_CLASS, "select!", &["filter!"], select_, 0);
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("select!", select_, 0).aliases(&["filter!"]),
+    );
     globals.define_builtin_func(SET_CLASS, "reject!", reject_, 0);
-    globals.define_builtin_funcs(SET_CLASS, "collect!", &["map!"], collect_, 0);
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("collect!", collect_, 0).aliases(&["map!"]),
+    );
     globals.define_builtin_func(SET_CLASS, "flatten", flatten, 0);
     globals.define_builtin_func(SET_CLASS, "flatten!", flatten_, 0);
-    globals.define_builtin_func_with(SET_CLASS, "join", join, 0, 1, false);
+    globals.define_builtin(SET_CLASS, builtin("join", join, 0).max(1));
     globals.define_builtin_func(SET_CLASS, "classify", classify, 0);
     globals.define_builtin_func(SET_CLASS, "divide", divide, 0);
     globals.define_builtin_func(SET_CLASS, "reset", reset, 0);

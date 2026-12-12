@@ -734,15 +734,12 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     // kw_rest=true so `Converter.new(src, dst, replace: …)` and
     // `**opts` deliver the options as a trailing Hash (read via
     // `get_options_hash_value`, like `String#encode`).
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         converter.id(),
-        "new",
-        converter_new,
-        2,
-        3,
-        false,
-        &[],
-        true,
+        builtin("new", converter_new, 2)
+            .max(3)
+            .kw_rest()
+            .class_method(),
     );
     globals.define_builtin_class_func(
         converter.id(),
@@ -750,15 +747,12 @@ pub(super) fn init_encoding(globals: &mut Globals) {
         converter_asciicompat_encoding,
         1,
     );
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         converter.id(),
-        "search_convpath",
-        converter_search_convpath,
-        2,
-        3,
-        false,
-        &[],
-        true,
+        builtin("search_convpath", converter_search_convpath, 2)
+            .max(3)
+            .kw_rest()
+            .class_method(),
     );
     globals.define_builtin_func(converter.id(), "convpath", converter_convpath, 0);
     globals.define_builtin_func(
@@ -793,20 +787,19 @@ pub(super) fn init_encoding(globals: &mut Globals) {
         0,
     );
     globals.define_builtin_func(converter.id(), "last_error", converter_last_error, 0);
-    globals.define_builtin_func_with(converter.id(), "putback", converter_putback, 0, 1, false);
+    globals.define_builtin(
+        converter.id(),
+        builtin("putback", converter_putback, 0).max(1),
+    );
     globals.define_builtin_func(converter.id(), "==", converter_eq, 1);
     // `primitive_convert(src, dst, dst_offset = 0, dst_bytesize = nil, opts = {})`
     // — chunked variant of `convert` that mutates `src` and `dst`
     // in place and returns a Symbol describing the outcome.
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         converter.id(),
-        "primitive_convert",
-        converter_primitive_convert,
-        2,
-        4,
-        false,
-        &[],
-        true,
+        builtin("primitive_convert", converter_primitive_convert, 2)
+            .max(4)
+            .kw_rest(),
     );
     globals.define_builtin_class_func(enc.id(), "list", enc_list, 0);
     globals.define_builtin_class_func(enc.id(), "find", enc_find, 1);
@@ -824,7 +817,7 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     // looking that name up again — `_load` itself hands the string
     // back, and Marshal (`finish_user_marshal`) resolves it, as CRuby's
     // compat loader does.
-    globals.define_builtin_func_with(enc.id(), "_dump", enc_dump, 0, 1, false);
+    globals.define_builtin(enc.id(), builtin("_dump", enc_dump, 0).max(1));
     globals.define_builtin_class_func(enc.id(), "_load", enc_load, 1);
     // Every Encoding is a frozen singleton: there is no allocator, so
     // `allocate`, `dup` and `clone` are TypeErrors (Kernel's copy
@@ -1269,8 +1262,8 @@ fn find_hash_value_for_symbol(hash: &crate::value::Hashmap, name: &str) -> Optio
 /// `**opts` of `String#encode` / `#encode!`). Returns `None` when
 /// the call site didn't pass any kwargs.
 fn get_options_hash_value(lfp: Lfp) -> Option<Value> {
-    // For builtins registered via `define_builtin_func_with_kw` with
-    // `accept_double_splat=true`, the kwarg hash sits at the trailing
+    // For builtins registered with `BuiltinDef::kw_rest` (a `**kw`
+    // parameter), the kwarg hash sits at the trailing
     // positional slot. encode has at most 2 positional args, so the
     // hash is at index <= 2.
     for i in (0..3).rev() {

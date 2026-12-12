@@ -24,18 +24,29 @@ pub(super) fn init(globals: &mut Globals) {
         .define_builtin_class_under_obj("Thread", THREAD_CLASS, ObjTy::THREAD);
     globals.store[THREAD_CLASS].set_alloc_func(thread_alloc_func);
 
-    globals.define_builtin_class_func_rest(THREAD_CLASS, "new", thread_new);
-    globals.define_builtin_func_rest(THREAD_CLASS, "initialize", thread_initialize);
-    globals.define_builtin_class_func_rest(THREAD_CLASS, "start", thread_start);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("new", thread_new, 0).rest().class_method(),
+    );
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("initialize", thread_initialize, 0).rest(),
+    );
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("start", thread_start, 0).rest().class_method(),
+    );
     // `fork` is re-pointed at `start` as a true alias in builtins/thread.rb
     // (ruby/spec checks `Thread.method(:fork) == Thread.method(:start)`).
-    globals.define_builtin_class_func_rest(THREAD_CLASS, "fork", thread_start);
-    globals.define_builtin_class_inline_func(
+    globals.define_builtin(
         THREAD_CLASS,
-        "current",
-        thread_current,
-        inline_gen2!(thread_current_gen),
-        0,
+        builtin("fork", thread_start, 0).rest().class_method(),
+    );
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("current", thread_current, 0)
+            .class_method()
+            .inline(inline_gen2!(thread_current_gen)),
     );
     globals.define_builtin_class_func(THREAD_CLASS, "main", thread_main, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "pass", thread_pass, 0);
@@ -47,10 +58,13 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(THREAD_CLASS, "ignore_deadlock", thread_ignore_deadlock, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "ignore_deadlock=", thread_set_ignore_deadlock, 1);
 
-    globals.define_builtin_func_with(THREAD_CLASS, "join", thread_join, 0, 1, false);
+    globals.define_builtin(THREAD_CLASS, builtin("join", thread_join, 0).max(1));
     globals.define_builtin_func(THREAD_CLASS, "value", thread_value, 0);
     globals.define_builtin_func(THREAD_CLASS, "status", thread_status, 0);
-    globals.define_private_builtin_func(THREAD_CLASS, "__status_detail", thread_status_detail, 0);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("__status_detail", thread_status_detail, 0).private(),
+    );
     // Raw, unsliced form; the public Thread#backtrace /
     // #backtrace_locations (argument slicing, Location wrapping) are
     // Ruby (builtins/thread.rb).
@@ -62,10 +76,19 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(THREAD_CLASS, "__wakeup_permit", thread_wakeup_permit, 0);
     globals.define_builtin_func(THREAD_CLASS, "__fiber_scheduler", thread_fiber_scheduler, 0);
     globals.define_builtin_func(THREAD_CLASS, "name", thread_name, 0);
-    globals.define_private_builtin_func(THREAD_CLASS, "__fiber_local_table", thread_fiber_local_table, 1);
-    globals.define_private_builtin_func(THREAD_CLASS, "__thread_variables", thread_thread_variables, 1);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("__fiber_local_table", thread_fiber_local_table, 1).private(),
+    );
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("__thread_variables", thread_thread_variables, 1).private(),
+    );
     globals.define_builtin_func(THREAD_CLASS, "priority", thread_priority, 0);
-    globals.define_private_builtin_func(THREAD_CLASS, "__set_priority", thread_set_priority, 1);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("__set_priority", thread_set_priority, 1).private(),
+    );
     globals.define_builtin_func(THREAD_CLASS, "__group", thread_group, 0);
     globals.define_builtin_func(THREAD_CLASS, "__group=", thread_set_group, 1);
     globals.define_builtin_func(THREAD_CLASS, "__set_name", thread_set_name, 1);
@@ -79,38 +102,36 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(THREAD_CLASS, "abort_on_exception", thread_class_abort_on_exception, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "abort_on_exception=", thread_class_set_abort_on_exception, 1);
     globals.define_builtin_func(THREAD_CLASS, "run", thread_run, 0);
-    globals.define_builtin_func_with_kw(THREAD_CLASS, "raise", thread_raise, 0, 3, false, &["cause"], true);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin("raise", thread_raise, 0)
+            .max(3)
+            .kw(&["cause"])
+            .kw_rest(),
+    );
     globals.define_builtin_func(THREAD_CLASS, "kill", thread_kill, 0);
     globals.define_builtin_func(THREAD_CLASS, "exit", thread_kill, 0);
     globals.define_builtin_func(THREAD_CLASS, "terminate", thread_kill, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "kill", thread_class_kill, 1);
     globals.define_builtin_class_func(THREAD_CLASS, "exit", thread_class_exit, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "handle_interrupt", handle_interrupt, 1);
-    globals.define_builtin_class_func_with(
+    globals.define_builtin(
         THREAD_CLASS,
-        "__uninterruptible",
-        thread_uninterruptible,
-        0,
-        1,
-        false,
+        builtin("__uninterruptible", thread_uninterruptible, 0)
+            .max(1)
+            .class_method(),
     );
     globals.define_builtin_class_func(THREAD_CLASS, "__uninterruptible_begin", thread_uninterruptible_begin, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "__uninterruptible_end", thread_uninterruptible_end, 0);
-    globals.define_builtin_class_func_with(
+    globals.define_builtin(
         THREAD_CLASS,
-        "pending_interrupt?",
-        class_pending_interrupt_p,
-        0,
-        1,
-        false,
+        builtin("pending_interrupt?", class_pending_interrupt_p, 0)
+            .max(1)
+            .class_method(),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         THREAD_CLASS,
-        "pending_interrupt?",
-        pending_interrupt_p,
-        0,
-        1,
-        false,
+        builtin("pending_interrupt?", pending_interrupt_p, 0).max(1),
     );
 }
 

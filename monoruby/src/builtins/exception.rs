@@ -35,7 +35,10 @@ pub(super) fn init(globals: &mut Globals) {
         exception_class,
     );
     let system_exit_id = system_exit.id();
-    globals.define_builtin_func_rest(system_exit_id, "initialize", system_exit_initialize);
+    globals.define_builtin(
+        system_exit_id,
+        builtin("initialize", system_exit_initialize, 0).rest(),
+    );
     globals.define_builtin_func(system_exit_id, "status", system_exit_status, 0);
     globals.define_builtin_func(system_exit_id, "success?", system_exit_success_p, 0);
 
@@ -102,15 +105,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(NAME_ERROR_CLASS, "name", nameerr_name, 0);
     // `NameError#receiver` (inherited by NoMethodError).
     globals.define_builtin_func(NAME_ERROR_CLASS, "receiver", exc_receiver, 0);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         NAME_ERROR_CLASS,
-        "initialize",
-        nameerr_initialize,
-        0,
-        3,
-        false,
-        &["receiver"],
-        false,
+        builtin("initialize", nameerr_initialize, 0)
+            .max(3)
+            .kw(&["receiver"]),
     );
     globals.define_builtin_class_func(NAME_ERROR_CLASS, "__showing", nameerr_showing, 4);
     globals.define_builtin_func(
@@ -120,15 +119,11 @@ pub(super) fn init(globals: &mut Globals) {
         0,
     );
     globals.define_builtin_exception_class("NoMethodError", NO_METHOD_ERROR_CLASS, nameerr);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         NO_METHOD_ERROR_CLASS,
-        "initialize",
-        nomethoderr_initialize,
-        0,
-        4,
-        false,
-        &["receiver"],
-        false,
+        builtin("initialize", nomethoderr_initialize, 0)
+            .max(4)
+            .kw(&["receiver"]),
     );
     globals.define_builtin_func(NO_METHOD_ERROR_CLASS, "args", nomethoderr_args, 0);
     globals.define_builtin_func(
@@ -157,26 +152,18 @@ pub(super) fn init(globals: &mut Globals) {
     // `Exception#initialize(message = nil)` (`rb_check_arity(argc, 0, 1)`,
     // a keyword Hash counting as an argument); the `receiver:` / `key:`
     // keywords are FrozenError's and KeyError's own (#2031).
-    globals.define_builtin_func_with(EXCEPTION_CLASS, "initialize", initialize, 0, 1, false);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(EXCEPTION_CLASS, builtin("initialize", initialize, 0).max(1));
+    globals.define_builtin(
         KEY_ERROR_CLASS,
-        "initialize",
-        keyerror_initialize,
-        0,
-        1,
-        false,
-        &["receiver", "key"],
-        false,
+        builtin("initialize", keyerror_initialize, 0)
+            .max(1)
+            .kw(&["receiver", "key"]),
     );
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         FROZEN_ERROR_CLASS,
-        "initialize",
-        frozenerror_initialize,
-        0,
-        1,
-        false,
-        &["receiver"],
-        false,
+        builtin("initialize", frozenerror_initialize, 0)
+            .max(1)
+            .kw(&["receiver"]),
     );
     globals.define_builtin_func(EXCEPTION_CLASS, "message", message, 0);
     globals.define_builtin_func(EXCEPTION_CLASS, "to_s", to_s, 0);
@@ -188,7 +175,7 @@ pub(super) fn init(globals: &mut Globals) {
         raise_backtrace_sites,
         0,
     );
-    globals.define_private_builtin_func(EXCEPTION_CLASS, "__mesg", mesg, 0);
+    globals.define_builtin(EXCEPTION_CLASS, builtin("__mesg", mesg, 0).private());
     globals.define_builtin_func(EXCEPTION_CLASS, "set_backtrace", set_backtrace, 1);
     // Internal alias: `startup.rb` redefines `set_backtrace` with a Ruby
     // wrapper that also accepts `Thread::Backtrace::Location` arrays
@@ -196,13 +183,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(EXCEPTION_CLASS, "__set_backtrace", set_backtrace, 1);
     globals.define_builtin_func(EXCEPTION_CLASS, "cause", cause, 0);
     globals.define_builtin_func(EXCEPTION_CLASS, "==", exception_eq, 1);
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         EXCEPTION_CLASS,
-        "exception",
-        exception_method,
-        0,
-        1,
-        false,
+        builtin("exception", exception_method, 0).max(1),
     );
 }
 

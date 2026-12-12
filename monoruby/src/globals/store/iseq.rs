@@ -1179,7 +1179,7 @@ pub(crate) struct ParamsInfo {
     /// `true` for `**nil` — the definition explicitly accepts no keywords,
     /// so passing any keyword raises `ArgumentError("no keywords accepted")`.
     forbid_keyword: bool,
-    /// A variadic native (`define_builtin_func_variadic`): its rest slot
+    /// A variadic native (`BuiltinDef::variadic`): its rest slot
     /// is left `None` when nothing overflows the `VARIADIC_CAP` fixed
     /// slots, instead of an empty Array — see `Lfp::variadic_args`.
     native_rest_optional: bool,

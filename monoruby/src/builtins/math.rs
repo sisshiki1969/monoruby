@@ -98,20 +98,75 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_class("DomainError", standarderr, klass);
     globals.set_constant_by_str(klass, "PI", Value::float(std::f64::consts::PI));
     globals.set_constant_by_str(klass, "E", Value::float(std::f64::consts::E));
-    globals.define_builtin_module_inline_func(klass, "sqrt", sqrt, inline_gen2!(math_sqrt), 1);
+    globals.define_builtin(
+        klass,
+        builtin("sqrt", sqrt, 1)
+            .module_function()
+            .inline(inline_gen2!(math_sqrt)),
+    );
 
-    globals.define_builtin_module_cfunc_f_f(klass, "cos", cos, extern_cos, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "sin", sin, extern_sin, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "tan", tan, extern_tan, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "exp", exp, extern_exp, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "sinh", sinh, extern_sinh, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "cosh", cosh, extern_cosh, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "tanh", tanh, extern_tanh, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "erf", erf, c_erf, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "erfc", erfc, c_erfc, 1);
-    globals.define_builtin_module_cfunc_f_f(klass, "expm1", expm1, c_expm1, 1);
+    globals.define_builtin(
+        klass,
+        builtin("cos", cos, 1)
+            .module_function()
+            .inline_cfunc_f_f(extern_cos),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("sin", sin, 1)
+            .module_function()
+            .inline_cfunc_f_f(extern_sin),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("tan", tan, 1)
+            .module_function()
+            .inline_cfunc_f_f(extern_tan),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("exp", exp, 1)
+            .module_function()
+            .inline_cfunc_f_f(extern_exp),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("sinh", sinh, 1)
+            .module_function()
+            .inline_cfunc_f_f(extern_sinh),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("cosh", cosh, 1)
+            .module_function()
+            .inline_cfunc_f_f(extern_cosh),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("tanh", tanh, 1)
+            .module_function()
+            .inline_cfunc_f_f(extern_tanh),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("erf", erf, 1)
+            .module_function()
+            .inline_cfunc_f_f(c_erf),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("erfc", erfc, 1)
+            .module_function()
+            .inline_cfunc_f_f(c_erfc),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("expm1", expm1, 1)
+            .module_function()
+            .inline_cfunc_f_f(c_expm1),
+    );
 
-    globals.define_builtin_module_func_with(klass, "log", log, 1, 2, false);
+    globals.define_builtin(klass, builtin("log", log, 1).max(2).module_function());
     globals.define_builtin_module_func(klass, "log2", log2, 1);
     globals.define_builtin_module_func(klass, "log10", log10, 1);
     globals.define_builtin_module_func(klass, "asin", asin, 1);

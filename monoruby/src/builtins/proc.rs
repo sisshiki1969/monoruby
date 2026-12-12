@@ -9,27 +9,18 @@ pub(super) fn init(globals: &mut Globals) {
     // `rest` so that `SubclassOfProc.new(*args) { }` forwards the
     // positional args to the subclass's `#initialize`.
     let proc_meta = globals.store.get_metaclass(PROC_CLASS).id();
-    globals.define_builtin_funcs_with_effect(
+    globals.define_builtin(
         proc_meta,
-        "new",
-        &[],
-        new,
-        0,
-        0,
-        true,
-        Effect::CAPTURE,
+        builtin("new", new, 0).rest().effect(Effect::CAPTURE),
     );
     globals.store[PROC_CLASS].clear_alloc_func();
-    let call_fid = globals.define_builtin_funcs_with_kw(
+    let call_fid = globals.define_builtin(
         PROC_CLASS,
-        "call",
-        &["[]", "yield", "==="],
-        call,
-        0,
-        crate::executor::frame::VARIADIC_CAP,
-        true,
-        &[],
-        true,
+        builtin("call", call, 0)
+            .max(crate::executor::frame::VARIADIC_CAP)
+            .aliases(&["[]", "yield", "==="])
+            .rest()
+            .kw_rest(),
     );
     globals.store[call_fid].set_native_variadic();
     globals.define_builtin_func(PROC_CLASS, "binding", binding_, 0);
@@ -40,22 +31,19 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(PROC_CLASS, "arity", proc_arity, 0);
     // Private: `Enumerable#map` builds a block for `#each` and has to
     // make it answer for the user block it stands in for (#1556).
-    globals.define_private_builtin_func(PROC_CLASS, "__set_arity", proc_set_arity, 1);
+    globals.define_builtin(
+        PROC_CLASS,
+        builtin("__set_arity", proc_set_arity, 1).private(),
+    );
     globals.define_builtin_func(PROC_CLASS, "to_proc", to_proc, 0);
     // `==` / `eql?` compare the underlying block; `eql?` is registered as
     // an alias so they share the same FuncId (ruby/spec requires
     // `instance_method(:eql?) == instance_method(:==)`).
-    globals.define_builtin_funcs(PROC_CLASS, "==", &["eql?"], proc_eq, 1);
+    globals.define_builtin(PROC_CLASS, builtin("==", proc_eq, 1).aliases(&["eql?"]));
     globals.define_builtin_func(PROC_CLASS, "hash", proc_hash, 0);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         PROC_CLASS,
-        "parameters",
-        parameters,
-        0,
-        0,
-        false,
-        &["lambda"],
-        false,
+        builtin("parameters", parameters, 0).kw(&["lambda"]),
     );
     // `ruby2_keywords` is a marker method used by CRuby to tag a proc/method
     // so that its rest args can pass a trailing keyword hash through to
@@ -63,7 +51,7 @@ pub(super) fn init(globals: &mut Globals) {
     // trailing hash at the runtime level in a way that needs this marker,
     // so it's a safe no-op that returns the receiver.
     globals.define_builtin_func(PROC_CLASS, "ruby2_keywords", ruby2_keywords, 0);
-    globals.define_builtin_func_with(PROC_CLASS, "curry", curry, 0, 1, false);
+    globals.define_builtin(PROC_CLASS, builtin("curry", curry, 0).max(1));
 }
 
 /// Build a curry proc: a Proc backed by the shared native

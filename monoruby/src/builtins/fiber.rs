@@ -12,26 +12,25 @@ const STORAGE_IVAR: &str = "/fiber_storage";
 pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("Fiber", FIBER_CLASS, ObjTy::FIBER);
     globals.store[FIBER_CLASS].set_alloc_func(fiber_alloc_func);
-    globals.define_builtin_class_func_with_effect(
+    globals.define_builtin(
         FIBER_CLASS,
-        "new",
-        fiber_new,
-        0,
-        1,
-        Effect::CAPTURE,
+        builtin("new", fiber_new, 0)
+            .max(1)
+            .class_method()
+            .effect(Effect::CAPTURE),
     );
-    globals.define_builtin_class_inline_func_rest(
+    globals.define_builtin(
         FIBER_CLASS,
-        "yield",
-        fiber_yield,
-        inline_gen2!(fiber_yield_inline),
+        builtin("yield", fiber_yield, 0)
+            .rest()
+            .class_method()
+            .inline(inline_gen2!(fiber_yield_inline)),
     );
-    globals.define_builtin_class_inline_func(
+    globals.define_builtin(
         FIBER_CLASS,
-        "current",
-        current,
-        inline_gen2!(fiber_current_gen),
-        0,
+        builtin("current", current, 0)
+            .class_method()
+            .inline(inline_gen2!(fiber_current_gen)),
     );
     // The fiber running on this executor, or nil at a thread's root context
     // (where `Fiber.current` substitutes the root Fiber object). Internal:
@@ -42,31 +41,25 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(FIBER_CLASS, "scheduler", scheduler_get, 0);
     globals.define_builtin_class_func(FIBER_CLASS, "current_scheduler", current_scheduler, 0);
     globals.define_builtin_class_func(FIBER_CLASS, "set_scheduler", set_scheduler, 1);
-    globals.define_builtin_class_func_with_kw(
+    globals.define_builtin(
         FIBER_CLASS,
-        "schedule",
-        schedule,
-        0,
-        0,
-        true,
-        &[],
-        true,
+        builtin("schedule", schedule, 0)
+            .rest()
+            .kw_rest()
+            .class_method(),
     );
     globals.define_builtin_class_func(FIBER_CLASS, "[]", class_storage_get, 1);
     globals.define_builtin_class_func(FIBER_CLASS, "[]=", class_storage_set, 2);
-    globals.define_builtin_func_rest(FIBER_CLASS, "resume", resume);
-    globals.define_builtin_func_rest(FIBER_CLASS, "transfer", transfer);
+    globals.define_builtin(FIBER_CLASS, builtin("resume", resume, 0).rest());
+    globals.define_builtin(FIBER_CLASS, builtin("transfer", transfer, 0).rest());
     globals.define_builtin_func(FIBER_CLASS, "alive?", alive_p, 0);
     globals.define_builtin_func(FIBER_CLASS, "kill", kill, 0);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         FIBER_CLASS,
-        "raise",
-        fiber_raise,
-        0,
-        3,
-        false,
-        &["cause"],
-        true,
+        builtin("raise", fiber_raise, 0)
+            .max(3)
+            .kw(&["cause"])
+            .kw_rest(),
     );
     globals.define_builtin_func(FIBER_CLASS, "blocking?", blocking_p, 0);
     globals.define_builtin_func(FIBER_CLASS, "storage", storage_get, 0);

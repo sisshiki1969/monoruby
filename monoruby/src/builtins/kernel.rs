@@ -19,7 +19,10 @@ pub fn define_loop_mode_builtins(globals: &mut Globals) {
         .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("Kernel"))
         .unwrap()
         .as_class_id();
-    globals.define_builtin_module_func_with(kernel_class, "chomp", chomp, 0, 1, false);
+    globals.define_builtin(
+        kernel_class,
+        builtin("chomp", chomp, 0).max(1).module_function(),
+    );
     globals.define_builtin_module_func(kernel_class, "chop", chop, 0);
 }
 
@@ -27,221 +30,282 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     let klass = globals.define_toplevel_module("Kernel");
     let kernel_class = klass.id();
     super::object::init_kernel(globals, kernel_class);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         kernel_class,
-        "nil?",
-        nil,
-        inline_gen2!(kernel_nil),
-        0,
+        builtin("nil?", nil, 0).inline(inline_gen2!(kernel_nil)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         kernel_class,
-        "!~",
-        not_match,
-        inline_gen2!(kernel_not_match),
-        1,
+        builtin("!~", not_match, 1).inline(inline_gen2!(kernel_not_match)),
     );
-    globals.define_builtin_module_func_rest(kernel_class, "puts", puts);
-    globals.define_private_builtin_func(kernel_class, "__p_write", p_write, 1);
-    globals.define_private_builtin_func(kernel_class, "__p_flush", p_flush, 0);
+    globals.define_builtin(
+        kernel_class,
+        builtin("puts", puts, 0).rest().module_function(),
+    );
+    globals.define_builtin(kernel_class, builtin("__p_write", p_write, 1).private());
+    globals.define_builtin(kernel_class, builtin("__p_flush", p_flush, 0).private());
     globals.define_builtin_module_func(kernel_class, "gets", gets, 0);
-    globals.define_builtin_module_func_rest(kernel_class, "print", print);
-    globals.define_builtin_module_func_with_effect(
+    globals.define_builtin(
         kernel_class,
-        "proc",
-        proc,
-        0,
-        0,
-        false,
-        Effect::CAPTURE,
+        builtin("print", print, 0).rest().module_function(),
     );
-    globals.define_builtin_module_func_with_effect(
+    globals.define_builtin(
         kernel_class,
-        "lambda",
-        lambda,
-        0,
-        0,
-        false,
-        Effect::CAPTURE,
+        builtin("proc", proc, 0)
+            .module_function()
+            .effect(Effect::CAPTURE),
     );
-    let binding_fid = globals.define_builtin_module_func_with_effect(
+    globals.define_builtin(
         kernel_class,
-        "binding",
-        binding,
-        0,
-        0,
-        false,
-        Effect::CAPTURE | Effect::BINDING,
+        builtin("lambda", lambda, 0)
+            .module_function()
+            .effect(Effect::CAPTURE),
+    );
+    let binding_fid = globals.define_builtin(
+        kernel_class,
+        builtin("binding", binding, 0)
+            .module_function()
+            .effect(Effect::CAPTURE | Effect::BINDING),
     );
     globals.store.set_kernel_binding_fid(binding_fid);
-    globals.define_builtin_module_func_with_effect(
+    globals.define_builtin(
         kernel_class,
-        "local_variables",
-        local_variables,
-        0,
-        0,
-        false,
-        Effect::CAPTURE,
+        builtin("local_variables", local_variables, 0)
+            .module_function()
+            .effect(Effect::CAPTURE),
     );
-    globals.define_builtin_module_func_with_kw(
+    globals.define_builtin(
         kernel_class,
-        "raise",
-        raise,
-        0,
-        3,
-        false,
-        &["cause"],
-        true,
+        builtin("raise", raise, 0)
+            .max(3)
+            .kw(&["cause"])
+            .kw_rest()
+            .module_function(),
     );
     // CRuby aliases `fail` to the same `rb_f_raise` callback (variadic).
     // Use the identical signature so `cause:` ends up at the same
     // `lfp.try_arg(3)` slot in the shared trampoline.
-    globals.define_builtin_module_func_with_kw(
+    globals.define_builtin(
         kernel_class,
-        "fail",
-        raise,
-        0,
-        3,
-        false,
-        &["cause"],
-        true,
+        builtin("fail", raise, 0)
+            .max(3)
+            .kw(&["cause"])
+            .kw_rest()
+            .module_function(),
     );
-    globals.define_builtin_module_inline_func(
+    globals.define_builtin(
         kernel_class,
-        "block_given?",
-        block_given,
-        inline_gen2!(kernel_block_given),
-        0,
+        builtin("block_given?", block_given, 0)
+            .module_function()
+            .inline(inline_gen2!(kernel_block_given)),
     );
-    globals.define_builtin_module_func_rest(kernel_class, "format", format);
-    globals.define_builtin_module_func_rest(kernel_class, "sprintf", format);
-    globals.define_builtin_module_func_with(kernel_class, "rand", rand, 0, 1, false);
+    globals.define_builtin(
+        kernel_class,
+        builtin("format", format, 0).rest().module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("sprintf", format, 0).rest().module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("rand", rand, 0).max(1).module_function(),
+    );
     globals.define_builtin_module_func(kernel_class, "global_variables", global_variables, 0);
-    globals.define_builtin_module_func_with(kernel_class, "trace_var", trace_var, 1, 2, false);
-    globals.define_builtin_module_func_with(kernel_class, "untrace_var", untrace_var, 1, 2, false);
-    globals.define_builtin_module_func_with_kw(
+    globals.define_builtin(
         kernel_class,
-        "Integer",
-        kernel_integer,
-        1,
-        2,
-        false,
-        &["exception"],
-        false,
+        builtin("trace_var", trace_var, 1).max(2).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("untrace_var", untrace_var, 1)
+            .max(2)
+            .module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("Integer", kernel_integer, 1)
+            .max(2)
+            .kw(&["exception"])
+            .module_function(),
     );
     // `Float()` itself is Ruby (builtins/kernel.rb): a Float or an
     // Integer argument returns there. Everything else lands here.
-    globals.define_builtin_module_func_with_kw(
+    globals.define_builtin(
         kernel_class,
-        "__float",
-        kernel_float,
-        1,
-        1,
-        false,
-        &["exception"],
-        false,
+        builtin("__float", kernel_float, 1)
+            .kw(&["exception"])
+            .module_function(),
     );
-    globals.define_builtin_module_func_with_kw(
+    globals.define_builtin(
         kernel_class,
-        "Complex",
-        kernel_complex,
-        1,
-        2,
-        false,
-        &["exception"],
-        false,
+        builtin("Complex", kernel_complex, 1)
+            .max(2)
+            .kw(&["exception"])
+            .module_function(),
     );
-    globals.define_builtin_module_func_with_kw(
+    globals.define_builtin(
         kernel_class,
-        "Rational",
-        kernel_rational,
-        1,
-        2,
-        false,
-        &["exception"],
-        false,
+        builtin("Rational", kernel_rational, 1)
+            .max(2)
+            .kw(&["exception"])
+            .module_function(),
     );
-    globals.define_builtin_module_func_with(kernel_class, "Array", kernel_array, 1, 1, false);
+    globals.define_builtin(
+        kernel_class,
+        builtin("Array", kernel_array, 1).module_function(),
+    );
     globals.define_builtin_module_func(kernel_class, "require", require, 1);
     globals.define_builtin_module_func(kernel_class, "require_relative", require_relative, 1);
-    globals.define_builtin_module_func_with(kernel_class, "load", load_, 1, 2, false);
-    globals.define_builtin_module_func(kernel_class, "autoload", autoload, 2);
-    globals.define_builtin_module_func_with(kernel_class, "autoload?", autoload_query, 1, 2, false);
-    globals.define_builtin_module_func_with_effect(
+    globals.define_builtin(
         kernel_class,
-        "eval",
-        eval,
-        1,
-        4,
-        false,
-        Effect::EVAL,
+        builtin("load", load_, 1).max(2).module_function(),
     );
-    globals.define_builtin_module_func_rest(kernel_class, "system", system);
-    globals.define_builtin_module_func_rest(kernel_class, "exec", exec);
-    globals.define_builtin_module_func_rest(kernel_class, "spawn", spawn);
+    globals.define_builtin_module_func(kernel_class, "autoload", autoload, 2);
+    globals.define_builtin(
+        kernel_class,
+        builtin("autoload?", autoload_query, 1)
+            .max(2)
+            .module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("eval", eval, 1)
+            .max(4)
+            .module_function()
+            .effect(Effect::EVAL),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("system", system, 0).rest().module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("exec", exec, 0).rest().module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("spawn", spawn, 0).rest().module_function(),
+    );
     globals.define_builtin_module_func(kernel_class, "`", command, 1);
     globals.define_builtin_module_func(kernel_class, "fork", fork, 0);
-    globals.define_builtin_module_func_with(
+    globals.define_builtin(
         kernel_class,
-        "trap",
-        crate::builtins::process::signal_trap,
-        1,
-        2,
-        false,
+        builtin("trap", crate::builtins::process::signal_trap, 1)
+            .max(2)
+            .module_function(),
     );
-    globals.define_builtin_module_func_with(kernel_class, "sleep", sleep, 0, 1, false);
-    globals.define_builtin_module_func_with(kernel_class, "abort", abort, 0, 1, false);
-    globals.define_builtin_module_func_with(kernel_class, "exit", exit, 0, 1, false);
-    globals.define_builtin_module_func_with(kernel_class, "exit!", exit_bang, 0, 1, false);
+    globals.define_builtin(
+        kernel_class,
+        builtin("sleep", sleep, 0).max(1).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("abort", abort, 0).max(1).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("exit", exit, 0).max(1).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("exit!", exit_bang, 0).max(1).module_function(),
+    );
     globals.define_builtin_module_func(kernel_class, "at_exit", at_exit, 0);
     // Registry primitives backing `ObjectSpace.define_finalizer` /
     // `undefine_finalizer` (the public methods live in startup.rb, which
     // handles argument validation and the return value).
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         kernel_class,
-        "__register_finalizer",
-        register_finalizer,
-        2,
+        builtin("__register_finalizer", register_finalizer, 2).private(),
     );
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         kernel_class,
-        "__unregister_finalizer",
-        unregister_finalizer,
-        1,
+        builtin("__unregister_finalizer", unregister_finalizer, 1).private(),
     );
     // CRuby-style `rb_warn` for Ruby-implemented builtins: prefixes the
     // nearest non-internal Ruby caller's "file:line: " (internal
     // `builtins/` frames are transparent, like CRuby's C frames).
-    globals.define_private_builtin_func(kernel_class, "__warn_caller", warn_caller, 1);
+    globals.define_builtin(
+        kernel_class,
+        builtin("__warn_caller", warn_caller, 1).private(),
+    );
     // The implicit conversions of CRuby's C API, for builtins written
     // in Ruby: `rb_to_int`, `StringValue`, `NUM2LONG` and `rb_String`,
     // each through `rb_check_funcall` (so a redefined `respond_to?` is
     // asked and a `method_missing`-backed conversion counts).
-    globals.define_private_builtin_func(kernel_class, "__to_int", kernel_to_int, 1);
-    globals.define_private_builtin_func(kernel_class, "__to_str", kernel_to_str, 1);
-    globals.define_private_builtin_func(kernel_class, "__num2long_slow", kernel_num2long, 1);
-    globals.define_private_builtin_func(kernel_class, "__array_capa_check", array_capa_check, 1);
-    globals.define_private_builtin_func(kernel_class, "__check_ary", kernel_check_ary, 1);
-    globals.define_private_builtin_func(kernel_class, "__check_str", kernel_check_str, 1);
-    globals.define_private_builtin_func(kernel_class, "__check_int", kernel_check_int, 1);
-    globals.define_private_builtin_func(kernel_class, "__to_hash", kernel_to_hash, 1);
-    globals.define_private_builtin_func(kernel_class, "__tally_up", super::hash::tally_up, 2);
-    globals.define_private_builtin_func(kernel_class, "__existing_sym", existing_sym, 1);
-    globals.define_private_builtin_func_rest(kernel_class, "__keyword_order", keyword_order);
-    globals.define_private_builtin_func(kernel_class, "__to_path", kernel_to_path, 1);
-    globals.define_private_builtin_func(kernel_class, "__num2dbl", kernel_num2dbl, 1);
-    globals.define_private_builtin_func_rest(kernel_class, "__check_funcall", kernel_check_funcall);
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         kernel_class,
-        "__each_is_array_each",
-        kernel_each_is_array_each,
-        0,
+        builtin("__to_int", kernel_to_int, 1).private(),
     );
-    globals.define_private_builtin_func(kernel_class, "__undef", kernel_undef, 0);
+    globals.define_builtin(
+        kernel_class,
+        builtin("__to_str", kernel_to_str, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__num2long_slow", kernel_num2long, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__array_capa_check", array_capa_check, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__check_ary", kernel_check_ary, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__check_str", kernel_check_str, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__check_int", kernel_check_int, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__to_hash", kernel_to_hash, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__tally_up", super::hash::tally_up, 2).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__existing_sym", existing_sym, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__keyword_order", keyword_order, 0)
+            .rest()
+            .private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__to_path", kernel_to_path, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__num2dbl", kernel_num2dbl, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__check_funcall", kernel_check_funcall, 0)
+            .rest()
+            .private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__each_is_array_each", kernel_each_is_array_each, 0).private(),
+    );
+    globals.define_builtin(kernel_class, builtin("__undef", kernel_undef, 0).private());
     // `rb_equal` for the Ruby-level searches (`Array#rindex` / `assoc` /
     // `rassoc`, `Enumerable#include?` / `find_index`), which need the
     // identity step a bare `==` does not have.
-    globals.define_private_builtin_func(kernel_class, "__rb_equal", kernel_rb_equal, 2);
+    globals.define_builtin(
+        kernel_class,
+        builtin("__rb_equal", kernel_rb_equal, 2).private(),
+    );
     {
         // What `__check_funcall` answers for "does not respond" when the
         // caller has to tell that from every value a method can return.
@@ -255,7 +319,10 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // `__cmpint(res, a, b)`: CRuby's `rb_cmpint`, for the Ruby-written
     // Enumerable methods to read the result of `a <=> b` (or of a
     // comparator block) with.
-    globals.define_private_builtin_func(kernel_class, "__cmpint", kernel_cmpint, 3);
+    globals.define_builtin(
+        kernel_class,
+        builtin("__cmpint", kernel_cmpint, 3).private(),
+    );
     // `answer.__cmpint_of(recv, other)`: the same, asked of the answer,
     // so that `Integer#__cmpint_of` (builtins/integer.rb, `= self`) folds
     // to the answer in compiled code (`ISeqHint::SelfReturn`) where an
@@ -263,42 +330,47 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // (`Comparable#between?`, #2046). On BasicObject, since an answer
     // need not be an Object.
     globals.define_builtin_func(BASIC_OBJECT_CLASS, "__cmpint_of", basic_object_cmpint_of, 2);
-    globals.define_private_builtin_func(kernel_class, "__String", kernel_string, 1);
-    globals.define_private_builtin_func(kernel_class, "__Hash", kernel_hash, 1);
+    globals.define_builtin(
+        kernel_class,
+        builtin("__String", kernel_string, 1).private(),
+    );
+    globals.define_builtin(kernel_class, builtin("__Hash", kernel_hash, 1).private());
     // Called by `monoruby_hooks/bundler_runtime.rb` once `Bundler.setup`
     // has run: the bundle is now the only set of gems `require` sees.
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         kernel_class,
-        "__disable_host_gem_fallback",
-        disable_host_gem_fallback,
-        0,
+        builtin("__disable_host_gem_fallback", disable_host_gem_fallback, 0).private(),
     );
-    globals.define_builtin_module_func_with_kw(
+    globals.define_builtin(
         kernel_class,
-        "warn",
-        warn,
-        0,
-        0,
-        true,
-        &["uplevel", "category"],
-        false,
+        builtin("warn", warn, 0)
+            .rest()
+            .kw(&["uplevel", "category"])
+            .module_function(),
     );
     globals.define_builtin_module_func(kernel_class, "__dir__", dir_, 0);
     globals.define_builtin_module_func(kernel_class, "__method__", method_, 0);
     // `__callee__` differs from `__method__` only for aliased methods:
     // it reports the alias actually dispatched at the call site.
     globals.define_builtin_module_func(kernel_class, "__callee__", callee_, 0);
-    globals.define_private_builtin_func(kernel_class, "__frame_this_func", frame_this_func, 0);
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         kernel_class,
-        "__rbconfig_dependents",
-        rbconfig_dependents,
-        2,
+        builtin("__frame_this_func", frame_this_func, 0).private(),
     );
-    globals.define_builtin_module_func_with(kernel_class, "catch", catch_, 0, 1, false);
-    globals.define_builtin_module_func_with(kernel_class, "throw", throw_, 1, 2, false);
+    globals.define_builtin(
+        kernel_class,
+        builtin("__rbconfig_dependents", rbconfig_dependents, 2).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("catch", catch_, 0).max(1).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("throw", throw_, 1).max(2).module_function(),
+    );
     globals.define_builtin_func(kernel_class, "__assert", assert, 2);
-    globals.define_builtin_func_with(kernel_class, "caller", caller, 0, 2, false);
+    globals.define_builtin(kernel_class, builtin("caller", caller, 0).max(2));
     globals.define_builtin_func(kernel_class, "__dump", dump, 0);
     globals.define_builtin_func(kernel_class, "__check_stack", check_stack, 0);
     globals.define_builtin_func(kernel_class, "__instance_ty", instance_ty, 0);
@@ -321,181 +393,140 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         1,
     );
 
-    globals.define_builtin_module_func_with(kernel_class, "___dlopen", dlopen, 1, 2, false);
+    globals.define_builtin(
+        kernel_class,
+        builtin("___dlopen", dlopen, 1).max(2).module_function(),
+    );
     globals.define_builtin_module_func(kernel_class, "___dlsym", dlsym, 2);
     globals.define_builtin_module_func(kernel_class, "___call", dlcall, 4);
-    globals.define_builtin_module_func_with(kernel_class, "___malloc", malloc, 1, 2, false);
+    globals.define_builtin(
+        kernel_class,
+        builtin("___malloc", malloc, 1).max(2).module_function(),
+    );
     globals.define_builtin_module_func(kernel_class, "___memcpyv", memcpyv, 3);
     globals.define_builtin_module_func(kernel_class, "___read_memory", read_memory, 2);
 
-    //globals.define_builtin_inline_func(kernel_class, "____max", max, inline_gen!(inline_max), 2);
-    //globals.define_builtin_inline_func(kernel_class, "____min", min, inline_gen!(inline_min), 2);
+    //globals.define_builtin(kernel_class, builtin("____max", max, 2).inline(inline_gen!(inline_max)));
+    //globals.define_builtin(kernel_class, builtin("____min", min, 2).inline(inline_gen!(inline_min)));
 
     // Kernel methods (matching CRuby: these are defined on Kernel, not Object)
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         kernel_class,
-        "class",
-        class,
-        inline_gen2!(kernel_class_gen),
-        0,
+        builtin("class", class, 0).inline(inline_gen2!(kernel_class_gen)),
     );
     let kernel_hash = globals.define_builtin_func(kernel_class, "hash", hash, 0);
     globals.store.set_kernel_hash_fid(kernel_hash);
     let kernel_eql = globals.define_builtin_func(kernel_class, "eql?", eql_, 1);
     globals.store.set_kernel_eql_fid(kernel_eql);
     globals.define_builtin_func(kernel_class, "dup", dup, 0);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(kernel_class, builtin("clone", clone_val, 0).kw(&["freeze"]));
+    let init_copy_fid = globals.define_builtin(
         kernel_class,
-        "clone",
-        clone_val,
-        0,
-        0,
-        false,
-        &["freeze"],
-        false,
+        builtin("initialize_copy", initialize_copy, 1).private(),
     );
-    let init_copy_fid =
-        globals.define_private_builtin_func(kernel_class, "initialize_copy", initialize_copy, 1);
-    let init_clone_fid =
-        globals.define_private_builtin_func_with_kw(
-            kernel_class,
-            "initialize_clone",
-            initialize_clone,
-            1,
-            1,
-            false,
-            &["freeze"],
-            false,
-        );
-    let init_dup_fid =
-        globals.define_private_builtin_func(kernel_class, "initialize_dup", initialize_clone, 1);
+    let init_clone_fid = globals.define_builtin(
+        kernel_class,
+        builtin("initialize_clone", initialize_clone, 1)
+            .kw(&["freeze"])
+            .private(),
+    );
+    let init_dup_fid = globals.define_builtin(
+        kernel_class,
+        builtin("initialize_dup", initialize_clone, 1).private(),
+    );
     globals
         .store
         .set_default_copy_hooks(init_copy_fid, init_dup_fid, init_clone_fid);
     // `**kwrest` so a keyword at the call site is captured as one
     // rather than collected into the rest array as a trailing Hash and
     // replayed positionally (#1467).
-    globals.define_builtin_funcs_with_kw(
+    globals.define_builtin(
         kernel_class,
-        "enum_for",
-        &["to_enum"],
-        to_enum,
-        0,
-        0,
-        true,
-        &[],
-        true,
+        builtin("enum_for", to_enum, 0)
+            .aliases(&["to_enum"])
+            .rest()
+            .kw_rest(),
     );
-    globals.define_builtin_func_rest(kernel_class, "extend", extend);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(kernel_class, builtin("extend", extend, 0).rest());
+    globals.define_builtin(
         kernel_class,
-        "object_id",
-        super::object::object_id,
-        inline_gen2!(super::object::object_object_id),
-        0,
+        builtin("object_id", super::object::object_id, 0)
+            .inline(inline_gen2!(super::object::object_object_id)),
     );
-    let respond_to_fid = globals.define_builtin_inline_func_with(
+    let respond_to_fid = globals.define_builtin(
         kernel_class,
-        "respond_to?",
-        respond_to,
-        inline_gen2!(object_respond_to),
-        1,
-        2,
-        false,
+        builtin("respond_to?", respond_to, 1)
+            .max(2)
+            .inline(inline_gen2!(object_respond_to)),
     );
     globals.store.set_respond_to_fid(respond_to_fid);
     globals.define_builtin_func(kernel_class, "singleton_class", singleton_class, 0);
     globals.define_builtin_func(kernel_class, "to_s", to_s, 0);
     globals.define_builtin_func(kernel_class, "inspect", inspect, 0);
-    globals.define_private_builtin_func(kernel_class, "__inspect", display_inspect, 1);
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         kernel_class,
-        "__write_error_str",
-        super::io::kernel_write_error_str,
-        1,
+        builtin("__inspect", display_inspect, 1).private(),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         kernel_class,
-        "instance_of?",
-        instance_of,
-        inline_gen2!(kernel_instance_of),
-        1,
+        builtin("__write_error_str", super::io::kernel_write_error_str, 1).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("instance_of?", instance_of, 1).inline(inline_gen2!(kernel_instance_of)),
     );
     globals.define_builtin_func(kernel_class, "instance_variable_defined?", iv_defined, 1);
     globals.define_builtin_func(kernel_class, "instance_variable_set", iv_set, 2);
     globals.define_builtin_func(kernel_class, "instance_variable_get", iv_get, 1);
     globals.define_builtin_func(kernel_class, "instance_variables", iv, 0);
     globals.define_builtin_func(kernel_class, "remove_instance_variable", iv_remove, 1);
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         kernel_class,
-        "is_a?",
-        &["kind_of?"],
-        is_a,
-        inline_gen2!(kernel_is_a),
-        1,
+        builtin("is_a?", is_a, 1)
+            .aliases(&["kind_of?"])
+            .inline(inline_gen2!(kernel_is_a)),
     );
-    let send_fid = globals.define_builtin_inline_funcs_with_kw(
+    let send_fid = globals.define_builtin(
         kernel_class,
-        "send",
-        &[],
-        crate::builtins::send,
-        inline_gen2!(crate::builtins::object_send),
-        0,
-        crate::executor::frame::VARIADIC_CAP,
-        true,
-        &[],
-        true,
+        builtin("send", crate::builtins::send, 0)
+            .max(crate::executor::frame::VARIADIC_CAP)
+            .rest()
+            .kw_rest()
+            .inline(inline_gen2!(crate::builtins::object_send)),
     );
     globals.store[send_fid].set_native_variadic();
     globals.store.record_object_send_fid(send_fid);
-    let public_send_fid = globals.define_builtin_funcs_with_kw(
+    let public_send_fid = globals.define_builtin(
         kernel_class,
-        "public_send",
-        &[],
-        public_send,
-        0,
-        crate::executor::frame::VARIADIC_CAP,
-        true,
-        &[],
-        true,
+        builtin("public_send", public_send, 0)
+            .max(crate::executor::frame::VARIADIC_CAP)
+            .rest()
+            .kw_rest(),
     );
     globals.store[public_send_fid].set_native_variadic();
     globals.define_builtin_func(kernel_class, "method", method, 1);
     globals.define_builtin_func(kernel_class, "public_method", public_method, 1);
     globals.define_builtin_func(kernel_class, "singleton_method", singleton_method, 1);
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         kernel_class,
-        "define_singleton_method",
-        define_singleton_method,
-        1,
-        2,
-        false,
+        builtin("define_singleton_method", define_singleton_method, 1).max(2),
     );
-    globals.define_builtin_func_with(kernel_class, "methods", methods, 0, 1, false);
-    globals.define_builtin_func_with(
+    globals.define_builtin(kernel_class, builtin("methods", methods, 0).max(1));
+    globals.define_builtin(
         kernel_class,
-        "private_methods",
-        private_methods,
-        0,
-        1,
-        false,
+        builtin("private_methods", private_methods, 0).max(1),
     );
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         kernel_class,
-        "protected_methods",
-        protected_methods,
-        0,
-        1,
-        false,
+        builtin("protected_methods", protected_methods, 0).max(1),
     );
-    globals.define_builtin_func_with(kernel_class, "public_methods", public_methods, 0, 1, false);
-    globals.define_builtin_func_with(
+    globals.define_builtin(
         kernel_class,
-        "singleton_methods",
-        singleton_methods,
-        0,
-        1,
-        false,
+        builtin("public_methods", public_methods, 0).max(1),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("singleton_methods", singleton_methods, 0).max(1),
     );
 
     klass
@@ -11487,7 +11518,7 @@ mod tests {
     ///
     #[test]
     fn variadic_native_arguments() {
-        // Natives declared `define_builtin_func_variadic` take their
+        // Natives declared `BuiltinDef::variadic` take their
         // positionals in `VARIADIC_CAP` fixed slots and box only an
         // overflow (`Lfp::variadic_args`): every arity around the cap,
         // with keywords, a block, and through the Symbol#to_proc fast

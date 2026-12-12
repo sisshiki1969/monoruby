@@ -46,7 +46,10 @@ fn setup_parser(
 ) -> Result<Value> {
     let config = expect_module(globals, lfp.arg(0))?.id();
     let parser = expect_module(globals, lfp.arg(1))?.id();
-    globals.define_private_builtin_func(config, "initialize", parser_config_initialize, 1);
+    globals.define_builtin(
+        config,
+        builtin("initialize", parser_config_initialize, 1).private(),
+    );
     globals.define_builtin_func(config, "parse", parser_config_parse, 1);
     globals.define_builtin_class_func(parser, "parse", parser_m_parse, 2);
     Globals::class_version_inc();
@@ -69,8 +72,8 @@ fn setup_generator(
 
     globals.define_builtin_class_func(state, "from_state", state_s_from_state, 1);
     globals.define_builtin_class_func(state, "generate", state_s_generate, 3);
-    globals.define_private_builtin_func(state, "_configure", state_configure, 1);
-    globals.define_builtin_func_with(state, "generate", state_generate, 1, 2, false);
+    globals.define_builtin(state, builtin("_configure", state_configure, 1).private());
+    globals.define_builtin(state, builtin("generate", state_generate, 1).max(2));
     globals.define_builtin_func(state, "indent", state_indent, 0);
     globals.define_builtin_func(state, "indent=", state_set_indent, 1);
     globals.define_builtin_func(state, "space", state_space, 0);
@@ -85,21 +88,22 @@ fn setup_generator(
     globals.define_builtin_func(state, "as_json=", state_set_as_json, 1);
     globals.define_builtin_func(state, "max_nesting", state_max_nesting, 0);
     globals.define_builtin_func(state, "max_nesting=", state_set_max_nesting, 1);
-    globals.define_builtin_funcs(
+    globals.define_builtin(
         state,
-        "script_safe",
-        &["script_safe?", "escape_slash", "escape_slash?"],
-        state_script_safe,
-        0,
+        builtin("script_safe", state_script_safe, 0).aliases(&[
+            "script_safe?",
+            "escape_slash",
+            "escape_slash?",
+        ]),
     );
-    globals.define_builtin_funcs(
+    globals.define_builtin(
         state,
-        "script_safe=",
-        &["escape_slash="],
-        state_set_script_safe,
-        1,
+        builtin("script_safe=", state_set_script_safe, 1).aliases(&["escape_slash="]),
     );
-    globals.define_builtin_funcs(state, "strict", &["strict?"], state_strict, 0);
+    globals.define_builtin(
+        state,
+        builtin("strict", state_strict, 0).aliases(&["strict?"]),
+    );
     globals.define_builtin_func(state, "strict=", state_set_strict, 1);
     globals.define_builtin_func(state, "check_circular?", state_check_circular, 0);
     globals.define_builtin_func(state, "allow_nan?", state_allow_nan, 0);
@@ -120,11 +124,9 @@ fn setup_generator(
         state_set_buffer_initial_length,
         1,
     );
-    globals.define_private_builtin_func(
+    globals.define_builtin(
         state,
-        "allow_duplicate_key?",
-        state_allow_duplicate_key,
-        0,
+        builtin("allow_duplicate_key?", state_allow_duplicate_key, 0).private(),
     );
 
     let to_json: [(&str, BuiltinFn); 9] = [
@@ -148,7 +150,7 @@ fn setup_generator(
                     "JSON::Ext::Generator::GeneratorMethods::{name} is missing"
                 ))
             })?;
-        globals.define_builtin_func_with(module.id(), "to_json", func, 0, 1, false);
+        globals.define_builtin(module.id(), builtin("to_json", func, 0).max(1));
     }
     Globals::class_version_inc();
     Ok(Value::nil())

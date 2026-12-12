@@ -30,24 +30,19 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         Value::integer(f64::MANTISSA_DIGITS as i64),
     );
     globals.set_constant_by_str(FLOAT_CLASS, "RADIX", Value::integer(f64::RADIX as i64));
-    globals.define_builtin_inline_funcs(
+    globals.define_builtin(
         FLOAT_CLASS,
-        "to_i",
-        &["to_int"],
-        toi,
-        inline_gen2!(float_toi),
-        0,
+        builtin("to_i", toi, 0)
+            .aliases(&["to_int"])
+            .inline(inline_gen2!(float_toi)),
     );
     // What builtins/float.rb's `floor` / `ceil` / `truncate` convert
     // with: `to_i` with the same inline code under a private `__` name of
     // its own, which a program redefining `to_i` does not change and
     // which leaves no frame in a backtrace (`push_builtin_trace`).
-    let to_i_fid = globals.define_builtin_inline_func(
+    let to_i_fid = globals.define_builtin(
         FLOAT_CLASS,
-        "__to_i",
-        toi,
-        inline_gen2!(float_toi),
-        0,
+        builtin("__to_i", toi, 0).inline(inline_gen2!(float_toi)),
     );
     globals.add_method(
         FLOAT_CLASS,
@@ -55,93 +50,92 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         to_i_fid,
         Visibility::Private,
     );
-    globals.define_basic_op_inline(FLOAT_CLASS, "+", add, float_binop_gen(BinOpK::Add), 1);
-    globals.define_basic_op_inline(FLOAT_CLASS, "-", sub, float_binop_gen(BinOpK::Sub), 1);
-    globals.define_basic_op_inline(FLOAT_CLASS, "*", mul, float_binop_gen(BinOpK::Mul), 1);
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("+", add, 1)
+            .basic_op()
+            .inline_binary(float_binop_gen(BinOpK::Add)),
+    );
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("-", sub, 1)
+            .basic_op()
+            .inline_binary(float_binop_gen(BinOpK::Sub)),
+    );
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("*", mul, 1)
+            .basic_op()
+            .inline_binary(float_binop_gen(BinOpK::Mul)),
+    );
     // `/` keeps its plain-builtin entry flags (it was never a
-    // `define_basic_op` registration); the binary generator gives the
+    // `.basic_op()` registration); the binary generator gives the
     // operator spelling the inline `divsd` the ad-hoc float path emitted,
     // and upgrades the explicit send from the old `CFunc_FF_F` C call.
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         FLOAT_CLASS,
-        "/",
-        &[],
-        div,
-        float_binop_gen(BinOpK::Div),
-        1,
+        builtin("/", div, 1).inline_binary(float_binop_gen(BinOpK::Div)),
     );
-    globals.define_builtin_inline_func(FLOAT_CLASS, "%", rem, inline_gen2!(float_rem), 1);
-    globals.define_builtin_cfunc_ff_f(FLOAT_CLASS, "**", pow, pow_ff_f, 1);
-    globals.define_builtin_inline_unary_func(FLOAT_CLASS, "-@", super::neg, float_neg_gen());
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("%", rem, 1).inline(inline_gen2!(float_rem)),
+    );
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("**", pow, 1).inline_cfunc_ff_f(pow_ff_f),
+    );
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("-@", super::neg, 0).inline_unary(float_neg_gen()),
+    );
     globals.define_builtin_func(FLOAT_CLASS, "hash", hash, 0);
     globals.define_builtin_func(FLOAT_CLASS, "div", div_floor, 1);
     globals.define_builtin_func(FLOAT_CLASS, "modulo", rem, 1);
     globals.define_builtin_func(FLOAT_CLASS, "divmod", divmod, 1);
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         FLOAT_CLASS,
-        "==",
-        &[],
-        eq,
-        float_cmp_gen(CmpKind::Eq),
-        1,
+        builtin("==", eq, 1).inline_binary(float_cmp_gen(CmpKind::Eq)),
     );
     // `Float#===` is a distinct FuncId (not an alias); Eq semantics.
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         FLOAT_CLASS,
-        "===",
-        &[],
-        eq,
-        float_cmp_gen(CmpKind::Eq),
-        1,
+        builtin("===", eq, 1).inline_binary(float_cmp_gen(CmpKind::Eq)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         FLOAT_CLASS,
-        ">=",
-        &[],
-        ge,
-        float_cmp_gen(CmpKind::Ge),
-        1,
+        builtin(">=", ge, 1).inline_binary(float_cmp_gen(CmpKind::Ge)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         FLOAT_CLASS,
-        ">",
-        &[],
-        gt,
-        float_cmp_gen(CmpKind::Gt),
-        1,
+        builtin(">", gt, 1).inline_binary(float_cmp_gen(CmpKind::Gt)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         FLOAT_CLASS,
-        "<=",
-        &[],
-        le,
-        float_cmp_gen(CmpKind::Le),
-        1,
+        builtin("<=", le, 1).inline_binary(float_cmp_gen(CmpKind::Le)),
     );
-    globals.define_builtin_inline_binary_funcs(
+    globals.define_builtin(
         FLOAT_CLASS,
-        "<",
-        &[],
-        lt,
-        float_cmp_gen(CmpKind::Lt),
-        1,
+        builtin("<", lt, 1).inline_binary(float_cmp_gen(CmpKind::Lt)),
     );
     globals.define_builtin_func(FLOAT_CLASS, "<=>", cmp, 1);
     // `floor` / `ceil` / `truncate` are Ruby (builtins/float.rb): with no
     // digit count they are `__to_i` and a comparison, which the JIT
     // compiles in line; a count comes here.
-    globals.define_private_builtin_func(FLOAT_CLASS, "__floor", floor, 1);
-    globals.define_private_builtin_func(FLOAT_CLASS, "__ceil", ceil, 1);
-    globals.define_private_builtin_func(FLOAT_CLASS, "__truncate", truncate, 1);
+    globals.define_builtin(FLOAT_CLASS, builtin("__floor", floor, 1).private());
+    globals.define_builtin(FLOAT_CLASS, builtin("__ceil", ceil, 1).private());
+    globals.define_builtin(FLOAT_CLASS, builtin("__truncate", truncate, 1).private());
     // `round` is Ruby too: a digit count or `half:` comes here as
     // (ndigits, half), 0 and nil when not given.
-    globals.define_private_builtin_func(FLOAT_CLASS, "__round", round, 2);
+    globals.define_builtin(FLOAT_CLASS, builtin("__round", round, 2).private());
     globals.define_builtin_func(FLOAT_CLASS, "finite?", finite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "infinite?", infinite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "nan?", nan, 0);
     globals.define_builtin_func(FLOAT_CLASS, "abs", abs, 0);
     globals.define_builtin_alias(FLOAT_CLASS, "magnitude", "abs");
-    globals.define_builtin_funcs(FLOAT_CLASS, "angle", &["arg", "phase"], angle, 0);
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("angle", angle, 0).aliases(&["arg", "phase"]),
+    );
     globals.define_builtin_func(FLOAT_CLASS, "next_float", next_float, 0);
     globals.define_builtin_func(FLOAT_CLASS, "prev_float", prev_float, 0);
     globals.define_builtin_func(FLOAT_CLASS, "quo", quo, 1);
@@ -149,7 +143,10 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(FLOAT_CLASS, "to_s", float_to_s, 0);
     globals.define_builtin_alias(FLOAT_CLASS, "inspect", "to_s");
     globals.define_builtin_func(FLOAT_CLASS, "to_r", float_to_r, 0);
-    globals.define_builtin_func_with(FLOAT_CLASS, "rationalize", float_rationalize, 0, 1, false);
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("rationalize", float_rationalize, 0).max(1),
+    );
     globals.store[FLOAT_CLASS].clear_alloc_func();
     // Float.new should raise NoMethodError (not TypeError from allocate)
     let float_meta = globals.store.get_metaclass(FLOAT_CLASS).id();

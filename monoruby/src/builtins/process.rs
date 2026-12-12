@@ -23,39 +23,58 @@ pub(super) fn init(globals: &mut Globals) {
     // The overridable fork primitive (Ruby 3.1+): `fork` dispatches
     // through `Process._fork` so subclasses/mocks can intercept it.
     globals.define_builtin_module_func(klass, "_fork", process_fork, 0);
-    globals.define_builtin_module_func_with(klass, "daemon", process_daemon, 0, 2, false);
+    globals.define_builtin(
+        klass,
+        builtin("daemon", process_daemon, 0)
+            .max(2)
+            .module_function(),
+    );
     globals.define_builtin_module_func(klass, "times", times, 0);
     // The pseudo-terminal pair behind `PTY.open` / `PTY.spawn`
     // (stdlib/pty.rb).
     globals.define_builtin_module_func(klass, "__pty_open", pty_open, 0);
-    globals.define_builtin_module_func_with(klass, "clock_gettime", clock_gettime, 1, 2, false);
-    globals.define_builtin_module_func_with(klass, "exit!", process_exit_bang, 0, 1, false);
+    globals.define_builtin(
+        klass,
+        builtin("clock_gettime", clock_gettime, 1)
+            .max(2)
+            .module_function(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("exit!", process_exit_bang, 0)
+            .max(1)
+            .module_function(),
+    );
     globals.define_builtin_module_func(klass, "euid", euid, 0);
     globals.define_builtin_module_func(klass, "last_status", last_status, 0);
     // `waitpid`/`waitpid2` are true aliases (same FuncId), so
     // `Process.method(:waitpid) == Process.method(:wait)` holds.
-    globals.define_builtin_module_funcs_with(
+    globals.define_builtin(
         klass,
-        "wait",
-        &["waitpid"],
-        process_wait,
-        0,
-        2,
-        false,
+        builtin("wait", process_wait, 0)
+            .max(2)
+            .aliases(&["waitpid"])
+            .module_function(),
     );
-    globals.define_builtin_module_funcs_with(
+    globals.define_builtin(
         klass,
-        "wait2",
-        &["waitpid2"],
-        process_wait2,
-        0,
-        2,
-        false,
+        builtin("wait2", process_wait2, 0)
+            .max(2)
+            .aliases(&["waitpid2"])
+            .module_function(),
     );
     globals.define_builtin_module_func(klass, "waitall", process_waitall, 0);
-    globals.define_builtin_module_func_rest(klass, "kill", process_kill);
+    globals.define_builtin(
+        klass,
+        builtin("kill", process_kill, 0).rest().module_function(),
+    );
     globals.define_builtin_module_func(klass, "getrlimit", process_getrlimit, 1);
-    globals.define_builtin_module_func_with(klass, "setrlimit", process_setrlimit, 2, 3, false);
+    globals.define_builtin(
+        klass,
+        builtin("setrlimit", process_setrlimit, 2)
+            .max(3)
+            .module_function(),
+    );
 
     // Process::RLIMIT_* constants for getrlimit / setrlimit (POSIX
     // `<sys/resource.h>` values). MSGQUEUE / NICE / RTPRIO / RTTIME /
@@ -103,9 +122,17 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(klass, "egid", process_egid, 0);
     globals.define_builtin_module_func(klass, "getpgrp", process_getpgrp, 0);
     globals.define_builtin_module_func(klass, "getpgid", process_getpgid, 1);
-    globals.define_builtin_module_func_with(klass, "setpgrp", process_setpgrp, 0, 0, false);
+    globals.define_builtin(
+        klass,
+        builtin("setpgrp", process_setpgrp, 0).module_function(),
+    );
     globals.define_builtin_module_func(klass, "setpgid", process_setpgid, 2);
-    globals.define_builtin_module_func_with(klass, "getsid", process_getsid, 0, 1, false);
+    globals.define_builtin(
+        klass,
+        builtin("getsid", process_getsid, 0)
+            .max(1)
+            .module_function(),
+    );
     globals.define_builtin_module_func(klass, "setsid", process_setsid, 0);
     // Scheduling priority (getpriority(2) / setpriority(2)) and the
     // PRIO_* "which" selectors. Pure libc passthroughs.
@@ -126,13 +153,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(klass, "maxgroups=", process_maxgroups_set, 1);
     globals.define_builtin_module_func(klass, "initgroups", process_initgroups, 2);
     globals.define_builtin_module_func(klass, "argv0", process_argv0, 0);
-    globals.define_builtin_module_func_with(
+    globals.define_builtin(
         klass,
-        "clock_getres",
-        process_clock_getres,
-        1,
-        2,
-        false,
+        builtin("clock_getres", process_clock_getres, 1)
+            .max(2)
+            .module_function(),
     );
     globals.define_builtin_module_func(klass, "warmup", process_warmup, 0);
     globals.define_builtin_module_func(klass, "setproctitle", process_setproctitle, 1);
@@ -191,29 +216,40 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(sys_mod, "getegid", process_egid, 0);
     // `Process.exit` / `Process.abort` / `Process.exec` share their
     // Kernel implementations; CRuby exposes both names.
-    globals.define_builtin_module_func_with(
+    globals.define_builtin(
         klass,
-        "exit",
-        crate::builtins::kernel::exit,
-        0,
-        1,
-        false,
+        builtin("exit", crate::builtins::kernel::exit, 0)
+            .max(1)
+            .module_function(),
     );
-    globals.define_builtin_module_func_with(
+    globals.define_builtin(
         klass,
-        "abort",
-        crate::builtins::kernel::abort,
-        0,
-        1,
-        false,
+        builtin("abort", crate::builtins::kernel::abort, 0)
+            .max(1)
+            .module_function(),
     );
-    globals.define_builtin_module_func_rest(klass, "exec", crate::builtins::kernel::exec);
-    globals.define_builtin_module_func_rest(klass, "spawn", crate::builtins::kernel::spawn);
+    globals.define_builtin(
+        klass,
+        builtin("exec", crate::builtins::kernel::exec, 0)
+            .rest()
+            .module_function(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin("spawn", crate::builtins::kernel::spawn, 0)
+            .rest()
+            .module_function(),
+    );
 
     // Process::Status class — methods defined in Ruby (startup.rb)
     let object_class = globals.store.object_class();
     let status_class = globals.define_class("Status", object_class, klass).id();
-    globals.define_builtin_class_func_with(status_class, "wait", process_status_wait, 0, 2, false);
+    globals.define_builtin(
+        status_class,
+        builtin("wait", process_status_wait, 0)
+            .max(2)
+            .class_method(),
+    );
     // pidfd_open(2) handle for Process.detach's reaper thread (nil when
     // unavailable), CLOEXEC by construction.
     globals.define_builtin_module_func(klass, "__pidfd_open", process_pidfd_open, 1);
@@ -225,7 +261,10 @@ pub(super) fn init(globals: &mut Globals) {
     let signal = globals.define_toplevel_module("Signal").id();
     globals.define_builtin_module_func(signal, "list", signal_list, 0);
     globals.define_builtin_module_func(signal, "signame", signal_signame, 1);
-    globals.define_builtin_module_func_with(signal, "trap", signal_trap, 1, 2, false);
+    globals.define_builtin(
+        signal,
+        builtin("trap", signal_trap, 1).max(2).module_function(),
+    );
 }
 
 ///

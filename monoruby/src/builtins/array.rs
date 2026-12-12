@@ -19,7 +19,10 @@ pub(super) fn init(globals: &mut Globals) {
     // the specialized inline path. The old native override invoked
     // `initialize` through the generic `invoke_method_inner`, paying a
     // global method-cache lookup per construction.
-    globals.define_builtin_class_func_rest(ARRAY_CLASS, "[]", array_class_bracket);
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("[]", array_class_bracket, 0).rest().class_method(),
+    );
     globals.define_builtin_class_func(ARRAY_CLASS, "try_convert", array_try_convert, 1);
     globals.store[ARRAY_CLASS].set_alloc_func(array_alloc_func);
     // NOTE: no native `Array#initialize` either — the definition lives in
@@ -30,42 +33,34 @@ pub(super) fn init(globals: &mut Globals) {
     // suite), and a future pre-load `Array.new(n)` fails loudly through
     // `Object#initialize`'s arity check rather than silently diverging.
     // Native legs of the Ruby `initialize` (private, `__`-prefixed).
-    globals.define_private_builtin_func(ARRAY_CLASS, "__init_fill", init_fill, 2);
-    globals.define_private_builtin_func(ARRAY_CLASS, "__init_from", init_from, 1);
-    globals.define_private_builtin_func(ARRAY_CLASS, "__size_to_int", size_to_int, 1);
+    globals.define_builtin(ARRAY_CLASS, builtin("__init_fill", init_fill, 2).private());
+    globals.define_builtin(ARRAY_CLASS, builtin("__init_from", init_from, 1).private());
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("__size_to_int", size_to_int, 1).private(),
+    );
     // `flat_map` in builtins/array.rb: the block's Array, appended in one
     // native call (`Array#concat` takes a rest argument and converts each).
-    globals.define_private_builtin_func(ARRAY_CLASS, "__concat_to", concat_to, 2);
-    let size_fid = globals.define_builtin_inline_funcs(
+    globals.define_builtin(ARRAY_CLASS, builtin("__concat_to", concat_to, 2).private());
+    let size_fid = globals.define_builtin(
         ARRAY_CLASS,
-        "size",
-        &["length"],
-        size,
-        inline_gen2!(array_size),
-        0,
+        builtin("size", size, 0)
+            .aliases(&["length"])
+            .inline(inline_gen2!(array_size)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         ARRAY_CLASS,
-        "clone",
-        clone,
-        inline_gen2!(array_clone),
-        0,
+        builtin("clone", clone, 0).inline(inline_gen2!(array_clone)),
     );
-    globals.define_builtin_inline_func(
+    globals.define_builtin(
         ARRAY_CLASS,
-        "dup",
-        dup,
-        inline_gen2!(array_dup_inline),
-        0,
+        builtin("dup", dup, 0).inline(inline_gen2!(array_dup_inline)),
     );
     // `count` is Ruby (builtins/array.rb); `count(item)` comes here.
-    globals.define_private_builtin_func(ARRAY_CLASS, "__count_eq", count, 1);
-    globals.define_builtin_inline_func(
+    globals.define_builtin(ARRAY_CLASS, builtin("__count_eq", count, 1).private());
+    globals.define_builtin(
         ARRAY_CLASS,
-        "empty?",
-        empty,
-        inline_gen2!(array_empty),
-        0,
+        builtin("empty?", empty, 0).inline(inline_gen2!(array_empty)),
     );
     globals.define_builtin_func(ARRAY_CLASS, "inspect", inspect, 0);
     globals.define_builtin_alias(ARRAY_CLASS, "to_s", "inspect");
@@ -78,53 +73,42 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(ARRAY_CLASS, "*", mul, 1);
     globals.define_builtin_func(ARRAY_CLASS, "&", and, 1);
     globals.define_builtin_func(ARRAY_CLASS, "|", or, 1);
-    globals.define_builtin_func_with(ARRAY_CLASS, "shift", shift, 0, 1, false);
-    globals.define_builtin_func_rest(ARRAY_CLASS, "unshift", unshift);
+    globals.define_builtin(ARRAY_CLASS, builtin("shift", shift, 0).max(1));
+    globals.define_builtin(ARRAY_CLASS, builtin("unshift", unshift, 0).rest());
     globals.define_builtin_alias(ARRAY_CLASS, "prepend", "unshift");
-    globals.define_builtin_inline_funcs_with(
+    globals.define_builtin(
         ARRAY_CLASS,
-        "concat",
-        &[],
-        concat,
-        inline_gen2!(array_concat),
-        0,
-        0,
-        true,
+        builtin("concat", concat, 0)
+            .rest()
+            .inline(inline_gen2!(array_concat)),
     );
-    globals.define_builtin_inline_func(ARRAY_CLASS, "<<", shl, inline_gen2!(array_shl), 1);
-    globals.define_builtin_inline_funcs_with(
+    globals.define_builtin(
         ARRAY_CLASS,
-        "push",
-        &[],
-        push,
-        inline_gen2!(array_push),
-        0,
-        0,
-        true,
+        builtin("<<", shl, 1).inline(inline_gen2!(array_shl)),
+    );
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("push", push, 0)
+            .rest()
+            .inline(inline_gen2!(array_push)),
     );
     globals.define_builtin_alias(ARRAY_CLASS, "append", "push");
-    globals.define_builtin_func_with(ARRAY_CLASS, "pop", pop, 0, 1, false);
+    globals.define_builtin(ARRAY_CLASS, builtin("pop", pop, 0).max(1));
     globals.define_builtin_func(ARRAY_CLASS, "==", eq, 1);
     globals.define_builtin_func(ARRAY_CLASS, "eql?", eql, 1);
     globals.define_builtin_func(ARRAY_CLASS, "<=>", cmp, 1);
-    globals.define_builtin_inline_funcs_with(
+    globals.define_builtin(
         ARRAY_CLASS,
-        "[]",
-        &["slice"],
-        index,
-        inline_gen2!(array_index),
-        1,
-        2,
-        false,
+        builtin("[]", index, 1)
+            .max(2)
+            .aliases(&["slice"])
+            .inline(inline_gen2!(array_index)),
     );
-    let aset_fid = globals.define_builtin_inline_func_with(
+    let aset_fid = globals.define_builtin(
         ARRAY_CLASS,
-        "[]=",
-        index_assign,
-        inline_gen2!(array_index_assign),
-        2,
-        3,
-        false,
+        builtin("[]=", index_assign, 2)
+            .max(3)
+            .inline(inline_gen2!(array_index_assign)),
     );
     // What the methods of builtins/array.rb read and write the receiver
     // with, so that an Array subclass (or a program) redefining `size`,
@@ -137,14 +121,11 @@ pub(super) fn init(globals: &mut Globals) {
     for (name, fid) in [("__size", size_fid), ("__aset", aset_fid)] {
         globals.add_method(ARRAY_CLASS, IdentId::get_id(name), fid, Visibility::Private);
     }
-    let aref_fid = globals.define_builtin_inline_func_with(
+    let aref_fid = globals.define_builtin(
         ARRAY_CLASS,
-        "__aref",
-        aref,
-        inline_gen2!(array_aref),
-        1,
-        2,
-        false,
+        builtin("__aref", aref, 1)
+            .max(2)
+            .inline(inline_gen2!(array_aref)),
     );
     globals.add_method(
         ARRAY_CLASS,
@@ -152,31 +133,37 @@ pub(super) fn init(globals: &mut Globals) {
         aref_fid,
         Visibility::Private,
     );
-    globals.define_private_builtin_func(ARRAY_CLASS, "__each_basic?", each_basic, 0);
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("__each_basic?", each_basic, 0).private(),
+    );
     globals.define_builtin_func(ARRAY_CLASS, "clear", clear, 0);
     // `rb_scan_args(argc, argv, block ? "02" : "12", …)` in CRuby.
-    let fill_fid = globals.define_builtin_func_with(ARRAY_CLASS, "fill", fill, 0, 3, false);
+    let fill_fid = globals.define_builtin(ARRAY_CLASS, builtin("fill", fill, 0).max(3));
     globals.store[fill_fid]
         .set_block_arity(0..=2, 1..=3)
         .unwrap();
     globals.define_builtin_func(ARRAY_CLASS, "drop", drop, 1);
-    globals.define_builtin_func_rest(ARRAY_CLASS, "zip", zip);
+    globals.define_builtin(ARRAY_CLASS, builtin("zip", zip, 0).rest());
     // `inject` / `reduce` are Ruby (builtins/array.rb); the `inject(sym)` /
     // `inject(init, sym)` forms come here.
-    globals.define_private_builtin_func_with(ARRAY_CLASS, "__inject", inject, 0, 2, false);
-    globals.define_builtin_func_with(ARRAY_CLASS, "join", join, 0, 1, false);
+    globals.define_builtin(ARRAY_CLASS, builtin("__inject", inject, 0).max(2).private());
+    globals.define_builtin(ARRAY_CLASS, builtin("join", join, 0).max(1));
     // `first` / `last` are Ruby (builtins/array.rb), as in CRuby's
     // array.rb: the no-argument form is `__aref(0)` / `__aref(-1)` there,
     // which the JIT inlines, and `first(n)` / `last(n)` come here.
-    globals.define_private_builtin_func(ARRAY_CLASS, "__first", first, 1);
-    globals.define_private_builtin_func(ARRAY_CLASS, "__last", last, 1);
-    globals.define_builtin_func_with(ARRAY_CLASS, "fetch", fetch, 1, 2, false);
+    globals.define_builtin(ARRAY_CLASS, builtin("__first", first, 1).private());
+    globals.define_builtin(ARRAY_CLASS, builtin("__last", last, 1).private());
+    globals.define_builtin(ARRAY_CLASS, builtin("fetch", fetch, 1).max(2));
     globals.define_builtin_func(ARRAY_CLASS, "take", take, 1);
-    globals.define_builtin_func_with(ARRAY_CLASS, "sum", sum, 0, 1, false);
-    globals.define_builtin_func_with(ARRAY_CLASS, "min", min, 0, 1, false);
-    globals.define_builtin_func_with(ARRAY_CLASS, "max", max, 0, 1, false);
+    globals.define_builtin(ARRAY_CLASS, builtin("sum", sum, 0).max(1));
+    globals.define_builtin(ARRAY_CLASS, builtin("min", min, 0).max(1));
+    globals.define_builtin(ARRAY_CLASS, builtin("max", max, 0).max(1));
     globals.define_builtin_func(ARRAY_CLASS, "minmax", minmax, 0);
-    globals.define_builtin_funcs(ARRAY_CLASS, "filter!", &["select!"], filter_, 0);
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("filter!", filter_, 0).aliases(&["select!"]),
+    );
     globals.define_builtin_func(ARRAY_CLASS, "keep_if", keep_if, 0);
     globals.define_builtin_func(ARRAY_CLASS, "reject!", reject_, 0);
     globals.define_builtin_func(ARRAY_CLASS, "delete_if", delete_if, 0);
@@ -187,84 +174,66 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(ARRAY_CLASS, "group_by", group_by, 0);
     // `all?` / `any?` / `find` / `detect` are Ruby (builtins/array.rb);
     // the block-less, pattern-less `any?` / `all?` come here.
-    globals.define_private_builtin_func(ARRAY_CLASS, "__any_truthy?", any_truthy, 0);
-    globals.define_private_builtin_func(ARRAY_CLASS, "__all_truthy?", all_truthy, 0);
-    globals.define_builtin_func_with(ARRAY_CLASS, "rfind", rfind, 0, 1, false);
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("__any_truthy?", any_truthy, 0).private(),
+    );
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("__all_truthy?", all_truthy, 0).private(),
+    );
+    globals.define_builtin(ARRAY_CLASS, builtin("rfind", rfind, 0).max(1));
     globals.define_builtin_func(ARRAY_CLASS, "grep", grep, 1);
     globals.define_builtin_func(ARRAY_CLASS, "include?", include_, 1);
     globals.define_builtin_func(ARRAY_CLASS, "reverse", reverse, 0);
     globals.define_builtin_func(ARRAY_CLASS, "reverse!", reverse_, 0);
     globals.define_builtin_func(ARRAY_CLASS, "transpose", transpose, 0);
-    globals.define_builtin_inline_func_with(
+    globals.define_builtin(
         ARRAY_CLASS,
-        "rotate!",
-        rotate_,
-        inline_gen2!(array_rotate_),
-        0,
-        1,
-        false,
+        builtin("rotate!", rotate_, 0)
+            .max(1)
+            .inline(inline_gen2!(array_rotate_)),
     );
-    globals.define_builtin_func_with(ARRAY_CLASS, "rotate", rotate, 0, 1, false);
-    globals.define_builtin_func_rest(ARRAY_CLASS, "product", product);
+    globals.define_builtin(ARRAY_CLASS, builtin("rotate", rotate, 0).max(1));
+    globals.define_builtin(ARRAY_CLASS, builtin("product", product, 0).rest());
 
-    globals.define_builtin_func_rest(ARRAY_CLASS, "union", union);
-    globals.define_builtin_func_rest(ARRAY_CLASS, "difference", difference);
-    globals.define_builtin_func_rest(ARRAY_CLASS, "intersection", intersection);
+    globals.define_builtin(ARRAY_CLASS, builtin("union", union, 0).rest());
+    globals.define_builtin(ARRAY_CLASS, builtin("difference", difference, 0).rest());
+    globals.define_builtin(ARRAY_CLASS, builtin("intersection", intersection, 0).rest());
     globals.define_builtin_func(ARRAY_CLASS, "intersect?", intersect_, 1);
     globals.define_builtin_func(ARRAY_CLASS, "uniq", uniq, 0);
     globals.define_builtin_func(ARRAY_CLASS, "uniq!", uniq_, 0);
-    globals.define_builtin_func_with(ARRAY_CLASS, "slice!", slice_, 1, 2, false);
-    globals.define_builtin_func_with_kw(ARRAY_CLASS, "pack", pack, 1, 1, false, &["buffer"], false);
-    globals.define_builtin_func_with(ARRAY_CLASS, "flatten", flatten, 0, 1, false);
-    globals.define_builtin_func_with(ARRAY_CLASS, "flatten!", flatten_, 0, 1, false);
+    globals.define_builtin(ARRAY_CLASS, builtin("slice!", slice_, 1).max(2));
+    globals.define_builtin(ARRAY_CLASS, builtin("pack", pack, 1).kw(&["buffer"]));
+    globals.define_builtin(ARRAY_CLASS, builtin("flatten", flatten, 0).max(1));
+    globals.define_builtin(ARRAY_CLASS, builtin("flatten!", flatten_, 0).max(1));
     globals.define_builtin_func(ARRAY_CLASS, "compact", compact, 0);
     globals.define_builtin_func(ARRAY_CLASS, "compact!", compact_, 0);
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(
         ARRAY_CLASS,
-        "sample",
-        sample,
-        0,
-        1,
-        false,
-        &["random"],
-        false,
+        builtin("sample", sample, 0).max(1).kw(&["random"]),
     );
-    globals.define_builtin_func_with_kw(
+    globals.define_builtin(ARRAY_CLASS, builtin("shuffle", shuffle, 0).kw(&["random"]));
+    globals.define_builtin(
         ARRAY_CLASS,
-        "shuffle",
-        shuffle,
-        0,
-        0,
-        false,
-        &["random"],
-        false,
-    );
-    globals.define_builtin_func_with_kw(
-        ARRAY_CLASS,
-        "shuffle!",
-        shuffle_,
-        0,
-        0,
-        false,
-        &["random"],
-        false,
+        builtin("shuffle!", shuffle_, 0).kw(&["random"]),
     );
     globals.define_builtin_func(ARRAY_CLASS, "delete", delete, 1);
     globals.define_builtin_func(ARRAY_CLASS, "delete_at", delete_at, 1);
-    globals.define_builtin_funcs_with(
+    globals.define_builtin(
         ARRAY_CLASS,
-        "find_index",
-        &["index"],
-        find_index,
-        0,
-        1,
-        false,
+        builtin("find_index", find_index, 0)
+            .max(1)
+            .aliases(&["index"]),
     );
-    globals.define_builtin_func_with(ARRAY_CLASS, "insert", insert, 1, 1, true);
+    globals.define_builtin(ARRAY_CLASS, builtin("insert", insert, 1).rest());
     globals.define_builtin_func(ARRAY_CLASS, "replace", replace, 1);
     // A method of its own, as in CRuby, and private as every
     // `initialize_copy` is (an alias would carry `replace`'s visibility).
-    globals.define_private_builtin_func(ARRAY_CLASS, "initialize_copy", replace, 1);
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("initialize_copy", replace, 1).private(),
+    );
     init_recv_escape(globals);
 }
 
