@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-08aa56b3.js";
+            window.path_to_searchindex_js = "searchindex-d2862c7e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6792,9 +6792,9 @@ GVL を取り、<code>Executor::invoke_proc</code> で本体ブロックを <str
 <code>vm::unadopt</code>。</li>
 </ol>
 <h3 id="123-park--unpark"><a class="header" href="#123-park--unpark">12.3 park / unpark</a></h3>
-<pre><code>park(cur, state, fds, deadline):        // GVL を持って呼ぶ
+<pre><code>park(cur, state, fds, deadline, deadly): // GVL を持って呼ぶ
   state / park_indefinite / resume_exec を記録; main なら main_exec を publish
-  fds も deadline も無い park なら deadlock 検査(12.4)
+  deadly で fds も deadline も無い park なら deadlock 検査(12.4)
   release(GVL)
   poll([wake_fd] + fds, timeout)
   acquire(GVL)                          // ここから書き手は居ない
@@ -6818,10 +6818,23 @@ drain してから次の park に入るため、古い byte で空振りする�
 unpark し、起きた側は stream が閉じているのを見て <code>IOError</code>(CRuby の
 <code>rb_thread_fd_close</code> 相当)。</p>
 <h3 id="124-デッドロック検出と停止"><a class="header" href="#124-デッドロック検出と停止">12.4 デッドロック検出と停止</a></h3>
-<p>スケジューラループは無いので <strong>park の入口で</strong> 判定する: 自分が deadline も fd も無い park に入ろうと
-していて、他の生存スレッドがすべて同じ状態(<code>park_indefinite</code>)なら
+<p>スケジューラループは無いので <strong>park の入口で</strong> 判定する: 自分が deadline も fd も無い
+“deadly” な park に入ろうとしていて、他の生存スレッドがすべて同じ状態(<code>park_indefinite</code>)なら
 <code>fatal "No live threads left. Deadlock?"</code>。main 自身なら即 <code>Err</code>、他スレッドなら
-main の <code>pending</code> に <code>Raise(fatal)</code> を積んで unpark する。判定は park の入口だけ
+main の <code>pending</code> に <code>Raise(fatal)</code> を積んで unpark する。deadly なのは CRuby の
+<code>rb_thread_sleep_deadly</code>(<code>SLEEP_DEADLOCKABLE</code>)に当たる待ち — <code>Thread.stop</code>、
+<code>Thread.__stop</code> の上の <code>Queue#pop</code> / <code>Mutex#lock</code> / <code>ConditionVariable#wait</code>、
+期限なしの <code>#join</code> — だけで、期限なしの <code>Kernel#sleep</code> は CRuby の
+<code>rb_thread_sleep_forever</code> と同じく数えない(シグナルで起こされるのを待つ待ちなので、
+<code>Thread.new { sleep }.join</code> はデッドロックにならず待ち続ける、#2476)。
+<code>Thread#inspect</code> はこの <code>park_indefinite</code> なスレッドを <code>sleep_forever</code> と表示する
+(<code>Thread#status</code> は <code>"sleep"</code> のまま、#2477)。</p>
+<p>メッセージの後ろには CRuby の <code>debug_deadlock_check</code> と同じ形のダンプが付く(#2314):
+生存スレッド数と sleep 数、検出したスレッドと main の control block のアドレス、
+続いて main から順に各スレッドの <code>inspect</code>、<code>rb_thread_t:</code>(<code>ThreadInner</code> のアドレス)、
+<code>native:</code>(カーネルスレッド id)、<code>int:0</code>、そのスレッドを <code>#join</code> で待つスレッド
+(<code>depended by:</code>)、バックトレース。CRuby が Mutex 待ちのスレッドに付ける
+<code> mutex:N cond:N</code> は出さない(Mutex は Ruby で、待ちはただの park)。判定は park の入口だけ
 なので、待っている間に他のスレッドが死んで残りが全員 park 中になっても起きない —
 CRuby も同じ(<code>rb_check_deadlock</code> は <code>sleep_forever</code> の入口でしか呼ばれない)。
 GVL 待ちや <code>without_gvl</code> 中のスレッドは <code>Runnable</code> なのでデッドロックではない。</p>
