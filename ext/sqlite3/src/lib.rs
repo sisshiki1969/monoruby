@@ -543,16 +543,28 @@ unsafe fn column_value(ctx: &Ctx, stmt: *mut sq::sqlite3_stmt, i: c_int) -> Valu
 /// # Safety
 /// As `column_value`.
 unsafe fn row_value(ctx: &Ctx, stmt: *mut sq::sqlite3_stmt) -> Value {
-    let row = ctx.ary_new();
     // SAFETY: the caller's contract.
-    let count = unsafe { sq::sqlite3_column_count(stmt) };
-    for i in 0..count {
+    let count = unsafe { sq::sqlite3_column_count(stmt) }.max(0) as usize;
+    // The columns are gathered first and the Array is made from them in
+    // one call (a push per column cost ~120 Ir each). Nothing between
+    // here and `ary_from` reaches Ruby, so the values need no rooting.
+    let mut small = [Value::nil(); ROW_SMALL];
+    let mut big = Vec::new();
+    let vals: &mut [Value] = if count <= ROW_SMALL {
+        &mut small[..count]
+    } else {
+        big.resize(count, Value::nil());
+        &mut big
+    };
+    for (i, slot) in vals.iter_mut().enumerate() {
         // SAFETY: `i` is below the column count.
-        let v = unsafe { column_value(ctx, stmt, i) };
-        let _ = ctx.ary_push(row, v);
+        *slot = unsafe { column_value(ctx, stmt, i as c_int) };
     }
-    row
+    ctx.ary_from(vals)
 }
+
+/// Columns of a row gathered on the stack; a wider row uses a `Vec`.
+const ROW_SMALL: usize = 32;
 
 /// The current row of `stmt` with every column as text, which is what
 /// `exec_batch` answers (the C extension's batch path reads through
@@ -1855,13 +1867,18 @@ fn stmt_closed_p(ctx: &mut Ctx, this: Value, _: &[Value], _: Block) -> Result<Va
 ///
 /// The row is read here, in one call.
 fn stmt_step(ctx: &mut Ctx, this: Value, _: &[Value], _: Block) -> Result<Value> {
-    let stmt = stmt_of(ctx, this)?;
+    // One payload lookup for both checks (`stmt_of` would be a second).
+    let h = stmt_handle(ctx, this)?;
+    if h.stmt.is_null() {
+        return Err(err_sqlite3(ctx, "cannot use a closed statement"));
+    }
     // A statement that already reported `SQLITE_DONE` answers nil without
     // stepping: `sqlite3_step` past the end silently resets and re-runs the
     // query, and the C extension's `done_p` guard is what stops that.
-    if stmt_handle(ctx, this)?.done {
+    if h.done {
         return Ok(Value::nil());
     }
+    let stmt = h.stmt;
     // A user function or the busy handler reaches the interpreter
     // through `with_callbacks`, and leaves an exception there rather than
     // unwinding through SQLite.

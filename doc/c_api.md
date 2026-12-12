@@ -1632,6 +1632,7 @@ CRuby と違うコードパスになる。
 | `ivar_get_sym` / `ivar_set_sym` | `rb_ivar_get` / `rb_ivar_set` / `rb_attr_get` を名前の文字列に戻さずに。`@` のない名前（隠し ivar、liquid-c の `vm` など）は `/` 付きの名前にした ID を層が小さなキャッシュに持つ。以前は毎回名前を組み立てて intern し直していた（1 回 550 Ir） |
 | `str_append` | `rb_str_buf_append`（`rb_str_append` も）: `String#<<` に String を渡したときと同じ処理を呼び出しなしで（frozen 判定、エンコーディングの合わせ方、`Encoding::CompatibilityError`）。以前はエンコーディングを ABI で 3 回問い合わせてから追記していた（1 回 890 Ir → 510 Ir） |
 | `enc_define_dummy` / `enc_alias` | `rb_define_dummy_encoding` / `rb_enc_alias`: 実行時のダミーエンコーディングと別名（§3.6） |
+| `ary_new_from_values` | 値の並びから Array を一度に作る（`monoruby_ext` の `Ctx::ary_from`）。sqlite3 拡張は 1 行ぶんの列をこれで Array にする。以前は `ary_new` のあと列ごとに `ary_push` で、1 行 8 列なら ABI を 9 回渡っていた |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。
