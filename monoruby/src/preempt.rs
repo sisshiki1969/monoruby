@@ -23,6 +23,24 @@
 //! why the timer does not use poll_flag.rs's registries: excluding
 //! teardown needs the lock.)
 //!
+//! ## Starting and stopping the timer
+//!
+//! Whether a timer thread exists is one atomic word, [`Shared::run`]
+//! (`IDLE` / `RUNNING` / `STOP_REQUESTED`), and both sides decide
+//! through it alone. The timer leaves only by
+//! `compare_exchange(STOP_REQUESTED, IDLE)`, so its "I am exiting" is
+//! one atomic step; [`on_thread_count`] wants a timer by
+//! `swap(RUNNING)` and spawns one exactly when the previous state was
+//! `IDLE`. A stop request that races with a new thread is therefore
+//! either withdrawn before the timer looks (the timer finds `RUNNING`
+//! and keeps ticking) or seen after the timer has gone (the swap finds
+//! `IDLE` and spawns a new one). Asking `JoinHandle::is_finished`
+//! instead, as this module once did, left a window between the timer's
+//! check of a stop flag and its return in which a new thread cleared the
+//! flag, saw the old timer still running and started none: two live
+//! threads and no preemption, so a main thread busy-waiting on the other
+//! spun forever (#2475).
+//!
 //! ## Env switches
 //!
 //! - `MONORUBY_NO_PREEMPT=1` — never start the timer (cooperative-only,
@@ -32,7 +50,7 @@
 //!   safepoint performs a switch attempt: the deterministic torture
 //!   mode, the scheduling analog of `gc-stress`.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::poll_flag::PREEMPT_LANE;
@@ -40,9 +58,19 @@ use crate::poll_flag::PREEMPT_LANE;
 /// Timeslice; the same order of magnitude as CRuby's thread quantum.
 const TICK: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// [`Shared::run`]: no timer thread exists (or the one that existed has
+/// committed to exiting and touches nothing more).
+const IDLE: u8 = 0;
+/// A timer thread exists and keeps ticking.
+const RUNNING: u8 = 1;
+/// A timer thread exists and exits at its next tick, unless the request
+/// is withdrawn (back to `RUNNING`) first.
+const STOP_REQUESTED: u8 = 2;
+
 struct Shared {
-    /// Tells the timer thread to exit at its next tick.
-    stop: AtomicBool,
+    /// `IDLE` / `RUNNING` / `STOP_REQUESTED`: whether a timer thread
+    /// exists and whether it should go on (see the module docs).
+    run: AtomicU8,
     /// Address of this interpreter's poll word (0 = detached). The mutex
     /// makes timer writes and detachment mutually exclusive, so the
     /// timer can never write into freed JIT memory.
@@ -58,7 +86,7 @@ impl State {
     pub(crate) fn new() -> Self {
         State {
             shared: Arc::new(Shared {
-                stop: AtomicBool::new(false),
+                run: AtomicU8::new(IDLE),
                 flag_addr: Mutex::new(0),
             }),
             timer: None,
@@ -103,7 +131,29 @@ pub(crate) fn codegen_dropped() {
 /// Zero the timer's copy of the poll-word address and ask it to stop.
 pub(crate) fn detach(st: &State) {
     *st.shared.flag_addr.lock().unwrap() = 0;
-    st.shared.stop.store(true, Ordering::Relaxed);
+    request_stop(&st.shared);
+}
+
+/// Ask a running timer to exit at its next tick. Only `RUNNING` moves:
+/// an `IDLE` word has no timer to stop, and turning it into
+/// `STOP_REQUESTED` would make the next [`on_thread_count`] believe a
+/// timer still exists.
+fn request_stop(shared: &Shared) {
+    let _ =
+        shared
+            .run
+            .compare_exchange(RUNNING, STOP_REQUESTED, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// The timer's decision after a sleep: `true` to exit. Exiting is the
+/// `STOP_REQUESTED -> IDLE` exchange itself, so once it succeeds the
+/// next [`on_thread_count`] that wants a timer sees `IDLE` and starts
+/// a new one.
+fn timer_should_exit(shared: &Shared) -> bool {
+    shared
+        .run
+        .compare_exchange(STOP_REQUESTED, IDLE, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
 }
 
 /// The live (non-dead) thread count changed. The timer runs exactly
@@ -117,17 +167,19 @@ pub(crate) fn on_thread_count(live: usize) {
     STATE.with(|st| {
         let mut st = st.borrow_mut();
         if live >= 2 {
-            st.shared.stop.store(false, Ordering::Relaxed);
-            let running = st.timer.as_ref().is_some_and(|t| !t.is_finished());
-            if !running {
-                if let Some(t) = st.timer.take() {
-                    let _ = t.join();
-                }
+            // `RUNNING` or `STOP_REQUESTED`: the timer is still there and
+            // now keeps going. `IDLE`: it is gone, or has committed to
+            // leaving, so start a new one.
+            if st.shared.run.swap(RUNNING, Ordering::AcqRel) == IDLE {
+                // The old timer, if any, did its last step in
+                // `timer_should_exit` and only returns from here on, so
+                // its handle is dropped rather than joined.
+                drop(st.timer.take());
                 let shared = st.shared.clone();
                 st.timer = Some(std::thread::spawn(move || timer_loop(shared)));
             }
         } else {
-            st.shared.stop.store(true, Ordering::Relaxed);
+            request_stop(&st.shared);
         }
     });
 }
@@ -135,7 +187,7 @@ pub(crate) fn on_thread_count(live: usize) {
 fn timer_loop(shared: Arc<Shared>) {
     loop {
         std::thread::sleep(TICK);
-        if shared.stop.load(Ordering::Relaxed) {
+        if timer_should_exit(&shared) {
             return;
         }
         let addr = shared.flag_addr.lock().unwrap();
@@ -192,7 +244,7 @@ impl ForkState {
         let _ = STATE.try_with(|st| {
             let mut st = st.borrow_mut();
             st.shared = Arc::new(Shared {
-                stop: AtomicBool::new(false),
+                run: AtomicU8::new(IDLE),
                 flag_addr: Mutex::new(self.flag_addr),
             });
             st.timer = None;
@@ -211,6 +263,108 @@ pub(crate) fn stress_renudge() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Install a stand-in for a timer thread that has not returned yet:
+    /// a thread parked until the returned sender is dropped. Its
+    /// `JoinHandle` is not finished, which is what made #2475 possible.
+    fn fake_timer(run: u8) -> (std::thread::ThreadId, std::sync::mpsc::Sender<()>) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let id = handle.thread().id();
+        STATE.with(|st| {
+            let mut st = st.borrow_mut();
+            st.shared.run.store(run, Ordering::Release);
+            st.timer = Some(handle);
+        });
+        (id, tx)
+    }
+
+    fn timer_id() -> Option<std::thread::ThreadId> {
+        STATE.with(|st| st.borrow().timer.as_ref().map(|t| t.thread().id()))
+    }
+
+    fn run_state() -> u8 {
+        STATE.with(|st| st.borrow().shared.run.load(Ordering::Acquire))
+    }
+
+    /// Stop a real timer started by a test and wait for it to leave.
+    fn wind_down() {
+        on_thread_count(1);
+        let t = STATE.with(|st| st.borrow_mut().timer.take());
+        if let Some(t) = t {
+            t.join().unwrap();
+        }
+        assert_eq!(run_state(), IDLE);
+    }
+
+    /// #2475: the timer commits to exiting (a thread died) and, before it
+    /// has returned, a new thread makes the count 2 again. A new timer
+    /// must start even though the old one's handle is not finished yet;
+    /// the old code checked `is_finished`, found it running, started
+    /// none, and left two threads with no preemption.
+    #[test]
+    fn a_timer_starts_when_the_old_one_has_committed_to_exiting() {
+        if no_preempt() || stress() {
+            return;
+        }
+        let (old, release) = fake_timer(RUNNING);
+        // A thread dies.
+        on_thread_count(1);
+        assert_eq!(run_state(), STOP_REQUESTED);
+        // The old timer wakes up and decides to exit; it has not returned.
+        assert!(timer_should_exit(
+            &STATE.with(|st| st.borrow().shared.clone())
+        ));
+        assert_eq!(run_state(), IDLE);
+        // `Thread.new`.
+        on_thread_count(2);
+        assert_eq!(run_state(), RUNNING);
+        let new = timer_id().unwrap();
+        assert_ne!(new, old, "no new timer was started");
+        drop(release);
+        wind_down();
+    }
+
+    /// The other order: the stop request is withdrawn before the timer
+    /// looks. The old timer goes on ticking and no second one starts.
+    #[test]
+    fn a_withdrawn_stop_keeps_the_old_timer() {
+        if no_preempt() || stress() {
+            return;
+        }
+        let (old, release) = fake_timer(RUNNING);
+        on_thread_count(1);
+        on_thread_count(2);
+        assert_eq!(run_state(), RUNNING);
+        assert!(!timer_should_exit(
+            &STATE.with(|st| st.borrow().shared.clone())
+        ));
+        assert_eq!(timer_id(), Some(old));
+        // Retire the stand-in by hand: it never looks at the word.
+        STATE.with(|st| st.borrow().shared.run.store(IDLE, Ordering::Release));
+        drop(release);
+        let t = STATE.with(|st| st.borrow_mut().timer.take()).unwrap();
+        t.join().unwrap();
+    }
+
+    /// A stop request with no timer leaves the word `IDLE`, so the next
+    /// `on_thread_count(2)` still starts one.
+    #[test]
+    fn a_stop_without_a_timer_does_not_block_the_next_start() {
+        if no_preempt() || stress() {
+            return;
+        }
+        assert_eq!(run_state(), IDLE);
+        on_thread_count(1);
+        STATE.with(|st| detach(&st.borrow()));
+        assert_eq!(run_state(), IDLE);
+        on_thread_count(2);
+        assert_eq!(run_state(), RUNNING);
+        assert!(timer_id().is_some());
+        wind_down();
+    }
 
     /// The hazard [`ForkState`] exists for: a `fork(2)` that catches the
     /// timer thread holding `flag_addr`. That thread is not one of the
