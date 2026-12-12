@@ -316,8 +316,8 @@ String になる）。**リテラル断片はインターン済み frozen テン
   オペランドあたり 8 命令増えた。
 - ユーザーの `to_s` が非 String を返せば `#<Class:0xADDR>` に落とす。
 
-JIT の `TraceIr::ConcatStr` → `AsmInst::ConcatStr` → `LInst::ConcatStr` →
-`emit_concat_str` は同じヘルパへの call。
+JIT の `TraceIr::ConcatStr` → `AsmInst::ConcatStr` → `LInst::CallRuntime`
+(`emit_concat_str`)は同じヘルパへの call。
 
 ### 4.3 `==` / `eql?` / `!=` / `<=>` / `hash`
 

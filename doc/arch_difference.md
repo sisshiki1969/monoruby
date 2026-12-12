@@ -32,7 +32,12 @@ each `AsmInst` by one of two routes:
    structurally: it builds `LInst`s for the per-arch `encode_linst`
    (`doc/lir.md`), or calls a per-arch emission helper (`emit_*`,
    `guard_class` / `a64_guard_class`, `integer_binop` /
-   `a64_integer_binop`, …). Only the emitted bytes differ per arch.
+   `a64_integer_binop`, …). Only the emitted bytes differ per arch. A
+   runtime call whose arguments are only the executor, the globals,
+   immediates and frame slots is one `LInst::CallRuntime` built in
+   `compile_shared.rs` (the `defined?` family, `undef` / `alias`, global
+   and class variables, `ConcatStr`, `ConcatRegexp`, `LoadConstGeneric`),
+   so it has no per-arch `emit_*` at all.
 2. **Per-arch arm** — the `other =>` fallthrough calls `compile_asmir_arch`
    (each backend's `compile/mod.rs`). On both arches it handles the *same
    four* specialized variants (`GuardClassVersionSpecialized`,

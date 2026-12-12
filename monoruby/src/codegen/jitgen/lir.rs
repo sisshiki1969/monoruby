@@ -173,6 +173,25 @@ pub(in crate::codegen::jitgen) enum LMem {
     RspRel { disp: i32 },
 }
 
+/// One argument of [`LInst::CallRuntime`], in C-ABI order (`rdi`, `rsi`,
+/// `rdx`, `rcx`, `r8`, `r9` on x86-64; `x0`..`x5` on aarch64).
+#[derive(Debug, Clone)]
+pub(in crate::codegen::jitgen) enum LArg {
+    /// `&mut Executor` (x86-64 `rbx`, aarch64 `x19`).
+    Executor,
+    /// `&mut Globals` (x86-64 `r12`, aarch64 `x20`).
+    Globals,
+    /// An immediate.
+    Imm(u64),
+    /// The value of a frame slot.
+    Mem(LMem),
+    /// The address of a frame slot (an out-pointer, or the base of an
+    /// argument run).
+    Addr(LMem),
+    /// The word at a code-buffer label (the const-version word).
+    LabelWord(DestLabel),
+}
+
 /// Condition for a `CondBr` following a `Cmp`. Integer Ruby comparisons are
 /// signed; float/NaN-aware comparisons are *not* modelled here — they get
 /// dedicated `LInst` variants in a later stage because their condition-code
@@ -910,6 +929,19 @@ pub(in crate::codegen) enum LInst {
         cause: crate::codegen::jitgen::deopt_log::DeoptCause,
         site: u32,
     },
+    /// A call of a runtime function: `func(args...)`, the result in
+    /// `GP::Rax` (x86-64 `rax`, aarch64 `x0`). The live FP pool registers
+    /// are saved around it. `site_pc` stores the instruction's pc for the
+    /// helper (`Executor::site_pc`); `helper_cfp` brackets the call with
+    /// `Executor::jit_helper_cfp`, for a helper that may run Ruby.
+    CallRuntime {
+        func: u64,
+        args: Vec<LArg>,
+        using_fpr: UsingFpr,
+        site_pc: Option<BytecodePtr>,
+        helper_cfp: bool,
+    },
+
     /// (§9 9a) Ordering pseudo-op: select the hot (0) / cold (1) emission page.
     /// Emits no machine code of its own; reproduces `self.jit.select_page(n)` at
     /// drain time so page selection is part of the single ordered LIR stream the

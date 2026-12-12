@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
-use crate::codegen::jitgen::lir::{LAluOp, LCond, LInst, LMem, LOperand, LReg, LSplicedArm};
+use crate::codegen::jitgen::lir::{LAluOp, LArg, LCond, LInst, LMem, LOperand, LReg, LSplicedArm};
 
 /// The most positional arguments a generic send copies straight into a
 /// simple callee's frame (unrolled, one load/store pair each); a wider
@@ -2103,6 +2103,289 @@ impl Codegen {
 
             other => unreachable!("encode_linst_macro: unexpected {other:?}"),
         }
+    }
+}
+
+///
+/// Runtime calls whose lowering is the same on both backends: the
+/// arguments are executor / globals, immediates and frame slots, so each
+/// lowers to one `LInst::CallRuntime` (plus a store of the result for the
+/// `defined?` family that returns it).
+///
+impl Codegen {
+    fn call_runtime(&mut self, func: u64, args: Vec<LArg>, using_fpr: UsingFpr) {
+        self.encode_linst(LInst::CallRuntime {
+            func,
+            args,
+            using_fpr,
+            site_pc: None,
+            helper_cfp: false,
+        });
+    }
+
+    /// A runtime call that may run Ruby: it records the instruction's pc
+    /// and brackets the call with `Executor::jit_helper_cfp`.
+    fn call_runtime_at(
+        &mut self,
+        func: u64,
+        args: Vec<LArg>,
+        using_fpr: UsingFpr,
+        pc: BytecodePtr,
+    ) {
+        self.encode_linst(LInst::CallRuntime {
+            func,
+            args,
+            using_fpr,
+            site_pc: Some(pc),
+            helper_cfp: true,
+        });
+    }
+
+    /// `[dst] <- result`.
+    fn store_runtime_result(&mut self, dst: SlotId) {
+        self.encode_linst(LInst::Store {
+            src: GP::Rax,
+            mem: LMem::Slot(dst),
+        });
+    }
+
+    /// result <- `runtime::concatenate_string(vm, globals, &[arg], len)`.
+    fn emit_concat_str(&mut self, arg: SlotId, len: u16, using_fpr: UsingFpr, pc: BytecodePtr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Addr(LMem::Slot(arg)),
+            LArg::Imm(len as u64),
+        ];
+        self.call_runtime_at(
+            runtime::concatenate_string as *const () as u64,
+            args,
+            using_fpr,
+            pc,
+        );
+    }
+
+    /// result <- `runtime::concatenate_regexp(vm, globals, &[arg], len)`.
+    fn emit_concat_regexp(&mut self, arg: SlotId, len: u16, using_fpr: UsingFpr, pc: BytecodePtr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Addr(LMem::Slot(arg)),
+            LArg::Imm(len as u64),
+        ];
+        self.call_runtime_at(
+            runtime::concatenate_regexp as *const () as u64,
+            args,
+            using_fpr,
+            pc,
+        );
+    }
+
+    /// result <- `runtime::vm_get_constant(vm, globals, site, const_version)`
+    /// (`AsmInst::LoadConstGeneric`).
+    fn emit_load_const_generic(&mut self, site: ConstSiteId, using_fpr: UsingFpr, pc: BytecodePtr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(site.0 as u64),
+            LArg::LabelWord(self.const_version_label()),
+        ];
+        self.call_runtime_at(
+            runtime::vm_get_constant as *const () as u64,
+            args,
+            using_fpr,
+            pc,
+        );
+    }
+
+    /// `undef`: `runtime::undef_method(vm, globals, id)`.
+    fn emit_undef_method(&mut self, undef: IdentId, using_fpr: UsingFpr) {
+        let args = vec![LArg::Executor, LArg::Globals, LArg::Imm(undef.get() as u64)];
+        self.call_runtime(runtime::undef_method as *const () as u64, args, using_fpr);
+    }
+
+    /// `CheckExit`: `runtime::check_nonlocal_exit(vm, globals, kind, val)`.
+    /// The Option<Value> result (None == error) is checked by the trailing
+    /// HandleError.
+    fn emit_check_exit(&mut self, kind: NonlocalExitKind, val: SlotId, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(kind as u64),
+            LArg::Mem(LMem::LfpSlot(val)),
+        ];
+        self.call_runtime(
+            runtime::check_nonlocal_exit as *const () as u64,
+            args,
+            using_fpr,
+        );
+    }
+
+    /// `alias $new $old`: `runtime::alias_global_var(globals, new, old)`.
+    fn emit_alias_gvar(&mut self, new: IdentId, old: IdentId, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Globals,
+            LArg::Imm(new.get() as u64),
+            LArg::Imm(old.get() as u64),
+        ];
+        self.call_runtime(
+            runtime::alias_global_var as *const () as u64,
+            args,
+            using_fpr,
+        );
+    }
+
+    /// `alias new old`: `runtime::alias_method(vm, globals, old, new)`, the
+    /// names read from frame slots.
+    fn emit_alias_method(&mut self, new: SlotId, old: SlotId, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Mem(LMem::LfpSlot(old)),
+            LArg::Mem(LMem::LfpSlot(new)),
+        ];
+        self.call_runtime(runtime::alias_method as *const () as u64, args, using_fpr);
+    }
+
+    /// result <- @@name, through `runtime::check_class_var(vm, globals, name,
+    /// &cache)`.
+    fn emit_check_cvar(&mut self, name: IdentId, cache: u64, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(name.get() as u64),
+            LArg::Imm(cache),
+        ];
+        self.call_runtime(
+            runtime::check_class_var as *const () as u64,
+            args,
+            using_fpr,
+        );
+    }
+
+    /// @@name <- [src], through `runtime::set_class_var(vm, globals, name,
+    /// val, &cache)`.
+    fn emit_store_cvar(&mut self, name: IdentId, cache: u64, src: SlotId, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(name.get() as u64),
+            LArg::Mem(LMem::Slot(src)),
+            LArg::Imm(cache),
+        ];
+        self.call_runtime(runtime::set_class_var as *const () as u64, args, using_fpr);
+    }
+
+    /// result <- $name, through `runtime::get_global_var(vm, globals, name,
+    /// &cache)`; `cache` is the site's cache word (the `LoadGvar`
+    /// instruction's second word).
+    fn emit_load_gvar(&mut self, name: IdentId, cache: u64, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(name.get() as u64),
+            LArg::Imm(cache),
+        ];
+        self.call_runtime(runtime::get_global_var as *const () as u64, args, using_fpr);
+    }
+
+    /// $name <- [src], through `runtime::set_global_var(vm, globals, name,
+    /// val, &cache)`.
+    fn emit_store_gvar(&mut self, name: IdentId, cache: u64, src: SlotId, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(name.get() as u64),
+            LArg::Mem(LMem::Slot(src)),
+            LArg::Imm(cache),
+        ];
+        self.call_runtime(runtime::set_global_var as *const () as u64, args, using_fpr);
+    }
+
+    /// result <- @@name, through `runtime::get_class_var(vm, globals, name,
+    /// &cache)`.
+    fn emit_load_cvar(&mut self, name: IdentId, cache: u64, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Imm(name.get() as u64),
+            LArg::Imm(cache),
+        ];
+        self.call_runtime(runtime::get_class_var as *const () as u64, args, using_fpr);
+    }
+
+    // ---- defined? ----
+    //
+    // Two shapes: the result comes back and is stored to `dst`
+    // (yield / super / gvar / cvar), or `dst` is an out-pointer the runtime
+    // writes through (const / method / ivar).
+
+    /// [dst] <- "yield" if a block is callable, else nil.
+    fn emit_defined_yield(&mut self, dst: SlotId, using_fpr: UsingFpr) {
+        let args = vec![LArg::Executor, LArg::Globals];
+        self.call_runtime(runtime::defined_yield as *const () as u64, args, using_fpr);
+        self.store_runtime_result(dst);
+    }
+
+    /// [dst] <- "super" if `super` is callable, else nil.
+    fn emit_defined_super(&mut self, dst: SlotId, using_fpr: UsingFpr) {
+        let args = vec![LArg::Executor, LArg::Globals];
+        self.call_runtime(runtime::defined_super as *const () as u64, args, using_fpr);
+        self.store_runtime_result(dst);
+    }
+
+    /// [dst] <- "global-variable" if $name exists, else nil.
+    fn emit_defined_gvar(&mut self, dst: SlotId, name: IdentId, using_fpr: UsingFpr) {
+        let args = vec![LArg::Executor, LArg::Globals, LArg::Imm(name.get() as u64)];
+        self.call_runtime(runtime::defined_gvar as *const () as u64, args, using_fpr);
+        self.store_runtime_result(dst);
+    }
+
+    /// [dst] <- "class variable" if @@name exists, else nil.
+    fn emit_defined_cvar(&mut self, dst: SlotId, name: IdentId, using_fpr: UsingFpr) {
+        let args = vec![LArg::Executor, LArg::Globals, LArg::Imm(name.get() as u64)];
+        self.call_runtime(runtime::defined_cvar as *const () as u64, args, using_fpr);
+        self.store_runtime_result(dst);
+    }
+
+    /// defined?(Const), written through `dst`.
+    fn emit_defined_const(&mut self, dst: SlotId, siteid: ConstSiteId, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Addr(LMem::Slot(dst)),
+            LArg::Imm(siteid.0 as u64),
+        ];
+        self.call_runtime(runtime::defined_const as *const () as u64, args, using_fpr);
+    }
+
+    /// defined?(recv.name), written through `dst`.
+    fn emit_defined_method(
+        &mut self,
+        dst: SlotId,
+        recv: SlotId,
+        name: IdentId,
+        using_fpr: UsingFpr,
+    ) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Addr(LMem::Slot(dst)),
+            LArg::Mem(LMem::Slot(recv)),
+            LArg::Imm(name.get() as u64),
+        ];
+        self.call_runtime(runtime::defined_method as *const () as u64, args, using_fpr);
+    }
+
+    /// defined?(@name), written through `dst`.
+    fn emit_defined_ivar(&mut self, dst: SlotId, name: IdentId, using_fpr: UsingFpr) {
+        let args = vec![
+            LArg::Executor,
+            LArg::Globals,
+            LArg::Addr(LMem::Slot(dst)),
+            LArg::Imm(name.get() as u64),
+        ];
+        self.call_runtime(runtime::defined_ivar as *const () as u64, args, using_fpr);
     }
 }
 
