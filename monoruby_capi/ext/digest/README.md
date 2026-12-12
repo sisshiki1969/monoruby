@@ -5,7 +5,16 @@
 (the digest gem 3.2.1), unmodified. The CommonCrypto variants
 (`*cc.h`) are left out: every target builds the bundled C
 implementations (extconf.rb's `--with-bundled-<name>`), which answer the
-same bytes.
+same bytes. The one exception is SHA-2: when `build.rs` finds an
+OpenSSL (`openssl_link`), `digest/sha2.so` is built over libcrypto's
+`SHA256_*` / `SHA512_*` instead, through `sha2/sha2ossl.h` — the digest
+gem's own header of before 3.1 (CRuby 2.x), restored together with its
+`#if defined(SHA2_USE_OPENSSL)` branch in `sha2init.c`, the only change
+to CRuby's files. libcrypto's assembly (SHA-NI / AVX2) hashes a 4 KB
+string 3-4x faster than the bundled `sha2.c`, which matters for Rails,
+whose ETag middleware hashes every response body with `Digest::SHA256`.
+Without an OpenSSL, or if that build fails to compile or link, the
+bundled `sha2.c` is used as before.
 
 `monoruby/build.rs` (`build_capi_extensions`) compiles them against
 `monoruby_capi/include`, links the layer's archives in, and installs

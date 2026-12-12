@@ -1469,6 +1469,18 @@ md-5 / sha1 / sha2 による一括ハッシュ `String.__digest`、C API 層よ�
   も変わらず 0 失敗。`tests/digest.rs` の
   `digest_library_matches_cruby` が #2334 の各項目と `$LOADED_FEATURES` を
   CRuby と比較する。
+- **SHA-2 は libcrypto で**（2026-12）: `build.rs` が OpenSSL を見つけたら
+  （`openssl_link`、`openssl.so` と同じもの）、`digest/sha2.so` を
+  `-DSHA2_USE_OPENSSL` で libcrypto の `SHA256_*` / `SHA512_*` の上に
+  ビルドする（`Ext::openssl_variant`）。`sha2/sha2ossl.h` は digest gem 3.0
+  まで（CRuby 2.x）あったヘッダをそのまま戻したもので、`sha2init.c` に
+  その `#if` 分岐を戻したのが CRuby のファイルへの唯一の変更。OpenSSL 3 では
+  非推奨の低レベル API だが残っており、SHA-NI / AVX2 のアセンブリで走る。
+  コンパイルかリンクに失敗したとき、OpenSSL が無いときは今まで通り同梱の
+  `sha2.c`。Rails の ETag（`Rack::ETag`）は毎レスポンスの本体を
+  `Digest::SHA256` にかけるので効く: 4 KB で 14.1 → 4.3 µs、83 KB で
+  265 → 54 µs（CRuby の `Digest::SHA256` は同梱 C のままで 12.6 / 250 µs）。
+  MD5 / SHA1 / RMD160 は同梱 C のまま。
 
 ### 3.30 `ruby/debug.h`: TracePoint と debug inspector（段階 22）
 

@@ -41,3 +41,30 @@ fn digest_library_matches_cruby() {
         "##,
     );
 }
+
+// SHA-2 runs on libcrypto's `SHA256_*` / `SHA512_*` when the build found
+// an OpenSSL (`sha2ossl.h`), on the bundled sha2.c otherwise: lengths
+// around the block and padding boundaries, a copy taken mid-stream, and
+// `hexdigest!` resetting the state.
+#[test]
+fn digest_sha2_block_boundaries() {
+    run_test_once(
+        r##"
+        require "digest"
+        r = []
+        [Digest::SHA256, Digest::SHA384, Digest::SHA512].each do |k|
+          [0, 1, 55, 56, 63, 64, 111, 112, 127, 128, 1000, 20000].each do |n|
+            s = (0...n).map { |i| (i * 7 % 256).chr }.join
+            d = k.new
+            d << s[0, n / 3]
+            e = d.dup
+            d << s[n / 3..]
+            e << "x"
+            r << k.hexdigest(s)[0, 16] << d.hexdigest[0, 16] << e.hexdigest[0, 16] << d.hexdigest![0, 16] << d.hexdigest[0, 16]
+          end
+          r << k.new.block_length << k.new.digest_length << k.base64digest("abc")
+        end
+        r
+        "##,
+    );
+}

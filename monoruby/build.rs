@@ -554,6 +554,10 @@ fn build_capi_extensions(capi_dir: &Path) {
         zlib: bool,
         /// Links the system OpenSSL (`openssl_link`); not built without one.
         openssl: bool,
+        /// Defines for a build over the system OpenSSL's libcrypto, tried
+        /// first when one is found; the extension falls back to the build
+        /// without them (its bundled C) when that does not compile or link.
+        openssl_variant: &'static [&'static str],
         /// Added to `defines` on Linux / macOS: what `extconf.rb` finds
         /// there, for an extension whose configuration is per platform.
         linux: &'static [&'static str],
@@ -568,6 +572,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &["HAVE_STRUCT_TM_TM_GMTOFF"],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -590,6 +595,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             ],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -600,6 +606,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &[],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -624,6 +631,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             ],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -641,6 +649,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             ],
             zlib: true,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -655,6 +664,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &[],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             // `extconf.h` (next to the sources) is what CRuby 4.0.9's
             // extconf.rb finds on Linux (glibc) and on macOS.
             linux: &["_GNU_SOURCE", "RUBY_EXTCONF_H=\"extconf.h\""],
@@ -672,6 +682,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &["RUBY_EXTCONF_H=\"extconf.h\"", "SYSCONFDIR=\"/etc\""],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             // `sched_getaffinity` and `CPU_ALLOC` (`Etc.nprocessors`).
             linux: &["_GNU_SOURCE"],
             macos: &[],
@@ -689,6 +700,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &[],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -699,6 +711,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &["HAVE_SYS_CDEFS_H"],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -709,6 +722,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &["HAVE_SYS_CDEFS_H"],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -719,6 +733,11 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &["HAVE_SYS_CDEFS_H"],
             zlib: false,
             openssl: false,
+            // libcrypto's `SHA256_*` / `SHA512_*` (`sha2ossl.h`, as the
+            // digest gem did before 3.1): its assembly (SHA-NI, AVX2) is
+            // 3-6x faster than the bundled C on long input, which Rails'
+            // ETag hashes every response body with.
+            openssl_variant: &["SHA2_USE_OPENSSL"],
             linux: &[],
             macos: &[],
         },
@@ -729,6 +748,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &["HAVE_SYS_CDEFS_H"],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -739,6 +759,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &[],
             zlib: false,
             openssl: false,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -760,6 +781,7 @@ fn build_capi_extensions(capi_dir: &Path) {
             defines: &["RUBY_EXTCONF_H=\"extconf.h\""],
             zlib: false,
             openssl: true,
+            openssl_variant: &[],
             linux: &[],
             macos: &[],
         },
@@ -783,73 +805,83 @@ fn build_capi_extensions(capi_dir: &Path) {
         }
         let src_dir = PathBuf::from("../monoruby_capi/ext").join(ext.dir);
         println!("cargo:rerun-if-changed={}", src_dir.display());
-        let mut build = cc::Build::new();
-        build
-            .cargo_metadata(false)
-            .cargo_warnings(false)
-            .warnings(false)
-            .opt_level(2)
-            .pic(true)
-            .include("../monoruby_capi/include")
-            .include("../monoruby_ext_sys/include")
-            .include(&src_dir);
-        let os_defines = if macos { ext.macos } else { ext.linux };
-        for d in ext.defines.iter().chain(os_defines) {
-            match d.split_once('=') {
-                Some((k, v)) => build.define(k, v),
-                None => build.define(d, None),
-            };
-        }
-        if ext.zlib
-            && let Some(inc) = &zlib.include
-        {
-            build.include(inc);
-        }
-        if ext.openssl
-            && let Some(ssl) = &openssl
-        {
-            for inc in &ssl.include {
+        // Over libcrypto first when there is an OpenSSL and the extension
+        // has such a build; the plain build is the fallback.
+        let no_variant: &[&str] = &[];
+        let variants: &[&[&str]] = if openssl.is_some() && !ext.openssl_variant.is_empty() {
+            &[ext.openssl_variant, no_variant]
+        } else {
+            &[no_variant]
+        };
+        for (i, variant) in variants.iter().enumerate() {
+            let last = i + 1 == variants.len();
+            let with_ssl = ext.openssl || !variant.is_empty();
+            let mut build = cc::Build::new();
+            build
+                .cargo_metadata(false)
+                .cargo_warnings(false)
+                .warnings(false)
+                .opt_level(2)
+                .pic(true)
+                .include("../monoruby_capi/include")
+                .include("../monoruby_ext_sys/include")
+                .include(&src_dir);
+            let os_defines = if macos { ext.macos } else { ext.linux };
+            for d in ext.defines.iter().chain(os_defines).chain(variant.iter()) {
+                match d.split_once('=') {
+                    Some((k, v)) => build.define(k, v),
+                    None => build.define(d, None),
+                };
+            }
+            if ext.zlib
+                && let Some(inc) = &zlib.include
+            {
                 build.include(inc);
             }
-        }
-        for f in ext.files {
-            build.file(src_dir.join(f));
-        }
-        let objects = match build.try_compile_intermediates() {
-            Ok(objects) => objects,
-            Err(e) => {
-                println!("cargo:warning={} not built ({e}); its library is unavailable", ext.name);
-                report_compile_errors(&build, &src_dir, ext.files);
-                continue;
+            if with_ssl && let Some(ssl) = &openssl {
+                for inc in &ssl.include {
+                    build.include(inc);
+                }
             }
-        };
-        let so = dest.join(format!("{}.{dlext}", ext.name));
-        // `digest/md5`: the subdirectory `require "digest/md5"` looks in.
-        fs::create_dir_all(so.parent().unwrap()).unwrap();
-        let mut link = build.get_compiler().to_command();
-        if macos {
-            link.args(["-dynamiclib", "-Wl,-undefined,dynamic_lookup"]);
-        } else {
-            link.arg("-shared");
-        }
-        link.arg("-o")
-            .arg(&so)
-            .args(&objects)
-            .arg(format!("-L{}", capi_dir.display()))
-            .args(["-lmonoruby_capi", "-lmonoruby_capi_stubs"]);
-        if ext.zlib {
-            link.args(&zlib.link);
-        }
-        if ext.openssl
-            && let Some(ssl) = &openssl
-        {
-            link.args(&ssl.link);
-        }
-        link.arg("-lm");
-        match link.status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => println!("cargo:warning={} not linked ({status}); its library is unavailable", ext.name),
-            Err(e) => println!("cargo:warning={} not linked ({e}); its library is unavailable", ext.name),
+            for f in ext.files {
+                build.file(src_dir.join(f));
+            }
+            let objects = match build.try_compile_intermediates() {
+                Ok(objects) => objects,
+                Err(e) if last => {
+                    println!("cargo:warning={} not built ({e}); its library is unavailable", ext.name);
+                    report_compile_errors(&build, &src_dir, ext.files);
+                    break;
+                }
+                Err(_) => continue,
+            };
+            let so = dest.join(format!("{}.{dlext}", ext.name));
+            // `digest/md5`: the subdirectory `require "digest/md5"` looks in.
+            fs::create_dir_all(so.parent().unwrap()).unwrap();
+            let mut link = build.get_compiler().to_command();
+            if macos {
+                link.args(["-dynamiclib", "-Wl,-undefined,dynamic_lookup"]);
+            } else {
+                link.arg("-shared");
+            }
+            link.arg("-o")
+                .arg(&so)
+                .args(&objects)
+                .arg(format!("-L{}", capi_dir.display()))
+                .args(["-lmonoruby_capi", "-lmonoruby_capi_stubs"]);
+            if ext.zlib {
+                link.args(&zlib.link);
+            }
+            if with_ssl && let Some(ssl) = &openssl {
+                link.args(&ssl.link);
+            }
+            link.arg("-lm");
+            match link.status() {
+                Ok(status) if status.success() => break,
+                _ if !last => continue,
+                Ok(status) => println!("cargo:warning={} not linked ({status}); its library is unavailable", ext.name),
+                Err(e) => println!("cargo:warning={} not linked ({e}); its library is unavailable", ext.name),
+            }
         }
     }
 }
