@@ -205,7 +205,7 @@ fn struct_initialize(
     // this matches CRuby, where both live on `#<Class:S>`.
     let (new_fid, _, _) = globals
         .store
-        .find_method_for_class(CLASS_CLASS, IdentId::get_id("new"))
+        .find_method_for_class(CLASS_CLASS, IdentId::get_id("new"), RefinementSetId::EMPTY)
         .expect("Class#new must be defined");
     let meta_id = globals.store.get_metaclass(class_id).id();
     for name in ["new", "[]"] {

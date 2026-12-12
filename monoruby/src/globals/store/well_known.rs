@@ -238,7 +238,7 @@ impl Store {
     fn resolve_array_each_is_basic(&self, class_id: ClassId, version: u32) -> bool {
         let answer = match self.well_known.array_each_fid {
             Some(basic) => {
-                self.check_method_for_class_with_version(class_id, IdentId::EACH, version)
+                self.lookup_method(class_id, IdentId::EACH, RefinementSetId::EMPTY, version)
                     .and_then(|e| e.func_id())
                     == Some(basic)
             }
@@ -429,7 +429,7 @@ impl Store {
             return fid;
         }
         let fid = self
-            .check_method_for_class_with_version(class_id, IdentId::HASH, version)
+            .lookup_method(class_id, IdentId::HASH, RefinementSetId::EMPTY, version)
             .and_then(|e| e.func_id());
         self[class_id].set_hash_method_at(version, fid);
         fid
@@ -483,7 +483,7 @@ impl Store {
     fn resolve_identity_key(&self, class_id: ClassId, version: u32) -> bool {
         let resolves_to = |name: IdentId, builtin: Option<FuncId>| {
             let found = self
-                .check_method_for_class_with_version(class_id, name, version)
+                .lookup_method(class_id, name, RefinementSetId::EMPTY, version)
                 .and_then(|e| e.func_id());
             matches!((builtin, found), (Some(builtin), Some(found)) if builtin == found)
         };
@@ -516,7 +516,7 @@ impl Store {
             return true;
         }
         let fid = |class: ClassId, m: IdentId| {
-            self.check_method_for_class_with_version(class, m, version)
+            self.lookup_method(class, m, RefinementSetId::EMPTY, version)
                 .and_then(|e| e.func_id())
         };
         let builtin = |m: IdentId, owner: ClassId| match fid(class_id, m) {
@@ -638,7 +638,12 @@ impl Store {
             return answer;
         }
         let answer = self
-            .check_method_for_class_with_version(SYMBOL_CLASS, IdentId::TO_PROC, version)
+            .lookup_method(
+                SYMBOL_CLASS,
+                IdentId::TO_PROC,
+                RefinementSetId::EMPTY,
+                version,
+            )
             .and_then(|entry| entry.func_id())
             == self.well_known.symbol_to_proc_fid;
         self.well_known.symbol_to_proc_memo.set((version, answer));
@@ -797,7 +802,7 @@ impl Store {
         let mut classes = 0;
         for (i, class_id) in TO_S_SHORTCUT_CLASSES.into_iter().enumerate() {
             let found = self
-                .check_method_for_class_with_version(class_id, IdentId::TO_S, version)
+                .lookup_method(class_id, IdentId::TO_S, RefinementSetId::EMPTY, version)
                 .and_then(|e| e.func_id());
             if found.is_some() && found == builtin[i] {
                 classes |= 1 << i;

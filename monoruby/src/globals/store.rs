@@ -1564,8 +1564,7 @@ impl Store {
         class_id: ClassId,
         name: IdentId,
     ) -> Option<MethodTableEntry> {
-        let class_version = Globals::class_version();
-        self.check_method_for_class_with_version(class_id, name, class_version)
+        self.lookup_cached(class_id, name, Globals::class_version())
     }
 
     ///
@@ -1600,7 +1599,47 @@ impl Store {
         fid
     }
 
-    pub(crate) fn check_method_for_class_with_version(
+    ///
+    /// Resolve *name* for a receiver of class *class_id* as seen from a
+    /// scope whose activated refinements are *set*. The one entry that
+    /// answers from the global method cache: [`Self::check_method_for_class`],
+    /// [`Self::check_method_with_refinements`] and the `find_method_*`
+    /// wrappers all come here.
+    ///
+    /// The `set.is_empty()` case — every call site in a program that
+    /// never refines anything, and every call site outside a `using` in
+    /// one that does — is the cached path. Only a non-empty set walks the
+    /// chain uncached (`ClassInfoTable::search_method_from`).
+    ///
+    /// *class_version* must be the current class version (the cache key).
+    ///
+    #[inline]
+    pub(crate) fn lookup_method(
+        &self,
+        class_id: ClassId,
+        name: IdentId,
+        set: RefinementSetId,
+        class_version: u32,
+    ) -> Option<MethodTableEntry> {
+        // `BOOL_CLASS` is an internal lookup key with no module object of
+        // its own; the unrefined path knows how to unify `TrueClass` and
+        // `FalseClass` for it, and `Executor::find_method` retries with
+        // the receiver's real class — which does walk the refined chain.
+        if !set.is_empty()
+            && let Some(module) = self[class_id].try_get_module()
+        {
+            return self.classes.search_method_from(
+                module,
+                name,
+                self.refinements.entries(set),
+                false,
+            );
+        }
+        self.lookup_cached(class_id, name, class_version)
+    }
+
+    /// The unrefined lookup through the global method cache.
+    fn lookup_cached(
         &self,
         class_id: ClassId,
         name: IdentId,

@@ -2296,7 +2296,7 @@ impl<'a> JitContext<'a> {
             return Some(fid);
         }
         self.store
-            .check_method_for_class_with_version(class.id(), name, self.class_version())?
+            .lookup_method(class.id(), name, RefinementSetId::EMPTY, self.class_version())?
             .func_id()
     }
 
@@ -2336,9 +2336,10 @@ impl<'a> JitContext<'a> {
     fn assume_builtin_symbol_to_proc(&mut self, state: &mut AbstractState, ir: &mut AsmIr) -> bool {
         let func_id = self
             .store
-            .check_method_for_class_with_version(
+            .lookup_method(
                 SYMBOL_CLASS,
                 IdentId::TO_PROC,
+                RefinementSetId::EMPTY,
                 self.class_version(),
             )
             .and_then(|entry| entry.func_id());
@@ -2366,7 +2367,7 @@ impl<'a> JitContext<'a> {
         let class_version = self.class_version();
         let entry = if refinements.is_empty() {
             self.store
-                .check_method_for_class_with_version(class_id.id(), name, class_version)?
+                .lookup_method(class_id.id(), name, RefinementSetId::EMPTY, class_version)?
         } else {
             // The compiling body activated refinements, so resolution is
             // a function of its set too. Recorded with the result in
@@ -2375,7 +2376,7 @@ impl<'a> JitContext<'a> {
             // version is passed explicitly: the BOOL fallback inside is
             // version-stamped and must not touch the CODEGEN RefCell,
             // which this compilation already holds.
-            self.store.check_method_with_refinements_with_version(
+            self.store.lookup_method(
                 class_id.id(),
                 name,
                 refinements,
