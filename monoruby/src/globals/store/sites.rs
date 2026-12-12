@@ -1,0 +1,927 @@
+//!
+//! Call sites, constant sites and `case` dispatch tables: their records,
+//! their inline caches, and the `Store` methods that create them.
+//!
+
+use super::*;
+
+impl Store {
+    /// Record that a `const_missing` hook answered *site_id* (see
+    /// [`ConstSiteInfo::uncacheable`]).
+    pub(crate) fn set_const_site_uncacheable(&mut self, site_id: ConstSiteId) {
+        self.constsite_info[site_id.0 as usize].uncacheable = true;
+    }
+
+    ///
+    /// Populate a const site's inline cache, keeping the GC's side index of
+    /// cache-holding sites in step. The only way a cache is created.
+    ///
+    pub(crate) fn set_const_cache(&mut self, site_id: ConstSiteId, cache: ConstCache) {
+        let site = &mut self.constsite_info[site_id.0 as usize];
+        site.cache = Some(cache);
+        if !site.indexed {
+            site.indexed = true;
+            self.cached_constsites.push(site_id);
+            let site = &self.constsite_info[site_id.0 as usize];
+            let names = site.prefix.iter().chain(std::iter::once(&site.name));
+            self.classes.register_const_site(site_id, names);
+        } else {
+            self.classes.clear_const_site_stale(site_id);
+        }
+    }
+
+    /// The inline cache of const site *site_id*, unless a constant its
+    /// resolution involves has changed since it was filled (see
+    /// `ClassInfoTable::const_name_changed`). Every reader of a const
+    /// site's cache goes through here.
+    pub(crate) fn const_cache(&self, site_id: ConstSiteId) -> Option<&ConstCache> {
+        if self.classes.const_site_stale(site_id) {
+            return None;
+        }
+        self.constsite_info[site_id.0 as usize].cache.as_ref()
+    }
+
+    pub(crate) fn new_callsite(
+        &mut self,
+        name: Option<IdentId>,
+        bc_pos: BcIndex,
+        pos_num: usize,
+        kw_pos: SlotId,
+        kw_args: indexmap::IndexMap<IdentId, usize>,
+        splat_pos: Vec<usize>,
+        hash_splat_pos: Vec<SlotId>,
+        kw_order: Vec<KwElem>,
+        block_fid: Option<FuncId>,
+        block_arg: Option<SlotId>,
+        args: SlotId,
+        recv: SlotId,
+        dst: Option<SlotId>,
+        forwarding: bool,
+        bypass_visibility: bool,
+        vcall: bool,
+    ) -> CallSiteId {
+        let id = CallSiteId(self.callsite_info.len() as u32);
+        // `kw_order` describes the keyword window register by register,
+        // so its `Splat` entries must be exactly `hash_splat_pos`.
+        debug_assert!(
+            kw_order
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, KwElem::Splat))
+                .map(|(i, _)| kw_pos + i)
+                .eq(hash_splat_pos.iter().copied())
+        );
+        let extra = if splat_pos.is_empty() && kw_args.is_empty() && hash_splat_pos.is_empty() {
+            None
+        } else {
+            Some(Box::new(CallSiteExtra {
+                splat_pos,
+                kw_args,
+                hash_splat_pos,
+                kw_order,
+            }))
+        };
+        self.callsite_info.push(CallSiteInfo {
+            id,
+            name,
+            bc_pos,
+            pos_num,
+            kw_pos,
+            extra,
+            block_fid,
+            block_arg,
+            args,
+            recv,
+            dst,
+            forwarding,
+            bypass_visibility,
+            vcall,
+            pmc: PolyCache::default(),
+            send_direct: None,
+            class_new_init: None,
+            yield_expanded: None,
+            newarray_recv: false,
+            symbol_twins: Vec::new(),
+        });
+        id
+    }
+
+    /// Attach the direct-call twin of a literal-name `send` site — see
+    /// [`CallSiteInfo::send_direct`].
+    pub(crate) fn set_send_direct(&mut self, callid: CallSiteId, direct: CallSiteId) {
+        self.callsite_info[callid.0 as usize].send_direct = Some(direct);
+    }
+
+    /// Attach the `initialize` twin of a `recv.new(args)` site — see
+    /// [`CallSiteInfo::class_new_init`].
+    pub(crate) fn set_class_new_init(&mut self, callid: CallSiteId, init: CallSiteId) {
+        self.callsite_info[callid.0 as usize].class_new_init = Some(init);
+    }
+
+    /// Attach the expanded twin of a `yield [e1, .., en]` site — see
+    /// [`CallSiteInfo::yield_expanded`].
+    pub(crate) fn set_yield_expanded(&mut self, callid: CallSiteId, expanded: CallSiteId) {
+        self.callsite_info[callid.0 as usize].yield_expanded = Some(expanded);
+    }
+
+    /// Mark a `[e1, .., en].min` / `.max` site — see
+    /// [`CallSiteInfo::newarray_recv`].
+    pub(crate) fn set_newarray_recv(&mut self, callid: CallSiteId) {
+        self.callsite_info[callid.0 as usize].newarray_recv = true;
+    }
+
+    ///
+    /// A `yield x` at *callid* reached a `&:symbol` block with an *x* of
+    /// *class*: keep the site's [`SymbolTwin`] for the symbol up to date,
+    /// making it on the first visit.
+    ///
+    /// Called when the site's yield misses the one-entry `&:sym` cache,
+    /// and the first time it hits an entry another site put there
+    /// (`Globals::note_symbol_yield_miss`), so a site that keeps yielding
+    /// to one symbol and one class pays for this once.
+    ///
+    #[inline]
+    pub(crate) fn note_symbol_yield(
+        &mut self,
+        callid: CallSiteId,
+        symbol: IdentId,
+        class: ClassId,
+    ) {
+        if let Some(t) = self.callsite_info[callid.0 as usize].symbol_twins.first()
+            && t.symbol == symbol
+            && t.class == class
+        {
+            return;
+        }
+        self.note_symbol_yield_slow(callid, symbol, class)
+    }
+
+    #[inline(never)]
+    fn note_symbol_yield_slow(&mut self, callid: CallSiteId, symbol: IdentId, class: ClassId) {
+        let cs = &mut self.callsite_info[callid.0 as usize];
+        if let Some(i) = cs.symbol_twins.iter().position(|t| t.symbol == symbol) {
+            cs.symbol_twins[i].class = class;
+            cs.symbol_twins[..=i].rotate_right(1);
+            return;
+        }
+        if cs.symbol_twins.len() >= SYMBOL_TWINS_MAX || !cs.is_simple() || cs.pos_num != 1 {
+            return;
+        }
+        let (bc_pos, recv, dst) = (cs.bc_pos, cs.args, cs.dst);
+        let twin = self.new_callsite(
+            Some(symbol),
+            bc_pos,
+            0,
+            recv,
+            indexmap::IndexMap::default(),
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+            recv,
+            recv,
+            dst,
+            false,
+            false,
+            false,
+        );
+        self.callsite_info[callid.0 as usize].symbol_twins.insert(
+            0,
+            SymbolTwin {
+                symbol,
+                twin,
+                class,
+            },
+        );
+    }
+
+    /// The [`SymbolTwin`] of the `yield` site *callid* for *symbol*.
+    pub(crate) fn symbol_twin(&self, callid: CallSiteId, symbol: IdentId) -> Option<&SymbolTwin> {
+        self.callsite_info[callid.0 as usize]
+            .symbol_twins
+            .iter()
+            .find(|t| t.symbol == symbol)
+    }
+
+    pub(crate) fn new_constsite(
+        &mut self,
+        base: Option<SlotId>,
+        name: IdentId,
+        prefix: Vec<IdentId>,
+        toplevel: bool,
+    ) -> ConstSiteId {
+        self.new_constsite_with_loc(base, name, prefix, toplevel, None)
+    }
+
+    pub(crate) fn new_constsite_with_loc(
+        &mut self,
+        base: Option<SlotId>,
+        name: IdentId,
+        prefix: Vec<IdentId>,
+        toplevel: bool,
+        source_loc: Option<(String, u32)>,
+    ) -> ConstSiteId {
+        let info = ConstSiteInfo {
+            name,
+            base,
+            prefix,
+            toplevel,
+            source_loc,
+            cache: None,
+            uncacheable: false,
+            indexed: false,
+        };
+        let id = self.constsite_info.len();
+        self.constsite_info.push(info);
+        ConstSiteId(id as u32)
+    }
+
+    pub(crate) fn new_optcase(
+        &mut self,
+        min: u16,
+        max: u16,
+        branch_table: Vec<u32>,
+        offsets: Vec<u32>,
+    ) -> OptCaseId {
+        let id = self.optcase_info.len();
+        let branch_table = branch_table.into_boxed_slice();
+        self.optcase_info.push(OptCaseInfo {
+            min,
+            max,
+            branch_table,
+            offsets,
+        });
+        OptCaseId::from(id as u32)
+    }
+
+    pub(crate) fn new_callsite_map_entry(
+        &mut self,
+        iseq_id: ISeqId,
+        bc_pos: BcIndex,
+        callsite_id: CallSiteId,
+    ) {
+        self[iseq_id].callsite_map.insert(bc_pos, callsite_id);
+    }
+
+    pub(crate) fn get_callsite_id(&self, iseq_id: ISeqId, bc_pos: BcIndex) -> Option<CallSiteId> {
+        self[iseq_id].callsite_map.get(&bc_pos).cloned()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstCache {
+    pub version: usize,
+    pub base_class: Option<Value>,
+    /// `Some` when the resolution depended on the receiver (the frame's
+    /// `self` had a singleton class — a `def` in a `class << obj` body
+    /// resolves constants against the *runtime* singleton cref, see
+    /// `Executor::substitute_singleton_cref`). The cache only hits for
+    /// the same self class.
+    pub self_class: Option<ClassId>,
+    pub value: Value,
+}
+
+impl alloc::GC<RValue> for ConstCache {
+    fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
+        if let Some(v) = &self.base_class {
+            v.mark(alloc)
+        }
+        self.value.mark(alloc);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstSiteInfo {
+    /// Name of constants.
+    pub name: IdentId,
+    /// The slot of base object.
+    pub(crate) base: Option<SlotId>,
+    /// Qualifier.
+    pub prefix: Vec<IdentId>,
+    /// Is toplevel?. (e.g. ::Foo)
+    pub toplevel: bool,
+    /// Source location captured at compile time, used by
+    /// `Module#const_source_location` for stores. `None` for load sites
+    /// and for stores whose location is not tracked.
+    pub source_loc: Option<(String, u32)>,
+    /// Inline constant cache.
+    pub cache: Option<ConstCache>, //(version, base_class, value)
+    /// A `const_missing` hook has answered (some segment of) this
+    /// reference. Its answer is never cached — CRuby calls the hook on
+    /// every evaluation (`vm_ic_update` drops the entry when
+    /// `ruby_vm_const_missing_count` moved) — so the JIT compiles the
+    /// site to a call of the runtime resolver instead of a folded value.
+    pub uncacheable: bool,
+    /// The site is in `Store::cached_constsites` and
+    /// `ClassInfoTable::const_name_sites` (it has had a cache at least
+    /// once).
+    indexed: bool,
+}
+
+impl alloc::GC<RValue> for ConstSiteInfo {
+    fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
+        if let Some(cache) = &self.cache {
+            cache.mark(alloc);
+        }
+    }
+}
+
+impl ConstSiteInfo {
+    pub fn format(&self) -> String {
+        let ConstSiteInfo {
+            name,
+            base,
+            prefix,
+            toplevel,
+            ..
+        } = self;
+        let mut const_name = if *toplevel { "::" } else { "" }.to_string();
+        for c in prefix {
+            const_name += &format!("{:?}::", c);
+        }
+        const_name += &format!("{:?}", name);
+        format!(
+            "{}{}",
+            if let Some(base) = base {
+                format!("{:?}::", base)
+            } else {
+                "".to_string()
+            },
+            const_name
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ConstSiteId(pub u32);
+
+/// Number of ways a call site's polymorphic method cache keeps before it
+/// counts further keys as megamorphic overflow.
+pub const PMC_WAYS: usize = 4;
+
+/// One observed key of a call site's polymorphic method cache.
+#[derive(Debug, Clone)]
+pub struct PolyCacheEntry {
+    /// The receiver's class (`class_for_ic`-unified for method calls, so
+    /// `true`/`false` share a way when their method is unified).
+    pub recv: CachedClass,
+    /// The first argument's class — recorded for the pair-keyed sites
+    /// (BinOp / Cmp / Index / StoreIndex), `None` for method calls and
+    /// unary operators.
+    pub arg: Option<CachedClass>,
+    /// The resolved method — method-call sites only; the operator/index
+    /// sites re-resolve from the class at JIT compile time.
+    pub fid: Option<FuncId>,
+    /// How many times the slow path (re-)observed this key. Not a call
+    /// count: the fast paths never record, so steady-state monomorphic
+    /// traffic does not bump this.
+    pub count: u32,
+}
+
+/// Polymorphic method cache of a call site: the receiver(-pair) classes
+/// the VM observed on its slow paths, up to [`PMC_WAYS`] of them.
+/// The JIT reads it to pick a polymorphic inline cache's arms
+/// (`compile/pic.rs`) and to tell a key-polymorphic `Hash#[]` site
+/// (`builtins/hash.rs`); recording is described in
+/// `doc/polymorphic_call.md` §7. Dump it with the `profile` feature.
+#[derive(Debug, Clone, Default)]
+pub struct PolyCache {
+    entries: Vec<PolyCacheEntry>,
+    /// Recordings that arrived with a fifth distinct key: the site is
+    /// megamorphic and a consumer should give up on way dispatch.
+    overflow: u32,
+}
+
+impl PolyCache {
+    pub fn record(&mut self, recv: CachedClass, arg: Option<CachedClass>, fid: Option<FuncId>) {
+        for e in self.entries.iter_mut() {
+            if e.recv == recv && e.arg == arg {
+                e.count += 1;
+                if fid.is_some() {
+                    // A later resolution wins: a redefinition changed the
+                    // target while the key stayed the same.
+                    e.fid = fid;
+                }
+                return;
+            }
+        }
+        if self.entries.len() < PMC_WAYS {
+            self.entries.push(PolyCacheEntry {
+                recv,
+                arg,
+                fid,
+                count: 1,
+            });
+        } else {
+            self.overflow += 1;
+        }
+    }
+
+    pub fn entries(&self) -> &[PolyCacheEntry] {
+        &self.entries
+    }
+
+    pub fn overflow(&self) -> u32 {
+        self.overflow
+    }
+
+    ///
+    /// Every slow-path observation this site made, the megamorphic overflow
+    /// included. A way's `count` divided by this is its **share** of the
+    /// site's misses — the signal a consumer needs to tell "two classes in
+    /// steady alternation" from "one class plus a rare tail", which the way
+    /// count alone cannot distinguish.
+    ///
+    /// Like [`PolyCacheEntry::count`] this is a miss count, not a call
+    /// count, so it says nothing about how hot the site is — only about how
+    /// the misses are distributed across the classes.
+    ///
+    pub fn observations(&self) -> u32 {
+        self.entries
+            .iter()
+            .fold(self.overflow, |acc, e| acc.saturating_add(e.count))
+    }
+
+    /// Two or more ways (or an overflow) were observed.
+    pub fn is_polymorphic(&self) -> bool {
+        self.entries.len() >= 2 || self.overflow != 0
+    }
+}
+
+///
+/// The argument shapes only a small minority of call sites have.
+///
+/// A site with none of them is the overwhelming majority — 99.8% of the
+/// call sites in a definition-heavy file, 98% among the builtins loaded
+/// at startup (`MONORUBY_STORE_STATS=1` counts them). Inline, the three
+/// empty containers cost 120 bytes at every one of those sites; behind
+/// one pointer they cost eight.
+///
+#[derive(Debug, Clone, Default)]
+pub struct CallSiteExtra {
+    /// Positions of splat arguments.
+    pub splat_pos: Vec<usize>,
+    /// Names and positions of keyword arguments.
+    pub kw_args: indexmap::IndexMap<IdentId, usize>,
+    /// Position of hash splat arguments.
+    pub hash_splat_pos: Vec<SlotId>,
+    /// What each register of the keyword window holds, in source order.
+    pub kw_order: Vec<KwElem>,
+}
+
+///
+/// One register of a call site's keyword window.
+///
+/// `kw_order[i]` describes the register at `kw_pos + i`, and the vector
+/// is in source order — which is what neither `kw_args` nor
+/// `hash_splat_pos` records on its own. The interleaving decides which
+/// value wins when a key appears on both sides (`f(**defaults, key:
+/// override)`) and the key order of a materialized keyword hash, so
+/// every site that builds one walks this list rather than concatenating
+/// the two containers (#1407).
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KwElem {
+    /// A literal `k: v` pair, by key; its value is in this register.
+    Kw(IdentId),
+    /// A `**hash` splat; its operand is in this register.
+    Splat,
+}
+
+/// The empty map `CallSiteInfo::kw_args` hands out for a site with no
+/// keyword arguments. `IndexMap::new` does not allocate, so this is one
+/// shared, empty header.
+static NO_KW_ARGS: std::sync::LazyLock<indexmap::IndexMap<IdentId, usize>> =
+    std::sync::LazyLock::new(indexmap::IndexMap::new);
+
+/// Infomation for a call site.
+#[derive(Debug, Clone)]
+pub struct CallSiteInfo {
+    /// Call site id.
+    pub id: CallSiteId,
+    /// Name of method. (None for *super*)
+    pub name: Option<IdentId>,
+    /// Position of the callsite in bytecode.
+    pub(crate) bc_pos: BcIndex,
+    /// Position of the receiver.
+    pub(crate) recv: SlotId,
+    /// Position of the first argument.
+    pub(crate) args: SlotId,
+    /// Number of positional arguments.
+    pub pos_num: usize,
+    /// Splat / keyword / hash-splat arguments, or `None` when the site
+    /// passes none — see [`CallSiteExtra`].
+    extra: Option<Box<CallSiteExtra>>,
+    /// *FuncId* of passed block.
+    pub block_fid: Option<FuncId>,
+    /// Position of block argument.
+    pub(crate) block_arg: Option<SlotId>,
+    /// Postion of keyword arguments.
+    pub(crate) kw_pos: SlotId,
+    /// Position where the result is to be stored to.
+    pub(crate) dst: Option<SlotId>,
+    pub(crate) forwarding: bool,
+    /// Treat this call as a function call for visibility purposes
+    /// (bypass `private`), regardless of whether the receiver is
+    /// `self`. Set for the privileged `recv.__builtin_initialize__(...)`
+    /// intrinsic spelling so `Class#new` can drive a class's private
+    /// `initialize` while keeping the natural forwarding-call shape
+    /// (which the D1 forwarding-rest deferral can specialize).
+    pub(crate) bypass_visibility: bool,
+    /// A "variable call" (bare identifier, no receiver / args /
+    /// parens): a failed lookup raises NameError instead of
+    /// NoMethodError.
+    pub(crate) vcall: bool,
+    /// Polymorphic method cache — the receiver(-pair) classes the VM
+    /// observed at this site. See [`PolyCache`].
+    pub pmc: PolyCache,
+    /// For `recv.send(:name, ...)` / `recv.__send__(:name, ...)` written
+    /// with a literal Symbol: an alternate call site describing the direct
+    /// call `recv.name(...)` — same receiver, the arguments past the name,
+    /// the same result slot, and `bypass_visibility` (a `send` reaches
+    /// private methods). Prepared by bytecodegen and never executed by the
+    /// VM; the JIT compiles it in place of the name lookup once it has
+    /// established that this site still resolves to the builtin `send`
+    /// (a redefinition moves the class version, which retires the code).
+    pub(crate) send_direct: Option<CallSiteId>,
+    /// For `recv.new(args)` with plain positionals and no block: an
+    /// alternate call site describing `obj.initialize(args)` — the
+    /// receiver is this site's result slot (where the new object lands),
+    /// the arguments are this site's, the result is discarded, and
+    /// `bypass_visibility` is set as for the Ruby `Class#new`'s
+    /// `__builtin_initialize__`. Prepared by bytecodegen and never
+    /// executed by the VM; the JIT's inline `Class#new` compiles the
+    /// constructor through it as a frameless callee of the allocating
+    /// site (`inline_class_new`).
+    pub(crate) class_new_init: Option<CallSiteId>,
+    /// For `yield [e1, .., en]` (n >= 2, no splat): an alternate call site
+    /// describing `yield e1, .., en` — the elements are the temporaries
+    /// the Array literal is built from (this site's argument slot + 1 ..),
+    /// with the same result slot. A block that auto-splats a lone Array
+    /// argument (`FuncInfo::single_arg_expand`) binds its parameters the
+    /// same either way, so the JIT yields through this twin and never
+    /// builds the Array (`JitContext::yield_expanded_for`). Prepared by
+    /// bytecodegen and never executed by the VM.
+    pub(crate) yield_expanded: Option<CallSiteId>,
+    /// `[e1, .., en].min` / `.max` written on a non-constant Array literal
+    /// itself, with no argument and no block — the shape CRuby compiles
+    /// to `opt_newarray_send`, which never builds the Array and compares
+    /// *each element with the running extreme* (`v <=> best`), where
+    /// `Array#min` / `#max` called on an Array compare the running extreme
+    /// with each element (`best <=> v`). The two differ in the receiver a
+    /// user-defined `<=>` sees and in the operands a failed comparison
+    /// names: `[x, "a"].min` is "comparison of String with 1 failed",
+    /// `a = [x, "a"]; a.min` "comparison of Integer with String failed".
+    /// The builtin (`array::newarray_send`) and the JIT's elided form
+    /// (`runtime::opt_newarray_min`) read the flag.
+    pub(crate) newarray_recv: bool,
+    /// For a `yield x` site: the call `x.sym` it amounts to for each
+    /// `&:sym` block it has been reached with — see [`SymbolTwin`]. The
+    /// one answered last comes first.
+    symbol_twins: Vec<SymbolTwin>,
+}
+
+///
+/// `yield x` to a `&:sym` block is the call `x.sym`. A method specialized
+/// for a call site that passes `&:sym` compiles its `yield` as that call
+/// (`JitContext::symbol_yield`), and a call needs a call site with the
+/// method's name on it: this is one, made the first time the yield site
+/// runs with that symbol, with the yielded value as the receiver and the
+/// yield's destination.
+///
+/// The yield bytecode has no inline cache to say what class the receiver
+/// was, so the run-time helpers note the last one here.
+///
+#[derive(Debug, Clone)]
+pub(crate) struct SymbolTwin {
+    pub(crate) symbol: IdentId,
+    /// The call site of `x.sym`.
+    pub(crate) twin: CallSiteId,
+    /// The class of the value yielded last.
+    pub(crate) class: ClassId,
+}
+
+/// How many symbols one `yield` site keeps a [`SymbolTwin`] for.
+const SYMBOL_TWINS_MAX: usize = 8;
+
+impl CallSiteInfo {
+    /// Positions of splat arguments; empty when the site has none.
+    pub fn splat_pos(&self) -> &[usize] {
+        self.extra.as_ref().map_or(&[], |e| &e.splat_pos)
+    }
+
+    /// Names and positions of keyword arguments; empty when the site
+    /// has none.
+    pub fn kw_args(&self) -> &indexmap::IndexMap<IdentId, usize> {
+        self.extra.as_ref().map_or(&NO_KW_ARGS, |e| &e.kw_args)
+    }
+
+    /// Positions of hash splat arguments; empty when the site has none.
+    pub fn hash_splat_pos(&self) -> &[SlotId] {
+        self.extra.as_ref().map_or(&[], |e| &e.hash_splat_pos)
+    }
+
+    ///
+    /// The keyword window register by register, in source order:
+    /// `kw_order()[i]` describes `kw_pos + i`. Empty when the site
+    /// passes no keywords.
+    ///
+    pub fn kw_order(&self) -> &[KwElem] {
+        self.extra.as_ref().map_or(&[], |e| &e.kw_order)
+    }
+
+    ///
+    /// Whether the literal `k: v` pair in window register `i` leaves no
+    /// trace at all, because the site writes the same key again later
+    /// *and* builds its keyword hash statically.
+    ///
+    /// Without a `**hash` splat CRuby's compiler folds the whole keyword
+    /// list into one hash, so an overwritten pair is simply dropped and
+    /// the key ends up in the *later* pair's place:
+    /// `f(a: 1, b: 2, a: 3)` passes `{b: 2, a: 3}`. Add a splat anywhere
+    /// and the list is merged at run time instead, where the key keeps
+    /// the first place it was given: `f(a: 1, b: 2, a: 3, **{})` passes
+    /// `{a: 3, b: 2}`. Both are observable, so both are reproduced here.
+    ///
+    pub fn kw_overwritten_literal(&self, i: usize) -> bool {
+        if !self.hash_splat_pos().is_empty() {
+            return false;
+        }
+        let order = self.kw_order();
+        match order[i] {
+            KwElem::Kw(name) => order[i + 1..].contains(&KwElem::Kw(name)),
+            KwElem::Splat => false,
+        }
+    }
+
+    pub fn kw_may_exists(&self) -> bool {
+        !self.kw_args().is_empty() || !self.hash_splat_pos().is_empty()
+    }
+
+    pub fn has_splat(&self) -> bool {
+        !self.splat_pos().is_empty()
+    }
+
+    pub fn has_hash_splat(&self) -> bool {
+        !self.hash_splat_pos().is_empty()
+    }
+
+    ///
+    /// The size of the keyword window — one register per keyword source,
+    /// which is *not* `kw_args().len() + hash_splat_pos().len()`: a key
+    /// written twice (`f(a: 1, a: 2)`) holds two registers but one
+    /// `kw_args` entry.
+    ///
+    pub fn kw_len(&self) -> usize {
+        self.kw_order().len()
+    }
+
+    pub fn is_func_call(&self) -> bool {
+        self.recv.is_self() || self.bypass_visibility
+    }
+
+    pub fn block_handler(&self, lfp: Lfp) -> Option<BlockHandler> {
+        if let Some(block_fid) = self.block_fid {
+            let bh = BlockHandler::from_caller(block_fid);
+            Some(bh)
+        } else if let Some(block_arg) = self.block_arg {
+            match lfp.register(block_arg) {
+                Some(v) => Some(BlockHandler::new(v)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    ///
+    /// This call site has no keyword arguments, no splat arguments, no hash splat arguments, and no block argument.
+    ///
+    pub fn is_simple(&self) -> bool {
+        self.kw_len() == 0 && !self.has_splat() && self.block_arg.is_none()
+    }
+
+    pub(crate) fn object_send_single_splat(&self) -> bool {
+        self.splat_pos().len() == 1 && self.pos_num == 1 && !self.kw_may_exists()
+    }
+
+    pub fn format_args(&self) -> String {
+        let splat_pos = self.splat_pos();
+        let CallSiteInfo {
+            pos_num,
+            kw_pos,
+            block_arg,
+            block_fid,
+            args,
+            ..
+        } = self;
+        let mut s = String::new();
+        if *pos_num > 0 {
+            for i in 0..*pos_num {
+                if i > 0 {
+                    s += ",";
+                }
+                if splat_pos.contains(&i) {
+                    s += "*";
+                }
+                s += &format!("{:?}", *args + i);
+            }
+        }
+        // The keyword window in source order, which is the order it was
+        // written in.
+        for (i, elem) in self.kw_order().iter().enumerate() {
+            if !s.is_empty() {
+                s += ",";
+            }
+            let reg = *kw_pos + i;
+            s += &match elem {
+                KwElem::Kw(name) => format!("{name}:{reg:?}"),
+                KwElem::Splat => format!("**{reg:?}"),
+            };
+        }
+        if let Some(block_arg) = block_arg {
+            if s.len() > 0 {
+                s += ",";
+            }
+            s += &format!("&{:?}", block_arg);
+        }
+        s = format!("({})", s);
+        if let Some(block_fid) = block_fid {
+            s += &format!(" {{ {:?} }}", block_fid);
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct CallSiteId(pub u32);
+
+impl std::convert::From<u32> for CallSiteId {
+    fn from(id: u32) -> Self {
+        Self(id)
+    }
+}
+
+impl CallSiteId {
+    pub fn get(&self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OptCaseInfo {
+    pub min: u16,
+    pub max: u16,
+    pub branch_table: Box<[u32]>,
+    pub offsets: Vec<u32>,
+}
+
+impl OptCaseInfo {
+    /// The branch for the key *idx*, as CRuby's `opt_case_dispatch` looks
+    /// a `case` whose `when` values are all Integer literals up: a Fixnum
+    /// or an integral Float by value, any other number, special constant
+    /// or String to the `else` body (`offsets[1]`). Any other key is
+    /// matched by calling `===` on each `when` value, in the fallback
+    /// chain (`offsets[0]`).
+    pub(crate) fn find(&self, idx: Value) -> u32 {
+        let int = if let Some(i) = idx.try_fixnum() {
+            Some(i)
+        } else if let Some(f) = idx.try_float() {
+            (f.fract() == 0.0 && f.abs() < 65536.0).then_some(f as i64)
+        } else if idx.is_packed_value()
+            || matches!(idx.unpack(), RV::BigInt(_))
+            || idx.is_rstring_inner().is_some()
+        {
+            None
+        } else {
+            return self.offsets[0];
+        };
+        if let Some(i) = int
+            && let Ok(i) = u16::try_from(i)
+            && i >= self.min
+            && i <= self.max
+        {
+            return self.branch_table[(i - self.min) as usize];
+        }
+        self.offsets[1]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct OptCaseId(pub u32);
+
+impl std::convert::From<u32> for OptCaseId {
+    fn from(id: u32) -> Self {
+        Self(id)
+    }
+}
+
+impl OptCaseId {
+    pub fn get(&self) -> u32 {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Globals;
+
+    ///
+    /// `extra` is allocated for exactly the call sites that pass a splat,
+    /// a keyword or a hash splat — the invariant `is_simple` and the
+    /// accessors rest on.
+    ///
+    #[test]
+    fn only_the_unusual_call_sites_allocate_extra() {
+        let mut globals = Globals::new_test();
+        globals
+            .run(
+                "def m(*a, **k) = [a, k]\nm(1)\nm(*[1, 2])\nm(k: 1)\nm(**{k: 1})\n",
+                std::path::Path::new("test.rb"),
+            )
+            .expect("run");
+        let with_extra = globals
+            .store
+            .callsite_info
+            .iter()
+            .filter(|c| c.extra.is_some())
+            .count();
+        let unusual = globals
+            .store
+            .callsite_info
+            .iter()
+            .filter(|c| {
+                !c.splat_pos().is_empty()
+                    || !c.kw_args().is_empty()
+                    || !c.hash_splat_pos().is_empty()
+            })
+            .count();
+        assert_eq!(with_extra, unusual, "extra allocated for a plain call site");
+        assert!(unusual >= 3, "expected the splat / kw / hash-splat sites");
+
+        // A site with no extra reports empty, not a panic, through every
+        // accessor — the empty map included.
+        let plain = globals
+            .store
+            .callsite_info
+            .iter()
+            .find(|c| c.extra.is_none())
+            .expect("a plain call site");
+        assert!(plain.splat_pos().is_empty());
+        assert!(plain.kw_args().is_empty());
+        assert!(plain.hash_splat_pos().is_empty());
+        assert_eq!(plain.kw_len(), 0);
+        assert!(!plain.has_splat());
+        assert!(!plain.has_hash_splat());
+        assert!(!plain.kw_may_exists());
+    }
+
+    ///
+    /// The dump helpers (`--features emit-bc` / `dump-traceir`) render
+    /// every shape of const site and call site.
+    ///
+    #[test]
+    fn const_and_call_sites_format_their_operands() {
+        let mut globals = Globals::new_test();
+        globals
+            .run(
+                r#"
+                module SitesA; module SitesB; C = 1; end; end
+                SitesA::SitesB::C
+                ::SitesA
+                m = SitesA
+                m::SitesB
+                def sm(*a, k: 0, **kw, &b) = [a, k, kw, b]
+                pr = proc {}
+                sm(1, *[2], k: 3, **{z: 4}, &pr)
+                sm(**{}, k: 1)
+                sm { 5 }
+                "#,
+                std::path::Path::new("test.rb"),
+            )
+            .expect("run");
+        let consts: Vec<String> = globals
+            .store
+            .constsite_info
+            .iter()
+            .map(|c| c.format())
+            .collect();
+        assert!(consts.iter().any(|c| c.starts_with("::")), "{consts:?}");
+        assert!(consts.iter().any(|c| c.contains("::")), "{consts:?}");
+        let calls: Vec<String> = globals
+            .store
+            .callsite_info
+            .iter()
+            .map(|c| c.format_args())
+            .collect();
+        assert!(calls.iter().any(|c| c.contains('*')), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains("**")), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains('&')), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains('{')), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains(':')), "{calls:?}");
+    }
+}
