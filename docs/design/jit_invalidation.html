@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-007218fd.js";
+            window.path_to_searchindex_js = "../searchindex-b9989ff6.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -320,8 +320,8 @@ through <code>check_version</code> would reintroduce the bug.</p>
 <tr><th>Unit kind</th><th>Record</th><th>Keyed by</th></tr>
 </thead>
 <tbody>
-<tr><td>whole method</td><td><code>ISeqInfo::jit_entry</code> → <code>JitInfo</code></td><td><code>self_class</code></td></tr>
-<tr><td>loop (OSR)</td><td><code>ISeqInfo::loop_jit_info</code> → <code>LoopJitInfo</code></td><td><code>(self_class, LoopStart index)</code></td></tr>
+<tr><td>whole method</td><td><code>ISeqJitState::entry</code> → <code>JitInfo</code></td><td><code>self_class</code></td></tr>
+<tr><td>loop (OSR)</td><td><code>ISeqJitState::loop_info</code> → <code>LoopJitInfo</code></td><td><code>(self_class, LoopStart index)</code></td></tr>
 <tr><td>specialized child</td><td>its owner’s record, via <code>SpecializedPatchEntry::owner</code></td><td>—</td></tr>
 </tbody>
 </table>

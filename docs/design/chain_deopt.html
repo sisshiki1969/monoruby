@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-007218fd.js";
+            window.path_to_searchindex_js = "../searchindex-b9989ff6.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -479,7 +479,7 @@ innermost frame is whatever it let go from: a call site (<code>sleep</code>,
 <code>Queue#pop</code>, <code>Thread.pass</code>, all of which push a frame whose return address
 the walk finds) or a <strong>safepoint poll</strong> (a timeslice tick or a signal taken
 at a <code>LoopStart</code> / method-entry poll), where there is no callee frame. That
-frame leaves from the poll itself: <code>ISeqInfo::bop_evictions</code> counts
+frame leaves from the poll itself: <code>ISeqJitState::bop_evictions</code> counts
 evictions per iseq, <code>executor::execute_gc</code> snapshots the polling frame’s
 count on entry and, if it moved while the frame was away, returns
 <code>POLL_DEOPT</code> instead of <code>nil</code>; the compiled poll’s cold path compares for it

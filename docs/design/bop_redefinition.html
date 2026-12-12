@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-007218fd.js";
+            window.path_to_searchindex_js = "../searchindex-b9989ff6.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -292,7 +292,7 @@ Rust ヘルパへ直行する。通常の実行ではこの検査のコストは
 <code>JitContext::resolve_basic_op</code>）を使う（§6）。置き換わった組は仮定せず、
 その演算だけ通常のメソッド呼び出しになるので、再定義後の再コンパイルは
 健全で、他の演算子の inline は保たれる。</li>
-<li><strong>依存の保存</strong> — 記録は <code>jit_compile</code> から <code>ISeqInfo::bop_deps</code> に
+<li><strong>依存の保存</strong> — 記録は <code>jit_compile</code> から <code>ISeqJitState::bop_deps</code> に
 入る（self class をまたいで union）。</li>
 <li><strong>無効化</strong> — <code>set_bop_redefine</code> は <code>Store::evict_jit_code_for_bop(class, name)</code> で、その組に依存した iseq（<code>depends_on_bop</code>）<strong>だけ</strong>のコードを
 捨てる（<code>evict_jit_code</code>）。捨てたメソッドは <code>Codegen::rearm_jit_stub</code> が

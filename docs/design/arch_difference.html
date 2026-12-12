@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-007218fd.js";
+            window.path_to_searchindex_js = "../searchindex-b9989ff6.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -364,7 +364,7 @@ identically to <code>Slot</code>.</p>
 <tr><th></th><th>x86-64</th><th>aarch64</th></tr>
 </thead>
 <tbody>
-<tr><td><strong>Installing / re-pointing JIT code</strong></td><td>patches branches in place (<code>apply_jmp_patch_address</code>, the <code>patch_point</code> <code>call</code>)</td><td>indirect heap-leaked dispatch words — <code>ISeqInfo::jit_slot</code> and <code>jit_guard_free_slot</code> are <code>#[cfg(target_arch = "aarch64")]</code> fields</td></tr>
+<tr><td><strong>Installing / re-pointing JIT code</strong></td><td>patches branches in place (<code>apply_jmp_patch_address</code>, the <code>patch_point</code> <code>call</code>)</td><td>indirect heap-leaked dispatch words — <code>ISeqJitState::slot</code> and <code>guard_free_slot</code> are <code>#[cfg(target_arch = "aarch64")]</code> fields</td></tr>
 <tr><td><strong>Cold-code placement</strong></td><td>cold handlers go on page 1 (<code>select_page</code>, ~90 sites)</td><td>page 1 is past <code>B</code>/<code>BL</code> range from page 0, so side-exit handlers, and the slow paths of the safepoint poll and the class- / const-version guards (<code>Codegen::a64_cold_stub</code>), go into <em>side-exit islands</em> in the same code stream: one at the frame’s end, behind a <code>b skip</code> only where code can fall into it, plus range thunks every 8 KiB of hot code (<code>a64_drain_side_exits</code>, <code>a64_thunk_side_exits</code>). The hot path is one conditional branch to cold code, as on x86. In exchange aarch64 has an optimization x86 has no use for: <code>AsmIr::as_pure_deopt</code> / <code>pure_deopt_target</code> (<code>#[cfg(target_arch = "aarch64")]</code>) emit a deopt-only block’s handler <em>at</em> the block label, so predecessors branch straight onto the deopt code</td></tr>
 <tr><td><strong>Branch range</strong></td><td>never a constraint</td><td>a large loop body can put a <code>TBZ</code>/<code>TBNZ</code> further from its deopt than imm14 (+/-32 KiB) reaches, which panics the emit. <code>jit_compile_loop</code> catches it and leaves the codeptr unpublished; <code>a64_op_loop_start</code>’s tri-state slot (<code>0</code> / <code>1</code> sentinel / codeptr) stops the retry loop</td></tr>
 <tr><td><strong>A panic inside a compile</strong></td><td>contained at every entry point (<code>compiler.rs</code> <code>contain_compile_panic</code>): nothing is published, the warm-up counter has run out so the method / loop stays interpreted, and a failed recompile leaves the old code deopting as before</td><td>the same for a first compile; a <em>recompile</em> panic additionally sets a Ruby <code>FatalError</code> (the row below)</td></tr>
