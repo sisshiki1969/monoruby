@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-9e338659.js";
+            window.path_to_searchindex_js = "../searchindex-4a4ab304.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -180,13 +180,16 @@
                         <h3 id="native-method-definition-with-optional--rest--keyword-parameters"><a class="header" href="#native-method-definition-with-optional--rest--keyword-parameters">native method definition with optional / rest / keyword parameters</a></h3>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>globals.define_builtin_class_func_with_kw(klass, "xxx", xxx, min: 1, max: 2, rest: true, kw: &amp;["base", "sort"]);
+</span>globals.define_builtin(
+    klass,
+    builtin("xxx", xxx, 1).max(2).rest().kw(&amp;["base", "sort"]).class_method(),
+);
 <span class="boring">}</span></code></pre>
 <ul>
-<li>min: required arguments</li>
-<li>max: required + optional arguments</li>
-<li>rest: rest argument</li>
-<li>kw: keyword arguments</li>
+<li><code>builtin(name, body, 1)</code>: required arguments</li>
+<li><code>.max(2)</code>: required + optional arguments</li>
+<li><code>.rest()</code>: rest argument</li>
+<li><code>.kw(..)</code>: keyword arguments</li>
 </ul>
 <p>in this examples, the method <code>xxx</code> has 1 required argument(=<code>arg0</code>), 1 optional argument(=<code>arg1</code>), rest argument(=<code>arg2</code>), and 2 keyword arguments (<code>base</code>(=<code>arg3</code>) and <code>sort</code>(=<code>arg4</code>)).</p>
 <pre><code class="language-text">arg0: rewuired ----+

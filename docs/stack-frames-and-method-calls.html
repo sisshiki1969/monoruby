@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9e338659.js";
+            window.path_to_searchindex_js = "searchindex-4a4ab304.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -189,7 +189,7 @@
 <p>Frames captured by blocks, Procs, or Bindings are <strong>promoted to the heap lazily</strong> — only when the capture actually escapes — and heap frames are reclaimed by the GC once unreachable.</p>
 <h2 id="argument-processing"><a class="header" href="#argument-processing">Argument processing</a></h2>
 <p>Formal parameters occupy frame slots in a fixed order: <code>required | optional | rest | keyword | block | destructured-children</code>. At call time the <strong>caller</strong> copies positional arguments into the callee frame, expanding splats, gathering overflow into <code>rest</code>, filling missing slots with <code>nil</code>/none-markers, and checking arity. Keyword arguments are then assigned by name, with surplus keywords gathered into the keyword-rest slot; if the callee accepts no keywords at all, trailing keywords are packed into a Hash and passed as one extra positional argument. Blocks additionally auto-splat a single Array argument when they take multiple parameters. The <strong>callee prologue</strong> (<code>InitMethod</code>) then links the frame, homes arguments, nil-fills the remaining slots — and runs the safepoint poll. Destructuring and optional-parameter default initializers are compiled as ordinary bytecode at the top of the method body.</p>
-<p>Built-in (native) methods declare their arity and keyword names at registration time (e.g. <code>define_builtin_func_with_kw(..., min, max, rest, kw)</code>), and receive their arguments in the same fixed slot order via <code>Lfp</code>. The <code>#[monoruby_builtin]</code> proc macro wraps a Rust <code>fn(vm, globals, lfp) -&gt; Result&lt;Value&gt;</code> into the VM’s calling convention, converting errors into the VM’s error protocol (<code>vm.set_error</code>).</p>
+<p>Built-in (native) methods declare their arity and keyword names at registration time (e.g. <code>define_builtin(class, builtin(name, f, min).max(max).rest().kw(&amp;[..]))</code>), and receive their arguments in the same fixed slot order via <code>Lfp</code>. The <code>#[monoruby_builtin]</code> proc macro wraps a Rust <code>fn(vm, globals, lfp) -&gt; Result&lt;Value&gt;</code> into the VM’s calling convention, converting errors into the VM’s error protocol (<code>vm.set_error</code>).</p>
 <h2 id="lexical-scope-cref"><a class="header" href="#lexical-scope-cref">Lexical scope (CREF)</a></h2>
 <p>Where <code>def</code>, constant lookup, and visibility land is decided by monoruby’s CREF model — a compact 16-byte <code>Cref</code> struct kept on a VM-wide stack, distinguishing the <em>definition</em> context (used by <code>def</code>) from the <em>lexical</em> context (used by <code>module</code>/<code>class</code> nesting and unqualified constants). This is monoruby’s counterpart to CRuby’s per-frame <code>rb_cref_t</code> chain; <a href="design/cref.html"><code>doc/cref.md</code></a> contrasts the two models in depth, including how <code>class_eval</code> / <code>instance_eval</code> / <code>Kernel#eval</code> push their scopes.</p>
 <h2 id="super-resolution"><a class="header" href="#super-resolution"><code>super</code> resolution</a></h2>

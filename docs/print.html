@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9e338659.js";
+            window.path_to_searchindex_js = "searchindex-4a4ab304.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -1749,7 +1749,7 @@ Native machine code
 <p>Frames captured by blocks, Procs, or Bindings are <strong>promoted to the heap lazily</strong> — only when the capture actually escapes — and heap frames are reclaimed by the GC once unreachable.</p>
 <h2 id="argument-processing"><a class="header" href="#argument-processing">Argument processing</a></h2>
 <p>Formal parameters occupy frame slots in a fixed order: <code>required | optional | rest | keyword | block | destructured-children</code>. At call time the <strong>caller</strong> copies positional arguments into the callee frame, expanding splats, gathering overflow into <code>rest</code>, filling missing slots with <code>nil</code>/none-markers, and checking arity. Keyword arguments are then assigned by name, with surplus keywords gathered into the keyword-rest slot; if the callee accepts no keywords at all, trailing keywords are packed into a Hash and passed as one extra positional argument. Blocks additionally auto-splat a single Array argument when they take multiple parameters. The <strong>callee prologue</strong> (<code>InitMethod</code>) then links the frame, homes arguments, nil-fills the remaining slots — and runs the safepoint poll. Destructuring and optional-parameter default initializers are compiled as ordinary bytecode at the top of the method body.</p>
-<p>Built-in (native) methods declare their arity and keyword names at registration time (e.g. <code>define_builtin_func_with_kw(..., min, max, rest, kw)</code>), and receive their arguments in the same fixed slot order via <code>Lfp</code>. The <code>#[monoruby_builtin]</code> proc macro wraps a Rust <code>fn(vm, globals, lfp) -&gt; Result&lt;Value&gt;</code> into the VM’s calling convention, converting errors into the VM’s error protocol (<code>vm.set_error</code>).</p>
+<p>Built-in (native) methods declare their arity and keyword names at registration time (e.g. <code>define_builtin(class, builtin(name, f, min).max(max).rest().kw(&amp;[..]))</code>), and receive their arguments in the same fixed slot order via <code>Lfp</code>. The <code>#[monoruby_builtin]</code> proc macro wraps a Rust <code>fn(vm, globals, lfp) -&gt; Result&lt;Value&gt;</code> into the VM’s calling convention, converting errors into the VM’s error protocol (<code>vm.set_error</code>).</p>
 <h2 id="lexical-scope-cref"><a class="header" href="#lexical-scope-cref">Lexical scope (CREF)</a></h2>
 <p>Where <code>def</code>, constant lookup, and visibility land is decided by monoruby’s CREF model — a compact 16-byte <code>Cref</code> struct kept on a VM-wide stack, distinguishing the <em>definition</em> context (used by <code>def</code>) from the <em>lexical</em> context (used by <code>module</code>/<code>class</code> nesting and unqualified constants). This is monoruby’s counterpart to CRuby’s per-frame <code>rb_cref_t</code> chain; <a href="#cref--class-reference--constant-reference"><code>doc/cref.md</code></a> contrasts the two models in depth, including how <code>class_eval</code> / <code>instance_eval</code> / <code>Kernel#eval</code> push their scopes.</p>
 <h2 id="super-resolution"><a class="header" href="#super-resolution"><code>super</code> resolution</a></h2>
@@ -8742,13 +8742,16 @@ nothing can be assigned), which is the case it was written for.</p>
 <h3 id="native-method-definition-with-optional--rest--keyword-parameters"><a class="header" href="#native-method-definition-with-optional--rest--keyword-parameters">native method definition with optional / rest / keyword parameters</a></h3>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>globals.define_builtin_class_func_with_kw(klass, "xxx", xxx, min: 1, max: 2, rest: true, kw: &amp;["base", "sort"]);
+</span>globals.define_builtin(
+    klass,
+    builtin("xxx", xxx, 1).max(2).rest().kw(&amp;["base", "sort"]).class_method(),
+);
 <span class="boring">}</span></code></pre>
 <ul>
-<li>min: required arguments</li>
-<li>max: required + optional arguments</li>
-<li>rest: rest argument</li>
-<li>kw: keyword arguments</li>
+<li><code>builtin(name, body, 1)</code>: required arguments</li>
+<li><code>.max(2)</code>: required + optional arguments</li>
+<li><code>.rest()</code>: rest argument</li>
+<li><code>.kw(..)</code>: keyword arguments</li>
 </ul>
 <p>in this examples, the method <code>xxx</code> has 1 required argument(=<code>arg0</code>), 1 optional argument(=<code>arg1</code>), rest argument(=<code>arg2</code>), and 2 keyword arguments (<code>base</code>(=<code>arg3</code>) and <code>sort</code>(=<code>arg4</code>)).</p>
 <pre><code class="language-text">arg0: rewuired ----+
@@ -12043,7 +12046,7 @@ class_version と 1 語にまとめてメモする（<code>Store::to_s_builtin_a
 （CRuby 準拠: 交渉できないエンコーディングの同一バイト列は不一致）。右辺
 が String でなく <code>to_str</code> に<strong>応答する</strong>なら（<code>store.no_to_str</code> で判定、
 <code>to_str</code> 自体は呼ばない）<code>rhs == self</code> を dispatch する。</li>
-<li><code>!=</code> は基本演算（<code>define_basic_op</code>）で、CRuby に <code>String#!=</code> は無いので
+<li><code>!=</code> は基本演算（<code>BuiltinDef::basic_op</code>）で、CRuby に <code>String#!=</code> は無いので
 上記の逆 dispatch を含む厳密な否定になっている（右辺が <code>to_str</code> と独自
 <code>==</code> の両方を持つ場合に素のバイト比較だと乖離する）。</li>
 <li><code>&lt;=&gt;</code> はバイト比較に<strong>エンコーディング序数のタイブレーク</strong>（CRuby の
