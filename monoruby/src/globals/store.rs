@@ -242,9 +242,10 @@ pub struct Store {
     constsite_info: Vec<ConstSiteInfo>,
     ///
     /// The const sites whose inline cache is populated — the only ones
-    /// holding a `Value`. Appended by `set_const_cache` on the `None` →
-    /// `Some` transition, which is the only way a cache appears; a cache is
-    /// never cleared, only overwritten.
+    /// holding a `Value`. Appended by `set_const_cache` on the first
+    /// `None` → `Some` transition (`ConstSiteInfo::indexed`), which is the
+    /// only way a cache appears; a cache is never cleared, only overwritten
+    /// or marked stale (`ClassInfoTable::const_name_changed`).
     ///
     cached_constsites: Vec<ConstSiteId>,
     /// opt case branch info.
@@ -1134,12 +1135,29 @@ impl Store {
 
     pub(crate) fn set_const_cache(&mut self, site_id: ConstSiteId, cache: ConstCache) {
         let site = &mut self.constsite_info[site_id.0 as usize];
-        let first = site.cache.is_none();
         site.cache = Some(cache);
-        if first {
+        if !site.indexed {
+            site.indexed = true;
             self.cached_constsites.push(site_id);
+            let site = &self.constsite_info[site_id.0 as usize];
+            let names = site.prefix.iter().chain(std::iter::once(&site.name));
+            self.classes.register_const_site(site_id, names);
+        } else {
+            self.classes.clear_const_site_stale(site_id);
         }
     }
+
+    /// The inline cache of const site *site_id*, unless a constant its
+    /// resolution involves has changed since it was filled (see
+    /// `ClassInfoTable::const_name_changed`). Every reader of a const
+    /// site's cache goes through here.
+    pub(crate) fn const_cache(&self, site_id: ConstSiteId) -> Option<&ConstCache> {
+        if self.classes.const_site_stale(site_id) {
+            return None;
+        }
+        self.constsite_info[site_id.0 as usize].cache.as_ref()
+    }
+
 
     pub(super) fn new() -> Self {
         Self {
@@ -2731,6 +2749,7 @@ impl Store {
             source_loc,
             cache: None,
             uncacheable: false,
+            indexed: false,
         };
         let id = self.constsite_info.len();
         self.constsite_info.push(info);
@@ -3769,6 +3788,14 @@ pub struct ClassInfoTable {
     /// an object of `class` that is given `module` — see
     /// `ClassInfoTable::shared_extension`.
     pub(in crate::globals) extension_transitions: HashMap<(ClassId, ClassId), ClassId>,
+    /// Constant name -> the const sites (that have had a cache) whose
+    /// resolution involves the name: its own name and every segment of its
+    /// prefix. See `const_name_changed`.
+    const_name_sites: HashMap<IdentId, Vec<ConstSiteId>>,
+    /// Per const site: its cache was filled before a constant it involves
+    /// changed, so it must not be used (`Store::const_cache`). Indexed by
+    /// `ConstSiteId`; a site past the end is not stale.
+    stale_const_sites: Vec<bool>,
 }
 
 /// Direct subclasses by superclass, built lazily from the class table.
@@ -3816,7 +3843,57 @@ impl ClassInfoTable {
             subclass_index: Default::default(),
             autoload_index: HashMap::default(),
             extension_transitions: HashMap::default(),
+            const_name_sites: HashMap::default(),
+            stale_const_sites: vec![],
         }
+    }
+
+    pub(in crate::globals) fn register_const_site<'a>(
+        &mut self,
+        site_id: ConstSiteId,
+        names: impl Iterator<Item = &'a IdentId>,
+    ) {
+        for name in names {
+            let sites = self.const_name_sites.entry(*name).or_default();
+            if sites.last() != Some(&site_id) {
+                sites.push(site_id);
+            }
+        }
+    }
+
+    pub(in crate::globals) fn const_site_stale(&self, site_id: ConstSiteId) -> bool {
+        self.stale_const_sites
+            .get(site_id.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(in crate::globals) fn clear_const_site_stale(&mut self, site_id: ConstSiteId) {
+        if let Some(stale) = self.stale_const_sites.get_mut(site_id.0 as usize) {
+            *stale = false;
+        }
+    }
+
+    /// The constant *name* changed (defined — by an assignment or a
+    /// `class` / `module` body —, removed, made private / public,
+    /// deprecated or given an autoload): mark stale the VM inline caches
+    /// of the const sites whose resolution involves *name*, move the name's
+    /// epoch, and fail the const guards of the compiled units that folded a
+    /// constant involving *name* — and leave every other cache and unit
+    /// alone. (The VM's `const_version` and the JIT's `jit_const_version`
+    /// only move for changes no name describes, `Globals::const_version_inc`.)
+    pub(crate) fn const_name_changed(&mut self, name: IdentId) {
+        crate::globals::const_epoch::bump_name(name);
+        if let Some(sites) = self.const_name_sites.get(&name) {
+            for id in sites {
+                let i = id.0 as usize;
+                if i >= self.stale_const_sites.len() {
+                    self.stale_const_sites.resize(i + 1, false);
+                }
+                self.stale_const_sites[i] = true;
+            }
+        }
+        CODEGEN.with(|codegen| codegen.borrow_mut().invalidate_const_name(name));
     }
 
     /// Attach the class object of *id*, in both the table and its
@@ -3923,6 +4000,10 @@ pub struct ConstSiteInfo {
     /// `ruby_vm_const_missing_count` moved) — so the JIT compiles the
     /// site to a call of the runtime resolver instead of a folded value.
     pub uncacheable: bool,
+    /// The site is in `Store::cached_constsites` and
+    /// `ClassInfoTable::const_name_sites` (it has had a cache at least
+    /// once).
+    indexed: bool,
 }
 
 impl alloc::GC<RValue> for ConstSiteInfo {

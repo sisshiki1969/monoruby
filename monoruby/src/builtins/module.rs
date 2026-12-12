@@ -890,6 +890,8 @@ pub(super) fn autoload_on(
     globals
         .store
         .set_constant_autoload(class_id, const_name, feature, feature_encoding);
+    // The name may now resolve here where it resolved further out before.
+    globals.const_name_changed(const_name);
     if already_loaded {
         globals
             .store
@@ -3885,6 +3887,8 @@ fn set_constants_visibility(
         } else {
             globals.store[class_id].set_constant_public(name);
         }
+        // A cached `A::X` must now raise (or stop raising).
+        globals.const_name_changed(name);
     }
     Ok(lfp.self_val())
 }
@@ -3919,6 +3923,8 @@ fn deprecate_constant(
     }
     for name in names {
         globals.store[class_id].set_constant_deprecated(name);
+        // A cached read must take the slow path once more, which warns.
+        globals.const_name_changed(name);
     }
     Ok(lfp.self_val())
 }

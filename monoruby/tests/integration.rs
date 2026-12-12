@@ -70,6 +70,7 @@ mod complex_compare_case_eq;
 mod complex_undefs;
 mod const_across_block_call;
 mod const_missing_uncached;
+mod const_name_invalidation;
 mod converter_consumes_bad_run;
 mod converter_edges;
 mod converter_error_hop;

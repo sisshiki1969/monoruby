@@ -472,6 +472,14 @@ pub struct JitModule {
     /// freed), so entries are never removed.
     pub(in crate::codegen) version_imm_sites: std::collections::HashMap<u64, Vec<DestLabel>>,
     const_version: DestLabel,
+    /// The word compiled units' const-version guards read: moved only by a
+    /// change no constant name describes (`Globals::const_version_inc`:
+    /// an include / prepend reshaping a lookup chain). A change to one
+    /// name invalidates just the units that folded it, by clearing their
+    /// snapshot words (`Codegen::invalidate_const_name`), so the VM's
+    /// `const_version` — moved by every definition, since a VM cache
+    /// records no name — no longer fails every unit's guard.
+    jit_const_version: DestLabel,
     /// The safepoint poll word (see poll_flag.rs for the lane protocol).
     /// JIT data so the VM/JIT poll sites can address it rip-relative.
     poll_flag: DestLabel,
@@ -960,6 +968,15 @@ pub struct Codegen {
     class_version_addr: *mut u32,
     jit_class_version_addr: *mut u32,
     const_version_addr: *mut u64,
+    jit_const_version_addr: *mut u64,
+    /// Per constant name, the snapshot words of the units that folded a
+    /// constant whose resolution involves it (`ConstSalvageMap::
+    /// name_epochs`). `Globals::set_constant` / `remove_constant` clear
+    /// them (`invalidate_const_name`), which fails exactly those units'
+    /// const guards. Units live for the process lifetime (JIT code is
+    /// never freed), so a word of a replaced unit is only written, never
+    /// read again; entries are never removed.
+    const_name_words: HashMap<IdentId, Vec<u64>>,
 
     /// Addresses of the GC allocator's free-list state, captured once at
     /// `Codegen::new` (the allocator is a stable single-threaded
@@ -1649,6 +1666,8 @@ impl Codegen {
         let jit_class_version_addr =
             jit.get_label_address(&jit.jit_class_version).as_ptr() as *mut u32;
         let const_version_addr = jit.get_label_address(&jit.const_version).as_ptr() as *mut u64;
+        let jit_const_version_addr =
+            jit.get_label_address(&jit.jit_const_version).as_ptr() as *mut u64;
         let entry_panic = jit.entry_panic.clone();
         let get_class = jit.get_class();
         let init_stack_limit = jit.init_stack_limit();
@@ -1682,6 +1701,8 @@ impl Codegen {
             class_version_addr,
             jit_class_version_addr,
             const_version_addr,
+            jit_const_version_addr,
+            const_name_words: HashMap::default(),
             alloc_free_head_addr: std::ptr::null_mut(),
             alloc_fast: AllocFastState::default(),
             compilation_unit: Vec::new(),
@@ -1834,6 +1855,10 @@ impl Codegen {
     }
     pub(crate) fn const_version_label(&self) -> DestLabel {
         self.const_version.clone()
+    }
+    /// The word compiled units' const-version guards read (see the field).
+    pub(crate) fn jit_const_version_label(&self) -> DestLabel {
+        self.jit_const_version.clone()
     }
 
     fn add_compilation_unit(
@@ -1992,6 +2017,57 @@ impl Codegen {
         unsafe { *self.const_version_addr += 1 }
         #[cfg(feature = "jit-log")]
         jit_stats::bump(&jit_stats::CONST_VER_INC);
+    }
+
+    /// The version compiled units' const guards compare against (see
+    /// `JitModule::jit_const_version`).
+    pub(crate) fn jit_const_version(&self) -> u64 {
+        unsafe { *self.jit_const_version_addr }
+    }
+
+    /// Fail every compiled unit's const guard: a change no single constant
+    /// name describes.
+    pub(crate) fn jit_const_version_inc(&self) {
+        unsafe { *self.jit_const_version_addr += 1 }
+    }
+
+    /// Remember that the unit whose const snapshot word is *word* folded a
+    /// constant whose resolution involves each of *names*.
+    pub(crate) fn register_const_names(
+        &mut self,
+        word: &DestLabel,
+        names: impl Iterator<Item = IdentId>,
+    ) {
+        let addr = self.jit.get_label_address(word).as_ptr() as u64;
+        for name in names {
+            self.const_name_words.entry(name).or_default().push(addr);
+        }
+    }
+
+    /// The constant *name* was defined, removed or changed: fail the const
+    /// guards of the units that folded a constant involving it, and no
+    /// others. A cleared word never equals `jit_const_version` (which
+    /// starts at 1 and only grows); the guard's miss handler re-validates
+    /// the unit and re-stamps the word when the folds still hold.
+    pub(crate) fn invalidate_const_name(&mut self, name: IdentId) {
+        let Some(words) = self.const_name_words.get(&name) else {
+            return;
+        };
+        let mut dirty = false;
+        for &addr in words {
+            let p = addr as *mut u64;
+            // SAFETY: `addr` is a unit's 8-byte snapshot word, emitted by
+            // `jit_compile` into JIT memory that is never freed.
+            if unsafe { *p } != 0 {
+                self.jit.mark_dirty(p as *const u8, 8);
+                // SAFETY: as above, just made writable by `mark_dirty`.
+                unsafe { *p = 0 };
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.jit.set_executable();
+        }
     }
 
     /// Record that a basic op was redefined. `bop` names the VM assembly

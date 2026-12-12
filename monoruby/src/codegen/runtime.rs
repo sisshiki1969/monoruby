@@ -2583,7 +2583,7 @@ pub(crate) extern "C" fn vm_check_constant(
     const_version: usize,
 ) -> Option<Value> {
     let self_key = const_self_key(vm, globals);
-    if let Some(cache) = &globals.store[site_id].cache {
+    if let Some(cache) = globals.store.const_cache(site_id) {
         let base_class = globals.store[site_id]
             .base
             .map(|base| unsafe { vm.get_slot(base) }.unwrap());
@@ -2648,7 +2648,7 @@ pub(crate) extern "C" fn vm_get_constant(
     const_version: usize,
 ) -> Option<Value> {
     let self_key = const_self_key(vm, globals);
-    if let Some(cache) = &globals.store[site_id].cache {
+    if let Some(cache) = globals.store.const_cache(site_id) {
         let base_class = globals.store[site_id]
             .base
             .map(|base| unsafe { vm.get_slot(base) }.unwrap());

@@ -2652,22 +2652,31 @@ impl Globals {
     /// const salvage fast path is invalidated (see [`const_epoch`]).
     pub(crate) fn const_version_inc() {
         const_epoch::bump_wildcard();
-        CODEGEN.with(|codegen| codegen.borrow_mut().const_version_inc());
+        CODEGEN.with(|codegen| {
+            let codegen = codegen.borrow();
+            codegen.const_version_inc();
+            codegen.jit_const_version_inc();
+        });
     }
 
     pub(crate) fn const_version() -> u64 {
         CODEGEN.with(|codegen| codegen.borrow().const_version())
     }
 
+    /// The version compiled units' const guards compare against (see
+    /// `JitModule::jit_const_version`).
+    pub(crate) fn jit_const_version() -> u64 {
+        CODEGEN.with(|codegen| codegen.borrow().jit_const_version())
+    }
+
+    /// Define (or redefine) a constant. `Store::set_constant` invalidates
+    /// what depends on *name* (`ClassInfoTable::const_name_changed`).
     pub fn set_constant(&mut self, class_id: ClassId, name: IdentId, val: Value) {
-        const_epoch::bump_name(name);
-        CODEGEN.with(|codegen| codegen.borrow_mut().const_version_inc());
         self.store.set_constant(class_id, name, val);
     }
 
     pub fn remove_constant(&mut self, class_id: ClassId, name: IdentId) -> Option<Value> {
-        const_epoch::bump_name(name);
-        CODEGEN.with(|codegen| codegen.borrow_mut().const_version_inc());
+        self.const_name_changed(name);
         self[class_id].remove_constant(name)
     }
 }

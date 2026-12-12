@@ -40,18 +40,44 @@ plain memory word.
 | `include_or_prepend_module` (`value/rvalue/module.rs`) | `include`, `prepend` |
 | refinement import (`builtins/module.rs`), `using` (`executor.rs`) | `refine`, `using` — see [`refinements.md`](refinements.md) §6.1 |
 
-**Constant version** — `Globals::const_version_inc()`, and the per-name
-epochs described in §4:
+**Constant version** — two words, both moved only by
+`Globals::const_version_inc()`, plus per-name invalidation:
 
-| Site | Trigger | Epoch bumped |
+- `const_version` is what the VM's inline const caches
+  (`ConstSiteInfo::cache`) record and compare;
+- `jit_const_version` is what compiled units' const guards compare
+  against their snapshot word.
+
+| Site | Trigger | What it invalidates |
 |---|---|---|
-| `Globals::set_constant` | any constant assignment, *including the first* | that name |
+| `ClassInfoTable::set_constant` (`globals/store/class/constants.rs`) | any constant assignment, *including the first*, and the constant a `class` / `module` body creates | that name |
 | `Globals::remove_constant` | `remove_const` | that name |
-| bare `const_version_inc()` (`value/rvalue/module.rs`) | `include` / `prepend` — resolution may change without any assignment | wildcard |
+| `private_constant` / `public_constant` / `deprecate_constant` / `autoload` (`builtins/module.rs`) | a cached read must now raise, warn or load | that name |
+| bare `const_version_inc()` (`value/rvalue/module.rs`, `Store::propagate_include`) | `include` / `prepend` — resolution may change without any assignment | everything (wildcard) |
 
-Note the third row: an event with no single name to attribute the change
-to bumps a *wildcard* epoch, which makes every unit's fast path (§4)
-conservative until it re-validates.
+A name change goes through `ClassInfoTable::const_name_changed`, which
+touches only what involves that name:
+
+- the VM caches of the const sites whose name or prefix segment it is
+  (`const_name_sites`, filled the first time a site gets a cache) are
+  marked stale. Every reader of a cache goes through `Store::const_cache`,
+  which answers `None` for a stale one;
+- the snapshot words of the compiled units that folded a constant
+  involving the name (`Codegen::register_const_names`, filed by
+  `jit_compile`) are zeroed by `Codegen::invalidate_const_name`. Zero
+  never equals `jit_const_version`, which starts at 1, so exactly those
+  units' guards fail;
+- the name's epoch (§4) moves.
+
+Neither global word moves, so defining an unrelated constant costs no
+cache or unit anything. The JIT could not do this alone: `load_constant`
+folds only a VM cache that is current, so as long as every definition
+moved the VM's version, a site that the VM had not re-run since was
+compiled to a recompile-and-deopt.
+
+The wildcard row has no single name to attribute the change to: it moves
+both words and the *wildcard* epoch, which makes every unit's fast path
+(§4) conservative until it re-validates.
 
 **`extend` on an object that had no singleton class moves neither.**
 `Module#extend_object` (`builtins/module.rs`) makes the singleton class
@@ -80,7 +106,7 @@ const-version word for the whole unit:
 ```rust
 let class_version_label = self.jit.const_i32(class_version as _);
 let const_version_label = (!const_folds.is_empty())
-    .then(|| self.jit.const_i64(const_version as _));
+    .then(|| self.jit.const_i64(jit_const_version as _));
 ```
 
 Every guard in the unit, children included, compares the global counter
@@ -166,8 +192,11 @@ the owner's record no longer names, and patching the owner's word would
 
 ## 4. Const-version salvage — two tiers
 
-A const-version guard failure says only "some constant event happened
-somewhere". `ConstSalvageMap` (`globals/store/iseq.rs`) records what the
+A const-version guard fails when a name the unit folded changed (its
+word was zeroed, §1) or on a wildcard event. In the first case the
+change may still have left the fold exact (the same value assigned
+again, a definition in a scope the fold does not look at), and in the
+second it usually has. `ConstSalvageMap` (`globals/store/iseq.rs`) records what the
 unit actually folded — for each site, the `ConstCache` tuple the emitted
 code relies on and the names whose redefinition could change its
 resolution (the final name plus every path qualifier) — plus a snapshot of
@@ -178,13 +207,14 @@ those names' epochs at compile time.
 1. **Per-name epochs.** Every event in §1 bumps the epoch of the name it
    touched. If no folded name's epoch moved (and the wildcard didn't), no
    fold can have changed — patch the word, done, without a single lookup.
-   This is the common case: a spec file defining unrelated constants.
+   This is the common case after a wildcard event.
 2. **Value re-check.** For a site whose name *was* touched, compare the
    fold against that site's VM inline cache. A cache already refreshed at
    the current version whose `(value, base_class, self_class)` equals the
    fold proves the assignment wrote the same value — patch and keep.
    A **differing** value recompiles.
-   A **stale** cache (the VM has not re-run the site at this version yet)
+   A **stale** cache (`Store::const_cache` answers `None`: the VM has
+   not re-run the site since the name changed)
    returns `ConstSalvage::Defer`: skip the recompile, let this invocation
    deopt so the interpreter refreshes the cache, and retry on the next
    miss. Bounded by `stale_defers` (3) so a fold whose site the deopted

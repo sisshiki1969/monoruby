@@ -3,14 +3,14 @@ use crate::codegen::jitgen::lir::ConstMiss;
 
 impl Codegen {
     pub(super) fn store_constant(&mut self, id: ConstSiteId, using_fpr: UsingFpr) {
-        let const_version = self.const_version_label();
+        // `set_constant` invalidates by the constant's name
+        // (`ClassInfoTable::const_name_changed`).
         self.fpr_save(using_fpr);
         monoasm!( &mut self.jit,
           movq rdx, (id.0);  // name: ConstSiteId
           movq rcx, rax;  // val: Value
           movq rdi, rbx;  // &mut Interp
           movq rsi, r12;  // &mut Globals
-          addq [rip + const_version], 1;
           movq rax, (runtime::set_constant);
           call rax;
         );
@@ -38,7 +38,7 @@ impl Codegen {
             .unit_const_version
             .clone()
             .expect("const guard emitted outside a constant-folding unit");
-        let global_const_version = self.const_version_label();
+        let global_const_version = self.jit_const_version_label();
         assert_eq!(0, self.jit.get_page());
         let fail = self.jit.label();
         monoasm! { &mut self.jit,
@@ -83,7 +83,7 @@ impl Codegen {
             .unit_const_version
             .clone()
             .expect("const guard emitted outside a constant-folding unit");
-        let global_const_version = self.const_version_label();
+        let global_const_version = self.jit_const_version_label();
         monoasm! { &mut self.jit,
             movq rax, [rip + global_const_version];
             cmpq rax, [rip + cached_const_version];
