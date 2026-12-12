@@ -575,7 +575,7 @@ impl Codegen {
         }
         // Bail *before* compiling when there is no patch point to install
         // into — after a BOP eviction, or when the method only ever ran as a
-        // specialized child of some root (its own `jit_entry` map was never
+        // specialized child of some root (its own `ISeqJitState::entry` map was never
         // populated). Compiling first and then discarding used to livelock:
         // the stale body kept requesting a whole recompile on every call,
         // each one paying a full compile + `finalize` over the ever-growing

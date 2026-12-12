@@ -126,7 +126,7 @@ JIT がガード無しで基本演算を仮定するのは、整数・浮動小�
    `JitContext::resolve_basic_op`）を使う（§6）。置き換わった組は仮定せず、
    その演算だけ通常のメソッド呼び出しになるので、再定義後の再コンパイルは
    健全で、他の演算子の inline は保たれる。
-2. **依存の保存** — 記録は `jit_compile` から `ISeqInfo::bop_deps` に
+2. **依存の保存** — 記録は `jit_compile` から `ISeqJitState::bop_deps` に
    入る（self class をまたいで union）。
 3. **無効化** — `set_bop_redefine` は `Store::evict_jit_code_for_bop(class,
    name)` で、その組に依存した iseq（`depends_on_bop`）**だけ**のコードを

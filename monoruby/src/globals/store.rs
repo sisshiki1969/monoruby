@@ -1757,7 +1757,7 @@ impl Store {
             "<{}> {file_name}:{line}",
             self.func_description(iseq.func_id()),
         );
-        for (class, info) in &iseq.jit_entry {
+        for (class, info) in &iseq.jit.entry {
             eprintln!("  JitEntry: {}", class.get_name(self));
             eprintln!("{:?}", &info.inline_cache_map);
         }

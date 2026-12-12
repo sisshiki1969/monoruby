@@ -141,8 +141,8 @@ The word is reachable afterwards through the unit's salvage record:
 
 | Unit kind | Record | Keyed by |
 |---|---|---|
-| whole method | `ISeqInfo::jit_entry` → `JitInfo` | `self_class` |
-| loop (OSR) | `ISeqInfo::loop_jit_info` → `LoopJitInfo` | `(self_class, LoopStart index)` |
+| whole method | `ISeqJitState::entry` → `JitInfo` | `self_class` |
+| loop (OSR) | `ISeqJitState::loop_info` → `LoopJitInfo` | `(self_class, LoopStart index)` |
 | specialized child | its owner's record, via `SpecializedPatchEntry::owner` | — |
 
 ## 3. Class-version salvage

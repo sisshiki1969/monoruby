@@ -1628,7 +1628,7 @@ impl Codegen {
     /// frame may go on running compiled code. The callers on every
     /// thread's stack are converted now; a frame inside a helper that
     /// pushed no frame leaves through its `CheckBOP`, and one stopped at a
-    /// safepoint poll through the poll (`ISeqInfo::bop_evictions`) — the
+    /// safepoint poll through the poll (`ISeqJitState::bop_evictions`) — the
     /// same three ways a redefined basic op takes.
     ///
     pub(crate) fn evict_compiled_frames(&mut self, cfp: Cfp) {
@@ -2332,7 +2332,7 @@ impl Codegen {
     /// thread that let go at a safepoint poll rather than a call keeps its
     /// innermost compiled frame here; that frame leaves from the poll
     /// itself, which finds its body evicted on the way back
-    /// (`executor::POLL_DEOPT`, `ISeqInfo::bop_evictions`), as the
+    /// (`executor::POLL_DEOPT`, `ISeqJitState::bop_evictions`), as the
     /// redefining thread's own frame leaves through `AsmInst::CheckBOP`
     /// after the `def`. What stays out of reach in every model is a
     /// fiber suspended (not parked) inside one of those threads: its

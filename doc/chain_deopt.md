@@ -342,7 +342,7 @@ innermost frame is whatever it let go from: a call site (`sleep`,
 `Queue#pop`, `Thread.pass`, all of which push a frame whose return address
 the walk finds) or a **safepoint poll** (a timeslice tick or a signal taken
 at a `LoopStart` / method-entry poll), where there is no callee frame. That
-frame leaves from the poll itself: `ISeqInfo::bop_evictions` counts
+frame leaves from the poll itself: `ISeqJitState::bop_evictions` counts
 evictions per iseq, `executor::execute_gc` snapshots the polling frame's
 count on entry and, if it moved while the frame was away, returns
 `POLL_DEOPT` instead of `nil`; the compiled poll's cold path compares for it
