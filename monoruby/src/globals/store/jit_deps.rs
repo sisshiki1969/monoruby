@@ -18,7 +18,7 @@ pub(super) struct JitDeps {
     /// The ISeqs that have at least one compiled unit, i.e. the only ones
     /// whose `mark` can reach anything (a unit's `const_map` snapshots the
     /// constants it folded). Membership is recorded by `note_jit_iseq`,
-    /// and `ISeqInfo::on_jit_list` keeps it duplicate-free.
+    /// and `ISeqJitState::on_jit_list` keeps it duplicate-free.
     ///
     pub(super) jit_iseqs: Vec<ISeqId>,
     /// Which compilation units resolved which method names — the index
@@ -55,8 +55,8 @@ impl Store {
     ///
     pub(crate) fn note_jit_iseq(&mut self, iseq_id: ISeqId) {
         let idx: usize = iseq_id.into();
-        if !self.iseqs[idx].on_jit_list {
-            self.iseqs[idx].on_jit_list = true;
+        if !self.iseqs[idx].jit.on_jit_list {
+            self.iseqs[idx].jit.on_jit_list = true;
             self.jit_deps.jit_iseqs.push(iseq_id);
         }
     }

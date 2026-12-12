@@ -3699,7 +3699,7 @@ impl Store {
 
     /// The loop (OSR) twin of [`Self::salvage_method_unit`], keyed by the
     /// loop's `(self_class, LoopStart index)` — see
-    /// [`crate::globals::ISeqInfo::loop_jit_info`]. As there, the caller
+    /// [`crate::globals::ISeqJitState::loop_info`]. As there, the caller
     /// patches the returned label.
     pub(crate) fn salvage_loop_unit(
         &mut self,

@@ -61,8 +61,8 @@ impl Codegen {
         };
         // Register the unit's salvage record (inline caches, version word,
         // const folds) so class/const guard failures can re-validate instead
-        // of recompiling. On aarch64 dispatch goes through `jit_slot`, so the
-        // `jit_entry` table exists purely as this record — a republish for the
+        // of recompiling. On aarch64 dispatch goes through `ISeqJitState::slot`, so
+        // the `entry` table exists purely as this record — a republish for the
         // same class simply replaces it.
         globals.store.note_jit_iseq(iseq_id);
         globals.store[iseq_id].add_jit_code(
@@ -101,7 +101,7 @@ impl Codegen {
         // `jit_entry` address (past the wrapper counter logic and the
         // class-guard chain). JIT call sites that statically know — and have
         // already guarded — the receiver class dispatch through it, skipping
-        // the redundant re-guard (see `ISeqInfo::jit_guard_free_slot`).
+        // the redundant re-guard (see `ISeqJitState::guard_free_slot`).
         // `recompile_method` re-points it; `invalidate_jit_code` zeroes it.
         //
         // ONE CELL PER (iseq, class), FOREVER: earlier-compiled callers bake
@@ -274,7 +274,7 @@ impl Codegen {
 
     ///
     /// x86-64: send the `patch_point`s of *iseq_id*'s dropped bodies
-    /// (`ISeqInfo::retired_patch_points`) through the function's own entry.
+    /// (`ISeqJitState::retired_patch_points`) through the function's own entry.
     ///
     /// A caller that proved the receiver class calls a `patch_point`
     /// directly — compiled after the body, or repointed to it once the body

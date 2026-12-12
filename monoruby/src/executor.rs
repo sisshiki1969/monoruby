@@ -7697,7 +7697,7 @@ impl<'a, 'b> alloc::GCRoot<RValue> for Root<'a, 'b> {
 /// must leave for the interpreter (as a `Value`, so the VM-tier stub's
 /// "zero is an error" test is unaffected): its body was evicted by a
 /// basic-op redefinition while it was suspended at the poll. See
-/// `ISeqInfo::bop_evictions`.
+/// `ISeqJitState::bop_evictions`.
 pub(crate) const POLL_DEOPT: i64 = 1;
 
 pub(crate) extern "C" fn execute_gc(
