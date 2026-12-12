@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-4fe702d9.js";
+            window.path_to_searchindex_js = "searchindex-e7d5c897.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3554,23 +3554,49 @@ plain memory word.</p>
 </tbody>
 </table>
 </div>
-<p><strong>Constant version</strong> — <code>Globals::const_version_inc()</code>, and the per-name
-epochs described in §4:</p>
+<p><strong>Constant version</strong> — two words, both moved only by
+<code>Globals::const_version_inc()</code>, plus per-name invalidation:</p>
+<ul>
+<li><code>const_version</code> is what the VM’s inline const caches
+(<code>ConstSiteInfo::cache</code>) record and compare;</li>
+<li><code>jit_const_version</code> is what compiled units’ const guards compare
+against their snapshot word.</li>
+</ul>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Site</th><th>Trigger</th><th>Epoch bumped</th></tr>
+<tr><th>Site</th><th>Trigger</th><th>What it invalidates</th></tr>
 </thead>
 <tbody>
-<tr><td><code>Globals::set_constant</code></td><td>any constant assignment, <em>including the first</em></td><td>that name</td></tr>
+<tr><td><code>ClassInfoTable::set_constant</code> (<code>globals/store/class/constants.rs</code>)</td><td>any constant assignment, <em>including the first</em>, and the constant a <code>class</code> / <code>module</code> body creates</td><td>that name</td></tr>
 <tr><td><code>Globals::remove_constant</code></td><td><code>remove_const</code></td><td>that name</td></tr>
-<tr><td>bare <code>const_version_inc()</code> (<code>value/rvalue/module.rs</code>)</td><td><code>include</code> / <code>prepend</code> — resolution may change without any assignment</td><td>wildcard</td></tr>
+<tr><td><code>private_constant</code> / <code>public_constant</code> / <code>deprecate_constant</code> / <code>autoload</code> (<code>builtins/module.rs</code>)</td><td>a cached read must now raise, warn or load</td><td>that name</td></tr>
+<tr><td>bare <code>const_version_inc()</code> (<code>value/rvalue/module.rs</code>, <code>Store::propagate_include</code>)</td><td><code>include</code> / <code>prepend</code> — resolution may change without any assignment</td><td>everything (wildcard)</td></tr>
 </tbody>
 </table>
 </div>
-<p>Note the third row: an event with no single name to attribute the change
-to bumps a <em>wildcard</em> epoch, which makes every unit’s fast path (§4)
-conservative until it re-validates.</p>
+<p>A name change goes through <code>ClassInfoTable::const_name_changed</code>, which
+touches only what involves that name:</p>
+<ul>
+<li>the VM caches of the const sites whose name or prefix segment it is
+(<code>const_name_sites</code>, filled the first time a site gets a cache) are
+marked stale. Every reader of a cache goes through <code>Store::const_cache</code>,
+which answers <code>None</code> for a stale one;</li>
+<li>the snapshot words of the compiled units that folded a constant
+involving the name (<code>Codegen::register_const_names</code>, filed by
+<code>jit_compile</code>) are zeroed by <code>Codegen::invalidate_const_name</code>. Zero
+never equals <code>jit_const_version</code>, which starts at 1, so exactly those
+units’ guards fail;</li>
+<li>the name’s epoch (§4) moves.</li>
+</ul>
+<p>Neither global word moves, so defining an unrelated constant costs no
+cache or unit anything. The JIT could not do this alone: <code>load_constant</code>
+folds only a VM cache that is current, so as long as every definition
+moved the VM’s version, a site that the VM had not re-run since was
+compiled to a recompile-and-deopt.</p>
+<p>The wildcard row has no single name to attribute the change to: it moves
+both words and the <em>wildcard</em> epoch, which makes every unit’s fast path
+(§4) conservative until it re-validates.</p>
 <p><strong><code>extend</code> on an object that had no singleton class moves neither.</strong>
 <code>Module#extend_object</code> (<code>builtins/module.rs</code>) makes the singleton class
 and includes the module into it in one call, and nothing can have resolved
@@ -3596,7 +3622,7 @@ const-version word for the whole unit:</p>
 </span><span class="boring">fn main() {
 </span>let class_version_label = self.jit.const_i32(class_version as _);
 let const_version_label = (!const_folds.is_empty())
-    .then(|| self.jit.const_i64(const_version as _));
+    .then(|| self.jit.const_i64(jit_const_version as _));
 <span class="boring">}</span></code></pre>
 <p>Every guard in the unit, children included, compares the global counter
 against that one word. Compilation is atomic at one version, so one word
@@ -3681,8 +3707,11 @@ recompiled individually: the fresh body reads its own fresh words, which
 the owner’s record no longer names, and patching the owner’s word would
 “heal” words that body never reads — deopting it on every call, forever.</p>
 <h2 id="4-const-version-salvage--two-tiers"><a class="header" href="#4-const-version-salvage--two-tiers">4. Const-version salvage — two tiers</a></h2>
-<p>A const-version guard failure says only “some constant event happened
-somewhere”. <code>ConstSalvageMap</code> (<code>globals/store/iseq.rs</code>) records what the
+<p>A const-version guard fails when a name the unit folded changed (its
+word was zeroed, §1) or on a wildcard event. In the first case the
+change may still have left the fold exact (the same value assigned
+again, a definition in a scope the fold does not look at), and in the
+second it usually has. <code>ConstSalvageMap</code> (<code>globals/store/iseq.rs</code>) records what the
 unit actually folded — for each site, the <code>ConstCache</code> tuple the emitted
 code relies on and the names whose redefinition could change its
 resolution (the final name plus every path qualifier) — plus a snapshot of
@@ -3692,13 +3721,14 @@ those names’ epochs at compile time.</p>
 <li><strong>Per-name epochs.</strong> Every event in §1 bumps the epoch of the name it
 touched. If no folded name’s epoch moved (and the wildcard didn’t), no
 fold can have changed — patch the word, done, without a single lookup.
-This is the common case: a spec file defining unrelated constants.</li>
+This is the common case after a wildcard event.</li>
 <li><strong>Value re-check.</strong> For a site whose name <em>was</em> touched, compare the
 fold against that site’s VM inline cache. A cache already refreshed at
 the current version whose <code>(value, base_class, self_class)</code> equals the
 fold proves the assignment wrote the same value — patch and keep.
 A <strong>differing</strong> value recompiles.
-A <strong>stale</strong> cache (the VM has not re-run the site at this version yet)
+A <strong>stale</strong> cache (<code>Store::const_cache</code> answers <code>None</code>: the VM has
+not re-run the site since the name changed)
 returns <code>ConstSalvage::Defer</code>: skip the recompile, let this invocation
 deopt so the interpreter refreshes the cache, and retry on the next
 miss. Bounded by <code>stale_defers</code> (3) so a fold whose site the deopted
