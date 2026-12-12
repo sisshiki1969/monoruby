@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-b9989ff6.js";
+            window.path_to_searchindex_js = "../../searchindex-9e338659.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -460,8 +460,8 @@ class_version と 1 語にまとめてメモする（<code>Store::to_s_builtin_a
 オペランドあたり 8 命令増えた。</li>
 <li>ユーザーの <code>to_s</code> が非 String を返せば <code>#&lt;Class:0xADDR&gt;</code> に落とす。</li>
 </ul>
-<p>JIT の <code>TraceIr::ConcatStr</code> → <code>AsmInst::ConcatStr</code> → <code>LInst::ConcatStr</code> →
-<code>emit_concat_str</code> は同じヘルパへの call。</p>
+<p>JIT の <code>TraceIr::ConcatStr</code> → <code>AsmInst::ConcatStr</code> → <code>LInst::CallRuntime</code>
+(<code>emit_concat_str</code>)は同じヘルパへの call。</p>
 <h3 id="43---eql------hash"><a class="header" href="#43---eql------hash">4.3 <code>==</code> / <code>eql?</code> / <code>!=</code> / <code>&lt;=&gt;</code> / <code>hash</code></a></h3>
 <ul>
 <li><code>==</code>（<code>===</code> / <code>eql?</code> は同じ builtin と同じインライン生成器）:

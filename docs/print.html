@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-b9989ff6.js";
+            window.path_to_searchindex_js = "searchindex-9e338659.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2037,6 +2037,7 @@ move-only generator closure. An <code>LInst</code> is built, encoded once and dr
 <tr><td><code>LOperand</code></td><td><code>Reg(VReg)</code> or <code>Imm(i64)</code>, an ALU / compare source the encoder folds or materializes.</td></tr>
 <tr><td><code>LMem</code></td><td>A logical memory location with an <strong>unbounded</strong> displacement: <code>Slot(SlotId)</code> (frame slot), <code>LfpSlot(SlotId)</code> (always addressed through the LFP, so it follows a frame moved to the heap), <code>Field { base, disp }</code> (object field), <code>RspRel { disp }</code> (callee argument slot).</td></tr>
 <tr><td><code>LCond</code></td><td>Signed integer condition <code>Eq/Ne/Lt/Le/Gt/Ge</code>.</td></tr>
+<tr><td><code>LArg</code></td><td>One argument of <code>CallRuntime</code>: <code>Executor</code>, <code>Globals</code>, <code>Imm(u64)</code>, <code>Mem(LMem)</code> (a frame slot’s value), <code>Addr(LMem)</code> (its address) or <code>LabelWord(DestLabel)</code> (the word at a code-buffer label).</td></tr>
 </tbody>
 </table>
 </div>
@@ -2055,11 +2056,23 @@ move-only generator closure. An <code>LInst</code> is built, encoded once and dr
 <tr><td>Integer arithmetic</td><td><code>IntegerBinOp</code>, <code>IntegerBinOpImm</code>, <code>IntegerDouble</code>, <code>IntegerSucc</code>, <code>FixnumNeg</code>, <code>FixnumBitNot</code></td></tr>
 <tr><td>Floating point</td><td><code>FprMove</code>, <code>F64ToFpr</code>, <code>FixnumToFpr</code>, <code>FprToStack</code>, <code>FprSwap</code>, <code>FloatToFpr</code>, <code>I64ToBoth</code>, <code>FloatBinOp</code>, <code>FloatBinOpImm</code>, <code>FloatUnOp</code>, <code>MathSqrt</code>, <code>FloatCmp</code>, <code>FloatCmpImm</code>, <code>FloatCmpFlags</code>, <code>FloatCmpFlagsImm</code>, <code>FloatCondBr</code>, <code>FprSave</code>, <code>FprRestore</code>, <code>CFunc_F_F</code>, <code>CFunc_FF_F</code>, <code>FloatRetStore</code>, <code>FloatRetLoad</code>, <code>FloatArgMove</code></td></tr>
 <tr><td>Control</td><td><code>HandleError</code>, <code>InlineRet</code>, <code>MethodRet</code>, <code>ChainExit</code>, <code>SideExit { kind }</code>, <code>DeoptTrampoline</code> (x86-64 <code>deopt</code> builds)</td></tr>
+<tr><td>Runtime call</td><td><code>CallRuntime { func, args, using_fpr, site_pc, helper_cfp }</code></td></tr>
 <tr><td>Ordering pseudo-ops</td><td><code>SelectPage</code>, <code>BindLabel</code>, <code>SourcePos</code></td></tr>
 <tr><td>Carrier</td><td><code>Inline(InlineProcedure)</code></td></tr>
 </tbody>
 </table>
 </div>
+<p><code>CallRuntime</code> calls a runtime function with up to six <code>LArg</code>s in C-ABI
+order (<code>rdi</code>..<code>r9</code> on x86-64, <code>x0</code>..<code>x5</code> on aarch64), the live FP pool
+registers saved around it and the result in <code>GP::Rax</code> (<code>rax</code> / <code>x0</code>).
+<code>site_pc</code> records the instruction’s pc for the helper
+(<code>Executor::site_pc</code>) and <code>helper_cfp</code> brackets the call with
+<code>Executor::jit_helper_cfp</code>, for a helper that may run Ruby. The runtime
+calls whose arguments are only these (the <code>defined?</code> family, <code>undef</code> /
+<code>alias</code>, <code>def</code> / <code>def obj.m</code>, global and class variables, string and regexp
+interpolation, the generic constant load, the generic binary operator,
+<code>Array#===</code> / <code>any?</code>, chunked Array and Hash literals) are lowered once, in <code>compile_shared.rs</code>, instead of
+by a pair of per-arch <code>emit_*</code> functions.</p>
 <p><code>SideExit</code> is the cold handler a guard branches to. Its <code>LSideExitKind</code> is
 <code>Deopt { chain }</code>, <code>Evict</code>, <code>RecompileDeopt { reason, target, chain }</code>,
 <code>Redo</code> / <code>Materialize</code> (the two exits of a frameless specialized callee)
@@ -2878,7 +2891,14 @@ each <code>AsmInst</code> by one of two routes:</p>
 structurally: it builds <code>LInst</code>s for the per-arch <code>encode_linst</code>
 (<code>doc/lir.md</code>), or calls a per-arch emission helper (<code>emit_*</code>,
 <code>guard_class</code> / <code>a64_guard_class</code>, <code>integer_binop</code> /
-<code>a64_integer_binop</code>, …). Only the emitted bytes differ per arch.</li>
+<code>a64_integer_binop</code>, …). Only the emitted bytes differ per arch. A
+runtime call whose arguments are only the executor, the globals,
+immediates and frame slots is one <code>LInst::CallRuntime</code> built in
+<code>compile_shared.rs</code> (the <code>defined?</code> family, <code>undef</code> / <code>alias</code>,
+<code>MethodDef</code> / <code>SingletonMethodDef</code>, global and class variables,
+<code>ConcatStr</code>, <code>ConcatRegexp</code>, <code>LoadConstGeneric</code>, <code>GenericBinOp</code>,
+<code>ArrayTEq</code>, <code>ArrayAny</code>, <code>HashInsert</code>, <code>ArrayConcat</code>),
+so it has no per-arch <code>emit_*</code> at all.</li>
 <li><strong>Per-arch arm</strong> — the <code>other =&gt;</code> fallthrough calls <code>compile_asmir_arch</code>
 (each backend’s <code>compile/mod.rs</code>). On both arches it handles the <em>same
 four</em> specialized variants (<code>GuardClassVersionSpecialized</code>,
@@ -12014,8 +12034,8 @@ class_version と 1 語にまとめてメモする（<code>Store::to_s_builtin_a
 オペランドあたり 8 命令増えた。</li>
 <li>ユーザーの <code>to_s</code> が非 String を返せば <code>#&lt;Class:0xADDR&gt;</code> に落とす。</li>
 </ul>
-<p>JIT の <code>TraceIr::ConcatStr</code> → <code>AsmInst::ConcatStr</code> → <code>LInst::ConcatStr</code> →
-<code>emit_concat_str</code> は同じヘルパへの call。</p>
+<p>JIT の <code>TraceIr::ConcatStr</code> → <code>AsmInst::ConcatStr</code> → <code>LInst::CallRuntime</code>
+(<code>emit_concat_str</code>)は同じヘルパへの call。</p>
 <h3 id="43---eql------hash"><a class="header" href="#43---eql------hash">4.3 <code>==</code> / <code>eql?</code> / <code>!=</code> / <code>&lt;=&gt;</code> / <code>hash</code></a></h3>
 <ul>
 <li><code>==</code>（<code>===</code> / <code>eql?</code> は同じ builtin と同じインライン生成器）:

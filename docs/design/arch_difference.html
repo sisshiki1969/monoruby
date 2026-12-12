@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b9989ff6.js";
+            window.path_to_searchindex_js = "../searchindex-9e338659.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -204,7 +204,14 @@ each <code>AsmInst</code> by one of two routes:</p>
 structurally: it builds <code>LInst</code>s for the per-arch <code>encode_linst</code>
 (<code>doc/lir.md</code>), or calls a per-arch emission helper (<code>emit_*</code>,
 <code>guard_class</code> / <code>a64_guard_class</code>, <code>integer_binop</code> /
-<code>a64_integer_binop</code>, …). Only the emitted bytes differ per arch.</li>
+<code>a64_integer_binop</code>, …). Only the emitted bytes differ per arch. A
+runtime call whose arguments are only the executor, the globals,
+immediates and frame slots is one <code>LInst::CallRuntime</code> built in
+<code>compile_shared.rs</code> (the <code>defined?</code> family, <code>undef</code> / <code>alias</code>,
+<code>MethodDef</code> / <code>SingletonMethodDef</code>, global and class variables,
+<code>ConcatStr</code>, <code>ConcatRegexp</code>, <code>LoadConstGeneric</code>, <code>GenericBinOp</code>,
+<code>ArrayTEq</code>, <code>ArrayAny</code>, <code>HashInsert</code>, <code>ArrayConcat</code>),
+so it has no per-arch <code>emit_*</code> at all.</li>
 <li><strong>Per-arch arm</strong> — the <code>other =&gt;</code> fallthrough calls <code>compile_asmir_arch</code>
 (each backend’s <code>compile/mod.rs</code>). On both arches it handles the <em>same
 four</em> specialized variants (<code>GuardClassVersionSpecialized</code>,
