@@ -1,0 +1,4753 @@
+use crate::tests::*;
+
+/// The probe's site-local last-key memo: run-time-built *frozen*
+/// keys hit it (same object per site), a rotating key set thrashes
+/// it harmlessly, a *mutable* key is never memoized — its in-place
+/// mutation must be re-digested (the staleness this design must
+/// never exhibit) — and an explicit GC between lookups exercises
+/// the key-word zeroing.
+#[test]
+fn hash_probe_key_memo() {
+    run_test(
+        r#"
+        h = {}
+        32.times { |i| h["key#{i}"] = i }
+        frozen_keys = (0...32).map { |i| "key#{i}".freeze }
+        acc = 0
+        64.times do |r|
+          acc += h[frozen_keys[r % 32]]
+          acc += h[frozen_keys[5]]
+        end
+        mk = "key7".dup
+        64.times { acc += h[mk].to_i }
+        mk.sub!("7", "9")
+        64.times { acc += h[mk].to_i }
+        GC.start
+        64.times { acc += h[frozen_keys[5]] }
+        [acc, h[frozen_keys[31]], h[mk]]
+        "#,
+    );
+}
+
+/// `Hash#[]` with a compile-time key (`LinkMode::C`): a frozen
+/// String literal (`"..".freeze`), a folded String constant, and
+/// immediate literals bake their digest into the inline probe at
+/// JIT compile time. Pins hits, misses, the default fallback, and
+/// both map regimes (the hash grows across the linear→indexed
+/// boundary mid-test, so the baked digest must keep finding its
+/// key after rehashes).
+#[test]
+fn hash_index_baked_digest() {
+    run_test_with_prelude(
+        r#"
+        h = {}
+        acc = 0
+        64.times do |i|
+          h["k#{i}"] = i
+          h[:sym] = i if i == 0
+          h[7] = i + 100 if i == 0
+          acc += h["k5".freeze].to_i
+          acc += h[KEY].to_i
+          acc += h[:sym] + h[7]
+          acc += h["absent".freeze].to_i
+          acc += h.fetch("k9".freeze, 0).to_i
+        end
+        d = Hash.new { |_, k| k.size }
+        64.times { acc += d["dflt".freeze] }
+        [acc, h["k5".freeze], h[KEY], h[:sym], h[7]]
+        "#,
+        r#"
+        KEY = "k63"
+        "#,
+    );
+}
+
+/// A key that inherits the builtin identity `hash` skips the `#hash`
+/// dispatch and digests `id()` inline. The digest has to be the one the
+/// dispatch would have produced, and the fast path has to stop applying
+/// the moment the class gains a `hash` of its own — including after the
+/// hash already holds keys of that class.
+#[test]
+fn identity_hash_fast_path_agrees_with_dispatch() {
+    run_test_once(
+        r#"
+            a = Object.new; b = Object.new
+            h = { a => :a, b => :b }
+            plain = [h[a], h[b], h[Object.new]]
+
+            # A class with its own hash / eql? still keys by value.
+            class IdHashK
+              def initialize(v); @v = v; end
+              def hash; @v.hash; end
+              def eql?(o); o.is_a?(IdHashK) && o.instance_variable_get(:@v) == @v; end
+            end
+            by_value = [{ IdHashK.new(1) => :one }[IdHashK.new(1)],
+                        { IdHashK.new(1) => :one }[IdHashK.new(2)]]
+
+            # Defining `hash` later must retire the fast path for that class.
+            class IdHashLate; end
+            l = IdHashLate.new
+            before = { l => :before }[l]
+            class IdHashLate
+              def hash; 12345; end
+              def eql?(o); o.is_a?(IdHashLate); end
+            end
+            after = { IdHashLate.new => :after }[IdHashLate.new]
+
+            # Set membership and Array#hash mix the same digest.
+            require 'set'
+            s = Set.new([a, b])
+            mixed = [s.include?(a), s.include?(Object.new),
+                     [a].hash == [a].hash, [a].hash == [b].hash]
+
+            [plain, by_value, before, after, mixed]
+            "#,
+    );
+}
+
+#[test]
+fn small_hash_linear_scan() {
+    // The small-hash fast paths (rubymap's AR mode and the inline
+    // 2-pair representation in HashmapInner): immediate keys on small
+    // tables answer by identity scan. Every rule they must preserve
+    // is pinned against CRuby here.
+    run_test_once(
+        r#"
+            r = []
+            h = { 1 => :a, 5 => :b, 9 => :c }
+            r << [h[1], h[9], h[7], h.key?(5), h.key?(7)]
+            h2 = { a: 1, nil => 3, true => 4, false => 5, 1.5 => 6 }
+            r << [h2[:a], h2[nil], h2[true], h2[false], h2[1.5], h2[:zz]]
+            # Fixnum and Float keys never alias (eql? distinguishes)
+            h3 = { 1 => :int, 1.0 => :float }
+            r << [h3[1], h3[1.0]]
+            # default value / default proc fire on a fast-path miss
+            h5 = Hash.new(:dflt); h5[3] = :x
+            r << [h5[3], h5[4]]
+            h6 = Hash.new { |_, k| "miss#{k}" }; h6[1] = :hit
+            r << [h6[1], h6[2]]
+            # compare_by_identity: same-content distinct strings differ
+            s1 = +"key"; s2 = +"key"
+            h7 = {}.compare_by_identity
+            h7[s1] = :one; h7[42] = :int
+            r << [h7[s1], h7[s2], h7[42]]
+            # growth across the boundary keeps hits and order; deletion
+            # back under it re-enables the scan
+            h8 = {}
+            (1..12).each { |i| h8[i] = i * 10 }
+            r << [h8[3], h8[11], h8.keys.first(3)]
+            (6..12).each { |i| h8.delete(i) }
+            r << [h8[3], h8[7], h8.size]
+            # NaN key: identity semantics (same flonum bits hit)
+            n = 0.0 / 0.0
+            h9 = { n => :nan }
+            r << [h9[n], h9[0.0 / 0.0]]
+            r
+            "#,
+    );
+    // Object keys keep the hashed path: #hash must still be
+    // consulted (a custom hash/eql? pair keeps working).
+    run_test_once(
+        r#"
+            class HKey
+              attr_reader :h
+              def initialize(h) = @h = h
+              def hash = @h
+              def eql?(o) = o.is_a?(HKey) && o.h == @h
+            end
+            k1 = HKey.new(42); k2 = HKey.new(42)
+            { k1 => :obj }[k2]
+            "#,
+    );
+}
+
+/// Serializes ENV-mutating tests in this module. `setenv(3)` and
+/// `unsetenv(3)` are not thread-safe (they manipulate the process-
+/// wide `environ` array), so running ENV tests in parallel can race
+/// and SIGSEGV. Tests that touch ENV take this lock for their full
+/// body — including the `run_test_once` invocation, since CRuby
+/// reads `environ` from the same process via `run_ruby` -> exec
+/// before we mutate it back.
+static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquire the ENV test lock, recovering through poisoning so a
+/// failing test never wedges every other ENV test that follows it.
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[test]
+fn test_hash() {
+    run_tests(&[
+        r##"
+        a = []
+        h = Hash.new
+        a << h.length
+        h["Ruby"] = :ruby
+        h[5] = 4.2
+        h[:u] = "Ruby"
+        a << h.length
+        a << h[5]
+        a << h[5.0]
+        a << h["Ruby"]
+        a << h.size
+        a << h.keys
+        a << h.values
+        a << h.has_key?("ruby")
+        a << h.include?(5.0)
+        a << h.key?(5)
+        a << h.member?(:u)
+        a << h.inspect
+        a << h.to_s
+        a
+        "##,
+        "{}",
+        r#"{1=>:ass, 4.5=>"Ruby", [1,2,3]=>{:f=>6}}"#,
+        "{}.empty?",
+        "{a:1}.empty?",
+        // hash_splat
+        r##"h = {a: 1}; {**h}"##,
+        r##"h = {a: 1, b: 2}; {c: 3, **h}"##,
+        r##"h1 = {a: 1}; h2 = {b: 2}; {**h1, **h2}"##,
+        r##"h = {a: 1}; {a: 0, **h}"##,
+        // clear
+        r##"a = {a:1,b:2}; a.clear; a[:c] = 100; a"##,
+        // transform_keys
+        r##"{a: 1, b: 2}.transform_keys {|k| k.to_s}"##,
+        r##"{a: 1, b: 2}.transform_keys {|k| k.to_s.upcase}"##,
+        // transform_values
+        r##"{a: 1, b: 2}.transform_values {|v| v * 10}"##,
+        r##"{a: "x", b: "y"}.transform_values {|v| v.upcase}"##,
+        // replace
+        r##"
+        a1 = {a:1,b:2}
+        a2 = {c:3,d:4}
+        z = a1.replace(a2)
+        a1[:z] = 100
+        [a1, a2, z]
+        "##,
+        // eq
+        r##"{} == {}"##,
+        r##"{a:4} == {a:4}"##,
+        r##"{a:4} == {a:4.0}"##,
+        r##"{a:4} == {a:5}"##,
+        r##"{a:4} == {a:5, b:7}"##,
+        r##"{a:4} == :a"##,
+        // eq_recursive
+        // Self-referencing hash: h == h should return true, not stack overflow
+        "h = {}; h[:a] = h; h == h",
+        // Two distinct recursive hashes with same structure
+        "a = {}; a[:x] = a; b = {}; b[:x] = b; a == b",
+        // Cross-recursive hashes: a contains b, b contains a
+        "a = {}; b = {}; a[:x] = b; b[:x] = a; a == b",
+        // Recursive hash with non-matching values
+        "a = {x: 1}; a[:y] = a; b = {x: 2}; b[:y] = b; a == b",
+        // Nested: array inside hash, hash inside array
+        "h = {}; a = [h]; h[:a] = a; h == h",
+    ]);
+}
+
+#[test]
+fn fetch() {
+    run_test(
+        r##"
+        h = { one: nil }
+        [h.fetch(:one), h.fetch(:two, "error")]
+        "##,
+    );
+    run_test_error(
+        r##"
+        h = { one: nil }
+        h.fetch(:two)
+        "##,
+    );
+}
+
+#[test]
+fn delete() {
+    run_tests(&[
+        r##"
+        a = []
+        h = {:ab => "some" , :cd => "all"}
+        a << h.delete(:ab) #=> "some"
+        a << h.delete(:ef) #=> nil
+        a << h.delete(:ef){|key|"#{key} Nothing"} #=> "ef Nothing"
+        a
+        "##,
+        // each
+        r##"
+        a = []
+        {:a=>1, :b=>2, :c=>3}.each {|k, v|
+            a << k
+            a << v
+        }
+        a
+        "##,
+        r##"
+        a = []
+        {:a=>1, :b=>2, :c=>3}.each {|kv|
+            a << kv
+        }
+        a
+        "##,
+        // map
+        r##"
+        {:a=>1, :b=>2, :c=>3}.collect {|k, v|
+            k.to_s + v.to_s
+        }
+        "##,
+        // each_value
+        r##"
+        a = []
+        {:a=>1, :b=>2, :c=>3}.each_value {|v|
+            a << v
+        }
+        a
+        "##,
+        r##"
+        a = []
+        {:a=>1, :b=>2, :c=>3}.each_key {|k|
+            a << k
+        }
+        a
+        "##,
+        // select
+        r##"
+        res = []
+        h = { "a" => 100, "b" => 200, "c" => 300 }
+        res << h.select {|k,v| k > "a"}  #=> {"b" => 200, "c" => 300}
+        res << h.select {|k,v| v < 200}  #=> {"a" => 100}
+        res
+        "##,
+        r##"
+        res = []
+        h = { "a" => 100, "b" => 200, "c" => 300 }
+        res << h.select! {|k,v| k > "a"}  #=> {"b" => 200, "c" => 300}
+        res << h
+        res
+        "##,
+        // assoc
+        r##"{a: 1, b: 2, c: 3}.assoc(:a)"##,
+        r##"{a: 1, b: 2, c: 3}.assoc(:b)"##,
+        r##"{a: 1, b: 2, c: 3}.assoc(:z)"##,
+        r##"{"a" => 1, "b" => 2}.assoc("b")"##,
+        r##"{1 => :a, 1.0 => :b}.assoc(1)"##,
+        // rassoc
+        r##"{a: 1, b: 2, c: 3}.rassoc(1)"##,
+        r##"{a: 1, b: 2, c: 3}.rassoc(2)"##,
+        r##"{a: 1, b: 2, c: 3}.rassoc(9)"##,
+        r##"{"a" => 1, "b" => 2}.rassoc(2)"##,
+        // invert
+        r##"
+        {5 => "5", 1 => "1", 2 => "2", 3 => "3"}.invert
+        "##,
+        // sort
+        r##"
+        {5 => "5", 1 => "1", 2 => "2", 3 => "3"}.sort
+        "##,
+        // reject
+        r##"
+        h = { 2 =>"8", 4 =>"6", 6 =>"4", 8 =>"2" }
+        h2 = h.reject{|key, value| key.to_i < value.to_i} #=> {6=>"4", 8=>"2"}
+        [h, h2]
+        "##,
+    ]);
+}
+
+#[test]
+fn merge() {
+    run_test_with_prelude(
+        r##"
+            [h1.merge, h1.merge(h2), h1.merge(h2, h3)]
+        "##,
+        r#"
+            h1 = { "a" => 100, "b" => 200 }
+            h2 = { "b" => 246, "c" => 300 }
+            h3 = { "b" => 357, "d" => 400 }
+            "#,
+    );
+    run_test(
+        r#"
+            foo = {1 => 'a', 2 => 'b', 3 => 'c'}
+            bar = {2 => 'B', 3 => 'C', 4 => 'D'}
+            res = []
+            res << foo.update(bar)
+            res << foo.update(bar) {|key, foo_val, bar_val| foo_val + bar_val }
+            res << foo
+            res
+            "#,
+    );
+}
+
+#[test]
+fn merge_() {
+    run_test_with_prelude(
+        r##"
+        [h1.merge!, h1.update(h2), h1.merge!(h2, h3)]
+        "##,
+        r#"
+            h1 = { "a" => 100, "b" => 200 }
+            h2 = { "b" => 246, "c" => 300 }
+            h3 = { "b" => 357, "d" => 400 }
+            "#,
+    );
+}
+
+#[test]
+fn compare_by_identity() {
+    run_test_with_prelude(
+        r##"
+            [h1["a"], h1[75], h1[:c]]
+        "##,
+        r#"
+            h1 = { "a" => 100, 75 => 200, :c => "c" }
+            h1.compare_by_identity
+            "#,
+    );
+}
+
+#[test]
+fn to_h() {
+    run_test(
+        r##"
+        hash = { "a" => 97, "b" => 98 }
+        hash.to_h {|key, value| [key.upcase, value - 32] } # => {"A"=>65, "B"=>66}
+        "##,
+    );
+}
+
+#[test]
+fn env_fetch() {
+    let _g = env_lock();
+    //run_test(r##"ENV["PWD"]"##);
+    //run_test(r##"ENV.fetch("PWD")"##);
+    run_tests(&[
+        r##"ENV.fetch("XZCDEWS", "ABC")"##,
+        r##"ENV.fetch("XZCDEWS") {|key| key + "先生"}"##,
+    ]);
+    run_test_error(r##"ENV[100]"##);
+}
+
+#[test]
+fn env_fetch_coverage() {
+    let _g = env_lock();
+    // key coercion (String), default arg, block, and the TypeError /
+    // KeyError branches of `env_fetch`.
+    run_test_once(
+        r##"(a=ENV.fetch("PATH").class; b=ENV.fetch("NO_SUCH_VAR_ZZ","def"); c=ENV.fetch("NO_SUCH_VAR_ZZ"){|k| "blk:#{k}"}; d=(begin; ENV.fetch(Object.new); rescue => e; e.class; end); f=(begin; ENV.fetch("NO_SUCH_VAR_ZZ"); rescue => e; e.class; end); [a,b,c,d,f])"##,
+    );
+}
+
+#[test]
+fn env_to_h_block_coverage() {
+    let _g = env_lock();
+    // `env_to_hash` block form: #to_ary coercion is fine, a non-array
+    // result raises TypeError, and a wrong-length array raises
+    // ArgumentError.
+    run_test_once(
+        r##"(h=ENV.to_h{|k,v| [k.to_sym, v.length]}; a=h.keys.all?{|x| x.is_a?(Symbol)}; b=(begin; ENV.to_h{|k,v| "x"}; rescue => e; e.class; end); c=(begin; ENV.to_h{|k,v| [k]}; rescue => e; e.class; end); [a,b,c])"##,
+    );
+}
+
+#[test]
+fn env_alias_and_copy_coverage() {
+    let _g = env_lock();
+    // `ENV[]` returns a frozen String, the alias identities hold, and
+    // clone/dup/except take their dedicated paths.
+    run_test_once(
+        r##"(ENV["MONO_T_ZZ"]="hi"; a=ENV["MONO_T_ZZ"].frozen?; b=ENV.method(:has_key?)==ENV.method(:include?); c=ENV.method(:key?)==ENV.method(:include?); d=ENV.method(:member?)==ENV.method(:include?); e2=ENV.method(:has_value?)==ENV.method(:value?); f=(begin; ENV.clone(freeze:1); rescue => x; x.class; end); g=(begin; ENV.clone(foo:1); rescue => x; x.class; end); h=(begin; ENV.clone; rescue => x; x.class; end); i=(begin; ENV.dup; rescue => x; x.class; end); j=ENV.except("MONO_T_ZZ").class; k=ENV.except("MONO_T_ZZ").key?("MONO_T_ZZ"); ENV.delete("MONO_T_ZZ"); [a,b,c,d,e2,f,g,h,i,j,k])"##,
+    );
+}
+
+#[test]
+fn env_index_assign_updates_hash() {
+    let _g = env_lock();
+    // Assignment is visible via ENV[]
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_BASIC"] = "hello"
+            v = ENV["MONORUBY_ENV_TEST_BASIC"]
+            ENV["MONORUBY_ENV_TEST_BASIC"] = nil
+            [v, ENV["MONORUBY_ENV_TEST_BASIC"]]
+            "##,
+    );
+}
+
+#[test]
+fn env_index_assign_delete_via_nil() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_DEL"] = "x"
+            before = ENV["MONORUBY_ENV_TEST_DEL"]
+            ENV["MONORUBY_ENV_TEST_DEL"] = nil
+            [before, ENV["MONORUBY_ENV_TEST_DEL"]]
+            "##,
+    );
+}
+
+#[test]
+fn env_delete_method() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_DEL2"] = "y"
+            a = ENV.delete("MONORUBY_ENV_TEST_DEL2")
+            b = ENV.delete("MONORUBY_ENV_TEST_DEL2")
+            c = ENV.delete("MONORUBY_ENV_TEST_DEL2") {|k| k + "!missing"}
+            [a, b, c]
+            "##,
+    );
+}
+
+#[test]
+fn env_index_assign_type_errors() {
+    let _g = env_lock();
+    run_test_error(r##"ENV[100] = "x""##);
+    run_test_error(r##"ENV["MONORUBY_ENV_TEST_BAD"] = 100"##);
+}
+
+#[test]
+fn env_index_assign_embedded_nul() {
+    let _g = env_lock();
+    run_test_error(r##"ENV["A\0B"] = "x""##);
+    run_test_error(r##"ENV["MONORUBY_ENV_TEST_NUL"] = "a\0b""##);
+}
+
+/// What the process environment holds for `name`, read the way the
+/// interpreter reads it (and under the same lock, so that this
+/// module's tests do not race the other tests' interpreters).
+fn environ_get(name: &str) -> Option<Vec<u8>> {
+    crate::environ::get(name.as_bytes(), |value| value.to_vec())
+}
+
+/// Verify that `ENV[]=` propagates to libc's `environ`, so that FFI
+/// callers of `getenv(3)` observe the value. This is what was
+/// previously broken.
+#[test]
+fn env_assign_propagates_to_libc_setenv() {
+    let _g = env_lock();
+    let key = "MONORUBY_ENV_TEST_LIBC_PROP";
+    // Make sure the variable is not present before the test runs.
+    crate::environ::unset(key.as_bytes());
+
+    // Run a short Ruby script that sets the variable via `ENV[]=`.
+    let mut globals = crate::Globals::new_test();
+    let src = format!(r#"ENV["{key}"] = "hello""#);
+    let _ = globals.run(src, std::path::Path::new("(test)"));
+
+    // `getenv` should now see "hello".
+    assert_eq!(environ_get(key).as_deref(), Some(&b"hello"[..]));
+
+    // ENV[] = nil should remove it from libc as well.
+    let src = format!(r#"ENV["{key}"] = nil"#);
+    let _ = globals.run(src, std::path::Path::new("(test)"));
+    assert_eq!(environ_get(key), None, "set after ENV[]=nil");
+}
+
+#[test]
+fn env_delete_propagates_to_libc_unsetenv() {
+    let _g = env_lock();
+    let key = "MONORUBY_ENV_TEST_LIBC_DEL";
+    crate::environ::unset(key.as_bytes());
+
+    let mut globals = crate::Globals::new_test();
+    let src = format!(r#"ENV["{key}"] = "bye"; ENV.delete("{key}")"#);
+    let _ = globals.run(src, std::path::Path::new("(test)"));
+    assert_eq!(environ_get(key), None, "set after ENV.delete");
+}
+
+/// `delete_if` / `reject!` / `keep_if` / `select!` / `shift` must
+/// reach `environ` too: before these had ENV-specific bodies they ran
+/// `Hash`'s, so the variable left `ENV` while a child process still
+/// inherited it.
+#[test]
+fn env_destructive_methods_propagate_to_libc_unsetenv() {
+    let _g = env_lock();
+    let mut globals = crate::Globals::new_test();
+    for (i, expr) in [
+        r#"ENV.delete_if { |k, _| k == "{KEY}" }"#,
+        r#"ENV.reject! { |k, _| k == "{KEY}" }"#,
+        r#"ENV.keep_if { |k, _| k != "{KEY}" }"#,
+        r#"ENV.select! { |k, _| k != "{KEY}" }"#,
+        r#"ENV.filter! { |k, _| k != "{KEY}" }"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let key = format!("MONORUBY_ENV_TEST_DESTRUCTIVE_{i}");
+        crate::environ::unset(key.as_bytes());
+        let src = format!(r#"ENV["{key}"] = "v"; {}"#, expr.replace("{KEY}", &key));
+        let _ = globals.run(src, std::path::Path::new("(test)"));
+        assert_eq!(
+            environ_get(&key),
+            None,
+            "{expr} left the variable in environ"
+        );
+    }
+}
+
+/// `ENV` is the process environment, not a copy of it taken at
+/// startup: a variable native code sets or removes behind Ruby's
+/// back is what every reader answers with (#2109). `crate::environ`
+/// stands in for the extension here; it serializes with the other
+/// tests' interpreters, which a bare `setenv(3)` from a test thread
+/// would not.
+#[test]
+fn env_reads_the_live_environment() {
+    let _g = env_lock();
+    const KEY: &str = "MONORUBY_ENV_TEST_NATIVE";
+    let probe = format!(
+        r##"
+            k = "{KEY}"
+            seen = []
+            ENV.each_pair {{ |a, b| seen << b if a == k }}
+            [
+              ENV[k], ENV.fetch(k, :none), ENV.key?(k), ENV.assoc(k),
+              ENV.values_at(k), ENV.slice(k), ENV.to_h[k], ENV.to_a.assoc(k),
+              ENV.keys.include?(k), ENV.key("native 2109"),
+              ENV.value?("native 2109"), ENV.rassoc("native 2109"),
+              ENV.size == ENV.keys.size, ENV.empty?,
+              ENV.inspect.include?(k), ENV.any? {{ |a, _| a == k }},
+              ENV.count {{ |a, _| a == k }}, ENV.select {{ |a, _| a == k }},
+              ENV.filter_map {{ |a, b| b if a == k }}, seen,
+            ].inspect
+            "##
+    );
+    let mut globals = crate::Globals::new_test();
+    let mut run = |globals: &mut crate::Globals| {
+        globals
+            .run(probe.clone(), std::path::Path::new("(test)"))
+            .unwrap()
+            .as_str()
+            .to_string()
+    };
+    crate::environ::unset(KEY.as_bytes());
+    let absent = format!(
+        "[nil, :none, false, nil, [nil], {{}}, nil, nil, false, nil, \
+             false, nil, true, false, false, false, 0, {{}}, [], []]"
+    );
+    assert_eq!(run(&mut globals), absent);
+    crate::environ::set(KEY.as_bytes(), b"native 2109");
+    let v = r#""native 2109""#;
+    let pair = format!(r#"["{KEY}", {v}]"#);
+    let hash = format!(r#"{{"{KEY}" => {v}}}"#);
+    assert_eq!(
+        run(&mut globals),
+        format!(
+            "[{v}, {v}, true, {pair}, [{v}], {hash}, {v}, {pair}, true, \
+                 \"{KEY}\", true, {pair}, true, false, true, true, 1, {hash}, \
+                 [{v}], [{v}]]"
+        )
+    );
+    // A value changed in place, then the variable removed again.
+    crate::environ::set(KEY.as_bytes(), b"changed");
+    let got = globals
+        .run(
+            format!(r#"[ENV["{KEY}"], ENV.to_h["{KEY}"], ENV.delete("{KEY}")].inspect"#),
+            std::path::Path::new("(test)"),
+        )
+        .unwrap();
+    assert_eq!(got.as_str(), r#"["changed", "changed", "changed"]"#);
+    assert_eq!(environ_get(KEY), None);
+    crate::environ::set(KEY.as_bytes(), b"native 2109");
+    crate::environ::unset(KEY.as_bytes());
+    assert_eq!(run(&mut globals), absent);
+}
+
+/// Methods `ENV` used to inherit from `Hash` answer for the live
+/// environment too, and the ones a Hash has but `ENV` must not act
+/// on (`freeze`) say so.
+#[test]
+fn env_hash_like_surface() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            k = "MONORUBY_ENV_TEST_SURFACE"
+            ENV[k] = "s"
+            r = []
+            r << (ENV.size == ENV.to_a.size) << (ENV.length == ENV.size) << ENV.empty?
+            r << ENV.inspect.include?(%Q{"#{k}" => "s"})
+            r << (ENV.map { |a, _| a }.include?(k))
+            r << ENV.count { |a, b| a == k && b == "s" }
+            r << ENV.min_by { |a, _| a == k ? 0 : 1 }
+            r << ENV.each_with_object([]) { |(a, _), acc| acc << a if a == k }
+            r << ENV.sort.assoc(k)
+            r << ENV.all? { |a, b| a.is_a?(String) && b.is_a?(String) }
+            r << (begin; ENV.freeze; rescue TypeError => e; e.message; end)
+            r << ENV.frozen?
+            ENV.delete(k)
+            r << ENV.key?(k) << ENV.inspect.include?(k)
+            r
+            "##,
+    );
+}
+
+/// Every ENV reader hands out a fresh *frozen* copy, so nothing a
+/// caller does to the result can reach the live environment.
+#[test]
+fn env_readers_return_frozen_copies() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            k = "MONORUBY_ENV_TEST_FROZEN"
+            ENV[k] = "uniq_value_4242"
+            r = []
+            r << ENV[k].frozen?
+            r << ENV.fetch(k).frozen?
+            r << ENV.keys.all?(&:frozen?)
+            r << ENV.values.all?(&:frozen?)
+            r << ENV.to_h.keys.all?(&:frozen?)
+            r << ENV.to_a.flatten.all?(&:frozen?)
+            r << ENV.select { true }.values.all?(&:frozen?)
+            r << ENV.reject { false }.keys.all?(&:frozen?)
+            r << ENV.invert.values.all?(&:frozen?)
+            r << ENV.values_at(k).all?(&:frozen?)
+            r << ENV.slice(k).values.all?(&:frozen?)
+            r << ENV.key("uniq_value_4242").frozen?
+            r << ENV.assoc(k)[1].frozen?
+            ok = true
+            ENV.each_pair { |a, b| ok &&= (a.frozen? && b.frozen?) }
+            ENV.each_key { |a| ok &&= a.frozen? }
+            ENV.each_value { |b| ok &&= b.frozen? }
+            r << ok
+            r << (ENV.select { |a, _| a == k } == { k => "uniq_value_4242" })
+            r << (ENV.reject { |a, _| a != k } == { k => "uniq_value_4242" })
+            r << ENV.select { true }.class
+            r << ENV.each_pair {}.equal?(ENV)
+            r << ENV.each_key {}.equal?(ENV)
+            ENV.delete(k)
+            r
+            "##,
+    );
+}
+
+/// `filter!` is the *same* method as `select!` (and `filter` as
+/// `select`), and the blockless forms answer an Enumerator whose
+/// `size` is ENV's size — CRuby's `enum_size`.
+#[test]
+fn env_aliases_and_enumerator_sizes() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            n = ENV.size
+            [
+              ENV.method(:filter!) == ENV.method(:select!),
+              ENV.method(:filter) == ENV.method(:select),
+              [ENV.each_pair.size, ENV.each.size, ENV.each_key.size,
+               ENV.each_value.size, ENV.select.size, ENV.reject.size,
+               ENV.delete_if.size, ENV.keep_if.size, ENV.select!.size,
+               ENV.reject!.size].uniq == [n],
+              [ENV.each_pair.class, ENV.select.class, ENV.reject!.class].uniq,
+            ]
+            "##,
+    );
+}
+
+/// Environment strings carry the *locale* encoding, and every reader
+/// transcodes to `Encoding.default_internal` when one is set
+/// (`env_str_new` / `env_enc_str_new`). Host-dependent: the locale is
+/// the host's, so this one always asks a live CRuby.
+#[test]
+fn env_strings_use_the_locale_encoding() {
+    let _g = env_lock();
+    run_test_once_live(
+        r##"
+            k = "MONORUBY_ENV_TEST_ENCODING"
+            ENV[k] = "uniq_value_9876"
+            e = ENV[k].encoding
+            r = []
+            r << [Encoding.find("locale"), Encoding::BINARY].include?(e)
+            r << ([ENV.fetch(k).encoding, ENV.values_at(k)[0].encoding,
+                   ENV.to_h[k].encoding, ENV.key("uniq_value_9876").encoding,
+                   ENV.slice(k)[k].encoding, ENV.assoc(k)[1].encoding].uniq == [e])
+            Encoding.default_internal = Encoding::IBM437
+            # Only the test variable is touched here: transcoding *every*
+            # variable would depend on what the host's environment holds.
+            r << [ENV[k].encoding.to_s, ENV.fetch(k).encoding.to_s,
+                  ENV.values_at(k)[0].encoding.to_s, ENV.slice(k)[k].encoding.to_s,
+                  ENV.key("uniq_value_9876").encoding.to_s,
+                  ENV.assoc(k)[1].encoding.to_s]
+            Encoding.default_internal = nil
+            ENV.delete(k)
+            r
+            "##,
+    );
+}
+
+// -- ENV.[]= validation ------------------------------------------------
+
+/// Assigning a String value returns the *same* String object — the
+/// `ENV.send(:[]=, key, value).should equal(value)` ruby/spec.
+#[test]
+fn env_index_assign_returns_value_identity() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            v = "MONORUBY_TEST_VAL"
+            r = ENV.send(:[]=, "MONORUBY_ENV_TEST_ID", v)
+            ENV.send(:[]=, "MONORUBY_ENV_TEST_ID", nil)
+            r.equal?(v)
+            "##,
+    );
+}
+
+/// Empty key or a key containing '=' must raise Errno::EINVAL when
+/// the value is non-nil.
+#[test]
+fn env_index_assign_einval_for_invalid_keys() {
+    let _g = env_lock();
+    run_test_error(r##"ENV[""] = "x""##);
+    run_test_error(r##"ENV["foo=bar"] = "x""##);
+}
+
+/// `ENV[invalid_key] = nil` is a silent no-op when `getenv` finds
+/// nothing for the name, as here (`a` is not set): it raises
+/// `unsetenv`'s EINVAL only when it does (`env_delete_name_with_equals`).
+#[test]
+fn env_index_assign_invalid_key_with_nil_is_noop() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV[""]      = nil
+            ENV["a=b"]   = nil
+            ENV.key?("") || ENV.key?("a=b")
+            "##,
+    );
+}
+
+// -- ENV.to_s / ENV.rehash --------------------------------------------
+
+#[test]
+fn env_to_s_returns_literal_env() {
+    let _g = env_lock();
+    run_test(r##"ENV.to_s"##);
+}
+
+#[test]
+fn env_rehash_returns_nil() {
+    let _g = env_lock();
+    run_test(r##"ENV.rehash"##);
+}
+
+// -- ENV.to_hash / ENV.to_h -------------------------------------------
+
+/// `ENV.to_h` and `ENV.to_hash` return a dup'd Hash, not ENV itself.
+#[test]
+fn env_to_h_returns_fresh_hash() {
+    let _g = env_lock();
+    run_tests(&[
+        r##"ENV.to_h.equal?(ENV)"##,
+        r##"ENV.to_hash.equal?(ENV)"##,
+        r##"ENV.to_h.is_a?(Hash) && !ENV.to_h.equal?(ENV)"##,
+    ]);
+}
+
+/// Block form transforms each pair into [k', v'].
+#[test]
+fn env_to_h_with_block() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_TOH"] = "1"
+            h = ENV.to_h { |k, v| [k.downcase, v + "!"] }
+            v = h["monoruby_env_test_toh"]
+            ENV.delete("MONORUBY_ENV_TEST_TOH")
+            v
+            "##,
+    );
+}
+
+/// Block must return a 2-element Array.
+#[test]
+fn env_to_h_block_size_error() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.to_h { |k, v| [k] }"##);
+}
+
+// -- ENV.assoc / ENV.rassoc / ENV.key ---------------------------------
+
+#[test]
+fn env_assoc_basic() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_ASSOC"] = "yes"
+            r = ENV.assoc("MONORUBY_ENV_TEST_ASSOC")
+            ENV.delete("MONORUBY_ENV_TEST_ASSOC")
+            [r, ENV.assoc("MONORUBY_ENV_TEST_ASSOC_NONE")]
+            "##,
+    );
+}
+
+/// `ENV.assoc` raises TypeError for a non-coercible argument.
+#[test]
+fn env_assoc_typeerror() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.assoc(Object.new)"##);
+}
+
+/// `ENV.rassoc` returns nil (no TypeError) for a non-coercible value.
+#[test]
+fn env_rassoc_basic() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_RASSOC"] = "uniq_value_1234"
+            r = ENV.rassoc("uniq_value_1234")
+            n = ENV.rassoc("__no_such_value__")
+            o = ENV.rassoc(Object.new)
+            ENV.delete("MONORUBY_ENV_TEST_RASSOC")
+            [r, n, o]
+            "##,
+    );
+}
+
+#[test]
+fn env_key_basic() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_KEY"] = "uniq_value_5678"
+            r = ENV.key("uniq_value_5678")
+            n = ENV.key("__no_such_value__")
+            ENV.delete("MONORUBY_ENV_TEST_KEY")
+            [r, n]
+            "##,
+    );
+}
+
+#[test]
+fn env_key_typeerror() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.key(Object.new)"##);
+}
+
+// -- ENV.has_key? / include? / key? / member? -------------------------
+
+#[test]
+fn env_has_key_aliases() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_HK"] = "1"
+            r = [
+              ENV.has_key?("MONORUBY_ENV_TEST_HK"),
+              ENV.include?("MONORUBY_ENV_TEST_HK"),
+              ENV.key?("MONORUBY_ENV_TEST_HK"),
+              ENV.member?("MONORUBY_ENV_TEST_HK"),
+              ENV.has_key?("MONORUBY_ENV_TEST_HK_NONE"),
+            ]
+            ENV.delete("MONORUBY_ENV_TEST_HK")
+            r
+            "##,
+    );
+}
+
+#[test]
+fn env_has_key_typeerror() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.has_key?(Object.new)"##);
+    run_test_error(r##"ENV.include?(Object.new)"##);
+}
+
+// -- ENV.has_value? / value? ------------------------------------------
+
+/// `ENV.has_value?` returns false for a missing String value, but
+/// returns nil (not TypeError) for a non-coercible argument.
+#[test]
+fn env_has_value_basic() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_HV"] = "uniq_v_9999"
+            r = [
+              ENV.has_value?("uniq_v_9999"),
+              ENV.value?("uniq_v_9999"),
+              ENV.has_value?("__no_such_value__"),
+              ENV.has_value?(Object.new),
+            ]
+            ENV.delete("MONORUBY_ENV_TEST_HV")
+            r
+            "##,
+    );
+}
+
+// -- ENV.merge! / ENV.update ------------------------------------------
+
+#[test]
+fn env_merge_bang_basic() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            r = ENV.merge!("MONORUBY_ENV_TEST_M1" => "1",
+                           "MONORUBY_ENV_TEST_M2" => "2")
+            same = r.equal?(ENV)
+            v = [ENV["MONORUBY_ENV_TEST_M1"], ENV["MONORUBY_ENV_TEST_M2"]]
+            ENV.delete("MONORUBY_ENV_TEST_M1")
+            ENV.delete("MONORUBY_ENV_TEST_M2")
+            [same, v]
+            "##,
+    );
+}
+
+/// Block-form `merge!` is invoked only on collisions.
+#[test]
+fn env_merge_bang_block() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_BLK"] = "old"
+            ENV.merge!("MONORUBY_ENV_TEST_BLK" => "new",
+                       "MONORUBY_ENV_TEST_BLK_NEW" => "fresh") do
+              |k, old, new| "#{old}+#{new}"
+            end
+            r = [ENV["MONORUBY_ENV_TEST_BLK"], ENV["MONORUBY_ENV_TEST_BLK_NEW"]]
+            ENV.delete("MONORUBY_ENV_TEST_BLK")
+            ENV.delete("MONORUBY_ENV_TEST_BLK_NEW")
+            r
+            "##,
+    );
+}
+
+/// A `nil` value in the merged hash deletes the key from ENV and
+/// libc's `environ` (matching CRuby and `ENV[k] = nil`). yjit-bench
+/// relies on `ENV.merge!("GEM_HOME" => nil, "GEM_PATH" => nil)`
+/// at every benchmark's harness top — without this branch every
+/// monoruby benchmark aborted at load with TypeError.
+#[test]
+fn env_merge_bang_nil_deletes() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_MN1"] = "v1"
+            ENV["MONORUBY_ENV_TEST_MN2"] = "v2"
+            before = [ENV["MONORUBY_ENV_TEST_MN1"], ENV["MONORUBY_ENV_TEST_MN2"]]
+            ENV.merge!("MONORUBY_ENV_TEST_MN1" => nil,
+                       "MONORUBY_ENV_TEST_MN2" => nil,
+                       "MONORUBY_ENV_TEST_MN3" => "new")
+            after = [ENV["MONORUBY_ENV_TEST_MN1"],
+                     ENV["MONORUBY_ENV_TEST_MN2"],
+                     ENV["MONORUBY_ENV_TEST_MN3"]]
+            ENV.delete("MONORUBY_ENV_TEST_MN3")
+            [before, after]
+            "##,
+    );
+}
+
+/// `update` is an alias for `merge!`.
+#[test]
+fn env_update_alias() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV.update("MONORUBY_ENV_TEST_UP" => "u")
+            v = ENV["MONORUBY_ENV_TEST_UP"]
+            ENV.delete("MONORUBY_ENV_TEST_UP")
+            v
+            "##,
+    );
+}
+
+/// A bad pair makes `merge!` raise without applying later good pairs.
+#[test]
+fn env_merge_bang_fails_fast() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_FF"] = "0"
+            begin
+              ENV.merge!({Object.new => "1", "MONORUBY_ENV_TEST_FF" => "2"})
+            rescue TypeError
+            end
+            v = ENV["MONORUBY_ENV_TEST_FF"]
+            ENV.delete("MONORUBY_ENV_TEST_FF")
+            v
+            "##,
+    );
+}
+
+#[test]
+fn env_merge_bang_einval() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.merge!("foo=" => "bar")"##);
+    run_test_error(r##"ENV.merge!("" => "bar")"##);
+}
+
+// -- ENV.replace ------------------------------------------------------
+
+/// Successful `replace` removes the original-only keys and adopts
+/// the input pairs (the "replaces ENV with a Hash" spec).
+#[test]
+fn env_replace_clears_originals() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_REPL_OLD"] = "old"
+            saved = ENV.to_hash
+            r = ENV.replace({"MONORUBY_ENV_TEST_REPL_NEW" => "fresh"})
+            same = r.equal?(ENV)
+            v = [same,
+                 ENV.key?("MONORUBY_ENV_TEST_REPL_OLD"),
+                 ENV["MONORUBY_ENV_TEST_REPL_NEW"]]
+            # Restore so the test does not pollute the harness env.
+            ENV.replace(saved)
+            ENV.delete("MONORUBY_ENV_TEST_REPL_OLD")
+            ENV.delete("MONORUBY_ENV_TEST_REPL_NEW")
+            v
+            "##,
+    );
+}
+
+/// When the bad pair comes first, `replace` raises before applying
+/// any pair — covering the "does not accept good data following an
+/// error" spec. We assert per-key (not whole-hash equality) because
+/// other parallel tests may legitimately mutate sibling ENV keys.
+#[test]
+fn env_replace_aborts_when_bad_pair_first() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_REPL2"] = "before"
+            ENV.delete("MONORUBY_ENV_TEST_REPL2_NEW")
+            begin
+              ENV.replace({Object.new => Object.new,
+                           "MONORUBY_ENV_TEST_REPL2_NEW" => "x",
+                           "MONORUBY_ENV_TEST_REPL2"     => "after"})
+            rescue TypeError
+            end
+            v = [ENV["MONORUBY_ENV_TEST_REPL2"],
+                 ENV.key?("MONORUBY_ENV_TEST_REPL2_NEW")]
+            ENV.delete("MONORUBY_ENV_TEST_REPL2")
+            ENV.delete("MONORUBY_ENV_TEST_REPL2_NEW")
+            v
+            "##,
+    );
+}
+
+#[test]
+fn env_replace_einval() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.replace("=" => "bar")"##);
+    run_test_error(r##"ENV.replace("" => "bar")"##);
+}
+
+#[test]
+fn env_replace_typeerror_argument() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.replace(Object.new)"##);
+}
+
+// -- ENV.values_at / ENV.slice ----------------------------------------
+
+#[test]
+fn env_values_at_basic() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_VA1"] = "a"
+            ENV["MONORUBY_ENV_TEST_VA2"] = "b"
+            r = ENV.values_at("MONORUBY_ENV_TEST_VA1",
+                              "MONORUBY_ENV_TEST_VA_NONE",
+                              "MONORUBY_ENV_TEST_VA2")
+            ENV.delete("MONORUBY_ENV_TEST_VA1")
+            ENV.delete("MONORUBY_ENV_TEST_VA2")
+            r
+            "##,
+    );
+}
+
+#[test]
+fn env_values_at_typeerror() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.values_at("PWD", Object.new)"##);
+}
+
+#[test]
+fn env_slice_basic() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            ENV["MONORUBY_ENV_TEST_SL1"] = "x"
+            ENV["MONORUBY_ENV_TEST_SL2"] = "y"
+            r = ENV.slice("MONORUBY_ENV_TEST_SL1",
+                          "MONORUBY_ENV_TEST_SL_NONE",
+                          "MONORUBY_ENV_TEST_SL2")
+            ENV.delete("MONORUBY_ENV_TEST_SL1")
+            ENV.delete("MONORUBY_ENV_TEST_SL2")
+            r
+            "##,
+    );
+}
+
+#[test]
+fn env_slice_typeerror() {
+    let _g = env_lock();
+    run_test_error(r##"ENV.slice(Object.new)"##);
+}
+
+#[test]
+fn hash_inspect_recursive() {
+    run_tests(&[
+        r##"
+        h = {}
+        h[:self] = h
+        h.inspect
+        "##,
+        // hash_replace_type_check
+        r##"
+        begin
+          {}.replace(42)
+          false
+        rescue TypeError
+          true
+        end
+        "##,
+    ]);
+}
+
+#[test]
+fn hash_literal_splat_merges_without_merge_bang() {
+    // `{**h}` merges like CRuby's `core#hash_merge_kwd`: a redefined
+    // `Hash#merge!` is not called (#2284), `to_hash` converts a
+    // non-Hash operand, `nil` contributes nothing, and later entries
+    // overwrite earlier ones.
+    run_test_with_prelude(
+        r#"
+            o = Object.new
+            def o.to_hash = {z: 9}
+            res = [{**H}, {x: 0, **H, b: 3}, {**o}, {x: 1, **nil}, {a: 0, **H}]
+            res << $merged
+            res
+            "#,
+        r#"
+            $merged = 0
+            class Hash
+              alias __orig_merge! merge!
+              def merge!(*a)
+                $merged += 1
+                __orig_merge!(*a)
+              end
+            end
+            H = {a: 1, b: 2}
+            "#,
+    );
+    run_test_error("{**1}");
+    run_test(
+        r#"
+            h = {a: 1}
+            x = {**h, b: 2}
+            x[:a] = 7
+            [h, x, {**h}.equal?(h)]
+            "#,
+    );
+}
+
+#[test]
+fn hash_literal_chunked() {
+    // A Hash literal longer than LITERAL_CHUNK_LEN (256 entries) is
+    // built in chunks (issue #706). Cover insertion order, duplicate
+    // keys across chunk boundaries (last wins), and a `**` splat
+    // following the chunked part.
+    let mut entries = String::new();
+    for i in 0..600 {
+        entries += &format!("{} => {}, ", i % 300, i);
+    }
+    run_test(&format!(
+        "h = {{ {entries} }}; [h.size, h[0], h[299], h.keys[0], h.keys[-1]]"
+    ));
+    let mut entries = String::new();
+    for i in 0..300 {
+        entries += &format!("{i} => {i}, ");
+    }
+    run_test_once(&format!(
+        "s = {{ 9999 => 1 }}; h = {{ {entries} **s }}; [h.size, h[9999], h.keys[-1]]"
+    ));
+}
+
+#[test]
+fn hash_literal_huge() {
+    // issue #706: a Hash literal with thousands of entries used to
+    // allocate ~2 temporary registers per entry in a single frame and
+    // overflow the native stack (frames live on the machine stack).
+    let mut entries = String::new();
+    for i in 0..4000 {
+        entries += &format!("{i} => [0, 0, nil, nil, nil, {i}, nil], ");
+    }
+    run_test_once(&format!("h = {{ {entries} }}; [h.size, h[3999]]"));
+}
+
+#[test]
+fn hash_literal_error_propagation() {
+    run_test_error(
+        r##"
+        class Foo
+          def hash
+            raise "boom"
+          end
+        end
+        h = {Foo.new => 1}
+        "##,
+    );
+}
+
+#[test]
+fn hash_literal() {
+    run_tests(&[
+        r#"{1 => "a", 2 => "b", 3 => "c"}"#,
+        // hash_tos_recursive
+        // Same object appearing multiple times (not recursive)
+        r#"a = [1]; {a:a, b:a}.to_s"#,
+        r#"a = {a:1}; {a:a, b:a}.to_s"#,
+        r#"a = {a:1}; {a:[a], b:a}.to_s"#,
+        // Self-containing hash
+        r##"
+        h = {a: 1}
+        h[:self] = h
+        h.to_s
+        "##,
+        // hash_inspect_user_defined
+        // User-defined inspect on custom objects inside hash values
+        r##"
+        class Bar
+          def inspect
+            "custom_bar"
+          end
+        end
+        {a: Bar.new, b: 1}.inspect
+        "##,
+        // hash_inspect
+        // Empty hash
+        r#"{}.inspect"#,
+        r#"{}.to_s"#,
+        // Symbol keys
+        r#"{a: 1, b: 2, c: 3}.inspect"#,
+        // String keys
+        r#"{"a" => 1, "b" => 2}.inspect"#,
+        // Integer keys
+        r#"{1 => "one", 2 => "two"}.inspect"#,
+        // Mixed key types
+        r#"{a: 1, "b" => 2, 3 => :three}.inspect"#,
+        // Nested hash
+        r#"{a: {b: {c: 1}}}.inspect"#,
+        // Hash containing array
+        r#"{a: [1, 2, 3], b: [4, 5]}.inspect"#,
+        // Various value types
+        r#"{a: nil, b: true, c: false, d: 1, e: 2.5, f: "str", g: :sym}.inspect"#,
+        // Hash with Range values
+        r#"{a: 1..5, b: 1...5}.inspect"#,
+        // to_s is aliased to inspect
+        r#"{a: 1}.to_s"#,
+        // User-defined inspect in nested values
+        r##"
+        class MyVal
+          def inspect
+            "<val>"
+          end
+        end
+        {a: MyVal.new, b: [MyVal.new]}.inspect
+        "##,
+        // User-defined inspect as keys
+        r##"
+        class MyKey
+          def inspect
+            "<key>"
+          end
+          def hash
+            42
+          end
+          def eql?(other)
+            true
+          end
+        end
+        {MyKey.new => "value"}.inspect
+        "##,
+    ]);
+}
+
+#[test]
+fn hash_new() {
+    run_tests(&[
+        r##"
+        h = Hash.new do |hash, key|
+            hash[key] = "foo"
+            "bar"
+        end
+
+        [h[:a], h[:a], h[:a]]
+        "##,
+        r##"
+        res = []
+        h = Hash.new("default")
+        res << h.default
+        res << h.default(:some)
+        res << h
+        h.default = "another default"
+        res << h.default
+        res
+        "##,
+        r##"
+        res = []
+        h = Hash.new{|hash, key| hash[key] ="default"}
+        res << h.default
+        res << h.default(:some)
+        res << h
+        res
+        "##,
+        r##"
+        res = []
+        h = Hash.new
+        res << h.default
+        res << h.default(:some)
+        res << h
+        res
+        "##,
+        r##"
+        res = []
+        h = Hash.new {|hash, key| "The #{key} not exist in #{hash.inspect}"}
+        res << h.default
+        res << h.default_proc.call({}, :foo)
+        res << h
+        res
+        "##,
+    ]);
+}
+
+#[test]
+fn shift() {
+    run_tests(&[
+        r##"
+        h = {a: 1, b: 2, c: 3}
+        res = []
+        res << h.shift
+        res << h
+        res
+        "##,
+        r##"
+        h = {}
+        h.shift
+        "##,
+        r##"
+        [Hash.new("default").shift, Hash.new.shift]
+        "##,
+    ]);
+}
+
+#[test]
+fn mutate_during_iteration() {
+    run_tests(&[
+        // Deleting the current key while iterating visits every original
+        // entry and empties the hash (CRuby allows this).
+        r##"
+        h = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10,
+              k: 11, l: 12, m: 13, n: 14, o: 15, p: 16, q: 17, r: 18, s: 19, t: 20 }
+        visited = []
+        h.each_pair { |k, v| visited << k; h.delete(k) }
+        [visited, h]
+        "##,
+        // Shifting entries while iterating is likewise allowed.
+        r##"
+        h = { a: 1, b: 2, c: 3 }
+        visited = []
+        shifted = []
+        h.each_pair { |k, v| visited << k; shifted << h.shift }
+        [visited, shifted, h]
+        "##,
+        // Adding a new key mid-iteration still raises.
+        r##"
+        h = { a: 1 }
+        begin
+          h.each { |k, v| h[:b] = 2 }
+        rescue RuntimeError
+          :raised
+        end
+        "##,
+    ]);
+}
+
+#[test]
+fn hash_compare() {
+    run_tests(&[
+        // <
+        r#"{a: 1} < {a: 1, b: 2}"#,
+        r#"{a: 1, b: 2} < {a: 1, b: 2}"#,
+        r#"{a: 1, b: 2} < {a: 1}"#,
+        r#"{} < {a: 1}"#,
+        r#"{} < {}"#,
+        // <=
+        r#"{a: 1} <= {a: 1, b: 2}"#,
+        r#"{a: 1, b: 2} <= {a: 1, b: 2}"#,
+        r#"{a: 1, b: 2} <= {a: 1}"#,
+        r#"{} <= {}"#,
+        // >
+        r#"{a: 1, b: 2} > {a: 1}"#,
+        r#"{a: 1, b: 2} > {a: 1, b: 2}"#,
+        r#"{a: 1} > {a: 1, b: 2}"#,
+        r#"{a: 1} > {}"#,
+        r#"{} > {}"#,
+        // >=
+        r#"{a: 1, b: 2} >= {a: 1}"#,
+        r#"{a: 1, b: 2} >= {a: 1, b: 2}"#,
+        r#"{a: 1} >= {a: 1, b: 2}"#,
+        r#"{} >= {}"#,
+        // different values
+        r#"{a: 1} < {a: 2, b: 2}"#,
+        r#"{a: 1} <= {a: 2}"#,
+        // hash_delete_if
+        r##"
+        h = {a: 1, b: 2, c: 3}
+        res = h.delete_if {|k, v| v > 1}
+        [h, res.equal?(h)]
+        "##,
+        // key
+        r##"
+        h = {a: 1, b: 2, c: 3}
+        [h.key(2), h.key(4)]
+        "##,
+        // hash_reject_bang
+        r##"
+        h = {a: 1, b: 2, c: 3}
+        res1 = h.reject! {|k, v| v > 1}
+        h2 = {a: 1}
+        res2 = h2.reject! {|k, v| v > 10}
+        [h, res1.equal?(h), res2]
+        "##,
+        // keep_if
+        r##"
+        h = {a: 1, b: 2, c: 3}
+        res = h.keep_if {|k, v| v > 1}
+        [res, h, res.equal?(h)]
+        "##,
+        // hash_bracket
+        r#"Hash[]"#,
+        r#"Hash["a", 1, "b", 2]"#,
+        r#"Hash[{a: 1, b: 2}]"#,
+        r#"Hash[["a", 1], ["b", 2]]"#,
+        r##"
+        h = Hash["a", 1, "b", 2, "c", 3]
+        [h["a"], h["b"], h["c"]]
+        "##,
+        // index_splat
+        r#"a = ["a", 1, "b", 2]; Hash[*a]"#,
+        r##"
+        args = ["a", 1, "b", 2, "c", 3]
+        h = Hash[*args]
+        [h["a"], h["b"], h["c"]]
+        "##,
+        r#"a = [1, 2, 3]; [*a]"#,
+        // compare_by_identity_q
+        "h = {}; h.compare_by_identity?",
+        "h = {}; h.compare_by_identity; h.compare_by_identity?",
+        // values_at
+        r#"h = {a: 1, b: 2, c: 3}; h.values_at(:a, :c)"#,
+        r#"h = {a: 1, b: 2}; h.values_at(:a, :x, :b)"#,
+        // dig
+        r#"h = {a: {b: {c: 1}}}; h.dig(:a, :b, :c)"#,
+        r#"h = {a: {b: 1}}; h.dig(:a, :x)"#,
+        r#"h = {a: 1}; h.dig(:a)"#,
+    ]);
+}
+
+#[test]
+fn dig_errors() {
+    // no arguments
+    run_test_error("h = {a: 1}; h.dig");
+}
+
+#[test]
+fn to_h_and_try_convert() {
+    run_tests(&[
+        // to_h2
+        "h = {a: 1, b: 2}; h.to_h == h",
+        // to_h_with_block
+        "{a: 1, b: 2}.to_h {|k, v| [k, v.to_s] }",
+        // try_convert
+        "Hash.try_convert({a: 1})",
+        "Hash.try_convert(1)",
+        "Hash.try_convert(nil)",
+    ]);
+}
+
+#[test]
+fn hash_implicit_conversions() {
+    // Hash#merge with to_hash
+    run_test_with_prelude(
+        "{a: 1}.merge(o)",
+        "class C; def to_hash; {b: 2}; end; end; o = C.new",
+    );
+    // Hash#< with to_hash
+    run_test_with_prelude(
+        "{a: 1} < o",
+        "class C; def to_hash; {a: 1, b: 2}; end; end; o = C.new",
+    );
+}
+
+#[test]
+fn hash_iter_guard_new_key_raises() {
+    // Adding a brand-new key during iteration must raise RuntimeError.
+    run_test_error("h = {a: 1, b: 2}; h.each { h[:c] = 3 }");
+    run_test_error("h = {a: 1}; h.each_key { h[:new] = 0 }");
+    run_test_error("h = {a: 1}; h.each_value { h[:new] = 0 }");
+}
+
+#[test]
+fn hash_iter_guard_allowed() {
+    run_tests(&[
+        // Updating an already-present key during iteration is allowed,
+        // matching CRuby semantics.
+        "h = {a: 1, b: 2}; h.each { |k, v| h[k] = v * 10 }; h.to_a.sort",
+        // Hash#delete during iteration does NOT raise (CRuby-compatible).
+        // Exact visitation order is implementation-defined, so just check
+        // that the call succeeds and returns the pre-delete value.
+        "h = {a: 1}; \
+             seen = nil; \
+             h.each { |k, v| seen = h.delete(k) }; \
+             [seen, h.empty?]",
+    ]);
+}
+
+#[test]
+fn hash_iter_guard_clear() {
+    // `clear` during a walk is a deletion of every pair, which CRuby
+    // allows as it allows `delete`: the walk ends there.
+    run_test("h = {a: 1, b: 2}; r = []; h.each { |k, _| r << k; h.clear }; [r, h]");
+}
+
+#[test]
+fn hash_iter_guard_lev() {
+    run_tests(&[
+        // Nested iteration increments iter_lev twice and decrements back to 0;
+        // after all iterations complete, mutation is allowed again.
+        "h = {a: 1, b: 2}; \
+             h.each { |k1, _| h.each { |k2, _| _ = [k1, k2] } }; \
+             h[:c] = 3; h.keys.sort",
+        // If the each block raises, the iter_lev guard is still decremented
+        // (RAII Drop) so subsequent mutations succeed.
+        "h = {a: 1}; \
+             begin; h.each { raise 'stop' }; rescue; end; \
+             h[:b] = 2; h.keys.sort",
+        // Deep nesting on a small (inline) hash: the depth counter
+        // saturates and un-saturates soundly across many levels.
+        "h = {a: 1}; r = 0; \
+             h.each { h.each { h.each { h.each { h.each { r += 1 } } } } }; \
+             h[:b] = 2; [r, h.keys.sort]",
+    ]);
+}
+
+/// An explicitly passed mapping goes through implicit to_hash
+/// conversion (TypeError for nil / non-hash); an absent one returns
+/// the Enumerator.
+#[test]
+fn transform_keys_argument_validation() {
+    run_tests(&[
+        "{a: 1}.transform_keys.class.to_s",
+        "{a: 1, b: 2}.transform_keys({a: :A}) { |k| k.to_s }",
+        r##"
+            conv = Object.new
+            def conv.to_hash = { a: :z }
+            {a: 1}.transform_keys(conv)
+            "##,
+        "h = {a: 1, b: 2}; h.transform_keys!({a: :A}); h",
+    ]);
+    run_test_error("{a: 1}.transform_keys(nil)");
+    run_test_error("{a: 1}.transform_keys!(nil)");
+    run_test_error("{a: 1}.transform_keys(42)");
+}
+
+/// A singleton / redefined #hash on an Array or Hash key is
+/// dispatched (exactly once per probe) instead of the native
+/// structural digest; plain container keys stay native.
+#[test]
+fn container_key_hash_dispatch() {
+    run_tests(&[
+        r##"
+            calls = 0
+            k = ["x"]
+            k.define_singleton_method(:hash) { calls += 1; 0 }
+            h = {}
+            h[k] = 1
+            [h[k], calls >= 2, h.size]
+            "##,
+        // a plain Hash subclass inherits Hash#hash and digests
+        // structurally, so it works as a key interchangeably
+        r##"
+            sub = Class.new(Hash)
+            k = sub[[[:a, 1]]]
+            [k.hash == {a: 1}.hash, { {a: 1} => :x }[k]]
+            "##,
+    ]);
+}
+
+/// `Hash#replace` transfers the compare_by_identity mode in both
+/// directions — including for small (inline-representation) hashes,
+/// whose mode bit lives in the header flags byte and must travel
+/// with the replacement (ruby/spec core/hash/replace_spec.rb).
+#[test]
+fn hash_replace_compare_by_identity() {
+    run_tests(&[
+        "h = { a: 1, c: 3 }; \
+             h.replace({ b: 2, d: 4 }.compare_by_identity); \
+             h.compare_by_identity?",
+        "h = { a: 1, c: 3 }.compare_by_identity; \
+             h.replace(b: 2, d: 4); \
+             h.compare_by_identity?",
+        // identity lookups keep working through the transfer
+        "s = +'k'; src = {}.compare_by_identity; src[s] = 1; \
+             h = {}; h.replace(src); [h.compare_by_identity?, h[s], h[+'k']]",
+    ]);
+}
+
+/// `h.default = x` inside `each` is legal (it does not change the key
+/// set) but forces a small hash out of its inline representation
+/// mid-iteration; the live iteration count must survive the move, so
+/// a new-key insert still raises inside the block and mutation is
+/// allowed again afterwards.
+#[test]
+fn hash_default_set_during_iteration() {
+    run_tests(&[
+        "h = {a: 1}; \
+             h.each { h.default = 5 }; \
+             h[:b] = 2; [h[:zz], h.keys.sort]",
+        r##"
+            h = {a: 1}
+            err = nil
+            h.each do
+              h.default = 5
+              begin
+                h[:new_key] = 1
+              rescue RuntimeError => e
+                err = e.message
+              end
+            end
+            [err, h[:miss], h.size]
+            "##,
+    ]);
+}
+
+// ----- Tests for ruby/spec sweep (PR #361) -----
+
+#[test]
+fn hash_new_validation() {
+    run_tests(&[
+        // 0..1 positional args ok
+        "Hash.new.default",
+        "Hash.new(5).default",
+        // Block-form ok
+        "Hash.new { |h, k| k }.default_proc.is_a?(Proc)",
+    ]);
+    // Both default value and block: ArgumentError
+    run_test_error("Hash.new(5) { 0 }");
+    // More than one positional: ArgumentError
+    run_test_error("Hash.new(5, 6)");
+}
+
+#[test]
+fn hash_new_capacity_keyword() {
+    run_tests(&[
+        // `capacity:` (Ruby 3.4+) is accepted and ignored.
+        "Hash.new(capacity: 42).default.inspect",
+        "Hash.new(5, capacity: 42).default",
+        "(Hash.new(capacity: 42) { 1 }).default_proc.is_a?(Proc)",
+        "Hash.new(capacity: -42).default.inspect",
+        // A braced Hash stays a positional default, not keywords.
+        "Hash.new({ foo: 1 }).default",
+    ]);
+    // Any other keyword is an ArgumentError.
+    run_test_error("Hash.new(unknown: true)");
+    run_test_error("Hash.new(1, unknown: true)");
+    run_test_error("Hash.new(unknown: true) { 0 }");
+}
+
+#[test]
+fn hash_initialize_private() {
+    run_tests(&[
+        r#"Hash.private_instance_methods.include?(:initialize)"#,
+        // Reset default value
+        r#"h = {}; h.default = 42; h.send(:initialize, 1); h.default"#,
+        r#"h = {}; h.default = 42; h.send(:initialize); h.default.nil?"#,
+        // Reset default_proc
+        r#"h = {}; h.send(:initialize) { |_, k| k * 2 }; h["a"]"#,
+        // Returns self
+        r#"h = Hash.new; h.send(:initialize).equal?(h)"#,
+    ]);
+    // FrozenError on a frozen hash
+    run_test_error(r#"{}.freeze.send(:initialize)"#);
+    run_test_error(r#"{}.freeze.send(:initialize, 5)"#);
+    run_test_error(r#"{}.freeze.send(:initialize) { 5 }"#);
+}
+
+#[test]
+fn hash_initialize_subclass_args() {
+    // Hash.new must forward *args + block to the subclass's #initialize.
+    run_test(
+        r#"
+            klass = Class.new(Hash) do
+              def initialize(*args)
+                args.each_with_index { |v, i| self[i] = v }
+              end
+            end
+            h = klass.new(:one, :two)
+            [h[0], h[1], h.class.superclass]
+            "#,
+    );
+}
+
+#[test]
+fn hash_bracket_subclass() {
+    // `MyHash[...]` returns a MyHash, both for Array form, kvs, and copy form.
+    run_test(
+        r#"
+            klass = Class.new(Hash)
+            [
+              klass[].instance_of?(klass),
+              klass[1, 2, 3, 4].instance_of?(klass),
+              klass[1 => 2].instance_of?(klass),
+              # Hash[subclass-instance] returns plain Hash.
+              Hash[klass[1, 2]].class,
+            ]
+            "#,
+    );
+}
+
+#[test]
+fn hash_bracket_kwarg_form() {
+    // `Recv[k => v]` / `Recv[**h]` — the trailing keywords form an
+    // implicit positional Hash; previously dropped.
+    run_tests(&[
+        r#"Hash[5 => 6]"#,
+        r#"Hash["a" => 1, "b" => 2]"#,
+        r#"h = {9 => 9}; Hash[**h]"#,
+        r#"
+            klass = Class.new(Hash) { def to_hash; {trap: 1}; end }
+            a = klass[5 => 6]
+            [a.class.ancestors.include?(Hash), {5 => 6} == a,
+             {3 => 4}.merge(klass[1 => 2])]
+            "#,
+        // Proc#[] with kwargs forwards to the block (like #call).
+        r#"->(*a){ a }[1, k: 2]"#,
+        r#"->(a, k:){ [a, k] }[1, k: 9]"#,
+    ]);
+}
+
+#[test]
+fn hash_bracket_array_form() {
+    run_tests(&[
+        // 1-element arrays become `key => nil`.
+        "Hash[[[:a]]]",
+        // [[k, v], ...] form.
+        "Hash[[[:a, 1], [:b, 2]]]",
+    ]);
+    // Wrong element type: ArgumentError carries CRuby-shaped message.
+    run_test_error("Hash[[:a]]");
+    run_test_error("Hash[[nil]]");
+    // Pair too long: ArgumentError.
+    run_test_error("Hash[[[:a, :b, :c]]]");
+}
+
+#[test]
+fn hash_fetch_keyerror_fields() {
+    run_tests(&[
+        // KeyError carries `receiver` (the hash) and `key`, and the message
+        // formats the key with `inspect` (so a string key shows quoted).
+        r#"
+            h = {}
+            begin
+              h.fetch("foo")
+            rescue KeyError => e
+              [e.receiver.equal?(h), e.key, e.message]
+            end
+            "#,
+        // Symbol keys: receiver is preserved, key is the missing symbol.
+        r#"
+            h = { a: 1 }
+            begin
+              h.fetch(:z)
+            rescue KeyError => e
+              [e.receiver.equal?(h), e.key]
+            end
+            "#,
+    ]);
+}
+
+#[test]
+fn hash_fetch_block_supersedes_warning() {
+    // Calling fetch with a default arg AND a block warns via Kernel#warn
+    // (so the message hits $stderr properly, captureable from Ruby).
+    run_test(
+        r#"
+            require "stringio"
+            old = $stderr
+            begin
+              $stderr = StringIO.new
+              r = {}.fetch(9, :foo) { |i| i * i }
+              [r, $stderr.string.include?("block supersedes")]
+            ensure
+              $stderr = old
+            end
+            "#,
+    );
+}
+
+#[test]
+fn hash_fetch_values_basic() {
+    run_tests(&[
+        r#"{a: 1, b: 2, c: 3}.fetch_values(:a)"#,
+        r#"{a: 1, b: 2, c: 3}.fetch_values(:c, :a)"#,
+        r#"{a: 1, b: 2, c: 3}.fetch_values"#,
+        // Block form supplies values for missing keys.
+        r#"{a: 1}.fetch_values(:a, :z) { |k| "missing #{k}" }"#,
+    ]);
+}
+
+#[test]
+fn hash_flatten() {
+    run_tests(&[
+        r#"{}.flatten.class"#,
+        r#"{}.flatten"#,
+        r#"{a: 1, b: [2, 3]}.flatten"#,
+        r#"{a: 1, b: [2, 3]}.flatten(2)"#,
+        r#"{a: [[1, 2]]}.flatten(2)"#,
+    ]);
+    // Non-Integer level raises TypeError.
+    run_test_error(r#"{a: 1}.flatten(Object.new)"#);
+}
+
+#[test]
+fn hash_to_proc() {
+    run_tests(&[
+        r#"{a: 1}.to_proc.is_a?(Proc)"#,
+        r#"{a: 1}.to_proc.lambda?"#,
+        r#"{a: 1}.to_proc.arity"#,
+        r#"{a: 1, b: 2}.to_proc.call(:a)"#,
+        r#"{a: 1}.to_proc.call(:nope)"#,
+        // &proc form via map
+        r#"[:a, :b].map(&{a: 1, b: 2}.to_proc)"#,
+        // Default value visible through the lambda.
+        r#"h = Hash.new(:dflt); h.to_proc.call(:nope)"#,
+    ]);
+    run_test_error(r#"{a: 1}.to_proc.call"#);
+    run_test_error(r#"{a: 1}.to_proc.call(1, 2)"#);
+}
+
+#[test]
+fn hash_rehash_basic() {
+    run_test("h = {a: 1, b: 2}; h.rehash.equal?(h)");
+    run_test_error(r#"{a: 1}.freeze.rehash"#);
+}
+
+#[test]
+fn hash_compact() {
+    run_tests(&[
+        r#"{a: 1, b: nil, c: 3}.compact"#,
+        r#"{a: nil, b: nil}.compact"#,
+        // Originals are untouched.
+        r#"h = {a: 1, b: nil}; h.compact; h"#,
+        // compact! returns self when something changed, nil otherwise.
+        r#"h = {a: 1, b: nil}; r = h.compact!; [h, r.equal?(h)]"#,
+        r#"h = {a: 1, b: 2}; h.compact!"#,
+    ]);
+    // compact retains default value / proc.
+    run_test(
+        r#"
+            h = Hash.new(42)
+            h[:a] = 1
+            h[:b] = nil
+            r = h.compact
+            [r, r.default]
+            "#,
+    );
+    run_test_error(r#"{a: 1, b: nil}.freeze.compact!"#);
+}
+
+#[test]
+fn hash_sort_with_block() {
+    run_tests(&[
+        r#"{1 => 2, 2 => 9, 3 => 4}.sort { |a, b| b <=> a }"#,
+        r#"{1 => 2, 2 => 9, 3 => 4}.sort"#,
+    ]);
+}
+
+#[test]
+fn hash_merge_with_block() {
+    // Block is invoked for keys present in both hashes.
+    run_tests(&[
+        r#"{a: 1, b: 2}.merge({b: 3, c: 4}) { |_, l, r| l + r }"#,
+        // Multiple `others` work with the block too.
+        r#"{a: 1}.merge({a: 2}, {a: 3}) { |_, l, r| l * 10 + r }"#,
+    ]);
+}
+
+#[test]
+fn hash_default_proc_assign() {
+    run_tests(&[
+        // Returns the assigned proc.
+        r#"h = {}; pr = Proc.new {}; (h.default_proc = pr).equal?(pr)"#,
+        // nil clears default_proc.
+        r#"h = Hash.new { 42 }; h.default_proc = nil; h.default_proc.nil?"#,
+        // 2-arity lambdas are accepted.
+        r#"h = {}; h.default_proc = ->(a, b) { a }; h.default_proc.is_a?(Proc)"#,
+        // :to_proc coercion: an Object whose #to_proc returns a Proc.
+        r#"
+            obj = Object.new
+            def obj.to_proc; Proc.new { 42 }; end
+            h = Hash.new
+            h.default_proc = obj
+            h[:any]
+            "#,
+    ]);
+    // Non-2-arity lambda raises TypeError.
+    run_test_error(r#"{}.default_proc = ->(a) { }"#);
+    run_test_error(r#"{}.default_proc = ->(a, b, c) { }"#);
+    // Non-Proc, non-coercible: TypeError.
+    run_test_error(r#"{}.default_proc = 42"#);
+}
+
+#[test]
+fn hash_index_assign_string_key() {
+    run_tests(&[
+        // A non-frozen String key is dup'd and frozen on store; later
+        // mutation of the original String doesn't affect the stored key.
+        r#"
+            key = +"foo"
+            h = {}
+            h[key] = 0
+            key << "bar"
+            [h.keys[0], h.keys[0].frozen?]
+            "#,
+        // Singleton methods on the original key do NOT bleed into the stored
+        // copy (the stored key uses the real String class).
+        r#"
+            key = +"foo"
+            def key.reverse; "bar"; end
+            h = {}
+            h[key] = 0
+            h.keys[0].reverse
+            "#,
+        // A frozen String key is stored as-is.
+        r#"
+            key = "foo".freeze
+            h = {}
+            h[key] = 0
+            h.keys[0].equal?(key)
+            "#,
+    ]);
+}
+
+/// `Hash#[]` / `#[]=` reached through their JIT inliners — a direct call
+/// that skips the Ruby method frame — rather than through the builtin.
+/// `drive` warms the call site past the compile threshold; the cases walk
+/// both representations (the inline one and the boxed map a fourth key
+/// promotes to) and the defaults only the boxed one can carry.
+#[test]
+fn hash_index_jit() {
+    run_test(
+        r#"
+            def drive(n)
+              r = nil
+              n.times { r = yield }
+              r
+            end
+            res = []
+            # every immediate key kind, plus hit / miss / past-the-end
+            h = {}
+            h[:a] = 1; h[1] = 2; h[nil] = 3
+            res << drive(30) { [h[:a], h[1], h[nil], h[:zz], h[2], h[true], h["s"]] }
+            # update in place keeps size and insertion order
+            res << drive(30) { h[:a] = h[:a].to_i + 1 }
+            res << [h.size, h.to_a, h[:a]]
+            # a 4th key promotes to the boxed map; both paths still answer
+            h[:d] = 4
+            res << drive(30) { [h.size, h[:d], h[:a], h[:zz]] }
+            # an empty inline hash misses everything
+            e = {}
+            res << drive(30) { [e[:a], e[0], e.size] }
+            # a default is only reachable once boxed: it must still be honoured
+            d = Hash.new(7)
+            res << drive(30) { [d[:missing], (d[:x] = 1), d[:x]] }
+            dp = Hash.new { |hh, k| hh[k] = "gen" }
+            res << drive(30) { [dp[:k], dp.size] }
+            res
+            "#,
+    );
+}
+
+/// Heap keys through the same inliners: a user-defined `#hash` / `#eql?`
+/// pair must still be honoured, a fresh String key dup'd and frozen on
+/// store and looked up by value, and an identity-keyed hash must keep
+/// equal-but-distinct keys apart.
+#[test]
+fn hash_index_jit_heap_keys() {
+    run_test(
+        r#"
+            def drive(n)
+              r = nil
+              n.times { r = yield }
+              r
+            end
+            class K
+              attr_reader :n
+              def initialize(n) = @n = n
+              def hash = @n.hash
+              def eql?(o) = o.is_a?(K) && o.n == @n
+            end
+            res = []
+            c = {}
+            c[K.new(1)] = "one"
+            res << drive(30) { [c[K.new(1)], c[K.new(2)], c.size] }
+            res << drive(30) { c[K.new(1)] = "uno" }
+            res << [c.size, c[K.new(1)]]
+            # a fresh String key is dup'd and frozen on store, and looked up
+            # by value rather than by identity
+            s = {}
+            k = +"key"
+            drive(30) { s[k] = 1 }
+            k << "!"
+            res << [s.size, s["key"], s[k], s.keys.map { |x| x.frozen? }]
+            # compare_by_identity: two equal-but-distinct String keys stay apart
+            ci = {}.compare_by_identity
+            k1 = +"k"; k2 = +"k"
+            ci[k1] = 1; ci[k2] = 2
+            res << drive(30) { [ci.size, ci[k1], ci[k2], ci["k"]] }
+            res << drive(30) { ci[k1] = 10 }
+            res << [ci.size, ci[k1], ci[k2]]
+            res
+            "#,
+    );
+}
+
+/// The raising cases still raise through the inliner: a frozen receiver,
+/// and adding a key during iteration — while updating an existing one is
+/// allowed (CRuby's rule).
+#[test]
+fn hash_index_assign_jit_raises() {
+    run_test(
+        r#"
+            def drive(n)
+              r = nil
+              n.times { r = yield }
+              r
+            end
+            res = []
+            f = {a: 1}.freeze
+            res << drive(30) { (f[:a] = 2) rescue $!.class.to_s }
+            res << f
+            it = {a: 1, b: 2}
+            res << drive(30) { it.each { |k, v| it[k] = v }; it.to_a }
+            res << drive(30) { (it.each { it[:new] = 1 }) rescue $!.class.to_s }
+            res << it.size
+            # the assigned value is what `[]=` answers, alias included
+            res << drive(30) { ({}.send(:[]=, :k, 99)) }
+            res << drive(30) { ({a: 1}.store(:b, 2)) }
+            res
+            "#,
+    );
+}
+
+/// `Hash#[]` consults the `#default` *method* on a miss, so a subclass (or
+/// a singleton) overriding it must not be answered by the inliner, whose
+/// `hashindex_pure` reads the stored default directly.
+#[test]
+fn hash_index_subclass_default() {
+    run_test(
+        r#"
+            def drive(n)
+              r = nil
+              n.times { r = yield }
+              r
+            end
+            class H < Hash
+              def default(k) = "D(#{k})"
+            end
+            res = []
+            h = H.new
+            res << drive(30) { h[:a] }
+            h[:a] = 1
+            res << drive(30) { [h[:a], h[:b]] }
+            g = {}
+            def g.default(k) = :singleton
+            res << drive(30) { g[:zz] }
+            res
+            "#,
+    );
+}
+
+#[test]
+fn hash_index_no_dup_default() {
+    // Hash#[] returns the stored default value WITHOUT dup'ing it.
+    run_test(
+        r#"
+            d = +"foo"
+            h = Hash.new(d)
+            h[:any].equal?(d)
+            "#,
+    );
+}
+
+#[test]
+fn hash_hash_method() {
+    run_tests(&[
+        // Order-independent.
+        r#"{0 => 2, 11 => 1}.hash == {11 => 1, 0 => 2}.hash"#,
+        // Same values across pairs do not cancel out.
+        r#"{a: 2, b: 2}.hash == {a: 7, b: 7}.hash"#,
+        // Different key/value pairings give different hashes.
+        r#"{a: 2, b: 7}.hash == {a: 7, b: 2}.hash"#,
+        // Stable across calls.
+        r#"h = {a: 1, b: 2}; h.hash == h.hash"#,
+    ]);
+}
+
+#[test]
+fn hash_eql_separate_from_eq() {
+    // `==` compares values via `==`; `eql?` compares via `#eql?`.
+    // 1 == 1.0 but 1.eql?(1.0) is false.
+    run_tests(&[
+        r#"{a: 1} == {a: 1.0}"#,
+        r#"{a: 1}.eql?({a: 1.0})"#,
+        r#"{1.0 => "x"}.eql?({1.0 => "x"})"#,
+        // Equal values via `eql?` semantics.
+        r#"{1 => "a"}.eql?({1 => "a"})"#,
+    ]);
+}
+
+#[test]
+fn hash_eq_compare_by_identity_flag() {
+    run_tests(&[
+        // Non-empty hashes differing only in compare_by_identity are
+        // not equal; two empty hashes are equal regardless.
+        r#"{1 => 2} == {1 => 2}.compare_by_identity"#,
+        r#"{1 => 2}.compare_by_identity == {1 => 2}"#,
+        r#"{1 => 2}.eql?({1 => 2}.compare_by_identity)"#,
+        r#"{}.compare_by_identity == {}"#,
+        r#"({} == {}.compare_by_identity)"#,
+        r#"{1 => 2}.compare_by_identity == {1 => 2}.compare_by_identity"#,
+    ]);
+}
+
+#[test]
+fn hash_transform_keys_bang_conflicts_and_break() {
+    run_tests(&[
+        // New keys that collide with not-yet-processed original keys
+        // must not corrupt them, and the produced keys aren't deleted.
+        r#"{a: 1, b: 2, c: 3, d: 4}.transform_keys!(&:succ)"#,
+        r#"{a: 1, b: 2}.transform_keys!({a: :x})"#,
+        r#"{a: 1, b: 2}.transform_keys!({a: :b})"#,
+        // A break leaves the partial in-place result.
+        r#"h = {a: 1, b: 2, c: 3, d: 4}; h.transform_keys! { |k| break if k == :c; k.succ }; h"#,
+        // Enumerator when neither a block nor a hash is given.
+        r#"{a: 1}.transform_keys!.class.name"#,
+    ]);
+}
+
+#[test]
+fn hash_transform_keys_bang_fresh_table() {
+    // The walk maps into a fresh table and moves it into the receiver;
+    // a new key that is another original key, a break / raise, or a
+    // caller iterating the receiver go through CRuby's in-place steps.
+    run_tests(&[
+        r#"{a: 1, b: 2}.transform_keys!(&:to_s)"#,
+        r#"{a: 1, b: 2}.transform_keys! { |k| k == :a ? :b : :z }"#,
+        r#"{c: 0, a: 1, b: 2}.transform_keys! { |k| {a: :b, c: :c, b: :z}[k] }"#,
+        r#"{c: 0, a: 1, b: 2, d: 5, e: 6}.transform_keys! { |k| {a: :b, c: :c, b: :z}[k] || k.to_s }"#,
+        r#"{a: 1, b: 2, c: 3}.transform_keys! { |k| k == :a ? :x : k }"#,
+        r#"{a: 1, b: 2, c: 3, d: 4}.transform_keys! { |_| :a }"#,
+        r#"{a: 1, b: 2, c: 3, d: 4}.transform_keys!({a: :b})"#,
+        r#"{a: 1, b: 2}.transform_keys!({a: :A}) { |k| k.to_s }"#,
+        r#"{a: 1, b: 2, c: 3}.transform_keys!({a: :c}) { |k| k.to_s }"#,
+        r#"h = Hash.new(5); h.merge!(a: 1).transform_keys!(&:to_s); [h, h.default, h[:q]]"#,
+        r#"h = Hash.new(5); h.merge!(a: 1, b: 2, c: 3, d: 4, e: 5).transform_keys!(&:to_s); [h, h.default]"#,
+        r#"h = Hash.new { |_, k| k }; h.merge!(a: 1).transform_keys!(&:to_s); [h, h[:zz]]"#,
+        r#"h = {}.compare_by_identity; h["a"] = 1; h.transform_keys!(&:upcase); [h, h.compare_by_identity?]"#,
+        r#"h = {}.compare_by_identity; s = "x"; h[s] = 1; h["y"] = 2; h.transform_keys! { |k| k == "y" ? s : k + "!" }; [h, h.compare_by_identity?]"#,
+        r#"h = {a: 1, b: 2, c: 3, d: 4, e: 5}; r = h.transform_keys! { |k| break :brk if k == :d; k.succ }; [h, r]"#,
+        r#"h = {a: 1, b: 2, c: 3}; r = (h.transform_keys! { |k| raise "x" if k == :c; k.to_s } rescue $!.message); [h, r]"#,
+        r#"h = {a: 1, b: 2}; r = (h.each { h.transform_keys!(&:to_s) } rescue [$!.class, $!.message]); [h, r]"#,
+        r#"h = {a: 1, b: 2}; r = (h.each { h.transform_keys! { |k| k } } rescue $!.class); [h, r]"#,
+        r#"h = {"a" => 1}; h.transform_keys!(&:upcase); [h, h.keys[0].frozen?]"#,
+        r#"({}.freeze.transform_keys!(&:to_s) rescue $!.class)"#,
+        r#"{}.transform_keys!(&:to_s)"#,
+        r#"e = {a: 1, b: 2}.transform_keys!; [e.size, e.each(&:upcase)]"#,
+        r#"(1..20).to_h { [_1, _1] }.transform_keys! { |k| k * 2 }"#,
+        r#"(1..20).to_h { [_1, _1] }.transform_keys! { |k| k + 100 }"#,
+        r#"(1..20).to_h { [_1.to_s, _1] }.transform_keys!(&:to_sym)"#,
+        r#"o = Object.new; def o.to_hash = {a: :z}; {a: 1, b: 2}.transform_keys!(o)"#,
+        // The block changes the receiver's keys: CRuby's steps keep them.
+        r#"h = {a: 1, b: 2, c: 3}; h.transform_keys! { |k| h.delete(:b); k.to_s }; h"#,
+        r#"h = {a: 1, b: 2, c: 3}; h.transform_keys! { |k| h[:z] = 9 if k == :a; k.to_s }; h"#,
+        r#"h = {a: 1, b: 2, c: 3}; h.transform_keys! { |k| (h.delete(:c); h[:y] = 7) if k == :a; k.to_s }; h"#,
+        r#"h = {a: 1, b: 2, c: 3}; h.transform_keys! { |k| h[:c] = 30 if k == :a; k.to_s }; h"#,
+    ]);
+    // Compiled: the walk and the table move under the JIT.
+    run_test(
+        r#"
+            r = []
+            r << {"a" => 1, "b" => 2, "c" => 3, "d" => 4}.transform_keys!(&:to_sym)
+            r << {a: 1, b: 2, c: 3, d: 4}.transform_keys!(&:succ)
+            r << {a: 1, b: 2}.transform_keys!({a: :A})
+            h = Hash.new(0); h[:x] = 1; h.transform_keys!(&:to_s); r << h << h["q"]
+            r
+            "#,
+    );
+}
+
+#[test]
+fn hash_transform_keys_map_lookup() {
+    // The block-less map walk maps each key with the one-probe
+    // `__get_or_key` (CRuby's `rb_hash_lookup2(map, k, k)`).
+    run_tests(&[
+        // A nil value in the map is a hit — nil becomes the new key —
+        // so the lookup must not read it as a miss.
+        r#"{a: 1}.transform_keys({a: nil})"#,
+        // The map's default value / default proc is never consulted.
+        r#"m = Hash.new(:dd); m[:a] = :A; {a: 1, b: 2}.transform_keys(m)"#,
+        r#"
+            m = Hash.new { |mm, k| mm[k] = :gen }
+            m[:a] = :A
+            g = {a: 1, b: 2}.transform_keys(m)
+            [g, m.size]
+            "#,
+        // Warm the call site into the JIT inliner (hit, miss, and a
+        // heap key with a redefined #hash / #eql?).
+        r#"
+            class TKK
+              attr_reader :n
+              def initialize(n) = @n = n
+              def hash = @n.hash
+              def eql?(o) = o.is_a?(TKK) && o.n == @n
+            end
+            m = { :a => :A, TKK.new(1) => :one }
+            h = { :a => 1, :b => 2, TKK.new(1) => 3 }
+            r = nil
+            30.times { r = h.transform_keys(m) }
+            [r[:A], r[:b], r[:one]]
+            "#,
+    ]);
+}
+
+#[test]
+fn hash_get_or_key_fallback_paths() {
+    // A Hash-subclass map declines the `__get_or_key` inliner (the
+    // receiver-class guard) and answers through the plain builtin.
+    run_test(
+        r#"
+            def drive(n)
+              r = nil
+              n.times { r = yield }
+              r
+            end
+            klass = Class.new(Hash)
+            m = klass.new
+            m[:a] = :A
+            h = { a: 1, b: 2 }
+            drive(30) { h.transform_keys(m) }
+            "#,
+    );
+    // A heap probe key whose #hash raises surfaces the error through
+    // the warmed inline path (and through the builtin before warmup).
+    run_test_error(
+        r#"
+            class TKBadKey
+              def hash
+                raise "boom"
+              end
+            end
+            m = {}
+            9.times { |i| m[i] = i }
+            h = { TKBadKey.new => 1 }
+            r = nil
+            30.times { r = h.transform_keys(m) }
+            r
+            "#,
+    );
+}
+
+#[test]
+fn hash_get_or_key_splat_call_site() {
+    // A splat call site fails the inliner's `is_simple` gate, so the
+    // warmed call answers through the plain builtin (internal method,
+    // no CRuby comparison).
+    let v = run_test_no_result_check(
+        r#"
+            m = {a: :A}
+            r = nil
+            30.times { r = m.__get_or_key(*[:a]) }
+            r.inspect
+            "#,
+    );
+    assert_eq!(":A", v.as_str());
+}
+
+#[test]
+fn hash_take_table_internal() {
+    // The internal helper behind `transform_keys!` (no CRuby
+    // comparison): a non-Hash argument raises TypeError, the receiver
+    // itself moves nothing, and a move keeps the receiver's default.
+    let v = run_test_no_result_check(
+        r#"
+            r = []
+            r << ({}.__take_table(1) rescue $!.class)
+            h = {a: 1}
+            r << h.__take_table(h) << h
+            d = Hash.new(7)
+            src = {x: 1, y: 2, z: 3, w: 4}
+            r << d.__take_table(src) << d << d[:q] << src
+            r.inspect
+            "#,
+    );
+    assert_eq!(
+        "[TypeError, false, {a: 1}, true, {x: 1, y: 2, z: 3, w: 4}, 7, {}]",
+        v.as_str()
+    );
+}
+
+#[test]
+fn hash_get_or_key_inlined_error_arm() {
+    // The error arm of the *inlined* helper (`hashgetorkey`): warm the
+    // call site with good keys first — an error on the very first
+    // iteration would surface through the interpreter-tier builtin
+    // instead — then probe a boxed map (an inline receiver never
+    // digests, so it could not raise) with a key whose #hash raises.
+    run_test_error(
+        r#"
+            def gok_probe(m, k) = m.__get_or_key(k)
+            class GOKRaisingHash
+              def hash = raise("bad hash")
+            end
+            m = {}
+            9.times { |i| m[:"k#{i}"] = i }
+            r = nil
+            30.times { r = gok_probe(m, :k0) }
+            gok_probe(m, GOKRaisingHash.new)
+            "#,
+    );
+}
+
+#[test]
+fn hash_transform_values_dup_semantics() {
+    // transform_values copies the table only (CRuby's
+    // hash_dup_with_compare_by_id): no default, plain Hash class,
+    // compare_by_identity preserved, and the walk runs over the
+    // detached copy, so mutating self from the block is allowed.
+    run_tests(&[
+        // The default value / default proc is not carried over.
+        r#"h = Hash.new(99); h[:x] = 1; g = h.transform_values { |v| v + 1 }; [g, g.default, g[:missing]]"#,
+        r#"h = Hash.new { |hh, k| k.to_s }; h[:x] = 1; g = h.transform_values { |v| v }; [g.default_proc.nil?, g[:zzz]]"#,
+        // A subclass receiver yields a plain Hash.
+        r#"
+            klass = Class.new(Hash)
+            h = klass[a: 1]
+            g = h.transform_values { |v| v * 2 }
+            [g.class == Hash, g]
+            "#,
+        // compare_by_identity mode is preserved.
+        r#"
+            h = {}.compare_by_identity
+            a = "s"; b = "s"
+            h[a] = 1; h[b] = 2
+            g = h.transform_values { |v| v * 3 }
+            [g.compare_by_identity?, g.size, g.values.sort]
+            "#,
+        // Boxed identity-mode receiver — the IdentMap arm of the
+        // positional store (the 2-entry case above stays inline).
+        r#"
+            h = {}.compare_by_identity
+            6.times { |i| h["k#{i}"] = i }
+            g = h.transform_values { |v| v * 2 }
+            [g.compare_by_identity?, g.size, g.values]
+            "#,
+        // A frozen receiver is fine — the result is a fresh hash.
+        r#"{x: 1}.freeze.transform_values { |v| v + 1 }"#,
+        // The block mutating self doesn't disturb the walk (it runs
+        // over the copy), and a break discards the partial result.
+        r#"h = {a: 1, b: 2, c: 3}; g = h.transform_values { |v| h.delete(:c); v * 2 }; [g, h]"#,
+        r#"h = {a: 1, b: 2}; g = h.transform_values { |v| h[:new] ||= 100; v }; [g, h]"#,
+        r#"h = {a: 1, b: 2, c: 3}; out = h.transform_values { |v| break :stopped if v == 2; v }; [out, h]"#,
+        // Boxed-and-indexed receiver.
+        r#"h = {}; 30.times { |i| h[i] = i }; g = h.transform_values { |v| v + 1 }; [g.size, g[0], g[29], g.keys == h.keys]"#,
+    ]);
+}
+
+#[test]
+fn hash_transform_values_bang_in_place() {
+    run_tests(&[
+        // Returns self; keeps the default, the class, and the
+        // compare_by_identity mode (in-place overwrite).
+        r#"h = {a: 1, b: 2}; ret = h.transform_values! { |v| v * 10 }; [ret.equal?(h), h]"#,
+        r#"h = Hash.new(7); h[:x] = 1; h.transform_values! { |v| v + 1 }; [h.default, h[:x]]"#,
+        r#"
+            klass = Class.new(Hash)
+            h = klass[k: 5]
+            [h.transform_values! { |v| v * 2 }.class == klass, h[:k]]
+            "#,
+        // Deleting a not-yet-visited key from the block is allowed:
+        // the position is tombstoned and never visited.
+        r#"h = {a: 1, b: 2, c: 3}; h.transform_values! { |v| h.delete(:c) if v == 1; v * 2 }; h"#,
+        // Boxed receiver, deleting the *current* key: at this size the
+        // delete sticks in CRuby too (st_table), and the store no-ops
+        // on the tombstone.
+        r#"h = {}; 10.times { |i| h[i] = i }; h.transform_values! { |v| h.delete(0) if v == 0; v + 1 }; [h.size, h.key?(0), h[1]]"#,
+        // Boxed identity-mode receiver overwritten in place.
+        r#"h = {}.compare_by_identity; 6.times { |i| h["k#{i}"] = i }; h.transform_values! { |v| v + 1 }; [h.compare_by_identity?, h.values]"#,
+        // A break leaves the partial in-place result.
+        r#"h = {a: 1, b: 2, c: 3}; h.transform_values! { |v| break if v == 2; v * 10 }; h"#,
+        // Enumerator when no block is given (frozen receiver too).
+        r#"{a: 1}.transform_values!.class.name"#,
+        r#"{}.freeze.transform_values!.is_a?(Enumerator)"#,
+    ]);
+    // Adding a new key from the block raises (iteration guard), and
+    // a frozen receiver with a block raises FrozenError.
+    run_test_error(r#"h = {a: 1, b: 2}; h.transform_values! { |v| h[:zz] = 9; v }"#);
+    run_test_error(r#"{a: 1}.freeze.transform_values! { |v| v }"#);
+    // Deleting the *current* key from the block: CRuby's outcome is
+    // representation-dependent (an ar_table resurrects the entry
+    // because the replace writes through the slot pointer; an
+    // st_table keeps it deleted), so don't compare — pin monoruby's
+    // uniform behavior: the delete wins, the store no-ops on the
+    // tombstone.
+    let v = run_test_no_result_check(
+        r#"h = {a: 1, b: 2}; h.transform_values! { |v| h.delete(:a); v * 10 }; h.inspect"#,
+    );
+    assert_eq!("{b: 20}", v.as_str());
+}
+
+#[test]
+fn hash_set_value_at_out_of_range() {
+    // Direct `__set_value_at` edges the Ruby-level walks never
+    // produce (they bound themselves with `__entry_count`):
+    // out-of-range and negative indices are ignored for both
+    // representations. Internal method, so no CRuby comparison.
+    let v = run_test_no_result_check(
+        r#"
+            h = {a: 1}
+            h.__set_value_at(5, 99)
+            h.__set_value_at(-1, 99)
+            big = {}
+            10.times { |i| big[i] = i }
+            big.__set_value_at(99, :bogus)
+            big.__set_value_at(-1, :bogus)
+            ident = {}.compare_by_identity
+            6.times { |i| ident["k#{i}"] = i }
+            ident.__set_value_at(99, :bogus)
+            [h, big.values == (0..9).to_a, ident.values == (0..5).to_a].inspect
+            "#,
+    );
+    assert_eq!("[{a: 1}, true, true]", v.as_str());
+}
+
+#[test]
+fn hash_inspect_calls_to_s_when_inspect_returns_non_string() {
+    // Verify the *behavior* of inspect: when #inspect returns a non-
+    // String, #to_s is invoked on it; when it returns a String, #to_s
+    // is NOT invoked. We avoid asserting the exact rendered form so the
+    // test doesn't depend on Ruby's `=>` vs `: ` formatting era.
+    run_tests(&[
+        r#"
+            obj = Object.new
+            def obj.inspect; self; end
+            def obj.to_s; "X-X"; end
+            {1 => obj}.inspect.include?("X-X")
+            "#,
+        // #to_s is NOT called when #inspect returns a String.
+        r#"
+            obj = Object.new
+            def obj.inspect; "ok"; end
+            def obj.to_s; raise "should not be called"; end
+            {1 => obj}.inspect.include?("ok")
+            "#,
+    ]);
+    // Exceptions raised by #to_s propagate (not swallowed).
+    run_test(
+        r#"
+            obj = Object.new
+            def obj.inspect; self; end
+            def obj.to_s; raise "boom"; end
+            begin
+              {1 => obj}.inspect
+              :no_error
+            rescue RuntimeError
+              :ok
+            end
+            "#,
+    );
+}
+
+#[test]
+fn hash_inspect_symbol_key_label_quoting() {
+    // Hash short form: bare `name:` only for plain-identifier
+    // symbols (optional single trailing ?/!); operators,
+    // `=`-setters, `@`/`$`-prefixed, digit-leading, embedded
+    // spaces/dashes, and the empty symbol use `"name":`.
+    // (Non-ASCII-identifier keys like `:"あ"` are bare on CI but
+    // would false-fail here against the sandbox's broken-locale
+    // CRuby — covered by `core/hash/inspect_spec.rb` instead.)
+    run_tests(&[
+        r#"
+            h = {}
+            [:a, :A, :_x, :foo?, :foo!, :"foo=", :"0", :"!", :"+",
+             :"a b", :"a-b", :"", :x1, :CONST, :"1abc",
+             :"@iv", :"$g", :"==", :"[]", :"[]="].each { |s| h[s] = 1 }
+            h.inspect
+            "#,
+        r#"{ a: 1, "b c": 2, "+": 3 }.to_s"#,
+        r#"{ foo?: 1, bar!: 2, "baz=": 3 }.inspect"#,
+        // Symbol key whose name is invalid UTF-8 (interned as
+        // bytes): quoted, per-byte `\xNN` form.
+        r#"{ "\xff".b.to_sym => 1 }.inspect"#,
+        r#"{ "\xe3\x81".b.to_sym => 2, ok: 3 }.to_s"#,
+    ]);
+}
+
+#[test]
+fn hash_sized_enumerator_no_block() {
+    // Block-less calls return an Enumerator whose .size is the hash size.
+    run_tests(&[
+        r#"h = {a:1, b:2, c:3}; [h.each.size, h.each_key.size, h.each_value.size, h.each_pair.size]"#,
+        r#"h = {a:1, b:2}; [h.select.size, h.reject.size, h.delete_if.size, h.keep_if.size]"#,
+        r#"h = {a:1}; [h.transform_keys.size, h.transform_values.size]"#,
+    ]);
+}
+
+#[test]
+fn hash_frozen_no_block_returns_enumerator() {
+    // For mutating methods, `frozen.send(method)` (no block) returns an
+    // Enumerator instead of immediately raising FrozenError.
+    run_tests(&[
+        r#"{}.freeze.delete_if.is_a?(Enumerator)"#,
+        r#"{}.freeze.keep_if.is_a?(Enumerator)"#,
+        r#"{}.freeze.select!.is_a?(Enumerator)"#,
+        r#"{}.freeze.reject!.is_a?(Enumerator)"#,
+        r#"{}.freeze.filter!.is_a?(Enumerator)"#,
+    ]);
+    // ...but with a block we still get FrozenError.
+    run_test_error(r#"{a:1}.freeze.delete_if { true }"#);
+}
+
+#[test]
+fn hash_select_filter_preserves_compare_by_identity() {
+    // select / filter copy the receiver's compare_by_identity flag.
+    run_test(
+        r#"
+            h = { a: 1, b: 2 }.compare_by_identity
+            h.select { true }.compare_by_identity?
+            "#,
+    );
+}
+
+#[test]
+fn hash_dup_preserves_class_not_singleton() {
+    run_tests(&[
+        // dup keeps the class but does NOT carry singleton methods.
+        r#"
+            klass = Class.new(Hash)
+            h = klass[a: 1]
+            h.dup.class == klass
+            "#,
+        r#"
+            h = { 1 => 2 }
+            def h.to_a; nil; end
+            h.dup.to_a
+            "#,
+    ]);
+}
+
+#[test]
+fn hash_reject_no_default_carry() {
+    run_tests(&[
+        // reject returns a fresh hash without the receiver's default.
+        r#"
+            h = Hash.new(99)
+            h[:a] = 1
+            r = h.reject { false }
+            [r.default, r[:a]]
+            "#,
+        // Singleton method on the receiver does not bleed into the result.
+        r#"
+            h = { 1 => 2 }
+            def h.to_a; nil; end
+            h.reject { false }.to_a
+            "#,
+    ]);
+}
+
+#[test]
+fn hash_except_clears_default() {
+    run_test(
+        r#"
+            h = Hash.new(99)
+            h[:a] = 1
+            r = h.except(:a)
+            [r.default, r.size]
+            "#,
+    );
+}
+
+#[test]
+fn hash_to_h_block_coercion_and_errors() {
+    run_tests(&[
+        r#"{a: 1, b: 2}.to_h { |k, v| [k.to_s, v * v] }"#,
+        // Coerce via #to_ary.
+        r#"
+            obj = Object.new
+            def obj.to_ary; [:b, "b"]; end
+            { a: 1 }.to_h { |_| obj }
+            "#,
+    ]);
+    // Block returns wrong-shaped Array → ArgumentError with the
+    // specific wording the spec expects.
+    run_test_error(r#"{a: 1}.to_h { |k, v| [k, v, 1] }"#);
+    run_test_error(r#"{a: 1}.to_h { |k, v| [k] }"#);
+    // Block returns non-Array → TypeError.
+    run_test_error(r#"{a: 1}.to_h { |_| 42 }"#);
+}
+
+#[test]
+fn hash_to_h_subclass_returns_plain_hash() {
+    // Hash subclass#to_h (no block) returns a plain Hash that retains
+    // default value/proc and compare_by_identity flag.
+    run_tests(&[
+        r#"
+            klass = Class.new(Hash)
+            h = klass.new
+            h[:foo] = :bar
+            r = h.to_h
+            [r.class, r[:foo]]
+            "#,
+        r#"
+            klass = Class.new(Hash)
+            h = klass.new
+            h.default = 42
+            r = h.to_h
+            r.default
+            "#,
+    ]);
+}
+
+#[test]
+fn hash_ruby2_keywords_hash_stub() {
+    run_tests(&[
+        // Boolean predicate.
+        r#"Hash.ruby2_keywords_hash?({})"#,
+        // Mark returns a Hash (we can at least round-trip).
+        r#"Hash.ruby2_keywords_hash({a: 1}) == {a: 1}"#,
+    ]);
+    run_test_error(r#"Hash.ruby2_keywords_hash?(nil)"#);
+    run_test_error(r#"Hash.ruby2_keywords_hash([])"#);
+}
+
+#[test]
+fn hash_literal_reserved_word_keys() {
+    // Parser shorthand for nil:/false:/true: (PR #361).
+    run_tests(&["{nil: 1, false: 2, true: 3}", "{nil: 1}.keys"]);
+}
+
+#[test]
+fn constant_hash_literal_is_copied_per_evaluation() {
+    // A constant literal is built once as a template and copied on
+    // each evaluation (`HashmapInner::from_literal_pairs` +
+    // `RValue::deep_copy`): every evaluation must still yield a
+    // fresh, unfrozen, independent Hash with a nil default.
+    run_test(
+        r##"
+            def f; {"name" => 1, "version" => 2, sym: 3, 4 => 5, 1.5 => 6, nil => 7, true => 8, false => 9}; end
+            a = f
+            b = f
+            a["name"] = 100
+            a[:new] = 200
+            b.delete("version")
+            r = [a, b, f, a.equal?(b), a.frozen?, a.default, a.compare_by_identity?, a.size, f.size]
+            r << f.keys.map(&:frozen?)
+            r << f.keys.map(&:class)
+            # A String key is the same frozen object on every evaluation.
+            r << f.keys[0].equal?(f.keys[0])
+            r << (f["name"] + f[:sym] + f[4] + f[1.5] + f[nil] + f[true] + f[false])
+            r
+            "##,
+    );
+    // Inline (all-immediate, up to three pairs), boxed, and past the
+    // chunking limit.
+    run_test(
+        r##"
+            def g; {1 => 2, :a => 3}; end
+            def h; {"a" => 1, "b" => 2}; end
+            x = g; y = g; x[:z] = 9
+            p = h; q = h; p["c"] = 3
+            [x, y, p, q, g.size, h.size, g.frozen?, h.frozen?, h.keys.all?(&:frozen?)]
+            "##,
+    );
+    run_test(
+        r##"
+            def big; {"k0"=>0,"k1"=>1,"k2"=>2,"k3"=>3,"k4"=>4,"k5"=>5,"k6"=>6,"k7"=>7,"k8"=>8,"k9"=>9,"k10"=>10,"k11"=>11,"k12"=>12,"k13"=>13,"k14"=>14,"k15"=>15,"k16"=>16,"k17"=>17,"k18"=>18,"k19"=>19,"k20"=>20,"k21"=>21,"k22"=>22,"k23"=>23,"k24"=>24,"k25"=>25,"k26"=>26,"k27"=>27,"k28"=>28,"k29"=>29,"k30"=>30,"k31"=>31,"k32"=>32,"k33"=>33,"k34"=>34,"k35"=>35,"k36"=>36,"k37"=>37,"k38"=>38,"k39"=>39}; end
+            a = big; b = big; a["k0"] = -1
+            [a.size, b.size, a["k0"], b["k0"], a["k39"], big.keys.first(3), big.values.sum]
+            "##,
+    );
+    // Duplicate keys: the later pair wins, once, and String keys
+    // compare by content.
+    run_test(
+        r##"
+            def d; {a: 1, "s" => 2, a: 3, "s" => 4, 1 => 5, 1 => 6}; end
+            [d, d.size, d.keys]
+            "##,
+    );
+    // Mutable String values keep the per-evaluation copy: each call
+    // gets its own value object, and mutating one leaves the next
+    // alone. Under `frozen_string_literal` the value is one shared
+    // frozen String, as it would be anywhere else in the file.
+    run_test(
+        r##"
+            def m; {"k" => "v"}; end
+            a = m; a["k"] << "!"
+            b = m
+            r = [a, b, a["k"].equal?(b["k"]), b["k"].frozen?]
+            src = "# frozen_string_literal: true\n{'k' => 'v', s: 'w'}"
+            h1 = eval(src); h2 = eval(src)
+            r << [h1, h1["k"].frozen?, h1[:s].frozen?, h1.frozen?, h1.equal?(h2), h1["k"].equal?(h2["k"])]
+            r
+            "##,
+    );
+    // A heap key or a computed element still takes the general path
+    // and behaves the same.
+    run_test(
+        r##"
+            k = "dyn"
+            def n(k); {k => 1, 2**70 => 2, 1e300 * 1e10 => 3, "lit" => 4}; end
+            a = n(k); b = n(k)
+            [a, a.equal?(b), a.keys[0].equal?(k), a.keys[3].frozen?, a.size]
+            "##,
+    );
+}
+
+#[test]
+fn hash_literal_duplicated_key_warning() {
+    // A hash literal that repeats a *literal* key warns "key ... is
+    // duplicated and overwritten" through `$stderr` (so a redirected
+    // `$stderr` captures it, as CRuby's compile-time warning does).
+    // Only literal keys are checked; a runtime key (`{k => 1, k => 2}`)
+    // does not warn. The message carries an `(eval at ...)` path prefix
+    // that differs from CRuby's, so match the stable part by regex.
+    run_test(
+        r#"
+            require 'stringio'
+            def cap; $stderr = StringIO.new; yield; s = $stderr.string; $stderr = STDERR; s; end
+            [
+              !!(cap { eval("{foo: :bar, foo: :foo}") } =~ /key :foo is duplicated/),
+              !!(cap { eval(%q[{"a" => 1, "a" => 2}]) } =~ /key "a" is duplicated/),
+              !!(cap { eval("{1000 => :a, 1000 => :b}") } =~ /key 1000 is duplicated/),
+              !!(cap { eval("{1.0 => :a, 1.0 => :b}") } =~ /key 1.0 is duplicated/),
+              !!(cap { eval("{true => 1, true => 2}") } =~ /key true is duplicated/),
+              !!(cap { eval("{nil => 1, nil => 2}") } =~ /key nil is duplicated/),
+              !!(cap { eval("{100000000000000000000 => 1, 100000000000000000000 => 2}") } =~ /is duplicated/),
+              # A runtime (non-literal) key never warns.
+              cap { k = 1; eval("{k => 1, k => 2}", binding) }.empty?,
+              # A duplicate spanning a literal `**{...}` splat is detected
+              # (a compile-time check, so the splat operand's keys count).
+              !!(cap { eval("{a: 1, **{a: 2, b: 3, c: 1}, c: 3}") } =~ /key :a is duplicated/),
+              !!(cap { eval("{a: 1, **{a: 2, b: 3, c: 1}, c: 3}") } =~ /key :c is duplicated/),
+              # Nested literal splats are flattened recursively.
+              !!(cap { eval("{a: 1, **{a: 2, **{d: 5}}, **{d: 6}}") } =~ /key :d is duplicated/),
+              # A runtime `**h` splat is opaque: no compile-time warning.
+              cap { h = {a: 2}; eval("{a: 1, **h}", binding) }.empty?,
+              # No duplicate: no warning.
+              cap { eval("{a: 1, b: 2}") }.empty?,
+              # The overwrite still happens (last value wins).
+              eval("{a: 1, a: 2}"),
+              eval("{a: 1, **{a: 2, b: 3, c: 1}, c: 3}"),
+            ]
+            "#,
+    );
+}
+
+#[test]
+fn hash_literal_freezes_string_keys() {
+    // A String key in a hash *literal* is stored as a frozen dup (like
+    // `Hash#[]=`), so later mutation of the source String can't corrupt
+    // the hash. Frozen keys and non-String keys are stored as-is.
+    run_tests(&[
+        r#"s = "x"; h = { s => 1 }; [h.keys.first.frozen?, h.keys.first.equal?(s)]"#,
+        // The classic mutate-the-source case: the stored key is unaffected.
+        r#"key = +"foo"; h = { key => "bar" }; key.reverse!; [h["foo"], h.keys.first, key]"#,
+        // An already-frozen String key is stored without copying.
+        r#"s = "x".freeze; h = { s => 1 }; h.keys.first.equal?(s)"#,
+        // Non-String keys are never dup'd.
+        r#"k = [1]; h = { k => 1 }; h.keys.first.equal?(k)"#,
+        // Duplicate string keys in a literal still collapse (last wins).
+        r#"{ "a" => 1, "a" => 2 }"#,
+    ]);
+}
+
+#[test]
+fn hash_literal_double_splat_nil() {
+    // `**nil` in a hash literal contributes nothing (CRuby treats a
+    // nil operand as empty), whether the operand is a literal nil or a
+    // variable that holds nil at runtime.
+    run_tests(&[
+        "{**nil}",
+        "x = nil; {**x}",
+        "{a: 1, **nil, b: 2}",
+        "h = {a: 1}; {**h, **nil}",
+        "{**nil}.empty?",
+        // A non-nil, non-Hash operand still raises TypeError.
+        "begin; {**1}; rescue TypeError; :te; end",
+        "begin; {**false}; rescue TypeError; :te; end",
+        // A `#to_hash` object still expands normally alongside `**nil`.
+        "o = Object.new; def o.to_hash; {z: 9}; end; {**o, **nil}",
+    ]);
+}
+
+#[test]
+fn hash_literal_double_splat_order() {
+    // A hash literal is built strictly left-to-right: every element
+    // (ordinary `k: v` pair or `**` splat) is applied in source order,
+    // and a later element overwrites an earlier key while preserving
+    // the key's first-seen insertion position. An explicit pair after a
+    // `**` splat must overwrite a key the splat contributed.
+    run_tests(&[
+        r#"h = {b: 2, c: 3}; ({a: 1, **h, c: 4}).to_a"#,
+        r#"h = {b: 2, c: 3}; ({**h, a: 1}).to_a"#,
+        r#"h = {b: 2, c: 3}; ({a: 1, **h}).to_a"#,
+        r#"({x: 0, **{a: 1}, a: 9, y: 5}).to_a"#,
+        // Two interleaved splats with pairs before, between, and after.
+        r#"({**{a: 1}, b: 2, **{a: 3, c: 4}, b: 5}).to_a"#,
+        // `**nil` interleaved between pairs contributes nothing but must
+        // not disturb ordering.
+        r#"({a: 1, **nil, b: 2}).to_a"#,
+        // A `#to_hash` operand overwritten by a trailing explicit pair.
+        r#"o = Object.new; def o.to_hash; {k: 1}; end; ({**o, k: 2}).to_a"#,
+    ]);
+}
+
+#[test]
+fn hash_each_block_trailing_comma() {
+    // PR #361 follow-up: a trailing comma in a block parameter list
+    // (`|k,|`) injects a synthetic anonymous post param, bumping the
+    // total positional arity to >1 so a single Array argument from
+    // Hash#each (`[k, v]`) auto-splats. The block then sees only the
+    // key, matching CRuby's `core/hash/shared/each.rb`.
+    run_tests(&[
+        r#"
+            ary = []
+            { "a" => 1, "b" => 2, "c" => 3 }.each { |k,| ary << k }
+            ary.sort
+            "#,
+        // Same for Array#each on a list of pairs.
+        r#"[[1, 2], [3, 4]].map { |k,| k }"#,
+        // |a, b,| (already 2 params) also auto-splats; trailing comma is
+        // a no-op for the destructuring count.
+        r#"[[1, 2, 3]].map { |a, b,| [a, b] }"#,
+        // No trailing comma → single param sees the whole array.
+        r#"[[1, 2]].map { |k| k }"#,
+    ]);
+}
+
+/// Whether Hash#map passes the [k, v] pair whole or split follows
+/// CRuby's rb_block_pair_yield_optimizable, and procs and lambdas
+/// differ: a proc splits whenever it can take more than one positional
+/// (`{ |a, *b| }` splits, bare `{ |*a| }` gets the pair whole); a
+/// lambda — Symbol procs included — only when it requires at least two
+/// (`->(a, b, *c)` splits, `->(a, *b)` gets the pair whole). With an
+/// overridden `each`, values pass through unrepacked: a proc auto-splats
+/// a single-array yield, a strict lambda raises on it.
+/// Inline `Hash#default=`: every shape the machine code splits on, hot
+/// enough to compile. In-place overwrite of an existing default box
+/// (including replacing a default *proc*, which `default=` clears),
+/// nil assignments with and without a box (the no-box nil is an inline
+/// no-op) on both representations, first-time defaults through the
+/// runtime call (box allocation / inline→boxed promotion), the method's
+/// return value, and a frozen receiver deopting to raise.
+#[test]
+fn hash_default_assign_inline() {
+    run_test(
+        r#"
+            def drive(n)
+              r = nil
+              n.times { r = yield }
+              r
+            end
+            res = []
+            h1 = Hash.new(0)
+            drive(30) { h1.default = 5 }
+            res << [h1.default, h1[:missing]]
+            h2 = Hash.new { |hh, k| :proc }
+            drive(30) { h2.default = 9 }
+            res << [h2.default, h2.default_proc, h2[:missing]]
+            h3 = Hash.new(3)
+            drive(30) { h3.default = nil }
+            res << [h3.default, h3[:missing]]
+            h4 = {a: 1}
+            drive(30) { h4.default = nil }
+            res << h4.default
+            h5 = {a: 1}
+            drive(30) { h5.default = 7 }
+            res << [h5.default, h5[:a], h5[:missing]]
+            h6 = {}
+            res << drive(30) { h6.send(:default=, 42) }
+            h7 = Hash.new(1)
+            h7.freeze
+            res << (drive(30) { h7.default = 2 } rescue $!.class.to_s)
+            res
+            "#,
+    );
+}
+
+/// each_key / each_value (Ruby, builtins/hash.rb): the same live
+/// positional walk as `each`, yielding bare keys/values. Pinned to
+/// CRuby including the enumerator forms and deletes mid-iteration.
+#[test]
+fn hash_each_key_value() {
+    run_tests(&[
+        r#"acc = []; r = {a: 1, b: 2, c: 3}.each_key { |k| acc << k }; [acc, r.class]"#,
+        r#"acc = []; r = {a: 1, b: 2, c: 3}.each_value { |v| acc << v }; [acc, r.class]"#,
+        r#"e = {a: 1, b: 2}.each_key; [e.class, e.size, e.to_a]"#,
+        r#"e = {a: 1, b: 2}.each_value; [e.class, e.size, e.to_a]"#,
+        // A multi-param block sees the bare key (no pair, no splat).
+        r#"acc = []; {a: 1}.each_key { |k, v| acc << [k, v] }; acc"#,
+        // Deleting a not-yet-visited key mid-walk skips it (#1095 discipline).
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; acc = []; h.each_key { |k| h.delete(:e); acc << k }; [acc, h.keys]"#,
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; acc = []; h.each_value { |v| h.delete(:e); acc << v }; [acc, h.keys]"#,
+        // Adding raises; empty hash yields nothing.
+        r#"h = {a: 1}; (h.each_key { h[:new] = 1 } rescue $!.class.to_s)"#,
+        r#"n = 0; {}.each_key { n += 1 }; n"#,
+    ]);
+}
+
+/// Deleting during iteration follows CRuby (#1095): while a traversal
+/// is live a delete tombstones its entry in place — the index table
+/// drops it, the walk's positions stay stable — so a deleted
+/// not-yet-visited entry is not yielded, deleting the current or a
+/// visited entry skips nothing, and `size`/`keys`/`inspect`/`dup`
+/// observed mid-walk never see the dead entry. Compaction is lazy: the
+/// next mutation outside an iteration (or a clone) sweeps the
+/// tombstones. Exercised on both representations — an inline hash
+/// promotes to boxed on the first mid-iteration delete — plus identity
+/// hashes and `shift`.
+#[test]
+fn hash_delete_during_iteration() {
+    run_tests(&[
+        // Not-yet-visited: skipped (boxed).
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; acc = []; h.each { |k, v| h.delete(:e) if k == :b; acc << k }; [acc, h.keys, h.size]"#,
+        // Current key: nothing skipped.
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; acc = []; h.each { |k, v| h.delete(k); acc << k }; [acc, h.keys, h.empty?]"#,
+        // Already-visited key: nothing skipped.
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; acc = []; h.each { |k, v| h.delete(:a) if k == :c; acc << k }; [acc, h.keys]"#,
+        // Everything deleted up front: only the current entry yields.
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; acc = []; h.each { |k, v| h.keys.each { |x| h.delete(x) }; acc << k }; [acc, h.keys, h.size]"#,
+        // Inline representation: promotes to boxed mid-iteration.
+        r#"h = {a:1, b:2, c:3}; acc = []; h.each { |k, v| h.delete(:b); acc << k }; [acc, h.keys, h.size]"#,
+        // Live size mid-walk, and update of an existing key stays legal.
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; acc = []; h.each { |k, v| h.delete(:e) if k == :a; acc << h.size; h[:b] = 99 }; [acc.first, h[:b]]"#,
+        // Re-adding a deleted key is adding a new key: raises.
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; (h.each { |k, v| h.delete(:e); h[:e] = 5 } rescue $!.class.to_s)"#,
+        // shift during iteration tombstones the first live entry.
+        r#"h = {a:1, b:2, c:3}; acc = []; h.each { |k, v| h.shift; acc << k }; [acc, h.keys]"#,
+        // Observers mid-window: keys/inspect/dup never see the dead entry,
+        // and the dup is independently mutable (compacted copy).
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; r = nil; h.each { |k, v| h.delete(:e) if k == :a; r = [h.keys, h.inspect, h.dup.size] if k == :b }; r"#,
+        // Identity hash: same discipline through the IdentMap path.
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6}.compare_by_identity; acc = []; h.each { |k, v| h.delete(:e); acc << k }; [acc, h.keys]"#,
+        // Break leaves tombstones; the next mutation compacts and the
+        // hash is fully usable.
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; h.each { |k, v| h.delete(:e); break }; h[:new] = 1; h.delete(:a); [h.keys, h.size]"#,
+        // to_h's block form shares the walk.
+        r#"h = {a:1, b:2, c:3, d:4, e:5, f:6, g:7}; r = h.to_h { |k, v| h.delete(:e); [k, v] }; [r.keys, h.keys]"#,
+    ]);
+}
+
+#[test]
+fn hash_flat_map_pair_split_rules() {
+    run_tests(&[
+        r#"h = {"a" => [1, 2], "b" => [3]}; h.flat_map(&:last)"#,
+        r#"h = {"a" => [1, 2], "b" => [3]}; h.flat_map { |pair| pair }"#,
+        r#"h = {"a" => [1, 2], "b" => [3]}; h.flat_map { |k, v| [k] + v }"#,
+        r#"h = {"a" => [1, 2], "b" => [3]}; h.flat_map { |*a| a }"#,
+        r#"h = {"a" => [1, 2], "b" => [3]}; h.flat_map(&->(a, *b) { [a, b] })"#,
+        r#"h = {"a" => [1, 2], "b" => [3]}; h.flat_map { |k, v| v.size }"#,
+    ]);
+}
+
+#[test]
+fn hash_map_pair_split_rules() {
+    run_tests(&[
+        r#"h = {a: 1, b: 2}; h.map { |*a| a }"#,
+        r#"h = {a: 1, b: 2}; h.map(&->(*a) { a })"#,
+        r#"h = {a: 1, b: 2}; h.map { |a, *b| [a, b] }"#,
+        r#"h = {a: 1, b: 2}; h.map(&->(a, *b) { [a, b] })"#,
+        r#"h = {a: 1, b: 2}; h.map(&->(a, b, *c) { [a, b, c] })"#,
+        r#"h = {a: 1, b: 2}; h.map(&->(a, b = :d) { [a, b] })"#,
+        r#"h = {a: 1, b: 2}; h.map { |a, b = :d| [a, b] }"#,
+        r#"h = {a: 1, b: 2}; h.map(&:to_s)"#,
+        r#"h = {a: 1, b: 2}; h.map { |a, b, *c| [a, b, c] }"#,
+    ]);
+    // A singleton `each` on a plain Hash instance must take the
+    // pass-through path — `instance_of?(Hash)` cannot see it, which is
+    // why the dispatch checks `method(:each).owner`.
+    run_test_once(
+        r#"
+            hs = {a: 1, b: 2}
+            def hs.each; yield :s, :t; end
+            [hs.map { |k, v| [k, v] }, hs.map { |pair| pair }, hs.map { |*a| a }]
+            "#,
+    );
+    // Pass-through on an overridden each that yields a single array:
+    // the proc auto-splats it, the strict lambda gets it as ONE argument
+    // and raises.
+    run_test(
+        r#"
+            cls = Class.new(Hash) { def each; yield [:x, 9]; end }
+            h = cls.new
+            r1 = h.map { |k, v| [k, v] }
+            r2 = h.map { |*a| a }
+            r3 = (h.map(&->(k, v) { [k, v] }) rescue $!.class.to_s)
+            zero = Class.new(Hash) { def each; yield; end }.new.map { |*a| a }
+            [r1, r2, r3, zero]
+            "#,
+    );
+    // Subclass WITHOUT an each override still gets the fast path.
+    run_test(
+        r#"
+            cls = Class.new(Hash)
+            h = cls.new
+            h[:p] = 1
+            h[:q] = 2
+            [h.map { |k, v| [k, v] }, h.map { |pair| pair }, h.map { |*a| a }]
+            "#,
+    );
+}
+
+/// `Hash#map` asks `__block_splits_pair?` about a block it never captures,
+/// so every shape a block handler can still be in when it arrives —
+/// literal, lambda literal, Proc object, `&:sym`, `&method(:m)`, curried,
+/// and an object that only answers `#to_proc` — has to be classified
+/// without materializing it. A wrong answer is visible either as a wrongly
+/// split pair or as an ArgumentError from a strict lambda.
+#[test]
+fn hash_map_block_handler_shapes() {
+    run_test(
+        r#"
+            h = {a: 1, b: 2}
+            def two(k, v) = [k, v]
+            def one(x) = x
+            pr2 = proc { |k, v| [k, v] }
+            la2 = ->(k, v) { [k, v] }
+            la1 = ->(a) { a }
+            res = []
+            res << h.map(&pr2)
+            res << h.map(&la2)
+            res << h.map(&la1)
+            res << h.map(&method(:two))
+            res << h.map(&method(:one))
+            res << h.map(&:itself)
+            res << h.map(&->(a, b, c = 3) { [a, b, c] })
+            res << h.map(&->((a, b)) { [a, b] })
+            res << h.map(&Class.new { def to_proc = ->(k, v) { [k, v] } }.new)
+            res << h.map(&Class.new { def to_proc = proc { |x| x } }.new)
+            # a curried lambda answers from its own stored flag; its results
+            # are Procs, whose #inspect carries an address — compare shapes.
+            res << h.map(&la2.curry[]).map { |p| [p.class.to_s, p.lambda?] }
+            res
+            "#,
+    );
+}
+
+#[test]
+fn hash_map_arity_and_subclass() {
+    run_tests(&[
+        // Plain Hash#map: a two-param block sees k, v; a one-param block
+        // sees the [k, v] pair.
+        r#"{a: 1, b: 2}.map { |k, v| [k, v] }"#,
+        r#"{a: 1, b: 2}.map { |x| x }"#,
+        // A strict arity-2 Method (no auto-splat) still receives k and v.
+        r#"
+            c = Class.new { def register(a, b); [a, b]; end }
+            m = c.new.method(:register)
+            {1 => "a", 2 => "b"}.map(&m)
+            "#,
+    ]);
+    // A subclass overriding #each to `yield k, v` (two values) maps
+    // correctly for both block arities.
+    run_test(
+        r#"
+            cls = Class.new(Hash) do
+              def each
+                super { |k, v| yield k, v }
+              end
+            end
+            o = cls.new
+            o["x"] = "y"
+            [o.map { |k, v| [k, v] }, o.map { |z| z }]
+            "#,
+    );
+    // A subclass overriding #each to `yield [k, v]` (one array) too.
+    run_test(
+        r#"
+            cls = Class.new(Hash) do
+              def each
+                super { |k, v| yield [k, v] }
+              end
+            end
+            o = cls.new
+            o["x"] = "y"
+            o.map { |k, v| [k, v] }
+            "#,
+    );
+}
+
+#[test]
+fn hash_sort_with_comparator_block() {
+    // `Hash#sort` with a block sorts the freshly built [k, v] pair
+    // Arrays with a Ruby comparator — the pairs live only in a Rust
+    // Vec while that block runs, which is what the rooting covers.
+    // All three comparator outcomes (<0, >0 and 0) are exercised.
+    run_test(
+        r#"
+            h = { "b" => 2, "a" => 1, "c" => 3 }
+            [
+              h.sort { |x, y| x[0] <=> y[0] },
+              h.sort { |x, y| y[1] <=> x[1] },
+              h.sort { |x, y| 0 },
+            ]
+            "#,
+    );
+    // A comparator that raises propagates the error out of the sort.
+    // Enough pairs that the sort keeps asking after the first raise, so
+    // the "an error is already pending" short-circuit is taken too.
+    run_test(
+        r#"
+            h = { "d" => 4, "b" => 2, "a" => 1, "c" => 3, "e" => 5 }
+            begin
+              h.sort { |x, y| raise ArgumentError, "boom" }
+            rescue ArgumentError => e
+              [e.class, e.message]
+            end
+            "#,
+    );
+}
+
+#[test]
+fn hash_sort_non_integer_comparator() {
+    // Regression for #1076: `Hash#sort` used to honour only Fixnum
+    // comparator results and silently treat everything else as "equal",
+    // so a Float or Bignum comparator returned an UNSORTED array with no
+    // error and a `nil` comparator swallowed CRuby's ArgumentError. It
+    // now follows `rb_cmpint` like `Array#sort`: an Integer's sign, any
+    // other object via its own `<=>` against 0, and `nil` as an error.
+    run_test(
+        r#"
+            h = { "b" => 2, "a" => 1, "c" => 3 }
+            [
+              h.sort { |x, y| (x[1] <=> y[1]) * 1.0 },            # Float
+              h.sort { |x, y| (x[1] <=> y[1]) * (10 ** 20) },     # Bignum
+              h.sort { |x, y| Rational(x[1] <=> y[1], 3) },       # Rational
+            ]
+            "#,
+    );
+    // `nil` names the two elements; a non-numeric result names itself
+    // against the 0 it was compared with — both exactly as CRuby does.
+    run_test(
+        r#"
+            h = { "b" => 2, "a" => 1, "c" => 3 }
+            [
+              (begin; h.sort { |x, y| nil }; rescue => e; [e.class, e.message]; end),
+              (begin; h.sort { |x, y| "z" }; rescue => e; [e.class, e.message]; end),
+            ]
+            "#,
+    );
+}
+
+#[test]
+fn hash_to_h_with_block() {
+    // NOTE: this exercises the *Ruby-level* `Hash#to_h` in
+    // `monoruby/builtins/hash.rb`, which reopens `class Hash` at startup
+    // and shadows the Rust builtin registered here. (`Hash.instance_method
+    // (:to_h).source_location` is `["<internal:hash>", 11]`.) The Rust
+    // `to_h` block branch is therefore not reachable from Ruby.
+    // A block return that is not a 2-element Array is a TypeError /
+    // ArgumentError, matching CRuby.
+    run_test(
+        r#"
+            h = { a: 1, b: 2 }
+            [
+              h.to_h { |k, v| [k.to_s, v * 10] },
+              h.to_h { |k, v| [v, k] },
+              {}.to_h { |k, v| [k, v] },
+              h.to_h,
+            ]
+            "#,
+    );
+    run_test(
+        r#"
+            h = { a: 1 }
+            [
+              (begin; h.to_h { |k, v| [1, 2, 3] }; rescue => e; e.class; end),
+              (begin; h.to_h { |k, v| 5 }; rescue => e; e.class; end),
+            ]
+            "#,
+    );
+}
+
+#[test]
+fn env_fetch_default_block_and_missing() {
+    // `ENV.fetch` coerces the key to a fresh String and keeps it alive
+    // across the `warn` call and the Ruby dispatches inside `get`.
+    // Covers all four outcomes: hit, default argument, block, and the
+    // block-supersedes-default warning path.
+    let _g = env_lock();
+    run_test(
+        r#"
+            ENV["MONORUBY_COV_FETCH"] = "hit"
+            res = [
+              ENV.fetch("MONORUBY_COV_FETCH"),
+              ENV.fetch("MONORUBY_COV_ABSENT", "dflt"),
+              ENV.fetch("MONORUBY_COV_FETCH", "dflt"),
+              ENV.fetch("MONORUBY_COV_ABSENT") { |k| "blk:#{k}" },
+              ENV.fetch("MONORUBY_COV_FETCH") { |k| "blk:#{k}" },
+              ENV.fetch("MONORUBY_COV_ABSENT", "dflt") { |k| "block wins" },
+              (begin; ENV.fetch("MONORUBY_COV_ABSENT"); rescue KeyError => e; e.class; end),
+            ]
+            ENV.delete("MONORUBY_COV_FETCH")
+            res
+            "#,
+    );
+}
+
+#[test]
+fn hash_to_h_semantics() {
+    // Pins every behaviour of `Hash#to_h` against CRuby. Written before
+    // moving the implementation from `builtins/hash.rb` into Rust, so any
+    // divergence introduced by the port shows up here.
+
+    // No block: a plain Hash returns *itself* (identity, not a copy).
+    run_test(
+        r#"
+            h = { a: 1, b: 2 }
+            [h.to_h.equal?(h), h.to_h, {}.to_h]
+            "#,
+    );
+    // No block on a subclass: a new *plain* Hash, carrying the receiver's
+    // default / default_proc / compare_by_identity.
+    run_test(
+        r#"
+            sub = Class.new(Hash)
+            o = sub.new
+            o[:x] = 1
+            r = o.to_h
+            [r.class, r, r.equal?(o)]
+            "#,
+    );
+    run_test(
+        r#"
+            sub = Class.new(Hash)
+            o = sub.new(99)
+            o[:x] = 1
+            r = o.to_h
+            [r.class, r[:missing], r.default]
+            "#,
+    );
+    run_test(
+        r#"
+            sub = Class.new(Hash)
+            o = sub.new { |h, k| "gen:#{k}" }
+            o[:x] = 1
+            r = o.to_h
+            [r.class, r[:missing], r.default_proc.nil?]
+            "#,
+    );
+    run_test(
+        r#"
+            sub = Class.new(Hash)
+            o = sub.new
+            o.compare_by_identity
+            a = "k"
+            b = "k"
+            o[a] = 1
+            o[b] = 2
+            r = o.to_h
+            [r.class, r.compare_by_identity?, r.size]
+            "#,
+    );
+    // Block form.
+    run_test(
+        r#"
+            h = { a: 1, b: 2 }
+            [h.to_h { |k, v| [k.to_s, v * 10] }, h.to_h { |k, v| [v, k] }, {}.to_h { |k, v| [k, v] }]
+            "#,
+    );
+    // A non-Array block result is coerced through `to_ary` when it has one.
+    run_test(
+        r#"
+            pairish = Class.new do
+              def initialize(a, b); @a = a; @b = b; end
+              def to_ary; [@a, @b]; end
+            end
+            { a: 1 }.to_h { |k, v| pairish.new(k.to_s, v + 1) }
+            "#,
+    );
+    // ...and otherwise raises, with CRuby's exception class and message.
+    run_test(
+        r#"
+            h = { a: 1 }
+            [
+              (begin; h.to_h { |k, v| 5 }; rescue => e; [e.class, e.message]; end),
+              (begin; h.to_h { |k, v| [1, 2, 3] }; rescue => e; [e.class, e.message]; end),
+              (begin; h.to_h { |k, v| [1] }; rescue => e; [e.class, e.message]; end),
+            ]
+            "#,
+    );
+}
+
+#[test]
+fn hash_entry_at_intrinsics() {
+    // `__key_at` / `__value_at` are monoruby-only, so the script computes
+    // the same value the other way round when they are absent — CRuby
+    // takes the `to_a` branch and the results must agree, which pins the
+    // intrinsics to CRuby's insertion order rather than to our own idea
+    // of it.
+    run_test(
+        r##"
+            def entries(h)
+              if h.respond_to?(:__key_at)
+                (0...h.size).map { |i| [h.__key_at(i), h.__value_at(i)] }
+              else
+                h.to_a
+              end
+            end
+            small = { a: 1, "b" => 2, 3 => :c }
+            big = {}
+            i = 0
+            while i < 100; big["k#{i}"] = i; i += 1; end
+            ident = {}
+            ident.compare_by_identity
+            x = "k"
+            y = "k"
+            ident[x] = 1
+            ident[y] = 2
+            [entries(small), entries(big).last, entries({}), entries(ident)]
+            "##,
+    );
+    // Out of range (and a negative index) is nil, so a `while` loop bounded
+    // by `size` never needs an error edge.
+    run_test(
+        r##"
+            h = { a: 1 }
+            if h.respond_to?(:__key_at)
+              [h.__key_at(1), h.__value_at(1), h.__key_at(-1), h.__value_at(-1)]
+            else
+              [nil, nil, nil, nil]
+            end
+            "##,
+    );
+}
+
+/// Drive the intrinsics through the JIT the way they are meant to be
+/// used — a hot `while` loop bounded by `size` — and pin the result to
+/// CRuby. The loop is inside a method called many times, so the method
+/// JIT compiles it and the machine-code path (not the interpreter's
+/// builtin) produces these answers.
+#[test]
+fn hash_entry_at_intrinsics_jit() {
+    run_test(
+        r##"
+            def entries(h)
+              return h.to_a unless h.respond_to?(:__key_at)
+              r = []
+              i = 0
+              while i < h.size
+                r << [h.__key_at(i), h.__value_at(i)]
+                i += 1
+              end
+              r
+            end
+
+            small = { a: 1, b: 2 }          # inline representation
+            big = {}
+            i = 0
+            while i < 40; big[i] = i * 3; i += 1; end   # boxed representation
+            ident = {}
+            ident.compare_by_identity
+            ident[:x] = 1
+            ident[:y] = 2
+
+            out = []
+            n = 0
+            while n < 30
+              # One call site sees both representations, so the compiled code
+              # has to handle the inline/boxed split without deopting.
+              out << entries(small)
+              out << entries(big).last
+              out << entries(ident)
+              out << entries({})
+              n += 1
+            end
+            [out.uniq, small.size, big.size, ident.size, {}.size]
+            "##,
+    );
+}
+
+/// A hash that outgrows the inline representation while a compiled call
+/// site is already hot: the same code must keep answering correctly
+/// across the promotion.
+#[test]
+fn hash_entry_at_intrinsics_promotion() {
+    run_test(
+        r##"
+            def probe(h)
+              return [h.size, h.to_a.first, h.to_a.last] unless h.respond_to?(:__key_at)
+              [h.size, [h.__key_at(0), h.__value_at(0)],
+                       [h.__key_at(h.size - 1), h.__value_at(h.size - 1)]]
+            end
+
+            h = {}
+            out = []
+            i = 0
+            while i < 30
+              h[i] = i * 2
+              out << probe(h)
+              i += 1
+            end
+            out
+            "##,
+    );
+}
+
+/// The zero-argument accessors are emitted as machine code, so drive
+/// each through a hot call site and pin every combination to CRuby.
+/// `default` and `default_proc` read the same slot and differ only in
+/// which discriminant they accept — the crossed cases (a value default
+/// asked for its proc, and vice versa) are the ones that would break if
+/// the discriminants were transposed.
+#[test]
+fn hash_default_accessors_jit() {
+    run_test(
+        r##"
+            def probe(h)
+              [h.default, h.default_proc.class, h.compare_by_identity?]
+            end
+
+            plain = {}
+            valued = Hash.new(7)
+            proced = Hash.new { |hash, key| hash[key] = key.to_s }
+            ident = {}
+            ident.compare_by_identity
+            big_ident = {}
+            big_ident.compare_by_identity
+            i = 0
+            while i < 10; big_ident[i.to_s] = i; i += 1; end
+            valued_big = Hash.new(:d)
+            i = 0
+            while i < 10; valued_big[i] = i; i += 1; end
+
+            out = []
+            n = 0
+            while n < 30
+              out << probe(plain)
+              out << probe(valued)
+              out << probe(proced)
+              out << probe(ident)
+              out << probe(big_ident)
+              out << probe(valued_big)
+              n += 1
+            end
+            out.uniq
+            "##,
+    );
+    // The one-argument form invokes the default proc, so it must keep
+    // using the generic path rather than the inlined reader.
+    run_test(
+        r##"
+            h = Hash.new { |hash, key| "made:#{key}" }
+            v = Hash.new(3)
+            r = []
+            i = 0
+            while i < 30
+              r = [h.default(:k), v.default(:k), h.default, v.default]
+              i += 1
+            end
+            r
+            "##,
+    );
+    // A block makes `compare_by_identity?` raise (a monoruby-specific
+    // restriction, so this is not compared against CRuby). The call site
+    // is compiled hot first, which is exactly when the inliner could
+    // wrongly swallow the block.
+    run_test_error(
+        r##"
+            h = {}
+            i = 0
+            while i < 300
+              h.compare_by_identity?
+              i += 1
+            end
+            h.compare_by_identity? { 1 }
+            "##,
+    );
+}
+
+/// Index types the machine-code path must not swallow. Both of these
+/// are the builtin's own behaviour, and a hot call site has to keep it:
+/// a Bignum index guards out of the compiled path (rather than being
+/// untagged into a truncated position) and a non-Integer index still
+/// raises TypeError.
+#[test]
+fn hash_entry_at_intrinsics_index_types() {
+    run_test(
+        r##"
+            h = { a: 1, b: 2 }
+            if h.respond_to?(:__key_at)
+              r = []
+              i = 0
+              while i < 30
+                r = [
+                  (begin; h.__key_at(2 ** 70); rescue RangeError; :range; end),
+                  (begin; h.__value_at(-(2 ** 70)); rescue RangeError; :range; end),
+                  (begin; h.__key_at("x"); rescue TypeError; :type; end),
+                ]
+                i += 1
+              end
+              r
+            else
+              [:range, :range, :type]
+            end
+            "##,
+    );
+}
+
+#[test]
+fn env_replace_applies_pairs_before_an_error() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            saved = ENV.to_hash
+            ENV["MONORUBY_ENV_REPL_KEEP"] = "keep"
+            e = (ENV.replace("MONORUBY_ENV_REPL_A" => "1", Object.new => Object.new) rescue $!.class)
+            r = [e, ENV["MONORUBY_ENV_REPL_A"], ENV["MONORUBY_ENV_REPL_KEEP"]]
+            ENV.replace(saved)
+            r << ENV.key?("MONORUBY_ENV_REPL_A")
+            "##,
+    );
+}
+
+// -- ENV on the bytes of `environ` (#2131, #2135–#2138, #2140, #2141) --
+
+/// A name or a value with a NUL in it, or in an encoding that is not
+/// ASCII-compatible, is refused with CRuby's `env_name` / `env_value`
+/// messages — by every method that takes a name.
+#[test]
+fn env_name_and_value_checks() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message]; end
+            k = "a\0b"
+            n = "MONORUBY_ENV_CHK"
+            u16 = n.encode("UTF-16LE")
+            [
+              t { ENV[k] }, t { ENV.fetch(k, 1) }, t { ENV.fetch(k) { 2 } },
+              t { ENV.key?(k) }, t { ENV.include?(k) }, t { ENV.has_key?(k) },
+              t { ENV.member?(k) }, t { ENV.delete(k) }, t { ENV.delete(k) { 3 } },
+              t { ENV[n] = "a\0b" }, t { ENV["A\0B"] = "x" }, t { ENV["A\0B"] = nil },
+              t { ENV.store("A\0B", "x") }, t { ENV.assoc(k) }, t { ENV.values_at(k) },
+              t { ENV.values_at("PATH", k) }, t { ENV.slice(k) }, t { ENV.slice("a\0", 1) },
+              t { ENV.except(k).size == ENV.size }, t { ENV.merge!(k => "x") },
+              t { ENV.merge!(n => "x\0y") }, t { ENV.update(k => nil) },
+              t { ENV.key?(n) },
+              t { ENV[u16] }, t { ENV.fetch(u16, 1) }, t { ENV.key?(n.encode("UTF-32BE")) },
+              t { ENV[u16] = "x" }, t { ENV[n] = "x".encode("UTF-16LE") },
+              t { ENV[n] = "あ".encode("UTF-16LE") }, t { ENV.delete(u16) },
+              t { ENV.assoc(u16) }, t { ENV.values_at(u16) }, t { ENV.slice(u16) },
+              t { ENV.merge!(u16 => "x") }, t { ENV.key?(n) },
+              t { ENV[1] }, t { ENV[nil] }, t { ENV.fetch(:a, 1) }, t { ENV[n] = 1 },
+              t { ENV.key?(1) }, t { ENV.delete(1) }, t { ENV.except(1).size == ENV.size },
+            ]
+            "##,
+    );
+}
+
+/// `key`, `value?` and `rassoc` compare bytes and check nothing: a
+/// value no variable can hold is simply not found.
+#[test]
+fn env_value_lookups_check_nothing() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message]; end
+            o = Object.new; def o.to_str = "monoruby env value 2138"
+            ENV["MONORUBY_ENV_VAL"] = "monoruby env value 2138"
+            r = [
+              t { ENV.key("a\0b") }, t { ENV.value?("a\0b") }, t { ENV.has_value?("a\0b") },
+              t { ENV.rassoc("a\0b") }, t { ENV.key("x".encode("UTF-16LE")) },
+              t { ENV.value?("x".encode("UTF-16LE")) }, t { ENV.rassoc("x".encode("UTF-16LE")) },
+              t { ENV.key(1) }, t { ENV.value?(1) }, t { ENV.rassoc(1) },
+              t { ENV.key(o) }, t { ENV.value?(o) }, t { ENV.rassoc(o) },
+              t { ENV.key("monoruby env value 2138").frozen? },
+              t { ENV.rassoc("monoruby env value 2138").map(&:frozen?) },
+              t { ENV.rassoc("monoruby env value 2138")[0].encoding.to_s },
+            ]
+            ENV.delete("MONORUBY_ENV_VAL")
+            r
+            "##,
+    );
+}
+
+/// `[]=` converts both operands, then checks the name, then the
+/// value, and only then asks `setenv` — so a bad value is reported
+/// ahead of a name `setenv` rejects (#2140).
+#[test]
+fn env_aset_check_order() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message]; end
+            [
+              t { ENV[""] = 1 }, t { ENV["A=B"] = 1 }, t { ENV["a\0b"] = 1 },
+              t { ENV[1] = "a\0" }, t { ENV["A=B"] = "a\0" }, t { ENV[""] = "a\0" },
+              t { ENV.merge!("" => 1) }, t { ENV.merge!("A=B" => "a\0") },
+              t { ENV.merge!("" => "x") }, t { ENV.merge!("A=B" => "x") },
+              t { ENV[""] = "x" }, t { ENV["A=B"] = "x" }, t { ENV[""] = nil },
+              t { ENV["A=B"] = nil }, t { ENV[""] }, t { ENV["A=B"] },
+              t { ENV.delete("") }, t { ENV.delete("A=B") }, t { ENV.delete("A=B") { 5 } },
+              t { ENV.key?("") }, t { ENV.key?("A=B") }, t { ENV.fetch("A=B", 9) },
+              t { ENV.fetch("a\0b") { 1 } }, t { ENV.assoc("") },
+            ]
+            "##,
+    );
+}
+
+/// Bytes go into the environment and come back as they are, whatever
+/// the encoding the String carries, valid or not (#2136, #2138) —
+/// and a child process inherits them (#2135).
+#[test]
+fn env_bytes_round_trip() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message]; end
+            b = "MONORUBY_ENV_\xFFK".b
+            r = []
+            r << t { (ENV[b] = "v\xFE".b).bytes }
+            r << t { [ENV[b].bytes, ENV.fetch(b).bytes, ENV.key?(b), ENV.values_at(b)[0].bytes] }
+            r << t { ENV.keys.select { |x| x.b.start_with?("MONORUBY_ENV_\xFF".b) }.map(&:bytes) }
+            r << t { ENV.to_h.count { |k, v| k.b == b && v.b == "v\xFE".b } }
+            r << t { ENV.to_a.count { |k, v| k.b == b && v.b == "v\xFE".b } }
+            r << t { ENV.count { |k, v| k.b == b && v.b == "v\xFE".b } }
+            r << t { IO.popen("env", &:read).b.lines.select { |l| l.start_with?(b) }.map(&:bytes) }
+            r << t { [ENV.key("v\xFE".b).bytes, ENV.key("v\xFE").bytes, ENV.value?("v\xFE".b)] }
+            r << t { ENV.rassoc("v\xFE".b).map(&:bytes) }
+            r << t { ENV.assoc(b).map(&:bytes) }
+            r << t { ENV.slice(b).to_a.flatten.map(&:bytes) }
+            r << t { [ENV.delete(b).bytes, ENV.key?(b)] }
+            u = "MONORUBY_ENV_\xFFK"
+            r << t { ENV[u] = "v\xFE"; [ENV[u].bytes, ENV.delete(u).bytes, ENV.key?(u)] }
+            r << t { ENV.merge!(b => "v\xFE".b); ENV.delete(b).bytes }
+            k = "MONORUBY_ENV_BYTES"
+            r << t { ENV[k] = "\xC6\xFC".dup.force_encoding("EUC-JP"); ENV[k].bytes }
+            r << t { ENV[k] = "日本"; [ENV[k].bytes, ENV.key("日本") == k] }
+            r << t { [ENV.value?("日本"), ENV.rassoc("日本")[0] == k] }
+            r << t { [ENV.key("日本".b) == k, ENV.value?("日本".b)] }
+            r << t { ENV.delete(k).bytes }
+            r
+            "##,
+    );
+}
+
+/// The encoding a String read from the environment carries: the
+/// locale's, kept even over bytes that are not valid in it, and
+/// BINARY only where the locale itself cannot hold them (CRuby's
+/// `env_str_new`).
+#[test]
+fn env_string_encoding_rule() {
+    use super::env_is_binary;
+    use crate::Encoding;
+    assert!(env_is_binary(Encoding::Ascii8, b"abc"));
+    assert!(env_is_binary(Encoding::UsAscii, b"ab\xff"));
+    assert!(!env_is_binary(Encoding::UsAscii, b"abc"));
+    assert!(!env_is_binary(Encoding::Utf8(0), b"ab\xff"));
+    assert!(!env_is_binary(Encoding::Utf8(0), b"abc"));
+}
+
+/// A variable native code set with bytes that are not UTF-8 in its
+/// *name* is an ordinary variable: read, enumerated, inherited by a
+/// child and deleted (#2135, #2136).
+#[test]
+fn env_native_non_utf8_variable() {
+    let _g = env_lock();
+    const NAME: &[u8] = b"MONORUBY_ENV_NATIVE\xff";
+    crate::environ::set(NAME, b"n\xfe");
+    let mut globals = crate::Globals::new_test();
+    let got = globals
+        .run(
+            r##"
+                k = "MONORUBY_ENV_NATIVE\xFF".b
+                seen = []
+                ENV.each { |a, b| seen << b.bytes if a.b == k }
+                [
+                  ENV[k].bytes, ENV.key?(k), ENV.fetch(k).bytes,
+                  ENV.keys.count { |x| x.b == k }, ENV.to_h.count { |a, _| a.b == k },
+                  seen, ENV.key("n\xFE".b).bytes == k.bytes,
+                  system("true"), IO.popen("env", &:read).b.include?(k + "=n\xFE\n".b),
+                  ENV.delete(k).bytes, ENV.key?(k),
+                ].inspect
+                "##
+            .to_string(),
+            std::path::Path::new("(test)"),
+        )
+        .unwrap();
+    crate::environ::unset(NAME);
+    assert_eq!(
+        got.as_str(),
+        "[[110, 254], true, [110, 254], 1, 1, [[110, 254]], true, true, true, \
+             [110, 254], false]"
+    );
+}
+
+/// `each` / `each_pair` hand the block one `[name, value]` pair (so a
+/// lambda of two parameters is an arity error), the filters two
+/// arguments (#2141).
+#[test]
+fn env_block_arguments() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message]; end
+            ENV["MONORUBY_ENV_BLK"] = "1"
+            r = [
+              t { ENV.each { |x| break x.class } },
+              t { ENV.each { |x, y| break [x.class, y.class] } },
+              t { ENV.each { |*x| break x.size } },
+              t { ENV.each(&->(k, v) { }); 1 },
+              t { ENV.each(&->(k) { }); 1 },
+              t { ENV.each_pair { |x| break x.class } },
+              t { ENV.each_pair { |*x| break x.size } },
+              t { ENV.select { |x| break x.class } },
+              t { ENV.select { |*x| break x.size } },
+              t { ENV.filter { |*x| break x.size } },
+              t { ENV.reject { |x| break x.class } },
+              t { ENV.reject { |*x| break x.size } },
+              t { ENV.delete_if { |x| break x.class } },
+              t { ENV.delete_if { |*x| break x.size } },
+              t { ENV.keep_if { |*x| break x.size } },
+              t { ENV.select! { |*x| break x.size } },
+              t { ENV.filter! { |*x| break x.size } },
+              t { ENV.reject! { |*x| break x.size } },
+              t { ENV.to_h { |*x| break x.size } },
+              t { ENV.to_h { |x| break x.class } },
+              t { ENV.each_key { |*x| break x.size } },
+              t { ENV.each_value { |*x| break x.size } },
+              t { ENV.any? { |x| break x.class } },
+              t { ENV.map { |x| break x.class } },
+              t { ENV.find { |*x| break x.size } },
+              t { ENV.to_hash { |k, v| [v, k] }["MONORUBY_ENV_BLK"] },
+              t { ENV.to_h { |k, v| [v, k] }["MONORUBY_ENV_BLK"] },
+            ]
+            ENV.delete("MONORUBY_ENV_BLK")
+            r
+            "##,
+    );
+}
+
+/// Which String a method answers or yields: the caller's own, its
+/// `to_str` conversion, or a fresh frozen copy (#2141).
+#[test]
+fn env_names_and_values_identity() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message]; end
+            n = "MONORUBY_ENV_ID"
+            nope = "MONORUBY_ENV_ID_NOPE"
+            ENV[n] = "1"
+            o = Object.new; def o.to_str = "MONORUBY_ENV_ID"
+            q = Object.new; def q.to_str = "MONORUBY_ENV_ID_NOPE"; def q.inspect = "QQ"
+            r = [
+              t { ENV.fetch(o) }, t { ENV.fetch(q) { |k| k.class } },
+              t { ENV.fetch(nope) rescue [$!.class, $!.message, $!.key, $!.receiver.equal?(ENV)] },
+              t { ENV.fetch(q) rescue [$!.class, $!.message, $!.key.class] },
+              t { ENV.fetch(1, 2) { 3 } },
+              t { k = n.dup; ENV.assoc(k)[0].equal?(k) }, t { ENV.assoc(o)[0].class },
+              t { ENV.assoc(n).map(&:frozen?) },
+              t { k = nope.dup; ENV.delete(k) { |x| x.equal?(k) } },
+              t { ENV.delete(q) { |x| x.class } }, t { ENV.delete(o) },
+              t { ENV[n] = "1"; v = "2"; (ENV[n] = v).equal?(v) },
+              t { ENV.store(n, o).class }, t { ENV[n] },
+              t { ENV.to_a.assoc(n).map(&:frozen?) }, t { ENV.invert[n].class },
+              t { ENV.values_at(n, nope, o) },
+              t { ENV.slice(n, o, nope).keys.map(&:class) },
+              t { ENV.slice(n).keys[0].frozen? },
+              t { ENV.each_value.to_a.include?(n) },
+              t { ENV.each_key.to_a.include?(n) },
+            ]
+            ENV.delete(n)
+            r
+            "##,
+    );
+}
+
+/// `merge!` / `update` / `replace` are `[]=` per pair: a `nil` value
+/// deletes, and the block of `merge!` is given the name, the value
+/// the environment holds and the new one (#2141).
+#[test]
+fn env_merge_and_replace_are_aset() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message]; end
+            n = "MONORUBY_ENV_MRG"
+            ENV[n] = "1"
+            r = []
+            r << t { ENV.replace(ENV.to_h.merge(n => nil)); ENV.key?(n) }
+            r << t { ENV[n] = "1"; ENV.merge!(n => nil); ENV.key?(n) }
+            r << t { ENV[n] = "1"; ENV.merge!(1 => nil) { } }
+            r << t { ENV.merge!(1 => nil) }
+            r << t { ENV.merge!(n => "2") { |k, a, b| [k, a, b].map(&:frozen?).inspect }; ENV[n] }
+            r << t { ENV.merge!(n => "2") { |k, a, b| [k, a, b].inspect }; ENV[n] }
+            r << t { ENV.merge!(n => "2") { |k, a, b| nil }; ENV[n] }
+            r << t { ENV.merge!(n => "3") { |k, a, b| raise "not called" }; ENV[n] }
+            r << t { ENV.update({ n => "4" }, { n => "5" }) { |k, a, b| a + b }; ENV[n] }
+            ENV.delete(n)
+            r
+            "##,
+    );
+}
+
+/// The filters look each variable up when its turn comes, so a
+/// variable the block removed or changed meanwhile is skipped or
+/// seen with its new value; `each` and `reject` walk what the
+/// environment held when they started.
+#[test]
+fn env_iteration_while_changing() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            a = "MONORUBY_ENV_IT_A"
+            b = "MONORUBY_ENV_IT_B"
+            r = []
+            ENV[a] = "1"; ENV[b] = "1"
+            seen = []
+            ENV.delete_if { |k, v| ENV.delete(k == a ? b : a) if k == a || k == b; seen << k if k == a || k == b; false }
+            r << seen.size
+            ENV.delete(a); ENV.delete(b)
+            ENV[a] = "1"
+            seen = []
+            ENV.each { |k, v| ENV[b] = "2"; seen << k if k == b }
+            r << seen << ENV.delete(b)
+            ENV[a] = "1"; ENV[b] = "1"
+            r << ENV.select { |k, v| ENV[a] = "changed"; ENV[b] = "changed"; k == a || k == b }.values.sort
+            ENV[a] = "1"; ENV[b] = "1"
+            r << ENV.filter_map { |k, v| ENV[a] = "changed"; ENV[b] = "changed"; v if k == a || k == b }.sort
+            ENV[a] = "1"; ENV[b] = "1"
+            r << ENV.reject { |k, v| ENV[a] = "changed"; ENV[b] = "changed"; k != a && k != b }.values.sort
+            ENV[a] = "1"; ENV[b] = "1"
+            r << ENV.keep_if { |k, v| ENV[a] = "changed"; true }.equal?(ENV)
+            r << [ENV.delete(a), ENV.delete(b)]
+            r
+            "##,
+    );
+}
+
+/// `getenv` can find a variable for a name `unsetenv` rejects —
+/// Darwin's compares up to the `=` (`"NAME=x"` finds NAME), glibc's
+/// finds `"NAME=x"` in the entry `NAME=x=y` — and then `ENV.delete`
+/// and `ENV[name] = nil` raise `unsetenv`'s EINVAL, as on CRuby.
+/// Live: which of these find something is the platform libc's answer.
+#[test]
+fn env_delete_name_with_equals() {
+    let _g = env_lock();
+    run_test_once_live(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message]; end
+            n = "MONORUBY_ENV_EQ"
+            ENV[n] = "1"
+            r = [
+              t { ENV.delete("#{n}=x") },
+              t { ENV["#{n}=x"] = nil },
+              t { ENV.delete("#{n}=x") { :blk } },
+              ENV[n],
+            ]
+            ENV[n] = "x=y"
+            r << t { ENV.delete("#{n}=x") } << t { ENV.store("#{n}=x", nil) } << ENV[n]
+            ENV.delete(n)
+            r
+            "##,
+    );
+}
+
+/// `ENV.to_h { }` keeps the key and the value the block answered
+/// alive while the key's `#hash` runs — here a collection, then enough
+/// allocation to reuse whatever it freed. Both when the pair Array is
+/// fresh and when the `#hash` empties it, so the value is held by
+/// nothing else.
+#[test]
+fn env_to_h_block_pair_survives_gc_in_hash() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            class EnvToHKey
+              attr_reader :s
+              def initialize(s) = @s = s
+              def hash
+                if @s == "MONORUBY_ENV_TOH"
+                  $pair&.clear
+                  GC.start
+                  $junk = Array.new(3000) { |i| "junk#{i}" }
+                end
+                @s.hash
+              end
+              def eql?(o) = o.is_a?(EnvToHKey) && @s == o.s
+            end
+            check = ->(h) do
+              GC.start
+              [
+                h.find { |k, _| k.s == "MONORUBY_ENV_TOH" }&.last,
+                h.count { |_, v| !(v.is_a?(String) && v.start_with?("fresh-")) },
+              ]
+            end
+            ENV["MONORUBY_ENV_TOH"] = "1"
+            fresh = ENV.to_h { |k, v| [EnvToHKey.new(k), "fresh-" + v] }
+            emptied = ENV.to_h { |k, v| $pair = [EnvToHKey.new(k), "fresh-" + v] }
+            ENV.delete("MONORUBY_ENV_TOH")
+            [check.(fresh), check.(emptied)]
+            "##,
+    );
+}
+
+/// `size` and `empty?` are answered without building anything, and
+/// the enumerators size themselves from the environment.
+#[test]
+fn env_size_and_enumerator_sizes() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            n = ENV.size
+            [
+              n == ENV.keys.size, n == ENV.length, n > 0, ENV.empty?,
+              ENV.each.size == n, ENV.each_pair.size == n, ENV.each_key.size == n,
+              ENV.each_value.size == n, ENV.select.size == n, ENV.reject.size == n,
+              ENV.delete_if.size == n, ENV.keep_if.size == n,
+              ENV.select!.size == n, ENV.reject!.size == n,
+            ]
+            "##,
+    );
+}
+
+// -- ENV is a plain Object extended with Enumerable (#2077) ----------
+
+/// ENV is no Hash: it is an Object whose singleton class has ENV's
+/// own methods and includes Enumerable, and nothing of `Hash`'s.
+#[test]
+fn env_is_an_object_extended_with_enumerable() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; yield; rescue Exception => e; [e.class, e.message.sub(/0x\h+/, "0x")]; end
+            [
+              ENV.class, ENV.is_a?(Hash), Hash === ENV, ENV.is_a?(Enumerable),
+              ENV.instance_of?(Object), ENV.singleton_class.include?(Enumerable),
+              ENV.singleton_class.ancestors.include?(Hash),
+              ENV.singleton_methods.sort,
+              (ENV.methods - Object.new.methods - ENV.singleton_methods - Enumerable.instance_methods).sort,
+              (Enumerable.instance_methods - ENV.methods).sort,
+              %i[compare_by_identity default default= transform_values! dig merge to_proc
+                 fetch_values flatten deconstruct_keys].map { |m| ENV.respond_to?(m) },
+              ENV.method(:map).owner, ENV.method(:each).owner == ENV.singleton_class,
+              ENV.method(:first).owner, ENV.method(:sort).owner,
+              (case ENV when Hash then :hash when Enumerable then :enum end),
+              ENV.frozen?, ENV.instance_variables, ENV == ENV.to_h, ENV == ENV,
+              ENV.eql?(ENV), ENV.equal?(ENV), ENV.hash == ENV.hash,
+              t { ENV.merge({}) }, t { ENV.dig("PATH") }, t { ENV.default },
+              t { ENV.compare_by_identity },
+              t { Hash.instance_method(:size).bind_call(ENV) },
+              t { Marshal.dump(ENV) }, t { Marshal.dump([ENV]) },
+              t { ENV.dup }, t { ENV.clone }, t { ENV.freeze },
+              ENV.to_s, ENV.inspect == ENV.to_h.inspect,
+              Object.instance_method(:inspect).bind_call(ENV).sub(/0x\h+/, "0x"),
+              ObjectSpace.each_object(Hash).any? { |h| h.equal?(ENV) },
+              Ractor.shareable?(ENV),
+              Enumerable.instance_method(:map).bind_call(ENV) { 1 }.sum == ENV.size,
+            ]
+            "##,
+    );
+}
+
+/// Enumerable's methods run over `ENV.each`: the `[name, value]`
+/// pairs of the moment.
+#[test]
+fn env_enumerable_methods() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            k = "MONORUBY_ENV_ENUM"
+            ENV[k] = "1"
+            n = ENV.size
+            r = [
+              ENV.first.class, ENV.first(1).size, ENV.entries.size == n,
+              ENV.find { |a, b| a == k }, ENV.detect { |a, b| a == k }.class,
+              ENV.each_slice(2).first.size, ENV.lazy.map { |a, b| a }.first(1).size,
+              ENV.each.class, ENV.each.size == n, ENV.map.size == n,
+              ENV.each_with_index.size == n, ENV.sort.size == n, ENV.sort.first.class,
+              ENV.min.class, ENV.max(1).class, ENV.zip([1]).first.size,
+              ENV.sum([]).size == n * 2, ENV.filter_map { |a, b| b if a == k },
+              ENV.to_set.size == n, ENV.count { |a, b| a == k }, ENV.count == n,
+              ENV.include?(k), ENV.member?(k), ENV.group_by { |a, b| a == k }[true],
+              ENV.partition { |a, b| a == k }[0],
+              ENV.each_with_object([]) { |(a, b), acc| acc << b if a == k },
+              ENV.inject(0) { |acc, (a, b)| acc + 1 } == n,
+              ENV.min_by { |a, b| a == k ? 0 : 1 }, ENV.max_by { |a, b| a == k ? 1 : 0 },
+              ENV.each_entry.first.class, ENV.reduce { |a, b| a }.size,
+              ENV.to_enum.size == n, ENV.each_pair.with_index.first.flatten.size,
+              ENV.any? { |a, b| a == k }, ENV.none? { |a, b| a == k },
+              ENV.all? { |a, b| a.is_a?(String) }, ENV.one? { |a, b| a == k },
+              ENV.any?, ENV.none?, ENV.tally.class, ENV.uniq.size == n,
+              ENV.find_index { |a, b| a == k } == ENV.keys.index(k),
+              ENV.find_all { |a, b| a == k }, ENV.flat_map { |a, b| a == k ? [b] : [] },
+              ENV.collect { |a, b| a }.size == n, ENV.take_while { true }.size == n,
+              ENV.drop(n - 1).size, ENV.each_cons(n).to_a.size,
+              ENV.reverse_each.first == ENV.to_a.last, ENV.cycle(2).count == 2 * n,
+              ENV.chunk_while { |a, b| true }.to_a.size, ENV.grep(Array).size == n,
+              ENV.compact.class, ENV.minmax.size, ENV.to_a.first.map(&:frozen?),
+              ENV.sort_by { |a, b| a }.size == n,
+            ]
+            ENV.delete(k)
+            r
+            "##,
+    );
+}
+
+/// What takes a Hash takes ENV through `to_hash`, and what takes a
+/// list takes it through `each` (it has no `to_ary`).
+#[test]
+fn env_converts_with_to_hash() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def kw(**k) = k.size
+            n = ENV.size
+            [
+              {}.merge(ENV).size == n, {}.update(ENV).size == n, {}.replace(ENV).size == n,
+              Hash[ENV].size == n, Hash(ENV).size == n, Hash.try_convert(ENV).class,
+              kw(**ENV) == n, {**ENV}.size == n, ({} == ENV), (ENV.to_h == ENV),
+              ENV.respond_to?(:to_hash), ENV.respond_to?(:to_ary),
+              [ENV].flatten.size, Array(ENV).size == n, [*ENV].size == n,
+              system(ENV, "true"), IO.popen(ENV, "echo hi", &:read),
+              ("%{PATH}" % ENV rescue $!.class),
+            ]
+            "##,
+    );
+}
+
+/// `Hash#merge` / `#merge!` / `#update` keep the block's answer and a
+/// non-Hash operand's `to_hash` answer rooted. The block's answer
+/// waited in a Rust local while `aset` ran the key's `hash`, and the
+/// converted Hash was walked while the block and the keys' `hash` ran;
+/// a collection there freed them ("Dead object", or a merge that
+/// silently stopped early).
+#[test]
+fn hash_merge_survives_gc_in_callbacks() {
+    run_test_once(
+        r##"
+            class K
+              attr_reader :i
+              def initialize(i) = @i = i
+              def hash = (GC.start; @i.hash)
+              def eql?(o) = o.is_a?(K) && o.i == @i
+              def inspect = "K#{@i}"
+            end
+            class O
+              def to_hash = {"a#{1}" => "x" * 30, "b#{2}" => "y" * 30, "c#{3}" => "z" * 30}
+            end
+            class OK
+              def to_hash
+                h = {}
+                3.times { |i| h[K.new(i)] = "o#{i}" * 10 }
+                h
+              end
+            end
+            a = {}
+            b = {}
+            3.times { |i| a[K.new(i)] = "a#{i}"; b[K.new(i)] = "b#{i}" }
+            r = []
+            5.times do
+              r << a.merge(b) { |_, x, y| x + y * 10 }
+              h = a.dup
+              h.update(b) { |_, x, y| x + y * 10 }
+              r << h
+              r << {"a1" => 1, "b2" => 2, "c3" => 3}.merge(O.new) { |_, _, y| GC.start; y.size }
+              h = {"a1" => 1, "b2" => 2, "c3" => 3}
+              h.merge!(O.new) { |_, _, y| GC.start; y.size }
+              r << h
+              r << {}.merge(OK.new)
+              h = {}
+              h.update(OK.new)
+              r << h
+            end
+            r.map { |h| h.map { |k, v| [k.inspect, v] } }.uniq
+            "##,
+    );
+}
+
+/// `Hash#values_at` gathers the values in a rooted Array: a value the
+/// default proc made without storing it was held only in a Rust Vec,
+/// and the next key's default proc collected it (its cell then held a
+/// later value).
+#[test]
+fn hash_values_at_survives_gc_in_default_proc() {
+    run_test_once(
+        r##"
+            h = Hash.new { |_, k| GC.start; "v#{k}" * 10 }
+            r = nil
+            5.times { r = h.values_at(1, 2, 3, 4) }
+            [r, h.size]
+            "##,
+    );
+}
+
+/// `Hash.[]` builds its result in a rooted Hash. It used a bare
+/// `HashmapInner`, where the frozen copy of an unfrozen String key is
+/// referenced from nowhere else, and it walked what `to_hash` /
+/// `to_ary` answered without rooting it, while the keys' `hash` and the
+/// elements' `to_ary` ran a collection.
+#[test]
+fn hash_bracket_survives_gc_in_callbacks() {
+    run_test_once(
+        r##"
+            class K
+              attr_reader :i
+              def initialize(i) = @i = i
+              def hash = (GC.start; @i.hash)
+              def eql?(o) = o.is_a?(K) && o.i == @i
+              def inspect = "K#{@i}"
+            end
+            class TH
+              def initialize(i) = @i = i
+              def to_hash
+                h = {}
+                h["key-#{@i}"] = "a" * 10
+                h[K.new(1)] = "b" * 10
+                h["other-#{@i}"] = "c" * 10
+                h[K.new(2)] = "d" * 10
+                h
+              end
+            end
+            class TA
+              def initialize(i) = @i = i
+              def to_ary = [["key-#{@i}", "a" * 10], [K.new(1), "b" * 10], ["other-#{@i}", "c" * 10], [K.new(2), "d" * 10]]
+            end
+            class P
+              def initialize(i) = @i = i
+              def to_ary = (GC.start; ["k#{@i}", "v#{@i}" * 10])
+            end
+            class MyHash < Hash; end
+            r = []
+            5.times do |i|
+              r << Hash["k#{i}", "a", K.new(1), "b", "o#{i}", "c", K.new(2), "d"]
+              r << Hash[TH.new(i)]
+              r << Hash[TA.new(i)]
+              r << Hash[[P.new(1), P.new(2), P.new(3)]]
+              ci = {}.compare_by_identity
+              ci[+"x#{i}"] = 1
+              ci[K.new(5)] = 2
+              ci[+"y#{i}"] = 3
+              ci[K.new(6)] = 4
+              r << Hash[ci]
+              m = MyHash[TA.new(i)]
+              r << [m.class.name, m.size]
+            end
+            r.map { |h| h.is_a?(Hash) ? h.map { |k, v| [k.inspect, v] } : h }
+            "##,
+    );
+}
+
+/// `Hash#invert` builds its result in a rooted Hash: the frozen copy
+/// of an unfrozen String value turned key was referenced only from a
+/// bare `HashmapInner` while the next key's `hash` ran a collection.
+#[test]
+fn hash_invert_survives_gc_in_key_hash() {
+    run_test_once(
+        r##"
+            class K
+              attr_reader :i
+              def initialize(i) = @i = i
+              def hash = (GC.start; @i.hash)
+              def eql?(o) = o.is_a?(K) && o.i == @i
+              def inspect = "K#{@i}"
+            end
+            r = nil
+            5.times { r = {a: "x#{1}", b: "y#{2}", c: K.new(3), d: K.new(4)}.invert }
+            [r.map { |k, v| [k.inspect, v] }, r.keys.map(&:frozen?)]
+            "##,
+    );
+}
+
+/// `Hash#invert` builds its result in a bare map while each new key is
+/// stored without a call, and roots it at the first key that may run
+/// Ruby (#2173). The String keys stored before that are frozen copies
+/// the bare map alone held, so a collection in the declined key's
+/// `hash`, and the allocations after it that would reuse their cells,
+/// must find them in the rooted result. Each round's Strings have
+/// contents of their own: an fstring an earlier result still holds
+/// would keep its copy alive and hide a lost root.
+#[test]
+fn hash_invert_roots_the_native_part_at_the_first_dispatching_key() {
+    run_test_once(
+        r##"
+            class K
+              attr_reader :i
+              def initialize(i) = @i = i
+              def hash = (GC.start; $junk = Array.new(2000) { "junk#{_1}" }; @i.hash)
+              def eql?(o) = o.is_a?(K) && o.i == @i
+              def inspect = "K#{@i}"
+            end
+            [0, 1, 3, 12, 39].map do |at|
+              h = (0...40).to_h { |i| [i, i == at ? K.new(i) : "s#{at}-#{i}"] }
+              r = h.invert
+              [r.keys.map(&:inspect).join(","), r.keys.count(&:frozen?), r.values.sum]
+            end
+            "##,
+    );
+}
+
+/// What the native part of `Hash#invert` stores is what `Hash#[]=`
+/// stores: the fstring of an unfrozen String key, the first of equal
+/// keys with the last value, `0.0` and `-0.0` as one key; and the
+/// result never compares by identity.
+#[test]
+fn hash_invert_keys() {
+    run_test_once(
+        r##"
+            s = "str"
+            h = {a: s, b: "str", c: 1, d: 1, e: :sym, f: 1.5, g: nil, h: true,
+                 i: "x".encode("UTF-16LE"), j: "y".b, k: 0.0, l: -0.0, m: 2**70, n: 2**70}
+            r = h.invert
+            ci = {}.compare_by_identity.tap { |x| x["a"] = 1; x["a".dup] = 2 }
+            [r.to_a.inspect, r.keys.map(&:frozen?), r.keys[0].equal?(s), r.keys[0].equal?(-"str"),
+             r.keys.map { _1.encoding.to_s rescue nil }, r.compare_by_identity?,
+             ci.invert.to_a, ci.invert.compare_by_identity?,
+             {}.invert, {a: 1}.invert, (0...10).to_h { [_1, _1 % 3] }.invert]
+            "##,
+    );
+}
+
+/// `Hash#select` / `#filter` / `#reject` walk a rooted copy of the
+/// receiver's pairs into a rooted result, as CRuby walks a copy of the
+/// receiver. They walked the receiver itself and built the result in a
+/// bare `HashmapInner`: a pair the block replaced or deleted was
+/// referenced from nowhere else, and a collection in a later block call
+/// freed it; a deletion also skipped the next pair, and growth past the
+/// inline form yielded garbage.
+#[test]
+fn hash_select_reject_survive_gc_in_block() {
+    run_test_once(
+        r##"
+            r = []
+            5.times do
+              h = {}
+              6.times { |i| h["k#{i}"] = "v#{i}" * 20 }
+              r << h.select { |k, v| h[k] = v.upcase; GC.start; true }
+              h = {}
+              6.times { |i| h["k#{i}"] = "v#{i}" * 20 }
+              r << h.reject { |k, v| h[k] = v.upcase; GC.start; false }
+              h = {}
+              6.times { |i| h["k#{i}"] = "v#{i}" * 20 }
+              r << h.select { |k, v| h.delete(k); GC.start; true }
+              h = {}
+              6.times { |i| h["k#{i}"] = "v#{i}" * 20 }
+              r << h.reject { |k, v| h.clear; GC.start; false }
+              h = {}.compare_by_identity
+              6.times { |i| h["k#{i}"] = "v#{i}" * 20 }
+              s = h.filter { |k, v| h[k] = v.upcase; GC.start; k != "k3" }
+              r << [s.values, s.compare_by_identity?]
+            end
+            h = {a: 1, b: 2}
+            r << h.select { |k, v| 20.times { |i| h[:"x#{i}"] = i } if k == :a; true }
+            r.uniq
+            "##,
+    );
+}
+
+/// `Hash#<` / `#<=` / `#>` / `#>=` keep what the operand's `to_hash`
+/// answered rooted while the values' `==` runs: a collection there
+/// freed the Hash being walked.
+#[test]
+fn hash_subset_survives_gc_in_value_eq() {
+    run_test_once(
+        r##"
+            class V
+              attr_reader :s
+              def initialize(s) = @s = s
+              def ==(o) = (GC.start; o.is_a?(V) && o.s == @s)
+            end
+            class O2
+              def to_hash = {"a#{1}" => V.new("x" * 30), "b#{2}" => V.new("y" * 30), "c#{3}" => V.new("z"), "e" => 1}
+            end
+            class O3
+              def to_hash = {"a#{1}" => V.new("x" * 30), "b#{2}" => V.new("y" * 30)}
+            end
+            h = {"a1" => V.new("x" * 30), "b2" => V.new("y" * 30), "c3" => V.new("z")}
+            5.times.map { [h < O2.new, h <= O2.new, h > O3.new, h >= O3.new] }.uniq
+            "##,
+    );
+}
+
+/// `ENV.update` / `ENV.replace` keep the pairs of what the operand's
+/// `to_hash` answered rooted while the block and the names' `to_str`
+/// run: a collection there freed them.
+#[test]
+fn env_update_replace_survive_gc_in_callbacks() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            names = %w[MONORUBY_GC_A1 MONORUBY_GC_B2 MONORUBY_GC_C3]
+            class O
+              def to_hash = {"MONORUBY_GC_A#{1}" => "x" * 30, "MONORUBY_GC_B#{2}" => "y" * 30, "MONORUBY_GC_C#{3}" => "z" * 30}
+            end
+            class S
+              def initialize(s) = @s = s
+              def to_str = (GC.start; @s)
+            end
+            class O4
+              def initialize(saved) = @saved = saved
+              def to_hash = @saved.merge(S.new("MONORUBY_GC_A1") => "p" * 10 + "1", S.new("MONORUBY_GC_B2") => "q" * 10 + "2")
+            end
+            names.each { |n| ENV[n] = "0" }
+            5.times { ENV.update(O.new) { |k, old, new| GC.start; new } }
+            r = names.map { |n| ENV[n] }
+            saved = ENV.to_h
+            5.times { ENV.replace(O4.new(saved)) }
+            r << ENV["MONORUBY_GC_A1"] << ENV["MONORUBY_GC_B2"]
+            ENV.replace(saved)
+            names.each { |n| ENV.delete(n) }
+            r
+            "##,
+    );
+}
+
+/// `ENV.slice` keeps the value it read on the temp stack while it
+/// stores it under the given name: a name that is not a String runs
+/// its own `hash` there, and a collection freed the fresh value.
+#[test]
+fn env_slice_survives_gc_in_key_hash() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            class SK
+              def initialize(s) = @s = s
+              def to_str = @s
+              def hash = (GC.start; $junk = Array.new(3000) { |i| "junk#{i}" }; @s.hash)
+              def eql?(o) = o.is_a?(SK) && o.to_str == @s
+            end
+            ENV["MONORUBY_GCE_S"] = "slice-" + "value"
+            r = []
+            5.times do
+              s = ENV.slice(SK.new("MONORUBY_GCE_S"), "MONORUBY_GCE_NONE")
+              r << [s.size, s.values, s.values.map(&:frozen?)]
+            end
+            ENV.delete("MONORUBY_GCE_S")
+            r.uniq
+            "##,
+    );
+}
+
+/// `ENV.update` / `ENV.replace` keep every pair of the operand on the
+/// temp stack until it is stored. The pairs were copied into a Rust
+/// Vec, and a collection in a name's `to_str` or in the block freed
+/// those that nothing else held: all of a `to_hash` answer's, and
+/// those of a Hash that Ruby code emptied meanwhile.
+#[test]
+fn env_update_replace_survive_gc_when_operand_is_emptied() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def junk = ($junk = Array.new(3000) { |i| "junk#{i}" })
+            # A name whose `to_str` collects.
+            class G
+              def initialize(s) = @s = s
+              def to_str = (GC.start; junk; @s)
+            end
+            # A name whose `to_str` empties the Hash it is in (once), and
+            # collects.
+            class EK
+              attr_accessor :h
+              def initialize(s) = @s = s
+              def to_str = (@h&.clear; @h = nil; GC.start; junk; @s)
+            end
+            class TH
+              def initialize(&b) = @b = b
+              def to_hash = @b.call
+            end
+            # Made in a frame that is gone: the Hash alone holds its values.
+            def mk3(k) = {"MONORUBY_GCE_M" + "4" => "new-" + "4", k => "new-" + "3"}.tap { k.h = _1 }
+            def mk7(saved, k) = saved.merge("MONORUBY_GCE_" + "R2" => "w" + "2", k => "v" + "1").tap { k.h = _1 }
+            r = []
+            # A `to_hash` answer while the names' `to_str` collect.
+            ENV.update(TH.new { {G.new("MONORUBY_GCE_U1") => "v" + "1", "MONORUBY_GCE_" + "U2" => "w" + "2"} })
+            r << [ENV["MONORUBY_GCE_U1"], ENV["MONORUBY_GCE_U2"]]
+            ENV.update(TH.new { {G.new("MONORUBY_GCE_U1") => "x" + "1", "MONORUBY_GCE_" + "U2" => "y" + "2"} }) { |_, o, n| o + n }
+            r << [ENV["MONORUBY_GCE_U1"], ENV["MONORUBY_GCE_U2"]]
+            # The last name's `to_str` empties the Hash before the block
+            # runs, or before ENV.replace converts the value.
+            ENV["MONORUBY_GCE_M3"] = "old3"
+            ENV.update(mk3(EK.new("MONORUBY_GCE_M3"))) { |_, o, n| o + n }
+            r << [ENV["MONORUBY_GCE_M3"], ENV["MONORUBY_GCE_M4"]]
+            saved = ENV.to_h
+            ENV.replace(mk7(saved, EK.new("MONORUBY_GCE_R1")))
+            r << [ENV["MONORUBY_GCE_R1"], ENV["MONORUBY_GCE_R2"], ENV.size == saved.size + 2]
+            ENV.replace(saved)
+            # The block empties the Hash at its first pair. CRuby walks the
+            # Hash itself and never reaches the second pair; monoruby walks
+            # a copy of the pairs and stores it. Either way, nothing freed
+            # is read (no variable is set from a reused cell).
+            ENV["MONORUBY_GCE_M1"] = "old1"
+            ENV["MONORUBY_GCE_M2"] = "old2"
+            h = {"MONORUBY_GCE_M" + "1" => "new-" + "1", "MONORUBY_GCE_M" + "2" => "new-" + "2"}
+            ENV.update(h) { |_, o, n| h.clear; GC.start; junk; n }
+            r << [ENV["MONORUBY_GCE_M1"], ["old2", "new-2"].include?(ENV["MONORUBY_GCE_M2"])]
+            r << ENV.keys.grep(/junk/).size
+            %w[U1 U2 M1 M2 M3 M4 R1 R2].each { ENV.delete("MONORUBY_GCE_#{_1}") }
+            r
+            "##,
+    );
+}
+
+/// `ENV.replace` converts and checks each name before its value, as
+/// `env_replace_i` does, and takes the converted name off the list of
+/// variables to remove: a name that answers `to_str` kept the variable
+/// set only to see it removed at the end, and a bad name was reported
+/// after the value's `to_str` had run.
+#[test]
+fn env_replace_converts_each_name_first() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            def t; [:ok, yield]; rescue Exception => e; [e.class, e.message]; end
+            saved = ENV.to_h
+            log = []
+            o = Object.new
+            o.define_singleton_method(:to_str) { log << :key; "MONORUBY_ENV_RPX" }
+            v = Object.new
+            v.define_singleton_method(:to_str) { log << :val; "new" }
+            r = []
+            ENV["MONORUBY_ENV_RPX"] = "old"
+            r << t { ENV.replace(saved.merge(o => "new")); ENV["MONORUBY_ENV_RPX"] }
+            ENV["MONORUBY_ENV_RPX"] = "old"
+            r << t { ENV.replace(saved.merge(o => v)); ENV["MONORUBY_ENV_RPX"] }
+            r << log.dup
+            [["A\0B", v], ["", v], ["A=B", v], ["MONORUBY_ENV_RPY", "a\0b"], [o, "a\0b"], [o, nil]].each do |k, x|
+              log.clear
+              r << [t { ENV.replace(saved.merge(k => x)).equal?(ENV) }, log.dup, ENV["MONORUBY_ENV_RPX"]]
+            end
+            ENV.replace(saved)
+            r << ENV.key?("MONORUBY_ENV_RPX") << ENV.key?("MONORUBY_ENV_RPY")
+            "##,
+    );
+}
+
+/// `Hash#merge` / `#merge!` / `#update` keep the pair being merged on
+/// the temp stack until it is stored. A key's `hash` (or the `to_int`
+/// of what it answers) that empties the operand left the pair
+/// referenced only from Rust locals, and a collection there freed the
+/// value about to be stored or yielded, or the key itself.
+#[test]
+fn hash_merge_survives_gc_when_key_hash_empties_operand() {
+    run_test_once(
+        r##"
+            # `hash` empties the Hash its key was taken from, once, and
+            # collects.
+            class K
+              attr_accessor :o
+              def hash = (o&.clear; self.o = nil; GC.start; $junk = Array.new(200) { [_1] }; 1)
+              def eql?(x) = equal?(x)
+              def inspect = "K"
+            end
+            # `hash` answers an object whose `to_int` does that.
+            class HV
+              def initialize(o) = @o = o
+              def to_int = (@o&.clear; @o = nil; GC.start; $junk = Array.new(200) { [_1] }; 1)
+            end
+            class K2
+              attr_accessor :o
+              def hash = HV.new(o).tap { self.o = nil }
+              def eql?(x) = equal?(x)
+              def inspect = "K2"
+            end
+            class TH
+              def initialize(h) = @h = h
+              def to_hash = @h
+            end
+            # The value is referenced only from the Hash made here.
+            def mk(k) = {k => "v" * 20}.tap { k.o = _1 }
+            # The key is, too: it is made in a frame that is gone.
+            $v = "v" * 20
+            def mk2 = (k = K2.new; {k => $v}.tap { k.o = _1 })
+            def mka = (k = K.new; {[k] => $v}.tap { k.o = _1 })
+            5.times.map do
+              k1 = K.new
+              k2 = K.new
+              [
+                {}.merge(mk(K.new)), {}.merge!(mk(K.new)),
+                {}.merge(mk(K.new)) { |_, x, y| [x, y] },
+                {}.update(mk(K.new)) { |_, x, y| [x, y] },
+                {k1 => 0}.merge(mk(k1)) { |_, x, y| [x, y] },
+                {k2 => 0}.update(mk(k2)) { |_, x, y| [x, y] },
+                {}.merge(TH.new(mk(K.new))), {}.update(TH.new(mk(K.new))),
+                {}.merge(mk2), {}.update(mka), {}.merge(mka) { |_, x, y| [x, y] },
+              ].map(&:inspect)
+            end.uniq
+            "##,
+    );
+}
+
+/// `Hash#invert` keeps the pair being stored on the temp stack: the
+/// new key's `hash` (or the `to_int` of what it answers) that empties
+/// the receiver left it referenced only from Rust locals, and a
+/// collection there freed the old key or the new one.
+#[test]
+fn hash_invert_survives_gc_when_key_hash_empties_receiver() {
+    run_test_once(
+        r##"
+            class K
+              attr_accessor :o
+              def hash = (o&.clear; self.o = nil; GC.start; $junk = Array.new(200) { [_1] }; 1)
+              def eql?(x) = equal?(x)
+              def inspect = "K"
+            end
+            class HV
+              def initialize(o) = @o = o
+              def to_int = (@o&.clear; @o = nil; GC.start; $junk = Array.new(200) { [_1] }; 1)
+            end
+            class K2
+              attr_accessor :o
+              def hash = HV.new(o).tap { self.o = nil }
+              def eql?(x) = equal?(x)
+              def inspect = "K2"
+            end
+            def mk(k) = {"key" * 10 => k}.tap { k.o = _1 }
+            $v = "v" * 20
+            def mk2 = (k = K2.new; {$v => k}.tap { k.o = _1 })
+            def mka = (k = K.new; {$v => [k]}.tap { k.o = _1 })
+            5.times.map { [mk(K.new).invert, mk2.invert, mka.invert].map(&:inspect) }.uniq
+            "##,
+    );
+}
+
+/// `Hash.[]` keeps the pair being stored on the temp stack, whether it
+/// comes from a Hash, a `to_hash` answer, an Array element or a
+/// `to_ary` answer: a key's `hash` (or the `to_int` of what it
+/// answers) that empties that container left the pair referenced
+/// only from Rust locals, and a collection there freed it.
+#[test]
+fn hash_bracket_survives_gc_when_key_hash_empties_source() {
+    run_test_once(
+        r##"
+            class K
+              attr_accessor :o
+              def hash = (o&.clear; self.o = nil; GC.start; $junk = Array.new(200) { [_1] }; 1)
+              def eql?(x) = equal?(x)
+              def inspect = "K"
+            end
+            class HV
+              def initialize(o) = @o = o
+              def to_int = (@o&.clear; @o = nil; GC.start; $junk = Array.new(200) { [_1] }; 1)
+            end
+            class K2
+              attr_accessor :o
+              def hash = HV.new(o).tap { self.o = nil }
+              def eql?(x) = equal?(x)
+              def inspect = "K2"
+            end
+            class TH
+              def initialize(h) = @h = h
+              def to_hash = @h
+            end
+            class TA
+              def initialize(a) = @a = a
+              def to_ary = @a
+            end
+            def mk(k) = {k => "v" * 20}.tap { k.o = _1 }
+            def mkp(k) = [k, "v" * 20].tap { k.o = _1 }
+            $v = "v" * 20
+            def mk2 = (k = K2.new; {k => $v}.tap { k.o = _1 })
+            def mka = (k = K.new; {[k] => $v}.tap { k.o = _1 })
+            def mkp2 = (k = K2.new; [k, $v].tap { k.o = _1 })
+            5.times.map do
+              [
+                Hash[mk(K.new)], Hash[TH.new(mk(K.new))], Hash[[mkp(K.new)]],
+                Hash[TA.new([mkp(K.new)])], Hash[[TA.new(mkp(K.new))]],
+                Hash[mk2], Hash[TH.new(mka)], Hash[[mkp2]],
+              ].map(&:inspect)
+            end.uniq
+            "##,
+    );
+}
+
+/// `Hash#<` / `#<=` / `#>` / `#>=` keep the pair being looked up on
+/// the temp stack: a key's `hash` that empties the Hash being walked
+/// left its value referenced only from a Rust local, and a collection
+/// there freed it before it was compared.
+#[test]
+fn hash_subset_survives_gc_when_key_hash_empties_operand() {
+    run_test_once(
+        r##"
+            class K
+              attr_accessor :o
+              def hash = (o&.clear; self.o = nil; GC.start; $junk = Array.new(200) { [_1] }; 1)
+              def eql?(x) = equal?(x)
+              def inspect = "K"
+            end
+            class TH
+              def initialize(h) = @h = h
+              def to_hash = @h
+            end
+            def mk(k) = {k => "v" * 20}.tap { k.o = _1 }
+            5.times.map do
+              k = K.new
+              sup = {k => "v" * 20, x: 1}
+              [mk(k) <= sup, mk(k) < sup, sup >= mk(k), sup > mk(k), mk(k) <= TH.new(sup)]
+            end.uniq
+            "##,
+    );
+}
+
+/// `Hash#merge` / `#merge!` / `#update`, `#select`, `#reject` and
+/// `ENV.update` keep the Proc that a `&obj` block's `to_proc` answered
+/// on the temp stack. It was referenced only from a Rust `ProcData`,
+/// so a collection in an operand's `to_hash` or a key's `hash`, before
+/// or between the yields, freed it and the frame its block closes
+/// over, and the next yield ran on freed memory.
+#[test]
+fn to_proc_block_survives_gc_in_merge_select_reject() {
+    let _g = env_lock();
+    run_test_once(
+        r##"
+            class K
+              attr_reader :i
+              def initialize(i) = @i = i
+              def hash = (GC.start; $junk = Array.new(3000) { |j| "junk#{j}" }; @i.hash)
+              def eql?(o) = o.is_a?(K) && o.i == @i
+            end
+            class TP
+              def initialize(t) = @t = t
+              def to_proc
+                tag = @t * 3
+                proc { |*a| "#{tag}/#{a.size}" unless tag.start_with?("r") }
+              end
+            end
+            class TH
+              def initialize(h) = @h = h
+              def to_hash = (GC.start; $junk = Array.new(3000) { |j| "junk#{j}" }; @h)
+            end
+            a = {K.new(1) => 1, K.new(2) => 2}
+            b = {K.new(1) => 10, K.new(2) => 20}
+            r = []
+            3.times do |i|
+              r << a.merge(b, &TP.new("m#{i}")).values
+              r << a.dup.merge!(b, &TP.new("b#{i}")).values
+              r << {"k" => 1}.update(TH.new({"k" => 2}), &TP.new("u#{i}"))
+              r << a.select(&TP.new("s#{i}")).values
+              r << a.reject(&TP.new("r#{i}")).values
+              ENV["MONORUBY_GC_TO_PROC"] = "old"
+              ENV.update(TH.new({"MONORUBY_GC_TO_PROC" => "new"}), &TP.new("e#{i}"))
+              r << ENV.delete("MONORUBY_GC_TO_PROC")
+            end
+            r
+            "##,
+    );
+}

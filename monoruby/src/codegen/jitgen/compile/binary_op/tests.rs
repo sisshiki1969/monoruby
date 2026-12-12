@@ -1,0 +1,1248 @@
+use super::{BinaryOp, INTEGER_CLASS, IdentId};
+use crate::bytecodegen::BinOpK;
+use crate::tests::*;
+use crate::{Globals, Value, ast::CmpKind, executor::Executor};
+
+/// The contract of [`BinaryOp`]: the C helper it hands out and the name it
+/// resolves must be the *same* operator.
+///
+/// Both halves are hand-written 11- and 7-arm tables, which is exactly the
+/// shape where a copy-paste slip (`Sub => add_values`) is silent, survives
+/// every type check, and miscompiles. Comparing the helper against a real
+/// `invoke_method` of the name closes that: a table that is wrong but
+/// self-consistent still fails here.
+///
+/// This also covers the arithmetic arms, which have no caller yet —
+/// arithmetic reaches the generic path only at a polymorphic site whose
+/// arm is not float-valued, so the table is checked in full here rather
+/// than only where a benchmark happens to exercise it.
+#[test]
+fn generic_fn_implements_the_operator_it_names() {
+    let mut globals = Globals::new_test();
+    let mut vm = Executor::init(&mut globals, "generic_fn_test").unwrap();
+    let ops: Vec<BinaryOp> = [
+        BinOpK::Add,
+        BinOpK::Sub,
+        BinOpK::Mul,
+        BinOpK::Div,
+        BinOpK::Rem,
+        BinOpK::Exp,
+        BinOpK::BitOr,
+        BinOpK::BitAnd,
+        BinOpK::BitXor,
+        BinOpK::Shl,
+        BinOpK::Shr,
+    ]
+    .into_iter()
+    .map(BinaryOp::Arith)
+    .chain(
+        [
+            CmpKind::Eq,
+            CmpKind::Ne,
+            CmpKind::Lt,
+            CmpKind::Le,
+            CmpKind::Gt,
+            CmpKind::Ge,
+            CmpKind::TEq,
+        ]
+        .into_iter()
+        .map(BinaryOp::Cmp),
+    )
+    .collect();
+    // All three orderings are needed to pin the comparison table down: a
+    // greater-than pair alone cannot tell `<` from `<=` (both false), and
+    // an equal pair alone cannot tell `<` from `>`. Fixnums every operator
+    // here accepts, and none of them zero, so `/` and `%` are defined.
+    for (l, r) in [(6, 3), (3, 3), (3, 6)] {
+        let (lhs, rhs) = (Value::integer(l), Value::integer(r));
+        for &binop in &ops {
+            let name = IdentId::from(binop);
+            let via_helper = (binop.generic_fn())(&mut vm, &mut globals, lhs, rhs, false)
+                .unwrap_or_else(|| panic!("{binop:?} on ({l}, {r}): helper raised"));
+            let via_send = vm
+                .invoke_method(&mut globals, name, false, lhs, &[rhs], None, None)
+                .unwrap_or_else(|| panic!("{binop:?} on ({l}, {r}): send raised"));
+            assert!(
+                Value::test_eq(&globals.store, via_helper, via_send),
+                "{binop:?} on ({l}, {r}): generic_fn gave {}, but sending {} gave {}",
+                via_helper.inspect(&globals.store),
+                name.get_name(),
+                via_send.inspect(&globals.store),
+            );
+        }
+    }
+
+    // Integers alone cannot pin `TEq` down: on Integer `===` *is* an alias
+    // of `==`, so `TEq => cmp_eq_values` would pass everything above. A
+    // receiver where the two genuinely differ is what closes it — `Integer
+    // === 3` is true where `Integer == 3` is false.
+    let klass = globals.store.get_module(INTEGER_CLASS).as_val();
+    let three = Value::integer(3);
+    let teq = BinaryOp::Cmp(CmpKind::TEq);
+    let via_helper = (teq.generic_fn())(&mut vm, &mut globals, klass, three, false).unwrap();
+    assert!(
+        via_helper.as_bool(),
+        "TEq's helper answered `Integer === 3` with {}",
+        via_helper.inspect(&globals.store),
+    );
+}
+
+/// The shape `cmp_dispatch` exists for: an lhs that alternates between a
+/// class with a generator and one without, which the old code answered
+/// with a single-class guard that side-exited on every other execution
+/// (rubykon's `group_id_of(id) == captured.identifier`, 1.8M deopts).
+/// The inlined arm must be the *Integer* one even though the inline
+/// cache holds whichever class arrived last.
+#[test]
+fn cmp_dispatch_alternating_nil_and_integer() {
+    run_test(
+        r#"
+            class T
+              def initialize = (@a = [1, 2, nil, 4])
+              def get(i) = @a[i]
+            end
+            def probe(t, i, x) = t.get(i) == x
+            t = T.new
+            res = []
+            600.times { |i| res << probe(t, i % 4, (i % 4) + 1) }
+            [res.tally.sort_by { |k, _| k.to_s }, probe(t, 2, nil), probe(t, 0, 1)]
+            "#,
+    );
+}
+
+/// Every comparison kind through the dispatch, not just `==`/`!=` (which
+/// take the immediate fast path in the residual arm while the others go
+/// straight to the generic C call).
+#[test]
+fn cmp_dispatch_all_kinds() {
+    run_test(
+        r#"
+            vals = [1, 2.5, 3, 4.5]
+            def lt(a, b) = a < b
+            def le(a, b) = a <= b
+            def gt(a, b) = a > b
+            def ge(a, b) = a >= b
+            def ne(a, b) = a != b
+            res = []
+            600.times do |i|
+              a = vals[i % 4]
+              res << [lt(a, 3), le(a, 3), gt(a, 3), ge(a, 3), ne(a, 3)]
+            end
+            res.uniq.sort_by(&:to_s)
+            "#,
+    );
+}
+
+/// The residual arm must run *any* receiver, including a user class with
+/// its own `==`, and must raise from it exactly as the interpreter does.
+#[test]
+fn cmp_dispatch_residual_runs_user_code() {
+    run_test_once(
+        r#"
+            class Weird
+              def ==(other) = (other == 7 ? (raise ArgumentError, "no") : :weird)
+            end
+            def probe(a, b) = a == b
+            vals = [1, Weird.new]
+            res = []
+            600.times { |i| res << probe(vals[i % 2], 3) }
+            begin
+              probe(Weird.new, 7)
+            rescue ArgumentError => e
+              res << e.message
+            end
+            res.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// The inlined arm is emitted guard-free under the basic-op licence, so a
+/// later `Integer#==` redefinition has to evict the compiled body through
+/// the recorded bop dependency.
+#[test]
+fn cmp_dispatch_bop_redefinition_evicts() {
+    run_test_once(
+        r#"
+            def probe(a, b) = a == b
+            vals = [1, nil]
+            res = []
+            600.times { |i| res << probe(vals[i % 2], 1) }
+            class Integer
+              def ==(other) = :redefined
+            end
+            [res.tally.sort_by { |k, _| k.to_s }, probe(1, 1), probe(nil, 1)]
+            "#,
+    );
+}
+
+/// `opt_eq_cmp`'s inline path answers bit-equality for every immediate,
+/// so a redefinition of any of *their* `==` has to evict the body. Before
+/// the licence check this returned the builtin's answer forever: no side
+/// exit could repair it, because the recompiled body emitted the same
+/// unconditional fast path. One class per run — a redefinition is global
+/// and would mask the others.
+#[test]
+fn opt_eq_respects_redefinition() {
+    for (klass, recv) in [
+        ("Integer", "1"),
+        ("NilClass", "nil"),
+        ("TrueClass", "true"),
+        ("FalseClass", "false"),
+        ("Symbol", ":s"),
+    ] {
+        run_test_once(&format!(
+            r#"
+                def probe(a, b) = a == b
+                def probe_ne(a, b) = a != b
+                vals = [{recv}, 1.5]
+                res = []
+                600.times {{ |i| res << probe(vals[i % 2], {recv}) }}
+                600.times {{ |i| res << probe_ne(vals[i % 2], {recv}) }}
+                class {klass}
+                  def ==(other) = :redefined
+                end
+                [res.tally.size, probe({recv}, {recv}), probe_ne({recv}, {recv})]
+                "#
+        ));
+    }
+}
+
+/// A site the VM marked polymorphic that is one hot class plus a rare
+/// straggler stays on the monomorphic guard — the POLY bit never clears,
+/// so without a share test every such site would pay the dispatch
+/// forever. Correctness is identical either way; this pins the shape.
+#[test]
+fn cmp_dispatch_declines_effectively_monomorphic() {
+    run_test(
+        r#"
+            def probe(a, b) = a == b
+            res = []
+            probe(nil, 1)
+            2000.times { |i| res << probe(i % 3, 1) }
+            [res.tally.sort_by { |k, _| k.to_s }, probe(nil, 1), probe(1, 1)]
+            "#,
+    );
+}
+
+/// An arithmetic site the VM marks polymorphic. `TraceIr::BinOp` now
+/// carries that bit, and a site whose arm is not float-valued now
+/// dispatches on it. Every operand pair here — Integer/Integer,
+/// Float/Integer, Integer/Float, Float/Float, and a Bignum that overflows
+/// the fixnum tag — must come out the same whichever way the site is
+/// lowered, dispatched or guarded.
+#[test]
+fn binop_polymorphic_site_operand_matrix() {
+    run_test(
+        r#"
+            class T
+              def initialize = (@a = [1, 2.5, 3, 4.5, 1 << 70])
+              def get(i) = @a[i]
+            end
+            def probe(t, i, j) = t.get(i) + t.get(j)
+            t = T.new
+            res = []
+            600.times { |n| res << probe(t, n % 5, (n + 1) % 5) }
+            [res.uniq.sort_by(&:to_s), probe(t, 4, 4), probe(t, 1, 3), probe(t, 0, 4)]
+            "#,
+    );
+}
+
+/// The same shape for a comparison, which *does* dispatch: the residual
+/// arm has to handle the Bignum (`guard_class` tests the fixnum tag, so a
+/// Bignum never reaches the inline arm) and the Float/Integer mixes.
+#[test]
+fn cmp_dispatch_operand_matrix() {
+    run_test(
+        r#"
+            class T
+              def initialize = (@a = [1, 2.5, 3, 4.5, 1 << 70])
+              def get(i) = @a[i]
+            end
+            def probe(t, i, j) = t.get(i) < t.get(j)
+            t = T.new
+            res = []
+            600.times { |n| res << probe(t, n % 5, (n + 1) % 5) }
+            [res.tally.sort_by { |k, _| k.to_s }, probe(t, 4, 0), probe(t, 1, 4)]
+            "#,
+    );
+}
+
+/// A *fused* comparison (`if a == b`) at a genuinely alternating
+/// nil/Integer site. The two-arm dispatch cannot serve the fused form,
+/// so `compile_binary` step 3c routes it to the guard-free generic
+/// residual (`opt_eq_cmp`'s bit-equality fast path) instead of the
+/// single-class guard that used to side-exit on every nil (the dewasm
+/// DOOM `prev == key` shape). Every operand mix must answer exactly as
+/// the interpreter does.
+#[test]
+fn fused_cmp_poly_residual() {
+    run_test(
+        r#"
+            def probe(prev, key)
+              if prev == key
+                :hit
+              else
+                :miss
+              end
+            end
+            res = []
+            300.times { |n| res << probe(n % 3 == 0 ? nil : n, 7) }
+            [res.tally.sort_by { |k, _| k.to_s },
+             probe(nil, nil), probe(nil, 7), probe(7, 7), probe(7.0, 7), probe(1 << 70, 7)]
+            "#,
+    );
+}
+
+/// The compile-before-variance half of the same story: the site compiles
+/// while still monomorphic (plain fused Integer compare, class guard),
+/// and only *then* starts seeing nil. The guard's `BecamePolymorphic`
+/// recompiling exit must flip the body to the polymorphic residual after
+/// a few misses — and, healed or not, every answer must match the
+/// interpreter through the transition.
+#[test]
+fn fused_cmp_mono_heals_to_poly() {
+    run_test(
+        r#"
+            def probe(prev, key)
+              if prev == key
+                :hit
+              else
+                :miss
+              end
+            end
+            res = []
+            300.times { |n| res << probe(n, 7) }
+            300.times { |n| res << probe(n % 3 == 0 ? nil : n, 7) }
+            res.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// A fixnum-compiled site that starts seeing Bignums: the binop ICs
+/// record a heap Integer under the `BIGNUM_CLASS` tag, so the first
+/// Bignum operand is a class change — it stamps the POLY byte, feeds
+/// the PMC, and the guard's `BecamePolymorphic` exit heals the site
+/// into the polymorphic treatment (fused: the generic residual;
+/// value-mode: the two-arm dispatch, whose `Integer` arm is the fixnum
+/// tag test and whose residual arm serves the Bignum share) instead of
+/// side-exiting on every heap operand forever. Pins the semantics
+/// through the transition.
+#[test]
+fn mono_cmp_heals_on_bignum_misses() {
+    run_test(
+        r#"
+            def probe(a, b)
+              if a < b
+                :lt
+              else
+                :ge
+              end
+            end
+            res = []
+            300.times { |n| res << probe(n, 100) }
+            big = 1 << 62
+            300.times { |n| res << probe(big + n, 100) }
+            res.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// The fused nil-peel: an alternating nil/Integer receiver at a fused
+/// compare gets a raw-bit nil arm plus the ordinary fused Integer
+/// inline, under both branch polarities (`if` and `unless`), with the
+/// nil == nil, `===`, and Float-argument corners pinned against the
+/// interpreter.
+#[test]
+fn fused_nil_peel_operand_matrix() {
+    run_test(
+        r#"
+            def hit(prev, key)
+              if prev == key then :hit else :miss end
+            end
+            def inv(prev, key)
+              unless prev == key then :ne else :eq end
+            end
+            def teq(prev, key)
+              if prev === key then :hit else :miss end
+            end
+            res = []
+            300.times do |n|
+              v = n % 3 == 0 ? nil : n
+              res << hit(v, 7) << inv(v, 7) << teq(v, 7)
+            end
+            [res.tally.sort_by { |k, _| k.to_s },
+             hit(nil, nil), inv(nil, nil), teq(nil, nil),
+             hit(nil, 7.0), hit(7, 7.0), hit(1 << 70, 7)]
+            "#,
+    );
+}
+
+/// The nil/Integer peel whose Integer arm declines (a String argument
+/// has no inline compare): the peel backs out, flags and all, and the
+/// site takes the ordinary path.
+#[test]
+fn fused_nil_peel_declined_integer_arm() {
+    run_test(
+        r#"
+            def hit(prev, key)
+              if prev == key then :hit else :miss end
+            end
+            res = []
+            300.times do |n|
+              v = n % 3 == 0 ? nil : n
+              res << hit(v, "7")
+            end
+            [res.tally, hit(nil, nil), hit(7, 7)]
+            "#,
+    );
+}
+
+/// The value-mode nil arm: the two-arm dispatch grows a raw-bit nil arm
+/// when the PMC shows a nil share, so `res = (a == b)` at an
+/// alternating site answers nil receivers without the generic helper.
+/// Semantics pinned across the operand mixes.
+#[test]
+fn value_cmp_nil_arm_operand_matrix() {
+    run_test(
+        r#"
+            def probe(a, b) = (a == b)
+            res = []
+            300.times do |n|
+              v = n % 3 == 0 ? nil : n
+              res << probe(v, 7) << probe(v, nil)
+            end
+            [res.tally.sort_by { |k, _| k.to_s }, probe(nil, nil), probe(7, 7.0)]
+            "#,
+    );
+}
+
+/// A site that has only ever seen Bignum receivers compiles to the
+/// generic helper — no inline form exists for a heap Integer, and a
+/// class guard for the representation tag would deopt on every
+/// execution. Both the pure-Bignum and the value-mode mixed shape must
+/// answer exactly as the interpreter.
+#[test]
+fn bignum_mono_cmp_takes_generic() {
+    run_test(
+        r#"
+            big = 1 << 62
+            def probe(a, b) = a < b ? 1 : 0
+            def eq(a, b) = (a == b)
+            r = 0
+            300.times { |n| r += probe(big + n, big) }
+            ok = []
+            300.times { |n| ok << eq(big + (n % 2), big) }
+            [r, ok.tally.sort_by { |k, _| k.to_s }]
+            "#,
+    );
+}
+
+/// The polymorphic residual's `==` fast path answers bit equality for
+/// `nil` under the basic-op licence, so a `NilClass#==` redefinition must
+/// evict it and the site must dispatch the redefined method from then on
+/// — same contract the guard-free inline generators honor.
+#[test]
+fn poly_cmp_respects_nil_eq_redefinition() {
+    // `run_test_once`: the 25× rerun harness would carry the NilClass
+    // redefinition into the warmup of every later iteration. Test-mode
+    // JIT thresholds make the in-script loops warm enough on their own.
+    run_test_once(
+        r#"
+            def probe(prev, key)
+              if prev == key
+                :hit
+              else
+                :miss
+              end
+            end
+            res = []
+            300.times { |n| res << probe(n % 3 == 0 ? nil : n, 7) }
+            class NilClass
+              def ==(other) = true
+            end
+            60.times { |n| res << probe(n % 3 == 0 ? nil : n, 7) }
+            res.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// A loop the compiler only ever sees pass straight through, because the
+/// one instruction in its body is uncached — `Mutex#lock`'s
+/// `until try_lock` is the shape in the wild, and it is the reason both
+/// passes must end the block here rather than one of them widening on.
+///
+/// With both ending it, the analysis records no back-edge, so the loop
+/// head keeps its precise pre-header types and the body compiles to a
+/// deopt: the "loop" becomes the straight-line code it has actually been
+/// observed to be. What this pins is the other half — that the back-edge
+/// still works when it finally *is* taken. The deopt recompiles the
+/// method against a now-warm cache, and the real loop has to produce the
+/// same answers as the interpreter.
+#[test]
+fn uncached_body_loop_compiles_straight_then_loops() {
+    run_test(
+        r#"
+            def probe(a, obj)
+              i = 0
+              until a[i]
+                i = obj + i
+              end
+              i
+            end
+            # Warm it with the body never entered: `obj + i` stays uncached
+            # and `probe` compiles with that block as a deopt.
+            res = []
+            300.times { res << probe([true], nil) }
+            # Now take the back-edge that was never compiled.
+            [res.uniq,
+             probe([false, true], 1),
+             probe([false, false, true], 1),
+             probe([false, false, false, true], 1),
+             probe([true], nil)]
+            "#,
+    );
+}
+
+/// The arm the arithmetic dispatch newly makes live: a site whose
+/// receiver alternates between `Integer` and a class with its own `+`.
+/// The hot class inlines, and everything else takes `add_values`, which
+/// re-dispatches the name — so the user method has to run, and raise
+/// where it raises.
+///
+/// This is the shape the dispatch is *for*. rubykon's arithmetic deopts
+/// look similar in the profile but are not: its `Integer` guard failures
+/// are a Bignum failing the fixnum-tag test, and the JIT does not compile
+/// Bignum arithmetic — deopting there is the intended handling, and the
+/// site is monomorphic anyway.
+///
+/// A Bignum reaching a site that *does* dispatch is handled rather than
+/// exited: it fails the arm's fixnum-tag guard and lands in the residual,
+/// where `add_values` does the BigInt in C. Hence the `1 << 70` below.
+#[test]
+fn binop_dispatch_residual_runs_user_plus() {
+    run_test(
+        r#"
+            class W
+              def initialize(v) = (@v = v)
+              def +(o) = @v + o * 10
+            end
+            def probe(x) = x + 1
+            vals = [1, W.new(2), 3, W.new(4)]
+            res = []
+            600.times { |i| res << probe(vals[i % 4]) }
+            [res.uniq.sort_by(&:to_s), probe(1 << 70), probe(2.5)]
+            "#,
+    );
+}
+
+/// A site polymorphic in the inline cache's terms only — one receiver
+/// class, an argument that varies — takes the receiver-keyed dispatch
+/// (`binary_recv_dispatch`): the observed class calls its method
+/// directly, a receiver the VM never saw lands in the generic helper,
+/// and a redefinition after warmup is caught by the class-version
+/// guard.
+#[test]
+fn binop_arg_varying_site_dispatches_on_receiver() {
+    run_test(
+        r#"
+            def push(a, x) = a << x
+            a = []
+            200.times { |i| push(a, i.odd? ? "s" : :sym) }
+            s = +"str"
+            push(s, "x"); push(s, 33)
+            def plus(a, b) = a + b
+            r = []
+            100.times { |i| r << plus("a", i.odd? ? "b" : "c") }
+            def eq(a, b) = a == b
+            q = []
+            100.times { |i| q << eq([1], i.odd? ? [1] : "no") }
+            [a.size, a[0..3], s, push(1, 3), r.uniq, plus(1, 2), q.uniq]
+            "#,
+    );
+    // A redefinition is global, so this half runs once (the repeated
+    // form would see the redefined operator from its second pass on).
+    run_test_once(
+        r#"
+            def push(a, x) = a << x
+            a = []
+            100.times { |i| push(a, i.odd? ? "s" : :sym) }
+            class Array
+              alias push_orig push
+              def <<(x) = (push_orig(x, :tagged); self)
+            end
+            b = []
+            50.times { |i| push(b, i) }
+            [a.size, b.size, b.last(2)]
+            "#,
+    );
+}
+
+/// Two shapes the arithmetic dispatch declines, both of which still have
+/// to answer correctly: a site whose arms disagree on the kind of result
+/// (`Float` receiver, `Integer` argument — one arm answers a float, the
+/// other a fixnum, so the merge could only box), and one whose argument
+/// class varies (the arm's own argument guard would keep deopting however
+/// the receiver is resolved).
+#[test]
+fn binop_float_site_keeps_its_guard() {
+    run_test(
+        r#"
+            def disagree(x) = x + 1
+            def unstable(x, y) = x + y
+            vals = [1, 2.5, 3, 4.5]
+            a = []
+            b = []
+            600.times do |i|
+              a << disagree(vals[i % 4])
+              b << unstable(vals[i % 4], vals[(i + 1) % 4])
+            end
+            [a.uniq.sort_by(&:to_s), b.uniq.sort_by(&:to_s),
+             disagree(1 << 70), unstable(2.5, 1 << 70)]
+            "#,
+    );
+}
+
+/// The shape the dispatch keeps: every arm answers a float, because the
+/// argument is one, and the argument never varies. This is the case the
+/// earlier "exclude anything involving Float" rule gave up on — it is
+/// worth ~8% — and the receiver alternating is exactly what the dispatch
+/// resolves.
+#[test]
+fn binop_float_arg_site_dispatches() {
+    run_test(
+        r#"
+            def probe(x) = x + 1.5
+            vals = [1, 2.5, 3, 4.5]
+            res = []
+            600.times { |i| res << probe(vals[i % 4]) }
+            [res.uniq.sort_by(&:to_s), probe(1 << 70), probe(-0.0)]
+            "#,
+    );
+}
+
+#[test]
+fn binop_overflow_deopt_dirty_operand() {
+    // Regression: an Add whose lhs is a *dirty* GP resident (a prior
+    // binop result) must not compute in place — the overflow side-exit
+    // re-homes the operand from its register, and an in-place op would
+    // have clobbered it, making the interpreter re-execute the op with
+    // a corrupted operand (silently wrong results).
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def drive
+              res = []
+              a = 3
+              b = 1537228672809129300
+              c = 4611686018427387000
+              j = 0
+              while j < 30
+                res << (a * b) + c + j
+                res << (a * b) - c - j
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+#[test]
+fn binop_imm_overflow_boundaries() {
+    // Immediate-form Add/Sub at the fixnum limits: the folded `add reg, 2k`
+    // must still overflow-deopt exactly where tagged arithmetic does.
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def drive
+              res = []
+              i = 4611686018427387800
+              j = 0
+              while j < 30
+                res << i + 200            # crosses FIXNUM MAX -> bignum via deopt
+                res << i + 103
+                res << (-i) - 300         # crosses FIXNUM MIN
+                res << i - 1
+                i = i + 1
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+#[test]
+fn bignum_alternating_dispatch() {
+    // 64-bit arithmetic through masks: `x` is a fixnum one iteration in
+    // four and a Bignum otherwise, on both sides of `^` / `<<` / `>>`.
+    // Every such site is a two-arm dispatch whose fixnum arm's exits
+    // (argument guard, shift overflow) fall to the generic arm, so the
+    // loop runs in compiled code without a deopt.
+    run_test(
+        r##"
+            m = 0xffff_ffff_ffff_ffff
+            x = 88172645463325252
+            i = 0
+            while i < 300
+              x ^= (x << 13) & m
+              x ^= x >> 7
+              x ^= (x << 17) & m
+              i += 1
+            end
+            x
+        "##,
+    );
+}
+
+#[test]
+fn integer_overflow_recompiles_into_dispatch() {
+    // `1 << sq` never sees a non-fixnum operand, so the interpreter
+    // never marks the site; its overflow (sq >= 62) is an
+    // `IntegerOverflow` exit that stamps the site and recompiles it in
+    // the two-arm form. The same for a fixnum multiply that overflows
+    // on most inputs, a divide by zero and a `-@` overflow neighbour.
+    run_test_with_prelude(
+        r##"
+            res = [bits(200), hash(200)]
+            [0, 3, 1 << 40].each { |d| res << (div(1 << 62, d) rescue :zero) }
+            res
+        "##,
+        r##"
+            def bits(n)
+              total = 0
+              i = 0
+              while i < n
+                b = 1 << (i & 63)
+                total += b
+                i += 1
+              end
+              total
+            end
+            def hash(n)
+              h = 0xcbf29ce484222325 & 0x3fff_ffff_ffff_ffff
+              i = 0
+              while i < n
+                h = ((h ^ (i & 255)) * 0x100000001b3) & 0xffff_ffff_ffff_ffff
+                i += 1
+              end
+              h
+            end
+            def div(a, b)
+              i = 0
+              r = nil
+              while i < 30
+                r = a / b
+                i += 1
+              end
+              r
+            end
+        "##,
+    );
+}
+
+#[test]
+fn dispatch_arm_float_argument_falls_to_generic() {
+    // A receiver alternating Integer / Float with a stable Integer
+    // argument dispatches; a Float that then shows up as the *argument*
+    // misses the Integer arm's guard and takes the generic arm.
+    run_test_with_prelude(
+        r##"
+            res = []
+            xs = [3, 2.5, 7, 1.25]
+            ys = [2, 2, 2, 2, 2.0, 2]
+            40.times { |i| res << add(xs[i % 4], ys[i % 6]) }
+            res
+        "##,
+        r##"
+            def add(a, b) = a + b
+        "##,
+    );
+}
+
+#[test]
+fn dispatch_arm_demoting_fixnum_float_cache() {
+    // hexapdf's `float_equal`: `a - b` with a fixnum `a` and a Float `b`
+    // leaves `a` as `Sf(Fixnum)` (its f64 copy cached beside the stack
+    // value), and the `<` behind it is polymorphic (`abs` is an Integer
+    // when both were). Under fpr pressure (`stress-spill-pool`) the
+    // compare's dispatch arm demotes that cache to make room; the merge
+    // target, declared before the arm, still carries it, so the arm's
+    // bridge has to convert the fixnum again (`S -> Sf(Fixnum)`), where
+    // it used to be an unreachable transition.
+    run_test_with_prelude(
+        r##"
+            r = 0
+            [[1.5, 2.5], [3, 2], [3, 2.5], [3.5, 2], [3, 2], [3, 2.5]].each do |a, b|
+              60.times { r += 1 if float_equal(a, b) }
+            end
+            [[3, 2.5], [3, 2], [3, 2.5]].each do |a, b|
+              60.times { r += 1 if float_equal(a, b) }
+            end
+            r
+        "##,
+        r##"
+            EPS = 1e-6
+            def float_equal(a, b)
+              (a - b).abs < EPS
+            end
+        "##,
+    );
+}
+
+#[test]
+fn int_div_quotient_overflow() {
+    // `FIXNUM_MIN / -1 = 2**62` is the one fixnum quotient outside the
+    // fixnum range: the JIT's tagging shift must deopt there so the
+    // interpreter promotes it, not wrap to `FIXNUM_MIN`.
+    run_test_with_prelude(
+        r##"
+            res = []
+            30.times { res << div(-(1 << 62), -1) << div(-(1 << 62), 1) << div((1 << 62) - 1, -1) << div(-7, 2) }
+            res
+        "##,
+        r##"
+            def div(a, b) = a / b
+        "##,
+    );
+}
+
+#[test]
+fn shr_by_negative_amount_overflow() {
+    // `a >> -k` is a left shift; `k == lzcnt` of the tagged value is the
+    // first amount that overflows the fixnum range.
+    run_test_with_prelude(
+        r##"
+            res = []
+            30.times do
+              res << shr((1 << 62) - 1, -1) << shr(1, -62) << shr(1, -61) << shr(5, -60)
+              res << shr(-1, -62) << shr(-1, -61) << shr(3, -2)
+            end
+            res
+        "##,
+        r##"
+            def shr(a, b) = a >> b
+        "##,
+    );
+}
+
+#[test]
+fn integer_float_compare_exact() {
+    // Integer vs Float compares exactly, even where the fixnum's f64
+    // conversion rounds (|n| > 2**53).
+    run_test_with_prelude(
+        r##"
+            xs = [1, -3, 2**53 + 1, -(2**53) - 1, 2**62 - 1, -(2**62), 2**53, 2**53 - 1]
+            fs = [0.5, 9007199254740992.0, -9007199254740992.0, 4.611686018427388e18, -4.611686018427388e18, Float::NAN, Float::INFINITY]
+            res = []
+            30.times do
+              res = []
+              xs.each { |x| fs.each { |f| res << [lt(x, f), gt(x, f), eq(x, f), cmp(x, f), flt(x, f), br(x, f)] } }
+              fs.each { |f| res << [lit1(f), lit2(f)] }
+            end
+            res
+        "##,
+        r##"
+            def lt(a, b) = a < b
+            def gt(a, b) = a > b
+            def eq(a, b) = a == b
+            def cmp(a, b) = a <=> b
+            def flt(a, b) = b < a
+            def br(a, b) = (a > b) ? 1 : 0
+            def lit1(b) = (2**53 + 1) > b
+            def lit2(b) = b < 9007199254740993
+        "##,
+    );
+}
+
+#[test]
+fn binop_imm_forms() {
+    // Immediate forms and their fallbacks: small consts (folded),
+    // i32-boundary consts (2k just fits / just overflows i32 -> register
+    // fallback), commutative const-lhs Add, and const rhs Sub.
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def drive
+              res = []
+              x = 1000
+              j = 0
+              while j < 30
+                res << x + 1
+                res << x - 7
+                res << 1 + x
+                res << x + 1073741823    # 2k == i32::MAX - 1: folded
+                res << x + 1073741824    # 2k overflows i32: register form
+                res << x - 1073741824
+                res << x + (-5)
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+#[test]
+fn cmp_imm_forms() {
+    // Immediate-form comparisons: bool results and fused compare+branch,
+    // against small and i32-boundary constants (tagged 2k+1 gate).
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def drive
+              res = []
+              x = 500
+              j = 0
+              while j < 40
+                res << (j < 20) << (j <= 20) << (j > 20) << (j >= 20)
+                res << (j == 7) << (j != 7)
+                res << (x < 1073741823) << (x < 1073741824)
+                if j < 25
+                  res << :lo
+                else
+                  res << :hi
+                end
+                if x == 500
+                  res << :eq
+                end
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+#[test]
+fn binop_shared_operand_register() {
+    // `x + x` (and friends): lhs and rhs share one register, so the
+    // result must NOT compute in place there (regression: the in-place
+    // clobber corrupted the rhs read, yielding an untagged even value).
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def drive
+              res = []
+              j = 0
+              while j < 30
+                x = j + 3
+                res << x + x << x * x << x - x << (x + x) + x
+                res << (x == x) << (x < x)
+                big = 4611686018427387000 + j
+                res << big + big
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+#[test]
+fn binop_resident_transfer() {
+    // Binding transfer: `y = x + k` where `x` is a clean live resident
+    // hands x's register to y (no copy); `x` must still read correctly
+    // from its home afterwards, including across an overflow deopt.
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def drive
+              res = []
+              j = 0
+              while j < 30
+                x = j * 3
+                y = x + 1
+                z = x + y
+                w = z - j
+                res << x << y << z << w
+                big = 4611686018427387900 + j
+                p = big + 2
+                q = big + 5
+                res << p << q << big
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+#[test]
+fn fused_cmpbr_bop_redefinition_evicts() {
+    // Regression for the license hole the generator dispatch closed: the
+    // fused compare-and-branch (`while i < n`) used to inline `Integer#<`
+    // WITHOUT recording a bop_dep, so a post-warmup redefinition left the
+    // compiled loop computing the builtin compare. Now the fused form
+    // records the dep like every other spelling and the body is evicted.
+    run_test_once(
+        r##"
+            def count(n)
+              i = 0
+              c = 0
+              while i < n
+                c += 1
+                i += 1
+              end
+              c
+            end
+            a = []
+            40.times { a << count(20) }
+            class Integer
+              def <(other) = false
+            end
+            a << count(20)
+            a
+        "##,
+    );
+}
+
+#[test]
+fn explicit_send_operator_parity() {
+    // The explicit-send spelling fires the same binary generators through
+    // compile_method_call (class-version + receiver guards emitted there).
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def drive
+              res = []
+              j = 0
+              while j < 30
+                res << 1.+(2)
+                res << 5.-(2)
+                res << 3.|(5)
+                res << 4.&(6)
+                res << 7.^(3)
+                res << 2.0./(4)
+                res << 1.==(1)
+                res << 2.0.<(1)
+                res << 2.!=(2)
+                res << 3.>=(3.0)
+                res << 1.===(1)
+                res << 3.7.===(3.7)
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+#[test]
+fn mixed_numeric_pairs() {
+    // Integer-op-Float and Float-op-Integer through the generators: the
+    // arithmetic kinds compute in xmm (the old binop_type mixed collapse,
+    // now explicit per method), comparisons in both value and fused form.
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def m(a, b)
+              [a + b, a - b, a * b, a / b, a < b, a <= b, a == b, a != b, (a > b ? 1 : 0)]
+            end
+            def drive
+              res = []
+              j = 0
+              while j < 30
+                res << m(1, 2.0)
+                res << m(2.0, 1)
+                res << m(3, 4)
+                res << m(2.5, 1.5)
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+#[test]
+fn float_rhs_bitop_is_method_call() {
+    // `1.0 | 2` used to classify as a Float binop (the binop_type mixed
+    // collapse) and reach a per-arch `unreachable!` in the FloatBinOp
+    // lowering. The bitwise generators decline a Float rhs, so the site
+    // takes the ordinary method call and raises NoMethodError like CRuby.
+    run_test_once(
+        r##"
+            r = 0
+            20.times do
+              begin
+                r = 1 | 2
+                1.0 | 2
+              rescue NoMethodError
+                r += 1
+              end
+            end
+            r
+        "##,
+    );
+}
+
+#[test]
+fn case_when_numeric_teq_inline() {
+    // case/when dispatches `===` on the `when` literal (the optimizable
+    // TEq form): Integer#=== is an alias of `==`, Float#=== a distinct
+    // FuncId with the Eq generator — both inline through the fused path.
+    run_test_with_prelude(
+        r##"
+            drive
+        "##,
+        r##"
+            def c(x)
+              case x
+              when 1 then :a
+              when 2.5 then :b
+              when 3 then :c
+              else :d
+              end
+            end
+            def drive
+              res = []
+              j = 0
+              while j < 30
+                res << c(1)
+                res << c(2.5)
+                res << c(3)
+                res << c(:sym)
+                j = j + 1
+              end
+              res
+            end
+        "##,
+    );
+}
+
+/// `Klass === v` / `case … when Klass` with a constant class is an
+/// inline superclass walk (`AsmInst::KindOfConst`): every value shape —
+/// the six immediates, a Bignum, heap builtins, a plain object, a
+/// subclass, an included module, an object with a singleton class, a
+/// `BasicObject` — must answer as CRuby does, for both the fused
+/// (`case`) and the value-producing (`===`) forms.
+#[test]
+fn teq_class_inline_shapes() {
+    run_test(
+        r#"
+            module M; end
+            class A; end
+            class B < A; include M; end
+            class C < B; end
+            class Base < BasicObject; def me = 1; end
+            o = Object.new
+            def o.hi = 1
+            vals = [1, 2**70, 1.5, :sym, nil, true, false, "s", [1], { a: 1 }, 1..2, /re/,
+                    A.new, B.new, C.new, o, Base.new]
+            res = []
+            340.times do |i|
+              v = vals[i % vals.size]
+              res << (case v
+                      when A then :a
+                      when M then :m
+                      when Integer then :int
+                      when Numeric then :num
+                      when Comparable then :cmp
+                      when NilClass then :nil
+                      when TrueClass, FalseClass then :bool
+                      when BasicObject then :basic
+                      else :none
+                      end)
+              res << (String === v) << (Object === v) << (Kernel === v) << (BasicObject === v)
+              res << (A === v) << (M === v) << (Comparable === v) << (Integer === v) << (Float === v)
+            end
+            res.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// The inline assumes `Klass.===` is the builtin `Module#===`; a
+/// singleton `def self.===` defined *after* the site compiled must be
+/// honoured (class-version guard), as must one defined before it. A
+/// module included after compile is found by the walk with no
+/// recompile, because the walk reads the live chain.
+#[test]
+fn teq_class_inline_redefinition() {
+    // `run_test_once`: the script redefines `K.===` and includes a
+    // module part-way, so a second run of the same text would start
+    // from the redefined state (test mode compiles after 5 calls).
+    run_test_once(
+        r#"
+            class K; end
+            class K2 < K; end
+            class Pre; def self.===(v) = v == :pre; end
+            module Late; end
+            class L; end
+            def probe(v) = (case v when K then 1 else 0 end)
+            def probe_pre(v) = (Pre === v)
+            def probe_late(v) = (Late === v)
+            r = []
+            l = L.new
+            60.times do
+              r << probe(K2.new) << probe(1) << probe_pre(:pre) << probe_pre(Pre.new) << probe_late(l)
+            end
+            class K; def self.===(v) = v == :magic; end
+            r << probe(K2.new) << probe(:magic) << probe(1)
+            class L; include Late; end
+            r << probe_late(l) << probe_late(L.new) << probe_late(1)
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// The immediate classes are walked at run time too: a module included
+/// into `Integer` / `NilClass` after the site compiled is found (a
+/// baked answer would survive the class-version salvage, which only
+/// re-checks method resolutions).
+#[test]
+fn teq_class_inline_include_into_immediate() {
+    run_test_once(
+        r#"
+            module Tagged; end
+            def probe(v) = (Tagged === v)
+            r = []
+            40.times { r << probe(1) << probe(nil) << probe(1.5) << probe("s") }
+            class Integer; include Tagged; end
+            class NilClass; include Tagged; end
+            r << probe(1) << probe(2**70) << probe(nil) << probe(1.5) << probe("s")
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// Redefining `Module#===` itself (globally) must route every class
+/// receiver back through the method, including sites already compiled
+/// with the inline.
+#[test]
+fn teq_class_inline_module_teq_redefined() {
+    run_test_once(
+        r#"
+            class G; end
+            def probe(v) = (case v when G then :g when String then :s else :none end)
+            r = []
+            40.times { r << probe(G.new) << probe("x") << probe(3) }
+            class Module
+              alias_method :__orig_teq, :===
+              def ===(v) = v == 3 ? true : __orig_teq(v)
+            end
+            r << probe(3) << probe(G.new) << probe("x")
+            class Module
+              alias_method :===, :__orig_teq
+            end
+            r << probe(3)
+            r
+            "#,
+    );
+}
