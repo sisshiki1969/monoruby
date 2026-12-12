@@ -148,7 +148,7 @@ generic な C 呼び出しの残余に振り分ける（`binary_dispatch`、
 
 ## 7. PMC の記録と profile ダンプ
 
-- **格納**: `CallSiteInfo::pmc: PolyCache`（`globals/store.rs`）。最大
+- **格納**: `CallSiteInfo::pmc: PolyCache`（`globals/store/sites.rs`）。最大
   `PMC_WAYS` = 4 エントリの `PolyCacheEntry { recv, arg, fid, count }` と、
   5 個目以降の観測を数える overflow カウンタ（megamorphic）。キーは
   **MethodCall / UnOp = レシーバのみ、BinOp / Cmp / Index / StoreIndex =
