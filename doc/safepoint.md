@@ -168,7 +168,7 @@ poll でフラグが立っていたら、収集本体に入る**前**に、レ�
 - **VM tier**: entry poll は直前の `fill_nil` で残スロットを nil 詰め済み。JIT のように
   レジスタキャッシュを持たないので、追加退避は基本的に不要(`execute_gc_inner` の
   `write_back` クロージャは VM 経路では空)。
-- **JIT tier**: `gen_write_back`(`jitgen.rs`)が、その poll 地点の抽象状態が示す
+- **JIT tier**: `gen_write_back`(x86-64 は `arch/x86_64/jitgen.rs`)が、その poll 地点の抽象状態が示す
   「レジスタに載っている生きたスロット」をスタックへ書き出す。これにより GC ルート走査
   (`Executor::mark` が `lfp()` のスロットを辿る、`doc/gc.md` §8)がレジスタ値を取りこぼさない。
 

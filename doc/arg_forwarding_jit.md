@@ -48,7 +48,7 @@ kw Hash は次を**除き** Ruby から決して観測されない:
 - フレームが capture される（`binding`、`eval`、外側 proc、zsuper 等）
 
 これは JIT が float を XMM に保持し deopt 時のみ stack へ書き戻す
-**WriteBack**（`codegen/jitgen.rs::gen_write_back_for_deopt`、`doc/jit.md`）と
+**WriteBack**（`codegen/arch/x86_64/jitgen.rs::gen_write_back_for_deopt`、`doc/jit.md`）と
 同型の「遅延実体化（lazy materialization）」問題である。実装はこの観察を
 両ティアで別々に具体化している:
 
@@ -409,7 +409,7 @@ specialization 深度上限を使い切った深い呼び出し位置では成�
 | `codegen/jitgen/compile.rs`（`CheckKwRest`） | 空 Hash 生成の省略 |
 | `codegen/jitgen/asmir.rs` | `SetArgumentsForwarded` / `…Helper` |
 | `arch/{x86_64,aarch64}/compile/…` | 上記の lowering、deopt 実体化 |
-| `codegen/jitgen.rs::gen_write_back_for_deopt` | `virtual_obj` / `forward_kwrest` の実体化 |
+| `codegen/arch/x86_64/jitgen.rs::gen_write_back_for_deopt` | `virtual_obj` / `forward_kwrest` の実体化 |
 | `codegen/runtime/args.rs` | 専用ヘルパ、lazy 規約（マーカー / 解決 / 実体化）、`SmallVec` 化 |
 | `globals.rs`（eval）・`builtins/kernel.rs`（binding） | マーカーの強制実体化 |
 

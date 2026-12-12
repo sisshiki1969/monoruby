@@ -474,7 +474,8 @@ impl Codegen {
     /// any) appends an unconditional branch to that basic block at the end.
     /// Every `AsmInst` and side exit lowers, so aarch64 never bails out of JIT
     /// compilation. (aarch64 half of the per-arch `gen_asm` the shared
-    /// `gen_machine_code` driver calls; the x86 half is in `asmir.rs`.)
+    /// `gen_machine_code` driver calls; the x86 half is in
+    /// `arch/x86_64/compile/mod.rs`.)
     pub(in crate::codegen::jitgen) fn gen_asm(
         &mut self,
         ir: AsmIr,
