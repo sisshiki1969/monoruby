@@ -682,23 +682,6 @@ impl CallSiteInfo {
         self.recv.is_self() || self.bypass_visibility
     }
 
-    ///
-    /// whether a block (or a block argument) is given
-    ///
-    /// - Some(true): a block is given
-    /// - Some(false): no block is given
-    /// - None: statically unknown
-    ///
-    pub fn block_given(&self) -> Option<bool> {
-        if self.block_fid.is_some() {
-            Some(true)
-        } else if self.block_arg.is_some() {
-            None
-        } else {
-            Some(false)
-        }
-    }
-
     pub fn block_handler(&self, lfp: Lfp) -> Option<BlockHandler> {
         if let Some(block_fid) = self.block_fid {
             let bh = BlockHandler::from_caller(block_fid);
@@ -895,5 +878,50 @@ mod tests {
         assert!(!plain.has_splat());
         assert!(!plain.has_hash_splat());
         assert!(!plain.kw_may_exists());
+    }
+
+    ///
+    /// The dump helpers (`--features emit-bc` / `dump-traceir`) render
+    /// every shape of const site and call site.
+    ///
+    #[test]
+    fn const_and_call_sites_format_their_operands() {
+        let mut globals = Globals::new_test();
+        globals
+            .run(
+                r#"
+                module SitesA; module SitesB; C = 1; end; end
+                SitesA::SitesB::C
+                ::SitesA
+                m = SitesA
+                m::SitesB
+                def sm(*a, k: 0, **kw, &b) = [a, k, kw, b]
+                pr = proc {}
+                sm(1, *[2], k: 3, **{z: 4}, &pr)
+                sm(**{}, k: 1)
+                sm { 5 }
+                "#,
+                std::path::Path::new("test.rb"),
+            )
+            .expect("run");
+        let consts: Vec<String> = globals
+            .store
+            .constsite_info
+            .iter()
+            .map(|c| c.format())
+            .collect();
+        assert!(consts.iter().any(|c| c.starts_with("::")), "{consts:?}");
+        assert!(consts.iter().any(|c| c.contains("::")), "{consts:?}");
+        let calls: Vec<String> = globals
+            .store
+            .callsite_info
+            .iter()
+            .map(|c| c.format_args())
+            .collect();
+        assert!(calls.iter().any(|c| c.contains('*')), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains("**")), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains('&')), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains('{')), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains(':')), "{calls:?}");
     }
 }
