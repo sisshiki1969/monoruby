@@ -1429,16 +1429,16 @@ impl<'a> JitContext<'a> {
         } = *callsite;
         // A *legal* Ruby program can call an attr/Struct accessor with
         // extra arguments, keywords, a splat, or a block (raising
-        // ArgumentError — or ignoring the block — at runtime); such sites
-        // must side-exit to the VM, which implements those semantics,
-        // rather than trip the inline lowerings' shape asserts and abort
-        // the whole compile (found via ActiveRecord, whose method_missing
-        // machinery probes attr_reader-named methods with arguments).
-        // Polymorphic sites never get here with such a target: `pic_groups`
-        // drops it with the same check.
-        if !self.accessor_shape_ok(callid, func_id) {
-            return Ok(CompileResult::Deopt);
-        }
+        // ArgumentError — or ignoring the block — at runtime). The inline
+        // lowerings assert the plain shape, so such a site calls the
+        // accessor's wrapper instead, which binds the arguments as the VM
+        // does (found via ActiveRecord, whose method_missing machinery
+        // probes attr_reader-named methods with arguments, and whose
+        // `delegate`-made methods forward `(*args, **kw, &blk)` to attr
+        // readers: those used to deopt on every call). Polymorphic sites
+        // never get here with such a target: `pic_groups` drops it with
+        // the same check.
+        let accessor_inline = self.accessor_shape_ok(callid, func_id);
         // `Foo.new`: emit the whole construction here rather than call the
         // Ruby trampoline. Needs a *proven* receiver class — behind the
         // class-set guard the site only narrowed it to a set, and the
@@ -1466,22 +1466,26 @@ impl<'a> JitContext<'a> {
         // `FuncInfo` binds the arguments. They differ only for a
         // `define_method` proc-method (see the `FuncKind::Proc` arm).
         let (fid, outer_lfp, bind_fid) = match self.store[func_id].kind {
-            FuncKind::AttrReader { ivar_name } if recv_class_proven => {
+            FuncKind::AttrReader { ivar_name } if recv_class_proven && accessor_inline => {
                 return Ok(self.attr_reader(state, ir, callid, recv_class, ivar_name));
             }
-            FuncKind::AttrWriter { ivar_name } if recv_class_proven => {
+            FuncKind::AttrWriter { ivar_name } if recv_class_proven && accessor_inline => {
                 return Ok(self.attr_writer(state, ir, callid, recv_class, ivar_name));
             }
             // Set-guarded: the ivar slot is not knowable here, so call the
             // accessor's wrapper, which looks the name up on the receiver's
             // own class. `pic_groups` keeps accessors out of folded arms so
-            // this stays a cold corner rather than the common case.
+            // this stays a cold corner rather than the common case. Also an
+            // accessor called with an unusual argument shape (see above).
             FuncKind::AttrReader { .. } | FuncKind::AttrWriter { .. } => (func_id, None, func_id),
-            FuncKind::StructReader { slot_index, inline } => {
+            FuncKind::StructReader { slot_index, inline } if accessor_inline => {
                 return Ok(self.struct_slot_reader(state, ir, callid, slot_index, inline));
             }
-            FuncKind::StructWriter { slot_index, inline } => {
+            FuncKind::StructWriter { slot_index, inline } if accessor_inline => {
                 return Ok(self.struct_slot_writer(state, ir, callid, slot_index, inline));
+            }
+            FuncKind::StructReader { .. } | FuncKind::StructWriter { .. } => {
+                (func_id, None, func_id)
             }
             FuncKind::Builtin { .. } => (func_id, None, func_id),
             FuncKind::Proc(proc) => {
