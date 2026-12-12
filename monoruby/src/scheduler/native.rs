@@ -575,7 +575,8 @@ fn prof_thread_label(thread: &Thread) -> String {
 /// Park the current thread `cur` — which holds the GVL — until it is
 /// woken, one of `fds` is ready, or `deadline` passes. Returns whether a
 /// waker moved it out of `state` (as opposed to a timeout or a signal);
-/// the caller re-checks its own condition either way.
+/// the caller re-checks its own condition either way. Only a `deadly`
+/// park with neither fds nor deadline counts towards a deadlock.
 fn park(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -583,8 +584,9 @@ fn park(
     state: ThreadState,
     fds: &[(i32, i16)],
     deadline: Option<Instant>,
+    deadly: bool,
 ) -> Result<bool> {
-    let indefinite = fds.is_empty() && deadline.is_none();
+    let indefinite = deadly && fds.is_empty() && deadline.is_none();
     let is_main = SCHEDULER.with(|s| s.borrow().main == Some(cur));
     let wake_fd = {
         let inner = &mut *cur;
@@ -600,7 +602,7 @@ fn park(
     if is_main {
         publish_main_exec(vm);
     }
-    if indefinite && let Some(err) = check_deadlock(cur, is_main) {
+    if indefinite && let Some(err) = check_deadlock(vm, globals, cur, is_main) {
         let inner = &mut *cur;
         inner.state = ThreadState::Runnable;
         inner.park_indefinite = false;
@@ -686,9 +688,15 @@ fn park(
 /// another thread. If every other live thread is in the same position,
 /// nothing will: "No live threads left. Deadlock?" — an exception of
 /// CRuby's class `fatal` (rescuable by `rescue Exception`) in the main
-/// thread, as CRuby's. Returned to a main
+/// thread, as CRuby's, its message followed by a dump of every thread
+/// ([`deadlock_dump`]). Returned to a main
 /// `cur` to raise in place; queued on main (and main woken) otherwise.
-fn check_deadlock(cur: Thread, is_main: bool) -> Option<MonorubyErr> {
+fn check_deadlock(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    cur: Thread,
+    is_main: bool,
+) -> Option<MonorubyErr> {
     if ignore_deadlock() {
         return None;
     }
@@ -704,10 +712,9 @@ fn check_deadlock(cur: Thread, is_main: bool) -> Option<MonorubyErr> {
     if !all_parked {
         return None;
     }
-    let err = MonorubyErr::new(
-        MonorubyErrKind::Other(FATAL_CLASS),
-        "No live threads left. Deadlock?",
-    );
+    let mut msg = "No live threads left. Deadlock?".to_string();
+    deadlock_dump(vm, globals, cur, &mut msg);
+    let err = MonorubyErr::new(MonorubyErrKind::Other(FATAL_CLASS), msg);
     if is_main {
         return Some(err);
     }
@@ -717,11 +724,91 @@ fn check_deadlock(cur: Thread, is_main: bool) -> Option<MonorubyErr> {
     None
 }
 
-/// `Kernel#sleep` / `Thread.stop` (`scheduler::sleep_woken`).
+/// CRuby's `debug_deadlock_check`, appended to the deadlock message: the
+/// number of live threads and of sleepers (the same, at a deadlock),
+/// then for each live thread, main first, its `inspect`, its control
+/// block, kernel thread and interrupt flag, the threads parked in `#join`
+/// on it, and its backtrace. The addresses are monoruby's own: the
+/// `ThreadInner` stands for CRuby's `rb_thread_t` (so `current:`, `main
+/// thread:` and `depended by:` name the threads by the address their
+/// `rb_thread_t:` line shows), the kernel thread id for its `native:`.
+/// CRuby's ` mutex:N cond:N` for a thread waiting on a Mutex is left out:
+/// the Mutex is Ruby here and the thread just parks.
+///
+/// Every other thread is parked, so its frames hold still while they are
+/// read; `cur` has published itself as parked too (`resume_exec`), but is
+/// the one running, and its frames are read through `vm`.
+fn deadlock_dump(vm: &mut Executor, globals: &mut Globals, cur: Thread, msg: &mut String) {
+    use std::fmt::Write;
+    let (main, threads) = SCHEDULER.with(|s| {
+        let s = s.borrow();
+        let main = s.main;
+        let mut threads: Vec<Thread> = main.into_iter().collect();
+        threads.extend(
+            s.threads
+                .iter()
+                .copied()
+                .filter(|t| Some(*t) != main && !t.is_dead()),
+        );
+        (main, threads)
+    });
+    let addr = |t: Thread| -> usize { &*t as *const ThreadInner as usize };
+    let n = threads.len();
+    let _ = write!(
+        msg,
+        "\n{n} threads, {n} sleeps current:{:#018x} main thread:{:#018x}\n",
+        addr(cur),
+        main.map_or(0, addr)
+    );
+    for t in threads {
+        // `Thread#inspect` is Ruby (builtins/thread.rb), and may be the
+        // program's own: whatever it raises leaves CRuby's own shape.
+        let inspect =
+            match vm.invoke_method_inner(globals, IdentId::INSPECT, t.as_val(), &[], None, None) {
+                Ok(s) => s.to_s(&globals.store),
+                Err(_) => {
+                    vm.discard_error();
+                    format!("#<Thread:{:#018x}>", t.id())
+                }
+            };
+        let _ = write!(
+            msg,
+            "* {inspect}\n   rb_thread_t:{:#018x} native:{:#018x} int:0",
+            addr(t),
+            t.native_tid.unwrap_or(0)
+        );
+        for j in &t.joiners {
+            let _ = write!(msg, "\n    depended by: tb_thread_id:{:#018x}", addr(*j));
+        }
+        let frames = if t == cur {
+            crate::builtins::collect_backtrace(globals, vm.cfp(), 0, None, usize::MAX / 8, true)
+        } else if let Some(exec) = t.resume_exec {
+            // SAFETY: we hold the GVL, and `t` is parked: its executor is
+            // quiescent until it gets the GVL back.
+            let cfp = unsafe { exec.as_ref() }.cfp();
+            crate::builtins::collect_backtrace(globals, cfp, 0, None, usize::MAX / 8, true)
+        } else {
+            vec![]
+        };
+        msg.push_str("\n   ");
+        let lines: Vec<String> = frames.iter().map(|f| f.to_s(&globals.store)).collect();
+        msg.push_str(&lines.join("\n   "));
+        msg.push('\n');
+    }
+}
+
+/// `Kernel#sleep` / `Thread.stop` (`scheduler::sleep_woken`). A
+/// `deadly` wait with no `dur` (`Thread.stop`, and the `Queue` /
+/// `Mutex` / `ConditionVariable` waits built on it) is one the deadlock
+/// check counts: CRuby's `sleep_forever(SLEEP_DEADLOCKABLE)`, whose
+/// thread `Thread#inspect` reports as `sleep_forever`. `Kernel#sleep`
+/// without a duration is not, so a thread waiting in it for a signal
+/// never makes the others a deadlock.
 pub(super) fn sleep(
     vm: &mut Executor,
     globals: &mut Globals,
     dur: Option<Duration>,
+    deadly: bool,
 ) -> Result<(Duration, bool)> {
     ensure_main(vm);
     flush_pending_reports(vm, globals);
@@ -738,7 +825,15 @@ pub(super) fn sleep(
     let start = Instant::now();
     let deadline = dur.and_then(|d| start.checked_add(d));
     let woken = loop {
-        if park(vm, globals, cur, ThreadState::Sleeping, &[], deadline)? {
+        if park(
+            vm,
+            globals,
+            cur,
+            ThreadState::Sleeping,
+            &[],
+            deadline,
+            deadly,
+        )? {
             break true;
         }
         if let Some(dl) = deadline
@@ -822,7 +917,15 @@ pub(super) fn join(
             deadline
         };
         target.joiners.push(cur);
-        let res = park(vm, globals, cur, ThreadState::Joining, &[], park_deadline);
+        let res = park(
+            vm,
+            globals,
+            cur,
+            ThreadState::Joining,
+            &[],
+            park_deadline,
+            true,
+        );
         // Finalization takes the joiners it wakes; a timeout or a signal
         // leaves ours behind.
         target.joiners.retain(|j| *j != cur);
@@ -841,7 +944,15 @@ pub(super) fn wait_fds(
     ensure_main(vm);
     let cur = current();
     deliver_pending_now(vm, globals, cur, true)?;
-    park(vm, globals, cur, ThreadState::IoWaiting, fds, deadline)?;
+    park(
+        vm,
+        globals,
+        cur,
+        ThreadState::IoWaiting,
+        fds,
+        deadline,
+        false,
+    )?;
     deliver_pending_now(vm, globals, cur, true)
 }
 

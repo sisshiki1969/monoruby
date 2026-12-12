@@ -678,7 +678,13 @@ pub(crate) fn sleep_woken(
     globals: &mut Globals,
     dur: Option<Duration>,
 ) -> Result<(Duration, bool)> {
-    native::sleep(vm, globals, dur)
+    native::sleep(vm, globals, dur, false)
+}
+
+/// `Thread.stop`: park until woken, a wait the deadlock check counts
+/// (CRuby's `rb_thread_sleep_deadly`), unlike `Kernel#sleep`'s.
+pub(crate) fn stop(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+    native::sleep(vm, globals, None, true).map(|_| ())
 }
 
 /// Roots the threads `terminate_all` is killing (`Scheduler::terminating`)

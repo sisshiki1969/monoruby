@@ -81,6 +81,7 @@ mod copy_propagation;
 mod count_num2long;
 mod count_num2long_more;
 mod date;
+mod deadlock;
 mod deferred_def;
 mod deferred_unwind;
 mod define_method_arity;

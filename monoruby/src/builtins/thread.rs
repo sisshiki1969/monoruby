@@ -50,6 +50,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func_with(THREAD_CLASS, "join", thread_join, 0, 1, false);
     globals.define_builtin_func(THREAD_CLASS, "value", thread_value, 0);
     globals.define_builtin_func(THREAD_CLASS, "status", thread_status, 0);
+    globals.define_private_builtin_func(THREAD_CLASS, "__status_detail", thread_status_detail, 0);
     // Raw, unsliced form; the public Thread#backtrace /
     // #backtrace_locations (argument slicing, Location wrapping) are
     // Ruby (builtins/thread.rb).
@@ -667,7 +668,7 @@ fn thread_stop(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr)
             "stopping only thread\n\tnote: use sleep to stop forever",
         ));
     }
-    scheduler::sleep(vm, globals, None)?;
+    scheduler::stop(vm, globals)?;
     Ok(Value::nil())
 }
 
@@ -677,7 +678,7 @@ fn thread_stop(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr)
 /// detector to report, not a `ThreadError`.
 #[monoruby_builtin]
 fn thread_park_forever(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
-    scheduler::sleep(vm, globals, None)?;
+    scheduler::stop(vm, globals)?;
     Ok(Value::nil())
 }
 
@@ -929,10 +930,24 @@ fn thread_value(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodeP
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/status.html]
 #[monoruby_builtin]
-fn thread_status(vm: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = Thread::new(lfp.self_val());
+fn thread_status(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(status_value(Thread::new(lfp.self_val()), false))
+}
+
+/// `Thread#__status_detail`: `#status` as `Thread#inspect` words it
+/// (CRuby's `thread_status_name(th, TRUE)`): `"sleep_forever"` for a
+/// thread in a wait only another thread can end and the deadlock check
+/// counts (`Thread.stop`, `#join`, `Queue#pop`, `Mutex#lock`), and
+/// `"dead"` for a finished one.
+#[monoruby_builtin]
+fn thread_status_detail(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(status_value(Thread::new(lfp.self_val()), true))
+}
+
+fn status_value(self_: Thread, detail: bool) -> Value {
     let inner = &*self_;
-    Ok(match inner.state() {
+    match inner.state() {
+        ThreadState::Dead if detail => Value::string_from_str("dead"),
         ThreadState::Dead => {
             if inner.exception.is_some() {
                 Value::nil()
@@ -948,7 +963,14 @@ fn thread_status(vm: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             // reports "sleep" (CRuby: the sleep state wins over
             // to_kill), and so does one whose kill is queued but not
             // yet delivered.
-            Value::string_from_str("sleep")
+            if detail
+                && matches!(inner.state(), ThreadState::Sleeping | ThreadState::Joining)
+                && inner.park_indefinite
+            {
+                Value::string_from_str("sleep_forever")
+            } else {
+                Value::string_from_str("sleep")
+            }
         }
         // Running with the kill delivered — the unrescuable unwind is
         // executing ensure clauses — reports "aborting" (CRuby's
@@ -959,10 +981,9 @@ fn thread_status(vm: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         ThreadState::Created | ThreadState::Runnable => {
             // The current thread reports "run"; queued-but-not-yet-run
             // threads also report "run" (CRuby: runnable == "run").
-            let _ = vm;
             Value::string_from_str("run")
         }
-    })
+    }
 }
 
 ///
@@ -3191,7 +3212,7 @@ mod tests {
         // forever: main's own park entry reports the deadlock.
         run_test_error(
             r#"
-            t = Thread.new { sleep }
+            t = Thread.new { Thread.stop }
             Thread.pass until t.stop?
             t.join
             "#,
@@ -3205,8 +3226,8 @@ mod tests {
         // into main.
         run_test_error(
             r#"
-            Thread.new { sleep }
-            sleep
+            Thread.new { Thread.pass until Thread.main.stop?; Thread.stop }
+            Thread.stop
             "#,
         );
     }
@@ -3966,6 +3987,75 @@ mod tests {
             end
             t.wakeup
             [r, t.value]
+            "#,
+        );
+    }
+
+    #[test]
+    fn deadlock_message_dumps_every_thread() {
+        // #2314: CRuby's `debug_deadlock_check` follows the message with
+        // a dump of every live thread, main first: its inspect, its
+        // control block, the threads joining it and its backtrace.
+        // Addresses and paths differ; the shape must not.
+        run_test_once(
+            r#"
+            t = Thread.new { Thread.stop; :woken }
+            Thread.pass until t.stop?
+            m = begin
+              t.join
+            rescue Exception => e
+              e.message
+            end
+            t.wakeup
+            t.value
+            m.gsub(/0x\h+/, "ADDR").gsub(/\S+:\d+:in /, "in ").gsub(/ \S+:\d+ (sleep\w*)>/, ' \1>')
+            "#,
+        );
+    }
+
+    #[test]
+    fn deadlock_dump_names_mutex_waiters_and_joiners() {
+        run_test_once(
+            r#"
+            m = Thread::Mutex.new
+            m.lock
+            t = Thread.new { m.lock; m.unlock; :t }
+            t2 = Thread.new { t.join; :t2 }
+            Thread.pass until t.stop? && t2.stop?
+            msg = begin
+              t2.join
+            rescue Exception => e
+              e.message
+            end
+            m.unlock
+            [t.value, t2.value]
+            # CRuby adds ` mutex:N cond:N` to a thread waiting on a Mutex.
+            msg.gsub(/ mutex:\d+ cond:\d+/, "").gsub(/0x\h+/, "ADDR").gsub(/\S+:\d+:in /, "in ").gsub(/ \S+:\d+ (sleep\w*)>/, ' \1>').lines
+            "#,
+        );
+    }
+
+    #[test]
+    fn inspect_shows_sleep_forever_and_the_subclass() {
+        // #2477: the detailed status of `Thread#inspect`, and the class's
+        // own name for a subclass; `#status` stays "sleep".
+        run_test_once(
+            r#"
+            class InspectT2477 < Thread; end
+            q = Thread::Queue.new
+            ts = [
+              Thread.new { Thread.stop },
+              Thread.new { sleep },
+              Thread.new { sleep 100 },
+              Thread.new { q.pop },
+              InspectT2477.new { Thread.stop },
+            ]
+            Thread.pass until ts.all?(&:stop?)
+            r = ts.map { |t| [t.inspect[/\A#<\w+/], t.inspect[/ (\w+)>\z/, 1], t.status] }
+            ts.each(&:kill).each(&:join)
+            r << ts[0].inspect[/ (\w+)>\z/, 1]
+            r << Thread.current.inspect[/ (\w+)>\z/, 1]
+            r
             "#,
         );
     }
