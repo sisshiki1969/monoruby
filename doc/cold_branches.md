@@ -44,7 +44,7 @@ Two classifications read the counts:
 
 When a frameless compile fails, `try_frameless_iseq` (and
 `try_frameless_yield`) look at where it failed: the compile records the
-basic block that needed a frame (`frameless_violation_at`). If the callee
+basic block that needed a frame (`FramelessPolicy::violation_at`). If the callee
 has a cold side and that block cannot be reached once the cold edges are
 cut (`reached_when_pruned`), the compile is tried once more with
 `prune_cold_branches` set (`pruning_may_help`). Otherwise there is no
@@ -87,7 +87,7 @@ count both inline, and send the rare side through a stub that goes on to
 the side (`ColdExit::Watch`) until the counts call it cold, and then takes
 the recompile exit. The recompiled unit finds the side cold and compiles
 the callee frameless. The decision is remembered with the failure
-(`frameless_failed` / `frameless_rejected` carry a flag), so every call
+(`frameless_failed` / `FramelessPolicy::rejected` carry a flag), so every call
 site of the callee in the unit watches, not just the first.
 
 Watching is limited to those callees on purpose: watching every

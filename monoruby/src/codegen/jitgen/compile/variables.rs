@@ -216,8 +216,8 @@ impl<'a> JitContext<'a> {
 
     fn assume_ivar_ty(&mut self, class: ClassId, ivarid: IvarId, ty: crate::ivar_ty::IvarTy) {
         let dep = crate::ivar_ty::IvarTyDep { class, ivarid, ty };
-        if !self.ivar_ty_deps.contains(&dep) {
-            self.ivar_ty_deps.push(dep);
+        if !self.deps.ivar_ty_deps.contains(&dep) {
+            self.deps.ivar_ty_deps.push(dep);
         }
     }
 
@@ -358,7 +358,7 @@ impl<'a> JitContext<'a> {
                 let site = &self.store[id];
                 let mut names = site.prefix.clone();
                 names.push(site.name);
-                self.const_fold_cache.push(ConstFoldSite {
+                self.deps.const_fold_cache.push(ConstFoldSite {
                     id,
                     cache: cache.clone(),
                     names,
@@ -430,8 +430,8 @@ impl<'a> JitContext<'a> {
             ir.lit2stack(v, dst);
             state.def_S(dst);
         } else {
-            if !self.singleton_deps.contains(&class) {
-                self.singleton_deps.push(class);
+            if !self.deps.singleton_deps.contains(&class) {
+                self.deps.singleton_deps.push(class);
             }
             self.guard_class_version(state, ir, true);
         }

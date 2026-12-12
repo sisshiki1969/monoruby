@@ -5,6 +5,16 @@
 use super::*;
 use crate::codegen::jitgen::state::{CmpOperands, Guarded, IntRange};
 
+mod cond_fusion;
+mod deps;
+mod frame_cfg;
+mod frameless;
+
+use cond_fusion::CondFusion;
+pub(in crate::codegen) use deps::UnitDeps;
+use frame_cfg::FrameCfg;
+pub(in crate::codegen) use frameless::FramelessPolicy;
+
 ///
 /// Unique identifier for a specialized method / block frame within a
 /// single JIT compilation. Used by [`AsmInst::LoadDynVarSpecialized`] /
@@ -203,7 +213,7 @@ pub(in crate::codegen) struct AsmInfo {
     ///
     /// A framed callee specialized at a call site where it could not be
     /// frameless only because of a branch side that runs rarely: the
-    /// side is watched (`ColdSide::Watch`, `JitContext::frameless_watch`).
+    /// side is watched (`ColdSide::Watch`, `FramelessPolicy::watch`).
     ///
     pub(super) watch_branches: bool,
     ///
@@ -625,7 +635,7 @@ pub(super) struct JitStackFrame {
     /// every frame of a program that never refines anything, which keeps
     /// the emitted code what it was before refinements existed. Recorded
     /// with each compile-time resolution in
-    /// [`JitContext::inline_method_cache`], so the class-version repair
+    /// [`UnitDeps::inline_method_cache`], so the class-version repair
     /// re-asks the question the frame asked (§6.6).
     ///
     refinements: RefinementSetId,
@@ -642,42 +652,9 @@ pub(super) struct JitStackFrame {
     /// Whether this function is a method, a class definition, or a top-level.
     ///
     is_not_block: bool,
-
-    ///
-    /// Loop information.
-    ///
-    /// ### key
-    /// the entry basic block of the loop.
-    ///
-    /// ### value
-    /// liveness and backedge info in the loop head.
-    ///
-    loop_info: indexmap::IndexMap<BasicBlockId, (Liveness, Option<AbstractState>)>,
-    ///
-    /// Stage-C loop adoption: per loop head, the outer-frame slots the
-    /// loop's inlined subtree read as raw f64s — `(stack position,
-    /// slot)`, exported by the back-edge fixpoint's analysis walk
-    /// (whose own context clone would otherwise take the marks to its
-    /// grave). Consumed once by the loop-entry merge.
-    ///
-    loop_outer_reads: HashMap<BasicBlockId, (bool, Vec<(usize, SlotId)>)>,
-    ///
-    /// The loop pins (`gp_alloc::LoopPin`): per innermost loop
-    /// `(loop_start, loop_end)`, the local its blocks keep in the pin
-    /// register. Chosen by the loop-entry merge.
-    ///
-    loop_pins: Vec<(BasicBlockId, BasicBlockId, crate::codegen::jitgen::gp_alloc::PinSlots)>,
-    ///
-    /// Kept-claim surrender per return path (join unification): one entry
-    /// per plain `Ret` this frame compiled, recorded so the caller's
-    /// resume can join the return-path chains and emit, on each path, the
-    /// bridge that reconciles it with the join — including the deferred
-    /// literal writes a surrendered `C` claim owes. `(segment label,
-    /// chain prefix at the return, the returning frame's own state, the
-    /// returned slot, the return's basic block, the elided object the
-    /// returned slot holds)`.
-    ///
-    return_edges: Vec<ReturnEdge>,
+    /// The frame's own walk over its control-flow graph (see
+    /// [`FrameCfg`]).
+    cfg: FrameCfg,
     ///
     /// The frame-global ledger of persistent spill-home ids: one past the
     /// highest id ever issued as a raw-f64 *home* in this frame's file
@@ -705,25 +682,6 @@ pub(super) struct JitStackFrame {
     /// allocator for one.
     ///
     spill_home_ids: std::collections::HashSet<usize>,
-    ///
-    /// Nested loop count.
-    ///
-    loop_count: usize,
-
-    ///
-    /// Map for forward branches.
-    ///
-    branch_map: HashMap<BasicBlockId, BranchEntries>,
-    ///
-    /// Map for target contexts of backward branches.
-    ///
-    /// Loop-entry target state, one `SlotState` per frame of this
-    /// compilation, innermost last — the shape
-    /// [`AbstractState::gen_bridge_all`] bridges every back edge to.
-    /// Outer frames are carried because a block handed out of the unit can
-    /// write their locals, so their modes have to be merged (and written
-    /// back) at the loop head like the innermost frame's.
-    backedge_map: HashMap<BasicBlockId, Vec<FrameRef>>,
     ///
     /// Contexts for returning from this frame.
     ///
@@ -917,16 +875,20 @@ impl JitStackFrame {
         end: BasicBlockId,
         slots: crate::codegen::jitgen::gp_alloc::PinSlots,
     ) {
-        self.loop_pins.retain(|(s, _, _)| *s != start);
+        self.cfg.loop_pins.retain(|(s, _, _)| *s != start);
         if slots.iter().any(Option::is_some) {
-            self.loop_pins.push((start, end, slots));
+            self.cfg.loop_pins.push((start, end, slots));
         }
     }
 
     /// The locals pinned in the loop *bb* belongs to (all `None` outside a
     /// pinned loop).
-    pub(super) fn loop_pin_of(&self, bb: BasicBlockId) -> crate::codegen::jitgen::gp_alloc::PinSlots {
-        self.loop_pins
+    pub(super) fn loop_pin_of(
+        &self,
+        bb: BasicBlockId,
+    ) -> crate::codegen::jitgen::gp_alloc::PinSlots {
+        self.cfg
+            .loop_pins
             .iter()
             .find(|(s, e, _)| *s <= bb && bb <= *e)
             .map(|(_, _, slots)| *slots)
@@ -1008,15 +970,9 @@ impl JitStackFrame {
             refinements,
             given_symbol: None,
             is_not_block,
-            loop_info: indexmap::IndexMap::default(),
-            loop_outer_reads: HashMap::default(),
-            loop_pins: vec![],
-            return_edges: vec![],
+            cfg: FrameCfg::default(),
             spill_home_watermark: 0,
             spill_home_ids: std::collections::HashSet::default(),
-            loop_count: 0,
-            branch_map: HashMap::default(),
-            backedge_map: HashMap::default(),
             return_context: HashMap::default(),
             exit_chains: HashMap::default(),
             stack_offset,
@@ -1046,18 +1002,12 @@ impl JitStackFrame {
             refinements: self.refinements,
             given_symbol: self.given_symbol,
             is_not_block: self.is_not_block,
-            loop_info: indexmap::IndexMap::default(),
-            loop_outer_reads: HashMap::default(),
-            loop_pins: vec![],
-            return_edges: vec![],
+            cfg: FrameCfg::default(),
             // Analysis walks allocate home ids too; starting from the
             // live mark keeps their ids consistent with what codegen
             // will issue, and the clone's bumps die with it.
             spill_home_watermark: self.spill_home_watermark,
             spill_home_ids: self.spill_home_ids.clone(),
-            loop_count: 0,
-            branch_map: HashMap::default(),
-            backedge_map: HashMap::default(),
             return_context: HashMap::default(),
             exit_chains: HashMap::default(),
             stack_offset: self.stack_offset,
@@ -1179,6 +1129,12 @@ pub(crate) struct FlagsNarrow {
 pub(crate) struct JitContext<'a> {
     pub store: &'a Store,
     codegen_mode: bool,
+    /// What the unit assumed, for its invalidation and salvage.
+    pub(in crate::codegen) deps: UnitDeps,
+    /// The frameless-call decisions of this compilation.
+    pub(in crate::codegen) frameless: FramelessPolicy,
+    /// A conditional branch fused into the instruction that feeds it.
+    cond: CondFusion,
     ///
     /// Layer B of the slot liveness tables, per iseq of this compilation
     /// (`slot_analysis::UnitLiveness`): the capture verdicts of the
@@ -1242,52 +1198,6 @@ pub(crate) struct JitContext<'a> {
     /// Const version at compile time.
     ///
     const_version: u64,
-
-    ///
-    /// Inline cache for method calls.
-    ///
-    pub(crate) inline_method_cache: Vec<InlineCacheEntry>,
-
-    ///
-    /// Classes whose proofs this compilation carries across a call on the
-    /// assumption that no instance of them gets a singleton class — see
-    /// [`JitContext::carry_class_proofs_across_call`].
-    ///
-    pub(crate) singleton_deps: Vec<ClassId>,
-    ///
-    /// The ivar type states this compilation relied on (`crate::ivar_ty`):
-    /// typed ivar loads and store-side checks. Filed under the unit's
-    /// class-version word, so a change poisons the unit and salvage
-    /// refuses.
-    ///
-    pub(crate) ivar_ty_deps: Vec<crate::ivar_ty::IvarTyDep>,
-    /// The `is_a?` answers this unit folded (`crate::ancestry`), and the
-    /// method resolutions its inline generators folded on top of the call
-    /// sites' own (`respond_to?`'s question about *another* name). Both
-    /// are written by generators that hold a shared `JitContext`, hence
-    /// the cells; the latter joins `inline_method_cache` when the unit is
-    /// finished. A generator that pushed and then declined leaves its
-    /// entry behind: a conservative extra question for the salvage, never
-    /// a wrong answer.
-    pub(crate) ancestry_deps: std::cell::RefCell<Vec<crate::ancestry::AncestryDep>>,
-    pub(crate) inline_cache_extra: std::cell::RefCell<Vec<InlineCacheEntry>>,
-
-    ///
-    /// Every constant this compilation folded (root body and inlined
-    /// specialized children alike), recorded for const-version salvage —
-    /// see [`crate::globals::ConstSalvageMap`].
-    ///
-    pub(crate) const_fold_cache: Vec<ConstFoldSite>,
-
-    ///
-    /// The `(class, operator)` basic-op invariants this body inlined *without*
-    /// a runtime guard — integer/float arithmetic, comparisons, and constant
-    /// folds. The emitted code is correct only while each of them is still the
-    /// builtin, so `set_bop_redefine` uses the recorded set to decide which
-    /// compiled bodies a redefinition actually invalidates (rather than
-    /// throwing away every compiled body in the process).
-    ///
-    pub(crate) bop_deps: Vec<(ClassId, IdentId)>,
     ///
     /// Stack frame for specialized compilation. (iseq, outer_scope, block_iseq)
     ///
@@ -1356,56 +1266,6 @@ pub(crate) struct JitContext<'a> {
     /// dispatch); a generator that can answer uniformly over the whole
     /// set (`kernel_is_a`) folds on it, everyone else keeps ignoring it.
     same_target_classes: Option<Box<[CachedClass]>>,
-    /// The conditional branch consuming the result of the instruction
-    /// being lowered — see [`CondBrSink`].
-    cond_sink: Option<CondBrSink>,
-    /// Condition flags left for the following `CondBr` — see
-    /// [`PendingFlags`]. A `Cell` because the inline generators that set it
-    /// see the context only by shared reference.
-    cond_flags: std::cell::Cell<Option<PendingFlags>>,
-    /// `(pos, depth)` of an optimizable `CondBr` whose branch was already
-    /// emitted at the end of every arm of the dispatch that produced its
-    /// operand (`bind_merge`): the `CondBr` itself then emits nothing.
-    condbr_done: Option<(BcIndex, usize)>,
-    /// Callees whose frameless compile was abandoned in this unit
-    /// (`compile/frameless_call.rs`): not tried frameless again, so a
-    /// callee that is not frameless costs one failed attempt, not one per
-    /// call site and nesting level. The value says whether the other call
-    /// sites of the unit specialize it framed to watch its rare branch
-    /// sides (`JitContext::frameless_watch`).
-    pub(super) frameless_rejected: HashMap<ISeqId, bool>,
-    /// The bytecodes of the frameless bodies compiled so far in the
-    /// frameless chain being built (`FRAMELESS_CHAIN_BUDGET` in
-    /// `compile/frameless_call.rs`).
-    pub(super) frameless_chain_bc: usize,
-    /// Callees whose frameless compile was abandoned while a callee
-    /// beneath them did not fit the chain budget, by the chain's count
-    /// when they were entered: they may still fit in a shorter chain, so
-    /// they are tried again only from a smaller count.
-    pub(super) frameless_budget_rejected: HashMap<ISeqId, usize>,
-    /// How many times a body was refused for the chain budget in this
-    /// compile (`frameless_chain_enter`, `frameless_refused`).
-    pub(super) frameless_budget_hits: usize,
-    /// How many times a body was refused because this unit had already
-    /// abandoned it somewhere else (`frameless_refused`).
-    pub(super) frameless_unit_refusals: usize,
-    /// A frameless body being compiled leaves a branch side its
-    /// interpreter counts call cold (`Bytecode::cold_branch_side`) for the
-    /// interpreter (`AsmInst::ColdBranch`). Set for the second attempt at a
-    /// frameless callee whose first one needed a frame
-    /// (`try_frameless_iseq`): a cold side is mostly where the frame is
-    /// needed (a `Fiber.yield`, a `raise`), and elsewhere an exit would only
-    /// cost.
-    pub(super) prune_cold_branches: bool,
-    /// Where the last frameless compile that was abandoned committed its
-    /// violation, when a basic block did: the callee and the block
-    /// (`try_frameless_iseq` asks whether pruning would cut it off).
-    pub(super) frameless_violation_at: Option<(ISeqId, BasicBlockId)>,
-    /// Set by a frameless attempt that failed (`try_frameless_iseq`)
-    /// when the callee needed its frame only on branch sides that run
-    /// rarely: the call site then specializes it framed, watching them
-    /// (`AsmInfo::watch_branches`). Taken by that frame's creation.
-    pub(super) frameless_watch: bool,
     /// Set by `inline_class_new` for the frameless compile it is about to
     /// start: the callee's `self` is the object just allocated, so its
     /// frame is marked `AsmInfo::self_fresh`. Taken by the frame's
@@ -1428,16 +1288,6 @@ pub(crate) struct JitContext<'a> {
     /// Iseqs whose loops do not hoist type guards onto their entries
     /// (`merge.rs`): a hoisted guard of theirs kept missing.
     pub(in crate::codegen) loop_hoist_disabled: std::rc::Rc<std::collections::HashSet<ISeqId>>,
-    /// The frameless compiles an earlier compilation abandoned
-    /// (`Codegen::frameless_failed`): not tried again.
-    /// A snapshot taken when this compilation began, so that its
-    /// analysis walks and its code generation pass make the same frameless
-    /// calls; what this compilation finds goes to
-    /// `frameless_new_failures` and joins the set once it is over.
-    pub(in crate::codegen) frameless_failed: FramelessFailed,
-    /// See `frameless_failed`. Only the code generation pass's list is
-    /// kept; an analysis walk abandons the same compiles.
-    pub(in crate::codegen) frameless_new_failures: Vec<(FramelessSite, bool)>,
     /// The locals whose float stores from an inlined block are not
     /// deferred in this compilation — see [`NoDeferral`].
     pub(in crate::codegen) no_deferral: std::rc::Rc<NoDeferral>,
@@ -1530,30 +1380,15 @@ impl<'a> JitContext<'a> {
             in_set_guarded_arm: false,
             class_version,
             const_version,
-            inline_method_cache: vec![],
-            singleton_deps: vec![],
-            ivar_ty_deps: vec![],
-            ancestry_deps: Default::default(),
-            inline_cache_extra: Default::default(),
-            const_fold_cache: vec![],
-            bop_deps: vec![],
+            deps: UnitDeps::default(),
+            frameless: FramelessPolicy::default(),
+            cond: CondFusion::default(),
             stack_frame,
             next_specialized_id: 0,
             specialized_frame_sizes: HashMap::default(),
             call_site_fpr_saves: HashMap::default(),
             kept_outer_views: vec![],
             same_target_classes: None,
-            cond_sink: None,
-            cond_flags: std::cell::Cell::new(None),
-            condbr_done: None,
-            frameless_rejected: Default::default(),
-            frameless_chain_bc: 0,
-            frameless_budget_rejected: Default::default(),
-            frameless_budget_hits: 0,
-            frameless_unit_refusals: 0,
-            prune_cold_branches: false,
-            frameless_violation_at: None,
-            frameless_watch: false,
             pending_fresh_self: false,
             pending_given_symbol: None,
             pending_class_new_redo: None,
@@ -1561,8 +1396,6 @@ impl<'a> JitContext<'a> {
             widened_outer_log: vec![],
             spec_memo: Default::default(),
             loop_hoist_disabled: Default::default(),
-            frameless_failed: Default::default(),
-            frameless_new_failures: vec![],
             no_deferral: Default::default(),
             deferral_cuts: Default::default(),
             specialized_iseqs: HashMap::default(),
@@ -1582,8 +1415,9 @@ impl<'a> JitContext<'a> {
         let mut ctx = self.analysis_clone();
         let frame = ctx.stack_frame.last_mut().unwrap();
         frame.jit_type = JitType::Loop(pc);
-        frame.loop_info = self
+        frame.cfg.loop_info = self
             .current_frame()
+            .cfg
             .loop_info
             .iter()
             .filter(|(head, _)| **head != loop_start)
@@ -1612,13 +1446,11 @@ impl<'a> JitContext<'a> {
             in_set_guarded_arm: false,
             class_version: self.class_version,
             const_version: self.const_version,
-            inline_method_cache: vec![],
-            singleton_deps: vec![],
-            ivar_ty_deps: vec![],
-            ancestry_deps: Default::default(),
-            inline_cache_extra: Default::default(),
-            const_fold_cache: vec![],
-            bop_deps: vec![],
+            // Only the code generation pass records what the unit assumed.
+            deps: UnitDeps::default(),
+            frameless: self.frameless.walk_clone(),
+            // Scoped to one instruction; never live across a context clone.
+            cond: CondFusion::default(),
             stack_frame,
             // The cloned context emits AsmIr only for analysis (it is
             // never codegen'd), so the id counter / size map can stay
@@ -1631,27 +1463,10 @@ impl<'a> JitContext<'a> {
             // Scoped per call around the inline-generator dispatch; never
             // live across a context clone.
             same_target_classes: None,
-            cond_sink: None,
-            cond_flags: std::cell::Cell::new(None),
-            condbr_done: None,
-            // Per walk, like the decisions it records: a walk must make
-            // the same frameless calls the code generation pass will.
-            frameless_rejected: Default::default(),
-            // A walk may start inside a chain; it charges the same bodies
-            // the code generation pass will.
-            frameless_chain_bc: self.frameless_chain_bc,
-            frameless_budget_rejected: Default::default(),
-            frameless_budget_hits: 0,
-            frameless_unit_refusals: 0,
-            prune_cold_branches: self.prune_cold_branches,
-            frameless_violation_at: None,
-            frameless_watch: false,
             pending_fresh_self: false,
             pending_given_symbol: None,
             pending_class_new_redo: None,
             loop_hoist_disabled: self.loop_hoist_disabled.clone(),
-            frameless_failed: self.frameless_failed.clone(),
-            frameless_new_failures: vec![],
             // A walk must place the floats where the code generation
             // pass will. It finds no cuts: only emitted code has them.
             no_deferral: self.no_deferral.clone(),
@@ -2534,6 +2349,7 @@ impl<'a> JitContext<'a> {
         vetoes: (bool, Vec<(usize, SlotId)>),
     ) {
         self.current_frame_mut()
+            .cfg
             .loop_outer_reads
             .insert(entry_bb, vetoes);
     }
@@ -2678,7 +2494,11 @@ impl<'a> JitContext<'a> {
         if !self.codegen_mode() {
             return inits;
         }
-        let Some((poisoned, widened)) = self.current_frame_mut().loop_outer_reads.remove(&entry_bb)
+        let Some((poisoned, widened)) = self
+            .current_frame_mut()
+            .cfg
+            .loop_outer_reads
+            .remove(&entry_bb)
         else {
             return inits;
         };
@@ -3408,20 +3228,12 @@ impl<'a> JitContext<'a> {
             // A function of the frame's iseq, which the chain names: the
             // store does not change under a compilation.
             refinements: _,
-            // Read only through `JitContext::loop_count`, i.e. of the
-            // frame being compiled, which for the whole of a nested
-            // call is the callee's own.
-            loop_count: _,
             // Per-frame compile state of the frame's *own* walk. A
             // nested compile addresses `current_frame_mut()`, which is
             // the callee's frame for the whole call, so none of these
-            // is reachable from one.
-            loop_info: _,
-            loop_outer_reads: _,
-            loop_pins: _,
-            return_edges: _,
-            branch_map: _,
-            backedge_map: _,
+            // is reachable from one (`loop_count` is read only through
+            // `JitContext::loop_count`, i.e. of the frame being compiled).
+            cfg: _,
             call_site_using_fpr: _,
             // Splice bookkeeping (#1185). Unlike the rest of this group
             // a nested compile *can* reach these — a stage-2 splice
@@ -4156,12 +3968,12 @@ impl<'a> JitContext<'a> {
     /// nothing of an enclosing instruction's sink survives into — or leaks
     /// out of — a nested compile.
     pub(super) fn swap_cond_sink(&mut self, sink: Option<CondBrSink>) -> Option<CondBrSink> {
-        std::mem::replace(&mut self.cond_sink, sink)
+        std::mem::replace(&mut self.cond.sink, sink)
     }
 
     /// The installed sink, if it consumes `dst` in the frame being compiled.
     pub(super) fn cond_sink_for(&self, dst: Option<SlotId>) -> Option<CondBrSink> {
-        let sink = self.cond_sink?;
+        let sink = self.cond.sink?;
         (Some(sink.cond) == dst && sink.depth == self.stack_frame_len()).then_some(sink)
     }
 
@@ -4192,7 +4004,7 @@ impl<'a> JitContext<'a> {
         narrow: Option<FlagsNarrow>,
     ) {
         debug_assert_eq!(self.wants_cond_flags(Some(slot)), Some(slot));
-        self.cond_flags.set(Some(PendingFlags {
+        self.cond.flags.set(Some(PendingFlags {
             slot,
             flags,
             depth: self.stack_frame_len(),
@@ -4205,7 +4017,7 @@ impl<'a> JitContext<'a> {
     /// branch narrows the operands' value ranges (`IntRange`) on each side.
     pub(crate) fn set_cond_flags_int_cmp(&self, slot: SlotId, flags: CondFlags, ops: CmpOperands) {
         debug_assert_eq!(self.wants_cond_flags(Some(slot)), Some(slot));
-        self.cond_flags.set(Some(PendingFlags {
+        self.cond.flags.set(Some(PendingFlags {
             slot,
             flags,
             depth: self.stack_frame_len(),
@@ -4245,7 +4057,7 @@ impl<'a> JitContext<'a> {
             target,
             answer,
         };
-        let mut deps = self.ancestry_deps.borrow_mut();
+        let mut deps = self.deps.ancestry_deps.borrow_mut();
         if !deps.contains(&dep) {
             deps.push(dep);
         }
@@ -4290,7 +4102,7 @@ impl<'a> JitContext<'a> {
             super_of: None,
             visibility: None,
         };
-        let mut extra = self.inline_cache_extra.borrow_mut();
+        let mut extra = self.deps.inline_cache_extra.borrow_mut();
         if !extra.contains(&entry) {
             extra.push(entry);
         }
@@ -4303,16 +4115,18 @@ impl<'a> JitContext<'a> {
         slot: SlotId,
     ) -> Option<(CondFlags, Option<FlagsNarrow>, Option<CmpOperands>)> {
         let pending = self
-            .cond_flags
+            .cond
+            .flags
             .get()
             .filter(|p| p.slot == slot && p.depth == self.stack_frame_len())?;
-        self.cond_flags.set(None);
+        self.cond.flags.set(None);
         Some((pending.flags, pending.narrow, pending.int_cmp))
     }
 
     /// Whether flags are pending in the frame being compiled.
     pub(super) fn cond_flags_pending(&self) -> bool {
-        self.cond_flags
+        self.cond
+            .flags
             .get()
             .is_some_and(|p| p.depth == self.stack_frame_len())
     }
@@ -4320,7 +4134,7 @@ impl<'a> JitContext<'a> {
     /// Clear pending flags: a generator that left them and then declined
     /// (its code was rolled back with them).
     pub(super) fn clear_cond_flags(&self) {
-        self.cond_flags.set(None);
+        self.cond.flags.set(None);
     }
 
     /// Forget whatever a producer left for its branch — flags or the per-arm
@@ -4329,18 +4143,18 @@ impl<'a> JitContext<'a> {
     /// after the previous one's branch consumed its results.
     pub(super) fn discard_cond_results(&mut self) {
         self.clear_cond_flags();
-        self.condbr_done = None;
+        self.cond.done = None;
     }
 
     pub(super) fn set_condbr_done(&mut self, pos: BcIndex) {
-        self.condbr_done = Some((pos, self.stack_frame_len()));
+        self.cond.done = Some((pos, self.stack_frame_len()));
     }
 
     /// Whether the `CondBr` at `pos` was already emitted by the dispatch
     /// that produced its operand; consumes the mark.
     pub(super) fn take_condbr_done(&mut self, pos: BcIndex) -> bool {
-        if self.condbr_done == Some((pos, self.stack_frame_len())) {
-            self.condbr_done = None;
+        if self.cond.done == Some((pos, self.stack_frame_len())) {
+            self.cond.done = None;
             true
         } else {
             false
@@ -4349,7 +4163,8 @@ impl<'a> JitContext<'a> {
 
     /// Whether a `CondBr` mark is pending in the frame being compiled.
     pub(super) fn condbr_done_pending(&self) -> bool {
-        self.condbr_done
+        self.cond
+            .done
             .is_some_and(|(_, depth)| depth == self.stack_frame_len())
     }
 
@@ -4485,11 +4300,12 @@ impl<'a> JitContext<'a> {
         &self,
         entry_bb: BasicBlockId,
     ) -> Option<&(Liveness, Option<AbstractState>)> {
-        self.current_frame().loop_info.get(&entry_bb)
+        self.current_frame().cfg.loop_info.get(&entry_bb)
     }
 
     pub(super) fn loop_backedge(&self, entry_bb: BasicBlockId) -> Option<&AbstractState> {
         self.current_frame()
+            .cfg
             .loop_info
             .get(&entry_bb)
             .and_then(|(_, be)| be.as_ref())
@@ -4516,9 +4332,10 @@ impl<'a> JitContext<'a> {
         let frame = self.current_frame_mut();
         let infos = heads
             .into_iter()
-            .filter_map(|head| frame.loop_info.shift_remove(&head).map(|i| (head, i)))
+            .filter_map(|head| frame.cfg.loop_info.shift_remove(&head).map(|i| (head, i)))
             .collect();
         let outer_reads = frame
+            .cfg
             .loop_outer_reads
             .remove(&loop_start)
             .map(|r| (loop_start, r));
@@ -4529,10 +4346,10 @@ impl<'a> JitContext<'a> {
     pub(super) fn restore_loop_infos(&mut self, saved: SavedLoopInfos) {
         let frame = self.current_frame_mut();
         for (head, info) in saved.infos {
-            frame.loop_info.insert(head, info);
+            frame.cfg.loop_info.insert(head, info);
         }
         if let Some((head, r)) = saved.outer_reads {
-            frame.loop_outer_reads.insert(head, r);
+            frame.cfg.loop_outer_reads.insert(head, r);
         }
     }
 
@@ -4543,24 +4360,25 @@ impl<'a> JitContext<'a> {
         backedge: Option<AbstractState>,
     ) {
         self.current_frame_mut()
+            .cfg
             .loop_info
             .insert(entry_bb, (liveness, backedge));
     }
 
     pub(super) fn loop_count(&self) -> usize {
-        self.current_frame().loop_count
+        self.current_frame().cfg.loop_count
     }
 
     pub(super) fn inc_loop_count(&mut self) {
-        self.current_frame_mut().loop_count += 1;
+        self.current_frame_mut().cfg.loop_count += 1;
     }
 
     pub(super) fn dec_loop_count(&mut self) {
-        self.current_frame_mut().loop_count -= 1;
+        self.current_frame_mut().cfg.loop_count -= 1;
     }
 
     pub(super) fn branch_continue(&mut self, bb_begin: BasicBlockId, state: AbstractState) {
-        self.current_frame_mut().branch_map.insert(
+        self.current_frame_mut().cfg.branch_map.insert(
             bb_begin,
             smallvec::smallvec![BranchEntry {
                 src_bb: None,
@@ -4571,15 +4389,15 @@ impl<'a> JitContext<'a> {
     }
 
     pub(super) fn remove_branch(&mut self, bb: BasicBlockId) -> Option<BranchEntries> {
-        self.current_frame_mut().branch_map.remove(&bb)
+        self.current_frame_mut().cfg.branch_map.remove(&bb)
     }
 
     pub(super) fn remove_backedge(&mut self, bb: BasicBlockId) -> Option<Vec<FrameRef>> {
-        self.current_frame_mut().backedge_map.remove(&bb)
+        self.current_frame_mut().cfg.backedge_map.remove(&bb)
     }
 
     pub(super) fn detach_branch_map(&mut self) -> HashMap<BasicBlockId, BranchEntries> {
-        std::mem::take(&mut self.current_frame_mut().branch_map)
+        std::mem::take(&mut self.current_frame_mut().cfg.branch_map)
     }
 
     fn branch(
@@ -4590,6 +4408,7 @@ impl<'a> JitContext<'a> {
         mode: BranchMode,
     ) {
         self.current_frame_mut()
+            .cfg
             .branch_map
             .entry(dest_bb)
             .or_default()
@@ -4664,7 +4483,10 @@ impl<'a> JitContext<'a> {
     pub(super) fn new_backedge(&mut self, target: Vec<FrameRef>, bb_pos: BasicBlockId) {
         #[cfg(feature = "jit-debug")]
         eprintln!("   new_backedge:{bb_pos:?} {target:?}");
-        self.current_frame_mut().backedge_map.insert(bb_pos, target);
+        self.current_frame_mut()
+            .cfg
+            .backedge_map
+            .insert(bb_pos, target);
     }
 
     ///
@@ -4826,7 +4648,7 @@ impl<'a> JitContext<'a> {
         frame: &mut JitStackFrame,
         exits: Option<Vec<FrameRef>>,
     ) -> Option<Vec<FrameRef>> {
-        let edges = std::mem::take(&mut frame.return_edges);
+        let edges = std::mem::take(&mut frame.cfg.return_edges);
         if edges.is_empty() {
             // Only exits come back (`loop { ...; break if done }`): the
             // caller resumes from their join.
@@ -4969,7 +4791,7 @@ impl<'a> JitContext<'a> {
         };
         let chain = state.chain_prefix(pos);
         let inner = state.innermost_clone();
-        self.current_frame_mut().return_edges.push(ReturnEdge {
+        self.current_frame_mut().cfg.return_edges.push(ReturnEdge {
             seg,
             chain,
             inner,

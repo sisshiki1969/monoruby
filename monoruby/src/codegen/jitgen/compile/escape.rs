@@ -886,7 +886,7 @@ impl<'a> JitContext<'a> {
                 // object is still registered, so a redefinition deopts with
                 // it materialized.
                 let (name, fid) = resolved.unwrap();
-                self.inline_method_cache.push(InlineCacheEntry {
+                self.deps.inline_method_cache.push(InlineCacheEntry {
                     recv_class: class,
                     name: Some(name),
                     refinements: self.refinements(),
@@ -1100,7 +1100,7 @@ impl<'a> JitContext<'a> {
         };
         match (plan, summary) {
             (Some(plan), _) => {
-                self.inline_method_cache.push(InlineCacheEntry {
+                self.deps.inline_method_cache.push(InlineCacheEntry {
                     recv_class: class,
                     name: Some(IdentId::_TEQ),
                     refinements: self.refinements(),

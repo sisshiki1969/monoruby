@@ -515,21 +515,21 @@ impl<'a> JitContext<'a> {
     /// Charge *iseq*'s body to the frameless chain it would join
     /// ([`FRAMELESS_CHAIN_BUDGET`]); a call from a framed frame starts a
     /// new chain. `None` when the body does not fit, which is not a
-    /// rejection of the callee (`frameless_rejected`): it may well fit in
+    /// rejection of the callee (`FramelessPolicy::rejected`): it may well fit in
     /// another chain. Otherwise the chain's count before the charge, for a
     /// rollback to restore.
     ///
     fn frameless_chain_enter(&mut self, iseq: ISeqId) -> Option<usize> {
         if self.frameless_chain_len() == 0 {
-            self.frameless_chain_bc = 0;
+            self.frameless.chain_bc = 0;
         }
-        let save = self.frameless_chain_bc;
+        let save = self.frameless.chain_bc;
         let total = save + self.store[iseq].bytecode().len();
         if total > FRAMELESS_CHAIN_BUDGET {
-            self.frameless_budget_hits += 1;
+            self.frameless.budget_hits += 1;
             return None;
         }
-        self.frameless_chain_bc = total;
+        self.frameless.chain_bc = total;
         Some(save)
     }
 
@@ -541,30 +541,31 @@ impl<'a> JitContext<'a> {
         if self.frameless_chain_len() == 0 {
             0
         } else {
-            self.frameless_chain_bc
+            self.frameless.chain_bc
         }
     }
 
     ///
     /// Is *iseq* known not to compile frameless from here? Either this
-    /// unit already abandoned it somewhere (`frameless_rejected`), or its
+    /// unit already abandoned it somewhere (`FramelessPolicy::rejected`), or its
     /// tree did not fit the chain budget from a count no larger than the
-    /// current one (`frameless_budget_rejected`).
+    /// current one (`FramelessPolicy::budget_rejected`).
     ///
     /// Either refusal is counted, for the frameless compile it happens
     /// inside: that one fails with the call it leaves behind, and
     /// `frameless_reject` must know that its failure is second-hand.
     ///
     pub(super) fn frameless_refused(&mut self, iseq: ISeqId) -> bool {
-        if self.frameless_rejected.contains_key(&iseq) {
-            self.frameless_unit_refusals += 1;
+        if self.frameless.rejected.contains_key(&iseq) {
+            self.frameless.unit_refusals += 1;
             true
         } else if self
-            .frameless_budget_rejected
+            .frameless
+            .budget_rejected
             .get(&iseq)
             .is_some_and(|at| self.frameless_chain_entry_bc() >= *at)
         {
-            self.frameless_budget_hits += 1;
+            self.frameless.budget_hits += 1;
             true
         } else {
             false
@@ -582,7 +583,7 @@ impl<'a> JitContext<'a> {
     /// own.
     ///
     /// Any other failure keeps the callee from being tried again in this
-    /// unit (`frameless_rejected`), as it always did. When it is the
+    /// unit (`FramelessPolicy::rejected`), as it always did. When it is the
     /// callee's own at this *site*, it is also remembered for the
     /// compilations to come (`frameless_failed`): a failed attempt
     /// compiles the body, and everything frameless beneath it, only to
@@ -595,12 +596,12 @@ impl<'a> JitContext<'a> {
     ///
     fn frameless_reject(&mut self, site: FramelessSite, entry: FramelessEntry, watch: bool) {
         let iseq = site.1;
-        if self.frameless_budget_hits != entry.budget_hits {
-            self.frameless_budget_rejected.insert(iseq, entry.chain_bc);
+        if self.frameless.budget_hits != entry.budget_hits {
+            self.frameless.budget_rejected.insert(iseq, entry.chain_bc);
         } else {
-            self.frameless_rejected.insert(iseq, watch);
-            if self.frameless_unit_refusals == entry.unit_refusals {
-                self.frameless_new_failures.push((site, watch));
+            self.frameless.rejected.insert(iseq, watch);
+            if self.frameless.unit_refusals == entry.unit_refusals {
+                self.frameless.new_failures.push((site, watch));
             }
         }
     }
@@ -612,8 +613,8 @@ impl<'a> JitContext<'a> {
     fn frameless_entry(&self) -> FramelessEntry {
         FramelessEntry {
             chain_bc: self.frameless_chain_entry_bc(),
-            budget_hits: self.frameless_budget_hits,
-            unit_refusals: self.frameless_unit_refusals,
+            budget_hits: self.frameless.budget_hits,
+            unit_refusals: self.frameless.unit_refusals,
         }
     }
 
@@ -672,30 +673,30 @@ impl<'a> JitContext<'a> {
     ) -> Option<CompileResult> {
         let site = self.frameless_site(state, callid, iseq, Some(recv_class));
         if self.frameless_refused(iseq) {
-            self.frameless_watch = self.frameless_rejected.get(&iseq).copied().unwrap_or(false);
+            self.frameless.watch = self.frameless.rejected.get(&iseq).copied().unwrap_or(false);
             return None;
         }
-        if let Some(&watch) = self.frameless_failed.get(&site) {
-            self.frameless_watch = watch;
+        if let Some(&watch) = self.frameless.failed.get(&site) {
+            self.frameless.watch = watch;
             return None;
         }
         let entry = self.frameless_entry();
         let chain_save = self.frameless_chain_enter(iseq)?;
-        let chain_entered = self.frameless_chain_bc;
+        let chain_entered = self.frameless.chain_bc;
         // The same rollback as `method_call_with_residual`'s.
         let ir_save = ir.save();
         let state_save = state.clone();
         let depth = self.stack_frame_len();
         let unfrozen_save = (self.unfrozen_slots.clone(), self.instr_unfrozen.clone());
         let spec_len = self.specialized_methods_len();
-        let mut prune = self.prune_cold_branches;
+        let mut prune = self.frameless.prune_cold_branches;
         loop {
-            let outer_prune = std::mem::replace(&mut self.prune_cold_branches, prune);
-            self.frameless_violation_at = None;
+            let outer_prune = std::mem::replace(&mut self.frameless.prune_cold_branches, prune);
+            self.frameless.violation_at = None;
             let res = self.specialized_iseq(
                 state, ir, callid, recv_class, func_id, iseq, true, None, true,
             );
-            self.prune_cold_branches = outer_prune;
+            self.frameless.prune_cold_branches = outer_prune;
             if let Ok(res) = res {
                 return Some(res);
             }
@@ -709,16 +710,16 @@ impl<'a> JitContext<'a> {
             *state = state_save.clone();
             (self.unfrozen_slots, self.instr_unfrozen) = unfrozen_save.clone();
             self.discard_cond_results();
-            let violation = self.frameless_violation_at.take();
+            let violation = self.frameless.violation_at.take();
             if !prune && self.pruning_may_help(iseq, violation) {
                 prune = true;
-                self.frameless_chain_bc = chain_entered;
+                self.frameless.chain_bc = chain_entered;
                 continue;
             }
             let watch = self.watch_may_help(iseq, violation);
             self.frameless_reject(site, entry, watch);
-            self.frameless_chain_bc = chain_save;
-            self.frameless_watch = watch;
+            self.frameless.chain_bc = chain_save;
+            self.frameless.watch = watch;
             return None;
         }
     }
@@ -729,7 +730,7 @@ impl<'a> JitContext<'a> {
     /// (`Bytecode::cold_branch_side`) left to the interpreter
     /// (`prune_cold_branches`)? Not when it has no such side, nor when
     /// the block where it needed the frame (*violation*,
-    /// `frameless_violation_at`) is still reached without them.
+    /// `FramelessPolicy::violation_at`) is still reached without them.
     ///
     fn pruning_may_help(&self, iseq: ISeqId, violation: Option<(ISeqId, BasicBlockId)>) -> bool {
         let iseq_info = &self.store[iseq];
@@ -787,24 +788,24 @@ impl<'a> JitContext<'a> {
         iseq: ISeqId,
     ) -> Option<CompileResult> {
         let site = self.frameless_site(state, callid, iseq, None);
-        if self.frameless_refused(iseq) || self.frameless_failed.contains_key(&site) {
+        if self.frameless_refused(iseq) || self.frameless.failed.contains_key(&site) {
             return None;
         }
         let entry = self.frameless_entry();
         let chain_save = self.frameless_chain_enter(iseq)?;
-        let chain_entered = self.frameless_chain_bc;
+        let chain_entered = self.frameless.chain_bc;
         let ir_save = ir.save();
         let state_save = state.clone();
         let depth = self.stack_frame_len();
         let unfrozen_save = (self.unfrozen_slots.clone(), self.instr_unfrozen.clone());
         let spec_len = self.specialized_methods_len();
         // Tried again with cold sides pruned, as `try_frameless_iseq`.
-        let mut prune = self.prune_cold_branches;
+        let mut prune = self.frameless.prune_cold_branches;
         loop {
-            let outer_prune = std::mem::replace(&mut self.prune_cold_branches, prune);
-            self.frameless_violation_at = None;
+            let outer_prune = std::mem::replace(&mut self.frameless.prune_cold_branches, prune);
+            self.frameless.violation_at = None;
             let res = self.compile_yield_frameless(state, ir, callid, block, iseq);
-            self.prune_cold_branches = outer_prune;
+            self.frameless.prune_cold_branches = outer_prune;
             if let Ok(res) = res {
                 return Some(res);
             }
@@ -818,15 +819,15 @@ impl<'a> JitContext<'a> {
             *state = state_save.clone();
             (self.unfrozen_slots, self.instr_unfrozen) = unfrozen_save.clone();
             self.discard_cond_results();
-            let violation = self.frameless_violation_at.take();
+            let violation = self.frameless.violation_at.take();
             if !prune && self.pruning_may_help(iseq, violation) {
                 prune = true;
-                self.frameless_chain_bc = chain_entered;
+                self.frameless.chain_bc = chain_entered;
                 continue;
             }
             // A block is not specialized framed to watch its sides.
             self.frameless_reject(site, entry, false);
-            self.frameless_chain_bc = chain_save;
+            self.frameless.chain_bc = chain_save;
             return None;
         }
     }

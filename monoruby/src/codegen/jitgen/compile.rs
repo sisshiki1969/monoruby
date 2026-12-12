@@ -151,7 +151,7 @@ impl<'a> JitContext<'a> {
             // rest of its body — and the frameless callees inside it — has
             // been compiled for nothing.
             if violated && self.current_frame().frameless {
-                self.frameless_violation_at = Some((self.iseq_id(), bbid));
+                self.frameless.violation_at = Some((self.iseq_id(), bbid));
                 self.discard_frame();
                 return Err(CompileError);
             }
@@ -384,8 +384,8 @@ impl<'a> JitContext<'a> {
         }
         if !kept.is_empty() {
             for class in kept {
-                if !self.singleton_deps.contains(&class) {
-                    self.singleton_deps.push(class);
+                if !self.deps.singleton_deps.contains(&class) {
+                    self.deps.singleton_deps.push(class);
                 }
             }
             self.guard_class_version(state, ir, true);
@@ -2029,7 +2029,7 @@ impl<'a> JitContext<'a> {
     pub(super) fn cold_side(&self, pos: BcIndex) -> Option<ColdSide> {
         let pc = self.iseq().get_pc(pos);
         if self.in_frameless_frame() {
-            if !self.prune_cold_branches {
+            if !self.frameless.prune_cold_branches {
                 return None;
             }
             return pc.cold_branch_side().map(ColdSide::Prune);
@@ -2346,7 +2346,7 @@ impl<'a> JitContext<'a> {
         if func_id.is_none() || func_id != self.store.symbol_to_proc_fid() {
             return false;
         }
-        self.inline_method_cache.push(InlineCacheEntry {
+        self.deps.inline_method_cache.push(InlineCacheEntry {
             recv_class: CachedClass::from_class(SYMBOL_CLASS),
             name: Some(IdentId::TO_PROC),
             refinements: RefinementSetId::EMPTY,
