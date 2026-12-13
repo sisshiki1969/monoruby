@@ -199,9 +199,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin_module_func(kernel_class, "fork", fork, 0);
     globals.define_builtin(
         kernel_class,
-        builtin("trap", crate::builtins::process::signal_trap, 1)
-            .max(2)
-            .module_function(),
+        builtin_sig("trap", crate::builtins::process::SIGNAL_TRAP_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,

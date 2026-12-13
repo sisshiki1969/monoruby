@@ -34,34 +34,38 @@ pub(super) fn init(globals: &mut Globals) {
     // `mode:` / `external_encoding:` and never consumed a `BOM|` mark.
     globals.define_builtin(
         file,
-        builtin("binread", file_binread, 1).max(3).class_method(),
+        builtin_sig("binread", FILE_BINREAD_SIG).class_method(),
     );
 
     // IO class methods that share semantics with File.* class methods.
     // (IO.write / IO.binwrite live in builtins/io.rb.)
     globals.define_builtin(
         IO_CLASS,
-        builtin("binread", file_binread, 1).max(3).class_method(),
+        builtin_sig("binread", FILE_BINREAD_SIG).class_method(),
     );
-    globals.define_builtin_class_func(IO_CLASS, "try_convert", io_try_convert, 1);
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("try_convert", IO_TRY_CONVERT_SIG).class_method(),
+    );
     globals.define_builtin(file, builtin("join", file_join, 0).rest().class_method());
     globals.define_builtin(
         file,
-        builtin("expand_path", file_expand_path, 1)
-            .max(2)
-            .class_method(),
+        builtin_sig("expand_path", FILE_EXPAND_PATH_SIG).class_method(),
     );
     globals.define_builtin(
         file,
-        builtin("dirname", file_dirname, 1).max(2).class_method(),
+        builtin_sig("dirname", FILE_DIRNAME_SIG).class_method(),
     );
     globals.define_builtin(
         file,
-        builtin("basename", file_basename, 1).max(2).class_method(),
+        builtin_sig("basename", FILE_BASENAME_SIG).class_method(),
     );
-    globals.define_builtin_class_func(file, "extname", file_extname, 1);
-    globals.define_builtin_class_func(file, "path", file_path, 1);
-    globals.define_builtin(file, builtin("realpath", realpath, 1).max(2).class_method());
+    globals.define_builtin(
+        file,
+        builtin_sig("extname", FILE_EXTNAME_SIG).class_method(),
+    );
+    globals.define_builtin(file, builtin_sig("path", FILE_PATH_SIG).class_method());
+    globals.define_builtin(file, builtin_sig("realpath", REALPATH_SIG).class_method());
     // `File.new` / `File.open` are `IO.new` / `IO.open` (builtins/io.rb),
     // as in CRuby: allocate + `initialize`. The options arrive as one
     // `**opts` Hash rather than as named keyword slots: those two reach
@@ -75,124 +79,220 @@ pub(super) fn init(globals: &mut Globals) {
             .private(),
     );
 
-    globals.define_builtin_class_func(file, "directory?", directory_, 1);
-    globals.define_builtin_module_func(file_test, "directory?", directory_, 1);
+    globals.define_builtin(
+        file,
+        builtin_sig("directory?", DIRECTORY__SIG).class_method(),
+    );
+    globals.define_builtin(
+        file_test,
+        builtin_sig("directory?", DIRECTORY__SIG).module_function(),
+    );
 
-    globals.define_builtin_class_func(file, "symlink?", symlink_, 1);
-    globals.define_builtin_module_func(file_test, "symlink?", symlink_, 1);
+    globals.define_builtin(file, builtin_sig("symlink?", SYMLINK__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("symlink?", SYMLINK__SIG).module_function(),
+    );
 
-    globals.define_builtin_class_func(file, "exist?", exist, 1);
-    globals.define_builtin_module_func(file_test, "exist?", exist, 1);
+    globals.define_builtin(file, builtin_sig("exist?", EXIST_SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("exist?", EXIST_SIG).module_function(),
+    );
 
-    globals.define_builtin_class_func(file, "file?", file_, 1);
-    globals.define_builtin_module_func(file_test, "file?", file_, 1);
+    globals.define_builtin(file, builtin_sig("file?", FILE__SIG).class_method());
+    globals.define_builtin(file_test, builtin_sig("file?", FILE__SIG).module_function());
 
-    globals.define_builtin_class_func(file, "executable?", executable_, 1);
-    globals.define_builtin_module_func(file_test, "executable?", executable_, 1);
+    globals.define_builtin(
+        file,
+        builtin_sig("executable?", EXECUTABLE__SIG).class_method(),
+    );
+    globals.define_builtin(
+        file_test,
+        builtin_sig("executable?", EXECUTABLE__SIG).module_function(),
+    );
 
-    globals.define_builtin_class_func(file, "readable?", readable_, 1);
-    globals.define_builtin_module_func(file_test, "readable?", readable_, 1);
+    globals.define_builtin(file, builtin_sig("readable?", READABLE__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("readable?", READABLE__SIG).module_function(),
+    );
 
-    globals.define_builtin_class_func(file, "writable?", writable_, 1);
-    globals.define_builtin_module_func(file_test, "writable?", writable_, 1);
+    globals.define_builtin(file, builtin_sig("writable?", WRITABLE__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("writable?", WRITABLE__SIG).module_function(),
+    );
 
     // `*_real?` test with the real uid/gid. In monoruby's typical
     // single-user runtime real == effective, so they delegate to the
     // effective-uid predicates (matches CRuby's result here).
-    globals.define_builtin_class_func(file, "executable_real?", executable_, 1);
-    globals.define_builtin_module_func(file_test, "executable_real?", executable_, 1);
-    globals.define_builtin_class_func(file, "readable_real?", readable_, 1);
-    globals.define_builtin_module_func(file_test, "readable_real?", readable_, 1);
-    globals.define_builtin_class_func(file, "writable_real?", writable_, 1);
-    globals.define_builtin_module_func(file_test, "writable_real?", writable_, 1);
-
-    globals.define_builtin(file, builtin("write", write, 0).rest());
-    globals.define_builtin_func(file, "size", size, 0);
-    globals.define_builtin_func(file, "truncate", file_truncate_instance, 1);
-    globals.define_builtin_func(file, "flock", flock_, 1);
-
-    globals.define_builtin(file, builtin("umask", umask, 0).max(1).class_method());
     globals.define_builtin(
         file,
-        builtin("fnmatch", fnmatch, 2)
-            .max(3)
+        builtin_sig("executable_real?", EXECUTABLE__SIG).class_method(),
+    );
+    globals.define_builtin(
+        file_test,
+        builtin_sig("executable_real?", EXECUTABLE__SIG).module_function(),
+    );
+    globals.define_builtin(
+        file,
+        builtin_sig("readable_real?", READABLE__SIG).class_method(),
+    );
+    globals.define_builtin(
+        file_test,
+        builtin_sig("readable_real?", READABLE__SIG).module_function(),
+    );
+    globals.define_builtin(
+        file,
+        builtin_sig("writable_real?", WRITABLE__SIG).class_method(),
+    );
+    globals.define_builtin(
+        file_test,
+        builtin_sig("writable_real?", WRITABLE__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("write", WRITE_SIG));
+    globals.define_builtin_func(file, "size", size, 0);
+    globals.define_builtin(file, builtin_sig("truncate", FILE_TRUNCATE_INSTANCE_SIG));
+    globals.define_builtin(file, builtin_sig("flock", FLOCK__SIG));
+
+    globals.define_builtin(file, builtin_sig("umask", UMASK_SIG).class_method());
+    globals.define_builtin(
+        file,
+        builtin_sig("fnmatch", FNMATCH_SIG)
             .aliases(&["fnmatch?"])
             .class_method(),
     );
     globals.define_builtin(
         file,
-        builtin("absolute_path", absolute_path, 1)
-            .max(2)
-            .class_method(),
+        builtin_sig("absolute_path", ABSOLUTE_PATH_SIG).class_method(),
     );
-    globals.define_builtin_class_func(file, "absolute_path?", absolute_path_, 1);
-    globals.define_builtin_class_func(file, "split", file_split, 1);
     globals.define_builtin(
         file,
-        builtin("delete", delete, 0)
+        builtin_sig("absolute_path?", ABSOLUTE_PATH__SIG).class_method(),
+    );
+    globals.define_builtin(file, builtin_sig("split", FILE_SPLIT_SIG).class_method());
+    globals.define_builtin(
+        file,
+        builtin_sig("delete", DELETE_SIG)
             .aliases(&["unlink"])
-            .rest()
             .class_method(),
     );
-    globals.define_builtin(file, builtin("chmod", chmod, 0).rest().class_method());
-    globals.define_builtin(file, builtin("lchmod", lchmod, 0).rest().class_method());
-    globals.define_builtin_class_func(file, "symlink", file_symlink, 2);
+    globals.define_builtin(file, builtin_sig("chmod", CHMOD_SIG).class_method());
+    globals.define_builtin(file, builtin_sig("lchmod", LCHMOD_SIG).class_method());
+    globals.define_builtin(
+        file,
+        builtin_sig("symlink", FILE_SYMLINK_SIG).class_method(),
+    );
     // `File.readlines` is `IO.readlines` (builtins/io.rs), inherited.
 
-    globals.define_builtin_class_func(file, "size", file_size, 1);
-    globals.define_builtin_module_func(file_test, "size", file_size, 1);
-
-    globals.define_builtin_class_func(file, "size?", file_size_, 1);
-    globals.define_builtin_module_func(file_test, "size?", file_size_, 1);
-
-    globals.define_builtin_class_func(file, "ftype", ftype, 1);
-
-    globals.define_builtin_class_func(file, "owned?", owned_, 1);
-    globals.define_builtin_module_func(file_test, "owned?", owned_, 1);
-
-    globals.define_builtin_class_func(file, "grpowned?", grpowned_, 1);
-    globals.define_builtin_module_func(file_test, "grpowned?", grpowned_, 1);
-
-    globals.define_builtin_class_func(file, "setuid?", setuid_, 1);
-    globals.define_builtin_module_func(file_test, "setuid?", setuid_, 1);
-
-    globals.define_builtin_class_func(file, "setgid?", setgid_, 1);
-    globals.define_builtin_module_func(file_test, "setgid?", setgid_, 1);
-
-    globals.define_builtin_class_func(file, "sticky?", sticky_, 1);
-    globals.define_builtin_module_func(file_test, "sticky?", sticky_, 1);
-
-    globals.define_builtin_class_func(file, "world_readable?", world_readable_, 1);
-    globals.define_builtin_module_func(file_test, "world_readable?", world_readable_, 1);
-
-    globals.define_builtin_class_func(file, "world_writable?", world_writable_, 1);
-    globals.define_builtin_module_func(file_test, "world_writable?", world_writable_, 1);
-
-    globals.define_builtin_class_func(file, "socket?", socket_, 1);
-    globals.define_builtin_module_func(file_test, "socket?", socket_, 1);
-
-    globals.define_builtin_class_func(file, "chardev?", chardev_, 1);
-    globals.define_builtin_module_func(file_test, "chardev?", chardev_, 1);
-
-    globals.define_builtin_class_func(file, "blockdev?", blockdev_, 1);
-    globals.define_builtin_module_func(file_test, "blockdev?", blockdev_, 1);
-
-    globals.define_builtin_class_func(file, "pipe?", pipe_, 1);
-    globals.define_builtin_module_func(file_test, "pipe?", pipe_, 1);
-
-    globals.define_builtin_class_func(file, "readlink", file_readlink, 1);
-    globals.define_builtin_class_func(file, "link", file_link, 2);
-    globals.define_builtin_class_func(file, "rename", file_rename, 2);
-    globals.define_builtin_class_func(file, "truncate", file_truncate, 2);
+    globals.define_builtin(file, builtin_sig("size", FILE_SIZE_SIG).class_method());
     globals.define_builtin(
-        file,
-        builtin("realdirpath", file_realdirpath, 1)
-            .max(2)
-            .class_method(),
+        file_test,
+        builtin_sig("size", FILE_SIZE_SIG).module_function(),
     );
 
-    globals.define_builtin_class_func(file, "identical?", identical_, 2);
-    globals.define_builtin_module_func(file_test, "identical?", identical_, 2);
+    globals.define_builtin(file, builtin_sig("size?", FILE_SIZE__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("size?", FILE_SIZE__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("ftype", FTYPE_SIG).class_method());
+
+    globals.define_builtin(file, builtin_sig("owned?", OWNED__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("owned?", OWNED__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("grpowned?", GRPOWNED__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("grpowned?", GRPOWNED__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("setuid?", SETUID__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("setuid?", SETUID__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("setgid?", SETGID__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("setgid?", SETGID__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("sticky?", STICKY__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("sticky?", STICKY__SIG).module_function(),
+    );
+
+    globals.define_builtin(
+        file,
+        builtin_sig("world_readable?", WORLD_READABLE__SIG).class_method(),
+    );
+    globals.define_builtin(
+        file_test,
+        builtin_sig("world_readable?", WORLD_READABLE__SIG).module_function(),
+    );
+
+    globals.define_builtin(
+        file,
+        builtin_sig("world_writable?", WORLD_WRITABLE__SIG).class_method(),
+    );
+    globals.define_builtin(
+        file_test,
+        builtin_sig("world_writable?", WORLD_WRITABLE__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("socket?", SOCKET__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("socket?", SOCKET__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("chardev?", CHARDEV__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("chardev?", CHARDEV__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("blockdev?", BLOCKDEV__SIG).class_method());
+    globals.define_builtin(
+        file_test,
+        builtin_sig("blockdev?", BLOCKDEV__SIG).module_function(),
+    );
+
+    globals.define_builtin(file, builtin_sig("pipe?", PIPE__SIG).class_method());
+    globals.define_builtin(file_test, builtin_sig("pipe?", PIPE__SIG).module_function());
+
+    globals.define_builtin(
+        file,
+        builtin_sig("readlink", FILE_READLINK_SIG).class_method(),
+    );
+    globals.define_builtin(file, builtin_sig("link", FILE_LINK_SIG).class_method());
+    globals.define_builtin(file, builtin_sig("rename", FILE_RENAME_SIG).class_method());
+    globals.define_builtin(
+        file,
+        builtin_sig("truncate", FILE_TRUNCATE_SIG).class_method(),
+    );
+    globals.define_builtin(
+        file,
+        builtin_sig("realdirpath", FILE_REALDIRPATH_SIG).class_method(),
+    );
+
+    globals.define_builtin(
+        file,
+        builtin_sig("identical?", IDENTICAL__SIG).class_method(),
+    );
+    globals.define_builtin(
+        file_test,
+        builtin_sig("identical?", IDENTICAL__SIG).module_function(),
+    );
 
     globals.define_builtin(file, builtin("utime", utime, 0).rest().class_method());
     globals.define_builtin(file, builtin("lutime", lutime, 0).rest().class_method());
@@ -201,15 +301,15 @@ pub(super) fn init(globals: &mut Globals) {
         file,
         builtin("lchown", file_lchown, 0).rest().class_method(),
     );
-    globals.define_builtin(
-        file,
-        builtin("mkfifo", file_mkfifo, 1).max(2).class_method(),
-    );
+    globals.define_builtin(file, builtin_sig("mkfifo", FILE_MKFIFO_SIG).class_method());
 
     globals.define_builtin_class_func(file, "atime", file_atime, 1);
     globals.define_builtin_class_func(file, "mtime", file_mtime, 1);
-    globals.define_builtin_class_func(file, "ctime", file_ctime, 1);
-    globals.define_builtin_class_func(file, "birthtime", file_birthtime, 1);
+    globals.define_builtin(file, builtin_sig("ctime", FILE_CTIME_SIG).class_method());
+    globals.define_builtin(
+        file,
+        builtin_sig("birthtime", FILE_BIRTHTIME_SIG).class_method(),
+    );
 
     // File::Stat — the class body (accessors / predicates) lives in
     // `builtins/file_stat.rb`; here we own construction. `File.stat`,
@@ -219,16 +319,16 @@ pub(super) fn init(globals: &mut Globals) {
     // Ruby accessors.
     let object_class = globals.store.object_class();
     let stat = globals.define_class("Stat", object_class, file).id();
-    globals.define_builtin_class_func(file, "stat", file_stat, 1);
-    globals.define_builtin_class_func(file, "lstat", file_lstat, 1);
-    globals.define_builtin_func(stat, "initialize", stat_initialize, 1);
+    globals.define_builtin(file, builtin_sig("stat", FILE_STAT_SIG).class_method());
+    globals.define_builtin(file, builtin_sig("lstat", FILE_LSTAT_SIG).class_method());
+    globals.define_builtin(stat, builtin_sig("initialize", STAT_INITIALIZE_SIG));
     globals.define_builtin_func(IO_CLASS, "stat", file_instance_stat, 0);
     globals.define_builtin_func(file, "stat", file_instance_stat, 0);
     globals.define_builtin_func(file, "lstat", file_instance_lstat, 0);
 
     globals.define_builtin_singleton(
         globals.get_load_path(),
-        builtin("resolve_feature_path", resolve_feature_path, 1),
+        builtin_sig("resolve_feature_path", RESOLVE_FEATURE_PATH_SIG),
     );
 }
 
@@ -243,11 +343,14 @@ pub(super) fn init(globals: &mut Globals) {
 fn file_binread(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
+    arg2_: Option<Value>,
 ) -> Result<Value> {
-    let filename = to_path(vm, globals, lfp.arg(0))?;
-    let length = if let Some(arg1) = lfp.try_arg(1)
+    let filename = to_path(vm, globals, arg0)?;
+    let length = if let Some(arg1) = arg1_
         && !arg1.is_nil()
     {
         let n = arg1.num2long(vm, globals)?;
@@ -260,7 +363,7 @@ fn file_binread(
     } else {
         None
     };
-    let offset = if let Some(arg2) = lfp.try_arg(2)
+    let offset = if let Some(arg2) = arg2_
         && !arg2.is_nil()
     {
         let n = arg2.num2long(vm, globals)?;
@@ -343,10 +446,10 @@ fn file_binread(
 fn io_try_convert(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    v: Value,
 ) -> Result<Value> {
-    let v = lfp.arg(0);
     if let Some(rv) = v.try_rvalue()
         && rv.ty() == ObjTy::IO
     {
@@ -546,8 +649,10 @@ fn file_join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 fn file_expand_path(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
 ) -> Result<Value> {
     // CRuby converts the result to the filesystem encoding; with an
     // ASCII-incompatible default_external this is impossible up front.
@@ -560,9 +665,9 @@ fn file_expand_path(
             format!("incompatible character encodings: UTF-8 and {}", e.name()),
         ));
     }
-    let rs = to_path_rstring(vm, globals, lfp.arg(0))?;
+    let rs = to_path_rstring(vm, globals, arg0)?;
     let enc = rs.encoding();
-    let dfl: Option<Vec<u8>> = if let Some(arg1) = lfp.try_arg(1)
+    let dfl: Option<Vec<u8>> = if let Some(arg1) = arg1_
         && !arg1.is_nil()
     {
         Some(to_path_keeping(vm, globals, arg1, rs)?.as_bytes().to_vec())
@@ -710,10 +815,12 @@ fn normalize_abs_bytes(bytes: &[u8]) -> Vec<u8> {
 fn file_dirname(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    _arg1: Option<Value>,
 ) -> Result<Value> {
-    let filename = to_path(vm, globals, lfp.arg(0))?;
+    let filename = to_path(vm, globals, arg0)?;
     let mut dirname = match filename.parent() {
         Some(ostr) => conv_pathbuf(ostr),
         None => "".to_string(),
@@ -733,12 +840,14 @@ fn file_dirname(
 fn file_basename(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
 ) -> Result<Value> {
-    let filename = to_path_rstring(vm, globals, lfp.arg(0))?;
+    let filename = to_path_rstring(vm, globals, arg0)?;
     let enc = filename.encoding();
-    let suffix: Option<Vec<u8>> = if let Some(arg1) = lfp.try_arg(1) {
+    let suffix: Option<Vec<u8>> = if let Some(arg1) = arg1_ {
         // `filename` may be a fresh String (`to_path`'s) that nothing else
         // holds, and the suffix's `to_str` runs Ruby: keep it on the temp
         // stack meanwhile.
@@ -786,10 +895,16 @@ fn file_basename(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/directory=3f.html]
 #[monoruby_builtin]
-fn directory_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn directory_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // `rb_stat`: an IO's descriptor, else the path (#2129). A missing
     // entry is not a directory.
-    let src = size_source(vm, globals, lfp.arg(0))?;
+    let src = size_source(vm, globals, arg0)?;
     Ok(Value::bool(source_metadata(&src).is_ok_and(|m| m.is_dir())))
 }
 
@@ -799,8 +914,14 @@ fn directory_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/symlink=3f.html]
 #[monoruby_builtin]
-fn symlink_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let path = to_path(vm, globals, lfp.arg(0))?;
+fn symlink_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let path = to_path(vm, globals, arg0)?;
     Ok(Value::bool(path.is_symlink()))
 }
 
@@ -813,10 +934,11 @@ fn symlink_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 fn file_extname(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let filename = to_path_rstring(vm, globals, lfp.arg(0))?;
+    let filename = to_path_rstring(vm, globals, arg0)?;
     let enc = filename.encoding();
     // Work on the final path component; an extension is the part after the
     // last dot, but a basename that is nothing but dots ("...", "..") or
@@ -848,9 +970,15 @@ fn file_extname(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/exist=3f.html]
 #[monoruby_builtin]
-fn exist(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn exist(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // Validate the argument type first (raises TypeError for non-string)
-    let src = size_source(vm, globals, lfp.arg(0))?;
+    let src = size_source(vm, globals, arg0)?;
     // One `stat` (following symlinks), as CRuby's `rb_stat`. This used to
     // be `canonicalize`, a `realpath` — a `readlink` per path component on
     // top of the `stat` — for an answer that never needed the resolved
@@ -875,9 +1003,15 @@ fn to_stat_path(vm: &mut Executor, globals: &mut Globals, file: Value) -> Result
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/file=3f.html]
 #[monoruby_builtin]
-fn file_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn file_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // Validate the argument type first (raises TypeError for non-string)
-    let src = size_source(vm, globals, lfp.arg(0))?;
+    let src = size_source(vm, globals, arg0)?;
     // One `stat`, as `File.exist?` above; a symlink answers for its target.
     let b = match source_metadata(&src) {
         Ok(meta) => meta.is_file(),
@@ -895,11 +1029,12 @@ fn file_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 fn executable_(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     use std::os::unix::fs::PermissionsExt;
-    let path = to_path(vm, globals, lfp.arg(0))?;
+    let path = to_path(vm, globals, arg0)?;
     let b = match std::fs::metadata(&path) {
         Ok(meta) => meta.permissions().mode() & 0o111 != 0,
         Err(_) => false,
@@ -923,8 +1058,14 @@ fn access_path(vm: &mut Executor, globals: &mut Globals, val: Value, mode: i32) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/readable=3f.html]
 #[monoruby_builtin]
-fn readable_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(access_path(vm, globals, lfp.arg(0), libc::R_OK)?))
+fn readable_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    Ok(Value::bool(access_path(vm, globals, arg0, libc::R_OK)?))
 }
 
 ///
@@ -933,8 +1074,14 @@ fn readable_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/writable=3f.html]
 #[monoruby_builtin]
-fn writable_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(access_path(vm, globals, lfp.arg(0), libc::W_OK)?))
+fn writable_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    Ok(Value::bool(access_path(vm, globals, arg0, libc::W_OK)?))
 }
 
 ///
@@ -946,8 +1093,14 @@ fn writable_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/i/flock.html]
 #[monoruby_builtin]
-fn flock_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let op = lfp.arg(0).num2long(vm, globals)? as i32;
+fn flock_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let op = arg0.num2long(vm, globals)? as i32;
     let self_ = lfp.self_val();
     let fd = self_.as_io_inner().fileno()?;
     let (r, errno) = if (op & libc::LOCK_NB) != 0 || (op & libc::LOCK_UN) != 0 {
@@ -990,8 +1143,14 @@ fn flock_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/path.html]
 #[monoruby_builtin]
-fn file_path(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rs = to_path_rstring(vm, globals, lfp.arg(0))?;
+fn file_path(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rs = to_path_rstring(vm, globals, arg0)?;
     Ok(path_value(rs.as_bytes(), rs.encoding()))
 }
 
@@ -1001,10 +1160,17 @@ fn file_path(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/realpath.html]
 #[monoruby_builtin]
-fn realpath(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rs = to_path_rstring(vm, globals, lfp.arg(0))?;
+fn realpath(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
+) -> Result<Value> {
+    let rs = to_path_rstring(vm, globals, arg0)?;
     let enc = rs.encoding();
-    let base: Option<Vec<u8>> = if let Some(arg1) = lfp.try_arg(1)
+    let base: Option<Vec<u8>> = if let Some(arg1) = arg1_
         && !arg1.is_nil()
     {
         Some(to_path_keeping(vm, globals, arg1, rs)?.as_bytes().to_vec())
@@ -1540,8 +1706,13 @@ fn fmode_of_oflags(oflags: i32) -> i32 {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/write.html]
 #[monoruby_builtin]
-fn write(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let data = lfp.arg(0).as_array();
+fn write(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] data: Array,
+) -> Result<Value> {
     let mut count = 0i64;
     for s in data.iter() {
         // External-encoding conversion (CRuby's do_writeconv) — shared
@@ -1566,10 +1737,11 @@ fn write(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 fn resolve_feature_path(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let file_name = to_path(vm, globals, lfp.arg(0))?;
+    let file_name = to_path(vm, globals, arg0)?;
     match globals.search_lib(vm, &file_name) {
         Some(path) => {
             let ext = match path.extension().and_then(|s| s.to_str()) {
@@ -1599,8 +1771,14 @@ fn resolve_feature_path(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/umask.html]
 #[monoruby_builtin]
-fn umask(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if let Some(arg0) = lfp.try_arg(0) {
+fn umask(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0_: Option<Value>,
+) -> Result<Value> {
+    if let Some(arg0) = arg0_ {
         let mask = arg0.coerce_to_int_i64(vm, globals)? as u32;
         // SAFETY: umask is a POSIX system call that is safe to call.
         let old = unsafe { libc::umask(mask as libc::mode_t) };
@@ -1621,10 +1799,18 @@ fn umask(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/fnmatch.html]
 #[monoruby_builtin]
-fn fnmatch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let pattern = lfp.arg(0).coerce_to_rstring(vm, globals)?;
-    let path = to_path_rstring(vm, globals, lfp.arg(1))?;
-    let flags = if let Some(arg2) = lfp.try_arg(2) {
+fn fnmatch(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2_: Option<Value>,
+) -> Result<Value> {
+    let pattern = arg0.coerce_to_rstring(vm, globals)?;
+    let path = to_path_rstring(vm, globals, arg1)?;
+    let flags = if let Some(arg2) = arg2_ {
         arg2.num2long(vm, globals)? as u32
     } else {
         0
@@ -1647,15 +1833,17 @@ fn fnmatch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 fn absolute_path(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
 ) -> Result<Value> {
-    let rs = to_path_rstring(vm, globals, lfp.arg(0))?;
+    let rs = to_path_rstring(vm, globals, arg0)?;
     let enc = rs.encoding();
     if rs.as_bytes().first() == Some(&b'/') {
         return Ok(path_value(rs.as_bytes(), enc));
     }
-    let base = if let Some(arg1) = lfp.try_arg(1)
+    let base = if let Some(arg1) = arg1_
         && !arg1.is_nil()
     {
         bytes_to_pathbuf(to_path_keeping(vm, globals, arg1, rs)?.as_bytes())
@@ -1679,10 +1867,11 @@ fn absolute_path(
 fn absolute_path_(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let file_name = to_path_str(vm, globals, lfp.arg(0))?;
+    let file_name = to_path_str(vm, globals, arg0)?;
     Ok(Value::bool(file_name.starts_with('/')))
 }
 
@@ -1692,8 +1881,14 @@ fn absolute_path_(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/split.html]
 #[monoruby_builtin]
-fn file_split(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rs = to_path_rstring(vm, globals, lfp.arg(0))?;
+fn file_split(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rs = to_path_rstring(vm, globals, arg0)?;
     let enc = rs.encoding();
     let filename = normalize_pathbuf(rs.as_bytes());
     let dir: Vec<u8> = match filename.parent() {
@@ -1837,8 +2032,13 @@ fn conv_pathbuf(dir: &std::path::PathBuf) -> String {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/delete.html]
 #[monoruby_builtin]
-fn delete(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn delete(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     let mut count = 0i64;
     for arg in args.iter() {
         let path = to_raw_path(vm, globals, *arg)?;
@@ -1861,8 +2061,13 @@ fn delete(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/chmod.html]
 #[monoruby_builtin]
-fn chmod(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn chmod(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     // The mode is required even when no file follows it:
     // `File.chmod(0o600)` is 0, `File.chmod` an ArgumentError.
     if args.is_empty() {
@@ -1895,9 +2100,14 @@ fn chmod(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/lchmod.html]
 #[monoruby_builtin]
-fn lchmod(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn lchmod(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     use std::os::unix::ffi::OsStrExt;
-    let args = lfp.arg(0).as_array();
     if args.is_empty() {
         return Err(MonorubyErr::argumenterr(
             "wrong number of arguments (given 0, expected 1+)",
@@ -1939,11 +2149,13 @@ fn lchmod(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 fn file_symlink(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let old = to_raw_path(vm, globals, lfp.arg(0))?;
-    let new = to_raw_path(vm, globals, lfp.arg(1))?;
+    let old = to_raw_path(vm, globals, arg0)?;
+    let new = to_raw_path(vm, globals, arg1)?;
     std::os::unix::fs::symlink(&old, &new).map_err(|e| {
         MonorubyErr::errno_with_paths(&globals.store, &e, "rb_file_s_symlink", &old, &new)
     })?;
@@ -1958,8 +2170,14 @@ fn file_symlink(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/size.html]
 #[monoruby_builtin]
-fn file_size(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    match size_source(vm, globals, lfp.arg(0))? {
+fn file_size(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    match size_source(vm, globals, arg0)? {
         SizeSource::Path(path) => {
             let metadata = std::fs::metadata(&path).map_err(|e| {
                 MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_size", &path)
@@ -2047,8 +2265,14 @@ fn fstat_size(fd: i32) -> Result<i64> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/size=3f.html]
 #[monoruby_builtin]
-fn file_size_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let size = match size_source(vm, globals, lfp.arg(0))? {
+fn file_size_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let size = match size_source(vm, globals, arg0)? {
         SizeSource::Path(path) => match std::fs::metadata(&path) {
             Ok(metadata) => metadata.len() as i64,
             Err(_) => return Ok(Value::nil()),
@@ -2091,9 +2315,15 @@ fn size(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/ftype.html]
 #[monoruby_builtin]
-fn ftype(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn ftype(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::FileTypeExt;
-    let path = to_path(vm, globals, lfp.arg(0))?;
+    let path = to_path(vm, globals, arg0)?;
     let metadata = std::fs::symlink_metadata(&path).map_err(|e| {
         MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_ftype", &path)
     })?;
@@ -2142,11 +2372,17 @@ fn stat_or<T>(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/owned=3f.html]
 #[monoruby_builtin]
-fn owned_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn owned_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid is a POSIX system call that is safe to call.
     let euid = unsafe { libc::geteuid() };
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| m.uid() == euid)?;
+    let b = stat_or(vm, globals, arg0, false, |m| m.uid() == euid)?;
     Ok(Value::bool(b))
 }
 
@@ -2159,11 +2395,17 @@ fn owned_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/grpowned=3f.html]
 #[monoruby_builtin]
-fn grpowned_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn grpowned_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: getegid is a POSIX system call that is safe to call.
     let egid = unsafe { libc::getegid() };
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| m.gid() == egid)?;
+    let b = stat_or(vm, globals, arg0, false, |m| m.gid() == egid)?;
     Ok(Value::bool(b))
 }
 
@@ -2179,9 +2421,15 @@ const S_ISVTX: u32 = 0o1000;
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/setuid=3f.html]
 #[monoruby_builtin]
-fn setuid_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn setuid_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| m.mode() & S_ISUID != 0)?;
+    let b = stat_or(vm, globals, arg0, false, |m| m.mode() & S_ISUID != 0)?;
     Ok(Value::bool(b))
 }
 
@@ -2193,9 +2441,15 @@ fn setuid_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/setgid=3f.html]
 #[monoruby_builtin]
-fn setgid_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn setgid_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| m.mode() & S_ISGID != 0)?;
+    let b = stat_or(vm, globals, arg0, false, |m| m.mode() & S_ISGID != 0)?;
     Ok(Value::bool(b))
 }
 
@@ -2207,9 +2461,15 @@ fn setgid_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/sticky=3f.html]
 #[monoruby_builtin]
-fn sticky_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn sticky_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| m.mode() & S_ISVTX != 0)?;
+    let b = stat_or(vm, globals, arg0, false, |m| m.mode() & S_ISVTX != 0)?;
     Ok(Value::bool(b))
 }
 
@@ -2225,11 +2485,12 @@ fn sticky_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 fn world_readable_(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
-    let opt = stat_or(vm, globals, lfp.arg(0), None, |m| {
+    let opt = stat_or(vm, globals, arg0, None, |m| {
         if m.mode() & 0o004 != 0 {
             Some((m.mode() & 0o777) as i64)
         } else {
@@ -2251,11 +2512,12 @@ fn world_readable_(
 fn world_writable_(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
-    let opt = stat_or(vm, globals, lfp.arg(0), None, |m| {
+    let opt = stat_or(vm, globals, arg0, None, |m| {
         if m.mode() & 0o002 != 0 {
             Some((m.mode() & 0o777) as i64)
         } else {
@@ -2271,9 +2533,15 @@ fn world_writable_(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/socket=3f.html]
 #[monoruby_builtin]
-fn socket_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn socket_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::FileTypeExt;
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| m.file_type().is_socket())?;
+    let b = stat_or(vm, globals, arg0, false, |m| m.file_type().is_socket())?;
     Ok(Value::bool(b))
 }
 
@@ -2283,9 +2551,15 @@ fn socket_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/chardev=3f.html]
 #[monoruby_builtin]
-fn chardev_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn chardev_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::FileTypeExt;
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| {
+    let b = stat_or(vm, globals, arg0, false, |m| {
         m.file_type().is_char_device()
     })?;
     Ok(Value::bool(b))
@@ -2297,9 +2571,15 @@ fn chardev_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/blockdev=3f.html]
 #[monoruby_builtin]
-fn blockdev_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn blockdev_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::FileTypeExt;
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| {
+    let b = stat_or(vm, globals, arg0, false, |m| {
         m.file_type().is_block_device()
     })?;
     Ok(Value::bool(b))
@@ -2311,9 +2591,15 @@ fn blockdev_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/pipe=3f.html]
 #[monoruby_builtin]
-fn pipe_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn pipe_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     use std::os::unix::fs::FileTypeExt;
-    let b = stat_or(vm, globals, lfp.arg(0), false, |m| m.file_type().is_fifo())?;
+    let b = stat_or(vm, globals, arg0, false, |m| m.file_type().is_fifo())?;
     Ok(Value::bool(b))
 }
 
@@ -2328,10 +2614,11 @@ fn pipe_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 fn file_readlink(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, lfp.arg(0))?;
+    let path = to_path(vm, globals, arg0)?;
     let target = std::fs::read_link(&path).map_err(|e| {
         MonorubyErr::errno_with_path(&globals.store, &e, "rb_readlink", &path)
     })?;
@@ -2351,9 +2638,16 @@ fn file_readlink(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/link.html]
 #[monoruby_builtin]
-fn file_link(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let old = to_path(vm, globals, lfp.arg(0))?;
-    let new = to_path(vm, globals, lfp.arg(1))?;
+fn file_link(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let old = to_path(vm, globals, arg0)?;
+    let new = to_path(vm, globals, arg1)?;
     std::fs::hard_link(&old, &new).map_err(|e| {
         MonorubyErr::errno_with_paths(&globals.store, &e, "rb_file_s_link", &old, &new)
     })?;
@@ -2371,11 +2665,13 @@ fn file_link(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 fn file_rename(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let from = to_path(vm, globals, lfp.arg(0))?;
-    let to = to_path(vm, globals, lfp.arg(1))?;
+    let from = to_path(vm, globals, arg0)?;
+    let to = to_path(vm, globals, arg1)?;
     std::fs::rename(&from, &to).map_err(|e| {
         MonorubyErr::errno_with_paths(&globals.store, &e, "rb_file_s_rename", &from, &to)
     })?;
@@ -2393,12 +2689,14 @@ fn file_rename(
 fn file_truncate(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, lfp.arg(0))?;
+    let path = to_path(vm, globals, arg0)?;
     let path_str = path.to_string_lossy().to_string();
-    let length = lfp.arg(1).num2long(vm, globals)?;
+    let length = arg1.num2long(vm, globals)?;
     if length < 0 {
         // CRuby surfaces the truncate(2) failure: Errno::EINVAL.
         let err = std::io::Error::from_raw_os_error(libc::EINVAL);
@@ -2439,8 +2737,8 @@ fn file_truncate_instance(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    length: i64,
 ) -> Result<Value> {
-    let length = lfp.arg(0).num2long(vm, globals)?;
     lfp.self_val().as_io_inner().ensure_writable()?;
     if length < 0 {
         // CRuby surfaces the ftruncate(2) failure: Errno::EINVAL.
@@ -2673,13 +2971,15 @@ fn file_lchown(
 fn file_mkfifo(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
 ) -> Result<Value> {
     use std::os::unix::ffi::OsStrExt;
-    let path = to_path(vm, globals, lfp.arg(0))?;
+    let path = to_path(vm, globals, arg0)?;
     let path_str = path.to_string_lossy().to_string();
-    let mode = if let Some(arg1) = lfp.try_arg(1) {
+    let mode = if let Some(arg1) = arg1_ {
         arg1.coerce_to_int_i64(vm, globals)? as libc::mode_t
     } else {
         0o666
@@ -2786,11 +3086,12 @@ fn file_mtime(
 fn file_ctime(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
-    let path = to_path(vm, globals, lfp.arg(0))?;
+    let path = to_path(vm, globals, arg0)?;
     let metadata = std::fs::metadata(&path).map_err(|e| {
         MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_stat", &path)
     })?;
@@ -2813,10 +3114,11 @@ fn file_ctime(
 fn file_birthtime(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, lfp.arg(0))?;
+    let path = to_path(vm, globals, arg0)?;
     let path_str = path.to_string_lossy().to_string();
     let metadata = std::fs::metadata(&path).map_err(|e| {
         MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_stat", &path)
@@ -2937,8 +3239,14 @@ fn build_stat(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/stat.html]
 #[monoruby_builtin]
-fn file_stat(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    build_stat(vm, globals, lfp.arg(0), true)
+fn file_stat(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    build_stat(vm, globals, arg0, true)
 }
 
 ///
@@ -2947,8 +3255,14 @@ fn file_stat(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/lstat.html]
 #[monoruby_builtin]
-fn file_lstat(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    build_stat(vm, globals, lfp.arg(0), false)
+fn file_lstat(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    build_stat(vm, globals, arg0, false)
 }
 
 ///
@@ -3028,8 +3342,9 @@ fn stat_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, lfp.arg(0))?;
+    let path = to_path(vm, globals, arg0)?;
     let path_str = path.to_string_lossy().to_string();
     let metadata = std::fs::metadata(&path)
         .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_stat_new", &path_str))?;
@@ -3046,15 +3361,22 @@ fn stat_initialize(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/identical=3f.html]
 #[monoruby_builtin]
-fn identical_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn identical_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
     use std::os::unix::fs::MetadataExt;
     // `rb_stat` of each, in turn (#2129).
-    let src1 = size_source(vm, globals, lfp.arg(0))?;
+    let src1 = size_source(vm, globals, arg0)?;
     let m1 = match source_metadata(&src1) {
         Ok(m) => m,
         Err(_) => return Ok(Value::bool(false)),
     };
-    let src2 = size_source(vm, globals, lfp.arg(1))?;
+    let src2 = size_source(vm, globals, arg1)?;
     let m2 = match source_metadata(&src2) {
         Ok(m) => m,
         Err(_) => return Ok(Value::bool(false)),
@@ -3074,12 +3396,14 @@ fn identical_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 fn file_realdirpath(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
 ) -> Result<Value> {
-    let rs = to_path_rstring(vm, globals, lfp.arg(0))?;
+    let rs = to_path_rstring(vm, globals, arg0)?;
     let enc = rs.encoding();
-    let base: Option<Vec<u8>> = if let Some(arg1) = lfp.try_arg(1)
+    let base: Option<Vec<u8>> = if let Some(arg1) = arg1_
         && !arg1.is_nil()
     {
         Some(to_path_keeping(vm, globals, arg1, rs)?.as_bytes().to_vec())

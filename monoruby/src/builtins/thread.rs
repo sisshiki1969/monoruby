@@ -26,21 +26,21 @@ pub(super) fn init(globals: &mut Globals) {
 
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("new", thread_new, 0).rest().class_method(),
+        builtin_sig("new", THREAD_NEW_SIG).class_method(),
     );
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("initialize", thread_initialize, 0).rest(),
+        builtin_sig("initialize", THREAD_INITIALIZE_SIG),
     );
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("start", thread_start, 0).rest().class_method(),
+        builtin_sig("start", THREAD_START_SIG).class_method(),
     );
     // `fork` is re-pointed at `start` as a true alias in builtins/thread.rb
     // (ruby/spec checks `Thread.method(:fork) == Thread.method(:start)`).
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("fork", thread_start, 0).rest().class_method(),
+        builtin_sig("fork", THREAD_START_SIG).class_method(),
     );
     globals.define_builtin(
         THREAD_CLASS,
@@ -53,10 +53,19 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(THREAD_CLASS, "list", thread_list, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "stop", thread_stop, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "__stop", thread_park_forever, 0);
-    globals.define_builtin_class_func(THREAD_CLASS, "__sleep", thread_sleep_woken, 1);
-    globals.define_builtin_class_func(THREAD_CLASS, "__time_interval", thread_time_interval, 1);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("__sleep", THREAD_SLEEP_WOKEN_SIG).class_method(),
+    );
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("__time_interval", THREAD_TIME_INTERVAL_SIG).class_method(),
+    );
     globals.define_builtin_class_func(THREAD_CLASS, "ignore_deadlock", thread_ignore_deadlock, 0);
-    globals.define_builtin_class_func(THREAD_CLASS, "ignore_deadlock=", thread_set_ignore_deadlock, 1);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("ignore_deadlock=", THREAD_SET_IGNORE_DEADLOCK_SIG).class_method(),
+    );
 
     globals.define_builtin(THREAD_CLASS, builtin("join", thread_join, 0).max(1));
     globals.define_builtin_func(THREAD_CLASS, "value", thread_value, 0);
@@ -78,29 +87,49 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(THREAD_CLASS, "name", thread_name, 0);
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("__fiber_local_table", thread_fiber_local_table, 1).private(),
+        builtin_sig("__fiber_local_table", THREAD_FIBER_LOCAL_TABLE_SIG).private(),
     );
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("__thread_variables", thread_thread_variables, 1).private(),
+        builtin_sig("__thread_variables", THREAD_THREAD_VARIABLES_SIG).private(),
     );
     globals.define_builtin_func(THREAD_CLASS, "priority", thread_priority, 0);
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("__set_priority", thread_set_priority, 1).private(),
+        builtin_sig("__set_priority", THREAD_SET_PRIORITY_SIG).private(),
     );
     globals.define_builtin_func(THREAD_CLASS, "__group", thread_group, 0);
-    globals.define_builtin_func(THREAD_CLASS, "__group=", thread_set_group, 1);
-    globals.define_builtin_func(THREAD_CLASS, "__set_name", thread_set_name, 1);
+    globals.define_builtin(THREAD_CLASS, builtin_sig("__group=", THREAD_SET_GROUP_SIG));
+    globals.define_builtin(THREAD_CLASS, builtin_sig("__set_name", THREAD_SET_NAME_SIG));
     globals.define_builtin_func(THREAD_CLASS, "__spawn_location", thread_spawn_location, 0);
     globals.define_builtin_func(THREAD_CLASS, "report_on_exception", thread_report_on_exception, 0);
-    globals.define_builtin_func(THREAD_CLASS, "report_on_exception=", thread_set_report_on_exception, 1);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("report_on_exception=", THREAD_SET_REPORT_ON_EXCEPTION_SIG),
+    );
     globals.define_builtin_func(THREAD_CLASS, "abort_on_exception", thread_abort_on_exception, 0);
-    globals.define_builtin_func(THREAD_CLASS, "abort_on_exception=", thread_set_abort_on_exception, 1);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("abort_on_exception=", THREAD_SET_ABORT_ON_EXCEPTION_SIG),
+    );
     globals.define_builtin_class_func(THREAD_CLASS, "report_on_exception", thread_class_report_on_exception, 0);
-    globals.define_builtin_class_func(THREAD_CLASS, "report_on_exception=", thread_class_set_report_on_exception, 1);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig(
+            "report_on_exception=",
+            THREAD_CLASS_SET_REPORT_ON_EXCEPTION_SIG,
+        )
+        .class_method(),
+    );
     globals.define_builtin_class_func(THREAD_CLASS, "abort_on_exception", thread_class_abort_on_exception, 0);
-    globals.define_builtin_class_func(THREAD_CLASS, "abort_on_exception=", thread_class_set_abort_on_exception, 1);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig(
+            "abort_on_exception=",
+            THREAD_CLASS_SET_ABORT_ON_EXCEPTION_SIG,
+        )
+        .class_method(),
+    );
     globals.define_builtin_func(THREAD_CLASS, "run", thread_run, 0);
     globals.define_builtin(
         THREAD_CLASS,
@@ -112,14 +141,18 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(THREAD_CLASS, "kill", thread_kill, 0);
     globals.define_builtin_func(THREAD_CLASS, "exit", thread_kill, 0);
     globals.define_builtin_func(THREAD_CLASS, "terminate", thread_kill, 0);
-    globals.define_builtin_class_func(THREAD_CLASS, "kill", thread_class_kill, 1);
-    globals.define_builtin_class_func(THREAD_CLASS, "exit", thread_class_exit, 0);
-    globals.define_builtin_class_func(THREAD_CLASS, "handle_interrupt", handle_interrupt, 1);
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("__uninterruptible", thread_uninterruptible, 0)
-            .max(1)
-            .class_method(),
+        builtin_sig("kill", THREAD_CLASS_KILL_SIG).class_method(),
+    );
+    globals.define_builtin_class_func(THREAD_CLASS, "exit", thread_class_exit, 0);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("handle_interrupt", HANDLE_INTERRUPT_SIG).class_method(),
+    );
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("__uninterruptible", THREAD_UNINTERRUPTIBLE_SIG).class_method(),
     );
     globals.define_builtin_class_func(THREAD_CLASS, "__uninterruptible_begin", thread_uninterruptible_begin, 0);
     globals.define_builtin_class_func(THREAD_CLASS, "__uninterruptible_end", thread_uninterruptible_end, 0);
@@ -180,9 +213,10 @@ fn handle_interrupt(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let bh = lfp.expect_block()?;
-    let mask = parse_interrupt_mask(globals, lfp.arg(0))?;
+    let mask = parse_interrupt_mask(globals, arg0)?;
     let cur = scheduler::current_thread(vm);
     scheduler::push_interrupt_mask(vm, mask);
     // Entry delivery point (non-blocking): a pending interrupt the new
@@ -230,9 +264,10 @@ fn thread_uninterruptible(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let bh = lfp.expect_block()?;
-    let at_blocking = lfp.try_arg(0).map(|v| v.as_bool()).unwrap_or(false);
+    let at_blocking = arg0.map(|v| v.as_bool()).unwrap_or(false);
     let cur = scheduler::current_thread(vm);
     scheduler::set_uninterruptible(cur, true);
     let res = vm.invoke_block_once(globals, bh, &[]);
@@ -420,11 +455,17 @@ fn thread_kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/kill.html]
 #[monoruby_builtin]
-fn thread_class_kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let Some(target) = Thread::try_new(lfp.arg(0)) else {
+fn thread_class_kill(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let Some(target) = Thread::try_new(arg0) else {
         return Err(MonorubyErr::wrong_argument_type(
             &globals.store,
-            lfp.arg(0),
+            arg0,
             "VM/thread",
         ));
     };
@@ -465,13 +506,19 @@ pub(crate) extern "C" fn thread_alloc_func(class_id: ClassId, _: &mut Globals) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/s/new.html]
 #[monoruby_builtin]
-fn thread_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _pc: BytecodePtr) -> Result<Value> {
+fn thread_new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _pc: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     // Two-phase construction (CRuby): allocate an uninitialized shell,
     // dispatch #initialize (a subclass override runs and must reach the
     // native initialize below via super), then verify it did.
     let class_id = lfp.self_val().as_class_id();
     let obj = Thread::alloc(class_id, ThreadInner::shell());
-    let args: Vec<Value> = lfp.arg(0).as_array().to_vec();
+    let args: Vec<Value> = rest.to_vec();
     vm.invoke_method_inner(
         globals,
         IdentId::get_id("initialize"),
@@ -504,6 +551,7 @@ fn thread_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let mut self_ = Thread::new(lfp.self_val());
     let bh = match lfp.block() {
@@ -522,7 +570,7 @@ fn thread_initialize(
         ));
     }
     let proc = vm.generate_proc(globals, bh, pc)?;
-    let args = lfp.arg(0).as_array().to_vec();
+    let args = rest.to_vec();
     // What the shell was given before `super` (a subclass's #initialize
     // may set them first) carries over, as CRuby's thread struct exists
     // from allocation on.
@@ -578,6 +626,7 @@ fn thread_start(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let bh = match lfp.block() {
         Some(bh) => bh,
@@ -591,7 +640,7 @@ fn thread_start(
     // construct and queue directly.
     let proc = vm.generate_proc(globals, bh, pc)?;
     let class_id = lfp.self_val().as_class_id();
-    let args = lfp.arg(0).as_array().to_vec();
+    let args = rest.to_vec();
     let mut thread = Thread::alloc(class_id, ThreadInner::new(proc.clone(), args));
     if let Some(storage) = super::fiber::current_fiber_storage(vm, globals)? {
         thread.seed_fiber_storage(storage);
@@ -708,8 +757,14 @@ fn thread_park_forever(vm: &mut Executor, globals: &mut Globals, _: Lfp, _: Byte
 /// instead of how long it took — `true` if the thread was woken, `false`
 /// if `sec` ran out. CRuby's `rb_mut_sleep` reports the second as `nil`.
 #[monoruby_builtin]
-fn thread_sleep_woken(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let woken = super::kernel::sleep_thread(vm, globals, Some(lfp.arg(0)))?;
+fn thread_sleep_woken(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let woken = super::kernel::sleep_thread(vm, globals, Some(arg0))?;
     Ok(Value::bool(woken))
 }
 
@@ -721,10 +776,11 @@ fn thread_sleep_woken(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Byt
 fn thread_time_interval(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let dur = super::kernel::time_interval(vm, globals, lfp.arg(0))?;
+    let dur = super::kernel::time_interval(vm, globals, arg0)?;
     Ok(Value::float(dur.as_secs_f64()))
 }
 
@@ -745,8 +801,13 @@ fn thread_ignore_deadlock(_: &mut Executor, _: &mut Globals, _: Lfp, _: Bytecode
 }
 
 #[monoruby_builtin]
-fn thread_set_ignore_deadlock(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let v = lfp.arg(0);
+fn thread_set_ignore_deadlock(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    v: Value,
+) -> Result<Value> {
     scheduler::set_ignore_deadlock(v.as_bool());
     Ok(v)
 }
@@ -1089,9 +1150,14 @@ fn thread_name(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 /// The storing half of `Thread#name=` (builtins/thread.rb coerces and
 /// validates): a frozen copy of the String, or nil to clear the name.
 #[monoruby_builtin]
-fn thread_set_name(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn thread_set_name(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    name: Value,
+) -> Result<Value> {
     let mut thread = Thread::new(lfp.self_val());
-    let name = lfp.arg(0);
     thread.name = if name.is_nil() {
         None
     } else {
@@ -1134,17 +1200,29 @@ pub(crate) fn fiber_local_table(vm: &mut Executor, mut thread: Thread, create: b
 /// `Thread#__fiber_local_table(create)`: [`fiber_local_table`], nil
 /// when there is none.
 #[monoruby_builtin]
-fn thread_fiber_local_table(vm: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn thread_fiber_local_table(
+    vm: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let thread = Thread::new(lfp.self_val());
-    Ok(fiber_local_table(vm, thread, lfp.arg(0).as_bool()).unwrap_or_default())
+    Ok(fiber_local_table(vm, thread, arg0.as_bool()).unwrap_or_default())
 }
 
 /// `Thread#__thread_variables(create)`: the thread-variable Hash, made
 /// on demand with *create*; nil when there is none.
 #[monoruby_builtin]
-fn thread_thread_variables(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn thread_thread_variables(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let mut thread = Thread::new(lfp.self_val());
-    if thread.thread_variables.is_none() && lfp.arg(0).as_bool() {
+    if thread.thread_variables.is_none() && arg0.as_bool() {
         thread.thread_variables = Some(Value::hash(RubyMap::default()));
     }
     Ok(thread.thread_variables.unwrap_or_default())
@@ -1162,8 +1240,13 @@ fn thread_priority(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 /// The storing half of `Thread#priority=` (builtins/thread.rb converts
 /// the argument): clamped to -3..3, as CRuby does.
 #[monoruby_builtin]
-fn thread_set_priority(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let v = lfp.arg(0);
+fn thread_set_priority(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    v: Value,
+) -> Result<Value> {
     let n = v.try_fixnum().unwrap_or(0).clamp(-3, 3);
     Thread::new(lfp.self_val()).priority = n as i8;
     Ok(v)
@@ -1177,8 +1260,13 @@ fn thread_group(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 
 /// `ThreadGroup#add`'s half of the move.
 #[monoruby_builtin]
-fn thread_set_group(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let g = lfp.arg(0);
+fn thread_set_group(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    g: Value,
+) -> Result<Value> {
     Thread::new(lfp.self_val()).group = Some(g);
     Ok(g)
 }
@@ -1199,8 +1287,13 @@ fn thread_report_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: By
 }
 
 #[monoruby_builtin]
-fn thread_set_report_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let v = lfp.arg(0);
+fn thread_set_report_on_exception(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    v: Value,
+) -> Result<Value> {
     Thread::new(lfp.self_val()).report_on_exception = v.as_bool();
     Ok(v)
 }
@@ -1215,8 +1308,13 @@ fn thread_abort_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: Byt
 }
 
 #[monoruby_builtin]
-fn thread_set_abort_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let v = lfp.arg(0);
+fn thread_set_abort_on_exception(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    v: Value,
+) -> Result<Value> {
     Thread::new(lfp.self_val()).abort_on_exception = v.as_bool();
     Ok(v)
 }
@@ -1231,8 +1329,13 @@ fn thread_class_report_on_exception(_: &mut Executor, _: &mut Globals, _: Lfp, _
 }
 
 #[monoruby_builtin]
-fn thread_class_set_report_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let v = lfp.arg(0);
+fn thread_class_set_report_on_exception(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    v: Value,
+) -> Result<Value> {
     scheduler::set_default_report_on_exception(v.as_bool());
     Ok(v)
 }
@@ -1247,8 +1350,13 @@ fn thread_class_abort_on_exception(_: &mut Executor, _: &mut Globals, _: Lfp, _:
 }
 
 #[monoruby_builtin]
-fn thread_class_set_abort_on_exception(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let v = lfp.arg(0);
+fn thread_class_set_abort_on_exception(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    v: Value,
+) -> Result<Value> {
     scheduler::set_default_abort_on_exception(v.as_bool());
     Ok(v)
 }

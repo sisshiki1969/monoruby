@@ -15,7 +15,7 @@ pub(super) fn init(globals: &mut Globals) {
     //  - 3 args: obj + io + limit.
     // The recursion limit is accepted for API parity but not enforced
     // (cyclic structures are resolved through the object link table).
-    globals.define_builtin(klass, builtin("dump", dump, 1).max(3).module_function());
+    globals.define_builtin(klass, builtin_sig("dump", DUMP_SIG).module_function());
     // CRuby: Marshal.load(source, proc=nil). The optional proc is
     // called once per loaded value during traversal; ignored here
     // because the spec set that depends on the arity passes nil
@@ -44,11 +44,18 @@ pub(super) fn init(globals: &mut Globals) {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Marshal/m/dump.html]
 #[monoruby_builtin]
-fn dump(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let obj = lfp.arg(0);
+fn dump(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    obj: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Value> {
     // Classify args 1 and 2 into (port, _level). A two-arg call with
     // an Integer second arg is the "(obj, level)" form, NOT a port.
-    let (port, level) = match (lfp.try_arg(1), lfp.try_arg(2)) {
+    let (port, level) = match (arg1, arg2) {
         (None, _) => (None, None),
         (Some(a), None) => {
             if a.is_kind_of(&globals.store, INTEGER_CLASS) {

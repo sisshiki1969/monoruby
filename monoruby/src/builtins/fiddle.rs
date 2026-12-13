@@ -499,10 +499,14 @@ fn type_code_to_arg_ffi_type(ty: i64) -> Result<Type> {
 fn fiddle_prepare(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+    arg3: Option<Value>,
 ) -> Result<Value> {
-    let ptr = lfp.arg(0).expect_integer(globals)? as usize;
+    let ptr = arg0.expect_integer(globals)? as usize;
     // There is no legitimate call to address 0, and `___dlsym` hands back 0
     // for a symbol it could not resolve. Catching it here turns a segfault at
     // the first call into an error at attach time, where the symbol name is
@@ -512,9 +516,9 @@ fn fiddle_prepare(
             "Fiddle: cannot prepare a call to a NULL function pointer",
         ));
     }
-    let types_ary = lfp.arg(1).expect_array_ty(globals)?;
-    let ret_code = lfp.arg(2).expect_integer(globals)?;
-    let flags = match lfp.try_arg(3) {
+    let types_ary = arg1.expect_array_ty(globals)?;
+    let ret_code = arg2.expect_integer(globals)?;
+    let flags = match arg3 {
         Some(v) => v.expect_integer(globals)?,
         None => 0,
     };
@@ -661,13 +665,17 @@ fn fiddle_invoke(
 fn fiddle_call(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+    arg3: Value,
 ) -> Result<Value> {
-    let ptr = lfp.arg(0).expect_integer(globals)? as usize;
-    let args_ary = lfp.arg(1).expect_array_ty(globals)?;
-    let types_ary = lfp.arg(2).expect_array_ty(globals)?;
-    let ret_type = lfp.arg(3).expect_integer(globals)?;
+    let ptr = arg0.expect_integer(globals)? as usize;
+    let args_ary = arg1.expect_array_ty(globals)?;
+    let types_ary = arg2.expect_array_ty(globals)?;
+    let ret_type = arg3.expect_integer(globals)?;
 
     let args: Vec<Value> = args_ary.iter().copied().collect();
     let arg_types: Vec<i64> = types_ary
@@ -685,11 +693,13 @@ fn fiddle_call(
 fn fiddle_read(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let ptr = integer_arg_to_i64(globals, lfp.arg(0))? as usize;
-    let ty = lfp.arg(1).expect_integer(globals)?;
+    let ptr = integer_arg_to_i64(globals, arg0)? as usize;
+    let ty = arg1.expect_integer(globals)?;
     if ptr == 0 {
         return Err(MonorubyErr::runtimeerr("Fiddle.___read: NULL pointer"));
     }
@@ -730,12 +740,14 @@ fn fiddle_read(
 fn fiddle_write(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    val: Value,
 ) -> Result<Value> {
-    let ptr = integer_arg_to_i64(globals, lfp.arg(0))? as usize;
-    let ty = lfp.arg(1).expect_integer(globals)?;
-    let val = lfp.arg(2);
+    let ptr = integer_arg_to_i64(globals, arg0)? as usize;
+    let ty = arg1.expect_integer(globals)?;
     if ptr == 0 {
         return Err(MonorubyErr::runtimeerr("Fiddle.___write: NULL pointer"));
     }
@@ -763,7 +775,7 @@ fn fiddle_write(
             }
         }
     }
-    Ok(lfp.arg(0)) // return ptr
+    Ok(arg0) // return ptr
 }
 
 // ---------------------------------------------------------------------------
@@ -947,10 +959,11 @@ fn fiddle_write_inline(
 fn fiddle_read_string(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let ptr = lfp.arg(0).expect_integer(globals)? as u64;
+    let ptr = arg0.expect_integer(globals)? as u64;
     // SAFETY: the caller passes an address it obtained from C and vouches
     // that it points at a live NUL-terminated string.
     Ok(unsafe { cstr_to_value(ptr) })
@@ -963,11 +976,13 @@ fn fiddle_read_string(
 fn fiddle_read_bytes(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let ptr = lfp.arg(0).expect_integer(globals)? as *const u8;
-    let len = lfp.arg(1).expect_integer(globals)? as usize;
+    let ptr = arg0.expect_integer(globals)? as *const u8;
+    let len = arg1.expect_integer(globals)? as usize;
     if ptr.is_null() {
         return Err(MonorubyErr::runtimeerr(
             "Fiddle.___read_bytes: NULL pointer",
@@ -984,11 +999,12 @@ fn fiddle_read_bytes(
 fn fiddle_write_bytes(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    bytes_val: Value,
 ) -> Result<Value> {
-    let ptr = lfp.arg(0).expect_integer(globals)? as *mut u8;
-    let bytes_val = lfp.arg(1);
+    let ptr = arg0.expect_integer(globals)? as *mut u8;
     let src = bytes_val.as_rstring_inner();
     if ptr.is_null() {
         return Err(MonorubyErr::runtimeerr(
@@ -996,7 +1012,7 @@ fn fiddle_write_bytes(
         ));
     }
     unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len()) };
-    Ok(lfp.arg(0))
+    Ok(arg0)
 }
 
 /// ### Fiddle.___str_addr(str) -> Integer
@@ -1012,10 +1028,10 @@ fn fiddle_write_bytes(
 fn fiddle_str_addr(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    mut val: Value,
 ) -> Result<Value> {
-    let mut val = lfp.arg(0);
     if val.is_rstring_inner().is_none() {
         return Err(MonorubyErr::no_implicit_conversion(
             globals,
@@ -1035,10 +1051,11 @@ fn fiddle_str_addr(
 fn fiddle_free(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let ptr = lfp.arg(0).expect_integer(globals)? as *mut libc::c_void;
+    let ptr = arg0.expect_integer(globals)? as *mut libc::c_void;
     if !ptr.is_null() {
         unsafe { libc::free(ptr) };
     }
@@ -1338,10 +1355,10 @@ fn expect_closure<'a>(globals: &Globals, v: &'a Value) -> Result<&'a FiddleClosu
 fn fiddle_closure_addr(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    v: Value,
 ) -> Result<Value> {
-    let v = lfp.arg(0);
     Ok(Value::integer_from_u64(
         expect_closure(globals, &v)?.code_addr(),
     ))
@@ -1355,10 +1372,10 @@ fn fiddle_closure_addr(
 fn fiddle_closure_free(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    v: Value,
 ) -> Result<Value> {
-    let v = lfp.arg(0);
     expect_closure(globals, &v)?.closure.borrow_mut().take();
     Ok(Value::nil())
 }
@@ -1374,20 +1391,27 @@ pub(super) fn init(globals: &mut Globals) {
     // gem/sqlite3/sqlite3_native.rb) is a thin Ruby layer on top of it.
     // Registering them once here also means the JIT inliners below
     // (`___read` / `___write`) benefit every caller rather than just Fiddle.
-    globals.define_builtin_module_func(fiddle, "___call", fiddle_call, 4);
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___call", FIDDLE_CALL_SIG).module_function(),
+    );
     // Closures (C function pointers that call a Ruby callable).
     let object = globals.store.object_class();
     globals.define_class("ClosureHandle", object, fiddle);
     globals.define_builtin_module_func(fiddle, "___closure_new", fiddle_closure_new, 3);
-    globals.define_builtin_module_func(fiddle, "___closure_addr", fiddle_closure_addr, 1);
-    globals.define_builtin_module_func(fiddle, "___closure_free", fiddle_closure_free, 1);
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___closure_addr", FIDDLE_CLOSURE_ADDR_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___closure_free", FIDDLE_CLOSURE_FREE_SIG).module_function(),
+    );
     // Prepared calls: build the CIF once, then invoke with the arguments
     // passed positionally (no Array, no per-call ffi_prep_cif).
     globals.define_builtin(
         fiddle,
-        builtin("___prepare", fiddle_prepare, 3)
-            .max(4)
-            .module_function(),
+        builtin_sig("___prepare", FIDDLE_PREPARE_SIG).module_function(),
     );
     globals.define_builtin(
         fiddle,
@@ -1397,21 +1421,36 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         fiddle,
-        builtin("___read", fiddle_read, 2)
+        builtin_sig("___read", FIDDLE_READ_SIG)
             .module_function()
             .inline(inline_gen2!(fiddle_read_inline)),
     );
     globals.define_builtin(
         fiddle,
-        builtin("___write", fiddle_write, 3)
+        builtin_sig("___write", FIDDLE_WRITE_SIG)
             .module_function()
             .inline(inline_gen2!(fiddle_write_inline)),
     );
-    globals.define_builtin_module_func(fiddle, "___read_string", fiddle_read_string, 1);
-    globals.define_builtin_module_func(fiddle, "___read_bytes", fiddle_read_bytes, 2);
-    globals.define_builtin_module_func(fiddle, "___write_bytes", fiddle_write_bytes, 2);
-    globals.define_builtin_module_func(fiddle, "___free", fiddle_free, 1);
-    globals.define_builtin_module_func(fiddle, "___str_addr", fiddle_str_addr, 1);
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___read_string", FIDDLE_READ_STRING_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___read_bytes", FIDDLE_READ_BYTES_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___write_bytes", FIDDLE_WRITE_BYTES_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___free", FIDDLE_FREE_SIG).module_function(),
+    );
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___str_addr", FIDDLE_STR_ADDR_SIG).module_function(),
+    );
 
     // dlopen / dlsym / malloc (implementations live in kernel.rs, but they
     // belong to the same primitive set, so expose them here too — a facade

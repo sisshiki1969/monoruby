@@ -28,10 +28,10 @@ pub(super) fn init(globals: &mut Globals) {
         .id();
     globals.store[weakmap].set_alloc_func(weakmap_alloc);
 
-    globals.define_builtin_func(weakmap, "[]", weakmap_index, 1);
-    globals.define_builtin_func(weakmap, "[]=", weakmap_index_assign, 2);
-    globals.define_builtin_func(weakmap, "delete", weakmap_delete, 1);
-    globals.define_builtin_func(weakmap, "key?", weakmap_key_p, 1);
+    globals.define_builtin(weakmap, builtin_sig("[]", WEAKMAP_INDEX_SIG));
+    globals.define_builtin(weakmap, builtin_sig("[]=", WEAKMAP_INDEX_ASSIGN_SIG));
+    globals.define_builtin(weakmap, builtin_sig("delete", WEAKMAP_DELETE_SIG));
+    globals.define_builtin(weakmap, builtin_sig("key?", WEAKMAP_KEY_P_SIG));
     globals.define_builtin_func(weakmap, "size", weakmap_size, 0);
     globals.define_builtin_func(weakmap, "keys", weakmap_keys, 0);
     globals.define_builtin_func(weakmap, "values", weakmap_values, 0);
@@ -40,7 +40,7 @@ pub(super) fn init(globals: &mut Globals) {
     // allocate — and so to collect — without walking a map that is
     // being mutated underneath it.
     globals.define_builtin_func(weakmap, "__entries", weakmap_entries, 0);
-    globals.define_builtin(weakmap, builtin("delete", weakmap_delete, 1));
+    globals.define_builtin(weakmap, builtin_sig("delete", WEAKMAP_DELETE_SIG));
     globals.define_builtin_func(weakmap, "inspect", weakmap_inspect, 0);
     globals.define_builtin_func(weakmap, "to_s", weakmap_inspect, 0);
 
@@ -55,11 +55,11 @@ pub(super) fn init(globals: &mut Globals) {
         .define_class_with_instance_ty("WeakKeyMap", object, object_space, ObjTy::WEAKMAP)
         .id();
     globals.store[weakkeymap].set_alloc_func(weakkeymap_alloc);
-    globals.define_builtin_func(weakkeymap, "[]", weakkeymap_index, 1);
-    globals.define_builtin_func(weakkeymap, "[]=", weakkeymap_index_assign, 2);
-    globals.define_builtin_func(weakkeymap, "getkey", weakkeymap_getkey, 1);
-    globals.define_builtin_func(weakkeymap, "key?", weakkeymap_key_p, 1);
-    globals.define_builtin(weakkeymap, builtin("delete", weakkeymap_delete, 1));
+    globals.define_builtin(weakkeymap, builtin_sig("[]", WEAKKEYMAP_INDEX_SIG));
+    globals.define_builtin(weakkeymap, builtin_sig("[]=", WEAKKEYMAP_INDEX_ASSIGN_SIG));
+    globals.define_builtin(weakkeymap, builtin_sig("getkey", WEAKKEYMAP_GETKEY_SIG));
+    globals.define_builtin(weakkeymap, builtin_sig("key?", WEAKKEYMAP_KEY_P_SIG));
+    globals.define_builtin(weakkeymap, builtin_sig("delete", WEAKKEYMAP_DELETE_SIG));
     globals.define_builtin_func(weakkeymap, "clear", weakkeymap_clear, 0);
     globals.define_builtin_func(weakkeymap, "inspect", weakkeymap_inspect, 0);
     // No `#size` and no `#to_s`: CRuby's WeakKeyMap has exactly `[]`,
@@ -71,11 +71,12 @@ pub(super) fn init(globals: &mut Globals) {
     // why iteration cannot walk the heap directly.
     globals.define_builtin(
         object_space,
-        builtin("__live_objects", live_objects, 0)
-            .max(1)
-            .module_function(),
+        builtin_sig("__live_objects", LIVE_OBJECTS_SIG).module_function(),
     );
-    globals.define_builtin_module_func(object_space, "__id2ref_immediate", id2ref_immediate, 1);
+    globals.define_builtin(
+        object_space,
+        builtin_sig("__id2ref_immediate", ID2REF_IMMEDIATE_SIG).module_function(),
+    );
 }
 
 ///
@@ -92,10 +93,10 @@ pub(super) fn init(globals: &mut Globals) {
 fn id2ref_immediate(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    id: Value,
 ) -> Result<Value> {
-    let id = lfp.arg(0);
     let not_an_id = || {
         Err(MonorubyErr::rangeerr(format!(
             "{} is not an id value",
@@ -154,10 +155,11 @@ fn id2ref_immediate(
 fn live_objects(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
-    let filter = lfp.try_arg(0).filter(|v| !v.is_nil());
+    let filter = arg0.filter(|v| !v.is_nil());
     let class = match filter {
         Some(v) => Some(v.expect_class_or_module(&globals.store)?.id()),
         None => None,
@@ -242,10 +244,16 @@ fn map_of<'a>(globals: &Globals, v: &'a Value) -> Result<&'a WeakMapInner> {
 
 /// WeakMap#[](key) -> value or nil
 #[monoruby_builtin]
-fn weakmap_index(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn weakmap_index(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let this = lfp.self_val();
     let m = map_of(globals, &this)?;
-    Ok(m.get(lfp.arg(0)).unwrap_or_default())
+    Ok(m.get(arg0).unwrap_or_default())
 }
 
 /// WeakMap#[]=(key, value) -> nil
@@ -259,11 +267,13 @@ fn weakmap_index_assign(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
     map_of(globals, &lfp.self_val())?;
     lfp.self_val()
         .as_weakmap_inner_mut()
-        .insert(lfp.arg(0), lfp.arg(1));
+        .insert(arg0, arg1);
     Ok(Value::nil())
 }
 
@@ -274,16 +284,17 @@ fn weakmap_delete(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     map_of(globals, &lfp.self_val())?;
-    if let Some(v) = lfp.self_val().as_weakmap_inner_mut().remove(lfp.arg(0)) {
+    if let Some(v) = lfp.self_val().as_weakmap_inner_mut().remove(arg0) {
         return Ok(v);
     }
     // A miss runs the block on the key, if one was given.
     match lfp.block() {
         Some(bh) => {
             let data = vm.get_block_data(globals, bh)?;
-            vm.invoke_block(globals, &data, &[lfp.arg(0)])
+            vm.invoke_block(globals, &data, &[arg0])
         }
         None => Ok(Value::nil()),
     }
@@ -291,10 +302,16 @@ fn weakmap_delete(
 
 /// WeakMap#key?(key) -> bool
 #[monoruby_builtin]
-fn weakmap_key_p(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn weakmap_key_p(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let this = lfp.self_val();
     let m = map_of(globals, &this)?;
-    Ok(Value::bool(m.get(lfp.arg(0)).is_some()))
+    Ok(Value::bool(m.get(arg0).is_some()))
 }
 
 /// WeakMap#size -> Integer
@@ -825,10 +842,11 @@ fn weakkeymap_index(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     map_of(globals, &self_val)?;
-    let found = weakkeymap_find_position(vm, globals, self_val, lfp.arg(0))?;
+    let found = weakkeymap_find_position(vm, globals, self_val, arg0)?;
     Ok(match found {
         Some(i) => map_of(globals, &self_val)?.entries()[i].1,
         None => Value::nil(),
@@ -842,10 +860,12 @@ fn weakkeymap_index_assign(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
     let mut self_val = lfp.self_val();
     map_of(globals, &self_val)?;
-    let (key, value) = (lfp.arg(0), lfp.arg(1));
+    let (key, value) = (arg0, arg1);
     // A key with no cell can never be collected, so the pair could
     // never be cleared and the map would leak. CRuby refuses it.
     if key.try_rvalue().is_none() {
@@ -875,10 +895,11 @@ fn weakkeymap_getkey(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     map_of(globals, &self_val)?;
-    let found = weakkeymap_find_position(vm, globals, self_val, lfp.arg(0))?;
+    let found = weakkeymap_find_position(vm, globals, self_val, arg0)?;
     Ok(match found {
         Some(i) => map_of(globals, &self_val)?.entries()[i].0,
         None => Value::nil(),
@@ -892,10 +913,11 @@ fn weakkeymap_key_p(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     map_of(globals, &self_val)?;
-    let found = weakkeymap_find_position(vm, globals, self_val, lfp.arg(0))?;
+    let found = weakkeymap_find_position(vm, globals, self_val, arg0)?;
     Ok(Value::bool(found.is_some()))
 }
 
@@ -906,10 +928,10 @@ fn weakkeymap_delete(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    key: Value,
 ) -> Result<Value> {
     let mut self_val = lfp.self_val();
     map_of(globals, &self_val)?;
-    let key = lfp.arg(0);
     if let Some(i) = weakkeymap_find_position(vm, globals, self_val, key)? {
         return Ok(self_val.as_weakmap_inner_mut().remove_at(i));
     }

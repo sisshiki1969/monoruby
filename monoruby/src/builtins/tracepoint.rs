@@ -434,16 +434,34 @@ impl TraceArg {
 }
 
 pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
-    globals.define_builtin_class_func(kernel, "__tp_event_flag", tp_event_flag, 1);
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__tp_event_flag", TP_EVENT_FLAG_SIG).class_method(),
+    );
     globals.define_builtin_class_func(kernel, "__tp_enable", tp_enable, 7);
-    globals.define_builtin_class_func(kernel, "__tp_disable", tp_disable, 1);
-    globals.define_builtin_class_func(kernel, "__tp_enabled", tp_enabled, 1);
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__tp_disable", TP_DISABLE_SIG).class_method(),
+    );
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__tp_enabled", TP_ENABLED_SIG).class_method(),
+    );
     globals.define_builtin_class_func(kernel, "__tp_attr", tp_attr, 1);
     globals.define_builtin_class_func(kernel, "__tp_allow_reentry", tp_allow_reentry, 0);
     globals.define_builtin_class_func(kernel, "__debug_frames", debug_frames, 0);
-    globals.define_builtin_module_func(kernel, "set_trace_func", set_trace_func, 1);
-    globals.define_builtin_func(THREAD_CLASS, "set_trace_func", thread_set_trace_func, 1);
-    globals.define_builtin_func(THREAD_CLASS, "add_trace_func", thread_add_trace_func, 1);
+    globals.define_builtin(
+        kernel,
+        builtin_sig("set_trace_func", SET_TRACE_FUNC_SIG).module_function(),
+    );
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("set_trace_func", THREAD_SET_TRACE_FUNC_SIG),
+    );
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("add_trace_func", THREAD_ADD_TRACE_FUNC_SIG),
+    );
 }
 
 ///
@@ -487,10 +505,11 @@ fn trace_func(
 fn set_trace_func(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    trace_func(vm, globals, lfp.arg(0), Value::nil(), false)
+    trace_func(vm, globals, arg0, Value::nil(), false)
 }
 
 #[monoruby_builtin]
@@ -499,8 +518,9 @@ fn thread_set_trace_func(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    trace_func(vm, globals, lfp.arg(0), lfp.self_val(), false)
+    trace_func(vm, globals, arg0, lfp.self_val(), false)
 }
 
 #[monoruby_builtin]
@@ -509,15 +529,22 @@ fn thread_add_trace_func(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    trace_func(vm, globals, lfp.arg(0), lfp.self_val(), true)
+    trace_func(vm, globals, arg0, lfp.self_val(), true)
 }
 
 /// `Kernel.__tp_event_flag(name)`: the bits of the event *name*
 /// (`symbol2event_flag`), or nil for a name that is no event.
 #[monoruby_builtin]
-fn tp_event_flag(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let Some(name) = lfp.arg(0).try_symbol() else {
+fn tp_event_flag(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let Some(name) = arg0.try_symbol() else {
         return Ok(Value::nil());
     };
     let name = name.get_name();
@@ -710,8 +737,13 @@ fn first_line_of(sites: &[TraceSite]) -> Option<u32> {
 /// `Kernel.__tp_disable(tp)`: take *tp* off the hook table. Answers
 /// whether it was there.
 #[monoruby_builtin]
-fn tp_disable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let tp = lfp.arg(0);
+fn tp_disable(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    tp: Value,
+) -> Result<Value> {
     let before = globals.trace.hooks.len();
     globals.trace.hooks.retain(|h| h.tp.id() != tp.id());
     globals.trace.update();
@@ -722,8 +754,14 @@ fn tp_disable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 
 /// `Kernel.__tp_enabled(tp)`
 #[monoruby_builtin]
-fn tp_enabled(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(globals.trace.is_enabled(lfp.arg(0))))
+fn tp_enabled(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    Ok(Value::bool(globals.trace.is_enabled(arg0)))
 }
 
 ///

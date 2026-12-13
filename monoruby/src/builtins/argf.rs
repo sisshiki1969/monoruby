@@ -29,10 +29,7 @@ pub(super) fn init(globals: &mut Globals) {
         .define_dotted_class("ARGF.class", Some(object_class), ObjTy::ARGF);
     let argf_class = klass.id();
 
-    globals.define_builtin(
-        argf_class,
-        builtin("new", argf_new, 0).rest().class_method(),
-    );
+    globals.define_builtin(argf_class, builtin_sig("new", ARGF_NEW_SIG).class_method());
 
     globals.define_builtin(
         argf_class,
@@ -61,7 +58,7 @@ pub(super) fn init(globals: &mut Globals) {
             .kw(&["chomp"])
             .kw_rest(),
     );
-    globals.define_builtin(argf_class, builtin("read", read, 0).max(2));
+    globals.define_builtin(argf_class, builtin_sig("read", READ_SIG));
     globals.define_builtin(argf_class, builtin("readpartial", readpartial, 1).max(2));
     globals.define_builtin(
         argf_class,
@@ -79,8 +76,8 @@ pub(super) fn init(globals: &mut Globals) {
 
     globals.define_builtin(argf_class, builtin("eof?", eof_p, 0).aliases(&["eof"]));
     globals.define_builtin(argf_class, builtin("pos", pos, 0).aliases(&["tell"]));
-    globals.define_builtin_func(argf_class, "pos=", pos_assign, 1);
-    globals.define_builtin(argf_class, builtin("seek", seek, 1).max(2));
+    globals.define_builtin(argf_class, builtin_sig("pos=", POS_ASSIGN_SIG));
+    globals.define_builtin(argf_class, builtin_sig("seek", SEEK_SIG));
     globals.define_builtin_func(argf_class, "rewind", rewind, 0);
     globals.define_builtin_func(argf_class, "close", close, 0);
     globals.define_builtin_func(argf_class, "closed?", closed_p, 0);
@@ -94,16 +91,19 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(argf_class, builtin("fileno", fileno, 0).aliases(&["to_i"]));
     globals.define_builtin(argf_class, builtin("file", file, 0).aliases(&["to_io"]));
     globals.define_builtin_func(argf_class, "lineno", lineno, 0);
-    globals.define_builtin_func(argf_class, "lineno=", lineno_assign, 1);
+    globals.define_builtin(argf_class, builtin_sig("lineno=", LINENO_ASSIGN_SIG));
     globals.define_builtin(argf_class, builtin("to_s", to_s, 0).aliases(&["inspect"]));
 
     globals.define_builtin_func(argf_class, "binmode", binmode, 0);
     globals.define_builtin_func(argf_class, "binmode?", binmode_p, 0);
-    globals.define_builtin(argf_class, builtin("set_encoding", set_encoding, 0).rest());
+    globals.define_builtin(argf_class, builtin_sig("set_encoding", SET_ENCODING_SIG));
     globals.define_builtin_func(argf_class, "external_encoding", external_encoding, 0);
     globals.define_builtin_func(argf_class, "internal_encoding", internal_encoding, 0);
     globals.define_builtin_func(argf_class, "inplace_mode", inplace_mode, 0);
-    globals.define_builtin_func(argf_class, "inplace_mode=", inplace_mode_assign, 1);
+    globals.define_builtin(
+        argf_class,
+        builtin_sig("inplace_mode=", INPLACE_MODE_ASSIGN_SIG),
+    );
 
     globals.define_builtin(argf_class, builtin("write", write, 0).rest());
     globals.define_builtin(argf_class, builtin("print", print, 0).rest());
@@ -120,12 +120,17 @@ pub(super) fn init(globals: &mut Globals) {
 }
 
 #[monoruby_builtin]
-fn argf_new(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn argf_new(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     // The arguments are the new object's ARGV (CRuby's argf_initialize);
     // none means no files, so it reads `$stdin`. Only the global ARGF is
     // bound to the process's ARGV.
-    let args = lfp.arg(0).as_array();
     let queue = Value::array_from_iter(args.iter().cloned());
     Ok(Value::new_argf(class_id, ArgfInner::new(queue)))
 }
@@ -652,9 +657,16 @@ fn each_line(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
 ///                      boundaries; `nil` at EOF; `""` for `len == 0`.
 /// - `read(len, buf)` → fills and returns `buf`.
 #[monoruby_builtin]
-fn read(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn read(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+) -> Result<Value> {
     let argf = lfp.self_val();
-    let length = match lfp.try_arg(0) {
+    let length = match arg0 {
         None => None,
         Some(v) if v.is_nil() => None,
         Some(v) => {
@@ -667,7 +679,7 @@ fn read(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             Some(l as usize)
         }
     };
-    let outbuf = lfp.try_arg(1).filter(|v| !v.is_nil());
+    let outbuf = arg1.filter(|v| !v.is_nil());
     let mut collected: Vec<u8> = vec![];
     let mut enc: Option<(crate::value::Encoding, Option<crate::value::Encoding>)> = None;
     let mut had_stream = false;
@@ -1004,23 +1016,36 @@ fn pos(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 }
 
 #[monoruby_builtin]
-fn pos_assign(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn pos_assign(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let stream = stream_or_argument_error(vm, globals, lfp.self_val(), " to set position")?;
     vm.invoke_method_inner(
         globals,
         IdentId::get_id("pos="),
         stream,
-        &[lfp.arg(0)],
+        &[arg0],
         None,
         None,
     )
 }
 
 #[monoruby_builtin]
-fn seek(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn seek(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     let stream = stream_or_argument_error(vm, globals, lfp.self_val(), " to seek")?;
-    let mut args = vec![lfp.arg(0)];
-    if let Some(w) = lfp.try_arg(1) {
+    let mut args = vec![arg0];
+    if let Some(w) = arg1 {
         args.push(w);
     }
     vm.invoke_method_inner(globals, IdentId::get_id("seek"), stream, &args, None, None)
@@ -1139,12 +1164,13 @@ fn lineno_assign(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let n = lfp.arg(0).coerce_to_int_i64(vm, globals)?;
+    let n = arg0.coerce_to_int_i64(vm, globals)?;
     let inner = expect_inner(lfp.self_val())?;
     inner.lineno = n;
     globals.set_lineno(Value::integer(n));
-    Ok(lfp.arg(0))
+    Ok(arg0)
 }
 
 #[monoruby_builtin]
@@ -1177,9 +1203,15 @@ fn binmode_p(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePt
 }
 
 #[monoruby_builtin]
-fn set_encoding(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn set_encoding(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let argf = lfp.self_val();
-    let args: Vec<Value> = lfp.arg(0).as_array().iter().cloned().collect();
+    let args: Vec<Value> = rest.iter().cloned().collect();
     // The encodings are set on the stream being read, opened for it if
     // need be, and remembered for the ones after it only once that
     // stream took them (`argf_set_encoding`).
@@ -1266,8 +1298,8 @@ fn inplace_mode_assign(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let inner = expect_inner(lfp.self_val())?;
     if arg.is_nil() {
         inner.inplace = None;

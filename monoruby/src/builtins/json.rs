@@ -48,10 +48,13 @@ fn setup_parser(
     let parser = expect_module(globals, lfp.arg(1))?.id();
     globals.define_builtin(
         config,
-        builtin("initialize", parser_config_initialize, 1).private(),
+        builtin_sig("initialize", PARSER_CONFIG_INITIALIZE_SIG).private(),
     );
-    globals.define_builtin_func(config, "parse", parser_config_parse, 1);
-    globals.define_builtin_class_func(parser, "parse", parser_m_parse, 2);
+    globals.define_builtin(config, builtin_sig("parse", PARSER_CONFIG_PARSE_SIG));
+    globals.define_builtin(
+        parser,
+        builtin_sig("parse", PARSER_M_PARSE_SIG).class_method(),
+    );
     Globals::class_version_inc();
     Ok(Value::nil())
 }
@@ -70,10 +73,16 @@ fn setup_generator(
     STATE_CLASS.set(Some(state));
     FRAGMENT_CLASS.set(json_constant(globals, "Fragment").map(|m| m.id()));
 
-    globals.define_builtin_class_func(state, "from_state", state_s_from_state, 1);
+    globals.define_builtin(
+        state,
+        builtin_sig("from_state", STATE_S_FROM_STATE_SIG).class_method(),
+    );
     globals.define_builtin_class_func(state, "generate", state_s_generate, 3);
-    globals.define_builtin(state, builtin("_configure", state_configure, 1).private());
-    globals.define_builtin(state, builtin("generate", state_generate, 1).max(2));
+    globals.define_builtin(
+        state,
+        builtin_sig("_configure", STATE_CONFIGURE_SIG).private(),
+    );
+    globals.define_builtin(state, builtin_sig("generate", STATE_GENERATE_SIG));
     globals.define_builtin_func(state, "indent", state_indent, 0);
     globals.define_builtin_func(state, "indent=", state_set_indent, 1);
     globals.define_builtin_func(state, "space", state_space, 0);
@@ -481,10 +490,11 @@ fn parser_config_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     check_frozen(globals, self_val)?;
-    let config = ParserConfig::new(vm, globals, lfp.arg(0))?;
+    let config = ParserConfig::new(vm, globals, arg0)?;
     globals.store.set_ivar(
         self_val,
         IdentId::get_id(PARSER_CONFIG_IVAR),
@@ -504,6 +514,7 @@ fn parser_config_parse(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let stored = globals
         .store
@@ -521,7 +532,7 @@ fn parser_config_parse(
         if let Some(stored) = stored {
             vm.temp_push(stored);
         }
-        let source = convert_encoding(vm, globals, lfp.arg(0))?;
+        let source = convert_encoding(vm, globals, arg0)?;
         parse_bytes(vm, globals, &config, source)
     })
 }
@@ -535,11 +546,13 @@ fn parser_config_parse(
 fn parser_m_parse(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let source = convert_encoding(vm, globals, lfp.arg(0))?;
-    let config = ParserConfig::new(vm, globals, lfp.arg(1))?;
+    let source = convert_encoding(vm, globals, arg0)?;
+    let config = ParserConfig::new(vm, globals, arg1)?;
     parse_bytes(vm, globals, &config, source)
 }
 
@@ -2607,10 +2620,11 @@ fn convert_utf8_to_ascii_only_json(buf: &mut Vec<u8>, bytes: &[u8], script_safe:
 fn state_s_from_state(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    from_state(vm, globals, lfp.arg(0))
+    from_state(vm, globals, arg0)
 }
 
 ///
@@ -2649,15 +2663,17 @@ fn state_generate(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     let config = GenConfig::read(&globals.store, lfp.self_val());
     partial_generate(
         vm,
         globals,
         config,
-        lfp.arg(0),
+        arg0,
         Func::Any,
-        io_arg(lfp.try_arg(1)),
+        io_arg(arg1),
     )
 }
 
@@ -2672,11 +2688,12 @@ fn state_configure(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     check_frozen(globals, self_val)?;
     let mut config = GenConfig::read(&globals.store, self_val);
-    config.configure(vm, globals, lfp.arg(0))?;
+    config.configure(vm, globals, arg0)?;
     config.write(&mut globals.store, self_val)?;
     Ok(self_val)
 }

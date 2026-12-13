@@ -25,11 +25,23 @@ use std::rc::Rc;
 
 pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
     globals.define_builtin_class_func(kernel, "__iseq_ids", iseq_ids, 0);
-    globals.define_builtin_class_func(kernel, "__iseq_info", iseq_info, 1);
-    globals.define_builtin_class_func(kernel, "__iseq_children", iseq_children, 1);
-    globals.define_builtin_class_func(kernel, "__iseq_events", iseq_events, 1);
-    globals.define_builtin_class_func(kernel, "__iseq_params", iseq_params, 1);
-    globals.define_builtin_class_func(kernel, "__iseq_of", iseq_of, 1);
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__iseq_info", ISEQ_INFO_SIG).class_method(),
+    );
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__iseq_children", ISEQ_CHILDREN_SIG).class_method(),
+    );
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__iseq_events", ISEQ_EVENTS_SIG).class_method(),
+    );
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__iseq_params", ISEQ_PARAMS_SIG).class_method(),
+    );
+    globals.define_builtin(kernel, builtin_sig("__iseq_of", ISEQ_OF_SIG).class_method());
 }
 
 /// Whether the body *iseq* can be handed out: not the runtime's own
@@ -112,8 +124,14 @@ fn iseq_ids(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> 
 /// `:eval`, `:method`, `:class` or `:block`.
 ///
 #[monoruby_builtin]
-fn iseq_info(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let iseq = checked(globals, lfp.arg(0))?;
+fn iseq_info(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let iseq = checked(globals, arg0)?;
     let info = &globals.store[iseq];
     let func_id = info.func_id();
     let func = &globals.store[func_id];
@@ -197,10 +215,11 @@ fn iseq_info(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 fn iseq_children(
     _: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let parent = checked(globals, lfp.arg(0))?;
+    let parent = checked(globals, arg0)?;
     let store = &globals.store;
     let outer = &store[parent];
     let script = is_script(globals, parent);
@@ -242,8 +261,14 @@ fn iseq_children(
 /// order of its instructions ([`super::tracepoint::traceable_events`]).
 ///
 #[monoruby_builtin]
-fn iseq_events(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let iseq = checked(globals, lfp.arg(0))?;
+fn iseq_events(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let iseq = checked(globals, arg0)?;
     let mut flat = vec![];
     for (line, event) in super::tracepoint::traceable_events(globals, iseq) {
         let name = super::tracepoint::event_name(event).to_ascii_uppercase();
@@ -259,8 +284,14 @@ fn iseq_events(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 /// `rb_iseq_parameters(iseq, 0)`); `[]` for a script or a class body.
 ///
 #[monoruby_builtin]
-fn iseq_params(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let iseq = checked(globals, lfp.arg(0))?;
+fn iseq_params(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let iseq = checked(globals, arg0)?;
     let func_id = globals.store[iseq].func_id();
     let func = &globals.store[func_id];
     if is_script(globals, iseq) || func.is_classdef() {
@@ -275,8 +306,13 @@ fn iseq_params(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 /// out (a native one, or one of the runtime's own Ruby).
 ///
 #[monoruby_builtin]
-fn iseq_of(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let target = lfp.arg(0);
+fn iseq_of(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    target: Value,
+) -> Result<Value> {
     let func_id = if let Some(method) = target.is_method() {
         method.func_id()
     } else if let Some(method) = target.is_umethod() {
