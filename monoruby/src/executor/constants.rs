@@ -1069,3 +1069,371 @@ impl Executor {
         Ok(None)
     }
 }
+
+impl Executor {
+    ///
+    /// Find Constant in current class context.
+    ///
+    /// This fn returns the value of the constant and the class id of the base object.
+    /// It is necessary to check the base class for keeping cache consistency.
+    ///
+    pub(crate) fn find_constant(
+        &mut self,
+        globals: &mut Globals,
+        site_id: ConstSiteId,
+    ) -> Result<(Value, Option<Value>)> {
+        self.find_constant_impl(globals, site_id, true)
+    }
+
+    ///
+    /// Like [`Self::find_constant`], but the *final* constant name is resolved
+    /// without falling back to `const_missing` — an undefined constant yields
+    /// a `NameError` (mapped to `nil` by the `||=` / `&&=` check path) instead
+    /// of invoking a user `const_missing` hook. The scope (module part) is
+    /// still resolved normally, since evaluating `A::B` in `A::B::C ||= v` is
+    /// an ordinary read that may legitimately fire `const_missing`. Matches
+    /// CRuby, whose constant op-assign checks definedness without `const_missing`.
+    ///
+    pub(crate) fn find_constant_no_missing(
+        &mut self,
+        globals: &mut Globals,
+        site_id: ConstSiteId,
+    ) -> Result<(Value, Option<Value>)> {
+        self.find_constant_impl(globals, site_id, false)
+    }
+
+    pub(super) fn find_constant_impl(
+        &mut self,
+        globals: &mut Globals,
+        site_id: ConstSiteId,
+        final_missing: bool,
+    ) -> Result<(Value, Option<Value>)> {
+        let outer_site = self.const_read_site.replace(site_id);
+        let res = self.find_constant_at_site(globals, site_id, final_missing);
+        self.const_read_site = outer_site;
+        res
+    }
+
+    pub(super) fn find_constant_at_site(
+        &mut self,
+        globals: &mut Globals,
+        site_id: ConstSiteId,
+        final_missing: bool,
+    ) -> Result<(Value, Option<Value>)> {
+        let ConstSiteInfo {
+            name,
+            toplevel,
+            mut prefix,
+            base,
+            ..
+        } = globals.store[site_id].clone();
+        // SAFETY: get_slot is safe to call here because we're accessing a valid slot
+        // that was previously set by the bytecode compiler.
+        let base = base.map(|base| unsafe { self.get_slot(base) }.unwrap());
+        let current_func = self.method_func_id();
+        let mut parent = if let Some(base) = base {
+            base.expect_namespace(&globals.store)?.id()
+        } else if toplevel {
+            OBJECT_CLASS
+        } else if prefix.is_empty() {
+            // Lexical access (`Foo` with no qualifier): visibility is not
+            // enforced. Constants are reachable from their own lexical
+            // scope regardless of `private_constant`.
+            let v = if final_missing {
+                self.search_constant_checked(globals, name, current_func)?
+            } else {
+                match self.search_constant_no_missing(globals, name, current_func)? {
+                    Some(v) => v,
+                    None => return Ok((Value::nil(), None)),
+                }
+            };
+            return Ok((v, None));
+        } else {
+            let parent = prefix.remove(0);
+            self.search_constant_checked(globals, parent, current_func)?
+                .expect_namespace(&globals.store)?
+                .id()
+        };
+        for constant in prefix {
+            // Each intermediate `Foo::Bar::...::Name` lookup is a qualified
+            // access; enforce visibility for it as well. CRuby's
+            // `rb_public_const_get` checks visibility *before* firing
+            // autoload, so a `private_constant` registered on an
+            // autoload entry rejects the access without ever invoking
+            // `require`. Probe the ancestor chain non-triggering to
+            // find the defining class, check visibility, then resolve
+            // (triggering) only if visibility passes.
+            let module = globals[parent].get_module();
+            if let Some(defining) =
+                Self::probe_constant_superclass_with_class(globals, module, constant)
+            {
+                check_constant_visibility(globals, defining, constant)?;
+            }
+            let val = self.get_qualified_constant_with_missing(globals, module, constant)?;
+            parent = val.expect_namespace(&globals.store)?.id();
+        }
+        let module = globals[parent].get_module();
+        if !final_missing {
+            // `||=` / `&&=` definedness check on the (already-resolved) scope:
+            // return the value if the constant exists on the ancestor chain,
+            // otherwise `nil` — without invoking `const_missing`, and without
+            // enforcing `private_constant` visibility (a bare op-assign target
+            // is reachable like a definedness probe).
+            let v = match self.get_constant_superclass_qualified(globals, module, name)? {
+                Some(v) => v,
+                None => Value::nil(),
+            };
+            return Ok((v, base));
+        }
+        if let Some(defining) = Self::probe_constant_superclass_with_class(globals, module, name) {
+            if globals.store[defining].is_constant_private(name) {
+                // A private constant routes through `const_missing` (CRuby
+                // calls it), so a custom hook may intercept. If the hook
+                // (default or `super`) raises, surface the "private
+                // constant" NameError carrying the defining class and name.
+                return match self.invoke_const_missing(globals, module, name) {
+                    Ok(v) => Ok((v, base)),
+                    Err(_) => {
+                        let receiver = globals.store[defining].get_module().get();
+                        Err(MonorubyErr::nameerr_showing(
+                            format_args!(
+                                "private constant {}::",
+                                defining.get_name(&globals.store)
+                            ),
+                            name,
+                            format_args!(" referenced"),
+                            Some(receiver),
+                        ))
+                    }
+                };
+            }
+        }
+        let v = self.get_qualified_constant_with_missing(globals, module, name)?;
+        Ok((v, base))
+    }
+
+    pub(crate) fn set_constant(
+        &mut self,
+        globals: &mut Globals,
+        site_id: ConstSiteId,
+        val: Value,
+    ) -> Result<()> {
+        let ConstSiteInfo {
+            toplevel,
+            base,
+            mut prefix,
+            name,
+            source_loc,
+            ..
+        } = globals.store[site_id].clone();
+        let mut parent = if let Some(base) = base {
+            // SAFETY: get_slot is safe to call here because we're accessing a valid slot
+            // that was previously set by the bytecode compiler.
+            let base = unsafe { self.get_slot(base) }.unwrap();
+            base.expect_namespace(&globals.store)?.id()
+        } else if toplevel {
+            OBJECT_CLASS
+        } else if prefix.is_empty() {
+            // CRuby semantics: an unqualified `X = …` assigns into the
+            // *lexical* class — the cref captured at parse time — not the
+            // runtime class context. The two diverge inside `class_eval` /
+            // `module_eval` / `instance_eval` blocks (and `Struct.new(...) do
+            // ... end`, which uses `module_eval` internally), where the
+            // runtime context is the receiver but the lexical scope is the
+            // block's enclosing scope. Mirror `find_constant` / `def`'s use
+            // of the iseq-recorded lexical context.
+            self.instance_eval_cref_for_definition(globals)?;
+            self.definition_func_id(globals)
+                .lexical_class(&globals.store)
+        } else {
+            let parent = prefix.remove(0);
+            let current_func = self.method_func_id();
+            self.search_constant_checked(globals, parent, current_func)?
+                .expect_namespace(&globals.store)?
+                .id()
+        };
+        // The scope `A::B` of `A::B::C = v` is an ordinary read: each
+        // segment is looked up along the ancestors, with visibility
+        // enforced, and falls back to `const_missing`, as in
+        // `find_constant`.
+        for constant in prefix {
+            let module = globals[parent].get_module();
+            if let Some(defining) =
+                Self::probe_constant_superclass_with_class(globals, module, constant)
+            {
+                check_constant_visibility(globals, defining, constant)?;
+            }
+            parent = self
+                .get_qualified_constant_with_missing(globals, module, constant)?
+                .expect_namespace(&globals.store)?
+                .id();
+        }
+        // `rb_const_set` checks the namespace first: a frozen class or
+        // module takes no new constant.
+        globals.store[parent]
+            .get_module()
+            .as_val()
+            .ensure_not_frozen(&globals.store)?;
+        // Re-initialization warning, matching CRuby's
+        // `rb_const_set_visibility`: the same wording (and same `$stderr`
+        // delivery) used by `Module#const_set` so mspec's `complain`
+        // matcher catches both code-paths.
+        let location = source_loc
+            .as_ref()
+            .map(|(file, line)| format!("{file}:{line}"));
+        self.warn_already_initialized_constant(globals, parent, name, location);
+        globals.set_constant(parent, name, val);
+        if let Some((file, line)) = &source_loc {
+            globals.store[parent].record_constant_location(name, file.clone(), *line);
+        }
+        let receiver = globals.store[parent].get_module().into();
+        let site = source_loc.map(|(file, line)| HookSite::Line(file, line));
+        self.invoke_const_added(globals, receiver, name, site)
+    }
+
+    /// Run `receiver.const_added(name)`, with `site` (the definition's
+    /// location) visible to `caller_locations` inside the hook — see
+    /// `hook_sites`.
+    pub(crate) fn invoke_const_added(
+        &mut self,
+        globals: &mut Globals,
+        receiver: Value,
+        name: IdentId,
+        site: Option<HookSite>,
+    ) -> Result<()> {
+        let pushed = site.is_some_and(|site| {
+            self.hook_sites.push(site);
+            true
+        });
+        let res = self.invoke_method_inner(
+            globals,
+            IdentId::CONST_ADDED,
+            receiver,
+            &[Value::symbol(name)],
+            None,
+            None,
+        );
+        if pushed {
+            self.hook_sites.pop();
+        }
+        res?;
+        Ok(())
+    }
+
+    ///
+    /// Find and return a class variable with `name`.
+    ///
+    pub(crate) fn find_class_variable(
+        &self,
+        globals: &mut Globals,
+        name: IdentId,
+    ) -> Result<Value> {
+        let parent = self.get_parent(globals)?;
+        globals.get_class_variable(parent, name).map(|(_, v)| v)
+    }
+
+    ///
+    /// [`Self::find_class_variable`] for a `LoadCvar` site, through the
+    /// site's cache word (`cache`, the instruction's second word):
+    /// `cvar_state << 32 | owner`, the class the name resolved to from
+    /// this site's scope. While the state stands, nothing that decides the
+    /// resolution has changed (`globals::cvar_state`): the walk up the
+    /// ancestry, its "overtaken" check and the lexical scope walk are all
+    /// skipped, and the read is one lookup in the owner's table.
+    ///
+    pub(crate) fn find_class_variable_cached(
+        &self,
+        globals: &mut Globals,
+        name: IdentId,
+        cache: &mut u64,
+    ) -> Result<Value> {
+        let state = crate::globals::cvar_state();
+        if (*cache >> 32) as u32 == state
+            && let Some(owner) = ClassId::from(*cache as u32)
+            && let Some(v) = globals.own_class_variable(owner, name)
+        {
+            return Ok(v);
+        }
+        let parent = self.get_parent(globals)?;
+        let (owner, v) = globals.get_class_variable(parent, name)?;
+        *cache = ((state as u64) << 32) | owner.id().u32() as u64;
+        Ok(v)
+    }
+
+    ///
+    /// Set a class variable with `name` to `val` for a `StoreCvar` site:
+    /// in the class that already defines it, else in the lexical parent,
+    /// through the site's cache word (see [`Self::find_class_variable_cached`]).
+    ///
+    pub(crate) fn set_class_variable_cached(
+        &self,
+        globals: &mut Globals,
+        name: IdentId,
+        val: Value,
+        cache: &mut u64,
+    ) -> Result<()> {
+        if (*cache >> 32) as u32 == crate::globals::cvar_state()
+            && let Some(owner) = ClassId::from(*cache as u32)
+        {
+            // The owner has the variable (removing it moves the state),
+            // so this store creates nothing and leaves the state alone.
+            globals.set_class_variable(owner, name, val);
+            return Ok(());
+        }
+        let parent = self.get_parent(globals)?;
+        let owner = match globals.search_class_variables_superclass(parent, name) {
+            Some((module, _)) => module,
+            None => parent,
+        };
+        globals.set_class_variable(owner.id(), name, val);
+        // Read after the store: creating the variable moved the state, and
+        // from now on the name resolves to `owner` from this scope.
+        *cache = ((crate::globals::cvar_state() as u64) << 32) | owner.id().u32() as u64;
+        Ok(())
+    }
+
+    ///
+    /// Get the parent module of the current context.
+    ///
+    /// Walks outward from the innermost running func along the static
+    /// mother chain: a plain block defers to its enclosing method, but
+    /// a receiver-anchored eval body (`class_eval("...")`) carries its
+    /// own stamped `lexical_context` even though it *runs* as a block,
+    /// so the runtime method frame must not be consulted directly.
+    ///
+    /// Singleton-class cref entries are skipped (CRuby's
+    /// `vm_get_cvar_base`): `class << obj` bodies, `def self.f`, and
+    /// `instance_eval("...")` — whose eval iseq's innermost entry
+    /// stands for the receiver's singleton class — all resolve class
+    /// variables in the enclosing non-singleton scope (or fail with
+    /// the toplevel error).
+    pub(super) fn get_parent(&self, globals: &Globals) -> Result<Module> {
+        let fid = self.cfp().lfp().func_id();
+        if let Some(mut iseq_id) = globals.store[fid].is_iseq() {
+            loop {
+                let iseq = &globals.store[iseq_id];
+                // The innermost entry of an `instance_eval "..."` body
+                // is its singleton cref whether or not the receiver has
+                // a singleton class yet.
+                let skip = iseq.instance_eval_class.is_some() as usize;
+                for parent in iseq.lexical_context.iter().rev().skip(skip) {
+                    let module = globals[*parent].get_module();
+                    if module.is_singleton().is_none() {
+                        return Ok(module);
+                    }
+                }
+                // Outward one enclosing body at a time: a string eval
+                // body sits between a block written in it and the
+                // method that called the eval.
+                let enclosing = iseq.outer.unwrap_or(iseq.mother().0);
+                if enclosing == iseq_id {
+                    break;
+                }
+                iseq_id = enclosing;
+            }
+        }
+        Err(MonorubyErr::runtimeerr(
+            "class variable access from toplevel",
+        ))
+    }
+}

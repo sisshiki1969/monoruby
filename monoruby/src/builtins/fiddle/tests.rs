@@ -1,0 +1,707 @@
+use crate::tests::*;
+
+// The harness's reference Ruby runs with `--disable-gem`, so the
+// ffi gem is unavailable to compare against. These tests instead
+// drive the shared low-level primitives registered in `init` above
+// (`Fiddle.___dlopen`/`___dlsym`/`___call`/`___read`/`___write`/…) and
+// embed their own `raise` assertions — a misbehaving primitive
+// surfaces as a monoruby-side exception and fails the test.
+//
+// Type codes match the constants defined at the top of this file
+// (kept in sync with `gem/ffi_c.rb` and `stdlib/fiddle.rb`).
+// CRuby's Fiddle convention: positive=signed, negation=unsigned.
+// SIZE_T is an alias of ULONG (= -LONG = -5) on x86-64.
+// Library names differ by platform: Linux ships glibc as `libc.so.6`
+// and libm as `libm.so.6`; macOS folds both into a single
+// `libSystem.B.dylib` (since 10.4) and has no separate libm. Pick
+// the right names at runtime via `RUBY_PLATFORM` so the same Ruby
+// fixture works on either OS.
+const TYPE_PRELUDE: &str = r#"
+        TY_VOIDP  = 1
+        TY_INT    = 4
+        TY_LLONG  = 6
+        TY_DOUBLE = 8
+        TY_SIZE_T = -5
+        __libc, __libm = case RUBY_PLATFORM
+          when /darwin/ then ["/usr/lib/libSystem.B.dylib", "/usr/lib/libSystem.B.dylib"]
+          else               ["libc.so.6", "libm.so.6"]
+        end
+        LIBC = Fiddle.___dlopen(__libc)
+        LIBM = Fiddle.___dlopen(__libm) || Fiddle.___dlopen(__libc)
+    "#;
+
+// Regression for https://github.com/sisshiki1969/monoruby/pull/337:
+// Ruby strings must be NUL-terminated before being handed to C via
+// a `TYPE_VOIDP` argument. Without the fix, `strlen` read past the
+// end of the string buffer and returned a length that depended on
+// whatever garbage followed in memory — the cause of the garbled
+// optcarrot window title.
+#[test]
+fn fiddle_string_is_nul_terminated() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            strlen = Fiddle.___dlsym(LIBC, "strlen")
+            call = ->(s) {{ Fiddle.___call(strlen, [s], [TY_VOIDP], TY_SIZE_T) }}
+            raise unless call.call("")               == 0
+            raise unless call.call("hello")          == 5
+            raise unless call.call("hello_optcarrot") == 15
+            # Short strings placed back-to-back used to leak neighbouring
+            # bytes through strlen before the fix; loop many times so at
+            # least one iteration trips any non-zero byte left over in
+            # the small-string inline buffer.
+            50.times do |i|
+              s = "t_#{{i}}"
+              actual = call.call(s)
+              raise "strlen=#{{actual}} bytesize=#{{s.bytesize}}" unless actual == s.bytesize
+            end
+            :ok
+            "#
+    ));
+}
+
+// `Fiddle::Pointer.malloc` / `Fiddle::Pointer[]`, the two ways a
+// caller gets memory to hand to C: a fresh block, and a String's own
+// bytes. The block a `malloc` returns is owned by the GC here rather
+// than by a `freefunc`, so what this pins down is that it is
+// zero-filled, readable and writable through the pointer, and
+// released by the block form -- and that `[]` really aliases the
+// String, rather than copying it.
+#[test]
+fn fiddle_pointer_malloc_and_to_ptr() {
+    run_test_no_result_check(
+        r#"
+            require "fiddle"
+
+            buf = Fiddle::Pointer.malloc(16)
+            raise "null" if buf.null?
+            raise "size" unless buf.size == 16
+            raise "zeroed" unless buf[0, 16] == "\0" * 16
+            buf[0, 5] = "hello"
+            raise "roundtrip" unless buf[0, 5] == "hello"
+
+            # The block form owns the memory and gives it up on the way out.
+            inner = nil
+            value = Fiddle::Pointer.malloc(8) do |p|
+              inner = p
+              p[0, 3] = "abc"
+              p[0, 3]
+            end
+            raise "block value" unless value == "abc"
+            raise "freed?" unless inner.freed?
+            raise "nulled" unless inner.null?
+
+            # `[]` points into the String itself: what C writes there, Ruby reads.
+            str = "abcdef".b
+            ptr = Fiddle::Pointer[str]
+            raise "size" unless ptr.size == 6
+            raise "read" unless ptr[0, 6] == "abcdef"
+            ptr[0, 3] = "XYZ"
+            raise "aliasing" unless str == "XYZdef"
+            raise "address" unless Fiddle::Pointer[str].to_i == ptr.to_i
+
+            # ... and keeps it alive, which is the caller's problem in CRuby.
+            kept = Fiddle::Pointer[("held " + "by the pointer").b]
+            3.times { GC.start }
+            raise "collected" unless kept[0, 19] == "held by the pointer"
+
+            raise "Integer" unless Fiddle::Pointer[1234].to_i == 1234
+            raise "Pointer" unless Fiddle::Pointer[ptr].equal?(ptr)
+            [nil, Object.new].each do |bad|
+              begin
+                Fiddle::Pointer[bad]
+                raise "expected TypeError for #{bad.class}"
+              rescue TypeError
+              end
+            end
+            :ok
+            "#,
+    );
+}
+
+// An object that answers `to_i` with an address -- `Fiddle::Pointer`
+// itself, above all -- is a `void *` argument, through the general
+// call path and the prepared one alike.
+#[test]
+fn fiddle_voidp_arg_accepts_a_pointer_object() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            require "fiddle"
+            memcpy = Fiddle.___dlsym(LIBC, "memcpy")
+
+            src = Fiddle::Pointer["abcdefgh"]
+            dst = Fiddle::Pointer.malloc(8)
+            Fiddle.___call(memcpy, [dst, src, 8], [TY_VOIDP, TY_VOIDP, TY_SIZE_T], TY_VOIDP)
+            raise "___call" unless dst[0, 8] == "abcdefgh"
+
+            prepared = Fiddle::Function.new(memcpy, [TY_VOIDP, TY_VOIDP, TY_SIZE_T], TY_VOIDP)
+            dst2 = Fiddle::Pointer.malloc(8)
+            prepared.call(dst2, src, 8)
+            raise "prepared" unless dst2[0, 8] == "abcdefgh"
+
+            # Objects with no address to give still raise, rather than
+            # passing something arbitrary to C.
+            begin
+              Fiddle.___call(memcpy, [dst, Object.new, 1], [TY_VOIDP, TY_VOIDP, TY_SIZE_T], TY_VOIDP)
+              raise "expected TypeError"
+            rescue TypeError
+            end
+            :ok
+            "#
+    ));
+}
+
+// Two `:string` arguments forwarded in one call — exercises the
+// CArg storage path that keeps multiple NUL-terminated buffers
+// alive at once.
+#[test]
+fn fiddle_two_string_args() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            strcmp = Fiddle.___dlsym(LIBC, "strcmp")
+            call = ->(a, b) {{ Fiddle.___call(strcmp, [a, b], [TY_VOIDP, TY_VOIDP], TY_INT) }}
+            raise unless call.call("abc", "abc") == 0
+            raise unless call.call("abc", "abd")  < 0
+            raise unless call.call("abd", "abc")  > 0
+            20.times do |i|
+              raise unless call.call("k_#{{i}}", "k_#{{i}}") == 0
+            end
+            :ok
+            "#
+    ));
+}
+
+// Integer args/returns of varying widths.
+#[test]
+fn fiddle_integer_roundtrip() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            abs   = Fiddle.___dlsym(LIBC, "abs")
+            llabs = Fiddle.___dlsym(LIBC, "llabs")
+            raise unless Fiddle.___call(abs,   [-42], [TY_INT],   TY_INT)   == 42
+            raise unless Fiddle.___call(abs,   [ 42], [TY_INT],   TY_INT)   == 42
+            raise unless Fiddle.___call(llabs, [-1_000_000_000_000], [TY_LLONG], TY_LLONG) == 1_000_000_000_000
+            raise unless Fiddle.___call(llabs, [ 1_000_000_000_000], [TY_LLONG], TY_LLONG) == 1_000_000_000_000
+            :ok
+            "#
+    ));
+}
+
+// Double args/returns via libm's `sqrt` and `floor`.
+#[test]
+fn fiddle_double_args() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            sqrt  = Fiddle.___dlsym(LIBM, "sqrt")
+            floor = Fiddle.___dlsym(LIBM, "floor")
+            raise unless Fiddle.___call(sqrt,  [0.0], [TY_DOUBLE], TY_DOUBLE) == 0.0
+            raise unless (Fiddle.___call(sqrt, [2.0], [TY_DOUBLE], TY_DOUBLE) - Math.sqrt(2.0)).abs < 1e-12
+            raise unless Fiddle.___call(floor, [3.7],  [TY_DOUBLE], TY_DOUBLE) == 3.0
+            raise unless Fiddle.___call(floor, [-0.5], [TY_DOUBLE], TY_DOUBLE) == -1.0
+            :ok
+            "#
+    ));
+}
+
+// Typed memory read/write at a heap address via ___malloc / ___write
+// / ___read / ___free — exercises the numeric argument path for
+// int and double without involving the ffi gem.
+#[test]
+fn fiddle_read_write_roundtrip() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            ptr = Fiddle.___malloc(16)
+            raise "malloc returned NULL" if ptr == 0
+            begin
+              Fiddle.___write(ptr, TY_INT, 0x41424344)
+              raise unless Fiddle.___read(ptr, TY_INT) == 0x41424344
+              Fiddle.___write(ptr, TY_DOUBLE, 3.14)
+              raise unless Fiddle.___read(ptr, TY_DOUBLE) == 3.14
+            ensure
+              Fiddle.___free(ptr)
+            end
+            :ok
+            "#
+    ));
+}
+
+// A double that arrives as a method argument is not already in an fpr,
+// so the inlined `___write` converts it into one, and that conversion
+// goes through rdi, where the address had been put. `Fiddle::Pointer`'s
+// own `write_double` is exactly this shape. The literal in the test
+// above never reaches it: a constant loads straight into an fpr.
+#[test]
+fn fiddle_write_double_argument() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            def store(ptr, v) = Fiddle.___write(ptr, TY_DOUBLE, v)
+            ptr = Fiddle.___malloc(8)
+            raise "malloc returned NULL" if ptr == 0
+            begin
+              1000.times {{ |i| store(ptr, i * 1.5) }}
+              raise unless Fiddle.___read(ptr, TY_DOUBLE) == 1498.5
+            ensure
+              Fiddle.___free(ptr)
+            end
+            :ok
+            "#
+    ));
+}
+
+// `___read_string` stops at the first NUL byte; `___read_bytes`
+// takes an explicit length. Verifying both on the same buffer keeps
+// the string-read path in sync with the NUL-termination behaviour
+// of the write path.
+#[test]
+fn fiddle_read_string_and_bytes() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            ptr = Fiddle.___malloc(32)
+            raise if ptr == 0
+            begin
+              Fiddle.___write_bytes(ptr, "hello\0world\0junk")
+              raise unless Fiddle.___read_string(ptr)    == "hello"
+              raise unless Fiddle.___read_bytes(ptr, 11) == "hello\0world"
+            ensure
+              Fiddle.___free(ptr)
+            end
+            :ok
+            "#
+    ));
+}
+
+// Hot loop over `Fiddle.___read` / `Fiddle.___write` with
+// compile-time-constant type codes — exercises the inline JIT
+// path that emits a typed load/store instead of dispatching
+// through the Rust builtin.
+#[test]
+fn fiddle_read_write_inline_jit() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            TY_CHAR   = 2
+            TY_UCHAR  = -2
+            TY_SHORT  = 3
+            TY_USHORT = -3
+            TY_UINT   = -4
+            ptr = Fiddle.___malloc(16)
+            raise "malloc returned NULL" if ptr == 0
+            begin
+              200.times do
+                Fiddle.___write(ptr, TY_CHAR,   -42)
+                raise unless Fiddle.___read(ptr, TY_CHAR)   == -42
+                Fiddle.___write(ptr, TY_UCHAR,  200)
+                raise unless Fiddle.___read(ptr, TY_UCHAR)  == 200
+                Fiddle.___write(ptr, TY_SHORT,  -12345)
+                raise unless Fiddle.___read(ptr, TY_SHORT)  == -12345
+                Fiddle.___write(ptr, TY_USHORT, 60000)
+                raise unless Fiddle.___read(ptr, TY_USHORT) == 60000
+                Fiddle.___write(ptr, TY_INT,    0x41424344)
+                raise unless Fiddle.___read(ptr, TY_INT)    == 0x41424344
+                Fiddle.___write(ptr, TY_UINT,   0xDEADBEEF)
+                raise unless Fiddle.___read(ptr, TY_UINT)   == 0xDEADBEEF
+                Fiddle.___write(ptr, TY_DOUBLE, 3.14)
+                raise unless Fiddle.___read(ptr, TY_DOUBLE) == 3.14
+              end
+            ensure
+              Fiddle.___free(ptr)
+            end
+            :ok
+            "#
+    ));
+}
+
+// Passing `nil` as `TYPE_VOIDP` resolves to a NULL pointer.
+// `memcpy(NULL, NULL, 0)` is well-defined on glibc — the zero
+// length short-circuits before any dereference.
+#[test]
+fn fiddle_null_pointer_arg() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            memcpy = Fiddle.___dlsym(LIBC, "memcpy")
+            res = Fiddle.___call(memcpy, [nil, nil, 0], [TY_VOIDP, TY_VOIDP, TY_SIZE_T], TY_VOIDP)
+            raise unless res == 0
+            :ok
+            "#
+    ));
+}
+
+// A prepared call must agree with `___call` across every argument and
+// return kind: the CIF is now built from the type codes alone, so a
+// disagreement with `value_to_carg`'s choice of CArg width would hand
+// libffi a value of the wrong size.
+#[test]
+fn fiddle_prepare_matches_call() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            abs    = Fiddle.___dlsym(LIBC, "abs")
+            llabs  = Fiddle.___dlsym(LIBC, "llabs")
+            strlen = Fiddle.___dlsym(LIBC, "strlen")
+            memcpy = Fiddle.___dlsym(LIBC, "memcpy")
+            pow    = Fiddle.___dlsym(LIBM, "pow")
+
+            p_abs    = Fiddle.___prepare(abs,    [TY_INT],   TY_INT)
+            p_llabs  = Fiddle.___prepare(llabs,  [TY_LLONG], TY_LLONG)
+            p_strlen = Fiddle.___prepare(strlen, [TY_VOIDP], TY_SIZE_T)
+            p_memcpy = Fiddle.___prepare(memcpy, [TY_VOIDP, TY_VOIDP, TY_SIZE_T], TY_VOIDP)
+            p_pow    = Fiddle.___prepare(pow,    [TY_DOUBLE, TY_DOUBLE], TY_DOUBLE)
+
+            # int / long long, both signs
+            [-42, 0, 42].each do |n|
+              raise unless Fiddle.___invoke(p_abs, n) == Fiddle.___call(abs, [n], [TY_INT], TY_INT)
+            end
+            [-1_000_000_000_000, 1_000_000_000_000].each do |n|
+              raise unless Fiddle.___invoke(p_llabs, n) == n.abs
+            end
+
+            # String argument keeps the NUL-termination guarantee
+            ["", "hello", "hello_optcarrot"].each do |s|
+              raise unless Fiddle.___invoke(p_strlen, s) == s.bytesize
+            end
+
+            # nil as a NULL pointer, and a pointer return
+            raise unless Fiddle.___invoke(p_memcpy, nil, nil, 0) == 0
+
+            # double in, double out
+            raise unless Fiddle.___invoke(p_pow, 2.0, 10.0) == 1024.0
+
+            # 0-arg signatures are prepared too
+            getpid = Fiddle.___dlsym(LIBC, "getpid")
+            p_getpid = Fiddle.___prepare(getpid, [], TY_INT)
+            raise unless Fiddle.___invoke(p_getpid) == Fiddle.___call(getpid, [], [], TY_INT)
+
+            # arity is enforced against the prepared signature
+            begin
+              Fiddle.___invoke(p_abs)
+              raise "expected ArgumentError for too few"
+            rescue ArgumentError
+            end
+            begin
+              Fiddle.___invoke(p_abs, 1, 2)
+              raise "expected ArgumentError for too many"
+            rescue ArgumentError
+            end
+
+            # a signature ___invoke cannot serve is refused at prepare time,
+            # so a successful prepare guarantees the call works
+            begin
+              Fiddle.___prepare(abs, [TY_INT] * 9, TY_INT)
+              raise "expected ArgumentError for over-wide signature"
+            rescue ArgumentError
+            end
+            :ok
+            "#
+    ));
+}
+
+// Every argument type code must map to an libffi type. Preparing is pure
+// — it only builds the CIF — so each code can be checked without needing
+// a C function that actually has that signature.
+#[test]
+fn fiddle_prepare_accepts_every_arg_type_code() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            TY_UCHAR  = -2
+            TY_SHORT  =  3
+            TY_USHORT = -3
+            TY_UINT   = -4
+            TY_LONG   =  5
+            TY_ULONG  = -5
+            TY_ULLONG = -6
+            TY_CHAR   =  2
+            TY_FLOAT  =  7
+            TY_BOOL   =  9
+            abs = Fiddle.___dlsym(LIBC, "abs")
+
+            codes = [TY_CHAR, TY_UCHAR, TY_SHORT, TY_USHORT, TY_INT, TY_UINT,
+                     TY_LONG, TY_LLONG, TY_ULONG, TY_ULLONG, TY_VOIDP,
+                     TY_FLOAT, TY_DOUBLE, TY_BOOL]
+            codes.each do |c|
+              raise "prepare failed for #{{c}}" unless Fiddle.___prepare(abs, [c], TY_INT) != 0
+            end
+            # every return code is validated up front too
+            (codes + [0]).each do |c|
+              raise "prepare failed for ret #{{c}}" unless Fiddle.___prepare(abs, [], c) != 0
+            end
+
+            # TYPE_VOID is not a legal *argument*, and unknown codes are refused
+            [0, 99, -99].each do |bad|
+              begin
+                Fiddle.___prepare(abs, [bad], TY_INT)
+                raise "expected an error for arg code #{{bad}}"
+              rescue RuntimeError
+              end
+            end
+            [99, -99].each do |bad|
+              begin
+                Fiddle.___prepare(abs, [], bad)
+                raise "expected an error for ret code #{{bad}}"
+              rescue RuntimeError
+              end
+            end
+            :ok
+            "#
+    ));
+}
+
+// monoruby's Fixnum is an i63, so a C integer argument arrives as either a
+// Fixnum or a BigInt depending only on magnitude. Both must convert, and
+// anything that genuinely does not fit — or is not an Integer at all —
+// must raise rather than pass a garbage value to C.
+#[test]
+fn fiddle_integer_arg_conversion() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            abs   = Fiddle.___dlsym(LIBC, "abs")
+            llabs = Fiddle.___dlsym(LIBC, "llabs")
+            p_abs   = Fiddle.___prepare(abs,   [TY_INT],   TY_INT)
+            p_llabs = Fiddle.___prepare(llabs, [TY_LLONG], TY_LLONG)
+
+            # Fixnum, and a BigInt that fits i64 (2**62 is already a BigInt here)
+            raise unless Fiddle.___invoke(p_llabs, -5) == 5
+            raise unless Fiddle.___invoke(p_llabs, 2**62) == 2**62
+            raise unless Fiddle.___invoke(p_llabs, 9223372036854775807) == 9223372036854775807
+
+            # A BigInt in [2**63, 2**64) is a valid unsigned 64-bit value; it
+            # reaches C with the same bit pattern, so `int` truncation gives -1.
+            raise unless Fiddle.___invoke(p_abs, 18446744073709551615) == 1
+
+            # Genuinely out of range for any C integer
+            begin
+              Fiddle.___invoke(p_llabs, 2**80)
+              raise "expected RangeError"
+            rescue RangeError
+            end
+
+            # Not an Integer at all
+            begin
+              Fiddle.___invoke(p_abs, "nope")
+              raise "expected TypeError"
+            rescue TypeError
+            end
+            begin
+              Fiddle.___call(abs, [nil], [TY_INT], TY_INT)
+              raise "expected TypeError"
+            rescue TypeError
+            end
+            :ok
+            "#
+    ));
+}
+
+// A `:string` return is folded into the prepared descriptor so that one
+// builtin performs both the call and the char*-to-String copy. What it
+// produces has to be indistinguishable from the two-call form it
+// replaces, NULL included.
+#[test]
+fn fiddle_prepared_string_return() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            FLAG_RETURN_STRING = 1
+            getenv = Fiddle.___dlsym(LIBC, "getenv")
+            two = Fiddle.___prepare(getenv, [TY_VOIDP], TY_VOIDP)
+            one = Fiddle.___prepare(getenv, [TY_VOIDP], TY_VOIDP, FLAG_RETURN_STRING)
+
+            # A variable that exists: the same String either way. (Compared
+            # against the two-call form rather than a literal, so the test
+            # does not depend on what the environment actually holds.)
+            a = Fiddle.___read_string(Fiddle.___invoke(two, "PATH"))
+            b = Fiddle.___invoke(one, "PATH")
+            raise "fused result differs" unless a == b
+            raise "not a String" unless b.is_a?(String)
+            raise "unexpectedly empty" if b.empty?
+
+            # A variable that does not exist: NULL becomes nil on both paths.
+            miss = "MONORUBY_NO_SUCH_ENV_VAR_XYZZY"
+            raise "two-call NULL" unless Fiddle.___read_string(Fiddle.___invoke(two, miss)).nil?
+            raise "fused NULL" unless Fiddle.___invoke(one, miss).nil?
+
+            # The flag only means something for a pointer return.
+            begin
+              Fiddle.___prepare(getenv, [TY_VOIDP], TY_INT, FLAG_RETURN_STRING)
+              raise "expected an ArgumentError"
+            rescue ArgumentError
+            end
+
+            # An empty flag word is the three-argument behaviour: the raw
+            # address comes back, not a String.
+            three = Fiddle.___prepare(getenv, [TY_VOIDP], TY_VOIDP, 0)
+            raise "explicit false" unless Fiddle.___invoke(three, "PATH").is_a?(Integer)
+            :ok
+            "#
+    ));
+}
+
+// The point of the blocking flag: a C call that blocks with the GVL held
+// freezes every other thread. With the GVL released, the others keep
+// running. Measured by how far a busy thread gets while a
+// 250ms C sleep is in flight -- inline it must not advance at all.
+#[test]
+fn fiddle_blocking_yields_to_other_threads() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            FLAG_BLOCKING = 2
+            usleep = Fiddle.___dlsym(LIBC, "usleep")
+            inline   = Fiddle.___prepare(usleep, [TY_INT], TY_INT, 0)
+            offload  = Fiddle.___prepare(usleep, [TY_INT], TY_INT, FLAG_BLOCKING)
+
+            def progress_during(id)
+              counter = 0
+              stop = false
+              bg = Thread.new {{ until stop; counter += 1; Thread.pass; end }}
+              sleep 0.05                     # let the busy thread get going
+              base = counter
+              raise "usleep failed" unless Fiddle.___invoke(id, 250_000) == 0
+              advanced = counter - base
+              stop = true
+              bg.join
+              advanced
+            end
+
+            inline_advanced  = progress_during(inline)
+            offload_advanced = progress_during(offload)
+
+            # Inline, nothing else can run at all. The margins are loose on
+            # purpose -- what matters is one is zero-ish and the other is not.
+            raise "inline call let other threads run (#{{inline_advanced}})" if inline_advanced > 10
+            raise "offloaded call starved other threads (#{{offload_advanced}})" if offload_advanced < 100
+            :ok
+            "#
+    ));
+}
+
+// Everything a call can return has to survive the GVL-less path, which
+// hands back raw bits for the caller to box.
+#[test]
+fn fiddle_blocking_return_types() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            TY_FLOAT = 7
+            B = 2      # blocking
+            S = 1      # return string
+
+            i   = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "abs"),      [TY_INT],   TY_INT,   B)
+            l   = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "llabs"),    [TY_LLONG], TY_LLONG, B)
+            d   = Fiddle.___prepare(Fiddle.___dlsym(LIBM, "sqrt"),     [TY_DOUBLE], TY_DOUBLE, B)
+            f   = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "strtof"),   [TY_VOIDP, TY_VOIDP], TY_FLOAT, B)
+            v   = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "free"),     [TY_VOIDP], 0,        B)
+            ptr = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "memcpy"),   [TY_VOIDP, TY_VOIDP, TY_LLONG], TY_VOIDP, B)
+            str = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "strerror"), [TY_INT],   TY_VOIDP, B | S)
+            env = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "getenv"),   [TY_VOIDP], TY_VOIDP, B | S)
+            len = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "strlen"),   [TY_VOIDP], TY_LLONG, B)
+
+            raise "int"    unless Fiddle.___invoke(i, -42) == 42
+            raise "int64"  unless Fiddle.___invoke(l, -2**40) == 2**40
+            raise "bignum" unless Fiddle.___invoke(l, 2**62) == 2**62
+            raise "double" unless (Fiddle.___invoke(d, 1024.0) - 32.0).abs < 1e-9
+            raise "float"  unless (Fiddle.___invoke(f, "2.5", nil) - 2.5).abs < 1e-6
+            raise "void"   unless Fiddle.___invoke(v, Fiddle.___malloc(8)).nil?
+            # A String argument hands over its own buffer; the call holds
+            # that raw pointer while this frame keeps the String alive.
+            raise "string arg" unless Fiddle.___invoke(len, "hello world") == 11
+
+            src = Fiddle.___malloc(16)
+            dst = Fiddle.___malloc(16)
+            Fiddle.___write_bytes(src, "abcdefgh")
+            raise "pointer return" unless Fiddle.___invoke(ptr, dst, src, 8) == dst
+            raise "pointer content" unless Fiddle.___read_bytes(dst, 8) == "abcdefgh"
+
+            raise "string return" unless Fiddle.___invoke(str, 2).is_a?(String)
+            raise "NULL to nil" unless Fiddle.___invoke(env, "MONORUBY_NO_SUCH_VAR_XYZZY").nil?
+            :ok
+            "#
+    ));
+}
+
+// A thread inside a blocking call must still be interruptible: the
+// unblocking signal ends the C call's sleep, rather than the thread
+// being stuck until the C call happens to return.
+#[test]
+fn fiddle_blocking_is_interruptible() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            FLAG_BLOCKING = 2
+            slp = Fiddle.___prepare(Fiddle.___dlsym(LIBC, "usleep"), [TY_INT], TY_INT, FLAG_BLOCKING)
+
+            # kill: returns long before the 3s call would have
+            t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            th = Thread.new {{ Fiddle.___invoke(slp, 3_000_000) }}
+            sleep 0.1
+            th.kill
+            th.join
+            elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+            raise "kill did not interrupt the parked call" if elapsed > 1.5
+
+            # raise: delivered while parked
+            message = nil
+            th2 = Thread.new do
+              begin
+                Fiddle.___invoke(slp, 3_000_000)
+                :not_raised
+              rescue => e
+                message = e.message
+                :raised
+              end
+            end
+            sleep 0.1
+            th2.raise(RuntimeError, "boom")
+            raise "raise was not delivered" unless th2.value == :raised
+            raise "wrong exception: #{{message}}" unless message == "boom"
+
+            # and the interpreter is still usable afterwards
+            raise "call after interrupt" unless Fiddle.___invoke(slp, 1000) == 0
+            :ok
+            "#
+    ));
+}
+
+// `___prepare` is the one place that can still reject a bad call site
+// cheaply, so it validates the flag word and refuses a NULL target --
+// `___dlsym` returns 0 for a symbol it could not resolve, and calling
+// that would be a segfault with no clue as to which symbol was missing.
+#[test]
+fn fiddle_prepare_rejects_bad_flags_and_null_target() {
+    run_test_no_result_check(&format!(
+        r#"{TYPE_PRELUDE}
+            abs = Fiddle.___dlsym(LIBC, "abs")
+            [64, 8, -1].each do |bad|
+              begin
+                Fiddle.___prepare(abs, [TY_INT], TY_INT, bad)
+                raise "expected an ArgumentError for flags #{{bad}}"
+              rescue ArgumentError
+              end
+            end
+            begin
+              Fiddle.___prepare(0, [TY_INT], TY_INT, 0)
+              raise "expected an ArgumentError for a NULL target"
+            rescue ArgumentError
+            end
+            # the two defined flags, together, are accepted
+            raise "valid flags" unless Fiddle.___prepare(abs, [TY_INT], TY_VOIDP, 1 | 2) != 0
+            :ok
+            "#
+    ));
+}
+
+// The prepared path is what Fiddle::Function and FFI::Function now use,
+// so exercise it through the public facade as well.
+#[test]
+fn fiddle_function_prepared() {
+    run_test_no_result_check(
+        r#"
+            require "fiddle"
+            libm = RUBY_PLATFORM =~ /darwin/ ? "/usr/lib/libSystem.B.dylib" : "libm.so.6"
+            pow = Fiddle::Function.new(
+              Fiddle::Handle.new(libm)["pow"],
+              [Fiddle::TYPE_DOUBLE, Fiddle::TYPE_DOUBLE],
+              Fiddle::TYPE_DOUBLE
+            )
+            raise unless pow.call(2.0, 10.0) == 1024.0
+            raise unless pow.call(3.0, 2.0) == 9.0
+            begin
+              pow.call(2.0)
+              raise "expected ArgumentError"
+            rescue ArgumentError
+            end
+            :ok
+            "#,
+    );
+}

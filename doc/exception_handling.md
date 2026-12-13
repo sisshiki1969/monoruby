@@ -12,7 +12,7 @@ Primary sources:
 
 - `../monoruby/src/globals/error.rs` — `MonorubyErr`, `MonorubyErrKind`,
   backtrace formatting.
-- `../monoruby/src/executor.rs` — `set_error`/`take_error`, `$!` handling,
+- `../monoruby/src/executor/error.rs` — `set_error`/`take_error`, `$!` handling,
   `take_ex_obj` (materialization), `complete_backtrace_for_rescue`, ensure
   deferral.
 - `../monoruby/src/codegen/jit_module.rs` — `handle_error` (the unwinder).
@@ -29,7 +29,7 @@ Primary sources:
 
 ```
    raise / error in a builtin or VM op
-        │  vm.set_error(MonorubyErr)                (executor.rs:1074)
+        │  vm.set_error(MonorubyErr)                (executor/error.rs)
         ▼
    error sentinel returned  ──►  entry_raise  ──►  handle_error(vm, globals, meta, pc)
                                                         │   (jit_module.rs:85)
@@ -212,7 +212,7 @@ return_normal}` plays the role of CRuby's `THROW_DATA` / continuation.
 ## 5. `$!` (errinfo) and the deferred-unwind stack
 
 `Executor.errinfo` holds Ruby's `$!` — the exception currently being handled —
-and is set when a `rescue` catches (`set_errinfo`, `executor.rs:1092`). Because
+and is set when a `rescue` catches (`set_errinfo`, `executor/error.rs`). Because
 control can leave a frame while it is *suspended inside a rescue clause* (a
 `return`/`break` jumping out mid-handler), the region-entry value of `$!` is
 saved into a bytecode slot, and `restore_errinfo_on_exit`
@@ -606,7 +606,7 @@ frame, **no string formatting**.
 raise time). The incremental capture never sees these, because unwinding stops
 at the rescuing frame. CRuby includes them (its eager snapshot walked the whole
 stack). monoruby fills them in at the **catch point** with
-`Executor::complete_backtrace_for_rescue` (`executor.rs:complete_backtrace_for_rescue`,
+`Executor::complete_backtrace_for_rescue` (`executor/error.rs:complete_backtrace_for_rescue`,
 called from `jit_module.rs:256` just before `take_ex_obj`):
 
 ```rust
@@ -700,7 +700,7 @@ calling frame, where an invoker boundary used to leave the line of the
 
 ## 8. Materializing the exception object — `take_ex_obj`
 
-`take_ex_obj` (`executor.rs:1174`) converts the in-flight `MonorubyErr` into a
+`take_ex_obj` (`executor/error.rs`) converts the in-flight `MonorubyErr` into a
 Ruby `Value`, called only at a catch point or the top level:
 
 - **Re-raise** (`err.original` set): return the *same* object, filling its
@@ -712,7 +712,7 @@ Ruby `Value`, called only at a catch point or the top level:
   `KeyError#{receiver,key}`, `FrozenError#receiver`, `LocalJumpError#exit_value`
   + `#reason`, `StopIteration#result`, `SyntaxError#path`, … Hidden ivars use
   `/`-prefixed names so they are excluded from `#instance_variables`.
-- **Cause chaining** (`chain_cause`, `executor.rs:1335`): an explicit `cause:`
+- **Cause chaining** (`chain_cause`, `executor/error.rs`): an explicit `cause:`
   keyword wins; otherwise CRuby's `exc_setup_cause` — if a different exception
   is currently being handled (`$!`), record it as `/cause`. `cause: nil`
   suppresses the implicit chain.
@@ -756,8 +756,8 @@ prints only the origin (e.g. `SyntaxError`, which also gets a source excerpt).
 | in-flight error type + kinds         | `../monoruby/src/globals/error.rs`                   |
 | unwinder                             | `../monoruby/src/codegen/jit_module.rs` (`handle_error`) |
 | set/take error, `$!`, ensure defer   | `../monoruby/src/executor.rs`                        |
-| catch-time caller walk               | `../monoruby/src/executor.rs` (`complete_backtrace_for_rescue`) |
-| object materialization + cause       | `../monoruby/src/executor.rs` (`take_ex_obj`, `chain_cause`) |
+| catch-time caller walk               | `../monoruby/src/executor/error.rs` (`complete_backtrace_for_rescue`) |
+| object materialization + cause       | `../monoruby/src/executor/error.rs` (`take_ex_obj`, `chain_cause`) |
 | per-method exception table           | `../monoruby/src/globals/store/iseq.rs`              |
 | JIT-spliced non-local exits (§6.3)   | `../monoruby/src/codegen/jitgen/context.rs` (`try_splice_exit`), `jitgen/compile.rs` (`emit_spliced_exit`), `jitgen/compile/method_call.rs` (`emit_spliced_landing`) |
 | frame-label rendering                | `../monoruby/src/globals/store.rs` (`func_description`) |

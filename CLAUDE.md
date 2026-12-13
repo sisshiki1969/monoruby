@@ -47,12 +47,17 @@ monoruby/                   # Workspace root
 │   │   │   ├── expression.rs
 │   │   │   ├── statement.rs
 │   │   │   └── method_call/
-│   │   ├── executor/       # Bytecode interpreter (VM)
-│   │   │   ├── executor.rs
+│   │   ├── executor.rs     # Executor struct, init, GC roots, BlockHandler, Cref
+│   │   ├── executor/       # Bytecode interpreter (VM): `impl Executor` by subject
 │   │   │   ├── frame.rs    # Stack/control frame layout
 │   │   │   ├── op/         # Operator dispatch
 │   │   │   ├── inline.rs   # Inline method dispatch table
-│   │   │   └── constants.rs
+│   │   │   ├── constants.rs # Constant and class-variable lookup
+│   │   │   ├── script.rs, require.rs, warning.rs, class_context.rs (cref stack),
+│   │   │   │   error.rs, fiber.rs, definition.rs (def / alias / class /
+│   │   │   │   refinements), invoke.rs (method and block calls), block.rs
+│   │   │   │   (procs, bindings, enumerators), svar.rs ($~ / $_)
+│   │   │   └── format.rs
 │   │   ├── codegen/        # JIT compiler + arch-neutral codegen glue
 │   │   │   ├── codegen.rs  # CODEGEN singleton (per Vm); arch-neutral types
 │   │   │   ├── compiler.rs # JIT compilation entry point
