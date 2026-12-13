@@ -15,17 +15,29 @@
 use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
-    globals.define_builtin_func(IO_CLASS, "__tcgetattr", io_tcgetattr, 1);
-    globals.define_builtin_func(IO_CLASS, "__tcsetattr", io_tcsetattr, 2);
-    globals.define_builtin_func(IO_CLASS, "__tcflush", io_tcflush, 1);
+    globals.define_builtin(IO_CLASS, builtin_sig("__tcgetattr", IO_TCGETATTR_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("__tcsetattr", IO_TCSETATTR_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("__tcflush", IO_TCFLUSH_SIG));
     globals.define_builtin_func(IO_CLASS, "__winsize", io_winsize, 0);
     globals.define_builtin_func(IO_CLASS, "__set_winsize", io_set_winsize, 4);
     globals.define_builtin_func(IO_CLASS, "__ttyname", io_ttyname, 0);
     globals.define_builtin_class_func(IO_CLASS, "__generic_readable", generic_readable, 0);
-    globals.define_builtin_class_func(IO_CLASS, "__termios_raw", termios_raw, 4);
-    globals.define_builtin_class_func(IO_CLASS, "__termios_cooked", termios_cooked, 1);
-    globals.define_builtin_class_func(IO_CLASS, "__termios_echo", termios_echo, 2);
-    globals.define_builtin_class_func(IO_CLASS, "__termios_echo?", termios_echo_p, 1);
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("__termios_raw", TERMIOS_RAW_SIG).class_method(),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("__termios_cooked", TERMIOS_COOKED_SIG).class_method(),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("__termios_echo", TERMIOS_ECHO_SIG).class_method(),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("__termios_echo?", TERMIOS_ECHO_P_SIG).class_method(),
+    );
 }
 
 /// The `Errno::*` CRuby's console.c raises: `sys_fail(io)` appends the
@@ -111,17 +123,30 @@ fn opt_cc(store: &Store, v: Value) -> Result<Option<libc::cc_t>> {
 ///
 /// The stream's current terminal attributes as an opaque `termios` blob.
 #[monoruby_builtin]
-fn io_tcgetattr(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let t = fetch_termios(&globals.store, lfp.self_val(), lfp.arg(0).as_bool())?;
+fn io_tcgetattr(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let t = fetch_termios(&globals.store, lfp.self_val(), arg0.as_bool())?;
     Ok(termios_to_value(&t))
 }
 
 ///
 /// ### IO#__tcsetattr(blob, with_path) -> nil
 #[monoruby_builtin]
-fn io_tcsetattr(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let t = termios_from_value(&globals.store, lfp.arg(0))?;
-    store_termios(&globals.store, lfp.self_val(), &t, lfp.arg(1).as_bool())?;
+fn io_tcsetattr(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let t = termios_from_value(&globals.store, arg0)?;
+    store_termios(&globals.store, lfp.self_val(), &t, arg1.as_bool())?;
     Ok(Value::nil())
 }
 
@@ -130,10 +155,16 @@ fn io_tcsetattr(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecode
 ///
 /// `queue`: 0 = input (`iflush`), 1 = output (`oflush`), 2 = both.
 #[monoruby_builtin]
-fn io_tcflush(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_tcflush(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let io = lfp.self_val();
     let fd = io.as_io_inner().fileno()?;
-    let queue = match lfp.arg(0).expect_integer(&globals.store)? {
+    let queue = match arg0.expect_integer(&globals.store)? {
         0 => libc::TCIFLUSH,
         1 => libc::TCOFLUSH,
         _ => libc::TCIOFLUSH,
@@ -244,11 +275,20 @@ fn io_ttyname(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 /// ECHOE / ECHOK off; `min` / `time` (nil = leave cfmakeraw's 1 / 0)
 /// set VMIN / VTIME; a true `intr` re-enables BRKINT, ISIG and OPOST.
 #[monoruby_builtin]
-fn termios_raw(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut t = termios_from_value(&globals.store, lfp.arg(0))?;
-    let min = opt_cc(&globals.store, lfp.arg(1))?;
-    let time = opt_cc(&globals.store, lfp.arg(2))?;
-    let intr = lfp.arg(3).as_bool();
+fn termios_raw(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+    arg3: Value,
+) -> Result<Value> {
+    let mut t = termios_from_value(&globals.store, arg0)?;
+    let min = opt_cc(&globals.store, arg1)?;
+    let time = opt_cc(&globals.store, arg2)?;
+    let intr = arg3.as_bool();
     // SAFETY: `t` is a live `termios`.
     unsafe { libc::cfmakeraw(&mut t) };
     t.c_lflag &= !(libc::ECHOE | libc::ECHOK);
@@ -272,8 +312,14 @@ fn termios_raw(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodeP
 /// console.c's `set_cookedmode`: BRKINT | ISTRIP | ICRNL | IXON on
 /// input, OPOST on output, echo + canonical + signals + extensions on.
 #[monoruby_builtin]
-fn termios_cooked(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut t = termios_from_value(&globals.store, lfp.arg(0))?;
+fn termios_cooked(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let mut t = termios_from_value(&globals.store, arg0)?;
     t.c_iflag |= libc::BRKINT | libc::ISTRIP | libc::ICRNL | libc::IXON;
     t.c_oflag |= libc::OPOST;
     t.c_lflag |= libc::ECHO
@@ -293,9 +339,16 @@ const ECHO_FLAGS: libc::tcflag_t = libc::ECHO | libc::ECHOE | libc::ECHOK | libc
 ///
 /// `set_echo` / `set_noecho`: ECHO | ECHOE | ECHOK | ECHONL on or off.
 #[monoruby_builtin]
-fn termios_echo(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut t = termios_from_value(&globals.store, lfp.arg(0))?;
-    if lfp.arg(1).as_bool() {
+fn termios_echo(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let mut t = termios_from_value(&globals.store, arg0)?;
+    if arg1.as_bool() {
         t.c_lflag |= ECHO_FLAGS;
     } else {
         t.c_lflag &= !ECHO_FLAGS;
@@ -308,7 +361,13 @@ fn termios_echo(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecode
 ///
 /// `echo_p`: true when ECHO or ECHONL is set.
 #[monoruby_builtin]
-fn termios_echo_p(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let t = termios_from_value(&globals.store, lfp.arg(0))?;
+fn termios_echo_p(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let t = termios_from_value(&globals.store, arg0)?;
     Ok(Value::bool((t.c_lflag & (libc::ECHO | libc::ECHONL)) != 0))
 }

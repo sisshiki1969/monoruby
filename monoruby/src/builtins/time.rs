@@ -260,8 +260,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(TIME_CLASS, builtin("gmtime", gmtime, 0).aliases(&["utc"]));
     globals.define_builtin(TIME_CLASS, builtin("gmt?", gmt_, 0).aliases(&["utc?"]));
     globals.define_builtin_func(TIME_CLASS, "inspect", inspect, 0);
-    globals.define_builtin(TIME_CLASS, builtin("localtime", localtime, 0).max(1));
-    globals.define_builtin_func(TIME_CLASS, "strftime", strftime, 1);
+    globals.define_builtin(TIME_CLASS, builtin_sig("localtime", LOCALTIME_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("strftime", STRFTIME_SIG));
     globals.define_builtin_func(TIME_CLASS, "to_s", to_s, 0);
     globals.define_builtin_func(TIME_CLASS, "year", year, 0);
     globals.define_builtin(TIME_CLASS, builtin("month", month, 0).aliases(&["mon"]));
@@ -281,15 +281,15 @@ pub(super) fn init(globals: &mut Globals) {
         TIME_CLASS,
         builtin("utc_offset", utc_offset, 0).aliases(&["gmt_offset", "gmtoff"]),
     );
-    globals.define_builtin_func(TIME_CLASS, "-", sub, 1);
-    globals.define_builtin_func(TIME_CLASS, "+", add, 1);
-    globals.define_builtin_func(TIME_CLASS, "<=>", cmp, 1);
-    globals.define_builtin_func(TIME_CLASS, "<", lt, 1);
-    globals.define_builtin_func(TIME_CLASS, "<=", le, 1);
-    globals.define_builtin_func(TIME_CLASS, ">", gt, 1);
-    globals.define_builtin_func(TIME_CLASS, ">=", ge, 1);
-    globals.define_builtin_func(TIME_CLASS, "==", eq, 1);
-    globals.define_builtin_func(TIME_CLASS, "eql?", eql, 1);
+    globals.define_builtin(TIME_CLASS, builtin_sig("-", SUB_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("+", ADD_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("<=>", CMP_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("<", LT_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("<=", LE_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig(">", GT_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig(">=", GE_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("==", EQ_SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("eql?", EQL_SIG));
     globals.define_builtin_func(TIME_CLASS, "hash", hash, 0);
     globals.define_builtin_func(TIME_CLASS, "sunday?", sunday_q, 0);
     globals.define_builtin_func(TIME_CLASS, "monday?", monday_q, 0);
@@ -301,9 +301,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(TIME_CLASS, builtin("dst?", dst_q, 0).aliases(&["isdst"]));
     globals.define_builtin_func(TIME_CLASS, "zone", zone, 0);
     globals.define_builtin(TIME_CLASS, builtin("getutc", getutc, 0).aliases(&["getgm"]));
-    globals.define_builtin(TIME_CLASS, builtin("getlocal", getlocal, 0).max(1));
+    globals.define_builtin(TIME_CLASS, builtin_sig("getlocal", GETLOCAL_SIG));
     globals.define_builtin_func(TIME_CLASS, "to_a", to_a, 0);
-    globals.define_builtin(TIME_CLASS, builtin("xmlschema", iso8601, 0).max(1));
+    globals.define_builtin(TIME_CLASS, builtin_sig("xmlschema", ISO8601_SIG));
     globals.define_builtin_alias(TIME_CLASS, "iso8601", "xmlschema");
     globals.define_builtin_func(TIME_CLASS, "asctime", asctime, 0);
     globals.define_builtin_func(TIME_CLASS, "ctime", asctime, 0);
@@ -312,11 +312,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(TIME_CLASS, builtin("round", round_, 0).max(1));
     globals.define_builtin(
         TIME_CLASS,
-        builtin("deconstruct_keys", deconstruct_keys_, 1),
+        builtin_sig("deconstruct_keys", DECONSTRUCT_KEYS__SIG),
     );
     // CRuby's `Time#_dump(limit=0)` accepts the marshal recursion limit;
     // Marshal.dump passes it, so allow the optional argument (ignored).
-    globals.define_builtin(TIME_CLASS, builtin("_dump", _dump, 0).max(1).private());
+    globals.define_builtin(TIME_CLASS, builtin_sig("_dump", _DUMP_SIG).private());
     globals.define_builtin_class_func(TIME_CLASS, "_load", _load, 1);
     // Mark `_load` private at the metaclass level so
     // `Time.private_methods.include?(:_load)` is true and `Time._load(...)`
@@ -345,8 +345,8 @@ fn deconstruct_keys_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let self_ = lfp.self_val();
     let t = self_.as_time();
 
@@ -615,8 +615,14 @@ fn getutc(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/getlocal.html]
 #[monoruby_builtin]
-fn getlocal(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let new = if let Some(arg0) = lfp.try_arg(0).filter(|v| !v.is_nil()) {
+fn getlocal(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0_: Option<Value>,
+) -> Result<Value> {
+    let new = if let Some(arg0) = arg0_.filter(|v| !v.is_nil()) {
         // A timezone object (responding to `#utc_to_local`) re-zones the
         // time and becomes its `#zone`.
         let utc_dt = time_utc_instant(lfp.self_val().as_time());
@@ -743,7 +749,13 @@ fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// Sub-microsecond precision is not encoded; this matches CRuby's "old
 /// marshal format" path that doesn't add the trailing extension blob.
 #[monoruby_builtin]
-fn _dump(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn _dump(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    _arg0: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let t = self_.as_time();
     let is_utc = t.is_utc();
@@ -923,8 +935,14 @@ pub(crate) fn time_reinterpret_offset(mut time: Value, offset_secs: i32) {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/iso8601.html]
 #[monoruby_builtin]
-fn iso8601(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let digits = if let Some(a) = lfp.try_arg(0) {
+fn iso8601(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let digits = if let Some(a) = arg0 {
         let v = a.num2long(vm, globals)?;
         // CRuby has no ceiling here: it renders an exact rational, so
         // more digits simply show more of it — or more zeros.
@@ -3129,9 +3147,15 @@ fn gmtime(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/localtime.html]
 #[monoruby_builtin]
-fn localtime(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn localtime(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0_: Option<Value>,
+) -> Result<Value> {
     let mut self_val = lfp.self_val();
-    if let Some(arg0) = lfp.try_arg(0).filter(|v| !v.is_nil()) {
+    if let Some(arg0) = arg0_.filter(|v| !v.is_nil()) {
         // A timezone object (`#utc_to_local`) re-zones the receiver in
         // place and becomes its `#zone`.
         let utc_dt = time_utc_instant(self_val.as_time());
@@ -3243,8 +3267,13 @@ fn inspect(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/strftime.html]
 #[monoruby_builtin]
-fn strftime(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg0 = lfp.arg(0);
+fn strftime(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let fmt_str = arg0.coerce_to_str(vm, globals)?;
     let self_val = lfp.self_val();
     let inner = self_val.as_time().clone();
@@ -4149,9 +4178,14 @@ fn shift_by_exact(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/=2d.html]
 #[monoruby_builtin]
-fn sub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn sub(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs_rv: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
-    let rhs_rv = lfp.arg(0);
     if let Some(rv) = rhs_rv.try_rvalue()
         && rv.ty() == ObjTy::TIME
     {
@@ -4190,9 +4224,14 @@ fn sub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 /// new Time advanced by that many seconds. (Unlike Time#-, Time + Time is
 /// not a valid Ruby operation.)
 #[monoruby_builtin]
-fn add(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn add(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs_rv: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
-    let rhs_rv = lfp.arg(0);
     // The offset is coerced as an exact number so Rational / Float /
     // `#to_r` arguments keep sub-microsecond precision; a Time (which has
     // `#to_r` but no `#to_int`), String, and nil all raise TypeError.
@@ -4356,9 +4395,14 @@ fn time_cmp_opt(globals: &Globals, self_: Value, other: Value) -> Option<std::cm
 /// (`other <=> self` re-entering `self <=> other`) is broken by the
 /// recursion guard, also yielding `nil`.
 #[monoruby_builtin]
-fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn cmp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     if let Some(ord) = time_cmp_opt(globals, self_val, other) {
         return Ok(Value::integer(match ord {
             std::cmp::Ordering::Less => -1,
@@ -4397,56 +4441,92 @@ fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 }
 
 #[monoruby_builtin]
-fn lt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ord = match time_cmp_opt(globals, lfp.self_val(), lfp.arg(0)) {
+fn lt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0) {
         Some(ord) => ord,
-        None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), lfp.arg(0))?,
+        None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), arg0)?,
     };
     Ok(Value::bool(ord == std::cmp::Ordering::Less))
 }
 
 #[monoruby_builtin]
-fn le(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ord = match time_cmp_opt(globals, lfp.self_val(), lfp.arg(0)) {
+fn le(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0) {
         Some(ord) => ord,
-        None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), lfp.arg(0))?,
+        None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), arg0)?,
     };
     Ok(Value::bool(ord != std::cmp::Ordering::Greater))
 }
 
 #[monoruby_builtin]
-fn gt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ord = match time_cmp_opt(globals, lfp.self_val(), lfp.arg(0)) {
+fn gt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0) {
         Some(ord) => ord,
-        None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), lfp.arg(0))?,
+        None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), arg0)?,
     };
     Ok(Value::bool(ord == std::cmp::Ordering::Greater))
 }
 
 #[monoruby_builtin]
-fn ge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ord = match time_cmp_opt(globals, lfp.self_val(), lfp.arg(0)) {
+fn ge(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let ord = match time_cmp_opt(globals, lfp.self_val(), arg0) {
         Some(ord) => ord,
-        None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), lfp.arg(0))?,
+        None => time_cmp_via_spaceship(vm, globals, lfp.self_val(), arg0)?,
     };
     Ok(Value::bool(ord != std::cmp::Ordering::Less))
 }
 
 #[monoruby_builtin]
-fn eq(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eq(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     Ok(Value::bool(
-        time_cmp_opt(globals, lfp.self_val(), lfp.arg(0)) == Some(std::cmp::Ordering::Equal),
+        time_cmp_opt(globals, lfp.self_val(), arg0) == Some(std::cmp::Ordering::Equal),
     ))
 }
 
 #[monoruby_builtin]
-fn eql(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eql(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // CRuby `Time#eql?` is equality of absolute instant (matching
     // `==` for two Times), returning false for any non-Time. The
     // display offset is not part of identity, so a `Time.utc` and
     // its `getlocal("+09:00")` are `eql?`.
     Ok(Value::bool(
-        time_cmp_opt(globals, lfp.self_val(), lfp.arg(0)) == Some(std::cmp::Ordering::Equal),
+        time_cmp_opt(globals, lfp.self_val(), arg0) == Some(std::cmp::Ordering::Equal),
     ))
 }
 

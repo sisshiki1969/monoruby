@@ -14,15 +14,13 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store[FIBER_CLASS].set_alloc_func(fiber_alloc_func);
     globals.define_builtin(
         FIBER_CLASS,
-        builtin("new", fiber_new, 0)
-            .max(1)
+        builtin_sig("new", FIBER_NEW_SIG)
             .class_method()
             .effect(Effect::CAPTURE),
     );
     globals.define_builtin(
         FIBER_CLASS,
-        builtin("yield", fiber_yield, 0)
-            .rest()
+        builtin_sig("yield", FIBER_YIELD_SIG)
             .class_method()
             .inline(inline_gen2!(fiber_yield_inline)),
     );
@@ -40,7 +38,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(FIBER_CLASS, "blocking", class_blocking, 0);
     globals.define_builtin_class_func(FIBER_CLASS, "scheduler", scheduler_get, 0);
     globals.define_builtin_class_func(FIBER_CLASS, "current_scheduler", current_scheduler, 0);
-    globals.define_builtin_class_func(FIBER_CLASS, "set_scheduler", set_scheduler, 1);
+    globals.define_builtin(
+        FIBER_CLASS,
+        builtin_sig("set_scheduler", SET_SCHEDULER_SIG).class_method(),
+    );
     globals.define_builtin(
         FIBER_CLASS,
         builtin("schedule", schedule, 0)
@@ -48,10 +49,16 @@ pub(super) fn init(globals: &mut Globals) {
             .kw_rest()
             .class_method(),
     );
-    globals.define_builtin_class_func(FIBER_CLASS, "[]", class_storage_get, 1);
-    globals.define_builtin_class_func(FIBER_CLASS, "[]=", class_storage_set, 2);
+    globals.define_builtin(
+        FIBER_CLASS,
+        builtin_sig("[]", CLASS_STORAGE_GET_SIG).class_method(),
+    );
+    globals.define_builtin(
+        FIBER_CLASS,
+        builtin_sig("[]=", CLASS_STORAGE_SET_SIG).class_method(),
+    );
     globals.define_builtin(FIBER_CLASS, builtin("resume", resume, 0).rest());
-    globals.define_builtin(FIBER_CLASS, builtin("transfer", transfer, 0).rest());
+    globals.define_builtin(FIBER_CLASS, builtin_sig("transfer", TRANSFER_SIG));
     globals.define_builtin_func(FIBER_CLASS, "alive?", alive_p, 0);
     globals.define_builtin_func(FIBER_CLASS, "kill", kill, 0);
     globals.define_builtin(
@@ -63,7 +70,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(FIBER_CLASS, "blocking?", blocking_p, 0);
     globals.define_builtin_func(FIBER_CLASS, "storage", storage_get, 0);
-    globals.define_builtin_func(FIBER_CLASS, "storage=", storage_set, 1);
+    globals.define_builtin(FIBER_CLASS, builtin_sig("storage=", STORAGE_SET_SIG));
     globals.define_builtin_func(FIBER_CLASS, "to_s", inspect, 0);
     globals.define_builtin_alias(FIBER_CLASS, "inspect", "to_s");
 }
@@ -255,6 +262,7 @@ fn fiber_new(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let Some(bh) = lfp.block() else {
         return Err(MonorubyErr::argumenterr(
@@ -264,7 +272,7 @@ fn fiber_new(
     // Keywords (`blocking:`, `storage:`) arrive as a trailing hash.
     let mut blocking = false;
     let mut storage_kw: Option<Value> = None;
-    if let Some(arg) = lfp.try_arg(0)
+    if let Some(arg) = arg0
         && let Some(h) = arg.try_hash_ty()
     {
         if let Some(v) = h.get(Value::symbol(IdentId::get_id("blocking")), vm, globals)? {
@@ -312,21 +320,22 @@ fn fiber_new(
 fn fiber_yield(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     if vm.parent_fiber().is_none() {
         return Err(MonorubyErr::fibererr(
             "attempt to yield on a not resumed fiber".to_string(),
         ));
     }
-    let len = lfp.arg(0).as_array().len();
+    let len = rest.len();
     let val = if len == 0 {
         Value::nil()
     } else if len == 1 {
-        lfp.arg(0).as_array()[0]
+        rest[0]
     } else {
-        lfp.arg(0)
+        rest.as_val()
     };
     vm.yield_fiber(globals, val)
 }
@@ -448,9 +457,15 @@ fn resume(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/i/transfer.html]
 #[monoruby_builtin]
-fn transfer(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn transfer(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let mut self_val = initialized_fiber(lfp.self_val())?;
-    let binding = lfp.arg(0);
+    let binding = rest.as_val();
     let args = binding.as_array();
     self_val.transfer(vm, globals, &args)
 }
@@ -705,8 +720,13 @@ fn current_scheduler(vm: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/set_scheduler.html]
 #[monoruby_builtin]
-fn set_scheduler(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let scheduler = lfp.arg(0);
+fn set_scheduler(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    scheduler: Value,
+) -> Result<Value> {
     if !scheduler.is_nil() {
         for method in ["block", "unblock", "kernel_sleep", "io_wait"] {
             if globals
@@ -820,8 +840,14 @@ fn schedule(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/=5b=5d.html]
 #[monoruby_builtin]
-fn class_storage_get(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let key = storage_key(vm, globals, lfp.arg(0))?;
+fn class_storage_get(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let key = storage_key(vm, globals, arg0)?;
     let cur = current_fiber_obj(vm, globals)?;
     let Some(storage) = globals
         .store
@@ -842,9 +868,15 @@ fn class_storage_get(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Byte
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/=5b=5d=3d.html]
 #[monoruby_builtin]
-fn class_storage_set(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let key = storage_key(vm, globals, lfp.arg(0))?;
-    let val = lfp.arg(1);
+fn class_storage_set(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    val: Value,
+) -> Result<Value> {
+    let key = storage_key(vm, globals, arg0)?;
     let cur = current_fiber_obj(vm, globals)?;
     let storage = match globals
         .store
@@ -891,9 +923,14 @@ fn storage_get(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/i/storage=3d.html]
 #[monoruby_builtin]
-fn storage_set(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn storage_set(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    hash: Value,
+) -> Result<Value> {
     initialized_fiber(lfp.self_val())?;
-    let hash = lfp.arg(0);
     if hash.is_nil() {
         globals
             .store

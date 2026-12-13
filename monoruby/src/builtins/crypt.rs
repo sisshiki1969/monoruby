@@ -24,7 +24,7 @@
 use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
-    globals.define_builtin_func(STRING_CLASS, "crypt", crypt, 1);
+    globals.define_builtin(STRING_CLASS, builtin_sig("crypt", CRYPT_SIG));
 }
 
 /// The alphabet both the salt and the output are written in.
@@ -248,12 +248,18 @@ fn des_crypt(password: &[u8], salt: &[u8]) -> Option<String> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/crypt.html]
 #[monoruby_builtin]
-fn crypt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn crypt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     // `#to_str` is honoured on the salt, and only on the salt — before
     // the password is read, as `rb_str_crypt` does: the conversion may
     // change the receiver (#2442).
-    let salt_inner = lfp.arg(0).coerce_to_rstring(vm, globals)?;
+    let salt_inner = arg0.coerce_to_rstring(vm, globals)?;
     let password = self_.expect_bytes(&globals.store)?.to_vec();
     // `mustnot_wchar`: the C `crypt` reads bytes, so a wide-character
     // encoding on either side is refused before anything else.

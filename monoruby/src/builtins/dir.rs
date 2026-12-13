@@ -9,13 +9,7 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_class_under_obj("Dir").id();
-    globals.define_builtin(
-        klass,
-        builtin("glob", glob, 1)
-            .max(2)
-            .kw(&["base", "sort", "flags"])
-            .class_method(),
-    );
+    globals.define_builtin(klass, builtin_sig("glob", GLOB_SIG).class_method());
     globals.define_builtin(
         klass,
         builtin("[]", glob2, 0)
@@ -23,20 +17,15 @@ pub(super) fn init(globals: &mut Globals) {
             .kw(&["base", "sort"])
             .class_method(),
     );
-    globals.define_builtin(klass, builtin("home", home, 0).max(1).class_method());
+    globals.define_builtin(klass, builtin_sig("home", HOME_SIG).class_method());
     globals.define_builtin(
         klass,
         builtin("pwd", pwd, 0).aliases(&["getwd"]).class_method(),
     );
-    globals.define_builtin(klass, builtin("chdir", chdir, 0).max(1).class_method());
-    globals.define_builtin_class_func(klass, "exist?", exist, 1);
-    globals.define_builtin(klass, builtin("mkdir", mkdir, 1).max(2).class_method());
-    globals.define_builtin(
-        klass,
-        builtin("entries", entries, 1)
-            .kw(&["encoding"])
-            .class_method(),
-    );
+    globals.define_builtin(klass, builtin_sig("chdir", CHDIR_SIG).class_method());
+    globals.define_builtin(klass, builtin_sig("exist?", EXIST_SIG).class_method());
+    globals.define_builtin(klass, builtin_sig("mkdir", MKDIR_SIG).class_method());
+    globals.define_builtin(klass, builtin_sig("entries", ENTRIES_SIG).class_method());
     globals.define_builtin(
         klass,
         builtin("foreach", foreach, 1)
@@ -45,7 +34,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         klass,
-        builtin("rmdir", rmdir, 1)
+        builtin_sig("rmdir", RMDIR_SIG)
             .aliases(&["delete", "unlink"])
             .class_method(),
     );
@@ -54,16 +43,25 @@ pub(super) fn init(globals: &mut Globals) {
     // surface (initialize/open/read/close/pos/each/children/empty? …) lives
     // in monoruby/builtins/dir.rb so the iterator state can be plain
     // Ruby ivars.
-    globals.define_builtin_class_func(klass, "fchdir", fchdir, 1);
-    globals.define_builtin_class_func(klass, "chroot", chroot, 1);
+    globals.define_builtin(klass, builtin_sig("fchdir", FCHDIR_SIG).class_method());
+    globals.define_builtin(klass, builtin_sig("chroot", CHROOT_SIG).class_method());
     // Behind `Dir#chdir` (dir.rb), which checks the frozen flag first.
     globals.define_builtin(klass, builtin("__chdir", dir_inst_chdir, 0));
     // fd-backed internals for builtins/dir.rb: every Dir instance holds a
     // real O_DIRECTORY descriptor so `fileno`, `Dir.for_fd`, and the
     // close(2)-level double-close detection behave like CRuby's DIR*.
-    globals.define_builtin_class_func(klass, "__open_fd", dir_open_fd, 1);
-    globals.define_builtin_class_func(klass, "__close_fd", dir_close_fd, 1);
-    globals.define_builtin_class_func(klass, "__entries_fd", dir_entries_fd, 2);
+    globals.define_builtin(
+        klass,
+        builtin_sig("__open_fd", DIR_OPEN_FD_SIG).class_method(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin_sig("__close_fd", DIR_CLOSE_FD_SIG).class_method(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin_sig("__entries_fd", DIR_ENTRIES_FD_SIG).class_method(),
+    );
 }
 
 /// Read a directory's entry names (including "." and "..") through a
@@ -232,8 +230,14 @@ fn foreach(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/rmdir.html]
 #[monoruby_builtin]
-fn rmdir(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rs = lfp.arg(0).coerce_to_path_rstring(vm, globals)?;
+fn rmdir(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rs = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &rs)?;
     let path = super::file::bytes_to_pathbuf(rs.as_bytes());
     let display = path.to_string_lossy().to_string();
@@ -251,12 +255,19 @@ fn rmdir(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/mkdir.html]
 #[monoruby_builtin]
-fn mkdir(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rs = lfp.arg(0).coerce_to_path_rstring(vm, globals)?;
+fn mkdir(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let rs = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &rs)?;
     let path = super::file::bytes_to_pathbuf(rs.as_bytes());
     let display = path.to_string_lossy().to_string();
-    let mode = if let Some(m) = lfp.try_arg(1) {
+    let mode = if let Some(m) = arg1 {
         m.coerce_to_int_i64(vm, globals)? as u32
     } else {
         0o777
@@ -376,21 +387,30 @@ enum PathComponent {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/glob.html]
 #[monoruby_builtin]
-fn glob(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let pat_val = lfp.arg(0);
+fn glob(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    pat_val: Value,
+    arg1: Option<Value>,
+    #[kw(base)] base_: Option<Value>,
+    #[kw(sort)] sort_: Option<Value>,
+    #[kw(flags)] flags_: Option<Value>,
+) -> Result<Value> {
     // `flags:` keyword wins over the positional flags argument
     // (core/dir/glob_spec.rb "prefers the keyword argument").
     // (`def self.glob(pattern, _flags = 0, flags: _flags, …)`, read with
     // NUM2INT: a `flags: nil` is a TypeError like any other nil.)
-    let flags = if let Some(f) = lfp.try_arg(4) {
+    let flags = if let Some(f) = flags_ {
         f.num2long(vm, globals)?
     } else {
-        match lfp.try_arg(1) {
+        match arg1 {
             Some(f) => f.num2long(vm, globals)?,
             None => 0,
         }
     };
-    let base = if let Some(base) = lfp.try_arg(2)
+    let base = if let Some(base) = base_
         && !base.is_nil()
     {
         Some(
@@ -401,7 +421,7 @@ fn glob(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     } else {
         None
     };
-    let sort = validate_sort(globals, lfp.try_arg(3))?;
+    let sort = validate_sort(globals, sort_)?;
 
     // Accept a single String pattern or an Array of String patterns.
     // A NUL byte raises ArgumentError; the message differs between the
@@ -860,10 +880,16 @@ fn traverse_dir(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/home.html]
 #[monoruby_builtin]
-fn home(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn home(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     // With a username argument, return that user's home directory. An unknown
     // user raises ArgumentError (core/dir/home_spec.rb), matching CRuby.
-    if let Some(arg) = lfp.try_arg(0)
+    if let Some(arg) = arg0
         && !arg.is_nil()
     {
         let user = arg
@@ -936,8 +962,14 @@ fn pwd(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Resul
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/chdir.html]
 #[monoruby_builtin]
-fn chdir(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let (path, path_val) = if let Some(path) = lfp.try_arg(0) {
+fn chdir(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let (path, path_val) = if let Some(path) = arg0 {
         let rs = path.coerce_to_path_rstring(vm, globals)?;
         super::file::check_path_encoding(globals, &rs)?;
         let enc = rs.encoding();
@@ -1008,8 +1040,14 @@ fn chdir(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/exist=3f.html]
 #[monoruby_builtin]
-fn exist(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rs = lfp.arg(0).coerce_to_path_rstring(vm, globals)?;
+fn exist(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rs = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &rs)?;
     let path = super::file::bytes_to_pathbuf(rs.as_bytes());
     Ok(Value::bool(path.is_dir()))
@@ -1025,10 +1063,17 @@ fn exist(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/entries.html]
 #[monoruby_builtin]
-fn entries(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let path = lfp.arg(0).coerce_to_path_rstring(vm, globals)?;
+fn entries(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    #[kw] encoding: Option<Value>,
+) -> Result<Value> {
+    let path = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &path)?;
-    let enc_obj = entries_enc_obj(vm, globals, lfp.try_arg(1))?;
+    let enc_obj = entries_enc_obj(vm, globals, encoding)?;
     let mut names: Vec<Vec<u8>> = vec![b".".to_vec(), b"..".to_vec()];
     names.extend(read_dir_names(globals, &path)?);
     let result: Vec<Value> = names
@@ -1047,10 +1092,11 @@ fn entries(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 fn dir_open_fd(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let path = lfp.arg(0).coerce_to_path_rstring(vm, globals)?;
+    let path = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &path)?;
     if path.as_bytes().contains(&0) {
         return Err(MonorubyErr::argumenterr("path name contains null byte"));
@@ -1086,10 +1132,11 @@ fn dir_open_fd(
 fn dir_close_fd(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let fd = lfp.arg(0).num2long(vm, globals)? as i32;
+    let fd = arg0.num2long(vm, globals)? as i32;
     // SAFETY: close(2); an invalid fd is reported via errno, not UB.
     let rc = unsafe { libc::close(fd) };
     if rc != 0 {
@@ -1112,11 +1159,13 @@ fn dir_close_fd(
 fn dir_entries_fd(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let fd = lfp.arg(0).num2long(vm, globals)? as i32;
-    let enc_obj = entries_enc_obj(vm, globals, Some(lfp.arg(1)))?;
+    let fd = arg0.num2long(vm, globals)? as i32;
+    let enc_obj = entries_enc_obj(vm, globals, Some(arg1))?;
     let entries = read_entries_via_fd(globals, fd, enc_obj)?;
     Ok(Value::array_from_vec(entries))
 }
@@ -1184,8 +1233,14 @@ fn dir_inst_chdir(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/fchdir.html]
 #[monoruby_builtin]
-fn fchdir(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let fd = lfp.arg(0).num2long(vm, globals)? as i32;
+fn fchdir(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let fd = arg0.num2long(vm, globals)? as i32;
     let saved = if lfp.block().is_some() {
         Some(
             std::env::current_dir()
@@ -1221,9 +1276,14 @@ fn fchdir(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/chroot.html]
 #[monoruby_builtin]
-fn chroot(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let path = lfp
-        .arg(0)
+fn chroot(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let path = arg0
         .coerce_to_path_rstring(vm, globals)?
         .to_str()?
         .to_string();

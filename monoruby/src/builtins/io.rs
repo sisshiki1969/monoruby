@@ -18,10 +18,10 @@ pub(super) fn init(globals: &mut Globals) {
             .private(),
     );
     globals.store[IO_CLASS].set_alloc_func(io_alloc_func);
-    globals.define_builtin_func(IO_CLASS, "<<", shl, 1);
-    globals.define_builtin(IO_CLASS, builtin("puts", puts, 0).rest());
-    globals.define_builtin(IO_CLASS, builtin("print", print, 0).rest());
-    globals.define_builtin(IO_CLASS, builtin("printf", printf, 0).rest());
+    globals.define_builtin(IO_CLASS, builtin_sig("<<", SHL_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("puts", PUTS_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("print", PRINT_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("printf", PRINTF_SIG));
     globals.define_builtin_func(IO_CLASS, "flush", flush, 0);
     globals.define_builtin_func(IO_CLASS, "inspect", io_inspect, 0);
     globals.define_builtin(
@@ -41,8 +41,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_CLASS, "close_read", close_read, 0);
     globals.define_builtin_func(IO_CLASS, "closed?", closed_, 0);
     globals.define_builtin_func(IO_CLASS, "sync", io_sync, 0);
-    globals.define_builtin_func(IO_CLASS, "sync=", assign_sync, 1);
-    globals.define_builtin(IO_CLASS, builtin("seek", seek, 1).max(2));
+    globals.define_builtin(IO_CLASS, builtin_sig("sync=", ASSIGN_SYNC_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("seek", SEEK_SIG));
     globals.define_builtin(IO_CLASS, builtin("read", read, 0).max(2));
     // `IO.read(path, length = nil, offset = 0, **opts)`: the options are
     // keywords only, so a fourth positional Hash is an ArgumentError.
@@ -63,7 +63,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         IO_CLASS,
-        builtin("sysopen", io_sysopen, 1).max(3).class_method(),
+        builtin_sig("sysopen", IO_SYSOPEN_SIG).class_method(),
     );
     globals.define_builtin(IO_CLASS, builtin("pipe", io_pipe, 0).max(3).class_method());
     globals.define_builtin(
@@ -73,26 +73,24 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_CLASS, "pid", io_pid, 0);
     globals.define_builtin_func(IO_CLASS, "fileno", io_fileno, 0);
     globals.define_builtin_alias(IO_CLASS, "to_i", "fileno");
-    globals.define_builtin(IO_CLASS, builtin("fcntl", io_fcntl, 1).max(2));
-    globals.define_builtin(IO_CLASS, builtin("ioctl", io_ioctl, 1).max(2));
-    globals.define_builtin_func(IO_CLASS, "initialize_copy", io_initialize_copy, 1);
+    globals.define_builtin(IO_CLASS, builtin_sig("fcntl", IO_FCNTL_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("ioctl", IO_IOCTL_SIG));
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("initialize_copy", IO_INITIALIZE_COPY_SIG),
+    );
     globals.define_builtin(IO_CLASS, builtin("reopen", io_reopen, 1).max(2).kw_rest());
     globals.define_builtin_func(IO_CLASS, "to_io", io_to_io, 0);
-    globals.define_builtin(IO_CLASS, builtin("write", io_write_method, 0).rest());
-    globals.define_builtin(IO_CLASS, builtin("syswrite", io_syswrite, 1));
-    globals.define_builtin(IO_CLASS, builtin("pread", io_pread, 2).max(3));
-    globals.define_builtin_func(IO_CLASS, "pwrite", io_pwrite, 2);
+    globals.define_builtin(IO_CLASS, builtin_sig("write", IO_WRITE_METHOD_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("syswrite", IO_SYSWRITE_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("pread", IO_PREAD_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("pwrite", IO_PWRITE_SIG));
     globals.define_builtin(IO_CLASS, builtin("sysread", io_sysread, 1).max(2));
     globals.define_builtin(IO_CLASS, builtin("readpartial", io_readpartial, 1).max(2));
+    globals.define_builtin(IO_CLASS, builtin_sig("read_nonblock", IO_READ_NONBLOCK_SIG));
     globals.define_builtin(
         IO_CLASS,
-        builtin("read_nonblock", io_read_nonblock, 1)
-            .max(2)
-            .kw(&["exception"]),
-    );
-    globals.define_builtin(
-        IO_CLASS,
-        builtin("write_nonblock", io_write_nonblock, 1).kw(&["exception"]),
+        builtin_sig("write_nonblock", IO_WRITE_NONBLOCK_SIG),
     );
     globals.define_builtin(
         IO_CLASS,
@@ -103,28 +101,31 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(IO_CLASS, "binmode", io_binmode, 0);
     globals.define_builtin_func(IO_CLASS, "binmode?", io_binmode_, 0);
-    globals.define_builtin_func(IO_CLASS, "autoclose=", io_autoclose_set, 1);
+    globals.define_builtin(IO_CLASS, builtin_sig("autoclose=", IO_AUTOCLOSE_SET_SIG));
     globals.define_builtin_func(IO_CLASS, "autoclose?", io_autoclose_, 0);
-    globals.define_builtin(IO_CLASS, builtin("advise", io_advise, 1).max(3));
+    globals.define_builtin(IO_CLASS, builtin_sig("advise", IO_ADVISE_SIG));
     globals.define_builtin(IO_CLASS, builtin("pos", io_pos, 0).aliases(&["tell"]));
-    globals.define_builtin_func(IO_CLASS, "pos=", io_pos_set, 1);
+    globals.define_builtin(IO_CLASS, builtin_sig("pos=", IO_POS_SET_SIG));
     globals.define_builtin_func(IO_CLASS, "rewind", io_rewind, 0);
     globals.define_builtin(IO_CLASS, builtin("eof?", io_eof_, 0).aliases(&["eof"]));
     globals.define_builtin_func(IO_CLASS, "getbyte", io_getbyte, 0);
     globals.define_builtin_func(IO_CLASS, "getc", io_getc, 0);
-    globals.define_builtin_func(IO_CLASS, "ungetc", io_ungetc, 1);
-    globals.define_builtin_func(IO_CLASS, "ungetbyte", io_ungetbyte, 1);
-    globals.define_builtin(IO_CLASS, builtin("sysseek", io_sysseek, 1).max(2));
+    globals.define_builtin(IO_CLASS, builtin_sig("ungetc", IO_UNGETC_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("ungetbyte", IO_UNGETBYTE_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("sysseek", IO_SYSSEEK_SIG));
     globals.define_builtin_func(IO_CLASS, "lineno", io_lineno, 0);
-    globals.define_builtin_func(IO_CLASS, "lineno=", io_lineno_set, 1);
+    globals.define_builtin(IO_CLASS, builtin_sig("lineno=", IO_LINENO_SET_SIG));
     globals.define_builtin(IO_CLASS, builtin("path", io_path, 0).aliases(&["to_path"]));
     globals.define_builtin_func(IO_CLASS, "fsync", io_fsync, 0);
     globals.define_builtin_func(IO_CLASS, "fdatasync", io_fdatasync, 0);
     globals.define_builtin_func(IO_CLASS, "close_on_exec?", io_close_on_exec_, 0);
-    globals.define_builtin_func(IO_CLASS, "close_on_exec=", io_close_on_exec_set, 1);
     globals.define_builtin(
         IO_CLASS,
-        builtin("select", io_select, 1).max(4).class_method(),
+        builtin_sig("close_on_exec=", IO_CLOSE_ON_EXEC_SET_SIG),
+    );
+    globals.define_builtin(
+        IO_CLASS,
+        builtin_sig("select", IO_SELECT_SIG).class_method(),
     );
     globals.define_builtin(
         IO_CLASS,
@@ -143,21 +144,12 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_CLASS, "set_encoding_by_bom", set_encoding_by_bom, 0);
     globals.define_builtin_func(IO_CLASS, "external_encoding", external_encoding, 0);
     globals.define_builtin_func(IO_CLASS, "internal_encoding", internal_encoding, 0);
-    globals.define_builtin(IO_CLASS, builtin("wait", io_wait, 0).rest());
+    globals.define_builtin(IO_CLASS, builtin_sig("wait", IO_WAIT_SIG));
     globals.define_builtin_func(IO_CLASS, "timeout", io_timeout, 0);
-    globals.define_builtin_func(IO_CLASS, "timeout=", io_set_timeout, 1);
-    globals.define_builtin(
-        IO_CLASS,
-        builtin("wait_readable", io_wait_readable, 0).max(1),
-    );
-    globals.define_builtin(
-        IO_CLASS,
-        builtin("wait_writable", io_wait_writable, 0).max(1),
-    );
-    globals.define_builtin(
-        IO_CLASS,
-        builtin("wait_priority", io_wait_priority, 0).max(1),
-    );
+    globals.define_builtin(IO_CLASS, builtin_sig("timeout=", IO_SET_TIMEOUT_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("wait_readable", IO_WAIT_READABLE_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("wait_writable", IO_WAIT_WRITABLE_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("wait_priority", IO_WAIT_PRIORITY_SIG));
     // IO::READABLE / WRITABLE / PRIORITY event masks (same values as POSIX
     // POLLIN / POLLOUT / POLLPRI; these are the constants ruby/spec's
     // `library/io-wait` expects).
@@ -1790,8 +1782,14 @@ pub(super) fn kernel_write_error_str(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/=3c=3c.html]
 #[monoruby_builtin]
-fn shl(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let bytes = bytes_for_write(vm, globals, lfp.self_val(), lfp.arg(0))?;
+fn shl(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let bytes = bytes_for_write(vm, globals, lfp.self_val(), arg0)?;
     let mut done = 0;
     blocking_io_region(vm, globals, lfp.self_val(), libc::POLLOUT, |_store| {
         lfp.self_val().as_io_inner_mut().write(&bytes, &mut done, _store)
@@ -1821,8 +1819,14 @@ fn ends_with_ascii_newline(bytes: &[u8], enc: crate::value::Encoding) -> bool {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/puts.html]
 #[monoruby_builtin]
-fn puts(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    io_puts(vm, globals, lfp.self_val(), lfp.arg(0).as_array())
+fn puts(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    io_puts(vm, globals, lfp.self_val(), rest)
 }
 
 /// `rb_io_writev`'s warning for a `write` that takes exactly one
@@ -2030,8 +2034,14 @@ pub(crate) fn io_puts(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/print.html]
 #[monoruby_builtin]
-fn print(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    io_print(vm, globals, lfp.self_val(), &lfp.arg(0).as_array())?;
+fn print(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    io_print(vm, globals, lfp.self_val(), &rest)?;
     Ok(Value::nil())
 }
 
@@ -2076,8 +2086,13 @@ pub(crate) fn io_print(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/printf.html]
 #[monoruby_builtin]
-fn printf(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let all = lfp.arg(0).as_array();
+fn printf(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] all: Array,
+) -> Result<Value> {
     // `rb_io_printf` hands everything to `rb_f_sprintf`, which misses
     // the format when there is none.
     let Some((fmt_val, args)) = all.split_first() else {
@@ -3190,11 +3205,12 @@ fn assign_sync(
     _globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
-    let sync = lfp.arg(0).as_bool();
+    let sync = arg0.as_bool();
     lfp.self_val().as_io_inner_mut().set_sync(sync);
-    Ok(lfp.arg(0))
+    Ok(arg0)
 }
 
 ///
@@ -3208,10 +3224,17 @@ fn assign_sync(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/seek.html]
 #[monoruby_builtin]
-fn seek(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn seek(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
-    let offset = lfp.arg(0).num2long(vm, globals)?;
-    let whence = parse_whence(vm, globals, lfp.try_arg(1))?;
+    let offset = arg0.num2long(vm, globals)?;
+    let whence = parse_whence(vm, globals, arg1)?;
     let mut self_ = lfp.self_val();
     self_.as_io_inner_mut().clear_pushback();
     self_
@@ -3822,12 +3845,20 @@ fn io_foreach(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePt
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/s/sysopen.html]
 #[monoruby_builtin]
-fn io_sysopen(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_sysopen(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    _arg2: Option<Value>,
+) -> Result<Value> {
     use std::os::unix::io::IntoRawFd;
     // `#to_path` (then `#to_str`) converts the path, and a nil mode /
     // permission falls back to the default, as in CRuby.
-    let path = super::file::to_path_str(vm, globals, lfp.arg(0))?;
-    let mode_str = match lfp.try_arg(1).filter(|m| !m.is_nil()) {
+    let path = super::file::to_path_str(vm, globals, arg0)?;
+    let mode_str = match arg1.filter(|m| !m.is_nil()) {
         Some(m) => m.coerce_to_str(vm, globals)?,
         None => "r".to_string(),
     };
@@ -4452,11 +4483,18 @@ fn io_fileno(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/fcntl.html]
 #[monoruby_builtin]
-fn io_fcntl(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_fcntl(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let fd = self_.as_io_inner().fileno()?;
-    let cmd = lfp.arg(0).num2long(vm, globals)? as i32;
-    let arg = lfp.try_arg(1).filter(|v| !v.is_nil());
+    let cmd = arg0.num2long(vm, globals)? as i32;
+    let arg = arg1.filter(|v| !v.is_nil());
     if let Some(v) = arg
         && let Some(mut s) = v.is_rstring()
     {
@@ -4531,14 +4569,21 @@ fn fcntl_waits(cmd: i32) -> bool {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/ioctl.html]
 #[monoruby_builtin]
-fn io_ioctl(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_ioctl(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let fd = self_.as_io_inner().fileno()?;
-    let cmd = lfp.arg(0).coerce_to_int_i64(vm, globals)?;
+    let cmd = arg0.coerce_to_int_i64(vm, globals)?;
     // A String argument is a buffer the kernel reads and writes (CRuby
     // `setup_narg`): it is grown to the command's payload size plus a
     // sentinel byte that must survive the call.
-    if let Some(mut arg) = lfp.try_arg(1)
+    if let Some(mut arg) = arg1
         && arg.is_rstring_inner().is_some()
     {
         arg.ensure_not_frozen(&globals.store)?;
@@ -4571,7 +4616,7 @@ fn io_ioctl(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
         *arg.as_rstring_inner_mut() = RStringInner::from_encoding(&bytes, enc);
         return Ok(Value::integer(ret as i64));
     }
-    let arg = match lfp.try_arg(1) {
+    let arg = match arg1 {
         Some(v) if v.is_nil() || v == Value::bool(false) => 0,
         Some(v) if v == Value::bool(true) => 1,
         Some(v) => v.num2long(vm, globals)?,
@@ -4616,9 +4661,9 @@ fn io_initialize_copy(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    other: Value,
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
-    let other = lfp.arg(0);
     let fd = other.as_io_inner().fileno()?;
     // SAFETY: dup(2) of a validated fd.
     let newfd = unsafe { libc::dup(fd) };
@@ -5270,9 +5315,10 @@ fn io_autoclose_set(
     _globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
-    let value = lfp.arg(0).as_bool();
+    let value = arg0.as_bool();
     lfp.self_val().as_io_inner().set_autoclose(value);
     Ok(Value::bool(value))
 }
@@ -5313,9 +5359,11 @@ fn io_advise(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
 ) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
-    let arg0 = lfp.arg(0);
     let sym = arg0.try_symbol().ok_or_else(|| {
         MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Symbol",
@@ -5333,7 +5381,7 @@ fn io_advise(
         }
     }
     // `offset` and `len` default to 0, and nil is the default.
-    for arg in [lfp.try_arg(1), lfp.try_arg(2)].into_iter().flatten() {
+    for arg in [arg1, arg2].into_iter().flatten() {
         if !arg.is_nil() {
             arg.num2long(vm, globals)?;
         }
@@ -5372,9 +5420,10 @@ fn io_pos_set(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
-    let n = lfp.arg(0).num2long(vm, globals)?;
+    let n = arg0.num2long(vm, globals)?;
     let mut self_ = lfp.self_val();
     self_.as_io_inner_mut().clear_pushback();
     self_
@@ -5644,8 +5693,8 @@ fn io_ungetbyte(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     if arg.is_nil() {
         return Ok(Value::nil());
     }
@@ -5677,8 +5726,13 @@ fn io_ungetbyte(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/ungetc.html]
 #[monoruby_builtin]
-fn io_ungetc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0);
+fn io_ungetc(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     if arg.is_nil() {
         return Err(MonorubyErr::typeerr(
             "no implicit conversion of nil into Integer",
@@ -5748,6 +5802,8 @@ fn io_sysseek(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     ensure_io_open(lfp.self_val())?;
     // As for `sysread`: seeking the fd under a non-empty read buffer
@@ -5755,8 +5811,8 @@ fn io_sysseek(
     if lfp.self_val().as_io_inner().read_data_buffered() {
         return Err(MonorubyErr::ioerr("sysseek for buffered IO"));
     }
-    let offset = lfp.arg(0).num2long(vm, globals)?;
-    let whence = parse_whence(vm, globals, lfp.try_arg(1))?;
+    let offset = arg0.num2long(vm, globals)?;
+    let whence = parse_whence(vm, globals, arg1)?;
     let mut self_ = lfp.self_val();
     let pos = self_
         .as_io_inner_mut()
@@ -5823,9 +5879,10 @@ fn io_lineno_set(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     lfp.self_val().as_io_inner().ensure_readable()?;
-    let n = lfp.arg(0).num2long(vm, globals)?;
+    let n = arg0.num2long(vm, globals)?;
     if n > i32::MAX as i64 || n < i32::MIN as i64 {
         return Err(MonorubyErr::rangeerr(format!(
             "integer {n} too big to convert to `int'"
@@ -5910,8 +5967,8 @@ fn io_close_on_exec_set(
     _globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    v: Value,
 ) -> Result<Value> {
-    let v = lfp.arg(0);
     lfp.self_val().as_io_inner().set_close_on_exec(v.as_bool())?;
     Ok(v)
 }
@@ -5927,8 +5984,8 @@ fn io_write_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
     let mut total = 0i64;
     for v in args.iter().cloned() {
         let bytes = bytes_for_write(vm, globals, lfp.self_val(), v)?;
@@ -5952,6 +6009,7 @@ fn io_syswrite(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     // `rb_io_syswrite` checks writability up front, whatever the length.
     lfp.self_val().as_io_inner().ensure_writable()?;
@@ -5962,10 +6020,10 @@ fn io_syswrite(
     }
     let mut self_ = lfp.self_val();
     let io = self_.as_io_inner_mut();
-    let bytes = if let Some(b) = lfp.arg(0).try_bytes() {
+    let bytes = if let Some(b) = arg0.try_bytes() {
         b.to_vec()
     } else {
-        let s = vm.to_s(globals, lfp.arg(0))?;
+        let s = vm.to_s(globals, arg0)?;
         s.into_bytes()
     };
     let fd = io.fileno()?;
@@ -6011,11 +6069,19 @@ fn io_syswrite(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/pread.html]
 #[monoruby_builtin]
-fn io_pread(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_pread(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Option<Value>,
+) -> Result<Value> {
     // CRuby reads the length with NUM2SIZET, so a Bignum that does not
     // fit is named after `unsigned long long`; one that does but exceeds
     // a `long` is the negative size below, like a negative Fixnum.
-    let maxlen = match lfp.arg(0).unpack() {
+    let maxlen = match arg0.unpack() {
         RV::BigInt(b) if b.bits() > 64 => {
             return Err(MonorubyErr::rangeerr(
                 "bignum too big to convert into 'unsigned long long'",
@@ -6027,18 +6093,18 @@ fn io_pread(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
             ));
         }
         RV::BigInt(_) => -1,
-        _ => lfp.arg(0).coerce_to_int_i64(vm, globals)?,
+        _ => arg0.coerce_to_int_i64(vm, globals)?,
     };
     if maxlen < 0 {
         return Err(MonorubyErr::argumenterr(
             "negative string size (or size too big)",
         ));
     }
-    let offset = lfp.arg(1).num2long(vm, globals)?;
+    let offset = arg1.num2long(vm, globals)?;
     // Coerce the optional output buffer to a String up front (via
     // #to_str) so a non-String buffer raises before any I/O. CRuby
     // fills and returns the coerced String, not the original arg.
-    let buffer: Option<Value> = match lfp.try_arg(2) {
+    let buffer: Option<Value> = match arg2 {
         Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
         _ => None,
     };
@@ -6103,13 +6169,20 @@ fn io_pread(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/pwrite.html]
 #[monoruby_builtin]
-fn io_pwrite(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let bytes = if let Some(b) = lfp.arg(0).try_bytes() {
+fn io_pwrite(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let bytes = if let Some(b) = arg0.try_bytes() {
         b.to_vec()
     } else {
-        vm.to_s(globals, lfp.arg(0))?.into_bytes()
+        vm.to_s(globals, arg0)?.into_bytes()
     };
-    let offset = lfp.arg(1).num2long(vm, globals)?;
+    let offset = arg1.num2long(vm, globals)?;
     // CRuby's `rb_io_pwrite` leaves the write buffer alone: the
     // positional write goes straight to the fd, and buffered bytes land
     // at the stream's own offset when they are flushed.
@@ -6322,20 +6395,22 @@ fn io_read_nonblock(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    maxlen: i64,
+    arg1: Option<Value>,
+    #[kw(exception)] exception_: Option<Value>,
 ) -> Result<Value> {
-    let maxlen = lfp.arg(0).num2long(vm, globals)?;
     if maxlen < 0 {
         return Err(MonorubyErr::argumenterr(format!(
             "negative length {} given",
             maxlen
         )));
     }
-    let buffer: Option<Value> = match lfp.try_arg(1) {
+    let buffer: Option<Value> = match arg1 {
         Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
         _ => None,
     };
     // `exception:` keyword is at slot 2 (positional max 2).
-    let exception = nonblock_exception_kw(&globals.store, lfp.try_arg(2))?;
+    let exception = nonblock_exception_kw(&globals.store, exception_)?;
     if lfp.self_val().as_io_inner().is_closed() {
         return Err(lfp.self_val().as_io_inner().closed_error());
     }
@@ -6406,14 +6481,16 @@ fn io_write_nonblock(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    #[kw(exception)] exception_: Option<Value>,
 ) -> Result<Value> {
-    let bytes = if let Some(b) = lfp.arg(0).try_bytes() {
+    let bytes = if let Some(b) = arg0.try_bytes() {
         b.to_vec()
     } else {
-        vm.to_s(globals, lfp.arg(0))?.into_bytes()
+        vm.to_s(globals, arg0)?.into_bytes()
     };
     // `exception:` keyword is at slot 1 (positional max 1).
-    let exception = nonblock_exception_kw(&globals.store, lfp.try_arg(1))?;
+    let exception = nonblock_exception_kw(&globals.store, exception_)?;
     if lfp.self_val().as_io_inner().is_closed() {
         return Err(lfp.self_val().as_io_inner().closed_error());
     }
@@ -6797,11 +6874,19 @@ fn select_result(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/s/select.html]
 #[monoruby_builtin]
-fn io_select(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let read_arg = lfp.arg(0);
-    let write_arg = lfp.try_arg(1).unwrap_or(Value::nil());
-    let error_arg = lfp.try_arg(2).unwrap_or(Value::nil());
-    let timeout_arg = lfp.try_arg(3).unwrap_or(Value::nil());
+fn io_select(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    read_arg: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+) -> Result<Value> {
+    let write_arg = arg1.unwrap_or(Value::nil());
+    let error_arg = arg2.unwrap_or(Value::nil());
+    let timeout_arg = arg3.unwrap_or(Value::nil());
 
     // Parse timeout: nil and, since Ruby 4.0, Float::INFINITY block
     // forever.
@@ -7700,9 +7785,14 @@ fn io_timeout(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// - timeout = duration or nil
 #[monoruby_builtin]
-fn io_set_timeout(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_set_timeout(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    t: Value,
+) -> Result<Value> {
     lfp.self_val().as_io_inner().check_initialized()?;
-    let t = lfp.arg(0);
     if !t.is_nil() {
         parse_wait_timeout(vm, globals, Some(t))?;
     }
@@ -7818,12 +7908,17 @@ fn mode_symbol_to_events(name: &str) -> Option<i64> {
 /// `:rw`, ...) — optionally with a numeric timeout — returns `self`
 /// on ready, `nil` on timeout.
 #[monoruby_builtin]
-fn io_wait(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn io_wait(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     if self_val.as_io_inner().is_closed() {
         return Err(self_val.as_io_inner().closed_error());
     }
-    let args = lfp.arg(0).as_array();
 
     if args.is_empty() {
         if let Some(res) = scheduler_io_wait(vm, globals, self_val, 1, None)? {
@@ -7999,12 +8094,13 @@ fn io_wait_readable(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 1, lfp.try_arg(0))? {
+    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 1, arg0)? {
         return scheduler_wait_result(globals, self_val, 1, res);
     }
-    let timeout_ms = parse_wait_timeout(vm, globals, lfp.try_arg(0))?;
+    let timeout_ms = parse_wait_timeout(vm, globals, arg0)?;
     let revents = wait_single_fd_events(vm, globals, self_val, libc::POLLIN as i16, timeout_ms)?;
     if revents == 0 {
         return Ok(Value::nil());
@@ -8023,12 +8119,13 @@ fn io_wait_writable(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 4, lfp.try_arg(0))? {
+    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 4, arg0)? {
         return scheduler_wait_result(globals, self_val, 4, res);
     }
-    let timeout_ms = parse_wait_timeout(vm, globals, lfp.try_arg(0))?;
+    let timeout_ms = parse_wait_timeout(vm, globals, arg0)?;
     let revents = wait_single_fd_events(vm, globals, self_val, libc::POLLOUT as i16, timeout_ms)?;
     if revents == 0 {
         return Ok(Value::nil());
@@ -8047,12 +8144,13 @@ fn io_wait_priority(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 2, lfp.try_arg(0))? {
+    if let Some(res) = scheduler_io_wait(vm, globals, self_val, 2, arg0)? {
         return scheduler_wait_result(globals, self_val, 2, res);
     }
-    let timeout_ms = parse_wait_timeout(vm, globals, lfp.try_arg(0))?;
+    let timeout_ms = parse_wait_timeout(vm, globals, arg0)?;
     let revents = wait_single_fd_events(vm, globals, self_val, libc::POLLPRI as i16, timeout_ms)?;
     if revents == 0 {
         return Ok(Value::nil());

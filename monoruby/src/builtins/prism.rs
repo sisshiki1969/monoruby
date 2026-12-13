@@ -214,9 +214,18 @@ pub(crate) fn node_id_at(source: &[u8], loc: crate::ast::Loc) -> Option<u32> {
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_toplevel_module("Prism").id();
-    globals.define_builtin_module_func(klass, "__serialize", serialize, 3);
-    globals.define_builtin_module_func(klass, "__parse_success?", parse_success, 2);
-    globals.define_builtin_module_func(klass, "__string_query", string_query, 3);
+    globals.define_builtin(
+        klass,
+        builtin_sig("__serialize", SERIALIZE_SIG).module_function(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin_sig("__parse_success?", PARSE_SUCCESS_SIG).module_function(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin_sig("__string_query", STRING_QUERY_SIG).module_function(),
+    );
     globals.define_builtin_module_func(klass, "__version", version, 0);
 }
 
@@ -241,9 +250,17 @@ fn options_ptr(options: &[u8]) -> *const c_char {
 /// serialized bytes (ASCII-8BIT).
 ///
 #[monoruby_builtin]
-fn serialize(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let kind = lfp.arg(0).expect_integer(&globals.store)?;
-    let (source_v, options_v) = (lfp.arg(1), lfp.arg(2));
+fn serialize(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+) -> Result<Value> {
+    let kind = arg0.expect_integer(&globals.store)?;
+    let (source_v, options_v) = (arg1, arg2);
     let source = source_v.expect_bytes(&globals.store)?;
     let options = options_v.expect_bytes(&globals.store)?;
     // SAFETY: `buffer` is initialized by prism and freed below; `source`
@@ -275,8 +292,15 @@ fn serialize(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 /// ### Prism.__parse_success?(source, options) -> bool
 ///
 #[monoruby_builtin]
-fn parse_success(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let (source_v, options_v) = (lfp.arg(0), lfp.arg(1));
+fn parse_success(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let (source_v, options_v) = (arg0, arg1);
     let source = source_v.expect_bytes(&globals.store)?;
     let options = options_v.expect_bytes(&globals.store)?;
     // SAFETY: both slices outlive the call, which only reads them.
@@ -291,9 +315,17 @@ fn parse_success(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecod
 /// an unusable encoding, 0 false, 1 true.
 ///
 #[monoruby_builtin]
-fn string_query(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let kind = lfp.arg(0).expect_integer(&globals.store)?;
-    let (string_v, encoding_v) = (lfp.arg(1), lfp.arg(2));
+fn string_query(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+) -> Result<Value> {
+    let kind = arg0.expect_integer(&globals.store)?;
+    let (string_v, encoding_v) = (arg1, arg2);
     let bytes = string_v.expect_bytes(&globals.store)?;
     // prism's `pm_slice_type` peeks at the byte *after* the slice (its
     // trailing `!` / `?` / `=` check runs once the cursor reaches `end`),

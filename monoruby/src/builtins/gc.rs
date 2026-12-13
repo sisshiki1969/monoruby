@@ -6,22 +6,34 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_toplevel_module("GC").id();
-    globals.define_builtin(klass, builtin("stat", stat, 0).max(1).module_function());
+    globals.define_builtin(klass, builtin_sig("stat", STAT_SIG).module_function());
     globals.define_builtin_module_func(klass, "enable", enable, 0);
     globals.define_builtin_module_func(klass, "disable", disable, 0);
     globals.define_builtin_module_func(klass, "count", count, 0);
     globals.define_builtin_module_func(klass, "total_time", total_time, 0);
     globals.define_builtin_module_func(klass, "measure_total_time", measure_total_time, 0);
-    globals.define_builtin_module_func(klass, "measure_total_time=", set_measure_total_time, 1);
+    globals.define_builtin(
+        klass,
+        builtin_sig("measure_total_time=", SET_MEASURE_TOTAL_TIME_SIG).module_function(),
+    );
     globals.define_builtin_module_func(klass, "stress", stress, 0);
-    globals.define_builtin_module_func(klass, "stress=", set_stress, 1);
+    globals.define_builtin(
+        klass,
+        builtin_sig("stress=", SET_STRESS_SIG).module_function(),
+    );
     // Internals the Ruby-level `GC.start` / `GC.config` in
     // `builtins/gc.rb` drive; see there for why they are split.
-    globals.define_builtin_module_func(klass, "__request_gc", request_gc, 1);
+    globals.define_builtin(
+        klass,
+        builtin_sig("__request_gc", REQUEST_GC_SIG).module_function(),
+    );
     globals.define_builtin_module_func(klass, "__complete_sweep", complete_sweep, 0);
     globals.define_builtin_module_func(klass, "__allow_full_mark", allow_full_mark, 0);
     globals.define_builtin_module_func(klass, "__latest_gc_major", latest_gc_major, 0);
-    globals.define_builtin_module_func(klass, "__allow_full_mark=", set_allow_full_mark, 1);
+    globals.define_builtin(
+        klass,
+        builtin_sig("__allow_full_mark=", SET_ALLOW_FULL_MARK_SIG).module_function(),
+    );
 
     let profiler = globals
         .define_module_with_identid(IdentId::get_id("Profiler"), klass)
@@ -126,8 +138,14 @@ fn stat_value(name: &str) -> Option<i64> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/GC/s/stat.html]
 #[monoruby_builtin]
-fn stat(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    match lfp.try_arg(0) {
+fn stat(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    match arg0 {
         // `GC.stat(nil)` behaves like the no-argument form.
         Some(arg) if arg.is_nil() => stat_full_hash(vm, globals),
         // `GC.stat(hash)` fills the given hash (preserving keys we don't
@@ -189,8 +207,14 @@ fn count(_vm: &mut Executor, _globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) 
 /// pending collection to be a major one; otherwise the collector picks
 /// minor or major as usual.
 #[monoruby_builtin]
-fn request_gc(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    crate::alloc::request_gc(lfp.arg(0).as_bool());
+fn request_gc(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    crate::alloc::request_gc(arg0.as_bool());
     Ok(Value::nil())
 }
 
@@ -255,12 +279,13 @@ fn measure_total_time(
 fn set_measure_total_time(
     _vm: &mut Executor,
     _globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let flag = lfp.arg(0).as_bool();
+    let flag = arg0.as_bool();
     crate::alloc::ALLOC.with(|alloc| alloc.borrow_mut().set_measure_time(flag));
-    Ok(lfp.arg(0))
+    Ok(arg0)
 }
 
 ///
@@ -283,10 +308,16 @@ fn stress(_vm: &mut Executor, _globals: &mut Globals, _lfp: Lfp, _: BytecodePtr)
 }
 
 #[monoruby_builtin]
-fn set_stress(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let flag = lfp.arg(0).as_bool();
+fn set_stress(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let flag = arg0.as_bool();
     crate::alloc::ALLOC.with(|alloc| alloc.borrow_mut().set_stress(flag));
-    Ok(lfp.arg(0))
+    Ok(arg0)
 }
 
 ///
@@ -307,12 +338,13 @@ fn allow_full_mark(
 fn set_allow_full_mark(
     _vm: &mut Executor,
     _globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let flag = lfp.arg(0).as_bool();
+    let flag = arg0.as_bool();
     crate::alloc::ALLOC.with(|alloc| alloc.borrow_mut().set_allow_full_mark(flag));
-    Ok(lfp.arg(0))
+    Ok(arg0)
 }
 
 //

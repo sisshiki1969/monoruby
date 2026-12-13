@@ -25,9 +25,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(klass, "_fork", process_fork, 0);
     globals.define_builtin(
         klass,
-        builtin("daemon", process_daemon, 0)
-            .max(2)
-            .module_function(),
+        builtin_sig("daemon", PROCESS_DAEMON_SIG).module_function(),
     );
     globals.define_builtin_module_func(klass, "times", times, 0);
     // The pseudo-terminal pair behind `PTY.open` / `PTY.spawn`
@@ -35,15 +33,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(klass, "__pty_open", pty_open, 0);
     globals.define_builtin(
         klass,
-        builtin("clock_gettime", clock_gettime, 1)
-            .max(2)
-            .module_function(),
+        builtin_sig("clock_gettime", CLOCK_GETTIME_SIG).module_function(),
     );
     globals.define_builtin(
         klass,
-        builtin("exit!", process_exit_bang, 0)
-            .max(1)
-            .module_function(),
+        builtin_sig("exit!", PROCESS_EXIT_BANG_SIG).module_function(),
     );
     globals.define_builtin_module_func(klass, "euid", euid, 0);
     globals.define_builtin_module_func(klass, "last_status", last_status, 0);
@@ -66,14 +60,15 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(klass, "waitall", process_waitall, 0);
     globals.define_builtin(
         klass,
-        builtin("kill", process_kill, 0).rest().module_function(),
+        builtin_sig("kill", PROCESS_KILL_SIG).module_function(),
     );
-    globals.define_builtin_module_func(klass, "getrlimit", process_getrlimit, 1);
     globals.define_builtin(
         klass,
-        builtin("setrlimit", process_setrlimit, 2)
-            .max(3)
-            .module_function(),
+        builtin_sig("getrlimit", PROCESS_GETRLIMIT_SIG).module_function(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin_sig("setrlimit", PROCESS_SETRLIMIT_SIG).module_function(),
     );
 
     // Process::RLIMIT_* constants for getrlimit / setrlimit (POSIX
@@ -121,23 +116,33 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(klass, "gid", process_gid, 0);
     globals.define_builtin_module_func(klass, "egid", process_egid, 0);
     globals.define_builtin_module_func(klass, "getpgrp", process_getpgrp, 0);
-    globals.define_builtin_module_func(klass, "getpgid", process_getpgid, 1);
+    globals.define_builtin(
+        klass,
+        builtin_sig("getpgid", PROCESS_GETPGID_SIG).module_function(),
+    );
     globals.define_builtin(
         klass,
         builtin("setpgrp", process_setpgrp, 0).module_function(),
     );
-    globals.define_builtin_module_func(klass, "setpgid", process_setpgid, 2);
     globals.define_builtin(
         klass,
-        builtin("getsid", process_getsid, 0)
-            .max(1)
-            .module_function(),
+        builtin_sig("setpgid", PROCESS_SETPGID_SIG).module_function(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin_sig("getsid", PROCESS_GETSID_SIG).module_function(),
     );
     globals.define_builtin_module_func(klass, "setsid", process_setsid, 0);
     // Scheduling priority (getpriority(2) / setpriority(2)) and the
     // PRIO_* "which" selectors. Pure libc passthroughs.
-    globals.define_builtin_module_func(klass, "getpriority", process_getpriority, 2);
-    globals.define_builtin_module_func(klass, "setpriority", process_setpriority, 3);
+    globals.define_builtin(
+        klass,
+        builtin_sig("getpriority", PROCESS_GETPRIORITY_SIG).module_function(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin_sig("setpriority", PROCESS_SETPRIORITY_SIG).module_function(),
+    );
     globals.set_constant_by_str(
         klass,
         "PRIO_PROCESS",
@@ -148,10 +153,19 @@ pub(super) fn init(globals: &mut Globals) {
     // Supplemental group access list (getgroups(2)). `maxgroups`
     // mirrors CRuby's historical fixed cap (65536).
     globals.define_builtin_module_func(klass, "groups", process_groups, 0);
-    globals.define_builtin_module_func(klass, "groups=", process_groups_set, 1);
+    globals.define_builtin(
+        klass,
+        builtin_sig("groups=", PROCESS_GROUPS_SET_SIG).module_function(),
+    );
     globals.define_builtin_module_func(klass, "maxgroups", process_maxgroups, 0);
-    globals.define_builtin_module_func(klass, "maxgroups=", process_maxgroups_set, 1);
-    globals.define_builtin_module_func(klass, "initgroups", process_initgroups, 2);
+    globals.define_builtin(
+        klass,
+        builtin_sig("maxgroups=", PROCESS_MAXGROUPS_SET_SIG).module_function(),
+    );
+    globals.define_builtin(
+        klass,
+        builtin_sig("initgroups", PROCESS_INITGROUPS_SIG).module_function(),
+    );
     globals.define_builtin_module_func(klass, "argv0", process_argv0, 0);
     globals.define_builtin(
         klass,
@@ -160,7 +174,10 @@ pub(super) fn init(globals: &mut Globals) {
             .module_function(),
     );
     globals.define_builtin_module_func(klass, "warmup", process_warmup, 0);
-    globals.define_builtin_module_func(klass, "setproctitle", process_setproctitle, 1);
+    globals.define_builtin(
+        klass,
+        builtin_sig("setproctitle", PROCESS_SETPROCTITLE_SIG).module_function(),
+    );
     globals.define_builtin_module_func(klass, "uid=", process_uid_set, 1);
     globals.define_builtin_module_func(klass, "gid=", process_gid_set, 1);
     globals.define_builtin_module_func(klass, "euid=", process_euid_set, 1);
@@ -238,13 +255,14 @@ pub(super) fn init(globals: &mut Globals) {
     let status_class = globals.define_class("Status", object_class, klass).id();
     globals.define_builtin(
         status_class,
-        builtin("wait", process_status_wait, 0)
-            .max(2)
-            .class_method(),
+        builtin_sig("wait", PROCESS_STATUS_WAIT_SIG).class_method(),
     );
     // pidfd_open(2) handle for Process.detach's reaper thread (nil when
     // unavailable), CLOEXEC by construction.
-    globals.define_builtin_module_func(klass, "__pidfd_open", process_pidfd_open, 1);
+    globals.define_builtin(
+        klass,
+        builtin_sig("__pidfd_open", PROCESS_PIDFD_OPEN_SIG).module_function(),
+    );
     // The running executable's path (startup.rb points RbConfig's
     // `bindir` at it where there is no /proc/self/exe), nil if unknown.
     globals.define_builtin_module_func(klass, "__executable", process_executable, 0);
@@ -252,10 +270,13 @@ pub(super) fn init(globals: &mut Globals) {
     // Signal module
     let signal = globals.define_toplevel_module("Signal").id();
     globals.define_builtin_module_func(signal, "list", signal_list, 0);
-    globals.define_builtin_module_func(signal, "signame", signal_signame, 1);
     globals.define_builtin(
         signal,
-        builtin("trap", signal_trap, 1).max(2).module_function(),
+        builtin_sig("signame", SIGNAL_SIGNAME_SIG).module_function(),
+    );
+    globals.define_builtin(
+        signal,
+        builtin_sig("trap", SIGNAL_TRAP_SIG).module_function(),
     );
 }
 
@@ -370,10 +391,11 @@ fn rlim_resource_from_name(name: &str) -> Result<i64> {
 fn process_getrlimit(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let resource = coerce_rlimit_resource(lfp.arg(0), vm, globals)?;
+    let resource = coerce_rlimit_resource(arg0, vm, globals)?;
     let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
     // `getrlimit`'s resource argument type differs by libc target:
     // glibc uses `__rlimit_resource_t` (u32), macOS uses `c_int`. `as _`
@@ -406,12 +428,15 @@ fn process_getrlimit(
 fn process_setrlimit(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Option<Value>,
 ) -> Result<Value> {
-    let resource = coerce_rlimit_resource(lfp.arg(0), vm, globals)?;
-    let cur = lfp.arg(1).coerce_to_int_i64(vm, globals)? as libc::rlim_t;
-    let max = if let Some(v) = lfp.try_arg(2).filter(|v| !v.is_nil()) {
+    let resource = coerce_rlimit_resource(arg0, vm, globals)?;
+    let cur = arg1.coerce_to_int_i64(vm, globals)? as libc::rlim_t;
+    let max = if let Some(v) = arg2.filter(|v| !v.is_nil()) {
         v.num2long(vm, globals)? as libc::rlim_t
     } else {
         cur
@@ -444,10 +469,11 @@ fn process_setrlimit(
 fn process_exit_bang(
     _vm: &mut Executor,
     _globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0_: Option<Value>,
 ) -> Result<Value> {
-    let status = if let Some(arg0) = lfp.try_arg(0) {
+    let status = if let Some(arg0) = arg0_ {
         if let Some(i) = arg0.try_fixnum() {
             i as i32
         } else {
@@ -472,11 +498,13 @@ fn process_exit_bang(
 fn clock_gettime(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
 ) -> Result<Value> {
     // `nil` (or an omitted unit) selects the default :float_second.
-    let unit = match lfp.try_arg(1).filter(|v| !v.is_nil()) {
+    let unit = match arg1_.filter(|v| !v.is_nil()) {
         Some(arg1) => match arg1.try_symbol() {
             Some(id) => id,
             None => {
@@ -489,7 +517,7 @@ fn clock_gettime(
         None => IdentId::FLOAT_SECOND,
     };
     let mut tp = TimeSpec::default();
-    let clk_id = lfp.arg(0).num2long(vm, globals)? as i32;
+    let clk_id = arg0.num2long(vm, globals)? as i32;
     if let Err(errno) = clock_gettime::clock_gettime(clk_id, &mut tp) {
         return Err(MonorubyErr::runtimeerr(format!(
             "clock_gettime failed: errno {}",
@@ -507,7 +535,7 @@ fn clock_gettime(
         _ => {
             return Err(MonorubyErr::argumenterr(format!(
                 "unexpected unit: {}",
-                lfp.arg(1).to_s(&globals.store)
+                arg1_.unwrap().to_s(&globals.store)
             )));
         }
     })
@@ -590,10 +618,10 @@ fn process_getpgrp(
 fn process_getpgid(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    pid: i64,
 ) -> Result<Value> {
-    let pid = lfp.arg(0).num2long(vm, globals)?;
     // SAFETY: getpgid is a POSIX syscall; only failure mode is ESRCH.
     let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
     if pgid < 0 {
@@ -623,11 +651,11 @@ fn process_setpgrp(
 fn process_setpgid(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    pid: i64,
+    pgid: i64,
 ) -> Result<Value> {
-    let pid = lfp.arg(0).num2long(vm, globals)?;
-    let pgid = lfp.arg(1).num2long(vm, globals)?;
     let rc = unsafe { libc::setpgid(pid as libc::pid_t, pgid as libc::pid_t) };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
@@ -640,10 +668,11 @@ fn process_setpgid(
 fn process_getsid(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
-    let pid = if let Some(arg) = lfp.try_arg(0).filter(|v| !v.is_nil()) {
+    let pid = if let Some(arg) = arg0.filter(|v| !v.is_nil()) {
         arg.num2long(vm, globals)?
     } else {
         0
@@ -681,11 +710,13 @@ fn process_setsid(
 fn process_getpriority(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let which = lfp.arg(0).num2long(vm, globals)? as i32;
-    let who = lfp.arg(1).num2long(vm, globals)? as u32;
+    let which = arg0.num2long(vm, globals)? as i32;
+    let who = arg1.num2long(vm, globals)? as u32;
     // getpriority may legitimately return -1, so we must clear errno
     // first and re-read it to distinguish that from an error. `as _` for
     // the `which` arg defers to the libc signature (`__priority_which_t`
@@ -733,12 +764,15 @@ unsafe fn clear_errno() {
 fn process_setpriority(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
 ) -> Result<Value> {
-    let which = lfp.arg(0).num2long(vm, globals)? as i32;
-    let who = lfp.arg(1).num2long(vm, globals)? as u32;
-    let prio = lfp.arg(2).num2long(vm, globals)? as i32;
+    let which = arg0.num2long(vm, globals)? as i32;
+    let who = arg1.num2long(vm, globals)? as u32;
+    let prio = arg2.num2long(vm, globals)? as i32;
     let res = unsafe { libc::setpriority(which as _, who, prio) };
     if res < 0 {
         let err = std::io::Error::last_os_error();
@@ -801,11 +835,13 @@ fn current_groups(globals: &Globals) -> Result<Value> {
 fn process_initgroups(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let gid = obtain_gid(vm, globals, lfp.arg(1))?;
-    let user = lfp.arg(0).coerce_to_rstring(vm, globals)?;
+    let gid = obtain_gid(vm, globals, arg1)?;
+    let user = arg0.coerce_to_rstring(vm, globals)?;
     user.check_c_str()?;
     let user = std::ffi::CString::new(user.as_bytes()).unwrap();
     // SAFETY: `user` is a NUL-terminated C string that outlives the call.
@@ -885,10 +921,10 @@ static MAXGROUPS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::n
 fn process_maxgroups_set(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    n: i64,
 ) -> Result<Value> {
-    let n = lfp.arg(0).num2long(vm, globals)?;
     if n <= 0 {
         return Err(MonorubyErr::argumenterr(format!(
             "maxgroups {n} should be positive"
@@ -910,10 +946,10 @@ fn process_maxgroups_set(
 fn process_groups_set(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let ary = arg.expect_array_ty(globals)?;
     let mut gids: Vec<libc::gid_t> = Vec::with_capacity(ary.len());
     for v in ary.iter() {
@@ -1240,14 +1276,16 @@ pub(super) fn waitpid_status(
 fn process_status_wait(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let pid = match lfp.try_arg(0) {
+    let pid = match arg0 {
         Some(v) => v.num2long(vm, globals)? as i32,
         None => -1,
     };
-    let flags = match lfp.try_arg(1) {
+    let flags = match arg1 {
         Some(v) => v.num2long(vm, globals)? as i32,
         None => 0,
     };
@@ -1322,10 +1360,10 @@ fn process_status_wait(
 fn process_pidfd_open(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    _pid: i64,
 ) -> Result<Value> {
-    let _pid = lfp.arg(0).num2long(vm, globals)?;
     #[cfg(target_os = "linux")]
     {
         // SAFETY: raw syscall with plain integer args.
@@ -1430,10 +1468,10 @@ pub(crate) fn signal_name_to_number(name: &str) -> Option<i32> {
 fn process_kill(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
     if args.len() < 2 {
         return Err(MonorubyErr::argumenterr(format!(
             "wrong number of arguments (given {}, expected 2+)",
@@ -1562,10 +1600,10 @@ pub(super) fn signal_number_to_name(num: i64) -> Option<&'static str> {
 fn signal_signame(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    num: i64,
 ) -> Result<Value> {
-    let num = lfp.arg(0).num2long(vm, globals)?;
     Ok(match signal_number_to_name(num) {
         Some(name) => Value::string_from_str(name),
         None => Value::nil(),
@@ -1676,13 +1714,15 @@ pub(super) fn signal_trap(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let signo = trap_signo(vm, globals, lfp.arg(0))?;
+    let signo = trap_signo(vm, globals, arg0)?;
     if signo == 0 {
         // The EXIT pseudo-signal: not a signal at all but an exit hook,
         // run before the `at_exit` handlers (see run_at_exit_handlers).
         use signal_table::SignalDisposition;
-        let new_disp = if let Some(cmd) = lfp.try_arg(1) {
+        let new_disp = if let Some(cmd) = arg1 {
             command_disposition(cmd)?
         } else if let Some(bh) = lfp.block() {
             SignalDisposition::Handler(vm.generate_proc(globals, bh, pc)?.into())
@@ -1713,7 +1753,7 @@ pub(super) fn signal_trap(
 
     use signal_table::SignalDisposition;
     // An explicit command argument takes precedence over a block.
-    let new_disp = if let Some(cmd) = lfp.try_arg(1) {
+    let new_disp = if let Some(cmd) = arg1 {
         command_disposition(cmd)?
     } else if let Some(bh) = lfp.block() {
         SignalDisposition::Handler(vm.generate_proc(globals, bh, pc)?.into())
@@ -1812,8 +1852,10 @@ fn process_fork(
 fn process_daemon(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     // Both flags accept only true / false / nil — validated BEFORE the
     // fork, or a bad argument would daemonize (and kill) the caller.
@@ -1830,8 +1872,8 @@ fn process_daemon(
             )))
         }
     };
-    let nochdir = bool_arg(globals, lfp.try_arg(0), "nochdir")?;
-    let noclose = bool_arg(globals, lfp.try_arg(1), "noclose")?;
+    let nochdir = bool_arg(globals, arg0, "nochdir")?;
+    let noclose = bool_arg(globals, arg1, "noclose")?;
     // As in `_fork`: nothing buffered may cross the fork — here the
     // daemon child's std fds are about to become `/dev/null`.
     crate::rvalue::io::flush_std_streams();
@@ -2094,10 +2136,11 @@ fn process_clock_getres(
 fn process_setproctitle(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let title = lfp.arg(0).coerce_to_rstring(vm, globals)?.as_val();
+    let title = arg0.coerce_to_rstring(vm, globals)?.as_val();
     #[cfg(target_os = "linux")]
     {
         let bytes = title.as_rstring_inner().as_bytes().to_vec();
