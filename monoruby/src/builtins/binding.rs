@@ -10,33 +10,33 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(BINDING_CLASS, "local_variables", local_variables, 0);
     globals.define_builtin_func(BINDING_CLASS, "source_location", source_location, 0);
     globals.define_builtin_func(BINDING_CLASS, "receiver", receiver, 0);
-    globals.define_builtin_func(
+    globals.define_builtin(
         BINDING_CLASS,
-        "local_variable_defined?",
-        local_variable_defined,
-        1,
+        builtin_sig("local_variable_defined?", LOCAL_VARIABLE_DEFINED_SIG),
     );
-    globals.define_builtin_func(BINDING_CLASS, "local_variable_get", local_variable_get, 1);
+    globals.define_builtin(
+        BINDING_CLASS,
+        builtin_sig("local_variable_get", LOCAL_VARIABLE_GET_SIG),
+    );
     globals.define_builtin_func(BINDING_CLASS, "implicit_parameters", implicit_parameters, 0);
-    globals.define_builtin_func(
+    globals.define_builtin(
         BINDING_CLASS,
-        "implicit_parameter_defined?",
-        implicit_parameter_defined,
-        1,
-    );
-    globals.define_builtin_func(
-        BINDING_CLASS,
-        "implicit_parameter_get",
-        implicit_parameter_get,
-        1,
+        builtin_sig(
+            "implicit_parameter_defined?",
+            IMPLICIT_PARAMETER_DEFINED_SIG,
+        ),
     );
     globals.define_builtin(
         BINDING_CLASS,
-        builtin("local_variable_set", local_variable_set, 2).effect(Effect::EVAL),
+        builtin_sig("implicit_parameter_get", IMPLICIT_PARAMETER_GET_SIG),
     );
     globals.define_builtin(
         BINDING_CLASS,
-        builtin("eval", eval, 1).max(3).effect(Effect::EVAL),
+        builtin_sig("local_variable_set", LOCAL_VARIABLE_SET_SIG).effect(Effect::EVAL),
+    );
+    globals.define_builtin(
+        BINDING_CLASS,
+        builtin_sig("eval", EVAL_SIG).effect(Effect::EVAL),
     );
 }
 
@@ -103,18 +103,26 @@ fn source_location(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Binding/i/eval.html]
 #[monoruby_builtin]
-fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    let src_encoding = crate::builtins::eval_src_encoding(lfp.arg(0));
-    let expr = crate::builtins::eval_source_bytes(vm, globals, lfp.arg(0))?;
+fn eval(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Value> {
+    let src_encoding = crate::builtins::eval_src_encoding(arg0);
+    let expr = crate::builtins::eval_source_bytes(vm, globals, arg0)?;
     let cfp = vm.cfp();
     let caller_cfp = cfp.prev().unwrap();
-    let fname = if let Some(f) = lfp.try_arg(1) {
+    let fname = if let Some(f) = arg1 {
         crate::builtins::eval_file_name(vm, globals, f)?
     } else {
         let caller_loc = globals.store.get_caller_loc(caller_cfp, Some(pc));
         format!("(eval at {})", caller_loc)
     };
-    let lineno: i64 = if let Some(l) = lfp.try_arg(2) {
+    let lineno: i64 = if let Some(l) = arg2 {
         l.num2long(vm, globals)?
     } else {
         1
@@ -124,7 +132,7 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
     // binding-form. The cast can't fail; `Module#define_builtin_func`
     // guarantees `lfp.self_val()` matches `BINDING_CLASS`.
     let binding = Binding::try_new(lfp.self_val()).expect("self is Binding");
-    let script = super::tracepoint::eval_script(globals, lfp.arg(0), &expr);
+    let script = super::tracepoint::eval_script(globals, arg0, &expr);
     let compiled = globals.compile_script_binding(expr, fname, binding, lineno, src_encoding);
     vm.flush_compile_warnings_with(globals, compiled)?;
     if let Some(script) = script {
@@ -166,9 +174,10 @@ fn local_variable_defined(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let name = match check_local_id(vm, globals, self_val, lfp.arg(0))? {
+    let name = match check_local_id(vm, globals, self_val, arg0)? {
         LocalName::Id(name) => name,
         // No Symbol of that name exists, so no local has it.
         LocalName::Unknown(_) => return Ok(Value::bool(false)),
@@ -197,9 +206,10 @@ fn local_variable_get(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let name = match check_local_id(vm, globals, self_val, lfp.arg(0))? {
+    let name = match check_local_id(vm, globals, self_val, arg0)? {
         LocalName::Id(name) => name,
         // No Symbol of that name exists, so no local has it: the
         // NameError is about the String.
@@ -259,9 +269,11 @@ fn local_variable_set(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    val: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let name = match check_local_id(vm, globals, self_val, lfp.arg(0))? {
+    let name = match check_local_id(vm, globals, self_val, arg0)? {
         LocalName::Id(name) => name,
         // `rb_intern_str`: the new local's name.
         LocalName::Unknown(name) => {
@@ -271,7 +283,6 @@ fn local_variable_set(
     if let Some(err) = numbered_param_error(name, self_val) {
         return Err(err);
     }
-    let val = lfp.arg(1);
     let inner = self_val.as_binding_inner();
     // Assigning `:it` when `it` is the implicit block parameter does not
     // touch the parameter (it is not a real local); match CRuby by leaving
@@ -339,8 +350,8 @@ fn implicit_parameter_defined(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let name = arg_to_implicit_name(arg, vm, globals)?;
     if !is_implicit_param_name(name) {
         return Err(MonorubyErr::nameerr_showing(
@@ -367,8 +378,8 @@ fn implicit_parameter_get(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let name = arg_to_implicit_name(arg, vm, globals)?;
     if !is_implicit_param_name(name) {
         return Err(MonorubyErr::nameerr_showing(

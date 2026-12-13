@@ -36,12 +36,15 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("inspect", inspect, 0).aliases(&["to_s"]),
     );
     globals.define_builtin_func(METHOD_CLASS, "hash", method_hash, 0);
-    globals.define_builtin(METHOD_CLASS, builtin("==", method_eq, 1).aliases(&["eql?"]));
+    globals.define_builtin(
+        METHOD_CLASS,
+        builtin_sig("==", METHOD_EQ_SIG).aliases(&["eql?"]),
+    );
 
     globals.define_builtin_class_under_obj("UnboundMethod", UMETHOD_CLASS, ObjTy::METHOD);
     globals.store[UMETHOD_CLASS].clear_alloc_func();
     globals.define_builtin_func(UMETHOD_CLASS, "arity", uarity, 0);
-    globals.define_builtin_func(UMETHOD_CLASS, "bind", bind, 1);
+    globals.define_builtin(UMETHOD_CLASS, builtin_sig("bind", BIND_SIG));
     // rest + kw_rest, like Method#call: keywords forward as keywords.
     globals.define_builtin(
         UMETHOD_CLASS,
@@ -60,7 +63,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(UMETHOD_CLASS, "hash", umethod_hash, 0);
     globals.define_builtin(
         UMETHOD_CLASS,
-        builtin("==", umethod_eq, 1).aliases(&["eql?"]),
+        builtin_sig("==", UMETHOD_EQ_SIG).aliases(&["eql?"]),
     );
 }
 
@@ -72,9 +75,14 @@ pub(super) fn init(globals: &mut Globals) {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Method/i/=3d=3d.html]
 #[monoruby_builtin]
-fn method_eq(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn method_eq(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     if self_val.class() != other.class() {
         return Ok(Value::bool(false));
     }
@@ -113,9 +121,14 @@ fn same_definition(store: &Store, a: FuncId, b: FuncId) -> bool {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/UnboundMethod/i/=3d=3d.html]
 #[monoruby_builtin]
-fn umethod_eq(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn umethod_eq(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     if self_val.class() != other.class() {
         return Ok(Value::bool(false));
     }
@@ -296,10 +309,15 @@ fn to_proc(_: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/UnboundMethod/i/bind.html]
 #[monoruby_builtin]
-fn bind(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn bind(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    recv: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     let method = self_val.as_umethod();
-    let recv = lfp.arg(0);
     let owner = method.owner();
     let func_id = method.func_id();
     let lookup = method.lookup_name(&globals.store);

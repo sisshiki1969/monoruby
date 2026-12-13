@@ -58,17 +58,17 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // `modulo` is a true alias of `%` (ruby/spec core/integer/modulo_spec.rb).
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("%", int_rem, 1)
+        builtin_sig("%", INT_REM_SIG)
             .aliases(&["modulo"])
             .inline(inline_gen2!(integer_rem)),
     );
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("**", int_pow, 1).inline(inline_gen2!(integer_pow)),
+        builtin_sig("**", INT_POW_SIG).inline(inline_gen2!(integer_pow)),
     );
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("__fdiv_coerce", int_fdiv_coerce, 1).private(),
+        builtin_sig("__fdiv_coerce", INT_FDIV_COERCE_SIG).private(),
     );
     globals.define_builtin(
         INTEGER_CLASS,
@@ -95,25 +95,25 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     );
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin(">>", shr, 1).inline(inline_gen2!(integer_shr)),
+        builtin_sig(">>", SHR_SIG).inline(inline_gen2!(integer_shr)),
     );
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("<<", shl, 1).inline(inline_gen2!(integer_shl)),
+        builtin_sig("<<", SHL_SIG).inline(inline_gen2!(integer_shl)),
     );
     // `===` is a true alias of `==` (ruby/spec core/integer/case_compare_spec.rb).
     // The alias shares the FuncId, so a `===` site fires the Eq generator —
     // identical semantics for Integer.
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("==", eq, 1).inline_binary(integer_cmp_gen(CmpKind::Eq)),
+        builtin_sig("==", EQ_SIG).inline_binary(integer_cmp_gen(CmpKind::Eq)),
     );
     // `Integer#===` is a method of its own over the same function, as in
     // CRuby (`rb_define_method(rb_cInteger, "===", rb_int_equal, 1)`): a
     // backtrace frame is labelled with the function's own name.
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("===", eq, 1).inline_binary(integer_cmp_gen(CmpKind::Eq)),
+        builtin_sig("===", EQ_SIG).inline_binary(integer_cmp_gen(CmpKind::Eq)),
     );
     globals.define_builtin(
         INTEGER_CLASS,
@@ -131,12 +131,10 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         INTEGER_CLASS,
         builtin("<", lt, 1).inline_binary(integer_cmp_gen(CmpKind::Lt)),
     );
-    globals.define_builtin_func(INTEGER_CLASS, "<=>", cmp, 1);
+    globals.define_builtin(INTEGER_CLASS, builtin_sig("<=>", CMP_SIG));
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("[]", index, 1)
-            .max(2)
-            .inline(inline_gen2!(integer_index)),
+        builtin_sig("[]", INDEX_SIG).inline(inline_gen2!(integer_index)),
     );
     globals.define_builtin(
         INTEGER_CLASS,
@@ -156,11 +154,11 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // `inspect` is a true alias of `to_s` (shares one FuncId), so
     // `Integer.instance_method(:inspect) == Integer.instance_method(:to_s)`
     // holds — see ruby/spec core/integer/inspect_spec.rb.
-    globals.define_builtin(INTEGER_CLASS, builtin("to_s", to_s, 0).max(1));
+    globals.define_builtin(INTEGER_CLASS, builtin_sig("to_s", TO_S_SIG));
     globals.define_builtin_alias(INTEGER_CLASS, "inspect", "to_s");
-    globals.define_builtin_func(INTEGER_CLASS, "eql?", eql_, 1);
+    globals.define_builtin(INTEGER_CLASS, builtin_sig("eql?", EQL__SIG));
     // `abs` / `magnitude` are Ruby (builtins/integer.rb).
-    globals.define_builtin(INTEGER_CLASS, builtin("pow", pow, 1).max(2));
+    globals.define_builtin(INTEGER_CLASS, builtin_sig("pow", POW_SIG));
     // `floor` / `ceil` / `truncate` are Ruby (builtins/integer.rb): with
     // no digit count they are the receiver, and a count comes here.
     globals.define_builtin(INTEGER_CLASS, builtin("__floor", int_floor, 1).private());
@@ -375,9 +373,14 @@ fn integer_tof(
 ///
 /// Returns true if other is an Integer with the same value.
 #[monoruby_builtin]
-fn eql_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eql_(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val();
-    let rhs = lfp.arg(0);
     if lhs.id() == rhs.id() {
         return Ok(Value::bool(true));
     }
@@ -437,9 +440,14 @@ binop!((bitand, "&"), (bitor, "|"), (bitxor, "^"));
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3d=3d.html]
 #[monoruby_builtin]
-fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val();
-    let rhs = lfp.arg(0);
     let b = match super::super::op::num_eq(lhs, rhs) {
         Some(b) => b,
         None => {
@@ -458,9 +466,14 @@ fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3c=3d=3e.html]
 #[monoruby_builtin]
-fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn cmp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val();
-    let rhs = lfp.arg(0);
     let ord = match super::super::op::num_cmp(lhs, rhs) {
         Some(Some(ord)) => ord,
         // A NaN.
@@ -507,8 +520,14 @@ cmpop!(ge, gt, le, lt);
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3e=3e.html]
 #[monoruby_builtin]
-fn shr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    super::op::shr_values_raw(vm, globals, lfp.self_val(), lfp.arg(0), false)
+fn shr(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    super::op::shr_values_raw(vm, globals, lfp.self_val(), arg0, false)
         .ok_or_else(|| vm.take_error())
 }
 
@@ -675,8 +694,14 @@ fn shl_overflow_zero(r#gen: &mut Codegen, deopt: &DestLabel) {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3c=3c.html]
 #[monoruby_builtin]
-fn shl(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    super::op::shl_values_raw(vm, globals, lfp.self_val(), lfp.arg(0), false)
+fn shl(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    super::op::shl_values_raw(vm, globals, lfp.self_val(), arg0, false)
         .ok_or_else(|| vm.take_error())
 }
 
@@ -770,8 +795,14 @@ fn integer_shl(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=25.html]
 #[monoruby_builtin]
-fn int_rem(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    super::op::rem_values_raw(vm, globals, lfp.self_val(), lfp.arg(0), false)
+fn int_rem(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    super::op::rem_values_raw(vm, globals, lfp.self_val(), arg0, false)
         .ok_or_else(|| vm.take_error())
 }
 
@@ -789,13 +820,14 @@ fn int_fdiv_coerce(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let res = crate::coerce::num_coerce_bin(
         vm,
         globals,
         IdentId::get_id("fdiv"),
         lfp.self_val(),
-        lfp.arg(0),
+        arg0,
         "Integer",
     )?;
     if res.try_float().is_some() {
@@ -902,8 +934,14 @@ fn integer_rem_float_rhs(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=2a=2a.html]
 #[monoruby_builtin]
-fn int_pow(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    super::op::pow_values_raw(vm, globals, lfp.self_val(), lfp.arg(0), false)
+fn int_pow(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    super::op::pow_values_raw(vm, globals, lfp.self_val(), arg0, false)
         .ok_or_else(|| vm.take_error())
 }
 
@@ -1335,11 +1373,18 @@ enum IntegerPred {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=5b=5d.html]
 #[monoruby_builtin]
-fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn index(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(len_val) = lfp.try_arg(1) {
+    if let Some(len_val) = arg1 {
         // self[nth, len] form
-        let nth = lfp.arg(0).coerce_to_int_i64(vm, globals)?;
+        let nth = arg0.coerce_to_int_i64(vm, globals)?;
         let len = len_val.coerce_to_int_i64(vm, globals)?;
         if len < 0 {
             // Negative length: ignore length, extract all bits from nth onward
@@ -1412,7 +1457,6 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             _ => unreachable!(),
         }
     } else {
-        let arg0 = lfp.arg(0);
         // Try to_int coercion for non-integer, non-bigint arguments
         let index = match arg0.unpack() {
             RV::Fixnum(_) | RV::BigInt(_) => arg0,
@@ -1504,9 +1548,16 @@ fn zero_(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/pow.html]
 #[monoruby_builtin]
-fn pow(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let exp = lfp.arg(0);
-    if let Some(mod_val) = lfp.try_arg(1) {
+fn pow(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let exp = arg0;
+    if let Some(mod_val) = arg1 {
         // 3-argument form: pow(exp, mod)
         if !exp.is_integer() {
             return Err(MonorubyErr::typeerr(
@@ -1814,8 +1865,14 @@ fn bit_length(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/to_s.html]
 #[monoruby_builtin]
-fn to_s(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let base = if let Some(b) = lfp.try_arg(0) {
+fn to_s(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let base = if let Some(b) = arg0 {
         let b = b.num2long(vm, globals)?;
         if !(2..=36).contains(&b) {
             return Err(MonorubyErr::argumenterr(format!("invalid radix {}", b)));

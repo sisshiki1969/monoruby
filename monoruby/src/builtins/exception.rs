@@ -37,7 +37,7 @@ pub(super) fn init(globals: &mut Globals) {
     let system_exit_id = system_exit.id();
     globals.define_builtin(
         system_exit_id,
-        builtin("initialize", system_exit_initialize, 0).rest(),
+        builtin_sig("initialize", SYSTEM_EXIT_INITIALIZE_SIG),
     );
     globals.define_builtin_func(system_exit_id, "status", system_exit_status, 0);
     globals.define_builtin_func(system_exit_id, "success?", system_exit_success_p, 0);
@@ -111,7 +111,10 @@ pub(super) fn init(globals: &mut Globals) {
             .max(3)
             .kw(&["receiver"]),
     );
-    globals.define_builtin_class_func(NAME_ERROR_CLASS, "__showing", nameerr_showing, 4);
+    globals.define_builtin(
+        NAME_ERROR_CLASS,
+        builtin_sig("__showing", NAMEERR_SHOWING_SIG).class_method(),
+    );
     globals.define_builtin_func(
         NAME_ERROR_CLASS,
         "local_variables",
@@ -121,9 +124,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_exception_class("NoMethodError", NO_METHOD_ERROR_CLASS, nameerr);
     globals.define_builtin(
         NO_METHOD_ERROR_CLASS,
-        builtin("initialize", nomethoderr_initialize, 0)
-            .max(4)
-            .kw(&["receiver"]),
+        builtin_sig("initialize", NOMETHODERR_INITIALIZE_SIG),
     );
     globals.define_builtin_func(NO_METHOD_ERROR_CLASS, "args", nomethoderr_args, 0);
     globals.define_builtin_func(
@@ -152,18 +153,14 @@ pub(super) fn init(globals: &mut Globals) {
     // `Exception#initialize(message = nil)` (`rb_check_arity(argc, 0, 1)`,
     // a keyword Hash counting as an argument); the `receiver:` / `key:`
     // keywords are FrozenError's and KeyError's own (#2031).
-    globals.define_builtin(EXCEPTION_CLASS, builtin("initialize", initialize, 0).max(1));
+    globals.define_builtin(EXCEPTION_CLASS, builtin_sig("initialize", INITIALIZE_SIG));
     globals.define_builtin(
         KEY_ERROR_CLASS,
-        builtin("initialize", keyerror_initialize, 0)
-            .max(1)
-            .kw(&["receiver", "key"]),
+        builtin_sig("initialize", KEYERROR_INITIALIZE_SIG),
     );
     globals.define_builtin(
         FROZEN_ERROR_CLASS,
-        builtin("initialize", frozenerror_initialize, 0)
-            .max(1)
-            .kw(&["receiver"]),
+        builtin_sig("initialize", FROZENERROR_INITIALIZE_SIG),
     );
     globals.define_builtin_func(EXCEPTION_CLASS, "message", message, 0);
     globals.define_builtin_func(EXCEPTION_CLASS, "to_s", to_s, 0);
@@ -176,16 +173,22 @@ pub(super) fn init(globals: &mut Globals) {
         0,
     );
     globals.define_builtin(EXCEPTION_CLASS, builtin("__mesg", mesg, 0).private());
-    globals.define_builtin_func(EXCEPTION_CLASS, "set_backtrace", set_backtrace, 1);
+    globals.define_builtin(
+        EXCEPTION_CLASS,
+        builtin_sig("set_backtrace", SET_BACKTRACE_SIG),
+    );
     // Internal alias: `startup.rb` redefines `set_backtrace` with a Ruby
     // wrapper that also accepts `Thread::Backtrace::Location` arrays
     // (CRuby 3.4+) by converting them to strings, then delegates here.
-    globals.define_builtin_func(EXCEPTION_CLASS, "__set_backtrace", set_backtrace, 1);
-    globals.define_builtin_func(EXCEPTION_CLASS, "cause", cause, 0);
-    globals.define_builtin_func(EXCEPTION_CLASS, "==", exception_eq, 1);
     globals.define_builtin(
         EXCEPTION_CLASS,
-        builtin("exception", exception_method, 0).max(1),
+        builtin_sig("__set_backtrace", SET_BACKTRACE_SIG),
+    );
+    globals.define_builtin_func(EXCEPTION_CLASS, "cause", cause, 0);
+    globals.define_builtin(EXCEPTION_CLASS, builtin_sig("==", EXCEPTION_EQ_SIG));
+    globals.define_builtin(
+        EXCEPTION_CLASS,
+        builtin_sig("exception", EXCEPTION_METHOD_SIG),
     );
 }
 
@@ -436,13 +439,15 @@ fn nameerr_local_variables(
 fn nameerr_showing(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    name: Value,
+    arg2: Value,
+    receiver: Value,
 ) -> Result<Value> {
-    let before = lfp.arg(0).expect_string(&globals.store)?;
-    let name = lfp.arg(1);
-    let after = lfp.arg(2).expect_string(&globals.store)?;
-    let receiver = lfp.arg(3);
+    let before = arg0.expect_string(&globals.store)?;
+    let after = arg2.expect_string(&globals.store)?;
     let exc = match name.try_symbol() {
         Some(sym) => Value::new_exception(MonorubyErr::nameerr_showing(
             format_args!("{before}"),
@@ -470,17 +475,22 @@ fn nomethoderr_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+    #[kw] receiver: Option<Value>,
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
     let class_id = self_.real_class(&globals.store).id();
-    set_mesg_or_default(self_.is_exception_mut().unwrap(), lfp.try_arg(0), class_id);
+    set_mesg_or_default(self_.is_exception_mut().unwrap(), arg0, class_id);
     self_.set_exception_initialized();
-    if let Some(name) = lfp.try_arg(1)
+    if let Some(name) = arg1
         && !name.is_nil()
     {
         globals.store.set_ivar(self_, IdentId::_NAME, name)?;
     }
-    if let Some(args) = lfp.try_arg(2)
+    if let Some(args) = arg2
         && !args.is_nil()
         && args.try_hash_ty().is_none()
     {
@@ -489,7 +499,7 @@ fn nomethoderr_initialize(
             .set_ivar(self_, IdentId::get_id("/args"), args)?;
     }
     // `priv`: whether the failed call was written without a receiver.
-    if let Some(v) = lfp.try_arg(3) {
+    if let Some(v) = arg3 {
         globals.store.set_ivar(
             self_,
             IdentId::get_id("/private_call"),
@@ -497,7 +507,7 @@ fn nomethoderr_initialize(
         )?;
     }
     // `receiver:` keyword (slot 4).
-    if let Some(v) = lfp.try_arg(4)
+    if let Some(v) = receiver
         && !v.is_nil()
     {
         globals.store.set_ivar(self_, IdentId::_RECEIVER, v)?;
@@ -556,8 +566,14 @@ pub(crate) extern "C" fn exception_alloc_func(class_id: ClassId, globals: &mut G
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Exception/s/exception.html]
 #[monoruby_builtin]
-fn initialize(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    exc_init(globals, lfp.self_val(), lfp.try_arg(0));
+fn initialize(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    exc_init(globals, lfp.self_val(), arg0);
     Ok(Value::nil())
 }
 
@@ -576,15 +592,18 @@ fn keyerror_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    #[kw] receiver: Option<Value>,
+    #[kw] key: Option<Value>,
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
-    exc_init(globals, self_, lfp.try_arg(0));
-    if let Some(v) = lfp.try_arg(1) {
+    exc_init(globals, self_, arg0);
+    if let Some(v) = receiver {
         globals.store.set_ivar(self_, IdentId::_RECEIVER, v)?;
     }
-    if let Some(v) = lfp.try_arg(2) {
+    if let Some(v) = key {
         globals.store.set_ivar(self_, IdentId::get_id("/key"), v)?;
-        if lfp.try_arg(1).is_some() {
+        if receiver.is_some() {
             self_.set_exception_receiver_first();
         }
     }
@@ -603,10 +622,12 @@ fn frozenerror_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    #[kw] receiver: Option<Value>,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    exc_init(globals, self_, lfp.try_arg(0));
-    if let Some(v) = lfp.try_arg(1) {
+    exc_init(globals, self_, arg0);
+    if let Some(v) = receiver {
         globals.store.set_ivar(self_, IdentId::_RECEIVER, v)?;
     }
     Ok(Value::nil())
@@ -1074,8 +1095,8 @@ fn set_backtrace(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let stored = if arg.is_nil() {
         Value::nil()
     } else if arg.is_str().is_some() {
@@ -1119,9 +1140,10 @@ fn exception_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let self_v = lfp.self_val();
-    let Some(arg) = lfp.try_arg(0) else {
+    let Some(arg) = arg0 else {
         return Ok(self_v);
     };
     if arg.id() == self_v.id() {
@@ -1151,9 +1173,9 @@ fn exception_eq(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    other: Value,
 ) -> Result<Value> {
     let self_v = lfp.self_val();
-    let other = lfp.arg(0);
     if self_v.id() == other.id() {
         return Ok(Value::bool(true));
     }
@@ -1281,9 +1303,9 @@ fn system_exit_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    let args = lfp.arg(0).as_array();
     let mut rest = &args[..];
     let mut status = Value::integer(0);
     if let Some(&arg0) = args.first() {

@@ -9,13 +9,11 @@ pub(crate) fn init(globals: &mut Globals) {
     globals.store[STRUCT_CLASS].clear_alloc_func();
     globals.define_builtin(
         STRUCT_CLASS,
-        builtin("new", struct_new, 0).rest().class_method(),
+        builtin_sig("new", STRUCT_NEW_SIG).class_method(),
     );
     globals.define_builtin(
         STRUCT_CLASS,
-        builtin("initialize", struct_initialize, 0)
-            .rest()
-            .class_method(),
+        builtin_sig("initialize", STRUCT_INITIALIZE_SIG).class_method(),
     );
 
     // Instance-level initialize lives on Struct itself (private, matching
@@ -40,8 +38,8 @@ pub(crate) fn init(globals: &mut Globals) {
     globals.define_builtin_func(STRUCT_CLASS, "inspect", inspect, 0);
     globals.define_builtin_alias(STRUCT_CLASS, "to_s", "inspect");
     globals.define_builtin_func(STRUCT_CLASS, "members", members, 0);
-    globals.define_builtin_func(STRUCT_CLASS, "==", eq, 1);
-    globals.define_builtin_func(STRUCT_CLASS, "eql?", eql, 1);
+    globals.define_builtin(STRUCT_CLASS, builtin_sig("==", EQ_SIG));
+    globals.define_builtin(STRUCT_CLASS, builtin_sig("eql?", EQL_SIG));
     globals.define_builtin_func(STRUCT_CLASS, "hash", hash, 0);
     // Raw slot access for `builtins/struct.rb`: CRuby's `Struct#to_a`,
     // `#[]`, `#each`, ... read the member slots directly
@@ -50,8 +48,14 @@ pub(crate) fn init(globals: &mut Globals) {
     // `to_h` (Rails' `ParamsWrapper::Options` relies on that).
     globals.define_builtin(STRUCT_CLASS, builtin("size", size, 0).aliases(&["length"]));
     globals.define_builtin(STRUCT_CLASS, builtin("__members", members_raw, 0).private());
-    globals.define_builtin(STRUCT_CLASS, builtin("__slot_get", slot_get, 1).private());
-    globals.define_builtin(STRUCT_CLASS, builtin("__slot_set", slot_set, 2).private());
+    globals.define_builtin(
+        STRUCT_CLASS,
+        builtin_sig("__slot_get", SLOT_GET_SIG).private(),
+    );
+    globals.define_builtin(
+        STRUCT_CLASS,
+        builtin_sig("__slot_set", SLOT_SET_SIG).private(),
+    );
 }
 
 fn slot_index(globals: &Globals, self_val: Value, idx: Value) -> Result<usize> {
@@ -68,20 +72,32 @@ fn slot_index(globals: &Globals, self_val: Value, idx: Value) -> Result<usize> {
 
 /// `Struct#__slot_get(index)`: the raw value of member slot *index*.
 #[monoruby_builtin]
-fn slot_get(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn slot_get(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let i = slot_index(globals, self_val, lfp.arg(0))?;
+    let i = slot_index(globals, self_val, arg0)?;
     Ok(self_val.as_struct().get(i))
 }
 
 /// `Struct#__slot_set(index, value)`: store into member slot *index*
 /// (FrozenError on a frozen struct).
 #[monoruby_builtin]
-fn slot_set(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn slot_set(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    val: Value,
+) -> Result<Value> {
     let mut self_val = lfp.self_val();
-    let i = slot_index(globals, self_val, lfp.arg(0))?;
+    let i = slot_index(globals, self_val, arg0)?;
     self_val.ensure_not_frozen(&globals.store)?;
-    let val = lfp.arg(1);
     self_val.set_struct_slot(i, val);
     Ok(val)
 }
@@ -93,8 +109,14 @@ fn slot_set(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Struct/s/=5b=5d.html]
 #[monoruby_builtin]
-fn struct_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut args: Vec<Value> = lfp.arg(0).as_array().iter().copied().collect();
+fn struct_new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    let mut args: Vec<Value> = rest.iter().copied().collect();
 
     // Strip a trailing `keyword_init:` Hash argument before classifying the
     // first positional. monoruby's `Struct.new` doesn't declare kwargs in
@@ -195,11 +217,11 @@ fn struct_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
     let new_struct = lfp.self_val();
     let new_module = new_struct.as_class();
     let class_id = new_module.id();
-    let args = lfp.arg(0).as_array();
 
     // Bind `new` / `[]` on the generated class's metaclass to `Class#new`
     // (the Ruby trampoline in startup.rb, optimized end-to-end for the
@@ -766,9 +788,9 @@ pub(super) fn eq(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    other: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     // A Struct equals itself without comparing a member, as in
     // `rb_struct_equal`.
     if self_val.id() == other.id() {
@@ -831,9 +853,9 @@ pub(super) fn eql(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    other: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     // A Struct equals itself without comparing a member, as in
     // `rb_struct_equal`.
     if self_val.id() == other.id() {

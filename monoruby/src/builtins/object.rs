@@ -18,13 +18,13 @@ pub(super) fn init_kernel(globals: &mut Globals, kernel_class: ClassId) {
     // BasicObject would trap `===` for BasicObject subclasses (like
     // mspec's `SpecPositiveOperatorMatcher`) instead of routing through
     // `method_missing`, breaking the `actual.should === expected` idiom.
-    globals.define_builtin_func(kernel_class, "===", case_eq, 1);
+    globals.define_builtin(kernel_class, builtin_sig("===", CASE_EQ_SIG));
     // `nil`, `true` and `false` have a `===` of their own in CRuby — the
     // same `case_equal` (`rb_equal`: identity, then `==`), defined on
     // NilClass, TrueClass and FalseClass as well as on Kernel — so
     // `nil.method(:===).owner` is NilClass (#2017).
     for class_id in [NIL_CLASS, TRUE_CLASS, FALSE_CLASS] {
-        globals.define_builtin_func(class_id, "===", case_eq, 1);
+        globals.define_builtin(class_id, builtin_sig("===", CASE_EQ_SIG));
     }
     globals.define_builtin_func(kernel_class, "freeze", freeze, 0);
     globals.define_builtin(
@@ -53,7 +53,7 @@ pub(super) fn init(globals: &mut Globals) {
     // core/basicobject/equal_spec.rb.
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        builtin("==", eq, 1)
+        builtin_sig("==", EQ_SIG)
             .aliases(&["equal?"])
             .inline(inline_gen2!(super::symbol::symbol_eq)),
     );
@@ -93,9 +93,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store.record_object_send_fid(send_fid);
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        builtin("method_missing", bo_method_missing, 0)
-            .rest()
-            .private(),
+        builtin_sig("method_missing", BO_METHOD_MISSING_SIG).private(),
     );
     // hook methods (no-op by default, overridden by startup.rb)
     globals.define_builtin(
@@ -198,8 +196,8 @@ fn bo_method_missing(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
     // `raise_method_missing`: the first argument must be the Symbol of
     // the method that was not found.
     let name = match args.first() {
@@ -428,8 +426,8 @@ fn object_not(
 }
 
 #[monoruby_builtin]
-fn eq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(lfp.self_val().id() == lfp.arg(0).id()))
+fn eq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, arg0: Value) -> Result<Value> {
+    Ok(Value::bool(lfp.self_val().id() == arg0.id()))
 }
 
 ///
@@ -549,9 +547,14 @@ fn object_ne(
 /// overridden to lie), otherwise delegates to `==` so that subclasses which
 /// override `==` get consistent `case` behaviour.
 #[monoruby_builtin]
-fn case_eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn case_eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     if self_val.id() == other.id() {
         return Ok(Value::bool(true));
     }

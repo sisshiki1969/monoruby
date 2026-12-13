@@ -24,8 +24,11 @@ pub(super) fn init(globals: &mut Globals) {
     // Like Struct, `Data` itself is not allocatable; only classes produced
     // by `Data.define` get the slot allocator (via `define_struct_class`).
     globals.store[cid].clear_alloc_func();
-    globals.define_builtin_class_func(cid, "__define_class", data_define_class, 2);
-    globals.define_builtin_func(cid, "__data_init", data_init, 1);
+    globals.define_builtin(
+        cid,
+        builtin_sig("__define_class", DATA_DEFINE_CLASS_SIG).class_method(),
+    );
+    globals.define_builtin(cid, builtin_sig("__data_init", DATA_INIT_SIG));
     globals.define_builtin_func(cid, "inspect", data_inspect, 0);
     globals.define_builtin_func(cid, "==", eq, 1);
     globals.define_builtin_func(cid, "eql?", eql, 1);
@@ -87,11 +90,13 @@ fn derives_from(store: &Store, class_id: ClassId, target: ClassId) -> bool {
 fn data_define_class(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let superclass = lfp.arg(0).as_class();
-    let members_arg = lfp.arg(1).as_array();
+    let superclass = arg0.as_class();
+    let members_arg = arg1.as_array();
     let m = globals.store.define_struct_class(None, superclass);
     let class_id = m.id();
     let new_class = m.as_val();
@@ -129,9 +134,10 @@ fn data_init(
     _globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let mut self_val = lfp.self_val();
-    let values = lfp.arg(0).as_array();
+    let values = arg0.as_array();
     for (i, v) in values.iter().enumerate() {
         self_val.set_struct_slot(i, *v);
     }

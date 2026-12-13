@@ -13,8 +13,11 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_toplevel_module("Warning").id();
-    globals.define_builtin_module_func(klass, "[]", index, 1);
-    globals.define_builtin_module_func(klass, "[]=", index_assign, 2);
+    globals.define_builtin(klass, builtin_sig("[]", INDEX_SIG).module_function());
+    globals.define_builtin(
+        klass,
+        builtin_sig("[]=", INDEX_ASSIGN_SIG).module_function(),
+    );
     globals.define_builtin_module_func(klass, "categories", categories, 0);
 }
 
@@ -37,8 +40,14 @@ fn category_arg(globals: &Globals, val: Value) -> Result<WarningCategory> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Warning/s/=5b=5d.html]
 #[monoruby_builtin]
-fn index(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let category = category_arg(globals, lfp.arg(0))?;
+fn index(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let category = category_arg(globals, arg0)?;
     Ok(Value::bool(globals.warning_category_enabled(category)))
 }
 
@@ -52,11 +61,12 @@ fn index(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 fn index_assign(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    flag: Value,
 ) -> Result<Value> {
-    let category = category_arg(globals, lfp.arg(0))?;
-    let flag = lfp.arg(1);
+    let category = category_arg(globals, arg0)?;
     globals.set_warning_category(category, flag.as_bool());
     Ok(flag)
 }

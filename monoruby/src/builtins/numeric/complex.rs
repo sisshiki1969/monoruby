@@ -14,16 +14,15 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         OBJECT_CLASS,
         ObjTy::COMPLEX,
     );
-    globals.define_builtin_func(COMPLEX_CLASS, "==", eq, 1);
-    globals.define_builtin_func(COMPLEX_CLASS, "<=>", cmp, 1);
+    globals.define_builtin(COMPLEX_CLASS, builtin_sig("==", EQ_SIG));
+    globals.define_builtin(COMPLEX_CLASS, builtin_sig("<=>", CMP_SIG));
     globals.define_builtin(
         COMPLEX_CLASS,
-        builtin("polar", complex_polar, 1).max(2).class_method(),
+        builtin_sig("polar", COMPLEX_POLAR_SIG).class_method(),
     );
     globals.define_builtin(
         COMPLEX_CLASS,
-        builtin("rect", complex_rect, 1)
-            .max(2)
+        builtin_sig("rect", COMPLEX_RECT_SIG)
             .aliases(&["rectangular"])
             .class_method(),
     );
@@ -54,13 +53,13 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // `Complex#/` and `Complex#quo` are the same (aliased) method in CRuby
     // (`Complex.instance_method(:quo) == Complex.instance_method(:/)`), so
     // register one implementation under both names.
-    globals.define_builtin(COMPLEX_CLASS, builtin("/", div, 1).aliases(&["quo"]));
-    globals.define_builtin(COMPLEX_CLASS, builtin("rationalize", rationalize, 0).max(1));
+    globals.define_builtin(COMPLEX_CLASS, builtin_sig("/", DIV_SIG).aliases(&["quo"]));
+    globals.define_builtin(COMPLEX_CLASS, builtin_sig("rationalize", RATIONALIZE_SIG));
     globals.define_builtin_func(COMPLEX_CLASS, "real?", real_q, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "finite?", finite_q, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "infinite?", infinite_q, 0);
-    globals.define_builtin_func(COMPLEX_CLASS, "fdiv", fdiv, 1);
-    globals.define_builtin_func(COMPLEX_CLASS, "**", pow, 1);
+    globals.define_builtin(COMPLEX_CLASS, builtin_sig("fdiv", FDIV_SIG));
+    globals.define_builtin(COMPLEX_CLASS, builtin_sig("**", POW_SIG));
     globals.define_builtin_func(COMPLEX_CLASS, "numerator", numerator, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "denominator", denominator, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "hash", hash, 0);
@@ -72,8 +71,8 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(COMPLEX_CLASS, "to_s", complex_to_s, 0);
     globals.define_builtin_func(COMPLEX_CLASS, "inspect", complex_inspect, 0);
     globals.store[COMPLEX_CLASS].clear_alloc_func();
-    globals.define_builtin_func(COMPLEX_CLASS, "eql?", eql_, 1);
-    globals.define_builtin_func(COMPLEX_CLASS, "coerce", coerce, 1);
+    globals.define_builtin(COMPLEX_CLASS, builtin_sig("eql?", EQL__SIG));
+    globals.define_builtin(COMPLEX_CLASS, builtin_sig("coerce", COERCE_SIG));
 
     // Complex::I = Complex(0, 1)
     let i_const = Value::complex(Real::from(0), Real::from(1));
@@ -167,8 +166,14 @@ fn k_exact_zero_p(vm: &mut Executor, globals: &mut Globals, x: Value) -> Result<
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Complex/i/=3d=3d.html]
 #[monoruby_builtin]
-fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(complex_eq(vm, globals, lfp.self_val(), lfp.arg(0))?))
+fn eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    Ok(Value::bool(complex_eq(vm, globals, lfp.self_val(), arg0)?))
 }
 
 ///
@@ -178,16 +183,23 @@ fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Complex/s/polar.html]
 #[monoruby_builtin]
-fn complex_polar(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn complex_polar(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     // Both arguments accept a real Numeric or a zero-imaginary Complex
     // (CRuby's `nucomp_real_check`).
     vm.with_temp_scope(|vm| {
         // A Bignum or a heap Float comes back as a fresh copy that only
         // these locals hold, while the angle's `#real?` and `polar_real`'s
         // `== 0` and `*` run Ruby that can collect.
-        let abs = real_component_for_rect(vm, globals, lfp.arg(0))?;
+        let abs = real_component_for_rect(vm, globals, arg0)?;
         vm.temp_push(abs.get());
-        let arg = if let Some(theta) = lfp.try_arg(1) {
+        let arg = if let Some(theta) = arg1 {
             real_component_for_rect(vm, globals, theta)?
         } else {
             Real::from(0)
@@ -205,14 +217,21 @@ fn complex_polar(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecode
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Complex/s/rect.html]
 #[monoruby_builtin]
-fn complex_rect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn complex_rect(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     vm.with_temp_scope(|vm| {
-        let r = real_component_for_rect(vm, globals, lfp.arg(0))?;
+        let r = real_component_for_rect(vm, globals, arg0)?;
         // A Bignum or a heap Float comes back as a fresh copy that only
         // `r` holds while the imaginary part's `#real?` runs, and that
         // can collect.
         vm.temp_push(r.get());
-        let i = if let Some(i_arg) = lfp.try_arg(1) {
+        let i = if let Some(i_arg) = arg1 {
             real_component_for_rect(vm, globals, i_arg)?
         } else {
             Real::from(0)
@@ -294,10 +313,15 @@ fn complex_abs(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Complex/i/eql=3f.html]
 #[monoruby_builtin]
-fn eql_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eql_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     let lhs = self_val.as_complex();
-    let rhs = lfp.arg(0);
     if let Some(rhs) = rhs.try_complex() {
         Ok(Value::bool(lhs.eql(rhs, vm, globals)?))
     } else {
@@ -327,9 +351,14 @@ fn rect(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<V
 ///
 /// Returns [Complex(other, 0), self].
 #[monoruby_builtin]
-fn coerce(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn coerce(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     // Already a Complex: return [other, self] unchanged.
     if other.try_complex().is_some() {
         return Ok(Value::array2(other, self_val));
@@ -501,10 +530,15 @@ fn infinite_q(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 /// Returns nil when either has a non-zero imaginary part, or when the
 /// argument is not a real Numeric. Otherwise compares the real parts.
 #[monoruby_builtin]
-fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn cmp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     // `nucomp_cmp`.
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     if !is_builtin_real(other) && !other.is_kind_of(&globals.store, NUMERIC_CLASS) {
         return num_coerce_cmp(vm, globals, self_val, other);
     }
@@ -534,12 +568,18 @@ fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 /// CRuby's `f_divide(self, other, f_fdiv, id_fdiv)`: the division of
 /// `Complex#/` with every `quo` replaced by `fdiv`.
 #[monoruby_builtin]
-fn fdiv(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn fdiv(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     f_divide(
         vm,
         globals,
         lfp.self_val(),
-        lfp.arg(0),
+        arg0,
         IdentId::get_id("fdiv"),
     )
 }
@@ -1034,12 +1074,18 @@ fn is_real_divisor(vm: &mut Executor, globals: &mut Globals, other: Value) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Complex/i/=2f.html]
 #[monoruby_builtin]
-fn div(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn div(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     f_divide(
         vm,
         globals,
         lfp.self_val(),
-        lfp.arg(0),
+        arg0,
         IdentId::get_id("quo"),
     )
 }
@@ -1159,7 +1205,13 @@ fn f_divide(
 /// Dispatches to the real part's `rationalize` if the imaginary part is 0;
 /// otherwise raises RangeError.
 #[monoruby_builtin]
-fn rationalize(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn rationalize(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     let c = self_val.as_complex();
     let im = c.im().get();
@@ -1173,7 +1225,7 @@ fn rationalize(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
     }
     let rationalize_id = IdentId::get_id("rationalize");
     // Forward the optional precision argument (if any) to the real part.
-    let args: Vec<Value> = lfp.try_arg(0).into_iter().collect();
+    let args: Vec<Value> = arg0.into_iter().collect();
     vm.invoke_method_inner(globals, rationalize_id, c.re().get(), &args, None, None)
 }
 
@@ -1183,9 +1235,14 @@ fn rationalize(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 /// Only supports numeric exponents. Uses polar form for non-integer
 /// exponents to avoid recursion into the generic binop path.
 #[monoruby_builtin]
-fn pow(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn pow(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    mut rhs: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let mut rhs = lfp.arg(0);
     // `rb_complex_pow`'s canonicalization of the exponent: a Rational
     // with denominator 1 is its numerator, a Complex with an exact zero
     // imaginary part its real part.

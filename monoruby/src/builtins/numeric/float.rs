@@ -89,35 +89,35 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         builtin("-@", super::neg, 0).inline_unary(float_neg_gen()),
     );
     globals.define_builtin_func(FLOAT_CLASS, "hash", hash, 0);
-    globals.define_builtin_func(FLOAT_CLASS, "div", div_floor, 1);
+    globals.define_builtin(FLOAT_CLASS, builtin_sig("div", DIV_FLOOR_SIG));
     globals.define_builtin_func(FLOAT_CLASS, "modulo", rem, 1);
     globals.define_builtin_func(FLOAT_CLASS, "divmod", divmod, 1);
     globals.define_builtin(
         FLOAT_CLASS,
-        builtin("==", eq, 1).inline_binary(float_cmp_gen(CmpKind::Eq)),
+        builtin_sig("==", EQ_SIG).inline_binary(float_cmp_gen(CmpKind::Eq)),
     );
     // `Float#===` is a distinct FuncId (not an alias); Eq semantics.
     globals.define_builtin(
         FLOAT_CLASS,
-        builtin("===", eq, 1).inline_binary(float_cmp_gen(CmpKind::Eq)),
+        builtin_sig("===", EQ_SIG).inline_binary(float_cmp_gen(CmpKind::Eq)),
     );
     globals.define_builtin(
         FLOAT_CLASS,
-        builtin(">=", ge, 1).inline_binary(float_cmp_gen(CmpKind::Ge)),
+        builtin_sig(">=", GE_SIG).inline_binary(float_cmp_gen(CmpKind::Ge)),
     );
     globals.define_builtin(
         FLOAT_CLASS,
-        builtin(">", gt, 1).inline_binary(float_cmp_gen(CmpKind::Gt)),
+        builtin_sig(">", GT_SIG).inline_binary(float_cmp_gen(CmpKind::Gt)),
     );
     globals.define_builtin(
         FLOAT_CLASS,
-        builtin("<=", le, 1).inline_binary(float_cmp_gen(CmpKind::Le)),
+        builtin_sig("<=", LE_SIG).inline_binary(float_cmp_gen(CmpKind::Le)),
     );
     globals.define_builtin(
         FLOAT_CLASS,
-        builtin("<", lt, 1).inline_binary(float_cmp_gen(CmpKind::Lt)),
+        builtin_sig("<", LT_SIG).inline_binary(float_cmp_gen(CmpKind::Lt)),
     );
-    globals.define_builtin_func(FLOAT_CLASS, "<=>", cmp, 1);
+    globals.define_builtin(FLOAT_CLASS, builtin_sig("<=>", CMP_SIG));
     // `floor` / `ceil` / `truncate` are Ruby (builtins/float.rb): with no
     // digit count they are `__to_i` and a comparison, which the JIT
     // compiles in line; a count comes here.
@@ -138,14 +138,14 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     );
     globals.define_builtin_func(FLOAT_CLASS, "next_float", next_float, 0);
     globals.define_builtin_func(FLOAT_CLASS, "prev_float", prev_float, 0);
-    globals.define_builtin_func(FLOAT_CLASS, "quo", quo, 1);
+    globals.define_builtin(FLOAT_CLASS, builtin_sig("quo", QUO_SIG));
     globals.define_builtin_func(FLOAT_CLASS, "eql?", float_eql, 0 + 1);
     globals.define_builtin_func(FLOAT_CLASS, "to_s", float_to_s, 0);
     globals.define_builtin_alias(FLOAT_CLASS, "inspect", "to_s");
     globals.define_builtin_func(FLOAT_CLASS, "to_r", float_to_r, 0);
     globals.define_builtin(
         FLOAT_CLASS,
-        builtin("rationalize", float_rationalize, 0).max(1),
+        builtin_sig("rationalize", FLOAT_RATIONALIZE_SIG),
     );
     globals.store[FLOAT_CLASS].clear_alloc_func();
     // Float.new should raise NoMethodError (not TypeError from allocate)
@@ -289,12 +289,13 @@ fn float_rationalize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let f = lfp.self_val().try_float().unwrap();
     // An epsilon that is given is asked for its `abs` before anything
     // else (`rb_flt_rationalize_with_prec`'s `f_abs`), so one that has
     // none — nil, a String — is a NoMethodError, whatever the receiver.
-    let eps_arg = match lfp.try_arg(0) {
+    let eps_arg = match arg0 {
         Some(v)
             if v.try_rational().is_none()
                 && !matches!(v.unpack(), RV::Float(_) | RV::Fixnum(_)) =>
@@ -490,12 +491,17 @@ fn toi(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Numeric/i/div.html]
 #[monoruby_builtin]
-fn div_floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn div_floor(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val().try_float().unwrap();
     // CRuby has no `Float#div`: it is `Numeric#div` (`num_div`), a zero
     // check and `(self / other).floor`. The arithmetic below is that for
     // an Integer or a Float; anything else is asked.
-    let arg = lfp.arg(0);
     let rhs = if let Some(i) = arg.try_fixnum() {
         i as f64
     } else if let Some(f) = arg.try_float() {
@@ -539,10 +545,16 @@ fn div_floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3d=3d.html]
 #[monoruby_builtin]
-fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // `_raw`: this *is* `Float#==`, so it must not re-dispatch `==`.
     let b = vm
-        .eq_values_raw(globals, lfp.self_val(), lfp.arg(0))?
+        .eq_values_raw(globals, lfp.self_val(), arg0)?
         .as_bool();
     Ok(Value::bool(b))
 }
@@ -554,9 +566,14 @@ fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Float/i/=3c=3d=3e.html]
 #[monoruby_builtin]
-fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn cmp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val();
-    let rhs = lfp.arg(0);
     let ord = match (lhs.try_float(), super::super::op::num_cmp(lhs, rhs)) {
         (None, _) => unreachable!(),
         (Some(_), Some(ord)) => ord,
@@ -615,8 +632,14 @@ fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3e=3d.html]
 #[monoruby_builtin]
-fn ge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    crate::executor::op::cmp_ge_values_raw(vm, globals, lfp.self_val(), lfp.arg(0), false)
+fn ge(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    crate::executor::op::cmp_ge_values_raw(vm, globals, lfp.self_val(), arg0, false)
         .ok_or_else(|| vm.take_error())
 }
 
@@ -627,8 +650,14 @@ fn ge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3e.html]
 #[monoruby_builtin]
-fn gt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    crate::executor::op::cmp_gt_values_raw(vm, globals, lfp.self_val(), lfp.arg(0), false)
+fn gt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    crate::executor::op::cmp_gt_values_raw(vm, globals, lfp.self_val(), arg0, false)
         .ok_or_else(|| vm.take_error())
 }
 
@@ -639,8 +668,14 @@ fn gt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3c=3d.html]
 #[monoruby_builtin]
-fn le(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    crate::executor::op::cmp_le_values_raw(vm, globals, lfp.self_val(), lfp.arg(0), false)
+fn le(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    crate::executor::op::cmp_le_values_raw(vm, globals, lfp.self_val(), arg0, false)
         .ok_or_else(|| vm.take_error())
 }
 
@@ -651,8 +686,14 @@ fn le(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/=3c.html]
 #[monoruby_builtin]
-fn lt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    crate::executor::op::cmp_lt_values_raw(vm, globals, lfp.self_val(), lfp.arg(0), false)
+fn lt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    crate::executor::op::cmp_lt_values_raw(vm, globals, lfp.self_val(), arg0, false)
         .ok_or_else(|| vm.take_error())
 }
 
@@ -1314,9 +1355,14 @@ fn prev_float(
 ///
 /// Returns the quotient of self / other as a Float.
 #[monoruby_builtin]
-fn quo(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn quo(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val().try_float().unwrap();
-    let rhs = lfp.arg(0);
     // Complex: delegate to Complex division
     if let Some(_) = rhs.try_complex() {
         let div_id = IdentId::_DIV;
