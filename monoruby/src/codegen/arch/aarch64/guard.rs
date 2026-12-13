@@ -69,6 +69,11 @@ impl Codegen {
                 self.a64_guard_rvalue(r, class_id.id(), &fail);
                 self.jit.bind_label(exit);
             }
+            // The Bignum tag (`BIGNUM_CLASS`; see the x86 `guard_class`): a
+            // heap object whose class is Integer.
+            BIGNUM_CLASS => {
+                self.a64_guard_rvalue(r, INTEGER_CLASS, &fail);
+            }
             _ => {
                 self.a64_guard_rvalue(r, class_id.id(), &fail);
             }

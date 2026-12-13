@@ -222,6 +222,10 @@ impl Codegen {
                     jnz fail;
                 );
             }
+            // The Bignum tag (`BIGNUM_CLASS`, a representation, not a
+            // class): a heap object whose class is Integer. Every such
+            // object is a Bignum, since a fixnum is never boxed.
+            BIGNUM_CLASS => self.guard_rvalue(reg, INTEGER_CLASS, &fail),
             _ => self.guard_rvalue(reg, class_id.id(), &fail),
         }
         //if reg != GP::Rdi {

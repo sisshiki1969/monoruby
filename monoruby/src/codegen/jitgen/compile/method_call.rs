@@ -778,6 +778,14 @@ impl<'a> JitContext<'a> {
         if self.store[func_id].is_iseq().is_some() && self.store.is_simple_call(func_id, callid) {
             return None;
         }
+        // The Bignum tag stays out of a membership set: the Integer
+        // generators behind a set guard read an `Integer` member as a
+        // fixnum, so a set holding both representations would hand them a
+        // heap pointer. A Bignum receiver gets its own guard (a PIC arm, or
+        // the single guard with a generic-send residual) instead.
+        if recv_class.is(BIGNUM_CLASS) {
+            return None;
+        }
         let callsite = &self.store[callid];
         let name = callsite.name?;
         let pmc = &callsite.pmc;
@@ -795,6 +803,9 @@ impl<'a> JitContext<'a> {
         classes.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
         let mut set = Vec::with_capacity(classes.len());
         for (class, count) in classes {
+            if class.is(BIGNUM_CLASS) {
+                continue;
+            }
             if class != recv_class && count.saturating_mul(PMC_SET_SHARE_DIVISOR) < observations {
                 // A rare tail: not worth a compare on the hot path.
                 continue;
@@ -1237,23 +1248,19 @@ impl<'a> JitContext<'a> {
                     // at *this* compile and declined; a recompile would
                     // reproduce this very body, so deopt plainly (ratchet —
                     // no recompile-per-N-misses livelock).
-                    // The PMC counts *classes*, so it cannot see a miss that
-                    // splits one class by representation: `guard_class` for
-                    // `Integer` is a Fixnum-immediate tag test, and a heap
-                    // Integer (BigInt) carries the same `ClassId` and fails
-                    // it. The PMC therefore stays at one entry, the ratchet
-                    // below never engages, and every recompile re-emits the
-                    // identical tag test. `ActiveModel::Type::Integer#
-                    // out_of_range?` compares against `1 << 63` — always a
-                    // BigInt, so its guard can never pass — and recompiled
-                    // 8,756 times over 40 activerecord iterations, a third
-                    // of all JIT compile time. A recompile provably cannot
-                    // help there, so deopt plainly. (`Float` needs no such
-                    // exclusion: its guard already admits both the flonum
-                    // and the heap representation.)
-                    RecvMissMode::Learn => {
-                        recv_class != CachedClass::INTEGER && self.store[callid].pmc.entries().len() < 2
-                    }
+                    // A miss that splits one class by representation is a
+                    // class change too: `guard_class` for `Integer` is a
+                    // Fixnum-immediate tag test, and the VM's method cache
+                    // records a heap Integer under `BIGNUM_CLASS`, so the
+                    // first Bignum receiver lands in the PMC as a second
+                    // entry and the recompile gives it an arm of its own.
+                    // (Before the VM told the two apart, the PMC stayed at
+                    // one `Integer` entry, the ratchet never engaged, and
+                    // `ActiveModel::Type::Integer#out_of_range?`, which
+                    // compares against `1 << 63`, recompiled 8,756 times
+                    // over 40 activerecord iterations; `Integer` sites were
+                    // then excluded here and deopted forever instead.)
+                    RecvMissMode::Learn => self.store[callid].pmc.entries().len() < 2,
                     RecvMissMode::Plain | RecvMissMode::Residual(_) => false,
                 };
                 if let RecvMissMode::Residual(residual) = recv_miss {
@@ -1275,6 +1282,17 @@ impl<'a> JitContext<'a> {
                     state.guard_class(ir, recv, GP::Rdi, recv_class, deopt);
                 }
             }
+        }
+        // A Bignum-tagged receiver (`BIGNUM_CLASS`): the guard above proved
+        // a heap Integer, which the abstract state cannot record (see
+        // `guard_class_state`), and a PIC arm for the tag is entered as a
+        // set-guarded arm for the same reason. Downstream it is a receiver
+        // of known class and unproven representation, exactly a heap
+        // constant's case: the Integer generators read the receiver as a
+        // fixnum and must not fire, and the call bakes in no JIT body.
+        if recv_class.is(BIGNUM_CLASS) {
+            same_target_set_guarded = true;
+            recv_const_unrefined = true;
         }
 
         if callsite.block_fid.is_none()
