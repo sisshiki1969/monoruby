@@ -114,6 +114,18 @@ pub const REFINEMENT_CLASS: ClassId = ClassId::new(61);
 /// generic call, which is where a heap Integer wants to be anyway.
 pub const BIGNUM_CLASS: ClassId = ClassId::new(62);
 
+/// The class whose method table answers for *class*: [`BIGNUM_CLASS`] is a
+/// representation tag with no module of its own, and every heap Integer
+/// resolves methods (and `super`) exactly as a fixnum does.
+#[inline]
+pub(crate) fn method_class(class: ClassId) -> ClassId {
+    if class == BIGNUM_CLASS {
+        INTEGER_CLASS
+    } else {
+        class
+    }
+}
+
 /// `Regexp::TimeoutError < RegexpError` — raised when a match runs past
 /// the deadline `Regexp.timeout` / `Regexp.new(timeout:)` set. It has a
 /// fixed id, like the other error classes an error kind names, so that
@@ -3803,7 +3815,7 @@ impl Store {
         name: IdentId,
     ) -> usize {
         let mut n = 0;
-        let mut module = Some(self.get_module(self_class));
+        let mut module = Some(self.get_module(method_class(self_class)));
         while let Some(m) = module {
             if !m.has_origin() && self.body_dispatched_by(m.id(), name, current_func_id) {
                 n += 1;
@@ -3860,7 +3872,7 @@ impl Store {
         name: IdentId,
         occurrence: Option<usize>,
     ) -> Option<FuncId> {
-        let mut module = Some(self.get_module(self_class));
+        let mut module = Some(self.get_module(method_class(self_class)));
         let mut matched = 0usize;
         while let Some(m) = module {
             if !m.has_origin() && self.body_dispatched_by(m.id(), name, current_func_id) {

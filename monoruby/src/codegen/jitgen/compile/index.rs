@@ -36,6 +36,11 @@ impl<'a> JitContext<'a> {
         idx_class: Option<CachedClass>,
         bc_pos: BcIndex,
     ) -> bool {
+        // The Bignum tag: the generators read an Integer receiver as a
+        // fixnum (see `index_inline_class`).
+        if recv_class.is(BIGNUM_CLASS) {
+            return false;
+        }
         let Some((fid, visibility)) = self.resolve_basic_op(recv_class, op) else {
             return false;
         };
@@ -111,6 +116,11 @@ impl<'a> JitContext<'a> {
             pmc.entries().iter().map(|e| (e.recv, e.count)).collect();
         classes.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
         for (class, _) in classes {
+            // The Bignum tag resolves to Integer's `[]`, whose generator
+            // reads the receiver as a fixnum.
+            if class.is(BIGNUM_CLASS) {
+                continue;
+            }
             let Some((fid, visibility)) = self.jit_check_method(class, name) else {
                 continue;
             };

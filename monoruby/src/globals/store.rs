@@ -1621,6 +1621,10 @@ impl Store {
         set: RefinementSetId,
         class_version: u32,
     ) -> Option<MethodTableEntry> {
+        // The Bignum tag (a method call site's inline cache records heap
+        // Integers under it) has no module: resolve, refined or not, on
+        // `Integer`.
+        let class_id = method_class(class_id);
         // `BOOL_CLASS` is an internal lookup key with no module object of
         // its own; the unrefined path knows how to unify `TrueClass` and
         // `FalseClass` for it, and `Executor::find_method` retries with
@@ -1650,11 +1654,7 @@ impl Store {
         }
         // The Bignum tag is a representation, not a method namespace: every
         // heap Integer resolves methods exactly as a fixnum does.
-        let class_id = if class_id == BIGNUM_CLASS {
-            INTEGER_CLASS
-        } else {
-            class_id
-        };
+        let class_id = method_class(class_id);
         let mut cache = self.method_cache.borrow_mut();
         if let Some(entry) = cache.get(class_id, name, class_version) {
             return entry.cloned();

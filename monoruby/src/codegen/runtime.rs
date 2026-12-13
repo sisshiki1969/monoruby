@@ -157,6 +157,14 @@ pub(super) extern "C" fn find_method(
                 // cache the real bool class so the ways stay distinct.
                 CachedClass::from_class(recv.class())
             }
+        } else if ic_class == CachedClass::INTEGER && !recv.is_fixnum() {
+            // Representation refinement, as the binop caches do (see
+            // `BIGNUM_CLASS`): a heap Integer is tagged apart from the
+            // fixnums, so a fixnum-cached site that starts seeing Bignums
+            // misses (POLY stamp + PMC entry) and the JIT can give the two
+            // representations an arm each. The VM's own probe in `vm_send`
+            // computes the same tag, so a Bignum-cached site keeps hitting.
+            CachedClass::from_class(BIGNUM_CLASS)
         } else {
             ic_class
         }

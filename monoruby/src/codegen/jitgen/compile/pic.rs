@@ -240,11 +240,19 @@ impl<'a> JitContext<'a> {
             // receiver proven to be one class object, so a folded arm would
             // call the trampoline where an arm of its own emits the whole
             // construction inline.
+            // The Bignum tag never shares an arm either, so the fixnum arm
+            // of the same target keeps its proof (and its inline
+            // generators) and the Bignum arm calls the builtin.
             let folds = !matches!(
                 self.store[func_id].kind,
                 FuncKind::AttrReader { .. } | FuncKind::AttrWriter { .. }
-            ) && self.store.class_new_fid() != Some(func_id);
-            if folds && let Some(g) = groups.iter_mut().find(|g| g.func_id == func_id) {
+            ) && self.store.class_new_fid() != Some(func_id)
+                && !class.is(BIGNUM_CLASS);
+            if folds
+                && let Some(g) = groups
+                    .iter_mut()
+                    .find(|g| g.func_id == func_id && !g.classes.iter().any(|c| c.is(BIGNUM_CLASS)))
+            {
                 g.classes.push(class);
             } else {
                 groups.push(PicGroup {
@@ -443,7 +451,13 @@ impl<'a> JitContext<'a> {
             // `JitContext::in_dispatch_arm`), and every other way out of
             // `compile_method_call` was hoisted into `pic_groups`, so the arm
             // always lands on the merge.
-            let outcome = self.with_arm(group.single_class().is_none(), |this| {
+            // A Bignum arm proves a heap Integer, which the state cannot hold
+            // (`guard_class_state` refines nothing for the tag): enter it as
+            // a set-guarded arm, so `compile_method_call` emits no second
+            // guard and treats the receiver's representation as unproven.
+            let set_guarded =
+                group.single_class().is_none_or(|class| class.is(BIGNUM_CLASS));
+            let outcome = self.with_arm(set_guarded, |this| {
                 this.compile_method_call(
                     &mut arm,
                     ir,

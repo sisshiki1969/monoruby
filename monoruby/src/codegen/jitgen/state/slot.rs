@@ -2437,6 +2437,15 @@ impl AbstractFrame {
         slot: SlotId,
         class: CachedClass,
     ) -> bool {
+        // The Bignum tag's guard proves "a heap Integer", which the lattice
+        // has no word for: `Guarded::Class(BIGNUM_CLASS)` would read as a
+        // real class to every consumer that folds on one (`class`,
+        // `is_a?`, method resolution through a module), and
+        // `Guarded::Fixnum` is the opposite claim. So the guard is always
+        // emitted and the slot keeps what it had.
+        if class.is(BIGNUM_CLASS) {
+            return true;
+        }
         if self.class(slot) == Some(class.id()) {
             return false;
         }

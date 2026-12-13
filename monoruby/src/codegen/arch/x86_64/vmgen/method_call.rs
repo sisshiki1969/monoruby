@@ -53,6 +53,7 @@ impl Codegen {
         let method_missing = self.jit.label();
         let class_version = self.class_version_label();
         let get_class = self.get_class.clone();
+        let ic_class = self.jit.label();
         // No call-site GC/preempt poll here: the callee entry (`vm_init` /
         // JIT `InitMethod`) polls on every invocation, which covers all
         // Ruby-level callees; native callees are bounded between the
@@ -70,6 +71,15 @@ impl Codegen {
             call get_class;
             movq rcx, rdi;
             movl r15, rax;
+            // Representation refinement (see `BIGNUM_CLASS`): the cache tag
+            // of a heap Integer is the Bignum tag, as `runtime::find_method`
+            // records it, so fixnums and Bignums miss each other's entries.
+            cmpl r15, (INTEGER_CLASS.u32());
+            jne  ic_class;
+            testq rdi, 0b1;
+            jnz  ic_class;
+            movl r15, (BIGNUM_CLASS.u32());
+        ic_class:
             // r15: class of receiver: ClassId
             cmpl r15, [r13 + (CACHED_CLASS)];
             jne  slow_path1;

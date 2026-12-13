@@ -1332,3 +1332,77 @@ fn frameless_array_index_then_store() {
             "#,
     );
 }
+
+/// A method call site's inline cache tags a heap Integer apart from the
+/// fixnums (`BIGNUM_CLASS`), so a receiver that changes representation is
+/// a class change: a fixnum-compiled site heals into an arm per
+/// representation, a Bignum-compiled one guards "heap Integer" and calls
+/// the builtin. Pins the answers through every transition, for builtins
+/// with an inline generator (`succ`, `to_f`), without one (`bit_length`,
+/// `even?`), explicit operator sends, a Ruby method on Integer, a refined
+/// method, and Kernel methods shared with other classes.
+#[test]
+fn method_call_receiver_changes_representation() {
+    run_test(
+        r#"
+            big = 1 << 70
+            class Integer
+              def twice = self * 2
+            end
+            module BigRefine
+              refine Integer do
+                def hello = "hi#{self}"
+              end
+            end
+            using BigRefine
+            def s(x) = x.succ
+            def f(x) = x.to_f
+            def p1(x) = x.+(1)
+            def bl(x) = x.bit_length
+            def ev(x) = x.even?
+            def tw(x) = x.twice
+            def he(x) = x.hello
+            def ni(x) = x.nil?
+            def fr(x) = x.frozen?
+            def all(x) = [s(x), f(x), p1(x), bl(x), ev(x), tw(x), he(x), ni(x), fr(x)]
+            res = []
+            30.times { |i| res << all(i) }
+            30.times { |i| res << all(big + i) }
+            30.times { |i| res << all(i.odd? ? big + i : i) }
+            30.times { |i| v = [i, big + i, nil, 1.5][i % 4]; res << ni(v) << fr(v) }
+            30.times { |i| res << all(i * 3) }
+            res
+            "#,
+    );
+}
+
+/// A site that saw only Bignums compiles a guard for the tag, which a
+/// fixnum fails: it must recompile into the two-arm form rather than
+/// read the fixnum as a heap Integer. `super` and `method_missing` on a
+/// Bignum receiver resolve through `Integer`, and an index site profiled
+/// on Bignums does not reach the fixnum `Integer#[]` generator.
+#[test]
+fn bignum_compiled_site_meets_fixnum() {
+    run_test(
+        r#"
+            big = 1 << 80
+            module Doubler
+              def abs = super * 2
+            end
+            class Integer
+              prepend Doubler
+              def method_missing(name, *) = name == :zork ? [:mm, self] : super
+              def respond_to_missing?(name, priv = false) = name == :zork || super
+            end
+            def ab(x) = x.abs
+            def zo(x) = x.zork
+            def cl(x) = [x.bit_length, x.class, x.is_a?(Integer), x.respond_to?(:zork)]
+            def ix(x) = x[3]
+            res = []
+            30.times { |i| res << ab(-big - i) << zo(big + i) << cl(big + i) << ix(big + i) }
+            30.times { |i| res << ab(-i) << zo(i) << cl(i) << ix(i) }
+            30.times { |i| v = i.even? ? -big - i : -i; res << ab(v) << zo(v) << cl(v) << ix(v) }
+            res
+            "#,
+    );
+}

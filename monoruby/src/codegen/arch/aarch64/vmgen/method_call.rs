@@ -31,6 +31,7 @@ impl Codegen {
         let slow_ver = self.jit.label();
         let raise = self.entry_raise.clone();
         let get_class = self.get_class.clone();
+        let ic_class = self.jit.label();
         // Absolute address of the global `class_version` (aarch64 has no
         // RIP-relative addressing, so we bake the data label's address in).
         let cv_addr = self
@@ -64,6 +65,15 @@ impl Codegen {
         // preserved but recv is reloaded from its slot where needed).
             mov x0, x4;
             bl get_class;
+            // Representation refinement (see `BIGNUM_CLASS`; mirrors x86
+            // `vm_send`): a heap Integer's cache tag is the Bignum tag.
+            cmp w0, #(INTEGER_CLASS.u32());
+        );
+        self.jit.bcond_label(Cond::Ne, &ic_class);
+        monoasm_arm64!(&mut self.jit,
+            tbnz x4, #(0), ic_class;
+            mov x0, (BIGNUM_CLASS.u32() as u64);
+        ic_class:
             ldr w11, [x(PC.0), #(IC_CLASS as u32)];  // CACHED_CLASS
             cmp w0, w11;
         );
