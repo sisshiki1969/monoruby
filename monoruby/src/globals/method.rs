@@ -76,6 +76,44 @@ pub(crate) fn builtin(name: &str, address: BuiltinFn, arity: usize) -> BuiltinDe
     }
 }
 
+///
+/// The parameters a `#[monoruby_builtin]` body declares as arguments of
+/// its own (`width: i64, pad: Option<Value>`, `#[rest] args: Array`,
+/// `#[kw] exception: Option<Value>`), with the function they belong to.
+/// The macro generates one as `<NAME>_SIG` next to the function, so the
+/// registered parameters and the ones the body reads cannot disagree:
+///
+/// ```ignore
+/// #[monoruby_builtin]
+/// fn ljust(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr,
+///          width: i64, pad: Option<Value>) -> Result<Value> { .. }
+///
+/// globals.define_builtin(STRING_CLASS, builtin_sig("ljust", LJUST_SIG));
+/// ```
+///
+#[derive(Clone, Copy)]
+pub(crate) struct BuiltinSig {
+    pub address: BuiltinFn,
+    pub min: usize,
+    pub max: usize,
+    pub rest: bool,
+    pub kw: &'static [&'static str],
+}
+
+///
+/// A builtin method *name* whose body and parameters are *sig*, the
+/// constant `#[monoruby_builtin]` generated for a body that declares its
+/// arguments; the [`BuiltinDef`] methods change the rest.
+///
+pub(crate) fn builtin_sig(name: &str, sig: BuiltinSig) -> BuiltinDef<'_> {
+    BuiltinDef {
+        max: sig.max,
+        rest: sig.rest,
+        kw: sig.kw,
+        ..builtin(name, sig.address, sig.min)
+    }
+}
+
 impl<'a> BuiltinDef<'a> {
     /// Up to *max* positionals: those past the arity are optional.
     pub(crate) fn max(mut self, max: usize) -> Self {
