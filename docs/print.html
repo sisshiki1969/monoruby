@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5164a5e3.js";
+            window.path_to_searchindex_js = "searchindex-71a7aad3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -8760,6 +8760,51 @@ arg2: rest --------+
 arg3: keyword("base")
 arg4: keyword("sort")
 </code></pre>
+<h3 id="declaring-the-arguments-in-the-signature"><a class="header" href="#declaring-the-arguments-in-the-signature">declaring the arguments in the signature</a></h3>
+<p>A body can name its arguments after the four standard parameters instead of
+reading <code>lfp.arg(n)</code>; <code>#[monoruby_builtin]</code> then reads the slots above in
+order, converts what the type asks for, and passes them in:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>declared as</th><th>slot kind</th><th>read as</th></tr>
+</thead>
+<tbody>
+<tr><td><code>x: Value</code></td><td>required</td><td><code>lfp.arg(n)</code></td></tr>
+<tr><td><code>x: i64</code></td><td>required</td><td><code>lfp.arg(n).num2long(vm, globals)?</code></td></tr>
+<tr><td><code>x: Option&lt;Value&gt;</code></td><td>optional</td><td><code>lfp.try_arg(n)</code></td></tr>
+<tr><td><code>x: Option&lt;i64&gt;</code></td><td>optional</td><td><code>lfp.try_arg(n)</code>, then <code>num2long</code></td></tr>
+<tr><td><code>#[rest] x: Array</code></td><td>rest</td><td><code>lfp.arg(n).as_array()</code></td></tr>
+<tr><td><code>#[kw] x: Option&lt;Value&gt;</code></td><td>keyword <code>x</code></td><td><code>lfp.try_arg(n)</code></td></tr>
+<tr><td><code>#[kw(name)] x: Option&lt;Value&gt;</code></td><td>keyword <code>name</code></td><td><code>lfp.try_arg(n)</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Required arguments come first, then optional ones, then at most one rest,
+then keywords, as in the slot layout. The macro also generates a constant
+<code>&lt;NAME&gt;_SIG</code> (a <code>BuiltinSig</code>) holding the body and the parameters these make
+up, and <code>builtin_sig</code> registers with it, so the parameters are written once:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>#[monoruby_builtin]
+fn xxx(
+    vm: &amp;mut Executor,
+    globals: &amp;mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    count: i64,
+    pad: Option&lt;Value&gt;,
+    #[rest] rest: Array,
+    #[kw] base: Option&lt;Value&gt;,
+    #[kw] sort: Option&lt;Value&gt;,
+) -&gt; Result&lt;Value&gt; { .. }
+
+globals.define_builtin(klass, builtin_sig("xxx", XXX_SIG).class_method());
+<span class="boring">}</span></code></pre>
+<p>The conversions run before the body, in argument order. A conversion that
+has to run after something else (CRuby calls <code>to_str</code> on one argument only
+after checking another) stays in the body: declare that argument as <code>Value</code>.
+<code>.variadic()</code> and <code>.kw_rest()</code> bodies keep reading the frame themselves.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="cref--class-reference--constant-reference"><a class="header" href="#cref--class-reference--constant-reference">CREF — Class Reference / Constant Reference</a></h1>
 <p>CREF is the runtime data structure that records the <em>lexical</em> environment
