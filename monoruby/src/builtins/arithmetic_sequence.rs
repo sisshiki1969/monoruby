@@ -44,15 +44,13 @@ pub(super) fn init(globals: &mut Globals) {
     globals
         .store
         .add_empty_method(meta, IdentId::NEW, Visibility::Undefined);
-    globals.define_builtin_class_func(
+    globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        "__build",
-        arithmetic_sequence_build,
-        4,
+        builtin_sig("__build", ARITHMETIC_SEQUENCE_BUILD_SIG).class_method(),
     );
     globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        builtin("__set_origin", set_origin, 3).max(4),
+        builtin_sig("__set_origin", SET_ORIGIN_SIG),
     );
     globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
@@ -64,11 +62,11 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        builtin("__cached_enum", cached_enum, 1).private(),
+        builtin_sig("__cached_enum", CACHED_ENUM_SIG).private(),
     );
     globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
-        builtin("__cache_enum", cache_enum, 2).private(),
+        builtin_sig("__cache_enum", CACHE_ENUM_SIG).private(),
     );
     globals.define_builtin(
         ARITHMETIC_SEQUENCE_CLASS,
@@ -92,11 +90,14 @@ pub(super) fn init(globals: &mut Globals) {
     // discussion in PR comments.
     globals.define_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "size", size, 0);
     globals.define_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__float_step", float_step, 0);
-    globals.define_builtin(ARITHMETIC_SEQUENCE_CLASS, builtin("first", first, 0).max(1));
-    globals.define_builtin(ARITHMETIC_SEQUENCE_CLASS, builtin("last", last, 0).max(1));
+    globals.define_builtin(ARITHMETIC_SEQUENCE_CLASS, builtin_sig("first", FIRST_SIG));
+    globals.define_builtin(ARITHMETIC_SEQUENCE_CLASS, builtin_sig("last", LAST_SIG));
     // `Array#[]` with a sequence as its index. Not a method of the class in
     // CRuby, hence the internal name.
-    globals.define_builtin_func(ARITHMETIC_SEQUENCE_CLASS, "__slice_array", index_op, 1);
+    globals.define_builtin(
+        ARITHMETIC_SEQUENCE_CLASS,
+        builtin_sig("__slice_array", INDEX_OP_SIG),
+    );
 }
 
 ///
@@ -110,13 +111,14 @@ pub(super) fn init(globals: &mut Globals) {
 fn arithmetic_sequence_build(
     _vm: &mut Executor,
     _globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    begin: Value,
+    end: Value,
+    step: Value,
+    arg3: Value,
 ) -> Result<Value> {
-    let begin = lfp.arg(0);
-    let end = lfp.arg(1);
-    let step = lfp.arg(2);
-    let exclude_end = lfp.arg(3).as_bool();
+    let exclude_end = arg3.as_bool();
     Ok(Value::arithmetic_sequence(begin, end, step, exclude_end))
 }
 
@@ -644,9 +646,15 @@ fn float_step(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator=3a=3aArithmeticSequence/i/first.html]
 #[monoruby_builtin]
-fn first(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn first(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let (b, e, s, excl) = unpack_as(lfp.self_val());
-    let Some(n_arg) = lfp.try_arg(0) else {
+    let Some(n_arg) = arg0 else {
         // The begin as it is — `(1..3.0).step.first` is `1` although the
         // terms are Floats — unless the sequence is empty.
         if b.is_nil() {
@@ -742,14 +750,19 @@ fn first(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator=3a=3aArithmeticSequence/i/last.html]
 #[monoruby_builtin]
-fn last(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn last(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Option<Value>,
+) -> Result<Value> {
     let (b, e, s, excl) = unpack_as(lfp.self_val());
     if e.is_nil() {
         return Err(MonorubyErr::rangeerr(
             "cannot get the last element of endless arithmetic sequence",
         ));
     }
-    let arg = lfp.try_arg(0);
     let empty = |arg: Option<Value>| {
         if arg.is_some() {
             Value::array_empty()
@@ -832,10 +845,15 @@ fn last(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator=3a=3aArithmeticSequence/i/=5b=5d.html]
 #[monoruby_builtin]
-fn index_op(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn index_op(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arr_v: Value,
+) -> Result<Value> {
     let (raw_b, raw_e, s_val, raw_excl) = unpack_as(lfp.self_val());
 
-    let arr_v = lfp.arg(0);
     let arr = arr_v.as_array();
     let alen = arr.len() as i64;
 
@@ -1006,13 +1024,22 @@ fn format_oob(b: Value, e: Value, s: Value, excl: bool) -> String {
 /// `meth`, `arguments`) on the object. Called by `Numeric#step` /
 /// `Range#step` / `Range#%`; answers self.
 #[monoruby_builtin]
-fn set_origin(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn set_origin(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+    arg3: Option<Value>,
+) -> Result<Value> {
     let mut self_ = lfp.self_val();
     let aux = self_.as_arithmetic_sequence_inner_mut().aux_mut();
-    aux.receiver = lfp.arg(0);
-    aux.meth = lfp.arg(1);
-    aux.args = lfp.arg(2);
-    aux.kw = lfp.try_arg(3).unwrap_or_default();
+    aux.receiver = arg0;
+    aux.meth = arg1;
+    aux.args = arg2;
+    aux.kw = arg3.unwrap_or_default();
     Ok(self_)
 }
 
@@ -1041,22 +1068,34 @@ fn seq_receiver(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 /// `__cached_enum(source)`: the Enumerator `__source_enum` (*source*)
 /// or `__enum` built, nil before it has.
 #[monoruby_builtin]
-fn cached_enum(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn cached_enum(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     Ok(self_
         .as_arithmetic_sequence_inner()
-        .cached_enum(lfp.arg(0).as_bool())
+        .cached_enum(arg0.as_bool())
         .unwrap_or_default())
 }
 
 /// `__cache_enum(source, enum)`: keep *enum* as that Enumerator; answers
 /// it.
 #[monoruby_builtin]
-fn cache_enum(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn cache_enum(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    e: Value,
+) -> Result<Value> {
     let mut self_ = lfp.self_val();
-    let e = lfp.arg(1);
     let aux = self_.as_arithmetic_sequence_inner_mut().aux_mut();
-    if lfp.arg(0).as_bool() {
+    if arg0.as_bool() {
         aux.source_enum = Some(e);
     } else {
         aux.each_enum = Some(e);

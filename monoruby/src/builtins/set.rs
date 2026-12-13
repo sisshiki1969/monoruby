@@ -8,26 +8,26 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("Set", SET_CLASS, ObjTy::HASH);
-    globals.define_builtin(SET_CLASS, builtin("[]", set_index, 0).rest().class_method());
-    globals.define_builtin(SET_CLASS, builtin("new", new, 0).rest().class_method());
+    globals.define_builtin(SET_CLASS, builtin_sig("[]", SET_INDEX_SIG).class_method());
+    globals.define_builtin(SET_CLASS, builtin_sig("new", NEW_SIG).class_method());
     globals.store[SET_CLASS].set_alloc_func(set_alloc_func);
 
-    globals.define_builtin_func(SET_CLASS, "<<", add, 1);
-    globals.define_builtin_func(SET_CLASS, "add", add, 1);
-    globals.define_builtin_func(SET_CLASS, "add?", add_q, 1);
+    globals.define_builtin(SET_CLASS, builtin_sig("<<", ADD_SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("add", ADD_SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("add?", ADD_Q_SIG));
     // `include?` is the method; `member?` and `===` are its aliases
     // (`rb_define_alias(rb_cSet, "===", "include?")`), which is what
     // `Method#original_name` and `#inspect` report — builtins/set.rb
     // re-declares the alias groups of this table as true aliases.
     globals.define_builtin(
         SET_CLASS,
-        builtin("include?", teq, 1).aliases(&["member?", "==="]),
+        builtin_sig("include?", TEQ_SIG).aliases(&["member?", "==="]),
     );
     globals.define_builtin(SET_CLASS, builtin("size", size, 0).aliases(&["length"]));
     globals.define_builtin_func(SET_CLASS, "empty?", empty_, 0);
     globals.define_builtin_func(SET_CLASS, "clear", clear, 0);
-    globals.define_builtin_func(SET_CLASS, "delete", delete, 1);
-    globals.define_builtin_func(SET_CLASS, "delete?", delete_q, 1);
+    globals.define_builtin(SET_CLASS, builtin_sig("delete", DELETE_SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("delete?", DELETE_Q_SIG));
     globals.define_builtin_func(SET_CLASS, "each", each, 0);
     globals.define_builtin_func(SET_CLASS, "to_a", to_a, 0);
     // One FuncId, so that `Set#to_s` and `Set#inspect` compare equal as
@@ -40,35 +40,44 @@ pub(super) fn init(globals: &mut Globals) {
     // table (and its comparison mode) and then runs this.
     globals.define_builtin(
         SET_CLASS,
-        builtin("initialize_copy", initialize_copy, 1).private(),
+        builtin_sig("initialize_copy", INITIALIZE_COPY_SIG).private(),
     );
-    globals.define_builtin(SET_CLASS, builtin("merge", merge, 0).rest());
-    globals.define_builtin_func(SET_CLASS, "subtract", subtract, 1);
-    globals.define_builtin_func(SET_CLASS, "replace", replace, 1);
+    globals.define_builtin(SET_CLASS, builtin_sig("merge", MERGE_SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("subtract", SUBTRACT_SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("replace", REPLACE_SIG));
     globals.define_builtin(
         SET_CLASS,
-        builtin("&", intersection, 1).aliases(&["intersection"]),
+        builtin_sig("&", INTERSECTION_SIG).aliases(&["intersection"]),
     );
-    globals.define_builtin(SET_CLASS, builtin("|", union_, 1).aliases(&["+", "union"]));
     globals.define_builtin(
         SET_CLASS,
-        builtin("-", difference, 1).aliases(&["difference"]),
+        builtin_sig("|", UNION__SIG).aliases(&["+", "union"]),
     );
-    globals.define_builtin_func(SET_CLASS, "^", symmetric_difference, 1);
-    globals.define_builtin_func(SET_CLASS, "==", eq, 1);
-    globals.define_builtin_func(SET_CLASS, "eql?", eq, 1);
-    globals.define_builtin(SET_CLASS, builtin("subset?", subset_, 1).aliases(&["<="]));
     globals.define_builtin(
         SET_CLASS,
-        builtin("superset?", superset_, 1).aliases(&[">="]),
+        builtin_sig("-", DIFFERENCE_SIG).aliases(&["difference"]),
     );
-    globals.define_builtin_func(SET_CLASS, "proper_subset?", proper_subset_, 1);
-    globals.define_builtin_func(SET_CLASS, "proper_superset?", proper_superset_, 1);
-    globals.define_builtin_func(SET_CLASS, "<", proper_subset_, 1);
-    globals.define_builtin_func(SET_CLASS, ">", proper_superset_, 1);
-    globals.define_builtin_func(SET_CLASS, "<=>", spaceship, 1);
-    globals.define_builtin_func(SET_CLASS, "disjoint?", disjoint_, 1);
-    globals.define_builtin_func(SET_CLASS, "intersect?", intersect_, 1);
+    globals.define_builtin(SET_CLASS, builtin_sig("^", SYMMETRIC_DIFFERENCE_SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("==", EQ_SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("eql?", EQ_SIG));
+    globals.define_builtin(
+        SET_CLASS,
+        builtin_sig("subset?", SUBSET__SIG).aliases(&["<="]),
+    );
+    globals.define_builtin(
+        SET_CLASS,
+        builtin_sig("superset?", SUPERSET__SIG).aliases(&[">="]),
+    );
+    globals.define_builtin(SET_CLASS, builtin_sig("proper_subset?", PROPER_SUBSET__SIG));
+    globals.define_builtin(
+        SET_CLASS,
+        builtin_sig("proper_superset?", PROPER_SUPERSET__SIG),
+    );
+    globals.define_builtin(SET_CLASS, builtin_sig("<", PROPER_SUBSET__SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig(">", PROPER_SUPERSET__SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("<=>", SPACESHIP_SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("disjoint?", DISJOINT__SIG));
+    globals.define_builtin(SET_CLASS, builtin_sig("intersect?", INTERSECT__SIG));
     globals.define_builtin_func(SET_CLASS, "delete_if", delete_if, 0);
     globals.define_builtin_func(SET_CLASS, "keep_if", keep_if, 0);
     globals.define_builtin(
@@ -82,7 +91,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(SET_CLASS, "flatten", flatten, 0);
     globals.define_builtin_func(SET_CLASS, "flatten!", flatten_, 0);
-    globals.define_builtin(SET_CLASS, builtin("join", join, 0).max(1));
+    globals.define_builtin(SET_CLASS, builtin_sig("join", JOIN_SIG));
     globals.define_builtin_func(SET_CLASS, "classify", classify, 0);
     globals.define_builtin_func(SET_CLASS, "divide", divide, 0);
     globals.define_builtin_func(SET_CLASS, "reset", reset, 0);
@@ -325,10 +334,16 @@ fn enum_to_vec(vm: &mut Executor, globals: &mut Globals, val: Value) -> Result<V
 /// `initialize(enum, decoding_map = nil)`), and it is `initialize`, not
 /// this trampoline, that checks the arity.
 #[monoruby_builtin]
-fn new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _pc: BytecodePtr) -> Result<Value> {
+fn new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _pc: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let obj =
         vm.invoke_method_inner(globals, IdentId::ALLOCATE, lfp.self_val(), &[], None, None)?;
-    let args: Vec<Value> = lfp.arg(0).as_array().iter().copied().collect();
+    let args: Vec<Value> = rest.iter().copied().collect();
     vm.invoke_method_inner(
         globals,
         IdentId::INITIALIZE,
@@ -354,8 +369,13 @@ pub(crate) extern "C" fn set_alloc_func(class_id: ClassId, _: &mut Globals) -> V
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/s/=5b=5d.html]
 #[monoruby_builtin]
-fn set_index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn set_index(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     // Of the receiver's class: `MySet[1, 2]` is a `MySet`.
     let set = Value::hash_with_class_and_default(lfp.self_val().as_class().id(), Value::nil());
     // The new Set is held only here while each member's `#hash` / `#eql?`
@@ -378,8 +398,13 @@ fn set_index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/=3c=3c.html]
 #[monoruby_builtin]
-fn add(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let val = lfp.arg(0);
+fn add(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    val: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val
         .as_hash_mut(&globals.store)?
@@ -394,8 +419,13 @@ fn add(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/add=3f.html]
 #[monoruby_builtin]
-fn add_q(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let val = lfp.arg(0);
+fn add_q(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    val: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
     let already = self_val.as_hashmap_inner().contains_key(val, vm, globals)?;
@@ -417,8 +447,13 @@ fn add_q(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/=3d=3d=3d.html]
 #[monoruby_builtin]
-fn teq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let val = lfp.arg(0);
+fn teq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    val: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     // `Set#include?` hashes the element even when the Set is empty
     // (#2207).
@@ -484,8 +519,13 @@ fn clear(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/delete.html]
 #[monoruby_builtin]
-fn delete(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let val = lfp.arg(0);
+fn delete(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    val: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
     self_val.as_hash().remove(val, vm, globals)?;
@@ -499,8 +539,13 @@ fn delete(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/delete.html]
 #[monoruby_builtin]
-fn delete_q(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let val = lfp.arg(0);
+fn delete_q(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    val: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
     let removed = self_val.as_hash().remove(val, vm, globals)?;
@@ -633,9 +678,9 @@ fn initialize_copy(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    other: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     if self_val.id() == other.id() {
         return Ok(self_val);
     }
@@ -668,10 +713,15 @@ fn initialize_copy(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/merge.html]
 #[monoruby_builtin]
-fn merge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn merge(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
-    let args = lfp.arg(0).as_array();
     for arg in args.iter().copied() {
         vm.with_temp_scope(|vm| {
             let elems = enum_to_vec(vm, globals, arg)?;
@@ -693,11 +743,17 @@ fn merge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/subtract.html]
 #[monoruby_builtin]
-fn subtract(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn subtract(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
     vm.with_temp_scope(|vm| {
-        let elems = enum_to_vec(vm, globals, lfp.arg(0))?;
+        let elems = enum_to_vec(vm, globals, arg0)?;
         for elem in elems {
             self_val.as_hash().remove(elem, vm, globals)?;
         }
@@ -712,10 +768,15 @@ fn subtract(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/replace.html]
 #[monoruby_builtin]
-fn replace(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn replace(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
-    let arg = lfp.arg(0);
     // Replacing with a Set adopts *its* comparison mode, in both directions
     // — CRuby implements this as `rb_hash_replace`, which copies the source
     // hash wholesale. Any other Enumerable leaves `self`'s mode alone.
@@ -751,13 +812,14 @@ fn intersection(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     // `other` and `result` are fresh Sets held only here while members'
     // `#hash` / `#eql?` run: they sit on the temp stack, with the members
     // walked, or a collection there frees them.
     vm.with_temp_scope(|vm| {
-        let other_elems = enum_to_vec(vm, globals, lfp.arg(0))?;
+        let other_elems = enum_to_vec(vm, globals, arg0)?;
         // Build a temp hash for the other side. It compares like `self` does, so
         // the membership tests below follow `self`'s rule — CRuby probes the
         // enum's elements against `self`'s own hash.
@@ -789,13 +851,19 @@ fn intersection(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/=7c.html]
 #[monoruby_builtin]
-fn union_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn union_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // `result` is a fresh Set held only here while members' `#hash` /
     // `#eql?` run: it sits on the temp stack, with the members to add, or
     // a collection there frees it.
     vm.with_temp_scope(|vm| {
         let self_keys = set_keys_rooted(vm, lfp.self_val());
-        let other_elems = enum_to_vec(vm, globals, lfp.arg(0))?;
+        let other_elems = enum_to_vec(vm, globals, arg0)?;
         // CRuby builds `|` by duplicating `self` and merging the enum into it, so
         // the result keeps `self`'s comparison mode (and the merge follows it).
         let result = new_empty_set_like(lfp.self_val(), &globals.store)?;
@@ -820,11 +888,17 @@ fn union_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/=2d.html]
 #[monoruby_builtin]
-fn difference(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn difference(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     // `other` and `result` are rooted as in `intersection`.
     vm.with_temp_scope(|vm| {
-        let other_elems = enum_to_vec(vm, globals, lfp.arg(0))?;
+        let other_elems = enum_to_vec(vm, globals, arg0)?;
         // CRuby builds `-` by duplicating `self` and deleting the enum's elements
         // from it: the result keeps `self`'s comparison mode, and so do the
         // deletions (hence the `_like` temp probed below).
@@ -857,12 +931,13 @@ fn symmetric_difference(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     let self_inner = self_val.as_hashmap_inner();
     // `other` and `result` are rooted as in `intersection`.
     vm.with_temp_scope(|vm| {
-        let other_elems = enum_to_vec(vm, globals, lfp.arg(0))?;
+        let other_elems = enum_to_vec(vm, globals, arg0)?;
         // Both halves of the symmetric difference are probed with `self`'s
         // comparison mode, and the result keeps it (as CRuby's `^` does).
         let other = new_empty_set_like(self_val, &globals.store)?;
@@ -896,8 +971,13 @@ fn symmetric_difference(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/=3d=3d.html]
 #[monoruby_builtin]
-fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let other = lfp.arg(0);
+fn eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     // A Set equals itself without a membership probe per element, which is
     // where `Set#==` starts in CRuby too.
     if lfp.self_val().id() == other.id() {
@@ -940,10 +1020,15 @@ fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/=3c=3d.html]
 #[monoruby_builtin]
-fn subset_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn subset_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     let self_inner = self_val.as_hashmap_inner();
-    let other = lfp.arg(0);
     if !is_set(other, &globals.store) {
         return Err(MonorubyErr::argumenterr("value must be a set"));
     }
@@ -966,10 +1051,15 @@ fn subset_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/=3e=3d.html]
 #[monoruby_builtin]
-fn superset_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn superset_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     let self_inner = self_val.as_hashmap_inner();
-    let other = lfp.arg(0);
     if !is_set(other, &globals.store) {
         return Err(MonorubyErr::argumenterr("value must be a set"));
     }
@@ -997,10 +1087,10 @@ fn proper_subset_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    other: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     let self_inner = self_val.as_hashmap_inner();
-    let other = lfp.arg(0);
     if !is_set(other, &globals.store) {
         return Err(MonorubyErr::argumenterr("value must be a set"));
     }
@@ -1028,10 +1118,10 @@ fn proper_superset_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    other: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     let self_inner = self_val.as_hashmap_inner();
-    let other = lfp.arg(0);
     if !is_set(other, &globals.store) {
         return Err(MonorubyErr::argumenterr("value must be a set"));
     }
@@ -1053,8 +1143,13 @@ fn proper_superset_(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/=3c=3d=3e.html]
 #[monoruby_builtin]
-fn spaceship(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let other = lfp.arg(0);
+fn spaceship(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     if !is_set(other, &globals.store) {
         return Ok(Value::nil());
     }
@@ -1088,9 +1183,14 @@ fn spaceship(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/disjoint=3f.html]
 #[monoruby_builtin]
-fn disjoint_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn disjoint_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
 
     if is_set(other, &globals.store) {
         Ok(Value::bool(!sets_intersect(vm, globals, self_val, other)?))
@@ -1119,9 +1219,14 @@ fn disjoint_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/intersect=3f.html]
 #[monoruby_builtin]
-fn intersect_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn intersect_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
 
     if is_set(other, &globals.store) {
         Ok(Value::bool(sets_intersect(vm, globals, self_val, other)?))
@@ -1392,8 +1497,14 @@ fn flatten_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/join.html]
 #[monoruby_builtin]
-fn join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let sep = if let Some(s) = lfp.try_arg(0) {
+fn join(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let sep = if let Some(s) = arg0 {
         if s.is_nil() {
             String::new()
         } else {

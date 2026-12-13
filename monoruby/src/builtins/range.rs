@@ -18,18 +18,18 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store[RANGE_CLASS].set_alloc_func(range_alloc_func);
     globals.define_builtin(
         RANGE_CLASS,
-        builtin("initialize", range_initialize, 2).max(3).private(),
+        builtin_sig("initialize", RANGE_INITIALIZE_SIG).private(),
     );
     globals.define_builtin(
         RANGE_CLASS,
         builtin("begin", begin, 0).inline(inline_gen2!(range_begin)),
     );
-    globals.define_builtin(RANGE_CLASS, builtin("first", first, 0).max(1));
+    globals.define_builtin(RANGE_CLASS, builtin_sig("first", FIRST_SIG));
     globals.define_builtin(
         RANGE_CLASS,
         builtin("end", end, 0).inline(inline_gen2!(range_end)),
     );
-    globals.define_builtin(RANGE_CLASS, builtin("last", last, 0).max(1));
+    globals.define_builtin(RANGE_CLASS, builtin_sig("last", LAST_SIG));
     globals.define_builtin(
         RANGE_CLASS,
         builtin("exclude_end?", exclude_end, 0).inline(inline_gen2!(range_exclude_end)),
@@ -38,11 +38,14 @@ pub(super) fn init(globals: &mut Globals) {
     //globals.define_builtin_func(RANGE_CLASS, "reject", reject, 0);
     globals.define_builtin(
         RANGE_CLASS,
-        builtin("include?", include_, 1).aliases(&["member?"]),
+        builtin_sig("include?", INCLUDE__SIG).aliases(&["member?"]),
     );
     globals.define_builtin_func(RANGE_CLASS, "__cover_num_q", cover_num_q, 1);
-    globals.define_builtin_func(RANGE_CLASS, "__str_include_char_q", str_include_char_q, 1);
-    globals.define_builtin_func(RANGE_CLASS, "===", teq, 1);
+    globals.define_builtin(
+        RANGE_CLASS,
+        builtin_sig("__str_include_char_q", STR_INCLUDE_CHAR_Q_SIG),
+    );
+    globals.define_builtin(RANGE_CLASS, builtin_sig("===", TEQ_SIG));
     globals.define_builtin_func(RANGE_CLASS, "all?", all_, 0);
     // Fast paths kept reachable from the Ruby-level map / flat_map
     // (builtins/range.rb), which add the blockless Enumerator and the
@@ -60,7 +63,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(RANGE_CLASS, "count", count, 0);
     // Reached from `Range#sum` (builtins/range.rb), which owns the
     // block / fallback decision.
-    globals.define_builtin_func(RANGE_CLASS, "__builtin_sum", int_sum, 1);
+    globals.define_builtin(RANGE_CLASS, builtin_sig("__builtin_sum", INT_SUM_SIG));
     // Reached from `Range#minmax` (builtins/range.rb), which hands a call
     // with a block to `Enumerable`.
     globals.define_builtin_func(RANGE_CLASS, "__builtin_minmax", minmax, 0);
@@ -141,15 +144,16 @@ fn range_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    start: Value,
+    end: Value,
+    arg2: Option<Value>,
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
     if self_.as_range().is_initialized() {
         self_.ensure_not_frozen(&globals.store)?;
         return Err(MonorubyErr::nameerr("'initialize' called twice"));
     }
-    let exclude_end = lfp.try_arg(2).map(|v| v.as_bool()).unwrap_or(false);
-    let start = lfp.arg(0);
-    let end = lfp.arg(1);
+    let exclude_end = arg2.map(|v| v.as_bool()).unwrap_or(false);
     if !start.is_nil() && !end.is_nil() {
         let cmp = vm.compare_values_inner(globals, start, end)?;
         if cmp.is_none() {
@@ -257,7 +261,13 @@ fn range_end(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Range/i/first.html]
 #[monoruby_builtin]
-fn first(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn first(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let range = self_.as_range();
     if range.start().is_nil() {
@@ -265,7 +275,7 @@ fn first(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             "cannot get the first element of beginless range",
         ));
     }
-    if let Some(n_val) = lfp.try_arg(0) {
+    if let Some(n_val) = arg0 {
         let n = n_val.num2long(vm, globals)?;
         if n < 0 {
             return Err(MonorubyErr::argumenterr(
@@ -311,7 +321,13 @@ fn first(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Range/i/last.html]
 #[monoruby_builtin]
-fn last(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn last(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let range = self_.as_range();
     if range.end().is_nil() {
@@ -319,7 +335,7 @@ fn last(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             "cannot get the last element of endless range",
         ));
     }
-    if let Some(n_val) = lfp.try_arg(0) {
+    if let Some(n_val) = arg0 {
         let n = n_val.num2long(vm, globals)?;
         if n < 0 {
             return Err(MonorubyErr::argumenterr("negative array size"));
@@ -688,10 +704,11 @@ fn str_include_char_q(
     _: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     let range = self_.as_range();
-    let (start, end, val) = (range.start(), range.end(), lfp.arg(0));
+    let (start, end, val) = (range.start(), range.end(), arg0);
     let (Some(b), Some(e), Some(v)) = (
         start.is_rstring_inner(),
         end.is_rstring_inner(),
@@ -721,10 +738,16 @@ fn str_include_char_q(
 }
 
 #[monoruby_builtin]
-fn include_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn include_(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let range = self_.as_range();
-    let b = range_include_impl(range.start(), range.end(), lfp.arg(0), range.exclude_end())?;
+    let b = range_include_impl(range.start(), range.end(), arg0, range.exclude_end())?;
     Ok(Value::bool(b))
 }
 
@@ -735,10 +758,10 @@ fn include_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Resu
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Range/i/=3d=3d=3d.html]
 #[monoruby_builtin]
-fn teq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn teq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, arg0: Value) -> Result<Value> {
     let self_ = lfp.self_val();
     let range = self_.as_range();
-    let b = range_include_impl(range.start(), range.end(), lfp.arg(0), range.exclude_end())?;
+    let b = range_include_impl(range.start(), range.end(), arg0, range.exclude_end())?;
     Ok(Value::bool(b))
 }
 
@@ -1087,13 +1110,19 @@ impl IntVal {
 /// summing term by term never finishes.
 ///
 #[monoruby_builtin]
-fn int_sum(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn int_sum(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let range = self_.as_range();
     let (Some(beg), Some(end), Some(init)) = (
         int_val(range.start()),
         int_val(range.end()),
-        int_val(lfp.arg(0)),
+        int_val(arg0),
     ) else {
         return Ok(Value::nil());
     };

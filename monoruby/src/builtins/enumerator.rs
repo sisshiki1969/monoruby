@@ -14,13 +14,11 @@ pub(super) fn init(globals: &mut Globals) {
     // 0..1 arity check lives in `Enumerator#initialize`.
     globals.define_builtin(
         ENUMERATOR_CLASS,
-        builtin("new", enumerator_new, 0).rest().class_method(),
+        builtin_sig("new", ENUMERATOR_NEW_SIG).class_method(),
     );
     globals.define_builtin(
         ENUMERATOR_CLASS,
-        builtin("initialize", enumerator_initialize, 0)
-            .max(1)
-            .private(),
+        builtin_sig("initialize", ENUMERATOR_INITIALIZE_SIG).private(),
     );
     // Same function under a stable private name: `Enumerator::Lazy`'s own
     // constructors need the *Enumerator* initializer even though they
@@ -28,30 +26,26 @@ pub(super) fn init(globals: &mut Globals) {
     // `super` outside the overriding method itself.
     globals.define_builtin(
         ENUMERATOR_CLASS,
-        builtin("__enumerator_init__", enumerator_initialize, 0)
-            .max(1)
-            .private(),
+        builtin_sig("__enumerator_init__", ENUMERATOR_INITIALIZE_SIG).private(),
     );
     globals.define_builtin(
         ENUMERATOR_CLASS,
-        builtin("initialize_copy", enumerator_initialize_copy, 1).private(),
+        builtin_sig("initialize_copy", ENUMERATOR_INITIALIZE_COPY_SIG).private(),
     );
     globals.define_builtin(
         ENUMERATOR_CLASS,
-        builtin("__enum_init_method__", enum_init_method, 3)
-            .max(4)
-            .private(),
+        builtin_sig("__enum_init_method__", ENUM_INIT_METHOD_SIG).private(),
     );
     // `#with_index` / `#with_object` are Ruby (`builtins/enumerator.rb`):
     // for a source the JIT can see through they call it directly, and
     // come here for every other one.
     globals.define_builtin(
         ENUMERATOR_CLASS,
-        builtin("__with_index", with_index, 1).private(),
+        builtin_sig("__with_index", WITH_INDEX_SIG).private(),
     );
     globals.define_builtin(
         ENUMERATOR_CLASS,
-        builtin("__with_object", with_object, 1).private(),
+        builtin_sig("__with_object", WITH_OBJECT_SIG).private(),
     );
     globals.define_builtin(
         ENUMERATOR_CLASS,
@@ -63,11 +57,11 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(ENUMERATOR_CLASS, "next", next, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "next_values", next_values, 0);
-    globals.define_builtin(ENUMERATOR_CLASS, builtin("each", each, 0).rest());
+    globals.define_builtin(ENUMERATOR_CLASS, builtin_sig("each", EACH_SIG));
     globals.define_builtin_func(ENUMERATOR_CLASS, "peek", peek, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "peek_values", peek_values, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "rewind", rewind, 0);
-    globals.define_builtin_func(ENUMERATOR_CLASS, "feed", feed, 1);
+    globals.define_builtin(ENUMERATOR_CLASS, builtin_sig("feed", FEED_SIG));
     globals.define_builtin_func(ENUMERATOR_CLASS, "size", enumerator_size, 0);
     globals.define_builtin_func(ENUMERATOR_CLASS, "inspect", enumerator_inspect, 0);
 
@@ -84,8 +78,8 @@ pub(super) fn init(globals: &mut Globals) {
         ENUMERATOR_CLASS,
         None::<ObjTy>,
     );
-    globals.define_builtin_func(YIELDER_CLASS, "<<", yielder_push, 1);
-    globals.define_builtin(YIELDER_CLASS, builtin("yield", yielder_yield, 0).rest());
+    globals.define_builtin(YIELDER_CLASS, builtin_sig("<<", YIELDER_PUSH_SIG));
+    globals.define_builtin(YIELDER_CLASS, builtin_sig("yield", YIELDER_YIELD_SIG));
 
     let object_class = globals.object_class();
     globals.define_builtin_class(
@@ -101,7 +95,7 @@ pub(super) fn init(globals: &mut Globals) {
             .class_method()
             .effect(Effect::CAPTURE),
     );
-    globals.define_builtin(GENERATOR_CLASS, builtin("each", generator_each, 0).rest());
+    globals.define_builtin(GENERATOR_CLASS, builtin_sig("each", GENERATOR_EACH_SIG));
 }
 
 /// Which of the two Enumerators standing behind an
@@ -341,7 +335,13 @@ pub(crate) extern "C" fn enumerator_alloc_func(class_id: ClassId, _: &mut Global
 /// `#initialize`, so `Enumerator::Lazy.new(obj, size) { … }` runs
 /// `Lazy#initialize` and yields a Lazy.
 #[monoruby_builtin]
-fn enumerator_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn enumerator_new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let class = lfp.self_val().as_class_id();
     let obj = super::class::call_alloc_func(globals, class)?;
     vm.temp_push(obj);
@@ -349,7 +349,7 @@ fn enumerator_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecod
         globals,
         IdentId::INITIALIZE,
         obj,
-        &lfp.arg(0).as_array(),
+        &rest,
         lfp.block(),
         None,
     );
@@ -373,6 +373,7 @@ fn enumerator_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let mut self_val = lfp.self_val();
     if self_val.ty() != Some(ObjTy::ENUMERATOR) {
@@ -391,7 +392,7 @@ fn enumerator_initialize(
     };
     let proc = vm.generate_proc(globals, bh, pc)?;
     vm.temp_push(proc.into());
-    let size = match lfp.try_arg(0).filter(|v| !v.is_nil()) {
+    let size = match arg0.filter(|v| !v.is_nil()) {
         Some(v) => Some(feasible_size(vm, globals, v)),
         None => None,
     };
@@ -465,9 +466,14 @@ fn next_values(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator/i/each.html]
 #[monoruby_builtin]
-fn each(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
+fn each(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    #[rest] extra: Array,
+) -> Result<Value> {
     let self_val = receiver(vm, globals, lfp.self_val(), Backing::Iterate)?;
-    let extra: Array = lfp.arg(0).as_array();
     let Some(bh) = lfp.block() else {
         if extra.len() == 0 {
             // The receiver itself: an arithmetic sequence, not the
@@ -546,9 +552,9 @@ fn enumerator_initialize_copy(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    orig: Value,
 ) -> Result<Value> {
     let mut self_val = lfp.self_val();
-    let orig = lfp.arg(0);
     if orig.id() == self_val.id() {
         return Ok(self_val);
     }
@@ -590,6 +596,10 @@ fn enum_init_method(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    obj: Value,
+    arg1: Value,
+    arg2: Value,
+    arg3: Option<Value>,
 ) -> Result<Value> {
     let mut self_val = lfp.self_val();
     if self_val.ty() != Some(ObjTy::ENUMERATOR) {
@@ -601,10 +611,9 @@ fn enum_init_method(
             self_val.get_real_class_name(&globals.store)
         )));
     }
-    let obj = lfp.arg(0);
-    let method = lfp.arg(1).expect_symbol_or_to_str(vm, globals)?;
-    let args: Vec<Value> = lfp.arg(2).as_array().iter().copied().collect();
-    let size = lfp.try_arg(3).filter(|v| !v.is_nil());
+    let method = arg1.expect_symbol_or_to_str(vm, globals)?;
+    let args: Vec<Value> = arg2.as_array().iter().copied().collect();
+    let size = arg3.filter(|v| !v.is_nil());
     let outer_lfp = Lfp::dummy_heap_frame_with_self(obj);
     let yielder = Proc::from_outer(outer_lfp, ENUM_YIELDER_FUNCID, pc);
     self_val
@@ -628,8 +637,8 @@ fn with_index(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    offset: Value,
 ) -> Result<Value> {
-    let offset = lfp.arg(0);
     let self_val = receiver(vm, globals, lfp.self_val(), Backing::Iterate)?;
     expect_enumerator_payload(&self_val)?;
     let bh = lfp.expect_block()?;
@@ -658,8 +667,8 @@ fn with_object(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    memo: Value,
 ) -> Result<Value> {
-    let memo = lfp.arg(0);
     let self_val = receiver(vm, globals, lfp.self_val(), Backing::Iterate)?;
     expect_enumerator_payload(&self_val)?;
     let bh = lfp.expect_block()?;
@@ -930,9 +939,15 @@ fn rewind(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator/i/feed.html]
 #[monoruby_builtin]
-fn feed(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn feed(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let mut e = receiver(vm, globals, lfp.self_val(), Backing::Each)?;
-    e.set_feed(lfp.arg(0))?;
+    e.set_feed(arg0)?;
     Ok(Value::nil())
 }
 
@@ -948,10 +963,11 @@ fn yielder_push(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     // `<<` takes exactly one value, so it always yields exactly one.
     let self_val = lfp.self_val();
-    yielder_call(vm, globals, self_val, &[lfp.arg(0)])?;
+    yielder_call(vm, globals, self_val, &[arg0])?;
     // CRuby's `yielder_yield_push` returns the yielder so `y << 1 << 2`
     // chains; the consumer block's value is only surfaced by `#yield`.
     Ok(self_val)
@@ -969,6 +985,7 @@ fn yielder_yield(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     // `yield` is rest-args and forwards them verbatim: `Enumerator#each`
     // reproduces the source yield exactly, it does not pack.
@@ -977,7 +994,7 @@ fn yielder_yield(
     // Packing into a single value (`rb_enum_values_pack`) is the job of
     // the `Enumerable` methods that consume the yield, not of the
     // yielder — see monoruby/builtins/enumerable.rb.
-    let args: Array = lfp.arg(0).as_array();
+    let args: Array = rest;
     let args: Vec<Value> = args.iter().copied().collect();
     yielder_call(vm, globals, lfp.self_val(), &args)
 }
@@ -1026,6 +1043,7 @@ fn generator_each(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let self_val = Generator::new(lfp.self_val());
     // Run the generator body *directly* on the caller's stack, handing
@@ -1046,7 +1064,7 @@ fn generator_each(
     // `generator_each`). `Enumerator::Lazy`'s head stage relies on this to
     // pass `#force`'s arguments through to the source's `each`.
     let mut block_args = vec![yielder];
-    block_args.extend(lfp.arg(0).as_array().iter().copied());
+    block_args.extend(rest.iter().copied());
     let res = vm.invoke_block(globals, &body, &block_args);
     vm.temp_pop();
     vm.pop_adapter_block();
