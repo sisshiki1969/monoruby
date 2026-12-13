@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-4a4ab304.js";
+            window.path_to_searchindex_js = "../searchindex-5164a5e3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -279,8 +279,8 @@ source never mentions the constant — yields the empty binding.</p>
 <tr><td>Lazy constant slot</td><td><code>ConstStateKind::LazyToplevelBinding</code>, <code>globals/store/class/constants.rs</code></td></tr>
 <tr><td>Registration at startup</td><td><code>Executor::init</code>, <code>executor.rs</code></td></tr>
 <tr><td>First-read hook</td><td><code>Executor::get_constant</code>, <code>executor/constants.rs</code></td></tr>
-<tr><td>Building the binding</td><td><code>Executor::materialize_toplevel_binding</code>, <code>executor.rs</code></td></tr>
-<tr><td>Fast path + static scan</td><td><code>Executor::try_exec_main_script_plain</code>, <code>executor.rs</code></td></tr>
+<tr><td>Building the binding</td><td><code>Executor::materialize_toplevel_binding</code>, <code>executor/script.rs</code></td></tr>
+<tr><td>Fast path + static scan</td><td><code>Executor::try_exec_main_script_plain</code>, <code>executor/script.rs</code></td></tr>
 <tr><td>Binding path (unchanged)</td><td><code>Globals::compile_main_script_binding</code>, <code>globals.rs</code></td></tr>
 <tr><td><code>&lt;main&gt;</code> backtrace label</td><td><code>Store::func_description_for</code>, <code>globals/store.rs</code> (keyed by the recorded main-script <code>FuncId</code>, since a plain main body is otherwise indistinguishable from a required file’s toplevel)</td></tr>
 <tr><td>Tests</td><td><code>monoruby/tests/main_script.rs</code></td></tr>
