@@ -227,6 +227,7 @@ mod nonlocal_return;
 mod num2long_args;
 mod num_coerce_cmpint_float_ties_set_marshal;
 mod numbered_param;
+mod numeric_compare_matrix;
 mod numeric_step_keywords;
 mod opt_case_huge_unit;
 mod outer_float_write_through;

@@ -557,16 +557,10 @@ fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let lhs = lfp.self_val();
     let rhs = lfp.arg(0);
-    let ord = match (lhs.try_float(), rhs.unpack()) {
+    let ord = match (lhs.try_float(), super::super::op::num_cmp(lhs, rhs)) {
         (None, _) => unreachable!(),
-        (Some(lhs), RV::Fixnum(rhs)) => {
-            super::super::op::fixnum_cmp_float(rhs, lhs).map(|ord| ord.reverse())
-        }
-        (Some(lhs), RV::BigInt(rhs)) => {
-            super::super::op::bigint_cmp_float(rhs, lhs).map(|ord| ord.reverse())
-        }
-        (Some(lhs), RV::Float(rhs)) => lhs.partial_cmp(&rhs),
-        (Some(lhs_f), _) => {
+        (Some(_), Some(ord)) => ord,
+        (Some(lhs_f), None) => {
             // An infinite self asks the other side `infinite?` before any
             // coercion, as CRuby's flo_cmp does: an object that answers
             // (Date::Infinity, whose `coerce` would say otherwise) is

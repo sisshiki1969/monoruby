@@ -75,6 +75,42 @@ pub(crate) fn fixnum_cmp_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
     }
 }
 
+///
+/// The order of two numbers, each an Integer (Fixnum or Bignum) or a
+/// Float, by value: the one comparison behind CRuby's `rb_int_cmp`,
+/// `flo_cmp` and `rb_integer_float_cmp`, which the interpreter's
+/// operators (`<` and friends, `==`, `===`, `<=>`, `case` dispatch) and
+/// the builtins `Integer#<=>` / `Float#<=>` all answer through.
+///
+/// `None` when either operand is not such a number; `Some(None)` when
+/// the two are unordered (a NaN).
+///
+#[inline]
+pub(crate) fn num_cmp(lhs: Value, rhs: Value) -> Option<Option<std::cmp::Ordering>> {
+    use std::cmp::Ordering;
+    Some(match (lhs.unpack(), rhs.unpack()) {
+        (RV::Fixnum(l), RV::Fixnum(r)) => Some(l.cmp(&r)),
+        (RV::Fixnum(l), RV::BigInt(r)) => Some(BigInt::from(l).cmp(r)),
+        (RV::Fixnum(l), RV::Float(r)) => fixnum_cmp_float(l, r),
+        (RV::BigInt(l), RV::Fixnum(r)) => Some(l.cmp(&BigInt::from(r))),
+        (RV::BigInt(l), RV::BigInt(r)) => Some(l.cmp(r)),
+        (RV::BigInt(l), RV::Float(r)) => bigint_cmp_float(l, r),
+        (RV::Float(l), RV::Fixnum(r)) => fixnum_cmp_float(r, l).map(Ordering::reverse),
+        (RV::Float(l), RV::BigInt(r)) => bigint_cmp_float(r, l).map(Ordering::reverse),
+        (RV::Float(l), RV::Float(r)) => l.partial_cmp(&r),
+        _ => return None,
+    })
+}
+
+///
+/// `lhs == rhs` for two numbers by value (see [`num_cmp`]); `None` when
+/// either is not an Integer or a Float.
+///
+#[inline]
+pub(crate) fn num_eq(lhs: Value, rhs: Value) -> Option<bool> {
+    num_cmp(lhs, rhs).map(|ord| ord == Some(std::cmp::Ordering::Equal))
+}
+
 //
 // Generic operations.
 //
@@ -266,99 +302,44 @@ macro_rules! cmp_values {
                 rhs: Value,
                 is_func_call: bool,
             ) -> Option<Value> {
-                let b = match (lhs.unpack(), rhs.unpack()) {
-                    (RV::Fixnum(lhs), RV::Fixnum(rhs)) => lhs.$op(&rhs),
-                    (RV::Fixnum(lhs), RV::BigInt(rhs)) => BigInt::from(lhs).$op(&rhs),
-                    (RV::Fixnum(lhs), RV::Float(rhs)) => match fixnum_cmp_float(lhs, rhs) {
-                        Some(ord) => ord.$op(&std::cmp::Ordering::Equal),
-                        None => false, // NaN comparisons are always false
-                    },
-                    (RV::BigInt(lhs), RV::Fixnum(rhs)) => lhs.$op(&BigInt::from(rhs)),
-                    (RV::BigInt(lhs), RV::BigInt(rhs)) => lhs.$op(&rhs),
-                    (RV::BigInt(lhs), RV::Float(rhs)) => {
-                        match bigint_cmp_float(&lhs, rhs) {
-                            Some(ord) => ord.$op(&std::cmp::Ordering::Equal),
-                            None => false, // NaN comparisons are always false
+                if let Some(ord) = num_cmp(lhs, rhs) {
+                    // NaN comparisons are always false.
+                    return Some(Value::bool(
+                        ord.is_some_and(|ord| ord.$op(&std::cmp::Ordering::Equal)),
+                    ));
+                }
+                if !matches!(lhs.unpack(), RV::Fixnum(_) | RV::BigInt(_) | RV::Float(_)) {
+                    // Original receiver `lhs`: honor the call site's
+                    // func-call flag so a private relational operator is
+                    // callable only from `self OP x` (matches CRuby).
+                    return vm.invoke_method_at_site(globals, $op_str, is_func_call, lhs, &[rhs]);
+                }
+                // `rb_num_coerce_relop`: the operator applied to the pair
+                // `rhs.coerce(lhs)` answers; a `rhs` that does not coerce,
+                // or a nil answer, is the comparison failure for the
+                // original operands. Both calls are made at the operator,
+                // as in `binary_ops::try_coerce_and_apply`.
+                let site_pc = vm.site_pc();
+                match vm.at_site_pc(site_pc, |vm| {
+                    crate::value::coerce::do_coerce(vm, globals, lhs, rhs, true)
+                }) {
+                    Ok(Some((x, y))) => {
+                        let res = vm.at_site_pc(site_pc, |vm| {
+                            vm.invoke_method_simple(globals, $op_str, x, &[y])
+                        })?;
+                        if !res.is_nil() {
+                            return Some(res);
                         }
                     }
-                    (RV::Fixnum(_)| RV::BigInt(_) , _) => {
-                        // `rb_num_coerce_relop`: the operator applied to
-                        // the pair `rhs.coerce(lhs)` answers; a `rhs`
-                        // that does not coerce, or a nil answer, is the
-                        // comparison failure for the original operands.
-                        // Both calls are made at the operator, as in
-                        // `binary_ops::try_coerce_and_apply`.
-                        let site_pc = vm.site_pc();
-                        match vm.at_site_pc(site_pc, |vm| {
-                            crate::value::coerce::do_coerce(vm, globals, lhs, rhs, true)
-                        }) {
-                            Ok(Some((x, y))) => {
-                                let res = vm.at_site_pc(site_pc, |vm| {
-                                    vm.invoke_method_simple(globals, $op_str, x, &[y])
-                                })?;
-                                if !res.is_nil() {
-                                    return Some(res);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                // Propagate exception from coerce
-                                vm.set_error(e);
-                                return None;
-                            }
-                        }
-                        vm.set_error(cmperr(&globals.store, lhs, rhs));
+                    Ok(None) => {}
+                    Err(e) => {
+                        // Propagate exception from coerce
+                        vm.set_error(e);
                         return None;
                     }
-
-                    (RV::Float(lhs), RV::Fixnum(rhs)) => match fixnum_cmp_float(rhs, lhs) {
-                        Some(ord) => ord.reverse().$op(&std::cmp::Ordering::Equal),
-                        None => false, // NaN comparisons are always false
-                    },
-                    (RV::Float(lhs), RV::BigInt(rhs)) => {
-                        match bigint_cmp_float(&rhs, lhs) {
-                            Some(ord) => ord.reverse().$op(&std::cmp::Ordering::Equal),
-                            None => false, // NaN comparisons are always false
-                        }
-                    }
-                    (RV::Float(lhs), RV::Float(rhs)) => lhs.$op(&rhs),
-                    (RV::Float(_) , _) => {
-                        // `rb_num_coerce_relop`: the operator applied to
-                        // the pair `rhs.coerce(lhs)` answers; a `rhs`
-                        // that does not coerce, or a nil answer, is the
-                        // comparison failure for the original operands.
-                        // Both calls are made at the operator, as in
-                        // `binary_ops::try_coerce_and_apply`.
-                        let site_pc = vm.site_pc();
-                        match vm.at_site_pc(site_pc, |vm| {
-                            crate::value::coerce::do_coerce(vm, globals, lhs, rhs, true)
-                        }) {
-                            Ok(Some((x, y))) => {
-                                let res = vm.at_site_pc(site_pc, |vm| {
-                                    vm.invoke_method_simple(globals, $op_str, x, &[y])
-                                })?;
-                                if !res.is_nil() {
-                                    return Some(res);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                // Propagate exception from coerce
-                                vm.set_error(e);
-                                return None;
-                            }
-                        }
-                        vm.set_error(cmperr(&globals.store, lhs, rhs));
-                        return None;
-                    }
-                    _ => {
-                        // Original receiver `lhs`: honor the call site's
-                        // func-call flag so a private relational operator is
-                        // callable only from `self OP x` (matches CRuby).
-                        return vm.invoke_method_at_site(globals, $op_str, is_func_call, lhs, &[rhs]);
-                    }
-                };
-                Some(Value::bool(b))
+                }
+                vm.set_error(cmperr(&globals.store, lhs, rhs));
+                None
             }
         }
     };
@@ -401,26 +382,12 @@ fn eq_arm(store: &Store, lhs: Value, rhs: Value) -> EqArm {
     if let (Some(l), Some(r)) = (lhs.as_i128(), rhs.as_i128()) {
         return EqArm::Decided(l == r);
     }
+    if let Some(b) = num_eq(lhs, rhs) {
+        return EqArm::Decided(b);
+    }
     let b = match (lhs.unpack(), rhs.unpack()) {
         (RV::Nil, RV::Nil) => true,
         (RV::Nil, _) => false,
-        (RV::Fixnum(lhs), RV::Fixnum(rhs)) => lhs.eq(&rhs),
-        (RV::Fixnum(lhs), RV::BigInt(rhs)) => BigInt::from(lhs).eq(rhs),
-        (RV::Fixnum(lhs), RV::Float(rhs)) => {
-            fixnum_cmp_float(lhs, rhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::BigInt(lhs), RV::Fixnum(rhs)) => lhs.eq(&BigInt::from(rhs)),
-        (RV::BigInt(lhs), RV::BigInt(rhs)) => lhs.eq(rhs),
-        (RV::BigInt(lhs), RV::Float(rhs)) => {
-            bigint_cmp_float(lhs, rhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Float(lhs), RV::Fixnum(rhs)) => {
-            fixnum_cmp_float(rhs, lhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Float(lhs), RV::BigInt(rhs)) => {
-            bigint_cmp_float(rhs, lhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Float(lhs), RV::Float(rhs)) => lhs.eq(&rhs),
         // CRuby's `num_equal`: `rhs == lhs`.
         (RV::Fixnum(_) | RV::BigInt(_) | RV::Float(_), _) => return EqArm::Reverse,
         (RV::Bool(lhs), RV::Bool(rhs)) => lhs.eq(&rhs),
@@ -944,25 +911,12 @@ impl Executor {
         if let (Some(l), Some(r)) = (lhs.as_i128(), rhs.as_i128()) {
             return Some(l == r);
         }
+        if let Some(b) = num_eq(lhs, rhs) {
+            return Some(b);
+        }
         Some(match (lhs.unpack(), rhs.unpack()) {
             // nil, true, false and Symbols are equal only to themselves.
             (RV::Nil | RV::Bool(_) | RV::Symbol(_), _) => lhs.id() == rhs.id(),
-            (RV::Fixnum(lhs), RV::BigInt(rhs)) => BigInt::from(lhs).eq(rhs),
-            (RV::Fixnum(lhs), RV::Float(rhs)) => {
-                fixnum_cmp_float(lhs, rhs) == Some(std::cmp::Ordering::Equal)
-            }
-            (RV::BigInt(lhs), RV::Fixnum(rhs)) => lhs.eq(&BigInt::from(rhs)),
-            (RV::BigInt(lhs), RV::BigInt(rhs)) => lhs.eq(rhs),
-            (RV::BigInt(lhs), RV::Float(rhs)) => {
-                bigint_cmp_float(lhs, rhs) == Some(std::cmp::Ordering::Equal)
-            }
-            (RV::Float(lhs), RV::Fixnum(rhs)) => {
-                fixnum_cmp_float(rhs, lhs) == Some(std::cmp::Ordering::Equal)
-            }
-            (RV::Float(lhs), RV::BigInt(rhs)) => {
-                bigint_cmp_float(rhs, lhs) == Some(std::cmp::Ordering::Equal)
-            }
-            (RV::Float(lhs), RV::Float(rhs)) => lhs.eq(&rhs),
             // The reverse dispatch `rhs == lhs` (funcall semantics), where
             // that one is decided here; *rhs* is no number, so this does
             // not come back.
@@ -1221,18 +1175,7 @@ fn case_dispatch_eq(lit: Value, key: Value) -> Option<bool> {
     if !(key.is_packed_value() || key_is_number) {
         return None;
     }
-    Some(match (lit.unpack(), key.unpack()) {
-        (RV::Fixnum(l), RV::Fixnum(r)) => l == r,
-        (RV::Fixnum(l), RV::BigInt(r)) => BigInt::from(l).eq(r),
-        (RV::BigInt(l), RV::Fixnum(r)) => l.eq(&BigInt::from(r)),
-        (RV::BigInt(l), RV::BigInt(r)) => l.eq(r),
-        (RV::Fixnum(l), RV::Float(r)) => fixnum_cmp_float(l, r) == Some(std::cmp::Ordering::Equal),
-        (RV::BigInt(l), RV::Float(r)) => bigint_cmp_float(l, r) == Some(std::cmp::Ordering::Equal),
-        (RV::Float(l), RV::Fixnum(r)) => fixnum_cmp_float(r, l) == Some(std::cmp::Ordering::Equal),
-        (RV::Float(l), RV::BigInt(r)) => bigint_cmp_float(r, l) == Some(std::cmp::Ordering::Equal),
-        (RV::Float(l), RV::Float(r)) => l == r,
-        _ => lit.id() == key.id(),
-    })
+    Some(num_eq(lit, key).unwrap_or_else(|| lit.id() == key.id()))
 }
 
 /// `===` dispatch for rescue-clause matching (the RescueTEq opcode):
@@ -1277,35 +1220,11 @@ fn cmp_teq_values_impl(
         (RV::Symbol(_), _) => false,
         (RV::Bool(lhs), RV::Bool(rhs)) => lhs == rhs,
         (RV::Bool(_), _) => false,
-        (RV::Fixnum(lhs), RV::Fixnum(rhs)) => lhs.eq(&rhs),
-        (RV::Fixnum(lhs), RV::BigInt(rhs)) => BigInt::from(lhs).eq(rhs),
-        (RV::Fixnum(lhs), RV::Float(rhs)) => {
-            fixnum_cmp_float(lhs, rhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Fixnum(_), _) => {
-            // Reverse dispatch for Integer === non-numeric
-            return teq_reverse(vm, globals, lhs, rhs);
-        }
-        (RV::BigInt(lhs), RV::Fixnum(rhs)) => lhs.eq(&BigInt::from(rhs)),
-        (RV::BigInt(lhs), RV::BigInt(rhs)) => lhs.eq(rhs),
-        (RV::BigInt(lhs), RV::Float(rhs)) => {
-            bigint_cmp_float(lhs, rhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::BigInt(_), _) => {
-            // Reverse dispatch for Integer === non-numeric
-            return teq_reverse(vm, globals, lhs, rhs);
-        }
-        (RV::Float(lhs), RV::Fixnum(rhs)) => {
-            fixnum_cmp_float(rhs, lhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Float(lhs), RV::BigInt(rhs)) => {
-            bigint_cmp_float(rhs, lhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Float(lhs), RV::Float(rhs)) => lhs.eq(&rhs),
-        (RV::Float(_), _) => {
-            // Reverse dispatch for Float === non-numeric
-            return teq_reverse(vm, globals, lhs, rhs);
-        }
+        (RV::Fixnum(_) | RV::BigInt(_) | RV::Float(_), _) => match num_eq(lhs, rhs) {
+            Some(b) => b,
+            // Reverse dispatch for Integer / Float === non-numeric
+            None => return teq_reverse(vm, globals, lhs, rhs),
+        },
         _ => {
             return vm.at_site(|vm| {
                 vm.invoke_method_site(globals, IdentId::_TEQ, private_ok, lhs, &[rhs])
@@ -1349,41 +1268,15 @@ pub(crate) fn cmp_teq_values_bool(
         (RV::Symbol(_), _) => false,
         (RV::Bool(lhs), RV::Bool(rhs)) => lhs == rhs,
         (RV::Bool(_), _) => false,
-        (RV::Fixnum(lhs), RV::Fixnum(rhs)) => lhs.eq(&rhs),
-        (RV::Fixnum(lhs), RV::BigInt(rhs)) => BigInt::from(lhs).eq(rhs),
-        (RV::Fixnum(lhs), RV::Float(rhs)) => {
-            fixnum_cmp_float(lhs, rhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Fixnum(_), _) => {
+        (RV::Fixnum(_) | RV::BigInt(_) | RV::Float(_), _) => match num_eq(lhs, rhs) {
+            Some(b) => b,
             // Reverse dispatch: try rhs == lhs
-            return Ok(vm
-                .eq_reverse(globals, lhs, rhs, Some(IdentId::_TEQ))?
-                .as_bool());
-        }
-        (RV::BigInt(lhs), RV::Fixnum(rhs)) => lhs.eq(&BigInt::from(rhs)),
-        (RV::BigInt(lhs), RV::BigInt(rhs)) => lhs.eq(rhs),
-        (RV::BigInt(lhs), RV::Float(rhs)) => {
-            bigint_cmp_float(lhs, rhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::BigInt(_), _) => {
-            // Reverse dispatch: try rhs == lhs
-            return Ok(vm
-                .eq_reverse(globals, lhs, rhs, Some(IdentId::_TEQ))?
-                .as_bool());
-        }
-        (RV::Float(lhs), RV::Fixnum(rhs)) => {
-            fixnum_cmp_float(rhs, lhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Float(lhs), RV::BigInt(rhs)) => {
-            bigint_cmp_float(rhs, lhs) == Some(std::cmp::Ordering::Equal)
-        }
-        (RV::Float(lhs), RV::Float(rhs)) => lhs.eq(&rhs),
-        (RV::Float(_), _) => {
-            // Reverse dispatch: try rhs == lhs
-            return Ok(vm
-                .eq_reverse(globals, lhs, rhs, Some(IdentId::_TEQ))?
-                .as_bool());
-        }
+            None => {
+                return Ok(vm
+                    .eq_reverse(globals, lhs, rhs, Some(IdentId::_TEQ))?
+                    .as_bool());
+            }
+        },
         _ => {
             return vm
                 .invoke_method_inner(globals, IdentId::_TEQ, lhs, &[rhs], None, None)
@@ -1757,19 +1650,10 @@ impl Executor {
                 RV::Fixnum(_) | RV::BigInt(_) | RV::Float(_),
                 RV::Nil | RV::Bool(_) | RV::Symbol(_) | RV::String(_),
             ) => None,
-            (RV::Fixnum(lhs), RV::Fixnum(rhs)) => Some(lhs.cmp(&rhs)),
-            (RV::Fixnum(lhs), RV::BigInt(rhs)) => Some(BigInt::from(lhs).cmp(rhs)),
-            (RV::Fixnum(lhs), RV::Float(rhs)) => fixnum_cmp_float(lhs, rhs),
-            (RV::BigInt(lhs), RV::Fixnum(rhs)) => lhs.partial_cmp(&BigInt::from(rhs)),
-            (RV::BigInt(lhs), RV::BigInt(rhs)) => Some(lhs.cmp(rhs)),
-            (RV::BigInt(lhs), RV::Float(rhs)) => bigint_cmp_float(lhs, rhs),
-            (RV::Float(lhs), RV::Fixnum(rhs)) => {
-                fixnum_cmp_float(rhs, lhs).map(|ord| ord.reverse())
-            }
-            (RV::Float(lhs), RV::BigInt(rhs)) => {
-                bigint_cmp_float(rhs, lhs).map(|ord| ord.reverse())
-            }
-            (RV::Float(lhs), RV::Float(rhs)) => lhs.partial_cmp(&rhs),
+            (
+                RV::Fixnum(_) | RV::BigInt(_) | RV::Float(_),
+                RV::Fixnum(_) | RV::BigInt(_) | RV::Float(_),
+            ) => num_cmp(lhs, rhs).unwrap(),
             // `String#<=>` is a byte compare with an encoding tie-break —
             // no Ruby code runs for a String pair, so answering it here
             // saves the dispatch every comparison of a string sort paid.
