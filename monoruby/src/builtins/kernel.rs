@@ -21,7 +21,7 @@ pub fn define_loop_mode_builtins(globals: &mut Globals) {
         .as_class_id();
     globals.define_builtin(
         kernel_class,
-        builtin("chomp", chomp, 0).max(1).module_function(),
+        builtin_sig("chomp", CHOMP_SIG).module_function(),
     );
     globals.define_builtin_module_func(kernel_class, "chop", chop, 0);
 }
@@ -36,18 +36,21 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("!~", not_match, 1).inline(inline_gen2!(kernel_not_match)),
+        builtin_sig("!~", NOT_MATCH_SIG).inline(inline_gen2!(kernel_not_match)),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("puts", puts, 0).rest().module_function(),
+        builtin_sig("puts", PUTS_SIG).module_function(),
     );
-    globals.define_builtin(kernel_class, builtin("__p_write", p_write, 1).private());
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__p_write", P_WRITE_SIG).private(),
+    );
     globals.define_builtin(kernel_class, builtin("__p_flush", p_flush, 0).private());
     globals.define_builtin_module_func(kernel_class, "gets", gets, 0);
     globals.define_builtin(
         kernel_class,
-        builtin("print", print, 0).rest().module_function(),
+        builtin_sig("print", PRINT_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
@@ -101,26 +104,24 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("format", format, 0).rest().module_function(),
+        builtin_sig("format", FORMAT_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("sprintf", format, 0).rest().module_function(),
+        builtin_sig("sprintf", FORMAT_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("rand", rand, 0).max(1).module_function(),
+        builtin_sig("rand", RAND_SIG).module_function(),
     );
     globals.define_builtin_module_func(kernel_class, "global_variables", global_variables, 0);
     globals.define_builtin(
         kernel_class,
-        builtin("trace_var", trace_var, 1).max(2).module_function(),
+        builtin_sig("trace_var", TRACE_VAR_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("untrace_var", untrace_var, 1)
-            .max(2)
-            .module_function(),
+        builtin_sig("untrace_var", UNTRACE_VAR_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
@@ -139,10 +140,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("Complex", kernel_complex, 1)
-            .max(2)
-            .kw(&["exception"])
-            .module_function(),
+        builtin_sig("Complex", KERNEL_COMPLEX_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
@@ -153,20 +151,27 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("Array", kernel_array, 1).module_function(),
+        builtin_sig("Array", KERNEL_ARRAY_SIG).module_function(),
     );
-    globals.define_builtin_module_func(kernel_class, "require", require, 1);
-    globals.define_builtin_module_func(kernel_class, "require_relative", require_relative, 1);
     globals.define_builtin(
         kernel_class,
-        builtin("load", load_, 1).max(2).module_function(),
+        builtin_sig("require", REQUIRE_SIG).module_function(),
     );
-    globals.define_builtin_module_func(kernel_class, "autoload", autoload, 2);
     globals.define_builtin(
         kernel_class,
-        builtin("autoload?", autoload_query, 1)
-            .max(2)
-            .module_function(),
+        builtin_sig("require_relative", REQUIRE_RELATIVE_SIG).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("load", LOAD__SIG).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("autoload", AUTOLOAD_SIG).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("autoload?", AUTOLOAD_QUERY_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
@@ -177,17 +182,20 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("system", system, 0).rest().module_function(),
+        builtin_sig("system", SYSTEM_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("exec", exec, 0).rest().module_function(),
+        builtin_sig("exec", EXEC_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("spawn", spawn, 0).rest().module_function(),
+        builtin_sig("spawn", SPAWN_SIG).module_function(),
     );
-    globals.define_builtin_module_func(kernel_class, "`", command, 1);
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("`", COMMAND_SIG).module_function(),
+    );
     globals.define_builtin_module_func(kernel_class, "fork", fork, 0);
     globals.define_builtin(
         kernel_class,
@@ -197,19 +205,19 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("sleep", sleep, 0).max(1).module_function(),
+        builtin_sig("sleep", SLEEP_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("abort", abort, 0).max(1).module_function(),
+        builtin_sig("abort", ABORT_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("exit", exit, 0).max(1).module_function(),
+        builtin_sig("exit", EXIT_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("exit!", exit_bang, 0).max(1).module_function(),
+        builtin_sig("exit!", EXIT_BANG_SIG).module_function(),
     );
     globals.define_builtin_module_func(kernel_class, "at_exit", at_exit, 0);
     // Registry primitives backing `ObjectSpace.define_finalizer` /
@@ -217,18 +225,18 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // handles argument validation and the return value).
     globals.define_builtin(
         kernel_class,
-        builtin("__register_finalizer", register_finalizer, 2).private(),
+        builtin_sig("__register_finalizer", REGISTER_FINALIZER_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__unregister_finalizer", unregister_finalizer, 1).private(),
+        builtin_sig("__unregister_finalizer", UNREGISTER_FINALIZER_SIG).private(),
     );
     // CRuby-style `rb_warn` for Ruby-implemented builtins: prefixes the
     // nearest non-internal Ruby caller's "file:line: " (internal
     // `builtins/` frames are transparent, like CRuby's C frames).
     globals.define_builtin(
         kernel_class,
-        builtin("__warn_caller", warn_caller, 1).private(),
+        builtin_sig("__warn_caller", WARN_CALLER_SIG).private(),
     );
     // The implicit conversions of CRuby's C API, for builtins written
     // in Ruby: `rb_to_int`, `StringValue`, `NUM2LONG` and `rb_String`,
@@ -236,35 +244,35 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // asked and a `method_missing`-backed conversion counts).
     globals.define_builtin(
         kernel_class,
-        builtin("__to_int", kernel_to_int, 1).private(),
+        builtin_sig("__to_int", KERNEL_TO_INT_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__to_str", kernel_to_str, 1).private(),
+        builtin_sig("__to_str", KERNEL_TO_STR_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__num2long_slow", kernel_num2long, 1).private(),
+        builtin_sig("__num2long_slow", KERNEL_NUM2LONG_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__array_capa_check", array_capa_check, 1).private(),
+        builtin_sig("__array_capa_check", ARRAY_CAPA_CHECK_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__check_ary", kernel_check_ary, 1).private(),
+        builtin_sig("__check_ary", KERNEL_CHECK_ARY_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__check_str", kernel_check_str, 1).private(),
+        builtin_sig("__check_str", KERNEL_CHECK_STR_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__check_int", kernel_check_int, 1).private(),
+        builtin_sig("__check_int", KERNEL_CHECK_INT_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__to_hash", kernel_to_hash, 1).private(),
+        builtin_sig("__to_hash", KERNEL_TO_HASH_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
@@ -272,27 +280,23 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__existing_sym", existing_sym, 1).private(),
+        builtin_sig("__existing_sym", EXISTING_SYM_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__keyword_order", keyword_order, 0)
-            .rest()
-            .private(),
+        builtin_sig("__keyword_order", KEYWORD_ORDER_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__to_path", kernel_to_path, 1).private(),
+        builtin_sig("__to_path", KERNEL_TO_PATH_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__num2dbl", kernel_num2dbl, 1).private(),
+        builtin_sig("__num2dbl", KERNEL_NUM2DBL_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__check_funcall", kernel_check_funcall, 0)
-            .rest()
-            .private(),
+        builtin_sig("__check_funcall", KERNEL_CHECK_FUNCALL_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
@@ -304,7 +308,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // identity step a bare `==` does not have.
     globals.define_builtin(
         kernel_class,
-        builtin("__rb_equal", kernel_rb_equal, 2).private(),
+        builtin_sig("__rb_equal", KERNEL_RB_EQUAL_SIG).private(),
     );
     {
         // What `__check_funcall` answers for "does not respond" when the
@@ -321,7 +325,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // comparator block) with.
     globals.define_builtin(
         kernel_class,
-        builtin("__cmpint", kernel_cmpint, 3).private(),
+        builtin_sig("__cmpint", KERNEL_CMPINT_SIG).private(),
     );
     // `answer.__cmpint_of(recv, other)`: the same, asked of the answer,
     // so that `Integer#__cmpint_of` (builtins/integer.rb, `= self`) folds
@@ -329,12 +333,18 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // `is_a?(Integer)` test would cost a constant guard per comparison
     // (`Comparable#between?`, #2046). On BasicObject, since an answer
     // need not be an Object.
-    globals.define_builtin_func(BASIC_OBJECT_CLASS, "__cmpint_of", basic_object_cmpint_of, 2);
+    globals.define_builtin(
+        BASIC_OBJECT_CLASS,
+        builtin_sig("__cmpint_of", BASIC_OBJECT_CMPINT_OF_SIG),
+    );
     globals.define_builtin(
         kernel_class,
-        builtin("__String", kernel_string, 1).private(),
+        builtin_sig("__String", KERNEL_STRING_SIG).private(),
     );
-    globals.define_builtin(kernel_class, builtin("__Hash", kernel_hash, 1).private());
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__Hash", KERNEL_HASH_SIG).private(),
+    );
     // Called by `monoruby_hooks/bundler_runtime.rb` once `Bundler.setup`
     // has run: the bundle is now the only set of gems `require` sees.
     globals.define_builtin(
@@ -343,10 +353,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("warn", warn, 0)
-            .rest()
-            .kw(&["uplevel", "category"])
-            .module_function(),
+        builtin_sig("warn", WARN_SIG).module_function(),
     );
     globals.define_builtin_module_func(kernel_class, "__dir__", dir_, 0);
     globals.define_builtin_module_func(kernel_class, "__method__", method_, 0);
@@ -359,30 +366,34 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("__rbconfig_dependents", rbconfig_dependents, 2).private(),
+        builtin_sig("__rbconfig_dependents", RBCONFIG_DEPENDENTS_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("catch", catch_, 0).max(1).module_function(),
+        builtin_sig("catch", CATCH__SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("throw", throw_, 1).max(2).module_function(),
+        builtin_sig("throw", THROW__SIG).module_function(),
     );
-    globals.define_builtin_func(kernel_class, "__assert", assert, 2);
-    globals.define_builtin(kernel_class, builtin("caller", caller, 0).max(2));
+    globals.define_builtin(kernel_class, builtin_sig("__assert", ASSERT_SIG));
+    globals.define_builtin(kernel_class, builtin_sig("caller", CALLER_SIG));
     globals.define_builtin_func(kernel_class, "__dump", dump, 0);
     globals.define_builtin_func(kernel_class, "__check_stack", check_stack, 0);
     globals.define_builtin_func(kernel_class, "__instance_ty", instance_ty, 0);
     globals.define_builtin_func(kernel_class, "__backtrace_limit", backtrace_limit, 0);
     globals.define_builtin_func(kernel_class, "__caller_frames", caller_frames, 1);
-    globals.define_builtin_func(kernel_class, "__location_label", location_label_of, 1);
-    globals.define_builtin_func(kernel_class, "__location_node_id", location_node_id, 2);
-    globals.define_builtin_func(
+    globals.define_builtin(
         kernel_class,
-        "__location_base_label",
-        location_base_label_of,
-        1,
+        builtin_sig("__location_label", LOCATION_LABEL_OF_SIG),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__location_node_id", LOCATION_NODE_ID_SIG),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__location_base_label", LOCATION_BASE_LABEL_OF_SIG),
     );
     // `chomp` / `chop` are only defined under `-n` / `-p`
     // (`define_loop_mode_builtins`, called from the CLI driver).
@@ -395,16 +406,28 @@ pub(super) fn init(globals: &mut Globals) -> Module {
 
     globals.define_builtin(
         kernel_class,
-        builtin("___dlopen", dlopen, 1).max(2).module_function(),
+        builtin_sig("___dlopen", DLOPEN_SIG).module_function(),
     );
-    globals.define_builtin_module_func(kernel_class, "___dlsym", dlsym, 2);
-    globals.define_builtin_module_func(kernel_class, "___call", dlcall, 4);
     globals.define_builtin(
         kernel_class,
-        builtin("___malloc", malloc, 1).max(2).module_function(),
+        builtin_sig("___dlsym", DLSYM_SIG).module_function(),
     );
-    globals.define_builtin_module_func(kernel_class, "___memcpyv", memcpyv, 3);
-    globals.define_builtin_module_func(kernel_class, "___read_memory", read_memory, 2);
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("___call", DLCALL_SIG).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("___malloc", MALLOC_SIG).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("___memcpyv", MEMCPYV_SIG).module_function(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("___read_memory", READ_MEMORY_SIG).module_function(),
+    );
 
     //globals.define_builtin(kernel_class, builtin("____max", max, 2).inline(inline_gen!(inline_max)));
     //globals.define_builtin(kernel_class, builtin("____min", min, 2).inline(inline_gen!(inline_min)));
@@ -416,13 +439,13 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     let kernel_hash = globals.define_builtin_func(kernel_class, "hash", hash, 0);
     globals.store.set_kernel_hash_fid(kernel_hash);
-    let kernel_eql = globals.define_builtin_func(kernel_class, "eql?", eql_, 1);
+    let kernel_eql = globals.define_builtin(kernel_class, builtin_sig("eql?", EQL__SIG));
     globals.store.set_kernel_eql_fid(kernel_eql);
     globals.define_builtin_func(kernel_class, "dup", dup, 0);
-    globals.define_builtin(kernel_class, builtin("clone", clone_val, 0).kw(&["freeze"]));
+    globals.define_builtin(kernel_class, builtin_sig("clone", CLONE_VAL_SIG));
     let init_copy_fid = globals.define_builtin(
         kernel_class,
-        builtin("initialize_copy", initialize_copy, 1).private(),
+        builtin_sig("initialize_copy", INITIALIZE_COPY_SIG).private(),
     );
     let init_clone_fid = globals.define_builtin(
         kernel_class,
@@ -447,7 +470,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
             .rest()
             .kw_rest(),
     );
-    globals.define_builtin(kernel_class, builtin("extend", extend, 0).rest());
+    globals.define_builtin(kernel_class, builtin_sig("extend", EXTEND_SIG));
     globals.define_builtin(
         kernel_class,
         builtin("object_id", super::object::object_id, 0)
@@ -455,9 +478,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     let respond_to_fid = globals.define_builtin(
         kernel_class,
-        builtin("respond_to?", respond_to, 1)
-            .max(2)
-            .inline(inline_gen2!(object_respond_to)),
+        builtin_sig("respond_to?", RESPOND_TO_SIG).inline(inline_gen2!(object_respond_to)),
     );
     globals.store.set_respond_to_fid(respond_to_fid);
     globals.define_builtin_func(kernel_class, "singleton_class", singleton_class, 0);
@@ -465,7 +486,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin_func(kernel_class, "inspect", inspect, 0);
     globals.define_builtin(
         kernel_class,
-        builtin("__inspect", display_inspect, 1).private(),
+        builtin_sig("__inspect", DISPLAY_INSPECT_SIG).private(),
     );
     globals.define_builtin(
         kernel_class,
@@ -473,16 +494,28 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("instance_of?", instance_of, 1).inline(inline_gen2!(kernel_instance_of)),
+        builtin_sig("instance_of?", INSTANCE_OF_SIG).inline(inline_gen2!(kernel_instance_of)),
     );
-    globals.define_builtin_func(kernel_class, "instance_variable_defined?", iv_defined, 1);
-    globals.define_builtin_func(kernel_class, "instance_variable_set", iv_set, 2);
-    globals.define_builtin_func(kernel_class, "instance_variable_get", iv_get, 1);
-    globals.define_builtin_func(kernel_class, "instance_variables", iv, 0);
-    globals.define_builtin_func(kernel_class, "remove_instance_variable", iv_remove, 1);
     globals.define_builtin(
         kernel_class,
-        builtin("is_a?", is_a, 1)
+        builtin_sig("instance_variable_defined?", IV_DEFINED_SIG),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("instance_variable_set", IV_SET_SIG),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("instance_variable_get", IV_GET_SIG),
+    );
+    globals.define_builtin_func(kernel_class, "instance_variables", iv, 0);
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("remove_instance_variable", IV_REMOVE_SIG),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("is_a?", IS_A_SIG)
             .aliases(&["kind_of?"])
             .inline(inline_gen2!(kernel_is_a)),
     );
@@ -504,29 +537,35 @@ pub(super) fn init(globals: &mut Globals) -> Module {
             .kw_rest(),
     );
     globals.store[public_send_fid].set_native_variadic();
-    globals.define_builtin_func(kernel_class, "method", method, 1);
-    globals.define_builtin_func(kernel_class, "public_method", public_method, 1);
-    globals.define_builtin_func(kernel_class, "singleton_method", singleton_method, 1);
+    globals.define_builtin(kernel_class, builtin_sig("method", METHOD_SIG));
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("public_method", PUBLIC_METHOD_SIG),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("singleton_method", SINGLETON_METHOD_SIG),
+    );
     globals.define_builtin(
         kernel_class,
         builtin("define_singleton_method", define_singleton_method, 1).max(2),
     );
-    globals.define_builtin(kernel_class, builtin("methods", methods, 0).max(1));
+    globals.define_builtin(kernel_class, builtin_sig("methods", METHODS_SIG));
     globals.define_builtin(
         kernel_class,
-        builtin("private_methods", private_methods, 0).max(1),
+        builtin_sig("private_methods", PRIVATE_METHODS_SIG),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("protected_methods", protected_methods, 0).max(1),
+        builtin_sig("protected_methods", PROTECTED_METHODS_SIG),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("public_methods", public_methods, 0).max(1),
+        builtin_sig("public_methods", PUBLIC_METHODS_SIG),
     );
     globals.define_builtin(
         kernel_class,
-        builtin("singleton_methods", singleton_methods, 0).max(1),
+        builtin_sig("singleton_methods", SINGLETON_METHODS_SIG),
     );
 
     klass
@@ -604,8 +643,14 @@ pub(super) fn kernel_nil(
 /// - self !~ (other) -> bool
 ///
 #[monoruby_builtin]
-fn not_match(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    not_match_inner(vm, globals, lfp.self_val(), lfp.arg(0))
+fn not_match(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    not_match_inner(vm, globals, lfp.self_val(), arg0)
 }
 
 /// `!(lhs =~ rhs)`. The `=~` resolution is memoized per class_version
@@ -815,7 +860,13 @@ fn gets(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/chomp.html]
 #[monoruby_builtin]
-fn chomp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn chomp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let line = vm.get_last_read_line();
     if line.is_rstring().is_none() {
         return Err(MonorubyErr::typeerr(format!(
@@ -823,7 +874,7 @@ fn chomp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             line.get_real_class_name(&globals.store)
         )));
     }
-    let rs = match lfp.try_arg(0) {
+    let rs = match arg0 {
         Some(rs) => rs,
         None => globals.rs(),
     };
@@ -874,12 +925,18 @@ fn backtrace_limit(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/print.html]
 #[monoruby_builtin]
-fn print(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn print(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     // `rb_f_print` is `rb_io_print(args, $stdout)`: it writes through
     // `$stdout.write` rather than calling `$stdout.print`, which an
     // object without its own `print` would answer with this method.
     let stdout = globals.get_gvar(IdentId::GVAR_STDOUT).unwrap_or_default();
-    super::io::io_print(vm, globals, stdout, &lfp.arg(0).as_array())?;
+    super::io::io_print(vm, globals, stdout, &rest)?;
     Ok(Value::nil())
 }
 
@@ -890,12 +947,17 @@ fn print(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/puts.html]
 #[monoruby_builtin]
-fn puts(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn puts(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     // `rb_f_puts`: called on `$stdout` itself (which is how an object
     // without its own `puts` gets here) it is `rb_io_puts`, writing
     // through `#write`; otherwise it calls `$stdout.puts`, private or not.
     let stdout = globals.get_gvar(IdentId::GVAR_STDOUT).unwrap_or_default();
-    let args = lfp.arg(0).as_array();
     if stdout.id() == lfp.self_val().id() {
         return super::io::io_puts(vm, globals, stdout, args);
     }
@@ -906,10 +968,15 @@ fn puts(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 /// `rb_p_write`: `str` and a newline to `$stdout.write`, in one call
 /// unless that `write` takes exactly one argument.
 #[monoruby_builtin]
-fn p_write(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn p_write(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    s: Value,
+) -> Result<Value> {
     let stdout = globals.get_gvar(IdentId::GVAR_STDOUT).unwrap_or_default();
     let write_id = IdentId::get_id("write");
-    let s = lfp.arg(0);
     let Some(fid) = globals.check_method(stdout, write_id) else {
         // No `write`: the call raises NoMethodError.
         vm.invoke_method_inner(globals, write_id, stdout, &[s], None, None)?;
@@ -1357,8 +1424,13 @@ fn block_given(vm: &mut Executor, _globals: &mut Globals, _: Lfp, _: BytecodePtr
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/format.html]
 #[monoruby_builtin]
-fn format(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn format(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     if args.is_empty() {
         // `rb_f_sprintf` takes any number of arguments and `rb_str_format`
         // then misses the format.
@@ -1396,7 +1468,14 @@ fn format(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/caller.html]
 #[monoruby_builtin]
-fn caller(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn caller(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0_: Option<Value>,
+    arg1_: Option<Value>,
+) -> Result<Value> {
     let cfp = vm.cfp();
     // Resolve the arguments into the first frame to report (`level` — the
     // number of cfp frames to skip, which includes this builtin's own
@@ -1406,7 +1485,7 @@ fn caller(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     //   caller(start)     -> start, no cap
     //   caller(start, n)  -> start, at most n frames
     //   caller(range)     -> a (possibly beginless / endless) range of frames
-    let (level, length): (usize, Option<usize>) = match lfp.try_arg(0) {
+    let (level, length): (usize, Option<usize>) = match arg0_ {
         None => (2, None),
         Some(arg0) => {
             if let Some(range) = arg0.is_range() {
@@ -1421,7 +1500,7 @@ fn caller(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
                 (start + 1, length)
             } else {
                 let start = arg0.num2long(vm, globals)?.max(0) as usize;
-                let length = match lfp.try_arg(1) {
+                let length = match arg1_ {
                     Some(arg1) => Some(arg1.num2long(vm, globals)?.max(0) as usize),
                     None => None,
                 };
@@ -1665,10 +1744,12 @@ pub(crate) fn node_extent_value(loc: &crate::ast::Loc) -> Value {
 fn location_node_id(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let (path, extent) = (lfp.arg(0), lfp.arg(1));
+    let (path, extent) = (arg0, arg1);
     let id = (|| {
         let extent = extent.try_fixnum().filter(|e| *e >= 0)?;
         let loc = crate::ast::Loc((extent >> 31) as usize, (extent & 0x7fff_ffff) as usize);
@@ -1759,10 +1840,10 @@ fn location_base_label(label: &str) -> &str {
 fn location_label_of(
     _vm: &mut Executor,
     _globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    label: Value,
 ) -> Result<Value> {
-    let label = lfp.arg(0);
     let text = label
         .is_rstring_inner()
         .and_then(|s| std::str::from_utf8(s.as_bytes()).ok());
@@ -1784,11 +1865,11 @@ fn location_label_of(
 fn location_base_label_of(
     _vm: &mut Executor,
     _globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    label: Value,
 ) -> Result<Value> {
     use crate::value::Encoding;
-    let label = lfp.arg(0);
     if label.is_frozen() {
         return Ok(label);
     }
@@ -2184,9 +2265,14 @@ fn walk_backtrace(
 }
 
 #[monoruby_builtin]
-fn assert(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let expected = lfp.arg(0);
-    let actual = lfp.arg(1);
+fn assert(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    expected: Value,
+    actual: Value,
+) -> Result<Value> {
     eprintln!(
         "expected:{}\nactual  :{}",
         expected.inspect(&globals.store),
@@ -2239,11 +2325,17 @@ fn instance_ty(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/rand.html]
 #[monoruby_builtin]
-fn rand(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn rand(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0_: Option<Value>,
+) -> Result<Value> {
     // Drawn from the seeded global PRNG, so `srand(n)` makes the
     // sequence repeatable (CRuby: Kernel#rand shares Random::DEFAULT).
     // `rand(nil)` is `rand`.
-    let Some(arg0) = lfp.try_arg(0).filter(|v| !v.is_nil()) else {
+    let Some(arg0) = arg0_.filter(|v| !v.is_nil()) else {
         return Ok(Value::float(globals.random_float()));
     };
     if let Some(range) = arg0.is_range() {
@@ -2365,12 +2457,19 @@ fn global_variables(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/trace_var.html]
 #[monoruby_builtin]
-fn trace_var(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    let name = gvar_trace_name(globals, lfp.arg(0))?;
+fn trace_var(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let name = gvar_trace_name(globals, arg0)?;
     let cmd: Value = if let Some(bh) = lfp.block() {
         vm.generate_proc(globals, bh, pc)?.into()
     } else {
-        match lfp.try_arg(1) {
+        match arg1 {
             Some(v) if !v.is_nil() => v,
             _ => {
                 return Err(MonorubyErr::argumenterr(
@@ -2400,10 +2499,12 @@ fn trace_var(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
 fn untrace_var(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let name = gvar_trace_name(globals, lfp.arg(0))?;
+    let name = gvar_trace_name(globals, arg0)?;
     if !globals.gvars.is_declared(name) {
         let shown = name.get_name();
         let shown = shown
@@ -2413,7 +2514,7 @@ fn untrace_var(
             "undefined global variable {shown}"
         )));
     }
-    match lfp.try_arg(1).filter(|v| !v.is_nil()) {
+    match arg1.filter(|v| !v.is_nil()) {
         None => {
             let removed = globals.gvar_traces.remove(&name).unwrap_or_default();
             Ok(Value::array_from_vec(removed))
@@ -3014,16 +3115,17 @@ fn kernel_float_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Res
 fn kernel_complex(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    #[kw(exception)] exception_: Option<Value>,
 ) -> Result<Value> {
     // `exception:` keyword is stored after the positional max (2).
-    let exception = match lfp.try_arg(2) {
+    let exception = match exception_ {
         Some(v) => bool_expected(&globals.store, "exception", v)?,
         None => true,
     };
-    let arg0 = lfp.arg(0);
-    let arg1 = lfp.try_arg(1);
 
     // nil argument -> TypeError, always raised (even with exception: false).
     if arg0.is_nil() || arg1.map_or(false, |v| v.is_nil()) {
@@ -3798,10 +3900,10 @@ fn val_to_rational(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result
 fn kernel_array(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     if arg.is_array_ty() {
         return Ok(arg);
     }
@@ -3843,13 +3945,19 @@ fn kernel_array(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/require.html]
 #[monoruby_builtin]
-fn require(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn require(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // The rubygems `kernel_require.rb` shim normally pre-converts the
     // argument with `File.path`, so a String arrives here and the
     // protocol below is a no-op — but with the shim absent (`--no-gems`
     // / the test harness) the builtin itself must run the
     // `#to_path`/`#to_str` chain.
-    let (file_name, enc) = feature_arg(vm, globals, lfp.arg(0))?;
+    let (file_name, enc) = feature_arg(vm, globals, arg0)?;
     vm.feature_encoding = Some(enc);
     let b = vm
         .require(globals, &file_name, false)
@@ -3982,12 +4090,13 @@ fn encode_ospath<'a>(
 fn require_relative(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let mut file_name: std::path::PathBuf = globals.current_source_path(vm).into();
     file_name.pop();
-    let (feature, enc) = feature_arg(vm, globals, lfp.arg(0))?;
+    let (feature, enc) = feature_arg(vm, globals, arg0)?;
     file_name.extend(&feature);
     // No extension munging here: the shared resolution appends `.rb`
     // itself, and `require_relative "x.ext"` must mean `x.ext.rb`
@@ -4006,13 +4115,20 @@ fn require_relative(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/load.html]
 #[monoruby_builtin]
-fn load_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let (file_name, enc) = load_arg(vm, globals, lfp.arg(0))?;
+fn load_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let (file_name, enc) = load_arg(vm, globals, arg0)?;
     // `wrap` is either the module to load the file into, or — for any
     // other truthy value — a fresh anonymous module (CRuby: a T_MODULE
     // is used as-is, everything else truthy means `Module.new`; note a
     // Class is *not* a T_MODULE and gets the anonymous module too).
-    let wrap_val = lfp.try_arg(1).unwrap_or_default();
+    let wrap_val = arg1.unwrap_or_default();
     let wrap = if let Some(module) = wrap_val.is_module() {
         Some(module)
     } else if wrap_val.as_bool() {
@@ -4039,10 +4155,17 @@ fn load_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/autoload.html]
 #[monoruby_builtin]
-fn autoload(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
+fn autoload(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    pc: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
     let cbase = kernel_cbase(vm, globals);
     let target = globals.store.get_module(cbase).as_val();
-    super::module::autoload_on(vm, globals, target, lfp.arg(0), lfp.arg(1), pc)
+    super::module::autoload_on(vm, globals, target, arg0, arg1, pc)
 }
 
 /// ### Kernel.#autoload?
@@ -4054,14 +4177,16 @@ fn autoload(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr)
 fn autoload_query(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     let cbase = kernel_cbase(vm, globals);
-    let Some(name) = lfp.arg(0).expect_symbol_or_existing_to_str(vm, globals)? else {
+    let Some(name) = arg0.expect_symbol_or_existing_to_str(vm, globals)? else {
         return Ok(Value::nil());
     };
-    let inherit = lfp.try_arg(1).is_none() || lfp.arg(1).as_bool();
+    let inherit = arg1.is_none() || arg1.unwrap().as_bool();
     let module = globals.store.get_module(cbase);
     super::module::autoload_query_on(globals, module, name, inherit)
 }
@@ -4216,8 +4341,14 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/system.html]
 #[monoruby_builtin]
-fn system(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut argv: Vec<Value> = lfp.arg(0).as_array().iter().copied().collect();
+fn system(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] rest_: Array,
+) -> Result<Value> {
+    let mut argv: Vec<Value> = rest_.iter().copied().collect();
     if argv.is_empty() {
         return Err(MonorubyErr::wrong_number_of_arg_min(0, 1));
     }
@@ -4319,10 +4450,11 @@ fn system(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 pub(super) fn exec(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    let args: Vec<Value> = lfp.arg(0).as_array().iter().copied().collect();
+    let args: Vec<Value> = rest.iter().copied().collect();
     let spec = crate::builtins::spawn::parse_spawn_args(vm, globals, &args)?;
     Err(crate::builtins::spawn::do_exec(vm, globals, &spec))
 }
@@ -4387,10 +4519,11 @@ pub(super) fn fork(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Byteco
 pub(super) fn spawn(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    let args: Vec<Value> = lfp.arg(0).as_array().iter().copied().collect();
+    let args: Vec<Value> = rest.iter().copied().collect();
     let spec = crate::builtins::spawn::parse_spawn_args(vm, globals, &args)?;
     let pid = crate::builtins::spawn::do_spawn(vm, globals, &spec)?;
     Ok(Value::integer(pid))
@@ -4408,11 +4541,17 @@ pub(super) fn spawn(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/=60.html]
 #[monoruby_builtin]
-fn command(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn command(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // Only a String is a command here (an Array or a Hash would be read
     // as `spawn`'s `[command, argv0]` and env forms), converted once.
     // (With its encoding, which decides what a NUL in it is.)
-    let cmd = lfp.arg(0).coerce_to_rstring(vm, globals)?.as_val();
+    let cmd = arg0.coerce_to_rstring(vm, globals)?.as_val();
     crate::scheduler::clear_last_status(vm);
     let spec = vm.with_temp_scope(|vm| {
         vm.temp_push(cmd);
@@ -4563,7 +4702,13 @@ pub(crate) fn time_interval(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/sleep.html]
 #[monoruby_builtin]
-fn sleep(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn sleep(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let now = std::time::Instant::now();
     // In a non-blocking fiber with a fiber scheduler installed, delegate to
     // the scheduler's `kernel_sleep` hook (CRuby's fiber-scheduler
@@ -4571,7 +4716,7 @@ fn sleep(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     if !vm.is_fiber_blocking()
         && let Some(scheduler) = crate::builtins::thread_fiber_scheduler(vm)
     {
-        let args: Vec<Value> = lfp.try_arg(0).into_iter().collect();
+        let args: Vec<Value> = arg0.into_iter().collect();
         vm.invoke_method_inner(
             globals,
             IdentId::get_id("kernel_sleep"),
@@ -4585,7 +4730,7 @@ fn sleep(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         return Ok(Value::integer(now.elapsed().as_secs() as i64));
     }
     // `sleep(nil)` is `sleep`.
-    sleep_thread(vm, globals, lfp.try_arg(0).filter(|v| !v.is_nil()))?;
+    sleep_thread(vm, globals, arg0.filter(|v| !v.is_nil()))?;
     Ok(Value::integer(now.elapsed().as_secs() as i64))
 }
 
@@ -4735,10 +4880,11 @@ pub(crate) fn sleep_thread(
 pub(super) fn abort(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0_: Option<Value>,
 ) -> Result<Value> {
-    let msg = if let Some(arg0) = lfp.try_arg(0) {
+    let msg = if let Some(arg0) = arg0_ {
         let s = arg0.coerce_to_str(vm, globals)?;
         // Write to the Ruby `$stderr` (which may be reassigned /
         // mocked), not the OS stderr, matching CRuby.
@@ -4788,10 +4934,11 @@ pub(super) fn abort(
 pub(super) fn exit(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0_: Option<Value>,
 ) -> Result<Value> {
-    let status = if let Some(arg0) = lfp.try_arg(0) {
+    let status = if let Some(arg0) = arg0_ {
         match arg0.unpack() {
             RV::Bool(true) => 0,
             RV::Bool(false) => 1,
@@ -4818,10 +4965,11 @@ pub(super) fn exit(
 fn exit_bang(
     _vm: &mut Executor,
     _globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0_: Option<Value>,
 ) -> Result<Value> {
-    let status = if let Some(arg0) = lfp.try_arg(0) {
+    let status = if let Some(arg0) = arg0_ {
         if let Some(i) = arg0.try_fixnum() {
             i as i32
         } else {
@@ -4843,8 +4991,16 @@ fn exit_bang(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Kernel/m/warn.html]
 #[monoruby_builtin]
-fn warn(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let message = lfp.arg(0);
+fn warn(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+    #[kw] _uplevel: Option<Value>,
+    #[kw] _category: Option<Value>,
+) -> Result<Value> {
+    let message = rest.as_val();
     // uplevel and category keyword arguments are accepted but ignored for now.
     let stderr_id = IdentId::get_id("$stderr");
     let stderr = globals.get_gvar(stderr_id).unwrap_or(Value::nil());
@@ -5239,13 +5395,15 @@ fn callee_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) 
 fn rbconfig_dependents(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let config = lfp.arg(0).expect_hash_ty(&globals.store)?;
+    let config = arg0.expect_hash_ty(&globals.store)?;
     let mut seen: std::collections::HashSet<String> = Default::default();
     let mut work: Vec<String> = vec![];
-    for k in lfp.arg(1).expect_array_ty(&globals.store)?.iter() {
+    for k in arg1.expect_array_ty(&globals.store)?.iter() {
         let k = k.expect_str(&globals.store)?.to_string();
         if seen.insert(k.clone()) {
             work.push(k);
@@ -5369,8 +5527,14 @@ fn method_frame(caller: Cfp, outer: Lfp) -> Option<Cfp> {
 /// - catch(tag = Object.new) { |tag| ... } -> object
 ///
 #[monoruby_builtin]
-fn catch_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let tag = match lfp.try_arg(0) {
+fn catch_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let tag = match arg0 {
         Some(v) => v,
         None => Value::object(OBJECT_CLASS),
     };
@@ -5411,9 +5575,15 @@ fn catch_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// - throw(tag, value = nil) -> void
 ///
 #[monoruby_builtin]
-fn throw_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let tag = lfp.arg(0);
-    let value = lfp.try_arg(1).unwrap_or(Value::nil());
+fn throw_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    tag: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let value = arg1.unwrap_or(Value::nil());
     // No active `catch` for this tag: raise a rescuable
     // `UncaughtThrowError` (< ArgumentError) rather than letting the
     // control-flow `Throw` escape uncatchably.
@@ -5450,10 +5620,16 @@ fn throw_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiddle/m/dlopen.html]
 #[monoruby_builtin]
-fn dlopen(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn dlopen(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
+) -> Result<Value> {
     // see: https://github.com/ruby/fiddle/blob/2b3747e919df5d044c835cbbb27ebf9e27df74f9/ext/fiddle/handle.c#L136
-    let arg0 = lfp.arg(0);
-    let flags = if let Some(arg1) = lfp.try_arg(1) {
+    let flags = if let Some(arg1) = arg1_ {
         match i32::try_from(arg1.coerce_to_int_i64(vm, globals)?) {
             Ok(f) => f,
             Err(_) => return Err(MonorubyErr::argumenterr("Illegale flag value.")),
@@ -5501,14 +5677,21 @@ fn dlopen(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiddle=3a=3aHandle/s/=5b=5d.html]
 #[monoruby_builtin]
-fn dlsym(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn dlsym(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0_: Value,
+    arg1_: Value,
+) -> Result<Value> {
     // see: https://github.com/ruby/fiddle/blob/2b3747e919df5d044c835cbbb27ebf9e27df74f9/ext/fiddle/handle.c#L136
-    let arg0 = if lfp.arg(0).is_nil() {
+    let arg0 = if arg0_.is_nil() {
         0
     } else {
-        lfp.arg(0).expect_integer(globals)?
+        arg0_.expect_integer(globals)?
     };
-    let arg1 = lfp.arg(1).expect_string(globals)?;
+    let arg1 = arg1_.expect_string(globals)?;
     let name = std::ffi::CString::new(arg1).unwrap();
     let handle = unsafe { libc::dlsym(arg0 as _, name.as_ptr()) };
     Ok(Value::integer(handle as usize as i64))
@@ -5520,7 +5703,16 @@ fn dlsym(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 /// - call(ptr, args) -> Integer
 ///
 #[monoruby_builtin]
-fn dlcall(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn dlcall(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+    arg3: Value,
+) -> Result<Value> {
     fn conv(store: &Store, arg: Value, ty: u32) -> Result<u64> {
         // VOID = 0
         // VOIDP = 1
@@ -5536,10 +5728,10 @@ fn dlcall(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             _ => Err(MonorubyErr::runtimeerr("not supported")),
         }
     }
-    let ptr = lfp.arg(0).expect_integer(globals)? as usize;
-    let args = lfp.arg(1).expect_array_ty(globals)?;
-    let args_type = lfp.arg(2).expect_array_ty(globals)?;
-    let ret_type = lfp.arg(3).expect_integer(globals)?;
+    let ptr = arg0.expect_integer(globals)? as usize;
+    let args = arg1.expect_array_ty(globals)?;
+    let args_type = arg2.expect_array_ty(globals)?;
+    let ret_type = arg3.expect_integer(globals)?;
     let res = match args.len() {
         0 => {
             let f: extern "C" fn() -> u64 = unsafe { transmute(ptr) };
@@ -5669,9 +5861,16 @@ fn dlcall(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 /// - malloc(size, clear) -> Integer
 ///
 #[monoruby_builtin]
-fn malloc(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let size = lfp.arg(0).expect_integer(globals)? as usize;
-    let clear = if let Some(clear) = lfp.try_arg(1) {
+fn malloc(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let size = arg0.expect_integer(globals)? as usize;
+    let clear = if let Some(clear) = arg1 {
         clear.as_bool()
     } else {
         false
@@ -5697,12 +5896,20 @@ fn malloc(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 /// - memcpyv(dst, value, size)
 ///
 #[monoruby_builtin]
-fn memcpyv(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let dest = lfp.arg(0).expect_integer(globals)? as *mut u8;
-    let value = lfp.arg(1).expect_integer(globals)?;
-    let n = lfp.arg(2).expect_integer(globals)? as usize;
+fn memcpyv(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
+) -> Result<Value> {
+    let dest = arg0.expect_integer(globals)? as *mut u8;
+    let value = arg1.expect_integer(globals)?;
+    let n = arg2.expect_integer(globals)? as usize;
     unsafe { libc::memcpy(dest as _, &value as *const i64 as _, n) };
-    Ok(lfp.arg(0))
+    Ok(arg0)
 }
 
 ///
@@ -5711,9 +5918,16 @@ fn memcpyv(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// - read_memory(ptr, length)
 ///
 #[monoruby_builtin]
-fn read_memory(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ptr = lfp.arg(0).expect_integer(globals)? as *mut u8;
-    let len = lfp.arg(1).expect_integer(globals)? as usize;
+fn read_memory(
+    _: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let ptr = arg0.expect_integer(globals)? as *mut u8;
+    let len = arg1.expect_integer(globals)? as usize;
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     let ary = Value::bytes_from_slice(slice);
     Ok(ary)
@@ -5964,8 +6178,13 @@ pub fn object_send(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/extend.html]
 #[monoruby_builtin]
-fn extend(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn extend(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     if args.len() == 0 {
         return Err(MonorubyErr::wrong_number_of_arg_min(0, 1));
     }
@@ -6000,8 +6219,14 @@ fn extend(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/is_a=3f.html]
 #[monoruby_builtin]
-fn is_a(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let class = lfp.arg(0).expect_class_or_module(&globals.store)?.id();
+fn is_a(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let class = arg0.expect_class_or_module(&globals.store)?.id();
     Ok(Value::bool(
         lfp.self_val().is_kind_of(&globals.store, class),
     ))
@@ -6274,11 +6499,16 @@ fn copy_finalizers(globals: &mut Globals, from: Value, to: Value) {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/clone.html]
 #[monoruby_builtin]
-fn clone_val(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn clone_val(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[kw(freeze)] freeze_arg: Option<Value>,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     // `freeze:` keyword (slot 0): `None` = not passed, `Some(v)` = passed
     // (including `Some(nil)`). Only nil / true / false are accepted.
-    let freeze_arg = lfp.try_arg(0);
     if let Some(v) = freeze_arg {
         if !(v.is_nil() || v == Value::bool(true) || v == Value::bool(false)) {
             return Err(MonorubyErr::argumenterr(format!(
@@ -6380,11 +6610,11 @@ fn at_exit(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 fn register_finalizer(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    obj: Value,
+    callable: Value,
 ) -> Result<Value> {
-    let obj = lfp.arg(0);
-    let callable = lfp.arg(1);
     // Immediates (Integer, Symbol, Float-flonum, nil, true, false) have
     // no stable per-object identity, so a finalizer cannot be attached.
     if obj.is_packed_value() {
@@ -6433,10 +6663,10 @@ fn register_finalizer(
 fn unregister_finalizer(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    obj: Value,
 ) -> Result<Value> {
-    let obj = lfp.arg(0);
     // CRuby refuses to mutate the finalizer set of a frozen object.
     if obj.is_frozen() {
         return Err(MonorubyErr::cant_modify_frozen(&globals.store, obj));
@@ -6453,8 +6683,14 @@ fn unregister_finalizer(
 /// raised inside a `builtins/` method attributes to the user's call
 /// site exactly like its C counterpart in CRuby.
 #[monoruby_builtin]
-fn warn_caller(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let msg = lfp.arg(0).expect_string(&globals.store)?;
+fn warn_caller(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let msg = arg0.expect_string(&globals.store)?;
     vm.ruby_warn_caller(globals, &msg)?;
     Ok(Value::nil())
 }
@@ -6467,10 +6703,13 @@ fn warn_caller(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 fn kernel_cmpint(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
 ) -> Result<Value> {
-    let ord = vm.cmpint(globals, lfp.arg(0), lfp.arg(1), lfp.arg(2))?;
+    let ord = vm.cmpint(globals, arg0, arg1, arg2)?;
     Ok(Value::integer(ord as i64))
 }
 
@@ -6482,8 +6721,10 @@ fn basic_object_cmpint_of(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    let ord = vm.cmpint(globals, lfp.self_val(), lfp.arg(0), lfp.arg(1))?;
+    let ord = vm.cmpint(globals, lfp.self_val(), arg0, arg1)?;
     Ok(Value::integer(ord as i64))
 }
 
@@ -6492,10 +6733,10 @@ fn basic_object_cmpint_of(
 fn kernel_to_int(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    val: Value,
 ) -> Result<Value> {
-    let val = lfp.arg(0);
     if val.is_integer() {
         return Ok(val);
     }
@@ -6507,10 +6748,11 @@ fn kernel_to_int(
 fn kernel_to_str(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(lfp.arg(0).coerce_to_rstring(vm, globals)?.as_val())
+    Ok(arg0.coerce_to_rstring(vm, globals)?.as_val())
 }
 
 /// `Kernel#__array_capa_check(n)`: whether an Array of `n` elements can
@@ -6522,10 +6764,11 @@ fn kernel_to_str(
 fn array_capa_check(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let n = lfp.arg(0).expect_integer(&globals.store)? as usize;
+    let n = arg0.expect_integer(&globals.store)? as usize;
     if !array_capa_available(n) {
         return Err(crate::builtins::string::no_memory_error(vm, globals));
     }
@@ -6554,10 +6797,11 @@ pub(crate) fn array_capa_available(n: usize) -> bool {
 fn kernel_check_ary(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(match lfp.arg(0).check_array_type(vm, globals)? {
+    Ok(match arg0.check_array_type(vm, globals)? {
         Some(ary) => ary.into(),
         None => Value::nil(),
     })
@@ -6568,11 +6812,11 @@ fn kernel_check_ary(
 fn kernel_check_str(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(lfp
-        .arg(0)
+    Ok(arg0
         .check_string_type(vm, globals)?
         .unwrap_or(Value::nil()))
 }
@@ -6584,11 +6828,11 @@ fn kernel_check_str(
 fn kernel_check_int(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(lfp
-        .arg(0)
+    Ok(arg0
         .check_to_int(vm, globals)?
         .unwrap_or(Value::nil()))
 }
@@ -6598,10 +6842,11 @@ fn kernel_check_int(
 fn kernel_to_hash(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(lfp.arg(0).coerce_to_hash(vm, globals)?.as_val())
+    Ok(arg0.coerce_to_hash(vm, globals)?.as_val())
 }
 
 /// `Kernel#__to_path(val)`: CRuby's `rb_get_path` without the NUL
@@ -6610,11 +6855,11 @@ fn kernel_to_hash(
 fn kernel_to_path(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(lfp
-        .arg(0)
+    Ok(arg0
         .coerce_to_path_rstring_allow_nul(vm, globals)?
         .as_val())
 }
@@ -6626,13 +6871,14 @@ fn kernel_to_path(
 fn kernel_num2dbl(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     Ok(Value::float(super::thread::num2dbl(
         vm,
         globals,
-        lfp.arg(0),
+        arg0,
     )?))
 }
 
@@ -6644,10 +6890,12 @@ fn kernel_num2dbl(
 fn kernel_rb_equal(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    Ok(Value::bool(vm.rb_equal(globals, lfp.arg(0), lfp.arg(1))?))
+    Ok(Value::bool(vm.rb_equal(globals, arg0, arg1)?))
 }
 
 /// `Kernel#__each_is_array_each`: whether `self` is an Array whose
@@ -6685,10 +6933,10 @@ fn kernel_each_is_array_each(
 fn kernel_check_funcall(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
     if args.len() < 3 {
         return Err(MonorubyErr::wrong_number_of_arg_min(args.len(), 3));
     }
@@ -6731,10 +6979,11 @@ fn kernel_undef(
 fn kernel_num2long(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(Value::integer(lfp.arg(0).num2long(vm, globals)?))
+    Ok(Value::integer(arg0.num2long(vm, globals)?))
 }
 
 /// `Kernel#__String(arg)`, the body of `Kernel#String` (`rb_String`):
@@ -6744,10 +6993,11 @@ fn kernel_num2long(
 fn kernel_string(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    rb_string(vm, globals, lfp.arg(0))
+    rb_string(vm, globals, arg0)
 }
 
 /// CRuby's `rb_String`: *arg* by `to_str` when it converts by it
@@ -6775,10 +7025,10 @@ pub(crate) fn rb_string(vm: &mut Executor, globals: &mut Globals, arg: Value) ->
 fn kernel_hash(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     if arg.is_nil() {
         return Ok(Value::hash(RubyMap::default()));
     }
@@ -6907,8 +7157,8 @@ fn initialize_copy(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    orig: Value,
 ) -> Result<Value> {
-    let orig = lfp.arg(0);
     let self_val = lfp.self_val();
     if orig.id() == self_val.id() {
         return Ok(self_val);
@@ -7017,11 +7267,18 @@ fn to_s(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/respond_to=3f.html]
 #[monoruby_builtin]
-fn respond_to(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn respond_to(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
+) -> Result<Value> {
     // A name no symbol exists for cannot be a method, so it is not interned
     // to find that out (CRuby's `rb_check_id`).
-    let name = lfp.arg(0).expect_symbol_or_existing_to_str(vm, globals)?;
-    let include_all = if let Some(arg1) = lfp.try_arg(1) {
+    let name = arg0.expect_symbol_or_existing_to_str(vm, globals)?;
+    let include_all = if let Some(arg1) = arg1_ {
         arg1.as_bool()
     } else {
         false
@@ -7044,8 +7301,8 @@ fn respond_to(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
         }
         // Only now, and only for a body that will see it, is the name
         // interned.
-        let name = lfp.arg(0).expect_symbol_or_to_str(vm, globals)?;
-        let priv_ = lfp.try_arg(1).unwrap_or(Value::nil());
+        let name = arg0.expect_symbol_or_to_str(vm, globals)?;
+        let priv_ = arg1_.unwrap_or(Value::nil());
         return vm.invoke_func_inner(
             globals,
             fid,
@@ -7352,10 +7609,11 @@ fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 fn display_inspect(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    crate::builtins::encoding::rb_inspect(vm, globals, lfp.arg(0))
+    crate::builtins::encoding::rb_inspect(vm, globals, arg0)
 }
 
 ///
@@ -7425,8 +7683,8 @@ fn hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<V
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/eql=3f.html]
 #[monoruby_builtin]
-fn eql_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(lfp.self_val().id() == lfp.arg(0).id()))
+fn eql_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, arg0: Value) -> Result<Value> {
+    Ok(Value::bool(lfp.self_val().id() == arg0.id()))
 }
 
 ///
@@ -7441,9 +7699,10 @@ fn instance_of(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let b = lfp.self_val().real_class(&globals.store).id()
-        == lfp.arg(0).expect_class_or_module(&globals.store)?.id();
+        == arg0.expect_class_or_module(&globals.store)?.id();
     Ok(Value::bool(b))
 }
 
@@ -7499,12 +7758,18 @@ fn kernel_instance_of(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/method.html]
 #[monoruby_builtin]
-fn method(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn method(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let receiver = lfp.self_val();
     // The name accepts Symbols, Strings, and #to_str convertibles; an
     // error raised by the conversion (e.g. a NoMethodError from #to_str)
     // propagates as-is.
-    let method_name = lfp.arg(0).coerce_to_symbol_or_string(vm, globals)?;
+    let method_name = arg0.coerce_to_symbol_or_string(vm, globals)?;
     let set = vm.caller_refinements(globals);
     method_object_impl(vm, globals, receiver, method_name, false, set)
 }
@@ -7525,9 +7790,10 @@ fn public_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let receiver = lfp.self_val();
-    let method_name = lfp.arg(0).coerce_to_symbol_or_string(vm, globals)?;
+    let method_name = arg0.coerce_to_symbol_or_string(vm, globals)?;
     let set = vm.caller_refinements(globals);
     method_object_impl(vm, globals, receiver, method_name, true, set)
 }
@@ -7633,9 +7899,10 @@ fn singleton_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let receiver = lfp.self_val();
-    let method_name = lfp.arg(0).expect_symbol_or_to_str(vm, globals)?;
+    let method_name = arg0.expect_symbol_or_to_str(vm, globals)?;
     // CRuby's `rb_obj_singleton_method`: only the singleton class itself
     // and the modules mixed into it count — a method the object's class
     // (or, for a class, its superclass's metaclass) provides is not a
@@ -7744,8 +8011,14 @@ fn singleton_class(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/methods.html]
 #[monoruby_builtin]
-fn methods(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+fn methods(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     Ok(Value::array_from_vec(if !inherited_too {
         let class_id = match globals.store.has_singleton(lfp.self_val()) {
             Some(module) => module.id(),
@@ -7770,8 +8043,9 @@ fn private_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     let class_id = lfp.self_val().class();
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_private_method_names_direct(class_id)
@@ -7792,8 +8066,9 @@ fn protected_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     let class_id = lfp.self_val().class();
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_protected_method_names_direct(class_id)
@@ -7818,8 +8093,9 @@ fn public_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     let class_id = lfp.self_val().class();
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_public_method_names_direct(class_id)
@@ -7840,12 +8116,13 @@ fn singleton_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let class_id = match globals.store.has_singleton_like(lfp.self_val()) {
         Some(module) => module.id(),
         None => return Ok(Value::array_empty()),
     };
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_method_names(class_id)
     } else {
@@ -8036,10 +8313,11 @@ pub(crate) fn checked_name(
 fn existing_sym(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(match checked_name(vm, globals, lfp.arg(0))? {
+    Ok(match checked_name(vm, globals, arg0)? {
         CheckedName::Id(id) => Value::symbol(id),
         CheckedName::Unknown(_) => Value::nil(),
     })
@@ -8073,10 +8351,10 @@ fn existing_sym(
 fn keyword_order(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] names: Array,
 ) -> Result<Value> {
-    let names = lfp.arg(0).as_array();
     let complete = |keys: &[Value]| names.iter().all(|name| keys.iter().any(|k| k.id() == name.id()));
     let seen = keyword_order_of_caller(vm, globals, false);
     let keys = match seen {
@@ -8246,9 +8524,15 @@ fn ivar_name_check(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/instance_variable_defined=3f.html]
 #[monoruby_builtin]
-fn iv_defined(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn iv_defined(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // A name no Symbol exists for names no variable.
-    let CheckedName::Id(id) = ivar_name_check(vm, globals, lfp.self_val(), lfp.arg(0))? else {
+    let CheckedName::Id(id) = ivar_name_check(vm, globals, lfp.self_val(), arg0)? else {
         return Ok(Value::bool(false));
     };
     let b = globals.store.get_ivar(lfp.self_val(), id).is_some();
@@ -8262,10 +8546,16 @@ fn iv_defined(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/instance_variable_set.html]
 #[monoruby_builtin]
-fn iv_set(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn iv_set(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    val: Value,
+) -> Result<Value> {
     warn_if_chilled_string(vm, globals, lfp.self_val())?;
-    let id = ivar_name_id(vm, globals, lfp.self_val(), lfp.arg(0))?;
-    let val = lfp.arg(1);
+    let id = ivar_name_id(vm, globals, lfp.self_val(), arg0)?;
     globals.store.set_ivar(lfp.self_val(), id, val)?;
     Ok(val)
 }
@@ -8277,9 +8567,15 @@ fn iv_set(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/instance_variable_get.html]
 #[monoruby_builtin]
-fn iv_get(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn iv_get(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // A name no Symbol exists for names no variable.
-    let CheckedName::Id(id) = ivar_name_check(vm, globals, lfp.self_val(), lfp.arg(0))? else {
+    let CheckedName::Id(id) = ivar_name_check(vm, globals, lfp.self_val(), arg0)? else {
         return Ok(Value::nil());
     };
     let v = globals
@@ -8312,8 +8608,14 @@ fn iv(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/remove_instance_variable.html]
 #[monoruby_builtin]
-fn iv_remove(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let id = match ivar_name_check(vm, globals, lfp.self_val(), lfp.arg(0))? {
+fn iv_remove(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let id = match ivar_name_check(vm, globals, lfp.self_val(), arg0)? {
         CheckedName::Id(id) => id,
         CheckedName::Unknown(name) => {
             // `rb_obj_remove_instance_variable`: the frozen check comes

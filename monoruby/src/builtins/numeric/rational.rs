@@ -41,15 +41,23 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         RATIONAL_CLASS,
         builtin("round", rat_round, 0).max(1).kw(&["half"]),
     );
-    globals.define_builtin_class_func(RATIONAL_CLASS, "__allocate", allocate, 2);
+    globals.define_builtin(
+        RATIONAL_CLASS,
+        builtin_sig("__allocate", ALLOCATE_SIG).class_method(),
+    );
     globals.store[RATIONAL_CLASS].clear_alloc_func();
 }
 
 /// Rational.__allocate(num, den) — internal constructor from Ruby
 #[monoruby_builtin]
-fn allocate(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let num_val = lfp.arg(0);
-    let den_val = lfp.arg(1);
+fn allocate(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    num_val: Value,
+    den_val: Value,
+) -> Result<Value> {
     let num = match num_val.unpack() {
         RV::Fixnum(i) => BigInt::from(i),
         RV::BigInt(b) => b.clone(),

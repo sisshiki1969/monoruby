@@ -6,22 +6,22 @@ use super::*;
 
 pub(super) fn init(globals: &mut Globals) {
     let main = globals.main_object;
-    globals.define_builtin_singleton(main, builtin("include", include, 0).rest());
+    globals.define_builtin_singleton(main, builtin_sig("include", INCLUDE_SIG));
     // CRuby exposes `public` / `private` (and `protected`) as
     // singleton methods of `main` that delegate to the Object class
     // — the receiver of top-level `def`. Names are coerced via
     // Symbol/String, an Array argument is accepted, and the result is
     // the original argument value (per spec parity with `Module#public`).
-    globals.define_builtin_singleton(main, builtin("public", main_public, 0).rest());
-    globals.define_builtin_singleton(main, builtin("private", main_private, 0).rest());
-    globals.define_builtin_singleton(main, builtin("using", main_using, 1));
+    globals.define_builtin_singleton(main, builtin_sig("public", MAIN_PUBLIC_SIG));
+    globals.define_builtin_singleton(main, builtin_sig("private", MAIN_PRIVATE_SIG));
+    globals.define_builtin_singleton(main, builtin_sig("using", MAIN_USING_SIG));
     // CRuby's main object responds to a private `ruby2_keywords`
     // (no-op). monoruby doesn't propagate keyword splat metadata, so
     // we register a private no-op method that swallows its args.
     let main_singleton_id = globals.store.get_singleton(main).unwrap().id();
     let func_id = globals.define_builtin(
         main_singleton_id,
-        builtin("ruby2_keywords", main_ruby2_keywords, 0).rest(),
+        builtin_sig("ruby2_keywords", MAIN_RUBY2_KEYWORDS_SIG),
     );
     globals
         .change_method_visibility_for_class(
@@ -47,8 +47,13 @@ pub(super) fn init(globals: &mut Globals) {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/include.html]
 #[monoruby_builtin]
-fn include(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn include(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     if args.len() == 0 {
         return Err(MonorubyErr::wrong_number_of_arg_min(0, 1));
     }
@@ -73,8 +78,13 @@ fn include(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 /// implicit receiver of top-level `def`). Mirrors CRuby's main-object
 /// `public` so `public :foo` at the top level reopens Object.
 #[monoruby_builtin]
-fn main_public(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0).as_array();
+fn main_public(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] arg: Array,
+) -> Result<Value> {
     let object = globals.store.object_class().as_val();
     super::module::change_visi(vm, globals, object, arg, Visibility::Public)
 }
@@ -89,8 +99,13 @@ fn main_public(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 /// private. With no argument, raises (top-level visibility-default
 /// switching is handled by the parser, not this method).
 #[monoruby_builtin]
-fn main_private(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0).as_array();
+fn main_private(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] arg: Array,
+) -> Result<Value> {
     let object = globals.store.object_class().as_val();
     super::module::change_visi(vm, globals, object, arg, Visibility::Private)
 }
@@ -105,13 +120,19 @@ fn main_private(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodeP
 /// class/module body, even when the call is routed through `main`
 /// (`MAIN.send(:using, …)` inside a `module`).
 #[monoruby_builtin]
-fn main_using(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn main_using(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     if !vm.caller_is_toplevel(globals) {
         return Err(MonorubyErr::runtimeerr(
             "main.using is permitted only at toplevel",
         ));
     }
-    let arg = super::module::expect_refinement_module(globals, lfp.arg(0))?;
+    let arg = super::module::expect_refinement_module(globals, arg0)?;
     super::module::activate(vm, globals, arg);
     Ok(lfp.self_val())
 }
@@ -127,10 +148,11 @@ fn main_using(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 fn main_ruby2_keywords(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    let names = lfp.arg(0).as_array().iter().cloned().collect::<Vec<_>>();
+    let names = rest.iter().cloned().collect::<Vec<_>>();
     super::module::ruby2_keywords_mark(vm, globals, OBJECT_CLASS, &names)
 }
 

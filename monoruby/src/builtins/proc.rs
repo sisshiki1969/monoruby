@@ -11,7 +11,7 @@ pub(super) fn init(globals: &mut Globals) {
     let proc_meta = globals.store.get_metaclass(PROC_CLASS).id();
     globals.define_builtin(
         proc_meta,
-        builtin("new", new, 0).rest().effect(Effect::CAPTURE),
+        builtin_sig("new", NEW_SIG).effect(Effect::CAPTURE),
     );
     globals.store[PROC_CLASS].clear_alloc_func();
     let call_fid = globals.define_builtin(
@@ -33,13 +33,16 @@ pub(super) fn init(globals: &mut Globals) {
     // make it answer for the user block it stands in for (#1556).
     globals.define_builtin(
         PROC_CLASS,
-        builtin("__set_arity", proc_set_arity, 1).private(),
+        builtin_sig("__set_arity", PROC_SET_ARITY_SIG).private(),
     );
     globals.define_builtin_func(PROC_CLASS, "to_proc", to_proc, 0);
     // `==` / `eql?` compare the underlying block; `eql?` is registered as
     // an alias so they share the same FuncId (ruby/spec requires
     // `instance_method(:eql?) == instance_method(:==)`).
-    globals.define_builtin(PROC_CLASS, builtin("==", proc_eq, 1).aliases(&["eql?"]));
+    globals.define_builtin(
+        PROC_CLASS,
+        builtin_sig("==", PROC_EQ_SIG).aliases(&["eql?"]),
+    );
     globals.define_builtin_func(PROC_CLASS, "hash", proc_hash, 0);
     globals.define_builtin(
         PROC_CLASS,
@@ -51,7 +54,7 @@ pub(super) fn init(globals: &mut Globals) {
     // trailing hash at the runtime level in a way that needs this marker,
     // so it's a safe no-op that returns the receiver.
     globals.define_builtin_func(PROC_CLASS, "ruby2_keywords", ruby2_keywords, 0);
-    globals.define_builtin(PROC_CLASS, builtin("curry", curry, 0).max(1));
+    globals.define_builtin(PROC_CLASS, builtin_sig("curry", CURRY_SIG));
 }
 
 /// Build a curry proc: a Proc backed by the shared native
@@ -129,9 +132,14 @@ pub(super) fn proc_arity_value(globals: &Globals, proc: &Proc) -> i64 {
 /// `FuncId` (a distinct block literal) or in their captured frame, so
 /// they compare unequal even with identical bodies and enclosing scope.
 #[monoruby_builtin]
-fn proc_eq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn proc_eq(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let other = lfp.arg(0);
     if self_val.id() == other.id() {
         return Ok(Value::bool(true));
     }
@@ -180,11 +188,17 @@ fn proc_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Proc/i/curry.html]
 #[monoruby_builtin]
-fn curry(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
+fn curry(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     let proc = Proc::new(self_val);
     let is_lambda = proc_is_lambda(globals, &proc);
-    let arity_given = lfp.try_arg(0).filter(|v| !v.is_nil());
+    let arity_given = arg0.filter(|v| !v.is_nil());
     let mut arity = match arity_given {
         Some(v) => v.coerce_to_int_i64(vm, globals)?,
         None => proc_arity_value(globals, &proc),
@@ -290,7 +304,13 @@ fn ruby2_keywords(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecod
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Proc/s/new.html]
 #[monoruby_builtin]
-fn new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
+fn new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let Some(bh) = lfp.block() else {
         return Err(MonorubyErr::create_proc_no_block());
     };
@@ -304,7 +324,7 @@ fn new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> R
     // before `initialize`, so a custom `initialize` need not `super`).
     let mut obj: Value = p.into();
     obj.change_class_fresh(class_id);
-    let args: Vec<Value> = lfp.arg(0).as_array().iter().copied().collect();
+    let args: Vec<Value> = rest.iter().copied().collect();
     let temp = vm.temp_len();
     vm.temp_push(obj);
     vm.invoke_method_inner(globals, IdentId::INITIALIZE, obj, &args, None, None)?;
@@ -765,8 +785,9 @@ fn proc_set_arity(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let arity = lfp.arg(0).coerce_to_i64(&globals.store)?;
+    let arity = arg0.coerce_to_i64(&globals.store)?;
     let mut proc = Proc::new(lfp.self_val());
     proc.set_arity_override(arity);
     Ok(lfp.self_val())

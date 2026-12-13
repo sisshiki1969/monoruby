@@ -368,7 +368,10 @@ pub(super) fn init(globals: &mut Globals) {
         classes.push((cls.id(), *num as i32));
     }
     globals.store.record_errno_classes(&classes);
-    globals.define_builtin_class_func(syscall_err_module.id(), "__strerror", syserr_strerror, 1);
+    globals.define_builtin(
+        syscall_err_module.id(),
+        builtin_sig("__strerror", SYSERR_STRERROR_SIG).class_method(),
+    );
     for (alias, canonical) in ERRNO_ALIASES {
         let target = globals
             .store
@@ -388,8 +391,14 @@ pub(super) fn init(globals: &mut Globals) {
 /// already range-checked `errno` into a C `int`.
 ///
 #[monoruby_builtin]
-fn syserr_strerror(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let text = match lfp.arg(0).try_fixnum() {
+fn syserr_strerror(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let text = match arg0.try_fixnum() {
         Some(n) => strerror(n as i32),
         None => "unknown error".to_string(),
     };

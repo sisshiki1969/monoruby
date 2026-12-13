@@ -10,42 +10,40 @@ use num::{Signed, Zero};
 
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_class_under_obj("Random").id();
+    globals.define_builtin(klass, builtin_sig("srand", RANDOM_SRAND_SIG).class_method());
+    globals.define_builtin(klass, builtin_sig("rand", RANDOM_RAND_SIG).class_method());
     globals.define_builtin(
         klass,
-        builtin("srand", random_srand, 0).max(1).class_method(),
+        builtin_sig("random_number", RANDOM_RAND_SIG).class_method(),
     );
-    globals.define_builtin(klass, builtin("rand", random_rand, 0).max(1).class_method());
-    globals.define_builtin(
-        klass,
-        builtin("random_number", random_rand, 0)
-            .max(1)
-            .class_method(),
-    );
-    globals.define_builtin_class_func(klass, "urandom", urandom, 1);
-    globals.define_builtin_class_func(klass, "bytes", random_bytes, 1);
+    globals.define_builtin(klass, builtin_sig("urandom", URANDOM_SIG).class_method());
+    globals.define_builtin(klass, builtin_sig("bytes", RANDOM_BYTES_SIG).class_method());
     globals.define_builtin_class_func(klass, "new_seed", new_seed, 0);
     globals.define_builtin(
         klass,
-        builtin("initialize", random_init_m, 0).max(1).private(),
+        builtin_sig("initialize", RANDOM_INIT_M_SIG).private(),
     );
     globals.define_builtin(
         klass,
-        builtin("initialize_copy", random_init_copy, 1).private(),
+        builtin_sig("initialize_copy", RANDOM_INIT_COPY_SIG).private(),
     );
-    globals.define_builtin(klass, builtin("rand", rand, 0).max(1));
+    globals.define_builtin(klass, builtin_sig("rand", RAND_SIG));
     // CRuby defines `Random::Formatter#random_number` in C (random.c) and the
     // stdlib `random/formatter` builds its helpers on it; binding it here on
     // the instance side (the class side is bound above) keeps the vendored
     // formatter working for `Random.new.alphanumeric` etc. The Formatter
     // module wiring itself lives in `builtins/random.rb`.
-    globals.define_builtin(klass, builtin("random_number", rand, 0).max(1));
-    globals.define_builtin_func(klass, "bytes", instance_bytes, 1);
+    globals.define_builtin(klass, builtin_sig("random_number", RAND_SIG));
+    globals.define_builtin(klass, builtin_sig("bytes", INSTANCE_BYTES_SIG));
     globals.define_builtin_func(klass, "seed", inst_seed, 0);
     globals.define_builtin(klass, builtin("state", inst_state, 0).private());
-    globals.define_builtin_func(klass, "==", inst_eq, 1);
+    globals.define_builtin(klass, builtin_sig("==", INST_EQ_SIG));
     // CRuby keeps both halves of the Marshal protocol private on Random.
     globals.define_builtin(klass, builtin("marshal_dump", marshal_dump, 0).private());
-    globals.define_builtin(klass, builtin("marshal_load", marshal_load, 1).private());
+    globals.define_builtin(
+        klass,
+        builtin_sig("marshal_load", MARSHAL_LOAD_SIG).private(),
+    );
 }
 
 /// The number of words in the Mersenne-Twister state table. CRuby's
@@ -92,9 +90,9 @@ fn marshal_load(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    let arg = lfp.arg(0);
     let ary = arg
         .try_array_ty()
         .ok_or_else(|| MonorubyErr::typeerr("marshaled random data is not an Array"))?;
@@ -322,9 +320,10 @@ fn random_init_m(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    let seed = match lfp.try_arg(0) {
+    let seed = match arg0 {
         None => random_seed_value(),
         Some(v) => coerce_seed(vm, globals, v)?,
     };
@@ -353,9 +352,9 @@ fn random_init_copy(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    src: Value,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    let src = lfp.arg(0);
     let (mt, cnt) = load_mt(globals, src);
     globals
         .store
@@ -393,9 +392,14 @@ fn inst_state(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// Two `Random`s are equal iff they would produce the same subsequent
 /// sequence (same seed and same number of values drawn).
 #[monoruby_builtin]
-fn inst_eq(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn inst_eq(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
-    let other = lfp.arg(0);
     if self_.class() != other.class() {
         return Ok(Value::bool(false));
     }
@@ -415,13 +419,14 @@ fn inst_eq(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 fn random_srand(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     // The previous seed is echoed back *exactly* as given (a Bignum seed
     // returns that Bignum), so the reported value is kept as a Value.
     let old_seed = globals.random_seed_value();
-    let arg = match lfp.try_arg(0) {
+    let arg = match arg0 {
         None => {
             globals.random_init(None);
             return Ok(old_seed);
@@ -469,12 +474,13 @@ fn random_srand(
 fn random_rand(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     // Same argument handling as `Random#rand`, drawn from the global
     // PRNG (CRuby: `Random.rand` is `Random::DEFAULT.rand`).
-    let req = prepare_rand(vm, globals, lfp.try_arg(0))?;
+    let req = prepare_rand(vm, globals, arg0)?;
     Ok(globals.random_with_mt(|mt, c| draw_rand(mt, c, req)))
 }
 
@@ -487,11 +493,17 @@ fn random_rand(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Random/i/rand.html]
 #[monoruby_builtin]
-fn rand(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn rand(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     // Argument coercion may run Ruby code; it happens before the
     // generator's buffer is borrowed for the draw.
-    let req = prepare_rand(vm, globals, lfp.try_arg(0))?;
+    let req = prepare_rand(vm, globals, arg0)?;
     with_mt_in_place(globals, self_, |mt, c| draw_rand(mt, c, req))
 }
 
@@ -696,10 +708,11 @@ impl IntSpan {
 fn random_bytes(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    random_bytes_inner(vm, globals, lfp.arg(0))
+    random_bytes_inner(vm, globals, arg0)
 }
 
 ///
@@ -716,9 +729,10 @@ fn instance_bytes(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
-    let size = bytes_size(vm, globals, lfp.arg(0))?;
+    let size = bytes_size(vm, globals, arg0)?;
     // ceil(size/4) 32-bit words are consumed (a trailing partial word
     // still draws a full u32, matching CRuby).
     let words = size.div_ceil(4) as u64;
@@ -758,13 +772,19 @@ fn new_seed(_vm: &mut Executor, _globals: &mut Globals, _lfp: Lfp, _: BytecodePt
 ///
 /// - urandom(size) -> String
 #[monoruby_builtin]
-fn urandom(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn urandom(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // CRuby reads this one with NUM2ULONG (`random_raw_seed`), so a Bignum
     // is named after `unsigned long` and a Float is range-checked rather
     // than converted with `to_int`; a value that fits an `unsigned long`
     // but not a `long` is a negative size, which `rb_str_new` rejects
     // like `-1`.
-    match lfp.arg(0).unpack() {
+    match arg0.unpack() {
         RV::BigInt(b) if b.bits() > 64 => Err(MonorubyErr::rangeerr(
             "bignum too big to convert into 'unsigned long'",
         )),
@@ -780,7 +800,7 @@ fn urandom(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         RV::Float(f) if f >= 9223372036854775808.0 => Err(MonorubyErr::argumenterr(
             "negative string size (or size too big)",
         )),
-        _ => random_bytes_inner(vm, globals, lfp.arg(0)),
+        _ => random_bytes_inner(vm, globals, arg0),
     }
 }
 

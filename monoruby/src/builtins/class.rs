@@ -136,7 +136,7 @@ pub(super) fn init(globals: &mut Globals) {
     // class methods
     globals.define_builtin(
         CLASS_CLASS,
-        builtin("new", class_new, 0).max(1).class_method(),
+        builtin_sig("new", CLASS_NEW_SIG).class_method(),
     );
 
     // instance methods. The default `Class#allocate` consults the receiver
@@ -194,7 +194,7 @@ pub(super) fn init(globals: &mut Globals) {
     // Class.allocate creates an "uninitialized" class (no superclass, no name).
     globals.define_builtin(
         CLASS_CLASS,
-        builtin("initialize", class_initialize, 0).max(1).private(),
+        builtin_sig("initialize", CLASS_INITIALIZE_SIG).private(),
     );
     // hook method (no-op by default, overridden by startup.rb)
     globals.define_builtin(
@@ -231,8 +231,14 @@ fn class_noop_hook(_: &mut Executor, _: &mut Globals, _lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Class/s/new.html]
 #[monoruby_builtin]
-fn class_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let superclass = if let Some(arg) = lfp.try_arg(0) {
+fn class_new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let superclass = if let Some(arg) = arg0 {
         Some(expect_class_for_superclass(arg, globals)?)
     } else {
         None
@@ -318,6 +324,7 @@ fn class_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let mut self_module = lfp.self_val().as_class();
     let class_id = self_module.id();
@@ -325,7 +332,7 @@ fn class_initialize(
     if info.get_name().is_some() || self_module.superclass().is_some() {
         return Err(MonorubyErr::typeerr("already initialized class"));
     }
-    let superclass = if let Some(arg) = lfp.try_arg(0) {
+    let superclass = if let Some(arg) = arg0 {
         let sc = expect_class_for_superclass(arg, globals)?;
         if sc.id() == CLASS_CLASS {
             return Err(MonorubyErr::typeerr("can't make subclass of Class"));

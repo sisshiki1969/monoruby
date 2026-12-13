@@ -218,27 +218,19 @@ pub(super) fn init(globals: &mut Globals) {
     // Kernel implementations; CRuby exposes both names.
     globals.define_builtin(
         klass,
-        builtin("exit", crate::builtins::kernel::exit, 0)
-            .max(1)
-            .module_function(),
+        builtin_sig("exit", crate::builtins::kernel::EXIT_SIG).module_function(),
     );
     globals.define_builtin(
         klass,
-        builtin("abort", crate::builtins::kernel::abort, 0)
-            .max(1)
-            .module_function(),
+        builtin_sig("abort", crate::builtins::kernel::ABORT_SIG).module_function(),
     );
     globals.define_builtin(
         klass,
-        builtin("exec", crate::builtins::kernel::exec, 0)
-            .rest()
-            .module_function(),
+        builtin_sig("exec", crate::builtins::kernel::EXEC_SIG).module_function(),
     );
     globals.define_builtin(
         klass,
-        builtin("spawn", crate::builtins::kernel::spawn, 0)
-            .rest()
-            .module_function(),
+        builtin_sig("spawn", crate::builtins::kernel::SPAWN_SIG).module_function(),
     );
 
     // Process::Status class — methods defined in Ruby (startup.rb)

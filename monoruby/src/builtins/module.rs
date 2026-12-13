@@ -33,41 +33,39 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(MODULE_CLASS, "nesting", module_nesting, 0);
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("constants", module_class_constants, 0)
-            .max(1)
-            .class_method(),
+        builtin_sig("constants", MODULE_CLASS_CONSTANTS_SIG).class_method(),
     );
 
     // instance methods
     // Two modules are equal only when they are the same object.
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("==", eq, 1).inline(inline_gen2!(super::symbol::symbol_eq)),
+        builtin_sig("==", EQ_SIG).inline(inline_gen2!(super::symbol::symbol_eq)),
     );
-    globals.define_builtin_func(MODULE_CLASS, "===", teq, 1);
-    globals.define_builtin_func(MODULE_CLASS, "<", lt, 1);
-    globals.define_builtin_func(MODULE_CLASS, ">", gt, 1);
-    globals.define_builtin_func(MODULE_CLASS, "<=", le, 1);
-    globals.define_builtin_func(MODULE_CLASS, ">=", ge, 1);
+    globals.define_builtin(MODULE_CLASS, builtin_sig("===", TEQ_SIG));
+    globals.define_builtin(MODULE_CLASS, builtin_sig("<", LT_SIG));
+    globals.define_builtin(MODULE_CLASS, builtin_sig(">", GT_SIG));
+    globals.define_builtin(MODULE_CLASS, builtin_sig("<=", LE_SIG));
+    globals.define_builtin(MODULE_CLASS, builtin_sig(">=", GE_SIG));
     globals.define_builtin_func(MODULE_CLASS, "singleton_class?", singleton_class_, 0);
-    globals.define_builtin_func(MODULE_CLASS, "alias_method", alias_method, 2);
+    globals.define_builtin(MODULE_CLASS, builtin_sig("alias_method", ALIAS_METHOD_SIG));
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("__define_twin", define_twin, 2).private(),
+        builtin_sig("__define_twin", DEFINE_TWIN_SIG).private(),
     );
     globals.define_builtin(
         MODULE_CLASS,
         builtin("__block_arity", block_arity, 3).private(),
     );
-    globals.define_builtin(MODULE_CLASS, builtin("attr", attr, 0).rest());
+    globals.define_builtin(MODULE_CLASS, builtin_sig("attr", ATTR_SIG));
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("attr_accessor", attr_accessor, 0).rest(),
+        builtin_sig("attr_accessor", ATTR_ACCESSOR_SIG),
     );
-    globals.define_builtin(MODULE_CLASS, builtin("attr_reader", attr_reader, 0).rest());
-    globals.define_builtin(MODULE_CLASS, builtin("attr_writer", attr_writer, 0).rest());
-    globals.define_builtin_func(MODULE_CLASS, "autoload", autoload, 2);
-    globals.define_builtin(MODULE_CLASS, builtin("autoload?", autoload_query, 1).max(2));
+    globals.define_builtin(MODULE_CLASS, builtin_sig("attr_reader", ATTR_READER_SIG));
+    globals.define_builtin(MODULE_CLASS, builtin_sig("attr_writer", ATTR_WRITER_SIG));
+    globals.define_builtin(MODULE_CLASS, builtin_sig("autoload", AUTOLOAD_SIG));
+    globals.define_builtin(MODULE_CLASS, builtin_sig("autoload?", AUTOLOAD_QUERY_SIG));
     // Registered as a rest-arg builtin so that the dispatch layer
     // doesn't pre-format the arity error with monoruby's default
     // "expected 0..3"; the function does its own arity check below
@@ -94,17 +92,20 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("const_defined?", const_defined, 1).max(2),
     );
     globals.define_builtin(MODULE_CLASS, builtin("const_get", const_get, 1).max(2));
-    globals.define_builtin_func(MODULE_CLASS, "const_missing", const_missing, 1);
-    globals.define_builtin_func(MODULE_CLASS, "const_set", const_set, 2);
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("remove_const", remove_const, 1).private(),
+        builtin_sig("const_missing", CONST_MISSING_SIG),
+    );
+    globals.define_builtin(MODULE_CLASS, builtin_sig("const_set", CONST_SET_SIG));
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("remove_const", REMOVE_CONST_SIG).private(),
     );
     globals.define_builtin(
         MODULE_CLASS,
         builtin("const_source_location", const_source_location, 1).max(2),
     );
-    globals.define_builtin(MODULE_CLASS, builtin("constants", constants, 0).max(1));
+    globals.define_builtin(MODULE_CLASS, builtin_sig("constants", CONSTANTS_SIG));
     globals.define_builtin(
         MODULE_CLASS,
         builtin("define_method", define_method, 1)
@@ -113,33 +114,33 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("instance_methods", instance_methods, 0).max(1),
+        builtin_sig("instance_methods", INSTANCE_METHODS_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("private_instance_methods", private_instance_methods, 0).max(1),
+        builtin_sig("private_instance_methods", PRIVATE_INSTANCE_METHODS_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("protected_instance_methods", protected_instance_methods, 0).max(1),
+        builtin_sig("protected_instance_methods", PROTECTED_INSTANCE_METHODS_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("public_instance_methods", public_instance_methods, 0).max(1),
+        builtin_sig("public_instance_methods", PUBLIC_INSTANCE_METHODS_SIG),
     );
-    globals.define_builtin(MODULE_CLASS, builtin("include", include, 0).rest());
+    globals.define_builtin(MODULE_CLASS, builtin_sig("include", INCLUDE_SIG));
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("append_features", append_features, 1).private(),
+        builtin_sig("append_features", APPEND_FEATURES_SIG).private(),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("extend_object", extend_object, 1).private(),
+        builtin_sig("extend_object", EXTEND_OBJECT_SIG).private(),
     );
-    globals.define_builtin(MODULE_CLASS, builtin("prepend", prepend, 0).rest());
+    globals.define_builtin(MODULE_CLASS, builtin_sig("prepend", PREPEND_SIG));
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("prepend_features", prepend_features, 1).private(),
+        builtin_sig("prepend_features", PREPEND_FEATURES_SIG).private(),
     );
     globals.define_builtin_func(
         MODULE_CLASS,
@@ -147,23 +148,21 @@ pub(super) fn init(globals: &mut Globals) {
         undefined_instance_methods,
         0,
     );
-    globals.define_builtin_func(MODULE_CLASS, "instance_method", instance_method, 1);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("instance_method", INSTANCE_METHOD_SIG),
+    );
     // `public_instance_method` is identical to `instance_method` except it
     // raises NameError when the resolved method is private or protected.
-    globals.define_builtin_func(
+    globals.define_builtin(
         MODULE_CLASS,
-        "public_instance_method",
-        public_instance_method,
-        1,
+        builtin_sig("public_instance_method", PUBLIC_INSTANCE_METHOD_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("remove_method", remove_method, 0).rest(),
+        builtin_sig("remove_method", REMOVE_METHOD_SIG),
     );
-    globals.define_builtin(
-        MODULE_CLASS,
-        builtin("undef_method", undef_method, 0).rest(),
-    );
+    globals.define_builtin(MODULE_CLASS, builtin_sig("undef_method", UNDEF_METHOD_SIG));
     globals.define_builtin(
         MODULE_CLASS,
         builtin("method_defined?", method_defined, 1).max(2),
@@ -182,29 +181,31 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("private_class_method", private_class_method, 0).rest(),
+        builtin_sig("private_class_method", PRIVATE_CLASS_METHOD_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("public_class_method", public_class_method, 0).rest(),
-    );
-    globals.define_builtin_func(MODULE_CLASS, "class_variable_set", class_variable_set, 2);
-    globals.define_builtin_func(MODULE_CLASS, "class_variable_get", class_variable_get, 1);
-    globals.define_builtin_func(
-        MODULE_CLASS,
-        "class_variable_defined?",
-        class_variable_defined,
-        1,
-    );
-    globals.define_builtin_func(
-        MODULE_CLASS,
-        "remove_class_variable",
-        remove_class_variable,
-        1,
+        builtin_sig("public_class_method", PUBLIC_CLASS_METHOD_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("class_variables", class_variables, 0).max(1),
+        builtin_sig("class_variable_set", CLASS_VARIABLE_SET_SIG),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("class_variable_get", CLASS_VARIABLE_GET_SIG),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("class_variable_defined?", CLASS_VARIABLE_DEFINED_SIG),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("remove_class_variable", REMOVE_CLASS_VARIABLE_SIG),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("class_variables", CLASS_VARIABLES_SIG),
     );
     globals.define_builtin_func(MODULE_CLASS, "included_modules", included_modules, 0);
     globals.define_builtin(
@@ -217,36 +218,32 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("deprecate_constant", deprecate_constant, 0).rest(),
+        builtin_sig("deprecate_constant", DEPRECATE_CONSTANT_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("ruby2_keywords", ruby2_keywords, 0)
-            .rest()
-            .private(),
+        builtin_sig("ruby2_keywords", RUBY2_KEYWORDS_SIG).private(),
     );
     globals.define_builtin_func(MODULE_CLASS, "to_s", tos, 0);
     globals.define_builtin_alias(MODULE_CLASS, "inspect", "to_s");
     globals.define_builtin_func(MODULE_CLASS, "name", name, 0);
-    globals.define_builtin_func(MODULE_CLASS, "set_temporary_name", set_temporary_name, 1);
+    globals.define_builtin(
+        MODULE_CLASS,
+        builtin_sig("set_temporary_name", SET_TEMPORARY_NAME_SIG),
+    );
     // private methods
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("module_function", module_function, 0)
-            .rest()
-            .private(),
+        builtin_sig("module_function", MODULE_FUNCTION_SIG).private(),
     );
+    globals.define_builtin(MODULE_CLASS, builtin_sig("private", PRIVATE_SIG).private());
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("private", private, 0).rest().private(),
+        builtin_sig("protected", PROTECTED_SIG).private(),
     );
-    globals.define_builtin(
-        MODULE_CLASS,
-        builtin("protected", protected, 0).rest().private(),
-    );
-    globals.define_builtin(MODULE_CLASS, builtin("public", public, 0).rest().private());
-    globals.define_builtin(MODULE_CLASS, builtin("using", using, 1).private());
-    globals.define_builtin(MODULE_CLASS, builtin("refine", refine, 1).private());
+    globals.define_builtin(MODULE_CLASS, builtin_sig("public", PUBLIC_SIG).private());
+    globals.define_builtin(MODULE_CLASS, builtin_sig("using", USING_SIG).private());
+    globals.define_builtin(MODULE_CLASS, builtin_sig("refine", REFINE_SIG).private());
     globals.define_builtin_func(MODULE_CLASS, "refinements", refinements, 0);
     globals.define_builtin_class_func(MODULE_CLASS, "used_refinements", used_refinements, 0);
     globals.define_builtin_class_func(MODULE_CLASS, "used_modules", used_modules, 0);
@@ -280,7 +277,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         REFINEMENT_CLASS,
-        builtin("import_methods", import_methods, 0).rest(),
+        builtin_sig("import_methods", IMPORT_METHODS_SIG),
     );
     // hook methods (no-op by default, overridden by startup.rb)
     globals.define_builtin(
@@ -425,8 +422,9 @@ fn module_nesting(
 fn module_class_constants(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     // No-arg: return toplevel (`Object`) constants — CRuby's
     // `Module.constants` returns the constants visible from the
@@ -437,9 +435,9 @@ fn module_class_constants(
     // the `Module` class itself (`Module.constants(true)` walks the
     // ancestor chain, `(false)` returns direct constants only). The
     // ruby/spec exercises both forms.
-    let names = if lfp.try_arg(0).is_none() {
+    let names = if arg0.is_none() {
         globals.store.get_constant_names(OBJECT_CLASS)
-    } else if lfp.arg(0).as_bool() {
+    } else if arg0.unwrap().as_bool() {
         let class = globals.store[MODULE_CLASS].get_module();
         globals.store.get_constant_names_inherit(class)
     } else {
@@ -456,8 +454,14 @@ fn module_class_constants(
 ///
 /// []
 #[monoruby_builtin]
-fn eq(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rhs = match lfp.arg(0).is_class_or_module() {
+fn eq(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rhs = match arg0.is_class_or_module() {
         Some(class) => class.id(),
         None => return Ok(Value::bool(false)),
     };
@@ -492,8 +496,14 @@ fn less_than_or_equal(lhs: Module, rhs: Module) -> Value {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/=3c.html]
 #[monoruby_builtin]
-fn lt(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rhs = lfp.arg(0).expect_class_or_module(&globals.store)?;
+fn lt(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rhs = arg0.expect_class_or_module(&globals.store)?;
     let lhs = lfp.self_val().as_class();
     Ok(less_than(lhs, rhs))
 }
@@ -505,8 +515,14 @@ fn lt(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/=3e.html]
 #[monoruby_builtin]
-fn gt(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rhs = lfp.arg(0).expect_class_or_module(&globals.store)?;
+fn gt(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rhs = arg0.expect_class_or_module(&globals.store)?;
     let lhs = lfp.self_val().as_class();
     Ok(less_than(rhs, lhs))
 }
@@ -518,8 +534,14 @@ fn gt(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/=3c=3d.html]
 #[monoruby_builtin]
-fn le(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rhs = lfp.arg(0).expect_class_or_module(&globals.store)?;
+fn le(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rhs = arg0.expect_class_or_module(&globals.store)?;
     let lhs = lfp.self_val().as_class();
     Ok(less_than_or_equal(lhs, rhs))
 }
@@ -531,8 +553,14 @@ fn le(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/=3e=3d.html]
 #[monoruby_builtin]
-fn ge(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rhs = lfp.arg(0).expect_class_or_module(&globals.store)?;
+fn ge(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let rhs = arg0.expect_class_or_module(&globals.store)?;
     let lhs = lfp.self_val().as_class();
     if lhs.id() == rhs.id() {
         Ok(Value::bool(true))
@@ -565,9 +593,15 @@ fn singleton_class_(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/=3d=3d=3d.html]
 #[monoruby_builtin]
-fn teq(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn teq(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let class = lfp.self_val().as_class_id();
-    Ok(Value::bool(lfp.arg(0).is_kind_of(&globals.store, class)))
+    Ok(Value::bool(arg0.is_kind_of(&globals.store, class)))
 }
 
 ///
@@ -587,10 +621,12 @@ fn define_twin(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let new_name = lfp.arg(0).expect_symbol_or_string(&globals.store)?;
-    let old_name = lfp.arg(1).expect_symbol_or_string(&globals.store)?;
+    let new_name = arg0.expect_symbol_or_string(&globals.store)?;
+    let old_name = arg1.expect_symbol_or_string(&globals.store)?;
     vm.define_alias(globals, class_id, new_name, old_name, true)?;
     Ok(Value::symbol(new_name))
 }
@@ -650,12 +686,14 @@ fn alias_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     let class_id = self_val.as_class_id();
     globals.store.class_modify_check(class_id)?;
-    let new_name = lfp.arg(0).coerce_to_symbol_or_string(vm, globals)?;
-    let old_name = existing_method_name(vm, globals, class_id, lfp.arg(1))?;
+    let new_name = arg0.coerce_to_symbol_or_string(vm, globals)?;
+    let old_name = existing_method_name(vm, globals, class_id, arg1)?;
     vm.alias_method_for_class(globals, class_id, new_name, old_name)?;
     Ok(Value::symbol(new_name))
 }
@@ -673,10 +711,15 @@ fn alias_method(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/attr.html]
 #[monoruby_builtin]
-fn attr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn attr(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     let visi = scope_visibility_for(vm, globals, class_id);
-    let args = lfp.arg(0).as_array();
     let mut ary = Array::new_empty();
     // Root the fresh result Array: the warning and the
     // `#to_str`/`#to_sym` coercions below re-enter Ruby while it lives
@@ -743,6 +786,7 @@ fn attr_accessor(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     let visi = scope_visibility_for(vm, globals, class_id);
@@ -752,7 +796,7 @@ fn attr_accessor(
     // duration or a collection there frees it out from under us.
     vm.with_temp_scope(|vm| {
         vm.temp_array_new(None);
-        for v in lfp.arg(0).as_array().iter() {
+        for v in rest.iter() {
             let arg_name = attr_name_id(vm, globals, lfp.self_val(), *v)?;
             let method_name = vm.define_attr_reader(globals, class_id, arg_name, visi)?;
             vm.temp_array_push(Value::symbol(method_name));
@@ -775,6 +819,7 @@ fn attr_reader(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     let visi = scope_visibility_for(vm, globals, class_id);
@@ -782,7 +827,7 @@ fn attr_reader(
     // method_added hook.
     vm.with_temp_scope(|vm| {
         vm.temp_array_new(None);
-        for v in lfp.arg(0).as_array().iter() {
+        for v in rest.iter() {
             let arg_name = attr_name_id(vm, globals, lfp.self_val(), *v)?;
             let method_name = vm.define_attr_reader(globals, class_id, arg_name, visi)?;
             vm.temp_array_push(Value::symbol(method_name));
@@ -803,6 +848,7 @@ fn attr_writer(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     let visi = scope_visibility_for(vm, globals, class_id);
@@ -810,7 +856,7 @@ fn attr_writer(
     // method_added hook.
     vm.with_temp_scope(|vm| {
         vm.temp_array_new(None);
-        for v in lfp.arg(0).as_array().iter() {
+        for v in rest.iter() {
             let arg_name = attr_name_id(vm, globals, lfp.self_val(), *v)?;
             let method_name = vm.define_attr_writer(globals, class_id, arg_name, visi)?;
             vm.temp_array_push(Value::symbol(method_name));
@@ -826,8 +872,15 @@ fn attr_writer(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/autoload.html]
 #[monoruby_builtin]
-fn autoload(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    autoload_on(vm, globals, lfp.self_val(), lfp.arg(0), lfp.arg(1), pc)
+fn autoload(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    autoload_on(vm, globals, lfp.self_val(), arg0, arg1, pc)
 }
 
 /// `rb_str_quote_unprintable`: *s* as it is when it is printable and
@@ -979,13 +1032,15 @@ fn autoload_query(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     // No symbol for the name means no autoload is registered under it;
     // answer without interning (a query must not grow the symbol table).
-    let Some(name) = lfp.arg(0).expect_symbol_or_existing_to_str(vm, globals)? else {
+    let Some(name) = arg0.expect_symbol_or_existing_to_str(vm, globals)? else {
         return Ok(Value::nil());
     };
-    let inherit = lfp.try_arg(1).is_none() || lfp.arg(1).as_bool();
+    let inherit = arg1.is_none() || arg1.unwrap().as_bool();
     autoload_query_on(globals, lfp.self_val().as_class(), name, inherit)
 }
 
@@ -1457,9 +1512,9 @@ fn const_missing(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    name: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let name = lfp.arg(0);
     let prefix = if self_val.as_class_id() == OBJECT_CLASS {
         String::new()
     } else {
@@ -2142,6 +2197,8 @@ fn const_set(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Value,
+    val: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
@@ -2149,13 +2206,12 @@ fn const_set(
         vm,
         globals,
         self_val,
-        lfp.arg(0),
+        arg0,
         is_const_name_bytes,
         "wrong constant name ",
         "",
     )?;
     let module = self_val.as_class().id();
-    let val = lfp.arg(1);
     // Warn when overwriting an existing same-name constant on the
     // receiver, matching CRuby's redefinition warning.
     let location = vm.nearest_caller_location(&globals.store);
@@ -2339,12 +2395,13 @@ fn remove_const(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let name = crate::builtins::kernel::setter_name_check(
         vm,
         globals,
         lfp.self_val(),
-        lfp.arg(0),
+        arg0,
         is_const_name_bytes,
         "'",
         "' is not allowed as a constant variable name",
@@ -2392,9 +2449,15 @@ fn remove_const(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/constants.html]
 #[monoruby_builtin]
-fn constants(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn constants(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let class = lfp.self_val().expect_class_or_module(&globals.store)?;
-    let v = if lfp.try_arg(0).is_none() || lfp.arg(0).as_bool() {
+    let v = if arg0.is_none() || arg0.unwrap().as_bool() {
         globals.store.get_constant_names_inherit(class)
     } else {
         globals.store.get_constant_names(class.id())
@@ -2765,9 +2828,10 @@ fn instance_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     // On a *refinement*, the list is the refined class's plus whatever
     // the refine block has defined so far: inside `refine Array do … end`
     // `instance_methods` answers as `Array.instance_methods` does
@@ -2823,9 +2887,10 @@ fn private_instance_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_private_method_names(class_id)
     } else {
@@ -2845,9 +2910,10 @@ fn protected_instance_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     Ok(Value::array_from_vec(if !inherited_too {
         globals.store.get_protected_method_names(class_id)
     } else {
@@ -2867,9 +2933,10 @@ fn public_instance_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let inherited_too = lfp.try_arg(0).is_none() || lfp.arg(0).as_bool();
+    let inherited_too = arg0.is_none() || arg0.unwrap().as_bool();
     // CRuby distinguishes `public_instance_methods` (public only) from
     // `instance_methods` (public + protected). The shared helpers
     // `get_method_names` / `get_method_names_inherit` cover the
@@ -2888,8 +2955,13 @@ fn public_instance_methods(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/include.html]
 #[monoruby_builtin]
-fn include(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn include(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     if args.len() == 0 {
         return Err(MonorubyErr::wrong_number_of_arg_min(0, 1));
     }
@@ -2915,9 +2987,10 @@ fn append_features(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     require_module_receiver(globals, lfp.self_val(), "append_features")?;
-    let mut base = lfp.arg(0).expect_class_or_module(&globals.store)?;
+    let mut base = arg0.expect_class_or_module(&globals.store)?;
     globals.store.class_modify_check(base.id())?;
     let include_module = lfp.self_val().expect_module(globals)?;
     base.include_module(include_module)?;
@@ -2942,9 +3015,9 @@ fn extend_object(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    obj: Value,
 ) -> Result<Value> {
     require_module_receiver(globals, lfp.self_val(), "extend_object")?;
-    let obj = lfp.arg(0);
     // CRuby's `rb_extend_object` is `rb_include_module(rb_singleton_class(obj), mod)`,
     // and the frozen check is the include's, on that class. So an
     // Integer, a Float, a Symbol or a pooled String fails first, with the
@@ -2994,8 +3067,13 @@ fn extend_object(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/prepend.html]
 #[monoruby_builtin]
-fn prepend(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn prepend(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     if args.len() == 0 {
         return Err(MonorubyErr::wrong_number_of_arg_min(0, 1));
     }
@@ -3113,9 +3191,10 @@ fn prepend_features(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     require_module_receiver(globals, lfp.self_val(), "prepend_features")?;
-    let mut base = lfp.arg(0).expect_class_or_module(&globals.store)?;
+    let mut base = arg0.expect_class_or_module(&globals.store)?;
     globals.store.class_modify_check(base.id())?;
     let prepend_module = lfp.self_val().as_class();
     base.prepend_module(prepend_module)?;
@@ -3164,9 +3243,10 @@ fn instance_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let klass = lfp.self_val().as_class();
-    let method_name = existing_method_name(vm, globals, klass.id(), lfp.arg(0))?;
+    let method_name = existing_method_name(vm, globals, klass.id(), arg0)?;
     let set = vm.caller_refinements(globals);
     let (func_id, _, owner) = globals
         .store
@@ -3191,9 +3271,10 @@ fn public_instance_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let klass = lfp.self_val().as_class();
-    let method_name = existing_method_name(vm, globals, klass.id(), lfp.arg(0))?;
+    let method_name = existing_method_name(vm, globals, klass.id(), arg0)?;
     let (func_id, visibility, owner) = globals
         .store
         .find_instance_method(klass.id(), method_name, RefinementSetId::EMPTY)
@@ -3233,10 +3314,10 @@ fn undef_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] names: Array,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     let class_id = self_val.as_class_id();
-    let names = lfp.arg(0).as_array();
     // Coerce all names *before* the frozen check so that a non-name
     // argument raises TypeError (not FrozenError) on a frozen receiver,
     // matching CRuby's error precedence and the
@@ -3270,10 +3351,10 @@ fn remove_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] names: Array,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     let class_id = self_val.as_class_id();
-    let names = lfp.arg(0).as_array();
     let resolved: Vec<IdentId> = names
         .iter()
         .map(|n| match checked_name(vm, globals, *n)? {
@@ -3403,9 +3484,9 @@ fn private_class_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] arg: Array,
 ) -> Result<Value> {
     let singleton = globals.store.get_singleton(lfp.self_val())?;
-    let arg = lfp.arg(0).as_array();
     let (_, names) = extract_names(globals, singleton.id(), arg)?;
     globals.change_method_visibility_for_class(singleton.id(), &names, Visibility::Private)?;
     Ok(lfp.self_val())
@@ -3425,9 +3506,9 @@ fn public_class_method(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] arg: Array,
 ) -> Result<Value> {
     let singleton = globals.store.get_singleton(lfp.self_val())?;
-    let arg = lfp.arg(0).as_array();
     let (_, names) = extract_names(globals, singleton.id(), arg)?;
     globals.change_method_visibility_for_class(singleton.id(), &names, Visibility::Public)?;
     Ok(lfp.self_val())
@@ -3557,12 +3638,13 @@ fn class_variable_set(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    val: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
     let class_id = self_val.as_class_id();
-    let name = coerce_to_class_var_name(vm, globals, lfp.self_val(), lfp.arg(0))?;
-    let val = lfp.arg(1);
+    let name = coerce_to_class_var_name(vm, globals, lfp.self_val(), arg0)?;
     // A class variable is shared with ancestors: if a superclass already
     // defines it, update *that* definition instead of shadowing a fresh copy
     // on the receiver (CRuby's `rb_cvar_set` walks to the defining class).
@@ -3590,9 +3672,10 @@ fn class_variable_get(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let name = match class_var_name_check(vm, globals, lfp.self_val(), lfp.arg(0))? {
+    let name = match class_var_name_check(vm, globals, lfp.self_val(), arg0)? {
         CheckedName::Id(name) => name,
         CheckedName::Unknown(name) => {
             let after = format!(" in {}", globals.store.get_class_name(class_id));
@@ -3621,10 +3704,11 @@ fn class_variable_defined(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     // A name no Symbol exists for names no variable.
-    let CheckedName::Id(name) = class_var_name_check(vm, globals, lfp.self_val(), lfp.arg(0))?
+    let CheckedName::Id(name) = class_var_name_check(vm, globals, lfp.self_val(), arg0)?
     else {
         return Ok(Value::bool(false));
     };
@@ -3685,6 +3769,7 @@ fn remove_class_variable(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     // `rb_mod_remove_cvar` words the bad name its own way.
@@ -3692,7 +3777,7 @@ fn remove_class_variable(
         vm,
         globals,
         lfp.self_val(),
-        lfp.arg(0),
+        arg0,
         crate::builtins::kernel::is_valid_cvar_name,
         "wrong class variable name ",
         "",
@@ -3733,9 +3818,10 @@ fn class_variables(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let inherit = lfp.try_arg(0).map(|v| v.as_bool()).unwrap_or(true);
+    let inherit = arg0.map(|v| v.as_bool()).unwrap_or(true);
     let mut seen = HashSet::default();
     let mut names: Vec<IdentId> = Vec::new();
     // CRuby: a class variable defined on a singleton class is shared
@@ -3951,10 +4037,10 @@ fn deprecate_constant(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     globals.store.class_modify_check(class_id)?;
-    let args = lfp.arg(0).as_array();
     // Validate every name first so a partial failure does not leave the
     // class in an inconsistent state — matching CRuby and the behaviour
     // of `private_constant` / `public_constant`.
@@ -3988,9 +4074,10 @@ fn ruby2_keywords(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let names = lfp.arg(0).as_array().iter().cloned().collect::<Vec<_>>();
+    let names = rest.iter().cloned().collect::<Vec<_>>();
     ruby2_keywords_mark(vm, globals, class_id, &names)
 }
 
@@ -4100,9 +4187,9 @@ fn set_temporary_name(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    name_val: Value,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let name_val = lfp.arg(0);
     // CRuby refuses to rename a module that already has a permanent
     // (constant-bound) name; the check runs before nil/string handling
     // so even `set_temporary_name(nil)` on `Object` raises.
@@ -4145,7 +4232,13 @@ fn set_temporary_name(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/using.html]
 #[monoruby_builtin]
-fn using(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn using(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // CRuby permits `using` only where a cref is being built — a class or
     // module body, a block run in one, or the top level — never inside a
     // method body, where the activation would outlive the call.
@@ -4156,7 +4249,7 @@ fn using(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             "Module#using is not permitted in methods",
         ));
     }
-    let arg = expect_refinement_module(globals, lfp.arg(0))?;
+    let arg = expect_refinement_module(globals, arg0)?;
     activate(vm, globals, arg);
     Ok(lfp.self_val())
 }
@@ -4177,9 +4270,14 @@ pub(super) fn activate(vm: &mut Executor, globals: &mut Globals, module: ClassId
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/refine.html]
 #[monoruby_builtin]
-fn refine(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn refine(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     let owner = lfp.self_val().as_class_id();
-    let arg = lfp.arg(0);
     let refined = match arg.is_class_or_module() {
         Some(m) => m.id(),
         None => {
@@ -4252,9 +4350,10 @@ fn import_methods(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let refinement = lfp.self_val().as_class_id();
-    let args: Vec<Value> = lfp.arg(0).as_array().iter().cloned().collect();
+    let args: Vec<Value> = rest.iter().cloned().collect();
     // Everything is validated before anything is imported: a bad
     // argument late in the list must leave the refinement untouched.
     let mut modules = vec![];
@@ -4483,13 +4582,14 @@ fn module_function(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     // `module_function` is meaningful only on a Module. CRuby raises
     // TypeError when invoked on a Class (e.g. via
     // `Module.instance_method(:module_function).bind(Class.new).call`),
     // and we removed it from `Class`'s public method table elsewhere.
     require_module_receiver(globals, lfp.self_val(), "module_function")?;
-    let arg0 = lfp.arg(0);
+    let arg0 = rest.as_val();
     let args = arg0.as_array();
     if args.is_empty() {
         vm.set_module_function();
@@ -4537,8 +4637,13 @@ fn module_function(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/private.html]
 #[monoruby_builtin]
-fn private(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0).as_array();
+fn private(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] arg: Array,
+) -> Result<Value> {
     change_visi(vm, globals, lfp.self_val(), arg, Visibility::Private)
 }
 
@@ -4549,8 +4654,13 @@ fn private(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/protected.html]
 #[monoruby_builtin]
-fn protected(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0).as_array();
+fn protected(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] arg: Array,
+) -> Result<Value> {
     change_visi(vm, globals, lfp.self_val(), arg, Visibility::Protected)
 }
 
@@ -4561,8 +4671,13 @@ fn protected(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/public.html]
 #[monoruby_builtin]
-fn public(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0).as_array();
+fn public(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] arg: Array,
+) -> Result<Value> {
     change_visi(vm, globals, lfp.self_val(), arg, Visibility::Public)
 }
 
