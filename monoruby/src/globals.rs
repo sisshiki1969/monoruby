@@ -15,7 +15,7 @@ mod require;
 mod store;
 #[cfg(any(feature = "deopt", feature = "profile"))]
 pub(crate) use dump::log_deoptimize;
-pub(crate) use method::builtin;
+pub(crate) use method::{BuiltinSig, builtin, builtin_sig};
 pub use error::*;
 
 /// The class-variable resolution state (CRuby's `global_cvar_state`).

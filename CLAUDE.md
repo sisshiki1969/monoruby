@@ -1021,6 +1021,24 @@ feature have been removed — backend selection is purely by `target_arch`.
    `.basic_op()`, `.inline(gen)`. `define_builtin_func` /
    `define_builtin_class_func` / `define_builtin_module_func` are
    shorthands for the plain fixed-arity case.
+3. Prefer declaring the arguments in the signature over reading them with
+   `lfp.arg(n)`: after the four standard parameters, `x: Value` (required),
+   `x: i64` (required, through `num2long`), `x: Option<Value>` /
+   `x: Option<i64>` (optional), `#[rest] x: Array`, `#[kw] x: Option<Value>`
+   (`#[kw(name)] x` for another keyword name). The macro then takes them
+   out of the frame and generates `<NAME>_SIG`, so register with
+   `builtin_sig("method_name", METHOD_NAME_SIG)` instead of spelling the
+   arity again:
+   ```rust
+   #[monoruby_builtin]
+   fn ljust(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr,
+            width: i64, pad: Option<Value>) -> Result<Value> { .. }
+
+   globals.define_builtin(STRING_CLASS, builtin_sig("ljust", LJUST_SIG));
+   ```
+   A conversion whose order matters against other side effects (a
+   `to_str` that must run after something else) stays in the body: declare
+   the argument as `Value` and convert it there. See `doc/native_func.md`.
 
 ### State of a built-in class written in Ruby
 

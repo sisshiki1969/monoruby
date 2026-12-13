@@ -59,6 +59,8 @@ pub(crate) mod iseq;
 mod prism;
 mod true_class;
 mod warning;
+#[cfg(test)]
+mod declared_args_tests;
 
 #[cfg(target_arch = "x86_64")]
 use crate::codegen::jitgen::AbstractState;

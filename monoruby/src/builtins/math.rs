@@ -100,89 +100,89 @@ pub(super) fn init(globals: &mut Globals) {
     globals.set_constant_by_str(klass, "E", Value::float(std::f64::consts::E));
     globals.define_builtin(
         klass,
-        builtin("sqrt", sqrt, 1)
+        builtin_sig("sqrt", SQRT_SIG)
             .module_function()
             .inline(inline_gen2!(math_sqrt)),
     );
 
     globals.define_builtin(
         klass,
-        builtin("cos", cos, 1)
+        builtin_sig("cos", COS_SIG)
             .module_function()
             .inline_cfunc_f_f(extern_cos),
     );
     globals.define_builtin(
         klass,
-        builtin("sin", sin, 1)
+        builtin_sig("sin", SIN_SIG)
             .module_function()
             .inline_cfunc_f_f(extern_sin),
     );
     globals.define_builtin(
         klass,
-        builtin("tan", tan, 1)
+        builtin_sig("tan", TAN_SIG)
             .module_function()
             .inline_cfunc_f_f(extern_tan),
     );
     globals.define_builtin(
         klass,
-        builtin("exp", exp, 1)
+        builtin_sig("exp", EXP_SIG)
             .module_function()
             .inline_cfunc_f_f(extern_exp),
     );
     globals.define_builtin(
         klass,
-        builtin("sinh", sinh, 1)
+        builtin_sig("sinh", SINH_SIG)
             .module_function()
             .inline_cfunc_f_f(extern_sinh),
     );
     globals.define_builtin(
         klass,
-        builtin("cosh", cosh, 1)
+        builtin_sig("cosh", COSH_SIG)
             .module_function()
             .inline_cfunc_f_f(extern_cosh),
     );
     globals.define_builtin(
         klass,
-        builtin("tanh", tanh, 1)
+        builtin_sig("tanh", TANH_SIG)
             .module_function()
             .inline_cfunc_f_f(extern_tanh),
     );
     globals.define_builtin(
         klass,
-        builtin("erf", erf, 1)
+        builtin_sig("erf", ERF_SIG)
             .module_function()
             .inline_cfunc_f_f(c_erf),
     );
     globals.define_builtin(
         klass,
-        builtin("erfc", erfc, 1)
+        builtin_sig("erfc", ERFC_SIG)
             .module_function()
             .inline_cfunc_f_f(c_erfc),
     );
     globals.define_builtin(
         klass,
-        builtin("expm1", expm1, 1)
+        builtin_sig("expm1", EXPM1_SIG)
             .module_function()
             .inline_cfunc_f_f(c_expm1),
     );
 
-    globals.define_builtin(klass, builtin("log", log, 1).max(2).module_function());
-    globals.define_builtin_module_func(klass, "log2", log2, 1);
-    globals.define_builtin_module_func(klass, "log10", log10, 1);
-    globals.define_builtin_module_func(klass, "asin", asin, 1);
-    globals.define_builtin_module_func(klass, "acos", acos, 1);
-    globals.define_builtin_module_func(klass, "atan", atan, 1);
-    globals.define_builtin_module_func(klass, "atan2", atan2, 2);
-    globals.define_builtin_module_func(klass, "asinh", asinh, 1);
-    globals.define_builtin_module_func(klass, "acosh", acosh, 1);
-    globals.define_builtin_module_func(klass, "atanh", atanh, 1);
-    globals.define_builtin_module_func(klass, "gamma", gamma, 1);
-    globals.define_builtin_module_func(klass, "lgamma", lgamma, 1);
-    globals.define_builtin_module_func(klass, "cbrt", cbrt, 1);
-    globals.define_builtin_module_func(klass, "hypot", hypot, 2);
-    globals.define_builtin_module_func(klass, "ldexp", ldexp, 2);
-    globals.define_builtin_module_func(klass, "frexp", frexp, 1);
-    globals.define_builtin_module_func(klass, "log1p", log1p, 1);
+    globals.define_builtin(klass, builtin_sig("log", LOG_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("log2", LOG2_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("log10", LOG10_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("asin", ASIN_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("acos", ACOS_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("atan", ATAN_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("atan2", ATAN2_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("asinh", ASINH_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("acosh", ACOSH_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("atanh", ATANH_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("gamma", GAMMA_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("lgamma", LGAMMA_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("cbrt", CBRT_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("hypot", HYPOT_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("ldexp", LDEXP_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("frexp", FREXP_SIG).module_function());
+    globals.define_builtin(klass, builtin_sig("log1p", LOG1P_SIG).module_function());
 }
 
 /// Convert a Value to f64, trying `to_f` if the value is not directly numeric.
@@ -216,8 +216,14 @@ fn coerce_to_f64(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<f
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/sqrt.html]
 #[monoruby_builtin]
-fn sqrt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn sqrt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     if f.is_nan() {
         return Ok(Value::float(f64::NAN));
     }
@@ -232,8 +238,14 @@ fn sqrt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/sin.html]
 #[monoruby_builtin]
-fn sin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn sin(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.sin()))
 }
 
@@ -242,8 +254,14 @@ fn sin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/cos.html]
 #[monoruby_builtin]
-fn cos(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn cos(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.cos()))
 }
 
@@ -252,8 +270,14 @@ fn cos(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/tan.html]
 #[monoruby_builtin]
-fn tan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn tan(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.tan()))
 }
 
@@ -263,8 +287,14 @@ fn tan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/log.html]
 #[monoruby_builtin]
-fn log(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0);
+fn log(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     // Handle BigInt specially for better precision
     let f = if let RV::BigInt(b) = arg.unpack() {
         if b.sign() == num::bigint::Sign::Minus {
@@ -274,7 +304,7 @@ fn log(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
         let top = b >> shift;
         let top_f = top.to_f64().unwrap_or(1.0);
         let result = top_f.ln() + (shift as f64) * std::f64::consts::LN_2;
-        if let Some(base) = lfp.try_arg(1) {
+        if let Some(base) = arg1 {
             let base_f = coerce_to_f64(vm, globals, base)?;
             return Ok(Value::float(result / base_f.ln()));
         }
@@ -288,7 +318,7 @@ fn log(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     if f < 0.0 {
         return Err(numerical_argument_out_of_domain_err(globals, "log"));
     }
-    let result = if let Some(base) = lfp.try_arg(1) {
+    let result = if let Some(base) = arg1 {
         let b = coerce_to_f64(vm, globals, base)?;
         f.log(b)
     } else {
@@ -302,8 +332,13 @@ fn log(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/log2.html]
 #[monoruby_builtin]
-fn log2(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0);
+fn log2(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     if let RV::BigInt(b) = arg.unpack() {
         if b.sign() == num::bigint::Sign::Minus {
             return Err(numerical_argument_out_of_domain_err(globals, "log2"));
@@ -345,8 +380,13 @@ fn log2(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/log10.html]
 #[monoruby_builtin]
-fn log10(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg = lfp.arg(0);
+fn log10(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     if let RV::BigInt(b) = arg.unpack() {
         if b.sign() == num::bigint::Sign::Minus {
             return Err(numerical_argument_out_of_domain_err(globals, "log10"));
@@ -372,8 +412,14 @@ fn log10(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/exp.html]
 #[monoruby_builtin]
-fn exp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn exp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.exp()))
 }
 
@@ -382,8 +428,14 @@ fn exp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/asin.html]
 #[monoruby_builtin]
-fn asin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn asin(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     if f.is_nan() {
         return Ok(Value::float(f64::NAN));
     }
@@ -398,8 +450,14 @@ fn asin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/acos.html]
 #[monoruby_builtin]
-fn acos(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn acos(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     if f.is_nan() {
         return Ok(Value::float(f64::NAN));
     }
@@ -414,8 +472,14 @@ fn acos(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/atan.html]
 #[monoruby_builtin]
-fn atan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn atan(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.atan()))
 }
 
@@ -424,9 +488,16 @@ fn atan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/atan2.html]
 #[monoruby_builtin]
-fn atan2(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let y = coerce_to_f64(vm, globals, lfp.arg(0))?;
-    let x = coerce_to_f64(vm, globals, lfp.arg(1))?;
+fn atan2(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let y = coerce_to_f64(vm, globals, arg0)?;
+    let x = coerce_to_f64(vm, globals, arg1)?;
     Ok(Value::float(y.atan2(x)))
 }
 
@@ -435,8 +506,14 @@ fn atan2(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/sinh.html]
 #[monoruby_builtin]
-fn sinh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn sinh(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.sinh()))
 }
 
@@ -445,8 +522,14 @@ fn sinh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/cosh.html]
 #[monoruby_builtin]
-fn cosh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn cosh(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.cosh()))
 }
 
@@ -455,8 +538,14 @@ fn cosh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/tanh.html]
 #[monoruby_builtin]
-fn tanh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn tanh(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.tanh()))
 }
 
@@ -465,8 +554,14 @@ fn tanh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/asinh.html]
 #[monoruby_builtin]
-fn asinh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn asinh(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     // SAFETY: asinh is a standard C math function with no safety concerns.
     Ok(Value::float(unsafe { c_asinh(f) }))
 }
@@ -476,8 +571,14 @@ fn asinh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/acosh.html]
 #[monoruby_builtin]
-fn acosh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn acosh(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     if f.is_nan() {
         return Ok(Value::float(f64::NAN));
     }
@@ -493,8 +594,14 @@ fn acosh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/atanh.html]
 #[monoruby_builtin]
-fn atanh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn atanh(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     if f.is_nan() {
         return Ok(Value::float(f64::NAN));
     }
@@ -517,8 +624,14 @@ fn atanh(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/erf.html]
 #[monoruby_builtin]
-fn erf(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn erf(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     // SAFETY: erf is a standard C math function with no safety concerns.
     Ok(Value::float(unsafe { c_erf(f) }))
 }
@@ -528,8 +641,14 @@ fn erf(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/erfc.html]
 #[monoruby_builtin]
-fn erfc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn erfc(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     // SAFETY: erfc is a standard C math function with no safety concerns.
     Ok(Value::float(unsafe { c_erfc(f) }))
 }
@@ -539,8 +658,14 @@ fn erfc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/gamma.html]
 #[monoruby_builtin]
-fn gamma(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn gamma(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     if f.is_nan() {
         return Ok(Value::float(f64::NAN));
     }
@@ -593,8 +718,14 @@ fn gamma(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/lgamma.html]
 #[monoruby_builtin]
-fn lgamma(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn lgamma(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     if f.is_nan() {
         return Ok(Value::array2(Value::float(f64::NAN), Value::integer(1)));
     }
@@ -628,8 +759,14 @@ fn lgamma(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/cbrt.html]
 #[monoruby_builtin]
-fn cbrt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn cbrt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     Ok(Value::float(f.cbrt()))
 }
 
@@ -638,9 +775,16 @@ fn cbrt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/hypot.html]
 #[monoruby_builtin]
-fn hypot(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let x = coerce_to_f64(vm, globals, lfp.arg(0))?;
-    let y = coerce_to_f64(vm, globals, lfp.arg(1))?;
+fn hypot(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    let x = coerce_to_f64(vm, globals, arg0)?;
+    let y = coerce_to_f64(vm, globals, arg1)?;
     Ok(Value::float(x.hypot(y)))
 }
 
@@ -649,12 +793,18 @@ fn hypot(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/ldexp.html]
 #[monoruby_builtin]
-fn ldexp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let x = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn ldexp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    exp_val: Value,
+) -> Result<Value> {
+    let x = coerce_to_f64(vm, globals, arg0)?;
     if x.is_nan() {
         return Ok(Value::float(f64::NAN));
     }
-    let exp_val = lfp.arg(1);
     let exp = if exp_val.is_nil() {
         return Err(MonorubyErr::typeerr(
             "no implicit conversion from nil to integer",
@@ -717,8 +867,14 @@ fn ldexp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Math/m/frexp.html]
 #[monoruby_builtin]
-fn frexp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn frexp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     // SAFETY: frexp is a standard C math function; exp_val is a valid pointer to a local variable.
     let mut exp_val: c_int = 0;
     let frac = unsafe { c_frexp(f, &mut exp_val) };
@@ -733,8 +889,14 @@ fn frexp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// Returns e^x - 1 with better precision for small x values.
 #[monoruby_builtin]
-fn expm1(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn expm1(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     // SAFETY: expm1 is a standard C math function with no safety concerns.
     Ok(Value::float(unsafe { c_expm1(f) }))
 }
@@ -744,8 +906,14 @@ fn expm1(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// Returns log(1 + x) with better precision for small x values.
 #[monoruby_builtin]
-fn log1p(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let f = coerce_to_f64(vm, globals, lfp.arg(0))?;
+fn log1p(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let f = coerce_to_f64(vm, globals, arg0)?;
     if f.is_nan() {
         return Ok(Value::float(f64::NAN));
     }

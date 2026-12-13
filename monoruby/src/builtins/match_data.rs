@@ -16,11 +16,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(MATCHDATA_CLASS, "captures", captures, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "to_a", to_a, 0);
     globals.define_builtin(MATCHDATA_CLASS, builtin("[]", index, 1).max(2));
-    globals.define_builtin_func(MATCHDATA_CLASS, "begin", match_begin, 1);
-    globals.define_builtin_func(MATCHDATA_CLASS, "end", match_end, 1);
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("begin", MATCH_BEGIN_SIG));
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("end", MATCH_END_SIG));
     globals.define_builtin(
         MATCHDATA_CLASS,
-        builtin("named_captures", named_captures, 0).max(1),
+        builtin_sig("named_captures", NAMED_CAPTURES_SIG),
     );
     globals.define_builtin(
         MATCHDATA_CLASS,
@@ -30,20 +30,26 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(MATCHDATA_CLASS, "string", string_, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "pre_match", pre_match, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "post_match", post_match, 0);
-    globals.define_builtin_func(MATCHDATA_CLASS, "offset", offset, 1);
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("offset", OFFSET_SIG));
     globals.define_builtin_func(MATCHDATA_CLASS, "names", names, 0);
-    globals.define_builtin(MATCHDATA_CLASS, builtin("values_at", values_at, 0).rest());
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("values_at", VALUES_AT_SIG));
     globals.define_builtin_func(MATCHDATA_CLASS, "deconstruct", deconstruct, 0);
-    globals.define_builtin_func(MATCHDATA_CLASS, "match", match_, 1);
-    globals.define_builtin_func(MATCHDATA_CLASS, "match_length", match_length, 1);
-    globals.define_builtin_func(MATCHDATA_CLASS, "bytebegin", bytebegin, 1);
-    globals.define_builtin_func(MATCHDATA_CLASS, "byteend", byteend, 1);
-    globals.define_builtin_func(MATCHDATA_CLASS, "byteoffset", byteoffset, 1);
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("match", MATCH__SIG));
     globals.define_builtin(
         MATCHDATA_CLASS,
-        builtin("deconstruct_keys", deconstruct_keys_md, 1),
+        builtin_sig("match_length", MATCH_LENGTH_SIG),
     );
-    globals.define_builtin(MATCHDATA_CLASS, builtin("==", eq, 1).aliases(&["eql?"]));
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("bytebegin", BYTEBEGIN_SIG));
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("byteend", BYTEEND_SIG));
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("byteoffset", BYTEOFFSET_SIG));
+    globals.define_builtin(
+        MATCHDATA_CLASS,
+        builtin_sig("deconstruct_keys", DECONSTRUCT_KEYS_MD_SIG),
+    );
+    globals.define_builtin(
+        MATCHDATA_CLASS,
+        builtin_sig("==", EQ_SIG).aliases(&["eql?"]),
+    );
     globals.define_builtin_func(MATCHDATA_CLASS, "hash", hash, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "inspect", inspect, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "to_s", to_s, 0);
@@ -144,9 +150,14 @@ fn inspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/=3d=3d.html]
 #[monoruby_builtin]
-fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    other: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
-    let other = lfp.arg(0);
     if !matches!(other.unpack(), RV::Object(rv) if rv.ty() == ObjTy::MATCHDATA) {
         return Ok(Value::bool(false));
     }
@@ -281,8 +292,8 @@ fn deconstruct_keys_md(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
     let Some(re) = m.regexp() else {
@@ -340,10 +351,16 @@ fn deconstruct_keys_md(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/bytebegin.html]
 #[monoruby_builtin]
-fn bytebegin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn bytebegin(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, lfp.arg(0))?;
+    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
     match m.pos(idx) {
         Some((start, _)) => Ok(Value::integer(start as i64)),
         None => Ok(Value::nil()),
@@ -359,10 +376,16 @@ fn bytebegin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/byteend.html]
 #[monoruby_builtin]
-fn byteend(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn byteend(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, lfp.arg(0))?;
+    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
     match m.pos(idx) {
         Some((_, end)) => Ok(Value::integer(end as i64)),
         None => Ok(Value::nil()),
@@ -378,10 +401,16 @@ fn byteend(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/byteoffset.html]
 #[monoruby_builtin]
-fn byteoffset(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn byteoffset(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, lfp.arg(0))?;
+    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
     match m.pos(idx) {
         Some((s, e)) => Ok(Value::array_from_vec(vec![
             Value::integer(s as i64),
@@ -504,10 +533,16 @@ fn post_match(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/offset.html]
 #[monoruby_builtin]
-fn offset(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn offset(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, lfp.arg(0))?;
+    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
     match m.pos(idx) {
         Some((start, end)) => {
             let s = m.char_count_upto(start) as i64;
@@ -567,10 +602,15 @@ fn last_matched_named(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/values_at.html]
 #[monoruby_builtin]
-fn values_at(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn values_at(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let args = lfp.arg(0).as_array();
     // The captures accumulate in a rooted Array: each `at_value` is a fresh
     // String, and a later index's `to_int` may run a collection, which
     // would free the ones held in a Rust Vec.
@@ -676,10 +716,15 @@ fn deconstruct(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/match.html]
 #[monoruby_builtin]
-fn match_(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn match_(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let arg = lfp.arg(0);
     if let Some(idx) = arg.try_fixnum() {
         let idx = if idx >= 0 {
             idx as usize
@@ -723,10 +768,15 @@ fn match_(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/match_length.html]
 #[monoruby_builtin]
-fn match_length(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn match_length(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let arg = lfp.arg(0);
     let idx = if let Some(idx) = arg.try_fixnum() {
         if idx >= 0 {
             idx as usize
@@ -950,10 +1000,16 @@ fn range_to_slice(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/begin.html]
 #[monoruby_builtin]
-fn match_begin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn match_begin(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, lfp.arg(0))?;
+    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
     match m.pos(idx) {
         Some((start, _)) => {
             let char_offset = m.char_count_upto(start);
@@ -972,10 +1028,16 @@ fn match_begin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/end.html]
 #[monoruby_builtin]
-fn match_end(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn match_end(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, lfp.arg(0))?;
+    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
     match m.pos(idx) {
         Some((_, end_pos)) => {
             let char_offset = m.char_count_upto(end_pos);
@@ -994,7 +1056,13 @@ fn match_end(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/named_captures.html]
 #[monoruby_builtin]
-fn named_captures(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn named_captures(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let m = self_.as_match_data();
     let Some(re) = m.regexp() else {
@@ -1002,8 +1070,7 @@ fn named_captures(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: Bytecod
     };
     let names = re.capture_names();
     // `named_captures(symbolize_names: true)` -> Symbol keys.
-    let symbolize = lfp
-        .try_arg(0)
+    let symbolize = arg0
         .and_then(|h| h.try_hash_ty())
         .and_then(|h| h.get(Value::symbol_from_str("symbolize_names"), vm, globals).ok().flatten())
         .map(|v| v.as_bool())

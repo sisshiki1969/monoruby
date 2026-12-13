@@ -3,6 +3,202 @@ use proc_macro2::Ident;
 use quote::{__private::Span, quote};
 use syn::{ItemFn, ItemImpl, ItemStruct, parse_macro_input, parse_quote};
 
+/// How a declared argument of a builtin body is taken from its frame.
+enum ArgKind {
+    /// `x: Value`: a required positional.
+    Required,
+    /// `x: i64`: a required positional, through `Value::num2long`.
+    RequiredI64,
+    /// `x: Option<Value>`: an optional positional.
+    Optional,
+    /// `x: Option<i64>`: an optional positional, through `Value::num2long`.
+    OptionalI64,
+    /// `#[rest] x: Array`: the rest parameter.
+    Rest,
+    /// `#[kw] x: Option<Value>`: a keyword parameter named like `x`
+    /// (`#[kw(name)] x` for another name).
+    Kw,
+}
+
+struct DeclaredArg {
+    name: Ident,
+    kind: ArgKind,
+    /// The keyword's name for a `#[kw]` argument.
+    kw_name: String,
+}
+
+/// The arguments a builtin body declares after the four standard
+/// parameters (`vm`, `globals`, `lfp`, `pc`), in order, with the
+/// `#[rest]` / `#[kw]` markers taken off the function. `Err` is a
+/// compile error to report.
+fn declared_args(ast: &mut ItemFn) -> Result<Vec<DeclaredArg>, syn::Error> {
+    let mut args = vec![];
+    for input in ast.sig.inputs.iter_mut().skip(4) {
+        let syn::FnArg::Typed(pt) = input else {
+            return Err(syn::Error::new_spanned(
+                input,
+                "a builtin body takes no `self`",
+            ));
+        };
+        let name = match &*pt.pat {
+            syn::Pat::Ident(id) => id.ident.clone(),
+            other => {
+                return Err(syn::Error::new_spanned(
+                    other,
+                    "a declared builtin argument must be a plain name",
+                ));
+            }
+        };
+        let mut marker = None;
+        let mut kw_name = None;
+        let mut bad_attr = None;
+        pt.attrs.retain(|a| {
+            if a.path().is_ident("rest") || a.path().is_ident("kw") {
+                marker = a.path().get_ident().map(|i| i.to_string());
+                // `#[kw(name)]`: the keyword's name, when it differs from
+                // the variable's.
+                if let syn::Meta::List(_) = &a.meta {
+                    match a.parse_args::<Ident>() {
+                        Ok(id) => kw_name = Some(id),
+                        Err(e) => bad_attr = Some(e),
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(e) = bad_attr {
+            return Err(e);
+        }
+        let ty = pt.ty.clone();
+        let ty = quote!(#ty).to_string().replace(' ', "");
+        let kind = match (marker.as_deref(), ty.as_str()) {
+            (None, "Value") => ArgKind::Required,
+            (None, "i64") => ArgKind::RequiredI64,
+            (None, "Option<Value>") => ArgKind::Optional,
+            (None, "Option<i64>") => ArgKind::OptionalI64,
+            (Some("rest"), "Array") => ArgKind::Rest,
+            (Some("kw"), "Option<Value>") => ArgKind::Kw,
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &pt.ty,
+                    "a declared builtin argument is `Value`, `i64`, `Option<Value>`, \
+                     `Option<i64>`, `#[rest] Array` or `#[kw] Option<Value>`",
+                ));
+            }
+        };
+        let kw_name = kw_name.unwrap_or_else(|| name.clone()).to_string();
+        let kw_name = kw_name.strip_prefix("r#").unwrap_or(&kw_name).to_string();
+        args.push(DeclaredArg {
+            name,
+            kind,
+            kw_name,
+        });
+    }
+    Ok(args)
+}
+
+/// The shim that takes the declared arguments of *inner* out of the
+/// frame, and the `<NAME>_SIG` constant that registers the builtin with
+/// the parameters they make up (`builtin_sig`), as visible as the body.
+fn declared_args_shim(
+    base_name: &Ident,
+    inner: &Ident,
+    vis: &syn::Visibility,
+    args: &[DeclaredArg],
+) -> Result<(Ident, proc_macro2::TokenStream), syn::Error> {
+    let mut lets = vec![];
+    let mut names = vec![];
+    let mut min = 0usize;
+    let mut max = 0usize;
+    let mut rest = false;
+    let mut kw = vec![];
+    for arg in args {
+        let name = &arg.name;
+        let positional_after = |what: &str| {
+            syn::Error::new_spanned(name, format!("a positional argument cannot follow {what}"))
+        };
+        let slot = max + rest as usize + kw.len();
+        match arg.kind {
+            ArgKind::Required | ArgKind::RequiredI64 => {
+                if max != min {
+                    return Err(syn::Error::new_spanned(
+                        name,
+                        "a required argument cannot follow an optional one",
+                    ));
+                }
+                if rest || !kw.is_empty() {
+                    return Err(positional_after("`#[rest]` or `#[kw]`"));
+                }
+                min += 1;
+                max += 1;
+            }
+            ArgKind::Optional | ArgKind::OptionalI64 => {
+                if rest || !kw.is_empty() {
+                    return Err(positional_after("`#[rest]` or `#[kw]`"));
+                }
+                max += 1;
+            }
+            ArgKind::Rest => {
+                if rest || !kw.is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        name,
+                        "`#[rest]` comes once, before any `#[kw]`",
+                    ));
+                }
+                rest = true;
+            }
+            ArgKind::Kw => kw.push(arg.kw_name.clone()),
+        }
+        lets.push(match arg.kind {
+            ArgKind::Required => quote!(let #name = lfp.arg(#slot);),
+            ArgKind::RequiredI64 => quote!(let #name = lfp.arg(#slot).num2long(vm, globals)?;),
+            ArgKind::Optional | ArgKind::Kw => quote!(let #name = lfp.try_arg(#slot);),
+            ArgKind::OptionalI64 => quote!(
+                let #name = match lfp.try_arg(#slot) {
+                    Some(v) => Some(v.num2long(vm, globals)?),
+                    None => None,
+                };
+            ),
+            ArgKind::Rest => quote!(let #name = lfp.arg(#slot).as_array();),
+        });
+        names.push(name.clone());
+    }
+    let shim = Ident::new(&format!("__{}_args", base_name), Span::call_site());
+    let base = base_name.to_string();
+    let sig_name = Ident::new(
+        &format!(
+            "{}_SIG",
+            base.strip_prefix("r#").unwrap_or(&base).to_uppercase()
+        ),
+        Span::call_site(),
+    );
+    let tokens = quote! {
+        #[inline(always)]
+        fn #shim(
+            vm: &mut Executor,
+            globals: &mut Globals,
+            lfp: Lfp,
+            pc: BytecodePtr,
+        ) -> Result<Value> {
+            #(#lets)*
+            #inner(vm, globals, lfp, pc, #(#names),*)
+        }
+
+        /// The parameters this builtin's body declares, for `builtin_sig`.
+        #[allow(dead_code)]
+        #vis const #sig_name: crate::globals::BuiltinSig = crate::globals::BuiltinSig {
+            address: #base_name,
+            min: #min,
+            max: #max,
+            rest: #rest,
+            kw: &[#(#kw),*],
+        };
+    };
+    Ok((shim, tokens))
+}
+
 #[proc_macro_attribute]
 pub fn monoruby_builtin(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut ast = parse_macro_input!(item as ItemFn);
@@ -10,6 +206,20 @@ pub fn monoruby_builtin(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let func_name = format!("__{}", base_name);
     let wrapped = Ident::new(&func_name, Span::call_site());
     ast.sig.ident = wrapped.clone();
+    let args = match declared_args(&mut ast) {
+        Ok(args) => args,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    // With declared arguments, the extern wrapper calls a shim that takes
+    // them out of the frame and hands them to the body.
+    let (callee, shim) = if args.is_empty() {
+        (wrapped.clone(), quote!())
+    } else {
+        match declared_args_shim(&base_name, &wrapped, &ast.vis, &args) {
+            Ok((shim_name, tokens)) => (shim_name, tokens),
+            Err(e) => return e.to_compile_error().into(),
+        }
+    };
 
     let ast2: ItemFn = parse_quote!(
         #[allow(improper_ctypes_definitions)]
@@ -24,7 +234,7 @@ pub fn monoruby_builtin(_attr: TokenStream, item: TokenStream) -> TokenStream {
             // the unwinder would abort anyway. Don't pay the per-call
             // `catch_unwind` cost — instead, the process-wide panic hook
             // installed at startup prints diagnostics before abort.
-            match #wrapped(vm, globals, lfp, pc) {
+            match #callee(vm, globals, lfp, pc) {
                 Ok(val) => Some(val),
                 Err(mut err) => {
                     if let MonorubyErrKind::MethodReturn(val, target_lfp) = err.kind() && lfp == *target_lfp {
@@ -49,6 +259,8 @@ pub fn monoruby_builtin(_attr: TokenStream, item: TokenStream) -> TokenStream {
     );
     let r#gen = quote! {
         #ast
+
+        #shim
 
         #ast2
     };
