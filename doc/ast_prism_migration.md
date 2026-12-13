@@ -4,7 +4,7 @@
 
 ## 背景
 
-パーサはすでに prism（`ruby-prism`）だが、`parser/prism_backend.rs` は prism の木を
+パーサはすでに prism（`ruby-prism`）だが、`parser/prism_backend.rs`(と `prism_backend/`)は prism の木を
 ruruby-parse 時代の AST（`ast/node.rs` の `NodeKind`）へ組み直している。bytecodegen は
 この AST だけを読む。組み直しの多くは「ruruby がこう作っていたから」という理由だけで残っており、
 

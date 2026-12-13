@@ -24,6 +24,9 @@ monoruby/                   # Workspace root
 │   │   ├── parser/         # prism → monoruby-AST bridge
 │   │   │   ├── mod.rs
 │   │   │   ├── prism_backend.rs # Drives the `ruby-prism` crate
+│   │   │   ├── prism_backend/   # pragmas (magic comments), diagnostics (parse-time
+│   │   │   │                    #   warnings), lower (`Lowerer`) + lower/{node,literal,
+│   │   │   │                    #   control,variable,call,pattern,def}
 │   │   │   └── trace_lines.rs   # Where TracePoint's `:line` goes (prism's newline
 │   │   │                        #   flag), parsed again only when lines are traced
 │   │   ├── ast/            # monoruby AST (node, lvar_collector, source_info, error,
