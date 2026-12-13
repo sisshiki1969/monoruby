@@ -32,47 +32,54 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store[HASH_CLASS].set_alloc_func(hash_alloc_func);
     globals.define_builtin(
         HASH_CLASS,
-        builtin("[]", hash_bracket, 0).rest().class_method(),
+        builtin_sig("[]", HASH_BRACKET_SIG).class_method(),
     );
-    globals.define_builtin_class_func(HASH_CLASS, "try_convert", try_convert, 1);
-    globals.define_builtin_class_func(HASH_CLASS, "ruby2_keywords_hash", ruby2_keywords_hash, 1);
-    globals.define_builtin_class_func(HASH_CLASS, "ruby2_keywords_hash?", ruby2_keywords_hash_p, 1);
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin_sig("try_convert", TRY_CONVERT_SIG).class_method(),
+    );
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin_sig("ruby2_keywords_hash", RUBY2_KEYWORDS_HASH_SIG).class_method(),
+    );
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin_sig("ruby2_keywords_hash?", RUBY2_KEYWORDS_HASH_P_SIG).class_method(),
+    );
 
     // `capacity:` (kw slot `try_arg(1)`) is a pure allocation hint: it is
     // converted as CRuby converts it, and otherwise ignored.
     globals.define_builtin(
         HASH_CLASS,
-        builtin("initialize", initialize, 0)
-            .max(1)
-            .kw(&["capacity"])
-            .private(),
+        builtin_sig("initialize", INITIALIZE_SIG).private(),
     );
     globals.define_builtin(
         HASH_CLASS,
-        builtin("default", default, 0)
-            .max(1)
-            .inline(inline_gen2!(hash_default_value)),
+        builtin_sig("default", DEFAULT_SIG).inline(inline_gen2!(hash_default_value)),
     );
     globals.define_builtin(
         HASH_CLASS,
         builtin("default_proc", default_proc, 0).inline(inline_gen2!(hash_default_proc)),
     );
-    globals.define_builtin_func(HASH_CLASS, "default_proc=", default_proc_assign, 1);
     globals.define_builtin(
         HASH_CLASS,
-        builtin("default=", default_assign, 1).inline(inline_gen2!(hash_default_assign)),
+        builtin_sig("default_proc=", DEFAULT_PROC_ASSIGN_SIG),
     );
-    globals.define_builtin_func(HASH_CLASS, "==", eq, 1);
-    globals.define_builtin_func(HASH_CLASS, "eql?", eql, 1);
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin_sig("default=", DEFAULT_ASSIGN_SIG).inline(inline_gen2!(hash_default_assign)),
+    );
+    globals.define_builtin(HASH_CLASS, builtin_sig("==", EQ_SIG));
+    globals.define_builtin(HASH_CLASS, builtin_sig("eql?", EQL_SIG));
     let hash_hash = globals.define_builtin_func(HASH_CLASS, "hash", hash, 0);
     globals.store.set_hash_hash_fid(hash_hash);
-    globals.define_builtin_func(HASH_CLASS, "<", lt, 1);
-    globals.define_builtin_func(HASH_CLASS, "<=", le, 1);
-    globals.define_builtin_func(HASH_CLASS, ">", gt, 1);
-    globals.define_builtin_func(HASH_CLASS, ">=", ge, 1);
+    globals.define_builtin(HASH_CLASS, builtin_sig("<", LT_SIG));
+    globals.define_builtin(HASH_CLASS, builtin_sig("<=", LE_SIG));
+    globals.define_builtin(HASH_CLASS, builtin_sig(">", GT_SIG));
+    globals.define_builtin(HASH_CLASS, builtin_sig(">=", GE_SIG));
     globals.define_builtin(
         HASH_CLASS,
-        builtin("[]", index, 1).inline(inline_gen2!(hash_index)),
+        builtin_sig("[]", INDEX_SIG).inline(inline_gen2!(hash_index)),
     );
     // Positional entry access, used by Ruby-level iteration written as a
     // `while` loop over indices instead of an `each` block. Internal: the
@@ -80,11 +87,11 @@ pub(super) fn init(globals: &mut Globals) {
     // the public Ruby interface.
     globals.define_builtin(
         HASH_CLASS,
-        builtin("__key_at", key_at, 1).inline(inline_gen2!(hash_key_at)),
+        builtin_sig("__key_at", KEY_AT_SIG).inline(inline_gen2!(hash_key_at)),
     );
     globals.define_builtin(
         HASH_CLASS,
-        builtin("__value_at", value_at, 1).inline(inline_gen2!(hash_value_at)),
+        builtin_sig("__value_at", VALUE_AT_SIG).inline(inline_gen2!(hash_value_at)),
     );
     // The raw entry-vector length (tombstones included) and the per-position
     // liveness test — with `__key_at`/`__value_at`, the parts of the
@@ -99,14 +106,14 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         HASH_CLASS,
-        builtin("__live_at", live_at, 1).inline(inline_gen2!(hash_live_at)),
+        builtin_sig("__live_at", LIVE_AT_SIG).inline(inline_gen2!(hash_live_at)),
     );
     // Where such a walk starts: the entries before it are all dead
     // (left by `shift` / `delete` of the first pair).
     globals.define_builtin_func(HASH_CLASS, "__walk_head", walk_head, 0);
     // The bound of such a walk at its end, once the entry count has moved
     // under it (a pair `tally` appended): rare, so not inlined.
-    globals.define_builtin_func(HASH_CLASS, "__walk_bound", walk_bound, 1);
+    globals.define_builtin(HASH_CLASS, builtin_sig("__walk_bound", WALK_BOUND_SIG));
     // Internals of the Ruby-level `Hash#each` (builtins/hash.rb). `each`
     // lives in Ruby so that a `h.each { .. }` call site can inline both the
     // method and the block; these three are the parts that cannot.
@@ -121,10 +128,13 @@ pub(super) fn init(globals: &mut Globals) {
     // A fresh, empty Hash pre-sized for n entries — the result-hash
     // allocation for the Ruby-side bulk builders (to_h / transform_*),
     // skipping the inline→boxed→indexed growth ladder.
-    globals.define_builtin_func(HASH_CLASS, "__new_hash_with_capacity", new_hash_with_capacity, 1);
+    globals.define_builtin(
+        HASH_CLASS,
+        builtin_sig("__new_hash_with_capacity", NEW_HASH_WITH_CAPACITY_SIG),
+    );
     // `Hash#transform_keys!` (builtins/hash.rb) builds its result in a fresh
     // hash and adopts that table here, copying no entry.
-    globals.define_builtin_func(HASH_CLASS, "__take_table", take_table, 1);
+    globals.define_builtin(HASH_CLASS, builtin_sig("__take_table", TAKE_TABLE_SIG));
     // The table copy + positional value store behind `Hash#transform_values(!)`
     // (builtins/hash.rb): the keys never change, so the result is a dup of the
     // table whose value slots are overwritten in place — no per-pair digest,
@@ -136,26 +146,26 @@ pub(super) fn init(globals: &mut Globals) {
     // probe with no builtin dispatch.
     globals.define_builtin(
         HASH_CLASS,
-        builtin("__get_or_key", get_or_key, 1).inline(inline_gen2!(hash_get_or_key)),
+        builtin_sig("__get_or_key", GET_OR_KEY_SIG).inline(inline_gen2!(hash_get_or_key)),
     );
-    globals.define_builtin_func(HASH_CLASS, "__set_value_at", set_value_at, 2);
+    globals.define_builtin(HASH_CLASS, builtin_sig("__set_value_at", SET_VALUE_AT_SIG));
     globals.define_builtin(
         HASH_CLASS,
         builtin("__iter_begin", iter_begin, 0).inline(inline_gen2!(hash_iter_begin_gen)),
     );
     globals.define_builtin(
         HASH_CLASS,
-        builtin("__iter_end", iter_end, 1).inline(inline_gen2!(hash_iter_end_gen)),
+        builtin_sig("__iter_end", ITER_END_SIG).inline(inline_gen2!(hash_iter_end_gen)),
     );
     globals.define_builtin(
         HASH_CLASS,
-        builtin("[]=", index_assign, 2).inline(inline_gen2!(hash_index_assign)),
+        builtin_sig("[]=", INDEX_ASSIGN_SIG).inline(inline_gen2!(hash_index_assign)),
     );
     globals.define_builtin_func(HASH_CLASS, "clear", clear, 0);
-    globals.define_builtin_func(HASH_CLASS, "replace", replace, 1);
+    globals.define_builtin(HASH_CLASS, builtin_sig("replace", REPLACE_SIG));
     globals.define_builtin_func(HASH_CLASS, "compare_by_identity", compare_by_identity, 0);
     globals.define_builtin_func(HASH_CLASS, "rehash", rehash, 0);
-    globals.define_builtin_func(HASH_CLASS, "delete", delete, 1);
+    globals.define_builtin(HASH_CLASS, builtin_sig("delete", DELETE_SIG));
     // collect/map: implemented in Ruby (builtins/hash.rb) for arity adaptation and subclass support
     globals.define_builtin(HASH_CLASS, builtin("each", each, 0).aliases(&["each_pair"]));
     // each_key / each_value: implemented in Ruby (builtins/hash.rb) on the
@@ -173,25 +183,25 @@ pub(super) fn init(globals: &mut Globals) {
         HASH_CLASS,
         builtin("empty?", empty_, 0).inline(inline_gen2!(hash_empty)),
     );
-    globals.define_builtin(HASH_CLASS, builtin("fetch", fetch, 1).max(2));
+    globals.define_builtin(HASH_CLASS, builtin_sig("fetch", FETCH_SIG));
     globals.define_builtin(
         HASH_CLASS,
-        builtin("include?", include, 1)
+        builtin_sig("include?", INCLUDE_SIG)
             .aliases(&["has_key?", "key?", "member?"])
             .inline(inline_gen2!(hash_include_gen)),
     );
     globals.define_builtin_func(HASH_CLASS, "inspect", inspect, 0);
     globals.define_builtin_alias(HASH_CLASS, "to_s", "inspect");
-    globals.define_builtin_func(HASH_CLASS, "assoc", assoc, 1);
-    globals.define_builtin_func(HASH_CLASS, "rassoc", rassoc, 1);
+    globals.define_builtin(HASH_CLASS, builtin_sig("assoc", ASSOC_SIG));
+    globals.define_builtin(HASH_CLASS, builtin_sig("rassoc", RASSOC_SIG));
     globals.define_builtin_func(HASH_CLASS, "invert", invert, 0);
     globals.define_builtin_func(HASH_CLASS, "keys", keys, 0);
-    globals.define_builtin(HASH_CLASS, builtin("merge", merge, 0).rest());
+    globals.define_builtin(HASH_CLASS, builtin_sig("merge", MERGE_SIG));
     globals.define_builtin(
         HASH_CLASS,
-        builtin("merge!", merge_, 0).aliases(&["update"]).rest(),
+        builtin_sig("merge!", MERGE__SIG).aliases(&["update"]),
     );
-    globals.define_builtin_func(HASH_CLASS, "__merge_kwd", merge_kwd, 1);
+    globals.define_builtin(HASH_CLASS, builtin_sig("__merge_kwd", MERGE_KWD_SIG));
     globals.define_builtin(
         HASH_CLASS,
         builtin("size", size, 0)
@@ -203,24 +213,24 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(HASH_CLASS, "shift", shift, 0);
     globals.define_builtin_func(HASH_CLASS, "reject!", reject_, 0);
     globals.define_builtin_func(HASH_CLASS, "sort", sort, 0);
-    globals.define_builtin_func(HASH_CLASS, "store", index_assign, 2);
-    globals.define_builtin_func(HASH_CLASS, "key", key, 1);
+    globals.define_builtin(HASH_CLASS, builtin_sig("store", INDEX_ASSIGN_SIG));
+    globals.define_builtin(HASH_CLASS, builtin_sig("key", KEY_SIG));
     globals.define_builtin(
         HASH_CLASS,
-        builtin("has_value?", has_value, 1).aliases(&["value?"]),
+        builtin_sig("has_value?", HAS_VALUE_SIG).aliases(&["value?"]),
     );
     globals.define_builtin_func(HASH_CLASS, "keep_if", keep_if, 0);
     globals.define_builtin_func(HASH_CLASS, "values", values, 0);
     globals.define_builtin(
         HASH_CLASS,
-        builtin("clone", clone, 0).max(1).aliases(&["dup"]),
+        builtin_sig("clone", CLONE_SIG).aliases(&["dup"]),
     );
     globals.define_builtin(
         HASH_CLASS,
         builtin("compare_by_identity?", compare_by_identity_, 0)
             .inline(inline_gen2!(hash_compare_by_identity)),
     );
-    globals.define_builtin(HASH_CLASS, builtin("values_at", values_at, 0).rest());
+    globals.define_builtin(HASH_CLASS, builtin_sig("values_at", VALUES_AT_SIG));
     globals.define_builtin_func(HASH_CLASS, "to_h", to_h, 0);
 
     // ENV is a plain Object (extended with Enumerable in
@@ -237,26 +247,26 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_singleton(env, builtin("size", env_size, 0));
     globals.define_builtin_singleton(env, builtin("length", env_size, 0));
     globals.define_builtin_singleton(env, builtin("empty?", env_empty, 0));
-    globals.define_builtin_singleton(env, builtin("fetch", env_fetch, 1).max(2));
-    globals.define_builtin_singleton(env, builtin("[]", env_index, 1));
-    globals.define_builtin_singleton(env, builtin("[]=", env_index_assign, 2));
-    globals.define_builtin_singleton(env, builtin("store", env_index_assign, 2));
-    globals.define_builtin_singleton(env, builtin("delete", env_delete, 1));
+    globals.define_builtin_singleton(env, builtin_sig("fetch", ENV_FETCH_SIG));
+    globals.define_builtin_singleton(env, builtin_sig("[]", ENV_INDEX_SIG));
+    globals.define_builtin_singleton(env, builtin_sig("[]=", ENV_INDEX_ASSIGN_SIG));
+    globals.define_builtin_singleton(env, builtin_sig("store", ENV_INDEX_ASSIGN_SIG));
+    globals.define_builtin_singleton(env, builtin_sig("delete", ENV_DELETE_SIG));
     globals.define_builtin_singleton(env, builtin("to_hash", env_to_hash, 0));
     globals.define_builtin_singleton(env, builtin("to_h", env_to_h, 0));
     globals.define_builtin_singleton(env, builtin("to_s", env_to_s, 0));
     globals.define_builtin_singleton(env, builtin("rehash", env_rehash, 0));
-    globals.define_builtin_singleton(env, builtin("assoc", env_assoc, 1));
-    globals.define_builtin_singleton(env, builtin("rassoc", env_rassoc, 1));
-    globals.define_builtin_singleton(env, builtin("key", env_key, 1));
+    globals.define_builtin_singleton(env, builtin_sig("assoc", ENV_ASSOC_SIG));
+    globals.define_builtin_singleton(env, builtin_sig("rassoc", ENV_RASSOC_SIG));
+    globals.define_builtin_singleton(env, builtin_sig("key", ENV_KEY_SIG));
     for name in ["has_key?", "include?", "key?", "member?"] {
-        globals.define_builtin_singleton(env, builtin(name, env_has_key, 1));
+        globals.define_builtin_singleton(env, builtin_sig(name, ENV_HAS_KEY_SIG));
     }
     for name in ["has_value?", "value?"] {
-        globals.define_builtin_singleton(env, builtin(name, env_has_value, 1));
+        globals.define_builtin_singleton(env, builtin_sig(name, ENV_HAS_VALUE_SIG));
     }
-    globals.define_builtin_singleton(env, builtin("merge!", env_merge_bang, 0).rest());
-    globals.define_builtin_singleton(env, builtin("update", env_merge_bang, 0).rest());
+    globals.define_builtin_singleton(env, builtin_sig("merge!", ENV_MERGE_BANG_SIG));
+    globals.define_builtin_singleton(env, builtin_sig("update", ENV_MERGE_BANG_SIG));
     globals.define_builtin_singleton(env, builtin("replace", env_replace, 1));
     // The destructive methods. Each removal is an `unsetenv`, so the
     // variable also leaves the environment a child process inherits.
@@ -284,8 +294,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_singleton(env, builtin("invert", env_invert, 0));
     globals.define_builtin_singleton(env, builtin("select", env_select, 0).aliases(&["filter"]));
     globals.define_builtin_singleton(env, builtin("reject", env_reject, 0));
-    globals.define_builtin_singleton(env, builtin("values_at", env_values_at, 0).rest());
-    globals.define_builtin_singleton(env, builtin("slice", env_slice, 0).rest());
+    globals.define_builtin_singleton(env, builtin_sig("values_at", ENV_VALUES_AT_SIG));
+    globals.define_builtin_singleton(env, builtin_sig("slice", ENV_SLICE_SIG));
 }
 
 ///
@@ -310,22 +320,24 @@ fn initialize(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Option<Value>,
+    #[kw] capacity: Option<Value>,
 ) -> Result<Value> {
     let mut hash = lfp.self_val().as_hash_mut(&globals.store)?;
     // `capacity:` sizes nothing here, but `rb_hash_init` reads whatever
     // is given with NUM2LONG, nil included.
-    if let Some(capa) = lfp.try_arg(1) {
+    if let Some(capa) = capacity {
         capa.num2long(vm, globals)?;
     }
     if let Some(bh) = lfp.block() {
-        if lfp.try_arg(0).is_some() {
+        if arg0.is_some() {
             return Err(MonorubyErr::argumenterr(
                 "wrong number of arguments (given 1, expected 0)",
             ));
         }
         hash.set_defalut_proc(vm.generate_proc(globals, bh, pc)?, vm, globals)?;
     } else {
-        hash.set_defalut_value(lfp.try_arg(0).unwrap_or_default(), vm, globals)?;
+        hash.set_defalut_value(arg0.unwrap_or_default(), vm, globals)?;
     }
     Ok(lfp.self_val())
 }
@@ -369,9 +381,9 @@ fn hash_bracket(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let args = lfp.arg(0).as_array();
     let len = args.len();
     // The result is built in a Hash on the temp stack, not in a bare
     // `HashmapInner`: `aset` stores the frozen copy of an unfrozen String
@@ -558,10 +570,10 @@ fn hash_from_array_pairs(
 fn ruby2_keywords_hash(
     _: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    h: Value,
 ) -> Result<Value> {
-    let h = lfp.arg(0);
     if h.try_hash_ty().is_none() {
         return Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Hash",
@@ -584,10 +596,10 @@ fn ruby2_keywords_hash(
 fn ruby2_keywords_hash_p(
     _: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    h: Value,
 ) -> Result<Value> {
-    let h = lfp.arg(0);
     if h.try_hash_ty().is_none() {
         return Err(MonorubyErr::typeerr(format!(
             "no implicit conversion of {} into Hash",
@@ -601,10 +613,11 @@ fn ruby2_keywords_hash_p(
 fn try_convert(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    Ok(match lfp.arg(0).check_hash_type(vm, globals)? {
+    Ok(match arg0.check_hash_type(vm, globals)? {
         Some(h) => h.as_val(),
         None => Value::nil(),
     })
@@ -618,9 +631,15 @@ fn try_convert(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/default.html]
 #[monoruby_builtin]
-fn default(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn default(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let hash = lfp.self_val().as_hash();
-    match lfp.try_arg(0) {
+    match arg0 {
         Some(key) => builtin_default_for(vm, globals, lfp.self_val(), key),
         None => {
             let default = hash.defalut_value().unwrap_or_default();
@@ -653,9 +672,9 @@ fn default_proc_assign(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
     lfp.self_val().ensure_not_frozen(&globals.store)?;
-    let arg = lfp.arg(0);
     if arg.is_nil() {
         let mut hash = lfp.self_val().as_hash();
         hash.set_defalut_value(Value::nil(), vm, globals)?;
@@ -707,9 +726,9 @@ fn default_assign(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    default: Value,
 ) -> Result<Value> {
     lfp.self_val().ensure_not_frozen(&globals.store)?;
-    let default = lfp.arg(0);
     lfp.self_val()
         .as_hash()
         .set_defalut_value(default, vm, globals)?;
@@ -738,9 +757,14 @@ fn size(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/length.html]
 #[monoruby_builtin]
-fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs_v: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let rhs_v = lfp.arg(0);
     // A Hash equals itself, whatever it holds — `rb_hash_equal` answers
     // that before looking at a single entry, and it is not only a
     // shortcut: `h = { x: Float::NAN }; h == h` is true in CRuby, and was
@@ -788,9 +812,14 @@ fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/eql=3f.html]
 #[monoruby_builtin]
-fn eql(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eql(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs_v: Value,
+) -> Result<Value> {
     let self_val = lfp.self_val();
-    let rhs_v = lfp.arg(0);
     // Identity first, as in `==` above.
     if self_val.id() == rhs_v.id() {
         return Ok(Value::bool(true));
@@ -927,9 +956,15 @@ fn hash_subset(
 /// Returns true if self is a proper subset of other.
 ///
 #[monoruby_builtin]
-fn lt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn lt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val().as_hash();
-    let rhs_val = lfp.arg(0).coerce_to_hash(vm, globals)?;
+    let rhs_val = arg0.coerce_to_hash(vm, globals)?;
     let rhs = rhs_val;
     let result = lhs.len() < rhs.len() && hash_subset(lhs, rhs, vm, globals)?;
     Ok(Value::bool(result))
@@ -943,9 +978,15 @@ fn lt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 /// Returns true if self is a subset of other.
 ///
 #[monoruby_builtin]
-fn le(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn le(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val().as_hash();
-    let rhs_val = lfp.arg(0).coerce_to_hash(vm, globals)?;
+    let rhs_val = arg0.coerce_to_hash(vm, globals)?;
     let rhs = rhs_val;
     let result = lhs.len() <= rhs.len() && hash_subset(lhs, rhs, vm, globals)?;
     Ok(Value::bool(result))
@@ -959,9 +1000,15 @@ fn le(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 /// Returns true if self is a proper superset of other.
 ///
 #[monoruby_builtin]
-fn gt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn gt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val().as_hash();
-    let rhs_val = lfp.arg(0).coerce_to_hash(vm, globals)?;
+    let rhs_val = arg0.coerce_to_hash(vm, globals)?;
     let rhs = rhs_val;
     let result = lhs.len() > rhs.len() && hash_subset(rhs, lhs, vm, globals)?;
     Ok(Value::bool(result))
@@ -975,9 +1022,15 @@ fn gt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 /// Returns true if self is a superset of other.
 ///
 #[monoruby_builtin]
-fn ge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn ge(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val().as_hash();
-    let rhs_val = lfp.arg(0).coerce_to_hash(vm, globals)?;
+    let rhs_val = arg0.coerce_to_hash(vm, globals)?;
     let rhs = rhs_val;
     let result = lhs.len() >= rhs.len() && hash_subset(rhs, lhs, vm, globals)?;
     Ok(Value::bool(result))
@@ -996,9 +1049,9 @@ fn index_assign(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    key: Value,
+    val: Value,
 ) -> Result<Value> {
-    let key = lfp.arg(0);
-    let val = lfp.arg(1);
     // CRuby: when storing into a Hash with a fresh String key, the key
     // is dup'd and frozen so later mutation of the caller's String can't
     // corrupt the hash — only when the key is new: an existing key is
@@ -1018,8 +1071,14 @@ fn index_assign(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/=5b=5d.html]
 #[monoruby_builtin]
-fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    hash_aref(vm, globals, lfp.self_val(), lfp.arg(0))
+fn index(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    hash_aref(vm, globals, lfp.self_val(), arg0)
 }
 
 /// `Hash#[]` on the Hash *hash*, as CRuby's `rb_hash_aref`: the stored
@@ -1665,15 +1724,27 @@ fn hash_block_splits_pair(
 /// The key of the `index`-th entry in insertion order, or `nil` when out of
 /// range. See `entry_at`.
 #[monoruby_builtin]
-fn key_at(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let idx = lfp.arg(0).coerce_to_i64(globals)?;
+fn key_at(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let idx = arg0.coerce_to_i64(globals)?;
     Ok(entry_component(lfp.self_val(), idx, true))
 }
 
 /// ### Hash#__value_at (internal)
 #[monoruby_builtin]
-fn value_at(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let idx = lfp.arg(0).coerce_to_i64(globals)?;
+fn value_at(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let idx = arg0.coerce_to_i64(globals)?;
     Ok(entry_component(lfp.self_val(), idx, false))
 }
 
@@ -1705,8 +1776,14 @@ fn entry_count(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: Bytecode
 /// outgrown its size. See `HashRef::walk_bound`.
 ///
 #[monoruby_builtin]
-fn walk_bound(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let bound = lfp.arg(0).coerce_to_i64(globals)?.max(0) as usize;
+fn walk_bound(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let bound = arg0.coerce_to_i64(globals)?.max(0) as usize;
     let n = lfp.self_val().as_hash().walk_bound(bound)?;
     Ok(Value::integer(n as i64))
 }
@@ -1718,8 +1795,14 @@ fn walk_bound(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 /// (an entry deleted while a traversal was live). See `__entry_count`.
 ///
 #[monoruby_builtin]
-fn live_at(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let idx = lfp.arg(0).coerce_to_i64(globals)?;
+fn live_at(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let idx = arg0.coerce_to_i64(globals)?;
     let live = idx >= 0 && lfp.self_val().as_hash().live_at(idx as usize);
     Ok(Value::bool(live))
 }
@@ -1755,10 +1838,11 @@ fn pairs(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 fn new_hash_with_capacity(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let n = lfp.arg(0).coerce_to_int_i64(vm, globals)?.max(0) as usize;
+    let n = arg0.coerce_to_int_i64(vm, globals)?.max(0) as usize;
     Ok(Value::hash_with_capacity(n))
 }
 
@@ -1771,12 +1855,18 @@ fn new_hash_with_capacity(
 /// receiver keeps its default. `false` (nothing moved) while either is
 /// being iterated.
 #[monoruby_builtin]
-fn take_table(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn take_table(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let mut h = lfp.self_val().as_hash_mut(&globals.store)?;
-    let Some(src) = lfp.arg(0).try_hash_ty() else {
+    let Some(src) = arg0.try_hash_ty() else {
         return Err(MonorubyErr::no_implicit_conversion(
             &globals.store,
-            lfp.arg(0),
+            arg0,
             HASH_CLASS,
         ));
     };
@@ -1792,8 +1882,13 @@ fn take_table(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 /// `Hash#[]` — the receiver's default value/proc is never consulted.
 ///
 #[monoruby_builtin]
-fn get_or_key(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let k = lfp.arg(0);
+fn get_or_key(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    k: Value,
+) -> Result<Value> {
     Ok(lfp.self_val().as_hash().get(k, vm, globals)?.unwrap_or(k))
 }
 
@@ -1827,9 +1922,15 @@ fn dup_table(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// stored value.
 ///
 #[monoruby_builtin]
-fn set_value_at(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let idx = lfp.arg(0).coerce_to_i64(globals)?;
-    let v = lfp.arg(1);
+fn set_value_at(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    v: Value,
+) -> Result<Value> {
+    let idx = arg0.coerce_to_i64(globals)?;
     if idx >= 0 {
         lfp.self_val().as_hash().set_value_at(idx as usize, v);
     }
@@ -1864,8 +1965,14 @@ fn walk_head(
 /// breaks still balances the count.
 ///
 #[monoruby_builtin]
-fn iter_end(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    lfp.self_val().as_hash().iter_decr(lfp.arg(0).as_bool());
+fn iter_end(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    lfp.self_val().as_hash().iter_decr(arg0.as_bool());
     Ok(Value::nil())
 }
 
@@ -2259,9 +2366,15 @@ fn clear(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/replace.html]
 #[monoruby_builtin]
-fn replace(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn replace(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let mut self_ = lfp.self_val().as_hash_mut(&globals.store)?;
-    if lfp.arg(0).id() == lfp.self_val().id() {
+    if arg0.id() == lfp.self_val().id() {
         return Ok(lfp.self_val());
     }
     // The table is swapped whole, which a walk of it could not survive
@@ -2271,7 +2384,7 @@ fn replace(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
             "can't replace hash during iteration",
         ));
     }
-    let arg = lfp.arg(0).coerce_to_hash(vm, globals)?;
+    let arg = arg0.coerce_to_hash(vm, globals)?;
     self_.replace_inner(arg.inner().clone_inner());
 
     Ok(lfp.self_val())
@@ -2344,7 +2457,13 @@ fn values(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/clone.html]
 #[monoruby_builtin]
-fn clone(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn clone(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    _arg0: Option<Value>,
+) -> Result<Value> {
     // Use the real class (skipping singleton/iclass) so that singleton
     // methods on the receiver do NOT show up on the clone.
     let class_id = lfp.self_val().real_class(&globals.store).id();
@@ -2364,9 +2483,14 @@ fn clone(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/delete.html]
 #[monoruby_builtin]
-fn delete(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn delete(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    key: Value,
+) -> Result<Value> {
     let mut h = lfp.self_val().as_hash_mut(&globals.store)?;
-    let key = lfp.arg(0);
     let removed_value = h.remove(key, vm, globals)?;
     if removed_value.is_none()
         && let Some(bh) = lfp.block()
@@ -2541,11 +2665,17 @@ fn empty_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/has_key=3f.html]
 #[monoruby_builtin]
-fn include(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn include(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let b = lfp
         .self_val()
         .as_hash()
-        .contains_key(lfp.arg(0), vm, globals)?;
+        .contains_key(arg0, vm, globals)?;
     Ok(Value::bool(b))
 }
 
@@ -2763,8 +2893,13 @@ fn sort(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/3.2/method/Hash/i/assoc.html]
 #[monoruby_builtin]
-fn assoc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let key = lfp.arg(0);
+fn assoc(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    key: Value,
+) -> Result<Value> {
     let hash = lfp.self_val().as_hash();
     if hash.len() == 0 {
         return Ok(Value::nil());
@@ -2802,8 +2937,13 @@ fn assoc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/3.2/method/Hash/i/rassoc.html]
 #[monoruby_builtin]
-fn rassoc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let value = lfp.arg(0);
+fn rassoc(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    value: Value,
+) -> Result<Value> {
     let hash = lfp.self_val().as_hash();
     // Walked (`Hashmap::walk`): a value's `==` may change the receiver.
     let mut found = Value::nil();
@@ -2945,7 +3085,13 @@ pub(super) fn tally_up(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: By
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/merge.html]
 #[monoruby_builtin]
-fn merge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn merge(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let h = lfp.self_val().dup().as_hash();
     // The dup is a fresh Hash referenced only by this Rust local; root it
     // across `#to_hash`, the block calls, and the Ruby `hash`/`eql?`
@@ -2957,7 +3103,7 @@ fn merge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             Some(block) => Some(vm.get_block_data(globals, block)?),
             None => None,
         };
-        for arg in lfp.arg(0).as_array().iter() {
+        for arg in rest.iter() {
             let other_val = arg.coerce_to_hash(vm, globals)?;
             // What a non-Hash operand's `to_hash` answered is referenced
             // from nowhere else: root it while it is walked.
@@ -2978,7 +3124,13 @@ fn merge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/merge=21.html]
 #[monoruby_builtin]
-fn merge_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn merge_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let h = lfp.self_val().as_hash_mut(&globals.store)?;
     // What a non-Hash operand's `to_hash` answers is referenced from
     // nowhere else: it goes on the temp stack, or a collection in the
@@ -2988,7 +3140,7 @@ fn merge_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
             Some(block) => Some(vm.get_block_data(globals, block)?),
             None => None,
         };
-        for arg in lfp.arg(0).as_array().iter() {
+        for arg in rest.iter() {
             let other = arg.coerce_to_hash(vm, globals)?;
             vm.temp_push(other.as_val());
             update_pairs(h, other, data.as_ref(), vm, globals)?;
@@ -3004,10 +3156,16 @@ fn merge_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// argument Array. A `nil` operand never gets here (the bytecode skips it).
 ///
 #[monoruby_builtin]
-fn merge_kwd(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn merge_kwd(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let h = lfp.self_val().as_hash_mut(&globals.store)?;
     vm.with_temp_scope(|vm| {
-        let other = lfp.arg(0).coerce_to_hash(vm, globals)?;
+        let other = arg0.coerce_to_hash(vm, globals)?;
         vm.temp_push(other.as_val());
         aset_pairs(h, other, vm, globals)?;
         Ok(lfp.self_val())
@@ -3093,9 +3251,14 @@ fn compare_by_identity_(
 
 /// ### Hash#values_at
 #[monoruby_builtin]
-fn values_at(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn values_at(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] keys: Array,
+) -> Result<Value> {
     let hash = lfp.self_val().as_hash();
-    let keys = lfp.arg(0).as_array();
     // The values accumulate in a rooted Array: one the default proc made
     // without storing it is referenced from nowhere else, and the next
     // key's default proc may run a collection.
@@ -3480,8 +3643,14 @@ fn env_snapshot_hash(vm: &mut Executor, globals: &mut Globals) -> Result<Value> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/=5b=5d.html]
 #[monoruby_builtin]
-fn env_index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let name = env_name(vm, globals, lfp.arg(0))?;
+fn env_index(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let name = env_name(vm, globals, arg0)?;
     Ok(env_getenv(globals, env_bytes(&name)).unwrap_or_default())
 }
 
@@ -3499,14 +3668,21 @@ fn env_index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/fetch.html]
 #[monoruby_builtin]
-fn env_fetch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if lfp.block().is_some() && lfp.try_arg(1).is_some() {
+fn env_fetch(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    if lfp.block().is_some() && arg1.is_some() {
         // CRuby's rb_warn: caller-location prefix, straight to $stderr
         // (not the overridable Kernel#warn) — and before the name is
         // looked at.
         vm.ruby_warn_caller(globals, "warning: block supersedes default value argument")?;
     }
-    let name = env_name(vm, globals, lfp.arg(0))?;
+    let name = env_name(vm, globals, arg0)?;
     if let Some(v) = env_getenv(globals, env_bytes(&name)) {
         return Ok(v);
     }
@@ -3517,7 +3693,7 @@ fn env_fetch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
             vm.invoke_block_once(globals, bh, &[name])
         });
     }
-    if let Some(default) = lfp.try_arg(1) {
+    if let Some(default) = arg1 {
         return Ok(default);
     }
     Err(MonorubyErr::keyerr_with(
@@ -3621,10 +3797,12 @@ fn env_to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 fn env_index_assign(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
 ) -> Result<Value> {
-    env_aset(vm, globals, lfp.arg(0), lfp.arg(1))
+    env_aset(vm, globals, arg0, arg1)
 }
 
 ///
@@ -3641,8 +3819,13 @@ fn env_index_assign(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/delete.html]
 #[monoruby_builtin]
-fn env_delete(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let key = lfp.arg(0);
+fn env_delete(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    key: Value,
+) -> Result<Value> {
     match env_delete_name(vm, globals, key)? {
         Some(removed) => Ok(removed),
         // The block is given the name as the caller wrote it.
@@ -3692,8 +3875,14 @@ fn env_rehash(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Resu
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/assoc.html]
 #[monoruby_builtin]
-fn env_assoc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let name = env_name(vm, globals, lfp.arg(0))?;
+fn env_assoc(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let name = env_name(vm, globals, arg0)?;
     Ok(match env_getenv(globals, env_bytes(&name)) {
         Some(v) => Value::array2(name, v),
         None => Value::nil(),
@@ -3712,8 +3901,14 @@ fn env_assoc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/rassoc.html]
 #[monoruby_builtin]
-fn env_rassoc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let Some(value) = lfp.arg(0).check_string_type(vm, globals)? else {
+fn env_rassoc(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let Some(value) = arg0.check_string_type(vm, globals)? else {
         return Ok(Value::nil());
     };
     // `env_rassoc` is the odd one out: it builds the name with a plain
@@ -3736,8 +3931,14 @@ fn env_rassoc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/key.html]
 #[monoruby_builtin]
-fn env_key(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let value = env_str(vm, globals, lfp.arg(0))?;
+fn env_key(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let value = env_str(vm, globals, arg0)?;
     Ok(match crate::environ::name_of_value(env_bytes(&value)) {
         Some(name) => env_fresh_string(globals, env_string_bytes(&name)),
         None => Value::nil(),
@@ -3765,10 +3966,11 @@ fn env_key(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 fn env_has_key(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let name = env_name(vm, globals, lfp.arg(0))?;
+    let name = env_name(vm, globals, arg0)?;
     Ok(Value::bool(crate::environ::is_set(env_bytes(&name))))
 }
 
@@ -3789,10 +3991,11 @@ fn env_has_key(
 fn env_has_value(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let Some(value) = lfp.arg(0).check_string_type(vm, globals)? else {
+    let Some(value) = arg0.check_string_type(vm, globals)? else {
         return Ok(Value::nil());
     };
     Ok(Value::bool(
@@ -4205,13 +4408,14 @@ fn env_merge_bang(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let block_data = match lfp.block() {
         Some(bh) => Some(vm.get_block_data(globals, bh)?),
         None => None,
     };
     let env = lfp.self_val();
-    for arg in lfp.arg(0).as_array().iter() {
+    for arg in rest.iter() {
         // `env_update`: ENV itself is skipped (#2157); its pairs are
         // already there, and a block would otherwise run for each one.
         if arg.id() == env.id() {
@@ -4327,10 +4531,10 @@ fn env_replace(
 fn env_values_at(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
     // The fresh copies accumulate in a rooted Array: converting a later
     // name may run Ruby code, so a bare Rust Vec would not keep the
     // earlier ones alive.
@@ -4358,8 +4562,13 @@ fn env_values_at(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/slice.html]
 #[monoruby_builtin]
-fn env_slice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn env_slice(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     vm.with_temp_scope(|vm| {
         vm.temp_push(Value::hash(RubyMap::default()));
         let idx = vm.temp_len() - 1;
@@ -4388,11 +4597,17 @@ fn env_slice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/fetch.html]
 #[monoruby_builtin]
-fn fetch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn fetch(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
+) -> Result<Value> {
     let hash = lfp.self_val().as_hash();
-    let arg0 = lfp.arg(0);
     let s = if let Some(bh) = lfp.block() {
-        if lfp.try_arg(1).is_some() {
+        if arg1_.is_some() {
             let warn_id = IdentId::get_id("warn");
             let msg = Value::string_from_str("warning: block supersedes default value argument");
             vm.invoke_method_inner(globals, warn_id, lfp.self_val(), &[msg], None, None)?;
@@ -4401,7 +4616,7 @@ fn fetch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             Some(v) => v,
             None => vm.invoke_block_once(globals, bh, &[arg0])?,
         }
-    } else if let Some(arg1) = lfp.try_arg(1) {
+    } else if let Some(arg1) = arg1_ {
         match hash.get(arg0, vm, globals)? {
             Some(v) => v,
             None => arg1,
@@ -4443,9 +4658,14 @@ fn shift(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/key.html]
 #[monoruby_builtin]
-fn key(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn key(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    target: Value,
+) -> Result<Value> {
     let hash = lfp.self_val().as_hash();
-    let target = lfp.arg(0);
     // Walked (`Hashmap::walk`): a value's `==` may change the receiver.
     let mut found = Value::nil();
     hash.walk(vm, globals, |vm, globals, _, k, v| {
@@ -4467,9 +4687,14 @@ fn key(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/has_value=3f.html]
 #[monoruby_builtin]
-fn has_value(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn has_value(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    target: Value,
+) -> Result<Value> {
     let hash = lfp.self_val().as_hash();
-    let target = lfp.arg(0);
     // Walked (`Hashmap::walk`): a value's `==` may change the receiver.
     let mut found = false;
     hash.walk(vm, globals, |vm, globals, _, _, v| {
