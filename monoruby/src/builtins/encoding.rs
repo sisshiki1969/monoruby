@@ -679,9 +679,15 @@ pub(super) fn init_encoding(globals: &mut Globals) {
 
     // Encoding class methods
     globals.define_builtin_class_func(enc.id(), "default_external", enc_default_external, 0);
-    globals.define_builtin_class_func(enc.id(), "default_external=", enc_set_default_external, 1);
+    globals.define_builtin(
+        enc.id(),
+        builtin_sig("default_external=", ENC_SET_DEFAULT_EXTERNAL_SIG).class_method(),
+    );
     globals.define_builtin_class_func(enc.id(), "default_internal", enc_default_internal, 0);
-    globals.define_builtin_class_func(enc.id(), "default_internal=", enc_set_default_internal, 1);
+    globals.define_builtin(
+        enc.id(),
+        builtin_sig("default_internal=", ENC_SET_DEFAULT_INTERNAL_SIG).class_method(),
+    );
 
     // Encoding::Converter — minimal stub. `Encoding::Converter.new(src,
     // dst)` validates that monoruby can transcode the pair (mostly
@@ -741,11 +747,9 @@ pub(super) fn init_encoding(globals: &mut Globals) {
             .kw_rest()
             .class_method(),
     );
-    globals.define_builtin_class_func(
+    globals.define_builtin(
         converter.id(),
-        "asciicompat_encoding",
-        converter_asciicompat_encoding,
-        1,
+        builtin_sig("asciicompat_encoding", CONVERTER_ASCIICOMPAT_ENCODING_SIG).class_method(),
     );
     globals.define_builtin(
         converter.id(),
@@ -768,8 +772,14 @@ pub(super) fn init_encoding(globals: &mut Globals) {
         0,
     );
     globals.define_builtin_func(converter.id(), "replacement", converter_replacement, 0);
-    globals.define_builtin_func(converter.id(), "replacement=", converter_replacement_set, 1);
-    globals.define_builtin_func(converter.id(), "convert", converter_convert, 1);
+    globals.define_builtin(
+        converter.id(),
+        builtin_sig("replacement=", CONVERTER_REPLACEMENT_SET_SIG),
+    );
+    globals.define_builtin(
+        converter.id(),
+        builtin_sig("convert", CONVERTER_CONVERT_SIG),
+    );
     globals.define_builtin_func(converter.id(), "finish", converter_finish, 0);
     globals.define_builtin_func(converter.id(), "inspect", converter_inspect, 0);
     // Streaming-API stubs. monoruby's transcoder is single-shot
@@ -789,9 +799,9 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     globals.define_builtin_func(converter.id(), "last_error", converter_last_error, 0);
     globals.define_builtin(
         converter.id(),
-        builtin("putback", converter_putback, 0).max(1),
+        builtin_sig("putback", CONVERTER_PUTBACK_SIG),
     );
-    globals.define_builtin_func(converter.id(), "==", converter_eq, 1);
+    globals.define_builtin(converter.id(), builtin_sig("==", CONVERTER_EQ_SIG));
     // `primitive_convert(src, dst, dst_offset = 0, dst_bytesize = nil, opts = {})`
     // — chunked variant of `convert` that mutates `src` and `dst`
     // in place and returns a Symbol describing the outcome.
@@ -802,11 +812,14 @@ pub(super) fn init_encoding(globals: &mut Globals) {
             .kw_rest(),
     );
     globals.define_builtin_class_func(enc.id(), "list", enc_list, 0);
-    globals.define_builtin_class_func(enc.id(), "find", enc_find, 1);
+    globals.define_builtin(enc.id(), builtin_sig("find", ENC_FIND_SIG).class_method());
     globals.define_builtin_class_func(enc.id(), "locale_charmap", enc_locale_charmap, 0);
     globals.define_builtin_class_func(enc.id(), "aliases", enc_aliases, 0);
     globals.define_builtin_class_func(enc.id(), "name_list", enc_name_list, 0);
-    globals.define_builtin_class_func(enc.id(), "compatible?", enc_compatible, 2);
+    globals.define_builtin(
+        enc.id(),
+        builtin_sig("compatible?", ENC_COMPATIBLE_SIG).class_method(),
+    );
     globals.define_builtin_func(enc.id(), "names", enc_names, 0);
     globals.define_builtin_func(enc.id(), "to_s", enc_to_s, 0);
     globals.define_builtin_func(enc.id(), "inspect", enc_inspect, 0);
@@ -817,8 +830,8 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     // looking that name up again — `_load` itself hands the string
     // back, and Marshal (`finish_user_marshal`) resolves it, as CRuby's
     // compat loader does.
-    globals.define_builtin(enc.id(), builtin("_dump", enc_dump, 0).max(1));
-    globals.define_builtin_class_func(enc.id(), "_load", enc_load, 1);
+    globals.define_builtin(enc.id(), builtin_sig("_dump", ENC_DUMP_SIG));
+    globals.define_builtin(enc.id(), builtin_sig("_load", ENC_LOAD_SIG).class_method());
     // Every Encoding is a frozen singleton: there is no allocator, so
     // `allocate`, `dup` and `clone` are TypeErrors (Kernel's copy
     // methods refuse an object whose class has none) and `new` is not
@@ -875,7 +888,13 @@ fn frozen_usascii(s: &str) -> Value {
 ///
 /// The encoding's name; Marshal resolves it back to the singleton.
 #[monoruby_builtin]
-fn enc_dump(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn enc_dump(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    _arg0: Option<Value>,
+) -> Result<Value> {
     Ok(globals
         .store
         .get_ivar(lfp.self_val(), IdentId::_ENCODING)
@@ -890,8 +909,14 @@ fn enc_dump(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// into the encoding (`finish_user_marshal`), as CRuby's compat loader
 /// does after `_load`.
 #[monoruby_builtin]
-fn enc_load(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(lfp.arg(0))
+fn enc_load(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    Ok(arg0)
 }
 
 // -------------------------------------------------------
@@ -2042,8 +2067,8 @@ fn enc_set_default_external(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    val: Value,
 ) -> Result<Value> {
-    let val = lfp.arg(0);
     if val.is_nil() {
         return Err(MonorubyErr::argumenterr("default external can not be nil"));
     }
@@ -2843,8 +2868,8 @@ fn converter_replacement_set(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let mut conv = Converter::new(lfp.self_val());
     let dst = conv.dst();
     let s = replacement_text(arg, &globals.store)
@@ -2893,13 +2918,13 @@ fn converter_convert(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
     let mut conv = Converter::new(lfp.self_val());
     // The argument is converted before the converter's state is
     // looked at, as CRuby's `StringValue` is reached first: a
     // finished converter handed a non-String still answers the
     // `TypeError` (#1537).
-    let arg = lfp.arg(0);
     let bytes = arg
         .is_rstring_inner()
         .ok_or_else(|| MonorubyErr::no_implicit_conversion(&globals.store, arg, STRING_CLASS))?
@@ -3902,10 +3927,11 @@ fn converter_putback(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let mut conv = Converter::new(lfp.self_val());
     let buffered: Vec<u8> = conv.readagain().to_vec();
-    let take = match lfp.try_arg(0) {
+    let take = match arg0 {
         Some(v) if !v.is_nil() => {
             (v.coerce_to_int_i64(vm, globals)?.max(0) as usize).min(buffered.len())
         }
@@ -3932,9 +3958,10 @@ fn converter_eq(
     _globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let lhs = Converter::new(lfp.self_val());
-    let rhs = Converter::new(lfp.arg(0));
+    let rhs = Converter::new(arg0);
     if rhs.as_val().class() != lhs.as_val().class() {
         return Ok(Value::bool(false));
     }
@@ -3958,10 +3985,10 @@ fn converter_eq(
 fn converter_asciicompat_encoding(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     // Accept Encoding objects as well as String / Symbol names. We
     // need the canonical name so we can dispatch on it.
     let enc_name: String = if is_encoding_object(globals, arg) {
@@ -4115,8 +4142,8 @@ fn enc_set_default_internal(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    val: Value,
 ) -> Result<Value> {
-    let val = lfp.arg(0);
     let enc_val = if val.is_nil() {
         Value::nil()
     } else {
@@ -4747,8 +4774,13 @@ fn check_ascii_compatible_name(arg: Value) -> Result<()> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Encoding/s/find.html]
 #[monoruby_builtin]
-fn enc_find(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg0 = lfp.arg(0);
+fn enc_find(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     // CRuby's `Encoding.find` accepts either a String name (subject
     // to `to_str` coercion) *or* an existing `Encoding` object,
     // returning it unchanged. Without this short-circuit a value of
@@ -5375,11 +5407,11 @@ fn enc_names(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 fn enc_compatible(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    a: Value,
+    b: Value,
 ) -> Result<Value> {
-    let a = lfp.arg(0);
-    let b = lfp.arg(1);
     let result = compute_encoding_compatibility(globals, a, b);
     match result {
         Some(enc) => Ok(encoding_value_for(globals, enc)),

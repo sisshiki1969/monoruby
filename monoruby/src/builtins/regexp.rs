@@ -16,26 +16,25 @@ pub(crate) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         REGEXP_CLASS,
-        builtin("escape", regexp_escape, 1)
+        builtin_sig("escape", REGEXP_ESCAPE_SIG)
             .aliases(&["quote"])
             .class_method(),
     );
     globals.define_builtin(
         REGEXP_CLASS,
-        builtin("union", regexp_union, 0).rest().class_method(),
+        builtin_sig("union", REGEXP_UNION_SIG).class_method(),
     );
     globals.define_builtin(
         REGEXP_CLASS,
-        builtin("last_match", regexp_last_match, 0)
-            .max(1)
-            .class_method(),
+        builtin_sig("last_match", REGEXP_LAST_MATCH_SIG).class_method(),
     );
-    globals.define_builtin_class_func(REGEXP_CLASS, "try_convert", regexp_try_convert, 1);
     globals.define_builtin(
         REGEXP_CLASS,
-        builtin("linear_time?", regexp_linear_time_p, 1)
-            .max(2)
-            .class_method(),
+        builtin_sig("try_convert", REGEXP_TRY_CONVERT_SIG).class_method(),
+    );
+    globals.define_builtin(
+        REGEXP_CLASS,
+        builtin_sig("linear_time?", REGEXP_LINEAR_TIME_P_SIG).class_method(),
     );
     // Regexp::TimeoutError < RegexpError — raised when a match runs past
     // `Regexp.timeout` / `Regexp.new(timeout:)`. Registered here rather
@@ -55,11 +54,17 @@ pub(crate) fn init(globals: &mut Globals) {
     // `Regexp::TimeoutError` resolves has to be set as well.
     globals.set_constant_by_str(REGEXP_CLASS, "TimeoutError", timeout_error.get());
     globals.define_builtin_class_func(REGEXP_CLASS, "timeout", regexp_timeout_get, 0);
-    globals.define_builtin_class_func(REGEXP_CLASS, "timeout=", regexp_timeout_set, 1);
-    globals.define_builtin_func(REGEXP_CLASS, "=~", regexp_match, 1);
+    globals.define_builtin(
+        REGEXP_CLASS,
+        builtin_sig("timeout=", REGEXP_TIMEOUT_SET_SIG).class_method(),
+    );
+    globals.define_builtin(REGEXP_CLASS, builtin_sig("=~", REGEXP_MATCH_SIG));
     globals.define_builtin_func(REGEXP_CLASS, "~", regexp_tilde, 0);
-    globals.define_builtin_func(REGEXP_CLASS, "===", teq, 1);
-    globals.define_builtin(REGEXP_CLASS, builtin("==", regexp_eq, 1).aliases(&["eql?"]));
+    globals.define_builtin(REGEXP_CLASS, builtin_sig("===", TEQ_SIG));
+    globals.define_builtin(
+        REGEXP_CLASS,
+        builtin_sig("==", REGEXP_EQ_SIG).aliases(&["eql?"]),
+    );
     globals.define_builtin_func(REGEXP_CLASS, "hash", regexp_hash, 0);
     globals.define_builtin_func(REGEXP_CLASS, "source", source, 0);
     globals.define_builtin_func(REGEXP_CLASS, "options", options, 0);
@@ -67,8 +72,8 @@ pub(crate) fn init(globals: &mut Globals) {
     globals.define_builtin_func(REGEXP_CLASS, "encoding", encoding, 0);
     globals.define_builtin_func(REGEXP_CLASS, "fixed_encoding?", fixed_encoding_p, 0);
     globals.define_builtin_func(REGEXP_CLASS, "named_captures", named_captures, 0);
-    globals.define_builtin(REGEXP_CLASS, builtin("match?", match_, 1).max(2));
-    globals.define_builtin(REGEXP_CLASS, builtin("match", rmatch, 1).max(2));
+    globals.define_builtin(REGEXP_CLASS, builtin_sig("match?", MATCH__SIG));
+    globals.define_builtin(REGEXP_CLASS, builtin_sig("match", RMATCH_SIG));
     globals.define_builtin_func(REGEXP_CLASS, "names", names, 0);
     globals.define_builtin_func(REGEXP_CLASS, "timeout", regexp_inst_timeout, 0);
     // `Regexp#initialize` is a private method that always raises:
@@ -710,10 +715,10 @@ fn warn_unexpected_regexp_option(vm: &mut Executor, globals: &mut Globals, optio
 fn regexp_escape(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let arg0 = lfp.arg(0);
     // CRuby accepts both String and Symbol; for a Symbol we use its
     // textual form. Other types still go through `to_str`. Work on
     // raw bytes so "broken" strings (invalid byte sequences for
@@ -759,10 +764,10 @@ fn regexp_escape(
 fn regexp_union(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] mut rest: Array,
 ) -> Result<Value> {
-    let mut rest = lfp.arg(0).as_array();
     // A lone Array argument is the list of members.
     if rest.len() == 1
         && let Some(arr) = rest[0].try_array_ty()
@@ -1108,10 +1113,11 @@ fn format_union_member(
 fn regexp_last_match(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0_: Option<Value>,
 ) -> Result<Value> {
-    let Some(arg0) = lfp.try_arg(0) else {
+    let Some(arg0) = arg0_ else {
         return Ok(vm.get_last_matchdata());
     };
     // CRuby short-circuits to `nil` when there is no last match,
@@ -1167,13 +1173,19 @@ const REGEXP_EQ_OPTION_MASK: u32 = onigmo_regex::ONIG_OPTION_MULTILINE
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Regexp/i/=3d=3d.html]
 #[monoruby_builtin]
-fn regexp_eq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn regexp_eq(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let lhs = self_.as_regexp_inner();
     if !lhs.initialized() {
         return Err(MonorubyErr::typeerr("uninitialized Regexp"));
     }
-    let rhs = match lfp.arg(0).is_regex() {
+    let rhs = match arg0.is_regex() {
         Some(r) => r,
         None => return Ok(Value::bool(false)),
     };
@@ -1219,10 +1231,15 @@ fn regexp_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Regexp/i/=3d=3d=3d.html]
 #[monoruby_builtin]
-fn teq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn teq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let regex = self_.is_regex().unwrap();
-    let arg0 = lfp.arg(0);
     // CRuby returns false (without matching) for nil / Regexp
     // and other non-string-like args. For string-like args
     // (responds to `to_str`), it coerces and matches.
@@ -1425,8 +1442,9 @@ fn regexp_match(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0_: Value,
 ) -> Result<Value> {
-    if lfp.arg(0).is_nil() {
+    if arg0_.is_nil() {
         vm.clear_capture_special_variables();
         return Ok(Value::nil());
     }
@@ -1439,7 +1457,7 @@ fn regexp_match(
     // zero-copy MatchData snapshot, which also propagates the subject's
     // encoding to $&/$`/$'/$1..$N) when it is a UTF-8-valid String;
     // Symbols and non-UTF-8 subjects fall back to the owned conversion.
-    let arg0 = reg_operand(vm, globals, lfp.arg(0))?;
+    let arg0 = reg_operand(vm, globals, arg0_)?;
     check_subject_match_encoding(&globals.store, &regex, arg0)?;
     warn_binary_regexp_match(vm, globals, &regex, arg0);
     // A subject in a non-UTF-8 encoding Onigmo has a native codec for
@@ -1590,13 +1608,19 @@ fn options(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Resul
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Regexp/i/match=3f.html]
 #[monoruby_builtin]
-fn match_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let pos = lfp.try_arg(1);
+fn match_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    pos: Option<Value>,
+) -> Result<Value> {
     Ok(Value::bool(reg_match_p(
         vm,
         globals,
         lfp.self_val(),
-        lfp.arg(0),
+        arg0,
         pos,
     )?))
 }
@@ -1736,13 +1760,20 @@ fn subject_to_string(store: &Store, subject: Value) -> Result<String> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Regexp/i/match=3f.html]
 #[monoruby_builtin]
-fn rmatch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn rmatch(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0_: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let regex = self_.as_regexp();
     if !regex.initialized() {
         return Err(MonorubyErr::typeerr("uninitialized Regexp"));
     }
-    let arg0 = reg_operand(vm, globals, lfp.arg(0))?;
+    let arg0 = reg_operand(vm, globals, arg0_)?;
     // CRuby's `Regexp#match(nil)` clears `$~` and returns nil.
     if arg0.is_nil() {
         vm.clear_capture_special_variables();
@@ -1772,7 +1803,7 @@ fn rmatch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         && rs.code_range() != CodeRange::SevenBit
         && let Some(native_enc) = RegexpInner::onigmo_encoding_for(rs.encoding())
     {
-        let byte_pos = if let Some(pos) = lfp.try_arg(1) {
+        let byte_pos = if let Some(pos) = arg1 {
             match match_start_char(pos.num2long(vm, globals)?, rs.char_length()) {
                 // Convert char index -> byte offset by walking char
                 // boundaries under the native encoding.
@@ -1821,7 +1852,7 @@ fn rmatch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
             &heystack_owned
         }
     };
-    let char_pos = if let Some(pos) = lfp.try_arg(1) {
+    let char_pos = if let Some(pos) = arg1 {
         match match_start_char(pos.num2long(vm, globals)?, heystack.chars().count()) {
             Some(pos) => pos,
             // Out-of-range position ⇒ no match. CRuby returns
@@ -1880,10 +1911,10 @@ fn rmatch(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 fn regexp_try_convert(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     if arg.is_regex().is_some() {
         return Ok(arg);
     }
@@ -1927,14 +1958,15 @@ fn regexp_try_convert(
 fn regexp_linear_time_p(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     // If a Regexp is given, options on the second arg are ignored by
     // CRuby (with a warning).
     if let Some(re) = arg.is_regex() {
-        if lfp.try_arg(1).is_some() {
+        if arg1.is_some() {
             warn_flags_ignored(vm, globals);
         }
         return Ok(Value::bool(re.is_linear_time()));
@@ -1943,7 +1975,7 @@ fn regexp_linear_time_p(
     // option arg may be Integer/String/nil/Boolean — we only need
     // it for error parity, so pass nil-equivalent through unchanged.
     let s = arg.coerce_to_string(vm, globals)?;
-    let opt = if let Some(o) = lfp.try_arg(1) {
+    let opt = if let Some(o) = arg1 {
         if o.is_nil() {
             0
         } else if let Some(i) = o.try_fixnum() {
@@ -2076,10 +2108,10 @@ fn regexp_timeout_get(
 fn regexp_timeout_set(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg: Value,
 ) -> Result<Value> {
-    let arg = lfp.arg(0);
     let nanos = timeout_arg(vm, globals, arg)?;
     REGEXP_GLOBAL_TIMEOUT.with(|t| t.set(nanos));
     Ok(arg)

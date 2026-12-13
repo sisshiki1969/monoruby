@@ -10,17 +10,17 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("Symbol", SYMBOL_CLASS, None);
     globals.store[SYMBOL_CLASS].clear_alloc_func();
     globals.define_builtin_class_func(SYMBOL_CLASS, "all_symbols", all_symbols, 0);
-    globals.define_builtin_func(SYMBOL_CLASS, "<=>", cmp, 1);
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("<=>", CMP_SIG));
     globals.define_builtin(
         SYMBOL_CLASS,
-        builtin("===", eq, 1).inline(inline_gen2!(symbol_eq)),
+        builtin_sig("===", EQ_SIG).inline(inline_gen2!(symbol_eq)),
     );
     // No `Symbol#!=`, as in CRuby: `sym != x` is `BasicObject#!=`, whose
     // inline generator (`object_ne`) compares the two words while `==`
     // still resolves to this builtin.
     let eq_fid = globals.define_builtin(
         SYMBOL_CLASS,
-        builtin("==", eq, 1).inline(inline_gen2!(symbol_eq)),
+        builtin_sig("==", EQ_SIG).inline(inline_gen2!(symbol_eq)),
     );
     globals.store.set_symbol_eq_fid(eq_fid);
     globals.define_builtin_func(SYMBOL_CLASS, "to_s", sym_to_s, 0);
@@ -36,37 +36,34 @@ pub(super) fn init(globals: &mut Globals) {
     // caller would never see it (CRuby keeps these as C functions for
     // the same reason). `current_lep` skips native frames, so delegating
     // to the `String#…` builtin from here writes `$~` to the caller.
-    globals.define_builtin_func(SYMBOL_CLASS, "=~", sym_match_op, 1);
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("=~", SYM_MATCH_OP_SIG));
     globals.define_builtin(
         SYMBOL_CLASS,
-        builtin("[]", sym_aref, 1).max(2).aliases(&["slice"]),
+        builtin_sig("[]", SYM_AREF_SIG).aliases(&["slice"]),
     );
-    globals.define_builtin(SYMBOL_CLASS, builtin("match", sym_match, 1).max(2));
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("match", SYM_MATCH_SIG));
     // The rest of the String-like methods. They are native for a
     // different reason: CRuby runs them on the Symbol's own name
     // (`rb_sym2str`), so a program that redefines `Symbol#to_s` does not
     // change what `:a.upcase` or `:a.size` answer (#1929) — which a
     // `to_s.upcase.to_sym` in Ruby cannot promise.
-    globals.define_builtin(SYMBOL_CLASS, builtin("match?", sym_match_p, 1).max(2));
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("match?", SYM_MATCH_P_SIG));
     globals.define_builtin(
         SYMBOL_CLASS,
         builtin("length", sym_length, 0).aliases(&["size"]),
     );
     globals.define_builtin_func(SYMBOL_CLASS, "empty?", sym_empty, 0);
     globals.define_builtin_func(SYMBOL_CLASS, "encoding", sym_encoding, 0);
-    globals.define_builtin(SYMBOL_CLASS, builtin("upcase", sym_upcase, 0).rest());
-    globals.define_builtin(SYMBOL_CLASS, builtin("downcase", sym_downcase, 0).rest());
-    globals.define_builtin(
-        SYMBOL_CLASS,
-        builtin("capitalize", sym_capitalize, 0).rest(),
-    );
-    globals.define_builtin(SYMBOL_CLASS, builtin("swapcase", sym_swapcase, 0).rest());
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("upcase", SYM_UPCASE_SIG));
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("downcase", SYM_DOWNCASE_SIG));
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("capitalize", SYM_CAPITALIZE_SIG));
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("swapcase", SYM_SWAPCASE_SIG));
     globals.define_builtin(
         SYMBOL_CLASS,
         builtin("succ", sym_succ, 0).aliases(&["next"]),
     );
-    globals.define_builtin_func(SYMBOL_CLASS, "casecmp", sym_casecmp, 1);
-    globals.define_builtin_func(SYMBOL_CLASS, "casecmp?", sym_casecmp_p, 1);
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("casecmp", SYM_CASECMP_SIG));
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("casecmp?", SYM_CASECMP_P_SIG));
     globals.define_builtin(
         SYMBOL_CLASS,
         builtin("start_with?", sym_start_with, 0).variadic(),
@@ -318,13 +315,14 @@ fn sym_match_op(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     sym_string_call(
         vm,
         globals,
         lfp.self_val(),
         SymStr::MatchOp,
-        &[lfp.arg(0)],
+        &[arg0],
         None,
     )
 }
@@ -338,9 +336,16 @@ fn sym_match_op(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/=5b=5d.html]
 #[monoruby_builtin]
-fn sym_aref(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut args: Vec<Value> = vec![lfp.arg(0)];
-    if let Some(a1) = lfp.try_arg(1) {
+fn sym_aref(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let mut args: Vec<Value> = vec![arg0];
+    if let Some(a1) = arg1 {
         args.push(a1);
     }
     sym_string_call(vm, globals, lfp.self_val(), SymStr::Aref, &args, None)
@@ -356,9 +361,16 @@ fn sym_aref(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/match.html]
 #[monoruby_builtin]
-fn sym_match(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let mut args: Vec<Value> = vec![lfp.arg(0)];
-    if let Some(pos) = lfp.try_arg(1) {
+fn sym_match(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let mut args: Vec<Value> = vec![arg0];
+    if let Some(pos) = arg1 {
         args.push(pos);
     }
     sym_string_call(
@@ -383,9 +395,11 @@ fn sym_match_p(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let mut args: Vec<Value> = vec![lfp.arg(0)];
-    if let Some(pos) = lfp.try_arg(1) {
+    let mut args: Vec<Value> = vec![arg0];
+    if let Some(pos) = arg1 {
         args.push(pos);
     }
     sym_string_call(vm, globals, lfp.self_val(), SymStr::MatchP, &args, None)
@@ -447,8 +461,13 @@ fn sym_encoding(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/upcase.html]
 #[monoruby_builtin]
-fn sym_upcase(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn sym_upcase(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     sym_string_map(vm, globals, lfp.self_val(), SymStr::Upcase, &args)
 }
 
@@ -464,8 +483,8 @@ fn sym_downcase(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
     sym_string_map(vm, globals, lfp.self_val(), SymStr::Downcase, &args)
 }
 
@@ -481,8 +500,8 @@ fn sym_capitalize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
     sym_string_map(vm, globals, lfp.self_val(), SymStr::Capitalize, &args)
 }
 
@@ -498,8 +517,8 @@ fn sym_swapcase(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] args: Array,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
     sym_string_map(vm, globals, lfp.self_val(), SymStr::Swapcase, &args)
 }
 
@@ -529,11 +548,12 @@ fn sym_casecmp(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    if lfp.arg(0).try_symbol().is_none() {
+    if arg0.try_symbol().is_none() {
         return Ok(Value::nil());
     }
-    let other = sym_string(lfp.arg(0));
+    let other = sym_string(arg0);
     sym_string_call(vm, globals, lfp.self_val(), SymStr::Casecmp, &[other], None)
 }
 
@@ -551,11 +571,12 @@ fn sym_casecmp_p(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    if lfp.arg(0).try_symbol().is_none() {
+    if arg0.try_symbol().is_none() {
         return Ok(Value::nil());
     }
-    let other = sym_string(lfp.arg(0));
+    let other = sym_string(arg0);
     sym_string_call(
         vm,
         globals,
@@ -631,9 +652,8 @@ fn all_symbols(_: &mut Executor, _: &mut Globals, _lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/=3c=3d=3e.html]
 #[monoruby_builtin]
-fn cmp(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn cmp(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, rhs: Value) -> Result<Value> {
     let lhs = lfp.self_val();
-    let rhs = lfp.arg(0);
     match (lhs.as_symbol(), rhs.try_symbol()) {
         (lhs, Some(rhs)) => Ok(Value::from_ord(lhs.compare(&rhs))),
         (_, None) => Ok(Value::nil()),
@@ -647,9 +667,8 @@ fn cmp(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Va
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Symbol/i/=3d=3d.html]
 #[monoruby_builtin]
-fn eq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn eq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, rhs: Value) -> Result<Value> {
     let lhs = lfp.self_val();
-    let rhs = lfp.arg(0);
     match (lhs.as_symbol(), rhs.try_symbol()) {
         (lhs, Some(rhs)) => Ok(Value::bool(lhs == rhs)),
         (_, None) => Ok(Value::bool(false)),
