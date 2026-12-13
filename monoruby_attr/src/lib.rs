@@ -201,14 +201,21 @@ fn declared_args_shim(
 
 #[proc_macro_attribute]
 pub fn monoruby_builtin(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    let mut ast = parse_macro_input!(item as ItemFn);
+    builtin_tokens(parse_macro_input!(item as ItemFn)).into()
+}
+
+/// What `#[monoruby_builtin]` makes of the body *ast*: the body itself
+/// (renamed `__<name>`), the shim and `<NAME>_SIG` of its declared
+/// arguments, and the extern wrapper; or the compile error that a wrong
+/// declaration is.
+fn builtin_tokens(mut ast: ItemFn) -> proc_macro2::TokenStream {
     let base_name = ast.sig.ident.clone();
     let func_name = format!("__{}", base_name);
     let wrapped = Ident::new(&func_name, Span::call_site());
     ast.sig.ident = wrapped.clone();
     let args = match declared_args(&mut ast) {
         Ok(args) => args,
-        Err(e) => return e.to_compile_error().into(),
+        Err(e) => return e.to_compile_error(),
     };
     // With declared arguments, the extern wrapper calls a shim that takes
     // them out of the frame and hands them to the body.
@@ -217,7 +224,7 @@ pub fn monoruby_builtin(_attr: TokenStream, item: TokenStream) -> TokenStream {
     } else {
         match declared_args_shim(&base_name, &wrapped, &ast.vis, &args) {
             Ok((shim_name, tokens)) => (shim_name, tokens),
-            Err(e) => return e.to_compile_error().into(),
+            Err(e) => return e.to_compile_error(),
         }
     };
 
@@ -257,15 +264,156 @@ pub fn monoruby_builtin(_attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
     );
-    let r#gen = quote! {
+    quote! {
         #ast
 
         #shim
 
         #ast2
-    };
+    }
+}
 
-    r#gen.into()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(f: ItemFn) -> String {
+        builtin_tokens(f).to_string()
+    }
+
+    fn error_of(f: ItemFn) -> String {
+        let out = expand(f);
+        assert!(out.contains("compile_error"), "{out}");
+        out
+    }
+
+    #[test]
+    fn no_declared_arguments() {
+        let out = expand(parse_quote!(
+            fn f(
+                vm: &mut Executor,
+                globals: &mut Globals,
+                lfp: Lfp,
+                pc: BytecodePtr,
+            ) -> Result<Value> {
+                Ok(lfp.arg(0))
+            }
+        ));
+        assert!(out.contains("fn __f"), "{out}");
+        assert!(!out.contains("F_SIG"), "{out}");
+    }
+
+    #[test]
+    fn every_kind() {
+        let out = expand(parse_quote!(
+            pub(crate) fn probe(
+                vm: &mut Executor,
+                globals: &mut Globals,
+                lfp: Lfp,
+                pc: BytecodePtr,
+                a: Value,
+                b: i64,
+                c: Option<Value>,
+                d: Option<i64>,
+                #[rest] e: Array,
+                #[kw] f: Option<Value>,
+                #[kw(r#in)] g: Option<Value>,
+            ) -> Result<Value> {
+                Ok(a)
+            }
+        ));
+        let out = out.replace(' ', "");
+        for want in [
+            "fn__probe_args(",
+            "pub(crate)constPROBE_SIG",
+            "min:2usize",
+            "max:4usize",
+            "rest:true",
+            "kw:&[\"f\",\"in\"]",
+            "leta=lfp.arg(0usize);",
+            "letb=lfp.arg(1usize).num2long(vm,globals)?;",
+            "letc=lfp.try_arg(2usize);",
+            "lete=lfp.arg(4usize).as_array();",
+            "letg=lfp.try_arg(6usize);",
+        ] {
+            assert!(out.contains(want), "{want} in {out}");
+        }
+        // The markers are taken off the body.
+        assert!(!out.contains("#[rest]"), "{out}");
+    }
+
+    #[test]
+    fn wrong_declarations() {
+        for (f, msg) in [
+            (
+                parse_quote!(
+                    fn f(vm: V, globals: G, lfp: L, pc: P, x: String) -> R {}
+                ),
+                "a declared builtin argument is",
+            ),
+            (
+                parse_quote!(
+                    fn f(vm: V, globals: G, lfp: L, pc: P, (x, y): (Value, Value)) -> R {}
+                ),
+                "must be a plain name",
+            ),
+            (
+                parse_quote!(
+                    fn f(vm: V, globals: G, lfp: L, pc: P, #[kw(1)] x: Option<Value>) -> R {}
+                ),
+                "expected identifier",
+            ),
+            (
+                parse_quote!(
+                    fn f(vm: V, globals: G, lfp: L, pc: P, x: Option<Value>, y: Value) -> R {}
+                ),
+                "a required argument cannot follow an optional one",
+            ),
+            (
+                parse_quote!(
+                    fn f(vm: V, globals: G, lfp: L, pc: P, #[rest] x: Array, y: Value) -> R {}
+                ),
+                "a positional argument cannot follow",
+            ),
+            (
+                parse_quote!(
+                    fn f(
+                        vm: V,
+                        globals: G,
+                        lfp: L,
+                        pc: P,
+                        #[kw] x: Option<Value>,
+                        y: Option<Value>,
+                    ) -> R {
+                    }
+                ),
+                "a positional argument cannot follow",
+            ),
+            (
+                parse_quote!(
+                    fn f(
+                        vm: V,
+                        globals: G,
+                        lfp: L,
+                        pc: P,
+                        #[rest] x: Array,
+                        #[rest] y: Array,
+                    ) -> R {
+                    }
+                ),
+                "comes once, before any",
+            ),
+        ] {
+            let out = error_of(f);
+            assert!(out.contains(msg), "{msg} in {out}");
+        }
+        let mut f: ItemFn = parse_quote!(
+            fn f(vm: V, globals: G, lfp: L, pc: P, x: Value) -> R {}
+        );
+        f.sig.inputs.push(parse_quote!(&self));
+        let out = error_of(f);
+        assert!(out.contains("takes no `self`"), "{out}");
+    }
 }
 
 /// Generate a Value-wrapper object type deref-ing to its `*Inner`.
