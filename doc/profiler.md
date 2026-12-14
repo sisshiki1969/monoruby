@@ -32,8 +32,8 @@ change; measured with cachegrind it is within ±0.4% Ir of master
 | `MONORUBY_PROF` | Comma list of `cpu`, `alloc`, `malloc`, or `all` | (off) |
 | `MONORUBY_PROF_CLOCK` | `wall`: every thread that runs Ruby, each on a high-resolution wall-clock timer of its own while it runs, and every wait (for the GVL, in a call without it, parked) recorded whole ([below](#waits-the-wall-clock-mode)). `cpu`: CPU time, every thread that runs Ruby, each on its own CPU clock (one `CLOCK_THREAD_CPUTIME_ID` timer per thread), but only as fine as the kernel tick (often 4 ms, i.e. ~250 Hz); no waits | `wall` |
 | `MONORUBY_PROF_HZ` | Sampling rate | 1000 |
-| `MONORUBY_PROF_ALLOC_EVERY` | Record the whole stack of every N-th object allocation (the per-class / per-method counts are exact regardless) | 64 |
-| `MONORUBY_PROF_MALLOC_EVERY` | Record the stacks of every N-th `malloc` | 64 |
+| `MONORUBY_PROF_ALLOC_EVERY` | Record the whole stack of one object allocation in N, picked at random in each run of N (the per-class / per-method counts are exact regardless) | 64 |
+| `MONORUBY_PROF_MALLOC_EVERY` | Record the stacks of one `malloc` in N, picked the same way | 64 |
 | `MONORUBY_PROF_OUT` | Write the report to `PREFIX.txt`, [the viewer](#the-viewer-prefixhtml) to `PREFIX.html` and the stacks to `PREFIX.{cpu,alloc,malloc}.folded` | stderr, nothing else |
 | `MONORUBY_PROF_INLINE` | `1`: show frameless-inlined callees as frames of their own (see [below](#frameless-inlined-callees-monoruby_prof_inline1)) | (off) |
 | `MONORUBY_PROF_TOP` | Rows per table | 30 |
@@ -325,6 +325,21 @@ then as `object+offset`.
 
 ## Limits
 
+- The sampled stacks of objects and `malloc`s are one event in N, picked
+  at random within each run of N events (a thread's own sequence, with
+  a fixed seed per thread). Taking every N-th instead would lock onto a
+  program that repeats itself with a period sharing a factor with N — an
+  A and a B allocated in turn, N = 2, and every sample is a B — however
+  long it ran. Each sample stands for N events, so the estimates are
+  unbiased, but they are estimates: a class with few allocations can be
+  missed or over-counted by one sample's N.
+- A sample reads the interrupted thread's frames directly on its own
+  stack, the running fiber's stack and the running executor; anything
+  else (a frame captured on the heap, the native chain past the stack) is
+  probed with `process_vm_readv`. Where that call is unavailable (some
+  sandboxes answer `ENOSYS` or `EPERM`) those reads fail, the samples can
+  show fewer Ruby frames or none ("outside Ruby"), and the report and the
+  page say how many samples were affected.
 - A record keeps at most 256 Ruby frames, the newest. A deeper stack is
   cut: its root is a `[truncated: more callers]` frame, and the report
   (and the page) says how many stacks were cut.

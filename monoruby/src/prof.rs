@@ -246,16 +246,22 @@ thread_local! {
     /// This OS thread's own stack, `[lo, hi)` (0 = unknown).
     static STACK_LO: Cell<usize> = const { Cell::new(0) };
     static STACK_HI: Cell<usize> = const { Cell::new(0) };
+    /// The stack of the fiber [`EXEC`] runs on, `[lo, hi)` (0: none,
+    /// [`EXEC`] runs on the thread's own stack).
+    static FIBER_LO: Cell<usize> = const { Cell::new(0) };
+    static FIBER_HI: Cell<usize> = const { Cell::new(0) };
     /// The runtime phase this thread is in ([`Phase`]).
     static PHASE: Cell<u8> = const { Cell::new(0) };
     /// Set while the profiler itself runs on this thread, so that its own
     /// allocations are not sampled.
     static BUSY: Cell<bool> = const { Cell::new(false) };
-    static MALLOC_TICK: Cell<u64> = const { Cell::new(0) };
+    /// Which `malloc`s of this thread get their stacks recorded.
+    static MALLOC_STRIDE: Cell<Stride> = const { Cell::new(Stride::new()) };
     /// The profiler's number for this OS thread ([`ThreadInfo::no`]);
     /// [`OTHER_THREAD`] for a thread that never ran Ruby.
     static THREAD_NO: Cell<u32> = const { Cell::new(OTHER_THREAD) };
-    static ALLOC_TICK: Cell<u64> = const { Cell::new(0) };
+    /// Which object allocations of this thread get their stacks recorded.
+    static ALLOC_STRIDE: Cell<Stride> = const { Cell::new(Stride::new()) };
     /// This thread's sampling timer, a `timer_t` as returned by
     /// `timer_create`.
     #[cfg(target_os = "linux")]
@@ -264,6 +270,86 @@ thread_local! {
     /// wait ([`pause_thread_timer`]).
     #[cfg(target_os = "linux")]
     static TIMER_LEFT: Cell<Option<libc::itimerspec>> = const { Cell::new(None) };
+}
+
+///
+/// One event in *every* N, for the sampled stacks: the events are cut into
+/// blocks of N, and in each block the one recorded is picked at random.
+/// Taking every N-th event instead locks onto a program that repeats
+/// itself with a period that shares a factor with N (allocate an A and a B
+/// in turn, and with N = 2 every sample is a B), however long it runs;
+/// the random pick keeps one sample per N events, so each still stands for
+/// N, and the estimate is unbiased whatever the period.
+///
+/// Plain data in a `Cell`: the allocation hooks run inside the global
+/// allocator, where nothing may allocate.
+///
+#[derive(Clone, Copy)]
+struct Stride {
+    /// Events seen.
+    tick: u64,
+    /// The event to record next (0: not yet picked).
+    next: u64,
+    /// xorshift64* state (0: not yet seeded).
+    rng: u64,
+}
+
+/// Seeds the threads' [`Stride`]s, one after another.
+static STRIDE_SEEDS: AtomicU64 = AtomicU64::new(0);
+
+impl Stride {
+    const fn new() -> Self {
+        Stride {
+            tick: 0,
+            next: 0,
+            rng: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_seed(seed: u64) -> Self {
+        Stride {
+            tick: 0,
+            next: 0,
+            rng: splitmix64(seed),
+        }
+    }
+
+    fn random(&mut self) -> u64 {
+        if self.rng == 0 {
+            self.rng = splitmix64(STRIDE_SEEDS.fetch_add(1, Ordering::Relaxed));
+        }
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// Count one event; whether it is the one of its block to record.
+    fn hit(&mut self, every: u64) -> bool {
+        let every = every.max(1);
+        self.tick += 1;
+        if self.next == 0 {
+            self.next = 1 + self.random() % every;
+        }
+        if self.tick < self.next {
+            return false;
+        }
+        // The first event after the block this one is in, plus the pick.
+        let block_end = (self.tick - 1) / every * every + every;
+        self.next = block_end + 1 + self.random() % every;
+        true
+    }
+}
+
+/// A well-mixed, never-zero word from *x* (splitmix64's finalizer).
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) | 1
 }
 
 ///
@@ -324,7 +410,16 @@ pub(crate) fn phase(phase: Phase) -> PhaseGuard {
 ///
 #[inline]
 pub(crate) fn set_executor(exec: *const Executor) {
-    EXEC.set(NonNull::new(exec as _).map(ExecutorRef));
+    let exec = NonNull::new(exec as *mut Executor);
+    // SAFETY: a non-null *exec* is a live executor, about to run on this
+    // thread.
+    let (lo, hi) = exec.map_or((0, 0), |e| unsafe { e.as_ref().prof_stack });
+    // The bounds go first: a sample taken in between reads the new
+    // executor with the old bounds, which then just do not match its sp.
+    FIBER_LO.set(0);
+    FIBER_HI.set(hi);
+    FIBER_LO.set(lo);
+    EXEC.set(exec.map(ExecutorRef));
 }
 
 /// Whether anything is being profiled (the callers of [`enter_thread`]
@@ -509,6 +604,67 @@ static BUF: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
 static BUF_LEN: AtomicUsize = AtomicUsize::new(0);
 static BUF_POS: AtomicUsize = AtomicUsize::new(0);
 static DROPPED: AtomicUsize = AtomicUsize::new(0);
+/// Who may write records: `finish` closes it, and waits for the writers
+/// under way, before it reads the buffer.
+static GATE: Gate = Gate::new();
+
+///
+/// Writers of the sample buffer (any thread, a signal handler included)
+/// against the one reader at exit. A writer announces itself, then looks
+/// whether writing is still allowed; the reader forbids it, then looks
+/// whether anyone announced themselves (all SeqCst), so either the writer
+/// sees the gate closed, or the reader sees the writer and waits for it.
+/// A writer never waits.
+///
+struct Gate {
+    closed: AtomicBool,
+    writers: AtomicUsize,
+}
+
+impl Gate {
+    const fn new() -> Self {
+        Gate {
+            closed: AtomicBool::new(false),
+            writers: AtomicUsize::new(0),
+        }
+    }
+
+    /// Start writing; `false`: writing is over, and nothing was entered.
+    fn enter(&self) -> bool {
+        self.writers.fetch_add(1, Ordering::SeqCst);
+        if self.closed.load(Ordering::SeqCst) {
+            self.writers.fetch_sub(1, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    /// The write [`enter`](Self::enter) started is complete (Release: for
+    /// whoever sees the count drop).
+    fn leave(&self) {
+        self.writers.fetch_sub(1, Ordering::Release);
+    }
+
+    ///
+    /// Turn new writers away and wait, at most *limit*, for those under
+    /// way; whether they all finished. Never called from a signal
+    /// handler: a handler that interrupted a writer on the calling thread
+    /// has returned by now, and a writer on another thread waits for
+    /// nothing, so the wait is short.
+    ///
+    fn close(&self, limit: std::time::Duration) -> bool {
+        self.closed.store(true, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while self.writers.load(Ordering::SeqCst) != 0 {
+            if start.elapsed() > limit {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        true
+    }
+}
 
 fn buf_init(words: usize) {
     // SAFETY: an anonymous private mapping, owned by this module for the
@@ -544,12 +700,16 @@ fn buf_push(
     if buf.is_null() {
         return;
     }
+    if !GATE.enter() {
+        return;
+    }
     let len = HEADER + ruby.len() + native.len() + site.is_some() as usize;
     let thread = THREAD_NO.try_with(|t| t.get()).unwrap_or(OTHER_THREAD);
     let now = now_ns();
     let pos = BUF_POS.fetch_add(len, Ordering::Relaxed);
     if pos + len > BUF_LEN.load(Ordering::Relaxed) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
+        GATE.leave();
         return;
     }
     // SAFETY: `pos..pos + len` was reserved for this record alone and lies
@@ -572,6 +732,7 @@ fn buf_push(
             *p.add(ruby.len() + native.len()) = site;
         }
     }
+    GATE.leave();
 }
 
 //
@@ -591,26 +752,47 @@ struct Reader {
     trusted: bool,
     lo: usize,
     hi: usize,
+    /// The running executor itself, `[lo, hi)`: alive while it runs.
+    exec_lo: usize,
+    exec_hi: usize,
     pages: [usize; 16],
     n: usize,
+    /// A probe found `process_vm_readv` unavailable (`ENOSYS`, `EPERM`):
+    /// what it was to read is unknown, not unmapped.
+    unavailable: bool,
 }
 
 impl Reader {
     fn new(sp: usize) -> Self {
         let lo = STACK_LO.try_with(|h| h.get()).unwrap_or(0);
         let hi = STACK_HI.try_with(|h| h.get()).unwrap_or(0);
-        // On a fiber's stack nothing is known to be mapped.
+        let flo = FIBER_LO.try_with(|h| h.get()).unwrap_or(0);
+        let fhi = FIBER_HI.try_with(|h| h.get()).unwrap_or(0);
+        // The live part of the stack *sp* is on: the thread's own, or the
+        // running fiber's. Elsewhere nothing is known to be mapped.
         let (lo, hi) = if lo <= sp && sp < hi {
             (sp, hi)
+        } else if flo != 0 && flo <= sp && sp < fhi {
+            (sp, fhi)
         } else {
             (0, 0)
+        };
+        let (exec_lo, exec_hi) = match EXEC.try_with(|e| e.get()).unwrap_or(None) {
+            Some(e) => {
+                let p = e.0.as_ptr() as usize;
+                (p, p + std::mem::size_of::<Executor>())
+            }
+            None => (0, 0),
         };
         Reader {
             trusted: false,
             lo,
             hi,
+            exec_lo,
+            exec_hi,
             pages: [0; 16],
             n: 0,
+            unavailable: false,
         }
     }
 
@@ -621,8 +803,11 @@ impl Reader {
             trusted: true,
             lo: 0,
             hi: 0,
+            exec_lo: 0,
+            exec_hi: 0,
             pages: [0; 16],
             n: 0,
+            unavailable: false,
         }
     }
 
@@ -640,6 +825,11 @@ impl Reader {
         // of the last eight bytes of the address space would wrap to
         // `0 <= hi` and be dereferenced.
         if addr >= self.lo && addr.checked_add(8).is_some_and(|end| end <= self.hi) {
+            return Some(unsafe { *(addr as *const u64) });
+        }
+        // SAFETY: inside the executor running on this thread, which lives
+        // as long as it runs.
+        if addr >= self.exec_lo && addr.checked_add(8).is_some_and(|end| end <= self.exec_hi) {
             return Some(unsafe { *(addr as *const u64) });
         }
         let page = addr & !4095;
@@ -670,6 +860,12 @@ impl Reader {
         // as an error instead of faulting; it is async-signal-safe.
         let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
         if n != 8 {
+            // An unmapped address answers EFAULT; a kernel or sandbox
+            // without the call (or one that forbids it) answers these, and
+            // then nothing outside the known stacks can be read at all.
+            if n < 0 && matches!(errno(), libc::ENOSYS | libc::EPERM) {
+                self.unavailable = true;
+            }
             return None;
         }
         if self.n < self.pages.len() {
@@ -799,6 +995,9 @@ fn take_sample(
     let exec = EXEC.try_with(|e| e.get()).unwrap_or(None);
     let phase = PHASE.try_with(|p| p.get()).unwrap_or(0);
     let (nr, truncated) = walk_ruby(&mut ruby_reader, exec, &mut ruby);
+    if ruby_reader.unavailable {
+        UNREADABLE.fetch_add(1, Ordering::Relaxed);
+    }
     let nn = if fp != 0 && native_depth != 0 {
         let out = &mut native[..native_depth.min(MAX_NATIVE)];
         walk_native(&mut native_reader, fp, out, false).0
@@ -829,6 +1028,9 @@ fn current_fp() -> usize {
 //
 
 static CPU_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+/// Records whose Ruby stack could not be read whole because
+/// `process_vm_readv` is unavailable ([`Reader::unavailable`]).
+static UNREADABLE: AtomicUsize = AtomicUsize::new(0);
 static CPU_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
@@ -1237,9 +1439,10 @@ pub(crate) fn on_object_alloc(class: ClassId) {
     });
     let key = (func, class.u32(), site.unwrap_or(0));
     let _ = ALLOC_TABLE.try_with(|t| *t.0.borrow_mut().entry(key).or_insert(0) += 1);
-    let tick = ALLOC_TICK.get() + 1;
-    ALLOC_TICK.set(tick);
-    if tick % config().alloc_every == 0 {
+    let mut stride = ALLOC_STRIDE.get();
+    let hit = stride.hit(config().alloc_every);
+    ALLOC_STRIDE.set(stride);
+    if hit {
         take_sample(
             KIND_ALLOC,
             class.u32() as u64,
@@ -1373,14 +1576,15 @@ fn on_malloc(size: usize) {
     }
     MALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
     MALLOC_BYTES.fetch_add(size as u64, Ordering::Relaxed);
-    let Ok(tick) = MALLOC_TICK.try_with(|t| {
-        let v = t.get() + 1;
-        t.set(v);
-        v
+    let Ok(hit) = MALLOC_STRIDE.try_with(|t| {
+        let mut stride = t.get();
+        let hit = stride.hit(every);
+        t.set(stride);
+        hit
     }) else {
         return;
     };
-    if tick % every != 0 || BUSY.try_with(|b| b.replace(true)).unwrap_or(true) {
+    if !hit || BUSY.try_with(|b| b.replace(true)).unwrap_or(true) {
         return;
     }
     let _phase = phase(Phase::Prof);
@@ -1795,7 +1999,9 @@ fn records() -> Vec<Record<'static>> {
         .min(BUF_LEN.load(Ordering::Relaxed));
     // SAFETY: `0..end` holds complete records (a record past the end of
     // the buffer was dropped without being written), and nothing writes
-    // any more: the timer is off and the hooks are disabled.
+    // any more: `GATE` has turned new writers away and waited for the
+    // ones under way. (Should one have outlived its bounded wait, its
+    // header may still read 0, where the walk below stops.)
     let words = unsafe { std::slice::from_raw_parts(buf, end) };
     let mut i = 0;
     while i + HEADER <= words.len() {
@@ -2569,6 +2775,11 @@ pub(crate) fn finish(globals: &Globals) {
     ALLOC_ON.store(false, Ordering::Relaxed);
     MALLOC_EVERY.store(0, Ordering::Relaxed);
     let _busy = BUSY.replace(true);
+    if !GATE.close(std::time::Duration::from_secs(1)) {
+        eprintln!(
+            "monoruby prof: a record was still being written after 1 s; the report may lack it"
+        );
+    }
 
     let cfg = config();
     let mut out = String::new();
@@ -2806,6 +3017,13 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, end: u64, 
         let _ = writeln!(
             out,
             "WARNING: {dropped} samples dropped (sample buffer full; raise MONORUBY_PROF_BUF_MB)"
+        );
+    }
+    let unreadable = UNREADABLE.load(Ordering::Relaxed);
+    if unreadable != 0 {
+        let _ = writeln!(
+            out,
+            "WARNING: {unreadable} samples could not read their whole Ruby stack: process_vm_readv is unavailable here (ENOSYS / EPERM), so memory outside the running stack and executor is unreadable; such samples can show fewer frames or none (\"outside Ruby\")"
         );
     }
     let truncated = records.iter().filter(|r| r.truncated).count();
@@ -3726,7 +3944,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, end: u64, 
         let (wall, cpu) = clock.unwrap_or_default();
         let _ = write!(
             meta,
-            ",\"monoruby\":\"{}\",\"target\":\"{}-{}\",\"epoch\":{},\"elapsed\":{:.6},\"wall\":{wall:.6},\"cpuTime\":{cpu:.6},\"modes\":{{\"cpu\":{},\"alloc\":{},\"malloc\":{}}},\"clock\":\"{}\",\"hz\":{},\"samples\":{},\"buckets\":{},\"span\":{:.6},\"msPerSample\":{:.6},\"waitTier\":{},\"inline\":{},\"inlineBodies\":{},\"dropped\":{dropped},\"truncated\":{truncated},\"maxRuby\":{MAX_RUBY}}}",
+            ",\"monoruby\":\"{}\",\"target\":\"{}-{}\",\"epoch\":{},\"elapsed\":{:.6},\"wall\":{wall:.6},\"cpuTime\":{cpu:.6},\"modes\":{{\"cpu\":{},\"alloc\":{},\"malloc\":{}}},\"clock\":\"{}\",\"hz\":{},\"samples\":{},\"buckets\":{},\"span\":{:.6},\"msPerSample\":{:.6},\"waitTier\":{},\"inline\":{},\"inlineBodies\":{},\"dropped\":{dropped},\"unreadable\":{unreadable},\"truncated\":{truncated},\"maxRuby\":{MAX_RUBY}}}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::ARCH,
             std::env::consts::OS,
@@ -3973,6 +4191,50 @@ mod tests {
         assert!(a.time != 0 && a.time <= b.time && b.time <= c.time);
     }
 
+    /// The sampled stacks take one event in N, picked at random in each
+    /// block of N: a program that repeats itself with a period sharing a
+    /// factor with N is still estimated right (#2503), every block gives
+    /// exactly one sample, and N = 1 takes every event.
+    #[test]
+    fn strided_sampling_does_not_lock_onto_a_period() {
+        // A and B in turn, N = 2: every-N-th would see only B.
+        let mut s = Stride::with_seed(1);
+        let mut hits = [0u64; 2];
+        for i in 0..100_000u64 {
+            if s.hit(2) {
+                hits[(i % 2) as usize] += 1;
+            }
+        }
+        assert_eq!(50_000, hits[0] + hits[1]);
+        for h in hits {
+            assert!((24_000..=26_000).contains(&h), "{hits:?}");
+        }
+        // 63 A then one B, N = 64: every-N-th would see no B at all.
+        let mut s = Stride::with_seed(2);
+        let mut b = 0u64;
+        let mut all = 0u64;
+        for i in 0..64 * 20_000u64 {
+            if s.hit(64) {
+                all += 1;
+                b += (i % 64 == 63) as u64;
+            }
+        }
+        assert_eq!(20_000, all);
+        let est = b * 64;
+        assert!(
+            (15_000..=25_000).contains(&est),
+            "B estimated {est} of 20000"
+        );
+        // N = 1: every event.
+        let mut s = Stride::with_seed(3);
+        assert!((0..1000).all(|_| s.hit(1)));
+        // Exactly one per block, the block's events counted from 1.
+        let mut s = Stride::with_seed(4);
+        for _ in 0..1000 {
+            assert_eq!(1, (0..7).filter(|_| s.hit(7)).count());
+        }
+    }
+
     /// A Ruby stack of exactly [`MAX_RUBY`] frames is whole; one more
     /// frame and it is cut, which the walk says (#2505).
     #[test]
@@ -4199,6 +4461,38 @@ mod tests {
             json.matches(['}', ']']).count()
         );
         assert!(!json.contains(['<', '>', '&']));
+    }
+
+    /// The reader at exit waits for a record being written, and turns a
+    /// later writer away (#2507): a writer that has reserved its place
+    /// and is paused when the reader closes the gate finishes before the
+    /// reader goes on.
+    #[test]
+    fn closing_the_gate_waits_for_a_writer_under_way() {
+        use std::sync::{Arc, Barrier};
+        let gate = Arc::new(Gate::new());
+        let slot = Arc::new(AtomicU64::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let w = {
+            let (gate, slot, entered) = (gate.clone(), slot.clone(), entered.clone());
+            std::thread::spawn(move || {
+                assert!(gate.enter());
+                entered.wait();
+                // Paused between the reservation and the write.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                slot.store(42, Ordering::Relaxed);
+                gate.leave();
+            })
+        };
+        entered.wait();
+        assert!(gate.close(std::time::Duration::from_secs(10)));
+        assert_eq!(42, slot.load(Ordering::Relaxed));
+        assert!(!gate.enter());
+        w.join().unwrap();
+        // A writer that never finishes: the wait gives up.
+        let stuck = Gate::new();
+        assert!(stuck.enter());
+        assert!(!stuck.close(std::time::Duration::from_millis(10)));
     }
 
     fn init_test_buffer() {

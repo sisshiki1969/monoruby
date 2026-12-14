@@ -1633,6 +1633,7 @@ function init() {
     "MONORUBY_PROF=" + modes + (M.modes.cpu ? " · " + M.hz + " Hz, " + M.clock + " clock" : "") +
     (M.inline ? " · frameless-inlined callees shown as frames" : "");
   const warn = document.getElementById("warnings");
+  if (M.unreadable) warn.append(el("div", { class: "warn", text: fmtInt(M.unreadable) + " samples could not read their whole Ruby stack: process_vm_readv is unavailable here (ENOSYS / EPERM). Such samples can show fewer frames, or none (outside Ruby)." }));
   if (M.truncated) warn.append(el("div", { class: "warn", text: fmtInt(M.truncated) + " stacks had more than " + M.maxRuby + " Ruby frames: their oldest frames are cut, and they start at a \u201c[truncated: more callers]\u201d frame." }));
   if (M.dropped) warn.append(el("div", { class: "warn", text: fmtInt(M.dropped) + " samples were dropped: the sample buffer was full (raise MONORUBY_PROF_BUF_MB)." }));
   if (M.modes.cpu && M.modes.alloc) warn.append(el("div", { class: "warn", text: "Objects were counted in this run, which turns the JIT's inline allocation off: the CPU times are not representative. Profile cpu in a run of its own for timings." }));
