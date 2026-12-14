@@ -69,14 +69,14 @@ Things to try in it:
 - **Drag over the first 300 ms of the time line.** Every table and flame
   graph on the page is recomputed for just that part, and it is a different
   program from the steady state: optcarrot is building its lookup tables
-  (`Array#transpose`, `PPU#setup_lut`), the JIT compiler takes 14% of the
-  samples, and JIT code under a third instead of three quarters. A click,
+  (`Array#transpose`) while its first frames run, the JIT compiler takes 14%
+  of the samples, and JIT code under half instead of three quarters. A click,
   or *Whole run*, clears the selection.
 - **Click *JIT compile* in the legend above the time line.** The other
   tiers turn gray and the compiler's share stands on the baseline, so the
-  bursts of compiling are easy to find: most of them in the first 320 ms,
-  and a tall one at about 450 ms. A second click brings the other tiers
-  back.
+  bursts of compiling are easy to find: most of them in the first 230 ms,
+  a tall one at about 740 ms, and one at the very end. A second click
+  brings the other tiers back.
 - **[Flame graph](profiler/optcarrot.html#flame).** Ruby frames are neutral;
   the colored frame under each stack is the tier the sample was counted in.
   `Optcarrot::PPU#render_pixel` is in italics and marked `[inlined]`: the JIT
@@ -96,7 +96,7 @@ Things to try in it:
   method, every collection timed, and `malloc` by Ruby method and by Rust
   call site.
 
-The page is one file with the run's data in it (about 250 KB here, 80 KB of
+The page is one file with the run's data in it (about 210 KB here, 80 KB of
 it the viewer), so it needs no server and no network and can be attached to
 an issue or archived as it is. The same run's text report is
 [optcarrot.txt](profiler/optcarrot.txt).
@@ -113,36 +113,34 @@ cd benchmark
 MONORUBY_PROF=cpu MONORUBY_PROF_OUT=aobench-cpu monoruby app_aobench.rb
 ```
 
-**[Open the aobench page](profiler/aobench-cpu.html)** (110 KB), or read
+**[Open the aobench page](profiler/aobench-cpu.html)** (100 KB), or read
 [its text report](profiler/aobench-cpu.txt), which starts like this (the
 lines of each table's caption left out):
 
 ```text
----- CPU: 3051 samples, each Ruby thread's wall clock at 1000 Hz ----
-sampled run: 3.051 s wall, 3.048 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
+---- CPU: 2163 samples, each Ruby thread's wall clock at 1000 Hz ----
+sampled run: 2.164 s wall, 2.163 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
   tier                                 samples       %
-  JIT code                                1925   63.1%
-  VM interpreter                             6    0.2%
-  JIT stubs / invokers / wrappers          132    4.3%
-  builtins / runtime (Rust, libc)          898   29.4%
-  GC                                        53    1.7%
-  JIT compile                               23    0.8%
-  malloc / free                             13    0.4%
-  outside Ruby (no Ruby frame)               1    0.0%
+  JIT code                                1364   63.1%
+  JIT stubs / invokers / wrappers          119    5.5%
+  builtins / runtime (Rust, libc)          624   28.8%
+  GC                                        33    1.5%
+  JIT compile                               15    0.7%
+  malloc / free                              8    0.4%
 
 methods by self time (top 30)
      self      %   total      %    jit    vm  stub native    gc  ...  method
-     1149  37.7%    1149  37.7%    956     0    70     91    32  ...  Sphere#intersect (app_aobench.rb:75)
-     1066  34.9%    2719  89.1%    541     0    18    493    13  ...  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
-      330  10.8%     330  10.8%    300     0    24      2     4  ...  Plane#intersect (app_aobench.rb:106)
-      232   7.6%     232   7.6%      3     0    12    217     0  ...  Kernel#rand (native)
+      810  37.4%     810  37.4%    659     0    72     62    16  ...  Sphere#intersect (app_aobench.rb:75)
+      776  35.9%    1956  90.4%    405     0    18    339    14  ...  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
+      240  11.1%     240  11.1%    218     0    15      4     2  ...  Plane#intersect (app_aobench.rb:106)
+      171   7.9%     171   7.9%      1     0    11    159     0  ...  Kernel#rand (native)
 ```
 
 Every sample is in exactly one tier, and a method's self time is split by
-tier: `Sphere#intersect` spent 956 of its 1149 samples in its own compiled
-code, 91 in the runtime and 32 in the collector, which ran for the vectors
+tier: `Sphere#intersect` spent 659 of its 810 samples in its own compiled
+code, 62 in the runtime and 16 in the collector, which ran for the vectors
 it allocates. `Kernel#rand` is a native method and a frame of its own.
 
 ## A third example: a server's threads
@@ -165,7 +163,7 @@ wrk -t2 -c16 -d5s http://127.0.0.1:9292/
 ```
 
 **[Open the puma page on its Threads tab](profiler/puma-hello.html#threads)**
-(370 KB), or read [its text report](profiler/puma-hello.txt).
+(350 KB), or read [its text report](profiler/puma-hello.txt).
 
 <iframe src="profiler/puma-hello.html#threads" title="monoruby profiler viewer: puma with three worker threads" loading="lazy" style="width: 100%; height: 1280px; border: 1px solid var(--table-border-color); border-radius: 6px;"></iframe>
 
@@ -175,8 +173,8 @@ What it shows:
   was doing in each part of the run: running (by tier, as in the time line)
   or waiting (by kind). The three workers (`puma srv tp 001` … `003`) and
   the reactor are purple most of the time: *waiting for the GVL*. Each
-  worker ran for 1.1–1.2 s of the 5.2 s and waited for the GVL for
-  2.9–3.0 s, more than twice as long; the reactor waited 3.6 s. Four busy
+  worker ran for 1.0–1.2 s of the 5.0 s and waited for the GVL for
+  2.9–3.0 s, more than twice as long; the reactor waited 3.4 s. Four busy
   threads share one GVL, so each spends most of its life waiting for its
   turn: the server is bound by the work done under the GVL, not by the
   number of threads.
@@ -238,6 +236,6 @@ What it shows:
   `deopt`, `gc-log` and `perf` — see
   [Development and Build Options](development.md#cargo-features).
 
-The three example pages were written by monoruby 0.3.0 at commit `7893deb`
-(with this page's viewer fixes) on x86-64 Linux, puma 8.1.4 for the third;
-the numbers in them are that machine's.
+The three example pages were written by monoruby 0.3.0 at commit `710d99e`
+on x86-64 Linux, puma 8.1.4 for the third; the numbers in them are that
+machine's.

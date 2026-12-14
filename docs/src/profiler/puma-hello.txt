@@ -1,8 +1,8 @@
 
-==================== monoruby prof (5.437 s) ====================
+==================== monoruby prof (5.215 s) ====================
 
----- CPU: 5014 samples, each Ruby thread's wall clock at 1000 Hz ----
-sampled run: 5.382 s wall, 5.496 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs (waits are below)
+---- CPU: 4924 samples, each Ruby thread's wall clock at 1000 Hz ----
+sampled run: 5.182 s wall, 5.251 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs (waits are below)
 
 where the time went
   # Every sample is in exactly one tier: the runtime phase its thread was in
@@ -10,15 +10,15 @@ where the time went
   # where its PC was (a JIT unit's code, the VM's code, other JIT memory, or
   # Rust / libc code).
   tier                                 samples       %
-  JIT code                                 334    6.7%
-  VM interpreter                           103    2.1%
-  JIT stubs / invokers / wrappers           82    1.6%
-  builtins / runtime (Rust, libc)         3963   79.0%
-  GC                                        21    0.4%
-  JIT compile                               51    1.0%
-  parse / bytecodegen                       62    1.2%
-  malloc / free                            397    7.9%
-  outside Ruby (no Ruby frame)               1    0.0%
+  JIT code                                 265    5.4%
+  VM interpreter                           104    2.1%
+  JIT stubs / invokers / wrappers          101    2.1%
+  builtins / runtime (Rust, libc)         3931   79.8%
+  GC                                        29    0.6%
+  JIT compile                               25    0.5%
+  parse / bytecodegen                       69    1.4%
+  malloc / free                            396    8.0%
+  outside Ruby (no Ruby frame)               4    0.1%
 
 methods by self time (top 30)
   # self: samples whose newest Ruby frame is the method: its own code and the
@@ -29,71 +29,71 @@ methods by self time (top 30)
   #   JIT compile, parse, malloc / free, the profiler).
   # A frameless-inlined callee has no frame: it counts as the method it was inlined into (MONORUBY_PROF_INLINE=1 tells them apart).
      self      %   total      %    jit    vm  stub native    gc  comp parse mallc  prof  method
-      855  17.1%     855  17.1%      1     0     0    854     0     0     0     0     0  BasicSocket#setsockopt (native)
-      441   8.8%     441   8.8%      1     0     1    437     0     0     0     2     0  Thread.__stop (native)
-      312   6.2%     328   6.5%      0     0     1    263     0     0     0    48     0  BasicSocket#getsockopt (native)
-      227   4.5%    1070  21.3%      0     1     0    212     0     0     0    14     0  NIO::Selector#select (native)
-      207   4.1%     207   4.1%      0     0     0    122     1     0     0    84     0  BasicSocket#__read_nonblock (native)
-      166   3.3%    2439  48.6%      0    72     0     81     0     0     0    13     0  Puma::Response#handle_request (response.rb:53)
-      159   3.2%     228   4.5%      0     1     2    140     2     0     0    14     0  Puma::HttpParser#execute (native)
-      158   3.2%     158   3.2%      0     0     1    157     0     0     0     0     0  Thread#__wakeup_permit (native)
-      152   3.0%     152   3.0%      0     0     2    150     0     0     0     0     0  StringIO#write (native)
-       87   1.7%     130   2.6%      2     0     0     25     0     0     0    60     0  Puma::Configuration::ConfigMiddleware#call (configuration.rb:311)
-       81   1.6%      81   1.6%      0     0     0     81     0     0     0     0     0  Regexp#=~ (native)
-       81   1.6%      81   1.6%      0     0     0     81     0     0     0     0     0  BasicSocket#__write_nonblock (native)
-       79   1.6%      79   1.6%      1     0     2     74     0     0     0     2     0  StringIO#truncate (native)
-       77   1.5%      77   1.5%      0     0     0     65     0     0     0    12     0  NIO::Monitor#initialize (native)
-       69   1.4%      69   1.4%      0     0     0     48     0     0     0    21     0  Hash#[]= (native)
-       66   1.3%      66   1.3%      1     0     0     65     0     0     0     0     0  String#start_with? (native)
-       60   1.2%      68   1.4%      9     5     0     46     0     0     0     0     0  Thread::Mutex#owned? (thread.rb:428)
-       56   1.1%     107   2.1%      0     1     2     53     0     0     0     0     0  IO::generic_writable#<< (native)
-       52   1.0%     139   2.8%      1     0     0     51     0     0     0     0     0  NIO::Selector#register (native)
-       51   1.0%      95   1.9%      0     2     2     47     0     0     0     0     0  Socket::Option#unpack (native)
-       51   1.0%     434   8.7%     20     0     1     17     0     2     0    11     0  Puma::Response#str_headers (response.rb:462)
-       46   0.9%      46   0.9%      0     0     1     45     0     0     0     0     0  IO#wait_readable (native)
-       44   0.9%      44   0.9%      0     0     1     37     0     0     0     6     0  String#split (native)
-       44   0.9%      44   0.9%      0     0     0     37     0     0     0     7     0  String#downcase (native)
-       44   0.9%      44   0.9%      0     0     1     31     2     0     0    10     0  String#unpack (native)
-       44   0.9%      44   0.9%      0     0     0     40     0     0     0     4     0  StringIO#read (native)
-       44   0.9%     128   2.6%     22     0     0     21     0     1     0     0     0  Puma::ClientEnv#normalize_env (client_env.rb:36)
-       43   0.9%     149   3.0%      0     8     1     34     0     0     0     0     0  Thread.__uninterruptible (native)
-       40   0.8%     149   3.0%      0     0     0      4     0     0    29     7     0  Kernel#require_relative (native)
-       39   0.8%      39   0.8%      0     0     1     22     0     0     0    16     0  Hash#clone (native)
+      835  17.0%     835  17.0%      0     0     1    834     0     0     0     0     0  BasicSocket#setsockopt (native)
+      332   6.7%     332   6.7%      0     0     3    328     0     0     0     1     0  Thread.__stop (native)
+      296   6.0%     316   6.4%      0     0     0    277     1     0     0    18     0  BasicSocket#getsockopt (native)
+      280   5.7%     280   5.7%      0     0     1     87     0     0     0   192     0  BasicSocket#__read_nonblock (native)
+      217   4.4%     217   4.4%      0     0     0    217     0     0     0     0     0  Thread#__wakeup_permit (native)
+      198   4.0%     198   4.0%      0     0     0    198     0     0     0     0     0  StringIO#write (native)
+      171   3.5%    1292  26.2%      0     1     0    159     0     0     0    11     0  NIO::Selector#select (native)
+      169   3.4%    2430  49.4%      1    78     0     80     2     0     0     8     0  Puma::Response#handle_request (response.rb:53)
+      111   2.3%     111   2.3%      0     0     1    110     0     0     0     0     0  Regexp#=~ (native)
+       97   2.0%     148   3.0%      0     3     1     89     3     0     0     1     0  Puma::HttpParser#execute (native)
+       91   1.8%      91   1.8%      0     0     1     90     0     0     0     0     0  String#start_with? (native)
+       90   1.8%      90   1.8%      0     0     1     88     0     0     0     1     0  BasicSocket#__write_nonblock (native)
+       90   1.8%      90   1.8%      0     0     2     78     0     0     0    10     0  StringIO#truncate (native)
+       80   1.6%     105   2.1%      0     0     0     34     0     0     0    46     0  Puma::Configuration::ConfigMiddleware#call (configuration.rb:311)
+       77   1.6%      77   1.6%      1     0     2     74     0     0     0     0     0  NIO::Selector#wakeup (native)
+       60   1.2%      67   1.4%      8     2     2     48     0     0     0     0     0  Thread::Mutex#owned? (thread.rb:428)
+       60   1.2%     482   9.8%     11     0     0     39     1     2     0     7     0  Puma::Response#str_headers (response.rb:462)
+       59   1.2%      59   1.2%      0     0     1     55     0     0     0     3     0  NIO::Monitor#initialize (native)
+       54   1.1%      54   1.1%      0     0     1     47     2     0     0     4     0  String#split (native)
+       54   1.1%      94   1.9%      1     2     2     49     0     0     0     0     0  Socket::Option#unpack (native)
+       53   1.1%     163   3.3%      0     6     0     47     0     0     0     0     0  Thread.__uninterruptible (native)
+       53   1.1%     124   2.5%      0     2     0     51     0     0     0     0     0  NIO::Selector#register (native)
+       52   1.1%     101   2.1%      2     1     2     47     0     0     0     0     0  IO::generic_writable#<< (native)
+       51   1.0%      51   1.0%      0     0     2     35     0     0     0    14     0  Hash#[]= (native)
+       42   0.9%      61   1.2%      0     0     0      1     0     0    34     7     0  Kernel#eval (native)
+       40   0.8%      40   0.8%      0     0     1     27     1     0     0    11     0  String#unpack (native)
+       39   0.8%      71   1.4%      6     1     0     32     0     0     0     0     0  Thread::Mutex#lock (thread.rb:458)
+       38   0.8%      38   0.8%      0     0     0     38     0     0     0     0     0  IO#wait_readable (native)
+       38   0.8%      38   0.8%      0     0     0     38     0     0     0     0     0  StringIO#rewind (native)
+       36   0.7%      36   0.7%      0     0     0     15     0     0     0    21     0  Hash#clone (native)
 
 methods by total time (top 30)
   # Samples with the method anywhere on the Ruby stack: the method and
   # everything it called. A recursive method is counted once per sample.
     total      %  method
-     3766  75.1%  Proc#call (native)
-     3565  71.1%  block in Puma::ThreadPool#spawn_thread (thread_pool.rb:192)
-     3010  60.0%  block in Puma::Server#run (server.rb:267)
-     3007  60.0%  Puma::Server#process_client (server.rb:535)
-     2439  48.6%  Puma::Response#handle_request (response.rb:53)
-     1715  34.2%  Puma::Response#prepare_response (response.rb:147)
-     1266  25.2%  block in Puma::Reactor#run (reactor.rb:46)
-     1266  25.2%  Puma::Reactor#select_loop (reactor.rb:78)
-     1070  21.3%  NIO::Selector#select (native)
-      977  19.5%  Puma::Response#fast_write_response (response.rb:308)
-      896  17.9%  Thread::Mutex#synchronize (thread.rb:559)
-      855  17.1%  BasicSocket#setsockopt (native)
-      841  16.8%  block in Puma::Reactor#select_loop (reactor.rb:86)
-      822  16.4%  Puma::Reactor#wakeup! (reactor.rb:131)
-      790  15.8%  Puma::Server#uncork_socket (server.rb:192)
-      765  15.3%  Puma::Client#try_to_finish (client.rb:272)
-      745  14.9%  block in Puma::Server#run (server.rb:272)
-      744  14.8%  Puma::Server#reactor_wakeup (server.rb:329)
-      545  10.9%  Puma::ThreadPool#with_force_shutdown (thread_pool.rb:439)
-      539  10.7%  block (2 levels) in Puma::ThreadPool#spawn_thread (thread_pool.rb:206)
-      493   9.8%  Thread::ConditionVariable#wait (thread.rb:871)
-      490   9.8%  Thread::ConditionVariable#__wait (thread.rb:884)
-      481   9.6%  Thread::Mutex#sleep (thread.rb:597)
-      481   9.6%  Thread::ConditionVariable#__sleep_on (thread.rb:916)
-      441   8.8%  Thread.__stop (native)
-      439   8.8%  Puma::Server#closed_socket? (server.rb:210)
-      434   8.7%  Puma::Response#str_headers (response.rb:462)
-      377   7.5%  Puma::Server#with_force_shutdown (server.rb:642)
-      345   6.9%  Hash#each (hash.rb:26)
-      328   6.5%  BasicSocket#getsockopt (native)
+     3844  78.1%  Proc#call (native)
+     3282  66.7%  block in Puma::ThreadPool#spawn_thread (thread_pool.rb:192)
+     2822  57.3%  block in Puma::Server#run (server.rb:267)
+     2820  57.3%  Puma::Server#process_client (server.rb:535)
+     2430  49.4%  Puma::Response#handle_request (response.rb:53)
+     1781  36.2%  Puma::Response#prepare_response (response.rb:147)
+     1467  29.8%  block in Puma::Reactor#run (reactor.rb:46)
+     1467  29.8%  Puma::Reactor#select_loop (reactor.rb:78)
+     1292  26.2%  NIO::Selector#select (native)
+     1119  22.7%  block in Puma::Reactor#select_loop (reactor.rb:86)
+     1105  22.4%  Puma::Reactor#wakeup! (reactor.rb:131)
+     1013  20.6%  block in Puma::Server#run (server.rb:272)
+     1011  20.5%  Puma::Server#reactor_wakeup (server.rb:329)
+      969  19.7%  Puma::Response#fast_write_response (response.rb:308)
+      874  17.7%  Thread::Mutex#synchronize (thread.rb:559)
+      835  17.0%  BasicSocket#setsockopt (native)
+      768  15.6%  Puma::Server#uncork_socket (server.rb:192)
+      731  14.8%  Puma::Client#try_to_finish (client.rb:272)
+      482   9.8%  Puma::Response#str_headers (response.rb:462)
+      440   8.9%  Hash#each (hash.rb:26)
+      426   8.7%  block (2 levels) in Puma::ThreadPool#spawn_thread (thread_pool.rb:206)
+      419   8.5%  Puma::Server#closed_socket? (server.rb:210)
+      382   7.8%  Thread::ConditionVariable#wait (thread.rb:871)
+      381   7.7%  Thread::ConditionVariable#__wait (thread.rb:884)
+      368   7.5%  Thread::Mutex#sleep (thread.rb:597)
+      368   7.5%  Thread::ConditionVariable#__sleep_on (thread.rb:916)
+      332   6.7%  Thread.__stop (native)
+      322   6.5%  block in Puma::Response#str_headers (response.rb:511)
+      316   6.4%  BasicSocket#getsockopt (native)
+      286   5.8%  Puma::Server#hand_to_thread_pool (server.rb:350)
 
 JIT units by samples in their code (top 30)
   # Samples whose PC was in the machine code of one compilation: a whole
@@ -101,73 +101,73 @@ JIT units by samples in their code (top 30)
   # the unit are part of it; the runtime functions it calls are not.
   # code: the unit's machine code size.
   samples      %      code  kind   method <class of self>
-       27   0.5%    43322B  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
-       23   0.5%    44645B  method Puma::ClientEnv#normalize_env (client_env.rb:36) <Puma::Client>
-       22   0.4%    37007B  method Puma::Response#prepare_response (response.rb:147) <Puma::Server>
-       21   0.4%    14493B  method Puma::ClientEnv#req_env_post_parse (client_env.rb:132) <Puma::Client>
-       18   0.4%    17269B  method Puma::ThreadPool#with_force_shutdown (thread_pool.rb:439) <Puma::ThreadPool>
-       13   0.3%     2172B  method Thread::Mutex#try_lock (thread.rb:435) <Thread::Mutex>
-       13   0.3%    23407B  method Puma::Server#process_client (server.rb:535) <Puma::Server>
-       12   0.2%     4366B  method Thread::Mutex#unlock (thread.rb:506) <Thread::Mutex>
-       10   0.2%    18822B  method Puma::Client#setup_body (client.rb:516) <Puma::Client>
-        9   0.2%     2490B  method Thread::Mutex#owned? (thread.rb:428) <Thread::Mutex>
-        9   0.2%     5989B  method Puma::Server#closed_socket? (server.rb:210) <Puma::Server>
-        8   0.2%    10280B  method Thread::Queue#pop (thread.rb:698) <Thread::Queue>
-        8   0.2%     6655B  method Puma::Reactor#register (reactor.rb:115) <Puma::Reactor>
-        8   0.2%    16996B  loop   block in Puma::ThreadPool#spawn_thread (thread_pool.rb:192) <Puma::ThreadPool>
-        8   0.2%     4047B  method Thread::Mutex#__wake_waiter (thread.rb:534) <Thread::Mutex>
-        8   0.2%    18711B  loop   Puma::Reactor#select_loop (reactor.rb:78) <Puma::Reactor>
-        7   0.1%     6179B  method Thread::Queue#push (thread.rb:674) <Thread::Queue>
-        7   0.1%     4378B  method Puma::Client#reset (client.rb:183) <Puma::Client>
-        6   0.1%     9189B  method Puma::Client#parser_execute (client.rb:360) <Puma::Client>
-        6   0.1%    13654B  method Puma::Client#process_env_body (client.rb:403) <Puma::Client>
-        6   0.1%     1744B  method block in Thread::Mutex#synchronize (thread.rb:586) <Thread::Mutex>
-        5   0.1%     1534B  method Puma::Response#write_pending_interim (response.rb:266) <Puma::Server>
-        5   0.1%    17871B  method Puma::Server#process_client (server.rb:535) <Puma::Server>
-        5   0.1%    16921B  method Puma::Server#reactor_wakeup (server.rb:329) <Puma::Server>
-        5   0.1%    10255B  method Thread::Mutex#lock (thread.rb:458) <Thread::Mutex>
-        5   0.1%    44013B  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
-        4   0.1%     3822B  method Thread::Mutex#synchronize (thread.rb:559) <Thread::Mutex>
-        4   0.1%     3817B  method Thread::ConditionVariable#signal (thread.rb:931) <Thread::ConditionVariable>
-        4   0.1%     2973B  method block in Puma::Reactor#select_loop (reactor.rb:86) <Puma::Reactor>
-        4   0.1%     1722B  method Puma::Server#hand_to_thread_pool (server.rb:350) <Puma::Server>
+       22   0.4%    14487B  method Puma::ClientEnv#req_env_post_parse (client_env.rb:132) <Puma::Client>
+       21   0.4%    16856B  method Puma::ThreadPool#with_force_shutdown (thread_pool.rb:439) <Puma::ThreadPool>
+       17   0.3%    36234B  method Puma::Response#prepare_response (response.rb:147) <Puma::Server>
+       16   0.3%    19054B  method Puma::Server#process_client (server.rb:535) <Puma::Server>
+       14   0.3%    44029B  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
+       11   0.2%    44147B  method Puma::ClientEnv#normalize_env (client_env.rb:36) <Puma::Client>
+       10   0.2%     2163B  method Thread::Mutex#try_lock (thread.rb:435) <Thread::Mutex>
+       10   0.2%    14866B  loop   block in Puma::ThreadPool#spawn_thread (thread_pool.rb:192) [loop at line 203] <Puma::ThreadPool>
+        9   0.2%     4367B  method Thread::Mutex#unlock (thread.rb:506) <Thread::Mutex>
+        8   0.2%     2490B  method Thread::Mutex#owned? (thread.rb:428) <Thread::Mutex>
+        8   0.2%    18115B  method Puma::Client#setup_body (client.rb:516) <Puma::Client>
+        7   0.1%     5746B  method Thread::Queue#push (thread.rb:674) <Thread::Queue>
+        7   0.1%    13227B  method Puma::Client#process_env_body (client.rb:403) <Puma::Client>
+        7   0.1%    16867B  method Puma::Server#reactor_wakeup (server.rb:329) <Puma::Server>
+        7   0.1%    15879B  loop   Puma::Reactor#select_loop (reactor.rb:78) [loop at line 80] <Puma::Reactor>
+        6   0.1%    43334B  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
+        6   0.1%     1739B  method block in Thread::Mutex#synchronize (thread.rb:586) <Thread::Mutex>
+        6   0.1%     4046B  method Thread::Mutex#__wake_waiter (thread.rb:534) <Thread::Mutex>
+        5   0.1%     3820B  method Thread::ConditionVariable#signal (thread.rb:931) <Thread::ConditionVariable>
+        5   0.1%     5899B  method Puma::Server#closed_socket? (server.rb:210) <Puma::Server>
+        5   0.1%     4435B  method Puma::Client#eagerly_finish (client.rb:308) <Puma::Client>
+        5   0.1%    10254B  method Thread::Mutex#lock (thread.rb:458) <Thread::Mutex>
+        3   0.1%     1417B  method Puma::IOBuffer#reset (io_buffer.rb:15) <Puma::IOBuffer>
+        3   0.1%     1469B  method Puma::Response#write_pending_interim (response.rb:266) <Puma::Server>
+        3   0.1%     5110B  method Puma::Response#request_has_close? (response.rb:444) <Puma::Server>
+        3   0.1%     1948B  method Puma::Reactor#add (reactor.rb:58) <Puma::Reactor>
+        3   0.1%     6150B  method Puma::Reactor#register (reactor.rb:115) <Puma::Reactor>
+        3   0.1%    13119B  method Thread::Mutex#sleep (thread.rb:597) <Thread::Mutex>
+        2   0.0%     2685B  method Array#each (array.rb:124) <Array>
+        2   0.0%     3710B  method Puma::Client#set_ready (client.rb:884) <Puma::Client>
 
 native functions by self samples (top 30)
   # Samples outside generated code, by the Rust / C function the PC was in
   # (not its callers), with the tier the sample was counted in.
      self      %  [tier] function
-      767  15.3%  [native] setsockopt_syscall
-      334   6.7%  [native] ___timer_settime_new
-      217   4.3%  [native] syscall
-      164   3.3%  [native] __GI___libc_write
-      108   2.2%  [malloc] _int_malloc
-       96   1.9%  [native] capi_dispatch
-       62   1.2%  [native] __libc_recv
-       60   1.2%  [malloc] __GI___libc_malloc
-       52   1.0%  [native] monoruby::ext::ext_method_trampoline
-       50   1.0%  [native] getsockopt_syscall
-       49   1.0%  [native] __libc_send
-       43   0.9%  [native] <monoruby::value::rvalue::RValue>::pack
-       39   0.8%  [malloc] sysmalloc
-       38   0.8%  [native] _dl_tlsdesc_dynamic
-       38   0.8%  [native] _dl_tlsdesc_return
-       38   0.8%  [native] ld-linux-x86-64.so.2+0x17740
-       37   0.7%  [native] <monoruby::globals::store::GlobalMethodCache>::get
-       35   0.7%  [native] <hashbrown::raw::RawTable<usize, monoruby::executor::Executor, monoruby::globals::Globals, monoruby::globals::error::MonorubyErr>>::reserve_rehash::<rubymap::map::core::get_hash<core::option::Option<monoruby::value::rvalue::hash::IdentKey>, monoruby::value::Value>::{closure#0}>
-       31   0.6%  [native] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::alloc
-       29   0.6%  [native] <rubymap::map::core::IndexMapCore<core::option::Option<monoruby::value::Value>, monoruby::value::Value, monoruby::executor::Executor, monoruby::globals::Globals, monoruby::globals::error::MonorubyErr>>::insert_full_prehashed_with_key::<<rubymap::map::core::IndexMapCore<core::option::Option<monoruby::value::Value>, monoruby::value::Value, monoruby::executor::Executor, monoruby::globals::Globals, monoruby::globals::error::MonorubyErr>>::insert_full_prehashed_with<<monoruby::value::rvalue::hash::HashRefMut>::store<false, false>::{closure#3}>::{closure#0}, <monoruby::value::rvalue::hash::HashRefMut>::store<false, false>::{closure#3}>
-       27   0.5%  [malloc] _int_free
-       27   0.5%  [native] <monoruby::value::rvalue::hash::HashRefMut>::aset
-       24   0.5%  [malloc] __GI___libc_free
-       24   0.5%  [malloc] _int_free_create_chunk
-       23   0.5%  [native] __GI___libc_read
-       21   0.4%  [native] <monoruby::executor::Executor>::find_method_in
-       21   0.4%  [native] <monoruby::id_table::IdentId>::get_id
-       21   0.4%  [native] core::str::converts::from_utf8
-       21   0.4%  [native] monoruby::ext::mr_native_data
-       20   0.4%  [malloc] __GI_mprotect
+      754  15.3%  [native] setsockopt_syscall
+      329   6.7%  [native] syscall
+      264   5.4%  [native] __GI___libc_write
+      171   3.5%  [malloc] mi_page_free_list_extend
+      108   2.2%  [native] capi_dispatch
+       70   1.4%  [native] __GI___libc_read
+       69   1.4%  [malloc] _mi_page_malloc_zero
+       53   1.1%  [native] monoruby::ext::ext_method_trampoline
+       51   1.0%  [native] __libc_send
+       48   1.0%  [native] getsockopt_syscall
+       45   0.9%  [native] <monoruby::id_table::IdentId>::get_id
+       43   0.9%  [native] __libc_recv
+       42   0.9%  [malloc] mi_free
+       39   0.8%  [native] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::alloc
+       39   0.8%  [native] _dl_tlsdesc_dynamic
+       36   0.7%  [native] ld-linux-x86-64.so.2+0x18120
+       33   0.7%  [native] <monoruby::value::rvalue::hash::HashRefMut>::aset
+       33   0.7%  [native] _dl_tlsdesc_return
+       32   0.6%  [native] __memmove_avx_unaligned_erms
+       30   0.6%  [native] <hashbrown::raw::RawTable<usize, monoruby::executor::Executor, monoruby::globals::Globals, monoruby::globals::error::MonorubyErr>>::reserve_rehash::<rubymap::map::core::get_hash<core::option::Option<monoruby::value::rvalue::hash::IdentKey>, monoruby::value::Value>::{closure#0}>
+       30   0.6%  [native] __memcmp_avx2_movbe
+       29   0.6%  [native] <monoruby::value::rvalue::RValue>::pack
+       24   0.5%  [native] <monoruby::alloc::RurubyAlloc as core::alloc::global::GlobalAlloc>::alloc
+       24   0.5%  [native] <monoruby::globals::store::Store>::lookup_cached
+       24   0.5%  [native] data_of
+       23   0.5%  [native] <rubymap::map::core::IndexMapCore<core::option::Option<monoruby::value::Value>, monoruby::value::Value, monoruby::executor::Executor, monoruby::globals::Globals, monoruby::globals::error::MonorubyErr>>::insert_full_prehashed_with_key::<<rubymap::map::core::IndexMapCore<core::option::Option<monoruby::value::Value>, monoruby::value::Value, monoruby::executor::Executor, monoruby::globals::Globals, monoruby::globals::error::MonorubyErr>>::insert_full_prehashed_with<<monoruby::value::rvalue::hash::HashRefMut>::store<false, false>::{closure#3}>::{closure#0}, <monoruby::value::rvalue::hash::HashRefMut>::store<false, false>::{closure#3}>
+       23   0.5%  [native] monoruby::builtins::string::coerce_to_rstring_inner
+       22   0.4%  [malloc] mi_theap_malloc_aligned
+       22   0.4%  [native] core::str::converts::from_utf8
+       22   0.4%  [native] monoruby::builtins::string::string_start_with
 
----- waits: 32791 waits, 31.287 s of thread time ----
+---- waits: 79070 waits, 30.215 s of thread time ----
 
 waits by kind
   # A thread that waits is not sampled (a signal would cut its wait short);
@@ -175,126 +175,134 @@ waits by kind
   # blocking: a region without the GVL (a syscall that blocks in the kernel,
   # or a blocking extension call, which may also be computing).
   kind                                           waits           ms      %    mean us     max ms
-  waiting for the GVL                            16510    12445.499  39.8%      753.8     19.467
-  blocking call without the GVL                   4361      256.348   0.8%       58.8    203.534
-  sleep / Queue / Mutex / ConditionVariable      11883     8216.530  26.3%      691.5   1000.061
-  Thread#join / #value                               4     5206.270  16.6%  1301567.5   5203.884
-  waiting for IO                                    33     5162.688  16.5%   156445.1   1824.281
+  waiting for the GVL                            39321    12355.641  40.9%      314.2      4.182
+  blocking call without the GVL                  11175       94.274   0.3%        8.4      9.331
+  sleep / Queue / Mutex / ConditionVariable      28501     7761.572  25.7%      272.3   1000.185
+  Thread#join / #value                               5     5015.102  16.6%  1003020.5   5008.449
+  waiting for IO                                    68     4988.467  16.5%    73359.8   1000.533
 
 waits by method and site (top 30)
   # The newest Ruby frame of the waiting thread, and the first native caller
   # outside the waiting machinery (what it waited in).
             ms      %     waits  kind     method <- site
-      8465.310  27.1%     11865  gvl      Thread.__stop (native) <- monoruby::builtins::thread::thread_park_forever
-      5206.270  16.6%         4  join     Thread#join (native) <- monoruby::builtins::thread::thread_join
-      5192.459  16.6%         7  sleep    Kernel#sleep (native) <- monoruby::builtins::kernel::sleep_thread
-      5162.688  16.5%        33  io       IO.select (native) <- monoruby::builtins::io::io_select
-      3552.706  11.4%      4162  gvl      NIO::Selector#select (native) <- monoruby::ext::mr_call_blocking_ubf
-      3024.071   9.7%     11876  sleep    Thread.__stop (native) <- monoruby::builtins::thread::thread_park_forever
-       256.348   0.8%      4361  blocking NIO::Selector#select (native) <- monoruby::ext::mr_call_blocking_ubf
-        98.469   0.3%        81  gvl      Puma::IOBuffer#reset (io_buffer.rb:15) <- monoruby::executor::execute_gc
-        39.259   0.1%        29  gvl      Puma::Response#write_pending_interim (response.rb:266) <- monoruby::executor::execute_gc
-        33.334   0.1%        31  gvl      IO.select (native) <- monoruby::builtins::io::io_select
-        29.548   0.1%        27  gvl      Puma::Response#fast_write_str (response.rb:281) <- monoruby::executor::execute_gc
-        26.406   0.1%        54  gvl      block in Thread::Mutex#sleep (thread.rb:624) <- monoruby::executor::execute_gc
-        19.083   0.1%        11  gvl      Puma::Response#fast_write_response (response.rb:308) <- monoruby::executor::execute_gc
-        18.447   0.1%        19  gvl      Thread::Mutex#unlock (thread.rb:506) <- monoruby::executor::execute_gc
-        18.429   0.1%        12  gvl      Puma::Response#str_headers (response.rb:462) <- monoruby::executor::execute_gc
-        18.266   0.1%        25  gvl      Hash#each (hash.rb:26) <- monoruby::executor::execute_gc
-        13.333   0.0%        19  gvl      Array#each (array.rb:124) <- monoruby::executor::execute_gc
-        12.761   0.0%         7  gvl      Kernel#sleep (native) <- monoruby::builtins::kernel::sleep_thread
-        11.885   0.0%        19  gvl      Puma::Client#process_env_body (client.rb:403) <- monoruby::executor::execute_gc
-        10.419   0.0%        14  gvl      Puma::Client#try_to_parse_proxy_protocol (client.rb:234) <- monoruby::executor::execute_gc
-         8.091   0.0%        10  gvl      Puma::Client#tempfile_close (client.rb:223) <- monoruby::executor::execute_gc
-         7.515   0.0%        11  gvl      block (3 levels) in <top (required)> (config.ru:5) <- monoruby::executor::execute_gc
-         7.163   0.0%         9  gvl      Puma::Client#peerip (client.rb:454) <- monoruby::executor::execute_gc
-         4.829   0.0%         6  gvl      Puma::Server#with_force_shutdown (server.rb:642) <- monoruby::executor::execute_gc
-         4.398   0.0%         8  gvl      Puma::ThreadPool#with_force_shutdown (thread_pool.rb:439) <- monoruby::executor::execute_gc
-         3.984   0.0%         4  gvl      Puma::Server#closed_socket? (server.rb:210) <- monoruby::executor::execute_gc
-         3.625   0.0%         1  gvl      Puma::Server#process_client (server.rb:535) <- monoruby::executor::execute_gc
-         3.564   0.0%        22  gvl      block in Thread::Mutex#synchronize (thread.rb:586) <- monoruby::executor::execute_gc
-         3.507   0.0%        10  gvl      block in Puma::Reactor#select_loop (reactor.rb:86) <- monoruby::executor::execute_gc
-         3.421   0.0%         6  gvl      Thread#[]= (thread.rb:190) <- monoruby::executor::execute_gc
+      8806.608  29.1%     28483  gvl      Thread.__stop (native) <- <unknown>
+      5015.102  16.6%         5  join     Thread#join (native) <- <unknown>
+      5008.052  16.6%         6  sleep    Kernel#sleep (native) <- <unknown>
+      4988.467  16.5%        68  io       IO.select (native) <- <unknown>
+      3396.962  11.2%     10324  gvl      NIO::Selector#select (native) <- <unknown>
+      2753.519   9.1%     28495  sleep    Thread.__stop (native) <- <unknown>
+        94.274   0.3%     11175  blocking NIO::Selector#select (native) <- <unknown>
+        34.349   0.1%       104  gvl      Puma::IOBuffer#reset (io_buffer.rb:15) <- <unknown>
+        15.448   0.1%        67  gvl      IO.select (native) <- <unknown>
+        12.686   0.0%        50  gvl      block in Thread::Mutex#sleep (thread.rb:624) <- <unknown>
+        10.341   0.0%        27  gvl      Puma::Response#fast_write_str (response.rb:281) <- <unknown>
+         8.203   0.0%        26  gvl      Puma::Response#write_pending_interim (response.rb:266) <- <unknown>
+         7.251   0.0%        19  gvl      Array#each (array.rb:124) <- <unknown>
+         5.621   0.0%        13  gvl      Puma::Response#str_headers (response.rb:462) <- <unknown>
+         4.985   0.0%        15  gvl      Hash#each (hash.rb:26) <- <unknown>
+         4.739   0.0%        18  gvl      Puma::Client#try_to_parse_proxy_protocol (client.rb:234) <- <unknown>
+         4.122   0.0%         7  gvl      Puma::Server#process_client (server.rb:535) <- <unknown>
+         3.954   0.0%        17  gvl      Puma::Client#process_env_body (client.rb:403) <- <unknown>
+         3.413   0.0%         6  gvl      Kernel#sleep (native) <- <unknown>
+         3.332   0.0%         8  gvl      Puma::Response#fast_write_response (response.rb:308) <- <unknown>
+         3.116   0.0%        17  gvl      Thread::Mutex#unlock (thread.rb:506) <- <unknown>
+         3.040   0.0%        10  gvl      Thread#[]= (thread.rb:190) <- <unknown>
+         2.308   0.0%        10  gvl      block in Puma::Reactor#select_loop (reactor.rb:86) <- <unknown>
+         2.111   0.0%         5  gvl      Puma::ThreadPool#with_force_shutdown (thread_pool.rb:439) <- <unknown>
+         2.052   0.0%         8  gvl      Puma::ClientEnv#req_env_post_parse (client_env.rb:132) <- <unknown>
+         2.044   0.0%         1  gvl      Puma::Server#shutting_down? (server.rb:769) <- <unknown>
+         2.018   0.0%         8  gvl      Puma::Client#peerip (client.rb:454) <- <unknown>
+         1.998   0.0%         6  gvl      Puma::Server#with_force_shutdown (server.rb:642) <- <unknown>
+         1.508   0.0%         3  gvl      Array#reverse_each (array.rb:139) <- <unknown>
+         1.488   0.0%         6  gvl      Puma::Client#tempfile_close (client.rb:223) <- <unknown>
 
----- JIT: 327 compiles (20 loop, 1 abandoned), 64.188 ms, 2035984 bytes of code ----
+---- JIT: 286 compiles (17 loop, 1 abandoned), 36.513 ms, 1902662 bytes of code ----
 
 compiles by time (top 30)
   # The slowest compilations. One row per compilation: a method compiled
   # twice is two rows.
           time     code  kind   method <class of self>
-      2.725 ms   44013B  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
-      2.266 ms   23407B  method Puma::Server#process_client (server.rb:535) <Puma::Server>
-      2.084 ms   44400B  method Gem.register_default_spec (rubygems.rb:1279) <#<Class:Gem>>
-      1.958 ms   17275B  loop   Puma::Server#process_client (server.rb:535) <Puma::Server>
-      1.837 ms   43322B  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
-      1.388 ms   67351B  method block in OptionParser#make_switch (optparse.rb:1483) <OptionParser>
-      1.307 ms    5399B  method Gem::BasicSpecification#contains_requirable_file? (basic_specification.rb:64) <Gem::StubSpecification>
-      1.139 ms   18711B  loop   Puma::Reactor#select_loop (reactor.rb:78) <Puma::Reactor>
-      0.971 ms   22931B  method Gem::BasicSpecification#have_file? (basic_specification.rb:375) <Gem::StubSpecification>
-      0.964 ms   16435B  loop   Puma::Reactor#select_loop (reactor.rb:78) <Puma::Reactor>
-      0.913 ms   22345B  method Ractor.__deep_freeze (ractor.rb:161) <#<Class:Ractor>>
-      0.912 ms   36969B  method Gem::Specification#required_ruby_version= (specification.rb:680) <Gem::Specification>
-      0.827 ms   37007B  method Puma::Response#prepare_response (response.rb:147) <Puma::Server>
-      0.797 ms   11077B  method block (2 levels) in Gem::MonorubyHostExtension.owner (host_extension.rb:59) <#<Class:Gem::MonorubyHostExtension>>
-      0.725 ms    9748B  method block in Puma::Server#handle_servers (server.rb:409) <Puma::Server>
-      0.725 ms   16996B  loop   block in Puma::ThreadPool#spawn_thread (thread_pool.rb:192) <Puma::ThreadPool>
-      0.708 ms   10478B  method block (2 levels) in Puma::ThreadPool#spawn_thread (thread_pool.rb:206) <Puma::ThreadPool>
-      0.701 ms   41396B  method Gem::Platform.new (platform.rb:64) <#<Class:Gem::Platform>>
-      0.692 ms   17871B  method Puma::Server#process_client (server.rb:535) <Puma::Server>
-      0.691 ms   44645B  method Puma::ClientEnv#normalize_env (client_env.rb:36) <Puma::Client>
-      0.672 ms   22900B  method Gem::BasicSpecification#have_file? (basic_specification.rb:375) <Gem::StubSpecification>
-      0.670 ms   26120B  method Gem::Requirement.create (requirement.rb:55) <#<Class:Gem::Requirement>>
-      0.646 ms   19077B  method block in Puma::Response#str_headers (response.rb:511) <Puma::Server>
-      0.642 ms   41397B  method Gem::Platform.new (platform.rb:64) <#<Class:Gem::Platform>>
-      0.598 ms   27614B  method Gem::Specification#required_rubygems_version= (specification.rb:695) <Gem::Specification>
-      0.577 ms   12457B  method Gem.already_loaded? (rubygems.rb:1377) <#<Class:Gem>>
-      0.548 ms   21530B  method Gem::Specification#add_dependency_with_type (specification.rb:1509) <Gem::Specification>
-      0.547 ms   35521B  method block in Gem::StubSpecification#data (stub_specification.rb:109) <Gem::StubSpecification>
-      0.502 ms    5363B  method Gem::BasicSpecification#contains_requirable_file? (basic_specification.rb:64) <Gem::StubSpecification>
-      0.501 ms   10118B  method Class#new (class.rb:17) <#<Class:Puma::Client>>
+      1.218 ms    7751B  method Thread::ConditionVariable#wait (thread.rb:871) <Thread::ConditionVariable>
+      1.000 ms   44029B  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
+      0.981 ms   43334B  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
+      0.856 ms    5395B  method Gem::BasicSpecification#contains_requirable_file? (basic_specification.rb:64) <Gem::StubSpecification>
+      0.776 ms    6150B  method Puma::Reactor#register (reactor.rb:115) <Puma::Reactor>
+      0.633 ms   36798B  method Gem::Specification#required_ruby_version= (specification.rb:680) <Gem::Specification>
+      0.594 ms   22879B  method Gem::BasicSpecification#have_file? (basic_specification.rb:375) <Gem::StubSpecification>
+      0.564 ms   12424B  method Gem.already_loaded? (rubygems.rb:1377) <#<Class:Gem>>
+      0.548 ms   11070B  method block (2 levels) in Gem::MonorubyHostExtension.owner (host_extension.rb:59) <#<Class:Gem::MonorubyHostExtension>>
+      0.540 ms   18630B  loop   Puma::Reactor#select_loop (reactor.rb:78) [loop at line 80] <Puma::Reactor>
+      0.529 ms    5363B  method Gem::BasicSpecification#contains_requirable_file? (basic_specification.rb:64) <Gem::StubSpecification>
+      0.507 ms   22861B  method Gem::BasicSpecification#have_file? (basic_specification.rb:375) <Gem::StubSpecification>
+      0.500 ms   17237B  method block in <module:URI> (common.rb:351) <#<Class:URI>>
+      0.495 ms   15879B  loop   Puma::Reactor#select_loop (reactor.rb:78) [loop at line 80] <Puma::Reactor>
+      0.487 ms   24715B  method Puma::Server#process_client (server.rb:535) <Puma::Server>
+      0.486 ms   16496B  loop   block in Puma::ThreadPool#spawn_thread (thread_pool.rb:192) [loop at line 203] <Puma::ThreadPool>
+      0.479 ms   22872B  method Ractor.__deep_freeze (ractor.rb:161) <#<Class:Ractor>>
+      0.450 ms   41403B  method Gem::Platform.new (platform.rb:64) <#<Class:Gem::Platform>>
+      0.427 ms   12257B  method Puma::Client#try_to_finish (client.rb:272) <Puma::Client>
+      0.402 ms   25991B  method Gem::Requirement.create (requirement.rb:55) <#<Class:Gem::Requirement>>
+      0.399 ms   41404B  method Gem::Platform.new (platform.rb:64) <#<Class:Gem::Platform>>
+      0.398 ms   41394B  method Gem::Platform.new (platform.rb:64) <#<Class:Gem::Platform>>
+      0.393 ms   36234B  method Puma::Response#prepare_response (response.rb:147) <Puma::Server>
+      0.375 ms   19049B  method block in Puma::Response#str_headers (response.rb:511) <Puma::Server>
+      0.374 ms   34103B  method block in Gem::StubSpecification#data (stub_specification.rb:109) <Gem::StubSpecification>
+      0.369 ms   27492B  method Gem::Specification#required_rubygems_version= (specification.rb:695) <Gem::Specification>
+      0.363 ms   14866B  loop   block in Puma::ThreadPool#spawn_thread (thread_pool.rb:192) [loop at line 203] <Puma::ThreadPool>
+      0.362 ms   34374B  method block in Gem::StubSpecification#data (stub_specification.rb:109) <Gem::StubSpecification>
+      0.338 ms   27129B  method Gem::Specification.load (specification.rb:1099) <#<Class:Gem::Specification>>
+      0.330 ms    8665B  method Array#map (array.rb:182) <Array>
 
 compiled more than once (top 30)
   # Recompiles: the same method or loop compiled again for the same class of
   # self, with the time all its compilations took together.
   times     total time  kind   method <class of self>
-      4 x     0.308 ms  method Thread::Mutex#unlock (thread.rb:506) <Thread::Mutex>
-      3 x     2.273 ms  loop   Puma::Reactor#select_loop (reactor.rb:78) <Puma::Reactor>
-      3 x     2.053 ms  method Gem::BasicSpecification#have_file? (basic_specification.rb:375) <Gem::StubSpecification>
-      3 x     0.793 ms  method Class#new (class.rb:17) <#<Class:Gem::Specification>>
-      2 x     4.562 ms  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
-      2 x     2.958 ms  method Puma::Server#process_client (server.rb:535) <Puma::Server>
-      2 x     1.809 ms  method Gem::BasicSpecification#contains_requirable_file? (basic_specification.rb:64) <Gem::StubSpecification>
-      2 x     1.343 ms  method Gem::Platform.new (platform.rb:64) <#<Class:Gem::Platform>>
-      2 x     1.096 ms  method Gem::Requirement.create (requirement.rb:55) <#<Class:Gem::Requirement>>
-      2 x     0.960 ms  method Gem::Specification#add_dependency_with_type (specification.rb:1509) <Gem::Specification>
-      2 x     0.852 ms  method Gem.already_loaded? (rubygems.rb:1377) <#<Class:Gem>>
-      2 x     0.730 ms  method Class#new (class.rb:17) <#<Class:Gem::StubSpecification::StubLine>>
-      2 x     0.728 ms  method Thread::Mutex#sleep (thread.rb:597) <Thread::Mutex>
-      2 x     0.562 ms  method Gem::Version.new (version.rb:198) <#<Class:Gem::Version>>
-      2 x     0.544 ms  method Thread::Mutex#lock (thread.rb:458) <Thread::Mutex>
-      2 x     0.424 ms  method block in Thread::Mutex#synchronize (thread.rb:586) <Thread::Mutex>
-      2 x     0.329 ms  method Array#each (array.rb:124) <Array>
-      2 x     0.310 ms  method block in Gem.register_default_spec (rubygems.rb:1290) <#<Class:Gem>>
-      2 x     0.250 ms  method Array#any? (array.rb:326) <Array>
-      2 x     0.208 ms  method Gem::Version#release (version.rb:313) <Gem::Version>
-      2 x     0.185 ms  loop   Array#each (array.rb:124) <Array>
-      2 x     0.120 ms  method Thread::Mutex#owned? (thread.rb:428) <Thread::Mutex>
-      2 x     0.096 ms  method Thread::Mutex#try_lock (thread.rb:435) <Thread::Mutex>
-      2 x     0.085 ms  method Gem::BasicSpecification#ignored? (basic_specification.rb:86) <Gem::StubSpecification>
-      2 x     0.072 ms  method block in OptionParser::List#update (optparse.rb:888) <OptionParser::List>
+      4 x     1.341 ms  method Gem::Platform.new (platform.rb:64) <#<Class:Gem::Platform>>
+      4 x     0.447 ms  method block in Thread::Mutex#synchronize (thread.rb:586) <Thread::Mutex>
+      3 x     1.388 ms  method Gem::BasicSpecification#have_file? (basic_specification.rb:375) <Gem::StubSpecification>
+      3 x     0.188 ms  method Thread::Mutex#unlock (thread.rb:506) <Thread::Mutex>
+      2 x     1.982 ms  method Puma::Response#str_headers (response.rb:462) <Puma::Server>
+      2 x     1.385 ms  method Gem::BasicSpecification#contains_requirable_file? (basic_specification.rb:64) <Gem::StubSpecification>
+      2 x     1.036 ms  loop   Puma::Reactor#select_loop (reactor.rb:78) [loop at line 80] <Puma::Reactor>
+      2 x     0.849 ms  loop   block in Puma::ThreadPool#spawn_thread (thread_pool.rb:192) [loop at line 203] <Puma::ThreadPool>
+      2 x     0.802 ms  method Puma::Server#process_client (server.rb:535) <Puma::Server>
+      2 x     0.765 ms  method Gem.already_loaded? (rubygems.rb:1377) <#<Class:Gem>>
+      2 x     0.736 ms  method block in Gem::StubSpecification#data (stub_specification.rb:109) <Gem::StubSpecification>
+      2 x     0.469 ms  method Class#new (class.rb:17) <#<Class:Gem::Specification>>
+      2 x     0.447 ms  method Gem::Version.new (version.rb:198) <#<Class:Gem::Version>>
+      2 x     0.442 ms  method Puma::Server#reactor_wakeup (server.rb:329) <Puma::Server>
+      2 x     0.438 ms  method Gem::Platform.match_platforms? (platform.rb:22) <#<Class:Gem::Platform>>
+      2 x     0.432 ms  method Thread::Queue#pop (thread.rb:698) <Thread::Queue>
+      2 x     0.429 ms  method Thread::Mutex#sleep (thread.rb:597) <Thread::Mutex>
+      2 x     0.401 ms  method block in Gem::Specification._resort! (specification.rb:838) <#<Class:Gem::Specification>>
+      2 x     0.310 ms  method Thread::Mutex#lock (thread.rb:458) <Thread::Mutex>
+      2 x     0.257 ms  method Gem::Version#<=> (version.rb:348) <Gem::Version>
+      2 x     0.233 ms  method Gem::StubSpecification#loaded_spec (stub_specification.rb:230) <Gem::StubSpecification>
+      2 x     0.218 ms  method block in Gem.register_default_spec (rubygems.rb:1290) <#<Class:Gem>>
+      2 x     0.151 ms  method Array#any? (array.rb:326) <Array>
+      2 x     0.129 ms  method Gem::Version#release (version.rb:313) <Gem::Version>
+      2 x     0.113 ms  loop   Array#each (array.rb:124) [loop at line 127] <Array>
+      2 x     0.101 ms  method Class#new (class.rb:17) <#<Class:Gem::StubSpecification>>
+      2 x     0.095 ms  method Thread::Mutex#try_lock (thread.rb:435) <Thread::Mutex>
+      2 x     0.091 ms  method block in Gem::Platform.match_platforms? (platform.rb:24) <#<Class:Gem::Platform>>
+      2 x     0.059 ms  method Thread::Mutex#owned? (thread.rb:428) <Thread::Mutex>
+      2 x     0.054 ms  method block in OptionParser::List#update (optparse.rb:888) <OptionParser::List>
 
----- GC: 20 collections, 11.292 ms ----
+---- GC: 28 collections, 43.918 ms (11.419 ms in pauses, 32.499 ms of lazy sweep) ----
 
 collections by kind
   # Every collection, timed. time = mark + sweep; us/GC = time per collection;
-  # marked/GC = objects marked (found live) per collection.
+  # marked/GC = objects marked (found live) per collection. lazy: the sweeping
+  # done outside the pauses, page by page as the allocator needs cells (and
+  # the rest of it before the next collection); count = stretches of it.
   kind    count      time ms      mark ms     sweep ms      us/GC  marked/GC
-  minor      19        8.976        6.588        2.388      472.4       3112
-  major       1        2.316        2.273        0.043     2315.8      17996
+  minor      27        8.874        7.892        0.981      328.7       5013
+  major       1        2.545        2.519        0.025     2544.6      48762
+  lazy      686       32.499            -       32.499       47.4          -
 
 heap at exit
   # The object heap when the report was written.
-  39 pages, 892 live objects after the last GC, 1786055 objects allocated in all
+  72 pages, 1267 live objects after the last GC, 4004502 objects allocated in all
 
 ---- threads: 7 ----
 
@@ -307,11 +315,11 @@ threads
   # gvl / blocked / parked: ms waiting for the GVL, in a call without it, and
   # parked (sleep, Queue, Mutex, join, IO); wall-clock mode only (-: not recorded).
      #  samples      %     jit      vm  native     gc compile   other    objects    malloc   from ms     to ms       gvl   blocked    parked      tid  thread
-    #0      175   3.5%       1       2      53      2      29      88          -         -       0.0      exit       0.0       0.0    5206.4     3748  main
-    #1     1240  24.7%      81      36    1024      5       1      93          -         -     170.4    5380.0    2884.6       0.0    1006.2     3754  puma srv tp 001 (/opt/rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/thread_pool.rb:192)
-    #2     1210  24.1%      83      34    1000      3       6      84          -         -     170.7    5380.3    2919.5       0.0     997.1     3756  puma srv tp 002 (/opt/rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/thread_pool.rb:192)
-    #3     1115  22.2%      65      26     942      3       7      72          -         -     170.9    5380.1    2995.2       0.0    1019.4     3757  puma srv tp 003 (/opt/rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/thread_pool.rb:192)
-    #4     1266  25.2%     104       5    1020      8       6     123          -         -     174.3    5379.8    3599.8     256.3       1.0     3758  puma reactor (/opt/rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/reactor.rb:46)
-    #5        0   0.0%       0       0       0      0       0       0          -         -     174.4    5380.2      12.8       0.0    5192.5     3759  puma srv tp reap (/opt/rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/thread_pool.rb:412)
-    #6        8   0.2%       0       0       6      0       2       0          -         -     174.5    5380.4      33.6       0.0    5162.9     3760  puma srv (/opt/rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/server.rb:288)
+    #0      168   3.4%       2       4      58      2      14      88          -         -       0.0      exit       0.2       0.0    5012.8   327282  main
+    #1     1044  21.2%      53      27     915      5       3      41          -         -     162.6    5179.8    3023.3       0.0     918.0   327293  puma srv tp 001 (/home/monochrome/.rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/thread_pool.rb:192)
+    #2     1195  24.3%      61      33    1042      7       2      50          -         -     163.1    5179.7    2874.6       0.0     913.2   327295  puma srv tp 002 (/home/monochrome/.rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/thread_pool.rb:192)
+    #3     1046  21.2%      50      30     912      3       1      50          -         -     163.4    5180.1    3018.9       0.0     921.0   327296  puma srv tp 003 (/home/monochrome/.rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/thread_pool.rb:192)
+    #4     1467  29.8%      99      10    1101     12       5     240          -         -     168.0    5179.0    3419.7      94.3       0.5   327297  puma reactor (/home/monochrome/.rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/reactor.rb:46)
+    #5        0   0.0%       0       0       0      0       0       0          -         -     168.2    5179.9       3.4       0.0    5008.1   327298  puma srv tp reap (/home/monochrome/.rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/thread_pool.rb:412)
+    #6        4   0.1%       0       0       4      0       0       0          -         -     168.3    5180.2      15.6       0.0    4991.6   327299  puma srv (/home/monochrome/.rbenv/versions/4.0.9/lib/ruby/gems/4.0.0/gems/puma-8.1.4/lib/puma/server.rb:288)
 ==================================================================
