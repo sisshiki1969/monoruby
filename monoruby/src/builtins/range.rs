@@ -40,7 +40,7 @@ pub(super) fn init(globals: &mut Globals) {
         RANGE_CLASS,
         builtin_sig("include?", INCLUDE__SIG).aliases(&["member?"]),
     );
-    globals.define_builtin_func(RANGE_CLASS, "__cover_num_q", cover_num_q, 1);
+    globals.define_builtin(RANGE_CLASS, builtin_sig("__cover_num_q", COVER_NUM_Q_SIG));
     globals.define_builtin(
         RANGE_CLASS,
         builtin_sig("__str_include_char_q", STR_INCLUDE_CHAR_Q_SIG),
@@ -667,14 +667,20 @@ pub(crate) fn range_include_impl(start: Value, end: Value, val: Value, excl: boo
 /// cannot.
 ///
 #[monoruby_builtin]
-fn cover_num_q(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn cover_num_q(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     fn is_num(v: Value) -> bool {
         matches!(v.unpack(), RV::Fixnum(_) | RV::Float(_) | RV::BigInt(_))
     }
     use crate::executor::op::cmp_redefined;
     let self_ = lfp.self_val();
     let range = self_.as_range();
-    let (start, end, val) = (range.start(), range.end(), lfp.arg(0));
+    let (start, end, val) = (range.start(), range.end(), arg0);
     if !is_num(val)
         || !(start.is_nil() || is_num(start))
         || !(end.is_nil() || is_num(end))

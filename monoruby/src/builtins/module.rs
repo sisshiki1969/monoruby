@@ -49,7 +49,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("__block_arity", block_arity, 3).private(),
+        builtin_sig("__block_arity", BLOCK_ARITY_SIG).private(),
     );
     globals.define_builtin(MODULE_CLASS, builtin_sig("attr", ATTR_SIG));
     globals.define_builtin(
@@ -83,9 +83,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(MODULE_CLASS, "subclasses", subclasses, 0);
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("const_defined?", const_defined, 1).max(2),
+        builtin_sig("const_defined?", CONST_DEFINED_SIG),
     );
-    globals.define_builtin(MODULE_CLASS, builtin("const_get", const_get, 1).max(2));
+    globals.define_builtin(MODULE_CLASS, builtin_sig("const_get", CONST_GET_SIG));
     globals.define_builtin(
         MODULE_CLASS,
         builtin_sig("const_missing", CONST_MISSING_SIG),
@@ -97,14 +97,12 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("const_source_location", const_source_location, 1).max(2),
+        builtin_sig("const_source_location", CONST_SOURCE_LOCATION_SIG),
     );
     globals.define_builtin(MODULE_CLASS, builtin_sig("constants", CONSTANTS_SIG));
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("define_method", define_method, 1)
-            .max(2)
-            .effect(Effect::CAPTURE),
+        builtin_sig("define_method", DEFINE_METHOD_SIG).effect(Effect::CAPTURE),
     );
     globals.define_builtin(
         MODULE_CLASS,
@@ -159,19 +157,19 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(MODULE_CLASS, builtin_sig("undef_method", UNDEF_METHOD_SIG));
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("method_defined?", method_defined, 1).max(2),
+        builtin_sig("method_defined?", METHOD_DEFINED_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("private_method_defined?", private_method_defined, 1).max(2),
+        builtin_sig("private_method_defined?", PRIVATE_METHOD_DEFINED_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("public_method_defined?", public_method_defined, 1).max(2),
+        builtin_sig("public_method_defined?", PUBLIC_METHOD_DEFINED_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("protected_method_defined?", protected_method_defined, 1).max(2),
+        builtin_sig("protected_method_defined?", PROTECTED_METHOD_DEFINED_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
@@ -204,11 +202,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(MODULE_CLASS, "included_modules", included_modules, 0);
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("public_constant", public_constant, 0).rest(),
+        builtin_sig("public_constant", PUBLIC_CONSTANT_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("private_constant", private_constant, 0).rest(),
+        builtin_sig("private_constant", PRIVATE_CONSTANT_SIG),
     );
     globals.define_builtin(
         MODULE_CLASS,
@@ -650,9 +648,12 @@ fn block_arity(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Value,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    let name = lfp.arg(0).expect_symbol_or_string(&globals.store)?;
+    let name = arg0.expect_symbol_or_string(&globals.store)?;
     let range = |v: Value| -> Result<std::ops::RangeInclusive<usize>> {
         let count = |v: Value| v.try_fixnum().filter(|n| *n >= 0).map(|n| n as usize);
         v.is_range()
@@ -662,8 +663,8 @@ fn block_arity(
                 MonorubyErr::argumenterr("__block_arity: an inclusive Range of counts expected")
             })
     };
-    let with_block = range(lfp.arg(1))?;
-    let without_block = range(lfp.arg(2))?;
+    let with_block = range(arg1)?;
+    let without_block = range(arg2)?;
     let func_id = globals
         .store
         .own_method_entry(class_id, name)
@@ -1476,16 +1477,18 @@ fn const_defined(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     let module = lfp.self_val().as_class();
-    let inherit = lfp.try_arg(1).is_none() || lfp.arg(1).as_bool();
+    let inherit = arg1.is_none() || arg1.unwrap().as_bool();
     // CRuby's `Module#const_defined?` does not trigger autoload for
     // the final segment (since Ruby 2.0 — `rb_const_defined` calls
     // `rb_const_defined_0` with `autoload_load = FALSE`). The
     // intermediate qualifiers in a path string like `"A::B::C"` are
     // still resolved through the regular triggering lookup so we can
     // walk into the right class.
-    let found = with_constant_path(vm, globals, lfp.arg(0), |vm, globals, path| {
+    let found = with_constant_path(vm, globals, arg0, |vm, globals, path| {
         probe_constant_path(vm, globals, module, path, inherit)
     })?;
     Ok(Value::bool(found))
@@ -1569,10 +1572,17 @@ fn const_missing(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/i/const_get.html]
 #[monoruby_builtin]
-fn const_get(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn const_get(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
     let module = lfp.self_val().as_class();
-    let inherit = lfp.try_arg(1).is_none() || lfp.arg(1).as_bool();
-    with_constant_path(vm, globals, lfp.arg(0), |vm, globals, path| {
+    let inherit = arg1.is_none() || arg1.unwrap().as_bool();
+    with_constant_path(vm, globals, arg0, |vm, globals, path| {
         lookup_constant_path(vm, globals, module, path, inherit)
     })
 }
@@ -2256,10 +2266,12 @@ fn const_source_location(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let inherit = lfp.try_arg(1).is_none() || lfp.arg(1).as_bool();
+    let inherit = arg1.is_none() || arg1.unwrap().as_bool();
     let module = lfp.self_val().as_class();
-    let result = with_constant_path(vm, globals, lfp.arg(0), |_, globals, path| {
+    let result = with_constant_path(vm, globals, arg0, |_, globals, path| {
         lookup_constant_with_owner(globals, module, path, inherit)
     })?;
     match result {
@@ -2477,9 +2489,11 @@ fn define_method(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
-    define_method_in(vm, globals, lfp, pc, class_id, false)
+    define_method_in(vm, globals, arg0, arg1, lfp.block(), pc, class_id, false)
 }
 
 /// The name of a `define_method` / `define_singleton_method` call:
@@ -2491,11 +2505,13 @@ fn define_method(
 pub(super) fn defined_method_name(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
+    arg1: Option<Value>,
+    bh: Option<BlockHandler>,
     class_name: bool,
 ) -> Result<IdentId> {
-    let name = super::kernel::checked_name(vm, globals, lfp.arg(0))?;
-    if let Some(body) = lfp.try_arg(1) {
+    let name = super::kernel::checked_name(vm, globals, arg0)?;
+    if let Some(body) = arg1 {
         if body.is_proc().is_none() && body.is_method().is_none() && body.is_umethod().is_none() {
             return Err(if class_name {
                 // `rb_mod_define_method` names the argument's *class*, so
@@ -2509,7 +2525,7 @@ pub(super) fn defined_method_name(
                 MonorubyErr::wrong_argument_type(globals, body, "Proc/Method/UnboundMethod")
             });
         }
-    } else if lfp.block().is_none() {
+    } else if bh.is_none() {
         // No body at all: CRuby's `rb_block_lambda` reports the missing
         // block rather than an arity mismatch.
         return Err(MonorubyErr::argumenterr(
@@ -2532,7 +2548,9 @@ pub(super) fn defined_method_name(
 pub(super) fn define_method_in(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
+    arg1: Option<Value>,
+    block: Option<BlockHandler>,
     pc: BytecodePtr,
     class_id: ClassId,
     toplevel: bool,
@@ -2540,7 +2558,7 @@ pub(super) fn define_method_in(
     globals.store.class_modify_check(class_id)?;
     // The name accepts Symbol / String and anything `to_str`-convertible
     // (CRuby's `define_method(obj)` with `obj.to_str`).
-    let name = defined_method_name(vm, globals, lfp, true)?;
+    let name = defined_method_name(vm, globals, arg0, arg1, block, true)?;
     // For proc-based define_method, the runtime LFP has the *block*'s
     // FuncId (the wrapper jumps directly to the block code, only
     // tagging the meta with `PROC_METHOD_MASK`). For `super` to work
@@ -2553,7 +2571,7 @@ pub(super) fn define_method_in(
     // propagates its own original name so `Method#original_name`
     // recovers e.g. `Kernel#is_a?` behind `define_method(:my_is_a?, …)`.
     let mut original_name = name;
-    let func_id = if let Some(method) = lfp.try_arg(1) {
+    let func_id = if let Some(method) = arg1 {
         if let Some(proc) = method.is_proc() {
             let fid = globals.define_proc_method(proc);
             // A method defined via `define_method` enforces strict arity
@@ -2582,7 +2600,7 @@ pub(super) fn define_method_in(
                 method.get_real_class_name(&globals.store),
             )));
         }
-    } else if let Some(bh) = lfp.block() {
+    } else if let Some(bh) = block {
         let proc = vm.generate_proc(globals, bh, pc)?;
         let fid = globals.define_proc_method(proc);
         globals.store[fid].set_method_style();
@@ -3383,14 +3401,16 @@ fn remove_method(
 fn check_method_defined(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Option<Visibility>> {
-    let class_id = lfp.self_val().as_class_id();
+    let class_id = self_val.as_class_id();
     // A name no Symbol exists for names no method.
-    let CheckedName::Id(func_name) = checked_name(vm, globals, lfp.arg(0))? else {
+    let CheckedName::Id(func_name) = checked_name(vm, globals, arg0)? else {
         return Ok(None);
     };
-    let inherit = if let Some(arg) = lfp.try_arg(1) {
+    let inherit = if let Some(arg) = arg1 {
         arg.as_bool()
     } else {
         true
@@ -3410,11 +3430,15 @@ fn method_defined(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    Ok(Value::bool(match check_method_defined(vm, globals, lfp)? {
-        Some(v) => matches!(v, Visibility::Public | Visibility::Protected),
-        None => false,
-    }))
+    Ok(Value::bool(
+        match check_method_defined(vm, globals, lfp.self_val(), arg0, arg1)? {
+            Some(v) => matches!(v, Visibility::Public | Visibility::Protected),
+            None => false,
+        },
+    ))
 }
 
 ///
@@ -3429,9 +3453,11 @@ fn private_method_defined(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     Ok(Value::bool(
-        check_method_defined(vm, globals, lfp)? == Some(Visibility::Private),
+        check_method_defined(vm, globals, lfp.self_val(), arg0, arg1)? == Some(Visibility::Private),
     ))
 }
 
@@ -3447,9 +3473,11 @@ fn public_method_defined(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     Ok(Value::bool(
-        check_method_defined(vm, globals, lfp)? == Some(Visibility::Public),
+        check_method_defined(vm, globals, lfp.self_val(), arg0, arg1)? == Some(Visibility::Public),
     ))
 }
 
@@ -3465,9 +3493,12 @@ fn protected_method_defined(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     Ok(Value::bool(
-        check_method_defined(vm, globals, lfp)? == Some(Visibility::Protected),
+        check_method_defined(vm, globals, lfp.self_val(), arg0, arg1)?
+            == Some(Visibility::Protected),
     ))
 }
 
@@ -3917,8 +3948,15 @@ fn public_constant(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    set_constants_visibility(vm, globals, lfp, /*private=*/ false)
+    set_constants_visibility(
+        vm,
+        globals,
+        lfp.self_val(),
+        rest.as_val(),
+        /*private=*/ false,
+    )
 }
 
 ///
@@ -3939,8 +3977,15 @@ fn private_constant(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    set_constants_visibility(vm, globals, lfp, /*private=*/ true)
+    set_constants_visibility(
+        vm,
+        globals,
+        lfp.self_val(),
+        rest.as_val(),
+        /*private=*/ true,
+    )
 }
 
 /// A name argument of `private_constant` / `public_constant` /
@@ -3995,17 +4040,18 @@ fn own_constant_name(
 fn set_constants_visibility(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    arg0: Value,
     make_private: bool,
 ) -> Result<Value> {
-    let class_id = lfp.self_val().as_class_id();
+    let class_id = self_val.as_class_id();
     globals.store.class_modify_check(class_id)?;
-    let args = lfp.arg(0).as_array();
+    let args = arg0.as_array();
     // Validate every name first so a partial failure does not leave the
     // class in an inconsistent state.
     let mut names = Vec::with_capacity(args.len());
     for arg in args.iter() {
-        names.push(own_constant_name(vm, globals, lfp.self_val(), *arg)?);
+        names.push(own_constant_name(vm, globals, self_val, *arg)?);
     }
     for name in names {
         if make_private {
@@ -4016,7 +4062,7 @@ fn set_constants_visibility(
         // A cached `A::X` must now raise (or stop raising).
         globals.const_name_changed(name);
     }
-    Ok(lfp.self_val())
+    Ok(self_val)
 }
 
 ///

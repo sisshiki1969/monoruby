@@ -15,7 +15,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(MATCHDATA_CLASS, "allocate", allocate_undefined, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "captures", captures, 0);
     globals.define_builtin_func(MATCHDATA_CLASS, "to_a", to_a, 0);
-    globals.define_builtin(MATCHDATA_CLASS, builtin("[]", index, 1).max(2));
+    globals.define_builtin(MATCHDATA_CLASS, builtin_sig("[]", INDEX_SIG));
     globals.define_builtin(MATCHDATA_CLASS, builtin_sig("begin", MATCH_BEGIN_SIG));
     globals.define_builtin(MATCHDATA_CLASS, builtin_sig("end", MATCH_END_SIG));
     globals.define_builtin(
@@ -850,17 +850,24 @@ fn to_a(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<V
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/MatchData/i/=5b=5d.html]
 #[monoruby_builtin]
-fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn index(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     // `[start, length]` two-argument form returns a slice as Array
     // (`rb_ary_aref2` over the captures: both read with `NUM2LONG`).
-    if let Some(arg1) = lfp.try_arg(1) {
-        let start = lfp.arg(0).num2long(vm, globals)?;
+    if let Some(arg1) = arg1_ {
+        let start = arg0.num2long(vm, globals)?;
         let len = arg1.num2long(vm, globals)?;
         return Ok(slice_match_data(&self_.as_match_data(), start, len));
     }
     let m = self_.as_match_data();
-    if let Some(idx) = lfp.arg(0).try_fixnum() {
+    if let Some(idx) = arg0.try_fixnum() {
         let idx = if idx >= 0 {
             idx as usize
         } else {
@@ -874,7 +881,7 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             return Ok(Value::nil());
         }
         Ok(m.at_value(idx as usize).unwrap_or_default())
-    } else if let Some(range) = lfp.arg(0).is_range() {
+    } else if let Some(range) = arg0.is_range() {
         // `[start..end]` / `[start...]` / `[..end]` slicing.
         let len = m.len() as i64;
         let (start, slice_len) = match range_to_slice(vm, globals, range, len)? {
@@ -882,7 +889,7 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             None => return Ok(Value::nil()),
         };
         Ok(slice_match_data(&m, start, slice_len))
-    } else if let Some(sym) = lfp.arg(0).try_symbol()
+    } else if let Some(sym) = arg0.try_symbol()
         && let Some(r) = m.regexp()
         && let Some(members) =
             Some(sym.with_ident_name(|name, _| r.get_group_members(name.as_bytes())))
@@ -891,7 +898,7 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         // `m[:name]`, the common form: look the name up in place rather
         // than copying it out of the identifier table first.
         Ok(last_matched_member(&m, members))
-    } else if let Some(sym) = group_name_of(lfp.arg(0)) {
+    } else if let Some(sym) = group_name_of(arg0) {
         let members = m
             .regexp()
             .map(|r| r.get_group_members(&sym))
@@ -902,7 +909,7 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         Ok(last_matched_member(&m, members))
     } else {
         // Anything else is an index, read as `Array#[]` reads one.
-        let idx = lfp.arg(0).num2long(vm, globals)?;
+        let idx = arg0.num2long(vm, globals)?;
         let m = self_.as_match_data();
         let len = m.len() as i64;
         let idx = if idx < 0 { idx + len } else { idx };

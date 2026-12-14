@@ -81,7 +81,7 @@ pub(super) fn init(globals: &mut Globals) {
     let array_hash = globals.define_builtin_func(ARRAY_CLASS, "hash", hash, 0);
     globals.store.set_array_hash_fid(array_hash);
     globals.define_builtin(ARRAY_CLASS, builtin_sig("+", ADD_SIG));
-    globals.define_builtin_func(ARRAY_CLASS, "-", sub, 1);
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("-", SUB_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("*", MUL_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("&", AND_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("|", OR_SIG));
@@ -142,7 +142,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(ARRAY_CLASS, "clear", clear, 0);
     // `rb_scan_args(argc, argv, block ? "02" : "12", …)` in CRuby.
-    let fill_fid = globals.define_builtin(ARRAY_CLASS, builtin("fill", fill, 0).max(3));
+    let fill_fid = globals.define_builtin(ARRAY_CLASS, builtin_sig("fill", FILL_SIG));
     globals.store[fill_fid]
         .set_block_arity(0..=2, 1..=3)
         .unwrap();
@@ -150,7 +150,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(ARRAY_CLASS, builtin_sig("zip", ZIP_SIG));
     // `inject` / `reduce` are Ruby (builtins/array.rb); the `inject(sym)` /
     // `inject(init, sym)` forms come here.
-    globals.define_builtin(ARRAY_CLASS, builtin("__inject", inject, 0).max(2).private());
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("__inject", INJECT_SIG).private());
     globals.define_builtin(ARRAY_CLASS, builtin_sig("join", JOIN_SIG));
     // `first` / `last` are Ruby (builtins/array.rb), as in CRuby's
     // array.rb: the no-argument form is `__aref(0)` / `__aref(-1)` there,
@@ -160,8 +160,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(ARRAY_CLASS, builtin_sig("fetch", FETCH_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("take", TAKE_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("sum", SUM_SIG));
-    globals.define_builtin(ARRAY_CLASS, builtin("min", min, 0).max(1));
-    globals.define_builtin(ARRAY_CLASS, builtin("max", max, 0).max(1));
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("min", MIN_SIG));
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("max", MAX_SIG));
     globals.define_builtin_func(ARRAY_CLASS, "minmax", minmax, 0);
     globals.define_builtin(
         ARRAY_CLASS,
@@ -185,8 +185,8 @@ pub(super) fn init(globals: &mut Globals) {
         ARRAY_CLASS,
         builtin("__all_truthy?", all_truthy, 0).private(),
     );
-    globals.define_builtin(ARRAY_CLASS, builtin("rfind", rfind, 0).max(1));
-    globals.define_builtin_func(ARRAY_CLASS, "grep", grep, 1);
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("rfind", RFIND_SIG));
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("grep", GREP_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("include?", INCLUDE__SIG));
     globals.define_builtin_func(ARRAY_CLASS, "reverse", reverse, 0);
     globals.define_builtin_func(ARRAY_CLASS, "reverse!", reverse_, 0);
@@ -196,7 +196,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("rotate!", ROTATE__SIG).inline(inline_gen2!(array_rotate_)),
     );
     globals.define_builtin(ARRAY_CLASS, builtin_sig("rotate", ROTATE_SIG));
-    globals.define_builtin(ARRAY_CLASS, builtin("product", product, 0).rest());
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("product", PRODUCT_SIG));
 
     globals.define_builtin(ARRAY_CLASS, builtin_sig("union", UNION_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("difference", DIFFERENCE_SIG));
@@ -718,9 +718,14 @@ fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/to_h.html]
 #[monoruby_builtin]
 fn to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    fn inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, hash_idx: usize) -> Result<()> {
-        let self_val = lfp.self_val();
-        let block = match lfp.block() {
+    fn inner(
+        vm: &mut Executor,
+        globals: &mut Globals,
+        self_val: Value,
+        bh: Option<BlockHandler>,
+        hash_idx: usize,
+    ) -> Result<()> {
+        let block = match bh {
             Some(bh) => Some(vm.get_block_data(globals, bh)?),
             None => None,
         };
@@ -765,7 +770,7 @@ fn to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     vm.with_temp_scope(|vm| {
         vm.temp_push(Value::hash(RubyMap::default()));
         let hash_idx = vm.temp_len() - 1;
-        inner(vm, globals, lfp, hash_idx)?;
+        inner(vm, globals, lfp.self_val(), lfp.block(), hash_idx)?;
         Ok(vm.temp_at(hash_idx))
     })
 }
@@ -813,10 +818,16 @@ fn add(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/=2d.html]
 #[monoruby_builtin]
-fn sub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn sub(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let lhs = lfp.self_val().as_array();
     vm.with_temp_scope(|vm| {
-        let rhs = lfp.arg(0).coerce_to_array(vm, globals)?;
+        let rhs = arg0.coerce_to_array(vm, globals)?;
         vm.temp_push(rhs.into());
         let mut res = Array::new_empty();
         vm.temp_push(res.into());
@@ -2231,18 +2242,26 @@ fn replace(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/fill.html]
 #[monoruby_builtin]
-fn fill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn fill(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0_: Option<Value>,
+    arg1_: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Value> {
     let mut ary = lfp.self_val().as_array_mut(&globals.store)?;
 
     if let Some(bh) = lfp.block() {
         // Block form: fill {}, fill(start) {}, fill(start, length) {}, fill(range) {}
         // The value comes from the block, so at most two positional args
         // (start, length) are allowed — a third is an ArgumentError.
-        if lfp.try_arg(2).is_some() {
+        if arg2.is_some() {
             return Err(MonorubyErr::wrong_number_of_arg_range(3, 0..=2));
         }
         let data = vm.get_block_data(globals, bh)?;
-        let (start, end_idx) = if let Some(arg0) = lfp.try_arg(0) {
+        let (start, end_idx) = if let Some(arg0) = arg0_ {
             if let Some(range) = arg0.is_range() {
                 // fill(range) {|index| ... } -> self
                 fill_range_indices(vm, globals, &ary, range)?
@@ -2255,7 +2274,7 @@ fn fill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
                 } else {
                     start
                 } as usize;
-                if let Some(len_val) = lfp.try_arg(1) {
+                if let Some(len_val) = arg1_ {
                     if len_val.is_nil() {
                         // nil length means fill to end
                         (start, ary.len())
@@ -2286,16 +2305,16 @@ fn fill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
         }
     } else {
         // Non-block form: fill(val), fill(val, start), fill(val, start, length), fill(val, range)
-        let val = if let Some(v) = lfp.try_arg(0) {
+        let val = if let Some(v) = arg0_ {
             v
         } else {
             return Err(MonorubyErr::wrong_number_of_arg_range(0, 1..=3));
         };
-        if let Some(arg1) = lfp.try_arg(1) {
+        if let Some(arg1) = arg1_ {
             // The range form is `fill(val, range)` only — with a third
             // (length) argument, `arg1` is a start index, so a Range there
             // is a TypeError (Range has no `#to_int`), matching CRuby.
-            if let Some(range) = arg1.is_range().filter(|_| lfp.try_arg(2).is_none()) {
+            if let Some(range) = arg1.is_range().filter(|_| arg2.is_none()) {
                 // fill(val, range) -> self
                 let (start, end_idx) = fill_range_indices(vm, globals, &ary, range)?;
                 if end_idx > ary.len() {
@@ -2324,7 +2343,7 @@ fn fill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
                 // from `start` to the end and never grow it (so a `start`
                 // past the end is a no-op). `start..len` is an empty range
                 // when `start >= len`, so no bounds check is needed.
-                if let Some(len_val) = lfp.try_arg(2)
+                if let Some(len_val) = arg2
                     && !len_val.is_nil()
                 {
                     let len = len_val.num2long(vm, globals)?;
@@ -2542,14 +2561,28 @@ fn zip(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/inject.html]
 #[monoruby_builtin]
-fn inject(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if let Some(res) = enumerable_unless_basic_each(vm, globals, lfp, "inject", 2)? {
+fn inject(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0_: Option<Value>,
+    arg1_: Option<Value>,
+) -> Result<Value> {
+    if let Some(res) = enumerable_unless_basic_each(
+        vm,
+        globals,
+        lfp.self_val(),
+        &[arg0_, arg1_],
+        lfp.block(),
+        "inject",
+    )? {
         return Ok(res);
     }
     // A block is used only for the 0/1-argument forms. With two
     // arguments (init, sym) the block is ignored (CRuby warns).
     if let Some(bh) = lfp.block()
-        && lfp.try_arg(1).is_none()
+        && arg1_.is_none()
     {
         // Fold with the block, re-reading the receiver by index each step so
         // that growing the array inside the block is tolerated: CRuby visits
@@ -2557,14 +2590,14 @@ fn inject(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         // snapshot iterator would miss them.
         let self_val = lfp.self_val();
         let data = vm.get_block_data(globals, bh)?;
-        let (mut res, mut i) = if lfp.try_arg(0).is_none() {
+        let (mut res, mut i) = if arg0_.is_none() {
             let ary = self_val.as_array();
             if ary.len() == 0 {
                 return Ok(Value::nil());
             }
             (ary[0], 1usize)
         } else {
-            (lfp.arg(0), 0usize)
+            (arg0_.unwrap(), 0usize)
         };
         loop {
             let elem = {
@@ -2579,7 +2612,7 @@ fn inject(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         }
         return Ok(res);
     }
-    if lfp.block().is_some() && lfp.try_arg(1).is_some() {
+    if lfp.block().is_some() && arg1_.is_some() {
         // CRuby emits this with an implicit `uplevel: 1`, so the message is
         // prefixed with the location of the `inject` call site.
         vm.ruby_warn_caller(globals, "warning: given block not used")?;
@@ -2592,8 +2625,8 @@ fn inject(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     // exists for stays a String, and each step is a `send` of it (which
     // makes the Symbol only for a receiver with a `method_missing` of
     // its own).
-    let (name, mut res, mut start) = if let Some(arg0) = lfp.try_arg(0) {
-        if let Some(arg1) = lfp.try_arg(1) {
+    let (name, mut res, mut start) = if let Some(arg0) = arg0_ {
+        if let Some(arg1) = arg1_ {
             (
                 super::kernel::checked_name(vm, globals, arg1)?,
                 arg0,
@@ -3233,7 +3266,8 @@ fn minmax_n(vm: &mut Executor, globals: &mut Globals, n: Value) -> Result<usize>
 fn min_max_n(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    blk: Option<BlockHandler>,
     n: Value,
     rev: bool,
 ) -> Result<Value> {
@@ -3241,11 +3275,11 @@ fn min_max_n(
     if n == 0 {
         return Ok(Value::array_empty());
     }
-    let block = match lfp.block() {
+    let block = match blk {
         Some(bh) => Some(vm.get_block_data(globals, bh)?),
         None => None,
     };
-    let recv = lfp.self_val().as_array();
+    let recv = self_val.as_array();
     // The buffer can hold the only reference to an element once the
     // comparator has taken it out of the receiver, so it is an Array on
     // the temp stack.
@@ -3448,13 +3482,19 @@ fn min_max_by_key<K: PartialOrd>(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/min.html]
 #[monoruby_builtin]
-pub(crate) fn min(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+pub(crate) fn min(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     // An explicit `nil` for `n` means "no n" — `[3,1,2].min(nil)` is 1,
     // not a TypeError.
-    if let Some(n) = lfp.try_arg(0)
+    if let Some(n) = arg0
         && !n.is_nil()
     {
-        return min_max_n(vm, globals, lfp, n, false);
+        return min_max_n(vm, globals, lfp.self_val(), lfp.block(), n, false);
     }
     let ary = lfp.self_val().as_array();
     if ary.len() == 0 {
@@ -3588,11 +3628,17 @@ fn newarray_send(vm: &Executor, globals: &Globals) -> bool {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/max.html]
 #[monoruby_builtin]
-pub(crate) fn max(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if let Some(n) = lfp.try_arg(0)
+pub(crate) fn max(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    if let Some(n) = arg0
         && !n.is_nil()
     {
-        return min_max_n(vm, globals, lfp, n, true);
+        return min_max_n(vm, globals, lfp.self_val(), lfp.block(), n, true);
     }
     let ary = lfp.self_val().as_array();
     if ary.len() == 0 {
@@ -3692,8 +3738,13 @@ fn minmax(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     })
 }
 
-pub(super) fn sort_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, mut ary: Array) -> Result<Value> {
-    if let Some(bh) = lfp.block() {
+pub(super) fn sort_inner(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    block: Option<BlockHandler>,
+    mut ary: Array,
+) -> Result<Value> {
+    if let Some(bh) = block {
         let data = vm.get_block_data(globals, bh)?;
         let f = |lhs: Value, rhs: Value| -> Result<std::cmp::Ordering> {
             let block_res = vm.invoke_block(globals, &data, &[lhs, rhs])?;
@@ -3717,7 +3768,7 @@ pub(super) fn sort_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, mut
 fn sort_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     lfp.self_val().ensure_not_frozen(&globals.store)?;
     let ary = lfp.self_val().as_array();
-    sort_inner(vm, globals, lfp, ary)
+    sort_inner(vm, globals, lfp.block(), ary)
 }
 
 ///
@@ -3737,7 +3788,7 @@ fn sort(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     let ary = Array::new_from_vec(lfp.self_val().as_array().to_vec());
     vm.with_temp_scope(|vm| {
         vm.temp_push(ary.into());
-        sort_inner(vm, globals, lfp, ary)
+        sort_inner(vm, globals, lfp.block(), ary)
     })
 }
 
@@ -3861,7 +3912,9 @@ fn sort_by_collect_pairs(
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/sort_by.html]
 #[monoruby_builtin]
 fn sort_by(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(res) = enumerable_unless_basic_each(vm, globals, lfp, "sort_by", 0)? {
+    if let Some(res) =
+        enumerable_unless_basic_each(vm, globals, lfp.self_val(), &[], lfp.block(), "sort_by")?
+    {
         return Ok(res);
     }
     if let Some(bh) = lfp.block() {
@@ -4062,7 +4115,9 @@ fn delete_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/group_by.html]
 #[monoruby_builtin]
 fn group_by(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(res) = enumerable_unless_basic_each(vm, globals, lfp, "group_by", 0)? {
+    if let Some(res) =
+        enumerable_unless_basic_each(vm, globals, lfp.self_val(), &[], lfp.block(), "group_by")?
+    {
         return Ok(res);
     }
     let self_val = lfp.self_val();
@@ -4151,8 +4206,14 @@ fn all_truthy(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 ///
 /// [https://docs.ruby-lang.org/en/master/Array.html#method-i-rfind]
 #[monoruby_builtin]
-fn rfind(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    array_find(vm, globals, lfp, pc, true)
+fn rfind(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    array_find(vm, globals, lfp.self_val(), arg0, lfp.block(), pc, true)
 }
 
 ///
@@ -4167,12 +4228,13 @@ fn rfind(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) ->
 fn array_find(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    arg0: Option<Value>,
+    block: Option<BlockHandler>,
     pc: BytecodePtr,
     reverse: bool,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
-    let bh = match lfp.block() {
+    let bh = match block {
         Some(bh) => bh,
         None => {
             // `find`/`rfind` short-circuit, so the yield count isn't
@@ -4184,7 +4246,7 @@ fn array_find(
                 self_val,
                 IdentId::get_id(if reverse { "rfind" } else { "find" }),
             );
-            let args = match lfp.try_arg(0) {
+            let args = match arg0 {
                 Some(ifnone) => vec![ifnone],
                 None => vec![],
             };
@@ -4218,7 +4280,7 @@ fn array_find(
     // No element matched. CRuby: if an `ifnone` callable was given (and
     // is non-nil), call it with no arguments and return its value;
     // otherwise return nil.
-    if let Some(ifnone) = lfp.try_arg(0)
+    if let Some(ifnone) = arg0
         && !ifnone.is_nil()
     {
         let call = IdentId::get_id("call");
@@ -4272,20 +4334,22 @@ fn each_basic(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// `group_by`, ...), which walks the elements with `each`: when the
 /// receiver's `each` is not the builtin one (an Array subclass that
 /// overrides it), run Enumerable's method instead of the storage walk
-/// (#2219); `None` while `each` is the builtin one. `max_args` is how
-/// many arguments the method takes at most, the ones given passed on.
+/// (#2219); `None` while `each` is the builtin one. `args` are the
+/// method's argument slots, the ones given (up to the first missing
+/// one) passed on, with the block `bh`.
 #[inline(always)]
 fn enumerable_unless_basic_each(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    args: &[Option<Value>],
+    bh: Option<BlockHandler>,
     name: &str,
-    max_args: usize,
 ) -> Result<Option<Value>> {
-    if globals.store.array_each_is_basic(lfp.self_val().class()) {
+    if globals.store.array_each_is_basic(self_val.class()) {
         return Ok(None);
     }
-    enumerable_with_each(vm, globals, lfp, name, max_args)
+    enumerable_with_each(vm, globals, self_val, args, bh, name)
 }
 
 #[cold]
@@ -4293,11 +4357,11 @@ fn enumerable_unless_basic_each(
 fn enumerable_with_each(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    args: &[Option<Value>],
+    bh: Option<BlockHandler>,
     name: &str,
-    max_args: usize,
 ) -> Result<Option<Value>> {
-    let self_val = lfp.self_val();
     let name = IdentId::get_id(name);
     let Some(fid) = globals
         .store
@@ -4308,8 +4372,8 @@ fn enumerable_with_each(
     else {
         return Ok(None);
     };
-    let args: Vec<_> = (0..max_args).map_while(|i| lfp.try_arg(i)).collect();
-    vm.invoke_func_inner(globals, fid, self_val, &args, lfp.block(), None)
+    let args: Vec<_> = args.iter().map_while(|v| *v).collect();
+    vm.invoke_func_inner(globals, fid, self_val, &args, bh, None)
         .map(Some)
 }
 
@@ -4321,12 +4385,24 @@ fn enumerable_with_each(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/grep.html]
 #[monoruby_builtin]
-fn grep(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if let Some(res) = enumerable_unless_basic_each(vm, globals, lfp, "grep", 1)? {
+fn grep(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    pattern: Value,
+) -> Result<Value> {
+    if let Some(res) = enumerable_unless_basic_each(
+        vm,
+        globals,
+        lfp.self_val(),
+        &[Some(pattern)],
+        lfp.block(),
+        "grep",
+    )? {
         return Ok(res);
     }
     let self_val = lfp.self_val();
-    let pattern = lfp.arg(0);
     if let Some(bh) = lfp.block() {
         return vm.with_temp_scope(|vm| {
             let bh = vm.get_block_data(globals, bh)?;
@@ -4577,14 +4653,20 @@ fn rotate(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/product.html]
 #[monoruby_builtin]
-fn product(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn product(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let lhs = lfp.self_val().as_array();
     // `#to_ary` may hand back fresh Arrays that only this Rust Vec (and
     // later the lazy iterator) reference; root each across the remaining
     // coercions and the block calls below.
     vm.with_temp_scope(|vm| {
         let mut lists = vec![];
-        for rhs in lfp.arg(0).as_array().into_iter() {
+        for rhs in rest.into_iter() {
             let list = rhs.coerce_to_array(vm, globals)?;
             vm.temp_push(list.into());
             lists.push(list);

@@ -129,7 +129,7 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     );
     // `round` is Ruby too: a digit count or `half:` comes here as
     // (ndigits, half), 0 and nil when not given.
-    globals.define_builtin(FLOAT_CLASS, builtin("__round", round, 2).private());
+    globals.define_builtin(FLOAT_CLASS, builtin_sig("__round", ROUND_SIG).private());
     globals.define_builtin_func(FLOAT_CLASS, "finite?", finite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "infinite?", infinite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "nan?", nan, 0);
@@ -1046,18 +1046,16 @@ fn truncate(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Float/i/round.html]
 #[monoruby_builtin]
-fn round(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ndigits = if let Some(d) = lfp.try_arg(0) {
-        d.num2long(vm, globals)?
-    } else {
-        0
-    };
-    // Parse half: keyword (arg(1) after kw processing)
-    let half = if let Some(kw_val) = lfp.try_arg(1) {
-        parse_half_mode(vm, globals, kw_val)?
-    } else {
-        None
-    };
+fn round(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    ndigits: i64,
+    half: Value,
+) -> Result<Value> {
+    // The `half:` keyword, as builtins/float.rb hands it here.
+    let half = parse_half_mode(vm, globals, half)?;
     let f = lfp.self_val().try_float().unwrap();
     if f.is_nan() || f.is_infinite() {
         if ndigits > 0 {

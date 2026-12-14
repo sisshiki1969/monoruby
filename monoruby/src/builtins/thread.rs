@@ -67,7 +67,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("ignore_deadlock=", THREAD_SET_IGNORE_DEADLOCK_SIG).class_method(),
     );
 
-    globals.define_builtin(THREAD_CLASS, builtin("join", thread_join, 0).max(1));
+    globals.define_builtin(THREAD_CLASS, builtin_sig("join", THREAD_JOIN_SIG));
     globals.define_builtin_func(THREAD_CLASS, "value", thread_value, 0);
     globals.define_builtin_func(THREAD_CLASS, "status", thread_status, 0);
     globals.define_builtin(
@@ -131,13 +131,7 @@ pub(super) fn init(globals: &mut Globals) {
         .class_method(),
     );
     globals.define_builtin_func(THREAD_CLASS, "run", thread_run, 0);
-    globals.define_builtin(
-        THREAD_CLASS,
-        builtin("raise", thread_raise, 0)
-            .max(3)
-            .kw(&["cause"])
-            .kw_rest(),
-    );
+    globals.define_builtin(THREAD_CLASS, builtin_sig("raise", THREAD_RAISE_SIG));
     globals.define_builtin_func(THREAD_CLASS, "kill", thread_kill, 0);
     globals.define_builtin_func(THREAD_CLASS, "exit", thread_kill, 0);
     globals.define_builtin_func(THREAD_CLASS, "terminate", thread_kill, 0);
@@ -158,13 +152,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_class_func(THREAD_CLASS, "__uninterruptible_end", thread_uninterruptible_end, 0);
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("pending_interrupt?", class_pending_interrupt_p, 0)
-            .max(1)
-            .class_method(),
+        builtin_sig("pending_interrupt?", CLASS_PENDING_INTERRUPT_P_SIG).class_method(),
     );
     globals.define_builtin(
         THREAD_CLASS,
-        builtin("pending_interrupt?", pending_interrupt_p, 0).max(1),
+        builtin_sig("pending_interrupt?", PENDING_INTERRUPT_P_SIG),
     );
 }
 
@@ -301,8 +293,8 @@ fn thread_uninterruptible_end(vm: &mut Executor, globals: &mut Globals, _: Lfp, 
     Ok(Value::nil())
 }
 
-fn pending_filter(globals: &Globals, lfp: Lfp) -> Result<Option<Module>> {
-    match lfp.try_arg(0) {
+fn pending_filter(globals: &Globals, arg0: Option<Value>) -> Result<Option<Module>> {
+    match arg0 {
         None => Ok(None),
         Some(v) => match v.is_class_or_module() {
             Some(m) => Ok(Some(m)),
@@ -327,10 +319,11 @@ fn pending_filter(globals: &Globals, lfp: Lfp) -> Result<Option<Module>> {
 fn class_pending_interrupt_p(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
-    let filter = pending_filter(globals, lfp)?;
+    let filter = pending_filter(globals, arg0)?;
     let cur = scheduler::current_thread(vm);
     Ok(Value::bool(scheduler::pending_interrupt_p(
         &globals.store,
@@ -349,8 +342,9 @@ fn pending_interrupt_p(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
-    let filter = pending_filter(globals, lfp)?;
+    let filter = pending_filter(globals, arg0)?;
     Ok(Value::bool(scheduler::pending_interrupt_p(
         &globals.store,
         Thread::new(lfp.self_val()),
@@ -392,22 +386,29 @@ pub(super) fn build_async_error(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/raise.html]
 #[monoruby_builtin]
-fn thread_raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn thread_raise(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    #[kw(cause)] cause_kwarg: Option<Value>,
+    #[kw_rest] kw_rest_: Option<Value>,
+) -> Result<Value> {
     // Same keyword layout as Kernel#raise: `cause:` at slot 3,
     // leftover keywords (kw_rest, slot 4) act as a trailing positional
     // Hash — while a literal positional `{cause: ...}` stays a
     // positional message argument (and TypeErrors after a String),
     // matching CRuby's keyword separation.
-    let cause_kwarg = lfp.try_arg(3);
-    let kw_rest = lfp
-        .try_arg(4)
-        .filter(|v| v.try_hash_ty().is_some_and(|h| h.len() != 0));
+    let kw_rest = kw_rest_.filter(|v| v.try_hash_ty().is_some_and(|h| h.len() != 0));
     let mut args = vec![];
-    if let Some(a0) = lfp.try_arg(0) {
+    if let Some(a0) = arg0 {
         args.push(a0);
-        if let Some(a1) = lfp.try_arg(1) {
+        if let Some(a1) = arg1 {
             args.push(a1);
-            if let Some(a2) = lfp.try_arg(2) {
+            if let Some(a2) = arg2 {
                 args.push(a2);
             }
         }
@@ -820,10 +821,10 @@ fn thread_set_ignore_deadlock(
 fn join_timeout(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Option<Value>,
 ) -> Result<Option<std::time::Duration>> {
     use std::time::Duration;
-    let v = match lfp.try_arg(0) {
+    let v = match arg0 {
         Some(v) if !v.is_nil() => v,
         _ => return Ok(None),
     };
@@ -968,9 +969,15 @@ fn join_through_scheduler(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Thread/i/join.html]
 #[monoruby_builtin]
-fn thread_join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn thread_join(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     let self_ = Thread::new(lfp.self_val());
-    let timeout = join_timeout(vm, globals, lfp)?;
+    let timeout = join_timeout(vm, globals, arg0)?;
     let dead = join(vm, globals, self_, timeout)?;
     if !dead {
         return Ok(Value::nil());

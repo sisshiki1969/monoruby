@@ -8,10 +8,8 @@ pub(crate) fn init(globals: &mut Globals) {
     globals.define_builtin_class_under_obj("Regexp", REGEXP_CLASS, ObjTy::REGEXP);
     globals.define_builtin(
         REGEXP_CLASS,
-        builtin("new", regexp_new, 1)
-            .max(2)
+        builtin_sig("new", REGEXP_NEW_SIG)
             .aliases(&["compile"])
-            .kw(&[TIMEOUT_KW])
             .class_method(),
     );
     globals.define_builtin(
@@ -83,10 +81,7 @@ pub(crate) fn init(globals: &mut Globals) {
     //   point and produces a fully-built instance).
     let init_id = globals.define_builtin(
         REGEXP_CLASS,
-        builtin("initialize", regexp_initialize, 1)
-            .max(2)
-            .kw(&[TIMEOUT_KW])
-            .private(),
+        builtin_sig("initialize", REGEXP_INITIALIZE_SIG).private(),
     );
     let _ = init_id;
     globals.store[REGEXP_CLASS].set_alloc_func(regexp_alloc_func);
@@ -137,6 +132,9 @@ fn regexp_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    #[kw] timeout: Option<Value>,
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
     if self_.is_frozen() {
@@ -150,14 +148,14 @@ fn regexp_initialize(
     // whose frame slots aren't otherwise reachable by the GC here.
     let temp = vm.temp_len();
     vm.temp_push(self_);
-    vm.temp_push(lfp.arg(0));
-    if let Some(a1) = lfp.try_arg(1) {
+    vm.temp_push(arg0);
+    if let Some(a1) = arg1 {
         vm.temp_push(a1);
     }
     // The `timeout:` keyword is read (and rejected) before the source
     // is compiled, as CRuby does.
-    let nanos = timeout_arg(vm, globals, lfp.try_arg(2).unwrap_or_default())?;
-    let inner = build_regexp_inner(vm, globals, lfp)?;
+    let nanos = timeout_arg(vm, globals, timeout.unwrap_or_default())?;
+    let inner = build_regexp_inner(vm, globals, arg0, arg1)?;
     vm.flush_compile_warnings(globals);
     *self_.as_regexp_inner_mut() = inner;
     store_regexp_timeout(globals, self_, nanos)?;
@@ -172,14 +170,22 @@ fn regexp_initialize(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Regexp/s/compile.html]
 #[monoruby_builtin]
-fn regexp_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn regexp_new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    #[kw] timeout: Option<Value>,
+) -> Result<Value> {
     let class_id = lfp.self_val().as_class_id();
     // The `timeout:` keyword is read (and rejected) before the source is
     // compiled, as CRuby does.
-    let nanos = timeout_arg(vm, globals, lfp.try_arg(2).unwrap_or_default())?;
+    let nanos = timeout_arg(vm, globals, timeout.unwrap_or_default())?;
     if class_id == REGEXP_CLASS {
         // Fast path for the base class: build directly.
-        let inner = build_regexp_inner(vm, globals, lfp)?;
+        let inner = build_regexp_inner(vm, globals, arg0, arg1)?;
         // Surface Onigmo compile-time diagnostics right away, like
         // CRuby's rb_warn during Regexp.new.
         vm.flush_compile_warnings(globals);
@@ -198,11 +204,11 @@ fn regexp_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
         // The subclass overrides `#initialize` (a Ruby method): run it so
         // its `super` reaches `Regexp#initialize` and its own body (e.g.
         // `@args = args`) executes.
-        let args: Vec<Value> = match lfp.try_arg(1) {
-            Some(opt) => vec![lfp.arg(0), opt],
-            None => vec![lfp.arg(0)],
+        let args: Vec<Value> = match arg1 {
+            Some(opt) => vec![arg0, opt],
+            None => vec![arg0],
         };
-        let kw = match lfp.try_arg(2).filter(|v| !v.is_nil()) {
+        let kw = match timeout.filter(|v| !v.is_nil()) {
             Some(t) => {
                 let mut map = RubyMap::default();
                 map.insert(Value::symbol(IdentId::get_id(TIMEOUT_KW)), t, vm, globals)?;
@@ -214,7 +220,7 @@ fn regexp_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     } else {
         // Inherited `Regexp#initialize`: build the data directly into the
         // freshly-allocated instance.
-        let inner = build_regexp_inner(vm, globals, lfp)?;
+        let inner = build_regexp_inner(vm, globals, arg0, arg1)?;
         vm.flush_compile_warnings(globals);
         *obj.as_regexp_inner_mut() = inner;
         store_regexp_timeout(globals, obj, nanos)?;
@@ -358,9 +364,9 @@ fn regexp_preprocess_checked(
 fn build_regexp_inner(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<RegexpInner> {
-    let arg0 = lfp.arg(0);
     // When given an existing Regexp, carry over both source and
     // options so `Regexp.new(/abc/i) == /abc/i`. CRuby's `rb_reg_init`
     // copies the source verbatim and inherits the options unless the
@@ -390,14 +396,14 @@ fn build_regexp_inner(
     } else {
         (None, None)
     };
-    let option_provided = lfp.try_arg(1).is_some_and(|v| !v.is_nil());
+    let option_provided = arg1.is_some_and(|v| !v.is_nil());
     if arg0.is_regex().is_some() && option_provided {
         // CRuby emits "warning: flags ignored" (without raising) when
         // a Regexp arg is combined with explicit options. The original
         // regex's flags are preserved.
         warn_flags_ignored(vm, globals);
     }
-    let option = if let Some(option) = lfp.try_arg(1) {
+    let option = if let Some(option) = arg1 {
         if option.is_nil() {
             default_option.unwrap_or(onigmo_regex::ONIG_OPTION_NONE)
         } else if arg0.is_regex().is_some() {

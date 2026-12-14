@@ -1100,12 +1100,12 @@ fn encoding_const_name(enc: crate::value::Encoding) -> &'static str {
 /// supplied — the regular transcoding path runs.
 fn handle_xml_option(
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    opts_val: Option<Value>,
     dst_enc: crate::value::Encoding,
 ) -> Result<Option<Value>> {
-    let opts_val = match get_options_hash_value(lfp) {
-        Some(v) => v,
-        None => return Ok(None),
+    let Some(opts_val) = opts_val else {
+        return Ok(None);
     };
     // Look up `xml:` via the Hash without going through `[]` — we
     // don't want any Hash#default to fire here. Use the inner map's
@@ -1133,12 +1133,12 @@ fn handle_xml_option(
             v.inspect(&globals.store)
         )));
     };
-    let bytes = lfp.self_val().as_rstring_inner().as_bytes().to_vec();
+    let bytes = self_val.as_rstring_inner().as_bytes().to_vec();
     // The decorator is work of its own, so a converter is opened even
     // for text that would otherwise pass straight through — and its
     // `replace:` is checked with it (#1566).
-    let src_enc = lfp.self_val().as_rstring_inner().encoding();
-    let opts = parse_transcode_opts(lfp, &globals.store);
+    let src_enc = self_val.as_rstring_inner().encoding();
+    let opts = parse_transcode_opts(Some(opts_val), &globals.store);
     validate_replacement(&opts, src_enc, dst_enc, Some(mode), &globals.store)?;
     if src_enc != dst_enc && (!has_codec(src_enc) || !has_codec(dst_enc)) {
         return Err(converter_not_found(
@@ -1281,22 +1281,15 @@ fn find_hash_value_for_symbol(hash: &crate::value::Hashmap, name: &str) -> Optio
     None
 }
 
-/// Pull the keyword-argument hash Value off `lfp` (the trailing
-/// `**opts` of `String#encode` / `#encode!`). Returns `None` when
-/// the call site didn't pass any kwargs.
-fn get_options_hash_value(lfp: Lfp) -> Option<Value> {
-    // For builtins registered with `BuiltinDef::kw_rest` (a `**kw`
-    // parameter), the kwarg hash sits at the trailing
-    // positional slot. encode has at most 2 positional args, so the
-    // hash is at index <= 2.
-    for i in (0..3).rev() {
-        if let Some(v) = lfp.try_arg(i) {
-            if v.try_hash_ty().is_some() {
-                return Some(v);
-            }
-        }
-    }
-    None
+/// The options hash of `String#encode` / `#encode!` among their
+/// arguments `args` (the two positionals, then the trailing `**opts`):
+/// the last one that is a Hash. Returns `None` when the call site
+/// didn't pass any.
+fn get_options_hash_value(args: [Option<Value>; 3]) -> Option<Value> {
+    args.into_iter()
+        .rev()
+        .flatten()
+        .find(|v| v.try_hash_ty().is_some())
 }
 
 /// Map a canonical encoding name (the constant-table key) back
@@ -1325,11 +1318,12 @@ pub(super) fn current_default_internal(globals: &mut Globals) -> Option<crate::v
 fn resolve_encode_pair(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0_opt: Option<Value>,
+    arg1_opt: Option<Value>,
     self_enc: crate::value::Encoding,
     ecflags: i64,
 ) -> Result<(crate::value::Encoding, Option<crate::value::Encoding>)> {
-    let Some(arg0) = lfp.try_arg(0).filter(|v| v.try_hash_ty().is_none()) else {
+    let Some(arg0) = arg0_opt.filter(|v| v.try_hash_ty().is_none()) else {
         let dst = current_default_internal(globals);
         if econv_conflict(ecflags) {
             // Only the decorators are asked for, and they cannot be
@@ -1344,7 +1338,7 @@ fn resolve_encode_pair(
         }
         return Ok((self_enc, dst));
     };
-    let src = match lfp.try_arg(1) {
+    let src = match arg1_opt {
         Some(arg1) => ConverterSrc::Given(arg1),
         None => ConverterSrc::Receiver(self_enc),
     };
@@ -1372,8 +1366,16 @@ pub(super) fn encode(
     // The options come first, as in `str_transcode`: a bad one is
     // reported ahead of a bad encoding name, and the decorators they
     // ask for are named when a converter cannot be found.
-    let ecflags = econv_opts(get_options_hash_value(lfp).and_then(|v| v.try_hash_ty()))?;
-    let (src_enc, dst_enc_opt) = resolve_encode_pair(vm, globals, lfp, self_enc, ecflags)?;
+    let opts_val = get_options_hash_value([lfp.try_arg(0), lfp.try_arg(1), lfp.try_arg(2)]);
+    let ecflags = econv_opts(opts_val.and_then(|v| v.try_hash_ty()))?;
+    let (src_enc, dst_enc_opt) = resolve_encode_pair(
+        vm,
+        globals,
+        lfp.try_arg(0),
+        lfp.try_arg(1),
+        self_enc,
+        ecflags,
+    )?;
     // With no destination (and no `default_internal`) the conversion is
     // to the receiver's own encoding — the options still apply, so this
     // is not a no-op: `"a\n".encode(crlf_newline: true)` converts.
@@ -1383,11 +1385,11 @@ pub(super) fn encode(
     // bound for UTF-7) is `ConverterNotFoundError`, never a complaint
     // about its bytes.
     refuse_pair_without_converter(src_enc, dst_enc, ecflags, &globals.store)?;
-    if let Some(v) = handle_xml_option(globals, lfp, dst_enc)? {
+    if let Some(v) = handle_xml_option(globals, self_val, opts_val, dst_enc)? {
         return Ok(v);
     }
-    let opts = parse_transcode_opts(lfp, &globals.store);
-    let fallback = parse_fallback_opt(lfp);
+    let opts = parse_transcode_opts(opts_val, &globals.store);
+    let fallback = parse_fallback_opt(opts_val);
     let src_bytes = self_val.as_rstring_inner().as_bytes().to_vec();
     let bytes = transcode_with_fallback(
         vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
@@ -1415,11 +1417,19 @@ pub(super) fn encode_(
     let mut self_val = lfp.self_val();
     self_val.ensure_string_mutable(vm, globals)?;
     let self_enc = self_val.as_rstring_inner().encoding();
-    let ecflags = econv_opts(get_options_hash_value(lfp).and_then(|v| v.try_hash_ty()))?;
-    let (src_enc, dst_enc_opt) = resolve_encode_pair(vm, globals, lfp, self_enc, ecflags)?;
+    let opts_val = get_options_hash_value([lfp.try_arg(0), lfp.try_arg(1), lfp.try_arg(2)]);
+    let ecflags = econv_opts(opts_val.and_then(|v| v.try_hash_ty()))?;
+    let (src_enc, dst_enc_opt) = resolve_encode_pair(
+        vm,
+        globals,
+        lfp.try_arg(0),
+        lfp.try_arg(1),
+        self_enc,
+        ecflags,
+    )?;
     let dst_enc = dst_enc_opt.unwrap_or(self_enc);
     refuse_pair_without_converter(src_enc, dst_enc, ecflags, &globals.store)?;
-    if let Some(v) = handle_xml_option(globals, lfp, dst_enc)? {
+    if let Some(v) = handle_xml_option(globals, self_val, opts_val, dst_enc)? {
         // CRuby's `encode!` just `replace`s self with the encoded
         // form when xml is given.
         if let Some(inner) = v.is_rstring_inner() {
@@ -1427,8 +1437,8 @@ pub(super) fn encode_(
         }
         return Ok(self_val);
     }
-    let opts = parse_transcode_opts(lfp, &globals.store);
-    let fallback = parse_fallback_opt(lfp);
+    let opts = parse_transcode_opts(opts_val, &globals.store);
+    let fallback = parse_fallback_opt(opts_val);
     let src_bytes = self_val.as_rstring_inner().as_bytes().to_vec();
     let bytes = transcode_with_fallback(
         vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
@@ -1480,10 +1490,9 @@ fn replacement_text_bytes(
     String::from_utf8(utf8).ok()
 }
 
-fn parse_transcode_opts(lfp: Lfp, store: &Store) -> TranscodeOpts {
-    let opts_val = match get_options_hash_value(lfp) {
-        Some(v) => v,
-        None => return TranscodeOpts::default(),
+fn parse_transcode_opts(opts_val: Option<Value>, store: &Store) -> TranscodeOpts {
+    let Some(opts_val) = opts_val else {
+        return TranscodeOpts::default();
     };
     let hash = opts_val.try_hash_ty().unwrap();
     let mut out = TranscodeOpts::default();
@@ -1607,8 +1616,8 @@ pub(crate) fn io_transcode_opts(
 /// Pull the `fallback:` option value off `String#encode`'s kwargs (the
 /// conversion-time callback consulted for undefined characters). Kept
 /// out of [`TranscodeOpts`] because invoking it needs the VM.
-fn parse_fallback_opt(lfp: Lfp) -> Option<Value> {
-    let opts_val = get_options_hash_value(lfp)?;
+fn parse_fallback_opt(opts_val: Option<Value>) -> Option<Value> {
+    let opts_val = opts_val?;
     let hash = opts_val.try_hash_ty()?;
     let v = find_hash_value_for_symbol(&hash, "fallback")?;
     if v.is_nil() { None } else { Some(v) }

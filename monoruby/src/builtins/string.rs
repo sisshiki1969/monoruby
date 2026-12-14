@@ -34,7 +34,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(STRING_CLASS, "hash", hash, 0);
     globals.define_builtin(
         STRING_CLASS,
-        builtin("==", eq, 1)
+        builtin_sig("==", EQ_SIG)
             .aliases(&["eql?"])
             .inline(inline_gen2!(string_eq_gen)),
     );
@@ -42,15 +42,15 @@ pub(super) fn init(globals: &mut Globals) {
     // (`rb_define_method(rb_cString, "===", rb_str_equal, 1)`).
     globals.define_builtin(
         STRING_CLASS,
-        builtin("===", eq, 1).inline(inline_gen2!(string_eq_gen)),
+        builtin_sig("===", EQ_SIG).inline(inline_gen2!(string_eq_gen)),
     );
-    globals.define_builtin_func(STRING_CLASS, "<=>", cmp, 1);
+    globals.define_builtin(STRING_CLASS, builtin_sig("<=>", CMP_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("casecmp", CASECMP_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("casecmp?", CASECMP_P_SIG));
-    globals.define_builtin_func(STRING_CLASS, ">=", ge, 1);
-    globals.define_builtin_func(STRING_CLASS, ">", gt, 1);
-    globals.define_builtin_func(STRING_CLASS, "<=", le, 1);
-    globals.define_builtin_func(STRING_CLASS, "<", lt, 1);
+    globals.define_builtin(STRING_CLASS, builtin_sig(">=", GE_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig(">", GT_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("<=", LE_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("<", LT_SIG));
     globals.define_builtin(
         STRING_CLASS,
         builtin_sig("<<", SHL_SIG).inline(inline_gen2!(string_shl_gen)),
@@ -69,9 +69,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(STRING_CLASS, builtin_sig("=~", MATCH__SIG));
     globals.define_builtin(
         STRING_CLASS,
-        builtin("[]", index, 1).max(2).aliases(&["slice"]),
+        builtin_sig("[]", INDEX_SIG).aliases(&["slice"]),
     );
-    globals.define_builtin(STRING_CLASS, builtin("[]=", index_assign, 2).max(3));
+    globals.define_builtin(STRING_CLASS, builtin_sig("[]=", INDEX_ASSIGN_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("start_with?", START_WITH_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("end_with?", END_WITH_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("include?", INCLUDE__SIG));
@@ -83,8 +83,8 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin_sig("delete_prefix", DELETE_PREFIX_SIG),
     );
-    globals.define_builtin(STRING_CLASS, builtin("split", split, 0).max(2));
-    globals.define_builtin(STRING_CLASS, builtin("slice!", slice_, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin_sig("split", SPLIT_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("slice!", SLICE__SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("chomp", CHOMP_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("chomp!", CHOMP__SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("strip", STRIP_SIG));
@@ -100,12 +100,12 @@ pub(super) fn init(globals: &mut Globals) {
         let fid = globals.define_builtin(STRING_CLASS, builtin(name, func, 1).max(2));
         globals.store[fid].set_block_arity(1..=2, 2..=2).unwrap();
     }
-    globals.define_builtin(STRING_CLASS, builtin("gsub", gsub, 1).max(2));
-    globals.define_builtin(STRING_CLASS, builtin("gsub!", gsub_, 1).max(2));
-    globals.define_builtin_func(STRING_CLASS, "scan", scan, 1);
-    globals.define_builtin(STRING_CLASS, builtin("match", string_match, 1).max(2));
-    globals.define_builtin_func(STRING_CLASS, "partition", partition, 1);
-    globals.define_builtin_func(STRING_CLASS, "rpartition", rpartition, 1);
+    globals.define_builtin(STRING_CLASS, builtin_sig("gsub", GSUB_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("gsub!", GSUB__SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("scan", SCAN_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("match", STRING_MATCH_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("partition", PARTITION_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("rpartition", RPARTITION_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("match?", STRING_MATCH__SIG));
     globals.define_builtin(
         STRING_CLASS,
@@ -129,12 +129,9 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin_sig("append_as_bytes", APPEND_AS_BYTES_SIG),
     );
-    globals.define_builtin(STRING_CLASS, builtin("ljust", ljust, 1).max(2));
-    globals.define_builtin(STRING_CLASS, builtin("rjust", rjust, 1).max(2));
-    globals.define_builtin(
-        STRING_CLASS,
-        builtin("lines", lines, 0).max(1).kw(&["chomp"]),
-    );
+    globals.define_builtin(STRING_CLASS, builtin_sig("ljust", LJUST_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("rjust", RJUST_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("lines", LINES_SIG));
     globals.define_builtin_func(STRING_CLASS, "bytes", bytes, 0);
     globals.define_builtin(
         STRING_CLASS,
@@ -163,21 +160,21 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(STRING_CLASS, "-@", string_uminus, 0);
     globals.define_builtin_alias(STRING_CLASS, "dedup", "-@");
-    globals.define_builtin(STRING_CLASS, builtin("upcase", upcase, 0).rest());
-    globals.define_builtin(STRING_CLASS, builtin("upcase!", upcase_, 0).rest());
-    globals.define_builtin(STRING_CLASS, builtin("downcase", downcase, 0).rest());
-    globals.define_builtin(STRING_CLASS, builtin("downcase!", downcase_, 0).rest());
-    globals.define_builtin(STRING_CLASS, builtin("capitalize", capitalize, 0).rest());
-    globals.define_builtin(STRING_CLASS, builtin("capitalize!", capitalize_, 0).rest());
-    globals.define_builtin(STRING_CLASS, builtin("swapcase", swapcase, 0).rest());
-    globals.define_builtin(STRING_CLASS, builtin("swapcase!", swapcase_, 0).rest());
-    globals.define_builtin(STRING_CLASS, builtin("delete", delete, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin_sig("upcase", UPCASE_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("upcase!", UPCASE__SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("downcase", DOWNCASE_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("downcase!", DOWNCASE__SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("capitalize", CAPITALIZE_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("capitalize!", CAPITALIZE__SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("swapcase", SWAPCASE_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("swapcase!", SWAPCASE__SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("delete", DELETE_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("delete!", DELETE__SIG));
-    globals.define_builtin(STRING_CLASS, builtin("squeeze", squeeze, 0).rest());
+    globals.define_builtin(STRING_CLASS, builtin_sig("squeeze", SQUEEZE_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("squeeze!", SQUEEZE__SIG));
-    globals.define_builtin_func(STRING_CLASS, "tr", tr, 2);
+    globals.define_builtin(STRING_CLASS, builtin_sig("tr", TR_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("tr!", TR__SIG));
-    globals.define_builtin_func(STRING_CLASS, "tr_s", tr_s, 2);
+    globals.define_builtin(STRING_CLASS, builtin_sig("tr_s", TR_S_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("tr_s!", TR_S__SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("count", COUNT_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("sum", SUM_SIG));
@@ -199,7 +196,7 @@ pub(super) fn init(globals: &mut Globals) {
         each_grapheme_cluster,
         0,
     );
-    globals.define_builtin(STRING_CLASS, builtin("center", center, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin_sig("center", CENTER_SIG));
     globals.define_builtin(STRING_CLASS, builtin("next", next, 0).aliases(&["succ"]));
     globals.define_builtin(
         STRING_CLASS,
@@ -219,16 +216,16 @@ pub(super) fn init(globals: &mut Globals) {
             .max(2)
             .kw_rest(),
     );
-    globals.define_builtin(STRING_CLASS, builtin("unpack1", unpack1, 1).kw(&["offset"]));
-    globals.define_builtin(STRING_CLASS, builtin("unpack", unpack, 1).kw(&["offset"]));
-    globals.define_builtin(STRING_CLASS, builtin("byteindex", byteindex, 1).max(2));
+    globals.define_builtin(STRING_CLASS, builtin_sig("unpack1", UNPACK1_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("unpack", UNPACK_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("byteindex", BYTEINDEX_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("byterindex", BYTERINDEX_SIG));
     globals.define_builtin_func(STRING_CLASS, "to_c", to_c, 0);
     globals.define_builtin_func(STRING_CLASS, "to_r", to_r, 0);
     globals.define_builtin_func(STRING_CLASS, "dump", dump, 0);
     globals.define_builtin_func(STRING_CLASS, "undump", undump, 0);
-    globals.define_builtin(STRING_CLASS, builtin("scrub", scrub, 0).max(1));
-    globals.define_builtin(STRING_CLASS, builtin("scrub!", scrub_, 0).max(1));
+    globals.define_builtin(STRING_CLASS, builtin_sig("scrub", SCRUB_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("scrub!", SCRUB__SIG));
     globals.define_builtin_func(
         STRING_CLASS,
         "force_encoding",
@@ -244,15 +241,15 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(STRING_CLASS, "ascii_only?", super::encoding::ascii_only, 0);
     globals.define_builtin(
         STRING_CLASS,
-        builtin("unicode_normalize", unicode_normalize, 0).max(1),
+        builtin_sig("unicode_normalize", UNICODE_NORMALIZE_SIG),
     );
     globals.define_builtin(
         STRING_CLASS,
-        builtin("unicode_normalize!", unicode_normalize_, 0).max(1),
+        builtin_sig("unicode_normalize!", UNICODE_NORMALIZE__SIG),
     );
     globals.define_builtin(
         STRING_CLASS,
-        builtin("unicode_normalized?", unicode_normalized_p, 0).max(1),
+        builtin_sig("unicode_normalized?", UNICODE_NORMALIZED_P_SIG),
     );
 
     super::encoding::init_encoding(globals);
@@ -616,15 +613,29 @@ fn string_cmp_const_gen(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/=3d=3d.html]
 #[monoruby_builtin]
-fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(string_eq_bool(vm, globals, lfp)?))
+fn eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    Ok(Value::bool(string_eq_bool(
+        vm,
+        globals,
+        lfp.self_val(),
+        arg0,
+    )?))
 }
 
 /// The full `String#==` predicate shared by `==`/`===`/`eql?`.
-fn string_eq_bool(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<bool> {
-    let self_ = lfp.self_val();
+fn string_eq_bool(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_: Value,
+    rhs: Value,
+) -> Result<bool> {
     let lhs = self_.as_rstring_inner();
-    let rhs = lfp.arg(0);
     if let Some(rhs_inner) = rhs.is_rstring_inner() {
         // CRuby `==` is content-equal AND encoding-compatible — two
         // strings with identical bytes but encodings that cannot be
@@ -642,20 +653,19 @@ fn string_eq_bool(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<
         .store
         .no_to_str(rhs.class(), Globals::class_version())
     {
-        let result = vm.eq_values_funcall(globals, rhs, lfp.self_val())?;
+        let result = vm.eq_values_funcall(globals, rhs, self_)?;
         return Ok(result.as_bool());
     }
     Ok(false)
 }
 
 fn string_cmp(
-    lfp: Lfp,
+    self_: Value,
+    other: Value,
     vm: &mut Executor,
     globals: &mut Globals,
 ) -> Result<Option<std::cmp::Ordering>> {
-    let self_ = lfp.self_val();
     let lhs = self_.as_rstring_inner();
-    let other = lfp.arg(0);
     if let Some(rhs) = other.is_rstring() {
         return Ok(Some(string_byte_then_encoding_cmp(lhs, &rhs)));
     }
@@ -726,14 +736,15 @@ fn encoding_ordinal(enc: Encoding) -> i32 {
     }
 }
 
-fn string_cmp2(lfp: Lfp, vm: &mut Executor, globals: &mut Globals) -> Result<std::cmp::Ordering> {
-    match string_cmp(lfp, vm, globals)? {
+fn string_cmp2(
+    self_val: Value,
+    arg0: Value,
+    vm: &mut Executor,
+    globals: &mut Globals,
+) -> Result<std::cmp::Ordering> {
+    match string_cmp(self_val, arg0, vm, globals)? {
         Some(ord) => Ok(ord),
-        None => Err(crate::executor::op::cmperr(
-            &globals.store,
-            lfp.self_val(),
-            lfp.arg(0),
-        )),
+        None => Err(crate::executor::op::cmperr(&globals.store, self_val, arg0)),
     }
 }
 
@@ -744,8 +755,14 @@ fn string_cmp2(lfp: Lfp, vm: &mut Executor, globals: &mut Globals) -> Result<std
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/=3c=3d=3e.html]
 #[monoruby_builtin]
-fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(string_cmp(lfp, vm, globals)?
+fn cmp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    Ok(string_cmp(lfp.self_val(), arg0, vm, globals)?
         .map(Value::from_ord)
         .unwrap_or_default())
 }
@@ -882,8 +899,14 @@ fn casecmp_p(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Comparable/i/=3c=3d.html]
 #[monoruby_builtin]
-fn le(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ord = string_cmp2(lfp, vm, globals)?;
+fn le(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let ord = string_cmp2(lfp.self_val(), arg0, vm, globals)?;
     Ok(Value::bool(ord != std::cmp::Ordering::Greater))
 }
 
@@ -894,8 +917,14 @@ fn le(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Comparable/i/=3c.html]
 #[monoruby_builtin]
-fn lt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ord = string_cmp2(lfp, vm, globals)?;
+fn lt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let ord = string_cmp2(lfp.self_val(), arg0, vm, globals)?;
     Ok(Value::bool(ord == std::cmp::Ordering::Less))
 }
 
@@ -906,8 +935,14 @@ fn lt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Comparable/i/=3e=3d.html]
 #[monoruby_builtin]
-fn ge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ord = string_cmp2(lfp, vm, globals)?;
+fn ge(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let ord = string_cmp2(lfp.self_val(), arg0, vm, globals)?;
     Ok(Value::bool(ord != std::cmp::Ordering::Less))
 }
 
@@ -918,8 +953,14 @@ fn ge(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Comparable/i/=3e.html]
 #[monoruby_builtin]
-fn gt(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ord = string_cmp2(lfp, vm, globals)?;
+fn gt(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let ord = string_cmp2(lfp.self_val(), arg0, vm, globals)?;
     Ok(Value::bool(ord == std::cmp::Ordering::Greater))
 }
 
@@ -1270,15 +1311,22 @@ fn get_range(s: &str, index: usize, len: usize) -> std::ops::Range<usize> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/=5b=5d.html]
 #[monoruby_builtin]
-fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn index(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     let lhs = self_.as_rstring_inner();
     let enc = lhs.encoding();
-    if let Some(i) = lfp.arg(0).try_fixnum() {
+    if let Some(i) = arg0.try_fixnum() {
         // The length is converted before the receiver is read
         // (`rb_str_aref_m`: both `NUM2LONG`s, then `rb_str_substr`): its
         // `to_int` may change the receiver.
-        let len = match lfp.try_arg(1) {
+        let len = match arg1_ {
             Some(arg1) => Some(arg1.num2long(vm, globals)?),
             None => None,
         };
@@ -1303,13 +1351,13 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
                 Ok(Value::nil())
             }
         }
-    } else if let Some(info) = lfp.arg(0).is_range() {
+    } else if let Some(info) = arg0.is_range() {
         // CRuby rejects `str[range, length]` — the length form only
         // pairs with an integer / Regexp first argument.
-        if lfp.try_arg(1).is_some() {
+        if arg1_.is_some() {
             return Err(MonorubyErr::no_implicit_conversion(
                 globals,
-                lfp.arg(0),
+                arg0,
                 INTEGER_CLASS,
             ));
         }
@@ -1348,10 +1396,10 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         let r = lhs.get_range(beg as usize, len);
         // Zero-copy shared substring (CoW) for long enough slices.
         Ok(string_substring(self_, r.start, r.end))
-    } else if let Some(re) = lfp.arg(0).is_regex() {
+    } else if let Some(re) = arg0.is_regex() {
         // Second arg may be an Integer (group number) or a String/Symbol
         // (named capture group).
-        if let Some(arg1) = lfp.try_arg(1) {
+        if let Some(arg1) = arg1_ {
             if let Some(name) = arg1.is_rstring_inner() {
                 let name = name.as_bytes().to_vec();
                 return string_match_named(vm, globals, self_, lhs, &re, &name);
@@ -1365,16 +1413,16 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         } else {
             string_match_index(vm, globals, self_, lhs, &re, 0)
         }
-    } else if let Some(needle) = lfp.arg(0).is_rstring_inner() {
+    } else if let Some(needle) = arg0.is_rstring_inner() {
         // `str[other_str, len]` is intentionally unsupported by CRuby.
-        if lfp.try_arg(1).is_some() {
+        if arg1_.is_some() {
             return Err(MonorubyErr::no_implicit_conversion(
                 globals,
-                lfp.arg(0),
+                arg0,
                 INTEGER_CLASS,
             ));
         }
-        check_pattern_encoding_compat(&self_.as_rstring_inner(), lfp.arg(0), globals)?;
+        check_pattern_encoding_compat(&self_.as_rstring_inner(), arg0, globals)?;
         // String argument: return a copy of the matched substring
         // tagged with the *argument's* encoding, matching CRuby
         // (`"abc".force_encoding("US-ASCII")["bc".force_encoding("BINARY")]`
@@ -1392,7 +1440,6 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         }
     } else {
         // Try to_int coercion first, then to_str
-        let arg0 = lfp.arg(0);
         // No `#to_str` fallback: CRuby's `rb_str_aref` only takes an
         // Integer, a Range, a Regexp or a String that already *is* one,
         // and anything else is read by `NUM2LONG` (pinned by ruby/spec's
@@ -1401,7 +1448,7 @@ fn index(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         // a non-Integer, a RangeError for a Bignum, and a message of
         // its own for nil.
         let i = arg0.num2long(vm, globals)?;
-        let len = match lfp.try_arg(1) {
+        let len = match arg1_ {
             Some(arg1) => Some(arg1.num2long(vm, globals)?),
             None => None,
         };
@@ -1472,11 +1519,10 @@ fn slice_subject<'a>(
 fn partition_main(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    sep: Value,
     from_end: bool,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
-    let sep = lfp.arg(0);
     let Some(re) = sep.is_regex() else {
         // CRuby's `get_pat_quoted` names the *Regexp* it wanted, where a
         // bare `StringValue` would say "no implicit conversion".
@@ -1542,8 +1588,14 @@ fn partition_main(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/partition.html]
 #[monoruby_builtin]
-fn partition(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    partition_main(vm, globals, lfp, false)
+fn partition(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    partition_main(vm, globals, lfp.self_val(), arg0, false)
 }
 
 ///
@@ -1553,8 +1605,14 @@ fn partition(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/rpartition.html]
 #[monoruby_builtin]
-fn rpartition(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    partition_main(vm, globals, lfp, true)
+fn rpartition(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    partition_main(vm, globals, lfp.self_val(), arg0, true)
 }
 
 fn string_match_index(
@@ -1722,24 +1780,22 @@ fn index_assign(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0_val: Value,
+    arg1: Value,
+    arg2: Option<Value>,
 ) -> Result<Value> {
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     // The replacement String's encoding must be compatible with the
     // receiver before any of the index-resolution work runs. CRuby
     // raises `Encoding::CompatibilityError` here, ahead of the
     // index/range/regex match-or-error.
-    let replacement_val = if lfp.try_arg(2).is_some() {
-        lfp.arg(2)
-    } else {
-        lfp.arg(1)
-    };
+    let replacement_val = if arg2.is_some() { arg2.unwrap() } else { arg1 };
     check_replacement_encoding_compat(globals, lfp.self_val(), replacement_val)?;
-    let arg0_val = lfp.arg(0);
-    let arg1_opt = lfp.try_arg(2).map(|_| lfp.arg(1));
+    let arg1_opt = arg2.map(|_| arg1);
     let arg_val = if arg1_opt.is_some() {
-        lfp.arg(2)
+        arg2.unwrap()
     } else {
-        lfp.arg(1)
+        arg1
     };
 
     if let Some(re) = arg0_val.is_regex() {
@@ -3378,7 +3434,14 @@ fn split_awk_wide(inner: &RStringInner, lim: i64) -> Vec<Value> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/split.html]
 #[monoruby_builtin]
-fn split(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn split(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1_: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_);
@@ -3387,12 +3450,12 @@ fn split(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     // below needs a `&str`, which would error for EUC-JP/Shift_JIS).
     if let Some(recv) = self_.is_rstring_inner()
         && !recv.encoding().is_utf8_compatible()
-        && let Some(a0) = lfp.try_arg(0)
+        && let Some(a0) = arg0
         && let Some(sep_inner) = a0.is_rstring_inner()
         && sep_inner.as_bytes().is_empty()
     {
         mustnot_broken(&recv)?;
-        let lim = if let Some(a1) = lfp.try_arg(1) {
+        let lim = if let Some(a1) = arg1_ {
             a1.num2long(vm, globals)?
         } else {
             0
@@ -3440,8 +3503,8 @@ fn split(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     }
     // `limit` parsing. CRuby's `NUM2INT` raises RangeError when the
     // value does not fit in a C `int`.
-    let limit_given = lfp.try_arg(1).is_some();
-    let lim: i64 = if let Some(arg1) = lfp.try_arg(1) {
+    let limit_given = arg1_.is_some();
+    let lim: i64 = if let Some(arg1) = arg1_ {
         let n = arg1.num2long(vm, globals)?;
         if n > i32::MAX as i64 || n < i32::MIN as i64 {
             return Err(MonorubyErr::rangeerr(format!(
@@ -3559,11 +3622,11 @@ fn split(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     };
     // The String the separator is, when it is one (not one its `to_str`
     // answered): CRuby checks it after each yield too.
-    let sep_val = match lfp.try_arg(0) {
+    let sep_val = match arg0 {
         Some(v) if !v.is_nil() => Some(v),
         _ => Some(globals.fs()).filter(|fs| !fs.is_nil()),
     };
-    let sep = match lfp.try_arg(0) {
+    let sep = match arg0 {
         Some(v) if !v.is_nil() => resolve(vm, globals, v)?,
         _ => match Some(globals.fs()) {
             Some(fs) if !fs.is_nil() => {
@@ -3972,19 +4035,25 @@ fn split_yield(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/slice=21.html]
 #[monoruby_builtin]
-fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn slice_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    mut arg0: Value,
+    mut arg1: Option<Value>,
+) -> Result<Value> {
     lfp.self_val().ensure_string_mutable(vm, globals)?;
-    fn slice_sub(lfp: Lfp, mut lhs: String, r: std::ops::Range<usize>) -> Value {
+    fn slice_sub(mut self_val: Value, mut lhs: String, r: std::ops::Range<usize>) -> Value {
         // Both halves keep the receiver's encoding (US-ASCII, UTF8-MAC),
         // whatever view the cut was made on.
-        let enc = lfp.self_val().as_rstring_inner().encoding();
+        let enc = self_val.as_rstring_inner().encoding();
         let res = Value::string_from_inner(RStringInner::from_encoding_scanned(
             lhs[r.clone()].as_bytes(),
             enc,
         ));
         lhs.replace_range(r, "");
-        *lfp.self_val().as_rstring_inner_mut() =
-            RStringInner::from_encoding_scanned(lhs.as_bytes(), enc);
+        *self_val.as_rstring_inner_mut() = RStringInner::from_encoding_scanned(lhs.as_bytes(), enc);
         res
     }
     let self_ = lfp.self_val();
@@ -3992,8 +4061,6 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     // the receiver is read, as `rb_str_slice_bang` does (`NUM2LONG` on
     // both, then the cut): its `to_int` may change the receiver. A
     // Regexp, a Range or a lone String keep their own routes below.
-    let mut arg0 = lfp.arg(0);
-    let mut arg1 = lfp.try_arg(1);
     if arg0.is_regex().is_none() {
         let index_form =
             arg1.is_some() || (arg0.is_range().is_none() && arg0.is_rstring().is_none());
@@ -4169,11 +4236,11 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
                 i => i as usize,
             };
             let r = get_range(&lhs, index, len);
-            Ok(slice_sub(lfp, lhs, r))
+            Ok(slice_sub(lfp.self_val(), lhs, r))
         } else {
             let r = get_range(&lhs, index, 1);
             if !r.is_empty() {
-                Ok(slice_sub(lfp, lhs, r))
+                Ok(slice_sub(lfp.self_val(), lhs, r))
             } else {
                 Ok(Value::nil())
             }
@@ -4187,7 +4254,7 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
                 None => return Ok(Value::nil()),
             };
         let r = get_range(&lhs, start, len);
-        Ok(slice_sub(lfp, lhs, r))
+        Ok(slice_sub(lfp.self_val(), lhs, r))
     } else {
         // Anything else is an index (`NUM2LONG`) — a String with a
         // second argument included, which is a TypeError.
@@ -4202,11 +4269,11 @@ fn slice_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
                 i => i as usize,
             };
             let r = get_range(&lhs, index, len);
-            Ok(slice_sub(lfp, lhs, r))
+            Ok(slice_sub(lfp.self_val(), lhs, r))
         } else {
             let r = get_range(&lhs, index, 1);
             if !r.is_empty() {
-                Ok(slice_sub(lfp, lhs, r))
+                Ok(slice_sub(lfp.self_val(), lhs, r))
             } else {
                 Ok(Value::nil())
             }
@@ -5068,7 +5135,7 @@ fn lstrip_(
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/sub.html]
 #[monoruby_builtin]
 fn sub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    require_sub_block_or_replacement(&lfp, "sub")?;
+    require_sub_block_or_replacement(lfp.try_arg(1), lfp.block(), "sub")?;
     let self_ = lfp.self_val();
     // CRuby's `rb_str_sub` copies the receiver first and runs `sub!` on
     // the copy, so a `to_str` (or `to_hash`) of the arguments that
@@ -5083,11 +5150,27 @@ fn sub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
         return vm.with_temp_scope(|vm| {
             let copy = Value::string_from_inner(self_.as_rstring_inner().clone());
             vm.temp_push(copy);
-            let (res, _) = sub_main(vm, globals, copy, lfp, false)?;
+            let (res, _) = sub_main(
+                vm,
+                globals,
+                copy,
+                lfp.arg(0),
+                lfp.try_arg(1),
+                lfp.block(),
+                false,
+            )?;
             Ok(Value::string_from_inner(res))
         });
     }
-    let (res, _) = sub_main(vm, globals, self_, lfp, false)?;
+    let (res, _) = sub_main(
+        vm,
+        globals,
+        self_,
+        lfp.arg(0),
+        lfp.try_arg(1),
+        lfp.block(),
+        false,
+    )?;
     Ok(Value::string_from_inner(res))
 }
 
@@ -5100,10 +5183,18 @@ fn sub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/sub=21.html]
 #[monoruby_builtin]
 fn sub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    require_sub_block_or_replacement(&lfp, "sub!")?;
+    require_sub_block_or_replacement(lfp.try_arg(1), lfp.block(), "sub!")?;
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let mut self_ = lfp.self_val();
-    let (res, changed) = sub_main(vm, globals, self_, lfp, true)?;
+    let (res, changed) = sub_main(
+        vm,
+        globals,
+        self_,
+        lfp.arg(0),
+        lfp.try_arg(1),
+        lfp.block(),
+        true,
+    )?;
     self_.replace_with_inner(res);
     let res = if changed { self_ } else { Value::nil() };
     Ok(res)
@@ -5112,8 +5203,12 @@ fn sub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 /// `String#sub` / `#sub!` requires either a block or a replacement
 /// argument. CRuby raises `ArgumentError: wrong number of arguments
 /// (given 1, expected 2)` when neither is supplied.
-fn require_sub_block_or_replacement(lfp: &Lfp, _name: &str) -> Result<()> {
-    if lfp.try_arg(1).is_none() && lfp.block().is_none() {
+fn require_sub_block_or_replacement(
+    arg1: Option<Value>,
+    bh: Option<BlockHandler>,
+    _name: &str,
+) -> Result<()> {
+    if arg1.is_none() && bh.is_none() {
         return Err(MonorubyErr::argumenterr(
             "wrong number of arguments (given 1, expected 2)",
         ));
@@ -5258,11 +5353,13 @@ fn sub_main(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-    lfp: Lfp,
+    arg0: Value,
+    arg1: Option<Value>,
+    bh: Option<BlockHandler>,
     bang: bool,
 ) -> Result<(RStringInner, bool)> {
     // The temp stack roots a pattern [`quoted_pattern`] converts.
-    vm.with_temp_scope(|vm| sub_main_inner(vm, globals, self_val, lfp, bang))
+    vm.with_temp_scope(|vm| sub_main_inner(vm, globals, self_val, arg0, arg1, bh, bang))
 }
 
 /// `get_pat_quoted`'s conversion: a pattern that is neither a Regexp nor
@@ -5283,7 +5380,9 @@ fn sub_main_inner(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-    lfp: Lfp,
+    arg0: Value,
+    arg1_opt: Option<Value>,
+    block: Option<BlockHandler>,
     bang: bool,
 ) -> Result<(RStringInner, bool)> {
     // Enable zero-copy $~ haystack snapshots (CoW).
@@ -5293,18 +5392,18 @@ fn sub_main_inner(
     // `"\u3042".sub("\x81".force_encoding("Shift_JIS"), "z")` is a
     // `RegexpError`, not an `Encoding::CompatibilityError` about the
     // two encodings. `gsub_main` and `scan` already run in that order.
-    check_string_pattern_valid(lfp.arg(0))?;
-    check_pattern_encoding_compat(&self_val.as_rstring_inner(), lfp.arg(0), globals)?;
-    if let Some(arg1) = lfp.try_arg(1) {
+    check_string_pattern_valid(arg0)?;
+    check_pattern_encoding_compat(&self_val.as_rstring_inner(), arg0, globals)?;
+    if let Some(arg1) = arg1_opt {
         if arg1.try_hash_ty().is_some() {
-            let pattern = quoted_pattern(vm, globals, lfp.arg(0))?;
+            let pattern = quoted_pattern(vm, globals, arg0)?;
             let (subject, view) = pattern_subject(globals, self_val, pattern)?;
             let res = RegexpInner::replace_one_hash(
                 vm, globals, pattern, &subject, self_val, arg1, bang,
             );
             decode_replaced(res, &subject, view)
         } else {
-            let (mapped, _) = pattern_mode(globals, self_val, lfp.arg(0))?;
+            let (mapped, _) = pattern_mode(globals, self_val, arg0)?;
             if mapped {
                 // The surrogate-space replace cannot settle the encoding
                 // piece by piece; the receiver has 8-bit content, so a
@@ -5319,13 +5418,13 @@ fn sub_main_inner(
                 // (#1562, left over).
                 check_replacement_encoding_compat(globals, self_val, arg1)?;
             }
-            if let Some(res) = string_pattern_replace(vm, self_val, lfp.arg(0), arg1, false) {
+            if let Some(res) = string_pattern_replace(vm, self_val, arg0, arg1, false) {
                 return Ok(res);
             }
             let replace = replacement_view(vm, globals, arg1, mapped)?;
             // The replacement's `to_str`, then the pattern's, as
             // `rb_str_sub_bang` converts them.
-            let pattern = quoted_pattern(vm, globals, lfp.arg(0))?;
+            let pattern = quoted_pattern(vm, globals, arg0)?;
             // Borrow after the coercions above (a user `to_str` could
             // mutate the receiver); the replacement loop runs no Ruby,
             // so the borrow stays valid for its duration.
@@ -5334,10 +5433,10 @@ fn sub_main_inner(
             decode_replaced(res, &subject, view)
         }
     } else {
-        match lfp.block() {
+        match block {
             None => Err(MonorubyErr::runtimeerr("Currently, not supported.")),
             Some(bh) => {
-                let pattern = quoted_pattern(vm, globals, lfp.arg(0))?;
+                let pattern = quoted_pattern(vm, globals, arg0)?;
                 let (subject, view) = pattern_subject(globals, self_val, pattern)?;
                 let res = RegexpInner::replace_one_block(
                     vm,
@@ -5590,25 +5689,27 @@ fn check_replacement_encoding_compat(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/gsub.html]
 #[monoruby_builtin]
-fn gsub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if lfp.try_arg(1).is_none() && lfp.block().is_none() {
+fn gsub(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    if arg1.is_none() && lfp.block().is_none() {
         // `gsub(pattern)` with no block returns an Enumerator that
         // yields each match — CRuby's Enumerator-or-block dispatch.
-        return vm.generate_enumerator(
-            IdentId::get_id("gsub"),
-            lfp.self_val(),
-            vec![lfp.arg(0)],
-            pc,
-        );
+        return vm.generate_enumerator(IdentId::get_id("gsub"), lfp.self_val(), vec![arg0], pc);
     }
     let self_ = lfp.self_val();
-    if native_gsub_block_miss(vm, globals, self_, lfp)? {
+    if native_gsub_block_miss(vm, globals, self_, arg0, arg1, lfp.block())? {
         let s = self_.as_rstring_inner();
         return Ok(Value::string_from_inner(
             RStringInner::from_encoding_scanned(s.as_bytes(), s.encoding()),
         ));
     }
-    let (res, _) = gsub_main(vm, globals, self_, lfp)?;
+    let (res, _) = gsub_main(vm, globals, self_, arg0, arg1, lfp.block())?;
     Ok(Value::string_from_inner(res))
 }
 
@@ -5624,12 +5725,14 @@ fn native_gsub_block_miss(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-    lfp: Lfp,
+    arg0: Value,
+    arg1: Option<Value>,
+    bh: Option<BlockHandler>,
 ) -> Result<bool> {
-    if lfp.try_arg(1).is_some() || lfp.block().is_none() {
+    if arg1.is_some() || bh.is_none() {
         return Ok(false);
     }
-    let Some(re) = lfp.arg(0).is_regex() else {
+    let Some(re) = arg0.is_regex() else {
         return Ok(false);
     };
     let s = self_val.as_rstring_inner();
@@ -5656,21 +5759,23 @@ fn native_gsub_block_miss(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/gsub=21.html]
 #[monoruby_builtin]
-fn gsub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if lfp.try_arg(1).is_none() && lfp.block().is_none() {
-        return vm.generate_enumerator(
-            IdentId::get_id("gsub!"),
-            lfp.self_val(),
-            vec![lfp.arg(0)],
-            pc,
-        );
+fn gsub_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    if arg1.is_none() && lfp.block().is_none() {
+        return vm.generate_enumerator(IdentId::get_id("gsub!"), lfp.self_val(), vec![arg0], pc);
     }
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let mut self_ = lfp.self_val();
-    if native_gsub_block_miss(vm, globals, self_, lfp)? {
+    if native_gsub_block_miss(vm, globals, self_, arg0, arg1, lfp.block())? {
         return Ok(Value::nil());
     }
-    let (res, changed) = gsub_main(vm, globals, self_, lfp)?;
+    let (res, changed) = gsub_main(vm, globals, self_, arg0, arg1, lfp.block())?;
     self_.replace_with_inner(res);
     let res = if changed { self_ } else { Value::nil() };
     Ok(res)
@@ -5979,47 +6084,51 @@ fn gsub_main(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-    lfp: Lfp,
+    arg0: Value,
+    arg1: Option<Value>,
+    bh: Option<BlockHandler>,
 ) -> Result<(RStringInner, bool)> {
     // The temp stack roots a pattern [`quoted_pattern`] converts.
-    vm.with_temp_scope(|vm| gsub_main_inner(vm, globals, self_val, lfp))
+    vm.with_temp_scope(|vm| gsub_main_inner(vm, globals, self_val, arg0, arg1, bh))
 }
 
 fn gsub_main_inner(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-    lfp: Lfp,
+    arg0: Value,
+    arg1_opt: Option<Value>,
+    block: Option<BlockHandler>,
 ) -> Result<(RStringInner, bool)> {
-    check_string_pattern_valid(lfp.arg(0))?;
+    check_string_pattern_valid(arg0)?;
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_val);
-    check_pattern_encoding_compat(&self_val.as_rstring_inner(), lfp.arg(0), globals)?;
+    check_pattern_encoding_compat(&self_val.as_rstring_inner(), arg0, globals)?;
     let self_enc = self_val.as_rstring_inner().encoding();
     let self_mapped = self_val.as_rstring_inner().needs_byte_mapping();
-    if let Some(arg1) = lfp.try_arg(1) {
+    if let Some(arg1) = arg1_opt {
         if arg1.try_hash_ty().is_some() {
             // Hash form: a miss runs the hash's `default` (a default
             // proc, or a redefinition), which may mutate the receiver,
             // so pass the live receiver and let `replace_all_hash`
             // decide whether it can match in place or needs a frozen
             // snapshot.
-            let res = RegexpInner::replace_all_hash(vm, globals, lfp.arg(0), self_val, arg1);
-            decode_replaced_all(res, self_mapped, self_enc, globals, self_val, lfp.arg(0))
+            let res = RegexpInner::replace_all_hash(vm, globals, arg0, self_val, arg1);
+            decode_replaced_all(res, self_mapped, self_enc, globals, self_val, arg0)
         } else {
-            let (mapped, _) = pattern_mode(globals, self_val, lfp.arg(0))?;
+            let (mapped, _) = pattern_mode(globals, self_val, arg0)?;
             if mapped {
                 // As in `sub_main`: the surrogate-space replace cannot
                 // settle the encoding piece by piece.
                 check_replacement_encoding_compat(globals, self_val, arg1)?;
             }
-            if let Some(res) = string_pattern_replace(vm, self_val, lfp.arg(0), arg1, true) {
+            if let Some(res) = string_pattern_replace(vm, self_val, arg0, arg1, true) {
                 return Ok(res);
             }
             let replace = replacement_view(vm, globals, arg1, mapped)?;
             // The replacement's `to_str`, then the pattern's, as
             // `str_gsub` converts them.
-            let pattern = quoted_pattern(vm, globals, lfp.arg(0))?;
+            let pattern = quoted_pattern(vm, globals, arg0)?;
             // Borrow after the coercions (a `to_str` could mutate the
             // receiver); the string-replacement loop runs no Ruby, so
             // the borrow stays valid for its duration.
@@ -6028,11 +6137,11 @@ fn gsub_main_inner(
             decode_replaced(res, &subject, view)
         }
     } else {
-        match lfp.block() {
+        match block {
             None => Err(MonorubyErr::runtimeerr("Currently, not supported.")),
             Some(bh) => {
-                let res = RegexpInner::replace_all_block(vm, globals, lfp.arg(0), self_val, bh);
-                decode_replaced_all(res, self_mapped, self_enc, globals, self_val, lfp.arg(0))
+                let res = RegexpInner::replace_all_block(vm, globals, arg0, self_val, bh);
+                decode_replaced_all(res, self_mapped, self_enc, globals, self_val, arg0)
             }
         }
     }
@@ -6111,7 +6220,13 @@ fn char_aligned_scan(inner: &RStringInner, needle: &RStringInner) -> Option<Vec<
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/scan.html]
 #[monoruby_builtin]
-fn scan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn scan(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    mut pattern: Value,
+) -> Result<Value> {
     // The Ruby that runs here (a `&obj` block's `to_proc`, a pattern's
     // `to_str`) all runs before the receiver's snapshot is taken: the
     // snapshot of a short receiver is a fresh copy rooted only by the
@@ -6124,7 +6239,6 @@ fn scan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             Some(bh) => Some(vm.get_block_data(globals, bh)?),
             None => None,
         };
-        let mut pattern = lfp.arg(0);
         if pattern.is_regex().is_none() && pattern.is_rstring().is_none() {
             // `get_pat_quoted`: anything else is turned into a String by
             // its `to_str`, and is a String pattern from there on. The
@@ -6132,7 +6246,7 @@ fn scan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             pattern = pattern.coerce_to_pattern_string(vm, globals)?;
             vm.temp_push(pattern);
         }
-        scan_pattern(vm, globals, lfp, pattern, data.as_ref())
+        scan_pattern(vm, globals, lfp.self_val(), pattern, data.as_ref())
     })
 }
 
@@ -6141,11 +6255,10 @@ fn scan(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 fn scan_pattern(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_: Value,
     arg0: Value,
     data: Option<&ProcData>,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
     // Take a stable frozen snapshot of the receiver up front, so every
     // match can be a zero-copy shared (CoW) view even if a block mutates
     // the receiver mid-scan. `$~` snapshots share the same buffer.
@@ -6217,7 +6330,7 @@ fn scan_pattern(
                     Some(&(start, end)) => vm.save_capture_span(subject_val, start, end),
                     None => vm.clear_capture_special_variables(),
                 }
-                return Ok(lfp.self_val());
+                return Ok(self_);
             }
         }
     }
@@ -6239,7 +6352,7 @@ fn scan_pattern(
         }
         Some(data) => {
             scan_with_block(vm, globals, re, self_, snap, subject_val, data, arg0)?;
-            Ok(lfp.self_val())
+            Ok(self_)
         }
     }
 }
@@ -6374,12 +6487,13 @@ fn string_match(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    pat: Value,
+    arg1_: Option<Value>,
 ) -> Result<Value> {
     // CRuby's `rb_str_match_m` does not match here: it calls
     // `pattern.match(self, pos)`, so a Regexp subclass that overrides
     // `#match` sees the call. Only a Regexp argument can carry such an
     // override — a String one is converted to a plain Regexp first.
-    let pat = lfp.arg(0);
     if pat.is_regex().is_some() {
         let match_id = IdentId::get_id("match");
         let builtin = globals
@@ -6389,7 +6503,7 @@ fn string_match(
         if let Some(fid) = globals.check_method(pat, match_id)
             && Some(fid) != builtin
         {
-            let args = match lfp.try_arg(1) {
+            let args = match arg1_ {
                 Some(pos) => vec![lfp.self_val(), pos],
                 None => vec![lfp.self_val()],
             };
@@ -6400,15 +6514,15 @@ fn string_match(
     // before anything else runs, so a pattern that is broken in its
     // own encoding is a `RegexpError` here too — and is refused ahead
     // of the `pos` argument's coercion.
-    check_string_pattern_valid(lfp.arg(0))?;
+    check_string_pattern_valid(pat)?;
     // Coerce both arguments before borrowing the subject: either
     // coercion may run Ruby code that mutates the receiver.
-    let raw_pos = if let Some(arg1) = lfp.try_arg(1) {
+    let raw_pos = if let Some(arg1) = arg1_ {
         Some(arg1.num2long(vm, globals)?)
     } else {
         None
     };
-    let re = lfp.arg(0).coerce_to_regexp_or_string(vm, globals)?;
+    let re = pat.coerce_to_regexp_or_string(vm, globals)?;
     let self_ = lfp.self_val();
     let s = self_.as_rstring_inner();
     // `#match` / `#match?` compile a Regexp even from a String pattern,
@@ -6848,13 +6962,20 @@ fn string_index(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/byteindex.html]
 #[monoruby_builtin]
-fn byteindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn byteindex(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1_: Option<Value>,
+) -> Result<Value> {
     // `rb_str_byteindex_m` reads the receiver's length, converts the
     // offset and checks it against that length, and only then searches
     // the receiver as it is now: the offset's `to_int` may have changed
     // it (#2442).
     let slen = lfp.self_val().as_rstring_inner().len();
-    let offset = match lfp.try_arg(1) {
+    let offset = match arg1_ {
         Some(arg1) => Some(arg1.num2long(vm, globals)?),
         None => None,
     };
@@ -6862,7 +6983,7 @@ fn byteindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
     let given = self_.is_rstring().unwrap();
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_);
-    check_pattern_encoding_compat(&given, lfp.arg(0), globals)?;
+    check_pattern_encoding_compat(&given, arg0, globals)?;
     let haystack = given.as_bytes();
     let byte_offset = if let Some(offset) = offset {
         if offset < 0 {
@@ -6872,7 +6993,7 @@ fn byteindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
                 // offset that wraps past the start of the string, before
                 // it ever reaches the engine (`rb_str_byteindex_m`); a
                 // String needle leaves the backref alone (issue #721).
-                return Ok(clear_backref_for_regexp(vm, lfp.arg(0)));
+                return Ok(clear_backref_for_regexp(vm, arg0));
             }
             pos as usize
         } else {
@@ -6883,14 +7004,14 @@ fn byteindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
     };
     if byte_offset > slen || byte_offset > haystack.len() {
         // Same for an offset past the end of the string.
-        return Ok(clear_backref_for_regexp(vm, lfp.arg(0)));
+        return Ok(clear_backref_for_regexp(vm, arg0));
     }
 
     // String needle: plain byte search (CRuby's `rb_memsearch`).
     // Never enters the regex engine, so `$~` is untouched (CRuby only
     // sets the backref for Regexp patterns — issue #721) and broken
     // receivers work; the boundary check is encoding-aware.
-    if let Some(needle) = lfp.arg(0).is_rstring_inner() {
+    if let Some(needle) = arg0.is_rstring_inner() {
         if !is_enc_char_boundary(&given, byte_offset) {
             return Err(MonorubyErr::indexerr(format!(
                 "offset {byte_offset} does not land on character boundary"
@@ -6904,7 +7025,7 @@ fn byteindex(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
         );
     }
 
-    let re = coerce_pattern_for_byte_search(vm, globals, lfp.arg(0))?;
+    let re = coerce_pattern_for_byte_search(vm, globals, arg0)?;
     let origin = MatchOrigin::Regexp(re.as_val());
     // A receiver Onigmo walks natively (a CJK code page, UTF-16 / UTF-32)
     // is searched on its own bytes; the offset has to be a character
@@ -8027,11 +8148,17 @@ fn pad_string_inner(
 /// Common entry point shared by `ljust` / `rjust` / `center`. Handles
 /// argument coercion, encoding compatibility check, and the empty-pad
 /// `ArgumentError`, then delegates to `pad_string_inner`.
-fn pad_builtin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, side: PadSide) -> Result<Value> {
-    let self_val = lfp.self_val();
+fn pad_builtin(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    arg0: Value,
+    arg1: Option<Value>,
+    side: PadSide,
+) -> Result<Value> {
     let self_inner = self_val.as_rstring_inner();
-    let width = lfp.arg(0).num2long(vm, globals)?;
-    if let Some(arg) = lfp.try_arg(1) {
+    let width = arg0.num2long(vm, globals)?;
+    if let Some(arg) = arg1 {
         // The encoding-compat check must precede the `to_str`
         // coercion: `coerce_to_rstring` may invoke arbitrary Ruby on
         // a non-String pad, after which `arg`'s identity is stale.
@@ -8075,8 +8202,15 @@ fn pad_builtin(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, side: PadSide
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/ljust.html]
 #[monoruby_builtin]
-fn ljust(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    pad_builtin(vm, globals, lfp, PadSide::Left)
+fn ljust(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    pad_builtin(vm, globals, lfp.self_val(), arg0, arg1, PadSide::Left)
 }
 
 ///
@@ -8086,8 +8220,15 @@ fn ljust(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/rjust.html]
 #[monoruby_builtin]
-fn rjust(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    pad_builtin(vm, globals, lfp, PadSide::Right)
+fn rjust(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    pad_builtin(vm, globals, lfp.self_val(), arg0, arg1, PadSide::Right)
 }
 
 ///
@@ -8098,19 +8239,26 @@ fn rjust(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/lines.html]
 #[monoruby_builtin]
-fn lines(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn lines(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    #[kw(chomp)] chomp_: Option<Value>,
+) -> Result<Value> {
     let receiver = lfp.self_val();
-    let chomp = lfp.try_arg(1).map(|v| v.as_bool()).unwrap_or(false);
+    let chomp = chomp_.map(|v| v.as_bool()).unwrap_or(false);
     // Zero-copy shared (CoW) line views, built eagerly before any block.
     if let Some(bh) = lfp.block() {
         vm.with_temp_scope(|vm| {
-            let (lines, sep) = build_lines(vm, globals, receiver, lfp.try_arg(0), chomp)?;
+            let (lines, sep) = build_lines(vm, globals, receiver, arg0, chomp)?;
             yield_lines(vm, globals, bh, lines, sep)
         })?;
         Ok(receiver)
     } else {
         let (lines, _) =
-            vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, lfp.try_arg(0), chomp))?;
+            vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, arg0, chomp))?;
         Ok(Value::array_from_vec(lines))
     }
 }
@@ -10319,9 +10467,8 @@ fn case_map(
 }
 
 /// `String#upcase` and its three siblings: a new string.
-fn case_method(globals: &Globals, lfp: Lfp, op: CaseOp) -> Result<Value> {
-    let mode = parse_case_options(lfp.arg(0).as_array(), op)?;
-    let self_val = lfp.self_val();
+fn case_method(globals: &Globals, self_val: Value, arg0: Value, op: CaseOp) -> Result<Value> {
+    let mode = parse_case_options(arg0.as_array(), op)?;
     casemap_mustnot_broken(&globals.store, self_val.as_rstring_inner())?;
     Ok(Value::string_from_inner(case_map(
         globals, self_val, op, mode,
@@ -10335,11 +10482,11 @@ fn case_method(globals: &Globals, lfp: Lfp, op: CaseOp) -> Result<Value> {
 fn case_method_bang(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    mut self_val: Value,
+    arg0: Value,
     op: CaseOp,
 ) -> Result<Value> {
-    let mode = parse_case_options(lfp.arg(0).as_array(), op)?;
-    let mut self_val = lfp.self_val();
+    let mode = parse_case_options(arg0.as_array(), op)?;
     self_val.ensure_string_mutable(vm, globals)?;
     casemap_mustnot_broken(&globals.store, self_val.as_rstring_inner())?;
     let mapped = case_map(globals, self_val, op, mode)?;
@@ -10357,8 +10504,14 @@ fn case_method_bang(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/upcase.html]
 #[monoruby_builtin]
-fn upcase(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    case_method(globals, lfp, CaseOp::Upcase)
+fn upcase(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    case_method(globals, lfp.self_val(), rest.as_val(), CaseOp::Upcase)
 }
 
 ///
@@ -10368,8 +10521,14 @@ fn upcase(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/upcase=21.html]
 #[monoruby_builtin]
-fn upcase_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    case_method_bang(vm, globals, lfp, CaseOp::Upcase)
+fn upcase_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    case_method_bang(vm, globals, lfp.self_val(), rest.as_val(), CaseOp::Upcase)
 }
 
 ///
@@ -10379,8 +10538,14 @@ fn upcase_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/downcase.html]
 #[monoruby_builtin]
-fn downcase(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    case_method(globals, lfp, CaseOp::Downcase)
+fn downcase(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    case_method(globals, lfp.self_val(), rest.as_val(), CaseOp::Downcase)
 }
 
 ///
@@ -10390,8 +10555,14 @@ fn downcase(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/downcase=21.html]
 #[monoruby_builtin]
-fn downcase_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    case_method_bang(vm, globals, lfp, CaseOp::Downcase)
+fn downcase_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    case_method_bang(vm, globals, lfp.self_val(), rest.as_val(), CaseOp::Downcase)
 }
 
 ///
@@ -10406,8 +10577,9 @@ fn capitalize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    case_method(globals, lfp, CaseOp::Capitalize)
+    case_method(globals, lfp.self_val(), rest.as_val(), CaseOp::Capitalize)
 }
 
 ///
@@ -10422,8 +10594,15 @@ fn capitalize_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    case_method_bang(vm, globals, lfp, CaseOp::Capitalize)
+    case_method_bang(
+        vm,
+        globals,
+        lfp.self_val(),
+        rest.as_val(),
+        CaseOp::Capitalize,
+    )
 }
 
 ///
@@ -10433,8 +10612,14 @@ fn capitalize_(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/swapcase.html]
 #[monoruby_builtin]
-fn swapcase(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    case_method(globals, lfp, CaseOp::Swapcase)
+fn swapcase(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    case_method(globals, lfp.self_val(), rest.as_val(), CaseOp::Swapcase)
 }
 
 ///
@@ -10444,8 +10629,14 @@ fn swapcase(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/swapcase=21.html]
 #[monoruby_builtin]
-fn swapcase_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    case_method_bang(vm, globals, lfp, CaseOp::Swapcase)
+fn swapcase_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    case_method_bang(vm, globals, lfp.self_val(), rest.as_val(), CaseOp::Swapcase)
 }
 
 /// Operation type for the `apply_case` helper.
@@ -11289,11 +11480,11 @@ fn receiver_copy(vm: &mut Executor, self_: Value) -> Value {
 #[inline(never)]
 fn converting_on_a_copy(
     vm: &mut Executor,
-    lfp: Lfp,
+    self_val: Value,
     f: impl FnOnce(&mut Executor, Value) -> Result<Value>,
 ) -> Result<Value> {
     vm.with_temp_scope(|vm| {
-        let self_ = receiver_copy(vm, lfp.self_val());
+        let self_ = receiver_copy(vm, self_val);
         f(vm, self_)
     })
 }
@@ -11305,10 +11496,15 @@ fn converting_on_a_copy(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/delete.html]
 #[monoruby_builtin]
-fn delete(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn delete(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+) -> Result<Value> {
     if !all_strings(args.iter().copied()) {
-        return converting_on_a_copy(vm, lfp, |vm, self_| {
+        return converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
             let result = delete_compute(vm, globals, self_, args)?;
             Ok(Value::string_from_inner(result))
         });
@@ -11468,30 +11664,45 @@ fn transform_result(res: &str, self_val: Value, mapped: bool) -> Value {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/tr.html]
 #[monoruby_builtin]
-fn tr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if all_strings([lfp.arg(0), lfp.arg(1)]) {
-        return tr_body(vm, globals, lfp, lfp.self_val());
+fn tr(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    if all_strings([arg0, arg1]) {
+        return tr_body(vm, globals, arg0, arg1, lfp.self_val());
     }
-    converting_on_a_copy(vm, lfp, |vm, self_| tr_body(vm, globals, lfp, self_))
+    converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
+        tr_body(vm, globals, arg0, arg1, self_)
+    })
 }
 
 #[inline]
-fn tr_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, self_: Value) -> Result<Value> {
+fn tr_body(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg0: Value,
+    arg1: Value,
+    self_: Value,
+) -> Result<Value> {
     let inner = self_.as_rstring_inner();
-    check_tr_arg_encodings(globals, &inner, lfp.arg(0), lfp.arg(1))?;
+    check_tr_arg_encodings(globals, &inner, arg0, arg1)?;
     // `#tr` walks characters only where the encoding has them.
     mustnot_broken_multibyte(inner)?;
     // The character walk goes first: the paths below read the sets
     // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
     // descending byte range and raises before anything has matched.
-    if let Some((enc, f, t)) = tr_sets_cp(globals, &inner, lfp.arg(0), lfp.arg(1))? {
+    if let Some((enc, f, t)) = tr_sets_cp(globals, &inner, arg0, arg1)? {
         let (b, _) = tr_translate_cp(&inner, enc, &f, &t, false)?;
         return Ok(Value::string_from_inner(
             RStringInner::from_encoding_scanned(&b, enc),
         ));
     }
-    let from = tr_set_view(vm, globals, lfp.arg(0))?;
-    let to = tr_set_view(vm, globals, lfp.arg(1))?;
+    let from = tr_set_view(vm, globals, arg0)?;
+    let to = tr_set_view(vm, globals, arg1)?;
     if let Some((bytes, _)) = ascii_tr_translate(inner, &from, &to, false)? {
         return Ok(Value::string_from_inner(RStringInner::from_ascii_bytes(
             bytes,
@@ -11579,30 +11790,45 @@ fn tr_(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/tr_s.html]
 #[monoruby_builtin]
-fn tr_s(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if all_strings([lfp.arg(0), lfp.arg(1)]) {
-        return tr_s_body(vm, globals, lfp, lfp.self_val());
+fn tr_s(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value> {
+    if all_strings([arg0, arg1]) {
+        return tr_s_body(vm, globals, arg0, arg1, lfp.self_val());
     }
-    converting_on_a_copy(vm, lfp, |vm, self_| tr_s_body(vm, globals, lfp, self_))
+    converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
+        tr_s_body(vm, globals, arg0, arg1, self_)
+    })
 }
 
 #[inline]
-fn tr_s_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, self_: Value) -> Result<Value> {
+fn tr_s_body(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg0: Value,
+    arg1: Value,
+    self_: Value,
+) -> Result<Value> {
     let inner = self_.as_rstring_inner();
-    check_tr_arg_encodings(globals, &inner, lfp.arg(0), lfp.arg(1))?;
+    check_tr_arg_encodings(globals, &inner, arg0, arg1)?;
     // `#tr_s` squeezes, which CRuby refuses on any broken receiver.
     mustnot_broken(inner)?;
     // The character walk goes first: the paths below read the sets
     // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
     // descending byte range and raises before anything has matched.
-    if let Some((enc, f, t)) = tr_sets_cp(globals, &inner, lfp.arg(0), lfp.arg(1))? {
+    if let Some((enc, f, t)) = tr_sets_cp(globals, &inner, arg0, arg1)? {
         let (b, _) = tr_translate_cp(&inner, enc, &f, &t, true)?;
         return Ok(Value::string_from_inner(
             RStringInner::from_encoding_scanned(&b, enc),
         ));
     }
-    let from = tr_set_view(vm, globals, lfp.arg(0))?;
-    let to = tr_set_view(vm, globals, lfp.arg(1))?;
+    let from = tr_set_view(vm, globals, arg0)?;
+    let to = tr_set_view(vm, globals, arg1)?;
     if let Some((bytes, _)) = ascii_tr_translate(inner, &from, &to, true)? {
         return Ok(Value::string_from_inner(RStringInner::from_ascii_bytes(
             bytes,
@@ -12239,14 +12465,20 @@ fn count(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/squeeze.html]
 #[monoruby_builtin]
-fn squeeze(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if !all_strings(lfp.arg(0).as_array().iter().copied()) {
-        return converting_on_a_copy(vm, lfp, |vm, self_| {
-            let inner = squeeze_compute(vm, globals, self_, lfp.arg(0))?;
+fn squeeze(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    if !all_strings(rest.iter().copied()) {
+        return converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
+            let inner = squeeze_compute(vm, globals, self_, rest.as_val())?;
             Ok(Value::string_from_inner(inner))
         });
     }
-    let inner = squeeze_compute(vm, globals, lfp.self_val(), lfp.arg(0))?;
+    let inner = squeeze_compute(vm, globals, lfp.self_val(), rest.as_val())?;
     Ok(Value::string_from_inner(inner))
 }
 
@@ -13298,8 +13530,15 @@ fn each_codepoint(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/center.html]
 #[monoruby_builtin]
-fn center(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    pad_builtin(vm, globals, lfp, PadSide::Center)
+fn center(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    pad_builtin(vm, globals, lfp.self_val(), arg0, arg1, PadSide::Center)
 }
 
 ///
@@ -13377,10 +13616,17 @@ fn next_mut(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/unpack.html]
 #[monoruby_builtin]
-fn unpack(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn unpack(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    #[kw(offset)] offset_: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
-    let offset = unpack_offset(vm, globals, lfp, self_.as_rstring_inner().len())?;
-    let template = lfp.arg(0).coerce_to_rstring(vm, globals)?;
+    let offset = unpack_offset(vm, globals, offset_, self_.as_rstring_inner().len())?;
+    let template = arg0.coerce_to_rstring(vm, globals)?;
     let template = template.to_str()?;
     // The whole string goes in, with `offset` as the starting position:
     // `@n` seeks to an absolute byte position (before the offset too)
@@ -13409,10 +13655,17 @@ fn unpack(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/unpack1.html]
 #[monoruby_builtin]
-fn unpack1(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn unpack1(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    #[kw(offset)] offset_: Option<Value>,
+) -> Result<Value> {
     let self_ = lfp.self_val();
-    let offset = unpack_offset(vm, globals, lfp, self_.as_rstring_inner().len())?;
-    let template = lfp.arg(0).coerce_to_rstring(vm, globals)?;
+    let offset = unpack_offset(vm, globals, offset_, self_.as_rstring_inner().len())?;
+    let template = arg0.coerce_to_rstring(vm, globals)?;
     let template = template.to_str()?;
     // Only `'p'` / `'P'` read the pointed-to objects `pack` hung on the
     // string; every other template skips the ivar table walk.
@@ -13430,8 +13683,13 @@ fn unpack1(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     )
 }
 
-fn unpack_offset(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, len: usize) -> Result<usize> {
-    match lfp.try_arg(1) {
+fn unpack_offset(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg1: Option<Value>,
+    len: usize,
+) -> Result<usize> {
+    match arg1 {
         Some(v) => {
             let offset = v.num2long(vm, globals)?;
             if offset < 0 {
@@ -13531,8 +13789,14 @@ fn undump(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/scrub.html]
 #[monoruby_builtin]
-fn scrub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    scrub_one_way_only(lfp)?;
+fn scrub(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    scrub_one_way_only(arg0, lfp.block())?;
     let self_ = lfp.self_val();
     let inner = self_.as_rstring_inner();
     // CRuby looks at the replacement only when it is about to use
@@ -13546,7 +13810,7 @@ fn scrub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     let scrubbed = if let Some(bh) = lfp.block() {
         scrub_inner_with_block(vm, globals, self_, bh)?
     } else {
-        let repl = scrub_replacement(vm, globals, lfp, inner.encoding())?;
+        let repl = scrub_replacement(vm, globals, arg0, inner.encoding())?;
         inner.scrub(&repl)?
     };
     Ok(Value::string_from_inner(scrubbed))
@@ -13563,8 +13827,14 @@ fn scrub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/scrub=21.html]
 #[monoruby_builtin]
-fn scrub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    scrub_one_way_only(lfp)?;
+fn scrub_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    scrub_one_way_only(arg0, lfp.block())?;
     let mut self_ = lfp.self_val();
     if self_.as_rstring_inner().is_valid_encoding() {
         // Already valid: `scrub!` makes no change and (matching CRuby)
@@ -13575,7 +13845,7 @@ fn scrub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         scrub_inner_with_block(vm, globals, self_, bh)?
     } else {
         let inner = self_.as_rstring_inner();
-        let repl = scrub_replacement(vm, globals, lfp, inner.encoding())?;
+        let repl = scrub_replacement(vm, globals, arg0, inner.encoding())?;
         inner.scrub(&repl)?
     };
     // The receiver is being modified, so it must not be frozen. CRuby
@@ -13591,9 +13861,11 @@ fn scrub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// receiver, so a valid one raises just the same, and before it looks
 /// at the argument, so `123` is refused for being given rather than
 /// for not being a String. `nil` counts as no replacement (#1604).
-fn scrub_one_way_only(lfp: Lfp) -> Result<()> {
-    if lfp.block().is_some() && lfp.try_arg(0).is_some_and(|arg| !arg.is_nil()) {
-        return Err(MonorubyErr::argumenterr("both of block and replacement given"));
+fn scrub_one_way_only(arg0: Option<Value>, bh: Option<BlockHandler>) -> Result<()> {
+    if bh.is_some() && arg0.is_some_and(|arg| !arg.is_nil()) {
+        return Err(MonorubyErr::argumenterr(
+            "both of block and replacement given",
+        ));
     }
     Ok(())
 }
@@ -13601,10 +13873,10 @@ fn scrub_one_way_only(lfp: Lfp) -> Result<()> {
 fn scrub_replacement(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Option<Value>,
     self_enc: Encoding,
 ) -> Result<RStringInner> {
-    if let Some(arg) = lfp.try_arg(0) {
+    if let Some(arg) = arg0 {
         if arg.is_nil() {
             return Ok(default_scrub_replacement(self_enc));
         }
@@ -13952,8 +14224,12 @@ fn parse_hex_str(bytes: &[u8]) -> Option<u32> {
 /// else — `unicode_normalize.rb` compares with `when :nfc`, so a String
 /// naming a form is as invalid as `nil` is, and the message interpolates
 /// whatever was given.
-fn normalize_form(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<&'static str> {
-    let Some(form) = lfp.try_arg(0) else {
+fn normalize_form(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg0: Option<Value>,
+) -> Result<&'static str> {
+    let Some(form) = arg0 else {
         return Ok("nfc");
     };
     if let Some(sym) = form.try_symbol() {
@@ -14055,6 +14331,7 @@ fn unicode_normalize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let enc = lfp.self_val().as_rstring_inner().encoding();
     ensure_unicode_normalizable(globals, enc)?;
@@ -14066,7 +14343,7 @@ fn unicode_normalize(
         ));
     }
     let s = normalizable_text(globals, &lfp.self_val().as_rstring_inner())?;
-    let form = normalize_form(vm, globals, lfp)?;
+    let form = normalize_form(vm, globals, arg0)?;
     let result = normalize_text(&s, form);
     Ok(Value::string_from_inner(
         RStringInner::from_encoding_scanned(&normalized_bytes(globals, &result, enc), enc),
@@ -14089,6 +14366,7 @@ fn unicode_normalized_p(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     let inner = self_.as_rstring_inner();
@@ -14102,11 +14380,11 @@ fn unicode_normalized_p(
     }
     if enc.is_ascii_compatible() && inner.as_bytes().is_ascii() {
         // Verify the form is valid even when we shortcut.
-        let _ = normalize_form(vm, globals, lfp)?;
+        let _ = normalize_form(vm, globals, arg0)?;
         return Ok(Value::bool(true));
     }
     let s = normalizable_text(globals, &inner)?;
-    let form = normalize_form(vm, globals, lfp)?;
+    let form = normalize_form(vm, globals, arg0)?;
     Ok(Value::bool(normalize_text(&s, form) == s))
 }
 
@@ -14120,6 +14398,7 @@ fn unicode_normalize_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
 ) -> Result<Value> {
     let enc = lfp.self_val().as_rstring_inner().encoding();
     ensure_unicode_normalizable(globals, enc)?;
@@ -14127,7 +14406,7 @@ fn unicode_normalize_(
         return Ok(lfp.self_val());
     }
     let s = normalizable_text(globals, &lfp.self_val().as_rstring_inner())?;
-    let form = normalize_form(vm, globals, lfp)?;
+    let form = normalize_form(vm, globals, arg0)?;
     let result = normalize_text(&s, form);
     let old_len = lfp.self_val().as_rstring_inner().len();
     // The output is well-formed by construction, so a pre-classified

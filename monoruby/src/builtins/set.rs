@@ -264,11 +264,10 @@ fn set_any(
 fn set_delete_where(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
     bh: BlockHandler,
     delete_when: bool,
 ) -> Result<bool> {
-    let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
     let data = vm.get_block_data(globals, bh)?;
     let size = self_val.as_hash().len();
@@ -1284,7 +1283,7 @@ fn delete_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
         }
         Some(block) => block,
     };
-    set_delete_where(vm, globals, lfp, bh, true)?;
+    set_delete_where(vm, globals, lfp.self_val(), bh, true)?;
     Ok(lfp.self_val())
 }
 
@@ -1304,7 +1303,7 @@ fn keep_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
         }
         Some(block) => block,
     };
-    set_delete_where(vm, globals, lfp, bh, false)?;
+    set_delete_where(vm, globals, lfp.self_val(), bh, false)?;
     Ok(lfp.self_val())
 }
 
@@ -1326,7 +1325,7 @@ fn select_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
         }
         Some(block) => block,
     };
-    if set_delete_where(vm, globals, lfp, bh, false)? {
+    if set_delete_where(vm, globals, lfp.self_val(), bh, false)? {
         Ok(lfp.self_val())
     } else {
         Ok(Value::nil())
@@ -1349,7 +1348,7 @@ fn reject_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
         }
         Some(block) => block,
     };
-    if set_delete_where(vm, globals, lfp, bh, true)? {
+    if set_delete_where(vm, globals, lfp.self_val(), bh, true)? {
         Ok(lfp.self_val())
     } else {
         Ok(Value::nil())

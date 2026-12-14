@@ -28,10 +28,7 @@ pub(crate) fn init(globals: &mut Globals) {
     // members, the latter is a single positional argument.
     let init_fid = globals.define_builtin(
         STRUCT_CLASS,
-        builtin("initialize", initialize, 0)
-            .rest()
-            .kw_rest()
-            .private(),
+        builtin_sig("initialize", INITIALIZE_SIG).private(),
     );
     globals.store.record_struct_initialize_fid(init_fid);
 
@@ -430,14 +427,18 @@ pub(super) fn get_members(store: &Store, mut class: Module) -> Result<Array> {
 }
 
 #[monoruby_builtin]
-fn initialize(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn initialize(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] pos_args: Array,
+    #[kw_rest] kw_rest: Option<Value>,
+) -> Result<Value> {
     // `rb_struct_modify`: refilling a frozen instance is a FrozenError,
     // checked before the arguments are looked at.
     lfp.self_val().ensure_not_frozen(&globals.store)?;
-    let pos_args = lfp.arg(0).as_array();
-    let kw_args_val = lfp
-        .try_arg(1)
-        .filter(|v| v.try_hash_ty().map(|h| !h.is_empty()).unwrap_or(false));
+    let kw_args_val = kw_rest.filter(|v| v.try_hash_ty().map(|h| !h.is_empty()).unwrap_or(false));
     let kw_args = kw_args_val.and_then(|v| v.try_hash_ty());
     let mut self_val = lfp.self_val();
     let class_obj = self_val.get_class_obj(globals);

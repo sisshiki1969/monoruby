@@ -86,7 +86,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         IO_BUFFER_CLASS,
-        builtin("initialize", initialize, 0).max(2).private(),
+        builtin_sig("initialize", INITIALIZE_SIG).private(),
     );
     globals.define_builtin_func(IO_BUFFER_CLASS, "size", size, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "valid?", valid_, 0);
@@ -100,18 +100,18 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_BUFFER_CLASS, "readonly?", readonly_, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "locked?", locked_, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "locked", locked_block, 0);
-    globals.define_builtin(IO_BUFFER_CLASS, builtin("get_string", get_string, 0).max(3));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("get_string", GET_STRING_SIG));
     globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("set_string", SET_STRING_SIG));
-    globals.define_builtin(IO_BUFFER_CLASS, builtin("copy", copy, 1).max(4));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("copy", COPY_SIG));
     globals.define_builtin(
         IO_BUFFER_CLASS,
         builtin_sig("initialize_copy", INITIALIZE_COPY_SIG).private(),
     );
     globals.define_builtin_func(IO_BUFFER_CLASS, "free", free, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "transfer", transfer, 0);
-    globals.define_builtin_func(IO_BUFFER_CLASS, "resize", resize, 1);
-    globals.define_builtin(IO_BUFFER_CLASS, builtin("slice", slice, 0).max(2));
-    globals.define_builtin(IO_BUFFER_CLASS, builtin("clear", clear, 0).max(3));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("resize", RESIZE_SIG));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("slice", SLICE_SIG));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("clear", CLEAR_SIG));
     globals.define_builtin_func(IO_BUFFER_CLASS, "__address", __address, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "to_s", to_s, 0);
     globals.define_builtin_func(IO_BUFFER_CLASS, "inspect", inspect, 0);
@@ -119,7 +119,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_BUFFER_CLASS, "hexdump", hexdump, 0);
     globals.define_builtin(
         IO_BUFFER_CLASS,
-        builtin("map", buffer_map, 1).max(4).class_method(),
+        builtin_sig("map", BUFFER_MAP_SIG).class_method(),
     );
     globals.define_builtin_func(IO_BUFFER_CLASS, "&", bit_and, 1);
     globals.define_builtin_func(IO_BUFFER_CLASS, "|", bit_or, 1);
@@ -138,7 +138,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("set_value", SET_VALUE_SIG).inline(inline_gen2!(set_value_inline)),
     );
     globals.define_builtin(IO_BUFFER_CLASS, builtin("each", each, 1).max(3));
-    globals.define_builtin(IO_BUFFER_CLASS, builtin("values", values, 1).max(3));
+    globals.define_builtin(IO_BUFFER_CLASS, builtin_sig("values", VALUES_SIG));
     globals.define_builtin(IO_BUFFER_CLASS, builtin("each_byte", each_byte, 0).max(2));
 }
 
@@ -671,15 +671,27 @@ fn set_value_inline(
 
 /// Iterate `(absolute_offset, decoded_value)` pairs of `type` starting at
 /// `offset` for `count` items (or to the end of the buffer).
-fn each_values(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Vec<(usize, Value)>> {
-    let buf = lfp.self_val().as_iobuffer();
-    let (width, kind, big) = value_type_arg(lfp.arg(0))?;
-    let mut offset = match lfp.try_arg(1) {
+fn each_values(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Vec<(usize, Value)>> {
+    let buf = self_val.as_iobuffer();
+    let (width, kind, big) = value_type_arg(arg0)?;
+    let mut offset = match arg1 {
         Some(v) => strict_index_arg(vm, globals, v, "Offset can't be negative!")?,
         None => 0,
     };
-    let count = match lfp.try_arg(2) {
-        Some(v) if !v.is_nil() => Some(strict_index_arg(vm, globals, v, "Count can't be negative!")?),
+    let count = match arg2 {
+        Some(v) if !v.is_nil() => Some(strict_index_arg(
+            vm,
+            globals,
+            v,
+            "Count can't be negative!",
+        )?),
         _ => None,
     };
     let bytes = buf.read_bytes()?;
@@ -739,7 +751,14 @@ fn each(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
         }
         return vm.generate_enumerator(IdentId::get_id("each"), lfp.self_val(), args, pc);
     };
-    let pairs = each_values(vm, globals, lfp)?;
+    let pairs = each_values(
+        vm,
+        globals,
+        lfp.self_val(),
+        lfp.arg(0),
+        lfp.try_arg(1),
+        lfp.try_arg(2),
+    )?;
     // The values are all decoded up front, and the ones not yielded yet
     // (a Bignum for a large 64-bit integer, a heap Float) live only in
     // `pairs` while the block's `to_proc` and the block run: keep them in
@@ -763,8 +782,16 @@ fn each(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
 /// - values(type, offset = 0, count = nil) -> Array
 ///
 #[monoruby_builtin]
-fn values(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let pairs = each_values(vm, globals, lfp)?;
+fn values(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Value> {
+    let pairs = each_values(vm, globals, lfp.self_val(), arg0, arg1, arg2)?;
     Ok(Value::array_from_vec(
         pairs.into_iter().map(|(_, v)| v).collect(),
     ))
@@ -869,8 +896,15 @@ fn check_writable(globals: &mut Globals, buf: &IoBufferInner) -> Result<()> {
 /// - new(size = DEFAULT_SIZE, flags = nil) -> IO::Buffer
 ///
 #[monoruby_builtin]
-fn initialize(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let size = match lfp.try_arg(0) {
+fn initialize(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let size = match arg0 {
         None => 65536,
         Some(v) => {
             if !matches!(v.unpack(), RV::Fixnum(_) | RV::BigInt(_)) {
@@ -883,7 +917,7 @@ fn initialize(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
             s as usize
         }
     };
-    let flags = match lfp.try_arg(1) {
+    let flags = match arg1 {
         Some(v) if !v.is_nil() => {
             if v.try_fixnum().is_none() {
                 return Err(MonorubyErr::typeerr("not an Integer"));
@@ -1098,12 +1132,11 @@ fn locked_block(
 fn offset_length(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    offset: Option<Value>,
+    length: Option<Value>,
     size: usize,
-    off_idx: usize,
-    len_idx: usize,
 ) -> Result<(usize, usize)> {
-    let offset = match lfp.try_arg(off_idx) {
+    let offset = match offset {
         Some(v) if !v.is_nil() => {
             let o = v.coerce_to_int_i64(vm, globals)?;
             if o < 0 {
@@ -1118,7 +1151,7 @@ fn offset_length(
             "The given offset is bigger than the buffer size!",
         ));
     }
-    let length = match lfp.try_arg(len_idx) {
+    let length = match length {
         Some(v) if !v.is_nil() => {
             let l = v.coerce_to_int_i64(vm, globals)?;
             if l < 0 {
@@ -1142,10 +1175,18 @@ fn offset_length(
 /// - get_string(offset = 0, length = nil, encoding = Encoding::BINARY) -> String
 ///
 #[monoruby_builtin]
-fn get_string(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn get_string(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Value> {
     let buf = lfp.self_val().as_iobuffer();
     ensure_view_valid(globals, &buf)?;
-    let (offset, length) = offset_length(vm, globals, lfp, buf.size, 0, 1)?;
+    let (offset, length) = offset_length(vm, globals, arg0, arg1, buf.size)?;
     let bytes = {
         let all = buf.read_bytes()?;
         all[offset..offset + length].to_vec()
@@ -1153,7 +1194,7 @@ fn get_string(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     let mut s = RString::bytes(bytes);
     // An Encoding object or an encoding name String; CRuby silently
     // falls back to BINARY for a name it does not know.
-    let enc = match lfp.try_arg(2) {
+    let enc = match arg2 {
         Some(v) if !v.is_nil() => match v.is_str() {
             Some(name) => crate::value::Encoding::try_from_str(name).ok(),
             None => super::io::enc_obj_to_enum(globals, v),
@@ -1300,8 +1341,16 @@ fn initialize_copy(
 /// range errors come before the writability check, which comes before
 /// the destination bounds check; a locked buffer may still be written.
 #[monoruby_builtin]
-fn copy(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let source_v = lfp.arg(0);
+fn copy(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    source_v: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+) -> Result<Value> {
     let Some(source) = source_v.try_iobuffer_inner() else {
         // CRuby renders nil as "nil", not "NilClass", here.
         return Err(MonorubyErr::wrong_argument_type(
@@ -1310,17 +1359,20 @@ fn copy(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             "IO::Buffer",
         ));
     };
-    let offset = match lfp.try_arg(1) {
+    let offset = match arg1 {
         Some(v) => strict_index_arg(vm, globals, v, "Offset can't be negative!")?,
         None => 0,
     };
-    let length = match lfp.try_arg(2) {
-        Some(v) if !v.is_nil() => {
-            Some(strict_index_arg(vm, globals, v, "Length can't be negative!")?)
-        }
+    let length = match arg2 {
+        Some(v) if !v.is_nil() => Some(strict_index_arg(
+            vm,
+            globals,
+            v,
+            "Length can't be negative!",
+        )?),
         _ => None,
     };
-    let source_offset = match lfp.try_arg(3) {
+    let source_offset = match arg3 {
         Some(v) => strict_index_arg(vm, globals, v, "Offset can't be negative!")?,
         None => 0,
     };
@@ -1432,15 +1484,21 @@ fn transfer(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 /// - resize(new_size) -> self
 ///
 #[monoruby_builtin]
-fn resize(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn resize(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
     let mut buf = lfp.self_val().as_iobuffer();
     if buf.locked {
         return Err(locked_err(globals, "Cannot resize locked buffer!"));
     }
-    if !matches!(lfp.arg(0).unpack(), RV::Fixnum(_) | RV::BigInt(_)) {
+    if !matches!(arg0.unpack(), RV::Fixnum(_) | RV::BigInt(_)) {
         return Err(MonorubyErr::typeerr("not an Integer"));
     }
-    let new_size = lfp.arg(0).coerce_to_int_i64(vm, globals)?;
+    let new_size = arg0.coerce_to_int_i64(vm, globals)?;
     if new_size < 0 {
         return Err(MonorubyErr::argumenterr("Size can't be negative!"));
     }
@@ -1483,9 +1541,16 @@ fn resize(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// A view sharing this buffer's bytes (writes go through), with an
 /// independent lock state.
 #[monoruby_builtin]
-fn slice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn slice(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+) -> Result<Value> {
     let buf = lfp.self_val().as_iobuffer();
-    let (offset, length) = offset_length(vm, globals, lfp, buf.size, 0, 1)?;
+    let (offset, length) = offset_length(vm, globals, arg0, arg1, buf.size)?;
     // A slice inherits only the passthrough flags (readonly), not the
     // storage-kind flags — matching CRuby, where `slice.internal?` is
     // false even for a slice of an internal buffer.
@@ -1516,15 +1581,23 @@ fn slice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 /// - clear(value = 0, offset = 0, length = nil) -> self
 ///
 #[monoruby_builtin]
-fn clear(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn clear(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Value> {
     let mut buf = lfp.self_val().as_iobuffer();
     check_writable(globals, &buf)?;
-    let value = match lfp.try_arg(0) {
+    let value = match arg0 {
         Some(v) if !v.is_nil() => (v.coerce_to_int_i64(vm, globals)? & 0xff) as u8,
         _ => 0,
     };
     let size = buf.size;
-    let (offset, length) = offset_length(vm, globals, lfp, size, 1, 2)?;
+    let (offset, length) = offset_length(vm, globals, arg1, arg2, size)?;
     buf.write_at(offset, &vec![value; length])?;
     Ok(buf.into())
 }
@@ -1680,8 +1753,16 @@ fn cmp(
 /// is requested. The mapping is released when the buffer is freed,
 /// transferred away, or collected.
 #[monoruby_builtin]
-fn buffer_map(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let io_v = lfp.arg(0);
+fn buffer_map(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    io_v: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+) -> Result<Value> {
     let fd = if io_v.try_rvalue().is_some_and(|rv| rv.ty() == ObjTy::IO) {
         io_v.as_io_inner().fileno()?
     } else if globals
@@ -1697,7 +1778,7 @@ fn buffer_map(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
         )));
     };
 
-    let offset = match lfp.try_arg(2) {
+    let offset = match arg2 {
         Some(v) => {
             // An explicit nil (or any non-Integer) offset is a TypeError;
             // only an absent argument defaults to 0.
@@ -1723,7 +1804,7 @@ fn buffer_map(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
         }
         st.st_size
     };
-    let size = match lfp.try_arg(1) {
+    let size = match arg1 {
         Some(v) if !v.is_nil() => {
             // Strict Integer (no #to_int / Float coercion), like CRuby.
             if !matches!(v.unpack(), RV::Fixnum(_) | RV::BigInt(_)) {
@@ -1760,7 +1841,7 @@ fn buffer_map(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
         }
     };
 
-    let req_flags = match lfp.try_arg(3) {
+    let req_flags = match arg3 {
         Some(v) if !v.is_nil() => v.coerce_to_int_i64(vm, globals)? as u32,
         _ => 0,
     };

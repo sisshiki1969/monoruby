@@ -21,17 +21,8 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(IO_CLASS, builtin_sig("printf", PRINTF_SIG));
     globals.define_builtin_func(IO_CLASS, "flush", flush, 0);
     globals.define_builtin_func(IO_CLASS, "inspect", io_inspect, 0);
-    globals.define_builtin(
-        IO_CLASS,
-        builtin("gets", gets, 0).max(2).kw(&["chomp"]).kw_rest(),
-    );
-    globals.define_builtin(
-        IO_CLASS,
-        builtin("readline", readline, 0)
-            .max(2)
-            .kw(&["chomp"])
-            .kw_rest(),
-    );
+    globals.define_builtin(IO_CLASS, builtin_sig("gets", GETS_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("readline", READLINE_SIG));
     globals.define_builtin(IO_CLASS, builtin("isatty", isatty, 0).aliases(&["tty?"]));
     globals.define_builtin_func(IO_CLASS, "close", close, 0);
     globals.define_builtin_func(IO_CLASS, "close_write", close_write, 0);
@@ -40,7 +31,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(IO_CLASS, "sync", io_sync, 0);
     globals.define_builtin(IO_CLASS, builtin_sig("sync=", ASSIGN_SYNC_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("seek", SEEK_SIG));
-    globals.define_builtin(IO_CLASS, builtin("read", read, 0).max(2));
+    globals.define_builtin(IO_CLASS, builtin_sig("read", READ_SIG));
     // `IO.read(path, length = nil, offset = 0, **opts)`: the options are
     // keywords only, so a fourth positional Hash is an ArgumentError.
     globals.define_builtin(
@@ -53,20 +44,14 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         IO_CLASS,
-        builtin("readlines", io_class_readlines, 1)
-            .max(3)
-            .kw_rest()
-            .class_method(),
+        builtin_sig("readlines", IO_CLASS_READLINES_SIG).class_method(),
     );
     globals.define_builtin(
         IO_CLASS,
         builtin_sig("sysopen", IO_SYSOPEN_SIG).class_method(),
     );
     globals.define_builtin(IO_CLASS, builtin("pipe", io_pipe, 0).max(3).class_method());
-    globals.define_builtin(
-        IO_CLASS,
-        builtin("popen", io_popen, 0).rest().class_method(),
-    );
+    globals.define_builtin(IO_CLASS, builtin_sig("popen", IO_POPEN_SIG).class_method());
     globals.define_builtin_func(IO_CLASS, "pid", io_pid, 0);
     globals.define_builtin_func(IO_CLASS, "fileno", io_fileno, 0);
     globals.define_builtin_alias(IO_CLASS, "to_i", "fileno");
@@ -76,26 +61,20 @@ pub(super) fn init(globals: &mut Globals) {
         IO_CLASS,
         builtin_sig("initialize_copy", IO_INITIALIZE_COPY_SIG),
     );
-    globals.define_builtin(IO_CLASS, builtin("reopen", io_reopen, 1).max(2).kw_rest());
+    globals.define_builtin(IO_CLASS, builtin_sig("reopen", IO_REOPEN_SIG));
     globals.define_builtin_func(IO_CLASS, "to_io", io_to_io, 0);
     globals.define_builtin(IO_CLASS, builtin_sig("write", IO_WRITE_METHOD_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("syswrite", IO_SYSWRITE_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("pread", IO_PREAD_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("pwrite", IO_PWRITE_SIG));
-    globals.define_builtin(IO_CLASS, builtin("sysread", io_sysread, 1).max(2));
-    globals.define_builtin(IO_CLASS, builtin("readpartial", io_readpartial, 1).max(2));
+    globals.define_builtin(IO_CLASS, builtin_sig("sysread", IO_SYSREAD_SIG));
+    globals.define_builtin(IO_CLASS, builtin_sig("readpartial", IO_READPARTIAL_SIG));
     globals.define_builtin(IO_CLASS, builtin_sig("read_nonblock", IO_READ_NONBLOCK_SIG));
     globals.define_builtin(
         IO_CLASS,
         builtin_sig("write_nonblock", IO_WRITE_NONBLOCK_SIG),
     );
-    globals.define_builtin(
-        IO_CLASS,
-        builtin("readlines", io_readlines, 0)
-            .max(2)
-            .kw(&["chomp"])
-            .kw_rest(),
-    );
+    globals.define_builtin(IO_CLASS, builtin_sig("readlines", IO_READLINES_SIG));
     globals.define_builtin_func(IO_CLASS, "binmode", io_binmode, 0);
     globals.define_builtin_func(IO_CLASS, "binmode?", io_binmode_, 0);
     globals.define_builtin(IO_CLASS, builtin_sig("autoclose=", IO_AUTOCLOSE_SET_SIG));
@@ -133,9 +112,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         IO_CLASS,
-        builtin("copy_stream", io_copy_stream, 2)
-            .max(4)
-            .class_method(),
+        builtin_sig("copy_stream", IO_COPY_STREAM_SIG).class_method(),
     );
     globals.define_builtin(IO_CLASS, builtin("set_encoding", set_encoding, 1).max(3));
     globals.define_builtin_func(IO_CLASS, "set_encoding_by_bom", set_encoding_by_bom, 0);
@@ -1497,20 +1474,18 @@ fn class_read_ecopts(
 /// Store the encodings an open settled on before it touched the file
 /// (`encs`, from [`resolve_open_encodings`]; `bom` and `binmode` as
 /// [`parse_open_encodings`] read them) on the freshly opened stream, with
-/// the rest of what the mode and the options ask of it. `opt_range` is
-/// the `lfp` arg span to scan for a trailing options Hash.
+/// the rest of what the mode and the options ask of it, with the options
+/// Hash `opts`.
 pub(super) fn init_io_encodings(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
     mut io: Value,
     mode: &str,
     readable: bool,
     (slot, i): (ExtSlot, Option<Value>),
     bom: bool,
     binmode: bool,
-    opt_range: std::ops::Range<usize>,
-    extra: Option<Value>,
+    opts: Option<Value>,
 ) -> Result<()> {
     let base = mode.split(':').next().unwrap_or("");
     store_io_encodings(globals, io, slot, i);
@@ -1519,14 +1494,10 @@ pub(super) fn init_io_encodings(
     }
     // `invalid:` / `undef:` / `replace:` for what the stream reads
     // (`rb_io_extract_modeenc` keeps them in `encs.ecflags` / `ecopts`).
-    let hash = opt_range
-        .clone()
-        .filter_map(|i| lfp.try_arg(i))
-        .chain(extra)
-        .find_map(|v| v.try_hash_ty());
+    let hash = opts.and_then(|v| v.try_hash_ty());
     let ecopts = super::encoding::io_read_ecopts(globals, 0, hash)?;
     set_io_ecopts(globals, io, ecopts)?;
-    if let Some(nl) = parse_newline_option(vm, globals, lfp, opt_range.clone(), extra)? {
+    if let Some(nl) = parse_newline_option(vm, globals, opts)? {
         io.as_io_inner_mut().set_newline(nl);
     } else if let Some(h) = hash
         && let Some(
@@ -1646,36 +1617,31 @@ fn newline_decorator_of(
 fn parse_newline_option(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
-    opt_range: std::ops::Range<usize>,
-    extra: Option<Value>,
+    opts: Option<Value>,
 ) -> Result<Option<crate::value::rvalue::io::NewlineMode>> {
     use crate::value::rvalue::io::NewlineMode;
-    let candidates = opt_range
-        .filter_map(|i| lfp.try_arg(i))
-        .chain(extra)
-        .collect::<Vec<_>>();
-    for arg in candidates {
-        let Some(h) = arg.try_hash_ty() else { continue };
-        let Some(v) = h
-            .get(Value::symbol(IdentId::get_id("newline")), vm, globals)?
-            .filter(|v| !v.is_nil())
-        else {
-            continue;
-        };
-        let Some(sym) = v.try_symbol() else { continue };
-        return Ok(match sym.get_name().as_str() {
-            "crlf" => Some(NewlineMode::Crlf),
-            "cr" => Some(NewlineMode::Cr),
-            "universal" | "lf" => Some(NewlineMode::None),
-            other => {
-                return Err(MonorubyErr::argumenterr(format!(
-                    "unexpected value for newline option: {other}"
-                )));
-            }
-        });
-    }
-    Ok(None)
+    let Some(h) = opts.and_then(|v| v.try_hash_ty()) else {
+        return Ok(None);
+    };
+    let Some(v) = h
+        .get(Value::symbol(IdentId::get_id("newline")), vm, globals)?
+        .filter(|v| !v.is_nil())
+    else {
+        return Ok(None);
+    };
+    let Some(sym) = v.try_symbol() else {
+        return Ok(None);
+    };
+    Ok(match sym.get_name().as_str() {
+        "crlf" => Some(NewlineMode::Crlf),
+        "cr" => Some(NewlineMode::Cr),
+        "universal" | "lf" => Some(NewlineMode::None),
+        other => {
+            return Err(MonorubyErr::argumenterr(format!(
+                "unexpected value for newline option: {other}"
+            )));
+        }
+    })
 }
 
 /// Allocator for `IO` and its subclasses.
@@ -2148,12 +2114,13 @@ fn flush(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 pub(super) fn getline_args(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
-    kw_chomp_idx: usize,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
 ) -> Result<(Option<Vec<u8>>, Option<usize>, bool, SepSrc)> {
-    let (sep, limit_arg, src) = getline_sep_args(vm, globals, lfp.try_arg(0), lfp.try_arg(1))?;
+    let (sep, limit_arg, src) = getline_sep_args(vm, globals, arg0, arg1)?;
     let limit = getline_limit(vm, globals, limit_arg)?;
-    let chomp = lfp.try_arg(kw_chomp_idx).is_some_and(|v| v.as_bool());
+    let chomp = arg2.is_some_and(|v| v.as_bool());
     Ok((sep, limit, chomp, src))
 }
 
@@ -2834,9 +2801,15 @@ pub(crate) fn wait_fd_single(
 /// Shared body of `IO#gets` / `IO#readline`: read one line per the parsed
 /// arguments, update lineno / `$.` / `$_`, and return the tagged String
 /// (nil at EOF).
-fn gets_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
-    let (mut sep, limit, chomp, src) = getline_args(vm, globals, lfp, 2)?;
-    let self_ = lfp.self_val();
+fn gets_inner(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_: Value,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Value> {
+    let (mut sep, limit, chomp, src) = getline_args(vm, globals, arg0, arg1, arg2)?;
     let (ext, intl) = io_encodings(globals, self_);
     let complete_utf8 = matches!(ext, crate::value::Encoding::Utf8(_));
     let wide = line_split(globals, &mut sep, src, ext, intl)?;
@@ -2857,9 +2830,9 @@ fn gets_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Valu
     {
         return Ok(s);
     }
-    let line = blocking_io_region(vm, globals, lfp.self_val(), libc::POLLIN, |store| {
+    let line = blocking_io_region(vm, globals, self_, libc::POLLIN, |store| {
         getline_with(
-            lfp.self_val(),
+            self_,
             sep.as_deref(),
             limit,
             complete_utf8,
@@ -3037,8 +3010,17 @@ fn char_width_at(enc: crate::value::Encoding, bytes: &[u8]) -> usize {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/gets.html]
 #[monoruby_builtin]
-fn gets(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    gets_inner(vm, globals, lfp)
+fn gets(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw] chomp: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
+    gets_inner(vm, globals, lfp.self_val(), arg0, arg1, chomp)
 }
 
 ///
@@ -3052,8 +3034,17 @@ fn gets(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/readline.html]
 #[monoruby_builtin]
-fn readline(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let line = gets_inner(vm, globals, lfp)?;
+fn readline(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw] chomp: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
+    let line = gets_inner(vm, globals, lfp.self_val(), arg0, arg1, chomp)?;
     if line.is_nil() {
         return Err(MonorubyErr::eoferr(&globals.store, "end of file reached"));
     }
@@ -3280,8 +3271,15 @@ fn io_inspect(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePt
 }
 
 #[monoruby_builtin]
-fn read(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let length = match lfp.try_arg(0) {
+fn read(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    let length = match arg0 {
         Some(v) => {
             if v.is_nil() {
                 None
@@ -3300,7 +3298,7 @@ fn read(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     // Output buffer: its content is replaced with the read bytes, and it
     // becomes the return value. Frozen buffers raise even when there is
     // nothing to read (CRuby checks before reading).
-    let outbuf = match lfp.try_arg(1) {
+    let outbuf = match arg1 {
         // A #to_str-convertible object: the converted String becomes
         // the buffer (and the return value).
         Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
@@ -3422,12 +3420,23 @@ fn io_class_read(
     // `open_kw_hash` folds back into one Hash: a fresh one, held only by
     // a Rust local, while reading the options can warn (`Warning.warn`
     // runs Ruby). Root it on the temp stack for the whole read.
-    let opts = super::file::open_kw_hash(vm, globals, lfp)?;
+    // The keywords follow the path, `length` and `offset` slots.
+    let kws: [Option<Value>; super::file::OPEN_KW.len()] =
+        std::array::from_fn(|i| lfp.try_arg(3 + i));
+    let rest = lfp.try_arg(3 + super::file::OPEN_KW.len());
+    let opts = super::file::open_kw_hash(vm, globals, &kws, rest)?;
     let len = vm.temp_len();
     if let Some(h) = opts {
         vm.temp_push(h);
     }
-    let res = io_class_read_with(vm, globals, lfp, filename, opts.map(|h| h.as_hash()));
+    let res = io_class_read_with(
+        vm,
+        globals,
+        lfp.try_arg(1),
+        lfp.try_arg(2),
+        filename,
+        opts.map(|h| h.as_hash()),
+    );
     vm.temp_clear(len);
     res
 }
@@ -3436,7 +3445,8 @@ fn io_class_read(
 fn io_class_read_with(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
     filename: std::path::PathBuf,
     opts: Option<crate::value::Hashmap>,
 ) -> Result<Value> {
@@ -3444,7 +3454,7 @@ fn io_class_read_with(
     // CRuby validates the offset before the length, so
     // `IO.read(path, -1, -1)` reports the offset.
     // offset = arg2 (Integer); nil / absent => 0.
-    let offset = match lfp.try_arg(2) {
+    let offset = match arg2 {
         Some(v) if v.try_fixnum().is_some() => {
             let n = v.try_fixnum().unwrap();
             if n < 0 {
@@ -3455,7 +3465,7 @@ fn io_class_read_with(
         _ => 0,
     };
     // length = arg1 (Integer); nil / Hash / absent => whole file.
-    let length = match lfp.try_arg(1) {
+    let length = match arg1 {
         Some(v) if v.try_fixnum().is_some() => {
             let n = v.try_fixnum().unwrap();
             if n < 0 {
@@ -3568,11 +3578,14 @@ fn io_class_read_with(
 fn io_class_readlines(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    #[kw_rest] kw_rest: Option<Value>,
 ) -> Result<Value> {
-    let path = lfp
-        .arg(0)
+    let path = arg0
         .coerce_to_path_rstring(vm, globals)?
         .to_str()?
         .to_string();
@@ -3584,13 +3597,22 @@ fn io_class_readlines(
         // that counts is `$.` (#2263). No Ruby code runs between two
         // lines, so `$.` is set once at the end.
         let mut lineno = 0i64;
-        let result = class_each_line(vm, globals, lfp, path, "readlines", |_, _, line, counts| {
-            if counts {
-                lineno += 1;
-            }
-            ary.as_array().push(line);
-            Ok(())
-        });
+        let result = class_each_line(
+            vm,
+            globals,
+            arg1,
+            arg2,
+            kw_rest,
+            path,
+            "readlines",
+            |_, _, line, counts| {
+                if counts {
+                    lineno += 1;
+                }
+                ary.as_array().push(line);
+                Ok(())
+            },
+        );
         if lineno > 0 {
             globals.set_lineno(Value::integer(lineno));
         }
@@ -3606,19 +3628,17 @@ fn io_class_readlines(
 fn class_each_line(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    sep_arg: Option<Value>,
+    limit_arg: Option<Value>,
+    opts: Option<Value>,
     path: String,
     name: &str,
     mut on_line: impl FnMut(&mut Executor, &mut Globals, Value, bool) -> Result<()>,
 ) -> Result<()> {
     let (mut sep, limit, chomp, (mode, ext_obj, int_obj, bom), ecopts, sep_src) =
-        class_getline_args(vm, globals, lfp)?;
-    let universal = class_reads_universal_newline(
-        vm,
-        globals,
-        &mode,
-        lfp.try_arg(3).and_then(|v| v.try_hash_ty()),
-    )?;
+        class_getline_args(vm, globals, sep_arg, limit_arg, opts)?;
+    let universal =
+        class_reads_universal_newline(vm, globals, &mode, opts.and_then(|v| v.try_hash_ty()))?;
     if limit == Some(0) {
         return Err(MonorubyErr::argumenterr(format!(
             "invalid limit: 0 for {name}"
@@ -3733,7 +3753,9 @@ fn reject_unreadable_mode(path: impl AsRef<std::path::Path>, mode: &str) -> Resu
 fn class_getline_args(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
 ) -> Result<(
     Option<Vec<u8>>,
     Option<usize>,
@@ -3742,14 +3764,14 @@ fn class_getline_args(
     (i64, Option<Value>),
     SepSrc,
 )> {
-    let opts = lfp.try_arg(3).and_then(|v| v.try_hash_ty());
+    let opts = arg3.and_then(|v| v.try_hash_ty());
     let mut chomp = false;
     if let Some(h) = &opts
         && let Some(c) = h.get(Value::symbol(IdentId::get_id("chomp")), vm, globals)?
     {
         chomp = c.as_bool();
     }
-    let (sep, limit_arg, src) = getline_sep_args(vm, globals, lfp.try_arg(1), lfp.try_arg(2))?;
+    let (sep, limit_arg, src) = getline_sep_args(vm, globals, arg1, arg2)?;
     let limit = getline_limit(vm, globals, limit_arg)?;
     let open = class_read_opts(vm, globals, opts)?;
     let ecopts = class_read_ecopts(vm, globals, opts)?;
@@ -3819,7 +3841,9 @@ fn io_foreach(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePt
     class_each_line(
         vm,
         globals,
-        lfp,
+        lfp.try_arg(1),
+        lfp.try_arg(2),
+        lfp.try_arg(3),
         path,
         "foreach",
         |vm, globals, line, counts| {
@@ -4048,10 +4072,10 @@ fn io_pipe(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 fn popen_hash_arg(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
     idx: usize,
 ) -> Result<Option<Value>> {
-    let mut rest = lfp.arg(0).as_array();
+    let mut rest = arg0.as_array();
     let arg = rest[idx];
     if arg.try_hash_ty().is_some() {
         return Ok(Some(arg));
@@ -4074,28 +4098,40 @@ fn popen_hash_arg(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/s/popen.html]
 #[monoruby_builtin]
-fn io_popen(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    vm.with_temp_scope(|vm| popen_body(vm, globals, lfp))
+fn io_popen(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    vm.with_temp_scope(|vm| popen_body(vm, globals, lfp.self_val(), rest.as_val(), lfp.block()))
 }
 
 /// [`io_popen`]'s work, inside its temp scope: what this pushes on the
 /// temp stack stays rooted until the call returns.
-fn popen_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
+fn popen_body(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    arg0: Value,
+    block: Option<BlockHandler>,
+) -> Result<Value> {
     // CRuby's `rb_io_s_popen`: `IO.popen([env,] cmd [, mode] [, opts])`.
     // A trailing Hash is the options, then a leading one the environment.
     // Either may be an object that converts with `to_hash`
     // (`rb_check_hash_type`, #2139), as `ENV` itself does.
-    let mut args: Vec<Value> = lfp.arg(0).as_array().iter().copied().collect();
+    let mut args: Vec<Value> = arg0.as_array().iter().copied().collect();
     let mut opts: Option<Value> = None;
     if args.len() > 1
-        && let Some(h) = popen_hash_arg(vm, globals, lfp, args.len() - 1)?
+        && let Some(h) = popen_hash_arg(vm, globals, arg0, args.len() - 1)?
     {
         args.pop();
         opts = Some(h);
     }
     let mut env_hash: Option<Value> = None;
     if args.len() > 1
-        && let Some(h) = popen_hash_arg(vm, globals, lfp, 0)?
+        && let Some(h) = popen_hash_arg(vm, globals, arg0, 0)?
     {
         args.remove(0);
         env_hash = Some(h);
@@ -4216,7 +4252,7 @@ fn popen_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Valu
         && cmd_val.is_rstring().is_some_and(|s| s.as_bytes() == b"-");
     let (pid, reader, writer) = if fork {
         // `IO.popen("-")`: the environment and exec options do not apply.
-        match popen_fork(vm, globals, lfp, readable, writable)? {
+        match popen_fork(vm, globals, block, readable, writable)? {
             Some(child) => child,
             // The child: `nil`, or the block's run.
             None => return Ok(Value::nil()),
@@ -4297,7 +4333,7 @@ fn popen_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Valu
 
     // Instantiate as the receiver class (a subclass' popen yields the
     // subclass), and install the resolved encodings on the read end.
-    let class_id = lfp.self_val().as_class_id();
+    let class_id = self_val.as_class_id();
     let io_val = Value::new_io_with_class(IoInner::popen(pid, reader, writer), class_id);
     {
         store_io_encodings(globals, io_val, slot, int_enc);
@@ -4309,7 +4345,7 @@ fn popen_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Valu
         }
     }
 
-    if let Some(bh) = lfp.block() {
+    if let Some(bh) = block {
         // The IO lives only in `io_val` while a Ruby `to_proc` of the block
         // runs, while the block runs (it may drop its parameter) and while
         // the Process::Status construction below re-enters Ruby; so do the
@@ -4358,7 +4394,7 @@ fn popen_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Valu
 fn popen_fork(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    block: Option<BlockHandler>,
     readable: bool,
     writable: bool,
 ) -> Result<
@@ -4423,7 +4459,7 @@ fn popen_fork(
     }
     // `rb_io_synchronized(orig_stdout)`: the parent is reading.
     crate::rvalue::io::stdout_buf().set_sync(true);
-    let Some(bh) = lfp.block() else {
+    let Some(bh) = block else {
         return Ok(None);
     };
     let _ = vm
@@ -4712,10 +4748,17 @@ fn io_initialize_copy(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/reopen.html]
 #[monoruby_builtin]
-fn io_reopen(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let arg0 = lfp.arg(0);
+fn io_reopen(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    #[kw_rest] kw_rest: Option<Value>,
+) -> Result<Value> {
     let is_io = |v: Value| v.try_rvalue().is_some_and(|rv| rv.ty() == ObjTy::IO);
-    if lfp.try_arg(1).is_none() {
+    if arg1.is_none() {
         // IO form. A real IO argument is used as-is — CRuby's
         // rb_io_check_io short-circuits on T_FILE without calling
         // #to_io (the reopen spec pins this down). Other objects
@@ -4741,7 +4784,7 @@ fn io_reopen(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
             return io_reopen_io(globals, lfp.self_val(), conv);
         }
     }
-    io_reopen_path(vm, globals, lfp)
+    io_reopen_path(vm, globals, lfp.self_val(), arg0, arg1, kw_rest)
 }
 
 /// `IO#reopen(other_io)`: `dup2(2)` the other stream's fd onto the
@@ -4973,19 +5016,25 @@ fn fmode_modestr(
 /// state (`fptr->mode = fmode; fptr->encs = convconfig`); with neither,
 /// everything the receiver had — access mode, binmode, newline
 /// decorator, encodings, conversion options, `sync` — is kept.
-fn io_reopen_path(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
-    let mut self_ = lfp.self_val();
+fn io_reopen_path(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_: Value,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Value> {
     // The `**opts` Hash stays in its frame slot, so it is rooted across
     // the conversions below (`to_path`, the mode's `to_str` / `to_int`,
     // `flags:`'s `to_int`).
-    let kw_hash = lfp.try_arg(2).filter(|v| v.try_hash_ty().is_some());
+    let kw_hash = arg2.filter(|v| v.try_hash_ty().is_some());
     // `rb_scan_args`'s ":" hands `rb_io_reopen` nil for `**{}`, and
     // whether anything is extracted at all hangs on that nil.
     let kw = kw_hash.map(|h| h.as_hash()).filter(|h| !h.is_empty());
-    let pos_mode = lfp.try_arg(1).filter(|v| !v.is_nil());
+    let pos_mode = arg1.filter(|v| !v.is_nil());
     // `FilePathValue(fname)` runs before the mode and the options are
     // read.
-    let path = super::file::to_path_str(vm, globals, lfp.arg(0))?;
+    let path = super::file::to_path_str(vm, globals, arg0)?;
     let mode = if pos_mode.is_some() || kw.is_some() {
         Some(reopen_extract(vm, globals, pos_mode, kw)?)
     } else {
@@ -5175,8 +5224,12 @@ fn io_readlines(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw(chomp)] chomp_: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
 ) -> Result<Value> {
-    let (mut sep, limit, chomp, src) = getline_args(vm, globals, lfp, 2)?;
+    let (mut sep, limit, chomp, src) = getline_args(vm, globals, arg0, arg1, chomp_)?;
     if limit == Some(0) {
         return Err(MonorubyErr::argumenterr("invalid limit: 0 for readlines"));
     }
@@ -6217,8 +6270,14 @@ fn io_pwrite(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/i/sysread.html]
 #[monoruby_builtin]
-fn io_sysread(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let maxlen = lfp.arg(0).num2long(vm, globals)?;
+fn io_sysread(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    maxlen: i64,
+    arg1: Option<Value>,
+) -> Result<Value> {
     if maxlen < 0 {
         // `rb_io_sysread` has no check of its own: the message is the
         // buffer's (`io_setstrbuf` → `rb_str_new`).
@@ -6226,7 +6285,7 @@ fn io_sysread(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
             "negative string size (or size too big)",
         ));
     }
-    let buffer: Option<Value> = match lfp.try_arg(1) {
+    let buffer: Option<Value> = match arg1 {
         Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
         _ => None,
     };
@@ -6291,14 +6350,15 @@ fn io_readpartial(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    maxlen: i64,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let maxlen = lfp.arg(0).num2long(vm, globals)?;
     if maxlen < 0 {
         return Err(MonorubyErr::argumenterr(format!(
             "negative length {maxlen} given"
         )));
     }
-    let buffer: Option<Value> = match lfp.try_arg(1) {
+    let buffer: Option<Value> = match arg1 {
         Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
         _ => None,
     };
@@ -7110,7 +7170,7 @@ fn set_encoding(
     // and the next coercion runs Ruby again: root each answer on the
     // temp stack until the names have been resolved.
     let len = vm.temp_len();
-    let res = set_encoding_names(vm, globals, lfp);
+    let res = set_encoding_names(vm, globals, lfp.arg(0), lfp.try_arg(1));
     vm.temp_clear(len);
     let (names, de, takes_opts) = res?;
     let (ext, int) = (names.ext, names.int);
@@ -7161,11 +7221,12 @@ fn set_encoding(
 fn set_encoding_names(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0_val: Value,
+    arg1_opt: Option<Value>,
 ) -> Result<(EncNames, Value, bool)> {
-    let arg0 = coerce_enc_arg(vm, globals, lfp.arg(0))?;
+    let arg0 = coerce_enc_arg(vm, globals, arg0_val)?;
     vm.temp_push(arg0);
-    let arg1 = match lfp.try_arg(1) {
+    let arg1 = match arg1_opt {
         Some(a) if !a.is_nil() && a.try_hash_ty().is_none() => {
             let a = coerce_enc_arg(vm, globals, a)?;
             vm.temp_push(a);
@@ -7192,9 +7253,7 @@ fn set_encoding_names(
     let de = enc_default_external_obj(globals);
     let names = encoding_set_names(vm, globals, Some(arg0).filter(|v| !v.is_nil()), arg1, de)?;
     let takes_opts = arg0.is_str().is_some()
-        || lfp
-            .try_arg(1)
-            .is_some_and(|a| !a.is_nil() && a.try_hash_ty().is_none());
+        || arg1_opt.is_some_and(|a| !a.is_nil() && a.try_hash_ty().is_none());
     Ok((names, de, takes_opts))
 }
 
@@ -8172,16 +8231,32 @@ fn io_wait_priority(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/IO/s/copy_stream.html]
 #[monoruby_builtin]
-fn io_copy_stream(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    vm.with_temp_scope(|vm| copy_stream_body(vm, globals, lfp))
+fn io_copy_stream(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+) -> Result<Value> {
+    vm.with_temp_scope(|vm| copy_stream_body(vm, globals, arg0, arg1, arg2, arg3))
 }
 
 /// [`io_copy_stream`]'s work, inside its temp scope: what this pushes on
 /// the temp stack stays rooted until the copy is over.
-fn copy_stream_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
+fn copy_stream_body(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg0: Value,
+    arg1: Value,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+) -> Result<Value> {
     const CHUNK: usize = 16 * 1024;
 
-    let copy_length: Option<u64> = match lfp.try_arg(2) {
+    let copy_length: Option<u64> = match arg2 {
         Some(v) if !v.is_nil() => {
             let l = v.num2long(vm, globals)?;
             if l < 0 {
@@ -8191,7 +8266,7 @@ fn copy_stream_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Resul
         }
         _ => None,
     };
-    let src_offset: Option<u64> = match lfp.try_arg(3) {
+    let src_offset: Option<u64> = match arg3 {
         Some(v) if !v.is_nil() => {
             let o = v.num2long(vm, globals)?;
             if o < 0 {
@@ -8229,7 +8304,7 @@ fn copy_stream_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Resul
         }
         Ok(v)
     };
-    let src_v = to_io(vm, globals, lfp.arg(0))?;
+    let src_v = to_io(vm, globals, arg0)?;
     // A `to_io` can make a fresh IO that only `src_v` refers to, and Ruby
     // runs from here on (the destination's conversions, an object end's
     // `#write`) while the copy also parks the thread: root it.
@@ -8264,7 +8339,7 @@ fn copy_stream_body(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Resul
         Src::Obj(src_v, m)
     };
 
-    let dst_v = to_io(vm, globals, lfp.arg(1))?;
+    let dst_v = to_io(vm, globals, arg1)?;
     // Likewise for a destination `to_io` made.
     vm.temp_push(dst_v);
     let dst = if is_io(dst_v) {

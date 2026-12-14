@@ -15,10 +15,8 @@ pub(super) fn init(globals: &mut Globals) {
     // instead of degrading into a positional Hash.
     globals.define_builtin(
         METHOD_CLASS,
-        builtin("call", call, 0)
+        builtin_sig("call", CALL_SIG)
             .aliases(&["[]", "==="])
-            .rest()
-            .kw_rest()
             .inline(inline_gen2!(method_object_call)),
     );
     globals.define_builtin_func(METHOD_CLASS, "arity", arity, 0);
@@ -46,10 +44,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(UMETHOD_CLASS, "arity", uarity, 0);
     globals.define_builtin(UMETHOD_CLASS, builtin_sig("bind", BIND_SIG));
     // rest + kw_rest, like Method#call: keywords forward as keywords.
-    globals.define_builtin(
-        UMETHOD_CLASS,
-        builtin("bind_call", bind_call, 0).rest().kw_rest(),
-    );
+    globals.define_builtin(UMETHOD_CLASS, builtin_sig("bind_call", BIND_CALL_SIG));
     globals.define_builtin_func(UMETHOD_CLASS, "source_location", usource_location, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "name", uname, 0);
     globals.define_builtin_func(UMETHOD_CLASS, "original_name", uoriginal_name, 0);
@@ -158,14 +153,20 @@ fn umethod_eq(
 /// registered rest + kw_rest), as forwardable keyword arguments. An
 /// absent or empty Hash means "no keywords" (`m.call(**{})` behaves
 /// like `m.call`), matching Ruby call semantics.
-fn forwarded_kw(lfp: Lfp, slot: usize) -> Option<Hashmap> {
-    lfp.try_arg(slot)
-        .filter(|v| v.try_hash_ty().is_some_and(|h| !h.is_empty()))
+fn forwarded_kw(kw: Option<Value>) -> Option<Hashmap> {
+    kw.filter(|v| v.try_hash_ty().is_some_and(|h| !h.is_empty()))
         .map(Hashmap::new)
 }
 
 #[monoruby_builtin]
-fn call(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn call(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+    #[kw_rest] kw_rest: Option<Value>,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     let method = self_val.as_method();
     let func_id = method.func_id();
@@ -177,14 +178,14 @@ fn call(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
         // created is honored, and the real `target` method is never called
         // even if it later comes to exist.
         let mut args = vec![Value::symbol(target)];
-        args.extend(lfp.arg(0).as_array().iter().copied());
+        args.extend(rest.iter().copied());
         return vm.invoke_method_inner(
             globals,
             IdentId::METHOD_MISSING,
             receiver,
             &args,
             lfp.block(),
-            forwarded_kw(lfp, 1),
+            forwarded_kw(kw_rest),
         );
     }
 
@@ -194,9 +195,9 @@ fn call(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
         func_id,
         name,
         receiver,
-        &lfp.arg(0).as_array(),
+        &rest,
         lfp.block(),
-        forwarded_kw(lfp, 1),
+        forwarded_kw(kw_rest),
     )
 }
 
@@ -969,14 +970,20 @@ fn umethod_hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/UnboundMethod/i/bind_call.html]
 #[monoruby_builtin]
-fn bind_call(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn bind_call(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+    #[kw_rest] kw_rest: Option<Value>,
+) -> Result<Value> {
     let self_val = lfp.self_val();
     let method = self_val.as_umethod();
     // The rest Array is this frame's own: the arguments are passed on as
     // a slice of it, not copied out (sorbet-runtime's wrappers make this
     // the hottest builtin of a typed program).
-    let rest = lfp.arg(0).as_array();
-    let mut kw = forwarded_kw(lfp, 1);
+    let mut kw = forwarded_kw(kw_rest);
     let (receiver, args) = match rest.split_first() {
         Some((&receiver, args)) => (receiver, args),
         // Keywords alone are the receiver, a Hash, as for any method

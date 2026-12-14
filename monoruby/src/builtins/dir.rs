@@ -10,13 +10,7 @@ use super::*;
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_class_under_obj("Dir").id();
     globals.define_builtin(klass, builtin_sig("glob", GLOB_SIG).class_method());
-    globals.define_builtin(
-        klass,
-        builtin("[]", glob2, 0)
-            .rest()
-            .kw(&["base", "sort"])
-            .class_method(),
-    );
+    globals.define_builtin(klass, builtin_sig("[]", GLOB2_SIG).class_method());
     globals.define_builtin(klass, builtin_sig("home", HOME_SIG).class_method());
     globals.define_builtin(
         klass,
@@ -26,12 +20,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(klass, builtin_sig("exist?", EXIST_SIG).class_method());
     globals.define_builtin(klass, builtin_sig("mkdir", MKDIR_SIG).class_method());
     globals.define_builtin(klass, builtin_sig("entries", ENTRIES_SIG).class_method());
-    globals.define_builtin(
-        klass,
-        builtin("foreach", foreach, 1)
-            .kw(&["encoding"])
-            .class_method(),
-    );
+    globals.define_builtin(klass, builtin_sig("foreach", FOREACH_SIG).class_method());
     globals.define_builtin(
         klass,
         builtin_sig("rmdir", RMDIR_SIG)
@@ -179,8 +168,14 @@ fn read_dir_names(globals: &Globals, path: &RString) -> Result<Vec<Vec<u8>>> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/foreach.html]
 #[monoruby_builtin]
-fn foreach(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    let enc_val = lfp.try_arg(1);
+fn foreach(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Value,
+    #[kw(encoding)] enc_val: Option<Value>,
+) -> Result<Value> {
     // Without a block, return a (lazy, size-less) Enumerator that replays
     // `Dir.foreach(path)` when iterated — matching CRuby, which defers the
     // directory read (and any ENOENT) until enumeration.
@@ -197,9 +192,9 @@ fn foreach(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
             }
             None => None,
         };
-        return vm.generate_enumerator_with_kw(method, lfp.self_val(), vec![lfp.arg(0)], kw, pc);
+        return vm.generate_enumerator_with_kw(method, lfp.self_val(), vec![arg0], kw, pc);
     };
-    let path = lfp.arg(0).coerce_to_path_rstring(vm, globals)?;
+    let path = arg0.coerce_to_path_rstring(vm, globals)?;
     super::file::check_path_encoding(globals, &path)?;
     let enc_obj = entries_enc_obj(vm, globals, enc_val)?;
     let mut names: Vec<Vec<u8>> = vec![b".".to_vec(), b"..".to_vec()];
@@ -468,10 +463,17 @@ fn glob(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Dir/s/glob.html]
 #[monoruby_builtin]
-fn glob2(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let pat_val = lfp.arg(0).as_array();
+fn glob2(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] pat_val: Array,
+    #[kw(base)] base_: Option<Value>,
+    #[kw(sort)] sort_: Option<Value>,
+) -> Result<Value> {
     let flags = 0;
-    let base = if let Some(base) = lfp.try_arg(1)
+    let base = if let Some(base) = base_
         && !base.is_nil()
     {
         Some(
@@ -482,7 +484,7 @@ fn glob2(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     } else {
         None
     };
-    let sort = validate_sort(globals, lfp.try_arg(2))?;
+    let sort = validate_sort(globals, sort_)?;
 
     // `Dir[pat]` with a single argument behaves like `Dir.glob(pat)`
     // (single-String NUL message); with several it behaves like the

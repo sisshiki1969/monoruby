@@ -18,7 +18,7 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // "new")`): NoMethodError, not the allocator's TypeError (#2092).
     let integer_meta = globals.store.get_metaclass(INTEGER_CLASS).id();
     globals.add_empty_method(integer_meta, IdentId::NEW, Visibility::Undefined);
-    globals.define_builtin(INTEGER_CLASS, builtin("chr", chr, 0).max(1));
+    globals.define_builtin(INTEGER_CLASS, builtin_sig("chr", CHR_SIG));
     globals.define_builtin_func(INTEGER_CLASS, "hash", hash, 0);
     // `next` is a true alias of `succ`.
     globals.define_builtin(
@@ -161,11 +161,14 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin(INTEGER_CLASS, builtin_sig("pow", POW_SIG));
     // `floor` / `ceil` / `truncate` are Ruby (builtins/integer.rb): with
     // no digit count they are the receiver, and a count comes here.
-    globals.define_builtin(INTEGER_CLASS, builtin("__floor", int_floor, 1).private());
-    globals.define_builtin(INTEGER_CLASS, builtin("__ceil", int_ceil, 1).private());
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("__truncate", int_truncate, 1).private(),
+        builtin_sig("__floor", INT_FLOOR_SIG).private(),
+    );
+    globals.define_builtin(INTEGER_CLASS, builtin_sig("__ceil", INT_CEIL_SIG).private());
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin_sig("__truncate", INT_TRUNCATE_SIG).private(),
     );
     // Any keyword is taken (`kw_rest`): `int_round` returns the receiver
     // before it looks at them when no digit count is given. Not Ruby like
@@ -173,10 +176,7 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // framed, so the argument-less call is inlined here instead.
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin("round", int_round, 0)
-            .max(1)
-            .kw_rest()
-            .inline(inline_gen2!(integer_round)),
+        builtin_sig("round", INT_ROUND_SIG).inline(inline_gen2!(integer_round)),
     );
 }
 
@@ -206,7 +206,13 @@ fn hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<V
 
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/chr.html]
 #[monoruby_builtin]
-fn chr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn chr(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
     use crate::value::rvalue::{CodepointErr, Encoding, RStringInner};
     let self_ = lfp.self_val();
     // `rb_num_to_uint`: a Bignum never names a character, nor does a
@@ -214,9 +220,9 @@ fn chr(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     let Some(i) = self_.try_fixnum() else {
         return Err(MonorubyErr::rangeerr("bignum out of char range"));
     };
-    let code = u32::try_from(i)
-        .map_err(|_| MonorubyErr::char_out_of_range(&globals.store, self_))?;
-    let enc = if let Some(enc_val) = lfp.try_arg(0) {
+    let code =
+        u32::try_from(i).map_err(|_| MonorubyErr::char_out_of_range(&globals.store, self_))?;
+    let enc = if let Some(enc_val) = arg0 {
         // `rb_to_encoding`: an Encoding, a name, or anything `#to_str`
         // makes one of.
         super::super::encoding::value_to_encoding(vm, globals, enc_val)?
@@ -1600,8 +1606,8 @@ fn pow(
 // ---- Integer#floor, ceil, truncate, round ----
 
 /// Convert self to BigInt.
-fn self_to_bigint(lfp: Lfp) -> BigInt {
-    match lfp.self_val().unpack() {
+fn self_to_bigint(self_val: Value) -> BigInt {
+    match self_val.unpack() {
         RV::Fixnum(i) => BigInt::from(i),
         RV::BigInt(b) => b.clone(),
         _ => unreachable!(),
@@ -1618,8 +1624,8 @@ fn pow10(n: u32) -> BigInt {
 /// 2^62, so every quotient and product below stays inside `i128` and the
 /// BigInt arithmetic (a few hundred Ir and several allocations per call)
 /// is only needed for a Bignum receiver or a larger digit count.
-fn fixnum_and_pow10(lfp: Lfp, neg: u32) -> Option<(i128, i128)> {
-    let x = lfp.self_val().try_fixnum()?;
+fn fixnum_and_pow10(self_val: Value, neg: u32) -> Option<(i128, i128)> {
+    let x = self_val.try_fixnum()?;
     (neg <= 18).then(|| (x as i128, 10i128.pow(neg)))
 }
 
@@ -1630,21 +1636,22 @@ fn fixnum_and_pow10(lfp: Lfp, neg: u32) -> Option<(i128, i128)> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/floor.html]
 #[monoruby_builtin]
-fn int_floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ndigits = if let Some(d) = lfp.try_arg(0) {
-        d.num2long(vm, globals)?
-    } else {
-        return Ok(lfp.self_val());
-    };
+fn int_floor(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    ndigits: i64,
+) -> Result<Value> {
     if ndigits >= 0 {
         return Ok(lfp.self_val());
     }
     let neg = (-ndigits) as u32;
-    if let Some((x, d)) = fixnum_and_pow10(lfp, neg) {
+    if let Some((x, d)) = fixnum_and_pow10(lfp.self_val(), neg) {
         return Ok(Value::from_i128(x.div_euclid(d) * d));
     }
     let d = pow10(neg);
-    let val = self_to_bigint(lfp);
+    let val = self_to_bigint(lfp.self_val());
     // Ruby integer division floors toward negative infinity.
     let quot = num::integer::div_floor(val, d.clone());
     Ok(Value::bigint(quot * d))
@@ -1657,21 +1664,22 @@ fn int_floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/ceil.html]
 #[monoruby_builtin]
-fn int_ceil(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ndigits = if let Some(d) = lfp.try_arg(0) {
-        d.num2long(vm, globals)?
-    } else {
-        return Ok(lfp.self_val());
-    };
+fn int_ceil(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    ndigits: i64,
+) -> Result<Value> {
     if ndigits >= 0 {
         return Ok(lfp.self_val());
     }
     let neg = (-ndigits) as u32;
-    if let Some((x, d)) = fixnum_and_pow10(lfp, neg) {
+    if let Some((x, d)) = fixnum_and_pow10(lfp.self_val(), neg) {
         return Ok(Value::from_i128(-((-x).div_euclid(d)) * d));
     }
     let d = pow10(neg);
-    let val = self_to_bigint(lfp);
+    let val = self_to_bigint(lfp.self_val());
     let quot = num::integer::div_ceil(val, d.clone());
     Ok(Value::bigint(quot * d))
 }
@@ -1684,25 +1692,21 @@ fn int_ceil(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/truncate.html]
 #[monoruby_builtin]
 fn int_truncate(
-    vm: &mut Executor,
-    globals: &mut Globals,
+    _: &mut Executor,
+    _: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    ndigits: i64,
 ) -> Result<Value> {
-    let ndigits = if let Some(d) = lfp.try_arg(0) {
-        d.num2long(vm, globals)?
-    } else {
-        return Ok(lfp.self_val());
-    };
     if ndigits >= 0 {
         return Ok(lfp.self_val());
     }
     let neg = (-ndigits) as u32;
-    if let Some((x, d)) = fixnum_and_pow10(lfp, neg) {
+    if let Some((x, d)) = fixnum_and_pow10(lfp.self_val(), neg) {
         return Ok(Value::from_i128(x / d * d));
     }
     let d = pow10(neg);
-    let val = self_to_bigint(lfp);
+    let val = self_to_bigint(lfp.self_val());
     // Truncate toward zero.
     let (quot, _) = num::integer::div_rem(val, d.clone());
     Ok(Value::bigint(quot * d))
@@ -1715,12 +1719,19 @@ fn int_truncate(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Integer/i/round.html]
 #[monoruby_builtin]
-fn int_round(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn int_round(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    #[kw_rest] kw_rest: Option<Value>,
+) -> Result<Value> {
     // CRuby's `int_round`: without a digit count the receiver is the
     // answer and the keywords are not even looked at, so
     // `12.round(half: :even, ndigits: 1)` is 12 (#1956). With one, the
     // only keyword is `half:`.
-    let Some(ndigits) = lfp.try_arg(0) else {
+    let Some(ndigits) = arg0 else {
         return Ok(lfp.self_val());
     };
     let ndigits = ndigits.num2long(vm, globals)?;
@@ -1731,7 +1742,7 @@ fn int_round(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
         )));
     }
     let mut half = None;
-    if let Some(opts) = lfp.try_arg(1).and_then(|v| v.try_hash_ty()) {
+    if let Some(opts) = kw_rest.and_then(|v| v.try_hash_ty()) {
         let mut unknown = vec![];
         let mut mode = None;
         for (k, v) in opts.iter() {
@@ -1756,7 +1767,7 @@ fn int_round(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
         return Ok(lfp.self_val());
     }
     let neg = (-ndigits) as u32;
-    if let Some((x, d)) = fixnum_and_pow10(lfp, neg) {
+    if let Some((x, d)) = fixnum_and_pow10(lfp.self_val(), neg) {
         use crate::value::RoundHalf;
         let (quot, rem) = (x.abs() / d, x.abs() % d);
         let half_d = d / 2;
@@ -1771,7 +1782,7 @@ fn int_round(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
         return Ok(Value::from_i128(if x < 0 { -r } else { r }));
     }
     let d = pow10(neg);
-    let val = self_to_bigint(lfp);
+    let val = self_to_bigint(lfp.self_val());
     let is_neg = val < BigInt::ZERO;
     let abs_val = if is_neg { -&val } else { val };
     let (quot, rem) = num::integer::div_rem(abs_val, d.clone());

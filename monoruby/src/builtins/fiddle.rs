@@ -1295,16 +1295,18 @@ unsafe extern "C" fn closure_handler(
 fn fiddle_closure_new(
     _vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Value,
+    callable: Value,
 ) -> Result<Value> {
-    let codes_ary = lfp.arg(0).expect_array_ty(globals)?;
+    let codes_ary = arg0.expect_array_ty(globals)?;
     let arg_codes: Vec<i64> = codes_ary
         .iter()
         .map(|v| v.expect_integer(globals))
         .collect::<Result<_>>()?;
-    let ret_code = lfp.arg(1).expect_integer(globals)?;
-    let callable = lfp.arg(2);
+    let ret_code = arg1.expect_integer(globals)?;
     let arg_types = arg_codes
         .iter()
         .map(|&c| type_code_to_arg_ffi_type(c))
@@ -1398,7 +1400,10 @@ pub(super) fn init(globals: &mut Globals) {
     // Closures (C function pointers that call a Ruby callable).
     let object = globals.store.object_class();
     globals.define_class("ClosureHandle", object, fiddle);
-    globals.define_builtin_module_func(fiddle, "___closure_new", fiddle_closure_new, 3);
+    globals.define_builtin(
+        fiddle,
+        builtin_sig("___closure_new", FIDDLE_CLOSURE_NEW_SIG).module_function(),
+    );
     globals.define_builtin(
         fiddle,
         builtin_sig("___closure_addr", FIDDLE_CLOSURE_ADDR_SIG).module_function(),

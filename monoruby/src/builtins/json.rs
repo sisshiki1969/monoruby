@@ -107,9 +107,12 @@ fn setup_generator(
     globals.define_builtin_func(state, "array_nl", state_array_nl, 0);
     globals.define_builtin_func(state, "array_nl=", state_set_array_nl, 1);
     globals.define_builtin_func(state, "as_json", state_as_json, 0);
-    globals.define_builtin_func(state, "as_json=", state_set_as_json, 1);
+    globals.define_builtin(state, builtin_sig("as_json=", STATE_SET_AS_JSON_SIG));
     globals.define_builtin_func(state, "max_nesting", state_max_nesting, 0);
-    globals.define_builtin_func(state, "max_nesting=", state_set_max_nesting, 1);
+    globals.define_builtin(
+        state,
+        builtin_sig("max_nesting=", STATE_SET_MAX_NESTING_SIG),
+    );
     globals.define_builtin(
         state,
         builtin("script_safe", state_script_safe, 0).aliases(&[
@@ -133,18 +136,19 @@ fn setup_generator(
     globals.define_builtin_func(state, "ascii_only?", state_ascii_only, 0);
     globals.define_builtin_func(state, "ascii_only=", state_set_ascii_only, 1);
     globals.define_builtin_func(state, "depth", state_depth, 0);
-    globals.define_builtin_func(state, "depth=", state_set_depth, 1);
+    globals.define_builtin(state, builtin_sig("depth=", STATE_SET_DEPTH_SIG));
     globals.define_builtin_func(
         state,
         "buffer_initial_length",
         state_buffer_initial_length,
         0,
     );
-    globals.define_builtin_func(
+    globals.define_builtin(
         state,
-        "buffer_initial_length=",
-        state_set_buffer_initial_length,
-        1,
+        builtin_sig(
+            "buffer_initial_length=",
+            STATE_SET_BUFFER_INITIAL_LENGTH_SIG,
+        ),
     );
     globals.define_builtin(
         state,
@@ -2708,8 +2712,8 @@ fn state_configure(
 }
 
 /// A string field's reader: the frozen String, or a frozen empty one.
-fn state_string_field(globals: &Globals, lfp: Lfp, name: &str) -> Value {
-    match get_field(&globals.store, lfp.self_val(), name).filter(|v| v.as_bool()) {
+fn state_string_field(globals: &Globals, self_val: Value, name: &str) -> Value {
+    match get_field(&globals.store, self_val, name).filter(|v| v.as_bool()) {
         Some(v) => v,
         None => {
             let mut empty = utf8_string(b"");
@@ -2719,15 +2723,19 @@ fn state_string_field(globals: &Globals, lfp: Lfp, name: &str) -> Value {
     }
 }
 
-fn state_set_field(globals: &mut Globals, lfp: Lfp, name: &str, val: Value) -> Result<Value> {
-    let self_val = lfp.self_val();
+fn state_set_field(
+    globals: &mut Globals,
+    self_val: Value,
+    name: &str,
+    val: Value,
+) -> Result<Value> {
     check_frozen(globals, self_val)?;
     set_field(&mut globals.store, self_val, name, val)?;
     Ok(Value::nil())
 }
 
-fn state_flag(globals: &Globals, lfp: Lfp, name: &str) -> Value {
-    Value::bool(get_field(&globals.store, lfp.self_val(), name).is_some_and(|v| v.as_bool()))
+fn state_flag(globals: &Globals, self_val: Value, name: &str) -> Value {
+    Value::bool(get_field(&globals.store, self_val, name).is_some_and(|v| v.as_bool()))
 }
 
 macro_rules! state_string_accessor {
@@ -2739,7 +2747,7 @@ macro_rules! state_string_accessor {
             lfp: Lfp,
             _: BytecodePtr,
         ) -> Result<Value> {
-            Ok(state_string_field(globals, lfp, $ivar))
+            Ok(state_string_field(globals, lfp.self_val(), $ivar))
         }
 
         #[monoruby_builtin]
@@ -2751,7 +2759,7 @@ macro_rules! state_string_accessor {
         ) -> Result<Value> {
             check_frozen(globals, lfp.self_val())?;
             let val = string_config(globals, lfp.arg(0))?.unwrap_or(Value::bool(false));
-            state_set_field(globals, lfp, $ivar, val)
+            state_set_field(globals, lfp.self_val(), $ivar, val)
         }
     };
 }
@@ -2775,7 +2783,7 @@ macro_rules! state_flag_accessor {
             lfp: Lfp,
             _: BytecodePtr,
         ) -> Result<Value> {
-            Ok(state_flag(globals, lfp, $ivar))
+            Ok(state_flag(globals, lfp.self_val(), $ivar))
         }
 
         #[monoruby_builtin]
@@ -2786,7 +2794,7 @@ macro_rules! state_flag_accessor {
             _: BytecodePtr,
         ) -> Result<Value> {
             let val = Value::bool(lfp.arg(0).as_bool());
-            state_set_field(globals, lfp, $ivar, val)
+            state_set_field(globals, lfp.self_val(), $ivar, val)
         }
     };
 }
@@ -2818,10 +2826,11 @@ fn state_set_as_json(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     check_frozen(globals, lfp.self_val())?;
-    let proc = convert_to_proc(vm, globals, lfp.arg(0))?;
-    state_set_field(globals, lfp, ivar::AS_JSON, proc)
+    let proc = convert_to_proc(vm, globals, arg0)?;
+    state_set_field(globals, lfp.self_val(), ivar::AS_JSON, proc)
 }
 
 ///
@@ -2848,9 +2857,10 @@ fn state_set_max_nesting(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let val = Value::integer(long_config(lfp.arg(0)));
-    state_set_field(globals, lfp, ivar::MAX_NESTING, val)
+    let val = Value::integer(long_config(arg0));
+    state_set_field(globals, lfp.self_val(), ivar::MAX_NESTING, val)
 }
 
 ///
@@ -2887,9 +2897,10 @@ fn state_set_depth(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let val = Value::integer(long_config(lfp.arg(0)));
-    state_set_field(globals, lfp, ivar::DEPTH, val)
+    let val = Value::integer(long_config(arg0));
+    state_set_field(globals, lfp.self_val(), ivar::DEPTH, val)
 }
 
 ///
@@ -2916,12 +2927,13 @@ fn state_set_buffer_initial_length(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     check_frozen(globals, lfp.self_val())?;
-    if let Some(len) = buffer_initial_length_config(globals, lfp.arg(0))? {
+    if let Some(len) = buffer_initial_length_config(globals, arg0)? {
         state_set_field(
             globals,
-            lfp,
+            lfp.self_val(),
             ivar::BUFFER_INITIAL_LENGTH,
             Value::integer(len),
         )?;
@@ -2959,7 +2971,7 @@ fn state_allow_duplicate_key(
 fn to_json_with(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Option<Value>,
     obj: Value,
     func: Func,
 ) -> Result<Value> {
@@ -2967,7 +2979,7 @@ fn to_json_with(
         // `obj` may be a `to_s` nothing else holds, and the State one
         // made here.
         vm.temp_push(obj);
-        let opts = lfp.try_arg(0).unwrap_or_default();
+        let opts = arg0.unwrap_or_default();
         let config = if opts.is_nil() {
             // No State to read: generate with `state_init`'s config, as
             // json 3's `to_json` does. A State is still made (from this
@@ -2998,7 +3010,7 @@ fn object_to_json(
 ) -> Result<Value> {
     let s = vm.invoke_method_inner(globals, IdentId::TO_S, lfp.self_val(), &[], None, None)?;
     check_string(globals, s)?;
-    to_json_with(vm, globals, lfp, s, Func::String)
+    to_json_with(vm, globals, lfp.try_arg(0), s, Func::String)
 }
 
 #[monoruby_builtin]
@@ -3008,7 +3020,7 @@ fn hash_to_json(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    to_json_with(vm, globals, lfp, lfp.self_val(), Func::Object)
+    to_json_with(vm, globals, lfp.try_arg(0), lfp.self_val(), Func::Object)
 }
 
 #[monoruby_builtin]
@@ -3018,7 +3030,7 @@ fn array_to_json(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    to_json_with(vm, globals, lfp, lfp.self_val(), Func::Array)
+    to_json_with(vm, globals, lfp.try_arg(0), lfp.self_val(), Func::Array)
 }
 
 #[monoruby_builtin]
@@ -3028,7 +3040,7 @@ fn integer_to_json(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    to_json_with(vm, globals, lfp, lfp.self_val(), Func::Integer)
+    to_json_with(vm, globals, lfp.try_arg(0), lfp.self_val(), Func::Integer)
 }
 
 #[monoruby_builtin]
@@ -3038,7 +3050,7 @@ fn float_to_json(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    to_json_with(vm, globals, lfp, lfp.self_val(), Func::Float)
+    to_json_with(vm, globals, lfp.try_arg(0), lfp.self_val(), Func::Float)
 }
 
 #[monoruby_builtin]
@@ -3048,7 +3060,7 @@ fn string_to_json(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    to_json_with(vm, globals, lfp, lfp.self_val(), Func::String)
+    to_json_with(vm, globals, lfp.try_arg(0), lfp.self_val(), Func::String)
 }
 
 #[monoruby_builtin]

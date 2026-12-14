@@ -45,15 +45,13 @@ pub(super) fn init(globals: &mut Globals) {
     // `Process.method(:waitpid) == Process.method(:wait)` holds.
     globals.define_builtin(
         klass,
-        builtin("wait", process_wait, 0)
-            .max(2)
+        builtin_sig("wait", PROCESS_WAIT_SIG)
             .aliases(&["waitpid"])
             .module_function(),
     );
     globals.define_builtin(
         klass,
-        builtin("wait2", process_wait2, 0)
-            .max(2)
+        builtin_sig("wait2", PROCESS_WAIT2_SIG)
             .aliases(&["waitpid2"])
             .module_function(),
     );
@@ -169,9 +167,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_module_func(klass, "argv0", process_argv0, 0);
     globals.define_builtin(
         klass,
-        builtin("clock_getres", process_clock_getres, 1)
-            .max(2)
-            .module_function(),
+        builtin_sig("clock_getres", PROCESS_CLOCK_GETRES_SIG).module_function(),
     );
     globals.define_builtin_module_func(klass, "warmup", process_warmup, 0);
     globals.define_builtin(
@@ -989,10 +985,12 @@ fn process_groups_set(
 fn process_wait(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let Some((pid, status)) = do_waitpid(vm, globals, lfp)? else {
+    let Some((pid, status)) = do_waitpid(vm, globals, arg0, arg1)? else {
         // Nothing was reaped: `WNOHANG` with no child ready, or a fiber
         // scheduler's `#process_wait` answering nil. `$?` is forgotten,
         // as in CRuby's `proc_wait`.
@@ -1012,10 +1010,12 @@ fn process_wait(
 fn process_wait2(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
 ) -> Result<Value> {
-    let Some((pid, status)) = do_waitpid(vm, globals, lfp)? else {
+    let Some((pid, status)) = do_waitpid(vm, globals, arg0, arg1)? else {
         // Nothing was reaped; see `process_wait`.
         crate::scheduler::clear_last_status(vm);
         return Ok(Value::nil());
@@ -1027,13 +1027,18 @@ fn process_wait2(
     ]))
 }
 
-fn do_waitpid(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Option<(i32, Value)>> {
-    let pid = if let Some(arg) = lfp.try_arg(0) {
+fn do_waitpid(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+) -> Result<Option<(i32, Value)>> {
+    let pid = if let Some(arg) = arg0 {
         arg.num2long(vm, globals)? as i32
     } else {
         -1
     };
-    let flags = if let Some(arg) = lfp.try_arg(1).filter(|v| !v.is_nil()) {
+    let flags = if let Some(arg) = arg1.filter(|v| !v.is_nil()) {
         arg.num2long(vm, globals)? as i32
     } else {
         0
@@ -2044,10 +2049,12 @@ fn process_waitall(
 fn process_clock_getres(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    clock: Value,
+    arg1_: Option<Value>,
 ) -> Result<Value> {
-    let unit = match lfp.try_arg(1).filter(|v| !v.is_nil()) {
+    let unit = match arg1_.filter(|v| !v.is_nil()) {
         Some(arg1) => match arg1.try_symbol() {
             Some(id) => id,
             None => {
@@ -2059,7 +2066,6 @@ fn process_clock_getres(
         },
         None => IdentId::FLOAT_SECOND,
     };
-    let clock = lfp.arg(0);
     let ns: i64 = if let Some(sym) = clock.try_symbol() {
         match sym.get_name().as_str() {
             // Documented emulation clocks (resolution fixed by their
@@ -2116,7 +2122,7 @@ fn process_clock_getres(
         _ => {
             return Err(MonorubyErr::argumenterr(format!(
                 "unexpected unit: {}",
-                lfp.arg(1).to_s(&globals.store)
+                arg1_.unwrap().to_s(&globals.store)
             )));
         }
     })
