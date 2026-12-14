@@ -167,7 +167,7 @@ wrk -t2 -c16 -d5s http://127.0.0.1:9292/
 **[Open the puma page on its Threads tab](profiler/puma-hello.html#threads)**
 (370 KB), or read [its text report](profiler/puma-hello.txt).
 
-<iframe src="profiler/puma-hello.html#threads" title="monoruby profiler viewer: puma with three worker threads" loading="lazy" style="width: 100%; height: 1150px; border: 1px solid var(--table-border-color); border-radius: 6px;"></iframe>
+<iframe src="profiler/puma-hello.html#threads" title="monoruby profiler viewer: puma with three worker threads" loading="lazy" style="width: 100%; height: 1280px; border: 1px solid var(--table-border-color); border-radius: 6px;"></iframe>
 
 What it shows:
 

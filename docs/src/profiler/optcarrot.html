@@ -1400,7 +1400,7 @@ function setThread(no) {
 }
 // One row per thread: its samples in each bucket of the time line, as
 // their mix of tiers (running and waiting), drawn like the time line.
-const SW = { left: 170, right: 8, row: 18, gap: 4, axis: 18 };
+const SW = { left: 170, right: 8, row: 36, gap: 4, axis: 18 };
 function swimlanes(rows) {
   const per = new Map(THREADS.map((t) => [t[0], Array.from({ length: NB }, () => new Float64Array(NT))]));
   D.cpu.buckets.forEach((row, b) => {
