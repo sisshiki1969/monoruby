@@ -2731,7 +2731,23 @@ pub(crate) fn blocking_io_region<T>(
         } else {
             None
         };
+        // The only thread blocks in the operation itself (nothing parks
+        // it): when the fd is not ready, the profiler records the
+        // operation as a wait.
+        #[cfg(feature = "prof")]
+        let wait = if crate::prof::waits_on()
+            && !crate::scheduler::has_other_live_threads()
+            && !(events & libc::POLLIN != 0 && io.as_io_inner().has_buffered_data())
+            && !io.as_io_inner().is_closed()
+            && poll_single_fd(io, events, 0).is_ok_and(|r| r == 0)
+        {
+            crate::prof::wait_begin()
+        } else {
+            None
+        };
         let res = f(&globals.store);
+        #[cfg(feature = "prof")]
+        crate::prof::wait_end(wait, crate::prof::Wait::Io);
         // Restore the fd's blocking mode *before* parking: while this
         // thread is parked, other threads (or a spawned child) may
         // use the same fd and must see it in its original mode.
@@ -2782,9 +2798,15 @@ pub(crate) fn wait_fd_single(
             events,
             revents: 0,
         };
+        // The only thread waits here without parking: the profiler records
+        // it as a wait (the scheduler's park hooks do not see it).
+        #[cfg(feature = "prof")]
+        let wait = crate::prof::wait_begin();
         // SAFETY: `poll` accepts a pointer to an array of pollfd; we pass
         // exactly one element with length 1.
         let ret = unsafe { libc::poll(&mut pfd, 1, -1) };
+        #[cfg(feature = "prof")]
+        crate::prof::wait_end(wait, crate::prof::Wait::Io);
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {

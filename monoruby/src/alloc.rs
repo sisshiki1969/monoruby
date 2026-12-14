@@ -2764,7 +2764,7 @@ impl<T: GCBox> Allocator<T> {
     fn lazy_sweep_step(&mut self) {
         #[cfg(feature = "prof")]
         let _phase = crate::prof::phase(crate::prof::Phase::Gc);
-        let started = self.measure_time.then(std::time::Instant::now);
+        let started = self.sweep_clock();
         while self.free.is_none() && self.sweep_cursor < self.unswept.len() {
             let page = self.unswept[self.sweep_cursor];
             self.sweep_cursor += 1;
@@ -2789,7 +2789,7 @@ impl<T: GCBox> Allocator<T> {
         }
         #[cfg(feature = "prof")]
         let _phase = crate::prof::phase(crate::prof::Phase::Gc);
-        let started = self.measure_time.then(std::time::Instant::now);
+        let started = self.sweep_clock();
         while self.sweep_cursor < self.unswept.len() {
             let page = self.unswept[self.sweep_cursor];
             self.sweep_cursor += 1;
@@ -2815,7 +2815,9 @@ impl<T: GCBox> Allocator<T> {
         if self.salvage_pending.is_empty() {
             return;
         }
-        let started = self.measure_time.then(std::time::Instant::now);
+        #[cfg(feature = "prof")]
+        let _phase = crate::prof::phase(crate::prof::Phase::Gc);
+        let started = self.sweep_clock();
         while let Some(page) = self.salvage_pending.pop_front() {
             self.drop_pending_page(page);
             self.free_pages.push_back(page);
@@ -2854,13 +2856,28 @@ impl<T: GCBox> Allocator<T> {
         MALLOC_GC_THRESHOLD.fetch_min(next, Ordering::Relaxed);
     }
 
+    /// The start of a stretch of sweeping done outside the collection's
+    /// pause, when anyone counts it: `GC.measure_total_time`, or the
+    /// profiler.
+    fn sweep_clock(&self) -> Option<std::time::Instant> {
+        #[cfg(feature = "prof")]
+        let on = self.measure_time || crate::prof::counts_gc();
+        #[cfg(not(feature = "prof"))]
+        let on = self.measure_time;
+        on.then(std::time::Instant::now)
+    }
+
     /// Count a stretch of sweeping done outside the collection's pause
     /// as GC time, as CRuby counts its lazy sweep.
     fn account_sweep_time(&mut self, started: Option<std::time::Instant>) {
         if let Some(t) = started {
             let ns = t.elapsed().as_nanos() as u64;
-            self.gc_time_ns += ns;
-            self.sweep_time_ns += ns;
+            if self.measure_time {
+                self.gc_time_ns += ns;
+                self.sweep_time_ns += ns;
+            }
+            #[cfg(feature = "prof")]
+            crate::prof::on_lazy_sweep(ns);
         }
     }
 
