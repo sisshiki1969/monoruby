@@ -760,8 +760,7 @@ function viewOverview(root) {
   }
   if (D.objects) tiles.append(tile("Objects allocated", fmtCompact(D.objects.total), "counted exactly"));
   if (D.gc) {
-    const n = D.gc.kinds.reduce((a, k) => a + k.count, 0), ns = D.gc.kinds.reduce((a, k) => a + k.ns, 0);
-    tiles.append(tile("GC collections", fmtInt(n), fmtNs(ns) + " in all"));
+    tiles.append(tile("GC collections", fmtInt(gcCollections()), fmtNs(gcNs()) + " in all"));
   }
   if (D.jit) tiles.append(tile("JIT compiles", fmtInt(D.jit.compiles), fmtNs(D.jit.ns) + ", " + fmtBytes(D.jit.codeBytes) + " of code"));
   if (D.mallocTotals) tiles.append(tile("malloc calls", fmtCompact(D.mallocTotals.calls), fmtBytes(D.mallocTotals.bytes) + " requested"));
@@ -810,19 +809,29 @@ function viewOverview(root) {
   if (D.gc) grid.append(gcCard());
   root.append(grid);
 }
+// Collections (the lazy sweep's row counts stretches of sweeping, not
+// collections), and the GC time of the whole run, lazy sweep included.
+function gcCollections() {
+  return D.gc.kinds.reduce((a, k) => a + (k.lazy ? 0 : k.count), 0);
+}
+function gcNs() {
+  return D.gc.kinds.reduce((a, k) => a + k.ns, 0);
+}
 function gcCard() {
   const rows = D.gc.kinds.filter((k) => k.count);
+  const dash = (f) => (v) => Number.isNaN(v) ? "–" : f(v);
   return card("Garbage collection",
-    "Every collection of the whole run, timed. " + fmtInt(D.gc.pages) + " heap pages at exit, " + fmtInt(D.gc.live) +
+    "Every collection of the whole run, timed. The lazy sweep row is the sweeping done outside the pauses, page by page as the allocator needs cells; its count is stretches of sweeping. " +
+    fmtInt(D.gc.pages) + " heap pages at exit, " + fmtInt(D.gc.live) +
     " live objects after the last collection, " + fmtInt(D.gc.allocated) + " objects allocated in all.",
     makeTable("gc", [
       { label: "Kind", get: (r) => r.kind },
-      { label: "Collections", num: true, get: (r) => r.count, fmt: fmtInt },
+      { label: "Count", num: true, get: (r) => r.count, fmt: fmtInt, title: "collections; for the lazy sweep, stretches of sweeping" },
       { label: "Time", num: true, get: (r) => r.ns, fmt: fmtNs },
-      { label: "Mark", num: true, get: (r) => r.markNs, fmt: fmtNs },
+      { label: "Mark", num: true, get: (r) => r.lazy ? NaN : r.markNs, fmt: dash(fmtNs) },
       { label: "Sweep", num: true, get: (r) => r.ns - Math.min(r.ns, r.markNs), fmt: fmtNs },
-      { label: "Per collection", num: true, get: (r) => r.ns / r.count, fmt: fmtNs },
-      { label: "Marked per collection", num: true, get: (r) => r.marked / r.count, fmt: fmtInt, title: "objects found live" },
+      { label: "Per collection", num: true, get: (r) => r.ns / r.count, fmt: fmtNs, title: "for the lazy sweep, per stretch" },
+      { label: "Marked per collection", num: true, get: (r) => r.lazy ? NaN : r.marked / r.count, fmt: dash(fmtInt), title: "objects found live" },
     ], rows, { sort: 2 }));
 }
 
@@ -1174,6 +1183,12 @@ function viewNative(root) {
 //
 // JIT
 //
+// A unit's kind: a method, or a loop with the line it is at (a method's
+// loops are told apart by where they are).
+function unitKind(r) {
+  return r.loop ? (r.line ? "loop at line " + r.line : "loop") : "method";
+}
+
 function viewJit(root) {
   const J = D.jit;
   root.append(el("div", { class: "tiles" },
@@ -1187,11 +1202,11 @@ function viewJit(root) {
     const v = values("cpu");
     D.cpu.stacks.forEach((s, i) => { all += v[i]; if (s[2] >= 0) samples[s[2]] += v[i]; });
   }
-  const rows = J.units.map((u, i) => ({ i, f: u[0], c: u[1], loop: u[2], code: u[3], ns: u[4], failed: u[5], n: samples[i] }));
+  const rows = J.units.map((u, i) => ({ i, f: u[0], c: u[1], loop: u[2], code: u[3], ns: u[4], failed: u[5], line: u[6], n: samples[i] }));
   const cols = [
     { label: "Method", get: (r) => funcLabel(r.f), cell: (r) => funcNode(r.f) },
     { label: "Class of self", get: (r) => D.classes[r.c], wrap: true },
-    { label: "Kind", get: (r) => (r.loop ? "loop" : "method") + (r.failed ? " (abandoned)" : "") },
+    { label: "Kind", get: (r) => unitKind(r) + (r.failed ? " (abandoned)" : "") },
   ];
   if (PROFILES.cpu.on) {
     cols.push({ label: "Samples", num: true, get: (r) => r.n, fmt: fmtInt, title: "CPU samples whose PC was in the unit's code" },
@@ -1206,7 +1221,7 @@ function viewJit(root) {
   const again = new Map();
   for (const r of rows) {
     const key = r.f + "|" + r.c + "|" + r.loop;
-    const e = again.get(key) || { f: r.f, c: r.c, loop: r.loop, times: 0, ns: 0 };
+    const e = again.get(key) || { f: r.f, c: r.c, loop: r.loop, line: r.line, times: 0, ns: 0 };
     e.times++; e.ns += r.ns;
     again.set(key, e);
   }
@@ -1217,7 +1232,7 @@ function viewJit(root) {
     makeTable("again", [
       { label: "Method", get: (r) => funcLabel(r.f), cell: (r) => funcNode(r.f) },
       { label: "Class of self", get: (r) => D.classes[r.c], wrap: true },
-      { label: "Kind", get: (r) => r.loop ? "loop" : "method" },
+      { label: "Kind", get: unitKind },
       { label: "Times", num: true, get: (r) => r.times, fmt: fmtInt },
       { label: "Total time", num: true, get: (r) => r.ns, fmt: fmtNs },
     ], re, { sort: 4, empty: "Nothing was compiled twice." })));
@@ -1274,7 +1289,7 @@ function viewObjects(root) {
   if (state.thread !== null) note += " Thread " + threadLabel(state.thread) + " only.";
   root.append(el("div", { class: "tiles" },
     tile(ranged() ? "Objects allocated (estimate)" : "Objects allocated", fmtCompact(total), fmtInt(total)),
-    D.gc ? tile("GC collections", fmtInt(D.gc.kinds.reduce((a, k) => a + k.count, 0)), fmtNs(D.gc.kinds.reduce((a, k) => a + k.ns, 0)) + ", whole run") : null,
+    D.gc ? tile("GC collections", fmtInt(gcCollections()), fmtNs(gcNs()) + ", whole run") : null,
     D.gc ? tile("Live objects", fmtCompact(D.gc.live), "after the last collection") : null,
     D.gc ? tile("Heap pages", fmtInt(D.gc.pages), "at exit") : null));
   const byClass = new Map(), byFunc = new Map();
@@ -1618,6 +1633,7 @@ function init() {
     "MONORUBY_PROF=" + modes + (M.modes.cpu ? " · " + M.hz + " Hz, " + M.clock + " clock" : "") +
     (M.inline ? " · frameless-inlined callees shown as frames" : "");
   const warn = document.getElementById("warnings");
+  if (M.truncated) warn.append(el("div", { class: "warn", text: fmtInt(M.truncated) + " stacks had more than " + M.maxRuby + " Ruby frames: their oldest frames are cut, and they start at a \u201c[truncated: more callers]\u201d frame." }));
   if (M.dropped) warn.append(el("div", { class: "warn", text: fmtInt(M.dropped) + " samples were dropped: the sample buffer was full (raise MONORUBY_PROF_BUF_MB)." }));
   if (M.modes.cpu && M.modes.alloc) warn.append(el("div", { class: "warn", text: "Objects were counted in this run, which turns the JIT's inline allocation off: the CPU times are not representative. Profile cpu in a run of its own for timings." }));
   state.metric = metricKeys()[0] || null;

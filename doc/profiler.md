@@ -178,9 +178,9 @@ kinds are:
 |---|---|
 | waiting for the GVL | `Gvl::acquire`'s slow path and `Gvl::yield_now`, while another thread holds it |
 | blocking call without the GVL | `scheduler::without_gvl`: a syscall that blocks in the kernel (`flock`, `waitpid`, `getaddrinfo`) or a blocking extension call, which may also be computing |
-| sleep / Queue / Mutex / ConditionVariable | parked (`scheduler::park`) in `sleep`, `Thread.stop`, `Queue#pop`, `Mutex#lock`, `ConditionVariable#wait` |
+| sleep / Queue / Mutex / ConditionVariable | parked (`scheduler::park`) in `sleep`, `Thread.stop`, `Queue#pop`, `Mutex#lock`, `ConditionVariable#wait`; and the `nanosleep` of `sleep` when no other thread exists |
 | Thread#join / #value | parked in a join |
-| waiting for IO | parked until an fd is ready (`IO#read`, `IO.select`, `accept`) |
+| waiting for IO | parked until an fd is ready (`IO#read`, `IO.select`, `accept`); and, when no other thread exists, an IO operation on an fd that was not ready when it started (the operation itself blocks: the wait includes it) |
 
 The report's **waits** section has the waits by kind (count, total, mean
 and longest) and by method and call site, and `PREFIX.wait.folded` has
@@ -195,15 +195,21 @@ to its time. The page's *Waits* button takes them out again.
 
 Every compile (with or without `cpu`): count, loop compiles, abandoned
 compiles, total compile time and code size; the slowest compiles; and the
-`(method, self class)` pairs compiled more than once, with their total
-time — the recompiles.
+units compiled more than once, with their total time — the recompiles. A
+unit is a method or one of its loops for one class of self; a loop is
+named by the line it starts at (`[loop at line 4]`), so the loops of one
+method are told apart and only a loop compiled again is a recompile.
 
 ### `alloc` and GC
 
 Object allocations counted exactly by class, by allocating method (the
 newest Ruby frame when `RValue::pack` runs), and by both. Every collection
 is timed (with or without `alloc`): minor and major separately, mark and
-sweep, objects marked per collection.
+sweep, objects marked per collection. A collection leaves most of its
+sweep to be done lazily, page by page as the allocator needs cells (and the
+rest of it before the next collection marks); that sweeping is the `lazy`
+row, timed per stretch, so the GC total is the pauses plus the lazy sweep,
+as `GC.total_time` counts it.
 
 **`alloc` changes the code being measured.** The JIT's inline allocation
 (`emit_cell_acquire`) never calls into the runtime, so with `alloc` on it
@@ -319,6 +325,9 @@ then as `object+offset`.
 
 ## Limits
 
+- A record keeps at most 256 Ruby frames, the newest. A deeper stack is
+  cut: its root is a `[truncated: more callers]` frame, and the report
+  (and the page) says how many stacks were cut.
 - Frameless-inlined callees have no frame, so their time and allocations
   go to the method they were inlined into unless `MONORUBY_PROF_INLINE=1`
   is set. A method JIT unit that inlines callees shows up as one row in

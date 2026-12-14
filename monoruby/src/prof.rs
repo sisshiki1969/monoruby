@@ -480,7 +480,7 @@ fn note_stack() {
 //
 // Record layout:
 //   w0  has_site << 63 | kind << 56 | phase << 48 | native_len << 40
-//         | thread << 16 | ruby_len
+//         | thread << 16 | truncated << 15 | ruby_len
 //   w1  CPU: the PC; ALLOC: the ClassId; MALLOC: the size
 //   w2  when ([`now_ns`])
 //   ..  ruby_len FuncIds, newest frame first
@@ -496,6 +496,11 @@ const KIND_MALLOC: u64 = 3;
 const KIND_WAIT: u64 = 4;
 
 const MAX_RUBY: usize = 256;
+/// w0's bit for a Ruby stack cut at [`MAX_RUBY`] frames with callers left.
+const TRUNCATED_BIT: u64 = 1 << 15;
+/// The frame put at the root of a cut stack in place of its oldest
+/// frames: no `FuncId` is this large.
+const TRUNCATED_FRAME: u64 = u32::MAX as u64;
 const MAX_NATIVE: usize = 16;
 /// The words of a record before its stacks.
 const HEADER: usize = 3;
@@ -526,7 +531,15 @@ fn buf_init(words: usize) {
     BUF.store(p as *mut u64, Ordering::Release);
 }
 
-fn buf_push(kind: u64, phase: u8, w1: u64, ruby: &[u64], native: &[u64], site: Option<u64>) {
+fn buf_push(
+    kind: u64,
+    phase: u8,
+    w1: u64,
+    ruby: &[u64],
+    truncated: bool,
+    native: &[u64],
+    site: Option<u64>,
+) {
     let buf = BUF.load(Ordering::Acquire);
     if buf.is_null() {
         return;
@@ -548,6 +561,7 @@ fn buf_push(kind: u64, phase: u8, w1: u64, ruby: &[u64], native: &[u64], site: O
             | (phase as u64) << 48
             | (native.len() as u64) << 40
             | (thread as u64) << 16
+            | if truncated { TRUNCATED_BIT } else { 0 }
             | ruby.len() as u64;
         *p.add(1) = w1;
         *p.add(2) = now;
@@ -667,15 +681,16 @@ impl Reader {
 }
 
 ///
-/// The `FuncId`s of *exec*'s Ruby frames, newest first, into *out*.
+/// The `FuncId`s of *exec*'s Ruby frames, newest first, into *out*; and
+/// whether callers were left when *out* filled up (the stack is cut).
 ///
-fn walk_ruby(r: &mut Reader, exec: Option<ExecutorRef>, out: &mut [u64]) -> usize {
+fn walk_ruby(r: &mut Reader, exec: Option<ExecutorRef>, out: &mut [u64]) -> (usize, bool) {
     let exec = match exec {
         Some(exec) => exec.0.as_ptr() as usize,
-        None => return 0,
+        None => return (0, false),
     };
     let Some(mut cfp) = r.read(exec + executor::EXECUTOR_CFP as usize) else {
-        return 0;
+        return (0, false);
     };
     let mut n = 0;
     while cfp != 0 && n < out.len() {
@@ -690,10 +705,10 @@ fn walk_ruby(r: &mut Reader, exec: Option<ExecutorRef>, out: &mut [u64]) -> usiz
         n += 1;
         match r.read(cfp_addr) {
             Some(prev) => cfp = prev,
-            None => break,
+            None => return (n, false),
         }
     }
-    n
+    (n, n == out.len() && cfp != 0)
 }
 
 ///
@@ -783,14 +798,14 @@ fn take_sample(
     let mut native = [0u64; MAX_NATIVE];
     let exec = EXEC.try_with(|e| e.get()).unwrap_or(None);
     let phase = PHASE.try_with(|p| p.get()).unwrap_or(0);
-    let nr = walk_ruby(&mut ruby_reader, exec, &mut ruby);
+    let (nr, truncated) = walk_ruby(&mut ruby_reader, exec, &mut ruby);
     let nn = if fp != 0 && native_depth != 0 {
         let out = &mut native[..native_depth.min(MAX_NATIVE)];
         walk_native(&mut native_reader, fp, out, false).0
     } else {
         0
     };
-    buf_push(kind, phase, w1, &ruby[..nr], &native[..nn], site);
+    buf_push(kind, phase, w1, &ruby[..nr], truncated, &native[..nn], site);
 }
 
 #[inline(always)]
@@ -1035,6 +1050,12 @@ impl Wait {
     }
 }
 
+/// Whether waits are recorded (the wall-clock mode is sampling).
+#[inline]
+pub(crate) fn waits_on() -> bool {
+    WAITS_ON.load(Ordering::Relaxed)
+}
+
 ///
 /// The calling thread starts to wait. Returns when it started (`None`:
 /// nothing is recorded), for [`wait_end`].
@@ -1275,6 +1296,29 @@ pub(crate) fn on_gc(
     s.marked += marked as u64;
 }
 
+/// Sweeping done outside a collection's pause (the lazy sweep the
+/// allocator does page by page, and the rest of it a collection finishes
+/// before it marks): stretches and ns.
+static LAZY_SWEEPS: AtomicU64 = AtomicU64::new(0);
+static LAZY_SWEEP_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the profiler keeps GC times (the allocator then times its lazy
+/// sweep even when `GC.measure_total_time` is off).
+pub(crate) fn counts_gc() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+///
+/// The allocator swept for *ns* outside a collection's pause.
+///
+pub(crate) fn on_lazy_sweep(ns: u64) {
+    if !enabled() {
+        return;
+    }
+    LAZY_SWEEPS.fetch_add(1, Ordering::Relaxed);
+    LAZY_SWEEP_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
 //
 // malloc
 //
@@ -1377,11 +1421,31 @@ struct Unit {
     ranges: [(usize, usize); 2],
     func: FuncId,
     class: ClassId,
-    is_loop: bool,
+    /// A loop: its bytecode index and source line (`None`: a whole method).
+    loop_at: Option<(u32, u32)>,
     /// Compile time.
     ns: u64,
     /// The compile was abandoned (no code).
     failed: bool,
+}
+
+impl Unit {
+    /// The kind column of the text report.
+    fn kind(&self) -> &'static str {
+        if self.loop_at.is_some() {
+            "loop  "
+        } else {
+            "method"
+        }
+    }
+
+    /// Which of the method's loops a loop unit is (empty for a method).
+    fn loop_label(&self) -> String {
+        match self.loop_at {
+            Some((_, line)) => format!(" [loop at line {line}]"),
+            None => String::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1403,7 +1467,7 @@ static JIT: Mutex<Option<JitStat>> = Mutex::new(None);
 pub(crate) fn on_jit_unit(
     func: FuncId,
     class: ClassId,
-    is_loop: bool,
+    loop_at: Option<(u32, u32)>,
     elapsed: std::time::Duration,
     ranges: Option<[(usize, usize); 2]>,
 ) {
@@ -1414,7 +1478,7 @@ pub(crate) fn on_jit_unit(
     let s = g.get_or_insert_with(JitStat::default);
     s.compiles += 1;
     s.ns += elapsed.as_nanos() as u64;
-    if is_loop {
+    if loop_at.is_some() {
         s.loops += 1;
     }
     if ranges.is_none() {
@@ -1426,7 +1490,7 @@ pub(crate) fn on_jit_unit(
         ranges,
         func,
         class,
-        is_loop,
+        loop_at,
         ns: elapsed.as_nanos() as u64,
         failed: ranges == [(0, 0); 2],
     });
@@ -1557,6 +1621,10 @@ impl Inlines {
     ///
     fn frames(&self, r: &Record, names: &Names) -> (Vec<u64>, usize) {
         let mut frames: Vec<u64> = r.ruby.iter().copied().filter(|f| names.valid(*f)).collect();
+        // A cut stack keeps a mark at its root for the frames it lost.
+        if r.truncated {
+            frames.push(TRUNCATED_FRAME);
+        }
         if r.site != 0
             && let Some((chain, host)) = self.chain(r.site as usize)
             && frames.first() == Some(&(host.get() as u64))
@@ -1705,6 +1773,8 @@ struct Record<'a> {
     phase: u8,
     w1: u64,
     ruby: &'a [u64],
+    /// *ruby* is cut: the stack had more than [`MAX_RUBY`] frames.
+    truncated: bool,
     native: &'a [u64],
     /// [`site_of`] the sample (0: none, or not recorded).
     site: u64,
@@ -1730,7 +1800,7 @@ fn records() -> Vec<Record<'static>> {
     let mut i = 0;
     while i + HEADER <= words.len() {
         let h = words[i];
-        let nr = (h & 0xffff) as usize;
+        let nr = (h & (TRUNCATED_BIT - 1)) as usize;
         let thread = ((h >> 16) & 0xff_ffff) as u32;
         let nn = ((h >> 40) & 0xff) as usize;
         let kind = (h >> 56) & 0x7f;
@@ -1744,6 +1814,7 @@ fn records() -> Vec<Record<'static>> {
             phase: ((h >> 48) & 0xff) as u8,
             w1: words[i + 1],
             ruby: &words[st..st + nr],
+            truncated: h & TRUNCATED_BIT != 0,
             native: &words[st + nr..st + nr + nn],
             site: if ns == 1 { words[st + nr + nn] } else { 0 },
             thread,
@@ -1776,6 +1847,9 @@ impl Regions {
     }
 }
 
+/// How the root of a cut stack is shown.
+const TRUNCATED_NAME: &str = "[truncated: more callers]";
+
 struct Names<'a> {
     store: &'a Store,
     cache: HashMap<u32, String>,
@@ -1791,7 +1865,9 @@ impl<'a> Names<'a> {
         if let Some(s) = self.cache.get(&f) {
             return s.clone();
         }
-        let s = if f == 0 || (f as usize) >= self.store.func_len() {
+        let s = if f as u64 == TRUNCATED_FRAME {
+            TRUNCATED_NAME.to_string()
+        } else if f == 0 || (f as usize) >= self.store.func_len() {
             "<unknown>".to_string()
         } else {
             let fid = FuncId::new(f);
@@ -1818,6 +1894,9 @@ impl<'a> Names<'a> {
     /// *f*'s name and where it is defined (`path:line`, empty for a native
     /// method), for the viewer.
     fn parts(&self, f: u64) -> (String, String) {
+        if f == TRUNCATED_FRAME {
+            return (TRUNCATED_NAME.to_string(), String::new());
+        }
         if !self.valid(f) {
             return ("<unknown>".to_string(), String::new());
         }
@@ -2484,13 +2563,16 @@ pub(crate) fn finish(globals: &Globals) {
         .lock()
         .unwrap()
         .map(|(t, c)| (t.elapsed().as_secs_f64(), cpu_seconds() - c));
+    // The end of the time line: where sampling stopped, not where the
+    // report (which takes a while to build) reads the clock.
+    let end = now_ns();
     ALLOC_ON.store(false, Ordering::Relaxed);
     MALLOC_EVERY.store(0, Ordering::Relaxed);
     let _busy = BUSY.replace(true);
 
     let cfg = config();
     let mut out = String::new();
-    report(globals, cfg, clock, &mut out);
+    report(globals, cfg, clock, end, &mut out);
     match &cfg.out {
         Some(prefix) => {
             let path = format!("{prefix}.txt");
@@ -2660,7 +2742,7 @@ fn threads_report(
     }
 }
 
-fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut String) {
+fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, end: u64, out: &mut String) {
     use std::fmt::Write;
     let store = &globals.store;
     let records = records();
@@ -2694,7 +2776,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         View::new(
             records.iter().filter(|r| r.kind == KIND_CPU).count() as u64,
             t0,
-            now_ns().saturating_sub(t0),
+            end.saturating_sub(t0),
         )
     });
 
@@ -2724,6 +2806,13 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         let _ = writeln!(
             out,
             "WARNING: {dropped} samples dropped (sample buffer full; raise MONORUBY_PROF_BUF_MB)"
+        );
+    }
+    let truncated = records.iter().filter(|r| r.truncated).count();
+    if truncated != 0 {
+        let _ = writeln!(
+            out,
+            "NOTE: {truncated} records had more than {MAX_RUBY} Ruby frames; their oldest frames are cut and shown as {TRUNCATED_NAME}"
         );
     }
 
@@ -2963,12 +3052,13 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                 let unit = &jit.units[u];
                 let _ = writeln!(
                     out,
-                    "  {:>7} {:>5.1}%  {:>7}B  {} {} <{}>",
+                    "  {:>7} {:>5.1}%  {:>7}B  {} {}{} <{}>",
                     n,
                     pct(n, total),
                     unit.ranges[0].1 + unit.ranges[1].1,
-                    if unit.is_loop { "loop  " } else { "method" },
+                    unit.kind(),
                     names.func(unit.func.get() as u64),
+                    unit.loop_label(),
                     store.debug_class_name(unit.class)
                 );
             }
@@ -3173,13 +3263,15 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                 }
                 let _ = write!(
                     s,
-                    "[{},{},{},{},{},{}]",
+                    "[{},{},{},{},{},{},{}]",
                     view.func(u.func.get(), &names),
                     view.classes.get(&store.debug_class_name(u.class)),
-                    u.is_loop as u8,
+                    // 0: a method; a loop: its bytecode index + 1
+                    u.loop_at.map_or(0, |(i, _)| i as u64 + 1),
                     u.ranges[0].1 + u.ranges[1].1,
                     u.ns,
-                    u.failed as u8
+                    u.failed as u8,
+                    u.loop_at.map_or(0, |(_, line)| line)
                 );
             }
             s.push_str("]}");
@@ -3202,19 +3294,22 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         for u in by_time.into_iter().take(cfg.top) {
             let _ = writeln!(
                 out,
-                "  {:>9.3} ms {:>7}B  {} {} <{}>{}",
+                "  {:>9.3} ms {:>7}B  {} {}{} <{}>{}",
                 u.ns as f64 / 1e6,
                 u.ranges[0].1 + u.ranges[1].1,
-                if u.is_loop { "loop  " } else { "method" },
+                u.kind(),
                 names.func(u.func.get() as u64),
+                u.loop_label(),
                 store.debug_class_name(u.class),
                 if u.failed { "  (abandoned)" } else { "" }
             );
         }
-        let mut again: HashMap<(u32, u32, bool), (u64, u64)> = HashMap::default();
+        // A loop is told apart from the method's other loops by where it
+        // is; the line goes along for the label.
+        let mut again: HashMap<(u32, u32, Option<(u32, u32)>), (u64, u64)> = HashMap::default();
         for u in &jit.units {
             let e = again
-                .entry((u.func.get(), u.class.u32(), u.is_loop))
+                .entry((u.func.get(), u.class.u32(), u.loop_at))
                 .or_default();
             e.0 += 1;
             e.1 += u.ns;
@@ -3237,11 +3332,12 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
             for ((f, c, l), (n, ns)) in again.into_iter().take(cfg.top) {
                 let _ = writeln!(
                     out,
-                    "  {:>5} x {:>9.3} ms  {} {} <{}>",
+                    "  {:>5} x {:>9.3} ms  {} {}{} <{}>",
                     n,
                     ns as f64 / 1e6,
-                    if l { "loop  " } else { "method" },
+                    if l.is_some() { "loop  " } else { "method" },
                     names.func(f as u64),
+                    l.map_or(String::new(), |(_, line)| format!(" [loop at line {line}]")),
                     ClassId::from(c)
                         .map(|c| store.debug_class_name(c))
                         .unwrap_or_default()
@@ -3383,20 +3479,29 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
     }
     {
         let gc = *GC_STATS.lock().unwrap();
-        if gc[0].count + gc[1].count != 0 {
+        let lazy = (
+            LAZY_SWEEPS.load(Ordering::Relaxed),
+            LAZY_SWEEP_NS.load(Ordering::Relaxed),
+        );
+        if gc[0].count + gc[1].count != 0 || lazy.0 != 0 {
+            let pauses = gc[0].ns + gc[1].ns;
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "---- GC: {} collections, {:.3} ms ----",
+                "---- GC: {} collections, {:.3} ms ({:.3} ms in pauses, {:.3} ms of lazy sweep) ----",
                 gc[0].count + gc[1].count,
-                (gc[0].ns + gc[1].ns) as f64 / 1e6
+                (pauses + lazy.1) as f64 / 1e6,
+                pauses as f64 / 1e6,
+                lazy.1 as f64 / 1e6
             );
             table(
                 out,
                 "collections by kind",
                 &[
                     "Every collection, timed. time = mark + sweep; us/GC = time per collection;",
-                    "marked/GC = objects marked (found live) per collection.",
+                    "marked/GC = objects marked (found live) per collection. lazy: the sweeping",
+                    "done outside the pauses, page by page as the allocator needs cells (and",
+                    "the rest of it before the next collection); count = stretches of it.",
                 ],
                 &format!(
                     "  {:5} {:>7} {:>12} {:>12} {:>12} {:>10} {:>10}",
@@ -3418,6 +3523,19 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                     s.marked as f64 / s.count as f64
                 );
             }
+            if lazy.0 != 0 {
+                let _ = writeln!(
+                    out,
+                    "  {:5} {:>7} {:>12.3} {:>12} {:>12.3} {:>10.1} {:>10}",
+                    "lazy",
+                    lazy.0,
+                    lazy.1 as f64 / 1e6,
+                    "-",
+                    lazy.1 as f64 / 1e6,
+                    lazy.1 as f64 / 1e3 / lazy.0 as f64,
+                    "-"
+                );
+            }
             alloc::ALLOC.with(|a| {
                 let a = a.borrow();
                 if let Some(view) = &mut view {
@@ -3432,6 +3550,11 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
                             g.count, g.ns, g.mark_ns, g.marked
                         );
                     }
+                    let _ = write!(
+                        s,
+                        ",{{\"kind\":\"lazy sweep\",\"lazy\":true,\"count\":{},\"ns\":{},\"markNs\":0,\"marked\":0}}",
+                        lazy.0, lazy.1
+                    );
                     let _ = write!(
                         s,
                         "],\"pages\":{},\"live\":{},\"allocated\":{}}}",
@@ -3603,7 +3726,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, out: &mut 
         let (wall, cpu) = clock.unwrap_or_default();
         let _ = write!(
             meta,
-            ",\"monoruby\":\"{}\",\"target\":\"{}-{}\",\"epoch\":{},\"elapsed\":{:.6},\"wall\":{wall:.6},\"cpuTime\":{cpu:.6},\"modes\":{{\"cpu\":{},\"alloc\":{},\"malloc\":{}}},\"clock\":\"{}\",\"hz\":{},\"samples\":{},\"buckets\":{},\"span\":{:.6},\"msPerSample\":{:.6},\"waitTier\":{},\"inline\":{},\"inlineBodies\":{},\"dropped\":{dropped}}}",
+            ",\"monoruby\":\"{}\",\"target\":\"{}-{}\",\"epoch\":{},\"elapsed\":{:.6},\"wall\":{wall:.6},\"cpuTime\":{cpu:.6},\"modes\":{{\"cpu\":{},\"alloc\":{},\"malloc\":{}}},\"clock\":\"{}\",\"hz\":{},\"samples\":{},\"buckets\":{},\"span\":{:.6},\"msPerSample\":{:.6},\"waitTier\":{},\"inline\":{},\"inlineBodies\":{},\"dropped\":{dropped},\"truncated\":{truncated},\"maxRuby\":{MAX_RUBY}}}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::ARCH,
             std::env::consts::OS,
@@ -3805,13 +3928,22 @@ mod tests {
             Phase::Malloc as u8,
             48,
             &[3, 2, 1],
+            false,
             &[0x1000, 0x2000],
             None,
         );
         THREAD_NO.set(5);
-        buf_push(KIND_CPU, Phase::Run as u8, 0xdead, &[], &[], Some(0xbeef));
+        buf_push(
+            KIND_CPU,
+            Phase::Run as u8,
+            0xdead,
+            &[],
+            false,
+            &[],
+            Some(0xbeef),
+        );
         THREAD_NO.set(OTHER_THREAD - 1);
-        buf_push(KIND_ALLOC, Phase::Prof as u8, 7, &[9], &[], Some(0));
+        buf_push(KIND_ALLOC, Phase::Prof as u8, 7, &[9], true, &[], Some(0));
         THREAD_NO.set(OTHER_THREAD);
         let r = records();
         assert_eq!(before + 3, r.len());
@@ -3829,12 +3961,53 @@ mod tests {
         );
         let c = &r[before + 2];
         assert_eq!((KIND_ALLOC, 7, &[9][..], 0), (c.kind, c.w1, c.ruby, c.site));
+        assert_eq!(
+            [false, false, true],
+            [a.truncated, b.truncated, c.truncated]
+        );
         // the thread each was made on, and when
         assert_eq!(
             [OTHER_THREAD, 5, OTHER_THREAD - 1],
             [a.thread, b.thread, c.thread]
         );
         assert!(a.time != 0 && a.time <= b.time && b.time <= c.time);
+    }
+
+    /// A Ruby stack of exactly [`MAX_RUBY`] frames is whole; one more
+    /// frame and it is cut, which the walk says (#2505).
+    #[test]
+    fn a_ruby_stack_deeper_than_the_limit_is_marked_cut() {
+        // One block of words per frame: the cfp at CFP, its lfp slot below
+        // it, the lfp pointing at LFP, the meta (the FuncId) below that.
+        const W: usize = 8;
+        const CFP: usize = 4;
+        const LFP: usize = 7;
+        let lfp_slot = CFP - executor::CFP_LFP as usize / 8;
+        let meta_slot = LFP - executor::LFP_META as usize / 8;
+        assert!(lfp_slot != CFP && meta_slot != LFP && meta_slot != lfp_slot);
+        let walk = |depth: usize| {
+            let mut mem = vec![0u64; depth * W];
+            let base = mem.as_ptr() as u64;
+            let addr = |frame: usize, word: usize| base + ((frame * W + word) * 8) as u64;
+            // Frame 0 is the newest; each one's cfp points at its caller's.
+            for i in 0..depth {
+                mem[i * W + CFP] = if i + 1 < depth { addr(i + 1, CFP) } else { 0 };
+                mem[i * W + lfp_slot] = addr(i, LFP);
+                mem[i * W + meta_slot] = (i + 1) as u64;
+            }
+            let mut exec = vec![0u64; executor::EXECUTOR_CFP as usize / 8 + 1];
+            exec[executor::EXECUTOR_CFP as usize / 8] = addr(0, CFP);
+            let exec = ExecutorRef(NonNull::new(exec.as_mut_ptr() as *mut Executor).unwrap());
+            let mut out = [0u64; MAX_RUBY];
+            let (n, cut) = walk_ruby(&mut Reader::trusted(), Some(exec), &mut out);
+            assert_eq!(1, out[0]);
+            assert_eq!(n as u64, out[n - 1]);
+            (n, cut)
+        };
+        assert_eq!((3, false), walk(3));
+        assert_eq!((MAX_RUBY, false), walk(MAX_RUBY));
+        assert_eq!((MAX_RUBY, true), walk(MAX_RUBY + 1));
+        assert_eq!((MAX_RUBY, true), walk(MAX_RUBY + 40));
     }
 
     #[test]

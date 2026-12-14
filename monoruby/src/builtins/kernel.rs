@@ -4731,6 +4731,19 @@ fn sleep(
     Ok(Value::integer(now.elapsed().as_secs() as i64))
 }
 
+/// Run *f*, a `nanosleep` of the single-threaded `sleep`, as a wait the
+/// profiler records (it parks no thread, so the scheduler's hooks do not
+/// see it). `errno` is kept for the caller's `EINTR` check.
+#[inline(always)]
+fn sleep_waiting(f: impl FnOnce() -> libc::c_int) -> libc::c_int {
+    #[cfg(feature = "prof")]
+    let wait = crate::prof::wait_begin();
+    let r = f();
+    #[cfg(feature = "prof")]
+    crate::prof::wait_end(wait, crate::prof::Wait::Sleep);
+    r
+}
+
 /// The wait of `Kernel#sleep` outside a fiber scheduler: park the calling
 /// thread for `sec` seconds, or until it is woken when `sec` is `None`.
 /// Answers whether a wake-up ended it (`true`) or the time ran out
@@ -4795,7 +4808,7 @@ pub(crate) fn sleep_thread(
                 tv_nsec: remaining.subsec_nanos() as libc::c_long,
             };
             // SAFETY: plain POSIX nanosleep on a valid timespec.
-            let r = unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+            let r = sleep_waiting(|| unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) });
             if r == 0 {
                 break;
             }
@@ -4847,7 +4860,7 @@ pub(crate) fn sleep_thread(
                 tv_nsec: 0,
             };
             // SAFETY: plain POSIX nanosleep on a valid timespec.
-            let r = unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+            let r = sleep_waiting(|| unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) });
             if r != 0 {
                 if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                     // Not an interruption — nanosleep itself failed;

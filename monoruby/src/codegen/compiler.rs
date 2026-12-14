@@ -347,7 +347,7 @@ impl Codegen {
                     crate::prof::on_jit_unit(
                         globals.store[iseq_id].func_id(),
                         self_class,
-                        position.is_some(),
+                        prof_loop_at(globals, iseq_id, position),
                         elapsed,
                         Some([
                             (start0.as_ptr() as usize, span.0.1),
@@ -418,7 +418,7 @@ impl Codegen {
                     crate::prof::on_jit_unit(
                         globals.store[iseq_id].func_id(),
                         self_class,
-                        position.is_some(),
+                        prof_loop_at(globals, iseq_id, position),
                         now.elapsed(),
                         None,
                     );
@@ -1479,4 +1479,22 @@ mod tests {
             "#,
         );
     }
+}
+
+/// The loop a compilation unit starts at, for the profiler: its bytecode
+/// index and source line (`None`: a whole method).
+#[cfg(feature = "prof")]
+fn prof_loop_at(
+    globals: &Globals,
+    iseq_id: ISeqId,
+    position: Option<BytecodePtr>,
+) -> Option<(u32, u32)> {
+    let pc = position?;
+    let iseq = &globals.store[iseq_id];
+    let index = iseq.get_pc_index(Some(pc));
+    let line = iseq
+        .sourcemap
+        .get(index.to_usize())
+        .map_or(0, |loc| iseq.sourceinfo.get_line(loc));
+    Some((index.to_usize() as u32, line as u32))
 }
