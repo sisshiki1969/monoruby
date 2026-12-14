@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f98a2506.js";
+            window.path_to_searchindex_js = "searchindex-fa57bf8e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -1051,14 +1051,14 @@ width.</p>
 <li><strong>Drag over the first 300 ms of the time line.</strong> Every table and flame
 graph on the page is recomputed for just that part, and it is a different
 program from the steady state: optcarrot is building its lookup tables
-(<code>Array#transpose</code>, <code>PPU#setup_lut</code>), the JIT compiler takes 14% of the
-samples, and JIT code under a third instead of three quarters. A click,
+(<code>Array#transpose</code>) while its first frames run, the JIT compiler takes 14%
+of the samples, and JIT code under half instead of three quarters. A click,
 or <em>Whole run</em>, clears the selection.</li>
 <li><strong>Click <em>JIT compile</em> in the legend above the time line.</strong> The other
 tiers turn gray and the compiler’s share stands on the baseline, so the
-bursts of compiling are easy to find: most of them in the first 320 ms,
-and a tall one at about 450 ms. A second click brings the other tiers
-back.</li>
+bursts of compiling are easy to find: most of them in the first 230 ms,
+a tall one at about 740 ms, and one at the very end. A second click
+brings the other tiers back.</li>
 <li><strong><a href="profiler/optcarrot.html#flame">Flame graph</a>.</strong> Ruby frames are neutral;
 the colored frame under each stack is the tier the sample was counted in.
 <code>Optcarrot::PPU#render_pixel</code> is in italics and marked <code>[inlined]</code>: the JIT
@@ -1078,7 +1078,7 @@ once.</li>
 method, every collection timed, and <code>malloc</code> by Ruby method and by Rust
 call site.</li>
 </ul>
-<p>The page is one file with the run’s data in it (about 250 KB here, 80 KB of
+<p>The page is one file with the run’s data in it (about 210 KB here, 80 KB of
 it the viewer), so it needs no server and no network and can be attached to
 an issue or archived as it is. The same run’s text report is
 <a href="profiler/optcarrot.txt">optcarrot.txt</a>.</p>
@@ -1090,33 +1090,31 @@ normal run. For timings, profile <code>cpu</code> in a run of its own:</p>
 <pre><code class="language-sh">cd benchmark
 MONORUBY_PROF=cpu MONORUBY_PROF_OUT=aobench-cpu monoruby app_aobench.rb
 </code></pre>
-<p><strong><a href="profiler/aobench-cpu.html">Open the aobench page</a></strong> (110 KB), or read
+<p><strong><a href="profiler/aobench-cpu.html">Open the aobench page</a></strong> (100 KB), or read
 <a href="profiler/aobench-cpu.txt">its text report</a>, which starts like this (the
 lines of each table’s caption left out):</p>
-<pre><code class="language-text">---- CPU: 3051 samples, each Ruby thread's wall clock at 1000 Hz ----
-sampled run: 3.051 s wall, 3.048 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
+<pre><code class="language-text">---- CPU: 2163 samples, each Ruby thread's wall clock at 1000 Hz ----
+sampled run: 2.164 s wall, 2.163 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
   tier                                 samples       %
-  JIT code                                1925   63.1%
-  VM interpreter                             6    0.2%
-  JIT stubs / invokers / wrappers          132    4.3%
-  builtins / runtime (Rust, libc)          898   29.4%
-  GC                                        53    1.7%
-  JIT compile                               23    0.8%
-  malloc / free                             13    0.4%
-  outside Ruby (no Ruby frame)               1    0.0%
+  JIT code                                1364   63.1%
+  JIT stubs / invokers / wrappers          119    5.5%
+  builtins / runtime (Rust, libc)          624   28.8%
+  GC                                        33    1.5%
+  JIT compile                               15    0.7%
+  malloc / free                              8    0.4%
 
 methods by self time (top 30)
      self      %   total      %    jit    vm  stub native    gc  ...  method
-     1149  37.7%    1149  37.7%    956     0    70     91    32  ...  Sphere#intersect (app_aobench.rb:75)
-     1066  34.9%    2719  89.1%    541     0    18    493    13  ...  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
-      330  10.8%     330  10.8%    300     0    24      2     4  ...  Plane#intersect (app_aobench.rb:106)
-      232   7.6%     232   7.6%      3     0    12    217     0  ...  Kernel#rand (native)
+      810  37.4%     810  37.4%    659     0    72     62    16  ...  Sphere#intersect (app_aobench.rb:75)
+      776  35.9%    1956  90.4%    405     0    18    339    14  ...  block (2 levels) in Scene#ambient_occlusion (app_aobench.rb:205)
+      240  11.1%     240  11.1%    218     0    15      4     2  ...  Plane#intersect (app_aobench.rb:106)
+      171   7.9%     171   7.9%      1     0    11    159     0  ...  Kernel#rand (native)
 </code></pre>
 <p>Every sample is in exactly one tier, and a method’s self time is split by
-tier: <code>Sphere#intersect</code> spent 956 of its 1149 samples in its own compiled
-code, 91 in the runtime and 32 in the collector, which ran for the vectors
+tier: <code>Sphere#intersect</code> spent 659 of its 810 samples in its own compiled
+code, 62 in the runtime and 16 in the collector, which ran for the vectors
 it allocates. <code>Kernel#rand</code> is a native method and a frame of its own.</p>
 <h2 id="a-third-example-a-servers-threads"><a class="header" href="#a-third-example-a-servers-threads">A third example: a server’s threads</a></h2>
 <p>A program with threads is profiled the same way: every thread that runs
@@ -1134,7 +1132,7 @@ MONORUBY_PROF=cpu MONORUBY_PROF_OUT=puma-hello \
 wrk -t2 -c16 -d5s http://127.0.0.1:9292/
 </code></pre>
 <p><strong><a href="profiler/puma-hello.html#threads">Open the puma page on its Threads tab</a></strong>
-(370 KB), or read <a href="profiler/puma-hello.txt">its text report</a>.</p>
+(350 KB), or read <a href="profiler/puma-hello.txt">its text report</a>.</p>
 <iframe src="profiler/puma-hello.html#threads" title="monoruby profiler viewer: puma with three worker threads" loading="lazy" style="width: 100%; height: 1280px; border: 1px solid var(--table-border-color); border-radius: 6px;"></iframe>
 <p>What it shows:</p>
 <ul>
@@ -1142,8 +1140,8 @@ wrk -t2 -c16 -d5s http://127.0.0.1:9292/
 was doing in each part of the run: running (by tier, as in the time line)
 or waiting (by kind). The three workers (<code>puma srv tp 001</code> … <code>003</code>) and
 the reactor are purple most of the time: <em>waiting for the GVL</em>. Each
-worker ran for 1.1–1.2 s of the 5.2 s and waited for the GVL for
-2.9–3.0 s, more than twice as long; the reactor waited 3.6 s. Four busy
+worker ran for 1.0–1.2 s of the 5.0 s and waited for the GVL for
+2.9–3.0 s, more than twice as long; the reactor waited 3.4 s. Four busy
 threads share one GVL, so each spends most of its life waiting for its
 turn: the server is bound by the work done under the GVL, not by the
 number of threads.</li>
@@ -1210,9 +1208,9 @@ replacing them: <code>profile</code> (deopt sites and recompile reasons), <code>
 <code>deopt</code>, <code>gc-log</code> and <code>perf</code> — see
 <a href="#cargo-features">Development and Build Options</a>.</li>
 </ul>
-<p>The three example pages were written by monoruby 0.3.0 at commit <code>7893deb</code>
-(with this page’s viewer fixes) on x86-64 Linux, puma 8.1.4 for the third;
-the numbers in them are that machine’s.</p>
+<p>The three example pages were written by monoruby 0.3.0 at commit <code>710d99e</code>
+on x86-64 Linux, puma 8.1.4 for the third; the numbers in them are that
+machine’s.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="compatibility"><a class="header" href="#compatibility">Compatibility</a></h1>
 <p>monoruby aims at CRuby 4.0 compatibility, and measures it against
