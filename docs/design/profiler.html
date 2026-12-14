@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-09bc0f49.js";
+            window.path_to_searchindex_js = "../searchindex-f98a2506.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -208,8 +208,8 @@ change; measured with cachegrind it is within ±0.4% Ir of master
 <tr><td><code>MONORUBY_PROF</code></td><td>Comma list of <code>cpu</code>, <code>alloc</code>, <code>malloc</code>, or <code>all</code></td><td>(off)</td></tr>
 <tr><td><code>MONORUBY_PROF_CLOCK</code></td><td><code>wall</code>: every thread that runs Ruby, each on a high-resolution wall-clock timer of its own while it runs, and every wait (for the GVL, in a call without it, parked) recorded whole (<a href="#waits-the-wall-clock-mode">below</a>). <code>cpu</code>: CPU time, every thread that runs Ruby, each on its own CPU clock (one <code>CLOCK_THREAD_CPUTIME_ID</code> timer per thread), but only as fine as the kernel tick (often 4 ms, i.e. ~250 Hz); no waits</td><td><code>wall</code></td></tr>
 <tr><td><code>MONORUBY_PROF_HZ</code></td><td>Sampling rate</td><td>1000</td></tr>
-<tr><td><code>MONORUBY_PROF_ALLOC_EVERY</code></td><td>Record the whole stack of every N-th object allocation (the per-class / per-method counts are exact regardless)</td><td>64</td></tr>
-<tr><td><code>MONORUBY_PROF_MALLOC_EVERY</code></td><td>Record the stacks of every N-th <code>malloc</code></td><td>64</td></tr>
+<tr><td><code>MONORUBY_PROF_ALLOC_EVERY</code></td><td>Record the whole stack of one object allocation in N, picked at random in each run of N (the per-class / per-method counts are exact regardless)</td><td>64</td></tr>
+<tr><td><code>MONORUBY_PROF_MALLOC_EVERY</code></td><td>Record the stacks of one <code>malloc</code> in N, picked the same way</td><td>64</td></tr>
 <tr><td><code>MONORUBY_PROF_OUT</code></td><td>Write the report to <code>PREFIX.txt</code>, <a href="#the-viewer-prefixhtml">the viewer</a> to <code>PREFIX.html</code> and the stacks to <code>PREFIX.{cpu,alloc,malloc}.folded</code></td><td>stderr, nothing else</td></tr>
 <tr><td><code>MONORUBY_PROF_INLINE</code></td><td><code>1</code>: show frameless-inlined callees as frames of their own (see <a href="#frameless-inlined-callees-monoruby_prof_inline1">below</a>)</td><td>(off)</td></tr>
 <tr><td><code>MONORUBY_PROF_TOP</code></td><td>Rows per table</td><td>30</td></tr>
@@ -478,6 +478,21 @@ alone misses for LLVM’s <code>.llvm.*</code> local symbols), then with <code>b
 then as <code>object+offset</code>.</p>
 <h2 id="limits"><a class="header" href="#limits">Limits</a></h2>
 <ul>
+<li>The sampled stacks of objects and <code>malloc</code>s are one event in N, picked
+at random within each run of N events (a thread’s own sequence, with
+a fixed seed per thread). Taking every N-th instead would lock onto a
+program that repeats itself with a period sharing a factor with N — an
+A and a B allocated in turn, N = 2, and every sample is a B — however
+long it ran. Each sample stands for N events, so the estimates are
+unbiased, but they are estimates: a class with few allocations can be
+missed or over-counted by one sample’s N.</li>
+<li>A sample reads the interrupted thread’s frames directly on its own
+stack, the running fiber’s stack and the running executor; anything
+else (a frame captured on the heap, the native chain past the stack) is
+probed with <code>process_vm_readv</code>. Where that call is unavailable (some
+sandboxes answer <code>ENOSYS</code> or <code>EPERM</code>) those reads fail, the samples can
+show fewer Ruby frames or none (“outside Ruby”), and the report and the
+page say how many samples were affected.</li>
 <li>A record keeps at most 256 Ruby frames, the newest. A deeper stack is
 cut: its root is a <code>[truncated: more callers]</code> frame, and the report
 (and the page) says how many stacks were cut.</li>
