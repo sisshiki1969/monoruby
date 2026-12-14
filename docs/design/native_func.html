@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-71a7aad3.js";
+            window.path_to_searchindex_js = "../searchindex-f3d842c9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -215,11 +215,16 @@ order, converts what the type asks for, and passes them in:</p>
 <tr><td><code>#[rest] x: Array</code></td><td>rest</td><td><code>lfp.arg(n).as_array()</code></td></tr>
 <tr><td><code>#[kw] x: Option&lt;Value&gt;</code></td><td>keyword <code>x</code></td><td><code>lfp.try_arg(n)</code></td></tr>
 <tr><td><code>#[kw(name)] x: Option&lt;Value&gt;</code></td><td>keyword <code>name</code></td><td><code>lfp.try_arg(n)</code></td></tr>
+<tr><td><code>#[kw_rest] x: Option&lt;Value&gt;</code></td><td>keyword rest (<code>**kw</code>)</td><td><code>lfp.try_arg(n)</code></td></tr>
+<tr><td><code>#[variadic] x: &amp;[Value]</code></td><td>the positionals past the required ones, no rest Array</td><td><code>lfp.variadic_args()</code></td></tr>
 </tbody>
 </table>
 </div>
 <p>Required arguments come first, then optional ones, then at most one rest,
-then keywords, as in the slot layout. The macro also generates a constant
+then keywords, then at most one keyword rest, as in the slot layout.
+<code>#[variadic]</code> stands in place of the optional and rest ones and makes the
+body a variadic native (<code>BuiltinKind::Variadic</code>): the positionals sit in
+<code>VARIADIC_CAP</code> fixed slots, and its keywords and keyword rest after them. The macro also generates a constant
 <code>&lt;NAME&gt;_SIG</code> (a <code>BuiltinSig</code>) holding the body and the parameters these make
 up, and <code>builtin_sig</code> registers with it, so the parameters are written once:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -241,8 +246,7 @@ globals.define_builtin(klass, builtin_sig("xxx", XXX_SIG).class_method());
 <span class="boring">}</span></code></pre>
 <p>The conversions run before the body, in argument order. A conversion that
 has to run after something else (CRuby calls <code>to_str</code> on one argument only
-after checking another) stays in the body: declare that argument as <code>Value</code>.
-<code>.variadic()</code> and <code>.kw_rest()</code> bodies keep reading the frame themselves.</p>
+after checking another) stays in the body: declare that argument as <code>Value</code>.</p>
 
                     </main>
 
