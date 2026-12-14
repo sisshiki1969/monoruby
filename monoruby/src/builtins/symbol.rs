@@ -64,14 +64,8 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(SYMBOL_CLASS, builtin_sig("casecmp", SYM_CASECMP_SIG));
     globals.define_builtin(SYMBOL_CLASS, builtin_sig("casecmp?", SYM_CASECMP_P_SIG));
-    globals.define_builtin(
-        SYMBOL_CLASS,
-        builtin("start_with?", sym_start_with, 0).variadic(),
-    );
-    globals.define_builtin(
-        SYMBOL_CLASS,
-        builtin("end_with?", sym_end_with, 0).variadic(),
-    );
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("start_with?", SYM_START_WITH_SIG));
+    globals.define_builtin(SYMBOL_CLASS, builtin_sig("end_with?", SYM_END_WITH_SIG));
     // Symbol.new is undefined (raises NoMethodError). Insert the undef
     // tombstone directly: `Class#new` is now the Ruby trampoline defined
     // later by startup.rb, so there is no `new` to look up yet — but the
@@ -603,10 +597,10 @@ fn sym_start_with(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[variadic] prefixes: &[Value],
 ) -> Result<Value> {
     let inner = symbol_string_inner(lfp.self_val().as_symbol());
-    let args = lfp.variadic_args();
-    crate::builtins::string::string_start_with(vm, globals, &inner, Value::nil(), &args)
+    crate::builtins::string::string_start_with(vm, globals, &inner, Value::nil(), prefixes)
 }
 
 ///
@@ -624,10 +618,10 @@ fn sym_end_with(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[variadic] suffixes: &[Value],
 ) -> Result<Value> {
     let inner = symbol_string_inner(lfp.self_val().as_symbol());
-    let args = lfp.variadic_args();
-    crate::builtins::string::string_end_with(vm, globals, &inner, &args)
+    crate::builtins::string::string_end_with(vm, globals, &inner, suffixes)
 }
 
 ///

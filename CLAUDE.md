@@ -1025,7 +1025,9 @@ feature have been removed — backend selection is purely by `target_arch`.
    `lfp.arg(n)`: after the four standard parameters, `x: Value` (required),
    `x: i64` (required, through `num2long`), `x: Option<Value>` /
    `x: Option<i64>` (optional), `#[rest] x: Array`, `#[kw] x: Option<Value>`
-   (`#[kw(name)] x` for another keyword name). The macro then takes them
+   (`#[kw(name)] x` for another keyword name), `#[kw_rest] x: Option<Value>`
+   (`**kw`), `#[variadic] x: &[Value]` (a variadic native: the positionals
+   past the required ones, no rest Array). The macro then takes them
    out of the frame and generates `<NAME>_SIG`, so register with
    `builtin_sig("method_name", METHOD_NAME_SIG)` instead of spelling the
    arity again:

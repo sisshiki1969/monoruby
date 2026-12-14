@@ -18,6 +18,12 @@ enum ArgKind {
     /// `#[kw] x: Option<Value>`: a keyword parameter named like `x`
     /// (`#[kw(name)] x` for another name).
     Kw,
+    /// `#[kw_rest] x: Option<Value>`: the keyword rest parameter (`**kw`).
+    KwRest,
+    /// `#[variadic] x: &[Value]`: any number of positionals past the
+    /// required ones, in fixed slots with an overflow, so that a call
+    /// builds no rest Array (`BuiltinDef::variadic`).
+    Variadic,
 }
 
 struct DeclaredArg {
@@ -53,7 +59,10 @@ fn declared_args(ast: &mut ItemFn) -> Result<Vec<DeclaredArg>, syn::Error> {
         let mut kw_name = None;
         let mut bad_attr = None;
         pt.attrs.retain(|a| {
-            if a.path().is_ident("rest") || a.path().is_ident("kw") {
+            if ["rest", "kw", "kw_rest", "variadic"]
+                .iter()
+                .any(|m| a.path().is_ident(m))
+            {
                 marker = a.path().get_ident().map(|i| i.to_string());
                 // `#[kw(name)]`: the keyword's name, when it differs from
                 // the variable's.
@@ -80,11 +89,14 @@ fn declared_args(ast: &mut ItemFn) -> Result<Vec<DeclaredArg>, syn::Error> {
             (None, "Option<i64>") => ArgKind::OptionalI64,
             (Some("rest"), "Array") => ArgKind::Rest,
             (Some("kw"), "Option<Value>") => ArgKind::Kw,
+            (Some("kw_rest"), "Option<Value>") => ArgKind::KwRest,
+            (Some("variadic"), "&[Value]") => ArgKind::Variadic,
             _ => {
                 return Err(syn::Error::new_spanned(
                     &pt.ty,
                     "a declared builtin argument is `Value`, `i64`, `Option<Value>`, \
-                     `Option<i64>`, `#[rest] Array` or `#[kw] Option<Value>`",
+                     `Option<i64>`, `#[rest] Array`, `#[variadic] &[Value]`, \
+                     `#[kw] Option<Value>` or `#[kw_rest] Option<Value>`",
                 ));
             }
         };
@@ -113,13 +125,32 @@ fn declared_args_shim(
     let mut min = 0usize;
     let mut max = 0usize;
     let mut rest = false;
+    let mut variadic = false;
     let mut kw = vec![];
+    let mut kw_rest = false;
     for arg in args {
         let name = &arg.name;
         let positional_after = |what: &str| {
             syn::Error::new_spanned(name, format!("a positional argument cannot follow {what}"))
         };
-        let slot = max + rest as usize + kw.len();
+        if kw_rest {
+            return Err(syn::Error::new_spanned(
+                name,
+                "`#[kw_rest]` is the last argument",
+            ));
+        }
+        // A variadic body has `VARIADIC_CAP` positional slots and the
+        // overflow before its keywords.
+        let slot = if variadic {
+            let k = kw.len();
+            quote!(crate::executor::frame::VARIADIC_CAP + 1 + #k)
+        } else {
+            let k = max + rest as usize + kw.len();
+            quote!(#k)
+        };
+        if variadic && !matches!(arg.kind, ArgKind::Kw | ArgKind::KwRest) {
+            return Err(positional_after("`#[variadic]`"));
+        }
         match arg.kind {
             ArgKind::Required | ArgKind::RequiredI64 => {
                 if max != min {
@@ -149,12 +180,24 @@ fn declared_args_shim(
                 }
                 rest = true;
             }
+            ArgKind::Variadic => {
+                if max != min || rest || !kw.is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        name,
+                        "`#[variadic]` follows the required arguments alone",
+                    ));
+                }
+                variadic = true;
+            }
             ArgKind::Kw => kw.push(arg.kw_name.clone()),
+            ArgKind::KwRest => kw_rest = true,
         }
         lets.push(match arg.kind {
             ArgKind::Required => quote!(let #name = lfp.arg(#slot);),
             ArgKind::RequiredI64 => quote!(let #name = lfp.arg(#slot).num2long(vm, globals)?;),
-            ArgKind::Optional | ArgKind::Kw => quote!(let #name = lfp.try_arg(#slot);),
+            ArgKind::Optional | ArgKind::Kw | ArgKind::KwRest => {
+                quote!(let #name = lfp.try_arg(#slot);)
+            }
             ArgKind::OptionalI64 => quote!(
                 let #name = match lfp.try_arg(#slot) {
                     Some(v) => Some(v.num2long(vm, globals)?),
@@ -162,9 +205,19 @@ fn declared_args_shim(
                 };
             ),
             ArgKind::Rest => quote!(let #name = lfp.arg(#slot).as_array();),
+            ArgKind::Variadic => quote!(let #name = lfp.variadic_args();),
         });
-        names.push(name.clone());
+        names.push(if let ArgKind::Variadic = arg.kind {
+            quote!(&#name[#min..])
+        } else {
+            quote!(#name)
+        });
     }
+    let max = if variadic {
+        quote!(crate::executor::frame::VARIADIC_CAP)
+    } else {
+        quote!(#max)
+    };
     let shim = Ident::new(&format!("__{}_args", base_name), Span::call_site());
     let base = base_name.to_string();
     let sig_name = Ident::new(
@@ -192,8 +245,10 @@ fn declared_args_shim(
             address: #base_name,
             min: #min,
             max: #max,
-            rest: #rest,
+            rest: #rest || #variadic,
             kw: &[#(#kw),*],
+            kw_rest: #kw_rest,
+            variadic: #variadic,
         };
     };
     Ok((shim, tokens))
@@ -343,6 +398,51 @@ mod tests {
     }
 
     #[test]
+    fn variadic_and_kw_rest() {
+        let out = expand(parse_quote!(
+            fn probe(
+                vm: &mut Executor,
+                globals: &mut Globals,
+                lfp: Lfp,
+                pc: BytecodePtr,
+                a: Value,
+                #[variadic] more: &[Value],
+                #[kw] k: Option<Value>,
+                #[kw_rest] kr: Option<Value>,
+            ) -> Result<Value> {
+                Ok(a)
+            }
+        ));
+        let out = out.replace(' ', "");
+        for want in [
+            "leta=lfp.arg(0usize);",
+            "letmore=lfp.variadic_args();",
+            "letk=lfp.try_arg(crate::executor::frame::VARIADIC_CAP+1+0usize);",
+            "letkr=lfp.try_arg(crate::executor::frame::VARIADIC_CAP+1+1usize);",
+            "__probe(vm,globals,lfp,pc,a,&more[1usize..],k,kr)",
+            "max:crate::executor::frame::VARIADIC_CAP",
+            "kw_rest:true",
+            "variadic:true",
+        ] {
+            assert!(out.contains(want), "{want} in {out}");
+        }
+        let out = expand(parse_quote!(
+            fn probe(
+                vm: &mut Executor,
+                globals: &mut Globals,
+                lfp: Lfp,
+                pc: BytecodePtr,
+                a: Option<Value>,
+                #[kw_rest] kr: Option<Value>,
+            ) -> Result<Value> {
+                Ok(a)
+            }
+        ));
+        let out = out.replace(' ', "");
+        assert!(out.contains("letkr=lfp.try_arg(1usize);"), "{out}");
+    }
+
+    #[test]
     fn wrong_declarations() {
         for (f, msg) in [
             (
@@ -402,6 +502,41 @@ mod tests {
                     }
                 ),
                 "comes once, before any",
+            ),
+            (
+                parse_quote!(
+                    fn f(
+                        vm: V,
+                        globals: G,
+                        lfp: L,
+                        pc: P,
+                        #[kw_rest] x: Option<Value>,
+                        #[kw] y: Option<Value>,
+                    ) -> R {
+                    }
+                ),
+                "is the last argument",
+            ),
+            (
+                parse_quote!(
+                    fn f(vm: V, globals: G, lfp: L, pc: P, #[variadic] x: &[Value], y: Value) -> R {
+                    }
+                ),
+                "cannot follow `#[variadic]`",
+            ),
+            (
+                parse_quote!(
+                    fn f(
+                        vm: V,
+                        globals: G,
+                        lfp: L,
+                        pc: P,
+                        x: Option<Value>,
+                        #[variadic] y: &[Value],
+                    ) -> R {
+                    }
+                ),
+                "follows the required arguments alone",
             ),
         ] {
             let out = error_of(f);

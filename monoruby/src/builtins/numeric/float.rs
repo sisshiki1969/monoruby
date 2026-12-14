@@ -121,9 +121,12 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // `floor` / `ceil` / `truncate` are Ruby (builtins/float.rb): with no
     // digit count they are `__to_i` and a comparison, which the JIT
     // compiles in line; a count comes here.
-    globals.define_builtin(FLOAT_CLASS, builtin("__floor", floor, 1).private());
-    globals.define_builtin(FLOAT_CLASS, builtin("__ceil", ceil, 1).private());
-    globals.define_builtin(FLOAT_CLASS, builtin("__truncate", truncate, 1).private());
+    globals.define_builtin(FLOAT_CLASS, builtin_sig("__floor", FLOOR_SIG).private());
+    globals.define_builtin(FLOAT_CLASS, builtin_sig("__ceil", CEIL_SIG).private());
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin_sig("__truncate", TRUNCATE_SIG).private(),
+    );
     // `round` is Ruby too: a digit count or `half:` comes here as
     // (ndigits, half), 0 and nil when not given.
     globals.define_builtin(FLOAT_CLASS, builtin("__round", round, 2).private());
@@ -912,12 +915,13 @@ fn ceil_ndigits(f: f64, ndigits: i64) -> f64 {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Float/i/floor.html]
 #[monoruby_builtin]
-fn floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ndigits = if let Some(d) = lfp.try_arg(0) {
-        d.num2long(vm, globals)?
-    } else {
-        0
-    };
+fn floor(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    ndigits: i64,
+) -> Result<Value> {
     let f = lfp.self_val().try_float().unwrap();
     if f.is_nan() || f.is_infinite() {
         if ndigits > 0 {
@@ -949,12 +953,13 @@ fn floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Float/i/ceil.html]
 #[monoruby_builtin]
-fn ceil(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ndigits = if let Some(d) = lfp.try_arg(0) {
-        d.num2long(vm, globals)?
-    } else {
-        0
-    };
+fn ceil(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    ndigits: i64,
+) -> Result<Value> {
     let f = lfp.self_val().try_float().unwrap();
     if f.is_nan() || f.is_infinite() {
         if ndigits > 0 {
@@ -986,12 +991,13 @@ fn ceil(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Float/i/truncate.html]
 #[monoruby_builtin]
-fn truncate(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let ndigits = if let Some(d) = lfp.try_arg(0) {
-        d.num2long(vm, globals)?
-    } else {
-        0
-    };
+fn truncate(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    ndigits: i64,
+) -> Result<Value> {
     let f = lfp.self_val().try_float().unwrap();
     if f.is_nan() || f.is_infinite() {
         if ndigits > 0 {

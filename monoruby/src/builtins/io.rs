@@ -12,10 +12,7 @@ pub(super) fn init(globals: &mut Globals) {
     // dispatch `initialize`, as Class#new does it.
     globals.define_builtin(
         IO_CLASS,
-        builtin("initialize", io_initialize, 1)
-            .max(2)
-            .kw_rest()
-            .private(),
+        builtin_sig("initialize", IO_INITIALIZE_SIG).private(),
     );
     globals.store[IO_CLASS].set_alloc_func(io_alloc_func);
     globals.define_builtin(IO_CLASS, builtin_sig("<<", SHL_SIG));
@@ -209,9 +206,12 @@ fn io_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    fd: Value,
+    mode: Option<Value>,
+    #[kw_rest] kw_rest: Option<Value>,
 ) -> Result<Value> {
-    let kw = lfp.try_arg(2).and_then(|v| v.try_hash_ty());
-    io_init_from_fd(vm, globals, lfp.self_val(), lfp.arg(0), lfp.try_arg(1), kw)?;
+    let kw = kw_rest.and_then(|v| v.try_hash_ty());
+    io_init_from_fd(vm, globals, lfp.self_val(), fd, mode, kw)?;
     Ok(lfp.self_val())
 }
 

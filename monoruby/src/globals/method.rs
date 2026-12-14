@@ -98,6 +98,8 @@ pub(crate) struct BuiltinSig {
     pub max: usize,
     pub rest: bool,
     pub kw: &'static [&'static str],
+    pub kw_rest: bool,
+    pub variadic: bool,
 }
 
 ///
@@ -106,12 +108,14 @@ pub(crate) struct BuiltinSig {
 /// arguments; the [`BuiltinDef`] methods change the rest.
 ///
 pub(crate) fn builtin_sig(name: &str, sig: BuiltinSig) -> BuiltinDef<'_> {
-    BuiltinDef {
+    let def = BuiltinDef {
         max: sig.max,
         rest: sig.rest,
         kw: sig.kw,
+        kw_rest: sig.kw_rest,
         ..builtin(name, sig.address, sig.min)
-    }
+    };
+    if sig.variadic { def.variadic() } else { def }
 }
 
 impl<'a> BuiltinDef<'a> {

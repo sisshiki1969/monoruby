@@ -23,8 +23,14 @@ use super::*;
 mod fpconv;
 
 pub(super) fn init(globals: &mut Globals) {
-    globals.define_builtin_class_func(STRING_CLASS, "__json_setup_parser", setup_parser, 2);
-    globals.define_builtin_class_func(STRING_CLASS, "__json_setup_generator", setup_generator, 2);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("__json_setup_parser", SETUP_PARSER_SIG).class_method(),
+    );
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("__json_setup_generator", SETUP_GENERATOR_SIG).class_method(),
+    );
 }
 
 /// `JSON::Ext::Generator::State`, once `json/ext/generator` is loaded,
@@ -41,11 +47,13 @@ fn expect_module(globals: &Globals, v: Value) -> Result<Module> {
 fn setup_parser(
     _: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    config: Value,
+    parser: Value,
 ) -> Result<Value> {
-    let config = expect_module(globals, lfp.arg(0))?.id();
-    let parser = expect_module(globals, lfp.arg(1))?.id();
+    let config = expect_module(globals, config)?.id();
+    let parser = expect_module(globals, parser)?.id();
     globals.define_builtin(
         config,
         builtin_sig("initialize", PARSER_CONFIG_INITIALIZE_SIG).private(),
@@ -65,11 +73,13 @@ fn setup_parser(
 fn setup_generator(
     _: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    state: Value,
+    methods: Value,
 ) -> Result<Value> {
-    let state = expect_module(globals, lfp.arg(0))?.id();
-    let methods = expect_module(globals, lfp.arg(1))?.id();
+    let state = expect_module(globals, state)?.id();
+    let methods = expect_module(globals, methods)?.id();
     STATE_CLASS.set(Some(state));
     FRAGMENT_CLASS.set(json_constant(globals, "Fragment").map(|m| m.id()));
 
@@ -77,7 +87,10 @@ fn setup_generator(
         state,
         builtin_sig("from_state", STATE_S_FROM_STATE_SIG).class_method(),
     );
-    globals.define_builtin_class_func(state, "generate", state_s_generate, 3);
+    globals.define_builtin(
+        state,
+        builtin_sig("generate", STATE_S_GENERATE_SIG).class_method(),
+    );
     globals.define_builtin(
         state,
         builtin_sig("_configure", STATE_CONFIGURE_SIG).private(),
@@ -2636,19 +2649,15 @@ fn state_s_from_state(
 fn state_s_generate(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    obj: Value,
+    opts: Value,
+    io: Value,
 ) -> Result<Value> {
     let mut config = GenConfig::default();
-    config.configure(vm, globals, lfp.arg(1))?;
-    partial_generate(
-        vm,
-        globals,
-        config,
-        lfp.arg(0),
-        Func::Any,
-        io_arg(lfp.try_arg(2)),
-    )
+    config.configure(vm, globals, opts)?;
+    partial_generate(vm, globals, config, obj, Func::Any, io_arg(Some(io)))
 }
 
 ///

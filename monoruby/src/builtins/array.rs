@@ -69,7 +69,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("dup", dup, 0).inline(inline_gen2!(array_dup_inline)),
     );
     // `count` is Ruby (builtins/array.rb); `count(item)` comes here.
-    globals.define_builtin(ARRAY_CLASS, builtin("__count_eq", count, 1).private());
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("__count_eq", COUNT_SIG).private());
     globals.define_builtin(
         ARRAY_CLASS,
         builtin("empty?", empty, 0).inline(inline_gen2!(array_empty)),
@@ -155,8 +155,8 @@ pub(super) fn init(globals: &mut Globals) {
     // `first` / `last` are Ruby (builtins/array.rb), as in CRuby's
     // array.rb: the no-argument form is `__aref(0)` / `__aref(-1)` there,
     // which the JIT inlines, and `first(n)` / `last(n)` come here.
-    globals.define_builtin(ARRAY_CLASS, builtin("__first", first, 1).private());
-    globals.define_builtin(ARRAY_CLASS, builtin("__last", last, 1).private());
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("__first", FIRST_SIG).private());
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("__last", LAST_SIG).private());
     globals.define_builtin(ARRAY_CLASS, builtin_sig("fetch", FETCH_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("take", TAKE_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("sum", SUM_SIG));
@@ -433,13 +433,7 @@ fn init_from(
 /// coercion of a non-Integer size argument, with CRuby's error messages
 /// ("no implicit conversion of X into Integer").
 #[monoruby_builtin]
-fn size_to_int(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    _: Lfp,
-    _: BytecodePtr,
-    n: i64,
-) -> Result<Value> {
+fn size_to_int(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr, n: i64) -> Result<Value> {
     Ok(Value::integer(n))
 }
 
@@ -605,51 +599,40 @@ extern "C" fn array_dup_extern(val: Value, globals: &Globals) -> Value {
 }
 
 ///
-/// ### Array#count
+/// ### Array#count(item)
 ///
-/// - count -> Integer
 /// - count(item) -> Integer
-/// - count {|item| ... } -> Integer
+///
+/// `__count_eq`: `Array#count` (builtins/array.rb) hands the one-argument
+/// form here; the other forms stay in Ruby.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/count.html]
 #[monoruby_builtin]
-fn count(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if let Some(arg0) = lfp.try_arg(0) {
-        if lfp.block().is_some() {
-            vm.ruby_warn_caller(globals, "warning: given block not used")?;
-        }
-        let mut count = 0;
-        let ary = lfp.self_val();
-        // `rb_equal(element, argument)`, like `include?` — element as the
-        // receiver, and an element that *is* the argument counted whatever
-        // its `==` says.
-        let mut search = executor::op::EqSearch::new(globals, arg0);
-        let mut i = 0;
-        while i < ary.as_array().len() {
-            let elem = ary.as_array()[i];
-            if vm.rb_equal_search(globals, &mut search, elem)? {
-                count += 1;
-            }
-            i += 1;
-        }
-        Ok(Value::integer(count))
-    } else if let Some(bh) = lfp.block() {
-        let mut count = 0;
-        let bh = vm.get_block_data(globals, bh)?;
-        let ary = lfp.self_val();
-        let mut i = 0;
-        while i < ary.as_array().len() {
-            let elem = ary.as_array()[i];
-            if vm.invoke_block(globals, &bh, &[elem])?.as_bool() {
-                count += 1;
-            }
-            i += 1;
-        }
-        Ok(Value::integer(count))
-    } else {
-        let len = lfp.self_val().as_array().len();
-        Ok(Value::integer(len as i64))
+fn count(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    item: Value,
+) -> Result<Value> {
+    if lfp.block().is_some() {
+        vm.ruby_warn_caller(globals, "warning: given block not used")?;
     }
+    let mut count = 0;
+    let ary = lfp.self_val();
+    // `rb_equal(element, argument)`, like `include?` — element as the
+    // receiver, and an element that *is* the argument counted whatever
+    // its `==` says.
+    let mut search = executor::op::EqSearch::new(globals, item);
+    let mut i = 0;
+    while i < ary.as_array().len() {
+        let elem = ary.as_array()[i];
+        if vm.rb_equal_search(globals, &mut search, elem)? {
+            count += 1;
+        }
+        i += 1;
+    }
+    Ok(Value::integer(count))
 }
 
 ///
@@ -2980,55 +2963,41 @@ fn array_join(
 }
 
 ///
-/// ### Array#first
+/// ### Array#first(n)
 ///
-/// - first -> object | nil
 /// - first(n) -> Array
+///
+/// `__first`: `Array#first` (builtins/array.rb) hands the one-argument
+/// form here.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/first.html]
 #[monoruby_builtin]
-fn first(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn first(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, n: i64) -> Result<Value> {
     let ary = lfp.self_val().as_array();
-    if lfp.try_arg(0).is_none() {
-        Ok(ary.first().cloned().unwrap_or_default())
-    } else {
-        let n = lfp.arg(0).num2long(vm, globals)?;
-        if n < 0 {
-            return Err(MonorubyErr::argumenterr("negative array size"));
-        }
-        let n = if n as usize > ary.len() {
-            ary.len()
-        } else {
-            n as usize
-        };
-        Ok(Value::array_from_slice(&ary[0..n]))
+    if n < 0 {
+        return Err(MonorubyErr::argumenterr("negative array size"));
     }
+    let n = (n as usize).min(ary.len());
+    Ok(Value::array_from_slice(&ary[0..n]))
 }
 
 ///
-/// ### Array#last
+/// ### Array#last(n)
 ///
-/// - last -> object | nil
 /// - last(n) -> Array
+///
+/// `__last`: `Array#last` (builtins/array.rb) hands the one-argument form
+/// here.
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/last.html]
 #[monoruby_builtin]
-fn last(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn last(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, n: i64) -> Result<Value> {
     let ary = lfp.self_val().as_array();
-    if lfp.try_arg(0).is_none() {
-        Ok(ary.last().cloned().unwrap_or_default())
-    } else {
-        let n = lfp.arg(0).num2long(vm, globals)?;
-        if n < 0 {
-            return Err(MonorubyErr::argumenterr("negative array size"));
-        }
-        let n = if n as usize > ary.len() {
-            0
-        } else {
-            ary.len() - n as usize
-        };
-        Ok(Value::array_from_slice(&ary[n..]))
+    if n < 0 {
+        return Err(MonorubyErr::argumenterr("negative array size"));
     }
+    let n = ary.len() - (n as usize).min(ary.len());
+    Ok(Value::array_from_slice(&ary[n..]))
 }
 
 ///

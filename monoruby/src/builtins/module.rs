@@ -13,10 +13,7 @@ pub(super) fn init(globals: &mut Globals) {
     // class methods
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("new", module_new, 0)
-            .rest()
-            .kw_rest()
-            .class_method(),
+        builtin_sig("new", MODULE_NEW_SIG).class_method(),
     );
     // Default `Module#initialize`: yields to the block. Private, so it's
     // only callable via Module.new/allocate+initialize. Subclasses of
@@ -25,10 +22,7 @@ pub(super) fn init(globals: &mut Globals) {
     // effect for the receiver class.
     globals.define_builtin(
         MODULE_CLASS,
-        builtin("initialize", module_initialize, 0)
-            .rest()
-            .kw_rest()
-            .private(),
+        builtin_sig("initialize", MODULE_INITIALIZE_SIG).private(),
     );
     globals.define_builtin_class_func(MODULE_CLASS, "nesting", module_nesting, 0);
     globals.define_builtin(
@@ -329,7 +323,14 @@ fn module_noop_hook(_: &mut Executor, _: &mut Globals, _lfp: Lfp, _: BytecodePtr
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Module/s/new.html]
 #[monoruby_builtin]
-fn module_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn module_new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+    #[kw_rest] kw_rest: Option<Value>,
+) -> Result<Value> {
     let self_class_id = lfp.self_val().as_class_id();
     let module = globals.store.define_unnamed_module();
     let mut module_val = module.as_val();
@@ -342,11 +343,7 @@ fn module_new(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     // block) run their setup. For plain `Module.new`, the default
     // initialize is a no-op that just yields to the block, which the
     // builtin `module_initialize` below emulates.
-    //
-    // Signature: rest=true, kw_rest=true → lfp.arg(0) is the rest array,
-    // lfp.arg(1) is the kwargs hash (matching `Class#new`'s convention).
-    let args = lfp.arg(0).as_array();
-    let kw = if let Some(kw) = lfp.try_arg(1)
+    let kw = if let Some(kw) = kw_rest
         && let Some(kw) = kw.try_hash_ty()
         && !kw.is_empty()
     {
@@ -375,6 +372,8 @@ fn module_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[rest] _rest: Array,
+    #[kw_rest] _kw_rest: Option<Value>,
 ) -> Result<Value> {
     if let Some(bh) = lfp.block() {
         let module = lfp.self_val().as_class();

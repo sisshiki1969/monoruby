@@ -72,11 +72,8 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("[]", index, 1).max(2).aliases(&["slice"]),
     );
     globals.define_builtin(STRING_CLASS, builtin("[]=", index_assign, 2).max(3));
-    globals.define_builtin(
-        STRING_CLASS,
-        builtin("start_with?", start_with, 0).variadic(),
-    );
-    globals.define_builtin(STRING_CLASS, builtin("end_with?", end_with, 0).variadic());
+    globals.define_builtin(STRING_CLASS, builtin_sig("start_with?", START_WITH_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("end_with?", END_WITH_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("include?", INCLUDE__SIG));
     globals.define_builtin(
         STRING_CLASS,
@@ -2734,10 +2731,15 @@ fn enc_str_succ(bytes: &[u8], enc: crate::value::Encoding) -> Vec<u8> {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/start_with=3f.html]
 #[monoruby_builtin]
-fn start_with(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn start_with(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[variadic] prefixes: &[Value],
+) -> Result<Value> {
     let self_ = lfp.self_val();
-    let args = lfp.variadic_args();
-    string_start_with(vm, globals, self_.as_rstring_inner(), self_, &args)
+    string_start_with(vm, globals, self_.as_rstring_inner(), self_, prefixes)
 }
 
 /// `String#start_with?` over `self_inner` (a String's, or a Symbol's name
@@ -2809,10 +2811,15 @@ pub(crate) fn string_start_with(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/end_with=3f.html]
 #[monoruby_builtin]
-fn end_with(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn end_with(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[variadic] suffixes: &[Value],
+) -> Result<Value> {
     let self_ = lfp.self_val();
-    let args = lfp.variadic_args();
-    string_end_with(vm, globals, self_.as_rstring_inner(), &args)
+    string_end_with(vm, globals, self_.as_rstring_inner(), suffixes)
 }
 
 /// `String#end_with?` over `self_inner`, with the suffixes `args`.

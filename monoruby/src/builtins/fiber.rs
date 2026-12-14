@@ -44,10 +44,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         FIBER_CLASS,
-        builtin("schedule", schedule, 0)
-            .rest()
-            .kw_rest()
-            .class_method(),
+        builtin_sig("schedule", SCHEDULE_SIG).class_method(),
     );
     globals.define_builtin(
         FIBER_CLASS,
@@ -814,13 +811,19 @@ pub(crate) fn close_scheduler(vm: &mut Executor, globals: &mut Globals) -> Resul
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/s/schedule.html]
 #[monoruby_builtin]
-fn schedule(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn schedule(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+    #[kw_rest] kw_rest: Option<Value>,
+) -> Result<Value> {
     let Some(scheduler) = thread_fiber_scheduler(vm) else {
         return Err(MonorubyErr::runtimeerr("No scheduler is available!"));
     };
-    let args = lfp.arg(0).as_array().to_vec();
-    let kw = lfp
-        .try_arg(1)
+    let args = rest.to_vec();
+    let kw = kw_rest
         .filter(|v| v.try_hash_ty().is_some_and(|h| h.len() != 0))
         .map(Hashmap::new);
     vm.invoke_method_inner(

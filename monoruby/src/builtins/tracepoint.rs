@@ -438,7 +438,10 @@ pub(super) fn init(globals: &mut Globals, kernel: ClassId) {
         kernel,
         builtin_sig("__tp_event_flag", TP_EVENT_FLAG_SIG).class_method(),
     );
-    globals.define_builtin_class_func(kernel, "__tp_enable", tp_enable, 7);
+    globals.define_builtin(
+        kernel,
+        builtin_sig("__tp_enable", TP_ENABLE_SIG).class_method(),
+    );
     globals.define_builtin(
         kernel,
         builtin_sig("__tp_disable", TP_DISABLE_SIG).class_method(),
@@ -577,17 +580,28 @@ fn unsupported_names(events: u32) -> Vec<&'static str> {
 }
 
 ///
-/// `Kernel.__tp_enable(tp, events, proc, thread)`: put *tp* on the hook
-/// table. Answers whether it was there already (and then changes nothing).
+/// `Kernel.__tp_enable(tp, events, proc, thread, target, target_line,
+/// target_iseq)`: put *tp* on the hook table. Answers whether it was there already (and then changes nothing).
 ///
 /// A set of events with one this stage does not raise is refused rather
 /// than traced in part: a tracer that asked for `:call` and is told
 /// nothing has not been told the truth.
 ///
 #[monoruby_builtin]
-fn tp_enable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let tp = lfp.arg(0);
-    let events = lfp.arg(1).try_fixnum().unwrap_or(0) as u32;
+fn tp_enable(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    tp: Value,
+    events: Value,
+    proc_: Value,
+    thread: Value,
+    target: Value,
+    target_line: Value,
+    target_iseq: Value,
+) -> Result<Value> {
+    let events = events.try_fixnum().unwrap_or(0) as u32;
     if globals.trace.is_enabled(tp) {
         return Ok(Value::bool(true));
     }
@@ -601,18 +615,16 @@ fn tp_enable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
             ),
         ));
     }
-    let thread = lfp.arg(3);
     // The target is an object, or the id of the body behind a
     // `TracePoint::InstructionSequence`.
-    let iseq = lfp
-        .try_arg(6)
-        .and_then(|id| id.try_fixnum())
+    let iseq = target_iseq
+        .try_fixnum()
         .and_then(|id| super::iseq::iseq_of_id(globals, id));
-    let (events, target) = if lfp.arg(4).is_nil() && iseq.is_none() {
+    let (events, target) = if target.is_nil() && iseq.is_none() {
         (events, None)
     } else {
-        let line = lfp.arg(5).try_fixnum();
-        let (events, target) = target_of(globals, lfp.arg(4), iseq, events, line)?;
+        let line = target_line.try_fixnum();
+        let (events, target) = target_of(globals, target, iseq, events, line)?;
         (events, Some(target))
     };
     globals.trace.hooks.insert(
@@ -620,7 +632,7 @@ fn tp_enable(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
         TraceHook {
             tp,
             events,
-            proc: lfp.arg(2),
+            proc: proc_,
             thread: (!thread.is_nil()).then_some(thread),
             target,
         },

@@ -463,10 +463,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // replayed positionally (#1467).
     globals.define_builtin(
         kernel_class,
-        builtin("enum_for", to_enum, 0)
-            .aliases(&["to_enum"])
-            .rest()
-            .kw_rest(),
+        builtin_sig("enum_for", TO_ENUM_SIG).aliases(&["to_enum"]),
     );
     globals.define_builtin(kernel_class, builtin_sig("extend", EXTEND_SIG));
     globals.define_builtin(
@@ -519,22 +516,11 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     let send_fid = globals.define_builtin(
         kernel_class,
-        builtin("send", crate::builtins::send, 0)
-            .max(crate::executor::frame::VARIADIC_CAP)
-            .rest()
-            .kw_rest()
+        builtin_sig("send", crate::builtins::SEND_SIG)
             .inline(inline_gen2!(crate::builtins::object_send)),
     );
-    globals.store[send_fid].set_native_variadic();
     globals.store.record_object_send_fid(send_fid);
-    let public_send_fid = globals.define_builtin(
-        kernel_class,
-        builtin("public_send", public_send, 0)
-            .max(crate::executor::frame::VARIADIC_CAP)
-            .rest()
-            .kw_rest(),
-    );
-    globals.store[public_send_fid].set_native_variadic();
+    globals.define_builtin(kernel_class, builtin_sig("public_send", PUBLIC_SEND_SIG));
     globals.define_builtin(kernel_class, builtin_sig("method", METHOD_SIG));
     globals.define_builtin(
         kernel_class,
@@ -5944,13 +5930,14 @@ fn public_send(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[variadic] args: &[Value],
+    #[kw_rest] kw: Option<Value>,
 ) -> Result<Value> {
-    let args = lfp.variadic_args();
     if args.is_empty() {
         return Err(MonorubyErr::argumenterr("no method name given"));
     }
     let receiver = lfp.self_val();
-    let method = send_method_name(vm, globals, receiver, &args, |_, _| false)?;
+    let method = send_method_name(vm, globals, receiver, args, |_, _| false)?;
     // public_send only allows public methods. Both private and protected
     // are rejected unconditionally — unlike an ordinary call, where a
     // protected method is reachable from a caller whose `self` is a kind
@@ -5994,7 +5981,7 @@ fn public_send(
             receiver,
             &mm_args,
             lfp.block(),
-            forwarded_kw_hash(lfp),
+            forwarded_kw_hash(kw),
         );
     }
     vm.invoke_method_in(
@@ -6003,7 +5990,7 @@ fn public_send(
         receiver,
         &args[1..],
         lfp.block(),
-        forwarded_kw_hash(lfp),
+        forwarded_kw_hash(kw),
         true,
         set,
     )
@@ -6012,8 +5999,8 @@ fn public_send(
 /// The keyword arguments `public_send` / `send` forward: the trailing
 /// Hash the call site collected, dropped when empty so the callee does
 /// not see an empty keyword split.
-fn forwarded_kw_hash(lfp: Lfp) -> Option<Hashmap> {
-    if let Some(kw) = lfp.variadic_kw()
+fn forwarded_kw_hash(kw: Option<Value>) -> Option<Hashmap> {
+    if let Some(kw) = kw
         && let Some(kw) = kw.try_hash_ty()
         && !kw.is_empty()
     {
@@ -6029,8 +6016,9 @@ pub(crate) fn send(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[variadic] args: &[Value],
+    #[kw_rest] kw: Option<Value>,
 ) -> Result<Value> {
-    let args = lfp.variadic_args();
     if args.is_empty() {
         return Err(MonorubyErr::argumenterr("no method name given"));
     }
@@ -6038,18 +6026,11 @@ pub(crate) fn send(
     // Whether this `send` was itself written as a function call; a
     // caller that cannot be read (`Method#call`, an extension) is
     // `rb_f_send`, which is one.
-    let method = send_method_name(vm, globals, receiver, &args, |vm, globals| {
+    let method = send_method_name(vm, globals, receiver, args, |vm, globals| {
         crate::codegen::runtime::entered_by(globals, vm.cfp())
             .is_none_or(|(_, callid)| globals.store[callid].is_func_call())
     })?;
-    let kw = if let Some(kw) = lfp.variadic_kw()
-        && let Some(kw) = kw.try_hash_ty()
-        && !kw.is_empty()
-    {
-        Some(kw)
-    } else {
-        None
-    };
+    let kw = forwarded_kw_hash(kw);
     // Under the refinements of the scope that wrote the `send`, which
     // Ruby 4.0 has it honour.
     let set = vm.caller_refinements(globals);
@@ -6366,8 +6347,14 @@ fn class_predicate_under_set_guard(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/enum_for.html]
 #[monoruby_builtin]
-fn to_enum(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+fn to_enum(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    #[rest] args: Array,
+    #[kw_rest] kw_rest: Option<Value>,
+) -> Result<Value> {
     let (method, args) = if args.is_empty() {
         (IdentId::EACH, vec![])
     } else {
@@ -6389,8 +6376,7 @@ fn to_enum(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
     };
     // An empty keyword hash is no keywords at all, not a positional
     // `{}` for the replay to hand the method.
-    let kw = lfp
-        .try_arg(1)
+    let kw = kw_rest
         .filter(|v| v.try_hash_ty().is_some_and(|h| !h.is_empty()))
         .map(Hashmap::new);
     vm.generate_enumerator_with_kw_and_size(method, lfp.self_val(), args, kw, pc, size)
