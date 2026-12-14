@@ -14,15 +14,10 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("new", NEW_SIG).effect(Effect::CAPTURE),
     );
     globals.store[PROC_CLASS].clear_alloc_func();
-    let call_fid = globals.define_builtin(
+    globals.define_builtin(
         PROC_CLASS,
-        builtin("call", call, 0)
-            .max(crate::executor::frame::VARIADIC_CAP)
-            .aliases(&["[]", "yield", "==="])
-            .rest()
-            .kw_rest(),
+        builtin_sig("call", CALL_SIG).aliases(&["[]", "yield", "==="]),
     );
-    globals.store[call_fid].set_native_variadic();
     globals.define_builtin_func(PROC_CLASS, "binding", binding_, 0);
     globals.define_builtin_func(PROC_CLASS, "source_location", source_location, 0);
     globals.define_builtin_func(PROC_CLASS, "to_s", to_s, 0);
@@ -343,7 +338,14 @@ fn new(
 /// TODO: we must support [] with >2 args.
 /// [https://docs.ruby-lang.org/ja/latest/method/Proc/i/=3d=3d=3d.html]
 #[monoruby_builtin]
-fn call(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn call(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[variadic] args: &[Value],
+    #[kw_rest] kw: Option<Value>,
+) -> Result<Value> {
     let proc = Proc::new(lfp.self_val());
     // `Proc#call` is declared with keyword-rest, so trailing keyword
     // arguments land in the kw-rest slot (after the variadic positional
@@ -351,10 +353,8 @@ fn call(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     // so the *block's own* signature decides whether they bind to
     // keyword parameters or fold into a trailing positional Hash
     // (matches CRuby; previously these were dropped).
-    let kw = match lfp.variadic_kw() {
-        Some(v)
-            if v.ty() == Some(ObjTy::HASH) && !Hashmap::new(v).inner().is_empty() =>
-        {
+    let kw = match kw {
+        Some(v) if v.ty() == Some(ObjTy::HASH) && !Hashmap::new(v).inner().is_empty() => {
             Some(Hashmap::new(v))
         }
         _ => None,
@@ -370,7 +370,6 @@ fn call(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             .self_val()
             .try_symbol()
             .expect("symbol-to-proc outer self is not a Symbol");
-        let args = lfp.variadic_args();
         let bh = lfp.block();
         let Some((recv, rest)) = args.split_first() else {
             // Keywords alone are the receiver: `:to_s.to_proc.call(k: 1)`
@@ -394,8 +393,7 @@ fn call(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
         return vm.dispatch_symbol_proc(globals, symbol_id, outer, *recv, rest, bh, kw);
     }
     let bh = lfp.block();
-    let args = lfp.variadic_args();
-    vm.invoke_proc_with_block(globals, &proc, &args, bh, kw)
+    vm.invoke_proc_with_block(globals, &proc, args, bh, kw)
 }
 
 ///

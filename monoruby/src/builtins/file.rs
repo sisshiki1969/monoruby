@@ -2733,7 +2733,7 @@ fn file_truncate(
 /// [https://docs.ruby-lang.org/ja/latest/method/File/i/truncate.html]
 #[monoruby_builtin]
 fn file_truncate_instance(
-    vm: &mut Executor,
+    _: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,

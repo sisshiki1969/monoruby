@@ -37,9 +37,14 @@ order, converts what the type asks for, and passes them in:
 | `#[rest] x: Array` | rest | `lfp.arg(n).as_array()` |
 | `#[kw] x: Option<Value>` | keyword `x` | `lfp.try_arg(n)` |
 | `#[kw(name)] x: Option<Value>` | keyword `name` | `lfp.try_arg(n)` |
+| `#[kw_rest] x: Option<Value>` | keyword rest (`**kw`) | `lfp.try_arg(n)` |
+| `#[variadic] x: &[Value]` | the positionals past the required ones, no rest Array | `lfp.variadic_args()` |
 
 Required arguments come first, then optional ones, then at most one rest,
-then keywords, as in the slot layout. The macro also generates a constant
+then keywords, then at most one keyword rest, as in the slot layout.
+`#[variadic]` stands in place of the optional and rest ones and makes the
+body a variadic native (`BuiltinKind::Variadic`): the positionals sit in
+`VARIADIC_CAP` fixed slots, and its keywords and keyword rest after them. The macro also generates a constant
 `<NAME>_SIG` (a `BuiltinSig`) holding the body and the parameters these make
 up, and `builtin_sig` registers with it, so the parameters are written once:
 
@@ -63,4 +68,3 @@ globals.define_builtin(klass, builtin_sig("xxx", XXX_SIG).class_method());
 The conversions run before the body, in argument order. A conversion that
 has to run after something else (CRuby calls `to_str` on one argument only
 after checking another) stays in the body: declare that argument as `Value`.
-`.variadic()` and `.kw_rest()` bodies keep reading the frame themselves.

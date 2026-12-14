@@ -807,9 +807,7 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     // in place and returns a Symbol describing the outcome.
     globals.define_builtin(
         converter.id(),
-        builtin("primitive_convert", converter_primitive_convert, 2)
-            .max(4)
-            .kw_rest(),
+        builtin_sig("primitive_convert", CONVERTER_PRIMITIVE_CONVERT_SIG),
     );
     globals.define_builtin_class_func(enc.id(), "list", enc_list, 0);
     globals.define_builtin(enc.id(), builtin_sig("find", ENC_FIND_SIG).class_method());
@@ -3448,13 +3446,13 @@ fn converter_primitive_convert(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    mut src_arg: Value,
+    mut dst_arg: Value,
+    dst_offset_arg: Option<Value>,
+    dst_bytesize_arg: Option<Value>,
+    #[kw_rest] opts_arg: Option<Value>,
 ) -> Result<Value> {
     let mut conv = Converter::new(lfp.self_val());
-    let mut src_arg = lfp.arg(0);
-    let mut dst_arg = lfp.arg(1);
-    let dst_offset_arg = lfp.try_arg(2);
-    let dst_bytesize_arg = lfp.try_arg(3);
-    let opts_arg = lfp.try_arg(4);
 
     // dst must be a writable String — frozen / chilled strings are
     // rejected before we look at the rest of the args.

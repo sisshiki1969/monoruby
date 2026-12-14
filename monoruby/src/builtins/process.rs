@@ -616,7 +616,7 @@ fn process_getpgrp(
 
 #[monoruby_builtin]
 fn process_getpgid(
-    vm: &mut Executor,
+    _: &mut Executor,
     globals: &mut Globals,
     _: Lfp,
     _: BytecodePtr,
@@ -649,7 +649,7 @@ fn process_setpgrp(
 
 #[monoruby_builtin]
 fn process_setpgid(
-    vm: &mut Executor,
+    _: &mut Executor,
     globals: &mut Globals,
     _: Lfp,
     _: BytecodePtr,
@@ -919,8 +919,8 @@ static MAXGROUPS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::n
 ///
 #[monoruby_builtin]
 fn process_maxgroups_set(
-    vm: &mut Executor,
-    globals: &mut Globals,
+    _: &mut Executor,
+    _: &mut Globals,
     _: Lfp,
     _: BytecodePtr,
     n: i64,
@@ -1358,8 +1358,8 @@ fn process_status_wait(
 /// by construction. nil when the syscall is unavailable or fails.
 #[monoruby_builtin]
 fn process_pidfd_open(
-    vm: &mut Executor,
-    globals: &mut Globals,
+    _: &mut Executor,
+    _: &mut Globals,
     _: Lfp,
     _: BytecodePtr,
     _pid: i64,
@@ -1598,8 +1598,8 @@ pub(super) fn signal_number_to_name(num: i64) -> Option<&'static str> {
 /// [https://docs.ruby-lang.org/ja/latest/method/Signal/m/signame.html]
 #[monoruby_builtin]
 fn signal_signame(
-    vm: &mut Executor,
-    globals: &mut Globals,
+    _: &mut Executor,
+    _: &mut Globals,
     _: Lfp,
     _: BytecodePtr,
     num: i64,

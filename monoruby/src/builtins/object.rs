@@ -72,24 +72,16 @@ pub(super) fn init(globals: &mut Globals) {
             .rest()
             .effect(Effect::EVAL),
     );
-    let instance_exec_fid = globals.define_builtin(
+    globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        builtin("instance_exec", instance_exec, 0)
-            .max(crate::executor::frame::VARIADIC_CAP)
-            .rest()
-            .effect(Effect::EVAL),
+        builtin_sig("instance_exec", INSTANCE_EXEC_SIG).effect(Effect::EVAL),
     );
-    globals.store[instance_exec_fid].set_native_variadic();
 
     let send_fid = globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        builtin("__send__", crate::builtins::send, 0)
-            .max(crate::executor::frame::VARIADIC_CAP)
-            .rest()
-            .kw_rest()
+        builtin_sig("__send__", crate::builtins::SEND_SIG)
             .inline(inline_gen2!(crate::builtins::object_send)),
     );
-    globals.store[send_fid].set_native_variadic();
     globals.store.record_object_send_fid(send_fid);
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
@@ -638,13 +630,13 @@ fn instance_exec(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     let bh = lfp.expect_block()?;
     let data = vm.get_block_data(globals, bh)?;
-    let args = lfp.variadic_args();
     vm.push_instance_eval_context(self_val);
-    let res = vm.invoke_block_with_self(globals, &data, self_val, &args);
+    let res = vm.invoke_block_with_self(globals, &data, self_val, args);
     vm.pop_class_context();
     res
 }
