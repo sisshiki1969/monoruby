@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-f3d842c9.js";
+            window.path_to_searchindex_js = "../searchindex-09bc0f49.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -348,9 +348,9 @@ kinds are:</p>
 <tbody>
 <tr><td>waiting for the GVL</td><td><code>Gvl::acquire</code>’s slow path and <code>Gvl::yield_now</code>, while another thread holds it</td></tr>
 <tr><td>blocking call without the GVL</td><td><code>scheduler::without_gvl</code>: a syscall that blocks in the kernel (<code>flock</code>, <code>waitpid</code>, <code>getaddrinfo</code>) or a blocking extension call, which may also be computing</td></tr>
-<tr><td>sleep / Queue / Mutex / ConditionVariable</td><td>parked (<code>scheduler::park</code>) in <code>sleep</code>, <code>Thread.stop</code>, <code>Queue#pop</code>, <code>Mutex#lock</code>, <code>ConditionVariable#wait</code></td></tr>
+<tr><td>sleep / Queue / Mutex / ConditionVariable</td><td>parked (<code>scheduler::park</code>) in <code>sleep</code>, <code>Thread.stop</code>, <code>Queue#pop</code>, <code>Mutex#lock</code>, <code>ConditionVariable#wait</code>; and the <code>nanosleep</code> of <code>sleep</code> when no other thread exists</td></tr>
 <tr><td>Thread#join / #value</td><td>parked in a join</td></tr>
-<tr><td>waiting for IO</td><td>parked until an fd is ready (<code>IO#read</code>, <code>IO.select</code>, <code>accept</code>)</td></tr>
+<tr><td>waiting for IO</td><td>parked until an fd is ready (<code>IO#read</code>, <code>IO.select</code>, <code>accept</code>); and, when no other thread exists, an IO operation on an fd that was not ready when it started (the operation itself blocks: the wait includes it)</td></tr>
 </tbody>
 </table>
 </div>
@@ -365,13 +365,19 @@ to its time. The page’s <em>Waits</em> button takes them out again.</p>
 <h3 id="jit"><a class="header" href="#jit">JIT</a></h3>
 <p>Every compile (with or without <code>cpu</code>): count, loop compiles, abandoned
 compiles, total compile time and code size; the slowest compiles; and the
-<code>(method, self class)</code> pairs compiled more than once, with their total
-time — the recompiles.</p>
+units compiled more than once, with their total time — the recompiles. A
+unit is a method or one of its loops for one class of self; a loop is
+named by the line it starts at (<code>[loop at line 4]</code>), so the loops of one
+method are told apart and only a loop compiled again is a recompile.</p>
 <h3 id="alloc-and-gc"><a class="header" href="#alloc-and-gc"><code>alloc</code> and GC</a></h3>
 <p>Object allocations counted exactly by class, by allocating method (the
 newest Ruby frame when <code>RValue::pack</code> runs), and by both. Every collection
 is timed (with or without <code>alloc</code>): minor and major separately, mark and
-sweep, objects marked per collection.</p>
+sweep, objects marked per collection. A collection leaves most of its
+sweep to be done lazily, page by page as the allocator needs cells (and the
+rest of it before the next collection marks); that sweeping is the <code>lazy</code>
+row, timed per stretch, so the GC total is the pauses plus the lazy sweep,
+as <code>GC.total_time</code> counts it.</p>
 <p><strong><code>alloc</code> changes the code being measured.</strong> The JIT’s inline allocation
 (<code>emit_cell_acquire</code>) never calls into the runtime, so with <code>alloc</code> on it
 is not emitted and every allocation takes the runtime path. Counts are
@@ -472,6 +478,9 @@ alone misses for LLVM’s <code>.llvm.*</code> local symbols), then with <code>b
 then as <code>object+offset</code>.</p>
 <h2 id="limits"><a class="header" href="#limits">Limits</a></h2>
 <ul>
+<li>A record keeps at most 256 Ruby frames, the newest. A deeper stack is
+cut: its root is a <code>[truncated: more callers]</code> frame, and the report
+(and the page) says how many stacks were cut.</li>
 <li>Frameless-inlined callees have no frame, so their time and allocations
 go to the method they were inlined into unless <code>MONORUBY_PROF_INLINE=1</code>
 is set. A method JIT unit that inlines callees shows up as one row in
