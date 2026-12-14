@@ -190,6 +190,17 @@ static START: OnceLock<std::time::Instant> = OnceLock::new();
 static COMMAND: OnceLock<String> = OnceLock::new();
 
 ///
+/// The command line as the report shows it. An argument need not be
+/// UTF-8 (the interpreter hands the bytes on to Ruby's ARGV), so it is
+/// shown lossily rather than refused.
+///
+fn command_line(args: impl Iterator<Item = std::ffi::OsString>) -> String {
+    args.map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+///
 /// Read the configuration and prepare the sample buffer. Idempotent; the
 /// CPU timer itself is armed by [`start`], once the main program runs.
 ///
@@ -204,7 +215,7 @@ pub(crate) fn init() {
         note_stack();
         ACTIVE.store(true, Ordering::Relaxed);
         let _ = START.set(std::time::Instant::now());
-        let _ = COMMAND.set(std::env::args().collect::<Vec<_>>().join(" "));
+        let _ = COMMAND.set(command_line(std::env::args_os()));
         T0_NS.store(now_ns(), Ordering::Relaxed);
         number_thread("main".to_string());
         buf_init(cfg.buf_words);
@@ -1086,12 +1097,18 @@ fn wait_end_slow(start: u64, what: Wait) {
     if BUSY.try_with(|b| !b.replace(true)).unwrap_or(false) {
         let _phase = phase(what.phase());
         WAITS.fetch_add(1, Ordering::Relaxed);
+        // The Ruby frames are consistent here, but the native chain is
+        // not trusted: it ends in code that keeps no frame pointer (glibc's
+        // `start_thread` uses RBP as a general register, and the word the
+        // first Rust frame of a thread saved there can be any value), so it
+        // is read as the sampler reads it.
+        let fp = current_fp();
         take_sample(
             KIND_WAIT,
             ns,
             Reader::trusted(),
-            Reader::trusted(),
-            current_fp(),
+            Reader::new(fp),
+            fp,
             MAX_NATIVE,
             None,
         );
@@ -3872,6 +3889,41 @@ mod tests {
         assert_eq!(None, r.read(0x7fff_0000_0000_0000 >> 8));
         assert_eq!(None, r.read(8));
         assert_eq!(None, r.read(&x as *const u64 as usize + 1));
+    }
+
+    /// A frame-pointer chain that ends in a word that is no frame (what
+    /// glibc's `start_thread` leaves in the saved RBP of a thread's first
+    /// Rust frame on Debian 13: `0xfffffffffffffaa0`, which is above every
+    /// frame and passes the "callers are higher" check) ends the walk
+    /// there instead of being dereferenced (#2498).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn native_walk_stops_at_a_word_that_is_no_frame() {
+        // Two frames, the caller at the higher address: [saved fp, return
+        // address] each.
+        let mut frames = [0u64; 4];
+        let base = frames.as_ptr() as u64;
+        frames[0] = base + 16;
+        frames[1] = 0x1111;
+        frames[2] = 0xffff_ffff_ffff_faa0;
+        frames[3] = 0x2222;
+        let fp = frames.as_ptr() as usize;
+        let mut out = [0u64; MAX_NATIVE];
+        let (n, _) = walk_native(&mut Reader::new(fp), fp, &mut out, false);
+        assert_eq!(&[0x1111, 0x2222], &out[..n]);
+    }
+
+    /// The report's command line takes arguments that are not UTF-8
+    /// (#2499).
+    #[test]
+    #[cfg(unix)]
+    fn command_line_takes_non_utf8_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+        let args = [
+            std::ffi::OsString::from("monoruby"),
+            std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b']),
+        ];
+        assert_eq!("monoruby a\u{FFFD}b", command_line(args.into_iter()));
     }
 
     #[test]
