@@ -542,6 +542,10 @@ impl Fiber {
             let handle = self.executor_mut();
             handle.save_rsp(stack_top);
             handle.set_stack_limit(stack_top);
+            #[cfg(feature = "prof")]
+            {
+                handle.prof_stack = (stack_bottom as usize + 4096, stack_top as usize);
+            }
         }
     }
 

@@ -301,6 +301,11 @@ pub struct Executor {
     rsp_save: Option<std::ptr::NonNull<u8>>,
     parent_fiber: Option<std::ptr::NonNull<Executor>>,
     stack_limit: usize,
+    /// A fiber's own stack, `[lo, hi)` without its guard page (0: not a
+    /// fiber, or not started): the profiler reads frames there without
+    /// probing.
+    #[cfg(feature = "prof")]
+    pub(crate) prof_stack: (usize, usize),
     /// The pc of the instruction a runtime helper is computing, written
     /// by the VM and by JIT code just before they call one: an operator's
     /// generic helper (`executor::op::cmp_eq_values`, `add_values`,
@@ -631,6 +636,8 @@ impl std::default::Default for Executor {
             rsp_save: None,
             parent_fiber: None,
             stack_limit: 0,
+            #[cfg(feature = "prof")]
+            prof_stack: (0, 0),
             site_pc: 0,
             jit_helper_cfp: 0,
             armed_site: false,
