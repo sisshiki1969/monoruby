@@ -31,41 +31,19 @@ pub(super) fn init(globals: &mut Globals) {
 
     globals.define_builtin(argf_class, builtin_sig("new", ARGF_NEW_SIG).class_method());
 
+    globals.define_builtin(argf_class, builtin_sig("gets", GETS_SIG));
+    globals.define_builtin(argf_class, builtin_sig("readline", READLINE_SIG));
     globals.define_builtin(
         argf_class,
-        builtin("gets", gets, 0).max(2).kw(&["chomp"]).kw_rest(),
+        builtin_sig("readlines", READLINES_SIG).aliases(&["to_a"]),
     );
     globals.define_builtin(
         argf_class,
-        builtin("readline", readline, 0)
-            .max(2)
-            .kw(&["chomp"])
-            .kw_rest(),
-    );
-    globals.define_builtin(
-        argf_class,
-        builtin("readlines", readlines, 0)
-            .max(2)
-            .aliases(&["to_a"])
-            .kw(&["chomp"])
-            .kw_rest(),
-    );
-    globals.define_builtin(
-        argf_class,
-        builtin("each_line", each_line, 0)
-            .max(2)
-            .aliases(&["each", "lines"])
-            .kw(&["chomp"])
-            .kw_rest(),
+        builtin_sig("each_line", EACH_LINE_SIG).aliases(&["each", "lines"]),
     );
     globals.define_builtin(argf_class, builtin_sig("read", READ_SIG));
-    globals.define_builtin(argf_class, builtin("readpartial", readpartial, 1).max(2));
-    globals.define_builtin(
-        argf_class,
-        builtin("read_nonblock", read_nonblock, 1)
-            .max(2)
-            .kw(&["exception"]),
-    );
+    globals.define_builtin(argf_class, builtin_sig("readpartial", READPARTIAL_SIG));
+    globals.define_builtin(argf_class, builtin_sig("read_nonblock", READ_NONBLOCK_SIG));
     globals.define_builtin_func(argf_class, "getc", getc, 0);
     globals.define_builtin_func(argf_class, "readchar", readchar, 0);
     globals.define_builtin_func(argf_class, "getbyte", getbyte, 0);
@@ -105,11 +83,11 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("inplace_mode=", INPLACE_MODE_ASSIGN_SIG),
     );
 
-    globals.define_builtin(argf_class, builtin("write", write, 0).rest());
-    globals.define_builtin(argf_class, builtin("print", print, 0).rest());
-    globals.define_builtin(argf_class, builtin("printf", printf, 0).rest());
-    globals.define_builtin(argf_class, builtin("puts", puts, 0).rest());
-    globals.define_builtin_func(argf_class, "putc", putc, 1);
+    globals.define_builtin(argf_class, builtin_sig("write", WRITE_SIG));
+    globals.define_builtin(argf_class, builtin_sig("print", PRINT_SIG));
+    globals.define_builtin(argf_class, builtin_sig("printf", PRINTF_SIG));
+    globals.define_builtin(argf_class, builtin_sig("puts", PUTS_SIG));
+    globals.define_builtin(argf_class, builtin_sig("putc", PUTC_SIG));
 
     // The one process-wide instance, sharing the `ARGV` array as its
     // queue. Bound in `Globals::argf` so `Kernel#gets` and the
@@ -499,17 +477,16 @@ pub(crate) fn argf_getline_raw(
     }
 }
 
-fn getline_from_lfp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Option<Value>> {
-    let (sep, limit, chomp, src) = super::io::getline_args(vm, globals, lfp, 2)?;
-    argf_getline_raw(
-        vm,
-        globals,
-        lfp.self_val(),
-        sep.as_deref(),
-        src,
-        limit,
-        chomp,
-    )
+fn getline_from_lfp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> Result<Option<Value>> {
+    let (sep, limit, chomp, src) = super::io::getline_args(vm, globals, arg0, arg1, arg2)?;
+    argf_getline_raw(vm, globals, self_val, sep.as_deref(), src, limit, chomp)
 }
 
 /// The current stream when it is `$stdin` reassigned to something that
@@ -564,44 +541,75 @@ fn forward_call_to_stdin(
 
 /// The call's own arguments, as given, for forwarding: the positional
 /// ones and `chomp:` when it was passed.
-fn forwarded_args(lfp: Lfp) -> (Vec<Value>, Option<(IdentId, Value)>) {
-    let args: Vec<Value> = [lfp.try_arg(0), lfp.try_arg(1)].into_iter().flatten().collect();
-    let kw = lfp.try_arg(2).map(|v| (IdentId::get_id("chomp"), v));
+fn forwarded_args(
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+) -> (Vec<Value>, Option<(IdentId, Value)>) {
+    let args: Vec<Value> = [arg0, arg1].into_iter().flatten().collect();
+    let kw = arg2.map(|v| (IdentId::get_id("chomp"), v));
     (args, kw)
 }
 
 #[monoruby_builtin]
-fn gets(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn gets(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw] chomp: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
     let argf = lfp.self_val();
     if let Some(stdin) = foreign_stdin(vm, globals, argf)? {
-        let (args, kw) = forwarded_args(lfp);
+        let (args, kw) = forwarded_args(arg0, arg1, chomp);
         return forward_to_stdin(vm, globals, argf, stdin, "gets", &args, kw);
     }
-    Ok(getline_from_lfp(vm, globals, lfp)?.unwrap_or_default())
+    Ok(getline_from_lfp(vm, globals, lfp.self_val(), arg0, arg1, chomp)?.unwrap_or_default())
 }
 
 #[monoruby_builtin]
-fn readline(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn readline(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw] chomp: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
     let argf = lfp.self_val();
     if let Some(stdin) = foreign_stdin(vm, globals, argf)? {
         // `readline`, not `gets`: an object with only a `gets` is
         // NoMethodError here (CRuby 4.0), and the object raises its own
         // EOFError.
-        let (args, kw) = forwarded_args(lfp);
+        let (args, kw) = forwarded_args(arg0, arg1, chomp);
         return forward_to_stdin(vm, globals, argf, stdin, "readline", &args, kw);
     }
-    getline_from_lfp(vm, globals, lfp)?
+    getline_from_lfp(vm, globals, lfp.self_val(), arg0, arg1, chomp)?
         .ok_or_else(|| MonorubyErr::eoferr(&globals.store, "end of file reached"))
 }
 
 #[monoruby_builtin]
-fn readlines(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn readlines(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw(chomp)] chomp_: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
     let argf = lfp.self_val();
     if let Some(stdin) = foreign_stdin(vm, globals, argf)? {
-        let (args, kw) = forwarded_args(lfp);
+        let (args, kw) = forwarded_args(arg0, arg1, chomp_);
         return forward_call_to_stdin(vm, globals, stdin, "readlines", &args, kw, None);
     }
-    let (sep, limit, chomp, src) = super::io::getline_args(vm, globals, lfp, 2)?;
+    let (sep, limit, chomp, src) = super::io::getline_args(vm, globals, arg0, arg1, chomp_)?;
     // The lines go into an Array on the temp stack as they are read: the
     // walk runs Ruby (`close` on a drained file, `File.open` on the next)
     // and parks the thread, and a collection there would free the lines a
@@ -618,11 +626,20 @@ fn readlines(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 }
 
 #[monoruby_builtin]
-fn each_line(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
+fn each_line(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    #[kw(chomp)] chomp_: Option<Value>,
+    #[kw_rest] _kw_rest: Option<Value>,
+) -> Result<Value> {
     let argf = lfp.self_val();
     let Some(bh) = lfp.block() else {
         // The Enumerator replays the call as made, `chomp:` included.
-        let (args, kw) = forwarded_args(lfp);
+        let (args, kw) = forwarded_args(arg0, arg1, chomp_);
         let kw_args = match kw {
             Some((k, v)) => {
                 let mut map = RubyMap::default();
@@ -634,11 +651,11 @@ fn each_line(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
         return vm.generate_enumerator_kw(IdentId::get_id("each_line"), argf, args, kw_args, pc);
     };
     if let Some(stdin) = foreign_stdin(vm, globals, argf)? {
-        let (args, kw) = forwarded_args(lfp);
+        let (args, kw) = forwarded_args(arg0, arg1, chomp_);
         forward_call_to_stdin(vm, globals, stdin, "each_line", &args, kw, Some(bh))?;
         return Ok(argf);
     }
-    let (sep, limit, chomp, src) = super::io::getline_args(vm, globals, lfp, 2)?;
+    let (sep, limit, chomp, src) = super::io::getline_args(vm, globals, arg0, arg1, chomp_)?;
     let data = vm.get_block_data(globals, bh)?;
     while let Some(line) = argf_getline_raw(vm, globals, argf, sep.as_deref(), src, limit, chomp)? {
         vm.invoke_block(globals, &data, &[line])?;
@@ -815,13 +832,13 @@ fn finish_read(
 fn partial_read(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    argf: Value,
+    maxlen: Value,
+    arg1: Option<Value>,
     method: &str,
     kw: Option<(IdentId, Value)>,
 ) -> Result<Value> {
-    let argf = lfp.self_val();
-    let maxlen = lfp.arg(0);
-    let outbuf = lfp.try_arg(1).filter(|v| !v.is_nil());
+    let outbuf = arg1.filter(|v| !v.is_nil());
     let Some(stream) = force_stream(vm, globals, argf)? else {
         // Clear the buffer even when raising (spec-mandated).
         finish_read(vm, globals, None, outbuf)?;
@@ -876,8 +893,15 @@ fn partial_read(
 }
 
 #[monoruby_builtin]
-fn readpartial(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    partial_read(vm, globals, lfp, "readpartial", None)
+fn readpartial(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+) -> Result<Value> {
+    partial_read(vm, globals, lfp.self_val(), arg0, arg1, "readpartial", None)
 }
 
 #[monoruby_builtin]
@@ -886,11 +910,12 @@ fn read_nonblock(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    #[kw] exception: Option<Value>,
 ) -> Result<Value> {
-    let kw = lfp
-        .try_arg(2)
-        .map(|v| (IdentId::get_id("exception"), v));
-    partial_read(vm, globals, lfp, "read_nonblock", kw)
+    let kw = exception.map(|v| (IdentId::get_id("exception"), v));
+    partial_read(vm, globals, lfp.self_val(), arg0, arg1, "read_nonblock", kw)
 }
 
 /// One unit (a char or a byte, per `method`) from the walk, rolling
@@ -939,14 +964,14 @@ fn readbyte(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 fn each_unit(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    argf: Value,
+    block: Option<BlockHandler>,
     pc: BytecodePtr,
     method_name: &str,
     unit: &str,
     codepoint: bool,
 ) -> Result<Value> {
-    let argf = lfp.self_val();
-    let Some(bh) = lfp.block() else {
+    let Some(bh) = block else {
         return vm.generate_enumerator(IdentId::get_id(method_name), argf, vec![], pc);
     };
     let data = vm.get_block_data(globals, bh)?;
@@ -963,12 +988,30 @@ fn each_unit(
 
 #[monoruby_builtin]
 fn each_byte(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    each_unit(vm, globals, lfp, pc, "each_byte", "getbyte", false)
+    each_unit(
+        vm,
+        globals,
+        lfp.self_val(),
+        lfp.block(),
+        pc,
+        "each_byte",
+        "getbyte",
+        false,
+    )
 }
 
 #[monoruby_builtin]
 fn each_char(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    each_unit(vm, globals, lfp, pc, "each_char", "getc", false)
+    each_unit(
+        vm,
+        globals,
+        lfp.self_val(),
+        lfp.block(),
+        pc,
+        "each_char",
+        "getc",
+        false,
+    )
 }
 
 #[monoruby_builtin]
@@ -978,7 +1021,16 @@ fn each_codepoint(
     lfp: Lfp,
     pc: BytecodePtr,
 ) -> Result<Value> {
-    each_unit(vm, globals, lfp, pc, "each_codepoint", "getc", true)
+    each_unit(
+        vm,
+        globals,
+        lfp.self_val(),
+        lfp.block(),
+        pc,
+        "each_codepoint",
+        "getc",
+        true,
+    )
 }
 
 //
@@ -1324,8 +1376,8 @@ fn inplace_mode_assign(
 /// rewriting; outside one it is the file being read (or the one just
 /// drained), whose `write` raises IOError, "not opened for writing" or
 /// "closed stream" (#2175). `$stdout` plays no part.
-fn write_io(lfp: Lfp) -> Result<Value> {
-    let inner = expect_inner(lfp.self_val())?;
+fn write_io(self_val: Value) -> Result<Value> {
+    let inner = expect_inner(self_val)?;
     inner
         .inplace_out
         .or(inner.current)
@@ -1336,45 +1388,69 @@ fn write_io(lfp: Lfp) -> Result<Value> {
 fn write_delegate(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    arg0: Value,
     method: &str,
 ) -> Result<Value> {
-    let out = write_io(lfp)?;
-    let args: Vec<Value> = lfp.arg(0).as_array().iter().cloned().collect();
+    let out = write_io(self_val)?;
+    let args: Vec<Value> = arg0.as_array().iter().cloned().collect();
     vm.invoke_method_inner(globals, IdentId::get_id(method), out, &args, None, None)
 }
 
 #[monoruby_builtin]
-fn write(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    write_delegate(vm, globals, lfp, "write")
+fn write(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    write_delegate(vm, globals, lfp.self_val(), rest.as_val(), "write")
 }
 
 #[monoruby_builtin]
-fn print(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    write_delegate(vm, globals, lfp, "print")
+fn print(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    write_delegate(vm, globals, lfp.self_val(), rest.as_val(), "print")
 }
 
 #[monoruby_builtin]
-fn printf(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    write_delegate(vm, globals, lfp, "printf")
+fn printf(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    write_delegate(vm, globals, lfp.self_val(), rest.as_val(), "printf")
 }
 
 #[monoruby_builtin]
-fn puts(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    write_delegate(vm, globals, lfp, "puts")
+fn puts(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    write_delegate(vm, globals, lfp.self_val(), rest.as_val(), "puts")
 }
 
 #[monoruby_builtin]
-fn putc(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let out = write_io(lfp)?;
-    vm.invoke_method_inner(
-        globals,
-        IdentId::get_id("putc"),
-        out,
-        &[lfp.arg(0)],
-        None,
-        None,
-    )
+fn putc(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let out = write_io(lfp.self_val())?;
+    vm.invoke_method_inner(globals, IdentId::get_id("putc"), out, &[arg0], None, None)
 }
 
 #[cfg(test)]

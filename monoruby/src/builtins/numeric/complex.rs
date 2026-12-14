@@ -679,11 +679,10 @@ fn marshal_dump(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 fn complex_to_real(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
     coerce_id: IdentId,
     error_label: &str,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
     let c = self_val.as_complex();
     // Imaginary part must be strictly Integer 0, Rational 0, or a custom
     // Numeric subclass whose `==` returns true for 0. Float 0.0 is NOT
@@ -701,12 +700,18 @@ fn complex_to_real(
 
 #[monoruby_builtin]
 fn to_f(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    complex_to_real(vm, globals, lfp, IdentId::TO_F, "Float")
+    complex_to_real(vm, globals, lfp.self_val(), IdentId::TO_F, "Float")
 }
 
 #[monoruby_builtin]
 fn to_i(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    complex_to_real(vm, globals, lfp, IdentId::get_id("to_i"), "Integer")
+    complex_to_real(
+        vm,
+        globals,
+        lfp.self_val(),
+        IdentId::get_id("to_i"),
+        "Integer",
+    )
 }
 
 #[monoruby_builtin]

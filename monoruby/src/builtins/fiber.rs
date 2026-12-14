@@ -54,17 +54,11 @@ pub(super) fn init(globals: &mut Globals) {
         FIBER_CLASS,
         builtin_sig("[]=", CLASS_STORAGE_SET_SIG).class_method(),
     );
-    globals.define_builtin(FIBER_CLASS, builtin("resume", resume, 0).rest());
+    globals.define_builtin(FIBER_CLASS, builtin_sig("resume", RESUME_SIG));
     globals.define_builtin(FIBER_CLASS, builtin_sig("transfer", TRANSFER_SIG));
     globals.define_builtin_func(FIBER_CLASS, "alive?", alive_p, 0);
     globals.define_builtin_func(FIBER_CLASS, "kill", kill, 0);
-    globals.define_builtin(
-        FIBER_CLASS,
-        builtin("raise", fiber_raise, 0)
-            .max(3)
-            .kw(&["cause"])
-            .kw_rest(),
-    );
+    globals.define_builtin(FIBER_CLASS, builtin_sig("raise", FIBER_RAISE_SIG));
     globals.define_builtin_func(FIBER_CLASS, "blocking?", blocking_p, 0);
     globals.define_builtin_func(FIBER_CLASS, "storage", storage_get, 0);
     globals.define_builtin(FIBER_CLASS, builtin_sig("storage=", STORAGE_SET_SIG));
@@ -442,9 +436,15 @@ fn fiber_yield_inline(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/i/resume.html]
 #[monoruby_builtin]
-fn resume(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn resume(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     let mut self_val = initialized_fiber(lfp.self_val())?;
-    self_val.resume(vm, globals, lfp)
+    self_val.resume(vm, globals, rest)
 }
 
 ///
@@ -561,20 +561,27 @@ fn kill(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Fiber/i/raise.html]
 #[monoruby_builtin]
-fn fiber_raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn fiber_raise(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    #[kw(cause)] cause_kwarg: Option<Value>,
+    #[kw_rest] kw_rest_: Option<Value>,
+) -> Result<Value> {
     // Same keyword layout as Kernel#raise / Thread#raise: `cause:` at slot
     // 3, leftover keywords (kw_rest, slot 4) act as a trailing positional
     // Hash.
-    let cause_kwarg = lfp.try_arg(3);
-    let kw_rest = lfp
-        .try_arg(4)
-        .filter(|v| v.try_hash_ty().is_some_and(|h| h.len() != 0));
+    let kw_rest = kw_rest_.filter(|v| v.try_hash_ty().is_some_and(|h| h.len() != 0));
     let mut args = vec![];
-    if let Some(a0) = lfp.try_arg(0) {
+    if let Some(a0) = arg0 {
         args.push(a0);
-        if let Some(a1) = lfp.try_arg(1) {
+        if let Some(a1) = arg1 {
             args.push(a1);
-            if let Some(a2) = lfp.try_arg(2) {
+            if let Some(a2) = arg2 {
                 args.push(a2);
             }
         }

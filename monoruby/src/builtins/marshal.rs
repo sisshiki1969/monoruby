@@ -24,13 +24,7 @@ pub(super) fn init(globals: &mut Globals) {
     // CRuby: Marshal.load(source, proc = nil, freeze: false). With
     // `freeze: true`, every reconstructed object (except classes and
     // modules) is frozen in place, deeply.
-    let load_fid = globals.define_builtin(
-        klass,
-        builtin("load", load, 1)
-            .max(2)
-            .kw(&["freeze"])
-            .module_function(),
-    );
+    let load_fid = globals.define_builtin(klass, builtin_sig("load", LOAD_SIG).module_function());
     // `Marshal.restore` is a true alias of `Marshal.load` (same FuncId),
     // so `Marshal.method(:restore) == Marshal.method(:load)`.
     globals.define_builtin_module_func_alias(klass, "restore", load_fid);
@@ -145,8 +139,15 @@ fn dump(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Marshal/m/load.html]
 #[monoruby_builtin]
-fn load(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let source = lfp.arg(0);
+fn load(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    source: Value,
+    arg1: Option<Value>,
+    #[kw(freeze)] freeze_: Option<Value>,
+) -> Result<Value> {
     // CRuby takes either a String of bytes or a reader: anything with
     // both `#getbyte` and `#read`, which it first puts into binary mode.
     // It reads the reader lazily, byte by byte; this drains it in one
@@ -173,12 +174,12 @@ fn load(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
         )));
     }
     // `freeze:` keyword (positional slot after the optional proc).
-    let freeze = lfp.try_arg(2).is_some_and(|v| v.as_bool());
+    let freeze = freeze_.is_some_and(|v| v.as_bool());
     // CRuby's Marshal.load(src, proc): the proc is called with *each*
     // reconstructed value as it is read (children before their parent),
     // and its return value replaces that value in the parent. Threaded
     // through the reader so every sub-object is visited.
-    let proc = lfp.try_arg(1).and_then(|v| v.is_proc());
+    let proc = arg1.and_then(|v| v.is_proc());
     let mut cursor = MarshalReader::new(&data[2..]);
     cursor.freeze = freeze;
     cursor.proc = proc;

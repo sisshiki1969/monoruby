@@ -20,27 +20,24 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(RATIONAL_CLASS, "to_i", to_i, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "to_s", to_s, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "inspect", inspect, 0);
-    globals.define_builtin_func(RATIONAL_CLASS, "==", eq, 1);
-    globals.define_builtin_func(RATIONAL_CLASS, "<=>", cmp, 1);
-    globals.define_builtin_func(RATIONAL_CLASS, "+", add, 1);
-    globals.define_builtin_func(RATIONAL_CLASS, "-", sub, 1);
-    globals.define_builtin_func(RATIONAL_CLASS, "*", mul, 1);
-    globals.define_builtin(RATIONAL_CLASS, builtin("/", div, 1).aliases(&["quo"]));
-    globals.define_builtin_func(RATIONAL_CLASS, "**", pow, 1);
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("==", EQ_SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("<=>", CMP_SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("+", ADD_SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("-", SUB_SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("*", MUL_SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("/", DIV_SIG).aliases(&["quo"]));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("**", POW_SIG));
     globals.define_builtin_func(RATIONAL_CLASS, "-@", neg, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "abs", abs, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "zero?", zero_, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "positive?", positive_, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "negative?", negative_, 0);
     globals.define_builtin_func(RATIONAL_CLASS, "hash", hash, 0);
-    globals.define_builtin_func(RATIONAL_CLASS, "eql?", eql_, 1);
-    globals.define_builtin(RATIONAL_CLASS, builtin("floor", rat_floor, 0).max(1));
-    globals.define_builtin(RATIONAL_CLASS, builtin("ceil", rat_ceil, 0).max(1));
-    globals.define_builtin(RATIONAL_CLASS, builtin("truncate", rat_truncate, 0).max(1));
-    globals.define_builtin(
-        RATIONAL_CLASS,
-        builtin("round", rat_round, 0).max(1).kw(&["half"]),
-    );
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("eql?", EQL__SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("floor", RAT_FLOOR_SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("ceil", RAT_CEIL_SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("truncate", RAT_TRUNCATE_SIG));
+    globals.define_builtin(RATIONAL_CLASS, builtin_sig("round", RAT_ROUND_SIG));
     globals.define_builtin(
         RATIONAL_CLASS,
         builtin_sig("__allocate", ALLOCATE_SIG).class_method(),
@@ -72,9 +69,9 @@ fn allocate(
 }
 
 /// Helper: extract RationalInner from self
-fn self_rat<'a>(lfp: Lfp) -> &'a RationalInner {
+fn self_rat<'a>(self_val: Value) -> &'a RationalInner {
     // SAFETY: The Lfp holds a reference to the stack frame which outlives this call.
-    unsafe { &*(lfp.self_val().as_rational() as *const RationalInner) }
+    unsafe { &*(self_val.as_rational() as *const RationalInner) }
 }
 
 /// Helper: convert Value to RationalInner for arithmetic
@@ -91,27 +88,27 @@ fn val_to_rat(_: &mut Executor, globals: &mut Globals, v: Value) -> Result<Ratio
 
 #[monoruby_builtin]
 fn numerator(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(self_rat(lfp).num_as_value())
+    Ok(self_rat(lfp.self_val()).num_as_value())
 }
 
 #[monoruby_builtin]
 fn denominator(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(self_rat(lfp).den_as_value())
+    Ok(self_rat(lfp.self_val()).den_as_value())
 }
 
 #[monoruby_builtin]
 fn to_f(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::float(self_rat(lfp).to_f()))
+    Ok(Value::float(self_rat(lfp.self_val()).to_f()))
 }
 
 #[monoruby_builtin]
 fn to_i(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(self_rat(lfp).to_i().to_value())
+    Ok(self_rat(lfp.self_val()).to_i().to_value())
 }
 
 #[monoruby_builtin]
 fn to_s(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let rat = self_rat(lfp);
+    let rat = self_rat(lfp.self_val());
     if globals
         .store
         .to_s_is_builtin(INTEGER_CLASS, Globals::class_version())
@@ -147,13 +144,18 @@ fn to_s(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 
 #[monoruby_builtin]
 fn inspect(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::string_usascii(self_rat(lfp).inspect()))
+    Ok(Value::string_usascii(self_rat(lfp.self_val()).inspect()))
 }
 
 #[monoruby_builtin]
-fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let lhs = self_rat(lfp);
-    let rhs = lfp.arg(0);
+fn eq(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
+    let lhs = self_rat(lfp.self_val());
     if let Some(r) = rhs.try_rational() {
         return Ok(Value::bool(lhs.eq(r)));
     }
@@ -172,9 +174,14 @@ fn eq(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Res
 }
 
 #[monoruby_builtin]
-fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let lhs = self_rat(lfp);
-    let rhs = lfp.arg(0);
+fn cmp(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
+    let lhs = self_rat(lfp.self_val());
     if let Some(r) = rhs.try_rational() {
         return Ok(Value::integer(match lhs.cmp(r) {
             std::cmp::Ordering::Less => -1,
@@ -215,9 +222,14 @@ fn cmp(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 }
 
 #[monoruby_builtin]
-fn add(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let lhs = self_rat(lfp);
-    let rhs = lfp.arg(0);
+fn add(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
+    let lhs = self_rat(lfp.self_val());
     if let Some(r) = rhs.try_rational() {
         return Ok(Value::rational_from_inner(lhs.add(r)));
     }
@@ -242,9 +254,14 @@ fn add(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 }
 
 #[monoruby_builtin]
-fn sub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let lhs = self_rat(lfp);
-    let rhs = lfp.arg(0);
+fn sub(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
+    let lhs = self_rat(lfp.self_val());
     if let Some(r) = rhs.try_rational() {
         return Ok(Value::rational_from_inner(lhs.sub(r)));
     }
@@ -269,9 +286,14 @@ fn sub(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 }
 
 #[monoruby_builtin]
-fn mul(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let lhs = self_rat(lfp);
-    let rhs = lfp.arg(0);
+fn mul(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
+    let lhs = self_rat(lfp.self_val());
     if let Some(r) = rhs.try_rational() {
         return Ok(Value::rational_from_inner(lhs.mul(r)));
     }
@@ -296,9 +318,14 @@ fn mul(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 }
 
 #[monoruby_builtin]
-fn div(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let lhs = self_rat(lfp);
-    let rhs = lfp.arg(0);
+fn div(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
+    let lhs = self_rat(lfp.self_val());
     if let Some(r) = rhs.try_rational() {
         return Ok(Value::rational_from_inner(lhs.div(r)?));
     }
@@ -323,9 +350,14 @@ fn div(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
 }
 
 #[monoruby_builtin]
-fn pow(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let lhs = self_rat(lfp).clone();
-    let rhs = lfp.arg(0);
+fn pow(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    rhs: Value,
+) -> Result<Value> {
+    let lhs = self_rat(lfp.self_val()).clone();
     match rhs.unpack() {
         RV::Fixnum(exp) => pow_by_integer(&lhs, &BigInt::from(exp)),
         RV::BigInt(exp) => pow_by_integer(&lhs, exp),
@@ -428,8 +460,8 @@ fn pow_by_integer(lhs: &RationalInner, exp: &BigInt) -> Result<Value> {
 }
 
 /// Coerce ndigits argument to i64 (supports to_int coercion).
-fn coerce_ndigits(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<i64> {
-    match lfp.try_arg(0) {
+fn coerce_ndigits(vm: &mut Executor, globals: &mut Globals, arg0: Option<Value>) -> Result<i64> {
+    match arg0 {
         // CRuby's `f_round_common` takes an Integer and nothing else.
         Some(v) if !v.is_integer() => Err(MonorubyErr::typeerr("not an integer")),
         Some(v) => v.coerce_to_int_i64(vm, globals),
@@ -452,9 +484,15 @@ fn floor_result_to_value(r: rvalue::RationalFloorResult) -> Value {
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Rational/i/floor.html]
 #[monoruby_builtin]
-fn rat_floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let r = self_rat(lfp);
-    let ndigits = coerce_ndigits(vm, globals, lfp)?;
+fn rat_floor(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let r = self_rat(lfp.self_val());
+    let ndigits = coerce_ndigits(vm, globals, arg0)?;
     Ok(floor_result_to_value(r.rational_floor(ndigits)))
 }
 
@@ -465,9 +503,15 @@ fn rat_floor(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Rational/i/ceil.html]
 #[monoruby_builtin]
-fn rat_ceil(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let r = self_rat(lfp);
-    let ndigits = coerce_ndigits(vm, globals, lfp)?;
+fn rat_ceil(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let r = self_rat(lfp.self_val());
+    let ndigits = coerce_ndigits(vm, globals, arg0)?;
     Ok(floor_result_to_value(r.rational_ceil(ndigits)))
 }
 
@@ -478,10 +522,16 @@ fn rat_ceil(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Rational/i/truncate.html]
 #[monoruby_builtin]
-fn rat_truncate(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let r = self_rat(lfp);
+fn rat_truncate(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let r = self_rat(lfp.self_val());
     // Rational#truncate is strict: it does not invoke to_int.
-    let ndigits = match lfp.try_arg(0) {
+    let ndigits = match arg0 {
         Some(v) => match v.unpack() {
             RV::Fixnum(i) => i,
             RV::BigInt(b) => {
@@ -507,10 +557,17 @@ fn rat_truncate(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Rational/i/round.html]
 #[monoruby_builtin]
-fn rat_round(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let r = self_rat(lfp);
-    let ndigits = coerce_ndigits(vm, globals, lfp)?;
-    let half = if let Some(kw_val) = lfp.try_arg(1) {
+fn rat_round(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    #[kw(half)] half_: Option<Value>,
+) -> Result<Value> {
+    let r = self_rat(lfp.self_val());
+    let ndigits = coerce_ndigits(vm, globals, arg0)?;
+    let half = if let Some(kw_val) = half_ {
         super::float::parse_half_mode(vm, globals, kw_val)?
     } else {
         None
@@ -520,35 +577,35 @@ fn rat_round(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 
 #[monoruby_builtin]
 fn neg(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::rational_from_inner(self_rat(lfp).neg()))
+    Ok(Value::rational_from_inner(self_rat(lfp.self_val()).neg()))
 }
 
 #[monoruby_builtin]
 fn abs(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::rational_from_inner(self_rat(lfp).abs()))
+    Ok(Value::rational_from_inner(self_rat(lfp.self_val()).abs()))
 }
 
 #[monoruby_builtin]
 fn zero_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(self_rat(lfp).is_zero()))
+    Ok(Value::bool(self_rat(lfp.self_val()).is_zero()))
 }
 
 #[monoruby_builtin]
 fn positive_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     Ok(Value::bool(
-        !self_rat(lfp).is_negative() && !self_rat(lfp).is_zero(),
+        !self_rat(lfp.self_val()).is_negative() && !self_rat(lfp.self_val()).is_zero(),
     ))
 }
 
 #[monoruby_builtin]
 fn negative_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(self_rat(lfp).is_negative()))
+    Ok(Value::bool(self_rat(lfp.self_val()).is_negative()))
 }
 
 #[monoruby_builtin]
 fn hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     use std::hash::{Hash, Hasher};
-    let r = self_rat(lfp);
+    let r = self_rat(lfp.self_val());
     let mut hasher = crate::value::seeded_hasher();
     r.num().hash(&mut hasher);
     r.den().hash(&mut hasher);
@@ -556,9 +613,8 @@ fn hash(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<V
 }
 
 #[monoruby_builtin]
-fn eql_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let lhs = self_rat(lfp);
-    let rhs = lfp.arg(0);
+fn eql_(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, rhs: Value) -> Result<Value> {
+    let lhs = self_rat(lfp.self_val());
     if let Some(r) = rhs.try_rational() {
         Ok(Value::bool(lhs.eq(r)))
     } else {

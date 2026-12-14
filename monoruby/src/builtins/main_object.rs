@@ -34,9 +34,7 @@ pub(super) fn init(globals: &mut Globals) {
     let singleton_class_id = globals.store.get_singleton(main).unwrap().id();
     globals.define_builtin(
         singleton_class_id,
-        builtin("define_method", main_define_method, 1)
-            .max(2)
-            .effect(Effect::CAPTURE),
+        builtin_sig("define_method", MAIN_DEFINE_METHOD_SIG).effect(Effect::CAPTURE),
     );
 }
 
@@ -169,12 +167,14 @@ fn main_define_method(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     // CRuby's `top_define_method` is `rb_mod_define_method` on `Object`:
     // the same method `Module#define_method` makes — strict arity, no
     // spreading of a lone Array, `return` and `super` as in a method —
     // and public, unlike a toplevel `def`.
-    super::module::define_method_in(vm, globals, lfp, pc, OBJECT_CLASS, true)
+    super::module::define_method_in(vm, globals, arg0, arg1, lfp.block(), pc, OBJECT_CLASS, true)
 }
 
 #[cfg(test)]

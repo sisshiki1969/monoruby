@@ -47,7 +47,7 @@ pub(super) fn init(globals: &mut Globals) {
         IO_CLASS,
         builtin_sig("try_convert", IO_TRY_CONVERT_SIG).class_method(),
     );
-    globals.define_builtin(file, builtin("join", file_join, 0).rest().class_method());
+    globals.define_builtin(file, builtin_sig("join", FILE_JOIN_SIG).class_method());
     globals.define_builtin(
         file,
         builtin_sig("expand_path", FILE_EXPAND_PATH_SIG).class_method(),
@@ -73,10 +73,7 @@ pub(super) fn init(globals: &mut Globals) {
     // generic re-parse only for a callee that declares no keyword names.
     globals.define_builtin(
         file,
-        builtin("initialize", file_initialize, 1)
-            .max(3)
-            .kw_rest()
-            .private(),
+        builtin_sig("initialize", FILE_INITIALIZE_SIG).private(),
     );
 
     globals.define_builtin(
@@ -294,17 +291,14 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("identical?", IDENTICAL__SIG).module_function(),
     );
 
-    globals.define_builtin(file, builtin("utime", utime, 0).rest().class_method());
-    globals.define_builtin(file, builtin("lutime", lutime, 0).rest().class_method());
-    globals.define_builtin(file, builtin("chown", file_chown, 0).rest().class_method());
-    globals.define_builtin(
-        file,
-        builtin("lchown", file_lchown, 0).rest().class_method(),
-    );
+    globals.define_builtin(file, builtin_sig("utime", UTIME_SIG).class_method());
+    globals.define_builtin(file, builtin_sig("lutime", LUTIME_SIG).class_method());
+    globals.define_builtin(file, builtin_sig("chown", FILE_CHOWN_SIG).class_method());
+    globals.define_builtin(file, builtin_sig("lchown", FILE_LCHOWN_SIG).class_method());
     globals.define_builtin(file, builtin_sig("mkfifo", FILE_MKFIFO_SIG).class_method());
 
-    globals.define_builtin_class_func(file, "atime", file_atime, 1);
-    globals.define_builtin_class_func(file, "mtime", file_mtime, 1);
+    globals.define_builtin(file, builtin_sig("atime", FILE_ATIME_SIG).class_method());
+    globals.define_builtin(file, builtin_sig("mtime", FILE_MTIME_SIG).class_method());
     globals.define_builtin(file, builtin_sig("ctime", FILE_CTIME_SIG).class_method());
     globals.define_builtin(
         file,
@@ -495,7 +489,13 @@ fn io_try_convert(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/join.html]
 #[monoruby_builtin]
-fn file_join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn file_join(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
     // Collect the leaf path components in order (flattening nested arrays).
     fn flatten(
         vm: &mut Executor,
@@ -566,14 +566,14 @@ fn file_join(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
     // String, and only the second pass converts the rest and scans for NUL.
     // So an ASCII-incompatible argument outranks a NUL byte in an earlier
     // one, however deeply that one is nested.
-    for v in lfp.arg(0).as_array().iter() {
+    for v in rest.iter() {
         if let Some(rs) = v.is_rstring() {
             check_path_encoding(globals, &rs)?;
         }
     }
-    let mut parts = Vec::with_capacity(lfp.arg(0).as_array().len());
+    let mut parts = Vec::with_capacity(rest.len());
     let mut seen = vec![];
-    for v in lfp.arg(0).as_array().iter().cloned() {
+    for v in rest.iter().cloned() {
         flatten(vm, globals, &mut parts, v, &mut seen)?;
     }
     // Join adjacent components with a single separator. When both sides of a
@@ -1407,24 +1407,25 @@ pub(super) const OPEN_KW: &[&str] = &[
     "xml",
 ];
 
-/// Collect the named keyword slots (+ any kw_rest extras) back into an
-/// options Hash so the shared IO option readers (`io_open_opts`,
-/// `init_io_encodings`) see keyword and positional-Hash call forms
-/// uniformly.
+/// Collect the named keywords `kws` (one per [`OPEN_KW`] name) and the
+/// kw_rest extras `rest` back into an options Hash so the shared IO
+/// option readers (`io_open_opts`, `init_io_encodings`) see keyword and
+/// positional-Hash call forms uniformly.
 pub(super) fn open_kw_hash(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    kws: &[Option<Value>],
+    rest: Option<Value>,
 ) -> Result<Option<Value>> {
     let mut map = RubyMap::default();
     let mut any = false;
-    for (i, name) in OPEN_KW.iter().enumerate() {
-        if let Some(v) = lfp.try_arg(3 + i) {
+    for (name, v) in OPEN_KW.iter().zip(kws) {
+        if let Some(v) = *v {
             map.insert(Value::symbol(IdentId::get_id(name)), v, vm, globals)?;
             any = true;
         }
     }
-    if let Some(rest) = lfp.try_arg(3 + OPEN_KW.len())
+    if let Some(rest) = rest
         && rest.try_hash_ty().is_some()
     {
         for (k, v) in rest.as_hash().iter() {
@@ -1487,6 +1488,10 @@ fn file_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    #[kw_rest] kw_rest: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     // `RFILE(io)->fptr` is set by the first `initialize` and stays set
@@ -1494,28 +1499,36 @@ fn file_initialize(
     if !self_val.as_io_inner().is_uninit() {
         return Err(MonorubyErr::runtimeerr("reinitializing File"));
     }
-    file_init(vm, globals, lfp, self_val)?;
+    file_init(vm, globals, arg0, arg1, arg2, kw_rest, self_val)?;
     Ok(self_val)
 }
 
 /// [`file_initialize`]'s work on `obj`, its receiver.
-fn file_init(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, mut obj: Value) -> Result<()> {
+fn file_init(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+    mut obj: Value,
+) -> Result<()> {
     // The `**opts` Hash stays in its frame slot, so it is rooted across
     // the conversions below (`to_int`, `to_path`, the mode's or `path:`'s
     // `to_str`, `flags:`'s `to_int`) and a FIFO's parked open.
-    let kw_hash = lfp.try_arg(3).filter(|v| v.try_hash_ty().is_some());
+    let kw_hash = arg3.filter(|v| v.try_hash_ty().is_some());
     let kw = kw_hash.map(|h| h.as_hash());
     // A descriptor in place of the path is `IO#initialize`'s business —
     // unless a third positional argument is there: `perm` is File's only,
     // so that form always names a path (`rb_file_initialize`).
-    if lfp.try_arg(2).is_none()
-        && let Some(fd) = lfp.arg(0).check_to_int(vm, globals)?
+    if arg2.is_none()
+        && let Some(fd) = arg0.check_to_int(vm, globals)?
     {
-        return super::io::io_init_from_fd(vm, globals, obj, fd, lfp.try_arg(1), kw);
+        return super::io::io_init_from_fd(vm, globals, obj, fd, arg1, kw);
     }
     // `rb_scan_open_args`: the path is converted first, then the mode and
     // the options are read (`rb_io_extract_modeenc`), then `perm`.
-    let path_rs = to_path_rstring(vm, globals, lfp.arg(0))?;
+    let path_rs = to_path_rstring(vm, globals, arg0)?;
     let path_bytes = path_rs.as_bytes().to_vec();
     // Read now: `path_rs` may be a fresh String (`to_path`'s); the
     // conversions below run Ruby and a FIFO's open parks the thread,
@@ -1553,7 +1566,7 @@ fn file_init(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, mut obj: Value)
             Ok((f, b, s))
         }
     }
-    let pos_mode = lfp.try_arg(1).filter(|v| !v.is_nil());
+    let pos_mode = arg1.filter(|v| !v.is_nil());
     let mut parsed = match pos_mode {
         Some(m) => Some(parse_mode(vm, globals, m)?),
         None => None,
@@ -1578,7 +1591,7 @@ fn file_init(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, mut obj: Value)
     // Creation permissions: the positional argument after the mode or the
     // `perm:` keyword (both is an error), only applied when the open
     // creates the file.
-    let pos_perm = lfp.try_arg(2).filter(|v| !v.is_nil());
+    let pos_perm = arg2.filter(|v| !v.is_nil());
     let kw_perm = super::io::kw_opt(vm, globals, &kw, "perm")?;
     if pos_perm.is_some() && kw_perm.is_some() {
         return Err(MonorubyErr::argumenterr("perm specified twice"));
@@ -1667,14 +1680,12 @@ fn file_init(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, mut obj: Value)
     super::io::init_io_encodings(
         vm,
         globals,
-        lfp,
         obj,
         &mode,
         readable,
         encs,
         enc_names.is_some_and(|n| n.bom),
         binmode,
-        0..0,
         kw_hash,
     )
 }
@@ -2805,11 +2816,11 @@ fn value_to_timeval(
 fn utime_impl(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
     follow_symlinks: bool,
 ) -> Result<Value> {
     use std::os::unix::ffi::OsStrExt;
-    let args = lfp.arg(0).as_array();
+    let args = arg0.as_array();
     if args.len() < 2 {
         return Err(MonorubyErr::argumenterr(format!(
             "wrong number of arguments (given {}, expected 2+)",
@@ -2857,8 +2868,14 @@ fn utime_impl(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/utime.html]
 #[monoruby_builtin]
-fn utime(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    utime_impl(vm, globals, lfp, true)
+fn utime(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    utime_impl(vm, globals, rest.as_val(), true)
 }
 
 ///
@@ -2869,18 +2886,24 @@ fn utime(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/File/s/lutime.html]
 #[monoruby_builtin]
-fn lutime(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    utime_impl(vm, globals, lfp, false)
+fn lutime(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    #[rest] rest: Array,
+) -> Result<Value> {
+    utime_impl(vm, globals, rest.as_val(), false)
 }
 
 fn chown_impl(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
     follow_symlinks: bool,
 ) -> Result<Value> {
     use std::os::unix::ffi::OsStrExt;
-    let args = lfp.arg(0).as_array();
+    let args = arg0.as_array();
     if args.len() < 2 {
         return Err(MonorubyErr::argumenterr(format!(
             "wrong number of arguments (given {}, expected 2+)",
@@ -2938,10 +2961,11 @@ fn chown_impl(
 fn file_chown(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    chown_impl(vm, globals, lfp, true)
+    chown_impl(vm, globals, rest.as_val(), true)
 }
 
 ///
@@ -2956,10 +2980,11 @@ fn file_chown(
 fn file_lchown(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
-    chown_impl(vm, globals, lfp, false)
+    chown_impl(vm, globals, rest.as_val(), false)
 }
 
 ///
@@ -3028,16 +3053,14 @@ fn system_time_parts(t: std::time::SystemTime) -> (i64, i64) {
 fn file_time_attr(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
     f: impl FnOnce(&std::fs::Metadata) -> std::io::Result<std::time::SystemTime>,
 ) -> Result<Value> {
-    let path = to_path(vm, globals, lfp.arg(0))?;
-    let metadata = std::fs::metadata(&path).map_err(|e| {
-        MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_stat", &path)
-    })?;
-    let t = f(&metadata).map_err(|e| {
-        MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_time", &path)
-    })?;
+    let path = to_path(vm, globals, arg0)?;
+    let metadata = std::fs::metadata(&path)
+        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_stat", &path))?;
+    let t = f(&metadata)
+        .map_err(|e| MonorubyErr::errno_with_path(&globals.store, &e, "rb_file_s_time", &path))?;
     system_time_to_value(t)
 }
 
@@ -3052,10 +3075,11 @@ fn file_time_attr(
 fn file_atime(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    file_time_attr(vm, globals, lfp, |m| m.accessed())
+    file_time_attr(vm, globals, arg0, |m| m.accessed())
 }
 
 ///
@@ -3069,10 +3093,11 @@ fn file_atime(
 fn file_mtime(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    file_time_attr(vm, globals, lfp, |m| m.modified())
+    file_time_attr(vm, globals, arg0, |m| m.modified())
 }
 
 ///

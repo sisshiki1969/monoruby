@@ -230,8 +230,12 @@ impl Fiber {
     /// bookkeeping, then a resume-style switch. The switch-back side
     /// (yield or termination) is handled in [`Self::receive_switch_back`].
     ///
-    pub fn resume(&mut self, vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
-        let arg0 = lfp.arg(0).as_array();
+    pub fn resume(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        arg0: Array,
+    ) -> Result<Value> {
         self.check_resumable(vm)?;
         self.check_owner(vm)?;
         match self.state() {

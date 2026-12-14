@@ -39,10 +39,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("==", PROC_EQ_SIG).aliases(&["eql?"]),
     );
     globals.define_builtin_func(PROC_CLASS, "hash", proc_hash, 0);
-    globals.define_builtin(
-        PROC_CLASS,
-        builtin("parameters", parameters, 0).kw(&["lambda"]),
-    );
+    globals.define_builtin(PROC_CLASS, builtin_sig("parameters", PARAMETERS_SIG));
     // `ruby2_keywords` is a marker method used by CRuby to tag a proc/method
     // so that its rest args can pass a trailing keyword hash through to
     // another method. monoruby does not distinguish keyword args from a
@@ -528,15 +525,18 @@ fn lambda_(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Proc/i/parameters.html]
 #[monoruby_builtin]
-fn parameters(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn parameters(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[kw] lambda: Option<Value>,
+) -> Result<Value> {
     // `lambda:` keyword (slot 0, after positional max of 0) overrides
     // whether required positionals are tagged `:req` (lambda) or
     // `:opt` (block). Absent — or explicitly `nil` — ⇒ use the proc's
     // own lambda-ness (CRuby ignores a `nil` override).
-    let lambda_override = lfp
-        .try_arg(0)
-        .filter(|v| !v.is_nil())
-        .map(|v| v.as_bool());
+    let lambda_override = lambda.filter(|v| !v.is_nil()).map(|v| v.as_bool());
     let proc = Proc::new(lfp.self_val());
     if proc.func_id() == METHOD_TO_PROC_BODY_FUNCID
         && let Some(m) = proc.self_val().is_method()

@@ -68,9 +68,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store.set_default_neq(neq_fid);
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
-        builtin("instance_eval", instance_eval, 0)
-            .rest()
-            .effect(Effect::EVAL),
+        builtin_sig("instance_eval", INSTANCE_EVAL_SIG).effect(Effect::EVAL),
     );
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
@@ -653,10 +651,11 @@ fn instance_eval(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    #[rest] rest: Array,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     vm.push_instance_eval_context(self_val);
-    let res = instance_eval_inner(vm, globals, lfp, self_val, pc);
+    let res = instance_eval_inner(vm, globals, rest.as_val(), lfp.block(), self_val, pc);
     vm.pop_class_context();
     res
 }
@@ -664,13 +663,14 @@ fn instance_eval(
 fn instance_eval_inner(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
+    block: Option<BlockHandler>,
     self_val: Value,
     pc: BytecodePtr,
 ) -> Result<Value> {
-    let args = lfp.arg(0).as_array();
+    let args = arg0.as_array();
     let argc = args.len();
-    if let Some(bh) = lfp.block() {
+    if let Some(bh) = block {
         if argc > 0 {
             return Err(MonorubyErr::wrong_number_of_arg(0, argc));
         }

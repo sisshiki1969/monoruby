@@ -79,22 +79,14 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("raise", raise, 0)
-            .max(3)
-            .kw(&["cause"])
-            .kw_rest()
-            .module_function(),
+        builtin_sig("raise", RAISE_SIG).module_function(),
     );
     // CRuby aliases `fail` to the same `rb_f_raise` callback (variadic).
     // Use the identical signature so `cause:` ends up at the same
     // `lfp.try_arg(3)` slot in the shared trampoline.
     globals.define_builtin(
         kernel_class,
-        builtin("fail", raise, 0)
-            .max(3)
-            .kw(&["cause"])
-            .kw_rest()
-            .module_function(),
+        builtin_sig("fail", RAISE_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
@@ -125,18 +117,13 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("Integer", kernel_integer, 1)
-            .max(2)
-            .kw(&["exception"])
-            .module_function(),
+        builtin_sig("Integer", KERNEL_INTEGER_SIG).module_function(),
     );
     // `Float()` itself is Ruby (builtins/kernel.rb): a Float or an
     // Integer argument returns there. Everything else lands here.
     globals.define_builtin(
         kernel_class,
-        builtin("__float", kernel_float, 1)
-            .kw(&["exception"])
-            .module_function(),
+        builtin_sig("__float", KERNEL_FLOAT_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
@@ -144,10 +131,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("Rational", kernel_rational, 1)
-            .max(2)
-            .kw(&["exception"])
-            .module_function(),
+        builtin_sig("Rational", KERNEL_RATIONAL_SIG).module_function(),
     );
     globals.define_builtin(
         kernel_class,
@@ -175,8 +159,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("eval", eval, 1)
-            .max(4)
+        builtin_sig("eval", EVAL_SIG)
             .module_function()
             .effect(Effect::EVAL),
     );
@@ -380,7 +363,10 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin_func(kernel_class, "__check_stack", check_stack, 0);
     globals.define_builtin_func(kernel_class, "__instance_ty", instance_ty, 0);
     globals.define_builtin_func(kernel_class, "__backtrace_limit", backtrace_limit, 0);
-    globals.define_builtin_func(kernel_class, "__caller_frames", caller_frames, 1);
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__caller_frames", CALLER_FRAMES_SIG),
+    );
     globals.define_builtin(
         kernel_class,
         builtin_sig("__location_label", LOCATION_LABEL_OF_SIG),
@@ -532,7 +518,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin("define_singleton_method", define_singleton_method, 1).max(2),
+        builtin_sig("define_singleton_method", DEFINE_SINGLETON_METHOD_SIG),
     );
     globals.define_builtin(kernel_class, builtin_sig("methods", METHODS_SIG));
     globals.define_builtin(
@@ -1136,23 +1122,30 @@ fn fix_system_exit_status(globals: &mut Globals, err: &mut MonorubyErr, ex: Valu
 }
 
 #[monoruby_builtin]
-fn raise(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn raise(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    #[kw(cause)] cause_kwarg: Option<Value>,
+    #[kw_rest] kw_rest_: Option<Value>,
+) -> Result<Value> {
     // `cause:` kwarg is at slot 3 (positional_max=3 for the shared
     // raise/fail trampoline); leftover keywords (kw_rest) land in slot
     // 4. CRuby extracts only `cause:` from genuine keywords — any
     // remaining keywords act as a trailing positional Hash (the
     // message), per https://bugs.ruby-lang.org/issues/8257#note-36
     // (`raise(data_error, data: 42)`).
-    let cause_kwarg = lfp.try_arg(3);
-    let kw_rest = lfp
-        .try_arg(4)
-        .filter(|v| v.try_hash_ty().is_some_and(|h| h.len() != 0));
+    let kw_rest = kw_rest_.filter(|v| v.try_hash_ty().is_some_and(|h| h.len() != 0));
     let mut args = vec![];
-    if let Some(a0) = lfp.try_arg(0) {
+    if let Some(a0) = arg0 {
         args.push(a0);
-        if let Some(a1) = lfp.try_arg(1) {
+        if let Some(a1) = arg1 {
             args.push(a1);
-            if let Some(a2) = lfp.try_arg(2) {
+            if let Some(a2) = arg2 {
                 args.push(a2);
             }
         }
@@ -1516,10 +1509,11 @@ fn caller(
 fn caller_frames(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
-    let level = lfp.arg(0).num2long(vm, globals)?.max(0) as usize + 1;
+    let level = arg0.num2long(vm, globals)?.max(0) as usize + 1;
     let mut cfp = vm.cfp();
     let mut v = Vec::new();
     let mut inner_cfp: Option<crate::executor::Cfp> = None;
@@ -2569,23 +2563,25 @@ fn bool_expected(store: &Store, name: &str, v: Value) -> Result<bool> {
 fn kernel_integer(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    #[kw(exception)] exception_: Option<Value>,
 ) -> Result<Value> {
     // `exception:` keyword is stored after the positional max (2).
-    let exception = match lfp.try_arg(2) {
+    let exception = match exception_ {
         Some(v) => bool_expected(&globals.store, "exception", v)?,
         None => true,
     };
-    let arg0 = lfp.arg(0);
-    if arg0.is_fixnum() && lfp.try_arg(1).is_none() {
+    if arg0.is_fixnum() && arg1.is_none() {
         return Ok(arg0);
     }
     // `hard` is set around the steps whose errors `exception: false`
     // does not turn into nil on CRuby either: the radix, `to_str` (and
     // what it answers), an ASCII-incompatible String.
     let mut hard = false;
-    match kernel_integer_inner(vm, globals, lfp, exception, &mut hard) {
+    match kernel_integer_inner(vm, globals, arg0, arg1, exception, &mut hard) {
         Ok(v) => Ok(v),
         Err(e) if exception || hard => Err(e),
         Err(_) => Ok(Value::nil()),
@@ -2621,11 +2617,11 @@ fn kernel_must_ascii_compatible(globals: &Globals, s: &RStringInner) -> Result<(
 fn kernel_integer_inner(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    arg0: Value,
+    arg1: Option<Value>,
     exception: bool,
     hard: &mut bool,
 ) -> Result<Value> {
-    let arg0 = lfp.arg(0);
     // nil -> TypeError ("can't convert nil into Integer"), always; under
     // `exception: false` the outer wrapper turns this into nil.
     if arg0.is_nil() {
@@ -2634,7 +2630,7 @@ fn kernel_integer_inner(
     // Optional second argument: explicit `base` (0 = autodetect from
     // the string's prefix; 2..=36 = forced base, with the prefix
     // optional — `Integer("0x42", 16)` is ok but `("0x42", 10)` errors).
-    let base = if let Some(b) = lfp.try_arg(1) {
+    let base = if let Some(b) = arg1 {
         *hard = true;
         let b = b.num2long(vm, globals)?;
         if b < 0 || b > 36 || b == 1 {
@@ -3036,15 +3032,17 @@ fn hex_digit_value(b: u8) -> Option<u32> {
 fn kernel_float(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    #[kw(exception)] exception_: Option<Value>,
 ) -> Result<Value> {
     // `exception:` keyword is stored after the positional max (1).
-    let exception = match lfp.try_arg(1) {
+    let exception = match exception_ {
         Some(v) => bool_expected(&globals.store, "exception", v)?,
         None => true,
     };
-    match kernel_float_inner(vm, globals, lfp) {
+    match kernel_float_inner(vm, globals, arg0) {
         Ok(v) => Ok(v),
         Err(e) => {
             if exception {
@@ -3056,8 +3054,7 @@ fn kernel_float(
     }
 }
 
-fn kernel_float_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
-    let arg0 = lfp.arg(0);
+fn kernel_float_inner(vm: &mut Executor, globals: &mut Globals, arg0: Value) -> Result<Value> {
     if arg0.is_nil() {
         return Err(MonorubyErr::typeerr("can't convert nil into Float"));
     }
@@ -3534,15 +3531,18 @@ fn complex_real_value(f: f64) -> Value {
 fn kernel_rational(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    _: Lfp,
     _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    #[kw(exception)] exception_: Option<Value>,
 ) -> Result<Value> {
     // `exception:` keyword is stored after the positional max (2).
-    let exception = match lfp.try_arg(2) {
+    let exception = match exception_ {
         Some(v) => bool_expected(&globals.store, "exception", v)?,
         None => true,
     };
-    match kernel_rational_inner(vm, globals, lfp) {
+    match kernel_rational_inner(vm, globals, arg0, arg1) {
         Ok(v) => Ok(v),
         Err(e) => {
             if exception {
@@ -3554,9 +3554,13 @@ fn kernel_rational(
     }
 }
 
-fn kernel_rational_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
-    let a = lfp.arg(0);
-    if let Some(b) = lfp.try_arg(1) {
+fn kernel_rational_inner(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    a: Value,
+    b_opt: Option<Value>,
+) -> Result<Value> {
+    if let Some(b) = b_opt {
         // Two-argument form: Rational(a, b)
         if a.is_nil() || b.is_nil() {
             return Err(rational_type_error(
@@ -4242,9 +4246,18 @@ fn downgrade_eval_fatal(err: MonorubyErr) -> MonorubyErr {
 }
 
 #[monoruby_builtin]
-fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    let src_encoding = crate::builtins::eval_src_encoding(lfp.arg(0));
-    let expr = crate::builtins::eval_source_bytes(vm, globals, lfp.arg(0))?;
+fn eval(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+) -> Result<Value> {
+    let src_encoding = crate::builtins::eval_src_encoding(arg0);
+    let expr = crate::builtins::eval_source_bytes(vm, globals, arg0)?;
     let cfp = vm.cfp();
     let caller_cfp = cfp.prev().unwrap();
     // The eval body is anchored to the Ruby scope that *wrote* the
@@ -4253,18 +4266,18 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
     // (`send`, a Rust helper, mspec, …). The location below still
     // comes from the immediate caller, whose pc we were handed.
     let outer_cfp = caller_cfp.nearest_ruby_frame();
-    let fname = if let Some(f) = lfp.try_arg(2) {
+    let fname = if let Some(f) = arg2 {
         crate::builtins::eval_file_name(vm, globals, f)?
     } else {
         let caller_loc = globals.store.get_caller_loc(caller_cfp, Some(pc));
         format!("(eval at {})", caller_loc)
     };
-    let lineno: i64 = if let Some(l) = lfp.try_arg(3) {
+    let lineno: i64 = if let Some(l) = arg3 {
         l.num2long(vm, globals)?
     } else {
         1
     };
-    if let Some(bind) = lfp.try_arg(1)
+    if let Some(bind) = arg1
         && !bind.is_nil()
     {
         let binding = if let Some(b) = Binding::try_new(bind) {
@@ -4272,7 +4285,7 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
         } else {
             return Err(MonorubyErr::typeerr("Binding expected"));
         };
-        let script = tracepoint::eval_script(globals, lfp.arg(0), &expr);
+        let script = tracepoint::eval_script(globals, arg0, &expr);
         let compiled = globals.compile_script_binding(expr, fname, binding, lineno, src_encoding);
         // The source's warnings, whether it compiled or not: CRuby
         // prints them before it raises the SyntaxError of a source.
@@ -4287,7 +4300,7 @@ fn eval(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
         })
     } else {
         crate::codegen::runtime::convert_frame_for_capture(vm, cfp, outer_cfp)?;
-        let script = tracepoint::eval_script(globals, lfp.arg(0), &expr);
+        let script = tracepoint::eval_script(globals, arg0, &expr);
         let fid = globals.compile_script_eval(expr, fname, outer_cfp, None, lineno, src_encoding);
         let fid = vm
             .flush_compile_warnings_with(globals, fid)
@@ -7055,6 +7068,8 @@ fn define_singleton_method(
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     warn_if_chilled_string(vm, globals, self_val)?;
@@ -7064,13 +7079,13 @@ fn define_singleton_method(
     if self_val.is_frozen() && !self_val.is_special_singleton() {
         return Err(MonorubyErr::cant_modify_frozen(&globals.store, self_val));
     }
-    let name = super::module::defined_method_name(vm, globals, lfp, false)?;
+    let name = super::module::defined_method_name(vm, globals, arg0, arg1, lfp.block(), false)?;
     // For a proc/block body, the runtime LFP carries the *block*'s
     // FuncId. `super` resolution (`find_super`) reads that FuncId's
     // `name`, so it must be set or it panics. Mirror the decoration
     // that `Module#define_method` performs.
     let block_fid_to_decorate: Option<FuncId>;
-    let func_id = if let Some(method) = lfp.try_arg(1) {
+    let func_id = if let Some(method) = arg1 {
         if let Some(proc) = method.is_proc() {
             let fid = globals.define_proc_method(proc);
             globals.store[fid].set_method_style();

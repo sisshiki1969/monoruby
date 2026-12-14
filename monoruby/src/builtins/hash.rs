@@ -267,7 +267,7 @@ pub(super) fn init(globals: &mut Globals) {
     }
     globals.define_builtin_singleton(env, builtin_sig("merge!", ENV_MERGE_BANG_SIG));
     globals.define_builtin_singleton(env, builtin_sig("update", ENV_MERGE_BANG_SIG));
-    globals.define_builtin_singleton(env, builtin("replace", env_replace, 1));
+    globals.define_builtin_singleton(env, builtin_sig("replace", ENV_REPLACE_SIG));
     // The destructive methods. Each removal is an `unsetenv`, so the
     // variable also leaves the environment a child process inherits.
     globals.define_builtin_singleton(env, builtin("clear", env_clear, 0));
@@ -354,16 +354,16 @@ fn hash_to_sized_enum(
     vm: &mut Executor,
     globals: &Globals,
     method: IdentId,
-    lfp: Lfp,
+    self_val: Value,
     pc: BytecodePtr,
 ) -> Result<Value> {
     // The Enumerator records the name the *call site* used, so
     // `{a: 1}.filter` reads `…:filter` rather than `…:select` (CRuby's
     // `rb_frame_this_func()`); `method` is the definition name, and the
     // fallback wherever the call site cannot be trusted to name it.
-    let method = super::kernel::invoked_name(vm, globals, lfp.self_val(), method);
-    let size = Value::integer(lfp.self_val().as_hash().len() as i64);
-    vm.generate_enumerator_with_size(method, lfp.self_val(), lfp.iter().collect(), pc, Some(size))
+    let method = super::kernel::invoked_name(vm, globals, self_val, method);
+    let size = Value::integer(self_val.as_hash().len() as i64);
+    vm.generate_enumerator_with_size(method, self_val, vec![], pc, Some(size))
 }
 
 ///
@@ -2516,7 +2516,7 @@ fn each(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> 
     let bh = match lfp.block() {
         None => {
             let id = IdentId::EACH;
-            return hash_to_sized_enum(vm, globals, id, lfp, pc);
+            return hash_to_sized_enum(vm, globals, id, lfp.self_val(), pc);
         }
         Some(block) => block,
     };
@@ -2551,7 +2551,7 @@ fn select(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -
     let bh = match lfp.block() {
         None => {
             let id = IdentId::get_id("select");
-            return hash_to_sized_enum(vm, globals, id, lfp, pc);
+            return hash_to_sized_enum(vm, globals, id, lfp.self_val(), pc);
         }
         Some(block) => block,
     };
@@ -2596,11 +2596,11 @@ fn select_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
     let bh = match lfp.block() {
         None => {
             let id = IdentId::get_id("select!");
-            return hash_to_sized_enum(vm, globals, id, lfp, pc);
+            return hash_to_sized_enum(vm, globals, id, lfp.self_val(), pc);
         }
         Some(block) => block,
     };
-    let changed = hash_delete_where(vm, globals, lfp, bh, false)?;
+    let changed = hash_delete_where(vm, globals, lfp.self_val(), bh, false)?;
     Ok(if changed {
         lfp.self_val()
     } else {
@@ -2622,11 +2622,10 @@ fn select_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 fn hash_delete_where(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
     bh: BlockHandler,
     delete_when: bool,
 ) -> Result<bool> {
-    let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
     let data = vm.get_block_data(globals, bh)?;
     let hash = self_val.as_hash();
@@ -2770,7 +2769,7 @@ fn reject(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -
     let bh = match lfp.block() {
         None => {
             let id = IdentId::get_id("reject");
-            return hash_to_sized_enum(vm, globals, id, lfp, pc);
+            return hash_to_sized_enum(vm, globals, id, lfp.self_val(), pc);
         }
         Some(block) => block,
     };
@@ -2808,11 +2807,11 @@ fn delete_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
     let bh = match lfp.block() {
         None => {
             let id = IdentId::get_id("delete_if");
-            return hash_to_sized_enum(vm, globals, id, lfp, pc);
+            return hash_to_sized_enum(vm, globals, id, lfp.self_val(), pc);
         }
         Some(block) => block,
     };
-    hash_delete_where(vm, globals, lfp, bh, true)?;
+    hash_delete_where(vm, globals, lfp.self_val(), bh, true)?;
     Ok(lfp.self_val())
 }
 
@@ -2828,11 +2827,11 @@ fn reject_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
     let bh = match lfp.block() {
         None => {
             let id = IdentId::get_id("reject!");
-            return hash_to_sized_enum(vm, globals, id, lfp, pc);
+            return hash_to_sized_enum(vm, globals, id, lfp.self_val(), pc);
         }
         Some(block) => block,
     };
-    let changed = hash_delete_where(vm, globals, lfp, bh, true)?;
+    let changed = hash_delete_where(vm, globals, lfp.self_val(), bh, true)?;
     Ok(if changed {
         lfp.self_val()
     } else {
@@ -2882,7 +2881,7 @@ fn sort(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     let pairs = Array::new_from_vec(pairs);
     vm.with_temp_scope(|vm| {
         vm.temp_push(pairs.into());
-        super::array::sort_inner(vm, globals, lfp, pairs)
+        super::array::sort_inner(vm, globals, lfp.block(), pairs)
     })
 }
 
@@ -3493,12 +3492,12 @@ fn env_to_sized_enum(
     vm: &mut Executor,
     globals: &Globals,
     method: &str,
-    lfp: Lfp,
+    self_val: Value,
     pc: BytecodePtr,
 ) -> Result<Value> {
-    let method = super::kernel::invoked_name(vm, globals, lfp.self_val(), IdentId::get_id(method));
+    let method = super::kernel::invoked_name(vm, globals, self_val, IdentId::get_id(method));
     let size = Value::integer(crate::environ::count() as i64);
-    vm.generate_enumerator_with_size(method, lfp.self_val(), lfp.iter().collect(), pc, Some(size))
+    vm.generate_enumerator_with_size(method, self_val, vec![], pc, Some(size))
 }
 
 /// `ENV.size` / `ENV.length`: the number of variables in the process
@@ -4047,7 +4046,7 @@ fn env_delete_if(
     pc: BytecodePtr,
 ) -> Result<Value> {
     let Some(bh) = lfp.block() else {
-        return env_to_sized_enum(vm, globals, "delete_if", lfp, pc);
+        return env_to_sized_enum(vm, globals, "delete_if", lfp.self_val(), pc);
     };
     env_remove_where(vm, globals, bh, true)?;
     Ok(lfp.self_val())
@@ -4061,7 +4060,7 @@ fn env_reject_bang(
     pc: BytecodePtr,
 ) -> Result<Value> {
     let Some(bh) = lfp.block() else {
-        return env_to_sized_enum(vm, globals, "reject!", lfp, pc);
+        return env_to_sized_enum(vm, globals, "reject!", lfp.self_val(), pc);
     };
     let removed = env_remove_where(vm, globals, bh, true)?;
     // `reject!` reports "nothing changed" with nil; `delete_if` always
@@ -4089,7 +4088,7 @@ fn env_keep_if(
     pc: BytecodePtr,
 ) -> Result<Value> {
     let Some(bh) = lfp.block() else {
-        return env_to_sized_enum(vm, globals, "keep_if", lfp, pc);
+        return env_to_sized_enum(vm, globals, "keep_if", lfp.self_val(), pc);
     };
     env_remove_where(vm, globals, bh, false)?;
     Ok(lfp.self_val())
@@ -4103,7 +4102,7 @@ fn env_select_bang(
     pc: BytecodePtr,
 ) -> Result<Value> {
     let Some(bh) = lfp.block() else {
-        return env_to_sized_enum(vm, globals, "select!", lfp, pc);
+        return env_to_sized_enum(vm, globals, "select!", lfp.self_val(), pc);
     };
     let removed = env_remove_where(vm, globals, bh, false)?;
     Ok(if removed == 0 {
@@ -4132,7 +4131,7 @@ fn env_each_pair(
     pc: BytecodePtr,
 ) -> Result<Value> {
     let Some(bh) = lfp.block() else {
-        return env_to_sized_enum(vm, globals, "each_pair", lfp, pc);
+        return env_to_sized_enum(vm, globals, "each_pair", lfp.self_val(), pc);
     };
     let data = vm.get_block_data(globals, bh)?;
     // The snapshot is the copied-out bytes: a pair's Strings are made
@@ -4160,7 +4159,15 @@ fn env_each_key(
     lfp: Lfp,
     pc: BytecodePtr,
 ) -> Result<Value> {
-    env_each_half(vm, globals, lfp, pc, false, "each_key")
+    env_each_half(
+        vm,
+        globals,
+        lfp.self_val(),
+        lfp.block(),
+        pc,
+        false,
+        "each_key",
+    )
 }
 
 #[monoruby_builtin]
@@ -4170,19 +4177,28 @@ fn env_each_value(
     lfp: Lfp,
     pc: BytecodePtr,
 ) -> Result<Value> {
-    env_each_half(vm, globals, lfp, pc, true, "each_value")
+    env_each_half(
+        vm,
+        globals,
+        lfp.self_val(),
+        lfp.block(),
+        pc,
+        true,
+        "each_value",
+    )
 }
 
 fn env_each_half(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    self_val: Value,
+    bh: Option<BlockHandler>,
     pc: BytecodePtr,
     values: bool,
     name: &str,
 ) -> Result<Value> {
-    let Some(bh) = lfp.block() else {
-        return env_to_sized_enum(vm, globals, name, lfp, pc);
+    let Some(bh) = bh else {
+        return env_to_sized_enum(vm, globals, name, self_val, pc);
     };
     let data = vm.get_block_data(globals, bh)?;
     let env = EnvReader::new(globals);
@@ -4194,7 +4210,7 @@ fn env_each_half(
         };
         vm.invoke_block(globals, &data, &[s])?;
     }
-    Ok(lfp.self_val())
+    Ok(self_val)
 }
 
 ///
@@ -4283,7 +4299,7 @@ fn env_select(
     pc: BytecodePtr,
 ) -> Result<Value> {
     let Some(bh) = lfp.block() else {
-        return env_to_sized_enum(vm, globals, "select", lfp, pc);
+        return env_to_sized_enum(vm, globals, "select", lfp.self_val(), pc);
     };
     let data = vm.get_block_data(globals, bh)?;
     let env = EnvReader::new(globals);
@@ -4323,7 +4339,7 @@ fn env_reject(
     pc: BytecodePtr,
 ) -> Result<Value> {
     let Some(bh) = lfp.block() else {
-        return env_to_sized_enum(vm, globals, "reject", lfp, pc);
+        return env_to_sized_enum(vm, globals, "reject", lfp.self_val(), pc);
     };
     let data = vm.get_block_data(globals, bh)?;
     let env = EnvReader::new(globals);
@@ -4479,16 +4495,17 @@ fn env_replace(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     // `env_replace`: the names are taken before the argument is even
     // converted.
     let live = crate::environ::Snapshot::take();
     let mut stale: Vec<&[u8]> = live.iter().map(|(name, _)| name).collect();
     // `if (env == hash) return env;` (#2157).
-    if lfp.arg(0).id() == lfp.self_val().id() {
+    if arg0.id() == lfp.self_val().id() {
         return Ok(lfp.self_val());
     }
-    let other = lfp.arg(0).coerce_to_hash(vm, globals)?;
+    let other = arg0.coerce_to_hash(vm, globals)?;
     let pairs: Vec<(Value, Value)> = other.iter().collect();
     // The pairs wait on the temp stack until they are stored, as in
     // `env_merge_bang`: the Hash may be a `to_hash` answer nothing else
@@ -4719,11 +4736,11 @@ fn keep_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
     let bh = match lfp.block() {
         None => {
             let id = IdentId::get_id("keep_if");
-            return hash_to_sized_enum(vm, globals, id, lfp, pc);
+            return hash_to_sized_enum(vm, globals, id, lfp.self_val(), pc);
         }
         Some(block) => block,
     };
-    hash_delete_where(vm, globals, lfp, bh, false)?;
+    hash_delete_where(vm, globals, lfp.self_val(), bh, false)?;
     Ok(lfp.self_val())
 }
 

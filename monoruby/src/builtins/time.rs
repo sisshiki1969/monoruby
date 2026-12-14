@@ -227,34 +227,19 @@ pub(super) fn init(globals: &mut Globals) {
     // keyword arguments) working.
     globals.define_builtin(
         TIME_CLASS,
-        builtin("initialize", time_initialize, 0)
-            .max(7)
-            .kw(&["in", "precision"])
-            .private(),
+        builtin_sig("initialize", TIME_INITIALIZE_SIG).private(),
     );
     globals.define_builtin(
         TIME_CLASS,
-        builtin("local", time_local, 1).max(10).class_method(),
+        builtin_sig("local", TIME_LOCAL_SIG).class_method(),
     );
-    globals.define_builtin(
-        TIME_CLASS,
-        builtin("utc", time_gm, 1).max(10).class_method(),
-    );
+    globals.define_builtin(TIME_CLASS, builtin_sig("utc", TIME_GM_SIG).class_method());
     // `Time.mktime` / `.gm` are `rb_define_alias`es of `.local` / `.utc`.
     let time_meta = globals.store.get_metaclass(TIME_CLASS).id();
     globals.define_builtin_alias(time_meta, "mktime", "local");
     globals.define_builtin_alias(time_meta, "gm", "utc");
-    globals.define_builtin(
-        TIME_CLASS,
-        builtin("now", time_now, 0)
-            .max(7)
-            .kw(&["in"])
-            .class_method(),
-    );
-    globals.define_builtin(
-        TIME_CLASS,
-        builtin("at", time_at, 1).max(3).kw(&["in"]).class_method(),
-    );
+    globals.define_builtin(TIME_CLASS, builtin_sig("now", TIME_NOW_SIG).class_method());
+    globals.define_builtin(TIME_CLASS, builtin_sig("at", TIME_AT_SIG).class_method());
     globals.store[TIME_CLASS].set_alloc_func(time_alloc_func);
 
     globals.define_builtin(TIME_CLASS, builtin("gmtime", gmtime, 0).aliases(&["utc"]));
@@ -307,9 +292,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_alias(TIME_CLASS, "iso8601", "xmlschema");
     globals.define_builtin_func(TIME_CLASS, "asctime", asctime, 0);
     globals.define_builtin_func(TIME_CLASS, "ctime", asctime, 0);
-    globals.define_builtin(TIME_CLASS, builtin("floor", floor_, 0).max(1));
-    globals.define_builtin(TIME_CLASS, builtin("ceil", ceil_, 0).max(1));
-    globals.define_builtin(TIME_CLASS, builtin("round", round_, 0).max(1));
+    globals.define_builtin(TIME_CLASS, builtin_sig("floor", FLOOR__SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("ceil", CEIL__SIG));
+    globals.define_builtin(TIME_CLASS, builtin_sig("round", ROUND__SIG));
     globals.define_builtin(
         TIME_CLASS,
         builtin_sig("deconstruct_keys", DECONSTRUCT_KEYS__SIG),
@@ -317,7 +302,7 @@ pub(super) fn init(globals: &mut Globals) {
     // CRuby's `Time#_dump(limit=0)` accepts the marshal recursion limit;
     // Marshal.dump passes it, so allow the optional argument (ignored).
     globals.define_builtin(TIME_CLASS, builtin_sig("_dump", _DUMP_SIG).private());
-    globals.define_builtin_class_func(TIME_CLASS, "_load", _load, 1);
+    globals.define_builtin(TIME_CLASS, builtin_sig("_load", _LOAD_SIG).class_method());
     // Mark `_load` private at the metaclass level so
     // `Time.private_methods.include?(:_load)` is true and `Time._load(...)`
     // raises NoMethodError, matching CRuby's `private_class_method :_load`.
@@ -412,8 +397,8 @@ fn deconstruct_keys_(
     Ok(Value::hash(map))
 }
 
-fn wday_val(lfp: &Lfp) -> u32 {
-    match lfp.self_val().as_time() {
+fn wday_val(self_val: Value) -> u32 {
+    match self_val.as_time() {
         TimeInner::Local(t, _) => t.weekday().num_days_from_sunday(),
         TimeInner::Utc(t) => t.weekday().num_days_from_sunday(),
     }
@@ -427,7 +412,7 @@ fn wday_val(lfp: &Lfp) -> u32 {
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/sunday=3f.html]
 #[monoruby_builtin]
 fn sunday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(wday_val(&lfp) == 0))
+    Ok(Value::bool(wday_val(lfp.self_val()) == 0))
 }
 
 ///
@@ -438,7 +423,7 @@ fn sunday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/monday=3f.html]
 #[monoruby_builtin]
 fn monday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(wday_val(&lfp) == 1))
+    Ok(Value::bool(wday_val(lfp.self_val()) == 1))
 }
 
 ///
@@ -454,7 +439,7 @@ fn tuesday_q(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    Ok(Value::bool(wday_val(&lfp) == 2))
+    Ok(Value::bool(wday_val(lfp.self_val()) == 2))
 }
 
 ///
@@ -470,7 +455,7 @@ fn wednesday_q(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    Ok(Value::bool(wday_val(&lfp) == 3))
+    Ok(Value::bool(wday_val(lfp.self_val()) == 3))
 }
 
 ///
@@ -486,7 +471,7 @@ fn thursday_q(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    Ok(Value::bool(wday_val(&lfp) == 4))
+    Ok(Value::bool(wday_val(lfp.self_val()) == 4))
 }
 
 ///
@@ -497,7 +482,7 @@ fn thursday_q(
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/friday=3f.html]
 #[monoruby_builtin]
 fn friday_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::bool(wday_val(&lfp) == 5))
+    Ok(Value::bool(wday_val(lfp.self_val()) == 5))
 }
 
 ///
@@ -513,7 +498,7 @@ fn saturday_q(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    Ok(Value::bool(wday_val(&lfp) == 6))
+    Ok(Value::bool(wday_val(lfp.self_val()) == 6))
 }
 
 ///
@@ -791,7 +776,13 @@ fn _dump(
 /// of the high word is set) and the legacy UNIX-timestamp format
 /// (bit 31 clear; high = epoch seconds, low = usec).
 #[monoruby_builtin]
-fn _load(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn _load(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg: Value,
+) -> Result<Value> {
     // The receiver is the class the dump named, so a `Time` subclass
     // loads back as itself (CRuby's `time_load` allocates `klass`) —
     // which is also what makes its `.find_timezone` reachable when the
@@ -800,7 +791,6 @@ fn _load(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         .self_val()
         .is_class_or_module()
         .map_or(TIME_CLASS, |m| m.id());
-    let arg = lfp.arg(0);
     let bytes = arg.expect_bytes(&globals.store)?;
     if bytes.len() != 8 {
         return Err(MonorubyErr::typeerr(
@@ -1018,9 +1008,9 @@ fn year_digits(y: i32) -> String {
     }
 }
 
-fn precision_arg(vm: &mut Executor, globals: &mut Globals, lfp: &Lfp) -> Result<u32> {
+fn precision_arg(vm: &mut Executor, globals: &mut Globals, arg0: Option<Value>) -> Result<u32> {
     // `round(nil)` is `round`.
-    if let Some(a) = lfp.try_arg(0).filter(|a| !a.is_nil()) {
+    if let Some(a) = arg0.filter(|a| !a.is_nil()) {
         let v = a.coerce_to_int_i64(vm, globals)?;
         // CRuby has no upper bound here: it rounds an exact rational,
         // so a precision past nine digits simply keeps more of it.
@@ -1101,8 +1091,14 @@ fn apply_subsec(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/floor.html]
 #[monoruby_builtin]
-fn floor_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let p = precision_arg(vm, globals, &lfp)?;
+fn floor_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let p = precision_arg(vm, globals, arg0)?;
     let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), -1, p);
     let derived = derived_time(globals, lfp.self_val(), inner)?;
     globals
@@ -1121,8 +1117,14 @@ fn floor_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/ceil.html]
 #[monoruby_builtin]
-fn ceil_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let p = precision_arg(vm, globals, &lfp)?;
+fn ceil_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let p = precision_arg(vm, globals, arg0)?;
     let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), 1, p);
     let derived = derived_time(globals, lfp.self_val(), inner)?;
     globals
@@ -1141,8 +1143,14 @@ fn ceil_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/i/round.html]
 #[monoruby_builtin]
-fn round_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let p = precision_arg(vm, globals, &lfp)?;
+fn round_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+) -> Result<Value> {
+    let p = precision_arg(vm, globals, arg0)?;
     let (inner, fnum, fden) = apply_subsec(globals, lfp.self_val(), 0, p);
     let derived = derived_time(globals, lfp.self_val(), inner)?;
     globals
@@ -1166,11 +1174,25 @@ fn round_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/s/new.html]
 #[monoruby_builtin]
-fn time_now(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn time_now(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+    arg4: Option<Value>,
+    arg5: Option<Value>,
+    arg6: Option<Value>,
+    #[kw] r#in: Option<Value>,
+) -> Result<Value> {
     // `Time.now` called on a subclass must return an instance of that
     // subclass. (`Time.new` routes through `Class#new` → `#initialize`.)
     let cls = lfp.self_val().as_class().id();
-    time_build(vm, globals, lfp, lfp.self_val(), cls)
+    let args = [arg0, arg1, arg2, arg3, arg4, arg5, arg6];
+    time_build(vm, globals, args, r#in, None, lfp.self_val(), cls)
 }
 
 ///
@@ -1190,6 +1212,15 @@ fn time_initialize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+    arg4: Option<Value>,
+    arg5: Option<Value>,
+    arg6: Option<Value>,
+    #[kw] r#in: Option<Value>,
+    #[kw] precision: Option<Value>,
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
     self_.ensure_not_frozen(&globals.store)?;
@@ -1197,7 +1228,8 @@ fn time_initialize(
     // `.find_timezone` (used to resolve String zones) is a class-level
     // hook: look it up on the receiver's class.
     let class_val = globals.store[cls].get_module().as_val();
-    let built = time_build(vm, globals, lfp, class_val, cls)?;
+    let args = [arg0, arg1, arg2, arg3, arg4, arg5, arg6];
+    let built = time_build(vm, globals, args, r#in, precision, class_val, cls)?;
     *self_.as_time_mut() = built.as_time().clone();
     // The timezone-object path (`Time.new(..., tz)` where tz responds to
     // `local_to_utc`) stores the zone object on the built value's
@@ -1218,22 +1250,24 @@ fn time_initialize(
 }
 
 /// Shared argument handling of `Time.now` and `Time#initialize` (the old
-/// `Time.new`): builds a classed Time value from the call frame's
-/// positional slots 0-6 plus the `in:` (slot 7) / `precision:` (slot 8)
-/// keywords. `tz_lookup` is the object whose `.find_timezone` resolves
-/// String timezones (the Time class or subclass).
+/// `Time.new`): builds a classed Time value from the positionals `args`
+/// (year, …, utc_offset) plus the `in:` / `precision:` keywords.
+/// `tz_lookup` is the object whose `.find_timezone` resolves String
+/// timezones (the Time class or subclass).
 fn time_build(
     vm: &mut Executor,
     globals: &mut Globals,
-    lfp: Lfp,
+    args: [Option<Value>; 7],
+    in_kw: Option<Value>,
+    precision_kw: Option<Value>,
     tz_lookup: Value,
     cls: ClassId,
 ) -> Result<Value> {
-    // The `in:` keyword (slot 7) gives the UTC offset for both
-    // `Time.now(in:)` and `Time.new(y, …, in:)`.
-    let in_arg = lfp.try_arg(7).filter(|v| !v.is_nil());
+    // The `in:` keyword gives the UTC offset for both `Time.now(in:)` and
+    // `Time.new(y, …, in:)`.
+    let in_arg = in_kw.filter(|v| !v.is_nil());
     // No positional args → "now" (optionally in a given offset).
-    if lfp.arg_len() == 0 || (0..7).all(|i| lfp.try_arg(i).is_none()) {
+    if args.iter().all(|v| v.is_none()) {
         let now = Utc::now();
         let time_info = if let Some(off) = in_arg {
             // A timezone object (`#utc_to_local`) first — `Time.now(in: tz)`
@@ -1255,12 +1289,14 @@ fn time_build(
     // single-String form routes through `parse_time_string` so malformed
     // inputs raise the proper parse error rather than being mis-read as a
     // numeric year.
-    if lfp.arg(0).is_str().is_some() && (1..6).all(|i| lfp.try_arg(i).is_none()) {
+    if let Some(s) = args[0]
+        && s.is_str().is_some()
+        && args[1..6].iter().all(|v| v.is_none())
+    {
         // The `precision:` keyword truncates the sub-second part.
-        let precision = precision_keyword(vm, globals, lfp.try_arg(8))?;
+        let precision = precision_keyword(vm, globals, precision_kw)?;
         let mut subnano = None;
-        let time_info =
-            parse_time_string(vm, globals, lfp.arg(0), in_arg, precision, &mut subnano)?;
+        let time_info = parse_time_string(vm, globals, s, in_arg, precision, &mut subnano)?;
         let time = Value::new_time_with_class(time_info, cls);
         // Digits past the nanosecond that `precision:` keeps ride on the
         // object as the exact fraction.
@@ -1275,15 +1311,17 @@ fn time_build(
     // `utc_offset`, so we pre-extract it before calling `from_args`
     // (which expects `usec` in slot 6). Giving the offset both
     // positionally and via `in:` is an error.
-    let positional_off = lfp.try_arg(6).filter(|v| !v.is_nil());
+    let positional_off = args[6].filter(|v| !v.is_nil());
     if in_arg.is_some() && positional_off.is_some() {
         return Err(MonorubyErr::argumenterr(
             "timezone argument given as positional and keyword arguments",
         ));
     }
-    let utc_offset_arg = in_arg.or_else(|| lfp.try_arg(6));
-    let (naive, fnum, fden) = from_args_skip_last(vm, globals, lfp)?
-        .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
+    let utc_offset_arg = in_arg.or(args[6]);
+    let (naive, fnum, fden) = from_args_skip_last(
+        vm, globals, args[0], args[1], args[2], args[3], args[4], args[5],
+    )?
+    .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
     let time_info = if let Some(off_arg) = utc_offset_arg {
         if off_arg.is_nil() {
             // Same shape as `Time.local(year, …)` — local-zone time.
@@ -1332,16 +1370,18 @@ fn time_build(
 /// is consumed by the caller as `utc_offset`, not as `usec`. Re-uses
 /// every other slot's coercion (String → numeric, nil-default,
 /// month-name lookup, fractional sec → nsec, day/sec carry-over).
-fn from_args_skip_last(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<ArgsResult> {
+fn from_args_skip_last(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg0: Option<Value>,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+    arg4: Option<Value>,
+    arg5: Option<Value>,
+) -> Result<ArgsResult> {
     // The fields of `from_args`, without the final `usec` slot.
-    let fields = [
-        lfp.try_arg(0),
-        lfp.try_arg(1),
-        lfp.try_arg(2),
-        lfp.try_arg(3),
-        lfp.try_arg(4),
-        lfp.try_arg(5),
-    ];
+    let fields = [arg0, arg1, arg2, arg3, arg4, arg5];
     from_fields(vm, globals, fields, None)
 }
 
@@ -2432,15 +2472,23 @@ fn build_time_string(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/s/at.html]
 #[monoruby_builtin]
-fn time_at(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn time_at(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    secs_val: Value,
+    arg1_: Option<Value>,
+    arg2: Option<Value>,
+    #[kw] r#in: Option<Value>,
+) -> Result<Value> {
     let cls = lfp.self_val().as_class().id();
-    let secs_val = lfp.arg(0);
     // `Time.at(time)` copies the instant of an existing Time, keeping
     // its UTC/offset-ness; a subclass receiver yields a subclass instance.
     if matches!(secs_val.unpack(), RV::Object(rv) if rv.ty() == ObjTy::TIME) {
         // A second positional (usec) argument together with a Time is
         // an error in CRuby (bug #8173).
-        if lfp.try_arg(1).is_some_and(|v| !v.is_nil()) {
+        if arg1_.is_some_and(|v| !v.is_nil()) {
             return Err(MonorubyErr::typeerr(
                 "can't convert Time into an exact number",
             ));
@@ -2448,7 +2496,7 @@ fn time_at(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         let inner = secs_val.as_time().clone();
         // `Time.at(time, in: zone)` re-zones the copy, exactly as the
         // numeric form does; the early return used to drop `in:`.
-        if let Some(off) = lfp.try_arg(3)
+        if let Some(off) = r#in
             && !off.is_nil()
         {
             let dt = time_utc_instant(&inner);
@@ -2479,7 +2527,7 @@ fn time_at(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     //   :millisecond           ⇒ × 1_000_000   (no `:msec` alias in CRuby)
     // CRuby rejects non-Symbol units (including String — it does NOT
     // call `to_sym`) and unknown Symbols with ArgumentError.
-    let unit_multiplier: u64 = if let Some(unit_arg) = lfp.try_arg(2) {
+    let unit_multiplier: u64 = if let Some(unit_arg) = arg2 {
         let Some(sym) = unit_arg.try_symbol() else {
             // `get_scale` names whatever it was given (`%PRIsVALUE`).
             let shown = vm.obj_as_string(globals, unit_arg)?;
@@ -2505,7 +2553,7 @@ fn time_at(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     // The sub-second argument is likewise coerced as an exact number and
     // scaled by the unit (nanoseconds per unit), so `Time.at(0, 500.500)`
     // and `Time.at(0, Rational(5, 2))` retain sub-microsecond precision.
-    let (sub_num, sub_den) = match lfp.try_arg(1) {
+    let (sub_num, sub_den) = match arg1_ {
         Some(arg1) => num_exact_rational(vm, globals, arg1)?,
         None => (num::BigInt::from(0), num::BigInt::from(1)),
     };
@@ -2531,7 +2579,7 @@ fn time_at(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
     // `Time.at(t, ..., in: offset)` — keyword UTC offset.  The
     // `in:` keyword now sits at positional index 3 (after secs,
     // sub_secs, unit). Was index 2 when arity was 1..2.
-    let built = if let Some(off) = lfp.try_arg(3)
+    let built = if let Some(off) = r#in
         && !off.is_nil()
     {
         if let Some(t) = time_at_with_timezone(vm, globals, dt, off, cls)? {
@@ -2580,13 +2628,40 @@ pub(crate) extern "C" fn time_alloc_func(class_id: ClassId, _: &mut Globals) -> 
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Time/s/local.html]
 #[monoruby_builtin]
-fn time_local(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn time_local(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+    arg4: Option<Value>,
+    arg5: Option<Value>,
+    arg6: Option<Value>,
+    arg7: Option<Value>,
+    arg8: Option<Value>,
+    arg9: Option<Value>,
+) -> Result<Value> {
     let cls = lfp.self_val().as_class().id();
-    let (naive, fnum, fden) = from_args(vm, globals, lfp)?
+    let args = [
+        Some(arg0),
+        arg1,
+        arg2,
+        arg3,
+        arg4,
+        arg5,
+        arg6,
+        arg7,
+        arg8,
+        arg9,
+    ];
+    let (naive, fnum, fden) = from_args(vm, globals, &args)?
         .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
     // The C-style form's `isdst` picks the side of a fall-back, where
     // the wall clock alone is ambiguous.
-    let time_info = local_from_naive(naive, isdst_arg(lfp))?;
+    let time_info = local_from_naive(naive, isdst_arg(&args))?;
     let built = Value::new_time_with_class(time_info, cls);
     store_exact_subsec(globals, built, fnum, fden)?;
     Ok(built)
@@ -2611,10 +2686,9 @@ fn local_from_naive(naive: NaiveDateTime, isdst: Option<bool>) -> Result<TimeInn
 /// `Time.local`'s `isdst` argument — the 9th of the 10-argument C-style
 /// form, and absent from every other. CRuby reads it for its truthiness
 /// alone, so `0` and `"x"` both mean daylight time.
-fn isdst_arg(lfp: Lfp) -> Option<bool> {
-    let arg_count = (0..10).filter(|i| lfp.try_arg(*i).is_some()).count();
-    if arg_count == 10 {
-        Some(lfp.arg(8).as_bool())
+fn isdst_arg(args: &[Option<Value>; 10]) -> Option<bool> {
+    if args.iter().all(|v| v.is_some()) {
+        args[8].map(|v| v.as_bool())
     } else {
         None
     }
@@ -2627,9 +2701,36 @@ fn isdst_arg(lfp: Lfp) -> Option<bool> {
 ///
 /// [utc(year, mon = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0) -> Time]
 #[monoruby_builtin]
-fn time_gm(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+fn time_gm(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+    arg1: Option<Value>,
+    arg2: Option<Value>,
+    arg3: Option<Value>,
+    arg4: Option<Value>,
+    arg5: Option<Value>,
+    arg6: Option<Value>,
+    arg7: Option<Value>,
+    arg8: Option<Value>,
+    arg9: Option<Value>,
+) -> Result<Value> {
     let cls = lfp.self_val().as_class().id();
-    let (t, fnum, fden) = generate_time(vm, globals, Utc, lfp)?;
+    let args = [
+        Some(arg0),
+        arg1,
+        arg2,
+        arg3,
+        arg4,
+        arg5,
+        arg6,
+        arg7,
+        arg8,
+        arg9,
+    ];
+    let (t, fnum, fden) = generate_time(vm, globals, Utc, &args)?;
     let built = Value::new_time_with_class(TimeInner::Utc(t), cls);
     store_exact_subsec(globals, built, fnum, fden)?;
     Ok(built)
@@ -2637,22 +2738,18 @@ fn time_gm(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 
 type ArgsResult = Option<(NaiveDateTime, num::BigInt, num::BigInt)>;
 
-fn from_args(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<ArgsResult> {
+fn from_args(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    args: &[Option<Value>; 10],
+) -> Result<ArgsResult> {
     // Reorder args when the 10-arg C-style form is used:
     // `Time.gm(sec, min, hour, mday, mon, year, wday, yday, isdst, tz)`.
     // The trailing four args (wday, yday, isdst, tz) are intentionally
     // ignored — CRuby treats them as advisory.
-    let arg_count = (0..10).filter(|i| lfp.try_arg(*i).is_some()).count();
+    let arg_count = args.iter().filter(|v| v.is_some()).count();
     let (year_arg, mon_arg, day_arg, hour_arg, min_arg, sec_arg, usec_arg) = if arg_count == 10 {
-        (
-            lfp.try_arg(5),
-            lfp.try_arg(4),
-            lfp.try_arg(3),
-            lfp.try_arg(2),
-            lfp.try_arg(1),
-            lfp.try_arg(0),
-            None,
-        )
+        (args[5], args[4], args[3], args[2], args[1], args[0], None)
     } else if arg_count >= 8 {
         return Err(MonorubyErr::argumenterr(format!(
             "wrong number of arguments (given {}, expected 1..7)",
@@ -2660,13 +2757,7 @@ fn from_args(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<ArgsR
         )));
     } else {
         (
-            lfp.try_arg(0),
-            lfp.try_arg(1),
-            lfp.try_arg(2),
-            lfp.try_arg(3),
-            lfp.try_arg(4),
-            lfp.try_arg(5),
-            lfp.try_arg(6),
+            args[0], args[1], args[2], args[3], args[4], args[5], args[6],
         )
     };
     from_fields(
@@ -3087,9 +3178,9 @@ fn generate_time<Tz: TimeZone>(
     vm: &mut Executor,
     globals: &mut Globals,
     tz: Tz,
-    lfp: Lfp,
+    args: &[Option<Value>; 10],
 ) -> Result<(DateTime<Tz>, num::BigInt, num::BigInt)> {
-    let (naive, fnum, fden) = from_args(vm, globals, lfp)?
+    let (naive, fnum, fden) = from_args(vm, globals, args)?
         .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
     let dt = match naive.and_local_timezone(tz) {
         LocalResult::Single(t) => t,
