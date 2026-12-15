@@ -735,7 +735,7 @@ impl<'a> MarshalReader<'a> {
                 for &(sym, ivar_val) in &user_ivars {
                     globals.set_ivar(val, sym, ivar_val)?;
                 }
-                keep_loaded_ivar_order(globals, val, user_ivars.iter().map(|(sym, _)| *sym));
+                globals.store.keep_ivar_order(val, &user_ivars);
                 Ok(val)
             }
             b'/' => {
@@ -754,7 +754,7 @@ impl<'a> MarshalReader<'a> {
                 for &(sym, ivar_val) in &user_ivars {
                     globals.set_ivar(val, sym, ivar_val)?;
                 }
-                keep_loaded_ivar_order(globals, val, user_ivars.iter().map(|(sym, _)| *sym));
+                globals.store.keep_ivar_order(val, &user_ivars);
                 Ok(val)
             }
             b':' => {
@@ -885,7 +885,7 @@ impl<'a> MarshalReader<'a> {
                 self.pos -= 1;
                 let val = self.read_value_inner(vm, globals)?;
                 let ivar_count = self.read_fixnum()? as usize;
-                let mut names = vec![];
+                let mut set = vec![];
                 for _ in 0..ivar_count {
                     let sym = self.read_symbol(vm, globals)?;
                     let ivar_val = self.read_value(vm, globals)?;
@@ -895,10 +895,10 @@ impl<'a> MarshalReader<'a> {
                     let name = sym.get_name();
                     if name != "E" && name != "encoding" {
                         globals.set_ivar(val, sym, ivar_val)?;
-                        names.push(sym);
+                        set.push((sym, ivar_val));
                     }
                 }
-                keep_loaded_ivar_order(globals, val, names);
+                globals.store.keep_ivar_order(val, &set);
                 Ok(val)
             }
         }
@@ -1189,7 +1189,7 @@ impl<'a> MarshalReader<'a> {
                 };
                 globals.set_ivar(obj, name, *val)?;
             }
-            keep_loaded_ivar_order(globals, obj, ivars.iter().map(|(name, _)| *name));
+            globals.store.keep_ivar_order(obj, &ivars);
             obj
         };
         self.objects[obj_idx] = built_obj;
@@ -1850,20 +1850,6 @@ fn object_fields(class_name: &str) -> impl Iterator<Item = (&'static str, &'stat
         .iter()
         .filter(move |(class, _, _)| *class == class_name)
         .map(|(_, wire, slot)| (*wire, *slot))
-}
-
-/// The instance variables a load gave *obj*, in the stream's order: keep
-/// that order where its slots would show another (`Store::keep_ivar_order`,
-/// #2462). Only the visible names count: a hidden field slot is not shown.
-fn keep_loaded_ivar_order(
-    globals: &mut Globals,
-    obj: Value,
-    names: impl IntoIterator<Item = IdentId>,
-) {
-    let names: Vec<IdentId> = names.into_iter().filter(|n| !n.is_hidden_ivar()).collect();
-    if names.len() > 1 {
-        globals.store.keep_ivar_order(obj, &names);
-    }
 }
 
 /// Whether the class has any such field — asked once per object, so

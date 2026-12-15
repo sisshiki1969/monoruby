@@ -2188,6 +2188,19 @@ fn remove_instance_variable_order() {
         s.remove_instance_variable(:@p)
         s.instance_variable_set(:@p, 3)
         r << s.instance_variables
+        o3 = A2462.new
+        5.times { |i| o3.remove_instance_variable(:@a); o3.instance_variable_set(:@a, i) }
+        r << o3.instance_variables
+        o3.instance_variable_set(:@d, 1)
+        o3.remove_instance_variable(:@b)
+        o3.instance_variable_set(:@b, 1)
+        r << o3.instance_variables
+        o3.remove_instance_variable(:@c)
+        r << o3.instance_variables
+        b = Object.new
+        b.instance_variable_set(:@y, 1)
+        b.instance_variable_set(:@x, 2)
+        r << Marshal.load(Marshal.dump(b)).instance_variables
         r
         "#,
     );
