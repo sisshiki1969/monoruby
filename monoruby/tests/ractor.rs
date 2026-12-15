@@ -40,3 +40,54 @@ fn ractor_send_receive_and_remote_error() {
         "#,
     );
 }
+
+#[test]
+fn ractor_local_storage() {
+    run_test_once(
+        r#"
+        res = []
+        Ractor.current[:x] = 1
+        res << Ractor[:x] << (Ractor[:y] = 2) << Ractor.current[:y]
+        res << Ractor.store_if_absent(:x) { 9 } << Ractor.store_if_absent(:z) { 3 } << Ractor.current[:z]
+        res << Ractor["x"] << (Ractor["s"] = 5) << Ractor[:s] << Ractor["never_set_key"]
+        to_str = Object.new
+        def to_str.to_str = "x"
+        res << Ractor[to_str]
+        res << (begin; Ractor[1]; rescue TypeError => e; e.message; end)
+        res << (begin; Ractor[1] = 1; rescue TypeError => e; e.message; end)
+        res << (begin; Ractor.store_if_absent(1) { 1 }; rescue TypeError => e; e.message; end)
+        res << Ractor.store_if_absent(:b) { |*a| a }
+        res << (begin; Ractor.store_if_absent(:nb); rescue LocalJumpError => e; e.message; end)
+        Ractor[:n] = nil
+        res << Ractor.store_if_absent(:n) { :filled }
+        res << (begin; Ractor.store_if_absent(:e) { raise "boom" }; rescue => e; e.message; end)
+        res << Ractor.store_if_absent(:e) { :ok }
+        res << (begin
+          Ractor.store_if_absent(:rec1) { Ractor.store_if_absent(:rec2) { 1 } }
+        rescue ThreadError => e
+          e.message
+        end)
+        calls = 0
+        vs = 5.times.map { |i| Thread.new(i) { |j| Ractor.store_if_absent(:t) { calls += 1; sleep 0.01; j } } }.map(&:value)
+        res << vs.uniq.size << calls << Thread.new { Ractor[:x] }.value
+        sum = 0
+        1000.times { sum += Ractor.store_if_absent(:hot) { 7 } + Ractor.store_if_absent("hot") { 0 } }
+        res << sum
+        res
+        "#,
+    );
+}
+
+#[test]
+fn ractor_local_storage_is_per_ractor() {
+    run_test_once(
+        r#"
+        Ractor[:k] = 1
+        r = Ractor.new { [Ractor[:k], (Ractor[:k] = 2), Ractor[:k], Ractor.store_if_absent(:q) { 3 }] }
+        res = [r.value, Ractor[:k], Ractor[:q]]
+        res << (begin; r[:k]; rescue RuntimeError => e; e.message; end)
+        res << (begin; r[:k] = 1; rescue RuntimeError => e; e.message; end)
+        res
+        "#,
+    );
+}
