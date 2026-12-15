@@ -732,9 +732,10 @@ impl<'a> MarshalReader<'a> {
                     Value::string_from_inner(RStringInner::from_encoding(&bytes, encoding))
                 };
                 self.objects[idx] = val;
-                for (sym, ivar_val) in user_ivars {
+                for &(sym, ivar_val) in &user_ivars {
                     globals.set_ivar(val, sym, ivar_val)?;
                 }
+                keep_loaded_ivar_order(globals, val, user_ivars.iter().map(|(sym, _)| *sym));
                 Ok(val)
             }
             b'/' => {
@@ -750,9 +751,10 @@ impl<'a> MarshalReader<'a> {
                 let (encoding, user_ivars) = self.read_encoding_ivars(vm, globals)?;
                 let val = build_marshal_regexp(&bytes, opt_byte, encoding)?;
                 self.objects[idx] = val;
-                for (sym, ivar_val) in user_ivars {
+                for &(sym, ivar_val) in &user_ivars {
                     globals.set_ivar(val, sym, ivar_val)?;
                 }
+                keep_loaded_ivar_order(globals, val, user_ivars.iter().map(|(sym, _)| *sym));
                 Ok(val)
             }
             b':' => {
@@ -883,6 +885,7 @@ impl<'a> MarshalReader<'a> {
                 self.pos -= 1;
                 let val = self.read_value_inner(vm, globals)?;
                 let ivar_count = self.read_fixnum()? as usize;
+                let mut names = vec![];
                 for _ in 0..ivar_count {
                     let sym = self.read_symbol(vm, globals)?;
                     let ivar_val = self.read_value(vm, globals)?;
@@ -892,8 +895,10 @@ impl<'a> MarshalReader<'a> {
                     let name = sym.get_name();
                     if name != "E" && name != "encoding" {
                         globals.set_ivar(val, sym, ivar_val)?;
+                        names.push(sym);
                     }
                 }
+                keep_loaded_ivar_order(globals, val, names);
                 Ok(val)
             }
         }
@@ -1184,6 +1189,7 @@ impl<'a> MarshalReader<'a> {
                 };
                 globals.set_ivar(obj, name, *val)?;
             }
+            keep_loaded_ivar_order(globals, obj, ivars.iter().map(|(name, _)| *name));
             obj
         };
         self.objects[obj_idx] = built_obj;
@@ -1844,6 +1850,20 @@ fn object_fields(class_name: &str) -> impl Iterator<Item = (&'static str, &'stat
         .iter()
         .filter(move |(class, _, _)| *class == class_name)
         .map(|(_, wire, slot)| (*wire, *slot))
+}
+
+/// The instance variables a load gave *obj*, in the stream's order: keep
+/// that order where its slots would show another (`Store::keep_ivar_order`,
+/// #2462). Only the visible names count: a hidden field slot is not shown.
+fn keep_loaded_ivar_order(
+    globals: &mut Globals,
+    obj: Value,
+    names: impl IntoIterator<Item = IdentId>,
+) {
+    let names: Vec<IdentId> = names.into_iter().filter(|n| !n.is_hidden_ivar()).collect();
+    if names.len() > 1 {
+        globals.store.keep_ivar_order(obj, &names);
+    }
 }
 
 /// Whether the class has any such field — asked once per object, so
@@ -3410,12 +3430,9 @@ fn marshal_dump_value(
                         let mut user_ivars = vec![];
                         let mut late_ivars = vec![];
                         let rval = obj.rvalue();
-                        for (name, id) in globals.store[obj.class()].ivar_names() {
-                            let Some(val) = rval.get_ivar_by_ivarid(*id) else {
-                                continue;
-                            };
+                        for (name, id, val) in globals.store.ordered_ivars(rval) {
                             let wire = if !name.is_hidden_ivar() {
-                                *name
+                                name
                             } else if let Some(wire) =
                                 name.get_name().strip_prefix(EXTRA_FIELD_PREFIX)
                             {
@@ -3427,7 +3444,7 @@ fn marshal_dump_value(
                                 if !has_locations {
                                     loaded_locations = Some((wire, val));
                                 }
-                            } else if at_raise.is_some_and(|bits| bits & ivar_slot_bit(*id) == 0) {
+                            } else if at_raise.is_some_and(|bits| bits & ivar_slot_bit(id) == 0) {
                                 late_ivars.push((wire, val));
                             } else {
                                 user_ivars.push((wire, val));

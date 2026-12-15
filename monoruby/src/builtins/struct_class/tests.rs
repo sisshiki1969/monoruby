@@ -477,6 +477,20 @@ fn struct_default_nil_members() {
 // ----- Struct.new edge cases -----
 
 #[test]
+fn struct_new_singleton_methods() {
+    // `setup_struct` defines `inspect` on the class's singleton too.
+    run_test_with_prelude(
+        r#"
+            [S.singleton_methods.sort, S.method(:inspect).owner.inspect, S.inspect,
+             Class.new(S).singleton_methods.sort]
+            "#,
+        r#"
+            S = Struct.new(:a)
+            "#,
+    );
+}
+
+#[test]
 fn struct_new_keyword_init_kwarg() {
     // `Struct.new(:a, :b, keyword_init: true|false|nil)` parses the
     // trailing kwarg and stores it on the new class. `keyword_init?`

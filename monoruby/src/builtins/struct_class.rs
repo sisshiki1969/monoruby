@@ -240,6 +240,9 @@ fn struct_initialize(
     // it is intentionally NOT inherited by direct `class X < Struct`
     // subclasses, only by classes produced by `Struct.new`).
     globals.define_builtin_class_func(class_id, "keyword_init?", keyword_init_p, 0);
+    // CRuby's `setup_struct` gives the class a singleton `inspect` too
+    // (listed by `S.singleton_methods`; it reads as `Module#inspect`).
+    globals.define_builtin_class_func(class_id, "inspect", super::module::tos, 0);
     // `initialize`, `==`, `eql?`, `!=`, `hash` are inherited from `Struct`
     // (installed in `init`). Defining them per-subclass would shadow any
     // module the user later `include`s into the subclass — and the `hash`

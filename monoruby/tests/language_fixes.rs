@@ -1390,6 +1390,36 @@ fn block_pass_one_parameter_respond_to_warns() {
 }
 
 #[test]
+fn defined_method_respond_to_line() {
+    // #1802: the one-parameter `respond_to?` warning `defined?(recv.m)`
+    // raises is at the `defined?` line, and so is the call site of the
+    // `respond_to?` / `respond_to_missing?` it asks, in the VM and in
+    // compiled code, not the first line of the enclosing method.
+    run_test(
+        r##"
+        require "stringio"
+        $stderr = StringIO.new
+        Warning[:deprecated] = true
+        class C1802
+          def respond_to?(m) = ($at << caller(1, 1)[0][/:(\d+):/, 1].to_i; true)
+          def respond_to_missing?(m, p) = ($at << caller(1, 1)[0][/:(\d+):/, 1].to_i; true)
+        end
+        def f1802
+          x = 1
+          y = 2
+          [defined?(C1802.new.foo), __LINE__]
+        end
+        $at = []
+        r, line = f1802
+        w = $stderr.string.lines.map { |l| l[/:(\d+): warning: C1802/, 1]&.to_i }.compact
+        $stderr = STDERR
+        Warning[:deprecated] = false
+        [r, $at.map { line - _1 }, w.map { line - _1 }]
+        "##,
+    );
+}
+
+#[test]
 fn defined_method_one_parameter_respond_to_warns() {
     // The deprecated one-parameter `respond_to?`: warned about (naming
     // `Class#` or, for a singleton method, the receiver's `to_s` + `.`)

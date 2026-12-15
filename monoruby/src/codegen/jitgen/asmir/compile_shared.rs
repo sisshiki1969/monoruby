@@ -1327,8 +1327,9 @@ impl Codegen {
                 recv,
                 name,
                 using_fpr,
+                pc,
             } => {
-                self.emit_defined_method(dst, recv, name, using_fpr);
+                self.emit_defined_method(dst, recv, name, using_fpr, pc);
             }
             AsmInst::DefinedIvar {
                 dst,
@@ -2491,6 +2492,7 @@ impl Codegen {
         recv: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
+        pc: BytecodePtr,
     ) {
         let args = vec![
             LArg::Executor,
@@ -2499,7 +2501,13 @@ impl Codegen {
             LArg::Mem(LMem::Slot(recv)),
             LArg::Imm(name.get() as u64),
         ];
-        self.call_runtime(runtime::defined_method as *const () as u64, args, using_fpr);
+        // `respond_to?` / `respond_to_missing?` may run Ruby.
+        self.call_runtime_at(
+            runtime::defined_method as *const () as u64,
+            args,
+            using_fpr,
+            pc,
+        );
     }
 
     /// defined?(@name), written through `dst`.

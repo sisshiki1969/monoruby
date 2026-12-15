@@ -2158,6 +2158,42 @@ fn object_id() {
 }
 
 #[test]
+fn remove_instance_variable_order() {
+    // #2462: an instance variable set again after its removal goes last,
+    // in `instance_variables`, `inspect`, `Marshal.dump`, a `dup` and a
+    // copy through a singleton class; removing the last one keeps the
+    // slot order. Exercised on inline (Object) and table (String) slots.
+    run_test_once(
+        r#"
+        class A2462; def initialize; @a = 1; @b = 2; @c = 3; end; end
+        r = []
+        o = A2462.new
+        o.remove_instance_variable(:@a)
+        o.instance_variable_set(:@a, 9)
+        r << o.instance_variables << o.inspect.sub(/0x\h+/, "")
+        r << Marshal.load(Marshal.dump(o)).instance_variables
+        r << o.dup.instance_variables << o.clone.instance_variables
+        def o.sing = 1
+        r << o.dup.instance_variables
+        o.remove_instance_variable(:@b)
+        o.instance_variable_set(:@b, 5)
+        r << o.instance_variables
+        o2 = A2462.new
+        o2.remove_instance_variable(:@c)
+        o2.instance_variable_set(:@c, 4)
+        r << o2.instance_variables << A2462.new.instance_variables
+        s = +"str"
+        s.instance_variable_set(:@p, 1)
+        s.instance_variable_set(:@q, 2)
+        s.remove_instance_variable(:@p)
+        s.instance_variable_set(:@p, 3)
+        r << s.instance_variables
+        r
+        "#,
+    );
+}
+
+#[test]
 fn remove_instance_variable() {
     run_test2(
         r#"

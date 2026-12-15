@@ -1630,12 +1630,21 @@ impl RValue {
 
     /// The instance variables a program can see: the hidden (`/`-named)
     /// slots are left out, as in [`Store::get_ivars`].
+    /// They come in the order the object got them
+    /// ([`Store::ordered_ivars`]).
     pub(crate) fn get_ivars(&self, store: &Store) -> Vec<(IdentId, Value)> {
-        let class_id = self.class();
-        store[class_id]
-            .ivar_names()
-            .filter(|(name, _)| !name.is_hidden_ivar())
-            .filter_map(|(name, id)| self.get_ivar_by_ivarid(*id).map(|v| (*name, v)))
+        if store.ivar_order(self).is_none() {
+            return store[self.class()]
+                .ivar_names()
+                .filter(|(name, _)| !name.is_hidden_ivar())
+                .filter_map(|(name, id)| self.get_ivar_by_ivarid(*id).map(|v| (*name, v)))
+                .collect();
+        }
+        store
+            .ordered_ivars(self)
+            .into_iter()
+            .filter(|(name, _, _)| !name.is_hidden_ivar())
+            .map(|(name, _, v)| (name, v))
             .collect()
     }
 

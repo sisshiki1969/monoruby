@@ -1114,6 +1114,8 @@ impl Codegen {
         self.a64_slot_value(X3); // recv
         monoasm_arm64!(&mut self.jit,
             ldr w4, [x(PC.0), #(8)];  // name
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            str x(PC.0), [x(EXEC.0), #(EXECUTOR_SITE_PC as u32)];
             mov x9, (runtime::defined_method as *const () as u64);
             blr x9;
             add x(PC.0), x(PC.0), #(16);

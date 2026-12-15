@@ -1665,6 +1665,9 @@ impl Codegen {
             movl r8, [r13 - 8];
             movq rdi, rbx;  // &mut Interp
             movq rsi, r12;  // &mut Globals
+            // The instruction's pc, for the helper (`Executor::site_pc`).
+            lea  rax, [r13 - 16];
+            movq [rbx + (EXECUTOR_SITE_PC)], rax;
             movq rax, (runtime::defined_method);
             call rax;
         };
