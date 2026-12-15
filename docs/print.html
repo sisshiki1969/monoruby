@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-099ac3eb.js";
+            window.path_to_searchindex_js = "searchindex-c297775f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12896,6 +12896,12 @@ Mach-O の <code>LC_SYMTAB</code>）に <code>monoruby_capi_init</code> があ�
 例外になる。</li>
 <li><code>rb_protect</code> はエラーを <code>error_take</code> で例外オブジェクトとして取り出し
 <code>rb_errinfo</code> に置く。<code>rb_jump_tag</code> / <code>rb_ensure</code> / <code>rb_rescue2</code> はこの上。
+<code>error_take</code> は <code>rescue</code> 節と同じキャッチ地点で、<code>Executor::take_ex_obj</code>
+で取り出す: <code>raise x</code> なら <code>x</code> そのもの（ivar もそのまま）、インタプリタ
+が上げた例外なら <code>NameError#name</code> / <code>KeyError#key</code> / <code>LoadError#path</code>
+などを持つオブジェクト。backtrace はその前に拡張のメソッドのフレームと
+呼び出し元を足して完全にする（オブジェクトの backtrace は一度付くと
+再送出で変わらないので、ここが最後の機会）。
 block からの <code>return</code> / <code>break</code> / <code>throw</code> などクラスを持たない大域脱出は、
 <code>error_take</code> が種類ごと <code>Exception</code> のオブジェクトに包んで返し、
 <code>raise_exception</code>（<code>rb_jump_tag</code>）がそれを元の脱出に戻す
@@ -13006,9 +13012,15 @@ Ruby で定義したサブクラスはコアの継承でそのまま同じにな
 <li>alloc 関数を登録していないクラスに <code>Data_Wrap_Struct</code> したときも
 その場で <code>class_set_alloc</code> する（<code>klass == 0</code> の隠しオブジェクトは層の
 匿名クラス）。インスタンスが既にあるクラスでやると JIT の ivar 配置の
-前提が崩れるので、拡張の <code>Init_</code> で済ませること。</li>
+前提が崩れるので、拡張の <code>Init_</code> で済ませること。このときは
+<code>MR_ALLOC_DATA</code> を付け、CRuby の <code>rb_data_object_check</code> と同じく、
+<code>Object</code> 以外で既定の alloc（<code>default_alloc_func</code>）のままのクラスは
+alloc を外して「undefining the allocator of T_DATA class X」と警告する
+（<code>new</code> がデータの無いインスタンスを作らないように）。</li>
 <li><code>rb_undef_alloc_func</code> は <code>MR_ALLOC_UNDEF</code>（<code>new</code> が
-「allocator undefined for X」）。</li>
+「allocator undefined for X」）。外した alloc は <code>MR_ALLOC_NATIVE</code> では
+戻らない（その後の <code>Data_Wrap_Struct</code> でも外れたまま）。戻すのは
+<code>rb_define_alloc_func</code> だけで、これは毎回 <code>MR_ALLOC_NATIVE | MR_ALLOC_DEFINE</code> で呼ぶ。</li>
 </ol>
 <p><code>rb_check_typeddata</code> のエラー文（「wrong argument type X (expected Y)」、
 nil / true / false / 型無し Data / 別の型名）と <code>parent</code> による型の継承は
@@ -14365,7 +14377,7 @@ callgrind の定常値）: 113.4M Ir → 110.2M Ir（−2.8%）。libyaml-safer 
 <tr><td><code>str_resize</code> / <code>str_cat</code></td><td><code>rb_str_resize</code> / <code>rb_str_set_len</code> / <code>rb_str_cat</code>（frozen チェック付き）</td></tr>
 <tr><td><code>ary_ptr</code></td><td><code>RARRAY_CONST_PTR</code> / <code>RARRAY_LEN</code></td></tr>
 <tr><td><code>gc_register_address</code> / <code>gc_unregister_address</code></td><td><code>rb_gc_register_address</code></td></tr>
-<tr><td><code>class_set_alloc</code></td><td>定義済みクラスをネイティブにする（<code>rb_define_alloc_func</code>、<code>Data_Wrap_Struct</code>）/ alloc を外す（<code>rb_undef_alloc_func</code>）</td></tr>
+<tr><td><code>class_set_alloc</code></td><td>定義済みクラスをネイティブにする（<code>rb_define_alloc_func</code> は <code>MR_ALLOC_DEFINE</code> で外れた alloc も戻す、<code>Data_Wrap_Struct</code> は <code>MR_ALLOC_DATA</code> で <code>rb_data_object_check</code>）/ alloc を外す（<code>rb_undef_alloc_func</code>）</td></tr>
 <tr><td><code>native_take</code></td><td>ペイロードを解放せずに外す（遅延 alloc でできたオブジェクトから本物へ移す）</td></tr>
 <tr><td><code>call_super</code></td><td><code>rb_call_super</code></td></tr>
 <tr><td><code>regexp_prepare</code> / <code>regexp_ptr</code></td><td><code>rb_reg_prepare_re</code> / <code>RREGEXP_PTR</code>: monoruby が持つ <code>regex_t</code>（§3.13）</td></tr>
