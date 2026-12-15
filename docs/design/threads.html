@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fa57bf8e.js";
+            window.path_to_searchindex_js = "../searchindex-83484f09.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -724,7 +724,7 @@ thread+IO の各パターン、IO.select エッジ、fiber-local / thread-variab
 <code>CURRENT</code> にし、<code>poll_flag::adopt</code> でポールワードを共有し、非同期シグナルを
 <code>pthread_sigmask</code> でブロック(→ プロセス向けシグナルはカーネルが main に配る)。
 GVL を取り、<code>Executor::invoke_proc</code> で本体ブロックを <strong>自分のカーネルスタック上で</strong>
-実行(<code>init_stack_limit</code> で main と同じ 1 MiB 予算、<code>enter_root_svar_scope</code>)。</li>
+実行(<code>init_stack_limit</code> で main と同じ 3 MiB 予算(ネイティブスタックの底から 1 MiB は残す)、<code>enter_root_svar_scope</code>)。</li>
 <li>終了: 終了フック(§3)→ <code>set_terminated</code> → <code>finalize</code>(結果 / 例外の記録、joiner の
 起床、registry からの除去、report_on_exception のキュー、main への転送)。
 その後は Thread オブジェクトに触らず GVL を <code>release</code> → <code>unregister</code> →
