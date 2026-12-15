@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-2af52aa4.js";
+            window.path_to_searchindex_js = "../searchindex-fe47b386.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -246,6 +246,18 @@ deoptimizes, and</li>
 <li>salvage (<code>unit_holds</code>) refuses to restamp the word, so the unit is
 recompiled.</li>
 </ul>
+<p>A poisoned unit is dead for good: states only widen, and a class that has
+escaped stays escaped, so the assumption that broke never holds again.
+The poison therefore takes the unit off the list of every other slot (and
+class) it recorded, and salvage refuses it by address from then on
+(<code>IvarTyTable::dead</code>). Each unit is poisoned at most once. Before this, a
+unit stayed on its other slots’ lists after a recompile had replaced it,
+so every later change of one of those slots poisoned it again: 200 rounds
+of “widen one of a method’s 200 folded ivars, recompile” poisoned 20,100
+words instead of 200 (#2536). A unit a recompile replaced for another
+reason (an unprofiled site, a cold branch) stays listed until its first
+poison: a frame can still be running it (#2520), and the poison is what
+makes that frame leave.</p>
 <p>That makes a typed load correct only if a class-version guard has run
 since the last point a state could have changed. <code>Invariants::ivar_ty_guard</code>
 tracks that: it is set by every class-version guard and cleared by a call,
