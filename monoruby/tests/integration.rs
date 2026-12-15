@@ -196,6 +196,7 @@ mod loop_jit_exit_sp;
 mod loop_pin;
 mod main_script;
 mod marshal_exception_fields;
+mod match_data_char_offsets;
 mod method_call;
 mod method_inspect_send_frames;
 mod method_lists;

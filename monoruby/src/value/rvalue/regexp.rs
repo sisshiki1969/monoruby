@@ -2880,10 +2880,13 @@ impl<'a> Subject<'a> {
         }
     }
 
-    /// The number of characters in `bytes[..pos]`.
+    /// The number of characters in `bytes[..pos]`: `pos` itself for an
+    /// ASCII text, or for raw bytes in a byte-indexed encoding (#2535).
     pub(crate) fn char_index(&self, pos: usize) -> usize {
         match self.text {
+            _ if self.ascii => pos,
             Some(s) => s[..pos].chars().count(),
+            None if self.enc.is_byte_indexed() => pos,
             None => crate::value::rvalue::char_count(self.enc, &self.bytes[..pos]),
         }
     }

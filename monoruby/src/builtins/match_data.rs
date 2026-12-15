@@ -540,15 +540,13 @@ fn offset(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
-    match m.pos(idx) {
-        Some((start, end)) => {
-            let s = m.char_count_upto(start) as i64;
-            let e = m.char_count_upto(end) as i64;
-            Ok(Value::array_from_vec(vec![Value::integer(s), Value::integer(e)]))
-        }
+    let mut self_ = lfp.self_val();
+    let idx = resolve_capture_index(vm, globals, &self_.as_match_data(), arg0)?;
+    match self_.as_match_data_mut().char_pos(idx) {
+        Some((s, e)) => Ok(Value::array_from_vec(vec![
+            Value::integer(s as i64),
+            Value::integer(e as i64),
+        ])),
         None => Ok(Value::array_from_vec(vec![Value::nil(), Value::nil()])),
     }
 }
@@ -1014,14 +1012,10 @@ fn match_begin(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
-    match m.pos(idx) {
-        Some((start, _)) => {
-            let char_offset = m.char_count_upto(start);
-            Ok(Value::integer(char_offset as i64))
-        }
+    let mut self_ = lfp.self_val();
+    let idx = resolve_capture_index(vm, globals, &self_.as_match_data(), arg0)?;
+    match self_.as_match_data_mut().char_pos(idx) {
+        Some((start, _)) => Ok(Value::integer(start as i64)),
         None => Ok(Value::nil()),
     }
 }
@@ -1042,14 +1036,10 @@ fn match_end(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let m = self_.as_match_data();
-    let idx = resolve_capture_index(vm, globals, &m, arg0)?;
-    match m.pos(idx) {
-        Some((_, end_pos)) => {
-            let char_offset = m.char_count_upto(end_pos);
-            Ok(Value::integer(char_offset as i64))
-        }
+    let mut self_ = lfp.self_val();
+    let idx = resolve_capture_index(vm, globals, &self_.as_match_data(), arg0)?;
+    match self_.as_match_data_mut().char_pos(idx) {
+        Some((_, end)) => Ok(Value::integer(end as i64)),
         None => Ok(Value::nil()),
     }
 }

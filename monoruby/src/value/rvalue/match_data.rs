@@ -51,6 +51,8 @@ fn decode_span(span: Span) -> Option<(usize, usize)> {
 pub struct MatchDataInner {
     regex: Option<Regexp>,
     heystack: Value,
+    /// The byte span of every group; once `char_cached`, followed by
+    /// the character span of every group, in the same order.
     matches: SmallVec<[Span; 2]>,
     /// The match was found by a substring search — `String#sub` /
     /// `#gsub` / `#scan` with a String pattern — and nothing has asked
@@ -60,6 +62,13 @@ pub struct MatchDataInner {
     /// the same as after the regex path without paying a compile on
     /// every match.
     substring: bool,
+    /// The character spans of the groups have been worked out and
+    /// appended to `matches` (CRuby's `update_char_offset`): a
+    /// multibyte subject's `#begin` / `#end` / `#offset` count the
+    /// characters once per MatchData, not once per call. A flag rather
+    /// than a field of its own, so that the MatchData stays the size of
+    /// an `RValue` payload.
+    char_cached: bool,
 }
 
 impl GC<RValue> for MatchDataInner {
@@ -107,6 +116,7 @@ impl MatchDataInner {
             heystack: Self::snapshot(heystack, resolved),
             matches,
             substring: false,
+            char_cached: false,
         }
     }
 
@@ -128,6 +138,7 @@ impl MatchDataInner {
             heystack: Self::snapshot(heystack, resolved),
             matches: spans.iter().map(|m| encode_span(*m)).collect(),
             substring: false,
+            char_cached: false,
         }
     }
 
@@ -149,6 +160,7 @@ impl MatchDataInner {
             heystack: string_substring(heystack, 0, len),
             matches,
             substring: true,
+            char_cached: false,
         }
     }
 
@@ -165,6 +177,7 @@ impl MatchDataInner {
             heystack: string_substring(heystack, 0, len),
             matches: spans.iter().map(|m| encode_span(*m)).collect(),
             substring: false,
+            char_cached: false,
         }
     }
 
@@ -194,6 +207,7 @@ impl MatchDataInner {
             heystack: string_substring(heystack, 0, len),
             matches,
             substring: false,
+            char_cached: false,
         }
     }
 
@@ -266,23 +280,82 @@ impl MatchDataInner {
         decode_span(self.matches[pos])
     }
 
-    /// Number of characters in the haystack before byte offset
-    /// `byte_off`, counted under the haystack's *declared encoding*
-    /// (`MatchData#begin` / `#end` / `#offset` semantics). Walks the
-    /// encoding-aware char iterator, so Windows-31J / EUC-JP subjects
-    /// stored by the byte-match path count correctly.
-    pub fn char_count_upto(&self, byte_off: usize) -> usize {
-        let rs = self.heystack.as_rstring_inner();
-        let mut n = 0;
-        let mut consumed = 0;
-        for c in rs.iter_char_bytes() {
-            if consumed >= byte_off {
-                break;
-            }
-            consumed += c.len();
-            n += 1;
+    /// The span of group `pos` in characters, counted under the
+    /// haystack's *declared encoding* (`MatchData#begin` / `#end` /
+    /// `#offset`), or `None` for a group that took no part in the match.
+    ///
+    /// As CRuby's `update_char_offset`: the byte span itself when the
+    /// haystack is single-byte-optimizable, and otherwise the character
+    /// spans of all the groups, counted in one pass over the haystack
+    /// the first time one is asked for and kept (#2535).
+    pub fn char_pos(&mut self, pos: usize) -> Option<(usize, usize)> {
+        let span = self.pos(pos)?;
+        if self
+            .heystack
+            .as_rstring_inner()
+            .is_single_byte_optimizable()
+        {
+            return Some(span);
         }
-        n
+        if !self.char_cached {
+            self.cache_char_spans();
+        }
+        decode_span(self.matches[self.len() + pos])
+    }
+
+    /// Append the character span of every group to `matches`.
+    fn cache_char_spans(&mut self) {
+        let heystack = self.heystack;
+        let rs = heystack.as_rstring_inner();
+        let n = self.matches.len();
+        // Every byte offset a group starts or ends at, in order, and
+        // the character offset of each, counted from the previous one.
+        let mut offs: SmallVec<[u32; 8]> = self.matches[..n]
+            .iter()
+            .filter(|span| **span != NO_MATCH)
+            .flat_map(|span| [span.0, span.1])
+            .collect();
+        offs.sort_unstable();
+        offs.dedup();
+        let bytes = rs.as_bytes();
+        let mut chars: SmallVec<[u32; 8]> = SmallVec::with_capacity(offs.len());
+        if matches!(rs.encoding(), crate::value::Encoding::Utf8(_)) && rs.is_valid_encoding() {
+            let (mut prev, mut c) = (0, 0);
+            for &off in &offs {
+                let off = (off as usize).min(bytes.len());
+                c += crate::value::rvalue::utf8_char_count(&bytes[prev..off]);
+                chars.push(c as u32);
+                prev = off;
+            }
+        } else {
+            // The characters that start before each offset (a character
+            // an offset falls inside counts).
+            let mut it = rs.iter_char_bytes();
+            let (mut consumed, mut c) = (0usize, 0u32);
+            for &off in &offs {
+                while consumed < off as usize {
+                    match it.next() {
+                        Some(ch) => {
+                            consumed += ch.len();
+                            c += 1;
+                        }
+                        None => break,
+                    }
+                }
+                chars.push(c);
+            }
+        }
+        let char_of = |b: u32| chars[offs.binary_search(&b).unwrap()];
+        for i in 0..n {
+            let span = self.matches[i];
+            let char_span = if span == NO_MATCH {
+                NO_MATCH
+            } else {
+                (char_of(span.0), char_of(span.1))
+            };
+            self.matches.push(char_span);
+        }
+        self.char_cached = true;
     }
 
     /// Matched bytes for capture `pos`. Slices the haystack on
@@ -323,12 +396,17 @@ impl MatchDataInner {
         string_substring(self.heystack, end, len)
     }
 
+    /// The number of groups, the whole match included.
     pub fn len(&self) -> usize {
-        self.matches.len()
+        if self.char_cached {
+            self.matches.len() / 2
+        } else {
+            self.matches.len()
+        }
     }
 
     pub fn captures(&self) -> impl Iterator<Item = Option<&[u8]>> {
-        self.matches
+        self.matches[..self.len()]
             .iter()
             .map(|m| decode_span(*m).map(|(start, end)| &self.heystack_bytes()[start..end]))
     }
