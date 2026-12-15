@@ -1297,7 +1297,7 @@ fn teq(
     // non-UTF-8 subjects fall back to the owned lossy copy as before.
     let given_owned;
     let given: &str = match subject.is_rstring() {
-        Some(rs) if std::str::from_utf8(rs.as_bytes()).is_ok() => {
+        Some(rs) if is_utf8(&rs) => {
             vm.set_match_haystack(subject);
             // SAFETY: just validated as UTF-8.
             unsafe { std::str::from_utf8_unchecked(subject.as_rstring_inner().as_bytes()) }
@@ -1494,7 +1494,7 @@ fn regexp_match(
     }
     let given_owned;
     let given: &str = match arg0.is_rstring() {
-        Some(rs) if std::str::from_utf8(rs.as_bytes()).is_ok() => {
+        Some(rs) if is_utf8(&rs) => {
             vm.set_match_haystack(arg0);
             // SAFETY: just validated as UTF-8.
             unsafe { std::str::from_utf8_unchecked(arg0.as_rstring_inner().as_bytes()) }
@@ -1517,16 +1517,19 @@ fn regexp_match(
 /// The character index of byte offset `byte` in `s`, walking the
 /// string's own encoding (one char per byte for single-byte encodings).
 pub(super) fn char_index_of_byte(s: &crate::value::rvalue::RStringInner, byte: usize) -> usize {
-    let mut chars = 0;
-    let mut off = 0;
-    for c in s.iter_char_bytes() {
-        if off >= byte {
-            break;
-        }
-        off += c.len();
-        chars += 1;
+    s.char_index_of_byte(byte)
+}
+
+/// Whether `rs`'s bytes are valid UTF-8, as the `&str` the text matcher
+/// takes must be: read off the cached code range when it says so (a 7-bit
+/// string, or a valid one tagged UTF-8), so that matching the same subject
+/// again does not validate it again (#2535); scanned otherwise.
+fn is_utf8(rs: &crate::value::rvalue::RStringInner) -> bool {
+    match rs.code_range() {
+        CodeRange::SevenBit => true,
+        CodeRange::Valid if matches!(rs.encoding(), crate::value::Encoding::Utf8(_)) => true,
+        _ => std::str::from_utf8(rs.as_bytes()).is_ok(),
     }
-    chars
 }
 
 /// The byte offset of character index `cp` in `s`, walking the string's
@@ -1732,12 +1735,7 @@ pub(crate) fn reg_match_p(
         // Every non-7-bit String in a native encoding left above, so the
         // cached code range already says "UTF-8" for most subjects: a 7-bit
         // one, or a valid one tagged UTF-8. Scan only the rest.
-        Some(rs)
-            if rs.code_range() == CodeRange::SevenBit
-                || (rs.code_range() == CodeRange::Valid
-                    && rs.encoding() == crate::value::Encoding::UTF8)
-                || std::str::from_utf8(rs.as_bytes()).is_ok() =>
-        {
+        Some(rs) if is_utf8(&rs) => {
             // SAFETY: valid UTF-8, by the code range or the scan above.
             unsafe { std::str::from_utf8_unchecked(arg0.as_rstring_inner().as_bytes()) }
         }
@@ -1892,7 +1890,7 @@ fn rmatch(
     // non-UTF-8 subjects fall back to the owned conversion as before.
     let heystack_owned;
     let heystack: &str = match arg0.is_rstring() {
-        Some(rs) if std::str::from_utf8(rs.as_bytes()).is_ok() => {
+        Some(rs) if is_utf8(&rs) => {
             vm.set_match_haystack(arg0);
             // SAFETY: just validated as UTF-8.
             unsafe { std::str::from_utf8_unchecked(arg0.as_rstring_inner().as_bytes()) }

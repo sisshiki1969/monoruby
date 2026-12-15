@@ -2311,6 +2311,20 @@ pub(crate) fn sjis_const_name(index: u8) -> &'static str {
 }
 
 impl Encoding {
+    /// Whether every byte is one character, so that character indices
+    /// are byte offsets ([`RStringInner::is_byte_indexed`]).
+    pub fn is_byte_indexed(self) -> bool {
+        match self {
+            Encoding::NamedByte(_) => mbc_walker(self).is_none(),
+            Encoding::Ascii8
+            | Encoding::UsAscii
+            | Encoding::Iso8859(_)
+            | Encoding::Other(_)
+            | Encoding::Iso2022Jp => true,
+            _ => false,
+        }
+    }
+
     /// True if the encoding is a strict superset of US-ASCII for
     /// 7-bit bytes — every byte 0..0x80 represents the same ASCII
     /// character regardless of the encoding. UTF-16 / UTF-32 are
@@ -4397,15 +4411,44 @@ impl RStringInner {
     /// `get_range` count by bytes too. ASCII-only content in any other
     /// encoding is not included; ask `is_ascii_only` for that.
     pub fn is_byte_indexed(&self) -> bool {
-        match self.ty {
-            Encoding::NamedByte(_) => mbc_walker(self.ty).is_none(),
-            Encoding::Ascii8
-            | Encoding::UsAscii
-            | Encoding::Iso8859(_)
-            | Encoding::Other(_)
-            | Encoding::Iso2022Jp => true,
-            _ => false,
+        self.ty.is_byte_indexed()
+    }
+
+    /// Whether a character index of this string is its byte offset at
+    /// every position: a byte-indexed encoding, or ASCII-only content
+    /// in an ASCII-compatible one (CRuby's `single_byte_optimizable`).
+    pub fn is_single_byte_optimizable(&self) -> bool {
+        self.is_byte_indexed()
+            || (self.ty.is_ascii_compatible() && self.code_range() == CodeRange::SevenBit)
+    }
+
+    /// The number of characters that start before byte offset `byte`
+    /// (a character `byte` falls inside counts), under the string's
+    /// declared encoding: what `MatchData#begin` and `String#=~` answer
+    /// for a byte offset. The byte offset itself for a
+    /// [single-byte-optimizable](Self::is_single_byte_optimizable)
+    /// string, UTF-8 counted a word at a time when the string is valid,
+    /// and a walk of the characters otherwise (#2535).
+    pub fn char_index_of_byte(&self, byte: usize) -> usize {
+        if byte == 0 || self.is_single_byte_optimizable() {
+            return byte;
         }
+        let bytes = self.as_bytes();
+        if matches!(self.ty, Encoding::Utf8(_)) && self.code_range() == CodeRange::Valid {
+            // The character heads before `byte`: a byte inside a
+            // character counts it, as the walk below does.
+            return utf8_char_count(&bytes[..byte.min(bytes.len())]);
+        }
+        let mut n = 0;
+        let mut consumed = 0;
+        for c in self.iter_char_bytes() {
+            if consumed >= byte {
+                break;
+            }
+            consumed += c.len();
+            n += 1;
+        }
+        n
     }
 
     pub fn char_length(&self) -> usize {
