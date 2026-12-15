@@ -4391,6 +4391,23 @@ impl RStringInner {
     /// succeeds — broken byte sequences fall back to byte counting
     /// (matches CRuby's `String#length` returning byte length on
     /// invalid UTF-8).
+    /// Whether every byte is one character, so that character indices
+    /// are byte offsets: the single-byte encodings (BINARY, US-ASCII,
+    /// ISO-8859-*, …) and ISO-2022-JP, which `char_length` and
+    /// `get_range` count by bytes too. ASCII-only content in any other
+    /// encoding is not included; ask `is_ascii_only` for that.
+    pub fn is_byte_indexed(&self) -> bool {
+        match self.ty {
+            Encoding::NamedByte(_) => mbc_walker(self.ty).is_none(),
+            Encoding::Ascii8
+            | Encoding::UsAscii
+            | Encoding::Iso8859(_)
+            | Encoding::Other(_)
+            | Encoding::Iso2022Jp => true,
+            _ => false,
+        }
+    }
+
     pub fn char_length(&self) -> usize {
         match self.ty {
             // Fixed 1-byte-per-char.
@@ -4428,11 +4445,7 @@ impl RStringInner {
             // from_utf8 -- a SevenBit string can answer in O(1).
             Encoding::Utf8(_) => match self.code_range() {
                 CodeRange::SevenBit => self.len(),
-                CodeRange::Valid => self
-                    .as_bytes()
-                    .iter()
-                    .filter(|&&b| (b & 0xC0) != 0x80)
-                    .count(),
+                CodeRange::Valid => utf8_char_count(self.as_bytes()),
                 CodeRange::Broken => self.iter_char_bytes().count(),
                 // code_range() always populates `cr` to a concrete
                 // variant before returning; Unknown is unreachable.
@@ -5114,6 +5127,15 @@ impl RStringInner {
     /// Return None if `i` is out of range.
     ///
     pub fn conv_char_index(&self, char_pos: i64) -> Option<usize> {
+        // A forward index into valid UTF-8 only needs the prefix up to
+        // it, not the whole length (#2523).
+        if char_pos >= 0
+            && matches!(self.ty, Encoding::Utf8(_))
+            && matches!(self.code_range(), CodeRange::Valid)
+        {
+            return utf8_nth_char_offset(self.as_bytes(), char_pos as usize)
+                .map(|_| char_pos as usize);
+        }
         let len = self.char_length();
         if char_pos >= 0 {
             if char_pos <= len as i64 {
@@ -5165,7 +5187,39 @@ impl RStringInner {
         )))
     }
 
+    /// The byte range of `len` characters from character `char_pos`
+    /// (negative counts from the end), or `None` when `char_pos` is out
+    /// of bounds: `conv_char_index` and `get_range` in one, which for a
+    /// forward index into valid UTF-8 walks the prefix once (#2523).
+    pub fn char_substr_range(&self, char_pos: i64, len: usize) -> Option<std::ops::Range<usize>> {
+        if char_pos >= 0
+            && matches!(self.ty, Encoding::Utf8(_))
+            && matches!(self.code_range(), CodeRange::Valid)
+        {
+            let bytes = self.as_bytes();
+            let start = utf8_nth_char_offset(bytes, char_pos as usize)?;
+            let end = utf8_nth_char_offset(&bytes[start..], len).map_or(bytes.len(), |e| start + e);
+            return Some(start..end);
+        }
+        let index = self.conv_char_index(char_pos)?;
+        Some(self.get_range(index, len))
+    }
+
     pub fn get_range(&self, index: usize, len: usize) -> std::ops::Range<usize> {
+        // Valid UTF-8 (not ASCII-only): a character starts at every
+        // byte that is not a continuation byte, so both ends come from
+        // counting those, a chunk at a time (`utf8_nth_char_offset`),
+        // instead of decoding every character up to them (#2523).
+        if matches!(self.ty, Encoding::Utf8(_)) && matches!(self.code_range(), CodeRange::Valid) {
+            let bytes = self.as_bytes();
+            // Past the end: `index` equal to the character count is the
+            // append point (empty range at the end); beyond it, nothing.
+            let Some(start) = utf8_nth_char_offset(bytes, index) else {
+                return 0..0;
+            };
+            let end = utf8_nth_char_offset(&bytes[start..], len).map_or(bytes.len(), |e| start + e);
+            return start..end;
+        }
         // Walk the encoding-aware char iterator, accumulating the
         // byte offsets of chars `index` through `index+len`. Falls
         // back to byte indexing for fixed-1-byte encodings (which
@@ -9582,5 +9636,108 @@ mod shared_string_tests {
         assert!(cloned.is_shared());
         assert_eq!(cloned.as_ptr(), child.as_rstring_inner().as_ptr());
         assert_eq!(cloned.as_bytes(), src.as_bytes());
+    }
+}
+
+/// Whether `b` begins a character of UTF-8: any byte but a continuation
+/// byte (`0b10xx_xxxx`). As a signed byte, the continuation bytes are
+/// exactly those below -0x40.
+#[inline(always)]
+pub(crate) fn is_utf8_char_head(b: u8) -> bool {
+    (b as i8) >= -0x40
+}
+
+/// The number of characters of valid UTF-8 `bytes`: the bytes that are
+/// not continuation bytes, counted eight at a time.
+pub(crate) fn utf8_char_count(bytes: &[u8]) -> usize {
+    // A continuation byte has bit 7 set and bit 6 clear; with each
+    // byte's bit 6 shifted up into bit 7, `cont` keeps bit 7 of exactly
+    // the continuation bytes.
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let words = bytes.chunks_exact(8);
+    let rest = words.remainder();
+    let mut cont = 0usize;
+    for w in words {
+        let w = u64::from_le_bytes(w.try_into().unwrap());
+        cont += (w & !(w << 1) & HIGH).count_ones() as usize;
+    }
+    let tail = rest.iter().filter(|&&b| !is_utf8_char_head(b)).count();
+    bytes.len() - cont - tail
+}
+
+/// The byte offset at which character `n` (counted from 0) of valid
+/// UTF-8 `bytes` starts: `bytes.len()` when `bytes` has exactly `n`
+/// characters, `None` when it has fewer.
+///
+/// CRuby's `str_utf8_nth` counts character heads a machine word at a
+/// time; this counts them a 64-byte chunk at a time (a loop the
+/// compiler vectorizes), skipping whole chunks while the count stays
+/// at or below `n`, and walks bytes only inside the chunk where
+/// character `n` starts.
+pub(crate) fn utf8_nth_char_offset(bytes: &[u8], n: usize) -> Option<usize> {
+    const CHUNK: usize = 64;
+    let mut seen = 0usize;
+    let mut off = 0usize;
+    for chunk in bytes.chunks_exact(CHUNK) {
+        let heads = utf8_char_count(chunk);
+        if seen + heads > n {
+            break;
+        }
+        seen += heads;
+        off += CHUNK;
+    }
+    for (i, &b) in bytes[off..].iter().enumerate() {
+        if is_utf8_char_head(b) {
+            if seen == n {
+                return Some(off + i);
+            }
+            seen += 1;
+        }
+    }
+    (seen == n).then_some(bytes.len())
+}
+
+#[cfg(test)]
+mod utf8_char_offset_tests {
+    use super::{utf8_char_count, utf8_nth_char_offset};
+
+    /// Valid UTF-8 mixing 1- to 4-byte characters, long enough to cross
+    /// several 8-byte words and 64-byte chunks at every alignment.
+    fn sample() -> String {
+        "ab\u{e9}c\u{3042}d\u{1F600}e".repeat(23) + "xyz"
+    }
+
+    #[test]
+    fn count_matches_chars() {
+        let s = sample();
+        for start in 0..s.len() {
+            for end in start..=s.len() {
+                if s.is_char_boundary(start) && s.is_char_boundary(end) {
+                    let sub = &s[start..end];
+                    assert_eq!(utf8_char_count(sub.as_bytes()), sub.chars().count());
+                }
+            }
+        }
+        assert_eq!(utf8_char_count(b""), 0);
+    }
+
+    #[test]
+    fn nth_offset_matches_char_indices() {
+        for s in [
+            sample(),
+            String::new(),
+            "x".into(),
+            "\u{1F600}".into(),
+            "a".repeat(130),
+        ] {
+            let bytes = s.as_bytes();
+            let n = s.chars().count();
+            for (i, (off, _)) in s.char_indices().enumerate() {
+                assert_eq!(utf8_nth_char_offset(bytes, i), Some(off), "{s:?} {i}");
+            }
+            assert_eq!(utf8_nth_char_offset(bytes, n), Some(bytes.len()));
+            assert_eq!(utf8_nth_char_offset(bytes, n + 1), None);
+            assert_eq!(utf8_nth_char_offset(bytes, n + 100), None);
+        }
     }
 }
