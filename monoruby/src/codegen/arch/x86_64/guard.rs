@@ -56,11 +56,11 @@ impl Codegen {
     ) {
         assert_eq!(0, self.jit.get_page());
         let fail = self.jit.label();
-        self.check_version(cached_version, &fail);
+        self.check_version(cached_version.clone(), &fail);
         let with_recovery = if with_recovery {
             let label = self.jit.label();
             self.jit.bind_label(label.clone());
-            Some(label)
+            Some((label, cached_version))
         } else {
             None
         };

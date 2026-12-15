@@ -651,8 +651,13 @@ impl JitModule {
         // global version (no per-unit data load on the hot path); the
         // word above is retained as the salvage records' key and for the
         // aarch64 twin, which still reads it. Re-stamp every imm site of
-        // this unit. Patching is safe here: the only thread executing
-        // JIT code is this one, and it is inside the guard's cold path.
+        // this unit. Patching is safe here: JIT code runs only under the
+        // GVL, and this thread holds it. Other threads (and suspended
+        // fibers) may still have frames *inside* this unit's code, parked
+        // in a call, which run on past these guards once they come back —
+        // so a word is stamped only after the assumptions of the very unit
+        // it belongs to were checked, never those of a unit that replaced
+        // it (#2520).
         if let Some(sites) = self.version_imm_sites.get(&(p as u64)) {
             let sites = sites.clone();
             self.stamp_version_imm_sites(&sites, version);

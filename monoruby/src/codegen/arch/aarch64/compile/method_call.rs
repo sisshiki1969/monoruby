@@ -1718,8 +1718,15 @@ impl Codegen {
     /// `save_registers` set (caller-saved except rax) maps here to x1-x8
     /// plus d2-d7. d8-d15 and x19-x28 are callee-saved under AAPCS64, and
     /// x0 (`Rax`) is the return register and, as on x86, dead at a guard.
-    pub(super) fn a64_call_recompile_with_recovery(&mut self, reason: RecompileReason) {
+    pub(super) fn a64_call_recompile_with_recovery(
+        &mut self,
+        reason: RecompileReason,
+        unit_word: &DestLabel,
+    ) {
         let f = crate::codegen::compiler::jit_recompile_method_with_recovery as *const () as u64;
+        // The unit's own version word, so that a frame of a unit a
+        // recompile has replaced is not resumed in place (#2520).
+        let unit_addr = self.jit.get_label_address(unit_word).as_ptr() as u64;
         monoasm_arm64!(&mut self.jit,
             sub sp, sp, #(112);
             str d2, [sp, #(0)];
@@ -1738,6 +1745,7 @@ impl Codegen {
         self.a64_lfp_into(2); // lfp
         monoasm_arm64!(&mut self.jit,
             mov x3, (reason as u64);
+            mov x4, (unit_addr);          // the failing unit's version word
             str x30, [sp, #-16]!;
             mov x9, (f);
             blr x9;                       // x0: 2 salvaged / 1 recompiled / 0 panic

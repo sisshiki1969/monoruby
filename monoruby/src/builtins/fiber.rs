@@ -426,6 +426,12 @@ fn fiber_yield_inline(
     ir.fpr_restore(using_fpr);
     ir.handle_error(error);
     state.def_rax2acc(ir, dst);
+    // The resumer ran arbitrary Ruby while this frame was suspended: a
+    // method may have been redefined, a constant assigned, an ivar written
+    // with a value a typed or folded load relied on. Nothing checked before
+    // the yield still holds, as after any call (#2528).
+    state.unset_class_version_guard();
+    state.unset_const_version_guard();
     true
 }
 

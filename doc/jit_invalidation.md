@@ -190,6 +190,26 @@ recompiled individually: the fresh body reads its own fresh words, which
 the owner's record no longer names, and patching the owner's word would
 "heal" words that body never reads — deopting it on every call, forever.
 
+**A superseded unit is never re-stamped.** Once a method or loop is
+recompiled, its old code keeps running in every frame that was already
+inside it: other threads parked under the GVL (a `ConditionVariable#wait`
+in a thread pool) and suspended fibers. The old unit's assumptions are not
+in any salvage record any more — the record describes the *new* unit — so
+a salvage that passes says nothing about the old code. Re-stamping the old
+word anyway "heals" it, and every parked frame then runs on in code that
+folded, say, an ivar that has since changed (#2520: puma's thread pool
+folded `@trim_requested > 0` to false and its workers never exited). So:
+
+- `salvage_specialized` stamps a specialized child's own word only while
+  that word is still the owner's current word; a child of a replaced unit
+  keeps failing its guard and deopts.
+- `jit_recompile_method_with_recovery` gets the address of the failing
+  unit's word and resumes in place only when it is the method's current
+  unit for the receiver's class; a frame in a superseded unit deopts.
+
+The frames leave through the deopt exit, so they finish in the VM and
+re-enter the current code on their next call.
+
 ## 4. Const-version salvage — two tiers
 
 A const-version guard fails when a name the unit folded changed (its
