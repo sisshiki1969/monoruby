@@ -16,7 +16,8 @@
 # touches when it just wants its work done: `Ractor.new(*args) { |*args| }`,
 # `#value`, `#take`, `#join`, `#send` / `#<<`, `Ractor.receive` /
 # `Ractor.recv`, `Ractor.yield`, `Ractor.current` / `.main` / `.main?` /
-# `.count`, `Ractor.make_shareable` / `.shareable?`, `#name`, `#inspect`.
+# `.count`, `Ractor.make_shareable` / `.shareable?`, `#name`, `#inspect`,
+# and ractor-local storage (`Ractor.[]` / `.[]=` / `.store_if_absent`).
 class Ractor
   # A C struct in CRuby, with no `_dump_data`: `Marshal.dump` refuses it.
   @__no_dump_data = true
@@ -67,13 +68,19 @@ class Ractor
       unless name.nil? || name.is_a?(String)
         raise TypeError, "no implicit conversion of #{__builtin_class_name(name)} into String"
       end
+      # Set before the ractor's thread starts, so that `current` looks
+      # the ractor up from then on (see `current`).
+      @__multi = true
       r = __builtin_allocate__
       r.__send__(:__ractor_init, args, name, block)
-      @__multi = true
       r
     end
 
+    # Until the first `Ractor.new` every thread belongs to the main
+    # ractor, which spares the thread-variable lookup (~200 Ir) on the
+    # common path, `Ractor.store_if_absent` included.
     def current
+      return main unless @__multi
       Thread.current.thread_variable_get(:__ractor__) || main
     end
 
@@ -141,6 +148,38 @@ class Ractor
           end
         end
         Thread.pass
+      end
+    end
+
+    # Ractor-local storage of the current ractor (CRuby's
+    # `ractor_local_value`): `nil` for a key never set.
+    def [](sym)
+      current.__send__(:__local_get, sym)
+    end
+
+    def []=(sym, val)
+      current.__send__(:__local_set, sym, val)
+    end
+
+    # The current ractor's value for `sym`; when there is none, the
+    # block's value (called with `nil`, as CRuby does) is stored and
+    # returned. The block runs under the ractor's store lock, so threads
+    # racing for the same key run it once; a key stored as `nil` counts as
+    # present. Written out here rather than delegated, so that the block
+    # is never turned into a Proc on the hit path.
+    def store_if_absent(sym)
+      r = current
+      locals = r.__send__(:__locals)
+      key = sym.is_a?(Symbol) ? sym : r.__send__(:__local_key, sym)
+      v = locals.fetch(key, Ractor)
+      return v unless v.equal?(Ractor)
+      r.__send__(:__store_lock).synchronize do
+        v = locals.fetch(key, Ractor)
+        if v.equal?(Ractor)
+          raise LocalJumpError, "no block given" unless block_given?
+          v = locals[key] = yield(nil)
+        end
+        v
       end
     end
 
@@ -304,15 +343,54 @@ class Ractor
   end
   alias to_s inspect
 
+  # Obsolete in CRuby 4.0 (`Ractor.[]` / `.[]=`), and only for the
+  # current ractor.
   def [](sym)
-    (@__locals ||= {})[sym.to_sym]
+    unless equal?(Ractor.current)
+      raise RuntimeError, "Cannot get ractor local storage for non-current ractor"
+    end
+    __local_get(sym)
   end
 
   def []=(sym, val)
-    (@__locals ||= {})[sym.to_sym] = val
+    unless equal?(Ractor.current)
+      raise RuntimeError, "Cannot set ractor local storage for non-current ractor"
+    end
+    __local_set(sym, val)
   end
 
   private
+
+  def __locals
+    @__locals ||= {}
+  end
+
+  def __store_lock
+    @__store_lock ||= Thread::Mutex.new
+  end
+
+  # A key is named by a Symbol or a String (or what `to_str` converts),
+  # as CRuby's `rb_check_id` / `rb_to_symbol` take it.
+  def __local_key(sym)
+    case sym
+    when Symbol
+      sym
+    when String
+      sym.to_sym
+    else
+      s = String.try_convert(sym)
+      raise TypeError, "#{sym.inspect} is not a symbol nor a string" unless s
+      s.to_sym
+    end
+  end
+
+  def __local_get(sym)
+    __locals[__local_key(sym)]
+  end
+
+  def __local_set(sym, val)
+    __locals[__local_key(sym)] = val
+  end
 
   def __ractor_init(args, name, block)
     @__id = Ractor.__next_id

@@ -1731,7 +1731,7 @@ impl Store {
                 }
                 None => match info.try_get_module() {
                     Some(class_obj) => match class_obj.is_singleton() {
-                        None => format!("#<Class:{:016x}>", class_obj.as_val().id()),
+                        None => format!("#<Class:0x{:016x}>", class_obj.as_val().id()),
                         Some(base) => format!("#<Class:{}>", base.debug_tos(self)),
                     },
                     // Virtual classes (e.g. BOOL_CLASS) have no Ruby-visible

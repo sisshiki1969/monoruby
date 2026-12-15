@@ -7229,13 +7229,6 @@ pub(crate) fn main_to_s(
     Ok(Value::string_from_str("main"))
 }
 
-/// A number kept on the heap (a Bignum, a Float too large for a flonum),
-/// which `Kernel#to_s` / `#inspect` show as `#<Integer:0x…>` /
-/// `#<Float:0x…>`, as they show its immediate kin, not as its digits.
-fn is_any_to_s_number(v: Value) -> bool {
-    matches!(v.ty(), Some(ObjTy::BIGNUM | ObjTy::FLOAT))
-}
-
 ///
 /// ### Kernel#to_s
 ///
@@ -7244,42 +7237,23 @@ fn is_any_to_s_number(v: Value) -> bool {
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/to_s.html]
 #[monoruby_builtin]
 fn to_s(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let recv = lfp.self_val();
-    // This is the default `Object#to_s`. It is normally shadowed by a
-    // more specific `to_s` (e.g. `TrueClass#to_s`, `Integer#to_s`); it
-    // is reached on a bare object or via `super` from a redefined
-    // `to_s`. CRuby's `Object#to_s` returns `"#<ClassName:0x...>"` for
-    // *every* receiver. For heap objects that is what `Value::to_s`
-    // already produces, but for immediates (true/false/nil/Integer/
-    // Symbol) it returns the value literal ("true", "3", …) — that
-    // literal is the general-purpose stringification used elsewhere, not
-    // the default object representation, so build the `#<...>` form here.
-    // A Regexp's `(?-mix:…)` is the pattern's own bytes, unescaped, and
-    // carries the pattern's encoding — so it cannot go through the
-    // `String`-valued path below, which would replace anything that is
-    // not UTF-8 (#1516).
-    if let Some(re) = recv.is_regex() {
-        return Ok(Value::string_from_inner(RStringInner::from_encoding(
-            &re.tos_bytes(),
-            re.declared_encoding(),
-        )));
-    }
-    // A Bignum or a heap Float is a heap object whose `Value::to_s` is its
-    // digits; the default `to_s` shows it as `#<Integer:0x…>`, as it does
-    // a Fixnum (#2488).
-    let s = if !is_any_to_s_number(recv) && recv.try_rvalue().is_some() {
-        recv.to_s(&globals.store)
-    } else {
-        format!(
-            "#<{}:0x{:016x}>",
-            recv.get_real_class_name(&globals.store),
-            recv.id()
-        )
-    };
-    // The names and literals CRuby renders here come from
-    // `rb_usascii_str_new`; the `#<Class:0x…>` form comes from
-    // `rb_sprintf` instead, which tags it ASCII-8BIT (#1494).
-    Ok(Value::string_name_or_repr(s))
+    // CRuby's `Kernel#to_s` is `rb_any_to_s` for *every* receiver:
+    // `"#<ClassName:0x…>"`, whatever the class's own `to_s` would say.
+    // Classes that render themselves (`String`, `Regexp`, `Integer`, …)
+    // define their own `to_s`; this one is reached on a plain object, by
+    // `super` from a redefined `to_s`, or through `bind_call` (#2488,
+    // #2521).
+    Ok(any_to_s(globals, lfp.self_val()))
+}
+
+/// CRuby's `rb_any_to_s`: `"#<ClassName:0x…>"`, built with `rb_sprintf`,
+/// which tags an all-ASCII result ASCII-8BIT (#1494).
+fn any_to_s(globals: &Globals, v: Value) -> Value {
+    Value::string_sprintf(format!(
+        "#<{}:0x{:016x}>",
+        v.get_real_class_name(&globals.store),
+        v.id()
+    ))
 }
 
 ///
@@ -7516,50 +7490,14 @@ fn respond_to_answer(
 #[monoruby_builtin]
 fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_val = lfp.self_val();
-    // An immediate, a Bignum or a heap Float has no instance variables,
-    // so `rb_obj_inspect` is `rb_any_to_s` for it, not its literal
-    // (#2488).
-    if self_val.try_rvalue().is_none() || is_any_to_s_number(self_val) {
-        return Ok(Value::string_sprintf(format!(
-            "#<{}:0x{:016x}>",
-            self_val.get_real_class_name(&globals.store),
-            self_val.id()
-        )));
+    // CRuby's `Kernel#inspect` is `rb_obj_inspect` for every receiver:
+    // the instance variables when there are any, `rb_any_to_s`
+    // otherwise. Classes that render themselves (`String`, `Regexp`,
+    // `Array`, …) define their own `inspect` (#2488, #2521). An immediate
+    // cannot hold an instance variable.
+    if self_val.try_rvalue().is_none() {
+        return Ok(any_to_s(globals, self_val));
     }
-    // Only plain objects participate in the ivar / hook formatting;
-    // every other kind (immediates, internally `/name`-tagged objects,
-    // and types with their own `inspect`) keeps the default rendering.
-    if self_val.ty() != Some(ObjTy::OBJECT)
-        || globals.store.get_ivar(self_val, IdentId::_NAME).is_some()
-    {
-        if let Some(inner) = self_val.is_rstring_inner() {
-            return Ok(crate::builtins::encoding::str_inspect(globals, inner));
-        }
-        let s = self_val.inspect(&globals.store);
-        // A Regexp's rendering carries the *regexp's* own encoding,
-        // whatever the result encoding is: `rb_reg_desc` escapes what
-        // the result encoding cannot show, as any `#inspect` does, but
-        // associates the pattern's encoding rather than the result's,
-        // so `/ab/.inspect` is US-ASCII and `/\xff/n.inspect` is
-        // ASCII-8BIT under every locale (#1494).
-        if let Some(re) = self_val.is_regex() {
-            let resenc = crate::builtins::encoding::inspect_result_encoding(globals);
-            // …except a UTF-16 / UTF-32 pattern, whose rendering is
-            // US-ASCII: it is built as such and never re-associated.
-            let enc = match re.declared_encoding() {
-                e if e.is_wide() => crate::value::Encoding::UsAscii,
-                e => e,
-            };
-            return Ok(Value::string_from_inner(RStringInner::from_encoding(
-                &re.desc_bytes(resenc),
-                enc,
-            )));
-        }
-        return Ok(crate::builtins::encoding::inspect_or_sprintf_result(
-            globals, s,
-        ));
-    }
-
     // CRuby consults the (private) `instance_variables_to_inspect`
     // hook: an Array selects/orders the ivars to show, `nil` shows
     // all, anything else is a TypeError.

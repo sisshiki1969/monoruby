@@ -32,6 +32,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(STRING_CLASS, "+@", uplus, 0);
     globals.define_builtin(STRING_CLASS, builtin_sig("*", MUL_SIG));
     globals.define_builtin_func(STRING_CLASS, "hash", hash, 0);
+    globals.define_builtin_func(STRING_CLASS, "inspect", inspect, 0);
     globals.define_builtin(
         STRING_CLASS,
         builtin_sig("==", EQ_SIG)
@@ -411,6 +412,20 @@ fn hash(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     let _ = (vm, globals);
     Ok(Value::integer(
         lfp.self_val().as_rstring_inner().hash_value(),
+    ))
+}
+
+///
+/// ### String#inspect
+///
+/// - inspect -> String
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/String/i/inspect.html]
+#[monoruby_builtin]
+fn inspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(crate::builtins::encoding::str_inspect(
+        globals,
+        lfp.self_val().as_rstring_inner(),
     ))
 }
 
