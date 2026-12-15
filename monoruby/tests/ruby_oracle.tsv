@@ -368,6 +368,7 @@
 0ba62bc6f73f4679b163d6f86e8d40ee	[250, 50]	$nlr_log2 = 0\n        def nlr_y2\n          yield\n        end\n        de
 0bbca425b3e73560421915e1f2150d24	[[2, 8, [2, 8]], [[1, 2, 3], 1, 2, 3], [7, 7, 7]]	__a = [];__a << (a=8; b=2; c = (a,b=b,a); [a,b,c]);__a << (e = (a,b,c=1,2,3); [e
 0bc44377677e4d9194d1a7ac1ef34254	[true, true, true, true, "-0.0", true, true]	__a = [];__a << (Marshal.load(Marshal.dump(Float::INFINITY)) == Float::INFINITY)
+0bd848022994602ffadb6051ff987551	[1920, 2000, 2160, 2400, 2720, 3120, 3600, 4160, 4800, 5520, 6320, 7200, 8160, 9200, 10320, 11520, 12800, 14160, 15600, 17120, 18720, 20400, 22160, 24000, 324]	class FoldMany\n          N = 24\n          N.times { |i| attr_reader :"x
 0bda13f36ccde82b031cc2a78bf9fcbd	["AB", "CD"]	def `(cmd); cmd.upcase; end\n        [`ab`, `cd`]\n        
 0bdc71ae53df526fba0b884e3a319d5f	["ifmmp", "**ll*", "a_b", "hippo", "he", 5]	["hello".tr("a-y", "b-z"), "hello".tr("^l", "*"), "a-b".tr("-", "_"),\n 
 0be41d9bd7e1cc54941270e279653ac8	true	class StrPlusSub < String; end; (StrPlusSub.new("a") + "b").instance_of?(String)

@@ -738,3 +738,32 @@ fn ivar_store_check_widens_past_the_live_state() {
         "#,
     );
 }
+
+// One method folds many single-valued ivars, and each round widens one of
+// them: every round poisons the current unit and recompiles. A poisoned
+// unit leaves the other slots' dependency lists, so later rounds poison
+// only the live unit; the answers stay right throughout.
+#[test]
+fn ivar_fold_widened_one_slot_per_round() {
+    run_test_once(
+        r#"
+        class FoldMany
+          N = 24
+          N.times { |i| attr_reader :"x#{i}" }
+          def initialize; N.times { |i| instance_variable_set(:"@x#{i}", 1) }; end
+          class_eval("def sum = " + N.times.map { |i| "@x#{i}" }.join(" + "))
+          def bump(k) = instance_variable_set(:"@x#{k}", k + 2)
+        end
+        o = FoldMany.new
+        r = []
+        FoldMany::N.times do |k|
+          s = 0
+          80.times { s += o.sum }
+          r << s
+          o.bump(k)
+        end
+        r << o.sum
+        r
+        "#,
+    );
+}

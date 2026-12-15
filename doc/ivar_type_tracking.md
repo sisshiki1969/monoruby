@@ -73,6 +73,19 @@ every unit that recorded it, so:
 - salvage (`unit_holds`) refuses to restamp the word, so the unit is
   recompiled.
 
+A poisoned unit is dead for good: states only widen, and a class that has
+escaped stays escaped, so the assumption that broke never holds again.
+The poison therefore takes the unit off the list of every other slot (and
+class) it recorded, and salvage refuses it by address from then on
+(`IvarTyTable::dead`). Each unit is poisoned at most once. Before this, a
+unit stayed on its other slots' lists after a recompile had replaced it,
+so every later change of one of those slots poisoned it again: 200 rounds
+of "widen one of a method's 200 folded ivars, recompile" poisoned 20,100
+words instead of 200 (#2536). A unit a recompile replaced for another
+reason (an unprofiled site, a cold branch) stays listed until its first
+poison: a frame can still be running it (#2520), and the poison is what
+makes that frame leave.
+
 That makes a typed load correct only if a class-version guard has run
 since the last point a state could have changed. `Invariants::ivar_ty_guard`
 tracks that: it is set by every class-version guard and cleared by a call,

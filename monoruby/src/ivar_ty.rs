@@ -223,10 +223,10 @@ impl IvarTy {
 #[derive(Default)]
 struct Entry {
     ty: IvarTy,
-    /// The class-version snapshot words of the units compiled on the
-    /// assumption that `ty` holds (see [`register_unit`]). Poisoned and
-    /// dropped when `ty` changes.
-    deps: Vec<DestLabel>,
+    /// The units compiled on the assumption that `ty` holds, by the
+    /// address of their class-version word (see [`register_unit`]).
+    /// Poisoned and dropped when `ty` changes.
+    deps: Vec<u64>,
     /// A copy of `ty` at a fixed address, for the JIT store checks to read
     /// ([`state_word`]); allocated on first request and never freed.
     mirror: Option<&'static AtomicU64>,
@@ -241,13 +241,26 @@ pub(crate) struct IvarTyDep {
     pub ty: IvarTy,
 }
 
+/// A compiled unit some assumption of which still holds.
+struct Unit {
+    /// Its class-version snapshot word, which a poison overwrites.
+    label: DestLabel,
+    /// What it assumed; each of these names the unit in its entry's
+    /// `deps` (and `class_deps`, for a class-typed state).
+    deps: Vec<IvarTyDep>,
+}
+
 /// The type states, indexed by class id, then [`IvarId`].
 #[derive(Default)]
 pub(crate) struct IvarTyTable {
     table: Vec<Vec<Entry>>,
-    /// Each unit's assumptions, keyed by the address of its class-version
-    /// snapshot word, for salvage ([`unit_holds`]).
-    units: HashMap<u64, Vec<IvarTyDep>>,
+    /// The units no broken assumption has poisoned yet, keyed by the
+    /// address of their class-version snapshot word.
+    units: HashMap<u64, Unit>,
+    /// The units a broken assumption has poisoned. Their words stay
+    /// poisoned for good: salvage refuses them ([`unit_holds`]), and they
+    /// are listed nowhere else, so a later poison never visits them again.
+    dead: HashSet<u64>,
     /// Classes some instance of which changed class (got a singleton
     /// class, an `IO#reopen`, …) after it could have been stored: an ivar
     /// whose state records such a class may now hold an object of another
@@ -260,7 +273,7 @@ pub(crate) struct IvarTyTable {
     /// not an escape.
     recorded: HashSet<ClassId>,
     /// The units whose typed loads relied on a class not escaping.
-    class_deps: HashMap<ClassId, Vec<DestLabel>>,
+    class_deps: HashMap<ClassId, Vec<u64>>,
     /// Bumped whenever an assumption some unit made is broken: the
     /// safepoint poll compares it across its call ([`poison_epoch`]).
     epoch: u64,
@@ -305,7 +318,94 @@ impl IvarTyTable {
         if let Some(c) = new.heap_class() {
             self.recorded.insert(c);
         }
-        deps
+        self.kill(deps)
+    }
+
+    /// An instance of *class* is changing class: returns the version words
+    /// to poison (see `escaped`).
+    fn escape(&mut self, class: ClassId) -> Vec<DestLabel> {
+        if self.recorded.contains(&class) && self.escaped.insert(class) {
+            let addrs = self.class_deps.remove(&class).unwrap_or_default();
+            self.kill(addrs)
+        } else {
+            vec![]
+        }
+    }
+
+    /// File the unit whose class-version word *label* is at *addr* under
+    /// each of its assumptions *deps*.
+    fn register(&mut self, deps: Vec<IvarTyDep>, label: &DestLabel, addr: u64) {
+        for dep in &deps {
+            let e = self.entry(dep.class, dep.ivarid);
+            // `e.ty != dep.ty` cannot happen: no Ruby code runs during a
+            // compile. If it did, salvage would refuse the unit
+            // (`holds`) at its first version miss.
+            if !e.deps.contains(&addr) {
+                e.deps.push(addr);
+            }
+            if let Some(c) = dep.ty.heap_class() {
+                let v = self.class_deps.entry(c).or_default();
+                if !v.contains(&addr) {
+                    v.push(addr);
+                }
+            }
+        }
+        self.units.insert(
+            addr,
+            Unit {
+                label: label.clone(),
+                deps,
+            },
+        );
+    }
+
+    /// Do all assumptions of the unit whose class-version word is at
+    /// *addr* still hold?
+    fn holds(&self, addr: u64) -> bool {
+        match self.units.get(&addr) {
+            None => !self.dead.contains(&addr),
+            Some(unit) => unit.deps.iter().all(|d| {
+                self.get(d.class, d.ivarid) == d.ty
+                    && d.ty.heap_class().is_none_or(|c| !self.escaped.contains(&c))
+            }),
+        }
+    }
+
+    /// Retire the units at *addrs*, which a broken assumption poisons:
+    /// they leave the dependency list of every other slot (and class)
+    /// they assumed, so no later change visits them again, and salvage
+    /// refuses them from now on. Returns their version words to poison.
+    ///
+    /// A unit poisoned once is dead for good: states only widen and a
+    /// class never stops having escaped, so the assumption that broke
+    /// cannot come back, and nothing re-stamps the word of a unit whose
+    /// assumptions fail. Left in the other lists (#2536), a unit was
+    /// poisoned again by every later change of any slot it had assumed,
+    /// long after a recompile had replaced it: before #2541, one poison
+    /// in prism's `Loader#load_nodes` visited up to 93 such units.
+    fn kill(&mut self, addrs: Vec<u64>) -> Vec<DestLabel> {
+        let mut labels = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            let Some(unit) = self.units.remove(&addr) else {
+                continue;
+            };
+            for dep in &unit.deps {
+                self.entry(dep.class, dep.ivarid)
+                    .deps
+                    .retain(|a| *a != addr);
+                if let Some(c) = dep.ty.heap_class()
+                    && let Some(v) = self.class_deps.get_mut(&c)
+                {
+                    v.retain(|a| *a != addr);
+                    if v.is_empty() {
+                        self.class_deps.remove(&c);
+                    }
+                }
+            }
+            self.dead.insert(addr);
+            labels.push(unit.label);
+        }
+        labels
     }
 }
 
@@ -380,13 +480,7 @@ pub(crate) fn poison_epoch() -> u64 {
 
 /// An instance of *class* is changing class. See `IvarTyTable::escaped`.
 pub(crate) fn note_class_escape(class: ClassId) {
-    let labels = IVAR_TYS.with_borrow_mut(|t| {
-        if t.recorded.contains(&class) && t.escaped.insert(class) {
-            t.class_deps.remove(&class).unwrap_or_default()
-        } else {
-            vec![]
-        }
-    });
+    let labels = IVAR_TYS.with_borrow_mut(|t| t.escape(class));
     if !labels.is_empty() {
         poison(labels);
     }
@@ -447,40 +541,13 @@ pub(crate) fn register_unit(deps: Vec<IvarTyDep>, label: &DestLabel, addr: u64) 
     if deps.is_empty() {
         return;
     }
-    IVAR_TYS.with_borrow_mut(|t| {
-        for dep in &deps {
-            let e = t.entry(dep.class, dep.ivarid);
-            if e.ty != dep.ty {
-                // Cannot happen: no Ruby code runs during a compile. If
-                // it did, salvage would refuse the unit (`unit_holds`) at
-                // its first version miss.
-                e.deps.push(label.clone());
-                continue;
-            }
-            if !e.deps.contains(label) {
-                e.deps.push(label.clone());
-            }
-            if let Some(c) = dep.ty.heap_class() {
-                let v = t.class_deps.entry(c).or_default();
-                if !v.contains(label) {
-                    v.push(label.clone());
-                }
-            }
-        }
-        t.units.insert(addr, deps);
-    });
+    IVAR_TYS.with_borrow_mut(|t| t.register(deps, label, addr));
 }
 
 /// Do all assumptions of the unit whose class-version word is at *addr*
 /// still hold? (Salvage refuses otherwise.)
 pub(crate) fn unit_holds(addr: u64) -> bool {
-    IVAR_TYS.with_borrow(|t| match t.units.get(&addr) {
-        None => true,
-        Some(deps) => deps.iter().all(|d| {
-            t.get(d.class, d.ivarid) == d.ty
-                && d.ty.heap_class().is_none_or(|c| !t.escaped.contains(&c))
-        }),
-    })
+    IVAR_TYS.with_borrow(|t| t.holds(addr))
 }
 
 /// The JIT's out-of-line half of an inline store's type check (reached
@@ -492,6 +559,67 @@ pub(crate) extern "C" fn jit_ivar_ty_observe(base: Value, id: u32, val: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dep(class: ClassId, id: usize, ty: IvarTy) -> IvarTyDep {
+        IvarTyDep {
+            class,
+            ivarid: IvarId::new(id as u32),
+            ty,
+        }
+    }
+
+    /// A poisoned unit leaves every list it was on: a later change of
+    /// another slot it assumed poisons only the units still alive (#2536).
+    #[test]
+    fn poisoned_unit_leaves_every_list() {
+        let mut t = IvarTyTable::default();
+        let c = OBJECT_CLASS;
+        let zero = Value::integer(0);
+        for id in 0..3 {
+            t.observe(c, IvarId::new(id), zero);
+        }
+        let k = t.get(c, IvarId::new(0));
+        let (a, b) = (DestLabel::new(), DestLabel::new());
+        // Unit A assumed slots 0, 1 and 2; unit B only slot 1.
+        t.register((0..3).map(|i| dep(c, i, k)).collect(), &a, 0x100);
+        t.register(vec![dep(c, 1, k)], &b, 0x200);
+        assert!(t.holds(0x100) && t.holds(0x200));
+
+        let hit = t.observe(c, IvarId::new(0), Value::integer(1));
+        assert_eq!(1, hit.len());
+        assert!(!t.holds(0x100) && t.holds(0x200));
+        assert_eq!(vec![0x200], t.entry(c, IvarId::new(1)).deps);
+        assert!(t.entry(c, IvarId::new(2)).deps.is_empty());
+
+        // Slot 1 widening poisons B alone, and slot 2 nobody.
+        let hit = t.observe(c, IvarId::new(1), Value::integer(1));
+        assert_eq!(1, hit.len());
+        assert!(t.observe(c, IvarId::new(2), Value::integer(1)).is_empty());
+        assert!(!t.holds(0x100) && !t.holds(0x200));
+        assert!(t.units.is_empty());
+        // A unit with nothing on record holds.
+        assert!(t.holds(0x300));
+    }
+
+    /// The same for a unit that relied on a class not escaping.
+    #[test]
+    fn poisoned_unit_leaves_the_class_list() {
+        let mut t = IvarTyTable::default();
+        let c = OBJECT_CLASS;
+        let s = Value::string_from_str("s");
+        t.observe(c, IvarId::new(0), s);
+        t.observe(c, IvarId::new(1), Value::integer(0));
+        let ks = t.get(c, IvarId::new(0));
+        let ki = t.get(c, IvarId::new(1));
+        assert_eq!(Some(STRING_CLASS), ks.heap_class());
+        let a = DestLabel::new();
+        t.register(vec![dep(c, 0, ks), dep(c, 1, ki)], &a, 0x100);
+        assert_eq!(Some(&vec![0x100]), t.class_deps.get(&STRING_CLASS));
+        assert_eq!(1, t.observe(c, IvarId::new(1), Value::integer(1)).len());
+        assert!(!t.class_deps.contains_key(&STRING_CLASS));
+        assert!(t.escape(STRING_CLASS).is_empty());
+        assert!(!t.holds(0x100));
+    }
 
     #[test]
     fn join_widens_monotonically() {
