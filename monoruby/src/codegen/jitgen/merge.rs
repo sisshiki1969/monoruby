@@ -622,7 +622,7 @@ impl<'a> JitContext<'a> {
 impl<'a> JitContext<'a> {
     ///
     /// Run the back-edge fixpoint of the loop at *head*, seeding the locals
-    /// whose elements the loop reads (`a[i]`, see `loop_reads_elements`) as
+    /// whose elements the loop reads (`a[i]`, see `loop_element_reads`) as
     /// `Array` at the head when the forward entries bring them in untyped.
     ///
     /// The walk must describe the head the real compile gets, which is
@@ -694,6 +694,11 @@ impl<'a> JitContext<'a> {
         let array = LinkMode::S(Guarded::Class(ARRAY_CLASS));
         let block_param = self.iseq().block_param_slot();
         let recorded = self.loop_backedge(head);
+        // One scan of the loop for every local, not one per local: a big
+        // loop body with many locals (prism's `Loader#load_nodes`, ~110
+        // locals around a ~1,650-line `case`) spent a third of each of its
+        // compiles decoding the body over and over (#2536).
+        let read = self.loop_element_reads(loop_start, loop_end);
         (1..=self.local_num())
             .map(|i| SlotId(i as u16))
             .filter(|slot| Some(*slot) != block_param)
@@ -705,7 +710,7 @@ impl<'a> JitContext<'a> {
                 _ => false,
             })
             .filter(|slot| recorded.is_none_or(|be| be.mode(*slot) == array))
-            .filter(|slot| self.loop_reads_elements(loop_start, loop_end, *slot))
+            .filter(|slot| read.contains(slot))
             .collect()
     }
 
@@ -791,20 +796,16 @@ impl<'a> JitContext<'a> {
     }
 
     ///
-    /// Whether the loop `loop_start..=loop_end` reads an element of the
-    /// local *slot* with an Integer index (`slot[i]`, as the inline cache
-    /// saw it). Only those reads gain from the seed; an Array the loop
-    /// merely carries is left to the ordinary hoisting.
+    /// The locals whose elements the loop `loop_start..=loop_end` reads
+    /// with an Integer index (`slot[i]`, as the inline cache saw it). Only
+    /// those reads gain from the seed; an Array the loop merely carries is
+    /// left to the ordinary hoisting.
     ///
-    fn loop_reads_elements(
-        &self,
-        loop_start: BasicBlockId,
-        loop_end: BasicBlockId,
-        slot: SlotId,
-    ) -> bool {
+    fn loop_element_reads(&self, loop_start: BasicBlockId, loop_end: BasicBlockId) -> Vec<SlotId> {
         let iseq = self.iseq();
         let begin = iseq.bb_info[loop_start].begin;
         let end = iseq.bb_info[loop_end].end;
+        let mut slots = vec![];
         let mut pos = begin;
         while pos <= end {
             // The range is scanned linearly and may span a `rescue`
@@ -816,14 +817,14 @@ impl<'a> JitContext<'a> {
                     class: Some((base_class, idx_class)),
                     ..
                 } = TraceIr::from_pc(pc, self.store)
-                && base == slot
                 && base_class.id() == ARRAY_CLASS
                 && idx_class == CachedClass::INTEGER
+                && !slots.contains(&base)
             {
-                return true;
+                slots.push(base);
             }
             pos = pos + 1;
         }
-        false
+        slots
     }
 }

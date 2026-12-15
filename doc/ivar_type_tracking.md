@@ -133,10 +133,10 @@ branch, and is about even with a typed load where it is only passed on.
 For an inlined `attr_reader` the fold is limited to an inline slot, where
 an unset slot is a raw 0 in the object itself.
 
-A store check against a `CONST` state compares for equality, and
-registers a dependency (as a check against an empty state does): once
-the state has a second value, the check would call out on every write
-of it, so the unit is recompiled instead.
+A store check against a `CONST` state compares for equality. It does not
+register a dependency: once the state has a second value it is a Fixnum
+(or Bool) state, which the check's out-of-line half accepts without a call
+(see "Stale store checks").
 
 A `CONST` state is a bet that stays true for the run. A slot that holds
 one value for a while and then another (a parser flag that is set late)
@@ -150,10 +150,28 @@ does not recompile the units whose *stores* checked it (a recompile at a
 later point can meet colder, more polymorphic call sites than the code it
 replaces). Instead the slow path first reads the live state word
 (`ivar_ty::state_word`, a copy of the state at a fixed address) and accepts
-the value without the call if the state is now Top, or the value is nil
-and the state has the nil bit. Only a check compiled against an empty
-state, or a `CONST` one, registers a dependency, to be recompiled with a
-real one.
+the value without the call if the live state already covers it:
+
+- the state is Top;
+- the value is nil and the state has the nil bit;
+- the state is `FIXNUM` and the value a Fixnum, `BOOL` and the value
+  `true` / `false`, `CLASS` and the value a heap object of that class, or
+  `CONST` and the value that constant.
+
+Otherwise it calls `ivar_ty::observe`, which widens the state (or finds,
+under a shared borrow, that it need not). The rest — a heap Float against
+a `FLOAT` state, a Symbol against a Symbol `CLASS` state — calls out every
+time; none of these is the case the check is compiled for.
+
+So no store check registers a dependency, whatever state it was compiled
+against: an empty or nil-only state, or a `CONST` one, widens at the first
+instance that differs and is covered from then on. Registering one used to
+recompile the unit at that point, and a loop creating objects of many
+classes paid for that once per class: prism's `Loader#load_nodes` inlines
+the `initialize` of 150 node classes, each of whose `@node_id` is a
+`CONST` after its first node, and was recompiled about 150 times while
+parsing varied Ruby (#2536). Only typed and folded *loads* register
+dependencies.
 
 ## Seeing the states
 

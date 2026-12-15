@@ -664,3 +664,77 @@ fn ivar_const_threads_parked_in_a_replaced_unit() {
         "#,
     );
 }
+
+// #2536: a store check does not tie its unit to the state it was compiled
+// against. The state widens at the first instance that differs (a second
+// `@id`, the first non-nil optional field), and from then on the check's
+// out-of-line half accepts what the live state covers. A loop that builds
+// objects of many classes, each first seen in the interpreter (a toy
+// `Prism::Serialize::Loader#load_nodes`), must keep its fields right.
+#[test]
+fn ivar_store_check_widens_without_recompile() {
+    let mut classes = String::new();
+    let mut arms = String::new();
+    for k in 0..24 {
+        classes += &format!(
+            "class N{k}; attr_reader :id, :flags, :child, :loc, :ok; \
+             def initialize(id, flags, child, loc, ok); @id = id; @flags = flags; @child = child; @loc = loc; @ok = ok; end; end\n"
+        );
+        arms += &format!(
+            "      when {k} then stack << N{k}.new(id, (id / 7) % 3, (stack.pop if id % 5 == 0 && !stack.empty?), (id * 3 if id % 4 == 0), id.odd?)\n"
+        );
+    }
+    run_test_once(&format!(
+        r#"
+        {classes}
+        def build(ops)
+          stack = []
+          id = 0
+          while id < ops.size
+            case ops[id]
+{arms}            end
+            id += 1
+          end
+          stack
+        end
+        r = []
+        live = 1
+        while live <= 24
+          ops = Array.new(400) {{ |i| (i * 7 + live) % live }}
+          s = build(ops)
+          r << s.size << s.sum {{ |n| n.id + n.flags + (n.loc || 0) + (n.ok ? 1 : 0) + (n.child ? n.child.id : 0) }}
+          live += 1
+        end
+        r
+        "#
+    ));
+}
+
+// A widened store check still widens the state further: once its unit has
+// stopped calling out for Fixnums, a String written through it must still
+// reach `observe`, or a typed load elsewhere would trust a stale Fixnum.
+#[test]
+fn ivar_store_check_widens_past_the_live_state() {
+    run_test_once(
+        r#"
+        class W
+          def initialize(x, o, b); @x = x; @o = o; @b = b; end
+          def set(x, o, b); @x = x; @o = o; @b = b; end
+          def twice = @x * 2
+          def name = @o.class.name
+          def flip = !@b
+        end
+        w = W.new(1, nil, true)
+        r = []
+        300.times { |i| w.set(1, nil, true); r << w.twice }
+        300.times { |i| w.set(i, [i], i.even?); r << w.twice << w.name << w.flip }
+        w.set("s", [0], false)
+        r << w.twice << w.name << w.flip
+        w.set(2, "str", nil)
+        r << w.twice << w.name << w.flip
+        w.set(2.5, :sym, 1)
+        r << w.twice << w.name << w.flip
+        r.last(12) + [r.size]
+        "#,
+    );
+}

@@ -61,14 +61,14 @@ enum Kind {
 
 impl IvarTy {
     const EMPTY: u64 = 0;
-    const FIXNUM: u64 = 1;
-    const FLOAT: u64 = 2;
-    const BOOL: u64 = 3;
-    const CLASS: u64 = 4;
+    pub(crate) const FIXNUM: u64 = 1;
+    pub(crate) const FLOAT: u64 = 2;
+    pub(crate) const BOOL: u64 = 3;
+    pub(crate) const CLASS: u64 = 4;
     /// Every non-nil write so far wrote the same immediate (a Fixnum,
     /// `true` or `false`), whose `Value` bits fit in an `i32`: kept
     /// sign-extended in bits 32..63.
-    const CONST: u64 = 5;
+    pub(crate) const CONST: u64 = 5;
     const TOP_TAG: u64 = 7;
     pub(crate) const NIL_BIT: u64 = 0b1000;
 
