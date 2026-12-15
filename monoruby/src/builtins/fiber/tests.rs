@@ -982,3 +982,63 @@ fn fiber_killed_resume_value() {
             "##,
     );
 }
+
+#[test]
+fn fiber_yield_inline_drops_folded_ivar() {
+    // #2528: `if @stop > 0` after an inlined `Fiber.yield` must be
+    // guarded again on resume. `@stop` was folded to its only value (0)
+    // while the method was warmed; it changed while the fibers were
+    // suspended in the yield.
+    run_test_once(
+        r#"
+            class Pool
+              def initialize = @stop = 0
+              attr_writer :stop
+              def chk(results, i)
+                Fiber.yield
+                if @stop > 0
+                  results << i
+                end
+                nil
+              end
+            end
+            pool = Pool.new
+            results = []
+            200.times { f = Fiber.new { pool.chk(results, 0) }; f.resume; f.resume }
+            fibers = 5.times.map { |i| Fiber.new { pool.chk(results, i) } }
+            fibers.each(&:resume)
+            pool.stop = 1
+            fibers.each(&:resume)
+            results.sort
+            "#,
+    );
+}
+
+#[test]
+fn fiber_yield_inline_sees_redefined_method() {
+    // #2528: a method redefined while fibers are suspended in an inlined
+    // `Fiber.yield` must be called anew after the resume, not the
+    // body the compiler resolved (and inlined) before the yield.
+    run_test_once(
+        r#"
+            class Pool
+              def flag = 0
+              def chk(results, i)
+                Fiber.yield
+                results << [i, flag]
+                nil
+              end
+            end
+            pool = Pool.new
+            results = []
+            200.times { f = Fiber.new { pool.chk([], 0) }; f.resume; f.resume }
+            fibers = 3.times.map { |i| Fiber.new { pool.chk(results, i) } }
+            fibers.each(&:resume)
+            class Pool
+              def flag = 1
+            end
+            fibers.each(&:resume)
+            results
+            "#,
+    );
+}
