@@ -5526,3 +5526,39 @@ fn kernel_to_s_and_inspect_of_numbers() {
         "##,
     );
 }
+
+#[test]
+fn kernel_to_s_and_inspect_of_heap_objects() {
+    // `rb_any_to_s` / `rb_obj_inspect` for every receiver: a class that
+    // renders itself does so with its own `to_s` / `inspect`, never
+    // through `Kernel`'s (#2521). The instance variables show whatever
+    // the receiver's type.
+    run_test_once(
+        r##"
+        h = +"str"; h.instance_variable_set(:@a, [1])
+        w = ObjectSpace::WeakMap.new
+        ["s", [1], {a: 1}, 1..2, /a/, 3r, 1i, Object, Kernel, Struct.new(:a).new(1),
+         Time.at(0), :sym.to_proc, "a".match(/a/), [1].each, ENV, w, h, self].map { |v|
+          [Kernel.instance_method(:to_s).bind_call(v),
+           Kernel.instance_method(:inspect).bind_call(v), Kernel.instance_method(:to_s).bind_call(v).encoding.name].map { |s| s.gsub(/0x\h+/, "X") }
+        } + [w.to_s.sub(/0x\h+/, "X"), to_s, inspect]
+        "##,
+    );
+}
+
+#[test]
+fn regexp_and_string_render_themselves() {
+    // `Regexp#to_s` / `#inspect` and `String#inspect` are their own
+    // methods now that `Kernel`'s are `rb_any_to_s` (#2521): a subclass
+    // reaches them through `super`, and interpolation through `to_s`.
+    run_test(
+        r##"
+        rs = Class.new(String) { def inspect = "RS" + super }
+        rr = Class.new(Regexp) { def to_s = "RR" + super; def inspect = "RI" + super }
+        [rs.new("q\n").inspect, rr.new("q").to_s, rr.new("q").inspect, "#{/x/i}",
+         /a\/b/.inspect, /a/m.to_s, /\xff/n.inspect.encoding.name, /ab/.inspect.encoding.name,
+         /ab/.to_s.encoding.name, String.instance_method(:inspect).owner,
+         Regexp.instance_method(:to_s).owner, Regexp.instance_method(:inspect).owner]
+        "##,
+    );
+}
