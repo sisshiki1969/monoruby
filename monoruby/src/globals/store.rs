@@ -132,6 +132,9 @@ pub struct Store {
     /// is asked for too. Non-zero means nothing is compiled and nothing
     /// compiled is entered.
     pub(crate) trace_level: u8,
+    /// Whether any object has had an instance-variable order recorded
+    /// (`Store::ordered_ivars`): until one has, no listing looks for one.
+    pub(crate) ivar_order_used: bool,
     /// The trivial-body hints taken off their iseqs while in trace mode
     /// (a hinted method is answered without a frame, so it would raise no
     /// event), with the entry of each such method's frameless wrapper.
@@ -503,6 +506,7 @@ impl Store {
             basic_ops: basic_op::BasicOpTable::new(),
             iseqs: vec![],
             trace_level: 0,
+            ivar_order_used: false,
             trace_saved_hints: vec![],
             trace_saved_entries: vec![],
             native_trace_stub: None,

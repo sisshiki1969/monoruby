@@ -732,9 +732,10 @@ impl<'a> MarshalReader<'a> {
                     Value::string_from_inner(RStringInner::from_encoding(&bytes, encoding))
                 };
                 self.objects[idx] = val;
-                for (sym, ivar_val) in user_ivars {
+                for &(sym, ivar_val) in &user_ivars {
                     globals.set_ivar(val, sym, ivar_val)?;
                 }
+                globals.store.keep_ivar_order(val, &user_ivars);
                 Ok(val)
             }
             b'/' => {
@@ -750,9 +751,10 @@ impl<'a> MarshalReader<'a> {
                 let (encoding, user_ivars) = self.read_encoding_ivars(vm, globals)?;
                 let val = build_marshal_regexp(&bytes, opt_byte, encoding)?;
                 self.objects[idx] = val;
-                for (sym, ivar_val) in user_ivars {
+                for &(sym, ivar_val) in &user_ivars {
                     globals.set_ivar(val, sym, ivar_val)?;
                 }
+                globals.store.keep_ivar_order(val, &user_ivars);
                 Ok(val)
             }
             b':' => {
@@ -883,6 +885,7 @@ impl<'a> MarshalReader<'a> {
                 self.pos -= 1;
                 let val = self.read_value_inner(vm, globals)?;
                 let ivar_count = self.read_fixnum()? as usize;
+                let mut set = vec![];
                 for _ in 0..ivar_count {
                     let sym = self.read_symbol(vm, globals)?;
                     let ivar_val = self.read_value(vm, globals)?;
@@ -892,8 +895,10 @@ impl<'a> MarshalReader<'a> {
                     let name = sym.get_name();
                     if name != "E" && name != "encoding" {
                         globals.set_ivar(val, sym, ivar_val)?;
+                        set.push((sym, ivar_val));
                     }
                 }
+                globals.store.keep_ivar_order(val, &set);
                 Ok(val)
             }
         }
@@ -1184,6 +1189,7 @@ impl<'a> MarshalReader<'a> {
                 };
                 globals.set_ivar(obj, name, *val)?;
             }
+            globals.store.keep_ivar_order(obj, &ivars);
             obj
         };
         self.objects[obj_idx] = built_obj;
@@ -3410,12 +3416,9 @@ fn marshal_dump_value(
                         let mut user_ivars = vec![];
                         let mut late_ivars = vec![];
                         let rval = obj.rvalue();
-                        for (name, id) in globals.store[obj.class()].ivar_names() {
-                            let Some(val) = rval.get_ivar_by_ivarid(*id) else {
-                                continue;
-                            };
+                        for (name, id, val) in globals.store.ordered_ivars(rval) {
                             let wire = if !name.is_hidden_ivar() {
-                                *name
+                                name
                             } else if let Some(wire) =
                                 name.get_name().strip_prefix(EXTRA_FIELD_PREFIX)
                             {
@@ -3427,7 +3430,7 @@ fn marshal_dump_value(
                                 if !has_locations {
                                     loaded_locations = Some((wire, val));
                                 }
-                            } else if at_raise.is_some_and(|bits| bits & ivar_slot_bit(*id) == 0) {
+                            } else if at_raise.is_some_and(|bits| bits & ivar_slot_bit(id) == 0) {
                                 late_ivars.push((wire, val));
                             } else {
                                 user_ivars.push((wire, val));

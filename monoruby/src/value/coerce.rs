@@ -993,9 +993,10 @@ pub(crate) fn warn_one_param_respond_to(
     );
     let detail = crate::builtins::method_source_path_line(&globals.store, rt_fid)
         .map(|(path, line)| format!("{path}:{line}: warning: respond_to? is defined here"));
-    // At the `&obj` being converted, when that is what asks; otherwise
-    // the Ruby frame running (the call site of a builtin).
-    let at = vm.block_arg_location(globals);
+    // At the instruction whose protocol asks (the `&obj` being converted,
+    // the `defined?(recv.m)`), when that is what asks; otherwise the Ruby
+    // frame running (the call site of a builtin).
+    let at = vm.protocol_site_location(globals);
     crate::value::warn_deprecated_here(vm, globals, &msg, detail, at)
 }
 

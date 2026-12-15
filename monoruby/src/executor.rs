@@ -453,13 +453,13 @@ pub struct Executor {
     /// reference, and nothing else a callee can reach says which
     /// instruction of the frame is running.
     const_read_site: Option<ConstSiteId>,
-    /// The `&obj` block argument whose conversion is running, innermost,
-    /// as the frame that wrote it and the instruction's pc. A warning
-    /// the conversion protocol raises (a one-parameter `respond_to?`,
-    /// #2446) reports that line: like a constant reference, the
-    /// conversion runs before the call it feeds stores a pc anywhere a
-    /// callee can read it.
-    block_arg_site: Option<(Lfp, BytecodePtr)>,
+    /// The instruction whose protocol is running, innermost, as the frame
+    /// that wrote it and the instruction's pc: an `&obj` block argument
+    /// being converted, or a `defined?(recv.m)` asking `respond_to?`. A
+    /// warning the protocol raises (a one-parameter `respond_to?`, #2446,
+    /// #1802) reports that line: like a constant reference, the protocol
+    /// runs before any call stores a pc where a callee can read it.
+    protocol_site: Option<(Lfp, BytecodePtr)>,
     /// How many times a constant reference has fallen back to
     /// `const_missing` on this thread (`ruby_vm_const_missing_count`). A
     /// resolution during which it moved is not cached.
@@ -657,7 +657,7 @@ impl std::default::Default for Executor {
             autoload_require: false,
             feature_encoding: None,
             const_read_site: None,
-            block_arg_site: None,
+            protocol_site: None,
             const_missing_count: 0,
             hook_sites: Vec::new(),
             temp_stack: vec![],

@@ -37,20 +37,47 @@ impl Store {
     }
 
     pub(crate) fn get_ivars(&self, val: Value) -> Vec<(IdentId, Value)> {
-        let class_id = val.class();
-        let rval = match val.try_rvalue() {
-            Some(rval) => rval,
-            None => return vec![],
+        match val.try_rvalue() {
+            Some(rval) => rval.get_ivars(self),
+            None => vec![],
+        }
+    }
+
+    ///
+    /// The instance variables *rval* has, hidden ones included, as
+    /// `(name, slot, value)` in the order the object got them — the
+    /// order `instance_variables`, `inspect` and `Marshal.dump` show.
+    ///
+    /// That is its class's slot order, unless `remove_instance_variable`
+    /// has recorded an order of its own for the object
+    /// ([`Self::remove_ivar`]): the names it lists come first, in its
+    /// order, then the rest in slot order. CRuby keeps the order per
+    /// object (its shape); a name set again after its removal goes last
+    /// there, where its slot would put it back in its old place (#2462).
+    ///
+    pub(crate) fn ordered_ivars(&self, rval: &RValue) -> Vec<(IdentId, IvarId, Value)> {
+        let info = &self.classes[rval.class()];
+        let present =
+            |(name, id): (&IdentId, &IvarId)| rval.get_ivar_by_ivarid(*id).map(|v| (*name, *id, v));
+        let Some(order) = self.ivar_order(rval) else {
+            return info.ivar_names().filter_map(present).collect();
         };
-        self.classes[class_id]
-            .ivar_names
+        let mut res: Vec<_> = order
             .iter()
-            // Names starting with `/` are reserved internal slots (e.g. a
-            // Struct's `/members`, a Time's `/zone` timezone object) and are
-            // hidden from `#instance_variables`, Marshal, and inspection.
-            .filter(|(name, _)| !name.is_hidden_ivar())
-            .filter_map(|(name, id)| rval.get_ivar_by_ivarid(*id).map(|v| (*name, v)))
-            .collect()
+            .filter_map(|name| {
+                let name = name.try_symbol()?;
+                present((&name, &info.get_ivarid(name)?))
+            })
+            .collect();
+        res.extend(
+            info.ivar_names()
+                .filter(|(name, _)| {
+                    **name != IdentId::IVAR_ORDER
+                        && !order.iter().any(|v| v.try_symbol() == Some(**name))
+                })
+                .filter_map(present),
+        );
+        res
     }
 
     ///
@@ -82,6 +109,7 @@ impl Store {
         if let Some(id) = self.classes[class_id].get_ivarid(name)
             && let Some(val) = rval.remove_ivar_by_ivarid(id)
         {
+            self.record_ivar_order(base, name, id);
             return Ok(val);
         }
 
@@ -91,6 +119,134 @@ impl Store {
             format_args!(" not defined"),
             Some(base),
         ))
+    }
+
+    ///
+    /// The order `remove_instance_variable` recorded for *rval*, if it has
+    /// one ([`Self::ordered_ivars`]).
+    ///
+    pub(crate) fn ivar_order(&self, rval: &RValue) -> Option<Array> {
+        if !self.ivar_order_used {
+            return None;
+        }
+        self.classes[rval.class()]
+            .get_ivarid(IdentId::IVAR_ORDER)
+            .and_then(|id| rval.get_ivar_by_ivarid(id))
+            .and_then(|v| v.try_array_ty())
+    }
+
+    ///
+    /// After the instance variable *removed* (in slot *removed_id*) of
+    /// *base* has been removed: keep the order of the ones it still has,
+    /// so that one set later — the removed name again, say — goes after
+    /// them, as on CRuby ([`Self::ordered_ivars`]).
+    ///
+    /// Nothing to record while the object keeps its slot order and
+    /// *removed* was its last slot: a name set again then lands last by
+    /// its slot. Nor, once an order is recorded, while it names every
+    /// instance variable left: *removed* is struck from it, and a name
+    /// set later goes after it. Clearing a memo again and again
+    /// (`remove_instance_variable(:@memo)`) costs no allocation that way.
+    ///
+    fn record_ivar_order(&mut self, mut base: Value, removed: IdentId, removed_id: IvarId) {
+        let class_id = base.class();
+        let info = &self.classes[class_id];
+        let rval = base.rvalue();
+        match self.ivar_order(rval) {
+            None => {
+                if info.ivar_names().all(|(_, id)| {
+                    id.get() < removed_id.get() || rval.get_ivar_by_ivarid(*id).is_none()
+                }) {
+                    return;
+                }
+            }
+            Some(mut order) => {
+                let list: &[Value] = &order;
+                let listed = |name: IdentId| list.iter().any(|v| v.try_symbol() == Some(name));
+                if info.ivar_names().all(|(name, id)| {
+                    *name == IdentId::IVAR_ORDER
+                        || rval.get_ivar_by_ivarid(*id).is_none()
+                        || listed(*name)
+                }) {
+                    if let Some(pos) = list.iter().position(|v| v.try_symbol() == Some(removed)) {
+                        order.remove(pos);
+                    }
+                    return;
+                }
+            }
+        }
+        let names: Vec<IdentId> = self
+            .ordered_ivars(rval)
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        self.set_ivar_order(base, names);
+    }
+
+    ///
+    /// *base* has just been given the instance variables *set*, in that
+    /// order, after whatever it had (`Marshal.load` restores them in the
+    /// order they were dumped): record that order when the slots would
+    /// show them in another ([`Self::ordered_ivars`]). Names it does not
+    /// have (a field kept in a hidden slot) are passed over.
+    ///
+    pub(crate) fn keep_ivar_order(&mut self, base: Value, set: &[(IdentId, Value)]) {
+        let Some(rval) = base.try_rvalue() else {
+            return;
+        };
+        // The usual case, an object loaded afresh whose names came in
+        // slot order: nothing to record. Walking the slots, the names of
+        // *set* it has must come in *set*'s order, after any other.
+        if self.ivar_order(rval).is_none() {
+            let mut rest = set;
+            let mut matched = false;
+            let in_order = self.classes[rval.class()].ivar_names().all(|(name, id)| {
+                if rval.get_ivar_by_ivarid(*id).is_none() {
+                    true
+                } else if let Some(k) = rest.iter().position(|(n, _)| n == name) {
+                    rest = &rest[k + 1..];
+                    matched = true;
+                    true
+                } else {
+                    !matched && !set.iter().any(|(n, _)| n == name)
+                }
+            });
+            if in_order {
+                return;
+            }
+        }
+        let current: Vec<IdentId> = self
+            .ordered_ivars(rval)
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        let mut desired: Vec<IdentId> = current
+            .iter()
+            .copied()
+            .filter(|name| !set.iter().any(|(n, _)| n == name))
+            .collect();
+        for (name, _) in set {
+            if current.contains(name) && !desired.contains(name) {
+                desired.push(*name);
+            }
+        }
+        if desired != current {
+            self.set_ivar_order(base, desired);
+        }
+    }
+
+    /// Record *names* as the order of *base*'s instance variables.
+    fn set_ivar_order(&mut self, mut base: Value, names: Vec<IdentId>) {
+        let order = ArrayInner::from_iter(
+            names
+                .into_iter()
+                .filter(|name| *name != IdentId::IVAR_ORDER)
+                .map(Value::symbol),
+        );
+        self.ivar_order_used = true;
+        let id = self.get_ivar_id(base.class(), IdentId::IVAR_ORDER);
+        base.rvalue_mut()
+            .set_ivar_by_ivarid(id, Value::array(order));
     }
 
     /// Re-key the instance variables of `copy` — a shallow copy whose

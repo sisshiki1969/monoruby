@@ -3636,7 +3636,11 @@ pub(super) extern "C" fn defined_method(
     name: IdentId,
 ) {
     let lfp = vm.cfp().lfp();
-    if !is_method_defined(vm, globals, recv, name) {
+    // The `defined?`'s pc, as the VM or the JIT code left it: the line a
+    // one-parameter `respond_to?` warning reports, and the call site of
+    // the `respond_to?` / `respond_to_missing?` it asks (#1802).
+    let site_pc = vm.site_pc();
+    if !is_method_defined(vm, globals, recv, name, site_pc) {
         unsafe { *reg = Value::nil() }
         // `respond_to?` / `respond_to_missing?` may have moved this frame to
         // the heap: write the slot there too (see `expand_array`).
@@ -3646,7 +3650,13 @@ pub(super) extern "C" fn defined_method(
 }
 
 /// `defined?(recv.name)`: whether the call would find a method.
-fn is_method_defined(vm: &mut Executor, globals: &mut Globals, recv: Value, name: IdentId) -> bool {
+fn is_method_defined(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    name: IdentId,
+    site_pc: usize,
+) -> bool {
     use crate::executor::Visibility;
     let is_func_call = vm.cfp().lfp().self_val() == recv;
     // The call `defined?` asks about is one written at this site, so it
@@ -3689,21 +3699,33 @@ fn is_method_defined(vm: &mut Executor, globals: &mut Globals, recv: Value, name
         // A one-parameter `respond_to?` is the deprecated signature: it
         // is asked without `include_all`, after a warning.
         let one_param = !globals.store[rt_fid].positional_arity_ok(2);
-        if one_param
-            && crate::coerce::warn_one_param_respond_to(
-                vm,
-                globals,
-                recv,
-                rt_fid,
-                IdentId::RESPOND_TO_MISSING_,
-            )
-            .is_err()
-        {
-            vm.discard_error();
+        if one_param {
+            let mut warn = |vm: &mut Executor| {
+                crate::coerce::warn_one_param_respond_to(
+                    vm,
+                    globals,
+                    recv,
+                    rt_fid,
+                    IdentId::RESPOND_TO_MISSING_,
+                )
+            };
+            // SAFETY: the VM and the JIT code store the instruction's pc
+            // there before calling `defined_method` (a null one is
+            // `None`), and it is read only once `Store::location_of_pc`
+            // has found it in an ISeq's span.
+            let res = match unsafe { BytecodePtr::from_raw(site_pc as *mut _) } {
+                Some(pc) => vm.at_protocol_site(pc, warn),
+                None => warn(vm),
+            };
+            if res.is_err() {
+                vm.discard_error();
+            }
         }
         let args = [rtm, Value::bool(true)];
         let args = if one_param { &args[..1] } else { &args[..] };
-        match vm.invoke_func_inner(globals, rt_fid, recv, args, None, None) {
+        match vm.at_site_pc(site_pc, |vm| {
+            vm.invoke_func_inner(globals, rt_fid, recv, args, None, None)
+        }) {
             Ok(v) if v.as_bool() => {}
             Ok(_) => return false,
             Err(_) => {
@@ -3716,14 +3738,16 @@ fn is_method_defined(vm: &mut Executor, globals: &mut Globals, recv: Value, name
     // (with `include_private` = the func-call form). A truthy result
     // reports the call as "method".
     if let Some(fid) = globals.check_method(recv, IdentId::RESPOND_TO_MISSING_) {
-        match vm.invoke_func_inner(
-            globals,
-            fid,
-            recv,
-            &[Value::symbol(name), Value::bool(is_func_call)],
-            None,
-            None,
-        ) {
+        match vm.at_site_pc(site_pc, |vm| {
+            vm.invoke_func_inner(
+                globals,
+                fid,
+                recv,
+                &[Value::symbol(name), Value::bool(is_func_call)],
+                None,
+                None,
+            )
+        }) {
             Ok(v) if v.as_bool() => return true,
             Ok(_) => {}
             // `defined?` never propagates an exception raised by

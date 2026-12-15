@@ -4375,11 +4375,14 @@ pub(super) enum AsmInst {
         siteid: ConstSiteId,
         using_fpr: UsingFpr,
     },
+    /// `defined?(recv.name)`; `respond_to?` / `respond_to_missing?` may
+    /// run, with the instruction at `pc` as their call site.
     DefinedMethod {
         dst: SlotId,
         recv: SlotId,
         name: IdentId,
         using_fpr: UsingFpr,
+        pc: BytecodePtr,
     },
     ///
     /// Check if `super` is callable.

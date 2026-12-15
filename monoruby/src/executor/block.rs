@@ -213,7 +213,7 @@ impl Executor {
 
     /// [`Self::block_arg_to_proc_in`] for the `&obj` written at *pc* of
     /// the running frame, which a warning raised on the way reports as
-    /// its location ([`Self::block_arg_location`]).
+    /// its location ([`Self::protocol_site_location`]).
     pub(crate) fn block_arg_to_proc_at(
         &mut self,
         globals: &mut Globals,
@@ -221,30 +221,33 @@ impl Executor {
         set: RefinementSetId,
         pc: BytecodePtr,
     ) -> Result<Proc> {
-        let outer = self.block_arg_site.replace((self.cfp().lfp(), pc));
-        let res = self.block_arg_to_proc_in(globals, obj, set);
-        self.block_arg_site = outer;
+        self.at_protocol_site(pc, |vm| vm.block_arg_to_proc_in(globals, obj, set))
+    }
+
+    /// Run `f`, the protocol of the instruction at *pc* of the running
+    /// frame (an `&obj` conversion, a `defined?(recv.m)`), so that a
+    /// warning raised on the way reports that line
+    /// ([`Self::protocol_site_location`]).
+    pub(crate) fn at_protocol_site<T>(
+        &mut self,
+        pc: BytecodePtr,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = self.protocol_site.replace((self.cfp().lfp(), pc));
+        let res = f(self);
+        self.protocol_site = outer;
         res
     }
 
-    /// The `file:line` of the `&obj` whose conversion the running frame
-    /// is in the middle of, if it is one ([`Self::block_arg_to_proc_at`]).
-    pub(crate) fn block_arg_location(&self, globals: &Globals) -> Option<String> {
-        let (lfp, pc) = self.block_arg_site?;
+    /// The `file:line` of the instruction whose protocol the running
+    /// frame is in the middle of, if it is one
+    /// ([`Self::at_protocol_site`]).
+    pub(crate) fn protocol_site_location(&self, globals: &Globals) -> Option<String> {
+        let (lfp, pc) = self.protocol_site?;
         if self.cfp().lfp() != lfp {
             return None;
         }
-        let iseq_id = globals.store[lfp.func_id()].is_iseq()?;
-        let info = &globals.store[iseq_id];
-        if !info.contains_pc(pc) {
-            return None;
-        }
-        let loc = &info.sourcemap[info.get_pc_index(Some(pc)).to_usize()];
-        Some(format!(
-            "{}:{}",
-            info.sourceinfo.file_name(),
-            info.sourceinfo.get_line(loc)
-        ))
+        globals.store.location_of_pc(self.cfp(), pc)
     }
 
     /// The block of the frame `lfp`, a method some levels out from the

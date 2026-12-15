@@ -1400,6 +1400,7 @@ impl<'a> JitContext<'a> {
                     recv,
                     name,
                     using_fpr,
+                    pc: state.pc(),
                 });
             }
             TraceIr::DefinedSuper { dst } => {

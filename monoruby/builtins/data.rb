@@ -23,8 +23,9 @@ class Data
       raise ArgumentError, "duplicate member: #{m}" if seen.key?(m)
       seen[m] = true
     end
-    # `self` (not literally ::Data) so `define` called on an already-defined
-    # class produces a subclass of that class.
+    # `self` (not literally ::Data) so `define` called on a plain
+    # `class X < Data` produces a subclass of it. The classes `define`
+    # makes have `define` undefined (CRuby's `setup_data`).
     # `__define_class` also gives the class its `new` / `[]` (Rust,
     # `data_new`): positional *or* keyword arguments, made directly when
     # `initialize` is this file's, else `__data_alloc_init` below.

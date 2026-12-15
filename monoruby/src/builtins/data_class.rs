@@ -27,6 +27,13 @@ pub(super) fn init(globals: &mut Globals) {
     // Like Struct, `Data` itself is not allocatable; only classes produced
     // by `Data.define` get the slot allocator (via `define_struct_class`).
     globals.store[cid].clear_alloc_func();
+    // CRuby: `rb_undef_method(CLASS_OF(rb_cData), "new")`. `Data.new` (and
+    // `new` on a plain `class X < Data` subclass) is a NoMethodError, not
+    // `Class#new` failing in the allocator; the classes `Data.define`
+    // makes get a `new` of their own (`data_define_class`).
+    // (`Class#new` is not defined yet: no ancestry check.)
+    let meta = globals.store.get_metaclass(cid).id();
+    globals.add_empty_method(meta, IdentId::NEW, Visibility::Undefined);
     globals.define_builtin(
         cid,
         builtin_sig("__define_class", DATA_DEFINE_CLASS_SIG).class_method(),
@@ -87,7 +94,7 @@ fn derives_from(store: &Store, class_id: ClassId, target: ClassId) -> bool {
 ///
 /// The low-level factory behind `Data.define`: creates an anonymous
 /// slot-storage class inheriting `superclass` (normally `Data` itself, or
-/// the receiver when `define` is called on an already-defined class),
+/// the receiver when `define` is called on a plain `class X < Data`),
 /// stores `/members`, installs the per-member slot readers (firing
 /// `method_added` like `attr_reader` would), and defines the class-level
 /// `members`. `new`/`[]`/validation are layered in Ruby (`data.rb`).
@@ -130,6 +137,13 @@ fn data_define_class(
             .class_method()
             .aliases(&["[]"]),
     );
+    // CRuby's `setup_data`: the defined class has a singleton `inspect`
+    // (`P.singleton_methods` lists it; it reads as `Module#inspect`), and
+    // `define` is undefined on it, so `P.define` is a NoMethodError rather
+    // than a subclass of `P`. A plain `class X < Data` keeps `define`.
+    globals.define_builtin_class_func(class_id, "inspect", super::module::tos, 0);
+    let meta = globals.store.get_metaclass(class_id).id();
+    globals.undef_method_for_class(meta, IdentId::get_id("define"))?;
 
     Ok(new_class)
 }
@@ -500,6 +514,33 @@ mod tests {
             [sub.respond_to?(:members), M.respond_to?(:members), Class.new(M).members]
             "#,
             prelude,
+        );
+    }
+
+    #[test]
+    fn data_class_protocol() {
+        // `Data.new` is undefined (#2539), so is `define` on a class
+        // `Data.define` made (and on its subclasses), while a plain
+        // `class X < Data` keeps `define`; the defined class has a
+        // singleton `inspect`.
+        run_test_with_prelude(
+            r#"
+            r = []
+            r << (Data.new rescue $!.class)
+            r << Data.respond_to?(:new)
+            r << (Q.new rescue $!.class)
+            r << (P.define(:y) rescue $!.message)
+            r << (Class.new(P).define(:y) rescue $!.class)
+            r << (Q.define(:z).superclass == Q)
+            r << P.singleton_class.instance_methods(false).sort
+            r << P.singleton_methods.sort
+            r << P.method(:inspect).owner.inspect
+            r << P.inspect
+            r << Data.define(:a).inspect.sub(/0x\h+/, "")
+            r << Data.singleton_class.instance_methods(false).grep_v(/\A__/).sort
+            r
+            "#,
+            "P = Data.define(:x); class Q < Data; end",
         );
     }
 
