@@ -1622,15 +1622,12 @@ unsafe extern "C" fn mr_error_take(ctx: *mut MrContext) -> MrValue {
             // and its callers, as `handle_error` does for a `rescue`. The
             // trace is final once the object has one (a re-raise keeps
             // it), so this is the only chance.
-            if err.is_traced() {
-                let fid = vm.cfp().lfp().func_id();
-                crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, fid);
-            }
-            let traced = err.is_traced();
+            // (`push_builtin_trace` leaves the interpreter's internal
+            // interrupt markers alone; their trace is never shown.)
+            let fid = vm.cfp().lfp().func_id();
+            crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, fid);
             vm.set_error(err);
-            if traced {
-                vm.complete_backtrace_for_rescue(&globals.store);
-            }
+            vm.complete_backtrace_for_rescue(&globals.store);
             // The raised object itself (`raise e`), or one carrying what
             // its kind needs (`NameError#name`, `KeyError#key`,
             // `LoadError#path`, ...), with its `cause`.

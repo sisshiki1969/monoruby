@@ -648,3 +648,54 @@ fn abi_hash_aref_ivar_sym_str_append() {
         failed(ctx);
     }
 }
+
+/// `class_set_alloc`'s flags one at a time, as the layer never passes
+/// them (it always pairs `MR_ALLOC_DATA` / `MR_ALLOC_DEFINE` with
+/// `MR_ALLOC_NATIVE`), and `error_take` with nothing pending.
+#[test]
+fn abi_class_set_alloc_flags() {
+    let mut globals = Globals::new_test();
+    let res = globals
+        .run(
+            r#"$capi_keep = [Class.new, Class.new]"#,
+            std::path::Path::new("."),
+        )
+        .unwrap();
+    let mut vm = Executor::init(&mut globals, "abi_class_set_alloc_flags").unwrap();
+    let items: Vec<Value> = res.as_array_inner().iter().copied().collect();
+    let (plain, undef) = (items[0], items[1]);
+    let mut ctx = make_ctx(&mut vm, &mut globals, None, None);
+    let ctx = &mut ctx as *mut MrContext;
+    // SAFETY: a live context over this test's interpreter; every value
+    // is rooted by `$capi_keep`.
+    unsafe {
+        assert_eq!(mr_error_take(ctx), MR_UNDEF);
+        fn store<'a>(ctx: *mut MrContext) -> &'a Store {
+            // SAFETY: as above.
+            unsafe { &parts(ctx).1.store }
+        }
+        // `MR_ALLOC_DATA` alone: the default allocator goes, the layout
+        // stays (`rb_data_object_check`); a second time finds none.
+        let id = plain.as_class_id();
+        assert_eq!(mr_class_set_alloc(ctx, plain.id(), MR_ALLOC_DATA), 1);
+        assert!(store(ctx)[id].alloc_func().is_none());
+        assert_eq!(store(ctx)[id].instance_ty(), Some(ObjTy::OBJECT));
+        assert_eq!(mr_class_set_alloc(ctx, plain.id(), MR_ALLOC_DATA), 0);
+        // `Object` keeps its allocator.
+        let object = store(ctx).object_class().as_val();
+        assert_eq!(mr_class_set_alloc(ctx, object.id(), MR_ALLOC_DATA), 0);
+        assert!(store(ctx)[OBJECT_CLASS].alloc_func().is_some());
+        // An undefined allocator stays undefined through `MR_ALLOC_NATIVE`
+        // and comes back with `MR_ALLOC_DEFINE`.
+        let id = undef.as_class_id();
+        assert_eq!(mr_class_set_alloc(ctx, undef.id(), MR_ALLOC_UNDEF), 0);
+        assert_eq!(mr_class_set_alloc(ctx, undef.id(), MR_ALLOC_NATIVE), 0);
+        assert_eq!(store(ctx)[id].instance_ty(), Some(ObjTy::NATIVE));
+        assert!(store(ctx)[id].alloc_func().is_none());
+        assert_eq!(
+            mr_class_set_alloc(ctx, undef.id(), MR_ALLOC_NATIVE | MR_ALLOC_DEFINE),
+            0
+        );
+        assert!(store(ctx)[id].alloc_func().is_some());
+    }
+}
