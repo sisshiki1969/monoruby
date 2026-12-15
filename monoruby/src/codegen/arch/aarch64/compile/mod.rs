@@ -4339,9 +4339,13 @@ impl Codegen {
         let done = recover.then(|| self.jit.label());
         let miss = {
             let done = done.clone();
+            let unit_word = class_version.clone();
             self.a64_cold_stub(move |cg| {
                 if let Some(done) = done {
-                    cg.a64_call_recompile_with_recovery(RecompileReason::ClassVersionGuardFailed);
+                    cg.a64_call_recompile_with_recovery(
+                        RecompileReason::ClassVersionGuardFailed,
+                        &unit_word,
+                    );
                     let recompiled = cg.jit.label();
                     monoasm_arm64!(&mut cg.jit,
                         cmp x0, #2;

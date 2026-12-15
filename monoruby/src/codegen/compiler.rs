@@ -111,7 +111,7 @@ impl Codegen {
         position: Option<BytecodePtr>,
         label: DestLabel,
         reason: RecompileReason,
-        with_recovery: Option<DestLabel>,
+        with_recovery: Option<(DestLabel, DestLabel)>,
     ) {
         self.jit.bind_label(label);
         monoasm!( &mut self.jit,
@@ -127,10 +127,11 @@ impl Codegen {
                 call rax;
             );
             self.jit.restore_registers();
-        } else if let Some(recover) = with_recovery {
+        } else if let Some((recover, unit_word)) = with_recovery {
             self.save_registers();
             monoasm!( &mut self.jit,
                 movl rdx, (reason as u32);
+                lea  rcx, [rip + unit_word];
                 movq rax, (jit_recompile_method_with_recovery);
                 call rax;
             );
@@ -1002,19 +1003,25 @@ fn salvage_specialized(globals: &mut Globals, idx: usize, reason: RecompileReaso
                 let version = Globals::jit_class_version();
                 CODEGEN.with(|codegen| {
                     let mut codegen = codegen.borrow_mut();
-                    // The failing body reads its *own* unit's version word
-                    // (`SpecializedPatchEntry::class_version_label`), which
-                    // the owner record's label stops naming after the first
-                    // whole-method recompile of the pair (the record label
-                    // is written only by the initial `compile_patch`).
-                    // Stamping only the record's label would then leave the
-                    // live body's word stale and it would deopt on every
-                    // call forever. Stamp both: the record's word (what
-                    // future lookups re-validate against) and the word the
-                    // failing guard actually compared.
+                    // What was validated is the owner's *current* unit: the
+                    // record names the version word of the last compile of
+                    // the owner (`Store::set_salvage_record` /
+                    // `set_loop_jit_info` refresh it on every republish).
+                    // The failing body reads its own unit's word
+                    // (`SpecializedPatchEntry::class_version_label`). When
+                    // the two differ, the body belongs to a unit that a
+                    // recompile has replaced, and a frame suspended inside
+                    // it (a `ConditionVariable#wait`, a `Fiber.yield`) has
+                    // just come back to it. Nothing about that unit was
+                    // checked, and the assumption that broke may be one only
+                    // it made (an ivar folded to a constant): stamping its
+                    // word would let every other such frame run on in it.
+                    // It stays poisoned, so each of them deopts here (#2520).
                     let own = codegen.specialized_info[idx].class_version_label.clone();
                     codegen.set_class_version(version, &version_label);
-                    codegen.set_class_version(version, &own);
+                    if codegen.jit.get_label_address(&own) == codegen.jit.get_label_address(&version_label) {
+                        codegen.set_class_version(version, &own);
+                    }
                 });
                 #[cfg(feature = "jit-log")]
                 crate::codegen::jit_stats::bump(&crate::codegen::jit_stats::SALVAGE_OK_SPEC);
@@ -1239,6 +1246,35 @@ pub(in crate::codegen) extern "C" fn jit_recompile_method(
     Some(Value::nil())
 }
 
+///
+/// Whether the whole-method unit whose class-version guard just missed
+/// has been replaced by a later compile of the same method for the same
+/// `self` class. *unit_word* is the address of the version word of the
+/// unit the failing frame runs; the salvage record names the word of the
+/// last compile (`Store::set_salvage_record` refreshes it on every
+/// republish).
+///
+/// A frame of a replaced unit is one that was suspended inside it (in a
+/// call that parked the thread or yielded the fiber) while an assumption
+/// broke and another frame recompiled the method. A salvage validates the
+/// *current* unit, which says nothing about this one: the assumption that
+/// broke may be one only this unit made (an ivar folded to a constant).
+/// So this frame neither resumes in place nor recompiles anything: it
+/// deopts, and the unit's word stays poisoned for the other frames still
+/// suspended in it (#2520).
+///
+fn method_unit_superseded(globals: &Globals, lfp: Lfp, unit_word: u64) -> bool {
+    let iseq_id = globals.store[lfp.func_id()].as_iseq();
+    let self_class = lfp.self_val().class();
+    let Some(current) = globals.store[iseq_id].get_jit_class_version(self_class) else {
+        // No record (the unit was invalidated): the salvage below fails
+        // and the method is recompiled, as before.
+        return false;
+    };
+    CODEGEN.with(|codegen| codegen.borrow().jit.get_label_address(&current).as_ptr() as u64)
+        != unit_word
+}
+
 /// aarch64 twin of the x86 `jit_recompile_method_with_recovery`: the
 /// class-version-guard miss handler that distinguishes a successful salvage
 /// from a full recompile, so the emitted guard can resume compiled code in
@@ -1249,7 +1285,9 @@ pub(in crate::codegen) extern "C" fn jit_recompile_method(
 /// - `2` — salvaged: every assumption re-validated, the unit's version word
 ///   re-stamped. The caller jumps straight back to the guarded fall-through.
 /// - `1` — recompiled (or the recompile found real changes): deopt once and
-///   enter the new code on the next call, as before.
+///   enter the new code on the next call, as before. Also the answer for a
+///   frame of a unit a recompile has replaced ([`method_unit_superseded`]),
+///   which deopts without recompiling anything.
 /// - `0` — the recompile panicked; a Ruby `FatalError` is set on `vm` and
 ///   the caller deopts, where the interpreter propagates it (same contract
 ///   as [`jit_recompile_method`]).
@@ -1259,9 +1297,13 @@ pub(in crate::codegen) extern "C" fn jit_recompile_method_with_recovery(
     globals: &mut Globals,
     lfp: Lfp,
     reason: RecompileReason,
+    unit_word: u64,
 ) -> u64 {
     #[cfg(feature = "jit-log")]
     crate::codegen::jit_stats::bump(&crate::codegen::jit_stats::RECOVERY_ATTEMPT);
+    if method_unit_superseded(globals, lfp, unit_word) {
+        return 1;
+    }
     if globals.store.update_inline_cache(lfp) {
         #[cfg(feature = "jit-log")]
         crate::codegen::jit_stats::bump(&crate::codegen::jit_stats::SALVAGE_OK);
@@ -1323,9 +1365,13 @@ extern "C" fn jit_recompile_method_with_recovery(
     globals: &mut Globals,
     lfp: Lfp,
     reason: RecompileReason,
+    unit_word: u64,
 ) -> u64 {
     #[cfg(feature = "jit-log")]
     crate::codegen::jit_stats::bump(&crate::codegen::jit_stats::RECOVERY_ATTEMPT);
+    if method_unit_superseded(globals, lfp, unit_word) {
+        return 0;
+    }
     if globals.store.update_inline_cache(lfp) {
         #[cfg(feature = "jit-log")]
         crate::codegen::jit_stats::bump(&crate::codegen::jit_stats::SALVAGE_OK);

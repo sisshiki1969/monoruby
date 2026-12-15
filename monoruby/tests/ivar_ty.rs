@@ -487,3 +487,180 @@ fn ivar_const_heap_slots() {
         "#,
     );
 }
+
+// #2520: frames suspended inside a unit that a recompile has replaced. The
+// first frame to come back fails its guard and recompiles; the salvage
+// that the next one triggers validates the *new* unit, and must not let
+// the old one (which folded `@stop` to 0) run on for the rest.
+#[test]
+fn ivar_const_suspended_frames_of_a_replaced_specialized_body() {
+    run_test_once(
+        r#"
+        class Pool
+          def initialize
+            @stop = 0
+            @m = 0
+          end
+          attr_writer :stop
+          def sync
+            @m += 1
+            yield
+          end
+          def work(results, i)
+            while true
+              sync do
+                if @stop > 0
+                  results << i
+                  return
+                end
+                Fiber.yield
+              end
+            end
+          end
+        end
+        pool = Pool.new
+        results = []
+        fibers = 5.times.map { |i| Fiber.new { pool.work(results, i) } }
+        300.times { fibers.each(&:resume) }
+        pool.stop = 1
+        2.times { fibers.each { |f| f.resume if f.alive? } }
+        results.sort
+        "#,
+    );
+}
+
+#[test]
+fn ivar_nil_only_suspended_frames_of_a_replaced_specialized_body() {
+    run_test_once(
+        r#"
+        class Pool
+          def initialize
+            @stop = nil
+            @m = 0
+          end
+          attr_writer :stop
+          def sync
+            @m += 1
+            yield
+          end
+          def work(results, i)
+            while true
+              sync do
+                if @stop
+                  results << i
+                  return
+                end
+                Fiber.yield
+              end
+            end
+          end
+        end
+        pool = Pool.new
+        results = []
+        fibers = 5.times.map { |i| Fiber.new { pool.work(results, i) } }
+        300.times { fibers.each(&:resume) }
+        pool.stop = true
+        2.times { fibers.each { |f| f.resume if f.alive? } }
+        results.sort
+        "#,
+    );
+}
+
+// The whole-method twin: a salvage after a guard miss resumes the frame in
+// place, which is only sound in the unit that was validated.
+#[test]
+fn ivar_const_suspended_frames_of_a_replaced_method_unit() {
+    run_test_once(
+        r#"
+        class Pool
+          def initialize = @stop = 0
+          attr_writer :stop
+          def pause = Fiber.yield
+          def chk(results, i)
+            pause
+            if @stop > 0
+              results << i
+            end
+            nil
+          end
+        end
+        pool = Pool.new
+        results = []
+        100.times { f = Fiber.new { pool.chk([], 0) }; f.resume; f.resume }
+        fibers = 5.times.map { |i| Fiber.new { pool.chk(results, i) } }
+        fibers.each(&:resume)
+        pool.stop = 1
+        fibers.each(&:resume)
+        results.sort
+        "#,
+    );
+}
+
+// #2520 as puma's thread pool met it: workers parked in
+// `ConditionVariable#wait` inside a loop that folded `@trim_requested`.
+#[test]
+fn ivar_const_threads_parked_in_a_replaced_unit() {
+    run_test_once(
+        r#"
+        class Pool
+          def initialize(n)
+            @not_empty = ConditionVariable.new
+            @not_full = ConditionVariable.new
+            @mutex = Mutex.new
+            @todo = []
+            @trim_requested = 0
+            @threads = []
+            @mutex.synchronize do
+              n.times { spawn_thread; @not_full.wait(@mutex) }
+            end
+          end
+
+          def spawn_thread
+            @threads << Thread.new do
+              todo = @todo
+              mutex = @mutex
+              while true
+                work = nil
+                mutex.synchronize do
+                  while todo.empty?
+                    if @trim_requested > 0
+                      @trim_requested -= 1
+                      Thread.exit
+                    end
+                    @not_full.signal
+                    @not_empty.wait(mutex)
+                  end
+                  work = todo.shift
+                end
+                work.call
+              end
+            end
+          end
+
+          def <<(w)
+            @mutex.synchronize do
+              @todo << w
+              @not_empty.signal
+            end
+          end
+
+          def shutdown
+            threads = @mutex.synchronize do
+              @trim_requested = @threads.size
+              @not_empty.broadcast
+              @threads.dup
+            end
+            threads.map { |t| t.join(10) ? :ok : :stuck }
+          end
+        end
+        pool = Pool.new(3)
+        sum = 0
+        600.times do |i|
+          pool << -> { sum += 1 }
+          sleep 0.0001 if i % 3 == 0
+        end
+        sleep 0.2
+        [pool.shutdown, sum]
+        "#,
+    );
+}
