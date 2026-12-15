@@ -3,9 +3,11 @@
 # (`__define_class`), slot storage + freeze (`__data_init`) and the
 # identity-sensitive primitives (inspect/==/eql?/hash/members/deconstruct)
 # are implemented in Rust (`builtins/data_class.rs`) on the Struct slot
-# machinery, so defined classes are *real* `Data` subclasses. This file
-# layers the pure protocol logic on top: member validation, `new`/`[]`
-# positional-to-keyword coercion, keyword validation, `with`, `to_h` and
+# machinery, so defined classes are *real* `Data` subclasses. So are the
+# common cases of `new` / `[]` / `with` / `initialize` (the arguments are
+# exactly the members). This file layers the rest of the protocol on top:
+# member validation, positional-to-keyword coercion, keyword validation
+# and its messages, `with` through a user `initialize`, `to_h` and
 # `deconstruct_keys`.
 class Data
   def self.define(*members, &block)
@@ -23,18 +25,10 @@ class Data
     end
     # `self` (not literally ::Data) so `define` called on an already-defined
     # class produces a subclass of that class.
+    # `__define_class` also gives the class its `new` / `[]` (Rust,
+    # `data_new`): positional *or* keyword arguments, made directly when
+    # `initialize` is this file's, else `__data_alloc_init` below.
     klass = ::Data.__define_class(self, members)
-    klass.class_eval do
-      # `new` / `[]` accept positional *or* keyword arguments; positional
-      # ones are zipped onto the members, then `initialize` (possibly
-      # user-overridden) is dispatched with keywords.
-      def self.new(*args, **kw, &block)
-        ::Data.__data_alloc_init(self, args, kw, &block)
-      end
-      class << self
-        alias_method :[], :new
-      end
-    end
     klass.class_eval(&block) if block
     klass
   end
@@ -48,6 +42,8 @@ class Data
     if frozen?
       raise FrozenError.new("can't modify frozen #{self.class}: #{inspect}", receiver: self)
     end
+    # The keywords are exactly the members as Symbols: stored by Rust.
+    return if __data_fill(kw)
     __data_init(::Data.__data_values(self.class.members, kw))
   end
 
@@ -73,17 +69,18 @@ class Data
     r
   end
 
-  # Returns a frozen copy with the given members replaced. Allocates
-  # and initializes directly rather than going through `new`, matching
-  # CRuby (a redefined `new` must not affect `with`).
-  def with(**kw)
-    return self if kw.empty?
-    norm = {}
-    kw.each { |k, v| norm[k.is_a?(::String) ? k.to_sym : k] = v }
+  # `with(**kw)` (Rust, `data_with`) when `initialize` is a user's or a
+  # key is not a member Symbol: a frozen copy with the given members
+  # replaced. Allocates and initializes directly rather than going through
+  # `new`, matching CRuby (a redefined `new` must not affect `with`).
+  def __data_with(kw)
+    h = to_h
+    kw.each { |k, v| h[k.is_a?(::String) ? k.to_sym : k] = v }
     copy = self.class.allocate
-    copy.send(:initialize, **to_h.merge(norm))
+    copy.send(:initialize, **h)
     copy
   end
+  private :__data_with
 
   # `deconstruct_keys(keys)` for pattern matching: `nil` returns all
   # members; otherwise the requested keys (Symbol / String / `#to_str`)
@@ -112,20 +109,13 @@ class Data
   end
 
   def self.__data_alloc_init(klass, args, kw, &block)
-    # CRuby's `rb_data_s_new`: positionals and keywords do not mix (the
-    # keyword hash counts as one more argument), and up to as many
-    # positionals as there are members are zipped onto the leading
-    # members; the rest is left to `initialize`, which a user override
-    # may default and the base one reports as missing keywords.
+    # The rest of CRuby's `rb_data_s_new` (`data_new` has checked that
+    # positionals and keywords do not mix and that there are no more
+    # positionals than members): the positionals are zipped onto the
+    # leading members; the rest is left to `initialize`, which a user
+    # override may default and the base one reports as missing keywords.
     unless args.empty?
-      unless kw.empty?
-        raise ArgumentError, "wrong number of arguments (given #{args.size + 1}, expected 0)"
-      end
       ms = klass.members
-      if args.size > ms.size
-        expected = ms.empty? ? "0" : "0..#{ms.size}"
-        raise ArgumentError, "wrong number of arguments (given #{args.size}, expected #{expected})"
-      end
       kw = {}
       args.each_with_index { |a, i| kw[ms[i]] = a }
     end
@@ -139,13 +129,15 @@ class Data
   # Symbols) and return the member values in declaration order.
   def self.__data_values(members, kw)
     norm = {}
-    unknown = []
+    unknown = nil
     kw.each do |k, v|
-      key, disp = __data_key(k)
+      # How a Symbol key is shown is needed only for the message, so it is
+      # not composed up front (the other keys convert once, here).
+      key, disp = k.is_a?(::Symbol) ? k : __data_key(k)
       if members.include?(key)
         norm[key] = v
       else
-        unknown << disp
+        (unknown ||= []) << (disp || ":#{k}")
       end
     end
     missing = members.reject { |m| norm.key?(m) }
@@ -153,7 +145,7 @@ class Data
       s = missing.size == 1 ? "" : "s"
       raise ArgumentError, "missing keyword#{s}: #{missing.map { |m| ":#{m}" }.join(", ")}"
     end
-    unless unknown.empty?
+    if unknown
       s = unknown.size == 1 ? "" : "s"
       raise ArgumentError, "unknown keyword#{s}: #{unknown.join(", ")}"
     end

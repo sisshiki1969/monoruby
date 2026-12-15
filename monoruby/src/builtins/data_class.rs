@@ -12,12 +12,15 @@ use super::*;
 ///
 /// The split with `builtins/data.rb`:
 /// * Rust (here): the class factory (`__define_class`), slot install +
-///   freeze (`__data_init`), and the identity-sensitive primitives
+///   freeze (`__data_init`), the common cases of `new` / `[]` / `with` /
+///   `initialize` (`data_new`, `data_with`, `__data_fill`: the arguments
+///   are exactly the members), and the identity-sensitive primitives
 ///   (`inspect`, `==`, `eql?`, `!=`, `hash`, `members`, `deconstruct`) —
 ///   these need slot access and the recursion guards.
-/// * Ruby (`data.rb`): `define`'s member validation, `new`/`[]`
-///   positional→keyword coercion, keyword validation (`initialize`),
-///   `with`, `to_h`, `deconstruct_keys` — pure protocol logic.
+/// * Ruby (`data.rb`): `define`'s member validation, the rest of
+///   `new`/`[]` (positional→keyword coercion for a user `initialize`),
+///   keyword validation and its messages (`initialize`), `with` through a
+///   user `initialize`, `to_h`, `deconstruct_keys`.
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_class_under_obj("Data");
     let cid = klass.id();
@@ -29,6 +32,8 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("__define_class", DATA_DEFINE_CLASS_SIG).class_method(),
     );
     globals.define_builtin(cid, builtin_sig("__data_init", DATA_INIT_SIG));
+    globals.define_builtin(cid, builtin_sig("__data_fill", DATA_FILL_SIG).private());
+    globals.define_builtin(cid, builtin_sig("with", DATA_WITH_SIG));
     globals.define_builtin_func(cid, "inspect", data_inspect, 0);
     globals.define_builtin_func(cid, "==", eq, 1);
     globals.define_builtin_func(cid, "eql?", eql, 1);
@@ -118,6 +123,13 @@ fn data_define_class(
     // Class-level `members` goes on the defined class's metaclass (NOT on
     // `Data`): a plain `class X < Data` subclass must not respond to it.
     globals.define_builtin_class_func(class_id, "members", struct_members, 0);
+    // So do `new` / `[]` (CRuby's `rb_data_s_new` on the defined class).
+    globals.define_builtin(
+        class_id,
+        builtin_sig("new", DATA_NEW_SIG)
+            .class_method()
+            .aliases(&["[]"]),
+    );
 
     Ok(new_class)
 }
@@ -143,6 +155,203 @@ fn data_init(
     }
     self_val.set_frozen();
     Ok(Value::nil())
+}
+
+///
+/// Whether instances of `class_id` are initialized by `Data#initialize`
+/// itself: then `new` and `with` may fill the slots directly, as nothing
+/// else could see the keywords it would have been handed.
+///
+fn base_initialize(store: &Store, class_id: ClassId) -> bool {
+    match data_class_id(store) {
+        Some(data) => store
+            .check_method_for_class(class_id, IdentId::INITIALIZE)
+            .is_some_and(|entry| entry.owner() == data),
+        None => false,
+    }
+}
+
+///
+/// The member values of keywords `kw` in declaration order, when its keys
+/// are exactly the `members` as Symbols: what `Data#initialize` accepts
+/// with nothing to convert and no message to compose. `None` for anything
+/// else (a missing, unknown or String key), which the Ruby side handles.
+///
+fn values_of_kw(members: &[Value], kw: Value) -> Option<Vec<Value>> {
+    let h = kw.try_hash_ty()?;
+    if h.len() != members.len() {
+        return None;
+    }
+    let mut values = vec![None; members.len()];
+    for (k, v) in h.iter() {
+        let k = k.try_symbol()?;
+        let i = members.iter().position(|m| m.try_symbol() == Some(k))?;
+        values[i] = Some(v);
+    }
+    // Distinct keys of the right count, each a member: every slot is set.
+    values.into_iter().collect()
+}
+
+/// A frozen instance of `class_id` holding `values`, or `None` when the
+/// class has no allocator (the Ruby side then raises as CRuby does).
+fn new_filled(globals: &mut Globals, class_id: ClassId, values: &[Value]) -> Option<Value> {
+    let alloc = globals.store[class_id].alloc_func()?;
+    let mut obj = alloc(class_id, globals);
+    for (i, v) in values.iter().enumerate() {
+        obj.set_struct_slot(i, *v);
+    }
+    obj.set_frozen();
+    Some(obj)
+}
+
+///
+/// D.new(*args, **kw) / D[*args, **kw] -> D
+///
+/// CRuby's `rb_data_s_new`. When `initialize` is `Data#initialize` and
+/// the arguments are exactly the members, by position or by Symbol
+/// keyword, the instance is made here. Everything else — a user
+/// `initialize` (which gets the positionals as keywords), missing or
+/// unknown members, String keys, both kinds of argument — goes through
+/// `Data.__data_alloc_init` in `data.rb`.
+#[monoruby_builtin]
+fn data_new(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[rest] args: Array,
+    #[kw_rest] kw: Option<Value>,
+) -> Result<Value> {
+    // No keywords (or `**{}`) reads as nil, or an empty Hash.
+    let kw = kw.filter(|kw| kw.try_hash_ty().is_some_and(|h| h.len() != 0));
+    let klass = lfp.self_val().as_class();
+    let class_id = klass.id();
+    let members = get_members(&globals.store, klass)?;
+    if !args.is_empty() {
+        // Positionals and keywords do not mix: the keyword Hash counts
+        // as one more positional.
+        if kw.is_some() {
+            return Err(MonorubyErr::wrong_number_of_arg(0, args.len() + 1));
+        }
+        if args.len() > members.len() {
+            return Err(MonorubyErr::wrong_number_of_arg_range(
+                args.len(),
+                0..=members.len(),
+            ));
+        }
+    }
+    if base_initialize(&globals.store, class_id) {
+        let values = match kw {
+            None if args.len() == members.len() => Some(args.to_vec()),
+            Some(kw) if args.is_empty() => values_of_kw(&members, kw),
+            _ => None,
+        };
+        if let Some(values) = values
+            && let Some(obj) = new_filled(globals, class_id, &values)
+        {
+            return Ok(obj);
+        }
+    }
+    let kw = kw.unwrap_or_else(|| Value::hash_from_inner(HashmapInner::default()));
+    let data = data_class_id(&globals.store).unwrap();
+    vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__data_alloc_init"),
+        globals.store[data].get_module().as_val(),
+        &[klass.as_val(), args.as_val(), kw],
+        lfp.block(),
+        None,
+    )
+}
+
+///
+/// Data#with(**kw) -> Data
+///
+/// CRuby's `rb_data_with`: no keywords is `self`; otherwise a new
+/// instance of the class with the given members replaced. Made here when
+/// `initialize` is `Data#initialize` and every key is a member Symbol;
+/// the rest goes through `Data#__data_with` in `data.rb`, which runs
+/// `initialize` as CRuby does.
+#[monoruby_builtin]
+fn data_with(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[kw_rest] kw: Option<Value>,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let Some(kw) = kw.filter(|kw| kw.try_hash_ty().is_some_and(|h| h.len() != 0)) else {
+        return Ok(self_val);
+    };
+    let class_id = self_val.real_class(&globals.store).id();
+    if base_initialize(&globals.store, class_id)
+        && let Some(slots) = self_val.try_struct()
+    {
+        let members = get_members(&globals.store, globals.store[class_id].get_module())?;
+        let mut values: Vec<Value> = (0..members.len())
+            .map(|i| slots.try_get(i).unwrap_or_default())
+            .collect();
+        let mut all_members = true;
+        for (k, v) in kw.as_hash().iter() {
+            match k
+                .try_symbol()
+                .and_then(|k| members.iter().position(|m| m.try_symbol() == Some(k)))
+            {
+                Some(i) => values[i] = v,
+                None => {
+                    all_members = false;
+                    break;
+                }
+            }
+        }
+        if all_members && let Some(obj) = new_filled(globals, class_id, &values) {
+            return Ok(obj);
+        }
+    }
+    vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__data_with"),
+        self_val,
+        &[kw],
+        None,
+        None,
+    )
+}
+
+///
+/// Data#__data_fill(kw) -> bool
+///
+/// `Data#initialize`'s common case: when the keywords are exactly the
+/// members as Symbols, store them and freeze the receiver (true).
+/// Otherwise nothing is touched (false) and the Ruby side validates.
+#[monoruby_builtin]
+fn data_fill(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    kw: Value,
+) -> Result<Value> {
+    let mut self_val = lfp.self_val();
+    let class = globals.store[self_val.real_class(&globals.store).id()].get_module();
+    let members = get_members(&globals.store, class)?;
+    if self_val
+        .try_struct()
+        .is_none_or(|s| s.len() < members.len())
+    {
+        return Ok(Value::bool(false));
+    }
+    match values_of_kw(&members, kw) {
+        Some(values) => {
+            for (i, v) in values.into_iter().enumerate() {
+                self_val.set_struct_slot(i, v);
+            }
+            self_val.set_frozen();
+            Ok(Value::bool(true))
+        }
+        None => Ok(Value::bool(false)),
+    }
 }
 
 ///
@@ -371,6 +580,65 @@ mod tests {
             end
             [k.new(1) { _1 * 2 }.amount, k.new(amount: 1) { _1 * 3 }.amount,
              k[1] { _1 * 4 }.amount, k[amount: 1] { _1 * 5 }.amount, k.new(7).amount]
+            "#,
+        );
+    }
+
+    #[test]
+    fn data_new_fast_paths() {
+        // `new` / `[]` / `with` made in Rust: exactly the members, by
+        // position or by Symbol keyword in any order, inline (≤ 5) and
+        // heap slots.
+        run_test_with_prelude(
+            r#"
+            a = P.new(1, 2)
+            b = P[y: 4, x: 3]
+            e = E.new(1, 2, 3, 4, 5, 6)
+            [a, b, P.new(x: 1, y: 2), a.with(y: 9), a.with, a.with.equal?(a),
+             e.with(f: 0, a: 7), E[f: 6, e: 5, d: 4, c: 3, b: 2, a: 1] == e,
+             a.with(x: 0).frozen?, R.new, R[], R.new.with, Sub.new(1, 2).with(x: 0).class].inspect
+            "#,
+            r#"
+            P = Data.define(:x, :y)
+            E = Data.define(:a, :b, :c, :d, :e, :f)
+            R = Data.define
+            class Sub < P; end
+            "#,
+        );
+    }
+
+    #[test]
+    fn data_new_slow_paths() {
+        // Everything the fast paths leave to `data.rb`: fewer positionals,
+        // String keys, missing / unknown members, a user `initialize`
+        // (also one added after the class was used), a block for it.
+        run_test_once(
+            r#"
+            P = Data.define(:x, :y)
+            Q = Data.define(:a, :b) do
+              def initialize(a:, b: 10, &blk) = super(a: a, b: blk ? blk.call : b)
+            end
+            r = []
+            r << P.new("x" => 1, "y" => 2) << P.new(1, 2).with("y" => 5)
+            r << (P.new(1) rescue $!) << (P.new(1, 2, 3) rescue $!)
+            r << (P.new(1, y: 2) rescue $!) << (R = Data.define; R.new(1) rescue $!)
+            r << (P.new(x: 1) rescue $!) << (P.new(x: 1, y: 2, z: 3) rescue $!)
+            r << (P.new(x: 1, y: 2, "z" => 3, 4 => 5) rescue $!)
+            r << (P.new(1, 2).with(z: 1) rescue $!) << (P.new(1, 2).with(1) rescue $!)
+            r << Q.new(a: 1) << Q.new(1) << Q.new(1, 2) << Q.new(1) { 7 } << Q[a: 1].with(b: 3)
+            a = P.new(1, 2)
+            r << (a.send(:initialize, x: 3, y: 4) rescue $!)
+            o = P.allocate
+            o.send(:initialize, x: 3, y: 4)
+            r << o << o.frozen?
+            30.times { P.new(1, 2); P.new(x: 1, y: 2); a.with(x: 3) }
+            class P
+              def initialize(x:, y: 0) = super(x: x * 10, y: y)
+            end
+            r << P.new(1, 2) << P.new(x: 1) << a.with(x: 5)
+            h = {x: 1, y: 2}.compare_by_identity
+            r << P.new(**h)
+            r.map(&:inspect)
             "#,
         );
     }
