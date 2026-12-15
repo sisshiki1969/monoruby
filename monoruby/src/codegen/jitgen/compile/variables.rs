@@ -247,19 +247,19 @@ impl<'a> JitContext<'a> {
         });
         // The check's slow path may widen a state a typed load relies on.
         state.unset_ivar_ty_guard();
-        // A check compiled against a monomorphic state stays correct when
-        // the state widens (it only calls out more often), and the live
-        // state word answers the common widenings (to Top, by nil) without
-        // the call, so this unit is not recompiled for it: a recompile at
-        // a later point can find colder, more polymorphic call sites than
-        // the code it replaces. Only a check with nothing to compare
-        // against (no write seen yet) asks for one, to get a real state.
-        // A check against a `Const` state is recompiled too: once the
-        // state has a second value, the check would call out on every
-        // write but the first value's.
-        if expect.mono_class().is_none() || expect.const_value().is_some() {
-            self.assume_ivar_ty(class, ivarid, expect);
-        }
+        // The unit does not depend on *expect*: a check compiled against
+        // one state stays correct when the state widens (it only calls out
+        // more often), and its out-of-line half tests the value against
+        // the live state word first, so a widened state the value conforms
+        // to costs no call either. Recompiling here instead would rebuild
+        // the unit for every state a store widens: a store check against
+        // `Const` (one value so far) or `Empty|nil` widens at the first
+        // instance that differs, and a loop that creates many classes of
+        // objects (prism's `Loader#load_nodes`, 150 node classes, each
+        // `@node_id` a `Const` after its first node) was recompiled once
+        // per class (#2536). Typed loads and folded loads
+        // (`ivar_ty_for_load`, `ivar_const`) do depend on the state, and
+        // record it.
     }
 
     /// Does every value *slot* can hold at run time leave *expect* as is?
