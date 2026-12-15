@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-83484f09.js";
+            window.path_to_searchindex_js = "searchindex-099ac3eb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3724,6 +3724,25 @@ owner’s word, and the owner’s cache map covers the child’s call sites, so
 recompiled individually: the fresh body reads its own fresh words, which
 the owner’s record no longer names, and patching the owner’s word would
 “heal” words that body never reads — deopting it on every call, forever.</p>
+<p><strong>A superseded unit is never re-stamped.</strong> Once a method or loop is
+recompiled, its old code keeps running in every frame that was already
+inside it: other threads parked under the GVL (a <code>ConditionVariable#wait</code>
+in a thread pool) and suspended fibers. The old unit’s assumptions are not
+in any salvage record any more — the record describes the <em>new</em> unit — so
+a salvage that passes says nothing about the old code. Re-stamping the old
+word anyway “heals” it, and every parked frame then runs on in code that
+folded, say, an ivar that has since changed (#2520: puma’s thread pool
+folded <code>@trim_requested &gt; 0</code> to false and its workers never exited). So:</p>
+<ul>
+<li><code>salvage_specialized</code> stamps a specialized child’s own word only while
+that word is still the owner’s current word; a child of a replaced unit
+keeps failing its guard and deopts.</li>
+<li><code>jit_recompile_method_with_recovery</code> gets the address of the failing
+unit’s word and resumes in place only when it is the method’s current
+unit for the receiver’s class; a frame in a superseded unit deopts.</li>
+</ul>
+<p>The frames leave through the deopt exit, so they finish in the VM and
+re-enter the current code on their next call.</p>
 <h2 id="4-const-version-salvage--two-tiers"><a class="header" href="#4-const-version-salvage--two-tiers">4. Const-version salvage — two tiers</a></h2>
 <p>A const-version guard fails when a name the unit folded changed (its
 word was zeroed, §1) or on a wildcard event. In the first case the
