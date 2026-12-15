@@ -19,6 +19,9 @@
 //! - **`-i`** (#2174) leaves the last output as `$stdout`; an open File is
 //!   flushed at exit; a refilled `ARGV` restarts the walk.
 //! - **`{0.0 => 1, -0.0 => 2}`** (#2165) gets no duplicated-key warning.
+//! - **`main.to_s` / `ENV.to_s` / `ENV.inspect`** (#2525) answer in
+//!   CRuby's encodings: ASCII-8BIT, US-ASCII, and ASCII-8BIT while the
+//!   inspected environment is ASCII.
 
 use monoruby::tests::*;
 
@@ -392,5 +395,16 @@ fn zero_float_keys_of_either_sign_are_not_duplicates() {
             format!("{file}:5: warning: key 0.0 is duplicated and overwritten on line 5"),
         ],
         "stderr: {err}"
+    );
+}
+
+#[test]
+fn main_and_env_string_encodings() {
+    run_test_once(
+        r#"
+        s = ENV.inspect
+        [to_s, to_s.encoding.name, inspect.encoding.name, ENV.to_s, ENV.to_s.encoding.name,
+         s.ascii_only? ? s.encoding.name : :non_ascii]
+        "#,
     );
 }

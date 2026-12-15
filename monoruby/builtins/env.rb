@@ -43,9 +43,13 @@ class << ENV
 
   # ENV keeps no state of its own: every access reads the process
   # environment, which native code changes with setenv(3) behind
-  # monoruby's back.
+  # monoruby's back. CRuby builds the String in an ASCII-8BIT buffer
+  # (`rb_str_buf_new2("{")`), which keeps that encoding while every
+  # inspected name and value is ASCII and takes theirs otherwise (#2525).
   def inspect
-    to_h.inspect
+    s = to_h.inspect
+    s.force_encoding(Encoding::BINARY) if s.ascii_only?
+    s
   end
 
   def freeze

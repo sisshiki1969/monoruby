@@ -91,3 +91,22 @@ fn ractor_local_storage_is_per_ractor() {
         "#,
     );
 }
+
+/// A thread belongs to the ractor of the thread that created it (#2524):
+/// it sees that ractor as `Ractor.current`, and its ractor-local storage.
+#[test]
+fn ractor_current_in_threads_of_a_ractor() {
+    run_test_once(
+        r#"
+        r = Ractor.new do
+          Ractor.current[:a] = 1
+          [Thread.new { Ractor.current }.value.equal?(Ractor.current),
+           Thread.new { Ractor.current[:a] }.value,
+           Thread.new { Thread.new { Ractor.current }.value }.value.equal?(Ractor.current),
+           Thread.new { Ractor.main? }.value,
+           Thread.current.thread_variables]
+        end
+        [r.value, Thread.new { Ractor.current }.value.equal?(Ractor.main), Ractor.main?]
+        "#,
+    );
+}

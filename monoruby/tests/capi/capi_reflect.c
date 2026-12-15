@@ -9,6 +9,7 @@
  */
 #include <ruby.h>
 #include <string.h>
+#include <errno.h>
 
 static VALUE
 r_ancestors(VALUE self, VALUE mod)
@@ -280,6 +281,37 @@ r_warn(VALUE self, VALUE n)
     return Qnil;
 }
 
+/* `file:line: ` in front of a warning from C, as rb_source_location
+ * locates it (#2530). */
+static VALUE
+r_warn_located(VALUE self)
+{
+    (void)self;
+    rb_warn("located %d", 1);
+    rb_warning("located %d", 2);
+    rb_category_warn(RB_WARN_CATEGORY_DEPRECATED, "located %d", 3);
+    errno = ENOENT;
+    rb_sys_warning("located %d", 4);
+    return INT2FIX(errno);
+}
+
+/* rb_sourcefile / rb_sourceline, basename only. */
+static VALUE
+r_source_location(void)
+{
+    const char *f = rb_sourcefile();
+    const char *b = f ? strrchr(f, '/') : NULL;
+    return rb_ary_new_from_args(2, f ? rb_str_new_cstr(b ? b + 1 : f) : Qnil,
+                                INT2FIX(rb_sourceline()));
+}
+
+static VALUE
+r_source_location_m(VALUE self)
+{
+    (void)self;
+    return r_source_location();
+}
+
 static VALUE
 r_backtrace(VALUE self)
 {
@@ -465,6 +497,11 @@ Init_capi_reflect(void)
     rb_define_module_function(m, "eq_rec", r_eq_rec, 2);
     rb_define_module_function(m, "hash_rec", r_hash_rec, 1);
     rb_define_module_function(m, "warn", r_warn, 1);
+    rb_define_module_function(m, "warn_located", r_warn_located, 0);
+    rb_define_module_function(m, "source_location", r_source_location_m, 0);
+    /* Inside Init_ the location is the extension itself, at line 0. */
+    rb_define_const(m, "INIT_SOURCE", r_source_location());
+    rb_warn("from Init_ %d", 0);
     rb_define_module_function(m, "backtrace", r_backtrace, 0);
     rb_define_module_function(m, "end_proc", r_end_proc, 1);
     rb_define_module_function(m, "aseq", r_aseq, 3);
