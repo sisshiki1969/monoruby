@@ -3640,11 +3640,14 @@ pub(super) extern "C" fn defined_method(
     // one-parameter `respond_to?` warning reports, and the call site of
     // the `respond_to?` / `respond_to_missing?` it asks (#1802).
     let site_pc = vm.site_pc();
+    // SAFETY: the VM and the JIT code store the instruction's pc there
+    // before calling this helper (a null one is `None`), and it is read
+    // only once `Store::location_of_pc` has found it in an ISeq's span.
     let site = unsafe { BytecodePtr::from_raw(site_pc as *mut _) };
     let defined = match site {
-        Some(pc) => vm.at_protocol_site(pc, |vm| {
-            is_method_defined(vm, globals, recv, name, site_pc)
-        }),
+        Some(pc) => {
+            vm.at_protocol_site(pc, |vm| is_method_defined(vm, globals, recv, name, site_pc))
+        }
         None => is_method_defined(vm, globals, recv, name, site_pc),
     };
     if !defined {

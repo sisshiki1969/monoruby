@@ -57,9 +57,8 @@ impl Store {
     ///
     pub(crate) fn ordered_ivars(&self, rval: &RValue) -> Vec<(IdentId, IvarId, Value)> {
         let info = &self.classes[rval.class()];
-        let present = |(name, id): (&IdentId, &IvarId)| {
-            rval.get_ivar_by_ivarid(*id).map(|v| (*name, *id, v))
-        };
+        let present =
+            |(name, id): (&IdentId, &IvarId)| rval.get_ivar_by_ivarid(*id).map(|v| (*name, *id, v));
         let Some(order) = self.ivar_order(rval) else {
             return info.ivar_names().filter_map(present).collect();
         };
@@ -73,7 +72,8 @@ impl Store {
         res.extend(
             info.ivar_names()
                 .filter(|(name, _)| {
-                    **name != IdentId::IVAR_ORDER && !order.iter().any(|v| v.try_symbol() == Some(**name))
+                    **name != IdentId::IVAR_ORDER
+                        && !order.iter().any(|v| v.try_symbol() == Some(**name))
                 })
                 .filter_map(present),
         );
@@ -193,7 +193,8 @@ impl Store {
         }
         let order = ArrayInner::from_iter(desired.into_iter().map(Value::symbol));
         let id = self.get_ivar_id(base.class(), IdentId::IVAR_ORDER);
-        base.rvalue_mut().set_ivar_by_ivarid(id, Value::array(order));
+        base.rvalue_mut()
+            .set_ivar_by_ivarid(id, Value::array(order));
     }
 
     /// Re-key the instance variables of `copy` — a shallow copy whose
