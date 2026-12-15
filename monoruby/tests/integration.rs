@@ -298,6 +298,7 @@ mod string_concat;
 mod string_eval_cref;
 mod string_literal_inline;
 mod string_search_fast_path;
+mod string_utf8_char_offset;
 mod strscan;
 mod super_called_name;
 mod symbol_literal_block;

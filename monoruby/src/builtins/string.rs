@@ -3,7 +3,10 @@ use smallvec::SmallVec;
 
 use super::*;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
-use crate::value::rvalue::{CodepointErr, MbcPiece, char_width_at, mbc_walker, walk_mbc};
+use crate::value::rvalue::{
+    CodepointErr, MbcPiece, char_width_at, is_utf8_char_head, mbc_walker, utf8_char_count,
+    utf8_nth_char_offset, walk_mbc,
+};
 #[cfg(target_arch = "x86_64")]
 use jitgen::JitContext;
 #[cfg(target_arch = "aarch64")]
@@ -1299,6 +1302,16 @@ fn get_range(s: &str, index: usize, len: usize) -> std::ops::Range<usize> {
     start..end
 }
 
+/// How many characters `String#[]` takes for its optional length: one
+/// without it, none for a length it answers nil or "" for.
+fn substr_char_len(len: Option<i64>) -> usize {
+    match len {
+        None => 1,
+        Some(l) if l <= 0 => 0,
+        Some(l) => l as usize,
+    }
+}
+
 ///
 /// ### String#[]
 ///
@@ -1330,21 +1343,18 @@ fn index(
             Some(arg1) => Some(arg1.num2long(vm, globals)?),
             None => None,
         };
-        let index = match lhs.conv_char_index(i) {
-            Some(i) => i,
-            None => return Ok(Value::nil()),
+        let Some(r) = lhs.char_substr_range(i, substr_char_len(len)) else {
+            return Ok(Value::nil());
         };
         if let Some(len) = len {
-            let len = match len {
+            match len {
                 0 => return Ok(string_substring(self_, 0, 0)),
                 i if i < 0 => return Ok(Value::nil()),
-                i => i as usize,
+                _ => {}
             };
-            let r = lhs.get_range(index, len);
             // Zero-copy shared substring (CoW) for long enough slices.
             Ok(string_substring(self_, r.start, r.end))
         } else {
-            let r = lhs.get_range(index, 1);
             if !r.is_empty() {
                 Ok(string_substring(self_, r.start, r.end))
             } else {
@@ -1452,22 +1462,19 @@ fn index(
             Some(arg1) => Some(arg1.num2long(vm, globals)?),
             None => None,
         };
-        let index = match lhs.conv_char_index(i) {
-            Some(i) => i,
-            None => return Ok(Value::nil()),
+        let Some(r) = lhs.char_substr_range(i, substr_char_len(len)) else {
+            return Ok(Value::nil());
         };
         if let Some(len) = len {
-            let len = match len {
+            match len {
                 0 => return Ok(string_substring(self_, 0, 0)),
                 i if i < 0 => return Ok(Value::nil()),
-                i => i as usize,
+                _ => {}
             };
-            let r = lhs.get_range(index, len);
             Ok(Value::string_from_inner(RStringInner::from_encoding(
                 &lhs[r], enc,
             )))
         } else {
-            let r = lhs.get_range(index, 1);
             if !r.is_empty() {
                 Ok(Value::string_from_inner(RStringInner::from_encoding(
                     &lhs[r], enc,
@@ -7561,8 +7568,11 @@ fn substring_char_index(
     // (Tabulating every boundary of the receiver into a `Vec` and
     // probing each with `starts_with`, as this used to, was an O(n)
     // allocation and comparison on every call — 12x slower than CRuby
-    // on a 200-byte receiver.)
-    if inner.is_ascii_only() {
+    // on a 200-byte receiver.) A receiver in a single-byte encoding
+    // (BINARY, e.g. `File.binread`) is the same, whatever its bytes
+    // (#2523: it walked every character up to the anchor and back, 6000x
+    // slower than CRuby on a 200 KB header).
+    if inner.is_byte_indexed() || inner.is_ascii_only() {
         return if rev {
             // A match may start at `anchor` at the latest.
             let end = anchor.saturating_add(needle.len()).min(bytes.len());
@@ -7581,29 +7591,17 @@ fn substring_char_index(
         // a branch-free scan the compiler vectorizes — and a hit on a
         // continuation byte (only possible for a needle that is not
         // itself valid UTF-8) is skipped.
-        let is_lead = |b: &u8| (*b & 0xC0) != 0x80;
-        let mut off = 0usize;
-        if anchor > 0 {
-            let mut seen = 0usize;
-            loop {
-                if off >= bytes.len() {
-                    return None;
-                }
-                if is_lead(&bytes[off]) {
-                    if seen == anchor {
-                        break;
-                    }
-                    seen += 1;
-                }
-                off += 1;
-            }
-        }
+        // An anchor at the very end has no character to start at.
+        let off = match utf8_nth_char_offset(bytes, anchor)? {
+            off if off == bytes.len() && anchor > 0 => return None,
+            off => off,
+        };
         let finder = memchr::memmem::Finder::new(needle);
         let mut search_from = off;
         loop {
             let hit = search_from + finder.find(&bytes[search_from..])?;
-            if is_lead(&bytes[hit]) {
-                return Some(bytes[..hit].iter().filter(|b| is_lead(b)).count());
+            if is_utf8_char_head(bytes[hit]) {
+                return Some(utf8_char_count(&bytes[..hit]));
             }
             search_from = hit + 1;
         }
@@ -7647,6 +7645,22 @@ fn substring_char_index_rev_multibyte(
     anchor: usize,
 ) -> Option<usize> {
     let bytes = inner.as_bytes();
+    if inner.encoding().is_utf8_compatible() && inner.is_valid_encoding() {
+        // Valid UTF-8: the anchor converts by counting character heads,
+        // a hit is aligned when it lands on a head, and its character
+        // index is the heads before it — no table of boundaries (#2523).
+        let mut end = match utf8_nth_char_offset(bytes, anchor) {
+            Some(b) => b.saturating_add(needle.len()).min(bytes.len()),
+            None => bytes.len(),
+        };
+        loop {
+            let hit = memchr::memmem::rfind(&bytes[..end], needle)?;
+            if is_utf8_char_head(bytes[hit]) {
+                return Some(utf8_char_count(&bytes[..hit]));
+            }
+            end = hit + needle.len() - 1;
+        }
+    }
     let mut bounds: Vec<usize> = Vec::new();
     let mut off = 0usize;
     for ch in inner.iter_char_bytes() {
@@ -7724,21 +7738,21 @@ fn string_rindex_string(
     // The regex path requires valid UTF-8; preserve that contract for
     // the fast path so behaviour is identical (broken UTF-8 keeps
     // raising ArgumentError rather than silently scanning bytes).
-    let haystack_str = given.check_utf8()?;
+    // The receiver is valid in a UTF-8-compatible encoding (checked
+    // above), so its bytes need no second validation pass.
+    let bytes = given.as_bytes();
     let needle_str = needle_inner.check_utf8()?;
 
     // Translate the char-level cap into a byte cap on the match start.
-    // ASCII-only haystacks skip the chars() walk; for those byte == char.
+    // ASCII-only haystacks skip the count; for those byte == char.
+    // Otherwise count character heads (#2523: decoding every character
+    // up to the cap was ~20x slower than CRuby on a long receiver).
     let max_byte_start = if max_char_pos >= char_len {
-        haystack_str.len()
+        bytes.len()
     } else if given.is_ascii_only() {
         max_char_pos
     } else {
-        haystack_str
-            .char_indices()
-            .nth(max_char_pos)
-            .map(|(i, _)| i)
-            .unwrap_or(haystack_str.len())
+        utf8_nth_char_offset(bytes, max_char_pos).unwrap_or(bytes.len())
     };
 
     // Reverse two-way scan for the rightmost match that *starts* at or
@@ -7750,7 +7764,6 @@ fn string_rindex_string(
     // stepped over the earlier of two overlapping ones and answered nil.
     // UTF-8 is self-synchronizing, so a valid needle can only match on a
     // character boundary — the byte cap needs no boundary alignment.
-    let bytes = haystack_str.as_bytes();
     let needle_b = needle_str.as_bytes();
     let end = max_byte_start
         .saturating_add(needle_b.len())
@@ -7764,7 +7777,7 @@ fn string_rindex_string(
     let char_pos = if given.is_ascii_only() {
         p
     } else {
-        given.byte_to_char_index(p)?
+        utf8_char_count(&bytes[..p])
     };
     Ok(Value::integer(char_pos as i64))
 }
