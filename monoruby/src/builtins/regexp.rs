@@ -65,6 +65,8 @@ pub(crate) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(REGEXP_CLASS, "hash", regexp_hash, 0);
     globals.define_builtin_func(REGEXP_CLASS, "source", source, 0);
+    globals.define_builtin_func(REGEXP_CLASS, "to_s", to_s, 0);
+    globals.define_builtin_func(REGEXP_CLASS, "inspect", inspect, 0);
     globals.define_builtin_func(REGEXP_CLASS, "options", options, 0);
     globals.define_builtin_func(REGEXP_CLASS, "casefold?", casefold_p, 0);
     globals.define_builtin_func(REGEXP_CLASS, "encoding", encoding, 0);
@@ -1568,6 +1570,48 @@ fn conv_index(i: i64, len: usize) -> Option<usize> {
             n => Some(n as usize),
         }
     }
+}
+
+///
+/// ### Regexp#to_s
+/// - to_s -> String
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Regexp/i/to_s.html]
+#[monoruby_builtin]
+fn to_s(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let re = lfp.self_val().is_regex().unwrap();
+    // `(?-mix:…)` is the pattern's own bytes, unescaped, and carries the
+    // pattern's encoding, so it is never built as a UTF-8 `String`, which
+    // would replace anything that is not UTF-8 (#1516).
+    Ok(Value::string_from_inner(RStringInner::from_encoding(
+        &re.tos_bytes(),
+        re.declared_encoding(),
+    )))
+}
+
+///
+/// ### Regexp#inspect
+/// - inspect -> String
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Regexp/i/inspect.html]
+#[monoruby_builtin]
+fn inspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let re = lfp.self_val().is_regex().unwrap();
+    // `rb_reg_desc` escapes what the result encoding cannot show, as any
+    // `#inspect` does, but associates the *pattern's* encoding rather than
+    // the result's, so `/ab/.inspect` is US-ASCII and `/\xff/n.inspect` is
+    // ASCII-8BIT under every locale (#1494) — except a UTF-16 / UTF-32
+    // pattern, whose rendering is US-ASCII: it is built as such and never
+    // re-associated.
+    let resenc = crate::builtins::encoding::inspect_result_encoding(globals);
+    let enc = match re.declared_encoding() {
+        e if e.is_wide() => crate::value::Encoding::UsAscii,
+        e => e,
+    };
+    Ok(Value::string_from_inner(RStringInner::from_encoding(
+        &re.desc_bytes(resenc),
+        enc,
+    )))
 }
 
 ///

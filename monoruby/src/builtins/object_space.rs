@@ -42,7 +42,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(weakmap, "__entries", weakmap_entries, 0);
     globals.define_builtin(weakmap, builtin_sig("delete", WEAKMAP_DELETE_SIG));
     globals.define_builtin_func(weakmap, "inspect", weakmap_inspect, 0);
-    globals.define_builtin_func(weakmap, "to_s", weakmap_inspect, 0);
+    // No `to_s` of its own: CRuby leaves `WeakMap#to_s` to `Kernel`, so a
+    // map stringifies to the address form and only `#inspect` lists the
+    // pairs.
 
     // `WeakKeyMap` shares `WeakMap`'s cell: it is the same pairs, with
     // the value half held strongly instead of weakly (see
