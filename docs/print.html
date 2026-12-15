@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c297775f.js";
+            window.path_to_searchindex_js = "searchindex-6a5c7ea8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -14152,7 +14152,7 @@ nil なので、そのときはクラスの <code>Errno</code> を読む: #2110�
 <code>ruby_unsetenv</code>（<code>ENV</code> 経由。逆向きに、拡張が <code>setenv(3)</code> した値を
 <code>ENV</code> が見ないのは core の問題: #2109）、<code>ruby_signal_name</code>、
 <code>rb_sourcefile</code> / <code>rb_sourceline</code>（呼び出した Ruby の
-<code>caller_locations</code>）、<code>rb_frame_method_id_and_class</code>。</li>
+<code>caller_locations</code>。<code>Init_</code> の中では拡張のパスと行 0）、<code>rb_frame_method_id_and_class</code>。</li>
 <li><strong>既存の関数の直し</strong>: <code>rb_str_format</code> が引数を 1 つの Array にまとめて
 <code>format</code> に渡していた。<code>rb_enumeratorize_with_size</code> が size 関数を
 無視していた（<code>to_enum</code> の size ブロックから <code>size_fn(obj, args, enum)</code> を呼ぶ）。<code>rb_class_new</code> が <code>Class</code>・特異クラス・クラス以外を
@@ -14471,7 +14471,13 @@ setter の例外は伝播する。</li>
 <code>rb_hash_foreach</code> / <code>rb_fiber_new</code> / <code>rb_thread_create</code> の overload を
 持たない（前二者はマクロが受ける、後二者は層に無い）。</li>
 <li><code>dsize</code> / <code>dcompact</code> は使わない。<code>RUBY_TYPED_*</code> のフラグはすべて無視。</li>
-<li><code>rb_warn</code> は <code>Kernel#warn("warning: ...")</code>（ファイル名・行番号は付かない）。</li>
+<li><code>rb_warn</code> / <code>rb_warning</code> / <code>rb_category_warn</code> / <code>rb_sys_warning</code> は
+CRuby の <code>warn_vsprintf</code> と同じ <code>&lt;file&gt;:&lt;line&gt;: warning: ...\n</code> を
+<code>Warning.warn</code> に渡す（#2530）。位置は拡張を呼んだ Ruby のもの
+（<code>caller_locations</code>）で、<code>Init_</code> の中（<code>monoruby_capi_init</code> の
+フレームから直接）では CRuby の <code>load_ext</code> フレームと同じく拡張自身の
+パスと行 0（<code>&lt;path&gt;: warning: ...</code>、パスは <code>Kernel.__loading_extension</code>）。
+<code>rb_sourcefile</code> / <code>rb_sourceline</code> も同じ位置を返す。</li>
 <li><code>rb_gv_get</code> / <code>rb_gv_set</code> は <code>eval</code> 経由。</li>
 <li>mkmf の <code>create_header</code> は使えるが、<code>$(hdrdir)/ruby/backward/2/*</code> の中身
 は無い。<code>RbConfig::CONFIG["CC"]</code> は Linux では
