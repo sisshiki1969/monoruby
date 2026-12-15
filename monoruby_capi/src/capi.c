@@ -5716,7 +5716,8 @@ alloc_entry_add(VALUE klass)
     return e;
 }
 
-/* Make `klass`'s instances native objects (once). */
+/* Make `klass`'s instances native objects (once). An allocator that was
+ * undefined stays undefined. */
 static void
 ensure_native(VALUE klass)
 {
@@ -5730,8 +5731,12 @@ ensure_native(VALUE klass)
 void
 rb_define_alloc_func(VALUE klass, rb_alloc_func_t func)
 {
-    ensure_native(klass);
-    alloc_entry(klass)->func = func;
+    /* Every time: it gives back an allocator `rb_undef_alloc_func` (or a
+     * Data object, `data_class`) took away. */
+    check_rc(api->class_set_alloc(ctx(), M(klass), MR_ALLOC_NATIVE | MR_ALLOC_DEFINE));
+    struct capi_alloc *e = alloc_entry_add(klass);
+    e->native = 1;
+    e->func = func;
 }
 
 void
@@ -5780,7 +5785,13 @@ alloc_func_lookup(VALUE klass)
     return NULL;
 }
 
-/* The class a Data object is made of: `0` is CRuby's hidden object. */
+/*
+ * The class a Data object is made of: `0` is CRuby's hidden object.
+ * The first one of a class is CRuby's `rb_data_object_check` too: a
+ * class (not `Object`) that still has the default allocator loses it,
+ * with a warning, since `new` would make an instance with no data. The
+ * check needs doing once: the class keeps no default allocator after.
+ */
 static VALUE
 data_class(VALUE klass)
 {
@@ -5790,9 +5801,20 @@ data_class(VALUE klass)
             hidden = rb_class_new(rb_cObject);
             api->gc_pin(ctx(), M(hidden));
         }
-        klass = hidden;
+        ensure_native(hidden);
+        return hidden;
     }
-    ensure_native(klass);
+    struct capi_alloc *e = alloc_entry_add(klass);
+    if (!e->native) {
+        int rc = api->class_set_alloc(ctx(), M(klass), MR_ALLOC_NATIVE | MR_ALLOC_DATA);
+        if (rc < 0)
+            capi_unwind();
+        e->native = 1;
+        if (rc == 1) {
+            e->func = NULL;
+            rb_warn("undefining the allocator of T_DATA class %" PRIsVALUE, klass);
+        }
+    }
     return klass;
 }
 

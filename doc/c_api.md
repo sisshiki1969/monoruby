@@ -102,6 +102,12 @@ monoruby の `Value`（`value.rs`）とは層（`capi.c`）が境界で相互変
   例外になる。
 - `rb_protect` はエラーを `error_take` で例外オブジェクトとして取り出し
   `rb_errinfo` に置く。`rb_jump_tag` / `rb_ensure` / `rb_rescue2` はこの上。
+  `error_take` は `rescue` 節と同じキャッチ地点で、`Executor::take_ex_obj`
+  で取り出す: `raise x` なら `x` そのもの（ivar もそのまま）、インタプリタ
+  が上げた例外なら `NameError#name` / `KeyError#key` / `LoadError#path`
+  などを持つオブジェクト。backtrace はその前に拡張のメソッドのフレームと
+  呼び出し元を足して完全にする（オブジェクトの backtrace は一度付くと
+  再送出で変わらないので、ここが最後の機会）。
   block からの `return` / `break` / `throw` などクラスを持たない大域脱出は、
   `error_take` が種類ごと `Exception` のオブジェクトに包んで返し、
   `raise_exception`（`rb_jump_tag`）がそれを元の脱出に戻す
@@ -224,9 +230,16 @@ alloc 関数はコアの `alloc_func`（`fn(ClassId, &mut Globals) -> Value`、
 3. alloc 関数を登録していないクラスに `Data_Wrap_Struct` したときも
    その場で `class_set_alloc` する（`klass == 0` の隠しオブジェクトは層の
    匿名クラス）。インスタンスが既にあるクラスでやると JIT の ivar 配置の
-   前提が崩れるので、拡張の `Init_` で済ませること。
+   前提が崩れるので、拡張の `Init_` で済ませること。このときは
+   `MR_ALLOC_DATA` を付け、CRuby の `rb_data_object_check` と同じく、
+   `Object` 以外で既定の alloc（`default_alloc_func`）のままのクラスは
+   alloc を外して「undefining the allocator of T_DATA class X」と警告する
+   （`new` がデータの無いインスタンスを作らないように）。
 4. `rb_undef_alloc_func` は `MR_ALLOC_UNDEF`（`new` が
-   「allocator undefined for X」）。
+   「allocator undefined for X」）。外した alloc は `MR_ALLOC_NATIVE` では
+   戻らない（その後の `Data_Wrap_Struct` でも外れたまま）。戻すのは
+   `rb_define_alloc_func` だけで、これは毎回 `MR_ALLOC_NATIVE |
+   MR_ALLOC_DEFINE` で呼ぶ。
 
 `rb_check_typeddata` のエラー文（「wrong argument type X (expected Y)」、
 nil / true / false / 型無し Data / 別の型名）と `parent` による型の継承は
@@ -1615,7 +1628,7 @@ CRuby と違うコードパスになる。
 | `str_resize` / `str_cat` | `rb_str_resize` / `rb_str_set_len` / `rb_str_cat`（frozen チェック付き） |
 | `ary_ptr` | `RARRAY_CONST_PTR` / `RARRAY_LEN` |
 | `gc_register_address` / `gc_unregister_address` | `rb_gc_register_address` |
-| `class_set_alloc` | 定義済みクラスをネイティブにする（`rb_define_alloc_func`、`Data_Wrap_Struct`）/ alloc を外す（`rb_undef_alloc_func`） |
+| `class_set_alloc` | 定義済みクラスをネイティブにする（`rb_define_alloc_func` は `MR_ALLOC_DEFINE` で外れた alloc も戻す、`Data_Wrap_Struct` は `MR_ALLOC_DATA` で `rb_data_object_check`）/ alloc を外す（`rb_undef_alloc_func`） |
 | `native_take` | ペイロードを解放せずに外す（遅延 alloc でできたオブジェクトから本物へ移す） |
 | `call_super` | `rb_call_super` |
 | `regexp_prepare` / `regexp_ptr` | `rb_reg_prepare_re` / `RREGEXP_PTR`: monoruby が持つ `regex_t`（§3.13） |

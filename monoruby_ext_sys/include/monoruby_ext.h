@@ -110,6 +110,9 @@ typedef enum MrErrorKind {
 #define MR_ARGC_VARIADIC    (-1)
 #define MR_ALLOC_NATIVE     1u   /* class_set_alloc: instances carry a native payload */
 #define MR_ALLOC_UNDEF      2u   /* class_set_alloc: no allocator */
+#define MR_ALLOC_DEFINE     4u   /* with MR_ALLOC_NATIVE: give it an allocator even if undefined */
+#define MR_ALLOC_DATA       8u   /* with MR_ALLOC_NATIVE: a Data object is being made of it;
+                                    returns 1 when that undefined its default allocator */
 
 /* Entries are only ever appended; `size` says how many bytes the running
  * monoruby fills. */

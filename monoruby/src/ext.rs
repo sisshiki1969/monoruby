@@ -1594,26 +1594,48 @@ unsafe extern "C" fn mr_error_pending(ctx: *mut MrContext) -> c_int {
     vm.has_error() as c_int
 }
 
+/// Take the pending exception as an object: the point where an extension
+/// catches it (`rb_protect` and everything built on it, `Ctx::error_take`)
+/// is a rescue, so the object is made as a `rescue` clause makes it.
 unsafe extern "C" fn mr_error_take(ctx: *mut MrContext) -> MrValue {
     // SAFETY: the table's contract.
-    let (vm, _) = unsafe { parts(ctx) };
-    if vm.has_error() {
-        let err = vm.take_error();
-        match err.kind {
-            // A non-local exit (`return` / `break` out of a block, `throw`,
-            // ...) leaving through the extension's frames has no class;
-            // box it unchanged so `raise_exception` resumes the jump.
-            MonorubyErrKind::MethodReturn(..)
-            | MonorubyErrKind::BlockBreak(..)
-            | MonorubyErrKind::Throw(..)
-            | MonorubyErrKind::FiberKill
-            | MonorubyErrKind::Retry
-            | MonorubyErrKind::JitReenter
-            | MonorubyErrKind::Redo => Value::new_exception_boxed(err, EXCEPTION_CLASS).id(),
-            _ => Value::new_exception(err).id(),
+    let (vm, globals) = unsafe { parts(ctx) };
+    if !vm.has_error() {
+        return MR_UNDEF;
+    }
+    let mut err = vm.take_error();
+    match err.kind {
+        // A non-local exit (`return` / `break` out of a block, `throw`,
+        // ...) leaving through the extension's frames has no class;
+        // box it unchanged so `raise_exception` resumes the jump.
+        MonorubyErrKind::MethodReturn(..)
+        | MonorubyErrKind::BlockBreak(..)
+        | MonorubyErrKind::Throw(..)
+        | MonorubyErrKind::FiberKill
+        | MonorubyErrKind::Retry
+        | MonorubyErrKind::JitReenter
+        | MonorubyErrKind::Redo => Value::new_exception_boxed(err, EXCEPTION_CLASS).id(),
+        _ => {
+            // The backtrace has the frames the exception unwound through,
+            // up to the Ruby code the extension called. CRuby's is the
+            // whole stack at the raise: add the extension's own method
+            // and its callers, as `handle_error` does for a `rescue`. The
+            // trace is final once the object has one (a re-raise keeps
+            // it), so this is the only chance.
+            if err.is_traced() {
+                let fid = vm.cfp().lfp().func_id();
+                crate::builtins::kernel::push_builtin_trace(vm, globals, &mut err, fid);
+            }
+            let traced = err.is_traced();
+            vm.set_error(err);
+            if traced {
+                vm.complete_backtrace_for_rescue(&globals.store);
+            }
+            // The raised object itself (`raise e`), or one carrying what
+            // its kind needs (`NameError#name`, `KeyError#key`,
+            // `LoadError#path`, ...), with its `cause`.
+            vm.take_ex_obj(globals).id()
         }
-    } else {
-        MR_UNDEF
     }
 }
 
@@ -3340,6 +3362,19 @@ unsafe extern "C" fn mr_class_set_alloc(ctx: *mut MrContext, klass: MrValue, fla
         info.clear_alloc_func();
         return 0;
     }
+    let mut rc = 0;
+    // CRuby's `rb_data_object_check`: a Data object of a class that still
+    // allocates plain objects takes that allocator away, since `new`
+    // would make an instance with no data behind it.
+    if flags & MR_ALLOC_DATA != 0
+        && class_id != OBJECT_CLASS
+        && info
+            .alloc_func()
+            .is_some_and(|f| std::ptr::fn_addr_eq(f, crate::default_alloc_func as AllocFunc))
+    {
+        info.clear_alloc_func();
+        rc = 1;
+    }
     if flags & MR_ALLOC_NATIVE != 0 {
         // A class whose instances are plain objects, or already native.
         // One with another built-in layout (a String subclass, ...)
@@ -3353,9 +3388,14 @@ unsafe extern "C" fn mr_class_set_alloc(ctx: *mut MrContext, klass: MrValue, fla
             return -1;
         }
         info.set_instance_ty(ObjTy::NATIVE);
-        info.set_alloc_func(ext_alloc_func);
+        // An allocator undefined (`rb_undef_alloc_func`, or inherited from
+        // a class it was undefined for) stays undefined: only defining one
+        // gives it back.
+        if flags & MR_ALLOC_DEFINE != 0 || info.alloc_func().is_some() {
+            info.set_alloc_func(ext_alloc_func);
+        }
     }
-    0
+    rc
 }
 
 unsafe extern "C" fn mr_native_take(_: *mut MrContext, obj: MrValue) -> *mut c_void {
