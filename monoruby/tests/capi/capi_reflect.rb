@@ -1,6 +1,12 @@
-require "capi_reflect"
 require "stringio"
+# A warning from the extension's Init_ is located at the extension
+# itself (`capi_reflect.so: warning: ...`, #2530).
+$stderr = StringIO.new
+require "capi_reflect"
+INIT_WARNINGS = $stderr.string.lines.map { |l| l.sub(/\A.*\//, "") }
+$stderr = STDERR
 R = CapiReflect
+p INIT_WARNINGS, R::INIT_SOURCE, R.source_location
 
 module Mixin
   def mixed = 1
@@ -83,6 +89,14 @@ def capture_warnings
 ensure
   $stderr = old
 end
+def capture_warnings_located
+  old = $stderr
+  $stderr = StringIO.new
+  yield
+  $stderr.string.lines.map { |l| l.sub(/\A.*\//, "") }
+ensure
+  $stderr = old
+end
 deprecated = Warning[:deprecated]
 experimental = Warning[:experimental]
 Warning[:deprecated] = true
@@ -94,6 +108,11 @@ Warning[:deprecated] = false
 p capture_warnings { R.warn(3) }
 $VERBOSE = nil
 p capture_warnings { R.warn(4) }
+# The Ruby code that called into the extension locates them (#2530).
+$VERBOSE = true
+Warning[:deprecated] = true
+located = capture_warnings_located { p R.warn_located }
+p located
 $VERBOSE = false
 Warning[:deprecated] = deprecated
 Warning[:experimental] = experimental

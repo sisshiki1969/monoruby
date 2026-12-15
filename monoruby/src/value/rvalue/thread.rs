@@ -184,6 +184,10 @@ pub struct ThreadInner {
     /// The `ThreadGroup` the thread belongs to; `None` is
     /// `ThreadGroup::Default`.
     pub(crate) group: Option<Value>,
+    /// The `Ractor` the thread belongs to (`builtins/ractor.rb`); `None`
+    /// is the main ractor. Inherited from the creating thread, as every
+    /// CRuby thread belongs to the ractor that created it.
+    pub(crate) ractor: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +259,7 @@ impl alloc::GC<RValue> for ThreadInner {
         if let Some(v) = self.spawn_location {
             v.mark(alloc);
         }
-        for v in [self.root_locals, self.thread_variables, self.group]
+        for v in [self.root_locals, self.thread_variables, self.group, self.ractor]
             .into_iter()
             .flatten()
         {
@@ -298,6 +302,7 @@ impl ThreadInner {
             thread_variables: None,
             priority: 0,
             group: None,
+            ractor: None,
         }
     }
 
@@ -344,6 +349,7 @@ impl ThreadInner {
             thread_variables: None,
             priority: 0,
             group: None,
+            ractor: None,
         }
     }
 
@@ -382,6 +388,7 @@ impl ThreadInner {
             thread_variables: None,
             priority: 0,
             group: None,
+            ractor: None,
         }
     }
 

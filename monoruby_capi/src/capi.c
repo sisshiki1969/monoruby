@@ -506,6 +506,12 @@ capi_dispatch(MrContext *c, MrValue self, int argc, const MrValue *argv, MrValue
  * Called by the interpreter once the library is loaded: bind to the
  * table, fill in the global classes and run `Init_<name>`.
  */
+/* The frame this extension's `Init_` runs on, while it runs: a C API
+ * call whose Ruby call is that frame comes from `Init_` itself, called
+ * from no Ruby method of the extension (`source_location`). Each
+ * extension links its own copy of the layer, so this is its own. */
+static __thread struct capi_frame *init_frame;
+
 __attribute__((visibility("default"))) int
 monoruby_capi_init(MrContext *c, void (*init)(void))
 {
@@ -517,13 +523,16 @@ monoruby_capi_init(MrContext *c, void (*init)(void))
     struct capi_frame fr;
     struct capi_frame *volatile fp = &fr;
     volatile int rc = -1;
+    struct capi_frame *volatile outer_init = init_frame;
     frame_init(&fr, c, MR_UNDEF, NULL, NULL);
     capi_cur = &fr;
+    init_frame = &fr;
     if (_setjmp(fr.jb) == 0) {
         init_globals();
         init();
         rc = 0;
     }
+    init_frame = outer_init;
     free_bufs(fp);
     capi_cur = fp->prev;
     return rc;
@@ -958,33 +967,74 @@ rb_error_arity(int argc, int min, int max)
         rb_raise(rb_eArgError, "wrong number of arguments (given %d, expected %d..%d)", argc, min, max);
 }
 
-static void
-vwarn(const char *fmt, va_list ap)
+static VALUE source_location(int *line);
+
+/* `<file>:<line>: warning: <message>\n` — `<file>: ` at line 0, no
+ * location without a file — in `enc` (ASCII-8BIT when NULL), as
+ * error.c's warn_vsprintf builds it. */
+static VALUE
+warn_vsprintf(rb_encoding *enc, VALUE file, int line, const char *fmt, va_list ap)
 {
+    VALUE s = rb_str_new(NULL, 0);
+    if (enc)
+        rb_enc_associate(s, enc);
+    if (!NIL_P(file)) {
+        rb_str_cat(s, RSTRING_PTR(file), RSTRING_LEN(file));
+        if (line)
+            rb_str_catf(s, ":%d", line);
+        rb_str_cat_cstr(s, ": ");
+    }
+    rb_str_cat_cstr(s, "warning: ");
     size_t len;
     const char *msg = vformat_buf(fmt, ap, &len);
-    VALUE s = rb_utf8_str_new_cstr("warning: ");
     rb_str_cat(s, msg, (long)len);
-    rb_funcall(rb_mKernel, rb_intern("warn"), 1, s);
+    rb_str_cat_cstr(s, "\n");
+    return s;
+}
+
+/* The message of `rb_warn` and its relatives: located where CRuby's
+ * rb_source_location points (#2530). */
+static VALUE
+warning_string(rb_encoding *enc, const char *fmt, va_list ap)
+{
+    int line;
+    VALUE file = source_location(&line);
+    return warn_vsprintf(enc, file, line, fmt, ap);
+}
+
+/* `Warning.warn(str)`, as error.c's rb_write_warning_str. */
+static void
+write_warning_str(VALUE str)
+{
+    VALUE warning = rb_const_get(rb_cObject, rb_intern("Warning"));
+    rb_funcall(warning, rb_intern("warn"), 1, str);
+}
+
+static void
+vwarn(rb_encoding *enc, const char *fmt, va_list ap)
+{
+    write_warning_str(warning_string(enc, fmt, ap));
 }
 
 void
 rb_warn(const char *fmt, ...)
 {
+    if (NIL_P(rb_gv_get("$VERBOSE")))
+        return;
     va_list ap;
     va_start(ap, fmt);
-    vwarn(fmt, ap);
+    vwarn(NULL, fmt, ap);
     va_end(ap);
 }
 
 void
 rb_warning(const char *fmt, ...)
 {
-    if (rb_gv_get("$VERBOSE") != Qtrue)
+    if (!RTEST(rb_gv_get("$VERBOSE")))
         return;
     va_list ap;
     va_start(ap, fmt);
-    vwarn(fmt, ap);
+    vwarn(NULL, fmt, ap);
     va_end(ap);
 }
 
@@ -7468,10 +7518,11 @@ rb_econv_prepare_opts(VALUE opthash, VALUE *opts)
 void
 rb_enc_warn(rb_encoding *enc, const char *fmt, ...)
 {
-    (void)enc;
+    if (NIL_P(rb_gv_get("$VERBOSE")))
+        return;
     va_list ap;
     va_start(ap, fmt);
-    vwarn(fmt, ap);
+    vwarn(enc, fmt, ap);
     va_end(ap);
 }
 
@@ -10452,12 +10503,8 @@ category_enabled(rb_warning_category_t category)
 static void
 vcategory_warn(rb_warning_category_t category, const char *fmt, va_list ap)
 {
-    size_t len;
-    const char *msg = vformat_buf(fmt, ap, &len);
     VALUE args[2];
-    args[0] = rb_utf8_str_new_cstr("warning: ");
-    rb_str_cat(args[0], msg, (long)len);
-    rb_str_cat_cstr(args[0], "\n");
+    args[0] = warning_string(NULL, fmt, ap);
     args[1] = rb_hash_new();
     rb_hash_aset(args[1], ID2SYM(rb_intern("category")), warning_category_sym(category));
     VALUE warning = rb_const_get(rb_cObject, rb_intern("Warning"));
@@ -10478,7 +10525,7 @@ rb_category_warn(rb_warning_category_t category, const char *fmt, ...)
 void
 rb_category_warning(rb_warning_category_t category, const char *fmt, ...)
 {
-    if (rb_gv_get("$VERBOSE") != Qtrue || !category_enabled(category))
+    if (!RTEST(rb_gv_get("$VERBOSE")) || !category_enabled(category))
         return;
     va_list ap;
     va_start(ap, fmt);
@@ -10490,13 +10537,8 @@ rb_category_warning(rb_warning_category_t category, const char *fmt, ...)
 static void
 vcompile_warn(const char *file, int line, const char *fmt, va_list ap)
 {
-    size_t len;
-    const char *msg = vformat_buf(fmt, ap, &len);
-    VALUE s = rb_sprintf("%s:%d: warning: ", file, line);
-    rb_str_cat(s, msg, (long)len);
-    rb_str_cat_cstr(s, "\n");
-    VALUE warning = rb_const_get(rb_cObject, rb_intern("Warning"));
-    rb_funcall(warning, rb_intern("warn"), 1, s);
+    VALUE f = file ? rb_str_new_cstr(file) : Qnil;
+    write_warning_str(warn_vsprintf(NULL, f, line, fmt, ap));
 }
 
 void
@@ -10513,7 +10555,7 @@ rb_compile_warn(const char *file, int line, const char *fmt, ...)
 void
 rb_compile_warning(const char *file, int line, const char *fmt, ...)
 {
-    if (rb_gv_get("$VERBOSE") != Qtrue)
+    if (!RTEST(rb_gv_get("$VERBOSE")))
         return;
     va_list ap;
     va_start(ap, fmt);
@@ -10521,23 +10563,22 @@ rb_compile_warning(const char *file, int line, const char *fmt, ...)
     va_end(ap);
 }
 
-/* `warning: <message>: <strerror(errno)>`, verbose mode only. */
+/* `file:line: warning: <message>: <strerror(errno)>`, verbose mode
+ * only; errno survives it (error.c's syserr_warning). */
 void
 rb_sys_warning(const char *fmt, ...)
 {
     int err = errno;
-    if (rb_gv_get("$VERBOSE") != Qtrue)
+    if (!RTEST(rb_gv_get("$VERBOSE")))
         return;
     va_list ap;
     va_start(ap, fmt);
-    size_t len;
-    const char *msg = vformat_buf(fmt, ap, &len);
+    VALUE s = warning_string(NULL, fmt, ap);
     va_end(ap);
-    VALUE s = rb_utf8_str_new_cstr("warning: ");
-    rb_str_cat(s, msg, (long)len);
-    rb_str_cat_cstr(s, ": ");
-    rb_str_cat_cstr(s, strerror(err));
-    rb_funcall(rb_mKernel, rb_intern("warn"), 1, s);
+    rb_str_set_len(s, RSTRING_LEN(s) - 1);
+    rb_str_catf(s, ": %s\n", strerror(err));
+    write_warning_str(s);
+    errno = err;
 }
 
 /* The Ruby-level backtrace of the running C method's caller, as
@@ -12489,14 +12530,31 @@ caller_location(void)
     return RARRAY_LEN(locs) > 0 ? RARRAY_AREF(locs, 0) : Qnil;
 }
 
+/* CRuby's rb_source_location: the file and line of the Ruby code that
+ * called into the extension — or, while the extension's `Init_` runs
+ * (called from none of its methods), the extension's own path at line 0,
+ * as CRuby's `load_ext` frame locates it. nil and 0 when there is none. */
+static VALUE
+source_location(int *line)
+{
+    *line = 0;
+    if (init_frame && frame()->owner == init_frame)
+        return rb_funcall(rb_mKernel, rb_intern("__loading_extension"), 0);
+    VALUE loc = caller_location();
+    if (NIL_P(loc))
+        return Qnil;
+    VALUE path = rb_funcall(loc, rb_intern("path"), 0);
+    if (!NIL_P(path))
+        *line = NUM2INT(rb_funcall(loc, rb_intern("lineno"), 0));
+    return path;
+}
+
 const char *
 rb_sourcefile(void)
 {
     static __thread char *file;
-    VALUE loc = caller_location();
-    if (NIL_P(loc))
-        return NULL;
-    VALUE path = rb_funcall(loc, rb_intern("path"), 0);
+    int line;
+    VALUE path = source_location(&line);
     if (NIL_P(path))
         return NULL;
     char *s = strndup(RSTRING_PTR(path), (size_t)RSTRING_LEN(path));
@@ -12510,8 +12568,9 @@ rb_sourcefile(void)
 int
 rb_sourceline(void)
 {
-    VALUE loc = caller_location();
-    return NIL_P(loc) ? 0 : NUM2INT(rb_funcall(loc, rb_intern("lineno"), 0));
+    int line;
+    source_location(&line);
+    return line;
 }
 
 /* The running C method's name and the class it was called on. */

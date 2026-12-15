@@ -3840,12 +3840,16 @@ fn env_delete(
 ///
 /// - to_s -> "ENV"
 ///
-/// Returns the literal String `"ENV"`.
+/// Returns the literal String `"ENV"`, in US-ASCII as CRuby's
+/// `rb_usascii_str_new2("ENV")` (#2525).
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/to_s.html]
 #[monoruby_builtin]
 fn env_to_s(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::string("ENV".to_string()))
+    Ok(Value::string_from_inner(RStringInner::from_encoding_scanned(
+        b"ENV",
+        Encoding::UsAscii,
+    )))
 }
 
 ///

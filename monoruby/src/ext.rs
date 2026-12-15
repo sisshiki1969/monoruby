@@ -655,6 +655,11 @@ pub(crate) fn load_extension(vm: &mut Executor, globals: &mut Globals, path: &Pa
     res
 }
 
+/// The extension whose `Init_` is running (the innermost one), if any.
+pub(crate) fn loading_extension(globals: &Globals) -> Option<&Path> {
+    globals.ext.loading.last().map(|p| p.as_path())
+}
+
 /// Record the location of the constant `name` of `outer` that an
 /// extension has just defined: the extension's path and line 0 while its
 /// `Init_` runs. Outside one nothing is recorded, and

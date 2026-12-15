@@ -1403,7 +1403,7 @@ Complex / ID のうち層に無かった関数を足した。これも `MrApi` �
   `ruby_unsetenv`（`ENV` 経由。逆向きに、拡張が `setenv(3)` した値を
   `ENV` が見ないのは core の問題: #2109）、`ruby_signal_name`、
   `rb_sourcefile` / `rb_sourceline`（呼び出した Ruby の
-  `caller_locations`）、`rb_frame_method_id_and_class`。
+  `caller_locations`。`Init_` の中では拡張のパスと行 0）、`rb_frame_method_id_and_class`。
 - **既存の関数の直し**: `rb_str_format` が引数を 1 つの Array にまとめて
   `format` に渡していた。`rb_enumeratorize_with_size` が size 関数を
   無視していた（`to_enum` の size ブロックから `size_fn(obj, args,
@@ -1717,7 +1717,13 @@ CRuby と違うコードパスになる。
   `rb_hash_foreach` / `rb_fiber_new` / `rb_thread_create` の overload を
   持たない（前二者はマクロが受ける、後二者は層に無い）。
 - `dsize` / `dcompact` は使わない。`RUBY_TYPED_*` のフラグはすべて無視。
-- `rb_warn` は `Kernel#warn("warning: ...")`（ファイル名・行番号は付かない）。
+- `rb_warn` / `rb_warning` / `rb_category_warn` / `rb_sys_warning` は
+  CRuby の `warn_vsprintf` と同じ `<file>:<line>: warning: ...\n` を
+  `Warning.warn` に渡す（#2530）。位置は拡張を呼んだ Ruby のもの
+  （`caller_locations`）で、`Init_` の中（`monoruby_capi_init` の
+  フレームから直接）では CRuby の `load_ext` フレームと同じく拡張自身の
+  パスと行 0（`<path>: warning: ...`、パスは `Kernel.__loading_extension`）。
+  `rb_sourcefile` / `rb_sourceline` も同じ位置を返す。
 - `rb_gv_get` / `rb_gv_set` は `eval` 経由。
 - mkmf の `create_header` は使えるが、`$(hdrdir)/ruby/backward/2/*` の中身
   は無い。`RbConfig::CONFIG["CC"]` は Linux では

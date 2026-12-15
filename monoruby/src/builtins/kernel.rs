@@ -30,6 +30,12 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     let klass = globals.define_toplevel_module("Kernel");
     let kernel_class = klass.id();
     super::object::init_kernel(globals, kernel_class);
+    globals.define_builtin_class_func(
+        kernel_class,
+        "__loading_extension",
+        loading_extension,
+        0,
+    );
     globals.define_builtin(
         kernel_class,
         builtin("nil?", nil, 0).inline(inline_gen2!(kernel_nil)),
@@ -7212,12 +7218,30 @@ fn initialize_clone(
     )
 }
 
+/// `Kernel.__loading_extension`: the path of the C extension whose
+/// `Init_` is running, or nil. The C API layer locates a warning its
+/// `Init_` issues there, at line 0, as CRuby's `load_ext` frame does
+/// (`rb_source_location`, #2530).
+#[monoruby_builtin]
+fn loading_extension(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(match crate::ext::loading_extension(globals) {
+        Some(path) => Value::string_from_str(&path.to_string_lossy()),
+        None => Value::nil(),
+    })
+}
+
 /// `main.to_s` / `main.inspect` — the top-level self prints as
 /// `"main"` via a *singleton* method (CRuby defines it with
 /// `rb_define_singleton_method(rb_vm_top_self(), ...)`), so
 /// `main.method(:to_s).owner == main.singleton_class` — and a copy of
 /// main (`Kernel#load` with `wrap`, `clone`) keeps it through its
-/// copied singleton class.
+/// copied singleton class. The String is ASCII-8BIT, as CRuby makes it
+/// with `rb_str_new2("main")` (#2525).
 #[monoruby_builtin]
 pub(crate) fn main_to_s(
     _vm: &mut Executor,
@@ -7226,7 +7250,7 @@ pub(crate) fn main_to_s(
     _: BytecodePtr,
 ) -> Result<Value> {
     let _ = lfp;
-    Ok(Value::string_from_str("main"))
+    Ok(Value::bytes_from_slice(b"main"))
 }
 
 ///

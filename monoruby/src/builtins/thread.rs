@@ -100,6 +100,11 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(THREAD_CLASS, "__group", thread_group, 0);
     globals.define_builtin(THREAD_CLASS, builtin_sig("__group=", THREAD_SET_GROUP_SIG));
+    globals.define_builtin_class_func(THREAD_CLASS, "__current_ractor", thread_current_ractor, 0);
+    globals.define_builtin(
+        THREAD_CLASS,
+        builtin_sig("__set_current_ractor", THREAD_SET_CURRENT_RACTOR_SIG).class_method(),
+    );
     globals.define_builtin(THREAD_CLASS, builtin_sig("__set_name", THREAD_SET_NAME_SIG));
     globals.define_builtin_func(THREAD_CLASS, "__spawn_location", thread_spawn_location, 0);
     globals.define_builtin_func(THREAD_CLASS, "report_on_exception", thread_report_on_exception, 0);
@@ -600,13 +605,14 @@ fn thread_initialize(
 /// What `Thread.new` / `Thread.start` set on a thread about to be
 /// spawned: the body block's definition site (shown by `Thread#to_s`),
 /// the class-level `report_on_exception` default (CRuby snapshots it at
-/// creation), and the creating thread's priority and group, which a new
-/// thread inherits (`thread_create_core`).
+/// creation), and the creating thread's priority, group and ractor,
+/// which a new thread inherits (`thread_create_core`).
 fn init_new_thread(vm: &mut Executor, globals: &Globals, thread: &mut Thread) {
     thread.report_on_exception = scheduler::default_report_on_exception();
     let creator = scheduler::current_thread(vm);
     thread.priority = creator.priority;
     thread.group = creator.group;
+    thread.ractor = creator.ractor;
     if let Some(iseq) = thread
         .proc()
         .and_then(|proc| globals.store.resolve_iseq(proc.func_id()))
@@ -1276,6 +1282,34 @@ fn thread_set_group(
 ) -> Result<Value> {
     Thread::new(lfp.self_val()).group = Some(g);
     Ok(g)
+}
+
+/// `Thread.__current_ractor`: the ractor of the running thread, nil for
+/// the main ractor (`Ractor.current`, `builtins/ractor.rb`).
+#[monoruby_builtin]
+fn thread_current_ractor(
+    vm: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(scheduler::current_thread(vm).ractor.unwrap_or_default())
+}
+
+/// `Thread.__set_current_ractor(r)`: makes the running thread, and the
+/// threads it creates from now on, belong to *r* (the body of a thread
+/// `Ractor.new` starts).
+#[monoruby_builtin]
+fn thread_set_current_ractor(
+    vm: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    r: Value,
+) -> Result<Value> {
+    let mut thread = scheduler::current_thread(vm);
+    thread.ractor = Some(r);
+    Ok(r)
 }
 
 /// `"path:line"` of the body block, or nil (`Thread#to_s`).

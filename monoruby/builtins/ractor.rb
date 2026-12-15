@@ -76,12 +76,13 @@ class Ractor
       r
     end
 
-    # Until the first `Ractor.new` every thread belongs to the main
-    # ractor, which spares the thread-variable lookup (~200 Ir) on the
-    # common path, `Ractor.store_if_absent` included.
+    # A thread belongs to the ractor of the thread that created it (nil
+    # in the thread is the main ractor). Until the first `Ractor.new`
+    # every thread belongs to the main ractor, which spares the lookup on
+    # the common path, `Ractor.store_if_absent` included.
     def current
       return main unless @__multi
-      Thread.current.thread_variable_get(:__ractor__) || main
+      Thread.__current_ractor || main
     end
 
     # Ractor has no allocator: instances come only from `Ractor.new` and
@@ -404,7 +405,7 @@ class Ractor
     ractor = self
     Ractor.__started
     @__thread = Thread.new do
-      Thread.current.thread_variable_set(:__ractor__, ractor)
+      Thread.__set_current_ractor(ractor)
       begin
         block.call(*args)
       ensure
