@@ -1,12 +1,13 @@
 require "stringio"
 # A warning from the extension's Init_ is located at the extension
-# itself (`capi_reflect.so: warning: ...`, #2530).
+# itself (`capi_reflect.so: warning: ...`, #2530). The file name's
+# extension is left out: the CRuby build is a `.bundle` on macOS.
 $stderr = StringIO.new
 require "capi_reflect"
-INIT_WARNINGS = $stderr.string.lines.map { |l| l.sub(/\A.*\//, "") }
+INIT_WARNINGS = $stderr.string.lines.map { |l| l.sub(/\A.*\//, "").sub(/\.(so|bundle):/, ":") }
 $stderr = STDERR
 R = CapiReflect
-p INIT_WARNINGS, R::INIT_SOURCE, R.source_location
+p INIT_WARNINGS, [R::INIT_SOURCE[0].sub(/\.(so|bundle)\z/, ""), R::INIT_SOURCE[1]], R.source_location
 
 module Mixin
   def mixed = 1
