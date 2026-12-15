@@ -10,7 +10,11 @@
  * io-console use: DLEXT / DLEXT_MAXLEN / SOEXT and InitVM; and encoding
  * indices as Encoding.list positions, rb_define_dummy_encoding,
  * rb_enc_alias and rb_enc_associate on a Regexp (ruby/spec's
- * capi/encoding_spec). Built against CRuby and monoruby by
+ * capi/encoding_spec); and the exception an extension catches with
+ * rb_protect / rb_rescue2 (the raised object, with its instance
+ * variables and backtrace), and Data objects of a class whose allocator
+ * is undefined or the default one (rb_data_object_check). Built against
+ * CRuby and monoruby by
  * tests/capi.rs; the output must be identical.
  */
 #include <ruby.h>
@@ -314,6 +318,88 @@ g_associate(VALUE self, VALUE obj, VALUE name)
     return rb_enc_associate(obj, rb_enc_find(StringValueCStr(name)));
 }
 
+/* The exception rb_protect caught, as rb_errinfo has it. */
+static VALUE
+g_protect_errinfo(VALUE self, VALUE arg)
+{
+    (void)self;
+    int state = 0;
+    rb_protect(g_yield, arg, &state);
+    VALUE e = rb_errinfo();
+    rb_set_errinfo(Qnil);
+    return rb_ary_new_from_args(2, INT2FIX(state != 0), e);
+}
+
+static VALUE
+g_rescue_return(VALUE arg, VALUE exc)
+{
+    (void)arg;
+    return exc;
+}
+
+static VALUE
+g_rescue_reraise(VALUE arg, VALUE exc)
+{
+    (void)arg;
+    rb_exc_raise(exc);
+    return Qnil;
+}
+
+/* The exception the rescue function of rb_rescue2 is handed. */
+static VALUE
+g_rescue_yield(VALUE self, VALUE arg)
+{
+    (void)self;
+    return rb_rescue2(g_yield, arg, g_rescue_return, Qnil, rb_eException, (VALUE)0);
+}
+
+/* rb_rescue2 whose rescue function raises the exception again. */
+static VALUE
+g_rescue_raise_yield(VALUE self, VALUE arg)
+{
+    (void)self;
+    return rb_rescue2(g_yield, arg, g_rescue_reraise, Qnil, rb_eException, (VALUE)0);
+}
+
+static int g_data_payload;
+static const rb_data_type_t g_data_type = {"capi_gaps_data", {0, 0, 0}, 0, 0, RUBY_TYPED_FREE_IMMEDIATELY};
+
+static VALUE
+g_wrap(VALUE self, VALUE klass)
+{
+    (void)self;
+    return TypedData_Wrap_Struct(klass, &g_data_type, &g_data_payload);
+}
+
+static VALUE
+g_undef_alloc(VALUE self, VALUE klass)
+{
+    (void)self;
+    rb_undef_alloc_func(klass);
+    return Qnil;
+}
+
+static VALUE
+g_data_alloc(VALUE klass)
+{
+    return TypedData_Wrap_Struct(klass, &g_data_type, &g_data_payload);
+}
+
+static VALUE
+g_define_alloc(VALUE self, VALUE klass)
+{
+    (void)self;
+    rb_define_alloc_func(klass, g_data_alloc);
+    return Qnil;
+}
+
+static VALUE
+g_has_alloc(VALUE self, VALUE klass)
+{
+    (void)self;
+    return rb_get_alloc_func(klass) ? Qtrue : Qfalse;
+}
+
 void InitVM_capi_gaps(void);
 void
 InitVM_capi_gaps(void)
@@ -346,6 +432,13 @@ Init_capi_gaps(void)
     rb_define_singleton_method(m, "define_dummy", g_define_dummy, 1);
     rb_define_singleton_method(m, "enc_alias", g_enc_alias, 2);
     rb_define_singleton_method(m, "associate", g_associate, 2);
+    rb_define_singleton_method(m, "protect_errinfo", g_protect_errinfo, 1);
+    rb_define_singleton_method(m, "rescue_yield", g_rescue_yield, 1);
+    rb_define_singleton_method(m, "rescue_raise_yield", g_rescue_raise_yield, 1);
+    rb_define_singleton_method(m, "wrap", g_wrap, 1);
+    rb_define_singleton_method(m, "undef_alloc", g_undef_alloc, 1);
+    rb_define_singleton_method(m, "define_alloc", g_define_alloc, 1);
+    rb_define_singleton_method(m, "has_alloc", g_has_alloc, 1);
     VALUE c = rb_define_class_under(m, "SelfRef", rb_cObject);
     rb_define_alloc_func(c, g_selfref_alloc);
     rb_define_method(c, "check", g_selfref_check, 0);

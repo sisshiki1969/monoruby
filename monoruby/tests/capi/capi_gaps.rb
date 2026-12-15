@@ -108,3 +108,87 @@ begin
 rescue EncodingError => e
   p e.class, e.message, Encoding.list.size, G.enc_index("CAPI-MANY-#{n - 1}")
 end
+
+# The exception an extension catches is the object that was raised: its
+# instance variables, the data of the interpreter's own exceptions and
+# the whole backtrace survive rb_protect / rb_ensure / rb_rescue2.
+class CodedError < StandardError
+  attr_reader :code
+  def initialize(code) = (super("coded"); @code = code)
+end
+%i[protect_yield ensure_yield rescue_raise_yield].each do |m|
+  x = CodedError.new(42)
+  begin
+    G.send(m, 0) { raise x }
+  rescue CodedError => e
+    p [m, e.equal?(x), e.code, e.message]
+  end
+end
+x = CodedError.new(1)
+st, e = G.protect_errinfo(0) { raise x }
+p [st, e.equal?(x), e.code]
+x = CodedError.new(2)
+e = G.rescue_yield(0) { raise x }
+p [e.equal?(x), e.code]
+caught = ->(m, &b) { begin; G.send(m, 0, &b); rescue Exception => e; e; end }
+%i[protect_yield rescue_yield].each do |m|
+  e = caught.(m) { undefined_capi_name }
+  p [m, e.class, e.name, e.receiver.equal?(self)]
+  e = caught.(m) { 1.undefined_capi_method(2) }
+  p [m, e.class, e.name, e.receiver, e.args]
+  e = caught.(m) { { a: 1 }.fetch(:b) }
+  p [m, e.class, e.key, e.receiver]
+  e = caught.(m) { "a".freeze << "b" }
+  p [m, e.class, e.receiver]
+  e = caught.(m) { require "no_such_capi_feature" }
+  p [m, e.class, e.path]
+  e = caught.(m) { [1].each.tap(&:next).next }
+  p [m, e.class, e.result]
+end
+begin
+  begin
+    raise "outer"
+  rescue
+    G.protect_yield(0) { raise ArgumentError, "inner" }
+  end
+rescue => e
+  p [e.class, e.cause.message]
+end
+def capi_raise_deep = G.protect_yield(0) { raise "deep" }
+begin
+  capi_raise_deep
+rescue => e
+  p e.backtrace.map { _1.sub(/\A.*\//, "") }.first(4)
+end
+
+# Data objects and allocators (CRuby's rb_data_object_check): a class
+# whose allocator was undefined keeps it undefined, and one that still
+# allocates plain objects loses its allocator, with a warning.
+module Warning
+  def self.warn(msg, **) = $capi_warnings << msg[/warning: .*/].chomp
+end
+$capi_warnings = []
+alloc = ->(c) { c.allocate.class rescue [$!.class, $!.message] }
+class UndefThenWrap; end
+G.undef_alloc(UndefThenWrap)
+p G.wrap(UndefThenWrap).class, alloc.(UndefThenWrap), (UndefThenWrap.new rescue $!.class)
+class UndefThenWrapSub < UndefThenWrap; end
+p G.wrap(UndefThenWrapSub).class, alloc.(UndefThenWrapSub)
+class UndefThenDefine; end
+G.undef_alloc(UndefThenDefine)
+G.define_alloc(UndefThenDefine)
+p G.has_alloc(UndefThenDefine), alloc.(UndefThenDefine)
+class WrapOnly; end
+p G.has_alloc(WrapOnly), G.wrap(WrapOnly).class, G.has_alloc(WrapOnly), alloc.(WrapOnly)
+G.wrap(WrapOnly)
+class WrapOnlySub < WrapOnly; end
+p alloc.(WrapOnlySub)
+class WrapThenDefine; end
+G.wrap(WrapThenDefine)
+G.define_alloc(WrapThenDefine)
+p alloc.(WrapThenDefine)
+class DefineThenWrap; end
+G.define_alloc(DefineThenWrap)
+G.wrap(DefineThenWrap)
+p alloc.(DefineThenWrap)
+p $capi_warnings

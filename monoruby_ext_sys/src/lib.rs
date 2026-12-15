@@ -209,6 +209,16 @@ pub const MR_ARGC_VARIADIC: c_int = -1;
 pub const MR_ALLOC_NATIVE: u32 = 1;
 /// `class_set_alloc` flag: no allocator (`new` raises).
 pub const MR_ALLOC_UNDEF: u32 = 2;
+/// `class_set_alloc` flag, with [`MR_ALLOC_NATIVE`]: give the class the
+/// native allocator even if its allocator was undefined (CRuby's
+/// `rb_define_alloc_func`). Without it an undefined allocator stays
+/// undefined.
+pub const MR_ALLOC_DEFINE: u32 = 4;
+/// `class_set_alloc` flag, with [`MR_ALLOC_NATIVE`]: a Data object is
+/// being made of the class. As CRuby's `rb_data_object_check`, a class
+/// other than `Object` that still has the default allocator loses it;
+/// the call then returns 1, for the caller to warn.
+pub const MR_ALLOC_DATA: u32 = 8;
 
 /// The table. `abi_version` and `size` first; the rest in this order,
 /// appended to and never reordered.
@@ -475,8 +485,11 @@ pub struct MrApi {
     /// [`MR_ALLOC_NATIVE`] makes its instances native objects (created
     /// payload-less by `new` / `allocate`, as for a class defined with
     /// [`MR_CLASS_NATIVE`]), [`MR_ALLOC_UNDEF`] removes its allocator
-    /// (`new` raises TypeError). Only before any instance exists. 0 on
-    /// success; -1 with a TypeError pending.
+    /// (`new` raises TypeError). [`MR_ALLOC_NATIVE`] keeps an undefined
+    /// allocator undefined unless [`MR_ALLOC_DEFINE`] is given too;
+    /// [`MR_ALLOC_DATA`] is CRuby's `rb_data_object_check`. Only before
+    /// any instance exists. 0 on success, 1 when [`MR_ALLOC_DATA`]
+    /// undefined the allocator; -1 with a TypeError pending.
     pub class_set_alloc: unsafe extern "C" fn(ctx: *mut MrContext, klass: MrValue, flags: u32) -> c_int,
     /// Detach the payload of a native object without freeing it: the
     /// object is payload-less afterwards and the caller owns `data`.
