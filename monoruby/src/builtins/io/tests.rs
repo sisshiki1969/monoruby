@@ -5488,3 +5488,27 @@ fn io_select_answers_a_hangup_as_select_does() {
             "##,
     );
 }
+
+#[test]
+fn pipe_read_with_another_thread_alive() {
+    // With another thread alive a pipe is read non-blocking, and a read to
+    // EOF or of a large size waits each time the pipe runs dry; what it
+    // has read so far is handed back and forth across those waits without
+    // being copied each time (#2517), and must come out whole and in order.
+    run_test_once(
+        r##"
+        r, w = IO.pipe
+        t = Thread.new { 20.times { |i| w.write((i % 10).to_s * 70_000); sleep 0.002 }; w.close }
+        r.ungetc("<")
+        s = r.read
+        t.join
+        r2, w2 = IO.pipe
+        t2 = Thread.new { 10.times { |i| w2.write((i % 10).to_s * 50_000); sleep 0.002 }; w2.close }
+        a = r2.read(320_000)
+        b = r2.read
+        t2.join
+        [s.bytesize, s[0, 2], s[-1], s.count("5"), s.index("19"),
+         a.bytesize, b.bytesize, a[-1], b[0], (a + b).count("3")]
+        "##,
+    );
+}

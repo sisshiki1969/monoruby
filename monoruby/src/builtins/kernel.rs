@@ -7229,6 +7229,13 @@ pub(crate) fn main_to_s(
     Ok(Value::string_from_str("main"))
 }
 
+/// A number kept on the heap (a Bignum, a Float too large for a flonum),
+/// which `Kernel#to_s` / `#inspect` show as `#<Integer:0x…>` /
+/// `#<Float:0x…>`, as they show its immediate kin, not as its digits.
+fn is_any_to_s_number(v: Value) -> bool {
+    matches!(v.ty(), Some(ObjTy::BIGNUM | ObjTy::FLOAT))
+}
+
 ///
 /// ### Kernel#to_s
 ///
@@ -7257,7 +7264,10 @@ fn to_s(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
             re.declared_encoding(),
         )));
     }
-    let s = if recv.try_rvalue().is_some() {
+    // A Bignum or a heap Float is a heap object whose `Value::to_s` is its
+    // digits; the default `to_s` shows it as `#<Integer:0x…>`, as it does
+    // a Fixnum (#2488).
+    let s = if !is_any_to_s_number(recv) && recv.try_rvalue().is_some() {
         recv.to_s(&globals.store)
     } else {
         format!(
@@ -7506,6 +7516,16 @@ fn respond_to_answer(
 #[monoruby_builtin]
 fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_val = lfp.self_val();
+    // An immediate, a Bignum or a heap Float has no instance variables,
+    // so `rb_obj_inspect` is `rb_any_to_s` for it, not its literal
+    // (#2488).
+    if self_val.try_rvalue().is_none() || is_any_to_s_number(self_val) {
+        return Ok(Value::string_sprintf(format!(
+            "#<{}:0x{:016x}>",
+            self_val.get_real_class_name(&globals.store),
+            self_val.id()
+        )));
+    }
     // Only plain objects participate in the ivar / hook formatting;
     // every other kind (immediates, internally `/name`-tagged objects,
     // and types with their own `inspect`) keeps the default rendering.

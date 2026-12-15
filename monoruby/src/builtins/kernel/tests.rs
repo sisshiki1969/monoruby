@@ -5512,3 +5512,17 @@ fn to_enum_size_proc_survives_name_conversion() {
             "##,
     );
 }
+
+#[test]
+fn kernel_to_s_and_inspect_of_numbers() {
+    // The default `to_s` / `inspect` show a number as any object, a
+    // Bignum or a heap Float too, not as its digits (#2488).
+    run_test(
+        r##"
+        [1 << 70, -(1 << 70), 5, 1.5, 1e300, true, nil, :a].map { |v|
+          [Kernel.instance_method(:to_s).bind_call(v),
+           Kernel.instance_method(:inspect).bind_call(v)].map { |s| [s.sub(/0x\h+/, "X"), s.encoding.name] }
+        }
+        "##,
+    );
+}

@@ -144,6 +144,12 @@ pub struct UMethodInner {
     /// See `MethodInner::lookup_name` / `original_name`.
     lookup_name: Option<IdentId>,
     original_name: Option<IdentId>,
+    /// The class or module the method was taken from (`A` of
+    /// `A.instance_method(:m)`, the receiver's class of `Method#unbind`):
+    /// CRuby's `iclass`, where `#super_method` goes on searching the
+    /// ancestors from, which is not `owner` when the method sits in a
+    /// prepended or included module.
+    klass: Option<ClassId>,
 }
 
 impl UMethodInner {
@@ -154,6 +160,7 @@ impl UMethodInner {
             mm_name: None,
             lookup_name: None,
             original_name: None,
+            klass: None,
         }
     }
 
@@ -162,6 +169,7 @@ impl UMethodInner {
         owner: ClassId,
         lookup_name: IdentId,
         original_name: IdentId,
+        klass: ClassId,
     ) -> Self {
         Self {
             func_id,
@@ -169,6 +177,7 @@ impl UMethodInner {
             mm_name: None,
             lookup_name: Some(lookup_name),
             original_name: Some(original_name),
+            klass: Some(klass),
         }
     }
 
@@ -179,6 +188,7 @@ impl UMethodInner {
             mm_name: Some(target),
             lookup_name: Some(target),
             original_name: Some(target),
+            klass: None,
         }
     }
 
@@ -188,6 +198,12 @@ impl UMethodInner {
 
     pub fn owner(&self) -> ClassId {
         self.owner
+    }
+
+    /// The class the method was taken from (see the field), or its owner
+    /// when that was not recorded.
+    pub fn klass(&self) -> ClassId {
+        self.klass.unwrap_or(self.owner)
     }
 
     /// Lookup name (the name this UnboundMethod was obtained by).

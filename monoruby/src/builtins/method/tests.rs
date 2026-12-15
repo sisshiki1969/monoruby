@@ -1259,3 +1259,37 @@ fn module_method_bound_super_fallback() {
             "##,
     );
 }
+
+#[test]
+fn super_method_past_prepended_and_included_modules() {
+    // `super_method` goes on from where the method sits among the ancestors
+    // of the class it was taken from (#2515).
+    run_test_with_prelude(
+        r##"
+        m = D.instance_method(:foo)
+        bm = D.new.method(:foo)
+        [
+          A.instance_method(:foo).super_method&.owner,
+          B.singleton_class.instance_method(:foo).super_method&.owner,
+          B.method(:foo).super_method&.owner,
+          [m.super_method&.owner, m.super_method&.super_method&.owner,
+           m.super_method&.super_method&.super_method&.owner],
+          [bm.super_method&.owner, bm.super_method&.super_method&.owner,
+           bm.super_method&.super_method&.super_method&.owner],
+          bm.unbind.super_method.super_method&.owner,
+          D.public_instance_method(:foo).super_method.super_method.super_method&.owner,
+          P.instance_method(:foo).super_method,
+          A.instance_method(:foo).super_method.super_method,
+        ].map(&:to_s)
+        "##,
+        r##"
+        module P; def foo = super; end
+        class A; def foo = :a; end
+        A.prepend(P)
+        class B; def self.foo = :b; end
+        B.singleton_class.prepend(P)
+        module Q; def foo = super; end
+        class D < A; include Q; def foo = super; end
+        "##,
+    );
+}

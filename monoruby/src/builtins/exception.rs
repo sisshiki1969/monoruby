@@ -48,7 +48,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_exception_class("NoMemoryError", NO_MEMORY_ERROR_CLASS, exception_class);
     globals.define_class("SecurityError", exception_class, OBJECT_CLASS);
     // `SystemStackError` is raised on stack overflow.
-    globals.define_class("SystemStackError", exception_class, OBJECT_CLASS);
+    globals.define_builtin_exception_class(
+        "SystemStackError",
+        SYSTEM_STACK_ERROR_CLASS,
+        exception_class,
+    );
     let signal_exception = globals.define_builtin_exception_class(
         "SignalException",
         SIGNAL_EXCEPTION_CLASS,

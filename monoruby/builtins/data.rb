@@ -112,13 +112,22 @@ class Data
   end
 
   def self.__data_alloc_init(klass, args, kw, &block)
-    ms = klass.members
+    # CRuby's `rb_data_s_new`: positionals and keywords do not mix (the
+    # keyword hash counts as one more argument), and up to as many
+    # positionals as there are members are zipped onto the leading
+    # members; the rest is left to `initialize`, which a user override
+    # may default and the base one reports as missing keywords.
     unless args.empty?
-      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless kw.empty?
-      unless args.size == ms.size
-        raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)"
+      unless kw.empty?
+        raise ArgumentError, "wrong number of arguments (given #{args.size + 1}, expected 0)"
       end
-      kw = ::Hash[ms.zip(args)]
+      ms = klass.members
+      if args.size > ms.size
+        expected = ms.empty? ? "0" : "0..#{ms.size}"
+        raise ArgumentError, "wrong number of arguments (given #{args.size}, expected #{expected})"
+      end
+      kw = {}
+      args.each_with_index { |a, i| kw[ms[i]] = a }
     end
     obj = klass.allocate
     # The block given to `new` / `[]` reaches a user `initialize`.

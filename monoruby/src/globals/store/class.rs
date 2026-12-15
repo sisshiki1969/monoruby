@@ -136,6 +136,10 @@ pub const REGEX_TIMEOUT_ERROR_CLASS: ClassId = ClassId::new(63);
 /// refuses to grow has no `Store` at hand.
 pub const NO_MEMORY_ERROR_CLASS: ClassId = ClassId::new(64);
 
+/// `SystemStackError`. A fixed id so that the stack-overflow handler the
+/// generated code calls builds one without a `Store` lookup.
+pub const SYSTEM_STACK_ERROR_CLASS: ClassId = ClassId::new(65);
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct ClassId(NonZeroU32);

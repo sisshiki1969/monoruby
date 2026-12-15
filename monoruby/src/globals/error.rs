@@ -1905,6 +1905,14 @@ impl MonorubyErr {
         MonorubyErr::new(MonorubyErrKind::Runtime, msg)
     }
 
+    /// The Ruby stack ran out: CRuby's `SystemStackError`.
+    pub(crate) fn system_stack_error() -> MonorubyErr {
+        MonorubyErr::new(
+            MonorubyErrKind::Other(SYSTEM_STACK_ERROR_CLASS),
+            "stack level too deep",
+        )
+    }
+
     pub(crate) fn signalexception(msg: impl ToString) -> MonorubyErr {
         MonorubyErr::new(MonorubyErrKind::Other(SIGNAL_EXCEPTION_CLASS), msg)
     }

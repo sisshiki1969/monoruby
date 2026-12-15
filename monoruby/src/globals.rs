@@ -483,7 +483,6 @@ impl ExternalContext {
 }
 
 pub(crate) struct Invokers {
-    pub init_stack_limit: extern "C" fn(&mut Executor) -> *const u8,
     pub method: MethodInvoker,
     /// [`Self::method`] for a call an operator's generic helper makes:
     /// the callee gets the operator's pc as its call site
@@ -1272,7 +1271,6 @@ impl Globals {
         let invokers = CODEGEN.with(|codegen| {
             let codegen = codegen.borrow();
             Invokers {
-                init_stack_limit: codegen.init_stack_limit,
                 method: codegen.method_invoker,
                 method_at_site: codegen.method_invoker_at_site,
                 block: codegen.block_invoker,

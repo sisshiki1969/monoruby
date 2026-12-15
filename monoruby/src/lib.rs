@@ -100,14 +100,18 @@ use monoruby_attr::*;
 
 const STRING_INLINE_CAP: usize = 32;
 /// Ruby-frame stack budget for the *primary* executor context, which runs
-/// on the host thread's native stack (process main thread: 8 MiB; Rust
-/// test-harness worker threads: 2 MiB). 1 MiB matches CRuby's default VM
-/// stack size and is deep enough for real-world require chains
-/// (ActiveRecord's boot nests far beyond the old 64 KiB budget); the
-/// enclosing native stack still leaves ≥1 MiB of headroom for the Rust
-/// frames of builtins running beneath the deepest Ruby frame.
-#[cfg(target_arch = "x86_64")]
-const MAIN_STACK_SIZE: usize = 1024 * 1024;
+/// on the host thread's native stack (process main thread: 8 MiB by
+/// default; kernel threads: 8 MiB; Rust test-harness worker threads:
+/// 2 MiB). A monoruby frame is larger than a CRuby VM frame: 3 MiB gives
+/// a recursion through a block (`[1].map { f(n - 1) }`) about the depth
+/// CRuby's 1 MiB VM stack does, and a plain one more (#2516). The budget
+/// never reaches into the last `NATIVE_STACK_HEADROOM` of the native
+/// stack (see `Executor::init_stack_limit`).
+const MAIN_STACK_SIZE: usize = 3 * 1024 * 1024;
+/// What the primary context leaves of its native stack below the deepest
+/// Ruby frame, for the Rust frames of builtins running beneath it (and
+/// the raise of the `SystemStackError` itself).
+const NATIVE_STACK_HEADROOM: usize = 1024 * 1024;
 /// Ruby-frame stack budget for fiber contexts, whose stacks
 /// are fixed 256 KiB allocations (`FIBER_STACK_SIZE`)
 /// with a guard page at the bottom: a 64 KiB Ruby budget leaves ~192 KiB of

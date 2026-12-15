@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::gvl::{Gvl, GvlThread};
 
-/// Machine stack of a kernel thread: room for the 1 MiB Ruby-frame
+/// Machine stack of a kernel thread: room for the 3 MiB Ruby-frame
 /// budget the primary context gets (`MAIN_STACK_SIZE`) and the Rust
 /// frames of the builtins beneath it.
 const NATIVE_STACK_SIZE: usize = 8 * 1024 * 1024;

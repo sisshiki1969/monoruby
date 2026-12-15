@@ -1279,3 +1279,28 @@ fn struct_eq_redefined_integer_eq() {
             "#,
     );
 }
+
+#[test]
+fn data_new_takes_up_to_member_count_positionals() {
+    // `rb_data_s_new`: fewer positionals than members fill the leading
+    // members and leave the rest to `initialize` (#2511).
+    run_test_with_prelude(
+        r#"
+        [
+          D.new(1, 2), D[1, 2, 4],
+          (E.new(1) rescue $!.message),
+          (E.new(1, 2, 3) rescue $!.message),
+          (E.new(1, b: 2) rescue $!.message),
+          (F.new(1) rescue $!.message),
+          (E.new(**{}) rescue $!.message),
+        ].map(&:to_s)
+        "#,
+        r#"
+        D = Data.define(:a, :b, :c) do
+          def initialize(a:, b:, c: 3) = super
+        end
+        E = Data.define(:a, :b)
+        F = Data.define
+        "#,
+    );
+}

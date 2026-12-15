@@ -1798,7 +1798,29 @@ impl IoInner {
             Some(m) => m.min(pb.len()),
             None => pb.len(),
         };
+        if n == pb.len() {
+            // All of it: hand the buffer over rather than copy it.
+            return std::mem::take(&mut *pb);
+        }
         pb.drain(..n).collect()
+    }
+
+    /// Put `bytes`, which were taken from the front of the stream, back in
+    /// front of whatever the pushback buffer holds, as [`Self::unget`]
+    /// would, but keeping `bytes`' own allocation: the buffer behind them
+    /// is copied after them, not they in front of it. A read to EOF that
+    /// is interrupted again and again (a pipe that runs dry while other
+    /// threads are alive) hands what it has read so far back and forth
+    /// this way, and copying it every time made the read quadratic
+    /// (#2517).
+    fn unget_owned(&mut self, mut bytes: Vec<u8>) {
+        if let Some(cell) = self.pushback_cell() {
+            let mut pb = cell.borrow_mut();
+            bytes.extend_from_slice(&pb);
+            *pb = bytes;
+        } else {
+            let _ = self.unget(&bytes);
+        }
     }
 
     pub fn read(&mut self, length: Option<usize>) -> Result<Vec<u8>> {
@@ -1873,7 +1895,7 @@ impl IoInner {
                 if (err.is_signal_interrupt() || err.is_would_block_interrupt())
                     && !out.is_empty()
                 {
-                    let _ = self.unget(&out);
+                    self.unget_owned(out);
                 }
                 Err(err)
             }
