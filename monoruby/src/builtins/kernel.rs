@@ -30,12 +30,7 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     let klass = globals.define_toplevel_module("Kernel");
     let kernel_class = klass.id();
     super::object::init_kernel(globals, kernel_class);
-    globals.define_builtin_class_func(
-        kernel_class,
-        "__loading_extension",
-        loading_extension,
-        0,
-    );
+    globals.define_builtin_class_func(kernel_class, "__loading_extension", loading_extension, 0);
     globals.define_builtin(
         kernel_class,
         builtin("nil?", nil, 0).inline(inline_gen2!(kernel_nil)),

@@ -259,9 +259,14 @@ impl alloc::GC<RValue> for ThreadInner {
         if let Some(v) = self.spawn_location {
             v.mark(alloc);
         }
-        for v in [self.root_locals, self.thread_variables, self.group, self.ractor]
-            .into_iter()
-            .flatten()
+        for v in [
+            self.root_locals,
+            self.thread_variables,
+            self.group,
+            self.ractor,
+        ]
+        .into_iter()
+        .flatten()
         {
             v.mark(alloc);
         }

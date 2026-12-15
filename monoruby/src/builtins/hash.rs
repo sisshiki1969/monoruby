@@ -3846,10 +3846,9 @@ fn env_delete(
 /// [https://docs.ruby-lang.org/ja/latest/method/ENV/s/to_s.html]
 #[monoruby_builtin]
 fn env_to_s(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
-    Ok(Value::string_from_inner(RStringInner::from_encoding_scanned(
-        b"ENV",
-        Encoding::UsAscii,
-    )))
+    Ok(Value::string_from_inner(
+        RStringInner::from_encoding_scanned(b"ENV", Encoding::UsAscii),
+    ))
 }
 
 ///
