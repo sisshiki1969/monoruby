@@ -291,21 +291,66 @@ impl Codegen {
         // A scratch register other than *src*, saved around its use (`pop`
         // leaves the flags alone).
         let t = if src == GP::Rax { GP::Rdi } else { GP::Rax } as u64;
+        use crate::ivar_ty::IvarTy;
         let slow = |jit: &mut monoasm::JitMemory| {
             let call = jit.label();
             let covered = jit.label();
+            let non_nil = jit.label();
+            let not_fixnum = jit.label();
+            let not_bool = jit.label();
+            let not_class = jit.label();
             monoasm! { jit,
             cold:
-                // The state may have widened since this was compiled.
+                // The state may have widened since this was compiled: the
+                // value needs no call when the live state word already
+                // covers it. The unit does not depend on the state it was
+                // compiled against (`JitContext::ivar_ty_check`), so this
+                // is what keeps a widened check from calling out on every
+                // store.
                 pushq R(t);
                 movq R(t), (state);
                 movq R(t), [R(t)];
-                cmpq R(t), (crate::ivar_ty::IvarTy::TOP.get() as i32);
+                cmpq R(t), (IvarTy::TOP.get() as i32);
                 jeq  covered;
                 cmpq R(r), (NIL_VALUE);
-                jne  call;
-                testq R(t), (crate::ivar_ty::IvarTy::NIL_BIT as i32);
+                jne  non_nil;
+                testq R(t), (IvarTy::NIL_BIT as i32);
                 jne  covered;
+                jmp  call;
+            non_nil:
+                // The kind tag is the low byte once the nil bit is cleared
+                // (bits 4..31 of a state are zero).
+                andq R(t), (!IvarTy::NIL_BIT as i32);
+                cmpb R(t), (IvarTy::FIXNUM as i32);
+                jne  not_fixnum;
+                testq R(r), 0b001;
+                jnz  covered;
+                jmp  call;
+            not_fixnum:
+                cmpb R(t), (IvarTy::BOOL as i32);
+                jne  not_bool;
+                cmpq R(r), (TRUE_VALUE);
+                jeq  covered;
+                cmpq R(r), (FALSE_VALUE);
+                jeq  covered;
+                jmp  call;
+            not_bool:
+                cmpb R(t), (IvarTy::CLASS as i32);
+                jne  not_class;
+                // A heap object of the state's class (bits 32..63).
+                testq R(r), 0b111;
+                jnz  call;
+                shrq R(t), 32;
+                cmpl R(t), [R(r) + 4];
+                jeq  covered;
+                jmp  call;
+            not_class:
+                cmpb R(t), (IvarTy::CONST as i32);
+                jne  call;
+                // The one value, sign-extended in bits 32..63.
+                sarq R(t), 32;
+                cmpq R(t), R(r);
+                jeq  covered;
             call:
                 popq R(t);
                 lea  rsp, [rsp - 16];

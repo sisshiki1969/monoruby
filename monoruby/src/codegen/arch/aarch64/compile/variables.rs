@@ -169,7 +169,12 @@ impl Codegen {
                 self.a64_guard_class(src, CachedClass::from_class(class), &cold);
             }
         }
+        use crate::ivar_ty::IvarTy;
         let stub = self.ivar_ty_observe.clone();
+        let non_nil = self.jit.label();
+        let not_fixnum = self.jit.label();
+        let not_bool = self.jit.label();
+        let not_class = self.jit.label();
         // The state may have widened since this was compiled (x86:
         // `emit_ivar_ty_check`): accept the value if the live state word
         // covers it.
@@ -178,13 +183,61 @@ impl Codegen {
             cold:
             mov x9, (state);
             ldr x9, [x9];
-            cmp x9, #(crate::ivar_ty::IvarTy::TOP.get() as u32);
+            cmp x9, #(IvarTy::TOP.get() as u32);
         );
         self.jit.bcond_label(monoasm::Cond::Eq, &ok);
         monoasm_arm64!(&mut self.jit, cmp x(r), #(NIL_VALUE as u32););
-        self.jit.bcond_label(monoasm::Cond::Ne, &call);
+        self.jit.bcond_label(monoasm::Cond::Ne, &non_nil);
         monoasm_arm64!(&mut self.jit,
             tbnz x9, #(3), ok;  // IvarTy::NIL_BIT
+            b call;
+            non_nil:
+            // The kind tag (bits 0..2).
+            mov x10, (0b111);
+            and x10, x9, x10;
+            cmp x10, #(IvarTy::FIXNUM as u32);
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, &not_fixnum);
+        monoasm_arm64!(&mut self.jit,
+            tbnz x(r), #(0), ok;
+            b call;
+            not_fixnum:
+            cmp x10, #(IvarTy::BOOL as u32);
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, &not_bool);
+        monoasm_arm64!(&mut self.jit, cmp x(r), #(TRUE_VALUE as u32););
+        self.jit.bcond_label(monoasm::Cond::Eq, &ok);
+        monoasm_arm64!(&mut self.jit, cmp x(r), #(FALSE_VALUE as u32););
+        self.jit.bcond_label(monoasm::Cond::Eq, &ok);
+        monoasm_arm64!(&mut self.jit,
+            b call;
+            not_bool:
+            cmp x10, #(IvarTy::CLASS as u32);
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, &not_class);
+        // A heap object of the state's class (bits 32..63).
+        monoasm_arm64!(&mut self.jit,
+            mov x10, (0b111);
+            and x10, x(r), x10;
+            cbnz x10, call;
+            ldr w10, [x(r), #(RVALUE_OFFSET_CLASS as u32)];
+            asr x9, x9, #(32);
+            cmp x9, x10;
+        );
+        self.jit.bcond_label(monoasm::Cond::Eq, &ok);
+        monoasm_arm64!(&mut self.jit,
+            b call;
+            not_class:
+            cmp x10, #(IvarTy::CONST as u32);
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, &call);
+        // The one value, sign-extended in bits 32..63.
+        monoasm_arm64!(&mut self.jit,
+            asr x9, x9, #(32);
+            cmp x9, x(r);
+        );
+        self.jit.bcond_label(monoasm::Cond::Eq, &ok);
+        monoasm_arm64!(&mut self.jit,
             call:
             mov x9, x(obj);
             mov x10, x(r);
