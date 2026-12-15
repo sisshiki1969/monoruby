@@ -96,6 +96,10 @@ pub(crate) struct ExtState {
     /// Names this interpreter's C-API extension mappings; see
     /// `CAPI_INSTANCES`.
     owner: CapiOwner,
+    /// The extensions whose `Init_` is running, innermost last. A constant
+    /// an `Init_` defines is located at `[<its path>, 0]`, as CRuby's
+    /// `load_ext` frame locates it (`Module#const_source_location`).
+    loading: Vec<std::path::PathBuf>,
 }
 
 /// Identifies one interpreter's C-API extension instances.
@@ -645,6 +649,24 @@ fn init_symbol(path: &Path) -> String {
 
 /// `dlopen` the extension at `path` and run its `Init_`.
 pub(crate) fn load_extension(vm: &mut Executor, globals: &mut Globals, path: &Path) -> Result<()> {
+    globals.ext.loading.push(path.to_path_buf());
+    let res = load_extension_inner(vm, globals, path);
+    globals.ext.loading.pop();
+    res
+}
+
+/// Record the location of the constant `name` of `outer` that an
+/// extension has just defined: the extension's path and line 0 while its
+/// `Init_` runs. Outside one nothing is recorded, and
+/// `const_source_location` answers `[]`.
+fn record_ext_constant(globals: &mut Globals, outer: ClassId, name: IdentId) {
+    if let Some(path) = globals.ext.loading.last() {
+        let file = path.to_string_lossy().into_owned();
+        globals.store[outer].record_constant_location(name, file, 0);
+    }
+}
+
+fn load_extension_inner(vm: &mut Executor, globals: &mut Globals, path: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| MonorubyErr::loaderr("extension path contains NUL", path.to_path_buf()))?;
@@ -1679,6 +1701,7 @@ unsafe extern "C" fn mr_define_class(
     } else {
         globals.store.define_class(name, superclass, outer)
     };
+    record_ext_constant(globals, outer, name_id);
     module.as_val().id()
 }
 
@@ -1701,11 +1724,9 @@ unsafe extern "C" fn mr_define_module(
         set_err(vm, MonorubyErr::typeerr(format!("{name} is not a module")));
         return MR_UNDEF;
     }
-    globals
-        .store
-        .define_module_with_identid(name_id, outer)
-        .as_val()
-        .id()
+    let module = globals.store.define_module_with_identid(name_id, outer);
+    record_ext_constant(globals, outer, name_id);
+    module.as_val().id()
 }
 
 unsafe extern "C" fn mr_define_method(
@@ -1818,7 +1839,9 @@ unsafe extern "C" fn mr_const_set(
         return;
     };
     let Some(v) = val(v) else { return };
-    globals.set_constant(outer, IdentId::get_id(name), v);
+    let name = IdentId::get_id(name);
+    globals.set_constant(outer, name, v);
+    record_ext_constant(globals, outer, name);
 }
 
 // ---- values ----------------------------------------------------------

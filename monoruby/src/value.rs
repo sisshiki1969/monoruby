@@ -2034,13 +2034,16 @@ impl Value {
         RValue::new_unbound_method(func_id, owner).pack()
     }
 
+    /// `klass` is the class the method was taken from; see
+    /// `UMethodInner::klass`.
     pub fn new_unbound_method_named(
         func_id: FuncId,
         owner: ClassId,
         lookup_name: IdentId,
         original_name: IdentId,
+        klass: ClassId,
     ) -> Self {
-        RValue::new_unbound_method_named(func_id, owner, lookup_name, original_name).pack()
+        RValue::new_unbound_method_named(func_id, owner, lookup_name, original_name, klass).pack()
     }
 
     pub fn new_unbound_method_missing_proxy(

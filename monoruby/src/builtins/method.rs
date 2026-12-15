@@ -678,10 +678,17 @@ fn resolve_super_entry(
     func_name: IdentId,
     cur_func_id: FuncId,
 ) -> Option<(FuncId, ClassId, IdentId)> {
+    // A class something was prepended to keeps its methods at its origin
+    // (an iclass of the same id further down the chain), which is where
+    // method lookup finds them; its head is skipped, as `search_method`
+    // skips it, or a method of the prepended module would find the class's
+    // own as its super from the head, ahead of the module (#2515).
     let mut chain = vec![];
     let mut node = Some(store[start_class].get_module());
     while let Some(n) = node {
-        chain.push(n.id());
+        if !n.has_origin() {
+            chain.push(n.id());
+        }
         node = n.superclass();
     }
     // Deepest node whose own entry resolves to *this* func (covers the
@@ -766,6 +773,7 @@ fn unbind(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
         method.owner(),
         method.lookup_name(&globals.store),
         method.original_name(&globals.store),
+        method.receiver().class(),
     ))
 }
 
@@ -816,14 +824,17 @@ fn usuper_method(
     if method.method_missing_name().is_some() {
         return Ok(Value::nil());
     }
-    let owner = method.owner();
+    // The search goes on from where the method sits among the ancestors
+    // of the class it was taken from, not from its owner: a method of a
+    // prepended or included module overrides the class's own (#2515).
+    let klass = method.klass();
     let Some(name) = globals.store[method.func_id()].name() else {
         return Ok(Value::nil());
     };
     let lookup = method.lookup_name(&globals.store);
-    match resolve_super_entry(&globals.store, owner, name, method.func_id()) {
+    match resolve_super_entry(&globals.store, klass, name, method.func_id()) {
         Some((func_id, sup_owner, original)) => Ok(Value::new_unbound_method_named(
-            func_id, sup_owner, lookup, original,
+            func_id, sup_owner, lookup, original, klass,
         )),
         None => Ok(Value::nil()),
     }

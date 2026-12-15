@@ -554,6 +554,7 @@ impl ObjKind {
         owner: ClassId,
         lookup_name: IdentId,
         original_name: IdentId,
+        klass: ClassId,
     ) -> Self {
         Self {
             umethod: ManuallyDrop::new(UMethodInner::new_named(
@@ -561,6 +562,7 @@ impl ObjKind {
                 owner,
                 lookup_name,
                 original_name,
+                klass,
             )),
         }
     }
@@ -2610,10 +2612,11 @@ impl RValue {
         owner: ClassId,
         lookup_name: IdentId,
         original_name: IdentId,
+        klass: ClassId,
     ) -> Self {
         RValue {
             header: Header::new(UMETHOD_CLASS, ObjTy::UMETHOD),
-            kind: ObjKind::unbound_method_named(func_id, owner, lookup_name, original_name),
+            kind: ObjKind::unbound_method_named(func_id, owner, lookup_name, original_name, klass),
             var_table: None,
         }
     }

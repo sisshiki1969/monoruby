@@ -89,3 +89,10 @@ p H.nogvl(100000)
 t = 0
 3000.times { |i| t += H.add(i, 1) }
 p t
+# Constants an `Init_` defines are located at the extension's path, line 0
+# (#2518); core constants have no location.
+p [[Object, :CapiHello], [H, :VERSION], [H, :Error]].map { |m, c|
+  file, line = m.const_source_location(c)
+  [File.basename(file, ".*"), line]
+}
+p Object.const_source_location(:String)

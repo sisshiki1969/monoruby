@@ -552,7 +552,7 @@ Ruby `Thread` 1 つにカーネルスレッド 1 つを割り当てる。
    `CURRENT` にし、`poll_flag::adopt` でポールワードを共有し、非同期シグナルを
    `pthread_sigmask` でブロック(→ プロセス向けシグナルはカーネルが main に配る)。
    GVL を取り、`Executor::invoke_proc` で本体ブロックを **自分のカーネルスタック上で**
-   実行(`init_stack_limit` で main と同じ 1 MiB 予算、`enter_root_svar_scope`)。
+   実行(`init_stack_limit` で main と同じ 3 MiB 予算(ネイティブスタックの底から 1 MiB は残す)、`enter_root_svar_scope`)。
 3. 終了: 終了フック(§3)→ `set_terminated` → `finalize`(結果 / 例外の記録、joiner の
    起床、registry からの除去、report_on_exception のキュー、main への転送)。
    その後は Thread オブジェクトに触らず GVL を `release` → `unregister` →

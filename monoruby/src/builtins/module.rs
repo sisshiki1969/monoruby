@@ -3279,6 +3279,7 @@ fn instance_method(
         owner,
         method_name,
         original_name,
+        klass.id(),
     ))
 }
 
@@ -3316,6 +3317,7 @@ fn public_instance_method(
         owner,
         method_name,
         original_name,
+        klass.id(),
     ))
 }
 

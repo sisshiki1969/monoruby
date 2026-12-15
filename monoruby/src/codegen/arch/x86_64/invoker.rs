@@ -3,17 +3,6 @@ use crate::codegen::runtime::{PROCDATA_FUNCID, PROCDATA_OUTER};
 use monoasm_macro::monoasm;
 
 impl JitModule {
-    pub(in crate::codegen) fn init_stack_limit(&mut self) -> extern "C" fn(&mut Executor) -> *const u8 {
-        let codeptr = self.jit.get_current_address();
-        monoasm! { &mut self.jit,
-            movq rax, rsp;
-            subq rax, (MAIN_STACK_SIZE);
-            movq [rdi + (EXECUTOR_STACK_LIMIT)], rax;
-            ret;
-        }
-        unsafe { std::mem::transmute(codeptr.as_ptr()) }
-    }
-
     ///
     /// The method invoker.
     ///

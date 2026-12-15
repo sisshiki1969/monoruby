@@ -1134,10 +1134,6 @@ pub struct Codegen {
     ///
     get_class: DestLabel,
 
-    ///
-    /// Initialize stack bottom.
-    ///
-    pub(crate) init_stack_limit: extern "C" fn(&mut Executor) -> *const u8,
     pub(crate) method_invoker: MethodInvoker,
     /// The method invoker an operator's generic helper calls through —
     /// see `Executor::at_site`.
@@ -1670,7 +1666,6 @@ impl Codegen {
             jit.get_label_address(&jit.jit_const_version).as_ptr() as *mut u64;
         let entry_panic = jit.entry_panic.clone();
         let get_class = jit.get_class();
-        let init_stack_limit = jit.init_stack_limit();
         let invokers_start = jit.get_current_address();
         let method_invoker = jit.method_invoker(false);
         let method_invoker_at_site = jit.method_invoker(true);
@@ -1734,7 +1729,6 @@ impl Codegen {
             #[cfg(target_arch = "x86_64")]
             div_by_zero: entry_panic.clone(),
             get_class,
-            init_stack_limit,
             method_invoker,
             method_invoker_at_site,
             block_invoker,
@@ -2636,7 +2630,7 @@ fn warn_chilled_ivar_set(vm: &mut Executor, globals: &mut Globals, mut base: Val
 }
 
 extern "C" fn stack_overflow(executor: &mut Executor) -> Option<Value> {
-    executor.set_error(MonorubyErr::runtimeerr("StackOverflow"));
+    executor.set_error(MonorubyErr::system_stack_error());
     None
 }
 

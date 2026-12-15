@@ -786,3 +786,22 @@ fn exception_eq_survives_collection_in_backtrace() {
             "##,
     );
 }
+
+#[test]
+fn stack_overflow_is_system_stack_error() {
+    // Running out of Ruby stack raises CRuby's SystemStackError (#2516).
+    run_test_once(
+        r##"
+        def f(n) = 1 + f(n + 1)
+        r = []
+        begin
+          f(0)
+        rescue SystemStackError => e
+          r << e.class << e.message << SystemStackError.ancestors.take(3)
+        end
+        r << (begin; f(0); rescue => e; :standard_error; rescue Exception => e; e.class; end)
+        r << Fiber.new { begin; f(0); rescue SystemStackError => e; e.message; end }.resume
+        r
+        "##,
+    );
+}

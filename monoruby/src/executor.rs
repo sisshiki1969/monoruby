@@ -921,19 +921,28 @@ impl Executor {
     }
 
     ///
-    /// Set stack limit to (rsp - MAIN_STACK_SIZE) for the primary context
-    /// running on the host thread's native stack.
+    /// Set the stack limit of the primary context, which runs on the host
+    /// thread's native stack: `MAIN_STACK_SIZE` below the current stack
+    /// pointer, but no closer than `NATIVE_STACK_HEADROOM` to the bottom
+    /// of the native stack, so that a thread with a small stack (a test
+    /// harness worker) still overflows into a `SystemStackError` rather
+    /// than into its guard page.
     ///
-    pub fn init_stack_limit(&mut self, globals: &Globals) {
-        let invoker = globals.invokers.init_stack_limit;
-        invoker(self);
+    pub fn init_stack_limit(&mut self, _globals: &Globals) {
+        let marker = 0u8;
+        let sp = std::hint::black_box(&marker) as *const u8 as usize;
+        let mut limit = sp.saturating_sub(MAIN_STACK_SIZE);
+        if let Some(bottom) = native_stack_bottom() {
+            limit = limit.max(bottom.saturating_add(NATIVE_STACK_HEADROOM));
+        }
+        self.stack_limit = limit;
     }
 
     ///
     /// Set stack limit to (*rsp* - FIBER_STACK_BUDGET). Used for fiber
     /// contexts, whose 256 KiB stack allocations bound the
     /// budget; the primary context gets the much larger MAIN_STACK_SIZE
-    /// via the `init_stack_limit` invoker.
+    /// via `init_stack_limit`.
     ///
     pub fn set_stack_limit(&mut self, rsp: *mut u8) {
         // SAFETY: rsp is a valid stack pointer, and subtracting FIBER_STACK_BUDGET
@@ -1160,6 +1169,42 @@ impl Executor {
 ///
 /// Interned name of the `TOPLEVEL_BINDING` constant.
 ///
+/// The lowest address of the calling thread's native stack, when the
+/// platform tells it. For the process's main thread this follows
+/// `ulimit -s`.
+fn native_stack_bottom() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+        // SAFETY: `pthread_getattr_np` initializes `attr` when it returns 0,
+        // and it is destroyed once read.
+        unsafe {
+            if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let mut addr = std::ptr::null_mut();
+            let mut size = 0;
+            let r = libc::pthread_attr_getstack(attr.as_ptr(), &mut addr, &mut size);
+            libc::pthread_attr_destroy(attr.as_mut_ptr());
+            (r == 0 && !addr.is_null()).then_some(addr as usize)
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: plain queries about the calling thread.
+        unsafe {
+            let this = libc::pthread_self();
+            let top = libc::pthread_get_stackaddr_np(this) as usize;
+            let size = libc::pthread_get_stacksize_np(this);
+            top.checked_sub(size)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 fn toplevel_binding_id() -> IdentId {
     IdentId::get_id("TOPLEVEL_BINDING")
 }
