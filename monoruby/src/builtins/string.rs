@@ -6893,13 +6893,22 @@ fn string_index(
     arg0_: Value,
     arg1_: Option<Value>,
 ) -> Result<Value> {
-    let arg0 = index_pattern(vm, globals, arg0_)?;
+    let self_ = lfp.self_val();
+    // `rb_str_index_m`: the offset is converted and range-checked first;
+    // one out of range answers nil (clearing `$~` for a Regexp) before
+    // the pattern is converted (`to_str`) or its encoding checked
+    // against the receiver's (#2527).
     let char_pos = if let Some(arg1) = arg1_ {
-        arg1.num2long(vm, globals)?
+        let slen = self_.as_rstring_inner().char_length() as i64;
+        let pos = arg1.num2long(vm, globals)?;
+        if if pos < 0 { pos + slen < 0 } else { pos > slen } {
+            return Ok(clear_backref_for_regexp(vm, arg0_));
+        }
+        pos
     } else {
         0
     };
-    let self_ = lfp.self_val();
+    let arg0 = index_pattern(vm, globals, arg0_)?;
     let given = self_.is_rstring().unwrap();
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_);
@@ -6990,7 +6999,6 @@ fn byteindex(
     let given = self_.is_rstring().unwrap();
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_);
-    check_pattern_encoding_compat(&given, arg0, globals)?;
     let haystack = given.as_bytes();
     let byte_offset = if let Some(offset) = offset {
         if offset < 0 {
@@ -7013,6 +7021,8 @@ fn byteindex(
         // Same for an offset past the end of the string.
         return Ok(clear_backref_for_regexp(vm, arg0));
     }
+    // Only an offset in range reaches the encoding check (#2527).
+    check_pattern_encoding_compat(&given, arg0, globals)?;
 
     // String needle: plain byte search (CRuby's `rb_memsearch`).
     // Never enters the regex engine, so `$~` is untouched (CRuby only
@@ -7108,7 +7118,6 @@ fn byterindex(
     let given = self_.is_rstring().unwrap();
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_);
-    check_pattern_encoding_compat(&given, arg0, globals)?;
     let haystack = given.as_bytes();
     let bytesize = haystack.len();
 
@@ -7134,6 +7143,8 @@ fn byterindex(
     } else {
         slen
     };
+    // Only an offset in range reaches the encoding check (#2527).
+    check_pattern_encoding_compat(&given, arg0, globals)?;
     if byte_offset > bytesize {
         // The receiver shrank under the offset's `to_int`: a Regexp
         // search from past the end fails (`rb_reg_search`), a String one
@@ -7369,8 +7380,21 @@ fn string_rindex(
     arg0_: Value,
     arg1_: Option<Value>,
 ) -> Result<Value> {
-    let arg0 = index_pattern(vm, globals, arg0_)?;
     let self_ = lfp.self_val();
+    // `rb_str_rindex_m`: the offset is converted first, and one that
+    // wraps past the start answers nil (clearing `$~` for a Regexp)
+    // before the pattern is converted or its encoding checked (#2527).
+    let pos_arg = if let Some(arg1) = arg1_ {
+        let slen = self_.as_rstring_inner().char_length() as i64;
+        let pos = arg1.num2long(vm, globals)?;
+        if pos < 0 && pos + slen < 0 {
+            return Ok(clear_backref_for_regexp(vm, arg0_));
+        }
+        Some(pos)
+    } else {
+        None
+    };
+    let arg0 = index_pattern(vm, globals, arg0_)?;
     let given = self_.is_rstring().unwrap();
     // Enable zero-copy $~ haystack snapshots (CoW).
     vm.set_match_haystack(self_);
@@ -7386,7 +7410,7 @@ fn string_rindex(
     // `rmatch_indices` instead — one reverse two-way scan, no
     // regex engine in the loop.
     if arg0.is_rstring_inner().is_some() {
-        return string_rindex_string(vm, globals, &given, arg0, arg1_);
+        return string_rindex_string(&given, arg0, pos_arg);
     }
 
     check_pattern_encoding_compat(&given, arg0, globals)?;
@@ -7399,8 +7423,7 @@ fn string_rindex(
     let char_len = bounds.len();
     let len = subject.len();
 
-    let max_char_pos = if let Some(arg1) = arg1_ {
-        let pos = arg1.num2long(vm, globals)?;
+    let max_char_pos = if let Some(pos) = pos_arg {
         match given.conv_char_index2(pos) {
             Some(pos) => pos,
             // As in `byteindex`: the offset wrapped past the start, and
@@ -7685,26 +7708,17 @@ fn substring_char_index_rev_multibyte(
     }
 }
 
-fn string_rindex_string(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    given: &RString,
-    needle_val: Value,
-    pos_arg: Option<Value>,
-) -> Result<Value> {
+fn string_rindex_string(given: &RString, needle_val: Value, pos_arg: Option<i64>) -> Result<Value> {
     let char_len = given.char_length();
 
     // Resolve `pos`. CRuby clamps a positive overflow down to char_len
     // (so `"abc".rindex("a", 100)` works) and returns nil when the
     // negative offset wraps past the start of the string.
     let max_char_pos = match pos_arg {
-        Some(p) => {
-            let n = p.num2long(vm, globals)?;
-            match given.conv_char_index2(n) {
-                Some(pos) => pos.min(char_len),
-                None => return Ok(Value::nil()),
-            }
-        }
+        Some(n) => match given.conv_char_index2(n) {
+            Some(pos) => pos.min(char_len),
+            None => return Ok(Value::nil()),
+        },
         None => char_len,
     };
 

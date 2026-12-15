@@ -296,6 +296,7 @@ mod step_non_numeric;
 mod string_bytes;
 mod string_concat;
 mod string_eval_cref;
+mod string_index_offset_checks;
 mod string_literal_inline;
 mod string_search_fast_path;
 mod string_utf8_char_offset;
