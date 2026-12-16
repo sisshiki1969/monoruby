@@ -109,6 +109,11 @@ impl Store {
         if let Some(id) = self.classes[class_id].get_ivarid(name)
             && let Some(val) = rval.remove_ivar_by_ivarid(id)
         {
+            // The slot now reads nil, which the slot's type state must
+            // cover: compiled code that loads a slot it has proven set
+            // without checking it again (`Invariants::self_ivars_set`)
+            // relies on the state having no nil in it, and this poisons it.
+            crate::ivar_ty::observe(class_id, id, Value::nil());
             self.record_ivar_order(base, name, id);
             return Ok(val);
         }

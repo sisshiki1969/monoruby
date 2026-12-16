@@ -767,3 +767,266 @@ fn ivar_fold_widened_one_slot_per_round() {
         "#,
     );
 }
+
+// A slot of `self` that a load has checked or a store has written is set
+// for the rest of the frame (`Invariants::self_ivars_set`): later loads
+// skip the unset check. Only `remove_instance_variable` can unset it
+// again, which records `nil` into the slot's state and so poisons the
+// units that skipped the check.
+#[test]
+fn ivar_set_proof_removed_by_callee() {
+    run_test_once(
+        r#"
+        class C
+          def initialize; @a = 1; @b = 2; end
+          def zap = remove_instance_variable(:@a)
+          def run(n)
+            s = []
+            i = 0
+            while i < n
+              s << @a
+              zap if i == 450
+              s << @a
+              s << @b + @b
+              i += 1
+            end
+            [s.compact.sum, s.count(nil)]
+          end
+        end
+        [C.new.run(1000), C.new.run(1000)]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_set_proof_from_a_store() {
+    run_test_once(
+        r#"
+        class S
+          attr_reader :n
+          def initialize; @n = 0; @m = 0; end
+          def drop! = remove_instance_variable(:@n)
+          def run(i)
+            @n = i
+            @m = i * 2
+            drop! if i == 350
+            [@n, n, @m + @m]
+          end
+        end
+        s = S.new
+        r = []
+        400.times { |i| r << s.run(i) }
+        [r[349], r[350], r[399], r.size]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_set_proof_attr_reader_on_self() {
+    run_test_once(
+        r#"
+        class W
+          attr_reader :w, :h
+          def initialize(w); @w = w; @h = 3; end
+          def drop! = remove_instance_variable(:@w)
+          def area(i)
+            a = w * h
+            drop! if i == 300
+            [a, w, h * h]
+          end
+        end
+        r = []
+        400.times { |i| r << W.new(i).area(i) }
+        [r[299], r[300], r[399]]
+        "#,
+    );
+}
+
+// A check on one side of a branch proves nothing after the join.
+#[test]
+fn ivar_set_proof_not_joined_from_one_branch() {
+    run_test_once(
+        r#"
+        class B
+          def initialize(set); @pad = 0; @a = 7 if set; end
+          def f(c)
+            x = c ? @a : 0
+            [x, @a]
+          end
+        end
+        set = B.new(true)
+        r = nil
+        400.times { |i| r = set.f(i.odd?) }
+        [r, B.new(false).f(false), B.new(true).f(false)]
+        "#,
+    );
+}
+
+#[test]
+fn ivar_set_proof_removed_by_another_thread() {
+    run_test_once(
+        r#"
+        class R
+          def initialize; @x = 1; @go = true; end
+          def stop! = remove_instance_variable(:@x)
+          def spin
+            i = 0
+            s = 0
+            while i < 500_000_000
+              break unless @x
+              s += @x + @x
+              i += 1
+            end
+            [i < 500_000_000, s == 2 * i, @x]
+          end
+        end
+        r = R.new
+        t = Thread.new { sleep 0.05; r.stop! }
+        v = r.spin
+        t.join
+        v
+        "#,
+    );
+}
+
+// The removal is on the hot path: the call is compiled, not a cold branch
+// that deoptimizes anyway.
+#[test]
+fn ivar_set_proof_removed_on_a_hot_path() {
+    run_test_once(
+        r#"
+        class T
+          attr_reader :b
+          def initialize; @a = 1; @b = 0; end
+          def cut(i)
+            remove_instance_variable(:@a) if i % 2 == 0
+            remove_instance_variable(:@b) if i % 3 == 0
+          end
+          def run(i)
+            x = @a
+            u = b
+            cut(i)
+            y = @a
+            v = b
+            @a = 1
+            @b = i
+            [x, y, u, v]
+          end
+        end
+        t = T.new
+        r = []
+        400.times { |i| r << t.run(i) }
+        [r[396], r[397], r[398], r[399], r.count { |x| x[1].nil? }, r.count { |x| x[3].nil? }]
+        "#,
+    );
+}
+
+// What a frameless callee proved is about its own `self`.
+#[test]
+fn ivar_set_proof_not_taken_from_a_callee() {
+    run_test_once(
+        r#"
+        class Q
+          def initialize(s); @pad = 0; @a = 5 if s; end
+          def get = @a
+          def f(o)
+            x = o.get
+            [x, @a]
+          end
+        end
+        full = Q.new(true)
+        r = nil
+        400.times { r = full.f(full) }
+        [r, Q.new(false).f(full), full.f(Q.new(true))]
+        "#,
+    );
+}
+
+// A method called on `self` starts from what its caller proved set, and
+// hands back what it proved.
+#[test]
+fn ivar_set_proof_into_a_self_call() {
+    run_test_once(
+        r#"
+        class U
+          def initialize; @a = 1; @pad = 0; end
+          def get = @a
+          def put(v) = (@b = v)
+          def cut(i)
+            remove_instance_variable(:@a) if i % 4 == 0
+            remove_instance_variable(:@b) if i % 5 == 0
+          end
+          def run(i)
+            x = @a
+            put(i)
+            cut(i)
+            y = get
+            z = @b
+            @a = 1
+            @b = 0
+            [x, y, z]
+          end
+        end
+        u = U.new
+        r = []
+        400.times { |i| r << u.run(i) }
+        [r[396], r[397], r[399], r[400 - 5], r.count { |x| x[1].nil? }, r.count { |x| x[2].nil? }]
+        "#,
+    );
+}
+
+// ... but only on `self`: another receiver of the same class is another
+// object.
+#[test]
+fn ivar_set_proof_not_given_to_another_receiver() {
+    run_test_once(
+        r#"
+        class V
+          def initialize(s); @pad = 0; @a = 5 if s; end
+          def get = @a
+          def f(o)
+            x = @a
+            [x, o.get]
+          end
+        end
+        full = V.new(true)
+        r = nil
+        400.times { r = full.f(full) }
+        [r, full.f(V.new(false)), V.new(true).f(V.new(false))]
+        "#,
+    );
+}
+
+// An inlined block's `self` is the frame that wrote it, not the method
+// that yields to it.
+#[test]
+fn ivar_set_proof_into_a_block() {
+    run_test_once(
+        r#"
+        class Y
+          def initialize(s); @pad = 0; @a = 5 if s; end
+          def each2
+            x = @a
+            [x, yield]
+          end
+          def f(o)
+            o.each2 { @a }
+          end
+        end
+        class Z
+          def initialize; @pad = 0; @a = 5; end
+          def g(i)
+            x = @a
+            r = [1, 2].map { |v| remove_instance_variable(:@a) if v == 2 && i % 3 == 0; @a }
+            @a = 5
+            [x, r]
+          end
+        end
+        full = Y.new(true)
+        z = Z.new
+        r = []
+        400.times { |i| r << full.f(full) << z.g(i) }
+        [r[-1], r[-2], r[-4], Y.new(false).f(full), Y.new(true).f(Y.new(false))]
+        "#,
+    );
+}

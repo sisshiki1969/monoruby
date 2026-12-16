@@ -649,6 +649,20 @@ pub(super) struct JitStackFrame {
     given_symbol: Option<IdentId>,
 
     ///
+    /// Whether this (method) frame's `self` is its caller's: a specialized
+    /// method body called on `self` from a frame of the same class. Its
+    /// entry then starts from the caller's proven-set ivar slots, and its
+    /// return hands its own back (`Invariants::self_ivars_set`).
+    ///
+    same_self: bool,
+    ///
+    /// Whether this frame is a block whose `self` is its lexical parent's
+    /// (any inlined block but a `define_method` body): its entry starts
+    /// from the parent's proven-set ivar slots.
+    ///
+    block_self: bool,
+
+    ///
     /// Whether this function is a method, a class definition, or a top-level.
     ///
     is_not_block: bool,
@@ -908,6 +922,14 @@ impl JitStackFrame {
         self.given_symbol = symbol;
     }
 
+    pub(super) fn set_same_self(&mut self) {
+        self.same_self = true;
+    }
+
+    pub(super) fn set_block_self(&mut self) {
+        self.block_self = true;
+    }
+
     pub(super) fn new(
         store: &Store,
         jit_type: JitType,
@@ -969,6 +991,8 @@ impl JitStackFrame {
             abstract_state,
             refinements,
             given_symbol: None,
+            same_self: false,
+            block_self: false,
             is_not_block,
             cfg: FrameCfg::default(),
             spill_home_watermark: 0,
@@ -1001,6 +1025,8 @@ impl JitStackFrame {
             abstract_state: self.abstract_state.clone(),
             refinements: self.refinements,
             given_symbol: self.given_symbol,
+            same_self: self.same_self,
+            block_self: self.block_self,
             is_not_block: self.is_not_block,
             cfg: FrameCfg::default(),
             // Analysis walks allocate home ids too; starting from the
@@ -2628,6 +2654,22 @@ impl<'a> JitContext<'a> {
         self.stack_frame.last().unwrap().outer
     }
 
+    ///
+    /// The chain-relative distance to the frame whose `self` the current
+    /// frame's is, when it is another frame's of the chain: the caller
+    /// for a method called on `self`, the lexical parent for a block.
+    ///
+    pub(super) fn current_frame_self_source(&self) -> Option<usize> {
+        let frame = self.stack_frame.last().unwrap();
+        if frame.same_self {
+            Some(1)
+        } else if frame.block_self {
+            frame.outer
+        } else {
+            None
+        }
+    }
+
     fn current_method_frame(&self) -> Option<(&JitStackFrame, usize)> {
         let mut i = self.stack_frame.len() - 1;
         loop {
@@ -3225,6 +3267,10 @@ impl<'a> JitContext<'a> {
             specialized_id: _,
             callid: _,
             given_symbol: _,
+            // Set from the call site that entered the frame (its receiver
+            // slot and classes), which the chain names.
+            same_self: _,
+            block_self: _,
             // A function of the frame's iseq, which the chain names: the
             // store does not change under a compilation.
             refinements: _,

@@ -2295,11 +2295,14 @@ impl<'a> JitContext<'a> {
                 ty if ty.is_nil_only() => true,
                 ty => is_object_ty && ivarid.is_inline() && ty.const_value().is_some(),
             };
+            // The receiver is this frame's `self`: a slot proven set needs
+            // no unset check (`Invariants::self_ivars_set`).
+            let on_self = recv == SlotId::self_();
             if dst.is_some()
                 && foldable
                 && let Some(v) = self.ivar_const(state, ir, recv_class.id(), ivarid)
             {
-                if !v.is_nil() {
+                if !v.is_nil() && !(on_self && state.self_ivar_set(ivarid)) {
                     // rdi still holds the receiver (a class-version
                     // re-check above clobbers rax only).
                     let deopt = ir.new_deopt(state);
@@ -2314,6 +2317,9 @@ impl<'a> JitContext<'a> {
                         self_obj: false,
                         deopt,
                     });
+                    if on_self {
+                        state.set_self_ivar_set(ivarid);
+                    }
                 }
                 state.def_C(dst, v);
                 self.restore_unfrozen(dst);
@@ -2327,14 +2333,13 @@ impl<'a> JitContext<'a> {
                 };
                 // The type check above may have re-guarded the class
                 // version (rax only); rdi still holds the receiver.
-                let unset_deopt = match typed {
-                    Some((_, true)) => Some(ir.new_deopt(state)),
-                    _ => None,
-                };
+                let non_nil = matches!(typed, Some((_, true)));
+                let proven = non_nil && on_self && state.self_ivar_set(ivarid);
+                let unset_deopt = (non_nil && !proven).then(|| ir.new_deopt(state));
                 ir.push(AsmInst::LoadIVarInline {
                     ivarid,
                     dst: GP::R15,
-                    nil_if_unset: unset_deopt.is_none(),
+                    nil_if_unset: !non_nil,
                 });
                 if let Some(deopt) = unset_deopt {
                     ir.push(AsmInst::IvarUnset {
@@ -2343,6 +2348,9 @@ impl<'a> JitContext<'a> {
                         self_obj: false,
                         deopt,
                     });
+                    if on_self {
+                        state.set_self_ivar_set(ivarid);
+                    }
                 }
                 if let Some((g, _)) = typed {
                     state.def_reg2acc_guarded(ir, GP::R15, dst, g);
@@ -2427,6 +2435,9 @@ impl<'a> JitContext<'a> {
         self.restore_unfrozen(dst);
         if dst != Some(recv) && (unfrozen || !hidden) {
             self.prove_unfrozen(recv);
+        }
+        if recv == SlotId::self_() {
+            state.set_self_ivar_set(ivarid);
         }
         CompileResult::Continue
     }
@@ -3425,11 +3436,16 @@ impl<'a> JitContext<'a> {
         frame.set_given_symbol(self.pending_given_symbol.take());
         // A method body only: a block's `self` is its defining frame's,
         // whatever the yielding site's receiver slot says.
-        frame.asm_info.self_is_callers = frameless
-            && outer.is_none()
+        let same_self = outer.is_none()
             && !bmethod
             && self.store[callid].recv == SlotId::self_()
             && self.self_class() == self_class;
+        frame.asm_info.self_is_callers = frameless && same_self;
+        if same_self {
+            frame.set_same_self();
+        } else if outer.is_some() && !bmethod {
+            frame.set_block_self();
+        }
         if bmethod {
             // A define_method proc-method body: semantically a METHOD
             // frame even though its iseq is a block — `return` targets
@@ -3500,6 +3516,9 @@ impl<'a> JitContext<'a> {
         let return_state = return_state.map(|mut s| {
             if self.store[iseq_id].has_exception_handler() {
                 s.taint_for_unmodeled_rescue();
+            }
+            if same_self {
+                s.set_same_self();
             }
             s
         });
