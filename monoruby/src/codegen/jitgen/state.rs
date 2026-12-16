@@ -126,6 +126,13 @@ impl AbstractState {
         let mut frames = chain;
         let mut current = AbstractFrame::new(jitctx);
         current.set_lexical_outer(jitctx.current_frame_lexical_outer());
+        // A method called on the caller's own `self`, or a block: what the
+        // frame with the same `self` proved set is set here too.
+        if let Some(distance) = jitctx.current_frame_self_source()
+            && let Some(level) = frames.len().checked_sub(distance)
+        {
+            current.invariants.self_ivars_set = frames[level].invariants.self_ivars_set;
+        }
         frames.push(FrameRef::new(current));
         AbstractState { frames }
     }
@@ -1048,6 +1055,21 @@ impl AbstractFrame {
         self.invariants.ivar_ty_guard = false;
     }
 
+    /// Is `self`'s ivar slot *ivarid* proven set here? (See
+    /// `Invariants::self_ivars_set`.)
+    pub(super) fn self_ivar_set(&self, ivarid: IvarId) -> bool {
+        let i = ivarid.get();
+        i < 64 && self.invariants.self_ivars_set & (1 << i) != 0
+    }
+
+    /// `self`'s ivar slot *ivarid* is set from here on.
+    pub(super) fn set_self_ivar_set(&mut self, ivarid: IvarId) {
+        let i = ivarid.get();
+        if i < 64 {
+            self.invariants.self_ivars_set |= 1 << i;
+        }
+    }
+
     /// The loop head is entered with the class version checked: every
     /// forward entry checks it in its bridge (`JitContext::incoming_context`)
     /// and the back edge arrives with it checked whatever the head had.
@@ -1089,6 +1111,7 @@ impl AbstractFrame {
         ReturnState {
             ret,
             invariants: self.invariants.clone(),
+            same_self: false,
         }
     }
 
@@ -1100,6 +1123,7 @@ impl AbstractFrame {
         ReturnState {
             ret: ReturnValue::from_guarded(Guarded::from_class(src.class_id())),
             invariants: self.invariants.clone(),
+            same_self: false,
         }
     }
 
@@ -1108,6 +1132,7 @@ impl AbstractFrame {
         ReturnState {
             ret: ReturnValue::Value,
             invariants: self.invariants.clone(),
+            same_self: false,
         }
     }
 
@@ -1127,10 +1152,18 @@ impl AbstractFrame {
     /// so the claim the exit's own state made about it holds at delivery;
     /// the invariants do not travel, because the `ensure` bodies run in
     /// between, and are this state's — the delivering `EnsureEnd`'s.
+    ///
+    /// The delivering frame need not be the one whose call the exit
+    /// returns from, so its `self_ivars_set` (about its own `self`) is
+    /// dropped.
     pub(super) fn as_return_like(&self, claim: &ReturnState) -> ReturnState {
         ReturnState {
             ret: claim.ret,
-            invariants: self.invariants.clone(),
+            invariants: Invariants {
+                self_ivars_set: 0,
+                ..self.invariants.clone()
+            },
+            same_self: false,
         }
     }
 
@@ -1285,7 +1318,16 @@ impl AbstractFrame {
         float_return: bool,
     ) -> CompileResult {
         if let Some(return_state) = return_state {
+            // The callee's `self_ivars_set` is about the callee's `self`:
+            // this frame keeps its own, and adds the callee's only when the
+            // two are the same object.
+            let own = self.invariants.self_ivars_set;
             self.invariants.join(&return_state.invariants);
+            self.invariants.self_ivars_set = if return_state.same_self {
+                own | return_state.invariants.self_ivars_set
+            } else {
+                own
+            };
             if float_return {
                 // The callee's deopt paths never reach here (a side exit
                 // under the call converts the chain, which rewrites this
@@ -1598,6 +1640,9 @@ impl AbstractFrame {
 pub(super) struct ReturnState {
     ret: ReturnValue,
     invariants: Invariants,
+    /// Whether the callee's `self` is the caller's (`JitStackFrame::same_self`):
+    /// then the caller takes over the callee's `self_ivars_set` too.
+    same_self: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1644,8 +1689,15 @@ impl ReturnState {
                 class_proofs_settled: true,
                 ivar_ty_guard: false,
                 no_capture_guard: true,
+                self_ivars_set: 0,
             },
+            same_self: false,
         }
+    }
+
+    /// Mark the state as returned by a callee whose `self` is the caller's.
+    pub(in crate::codegen::jitgen) fn set_same_self(&mut self) {
+        self.same_self = true;
     }
 
     pub(super) fn unset_side_effect_guard(&mut self) {
@@ -1676,6 +1728,7 @@ impl ReturnState {
 
     pub(in crate::codegen::jitgen) fn join(&mut self, other: &Self) {
         self.invariants.join(&other.invariants);
+        self.same_self &= other.same_self;
         match (&self.ret, &other.ret) {
             (ReturnValue::UD, _) => {
                 self.ret = other.ret;
@@ -1735,6 +1788,20 @@ struct Invariants {
     /// frame already running such a unit stop before the stale load.
     /// Implied by every class-version guard emitted.
     ivar_ty_guard: bool,
+    /// The instance variable slots of this frame's `self` proven set on
+    /// every path here, one bit per `IvarId` below 64: a load from such a
+    /// slot needs no unset check (`AsmInst::IvarUnset`). Set by a passed
+    /// check and by a store into the slot, and kept across calls: a set
+    /// slot becomes unset only through `remove_instance_variable`, which
+    /// records `nil` into the slot's type state
+    /// (`Store::remove_ivar`). Every load that relies on the slot being
+    /// set is typed non-nil or folded to a constant, so it recorded that
+    /// state, and the removal poisons the unit; such a load re-checks the
+    /// class version after a call, and a safepoint poll deoptimizes on a
+    /// poison (`ivar_ty::poison_epoch`). A fact about this frame's `self`
+    /// only, so joining a callee's return state leaves it as it is
+    /// (`def_rax2acc_return`).
+    self_ivars_set: u64,
 }
 
 impl Default for Invariants {
@@ -1746,6 +1813,7 @@ impl Default for Invariants {
             side_effect_guard: false,
             class_proofs_settled: true,
             ivar_ty_guard: false,
+            self_ivars_set: 0,
         }
     }
 }
@@ -1766,6 +1834,7 @@ impl Invariants {
             side_effect_guard,
             class_proofs_settled: true,
             ivar_ty_guard: false,
+            self_ivars_set: 0,
         }
     }
 
@@ -1778,6 +1847,7 @@ impl Invariants {
             side_effect_guard: false,
             class_proofs_settled: true,
             ivar_ty_guard: false,
+            self_ivars_set: 0,
         }
     }
 
@@ -1793,11 +1863,13 @@ impl Invariants {
             side_effect_guard,
             class_proofs_settled: true,
             ivar_ty_guard: false,
+            self_ivars_set: 0,
         }
     }
 
-    /// The number of flags; each is cleared at most once by `join`.
-    const FLAGS: usize = 6;
+    /// The number of flags; each is cleared at most once by `join` (the
+    /// 64 bits of `self_ivars_set` count one each).
+    const FLAGS: usize = 6 + 64;
 
     /// Whether `join`ing `self` into `other` leaves `other` as it is: every
     /// flag `other` holds, `self` holds too (the join is an AND, so a
@@ -1811,8 +1883,10 @@ impl Invariants {
             side_effect_guard,
             class_proofs_settled,
             ivar_ty_guard,
+            self_ivars_set,
         } = *other;
-        (!class_version_guard || self.class_version_guard)
+        self_ivars_set & !self.self_ivars_set == 0
+            && (!class_version_guard || self.class_version_guard)
             && (!const_version_guard || self.const_version_guard)
             && (!no_capture_guard || self.no_capture_guard)
             && (!side_effect_guard || self.side_effect_guard)
@@ -1830,6 +1904,7 @@ impl Invariants {
             side_effect_guard: _,
             class_proofs_settled: _,
             ivar_ty_guard: _,
+            self_ivars_set: _,
         } = *self;
         self.class_version_guard &= other.class_version_guard;
         self.const_version_guard &= other.const_version_guard;
@@ -1837,6 +1912,7 @@ impl Invariants {
         self.side_effect_guard &= other.side_effect_guard;
         self.class_proofs_settled &= other.class_proofs_settled;
         self.ivar_ty_guard &= other.ivar_ty_guard;
+        self.self_ivars_set &= other.self_ivars_set;
     }
 }
 
@@ -1907,7 +1983,9 @@ mod tests {
                 side_effect_guard: true,
                 class_proofs_settled: true,
                 ivar_ty_guard: false,
+                self_ivars_set: 0,
             },
+            same_self: false,
         };
         // Pre-condition: a folded constant under an intact guard.
         assert!(matches!(s.ret, ReturnValue::Const(_)));
@@ -1931,7 +2009,9 @@ mod tests {
                 side_effect_guard: true,
                 class_proofs_settled: true,
                 ivar_ty_guard: false,
+                self_ivars_set: 0,
             },
+            same_self: false,
         };
         s.taint_for_unmodeled_rescue();
         assert!(matches!(s.ret, ReturnValue::Value));
@@ -1950,7 +2030,9 @@ mod tests {
                 side_effect_guard: false,
                 class_proofs_settled: true,
                 ivar_ty_guard: false,
+                self_ivars_set: 0,
             },
+            same_self: false,
         };
         s.taint_for_unmodeled_rescue();
         assert!(matches!(s.ret, ReturnValue::Value));

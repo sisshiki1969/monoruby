@@ -13,11 +13,12 @@ impl<'a> JitContext<'a> {
     ) {
         assert!(!self_class.is_always_frozen());
         if let Some(v) = self.ivar_const(state, ir, self_class, ivarid) {
-            if !v.is_nil() {
+            if !v.is_nil() && !state.self_ivar_set(ivarid) {
                 // The constant holds for every slot that is set; an unset
                 // one reads nil, which the state has not seen. Check that
                 // the slot is set (recording the nil and deoptimizing if
-                // not), without keeping the value.
+                // not), without keeping the value — unless an earlier
+                // check or store on every path here proved it set.
                 let deopt = ir.new_deopt(state);
                 let is_object_ty = self.self_ty() == Some(ObjTy::OBJECT);
                 let inline = is_object_ty && ivarid.is_inline();
@@ -44,6 +45,7 @@ impl<'a> JitContext<'a> {
                     self_obj: !inline,
                     deopt,
                 });
+                state.set_self_ivar_set(ivarid);
             }
             state.def_C(dst, v);
             return;
@@ -59,11 +61,12 @@ impl<'a> JitContext<'a> {
         // A non-nil typed load deopts on an unset slot (re-executing this
         // load in the VM): taken after the allocation, so the side exit's
         // snapshot already has the victim spilled and `dst` not yet bound.
-        let unset_deopt = match typed {
-            Some((_, true)) => Some(ir.new_deopt(state)),
-            _ => None,
-        };
-        let nil_if_unset = unset_deopt.is_none();
+        // A slot proven set needs neither the check nor the nil
+        // conversion.
+        let non_nil = matches!(typed, Some((_, true)));
+        let proven = non_nil && state.self_ivar_set(ivarid);
+        let unset_deopt = (non_nil && !proven).then(|| ir.new_deopt(state));
+        let nil_if_unset = !non_nil;
         let is_object_ty = self.self_ty() == Some(ObjTy::OBJECT);
         let inline = is_object_ty && ivarid.is_inline();
         if inline {
@@ -90,6 +93,7 @@ impl<'a> JitContext<'a> {
                 self_obj: !inline,
                 deopt,
             });
+            state.set_self_ivar_set(ivarid);
         }
         state.bind_gp_resident(gp, dst);
     }
@@ -139,6 +143,7 @@ impl<'a> JitContext<'a> {
             });
             self.set_ivar_heap_accessed();
         }
+        state.set_self_ivar_set(ivarid);
     }
 
     /// The type a load of ivar *ivarid* of a *class* instance may assume

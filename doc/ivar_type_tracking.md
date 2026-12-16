@@ -55,7 +55,9 @@ Every way a value gets into an ivar slot goes through one of:
 
 An unset slot reads as nil but is never stored: a load that finds the
 slot empty (`AsmInst::IvarUnset`) records the nil itself before it
-deoptimizes.
+deoptimizes, and `remove_instance_variable` (`Store::remove_ivar`), which
+turns a set slot back into an unset one, records it too (see "Slots
+proven set").
 
 ## Typed loads
 
@@ -154,6 +156,43 @@ register a dependency: once the state has a second value it is a Fixnum
 A `CONST` state is a bet that stays true for the run. A slot that holds
 one value for a while and then another (a parser flag that is set late)
 costs one recompile of each unit that folded it.
+
+## Slots proven set
+
+A typed load without the nil bit and a `CONST` fold both still check that
+the slot is set (`IvarUnset`). Once a frame has checked a slot of `self`,
+or stored to it, the slot stays set for the rest of the frame: an ivar
+cannot be unset by a store, only by `remove_instance_variable`.
+`Invariants::self_ivars_set` (a bit per `IvarId` below 64) keeps those
+slots, and a later load of one of them (`LoadIvar` on `self`, an inlined
+`attr_reader` on `self`) emits no check. The set is joined by
+intersection at merges, so a check on one side of a branch proves nothing
+after it.
+
+It is kept across calls. A callee that removes the slot records `nil`
+into its state, and a load that skipped the check was typed or folded on
+a state without nil, so it registered a dependency on it: the removal
+poisons the unit, and the class-version guard that the next typed load
+re-emits after the call (`ivar_ty_guard`) deoptimizes. A removal by
+another thread or a trap handler shows at the safepoint poll the same
+way (`POLL_DEOPT`). A slot whose state has the nil bit needs no check in
+the first place: its load reads an unset slot as `nil`.
+
+A specialized method called on `self` from a frame of the same class
+(`JitStackFrame::same_self`) has the caller's `self`, so its entry state
+starts from the caller's set and its return hands back its own
+(`ReturnState::same_self`, `def_rax2acc_return`): `@a` read in a method
+and again in the small accessor it calls is checked once. An inlined
+block (`JitStackFrame::block_self`; not a `define_method` body) starts
+from its lexical parent's set, whose `self` it shares, whichever method
+yields to it. Any other callee's set is about another object and is
+dropped at the return; so is the set of a spliced exit, whose delivering
+frame may be another one (`as_return_like`).
+
+Instructions (cachegrind, the same binary with the proof on and off):
+`getivar` −24%, optcarrot −5.3%, lee −0.8%, rubykon −0.5%, tinygql −0.3%;
+the method-call hand-over is most of optcarrot's share (−1.6% without
+it).
 
 ## Stale store checks
 
