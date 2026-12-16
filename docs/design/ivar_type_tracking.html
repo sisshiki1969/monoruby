@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fe47b386.js";
+            window.path_to_searchindex_js = "../searchindex-c5e33fb1.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -231,7 +231,9 @@ its ivars under the new class.</li>
 </ul>
 <p>An unset slot reads as nil but is never stored: a load that finds the
 slot empty (<code>AsmInst::IvarUnset</code>) records the nil itself before it
-deoptimizes.</p>
+deoptimizes, and <code>remove_instance_variable</code> (<code>Store::remove_ivar</code>), which
+turns a set slot back into an unset one, records it too (see “Slots
+proven set”).</p>
 <h2 id="typed-loads"><a class="header" href="#typed-loads">Typed loads</a></h2>
 <p><code>JitContext::ivar_ty_for_load</code> types a load when the state is one class
 (Float excepted: unboxing tests flonum / heap either way, so the type buys
@@ -317,6 +319,38 @@ register a dependency: once the state has a second value it is a Fixnum
 <p>A <code>CONST</code> state is a bet that stays true for the run. A slot that holds
 one value for a while and then another (a parser flag that is set late)
 costs one recompile of each unit that folded it.</p>
+<h2 id="slots-proven-set"><a class="header" href="#slots-proven-set">Slots proven set</a></h2>
+<p>A typed load without the nil bit and a <code>CONST</code> fold both still check that
+the slot is set (<code>IvarUnset</code>). Once a frame has checked a slot of <code>self</code>,
+or stored to it, the slot stays set for the rest of the frame: an ivar
+cannot be unset by a store, only by <code>remove_instance_variable</code>.
+<code>Invariants::self_ivars_set</code> (a bit per <code>IvarId</code> below 64) keeps those
+slots, and a later load of one of them (<code>LoadIvar</code> on <code>self</code>, an inlined
+<code>attr_reader</code> on <code>self</code>) emits no check. The set is joined by
+intersection at merges, so a check on one side of a branch proves nothing
+after it.</p>
+<p>It is kept across calls. A callee that removes the slot records <code>nil</code>
+into its state, and a load that skipped the check was typed or folded on
+a state without nil, so it registered a dependency on it: the removal
+poisons the unit, and the class-version guard that the next typed load
+re-emits after the call (<code>ivar_ty_guard</code>) deoptimizes. A removal by
+another thread or a trap handler shows at the safepoint poll the same
+way (<code>POLL_DEOPT</code>). A slot whose state has the nil bit needs no check in
+the first place: its load reads an unset slot as <code>nil</code>.</p>
+<p>A specialized method called on <code>self</code> from a frame of the same class
+(<code>JitStackFrame::same_self</code>) has the caller’s <code>self</code>, so its entry state
+starts from the caller’s set and its return hands back its own
+(<code>ReturnState::same_self</code>, <code>def_rax2acc_return</code>): <code>@a</code> read in a method
+and again in the small accessor it calls is checked once. An inlined
+block (<code>JitStackFrame::block_self</code>; not a <code>define_method</code> body) starts
+from its lexical parent’s set, whose <code>self</code> it shares, whichever method
+yields to it. Any other callee’s set is about another object and is
+dropped at the return; so is the set of a spliced exit, whose delivering
+frame may be another one (<code>as_return_like</code>).</p>
+<p>Instructions (cachegrind, the same binary with the proof on and off):
+<code>getivar</code> −24%, optcarrot −5.3%, lee −0.8%, rubykon −0.5%, tinygql −0.3%;
+the method-call hand-over is most of optcarrot’s share (−1.6% without
+it).</p>
 <h2 id="stale-store-checks"><a class="header" href="#stale-store-checks">Stale store checks</a></h2>
 <p>A store check compiled against a monomorphic state is still correct after
 the state widens; it only takes the slow path more often. So a widening
