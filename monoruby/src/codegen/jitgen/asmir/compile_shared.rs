@@ -642,14 +642,21 @@ impl Codegen {
                 };
                 let (recompile, other, watch) = match exit {
                     ColdExit::Prune { deopt, recompile } => {
-                        (recompile, self.deopt_label(labels, deopt, cause), false)
+                        (recompile, self.deopt_label(labels, deopt, cause), None)
                     }
-                    ColdExit::Watch { recompile, resume } => {
-                        (recompile, frame.resolve_label(&mut self.jit, resume), true)
-                    }
+                    ColdExit::Watch {
+                        recompile,
+                        resume,
+                        warm_recompile,
+                    } => (
+                        recompile,
+                        frame.resolve_label(&mut self.jit, resume),
+                        Some(self.deopt_label(labels, warm_recompile, cause)),
+                    ),
                 };
                 let recompile = self.deopt_label(labels, recompile, cause);
-                let stub = self.emit_cold_branch_stub(branch, cold, recompile, other, watch);
+                let stub =
+                    self.emit_cold_branch_stub(branch, cold, recompile, other, watch.is_some());
                 match cond {
                     ColdCond::Flags(flags, brkind) => self.encode_br_flags(flags, brkind, stub),
                     ColdCond::Truthy(brkind) => self.encode_linst(LInst::BranchTruthy {
@@ -658,6 +665,9 @@ impl Codegen {
                     }),
                 }
                 self.emit_branch_count(branch, warm);
+                if let Some(warm_recompile) = watch {
+                    self.emit_watch_warm_check(branch, cold, warm_recompile);
+                }
             }
             AsmInst::FloatBinOp {
                 kind,

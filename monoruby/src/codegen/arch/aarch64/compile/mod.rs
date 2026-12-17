@@ -314,6 +314,50 @@ impl Codegen {
         );
     }
 
+    /// The warm side's half of a watched branch (x86
+    /// `emit_watch_warm_check`), right after `emit_branch_count` (w10 holds
+    /// the new count): once in 2^`WATCH_WARM_CHECK_SHIFT` runs, leave
+    /// through *warm_recompile* if the counts now call the rare side (the
+    /// `u32` at *cold* from *branch*) cold.
+    pub(in crate::codegen::jitgen) fn emit_watch_warm_check(
+        &mut self,
+        branch: BytecodePtr,
+        cold: i32,
+        warm_recompile: DestLabel,
+    ) {
+        use crate::bytecode::{
+            BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, COLD_BRANCH_SHIFT, WATCH_WARM_CHECK_SHIFT,
+        };
+        let base = branch.as_ptr() as u64;
+        let mask = (1u64 << WATCH_WARM_CHECK_SHIFT) - 1;
+        let back = self.jit.label();
+        let back2 = back.clone();
+        let stub = self.a64_cold_stub(move |cg| {
+            let stay = cg.jit.label();
+            monoasm_arm64!(&mut cg.jit,
+                mov x9, (base);
+                ldr w10, [x9, #(cold as u32)];
+                ldr w11, [x9, #(BRANCH_TAKEN_COUNT as u32)];
+                ldr w12, [x9, #(BRANCH_NOT_TAKEN_COUNT as u32)];
+                add x11, x11, x12;
+                lsl x10, x10, #(COLD_BRANCH_SHIFT);
+                cmp x10, x11;
+            );
+            cg.jit.bcond_label(monoasm::Cond::Gt, &stay);
+            monoasm_arm64!(&mut cg.jit,
+                b warm_recompile;
+            stay:
+                b back2;
+            );
+        });
+        monoasm_arm64!(&mut self.jit,
+            mov x11, (mask);
+            tst x10, x11;
+        );
+        self.jit.bcond_label(monoasm::Cond::Eq, &stub);
+        self.jit.bind_label(back);
+    }
+
     /// Inside a side-exit island: if the oldest hot-path branch to a stub
     /// of `stubs[from..]` not yet bound (`oldest_fresh`) is falling out of
     /// reach, bind every such stub's entry here to a `b successor` thunk.
