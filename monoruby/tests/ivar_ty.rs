@@ -1030,3 +1030,52 @@ fn ivar_set_proof_into_a_block() {
         "#,
     );
 }
+
+// A loop of a unit's root frame checks the slots its body checks once on
+// each forward entry, and its head starts with them proven set. These
+// cover an entry where a slot is not set yet (the body sets it before it
+// reads it), a slot read on some iterations only, and a removal inside
+// the loop.
+#[test]
+fn ivar_set_proof_hoisted_to_the_loop_entry() {
+    run_test_once(
+        r#"
+        class L
+          def initialize(set)
+            @a = 1
+            @b = 2 if set
+          end
+          def step(i)
+            @b = i if i % 7 == 0
+            i % 3 == 0 ? @a + @b : @a
+          end
+          def run(n)
+            s = 0
+            i = 0
+            while i < n
+              @b = 5 if i == 0
+              s += @a + @b
+              s += step(i)
+              i += 1
+            end
+            s
+          end
+          def zap = remove_instance_variable(:@b)
+          def run2(n)
+            r = []
+            i = 0
+            while i < n
+              r << (i.odd? ? @b : @a)
+              zap if i == 700
+              i += 1
+            end
+            [r.compact.sum, r.count(nil)]
+          end
+        end
+        [
+          L.new(false).run(1000), L.new(false).run(1000), L.new(true).run(1000),
+          L.new(true).run2(1000), L.new(true).run2(1000),
+        ]
+        "#,
+    );
+}

@@ -2333,6 +2333,7 @@ impl<'a> JitContext<'a> {
                     });
                     if on_self {
                         state.set_self_ivar_set(ivarid);
+                        self.note_unset_check(ivarid);
                     }
                 }
                 state.def_C(dst, v);
@@ -2364,6 +2365,7 @@ impl<'a> JitContext<'a> {
                     });
                     if on_self {
                         state.set_self_ivar_set(ivarid);
+                        self.note_unset_check(ivarid);
                     }
                 }
                 if let Some((g, _)) = typed {

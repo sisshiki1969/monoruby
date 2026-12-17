@@ -1338,6 +1338,13 @@ pub(crate) struct JitContext<'a> {
     /// The same, for the version guards (`AsmInfo::entry_guards`).
     ///
     pub(super) pending_entry_guards: [bool; 3],
+    ///
+    /// The ivar slots an unset check was emitted for (`IvarUnset`), each
+    /// with the frame its `self` comes from (`Self::self_origin`): what a
+    /// loop's analysis collects to check once at the loop's entry instead
+    /// (`incoming_context`).
+    ///
+    pub(super) unset_checks: Vec<(usize, IvarId)>,
     /// Set by `call` for the specialized compile it is about to start:
     /// the call site passes `&:sym`, the Symbol a compile-time constant.
     /// Taken by the frame's creation as its `given_symbol`.
@@ -1459,6 +1466,7 @@ impl<'a> JitContext<'a> {
             pending_fresh_self: false,
             pending_entry_ivar_base: false,
             pending_entry_guards: [false; 3],
+            unset_checks: vec![],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             outer_claim_barrier: false,
@@ -1535,6 +1543,7 @@ impl<'a> JitContext<'a> {
             pending_fresh_self: false,
             pending_entry_ivar_base: false,
             pending_entry_guards: [false; 3],
+            unset_checks: vec![],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             loop_hoist_disabled: self.loop_hoist_disabled.clone(),
@@ -2712,6 +2721,40 @@ impl<'a> JitContext<'a> {
             frame.outer
         } else {
             None
+        }
+    }
+
+    ///
+    /// The index of the frame whose `self` the current frame's is: follow
+    /// the same-`self` links (a method called on its caller's `self`, a
+    /// block on its lexical parent's) as far as they go.
+    ///
+    pub(super) fn self_origin(&self) -> usize {
+        let mut i = self.stack_frame.len() - 1;
+        loop {
+            let frame = &self.stack_frame[i];
+            let up = if frame.same_self {
+                Some(1)
+            } else if frame.block_self {
+                frame.outer
+            } else {
+                None
+            };
+            match up.and_then(|d| i.checked_sub(d)) {
+                Some(j) => i = j,
+                None => return i,
+            }
+        }
+    }
+
+    ///
+    /// An unset check of `self`'s slot *ivarid* is being emitted
+    /// (`Self::unset_checks`).
+    ///
+    pub(super) fn note_unset_check(&mut self, ivarid: IvarId) {
+        let origin = self.self_origin();
+        if !self.unset_checks.contains(&(origin, ivarid)) {
+            self.unset_checks.push((origin, ivarid));
         }
     }
 

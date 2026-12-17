@@ -46,6 +46,7 @@ impl<'a> JitContext<'a> {
                     deopt,
                 });
                 state.set_self_ivar_set(ivarid);
+                self.note_unset_check(ivarid);
             }
             state.def_C(dst, v);
             return;
@@ -94,6 +95,7 @@ impl<'a> JitContext<'a> {
                 deopt,
             });
             state.set_self_ivar_set(ivarid);
+            self.note_unset_check(ivarid);
         }
         state.bind_gp_resident(gp, dst);
     }

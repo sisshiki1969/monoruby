@@ -15,6 +15,23 @@ struct LoopWalk {
     backedge: indexmap::IndexMap<BasicBlockId, Option<AbstractState>>,
     /// Stage-C loop adoption vetoes, for the walked loop's own head.
     vetoes: (bool, Vec<(usize, SlotId)>),
+    /// The unset checks the walk emitted (`JitContext::unset_checks`).
+    unset_checks: WalkUnsetChecks,
+}
+
+///
+/// [`LoopWalk::unset_checks`]. Not part of what makes two walks the same:
+/// a callee the walk answers from the specialization memo
+/// (`spec_memo`) is not compiled again and notes nothing, so a repeated
+/// walk can collect fewer. The fixpoint keeps the union.
+///
+#[derive(Clone, Default)]
+struct WalkUnsetChecks(Vec<(usize, IvarId)>);
+
+impl PartialEq for WalkUnsetChecks {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 ///
@@ -184,6 +201,11 @@ impl<'a> JitContext<'a> {
             // Whether this walk moved anything the next walk reads besides
             // its entry: an outer frame's widening, or an inner head's info.
             let mut moved = !walk.vetoes.1.is_empty();
+            for &c in &walk.unset_checks.0 {
+                if !self.unset_checks.contains(&c) {
+                    self.unset_checks.push(c);
+                }
+            }
             // The walk ran on a throwaway clone, so every widen it
             // reported reached the *clone's* parked outer frames: a
             // block handed out of the unit inside the loop body
@@ -412,6 +434,7 @@ impl<'a> JitContext<'a> {
             liveness,
             backedge,
             vetoes,
+            unset_checks: WalkUnsetChecks(std::mem::take(&mut ctx.unset_checks)),
         })
     }
 
