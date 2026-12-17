@@ -1655,6 +1655,12 @@ pub enum RecompileReason {
     /// this way once they say so; the recompile then compiles the side
     /// (usually giving the callee its frame back).
     ColdBranch = 11,
+    /// A `send` compiled as a dispatch on the names it had been
+    /// interpreted with (`JitContext::compile_send_name_dispatch`) met
+    /// another one, often enough to matter. The miss runs in the
+    /// interpreter, whose `send` learns the name, and the recompile gives
+    /// it an arm. Budgeted per unit like `BecamePolymorphic`.
+    SendNameMiss = 12,
 }
 
 impl RecompileReason {

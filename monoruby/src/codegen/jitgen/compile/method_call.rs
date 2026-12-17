@@ -1046,6 +1046,23 @@ impl<'a> JitContext<'a> {
             }
         }
 
+        // `send(name, ..)` with a name not known here: test the names the
+        // site has been interpreted with (`compile_send_name_dispatch`).
+        let name_dispatch = self.store.is_object_send(func_id)
+            && !self.in_dispatch_arm()
+            && !self.in_set_guarded_arm()
+            && !callsite.pmc.is_polymorphic()
+            && callsite.send_direct.is_none()
+            && callsite.pos_num > 0
+            && state.is_symbol_literal(callsite.args).is_none();
+        if name_dispatch
+            && let Some(res) = self.compile_send_name_dispatch(
+                state, ir, recv_class, func_id, visibility, callid, recv_miss,
+            )?
+        {
+            return Ok(res);
+        }
+        let callsite = &self.store[callid];
         let recv = callsite.recv;
 
         // A callee that can capture this frame with no block handed out:
@@ -1709,7 +1726,7 @@ impl<'a> JitContext<'a> {
                 self.frameless.watch = false;
                 if recv_class_proven
                     && !callee_loops
-                    && !self.in_dispatch_arm()
+                    && self.frameless_allowed_in_arm()
                     && !callee_forwards_block
                     && !self.iseq_on_specialization_stack(iseq)
                     && frameless_call::eligible(&self.store, func_id, iseq, callid)
@@ -3518,7 +3535,10 @@ impl<'a> JitContext<'a> {
         // this call's subtree are drained below if the subtree turns out
         // to contain a deopt-able exit or a generic yield.
         let kept_mark = self.kept_outer_views_mark();
-        let mut frame = self.specialized_compile(state, callid, frame)?;
+        // The body is compiled as any other, also when its call sits in a
+        // `send` name-dispatch arm (`JitContext::frameless_arm`; nothing
+        // else is specialized inside an arm).
+        let mut frame = self.outside_arm(|this| this.specialized_compile(state, callid, frame))?;
         // The resume chain already carries the callee's compile-time
         // capture verdicts per frame; if the resumed frame's own flag
         // dropped, propagate along its lexical chain (the frames a
