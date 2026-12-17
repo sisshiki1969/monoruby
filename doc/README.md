@@ -93,7 +93,7 @@ is the entry point.
 | Document | Lang | Kind | Answers |
 |---|---|---|---|
 | [`ruby_spec_skip_tags.md`](ruby_spec_skip_tags.md) | JA | reference | How the ruby/spec suite avoids hangs: per-example tags, how mspec finds a tag file, finding the hanging example, the spec-core monitor that tags timeouts automatically, and the tags that exist today. |
-| [`profiler.md`](profiler.md) | EN | reference | The built-in profiler (`--features prof`, `MONORUBY_PROF=cpu,alloc,malloc`): Ruby methods by self / total time split by runtime tier, JIT units, native symbols, allocations by class and method, GC and JIT compile times, `malloc` call sites; the self-contained HTML viewer it writes (time line, flame graphs, sortable tables); how a sample is taken safely from a signal handler, and what it cannot see. |
+| [`profiler.md`](profiler.md) | EN | reference | The built-in profiler (`--features prof`, `MONORUBY_PROF=cpu,alloc,malloc`): Ruby methods by self / total time split by runtime category, JIT units, native symbols, allocations by class and method, GC and JIT compile times, `malloc` call sites; the self-contained HTML viewer it writes (time line, flame graphs, sortable tables); how a sample is taken safely from a signal handler, and what it cannot see. |
 
 ## Native extensions
 

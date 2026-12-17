@@ -1,9 +1,27 @@
+# `profile.<name>.rustflags` (below) is unstable; the toolchain is a pinned
+# nightly anyway.
+cargo-features = ["profile-rustflags"]
+
 [workspace]
 members = ["monoruby", "monoruby_attr", "host_ruby", "monoruby_test_support", "gem_tests", "monoruby_ext_sys", "monoruby_ext", "ext/sqlite3", "ext/zstd", "ext/nokogiri", "ext/markly", "ext/bcrypt", "rubymap", "hashbrown", "ruby_traits", "libxml2-src", "libsqlite3-src"]
 resolver = "2"
 
+# Frame pointers, for every crate of the build: the `prof` profiler
+# (`src/prof.rs`) and `perf` walk native stacks along the frame-pointer
+# chain. They are set here rather than as `build.rustflags` in
+# `.cargo/config.toml` because Cargo takes *one* source of flags and drops
+# the rest: `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` or a
+# `target.<triple>.rustflags` (a `~/.cargo/config.toml` that picks a
+# linker, say) each replace `build.rustflags`, and the profiler then
+# walked a chain that was not one: every wait's site came out
+# `<unknown>` and `malloc`'s call sites as `<unknown>` or `0x7`.
+# A profile's flags are added to whichever source won.
 [profile.dev]
 opt-level = 1
+rustflags = ["-Cforce-frame-pointers=yes"]
+
+[profile.release]
+rustflags = ["-Cforce-frame-pointers=yes"]
 
 # The dynamically loaded extensions are *artifact* dependencies of
 # `monoruby`, declared under its `[build-dependencies]` so that build.rs

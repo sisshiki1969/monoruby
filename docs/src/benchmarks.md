@@ -133,7 +133,7 @@ The README's chart is a line chart of that file.
 ## Profiling
 
 monoruby has a profiler of its own that knows about Ruby frames and the
-runtime's tiers — see [Built-in Profiler](profiler.md), which includes a live
+runtime's categories (JIT code, builtins, GC, …) — see [Built-in Profiler](profiler.md), which includes a live
 example of the HTML page it writes:
 
 ```sh
@@ -157,8 +157,9 @@ perf report
 
 The `perf` feature makes monoruby emit perf-compatible symbol maps so
 JIT-compiled frames get names instead of raw addresses.
-`.cargo/config.toml` sets `-Cforce-frame-pointers=yes` globally, which is what
-makes the stacks walkable.
+The workspace's `Cargo.toml` sets `-Cforce-frame-pointers=yes` in its
+profiles, for every crate, which is what makes the stacks walkable; a
+`RUSTFLAGS` of your own does not take it away.
 
 `--features profile` collects deopt and recompile statistics instead of a time
 profile — see [Development and Build Options](development.md#measurement-and-profiling).

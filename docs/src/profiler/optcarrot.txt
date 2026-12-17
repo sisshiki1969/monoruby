@@ -1,9 +1,9 @@
 
-==================== monoruby prof (1.256 s) ====================
-MONORUBY_PROF_INLINE: frameless-inlined callees are frames of their own (bodies compiled: 1138)
+==================== monoruby prof (1.463 s) ====================
+MONORUBY_PROF_INLINE: frameless-inlined callees are frames of their own (bodies compiled: 1068)
 
----- CPU: 1212 samples, each Ruby thread's wall clock at 1000 Hz ----
-sampled run: 1.223 s wall, 1.215 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
+---- CPU: 1405 samples, each Ruby thread's wall clock at 1000 Hz ----
+sampled run: 1.406 s wall, 1.400 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
   # Every sample is in exactly one category: the runtime phase its thread was in
@@ -11,16 +11,16 @@ where the time went
   # where its PC was (a JIT unit's code, the VM's code, other JIT memory, or
   # Rust / libc code).
   category                             samples       %
-  JIT code                                 936   77.2%
-  VM interpreter                            12    1.0%
-  JIT stubs / invokers / wrappers           13    1.1%
-  builtins / runtime (Rust, libc)          105    8.7%
-  GC                                         8    0.7%
-  JIT compile                               62    5.1%
-  parse / bytecodegen                        6    0.5%
-  malloc / free                             58    4.8%
-  the profiler itself                       10    0.8%
-  outside Ruby (no Ruby frame)               2    0.2%
+  JIT code                                1007   71.7%
+  VM interpreter                            11    0.8%
+  JIT stubs / invokers / wrappers           16    1.1%
+  builtins / runtime (Rust, libc)          153   10.9%
+  GC                                        19    1.4%
+  JIT compile                              110    7.8%
+  parse / bytecodegen                       11    0.8%
+  malloc / free                             62    4.4%
+  the profiler itself                       14    1.0%
+  outside Ruby (no Ruby frame)               2    0.1%
 
 methods by self time (top 30)
   # self: samples whose newest Ruby frame is the method: its own code and the
@@ -31,71 +31,71 @@ methods by self time (top 30)
   #   JIT compile, parse, malloc / free, the profiler).
   # A frameless-inlined callee counts as a frame of its own (MONORUBY_PROF_INLINE).
      self      %   total      %    jit    vm  stub native    gc  comp parse mallc  prof  method
-      199  16.4%     199  16.4%    198     0     0      0     0     0     0     1     0  Optcarrot::PPU#render_pixel (ppu.rb:806)
-      165  13.6%     686  56.6%    116     0     0     32     0    12     0     5     0  block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-      109   9.0%     109   9.0%    102     0     0      0     0     5     0     1     1  Optcarrot::PPU#wait_one_clock (ppu.rb:905)
-       89   7.3%     237  19.6%     52     2     0     35     0     0     0     0     0  Optcarrot::CPU#run (cpu.rb:926)
-       63   5.2%     852  70.3%      7     1     0      0     0    32     0    21     2  Optcarrot::PPU#main_loop (ppu.rb:943)
-       57   4.7%      57   4.7%     57     0     0      0     0     0     0     0     0  Optcarrot::PPU#load_tiles (ppu.rb:674)
-       52   4.3%      52   4.3%     52     0     0      0     0     0     0     0     0  Optcarrot::PPU#evaluate_sprites_even (ppu.rb:680)
-       39   3.2%      40   3.3%     37     0     1      1     0     0     0     0     0  Optcarrot::CPU#fetch (cpu.rb:128)
-       33   2.7%      34   2.8%     32     0     1      0     0     0     0     0     0  Optcarrot::PPU#open_attr (ppu.rb:605)
-       28   2.3%      28   2.3%      0     0     0     14     0     0     0     9     5  Array#transpose (native)
-       23   1.9%     765  63.1%     22     0     0      0     0     0     0     1     0  Numeric#step (numeric.rb:214)
-       22   1.8%      22   1.8%     22     0     0      0     0     0     0     0     0  Optcarrot::PPU#fetch_bg_pattern_1 (ppu.rb:624)
-       21   1.7%      31   2.6%     20     0     1      0     0     0     0     0     0  Optcarrot::CPU#zpg (cpu.rb:327)
-       19   1.6%      60   5.0%     13     5     1      0     0     0     0     0     0  Optcarrot::CPU#r_op (cpu.rb:877)
-       19   1.6%      55   4.5%     17     0     0      0     0     1     0     1     0  block in Optcarrot::PPU#main_loop (ppu.rb:1194)
-       15   1.2%      15   1.2%     15     0     0      0     0     0     0     0     0  Optcarrot::PPU#fetch_name (ppu.rb:600)
-       15   1.2%      30   2.5%     15     0     0      0     0     0     0     0     0  Optcarrot::PPU#evaluate_sprites_odd (ppu.rb:685)
-       13   1.1%      42   3.5%      0     2     0      9     0     0     0     2     0  Range#__builtin_map (native)
-       13   1.1%      13   1.1%     10     0     0      0     1     0     0     2     0  block (3 levels) in <class:PPU> (ppu.rb:45)
-       12   1.0%      20   1.7%     11     0     1      0     0     0     0     0     0  Optcarrot::CPU#branch (cpu.rb:274)
-       12   1.0%      12   1.0%     12     0     0      0     0     0     0     0     0  Optcarrot::PPU#evaluate_sprites_odd_phase_1 (ppu.rb:712)
-       11   0.9%      12   1.0%     11     0     0      0     0     0     0     0     0  Optcarrot::PPU#open_pattern (ppu.rb:549)
-       11   0.9%      11   0.9%     11     0     0      0     0     0     0     0     0  Optcarrot::PPU#scroll_clock_x (ppu.rb:629)
-       10   0.8%      67   5.5%      0     0     0      0     0     0     6     4     0  Kernel#require_relative (native)
-       10   0.8%      10   0.8%     10     0     0      0     0     0     0     0     0  Optcarrot::PPU#fetch_bg_pattern_0 (ppu.rb:619)
-       10   0.8%      10   0.8%     10     0     0      0     0     0     0     0     0  Optcarrot::PPU#update_enabled_flags (ppu.rb:855)
-        9   0.7%       9   0.7%      1     0     0      3     4     0     0     1     0  block in Optcarrot::PPU#setup_lut (ppu.rb:200)
-        8   0.7%       8   0.7%      7     0     0      0     0     0     0     1     0  Optcarrot::APU::Noise#sample (apu.rb:702)
-        8   0.7%       8   0.7%      8     0     0      0     0     0     0     0     0  Optcarrot::PPU#open_name (ppu.rb:594)
-        7   0.6%       7   0.6%      5     0     0      0     0     1     0     1     0  Optcarrot::APU::Pulse#sample (apu.rb:559)
+      251  17.9%     251  17.9%    249     0     0      0     0     1     0     1     0  Optcarrot::PPU#render_pixel (ppu.rb:806)
+      114   8.1%     704  50.1%     91     0     0      4     0    14     0     4     1  block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+      111   7.9%     339  24.1%     61     3     0     47     0     0     0     0     0  Optcarrot::CPU#run (cpu.rb:926)
+       91   6.5%     890  63.3%      6     0     0      1     0    56     0    26     2  Optcarrot::PPU#main_loop (ppu.rb:943)
+       74   5.3%      74   5.3%     61     0     0      0     0     8     0     4     1  Optcarrot::PPU#wait_one_clock (ppu.rb:905)
+       71   5.1%      71   5.1%     40     0     0     31     0     0     0     0     0  Optcarrot::PPU#load_tiles (ppu.rb:674)
+       69   4.9%      71   5.1%     66     0     3      0     0     0     0     0     0  Optcarrot::CPU#fetch (cpu.rb:128)
+       61   4.3%      62   4.4%     57     0     4      0     0     0     0     0     0  Optcarrot::PPU#open_attr (ppu.rb:605)
+       38   2.7%      38   2.7%      0     0     0     22     0     0     0     9     7  Array#transpose (native)
+       34   2.4%      34   2.4%     34     0     0      0     0     0     0     0     0  Optcarrot::PPU#evaluate_sprites_even (ppu.rb:680)
+       27   1.9%      75   5.3%     19     1     4      3     0     0     0     0     0  Optcarrot::CPU#r_op (cpu.rb:877)
+       25   1.8%      25   1.8%     24     0     0      1     0     0     0     0     0  Optcarrot::PPU#fetch_name (ppu.rb:600)
+       22   1.6%      22   1.6%     22     0     0      0     0     0     0     0     0  Optcarrot::PPU#evaluate_sprites_odd_phase_1 (ppu.rb:712)
+       21   1.5%      21   1.5%     21     0     0      0     0     0     0     0     0  Optcarrot::PPU#fetch_bg_pattern_1 (ppu.rb:624)
+       20   1.4%      20   1.4%     15     0     0      1     3     0     0     1     0  block (3 levels) in <class:PPU> (ppu.rb:45)
+       19   1.4%      47   3.3%     18     0     1      0     0     0     0     0     0  Optcarrot::CPU#_beq (cpu.rb:524)
+       18   1.3%      18   1.3%     18     0     0      0     0     0     0     0     0  Optcarrot::PPU#scroll_clock_x (ppu.rb:629)
+       17   1.2%      29   2.1%     16     0     1      0     0     0     0     0     0  Optcarrot::CPU#branch (cpu.rb:274)
+       17   1.2%      30   2.1%     17     0     0      0     0     0     0     0     0  Optcarrot::CPU#zpg (cpu.rb:327)
+       17   1.2%      17   1.2%      0     0     0      5    10     0     0     1     1  block in Optcarrot::PPU#setup_lut (ppu.rb:200)
+       17   1.2%      17   1.2%     17     0     0      0     0     0     0     0     0  Optcarrot::PPU#fetch_bg_pattern_0 (ppu.rb:619)
+       15   1.1%      63   4.5%      0     3     0     12     0     0     0     0     0  Range#__builtin_map (native)
+       15   1.1%     768  54.7%     14     0     0      1     0     0     0     0     0  Numeric#step (numeric.rb:214)
+       15   1.1%      15   1.1%     14     0     0      0     0     1     0     0     0  Optcarrot::APU::Noise#sample (apu.rb:702)
+       14   1.0%      95   6.8%      0     0     0      0     0     0    11     3     0  Kernel#require_relative (native)
+       14   1.0%      47   3.3%     11     0     0      0     0     2     0     1     0  block in Optcarrot::PPU#main_loop (ppu.rb:1194)
+       10   0.7%      36   2.6%     10     0     0      0     0     0     0     0     0  Optcarrot::PPU#evaluate_sprites_odd (ppu.rb:685)
+        9   0.6%      32   2.3%      6     0     2      0     0     0     0     1     0  Optcarrot::APU::Mixer#sample (apu.rb:377)
+        9   0.6%       9   0.6%      9     0     0      0     0     0     0     0     0  Optcarrot::PPU#open_pattern (ppu.rb:549)
+        8   0.6%       8   0.6%      8     0     0      0     0     0     0     0     0  Optcarrot::CPU#_cmp (cpu.rb:586)
 
 methods by total time (top 30)
   # Samples with the method anywhere on the Ruby stack: the method and
   # everything it called. A recursive method is counted once per sample.
     total      %  method
-      852  70.3%  block in Optcarrot::PPU#run (ppu.rb:879)
-      852  70.3%  Optcarrot::PPU#main_loop (ppu.rb:943)
-      765  63.1%  Numeric#step (numeric.rb:214)
-      686  56.6%  block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-      358  29.5%  <main> (optcarrot:1)
-      271  22.4%  Optcarrot::NES#run (nes.rb:80)
-      269  22.2%  Optcarrot::NES#step (nes.rb:41)
-      237  19.6%  Optcarrot::CPU#run (cpu.rb:926)
-      199  16.4%  Optcarrot::PPU#render_pixel (ppu.rb:806)
-      109   9.0%  Optcarrot::PPU#wait_one_clock (ppu.rb:905)
-       67   5.5%  Kernel#require_relative (native)
-       67   5.5%  <top (required)> (optcarrot.rb:1)
-       60   5.0%  Optcarrot::CPU#r_op (cpu.rb:877)
-       57   4.7%  Array#map (array.rb:182)
-       57   4.7%  Optcarrot::PPU#load_tiles (ppu.rb:674)
-       56   4.6%  <top (required)> (ppu.rb:1)
-       56   4.6%  <module:Optcarrot> (ppu.rb:3)
-       56   4.6%  <class:PPU> (ppu.rb:5)
-       55   4.5%  block in Optcarrot::PPU#main_loop (ppu.rb:1194)
-       53   4.4%  block in <class:PPU> (ppu.rb:43)
-       52   4.3%  Optcarrot::PPU#evaluate_sprites_even (ppu.rb:680)
-       42   3.5%  Range#__builtin_map (native)
-       42   3.5%  Range#map (range.rb:152)
-       40   3.3%  Optcarrot::CPU#fetch (cpu.rb:128)
-       34   2.8%  Optcarrot::PPU#open_attr (ppu.rb:605)
-       31   2.6%  Optcarrot::CPU#zpg (cpu.rb:327)
-       30   2.5%  Optcarrot::APU#proceed (apu.rb:225)
-       30   2.5%  Optcarrot::PPU#evaluate_sprites_odd (ppu.rb:685)
-       28   2.3%  Array#transpose (native)
-       25   2.1%  block (2 levels) in <class:PPU> (ppu.rb:44)
+      890  63.3%  block in Optcarrot::PPU#run (ppu.rb:879)
+      890  63.3%  Optcarrot::PPU#main_loop (ppu.rb:943)
+      768  54.7%  Numeric#step (numeric.rb:214)
+      704  50.1%  block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+      513  36.5%  <main> (optcarrot:1)
+      383  27.3%  Optcarrot::NES#run (nes.rb:80)
+      379  27.0%  Optcarrot::NES#step (nes.rb:41)
+      339  24.1%  Optcarrot::CPU#run (cpu.rb:926)
+      251  17.9%  Optcarrot::PPU#render_pixel (ppu.rb:806)
+       95   6.8%  Kernel#require_relative (native)
+       95   6.8%  <top (required)> (optcarrot.rb:1)
+       78   5.6%  Array#map (array.rb:182)
+       77   5.5%  <top (required)> (ppu.rb:1)
+       77   5.5%  <module:Optcarrot> (ppu.rb:3)
+       77   5.5%  <class:PPU> (ppu.rb:5)
+       75   5.3%  Optcarrot::CPU#r_op (cpu.rb:877)
+       74   5.3%  Optcarrot::PPU#wait_one_clock (ppu.rb:905)
+       71   5.1%  Optcarrot::CPU#fetch (cpu.rb:128)
+       71   5.1%  block in <class:PPU> (ppu.rb:43)
+       71   5.1%  Optcarrot::PPU#load_tiles (ppu.rb:674)
+       63   4.5%  Range#__builtin_map (native)
+       63   4.5%  Range#map (range.rb:152)
+       62   4.4%  Optcarrot::PPU#open_attr (ppu.rb:605)
+       47   3.3%  Optcarrot::CPU#_beq (cpu.rb:524)
+       47   3.3%  block in Optcarrot::PPU#main_loop (ppu.rb:1194)
+       41   2.9%  Optcarrot::APU#proceed (apu.rb:225)
+       38   2.7%  Array#transpose (native)
+       36   2.6%  Optcarrot::PPU#evaluate_sprites_odd (ppu.rb:685)
+       35   2.5%  Class#new (class.rb:17)
+       35   2.5%  Optcarrot::NES#initialize (nes.rb:9)
 
 JIT units by samples in their code (top 30)
   # Samples whose PC was in the machine code of one compilation: a whole
@@ -103,189 +103,189 @@ JIT units by samples in their code (top 30)
   # the unit are part of it; the runtime functions it calls are not.
   # code: the unit's machine code size.
   samples      %      code  kind   method <class of self>
-      376  31.0%   319678B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-      285  23.5%   367126B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 950] <Optcarrot::PPU>
-       44   3.6%     8443B  method Optcarrot::CPU#run (cpu.rb:926) <Optcarrot::CPU>
-       37   3.1%      892B  method Optcarrot::CPU#fetch (cpu.rb:128) <Optcarrot::CPU>
-       34   2.8%   318477B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-       33   2.7%     2802B  method Optcarrot::PPU#open_attr (ppu.rb:605) <Optcarrot::PPU>
-       19   1.6%     4604B  method Optcarrot::CPU#zpg (cpu.rb:327) <Optcarrot::CPU>
-       13   1.1%     2608B  method Optcarrot::CPU#r_op (cpu.rb:877) <Optcarrot::CPU>
-       10   0.8%     3413B  method block (3 levels) in <class:PPU> (ppu.rb:45) <#<Class:Optcarrot::PPU>>
-       10   0.8%     7043B  method Optcarrot::CPU#branch (cpu.rb:274) <Optcarrot::CPU>
-        9   0.7%     7589B  loop   Optcarrot::CPU#run (cpu.rb:926) [loop at line 928] <Optcarrot::CPU>
-        5   0.4%    20516B  method Optcarrot::APU::Mixer#sample (apu.rb:377) <Optcarrot::APU::Mixer>
-        4   0.3%   163290B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-        4   0.3%     2080B  method Optcarrot::CPU#_cmp (cpu.rb:586) <Optcarrot::CPU>
-        4   0.3%     5641B  method Optcarrot::APU#do_clock (apu.rb:133) <Optcarrot::APU>
-        4   0.3%    14809B  method Optcarrot::APU::Pulse#sample (apu.rb:559) <Optcarrot::APU::Pulse>
-        4   0.3%     9864B  method Optcarrot::APU::Noise#sample (apu.rb:702) <Optcarrot::APU::Noise>
-        3   0.2%     5764B  method Optcarrot::CPU#abs (cpu.rb:357) <Optcarrot::CPU>
-        3   0.2%     1313B  method Optcarrot::CPU#_beq (cpu.rb:524) <Optcarrot::CPU>
-        3   0.2%    11706B  method Optcarrot::APU#clock_dmc (apu.rb:186) <Optcarrot::APU>
-        3   0.2%    11402B  method Optcarrot::APU::Triangle#sample (apu.rb:645) <Optcarrot::APU::Triangle>
-        2   0.2%     1349B  method block in Optcarrot::CPU#add_mappings (cpu.rb:119) <Optcarrot::CPU>
-        2   0.2%    32731B  method Optcarrot::PPU#poke_2007 (ppu.rb:460) <Optcarrot::PPU>
-        2   0.2%    28340B  method Optcarrot::CPU#do_clock (cpu.rb:906) <Optcarrot::CPU>
-        2   0.2%     4058B  method Optcarrot::APU#proceed (apu.rb:225) <Optcarrot::APU>
-        2   0.2%    10494B  method Optcarrot::APU::Noise#sample (apu.rb:702) <Optcarrot::APU::Noise>
-        1   0.1%     7254B  method block in Optcarrot::PPU#setup_lut (ppu.rb:200) <Optcarrot::PPU>
-        1   0.1%     1055B  loop   Optcarrot::PPU#vsync (ppu.rb:260) [loop at line 265] <Optcarrot::PPU>
-        1   0.1%    12865B  method Optcarrot::APU::Mixer#sample (apu.rb:377) <Optcarrot::APU::Mixer>
-        1   0.1%     3158B  method Optcarrot::APU::Noise#sample (apu.rb:702) <Optcarrot::APU::Noise>
+      317  22.6%   299784B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+      306  21.8%   317299B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 950] <Optcarrot::PPU>
+       63   4.5%      899B  method Optcarrot::CPU#fetch (cpu.rb:128) <Optcarrot::CPU>
+       57   4.1%     3078B  method Optcarrot::PPU#open_attr (ppu.rb:605) <Optcarrot::PPU>
+       46   3.3%     8378B  method Optcarrot::CPU#run (cpu.rb:926) <Optcarrot::CPU>
+       37   2.6%   298568B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+       19   1.4%     2622B  method Optcarrot::CPU#r_op (cpu.rb:877) <Optcarrot::CPU>
+       18   1.3%     6915B  method Optcarrot::CPU#branch (cpu.rb:274) <Optcarrot::CPU>
+       17   1.2%     1320B  method Optcarrot::CPU#_beq (cpu.rb:524) <Optcarrot::CPU>
+       17   1.2%     4726B  method Optcarrot::CPU#zpg (cpu.rb:327) <Optcarrot::CPU>
+       16   1.1%     7489B  loop   Optcarrot::CPU#run (cpu.rb:926) [loop at line 928] <Optcarrot::CPU>
+       15   1.1%     3420B  method block (3 levels) in <class:PPU> (ppu.rb:45) <#<Class:Optcarrot::PPU>>
+        9   0.6%     5272B  method Optcarrot::APU#do_clock (apu.rb:133) <Optcarrot::APU>
+        8   0.6%     2086B  method Optcarrot::CPU#_cmp (cpu.rb:586) <Optcarrot::CPU>
+        6   0.4%    18173B  method Optcarrot::APU::Mixer#sample (apu.rb:377) <Optcarrot::APU::Mixer>
+        6   0.4%    13418B  method Optcarrot::APU::Pulse#sample (apu.rb:559) <Optcarrot::APU::Pulse>
+        6   0.4%     9269B  method Optcarrot::APU::Noise#sample (apu.rb:702) <Optcarrot::APU::Noise>
+        5   0.4%     3175B  method Optcarrot::APU::Noise#sample (apu.rb:702) <Optcarrot::APU::Noise>
+        4   0.3%   160362B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+        3   0.2%     1638B  method Optcarrot::CPU#store (cpu.rb:132) <Optcarrot::CPU>
+        3   0.2%    11528B  method Optcarrot::CPU#abs_reg (cpu.rb:365) <Optcarrot::CPU>
+        3   0.2%     9900B  method Optcarrot::APU::Noise#sample (apu.rb:702) <Optcarrot::APU::Noise>
+        2   0.1%    28374B  method Optcarrot::PPU#poke_2007 (ppu.rb:460) <Optcarrot::PPU>
+        2   0.1%    10023B  method Optcarrot::CPU#ind_y (cpu.rb:403) <Optcarrot::CPU>
+        2   0.1%     3853B  method Optcarrot::APU#proceed (apu.rb:225) <Optcarrot::APU>
+        2   0.1%    11011B  method Optcarrot::APU#clock_dmc (apu.rb:186) <Optcarrot::APU>
+        1   0.1%     2654B  method Array#each (array.rb:124) <Array>
+        1   0.1%     1356B  method block in Optcarrot::CPU#add_mappings (cpu.rb:119) <Optcarrot::CPU>
+        1   0.1%    13453B  method block in Optcarrot::PPU#setup_lut (ppu.rb:209) <Optcarrot::PPU>
+        1   0.1%     2864B  method Optcarrot::CPU#update (cpu.rb:167) <Optcarrot::CPU>
 
 frameless-inlined callees by self samples (top 30)
   # The part of "methods by self time" spent in the code of a callee the JIT
   # inlined without a frame, by callee and by the method whose frame it ran
   # in (the caller, or the caller's caller for a nested inlining).
      self      %  callee <- method whose frame it ran in
-      198  16.3%  Optcarrot::PPU#render_pixel (ppu.rb:806) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       57   4.7%  Optcarrot::PPU#load_tiles (ppu.rb:674) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       52   4.3%  Optcarrot::PPU#evaluate_sprites_even (ppu.rb:680) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       28   2.3%  Optcarrot::PPU#wait_one_clock (ppu.rb:905) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       18   1.5%  Optcarrot::PPU#fetch_bg_pattern_1 (ppu.rb:624) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       15   1.2%  Optcarrot::PPU#evaluate_sprites_odd (ppu.rb:685) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       14   1.2%  Optcarrot::PPU#fetch_name (ppu.rb:600) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       12   1.0%  Optcarrot::PPU#evaluate_sprites_odd_phase_1 (ppu.rb:712) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       11   0.9%  Optcarrot::PPU#scroll_clock_x (ppu.rb:629) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       10   0.8%  Optcarrot::PPU#update_enabled_flags (ppu.rb:855) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-        8   0.7%  Optcarrot::PPU#fetch_bg_pattern_0 (ppu.rb:619) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-        8   0.7%  Optcarrot::PPU#wait_one_clock (ppu.rb:905) <- block in Optcarrot::PPU#main_loop (ppu.rb:1194)
-        7   0.6%  Optcarrot::PPU#open_pattern (ppu.rb:549) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-        4   0.3%  Optcarrot::PPU#fetch_bg_pattern_1 (ppu.rb:624) <- Optcarrot::PPU#main_loop (ppu.rb:943)
-        3   0.2%  Optcarrot::PPU#open_pattern (ppu.rb:549) <- block in Optcarrot::PPU#main_loop (ppu.rb:1194)
-        3   0.2%  Optcarrot::PPU#open_name (ppu.rb:594) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-        3   0.2%  Optcarrot::PPU#open_name (ppu.rb:594) <- block in Optcarrot::PPU#main_loop (ppu.rb:1194)
-        3   0.2%  Optcarrot::PPU#fetch_attr (ppu.rb:611) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-        3   0.2%  Optcarrot::PPU#evaluate_sprites_odd_phase_9 (ppu.rb:788) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-        2   0.2%  Optcarrot::PPU#open_name (ppu.rb:594) <- Optcarrot::PPU#main_loop (ppu.rb:943)
-        2   0.2%  Optcarrot::PPU#fetch_bg_pattern_0 (ppu.rb:619) <- Optcarrot::PPU#main_loop (ppu.rb:943)
-        2   0.2%  Optcarrot::PPU#scroll_clock_y (ppu.rb:648) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-        1   0.1%  Optcarrot::CPU#peek16 (cpu.rb:136) <- Optcarrot::CPU#abs (cpu.rb:357)
-        1   0.1%  Optcarrot::CPU#peek16 (cpu.rb:136) <- Optcarrot::CPU#_jmp_a (cpu.rb:486)
-        1   0.1%  Optcarrot::CPU#current_clock (cpu.rb:146) <- Optcarrot::APU#do_clock (apu.rb:133)
-        1   0.1%  Optcarrot::PPU#open_pattern (ppu.rb:549) <- Optcarrot::PPU#main_loop (ppu.rb:943)
+      251  17.9%  Optcarrot::PPU#render_pixel (ppu.rb:806) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       71   5.1%  Optcarrot::PPU#load_tiles (ppu.rb:674) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       34   2.4%  Optcarrot::PPU#evaluate_sprites_even (ppu.rb:680) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       22   1.6%  Optcarrot::PPU#evaluate_sprites_odd_phase_1 (ppu.rb:712) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       21   1.5%  Optcarrot::PPU#fetch_name (ppu.rb:600) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       20   1.4%  Optcarrot::PPU#fetch_bg_pattern_1 (ppu.rb:624) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       20   1.4%  Optcarrot::PPU#wait_one_clock (ppu.rb:905) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       17   1.2%  Optcarrot::PPU#scroll_clock_x (ppu.rb:629) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       14   1.0%  Optcarrot::PPU#fetch_bg_pattern_0 (ppu.rb:619) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       10   0.7%  Optcarrot::PPU#evaluate_sprites_odd (ppu.rb:685) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+        8   0.6%  Optcarrot::PPU#open_pattern (ppu.rb:549) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+        8   0.6%  Optcarrot::PPU#update_enabled_flags (ppu.rb:855) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+        5   0.4%  Optcarrot::CPU#current_clock (cpu.rb:146) <- Optcarrot::APU#do_clock (apu.rb:133)
+        5   0.4%  Optcarrot::PPU#open_name (ppu.rb:594) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+        5   0.4%  Optcarrot::PPU#fetch_attr (ppu.rb:611) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+        4   0.3%  Optcarrot::PPU#scroll_clock_y (ppu.rb:648) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+        4   0.3%  Optcarrot::PPU#evaluate_sprites_odd_phase_9 (ppu.rb:788) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+        4   0.3%  Optcarrot::PPU#wait_two_clocks (ppu.rb:910) <- block in Optcarrot::PPU#main_loop (ppu.rb:1194)
+        3   0.2%  Optcarrot::PPU#fetch_name (ppu.rb:600) <- Optcarrot::PPU#main_loop (ppu.rb:943)
+        3   0.2%  Optcarrot::PPU#fetch_bg_pattern_0 (ppu.rb:619) <- Optcarrot::PPU#main_loop (ppu.rb:943)
+        2   0.1%  Optcarrot::PPU#preload_tiles (ppu.rb:669) <- Optcarrot::PPU#main_loop (ppu.rb:943)
+        2   0.1%  Optcarrot::PPU#wait_one_clock (ppu.rb:905) <- Optcarrot::PPU#main_loop (ppu.rb:943)
+        2   0.1%  Optcarrot::PPU#wait_one_clock (ppu.rb:905) <- block in Optcarrot::PPU#main_loop (ppu.rb:1194)
+        1   0.1%  Optcarrot::Pad#peek (pad.rb:74) <- Optcarrot::Pads#peek_401x (pad.rb:25)
+        1   0.1%  Optcarrot::CPU#next_frame_clock (cpu.rb:150) <- Optcarrot::PPU#main_loop (ppu.rb:943)
+        1   0.1%  Optcarrot::CPU#pull8 (cpu.rb:307) <- Optcarrot::CPU#_rts (cpu.rb:507)
+        1   0.1%  Optcarrot::PPU#open_pattern (ppu.rb:549) <- block in Optcarrot::PPU#main_loop (ppu.rb:1194)
         1   0.1%  Optcarrot::PPU#update_address_line (ppu.rb:583) <- Optcarrot::PPU#open_attr (ppu.rb:605)
-        1   0.1%  Optcarrot::PPU#update_address_line (ppu.rb:583) <- block in Optcarrot::PPU#main_loop (ppu.rb:1194)
-        1   0.1%  Optcarrot::PPU#fetch_name (ppu.rb:600) <- Optcarrot::PPU#main_loop (ppu.rb:943)
-        1   0.1%  Optcarrot::PPU#fetch_attr (ppu.rb:611) <- Optcarrot::PPU#main_loop (ppu.rb:943)
+        1   0.1%  Optcarrot::PPU#update_address_line (ppu.rb:583) <- block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+        1   0.1%  Optcarrot::PPU#open_name (ppu.rb:594) <- block in Optcarrot::PPU#main_loop (ppu.rb:1194)
 
 native functions by self samples (top 30)
   # Samples outside generated code, by the Rust / C function the PC was in
   # (not its callers), with the category the sample was counted in.
      self      %  [category] function
-       16   1.3%  [malloc] mi_page_free_list_extend
-       15   1.2%  [native] monoruby::codegen::runtime::jit_handle_arguments_no_block_for_send_splat
-       14   1.2%  [malloc] monoruby::prof::enter_malloc_slow
-       13   1.1%  [native] <monoruby::value::rvalue::array::Array>::push
-       12   1.0%  [malloc] monoruby::prof::enter_free_slow
-       11   0.9%  [native] core::slice::rotate::ptr_rotate::<monoruby::value::Value>
-        9   0.7%  [native] monoruby::builtins::array::ary_rotate_
-        8   0.7%  [native] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::alloc
-        8   0.7%  [native] libc.so.6+0x1a0700
-        8   0.7%  [native] monoruby::codegen::runtime::args::fill_positional_args
-        7   0.6%  [compile] __memmove_avx_unaligned_erms
-        6   0.5%  [native] __memmove_avx_unaligned_erms
-        6   0.5%  [native] monoruby::codegen::runtime::args::resolve_lazy_forwarding
-        5   0.4%  [native] monoruby::codegen::runtime::args::set_frame_arguments_send_splat
-        4   0.3%  [compile] <monoasm::jit_memory::JitMemory>::encode
-        3   0.2%  [compile] <monoruby::codegen::jitgen::context::JitContext>::incoming_context
-        3   0.2%  [compile] monoruby::codegen::jitgen::context::max_virt_fpreg_id
-        3   0.2%  [gc] <monoruby::value::rvalue::RValue as monoruby::alloc::GCBox>::mark_children
+       20   1.4%  [native] monoruby::codegen::runtime::jit_handle_arguments_no_block_for_send_splat
+       18   1.3%  [malloc] monoruby::prof::enter_free_slow
+       17   1.2%  [native] monoruby::builtins::array::ary_rotate_
+       16   1.1%  [malloc] monoruby::prof::enter_malloc_slow
+       14   1.0%  [compile] __memcpy_avx512_unaligned_erms
+       14   1.0%  [native] monoruby::codegen::runtime::args::resolve_lazy_forwarding
+       13   0.9%  [native] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::alloc
+       13   0.9%  [native] <monoruby::value::rvalue::array::Array>::push
+       12   0.9%  [native] monoruby::codegen::runtime::args::fill_positional_args
+       11   0.8%  [malloc] mi_page_free_list_extend
+       10   0.7%  [gc] <monoruby::value::rvalue::RValue as monoruby::alloc::GCBox>::mark_children
+        9   0.6%  [compile] <monoasm::jit_memory::JitMemory>::encode
+        7   0.5%  [native] core::slice::rotate::ptr_rotate::<monoruby::value::Value>
+        6   0.4%  [native] __memcpy_avx512_unaligned_erms
+        6   0.4%  [native] monoruby::builtins::array::transpose
+        5   0.4%  [native] libc.so.6+0x1a1640
+        4   0.3%  [compile] <alloc::rc::Rc<monoruby::codegen::jitgen::state::AbstractFrame>>::make_mut
+        4   0.3%  [gc] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::mark
+        3   0.2%  [compile] <monoruby::codegen::jitgen::asmir::AsmInst>::fpr_operands
+        3   0.2%  [compile] <monoruby::codegen::jitgen::context::JitContext>::gen_bridges_for_branches
         3   0.2%  [malloc] _mi_page_malloc_zero
-        3   0.2%  [native] monoruby::builtins::array::transpose
+        3   0.2%  [malloc] _mi_theap_malloc_zero
+        3   0.2%  [malloc] mi_free
+        3   0.2%  [native] <hashbrown::map::HashMap<(monoruby::globals::store::iseq::ISeqId, monoruby::globals::store::class::ClassId, core::option::Option<monoruby::bytecode::BcIndex>), (), core::hash::BuildHasherDefault<fxhash::FxHasher>>>::insert
+        3   0.2%  [native] <monoruby::executor::Executor>::find_method_in
+        3   0.2%  [native] <monoruby::executor::Executor>::invoke_block_map1::inner::<core::iter::adapters::map::Map<core::ops::range::Range<i64>, <monoruby::value::Value>::integer>>
+        3   0.2%  [native] <monoruby::value::rvalue::hash::HashRef>::pos_with_hash
         3   0.2%  [prof] <hashbrown::map::HashMap<(core::option::Option<monoruby::globals::store::function::FuncId>, u32, u64), u64, core::hash::BuildHasherDefault<fxhash::FxHasher>>>::rustc_entry
-        3   0.2%  [prof] process_vm_readv
-        2   0.2%  [compile] <monoasm::jit_memory::JitMemory>::enc_vex
-        2   0.2%  [compile] <monoasm::jit_memory::JitMemory>::modrm
-        2   0.2%  [compile] <monoasm::jit_memory::JitMemory>::write_reloc
-        2   0.2%  [compile] <monoruby::alloc::RurubyAlloc as core::alloc::global::GlobalAlloc>::alloc
-        2   0.2%  [compile] <monoruby::codegen::jitgen::context::JitContext>::restore_unfrozen
-        2   0.2%  [compile] <monoruby::codegen::jitgen::trace_ir::TraceIr>::from_pc
-        2   0.2%  [gc] <monoruby::alloc::Allocator<monoruby::value::rvalue::RValue>>::drain_mark_queue
-        2   0.2%  [malloc] _mi_bin_size
+        3   0.2%  [prof] <monoruby::value::rvalue::RValue>::pack
+        2   0.1%  [compile] <core::iter::adapters::flatten::FlatMap<core::ops::range::Range<usize>, core::iter::adapters::map::Map<core::iter::adapters::filter::Filter<core::slice::iter::Iter<monoruby::codegen::jitgen::gp_alloc::Holder>, <monoruby::codegen::jitgen::gp_alloc::GpRegFile>::pairs<<monoruby::codegen::jitgen::gp_alloc::GpRegFile>::dirty_residents::{closure#0}>::{closure#0}::{closure#0}>, <monoruby::codegen::jitgen::gp_alloc::GpRegFile>::pairs<<monoruby::codegen::jitgen::gp_alloc::GpRegFile>::dirty_residents::{closure#0}>::{closure#0}::{closure#1}>, <monoruby::codegen::jitgen::gp_alloc::GpRegFile>::pairs<<monoruby::codegen::jitgen::gp_alloc::GpRegFile>::dirty_residents::{closure#0}>::{closure#0}> as core::iter::traits::iterator::Iterator>::next
 
----- JIT: 306 compiles (27 loop, 0 abandoned), 105.621 ms, 5000535 bytes of code ----
+---- JIT: 300 compiles (27 loop, 0 abandoned), 168.343 ms, 4461071 bytes of code ----
 
 compiles by time (top 30)
   # The slowest compilations. One row per compilation: a method compiled
   # twice is two rows.
           time     code  kind   method <class of self>
-     15.996 ms  367174B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 950] <Optcarrot::PPU>
-     13.601 ms  367126B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 950] <Optcarrot::PPU>
-      7.630 ms  319678B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-      6.745 ms  318477B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-      6.738 ms  319177B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-      6.367 ms  251131B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-      4.283 ms  163290B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-      4.096 ms  211784B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-      1.825 ms  160289B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      1.715 ms  160268B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      1.645 ms  161998B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      1.629 ms    8044B  method block (2 levels) in Optcarrot::Palette#defacto_palette (palette.rb:28) <#<Class:Optcarrot::Palette>>
-      1.608 ms  156746B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      1.378 ms  110056B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      1.125 ms   87931B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      1.038 ms   79183B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      0.615 ms    6161B  method block in RbConfig.expand (rbconfig.rb:310) <#<Class:RbConfig>>
-      0.605 ms   50106B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      0.477 ms   44702B  method block in Optcarrot::PPU#main_loop (ppu.rb:1194) <Optcarrot::PPU>
-      0.475 ms   41026B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      0.457 ms   43763B  method block in Optcarrot::PPU#main_loop (ppu.rb:1194) <Optcarrot::PPU>
-      0.455 ms   28012B  method Optcarrot::APU#clock_oscillators (apu.rb:174) <Optcarrot::APU>
-      0.452 ms   27022B  method Optcarrot::APU#clock_oscillators (apu.rb:174) <Optcarrot::APU>
-      0.446 ms   44093B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      0.439 ms    9619B  method Optcarrot::APU#clock_dmc (apu.rb:186) <Optcarrot::APU>
-      0.438 ms   32731B  method Optcarrot::PPU#poke_2007 (ppu.rb:460) <Optcarrot::PPU>
-      0.423 ms   38998B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      0.393 ms   27989B  method Optcarrot::APU#clock_oscillators (apu.rb:174) <Optcarrot::APU>
-      0.393 ms   28733B  method Optcarrot::PPU#poke_2007 (ppu.rb:460) <Optcarrot::PPU>
-      0.375 ms   11706B  method Optcarrot::APU#clock_dmc (apu.rb:186) <Optcarrot::APU>
+     22.482 ms  317345B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 950] <Optcarrot::PPU>
+     20.734 ms  317299B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 950] <Optcarrot::PPU>
+     12.204 ms  299784B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+     11.574 ms  299361B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+     11.534 ms  298568B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+     10.591 ms  242576B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+      7.044 ms  208120B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+      5.983 ms  160362B  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+      3.048 ms  144758B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      2.977 ms  144778B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      2.752 ms  147043B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      2.740 ms  141407B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      1.967 ms   76278B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      1.281 ms   38509B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      1.155 ms    9637B  method Optcarrot::APU::Oscillator#poke_3 (apu.rb:438) <Optcarrot::APU::Pulse>
+      1.085 ms   43816B  method block in Optcarrot::PPU#main_loop (ppu.rb:1194) <Optcarrot::PPU>
+      0.919 ms   12784B  method Optcarrot::APU::Mixer#sample (apu.rb:377) <Optcarrot::APU::Mixer>
+      0.899 ms    8051B  method block (2 levels) in Optcarrot::Palette#defacto_palette (palette.rb:28) <#<Class:Optcarrot::Palette>>
+      0.823 ms   25031B  method Optcarrot::APU#clock_oscillators (apu.rb:174) <Optcarrot::APU>
+      0.811 ms   44797B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      0.766 ms   32180B  method Optcarrot::PPU#poke_2007 (ppu.rb:460) <Optcarrot::PPU>
+      0.730 ms   28374B  method Optcarrot::PPU#poke_2007 (ppu.rb:460) <Optcarrot::PPU>
+      0.706 ms   43009B  method block in Optcarrot::PPU#main_loop (ppu.rb:1194) <Optcarrot::PPU>
+      0.678 ms   25752B  method Optcarrot::CPU#do_clock (cpu.rb:906) <Optcarrot::CPU>
+      0.668 ms   30210B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      0.629 ms   17726B  method block (2 levels) in Optcarrot::Config::Parser#find_option (config.rb:124) <Optcarrot::Config::Parser>
+      0.618 ms   28182B  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      0.611 ms   23359B  method block in Optcarrot::PPU#main_loop (ppu.rb:975) <Optcarrot::PPU>
+      0.601 ms   17674B  method block in Optcarrot::PPU#main_loop (ppu.rb:953) <Optcarrot::PPU>
+      0.600 ms   17684B  method block in Optcarrot::PPU#main_loop (ppu.rb:953) <Optcarrot::PPU>
 
 compiled more than once (top 30)
   # Recompiles: the same method or loop compiled again for the same class of
   # self, with the time all its compilations took together.
   times     total time  kind   method <class of self>
-     11 x    12.283 ms  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
-      6 x    35.859 ms  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
-      5 x     1.763 ms  method block in Optcarrot::PPU#main_loop (ppu.rb:1194) <Optcarrot::PPU>
-      5 x     1.350 ms  method Optcarrot::APU#clock_dmc (apu.rb:186) <Optcarrot::APU>
-      5 x     0.882 ms  method Optcarrot::APU::Pulse#sample (apu.rb:559) <Optcarrot::APU::Pulse>
-      5 x     0.473 ms  method Optcarrot::APU::Triangle#sample (apu.rb:645) <Optcarrot::APU::Triangle>
-      4 x     1.655 ms  method Optcarrot::APU#clock_oscillators (apu.rb:174) <Optcarrot::APU>
-      4 x     0.720 ms  loop   Optcarrot::APU#proceed (apu.rb:225) [loop at line 226] <Optcarrot::APU>
-      4 x     0.691 ms  method Optcarrot::APU::Noise#sample (apu.rb:702) <Optcarrot::APU::Noise>
-      4 x     0.568 ms  method block in Optcarrot::PPU#setup_lut (ppu.rb:209) <Optcarrot::PPU>
-      4 x     0.373 ms  method Optcarrot::PPU#peek_2002 (ppu.rb:394) <Optcarrot::PPU>
-      4 x     0.150 ms  method Optcarrot::APU::Triangle#active? (apu.rb:610) <Optcarrot::APU::Triangle>
-      4 x     0.111 ms  method Optcarrot::PPU#fetch_name (ppu.rb:600) <Optcarrot::PPU>
-      4 x     0.101 ms  method Optcarrot::PPU#fetch_bg_pattern_1 (ppu.rb:624) <Optcarrot::PPU>
-      3 x     1.191 ms  method Optcarrot::PPU#poke_2007 (ppu.rb:460) <Optcarrot::PPU>
-      3 x     0.687 ms  method block in Optcarrot::PPU#main_loop (ppu.rb:953) <Optcarrot::PPU>
-      3 x     0.469 ms  method Optcarrot::APU::Mixer#sample (apu.rb:377) <Optcarrot::APU::Mixer>
-      3 x     0.372 ms  method Optcarrot::PPU#run (ppu.rb:878) <Optcarrot::PPU>
-      3 x     0.335 ms  method Optcarrot::APU::Oscillator#clock_envelope (apu.rb:464) <Optcarrot::APU::Noise>
-      3 x     0.304 ms  method Optcarrot::APU::Oscillator#clock_envelope (apu.rb:464) <Optcarrot::APU::Pulse>
-      3 x     0.266 ms  loop   Optcarrot::CPU#run (cpu.rb:926) [loop at line 929] <Optcarrot::CPU>
-      3 x     0.243 ms  method Optcarrot::CPU#branch (cpu.rb:274) <Optcarrot::CPU>
-      3 x     0.182 ms  method Optcarrot::APU::Envelope#clock (apu.rb:330) <Optcarrot::APU::Envelope>
-      3 x     0.150 ms  method Optcarrot::PPU#render_pixel (ppu.rb:806) <Optcarrot::PPU>
-      3 x     0.119 ms  method Optcarrot::APU::Triangle#clock_linear_counter (apu.rb:631) <Optcarrot::APU::Triangle>
-      3 x     0.074 ms  method Optcarrot::PPU#open_attr (ppu.rb:605) <Optcarrot::PPU>
-      3 x     0.058 ms  method Optcarrot::PPU#open_name (ppu.rb:594) <Optcarrot::PPU>
-      3 x     0.055 ms  method Optcarrot::APU::Envelope#update_output (apu.rb:352) <Optcarrot::APU::Envelope>
-      3 x     0.054 ms  method Optcarrot::PPU#preload_tiles (ppu.rb:669) <Optcarrot::PPU>
-      3 x     0.044 ms  method Optcarrot::PPU#open_pattern (ppu.rb:549) <Optcarrot::PPU>
+      9 x    16.861 ms  method block in Optcarrot::PPU#main_loop (ppu.rb:1116) <Optcarrot::PPU>
+      6 x    58.929 ms  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 1008] <Optcarrot::PPU>
+      5 x     2.974 ms  method block in Optcarrot::PPU#main_loop (ppu.rb:1194) <Optcarrot::PPU>
+      5 x     1.612 ms  method Optcarrot::APU#clock_dmc (apu.rb:186) <Optcarrot::APU>
+      5 x     1.328 ms  method Optcarrot::APU::Pulse#sample (apu.rb:559) <Optcarrot::APU::Pulse>
+      5 x     0.788 ms  method Optcarrot::APU::Triangle#sample (apu.rb:645) <Optcarrot::APU::Triangle>
+      4 x     1.314 ms  loop   Optcarrot::APU#proceed (apu.rb:225) [loop at line 226] <Optcarrot::APU>
+      4 x     1.275 ms  method Optcarrot::APU::Noise#sample (apu.rb:702) <Optcarrot::APU::Noise>
+      4 x     1.114 ms  method block in Optcarrot::PPU#setup_lut (ppu.rb:209) <Optcarrot::PPU>
+      4 x     0.717 ms  method Optcarrot::PPU#peek_2002 (ppu.rb:394) <Optcarrot::PPU>
+      4 x     0.362 ms  method Optcarrot::APU::Triangle#active? (apu.rb:610) <Optcarrot::APU::Triangle>
+      4 x     0.199 ms  method Optcarrot::PPU#fetch_bg_pattern_1 (ppu.rb:624) <Optcarrot::PPU>
+      3 x     2.090 ms  method Optcarrot::PPU#poke_2007 (ppu.rb:460) <Optcarrot::PPU>
+      3 x     1.950 ms  method Optcarrot::APU#clock_oscillators (apu.rb:174) <Optcarrot::APU>
+      3 x     1.473 ms  method block in Optcarrot::PPU#main_loop (ppu.rb:953) <Optcarrot::PPU>
+      3 x     1.430 ms  method Optcarrot::APU::Mixer#sample (apu.rb:377) <Optcarrot::APU::Mixer>
+      3 x     0.695 ms  method Optcarrot::PPU#run (ppu.rb:878) <Optcarrot::PPU>
+      3 x     0.464 ms  method Optcarrot::APU::Oscillator#clock_envelope (apu.rb:464) <Optcarrot::APU::Pulse>
+      3 x     0.453 ms  method Optcarrot::CPU#branch (cpu.rb:274) <Optcarrot::CPU>
+      3 x     0.406 ms  loop   Optcarrot::CPU#run (cpu.rb:926) [loop at line 929] <Optcarrot::CPU>
+      3 x     0.309 ms  method Optcarrot::APU::Envelope#clock (apu.rb:330) <Optcarrot::APU::Envelope>
+      3 x     0.238 ms  method Optcarrot::PPU#render_pixel (ppu.rb:806) <Optcarrot::PPU>
+      3 x     0.172 ms  method Optcarrot::PPU#fetch_name (ppu.rb:600) <Optcarrot::PPU>
+      3 x     0.124 ms  method Optcarrot::PPU#open_attr (ppu.rb:605) <Optcarrot::PPU>
+      3 x     0.105 ms  method Optcarrot::PPU#preload_tiles (ppu.rb:669) <Optcarrot::PPU>
+      3 x     0.092 ms  method Optcarrot::PPU#open_name (ppu.rb:594) <Optcarrot::PPU>
+      3 x     0.084 ms  method Optcarrot::PPU#open_pattern (ppu.rb:549) <Optcarrot::PPU>
+      2 x    43.216 ms  loop   Optcarrot::PPU#main_loop (ppu.rb:943) [loop at line 950] <Optcarrot::PPU>
+      2 x     0.823 ms  method Optcarrot::CPU#do_clock (cpu.rb:906) <Optcarrot::CPU>
+      2 x     0.541 ms  method Optcarrot::CPU#ind_y (cpu.rb:403) <Optcarrot::CPU>
 
----- objects: 394081 allocated ----
+---- objects: 394068 allocated ----
   # Every object allocation, counted exactly. The JIT's inline allocation is
   # off while they are counted, so the times of this run are not representative.
 
 objects by class (top 30)
   # Objects allocated, by their class at allocation.
      objects      %  class
-      385009  97.7%  Array
-        7251   1.8%  String
+      385005  97.7%  Array
+        7242   1.8%  String
          621   0.2%  MatchData
          601   0.2%  Class
          103   0.0%  Encoding
@@ -323,7 +323,7 @@ objects by allocating method (top 30)
       262152  66.5%  Array#transpose (native)
        69634  17.7%  block in Optcarrot::PPU#setup_lut (ppu.rb:200)
        33920   8.6%  block in Optcarrot::PPU#setup_lut (ppu.rb:209)
-       15080   3.8%  <no ruby frame>
+       15072   3.8%  <no ruby frame>
         5872   1.5%  Optcarrot::PPU#run (ppu.rb:878)
         1024   0.3%  Array#uniq! (native)
          866   0.2%  block (2 levels) in Optcarrot::Palette#defacto_palette (palette.rb:28)
@@ -331,7 +331,7 @@ objects by allocating method (top 30)
          628   0.2%  Kernel#require_relative (native)
          528   0.1%  block in Optcarrot::PPU#reset (ppu.rb:187)
          492   0.1%  block in Optcarrot::CPU.op (cpu.rb:958)
-         445   0.1%  Optcarrot::PPU#wait_one_clock (ppu.rb:905)
+         441   0.1%  Optcarrot::PPU#wait_one_clock (ppu.rb:905)
          406   0.1%  block (2 levels) in Optcarrot::Config::Parser#find_option (config.rb:124)
          320   0.1%  Symbol#to_s (native)
          267   0.1%  Hash#each (hash.rb:26)
@@ -341,7 +341,7 @@ objects by allocating method (top 30)
          118   0.0%  Optcarrot::CPU#store (cpu.rb:132)
          118   0.0%  Optcarrot::PPU#wait_frame (ppu.rb:897)
          117   0.0%  <class:Config> (config.rb:3)
-         109   0.0%  Optcarrot::PPU#wait_two_clocks (ppu.rb:910)
+         108   0.0%  Optcarrot::PPU#wait_two_clocks (ppu.rb:910)
          100   0.0%  Range#map (range.rb:152)
           75   0.0%  Kernel#method (native)
           50   0.0%  Range#__builtin_map (native)
@@ -357,16 +357,16 @@ objects by allocating method and class (top 30)
       262152  66.5%  Array                          Array#transpose (native)
        69634  17.7%  Array                          block in Optcarrot::PPU#setup_lut (ppu.rb:200)
        33920   8.6%  Array                          block in Optcarrot::PPU#setup_lut (ppu.rb:209)
-        8305   2.1%  Array                          <no ruby frame>
+        8306   2.1%  Array                          <no ruby frame>
         5872   1.5%  Array                          Optcarrot::PPU#run (ppu.rb:878)
-        5356   1.4%  String                         <no ruby frame>
+        5347   1.4%  String                         <no ruby frame>
         1024   0.3%  Array                          Array#uniq! (native)
          866   0.2%  Array                          block (2 levels) in Optcarrot::Palette#defacto_palette (palette.rb:28)
          744   0.2%  String                         block (3 levels) in Optcarrot::Config::Parser#find_option (config.rb:125)
          621   0.2%  MatchData                      <no ruby frame>
          539   0.1%  Class                          <no ruby frame>
          528   0.1%  Array                          block in Optcarrot::PPU#reset (ppu.rb:187)
-         445   0.1%  Array                          Optcarrot::PPU#wait_one_clock (ppu.rb:905)
+         441   0.1%  Array                          Optcarrot::PPU#wait_one_clock (ppu.rb:905)
          406   0.1%  Array                          block (2 levels) in Optcarrot::Config::Parser#find_option (config.rb:124)
          404   0.1%  Array                          block in Optcarrot::CPU.op (cpu.rb:958)
          334   0.1%  String                         Kernel#require_relative (native)
@@ -378,14 +378,14 @@ objects by allocating method and class (top 30)
          119   0.0%  Array                          Optcarrot::APU#flush_sound (apu.rb:211)
          118   0.0%  Array                          Optcarrot::CPU#store (cpu.rb:132)
          118   0.0%  Array                          Optcarrot::PPU#wait_frame (ppu.rb:897)
-         109   0.0%  Array                          Optcarrot::PPU#wait_two_clocks (ppu.rb:910)
+         108   0.0%  Array                          Optcarrot::PPU#wait_two_clocks (ppu.rb:910)
          103   0.0%  Encoding                       <no ruby frame>
           88   0.0%  String                         block in Optcarrot::CPU.op (cpu.rb:958)
           75   0.0%  Method                         Kernel#method (native)
           63   0.0%  String                         <class:Config> (config.rb:3)
           51   0.0%  Module                         <no ruby frame>
 
----- GC: 9 collections, 10.559 ms (10.445 ms in pauses, 0.114 ms of lazy sweep) ----
+---- GC: 9 collections, 18.915 ms (18.590 ms in pauses, 0.325 ms of lazy sweep) ----
 
 collections by kind
   # Every collection, timed. time = mark + sweep; us/GC = time per collection;
@@ -393,14 +393,14 @@ collections by kind
   # done outside the pauses, page by page as the allocator needs cells (and
   # the rest of it before the next collection); count = stretches of it.
   kind    count      time ms      mark ms     sweep ms      us/GC  marked/GC
-  minor       9       10.445       10.378        0.067     1160.6      66026
-  lazy       12        0.114            -        0.114        9.5          -
+  minor       9       18.590       18.360        0.230     2065.6      66027
+  lazy       15        0.325            -        0.325       21.7          -
 
 heap at exit
   # The object heap when the report was written.
-  95 pages, 320071 live objects after the last GC, 394081 objects allocated in all
+  95 pages, 320068 live objects after the last GC, 394068 objects allocated in all
 
----- malloc: 1232694 allocations (336678885 bytes), 906975 frees (294540603 bytes); stacks of 1 in 64 ----
+---- malloc: 1192339 allocations (324486880 bytes), 866689 frees (282396221 bytes); stacks of 1 in 64 ----
   # Calls into the global allocator, counted exactly. The tables below are
   # estimates from the stacks recorded for one call in 64.
 
@@ -408,69 +408,69 @@ malloc by Ruby method (top 30)
   # Allocations by the newest Ruby frame when malloc was called.
   # <no ruby frame>: the boot, before any Ruby code runs.
        calls      %        bytes  method
-      370240  30.0%    122679744  Optcarrot::PPU#main_loop (ppu.rb:943)
-      262144  21.3%     16777216  Array#transpose (native)
-      212160  17.2%     32836608  <no ruby frame>
-      117248   9.5%     45731968  block in Optcarrot::PPU#main_loop (ppu.rb:1116)
-       63936   5.2%     10995968  Kernel#require_relative (native)
-       54848   4.4%     16538688  Optcarrot::PPU#wait_one_clock (ppu.rb:905)
-       10304   0.8%      4405696  block in Optcarrot::PPU#main_loop (ppu.rb:1194)
-        9152   0.7%      2358080  Optcarrot::APU#clock_oscillators (apu.rb:174)
-        8768   0.7%      1271552  block in Optcarrot::PPU#setup_lut (ppu.rb:200)
-        7168   0.6%      3050112  Optcarrot::PPU#poke_2007 (ppu.rb:460)
-        6400   0.5%      3134464  Optcarrot::APU#clock_dmc (apu.rb:186)
-        5120   0.4%      2762496  Optcarrot::APU#proceed (apu.rb:225)
-        4800   0.4%      1976000  Optcarrot::APU::Pulse#sample (apu.rb:559)
-        4096   0.3%      1308480  block in Optcarrot::PPU#main_loop (ppu.rb:953)
-        3968   0.3%      1116032  block in Optcarrot::PPU#setup_lut (ppu.rb:209)
-        3584   0.3%      1166016  Optcarrot::APU::Oscillator#clock_envelope (apu.rb:464)
-        3584   0.3%      2338304  Optcarrot::CPU#run (cpu.rb:926)
-        3264   0.3%      1665600  Optcarrot::APU::Noise#sample (apu.rb:702)
-        2880   0.2%       839232  Optcarrot::APU::Triangle#sample (apu.rb:645)
-        2624   0.2%      1501120  Optcarrot::CPU#do_clock (cpu.rb:906)
-        2560   0.2%       277952  Optcarrot::APU::Mixer#sample (apu.rb:377)
-        2496   0.2%      1604160  Optcarrot::PPU#wait_two_clocks (ppu.rb:910)
-        2176   0.2%       430592  block (2 levels) in Optcarrot::Config::Parser#find_option (config.rb:124)
-        1984   0.2%       621440  Optcarrot::PPU#run (ppu.rb:878)
-        1920   0.2%       572736  block in Optcarrot::PPU#main_loop (ppu.rb:975)
-        1792   0.1%       501568  Optcarrot::APU::Oscillator#poke_3 (apu.rb:438)
-        1664   0.1%      1312512  Optcarrot::APU#flush_sound (apu.rb:211)
-        1600   0.1%       329984  Numeric#step (numeric.rb:214)
-        1536   0.1%       358272  Optcarrot::PPU#peek_2002 (ppu.rb:394)
-        1280   0.1%       339200  Optcarrot::CPU#abs_reg (cpu.rb:365)
+      362112  30.4%    120251328  Optcarrot::PPU#main_loop (ppu.rb:943)
+      262080  22.0%     16773120  Array#transpose (native)
+      210944  17.7%     33289344  <no ruby frame>
+       78720   6.6%     24723328  block in Optcarrot::PPU#main_loop (ppu.rb:1116)
+       64064   5.4%     19326336  Kernel#require_relative (native)
+       58496   4.9%     21758720  Optcarrot::PPU#wait_one_clock (ppu.rb:905)
+       12352   1.0%      4230336  Optcarrot::PPU#render_pixel (ppu.rb:806)
+        8832   0.7%      1244736  block in Optcarrot::PPU#setup_lut (ppu.rb:200)
+        7744   0.6%      2982720  block in Optcarrot::PPU#main_loop (ppu.rb:1194)
+        7104   0.6%      2213696  Optcarrot::PPU#poke_2007 (ppu.rb:460)
+        6528   0.5%      2959680  Optcarrot::APU#clock_oscillators (apu.rb:174)
+        5056   0.4%      2210880  Optcarrot::APU#clock_dmc (apu.rb:186)
+        4992   0.4%      2527168  Optcarrot::APU#proceed (apu.rb:225)
+        4416   0.4%      1454464  Optcarrot::APU::Pulse#sample (apu.rb:559)
+        3968   0.3%      1810432  block in Optcarrot::PPU#main_loop (ppu.rb:953)
+        3968   0.3%      3437312  block in Optcarrot::PPU#setup_lut (ppu.rb:209)
+        3584   0.3%      3413376  Optcarrot::CPU#run (cpu.rb:926)
+        3200   0.3%       636544  Optcarrot::APU::Noise#sample (apu.rb:702)
+        2880   0.2%      1353600  Optcarrot::APU::Oscillator#clock_envelope (apu.rb:464)
+        2560   0.2%       403584  Optcarrot::APU::Triangle#sample (apu.rb:645)
+        2496   0.2%       396544  Optcarrot::APU::Mixer#sample (apu.rb:377)
+        2432   0.2%       811008  Optcarrot::CPU#do_clock (cpu.rb:906)
+        2304   0.2%       944128  Optcarrot::PPU#wait_two_clocks (ppu.rb:910)
+        2112   0.2%      1102336  block (2 levels) in Optcarrot::Config::Parser#find_option (config.rb:124)
+        2048   0.2%       826368  Optcarrot::PPU#run (ppu.rb:878)
+        1920   0.2%      1049216  block in Optcarrot::PPU#main_loop (ppu.rb:975)
+        1856   0.2%      1890816  Optcarrot::APU::Oscillator#poke_3 (apu.rb:438)
+        1792   0.2%       546816  Numeric#step (numeric.rb:214)
+        1664   0.1%       438464  Optcarrot::APU::DMC#clock_dma (apu.rb:837)
+        1600   0.1%       835584  Optcarrot::APU#flush_sound (apu.rb:211)
 
 malloc by Rust call site (top 30)
   # Allocations by the innermost native caller that is not allocator plumbing
   # (alloc::, core::, std::, hashbrown::, smallvec::, ... are skipped).
        calls      %        bytes  function
-     1030976  83.6%    350448640  <unknown>
-       42880   3.5%      2042752  0x7
-       23552   1.9%      2011264  0x0
-        9728   0.8%      1027520  0x3
-        7872   0.6%       210432  __popcountdi2+0x15baf
-        6464   0.5%       163840  __popcountdi2+0x15c0f
-        5888   0.5%      2166784  0x6ffec5237220fa82
-        4864   0.4%       884032  0x1
-        4544   0.4%       394688  0x5bb0e6f13aef
-        3456   0.3%       152512  0x2
-        3136   0.3%       254848  <monoruby::executor::Executor>::invoke_method_added
-        2496   0.2%       142208  0x33
-        1920   0.2%        51712  __popcountdi2+0x2d24f
-        1856   0.2%        49152  __popcountdi2+0x2d5bf
-        1536   0.1%        98560  0x34
-        1536   0.1%        54144  0x4
-        1280   0.1%        82688  0x5
-        1280   0.1%        60800  monoruby::globals::require::stand_in_file_names::{closure#0}::walk
-        1152   0.1%       110592  <monoruby::ast::lvar_collector::LvarCollector>::insert
-        1152   0.1%        36864  __popcountdi2+0x15dc7
-        1088   0.1%        89408  <monoruby::executor::Executor>::nearest_caller_location
-        1088   0.1%         4608  <monoruby::id_table::IdentName>::to_string_lossy
-        1088   0.1%        56192  <monoruby::parser::prism_backend::lower::Lowerer>::new
-        1024   0.1%        40960  0x16
-        1024   0.1%        64896  monoruby::codegen::runtime::set_constant
-         832   0.1%        31808  0x1d
-         832   0.1%         7616  <monoruby::id_table::IdentifierTable>::get_id_from_string
-         768   0.1%        67072  0x6
-         768   0.1%        30784  0x9
-         768   0.1%        29184  0xe
+      269056  22.6%     18292736  <monoruby::value::rvalue::array::Array>::push
+       74048   6.2%      3554304  <monoasm::jit_memory::JitMemory>::label
+       57408   4.8%      9723904  <monoruby::codegen::jitgen::state::slot::SlotState as core::clone::Clone>::clone
+       51136   4.3%      7882624  <monoruby::bytecodegen::BytecodeGen>::ir_to_bc
+       39424   3.3%      4007936  <monoasm::jit_memory::JitMemory>::handle_reloc
+       37568   3.2%     13442560  <monoruby::codegen::jitgen::context::JitContext>::compile_specialized_func_uncached
+       34560   2.9%      1952768  <monoruby::codegen::jitgen::state::AbstractState>::join_entries
+       28608   2.4%      9619968  <monoruby::codegen::jitgen::context::JitContext>::traceir_to_asmir
+       28608   2.4%       134144  <monoruby::parser::prism_backend::lower::Lowerer>::ident_name
+       28480   2.4%     69632000  <monoruby::codegen::jitgen::asmir::AsmIr>::push
+       24960   2.1%      4798464  <monoruby::codegen::jitgen::context::JitContext>::emit_cond_branch
+       23168   1.9%     15212032  <monoruby::codegen::Codegen>::gen_asm
+       20160   1.7%      1587712  <monoruby::parser::prism_backend::lower::Lowerer>::lower_call
+       18368   1.5%       256512  <monoruby::codegen::jitgen::WriteBack as core::clone::Clone>::clone
+       17664   1.5%       861184  <monoruby::codegen::jitgen::state::AbstractFrame>::get_write_back
+       16192   1.4%       559104  <monoruby::codegen::jitgen::context::JitContext>::fire_binary_inline
+       15808   1.3%      2889088  <monoruby::codegen::jitgen::state::AbstractState>::plan_dst_reg
+       14528   1.2%     11516928  <monoruby::codegen::jitgen::context::JitContext>::record_return_edge
+       14336   1.2%       377856  <monoruby::codegen::jitgen::context::JitContext>::inline_asm_binary::<&alloc::boxed::Box<dyn for<'a, 'b, 'c, 'd, 'e> core::ops::function::Fn<(&'a mut monoruby::codegen::jitgen::state::AbstractState, &'b mut monoruby::codegen::jitgen::asmir::AsmIr, &'c monoruby::codegen::jitgen::context::JitContext<'d>, &'e monoruby::globals::store::Store, monoruby::globals::store::sites::CallSiteId, monoruby::globals::store::class::CachedClass, core::option::Option<monoruby::globals::store::class::CachedClass>), Output = monoruby::codegen::jitgen::BinaryInlineOutcome>>>
+       13056   1.1%      5931520  <monoruby::codegen::jitgen::context::JitContext>::gen_bridges_for_branches
+       12992   1.1%      1569024  <monoruby::codegen::jitgen::context::JitStackFrame>::new
+       11584   1.0%     24115200  <monoruby::codegen::jitgen::context::JitContext>::push_ir
+       10240   0.9%     16001024  <monoruby::codegen::jitgen::context::JitContext>::add_inline_bridge
+       10112   0.8%       809024  monoruby::bytecodegen::compile_iseq
+        8832   0.7%       562176  <monoasm::jit_memory::JitMemory>::data_i32
+        8704   0.7%       139264  <monoruby::codegen::jitgen::gp_alloc::GpRegFile>::take_dirty_spills_keep_pin
+        8320   0.7%      1035264  <monoruby::bytecodegen::BytecodeGen>::add_merge
+        8064   0.7%      3438080  <monoruby::bytecodegen::BytecodeGen>::emit_call
+        7872   0.7%        12352  <monoruby::codegen::jitgen::state::AbstractState>::take_dst_reg
+        7424   0.6%      2138880  <monoruby::parser::prism_backend::lower::Lowerer>::collect_call_arg
 ==================================================================

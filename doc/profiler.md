@@ -220,7 +220,7 @@ slower). Profile `cpu` in a separate run.
 ### `malloc`
 
 Exact counts and bytes of `malloc` / `free` through the global allocator,
-and for every N-th `malloc` its Ruby stack and its native call chain: the
+and for one `malloc` in every N its Ruby stack and its native call chain: the
 estimated calls and bytes by Ruby method, and by Rust call site (the first
 native frame that is not allocator plumbing — `alloc::`, `core::`,
 `hashbrown::`, `smallvec::`, …).
@@ -302,7 +302,11 @@ A sample is the phase, the PC, the `FuncId` of every Ruby frame (the `cfp`
 chain, read from the executor's `cfp` field; each control frame points at
 its local frame, whose `Meta` holds the `FuncId`) and up to 8 native
 return addresses (the frame-pointer chain, which `-Cforce-frame-pointers`
-keeps intact, generated code included). It goes into a lock-free,
+keeps intact, generated code included; the workspace's `Cargo.toml` sets it
+in its profiles, because a `RUSTFLAGS` or a `target.<triple>.rustflags`
+would replace a `build.rustflags` in `.cargo/config.toml` rather than add
+to it, and without frame pointers every wait's site and `malloc` call site
+is `<unknown>`). It goes into a lock-free,
 lazily-committed buffer and is decoded only at exit.
 
 The CPU sample is taken inside the `SIGPROF` handler, so it may interrupt
