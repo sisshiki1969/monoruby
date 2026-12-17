@@ -980,7 +980,7 @@ feature have been removed — backend selection is purely by `target_arch`.
 
 ### Cargo Config
 
-`.cargo/config.toml` sets `-Cforce-frame-pointers=yes` globally (required for `perf` profiling).
+The workspace `Cargo.toml` sets `-Cforce-frame-pointers=yes` in `[profile.dev]` / `[profile.release]` (`profile.rustflags`, the unstable `profile-rustflags` cargo feature), for every crate (required for `perf` and for `prof`'s native call chains). It used to be `build.rustflags` in `.cargo/config.toml`, which any `RUSTFLAGS` or `target.<triple>.rustflags` silently replaces; profile flags are added to whichever source wins.
 
 ---
 

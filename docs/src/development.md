@@ -387,7 +387,7 @@ deduplicated.
 
 For time rather than counts, build with `--features prof` and see
 [Built-in Profiler](profiler.md): methods by self and total time split by
-runtime tier, allocations, GC, JIT compiles and `malloc` call sites, as a text
+runtime category, allocations, GC, JIT compiles and `malloc` call sites, as a text
 report and as an HTML page. [Benchmarks](benchmarks.md#profiling) covers
 Linux `perf`.
 

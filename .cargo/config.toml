@@ -8,8 +8,8 @@
 [unstable]
 bindeps = true
 
-[build]
-rustflags = ["-Cforce-frame-pointers=yes"]
+# Frame pointers (`-Cforce-frame-pointers=yes`) are set by the workspace
+# manifest's profiles, not here: see `Cargo.toml`.
 
 # aarch64 cross-compilation + qemu-user test runner.
 # Enables `cargo build/test --target aarch64-unknown-linux-gnu` on an x86-64

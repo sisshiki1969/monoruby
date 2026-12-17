@@ -15,20 +15,21 @@
 //!
 //! Tuning knobs (environment):
 //! - `MONORUBY_PROF_HZ` — CPU sampling rate (default 1000).
-//! - `MONORUBY_PROF_CLOCK` — `wall` (default): a high-resolution timer
-//!   on the main thread's wall clock, so time blocked in a syscall shows
-//!   up as samples in it; `cpu`: CPU time, every thread that runs Ruby
-//!   (a `CLOCK_THREAD_CPUTIME_ID` timer per thread, so each thread is
-//!   sampled for the time it spends on a CPU), but only as fine as the
-//!   kernel tick, often 4 ms.
-//! - `MONORUBY_PROF_ALLOC_EVERY` — record the full stack of every N-th
-//!   object allocation (default 64; the per-class / per-method counts are
-//!   exact regardless).
-//! - `MONORUBY_PROF_MALLOC_EVERY` — record the stack of every N-th
-//!   `malloc` (default 64).
+//! - `MONORUBY_PROF_CLOCK` — `wall` (default): every thread that runs
+//!   Ruby, each on a high-resolution `CLOCK_MONOTONIC` timer of its own
+//!   while it runs, and every wait (for the GVL, in a call without it,
+//!   parked) recorded whole instead of sampled; `cpu`: CPU time, every
+//!   thread that runs Ruby (a `CLOCK_THREAD_CPUTIME_ID` timer per thread,
+//!   so each thread is sampled for the time it spends on a CPU), but only
+//!   as fine as the kernel tick, often 4 ms, and no waits.
+//! - `MONORUBY_PROF_ALLOC_EVERY` — record the full stack of one object
+//!   allocation in every N, picked at random in each block of N ([`Stride`];
+//!   default 64; the per-class / per-method counts are exact regardless).
+//! - `MONORUBY_PROF_MALLOC_EVERY` — record the stack of one `malloc` in
+//!   every N, picked the same way (default 64).
 //! - `MONORUBY_PROF_OUT=prefix` — write the report to `prefix.txt`, the
 //!   stacks as folded text (flamegraph.pl / speedscope / inferno) to
-//!   `prefix.{cpu,alloc,malloc}.folded`, and the viewer to `prefix.html`:
+//!   `prefix.{cpu,alloc,malloc,wait}.folded`, and the viewer to `prefix.html`:
 //!   one self-contained page (time line, flame graphs, tables) to open
 //!   in a browser. Without it the report goes to stderr and nothing else
 //!   is written.
@@ -94,9 +95,10 @@ pub(crate) struct Config {
     pub alloc: bool,
     pub malloc: bool,
     hz: u32,
-    /// Sample on the main thread's wall clock (a high-resolution timer)
-    /// rather than on each Ruby thread's CPU time (a thread CPU-time
-    /// timer, whose resolution is the kernel tick, typically 4 ms).
+    /// Sample each Ruby thread on the wall clock while it runs (a
+    /// high-resolution timer per thread) and record its waits, rather than
+    /// on its CPU time (a thread CPU-time timer, whose resolution is the
+    /// kernel tick, typically 4 ms).
     wall: bool,
     /// Charge samples and allocations in a frameless-inlined callee's code
     /// to the callee (`MONORUBY_PROF_INLINE`).
