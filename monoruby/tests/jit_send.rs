@@ -249,3 +249,81 @@ fn observed_send_name_is_not_a_proof() {
         "#,
     );
 }
+
+/// Warm a single tuple, then change each component of the same array,
+/// its length, its representation and the target method. The miss arm
+/// must still bind and dispatch the current values.
+#[test]
+fn send_splat_guards_the_whole_tuple() {
+    run_test(
+        r#"
+        class TupleCPU
+          def read = 3
+          def write = 5
+          private def exec(op, a, b) = [send(op), a, b]
+          def other(*args) = args
+          def run(ary)
+            last = nil
+            i = 0
+            while i < 80
+              last = __send__(*ary)
+              i += 1
+            end
+            last
+          end
+        end
+        cpu = TupleCPU.new
+        ary = [:exec, :read, :x, :y]
+        res = [cpu.run(ary)]
+        ary[1] = :write
+        res << cpu.run(ary)
+        ary[1] = :read
+        ary[2] = :z
+        res << cpu.run(ary)
+        ary[2] = :x
+        ary[3] = 42
+        res << cpu.run(ary)
+        ary[3] = :y
+        ary[0] = :other
+        res << cpu.run(ary)
+        ary.concat([1, 2, 3, 4])
+        res << cpu.run(ary)
+        ary.pop(4)
+        ary[0] = :exec
+        res << cpu.run(ary)
+        class TupleCPU
+          def read = 7
+        end
+        res << cpu.run(ary)
+        class TupleCPU
+          def exec(a, b, c) = [c, b, a]
+        end
+        res << cpu.run(ary)
+        res
+        "#,
+    );
+}
+
+#[test]
+fn send_splat_symbol_parameter_survives_gc_and_fallback() {
+    run_test(
+        r#"
+        class UnaryCPU
+          def execute(name)
+            GC.start if @collect
+            send(name)
+          end
+          def on = 1
+          def off = 2
+          def collect! = (@collect = true)
+          def run(ary) = send(*ary)
+        end
+        cpu = UnaryCPU.new
+        ary = [:execute, :on]
+        sum = 0
+        150.times { sum += cpu.run(ary) }
+        cpu.collect!
+        [sum, cpu.run(ary), cpu.run([:execute, :off]), cpu.run(["execute", "on"])]
+        "#,
+    );
+}

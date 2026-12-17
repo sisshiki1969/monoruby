@@ -152,7 +152,7 @@
 //! `block_given?` folds to `true` at a call site with a literal block.
 
 use super::*;
-use super::method_call::SpecializedCompileResult;
+use super::method_call::{SpecializeArgs, SpecializedCompileResult};
 use crate::codegen::jitgen::context::JitBlockInfo;
 
 ///
@@ -694,7 +694,7 @@ impl<'a> JitContext<'a> {
             let outer_prune = std::mem::replace(&mut self.frameless.prune_cold_branches, prune);
             self.frameless.violation_at = None;
             let res = self.specialized_iseq(
-                state, ir, callid, recv_class, func_id, iseq, true, None, true,
+                state, ir, callid, recv_class, func_id, iseq, SpecializeArgs::Caller, None, true,
             );
             self.frameless.prune_cold_branches = outer_prune;
             if let Ok(res) = res {

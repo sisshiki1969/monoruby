@@ -1158,6 +1158,28 @@ impl Codegen {
         }
     }
 
+    /// A guard on the contents, not the Array's identity: the caller
+    /// may mutate or replace the Array between sends.
+    pub(in crate::codegen::jitgen) fn guard_send_symbols(
+        &mut self,
+        args: SlotId,
+        symbols: &[IdentId],
+        miss: &DestLabel,
+    ) {
+        self.object_send_splat_array(args, miss);
+        monoasm! { &mut self.jit,
+            cmpq rax, (symbols.len());
+            jne miss;
+        }
+        for (i, &symbol) in symbols.iter().enumerate() {
+            monoasm! { &mut self.jit,
+                movq rax, (Value::symbol(symbol).id());
+                cmpq [rsi + (8 * i)], rax;
+                jne miss;
+            }
+        }
+    }
+
     /// Extract the name into rcx. Even a heap array can be empty.
     fn object_send_splat_arg0(&mut self, args: SlotId, error: &DestLabel) {
         let exit = self.jit.label();

@@ -2,13 +2,29 @@ prelude: |
   class C
     def m
     end
+
+    def inc(x)
+      x + 1
+    end
+
+    def execute(op)
+      __send__(op, 5)
+    end
   end
 
   o = C.new
   m = :m
+  call = [:inc, 5]
+  instruction = [:execute, :inc]
 benchmark:
   vm_send: |
     o.__send__ :m
   vm_send_var: |
     o.__send__ m
+  vm_send_splat: |
+    o.__send__(*call)
+  vm_send_propagated: |
+    o.execute(:inc)
+  vm_send_symbol_splat: |
+    o.__send__(*instruction)
 loop_count: 6000000

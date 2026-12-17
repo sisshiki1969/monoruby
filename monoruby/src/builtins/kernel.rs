@@ -6052,7 +6052,7 @@ pub(crate) fn send(
     if let Some(name) = args[0].try_symbol()
         && let Some((false, callid)) = crate::codegen::runtime::entered_by(globals, vm.cfp())
     {
-        globals.store.note_symbol_send(callid, name);
+        globals.store.note_symbol_send(callid, name, args);
     }
     let receiver = lfp.self_val();
     // Whether this `send` was itself written as a function call; a

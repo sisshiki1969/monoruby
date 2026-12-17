@@ -1,5 +1,5 @@
 use crate::{
-    codegen::jitgen::{context::JitStackFrame, state::LinkMode},
+    codegen::jitgen::{context::JitStackFrame, deopt_log::DeoptCause, state::LinkMode},
     executor::inline::InlineFuncInfo,
 };
 
@@ -7,6 +7,15 @@ use super::{
     context::{JitArgumentInfo, JitBlockInfo},
     *,
 };
+
+/// What the specialized entry may assume about its parameters.
+#[derive(Clone, Copy)]
+pub(super) enum SpecializeArgs<'a> {
+    Unknown,
+    Caller,
+    /// Exact positionals proven by the send-splat guard, excluding the name.
+    Symbols(&'a [IdentId]),
+}
 
 ///
 /// Minimum share of a call site's slow-path observations a receiver class
@@ -924,6 +933,104 @@ impl<'a> JitContext<'a> {
         Ok(CompileResult::Continue)
     }
 
+    /// Specialize one repeated `send(*[name, sym, ...])` tuple within
+    /// the caller's compilation. The original site and Array stay intact
+    /// for side exits, caller introspection and the ordinary send on a miss.
+    fn try_symbol_splat(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        callid: CallSiteId,
+        recv_class: CachedClass,
+    ) -> bool {
+        if self.in_dispatch_arm()
+            || self.specialize_level() >= SPECIALIZE_DEPTH_LIMIT
+            || !self.refinements().is_empty()
+        {
+            return false;
+        }
+        let Some(symbols) = self.store.send_splat_symbols(callid) else {
+            return false;
+        };
+        let name = symbols[0];
+        let Some((fid, visibility)) = self.jit_check_method(recv_class, name) else {
+            return false;
+        };
+        let func = &self.store[fid];
+        let FuncKind::ISeq(iseq) = func.kind else {
+            return false;
+        };
+        if !func.meta().is_simple()
+            || func.req_num() != symbols.len() - 1
+            || func.is_block_style()
+            || func.meta().is_proc_method()
+            || func.possibly_capture_without_block()
+            || self.store[iseq].has_block_arg()
+            || self.iseq_on_specialization_stack(iseq)
+        {
+            return false;
+        }
+
+        // Same rollback as method_call_with_residual. A failed or
+        // non-returning specialization leaves the ordinary inline intact.
+        let CallSiteInfo { recv, args, dst, .. } = self.store[callid];
+        let ir_save = ir.save();
+        let state_save = state.clone();
+        let unfrozen_save = (self.unfrozen_slots.clone(), self.instr_unfrozen.clone());
+        let spec_len = self.specialized_methods_len();
+        let (entry, merge) = self.declare_merge(state, ir, &[recv, args], dst);
+        let residual = self.label();
+        ir.redirect_deopts(residual);
+        let miss = ir.new_deopt(&entry);
+        ir.end_deopt_redirect();
+        let expected = symbols.to_vec();
+        ir.inline(move |r#gen, _, labels, _| {
+            let label = r#gen.deopt_label(labels, miss, DeoptCause::Static("send splat"));
+            r#gen.guard_send_symbols(args, &expected, &label);
+        });
+
+        // The enclosing call already guarded the receiver and the builtin
+        // send. Register the second lookup for class-version repair too.
+        self.deps.inline_method_cache.push(InlineCacheEntry {
+            recv_class,
+            name: Some(name),
+            refinements: self.refinements(),
+            func_id: Some(fid),
+            super_of: None,
+            visibility: Some(visibility),
+        });
+        let mut fast = entry.clone();
+        let result = self.specialized_iseq(
+            &mut fast,
+            ir,
+            callid,
+            recv_class,
+            fid,
+            iseq,
+            SpecializeArgs::Symbols(&symbols[1..]),
+            None,
+            false,
+        );
+        if !matches!(result, Ok(CompileResult::Continue)) {
+            ir.restore(ir_save);
+            self.specialized_methods_truncate(spec_len);
+            *state = state_save;
+            (self.unfrozen_slots, self.instr_unfrozen) = unfrozen_save;
+            self.discard_cond_results();
+            return false;
+        }
+        self.end_arm(fast, ir, &merge, true);
+        ir.push(AsmInst::Label(residual));
+        let mut rest = entry;
+        // Keep the symbol cache and exact-arity copy for every other tuple.
+        assert!(crate::builtins::object_send(
+            &mut rest, ir, self, self.store, callid, Some(recv_class), None,
+        ));
+        self.end_arm(rest, ir, &merge, false);
+        self.bind_merge(state, ir, merge);
+        true
+    }
+
     pub(super) fn compile_method_call(
         &mut self,
         state: &mut AbstractState,
@@ -1308,6 +1415,14 @@ impl<'a> JitContext<'a> {
             recv_const_unrefined = true;
         }
 
+        if !same_target_set_guarded
+            && callsite.object_send_single_splat()
+            && self.store.is_object_send(func_id)
+            && self.try_symbol_splat(state, ir, callid, recv_class)
+        {
+            return Ok(CompileResult::Continue);
+        }
+
         if callsite.block_fid.is_none()
             && self.inline_arity_ok(func_id, callid)
             && let Some(info) = self.store.inline_info.get_inline(func_id)
@@ -1602,7 +1717,7 @@ impl<'a> JitContext<'a> {
                             recv_class,
                             proc.func_id(),
                             iseq,
-                            true,
+                            SpecializeArgs::Caller,
                             Some(proc.outer_lfp()),
                             false,
                         );
@@ -1895,7 +2010,11 @@ impl<'a> JitContext<'a> {
                         recv_class,
                         func_id,
                         iseq,
-                        specializable,
+                        if specializable {
+                            SpecializeArgs::Caller
+                        } else {
+                            SpecializeArgs::Unknown
+                        },
                         None,
                         false,
                     );
@@ -2920,7 +3039,7 @@ impl<'a> JitContext<'a> {
         recv_class: CachedClass,
         fid: FuncId,
         iseq: ISeqId,
-        specializable: bool,
+        source: SpecializeArgs<'_>,
         // `Some` marks a define_method proc-method callee: the
         // definition-time outer LFP to bake into `SetupMethodFrame`
         // (`None` inside the option is impossible to distinguish from a
@@ -2941,6 +3060,7 @@ impl<'a> JitContext<'a> {
         // offset when it is frameless. A callee that cannot take them
         // (`caller_slots_ok`), or a call that is not specialized on its
         // arguments at all, gets them materialized here.
+        let specializable = matches!(source, SpecializeArgs::Caller);
         let handover = if specializable && self.caller_slots_ok(fid) {
             let callee = &self.store[fid];
             let cs = &self.store[callid];
@@ -2960,7 +3080,11 @@ impl<'a> JitContext<'a> {
             self.settle_virtual_args(state, ir, callid);
             None
         };
-        let mut args_info = if specializable {
+        let mut args_info = if let SpecializeArgs::Symbols(args) = source {
+            let mut modes = vec![state.mode(self.store[callid].recv)];
+            modes.extend(args.iter().map(|&id| LinkMode::C(Value::symbol(id))));
+            JitArgumentInfo::new(modes, vec![], vec![])
+        } else if specializable {
             let (modes, virtuals, ranges) =
                 LinkMode::from_caller(&self.store, fid, callid, state, handover);
             JitArgumentInfo::new(modes, virtuals, ranges)
@@ -3122,6 +3246,7 @@ impl<'a> JitContext<'a> {
             bmethod_outer,
             using_fpr,
             &arg_hints,
+            source,
             &float_args,
         );
         self.emit_spliced_landing(ir, state, callid, splice_widen_mark);
@@ -3959,6 +4084,7 @@ impl AbstractState {
         // Pre-flush GP-pool residents (captured by the caller alongside
         // `using_fpr`) — see `send`'s direct argument stores.
         arg_hints: &[(GP, SlotId)],
+        source: SpecializeArgs<'_>,
         // The parameters handed over in a register
         // (`JitContext::plan_float_args`), by callee parameter slot.
         float_args: &[(SlotId, FPReg)],
@@ -3973,17 +4099,29 @@ impl AbstractState {
             call_site_pc: self.pc().as_ptr() as u64,
             window: None,
         });
-        self.set_arguments(
-            store,
-            ir,
-            callid,
-            callee_fid,
-            false,
-            rest_elided,
-            defer_kw,
-            arg_hints,
-            float_args,
-        );
+        if let SpecializeArgs::Symbols(args) = source {
+            // Materialize every guarded argument in the frame too: a GC
+            // or interpreter exit can inspect it at the entry poll.
+            self.fetch_for_callee(ir, store[callid].recv, -LFP_SELF);
+            for (i, &id) in args.iter().enumerate() {
+                // Symbol IDs occupy the high word. An x86 memory store
+                // cannot encode the full value as an immediate.
+                ir.lit2reg(Value::symbol(id), GP::Rax);
+                ir.reg2rsp_offset(GP::Rax, -LFP_ARG0 - 8 * i as i32);
+            }
+        } else {
+            self.set_arguments(
+                store,
+                ir,
+                callid,
+                callee_fid,
+                false,
+                rest_elided,
+                defer_kw,
+                arg_hints,
+                float_args,
+            );
+        }
         self.discard(store[callid].dst);
         self.clear_above_next_sp();
         let error = ir.new_error(self);

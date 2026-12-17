@@ -350,6 +350,27 @@ impl Codegen {
         );
     }
 
+    /// A guard on the contents, not the Array's identity: the caller
+    /// may mutate or replace the Array between sends.
+    pub(in crate::codegen::jitgen) fn guard_send_symbols(
+        &mut self,
+        args: SlotId,
+        symbols: &[IdentId],
+        miss: &DestLabel,
+    ) {
+        self.object_send_splat_array(args, miss);
+        monoasm_arm64!(&mut self.jit, cmp x9, #(symbols.len() as u32););
+        self.jit.bcond_label(monoasm::Cond::Ne, miss);
+        for (i, &symbol) in symbols.iter().enumerate() {
+            monoasm_arm64!(&mut self.jit,
+                mov x9, (Value::symbol(symbol).id());
+                ldr x11, [x10, #((8 * i) as u32)];
+                cmp x11, x9;
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, miss);
+        }
+    }
+
     /// Extract the name into x11. Even a heap array can be empty.
     fn object_send_splat_arg0(&mut self, args: SlotId, error: &DestLabel) {
         let exit = self.jit.label();

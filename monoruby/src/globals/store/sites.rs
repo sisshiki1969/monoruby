@@ -5,6 +5,14 @@
 
 use super::*;
 
+/// One candidate per splat site. No Array, method entry or code pointer
+/// is retained. Resolve the method afresh when compiling the caller.
+#[derive(Debug)]
+pub(super) struct SendSplat {
+    symbols: Box<[IdentId]>,
+    repeated: bool,
+}
+
 impl Store {
     /// Record that a `const_missing` hook answered *site_id* (see
     /// [`ConstSiteInfo::uncacheable`]).
@@ -145,16 +153,49 @@ impl Store {
     /// JIT compilation has only a shared Store. Prepare a bounded set of
     /// twins while interpreting `send(name, ...)`, as for `yield` to &:sym.
     /// This records no assumption about the value a future call will see.
-    pub(crate) fn note_symbol_send(&mut self, callid: CallSiteId, name: IdentId) {
+    pub(crate) fn note_symbol_send(&mut self, callid: CallSiteId, name: IdentId, args: &[Value]) {
         let cs = &self[callid];
         if cs.send_direct.is_some()
-            || !cs.is_simple()
             || cs.block_fid.is_some()
+            || cs.block_arg.is_some()
             || cs.forwarding
             || cs.pos_num == 0
             || !cs.name.is_some_and(|id| {
                 id == IdentId::get_id("send") || id == IdentId::get_id("__send__")
             })
+        {
+            return;
+        }
+        if cs.object_send_single_splat() {
+            // Only short tuples of immediate Symbols. A changing site
+            // cannot grow the profile or generate more copies of a body.
+            if (2..=4).contains(&args.len()) {
+                if let Some(seen) = self.send_splats.get_mut(&callid) {
+                    if !seen.repeated {
+                        seen.repeated = seen
+                            .symbols
+                            .iter()
+                            .copied()
+                            .map(Some)
+                            .eq(args.iter().map(|v| v.try_symbol()));
+                    }
+                } else if let Some(symbols) = args
+                    .iter()
+                    .map(|v| v.try_symbol())
+                    .collect::<Option<Box<[_]>>>()
+                {
+                    self.send_splats.insert(
+                        callid,
+                        SendSplat {
+                            symbols,
+                            repeated: false,
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        if !cs.is_simple()
             || self.send_twins.get(&callid).is_some_and(|sites| {
                 sites.len() >= SYMBOL_TWINS_MAX
                     || sites.iter().any(|&id| self[id].name == Some(name))
@@ -164,6 +205,12 @@ impl Store {
         }
         let twin = self.new_send_twin(callid, name);
         self.send_twins.entry(callid).or_default().push(twin);
+    }
+
+    /// The name and one to three arguments. The JIT guards all of them.
+    pub(crate) fn send_splat_symbols(&self, callid: CallSiteId) -> Option<&[IdentId]> {
+        let candidate = self.send_splats.get(&callid)?;
+        candidate.repeated.then_some(&candidate.symbols)
     }
 
     /// The caller must prove the name from its own abstract state.
