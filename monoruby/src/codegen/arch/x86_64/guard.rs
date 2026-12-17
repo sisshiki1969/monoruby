@@ -20,7 +20,7 @@ impl Codegen {
     /// the single choke point, so a guard shape cannot forget to (the
     /// #1157 failure mode: an unpatchable snapshot immediate silently
     /// turns every salvage into a permanent per-call deopt).
-    fn check_version(&mut self, _cached_version: DestLabel, fail: &DestLabel) {
+    pub(in crate::codegen) fn check_version(&mut self, _cached_version: DestLabel, fail: &DestLabel) {
         let global_version = self.jit_class_version_label();
         let patch_site = self.jit.label();
         monoasm! { &mut self.jit,

@@ -2198,8 +2198,9 @@ impl Codegen {
                 ivarid,
                 expect,
                 state,
+                recheck,
             } => {
-                self.emit_ivar_ty_check(src, ivarid, expect, state);
+                self.emit_ivar_ty_check(src, ivarid, expect, state, recheck);
             }
             LInst::IvarUnset {
                 reg,

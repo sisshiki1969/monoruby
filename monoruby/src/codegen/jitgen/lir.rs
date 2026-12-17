@@ -528,6 +528,9 @@ pub(in crate::codegen) enum LInst {
         ivarid: IvarId,
         expect: crate::ivar_ty::IvarTy,
         state: u64,
+        /// The deopt to take, and this unit's version word, when the
+        /// version must be re-checked after a widening call.
+        recheck: Option<(DestLabel, DestLabel)>,
     },
     /// See `AsmInst::IvarUnset`.
     IvarUnset {

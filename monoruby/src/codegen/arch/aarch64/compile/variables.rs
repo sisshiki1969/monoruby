@@ -145,6 +145,7 @@ impl Codegen {
         ivarid: IvarId,
         expect: crate::ivar_ty::IvarTy,
         state: u64,
+        recheck: Option<(DestLabel, DestLabel)>,
     ) {
         let ok = self.jit.label();
         let cold = self.jit.label();
@@ -247,6 +248,16 @@ impl Codegen {
         self.a64_far_branch(&stub, true);
         monoasm_arm64!(&mut self.jit,
             ldr x30, [sp], #16;
+        );
+        // The call may have poisoned this unit (x86 `emit_ivar_ty_check`):
+        // leave before the store then.
+        if let Some((deopt, unit_word)) = recheck {
+            let miss = self.a64_cold_stub(move |cg| {
+                monoasm_arm64!(&mut cg.jit, b deopt;);
+            });
+            self.a64_guard_class_version(&unit_word, &miss);
+        }
+        monoasm_arm64!(&mut self.jit,
             ok:
         );
     }

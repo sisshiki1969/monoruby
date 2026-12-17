@@ -1049,12 +1049,6 @@ impl AbstractFrame {
         self.invariants.ivar_ty_guard
     }
 
-    /// An ivar type state may have changed (a safepoint poll, a widening
-    /// store check): the next typed ivar load re-checks the class version.
-    pub(super) fn unset_ivar_ty_guard(&mut self) {
-        self.invariants.ivar_ty_guard = false;
-    }
-
     /// Is `self`'s ivar slot *ivarid* proven set here? (See
     /// `Invariants::self_ivars_set`.)
     pub(super) fn self_ivar_set(&self, ivarid: IvarId) -> bool {
@@ -1812,9 +1806,11 @@ struct Invariants {
     /// the next instruction.
     class_proofs_settled: bool,
     /// The class version has been checked since the last point where an
-    /// ivar type state could have changed (`crate::ivar_ty`): a call, a
-    /// safepoint poll (another thread may run), or an inline store whose
-    /// type check may widen. A typed ivar load needs it — a change poisons
+    /// ivar type state could have changed (`crate::ivar_ty`): a call, or a
+    /// safepoint poll (another thread may run). An inline store whose type
+    /// check may widen keeps it, by re-checking the version after the
+    /// widening call (`AsmInst::IvarTyCheck::recheck`). A typed ivar load
+    /// needs it — a change poisons
     /// the assuming units' version words, so this guard is what makes a
     /// frame already running such a unit stop before the stale load.
     /// Implied by every class-version guard emitted.
