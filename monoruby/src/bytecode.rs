@@ -395,6 +395,10 @@ pub const COLD_BRANCH_MIN_WARM: u32 = 16;
 /// (`Bytecode::watch_branch_side`).
 pub const WATCH_BRANCH_SHIFT: u32 = 3;
 
+/// The warm side of a watched branch (`ColdExit::Watch`) looks at the
+/// counts once in `1 << WATCH_WARM_CHECK_SHIFT` of its runs.
+pub const WATCH_WARM_CHECK_SHIFT: u32 = 13;
+
 /// `opcode_sub` bit: the site's receiver / operand class changed (set by the
 /// interpreter's inline-cache slow paths).
 pub const OPCODE_SUB_POLY: u8 = 1;

@@ -4690,9 +4690,18 @@ pub(crate) enum ColdExit {
     /// The side is compiled at *resume* (`ColdSide::Watch`): leave through
     /// *recompile* once the counts call it cold, go on to *resume* until
     /// then.
+    ///
+    /// The rare side may stop running altogether, and then its stub never
+    /// runs again to see that the counts call it cold: optcarrot's
+    /// `PPU#wait_one_clock` reaches `Fiber.yield` only while the game
+    /// boots. So the warm side looks at the counts too, once in
+    /// 2^`WATCH_WARM_CHECK_SHIFT` of its runs, and leaves through
+    /// *warm_recompile* (the warm side's own state and pc) once they call
+    /// the rare side cold.
     Watch {
         recompile: AsmDeopt,
         resume: JitLabel,
+        warm_recompile: AsmDeopt,
     },
 }
 

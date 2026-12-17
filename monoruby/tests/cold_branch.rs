@@ -82,6 +82,42 @@ fn cold_taken_fiber_yield_watched() {
 }
 
 #[test]
+fn watched_side_that_stops_running() {
+    // The rare side (`Fiber.yield`) runs only while the program warms up,
+    // and never again after: its own stub never runs to see it turn cold,
+    // so the warm side has to look at the counts (`ColdExit::Watch`'s
+    // `warm_recompile`), and the long stretch recompiles `run` with `tick`
+    // frameless.
+    run_test(
+        r#"
+        class Ticker
+          def initialize = (@t = 0; @target = 0; @limit = 1 << 40)
+          attr_accessor :target, :limit
+          attr_reader :t
+          def tick
+            @t += 1
+            Fiber.yield @t if @target <= @t
+          end
+          def run
+            while @t < @limit
+              tick
+            end
+            :done
+          end
+        end
+        k = Ticker.new
+        f = Fiber.new { k.run }
+        res = []
+        40.times { |i| k.target = k.t + 10 + i % 5; res << f.resume }
+        k.target = 1 << 40
+        k.limit = k.t + 120_000
+        res << f.resume
+        res << k.t
+        "#,
+    );
+}
+
+#[test]
 fn cold_taken_raise() {
     // The `raise` is the taken side of a fused compare, reached with no
     // side effect done: the exit hands the whole call back to the

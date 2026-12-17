@@ -2076,6 +2076,8 @@ impl<'a> JitContext<'a> {
                 let side = self.label();
                 let pc = self.iseq().get_bb_pc(dest_bb);
                 let recompile = self.cold_branch_recompile(ir, &side_state, pc);
+                let warm_pc = self.iseq().get_pc(pos + 1);
+                let warm_recompile = self.cold_branch_recompile(ir, state, warm_pc);
                 ir.push(AsmInst::ColdBranch {
                     cond,
                     branch: self.iseq().get_pc(pos),
@@ -2083,6 +2085,7 @@ impl<'a> JitContext<'a> {
                     exit: ColdExit::Watch {
                         recompile,
                         resume: side,
+                        warm_recompile,
                     },
                 });
                 self.new_side_branch(pos, dest_bb, side_state, side);
@@ -2095,6 +2098,8 @@ impl<'a> JitContext<'a> {
                 let back = self.label();
                 let pc = self.iseq().get_pc(pos + 1);
                 let recompile = self.cold_branch_recompile(ir, state, pc);
+                let warm_pc = self.iseq().get_bb_pc(dest_bb);
+                let warm_recompile = self.cold_branch_recompile(ir, &side_state, warm_pc);
                 ir.push(AsmInst::ColdBranch {
                     cond: cond.invert(),
                     branch: self.iseq().get_pc(pos),
@@ -2102,6 +2107,7 @@ impl<'a> JitContext<'a> {
                     exit: ColdExit::Watch {
                         recompile,
                         resume: back,
+                        warm_recompile,
                     },
                 });
                 ir.push(AsmInst::Br(side));

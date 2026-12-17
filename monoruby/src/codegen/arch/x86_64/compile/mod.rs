@@ -1417,6 +1417,50 @@ impl Codegen {
         );
     }
 
+    ///
+    /// The warm side's half of a watched branch (`ColdExit::Watch`), right
+    /// after `emit_branch_count` counted it (rax holds the counter's
+    /// address; rax, rdi and rsi are free here): once in
+    /// 2^`WATCH_WARM_CHECK_SHIFT` runs, leave through *warm_recompile* if
+    /// the counts now call the rare side (the `u32` at *cold* from
+    /// *branch*) cold.
+    ///
+    pub(in crate::codegen::jitgen) fn emit_watch_warm_check(
+        &mut self,
+        branch: BytecodePtr,
+        cold: i32,
+        warm_recompile: DestLabel,
+    ) {
+        use crate::bytecode::{
+            BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, COLD_BRANCH_SHIFT, WATCH_WARM_CHECK_SHIFT,
+        };
+        let stub = self.jit.label();
+        let back = self.jit.label();
+        let base = branch.as_ptr() as u64;
+        let mask = (1u32 << WATCH_WARM_CHECK_SHIFT) - 1;
+        monoasm!( &mut self.jit,
+            movl rax, [rax];
+            testq rax, (mask);
+            jz   stub;
+        back:
+        );
+        assert_eq!(0, self.jit.get_page());
+        self.jit.select_page(1);
+        monoasm!( &mut self.jit,
+        stub:
+            movq rax, (base);
+            movl rdi, [rax + (BRANCH_TAKEN_COUNT)];
+            movl rsi, [rax + (BRANCH_NOT_TAKEN_COUNT)];
+            addq rdi, rsi;
+            movl rax, [rax + (cold)];
+            shlq rax, (COLD_BRANCH_SHIFT);
+            cmpq rax, rdi;
+            jle  warm_recompile;
+            jmp  back;
+        );
+        self.jit.select_page(0);
+    }
+
     /// [lfp - slot] <- reg
     /// Unconditional jump to a side-exit (deopt) label.
     pub(in crate::codegen::jitgen) fn emit_deopt(&mut self, deopt: &DestLabel) {
