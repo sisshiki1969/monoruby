@@ -269,7 +269,12 @@ impl Codegen {
     /// class's answer. x86 twin: `check_version_with_cache`, which carries
     /// the full note.
     ///
-    fn check_version_with_cache(&mut self, cache_addr: u64, recv: SlotId) {
+    fn check_version_with_cache(
+        &mut self,
+        cache_addr: u64,
+        recv: SlotId,
+        recv_class: Option<ClassId>,
+    ) {
         // Per-callsite version and receiver-class stamps. Heap-leaked (like
         // the wrapper's jit_slot) so their absolute addresses bake into the
         // stub — aarch64 has no RIP-relative addressing, and a fresh
@@ -286,14 +291,24 @@ impl Codegen {
         let lfp = GP::R14.a64().0;
         let clear = self.jit.label();
         let exit = self.jit.label();
-        self.a64_frame_load(0, lfp, conv(recv) as u32); // x0 = receiver
+        if let Some(class) = recv_class {
+            // Proven by the JIT: no call to read it.
+            let class = class.u32() as u64;
+            monoasm_arm64!(&mut self.jit,
+                mov x13, (class);    // x13: receiver class, kept across the check
+            );
+        } else {
+            self.a64_frame_load(0, lfp, conv(recv) as u32); // x0 = receiver
+            monoasm_arm64!(&mut self.jit,
+                str x30, [sp, #-16]!;
+            );
+            self.a64_far_branch(&get_class, true); // x0 = receiver's ClassId
+            monoasm_arm64!(&mut self.jit,
+                ldr x30, [sp], #16;
+                mov x13, x0;             // x13: receiver class, kept across the check
+            );
+        }
         monoasm_arm64!(&mut self.jit,
-            str x30, [sp, #-16]!;
-        );
-        self.a64_far_branch(&get_class, true); // x0 = receiver's ClassId
-        monoasm_arm64!(&mut self.jit,
-            ldr x30, [sp], #16;
-            mov x13, x0;             // x13: receiver class, kept across the check
             mov x9, (cc_addr);
             ldr w11, [x9];           // cached class stamp
             cmp w13, w11;
@@ -817,6 +832,7 @@ impl Codegen {
         no_splat: bool,
         call_site_pc: u64,
         evict: AsmEvict,
+        recv_class: Option<ClassId>,
     ) {
         let CallSiteInfo {
             recv,
@@ -837,7 +853,7 @@ impl Codegen {
         // path cannot express that call — see `object_send_missing`.
         let missing = self.jit.label();
         let done = self.jit.label();
-        self.check_version_with_cache(cache_addr, recv);
+        self.check_version_with_cache(cache_addr, recv, recv_class);
         // Cont mode: the callee's frame gets the call-site pc (#1505).
         self.emit_fpr_save(using_fpr, true);
         self.emit_cont_frame_pc(call_site_pc, None);

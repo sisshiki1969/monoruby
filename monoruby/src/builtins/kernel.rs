@@ -6144,7 +6144,7 @@ pub(crate) fn send_unknown_name(
 pub fn object_send(
     state: &mut AbstractState,
     ir: &mut AsmIr,
-    _: &JitContext,
+    ctx: &JitContext,
     store: &Store,
     callid: CallSiteId,
     _: Option<CachedClass>,
@@ -6163,6 +6163,11 @@ pub fn object_send(
     let error = ir.new_error(state);
     let callid = callsite.id;
     let call_site_pc = state.pc().as_ptr() as u64;
+    // A send to `self` (the CPU's `send(*DISPATCH[op])`): its class is the
+    // unit's, so the inline cache's class check needs no call to read it.
+    // Only `self`: a polymorphic dispatch arm may cover several receiver
+    // classes, so this generator may not take the class from the state.
+    let recv_class = (callsite.recv == SlotId::self_()).then(|| ctx.self_class());
     ir.inline(move |r#gen, store, labels, _| {
         let error = &labels[error];
         r#gen.object_send_inline(
@@ -6173,6 +6178,7 @@ pub fn object_send(
             no_splat,
             call_site_pc,
             evict,
+            recv_class,
         );
     });
     state.inline_call_epilogue(ir, store, evict, using_fpr, dst);
