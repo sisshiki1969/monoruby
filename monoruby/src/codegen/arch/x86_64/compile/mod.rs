@@ -1425,6 +1425,14 @@ impl Codegen {
     /// the counts now call the rare side (the `u32` at *cold* from
     /// *branch*) cold.
     ///
+    /// Each look halves both counts first, so that they weigh recent runs:
+    /// a side that ran often while the program started and never after
+    /// (optcarrot's `Fiber.yield` in `PPU#wait_one_clock`: 4,700 times in
+    /// the first 20 frames) turns cold after a few looks, where the raw
+    /// counts would take millions of warm runs to outweigh it. Halving
+    /// both keeps their ratio, which is what the interpreter's own
+    /// decisions (`Bytecode::cold_branch_side`) read.
+    ///
     pub(in crate::codegen::jitgen) fn emit_watch_warm_check(
         &mut self,
         branch: BytecodePtr,
@@ -1450,7 +1458,11 @@ impl Codegen {
         stub:
             movq rax, (base);
             movl rdi, [rax + (BRANCH_TAKEN_COUNT)];
+            shrq rdi, 1;
+            movl [rax + (BRANCH_TAKEN_COUNT)], rdi;
             movl rsi, [rax + (BRANCH_NOT_TAKEN_COUNT)];
+            shrq rsi, 1;
+            movl [rax + (BRANCH_NOT_TAKEN_COUNT)], rsi;
             addq rdi, rsi;
             movl rax, [rax + (cold)];
             shlq rax, (COLD_BRANCH_SHIFT);

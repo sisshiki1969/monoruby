@@ -318,7 +318,8 @@ impl Codegen {
     /// `emit_watch_warm_check`), right after `emit_branch_count` (w10 holds
     /// the new count): once in 2^`WATCH_WARM_CHECK_SHIFT` runs, leave
     /// through *warm_recompile* if the counts now call the rare side (the
-    /// `u32` at *cold* from *branch*) cold.
+    /// `u32` at *cold* from *branch*) cold. Each look halves both counts
+    /// first (see the x86 twin).
     pub(in crate::codegen::jitgen) fn emit_watch_warm_check(
         &mut self,
         branch: BytecodePtr,
@@ -336,9 +337,13 @@ impl Codegen {
             let stay = cg.jit.label();
             monoasm_arm64!(&mut cg.jit,
                 mov x9, (base);
-                ldr w10, [x9, #(cold as u32)];
                 ldr w11, [x9, #(BRANCH_TAKEN_COUNT as u32)];
+                lsr x11, x11, #(1);
+                str w11, [x9, #(BRANCH_TAKEN_COUNT as u32)];
                 ldr w12, [x9, #(BRANCH_NOT_TAKEN_COUNT as u32)];
+                lsr x12, x12, #(1);
+                str w12, [x9, #(BRANCH_NOT_TAKEN_COUNT as u32)];
+                ldr w10, [x9, #(cold as u32)];
                 add x11, x11, x12;
                 lsl x10, x10, #(COLD_BRANCH_SHIFT);
                 cmp x10, x11;
