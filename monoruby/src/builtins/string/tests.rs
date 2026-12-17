@@ -8347,3 +8347,81 @@ fn receiver_copy_survives_gc_in_to_str() {
             "##,
     );
 }
+
+/// `String#[]=`, `setbyte` and `bytesplice` refuse a frozen receiver where
+/// CRuby's do (`str_modify_keep_cr`, their last step before the store):
+/// after the index, the replacement and their encodings are accepted. A
+/// frozen receiver with a bad index or replacement gets that error, not
+/// FrozenError.
+#[test]
+fn frozen_receiver_is_refused_after_the_arguments() {
+    run_test(
+        r##"
+        class FrozenAsetConv; def to_str = "x"; end
+        class FrozenAsetBadConv; def to_str = 1; end
+        bin = "\xff".b
+        attempts = [
+          ->(s) { s[0] = "x" }, ->(s) { s[-3] = "x" }, ->(s) { s[3] = "x" },
+          ->(s) { s[4] = "x" }, ->(s) { s[-4] = "x" }, ->(s) { s[2**62] = "x" },
+          ->(s) { s[2**70] = "x" }, ->(s) { s[9.5] = "x" }, ->(s) { s[nil] = "x" },
+          ->(s) { s[:a] = "x" }, ->(s) { s[0] = 1 }, ->(s) { s[0] = nil },
+          ->(s) { s[0] = FrozenAsetConv.new }, ->(s) { s[0] = FrozenAsetBadConv.new },
+          ->(s) { s[9] = 1 }, ->(s) { s[0] = bin }, ->(s) { s[9] = bin },
+          ->(s) { s[0, 1] = "x" }, ->(s) { s[9, 1] = "x" }, ->(s) { s[-9, 1] = "x" },
+          ->(s) { s[0, -1] = "x" }, ->(s) { s[0, 1] = 1 }, ->(s) { s[nil, 1] = "x" },
+          ->(s) { s[0..1] = "x" }, ->(s) { s[9..10] = "x" }, ->(s) { s[-9..1] = "x" },
+          ->(s) { s[0..1] = 1 },
+          ->(s) { s["い"] = "x" }, ->(s) { s["z"] = "x" }, ->(s) { s["い"] = 1 },
+          ->(s) { s[/い/] = "x" }, ->(s) { s[/z/] = "x" }, ->(s) { s[/(い)/, 1] = "x" },
+          ->(s) { s[/(い)/, 5] = "x" }, ->(s) { s[/(z)/, 1] = "x" }, ->(s) { s[/い/] = 1 },
+          ->(s) { s.send(:[]=, 9, "x") }, ->(s) { s.[]=(9, "x") },
+          ->(s) { s.setbyte(0, 1) }, ->(s) { s.setbyte(99, 1) }, ->(s) { s.setbyte(0, nil) },
+          ->(s) { s.bytesplice(0, 3, "x") }, ->(s) { s.bytesplice(99, 1, "x") },
+          ->(s) { s.bytesplice(1, 1, "x") }, ->(s) { s.bytesplice(0, 3, 1) },
+          ->(s) { s.insert(9, "x") }, ->(s) { s.slice!(9) },
+        ]
+        out = []
+        attempts.each do |f|
+          [-> { "あいう".freeze }, -> { +"あいう" }].each do |make|
+            s = make.call
+            out << begin
+              f.(s)
+              s
+            rescue Exception => e
+              [e.class, e.message]
+            end
+          end
+        end
+        out
+        "##,
+    );
+}
+
+/// `s[regexp, name] = val` takes the capture by name, a String or a
+/// Symbol, and a group that took no part in the match is reported with
+/// its number.
+#[test]
+fn index_assign_by_regexp_and_group_name() {
+    run_test(
+        r##"
+        attempts = [
+          ->(s) { s[/(?<n>b)/, "n"] = "X" }, ->(s) { s[/(?<n>b)/, :n] = "X" },
+          ->(s) { s[/(?<n>b)/, "q"] = "X" }, ->(s) { s[/(?<n>z)/, "q"] = "X" },
+          ->(s) { s[/(?<n>z)/, "n"] = "X" }, ->(s) { s[/(?<n>z)|(?<n>c)/, "n"] = "X" },
+          ->(s) { s[/a(?<n>z)?/, "n"] = "X" }, ->(s) { s[/a(?<n>z)?(?<n>y)?/, "n"] = "X" },
+          ->(s) { s[/a(?<m>z)?(?<n>y)?/, :n] = "X" }, ->(s) { s[/(?<n>b)(?<m>c)/, :m] = "X" },
+          ->(s) { s[/a(z)?/, 1] = "X" }, ->(s) { s[/a(z)?(y)?/, -1] = "X" },
+          ->(s) { s[/(b)/, "1"] = "X" },
+        ]
+        attempts.map do |f|
+          s = +"abcabc"
+          begin
+            f.(s)
+            [s, $~ && $~[0]]
+          rescue IndexError, TypeError => e
+            [e.class, e.message]
+          end
+        end
+        "##,
+    );
+}
