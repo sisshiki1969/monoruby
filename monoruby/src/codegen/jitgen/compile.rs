@@ -1725,18 +1725,16 @@ impl<'a> JitContext<'a> {
                 // `if @flag` loads the ivar into one) is tested from the
                 // register: the flush would store it only for the branch
                 // to load it back.
-                let cond_in_rax = !done
+                let cond_reg = if !done
                     && !self.cond_flags_pending()
                     && cond_ >= self.iseq().get_sp(bc_pos)
                     && !state.is_truthy(cond_)
                     && !state.is_falsy(cond_)
-                    && match state.take_dead_gp(cond_) {
-                        Some(reg) => {
-                            ir.reg_move(reg, GP::Rax);
-                            true
-                        }
-                        None => false,
-                    };
+                {
+                    state.take_dead_gp(cond_)
+                } else {
+                    None
+                };
                 state.flush_gp_keep_pin(ir);
                 if !done {
                     let dest_bb = self.iseq().get_bb(bc_pos + 1 + disp);
@@ -1745,7 +1743,7 @@ impl<'a> JitContext<'a> {
                         state,
                         ir,
                         cond_,
-                        cond_in_rax,
+                        cond_reg,
                         bc_pos,
                         dest_bb,
                         brkind,
@@ -2030,7 +2028,9 @@ impl<'a> JitContext<'a> {
         state: &mut AbstractState,
         ir: &mut AsmIr,
         cond: SlotId,
-        cond_in_rax: bool,
+        // The register *cond* is still in, when the caller took it out of
+        // the register file (a dying condition); loaded otherwise.
+        cond_reg: Option<GP>,
         pos: BcIndex,
         dest_bb: BasicBlockId,
         brkind: BrKind,
@@ -2078,8 +2078,36 @@ impl<'a> JitContext<'a> {
         if state.is_falsy(cond) {
             return brkind == BrKind::BrIfNot;
         }
-        if !cond_in_rax {
-            state.load(ir, cond, GP::Rax);
+        let reg = match cond_reg {
+            Some(reg) => reg,
+            None => {
+                state.load(ir, cond, GP::Rax);
+                GP::Rax
+            }
+        };
+        // A condition known to be `true` or `false` (a Boolean ivar,
+        // `crate::ivar_ty`) is a compare with `false`: the general test
+        // has to fold `nil` in first.
+        if state.class(cond) == Some(BOOL_CLASS) {
+            ir.cmp_imm_flags(reg, FALSE_VALUE as i32);
+            let flags = CondFlags::Int(CmpKind::Ne);
+            let mut side_state = state.clone();
+            side_state.set_next_sp(sp);
+            if let Some(cold) = cold {
+                let cond = ColdCond::Flags(flags, brkind);
+                return self.cold_branch_split(state, side_state, ir, cond, pos, dest_bb, cold);
+            }
+            let dest = self.label();
+            ir.push(AsmInst::BrFlags {
+                flags,
+                brkind,
+                dest,
+            });
+            self.new_side_branch(pos, dest_bb, side_state, dest, ir.edge_facts());
+            return false;
+        }
+        if reg != GP::Rax {
+            ir.reg_move(reg, GP::Rax);
         }
         // A `NilOr` condition splits on the branch: `NonNil` never holds a
         // falsy type, so the truthy side is exactly the non-nil half and the

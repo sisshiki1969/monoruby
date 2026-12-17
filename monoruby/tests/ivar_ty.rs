@@ -1079,3 +1079,38 @@ fn ivar_set_proof_hoisted_to_the_loop_entry() {
         "#,
     );
 }
+
+#[test]
+fn boolean_ivar_conditions() {
+    // A condition read from an ivar that has only held `true` and `false`
+    // is tested by a compare with `false`; once `nil` or another value is
+    // written the type widens and the code must still branch right.
+    run_test(
+        r##"
+        class B
+          attr_accessor :f, :g
+          def initialize
+            @f = false
+            @g = true
+            @n = 0
+          end
+          def step
+            if @f then @n += 1 else @n -= 1 end
+            @n += 10 unless @g
+            x = @f
+            @n += 100 if x
+            @n
+          end
+        end
+        b = B.new
+        r = []
+        40.times { |i| b.f = i.odd?; b.g = i % 3 != 0; r << b.step }
+        b.f = nil; r << b.step
+        b.g = nil; r << b.step
+        b.f = 1; r << b.step
+        b.g = :x; r << b.step
+        30.times { |i| b.f = [nil, true, false, 0][i % 4]; r << b.step }
+        r
+        "##,
+    );
+}
