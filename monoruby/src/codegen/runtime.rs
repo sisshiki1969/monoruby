@@ -538,10 +538,7 @@ fn called_name(globals: &Globals, callid: CallSiteId, caller: Lfp) -> Option<Ide
     if let Some(direct) = callsite.send_direct {
         return globals.store[direct].name;
     }
-    let mut first = caller.register(callsite.args)?;
-    if callsite.object_send_single_splat() {
-        first = first.try_array_ty()?.first().copied()?;
-    }
+    let first = callsite.send_name_arg(caller)?;
     match first.try_symbol() {
         Some(sym) => Some(sym),
         None => Some(IdentId::get_id(

@@ -813,6 +813,17 @@ impl CallSiteInfo {
         self.kw_len() == 0 && !self.has_splat() && self.block_arg.is_none()
     }
 
+    /// Name operand of a JIT-inlined send without a literal-name twin.
+    pub(crate) fn send_name_arg(&self, caller: Lfp) -> Option<Value> {
+        if self.object_send_single_splat() {
+            caller.register(self.args)?.try_array_ty()?.first().copied()
+        } else if self.pos_num > 0 && !self.has_splat() {
+            caller.register(self.args)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn object_send_single_splat(&self) -> bool {
         self.splat_pos().len() == 1 && self.pos_num == 1 && !self.kw_may_exists()
     }

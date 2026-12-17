@@ -5254,10 +5254,10 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
         if let Some(target) = site.send_direct {
             return direct(store[target].name?);
         }
-        if site.pos_num > 0 && site.splat_pos().is_empty() {
-            if let Some(target) = caller_lfp.register(site.args).and_then(name_of) {
-                return direct(target);
-            }
+        // Both the cached and specialized splat paths leave the Array
+        // in the caller. Its first element is the alias used for this call.
+        if let Some(target) = site.send_name_arg(caller_lfp).and_then(name_of) {
+            return direct(target);
         }
     }
     direct(name)

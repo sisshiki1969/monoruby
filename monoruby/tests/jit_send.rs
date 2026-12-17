@@ -327,3 +327,25 @@ fn send_splat_symbol_parameter_survives_gc_and_fallback() {
         "#,
     );
 }
+
+#[test]
+fn send_splat_keeps_the_alias_for_callee() {
+    run_test_once(
+        r#"
+        class AliasedSplat
+          def value(s) = [__callee__, __method__, s]
+          alias other value
+          def run(a)
+            i = 0
+            names = []
+            while i < 1200
+              names << send(*a)
+              i += 1
+            end
+            names.uniq
+          end
+        end
+        AliasedSplat.new.run([:other, :x])
+        "#,
+    );
+}
