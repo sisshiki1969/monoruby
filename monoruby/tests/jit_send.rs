@@ -196,3 +196,56 @@ fn send_splat_checks_length_before_copying() {
         "##,
     );
 }
+
+/// A local constant and two different specializations of the same
+/// parameter must each dispatch under the right name. A later redefinition
+/// invalidates the direct call, including one to a private method.
+#[test]
+fn send_with_a_propagated_name() {
+    run_test(
+        r#"
+        class Propagated
+          private def plus(x) = x + 1
+          def minus(x) = x - 1
+          def invoke(name, x) = __send__(name, x)
+          def local(x)
+            op = :plus
+            send(op, x)
+          end
+          def run
+            i = sum = 0
+            while i < 120
+              sum += local(i) + invoke(:plus, i) + invoke(:minus, i)
+              i += 1
+            end
+            sum
+          end
+        end
+        obj = Propagated.new
+        before = obj.run
+        class Propagated
+          private def plus(x) = x + 42
+        end
+        [before, obj.run, obj.invoke("minus", 8)]
+        "#,
+    );
+}
+
+/// The same bytecode may also run without any constant argument.
+#[test]
+fn observed_send_name_is_not_a_proof() {
+    run_test(
+        r#"
+        class VariableName
+          def left = :l
+          def right = :r
+          def pick(which) = send(which)
+        end
+        x = VariableName.new
+        names = [:left, :right, "right"]
+        results = []
+        120.times { |i| results << x.pick(i < 60 ? :left : names[i % 3]) }
+        [results.first, results.last(6)]
+        "#,
+    );
+}

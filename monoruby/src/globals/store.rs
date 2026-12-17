@@ -162,6 +162,8 @@ pub struct Store {
     pub(in crate::globals) classes: ClassInfoTable,
     /// call site info.
     callsite_info: Vec<CallSiteInfo>,
+    /// Sparse: only sites that actually invoke the builtin by Symbol.
+    send_twins: HashMap<CallSiteId, Vec<CallSiteId>>,
     /// const access site info.
     constsite_info: Vec<ConstSiteInfo>,
     ///
@@ -515,6 +517,7 @@ impl Store {
             constsite_info: vec![],
             cached_constsites: vec![],
             callsite_info: vec![],
+            send_twins: HashMap::default(),
             optcase_info: vec![],
             classes: ClassInfoTable::new(),
             inline_info: InlineTable::default(),

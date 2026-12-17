@@ -108,8 +108,71 @@ impl Store {
 
     /// Attach the direct-call twin of a literal-name `send` site — see
     /// [`CallSiteInfo::send_direct`].
-    pub(crate) fn set_send_direct(&mut self, callid: CallSiteId, direct: CallSiteId) {
+    pub(crate) fn set_send_direct(&mut self, callid: CallSiteId, name: IdentId) {
+        let direct = self.new_send_twin(callid, name);
         self.callsite_info[callid.0 as usize].send_direct = Some(direct);
+    }
+
+    /// A JIT-only call site for the target of `send`. The positionals
+    /// after the name are contiguous, and private targets are accessible.
+    fn new_send_twin(&mut self, callid: CallSiteId, name: IdentId) -> CallSiteId {
+        let cs = &self[callid];
+        let count = cs.pos_num - 1;
+        self.new_callsite(
+            Some(name),
+            cs.bc_pos,
+            count,
+            SlotId(0),
+            indexmap::IndexMap::default(),
+            vec![],
+            vec![],
+            vec![],
+            cs.block_fid,
+            None,
+            if count == 0 {
+                cs.recv
+            } else {
+                cs.args + 1usize
+            },
+            cs.recv,
+            cs.dst,
+            false,
+            true,
+            false,
+        )
+    }
+
+    /// JIT compilation has only a shared Store. Prepare a bounded set of
+    /// twins while interpreting `send(name, ...)`, as for `yield` to &:sym.
+    /// This records no assumption about the value a future call will see.
+    pub(crate) fn note_symbol_send(&mut self, callid: CallSiteId, name: IdentId) {
+        let cs = &self[callid];
+        if cs.send_direct.is_some()
+            || !cs.is_simple()
+            || cs.block_fid.is_some()
+            || cs.forwarding
+            || cs.pos_num == 0
+            || !cs.name.is_some_and(|id| {
+                id == IdentId::get_id("send") || id == IdentId::get_id("__send__")
+            })
+            || self.send_twins.get(&callid).is_some_and(|sites| {
+                sites.len() >= SYMBOL_TWINS_MAX
+                    || sites.iter().any(|&id| self[id].name == Some(name))
+            })
+        {
+            return;
+        }
+        let twin = self.new_send_twin(callid, name);
+        self.send_twins.entry(callid).or_default().push(twin);
+    }
+
+    /// The caller must prove the name from its own abstract state.
+    pub(crate) fn send_twin(&self, callid: CallSiteId, name: IdentId) -> Option<CallSiteId> {
+        self.send_twins
+            .get(&callid)?
+            .iter()
+            .copied()
+            .find(|&id| self[id].name == Some(name))
     }
 
     /// Attach the `initialize` twin of a `recv.new(args)` site — see

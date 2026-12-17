@@ -975,8 +975,7 @@ impl<'a> JitContext<'a> {
         // well. The twin call site carries `bypass_visibility`, which is
         // what lets a private target compile — that is what `send` is for,
         // and `public_send` is a different method with no twin.
-        if let Some(direct) = callsite.send_direct
-            && self.store.is_object_send(func_id)
+        if self.store.is_object_send(func_id)
             // The receiver's class has to be *proven* for the resolution
             // below to be this receiver's. Inside a set-guarded dispatch
             // arm it is only known to be one of the arm's classes, and what
@@ -989,6 +988,15 @@ impl<'a> JitContext<'a> {
             // direct call would bake in one class's resolution and deopt
             // the rest.
             && !callsite.pmc.is_polymorphic()
+            && let Some(direct) = callsite.send_direct.or_else(|| {
+                // An observation alone is not a proof. The name must be a
+                // constant here, e.g. a parameter of a specialized caller.
+                if callsite.pos_num == 0 {
+                    return None;
+                }
+                self.store
+                    .send_twin(callid, state.is_symbol_literal(callsite.args)?)
+            })
         {
             let name = self.store[direct].name.unwrap();
             // The literal bytecodegen read off the name argument must still
@@ -1002,6 +1010,11 @@ impl<'a> JitContext<'a> {
                 .is_none_or(|n| n == name)
                 && let Some((target, visibility)) = self.jit_check_method(recv_class, name)
             {
+                if callsite.send_direct.is_none() {
+                    // Alias/super lookup reads the original name slot when
+                    // there is no syntactic literal on the bytecode site.
+                    state.write_back_slots(ir, &[callsite.args]);
+                }
                 let arg_class = {
                     let direct = &self.store[direct];
                     if direct.is_simple() && direct.pos_num == 1 {
