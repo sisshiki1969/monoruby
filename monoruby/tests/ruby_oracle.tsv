@@ -253,6 +253,7 @@
 080f929287fc4ac492b6fb2c6fb2aaac	[:interrupted]	def run_masked(timing, blocking = true)\n              klass = Class
 08173e888ad3955b2850a0c982cab8e3	["old", "new"]	class R; def t = "old"; end\n        o = R.new\n        out = []\n        
 082c922854391d30efbd21f4e18518c3	true	File.writable?("/tmp")
+082d9c0b9e88fdf23ad812fce64cf2ce	[:l, [:l, :r, :r, :l, :r, :r]]	class VariableName\n          def left = :l\n          def right = :r\n   
 082f54363bbaa6f37b522a29ab6c1e74	true	f = File.new("Cargo.toml", "r")\n            result = f.read(10).is_
 082ffdcafa629eb9c1ce2f11988484e1	[0, "A1", 2, "A1\\n", "A2\\n", "B1\\n", "B1\\n", "no stream to tell", "no stream to seek", "no stream to rewind", "no stream", "closed stream"]	require 'tmpdir'\n            f1 = File.join(Dir.tmpdir, "argf_t1_#{
 08380397571bab4325905bd08954dab7	5	f = ->{ _1 }; f.call(5)
@@ -1545,6 +1546,7 @@
 380083dc1369ce8d1341961016c0984a	"[[Integer, {}], [1, {}], [true, {}], [true, {e: 6}], [false, {}], [[1, 6, 1], {h: 10}], [Integer, {}], [1, {}], [true, {}], [true, {e: 6}], [false, {}], [[1, 6, 0], {h: 10}], [Integer, {h: 45}], [1, {h: 45}], [true, {e: 45}], [true, {e: 6}], [false, {}], [[1, 6, 46], {h: 10, e: 45}]]"	$log = []\n        class Q\n          def hash = ($log << :h; 2)\n        
 3805b6f90ba51fe4c0657e807bcb96a3		require "rubygems"\n        require "bcrypt"\n        res = []\n        sa
 380e4b56ebfcd74e50b4bb38d5e3ee06	[[1, 2, 3, 4, 5, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 1, 2, 3, 4, 5], 10, [], [1, 2], "__concat_to: Array expected", "__concat_to: Array expected", FrozenError]	unless [].respond_to?(:__concat_to, true)\n          class Array\n       
+380ea9999920a33199e7e83df32f1c1d	[21540, 31380, 7]	class Propagated\n          private def plus(x) = x + 1\n          def mi
 381ac94ce5c9b9b291324bc3ed340573	[true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, ["4.0.9", "2026-10-23", 0], "ruby - Copyright (C) 1993-2026 Yukihiro Matsumoto"]	__a = [];__a << (RUBY_VERSION.is_a?(String));__a << (RUBY_DESCRIPTION.is_a?(Stri
 381db467835edd3086d7217c0972a157	[3, :b, [6], 4, [1, 3, 4, 5, 6], [1, 0, 3, 4, 5, 6], [1, 2], [[2, 4, 6], [1, 3, 5]], 4, [2], 4, :out, [1, 2, "boom3", :ensure], 5, [ArgumentError, "p"], :nope, [1, 3, 5], [1, 3, 5], [[2, 4, 6], [1, 3, 5]], [], 0, ["a", "b", "b", "c", "c", "c"], [[3]], [[1, 2]], [[[1, nil]], [[3, 4]]], [[3, 4]], [[[1, 2]], [[3, 4]]], [[1, [2, 3]]], [], [3, 4, 5, 6], [1, 2], [[3, 4, 5, 6], [1, 2]], [1, false, 2, false, 3, true, 4, true, 5, true, 6, true], [3, 4, 5, 6], [4, 5, 6], [[3], [1, 2, 4, 5, 6]], 21, [1, 3, 5], [2, 4, 6], [[1, 3, 5], [2, 4, 6]], [2, 4, 6], [1, 3, 5], [[2, 4, 6], [1, 3, 5]], [""], ["x"], [[""], ["x"]], [nil], [1], [[nil], [1]], [4, 5, 6], [1, 2, 3, 4], 4, [1, 3, 5], [5, 6, 5, 6, 5, 6, 5, 6, 5, 6, 5, 6], [2.5, 3.5], [3.0, 1.5, 5.0, 2.5]]	def ret_sel(a) = a.select { |x| return x if x == 4; true }\n        def 
 382b0a8d2ba3e8d5eac237fadf834cdd	25275.0	def with_block(&blk)\n          acc = 0.0\n          j = 0\n          whil
@@ -2884,6 +2886,7 @@
 6b3c869c4119e716ff2561b706f41427	"UTF-16LE"	Regexp.new("a".encode("UTF-16LE")).encoding.to_s
 6b401bc4e504c8a2734d22b2c040ed6e	[false, false, false, 4]	c = Class.new do\n              def a; 1; end\n              def b; 2
 6b4270944bcf864d300f721b95279140	[3, 4, "あbいc", "aaa", :ce, :ce, 1, "AＡあ", 0, "acac", "acあ", nil]	__a = [];__a << ("aあbいcaa".encode("EUC-JP").count("a"));__a << ("aあbいcaa".encode
+6b4aaafb001cbfc884ddbe0cfcfbca9a	[[[:who, :who, 119], [:who, :qui, 119], [:missing, :late, [119]], 1494], [[:who, :who, 119], [:who, :qui, 119], [:late, 119], 1494], [:missing, :late, [0]]]	class PropagatedNames\n          def who(x) = [__method__, __callee__, x
 6b4af7ca5b9a5430ebaa6f57763959e3	true	(1 << 53) == (1 << 53).to_f
 6b5c527a35a6e84b5f466edc5a765e96	:OVERRIDDEN	class Integer; def -(o); :OVERRIDDEN; end; end; 3 - 4
 6b5df255bb3d61a71b92a9142b777854	[[164, 162], "EUC-JP"]	m = /./e.match("\\244\\242".dup.force_encoding(Encoding::EUC_JP))\n               [

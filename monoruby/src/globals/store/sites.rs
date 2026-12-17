@@ -102,14 +102,97 @@ impl Store {
             yield_expanded: None,
             newarray_recv: false,
             symbol_twins: Vec::new(),
+            send_profile: false,
+            send_twins: Vec::new(),
         });
         id
     }
 
     /// Attach the direct-call twin of a literal-name `send` site — see
     /// [`CallSiteInfo::send_direct`].
-    pub(crate) fn set_send_direct(&mut self, callid: CallSiteId, direct: CallSiteId) {
+    pub(crate) fn set_send_direct(&mut self, callid: CallSiteId, name: IdentId) {
+        let direct = self.new_send_twin(callid, name);
         self.callsite_info[callid.0 as usize].send_direct = Some(direct);
+    }
+
+    /// A JIT-only call site for the target of `send`. The positionals
+    /// after the name are contiguous, and private targets are accessible.
+    fn new_send_twin(&mut self, callid: CallSiteId, name: IdentId) -> CallSiteId {
+        let cs = &self[callid];
+        let count = cs.pos_num - 1;
+        self.new_callsite(
+            Some(name),
+            cs.bc_pos,
+            count,
+            SlotId(0),
+            indexmap::IndexMap::default(),
+            vec![],
+            vec![],
+            vec![],
+            cs.block_fid,
+            None,
+            if count == 0 {
+                cs.recv
+            } else {
+                cs.args + 1usize
+            },
+            cs.recv,
+            cs.dst,
+            false,
+            true,
+            false,
+        )
+    }
+
+    /// Open a `send(name, ..)` site whose name is not a literal for
+    /// [`Store::note_symbol_send`]. Everything that rules a site out is
+    /// known when it is compiled, so the builtin tests one flag per call.
+    pub(crate) fn open_send_profile(&mut self, callid: CallSiteId) {
+        let cs = &mut self.callsite_info[callid.0 as usize];
+        if cs.send_direct.is_none()
+            && cs.is_simple()
+            && cs.block_fid.is_none()
+            && !cs.forwarding
+            && cs.pos_num > 0
+            && cs.name.is_some_and(|id| {
+                id == IdentId::get_id("send") || id == IdentId::get_id("__send__")
+            })
+        {
+            cs.send_profile = true;
+        }
+    }
+
+    /// The JIT compiles against a shared `Store` and cannot make a call
+    /// site, so the builtin `send` prepares the direct-call twin of each
+    /// name a site is interpreted with (a bounded number of them), as
+    /// `yield` to a `&:sym` block does. A twin records no assumption about
+    /// the name a later call brings: the JIT uses one only where it has
+    /// proven the name itself.
+    pub(crate) fn note_symbol_send(&mut self, callid: CallSiteId, name: IdentId) {
+        let cs = &mut self.callsite_info[callid.0 as usize];
+        if !cs.send_profile || cs.send_twins.iter().any(|&(n, _)| n == name) {
+            return;
+        }
+        if cs.send_twins.len() >= SYMBOL_TWINS_MAX {
+            // Nothing more to learn here: later calls stop at the flag.
+            cs.send_profile = false;
+            return;
+        }
+        let twin = self.new_send_twin(callid, name);
+        self.callsite_info[callid.0 as usize]
+            .send_twins
+            .push((name, twin));
+    }
+
+    /// The twin of this `send` site for *name*, when the site has been
+    /// interpreted with it. The caller must have proven the name from its
+    /// own abstract state.
+    pub(crate) fn send_twin(&self, callid: CallSiteId, name: IdentId) -> Option<CallSiteId> {
+        self[callid]
+            .send_twins
+            .iter()
+            .find(|&&(n, _)| n == name)
+            .map(|&(_, twin)| twin)
     }
 
     /// Attach the `initialize` twin of a `recv.new(args)` site — see
@@ -581,6 +664,12 @@ pub struct CallSiteInfo {
     /// `&:sym` block it has been reached with — see [`SymbolTwin`]. The
     /// one answered last comes first.
     symbol_twins: Vec<SymbolTwin>,
+    /// A `send(name, ..)` site still collecting the names it is reached
+    /// with — see [`Store::open_send_profile`].
+    send_profile: bool,
+    /// For such a site: each name it has been interpreted with and the
+    /// direct call it amounts to under that name.
+    send_twins: Vec<(IdentId, CallSiteId)>,
 }
 
 ///
