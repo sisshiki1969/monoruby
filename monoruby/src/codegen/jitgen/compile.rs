@@ -197,7 +197,7 @@ impl<'a> JitContext<'a> {
             self.unfrozen_slots.push(SlotId::self_());
         }
 
-        let mut state = match self.incoming_context(bbid, false)? {
+        let (mut state, ivar_base) = match self.incoming_context(bbid, false)? {
             Some(bb) => bb,
             None => {
                 #[cfg(feature = "jit-debug")]
@@ -206,6 +206,9 @@ impl<'a> JitContext<'a> {
             }
         };
         ir.push(AsmInst::Label(self.get_bb_label(bbid)));
+        if ivar_base {
+            ir.assume_self_ivar_base();
+        }
 
         let BasicBlockInfoEntry { begin, end, .. } = self.iseq().bb_info[bbid];
         for bc_pos in begin..=end {
@@ -234,7 +237,7 @@ impl<'a> JitContext<'a> {
                     // a successor block starts with an empty GP
                     // register file (the file is never carried across a merge).
                     state.flush_gp_keep_pin(&mut ir);
-                    self.new_branch(bc_pos, dest_bb, state);
+                    self.new_branch(bc_pos, dest_bb, state, ir.self_ivar_base_live());
                     return Ok(ir);
                 }
                 CompileResult::Return(ret) => {
@@ -293,7 +296,7 @@ impl<'a> JitContext<'a> {
             // flush the GP residents before the fall-through state is recorded —
             // the successor block starts with an empty register file.
             state.flush_gp_keep_pin(&mut ir);
-            self.prepare_next(state, end)
+            self.prepare_next(state, end, ir.self_ivar_base_live())
         }
 
         Ok(ir)
@@ -337,10 +340,10 @@ impl<'a> JitContext<'a> {
         Ok(CompileResult::Raise)
     }
 
-    fn prepare_next(&mut self, state: AbstractState, end: BcIndex) {
+    fn prepare_next(&mut self, state: AbstractState, end: BcIndex, ivar_base: bool) {
         let next_idx = end + 1;
         let next_bbid = self.iseq().bb_info.is_bb_head(next_idx).unwrap();
-        self.new_continue(end, next_bbid, state);
+        self.new_continue(end, next_bbid, state, ivar_base);
     }
 
     ///
@@ -1691,7 +1694,13 @@ impl<'a> JitContext<'a> {
                     // only the condition slot itself is narrowed.
                     let mut side_state = state.clone();
                     side_state.set_S_with_guard(cond_, Guarded::Class(NIL_CLASS));
-                    self.new_side_branch(bc_pos, dest_bb, side_state, branch_dest);
+                    self.new_side_branch(
+                        bc_pos,
+                        dest_bb,
+                        side_state,
+                        branch_dest,
+                        ir.self_ivar_base_live(),
+                    );
                     if let LinkMode::S(Guarded::NilOr(g)) = state.mode(cond_) {
                         state.set_S_with_guard(cond_, g.into());
                     }
@@ -1710,7 +1719,13 @@ impl<'a> JitContext<'a> {
                         ir.push(AsmInst::CheckLocal(branch_dest));
                         let mut side_bb = state.clone();
                         side_bb.set_S(local);
-                        self.new_side_branch(bc_pos, dest_bb, side_bb, branch_dest);
+                        self.new_side_branch(
+                            bc_pos,
+                            dest_bb,
+                            side_bb,
+                            branch_dest,
+                            ir.self_ivar_base_live(),
+                        );
                         state.set_None(local);
                     }
                     LinkMode::None => {}
@@ -1759,10 +1774,10 @@ impl<'a> JitContext<'a> {
                     let branch_dest = self.label();
                     branch_labels.push(branch_dest);
                     let dest_bb = self.iseq().get_bb(bc_pos + 1 + disp);
-                    self.new_side_branch(bc_pos, dest_bb, state.clone(), branch_dest);
+                    self.new_side_branch(bc_pos, dest_bb, state.clone(), branch_dest, false);
                 }
                 let else_label = self.label();
-                self.new_side_branch(bc_pos, else_dest, state.clone(), else_label);
+                self.new_side_branch(bc_pos, else_dest, state.clone(), else_label, false);
                 ir.opt_case(max, min, else_label, branch_labels.into());
                 return Ok(CompileResult::Cease);
             }
@@ -1976,7 +1991,7 @@ impl<'a> JitContext<'a> {
                 brkind,
                 dest,
             });
-            self.new_side_branch(pos, dest_bb, side_state, dest);
+            self.new_side_branch(pos, dest_bb, side_state, dest, ir.self_ivar_base_live());
             return false;
         }
         if state.is_truthy(cond) {
@@ -2088,7 +2103,7 @@ impl<'a> JitContext<'a> {
                         warm_recompile,
                     },
                 });
-                self.new_side_branch(pos, dest_bb, side_state, side);
+                self.new_side_branch(pos, dest_bb, side_state, side, ir.self_ivar_base_live());
                 false
             }
             ColdSide::Watch(false) => {
@@ -2111,7 +2126,7 @@ impl<'a> JitContext<'a> {
                     },
                 });
                 ir.push(AsmInst::Br(side));
-                self.new_side_branch(pos, dest_bb, side_state, side);
+                self.new_side_branch(pos, dest_bb, side_state, side, ir.self_ivar_base_live());
                 ir.push(AsmInst::Label(back));
                 false
             }
@@ -2175,7 +2190,7 @@ impl<'a> JitContext<'a> {
     ) {
         let branch_dest = self.label();
         ir.push(AsmInst::CondBr(brkind, branch_dest));
-        self.new_side_branch(src_idx, dest, side_state, branch_dest);
+        self.new_side_branch(src_idx, dest, side_state, branch_dest, ir.self_ivar_base_live());
     }
 
     fn recompile_and_deopt(

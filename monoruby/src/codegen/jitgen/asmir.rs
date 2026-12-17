@@ -343,6 +343,15 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::FloatCmpFlagsImm { .. }
             | AsmInst::FixnumNeg { .. }
             | AsmInst::FixnumBitNot { .. }
+            // Branches leave the register alone on both paths (a cold
+            // side's stub uses rax, rdi and rsi / x9-x12 only); where they
+            // go, the target block decides (`BranchEntry::ivar_base`).
+            | AsmInst::CondBr(..)
+            | AsmInst::NilBr(..)
+            | AsmInst::Br(..)
+            | AsmInst::CheckLocal(..)
+            | AsmInst::BrFlags { .. }
+            | AsmInst::ColdBranch { .. }
             | AsmInst::BoolBinOp { .. }
     )
 }
@@ -1255,6 +1264,33 @@ impl AsmIr {
     /// have moved it. The caller guarantees the table exists (the frame's
     /// `Preparation` extends it on entry, see `set_ivar_heap_accessed`).
     ///
+    ///
+    /// Whether [`SELF_IVAR_BASE`] holds `self`'s heap ivar buffer at the
+    /// end of the stream.
+    ///
+    pub(crate) fn self_ivar_base_live(&self) -> bool {
+        self.codegen_mode && self.ivar_base_at == Some(self.inst.len())
+    }
+
+    ///
+    /// The block this stream starts (its `Label` just pushed) is reached
+    /// only with [`SELF_IVAR_BASE`] holding `self`'s heap ivar buffer
+    /// (`JitContext::incoming_context`).
+    ///
+    pub(crate) fn assume_self_ivar_base(&mut self) {
+        if self.codegen_mode {
+            self.ivar_base_at = Some(self.inst.len());
+        }
+    }
+
+    ///
+    /// Whether this whole stream (a bridge) leaves [`SELF_IVAR_BASE`] as
+    /// it found it.
+    ///
+    pub(crate) fn keeps_self_ivar_base_throughout(&self) -> bool {
+        self.inst.iter().all(keeps_self_ivar_base)
+    }
+
     pub(crate) fn self_ivar_base(&mut self) {
         if self.codegen_mode && self.ivar_base_at != Some(self.inst.len()) {
             self.push(AsmInst::LoadSelfIVarBase);

@@ -192,7 +192,7 @@ impl<'a> JitContext<'a> {
                 let dest = self.label();
                 ir.push(AsmInst::Br(dest));
                 arm.set_next_sp(self.iseq().get_sp(sink.pos));
-                self.new_side_branch(sink.pos, sink.dest_bb, arm, dest);
+                self.new_side_branch(sink.pos, sink.dest_bb, arm, dest, ir.self_ivar_base_live());
                 return;
             }
         }
