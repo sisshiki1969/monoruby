@@ -1092,6 +1092,27 @@ impl AbstractFrame {
         self.invariants.const_version_guard = true;
     }
 
+    /// The version guards standing here: class, ivar type, constant.
+    pub(super) fn version_guards(&self) -> [bool; 3] {
+        let inv = &self.invariants;
+        [
+            inv.class_version_guard,
+            inv.ivar_ty_guard,
+            inv.const_version_guard,
+        ]
+    }
+
+    /// Start a frameless callee from the version guards its caller holds
+    /// at the call (`AsmInfo::entry_guards`): nothing runs between the
+    /// call site and the callee's entry, and a miss of the caller's guard
+    /// leaves the whole unit.
+    pub(super) fn adopt_version_guards(&mut self, [class, ivar_ty, constant]: [bool; 3]) {
+        let inv = &mut self.invariants;
+        inv.class_version_guard |= class;
+        inv.ivar_ty_guard |= ivar_ty;
+        inv.const_version_guard |= constant;
+    }
+
     pub(crate) fn unset_const_version_guard(&mut self) {
         self.invariants.const_version_guard = false;
     }

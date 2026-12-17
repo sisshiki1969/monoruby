@@ -77,10 +77,11 @@ impl<'a> JitContext<'a> {
         // turned the specialized dynvar addressing — and with it the
         // home-read machinery — back into generic chain walks, +22% on
         // the times-loop shapes until the restoration).
-        let state = match entry_chain {
+        let mut state = match entry_chain {
             Some(chain) => AbstractState::with_chain(&self, chain),
             None => AbstractState::new(&self),
         };
+        state.adopt_version_guards(self.current_frame().asm_info.entry_guards);
         let iseq = self.iseq();
         let (bb_begin, bb_end) = if let Some(pc) = self.position() {
             let start_pos = iseq.get_pc_index(Some(pc));

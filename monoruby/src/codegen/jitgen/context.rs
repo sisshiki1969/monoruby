@@ -229,6 +229,12 @@ pub(in crate::codegen) struct AsmInfo {
     ///
     pub(super) entry_ivar_base: bool,
     ///
+    /// The version guards (class, ivar type, constant) a frameless callee's
+    /// call site holds: its entry starts from them
+    /// (`AbstractState::adopt_version_guards`).
+    ///
+    pub(super) entry_guards: [bool; 3],
+    ///
     /// Level of inlining.
     ///
     specialize_level: usize,
@@ -366,6 +372,7 @@ impl AsmInfo {
             watch_branches: self.watch_branches,
             self_is_callers: self.self_is_callers,
             entry_ivar_base: self.entry_ivar_base,
+            entry_guards: self.entry_guards,
             specialize_level: self.specialize_level,
             iseq_id: self.iseq_id,
             self_class: self.self_class,
@@ -984,6 +991,7 @@ impl JitStackFrame {
                 watch_branches: false,
                 self_is_callers: false,
                 entry_ivar_base: false,
+                entry_guards: [false; 3],
                 specialize_level,
                 iseq_id,
                 self_class,
@@ -1326,6 +1334,10 @@ pub(crate) struct JitContext<'a> {
     /// (`AsmInfo::entry_ivar_base`).
     ///
     pub(super) pending_entry_ivar_base: bool,
+    ///
+    /// The same, for the version guards (`AsmInfo::entry_guards`).
+    ///
+    pub(super) pending_entry_guards: [bool; 3],
     /// Set by `call` for the specialized compile it is about to start:
     /// the call site passes `&:sym`, the Symbol a compile-time constant.
     /// Taken by the frame's creation as its `given_symbol`.
@@ -1446,6 +1458,7 @@ impl<'a> JitContext<'a> {
             same_target_classes: None,
             pending_fresh_self: false,
             pending_entry_ivar_base: false,
+            pending_entry_guards: [false; 3],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             outer_claim_barrier: false,
@@ -1521,6 +1534,7 @@ impl<'a> JitContext<'a> {
             same_target_classes: None,
             pending_fresh_self: false,
             pending_entry_ivar_base: false,
+            pending_entry_guards: [false; 3],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             loop_hoist_disabled: self.loop_hoist_disabled.clone(),
