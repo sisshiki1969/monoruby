@@ -878,6 +878,7 @@ impl<'a> JitContext<'a> {
             float_return,
             reads_header,
             self_ivar_base: _,
+            ret_unfrozen: _,
         } = self.compile_specialized_func(
             state,
             iseq,

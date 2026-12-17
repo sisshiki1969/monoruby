@@ -68,7 +68,7 @@ impl<'a> JitContext<'a> {
         &mut self,
         bbid: BasicBlockId,
         no_calc_backedge: bool,
-    ) -> JitResult<Option<(AbstractState, bool)>> {
+    ) -> JitResult<Option<(AbstractState, EdgeFacts)>> {
         let mut entries = if let Some(entries) = self.remove_branch(bbid) {
             entries
         } else {
@@ -404,7 +404,7 @@ impl<'a> JitContext<'a> {
             // compiled: a loop head starts without it. (Starting with it
             // and loading it on the back edges gained nothing on optcarrot:
             // the head's poll does not keep it.)
-            Some((target, false))
+            Some((target, EdgeFacts::default()))
         } else {
             #[cfg(feature = "jit-debug")]
             eprintln!("\n===gen_merge {bbid:?}");
@@ -416,7 +416,7 @@ impl<'a> JitContext<'a> {
             // no bridge on the way touches it: the block starts with it.
             // When only some do, the others load it on their bridge.
             let want_ivar_base = entries.iter().any(|e| e.ivar_base);
-            let ivar_base = self.gen_bridges_for_branches(
+            let facts = self.gen_bridges_for_branches(
                 &target,
                 entries,
                 pre_bridges,
@@ -430,7 +430,7 @@ impl<'a> JitContext<'a> {
                 want_ivar_base,
             );
 
-            Some((target, ivar_base))
+            Some((target, facts))
         };
 
         #[cfg(feature = "jit-debug")]
@@ -457,8 +457,9 @@ impl<'a> JitContext<'a> {
         hoisted_unset: &[IvarId],
         dead_floats: &[SlotId],
         want_ivar_base: bool,
-    ) -> bool {
+    ) -> EdgeFacts {
         let mut keeps_ivar_base = true;
+        let mut keeps_unfrozen = true;
         let target = target.frames();
         let surrender = self.chain_surrender_table();
         #[cfg(feature = "jit-debug")]
@@ -469,7 +470,7 @@ impl<'a> JitContext<'a> {
                 mut state,
                 mode,
                 ivar_base: entry_ivar_base,
-                ..
+                self_unfrozen: entry_unfrozen,
             },
             mut ir,
         ) in entries.into_iter().zip(pre_bridges)
@@ -597,7 +598,11 @@ impl<'a> JitContext<'a> {
                 state.gen_bridge_all(&mut ir, target, pc, &surrender);
                 AbstractFrame::bridge_pin(src_pin, &mut ir, target.last().unwrap());
             }
-            let mut ends_with_base = entry_ivar_base && ir.keeps_self_ivar_base_throughout();
+            let keeps_throughout = ir.keeps_self_ivar_base_throughout();
+            // `self` stays proven unfrozen across a bridge that keeps the
+            // base: it runs no Ruby code and reaches no safepoint.
+            keeps_unfrozen &= entry_unfrozen && keeps_throughout;
+            let mut ends_with_base = entry_ivar_base && keeps_throughout;
             // Some other way in brings `self`'s ivar buffer in the base
             // register: load it on this one too, so the block starts with
             // it. This path may not have made the table (a same-`self`
@@ -623,7 +628,10 @@ impl<'a> JitContext<'a> {
         }
         #[cfg(feature = "jit-debug")]
         eprintln!("  bridge end");
-        keeps_ivar_base
+        EdgeFacts {
+            ivar_base: keeps_ivar_base,
+            self_unfrozen: keeps_unfrozen,
+        }
     }
 }
 

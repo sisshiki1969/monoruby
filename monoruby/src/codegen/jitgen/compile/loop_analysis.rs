@@ -378,7 +378,7 @@ impl<'a> JitContext<'a> {
             .iter()
             .map(|head| (*head, Liveness::new(ctx.total_reg_num())))
             .collect();
-        ctx.branch_continue(loop_start, entry, false);
+        ctx.branch_continue(loop_start, entry, EdgeFacts::default());
 
         for bbid in loop_start..=loop_end {
             ctx.analyse_basic_block(&mut liveness, bbid, bbid == loop_end)?;
@@ -464,7 +464,7 @@ impl<'a> JitContext<'a> {
             match self.compile_instruction(&mut ir, &mut state, bc_pos)? {
                 CompileResult::Continue => {}
                 CompileResult::Branch(dest_bb) => {
-                    self.new_branch(bc_pos, dest_bb, state, false);
+                    self.new_branch(bc_pos, dest_bb, state, EdgeFacts::default());
                     return Ok(());
                 }
                 CompileResult::Cease => return Ok(()),
@@ -488,7 +488,7 @@ impl<'a> JitContext<'a> {
         }
 
         if !is_last {
-            self.prepare_next(state, end, false);
+            self.prepare_next(state, end, EdgeFacts::default());
         }
 
         Ok(())
