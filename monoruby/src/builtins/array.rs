@@ -1548,6 +1548,17 @@ fn array_rotate_(
     let CallSiteInfo {
         dst, args, recv, ..
     } = *callsite;
+    // Rotating by either sign of half the length swaps the two halves.
+    // Bound the unrolled code size. Other lengths keep the signed count.
+    let half = if has_arg {
+        state
+            .is_fixnum_literal(args)
+            .map(|n| n.get().unsigned_abs())
+    } else {
+        Some(1)
+    }
+    .filter(|n| (1..=8).contains(n))
+    .map(|n| n as usize);
     state.load(ir, recv, GP::Rdi);
     let deopt = ir.new_deopt(state);
     ir.guard_frozen(deopt);
@@ -1557,7 +1568,7 @@ fn array_rotate_(
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
     ir.inline(move |r#gen, _, _, _| {
-        r#gen.emit_array_rotate_(ary_rotate_ as *const () as u64, has_arg)
+        r#gen.emit_array_rotate_(ary_rotate_ as *const () as u64, has_arg, half)
     });
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
