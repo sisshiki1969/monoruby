@@ -182,7 +182,7 @@ impl<'a> JitContext<'a> {
                 &mut arm,
                 ir,
                 sink.cond,
-                false,
+                None,
                 sink.pos,
                 sink.dest_bb,
                 sink.brkind,
