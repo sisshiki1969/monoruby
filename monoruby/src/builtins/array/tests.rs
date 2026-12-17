@@ -2289,6 +2289,23 @@ fn rotate_jit_inline() {
 }
 
 #[test]
+fn rotate_simd_odd_half() {
+    run_test_once(
+        r##"
+        def rot_three(a, x)
+          y = x * 1.5
+          a.rotate!(-3)
+          y + x
+        end
+        a = ["a", "b", "c", "d", "e", "f"]
+        total = 0.0
+        1201.times { total += rot_three(a, 2.5) }
+        [a, total]
+        "##,
+    );
+}
+
+#[test]
 fn rotate_half_jit_inline() {
     run_test_once(
         r##"

@@ -1645,7 +1645,15 @@ impl Codegen {
                 );
             }
             self.jit.bcond_label(monoasm::Cond::Ne, &slow);
-            for i in 0..half {
+            // Swap two Values at a time, then one scalar pair for odd counts.
+            let paired = half & !1;
+            for i in (0..paired).step_by(2) {
+                let lo = (8 * i) as i32;
+                let hi = (8 * (i + half)) as i32;
+                self.a64_swap_value_pairs(10, lo, hi);
+            }
+            if paired < half {
+                let i = paired;
                 let lo = (8 * i) as u32;
                 let hi = (8 * (i + half)) as u32;
                 monoasm_arm64!(&mut self.jit,

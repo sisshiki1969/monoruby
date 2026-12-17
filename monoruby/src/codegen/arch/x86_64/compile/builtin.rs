@@ -1398,7 +1398,21 @@ impl Codegen {
                 }
             }
             // Permuting existing references needs no write barrier.
-            for i in 0..half {
+            // Swap two Values at a time, then one scalar pair for odd counts.
+            let paired = half & !1;
+            for i in (0..paired).step_by(2) {
+                let lo = (8 * i) as i32;
+                let hi = (8 * (i + half)) as i32;
+                // The buffer is only guaranteed to be 8-byte aligned.
+                monoasm! { &mut self.jit,
+                    vmovups xmm0, [rcx + (lo)];
+                    vmovups xmm1, [rcx + (hi)];
+                    vmovups [rcx + (lo)], xmm1;
+                    vmovups [rcx + (hi)], xmm0;
+                }
+            }
+            if paired < half {
+                let i = paired;
                 let lo = (8 * i) as i32;
                 let hi = (8 * (i + half)) as i32;
                 monoasm! { &mut self.jit,
