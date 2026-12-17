@@ -697,11 +697,7 @@ impl Codegen {
         if no_splat {
             self.object_send_handle_arguments(args, pos_num, callid, &error);
         } else {
-            monoasm! { &mut self.jit,
-                movl r8, (callid.get()); // CallSiteId
-            }
-            self.generic_handle_arguments(runtime::jit_handle_arguments_no_block_for_send_splat);
-            self.handle_error(&error);
+            self.object_send_handle_splat(args, callid, error);
         }
         // `call_funcdata` hands a with-pc builtin `r13 - 16` as the call
         // site's bytecode pointer.
@@ -1145,34 +1141,86 @@ impl Codegen {
         self.jit.select_page(0);
     }
 
-    ///
-    /// ### out
-    /// - rcx: arg0
-    ///
-    fn object_send_splat_arg0(&mut self, args: SlotId, error: &DestLabel) {
-        let exit = self.jit.label();
-        let heap = self.jit.label();
+    /// Resolve the splat slot to an element base (rsi) and length (rax).
+    /// On the non-Array branch rcx holds the original value.
+    fn object_send_splat_array(&mut self, args: SlotId, not_array: &DestLabel) {
         monoasm! { &mut self.jit,
             movq rcx, [rbp - (jrbp_local(args))];
             testq rcx, 0b111;
-            jnz  exit;
+            jnz  not_array;
             cmpb [rcx + (RVALUE_OFFSET_TY)], (ObjTy::ARRAY.get());
-            jne  exit;
+            jne  not_array;
             movq rax, [rcx + (RVALUE_OFFSET_ARY_CAPA)];
+            lea  rsi, [rcx + (RVALUE_OFFSET_INLINE)];
             cmpq rax, (ARRAY_INLINE_CAPA);
-            jgt  heap;
-            movq rcx, [rcx + (RVALUE_OFFSET_INLINE)];
-            testq rcx, rcx;
-            jne  exit;
+            cmovgtq rax, [rcx + (RVALUE_OFFSET_HEAP_LEN)];
+            cmovgtq rsi, [rcx + (RVALUE_OFFSET_HEAP_PTR)];
+        }
+    }
+
+    /// Extract the name into rcx. Even a heap array can be empty.
+    fn object_send_splat_arg0(&mut self, args: SlotId, error: &DestLabel) {
+        let exit = self.jit.label();
+        let empty = self.jit.label();
+        self.object_send_splat_array(args, &exit);
+        monoasm! { &mut self.jit,
+            testq rax, rax;
+            jz   empty;
+            movq rcx, [rsi];
+        exit:
+        }
+        self.jit.select_page(1);
+        monoasm! { &mut self.jit,
+        empty:
             movq rdi, rbx;
             movq rax, (no_method_name);
             call rax;
             jmp error;
-        heap:
-            movq rcx, [rcx + (RVALUE_OFFSET_HEAP_PTR)];
-            movq rcx, [rcx];
-        exit:
         }
+        self.jit.select_page(0);
+    }
+
+    /// For a simple callee, copy ary[1..] directly to the descending
+    /// argument slots. Reload the array after name resolution: a non-Symbol
+    /// name can run Ruby during coercion. All guards precede the first store.
+    fn object_send_handle_splat(&mut self, args: SlotId, callid: CallSiteId, error: &DestLabel) {
+        let slow = self.jit.label();
+        let copy = self.jit.label();
+        let done = self.jit.label();
+        monoasm! { &mut self.jit,
+            movzxb rax, [r15 + ((FUNCDATA_META + META_KIND) as i32)];
+            testq rax, 0b1_0000;
+            jz   slow;
+        }
+        self.object_send_splat_array(args, &slow);
+        monoasm! { &mut self.jit,
+            movzxw rcx, [r15 + (FUNCDATA_MIN)];
+            subq rax, 1;
+            cmpq rax, rcx;
+            jne  slow;
+            cmpb [rsi], (TAG_SYMBOL);
+            jne  slow;
+            testq rcx, rcx;
+            jz   done;
+            lea  rdx, [rsp - (RSP_LOCAL_FRAME + LFP_ARG0)];
+        copy:
+            movq rax, [rsi + 8];
+            movq [rdx], rax;
+            addq rsi, 8;
+            subq rdx, 8;
+            subq rcx, 1;
+            jnz  copy;
+        done:
+        }
+        self.jit.select_page(1);
+        monoasm! { &mut self.jit,
+        slow:
+            movl r8, (callid.get());
+        }
+        self.generic_handle_arguments(runtime::jit_handle_arguments_no_block_for_send_splat);
+        self.handle_error(error);
+        monoasm! { &mut self.jit, jmp done; }
+        self.jit.select_page(0);
     }
 
     fn object_send_handle_arguments(
