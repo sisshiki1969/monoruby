@@ -4430,6 +4430,7 @@ impl<'a> JitContext<'a> {
                 src_bb: None,
                 state,
                 mode: BranchMode::Continue,
+                ivar_base: false,
             }],
         );
     }
@@ -4452,6 +4453,7 @@ impl<'a> JitContext<'a> {
         dest_bb: BasicBlockId,
         state: AbstractState,
         mode: BranchMode,
+        ivar_base: bool,
     ) {
         self.current_frame_mut()
             .cfg
@@ -4462,11 +4464,14 @@ impl<'a> JitContext<'a> {
                 src_bb: Some(src_bb),
                 state,
                 mode,
+                ivar_base,
             });
     }
 
     ///
-    /// Add new branch from *src_idx* to *dest* with `state`.
+    /// Add new branch from *src_idx* to *dest* with `state`. *ivar_base*:
+    /// [`SELF_IVAR_BASE`](super::asmir::SELF_IVAR_BASE) holds `self`'s
+    /// heap ivar buffer at the instruction that branches to *dest*.
     ///
     pub(super) fn new_side_branch(
         &mut self,
@@ -4474,6 +4479,7 @@ impl<'a> JitContext<'a> {
         dest_bb: BasicBlockId,
         mut state: AbstractState,
         dest: JitLabel,
+        ivar_base: bool,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(src_idx);
@@ -4482,7 +4488,7 @@ impl<'a> JitContext<'a> {
             "   new_side branch: {src_idx}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Side { dest });
+        self.branch(src_bb, dest_bb, state, BranchMode::Side { dest }, ivar_base);
     }
 
     ///
@@ -4493,6 +4499,7 @@ impl<'a> JitContext<'a> {
         bc_pos: BcIndex,
         dest_bb: BasicBlockId,
         mut state: AbstractState,
+        ivar_base: bool,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(bc_pos);
@@ -4501,7 +4508,7 @@ impl<'a> JitContext<'a> {
             "   new_branch: {bc_pos}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Branch);
+        self.branch(src_bb, dest_bb, state, BranchMode::Branch, ivar_base);
     }
 
     ///
@@ -4512,6 +4519,7 @@ impl<'a> JitContext<'a> {
         src_idx: BcIndex,
         dest_bb: BasicBlockId,
         mut state: AbstractState,
+        ivar_base: bool,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(src_idx);
@@ -4520,7 +4528,7 @@ impl<'a> JitContext<'a> {
             "   new_continue: {src_idx}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Continue);
+        self.branch(src_bb, dest_bb, state, BranchMode::Continue, ivar_base);
     }
 
     ///

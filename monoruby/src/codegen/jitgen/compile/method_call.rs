@@ -2245,7 +2245,7 @@ impl<'a> JitContext<'a> {
                     edge.set_S(slot);
                 }
             }
-            self.new_side_branch(bc_pos, dest_bb, edge, dest);
+            self.new_side_branch(bc_pos, dest_bb, edge, dest, false);
         }
     }
 

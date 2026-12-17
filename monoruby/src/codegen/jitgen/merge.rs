@@ -68,7 +68,7 @@ impl<'a> JitContext<'a> {
         &mut self,
         bbid: BasicBlockId,
         no_calc_backedge: bool,
-    ) -> JitResult<Option<AbstractState>> {
+    ) -> JitResult<Option<(AbstractState, bool)>> {
         let mut entries = if let Some(entries) = self.remove_branch(bbid) {
             entries
         } else {
@@ -355,14 +355,21 @@ impl<'a> JitContext<'a> {
             );
             self.new_backedge(target.frames_cloned(), bbid);
 
-            Some(target)
+            // The back edge comes from the end of the body, which has
+            // rarely kept the ivar base, and is bridged after the head is
+            // compiled: a loop head starts without it.
+            Some((target, false))
         } else {
             #[cfg(feature = "jit-debug")]
             eprintln!("\n===gen_merge {bbid:?}");
 
             let mut target = AbstractState::join_entries(&entries);
             target.set_entry_pin(self.current_frame().loop_pin_of(bbid));
-            self.gen_bridges_for_branches(
+            // Every way in leaves with `self`'s ivar buffer in the base
+            // register (the frame's `self` is the same on every edge), and
+            // no bridge on the way touches it: the block starts with it.
+            let ivar_base = entries.iter().all(|e| e.ivar_base);
+            let bridges_keep = self.gen_bridges_for_branches(
                 &target,
                 entries,
                 pre_bridges,
@@ -374,7 +381,7 @@ impl<'a> JitContext<'a> {
                 &[],
             );
 
-            Some(target)
+            Some((target, ivar_base && bridges_keep))
         };
 
         #[cfg(feature = "jit-debug")]
@@ -399,7 +406,8 @@ impl<'a> JitContext<'a> {
         hoist_version_guard: bool,
         hoisted_guards: &[(SlotId, Guarded)],
         dead_floats: &[SlotId],
-    ) {
+    ) -> bool {
+        let mut keeps_ivar_base = true;
         let target = target.frames();
         let surrender = self.chain_surrender_table();
         #[cfg(feature = "jit-debug")]
@@ -504,6 +512,7 @@ impl<'a> JitContext<'a> {
                 state.gen_bridge_all(&mut ir, target, pc, &surrender);
                 AbstractFrame::bridge_pin(src_pin, &mut ir, target.last().unwrap());
             }
+            keeps_ivar_base &= ir.keeps_self_ivar_base_throughout();
             match mode {
                 BranchMode::Side { dest } => {
                     self.add_outline_bridge(ir, dest, bbid);
@@ -518,6 +527,7 @@ impl<'a> JitContext<'a> {
         }
         #[cfg(feature = "jit-debug")]
         eprintln!("  bridge end");
+        keeps_ivar_base
     }
 }
 

@@ -430,7 +430,7 @@ impl<'a> JitContext<'a> {
     ) -> JitResult<()> {
         let mut ir = AsmIr::new(self);
         let mut state = match self.incoming_context(bbid, true)? {
-            Some(bb) => bb,
+            Some((bb, _)) => bb,
             None => return Ok(()),
         };
 
@@ -441,7 +441,7 @@ impl<'a> JitContext<'a> {
             match self.compile_instruction(&mut ir, &mut state, bc_pos)? {
                 CompileResult::Continue => {}
                 CompileResult::Branch(dest_bb) => {
-                    self.new_branch(bc_pos, dest_bb, state);
+                    self.new_branch(bc_pos, dest_bb, state, false);
                     return Ok(());
                 }
                 CompileResult::Cease => return Ok(()),
@@ -465,7 +465,7 @@ impl<'a> JitContext<'a> {
         }
 
         if !is_last {
-            self.prepare_next(state, end);
+            self.prepare_next(state, end, false);
         }
 
         Ok(())

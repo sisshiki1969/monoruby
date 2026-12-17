@@ -219,6 +219,10 @@ struct BranchEntry {
     /// true if the branch is a continuation branch.
     /// 'continuation' means the destination is adjacent to the source basic block on the bytecode.
     mode: BranchMode,
+    /// [`asmir::SELF_IVAR_BASE`] holds `self`'s heap ivar buffer where the
+    /// branch leaves (`AsmIr::self_ivar_base_live`): a block whose every
+    /// entry says so, through bridges that keep it, starts with it.
+    ivar_base: bool,
 }
 
 /// The branches flowing into one basic block. Almost every block has one
