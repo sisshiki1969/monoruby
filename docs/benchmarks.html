@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-50199fc7.js";
+            window.path_to_searchindex_js = "searchindex-b6ac622d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -299,7 +299,7 @@ directory: one row per frame, one column of fps values per implementation.
 The README’s chart is a line chart of that file.</p>
 <h2 id="profiling"><a class="header" href="#profiling">Profiling</a></h2>
 <p>monoruby has a profiler of its own that knows about Ruby frames and the
-runtime’s tiers — see <a href="profiler.html">Built-in Profiler</a>, which includes a live
+runtime’s categories (JIT code, builtins, GC, …) — see <a href="profiler.html">Built-in Profiler</a>, which includes a live
 example of the HTML page it writes:</p>
 <pre><code class="language-sh">cargo build --release --features prof
 MONORUBY_PROF=cpu MONORUBY_PROF_OUT=/tmp/p target/release/monoruby benchmark/app_fib.rb
@@ -317,8 +317,9 @@ perf report
 </code></pre>
 <p>The <code>perf</code> feature makes monoruby emit perf-compatible symbol maps so
 JIT-compiled frames get names instead of raw addresses.
-<code>.cargo/config.toml</code> sets <code>-Cforce-frame-pointers=yes</code> globally, which is what
-makes the stacks walkable.</p>
+The workspace’s <code>Cargo.toml</code> sets <code>-Cforce-frame-pointers=yes</code> in its
+profiles, for every crate, which is what makes the stacks walkable; a
+<code>RUSTFLAGS</code> of your own does not take it away.</p>
 <p><code>--features profile</code> collects deopt and recompile statistics instead of a time
 profile — see <a href="development.html#measurement-and-profiling">Development and Build Options</a>.</p>
 

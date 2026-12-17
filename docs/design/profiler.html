@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-50199fc7.js";
+            window.path_to_searchindex_js = "../searchindex-b6ac622d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -385,7 +385,7 @@ exact; time is not representative (binarytrees at depth 18 runs 2.2×
 slower). Profile <code>cpu</code> in a separate run.</p>
 <h3 id="malloc"><a class="header" href="#malloc"><code>malloc</code></a></h3>
 <p>Exact counts and bytes of <code>malloc</code> / <code>free</code> through the global allocator,
-and for every N-th <code>malloc</code> its Ruby stack and its native call chain: the
+and for one <code>malloc</code> in every N its Ruby stack and its native call chain: the
 estimated calls and bytes by Ruby method, and by Rust call site (the first
 native frame that is not allocator plumbing — <code>alloc::</code>, <code>core::</code>,
 <code>hashbrown::</code>, <code>smallvec::</code>, …).</p>
@@ -458,7 +458,11 @@ global allocator.</p>
 chain, read from the executor’s <code>cfp</code> field; each control frame points at
 its local frame, whose <code>Meta</code> holds the <code>FuncId</code>) and up to 8 native
 return addresses (the frame-pointer chain, which <code>-Cforce-frame-pointers</code>
-keeps intact, generated code included). It goes into a lock-free,
+keeps intact, generated code included; the workspace’s <code>Cargo.toml</code> sets it
+in its profiles, because a <code>RUSTFLAGS</code> or a <code>target.&lt;triple&gt;.rustflags</code>
+would replace a <code>build.rustflags</code> in <code>.cargo/config.toml</code> rather than add
+to it, and without frame pointers every wait’s site and <code>malloc</code> call site
+is <code>&lt;unknown&gt;</code>). It goes into a lock-free,
 lazily-committed buffer and is decoded only at exit.</p>
 <p>The CPU sample is taken inside the <code>SIGPROF</code> handler, so it may interrupt
 any instruction. A call publishes its control frame before it stores the
