@@ -126,7 +126,11 @@ impl<'a> JitContext<'a> {
         //assert!(self.ir.is_empty());
         self.push_ir(None, ir);
 
-        self.branch_continue(bb_begin, state);
+        // A frameless callee on its caller's `self` is entered with the
+        // caller's ivar buffer in the base register (`send_frameless`).
+        let entry_ivar_base =
+            self.position().is_none() && self.current_frame().asm_info.entry_ivar_base;
+        self.branch_continue(bb_begin, state, entry_ivar_base);
 
         for bbid in bb_begin..=bb_end {
             let ir = match self.compile_basic_block(bbid, bbid == bb_end) {
@@ -1456,7 +1460,8 @@ impl<'a> JitContext<'a> {
                 // `return_discarded`): the edge keeps it, and the segment
                 // drops it (`doc/escape_analysis.md` §8).
                 let virt = state.virtual_at(ret);
-                if self.record_return_edge(seg, state, ret, bbid, virt) {
+                let ivar_base = ir.self_ivar_base_live();
+                if self.record_return_edge(seg, state, ret, bbid, virt, ivar_base) {
                     ir.push(AsmInst::Br(seg));
                 } else {
                     debug_assert!(virt.is_none());
@@ -2190,7 +2195,13 @@ impl<'a> JitContext<'a> {
     ) {
         let branch_dest = self.label();
         ir.push(AsmInst::CondBr(brkind, branch_dest));
-        self.new_side_branch(src_idx, dest, side_state, branch_dest, ir.self_ivar_base_live());
+        self.new_side_branch(
+            src_idx,
+            dest,
+            side_state,
+            branch_dest,
+            ir.self_ivar_base_live(),
+        );
     }
 
     fn recompile_and_deopt(

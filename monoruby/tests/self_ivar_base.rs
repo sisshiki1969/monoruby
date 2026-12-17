@@ -262,3 +262,77 @@ fn self_ivar_base_frameless_same_self_prepared() {
         SHORT_TABLE_PRELUDE,
     );
 }
+
+// A frameless callee on its caller's `self` is entered with the caller's
+// buffer in the base register, and gives it back on return, when the call
+// site holds it. These pin the call sites that do not (no table yet), the
+// callees that grow the table, and the integer / element-write code the
+// register now lives across.
+const HANDOVER_PRELUDE: &str = r#"
+class H
+  def initialize(n)
+    n.times { |i| instance_variable_set(:"@q#{i}", i) }
+  end
+  # no ivar access of its own before the calls
+  def plain = [reader, writer(3), reader]
+  def reader = [@a, @b]
+  def writer(v)
+    @a = v
+    @b = v * 2
+  end
+  # the caller reads heap ivars around a callee that grows the table
+  def around
+    x = @q7
+    grow
+    [x, @q7, @g0, @g9]
+  end
+  def grow
+    10.times { |i| instance_variable_set(:"@g#{i}", i) }
+  end
+  # base live across integer ops, an element write and a branch
+  def mixed(ary, i)
+    if @q6 && i % 4 == 0
+      ary[i % 8] = @q7 >> 1
+    end
+    j = (i << 2) & 0x3f
+    ary[j % 8] = @q8
+    [ary.dup, step, @q6 % 3, @q7]
+  end
+  def step
+    @q7 = @q7 + 1
+    @q8 = @q8 ^ 5
+  end
+end
+"#;
+
+#[test]
+fn self_ivar_base_handover_without_table() {
+    run_test_with_prelude(
+        r#"
+        res = []
+        40.times do |i|
+          h = H.new(i % 3 == 0 ? 0 : 9)
+          res << h.plain << h.around
+        end
+        res
+        "#,
+        HANDOVER_PRELUDE,
+    );
+}
+
+#[test]
+fn self_ivar_base_handover_with_integer_ops() {
+    run_test_with_prelude(
+        r#"
+        res = []
+        h = H.new(9)
+        ary = Array.new(8, 0)
+        60.times do |i|
+          res << h.mixed(ary, i)
+          h = H.new(9) if i % 17 == 0
+        end
+        res
+        "#,
+        HANDOVER_PRELUDE,
+    );
+}

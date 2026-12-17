@@ -19,6 +19,9 @@ mod compile_shared;
 
 pub(super) struct InlineProcedure {
     proc: Box<dyn FnOnce(&mut Codegen, &Store, &SideExitLabels, usize)>,
+    /// The code neither writes `SELF_IVAR_BASE` nor calls out
+    /// (`AsmIr::inline_keeping_ivar_base`).
+    keeps_ivar_base: bool,
 }
 
 impl InlineProcedure {
@@ -30,7 +33,10 @@ impl InlineProcedure {
     pub(in crate::codegen::jitgen) fn new(
         f: impl FnOnce(&mut Codegen, &Store, &SideExitLabels, usize) + 'static,
     ) -> Self {
-        InlineProcedure { proc: Box::new(f) }
+        InlineProcedure {
+            proc: Box::new(f),
+            keeps_ivar_base: false,
+        }
     }
 }
 
@@ -352,8 +358,41 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::CheckLocal(..)
             | AsmInst::BrFlags { .. }
             | AsmInst::ColdBranch { .. }
+            // A frameless callee's `Ret` jumps to its call's continuation
+            // (`InlineCall`'s return hand-over, `ReturnEdge::ivar_base`).
+            | AsmInst::Ret
+            // Element read: in place, or nil (no call).
+            | AsmInst::ArrayIndex { .. }
+            | AsmInst::GuardClassVersionSpecialized { .. }
+            | AsmInst::U64ToStack(..)
+            // A method's entry: only a frameless callee on its caller's
+            // `self` starts with the base (`InlineCall`'s entry
+            // hand-over); its `Preparation`, when it is not covered by the
+            // caller's, reloads the base after the check, which may grow
+            // the table (see its lowering). Neither touches the register
+            // otherwise.
+            | AsmInst::Init { .. }
+            | AsmInst::Preparation
             | AsmInst::BoolBinOp { .. }
-    )
+            // Element write: in place, or `set_array_integer_index` (grows
+            // the Array or raises; no Ruby code).
+            | AsmInst::ArrayIndexAssign { .. }
+            // Spills of the xmm registers around a call.
+            | AsmInst::FprSave(..)
+            | AsmInst::FprRestore(..)
+            // Version guards: their miss paths salvage or recompile in Rust
+            // (callee-saved registers survive) and resume here or leave.
+            | AsmInst::GuardClassVersion { .. }
+            | AsmInst::GuardConstVersion { .. }
+            | AsmInst::GuardConstVersionSpecialized { .. }
+            // Tests of rax that leave the unit.
+            | AsmInst::HandleError(..)
+            | AsmInst::DeoptIfNull(..)
+            // Field loads into a scratch register.
+            | AsmInst::LoadFieldToReg { .. }
+            | AsmInst::BoolFieldToReg { .. }
+            | AsmInst::ArrayLenFixnum { .. }
+    ) || matches!(inst, AsmInst::Inline(p) if p.keeps_ivar_base)
 }
 
 /// The registers [`AsmIr::reg_holds`] tracks.
@@ -2010,8 +2049,26 @@ impl AsmIr {
         &mut self,
         f: impl FnOnce(&mut Codegen, &Store, &SideExitLabels, usize) + 'static,
     ) {
-        self.inst
-            .push(AsmInst::Inline(InlineProcedure { proc: Box::new(f) }));
+        self.inst.push(AsmInst::Inline(InlineProcedure {
+            proc: Box::new(f),
+            keeps_ivar_base: false,
+        }));
+    }
+
+    ///
+    /// [`Self::inline`] for code that only computes in the scratch
+    /// registers and branches to its deopt / error labels: no call, no
+    /// write of `SELF_IVAR_BASE`, so `self`'s ivar buffer stays in the
+    /// base register across it (`keeps_self_ivar_base`).
+    ///
+    pub(crate) fn inline_keeping_ivar_base(
+        &mut self,
+        f: impl FnOnce(&mut Codegen, &Store, &SideExitLabels, usize) + 'static,
+    ) {
+        self.push(AsmInst::Inline(InlineProcedure {
+            proc: Box::new(f),
+            keeps_ivar_base: true,
+        }));
     }
 
     /// Emit `dst <- [base + disp]` (load a heap-object field into a GP register).
@@ -2019,20 +2076,20 @@ impl AsmIr {
     /// so their codegen flows through LIR (`LInst::Load { Field }`) instead of
     /// hand-written per-arch asm.
     pub(crate) fn load_field_to_reg(&mut self, dst: GP, base: GP, disp: i32) {
-        self.inst.push(AsmInst::LoadFieldToReg { dst, base, disp });
+        self.push(AsmInst::LoadFieldToReg { dst, base, disp });
     }
 
     /// Emit `dst <- bool([base + disp])`: load a 32-bit raw-bool field and
     /// convert it to a Ruby `true`/`false` `Value`. Typed alternative to
     /// `inline` for the `exclude_end?` field-reader inline builtins.
     pub(crate) fn bool_field_to_reg(&mut self, dst: GP, base: GP, disp: i32) {
-        self.inst.push(AsmInst::BoolFieldToReg { dst, base, disp });
+        self.push(AsmInst::BoolFieldToReg { dst, base, disp });
     }
 
     /// Emit `dst <- fixnum(Array#size)`: the fixnum-tagged length of the array
     /// receiver in `base`. Typed alternative to `inline` for `Array#size`.
     pub(crate) fn array_len_fixnum(&mut self, dst: GP, base: GP) {
-        self.inst.push(AsmInst::ArrayLenFixnum { dst, base });
+        self.push(AsmInst::ArrayLenFixnum { dst, base });
     }
 
     /// Emit `dst <- fixnum(Hash#size)`: the fixnum-tagged entry count of the

@@ -643,13 +643,13 @@ fn integer_shr(
         let rhs = rhs.get();
         if rhs >= 0 {
             // n >> k (k >= 0): right shift
-            ir.inline(move |r#gen, _, _, _| r#gen.gen_shr_imm(rhs.min(64) as u8));
+            ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.gen_shr_imm(rhs.min(64) as u8));
         } else {
             // n >> -k: equivalent to n << k
             let k = (-rhs) as u64;
             if k < 64 {
                 let deopt = ir.new_deopt(state);
-                ir.inline(move |r#gen, _, labels, _| {
+                ir.inline_keeping_ivar_base(move |r#gen, _, labels, _| {
                     {
                         let d = r#gen.deopt_label(labels, deopt, DeoptCause::Static("shift overflow"));
                         r#gen.gen_shl_rhs_imm(k as u8, &d)
@@ -658,7 +658,7 @@ fn integer_shr(
             } else {
                 // shift too large for inline: only 0 stays 0, else deopt.
                 let deopt = ir.new_deopt(state);
-                ir.inline(move |r#gen, _, labels, _| {
+                ir.inline_keeping_ivar_base(move |r#gen, _, labels, _| {
                     let d = r#gen.deopt_label(labels, deopt, DeoptCause::Static("shift overflow"));
                     shl_overflow_zero(r#gen, &d)
                 });
@@ -668,7 +668,7 @@ fn integer_shr(
         // Variable shift amount.
         state.load_fixnum(ir, args, GP::Rcx);
         let deopt = ir.new_deopt(state);
-        ir.inline(move |r#gen, _, labels, _| {
+        ir.inline_keeping_ivar_base(move |r#gen, _, labels, _| {
             let d = r#gen.deopt_label(labels, deopt, DeoptCause::Static("shift overflow"));
             r#gen.gen_shr(&d)
         });
@@ -753,18 +753,18 @@ fn integer_shl(
         if rhs >= 0 && rhs < 64 {
             // n << k (0 <= k < 64): left shift
             let deopt = ir.new_deopt(state);
-            ir.inline(move |r#gen, _, labels, _| {
+            ir.inline_keeping_ivar_base(move |r#gen, _, labels, _| {
                 let d = r#gen.deopt_label(labels, deopt, DeoptCause::Static("shift overflow"));
                 r#gen.gen_shl_rhs_imm(rhs as u8, &d)
             });
         } else if rhs < 0 {
             // n << -k: equivalent to n >> k
             let k = (-rhs) as u64;
-            ir.inline(move |r#gen, _, _, _| r#gen.gen_shr_imm(k.min(64) as u8));
+            ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.gen_shr_imm(k.min(64) as u8));
         } else {
             // rhs >= 64: non-zero lhs overflows (deopt); 0 stays 0.
             let deopt = ir.new_deopt(state);
-            ir.inline(move |r#gen, _, labels, _| {
+            ir.inline_keeping_ivar_base(move |r#gen, _, labels, _| {
                 let d = r#gen.deopt_label(labels, deopt, DeoptCause::Static("shift overflow"));
                 shl_overflow_zero(r#gen, &d)
             });
@@ -778,12 +778,12 @@ fn integer_shl(
         // compile-time constant, so the runtime shift-back overflow check
         // folds to a single constant compare.
         if let Some(lhs) = state.is_fixnum_literal(recv) {
-            ir.inline(move |r#gen, _, labels, _| {
+            ir.inline_keeping_ivar_base(move |r#gen, _, labels, _| {
                 let d = r#gen.deopt_label(labels, deopt, DeoptCause::Static("shift overflow"));
                 r#gen.gen_shl_lhs_imm(lhs.get(), &d)
             });
         } else {
-            ir.inline(move |r#gen, _, labels, _| {
+            ir.inline_keeping_ivar_base(move |r#gen, _, labels, _| {
                 let d = r#gen.deopt_label(labels, deopt, DeoptCause::Static("shift overflow"));
                 r#gen.gen_shl(&d)
             });
@@ -898,7 +898,7 @@ fn integer_rem_int_rhs(
             state.load_fixnum(ir, recv, GP::Rdi);
             let mask = rhs_val * 2 - 1;
             // lhs % 2^k == lhs & mask, applied to the tagged fixnum.
-            ir.inline(move |r#gen, _, _, _| r#gen.emit_int_rem_pow2_mask(mask));
+            ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.emit_int_rem_pow2_mask(mask));
             state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
             set_range(state, dst, IntRange::rem_imm(rhs_val));
             return true;
@@ -914,7 +914,7 @@ fn integer_rem_int_rhs(
     state.load_fixnum(ir, recv, GP::Rdi);
     state.load_fixnum(ir, args, GP::Rsi);
     let deopt = ir.new_deopt(state);
-    ir.inline(move |r#gen, _, labels, _| {
+    ir.inline_keeping_ivar_base(move |r#gen, _, labels, _| {
         let d = r#gen.deopt_label(labels, deopt, DeoptCause::Value(GP::Rdi));
         r#gen.gen_int_rem(&d)
     });
@@ -1227,7 +1227,7 @@ fn integer_index(
     {
         let CallSiteInfo { dst, recv, .. } = *callsite;
         state.load(ir, recv, GP::Rdi);
-        ir.inline(move |r#gen, _, _, _| r#gen.gen_bit_field_imm(shift, mask));
+        ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.gen_bit_field_imm(shift, mask));
         state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
         set_range(state, dst, IntRange::of_const(mask as i64));
         return true;
@@ -1245,7 +1245,7 @@ fn integer_index(
         // negative-checked at run time (`gen_bit_index_var`).
         state.load(ir, recv, GP::Rdi);
         state.load_fixnum(ir, args, GP::Rcx);
-        ir.inline(move |r#gen, _, _, _| r#gen.gen_bit_index_var());
+        ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.gen_bit_index_var());
         state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
         set_range(state, dst, IntRange::bits(1));
         return true;
@@ -1267,7 +1267,7 @@ fn integer_index(
 
     let nth = nth.min(63) as u8;
     state.load(ir, recv, GP::Rdi);
-    ir.inline(move |r#gen, _, _, _| r#gen.gen_bit_index_imm(nth));
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.gen_bit_index_imm(nth));
     state.def_reg2acc_fixnum(ir, GP::Rdi, dst);
     set_range(state, dst, IntRange::bits(1));
     true
@@ -1352,7 +1352,7 @@ fn integer_pred(
         }
         if let Some(dst) = dst {
             state.load(ir, recv, GP::Rdi);
-            ir.inline(move |r#gen, _, _, _| match kind {
+            ir.inline_keeping_ivar_base(move |r#gen, _, _, _| match kind {
                 IntegerPred::Even => r#gen.gen_fixnum_parity(false),
                 IntegerPred::Odd => r#gen.gen_fixnum_parity(true),
                 IntegerPred::Zero => r#gen.gen_fixnum_zero_p(),

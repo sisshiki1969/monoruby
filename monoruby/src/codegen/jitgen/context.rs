@@ -223,6 +223,12 @@ pub(in crate::codegen) struct AsmInfo {
     ///
     pub(super) self_is_callers: bool,
     ///
+    /// A frameless callee on its caller's `self` whose call site holds
+    /// `self`'s ivar buffer in the base register (so the table exists):
+    /// the callee is entered with the base live (`send_frameless`).
+    ///
+    pub(super) entry_ivar_base: bool,
+    ///
     /// Level of inlining.
     ///
     specialize_level: usize,
@@ -359,6 +365,7 @@ impl AsmInfo {
             self_fresh: self.self_fresh,
             watch_branches: self.watch_branches,
             self_is_callers: self.self_is_callers,
+            entry_ivar_base: self.entry_ivar_base,
             specialize_level: self.specialize_level,
             iseq_id: self.iseq_id,
             self_class: self.self_class,
@@ -597,6 +604,9 @@ pub(super) struct ReturnEdge {
     /// The elided object the returned slot holds, left in place for the
     /// segment to drop or allocate (`doc/escape_analysis.md` §8).
     virt: Option<VirtualSrc>,
+    /// [`SELF_IVAR_BASE`](super::asmir::SELF_IVAR_BASE) holds `self`'s
+    /// ivar buffer at the branch to the segment.
+    ivar_base: bool,
 }
 
 pub(super) struct JitStackFrame {
@@ -806,6 +816,16 @@ pub(super) struct JitStackFrame {
     pub(super) has_boxed_return: bool,
 
     ///
+    /// Every compiled return of this frame reaches its call site's
+    /// continuation with `self`'s ivar buffer in the base register: each
+    /// branches to its segment with it (`ReturnEdge::ivar_base`), no
+    /// segment touches it, and no `break` / non-local `return` lands at
+    /// the continuation. Decided in `build_return_segments`; read only for
+    /// a frameless callee on its caller's `self` (`send_frameless`).
+    ///
+    pub(super) ret_ivar_base: bool,
+
+    ///
     /// This frame's compiled return segments hand the value to the call
     /// site as a raw f64 in the float-return register rather than boxed
     /// in rax (`AsmInst::FloatRetStore`). Decided once, in
@@ -963,6 +983,7 @@ impl JitStackFrame {
                 self_fresh: false,
                 watch_branches: false,
                 self_is_callers: false,
+                entry_ivar_base: false,
                 specialize_level,
                 iseq_id,
                 self_class,
@@ -1010,6 +1031,7 @@ impl JitStackFrame {
             kw_routed: false,
             kw_vetoed: false,
             has_boxed_return: false,
+            ret_ivar_base: false,
             float_return: false,
             spliced_ensures: HashMap::default(),
             pending_splice_landing: None,
@@ -1050,6 +1072,7 @@ impl JitStackFrame {
             kw_routed: self.kw_routed,
             kw_vetoed: self.kw_vetoed,
             has_boxed_return: self.has_boxed_return,
+            ret_ivar_base: self.ret_ivar_base,
             float_return: self.float_return,
             spliced_ensures: self.spliced_ensures.clone(),
             pending_splice_landing: self.pending_splice_landing,
@@ -1297,6 +1320,12 @@ pub(crate) struct JitContext<'a> {
     /// frame is marked `AsmInfo::self_fresh`. Taken by the frame's
     /// creation (`compile_specialized_func_uncached`).
     pub(super) pending_fresh_self: bool,
+    ///
+    /// Set by a frameless call site whose `self`'s ivar buffer is in the
+    /// base register; taken by the callee's compile
+    /// (`AsmInfo::entry_ivar_base`).
+    ///
+    pub(super) pending_entry_ivar_base: bool,
     /// Set by `call` for the specialized compile it is about to start:
     /// the call site passes `&:sym`, the Symbol a compile-time constant.
     /// Taken by the frame's creation as its `given_symbol`.
@@ -1416,6 +1445,7 @@ impl<'a> JitContext<'a> {
             kept_outer_views: vec![],
             same_target_classes: None,
             pending_fresh_self: false,
+            pending_entry_ivar_base: false,
             pending_given_symbol: None,
             pending_class_new_redo: None,
             outer_claim_barrier: false,
@@ -1490,6 +1520,7 @@ impl<'a> JitContext<'a> {
             // live across a context clone.
             same_target_classes: None,
             pending_fresh_self: false,
+            pending_entry_ivar_base: false,
             pending_given_symbol: None,
             pending_class_new_redo: None,
             loop_hoist_disabled: self.loop_hoist_disabled.clone(),
@@ -3308,6 +3339,7 @@ impl<'a> JitContext<'a> {
             return_context,
             exit_chains,
             abstract_state,
+            ret_ivar_base: _,
         } = &self.stack_frame[pos];
         spec_memo::FrameState {
             is_not_block: *is_not_block,
@@ -4423,14 +4455,19 @@ impl<'a> JitContext<'a> {
         self.current_frame_mut().cfg.loop_count -= 1;
     }
 
-    pub(super) fn branch_continue(&mut self, bb_begin: BasicBlockId, state: AbstractState) {
+    pub(super) fn branch_continue(
+        &mut self,
+        bb_begin: BasicBlockId,
+        state: AbstractState,
+        ivar_base: bool,
+    ) {
         self.current_frame_mut().cfg.branch_map.insert(
             bb_begin,
             smallvec::smallvec![BranchEntry {
                 src_bb: None,
                 state,
                 mode: BranchMode::Continue,
-                ivar_base: false,
+                ivar_base,
             }],
         );
     }
@@ -4725,6 +4762,7 @@ impl<'a> JitContext<'a> {
             join_chain(&mut target, exits);
         }
         let callee_frameless = frame.asm_info.frameless;
+        let mut ret_ivar_base = exits.is_none();
         for ReturnEdge {
             seg,
             chain,
@@ -4732,6 +4770,7 @@ impl<'a> JitContext<'a> {
             ret_slot,
             bbid,
             virt,
+            ivar_base,
         } in edges
         {
             let mut ir = AsmIr::new(self);
@@ -4820,8 +4859,10 @@ impl<'a> JitContext<'a> {
                 inner.load(&mut ir, ret_slot, GP::Rax);
             }
             ir.push(AsmInst::Ret);
+            ret_ivar_base &= ivar_base && ir.keeps_self_ivar_base_throughout();
             frame.outline_bridges.push((ir, seg, bbid));
         }
+        frame.ret_ivar_base = ret_ivar_base;
         Some(target)
     }
 
@@ -4839,6 +4880,7 @@ impl<'a> JitContext<'a> {
         ret_slot: SlotId,
         bbid: BasicBlockId,
         virt: Option<VirtualSrc>,
+        ivar_base: bool,
     ) -> bool {
         let Some(pos) = self.caller_pos() else {
             return false;
@@ -4852,6 +4894,7 @@ impl<'a> JitContext<'a> {
             ret_slot,
             bbid,
             virt,
+            ivar_base,
         });
         true
     }

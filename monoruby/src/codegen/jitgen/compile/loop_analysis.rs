@@ -356,7 +356,7 @@ impl<'a> JitContext<'a> {
             .iter()
             .map(|head| (*head, Liveness::new(ctx.total_reg_num())))
             .collect();
-        ctx.branch_continue(loop_start, entry);
+        ctx.branch_continue(loop_start, entry, false);
 
         for bbid in loop_start..=loop_end {
             ctx.analyse_basic_block(&mut liveness, bbid, bbid == loop_end)?;
