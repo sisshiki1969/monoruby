@@ -1707,7 +1707,7 @@ impl<'a> JitContext<'a> {
         self.iseq().func_id()
     }
 
-    pub(super) fn self_class(&self) -> ClassId {
+    pub(crate) fn self_class(&self) -> ClassId {
         self.current_frame().self_class
     }
 

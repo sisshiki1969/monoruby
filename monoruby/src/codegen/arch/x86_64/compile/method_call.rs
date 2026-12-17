@@ -633,6 +633,7 @@ impl Codegen {
         no_splat: bool,
         call_site_pc: u64,
         evict: AsmEvict,
+        recv_class: Option<ClassId>,
     ) {
         let CallSiteInfo {
             recv,
@@ -649,7 +650,7 @@ impl Codegen {
         let missing = self.jit.label();
         let done = self.jit.label();
 
-        self.check_version_with_cache(&cache, recv);
+        self.check_version_with_cache(&cache, recv, recv_class);
 
         // Cont mode: the callee's frame gets the call-site pc (#1505).
         self.fpr_save_with_cont(using_fpr, true);
@@ -1102,7 +1103,16 @@ impl Codegen {
     /// class alternates; correctness first, and the shape this cache exists
     /// for (one receiver class, many names) is untouched.
     ///
-    fn check_version_with_cache(&mut self, cache: &DestLabel, recv: SlotId) {
+    ///
+    /// *recv_class*: the receiver's class when the JIT has proven it, which
+    /// spares the call that reads it.
+    ///
+    fn check_version_with_cache(
+        &mut self,
+        cache: &DestLabel,
+        recv: SlotId,
+        recv_class: Option<ClassId>,
+    ) {
         let cached_version = self.jit.data_i32(-1);
         // 0 is never a valid ClassId, so an untouched cache misses.
         let cached_class = self.jit.data_i32(0);
@@ -1110,12 +1120,20 @@ impl Codegen {
         let clear_cache = self.jit.label();
         let exit = self.jit.label();
         let get_class = self.get_class.clone();
+        // rcx: receiver's ClassId. Free here — arg0 is loaded into it
+        // only after this check.
+        if let Some(class) = recv_class {
+            monoasm! {&mut self.jit,
+                movl rcx, (class.u32());
+            }
+        } else {
+            monoasm! {&mut self.jit,
+                movq rdi, [rbp - (jrbp_local(recv))];
+                call get_class;
+                movl rcx, rax;
+            }
+        }
         monoasm! {&mut self.jit,
-            movq rdi, [rbp - (jrbp_local(recv))];
-            call get_class;
-            // rcx: receiver's ClassId. Free here — arg0 is loaded into it
-            // only after this check.
-            movl rcx, rax;
             cmpl rcx, [rip + cached_class];
             jne  clear_cache;
             movl rax, [rip + global_version];
@@ -1565,13 +1583,16 @@ impl Codegen {
             movq rsi, [rdi + (CACHE_COUNTER)];
             cmpq rsi, [rdx + (CACHE_COUNTER)];
             jle  exit;
-        // swap cur, min,
+        // swap cur, min (plain moves: `xchg` with memory is a locked
+        // read-modify-write). r8 is free (the probe's counter).
             movq rsi, [rdi];
-            xchgq rsi, [rdx];
-            movq [rdi], rsi;
+            movq r8, [rdx];
+            movq [rdx], rsi;
+            movq [rdi], r8;
             movq rsi, [rdi + 8];
-            xchgq rsi, [rdx + 8];
-            movq [rdi + 8], rsi;
+            movq r8, [rdx + 8];
+            movq [rdx + 8], rsi;
+            movq [rdi + 8], r8;
         exit:
         }
         self.jit.select_page(1);
