@@ -69,11 +69,19 @@ pub(crate) fn array_integer_index_assign(
         src: SlotId,
         base: SlotId,
         idx: SlotId,
+        // The site is a method call, not the index-assign instruction: a
+        // frozen receiver deopts instead of reaching the slow path, whose
+        // order of checks is the instruction's.
+        frozen_deopt: bool,
     ) {
         // A provably-immediate stored value needs no GC write barrier (the
         // barrier itself would skip on its tag test).
         let wb = !self.is_guarded_immediate(src);
         self.load_array_ty(ir, store, base, GP::Rdi);
+        if frozen_deopt {
+            let deopt = ir.new_deopt(self);
+            ir.guard_frozen(deopt);
+        }
         if let Some(idx) = self.is_u16(idx) {
             self.load(ir, src, GP::Rdx);
             let using_fpr = self.get_using_fpr(ir);
