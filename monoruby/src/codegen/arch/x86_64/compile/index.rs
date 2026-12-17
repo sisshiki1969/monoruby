@@ -3,20 +3,12 @@ use crate::codegen::jitgen::asmir::ArrayIndexKind;
 use crate::codegen::jitgen::asmir::compile_shared::set_array_integer_index;
 
 impl Codegen {
-    ///
-    /// Array index operation with non-negative i64 index.
-    ///
-    /// ### in
-    /// - rdi: base Array
-    /// - rsi: index non-negative i64
-    ///
-    /// ### out
-    /// - dst: result Value (nil when out of range)
-    ///
-    /// ### destroy
-    /// - rax, rdi
-    ///
-    pub(crate) fn array_index(&mut self, out_range: &DestLabel, dst: GP) {
+    /// Array#[] with an untagged constant or a tagged Fixnum in rsi.
+    /// For t = 2*i + 1, unsigned t < 2*len checks both bounds and
+    /// 4*t - 4 addresses the element without untagging the index.
+    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
+        let out_range = self.jit.label();
+        let load = self.jit.label();
         let d = dst as u64;
         let exit = self.jit.label();
         // Inline and heap storage meet without a branch: both the length and
@@ -31,17 +23,34 @@ impl Codegen {
             // `lea` leaves the flags alone.
             lea  rdi, [rdi + (RVALUE_OFFSET_INLINE)];
             cmovgtq rdi, [rdi + (RVALUE_OFFSET_HEAP_PTR as i32 - RVALUE_OFFSET_INLINE as i32)];
-            // rsi must be a positive integer.
-            cmpq rax, rsi;
-            // upper bound check
-            jle  out_range;
-            movq R(d), [rdi + rsi * 8];
-        exit:
         }
-
+        if let ArrayIndexKind::U16(idx) = kind {
+            monoasm! { &mut self.jit,
+                movl rsi, (idx);
+                cmpq rax, rsi;
+                jle out_range;
+                movq R(d), [rdi + rsi * 8];
+            }
+        } else {
+            monoasm! { &mut self.jit,
+                addq rax, rax;
+                cmpq rsi, rax;
+                jae out_range;
+            load:
+                movq R(d), [rdi + rsi * 4 - 4];
+            }
+        }
+        self.jit.bind_label(exit.clone());
         self.jit.select_page(1);
+        self.jit.bind_label(out_range);
+        if kind == ArrayIndexKind::Fixnum {
+            // Only -len..-1 produces a carry when adding twice the length.
+            monoasm! { &mut self.jit,
+                addq rsi, rax;
+                jb load;
+            }
+        }
         monoasm! { &mut self.jit,
-        out_range:
             movl R(d), (NIL_VALUE);
             jmp  exit;
         }
@@ -81,7 +90,7 @@ impl Codegen {
             cmpq rax, rcx;
             jeq  generic;
             // Inline and heap storage meet without a branch (see
-            // `array_index`); `rdi` stays the Array for the barrier.
+            // `gen_array_index`); `rdi` stays the Array for the barrier.
             cmpq rax, (ARRAY_INLINE_CAPA);
             cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
             lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
@@ -116,52 +125,6 @@ impl Codegen {
             jmp  exit;
         };
         self.jit.select_page(0);
-    }
-
-    ///
-    /// §20 (B): emit an array integer-index **read** for `AsmInst::ArrayIndex`.
-    /// The index-register setup + `array_index` call that used to live in the
-    /// `ir.inline(|gen| …)` closure, now driven by the typed `ArrayIndexKind`.
-    ///
-    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
-        match kind {
-            ArrayIndexKind::U16(idx) => {
-                let out_range = self.jit.label();
-                monoasm! { &mut self.jit,
-                    movl rsi, (idx);
-                }
-                self.array_index(&out_range, dst);
-            }
-            ArrayIndexKind::NonNegFixnum => {
-                let generic = self.jit.label();
-                monoasm! { &mut self.jit,
-                    sarq  rsi, 1;
-                };
-                self.array_index(&generic, dst);
-            }
-            ArrayIndexKind::Fixnum => {
-                let generic = self.jit.label();
-                let checked = self.jit.label();
-                let negative = self.jit.label();
-                monoasm! { &mut self.jit,
-                    sarq  rsi, 1;
-                    testq rsi, rsi;
-                    js   negative;
-                checked:
-                };
-                self.array_index(&generic, dst);
-
-                self.jit.select_page(1);
-                self.jit.bind_label(negative);
-                self.get_array_length();
-                monoasm! { &mut self.jit,
-                    addq rsi, rax;
-                    jns  checked;
-                    jmp  generic;
-                }
-                self.jit.select_page(0);
-            }
-        }
     }
 
     ///

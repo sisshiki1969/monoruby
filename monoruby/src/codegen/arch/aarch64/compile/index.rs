@@ -22,21 +22,12 @@ impl Codegen {
         );
     }
 
-    ///
-    /// Array index read with a non-negative i64 index. aarch64 twin of x86
-    /// `array_index`.
-    ///
-    /// ### in
-    /// - Rdi (x4): base Array
-    /// - Rsi (x3): index, non-negative i64
-    ///
-    /// ### out
-    /// - dst: result Value (NIL when out of range)
-    ///
-    /// ### destroy
-    /// - x0, x9, x10, x11
-    ///
-    pub(crate) fn array_index(&mut self, out_range: &DestLabel, dst: GP) {
+    /// Array#[] with an untagged constant or a tagged Fixnum in x3.
+    /// For t = 2*i + 1, unsigned t < 2*len checks both bounds and
+    /// 4*t - 4 addresses the element without untagging the index.
+    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
+        let out_range = self.jit.label();
+        let load = self.jit.label();
         let d = dst.a64().0;
         // Inline and heap storage meet without a branch: the length and the
         // element base are both selected by the `capa > ARRAY_INLINE_CAPA`
@@ -46,7 +37,6 @@ impl Codegen {
         // b/b.cond can't reach monoasm's second page (it is mapped far past
         // the ±128 MB branch range).
         let exit = self.jit.label();
-        let out_range = out_range.clone();
         monoasm_arm64! { &mut self.jit,
             ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
             ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
@@ -55,13 +45,33 @@ impl Codegen {
             cmp x0, #(ARRAY_INLINE_CAPA as u32);
             csel x0, x9, x0, gt;                     // length
             csel x9, x10, x11, gt;                   // element base
-            // x3 (index) is a non-negative integer.
-            cmp x0, x3;
-            b.le out_range;                          // index >= len -> out of range
-            ldr x(d), [x9, x3, lsl #3];
-            b exit;
+        }
+        if let ArrayIndexKind::U16(idx) = kind {
+            monoasm_arm64! { &mut self.jit,
+                mov x3, (idx as u64);
+                cmp x0, x3;
+                b.le out_range;
+                ldr x(d), [x9, x3, lsl #3];
+                b exit;
+            }
+        } else {
+            // cmp x3, x0, lsl #1. monoasm's cmp macro drops the shift.
+            self.jit.addsub_reg(0xeb00_0000, GReg(31), GReg(3), GReg(0), 1);
+            monoasm_arm64! { &mut self.jit,
+                b.hs out_range;
+            load:
+                add x10, x9, x3, lsl #2;
+                ldur x(d), [x10, #-4];
+                b exit;
+            }
         }
         self.jit.bind_label(out_range);
+        if kind == ArrayIndexKind::Fixnum {
+            // Only -len..-1 produces a carry when adding twice the length.
+            // adds x3, x3, x0, lsl #1 (shifted adds needs the raw emitter).
+            self.jit.addsub_reg(0xab00_0000, GReg(3), GReg(3), GReg(0), 1);
+            monoasm_arm64! { &mut self.jit, b.hs load; }
+        }
         monoasm_arm64! { &mut self.jit,
             mov x(d), (NIL_VALUE);
         }
@@ -87,7 +97,7 @@ impl Codegen {
         error: &DestLabel,
         wb: bool,
     ) {
-        // The generic C-call block is laid out inline; see array_index for
+        // The generic C-call block is laid out inline; see gen_array_index for
         // why select_page can't be used on aarch64.
         let exit = self.jit.label();
         let generic = generic.clone();
@@ -104,7 +114,7 @@ impl Codegen {
             cmp x0, x9;
             b.eq generic;
             // Inline and heap storage meet without a branch (see
-            // `array_index`); x4 stays the Array for the barrier.
+            // `gen_array_index`); x4 stays the Array for the barrier.
             ldr x9, [x4, #(RVALUE_OFFSET_HEAP_LEN as u32)];
             ldr x10, [x4, #(RVALUE_OFFSET_HEAP_PTR as u32)];
             add x11, x4, #(RVALUE_OFFSET_INLINE as u32);
@@ -142,50 +152,6 @@ impl Codegen {
         self.emit_fpr_restore(using_fpr, false);
         self.emit_handle_error(error);
         self.jit.bind_label(exit); // generic C-call path falls through to exit
-    }
-
-    ///
-    /// §20 (B): emit an array integer-index **read** for `AsmInst::ArrayIndex`
-    /// (aarch64). The index-register setup + `array_index` call that used to live
-    /// in the `ir.inline(|gen| …)` closure, driven by the typed `ArrayIndexKind`.
-    ///
-    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
-        match kind {
-            ArrayIndexKind::U16(idx) => {
-                let out_range = self.jit.label();
-                monoasm_arm64! { &mut self.jit,
-                    mov x3, (idx as u64);   // index (already non-negative)
-                }
-                self.array_index(&out_range, dst);
-            }
-            ArrayIndexKind::NonNegFixnum => {
-                let generic = self.jit.label();
-                monoasm_arm64! { &mut self.jit,
-                    asr x3, x3, #1;         // untag index (proven non-negative)
-                }
-                self.array_index(&generic, dst);
-            }
-            ArrayIndexKind::Fixnum => {
-                // Single-page layout (no select_page — see Codegen::array_index):
-                // the negative-index normalization is laid out inline; a
-                // non-negative index branches straight to `checked`.
-                let generic = self.jit.label();
-                let checked = self.jit.label();
-                monoasm_arm64! { &mut self.jit,
-                    asr x3, x3, #1;         // untag index
-                    cmp x3, #0;
-                    b.pl checked;           // non-negative -> use as-is
-                }
-                self.get_array_length();    // x0 <- len, x4 (base) preserved
-                monoasm_arm64! { &mut self.jit,
-                    adds x3, x3, x0;        // index += len, set flags
-                    b.pl checked;           // normalized non-negative -> recheck
-                    b generic;              // past the start -> out of range
-                }
-                self.jit.bind_label(checked.clone());
-                self.array_index(&generic, dst);
-            }
-        }
     }
 
     ///

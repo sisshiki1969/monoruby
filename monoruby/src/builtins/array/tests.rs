@@ -432,6 +432,31 @@ fn shl() {
 }
 
 #[test]
+fn array_index_tagged_fixnum() {
+    run_test_once(
+        r##"
+        def at_index(a, i) = a[i]
+        def masked_index(a, i) = a[i & 7]
+        parent = (10...40).to_a
+        view = parent[4, 16]
+        1200.times do |i|
+          at_index(view, i & 15)
+          masked_index(view, i)
+        end
+        res = []
+        [[], [42], [1,2,3,4,5], (1..6).to_a, view].each do |a|
+          n = a.length
+          [-4611686018427387904, -n-1, -n, -1, 0, n-1, n, 4611686018427387903].each do |i|
+            res << at_index(a, i) << masked_index(a, i)
+          end
+          res << a[0] << a[65535]
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
 fn index() {
     run_tests(&[
         r##"

@@ -6,7 +6,7 @@
 //!
 //! Both arches lower the same `AsmInst::ArrayIndex` / `ArrayIndexAssign`, so
 //! there is one copy of each primitive; the per-arch asm lives in
-//! `Codegen::array_index` / `array_index_assign`.
+//! `Codegen::gen_array_index` / `array_index_assign`.
 //!
 
 use super::*;

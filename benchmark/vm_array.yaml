@@ -21,6 +21,14 @@ benchmark:
     a[81]
     a[82]
     a[83]
+  vm_array_index_tagged: |
+    i = 0
+    sum = 0
+    while i < 100
+      sum += a[i]
+      i += 1
+    end
+    sum
   vm_array_index_assign: |
     a[80] = 42
     a[81] = 42
