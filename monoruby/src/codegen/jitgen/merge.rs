@@ -91,8 +91,20 @@ impl<'a> JitContext<'a> {
             // value the loop carries stays in its pool register across the
             // back-edge instead of round-tripping its stack home each iteration.
             let incoming = AbstractState::join_entries(&entries);
-            if !no_calc_backedge {
-                self.analyse_loop_head(&incoming, &entries, bbid, loop_start, loop_end)?;
+            // Collect the unset checks the analysis of this loop emits
+            // (`JitContext::unset_checks`); an enclosing loop sees them too.
+            let outer_checks = std::mem::take(&mut self.unset_checks);
+            let analysed = if !no_calc_backedge {
+                self.analyse_loop_head(&incoming, &entries, bbid, loop_start, loop_end)
+            } else {
+                Ok(())
+            };
+            let loop_checks = std::mem::replace(&mut self.unset_checks, outer_checks);
+            analysed?;
+            for &c in &loop_checks {
+                if !self.unset_checks.contains(&c) {
+                    self.unset_checks.push(c);
+                }
             }
             let target_incoming = incoming.clone();
 
@@ -308,6 +320,36 @@ impl<'a> JitContext<'a> {
                     }
                 }
             }
+            // Loop-entry hoisting of the unset checks: a slot of the loop
+            // frame's `self` that the body checks for being set (a typed
+            // non-nil load) is checked once on each forward entry instead,
+            // and the head starts with it proven set. A slot once set stays
+            // set but through `remove_instance_variable`, which poisons
+            // the units that relied on it (`Invariants::self_ivars_set`),
+            // so the proof holds around the back edge whatever the body
+            // does. A miss records the nil, as the body's own check would
+            // have, and resumes at the head's first body instruction. Only
+            // at the root frame, whose entry `Preparation` sizes the table
+            // the checks read.
+            let hoisted_unset: Vec<IvarId> = if self.stack_frame_len() == 1
+                && !self.loop_hoist_disabled.contains(&self.iseq_id())
+                && entries
+                    .iter()
+                    .all(|e| !matches!(e.mode, BranchMode::Side { .. }))
+            {
+                let origin = self.self_origin();
+                loop_checks
+                    .iter()
+                    .filter(|&&(o, id)| o == origin && id.get() < 64 && !target.self_ivar_set(id))
+                    .map(|&(_, id)| id)
+                    .collect()
+            } else {
+                vec![]
+            };
+            for &id in &hoisted_unset {
+                target.set_self_ivar_set(id);
+            }
+
             #[cfg(feature = "jit-debug")]
             eprintln!("  target:  {:?}\n", target.slot_state());
 
@@ -351,6 +393,7 @@ impl<'a> JitContext<'a> {
                 &outer_inits,
                 hoist_version_guard,
                 &hoisted_guards,
+                &hoisted_unset,
                 &dead_floats,
             );
             self.new_backedge(target.frames_cloned(), bbid);
@@ -379,6 +422,7 @@ impl<'a> JitContext<'a> {
                 false,
                 &[],
                 &[],
+                &[],
             );
 
             Some((target, ivar_base && bridges_keep))
@@ -405,6 +449,7 @@ impl<'a> JitContext<'a> {
         outer_inits: &[(Vec<SpecializedId>, usize, SlotId, OuterFprHome)],
         hoist_version_guard: bool,
         hoisted_guards: &[(SlotId, Guarded)],
+        hoisted_unset: &[IvarId],
         dead_floats: &[SlotId],
     ) -> bool {
         let mut keeps_ivar_base = true;
@@ -475,6 +520,39 @@ impl<'a> JitContext<'a> {
                         with_recovery: true,
                         deopt,
                     },
+                });
+            }
+            // See `incoming_context`: the head starts with these slots
+            // proven set.
+            for &ivarid in hoisted_unset {
+                if state.self_ivar_set(ivarid) {
+                    continue;
+                }
+                let deopt = ir.new_deopt_with_pc(&state, pc + 1);
+                let is_object_ty = self.self_ty() == Some(ObjTy::OBJECT);
+                let inline = is_object_ty && ivarid.is_inline();
+                if inline {
+                    ir.self2reg(GP::Rdi);
+                    ir.push(AsmInst::LoadIVarInline {
+                        ivarid,
+                        dst: GP::Rax,
+                        nil_if_unset: false,
+                    });
+                } else {
+                    ir.self_ivar_base();
+                    ir.push(AsmInst::LoadSelfIVarHeap {
+                        ivarid,
+                        is_object_ty,
+                        dst: GP::Rax,
+                        nil_if_unset: false,
+                    });
+                    self.set_ivar_heap_accessed();
+                }
+                ir.push(AsmInst::IvarUnset {
+                    reg: GP::Rax,
+                    ivarid,
+                    self_obj: !inline,
+                    deopt,
                 });
             }
             // A float the head adopted because the slot is dead there
