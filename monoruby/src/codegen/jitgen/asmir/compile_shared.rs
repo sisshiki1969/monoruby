@@ -922,6 +922,12 @@ impl Codegen {
                 // (the only caller of `gen_asm`).
                 *self.self_ivars_prepared.last_mut().unwrap() = covered || heap_len.is_some();
                 self.emit_preparation(heap_len);
+                // Such a callee is entered with its caller's ivar buffer in
+                // the base register (`send_frameless`), and the check may
+                // have grown the table: load it afresh.
+                if frame.frameless && frame.self_is_callers && heap_len.is_some() {
+                    self.encode_load_self_ivar_base();
+                }
             }
             // Fixnum unary ops on the tagged value. Negate deopts on i63
             // overflow (e.g. -i63::MIN); bitwise-not cannot overflow.
@@ -1170,27 +1176,7 @@ impl Codegen {
                 self.emit_block_arg(ret, using_fpr, call_site_bc_ptr, &error, forward);
             }
             // `self`'s ivar buffer: `self.var_table.ptr`, two loads off self.
-            AsmInst::LoadSelfIVarBase => {
-                let base: LReg = SELF_IVAR_BASE.into();
-                self.encode_linst(LInst::Load {
-                    dst: base,
-                    mem: LMem::Slot(SlotId::self_()),
-                });
-                self.encode_linst(LInst::Load {
-                    dst: base,
-                    mem: LMem::Field {
-                        base,
-                        disp: RVALUE_OFFSET_VAR as i32,
-                    },
-                });
-                self.encode_linst(LInst::Load {
-                    dst: base,
-                    mem: LMem::Field {
-                        base,
-                        disp: MONOVEC_PTR as i32,
-                    },
-                });
-            }
+            AsmInst::LoadSelfIVarBase => self.encode_load_self_ivar_base(),
             #[cfg(target_arch = "x86_64")]
             AsmInst::ReleaseSelfIVarBase { pc } => self.encode_linst(LInst::LoadImm {
                 dst: SELF_IVAR_BASE.into(),
@@ -2069,6 +2055,30 @@ impl Codegen {
     /// `AsmInst` produces an `LInst`. Resolve any frame `JitLabel`s to
     /// `DestLabel`s *before* calling — the closure runs at drain time with only
     /// `(store, labels, base)`, exactly like the inline-builtin generators.
+    /// `self`'s ivar buffer into [`SELF_IVAR_BASE`]:
+    /// `self.var_table.ptr`, two loads off self (`AsmInst::LoadSelfIVarBase`).
+    fn encode_load_self_ivar_base(&mut self) {
+        let base: LReg = SELF_IVAR_BASE.into();
+        self.encode_linst(LInst::Load {
+            dst: base,
+            mem: LMem::Slot(SlotId::self_()),
+        });
+        self.encode_linst(LInst::Load {
+            dst: base,
+            mem: LMem::Field {
+                base,
+                disp: RVALUE_OFFSET_VAR as i32,
+            },
+        });
+        self.encode_linst(LInst::Load {
+            dst: base,
+            mem: LMem::Field {
+                base,
+                disp: MONOVEC_PTR as i32,
+            },
+        });
+    }
+
     fn lower_via_inline(
         &mut self,
         store: &Store,

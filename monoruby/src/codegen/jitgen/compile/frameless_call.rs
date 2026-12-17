@@ -877,6 +877,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
+            self_ivar_base: _,
         } = self.compile_specialized_func(
             state,
             iseq,
@@ -942,6 +943,8 @@ impl AbstractState {
         float_args: &[(SlotId, FPReg)],
         redo: Option<AsmDeopt>,
         reads_header: bool,
+        // `SpecializedCompileResult::self_ivar_base`.
+        self_ivar_base: Option<bool>,
     ) {
         // Taken when the callee hands the call back: deopt to this very
         // call instruction, with this frame as it stands before the call.
@@ -973,6 +976,11 @@ impl AbstractState {
         // allocates the receiver before the body runs; the interpreter
         // resumes after the call, with the object in its slot).
         let spec = ChainExitSpec::new_with(ir, ir.exit_write_back(self), using_fpr, dst, self.pc());
+        // A callee on this frame's `self` starts with its ivar buffer in
+        // the base register (`JitContext::traceir_to_asmir_inner`) ...
+        if self_ivar_base.is_some() {
+            ir.self_ivar_base();
+        }
         ir.push(AsmInst::InlineCall {
             spec_id,
             delta,
@@ -981,6 +989,10 @@ impl AbstractState {
             spec,
             block_handler: block_handler(store, callid),
         });
+        // ... and gives it back when every return keeps it.
+        if self_ivar_base == Some(true) {
+            ir.assume_self_ivar_base();
+        }
         // `side_effect_guard` is left alone: the callee's return state
         // carries its own, which the result store joins in. A callee that
         // did nothing observable leaves this frame's guard standing — and

@@ -2094,6 +2094,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header: _,
+            self_ivar_base: _,
         } = {
             self.current_frame_mut().landing_sink = true;
             let compiled = self.compile_specialized_func(
@@ -2989,6 +2990,9 @@ impl<'a> JitContext<'a> {
         // never asks for one.
         self.current_frame_mut().landing_sink = !frameless;
         let splice_widen_mark = self.widen_log_mark();
+        // The buffer is live here, so `self`'s table exists and the call
+        // can hand it over (`AsmInfo::entry_ivar_base`).
+        self.pending_entry_ivar_base = frameless && ir.self_ivar_base_live();
         let compiled = self.compile_specialized_func(
             state,
             iseq,
@@ -3027,6 +3031,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
+            self_ivar_base,
         } = compiled;
         let rest_elided = handover.is_some();
         // The call site passes a block literal: if the callee heapifies
@@ -3095,6 +3100,7 @@ impl<'a> JitContext<'a> {
                 &float_args,
                 redo,
                 reads_header,
+                self_ivar_base,
             );
             let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
             state.capture_guard_after_call(ir, &self.store, dst);
@@ -3166,6 +3172,11 @@ pub(super) struct SpecializedCompileResult {
     /// written at the call ([`AsmInfo::reads_frame_header`]). Always
     /// `false` for a framed callee, which builds its header itself.
     pub reads_header: bool,
+    /// A frameless callee on its caller's `self` (`AsmInfo::self_is_callers`):
+    /// it is entered with the caller's ivar buffer in the base register,
+    /// and gives it back when this is `Some(true)`
+    /// ([`JitStackFrame::ret_ivar_base`]). `None` for any other callee.
+    pub self_ivar_base: Option<bool>,
 }
 
 impl SpecializedCompileResult {
@@ -3205,6 +3216,7 @@ impl SpecializedCompileResult {
             float_return,
             // The memo never holds a frameless callee.
             reads_header: false,
+            self_ivar_base: None,
         }
     }
 }
@@ -3454,6 +3466,8 @@ impl<'a> JitContext<'a> {
             && self.store[callid].recv == SlotId::self_()
             && self.self_class() == self_class;
         frame.asm_info.self_is_callers = frameless && same_self;
+        let entry_ivar_base = std::mem::take(&mut self.pending_entry_ivar_base);
+        frame.asm_info.entry_ivar_base = frameless && same_self && entry_ivar_base;
         if same_self {
             frame.set_same_self();
         } else if outer.is_some() && !bmethod {
@@ -3502,6 +3516,8 @@ impl<'a> JitContext<'a> {
         let frame_float_return = frame.float_return;
         let frame_has_boxed_return = frame.has_boxed_return;
         let frame_reads_header = frameless && frame.asm_info.reads_frame_header();
+        let frame_self_ivar_base =
+            (frameless && frame.asm_info.entry_ivar_base).then_some(frame.ret_ivar_base);
         // `has_exception_handler` taints the return state so the caller
         // doesn't propagate a speculative `Const` past us: the BB graph
         // doesn't include rescue/ensure successors, so the computed
@@ -3604,6 +3620,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frame_using_fpr,
             float_return: frame_float_return,
             reads_header: frame_reads_header,
+            self_ivar_base: frame_self_ivar_base,
         })
     }
 
