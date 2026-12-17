@@ -394,6 +394,12 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             | TraceIr::LoopStart { .. }
             | TraceIr::LoopEnd
             | TraceIr::InlineCache => true,
+            // A short multiple assignment copies an `Array` in place and
+            // deopts on anything else (`AsmInst::ExpandArrayGuarded`).
+            TraceIr::ExpandArray {
+                dst: (_, len, None),
+                ..
+            } => (1..=8).contains(&len),
             // A call is compiled as whatever the call site resolves to; one
             // that needs a frame or can raise is caught as a violation. A
             // literal block is either dead code, the `to_enum(..) { size }`

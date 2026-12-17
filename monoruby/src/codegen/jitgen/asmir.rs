@@ -1664,6 +1664,14 @@ impl AsmIr {
         });
     }
 
+    pub(super) fn expand_array_guarded(&mut self, dst: SlotId, len: u16, deopt: AsmDeopt) {
+        self.push(AsmInst::ExpandArrayGuarded {
+            dst,
+            len: len as _,
+            deopt,
+        });
+    }
+
     pub(super) fn create_array(&mut self, src: SlotId, len: usize) {
         self.push(AsmInst::CreateArray { src, len });
     }
@@ -4480,6 +4488,15 @@ pub(super) enum AsmInst {
         bop: AsmDeopt,
         /// As in [`AsmInst::ArrayTEq`]; stored on the call path only.
         pc: BytecodePtr,
+    },
+    /// `ExpandArray` of a frameless body, which may not call the runtime
+    /// helper (it can dispatch `#to_ary` and raise): *src* (rdx) must be
+    /// an `Array` holding at least `len` elements, copied onto `len`
+    /// slots from *dst*; anything else leaves through *deopt*.
+    ExpandArrayGuarded {
+        dst: SlotId,
+        len: usize,
+        deopt: AsmDeopt,
     },
     CreateArray {
         src: SlotId,

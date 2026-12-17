@@ -1392,6 +1392,10 @@ impl Codegen {
                 let version = self.bop_redefine_version();
                 self.emit_expand_array(dst, len, rest_pos, using_fpr, bop, version, pc);
             }
+            AsmInst::ExpandArrayGuarded { dst, len, deopt } => {
+                let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(GP::Rdx));
+                self.emit_expand_array_guarded(dst, len, &deopt);
+            }
             // Float C-function calls (Math.sqrt/sin/…): save the live FP pool
             // around the call.
             AsmInst::CFunc_F_F {
