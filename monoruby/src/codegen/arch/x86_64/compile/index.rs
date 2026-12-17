@@ -3,19 +3,37 @@ use crate::codegen::jitgen::asmir::ArrayIndexKind;
 use crate::codegen::jitgen::asmir::compile_shared::set_array_integer_index;
 
 impl Codegen {
-    /// Array#[] with an untagged constant or a tagged Fixnum in rsi.
-    /// For t = 2*i + 1, unsigned t < 2*len checks both bounds and
-    /// 4*t - 4 addresses the element without untagging the index.
+    ///
+    /// Array element read by an Integer index (`AsmInst::ArrayIndex`).
+    ///
+    /// A Fixnum index stays tagged. With `t = 2 * i + 1` and the length
+    /// `len`:
+    ///
+    /// - `t < 2 * len`, compared as unsigned, is `0 <= i < len`: a negative
+    ///   `i` is a huge unsigned `t`.
+    /// - the element is at `base + 4 * t - 4`, which is `base + 8 * i`.
+    /// - on a miss, `t + 2 * len` carries exactly when `-len <= i < 0`, and
+    ///   the sum is then the tagged `i + len`, ready for the same load.
+    ///
+    /// ### in
+    /// - rdi: the Array
+    /// - rsi: the index as a tagged Fixnum (not read for `U16`)
+    ///
+    /// ### out
+    /// - dst: the element, nil when the index is out of range
+    ///
+    /// ### destroy
+    /// - rax, rdi, rsi
+    ///
     pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
         let out_range = self.jit.label();
         let load = self.jit.label();
-        let d = dst as u64;
         let exit = self.jit.label();
-        // Inline and heap storage meet without a branch: both the length and
-        // the element base are selected by the `capa > ARRAY_INLINE_CAPA`
-        // test (the `cmov` sources are fields of the RValue itself, so they
-        // are always readable). A heap Array used to leave for the cold page
-        // and come back, two taken branches per access.
+        let d = dst as u64;
+        // Inline and heap storage meet without a branch: the length and the
+        // element base are both selected by `capa > ARRAY_INLINE_CAPA` (the
+        // `cmov` sources are fields of the RValue itself, so they are
+        // always readable).
         monoasm! { &mut self.jit,
             movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
             cmpq rax, (ARRAY_INLINE_CAPA);
@@ -28,26 +46,28 @@ impl Codegen {
             monoasm! { &mut self.jit,
                 movl rsi, (idx);
                 cmpq rax, rsi;
-                jle out_range;
+                jle  out_range;
                 movq R(d), [rdi + rsi * 8];
             }
         } else {
             monoasm! { &mut self.jit,
                 addq rax, rax;
                 cmpq rsi, rax;
-                jae out_range;
+                jae  out_range;
             load:
                 movq R(d), [rdi + rsi * 4 - 4];
             }
         }
         self.jit.bind_label(exit.clone());
+
         self.jit.select_page(1);
         self.jit.bind_label(out_range);
         if kind == ArrayIndexKind::Fixnum {
-            // Only -len..-1 produces a carry when adding twice the length.
+            // An index proven non-negative (`NonNegFixnum`) has no second
+            // chance.
             monoasm! { &mut self.jit,
                 addq rsi, rax;
-                jb load;
+                jb   load;
             }
         }
         monoasm! { &mut self.jit,
@@ -58,25 +78,40 @@ impl Codegen {
     }
 
     ///
-    /// Array index assign operation with non-negative i64 index.
+    /// Array element write by an Integer index (`AsmInst::ArrayIndexAssign`).
+    ///
+    /// The index is checked and the element addressed as in
+    /// [`Codegen::gen_array_index`]. Everything the store cannot do in
+    /// place goes to `set_array_integer_index`: a frozen receiver, a
+    /// shared view, and an index outside the Array (which grows it, or
+    /// raises IndexError).
     ///
     /// ### in
-    /// - rdi: base: Array
-    /// - rsi: index non-negative i64
-    /// - rdx: result Value
+    /// - rdi: the Array
+    /// - rsi: the index as a tagged Fixnum (not read for `U16`)
+    /// - rdx: the value
     ///
     /// ### destroy
     /// - caller save registers except xmm's
     ///
-    pub(crate) fn array_index_assign(
+    pub(crate) fn gen_array_index_assign(
         &mut self,
+        kind: ArrayIndexKind,
         using_fpr: UsingFpr,
-        generic: &DestLabel,
         error: &DestLabel,
         wb: bool,
     ) {
+        let generic = self.jit.label();
+        let out_range = self.jit.label();
+        let store = self.jit.label();
         let exit = self.jit.label();
-
+        if let ArrayIndexKind::U16(idx) = kind {
+            // Ahead of the first branch to `generic`, which takes the
+            // index from rsi.
+            monoasm! { &mut self.jit,
+                movl rsi, (idx);
+            }
+        }
         monoasm! { &mut self.jit,
             // A frozen receiver raises `FrozenError` from the generic path.
             testb [rdi + (RVALUE_OFFSET_FLAG as i32)], (0b10);
@@ -89,28 +124,60 @@ impl Codegen {
             movq rcx, (ARRAY_SHARED_TAG);
             cmpq rax, rcx;
             jeq  generic;
-            // Inline and heap storage meet without a branch (see
-            // `gen_array_index`); `rdi` stays the Array for the barrier.
+            // rdi stays the Array, for the barrier and the generic path.
             cmpq rax, (ARRAY_INLINE_CAPA);
             cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
             lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
             cmovgtq rcx, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
-            // rsi must be a positive integer.
-            cmpq rax, rsi;
-            // upper bound check
-            jle  generic;
-            movq [rcx + rsi * 8], rdx;
-        };
+        }
+        match kind {
+            ArrayIndexKind::U16(_) => {
+                monoasm! { &mut self.jit,
+                    cmpq rax, rsi;
+                    jle  generic;
+                    movq [rcx + rsi * 8], rdx;
+                }
+            }
+            ArrayIndexKind::NonNegFixnum | ArrayIndexKind::Fixnum => {
+                let miss = if kind == ArrayIndexKind::Fixnum {
+                    &out_range
+                } else {
+                    &generic
+                };
+                monoasm! { &mut self.jit,
+                    addq rax, rax;
+                    cmpq rsi, rax;
+                    jae  miss;
+                store:
+                    movq [rcx + rsi * 4 - 4], rdx;
+                }
+            }
+        }
         // Write barrier: rdi = the array (parent), rdx = stored value.
         if wb {
             self.emit_write_barrier_rdi(GP::Rdx);
         }
-        monoasm! { &mut self.jit,
-        exit:
-        };
+        self.jit.bind_label(exit.clone());
 
         self.jit.select_page(1);
-        self.jit.bind_label(generic.clone());
+        if kind == ArrayIndexKind::Fixnum {
+            monoasm! { &mut self.jit,
+            out_range:
+                addq rsi, rax;
+                jb   store;
+                // Outside the Array on either side: hand the generic path
+                // the index as written, which its IndexError message
+                // reports (#2306).
+                subq rsi, rax;
+            }
+        }
+        self.jit.bind_label(generic);
+        if !matches!(kind, ArrayIndexKind::U16(_)) {
+            // `set_array_integer_index` takes the index as an i64.
+            monoasm! { &mut self.jit,
+                sarq rsi, 1;
+            }
+        }
         self.fpr_save(using_fpr);
         monoasm! { &mut self.jit,
             movq r8, rdx;
@@ -120,83 +187,11 @@ impl Codegen {
             call rax;
         };
         self.fpr_restore(using_fpr);
-        self.handle_error(&error);
+        self.handle_error(error);
         monoasm! { &mut self.jit,
             jmp  exit;
         };
         self.jit.select_page(0);
-    }
-
-    ///
-    /// §20 (B): emit an array integer-index **assign** for
-    /// `AsmInst::ArrayIndexAssign`.
-    ///
-    pub(crate) fn gen_array_index_assign(
-        &mut self,
-        kind: ArrayIndexKind,
-        using_fpr: UsingFpr,
-        error: &DestLabel,
-        wb: bool,
-    ) {
-        match kind {
-            ArrayIndexKind::U16(idx) => {
-                let generic = self.jit.label();
-                monoasm! { &mut self.jit,
-                    movl rsi, (idx);
-                }
-                self.array_index_assign(using_fpr, &generic, error, wb);
-            }
-            ArrayIndexKind::NonNegFixnum => {
-                let generic = self.jit.label();
-                monoasm! { &mut self.jit,
-                    sarq  rsi, 1;
-                };
-                self.array_index_assign(using_fpr, &generic, error, wb);
-            }
-            ArrayIndexKind::Fixnum => {
-                let generic = self.jit.label();
-                let checked = self.jit.label();
-                let negative = self.jit.label();
-                monoasm! { &mut self.jit,
-                    sarq  rsi, 1;
-                    testq rsi, rsi;
-                    js   negative;
-                checked:
-                };
-                self.array_index_assign(using_fpr, &generic, error, wb);
-
-                self.jit.select_page(1);
-                self.jit.bind_label(negative);
-                self.get_array_length();
-                monoasm! { &mut self.jit,
-                    addq rsi, rax;
-                    jns  checked;
-                    // Still negative: hand the generic path the index as
-                    // written, which its IndexError message reports (#2306).
-                    subq rsi, rax;
-                    jmp  generic;
-                }
-                self.jit.select_page(0);
-            }
-        }
-    }
-
-    ///
-    /// Get array length.
-    ///
-    /// ### in
-    /// - rdi: Array.
-    ///
-    /// ### out
-    /// - rdi: Array.
-    /// - rax: length of the Array.
-    ///
-    pub(crate) fn get_array_length(&mut self) {
-        monoasm! { &mut self.jit,
-            movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
-            cmpq rax, (ARRAY_INLINE_CAPA);
-            cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
-        }
     }
 }
 

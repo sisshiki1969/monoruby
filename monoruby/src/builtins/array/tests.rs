@@ -457,6 +457,44 @@ fn array_index_tagged_fixnum() {
 }
 
 #[test]
+fn array_index_assign_tagged_fixnum() {
+    run_test_once(
+        r##"
+        def set_index(a, i, v) = a[i] = v
+        def set_masked(a, i, v) = a[i & 7] = v
+        warm = (0...16).to_a
+        1200.times do |i|
+          set_index(warm, (i & 31) - 16, i)
+          set_masked(warm, i, i)
+        end
+        out = [warm]
+        parent = (10...40).to_a
+        makers = [-> { [] }, -> { [42] }, -> { [1,2,3,4,5] }, -> { (1..6).to_a },
+                  -> { (1..20).to_a }, -> { parent[4, 16] }, -> { [1,2,3].freeze }]
+        makers.each do |make|
+          n = make.call.length
+          indices = [-4611686018427387904, -n-1, -n, -1, 0, n-1, n, n+3]
+          # CRuby reports an index before the start ahead of the frozen
+          # receiver; monoruby checks the receiver first, in every tier.
+          indices.shift(2) if make.call.frozen?
+          indices.each do |i|
+            [:set_index, :set_masked].each do |m|
+              a = make.call
+              begin
+                out << [send(m, a, i, :x), a]
+              rescue IndexError, FrozenError => e
+                out << [e.class, e.message, a]
+              end
+            end
+          end
+        end
+        out << parent
+        out
+        "##,
+    );
+}
+
+#[test]
 fn index() {
     run_tests(&[
         r##"

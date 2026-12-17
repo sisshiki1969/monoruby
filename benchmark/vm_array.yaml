@@ -50,4 +50,10 @@ benchmark:
     a[81] = 42
     a[82] = 42
     a[83] = 42
+  vm_array_index_assign_tagged: |
+    i = 0
+    while i < 100
+      a[i] = i
+      i += 1
+    end
 loop_count: 3000000
