@@ -4199,11 +4199,18 @@ pub(super) enum AsmInst {
     /// #### in
     /// - rdi: &RValue
     ///
+    /// With *recheck*, the out-of-line half re-checks this unit's class
+    /// version after a widening call and deoptimizes on a miss (the call
+    /// poisons the units that assumed the state), so the typed ivar loads
+    /// after it need no version guard of their own
+    /// (`Invariants::ivar_ty_guard` survives the store).
+    ///
     IvarTyCheck {
         src: GP,
         ivarid: IvarId,
         expect: crate::ivar_ty::IvarTy,
         state: u64,
+        recheck: Option<AsmDeopt>,
     },
     ///
     /// Store *src* in ivar embedded to RValue `rdi`. (only for object type)

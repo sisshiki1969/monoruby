@@ -1114,3 +1114,52 @@ fn boolean_ivar_conditions() {
         "##,
     );
 }
+
+#[test]
+fn widening_store_rechecks_the_version_before_typed_loads() {
+    // A store whose type check widens the ivar's state re-checks the
+    // unit's class version (the widening poisons the units that typed a
+    // load of it) instead of dropping the guard, so a frameless callee
+    // entered after the store reads the ivar without a version guard of
+    // its own. The first non-Integer stored must still leave the unit
+    // before the store, so the callee sees the new value with its type.
+    run_test(
+        r##"
+        class W
+          def initialize
+            @a = 1
+            @b = 2
+          end
+          def a1
+            @a + @b
+          end
+          def run(v)
+            x = @b
+            @a = v
+            a1 + x
+          end
+          def loop_run(v, n)
+            s = 0
+            i = 0
+            while i < n
+              @a = (i == n - 1) ? v : i
+              s += a1
+              i += 1
+            end
+            s
+          end
+        end
+        w = W.new
+        r = []
+        50.times { |i| r << w.run(i) }
+        r << w.run(1.5)
+        r << w.run(2**70)
+        r << w.run(3)
+        w2 = W.new
+        r << w2.loop_run(7, 400)
+        r << w2.loop_run(0.25, 400)
+        r << w2.loop_run(2**65, 400)
+        r
+        "##,
+    );
+}

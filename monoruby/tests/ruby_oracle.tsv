@@ -2583,6 +2583,7 @@
 5f7bb3d687ecacaf94783d8a4a690725	[[[63]], [["a", 3], ["b", 60]], [[0]], ["SQLite3::SQLException", "wrong number of arguments to function mysum():"], [[63, 68]], [[126]], [[30]]]	require "rubygems"\n        require "sqlite3"\n        db = SQLite3::Data
 5f832b4e5f65f4a07a70ba022a250bde	[:mm, :mm2, :priv, :rt, true, MyProc, :my, [:a, nil], true, [3, 6], true, nil, :none, :none]	def take(&b) = b\n        def none = :none\n        # method_missing, wit
 5f968c34cfb703342017f7f54f8c80f2	[[[:p, 1], [:q, 2]], [[:p, 1], [:q, 2]], [[[:p, 1]], [[:q, 2]]]]	cls = Class.new(Hash)\n            h = cls.new\n            h[:p] = 1
+5fa4bd6d537162d4fb905245f0c58b92	[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 5.5, 1180591620717411303428, 7, 80208, 80201.25, 36893488147419183433]	class W\n          def initialize\n            @a = 1\n            @b = 2\n
 5fa8a410509e7076e307d078daaf0c06	[[Infinity, 0.0, 1.5, 2.3523546456578768e+48, 1.5337387801245286e+24, 0.5]]	def a(x) = x ** 2352354645657876868978696835652452546462456245646\n     
 5fb588dcb4947000799dc1e9785f944e	["[1, 2] {a: 100}", "[3] {e: 70, f: 80, g: 90}", "[2, 50, 3] {e: 70, f: 80, g: 90}"]	class C\n          def g(*rest, **kw)\n            $res << "#{rest} #{kw}
 5fcac55c31908b7b4a4a1adfec76e1e7	[:x, :y]	D = Data.define(:x, :y)\nClass.new(D).members

@@ -246,14 +246,24 @@ impl<'a> JitContext<'a> {
         if expect.is_top() || Self::ivar_ty_conforms(state, slot, expect) {
             return;
         }
+        // The check's slow path may widen a state a typed load relies on.
+        // While the class version stands checked, the slow path re-checks
+        // it after a widening call (the call poisons the units that
+        // assumed the state) and leaves before the store on a miss, so the
+        // guard holds on: a frameless callee entered after the store, or
+        // the next typed load, needs no version guard of its own.
+        let recheck = if state.ivar_ty_guard() {
+            Some(ir.new_deopt(state))
+        } else {
+            None
+        };
         ir.push(AsmInst::IvarTyCheck {
             src,
             ivarid,
             expect,
             state: crate::ivar_ty::state_word(class, ivarid),
+            recheck,
         });
-        // The check's slow path may widen a state a typed load relies on.
-        state.unset_ivar_ty_guard();
         // The unit does not depend on *expect*: a check compiled against
         // one state stays correct when the state widens (it only calls out
         // more often), and its out-of-line half tests the value against

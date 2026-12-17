@@ -222,9 +222,17 @@ impl Codegen {
         ivarid: IvarId,
         expect: crate::ivar_ty::IvarTy,
         state: u64,
+        recheck: Option<(DestLabel, DestLabel)>,
     ) {
         let ok = self.jit.label();
         let cold = self.jit.label();
+        // Where the widening call returns to: `ok`, or the version
+        // re-check below (`AsmInst::IvarTyCheck::recheck`).
+        let after_call = if recheck.is_some() {
+            self.jit.label()
+        } else {
+            ok.clone()
+        };
         let r = src as u64;
         if expect.nil() {
             monoasm! { &mut self.jit,
@@ -358,15 +366,27 @@ impl Codegen {
                 movq [rsp], (id);
                 call stub;
                 lea  rsp, [rsp + 16];
-                jmp  ok;
+                jmp  after_call;
             covered:
                 popq R(t);
                 jmp  ok;
             }
         };
+        // The call may have poisoned this unit (it widened a state a typed
+        // load assumed): leave before the store then.
+        let recheck = |cg: &mut Self| {
+            if let Some((deopt, unit_word)) = &recheck {
+                cg.jit.bind_label(after_call.clone());
+                cg.check_version(unit_word.clone(), deopt);
+                monoasm! { &mut cg.jit,
+                    jmp ok;
+                }
+            }
+        };
         if self.jit.get_page() == 0 {
             self.jit.select_page(1);
             slow(&mut self.jit);
+            recheck(self);
             self.jit.select_page(0);
         } else {
             let skip = self.jit.label();
@@ -374,6 +394,7 @@ impl Codegen {
                 jmp skip;
             }
             slow(&mut self.jit);
+            recheck(self);
             self.jit.bind_label(skip);
         }
         self.jit.bind_label(ok);

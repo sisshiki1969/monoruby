@@ -993,12 +993,26 @@ impl Codegen {
                 ivarid,
                 expect,
                 state,
-            } => self.encode_linst(LInst::IvarTyCheck {
-                src,
-                ivarid,
-                expect,
-                state,
-            }),
+                recheck,
+            } => {
+                let recheck = recheck.map(|deopt| {
+                    (
+                        self.deopt_label(
+                            labels,
+                            deopt,
+                            DeoptCause::Static("ivar type widened (store)"),
+                        ),
+                        class_version.clone(),
+                    )
+                });
+                self.encode_linst(LInst::IvarTyCheck {
+                    src,
+                    ivarid,
+                    expect,
+                    state,
+                    recheck,
+                })
+            }
             // Inline ivar store: `self.@ivar = src` at a fixed field offset on
             // the receiver (rdi), followed by the GC write barrier.
             AsmInst::StoreIVarInline { src, ivarid, wb } => {
