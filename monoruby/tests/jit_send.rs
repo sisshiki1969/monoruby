@@ -139,3 +139,60 @@ fn send_without_method_missing_still_raises() {
         "##,
     );
 }
+
+/// One hot splat site changes method and arity. The method name must
+/// never land in argument slot 0, including when the array is heap-backed.
+#[test]
+fn send_splat_copies_only_the_arguments_in_order() {
+    run_test(
+        r##"
+        class SplatTarget
+          def zero = :empty
+          def pair(a, b) = [a, b]
+          private def many(a, b, c, d, e, f) = [a, b, c, d, e, f]
+          def optional(a, b = 23) = [a, b]
+          def rest(a, *tail) = [a, tail]
+        end
+        obj = SplatTarget.new
+        pair = [:pair, nil, false]
+        calls = [[:zero], pair, [:many, 1, nil, :x, 'a', false, 6],
+                 [:optional, :a], [:rest, 5, 6, 7], ["pair", 2, 3]]
+        result = []
+        i = 0
+        while i < 120
+          pair[1] = i
+          result << obj.__send__(*calls[i % calls.length])
+          i += 1
+        end
+        result.last(6)
+        "##,
+    );
+}
+
+/// A miss on the length guard needs the ordinary arity error, and an
+/// empty array must be rejected before reading a stale element zero.
+#[test]
+fn send_splat_checks_length_before_copying() {
+    run_test(
+        r##"
+        class SplatArity
+          def pair(a, b) = [a, b]
+        end
+        obj = SplatArity.new
+        empty = [:pair, 1, 2, 3, 4, 5, 6]
+        empty.pop until empty.empty?
+        calls = [[:pair, 1, 2], [:pair, 1], [:pair, 1, 2, 3], [], empty]
+        result = []
+        i = 0
+        while i < 100
+          begin
+            result << obj.send(*calls[i % calls.length])
+          rescue ArgumentError
+            result << :arity
+          end
+          i += 1
+        end
+        result.last(5)
+        "##,
+    );
+}
