@@ -1634,7 +1634,7 @@ impl Codegen {
     /// twin of x86 `emit_array_shl`; see there for why the receiver's
     /// `SmallVec` residency decides which pair of fields holds the length.
     /// Cold blocks are laid out inline rather than on page 1 (aarch64
-    /// b/b.cond cannot reach it — see `array_index`).
+    /// b/b.cond cannot reach it — see `gen_array_index`).
     ///
     /// ### in
     /// - Rdi (x4): receiver: Array
