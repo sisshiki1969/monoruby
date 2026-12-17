@@ -326,32 +326,37 @@ impl Codegen {
         self.jit.bind_label(exit);
     }
 
-    /// `send(*arr)`: extract the method name (arg0 == `arr[0]`, or `arr` itself
-    /// when it is not an Array) into x11. Twin of x86 `object_send_splat_arg0`;
-    /// reuses the Array-shape guard idiom of `a64_set_arguments_forwarded_eager`.
-    /// An empty-array splat raises via `no_method_name`.
-    fn object_send_splat_arg0(&mut self, args: SlotId, error: &DestLabel) {
+    /// Resolve the splat slot to an element base (x10) and length (x9).
+    /// On the non-Array branch x11 holds the original value.
+    fn object_send_splat_array(&mut self, args: SlotId, not_array: &DestLabel) {
         let lfp = GP::R14.a64().0;
-        let exit = self.jit.label();
-        let heap = self.jit.label();
-        self.a64_frame_load(11, lfp, conv(args) as u32); // x11 = splat value
+        self.a64_frame_load(11, lfp, conv(args) as u32);
         monoasm_arm64!(&mut self.jit,
             mov x9, #7;
             and x9, x11, x9;
-            cbnz x9, exit;                                // immediate -> arg0 = value
+            cbnz x9, not_array;
             ldrb w9, [x11, #(RVALUE_OFFSET_TY as u32)];
             cmp x9, #(ObjTy::ARRAY.get() as u32);
         );
-        self.jit.bcond_label(monoasm::Cond::Ne, &exit);   // not an Array -> arg0 = value
+        self.jit.bcond_label(monoasm::Cond::Ne, not_array);
         monoasm_arm64!(&mut self.jit,
             ldr x9, [x11, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+            ldr x12, [x11, #(RVALUE_OFFSET_HEAP_LEN as u32)];
             cmp x9, #(ARRAY_INLINE_CAPA as u32);
+            csel x9, x12, x9, gt;
+            add x10, x11, #(RVALUE_OFFSET_INLINE as u32);
+            ldr x12, [x11, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+            csel x10, x12, x10, gt;
         );
-        self.jit.bcond_label(monoasm::Cond::Gt, &heap);
+    }
+
+    /// Extract the name into x11. Even a heap array can be empty.
+    fn object_send_splat_arg0(&mut self, args: SlotId, error: &DestLabel) {
+        let exit = self.jit.label();
+        let nonempty = self.jit.label();
+        self.object_send_splat_array(args, &exit);
         monoasm_arm64!(&mut self.jit,
-            ldr x11, [x11, #(RVALUE_OFFSET_INLINE as u32)]; // inline elem0
-            cbnz x11, exit;                                 // non-null -> arg0 = elem0
-            // empty array: raise "no method name given."
+            cbnz x9, nonempty;
             mov x0, x19;
             str x30, [sp, #-16]!;
             mov x9, (no_method_name as *const () as u64);
@@ -359,12 +364,54 @@ impl Codegen {
             ldr x30, [sp], #16;
             b error;
         );
-        self.jit.bind_label(heap);
-        monoasm_arm64!(&mut self.jit,
-            ldr x11, [x11, #(RVALUE_OFFSET_HEAP_PTR as u32)];
-            ldr x11, [x11];                                 // heap elem0
-        );
+        self.jit.bind_label(nonempty);
+        monoasm_arm64!(&mut self.jit, ldr x11, [x10];);
         self.jit.bind_label(exit);
+    }
+
+    /// Twin of x86 `object_send_handle_splat`. Reload after name resolution
+    /// and copy ary[1..] only for a simple callee of exactly that arity.
+    fn object_send_handle_splat(&mut self, args: SlotId, callid: CallSiteId, error: &DestLabel) {
+        let slow = self.jit.label();
+        let copy = self.jit.label();
+        let done = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            ldrb w9, [x26, #((FUNCDATA_META + META_KIND) as u32)];
+            tbz w9, #(4), slow;
+        );
+        self.object_send_splat_array(args, &slow);
+        monoasm_arm64!(&mut self.jit,
+            ldrh w11, [x26, #(FUNCDATA_MIN as u32)];
+            sub x9, x9, #1;
+            cmp x9, x11;
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, &slow);
+        monoasm_arm64!(&mut self.jit,
+            ldrb w9, [x10];
+            cmp x9, #(TAG_SYMBOL as u32);
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, &slow);
+        monoasm_arm64!(&mut self.jit,
+            cbz x11, done;
+            sub x12, sp, #((RSP_LOCAL_FRAME + LFP_ARG0) as u32);
+        );
+        self.jit.bind_label(copy.clone());
+        monoasm_arm64!(&mut self.jit,
+            ldr x9, [x10, #8];
+            str x9, [x12];
+            add x10, x10, #8;
+            sub x12, x12, #8;
+            sub x11, x11, #1;
+            cbnz x11, copy;
+            b done;
+        );
+        self.jit.bind_label(slow);
+        self.a64_generic_handle_arguments(
+            crate::runtime::jit_handle_arguments_no_block_for_send_splat as *const () as u64,
+            callid,
+        );
+        self.emit_handle_error(error);
+        self.jit.bind_label(done);
     }
 
     /// Resolve the `send` method name (arg0 in x11: a Symbol or String) to a
@@ -834,11 +881,7 @@ impl Codegen {
         if no_splat {
             self.object_send_handle_arguments(args, pos_num, callid, error);
         } else {
-            self.a64_generic_handle_arguments(
-                crate::runtime::jit_handle_arguments_no_block_for_send_splat as *const () as u64,
-                callid,
-            );
-            self.emit_handle_error(error);
+            self.object_send_handle_splat(args, callid, error);
         }
         // call the resolved funcdata (x26): push_frame + set LFP + set PC +
         // blr codeptr + pop_frame (the runtime-codeptr call shape from emit_yield).

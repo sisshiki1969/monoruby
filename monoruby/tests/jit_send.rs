@@ -139,3 +139,122 @@ fn send_without_method_missing_still_raises() {
         "##,
     );
 }
+
+/// One hot splat site changes method and arity. The method name must
+/// never land in argument slot 0, including when the array is heap-backed.
+#[test]
+fn send_splat_copies_only_the_arguments_in_order() {
+    run_test(
+        r##"
+        class SplatTarget
+          def zero = :empty
+          def pair(a, b) = [a, b]
+          private def many(a, b, c, d, e, f) = [a, b, c, d, e, f]
+          def optional(a, b = 23) = [a, b]
+          def rest(a, *tail) = [a, tail]
+        end
+        obj = SplatTarget.new
+        pair = [:pair, nil, false]
+        calls = [[:zero], pair, [:many, 1, nil, :x, 'a', false, 6],
+                 [:optional, :a], [:rest, 5, 6, 7], ["pair", 2, 3]]
+        result = []
+        i = 0
+        while i < 120
+          pair[1] = i
+          result << obj.__send__(*calls[i % calls.length])
+          i += 1
+        end
+        result.last(6)
+        "##,
+    );
+}
+
+/// A miss on the length guard needs the ordinary arity error, and an
+/// empty array must be rejected before reading a stale element zero.
+#[test]
+fn send_splat_checks_length_before_copying() {
+    run_test(
+        r##"
+        class SplatArity
+          def pair(a, b) = [a, b]
+        end
+        obj = SplatArity.new
+        empty = [:pair, 1, 2, 3, 4, 5, 6]
+        empty.pop until empty.empty?
+        calls = [[:pair, 1, 2], [:pair, 1], [:pair, 1, 2, 3], [], empty]
+        result = []
+        i = 0
+        while i < 100
+          begin
+            result << obj.send(*calls[i % calls.length])
+          rescue ArgumentError
+            result << :arity
+          end
+          i += 1
+        end
+        result.last(5)
+        "##,
+    );
+}
+
+/// The direct copy is chosen by the callee's own flags, so it runs for a
+/// native method and an attribute accessor as it does for a Ruby one.
+#[test]
+fn send_splat_to_native_and_attribute_callees() {
+    run_test(
+        r##"
+        class SplatNative
+          attr_accessor :x
+          def initialize = @a = 7
+        end
+        obj = SplatNative.new
+        calls = [[:instance_variable_get, :@a], [:x=, :v], [:x],
+                 [:instance_variable_set, :@a, 8], [:respond_to?, :x]]
+        result = []
+        i = 0
+        while i < 100
+          result << obj.send(*calls[i % calls.length])
+          result << [1].send(*[:push, :a, :b])
+          i += 1
+        end
+        result.last(10)
+        "##,
+    );
+}
+
+/// A name that is neither a Symbol nor a String is converted with
+/// `to_str`, which is Ruby code and here rewrites the splatted Array. The
+/// arguments were taken out of the Array when it was splatted, so the
+/// call still sees the ones it was written with, and the caller's Array
+/// is the rewritten one. The JIT read the Array again after the
+/// conversion and passed the new elements.
+#[test]
+fn send_splat_name_conversion_rewrites_the_array() {
+    run_test(
+        r##"
+        class SplatCoerce
+          def initialize(ary) = @ary = ary
+          def to_str
+            @ary.clear
+            @ary.push(:inc, 41)
+            "inc"
+          end
+        end
+        class SplatCoerceTarget
+          def inc(x) = x + 1
+        end
+        obj = SplatCoerceTarget.new
+        result = []
+        i = 0
+        while i < 100
+          ary = []
+          ary.push(SplatCoerce.new(ary), 1)
+          result << obj.send(*ary)
+          result << ary
+          result << obj.send(*[:inc, i])
+          i += 1
+        end
+        result.last(6)
+        "##,
+    );
+}
