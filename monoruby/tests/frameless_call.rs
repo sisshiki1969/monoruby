@@ -2248,3 +2248,33 @@ fn frameless_callee_under_callers_version_guards() {
         "#,
     );
 }
+
+#[test]
+fn frameless_multiple_assignment_from_an_array() {
+    // A short multiple assignment in a frameless body copies an Array in
+    // place and deopts on anything else; a site that keeps deopting goes
+    // back to the helper (which calls `to_ary`, pads with nil) on its
+    // recompile.
+    run_test(
+        r##"
+        class P
+          attr_reader :a, :b, :lut
+          def initialize
+            @lut = [[1, 2], [3, 4, 5]]
+          end
+          def m(i)
+            @a, @b, = @lut[i]
+          end
+          def run(i) = m(i)
+        end
+        p = P.new
+        r = []
+        30.times { |k| p.run(k % 2); r << [p.a, p.b] }
+        o = Object.new
+        def o.to_ary = [7, 8]
+        p.lut << [9] << nil << o << 5 << []
+        40.times { |k| p.run(k % 7); r << [p.a, p.b] }
+        r
+        "##,
+    );
+}

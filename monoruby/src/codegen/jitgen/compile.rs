@@ -1300,6 +1300,25 @@ impl<'a> JitContext<'a> {
                     return Ok(CompileResult::Continue);
                 }
                 state.flush_gp(ir);
+                // A frameless body may not call the helper, which can
+                // dispatch `#to_ary` and raise: it copies an `Array` long
+                // enough in place and deopts on anything else. A site that
+                // keeps deopting is stamped and takes the helper from its
+                // recompile on (`RecompileReason::ImpureHelper`).
+                if rest_pos.is_none() && (1..=8).contains(&len) && self.wants_pure_helper(state) {
+                    state.load(ir, src, GP::Rdx);
+                    let deopt = match self.recv_miss_recompile_target() {
+                        Some(target) => {
+                            ir.new_recompile_deopt(state, RecompileReason::ImpureHelper, target)
+                        }
+                        None => ir.new_deopt(state),
+                    };
+                    for reg in dst.0..dst.0 + len {
+                        state.def_S(SlotId(reg));
+                    }
+                    ir.expand_array_guarded(dst, len, deopt);
+                    return Ok(CompileResult::Continue);
+                }
                 // `expand_array` may dispatch `#to_ary` and raise, so guard it.
                 state.load(ir, src, GP::Rdx);
                 let error = ir.new_error(state);

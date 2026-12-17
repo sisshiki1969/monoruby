@@ -184,6 +184,7 @@ impl Codegen {
             | AsmInst::ConcatRegexp { .. }
             | AsmInst::CheckKwRest(..)
             | AsmInst::ExpandArray { .. }
+            | AsmInst::ExpandArrayGuarded { .. }
             | AsmInst::OptEqCmp { .. }
             | AsmInst::CFunc_F_F { .. }
             | AsmInst::CFunc_FF_F { .. }
@@ -3058,6 +3059,25 @@ impl Codegen {
         if let Some(exit) = fast {
             self.jit.bind_label(exit);
         }
+    }
+
+    ///
+    /// `AsmInst::ExpandArrayGuarded`: the fast path below alone, its slow
+    /// side leaving through *deopt*.
+    ///
+    pub(in crate::codegen::jitgen) fn emit_expand_array_guarded(
+        &mut self,
+        dst: SlotId,
+        len: usize,
+        deopt: &DestLabel,
+    ) {
+        let exit = self
+            .expand_array_fast_path(dst, len, None)
+            .expect("a guarded expansion is one the fast path covers");
+        monoasm! { &mut self.jit,
+            jmp deopt;
+        }
+        self.jit.bind_label(exit);
     }
 
     ///

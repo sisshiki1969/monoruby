@@ -4553,6 +4553,24 @@ impl Codegen {
     /// x22-conv(dst). aarch64 C-args: x0=vm, x1=globals, x2=src, x3=&dst,
     /// x4=len, x5=rest (rest = rest_pos+1, or 0 for none). May dispatch
     /// `#to_ary` and raise — the caller emits a `HandleError` after this.
+    ///
+    /// `AsmInst::ExpandArrayGuarded`: the fast path below alone, its slow
+    /// side leaving through *deopt*.
+    ///
+    pub(in crate::codegen::jitgen) fn emit_expand_array_guarded(
+        &mut self,
+        dst: SlotId,
+        len: usize,
+        deopt: &DestLabel,
+    ) {
+        let off = dst.0 as u32 * 8 + LFP_SELF as u32;
+        let exit = self
+            .expand_array_fast_path(off, len, None)
+            .expect("a guarded expansion is one the fast path covers");
+        self.jit.b_label(deopt);
+        self.jit.bind_label(exit);
+    }
+
     pub(in crate::codegen::jitgen) fn emit_expand_array(
         &mut self,
         dst: SlotId,
