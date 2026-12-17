@@ -2993,6 +2993,11 @@ impl<'a> JitContext<'a> {
         // The buffer is live here, so `self`'s table exists and the call
         // can hand it over (`AsmInfo::entry_ivar_base`).
         self.pending_entry_ivar_base = frameless && ir.self_ivar_base_live();
+        self.pending_entry_guards = if frameless {
+            state.version_guards()
+        } else {
+            [false; 3]
+        };
         let compiled = self.compile_specialized_func(
             state,
             iseq,
@@ -3468,6 +3473,8 @@ impl<'a> JitContext<'a> {
         frame.asm_info.self_is_callers = frameless && same_self;
         let entry_ivar_base = std::mem::take(&mut self.pending_entry_ivar_base);
         frame.asm_info.entry_ivar_base = frameless && same_self && entry_ivar_base;
+        let entry_guards = std::mem::take(&mut self.pending_entry_guards);
+        frame.asm_info.entry_guards = if frameless { entry_guards } else { [false; 3] };
         if same_self {
             frame.set_same_self();
         } else if outer.is_some() && !bmethod {

@@ -2203,3 +2203,48 @@ fn strscan_match_takes_an_integer_position() {
     );
     assert_eq!(v.try_fixnum(), Some(3));
 }
+
+// A frameless callee starts from the version guards its call site holds
+// (`AsmInfo::entry_guards`), so it checks neither the class nor the
+// constant version again. A redefinition or a constant assignment that
+// runs between two calls must still reach the callee's inlined code.
+#[test]
+fn frameless_callee_under_callers_version_guards() {
+    run_test_with_prelude(
+        r#"
+        # the test harness runs this more than once: start from the
+        # original definitions each time
+        G.class_eval { def leaf(x) = x + 1 }
+        Object.send(:remove_const, :K)
+        Object.const_set(:K, 3)
+        o = G.new
+        res = []
+        60.times do |i|
+          res << o.run(i)
+          if i == 30
+            G.class_eval { def leaf(x) = x * 100 }
+          end
+          if i == 45
+            Object.send(:remove_const, :K)
+            Object.const_set(:K, 7)
+          end
+        end
+        res
+        "#,
+        r#"
+        K = 3
+        class G
+          def initialize
+            @v = 1
+          end
+          def leaf(x) = x + 1
+          def mid(x) = leaf(x) + K + @v
+          def run(i)
+            a = mid(i)
+            b = mid(a)
+            [a, b]
+          end
+        end
+        "#,
+    );
+}
