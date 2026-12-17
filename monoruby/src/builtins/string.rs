@@ -1806,7 +1806,15 @@ fn index_assign(
     arg1: Value,
     arg2: Option<Value>,
 ) -> Result<Value> {
-    lfp.self_val().ensure_string_mutable(vm, globals)?;
+    // A frozen receiver is refused where `rb_str_update` refuses it
+    // (`str_modify_keep_cr`): once the index, the replacement and their
+    // encodings have been accepted, so that `"abc".freeze[9] = "x"` is the
+    // IndexError and `"abc".freeze[0] = 1` the TypeError. The check sits
+    // at each store below (`replace_byte_range`, and the write-back of the
+    // `&str` path). The chilled-String warning stays here: it may run
+    // Ruby (`Warning.warn`), which nothing past the conversion of the
+    // replacement may do.
+    lfp.self_val().warn_chilled_mutation(vm, globals)?;
     // The replacement String's encoding must be compatible with the
     // receiver before any of the index-resolution work runs. CRuby
     // raises `Encoding::CompatibilityError` here, ahead of the
@@ -2009,6 +2017,7 @@ fn index_assign(
             lhs.replace_range(byte_start..byte_end, &subst);
         }
     }
+    self_.ensure_not_frozen(&globals.store)?;
     *lfp.self_val().as_rstring_inner_mut() =
         RStringInner::from_encoding_scanned(lhs.as_bytes(), result_enc);
     Ok(arg_val)
@@ -2099,6 +2108,32 @@ fn locate_regex_match(
         MatchOrigin::Regexp(re.as_val()),
     );
     let total = spans.len();
+    // The capture may be named (a String or a Symbol), as in `String#[]`
+    // and `slice!`; `rb_str_subpat_set` resolves the name against the
+    // match it just made (`rb_reg_backref_number`), so an unknown name
+    // is reported only when the pattern matched.
+    let name = nth_arg.and_then(|nth| match nth.is_rstring_inner() {
+        Some(name) => Some(name.as_bytes().to_vec()),
+        None => nth
+            .try_symbol()
+            .map(|sym| sym.with_ident_name(|name, _| name.as_bytes().to_vec())),
+    });
+    if let Some(name) = name {
+        let members = re.get_group_members(&name);
+        if members.is_empty() {
+            return Err(MonorubyErr::indexerr(format!(
+                "undefined group name reference: {}",
+                String::from_utf8_lossy(&name)
+            )));
+        }
+        // The rightmost matched group sharing the name; when none took
+        // part in the match, the last of them is the one reported.
+        return members
+            .iter()
+            .rev()
+            .find_map(|&idx| spans.get(idx as usize).copied().flatten())
+            .ok_or_else(|| group_not_matched(*members.last().unwrap() as usize));
+    }
     let n = match nth_arg {
         Some(nth) => nth.num2long(vm, globals)?,
         None => 0,
@@ -2122,10 +2157,19 @@ fn locate_regex_match(
     }
     match spans[idx] {
         Some(span) => Ok(span),
-        None => Err(MonorubyErr::indexerr("regexp group not matched")),
+        None => Err(group_not_matched(idx)),
     }
 }
 
+/// `rb_str_subpat_set`'s IndexError for a group that exists and took no
+/// part in the match.
+fn group_not_matched(group: usize) -> MonorubyErr {
+    MonorubyErr::indexerr(format!("regexp group {group} not matched"))
+}
+
+/// Splice *subst* over `start..end` of *self_val*, which must not be
+/// frozen: the check is here, at the store, for the callers that settle
+/// where the store goes first (`String#[]=`).
 fn replace_byte_range(
     globals: &Globals,
     mut self_val: Value,
@@ -2133,6 +2177,7 @@ fn replace_byte_range(
     end: usize,
     subst: &RStringInner,
 ) -> Result<()> {
+    self_val.ensure_not_frozen(&globals.store)?;
     let inner = self_val.as_rstring_inner_mut();
     inner.bytesplice_with(start, end - start, subst, &globals.store)
 }
@@ -8392,7 +8437,10 @@ fn setbyte(
     arg0: Value,
     arg1: Value,
 ) -> Result<Value> {
-    lfp.self_val().ensure_string_mutable(vm, globals)?;
+    // The frozen check comes after the arguments and the index are
+    // accepted, as in `rb_str_setbyte` (`str_independent` is its last
+    // step before the store).
+    lfp.self_val().warn_chilled_mutation(vm, globals)?;
     let mut self_ = lfp.self_val();
     // Both arguments are converted before the length is read — the
     // index, then the value, as `rb_str_setbyte` converts them — and
@@ -8404,6 +8452,7 @@ fn setbyte(
     if idx < 0 || idx >= len {
         return Err(MonorubyErr::indexerr(format!("index {pos} out of string")));
     }
+    self_.ensure_not_frozen(&globals.store)?;
     self_
         .as_rstring_inner_mut()
         .set_byte(idx as usize, byte_val as u8);
@@ -8644,7 +8693,10 @@ fn byteslice(
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/bytesplice.html]
 #[monoruby_builtin]
 fn bytesplice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    lfp.self_val().ensure_string_mutable(vm, globals)?;
+    // The frozen check comes where `rb_str_bytesplice` has its
+    // `str_modify_keep_cr`: after both spans are checked, ahead of the
+    // encoding negotiation.
+    lfp.self_val().warn_chilled_mutation(vm, globals)?;
     let arg_count = if lfp.try_arg(4).is_some() {
         5
     } else if lfp.try_arg(3).is_some() {
@@ -8857,6 +8909,7 @@ fn bytesplice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
         str_enc
     };
     let repl_inner = RStringInner::from_encoding_scanned(replacement, repl_enc);
+    self_.ensure_not_frozen(&globals.store)?;
     self_
         .as_rstring_inner_mut()
         .bytesplice_with(start, splice_len, &repl_inner, &globals.store)?;
