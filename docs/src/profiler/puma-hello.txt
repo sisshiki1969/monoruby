@@ -5,11 +5,11 @@
 sampled run: 5.182 s wall, 5.251 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs (waits are below)
 
 where the time went
-  # Every sample is in exactly one tier: the runtime phase its thread was in
+  # Every sample is in exactly one category: the runtime phase its thread was in
   # (GC, JIT compile, parse / bytecodegen, malloc / free, the profiler), else
   # where its PC was (a JIT unit's code, the VM's code, other JIT memory, or
   # Rust / libc code).
-  tier                                 samples       %
+  category                             samples       %
   JIT code                                 265    5.4%
   VM interpreter                           104    2.1%
   JIT stubs / invokers / wrappers          101    2.1%
@@ -25,7 +25,7 @@ methods by self time (top 30)
   #   builtins, runtime and GC working for it. A native method (Array#sort) is
   #   a frame of its own.
   # total: samples with the method anywhere on the Ruby stack.
-  # jit .. prof: self by tier (JIT code, VM, JIT stubs, builtins / runtime, GC,
+  # jit .. prof: self by category (JIT code, VM, JIT stubs, builtins / runtime, GC,
   #   JIT compile, parse, malloc / free, the profiler).
   # A frameless-inlined callee has no frame: it counts as the method it was inlined into (MONORUBY_PROF_INLINE=1 tells them apart).
      self      %   total      %    jit    vm  stub native    gc  comp parse mallc  prof  method
@@ -134,8 +134,8 @@ JIT units by samples in their code (top 30)
 
 native functions by self samples (top 30)
   # Samples outside generated code, by the Rust / C function the PC was in
-  # (not its callers), with the tier the sample was counted in.
-     self      %  [tier] function
+  # (not its callers), with the category the sample was counted in.
+     self      %  [category] function
       754  15.3%  [native] setsockopt_syscall
       329   6.7%  [native] syscall
       264   5.4%  [native] __GI___libc_write
@@ -308,7 +308,7 @@ heap at exit
 
 threads
   # Each OS thread that ran Ruby: #0 is the main thread, then the Ruby threads
-  # in the order they started. samples / jit .. other: its CPU samples, by tier
+  # in the order they started. samples / jit .. other: its CPU samples, by category
   # (native = stubs + builtins / runtime; other = parse, malloc, profiler, no
   # Ruby frame). objects: exact; malloc: estimated calls (-: not profiled).
   # from / to: ms from the start of sampling; "exit": still running at exit.

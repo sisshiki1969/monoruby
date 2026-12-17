@@ -160,13 +160,13 @@ tbody tr.click { cursor: pointer; }
   <section class="card" id="tl-card" hidden>
     <div class="row">
       <h2>Time line</h2>
-      <span class="muted" id="tl-hint">Share of each bucket's CPU samples by tier. Drag to look at a part of the run; everything below follows. Click a tier in the legend to pick it out.</span>
+      <span class="muted" id="tl-hint">Share of each bucket's CPU samples by category. Drag to look at a part of the run; everything below follows. Click a category in the legend to pick it out.</span>
       <span class="grow"></span>
       <span id="tl-range" class="mono"></span>
       <button id="tl-reset" hidden>Whole run</button>
     </div>
     <div class="legend" id="tl-legend"></div>
-    <canvas id="tl" height="150" tabindex="0" aria-label="Time line of CPU samples by tier"></canvas>
+    <canvas id="tl" height="150" tabindex="0" aria-label="Time line of CPU samples by category"></canvas>
   </section>
   <nav class="tabs" id="tabs" role="tablist"></nav>
   <main id="view"></main>
@@ -361,7 +361,7 @@ function frameSub(k) {
   switch (kkind(k)) {
     case K.RUBY: return D.funcs[id][1] || "native method";
     case K.INLINED: return (D.funcs[id][1] || "native method") + " · inlined without a frame";
-    case K.TIER: return "tier: where the PC was, or the runtime phase";
+    case K.TIER: return "category: where the PC was, or the runtime phase";
     case K.SYM: return "Rust / C function the PC was in";
     case K.SITE: return "Rust / C function that asked for the memory";
     case K.CLASS: return "class of the allocated object";
@@ -532,7 +532,7 @@ function mixBar(tiers) {
   }
   box.setAttribute("aria-label", parts.map((p) => p[2] + " " + p[1]).join(", "));
   box.addEventListener("pointermove", (ev) => showTip(ev, (t) => {
-    t.append(el("div", { class: "h", text: "Self time by tier" }));
+    t.append(el("div", { class: "h", text: "Self time by category" }));
     tipRows(t, parts);
   }));
   box.addEventListener("pointerleave", hideTip);
@@ -708,7 +708,7 @@ function initTimeline() {
       for (let i = 0; i < NT; i++) {
         if (s.tiers[b][i] && (tl.only < 0 || i === tl.only)) rows.push([tierColor(i), fmtPct(s.tiers[b][i], total), D.tiers[i][1]]);
       }
-      if (tl.only >= 0 && total > s.tiers[b][tl.only]) rows.push([css("--tier-dim"), fmtPct(total - s.tiers[b][tl.only], total), "other tiers"]);
+      if (tl.only >= 0 && total > s.tiers[b][tl.only]) rows.push([css("--tier-dim"), fmtPct(total - s.tiers[b][tl.only], total), "other categories"]);
       for (const e of s.extra) rows.push([null, e.fmt(e.data[b]), e.label === "objects" ? "objects allocated" : "malloc'ed"]);
       tipRows(t, rows);
     });
@@ -772,9 +772,9 @@ function viewOverview(root) {
     const rows = [];
     for (let i = 0; i < NT; i++) if (t[i]) rows.push({ t: i, n: t[i] });
     grid.append(card("Where the time went",
-      "Every sample is in exactly one tier: the runtime phase its thread was in (GC, JIT compile, parse, malloc, the profiler), else where its PC was." + rangeNote(),
+      "Every sample is in exactly one category: the runtime phase its thread was in (GC, JIT compile, parse, malloc, the profiler), else where its PC was." + rangeNote(),
       makeTable("tiers", [
-        { label: "Tier", get: (r) => D.tiers[r.t][1], cell: (r) => el("td", null, el("i", { class: "sw", style: "margin-right:6px;background:var(--t" + r.t + ")" }), D.tiers[r.t][1]) },
+        { label: "Category", get: (r) => D.tiers[r.t][1], cell: (r) => el("td", null, el("i", { class: "sw", style: "margin-right:6px;background:var(--t" + r.t + ")" }), D.tiers[r.t][1]) },
         { label: "Samples", num: true, get: (r) => r.n, fmt: fmtInt },
         { label: "Time", num: true, get: (r) => r.n, fmt: (n) => fmtMs(n * MS_PER_SAMPLE) },
         { label: "%", num: true, get: (r) => r.n, fmt: (n) => fmtPct(n, total), bar: { max, color: (r) => "var(--t" + r.t + ")" } },
@@ -786,7 +786,7 @@ function viewOverview(root) {
       makeTable("hot", [
         { label: "Method", get: (r) => funcLabel(r.f), cell: (r) => funcNode(r.f) },
         { label: "Self", num: true, get: (r) => r.self, fmt: (n) => fmtPct(n, ms.all), bar: { max: top.length ? top[0].self : 0 } },
-        { label: "By tier", cell: (r) => el("td", null, mixBar(r.tiers)) },
+        { label: "By category", cell: (r) => el("td", null, mixBar(r.tiers)) },
       ], top, { sort: 1, onRow: (r) => { state.methods.selected = r.f; state.metric = "cpu"; go("methods"); } })));
   }
   if (D.objects) {
@@ -1037,7 +1037,7 @@ function viewFlame(root) {
   });
   canvas.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { state.flame.zoom = null; redraw(); } });
   const caption = (m.profile === "cpu"
-    ? "Each sample's Ruby stack, then the tier it was counted in and, outside generated code, the function the PC was in."
+    ? "Each sample's Ruby stack, then the category it was counted in and, outside generated code, the function the PC was in."
     : m.profile === "alloc"
       ? "The Ruby stack of one object allocation in " + D.objects.every + ", then the object's class. Counts are scaled up."
       : "The Ruby stack of one malloc in " + D.mallocTotals.every + ", then the Rust function that asked for the memory. Counts are scaled up.")
@@ -1097,7 +1097,7 @@ function viewMethods(root) {
     { label: "Total", num: true, get: (r) => r.total, fmt: m.fmt, title: "the method is anywhere on the Ruby stack" },
     { label: "%", num: true, get: (r) => r.total, fmt: (n) => fmtPct(n, st.all), bar: { max: maxTotal, color: () => "var(--muted)" } },
   ];
-  if (m.profile === "cpu") cols.push({ label: "Self by tier", cell: (r) => el("td", null, r.tiers ? mixBar(r.tiers) : null) });
+  if (m.profile === "cpu") cols.push({ label: "Self by category", cell: (r) => el("td", null, r.tiers ? mixBar(r.tiers) : null) });
   const drawDetail = () => {
     const f = state.methods.selected;
     right.replaceChildren();
@@ -1129,7 +1129,7 @@ function viewMethods(root) {
     mini("callers", "Callers", "The frame below it on the stack, as a share of its total.", rel.callers, "Caller");
     mini("callees", "Callees", "The frame above it on the stack, as a share of its total.", rel.callees, "Callee");
     mini("leaves", m.profile === "cpu" ? "Where its self time went" : m.profile === "alloc" ? "What it allocated" : "Who asked for the memory",
-      m.profile === "cpu" ? "The tier, or the Rust / C function the PC was in, while it was the newest Ruby frame, as a share of its self time."
+      m.profile === "cpu" ? "The category, or the Rust / C function the PC was in, while it was the newest Ruby frame, as a share of its self time."
         : m.profile === "alloc" ? "Classes of the objects allocated while it was the newest Ruby frame."
           : "Rust call sites while it was the newest Ruby frame.", rel.leaves, m.profile === "alloc" ? "Class" : "Function", row.self);
   };
@@ -1170,10 +1170,10 @@ function viewNative(root) {
   const rows = [...by].map(([k, n]) => { const [t, s] = k.split("|").map(Number); return { t, s, n }; });
   const max = Math.max(0, ...rows.map((r) => r.n));
   root.append(card("Native functions by self samples",
-    "Samples outside generated code, by the Rust / C function the PC was in (not its callers), with the tier the sample was counted in." + rangeNote(),
+    "Samples outside generated code, by the Rust / C function the PC was in (not its callers), with the category the sample was counted in." + rangeNote(),
     makeTable("native", [
       { label: "Function", get: (r) => D.syms[r.s], cell: (r) => el("td", { class: "name mono", text: D.syms[r.s] }) },
-      { label: "Tier", get: (r) => D.tiers[r.t][1], cell: (r) => el("td", null, el("i", { class: "sw", style: "margin-right:6px;background:var(--t" + r.t + ")" }), D.tiers[r.t][1]) },
+      { label: "Category", get: (r) => D.tiers[r.t][1], cell: (r) => el("td", null, el("i", { class: "sw", style: "margin-right:6px;background:var(--t" + r.t + ")" }), D.tiers[r.t][1]) },
       { label: "Self", num: true, get: (r) => r.n, fmt: fmtInt },
       { label: "Time", num: true, get: (r) => r.n, fmt: (n) => fmtMs(n * MS_PER_SAMPLE) },
       { label: "%", num: true, get: (r) => r.n, fmt: (n) => fmtPct(n, all), bar: { max, color: (r) => "var(--t" + r.t + ")" } },
@@ -1425,7 +1425,7 @@ function swimlanes(rows) {
     }
   });
   const order = THREADS.map((t) => t[0]);
-  const canvas = el("canvas", { tabindex: "0", "aria-label": "Threads over time, by tier" });
+  const canvas = el("canvas", { tabindex: "0", "aria-label": "Threads over time, by category" });
   const H = order.length * (SW.row + SW.gap) + SW.axis;
   const draw = () => {
     const dpr = window.devicePixelRatio || 1, W = canvas.clientWidth;
@@ -1504,7 +1504,7 @@ function swimlanes(rows) {
   for (const lane of per.values()) for (const b of lane) for (let t = 0; t < NT; t++) tt[t] += b[t];
   for (let t = 0; t < NT; t++) if (tt[t]) legend.append(el("span", null, el("i", { class: "sw", style: "background:var(--t" + t + ")" }), D.tiers[t][1]));
   const c = card("Threads over time",
-    "Each thread's records in each part of the run, by tier: what it was running, and what it waited for. The whole run, whatever part is selected above; click a row to look at that thread only.",
+    "Each thread's records in each part of the run, by category: what it was running, and what it waited for. The whole run, whatever part is selected above; click a row to look at that thread only.",
     legend, el("div", { style: "margin-top:6px" }, canvas));
   requestAnimationFrame(draw);
   swimlanes.redraw = draw;
@@ -1534,7 +1534,7 @@ function viewThreads(root) {
         { label: "Blocked", num: true, get: (r) => waited(r, 1), fmt: fmtMs, title: "in a call without the GVL (a blocking syscall or extension call)" },
         { label: "Parked", num: true, get: (r) => waited(r, 2, 3, 4), fmt: fmtMs, title: "sleep, Queue, Mutex, ConditionVariable, Thread#join, IO" });
     }
-    cols.push({ label: "By tier", cell: (r) => el("td", null, sum(r.tiers) ? mixBar(r.tiers) : null) });
+    cols.push({ label: "By category", cell: (r) => el("td", null, sum(r.tiers) ? mixBar(r.tiers) : null) });
   }
   if (D.objects) cols.push({ label: ranged() ? "Objects (est.)" : "Objects", num: true, get: (r) => r.alloc, fmt: fmtInt });
   if (PROFILES.malloc.on) {

@@ -6,11 +6,11 @@ MONORUBY_PROF_INLINE: frameless-inlined callees are frames of their own (bodies 
 sampled run: 1.223 s wall, 1.215 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
-  # Every sample is in exactly one tier: the runtime phase its thread was in
+  # Every sample is in exactly one category: the runtime phase its thread was in
   # (GC, JIT compile, parse / bytecodegen, malloc / free, the profiler), else
   # where its PC was (a JIT unit's code, the VM's code, other JIT memory, or
   # Rust / libc code).
-  tier                                 samples       %
+  category                             samples       %
   JIT code                                 936   77.2%
   VM interpreter                            12    1.0%
   JIT stubs / invokers / wrappers           13    1.1%
@@ -27,7 +27,7 @@ methods by self time (top 30)
   #   builtins, runtime and GC working for it. A native method (Array#sort) is
   #   a frame of its own.
   # total: samples with the method anywhere on the Ruby stack.
-  # jit .. prof: self by tier (JIT code, VM, JIT stubs, builtins / runtime, GC,
+  # jit .. prof: self by category (JIT code, VM, JIT stubs, builtins / runtime, GC,
   #   JIT compile, parse, malloc / free, the profiler).
   # A frameless-inlined callee counts as a frame of its own (MONORUBY_PROF_INLINE).
      self      %   total      %    jit    vm  stub native    gc  comp parse mallc  prof  method
@@ -172,8 +172,8 @@ frameless-inlined callees by self samples (top 30)
 
 native functions by self samples (top 30)
   # Samples outside generated code, by the Rust / C function the PC was in
-  # (not its callers), with the tier the sample was counted in.
-     self      %  [tier] function
+  # (not its callers), with the category the sample was counted in.
+     self      %  [category] function
        16   1.3%  [malloc] mi_page_free_list_extend
        15   1.2%  [native] monoruby::codegen::runtime::jit_handle_arguments_no_block_for_send_splat
        14   1.2%  [malloc] monoruby::prof::enter_malloc_slow
