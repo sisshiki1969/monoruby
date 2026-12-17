@@ -1672,14 +1672,40 @@ impl<'a> JitContext<'a> {
                 return Ok(CompileResult::Branch(dest_bb));
             }
             TraceIr::CondBr(cond_, disp, opt_, brkind) => {
-                state.flush_gp_keep_pin(ir);
                 // Every arm of the dispatch that produced the operand has
                 // already branched on its own result (`end_arm`): only the
                 // fall-through reaches here.
-                if !(opt_ && self.take_condbr_done(bc_pos)) {
+                let done = opt_ && self.take_condbr_done(bc_pos);
+                // A condition that dies here and sits in a register (an
+                // `if @flag` loads the ivar into one) is tested from the
+                // register: the flush would store it only for the branch
+                // to load it back.
+                let cond_in_rax = !done
+                    && !self.cond_flags_pending()
+                    && cond_ >= self.iseq().get_sp(bc_pos)
+                    && !state.is_truthy(cond_)
+                    && !state.is_falsy(cond_)
+                    && match state.take_dead_gp(cond_) {
+                        Some(reg) => {
+                            ir.reg_move(reg, GP::Rax);
+                            true
+                        }
+                        None => false,
+                    };
+                state.flush_gp_keep_pin(ir);
+                if !done {
                     let dest_bb = self.iseq().get_bb(bc_pos + 1 + disp);
                     let cold = self.cold_side(bc_pos);
-                    if self.emit_cond_branch(state, ir, cond_, bc_pos, dest_bb, brkind, cold) {
+                    if self.emit_cond_branch(
+                        state,
+                        ir,
+                        cond_,
+                        cond_in_rax,
+                        bc_pos,
+                        dest_bb,
+                        brkind,
+                        cold,
+                    ) {
                         return Ok(CompileResult::Branch(dest_bb));
                     }
                 }
@@ -1959,6 +1985,7 @@ impl<'a> JitContext<'a> {
         state: &mut AbstractState,
         ir: &mut AsmIr,
         cond: SlotId,
+        cond_in_rax: bool,
         pos: BcIndex,
         dest_bb: BasicBlockId,
         brkind: BrKind,
@@ -2006,7 +2033,9 @@ impl<'a> JitContext<'a> {
         if state.is_falsy(cond) {
             return brkind == BrKind::BrIfNot;
         }
-        state.load(ir, cond, GP::Rax);
+        if !cond_in_rax {
+            state.load(ir, cond, GP::Rax);
+        }
         // A `NilOr` condition splits on the branch: `NonNil` never holds a
         // falsy type, so the truthy side is exactly the non-nil half and the
         // falsy side is exactly `nil`. State-only — no extra machine code,
