@@ -4820,6 +4820,16 @@ impl<'a> JitContext<'a> {
         }
         let callee_frameless = frame.asm_info.frameless;
         let mut ret_ivar_base = exits.is_none();
+        // When some return path keeps `self`'s ivar buffer in the base
+        // register, the others load it before they return, so that the
+        // caller's continuation starts with it. The frame's entry then
+        // sizes the table (`Preparation`), which those paths may not have
+        // made.
+        // Only a frameless callee on its caller's `self` hands it back.
+        let want_ivar_base = ret_ivar_base
+            && callee_frameless
+            && frame.asm_info.self_is_callers
+            && edges.iter().any(|e| e.ivar_base);
         for ReturnEdge {
             seg,
             chain,
@@ -4915,8 +4925,14 @@ impl<'a> JitContext<'a> {
             } else {
                 inner.load(&mut ir, ret_slot, GP::Rax);
             }
+            let mut ends_with_base = ivar_base && ir.keeps_self_ivar_base_throughout();
+            if want_ivar_base && !ends_with_base && ir.codegen_mode() {
+                ir.self_ivar_base();
+                frame.ivar_heap_accessed = true;
+                ends_with_base = true;
+            }
             ir.push(AsmInst::Ret);
-            ret_ivar_base &= ivar_base && ir.keeps_self_ivar_base_throughout();
+            ret_ivar_base &= ends_with_base;
             frame.outline_bridges.push((ir, seg, bbid));
         }
         frame.ret_ivar_base = ret_ivar_base;

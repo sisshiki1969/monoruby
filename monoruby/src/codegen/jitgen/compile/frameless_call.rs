@@ -944,7 +944,7 @@ impl AbstractState {
         redo: Option<AsmDeopt>,
         reads_header: bool,
         // `SpecializedCompileResult::self_ivar_base`.
-        self_ivar_base: Option<bool>,
+        self_ivar_base: Option<(bool, bool)>,
     ) {
         // Taken when the callee hands the call back: deopt to this very
         // call instruction, with this frame as it stands before the call.
@@ -978,7 +978,7 @@ impl AbstractState {
         let spec = ChainExitSpec::new_with(ir, ir.exit_write_back(self), using_fpr, dst, self.pc());
         // A callee on this frame's `self` starts with its ivar buffer in
         // the base register (`JitContext::traceir_to_asmir_inner`) ...
-        if self_ivar_base.is_some() {
+        if let Some((true, _)) = self_ivar_base {
             ir.self_ivar_base();
         }
         ir.push(AsmInst::InlineCall {
@@ -990,7 +990,7 @@ impl AbstractState {
             block_handler: block_handler(store, callid),
         });
         // ... and gives it back when every return keeps it.
-        if self_ivar_base == Some(true) {
+        if let Some((_, true)) = self_ivar_base {
             ir.assume_self_ivar_base();
         }
         // `side_effect_guard` is left alone: the callee's return state

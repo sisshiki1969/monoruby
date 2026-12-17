@@ -537,7 +537,7 @@ fn array_clone(
     state.load(ir, callsite.recv, GP::Rdi);
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
-    ir.inline(move |r#gen, _, _, _| {
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
         r#gen.emit_array_clone(array_clone_extern as *const () as u64)
     });
     ir.fpr_restore(using_fpr);
@@ -585,7 +585,7 @@ fn array_dup_inline(
     state.load(ir, callsite.recv, GP::Rdi);
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
-    ir.inline(move |r#gen, _, _, _| {
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
         r#gen.emit_array_dup(array_dup_extern as *const () as u64)
     });
     ir.fpr_restore(using_fpr);
@@ -1400,7 +1400,7 @@ fn array_concat(
     state.load(ir, args, GP::Rsi);
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
-    ir.inline(move |r#gen, _, _, _| r#gen.emit_array_concat1(ary_concat1 as *const () as u64));
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.emit_array_concat1(ary_concat1 as *const () as u64));
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
     true
@@ -1496,7 +1496,7 @@ fn array_shl(
     state.load(ir, args, GP::Rsi);
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
-    ir.inline(move |r#gen, _, _, _| r#gen.emit_array_shl(ary_shl as *const () as u64, wb));
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.emit_array_shl(ary_shl as *const () as u64, wb));
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
     true
@@ -1556,7 +1556,7 @@ fn array_rotate_(
     }
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
-    ir.inline(move |r#gen, _, _, _| {
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
         r#gen.emit_array_rotate_(ary_rotate_ as *const () as u64, has_arg)
     });
     ir.fpr_restore(using_fpr);
@@ -2178,7 +2178,7 @@ fn array_slice_assign(
     let using_fpr = state.get_using_fpr(ir);
     let helper = set_array_slice_pure as *const () as u64;
     ir.fpr_save(using_fpr);
-    ir.inline(move |r#gen, _, _, _| r#gen.emit_array_slice_assign(helper, len));
+    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.emit_array_slice_assign(helper, len));
     ir.fpr_restore(using_fpr);
     ctx.pure_helper_exit(state, ir);
     true

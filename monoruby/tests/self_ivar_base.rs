@@ -336,3 +336,54 @@ fn self_ivar_base_handover_with_integer_ops() {
         HANDOVER_PRELUDE,
     );
 }
+
+// A block or a caller's continuation reached both from a path that holds
+// the buffer (a same-`self` callee made the table) and from one that does
+// not (no table yet): the other path loads it, so the frame's entry has
+// to make the table.
+const JOIN_PRELUDE: &str = r#"
+class J
+  def initialize
+    @x = 0
+  end
+  def set_far
+    @f1 = 1; @f2 = 2; @f3 = 3; @f4 = 4; @f5 = 5; @f6 = 6; @f7 = 7
+  end
+  def get_far = @f7
+  def run(f)
+    set_far if f
+    get_far
+  end
+  def pick(f)
+    if f
+      @f7
+    else
+      @x
+    end
+  end
+  def after(f)
+    v = pick(f)
+    [v, get_far]
+  end
+end
+"#;
+
+#[test]
+fn self_ivar_base_loaded_on_the_other_way_in() {
+    run_test_with_prelude(
+        r#"
+        # Made before the class has seen its spilled ivars: no table.
+        objs = Array.new(150) { J.new }
+        res = []
+        50.times do |i|
+          res << objs[i].run(i % 3 == 0)
+          res << objs[50 + i].after(i.odd?)
+          j = objs[100 + i]
+          j.set_far
+          res << j.after(i % 5 == 0)
+        end
+        res
+        "#,
+        JOIN_PRELUDE,
+    );
+}
