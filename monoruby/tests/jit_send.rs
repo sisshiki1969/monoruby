@@ -196,3 +196,65 @@ fn send_splat_checks_length_before_copying() {
         "##,
     );
 }
+
+/// The direct copy is chosen by the callee's own flags, so it runs for a
+/// native method and an attribute accessor as it does for a Ruby one.
+#[test]
+fn send_splat_to_native_and_attribute_callees() {
+    run_test(
+        r##"
+        class SplatNative
+          attr_accessor :x
+          def initialize = @a = 7
+        end
+        obj = SplatNative.new
+        calls = [[:instance_variable_get, :@a], [:x=, :v], [:x],
+                 [:instance_variable_set, :@a, 8], [:respond_to?, :x]]
+        result = []
+        i = 0
+        while i < 100
+          result << obj.send(*calls[i % calls.length])
+          result << [1].send(*[:push, :a, :b])
+          i += 1
+        end
+        result.last(10)
+        "##,
+    );
+}
+
+/// A name that is neither a Symbol nor a String is converted with
+/// `to_str`, which is Ruby code and here rewrites the splatted Array. The
+/// arguments were taken out of the Array when it was splatted, so the
+/// call still sees the ones it was written with, and the caller's Array
+/// is the rewritten one. The JIT read the Array again after the
+/// conversion and passed the new elements.
+#[test]
+fn send_splat_name_conversion_rewrites_the_array() {
+    run_test(
+        r##"
+        class SplatCoerce
+          def initialize(ary) = @ary = ary
+          def to_str
+            @ary.clear
+            @ary.push(:inc, 41)
+            "inc"
+          end
+        end
+        class SplatCoerceTarget
+          def inc(x) = x + 1
+        end
+        obj = SplatCoerceTarget.new
+        result = []
+        i = 0
+        while i < 100
+          ary = []
+          ary.push(SplatCoerce.new(ary), 1)
+          result << obj.send(*ary)
+          result << ary
+          result << obj.send(*[:inc, i])
+          i += 1
+        end
+        result.last(6)
+        "##,
+    );
+}

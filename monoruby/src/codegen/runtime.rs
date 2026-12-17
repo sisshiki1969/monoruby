@@ -2464,9 +2464,24 @@ pub(crate) extern "C" fn object_send_name(
     globals: &mut Globals,
     name: Value,
     callid: CallSiteId,
-    lfp: Lfp,
+    mut lfp: Lfp,
 ) -> Option<IdentId> {
     use crate::builtins::CheckedName;
+    // A name that is neither a Symbol nor a String is converted by its own
+    // `to_str`: Ruby code, which may rewrite the Array of `send(*ary)`. The
+    // arguments are read out of the splat slot after this returns, and
+    // they are the Array's elements at the call, so leave a copy there
+    // for that read. The slot is the call's own temporary.
+    if name.is_rstring_inner().is_none() && name.try_symbol().is_none() {
+        let cs = &globals.store[callid];
+        if cs.object_send_single_splat()
+            && let Some(ary) = lfp.register(cs.args).and_then(|v| v.try_array_ty())
+        {
+            let copy = Value::array_from_vec(ary.to_vec());
+            // SAFETY: the slot is a live register of the calling frame.
+            unsafe { lfp.set_register(cs.args, Some(copy)) };
+        }
+    }
     let name = match crate::builtins::checked_name(vm, globals, name) {
         Ok(CheckedName::Id(id)) => return Some(id),
         Ok(CheckedName::Unknown(name)) => name,
