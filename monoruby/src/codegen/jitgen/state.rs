@@ -1605,6 +1605,16 @@ impl AbstractFrame {
     /// the next block): the residents go home, the loop pin stays — and is
     /// refilled from a holder of its slot when stale, so that the edge
     /// into the next block of the loop needs no reload.
+    /// The register holding `slot`, a temporary that is dead past the
+    /// instruction being compiled (at or above its stack top), with the
+    /// holder dropped: the caller reads the value from the register ahead
+    /// of the block-boundary flush, which then does not store it.
+    pub(crate) fn take_dead_gp(&mut self, slot: SlotId) -> Option<GP> {
+        let reg = self.gp_regfile.holder_reg_of(slot)?;
+        self.gp_regfile.invalidate(slot);
+        Some(reg)
+    }
+
     pub(crate) fn flush_gp_keep_pin(&mut self, ir: &mut AsmIr) {
         if self.gp_regfile.is_empty() {
             return;
