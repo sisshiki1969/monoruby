@@ -73,21 +73,21 @@ Things to try in it:
   of the samples, and JIT code under half instead of three quarters. A click,
   or *Whole run*, clears the selection.
 - **Click *JIT compile* in the legend above the time line.** The other
-  tiers turn gray and the compiler's share stands on the baseline, so the
+  categories turn gray and the compiler's share stands on the baseline, so the
   bursts of compiling are easy to find: most of them in the first 230 ms,
   a tall one at about 740 ms, and one at the very end. A second click
-  brings the other tiers back.
+  brings the other categories back.
 - **[Flame graph](profiler/optcarrot.html#flame).** Ruby frames are neutral;
-  the colored frame under each stack is the tier the sample was counted in.
+  the colored frame under each stack is the category the sample was counted in.
   `Optcarrot::PPU#render_pixel` is in italics and marked `[inlined]`: the JIT
   compiled it into `main_loop`'s block without a frame, and
   `MONORUBY_PROF_INLINE=1` shows it as a frame anyway. Switch the selector
   from *CPU time* to *Objects allocated* or *malloc bytes*, or switch to
   **Callers** to turn the graph over and see who is responsible for the `[GC]`
-  tier.
+  category.
 - **[Methods](profiler/optcarrot.html#methods).** Self and total per method,
-  sortable, with the self time's mix of tiers as a bar. Selecting a row shows
-  the method's callers and callees.
+  sortable, with the self time's mix of categories as a bar. Selecting a row
+  shows the method's callers and callees.
 - **[JIT](profiler/optcarrot.html#jit).** Every compilation unit with its
   samples, code size and compile time, and the methods compiled more than
   once.
@@ -122,7 +122,7 @@ lines of each table's caption left out):
 sampled run: 2.164 s wall, 2.163 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
-  tier                                 samples       %
+  category                             samples       %
   JIT code                                1364   63.1%
   JIT stubs / invokers / wrappers          119    5.5%
   builtins / runtime (Rust, libc)          624   28.8%
@@ -138,8 +138,8 @@ methods by self time (top 30)
       171   7.9%     171   7.9%      1     0    11    159     0  ...  Kernel#rand (native)
 ```
 
-Every sample is in exactly one tier, and a method's self time is split by
-tier: `Sphere#intersect` spent 659 of its 810 samples in its own compiled
+Every sample is in exactly one category, and a method's self time is split by
+category: `Sphere#intersect` spent 659 of its 810 samples in its own compiled
 code, 62 in the runtime and 16 in the collector, which ran for the vectors
 it allocates. `Kernel#rand` is a native method and a frame of its own.
 
@@ -170,7 +170,7 @@ wrk -t2 -c16 -d5s http://127.0.0.1:9292/
 What it shows:
 
 - **Threads over time** has one lane per thread, colored by what the thread
-  was doing in each part of the run: running (by tier, as in the time line)
+  was doing in each part of the run: running (by category, as in the time line)
   or waiting (by kind). The three workers (`puma srv tp 001` … `003`) and
   the reactor are purple most of the time: *waiting for the GVL*. Each
   worker ran for 1.0–1.2 s of the 5.0 s and waited for the GVL for

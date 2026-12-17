@@ -41,7 +41,7 @@ change; measured with cachegrind it is within ±0.4% Ir of master
 
 The `.folded` files are Brendan Gregg's folded-stack format: feed them to
 `flamegraph.pl`, `inferno-flamegraph` or speedscope. In the CPU stacks the
-last two frames are the tier (`[jit]`, `[vm]`, `[native]`, `[gc]`, …) and,
+last two frames are the category (`[jit]`, `[vm]`, `[native]`, `[gc]`, …) and,
 for samples outside generated code, the native function the PC was in.
 
 ## The viewer (`PREFIX.html`)
@@ -58,46 +58,46 @@ profiles, aobench with `cpu` alone, a puma server with three worker
 threads), are on the documentation site:
 <https://sisshiki1969.github.io/monoruby/docs/profiler.html>.
 
-- **Time line** (when `cpu` is on) — the run cut into up to 300 equal
-  spans of wall time, each drawn as its CPU samples' mix of tiers, with the objects
-  allocated and the bytes `malloc`ed in each below. **Drag over a part of
-  it** and every table and flame graph on the page is recomputed for that
-  part: the warm-up apart from the steady state, one GC burst, the
+- **Time line** (when `cpu` is on) — the run cut into up to 300 equal spans
+  of wall time, each drawn as its CPU samples' mix of categories, with the
+  objects allocated and the bytes `malloc`ed in each below. **Drag over a
+  part of it** and every table and flame graph on the page is recomputed for
+  that part: the warm-up apart from the steady state, one GC burst, the
   stretch where the JIT was compiling. A click, or *Whole run*, clears the
-  selection. **Click a tier in the legend** to pick it out: it moves to
-  the bottom of each bar in its own color, so its share reads off the
-  axis, and the other tiers turn gray; a second click (or Escape) brings
-  them back.
+  selection. **Click a category in the legend** to pick it out: it moves to
+  the bottom of each bar in its own color, so its share reads off the axis,
+  and the other categories turn gray; a second click (or Escape) brings them
+  back.
 - **Thread** (the menu at the top, when more than one thread ran Ruby)
   — look at one thread: the time line and every tab are recomputed for
   its records alone, as for a part of the run.
-- **Overview** — the totals, the tiers, the hottest methods, the most
+- **Overview** — the totals, the categories, the hottest methods, the most
   allocated classes, the collector.
 - **Flame graph** — of CPU time, objects allocated, `malloc` calls or
   `malloc` bytes. Ruby frames are neutral; the colored frame under each
-  stack is what the sample *was*: its tier and, outside generated code,
+  stack is what the sample *was*: its category and, outside generated code,
   the Rust / C function the PC was in (for objects, the class; for
   `malloc`, the Rust call site). A frameless-inlined callee is in italics
   and marked `[inlined]`. Click a frame to zoom into it, type in the box
   to highlight frames by name (and read off their share), and switch to
   **Callers** to turn the graph over: leaves at the top, their callers
-  below — who is responsible for `memmove`, or for the `[GC]` tier.
+  below — who is responsible for `memmove`, or for the `[GC]` category.
 - **Threads** (when more than one thread ran Ruby) — one row per
   thread: its name (`Thread#name` when it ended, else its block's
   location), its OS thread id, the part of the time line it ran in, its
-  CPU samples with their mix of tiers, its objects and `malloc`s, and in
+  CPU samples with their mix of categories, its objects and `malloc`s, and in
   the wall-clock mode how long it ran, waited for the GVL, was blocked in
   a call without it and was parked. Above the table, **Threads over
   time** draws one lane per thread across the run, each bucket colored by
-  what the thread was doing: running (by tier) or waiting (by kind). Click
+  what the thread was doing: running (by category) or waiting (by kind). Click
   a row or a lane to pick the thread out (the same as the menu). The flame
   graph's **Threads as roots** splits the graph by thread.
 - **Waits** (the button at the top, in the wall-clock mode) — waits are
-  part of the time line, the flame graph and the tables, as tiers of
+  part of the time line, the flame graph and the tables, as categories of
   their own; *hidden* leaves the running samples alone, as a CPU-clock
   profile would show them.
 - **Methods** — self and total per method for the same four measures,
-  sortable, with the self time's mix of tiers as a bar. Selecting a
+  sortable, with the self time's mix of categories as a bar. Selecting a
   method shows its callers, its callees and what its self time (or its
   allocations) consisted of; *Show in flame graph* highlights it there.
 - **Native functions**, **JIT** (every compilation unit with its samples,
@@ -133,7 +133,7 @@ heads. `grep -v '^  #'` drops the captions.
 
 ### `cpu`
 
-- **where the time went** — every sample put in one tier, in this order
+- **where the time went** — every sample put in one category, in this order
   of precedence: the runtime *phase* the thread was in (GC, JIT compile,
   parse / bytecodegen, the global allocator, the profiler's own
   bookkeeping), else where the PC was: the VM's code ("VM interpreter"), a
@@ -141,18 +141,18 @@ heads. `grep -v '^  #'` drops the captions.
   invokers / wrappers" — the native-method wrappers live there), or
   outside it ("builtins / runtime": Rust and libc).
 - **methods by self time** — self is the newest Ruby frame (a native
-  method such as `Array#sort` is a frame of its own), split by tier;
+  method such as `Array#sort` is a frame of its own), split by category;
   total is every sample with the method anywhere on the stack.
 - **methods by total time**.
 - **JIT units by samples in their code** — which compiled units the JIT
   time is spent in, with their code size.
 - **native functions by self samples** — the symbol the PC was in, for
-  every sample outside generated code, tagged with its tier.
+  every sample outside generated code, tagged with its category.
 
 ### Threads
 
 When more than one thread ran Ruby, the report ends with a **threads**
-table: per thread, its CPU samples by tier, its objects (exact) and
+table: per thread, its CPU samples by category, its objects (exact) and
 `malloc` calls (estimated), when it ran and its name. Every record carries
 the number of the OS thread it was made on (0 for the main thread, then 1,
 2, … in the order the Ruby threads started; records of threads that never
@@ -187,7 +187,7 @@ and longest) and by method and call site, and `PREFIX.wait.folded` has
 their stacks in microseconds; the report's other CPU tables are the
 running samples alone. In the page's time line, flame graph and methods
 tables, a wait counts as the samples it would have been had the
-thread been sampled (its duration over the interval), in its kind's tier,
+thread been sampled (its duration over the interval), in its kind's category,
 spread over the buckets it spans, so a thread's running and waiting add up
 to its time. The page's *Waits* button takes them out again.
 

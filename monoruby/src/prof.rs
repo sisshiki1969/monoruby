@@ -2867,7 +2867,7 @@ fn threads_report(
         "threads",
         &[
             "Each OS thread that ran Ruby: #0 is the main thread, then the Ruby threads",
-            "in the order they started. samples / jit .. other: its CPU samples, by tier",
+            "in the order they started. samples / jit .. other: its CPU samples, by category",
             "(native = stubs + builtins / runtime; other = parse, malloc, profiler, no",
             "Ruby frame). objects: exact; malloc: estimated calls (-: not profiled).",
             "from / to: ms from the start of sampling; \"exit\": still running at exit.",
@@ -3152,12 +3152,12 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, end: u64, 
             out,
             "where the time went",
             &[
-                "Every sample is in exactly one tier: the runtime phase its thread was in",
+                "Every sample is in exactly one category: the runtime phase its thread was in",
                 "(GC, JIT compile, parse / bytecodegen, malloc / free, the profiler), else",
                 "where its PC was (a JIT unit's code, the VM's code, other JIT memory, or",
                 "Rust / libc code).",
             ],
-            &format!("  {:34} {:>9} {:>7}", "tier", "samples", "%"),
+            &format!("  {:34} {:>9} {:>7}", "category", "samples", "%"),
         );
         for t in TIERS {
             let n = tiers.get(&t).copied().unwrap_or(0);
@@ -3179,7 +3179,7 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, end: u64, 
                 "  builtins, runtime and GC working for it. A native method (Array#sort) is",
                 "  a frame of its own.",
                 "total: samples with the method anywhere on the Ruby stack.",
-                "jit .. prof: self by tier (JIT code, VM, JIT stubs, builtins / runtime, GC,",
+                "jit .. prof: self by category (JIT code, VM, JIT stubs, builtins / runtime, GC,",
                 "  JIT compile, parse, malloc / free, the profiler).",
                 inline_note,
             ],
@@ -3320,9 +3320,9 @@ fn report(globals: &Globals, cfg: &Config, clock: Option<(f64, f64)>, end: u64, 
                 &format!("native functions by self samples (top {})", cfg.top),
                 &[
                     "Samples outside generated code, by the Rust / C function the PC was in",
-                    "(not its callers), with the tier the sample was counted in.",
+                    "(not its callers), with the category the sample was counted in.",
                 ],
-                &format!("  {:>7} {:>6}  [tier] function", "self", "%"),
+                &format!("  {:>7} {:>6}  [category] function", "self", "%"),
             );
             for (n, c) in sorted(&native_by).into_iter().take(cfg.top) {
                 let _ = writeln!(out, "  {:>7} {:>5.1}%  {}", c, pct(c, total), n);
