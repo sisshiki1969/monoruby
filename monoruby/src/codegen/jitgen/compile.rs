@@ -16,6 +16,7 @@ mod index;
 mod loop_analysis;
 mod method_call;
 mod pic;
+mod send_dispatch;
 mod variables;
 
 impl<'a> JitContext<'a> {

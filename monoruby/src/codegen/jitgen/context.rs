@@ -1266,6 +1266,16 @@ pub(crate) struct JitContext<'a> {
     /// gets, for the same reason.
     ///
     in_set_guarded_arm: bool,
+    ///
+    /// Inside an arm of a `send` name dispatch
+    /// (`JitContext::compile_send_name_dispatch`): a dispatch arm that may
+    /// still expand its call frameless. A frameless body needs none of what
+    /// the arm rules out — it asks for no splice landing and spawns no
+    /// branch entry into this frame's CFG, and a body that fails to compile
+    /// rolls back to the ordinary call — and it is compiled as any other
+    /// (`try_frameless_iseq` leaves the arm for it).
+    ///
+    frameless_arm: bool,
 
     ///
     /// Class version at compile time.
@@ -1478,6 +1488,7 @@ impl<'a> JitContext<'a> {
             instr_unfrozen: Vec::new(),
             in_dispatch_arm: false,
             in_set_guarded_arm: false,
+            frameless_arm: false,
             class_version,
             const_version,
             deps: UnitDeps::default(),
@@ -1548,6 +1559,7 @@ impl<'a> JitContext<'a> {
             instr_unfrozen: Vec::new(),
             in_dispatch_arm: false,
             in_set_guarded_arm: false,
+            frameless_arm: false,
             class_version: self.class_version,
             const_version: self.const_version,
             // Only the code generation pass records what the unit assumed.
@@ -1708,9 +1720,48 @@ impl<'a> JitContext<'a> {
     pub(super) fn with_arm<R>(&mut self, set_guarded: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         let saved = std::mem::replace(&mut self.in_dispatch_arm, true);
         let saved_set = std::mem::replace(&mut self.in_set_guarded_arm, set_guarded);
+        let saved_frameless = std::mem::replace(&mut self.frameless_arm, false);
         let r = f(self);
         self.in_dispatch_arm = saved;
         self.in_set_guarded_arm = saved_set;
+        self.frameless_arm = saved_frameless;
+        r
+    }
+
+    ///
+    /// Run *f* inside an arm of a `send` name dispatch: a dispatch arm with
+    /// a proven receiver whose call may still expand frameless (see
+    /// `frameless_arm`).
+    ///
+    pub(super) fn with_frameless_arm<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::replace(&mut self.in_dispatch_arm, true);
+        let saved_set = std::mem::replace(&mut self.in_set_guarded_arm, false);
+        let saved_frameless = std::mem::replace(&mut self.frameless_arm, true);
+        let r = f(self);
+        self.in_dispatch_arm = saved;
+        self.in_set_guarded_arm = saved_set;
+        self.frameless_arm = saved_frameless;
+        r
+    }
+
+    /// May a call in this arm expand frameless? (See `frameless_arm`.)
+    pub(super) fn frameless_allowed_in_arm(&self) -> bool {
+        !self.in_dispatch_arm || self.frameless_arm
+    }
+
+    ///
+    /// Run *f* outside any dispatch arm: the body of a frameless callee
+    /// expanded inside a `send` name-dispatch arm is compiled as any other
+    /// (see `frameless_arm`).
+    ///
+    pub(super) fn outside_arm<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::replace(&mut self.in_dispatch_arm, false);
+        let saved_set = std::mem::replace(&mut self.in_set_guarded_arm, false);
+        let saved_frameless = std::mem::replace(&mut self.frameless_arm, false);
+        let r = f(self);
+        self.in_dispatch_arm = saved;
+        self.in_set_guarded_arm = saved_set;
+        self.frameless_arm = saved_frameless;
         r
     }
 

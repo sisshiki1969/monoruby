@@ -104,6 +104,7 @@ impl Store {
             symbol_twins: Vec::new(),
             send_profile: false,
             send_twins: Vec::new(),
+            send_twin_counts: Vec::new(),
         });
         id
     }
@@ -170,18 +171,48 @@ impl Store {
     /// proven the name itself.
     pub(crate) fn note_symbol_send(&mut self, callid: CallSiteId, name: IdentId) {
         let cs = &mut self.callsite_info[callid.0 as usize];
-        if !cs.send_profile || cs.send_twins.iter().any(|&(n, _)| n == name) {
+        if !cs.send_profile {
             return;
         }
-        if cs.send_twins.len() >= SYMBOL_TWINS_MAX {
-            // Nothing more to learn here: later calls stop at the flag.
-            cs.send_profile = false;
+        if let Some(i) = cs.send_twins.iter().position(|&(n, _)| n == name) {
+            cs.send_twin_counts[i] += 1;
+            if cs.send_twin_counts[i] >= SEND_PROFILE_MAX_COUNT {
+                // Enough to rank the names by: later calls stop at the flag.
+                cs.send_profile = false;
+            }
+            return;
+        }
+        if cs.send_twins.len() >= SEND_TWINS_MAX {
+            // The names seen so far keep counting; a new one is not
+            // learned.
             return;
         }
         let twin = self.new_send_twin(callid, name);
-        self.callsite_info[callid.0 as usize]
+        let cs = &mut self.callsite_info[callid.0 as usize];
+        cs.send_twins.push((name, twin));
+        cs.send_twin_counts.push(1);
+    }
+
+    /// Can this `send` site still learn a name it has not been interpreted
+    /// with? (A JIT name dispatch then leaves such a name to the
+    /// interpreter, to be learned, rather than to the ordinary `send`.)
+    pub(crate) fn send_profile_can_learn(&self, callid: CallSiteId) -> bool {
+        let cs = &self[callid];
+        cs.send_profile && cs.send_twins.len() < SEND_TWINS_MAX
+    }
+
+    /// The names this `send` site has been interpreted with, each with its
+    /// direct-call twin and how often it came, most frequent first.
+    pub(crate) fn send_twins_by_count(&self, callid: CallSiteId) -> Vec<(IdentId, CallSiteId, u32)> {
+        let cs = &self[callid];
+        let mut v: Vec<_> = cs
             .send_twins
-            .push((name, twin));
+            .iter()
+            .zip(cs.send_twin_counts.iter())
+            .map(|(&(n, t), &c)| (n, t, c))
+            .collect();
+        v.sort_by(|a, b| b.2.cmp(&a.2));
+        v
     }
 
     /// The twin of this `send` site for *name*, when the site has been
@@ -670,6 +701,10 @@ pub struct CallSiteInfo {
     /// For such a site: each name it has been interpreted with and the
     /// direct call it amounts to under that name.
     send_twins: Vec<(IdentId, CallSiteId)>,
+    /// How many times the site has been interpreted with each name of
+    /// `send_twins` (same order), for the JIT's name dispatch
+    /// (`JitContext::compile_send_name_dispatch`) to order its arms by.
+    send_twin_counts: Vec<u32>,
 }
 
 ///
@@ -694,6 +729,12 @@ pub(crate) struct SymbolTwin {
 
 /// How many symbols one `yield` site keeps a [`SymbolTwin`] for.
 const SYMBOL_TWINS_MAX: usize = 8;
+
+/// How many names one `send(name, ..)` site keeps a twin for.
+const SEND_TWINS_MAX: usize = 16;
+
+/// A `send` site stops counting once one of its names has come this often.
+const SEND_PROFILE_MAX_COUNT: u32 = 1 << 16;
 
 impl CallSiteInfo {
     /// Positions of splat arguments; empty when the site has none.
