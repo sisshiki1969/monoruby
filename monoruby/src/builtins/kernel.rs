@@ -6049,6 +6049,11 @@ pub(crate) fn send(
     if args.is_empty() {
         return Err(MonorubyErr::argumenterr("no method name given"));
     }
+    if let Some(name) = args[0].try_symbol()
+        && let Some((false, callid)) = crate::codegen::runtime::entered_by(globals, vm.cfp())
+    {
+        globals.store.note_symbol_send(callid, name);
+    }
     let receiver = lfp.self_val();
     // Whether this `send` was itself written as a function call; a
     // caller that cannot be read (`Method#call`, an extension) is

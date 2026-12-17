@@ -258,3 +258,97 @@ fn send_splat_name_conversion_rewrites_the_array() {
         "##,
     );
 }
+
+/// A local constant and two different specializations of the same
+/// parameter must each dispatch under the right name. A later redefinition
+/// invalidates the direct call, including one to a private method.
+#[test]
+fn send_with_a_propagated_name() {
+    run_test(
+        r#"
+        class Propagated
+          private def plus(x) = x + 1
+          def minus(x) = x - 1
+          def invoke(name, x) = __send__(name, x)
+          def local(x)
+            op = :plus
+            send(op, x)
+          end
+          def run
+            i = sum = 0
+            while i < 120
+              sum += local(i) + invoke(:plus, i) + invoke(:minus, i)
+              i += 1
+            end
+            sum
+          end
+        end
+        obj = Propagated.new
+        before = obj.run
+        class Propagated
+          private def plus(x) = x + 42
+        end
+        [before, obj.run, obj.invoke("minus", 8)]
+        "#,
+    );
+}
+
+/// The same bytecode may also run without any constant argument.
+#[test]
+fn observed_send_name_is_not_a_proof() {
+    run_test(
+        r#"
+        class VariableName
+          def left = :l
+          def right = :r
+          def pick(which) = send(which)
+        end
+        x = VariableName.new
+        names = [:left, :right, "right"]
+        results = []
+        120.times { |i| results << x.pick(i < 60 ? :left : names[i % 3]) }
+        [results.first, results.last(6)]
+        "#,
+    );
+}
+
+/// The direct call a propagated name resolves to is still a `send`: an
+/// alias answers its own name to `__callee__`, a name with no method
+/// reaches `method_missing` until one is defined, and a site reached with
+/// more names than it keeps twins for answers the rest the ordinary way.
+#[test]
+fn send_with_a_propagated_name_stays_a_send() {
+    run_test(
+        r#"
+        class PropagatedNames
+          def who(x) = [__method__, __callee__, x]
+          alias qui who
+          def invoke(name, x) = __send__(name, x)
+          def method_missing(name, *args) = [:missing, name, args]
+          def respond_to_missing?(*) = true
+          12.times { |n| define_method(:"m#{n}") { |x| x + n } }
+          def run
+            i = 0
+            out = []
+            while i < 120
+              out << invoke(:who, i) << invoke(:qui, i) << invoke(:late, i)
+              out << invoke(:m0, i) + invoke(:m1, i) + invoke(:m2, i) + invoke(:m3, i) +
+                     invoke(:m4, i) + invoke(:m5, i) + invoke(:m6, i) + invoke(:m7, i) +
+                     invoke(:m8, i) + invoke(:m9, i) + invoke(:m10, i) + invoke(:m11, i)
+              i += 1
+            end
+            out.last(4)
+          end
+        end
+        obj = PropagatedNames.new
+        before = obj.run
+        class PropagatedNames
+          def late(x) = [:late, x]
+        end
+        after = obj.run
+        # The harness runs this again: leave no `late` behind.
+        PropagatedNames.send(:remove_method, :late)
+        [before, after, obj.invoke(:late, 0)]
+        "#,
+    );
+}

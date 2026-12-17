@@ -6,6 +6,10 @@ prelude: |
     def inc(x)
       x + 1
     end
+
+    def execute(op)
+      __send__(op, 5)
+    end
   end
 
   o = C.new
@@ -18,4 +22,6 @@ benchmark:
     o.__send__ m
   vm_send_splat: |
     o.__send__(*call)
+  vm_send_propagated: |
+    o.execute(:inc)
 loop_count: 6000000
