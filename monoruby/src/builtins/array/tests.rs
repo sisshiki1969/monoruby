@@ -3563,3 +3563,44 @@ fn select_family_roots_collected_elements() {
             "##,
     );
 }
+
+/// `a[i] = v` and `a.[]=(i, v)` are `opt_aset` in CRuby, which stores
+/// into an Array proper through `rb_ary_store`: an index before the start
+/// or too big is reported ahead of the frozen receiver. `Array#[]=`
+/// reached any other way, and a subclass, check the receiver first.
+#[test]
+fn index_assign_frozen_checks_the_index_first() {
+    run_test(
+        r##"
+        class FrozenIndexSub < Array; end
+        def by_syntax(a, i) = (a[i] = :v)
+        def by_call(a, i) = a.[]=(i, :v)
+        def by_send(a, i)
+          a.send(:[]=, i, :v)
+          :sent
+        end
+        def by_public_send(a, i) = a.public_send(:[]=, i, :v)
+        def by_method(a, i) = a.method(:[]=).call(i, :v)
+        def by_slice(a, i) = (a[i, 1] = :v)
+        def attempt
+          yield
+        rescue IndexError, FrozenError => e
+          [e.class, e.message]
+        end
+        frozen = [1, 2, 3].freeze
+        sub = FrozenIndexSub.new([1, 2, 3]).freeze
+        out = []
+        40.times do |n|
+          live = [1, 2, 3]
+          [-4, -3, 0, 2, 3, 2**60 - 1, 2**61].each do |i|
+            %i[by_syntax by_call by_send by_public_send by_method by_slice].each do |m|
+              row = [frozen, sub].map { |a| attempt { send(m, a, i) } }
+              row << attempt { send(m, live, i) } if i < 4
+              out << [m, i, row] if n == 39
+            end
+          end
+        end
+        out
+        "##,
+    );
+}

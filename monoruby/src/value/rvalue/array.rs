@@ -115,6 +115,24 @@ impl Array {
         Ok(r)
     }
 
+    /// `ary[idx] = src` as the index-assign instruction does it
+    /// (`rb_ary_store`, which CRuby's `opt_aset` calls for an Array and
+    /// a Fixnum without going through `Array#[]=`): an index before the
+    /// start or past `ARY_MAX_SIZE` is the IndexError even when the Array
+    /// is frozen, since the index is checked ahead of `rb_ary_modify`.
+    /// `Array#[]=` called as a method checks the receiver first.
+    pub(crate) fn store(store: &Store, ary: Value, idx: i64, src: Value) -> Result<Value> {
+        let len = ary.as_array_inner().len();
+        if idx < 0 {
+            if idx + (len as i64) < 0 {
+                return Err(MonorubyErr::index_too_small(idx, -(len as i64)));
+            }
+        } else if idx as usize >= ARY_MAX_SIZE {
+            return Err(MonorubyErr::indexerr(format!("index {idx} too big")));
+        }
+        ary.as_array_mut(store)?.set_index(idx, src)
+    }
+
     pub(crate) fn set_index2(&mut self, index: usize, length: usize, val: Value) -> Result<Value> {
         let r = self.0.as_array_inner_mut().set_index2(index, length, val)?;
         self.0.write_barrier(val);

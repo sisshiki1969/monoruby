@@ -1980,7 +1980,23 @@ fn index_assign(
     arg1: Value,
     arg2: Option<Value>,
 ) -> Result<Value> {
-    let mut ary = lfp.self_val().as_array_mut(&globals.store)?;
+    let self_val = lfp.self_val();
+    // CRuby compiles every two-argument call written under the name `[]=`
+    // (`a[i] = v`, and `a.[]=(i, v)` too) to `opt_aset`, which stores into
+    // an Array proper with a Fixnum index through `rb_ary_store` and never
+    // calls this method. The one observable difference is a frozen
+    // receiver, where the index is reported first. `a[i] = v` is the
+    // index-assign instruction here; the call syntax arrives as a call.
+    if self_val.is_frozen()
+        && arg2.is_none()
+        && self_val.class() == ARRAY_CLASS
+        && let Some(idx) = arg0.try_fixnum()
+        && let Some((false, callid)) = crate::codegen::runtime::entered_by(globals, vm.cfp())
+        && globals.store[callid].name == Some(IdentId::_INDEX_ASSIGN)
+    {
+        return Array::store(&globals.store, self_val, idx, arg1);
+    }
+    let mut ary = self_val.as_array_mut(&globals.store)?;
     if arg2.is_none() {
         let i = arg0;
         let val = arg1;
@@ -2080,7 +2096,13 @@ fn array_index_assign(
             {
                 return false;
             }
-            state.array_integer_index_assign(ir, store, args + 1usize, recv, args);
+            // `Array#[]=` called as a method (`send(:[]=, i, v)`, `__aset`)
+            // raises FrozenError ahead of any IndexError, where the
+            // instruction checks the index first (`Array::store`, which
+            // the lowering's slow path follows). A frozen receiver of a
+            // call is left to the interpreter, which calls the method.
+            let is_call = state.pc().op() != Some(crate::bytecode::Opcode::IndexAssign);
+            state.array_integer_index_assign(ir, store, args + 1usize, recv, args, is_call);
             true
         }
         3 => array_slice_assign(state, ir, ctx, store, callid),

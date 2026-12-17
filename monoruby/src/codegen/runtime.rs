@@ -3155,11 +3155,7 @@ pub(super) extern "C" fn set_index(
             .store
             .basic_op_redefined_for(base_classid, IdentId::_INDEX_ASSIGN)
     {
-        if base.is_frozen() {
-            vm.set_error(MonorubyErr::cant_modify_frozen(&globals.store, base));
-            return None;
-        }
-        return match base.as_array().set_index(idx, src) {
+        return match Array::store(&globals.store, base, idx, src) {
             Ok(val) => Some(val),
             Err(err) => {
                 vm.set_error(err);
