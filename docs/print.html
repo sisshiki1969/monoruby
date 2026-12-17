@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c5e33fb1.js";
+            window.path_to_searchindex_js = "searchindex-50199fc7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -1055,21 +1055,21 @@ program from the steady state: optcarrot is building its lookup tables
 of the samples, and JIT code under half instead of three quarters. A click,
 or <em>Whole run</em>, clears the selection.</li>
 <li><strong>Click <em>JIT compile</em> in the legend above the time line.</strong> The other
-tiers turn gray and the compiler’s share stands on the baseline, so the
+categories turn gray and the compiler’s share stands on the baseline, so the
 bursts of compiling are easy to find: most of them in the first 230 ms,
 a tall one at about 740 ms, and one at the very end. A second click
-brings the other tiers back.</li>
+brings the other categories back.</li>
 <li><strong><a href="profiler/optcarrot.html#flame">Flame graph</a>.</strong> Ruby frames are neutral;
-the colored frame under each stack is the tier the sample was counted in.
+the colored frame under each stack is the category the sample was counted in.
 <code>Optcarrot::PPU#render_pixel</code> is in italics and marked <code>[inlined]</code>: the JIT
 compiled it into <code>main_loop</code>’s block without a frame, and
 <code>MONORUBY_PROF_INLINE=1</code> shows it as a frame anyway. Switch the selector
 from <em>CPU time</em> to <em>Objects allocated</em> or <em>malloc bytes</em>, or switch to
 <strong>Callers</strong> to turn the graph over and see who is responsible for the <code>[GC]</code>
-tier.</li>
+category.</li>
 <li><strong><a href="profiler/optcarrot.html#methods">Methods</a>.</strong> Self and total per method,
-sortable, with the self time’s mix of tiers as a bar. Selecting a row shows
-the method’s callers and callees.</li>
+sortable, with the self time’s mix of categories as a bar. Selecting a row
+shows the method’s callers and callees.</li>
 <li><strong><a href="profiler/optcarrot.html#jit">JIT</a>.</strong> Every compilation unit with its
 samples, code size and compile time, and the methods compiled more than
 once.</li>
@@ -1097,7 +1097,7 @@ lines of each table’s caption left out):</p>
 sampled run: 2.164 s wall, 2.163 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
-  tier                                 samples       %
+  category                             samples       %
   JIT code                                1364   63.1%
   JIT stubs / invokers / wrappers          119    5.5%
   builtins / runtime (Rust, libc)          624   28.8%
@@ -1112,8 +1112,8 @@ methods by self time (top 30)
       240  11.1%     240  11.1%    218     0    15      4     2  ...  Plane#intersect (app_aobench.rb:106)
       171   7.9%     171   7.9%      1     0    11    159     0  ...  Kernel#rand (native)
 </code></pre>
-<p>Every sample is in exactly one tier, and a method’s self time is split by
-tier: <code>Sphere#intersect</code> spent 659 of its 810 samples in its own compiled
+<p>Every sample is in exactly one category, and a method’s self time is split by
+category: <code>Sphere#intersect</code> spent 659 of its 810 samples in its own compiled
 code, 62 in the runtime and 16 in the collector, which ran for the vectors
 it allocates. <code>Kernel#rand</code> is a native method and a frame of its own.</p>
 <h2 id="a-third-example-a-servers-threads"><a class="header" href="#a-third-example-a-servers-threads">A third example: a server’s threads</a></h2>
@@ -1137,7 +1137,7 @@ wrk -t2 -c16 -d5s http://127.0.0.1:9292/
 <p>What it shows:</p>
 <ul>
 <li><strong>Threads over time</strong> has one lane per thread, colored by what the thread
-was doing in each part of the run: running (by tier, as in the time line)
+was doing in each part of the run: running (by category, as in the time line)
 or waiting (by kind). The three workers (<code>puma srv tp 001</code> … <code>003</code>) and
 the reactor are purple most of the time: <em>waiting for the GVL</em>. Each
 worker ran for 1.0–1.2 s of the 5.0 s and waited for the GVL for
@@ -15593,7 +15593,7 @@ change; measured with cachegrind it is within ±0.4% Ir of master
 </div>
 <p>The <code>.folded</code> files are Brendan Gregg’s folded-stack format: feed them to
 <code>flamegraph.pl</code>, <code>inferno-flamegraph</code> or speedscope. In the CPU stacks the
-last two frames are the tier (<code>[jit]</code>, <code>[vm]</code>, <code>[native]</code>, <code>[gc]</code>, …) and,
+last two frames are the category (<code>[jit]</code>, <code>[vm]</code>, <code>[native]</code>, <code>[gc]</code>, …) and,
 for samples outside generated code, the native function the PC was in.</p>
 <h2 id="the-viewer-prefixhtml"><a class="header" href="#the-viewer-prefixhtml">The viewer (<code>PREFIX.html</code>)</a></h2>
 <p>With <code>MONORUBY_PROF_OUT</code>, the run also writes <code>PREFIX.html</code>: the same
@@ -15607,46 +15607,46 @@ profiles, aobench with <code>cpu</code> alone, a puma server with three worker
 threads), are on the documentation site:
 <a href="https://sisshiki1969.github.io/monoruby/docs/profiler.html">https://sisshiki1969.github.io/monoruby/docs/profiler.html</a>.</p>
 <ul>
-<li><strong>Time line</strong> (when <code>cpu</code> is on) — the run cut into up to 300 equal
-spans of wall time, each drawn as its CPU samples’ mix of tiers, with the objects
-allocated and the bytes <code>malloc</code>ed in each below. <strong>Drag over a part of
-it</strong> and every table and flame graph on the page is recomputed for that
-part: the warm-up apart from the steady state, one GC burst, the
+<li><strong>Time line</strong> (when <code>cpu</code> is on) — the run cut into up to 300 equal spans
+of wall time, each drawn as its CPU samples’ mix of categories, with the
+objects allocated and the bytes <code>malloc</code>ed in each below. <strong>Drag over a
+part of it</strong> and every table and flame graph on the page is recomputed for
+that part: the warm-up apart from the steady state, one GC burst, the
 stretch where the JIT was compiling. A click, or <em>Whole run</em>, clears the
-selection. <strong>Click a tier in the legend</strong> to pick it out: it moves to
-the bottom of each bar in its own color, so its share reads off the
-axis, and the other tiers turn gray; a second click (or Escape) brings
-them back.</li>
+selection. <strong>Click a category in the legend</strong> to pick it out: it moves to
+the bottom of each bar in its own color, so its share reads off the axis,
+and the other categories turn gray; a second click (or Escape) brings them
+back.</li>
 <li><strong>Thread</strong> (the menu at the top, when more than one thread ran Ruby)
 — look at one thread: the time line and every tab are recomputed for
 its records alone, as for a part of the run.</li>
-<li><strong>Overview</strong> — the totals, the tiers, the hottest methods, the most
+<li><strong>Overview</strong> — the totals, the categories, the hottest methods, the most
 allocated classes, the collector.</li>
 <li><strong>Flame graph</strong> — of CPU time, objects allocated, <code>malloc</code> calls or
 <code>malloc</code> bytes. Ruby frames are neutral; the colored frame under each
-stack is what the sample <em>was</em>: its tier and, outside generated code,
+stack is what the sample <em>was</em>: its category and, outside generated code,
 the Rust / C function the PC was in (for objects, the class; for
 <code>malloc</code>, the Rust call site). A frameless-inlined callee is in italics
 and marked <code>[inlined]</code>. Click a frame to zoom into it, type in the box
 to highlight frames by name (and read off their share), and switch to
 <strong>Callers</strong> to turn the graph over: leaves at the top, their callers
-below — who is responsible for <code>memmove</code>, or for the <code>[GC]</code> tier.</li>
+below — who is responsible for <code>memmove</code>, or for the <code>[GC]</code> category.</li>
 <li><strong>Threads</strong> (when more than one thread ran Ruby) — one row per
 thread: its name (<code>Thread#name</code> when it ended, else its block’s
 location), its OS thread id, the part of the time line it ran in, its
-CPU samples with their mix of tiers, its objects and <code>malloc</code>s, and in
+CPU samples with their mix of categories, its objects and <code>malloc</code>s, and in
 the wall-clock mode how long it ran, waited for the GVL, was blocked in
 a call without it and was parked. Above the table, <strong>Threads over
 time</strong> draws one lane per thread across the run, each bucket colored by
-what the thread was doing: running (by tier) or waiting (by kind). Click
+what the thread was doing: running (by category) or waiting (by kind). Click
 a row or a lane to pick the thread out (the same as the menu). The flame
 graph’s <strong>Threads as roots</strong> splits the graph by thread.</li>
 <li><strong>Waits</strong> (the button at the top, in the wall-clock mode) — waits are
-part of the time line, the flame graph and the tables, as tiers of
+part of the time line, the flame graph and the tables, as categories of
 their own; <em>hidden</em> leaves the running samples alone, as a CPU-clock
 profile would show them.</li>
 <li><strong>Methods</strong> — self and total per method for the same four measures,
-sortable, with the self time’s mix of tiers as a bar. Selecting a
+sortable, with the self time’s mix of categories as a bar. Selecting a
 method shows its callers, its callees and what its self time (or its
 allocations) consisted of; <em>Show in flame graph</em> highlights it there.</li>
 <li><strong>Native functions</strong>, <strong>JIT</strong> (every compilation unit with its samples,
@@ -15677,7 +15677,7 @@ writes nothing either (only the process that started profiling reports).</p>
 heads. <code>grep -v '^  #'</code> drops the captions.</p>
 <h3 id="cpu"><a class="header" href="#cpu"><code>cpu</code></a></h3>
 <ul>
-<li><strong>where the time went</strong> — every sample put in one tier, in this order
+<li><strong>where the time went</strong> — every sample put in one category, in this order
 of precedence: the runtime <em>phase</em> the thread was in (GC, JIT compile,
 parse / bytecodegen, the global allocator, the profiler’s own
 bookkeeping), else where the PC was: the VM’s code (“VM interpreter”), a
@@ -15685,17 +15685,17 @@ JIT unit’s code (“JIT code”), elsewhere in JIT memory (“JIT stubs /
 invokers / wrappers” — the native-method wrappers live there), or
 outside it (“builtins / runtime”: Rust and libc).</li>
 <li><strong>methods by self time</strong> — self is the newest Ruby frame (a native
-method such as <code>Array#sort</code> is a frame of its own), split by tier;
+method such as <code>Array#sort</code> is a frame of its own), split by category;
 total is every sample with the method anywhere on the stack.</li>
 <li><strong>methods by total time</strong>.</li>
 <li><strong>JIT units by samples in their code</strong> — which compiled units the JIT
 time is spent in, with their code size.</li>
 <li><strong>native functions by self samples</strong> — the symbol the PC was in, for
-every sample outside generated code, tagged with its tier.</li>
+every sample outside generated code, tagged with its category.</li>
 </ul>
 <h3 id="threads"><a class="header" href="#threads">Threads</a></h3>
 <p>When more than one thread ran Ruby, the report ends with a <strong>threads</strong>
-table: per thread, its CPU samples by tier, its objects (exact) and
+table: per thread, its CPU samples by category, its objects (exact) and
 <code>malloc</code> calls (estimated), when it ran and its name. Every record carries
 the number of the OS thread it was made on (0 for the main thread, then 1,
 2, … in the order the Ruby threads started; records of threads that never
@@ -15733,7 +15733,7 @@ and longest) and by method and call site, and <code>PREFIX.wait.folded</code> ha
 their stacks in microseconds; the report’s other CPU tables are the
 running samples alone. In the page’s time line, flame graph and methods
 tables, a wait counts as the samples it would have been had the
-thread been sampled (its duration over the interval), in its kind’s tier,
+thread been sampled (its duration over the interval), in its kind’s category,
 spread over the buckets it spans, so a thread’s running and waiting add up
 to its time. The page’s <em>Waits</em> button takes them out again.</p>
 <h3 id="jit"><a class="header" href="#jit">JIT</a></h3>

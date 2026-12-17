@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c5e33fb1.js";
+            window.path_to_searchindex_js = "searchindex-50199fc7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -244,21 +244,21 @@ program from the steady state: optcarrot is building its lookup tables
 of the samples, and JIT code under half instead of three quarters. A click,
 or <em>Whole run</em>, clears the selection.</li>
 <li><strong>Click <em>JIT compile</em> in the legend above the time line.</strong> The other
-tiers turn gray and the compiler’s share stands on the baseline, so the
+categories turn gray and the compiler’s share stands on the baseline, so the
 bursts of compiling are easy to find: most of them in the first 230 ms,
 a tall one at about 740 ms, and one at the very end. A second click
-brings the other tiers back.</li>
+brings the other categories back.</li>
 <li><strong><a href="profiler/optcarrot.html#flame">Flame graph</a>.</strong> Ruby frames are neutral;
-the colored frame under each stack is the tier the sample was counted in.
+the colored frame under each stack is the category the sample was counted in.
 <code>Optcarrot::PPU#render_pixel</code> is in italics and marked <code>[inlined]</code>: the JIT
 compiled it into <code>main_loop</code>’s block without a frame, and
 <code>MONORUBY_PROF_INLINE=1</code> shows it as a frame anyway. Switch the selector
 from <em>CPU time</em> to <em>Objects allocated</em> or <em>malloc bytes</em>, or switch to
 <strong>Callers</strong> to turn the graph over and see who is responsible for the <code>[GC]</code>
-tier.</li>
+category.</li>
 <li><strong><a href="profiler/optcarrot.html#methods">Methods</a>.</strong> Self and total per method,
-sortable, with the self time’s mix of tiers as a bar. Selecting a row shows
-the method’s callers and callees.</li>
+sortable, with the self time’s mix of categories as a bar. Selecting a row
+shows the method’s callers and callees.</li>
 <li><strong><a href="profiler/optcarrot.html#jit">JIT</a>.</strong> Every compilation unit with its
 samples, code size and compile time, and the methods compiled more than
 once.</li>
@@ -286,7 +286,7 @@ lines of each table’s caption left out):</p>
 sampled run: 2.164 s wall, 2.163 s CPU; one sample = 1.000 ms of one thread's wall clock, while it runs
 
 where the time went
-  tier                                 samples       %
+  category                             samples       %
   JIT code                                1364   63.1%
   JIT stubs / invokers / wrappers          119    5.5%
   builtins / runtime (Rust, libc)          624   28.8%
@@ -301,8 +301,8 @@ methods by self time (top 30)
       240  11.1%     240  11.1%    218     0    15      4     2  ...  Plane#intersect (app_aobench.rb:106)
       171   7.9%     171   7.9%      1     0    11    159     0  ...  Kernel#rand (native)
 </code></pre>
-<p>Every sample is in exactly one tier, and a method’s self time is split by
-tier: <code>Sphere#intersect</code> spent 659 of its 810 samples in its own compiled
+<p>Every sample is in exactly one category, and a method’s self time is split by
+category: <code>Sphere#intersect</code> spent 659 of its 810 samples in its own compiled
 code, 62 in the runtime and 16 in the collector, which ran for the vectors
 it allocates. <code>Kernel#rand</code> is a native method and a frame of its own.</p>
 <h2 id="a-third-example-a-servers-threads"><a class="header" href="#a-third-example-a-servers-threads">A third example: a server’s threads</a></h2>
@@ -326,7 +326,7 @@ wrk -t2 -c16 -d5s http://127.0.0.1:9292/
 <p>What it shows:</p>
 <ul>
 <li><strong>Threads over time</strong> has one lane per thread, colored by what the thread
-was doing in each part of the run: running (by tier, as in the time line)
+was doing in each part of the run: running (by category, as in the time line)
 or waiting (by kind). The three workers (<code>puma srv tp 001</code> … <code>003</code>) and
 the reactor are purple most of the time: <em>waiting for the GVL</em>. Each
 worker ran for 1.0–1.2 s of the 5.0 s and waited for the GVL for
