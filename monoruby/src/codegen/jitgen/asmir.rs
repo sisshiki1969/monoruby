@@ -2057,8 +2057,11 @@ impl AsmIr {
 
     ///
     /// [`Self::inline`] for code that only computes in the scratch
-    /// registers and branches to its deopt / error labels: no call, no
-    /// write of `SELF_IVAR_BASE`, so `self`'s ivar buffer stays in the
+    /// registers and branches to its deopt / error labels, or calls a
+    /// runtime helper that runs no Ruby code, reaches no safepoint and
+    /// never touches an ivar table (the Array mutators: `ary_shl`,
+    /// `ary_rotate_`, ...): no write of `SELF_IVAR_BASE`, which is
+    /// callee-saved on both arches, so `self`'s ivar buffer stays in the
     /// base register across it (`keeps_self_ivar_base`).
     ///
     pub(crate) fn inline_keeping_ivar_base(

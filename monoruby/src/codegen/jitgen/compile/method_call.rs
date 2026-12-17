@@ -3180,10 +3180,11 @@ pub(super) struct SpecializedCompileResult {
     /// `false` for a framed callee, which builds its header itself.
     pub reads_header: bool,
     /// A frameless callee on its caller's `self` (`AsmInfo::self_is_callers`):
-    /// it is entered with the caller's ivar buffer in the base register,
-    /// and gives it back when this is `Some(true)`
-    /// ([`JitStackFrame::ret_ivar_base`]). `None` for any other callee.
-    pub self_ivar_base: Option<bool>,
+    /// `(entry, ret)`. It is entered with the caller's ivar buffer in the
+    /// base register when `entry` ([`AsmInfo::entry_ivar_base`]), and gives
+    /// it back when `ret` ([`JitStackFrame::ret_ivar_base`]). `None` for any
+    /// other callee.
+    pub self_ivar_base: Option<(bool, bool)>,
 }
 
 impl SpecializedCompileResult {
@@ -3525,8 +3526,8 @@ impl<'a> JitContext<'a> {
         let frame_float_return = frame.float_return;
         let frame_has_boxed_return = frame.has_boxed_return;
         let frame_reads_header = frameless && frame.asm_info.reads_frame_header();
-        let frame_self_ivar_base =
-            (frameless && frame.asm_info.entry_ivar_base).then_some(frame.ret_ivar_base);
+        let frame_self_ivar_base = (frameless && frame.asm_info.self_is_callers)
+            .then_some((frame.asm_info.entry_ivar_base, frame.ret_ivar_base));
         // `has_exception_handler` taints the return state so the caller
         // doesn't propagate a speculative `Const` past us: the BB graph
         // doesn't include rescue/ensure successors, so the computed

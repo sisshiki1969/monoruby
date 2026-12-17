@@ -395,12 +395,15 @@ impl<'a> JitContext<'a> {
                 &hoisted_guards,
                 &hoisted_unset,
                 &dead_floats,
+                false,
             );
             self.new_backedge(target.frames_cloned(), bbid);
 
             // The back edge comes from the end of the body, which has
             // rarely kept the ivar base, and is bridged after the head is
-            // compiled: a loop head starts without it.
+            // compiled: a loop head starts without it. (Starting with it
+            // and loading it on the back edges gained nothing on optcarrot:
+            // the head's poll does not keep it.)
             Some((target, false))
         } else {
             #[cfg(feature = "jit-debug")]
@@ -411,8 +414,9 @@ impl<'a> JitContext<'a> {
             // Every way in leaves with `self`'s ivar buffer in the base
             // register (the frame's `self` is the same on every edge), and
             // no bridge on the way touches it: the block starts with it.
-            let ivar_base = entries.iter().all(|e| e.ivar_base);
-            let bridges_keep = self.gen_bridges_for_branches(
+            // When only some do, the others load it on their bridge.
+            let want_ivar_base = entries.iter().any(|e| e.ivar_base);
+            let ivar_base = self.gen_bridges_for_branches(
                 &target,
                 entries,
                 pre_bridges,
@@ -423,9 +427,10 @@ impl<'a> JitContext<'a> {
                 &[],
                 &[],
                 &[],
+                want_ivar_base,
             );
 
-            Some((target, ivar_base && bridges_keep))
+            Some((target, ivar_base))
         };
 
         #[cfg(feature = "jit-debug")]
@@ -451,6 +456,7 @@ impl<'a> JitContext<'a> {
         hoisted_guards: &[(SlotId, Guarded)],
         hoisted_unset: &[IvarId],
         dead_floats: &[SlotId],
+        want_ivar_base: bool,
     ) -> bool {
         let mut keeps_ivar_base = true;
         let target = target.frames();
@@ -462,6 +468,7 @@ impl<'a> JitContext<'a> {
                 src_bb,
                 mut state,
                 mode,
+                ivar_base: entry_ivar_base,
                 ..
             },
             mut ir,
@@ -590,7 +597,18 @@ impl<'a> JitContext<'a> {
                 state.gen_bridge_all(&mut ir, target, pc, &surrender);
                 AbstractFrame::bridge_pin(src_pin, &mut ir, target.last().unwrap());
             }
-            keeps_ivar_base &= ir.keeps_self_ivar_base_throughout();
+            let mut ends_with_base = entry_ivar_base && ir.keeps_self_ivar_base_throughout();
+            // Some other way in brings `self`'s ivar buffer in the base
+            // register: load it on this one too, so the block starts with
+            // it. This path may not have made the table (a same-`self`
+            // callee did, on the other one), so the frame's entry sizes it
+            // (`Preparation`).
+            if want_ivar_base && !ends_with_base && ir.codegen_mode() {
+                ir.self_ivar_base();
+                self.set_ivar_heap_accessed();
+                ends_with_base = true;
+            }
+            keeps_ivar_base &= ends_with_base;
             match mode {
                 BranchMode::Side { dest } => {
                     self.add_outline_bridge(ir, dest, bbid);
