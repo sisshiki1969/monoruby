@@ -223,6 +223,10 @@ struct BranchEntry {
     /// branch leaves (`AsmIr::self_ivar_base_live`): a block whose every
     /// entry says so, through bridges that keep it, starts with it.
     ivar_base: bool,
+    /// `self` is proven not frozen where the branch leaves
+    /// (`AsmIr::self_unfrozen_live`): a block whose every entry says so,
+    /// through bridges that keep it, starts with the proof.
+    self_unfrozen: bool,
 }
 
 /// The branches flowing into one basic block. Almost every block has one

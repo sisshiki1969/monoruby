@@ -2095,6 +2095,7 @@ impl<'a> JitContext<'a> {
             float_return,
             reads_header: _,
             self_ivar_base: _,
+            ret_unfrozen: _,
         } = {
             self.current_frame_mut().landing_sink = true;
             let compiled = self.compile_specialized_func(
@@ -2246,7 +2247,7 @@ impl<'a> JitContext<'a> {
                     edge.set_S(slot);
                 }
             }
-            self.new_side_branch(bc_pos, dest_bb, edge, dest, false);
+            self.new_side_branch(bc_pos, dest_bb, edge, dest, EdgeFacts::default());
         }
     }
 
@@ -2995,6 +2996,9 @@ impl<'a> JitContext<'a> {
         // The buffer is live here, so `self`'s table exists and the call
         // can hand it over (`AsmInfo::entry_ivar_base`).
         self.pending_entry_ivar_base = frameless && ir.self_ivar_base_live();
+        // Nothing runs between the instruction head and a frameless body.
+        self.pending_unfrozen_self = frameless
+            && (self.instr_unfrozen_contains(SlotId::self_()) || ir.self_unfrozen_live());
         self.pending_entry_guards = if frameless {
             state.version_guards()
         } else {
@@ -3039,6 +3043,7 @@ impl<'a> JitContext<'a> {
             float_return,
             reads_header,
             self_ivar_base,
+            ret_unfrozen,
         } = compiled;
         let rest_elided = handover.is_some();
         // The call site passes a block literal: if the callee heapifies
@@ -3109,6 +3114,11 @@ impl<'a> JitContext<'a> {
                 reads_header,
                 self_ivar_base,
             );
+            // The body ran no Ruby code on its way to any return.
+            if ret_unfrozen {
+                self.prove_unfrozen(SlotId::self_());
+                ir.assume_self_unfrozen();
+            }
             let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
             state.capture_guard_after_call(ir, &self.store, dst);
             return Ok(res);
@@ -3185,6 +3195,9 @@ pub(super) struct SpecializedCompileResult {
     /// it back when `ret` ([`JitStackFrame::ret_ivar_base`]). `None` for any
     /// other callee.
     pub self_ivar_base: Option<(bool, bool)>,
+    /// A frameless callee on its caller's `self` returns with `self`
+    /// proven unfrozen ([`JitStackFrame::ret_unfrozen`]).
+    pub ret_unfrozen: bool,
 }
 
 impl SpecializedCompileResult {
@@ -3225,6 +3238,7 @@ impl SpecializedCompileResult {
             // The memo never holds a frameless callee.
             reads_header: false,
             self_ivar_base: None,
+            ret_unfrozen: false,
         }
     }
 }
@@ -3473,6 +3487,11 @@ impl<'a> JitContext<'a> {
             && !bmethod
             && self.store[callid].recv == SlotId::self_()
             && self.self_class() == self_class;
+        let unfrozen = std::mem::take(&mut self.pending_unfrozen_self);
+        frame.asm_info.self_unfrozen = frameless
+            && same_self
+            && unfrozen
+            && !self.store[iseq_id].bb_info.has_loop();
         frame.asm_info.self_is_callers = frameless && same_self;
         let entry_ivar_base = std::mem::take(&mut self.pending_entry_ivar_base);
         frame.asm_info.entry_ivar_base = frameless && same_self && entry_ivar_base;
@@ -3528,6 +3547,7 @@ impl<'a> JitContext<'a> {
         let frame_reads_header = frameless && frame.asm_info.reads_frame_header();
         let frame_self_ivar_base = (frameless && frame.asm_info.self_is_callers)
             .then_some((frame.asm_info.entry_ivar_base, frame.ret_ivar_base));
+        let frame_ret_unfrozen = frameless && frame.asm_info.self_is_callers && frame.ret_unfrozen;
         // `has_exception_handler` taints the return state so the caller
         // doesn't propagate a speculative `Const` past us: the BB graph
         // doesn't include rescue/ensure successors, so the computed
@@ -3631,6 +3651,7 @@ impl<'a> JitContext<'a> {
             float_return: frame_float_return,
             reads_header: frame_reads_header,
             self_ivar_base: frame_self_ivar_base,
+            ret_unfrozen: frame_ret_unfrozen,
         })
     }
 

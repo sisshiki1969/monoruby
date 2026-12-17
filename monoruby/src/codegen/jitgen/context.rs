@@ -211,6 +211,14 @@ pub(in crate::codegen) struct AsmInfo {
     ///
     pub(super) self_fresh: bool,
     ///
+    /// A loop-free frameless callee on its caller's `self`, called where
+    /// the caller had proven `self` unfrozen: like [`Self::self_fresh`]
+    /// for the frozen guard of its ivar stores (`self` is proven unfrozen
+    /// at the head of every basic block until the first instruction that
+    /// could run Ruby code), but `self` is not young.
+    ///
+    pub(super) self_unfrozen: bool,
+    ///
     /// A framed callee specialized at a call site where it could not be
     /// frameless only because of a branch side that runs rarely: the
     /// side is watched (`ColdSide::Watch`, `FramelessPolicy::watch`).
@@ -369,6 +377,7 @@ impl AsmInfo {
             jit_type: self.jit_type.clone(),
             frameless: self.frameless,
             self_fresh: self.self_fresh,
+            self_unfrozen: self.self_unfrozen,
             watch_branches: self.watch_branches,
             self_is_callers: self.self_is_callers,
             entry_ivar_base: self.entry_ivar_base,
@@ -833,6 +842,15 @@ pub(super) struct JitStackFrame {
     pub(super) ret_ivar_base: bool,
 
     ///
+    /// Every compiled return of this frame is reached with `self` proven
+    /// unfrozen (the unfrozen-slot proofs, `JitContext::unfrozen_slots`),
+    /// and no `break` / non-local `return` lands at the continuation.
+    /// Read only for a frameless callee on its caller's `self`, whose
+    /// caller then keeps the proof past the call (`send_frameless`).
+    ///
+    pub(super) ret_unfrozen: bool,
+
+    ///
     /// This frame's compiled return segments hand the value to the call
     /// site as a raw f64 in the float-return register rather than boxed
     /// in rax (`AsmInst::FloatRetStore`). Decided once, in
@@ -988,6 +1006,7 @@ impl JitStackFrame {
                 jit_type,
                 frameless: false,
                 self_fresh: false,
+                self_unfrozen: false,
                 watch_branches: false,
                 self_is_callers: false,
                 entry_ivar_base: false,
@@ -1040,6 +1059,7 @@ impl JitStackFrame {
             kw_vetoed: false,
             has_boxed_return: false,
             ret_ivar_base: false,
+            ret_unfrozen: true,
             float_return: false,
             spliced_ensures: HashMap::default(),
             pending_splice_landing: None,
@@ -1081,6 +1101,7 @@ impl JitStackFrame {
             kw_vetoed: self.kw_vetoed,
             has_boxed_return: self.has_boxed_return,
             ret_ivar_base: self.ret_ivar_base,
+            ret_unfrozen: self.ret_unfrozen,
             float_return: self.float_return,
             spliced_ensures: self.spliced_ensures.clone(),
             pending_splice_landing: self.pending_splice_landing,
@@ -1329,6 +1350,11 @@ pub(crate) struct JitContext<'a> {
     /// creation (`compile_specialized_func_uncached`).
     pub(super) pending_fresh_self: bool,
     ///
+    /// The frameless call being compiled is made where `self` is proven
+    /// unfrozen; taken by the callee's frame (`AsmInfo::self_unfrozen`).
+    ///
+    pub(super) pending_unfrozen_self: bool,
+    ///
     /// Set by a frameless call site whose `self`'s ivar buffer is in the
     /// base register; taken by the callee's compile
     /// (`AsmInfo::entry_ivar_base`).
@@ -1464,6 +1490,7 @@ impl<'a> JitContext<'a> {
             kept_outer_views: vec![],
             same_target_classes: None,
             pending_fresh_self: false,
+            pending_unfrozen_self: false,
             pending_entry_ivar_base: false,
             pending_entry_guards: [false; 3],
             unset_checks: vec![],
@@ -1541,6 +1568,7 @@ impl<'a> JitContext<'a> {
             // live across a context clone.
             same_target_classes: None,
             pending_fresh_self: false,
+            pending_unfrozen_self: false,
             pending_entry_ivar_base: false,
             pending_entry_guards: [false; 3],
             unset_checks: vec![],
@@ -3397,6 +3425,7 @@ impl<'a> JitContext<'a> {
             exit_chains,
             abstract_state,
             ret_ivar_base: _,
+            ret_unfrozen: _,
         } = &self.stack_frame[pos];
         spec_memo::FrameState {
             is_not_block: *is_not_block,
@@ -4516,7 +4545,7 @@ impl<'a> JitContext<'a> {
         &mut self,
         bb_begin: BasicBlockId,
         state: AbstractState,
-        ivar_base: bool,
+        facts: EdgeFacts,
     ) {
         self.current_frame_mut().cfg.branch_map.insert(
             bb_begin,
@@ -4524,7 +4553,8 @@ impl<'a> JitContext<'a> {
                 src_bb: None,
                 state,
                 mode: BranchMode::Continue,
-                ivar_base,
+                ivar_base: facts.ivar_base,
+                self_unfrozen: facts.self_unfrozen,
             }],
         );
     }
@@ -4547,7 +4577,7 @@ impl<'a> JitContext<'a> {
         dest_bb: BasicBlockId,
         state: AbstractState,
         mode: BranchMode,
-        ivar_base: bool,
+        facts: EdgeFacts,
     ) {
         self.current_frame_mut()
             .cfg
@@ -4558,7 +4588,8 @@ impl<'a> JitContext<'a> {
                 src_bb: Some(src_bb),
                 state,
                 mode,
-                ivar_base,
+                ivar_base: facts.ivar_base,
+                self_unfrozen: facts.self_unfrozen,
             });
     }
 
@@ -4573,7 +4604,7 @@ impl<'a> JitContext<'a> {
         dest_bb: BasicBlockId,
         mut state: AbstractState,
         dest: JitLabel,
-        ivar_base: bool,
+        facts: EdgeFacts,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(src_idx);
@@ -4582,7 +4613,7 @@ impl<'a> JitContext<'a> {
             "   new_side branch: {src_idx}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Side { dest }, ivar_base);
+        self.branch(src_bb, dest_bb, state, BranchMode::Side { dest }, facts);
     }
 
     ///
@@ -4593,7 +4624,7 @@ impl<'a> JitContext<'a> {
         bc_pos: BcIndex,
         dest_bb: BasicBlockId,
         mut state: AbstractState,
-        ivar_base: bool,
+        facts: EdgeFacts,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(bc_pos);
@@ -4602,7 +4633,7 @@ impl<'a> JitContext<'a> {
             "   new_branch: {bc_pos}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Branch, ivar_base);
+        self.branch(src_bb, dest_bb, state, BranchMode::Branch, facts);
     }
 
     ///
@@ -4613,7 +4644,7 @@ impl<'a> JitContext<'a> {
         src_idx: BcIndex,
         dest_bb: BasicBlockId,
         mut state: AbstractState,
-        ivar_base: bool,
+        facts: EdgeFacts,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(src_idx);
@@ -4622,7 +4653,7 @@ impl<'a> JitContext<'a> {
             "   new_continue: {src_idx}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Continue, ivar_base);
+        self.branch(src_bb, dest_bb, state, BranchMode::Continue, facts);
     }
 
     ///
@@ -4797,6 +4828,7 @@ impl<'a> JitContext<'a> {
         exits: Option<Vec<FrameRef>>,
     ) -> Option<Vec<FrameRef>> {
         let edges = std::mem::take(&mut frame.cfg.return_edges);
+        frame.ret_unfrozen &= exits.is_none() && !edges.is_empty();
         if edges.is_empty() {
             // Only exits come back (`loop { ...; break if done }`): the
             // caller resumes from their join.
@@ -4925,6 +4957,9 @@ impl<'a> JitContext<'a> {
             } else {
                 inner.load(&mut ir, ret_slot, GP::Rax);
             }
+            // The segment runs no Ruby code either, or `self` comes back
+            // with no proof of being unfrozen.
+            frame.ret_unfrozen &= ir.keeps_self_ivar_base_throughout();
             let mut ends_with_base = ivar_base && ir.keeps_self_ivar_base_throughout();
             if want_ivar_base && !ends_with_base && ir.codegen_mode() {
                 ir.self_ivar_base();

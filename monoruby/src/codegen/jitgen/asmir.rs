@@ -49,6 +49,19 @@ impl std::fmt::Debug for InlineProcedure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AsmDeopt(usize);
 
+///
+/// The facts about `self` a branch carries to its target block, which the
+/// block starts with when every way in carries them (`incoming_context`).
+///
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EdgeFacts {
+    /// [`SELF_IVAR_BASE`] holds `self`'s heap ivar buffer
+    /// ([`AsmIr::self_ivar_base_live`]).
+    pub ivar_base: bool,
+    /// `self` is proven not frozen ([`AsmIr::self_unfrozen_live`]).
+    pub self_unfrozen: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsmError(usize);
 
@@ -284,6 +297,13 @@ pub(crate) struct AsmIr {
     /// across the instructions [`keeps_self_ivar_base`] admits, and dropped
     /// by any other.
     ivar_base_at: Option<usize>,
+    /// `self` is proven not frozen while this equals `inst.len()`: set
+    /// where a frozen guard on `self` passed (or a block is reached only
+    /// with the proof, [`Self::assume_self_unfrozen`]), carried across the
+    /// same instructions as [`Self::ivar_base_at`] — which run no Ruby
+    /// code and reach no safepoint, so nothing can `freeze` it — and
+    /// dropped by any other.
+    self_unfrozen_at: Option<usize>,
     /// A bytecode pointer of the unit being compiled, written into the base
     /// register ahead of the instructions that read it as a pc (x86-64
     /// only, see [`AsmInst::ReleaseSelfIVarBase`]).
@@ -475,6 +495,7 @@ impl AsmIr {
             deopt_recompile: None,
             reg_holds: [None; 2],
             ivar_base_at: None,
+            self_unfrozen_at: None,
             ivar_base_release_pc: ctx.get_pc(BcIndex::from(0)),
         }
     }
@@ -715,10 +736,15 @@ impl AsmIr {
                 _ => (false, false),
             };
             let len = self.inst.len();
-            let keeps_base = self.ivar_base_at == Some(len) && keeps_self_ivar_base(&inst);
+            let keeps = keeps_self_ivar_base(&inst);
+            let keeps_base = keeps && self.ivar_base_at == Some(len);
+            let keeps_unfrozen = keeps && self.self_unfrozen_at == Some(len);
             self.inst.push(inst);
             if keeps_base {
                 self.ivar_base_at = Some(len + 1);
+            }
+            if keeps_unfrozen {
+                self.self_unfrozen_at = Some(len + 1);
             }
             for (holds, keeps) in self.reg_holds.iter_mut().zip([keeps_rdi, keeps_rax]) {
                 if let Some(h) = holds
@@ -771,6 +797,7 @@ impl AsmIr {
         let before = self.inst.len();
         self.inst.retain(|inst| !inst.is_self_move());
         self.ivar_base_at = None;
+        self.self_unfrozen_at = None;
         before - self.inst.len()
     }
 
@@ -811,6 +838,7 @@ impl AsmIr {
         debug_assert!(matches!(self.inst.last(), Some(AsmInst::Br(_))));
         self.inst.pop();
         self.ivar_base_at = None;
+        self.self_unfrozen_at = None;
     }
 
     pub(super) fn ends_with_ret(&self) -> bool {
@@ -826,6 +854,7 @@ impl AsmIr {
         debug_assert!(self.ends_with_ret());
         self.inst.pop();
         self.ivar_base_at = None;
+        self.self_unfrozen_at = None;
     }
 
     ///
@@ -903,6 +932,7 @@ impl AsmIr {
         self.inst.truncate(inst);
         self.reg_holds = [None; 2];
         self.ivar_base_at = None;
+        self.self_unfrozen_at = None;
         self.side_exit.truncate(side_exit);
         #[cfg(feature = "deopt")]
         self.created_at.truncate(side_exit);
@@ -1309,6 +1339,35 @@ impl AsmIr {
     ///
     pub(crate) fn self_ivar_base_live(&self) -> bool {
         self.codegen_mode && self.ivar_base_at == Some(self.inst.len())
+    }
+
+    ///
+    /// What a branch leaving at the end of the stream carries to its
+    /// target block (`BranchEntry::facts`).
+    ///
+    pub(crate) fn edge_facts(&self) -> EdgeFacts {
+        EdgeFacts {
+            ivar_base: self.self_ivar_base_live(),
+            self_unfrozen: self.self_unfrozen_live(),
+        }
+    }
+
+    ///
+    /// Whether `self` is proven not frozen at the end of the stream (see
+    /// [`Self::self_unfrozen_at`]).
+    ///
+    pub(crate) fn self_unfrozen_live(&self) -> bool {
+        self.codegen_mode && self.self_unfrozen_at == Some(self.inst.len())
+    }
+
+    ///
+    /// `self` was just proven not frozen (a frozen guard on it passed, or
+    /// the block is reached only with the proof).
+    ///
+    pub(crate) fn assume_self_unfrozen(&mut self) {
+        if self.codegen_mode {
+            self.self_unfrozen_at = Some(self.inst.len());
+        }
     }
 
     ///
