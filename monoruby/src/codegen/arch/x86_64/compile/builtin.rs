@@ -1369,7 +1369,65 @@ impl Codegen {
     /// `Array#rotate!`: `ary_rotate_(recv, count)`. recv in rdi; the count
     /// arrives tagged in rsi (or is the implicit `1`), and the callee takes a
     /// plain `i64`. → rax.
-    pub(crate) fn emit_array_rotate_(&mut self, f: u64, has_arg: bool) {
+    pub(crate) fn emit_array_rotate_(&mut self, f: u64, has_arg: bool, half: Option<usize>) {
+        let done = self.jit.label();
+        if let Some(half) = half {
+            let slow = self.jit.label();
+            let len = half * 2;
+            // Only mutate owned storage. A shared view must detach in ary_rotate_.
+            monoasm! { &mut self.jit,
+                movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
+            }
+            if len <= ARRAY_INLINE_CAPA {
+                // A short but still spilled array falls back to the helper.
+                monoasm! { &mut self.jit,
+                    cmpq rax, (len);
+                    jne slow;
+                    lea rcx, [rdi + (RVALUE_OFFSET_INLINE)];
+                }
+            } else {
+                monoasm! { &mut self.jit,
+                    cmpq rax, (ARRAY_INLINE_CAPA);
+                    jle slow;
+                    movq rcx, (ARRAY_SHARED_TAG);
+                    cmpq rax, rcx;
+                    jeq slow;
+                    cmpq [rdi + (RVALUE_OFFSET_HEAP_LEN)], (len);
+                    jne slow;
+                    movq rcx, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
+                }
+            }
+            // Permuting existing references needs no write barrier.
+            // Swap two Values at a time, then one scalar pair for odd counts.
+            let paired = half & !1;
+            for i in (0..paired).step_by(2) {
+                let lo = (8 * i) as i32;
+                let hi = (8 * (i + half)) as i32;
+                // The buffer is only guaranteed to be 8-byte aligned.
+                monoasm! { &mut self.jit,
+                    vmovups xmm0, [rcx + (lo)];
+                    vmovups xmm1, [rcx + (hi)];
+                    vmovups [rcx + (lo)], xmm1;
+                    vmovups [rcx + (hi)], xmm0;
+                }
+            }
+            if paired < half {
+                let i = paired;
+                let lo = (8 * i) as i32;
+                let hi = (8 * (i + half)) as i32;
+                monoasm! { &mut self.jit,
+                    movq rax, [rcx + (lo)];
+                    movq rdx, [rcx + (hi)];
+                    movq [rcx + (lo)], rdx;
+                    movq [rcx + (hi)], rax;
+                }
+            }
+            monoasm! { &mut self.jit,
+                movq rax, rdi;
+                jmp done;
+            slow:
+            }
+        }
         if has_arg {
             monoasm! { &mut self.jit, sarq rsi, 1; }
         } else {
@@ -1379,6 +1437,7 @@ impl Codegen {
             movq rax, (f);
             call rax;
         }
+        self.jit.bind_label(done);
     }
 
     /// `Class#allocate`: `alloc_func(class_id, globals)` → rax.

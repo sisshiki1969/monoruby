@@ -1611,12 +1611,61 @@ impl Codegen {
     /// `Array#rotate!`: `ary_rotate_(recv, count)`. recv (Rdi/x4) -> arg0;
     /// the count arrives tagged in Rsi (x3) — or is the implicit `1` — and
     /// the callee takes a plain `i64`. Result Value in Rax (x0).
-    pub(crate) fn emit_array_rotate_(&mut self, f: u64, has_arg: bool) {
+    pub(crate) fn emit_array_rotate_(&mut self, f: u64, has_arg: bool, half: Option<usize>) {
         let rdi = GP::Rdi.a64().0; // x4
         let rsi = GP::Rsi.a64().0; // x3
         monoasm_arm64!(&mut self.jit,
             mov x0, x(rdi);       // recv -> arg0
         );
+        let done = self.jit.label();
+        if let Some(half) = half {
+            let slow = self.jit.label();
+            let len = half * 2;
+            // Only mutate owned storage. A shared view must detach in ary_rotate_.
+            monoasm_arm64!(&mut self.jit,
+                ldr x9, [x0, #(RVALUE_OFFSET_ARY_CAPA as u32)];
+            );
+            if len <= ARRAY_INLINE_CAPA {
+                monoasm_arm64!(&mut self.jit,
+                    cmp x9, #(len as u32);
+                    add x10, x0, #(RVALUE_OFFSET_INLINE as u32);
+                );
+            } else {
+                monoasm_arm64!(&mut self.jit, cmp x9, #(ARRAY_INLINE_CAPA as u32););
+                self.jit.bcond_label(monoasm::Cond::Le, &slow);
+                monoasm_arm64!(&mut self.jit,
+                    mov x10, (ARRAY_SHARED_TAG as u64);
+                    cmp x9, x10;
+                );
+                self.jit.bcond_label(monoasm::Cond::Eq, &slow);
+                monoasm_arm64!(&mut self.jit,
+                    ldr x9, [x0, #(RVALUE_OFFSET_HEAP_LEN as u32)];
+                    ldr x10, [x0, #(RVALUE_OFFSET_HEAP_PTR as u32)];
+                    cmp x9, #(len as u32);
+                );
+            }
+            self.jit.bcond_label(monoasm::Cond::Ne, &slow);
+            // Swap two Values at a time, then one scalar pair for odd counts.
+            let paired = half & !1;
+            for i in (0..paired).step_by(2) {
+                let lo = (8 * i) as i32;
+                let hi = (8 * (i + half)) as i32;
+                self.a64_swap_value_pairs(10, lo, hi);
+            }
+            if paired < half {
+                let i = paired;
+                let lo = (8 * i) as u32;
+                let hi = (8 * (i + half)) as u32;
+                monoasm_arm64!(&mut self.jit,
+                    ldr x9, [x10, #(lo)];
+                    ldr x11, [x10, #(hi)];
+                    str x11, [x10, #(lo)];
+                    str x9, [x10, #(hi)];
+                );
+            }
+            monoasm_arm64!(&mut self.jit, b done;);
+            self.jit.bind_label(slow);
+        }
         if has_arg {
             monoasm_arm64!(&mut self.jit, asr x1, x(rsi), #(1u32););
         } else {
@@ -1628,6 +1677,7 @@ impl Codegen {
             blr x9;
             ldr x30, [sp], #16;
         );
+        self.jit.bind_label(done);
     }
 
     /// `Array#<<` — append, with the no-grow case emitted inline. aarch64

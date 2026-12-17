@@ -2351,6 +2351,55 @@ fn rotate_jit_inline() {
     );
 }
 
+#[test]
+fn rotate_simd_odd_half() {
+    run_test_once(
+        r##"
+        def rot_three(a, x)
+          y = x * 1.5
+          a.rotate!(-3)
+          y + x
+        end
+        a = ["a", "b", "c", "d", "e", "f"]
+        total = 0.0
+        1201.times { total += rot_three(a, 2.5) }
+        [a, total]
+        "##,
+    );
+}
+
+#[test]
+fn rotate_half_jit_inline() {
+    run_test_once(
+        r##"
+        def rot_pair(a) = a.rotate!
+        def rot_back(a) = a.rotate!(-2)
+        def rot_half(a) = a.rotate!(8)
+        pair = ["a", "b"]
+        four = [0, 1, 2, 3]
+        full = (0...16).to_a
+        1201.times do
+          rot_pair(pair)
+          rot_back(four)
+          rot_half(full)
+        end
+        res = [pair, four, full, rot_half([]), rot_half([1, 2, 3]), rot_back([1, 2, 3])]
+        short = (0...10).to_a
+        short.pop(6)
+        res << rot_back(short)
+        parent = (0...20).to_a
+        view = parent[2, 16]
+        res << rot_half(view).equal?(view) << view << parent
+        begin
+          rot_half(full.freeze)
+        rescue => e
+          res << e.class
+        end
+        res
+        "##,
+    );
+}
+
 /// The slice form `ary[start, len] = other` is JIT-inlined by
 /// `array_slice_assign` when `len` is a literal in `0..=8`: an in-bounds
 /// replacement by an equally long `Array` is a plain copy. Covers the

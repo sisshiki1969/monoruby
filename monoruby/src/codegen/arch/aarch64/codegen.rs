@@ -325,11 +325,20 @@ impl Codegen {
     }
 }
 
-/// Hand-encoded AdvSIMD (NEON) stores for the zero/nil fills. monoasm's
+/// Hand-encoded AdvSIMD (NEON) loads and stores. monoasm's
 /// arm64 DSL has no Q-register forms, so these emit the instruction words
 /// directly; each encoding is pinned against the architectural one by
-/// `neon_fill_encodings` below.
+/// the encoding tests below.
 impl Codegen {
+    /// Swap two pairs of Values. Unscaled offsets allow either half to
+    /// start at an odd element, e.g. the second half of a six-element array.
+    pub(in crate::codegen) fn a64_swap_value_pairs(&mut self, base: u32, lo: i32, hi: i32) {
+        self.jit.emitl(a64_enc::ldur_q(0, base, lo));
+        self.jit.emitl(a64_enc::ldur_q(1, base, hi));
+        self.jit.emitl(a64_enc::stur_q(1, base, lo));
+        self.jit.emitl(a64_enc::stur_q(0, base, hi));
+    }
+
     /// `dup v(vd).2d, x(xn)`: broadcast a 64-bit GPR into both lanes.
     pub(in crate::codegen) fn a64_dup_2d(&mut self, vd: u32, xn: u32) {
         self.jit.emitl(a64_enc::dup_2d(vd, xn));
@@ -386,6 +395,16 @@ pub(crate) mod a64_enc {
     pub(crate) fn dup_2d(vd: u32, xn: u32) -> u32 {
         0x4E08_0C00 | (xn << 5) | vd
     }
+    /// `ldur Qt, [Xn, #imm]` (signed byte offset)
+    pub(crate) fn ldur_q(vt: u32, xn: u32, imm: i32) -> u32 {
+        assert!((-256..256).contains(&imm));
+        0x3CC0_0000 | (((imm as u32) & 0x1ff) << 12) | (xn << 5) | vt
+    }
+    /// `stur Qt, [Xn, #imm]` (signed byte offset)
+    pub(crate) fn stur_q(vt: u32, xn: u32, imm: i32) -> u32 {
+        assert!((-256..256).contains(&imm));
+        0x3C80_0000 | (((imm as u32) & 0x1ff) << 12) | (xn << 5) | vt
+    }
     /// `str Qt, [Xn, #imm]` (unsigned offset, a multiple of 16 up to 65520)
     pub(crate) fn str_q_off(vt: u32, xn: u32, imm: u32) -> u32 {
         assert!(imm % 16 == 0 && imm / 16 < 4096);
@@ -411,6 +430,12 @@ pub(crate) mod a64_enc {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn neon_rotate_encodings() {
+            assert_eq!(ldur_q(1, 10, 24), 0x3CC1_8141); // ldur q1, [x10, #24]
+            assert_eq!(stur_q(0, 10, 24), 0x3C81_8140); // stur q0, [x10, #24]
+        }
 
         /// The words `llvm-mc -triple=aarch64 -show-encoding` gives.
         #[test]
