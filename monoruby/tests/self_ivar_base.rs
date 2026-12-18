@@ -387,3 +387,37 @@ fn self_ivar_base_loaded_on_the_other_way_in() {
         JOIN_PRELUDE,
     );
 }
+
+/// A heap ivar store takes its value straight from the pool register the
+/// value lives in and loads `self` into rdi only for what reads it: the
+/// frozen guard, the type check's slow path, the write barrier.
+#[test]
+fn ivar_store_from_a_register() {
+    run_test(
+        r#"
+        class H
+          def initialize
+            @a = 0; @b = 0; @c = 0; @d = 0; @e = 0
+            @f = 0; @g = 0; @h = 0; @i = 0; @j = 1
+          end
+          def step(x)
+            t = x * 2
+            @h = t
+            @i = t + 1
+            @j = x % 7 == 6 ? "s#{x}" : t
+            @g = [x]
+            @h + @i
+          end
+          def sum = [@h, @i, @j, @g]
+        end
+        h = H.new
+        out = []
+        200.times { |i| out << h.step(i) }
+        out << h.sum
+        h.freeze
+        out << (h.step(3) rescue $!.class)
+        out << h.sum
+        [out.size, out.first(3), out.last(3)]
+        "#,
+    );
+}

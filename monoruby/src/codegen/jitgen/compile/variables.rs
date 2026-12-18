@@ -123,17 +123,35 @@ impl<'a> JitContext<'a> {
         // neither does any store into a `self` proven young (the barrier
         // records old → young edges only).
         let wb = !self_young && !state.is_guarded_immediate(src);
-        state.load(ir, src, GP::Rax);
         let slot = src;
-        let src = GP::Rax;
-        ir.self2reg(GP::Rdi);
+        // A value in a pool register is stored from there, unless the
+        // write barrier, which can call out, has to read it afterwards.
+        let src = match state.gp_regfile.reg_of(slot) {
+            Some(reg) if !wb => reg,
+            _ => {
+                state.load(ir, slot, GP::Rax);
+                GP::Rax
+            }
+        };
+        let is_object_ty = self.self_ty() == Some(ObjTy::OBJECT);
+        let inline = is_object_ty && ivarid.is_inline();
+        // `self` in rdi: for the frozen guard, the type check's slow path,
+        // an inline store (addressed through it) and the write barrier. A
+        // heap store through the base register with none of them needs
+        // nothing of it.
+        if !frozen_checked
+            || inline
+            || wb
+            || Self::ivar_ty_check_needed(state, self_class, ivarid, slot)
+        {
+            ir.self2reg(GP::Rdi);
+        }
         if !frozen_checked {
             let deopt = ir.new_deopt(state);
             ir.guard_frozen(deopt);
         }
         self.ivar_ty_check(state, ir, self_class, ivarid, slot, src);
-        let is_object_ty = self.self_ty() == Some(ObjTy::OBJECT);
-        if is_object_ty && ivarid.is_inline() {
+        if inline {
             ir.push(AsmInst::StoreIVarInline { src, ivarid, wb });
         } else {
             ir.self_ivar_base();
@@ -242,10 +260,10 @@ impl<'a> JitContext<'a> {
         slot: SlotId,
         src: GP,
     ) {
-        let expect = crate::ivar_ty::ivar_ty(class, ivarid);
-        if expect.is_top() || Self::ivar_ty_conforms(state, slot, expect) {
+        if !Self::ivar_ty_check_needed(state, class, ivarid, slot) {
             return;
         }
+        let expect = crate::ivar_ty::ivar_ty(class, ivarid);
         // The check's slow path may widen a state a typed load relies on.
         // While the class version stands checked, the slow path re-checks
         // it after a widening call (the call poisons the units that
@@ -277,6 +295,18 @@ impl<'a> JitContext<'a> {
         // per class (#2536). Typed loads and folded loads
         // (`ivar_ty_for_load`, `ivar_const`) do depend on the state, and
         // record it.
+    }
+
+    /// Does a store of *slot* into ivar *ivarid* of a *class* instance
+    /// need a type check (`Self::ivar_ty_check`)?
+    fn ivar_ty_check_needed(
+        state: &AbstractState,
+        class: ClassId,
+        ivarid: IvarId,
+        slot: SlotId,
+    ) -> bool {
+        let expect = crate::ivar_ty::ivar_ty(class, ivarid);
+        !(expect.is_top() || Self::ivar_ty_conforms(state, slot, expect))
     }
 
     /// Does every value *slot* can hold at run time leave *expect* as is?
