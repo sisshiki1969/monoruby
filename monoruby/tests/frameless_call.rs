@@ -2370,3 +2370,40 @@ fn frameless_calls_share_the_window_self() {
         "#,
     );
 }
+
+/// A frameless call whose result is discarded returns without loading it,
+/// and a return path that would only jump to the call's continuation is
+/// that jump: several return paths (an elided Array, `nil`, an ivar), a
+/// constructor in statement position, and a later deopt all agree.
+#[test]
+fn frameless_discarded_returns() {
+    run_test(
+        r#"
+        class Pt
+          def initialize(x) = @x = x
+        end
+        class R
+          attr_reader :n
+          def initialize = (@n = 0; @k = 1)
+          def side(i)
+            @n += @k
+            return [i, i] if i % 3 == 0
+            return nil if i % 3 == 1
+            @n
+          end
+          def go(i)
+            side(i)
+            side(i + 1)
+            Pt.new(i)
+            @n
+          end
+        end
+        r = R.new
+        out = []
+        300.times { |i| out << r.go(i) }
+        r.instance_variable_set(:@k, 0.5)
+        3.times { |i| out << r.go(i) }
+        [out.size, out.first(5), out.last(4), r.n]
+        "#,
+    );
+}

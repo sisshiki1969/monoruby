@@ -894,6 +894,31 @@ impl AsmIr {
         self.window_self_at = None;
     }
 
+    ///
+    /// Whether this IR (a return segment) emits nothing but its `Ret`.
+    ///
+    pub(super) fn is_bare_ret(&self) -> bool {
+        matches!(self.inst.last(), Some(AsmInst::Ret))
+            && self.inst[..self.inst.len() - 1]
+                .iter()
+                .all(|i| matches!(i, AsmInst::BcIndex(_)))
+    }
+
+    ///
+    /// Turn every branch to one of *segs* — return segments that are a
+    /// bare `Ret` (`JitContext::build_return_segments`) — into the `Ret`
+    /// itself.
+    ///
+    pub(super) fn thread_bare_returns(&mut self, segs: &[JitLabel]) {
+        for inst in self.inst.iter_mut() {
+            if let AsmInst::Br(l) = inst
+                && segs.contains(l)
+            {
+                *inst = AsmInst::Ret;
+            }
+        }
+    }
+
     pub(super) fn ends_with_ret(&self) -> bool {
         matches!(self.inst.last(), Some(AsmInst::Ret))
     }

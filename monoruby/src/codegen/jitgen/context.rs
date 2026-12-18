@@ -372,6 +372,19 @@ impl AsmInfo {
                 .any(|(ir, _, _)| ir.entry_rdi_used())
     }
 
+    /// See [`AsmIr::thread_bare_returns`].
+    fn thread_bare_returns(&mut self, segs: &[JitLabel]) {
+        for (_, ir) in self.ir.iter_mut() {
+            ir.thread_bare_returns(segs);
+        }
+        for (ir, _) in self.inline_bridges.values_mut() {
+            ir.thread_bare_returns(segs);
+        }
+        for (ir, _, _) in self.outline_bridges.iter_mut() {
+            ir.thread_bare_returns(segs);
+        }
+    }
+
     pub(super) fn reads_frame_header(&self) -> bool {
         self.ir.iter().any(|(_, ir)| ir.reads_frame_header())
             || self
@@ -4933,6 +4946,7 @@ impl<'a> JitContext<'a> {
         // sizes the table (`Preparation`), which those paths may not have
         // made.
         // Only a frameless callee on its caller's `self` hands it back.
+        let mut bare = vec![];
         let want_ivar_base = ret_ivar_base
             && callee_frameless
             && frame.asm_info.self_is_callers
@@ -5022,6 +5036,12 @@ impl<'a> JitContext<'a> {
                 let src = float_ret_src(inner.mode(ret_slot))
                     .expect("float_return edge carries no raw f64");
                 ir.float_ret_store(src);
+            } else if discarded && callee_frameless {
+                // Nothing reads the result of a frameless call that
+                // discards it, nor tests rax for an error return (a
+                // frameless body has none: its exits leave by redo or
+                // materialization), so the register is left as it is —
+                // an elided object kept in the slot is never built.
             } else if virt.is_some() {
                 // The call site discards the result (an edge keeps the
                 // object only then, `return_discarded`): it is never
@@ -5043,7 +5063,16 @@ impl<'a> JitContext<'a> {
             }
             ir.push(AsmInst::Ret);
             ret_ivar_base &= ends_with_base;
+            // A segment of a frameless body that is nothing but its `Ret`
+            // (a jump to the call's continuation): the path branches
+            // there straight away.
+            if callee_frameless && ir.is_bare_ret() {
+                bare.push(seg);
+            }
             frame.outline_bridges.push((ir, seg, bbid));
+        }
+        if !bare.is_empty() {
+            frame.asm_info.thread_bare_returns(&bare);
         }
         frame.ret_ivar_base = ret_ivar_base;
         Some(target)
