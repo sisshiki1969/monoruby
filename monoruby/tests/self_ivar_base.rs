@@ -491,3 +491,37 @@ fn array_index_from_pool_registers() {
         "#,
     );
 }
+
+// A compare that ends a block reads its popped operands from their
+// registers and stores them nowhere; the rarely taken side (left to the
+// interpreter, then compiled) and a Float compare still see the right
+// values.
+#[test]
+fn compare_branch_leaves_dead_operands_unstored() {
+    run_test(
+        r#"
+        class Clk
+          def initialize
+            @a = 0; @b = 0; @c = 0; @d = 0; @e = 0; @f = 0
+            @h = 0; @t = 1_000_000; @n = 0; @x = 0.5
+          end
+          def tick
+            @h += 1
+            @n += 1 if @t <= @h
+            @n += 10 if @x * 2.0 > @h * 0.25
+          end
+          def run(k)
+            k.times { tick }
+            [@h, @n]
+          end
+          def lower(t) = @t = t
+        end
+        c = Clk.new
+        r = [c.run(3000)]
+        c.lower(2990)
+        r << c.run(50)
+        r << c.run(3000)
+        r
+        "#,
+    );
+}

@@ -1030,6 +1030,10 @@ impl AbstractState {
         // before the compare (the operands' registers still hold their values
         // for it), leaving the file empty for both successors.
         self.gp_regfile.invalidate(dst);
+        // The operands popped past this instruction are read by the compare
+        // from their registers and by no one after it: not stored home.
+        let next_sp = self.next_sp();
+        self.gp_regfile.free_above_sp(next_sp);
         self.flush_gp_keep_pin(ir);
         match rhs_gp {
             Some((rhs_gp, _)) => ir.cmp_flags(lhs_gp, rhs_gp),
@@ -1061,6 +1065,10 @@ impl AbstractState {
         let (rhs_gp, _) = self.gp_ensure(ir, rhs, &[lhs_gp]);
         // Block terminator, as in `gen_cmp_integer_flags`.
         self.gp_regfile.invalidate(dst);
+        // The operands popped past this instruction are read by the compare
+        // from their registers and by no one after it: not stored home.
+        let next_sp = self.next_sp();
+        self.gp_regfile.free_above_sp(next_sp);
         self.flush_gp_keep_pin(ir);
         ir.cmp_flags(lhs_gp, rhs_gp);
         self.def_C(dst, Value::nil());
@@ -1341,6 +1349,8 @@ impl AbstractState {
         if let Some(op) = self.imm_operand(info, true) {
             let lhs = self.load_imm_operand(ir, op);
             self.gp_regfile.invalidate(dst);
+            let next_sp = self.next_sp();
+            self.gp_regfile.free_above_sp(next_sp);
             self.flush_gp_keep_pin(ir);
             ir.push(AsmInst::FloatCmpFlagsImm { lhs, rhs: op.imm });
             self.def_C(dst, Value::nil());
@@ -1349,6 +1359,10 @@ impl AbstractState {
         }
         let mode = self.load_binary_fpr(ir, info);
         self.gp_regfile.invalidate(dst);
+        // The operands popped past this instruction are read by the compare
+        // from their registers and by no one after it: not stored home.
+        let next_sp = self.next_sp();
+        self.gp_regfile.free_above_sp(next_sp);
         self.flush_gp_keep_pin(ir);
         ir.float_cmp_flags(mode);
         self.def_C(dst, Value::nil());
