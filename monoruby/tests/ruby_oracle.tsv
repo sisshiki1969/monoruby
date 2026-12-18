@@ -476,6 +476,7 @@
 0f6ac161a1e3d9ede594b15d92879766	3.1	class Foo; def to_int; 1; end; end\n            3.14159.round(Foo.ne
 0f6f971d89e499d4f67b8eb421c0b932	31	class A\n          def foo(x)\n            x + 1\n          end\n        en
 0f7854c323890232e4b92d7171cfc4c8	5310	r = []\n            60.times do |i|\n              x = i\n            
+0f8e36615550ad2f38969f5c8feb6413	[303, [2, 4, 6, 8, 10], [600, 601.0, 602.0, 603.0], 603.0]	class Pt\n          def initialize(x) = @x = x\n        end\n        class
 0f944c152cbd15e6eb219e28bc9f82d1	"#<data M amount=42, unit=\\"km\\">"	M = Data.define(:amount, :unit)\nM.new(42, "km").inspect
 0faacf92f84e04308db3213154815213	true	S = Struct.new(:a, :b)\n            \n\n            s = S.new(10, 20)\n
 0fad95fbec2c814a7d1022e83489731a	:OVERRIDDEN	class String; def ===(o); :OVERRIDDEN; end; end; "a" === "b"
