@@ -11,16 +11,27 @@ impl Codegen {
     /// mapped past the +-128 MB range of `b` / `b.cond`.
     ///
     /// ### in
-    /// - x4 (Rdi): the Array
-    /// - x3 (Rsi): the index as a tagged Fixnum (not read for `U16`)
+    /// - base: the Array (x4 (Rdi), or a pool register, which is kept)
+    /// - idx: the index as a tagged Fixnum (x3 (Rsi), or a pool register,
+    ///   which is kept; not read for `U16`)
     ///
     /// ### out
     /// - dst: the element, nil when the index is out of range
     ///
     /// ### destroy
-    /// - x0, x3, x9, x10, x11
+    /// - x0, x3, x4, x9, x10, x11
     ///
-    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
+    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP, base: GP, idx: GP) {
+        // The x86-64 lowering reads a pool register in place; here the
+        // operands are moved into the fixed registers first.
+        if base != GP::Rdi {
+            let b = base.a64().0;
+            monoasm_arm64! { &mut self.jit, mov x4, x(b); }
+        }
+        if !matches!(kind, ArrayIndexKind::U16(_)) && idx != GP::Rsi {
+            let i = idx.a64().0;
+            monoasm_arm64! { &mut self.jit, mov x3, x(i); }
+        }
         let out_range = self.jit.label();
         let load = self.jit.label();
         let exit = self.jit.label();

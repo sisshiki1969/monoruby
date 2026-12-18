@@ -1046,6 +1046,23 @@ impl<'a> JitContext<'a> {
             }
         }
 
+        // `send(name, ..)` with a name not known here: test the names the
+        // site has been interpreted with (`compile_send_name_dispatch`).
+        let name_dispatch = self.store.is_object_send(func_id)
+            && !self.in_dispatch_arm()
+            && !self.in_set_guarded_arm()
+            && !callsite.pmc.is_polymorphic()
+            && callsite.send_direct.is_none()
+            && callsite.pos_num > 0
+            && state.is_symbol_literal(callsite.args).is_none();
+        if name_dispatch
+            && let Some(res) = self.compile_send_name_dispatch(
+                state, ir, recv_class, func_id, visibility, callid, recv_miss,
+            )?
+        {
+            return Ok(res);
+        }
+        let callsite = &self.store[callid];
         let recv = callsite.recv;
 
         // A callee that can capture this frame with no block handed out:
@@ -1709,7 +1726,7 @@ impl<'a> JitContext<'a> {
                 self.frameless.watch = false;
                 if recv_class_proven
                     && !callee_loops
-                    && !self.in_dispatch_arm()
+                    && self.frameless_allowed_in_arm()
                     && !callee_forwards_block
                     && !self.iseq_on_specialization_stack(iseq)
                     && frameless_call::eligible(&self.store, func_id, iseq, callid)
@@ -2094,6 +2111,9 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header: _,
+            entry_rdi: _,
+            self_ivar_base: _,
+            ret_unfrozen: _,
         } = {
             self.current_frame_mut().landing_sink = true;
             let compiled = self.compile_specialized_func(
@@ -2245,7 +2265,7 @@ impl<'a> JitContext<'a> {
                     edge.set_S(slot);
                 }
             }
-            self.new_side_branch(bc_pos, dest_bb, edge, dest);
+            self.new_side_branch(bc_pos, dest_bb, edge, dest, EdgeFacts::default());
         }
     }
 
@@ -2332,6 +2352,7 @@ impl<'a> JitContext<'a> {
                     });
                     if on_self {
                         state.set_self_ivar_set(ivarid);
+                        self.note_unset_check(ivarid);
                     }
                 }
                 state.def_C(dst, v);
@@ -2363,6 +2384,7 @@ impl<'a> JitContext<'a> {
                     });
                     if on_self {
                         state.set_self_ivar_set(ivarid);
+                        self.note_unset_check(ivarid);
                     }
                 }
                 if let Some((g, _)) = typed {
@@ -2989,6 +3011,18 @@ impl<'a> JitContext<'a> {
         // never asks for one.
         self.current_frame_mut().landing_sink = !frameless;
         let splice_widen_mark = self.widen_log_mark();
+        // The buffer is live here, so `self`'s table exists and the call
+        // can hand it over (`AsmInfo::entry_ivar_base`).
+        self.pending_entry_ivar_base = frameless && ir.self_ivar_base_live();
+        // Nothing runs between the instruction head and a frameless body.
+        self.pending_unfrozen_self = frameless
+            && (self.instr_unfrozen_contains(SlotId::self_()) || ir.self_unfrozen_live());
+        self.pending_entry_guards = if frameless {
+            state.version_guards()
+        } else {
+            [false; 3]
+        };
+        let redo_calls_before = self.frameless_redo_calls;
         let compiled = self.compile_specialized_func(
             state,
             iseq,
@@ -3027,6 +3061,9 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
+            entry_rdi,
+            self_ivar_base,
+            ret_unfrozen,
         } = compiled;
         let rest_elided = handover.is_some();
         // The call site passes a block literal: if the callee heapifies
@@ -3067,6 +3104,40 @@ impl<'a> JitContext<'a> {
             }
         }
         if frameless {
+            // A body that hands a call it would have made back to us (see
+            // `frameless_redo_calls`) has its redo served here, in this
+            // framed frame, by the ordinary call rather than a deopt:
+            //
+            //         <the frameless body>  --redo-->  fallback
+            //         br merge
+            //   fallback:
+            //         <the call, framed>
+            //   merge:
+            //
+            // The redo leaves the body with this frame as it stood before
+            // the call, which is the dispatch's entry state.
+            let fallback = if self.frameless_redo_calls > redo_calls_before
+                && !self.in_frameless_frame()
+                && bmethod_outer.is_none()
+                && self.store[callid].is_simple()
+                && self.store[callid].block_fid.is_none()
+                && self
+                    .pending_class_new_redo
+                    .is_none_or(|(site, _)| site != callid)
+            {
+                let cs = &self.store[callid];
+                let mut operands = vec![cs.recv];
+                operands.extend((0..cs.pos_num).map(|i| cs.args + i));
+                let (entry, merge) = self.declare_merge(state, ir, &operands, dst);
+                *state = entry.clone();
+                let label = self.label();
+                ir.redirect_deopts(label);
+                let redo = ir.new_deopt(state);
+                ir.end_deopt_redirect();
+                Some((entry, merge, label, redo))
+            } else {
+                None
+            };
             // The callee's body runs in a window of this frame: reserve it,
             // and find where it is.
             self.note_inline_window(spec_id);
@@ -3081,7 +3152,7 @@ impl<'a> JitContext<'a> {
                     self.pending_class_new_redo = None;
                     Some(redo)
                 }
-                _ => None,
+                _ => fallback.as_ref().map(|&(_, _, _, redo)| redo),
             };
             state.send_frameless(
                 ir,
@@ -3095,10 +3166,40 @@ impl<'a> JitContext<'a> {
                 &float_args,
                 redo,
                 reads_header,
+                entry_rdi,
+                self_ivar_base,
             );
+            // The body ran no Ruby code on its way to any return.
+            if ret_unfrozen {
+                self.prove_unfrozen(SlotId::self_());
+                ir.assume_self_unfrozen();
+            }
             let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
             state.capture_guard_after_call(ir, &self.store, dst);
-            return Ok(res);
+            let Some((entry, merge, label, _)) = fallback else {
+                return Ok(res);
+            };
+            match res {
+                CompileResult::Continue => self.end_arm(state.clone(), ir, &merge, true),
+                CompileResult::Cease | CompileResult::Raise => {}
+                other => unreachable!("a frameless call answered {other:?}"),
+            }
+            ir.push(AsmInst::Label(label));
+            let mut rest = entry;
+            self.settle_virtual_args(&mut rest, ir, callid);
+            rest.send(
+                ir,
+                &self.store,
+                callid,
+                fid,
+                fid,
+                Some(recv_class.id()),
+                None,
+                None,
+            );
+            self.end_arm(rest, ir, &merge, false);
+            self.bind_merge(state, ir, merge);
+            return Ok(CompileResult::Continue);
         }
         let evict = ir.new_evict();
         // Pre-flush GP-pool snapshot for direct argument stores — see
@@ -3166,6 +3267,18 @@ pub(super) struct SpecializedCompileResult {
     /// written at the call ([`AsmInfo::reads_frame_header`]). Always
     /// `false` for a framed callee, which builds its header itself.
     pub reads_header: bool,
+    /// A frameless body counts on its caller leaving `self` in rdi
+    /// ([`AsmIr::entry_rdi_used`]). Always `true` for a framed callee.
+    pub entry_rdi: bool,
+    /// A frameless callee on its caller's `self` (`AsmInfo::self_is_callers`):
+    /// `(entry, ret)`. It is entered with the caller's ivar buffer in the
+    /// base register when `entry` ([`AsmInfo::entry_ivar_base`]), and gives
+    /// it back when `ret` ([`JitStackFrame::ret_ivar_base`]). `None` for any
+    /// other callee.
+    pub self_ivar_base: Option<(bool, bool)>,
+    /// A frameless callee on its caller's `self` returns with `self`
+    /// proven unfrozen ([`JitStackFrame::ret_unfrozen`]).
+    pub ret_unfrozen: bool,
 }
 
 impl SpecializedCompileResult {
@@ -3205,6 +3318,9 @@ impl SpecializedCompileResult {
             float_return,
             // The memo never holds a frameless callee.
             reads_header: false,
+            entry_rdi: true,
+            self_ivar_base: None,
+            ret_unfrozen: false,
         }
     }
 }
@@ -3453,7 +3569,16 @@ impl<'a> JitContext<'a> {
             && !bmethod
             && self.store[callid].recv == SlotId::self_()
             && self.self_class() == self_class;
+        let unfrozen = std::mem::take(&mut self.pending_unfrozen_self);
+        frame.asm_info.self_unfrozen = frameless
+            && same_self
+            && unfrozen
+            && !self.store[iseq_id].bb_info.has_loop();
         frame.asm_info.self_is_callers = frameless && same_self;
+        let entry_ivar_base = std::mem::take(&mut self.pending_entry_ivar_base);
+        frame.asm_info.entry_ivar_base = frameless && same_self && entry_ivar_base;
+        let entry_guards = std::mem::take(&mut self.pending_entry_guards);
+        frame.asm_info.entry_guards = if frameless { entry_guards } else { [false; 3] };
         if same_self {
             frame.set_same_self();
         } else if outer.is_some() && !bmethod {
@@ -3475,7 +3600,10 @@ impl<'a> JitContext<'a> {
         // this call's subtree are drained below if the subtree turns out
         // to contain a deopt-able exit or a generic yield.
         let kept_mark = self.kept_outer_views_mark();
-        let mut frame = self.specialized_compile(state, callid, frame)?;
+        // The body is compiled as any other, also when its call sits in a
+        // `send` name-dispatch arm (`JitContext::frameless_arm`; nothing
+        // else is specialized inside an arm).
+        let mut frame = self.outside_arm(|this| this.specialized_compile(state, callid, frame))?;
         // The resume chain already carries the callee's compile-time
         // capture verdicts per frame; if the resumed frame's own flag
         // dropped, propagate along its lexical chain (the frames a
@@ -3502,6 +3630,10 @@ impl<'a> JitContext<'a> {
         let frame_float_return = frame.float_return;
         let frame_has_boxed_return = frame.has_boxed_return;
         let frame_reads_header = frameless && frame.asm_info.reads_frame_header();
+        let frame_entry_rdi = !frameless || frame.asm_info.entry_rdi_used();
+        let frame_self_ivar_base = (frameless && frame.asm_info.self_is_callers)
+            .then_some((frame.asm_info.entry_ivar_base, frame.ret_ivar_base));
+        let frame_ret_unfrozen = frameless && frame.asm_info.self_is_callers && frame.ret_unfrozen;
         // `has_exception_handler` taints the return state so the caller
         // doesn't propagate a speculative `Const` past us: the BB graph
         // doesn't include rescue/ensure successors, so the computed
@@ -3604,6 +3736,9 @@ impl<'a> JitContext<'a> {
             using_fpr: frame_using_fpr,
             float_return: frame_float_return,
             reads_header: frame_reads_header,
+            entry_rdi: frame_entry_rdi,
+            self_ivar_base: frame_self_ivar_base,
+            ret_unfrozen: frame_ret_unfrozen,
         })
     }
 

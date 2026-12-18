@@ -211,6 +211,82 @@ fn setivar_frozen_check_folding() {
 }
 
 #[test]
+fn setivar_frozen_proof_across_blocks_and_calls() {
+    // The proof that `self` is not frozen is carried across block
+    // boundaries when every way in carries it, and to and from a
+    // frameless callee on the same `self`. A `freeze` on any one way in,
+    // or inside the callee, must still make the next store raise.
+    run_test(
+        r##"
+        class P
+          attr_reader :a, :b, :c, :d
+          def merge(i, x)
+            @a = i
+            if x
+              freeze
+            else
+              i += 1
+            end
+            @b = i          # one way in froze self: must guard
+          end
+          def merge_clean(i, x)
+            @a = i
+            v = x ? i + 1 : i + 2
+            @b = v          # every way in proven: no guard needed
+            @c = v + 1
+          end
+          def set_b(i) = (@b = i)
+          def maybe_freeze(x) = (freeze if x)
+          def hand_over(i, x)
+            @a = i
+            maybe_freeze(x)
+            set_b(i)        # entered unproven: guards, raises
+          end
+          def set_c_then(x)
+            @c = 1
+            freeze if x
+            nil
+          end
+          def hand_back(i, x)
+            @a = i
+            set_c_then(x)   # returns unproven
+            @d = i          # must guard, raises
+          end
+          def through_loop(i, x)
+            @a = i
+            j = 0
+            while j < 3
+              freeze if x && j == 1
+              j += 1
+            end
+            @b = j          # a loop head proves nothing
+          end
+        end
+        r = []
+        25.times do |k|
+          p = P.new
+          p.merge(k, false)
+          p.merge_clean(k, k.odd?)
+          p.hand_over(k, false)
+          p.hand_back(k, false)
+          p.through_loop(k, false)
+          r << [p.a, p.b, p.c, p.d]
+        end
+        [:merge, :hand_over, :hand_back, :through_loop].each do |m|
+          p = P.new
+          begin
+            p.send(m, 100, true)
+            r << [m, :no_raise]
+          rescue FrozenError
+            r << [m, :raised, p.a, p.b, p.c, p.d]
+          end
+        end
+        r
+        "##,
+    );
+}
+
+#[test]
 fn setivar_float_value_keeps_barrier() {
     // Guarded::Float is not proof of an immediate: a non-flonum f64 boxes
     // to a heap Float RValue on the way into the ivar.

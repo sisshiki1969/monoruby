@@ -211,6 +211,14 @@ pub(in crate::codegen) struct AsmInfo {
     ///
     pub(super) self_fresh: bool,
     ///
+    /// A loop-free frameless callee on its caller's `self`, called where
+    /// the caller had proven `self` unfrozen: like [`Self::self_fresh`]
+    /// for the frozen guard of its ivar stores (`self` is proven unfrozen
+    /// at the head of every basic block until the first instruction that
+    /// could run Ruby code), but `self` is not young.
+    ///
+    pub(super) self_unfrozen: bool,
+    ///
     /// A framed callee specialized at a call site where it could not be
     /// frameless only because of a branch side that runs rarely: the
     /// side is watched (`ColdSide::Watch`, `FramelessPolicy::watch`).
@@ -222,6 +230,18 @@ pub(in crate::codegen) struct AsmInfo {
     /// ivar table covers this frame too (`Codegen::self_ivars_prepared`).
     ///
     pub(super) self_is_callers: bool,
+    ///
+    /// A frameless callee on its caller's `self` whose call site holds
+    /// `self`'s ivar buffer in the base register (so the table exists):
+    /// the callee is entered with the base live (`send_frameless`).
+    ///
+    pub(super) entry_ivar_base: bool,
+    ///
+    /// The version guards (class, ivar type, constant) a frameless callee's
+    /// call site holds: its entry starts from them
+    /// (`AbstractState::adopt_version_guards`).
+    ///
+    pub(super) entry_guards: [bool; 3],
     ///
     /// Level of inlining.
     ///
@@ -340,6 +360,31 @@ impl AsmInfo {
     /// the header written at the call only when it does
     /// (`AbstractState::fill_window`).
     ///
+    pub(super) fn entry_rdi_used(&self) -> bool {
+        self.ir.iter().any(|(_, ir)| ir.entry_rdi_used())
+            || self
+                .inline_bridges
+                .values()
+                .any(|(ir, _)| ir.entry_rdi_used())
+            || self
+                .outline_bridges
+                .iter()
+                .any(|(ir, _, _)| ir.entry_rdi_used())
+    }
+
+    /// See [`AsmIr::thread_bare_returns`].
+    fn thread_bare_returns(&mut self, segs: &[JitLabel]) {
+        for (_, ir) in self.ir.iter_mut() {
+            ir.thread_bare_returns(segs);
+        }
+        for (ir, _) in self.inline_bridges.values_mut() {
+            ir.thread_bare_returns(segs);
+        }
+        for (ir, _, _) in self.outline_bridges.iter_mut() {
+            ir.thread_bare_returns(segs);
+        }
+    }
+
     pub(super) fn reads_frame_header(&self) -> bool {
         self.ir.iter().any(|(_, ir)| ir.reads_frame_header())
             || self
@@ -357,8 +402,11 @@ impl AsmInfo {
             jit_type: self.jit_type.clone(),
             frameless: self.frameless,
             self_fresh: self.self_fresh,
+            self_unfrozen: self.self_unfrozen,
             watch_branches: self.watch_branches,
             self_is_callers: self.self_is_callers,
+            entry_ivar_base: self.entry_ivar_base,
+            entry_guards: self.entry_guards,
             specialize_level: self.specialize_level,
             iseq_id: self.iseq_id,
             self_class: self.self_class,
@@ -597,6 +645,9 @@ pub(super) struct ReturnEdge {
     /// The elided object the returned slot holds, left in place for the
     /// segment to drop or allocate (`doc/escape_analysis.md` §8).
     virt: Option<VirtualSrc>,
+    /// [`SELF_IVAR_BASE`](super::asmir::SELF_IVAR_BASE) holds `self`'s
+    /// ivar buffer at the branch to the segment.
+    ivar_base: bool,
 }
 
 pub(super) struct JitStackFrame {
@@ -806,6 +857,25 @@ pub(super) struct JitStackFrame {
     pub(super) has_boxed_return: bool,
 
     ///
+    /// Every compiled return of this frame reaches its call site's
+    /// continuation with `self`'s ivar buffer in the base register: each
+    /// branches to its segment with it (`ReturnEdge::ivar_base`), no
+    /// segment touches it, and no `break` / non-local `return` lands at
+    /// the continuation. Decided in `build_return_segments`; read only for
+    /// a frameless callee on its caller's `self` (`send_frameless`).
+    ///
+    pub(super) ret_ivar_base: bool,
+
+    ///
+    /// Every compiled return of this frame is reached with `self` proven
+    /// unfrozen (the unfrozen-slot proofs, `JitContext::unfrozen_slots`),
+    /// and no `break` / non-local `return` lands at the continuation.
+    /// Read only for a frameless callee on its caller's `self`, whose
+    /// caller then keeps the proof past the call (`send_frameless`).
+    ///
+    pub(super) ret_unfrozen: bool,
+
+    ///
     /// This frame's compiled return segments hand the value to the call
     /// site as a raw f64 in the float-return register rather than boxed
     /// in rax (`AsmInst::FloatRetStore`). Decided once, in
@@ -961,8 +1031,11 @@ impl JitStackFrame {
                 jit_type,
                 frameless: false,
                 self_fresh: false,
+                self_unfrozen: false,
                 watch_branches: false,
                 self_is_callers: false,
+                entry_ivar_base: false,
+                entry_guards: [false; 3],
                 specialize_level,
                 iseq_id,
                 self_class,
@@ -1010,6 +1083,8 @@ impl JitStackFrame {
             kw_routed: false,
             kw_vetoed: false,
             has_boxed_return: false,
+            ret_ivar_base: false,
+            ret_unfrozen: true,
             float_return: false,
             spliced_ensures: HashMap::default(),
             pending_splice_landing: None,
@@ -1050,6 +1125,8 @@ impl JitStackFrame {
             kw_routed: self.kw_routed,
             kw_vetoed: self.kw_vetoed,
             has_boxed_return: self.has_boxed_return,
+            ret_ivar_base: self.ret_ivar_base,
+            ret_unfrozen: self.ret_unfrozen,
             float_return: self.float_return,
             spliced_ensures: self.spliced_ensures.clone(),
             pending_splice_landing: self.pending_splice_landing,
@@ -1214,6 +1291,24 @@ pub(crate) struct JitContext<'a> {
     /// gets, for the same reason.
     ///
     in_set_guarded_arm: bool,
+    ///
+    /// Inside an arm of a `send` name dispatch
+    /// (`JitContext::compile_send_name_dispatch`): a dispatch arm that may
+    /// still expand its call frameless. A frameless body needs none of what
+    /// the arm rules out — it asks for no splice landing and spawns no
+    /// branch entry into this frame's CFG, and a body that fails to compile
+    /// rolls back to the ordinary call — and it is compiled as any other
+    /// (`try_frameless_iseq` leaves the arm for it).
+    ///
+    frameless_arm: bool,
+    ///
+    /// How many calls a frameless body has handed back to its caller so
+    /// far (`index_dispatch`): a call it would have made, which a frameless
+    /// body may not, became a redo of the whole frameless call. The framed
+    /// caller of such a body serves the redo with an ordinary call instead
+    /// of a deopt (`specialized_iseq`).
+    ///
+    pub(super) frameless_redo_calls: usize,
 
     ///
     /// Class version at compile time.
@@ -1297,6 +1392,28 @@ pub(crate) struct JitContext<'a> {
     /// frame is marked `AsmInfo::self_fresh`. Taken by the frame's
     /// creation (`compile_specialized_func_uncached`).
     pub(super) pending_fresh_self: bool,
+    ///
+    /// The frameless call being compiled is made where `self` is proven
+    /// unfrozen; taken by the callee's frame (`AsmInfo::self_unfrozen`).
+    ///
+    pub(super) pending_unfrozen_self: bool,
+    ///
+    /// Set by a frameless call site whose `self`'s ivar buffer is in the
+    /// base register; taken by the callee's compile
+    /// (`AsmInfo::entry_ivar_base`).
+    ///
+    pub(super) pending_entry_ivar_base: bool,
+    ///
+    /// The same, for the version guards (`AsmInfo::entry_guards`).
+    ///
+    pub(super) pending_entry_guards: [bool; 3],
+    ///
+    /// The ivar slots an unset check was emitted for (`IvarUnset`), each
+    /// with the frame its `self` comes from (`Self::self_origin`): what a
+    /// loop's analysis collects to check once at the loop's entry instead
+    /// (`incoming_context`).
+    ///
+    pub(super) unset_checks: Vec<(usize, IvarId)>,
     /// Set by `call` for the specialized compile it is about to start:
     /// the call site passes `&:sym`, the Symbol a compile-time constant.
     /// Taken by the frame's creation as its `given_symbol`.
@@ -1404,6 +1521,8 @@ impl<'a> JitContext<'a> {
             instr_unfrozen: Vec::new(),
             in_dispatch_arm: false,
             in_set_guarded_arm: false,
+            frameless_arm: false,
+            frameless_redo_calls: 0,
             class_version,
             const_version,
             deps: UnitDeps::default(),
@@ -1416,6 +1535,10 @@ impl<'a> JitContext<'a> {
             kept_outer_views: vec![],
             same_target_classes: None,
             pending_fresh_self: false,
+            pending_unfrozen_self: false,
+            pending_entry_ivar_base: false,
+            pending_entry_guards: [false; 3],
+            unset_checks: vec![],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             outer_claim_barrier: false,
@@ -1470,6 +1593,8 @@ impl<'a> JitContext<'a> {
             instr_unfrozen: Vec::new(),
             in_dispatch_arm: false,
             in_set_guarded_arm: false,
+            frameless_arm: false,
+            frameless_redo_calls: 0,
             class_version: self.class_version,
             const_version: self.const_version,
             // Only the code generation pass records what the unit assumed.
@@ -1490,6 +1615,10 @@ impl<'a> JitContext<'a> {
             // live across a context clone.
             same_target_classes: None,
             pending_fresh_self: false,
+            pending_unfrozen_self: false,
+            pending_entry_ivar_base: false,
+            pending_entry_guards: [false; 3],
+            unset_checks: vec![],
             pending_given_symbol: None,
             pending_class_new_redo: None,
             loop_hoist_disabled: self.loop_hoist_disabled.clone(),
@@ -1626,9 +1755,48 @@ impl<'a> JitContext<'a> {
     pub(super) fn with_arm<R>(&mut self, set_guarded: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         let saved = std::mem::replace(&mut self.in_dispatch_arm, true);
         let saved_set = std::mem::replace(&mut self.in_set_guarded_arm, set_guarded);
+        let saved_frameless = std::mem::replace(&mut self.frameless_arm, false);
         let r = f(self);
         self.in_dispatch_arm = saved;
         self.in_set_guarded_arm = saved_set;
+        self.frameless_arm = saved_frameless;
+        r
+    }
+
+    ///
+    /// Run *f* inside an arm of a `send` name dispatch: a dispatch arm with
+    /// a proven receiver whose call may still expand frameless (see
+    /// `frameless_arm`).
+    ///
+    pub(super) fn with_frameless_arm<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::replace(&mut self.in_dispatch_arm, true);
+        let saved_set = std::mem::replace(&mut self.in_set_guarded_arm, false);
+        let saved_frameless = std::mem::replace(&mut self.frameless_arm, true);
+        let r = f(self);
+        self.in_dispatch_arm = saved;
+        self.in_set_guarded_arm = saved_set;
+        self.frameless_arm = saved_frameless;
+        r
+    }
+
+    /// May a call in this arm expand frameless? (See `frameless_arm`.)
+    pub(super) fn frameless_allowed_in_arm(&self) -> bool {
+        !self.in_dispatch_arm || self.frameless_arm
+    }
+
+    ///
+    /// Run *f* outside any dispatch arm: the body of a frameless callee
+    /// expanded inside a `send` name-dispatch arm is compiled as any other
+    /// (see `frameless_arm`).
+    ///
+    pub(super) fn outside_arm<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::replace(&mut self.in_dispatch_arm, false);
+        let saved_set = std::mem::replace(&mut self.in_set_guarded_arm, false);
+        let saved_frameless = std::mem::replace(&mut self.frameless_arm, false);
+        let r = f(self);
+        self.in_dispatch_arm = saved;
+        self.in_set_guarded_arm = saved_set;
+        self.frameless_arm = saved_frameless;
         r
     }
 
@@ -1653,7 +1821,7 @@ impl<'a> JitContext<'a> {
         self.iseq().func_id()
     }
 
-    pub(super) fn self_class(&self) -> ClassId {
+    pub(crate) fn self_class(&self) -> ClassId {
         self.current_frame().self_class
     }
 
@@ -2670,6 +2838,40 @@ impl<'a> JitContext<'a> {
         }
     }
 
+    ///
+    /// The index of the frame whose `self` the current frame's is: follow
+    /// the same-`self` links (a method called on its caller's `self`, a
+    /// block on its lexical parent's) as far as they go.
+    ///
+    pub(super) fn self_origin(&self) -> usize {
+        let mut i = self.stack_frame.len() - 1;
+        loop {
+            let frame = &self.stack_frame[i];
+            let up = if frame.same_self {
+                Some(1)
+            } else if frame.block_self {
+                frame.outer
+            } else {
+                None
+            };
+            match up.and_then(|d| i.checked_sub(d)) {
+                Some(j) => i = j,
+                None => return i,
+            }
+        }
+    }
+
+    ///
+    /// An unset check of `self`'s slot *ivarid* is being emitted
+    /// (`Self::unset_checks`).
+    ///
+    pub(super) fn note_unset_check(&mut self, ivarid: IvarId) {
+        let origin = self.self_origin();
+        if !self.unset_checks.contains(&(origin, ivarid)) {
+            self.unset_checks.push((origin, ivarid));
+        }
+    }
+
     fn current_method_frame(&self) -> Option<(&JitStackFrame, usize)> {
         let mut i = self.stack_frame.len() - 1;
         loop {
@@ -3308,6 +3510,8 @@ impl<'a> JitContext<'a> {
             return_context,
             exit_chains,
             abstract_state,
+            ret_ivar_base: _,
+            ret_unfrozen: _,
         } = &self.stack_frame[pos];
         spec_memo::FrameState {
             is_not_block: *is_not_block,
@@ -4423,13 +4627,21 @@ impl<'a> JitContext<'a> {
         self.current_frame_mut().cfg.loop_count -= 1;
     }
 
-    pub(super) fn branch_continue(&mut self, bb_begin: BasicBlockId, state: AbstractState) {
+    pub(super) fn branch_continue(
+        &mut self,
+        bb_begin: BasicBlockId,
+        state: AbstractState,
+        facts: EdgeFacts,
+    ) {
         self.current_frame_mut().cfg.branch_map.insert(
             bb_begin,
             smallvec::smallvec![BranchEntry {
                 src_bb: None,
                 state,
                 mode: BranchMode::Continue,
+                ivar_base: facts.ivar_base,
+                self_unfrozen: facts.self_unfrozen,
+                window_self: facts.window_self,
             }],
         );
     }
@@ -4452,6 +4664,7 @@ impl<'a> JitContext<'a> {
         dest_bb: BasicBlockId,
         state: AbstractState,
         mode: BranchMode,
+        facts: EdgeFacts,
     ) {
         self.current_frame_mut()
             .cfg
@@ -4462,11 +4675,16 @@ impl<'a> JitContext<'a> {
                 src_bb: Some(src_bb),
                 state,
                 mode,
+                ivar_base: facts.ivar_base,
+                self_unfrozen: facts.self_unfrozen,
+                window_self: facts.window_self,
             });
     }
 
     ///
-    /// Add new branch from *src_idx* to *dest* with `state`.
+    /// Add new branch from *src_idx* to *dest* with `state`. *ivar_base*:
+    /// [`SELF_IVAR_BASE`](super::asmir::SELF_IVAR_BASE) holds `self`'s
+    /// heap ivar buffer at the instruction that branches to *dest*.
     ///
     pub(super) fn new_side_branch(
         &mut self,
@@ -4474,6 +4692,7 @@ impl<'a> JitContext<'a> {
         dest_bb: BasicBlockId,
         mut state: AbstractState,
         dest: JitLabel,
+        facts: EdgeFacts,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(src_idx);
@@ -4482,7 +4701,7 @@ impl<'a> JitContext<'a> {
             "   new_side branch: {src_idx}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Side { dest });
+        self.branch(src_bb, dest_bb, state, BranchMode::Side { dest }, facts);
     }
 
     ///
@@ -4493,6 +4712,7 @@ impl<'a> JitContext<'a> {
         bc_pos: BcIndex,
         dest_bb: BasicBlockId,
         mut state: AbstractState,
+        facts: EdgeFacts,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(bc_pos);
@@ -4501,7 +4721,7 @@ impl<'a> JitContext<'a> {
             "   new_branch: {bc_pos}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Branch);
+        self.branch(src_bb, dest_bb, state, BranchMode::Branch, facts);
     }
 
     ///
@@ -4512,6 +4732,7 @@ impl<'a> JitContext<'a> {
         src_idx: BcIndex,
         dest_bb: BasicBlockId,
         mut state: AbstractState,
+        facts: EdgeFacts,
     ) {
         state.clear_above_next_sp();
         let src_bb = self.iseq().bb_info.get_bb_id(src_idx);
@@ -4520,7 +4741,7 @@ impl<'a> JitContext<'a> {
             "   new_continue: {src_idx}->{dest_bb:?} {:?}",
             state.slot_state()
         );
-        self.branch(src_bb, dest_bb, state, BranchMode::Continue);
+        self.branch(src_bb, dest_bb, state, BranchMode::Continue, facts);
     }
 
     ///
@@ -4695,6 +4916,7 @@ impl<'a> JitContext<'a> {
         exits: Option<Vec<FrameRef>>,
     ) -> Option<Vec<FrameRef>> {
         let edges = std::mem::take(&mut frame.cfg.return_edges);
+        frame.ret_unfrozen &= exits.is_none() && !edges.is_empty();
         if edges.is_empty() {
             // Only exits come back (`loop { ...; break if done }`): the
             // caller resumes from their join.
@@ -4717,6 +4939,18 @@ impl<'a> JitContext<'a> {
             join_chain(&mut target, exits);
         }
         let callee_frameless = frame.asm_info.frameless;
+        let mut ret_ivar_base = exits.is_none();
+        // When some return path keeps `self`'s ivar buffer in the base
+        // register, the others load it before they return, so that the
+        // caller's continuation starts with it. The frame's entry then
+        // sizes the table (`Preparation`), which those paths may not have
+        // made.
+        // Only a frameless callee on its caller's `self` hands it back.
+        let mut bare = vec![];
+        let want_ivar_base = ret_ivar_base
+            && callee_frameless
+            && frame.asm_info.self_is_callers
+            && edges.iter().any(|e| e.ivar_base);
         for ReturnEdge {
             seg,
             chain,
@@ -4724,6 +4958,7 @@ impl<'a> JitContext<'a> {
             ret_slot,
             bbid,
             virt,
+            ivar_base,
         } in edges
         {
             let mut ir = AsmIr::new(self);
@@ -4801,6 +5036,12 @@ impl<'a> JitContext<'a> {
                 let src = float_ret_src(inner.mode(ret_slot))
                     .expect("float_return edge carries no raw f64");
                 ir.float_ret_store(src);
+            } else if discarded && callee_frameless {
+                // Nothing reads the result of a frameless call that
+                // discards it, nor tests rax for an error return (a
+                // frameless body has none: its exits leave by redo or
+                // materialization), so the register is left as it is —
+                // an elided object kept in the slot is never built.
             } else if virt.is_some() {
                 // The call site discards the result (an edge keeps the
                 // object only then, `return_discarded`): it is never
@@ -4811,9 +5052,31 @@ impl<'a> JitContext<'a> {
             } else {
                 inner.load(&mut ir, ret_slot, GP::Rax);
             }
+            // The segment runs no Ruby code either, or `self` comes back
+            // with no proof of being unfrozen.
+            frame.ret_unfrozen &= ir.keeps_self_ivar_base_throughout();
+            let mut ends_with_base = ivar_base && ir.keeps_self_ivar_base_throughout();
+            if want_ivar_base && !ends_with_base && ir.codegen_mode() {
+                ir.self_ivar_base();
+                frame.ivar_heap_accessed = true;
+                ends_with_base = true;
+            }
             ir.push(AsmInst::Ret);
-            frame.outline_bridges.push((ir, seg, bbid));
+            ret_ivar_base &= ends_with_base;
+            // A segment of a frameless body that is nothing but its `Ret`
+            // (a jump to the call's continuation): the path branches
+            // there straight away.
+            // The segment itself goes: nothing else branches to it.
+            if callee_frameless && ir.is_bare_ret() {
+                bare.push(seg);
+            } else {
+                frame.outline_bridges.push((ir, seg, bbid));
+            }
         }
+        if !bare.is_empty() {
+            frame.asm_info.thread_bare_returns(&bare);
+        }
+        frame.ret_ivar_base = ret_ivar_base;
         Some(target)
     }
 
@@ -4831,6 +5094,7 @@ impl<'a> JitContext<'a> {
         ret_slot: SlotId,
         bbid: BasicBlockId,
         virt: Option<VirtualSrc>,
+        ivar_base: bool,
     ) -> bool {
         let Some(pos) = self.caller_pos() else {
             return false;
@@ -4844,6 +5108,7 @@ impl<'a> JitContext<'a> {
             ret_slot,
             bbid,
             virt,
+            ivar_base,
         });
         true
     }

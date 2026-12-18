@@ -1030,3 +1030,136 @@ fn ivar_set_proof_into_a_block() {
         "#,
     );
 }
+
+// A loop of a unit's root frame checks the slots its body checks once on
+// each forward entry, and its head starts with them proven set. These
+// cover an entry where a slot is not set yet (the body sets it before it
+// reads it), a slot read on some iterations only, and a removal inside
+// the loop.
+#[test]
+fn ivar_set_proof_hoisted_to_the_loop_entry() {
+    run_test_once(
+        r#"
+        class L
+          def initialize(set)
+            @a = 1
+            @b = 2 if set
+          end
+          def step(i)
+            @b = i if i % 7 == 0
+            i % 3 == 0 ? @a + @b : @a
+          end
+          def run(n)
+            s = 0
+            i = 0
+            while i < n
+              @b = 5 if i == 0
+              s += @a + @b
+              s += step(i)
+              i += 1
+            end
+            s
+          end
+          def zap = remove_instance_variable(:@b)
+          def run2(n)
+            r = []
+            i = 0
+            while i < n
+              r << (i.odd? ? @b : @a)
+              zap if i == 700
+              i += 1
+            end
+            [r.compact.sum, r.count(nil)]
+          end
+        end
+        [
+          L.new(false).run(1000), L.new(false).run(1000), L.new(true).run(1000),
+          L.new(true).run2(1000), L.new(true).run2(1000),
+        ]
+        "#,
+    );
+}
+
+#[test]
+fn boolean_ivar_conditions() {
+    // A condition read from an ivar that has only held `true` and `false`
+    // is tested by a compare with `false`; once `nil` or another value is
+    // written the type widens and the code must still branch right.
+    run_test(
+        r##"
+        class B
+          attr_accessor :f, :g
+          def initialize
+            @f = false
+            @g = true
+            @n = 0
+          end
+          def step
+            if @f then @n += 1 else @n -= 1 end
+            @n += 10 unless @g
+            x = @f
+            @n += 100 if x
+            @n
+          end
+        end
+        b = B.new
+        r = []
+        40.times { |i| b.f = i.odd?; b.g = i % 3 != 0; r << b.step }
+        b.f = nil; r << b.step
+        b.g = nil; r << b.step
+        b.f = 1; r << b.step
+        b.g = :x; r << b.step
+        30.times { |i| b.f = [nil, true, false, 0][i % 4]; r << b.step }
+        r
+        "##,
+    );
+}
+
+#[test]
+fn widening_store_rechecks_the_version_before_typed_loads() {
+    // A store whose type check widens the ivar's state re-checks the
+    // unit's class version (the widening poisons the units that typed a
+    // load of it) instead of dropping the guard, so a frameless callee
+    // entered after the store reads the ivar without a version guard of
+    // its own. The first non-Integer stored must still leave the unit
+    // before the store, so the callee sees the new value with its type.
+    run_test(
+        r##"
+        class W
+          def initialize
+            @a = 1
+            @b = 2
+          end
+          def a1
+            @a + @b
+          end
+          def run(v)
+            x = @b
+            @a = v
+            a1 + x
+          end
+          def loop_run(v, n)
+            s = 0
+            i = 0
+            while i < n
+              @a = (i == n - 1) ? v : i
+              s += a1
+              i += 1
+            end
+            s
+          end
+        end
+        w = W.new
+        r = []
+        50.times { |i| r << w.run(i) }
+        r << w.run(1.5)
+        r << w.run(2**70)
+        r << w.run(3)
+        w2 = W.new
+        r << w2.loop_run(7, 400)
+        r << w2.loop_run(0.25, 400)
+        r << w2.loop_run(2**65, 400)
+        r
+        "##,
+    );
+}

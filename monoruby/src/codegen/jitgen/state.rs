@@ -1049,12 +1049,6 @@ impl AbstractFrame {
         self.invariants.ivar_ty_guard
     }
 
-    /// An ivar type state may have changed (a safepoint poll, a widening
-    /// store check): the next typed ivar load re-checks the class version.
-    pub(super) fn unset_ivar_ty_guard(&mut self) {
-        self.invariants.ivar_ty_guard = false;
-    }
-
     /// Is `self`'s ivar slot *ivarid* proven set here? (See
     /// `Invariants::self_ivars_set`.)
     pub(super) fn self_ivar_set(&self, ivarid: IvarId) -> bool {
@@ -1090,6 +1084,27 @@ impl AbstractFrame {
 
     pub(super) fn set_const_version_guard(&mut self) {
         self.invariants.const_version_guard = true;
+    }
+
+    /// The version guards standing here: class, ivar type, constant.
+    pub(super) fn version_guards(&self) -> [bool; 3] {
+        let inv = &self.invariants;
+        [
+            inv.class_version_guard,
+            inv.ivar_ty_guard,
+            inv.const_version_guard,
+        ]
+    }
+
+    /// Start a frameless callee from the version guards its caller holds
+    /// at the call (`AsmInfo::entry_guards`): nothing runs between the
+    /// call site and the callee's entry, and a miss of the caller's guard
+    /// leaves the whole unit.
+    pub(super) fn adopt_version_guards(&mut self, [class, ivar_ty, constant]: [bool; 3]) {
+        let inv = &mut self.invariants;
+        inv.class_version_guard |= class;
+        inv.ivar_ty_guard |= ivar_ty;
+        inv.const_version_guard |= constant;
     }
 
     pub(crate) fn unset_const_version_guard(&mut self) {
@@ -1584,6 +1599,35 @@ impl AbstractFrame {
     /// the next block): the residents go home, the loop pin stays — and is
     /// refilled from a holder of its slot when stale, so that the edge
     /// into the next block of the loop needs no reload.
+    /// The register holding `slot`, a temporary that is dead past the
+    /// instruction being compiled (at or above its stack top), with the
+    /// holder dropped: the caller reads the value from the register ahead
+    /// of the block-boundary flush, which then does not store it.
+    pub(crate) fn take_dead_gp(&mut self, slot: SlotId) -> Option<GP> {
+        let reg = self.gp_regfile.holder_reg_of(slot)?;
+        self.gp_regfile.invalidate(slot);
+        Some(reg)
+    }
+
+    /// Drop the register copies of the temporaries in `slots` that no
+    /// one reads past the instruction being compiled — those at or above
+    /// its stack top, and `dst`, which the result overwrites — so that the
+    /// call-out flush (`get_using_fpr`) does not store them home.
+    ///
+    /// Only for a lowering that has already read them into its argument
+    /// registers and has no exit left that resumes at this instruction
+    /// (the interpreter would read the stale homes), and whose call-out
+    /// reaches no safepoint (a GC would not see the values).
+    pub(crate) fn drop_consumed_gp(&mut self, slots: &[SlotId], dst: Option<SlotId>) {
+        let next_sp = self.next_sp();
+        let temp_start = self.temp_start();
+        for &slot in slots {
+            if slot >= next_sp || (Some(slot) == dst && slot >= temp_start) {
+                self.gp_regfile.invalidate(slot);
+            }
+        }
+    }
+
     pub(crate) fn flush_gp_keep_pin(&mut self, ir: &mut AsmIr) {
         if self.gp_regfile.is_empty() {
             return;
@@ -1781,9 +1825,11 @@ struct Invariants {
     /// the next instruction.
     class_proofs_settled: bool,
     /// The class version has been checked since the last point where an
-    /// ivar type state could have changed (`crate::ivar_ty`): a call, a
-    /// safepoint poll (another thread may run), or an inline store whose
-    /// type check may widen. A typed ivar load needs it — a change poisons
+    /// ivar type state could have changed (`crate::ivar_ty`): a call, or a
+    /// safepoint poll (another thread may run). An inline store whose type
+    /// check may widen keeps it, by re-checking the version after the
+    /// widening call (`AsmInst::IvarTyCheck::recheck`). A typed ivar load
+    /// needs it — a change poisons
     /// the assuming units' version words, so this guard is what makes a
     /// frame already running such a unit stop before the stale load.
     /// Implied by every class-version guard emitted.

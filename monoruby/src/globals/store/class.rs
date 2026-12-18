@@ -930,7 +930,18 @@ impl ClassInfo {
         self.object
     }
 
+    #[inline]
     pub(crate) fn get_ivarid(&self, name: IdentId) -> Option<IvarId> {
+        // Most classes have a handful of instance variables: a scan of the
+        // entries is cheaper than hashing the name, and it does not depend
+        // on whether the compiler happens to inline the map's probe into
+        // the caller (`instance_variable_get` runs this per call).
+        if self.ivar_names.len() <= 8 {
+            return self
+                .ivar_names
+                .iter()
+                .find_map(|(k, v)| (*k == name).then_some(*v));
+        }
         self.ivar_names.get(&name).cloned()
     }
 

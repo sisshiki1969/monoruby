@@ -262,3 +262,266 @@ fn self_ivar_base_frameless_same_self_prepared() {
         SHORT_TABLE_PRELUDE,
     );
 }
+
+// A frameless callee on its caller's `self` is entered with the caller's
+// buffer in the base register, and gives it back on return, when the call
+// site holds it. These pin the call sites that do not (no table yet), the
+// callees that grow the table, and the integer / element-write code the
+// register now lives across.
+const HANDOVER_PRELUDE: &str = r#"
+class H
+  def initialize(n)
+    n.times { |i| instance_variable_set(:"@q#{i}", i) }
+  end
+  # no ivar access of its own before the calls
+  def plain = [reader, writer(3), reader]
+  def reader = [@a, @b]
+  def writer(v)
+    @a = v
+    @b = v * 2
+  end
+  # the caller reads heap ivars around a callee that grows the table
+  def around
+    x = @q7
+    grow
+    [x, @q7, @g0, @g9]
+  end
+  def grow
+    10.times { |i| instance_variable_set(:"@g#{i}", i) }
+  end
+  # base live across integer ops, an element write and a branch
+  def mixed(ary, i)
+    if @q6 && i % 4 == 0
+      ary[i % 8] = @q7 >> 1
+    end
+    j = (i << 2) & 0x3f
+    ary[j % 8] = @q8
+    [ary.dup, step, @q6 % 3, @q7]
+  end
+  def step
+    @q7 = @q7 + 1
+    @q8 = @q8 ^ 5
+  end
+end
+"#;
+
+#[test]
+fn self_ivar_base_handover_without_table() {
+    run_test_with_prelude(
+        r#"
+        res = []
+        40.times do |i|
+          h = H.new(i % 3 == 0 ? 0 : 9)
+          res << h.plain << h.around
+        end
+        res
+        "#,
+        HANDOVER_PRELUDE,
+    );
+}
+
+#[test]
+fn self_ivar_base_handover_with_integer_ops() {
+    run_test_with_prelude(
+        r#"
+        res = []
+        h = H.new(9)
+        ary = Array.new(8, 0)
+        60.times do |i|
+          res << h.mixed(ary, i)
+          h = H.new(9) if i % 17 == 0
+        end
+        res
+        "#,
+        HANDOVER_PRELUDE,
+    );
+}
+
+// A block or a caller's continuation reached both from a path that holds
+// the buffer (a same-`self` callee made the table) and from one that does
+// not (no table yet): the other path loads it, so the frame's entry has
+// to make the table.
+const JOIN_PRELUDE: &str = r#"
+class J
+  def initialize
+    @x = 0
+  end
+  def set_far
+    @f1 = 1; @f2 = 2; @f3 = 3; @f4 = 4; @f5 = 5; @f6 = 6; @f7 = 7
+  end
+  def get_far = @f7
+  def run(f)
+    set_far if f
+    get_far
+  end
+  def pick(f)
+    if f
+      @f7
+    else
+      @x
+    end
+  end
+  def after(f)
+    v = pick(f)
+    [v, get_far]
+  end
+end
+"#;
+
+#[test]
+fn self_ivar_base_loaded_on_the_other_way_in() {
+    run_test_with_prelude(
+        r#"
+        # Made before the class has seen its spilled ivars: no table.
+        objs = Array.new(150) { J.new }
+        res = []
+        50.times do |i|
+          res << objs[i].run(i % 3 == 0)
+          res << objs[50 + i].after(i.odd?)
+          j = objs[100 + i]
+          j.set_far
+          res << j.after(i % 5 == 0)
+        end
+        res
+        "#,
+        JOIN_PRELUDE,
+    );
+}
+
+/// A heap ivar store takes its value straight from the pool register the
+/// value lives in and loads `self` into rdi only for what reads it: the
+/// frozen guard, the type check's slow path, the write barrier.
+#[test]
+fn ivar_store_from_a_register() {
+    run_test(
+        r#"
+        class H
+          def initialize
+            @a = 0; @b = 0; @c = 0; @d = 0; @e = 0
+            @f = 0; @g = 0; @h = 0; @i = 0; @j = 1
+          end
+          def step(x)
+            t = x * 2
+            @h = t
+            @i = t + 1
+            @j = x % 7 == 6 ? "s#{x}" : t
+            @g = [x]
+            @h + @i
+          end
+          def sum = [@h, @i, @j, @g]
+        end
+        h = H.new
+        out = []
+        200.times { |i| out << h.step(i) }
+        out << h.sum
+        h.freeze
+        out << (h.step(3) rescue $!.class)
+        out << h.sum
+        [out.size, out.first(3), out.last(3)]
+        "#,
+    );
+}
+
+// `@out << @color[px]` and `@bg.rotate!(8)` call out with their operands
+// read from registers and not stored home; `x % 2^k` stays in a register.
+// A frozen receiver still deopts and raises.
+#[test]
+fn array_append_and_rotate_from_registers() {
+    run_test(
+        r#"
+        class Px
+          def initialize
+            @a = 0; @b = 0; @c = 0; @d = 0; @e = 0; @f = 0
+            @out = []
+            @bg = (1..16).to_a
+            @color = (0..63).map { |i| i * 3 }
+            @h = -20
+          end
+          def pixel
+            px = @bg[@h % 8]
+            @out << @color[px]
+            @bg.rotate!(8) if @h % 16 == 0
+            @bg.rotate! if @h % 32 == 3
+            @h += 1
+          end
+          def run(n)
+            n.times { pixel }
+            [@out.sum, @out.size, @bg]
+          end
+          def freeze_out = @out.freeze
+        end
+        p1 = Px.new
+        res = [p1.run(150)]
+        p1.freeze_out
+        res << (p1.run(1) rescue $!.class)
+        res << (-40..40).map { |x| [x % 4, x % 1, x % 1024, x % 2147483648] }
+        res
+        "#,
+    );
+}
+
+// `ary[i]` reads the Array and the index from the pool registers that
+// cache them: in-range, negative (the second-chance path), out-of-range,
+// a result that reuses the index's register, and a non-Integer index that
+// deopts at the guard.
+#[test]
+fn array_index_from_pool_registers() {
+    run_test(
+        r#"
+        class Ix
+          def initialize
+            @a = [10, 20, 30]
+            @b = (0..40).to_a
+          end
+          def f(i)
+            j = i * 2 - 7
+            x = @a[j % 4]
+            y = @b[j]
+            z = @b[j + 100]
+            w = @a[j]
+            j = @b[j - 1]
+            [x, y, z, w, j, @b[i.floor & 3], @a[1]]
+          end
+        end
+        o = Ix.new
+        r = (0..60).map { |i| o.f(i) }
+        r << o.f(1.5)
+        r << (o.f(nil) rescue $!.class)
+        r
+        "#,
+    );
+}
+
+// A compare that ends a block reads its popped operands from their
+// registers and stores them nowhere; the rarely taken side (left to the
+// interpreter, then compiled) and a Float compare still see the right
+// values.
+#[test]
+fn compare_branch_leaves_dead_operands_unstored() {
+    run_test(
+        r#"
+        class Clk
+          def initialize
+            @a = 0; @b = 0; @c = 0; @d = 0; @e = 0; @f = 0
+            @h = 0; @t = 1_000_000; @n = 0; @x = 0.5
+          end
+          def tick
+            @h += 1
+            @n += 1 if @t <= @h
+            @n += 10 if @x * 2.0 > @h * 0.25
+          end
+          def run(k)
+            k.times { tick }
+            [@h, @n]
+          end
+          def lower(t) = @t = t
+        end
+        c = Clk.new
+        r = [c.run(3000)]
+        c.lower(2990)
+        r << c.run(50)
+        r << c.run(3000)
+        r
+        "#,
+    );
+}

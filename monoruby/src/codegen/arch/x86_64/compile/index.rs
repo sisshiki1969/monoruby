@@ -16,8 +16,9 @@ impl Codegen {
     ///   the sum is then the tagged `i + len`, ready for the same load.
     ///
     /// ### in
-    /// - rdi: the Array
-    /// - rsi: the index as a tagged Fixnum (not read for `U16`)
+    /// - base: the Array (rdi, or a pool register, which is kept)
+    /// - idx: the index as a tagged Fixnum (rsi, or a pool register, which
+    ///   is kept; not read for `U16`)
     ///
     /// ### out
     /// - dst: the element, nil when the index is out of range
@@ -25,37 +26,37 @@ impl Codegen {
     /// ### destroy
     /// - rax, rdi, rsi
     ///
-    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP) {
+    pub(crate) fn gen_array_index(&mut self, kind: ArrayIndexKind, dst: GP, base: GP, idx: GP) {
+        debug_assert!(base != GP::Rax && idx != GP::Rax && idx != GP::Rdi);
         let out_range = self.jit.label();
-        let load = self.jit.label();
         let exit = self.jit.label();
         let d = dst as u64;
+        let b = base as u64;
+        let i = idx as u64;
         // Inline and heap storage meet without a branch: the length and the
         // element base are both selected by `capa > ARRAY_INLINE_CAPA` (the
         // `cmov` sources are fields of the RValue itself, so they are
         // always readable).
         monoasm! { &mut self.jit,
-            movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
+            movq rax, [R(b) + (RVALUE_OFFSET_ARY_CAPA)];
             cmpq rax, (ARRAY_INLINE_CAPA);
-            cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
+            cmovgtq rax, [R(b) + (RVALUE_OFFSET_HEAP_LEN)];
             // `lea` leaves the flags alone.
-            lea  rdi, [rdi + (RVALUE_OFFSET_INLINE)];
+            lea  rdi, [R(b) + (RVALUE_OFFSET_INLINE)];
             cmovgtq rdi, [rdi + (RVALUE_OFFSET_HEAP_PTR as i32 - RVALUE_OFFSET_INLINE as i32)];
         }
         if let ArrayIndexKind::U16(idx) = kind {
             monoasm! { &mut self.jit,
-                movl rsi, (idx);
-                cmpq rax, rsi;
+                cmpq rax, (idx);
                 jle  out_range;
-                movq R(d), [rdi + rsi * 8];
+                movq R(d), [rdi + (idx as i32 * 8)];
             }
         } else {
             monoasm! { &mut self.jit,
                 addq rax, rax;
-                cmpq rsi, rax;
+                cmpq R(i), rax;
                 jae  out_range;
-            load:
-                movq R(d), [rdi + rsi * 4 - 4];
+                movq R(d), [rdi + R(i) * 4 - 4];
             }
         }
         self.jit.bind_label(exit.clone());
@@ -65,9 +66,16 @@ impl Codegen {
         if kind == ArrayIndexKind::Fixnum {
             // An index proven non-negative (`NonNegFixnum`) has no second
             // chance.
+            let nil = self.jit.label();
+            if idx != GP::Rsi {
+                monoasm! { &mut self.jit, movq rsi, R(i); }
+            }
             monoasm! { &mut self.jit,
                 addq rsi, rax;
-                jb   load;
+                jae  nil;
+                movq R(d), [rdi + rsi * 4 - 4];
+                jmp  exit;
+            nil:
             }
         }
         monoasm! { &mut self.jit,

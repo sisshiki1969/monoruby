@@ -184,6 +184,7 @@ impl Codegen {
             | AsmInst::ConcatRegexp { .. }
             | AsmInst::CheckKwRest(..)
             | AsmInst::ExpandArray { .. }
+            | AsmInst::ExpandArrayGuarded { .. }
             | AsmInst::OptEqCmp { .. }
             | AsmInst::CFunc_F_F { .. }
             | AsmInst::CFunc_FF_F { .. }
@@ -712,7 +713,8 @@ impl Codegen {
                 ivarid,
                 expect,
                 state,
-            } => self.emit_ivar_ty_check(src, ivarid, expect, state),
+                recheck,
+            } => self.emit_ivar_ty_check(src, ivarid, expect, state, recheck),
             LInst::IvarUnset {
                 reg,
                 ivarid,
@@ -1415,6 +1417,62 @@ impl Codegen {
             movq rax, (addr);
             addl [rax], 1;
         );
+    }
+
+    ///
+    /// The warm side's half of a watched branch (`ColdExit::Watch`), right
+    /// after `emit_branch_count` counted it (rax holds the counter's
+    /// address; rax, rdi and rsi are free here): once in
+    /// 2^`WATCH_WARM_CHECK_SHIFT` runs, leave through *warm_recompile* if
+    /// the counts now call the rare side (the `u32` at *cold* from
+    /// *branch*) cold.
+    ///
+    /// Each look halves both counts first, so that they weigh recent runs:
+    /// a side that ran often while the program started and never after
+    /// (optcarrot's `Fiber.yield` in `PPU#wait_one_clock`: 4,700 times in
+    /// the first 20 frames) turns cold after a few looks, where the raw
+    /// counts would take millions of warm runs to outweigh it. Halving
+    /// both keeps their ratio, which is what the interpreter's own
+    /// decisions (`Bytecode::cold_branch_side`) read.
+    ///
+    pub(in crate::codegen::jitgen) fn emit_watch_warm_check(
+        &mut self,
+        branch: BytecodePtr,
+        cold: i32,
+        warm_recompile: DestLabel,
+    ) {
+        use crate::bytecode::{
+            BRANCH_NOT_TAKEN_COUNT, BRANCH_TAKEN_COUNT, COLD_BRANCH_SHIFT, WATCH_WARM_CHECK_SHIFT,
+        };
+        let stub = self.jit.label();
+        let back = self.jit.label();
+        let base = branch.as_ptr() as u64;
+        let mask = (1u32 << WATCH_WARM_CHECK_SHIFT) - 1;
+        monoasm!( &mut self.jit,
+            movl rax, [rax];
+            testq rax, (mask);
+            jz   stub;
+        back:
+        );
+        assert_eq!(0, self.jit.get_page());
+        self.jit.select_page(1);
+        monoasm!( &mut self.jit,
+        stub:
+            movq rax, (base);
+            movl rdi, [rax + (BRANCH_TAKEN_COUNT)];
+            shrq rdi, 1;
+            movl [rax + (BRANCH_TAKEN_COUNT)], rdi;
+            movl rsi, [rax + (BRANCH_NOT_TAKEN_COUNT)];
+            shrq rsi, 1;
+            movl [rax + (BRANCH_NOT_TAKEN_COUNT)], rsi;
+            addq rdi, rsi;
+            movl rax, [rax + (cold)];
+            shlq rax, (COLD_BRANCH_SHIFT);
+            cmpq rax, rdi;
+            jle  warm_recompile;
+            jmp  back;
+        );
+        self.jit.select_page(0);
     }
 
     /// [lfp - slot] <- reg
@@ -3002,6 +3060,25 @@ impl Codegen {
         if let Some(exit) = fast {
             self.jit.bind_label(exit);
         }
+    }
+
+    ///
+    /// `AsmInst::ExpandArrayGuarded`: the fast path below alone, its slow
+    /// side leaving through *deopt*.
+    ///
+    pub(in crate::codegen::jitgen) fn emit_expand_array_guarded(
+        &mut self,
+        dst: SlotId,
+        len: usize,
+        deopt: &DestLabel,
+    ) {
+        let exit = self
+            .expand_array_fast_path(dst, len, None)
+            .expect("a guarded expansion is one the fast path covers");
+        monoasm! { &mut self.jit,
+            jmp deopt;
+        }
+        self.jit.bind_label(exit);
     }
 
     ///

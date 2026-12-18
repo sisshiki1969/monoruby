@@ -642,14 +642,21 @@ impl Codegen {
                 };
                 let (recompile, other, watch) = match exit {
                     ColdExit::Prune { deopt, recompile } => {
-                        (recompile, self.deopt_label(labels, deopt, cause), false)
+                        (recompile, self.deopt_label(labels, deopt, cause), None)
                     }
-                    ColdExit::Watch { recompile, resume } => {
-                        (recompile, frame.resolve_label(&mut self.jit, resume), true)
-                    }
+                    ColdExit::Watch {
+                        recompile,
+                        resume,
+                        warm_recompile,
+                    } => (
+                        recompile,
+                        frame.resolve_label(&mut self.jit, resume),
+                        Some(self.deopt_label(labels, warm_recompile, cause)),
+                    ),
                 };
                 let recompile = self.deopt_label(labels, recompile, cause);
-                let stub = self.emit_cold_branch_stub(branch, cold, recompile, other, watch);
+                let stub =
+                    self.emit_cold_branch_stub(branch, cold, recompile, other, watch.is_some());
                 match cond {
                     ColdCond::Flags(flags, brkind) => self.encode_br_flags(flags, brkind, stub),
                     ColdCond::Truthy(brkind) => self.encode_linst(LInst::BranchTruthy {
@@ -658,6 +665,9 @@ impl Codegen {
                     }),
                 }
                 self.emit_branch_count(branch, warm);
+                if let Some(warm_recompile) = watch {
+                    self.emit_watch_warm_check(branch, cold, warm_recompile);
+                }
             }
             AsmInst::FloatBinOp {
                 kind,
@@ -912,6 +922,12 @@ impl Codegen {
                 // (the only caller of `gen_asm`).
                 *self.self_ivars_prepared.last_mut().unwrap() = covered || heap_len.is_some();
                 self.emit_preparation(heap_len);
+                // Such a callee is entered with its caller's ivar buffer in
+                // the base register (`send_frameless`), and the check may
+                // have grown the table: load it afresh.
+                if frame.frameless && frame.self_is_callers && heap_len.is_some() {
+                    self.encode_load_self_ivar_base();
+                }
             }
             // Fixnum unary ops on the tagged value. Negate deopts on i63
             // overflow (e.g. -i63::MIN); bitwise-not cannot overflow.
@@ -977,12 +993,26 @@ impl Codegen {
                 ivarid,
                 expect,
                 state,
-            } => self.encode_linst(LInst::IvarTyCheck {
-                src,
-                ivarid,
-                expect,
-                state,
-            }),
+                recheck,
+            } => {
+                let recheck = recheck.map(|deopt| {
+                    (
+                        self.deopt_label(
+                            labels,
+                            deopt,
+                            DeoptCause::Static("ivar type widened (store)"),
+                        ),
+                        class_version.clone(),
+                    )
+                });
+                self.encode_linst(LInst::IvarTyCheck {
+                    src,
+                    ivarid,
+                    expect,
+                    state,
+                    recheck,
+                })
+            }
             // Inline ivar store: `self.@ivar = src` at a fixed field offset on
             // the receiver (rdi), followed by the GC write barrier.
             AsmInst::StoreIVarInline { src, ivarid, wb } => {
@@ -1160,27 +1190,7 @@ impl Codegen {
                 self.emit_block_arg(ret, using_fpr, call_site_bc_ptr, &error, forward);
             }
             // `self`'s ivar buffer: `self.var_table.ptr`, two loads off self.
-            AsmInst::LoadSelfIVarBase => {
-                let base: LReg = SELF_IVAR_BASE.into();
-                self.encode_linst(LInst::Load {
-                    dst: base,
-                    mem: LMem::Slot(SlotId::self_()),
-                });
-                self.encode_linst(LInst::Load {
-                    dst: base,
-                    mem: LMem::Field {
-                        base,
-                        disp: RVALUE_OFFSET_VAR as i32,
-                    },
-                });
-                self.encode_linst(LInst::Load {
-                    dst: base,
-                    mem: LMem::Field {
-                        base,
-                        disp: MONOVEC_PTR as i32,
-                    },
-                });
-            }
+            AsmInst::LoadSelfIVarBase => self.encode_load_self_ivar_base(),
             #[cfg(target_arch = "x86_64")]
             AsmInst::ReleaseSelfIVarBase { pc } => self.encode_linst(LInst::LoadImm {
                 dst: SELF_IVAR_BASE.into(),
@@ -1395,6 +1405,10 @@ impl Codegen {
                 let bop = self.deopt_label(labels, bop, DeoptCause::Static("basic op redefined"));
                 let version = self.bop_redefine_version();
                 self.emit_expand_array(dst, len, rest_pos, using_fpr, bop, version, pc);
+            }
+            AsmInst::ExpandArrayGuarded { dst, len, deopt } => {
+                let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(GP::Rdx));
+                self.emit_expand_array_guarded(dst, len, &deopt);
             }
             // Float C-function calls (Math.sqrt/sin/…): save the live FP pool
             // around the call.
@@ -1732,13 +1746,18 @@ impl Codegen {
             // `ir.inline` closures, so `AsmInst` is `Clone`). The per-arch
             // index-register setup + `array_index*` call lives in
             // `gen_array_index*`.
-            AsmInst::ArrayIndex { kind, dst } => {
+            AsmInst::ArrayIndex {
+                kind,
+                dst,
+                base,
+                idx,
+            } => {
                 self.lower_via_inline(
                     store,
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.gen_array_index(kind, dst);
+                        cg.gen_array_index(kind, dst, base, idx);
                     },
                 );
             }
@@ -2059,6 +2078,30 @@ impl Codegen {
     /// `AsmInst` produces an `LInst`. Resolve any frame `JitLabel`s to
     /// `DestLabel`s *before* calling — the closure runs at drain time with only
     /// `(store, labels, base)`, exactly like the inline-builtin generators.
+    /// `self`'s ivar buffer into [`SELF_IVAR_BASE`]:
+    /// `self.var_table.ptr`, two loads off self (`AsmInst::LoadSelfIVarBase`).
+    fn encode_load_self_ivar_base(&mut self) {
+        let base: LReg = SELF_IVAR_BASE.into();
+        self.encode_linst(LInst::Load {
+            dst: base,
+            mem: LMem::Slot(SlotId::self_()),
+        });
+        self.encode_linst(LInst::Load {
+            dst: base,
+            mem: LMem::Field {
+                base,
+                disp: RVALUE_OFFSET_VAR as i32,
+            },
+        });
+        self.encode_linst(LInst::Load {
+            dst: base,
+            mem: LMem::Field {
+                base,
+                disp: MONOVEC_PTR as i32,
+            },
+        });
+    }
+
     fn lower_via_inline(
         &mut self,
         store: &Store,

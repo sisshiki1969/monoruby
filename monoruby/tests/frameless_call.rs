@@ -2203,3 +2203,239 @@ fn strscan_match_takes_an_integer_position() {
     );
     assert_eq!(v.try_fixnum(), Some(3));
 }
+
+// A frameless callee starts from the version guards its call site holds
+// (`AsmInfo::entry_guards`), so it checks neither the class nor the
+// constant version again. A redefinition or a constant assignment that
+// runs between two calls must still reach the callee's inlined code.
+#[test]
+fn frameless_callee_under_callers_version_guards() {
+    run_test_with_prelude(
+        r#"
+        # the test harness runs this more than once: start from the
+        # original definitions each time
+        G.class_eval { def leaf(x) = x + 1 }
+        Object.send(:remove_const, :K)
+        Object.const_set(:K, 3)
+        o = G.new
+        res = []
+        60.times do |i|
+          res << o.run(i)
+          if i == 30
+            G.class_eval { def leaf(x) = x * 100 }
+          end
+          if i == 45
+            Object.send(:remove_const, :K)
+            Object.const_set(:K, 7)
+          end
+        end
+        res
+        "#,
+        r#"
+        K = 3
+        class G
+          def initialize
+            @v = 1
+          end
+          def leaf(x) = x + 1
+          def mid(x) = leaf(x) + K + @v
+          def run(i)
+            a = mid(i)
+            b = mid(a)
+            [a, b]
+          end
+        end
+        "#,
+    );
+}
+
+#[test]
+fn frameless_multiple_assignment_from_an_array() {
+    // A short multiple assignment in a frameless body copies an Array in
+    // place and deopts on anything else; a site that keeps deopting goes
+    // back to the helper (which calls `to_ary`, pads with nil) on its
+    // recompile.
+    run_test(
+        r##"
+        class P
+          attr_reader :a, :b, :lut
+          def initialize
+            @lut = [[1, 2], [3, 4, 5]]
+          end
+          def m(i)
+            @a, @b, = @lut[i]
+          end
+          def run(i) = m(i)
+        end
+        p = P.new
+        r = []
+        30.times { |k| p.run(k % 2); r << [p.a, p.b] }
+        o = Object.new
+        def o.to_ary = [7, 8]
+        p.lut << [9] << nil << o << 5 << []
+        40.times { |k| p.run(k % 7); r << [p.a, p.b] }
+        r
+        "##,
+    );
+}
+
+/// `@fetch[addr][addr]` with an Array at most addresses and a `Method`
+/// at a few: the frameless body hands the `Method` case back to its
+/// framed caller, which makes the call the ordinary way. Nested in a
+/// frameless caller (`branch`), the hand-back reaches the framed one; after
+/// a side effect (`fetch_counted`) the body takes the helper as before.
+#[test]
+fn frameless_index_hands_a_method_receiver_back() {
+    run_test(
+        r#"
+        class Mem
+          attr_reader :count
+          def initialize
+            @count = 0
+            @fetch = Array.new(16) { |i| i.even? ? [i * 10] * 16 : [i] * 16 }
+            @fetch[5] = method(:peek)
+            @fetch[9] = proc { |a| a * 100 }
+          end
+          def peek(addr) = (@count += 1; addr + 1000)
+          def fetch(addr) = @fetch[addr][addr]
+          def branch(addr) = fetch(addr) + 1
+          def fetch_counted(addr)
+            @count += 1
+            @fetch[addr][addr]
+          end
+          def raising(addr) = @fetch[addr][addr]
+        end
+        m = Mem.new
+        out = []
+        400.times do |i|
+          a = i % 16
+          out << m.fetch(a) << m.branch(a) << m.fetch_counted(a)
+        end
+        m.instance_variable_get(:@fetch)[7] = Object.new
+        out << (m.raising(7) rescue $!.class)
+        [out.size, out.first(48), out.last(10), m.count]
+        "#,
+    );
+}
+
+/// Frameless calls on `self` share the frame's window, so the second of two
+/// in a row leaves `self` where the first stored it. A call on another
+/// object, a frameless block, a merge with a path that did either, and a
+/// materializing exit of a later callee (which turns the window into a
+/// frame, `self` and all) must all see the right `self`.
+#[test]
+fn frameless_calls_share_the_window_self() {
+    run_test(
+        r#"
+        class Ppu
+          attr_reader :h
+          def initialize(name, peer = nil)
+            @name = name
+            @peer = peer
+            @h = 0
+            @a = true
+            @arr = [1, 2, 3]
+            @list = [10, 20, 30]
+          end
+          def tick = @h += 1
+          def look = @a ? @h : 0
+          def who = @name
+          def poison = @list[1] = 2.5
+          def late(i)
+            @h += 1
+            v = @list[i % 3]
+            v + 1
+          end
+          def go(i)
+            look
+            if i.even?
+              tick
+            else
+              @peer.tick
+            end
+            x = late(i)
+            tick
+            r = 0
+            @arr.each { |e| r += e + look }
+            [x, r, late(i + 1), who, look]
+          end
+        end
+        q = Ppu.new(:q)
+        p = Ppu.new(:p, q)
+        out = []
+        300.times { |i| out << p.go(i) }
+        p.poison
+        5.times { |i| out << p.go(i) }
+        [out.size, out.first(3), out.last(5), p.h, q.h]
+        "#,
+    );
+}
+
+/// A frameless call whose result is discarded returns without loading it,
+/// and a return path that would only jump to the call's continuation is
+/// that jump: several return paths (an elided Array, `nil`, an ivar), a
+/// constructor in statement position, and a later deopt all agree.
+#[test]
+fn frameless_discarded_returns() {
+    run_test(
+        r#"
+        class Pt
+          def initialize(x) = @x = x
+        end
+        class R
+          attr_reader :n
+          def initialize = (@n = 0; @k = 1)
+          def side(i)
+            @n += @k
+            return [i, i] if i % 3 == 0
+            return nil if i % 3 == 1
+            @n
+          end
+          def go(i)
+            side(i)
+            side(i + 1)
+            Pt.new(i)
+            @n
+          end
+        end
+        r = R.new
+        out = []
+        300.times { |i| out << r.go(i) }
+        r.instance_variable_set(:@k, 0.5)
+        3.times { |i| out << r.go(i) }
+        [out.size, out.first(5), out.last(4), r.n]
+        "#,
+    );
+}
+
+/// The window's `self` across an index dispatch whose off-class arm hands
+/// the call back to an ordinary call: that arm stores `self` again, so the
+/// next frameless call on `self` finds it there, also when that call
+/// later turns its window into a frame.
+#[test]
+fn frameless_window_self_after_a_handed_back_call() {
+    run_test(
+        r#"
+        class Mem2
+          attr_reader :count
+          def initialize
+            @count = 0
+            @fetch = Array.new(16) { |i| [i * 3] * 16 }
+            @fetch[5] = method(:peek)
+          end
+          def peek(addr) = addr + 1000
+          def fetch(addr) = @fetch[addr][addr]
+          def fetch_counted(addr)
+            @count += 1
+            x = @fetch[addr]
+            x[addr] + @count
+          end
+          def two(addr) = fetch(addr) + fetch_counted(addr)
+        end
+        m = Mem2.new
+        out = []
+        400.times { |i| out << m.two(i % 16) }
+        [out.size, out.first(20), out.last(5), m.count]
+        "#,
+    );
+}

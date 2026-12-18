@@ -225,6 +225,19 @@ impl<'a> JitContext<'a> {
         // ---- arm 2: every other receiver, through the generic helper.
         ir.push(AsmInst::Label(slow));
         let mut rest = entry.clone();
+        // A frameless body may not call the helper, which can run Ruby
+        // (`Method#[]`). While the body has done nothing observable it
+        // hands the whole call back instead (a redo), and its framed
+        // caller makes the call the ordinary way (`specialized_iseq`):
+        // `@fetch[addr][addr]` stays frameless for the Arrays it mostly
+        // finds.
+        if self.in_frameless_frame() && rest.side_effect_guard() {
+            let redo = ir.new_deopt(&rest);
+            ir.push(AsmInst::Deopt(redo));
+            self.frameless_redo_calls += 1;
+            self.bind_merge(state, ir, merge);
+            return Ok(true);
+        }
         let error = ir.new_error(&rest);
         ir.generic_binop(&rest, base, idx, runtime::get_index, is_func_call);
         ir.handle_error(error);

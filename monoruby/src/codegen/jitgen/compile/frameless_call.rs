@@ -394,6 +394,12 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             | TraceIr::LoopStart { .. }
             | TraceIr::LoopEnd
             | TraceIr::InlineCache => true,
+            // A short multiple assignment copies an `Array` in place and
+            // deopts on anything else (`AsmInst::ExpandArrayGuarded`).
+            TraceIr::ExpandArray {
+                dst: (_, len, None),
+                ..
+            } => (1..=8).contains(&len),
             // A call is compiled as whatever the call site resolves to; one
             // that needs a frame or can raise is caught as a violation. A
             // literal block is either dead code, the `to_enum(..) { size }`
@@ -877,6 +883,9 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
+            entry_rdi: _,
+            self_ivar_base: _,
+            ret_unfrozen: _,
         } = self.compile_specialized_func(
             state,
             iseq,
@@ -942,6 +951,10 @@ impl AbstractState {
         float_args: &[(SlotId, FPReg)],
         redo: Option<AsmDeopt>,
         reads_header: bool,
+        // `SpecializedCompileResult::entry_rdi`.
+        entry_rdi: bool,
+        // `SpecializedCompileResult::self_ivar_base`.
+        self_ivar_base: Option<(bool, bool)>,
     ) {
         // Taken when the callee hands the call back: deopt to this very
         // call instruction, with this frame as it stands before the call.
@@ -960,6 +973,7 @@ impl AbstractState {
             arg_hints,
             float_args,
             reads_header,
+            entry_rdi,
         );
         let dst = store[callid].dst;
         self.discard(dst);
@@ -973,6 +987,11 @@ impl AbstractState {
         // allocates the receiver before the body runs; the interpreter
         // resumes after the call, with the object in its slot).
         let spec = ChainExitSpec::new_with(ir, ir.exit_write_back(self), using_fpr, dst, self.pc());
+        // A callee on this frame's `self` starts with its ivar buffer in
+        // the base register (`JitContext::traceir_to_asmir_inner`) ...
+        if let Some((true, _)) = self_ivar_base {
+            ir.self_ivar_base();
+        }
         ir.push(AsmInst::InlineCall {
             spec_id,
             delta,
@@ -981,6 +1000,10 @@ impl AbstractState {
             spec,
             block_handler: block_handler(store, callid),
         });
+        // ... and gives it back when every return keeps it.
+        if let Some((_, true)) = self_ivar_base {
+            ir.assume_self_ivar_base();
+        }
         // `side_effect_guard` is left alone: the callee's return state
         // carries its own, which the result store joins in. A callee that
         // did nothing observable leaves this frame's guard standing — and
@@ -1008,6 +1031,7 @@ impl AbstractState {
         arg_hints: &[(GP, SlotId)],
         float_args: &[(SlotId, FPReg)],
         reads_header: bool,
+        entry_rdi: bool,
     ) {
         let callee = &store[callee_fid];
         let callsite = &store[callid];
@@ -1123,8 +1147,18 @@ impl AbstractState {
         // registers), and its entry notes that
         // (`note_rdi_holds` in the frameless `InitMethod`), so the first
         // use of `self` reads no slot.
-        self.load(ir, callsite.recv, GP::Rdi);
-        ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        // Every frameless call of this frame uses the same window, and
+        // nothing between two of them on `self` has to have written its
+        // `self` slot (`AsmIr::window_self_live`): `self` is then already
+        // there, and rdi is loaded only for a body that counts on it.
+        let on_self = callsite.recv.is_self();
+        if !(on_self && ir.window_self_live()) {
+            self.load(ir, callsite.recv, GP::Rdi);
+            ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        } else if entry_rdi {
+            self.load(ir, callsite.recv, GP::Rdi);
+        }
+        ir.note_window_self(on_self);
     }
 
     ///
@@ -1244,6 +1278,8 @@ impl AbstractState {
         });
         ir.push(AsmInst::RegToStack(GP::Rax, window(-(LFP_SELF - LFP_OUTER) / 8)));
         ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        // The block's `self` (`AsmIr::window_self_at`).
+        ir.note_window_self(false);
     }
 
     /// `[dst] <- slot`, through rax; *dst* is a pseudo slot of this frame

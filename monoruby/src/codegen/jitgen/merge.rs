@@ -68,7 +68,7 @@ impl<'a> JitContext<'a> {
         &mut self,
         bbid: BasicBlockId,
         no_calc_backedge: bool,
-    ) -> JitResult<Option<AbstractState>> {
+    ) -> JitResult<Option<(AbstractState, EdgeFacts)>> {
         let mut entries = if let Some(entries) = self.remove_branch(bbid) {
             entries
         } else {
@@ -91,8 +91,20 @@ impl<'a> JitContext<'a> {
             // value the loop carries stays in its pool register across the
             // back-edge instead of round-tripping its stack home each iteration.
             let incoming = AbstractState::join_entries(&entries);
-            if !no_calc_backedge {
-                self.analyse_loop_head(&incoming, &entries, bbid, loop_start, loop_end)?;
+            // Collect the unset checks the analysis of this loop emits
+            // (`JitContext::unset_checks`); an enclosing loop sees them too.
+            let outer_checks = std::mem::take(&mut self.unset_checks);
+            let analysed = if !no_calc_backedge {
+                self.analyse_loop_head(&incoming, &entries, bbid, loop_start, loop_end)
+            } else {
+                Ok(())
+            };
+            let loop_checks = std::mem::replace(&mut self.unset_checks, outer_checks);
+            analysed?;
+            for &c in &loop_checks {
+                if !self.unset_checks.contains(&c) {
+                    self.unset_checks.push(c);
+                }
             }
             let target_incoming = incoming.clone();
 
@@ -308,6 +320,36 @@ impl<'a> JitContext<'a> {
                     }
                 }
             }
+            // Loop-entry hoisting of the unset checks: a slot of the loop
+            // frame's `self` that the body checks for being set (a typed
+            // non-nil load) is checked once on each forward entry instead,
+            // and the head starts with it proven set. A slot once set stays
+            // set but through `remove_instance_variable`, which poisons
+            // the units that relied on it (`Invariants::self_ivars_set`),
+            // so the proof holds around the back edge whatever the body
+            // does. A miss records the nil, as the body's own check would
+            // have, and resumes at the head's first body instruction. Only
+            // at the root frame, whose entry `Preparation` sizes the table
+            // the checks read.
+            let hoisted_unset: Vec<IvarId> = if self.stack_frame_len() == 1
+                && !self.loop_hoist_disabled.contains(&self.iseq_id())
+                && entries
+                    .iter()
+                    .all(|e| !matches!(e.mode, BranchMode::Side { .. }))
+            {
+                let origin = self.self_origin();
+                loop_checks
+                    .iter()
+                    .filter(|&&(o, id)| o == origin && id.get() < 64 && !target.self_ivar_set(id))
+                    .map(|&(_, id)| id)
+                    .collect()
+            } else {
+                vec![]
+            };
+            for &id in &hoisted_unset {
+                target.set_self_ivar_set(id);
+            }
+
             #[cfg(feature = "jit-debug")]
             eprintln!("  target:  {:?}\n", target.slot_state());
 
@@ -351,18 +393,30 @@ impl<'a> JitContext<'a> {
                 &outer_inits,
                 hoist_version_guard,
                 &hoisted_guards,
+                &hoisted_unset,
                 &dead_floats,
+                false,
             );
             self.new_backedge(target.frames_cloned(), bbid);
 
-            Some(target)
+            // The back edge comes from the end of the body, which has
+            // rarely kept the ivar base, and is bridged after the head is
+            // compiled: a loop head starts without it. (Starting with it
+            // and loading it on the back edges gained nothing on optcarrot:
+            // the head's poll does not keep it.)
+            Some((target, EdgeFacts::default()))
         } else {
             #[cfg(feature = "jit-debug")]
             eprintln!("\n===gen_merge {bbid:?}");
 
             let mut target = AbstractState::join_entries(&entries);
             target.set_entry_pin(self.current_frame().loop_pin_of(bbid));
-            self.gen_bridges_for_branches(
+            // Every way in leaves with `self`'s ivar buffer in the base
+            // register (the frame's `self` is the same on every edge), and
+            // no bridge on the way touches it: the block starts with it.
+            // When only some do, the others load it on their bridge.
+            let want_ivar_base = entries.iter().any(|e| e.ivar_base);
+            let facts = self.gen_bridges_for_branches(
                 &target,
                 entries,
                 pre_bridges,
@@ -372,9 +426,11 @@ impl<'a> JitContext<'a> {
                 false,
                 &[],
                 &[],
+                &[],
+                want_ivar_base,
             );
 
-            Some(target)
+            Some((target, facts))
         };
 
         #[cfg(feature = "jit-debug")]
@@ -398,8 +454,14 @@ impl<'a> JitContext<'a> {
         outer_inits: &[(Vec<SpecializedId>, usize, SlotId, OuterFprHome)],
         hoist_version_guard: bool,
         hoisted_guards: &[(SlotId, Guarded)],
+        hoisted_unset: &[IvarId],
         dead_floats: &[SlotId],
-    ) {
+        want_ivar_base: bool,
+    ) -> EdgeFacts {
+        let mut keeps_ivar_base = true;
+        let mut keeps_unfrozen = true;
+        let mut keeps_window_self = true;
+        let want_window_self = entries.iter().any(|e| e.window_self);
         let target = target.frames();
         let surrender = self.chain_surrender_table();
         #[cfg(feature = "jit-debug")]
@@ -409,7 +471,9 @@ impl<'a> JitContext<'a> {
                 src_bb,
                 mut state,
                 mode,
-                ..
+                ivar_base: entry_ivar_base,
+                self_unfrozen: entry_unfrozen,
+                window_self: entry_window_self,
             },
             mut ir,
         ) in entries.into_iter().zip(pre_bridges)
@@ -469,6 +533,39 @@ impl<'a> JitContext<'a> {
                     },
                 });
             }
+            // See `incoming_context`: the head starts with these slots
+            // proven set.
+            for &ivarid in hoisted_unset {
+                if state.self_ivar_set(ivarid) {
+                    continue;
+                }
+                let deopt = ir.new_deopt_with_pc(&state, pc + 1);
+                let is_object_ty = self.self_ty() == Some(ObjTy::OBJECT);
+                let inline = is_object_ty && ivarid.is_inline();
+                if inline {
+                    ir.self2reg(GP::Rdi);
+                    ir.push(AsmInst::LoadIVarInline {
+                        ivarid,
+                        dst: GP::Rax,
+                        nil_if_unset: false,
+                    });
+                } else {
+                    ir.self_ivar_base();
+                    ir.push(AsmInst::LoadSelfIVarHeap {
+                        ivarid,
+                        is_object_ty,
+                        dst: GP::Rax,
+                        nil_if_unset: false,
+                    });
+                    self.set_ivar_heap_accessed();
+                }
+                ir.push(AsmInst::IvarUnset {
+                    reg: GP::Rax,
+                    ivarid,
+                    self_obj: !inline,
+                    deopt,
+                });
+            }
             // A float the head adopted because the slot is dead there
             // (`incoming_context`): an entry that brings no float in it
             // brings nothing anyone reads, so it takes the register as
@@ -504,6 +601,30 @@ impl<'a> JitContext<'a> {
                 state.gen_bridge_all(&mut ir, target, pc, &surrender);
                 AbstractFrame::bridge_pin(src_pin, &mut ir, target.last().unwrap());
             }
+            let keeps_throughout = ir.keeps_self_ivar_base_throughout();
+            // `self` stays proven unfrozen across a bridge that keeps the
+            // base: it runs no Ruby code and reaches no safepoint.
+            keeps_unfrozen &= entry_unfrozen && keeps_throughout;
+            // Nor does such a bridge write the inline window. When another
+            // way in brings `self` there, this one stores it too.
+            if entry_window_self && keeps_throughout {
+            } else if want_window_self && ir.codegen_mode() {
+                self.store_window_self(&mut ir);
+            } else {
+                keeps_window_self = false;
+            }
+            let mut ends_with_base = entry_ivar_base && keeps_throughout;
+            // Some other way in brings `self`'s ivar buffer in the base
+            // register: load it on this one too, so the block starts with
+            // it. This path may not have made the table (a same-`self`
+            // callee did, on the other one), so the frame's entry sizes it
+            // (`Preparation`).
+            if want_ivar_base && !ends_with_base && ir.codegen_mode() {
+                ir.self_ivar_base();
+                self.set_ivar_heap_accessed();
+                ends_with_base = true;
+            }
+            keeps_ivar_base &= ends_with_base;
             match mode {
                 BranchMode::Side { dest } => {
                     self.add_outline_bridge(ir, dest, bbid);
@@ -518,6 +639,11 @@ impl<'a> JitContext<'a> {
         }
         #[cfg(feature = "jit-debug")]
         eprintln!("  bridge end");
+        EdgeFacts {
+            ivar_base: keeps_ivar_base,
+            self_unfrozen: keeps_unfrozen,
+            window_self: keeps_window_self,
+        }
     }
 }
 

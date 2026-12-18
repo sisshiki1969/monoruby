@@ -352,3 +352,49 @@ fn send_with_a_propagated_name_stays_a_send() {
         "#,
     );
 }
+
+/// A `send` whose name is a parameter is compiled as a test of the names
+/// the site has been interpreted with, each arm a direct (often frameless)
+/// call. Names met only after the compile, a String name, a private
+/// target, a name with no method, an arity error, a frozen receiver and a
+/// redefinition must all answer what the interpreter answers.
+#[test]
+fn send_name_dispatch_arms() {
+    run_test(
+        r#"
+        class NameDispatch
+          attr_reader :log
+          def initialize = (@log = 0)
+          def inc(x) = (@log += x)
+          def dbl(x) = x * 2
+          def pair(x) = [x, x]
+          def none = :none
+          private def hidden(x) = -x
+          def method_missing(name, *args) = [:missing, name, args]
+          def respond_to_missing?(*) = true
+          def go(name, x) = send(name, x)
+          def go0(name) = send(name)
+        end
+        o = NameDispatch.new
+        out = []
+        early = [:inc, :dbl]
+        200.times { |i| out << o.go(early[i % 2], i) }
+        late = [:inc, :dbl, :pair, :hidden, :nope, "dbl", :inc]
+        400.times { |i| out << o.go(late[i % 7], i) }
+        out << (o.go(:none, 1) rescue $!.class)
+        out << o.go0(:none) << o.go0(:log)
+        class NameDispatch
+          def dbl(x) = [:redefined, x]
+        end
+        out << o.go(:dbl, 3)
+        f = NameDispatch.new.freeze
+        out << (f.go(:inc, 1) rescue $!.class)
+        out << f.go(:pair, 5)
+        # The harness runs this again: put the original back.
+        class NameDispatch
+          def dbl(x) = x * 2
+        end
+        [out.size, out.first(4), out.last(12), o.log]
+        "#,
+    );
+}

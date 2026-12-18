@@ -497,7 +497,10 @@ impl Codegen {
         loop_index: Option<BcIndex>,
         reason: RecompileReason,
     ) -> bool {
-        if !matches!(reason, RecompileReason::BecamePolymorphic) {
+        if !matches!(
+            reason,
+            RecompileReason::BecamePolymorphic | RecompileReason::SendNameMiss
+        ) {
             return false;
         }
         let n = self

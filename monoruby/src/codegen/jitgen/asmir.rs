@@ -19,6 +19,9 @@ mod compile_shared;
 
 pub(super) struct InlineProcedure {
     proc: Box<dyn FnOnce(&mut Codegen, &Store, &SideExitLabels, usize)>,
+    /// The code neither writes `SELF_IVAR_BASE` nor calls out
+    /// (`AsmIr::inline_keeping_ivar_base`).
+    keeps_ivar_base: bool,
 }
 
 impl InlineProcedure {
@@ -30,7 +33,10 @@ impl InlineProcedure {
     pub(in crate::codegen::jitgen) fn new(
         f: impl FnOnce(&mut Codegen, &Store, &SideExitLabels, usize) + 'static,
     ) -> Self {
-        InlineProcedure { proc: Box::new(f) }
+        InlineProcedure {
+            proc: Box::new(f),
+            keeps_ivar_base: false,
+        }
     }
 }
 
@@ -42,6 +48,22 @@ impl std::fmt::Debug for InlineProcedure {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AsmDeopt(usize);
+
+///
+/// The facts about `self` a branch carries to its target block, which the
+/// block starts with when every way in carries them (`incoming_context`).
+///
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EdgeFacts {
+    /// [`SELF_IVAR_BASE`] holds `self`'s heap ivar buffer
+    /// ([`AsmIr::self_ivar_base_live`]).
+    pub ivar_base: bool,
+    /// `self` is proven not frozen ([`AsmIr::self_unfrozen_live`]).
+    pub self_unfrozen: bool,
+    /// The `self` slot of the frame's inline window holds `self`
+    /// ([`AsmIr::window_self_live`]).
+    pub window_self: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AsmError(usize);
@@ -278,6 +300,26 @@ pub(crate) struct AsmIr {
     /// across the instructions [`keeps_self_ivar_base`] admits, and dropped
     /// by any other.
     ivar_base_at: Option<usize>,
+    /// `self` is proven not frozen while this equals `inst.len()`: set
+    /// where a frozen guard on `self` passed (or a block is reached only
+    /// with the proof, [`Self::assume_self_unfrozen`]), carried across the
+    /// same instructions as [`Self::ivar_base_at`] — which run no Ruby
+    /// code and reach no safepoint, so nothing can `freeze` it — and
+    /// dropped by any other.
+    self_unfrozen_at: Option<usize>,
+    /// The `self` slot of this frame's inline window (the callee's slot 0,
+    /// [`AsmInst::InlineCall`]) holds this frame's `self` while this
+    /// equals `inst.len()`: set where a frameless call on `self` stored it
+    /// there (`AbstractState::fill_window`), carried across the
+    /// instructions [`keeps_self_ivar_base`] admits — none of them writes
+    /// the window — and across an `InlineCall`, whose body never writes
+    /// its own `self` slot (every frameless call of a frame uses the same
+    /// window, `JitContext::inline_window_delta`, and a nested one's
+    /// window lies below the callee's frame), and dropped by any other. A
+    /// following frameless call on `self` then leaves the slot as it is.
+    window_self_at: Option<usize>,
+    /// See [`Self::entry_rdi_used`].
+    entry_rdi_used: std::cell::Cell<bool>,
     /// A bytecode pointer of the unit being compiled, written into the base
     /// register ahead of the instructions that read it as a pc (x86-64
     /// only, see [`AsmInst::ReleaseSelfIVarBase`]).
@@ -343,8 +385,66 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::FloatCmpFlagsImm { .. }
             | AsmInst::FixnumNeg { .. }
             | AsmInst::FixnumBitNot { .. }
+            // Branches leave the register alone on both paths (a cold
+            // side's stub uses rax, rdi and rsi / x9-x12 only); where they
+            // go, the target block decides (`BranchEntry::ivar_base`).
+            | AsmInst::CondBr(..)
+            | AsmInst::NilBr(..)
+            | AsmInst::Br(..)
+            | AsmInst::CheckLocal(..)
+            | AsmInst::BrFlags { .. }
+            | AsmInst::ColdBranch { .. }
+            // A frameless callee's `Ret` jumps to its call's continuation
+            // (`InlineCall`'s return hand-over, `ReturnEdge::ivar_base`).
+            | AsmInst::Ret
+            // Element read: in place, or nil (no call).
+            | AsmInst::ArrayIndex { .. }
+            | AsmInst::GuardClassVersionSpecialized { .. }
+            | AsmInst::U64ToStack(..)
+            // A method's entry: only a frameless callee on its caller's
+            // `self` starts with the base (`InlineCall`'s entry
+            // hand-over); its `Preparation`, when it is not covered by the
+            // caller's, reloads the base after the check, which may grow
+            // the table (see its lowering). Neither touches the register
+            // otherwise.
+            | AsmInst::Init { .. }
+            | AsmInst::Preparation
             | AsmInst::BoolBinOp { .. }
-    )
+            // Element write: in place, or `set_array_integer_index` (grows
+            // the Array or raises; no Ruby code).
+            | AsmInst::ArrayIndexAssign { .. }
+            // Spills of the xmm registers around a call.
+            | AsmInst::FprSave(..)
+            | AsmInst::FprRestore(..)
+            // Version guards: their miss paths salvage or recompile in Rust
+            // (callee-saved registers survive) and resume here or leave.
+            | AsmInst::GuardClassVersion { .. }
+            | AsmInst::GuardConstVersion { .. }
+            | AsmInst::GuardConstVersionSpecialized { .. }
+            // Tests of rax that leave the unit.
+            | AsmInst::HandleError(..)
+            | AsmInst::DeoptIfNull(..)
+            // Field loads into a scratch register.
+            | AsmInst::LoadFieldToReg { .. }
+            | AsmInst::BoolFieldToReg { .. }
+            | AsmInst::ArrayLenFixnum { .. }
+    ) || matches!(inst, AsmInst::Inline(p) if p.keeps_ivar_base)
+}
+
+/// A point of an [`AsmIr`] to go back to ([`AsmIr::save`] /
+/// [`AsmIr::restore`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IrSave {
+    inst: usize,
+    side_exit: usize,
+    codegen_mode: bool,
+    had_deopt: bool,
+    kw_routed: bool,
+    kw_vetoed: bool,
+    reg_holds: [Option<RegHolds>; 2],
+    ivar_base_at: Option<usize>,
+    self_unfrozen_at: Option<usize>,
+    window_self_at: Option<usize>,
 }
 
 /// The registers [`AsmIr::reg_holds`] tracks.
@@ -356,6 +456,9 @@ struct RegHolds {
     slot: SlotId,
     src: GpSrc,
     len: usize,
+    /// Noted by a frameless body's entry, which counts on the caller
+    /// having left `self` in rdi ([`AsmIr::entry_rdi_used`]).
+    entry: bool,
 }
 
 /// Where a GP load of a slot took its value from. Two loads of the same slot
@@ -427,6 +530,9 @@ impl AsmIr {
             deopt_recompile: None,
             reg_holds: [None; 2],
             ivar_base_at: None,
+            self_unfrozen_at: None,
+            window_self_at: None,
+            entry_rdi_used: std::cell::Cell::new(false),
             ivar_base_release_pc: ctx.get_pc(BcIndex::from(0)),
         }
     }
@@ -554,14 +660,38 @@ impl AsmIr {
     ///
     pub(in crate::codegen::jitgen) fn reg_holds(&self, reg: GP, slot: SlotId, src: GpSrc) -> bool {
         self.codegen_mode
-            && Self::tracked_index(reg).is_some_and(|i| {
-                self.reg_holds[i]
-                    == Some(RegHolds {
-                        slot,
-                        src,
-                        len: self.inst.len(),
-                    })
+            && Self::tracked_index(reg).is_some_and(|i| match self.reg_holds[i] {
+                Some(h) if h.slot == slot && h.src == src && h.len == self.inst.len() => {
+                    if h.entry {
+                        self.entry_rdi_used.set(true);
+                    }
+                    true
+                }
+                _ => false,
             })
+    }
+
+    ///
+    /// The rdi hold just noted is the one a frameless body's entry has
+    /// from its caller (`fill_window`): a load it saves makes the caller
+    /// load `self` into rdi ([`Self::entry_rdi_used`]).
+    ///
+    pub(in crate::codegen::jitgen) fn mark_entry_rdi(&mut self) {
+        let len = self.inst.len();
+        if let Some(h) = &mut self.reg_holds[0]
+            && h.len == len
+        {
+            h.entry = true;
+        }
+    }
+
+    ///
+    /// Did this IR rely on rdi holding `self` at a frameless body's entry
+    /// (a load of `self` skipped on the strength of [`Self::mark_entry_rdi`])?
+    /// When no IR of the body did, its caller need not load rdi for it.
+    ///
+    pub(in crate::codegen::jitgen) fn entry_rdi_used(&self) -> bool {
+        self.entry_rdi_used.get()
     }
 
     ///
@@ -578,6 +708,7 @@ impl AsmIr {
                 slot,
                 src,
                 len: self.inst.len(),
+                entry: false,
             });
         }
     }
@@ -667,10 +798,20 @@ impl AsmIr {
                 _ => (false, false),
             };
             let len = self.inst.len();
-            let keeps_base = self.ivar_base_at == Some(len) && keeps_self_ivar_base(&inst);
+            let keeps = keeps_self_ivar_base(&inst);
+            let keeps_base = keeps && self.ivar_base_at == Some(len);
+            let keeps_unfrozen = keeps && self.self_unfrozen_at == Some(len);
+            let keeps_window_self = (keeps || matches!(inst, AsmInst::InlineCall { .. }))
+                && self.window_self_at == Some(len);
             self.inst.push(inst);
             if keeps_base {
                 self.ivar_base_at = Some(len + 1);
+            }
+            if keeps_unfrozen {
+                self.self_unfrozen_at = Some(len + 1);
+            }
+            if keeps_window_self {
+                self.window_self_at = Some(len + 1);
             }
             for (holds, keeps) in self.reg_holds.iter_mut().zip([keeps_rdi, keeps_rax]) {
                 if let Some(h) = holds
@@ -723,6 +864,8 @@ impl AsmIr {
         let before = self.inst.len();
         self.inst.retain(|inst| !inst.is_self_move());
         self.ivar_base_at = None;
+        self.self_unfrozen_at = None;
+        self.window_self_at = None;
         before - self.inst.len()
     }
 
@@ -763,6 +906,33 @@ impl AsmIr {
         debug_assert!(matches!(self.inst.last(), Some(AsmInst::Br(_))));
         self.inst.pop();
         self.ivar_base_at = None;
+        self.self_unfrozen_at = None;
+        self.window_self_at = None;
+    }
+
+    ///
+    /// Whether this IR (a return segment) emits nothing but its `Ret`.
+    ///
+    pub(super) fn is_bare_ret(&self) -> bool {
+        matches!(self.inst.last(), Some(AsmInst::Ret))
+            && self.inst[..self.inst.len() - 1]
+                .iter()
+                .all(|i| matches!(i, AsmInst::BcIndex(_)))
+    }
+
+    ///
+    /// Turn every branch to one of *segs* — return segments that are a
+    /// bare `Ret` (`JitContext::build_return_segments`) — into the `Ret`
+    /// itself.
+    ///
+    pub(super) fn thread_bare_returns(&mut self, segs: &[JitLabel]) {
+        for inst in self.inst.iter_mut() {
+            if let AsmInst::Br(l) = inst
+                && segs.contains(l)
+            {
+                *inst = AsmInst::Ret;
+            }
+        }
     }
 
     pub(super) fn ends_with_ret(&self) -> bool {
@@ -778,6 +948,8 @@ impl AsmIr {
         debug_assert!(self.ends_with_ret());
         self.inst.pop();
         self.ivar_base_at = None;
+        self.self_unfrozen_at = None;
+        self.window_self_at = None;
     }
 
     ///
@@ -830,31 +1002,44 @@ impl AsmIr {
         }
     }
 
-    pub(super) fn save(&mut self) -> (usize, usize, bool, bool, bool, bool) {
-        (
-            self.inst.len(),
-            self.side_exit.len(),
-            self.codegen_mode,
-            self.had_deopt,
-            self.kw_routed,
-            self.kw_vetoed,
-        )
+    pub(super) fn save(&mut self) -> IrSave {
+        IrSave {
+            inst: self.inst.len(),
+            side_exit: self.side_exit.len(),
+            codegen_mode: self.codegen_mode,
+            had_deopt: self.had_deopt,
+            kw_routed: self.kw_routed,
+            kw_vetoed: self.kw_vetoed,
+            reg_holds: self.reg_holds,
+            ivar_base_at: self.ivar_base_at,
+            self_unfrozen_at: self.self_unfrozen_at,
+            window_self_at: self.window_self_at,
+        }
     }
 
-    pub(super) fn restore(
-        &mut self,
-        (inst, side_exit, codegen_mode, had_deopt, kw_routed, kw_vetoed): (
-            usize,
-            usize,
-            bool,
-            bool,
-            bool,
-            bool,
-        ),
-    ) {
+    ///
+    /// Take the stream back to [`Self::save`]. What the run trackers
+    /// (`reg_holds`, the ivar base, the unfrozen `self`, the window
+    /// `self`) knew there holds again, since the code after it is gone.
+    ///
+    pub(super) fn restore(&mut self, save: IrSave) {
+        let IrSave {
+            inst,
+            side_exit,
+            codegen_mode,
+            had_deopt,
+            kw_routed,
+            kw_vetoed,
+            reg_holds,
+            ivar_base_at,
+            self_unfrozen_at,
+            window_self_at,
+        } = save;
         self.inst.truncate(inst);
-        self.reg_holds = [None; 2];
-        self.ivar_base_at = None;
+        self.reg_holds = reg_holds;
+        self.ivar_base_at = ivar_base_at;
+        self.self_unfrozen_at = self_unfrozen_at;
+        self.window_self_at = window_self_at;
         self.side_exit.truncate(side_exit);
         #[cfg(feature = "deopt")]
         self.created_at.truncate(side_exit);
@@ -1255,6 +1440,76 @@ impl AsmIr {
     /// have moved it. The caller guarantees the table exists (the frame's
     /// `Preparation` extends it on entry, see `set_ivar_heap_accessed`).
     ///
+    ///
+    /// Whether [`SELF_IVAR_BASE`] holds `self`'s heap ivar buffer at the
+    /// end of the stream.
+    ///
+    pub(crate) fn self_ivar_base_live(&self) -> bool {
+        self.codegen_mode && self.ivar_base_at == Some(self.inst.len())
+    }
+
+    ///
+    /// What a branch leaving at the end of the stream carries to its
+    /// target block (`BranchEntry::facts`).
+    ///
+    pub(crate) fn edge_facts(&self) -> EdgeFacts {
+        EdgeFacts {
+            ivar_base: self.self_ivar_base_live(),
+            self_unfrozen: self.self_unfrozen_live(),
+            window_self: self.window_self_live(),
+        }
+    }
+
+    ///
+    /// Whether `self` is proven not frozen at the end of the stream (see
+    /// [`Self::self_unfrozen_at`]).
+    ///
+    pub(crate) fn self_unfrozen_live(&self) -> bool {
+        self.codegen_mode && self.self_unfrozen_at == Some(self.inst.len())
+    }
+
+    ///
+    /// `self` was just proven not frozen (a frozen guard on it passed, or
+    /// the block is reached only with the proof).
+    ///
+    pub(crate) fn window_self_live(&self) -> bool {
+        self.codegen_mode && self.window_self_at == Some(self.inst.len())
+    }
+
+    ///
+    /// The `self` slot of this frame's inline window holds this frame's
+    /// `self` (it was just stored there) — or, with *holds* false, holds
+    /// something else from here on (see [`Self::window_self_at`]).
+    ///
+    pub(crate) fn note_window_self(&mut self, holds: bool) {
+        self.window_self_at = (self.codegen_mode && holds).then_some(self.inst.len());
+    }
+
+    pub(crate) fn assume_self_unfrozen(&mut self) {
+        if self.codegen_mode {
+            self.self_unfrozen_at = Some(self.inst.len());
+        }
+    }
+
+    ///
+    /// The block this stream starts (its `Label` just pushed) is reached
+    /// only with [`SELF_IVAR_BASE`] holding `self`'s heap ivar buffer
+    /// (`JitContext::incoming_context`).
+    ///
+    pub(crate) fn assume_self_ivar_base(&mut self) {
+        if self.codegen_mode {
+            self.ivar_base_at = Some(self.inst.len());
+        }
+    }
+
+    ///
+    /// Whether this whole stream (a bridge) leaves [`SELF_IVAR_BASE`] as
+    /// it found it.
+    ///
+    pub(crate) fn keeps_self_ivar_base_throughout(&self) -> bool {
+        self.inst.iter().all(keeps_self_ivar_base)
+    }
+
     pub(crate) fn self_ivar_base(&mut self) {
         if self.codegen_mode && self.ivar_base_at != Some(self.inst.len()) {
             self.push(AsmInst::LoadSelfIVarBase);
@@ -1527,6 +1782,14 @@ impl AsmIr {
             using_fpr,
             bop,
             pc: state.pc(),
+        });
+    }
+
+    pub(super) fn expand_array_guarded(&mut self, dst: SlotId, len: u16, deopt: AsmDeopt) {
+        self.push(AsmInst::ExpandArrayGuarded {
+            dst,
+            len: len as _,
+            deopt,
         });
     }
 
@@ -1974,8 +2237,29 @@ impl AsmIr {
         &mut self,
         f: impl FnOnce(&mut Codegen, &Store, &SideExitLabels, usize) + 'static,
     ) {
-        self.inst
-            .push(AsmInst::Inline(InlineProcedure { proc: Box::new(f) }));
+        self.inst.push(AsmInst::Inline(InlineProcedure {
+            proc: Box::new(f),
+            keeps_ivar_base: false,
+        }));
+    }
+
+    ///
+    /// [`Self::inline`] for code that only computes in the scratch
+    /// registers and branches to its deopt / error labels, or calls a
+    /// runtime helper that runs no Ruby code, reaches no safepoint and
+    /// never touches an ivar table (the Array mutators: `ary_shl`,
+    /// `ary_rotate_`, ...): no write of `SELF_IVAR_BASE`, which is
+    /// callee-saved on both arches, so `self`'s ivar buffer stays in the
+    /// base register across it (`keeps_self_ivar_base`).
+    ///
+    pub(crate) fn inline_keeping_ivar_base(
+        &mut self,
+        f: impl FnOnce(&mut Codegen, &Store, &SideExitLabels, usize) + 'static,
+    ) {
+        self.push(AsmInst::Inline(InlineProcedure {
+            proc: Box::new(f),
+            keeps_ivar_base: true,
+        }));
     }
 
     /// Emit `dst <- [base + disp]` (load a heap-object field into a GP register).
@@ -1983,20 +2267,20 @@ impl AsmIr {
     /// so their codegen flows through LIR (`LInst::Load { Field }`) instead of
     /// hand-written per-arch asm.
     pub(crate) fn load_field_to_reg(&mut self, dst: GP, base: GP, disp: i32) {
-        self.inst.push(AsmInst::LoadFieldToReg { dst, base, disp });
+        self.push(AsmInst::LoadFieldToReg { dst, base, disp });
     }
 
     /// Emit `dst <- bool([base + disp])`: load a 32-bit raw-bool field and
     /// convert it to a Ruby `true`/`false` `Value`. Typed alternative to
     /// `inline` for the `exclude_end?` field-reader inline builtins.
     pub(crate) fn bool_field_to_reg(&mut self, dst: GP, base: GP, disp: i32) {
-        self.inst.push(AsmInst::BoolFieldToReg { dst, base, disp });
+        self.push(AsmInst::BoolFieldToReg { dst, base, disp });
     }
 
     /// Emit `dst <- fixnum(Array#size)`: the fixnum-tagged length of the array
     /// receiver in `base`. Typed alternative to `inline` for `Array#size`.
     pub(crate) fn array_len_fixnum(&mut self, dst: GP, base: GP) {
-        self.inst.push(AsmInst::ArrayLenFixnum { dst, base });
+        self.push(AsmInst::ArrayLenFixnum { dst, base });
     }
 
     /// Emit `dst <- fixnum(Hash#size)`: the fixnum-tagged entry count of the
@@ -3205,6 +3489,11 @@ pub(super) enum AsmInst {
         /// caller binds as the result's resident, so a consumer in the same
         /// block reads it without a stack round trip.
         dst: GP,
+        /// Holds the Array: rdi, or the pool register already caching it.
+        base: GP,
+        /// Holds the tagged index (not read for `U16`): rsi, or the pool
+        /// register already caching it.
+        idx: GP,
     },
     /// §20 (B): array integer-index **assign** (`ary[idx] = src`). Typed twin of
     /// `ArrayIndex`; carries the `using_fpr` save-set and the generic-path error
@@ -4036,11 +4325,18 @@ pub(super) enum AsmInst {
     /// #### in
     /// - rdi: &RValue
     ///
+    /// With *recheck*, the out-of-line half re-checks this unit's class
+    /// version after a widening call and deoptimizes on a miss (the call
+    /// poisons the units that assumed the state), so the typed ivar loads
+    /// after it need no version guard of their own
+    /// (`Invariants::ivar_ty_guard` survives the store).
+    ///
     IvarTyCheck {
         src: GP,
         ivarid: IvarId,
         expect: crate::ivar_ty::IvarTy,
         state: u64,
+        recheck: Option<AsmDeopt>,
     },
     ///
     /// Store *src* in ivar embedded to RValue `rdi`. (only for object type)
@@ -4325,6 +4621,15 @@ pub(super) enum AsmInst {
         bop: AsmDeopt,
         /// As in [`AsmInst::ArrayTEq`]; stored on the call path only.
         pc: BytecodePtr,
+    },
+    /// `ExpandArray` of a frameless body, which may not call the runtime
+    /// helper (it can dispatch `#to_ary` and raise): *src* (rdx) must be
+    /// an `Array` holding at least `len` elements, copied onto `len`
+    /// slots from *dst*; anything else leaves through *deopt*.
+    ExpandArrayGuarded {
+        dst: SlotId,
+        len: usize,
+        deopt: AsmDeopt,
     },
     CreateArray {
         src: SlotId,
@@ -4690,9 +4995,18 @@ pub(crate) enum ColdExit {
     /// The side is compiled at *resume* (`ColdSide::Watch`): leave through
     /// *recompile* once the counts call it cold, go on to *resume* until
     /// then.
+    ///
+    /// The rare side may stop running altogether, and then its stub never
+    /// runs again to see that the counts call it cold: optcarrot's
+    /// `PPU#wait_one_clock` reaches `Fiber.yield` only while the game
+    /// boots. So the warm side looks at the counts too, once in
+    /// 2^`WATCH_WARM_CHECK_SHIFT` of its runs, and leaves through
+    /// *warm_recompile* (the warm side's own state and pc) once they call
+    /// the rare side cold.
     Watch {
         recompile: AsmDeopt,
         resume: JitLabel,
+        warm_recompile: AsmDeopt,
     },
 }
 

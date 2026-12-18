@@ -16,6 +16,7 @@ mod index;
 mod loop_analysis;
 mod method_call;
 mod pic;
+mod send_dispatch;
 mod variables;
 
 impl<'a> JitContext<'a> {
@@ -77,10 +78,11 @@ impl<'a> JitContext<'a> {
         // turned the specialized dynvar addressing — and with it the
         // home-read machinery — back into generic chain walks, +22% on
         // the times-loop shapes until the restoration).
-        let state = match entry_chain {
+        let mut state = match entry_chain {
             Some(chain) => AbstractState::with_chain(&self, chain),
             None => AbstractState::new(&self),
         };
+        state.adopt_version_guards(self.current_frame().asm_info.entry_guards);
         let iseq = self.iseq();
         let (bb_begin, bb_end) = if let Some(pc) = self.position() {
             let start_pos = iseq.get_pc_index(Some(pc));
@@ -126,7 +128,23 @@ impl<'a> JitContext<'a> {
         //assert!(self.ir.is_empty());
         self.push_ir(None, ir);
 
-        self.branch_continue(bb_begin, state);
+        // A frameless callee on its caller's `self` is entered with the
+        // caller's ivar buffer in the base register (`send_frameless`).
+        let entry_ivar_base =
+            self.position().is_none() && self.current_frame().asm_info.entry_ivar_base;
+        // A fresh `self` (`AsmInfo::self_fresh`), or one its caller proved
+        // unfrozen (`AsmInfo::self_unfrozen`), enters proven.
+        let entry_unfrozen = self.position().is_none()
+            && (self.current_frame().self_fresh || self.current_frame().self_unfrozen);
+        self.branch_continue(
+            bb_begin,
+            state,
+            EdgeFacts {
+                ivar_base: entry_ivar_base,
+                self_unfrozen: entry_unfrozen,
+                window_self: false,
+            },
+        );
 
         for bbid in bb_begin..=bb_end {
             let ir = match self.compile_basic_block(bbid, bbid == bb_end) {
@@ -193,11 +211,11 @@ impl<'a> JitContext<'a> {
         // compiles an instruction that could run Ruby code — so a block
         // reached with the flag still set has no such instruction on any
         // path from the entry.
-        if self.current_frame().self_fresh {
+        if self.current_frame().self_fresh || self.current_frame().self_unfrozen {
             self.unfrozen_slots.push(SlotId::self_());
         }
 
-        let mut state = match self.incoming_context(bbid, false)? {
+        let (mut state, facts) = match self.incoming_context(bbid, false)? {
             Some(bb) => bb,
             None => {
                 #[cfg(feature = "jit-debug")]
@@ -206,6 +224,15 @@ impl<'a> JitContext<'a> {
             }
         };
         ir.push(AsmInst::Label(self.get_bb_label(bbid)));
+        if facts.ivar_base {
+            ir.assume_self_ivar_base();
+        }
+        if facts.self_unfrozen {
+            ir.assume_self_unfrozen();
+        }
+        if facts.window_self {
+            ir.note_window_self(true);
+        }
 
         let BasicBlockInfoEntry { begin, end, .. } = self.iseq().bb_info[bbid];
         for bc_pos in begin..=end {
@@ -215,8 +242,10 @@ impl<'a> JitContext<'a> {
             let res = self.compile_instruction(&mut ir, &mut state, bc_pos)?;
             // The instruction dropped the proofs (it could run Ruby code,
             // or compiled inside a dispatch arm): `self` is fresh no more.
-            if self.current_frame().self_fresh && !self.unfrozen_slots.contains(&SlotId::self_()) {
-                self.current_frame_mut().self_fresh = false;
+            if !self.unfrozen_slots.contains(&SlotId::self_()) {
+                let frame = self.current_frame_mut();
+                frame.self_fresh = false;
+                frame.self_unfrozen = false;
             }
             match res {
                 CompileResult::Continue => {}
@@ -234,7 +263,7 @@ impl<'a> JitContext<'a> {
                     // a successor block starts with an empty GP
                     // register file (the file is never carried across a merge).
                     state.flush_gp_keep_pin(&mut ir);
-                    self.new_branch(bc_pos, dest_bb, state);
+                    self.new_branch(bc_pos, dest_bb, state, ir.edge_facts());
                     return Ok(ir);
                 }
                 CompileResult::Return(ret) => {
@@ -293,7 +322,7 @@ impl<'a> JitContext<'a> {
             // flush the GP residents before the fall-through state is recorded —
             // the successor block starts with an empty register file.
             state.flush_gp_keep_pin(&mut ir);
-            self.prepare_next(state, end)
+            self.prepare_next(state, end, ir.edge_facts())
         }
 
         Ok(ir)
@@ -337,10 +366,10 @@ impl<'a> JitContext<'a> {
         Ok(CompileResult::Raise)
     }
 
-    fn prepare_next(&mut self, state: AbstractState, end: BcIndex) {
+    fn prepare_next(&mut self, state: AbstractState, end: BcIndex, facts: EdgeFacts) {
         let next_idx = end + 1;
         let next_bbid = self.iseq().bb_info.is_bb_head(next_idx).unwrap();
-        self.new_continue(end, next_bbid, state);
+        self.new_continue(end, next_bbid, state, facts);
     }
 
     ///
@@ -543,6 +572,7 @@ impl<'a> JitContext<'a> {
                     // check, and its table-extending cold path reloads it
                     // after the call, so rdi holds `self` on both paths.
                     state.note_rdi_holds(ir, SlotId::self_());
+                    ir.mark_entry_rdi();
                 }
             }
             TraceIr::LoopStart { .. } => {
@@ -752,12 +782,16 @@ impl<'a> JitContext<'a> {
                     {
                         assert_eq!(ivarid, cached_ivarid);
                     }
-                    let frozen_checked = self.instr_unfrozen_contains(SlotId::self_());
+                    let instr_proven = self.instr_unfrozen_contains(SlotId::self_());
+                    // The proof may also come from earlier in the stream,
+                    // across instructions that run no Ruby code, or from
+                    // every way into this block (`AsmIr::self_unfrozen_live`).
+                    let frozen_checked = instr_proven || ir.self_unfrozen_live();
                     // Still fresh at this instruction (`AsmInfo::self_fresh`):
                     // no instruction since the caller's allocation could reach
                     // a safepoint, so `self` has seen no collection and is
                     // young — a store into it needs no write barrier.
-                    let self_young = frozen_checked && self.current_frame().self_fresh;
+                    let self_young = instr_proven && self.current_frame().self_fresh;
                     // A hidden slot is written on a frozen object too (a
                     // frozen Mutex still locks), so its store carries no
                     // frozen guard — and proves nothing about `self`.
@@ -778,6 +812,9 @@ impl<'a> JitContext<'a> {
                     self.restore_unfrozen(None);
                     if frozen_checked || !hidden {
                         self.prove_unfrozen(SlotId::self_());
+                        if !self.in_dispatch_arm() && !self.in_set_guarded_arm() {
+                            ir.assume_self_unfrozen();
+                        }
                     }
                     state.unset_side_effect_guard();
                 } else {
@@ -1269,6 +1306,25 @@ impl<'a> JitContext<'a> {
                     return Ok(CompileResult::Continue);
                 }
                 state.flush_gp(ir);
+                // A frameless body may not call the helper, which can
+                // dispatch `#to_ary` and raise: it copies an `Array` long
+                // enough in place and deopts on anything else. A site that
+                // keeps deopting is stamped and takes the helper from its
+                // recompile on (`RecompileReason::ImpureHelper`).
+                if rest_pos.is_none() && (1..=8).contains(&len) && self.wants_pure_helper(state) {
+                    state.load(ir, src, GP::Rdx);
+                    let deopt = match self.recv_miss_recompile_target() {
+                        Some(target) => {
+                            ir.new_recompile_deopt(state, RecompileReason::ImpureHelper, target)
+                        }
+                        None => ir.new_deopt(state),
+                    };
+                    for reg in dst.0..dst.0 + len {
+                        state.def_S(SlotId(reg));
+                    }
+                    ir.expand_array_guarded(dst, len, deopt);
+                    return Ok(CompileResult::Continue);
+                }
                 // `expand_array` may dispatch `#to_ary` and raise, so guard it.
                 state.load(ir, src, GP::Rdx);
                 let error = ir.new_error(state);
@@ -1453,7 +1509,11 @@ impl<'a> JitContext<'a> {
                 // `return_discarded`): the edge keeps it, and the segment
                 // drops it (`doc/escape_analysis.md` §8).
                 let virt = state.virtual_at(ret);
-                if self.record_return_edge(seg, state, ret, bbid, virt) {
+                let ivar_base = ir.self_ivar_base_live();
+                let unfrozen =
+                    self.instr_unfrozen_contains(SlotId::self_()) || ir.self_unfrozen_live();
+                self.current_frame_mut().ret_unfrozen &= unfrozen;
+                if self.record_return_edge(seg, state, ret, bbid, virt, ivar_base) {
                     ir.push(AsmInst::Br(seg));
                 } else {
                     debug_assert!(virt.is_none());
@@ -1663,14 +1723,38 @@ impl<'a> JitContext<'a> {
                 return Ok(CompileResult::Branch(dest_bb));
             }
             TraceIr::CondBr(cond_, disp, opt_, brkind) => {
-                state.flush_gp_keep_pin(ir);
                 // Every arm of the dispatch that produced the operand has
                 // already branched on its own result (`end_arm`): only the
                 // fall-through reaches here.
-                if !(opt_ && self.take_condbr_done(bc_pos)) {
+                let done = opt_ && self.take_condbr_done(bc_pos);
+                // A condition that dies here and sits in a register (an
+                // `if @flag` loads the ivar into one) is tested from the
+                // register: the flush would store it only for the branch
+                // to load it back.
+                let cond_reg = if !done
+                    && !self.cond_flags_pending()
+                    && cond_ >= self.iseq().get_sp(bc_pos)
+                    && !state.is_truthy(cond_)
+                    && !state.is_falsy(cond_)
+                {
+                    state.take_dead_gp(cond_)
+                } else {
+                    None
+                };
+                state.flush_gp_keep_pin(ir);
+                if !done {
                     let dest_bb = self.iseq().get_bb(bc_pos + 1 + disp);
                     let cold = self.cold_side(bc_pos);
-                    if self.emit_cond_branch(state, ir, cond_, bc_pos, dest_bb, brkind, cold) {
+                    if self.emit_cond_branch(
+                        state,
+                        ir,
+                        cond_,
+                        cond_reg,
+                        bc_pos,
+                        dest_bb,
+                        brkind,
+                        cold,
+                    ) {
                         return Ok(CompileResult::Branch(dest_bb));
                     }
                 }
@@ -1691,7 +1775,13 @@ impl<'a> JitContext<'a> {
                     // only the condition slot itself is narrowed.
                     let mut side_state = state.clone();
                     side_state.set_S_with_guard(cond_, Guarded::Class(NIL_CLASS));
-                    self.new_side_branch(bc_pos, dest_bb, side_state, branch_dest);
+                    self.new_side_branch(
+                        bc_pos,
+                        dest_bb,
+                        side_state,
+                        branch_dest,
+                        ir.edge_facts(),
+                    );
                     if let LinkMode::S(Guarded::NilOr(g)) = state.mode(cond_) {
                         state.set_S_with_guard(cond_, g.into());
                     }
@@ -1710,7 +1800,13 @@ impl<'a> JitContext<'a> {
                         ir.push(AsmInst::CheckLocal(branch_dest));
                         let mut side_bb = state.clone();
                         side_bb.set_S(local);
-                        self.new_side_branch(bc_pos, dest_bb, side_bb, branch_dest);
+                        self.new_side_branch(
+                            bc_pos,
+                            dest_bb,
+                            side_bb,
+                            branch_dest,
+                            ir.edge_facts(),
+                        );
                         state.set_None(local);
                     }
                     LinkMode::None => {}
@@ -1759,10 +1855,10 @@ impl<'a> JitContext<'a> {
                     let branch_dest = self.label();
                     branch_labels.push(branch_dest);
                     let dest_bb = self.iseq().get_bb(bc_pos + 1 + disp);
-                    self.new_side_branch(bc_pos, dest_bb, state.clone(), branch_dest);
+                    self.new_side_branch(bc_pos, dest_bb, state.clone(), branch_dest, EdgeFacts::default());
                 }
                 let else_label = self.label();
-                self.new_side_branch(bc_pos, else_dest, state.clone(), else_label);
+                self.new_side_branch(bc_pos, else_dest, state.clone(), else_label, EdgeFacts::default());
                 ir.opt_case(max, min, else_label, branch_labels.into());
                 return Ok(CompileResult::Cease);
             }
@@ -1938,6 +2034,9 @@ impl<'a> JitContext<'a> {
         state: &mut AbstractState,
         ir: &mut AsmIr,
         cond: SlotId,
+        // The register *cond* is still in, when the caller took it out of
+        // the register file (a dying condition); loaded otherwise.
+        cond_reg: Option<GP>,
         pos: BcIndex,
         dest_bb: BasicBlockId,
         brkind: BrKind,
@@ -1976,7 +2075,7 @@ impl<'a> JitContext<'a> {
                 brkind,
                 dest,
             });
-            self.new_side_branch(pos, dest_bb, side_state, dest);
+            self.new_side_branch(pos, dest_bb, side_state, dest, ir.edge_facts());
             return false;
         }
         if state.is_truthy(cond) {
@@ -1985,7 +2084,37 @@ impl<'a> JitContext<'a> {
         if state.is_falsy(cond) {
             return brkind == BrKind::BrIfNot;
         }
-        state.load(ir, cond, GP::Rax);
+        let reg = match cond_reg {
+            Some(reg) => reg,
+            None => {
+                state.load(ir, cond, GP::Rax);
+                GP::Rax
+            }
+        };
+        // A condition known to be `true` or `false` (a Boolean ivar,
+        // `crate::ivar_ty`) is a compare with `false`: the general test
+        // has to fold `nil` in first.
+        if state.class(cond) == Some(BOOL_CLASS) {
+            ir.cmp_imm_flags(reg, FALSE_VALUE as i32);
+            let flags = CondFlags::Int(CmpKind::Ne);
+            let mut side_state = state.clone();
+            side_state.set_next_sp(sp);
+            if let Some(cold) = cold {
+                let cond = ColdCond::Flags(flags, brkind);
+                return self.cold_branch_split(state, side_state, ir, cond, pos, dest_bb, cold);
+            }
+            let dest = self.label();
+            ir.push(AsmInst::BrFlags {
+                flags,
+                brkind,
+                dest,
+            });
+            self.new_side_branch(pos, dest_bb, side_state, dest, ir.edge_facts());
+            return false;
+        }
+        if reg != GP::Rax {
+            ir.reg_move(reg, GP::Rax);
+        }
         // A `NilOr` condition splits on the branch: `NonNil` never holds a
         // falsy type, so the truthy side is exactly the non-nil half and the
         // falsy side is exactly `nil`. State-only — no extra machine code,
@@ -2076,6 +2205,8 @@ impl<'a> JitContext<'a> {
                 let side = self.label();
                 let pc = self.iseq().get_bb_pc(dest_bb);
                 let recompile = self.cold_branch_recompile(ir, &side_state, pc);
+                let warm_pc = self.iseq().get_pc(pos + 1);
+                let warm_recompile = self.cold_branch_recompile(ir, state, warm_pc);
                 ir.push(AsmInst::ColdBranch {
                     cond,
                     branch: self.iseq().get_pc(pos),
@@ -2083,9 +2214,10 @@ impl<'a> JitContext<'a> {
                     exit: ColdExit::Watch {
                         recompile,
                         resume: side,
+                        warm_recompile,
                     },
                 });
-                self.new_side_branch(pos, dest_bb, side_state, side);
+                self.new_side_branch(pos, dest_bb, side_state, side, ir.edge_facts());
                 false
             }
             ColdSide::Watch(false) => {
@@ -2095,6 +2227,8 @@ impl<'a> JitContext<'a> {
                 let back = self.label();
                 let pc = self.iseq().get_pc(pos + 1);
                 let recompile = self.cold_branch_recompile(ir, state, pc);
+                let warm_pc = self.iseq().get_bb_pc(dest_bb);
+                let warm_recompile = self.cold_branch_recompile(ir, &side_state, warm_pc);
                 ir.push(AsmInst::ColdBranch {
                     cond: cond.invert(),
                     branch: self.iseq().get_pc(pos),
@@ -2102,10 +2236,11 @@ impl<'a> JitContext<'a> {
                     exit: ColdExit::Watch {
                         recompile,
                         resume: back,
+                        warm_recompile,
                     },
                 });
                 ir.push(AsmInst::Br(side));
-                self.new_side_branch(pos, dest_bb, side_state, side);
+                self.new_side_branch(pos, dest_bb, side_state, side, ir.edge_facts());
                 ir.push(AsmInst::Label(back));
                 false
             }
@@ -2169,7 +2304,13 @@ impl<'a> JitContext<'a> {
     ) {
         let branch_dest = self.label();
         ir.push(AsmInst::CondBr(brkind, branch_dest));
-        self.new_side_branch(src_idx, dest, side_state, branch_dest);
+        self.new_side_branch(
+            src_idx,
+            dest,
+            side_state,
+            branch_dest,
+            ir.edge_facts(),
+        );
     }
 
     fn recompile_and_deopt(
