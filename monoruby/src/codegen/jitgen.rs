@@ -227,6 +227,9 @@ struct BranchEntry {
     /// (`AsmIr::self_unfrozen_live`): a block whose every entry says so,
     /// through bridges that keep it, starts with the proof.
     self_unfrozen: bool,
+    /// The `self` slot of the frame's inline window holds `self` where
+    /// the branch leaves (`AsmIr::window_self_live`).
+    window_self: bool,
 }
 
 /// The branches flowing into one basic block. Almost every block has one

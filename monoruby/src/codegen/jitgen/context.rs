@@ -360,6 +360,18 @@ impl AsmInfo {
     /// the header written at the call only when it does
     /// (`AbstractState::fill_window`).
     ///
+    pub(super) fn entry_rdi_used(&self) -> bool {
+        self.ir.iter().any(|(_, ir)| ir.entry_rdi_used())
+            || self
+                .inline_bridges
+                .values()
+                .any(|(ir, _)| ir.entry_rdi_used())
+            || self
+                .outline_bridges
+                .iter()
+                .any(|(ir, _, _)| ir.entry_rdi_used())
+    }
+
     pub(super) fn reads_frame_header(&self) -> bool {
         self.ir.iter().any(|(_, ir)| ir.reads_frame_header())
             || self
@@ -4616,6 +4628,7 @@ impl<'a> JitContext<'a> {
                 mode: BranchMode::Continue,
                 ivar_base: facts.ivar_base,
                 self_unfrozen: facts.self_unfrozen,
+                window_self: facts.window_self,
             }],
         );
     }
@@ -4651,6 +4664,7 @@ impl<'a> JitContext<'a> {
                 mode,
                 ivar_base: facts.ivar_base,
                 self_unfrozen: facts.self_unfrozen,
+                window_self: facts.window_self,
             });
     }
 

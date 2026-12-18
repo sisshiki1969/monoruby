@@ -142,6 +142,7 @@ impl<'a> JitContext<'a> {
             EdgeFacts {
                 ivar_base: entry_ivar_base,
                 self_unfrozen: entry_unfrozen,
+                window_self: false,
             },
         );
 
@@ -228,6 +229,9 @@ impl<'a> JitContext<'a> {
         }
         if facts.self_unfrozen {
             ir.assume_self_unfrozen();
+        }
+        if facts.window_self {
+            ir.note_window_self(true);
         }
 
         let BasicBlockInfoEntry { begin, end, .. } = self.iseq().bb_info[bbid];
@@ -568,6 +572,7 @@ impl<'a> JitContext<'a> {
                     // check, and its table-extending cold path reloads it
                     // after the call, so rdi holds `self` on both paths.
                     state.note_rdi_holds(ir, SlotId::self_());
+                    ir.mark_entry_rdi();
                 }
             }
             TraceIr::LoopStart { .. } => {
