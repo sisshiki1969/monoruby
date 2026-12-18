@@ -2290,7 +2290,7 @@ impl<'a> JitContext<'a> {
         assert!(callsite.block_arg.is_none());
         if recv_class.id().is_always_frozen() {
             if dst.is_some() {
-                ir.lit2reg(Value::nil(), GP::Rax);
+                ir.lit2reg(Value::nil(), GP::R15);
             }
         } else {
             let ivarid = if let Some(id) = self.store[recv_class.id()].get_ivarid(ivar_name) {

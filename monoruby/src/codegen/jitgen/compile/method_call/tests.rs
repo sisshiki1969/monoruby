@@ -1466,3 +1466,19 @@ fn self_heap_attr_reader_across_yield() {
         "#,
     );
 }
+
+/// The nil result for a receiver without ivars must use the same result
+/// register as the other inlined reader paths.
+#[test]
+fn attr_reader_on_immediate() {
+    run_test_once(
+        r#"
+            class Integer
+              attr_reader :missing_ivar
+              def read_pair = [missing_ivar, self.missing_ivar]
+            end
+            100.times { 5.read_pair }
+            5.read_pair
+        "#,
+    );
+}
