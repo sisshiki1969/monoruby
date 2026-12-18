@@ -459,3 +459,35 @@ fn array_append_and_rotate_from_registers() {
         "#,
     );
 }
+
+// `ary[i]` reads the Array and the index from the pool registers that
+// cache them: in-range, negative (the second-chance path), out-of-range,
+// a result that reuses the index's register, and a non-Integer index that
+// deopts at the guard.
+#[test]
+fn array_index_from_pool_registers() {
+    run_test(
+        r#"
+        class Ix
+          def initialize
+            @a = [10, 20, 30]
+            @b = (0..40).to_a
+          end
+          def f(i)
+            j = i * 2 - 7
+            x = @a[j % 4]
+            y = @b[j]
+            z = @b[j + 100]
+            w = @a[j]
+            j = @b[j - 1]
+            [x, y, z, w, j, @b[i.floor & 3], @a[1]]
+          end
+        end
+        o = Ix.new
+        r = (0..60).map { |i| o.f(i) }
+        r << o.f(1.5)
+        r << (o.f(nil) rescue $!.class)
+        r
+        "#,
+    );
+}

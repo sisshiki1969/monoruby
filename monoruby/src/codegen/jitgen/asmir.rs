@@ -3462,6 +3462,11 @@ pub(super) enum AsmInst {
         /// caller binds as the result's resident, so a consumer in the same
         /// block reads it without a stack round trip.
         dst: GP,
+        /// Holds the Array: rdi, or the pool register already caching it.
+        base: GP,
+        /// Holds the tagged index (not read for `U16`): rsi, or the pool
+        /// register already caching it.
+        idx: GP,
     },
     /// §20 (B): array integer-index **assign** (`ary[idx] = src`). Typed twin of
     /// `ArrayIndex`; carries the `using_fpr` save-set and the generic-path error

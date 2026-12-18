@@ -115,6 +115,8 @@ impl<'a> JitContext<'a> {
             ir.push(AsmInst::ArrayIndex {
                 kind: ArrayIndexKind::U16(0),
                 dst: GP::Rcx,
+                base: GP::Rdi,
+                idx: GP::Rsi,
             });
             probe.load(ir, args, GP::Rdi);
             ir.array_len_fixnum(GP::Rax, GP::Rdi);
