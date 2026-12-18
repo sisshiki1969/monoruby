@@ -2407,3 +2407,35 @@ fn frameless_discarded_returns() {
         "#,
     );
 }
+
+/// The window's `self` across an index dispatch whose off-class arm hands
+/// the call back to an ordinary call: that arm stores `self` again, so the
+/// next frameless call on `self` finds it there, also when that call
+/// later turns its window into a frame.
+#[test]
+fn frameless_window_self_after_a_handed_back_call() {
+    run_test(
+        r#"
+        class Mem2
+          attr_reader :count
+          def initialize
+            @count = 0
+            @fetch = Array.new(16) { |i| [i * 3] * 16 }
+            @fetch[5] = method(:peek)
+          end
+          def peek(addr) = addr + 1000
+          def fetch(addr) = @fetch[addr][addr]
+          def fetch_counted(addr)
+            @count += 1
+            x = @fetch[addr]
+            x[addr] + @count
+          end
+          def two(addr) = fetch(addr) + fetch_counted(addr)
+        end
+        m = Mem2.new
+        out = []
+        400.times { |i| out << m.two(i % 16) }
+        [out.size, out.first(20), out.last(5), m.count]
+        "#,
+    );
+}

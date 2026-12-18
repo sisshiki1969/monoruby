@@ -72,6 +72,11 @@ pub(super) struct DispatchMerge {
     /// The conditional branch consuming the dispatch's `dst`, emitted at the
     /// end of every arm (see the module docs).
     sink: Option<CondBrSink>,
+    /// Whether the merge is reached with `self` in the inline window
+    /// (`AsmIr::window_self_live`): decided by the first arm to reach it,
+    /// and kept by every later one, an arm that lost it (an ordinary call)
+    /// storing it again.
+    window_self: std::cell::Cell<Option<bool>>,
 }
 
 impl<'a> JitContext<'a> {
@@ -141,6 +146,7 @@ impl<'a> JitContext<'a> {
                 merge,
                 pc,
                 sink,
+                window_self: std::cell::Cell::new(None),
             },
         )
     }
@@ -199,9 +205,26 @@ impl<'a> JitContext<'a> {
         }
         arm.flush_gp(ir);
         arm.gen_bridge_all(ir, m.target.frames(), m.pc, &self.chain_surrender_table());
+        match m.window_self.get() {
+            None => m.window_self.set(Some(ir.window_self_live())),
+            Some(true) if !ir.window_self_live() => self.store_window_self(ir),
+            _ => {}
+        }
         if jump {
             ir.push(AsmInst::Br(m.merge));
         }
+    }
+
+    ///
+    /// Put this frame's `self` into the `self` slot of its inline window
+    /// (`AsmIr::window_self_at`), on a path that lost it and leads where
+    /// the others bring it.
+    ///
+    pub(in crate::codegen::jitgen) fn store_window_self(&self, ir: &mut AsmIr) {
+        let window_self = SlotId((self.inline_window_delta() / 8) as u16);
+        ir.self2reg(GP::Rdi);
+        ir.push(AsmInst::RegToStack(GP::Rdi, window_self));
+        ir.note_window_self(true);
     }
 
     ///
@@ -214,6 +237,9 @@ impl<'a> JitContext<'a> {
         m: DispatchMerge,
     ) {
         ir.push(AsmInst::Label(m.merge));
+        if m.window_self.get() == Some(true) {
+            ir.note_window_self(true);
+        }
         *state = m.target;
         if let Some(sink) = m.sink {
             // Every arm branched on its own result: the `CondBr` emits nothing.
