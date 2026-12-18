@@ -1276,6 +1276,12 @@ pub(crate) struct JitContext<'a> {
     /// (`try_frameless_iseq` leaves the arm for it).
     ///
     frameless_arm: bool,
+    ///
+    /// The twin an arm of a `send(*ary)` name dispatch has proven for its
+    /// site: `(site, twin)`, taken by that site's `compile_method_call`
+    /// (`JitContext::take_splat_send_twin`).
+    ///
+    pending_send_twin: Option<(CallSiteId, CallSiteId)>,
 
     ///
     /// Class version at compile time.
@@ -1489,6 +1495,7 @@ impl<'a> JitContext<'a> {
             in_dispatch_arm: false,
             in_set_guarded_arm: false,
             frameless_arm: false,
+            pending_send_twin: None,
             class_version,
             const_version,
             deps: UnitDeps::default(),
@@ -1560,6 +1567,7 @@ impl<'a> JitContext<'a> {
             in_dispatch_arm: false,
             in_set_guarded_arm: false,
             frameless_arm: false,
+            pending_send_twin: None,
             class_version: self.class_version,
             const_version: self.const_version,
             // Only the code generation pass records what the unit assumed.
@@ -1726,6 +1734,23 @@ impl<'a> JitContext<'a> {
         self.in_set_guarded_arm = saved_set;
         self.frameless_arm = saved_frameless;
         r
+    }
+
+    /// Hand *twin* to the `compile_method_call` of *callid* that comes
+    /// next (an arm of a `send(*ary)` name dispatch).
+    pub(super) fn set_splat_send_twin(&mut self, callid: CallSiteId, twin: CallSiteId) {
+        self.pending_send_twin = Some((callid, twin));
+    }
+
+    /// The twin handed over for *callid*, if any; taken.
+    pub(super) fn take_splat_send_twin(&mut self, callid: CallSiteId) -> Option<CallSiteId> {
+        match self.pending_send_twin {
+            Some((site, twin)) if site == callid => {
+                self.pending_send_twin = None;
+                Some(twin)
+            }
+            _ => None,
+        }
     }
 
     ///

@@ -24,11 +24,28 @@
 //!
 //! The arms are an intra-block dispatch (`dispatch.rs`), so the merge state
 //! is the conservative one it declares.
+//!
+//! `send(*ary)` (an emulator's `send(*DISPATCH[opcode])`) is dispatched on
+//! the Array's length and its first element together, since one name may
+//! come with several lengths, each its own twin. An arm copies the
+//! elements onto the temporaries above the Array's slot (the Array itself
+//! stays, for a deopt to resume the `send` with), where its twin takes its
+//! arguments from:
+//!
+//! ```text
+//!         guard ary is an Array
+//!         rcx <- ary[0] ; rax <- ary.size
+//!         cmp rax, n0 + 1 ; jne L1 ; cmp rcx, :n0 ; jne L1
+//!         copy ary[0..=n0] onto the temporaries
+//!         <n0's call>
+//!         ...
+//! ```
 
 use super::*;
+use crate::codegen::jitgen::asmir::ArrayIndexKind;
 
 /// How many names one site tests before the ordinary `send`.
-const SEND_NAME_ARMS_MAX: usize = 12;
+const SEND_NAME_ARMS_MAX: usize = 16;
 
 impl<'a> JitContext<'a> {
     ///
@@ -49,17 +66,28 @@ impl<'a> JitContext<'a> {
         // A name earns an arm when it resolves, for this receiver, to a
         // method written in Ruby: those are the calls the direct path can
         // expand. A builtin target is served as well by the ordinary send.
+        let splat = self.store[callid].has_splat();
+        let CallSiteInfo {
+            recv,
+            args,
+            pos_num,
+            dst,
+            ..
+        } = self.store[callid];
         let known = self.store.send_twins_by_count(callid);
-        let names: Vec<IdentId> = known
+        let arms: Vec<(IdentId, CallSiteId)> = known
             .iter()
-            .filter(|&&(name, _, _)| {
+            .filter(|&&(name, twin, _)| {
                 self.jit_check_method(recv_class, name)
                     .is_some_and(|(fid, _)| self.store[fid].is_iseq().is_some())
+                    // The elements of a `send(*ary)` go onto temporaries
+                    // above the Array's slot: they must be in the frame.
+                    && (!splat || args.0 as usize + 1 + self.store[twin].pos_num < self.total_reg_num())
             })
-            .map(|&(name, _, _)| name)
+            .map(|&(name, twin, _)| (name, twin))
             .take(SEND_NAME_ARMS_MAX)
             .collect();
-        if names.is_empty() {
+        if arms.is_empty() {
             return Ok(None);
         }
         // A name the site was compiled before it saw (the names a method
@@ -69,40 +97,74 @@ impl<'a> JitContext<'a> {
         // name known has its arm and more can be learned: otherwise a
         // rebuild would emit the same chain, and a miss is served by the
         // ordinary `send`.
-        let learn = names.len() == known.len()
+        let learn = arms.len() == known.len()
             && self.store.send_profile_can_learn(callid)
             && self.recv_miss_recompile_target().is_some();
-        let CallSiteInfo {
-            recv,
-            args,
-            pos_num,
-            dst,
-            ..
-        } = self.store[callid];
         let mut operands = Vec::with_capacity(pos_num + 1);
         operands.push(recv);
         operands.extend((0..pos_num).map(|i| args + i));
         let (entry, merge) = self.declare_merge(state, ir, &operands, dst);
 
-        // The name stays in rax along the chain of tests: only the tests
-        // branch to the next one, and they leave it alone.
+        // The name (and for `send(*ary)` the length) stays in its register
+        // along the chain of tests: only the tests branch to the next one,
+        // and they leave it alone.
         let mut probe = entry.clone();
-        probe.load(ir, args, GP::Rax);
+        let name_reg = if splat {
+            probe.load_array_ty(ir, self.store, args, GP::Rdi);
+            // nil when the Array is empty, which no arm matches.
+            ir.push(AsmInst::ArrayIndex {
+                kind: ArrayIndexKind::U16(0),
+                dst: GP::Rcx,
+            });
+            probe.load(ir, args, GP::Rdi);
+            ir.array_len_fixnum(GP::Rax, GP::Rdi);
+            GP::Rcx
+        } else {
+            probe.load(ir, args, GP::Rax);
+            GP::Rax
+        };
         let entry = probe;
-        for name in names {
+        for (name, twin) in arms {
             let next = self.label();
             let sym = Value::symbol(name);
+            let count = self.store[twin].pos_num;
+            if splat {
+                ir.lit2reg(Value::integer(count as i64 + 1), GP::Rsi);
+                ir.cmp_flags(GP::Rax, GP::Rsi);
+                ir.push(AsmInst::BrFlags {
+                    flags: CondFlags::Int(CmpKind::Ne),
+                    brkind: BrKind::BrIf,
+                    dest: next,
+                });
+            }
             ir.lit2reg(sym, GP::Rsi);
-            ir.cmp_flags(GP::Rax, GP::Rsi);
+            ir.cmp_flags(name_reg, GP::Rsi);
             ir.push(AsmInst::BrFlags {
                 flags: CondFlags::Int(CmpKind::Ne),
                 brkind: BrKind::BrIf,
                 dest: next,
             });
             let mut arm = entry.clone();
-            // The name is proven in this arm: the call takes the
-            // literal-name path, through the twin `send` noted for it.
-            arm.def_C(args, sym);
+            if splat {
+                if count > 0 {
+                    // The Array is copied, name first, onto the slots
+                    // after its own, which keeps it for a deopt to resume
+                    // the `send` with. The length is proven: the copy
+                    // cannot fail.
+                    arm.load(ir, args, GP::Rdx);
+                    let deopt = ir.new_deopt(&arm);
+                    for i in 1..=count + 1 {
+                        arm.def_S(args + i);
+                    }
+                    ir.expand_array_guarded(args + 1usize, count as u16 + 1, deopt);
+                }
+                // The call takes the literal-name path through this twin.
+                self.set_splat_send_twin(callid, twin);
+            } else {
+                // The name is proven in this arm: the call takes the
+                // literal-name path, through the twin `send` noted for it.
+                arm.def_C(args, sym);
+            }
             let outcome = self.with_frameless_arm(|this| {
                 this.compile_method_call(
                     &mut arm,

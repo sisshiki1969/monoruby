@@ -6052,7 +6052,11 @@ pub(crate) fn send(
     if let Some(name) = args[0].try_symbol()
         && let Some((false, callid)) = crate::codegen::runtime::entered_by(globals, vm.cfp())
     {
-        globals.store.note_symbol_send(callid, name);
+        // A `send(*ary)` whose Array ends in a Hash passed as keywords
+        // has no twin: the twin's arguments are all positional.
+        if forwarded_kw_hash(kw).is_none() {
+            globals.store.note_symbol_send(callid, name, args.len() - 1);
+        }
     }
     let receiver = lfp.self_val();
     // Whether this `send` was itself written as a function call; a

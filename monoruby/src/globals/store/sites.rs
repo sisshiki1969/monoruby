@@ -112,15 +112,19 @@ impl Store {
     /// Attach the direct-call twin of a literal-name `send` site — see
     /// [`CallSiteInfo::send_direct`].
     pub(crate) fn set_send_direct(&mut self, callid: CallSiteId, name: IdentId) {
-        let direct = self.new_send_twin(callid, name);
+        let count = self[callid].pos_num - 1;
+        let direct = self.new_send_twin(callid, name, count);
         self.callsite_info[callid.0 as usize].send_direct = Some(direct);
     }
 
-    /// A JIT-only call site for the target of `send`. The positionals
-    /// after the name are contiguous, and private targets are accessible.
-    fn new_send_twin(&mut self, callid: CallSiteId, name: IdentId) -> CallSiteId {
+    /// A JIT-only call site for the target of `send`, with *count*
+    /// positionals after the name. They are contiguous, from the slot
+    /// after the name's, and private targets are accessible. For a
+    /// `send(*ary)` site the name's slot is the Array's, and the slots
+    /// after it are the temporaries the JIT copies the elements into, the
+    /// name first (`compile_send_name_dispatch`).
+    fn new_send_twin(&mut self, callid: CallSiteId, name: IdentId, count: usize) -> CallSiteId {
         let cs = &self[callid];
-        let count = cs.pos_num - 1;
         self.new_callsite(
             Some(name),
             cs.bc_pos,
@@ -134,6 +138,10 @@ impl Store {
             None,
             if count == 0 {
                 cs.recv
+            } else if cs.has_splat() {
+                // The name is copied to the slot after the Array's, which
+                // stays as it is for a deopt to find.
+                cs.args + 2usize
             } else {
                 cs.args + 1usize
             },
@@ -151,7 +159,9 @@ impl Store {
     pub(crate) fn open_send_profile(&mut self, callid: CallSiteId) {
         let cs = &mut self.callsite_info[callid.0 as usize];
         if cs.send_direct.is_none()
-            && cs.is_simple()
+            // `send(name, ..)`, or `send(*ary)` with the name and the
+            // arguments in one Array.
+            && (cs.is_simple() || (cs.object_send_single_splat() && cs.kw_len() == 0 && cs.block_arg.is_none()))
             && cs.block_fid.is_none()
             && !cs.forwarding
             && cs.pos_num > 0
@@ -169,12 +179,21 @@ impl Store {
     /// `yield` to a `&:sym` block does. A twin records no assumption about
     /// the name a later call brings: the JIT uses one only where it has
     /// proven the name itself.
-    pub(crate) fn note_symbol_send(&mut self, callid: CallSiteId, name: IdentId) {
-        let cs = &mut self.callsite_info[callid.0 as usize];
+    ///
+    /// *count* is the number of positionals after the name: the site's own
+    /// for `send(name, ..)`, the Array's length less one for `send(*ary)`,
+    /// where one name may come with several counts, each its own twin.
+    pub(crate) fn note_symbol_send(&mut self, callid: CallSiteId, name: IdentId, count: usize) {
+        let cs = &self.callsite_info[callid.0 as usize];
         if !cs.send_profile {
             return;
         }
-        if let Some(i) = cs.send_twins.iter().position(|&(n, _)| n == name) {
+        let found = cs
+            .send_twins
+            .iter()
+            .position(|&(n, t)| n == name && self.callsite_info[t.0 as usize].pos_num == count);
+        let cs = &mut self.callsite_info[callid.0 as usize];
+        if let Some(i) = found {
             cs.send_twin_counts[i] += 1;
             if cs.send_twin_counts[i] >= SEND_PROFILE_MAX_COUNT {
                 // Enough to rank the names by: later calls stop at the flag.
@@ -187,7 +206,7 @@ impl Store {
             // learned.
             return;
         }
-        let twin = self.new_send_twin(callid, name);
+        let twin = self.new_send_twin(callid, name, count);
         let cs = &mut self.callsite_info[callid.0 as usize];
         cs.send_twins.push((name, twin));
         cs.send_twin_counts.push(1);
@@ -218,7 +237,12 @@ impl Store {
     /// The twin of this `send` site for *name*, when the site has been
     /// interpreted with it. The caller must have proven the name from its
     /// own abstract state.
+    /// Never for a `send(*ary)` site, whose twins also depend on the
+    /// Array's length.
     pub(crate) fn send_twin(&self, callid: CallSiteId, name: IdentId) -> Option<CallSiteId> {
+        if self[callid].has_splat() {
+            return None;
+        }
         self[callid]
             .send_twins
             .iter()
@@ -731,7 +755,7 @@ pub(crate) struct SymbolTwin {
 const SYMBOL_TWINS_MAX: usize = 8;
 
 /// How many names one `send(name, ..)` site keeps a twin for.
-const SEND_TWINS_MAX: usize = 16;
+const SEND_TWINS_MAX: usize = 32;
 
 /// A `send` site stops counting once one of its names has come this often.
 const SEND_PROFILE_MAX_COUNT: u32 = 1 << 16;

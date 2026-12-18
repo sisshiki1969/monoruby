@@ -1795,6 +1795,7 @@
 41ff156d1627b1e617a43d7649247d1f	[[[1985, 1984], "UTF-8"], [[1985], "UTF-8"], [[1633, 1632], "UTF-8"], [[1633], "UTF-8"], [[4161, 4160], "UTF-8"], [[4161], "UTF-8"], [[65297, 65296], "UTF-8"], [[65297], "UTF-8"], [[171], "UTF-8"], [[182], "UTF-8"], [[1488, 1488], "UTF-8"], [[689], "UTF-8"]]	(g=->(str){ begin; [str.succ.codepoints, str.succ.encoding.name]; rescue => e; [
 4201651c81088820aab64210097ab3f7	[2, "NoMethodError"]	r = Module.new do\n              refine Array do\n                ali
 420fd4ef995831a71e5964759ba88f3b	"ああabc"	"abc".rjust(5, "あ")
+421ab7e5a1d9dbeffd7305005202efa7	[1505, [1, :none, 2, :none], [[1, 7], 3, [1, 2], [1, 2, 3], -4, [1, 7], [:missing, :nope, [1, 2]], [1, 2], :none, -4, 7, [:missing, :nope, [1, 2]], ArgumentError, :none, ArgumentError, 7, ArgumentError, ArgumentError, 595, ArgumentError, 597, ArgumentError, 3, 600, [1, 2, 3], ArgumentError, :none, [:redefined, 3, 4], FrozenError, [4, 5, 6]], 600]	class SplatDispatch\n          attr_reader :log\n          def initialize
 421b2694d3c8d4c86d2dafb625fb56b3	["/no/such/path", nil]	m = Module.new do\n              autoload :Foo, "/no/such/path"\n    
 422706c6f0f10a6e433ccf4efba1b5fd	[[1, 2, 3], [1, 2, 3, 4]]	a = [1, 2, 3]; b = a.dup; b << 4; [a, b]
 422ca904058c1a5d736c6ac08c83267d	42	a=Object.new; a.instance_variable_set("@i", 42)
@@ -3039,6 +3040,7 @@
 70e58b5b7dbd4dc37d12b0b873604fa6	[:my_is_a?, :is_a?, true]	class C\n              define_method(:my_is_a?, Kernel.instance_meth
 70f7acec9f0acd89dac21a550187070f	[[:a_one, 0], [:a_two, 0], [:b_one, 0], [:b_two, 0]]	class A\n          def one(x) = [:a_one, x]\n          def two(x) = [:a_t
 70ffde0daf73d462e50c5ca339059aba	999	def m(q, x)\n              y = q.pop\n              x + y\n           
+710047749c3d67b5569fb37f7e279180	[1505, [1, :none, 2, :none], [[1, 7], 3, [1, 2], [1, 2, 3], -4, [1, 7], [:missing, :nope, [1, 2]], [1, 2], :none, -4, 7, [:missing, :nope, [1, 2]], ArgumentError, :none, ArgumentError, 7, ArgumentError, ArgumentError, 595, ArgumentError, 597, ArgumentError, 3, 600, [1, 2, 3], ArgumentError, :none, [:redefined, 3, 4], FrozenError, [4, 5, 6]], 600]	class SplatDispatch\n          attr_reader :log\n          def initialize
 710af167780333af253a35d1dc8b0346	[20008, "head", "tail", 20000]	path = "/tmp/mr_buf_big.txt"\n            f = File.open(path, "w")\n 
 71162a257d8e169827b30d204b43f796	[[4, 8, 73, 58, 8, 226, 134, 146, 6, 58, 6, 69, 84], [4, 8, 58, 8, 226, 134, 146], [4, 8, 91, 7, 73, 58, 8, 226, 134, 146, 6, 58, 6, 69, 84, 59, 0], "→"]	__a = [];__a << (Marshal.dump("→".to_sym).bytes);__a << (Marshal.dump("→".dup.fo
 711aa5cc92164813c06e40b326f626bd	["Bonjour", "Bonjour", "Bonjour", "Guten Tag"]	class F\n          def hello\n            "Bonjour"\n          end\n       

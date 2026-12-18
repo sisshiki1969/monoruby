@@ -937,6 +937,9 @@ impl<'a> JitContext<'a> {
         // `RecvMissMode`.
         recv_miss: RecvMissMode,
     ) -> JitResult<CompileResult> {
+        // The twin an arm of a `send(*ary)` name dispatch proved for this
+        // site (taken now, so no later call finds it).
+        let splat_twin = self.take_splat_send_twin(callid);
         // CRuby method visibility. This is the single dispatch choke point for
         // operators (`#[]`, `#[]=`, arithmetic / comparison / unary) and for
         // ordinary calls whose receiver class is known at compile time, so the
@@ -988,7 +991,7 @@ impl<'a> JitContext<'a> {
             // direct call would bake in one class's resolution and deopt
             // the rest.
             && !callsite.pmc.is_polymorphic()
-            && let Some(direct) = callsite.send_direct.or_else(|| {
+            && let Some(direct) = callsite.send_direct.or(splat_twin).or_else(|| {
                 // An observation alone is not a proof. The name must be a
                 // constant here, e.g. a parameter of a specialized caller.
                 if callsite.pos_num == 0 {

@@ -398,3 +398,58 @@ fn send_name_dispatch_arms() {
         "#,
     );
 }
+
+#[test]
+fn send_splat_name_dispatch_arms() {
+    run_test(
+        r#"
+        class SplatDispatch
+          attr_reader :log
+          def initialize = (@log = 0)
+          def inc(x) = (@log += x)
+          def add(a, b) = a + b
+          def three(a, b, c) = [a, b, c]
+          def opt(a, b = 7) = [a, b]
+          def none = :none
+          def kw(a, k: 0) = [a, k]
+          private def hidden(x) = -x
+          def method_missing(name, *args) = [:missing, name, args]
+          def respond_to_missing?(*) = true
+          # The Array literal gives the frame temporaries above the
+          # Array's slot, where the arms copy the elements to.
+          def go(ary)
+            r = send(*ary)
+            [r, nil, nil, nil, nil].first
+          end
+          # A frame with no temporaries above the Array: no arm with
+          # arguments fits.
+          def tight(ary) = __send__(*ary)
+        end
+        o = SplatDispatch.new
+        out = []
+        early = [[:inc, 1], [:none]]
+        200.times { |i| out << o.go(early[i % 2]) }
+        late = [[:inc, 2], [:add, 1, 2], [:three, 1, 2, 3], [:opt, 1], [:opt, 1, 2],
+                [:hidden, 4], [:nope, 1, 2], [:none], ["add", 3, 4], [:kw, 1, {k: 2}],
+                [:add, 1], [], [:inc, 3]]
+        650.times do |i|
+          out << (o.go(late[i % 13]) rescue $!.class)
+          out << (o.tight(late[(i + 3) % 13]) rescue $!.class)
+        end
+        out << (o.go(nil) rescue $!.class)
+        out << (o.go(:none) rescue $!.class)
+        class SplatDispatch
+          def add(a, b) = [:redefined, a, b]
+        end
+        out << o.go([:add, 3, 4])
+        f = SplatDispatch.new.freeze
+        out << (f.go([:inc, 1]) rescue $!.class)
+        out << f.go([:three, 4, 5, 6])
+        # The harness runs this again: put the original back.
+        class SplatDispatch
+          def add(a, b) = a + b
+        end
+        [out.size, out.first(4), out.last(30), o.log]
+        "#,
+    );
+}
