@@ -13,6 +13,17 @@ use super::*;
 use crate::codegen::jitgen::asmir::ArrayIndexKind;
 
 impl AbstractFrame {
+    /// The pool register caching *slot*'s current value, for a lowering
+    /// that can read its operand from any register.
+    fn resident_for_read(&mut self, slot: SlotId) -> Option<GP> {
+        if !matches!(self.mode(slot), LinkMode::S(_) | LinkMode::Sf(_, _)) {
+            return None;
+        }
+        let r = self.gp_regfile.reg_of(slot)?;
+        self.use_as_value(slot);
+        Some(r)
+    }
+
     /// A runtime index whose range proves it non-negative skips the
     /// negative-index normalization (`doc/jit_int_range.md`). Read before
     /// `load_fixnum`, whose guard resets an unproven slot's range.
@@ -32,13 +43,34 @@ pub(crate) fn array_integer_index(
         base: SlotId,
         idx: SlotId,
     ) {
-        self.load_array_ty(ir, store, base, GP::Rdi);
-        let kind = if let Some(idx) = self.is_u16(idx) {
-            ArrayIndexKind::U16(idx)
+        // An operand already in a pool register is read from there, not
+        // moved into rdi / rsi first.
+        let base_reg = match self
+            .is_array_ty(store, base)
+            .then(|| self.resident_for_read(base))
+            .flatten()
+        {
+            Some(r) => r,
+            None => {
+                self.load_array_ty(ir, store, base, GP::Rdi);
+                GP::Rdi
+            }
+        };
+        let (kind, idx_reg) = if let Some(idx) = self.is_u16(idx) {
+            (ArrayIndexKind::U16(idx), GP::Rsi)
         } else {
             let kind = self.fixnum_index_kind(idx);
-            self.load_fixnum(ir, idx, GP::Rsi);
-            kind
+            let r = match self.resident_for_read(idx) {
+                Some(r) => {
+                    self.guard_fixnum(ir, idx, r);
+                    r
+                }
+                None => {
+                    self.load_fixnum(ir, idx, GP::Rsi);
+                    GP::Rsi
+                }
+            };
+            (kind, r)
         };
         // The element goes straight into a pool register, bound as `dst`'s
         // (dirty) resident: an integer op in the same block consumes it
@@ -48,7 +80,12 @@ pub(crate) fn array_integer_index(
         // after the operand loads, which may read residents (a victim it
         // spills keeps its value in the register until the store).
         let gp = self.alloc_gp_for(ir, dst, Guarded::Value);
-        ir.push(AsmInst::ArrayIndex { kind, dst: gp });
+        ir.push(AsmInst::ArrayIndex {
+            kind,
+            dst: gp,
+            base: base_reg,
+            idx: idx_reg,
+        });
         self.bind_gp_resident(gp, dst);
     }
 
