@@ -431,6 +431,22 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
     ) || matches!(inst, AsmInst::Inline(p) if p.keeps_ivar_base)
 }
 
+/// A point of an [`AsmIr`] to go back to ([`AsmIr::save`] /
+/// [`AsmIr::restore`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IrSave {
+    inst: usize,
+    side_exit: usize,
+    codegen_mode: bool,
+    had_deopt: bool,
+    kw_routed: bool,
+    kw_vetoed: bool,
+    reg_holds: [Option<RegHolds>; 2],
+    ivar_base_at: Option<usize>,
+    self_unfrozen_at: Option<usize>,
+    window_self_at: Option<usize>,
+}
+
 /// The registers [`AsmIr::reg_holds`] tracks.
 const TRACKED_REGS: [GP; 2] = [GP::Rdi, GP::Rax];
 
@@ -986,33 +1002,44 @@ impl AsmIr {
         }
     }
 
-    pub(super) fn save(&mut self) -> (usize, usize, bool, bool, bool, bool) {
-        (
-            self.inst.len(),
-            self.side_exit.len(),
-            self.codegen_mode,
-            self.had_deopt,
-            self.kw_routed,
-            self.kw_vetoed,
-        )
+    pub(super) fn save(&mut self) -> IrSave {
+        IrSave {
+            inst: self.inst.len(),
+            side_exit: self.side_exit.len(),
+            codegen_mode: self.codegen_mode,
+            had_deopt: self.had_deopt,
+            kw_routed: self.kw_routed,
+            kw_vetoed: self.kw_vetoed,
+            reg_holds: self.reg_holds,
+            ivar_base_at: self.ivar_base_at,
+            self_unfrozen_at: self.self_unfrozen_at,
+            window_self_at: self.window_self_at,
+        }
     }
 
-    pub(super) fn restore(
-        &mut self,
-        (inst, side_exit, codegen_mode, had_deopt, kw_routed, kw_vetoed): (
-            usize,
-            usize,
-            bool,
-            bool,
-            bool,
-            bool,
-        ),
-    ) {
+    ///
+    /// Take the stream back to [`Self::save`]. What the run trackers
+    /// (`reg_holds`, the ivar base, the unfrozen `self`, the window
+    /// `self`) knew there holds again, since the code after it is gone.
+    ///
+    pub(super) fn restore(&mut self, save: IrSave) {
+        let IrSave {
+            inst,
+            side_exit,
+            codegen_mode,
+            had_deopt,
+            kw_routed,
+            kw_vetoed,
+            reg_holds,
+            ivar_base_at,
+            self_unfrozen_at,
+            window_self_at,
+        } = save;
         self.inst.truncate(inst);
-        self.reg_holds = [None; 2];
-        self.ivar_base_at = None;
-        self.self_unfrozen_at = None;
-        self.window_self_at = None;
+        self.reg_holds = reg_holds;
+        self.ivar_base_at = ivar_base_at;
+        self.self_unfrozen_at = self_unfrozen_at;
+        self.window_self_at = window_self_at;
         self.side_exit.truncate(side_exit);
         #[cfg(feature = "deopt")]
         self.created_at.truncate(side_exit);
