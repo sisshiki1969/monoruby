@@ -62,7 +62,7 @@ pub fn run_test(code: &str) {
     let interp_val = run_test_main(&mut globals, &wrapped);
     let ruby_res = run_ruby(&mut globals, code, interp_val);
 
-    Value::assert_eq(&globals, interp_val, ruby_res);
+    assert_same(&globals, interp_val, ruby_res);
 }
 
 /// Like [`run_test`], but always verifies against a live CRuby and never
@@ -86,7 +86,7 @@ pub fn run_test_live(code: &str) {
     let interp_val = run_test_main(&mut globals, &wrapped);
     let ruby_res = run_ruby_live(&mut globals, code);
 
-    Value::assert_eq(&globals, interp_val, ruby_res);
+    assert_same(&globals, interp_val, ruby_res);
 }
 
 pub fn run_test_once(code: &str) {
@@ -101,7 +101,7 @@ pub fn run_test_once(code: &str) {
     let interp_val = run_test_main(&mut globals, &wrapped);
     let ruby_res = run_ruby(&mut globals, code, interp_val);
 
-    Value::assert_eq(&globals, interp_val, ruby_res);
+    assert_same(&globals, interp_val, ruby_res);
 }
 
 /// Like [`run_test_once`], but always verifies against a live CRuby and
@@ -118,7 +118,7 @@ pub fn run_test_once_live(code: &str) {
     let interp_val = run_test_main(&mut globals, &wrapped);
     let ruby_res = run_ruby_live(&mut globals, code);
 
-    Value::assert_eq(&globals, interp_val, ruby_res);
+    assert_same(&globals, interp_val, ruby_res);
 }
 
 pub fn run_tests<S: AsRef<str>>(codes: &[S]) {
@@ -174,7 +174,7 @@ fn run_tests_inner<S: AsRef<str>>(codes: &[S], oracle: Oracle) {
         let interp_elem = interp_val.get(i).unwrap();
         let ruby_elem = ruby_res.get(i).unwrap();
         eprintln!("{}", codes[i].as_ref());
-        Value::assert_eq(&globals, *interp_elem, *ruby_elem);
+        assert_same(&globals, *interp_elem, *ruby_elem);
     }
 }
 
@@ -241,7 +241,7 @@ pub fn run_test_with_prelude(code: &str, prelude: &str) {
     let interp_val = run_test_main(&mut globals, &wrapped);
     let ruby_res = run_ruby(&mut globals, &format!("{prelude}\n{code}"), interp_val);
 
-    Value::assert_eq(&globals, interp_val, ruby_res);
+    assert_same(&globals, interp_val, ruby_res);
 }
 
 pub fn run_test2(code: &str) {
@@ -249,7 +249,7 @@ pub fn run_test2(code: &str) {
     let interp_val = run_test_main(&mut globals, code);
     let ruby_res = run_ruby(&mut globals, code, interp_val);
 
-    Value::assert_eq(&globals, interp_val, ruby_res);
+    assert_same(&globals, interp_val, ruby_res);
 }
 
 /// Batched form of [`run_test2`]: concatenates `codes` into a single
@@ -273,7 +273,7 @@ pub fn run_tests2<S: AsRef<str>>(codes: &[S]) {
         let interp_elem = interp_val.get(i).unwrap();
         let ruby_elem = ruby_res.get(i).unwrap();
         eprintln!("{}", codes[i].as_ref());
-        Value::assert_eq(&globals, *interp_elem, *ruby_elem);
+        assert_same(&globals, *interp_elem, *ruby_elem);
     }
 }
 
@@ -423,6 +423,10 @@ fn spawn_ruby(code: &str) -> String {
         // Skip rubygems boot (~5x faster startup across the differential
         // spawns) and ignore any ambient RUBYOPT for hermeticity.
         .arg("--disable=gems,rubyopt")
+        // ...and still find the bundled gems that were default gems once
+        // (bigdecimal, ostruct, ...), so a test needs no `require
+        // "rubygems"` for them. See `bundled_gem_dirs`.
+        .args(bundled_gem_dirs().iter().map(|d| format!("-I{d}")))
         .arg(tmpfile.path())
         .output()
     {
@@ -433,6 +437,188 @@ fn spawn_ruby(code: &str) -> String {
     };
 
     res.trim_end().split('\n').last().unwrap().to_string()
+}
+
+/// The `require` paths of the reference CRuby's bundled gems that were
+/// default gems in an earlier Ruby (`Gem::BUNDLED_GEMS::SINCE`:
+/// bigdecimal, ostruct, logger, ...), each at the oldest version installed
+/// in that Ruby's own gem directory, which is the one it bundles. The
+/// spawned CRuby gets them as `-I` so these libraries load without
+/// rubygems.
+///
+/// Tests used to `require "rubygems"` for them instead, and that is what
+/// this avoids: the line runs on monoruby too, where it boots rubygems
+/// over monoruby's own gem home (`~/.monoruby/gems/<api>`), which the
+/// reference CRuby never sees. A newer gem installed there (json 3.x by
+/// an application's `bundle install`) then wins on monoruby's side only,
+/// and the test fails on that machine and nowhere else. Without rubygems
+/// both sides load what they ship.
+///
+/// Probed once per CRuby executable and kept in a file in the temp dir,
+/// since each test is its own process under nextest; a cached directory
+/// that has gone is a reason to probe again. With no answer at all the
+/// list is empty, and such a test fails with CRuby's LoadError.
+fn bundled_gem_dirs() -> &'static [String] {
+    static DIRS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(probe_bundled_gem_dirs);
+    &DIRS
+}
+
+fn probe_bundled_gem_dirs() -> Vec<String> {
+    use std::hash::{Hash, Hasher};
+    const PROBE: &str = r#"
+        require "bundled_gems"
+        Gem::BUNDLED_GEMS::SINCE.each_key do |name|
+          spec = Gem::Specification.find_all_by_name(name)
+            .select { |s| s.base_dir == Gem.default_dir }
+            .min_by(&:version)
+          puts spec.full_require_paths if spec
+        end
+    "#;
+    let ruby = ruby_path();
+    let mtime = std::fs::metadata(ruby)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (ruby, mtime).hash(&mut hasher);
+    let cache = std::env::temp_dir().join(format!(
+        "monoruby-test-bundled-gems-{:016x}",
+        hasher.finish()
+    ));
+    let parse = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    if let Ok(text) = std::fs::read_to_string(&cache) {
+        let dirs = parse(&text);
+        if dirs.iter().all(|d| std::path::Path::new(d).is_dir()) {
+            return dirs;
+        }
+    }
+    let out = match std::process::Command::new(ruby)
+        .args(["--disable=rubyopt", "-e", PROBE])
+        .output()
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            eprintln!(
+                "harness: probing {ruby} for its bundled gems failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return vec![];
+        }
+        Err(err) => {
+            eprintln!("harness: probing {ruby} for its bundled gems failed: {err}");
+            return vec![];
+        }
+    };
+    // Written beside and renamed into place: concurrent test processes
+    // may probe at once, and a reader must never see half a file.
+    let tmp = cache.with_extension(format!("{}", std::process::id()));
+    if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &cache).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    parse(&out)
+}
+
+/// `Value::assert_eq`, telling first, when the two sides disagree, which
+/// gems in monoruby's own gem home are newer than the ones the pinned
+/// CRuby ships (see [`gem_home_shadows`]).
+fn assert_same(globals: &Globals, interp: Value, ruby: Value) {
+    if !Value::test_eq(&globals.store, interp, ruby) {
+        let shadows = gem_home_shadows();
+        if !shadows.is_empty() {
+            eprintln!(
+                "harness: monoruby's gem home ({}) has gems newer than the pinned CRuby \
+                 ships: {}. The reference CRuby never sees that directory, so if this \
+                 test loads rubygems (`require \"rubygems\"`, or a reference to `Gem`), \
+                 monoruby may have activated one of them and CRuby did not.",
+                monoruby_gem_home().display(),
+                shadows.join(", ")
+            );
+        }
+    }
+    Value::assert_eq(&globals.store, interp, ruby);
+}
+
+/// Where `gem install` on monoruby puts gems: `$GEM_HOME`, else
+/// `~/.monoruby/gems/<api>` (`Gem.default_dir` in
+/// `stdlib/rubygems/defaults/operating_system.rb`).
+fn monoruby_gem_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("GEM_HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(home);
+    }
+    let version = env!("MONORUBY_RUBY_VERSION");
+    let api = match version.rsplit_once('.') {
+        Some((major_minor, _)) => format!("{major_minor}.0"),
+        None => version.to_string(),
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join(".monoruby").join("gems").join(api)
+}
+
+/// The gems of monoruby's gem home that are newer versions of a gem the
+/// pinned CRuby ships: a default gem (the vendored
+/// `vendor/ruby-default-gems/specifications/default`) or one of the
+/// bundled gems [`bundled_gem_dirs`] found. As `name-version (ships
+/// version)`.
+fn gem_home_shadows() -> Vec<String> {
+    // `name-1.2.3` or `name-1.2.3-x86_64-linux-gnu`: the name runs up to
+    // the first `-` that a digit follows.
+    fn split(stem: &str) -> Option<(&str, &str)> {
+        let at = stem
+            .char_indices()
+            .find(|&(i, c)| c == '-' && stem[i + 1..].starts_with(|c: char| c.is_ascii_digit()))?
+            .0;
+        let version = stem[at + 1..].split('-').next()?;
+        Some((&stem[..at], version))
+    }
+    fn key(version: &str) -> Vec<u64> {
+        version
+            .split('.')
+            .map_while(|s| s.parse().ok())
+            .collect()
+    }
+    let mut shipped: std::collections::HashMap<String, String> = Default::default();
+    let default_specs = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("vendor/ruby-default-gems/specifications/default");
+    for entry in std::fs::read_dir(default_specs).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some((name, version)) = file.strip_suffix(".gemspec").and_then(split) {
+            shipped.insert(name.to_string(), version.to_string());
+        }
+    }
+    // `.../gems/<name>-<version>/lib`
+    for dir in bundled_gem_dirs() {
+        let path = std::path::Path::new(dir);
+        if path.file_name().is_some_and(|f| f == "lib")
+            && let Some((name, version)) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|f| f.to_str())
+                .and_then(split)
+        {
+            shipped.insert(name.to_string(), version.to_string());
+        }
+    }
+    let mut shadows = vec![];
+    let specs = monoruby_gem_home().join("specifications");
+    for entry in std::fs::read_dir(specs).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some((name, version)) = file.strip_suffix(".gemspec").and_then(split) else {
+            continue;
+        };
+        if let Some(ships) = shipped.get(name)
+            && key(version) > key(ships)
+        {
+            shadows.push(format!("{name}-{version} (ships {ships})"));
+        }
+    }
+    shadows.sort();
+    shadows
 }
 
 /// Minimum CRuby version the test harness compares output against.

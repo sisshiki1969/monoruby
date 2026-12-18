@@ -2017,7 +2017,20 @@ fn io_seek_errors() {
             end
             "#,
     );
-    run_test_error(r#"$stdout.seek(0)"#);
+    // An unseekable IO raises (Errno::ESPIPE). A pipe, not `$stdout`:
+    // the test's stdout is whatever runs it, and when it is redirected to a
+    // file (`cargo test > log`) seeking it succeeds.
+    run_test_error(
+        r#"
+            r, w = IO.pipe
+            begin
+              w.seek(0)
+            ensure
+              r.close
+              w.close
+            end
+            "#,
+    );
 }
 
 #[test]

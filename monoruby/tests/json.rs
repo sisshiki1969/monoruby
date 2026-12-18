@@ -44,7 +44,6 @@ fn numbers() {
         res = []
         res << t.() { JSON.parse("[123456789012345678901234567890, -123456789012345678901234567890, 99999999999999999, 999999999999999999, 1.5, -0.0, 1E3, 1e-3, 12345678901234567890.5, 1e400, -1e400]") }
         res << t.() { JSON.parse("[1.5, 2]", decimal_class: Rational) }
-        require "rubygems"
         res << t.() { require "bigdecimal"; v = JSON.parse('{"foo": 9.01234567890123456789}', decimal_class: BigDecimal)["foo"]; [v.class, v.to_s] }
         res << t.() { require "bigdecimal"; [BigDecimal.respond_to?(:new), (BigDecimal.new("1") rescue $!.class)] }
         res

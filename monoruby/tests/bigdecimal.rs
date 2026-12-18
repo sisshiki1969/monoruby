@@ -7,9 +7,15 @@ fn bigdecimal_dump_and_load() {
     // hold>:<to_s>", a BINARY String; `_load` skips the digit count and
     // reads the rest as `BigDecimal()` does. Marshal writes a BigDecimal
     // through them, and json/add/bigdecimal round-trips on them.
+    //
+    // No `require "rubygems"` (the harness hands the reference CRuby its
+    // bundled gems), and json before anything else: either way the json
+    // loaded is the one both sides ship, never a newer one an
+    // application's bundle left in monoruby's gem home (json 3.x has no
+    // `JSON.create_id`).
     run_test_once(
         r#"
-        require "rubygems"
+        require "json"
         require "bigdecimal"
         require "json/add/bigdecimal"
         t = ->(&b) { begin; b.call; rescue => e; [e.class, e.message]; end }
