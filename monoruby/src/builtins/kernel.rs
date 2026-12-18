@@ -6163,7 +6163,7 @@ pub fn object_send(
     let error = ir.new_error(state);
     let callid = callsite.id;
     let call_site_pc = state.pc().as_ptr() as u64;
-    // A send to `self` (the CPU's `send(*DISPATCH[op])`): its class is the
+    // A send to `self` (`send(:name, ...)` inside the class itself): its class is the
     // unit's, so the inline cache's class check needs no call to read it.
     // Only `self`: a polymorphic dispatch arm may cover several receiver
     // classes, so this generator may not take the class from the state.
