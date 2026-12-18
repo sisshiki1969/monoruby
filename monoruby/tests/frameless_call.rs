@@ -2278,3 +2278,42 @@ fn frameless_multiple_assignment_from_an_array() {
         "##,
     );
 }
+
+/// `@fetch[addr][addr]` with an Array at most addresses and a `Method`
+/// at a few: the frameless body hands the `Method` case back to its
+/// framed caller, which makes the call the ordinary way. Nested in a
+/// frameless caller (`branch`), the hand-back reaches the framed one; after
+/// a side effect (`fetch_counted`) the body takes the helper as before.
+#[test]
+fn frameless_index_hands_a_method_receiver_back() {
+    run_test(
+        r#"
+        class Mem
+          attr_reader :count
+          def initialize
+            @count = 0
+            @fetch = Array.new(16) { |i| i.even? ? [i * 10] * 16 : [i] * 16 }
+            @fetch[5] = method(:peek)
+            @fetch[9] = proc { |a| a * 100 }
+          end
+          def peek(addr) = (@count += 1; addr + 1000)
+          def fetch(addr) = @fetch[addr][addr]
+          def branch(addr) = fetch(addr) + 1
+          def fetch_counted(addr)
+            @count += 1
+            @fetch[addr][addr]
+          end
+          def raising(addr) = @fetch[addr][addr]
+        end
+        m = Mem.new
+        out = []
+        400.times do |i|
+          a = i % 16
+          out << m.fetch(a) << m.branch(a) << m.fetch_counted(a)
+        end
+        m.instance_variable_get(:@fetch)[7] = Object.new
+        out << (m.raising(7) rescue $!.class)
+        [out.size, out.first(48), out.last(10), m.count]
+        "#,
+    );
+}

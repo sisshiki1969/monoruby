@@ -1276,6 +1276,14 @@ pub(crate) struct JitContext<'a> {
     /// (`try_frameless_iseq` leaves the arm for it).
     ///
     frameless_arm: bool,
+    ///
+    /// How many calls a frameless body has handed back to its caller so
+    /// far (`index_dispatch`): a call it would have made, which a frameless
+    /// body may not, became a redo of the whole frameless call. The framed
+    /// caller of such a body serves the redo with an ordinary call instead
+    /// of a deopt (`specialized_iseq`).
+    ///
+    pub(super) frameless_redo_calls: usize,
 
     ///
     /// Class version at compile time.
@@ -1489,6 +1497,7 @@ impl<'a> JitContext<'a> {
             in_dispatch_arm: false,
             in_set_guarded_arm: false,
             frameless_arm: false,
+            frameless_redo_calls: 0,
             class_version,
             const_version,
             deps: UnitDeps::default(),
@@ -1560,6 +1569,7 @@ impl<'a> JitContext<'a> {
             in_dispatch_arm: false,
             in_set_guarded_arm: false,
             frameless_arm: false,
+            frameless_redo_calls: 0,
             class_version: self.class_version,
             const_version: self.const_version,
             // Only the code generation pass records what the unit assumed.

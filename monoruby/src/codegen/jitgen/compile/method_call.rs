@@ -3021,6 +3021,7 @@ impl<'a> JitContext<'a> {
         } else {
             [false; 3]
         };
+        let redo_calls_before = self.frameless_redo_calls;
         let compiled = self.compile_specialized_func(
             state,
             iseq,
@@ -3101,6 +3102,40 @@ impl<'a> JitContext<'a> {
             }
         }
         if frameless {
+            // A body that hands a call it would have made back to us (see
+            // `frameless_redo_calls`) has its redo served here, in this
+            // framed frame, by the ordinary call rather than a deopt:
+            //
+            //         <the frameless body>  --redo-->  fallback
+            //         br merge
+            //   fallback:
+            //         <the call, framed>
+            //   merge:
+            //
+            // The redo leaves the body with this frame as it stood before
+            // the call, which is the dispatch's entry state.
+            let fallback = if self.frameless_redo_calls > redo_calls_before
+                && !self.in_frameless_frame()
+                && bmethod_outer.is_none()
+                && self.store[callid].is_simple()
+                && self.store[callid].block_fid.is_none()
+                && self
+                    .pending_class_new_redo
+                    .is_none_or(|(site, _)| site != callid)
+            {
+                let cs = &self.store[callid];
+                let mut operands = vec![cs.recv];
+                operands.extend((0..cs.pos_num).map(|i| cs.args + i));
+                let (entry, merge) = self.declare_merge(state, ir, &operands, dst);
+                *state = entry.clone();
+                let label = self.label();
+                ir.redirect_deopts(label);
+                let redo = ir.new_deopt(state);
+                ir.end_deopt_redirect();
+                Some((entry, merge, label, redo))
+            } else {
+                None
+            };
             // The callee's body runs in a window of this frame: reserve it,
             // and find where it is.
             self.note_inline_window(spec_id);
@@ -3115,7 +3150,7 @@ impl<'a> JitContext<'a> {
                     self.pending_class_new_redo = None;
                     Some(redo)
                 }
-                _ => None,
+                _ => fallback.as_ref().map(|&(_, _, _, redo)| redo),
             };
             state.send_frameless(
                 ir,
@@ -3138,7 +3173,30 @@ impl<'a> JitContext<'a> {
             }
             let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
             state.capture_guard_after_call(ir, &self.store, dst);
-            return Ok(res);
+            let Some((entry, merge, label, _)) = fallback else {
+                return Ok(res);
+            };
+            match res {
+                CompileResult::Continue => self.end_arm(state.clone(), ir, &merge, true),
+                CompileResult::Cease | CompileResult::Raise => {}
+                other => unreachable!("a frameless call answered {other:?}"),
+            }
+            ir.push(AsmInst::Label(label));
+            let mut rest = entry;
+            self.settle_virtual_args(&mut rest, ir, callid);
+            rest.send(
+                ir,
+                &self.store,
+                callid,
+                fid,
+                fid,
+                Some(recv_class.id()),
+                None,
+                None,
+            );
+            self.end_arm(rest, ir, &merge, false);
+            self.bind_merge(state, ir, merge);
+            return Ok(CompileResult::Continue);
         }
         let evict = ir.new_evict();
         // Pre-flush GP-pool snapshot for direct argument stores — see
