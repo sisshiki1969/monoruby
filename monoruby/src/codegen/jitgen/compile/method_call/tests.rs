@@ -1421,11 +1421,16 @@ fn self_heap_attr_reader_unset_and_redefined() {
               end
               def read = [value, self.value]
               def other(obj) = obj.value
+              def discard
+                value
+                self.value
+                1
+              end
             end
             box = Box.new
-            100.times { box.read; box.other(box) }
+            100.times { box.read; box.other(box); box.discard }
             empty = Box.allocate
-            res = [box.read, box.other(empty), empty.read, empty.instance_variables]
+            res = [box.read, box.other(empty), empty.read, empty.discard, empty.instance_variables]
             [9, nil, "str"].each do |v|
               box.instance_variable_set(:@value, v)
               res << box.read
@@ -1476,9 +1481,14 @@ fn attr_reader_on_immediate() {
             class Integer
               attr_reader :missing_ivar
               def read_pair = [missing_ivar, self.missing_ivar]
+              def discard
+                missing_ivar
+                self.missing_ivar
+                1
+              end
             end
-            100.times { 5.read_pair }
-            5.read_pair
+            100.times { 5.read_pair; 5.discard }
+            [5.read_pair, 5.discard]
         "#,
     );
 }
