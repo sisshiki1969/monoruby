@@ -461,6 +461,7 @@ impl<'a> JitContext<'a> {
         let mut keeps_ivar_base = true;
         let mut keeps_unfrozen = true;
         let mut keeps_window_self = true;
+        let want_window_self = entries.iter().any(|e| e.window_self);
         let target = target.frames();
         let surrender = self.chain_surrender_table();
         #[cfg(feature = "jit-debug")]
@@ -604,8 +605,14 @@ impl<'a> JitContext<'a> {
             // `self` stays proven unfrozen across a bridge that keeps the
             // base: it runs no Ruby code and reaches no safepoint.
             keeps_unfrozen &= entry_unfrozen && keeps_throughout;
-            // Nor does such a bridge write the inline window.
-            keeps_window_self &= entry_window_self && keeps_throughout;
+            // Nor does such a bridge write the inline window. When another
+            // way in brings `self` there, this one stores it too.
+            if entry_window_self && keeps_throughout {
+            } else if want_window_self && ir.codegen_mode() {
+                self.store_window_self(&mut ir);
+            } else {
+                keeps_window_self = false;
+            }
             let mut ends_with_base = entry_ivar_base && keeps_throughout;
             // Some other way in brings `self`'s ivar buffer in the base
             // register: load it on this one too, so the block starts with

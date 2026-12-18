@@ -5066,10 +5066,12 @@ impl<'a> JitContext<'a> {
             // A segment of a frameless body that is nothing but its `Ret`
             // (a jump to the call's continuation): the path branches
             // there straight away.
+            // The segment itself goes: nothing else branches to it.
             if callee_frameless && ir.is_bare_ret() {
                 bare.push(seg);
+            } else {
+                frame.outline_bridges.push((ir, seg, bbid));
             }
-            frame.outline_bridges.push((ir, seg, bbid));
         }
         if !bare.is_empty() {
             frame.asm_info.thread_bare_returns(&bare);
