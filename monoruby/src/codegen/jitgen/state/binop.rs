@@ -456,6 +456,36 @@ impl AbstractState {
 
     /// Emit an `AsmInst::IntegerBinOpImm` for `dst = lhs <kind> imm`, with
     /// the result's range and overflow proof already worked out.
+    /// `lhs % 2^k` for a fixnum `lhs`: `lhs & mask` on the tagged value
+    /// (`mask = 2^(k+1) - 1`, Ruby's floored modulo for either sign), in the
+    /// local GP file like the other immediate-operand ops, so the result
+    /// stays in a register. `false` when the mask does not fit an
+    /// immediate.
+    pub(crate) fn rem_pow2_gp(
+        &mut self,
+        ir: &mut AsmIr,
+        dst: Option<SlotId>,
+        lhs: SlotId,
+        divisor: i64,
+    ) -> bool {
+        let Some(imm) = divisor
+            .checked_mul(2)
+            .and_then(|v| i32::try_from(v - 1).ok())
+        else {
+            return false;
+        };
+        self.binop_integer_imm_inner(
+            ir,
+            BinOpK::BitAnd,
+            dst,
+            lhs,
+            imm,
+            IntRange::rem_imm(divisor),
+            true,
+        );
+        true
+    }
+
     fn binop_integer_imm_inner(
         &mut self,
         ir: &mut AsmIr,

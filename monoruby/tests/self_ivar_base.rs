@@ -421,3 +421,41 @@ fn ivar_store_from_a_register() {
         "#,
     );
 }
+
+// `@out << @color[px]` and `@bg.rotate!(8)` call out with their operands
+// read from registers and not stored home; `x % 2^k` stays in a register.
+// A frozen receiver still deopts and raises.
+#[test]
+fn array_append_and_rotate_from_registers() {
+    run_test(
+        r#"
+        class Px
+          def initialize
+            @a = 0; @b = 0; @c = 0; @d = 0; @e = 0; @f = 0
+            @out = []
+            @bg = (1..16).to_a
+            @color = (0..63).map { |i| i * 3 }
+            @h = -20
+          end
+          def pixel
+            px = @bg[@h % 8]
+            @out << @color[px]
+            @bg.rotate!(8) if @h % 16 == 0
+            @bg.rotate! if @h % 32 == 3
+            @h += 1
+          end
+          def run(n)
+            n.times { pixel }
+            [@out.sum, @out.size, @bg]
+          end
+          def freeze_out = @out.freeze
+        end
+        p1 = Px.new
+        res = [p1.run(150)]
+        p1.freeze_out
+        res << (p1.run(1) rescue $!.class)
+        res << (-40..40).map { |x| [x % 4, x % 1, x % 1024, x % 2147483648] }
+        res
+        "#,
+    );
+}
