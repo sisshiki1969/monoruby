@@ -883,6 +883,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
+            entry_rdi: _,
             self_ivar_base: _,
             ret_unfrozen: _,
         } = self.compile_specialized_func(
@@ -950,6 +951,8 @@ impl AbstractState {
         float_args: &[(SlotId, FPReg)],
         redo: Option<AsmDeopt>,
         reads_header: bool,
+        // `SpecializedCompileResult::entry_rdi`.
+        entry_rdi: bool,
         // `SpecializedCompileResult::self_ivar_base`.
         self_ivar_base: Option<(bool, bool)>,
     ) {
@@ -970,6 +973,7 @@ impl AbstractState {
             arg_hints,
             float_args,
             reads_header,
+            entry_rdi,
         );
         let dst = store[callid].dst;
         self.discard(dst);
@@ -1027,6 +1031,7 @@ impl AbstractState {
         arg_hints: &[(GP, SlotId)],
         float_args: &[(SlotId, FPReg)],
         reads_header: bool,
+        entry_rdi: bool,
     ) {
         let callee = &store[callee_fid];
         let callsite = &store[callid];
@@ -1142,8 +1147,18 @@ impl AbstractState {
         // registers), and its entry notes that
         // (`note_rdi_holds` in the frameless `InitMethod`), so the first
         // use of `self` reads no slot.
-        self.load(ir, callsite.recv, GP::Rdi);
-        ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        // Every frameless call of this frame uses the same window, and
+        // nothing between two of them on `self` has to have written its
+        // `self` slot (`AsmIr::window_self_live`): `self` is then already
+        // there, and rdi is loaded only for a body that counts on it.
+        let on_self = callsite.recv.is_self();
+        if !(on_self && ir.window_self_live()) {
+            self.load(ir, callsite.recv, GP::Rdi);
+            ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        } else if entry_rdi {
+            self.load(ir, callsite.recv, GP::Rdi);
+        }
+        ir.note_window_self(on_self);
     }
 
     ///
@@ -1263,6 +1278,8 @@ impl AbstractState {
         });
         ir.push(AsmInst::RegToStack(GP::Rax, window(-(LFP_SELF - LFP_OUTER) / 8)));
         ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        // The block's `self` (`AsmIr::window_self_at`).
+        ir.note_window_self(false);
     }
 
     /// `[dst] <- slot`, through rax; *dst* is a pseudo slot of this frame

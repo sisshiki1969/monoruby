@@ -60,6 +60,9 @@ pub(crate) struct EdgeFacts {
     pub ivar_base: bool,
     /// `self` is proven not frozen ([`AsmIr::self_unfrozen_live`]).
     pub self_unfrozen: bool,
+    /// The `self` slot of the frame's inline window holds `self`
+    /// ([`AsmIr::window_self_live`]).
+    pub window_self: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -304,6 +307,19 @@ pub(crate) struct AsmIr {
     /// code and reach no safepoint, so nothing can `freeze` it — and
     /// dropped by any other.
     self_unfrozen_at: Option<usize>,
+    /// The `self` slot of this frame's inline window (the callee's slot 0,
+    /// [`AsmInst::InlineCall`]) holds this frame's `self` while this
+    /// equals `inst.len()`: set where a frameless call on `self` stored it
+    /// there (`AbstractState::fill_window`), carried across the
+    /// instructions [`keeps_self_ivar_base`] admits — none of them writes
+    /// the window — and across an `InlineCall`, whose body never writes
+    /// its own `self` slot (every frameless call of a frame uses the same
+    /// window, `JitContext::inline_window_delta`, and a nested one's
+    /// window lies below the callee's frame), and dropped by any other. A
+    /// following frameless call on `self` then leaves the slot as it is.
+    window_self_at: Option<usize>,
+    /// See [`Self::entry_rdi_used`].
+    entry_rdi_used: std::cell::Cell<bool>,
     /// A bytecode pointer of the unit being compiled, written into the base
     /// register ahead of the instructions that read it as a pc (x86-64
     /// only, see [`AsmInst::ReleaseSelfIVarBase`]).
@@ -424,6 +440,9 @@ struct RegHolds {
     slot: SlotId,
     src: GpSrc,
     len: usize,
+    /// Noted by a frameless body's entry, which counts on the caller
+    /// having left `self` in rdi ([`AsmIr::entry_rdi_used`]).
+    entry: bool,
 }
 
 /// Where a GP load of a slot took its value from. Two loads of the same slot
@@ -496,6 +515,8 @@ impl AsmIr {
             reg_holds: [None; 2],
             ivar_base_at: None,
             self_unfrozen_at: None,
+            window_self_at: None,
+            entry_rdi_used: std::cell::Cell::new(false),
             ivar_base_release_pc: ctx.get_pc(BcIndex::from(0)),
         }
     }
@@ -623,14 +644,38 @@ impl AsmIr {
     ///
     pub(in crate::codegen::jitgen) fn reg_holds(&self, reg: GP, slot: SlotId, src: GpSrc) -> bool {
         self.codegen_mode
-            && Self::tracked_index(reg).is_some_and(|i| {
-                self.reg_holds[i]
-                    == Some(RegHolds {
-                        slot,
-                        src,
-                        len: self.inst.len(),
-                    })
+            && Self::tracked_index(reg).is_some_and(|i| match self.reg_holds[i] {
+                Some(h) if h.slot == slot && h.src == src && h.len == self.inst.len() => {
+                    if h.entry {
+                        self.entry_rdi_used.set(true);
+                    }
+                    true
+                }
+                _ => false,
             })
+    }
+
+    ///
+    /// The rdi hold just noted is the one a frameless body's entry has
+    /// from its caller (`fill_window`): a load it saves makes the caller
+    /// load `self` into rdi ([`Self::entry_rdi_used`]).
+    ///
+    pub(in crate::codegen::jitgen) fn mark_entry_rdi(&mut self) {
+        let len = self.inst.len();
+        if let Some(h) = &mut self.reg_holds[0]
+            && h.len == len
+        {
+            h.entry = true;
+        }
+    }
+
+    ///
+    /// Did this IR rely on rdi holding `self` at a frameless body's entry
+    /// (a load of `self` skipped on the strength of [`Self::mark_entry_rdi`])?
+    /// When no IR of the body did, its caller need not load rdi for it.
+    ///
+    pub(in crate::codegen::jitgen) fn entry_rdi_used(&self) -> bool {
+        self.entry_rdi_used.get()
     }
 
     ///
@@ -647,6 +692,7 @@ impl AsmIr {
                 slot,
                 src,
                 len: self.inst.len(),
+                entry: false,
             });
         }
     }
@@ -739,12 +785,17 @@ impl AsmIr {
             let keeps = keeps_self_ivar_base(&inst);
             let keeps_base = keeps && self.ivar_base_at == Some(len);
             let keeps_unfrozen = keeps && self.self_unfrozen_at == Some(len);
+            let keeps_window_self = (keeps || matches!(inst, AsmInst::InlineCall { .. }))
+                && self.window_self_at == Some(len);
             self.inst.push(inst);
             if keeps_base {
                 self.ivar_base_at = Some(len + 1);
             }
             if keeps_unfrozen {
                 self.self_unfrozen_at = Some(len + 1);
+            }
+            if keeps_window_self {
+                self.window_self_at = Some(len + 1);
             }
             for (holds, keeps) in self.reg_holds.iter_mut().zip([keeps_rdi, keeps_rax]) {
                 if let Some(h) = holds
@@ -798,6 +849,7 @@ impl AsmIr {
         self.inst.retain(|inst| !inst.is_self_move());
         self.ivar_base_at = None;
         self.self_unfrozen_at = None;
+        self.window_self_at = None;
         before - self.inst.len()
     }
 
@@ -839,6 +891,7 @@ impl AsmIr {
         self.inst.pop();
         self.ivar_base_at = None;
         self.self_unfrozen_at = None;
+        self.window_self_at = None;
     }
 
     pub(super) fn ends_with_ret(&self) -> bool {
@@ -855,6 +908,7 @@ impl AsmIr {
         self.inst.pop();
         self.ivar_base_at = None;
         self.self_unfrozen_at = None;
+        self.window_self_at = None;
     }
 
     ///
@@ -933,6 +987,7 @@ impl AsmIr {
         self.reg_holds = [None; 2];
         self.ivar_base_at = None;
         self.self_unfrozen_at = None;
+        self.window_self_at = None;
         self.side_exit.truncate(side_exit);
         #[cfg(feature = "deopt")]
         self.created_at.truncate(side_exit);
@@ -1349,6 +1404,7 @@ impl AsmIr {
         EdgeFacts {
             ivar_base: self.self_ivar_base_live(),
             self_unfrozen: self.self_unfrozen_live(),
+            window_self: self.window_self_live(),
         }
     }
 
@@ -1364,6 +1420,19 @@ impl AsmIr {
     /// `self` was just proven not frozen (a frozen guard on it passed, or
     /// the block is reached only with the proof).
     ///
+    pub(crate) fn window_self_live(&self) -> bool {
+        self.codegen_mode && self.window_self_at == Some(self.inst.len())
+    }
+
+    ///
+    /// The `self` slot of this frame's inline window holds this frame's
+    /// `self` (it was just stored there) — or, with *holds* false, holds
+    /// something else from here on (see [`Self::window_self_at`]).
+    ///
+    pub(crate) fn note_window_self(&mut self, holds: bool) {
+        self.window_self_at = (self.codegen_mode && holds).then_some(self.inst.len());
+    }
+
     pub(crate) fn assume_self_unfrozen(&mut self) {
         if self.codegen_mode {
             self.self_unfrozen_at = Some(self.inst.len());

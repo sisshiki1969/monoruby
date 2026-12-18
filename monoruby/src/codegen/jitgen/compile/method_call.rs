@@ -2114,6 +2114,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header: _,
+            entry_rdi: _,
             self_ivar_base: _,
             ret_unfrozen: _,
         } = {
@@ -3063,6 +3064,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
+            entry_rdi,
             self_ivar_base,
             ret_unfrozen,
         } = compiled;
@@ -3167,6 +3169,7 @@ impl<'a> JitContext<'a> {
                 &float_args,
                 redo,
                 reads_header,
+                entry_rdi,
                 self_ivar_base,
             );
             // The body ran no Ruby code on its way to any return.
@@ -3267,6 +3270,9 @@ pub(super) struct SpecializedCompileResult {
     /// written at the call ([`AsmInfo::reads_frame_header`]). Always
     /// `false` for a framed callee, which builds its header itself.
     pub reads_header: bool,
+    /// A frameless body counts on its caller leaving `self` in rdi
+    /// ([`AsmIr::entry_rdi_used`]). Always `true` for a framed callee.
+    pub entry_rdi: bool,
     /// A frameless callee on its caller's `self` (`AsmInfo::self_is_callers`):
     /// `(entry, ret)`. It is entered with the caller's ivar buffer in the
     /// base register when `entry` ([`AsmInfo::entry_ivar_base`]), and gives
@@ -3315,6 +3321,7 @@ impl SpecializedCompileResult {
             float_return,
             // The memo never holds a frameless callee.
             reads_header: false,
+            entry_rdi: true,
             self_ivar_base: None,
             ret_unfrozen: false,
         }
@@ -3626,6 +3633,7 @@ impl<'a> JitContext<'a> {
         let frame_float_return = frame.float_return;
         let frame_has_boxed_return = frame.has_boxed_return;
         let frame_reads_header = frameless && frame.asm_info.reads_frame_header();
+        let frame_entry_rdi = !frameless || frame.asm_info.entry_rdi_used();
         let frame_self_ivar_base = (frameless && frame.asm_info.self_is_callers)
             .then_some((frame.asm_info.entry_ivar_base, frame.ret_ivar_base));
         let frame_ret_unfrozen = frameless && frame.asm_info.self_is_callers && frame.ret_unfrozen;
@@ -3731,6 +3739,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frame_using_fpr,
             float_return: frame_float_return,
             reads_header: frame_reads_header,
+            entry_rdi: frame_entry_rdi,
             self_ivar_base: frame_self_ivar_base,
             ret_unfrozen: frame_ret_unfrozen,
         })

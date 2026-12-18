@@ -460,6 +460,7 @@ impl<'a> JitContext<'a> {
     ) -> EdgeFacts {
         let mut keeps_ivar_base = true;
         let mut keeps_unfrozen = true;
+        let mut keeps_window_self = true;
         let target = target.frames();
         let surrender = self.chain_surrender_table();
         #[cfg(feature = "jit-debug")]
@@ -471,6 +472,7 @@ impl<'a> JitContext<'a> {
                 mode,
                 ivar_base: entry_ivar_base,
                 self_unfrozen: entry_unfrozen,
+                window_self: entry_window_self,
             },
             mut ir,
         ) in entries.into_iter().zip(pre_bridges)
@@ -602,6 +604,8 @@ impl<'a> JitContext<'a> {
             // `self` stays proven unfrozen across a bridge that keeps the
             // base: it runs no Ruby code and reaches no safepoint.
             keeps_unfrozen &= entry_unfrozen && keeps_throughout;
+            // Nor does such a bridge write the inline window.
+            keeps_window_self &= entry_window_self && keeps_throughout;
             let mut ends_with_base = entry_ivar_base && keeps_throughout;
             // Some other way in brings `self`'s ivar buffer in the base
             // register: load it on this one too, so the block starts with
@@ -631,6 +635,7 @@ impl<'a> JitContext<'a> {
         EdgeFacts {
             ivar_base: keeps_ivar_base,
             self_unfrozen: keeps_unfrozen,
+            window_self: keeps_window_self,
         }
     }
 }

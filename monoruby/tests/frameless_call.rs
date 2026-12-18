@@ -2317,3 +2317,56 @@ fn frameless_index_hands_a_method_receiver_back() {
         "#,
     );
 }
+
+/// Frameless calls on `self` share the frame's window, so the second of two
+/// in a row leaves `self` where the first stored it. A call on another
+/// object, a frameless block, a merge with a path that did either, and a
+/// materializing exit of a later callee (which turns the window into a
+/// frame, `self` and all) must all see the right `self`.
+#[test]
+fn frameless_calls_share_the_window_self() {
+    run_test(
+        r#"
+        class Ppu
+          attr_reader :h
+          def initialize(name, peer = nil)
+            @name = name
+            @peer = peer
+            @h = 0
+            @a = true
+            @arr = [1, 2, 3]
+            @list = [10, 20, 30]
+          end
+          def tick = @h += 1
+          def look = @a ? @h : 0
+          def who = @name
+          def poison = @list[1] = 2.5
+          def late(i)
+            @h += 1
+            v = @list[i % 3]
+            v + 1
+          end
+          def go(i)
+            look
+            if i.even?
+              tick
+            else
+              @peer.tick
+            end
+            x = late(i)
+            tick
+            r = 0
+            @arr.each { |e| r += e + look }
+            [x, r, late(i + 1), who, look]
+          end
+        end
+        q = Ppu.new(:q)
+        p = Ppu.new(:p, q)
+        out = []
+        300.times { |i| out << p.go(i) }
+        p.poison
+        5.times { |i| out << p.go(i) }
+        [out.size, out.first(3), out.last(5), p.h, q.h]
+        "#,
+    );
+}
