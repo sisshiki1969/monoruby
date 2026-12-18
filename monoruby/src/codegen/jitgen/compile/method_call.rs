@@ -2288,8 +2288,6 @@ impl<'a> JitContext<'a> {
         assert!(!callsite.kw_may_exists());
         assert!(block_fid.is_none());
         assert!(callsite.block_arg.is_none());
-        state.load(ir, recv, GP::Rdi);
-        state.discard(dst);
         if recv_class.id().is_always_frozen() {
             if dst.is_some() {
                 ir.lit2reg(Value::nil(), GP::Rax);
@@ -2301,16 +2299,29 @@ impl<'a> JitContext<'a> {
                 return CompileResult::Recompile(RecompileReason::IvarIdNotFound);
             };
             let is_object_ty = self.store[recv_class.id()].is_object_ty_instance();
+            let on_self = recv == SlotId::self_();
+            let inline = is_object_ty && ivarid.is_inline();
+            // Only this frame's self has its heap table sized by Preparation.
+            // Use the direct @ivar load, including its cached base, type
+            // dependencies and unset exit. A discarded read needs no table.
+            if on_self && !inline {
+                if let Some(dst) = dst {
+                    self.load_ivar(state, ir, dst, recv_class.id(), ivarid);
+                }
+                self.restore_unfrozen(dst);
+                return CompileResult::Continue;
+            }
+            state.load(ir, recv, GP::Rdi);
+            state.discard(dst);
             // A slot whose every write wrote one value. A non-nil one is
             // folded only for an inline slot, where an unset slot reads
             // as 0 and can be told apart.
             let foldable = match crate::ivar_ty::ivar_ty(recv_class.id(), ivarid) {
                 ty if ty.is_nil_only() => true,
-                ty => is_object_ty && ivarid.is_inline() && ty.const_value().is_some(),
+                ty => inline && ty.const_value().is_some(),
             };
             // The receiver is this frame's `self`: a slot proven set needs
             // no unset check (`Invariants::self_ivars_set`).
-            let on_self = recv == SlotId::self_();
             if dst.is_some()
                 && foldable
                 && let Some(v) = self.ivar_const(state, ir, recv_class.id(), ivarid)
@@ -2338,7 +2349,7 @@ impl<'a> JitContext<'a> {
                 self.restore_unfrozen(dst);
                 return CompileResult::Continue;
             }
-            if is_object_ty && ivarid.is_inline() {
+            if inline {
                 let typed = if dst.is_some() {
                     self.ivar_ty_for_load(state, ir, recv_class.id(), ivarid)
                 } else {

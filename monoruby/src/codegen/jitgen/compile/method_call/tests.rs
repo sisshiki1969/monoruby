@@ -1406,3 +1406,63 @@ fn bignum_compiled_site_meets_fixnum() {
             "#,
     );
 }
+
+/// The seventh slot is on the heap. Warm both forms of the self call
+/// before reading an object with no table or changing a folded value.
+#[test]
+fn self_heap_attr_reader_unset_and_redefined() {
+    run_test_once(
+        r#"
+            class Box
+              attr_reader :value
+              def initialize
+                @a = @b = @c = @d = @e = @f = 0
+                @value = 7
+              end
+              def read = [value, self.value]
+              def other(obj) = obj.value
+            end
+            box = Box.new
+            100.times { box.read; box.other(box) }
+            empty = Box.allocate
+            res = [box.read, box.other(empty), empty.read, empty.instance_variables]
+            [9, nil, "str"].each do |v|
+              box.instance_variable_set(:@value, v)
+              res << box.read
+            end
+            100.times { box.read }
+            class Box
+              def value = :changed
+            end
+            res << box.read
+        "#,
+    );
+}
+
+/// A call can replace the heap buffer or invalidate a proof that the
+/// slot is set. Array instances use the heap even for their first slot.
+#[test]
+fn self_heap_attr_reader_across_yield() {
+    run_test_once(
+        r#"
+            class Items < Array
+              attr_accessor :value
+              def around
+                before = value
+                yield self
+                [before, self.value]
+              end
+            end
+            a = Items.new
+            a.value = 1
+            a.value = 2
+            100.times { a.around {} }
+            res = [a.around do |o|
+              80.times { |i| o.instance_variable_set("@v#{i}", i) }
+              o.value = 3
+            end]
+            res << a.around { |o| o.remove_instance_variable(:@value) }
+            res << a.around { |o| o.value = false }
+        "#,
+    );
+}

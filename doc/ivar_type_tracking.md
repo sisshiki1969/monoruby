@@ -145,8 +145,10 @@ instance can be seen before `initialize` wrote the slot (or after
 it is set (`IvarUnset`: record `nil`, deoptimize) — only the value is not
 kept. The fold therefore pays where the constant feeds an operation or a
 branch, and is about even with a typed load where it is only passed on.
-For an inlined `attr_reader` the fold is limited to an inline slot, where
-an unset slot is a raw 0 in the object itself.
+An inlined `attr_reader` on `self` uses the direct ivar load for a heap
+slot: the frame's entry sizes the table, so the load can check the raw
+slot for zero. On other receivers the non-nil fold is limited to inline
+slots, since a heap table may be absent or too short.
 
 A store check against a `CONST` state compares for equality. It does not
 register a dependency: once the state has a second value it is a Fixnum

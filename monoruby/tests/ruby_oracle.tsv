@@ -1633,6 +1633,7 @@
 3b4b6db694fbff4109fe43ca6b95d8d2	[1, true, nil, :a, :a, :a, :a, :a]	require "delegate"\n        r = []\n        sd = SimpleDelegator.new("str
 3b523cbc07620a2031af2c15c7078c43	[32, 2]	class Foo; def to_int; 2; end; end\n        \n[8 << Foo.new, 8 >> Foo
 3b62a035f769a0af97d60b6305e90297	["B", "M2", "M1", "A"]	module M1; end\n        module M2; end\n        class A; end\n        clas
+3b789bac24e2751d301a307f0733cc95	[[7, 7], nil, [nil, nil], [], [9, 9], [nil, nil], ["str", "str"], [:changed, :changed]]	class Box\n              attr_reader :value\n              def initia
 3b7bddcc8abc0adf6c34b65a42d6051f	""	require 'stringio'\n            old_stderr = $stderr\n            old
 3b7d88815bcb9d0d3527cba96db56abb	1	proc { |a,| a }.call([1, 2])\n            
 3b830bbd119e21f188caa438b8908635	[["1", "2", "3"], ["A", "B", "C"]]	__a = [];__a << ([1, 2, 3].map(&:to_s));__a << (["a", "b", "c"].map(&:upcase));_
@@ -3157,6 +3158,7 @@
 757079451a7218940c5e1548dbf8b7b7	[[:source_buffer_empty, nil, nil, nil, nil], nil, :invalid_byte_sequence, [:invalid_byte_sequence, "UTF-8", "ISO-8859-1", "\\xF1", "a"], Encoding::InvalidByteSequenceError, ["\\xF1", "a", false], :finished, [:finished, nil, nil, nil, nil], nil, :invalid_byte_sequence, ["ef", "abcef"], "d", "", :finished, ["", "abcef"], :invalid_byte_sequence, [:invalid_byte_sequence, [85, 84, 70, 45, 49, 54, 76, 69], [85, 84, 70, 45, 56], [0, 216], [97, 0]], [97, 0], :incomplete_input, [:incomplete_input, "EUC-JP", "UTF-8", "\\xA4", ""], Encoding::InvalidByteSequenceError, true]	(r=[]; ec=Encoding::Converter.new("utf-8","iso-8859-1"); r << ec.primitive_errin
 757f5ff2e268d128ae77fdfcab814092	[2000, 2007, 2015, 2024, 2034, 2045, 2057, 2070, 2084, 2099, 2115, 2132, 2150, 2169, 2189, 2210, 2232, 2255, 2279, 2304, 2330, 5330, 8330, 11330, 14330, 17330, 20330, 23330, 26330, 29330, 32330, 35330, 38330, 41330, 44330, 47330, 50330, 53330, 56330, 59330, 62330, 65330, 68330, 71330, 74330, 77330, 80330, 83330, 86330, 89330, 92330, 92330]	class Clock\n          def initialize = (@t = 0; @target = 2000)\n       
 758a54c7fdfade5f5c9dafad6da98f87	:OVERRIDDEN	class String; def <=>(o); :OVERRIDDEN; end; end; "a" <=> "b"
+758d76fcf35db9dd87769eb7b1fdacff	[[2, 3], [3, nil], [nil, false]]	class Items < Array\n              attr_accessor :value\n
 7594ef08c00240ce6aa9cc4c8da38186	[UncaughtThrowError, :abc, "uncaught throw :abc"]	begin\n          throw :abc\n        rescue UncaughtThrowError => e\n     
 75a7888d7930e1fd85dec04fb76a14ac	[13, 15, 0, 1020, 104571967949794254252780, 987654312987654312987654312987654312987654312]	__a = [];__a << (0b11010[1..]);__a << (255[4..]);__a << (255[70..]);__a << (255[
 75aa5279b9de5e0524d3833ce166ea1c	:assigned	class Object\n          def self.const_missing(c); c; end\n        end\n  
