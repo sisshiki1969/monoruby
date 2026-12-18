@@ -8,8 +8,10 @@ use monoruby::tests::*;
 // binding to the extension's behaviour, not to a reading of it.
 //
 // `require "rubygems"` first: the harness spawns the reference CRuby with
-// `--disable=gems`, and sqlite3 is an ordinary gem rather than a default
-// one (the same preamble `tests/bigdecimal.rs` needs).
+// `--disable=gems`, and sqlite3 is an ordinary gem installed on the host.
+// (A bundled gem such as bigdecimal needs no such line: the harness puts
+// those on the reference CRuby's load path itself, `bundled_gem_dirs` in
+// `src/tests.rs`.)
 
 /// Storage classes round-trip as the C extension maps them: INTEGER to
 /// Integer, REAL to Float, TEXT to a UTF-8 String, BLOB to a *binary*

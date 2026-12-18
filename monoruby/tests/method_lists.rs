@@ -51,7 +51,6 @@ fn internal_helpers_are_not_listed() {
 fn openstruct_defines_its_members() {
     run_test_once(
         r##"
-        require "rubygems"
         require "ostruct"
         o = OpenStruct.new(a: 1)
         o.foo = 2
