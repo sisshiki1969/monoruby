@@ -895,6 +895,9 @@ fn integer_rem_int_rhs(
     if let Some(rhs) = state.is_fixnum_literal(args) {
         let rhs_val = rhs.get();
         if rhs_val > 0 && (rhs_val as u64).is_power_of_two() {
+            if state.rem_pow2_gp(ir, dst, recv, rhs_val) {
+                return true;
+            }
             state.load_fixnum(ir, recv, GP::Rdi);
             let mask = rhs_val * 2 - 1;
             // lhs % 2^k == lhs & mask, applied to the tagged fixnum.

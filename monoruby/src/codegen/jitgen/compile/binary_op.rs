@@ -1380,7 +1380,10 @@ impl<'a> JitContext<'a> {
         // Still monomorphic: make the recv-class guard recompile on a miss, so
         // the site flips to the treatment above the moment the VM observes
         // class variance rather than side-exiting forever.
-        state.flush_gp(ir);
+        //
+        // No GP flush: this is the method-call lowering, which flushes where
+        // it calls out (`get_using_fpr`), so an inline generator
+        // (`Array#<<`) reads its operands from their registers.
         Ok(BinaryLowering::Called(self.call_binary_method(
             state,
             ir,

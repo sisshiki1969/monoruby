@@ -1494,6 +1494,9 @@ fn array_shl(
     // A provably-immediate appended value needs no GC write barrier.
     let wb = !state.is_guarded_immediate(args);
     state.load(ir, args, GP::Rsi);
+    // Nothing past the append reads the operands' homes: no exit resumes
+    // here and `ary_shl` reaches no safepoint.
+    state.drop_consumed_gp(&[recv, args], dst);
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
     ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.emit_array_shl(ary_shl as *const () as u64, wb));
@@ -1564,6 +1567,13 @@ fn array_rotate_(
     ir.guard_frozen(deopt);
     if has_arg {
         state.load_fixnum(ir, args, GP::Rsi);
+    }
+    // As for `<<`: no exit resumes here, and `ary_rotate_` reaches no
+    // safepoint.
+    if has_arg {
+        state.drop_consumed_gp(&[recv, args], dst);
+    } else {
+        state.drop_consumed_gp(&[recv], dst);
     }
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);

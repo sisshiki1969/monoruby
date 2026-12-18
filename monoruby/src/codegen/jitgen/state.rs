@@ -1609,6 +1609,25 @@ impl AbstractFrame {
         Some(reg)
     }
 
+    /// Drop the register copies of the temporaries in `slots` that no
+    /// one reads past the instruction being compiled — those at or above
+    /// its stack top, and `dst`, which the result overwrites — so that the
+    /// call-out flush (`get_using_fpr`) does not store them home.
+    ///
+    /// Only for a lowering that has already read them into its argument
+    /// registers and has no exit left that resumes at this instruction
+    /// (the interpreter would read the stale homes), and whose call-out
+    /// reaches no safepoint (a GC would not see the values).
+    pub(crate) fn drop_consumed_gp(&mut self, slots: &[SlotId], dst: Option<SlotId>) {
+        let next_sp = self.next_sp();
+        let temp_start = self.temp_start();
+        for &slot in slots {
+            if slot >= next_sp || (Some(slot) == dst && slot >= temp_start) {
+                self.gp_regfile.invalidate(slot);
+            }
+        }
+    }
+
     pub(crate) fn flush_gp_keep_pin(&mut self, ir: &mut AsmIr) {
         if self.gp_regfile.is_empty() {
             return;
