@@ -3651,13 +3651,24 @@ pub(crate) fn class_name_value(globals: &mut Globals, class_id: ClassId) -> Opti
     if let Some(cached) = globals.store[class_id].cached_name_value() {
         return Some(cached);
     }
-    let mut val = match globals.store.get_class_path_raw(class_id) {
+    let path = match globals.store.get_class_path_raw(class_id) {
         // A name that is not UTF-8 text is its own bytes (`Struct::\xC9`
         // in ISO-8859-1).
-        Some((bytes, enc)) => Value::string_from_inner(RStringInner::from_encoding(&bytes, enc)),
-        None => Value::string_usascii(globals.store.get_class_path(class_id)),
+        Some((bytes, enc)) => RStringInner::from_encoding(&bytes, enc),
+        None => {
+            let path = globals.store.get_class_path(class_id);
+            let enc = if path.is_ascii() {
+                Encoding::UsAscii
+            } else {
+                Encoding::UTF8
+            };
+            RStringInner::from_encoding(path.as_bytes(), enc)
+        }
     };
-    // The class path is an fstring (`rb_fstring` in `build_const_path`).
+    // The class path is an fstring (`rb_fstring` in `build_const_path`),
+    // with a spare byte, so that its substrings can share its buffer
+    // (`RStringInner::fstring_copy`).
+    let mut val = Value::string_from_inner(path.fstring_copy());
     val.set_fstring();
     globals.store[class_id].set_cached_name_value(val);
     Some(val)

@@ -581,7 +581,10 @@ impl Store {
         // made it as the copy of a key), is the one to answer — and is
         // held from now on.
         let v = crate::value::rvalue::fstring::intern(bytes, enc, || {
-            let mut v = Value::string_from_source_bytes(bytes, enc);
+            // With a spare byte, so that its substrings can share its
+            // buffer (`RStringInner::fstring_copy`).
+            let inner = RStringInner::from_encoding_scanned(bytes, enc).fstring_copy();
+            let mut v = Value::string_from_inner(inner);
             v.set_fstring();
             v
         });
@@ -620,12 +623,18 @@ impl Store {
         if let Some(v) = pool.get(bytes) {
             return *v;
         }
+        let key: Box<[u8]> = bytes.into();
         let v = crate::value::rvalue::fstring::lookup(bytes, enc).unwrap_or_else(|| {
+            // An fstring owns its bytes (#2559): a view is made
+            // independent first, as CRuby's `str_make_independent`. Its
+            // old root is not freed by this (only a collection frees
+            // it), so `bytes` stays readable.
+            s.as_rstring_inner_mut().detach();
             s.set_fstring();
             crate::value::rvalue::fstring::insert(s);
             s
         });
-        pool.insert(bytes.into(), v);
+        pool.insert(key, v);
         v
     }
 
