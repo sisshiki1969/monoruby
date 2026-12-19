@@ -103,6 +103,7 @@ monoruby/                   # Workspace root
 │   ├── test-aarch64        # aarch64 test run (qemu / cross)
 │   ├── setup-aarch64-cross # Set up the aarch64 cross-build toolchain
 │   ├── bench               # Benchmark runner
+│   ├── third-party-notices # Writes THIRD_PARTY_NOTICES.md (the distributions' notices)
 │   └── irm                 # Launch REPL (cargo run --bin irm)
 ├── doc/                    # Architecture documentation
 │   ├── README.md           # Index of every document, with kind + language
@@ -834,6 +835,18 @@ bin/dist --tar                  # a relocatable tree + tar.gz in target/dist/
   because a loaded file's path is canonical and "is this monoruby's own
   file" is a prefix comparison — compare against those, never against a
   path spelled by hand.
+- Both distributions (`bin/dist` and the release-binaries tarball) carry
+  `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md`, the licenses
+  of every third-party piece the tree contains. `bin/third-party-notices`
+  writes that file: the Rust crates from `cargo metadata` (normal
+  dependencies of `monoruby` and the extension crates, on the release
+  platforms; each crate's own LICENSE / COPYING / NOTICE files), plus a
+  hand-kept `COMPONENTS` list of what is vendored outside Cargo (naraku,
+  CRuby's stdlib and C extensions, libyaml, libxml2, the gems' Ruby
+  halves, …), whose texts the repository did not already carry live under
+  `licenses/`. CI's amd64 job runs it with `--check`: after changing
+  `Cargo.lock` or vendoring something, add it to `COMPONENTS` if needed,
+  re-run the script and commit the file.
 - Running `cargo install --path <repo>/monoruby` from **outside** the repo
   picks up the default toolchain (stable) rather than
   `rust-toolchain.toml`'s nightly, and fails on `-Z bindeps`.

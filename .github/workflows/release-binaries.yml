@@ -19,6 +19,9 @@
 #   bin/monoruby, bin/irm      release binaries
 #   monoruby-home/v<version>/  the runtime tree build.rs installed
 #                              (vendored stdlib + Ruby builtins + stubs)
+#   LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_NOTICES.md
+#                              monoruby's license and those of the third-party
+#                              software inside (bin/third-party-notices)
 #
 # The binary bakes in the *build* machine's install-root path
 # (~/.monoruby/v<version>); binaries built after the runtime
@@ -157,8 +160,10 @@ jobs:
           # version-independent host-probe caches (library_path/gem_path),
           # which consumers regenerate at runtime.
           cp -R "$HOME"/.monoruby/v* "$pkg/monoruby-home/"
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$pkg/"
 
-          tar -C "$pkg" -czf "$RUNNER_TEMP/$asset" bin monoruby-home
+          tar -C "$pkg" -czf "$RUNNER_TEMP/$asset" bin monoruby-home \
+              LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md
           echo "asset=$RUNNER_TEMP/$asset" >> "$GITHUB_OUTPUT"
 
           # Sanity-check the packaged pair the way the action will consume it:

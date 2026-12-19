@@ -12,6 +12,9 @@
 #   <out>/stub                the stubs, pinned ahead of $LOAD_PATH
 #   <out>/ext                 the dynamically loaded extensions
 #   <out>/include, <out>/capi the CRuby-compatible C API (ruby.h, capi.c)
+#   <out>/LICENSE-MIT, <out>/LICENSE-APACHE, <out>/THIRD_PARTY_NOTICES.md
+#                             monoruby's license and those of the third-party
+#                             software the tree contains (bin/third-party-notices)
 #
 # `globals::install_root` recognises that layout from the executable's own
 # path (the `builtins/` directory is the marker), so the tree runs from
@@ -69,6 +72,7 @@ done
 # `bin/gem` lands next to the binary, so `bin/gem install …` works in
 # the tree (its shebang finds `monoruby` through PATH).
 cp "$ROOT/bin/gem" "$OUT/bin/gem"
+cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$OUT/"
 echo "staged $OUT"
 
 if [ "$TAR" = "1" ]; then
