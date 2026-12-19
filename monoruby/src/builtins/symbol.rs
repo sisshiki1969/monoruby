@@ -147,7 +147,9 @@ fn sym_name(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         IdentName::Bytes(b) => (b.as_slice(), Encoding::Ascii8),
     };
     let enc = sym.symbol_encoding().unwrap_or(default_enc);
-    let inner = RStringInner::from_encoding(bytes, enc);
+    // With a spare byte, so that its substrings can share its buffer
+    // (`RStringInner::fstring_copy`).
+    let inner = RStringInner::from_encoding(bytes, enc).fstring_copy();
     let mut v = Value::string_from_inner(inner);
     // The symbol's own fstring (`rb_sym2str`): frozen, shared by every
     // `name` call, and without a singleton class.

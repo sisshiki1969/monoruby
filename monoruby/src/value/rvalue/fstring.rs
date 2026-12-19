@@ -25,6 +25,13 @@
 //! replaced; the sweep that frees the old String leaves the new entry
 //! alone, since `forget` removes only an entry naming the cell it frees.
 //!
+//! `forget` finds the entry by hashing the String's content, so an
+//! fstring this table holds must own its bytes: a view's root may be
+//! freed earlier in the same sweep, and the content `forget` would hash
+//! is then gone, leaving an entry for a freed cell (#2559). The Strings
+//! made here are copied out of a view (`RStringInner::fstring_copy`), and
+//! `string_substring` never turns an fstring into a view.
+//!
 //! A sweep can run inside any allocation, and so drop an fstring (and
 //! call `forget`) there: nothing may allocate while it holds the table's
 //! borrow.
@@ -95,6 +102,7 @@ fn lookup_hashed(hash: u64, bytes: &[u8], enc: Encoding) -> Option<Value> {
 
 fn insert_hashed(hash: u64, v: Value) {
     debug_assert!(v.rvalue().is_fstr());
+    debug_assert!(!v.as_rstring_inner().is_shared(), "an fstring must own its bytes");
     FSTRINGS.with_borrow_mut(|t| {
         t.table
             .entry(hash)
@@ -192,5 +200,67 @@ mod tests {
         run_test_no_result_check("GC.start; GC.start; nil");
         let left = super::len().saturating_sub(before);
         assert!(left < 3_000, "{left} of {held} entries survived");
+    }
+
+    #[test]
+    fn a_key_copy_is_not_turned_into_a_view() {
+        // #2559: a key copy of 128 bytes has no spare byte in its buffer.
+        // The `$~` snapshot a block `gsub` takes used to move that buffer
+        // to a hidden root and make the fstring a view of it; when both
+        // died in one collection and the root was swept first, the
+        // fstring's entry outlived its cell.
+        run_test_once(
+            r##"
+            res = []
+            6.times do |round|
+              h = {}
+              500.times { |i| h[format("%-128s", "key-#{round}-#{i}")] = i }
+              h.each_key { |key| key.gsub(/k/) { "K" } }
+              k = h.keys[0]
+              res << k.equal?(-format("%-128s", "key-#{round}-0")) << k[1, 60]
+              h = k = nil
+              GC.start
+              g = {}
+              500.times { |i| g[format("%-128s", "key-#{round}-#{i}")] = i }
+              res << g.size
+            end
+            res
+            "##,
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_a_view_gets_a_copy_of_its_own() {
+        // #2559: a key that is itself a view (a long substring) used to
+        // give a key copy viewing the same root.
+        run_test_once(
+            r##"
+            res = []
+            6.times do |round|
+              h = {}
+              500.times { |i| h[format("%-300s", "key-#{round}-#{i}")[0, 100]] = i }
+              h = nil
+              GC.start
+              g = {}
+              500.times { |i| g[format("%-100s", "key-#{round}-#{i}")] = i }
+              res << g.size << g.keys[3].frozen?
+            end
+            res
+            "##,
+        );
+    }
+
+    #[test]
+    fn uminus_of_a_frozen_view_is_itself() {
+        // `-str` registers a frozen bare String as it is, made independent
+        // of its root first (`str_make_independent`).
+        run_test_once(
+            r##"
+            big = "v" * 300 + "tail"
+            s = big[100, 120].freeze
+            t = -s
+            [t.equal?(s), (-(("v" * 20) + ("v" * 100))).equal?(t), t[3, 50]]
+            "##,
+        );
     }
 }

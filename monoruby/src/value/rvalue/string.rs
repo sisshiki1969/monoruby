@@ -4349,6 +4349,29 @@ impl RStringInner {
         self.uniquify();
     }
 
+    /// The content of the String a Hash interns for this key
+    /// (`rb_fstring`): a copy that owns its bytes. An fstring must never
+    /// be a view — the fstring table finds the entry to drop by hashing
+    /// the content when the cell is freed, and a view's root may already
+    /// have been freed by the same sweep (#2559) — so a view is copied
+    /// out, as CRuby's `str_make_independent` does before it registers
+    /// one. A spilled copy gets one spare byte holding a NUL, so that the
+    /// fstring can serve as the root of its own substrings
+    /// (`ensure_shared_root`) instead of moving its buffer to a hidden
+    /// root and becoming a view of it.
+    pub(crate) fn fstring_copy(&self) -> RStringInner {
+        let bytes = self.as_bytes();
+        let content = if bytes.len() > STRING_INLINE_CAP {
+            let mut buf = SmallVec::with_capacity(bytes.len() + 1);
+            buf.extend_from_slice(bytes);
+            terminate_root(&mut buf, false);
+            buf
+        } else {
+            SmallVec::from_slice(bytes)
+        };
+        RStringInner::from(content, self.ty, self.cr.get())
+    }
+
     /// Detach a shared string from its root by copying the viewed
     /// bytes into a fresh owned buffer (the "write" half of
     /// copy-on-write).
@@ -5742,8 +5765,15 @@ pub(crate) fn string_substring(mut parent: Value, start: usize, end: usize) -> V
     let cr = RStringInner::propagated_cr(inner, start, end);
     // Share only when the copy would have to heap-allocate anyway
     // (an inline copy is at most STRING_INLINE_CAP bytes and cheaper
-    // than a root allocation + GC edge).
-    if len > STRING_INLINE_CAP && (inner.is_shared() || inner.owned_spilled()) {
+    // than a root allocation + GC edge). An fstring is never turned
+    // into a view (see `RStringInner::fstring_copy`): one whose buffer
+    // has no spare byte, and so cannot serve as its own root, is copied
+    // from instead.
+    if len > STRING_INLINE_CAP
+        && (inner.is_shared()
+            || (inner.owned_spilled()
+                && !(inner.owned_capacity() == inner.len() && parent.rvalue().is_fstr())))
+    {
         let (root, base) = ensure_shared_root(&mut parent, false);
         // SAFETY: `base..base+parent.len()` is a live range of the
         // root's heap buffer and `start..end` is within it.
@@ -6032,6 +6062,7 @@ fn ensure_shared_root(parent: &mut Value, grow: bool) -> (Value, *const u8) {
             return (*parent, parent.as_rstring_inner().as_ptr());
         }
     }
+    debug_assert!(!parent.rvalue().is_fstr(), "an fstring must not become a view");
     // Move the heap buffer out of `parent` into a hidden root.
     // `parent` is left briefly as a valid empty string: if allocating
     // the root triggers GC, every object is in a consistent state (the

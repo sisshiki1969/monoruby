@@ -1759,7 +1759,7 @@ impl Value {
         // (`rb_str_new_frozen`).
         if bare && !rv.has_var_table() {
             rvalue::fstring::intern(inner.as_bytes(), inner.encoding(), || {
-                let mut dup = Value::string_from_inner(inner.clone());
+                let mut dup = Value::string_from_inner(inner.fstring_copy());
                 dup.set_fstring();
                 dup
             })
