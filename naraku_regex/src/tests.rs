@@ -156,16 +156,22 @@ fn options() {
 }
 
 #[test]
-fn find_iter() {
+fn search_walks_every_match() {
     let text = "Retroactively relinquishing remunerations is reprehensible.";
-    for pos in Regex::new(r"\b\w{13}\b").unwrap().find_iter(text) {
-        println!("{:?}", pos);
+    let re = Regex::new(r"\b\w{13}\b").unwrap();
+    let mut region = Region::new();
+    let mut found = vec![];
+    let mut pos = 0;
+    while let Some(start) = re
+        .search_with_region(text.as_bytes(), pos, &mut region)
+        .unwrap()
+    {
+        let (s, e) = region.pos(0).unwrap();
+        assert_eq!(start, s);
+        found.push((s, e));
+        pos = e;
     }
-    // Output:
-    // (0, 13)
-    // (14, 27)
-    // (28, 41)
-    // (45, 58)
+    assert_eq!(vec![(0, 13), (14, 27), (28, 41), (45, 58)], found);
 }
 
 #[test]
@@ -585,4 +591,393 @@ fn warnings_use_onigmo_wording() {
         w("[-a-]")
     );
     assert!(w("[a-]").is_empty());
+}
+/// Patterns and the compile error CRuby 4.0.9 gives for each.
+const COMPILE_ERRORS: &[(&str, &str)] = &[
+    (r##"\x"##, r##"invalid hex escape"##),
+    (r##"\xZ"##, r##"invalid hex escape"##),
+    (r##"\u"##, r##"too short escape sequence"##),
+    (r##"\u{"##, r##"invalid Unicode list"##),
+    (r##"\uZZ"##, r##"invalid Unicode escape"##),
+    (r##"\u{110000}"##, r##"invalid Unicode range"##),
+    (r##"\u{}"##, r##"invalid Unicode list"##),
+    (r##"\u{zz}"##, r##"invalid Unicode list"##),
+    (r##"\u{41"##, r##"invalid Unicode list"##),
+    (r##"\x{110000}"##, r##"invalid hex escape"##),
+    (r##"\x{41"##, r##"invalid hex escape"##),
+    (r##"\x{}"##, r##"invalid hex escape"##),
+    (r##"\M"##, r##"too short meta escape"##),
+    (r##"\M-"##, r##"too short meta escape"##),
+    (r##"\Mx"##, r##"too short meta escape"##),
+    (r##"\C"##, r##"too short control escape"##),
+    (r##"\C-"##, r##"too short control escape"##),
+    (r##"\cx\c"##, r##"too short control escape"##),
+    (r##"\M-\M-a"##, r##"duplicate meta escape"##),
+    (r##"\C-\C-a"##, r##"duplicate control escape"##),
+    (r##"\777"##, r##"invalid escape code"##),
+    (r##"\p{"##, r##"invalid character property name {}"##),
+    (r##"\p{Foo"##, r##"invalid character property name {Fo}"##),
+    (r##"\p{}"##, r##"invalid character property name {}"##),
+    (r##"\p{Foo}"##, r##"invalid character property name {Foo}"##),
+    (
+        r##"\P{^Foo}"##,
+        r##"invalid character property name {Foo}"##,
+    ),
+    (
+        r##"a{2,1}"##,
+        r##"upper is smaller than lower in repeat range"##,
+    ),
+    (r##"*"##, r##"target of repeat operator is not specified"##),
+    (r##"?"##, r##"target of repeat operator is not specified"##),
+    (r##"+"##, r##"target of repeat operator is not specified"##),
+    (r##")"##, r##"unmatched close parenthesis"##),
+    (r##"(?z)"##, r##"undefined group option"##),
+    (r##"(?i"##, r##"end pattern in group"##),
+    (r##"(?"##, r##"end pattern in group"##),
+    (r##"(?#abc"##, r##"end pattern in group"##),
+    (r##"(?im"##, r##"end pattern in group"##),
+    (r##"(?<n>a)(?(n"##, r##"invalid conditional pattern"##),
+    (r##"(?(x)a)"##, r##"invalid conditional pattern"##),
+    (r##"\g<1a>"##, r##"invalid group name <1a>>"##),
+    (r##"\k<1a>"##, r##"invalid group name <1a>"##),
+    (r##"(?<1a>x)"##, r##"invalid group name <1a>"##),
+    (r##"(?<>x)"##, r##"group name is empty"##),
+    (r##"(?<abc"##, r##"invalid group name <abc>"##),
+    (r##"(?<"##, r##"end pattern with unmatched parenthesis"##),
+    (r##"\k<x>"##, r##"undefined name <x> reference"##),
+    (r##"\g<x>"##, r##"undefined name <x> reference"##),
+    (r##"\g<2>"##, r##"undefined group <2> reference"##),
+    (r##"\k<2>"##, r##"invalid backref number/name"##),
+    (r##"\1"##, r##"invalid backref number/name"##),
+    (r##"(?(<x>)a)"##, r##"undefined name <x> reference"##),
+    (r##"(?(2)a)"##, r##"invalid backref number/name"##),
+    (
+        r##"(?<n>a)\1"##,
+        r##"numbered backref/call is not allowed. (use name)"##,
+    ),
+    (
+        r##"(?<n>a)(?<n>b)\g<n>"##,
+        r##"multiplex definition name <n> call"##,
+    ),
+    (r##"[a-"##, r##"premature end of char-class"##),
+    (r##"[b-a]"##, r##"empty range in char class"##),
+    (
+        r##"[\w-a]"##,
+        r##"unmatched range specifier in char-class"##,
+    ),
+    (r##"[a-\w]"##, r##"char-class value at end of range"##),
+    (r##"[]"##, r##"empty char-class"##),
+    (r##"[[:foo:]]"##, r##"invalid POSIX bracket type"##),
+    (r##"[[:^foo:]]"##, r##"invalid POSIX bracket type"##),
+    (r##"a{100001}"##, r##"too big number for repeat range"##),
+    (r##"[[:alpha:]"##, r##"premature end of char-class"##),
+    (r##"\k<-1>"##, r##"invalid backref number/name"##),
+    (r##"\g<-5>"##, r##"invalid backref number/name"##),
+    (r##"\g<+1>"##, r##"undefined group <1> reference"##),
+    (r##"\g'1"##, r##"invalid group name <1>"##),
+    (r##"\k'x'"##, r##"undefined name <x> reference"##),
+    (r##"\g'x'"##, r##"undefined name <x> reference"##),
+    (r##"\k<"##, r##"group name is empty"##),
+    (r##"\k'1a'"##, r##"invalid group name <1a>"##),
+    (r##"\g'1a'"##, r##"invalid group name <1a'>"##),
+    (r##"\g<+12>"##, r##"undefined group <12> reference"##),
+    (r##"(?('x')a)"##, r##"undefined name <x> reference"##),
+    (
+        r##"(?<n>a)(?(<n>)b|c|d)"##,
+        r##"invalid conditional pattern"##,
+    ),
+    (r##"(a)(?(1)a|b|c)"##, r##"invalid conditional pattern"##),
+    (r##"[[:x:]"##, r##"invalid POSIX bracket type"##),
+];
+
+/// Patterns and the warnings CRuby 4.0.9 gives for each (with `-W`), joined by ` | `.
+const WARNINGS: &[(&str, &str)] = &[
+    (
+        r##"a**"##,
+        r##"regular expression has redundant nested repeat operator '*'"##,
+    ),
+    (
+        r##"a+*"##,
+        r##"nested repeat operator '+' and '*' was replaced with '*' in regular expression"##,
+    ),
+    (
+        r##"(?:a+)?"##,
+        r##"nested repeat operator '+' and '?' was replaced with '*' in regular expression"##,
+    ),
+    (
+        r##"(?:a?)*"##,
+        r##"nested repeat operator '?' and '*' was replaced with '*' in regular expression"##,
+    ),
+    (
+        r##"(?:a??)+"##,
+        r##"nested repeat operator '??' and '+' was replaced with '*?' in regular expression"##,
+    ),
+    (
+        r##"(?:a*?)+"##,
+        r##"regular expression has redundant nested repeat operator '*?'"##,
+    ),
+    (
+        r##"(?:a{0,1})+"##,
+        r##"nested repeat operator '?' and '+' was replaced with '*' in regular expression"##,
+    ),
+    (
+        r##"(?:a{,1})*"##,
+        r##"nested repeat operator '?' and '*' was replaced with '*' in regular expression"##,
+    ),
+    (
+        r##"(?:a{1,})?"##,
+        r##"nested repeat operator '+' and '?' was replaced with '*' in regular expression"##,
+    ),
+    (
+        r##"[a-b-c]"##,
+        r##"character class has '-' without escape"##,
+    ),
+    (r##"[--a]"##, r##"character class has '-' without escape"##),
+    (r##"a]"##, r##"regular expression has ']' without escape"##),
+    (r##"\y"##, r##"Unknown escape \y is ignored"##),
+    (r##"[\y]"##, r##"Unknown escape \y is ignored"##),
+    (r##"[\Q]"##, r##"Unknown escape \Q is ignored"##),
+    (r##"[\g]"##, r##"Unknown escape \g is ignored"##),
+    (r##"[\k]"##, r##"Unknown escape \k is ignored"##),
+    (r##"[\k<]"##, r##"Unknown escape \k is ignored"##),
+    (
+        r##"[[:alpha:]\g]"##,
+        r##"Unknown escape \g is ignored | character class has duplicated range"##,
+    ),
+    (
+        r##"[]\g]"##,
+        r##"character class has ']' without escape | Unknown escape \g is ignored"##,
+    ),
+    (
+        r##"[^]\k]"##,
+        r##"character class has ']' without escape | Unknown escape \k is ignored"##,
+    ),
+    (r##"\p"##, r##"invalid Unicode Property \p"##),
+    (r##"[\P]"##, r##"invalid Unicode Property \P"##),
+    (
+        r##"(?:a??)?"##,
+        r##"regular expression has redundant nested repeat operator '??'"##,
+    ),
+    (
+        r##"(?:a?){0,}"##,
+        r##"nested repeat operator '?' and '*' was replaced with '*' in regular expression"##,
+    ),
+];
+
+/// Patterns CRuby 4.0.9 compiles without a word.
+const QUIET: &[&str] = &[
+    r##"^*"##,
+    r##"\b*"##,
+    r##"[[:]]"##,
+    r##"\99999999"##,
+    r##"(?<n>a)\g<n>"##,
+    r##"(?<a>.)\k<a+1>"##,
+    r##"(?:a+?)*"##,
+    r##"\Q"##,
+    r##"\o"##,
+    r##"[\o]"##,
+    r##"\g"##,
+    r##"\k"##,
+    r##"[a[b]\o]"##,
+    r##"[a[b]]\Q"##,
+    r##"\[\Q"##,
+    r##"(?:a+?)?"##,
+    r##"[[:alpha:]-]"##,
+    r##"a{,2}"##,
+];
+
+#[test]
+fn compile_errors_match_cruby() {
+    for (pat, msg) in COMPILE_ERRORS {
+        let err = Regex::new(pat).unwrap_err();
+        assert_eq!(*msg, err.message(), "{pat}");
+        // The span, when there is one, lies within the pattern.
+        if let Some((s, e)) = err.span() {
+            assert!(s <= e && e <= pat.len(), "{pat}");
+        }
+        assert!(err.naraku_code().is_some(), "{pat}");
+        assert!(err.naraku_message().is_some(), "{pat}");
+        assert!(!err.is_timeout(), "{pat}");
+        assert_eq!(*msg, err.to_string(), "{pat}");
+    }
+    // The few messages a caller looks at by code.
+    assert_eq!(
+        Some(ONIGERR_END_PATTERN_IN_GROUP as isize),
+        Regex::new("(?").unwrap_err().code()
+    );
+    assert_eq!(None, Regex::new("[[:foo:]]").unwrap_err().code());
+}
+
+#[test]
+fn warnings_match_cruby() {
+    let strip = |w: &String| {
+        w.rsplit_once(": /")
+            .map_or(w.clone(), |(m, _)| m.to_string())
+    };
+    for (pat, msg) in WARNINGS {
+        let re = Regex::new(pat).unwrap();
+        let got: Vec<_> = re.warnings().iter().map(strip).collect();
+        assert_eq!(*msg, got.join(" | "), "{pat}");
+    }
+    for pat in QUIET {
+        assert_eq!(0, Regex::new(pat).unwrap().warnings().len(), "{pat}");
+    }
+}
+
+#[test]
+fn onigmo_error_code_texts_cover_the_table() {
+    let texts: Vec<_> = (-1300..=0)
+        .filter_map(|c| messages::onigmo_error_code_text(c))
+        .collect();
+    assert!(texts.len() > 50, "{}", texts.len());
+    assert_eq!(
+        Some("failed to allocate memory"),
+        messages::onigmo_error_code_text(ONIGERR_MEMORY as isize)
+    );
+    assert_eq!(None, messages::onigmo_error_code_text(1));
+}
+
+#[test]
+fn captures_accessors() {
+    let re = Regex::new(r"(\d+)-(x)?(\d+)").unwrap();
+    let caps = re.captures("ab 12-34 cd").unwrap().unwrap();
+    assert_eq!(4, caps.len());
+    let m = caps.get(0).unwrap();
+    assert_eq!(
+        ("12-34", " cd", 3, 8),
+        (m.as_str(), m.post(), m.start(), m.end())
+    );
+    assert_eq!("12-34", m.to_string());
+    assert_eq!(3..8, m.range());
+    assert_eq!(Some("12"), caps.at(1));
+    assert!(caps.get(2).is_none());
+    let mut it = caps.iter();
+    assert_eq!((4, Some(4)), it.size_hint());
+    it.next();
+    assert_eq!(3, it.count());
+    assert_eq!(2, caps.iter().filter(|m| m.is_none()).count() + 1);
+
+    let bytes = b"xx 7-8";
+    let caps = re.captures_bytes(bytes).unwrap().unwrap();
+    assert_eq!(3, caps.offset());
+    assert_eq!(4, caps.len());
+    assert_eq!(Some(&b"7"[..]), caps.at(1));
+    assert_eq!(None, caps.at(2));
+    assert_eq!(&bytes[..], caps.heystack());
+    let caps = re.captures_bytes_from_pos(b"1-2 3-4", 1).unwrap().unwrap();
+    assert_eq!(Some((4, 7)), caps.pos(0));
+    let caps = re.rcaptures_bytes_from_pos(b"1-2 3-4", 3).unwrap().unwrap();
+    assert_eq!(Some((0, 3)), caps.pos(0));
+    let caps = re.rcaptures_from_pos("1-2 3-4", 7).unwrap().unwrap();
+    assert_eq!(Some((4, 7)), caps.pos(0));
+    assert!(re.rcaptures_from_pos("nothing", 7).unwrap().is_none());
+}
+
+#[test]
+fn regex_and_region_details() {
+    let re = Regex::new_with_option("a(b)", ONIG_OPTION_IGNORECASE).unwrap();
+    assert!(format!("{re:?}").contains("pattern: \"a(b)\""));
+    assert_eq!(b"a(b)", re.as_bytes());
+    assert_eq!(ONIG_OPTION_IGNORECASE, re.option());
+    assert_eq!(OnigmoEncoding::UTF8, re.encoding());
+    assert_eq!(Some((1, 3)), re.find("xAB").unwrap());
+    let mut region = Region::new();
+    assert!(region.is_empty());
+    assert_eq!(
+        Some(1),
+        re.search_with_region(b"xab", 0, &mut region).unwrap()
+    );
+    assert_eq!("Region( [1..3] [2..3] )", format!("{region:?}"));
+    region.clear();
+    assert_eq!("Region( [] [] )", format!("{region:?}"));
+    // Positions past the subject.
+    assert!(re.search_bytes(b"ab", 3, 2, None).is_err());
+    assert!(re.search_bytes(b"ab", 0, 3, None).is_err());
+    assert!(!re.is_match_from(b"ab", 3).unwrap());
+    assert_eq!(
+        None,
+        re.match_at_with_region(b"ab", 3, &mut region).unwrap()
+    );
+    assert!(re.captures_from_pos("ab", 3).unwrap().is_none());
+    // A pattern with more groups than the stack buffer of a search
+    // without a region.
+    let many = Regex::new(&"(a)".repeat(12)).unwrap();
+    assert_eq!(Some(0), many.search(&"a".repeat(12), 0, 12, None).unwrap());
+    // Names, including a pattern without any.
+    let named = Regex::new("(?<x>a)(b)?(?<x>c)").unwrap();
+    assert_eq!(
+        vec![b"x".to_vec(), b"x".to_vec()],
+        named.capture_name_bytes()
+    );
+    assert!(re.capture_name_bytes().is_empty());
+}
+
+#[test]
+fn every_encoding_compiles() {
+    use OnigmoEncoding::*;
+    for enc in [
+        UTF8,
+        ASCII,
+        UTF16BE,
+        UTF16LE,
+        UTF32BE,
+        UTF32LE,
+        EUC_JP,
+        EUC_CN,
+        EUC_KR,
+        EUC_TW,
+        Shift_JIS,
+        Windows_31J,
+        Big5,
+        GB18030,
+        KOI8_R,
+        KOI8_U,
+        ISO_8859_1,
+        ISO_8859_2,
+        ISO_8859_3,
+        ISO_8859_4,
+        ISO_8859_5,
+        ISO_8859_6,
+        ISO_8859_7,
+        ISO_8859_8,
+        ISO_8859_9,
+        ISO_8859_10,
+        ISO_8859_11,
+        ISO_8859_13,
+        ISO_8859_14,
+        ISO_8859_15,
+        ISO_8859_16,
+        Windows_1250,
+        Windows_1251,
+        Windows_1252,
+        Windows_1253,
+        Windows_1254,
+        Windows_1257,
+        GBK,
+        CP949,
+        Big5_HKSCS,
+        Big5_UAO,
+        Emacs_Mule,
+        CESU_8,
+    ] {
+        let pat: Vec<u8> = if enc.is_ascii_compatible() {
+            b"a".to_vec()
+        } else {
+            match enc {
+                UTF16BE => vec![0, b'a'],
+                UTF16LE => vec![b'a', 0],
+                UTF32BE => vec![0, 0, 0, b'a'],
+                _ => vec![b'a', 0, 0, 0],
+            }
+        };
+        let re = Regex::new_bytes_with_encoding(&pat, 0, enc).unwrap();
+        assert_eq!(enc, re.encoding());
+        assert_eq!(
+            Some(0),
+            re.search_bytes(&pat, 0, pat.len(), None).unwrap(),
+            "{enc:?}"
+        );
+        // A character length asked past the end is 1.
+        assert_eq!(1, enc.char_len(&pat, pat.len()));
+    }
 }

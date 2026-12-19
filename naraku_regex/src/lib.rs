@@ -43,7 +43,7 @@ pub mod messages;
 mod region;
 mod timeout;
 
-pub use captures::{Captures, CapturesBytes, FindCaptures, FindMatches, Match, SubCaptures};
+pub use captures::{Captures, CapturesBytes, Match, SubCaptures};
 pub use error::OnigmoError;
 pub use region::Region;
 pub use timeout::{DeadlineGuard, deadline, set_deadline, set_timeout};
@@ -436,11 +436,6 @@ impl Regex {
         &self.warnings
     }
 
-    /// Returns the pattern as a `&str`. Panics if it is not UTF-8.
-    pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.pattern).expect("regex pattern is not UTF-8; use as_bytes()")
-    }
-
     /// Returns the pattern bytes as compiled.
     pub fn as_bytes(&self) -> &[u8] {
         &self.pattern
@@ -456,22 +451,12 @@ impl Regex {
         self.encoding
     }
 
-    /// The number of capture groups, not counting the whole match.
-    pub fn num_captures(&self) -> usize {
-        self.num_captures
-    }
-
     /// Whether a match runs in time linear in the subject however it is
     /// chosen (`Regexp.linear_time?`): naraku memoizes at every branch or
     /// does not backtrack at all. Computed on first use: it needs the
     /// fully compiled program, which naraku otherwise builds lazily.
     pub fn is_linear_time(&self) -> bool {
         *self.linear_time.get_or_init(|| self.matcher.linear_time())
-    }
-
-    /// The bytes of the program, for `ObjectSpace.memsize_of`.
-    pub fn program_size(&self) -> usize {
-        self.matcher.program_size()
     }
 
     /// The one place this crate matches: run `search` from `start` over
@@ -594,12 +579,6 @@ impl Regex {
         Ok(r.map(|at| CapturesBytes::new(heystack, region, at)))
     }
 
-    /// Returns an iterator over all the non-overlapping capture groups
-    /// matched in `heystack`.
-    pub fn captures_iter<'r, 'h>(&'r self, heystack: &'h str) -> FindCaptures<'r, 'h> {
-        FindCaptures::new(self, heystack)
-    }
-
     /// Byte-slice analogue of [`Regex::captures`] for non-UTF-8 subjects.
     pub fn captures_bytes<'h>(
         &self,
@@ -691,22 +670,6 @@ impl Regex {
             .and_then(|_| region.pos(0)))
     }
 
-    /// An iterator over the non-overlapping matches in `heystack`.
-    pub fn find_iter<'r, 'h>(&'r self, heystack: &'h str) -> FindMatches<'r, 'h> {
-        FindMatches::new(self, heystack)
-    }
-
-    /// The names of the groups, one per group in group order (empty for
-    /// an unnamed group), or no entries at all for a pattern without
-    /// named groups. Fails when a name is not UTF-8; see
-    /// [`Regex::capture_name_bytes`].
-    pub fn capture_names(&self) -> Result<Vec<String>, OnigmoError> {
-        self.capture_name_bytes()
-            .into_iter()
-            .map(|n| String::from_utf8(n).map_err(|_| OnigmoError::new("Failed to get names")))
-            .collect()
-    }
-
     /// [`Regex::capture_names`] as the bytes of the pattern.
     pub fn capture_name_bytes(&self) -> Vec<Vec<u8>> {
         if self.names.is_empty() {
@@ -721,27 +684,6 @@ impl Regex {
             }
         }
         v
-    }
-
-    /// The group numbers of the name `name`, ascending; none for a name
-    /// the pattern does not have.
-    pub fn get_group_nembers(&self, name: &str) -> Vec<i32> {
-        self.group_numbers(name.as_bytes())
-    }
-
-    /// [`Regex::get_group_nembers`] for a name given as bytes.
-    pub fn group_numbers(&self, name: &[u8]) -> Vec<i32> {
-        self.names
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, g)| g.iter().map(|&g| g as i32).collect())
-            .unwrap_or_default()
-    }
-
-    /// The names with their group numbers, in the order of their first
-    /// groups.
-    pub fn names(&self) -> impl Iterator<Item = (&[u8], &[u32])> {
-        self.names.iter().map(|(n, g)| (n.as_slice(), g.as_slice()))
     }
 }
 

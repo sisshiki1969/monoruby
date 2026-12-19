@@ -77,6 +77,12 @@ fn reference_name(span: &[u8]) -> &[u8] {
     }
 }
 
+/// Whether a condition `(?(<name>)` / `(?('name')` names its group in
+/// brackets, which Onigmo resolves as a name reference.
+fn is_bracketed_name(span: &[u8]) -> bool {
+    matches!(span.get(3), Some(b'<' | b'\''))
+}
+
 /// The escape (`\x`, `\u`) whose code naraku's span points into: the last
 /// backslash at or before the span start.
 fn escape_letter(pattern: &[u8], start: usize) -> u8 {
@@ -206,12 +212,9 @@ pub(crate) fn compile_error(
         }
         NK_ERR_INVALID_GROUP_NUMBER => format!("invalid group name <{}>", quoted(s)),
         NK_ERR_INVALID_GROUP_NAME => {
-            // In a reference (`\g<1a>`) Onigmo quotes the closing `>` too.
-            let in_ref = start >= 3
-                && matches!(
-                    &pattern[start - 3..start],
-                    b"\\g<" | b"\\k<" | b"\\g'" | b"\\k'"
-                );
+            // In a call (`\g<1a>`) Onigmo quotes the closing `>` too; in a
+            // backreference (`\k<1a>`) it does not.
+            let in_ref = start >= 3 && matches!(&pattern[start - 3..start], b"\\g<" | b"\\g'");
             let name = match pattern.get(end) {
                 Some(b'>' | b'\'') if in_ref => &pattern[start..end + 1],
                 _ => s,
@@ -230,11 +233,14 @@ pub(crate) fn compile_error(
             let name = reference_name(s);
             if s.starts_with(b"\\g") {
                 if is_number(name) {
+                    // A `+n` call is named by its absolute number, which
+                    // for an undefined one is `n` as written.
+                    let name = name.strip_prefix(b"+").unwrap_or(name);
                     format!("undefined group <{}> reference", quoted(name))
                 } else {
                     format!("undefined name <{}> reference", quoted(name))
                 }
-            } else if s.starts_with(b"(?(") || is_number(name) {
+            } else if is_number(name) || (s.starts_with(b"(?(") && !is_bracketed_name(s)) {
                 "invalid backref number/name".into()
             } else {
                 format!("undefined name <{}> reference", quoted(name))
@@ -434,6 +440,47 @@ fn printable_high(b: u8, encoding: OnigmoEncoding) -> bool {
     encoding.is_single_byte() && encoding != OnigmoEncoding::ASCII && b >= 0xA0
 }
 
+/// Whether `pos` in `pattern` is inside a character class: a scan from
+/// the start that skips escapes, counts nested classes (`[a[b]]`) and
+/// POSIX brackets (`[[:alpha:]]`), and takes a `]` right after `[` or
+/// `[^` literally.
+fn in_char_class(pattern: &[u8], pos: usize) -> bool {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < pos.min(pattern.len()) {
+        match pattern[i] {
+            b'\\' => i += 1,
+            b'[' if depth > 0 && pattern.get(i + 1) == Some(&b':') => {
+                // A POSIX bracket: skip to its `:]`, if it has one.
+                if let Some(e) = pattern[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b":]")
+                    .filter(|&e| i + 2 + e + 2 <= pos)
+                {
+                    i += 2 + e + 1;
+                } else {
+                    depth += 1;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                // A `]` just after `[` or `[^` is a member.
+                let mut j = i + 1;
+                if pattern.get(j) == Some(&b'^') {
+                    j += 1;
+                }
+                if pattern.get(j) == Some(&b']') && j < pos {
+                    i = j;
+                }
+            }
+            b']' if depth > 0 => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    depth > 0
+}
+
 /// The warnings of a pattern in CRuby's wording, each followed by the
 /// pattern (`: /.../`). The ones CRuby shows only with `-W2` are the
 /// `Unknown escape` and `duplicated range` ones; telling them apart is
@@ -448,21 +495,32 @@ pub(crate) fn warnings(
         let start = w.offset.min(pattern.len());
         let end = (w.offset + w.length).min(pattern.len());
         let msg = match w.warning {
-            NK_WARN_UNKNOWN_ESCAPE => match pattern.get(start + 1) {
-                // Onigmo's own words for a `\p` without braces and a `\k`
-                // without a name; nothing for a lone `\g` or `\k`.
-                Some(b'p' | b'P') => Some(format!(
-                    "invalid Unicode Property \\{}",
-                    pattern[start + 1] as char
-                )),
-                Some(b'k') if start + 2 < pattern.len() => Some("invalid back reference".into()),
-                Some(b'g' | b'k') => None,
-                // Otherwise it warns of an escaped ASCII letter only.
-                Some(&c) if pattern[start] == b'\\' && c.is_ascii_alphabetic() => {
-                    Some(format!("Unknown escape \\{} is ignored", c as char))
+            NK_WARN_UNKNOWN_ESCAPE => {
+                let in_class = in_char_class(pattern, start);
+                match pattern.get(start + 1) {
+                    // Onigmo's own words for a `\p` without braces and a
+                    // `\k` without a name; nothing for a lone `\g` or `\k`.
+                    // In a character class they are plain unknown escapes.
+                    Some(b'p' | b'P') => Some(format!(
+                        "invalid Unicode Property \\{}",
+                        pattern[start + 1] as char
+                    )),
+                    Some(b'k') if !in_class && start + 2 < pattern.len() => {
+                        Some("invalid back reference".into())
+                    }
+                    Some(b'g' | b'k') if !in_class => None,
+                    // Escapes of other syntaxes Onigmo's tokenizer knows
+                    // and passes over without a word under Ruby's: `\o{..}`
+                    // anywhere, `\Q` outside a character class.
+                    Some(b'o') => None,
+                    Some(b'Q') if !in_class => None,
+                    // Otherwise it warns of an escaped ASCII letter only.
+                    Some(&c) if pattern[start] == b'\\' && c.is_ascii_alphabetic() => {
+                        Some(format!("Unknown escape \\{} is ignored", c as char))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             NK_WARN_LITERAL_HYPHEN_IN_CHAR_CLASS
             | NK_WARN_LITERAL_HYPHEN_AT_BEGINNING_OF_CHAR_CLASS
             | NK_WARN_LITERAL_HYPHEN_AT_END_OF_CHAR_CLASS => {

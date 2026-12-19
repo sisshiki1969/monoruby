@@ -1,5 +1,5 @@
 use super::*;
-use naraku_regex::{Captures, FindCaptures, OnigmoEncoding, Regex};
+use naraku_regex::{Captures, OnigmoEncoding, Regex};
 use crate::fork::{ForkGuard, ForkableRwLock};
 use std::sync::Arc;
 
@@ -2179,11 +2179,6 @@ impl RegexpInner {
                 single_byte_class_of(self.regex.engine.as_bytes(), self.regex.engine.option())
             })
             .as_ref()
-    }
-
-    pub fn captures_iter<'a>(&self, given: &'a str) -> FindCaptures<'_, 'a> {
-        // One probe for the whole walk: the iteration is O(len) anyway.
-        self.engine_for(given, Some(given.is_ascii())).captures_iter(given)
     }
 
     /// The `OnigmoEncoding` for a subject of Ruby encoding `enc`, or
