@@ -2614,7 +2614,7 @@ fn build_marshal_regexp(bytes: &[u8], opt_byte: u32, encoding: Encoding) -> Resu
     let inner = RegexpInner::with_option_kcode_source(
         src,
         opt_byte,
-        onigmo_regex::OnigmoEncoding::UTF8,
+        naraku_regex::OnigmoEncoding::UTF8,
         None,
         Some(encoding),
         Some(bytes.to_vec()),

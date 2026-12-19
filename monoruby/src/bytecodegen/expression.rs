@@ -2239,13 +2239,13 @@ impl<'a> BytecodeGen<'a> {
         // this operand off and hands the bits to the regexp builder.
         let mut opt: i64 = 0;
         if option.contains('i') {
-            opt |= onigmo_regex::ONIG_OPTION_IGNORECASE as i64;
+            opt |= naraku_regex::ONIG_OPTION_IGNORECASE as i64;
         }
         if option.contains('x') {
-            opt |= onigmo_regex::ONIG_OPTION_EXTEND as i64;
+            opt |= naraku_regex::ONIG_OPTION_EXTEND as i64;
         }
         if option.contains('m') {
-            opt |= onigmo_regex::ONIG_OPTION_MULTILINE as i64;
+            opt |= naraku_regex::ONIG_OPTION_MULTILINE as i64;
         }
         // Encoding selector honours "last wins" (`regexp_encoding_bits`).
         let enc_bits = regexp_encoding_bits(&option);
@@ -2382,15 +2382,15 @@ impl<'a> BytecodeGen<'a> {
         // `Regexp#fixed_encoding?`. The encoding selector honours
         // "last wins" (`regexp_encoding_bits`); `i`/`m`/`x` are order-
         // independent flags.
-        let mut opt = onigmo_regex::ONIG_OPTION_NONE;
+        let mut opt = naraku_regex::ONIG_OPTION_NONE;
         if option.contains('i') {
-            opt |= onigmo_regex::ONIG_OPTION_IGNORECASE;
+            opt |= naraku_regex::ONIG_OPTION_IGNORECASE;
         }
         if option.contains('x') {
-            opt |= onigmo_regex::ONIG_OPTION_EXTEND;
+            opt |= naraku_regex::ONIG_OPTION_EXTEND;
         }
         if option.contains('m') {
-            opt |= onigmo_regex::ONIG_OPTION_MULTILINE;
+            opt |= naraku_regex::ONIG_OPTION_MULTILINE;
         }
         opt |= enc_bits;
         let kcode = if enc_bits & RegexpInner::KCODE_MASK != 0 {

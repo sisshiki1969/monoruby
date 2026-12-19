@@ -193,7 +193,7 @@ impl MatchDataInner {
     /// snapshot is a CoW substring of the whole subject, so the
     /// stored bytes and encoding are the subject's own (no lossy
     /// UTF-8 round-trip).
-    pub fn from_captures_bytes(captures: &onigmo_regex::CapturesBytes, heystack: Value) -> Self {
+    pub fn from_captures_bytes(captures: &naraku_regex::CapturesBytes, heystack: Value) -> Self {
         let len = heystack.as_rstring_inner().as_bytes().len();
         assert!(
             len < u32::MAX as usize,

@@ -1,0 +1,352 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#
+# Writes THIRD_PARTY_NOTICES.md: the licenses of the third-party software a
+# monoruby build carries, for the binary distributions (`bin/dist`, the
+# release-binaries workflow) to ship next to the binaries.
+#
+#   bin/third-party-notices            # rewrite THIRD_PARTY_NOTICES.md
+#   bin/third-party-notices -o PATH    # write it to PATH instead
+#   bin/third-party-notices --check    # exit 1 if THIRD_PARTY_NOTICES.md is stale
+#
+# Two parts:
+#
+# - COMPONENTS: what is vendored in this repository or built from sources
+#   the build fetches outside Cargo's dependency graph (naraku, CRuby's
+#   standard library and C extensions, libyaml, libxml2, …). Each names the
+#   license files it reprints; texts the repository did not carry are kept
+#   under licenses/. Update this list when vendoring something new.
+# - The Rust crates linked into the binaries and the extensions, taken from
+#   `cargo metadata`: everything reachable through normal dependencies from
+#   the `monoruby` crate and the extension crates, on the platforms the
+#   release builds for, less the workspace's own crates and proc-macros
+#   (which run at build time only). Each crate's own LICENSE / COPYING /
+#   NOTICE files are reprinted, identical texts once. The registry sources
+#   must be present, as they are after any build.
+#
+# It runs on CRuby or on monoruby itself, and needs `cargo` on PATH.
+
+require "json"
+require "digest"
+
+ROOT = File.expand_path("..", __dir__)
+OUT_DEFAULT = File.join(ROOT, "THIRD_PARTY_NOTICES.md")
+
+# The crates whose dependency graphs are shipped: the interpreter and the
+# extensions it installs (artifact dependencies, so not normal ones of
+# `monoruby`).
+ROOT_CRATES = %w[monoruby sqlite3_native zstd_native nokogiri_native markly_native bcrypt_native].freeze
+
+# The platforms the release builds for (release-binaries.yml, bin/dist).
+PLATFORMS = %w[
+  x86_64-unknown-linux-gnu
+  aarch64-unknown-linux-gnu
+  aarch64-apple-darwin
+  x86_64-apple-darwin
+].freeze
+
+# Workspace crates that are a fork of someone else's code, listed with the
+# crates although they live in the repository.
+FORKED_LOCAL_CRATES = %w[hashbrown].freeze
+
+# Crates with no license file of their own: a file in the repository with
+# the same project's license, or the generic text of the license they name.
+CRATE_FALLBACK = {
+  "ruby-prism" => ["monoruby/gem/prism/LICENSE.md"],
+  "ruby-prism-sys" => ["monoruby/gem/prism/LICENSE.md"],
+  "fxhash" => ["LICENSE-APACHE"],
+  "libffi" => ["LICENSE-APACHE"],
+  "libffi-sys" => ["LICENSE-APACHE"],
+}.freeze
+
+# Crates that compile C sources they carry: the license files of those
+# sources, by path inside the crate. A proc returns the list from the
+# crate's resolved features.
+CRATE_BUNDLED = {
+  "libz-sys" => ->(_f) { ["src/zlib/LICENSE"] },
+  # Bundled on Linux and x86-64 macOS; Homebrew's on aarch64 macOS.
+  "libffi-sys" => ->(_f) { ["libffi/LICENSE"] },
+  "zstd-sys" => ->(_f) { ["zstd/LICENSE"] },
+  "libmimalloc-sys" => ->(f) { [f.include?("v3") ? "c_src/mimalloc/v3/LICENSE" : "c_src/mimalloc/v2/LICENSE"] },
+}.freeze
+
+# Crates without a license field, written by monoruby's author.
+SAME_AUTHOR_CRATES = %w[monoasm monoasm_macro].freeze
+
+LICENSE_FILE = /\A(licen[cs]e|copying|notice|copyright|unlicense)/i
+
+def naraku_commit
+  head = File.join(ROOT, "naraku_regex/naraku/.git")
+  return nil unless File.exist?(head)
+  out = IO.popen(["git", "-C", File.join(ROOT, "naraku_regex/naraku"), "rev-parse", "HEAD"], err: File::NULL, &:read)
+  out.strip.empty? ? nil : out.strip[0, 12]
+rescue SystemCallError
+  nil
+end
+
+Component = Struct.new(:name, :license, :what, :files, :note, keyword_init: true)
+
+def components
+  naraku = naraku_commit
+  [
+    Component.new(
+      name: "naraku#{naraku ? " (commit #{naraku})" : ""}",
+      license: "BSD-2-Clause, with third-party data listed in its COPYRIGHT",
+      what: "The regular-expression engine, compiled into the monoruby binary " \
+            "(git submodule naraku_regex/naraku, https://github.com/makenowjust/naraku). " \
+            "Its Onigmo-compatible header is installed as include/ruby/onigmo.h.",
+      files: %w[naraku_regex/naraku/LICENSE naraku_regex/naraku/COPYRIGHT],
+    ),
+    Component.new(
+      name: "Ruby (CRuby) 4.0.9",
+      license: "Ruby or BSD-2-Clause; see LEGAL for the files under other terms",
+      what: "The standard library and default gems (lib/, default_gems/); the C extensions " \
+            "date, digest, etc, openssl, socket, stringio and zlib built against the C API " \
+            "layer (ext/); st.c (public domain) and parts of the C API headers (include/, capi/).",
+      files: %w[licenses/ruby/COPYING licenses/ruby/BSDL licenses/ruby/LEGAL],
+    ),
+    Component.new(
+      name: "bigdecimal gem 4.0.1",
+      license: "Ruby or BSD-2-Clause",
+      what: "ext/bigdecimal and its Ruby half (lib/bigdecimal*).",
+      files: %w[monoruby_capi/ext/bigdecimal/LICENSE],
+    ),
+    Component.new(
+      name: "psych gem 5.3.1",
+      license: "MIT",
+      what: "The psych C extension (ext/psych) and its Ruby half (lib/psych*).",
+      files: %w[monoruby_capi/ext/psych/LICENSE],
+    ),
+    Component.new(
+      name: "libyaml 0.2.5",
+      license: "MIT",
+      what: "Compiled into the psych extension.",
+      files: %w[monoruby_capi/ext/psych/yaml/License],
+    ),
+    Component.new(
+      name: "json gem 2.18.0",
+      license: "Ruby or BSD-2-Clause",
+      what: "The json library's Ruby half (lib/json*); monoruby's JSON parser and generator " \
+            "are a port of the gem's parser.c and generator.c.",
+      files: %w[licenses/json/LEGAL licenses/json/COPYING licenses/json/BSDL],
+    ),
+    Component.new(
+      name: "fpconv",
+      license: "BSL-1.0",
+      what: "The float formatter of the JSON generator, ported from json's " \
+            "ext/json/ext/vendor/fpconv.c (https://github.com/night-shift/fpconv).",
+      files: %w[licenses/fpconv/LICENSE_1_0.txt],
+    ),
+    Component.new(
+      name: "prism 2.1.0",
+      license: "MIT",
+      what: "The Ruby parser (libprism, through the ruby-prism crates) and the prism gem's " \
+            "Ruby half (lib/prism*).",
+      files: %w[monoruby/gem/prism/LICENSE.md],
+    ),
+    Component.new(
+      name: "libxml2 2.13.9",
+      license: "MIT",
+      what: "Compiled into the nokogiri extension (ext/libnokogiri_native).",
+      files: %w[libxml2-src/vendor/libxml2/Copyright],
+    ),
+    Component.new(
+      name: "libxslt 1.1.43 and libexslt",
+      license: "MIT",
+      what: "Compiled into the nokogiri extension.",
+      files: %w[libxml2-src/vendor/libxslt/Copyright],
+    ),
+    Component.new(
+      name: "gumbo-parser (nokogiri's fork)",
+      license: "Apache-2.0",
+      what: "The HTML5 parser compiled into the nokogiri extension. The license text is " \
+            "the Apache License 2.0 reprinted from LICENSE-APACHE below.",
+      files: %w[libxml2-src/vendor/gumbo-parser/NOTICE.md LICENSE-APACHE],
+    ),
+    Component.new(
+      name: "nokogiri gem 1.19.7",
+      license: "MIT",
+      what: "Nokogiri's Ruby half (lib/nokogiri*) and the patches applied to libxml2.",
+      files: %w[licenses/nokogiri/LICENSE.md],
+    ),
+    Component.new(
+      name: "SQLite 3.48.0",
+      license: "Public domain",
+      what: "The SQLite amalgamation compiled into the sqlite3 extension. Its authors " \
+            "disclaim copyright to the source code.",
+      files: [],
+    ),
+    Component.new(
+      name: "sqlite3 gem 2.7.3",
+      license: "BSD-3-Clause",
+      what: "The sqlite3 gem's Ruby half (lib/sqlite3*).",
+      files: %w[monoruby/gem/sqlite3/LICENSE],
+    ),
+    Component.new(
+      name: "markly gem 0.19.0",
+      license: "MIT",
+      what: "The markly gem's API, written in Ruby after the gem (lib/markly*); its plain-text " \
+            "renderer is a port of cmark-gfm's plaintext.c (cmark-gfm's terms are those of " \
+            "the comrak crate below).",
+      files: %w[licenses/markly/license.md],
+    ),
+    Component.new(
+      name: "zstd-ruby gem 1.5.7.0",
+      license: "BSD-3-Clause",
+      what: "The gem's C extension rewritten in Ruby (lib/zstd-ruby/zstdruby.rb).",
+      files: %w[licenses/zstd-ruby/LICENSE.txt],
+    ),
+    Component.new(
+      name: "gosu gem",
+      license: "MIT",
+      what: "The gem's pure-Ruby files (lib/gosu/compat.rb, swig_patches.rb, patches.rb). " \
+            "The notice is that of gosu 1.5.0.",
+      files: %w[licenses/gosu/COPYING],
+    ),
+  ]
+end
+
+Crate = Struct.new(:name, :version, :license, :files, :note, keyword_init: true)
+
+def cargo_metadata(platform)
+  cmd = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", platform]
+  json = IO.popen(cmd, chdir: ROOT, err: File::NULL, &:read)
+  abort "bin/third-party-notices: `#{cmd.join(" ")}` failed" unless $?.success?
+  JSON.parse(json.force_encoding(Encoding::UTF_8))
+end
+
+def shipped_crates
+  found = {}
+  PLATFORMS.each do |platform|
+    meta = cargo_metadata(platform)
+    packages = meta["packages"].to_h { |p| [p["id"], p] }
+    nodes = meta["resolve"]["nodes"].to_h { |n| [n["id"], n] }
+    queue = packages.values.select { |p| p["source"].nil? && ROOT_CRATES.include?(p["name"]) }.map { |p| p["id"] }
+    seen = {}
+    until queue.empty?
+      id = queue.shift
+      next if seen[id]
+      seen[id] = true
+      # A proc-macro runs in the compiler: neither it nor what it uses is shipped.
+      next if packages[id]["targets"].any? { |t| t["kind"].include?("proc-macro") }
+      nodes[id]["deps"].each do |d|
+        queue << d["pkg"] if d["dep_kinds"].any? { |k| k["kind"].nil? }
+      end
+    end
+    seen.each_key do |id|
+      p = packages[id]
+      next if p["targets"].any? { |t| t["kind"].include?("proc-macro") }
+      next if p["source"].nil? && !FORKED_LOCAL_CRATES.include?(p["name"])
+      found[id] ||= [p, nodes[id]["features"]]
+    end
+  end
+  found.values.map { |p, features| crate_of(p, features) }.sort_by { |c| [c.name, c.version] }
+end
+
+def crate_of(p, features)
+  dir = File.dirname(p["manifest_path"])
+  files = Dir.children(dir).grep(LICENSE_FILE).sort.map { |f| File.join(dir, f) }.select { |f| File.file?(f) }
+  note = nil
+  if files.empty? && (fallback = CRATE_FALLBACK[p["name"]])
+    files = fallback.map { |f| File.join(ROOT, f) }
+    note = "carries no license file; its text below is #{fallback.join(", ")} of this repository"
+  end
+  if (bundled = CRATE_BUNDLED[p["name"]])
+    files += bundled.(features).map { |f| File.join(dir, f) }.select { |f| File.file?(f) }
+  end
+  license = p["license"]
+  if license.nil? && SAME_AUTHOR_CRATES.include?(p["name"])
+    license = "by the author of monoruby (no license field)"
+  end
+  if files.empty? && note.nil?
+    warn "bin/third-party-notices: #{p["name"]} #{p["version"]} has no license file"
+    note = "carries no license file"
+  end
+  Crate.new(name: p["name"], version: p["version"], license: license || "(none stated)", files: files, note: note)
+end
+
+def read_text(path)
+  File.read(path, encoding: "UTF-8").scrub.gsub("\r\n", "\n").rstrip
+end
+
+def fence(text)
+  ticks = "````"
+  ticks += "`" while text.include?(ticks)
+  "#{ticks}text\n#{text}\n#{ticks}"
+end
+
+def render
+  out = +""
+  out << "# Third-party notices\n\n"
+  out << "monoruby is licensed under the MIT License or the Apache License 2.0, at your option " \
+         "(LICENSE-MIT, LICENSE-APACHE). A build of monoruby, and the binary distributions, also " \
+         "contain the third-party software below, each under its own license.\n\n"
+  out << "This file is generated by `bin/third-party-notices`; do not edit it by hand.\n\n"
+  out << "- [Software vendored in the repository](#software-vendored-in-the-repository)\n"
+  out << "- [Rust crates](#rust-crates)\n"
+  out << "- [License texts of the Rust crates](#license-texts-of-the-rust-crates)\n\n"
+
+  out << "## Software vendored in the repository\n"
+  components.each do |c|
+    out << "\n### #{c.name}\n\n"
+    out << "License: #{c.license}\n\n#{c.what}\n"
+    c.files.each do |f|
+      path = File.join(ROOT, f)
+      abort "bin/third-party-notices: #{f} is missing" unless File.file?(path)
+      out << "\n#{f}:\n\n#{fence(read_text(path))}\n"
+    end
+  end
+
+  crates = shipped_crates
+  out << "\n## Rust crates\n\n"
+  out << "Linked into the monoruby binary or into the extensions it installs.\n\n"
+  out << "| Crate | Version | License |\n|---|---|---|\n"
+  crates.each do |c|
+    out << "| #{c.name} | #{c.version} | #{c.license.gsub("|", "\\|")} |\n"
+  end
+
+  # One copy of each distinct text, with the crates that carry it.
+  texts = {}
+  crates.each do |c|
+    c.files.each do |f|
+      text = read_text(f)
+      key = Digest::SHA256.hexdigest(text.gsub(/\s+/, " "))
+      (texts[key] ||= { text: text, users: [] })[:users] << "#{c.name} #{c.version} (#{File.basename(f)})"
+    end
+  end
+  out << "\n## License texts of the Rust crates\n"
+  notes = crates.select(&:note)
+  unless notes.empty?
+    out << "\n"
+    notes.each { |c| out << "- #{c.name} #{c.version} #{c.note}.\n" }
+  end
+  texts.values.sort_by { |t| t[:users].first }.each do |t|
+    out << "\n### #{t[:users].first}\n\n"
+    out << "Used by: #{t[:users].uniq.join(", ")}\n\n" if t[:users].uniq.size > 1
+    out << fence(t[:text]) << "\n"
+  end
+  out
+end
+
+if $PROGRAM_NAME == __FILE__
+  check = ARGV.delete("--check")
+  out = OUT_DEFAULT
+  if (i = ARGV.index("-o"))
+    out = ARGV[i + 1] or abort "bin/third-party-notices: -o needs a path"
+    ARGV.slice!(i, 2)
+  end
+  abort "bin/third-party-notices: unknown argument #{ARGV.first}" unless ARGV.empty?
+  text = render
+  if check
+    current = File.exist?(out) ? File.read(out, encoding: "UTF-8") : ""
+    if current == text
+      puts "#{out} is up to date"
+    else
+      warn "#{out} is stale: run bin/third-party-notices"
+      exit 1
+    end
+  else
+    File.write(out, text)
+    puts "wrote #{out}"
+  end
+end

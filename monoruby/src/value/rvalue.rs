@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use super::*;
 
 use num::BigInt;
-use onigmo_regex::Captures;
+use naraku_regex::Captures;
 use rubymap::RubyEql;
 use std::mem::ManuallyDrop;
 

@@ -445,14 +445,16 @@ oj / ruby-prof / stackprof のような `st_table` を使う gem がこれで
 
 ### 3.13 `ruby/re.h`（段階 6）
 
-strscan のように Onigmo を自分で回す拡張のための面。`ruby/onigmo.h` は
-monoruby がリンクしている `onigmo-regex` crate の `onigmo/onigmo.h`
-そのもの（Onigmo 6.2）で、`OnigRegion` / `struct re_registers` は本物の
-構造体なので `regs->beg[i]` の読み書きは CRuby と同じ。ただし crate の
-Onigmo は `RUBY` を定義せずにビルドされていて `OnigRegion` が
-`history_root` を持つ（32 バイト、CRuby は 24）ため、ヘッダの先頭で
-`USE_CAPTURE_HISTORY` を強制し、拡張がスタックに置く構造体をライブラリと
-そろえる（そろえないと `onig_region_init` がスタックを壊す）。
+strscan のように Onigmo を自分で回す拡張のための面。エンジンは naraku
+（`naraku_regex/naraku`、固定コミットのサブモジュール）で、`ruby/onigmo.h`
+は naraku の Onigmo 互換ヘッダ `include/naraku_onigmo.h`（Onigmo 6.2 の API）
+をほぼそのまま写したもの。`OnigRegion` / `struct re_registers` は本物の
+構造体なので `regs->beg[i]` の読み書きは CRuby と同じ。naraku には capture
+history が無く `OnigRegion` は `history_root` を持たない（24 バイト、CRuby と
+同じ）。`OnigEncodingType` は末尾に naraku の `naraku_encoding` ポインタを
+持ち、層は encoding のレコードをコピーする（`enc_register`）ので、
+ヘッダの構造体はライブラリのものと同じでなければならない。naraku の版を
+動かしたらこのヘッダも作り直す。
 
 拡張の `.so` は monoruby のバイナリのシンボルを解決できないので、
 `onig_search` / `onig_match` / `onig_region_*` / `onig_free` /

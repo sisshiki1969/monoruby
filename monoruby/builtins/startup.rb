@@ -187,10 +187,14 @@ end
 
 # RbConfig's UNICODE_VERSION / UNICODE_EMOJI_VERSION are the versions the
 # *regexp engine's* property tables were generated from (CRuby: Onigmo's
-# enc/unicode/<version>/). The vendored rbconfig snapshot's values stand:
-# the Onigmo monoruby bundles compiles CRuby's own tables of the pinned
-# release (`onigmo_regex::UNICODE_VERSION`, checked against the snapshot
-# by the `rbconfig_unicode_version_is_the_engines` test).
+# enc/unicode/<version>/). monoruby's engine is naraku, whose tables are
+# newer than the pinned CRuby's (Unicode 18.0 against 17.0), so its own
+# versions replace the vendored snapshot's (`Encoding::UNICODE_VERSION` is
+# `naraku_regex::UNICODE_VERSION`; Unicode numbers its emoji data after
+# itself since 11.0).
+RbConfig::CONFIG['UNICODE_VERSION'] = Encoding::UNICODE_VERSION.dup
+RbConfig::CONFIG['UNICODE_EMOJI_VERSION'] =
+  Encoding::UNICODE_VERSION[0, Encoding::UNICODE_VERSION.rindex('.')]
 
 # Everything else the vendored rbconfig.rb expanded from the snapshot's
 # prefix at load time -- `sitelibdir` / `sitearchdir` (which go into
