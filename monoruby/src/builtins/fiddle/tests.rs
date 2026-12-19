@@ -705,3 +705,40 @@ fn fiddle_function_prepared() {
             "#,
     );
 }
+
+// A pointer return is a `Fiddle::Pointer`, not an Integer, and
+// `Pointer#to_s` reads the C string it points at — what a
+// `Fiddle::Importer` user does with `extern "void* f()"`
+// (`ptr.null?`, `"#{ptr}"`).
+#[test]
+fn fiddle_function_returns_pointer() {
+    run_test_no_result_check(&format!(
+        r##"{TYPE_PRELUDE}
+            require "fiddle"
+            getenv = Fiddle::Function.new(Fiddle.___dlsym(LIBC, "getenv"), [TY_VOIDP], TY_VOIDP)
+            path = getenv.call("PATH")
+            raise "class" unless path.instance_of?(Fiddle::Pointer)
+            raise "null?" if path.null?
+            raise "to_s" unless path.to_s == ENV["PATH"]
+            raise "to_s(len)" unless path.to_s(3) == ENV["PATH"].byteslice(0, 3)
+            raise "interpolation" unless "#{{path}}" == ENV["PATH"]
+            miss = getenv.call("MONORUBY_NO_SUCH_VARIABLE")
+            raise "NULL" unless miss.instance_of?(Fiddle::Pointer) && miss.null?
+            begin
+              miss.to_s
+              raise "expected ArgumentError"
+            rescue ArgumentError
+            end
+
+            q = Fiddle::Pointer["abc\0def"]
+            raise "to_str" unless q.to_str == "abc\0def" && q.to_str(5) == "abc\0d"
+            raise "to_s stops at NUL" unless q.to_s == "abc"
+
+            # the pointer goes back in as an argument
+            strlen = Fiddle::Function.new(Fiddle.___dlsym(LIBC, "strlen"), [TY_VOIDP], TY_SIZE_T)
+            raise "round trip" unless strlen.call(path) == ENV["PATH"].bytesize
+            raise "integer return" unless strlen.call("abc").instance_of?(Integer)
+            :ok
+            "##
+    ));
+}

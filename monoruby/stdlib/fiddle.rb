@@ -341,7 +341,19 @@ module Fiddle
     def inspect
       "#<#{self.class} address=0x#{@ptr.to_s(16)}>"
     end
-    alias to_s inspect
+
+    # The C string at the address, up to its NUL (or `len` bytes), as
+    # CRuby's `Fiddle::Pointer#to_s`.
+    def to_s(len = nil)
+      return Fiddle.___read_bytes(@ptr, len) if len
+      raise ArgumentError, "NULL pointer given" if @ptr == 0
+      Fiddle.___read_string(@ptr)
+    end
+
+    # `size` bytes (or `len`) at the address, NULs included.
+    def to_str(len = nil)
+      Fiddle.___read_bytes(@ptr, len || @size)
+    end
 
     private
 
@@ -455,11 +467,14 @@ module Fiddle
         raise ArgumentError,
           "wrong number of arguments (given #{args.length}, expected #{@argument_types.length})"
       end
-      if @prepared
+      ret = if @prepared
         Fiddle.___invoke(@prepared, *args)
       else
         Fiddle.___call(@ptr, args, @argument_types, @return_type)
       end
+      # A pointer return is a Fiddle::Pointer, as in CRuby (`.null?`,
+      # `.to_s` on what `extern "void* f()"` answers).
+      @return_type == Fiddle::Types::VOIDP ? Fiddle::Pointer.new(ret) : ret
     end
 
     def arity
