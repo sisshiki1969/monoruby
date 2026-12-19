@@ -45,7 +45,27 @@ naraku の `nk_program_t` を包む `Matcher` を持つ。`nk_pattern_new` で�
 | `is_match_from` | `nk_search_exists` | 持たない |
 
 `Region` は naraku のレイアウト（`[beg0, end0, beg1, end1, ...]`、未設定は
-`usize::MAX`）の `Vec<usize>`。`Regexp.timeout` は naraku の割り込み点
+`usize::MAX`）の `SmallVec<[usize; 8]>`（グループ 3 つまではヒープを使わない）。
+MatchData は `Region::raw()` から一度に組み立てる。
+
+**エンジンを通さない照合（`ByteRun`）。** naraku の 1 回の探索は subject を
+読む前にプリフィルタ・DFA・捕獲用 VM の準備で数百命令かかり、`gsub(/\s+/, " ")`、
+`split(/,/)`、`scan(/\w+/)` のように短い一致が多いとそれが大半を占める。
+パターンが ASCII 1 バイトのクラス 1 つ（選択 `a|b`、ブラケット、`\d` `\w`
+`\s` `\h` とその否定、`i` は ASCII の大小を畳む。否定ブラケットでは畳んで
+から否定する）か、その後ろに `+` が 1 つだけのものなら、コンパイル時に
+`naraku_regex::ByteRun` に分類し、`run` / `is_match_from` /
+`run_without_region` は読んだバイトが ASCII の間は表引きで照合する。
+一致の前、または `+` の連続の直後に非 ASCII バイトが来たら、探索開始位置から
+エンジンに任せる（`\w` は全文字体系の文字、否定クラスは非 ASCII 文字すべて、
+`/k/i` はケルビン記号にも一致するので、ASCII 外の判断は常にエンジン）。
+ASCII 互換エンコーディングに限る。クラスが 1 バイトだけで、エンコーディングが
+ASCII バイトを他の文字の一部に使わない（UTF-8、EUC 系、CESU-8、1 バイト系）
+なら `memchr` で探し、非 ASCII でもエンジンに戻らない（Shift_JIS・Big5・GBK
+などは後続バイトが ASCII 域に入るので対象外）。`gsub` + Hash の 1 バイト
+クラス表引き（§3）も同じ分類を使う。
+
+`Regexp.timeout` は naraku の割り込み点
 （`interrupt_check`）でスレッドローカルの締め切りを見る。
 
 Onigmo 時代は 7-bit の subject に US-ASCII で 2 本目のコンパイルを使って
@@ -466,7 +486,7 @@ Rust 側の `String#__strscan_match`:
 | `$~` の格納 | MFP の `vm_svar` | 同じ設計を意図的に写す: LEP の `LFP_SVAR`、遅延確保の `[$~, $_]`、ブロック / lambda が `outer` を辿る。追加で `is_internal_builtin`（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い） |
 | `Regexp#match?` の `MatchData` 回避 | あり（`rb_reg_match_p`） | あり（`match_pred`）。CRuby より広く `Array#grep` / `Enumerable#grep` も使う |
 | `MatchData` オブジェクトの再利用 | `rb_reg_search0` が backref スロットの busy でない `MatchData` を再利用 | **常に新規確保**。40 バイトのペイロード、`SmallVec<[Span; 2]>` の inline 容量、コピー無しの CoW haystack スナップショットで緩和 |
-| `onig_region` の再利用 | 照合ごとに再利用 | `captures_from_pos` は照合ごとに `Region`（`Vec<usize>`）を確保。再利用は StringScanner のプリミティブ（スレッドローカル `Region`）**のみ**。naraku の照合状態はパターンごとに 1 つを使い回す |
+| `onig_region` の再利用 | 照合ごとに再利用 | `captures_from_pos` は照合ごとに `Region`（`SmallVec`、グループ 3 つまではスタック上）を作る。再利用は StringScanner のプリミティブ（スレッドローカル `Region`）**のみ**。naraku の照合状態はパターンごとに 1 つを使い回す |
 | リテラル接頭辞の最適探索 / `ONIG_OPTION_FIND_NOT_EMPTY` | 使う | 使わない。代わりに `scan` / `replace_repeat` / `replace_all_block_inner` / `scan_block_loop` で**手動走査**（クレートの `captures_iter` は CRuby が yield するはずのゼロ幅一致を落とすため） |
 | `Regexp.timeout` | 強制（ReDoS 中断） | 同じ。naraku の割り込み点（`interrupt_check`）がスレッドローカルの deadline を見て、`Regexp::TimeoutError` を上げる |
 | 照合の線形時間保証（match cache） | あり（3.2 以降）。`onig_check_linear_time` が分類 | naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も `Regexp.linear_time?` が true） |

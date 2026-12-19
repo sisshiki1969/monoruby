@@ -65,6 +65,11 @@ impl<'h> Captures<'h> {
         self.region.len()
     }
 
+    /// The groups as the matching wrote them.
+    pub fn region(&self) -> &Region {
+        &self.region
+    }
+
     /// Returns an iterator over all capture groups. This includes both
     /// matching and non-matching groups.
     ///
@@ -197,6 +202,11 @@ impl<'h> CapturesBytes<'h> {
     /// Number of capture groups (including the group-0 whole match).
     pub fn len(&self) -> usize {
         self.region.len()
+    }
+
+    /// The groups as the matching wrote them.
+    pub fn region(&self) -> &Region {
+        &self.region
     }
 
     /// Whole haystack this match refers into.
