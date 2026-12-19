@@ -49,6 +49,9 @@ opcodes! {
     FrozenLiteral = 6,
     Literal = 7,
     StringFreeze = 8,
+    /// `Coverage`: add one to the counter whose address is the second
+    /// word (`crate::coverage`).
+    Cover = 9,
     LoadConst = 10,
     StoreConst = 11,
     /// Optimizable conditional branch (fused with a preceding compare):

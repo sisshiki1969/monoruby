@@ -346,6 +346,7 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
     matches!(
         inst,
         AsmInst::BcIndex(_)
+            | AsmInst::Cover(..)
             | AsmInst::RegToStack(..)
             | AsmInst::StackToReg(..)
             | AsmInst::LitToReg(..)
@@ -3195,6 +3196,11 @@ pub(super) enum AsmInst {
     /// else. See the "Loops" section of `compile/frameless_call.rs`.
     ///
     PollExit(AsmDeopt),
+    ///
+    /// `Coverage`: add one to the counter at this address
+    /// (`crate::coverage`). Uses rax / x9, x10 and the flags only.
+    ///
+    Cover(usize),
     ///
     /// Check stack overflow.
     ///

@@ -2641,6 +2641,10 @@ pub(super) fn define_method_in(
             original_name,
         )?;
         vm.add_singleton_method(globals, class_id, name, func_id, Visibility::Public)?;
+        // `Coverage` reports a method under its original name.
+        globals.store.coverage.method_defined(func_id, class_id, original_name);
+        let singleton = globals.store.get_metaclass(class_id).id();
+        globals.store.coverage.method_defined(func_id, singleton, original_name);
     } else {
         vm.add_method_with_original(
             globals,
@@ -2650,6 +2654,7 @@ pub(super) fn define_method_in(
             visibility,
             original_name,
         )?;
+        globals.store.coverage.method_defined(func_id, class_id, original_name);
     }
     // For proc-based define_method: also decorate the block iseq's
     // FuncInfo with the installed name and owner so `find_super`
@@ -4681,6 +4686,9 @@ fn module_function(
             .map_err(|_| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?
             .0;
         vm.add_singleton_method(globals, class_id, name, func_id, Visibility::Public)?;
+        let singleton = globals.store.get_metaclass(class_id).id();
+        let original = globals.store[func_id].name().unwrap_or(name);
+        globals.store.coverage.method_defined(func_id, singleton, original);
     }
     // CRuby return value: the single argument as-is when exactly one name
     // was passed, otherwise the original argument array (preserving the

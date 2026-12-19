@@ -3477,7 +3477,10 @@ pub(super) extern "C" fn singleton_define_method(
     }
     let class_id = singleton.as_class_id();
     match vm.add_public_method(globals, class_id, name, func) {
-        Ok(_) => Some(Value::nil()),
+        Ok(_) => {
+            globals.store.coverage.method_defined(func, class_id, name);
+            Some(Value::nil())
+        }
         Err(err) => {
             vm.set_error(err);
             None

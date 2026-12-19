@@ -57,11 +57,19 @@ impl Codegen {
                 }
             }
             FuncKind::Proc(proc) => {
+                let cover = globals.store.coverage.bmethod_addr(fid);
                 //self.vm_execute_gc();
                 let outer_ptr = match proc.outer_lfp() {
                     Some(outer) => outer.as_ptr() as usize,
                     None => 0,
                 };
+                // `Coverage`: the call of a covered `define_method` method.
+                if let Some(addr) = cover {
+                    monoasm! { &mut self.jit,
+                        movq rax, (addr);
+                        addq [rax], 1;
+                    }
+                }
                 monoasm! { &mut self.jit,
                     movl rdx, (proc.func_id().get());
                     movq rax, (outer_ptr);

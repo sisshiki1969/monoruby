@@ -2061,7 +2061,14 @@ impl Globals {
         ) {
             Ok(result) => {
                 let fid =
-                    bytecodegen::bytecode_compile_eval(self, result, outer, Loc::default(), None)?;
+                    bytecodegen::bytecode_compile_eval(
+                    self,
+                    result,
+                    outer,
+                    Loc::default(),
+                    None,
+                    crate::coverage::UnitKind::Eval,
+                )?;
                 if let Some(class_id) = receiver_class {
                     // The receiver is pushed *onto* the eval site's own
                     // nesting, not in place of it: CRuby resolves a
@@ -2165,8 +2172,21 @@ impl Globals {
         ) {
             Ok(res) => {
                 let data_offset = res.data_offset;
-                let res =
-                    bytecodegen::bytecode_compile_eval(self, res, outer, Loc::default(), None);
+                // The main script runs as an eval of the top-level binding,
+                // but is covered as the file it is.
+                let kind = if main_style {
+                    crate::coverage::UnitKind::Script
+                } else {
+                    crate::coverage::UnitKind::Eval
+                };
+                let res = bytecodegen::bytecode_compile_eval(
+                    self,
+                    res,
+                    outer,
+                    Loc::default(),
+                    None,
+                    kind,
+                );
                 #[cfg(feature = "emit-bc")]
                 self.dump_bc();
                 res.map(|fid| (fid, data_offset))

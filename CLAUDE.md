@@ -27,12 +27,14 @@ monoruby/                   # Workspace root
 │   │   │   ├── prism_backend/   # pragmas (magic comments), diagnostics (parse-time
 │   │   │   │                    #   warnings), lower (`Lowerer`) + lower/{node,literal,
 │   │   │   │                    #   control,variable,call,pattern,def}
-│   │   │   └── trace_lines.rs   # Where TracePoint's `:line` goes (prism's newline
-│   │   │                        #   flag), parsed again only when lines are traced
+│   │   │   └── trace_lines.rs   # Where TracePoint's `:line` and `Coverage`'s lines go
+│   │   │                        #   (prism's newline flag), parsed again only then
 │   │   ├── ast/            # monoruby AST (node, lvar_collector, source_info, error,
 │   │   │                   #   deferred: the prism tree kept alive + unlowered def bodies)
 │   │   ├── alloc.rs        # Custom GC allocator (mark-and-sweep)
 │   │   ├── poll_flag.rs    # Safepoint poll word (GC/preempt/signal byte lanes)
+│   │   ├── coverage.rs     # `Coverage`'s counters: bodies compiled while it is set up
+│   │   │                   #   carry `Cover` instructions (doc/coverage.md)
 │   │   ├── environ.rs      # Process environment: `environ` / getenv(3) read as bytes
 │   │   │                   #   under one lock (ENV, spawn); ENV keeps no copy
 │   │   ├── id_table.rs     # Interned identifier table (IdentId)

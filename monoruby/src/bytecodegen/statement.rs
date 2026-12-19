@@ -687,6 +687,9 @@ impl<'a> BytecodeGen<'a> {
             // via `defer_unwind` / `EnsureEnd`).
             let no_match_pos = self.new_label();
             self.apply_label(no_match_pos);
+            // The exception-path copy of the `ensure` body, with the
+            // re-raise (`ISeqInfo::detached`).
+            let detached_start = self.ir.len();
             // no rescue branch was matched.
             if let Some(deref!(ensure)) = &ensure {
                 // Keep `err_reg` reserved while emitting the `ensure` body: the
@@ -717,6 +720,9 @@ impl<'a> BytecodeGen<'a> {
             // `:return` reports for it.
             let reraise = ensure.as_ref().map_or(Loc::default(), |e| last_loc(e));
             self.emit(BytecodeInst::Raise(err_reg), reraise);
+            if ensure.is_some() {
+                self.detached.push((detached_start, self.ir.len()));
+            }
 
             self.exception_table.push(ExceptionEntry {
                 region_id,
@@ -771,10 +777,14 @@ impl<'a> BytecodeGen<'a> {
                 // emitted.
                 let region_body = self.ensure.last_mut().unwrap().0.take();
                 self.rescue_depth += 1;
+                let start = self.ir.len();
                 self.gen_expr(ensure.clone(), UseMode2::NotUse)?;
                 self.rescue_depth -= 1;
                 self.ensure.last_mut().unwrap().0 = region_body;
                 self.emit(BytecodeInst::Raise(err_reg), last_loc(ensure));
+                // The exception-path copy, with its re-raise
+                // (`ISeqInfo::detached`).
+                self.detached.push((start, self.ir.len()));
                 self.pop();
 
                 self.exception_table.push(ExceptionEntry {

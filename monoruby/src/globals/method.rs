@@ -428,6 +428,8 @@ impl Globals {
 
     pub(crate) fn define_proc_method(&mut self, proc: Proc) -> FuncId {
         let func_id = self.store.new_proc_method(proc);
+        // Before the wrapper: it counts the call when the block is covered.
+        self.store.coverage.bmethod_counter(func_id, proc.func_id());
         self.gen_wrapper(func_id);
         func_id
     }

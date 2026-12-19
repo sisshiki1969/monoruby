@@ -184,6 +184,7 @@ impl Codegen {
                 let base = frame.base_stack_offset;
                 self.emit_check_stack(write_back, &error, base);
             }
+            AsmInst::Cover(addr) => self.emit_cover(addr),
             // A frameless loop head: leave when a poll is due.
             AsmInst::PollExit(deopt) => {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Static("poll due in a frameless loop"));

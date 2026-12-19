@@ -51,6 +51,7 @@ mod builtins;
 mod bytecode;
 mod bytecodegen;
 mod codegen;
+mod coverage;
 mod environ;
 mod executor;
 mod ext;

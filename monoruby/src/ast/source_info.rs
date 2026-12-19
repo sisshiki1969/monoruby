@@ -126,6 +126,9 @@ pub struct SourceInfo {
     /// `builtins/tracepoint.rb`, whose `enable` / `disable` are C
     /// functions in CRuby.
     pub untraced: bool,
+    /// The source did not end in a newline and one was added (so its
+    /// last line is not one `Coverage` counts, as in CRuby).
+    pub newline_added: bool,
     /// The encoding of the path String CRuby keeps for this source, which
     /// every backtrace line read from it is built in (#2090): the locale
     /// encoding for a file named on the command line, `-e`, or reached
@@ -153,7 +156,8 @@ impl Default for SourceInfo {
 impl SourceInfo {
     pub fn new(path: impl Into<PathBuf>, code: impl Into<String>) -> Self {
         let mut code = code.into();
-        if !code.ends_with('\n') {
+        let newline_added = !code.ends_with('\n');
+        if newline_added {
             code.push('\n');
         }
         SourceInfo {
@@ -166,6 +170,7 @@ impl SourceInfo {
             frozen_string_literal: None,
             hidden_ivars: false,
             untraced: false,
+            newline_added,
             path_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
             realpath_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
         }
@@ -183,7 +188,8 @@ impl SourceInfo {
         line_offset: i64,
     ) -> Self {
         let mut code = code.into();
-        if !code.ends_with('\n') {
+        let newline_added = !code.ends_with('\n');
+        if newline_added {
             code.push('\n');
         }
         SourceInfo {
@@ -196,6 +202,7 @@ impl SourceInfo {
             frozen_string_literal: None,
             hidden_ivars: false,
             untraced: false,
+            newline_added,
             path_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
             realpath_encoding: std::cell::Cell::new(crate::value::Encoding::UTF8),
         }
@@ -255,6 +262,15 @@ impl SourceInfo {
             return self.line_tops.newlines() as i64 + self.line_offset;
         }
         self.line_tops.line_no(loc.0) as i64 + self.line_offset
+    }
+
+    /// The line (as [`Self::get_line`]) and the column, in bytes from
+    /// the start of its line, of the byte at *pos*.
+    pub fn line_column(&self, pos: usize) -> (i64, usize) {
+        let pos = pos.min(self.code.len());
+        let line_no = self.line_tops.line_no(pos);
+        let top = self.line_tops.0[line_no.saturating_sub(1)];
+        (line_no as i64 + self.line_offset, pos - top)
     }
 
     /// Get file name.

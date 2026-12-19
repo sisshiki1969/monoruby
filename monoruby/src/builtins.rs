@@ -22,6 +22,7 @@ pub(crate) mod hash;
 mod io;
 mod io_buffer;
 mod io_console;
+mod coverage;
 mod json;
 pub(crate) mod kernel;
 mod main_object;
@@ -183,6 +184,7 @@ pub(crate) fn init_builtins(globals: &mut Globals) {
     match_data::init(globals);
     set::init(globals);
     json::init(globals);
+    coverage::init(globals);
     crypt::init(globals);
     prism::init(globals);
     object_space::init(globals);

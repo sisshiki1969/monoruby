@@ -3151,6 +3151,16 @@ impl Codegen {
     /// handler. The hot path is the load and one `cbnz` to the slow path,
     /// which goes into the next side-exit island (`a64_cold_stub`). Bails
     /// (`false`) like `emit_check_stack`. Mirrors x86 `jit_execute_gc`.
+    /// `AsmInst::Cover`: add one to the counter at *addr*.
+    pub(in crate::codegen::jitgen) fn emit_cover(&mut self, addr: usize) {
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (addr as u64);
+            ldr x10, [x9];
+            add x10, x10, #(1);
+            str x10, [x9];
+        );
+    }
+
     /// `AsmInst::PollExit`: branch to *deopt* when the poll word is armed.
     pub(in crate::codegen::jitgen) fn emit_poll_exit(&mut self, deopt: &DestLabel) {
         let deopt = deopt.clone();

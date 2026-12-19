@@ -35,6 +35,19 @@ pub(crate) struct LineNode {
 }
 
 ///
+/// What an instruction is to [`SourceLines::line_sites`].
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiteOp {
+    Plain,
+    /// `LoopStart`: the first instruction of its loop.
+    LoopStart,
+    /// The `case` jump table and `LoopEnd`, which are no instruction of
+    /// CRuby's at their place.
+    Skip,
+}
+
+///
 /// The nodes of one source, outer before inner and in source order.
 ///
 #[derive(Debug, Default)]
@@ -106,6 +119,118 @@ impl SourceLines {
             node = self.parent(i);
         }
         node
+    }
+
+    ///
+    /// The `:line` sites of one body: the instructions that raise the
+    /// event, as `(index, line)`, in instruction order.
+    ///
+    /// This replays what CRuby's compiler does (`pm_compile_node`): a
+    /// flagged node that starts on another line than the last flagged
+    /// node leaves a `:line` for the next instruction emitted, and the
+    /// event reports the line of that instruction. The sourcemap says
+    /// which node every instruction was emitted for, so the nodes an
+    /// instruction is the first of are those around it that the
+    /// instruction before it was not in. A statement that compiles to
+    /// nothing (a literal or a variable nothing reads) is never entered
+    /// and raises nothing, as on CRuby. CRuby's line coverage
+    /// (`RUBY_EVENT_COVERAGE_LINE`) is put on exactly these places, so
+    /// `Coverage` counts them too.
+    ///
+    /// *ops* is every instruction of the body with its sourcemap entry.
+    /// *extent* is the first and the last byte of the body. *defined* is
+    /// whether the body is one a statement of the enclosing body defines
+    /// (`def`, `class`): that statement has the same extent as the body
+    /// and is not part of it. *detached* are the instruction ranges that
+    /// CRuby compiles as iseqs of their own (the exception-path copy of
+    /// an `ensure` body): one starts afresh, and the code after it goes
+    /// on from where the code before it was. *line* turns an offset into
+    /// a line number.
+    ///
+    pub(crate) fn line_sites(
+        &self,
+        ops: impl Iterator<Item = (SiteOp, Loc)>,
+        extent: (usize, usize),
+        defined: bool,
+        detached: &[(usize, usize)],
+        line: impl Fn(usize) -> u32,
+    ) -> Vec<(u32, u32)> {
+        let mut sites = vec![];
+        // The nodes the last instruction was in, outermost first.
+        let mut open: Vec<usize> = vec![];
+        let mut chain: Vec<usize> = vec![];
+        let mut last_line = None;
+        // The detached ranges entered, innermost last, with what to go
+        // on from after each.
+        let mut saved: Vec<(usize, Vec<usize>, Option<u32>)> = vec![];
+        for (idx, (op, loc)) in ops.enumerate() {
+            while let Some((end, ..)) = saved.last()
+                && *end <= idx
+            {
+                let (_, o, l) = saved.pop().unwrap();
+                open = o;
+                last_line = l;
+            }
+            for &(start, end) in detached {
+                if start == idx && start < end {
+                    saved.push((end, open.clone(), last_line));
+                    last_line = None;
+                }
+            }
+            // A jump is no instruction of CRuby's at this place, and the
+            // loop markers are recorded under the body of their loop.
+            if loc == Loc::default() || op == SiteOp::Skip {
+                continue;
+            }
+            let mut node = self.innermost(loc);
+            if op == SiteOp::LoopStart {
+                // The first instruction of its loop, and of nothing
+                // inside it.
+                while let Some(i) = node
+                    && !self.node(i).is_loop
+                {
+                    node = self.parent(i);
+                }
+                if node.is_none() {
+                    continue;
+                }
+            }
+            chain.clear();
+            while let Some(i) = node {
+                let n = self.node(i);
+                let (start, end) = (n.start as usize, n.end as usize);
+                // A node around this body belongs to the enclosing one.
+                let around = start <= extent.0 && extent.1 <= end;
+                if around && (defined || (start, end) != extent) {
+                    break;
+                }
+                chain.push(i);
+                node = self.parent(i);
+            }
+            chain.reverse();
+            let common = open
+                .iter()
+                .zip(chain.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            open.truncate(common);
+            let mut event = None;
+            for &i in &chain[common..] {
+                open.push(i);
+                let n = self.node(i);
+                if n.flagged {
+                    let started = line(n.start as usize);
+                    if last_line != Some(started) {
+                        last_line = Some(started);
+                        event = Some(line(n.report as usize));
+                    }
+                }
+            }
+            if let Some(line) = event {
+                sites.push((idx as u32, line));
+            }
+        }
+        sites
     }
 
     /// Whether *loc* is the extent of a `return` statement.

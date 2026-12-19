@@ -606,6 +606,8 @@ impl<'a> JitContext<'a> {
                     state.exec_gc(ir, false, pc);
                 }
             }
+            // Touches no slot and no allocated register.
+            TraceIr::Cover(addr) => ir.push(AsmInst::Cover(addr)),
             TraceIr::LoopEnd => {
                 state.flush_gp(ir);
                 state.unset_side_effect_guard();

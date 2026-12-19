@@ -38,6 +38,7 @@ impl IncomingBranches {
 
 impl<'a> BytecodeGen<'a> {
     pub(super) fn into_bytecode(mut self) -> Result<()> {
+        self.insert_coverage();
         let func_id = self.func_id;
         for (dst, (dst_sp, src)) in std::mem::take(&mut self.merge_info) {
             let dst_idx = self[dst];
@@ -106,8 +107,13 @@ impl<'a> BytecodeGen<'a> {
             .into_iter()
             .map(|(idx, loc)| (idx as u32, loc))
             .collect();
+        let detached: Vec<_> = std::mem::take(&mut self.detached)
+            .into_iter()
+            .map(|(start, end)| (start as u32, end as u32))
+            .collect();
         let info = self.iseq_mut();
         info.rescue_sites = rescue_sites;
+        info.detached = detached;
         info.set_replay_spans(spans);
         info.temp_num = temp_num;
         info.non_temp_num = non_temp_num;
@@ -315,6 +321,9 @@ impl<'a> BytecodeGen<'a> {
             BytecodeInst::LoopStart => {
                 // 14
                 Bytecode::from(enc_l(Opcode::LoopStart.u16(), 0))
+            }
+            BytecodeInst::Cover(addr) => {
+                Bytecode::from_u64(enc_wl(Opcode::Cover.u16(), 0, 0), addr as u64)
             }
             BytecodeInst::LoopEnd => {
                 // 15

@@ -1280,6 +1280,7 @@ pub(crate) struct VmHandlers {
     pub store_const: CodePtr,
     pub loop_start: CodePtr,
     pub loop_end: CodePtr,
+    pub cover: CodePtr,
     pub load_ivar: CodePtr,
     pub store_ivar: CodePtr,
     pub check_const: CodePtr,
@@ -1442,6 +1443,7 @@ impl Codegen {
         self.dispatch[Opcode::OptCondNotBr.index()] = h.condnotbr;
         self.dispatch[Opcode::LoopStart.index()] = h.loop_start;
         self.dispatch[Opcode::LoopEnd.index()] = h.loop_end;
+        self.dispatch[Opcode::Cover.index()] = h.cover;
         self.dispatch[Opcode::LoadIvar.index()] = h.load_ivar;
         self.dispatch[Opcode::StoreIvar.index()] = h.store_ivar;
         self.dispatch[Opcode::CheckConst.index()] = h.check_const;
