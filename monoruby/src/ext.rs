@@ -983,7 +983,7 @@ pub(crate) static MR_API: MrApi = MrApi {
 /// freeing one while a Regexp that produced it is collected would need
 /// a count the C side cannot keep. A process has few distinct patterns
 /// that reach a C extension.
-struct CapiRegex(*mut onigmo_regex::regex_t);
+struct CapiRegex(*mut naraku_regex::regex_t);
 // SAFETY: the pointer is only ever handed to Onigmo, which is thread
 // agnostic for a compiled pattern, and to extensions running under the
 // GVL.
@@ -991,7 +991,7 @@ unsafe impl Send for CapiRegex {}
 unsafe impl Sync for CapiRegex {}
 
 static CAPI_REGEX_CACHE: std::sync::Mutex<
-    Option<HashMap<(Vec<u8>, u32, onigmo_regex::OnigmoEncoding), CapiRegex>>,
+    Option<HashMap<(Vec<u8>, u32, naraku_regex::OnigmoEncoding), CapiRegex>>,
 > = std::sync::Mutex::new(None);
 
 /// The cached `regex_t` for `key`, compiled on first use. A thread's
@@ -999,8 +999,8 @@ static CAPI_REGEX_CACHE: std::sync::Mutex<
 /// checked against the bytes themselves (a freed Regexp's buffer can be
 /// reused), ahead of the shared table: strscan prepares its pattern on
 /// every scan, and hashing the source under the lock dominated a scan.
-fn capi_regex(key: (&[u8], u32, onigmo_regex::OnigmoEncoding)) -> Result<*mut c_void> {
-    type Recent = fxhash::FxHashMap<(usize, u32, onigmo_regex::OnigmoEncoding), (Box<[u8]>, usize)>;
+fn capi_regex(key: (&[u8], u32, naraku_regex::OnigmoEncoding)) -> Result<*mut c_void> {
+    type Recent = fxhash::FxHashMap<(usize, u32, naraku_regex::OnigmoEncoding), (Box<[u8]>, usize)>;
     thread_local! {
         static RECENT: std::cell::RefCell<Recent> = Default::default();
     }
@@ -1024,33 +1024,38 @@ fn capi_regex(key: (&[u8], u32, onigmo_regex::OnigmoEncoding)) -> Result<*mut c_
     Ok(p)
 }
 
-fn capi_regex_shared(key: (Vec<u8>, u32, onigmo_regex::OnigmoEncoding)) -> Result<*mut c_void> {
+fn capi_regex_shared(key: (Vec<u8>, u32, naraku_regex::OnigmoEncoding)) -> Result<*mut c_void> {
     let mut guard = CAPI_REGEX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(HashMap::new);
     if let Some(re) = cache.get(&key) {
         return Ok(re.0 as *mut c_void);
     }
     let (pattern, option, enc) = &key;
-    let mut raw: *mut onigmo_regex::regex_t = std::ptr::null_mut();
-    let mut einfo = std::mem::MaybeUninit::<onigmo_regex::OnigErrorInfo>::uninit();
+    let mut raw: *mut naraku_regex::regex_t = std::ptr::null_mut();
+    let mut einfo = std::mem::MaybeUninit::<naraku_regex::OnigErrorInfo>::uninit();
     // SAFETY: the pattern bytes outlive the call; `raw` and `einfo` are
     // out-parameters Onigmo fills; the syntax table is a static.
     let r = unsafe {
-        onigmo_regex::onig_new(
+        naraku_regex::onig_new(
             &mut raw,
             pattern.as_ptr(),
             pattern.as_ptr().add(pattern.len()),
             *option,
             enc.as_type(),
-            &raw const onigmo_regex::OnigSyntaxRuby,
+            &raw const naraku_regex::OnigSyntaxRuby,
             einfo.as_mut_ptr(),
         )
     };
-    if r != onigmo_regex::ONIG_NORMAL as c_int {
-        let mut buf = [0u8; onigmo_regex::ONIG_MAX_ERROR_MESSAGE_LEN as usize];
+    if r != naraku_regex::ONIG_NORMAL as c_int {
+        // The native compile of the same pattern words the error as
+        // CRuby does; naraku's Onigmo layer has its own wording.
+        if let Err(err) = naraku_regex::Regex::new_bytes_with_encoding(pattern, *option, *enc) {
+            return Err(MonorubyErr::regexerr(err.message().to_string()));
+        }
+        let mut buf = [0u8; naraku_regex::ONIG_MAX_ERROR_MESSAGE_LEN as usize];
         // SAFETY: `buf` is the length Onigmo documents for the message.
         let len = unsafe {
-            onigmo_regex::onig_error_code_to_str(buf.as_mut_ptr(), r as isize, einfo.as_mut_ptr())
+            naraku_regex::onig_error_code_to_str(buf.as_mut_ptr(), r as isize, einfo.as_mut_ptr())
         } as usize;
         let msg = String::from_utf8_lossy(&buf[..len.min(buf.len())]).into_owned();
         return Err(MonorubyErr::regexerr(msg));
@@ -1398,7 +1403,7 @@ fn keyword_given(vm: &Executor, globals: &Globals) -> Option<bool> {
 
 mod onig_shim {
     use super::*;
-    use onigmo_regex as o;
+    use naraku_regex as o;
     type Reg = *mut o::regex_t;
     type Region = *mut o::OnigRegion;
 
@@ -1491,6 +1496,18 @@ mod onig_shim {
         unsafe { o::onig_number_of_capture_histories(reg as *const o::regex_t) }
     }
     pub(super) unsafe extern "C" fn error_code_to_str(buf: *mut u8, code: isize) -> c_int {
+        // Onigmo's wording where it has one: naraku's layer says some of
+        // them its own way.
+        if let Some(text) = o::messages::onigmo_error_code_text(code) {
+            let len = text.len().min(o::ONIG_MAX_ERROR_MESSAGE_LEN as usize - 1);
+            // SAFETY: `buf` is ONIG_MAX_ERROR_MESSAGE_LEN bytes by the
+            // extension's contract.
+            unsafe {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), buf, len);
+                *buf.add(len) = 0;
+            }
+            return len as c_int;
+        }
         // SAFETY: `buf` is ONIG_MAX_ERROR_MESSAGE_LEN bytes by the
         // extension's contract; no `OnigErrorInfo` follows.
         unsafe { o::onig_error_code_to_str(buf, code) }

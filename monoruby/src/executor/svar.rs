@@ -209,7 +209,7 @@ impl Executor {
     ///
     pub(crate) fn save_capture_special_variables<'h>(
         &mut self,
-        captures: &onigmo_regex::Captures<'h>,
+        captures: &naraku_regex::Captures<'h>,
         haystack: &str,
         origin: MatchOrigin,
     ) {
@@ -280,7 +280,7 @@ impl Executor {
     /// Value whose raw bytes the byte offsets in `captures` index.
     pub(crate) fn save_capture_special_variables_bytes(
         &mut self,
-        captures: &onigmo_regex::CapturesBytes,
+        captures: &naraku_regex::CapturesBytes,
         haystack: Value,
         origin: MatchOrigin,
     ) {

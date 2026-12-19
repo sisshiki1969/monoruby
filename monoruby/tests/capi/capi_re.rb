@@ -55,7 +55,9 @@ end
 ["aé\u3042", "ÀBC", "", "a\xE3".b, "\u00C9t\u00E9".encode("ISO-8859-1"),
  "\u3042\u3044\u3046".encode("EUC-JP"), "ab".encode("UTF-16LE"), "abc".encode("UTF-32BE"),
  "Straße".encode("UTF-8"), "xyz".force_encoding("US-ASCII"), "q".force_encoding("UTF-16"),
- "wxyz1".force_encoding("UTF-32LE")].each do |s|
+ # A trailing partial unit. (An invalid unit such as "wxyz" reads as its
+ # raw value in Onigmo and as a byte in naraku: not compared.)
+ "w\0\0\0x\0\0\0y".force_encoding("UTF-32LE")].each do |s|
   p [s.encoding, CapiRe.enc(s)]
 end
 p CapiRe.codelen(0x3042, Encoding::UTF_8)

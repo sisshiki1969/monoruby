@@ -2097,7 +2097,7 @@ impl Value {
     /// subject (`Regex::captures_bytes`). `heystack` is the subject
     /// String Value whose raw bytes the capture offsets index.
     pub(crate) fn new_matchdata_bytes(
-        captures: &onigmo_regex::CapturesBytes,
+        captures: &naraku_regex::CapturesBytes,
         heystack: Value,
         regex: Regexp,
     ) -> Self {

@@ -1,23 +1,21 @@
-/// RbConfig's UNICODE_VERSION / UNICODE_EMOJI_VERSION come from the
-/// vendored rbconfig snapshot of the pinned CRuby, and name the
-/// versions of its regexp engine's Unicode tables. The Onigmo linked
-/// here must carry tables of the same versions (#2405: they were
-/// 12.1 against 4.0.9's 17.0): move them with the pin.
+/// RbConfig's UNICODE_VERSION / UNICODE_EMOJI_VERSION name the
+/// versions of the regexp engine's Unicode tables. naraku carries
+/// newer tables than the pinned CRuby's Onigmo (18.0 against 4.0.9's
+/// 17.0), so `startup.rb` puts the engine's versions over the vendored
+/// snapshot's.
 #[test]
 fn rbconfig_unicode_version_is_the_engines() {
-    let rbconfig = include_str!("../../../vendor/ruby-stdlib/x86_64-linux/rbconfig.rb");
-    let value = |key: &str| {
-        let prefix = format!("  CONFIG[\"{key}\"] = \"");
-        rbconfig
-            .lines()
-            .find_map(|l| l.strip_prefix(prefix.as_str())?.strip_suffix('"'))
-            .unwrap_or_else(|| panic!("no {key} in rbconfig.rb"))
-    };
-    assert_eq!(value("UNICODE_VERSION"), onigmo_regex::UNICODE_VERSION);
-    assert_eq!(
-        value("UNICODE_EMOJI_VERSION"),
-        onigmo_regex::UNICODE_EMOJI_VERSION
+    let v = crate::tests::run_test_no_result_check(
+        r#"[RbConfig::CONFIG["UNICODE_VERSION"], RbConfig::CONFIG["UNICODE_EMOJI_VERSION"], Encoding::UNICODE_VERSION]"#,
     );
+    let v: Vec<String> = v
+        .as_array_inner()
+        .iter()
+        .map(|s| s.as_rstring_inner().to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(naraku_regex::UNICODE_VERSION, v[0]);
+    assert_eq!(naraku_regex::UNICODE_EMOJI_VERSION, v[1]);
+    assert_eq!(naraku_regex::UNICODE_VERSION, v[2]);
 }
 
 /// Every object with a record in `Globals::encoding_of_object` is an
@@ -2750,7 +2748,7 @@ fn an_encoding_is_a_frozen_singleton() {
             r << (e.instance_variable_set(:@x, 1) rescue [$!.class, $!.message])
             r << e.instance_variables << e.instance_variable_get(:@name)
             r << Encoding.respond_to?(:new) << Encoding.respond_to?(:allocate)
-            r << [Encoding::UNICODE_VERSION, Encoding::UNICODE_VERSION.frozen?, Encoding::UNICODE_VERSION.encoding.to_s]
+            r << [Encoding::UNICODE_VERSION.size, Encoding::UNICODE_VERSION.frozen?, Encoding::UNICODE_VERSION.encoding.to_s]
             r << Encoding.instance_methods(false).sort << Encoding.singleton_methods.sort
             # A singleton class does not stop the object being an Encoding.
             r << e.singleton_class.class << Encoding.find("utf-8").equal?(e) << "x".force_encoding(e).encoding.equal?(e)
