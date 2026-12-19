@@ -236,13 +236,13 @@ fn regexp_new(
 /// caller skips a `NOENCODING` source entirely.
 fn option_letters(option: u32) -> String {
     let mut res = String::new();
-    if option & onigmo_regex::ONIG_OPTION_MULTILINE != 0 {
+    if option & naraku_regex::ONIG_OPTION_MULTILINE != 0 {
         res.push('m');
     }
-    if option & onigmo_regex::ONIG_OPTION_IGNORECASE != 0 {
+    if option & naraku_regex::ONIG_OPTION_IGNORECASE != 0 {
         res.push('i');
     }
-    if option & onigmo_regex::ONIG_OPTION_EXTEND != 0 {
+    if option & naraku_regex::ONIG_OPTION_EXTEND != 0 {
         res.push('x');
     }
     res
@@ -276,7 +276,7 @@ pub(super) fn check_regexp_source_valid(source: &RStringInner, option: u32) -> R
         match crate::value::rvalue::regexp::reg_preprocess(
             source.as_bytes(),
             source.encoding(),
-            option & onigmo_regex::ONIG_OPTION_EXTEND != 0,
+            option & naraku_regex::ONIG_OPTION_EXTEND != 0,
         ) {
             Ok(_) => return Ok(()),
             Err(msg) => msg,
@@ -350,7 +350,7 @@ fn regexp_preprocess_checked(
     if enc.is_wide() {
         return Ok(None);
     }
-    let extended = option & onigmo_regex::ONIG_OPTION_EXTEND != 0;
+    let extended = option & naraku_regex::ONIG_OPTION_EXTEND != 0;
     match crate::value::rvalue::regexp::reg_preprocess(bytes, enc, extended) {
         Ok(pre) => Ok(Some(pre)),
         Err(msg) => Err(MonorubyErr::regexerr(format!(
@@ -407,24 +407,24 @@ fn build_regexp_inner(
     }
     let option = if let Some(option) = arg1 {
         if option.is_nil() {
-            default_option.unwrap_or(onigmo_regex::ONIG_OPTION_NONE)
+            default_option.unwrap_or(naraku_regex::ONIG_OPTION_NONE)
         } else if arg0.is_regex().is_some() {
             // Flags ignored; use the source regex's options unchanged.
-            default_option.unwrap_or(onigmo_regex::ONIG_OPTION_NONE)
+            default_option.unwrap_or(naraku_regex::ONIG_OPTION_NONE)
         } else if let Some(option) = option.try_fixnum() {
             option as i32 as u32
         } else if let Some(s) = option.is_str() {
             parse_option_string(s)?
         } else if option == Value::bool(false) {
-            onigmo_regex::ONIG_OPTION_NONE
+            naraku_regex::ONIG_OPTION_NONE
         } else if option == Value::bool(true) {
-            onigmo_regex::ONIG_OPTION_IGNORECASE
+            naraku_regex::ONIG_OPTION_IGNORECASE
         } else {
             warn_unexpected_regexp_option(vm, globals, option);
-            onigmo_regex::ONIG_OPTION_IGNORECASE
+            naraku_regex::ONIG_OPTION_IGNORECASE
         }
     } else {
-        default_option.unwrap_or(onigmo_regex::ONIG_OPTION_NONE)
+        default_option.unwrap_or(naraku_regex::ONIG_OPTION_NONE)
     };
     if arg0.is_regex().is_none() {
         return regexp_inner_from_string(vm, globals, arg0, option, default_kcode);
@@ -598,11 +598,11 @@ pub(crate) fn regexp_inner_from_parts(
         None
     };
     let encoding = if option & RegexpInner::NOENCODING != 0 || binary_source {
-        onigmo_regex::OnigmoEncoding::ASCII
+        naraku_regex::OnigmoEncoding::ASCII
     } else {
         native_source
             .or(wide_source)
-            .unwrap_or(onigmo_regex::OnigmoEncoding::UTF8)
+            .unwrap_or(naraku_regex::OnigmoEncoding::UTF8)
     };
     // Pull the kcode bit out of the option mask before passing to
     // onigmo (which doesn't understand the modifier letters).
@@ -676,12 +676,12 @@ fn parse_option_string(s: &str) -> Result<u32> {
             "unknown regexp option: {s}"
         )));
     }
-    let mut opt = onigmo_regex::ONIG_OPTION_NONE;
+    let mut opt = naraku_regex::ONIG_OPTION_NONE;
     for c in s.chars() {
         match c {
-            'i' => opt |= onigmo_regex::ONIG_OPTION_IGNORECASE,
-            'm' => opt |= onigmo_regex::ONIG_OPTION_MULTILINE,
-            'x' => opt |= onigmo_regex::ONIG_OPTION_EXTEND,
+            'i' => opt |= naraku_regex::ONIG_OPTION_IGNORECASE,
+            'm' => opt |= naraku_regex::ONIG_OPTION_MULTILINE,
+            'x' => opt |= naraku_regex::ONIG_OPTION_EXTEND,
             _ => unreachable!(),
         }
     }
@@ -1167,9 +1167,9 @@ fn regexp_last_match(
 /// participate via the separately-tracked `declared_encoding` field
 /// so that, e.g., `/abc/u == /abc/n` is `false` while `// == //n`
 /// is `true` (empty source ⇒ both resolve to US-ASCII).
-const REGEXP_EQ_OPTION_MASK: u32 = onigmo_regex::ONIG_OPTION_MULTILINE
-    | onigmo_regex::ONIG_OPTION_IGNORECASE
-    | onigmo_regex::ONIG_OPTION_EXTEND;
+const REGEXP_EQ_OPTION_MASK: u32 = naraku_regex::ONIG_OPTION_MULTILINE
+    | naraku_regex::ONIG_OPTION_IGNORECASE
+    | naraku_regex::ONIG_OPTION_EXTEND;
 
 ///
 /// ### Regexp#==, Regexp#eql?
@@ -2031,7 +2031,7 @@ fn regexp_linear_time_p(
         } else if let Some(s) = o.is_str() {
             parse_option_string(s.as_ref())?
         } else if o == Value::bool(true) {
-            onigmo_regex::ONIG_OPTION_IGNORECASE
+            naraku_regex::ONIG_OPTION_IGNORECASE
         } else {
             0
         }
@@ -2206,7 +2206,7 @@ fn regexp_tilde(
 fn casefold_p(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let regex = self_.is_regex().unwrap();
-    let on = regex.option() & onigmo_regex::ONIG_OPTION_IGNORECASE != 0;
+    let on = regex.option() & naraku_regex::ONIG_OPTION_IGNORECASE != 0;
     Ok(Value::bool(on))
 }
 

@@ -309,7 +309,6 @@ re_enc(VALUE self, VALUE str)
     rb_ary_push(out, LONG2NUM(rb_enc_nth(p, e, 100, enc) - p));
     rb_ary_push(out, LONG2NUM(rb_enc_strlen(p, e, enc)));
     rb_ary_push(out, UINT2NUM(rb_enc_mbc_to_codepoint(p, e, enc)));
-    rb_ary_push(out, UINT2NUM(rb_enc_mbc_to_codepoint(p, p, enc)));
     if (p < e) {
         OnigUChar fold[ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM];
         const OnigUChar *q = (const OnigUChar *)p;

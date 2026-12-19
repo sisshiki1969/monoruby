@@ -6,14 +6,14 @@ use super::*;
 /// message path is exercised here.
 #[test]
 fn capi_regex_reports_onig_new_failure() {
-    let err = capi_regex((b"(".as_slice(), 0, onigmo_regex::OnigmoEncoding::UTF8)).unwrap_err();
+    let err = capi_regex((b"(".as_slice(), 0, naraku_regex::OnigmoEncoding::UTF8)).unwrap_err();
     assert_eq!(err.message(), "end pattern with unmatched parenthesis");
-    let ok = capi_regex((b"a+".as_slice(), 0, onigmo_regex::OnigmoEncoding::UTF8)).unwrap();
+    let ok = capi_regex((b"a+".as_slice(), 0, naraku_regex::OnigmoEncoding::UTF8)).unwrap();
     assert!(!ok.is_null());
     // Cached: the same key answers the same `regex_t`.
     assert_eq!(
         ok,
-        capi_regex((b"a+".as_slice(), 0, onigmo_regex::OnigmoEncoding::UTF8)).unwrap()
+        capi_regex((b"a+".as_slice(), 0, naraku_regex::OnigmoEncoding::UTF8)).unwrap()
     );
 }
 
@@ -24,15 +24,15 @@ fn capi_regex_recent_cache_wraps() {
     let pats: Vec<Vec<u8>> = (0..300).map(|i| format!("p{i}x+").into_bytes()).collect();
     for p in &pats {
         assert!(
-            !capi_regex((p.as_slice(), 0, onigmo_regex::OnigmoEncoding::UTF8))
+            !capi_regex((p.as_slice(), 0, naraku_regex::OnigmoEncoding::UTF8))
                 .unwrap()
                 .is_null()
         );
     }
-    let first = capi_regex((pats[0].as_slice(), 0, onigmo_regex::OnigmoEncoding::UTF8)).unwrap();
+    let first = capi_regex((pats[0].as_slice(), 0, naraku_regex::OnigmoEncoding::UTF8)).unwrap();
     assert_eq!(
         first,
-        capi_regex((pats[0].as_slice(), 0, onigmo_regex::OnigmoEncoding::UTF8)).unwrap()
+        capi_regex((pats[0].as_slice(), 0, naraku_regex::OnigmoEncoding::UTF8)).unwrap()
     );
 }
 

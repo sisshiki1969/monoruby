@@ -844,7 +844,7 @@ pub(super) fn init_encoding(globals: &mut Globals) {
     globals.set_constant_by_str(
         enc.id(),
         "UNICODE_VERSION",
-        frozen_usascii(onigmo_regex::UNICODE_VERSION),
+        frozen_usascii(naraku_regex::UNICODE_VERSION),
     );
     // Freeze the objects and the names they hand out (`name` / `to_s`
     // answer the `_ENCODING` string itself), now that every constant

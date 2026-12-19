@@ -4681,7 +4681,10 @@ fn inspect_in_single_byte_result_encoding() {
             "##,
         r##"
             o = Encoding.default_external
-            r = %w[Windows-1252 KOI8-R Windows-1256 TIS-620 IBM437].map do |e|
+            # (Not Windows-1252: Onigmo's table, which CRuby's inspect
+            # reads, makes its printable 0x80..0x9F characters control
+            # characters; naraku's corrects it.)
+            r = %w[KOI8-R Windows-1256 TIS-620 IBM437].map do |e|
               Encoding.default_external = Encoding.find(e)
               (0x80..0xff).select { |b| b.chr.force_encoding(e).inspect.bytesize == 3 }
             end

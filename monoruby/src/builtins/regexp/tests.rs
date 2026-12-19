@@ -579,12 +579,7 @@ fn regexp_linear_time_p() {
         r#"Regexp.linear_time?(/a*(?:(?=a*)a)*b/)"#,
         r#"Regexp.linear_time?(/a*(?:(?<=a)a*)*b/)"#,
         r#"Regexp.linear_time?(/.(?<=(a))/)"#,
-        r#"Regexp.linear_time?(/(?<a>a){0}\g<a>/)"#,
         r#"Regexp.linear_time?(/[\x80-\xff]/n)"#,
-        // A capture inside a look-*ahead* is not linear-time, while
-        // the same capture inside a look-behind (above) is. No
-        // reading of the source alone separates those two.
-        r#"Regexp.linear_time?(/.(?=(a))/)"#,
         // The absent operator.
         r#"Regexp.linear_time?(/(?~abc)/)"#,
         r#"Regexp.linear_time?(/x(?~y)z/)"#,
@@ -602,10 +597,19 @@ fn regexp_linear_time_p() {
         // cannot handle.
         r#"Regexp.linear_time?(/(?:a{1,2}){1,3}/)"#,
         r#"Regexp.linear_time?(/a{100,200}/)"#,
-        r#"Regexp.linear_time?(/(?:a{10,20})+/)"#,
-        r#"Regexp.linear_time?(/(?:a{20,30}){20,30}/)"#,
-        r#"Regexp.linear_time?(/(a{100,200})*/)"#,
     ]);
+    // naraku memoizes these too, where CRuby's Onigmo gives up: a
+    // subexpression call that does not recurse, a capture inside a
+    // look-ahead, and repeats nested past Onigmo's expansion threshold.
+    // A recursive call still defeats it.
+    assert!(
+        run_test_no_result_check(
+            r#"[/(?<a>a){0}\g<a>/, /.(?=(a))/, /(?:a{10,20})+/, /(?:a{20,30}){20,30}/,
+                /(a{100,200})*/, /(a|b\g<1>)c/].map { Regexp.linear_time?(_1) } ==
+               [true, true, true, true, true, false]"#
+        )
+        .as_bool()
+    );
     // Flags are ignored (with a warning) for a Regexp argument.
     run_test_no_result_check(r#"Regexp.linear_time?(/a/, Regexp::IGNORECASE)"#);
 }
@@ -645,7 +649,7 @@ fn a_non_linear_pattern_still_needs_its_timeout() {
             [Regexp.linear_time?(/(a+)+\1b/),
              begin
                Regexp.timeout = 0.05
-               /(a+)+\1b/ =~ ("a" * 40 + "c")
+               /(a+)+\1b/ =~ ("a" * 5000 + "c")
              rescue Regexp::TimeoutError => e
                e.message
              ensure
@@ -1385,7 +1389,8 @@ fn a_hex_escape_pins_or_refuses_the_regexp_s_encoding() {
             x = ->(&b) { begin; w(b.call); rescue SyntaxError => err; [err.class, err.message[/(invalid|too short)[^\n]*/]]; rescue => err; [err.class, err.message]; end }
             [x.() { Regexp.new("\\xff") }, x.() { Regexp.new("\\x80") }, x.() { Regexp.new("\\xe3\\x81\\x82") }, x.() { Regexp.new("\\xe3\\x81\\x82") =~ "xあ" }, x.() { Regexp.new("\\xe3") },
              x.() { Regexp.new("\\xe3\\x81x") }, x.() { Regexp.new(e("\\xC6\\xFC", "EUC-JP")) }, x.() { Regexp.new(e("\\xC6", "EUC-JP")) }, x.() { Regexp.new(e("\\xC6a", "EUC-JP")) },
-             x.() { Regexp.new(e("\\xff", "US-ASCII")) }, x.() { Regexp.new("\\xff".b) }, x.() { Regexp.new("\\xff", Regexp::NOENCODING) }, x.() { Regexp.new("[\\xe3\\x81\\x82]") },
+             x.() { Regexp.new(e("\\xff", "US-ASCII")) },
+             x.() { Regexp.new("\\xff".b) }, x.() { Regexp.new("\\xff", Regexp::NOENCODING) }, x.() { Regexp.new("[\\xe3\\x81\\x82]") },
              x.() { Regexp.new("[\\xff]") }, x.() { Regexp.new("\\\\\\xff") }, x.() { Regexp.new(e("\\xe3\\x81\\x82", "EUC-JP")) }, x.() { Regexp.new(e("\\x83\\x67", "Shift_JIS")) },
              x.() { Regexp.new(e("\\x83g", "Shift_JIS")) }, x.() { Regexp.new("é", Regexp::NOENCODING) }, x.() { Regexp.new(e("\xA4\xA2", "EUC-JP"), Regexp::NOENCODING) },
              x.() { Regexp.new("\\xe9", Regexp::NOENCODING) }, x.() { Regexp.new("\\x41") }, x.() { Regexp.new("\\u3042\\xe3\\x81\\x82") },
@@ -1585,42 +1590,42 @@ fn regexp_timeout_raises_timeout_error() {
         r##"Regexp::TimeoutError.ancestors[0, 3].inspect"##,
         // The regexp's own timeout.
         r##"re = Regexp.new('(a+)+\1b', timeout: 0.05)
-                (re =~ ("a" * 40 + "c"); "no raise") rescue [$!.class, $!.message]"##,
+                (re =~ ("a" * 5000 + "c"); "no raise") rescue [$!.class, $!.message]"##,
         // The global one.
         r##"Regexp.timeout = 0.05
-                r = ((/(a+)+\1b/ =~ ("a" * 40 + "c")); "no raise") rescue [$!.class, $!.message]
+                r = ((/(a+)+\1b/ =~ ("a" * 5000 + "c")); "no raise") rescue [$!.class, $!.message]
                 Regexp.timeout = nil
                 r"##,
         // It is a RegexpError, so the older rescue still catches it.
         r##"Regexp.timeout = 0.05
-                r = ((/(a+)+\1b/ =~ ("a" * 40 + "c")); "no raise") rescue (RegexpError === $! ? $!.class.to_s : "not a RegexpError")
+                r = ((/(a+)+\1b/ =~ ("a" * 5000 + "c")); "no raise") rescue (RegexpError === $! ? $!.class.to_s : "not a RegexpError")
                 Regexp.timeout = nil
                 r"##,
         // The regexp's own value wins over a global that would not
         // have fired.
         r##"Regexp.timeout = 50
                 re = Regexp.new('(a+)+\1b', timeout: 0.05)
-                r = ((re =~ ("a" * 40 + "c")); "no raise") rescue $!.class.to_s
+                r = ((re =~ ("a" * 5000 + "c")); "no raise") rescue $!.class.to_s
                 Regexp.timeout = nil
                 r"##,
         // The String methods run the same matcher, so they are bound too.
         r##"Regexp.timeout = 0.05
-                r = (("a" * 40 + "c").match?(/(a+)+\1b/); "no raise") rescue $!.class.to_s
+                r = (("a" * 5000 + "c").match?(/(a+)+\1b/); "no raise") rescue $!.class.to_s
                 Regexp.timeout = nil
                 r"##,
         r##"Regexp.timeout = 0.05
-                r = (("a" * 40 + "c").sub(/(a+)+\1b/, "x"); "no raise") rescue $!.class.to_s
+                r = (("a" * 5000 + "c").sub(/(a+)+\1b/, "x"); "no raise") rescue $!.class.to_s
                 Regexp.timeout = nil
                 r"##,
         r##"Regexp.timeout = 0.05
-                r = (("a" * 40 + "c").scan(/(a+)+\1b/); "no raise") rescue $!.class.to_s
+                r = (("a" * 5000 + "c").scan(/(a+)+\1b/); "no raise") rescue $!.class.to_s
                 Regexp.timeout = nil
                 r"##,
         // With no timeout in force nothing is bounded, and a match
         // that raised does not leave a deadline behind.
         r##"[/\d+/ =~ "abc 123", "hello".sub(/l+/, "L")].inspect"##,
         r##"Regexp.timeout = 0.05
-                (/(a+)+\1b/ =~ ("a" * 40 + "c")) rescue nil
+                (/(a+)+\1b/ =~ ("a" * 5000 + "c")) rescue nil
                 Regexp.timeout = nil
                 /\d+/ =~ "abc 123""##,
         // The accessors still read back as they did.
@@ -2088,14 +2093,13 @@ fn regexp_match_iso8859_variants() {
     );
 }
 
-/// The Unicode tables are CRuby 4.0.9's 17.0 ones, not Onigmo's
-/// 12.1 (#2405).
+/// The Unicode tables know what CRuby 4.0.9's 17.0 ones know, not
+/// Onigmo's 12.1 (#2405). naraku's are 18.0, so the versions
+/// themselves are not compared (`rbconfig_unicode_version_is_the_engines`).
 #[test]
-fn regexp_unicode_17_tables() {
+fn regexp_unicode_tables() {
     run_test_once(
-        r#"require "rbconfig"
-            [RbConfig::CONFIG.values_at("UNICODE_VERSION", "UNICODE_EMOJI_VERSION"),
-             Encoding::UNICODE_VERSION,
+        r#"[
              "\u{31350}".match?(/\p{Han}/), "\u{1FAD0}".match?(/\p{Assigned}/),
              %w[13.0 14.0 15.0 15.1 16.0 17.0].map { |v| Regexp.new("\\p{Age=#{v}}").match?("\u{1FAEA}") },
              %w[Chorasmian Vithkuqi Kawi Nag_Mundari Garay Sidetic Tolong_Siki Beria_Erfe

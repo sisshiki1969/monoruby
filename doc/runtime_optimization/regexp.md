@@ -14,29 +14,64 @@ String 側の表現（共有部分文字列、code range、`regex_view`）は
 
 ## 1. エンジンとコンパイル済みパターン
 
-### 1.1 `onigmo-regex` クレート
+### 1.1 `naraku_regex` クレート
 
-エンジンは CRuby と同じ Onigmo で、`onigmo-regex` クレート（git 依存）が
-束ねている。`Regex` は生の `re_pattern_buffer` ポインタ、コンパイル時の
-パターンバイト列、オプション語、`OnigmoEncoding`、コンパイル時の診断
-`Vec<String>` を持ち、`unsafe impl Send + Sync` なので、プロセス全体で 1 つの
-`Arc<Regex>` をスレッド間で共有できる。
+エンジンは naraku（makenowjust/naraku、CRuby の正規表現と互換を目指す
+エンジン）で、ワークスペースの `naraku_regex` クレートが naraku の
+ネイティブ API を束ねている。naraku の C ソースはサブモジュール
+`naraku_regex/naraku` で、API の変更に備えて **1 つのコミットに固定**して
+いる。`build.rs` が `cc` でビルドし、bindgen でバインディングを作る。
 
-構築は `Regex::new_bytes_with_encoding` の 1 本に集約され、`onig_new` を
-`OnigSyntaxRuby` で呼び、Onigmo の `onig_syntax_warn` 出力をフックで拾って
-`warnings` に溜める。
+`Regex` はパターンのバイト列、オプション語、`OnigmoEncoding`、コンパイル時の
+診断 `Vec<String>`（CRuby の文言に直したもの、`messages.rs`）、グループ名、
+naraku の `nk_program_t` を包む `Matcher` を持つ。`nk_pattern_new` で解析し、
+プログラムを作ったらパターンは捨てる（naraku のコンパイルは遅延で、
+`Regexp.linear_time?` が聞かれたときだけ全体をコンパイルする）。
 
-照合の入口は 3 つ:
+照合の状態（`nk_match_state_t`）はパターンごとに 1 つ、初回の照合で作って
+使い回す。naraku の Onigmo 互換層は C 拡張のスレッド安全のために照合ごとに
+状態を作り直し、それが 1 回あたりの主なコストだった。monoruby は GVL の
+下で照合するので、`Matcher` のスピンロック 1 つで足りる（ロックが取れない
+再入は起きない）。
 
-| 入口 | Onigmo | Region |
+照合の入口:
+
+| 入口 | naraku | Region |
 |---|---|---|
-| `captures_from_pos` | `onig_search` | **呼び出しごとに新規確保**（`onig_region_new` / `free` が 1 回ずつ） |
-| `match_at_with_region` | `onig_match`（アンカー、前方探索無し） | 呼び出し側が持つ再利用 `Region` |
-| `search_with_region` | `onig_search` | 同上 |
+| `captures_from_pos` | `nk_search` / `nk_search_in_span` | 呼び出しごとに新規 |
+| `match_at_with_region` | `nk_match_at`（アンカー） | 呼び出し側が持つ再利用 `Region` |
+| `search_with_region` | `nk_search` | 同上 |
+| `search_backward_with_region` / `rcaptures_*` | `nk_search_backward` | `String#rindex` / `#byterindex`（§3）|
+| `is_match_from` | `nk_search_exists` | 持たない |
 
-後ろ 2 つは StringScanner のために追加された（§3.6）。`Captures` は
-`Region` と haystack への `&str` を持ち、グループ参照はレジスタ配列を直接
-読むのでグループごとの確保は無い。
+`Region` は naraku のレイアウト（`[beg0, end0, beg1, end1, ...]`、未設定は
+`usize::MAX`）の `SmallVec<[usize; 8]>`（グループ 3 つまではヒープを使わない）。
+MatchData は `Region::raw()` から一度に組み立てる。
+
+**エンジンを通さない照合（`ByteRun`）。** naraku の 1 回の探索は subject を
+読む前にプリフィルタ・DFA・捕獲用 VM の準備で数百命令かかり、`gsub(/\s+/, " ")`、
+`split(/,/)`、`scan(/\w+/)` のように短い一致が多いとそれが大半を占める。
+パターンが ASCII 1 バイトのクラス 1 つ（選択 `a|b`、ブラケット、`\d` `\w`
+`\s` `\h` とその否定、`i` は ASCII の大小を畳む。否定ブラケットでは畳んで
+から否定する）か、その後ろに `+` が 1 つだけのものなら、コンパイル時に
+`naraku_regex::ByteRun` に分類し、`run` / `is_match_from` /
+`run_without_region` は読んだバイトが ASCII の間は表引きで照合する。
+一致の前、または `+` の連続の直後に非 ASCII バイトが来たら、探索開始位置から
+エンジンに任せる（`\w` は全文字体系の文字、否定クラスは非 ASCII 文字すべて、
+`/k/i` はケルビン記号にも一致するので、ASCII 外の判断は常にエンジン）。
+ASCII 互換エンコーディングに限る。クラスが 1 バイトだけで、エンコーディングが
+ASCII バイトを他の文字の一部に使わない（UTF-8、EUC 系、CESU-8、1 バイト系）
+なら `memchr` で探し、非 ASCII でもエンジンに戻らない（Shift_JIS・Big5・GBK
+などは後続バイトが ASCII 域に入るので対象外）。`gsub` + Hash の 1 バイト
+クラス表引き（§3）も同じ分類を使う。
+
+`Regexp.timeout` は naraku の割り込み点
+（`interrupt_check`）でスレッドローカルの締め切りを見る。
+
+Onigmo 時代は 7-bit の subject に US-ASCII で 2 本目のコンパイルを使って
+いた（Onigmo の UTF-8 コーデックが 7-bit データで遅かったため）。naraku の
+UTF-8 エンジンはそうではなく、2 本目のコンパイルと照合状態の方が高く
+ついたので廃止した（動的に作る Regexp で Ir −35 %）。
 
 ### 1.2 `RegexpInner`
 
@@ -399,7 +434,7 @@ Ruby 側は `stdlib/strscan.rb`。`_anchored` が `\A(?:…)` で包んだ regex
 
 Rust 側の `String#__strscan_match`:
 
-- `thread_local! STRSCAN_REGION: RefCell<onigmo_regex::Region>` — **スレッド
+- `thread_local! STRSCAN_REGION: RefCell<naraku_regex::Region>` — **スレッド
   全体で 1 つの再利用 region** なので、グループ無しのヒットは確保ゼロ。
 - String パターンはリテラルバイト列: アンカー時 `starts_with`、それ以外は
   `windows().position()` — Onigmo に入らない。
@@ -451,12 +486,14 @@ Rust 側の `String#__strscan_match`:
 | `$~` の格納 | MFP の `vm_svar` | 同じ設計を意図的に写す: LEP の `LFP_SVAR`、遅延確保の `[$~, $_]`、ブロック / lambda が `outer` を辿る。追加で `is_internal_builtin`（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い） |
 | `Regexp#match?` の `MatchData` 回避 | あり（`rb_reg_match_p`） | あり（`match_pred`）。CRuby より広く `Array#grep` / `Enumerable#grep` も使う |
 | `MatchData` オブジェクトの再利用 | `rb_reg_search0` が backref スロットの busy でない `MatchData` を再利用 | **常に新規確保**。40 バイトのペイロード、`SmallVec<[Span; 2]>` の inline 容量、コピー無しの CoW haystack スナップショットで緩和 |
-| `onig_region` の再利用 | 照合ごとに再利用 | `captures_from_pos` は照合ごとに `OnigRegion` を確保・解放。再利用は StringScanner のプリミティブ（スレッドローカル `Region`）**のみ**（`onig_region_clear` + memset で約 3.3 %） |
+| `onig_region` の再利用 | 照合ごとに再利用 | `captures_from_pos` は照合ごとに `Region`（`SmallVec`、グループ 3 つまではスタック上）を作る。再利用は StringScanner のプリミティブ（スレッドローカル `Region`）**のみ**。naraku の照合状態はパターンごとに 1 つを使い回す |
 | リテラル接頭辞の最適探索 / `ONIG_OPTION_FIND_NOT_EMPTY` | 使う | 使わない。代わりに `scan` / `replace_repeat` / `replace_all_block_inner` / `scan_block_loop` で**手動走査**（クレートの `captures_iter` は CRuby が yield するはずのゼロ幅一致を落とすため） |
-| `Regexp.timeout` | 強制（ReDoS 中断） | 同じ。`onig_set_interrupt_func` のフックが読むスレッドローカルの deadline を match ループ内で観測し、`Regexp::TimeoutError` を上げる。CRuby は `rb_reg_timeout_p` を同じ位置で呼ぶ |
-| 照合の線形時間保証（match cache） | あり（3.2 以降）。`onig_check_linear_time` が分類 | 同じ。vendored Onigmo に移植済みで、`num_fails` が `(end - str) * num_cache_opcodes` を越えてから遅延で有効化するので、線形しか戻らない照合は走査もバッファ確保もしない |
+| `Regexp.timeout` | 強制（ReDoS 中断） | 同じ。naraku の割り込み点（`interrupt_check`）がスレッドローカルの deadline を見て、`Regexp::TimeoutError` を上げる |
+| 照合の線形時間保証（match cache） | あり（3.2 以降）。`onig_check_linear_time` が分類 | naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も `Regexp.linear_time?` が true） |
 | `Regexp#==` / `#hash` | `hash` はエンコーディングフラグを無視、`==` は無視しない | 同じ非対称を写す: `==` は `REGEXP_EQ_OPTION_MASK`（m / i / x）+ `declared_encoding`、`hash` はソース + マスクのみ |
-| エラーメッセージ | Onigmo の文言 + `: /<source>/` | `pre_validate_regex` / `expand_unicode_braces` / キャッシュミスのエラー腕が CRuby の文言を手で再現 |
+| エラーメッセージ | Onigmo の文言 + `: /<source>/` | `pre_validate_regex` / `expand_unicode_braces` が CRuby の文言を手で再現し、naraku のエラー・警告コードは `naraku_regex/src/messages.rs` が Onigmo の文言に写す |
+| Onigmo のバグ | そのまま | naraku の修正に従う（`naraku_regex/naraku/docs/en/spec/onigmo_bugs/`）。例: 後読みの制限が無い、`\K` を look-around 内で拒否、Windows-1252 などの 0x80–0x9F の印字可能文字（`String#inspect` も変わる）、`(?<a+>)` のような名前を受ける |
+| Unicode の版 | 17.0 | naraku の 18.0（`Encoding::UNICODE_VERSION`、RbConfig も 18.0.0）。`String#upcase` などの大文字小文字表は従来どおり 17.0 |
 | `String#index`（String needle） | `$~` を設定しない | 同じ（issue #721）。さらにエンジンにも入らない |
 | `\k<name>` の重複名 | 最後に参加したグループ | 同じ（`get_group_members` 上で実装） |
 | `Regexp#initialize` | private、再初期化は raise | private で常に raise: frozen リテラルは `FrozenError`、それ以外は `TypeError: already initialized regexp`。埋めるのは `allocate` の placeholder 経路だけ |
@@ -467,17 +504,13 @@ Rust 側の `String#__strscan_match`:
 
 1. `REGEX_CACHE` と `NATIVE_CACHE` は上限が無く evict されない。`REGEX_CACHE`
    は構築のたびに**書き込み**ロックを取りキー `String` を確保する。
-2. `captures_from_pos` は照合ごとに `OnigRegion` を確保・解放する。再利用は
+2. `captures_from_pos` は照合ごとに `Region` を確保する。再利用は
    StringScanner だけ。
 3. `$~` の死活解析が無いので `str =~ /x/` と `case … when /x/` は結果を
    使わなくても評価ごとに `MatchData` を確保する。
-4. match cache は入れ子の `OP_REPEAT` を扱えない。小さい有界反復は
-   Onigmo が展開するので該当しないが（`/(?:a{1,2}){1,3}/` は true）、
-   展開の閾値を越える反復の入れ子 —— `/(?:a{10,20})+/`、
-   `/(a{100,200})*/` など —— は false になる。CRuby も同じ
-   （`count_num_cache_opcodes_inner` の "A nested OP_REPEAT is not yet
-   supported"）。`Regexp.linear_time?` が false を返すものを縛るには
-   `Regexp.timeout` を使う。
+4. naraku の memoization が効かないパターン（後方参照、再帰する部分式
+   呼び出し、不在演算子など）は `Regexp.linear_time?` が false を返す。
+   それを縛るには `Regexp.timeout` を使う。
 5. `Regexp#multiline?` は未実装。
 6. 非 UTF-8 レシーバに対する Regexp 付き `String#slice!`、同一エンコーディング
    の多バイト `tr` / `count` 集合は追記予定として `string.rs` に記録がある。

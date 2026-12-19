@@ -1,5 +1,5 @@
 use super::*;
-use onigmo_regex::{Captures, FindCaptures, OnigmoEncoding, Regex};
+use naraku_regex::{Captures, OnigmoEncoding, Regex};
 use crate::fork::{ForkGuard, ForkableRwLock};
 use std::sync::Arc;
 
@@ -75,10 +75,6 @@ struct RegexCache(HashMap<(String, u32, OnigmoEncoding), Arc<CachedRegex>>);
 #[derive(Debug)]
 struct CachedRegex {
     engine: Regex,
-    /// The 256-bit byte set of a pattern that is a single-byte class
-    /// (see [`RegexpInner::single_byte_class`]); `Some(None)` once
-    /// decided not to be one.
-    byte_class: std::sync::OnceLock<Option<[u64; 4]>>,
     /// The group names, one per group in group order (empty for an
     /// unnamed group), as the bytes Onigmo registered them under — in
     /// the pattern's encoding, which need not be UTF-8 (see
@@ -90,72 +86,15 @@ impl CachedRegex {
     fn new(engine: Regex) -> Self {
         Self {
             engine,
-            byte_class: std::sync::OnceLock::new(),
             names: std::sync::OnceLock::new(),
         }
     }
 
     fn names(&self) -> &[Vec<u8>] {
         self.names
-            .get_or_init(|| match self.engine.capture_names() {
-                Ok(names) => names.into_iter().map(String::into_bytes).collect(),
-                // The engine's own listing reads the names as UTF-8 and gives
-                // up on any other bytes: a Windows-31J `(?<n\x87]>…)`.
-                Err(_) => raw_capture_names(&self.engine),
-            })
-    }
-}
-
-/// The group names of `engine` as raw bytes, read from a second compile
-/// of the same pattern (the engine keeps its `regex_t` to itself), freed
-/// again before returning. An empty list if that compile fails, which
-/// it cannot for a pattern that compiled once.
-fn raw_capture_names(engine: &Regex) -> Vec<Vec<u8>> {
-    unsafe extern "C" fn collect(
-        name: *const u8,
-        name_end: *const u8,
-        ngroups: std::os::raw::c_int,
-        groups: *mut std::os::raw::c_int,
-        _: *mut onigmo_regex::regex_t,
-        arg: *mut std::ffi::c_void,
-    ) -> std::os::raw::c_int {
-        // SAFETY: Onigmo hands the name's span and its group list, valid
-        // for the call, and `arg` is the `Vec` below.
-        unsafe {
-            let names = &mut *(arg as *mut Vec<Vec<u8>>);
-            let name = std::slice::from_raw_parts(name, name_end.offset_from(name) as usize);
-            for &g in std::slice::from_raw_parts(groups, ngroups as usize) {
-                if let Some(slot) = names.get_mut(g as usize - 1) {
-                    *slot = name.to_vec();
-                }
-            }
-        }
-        0
-    }
-    let pattern = engine.as_bytes();
-    let mut raw: *mut onigmo_regex::regex_t = std::ptr::null_mut();
-    let mut einfo = std::mem::MaybeUninit::<onigmo_regex::OnigErrorInfo>::uninit();
-    // SAFETY: the pattern bytes outlive the call; `raw` and `einfo` are
-    // out-parameters Onigmo fills; the syntax table is a static. `raw`
-    // is freed below and does not escape.
-    unsafe {
-        let r = onigmo_regex::onig_new(
-            &mut raw,
-            pattern.as_ptr(),
-            pattern.as_ptr().add(pattern.len()),
-            engine.option(),
-            engine.encoding().as_type(),
-            &raw const onigmo_regex::OnigSyntaxRuby,
-            einfo.as_mut_ptr(),
-        );
-        if r != onigmo_regex::ONIG_NORMAL as std::os::raw::c_int {
-            return vec![];
-        }
-        let len = onigmo_regex::onig_number_of_captures(raw) as usize;
-        let mut names = vec![vec![]; len];
-        onigmo_regex::onig_foreach_name(raw, Some(collect), &mut names as *mut Vec<Vec<u8>> as _);
-        onigmo_regex::onig_free(raw);
-        names
+            // As bytes: a name need not be UTF-8 (a Windows-31J
+            // `(?<n\x87]>…)`).
+            .get_or_init(|| self.engine.capture_name_bytes())
     }
 }
 
@@ -225,11 +164,11 @@ pub struct RegexpInner {
     /// to keep the payload within the RValue cell.
     native: std::cell::OnceCell<Arc<Regex>>,
     native_enc: std::cell::Cell<OnigmoEncoding>,
-    /// Two lazily settled facts, packed to keep the payload within the
-    /// RValue cell. Bits 0–1: whether the US-ASCII compile of this
-    /// pattern may stand in for `regex` on a 7-bit subject (see
-    /// [`ascii_engine`](Self::ascii_engine)): 0 = not decided yet, 1 = yes
-    /// (it lives in `native`), 2 = no. Bits 2–3: whether the source can
+    /// A lazily settled fact, in a byte kept to fit the payload within
+    /// the RValue cell. Bits 0–1 are unused (they said whether a
+    /// US-ASCII compile stood in for `regex` on 7-bit subjects, which
+    /// naraku does not need; see [`engine_for`](Self::engine_for)).
+    /// Bits 2–3: whether the source can
     /// read differently in another encoding (see
     /// [`source_reads_bytes`](Self::source_reads_bytes)): 0 = not decided
     /// yet, [`Self::SRC_PLAIN`], [`Self::SRC_BYTES`].
@@ -265,7 +204,7 @@ impl PartialEq for RegexpInner {
 /// end, an internal limit); the positions computed above keep it from
 /// happening, so this is not reachable in-test.
 #[coverage(off)]
-fn search_failed(err: onigmo_regex::OnigmoError) -> MonorubyErr {
+fn search_failed(err: naraku_regex::OnigmoError) -> MonorubyErr {
     if let Some(e) = match_timed_out(&err) {
         return e;
     }
@@ -281,14 +220,14 @@ fn search_failed(err: onigmo_regex::OnigmoError) -> MonorubyErr {
 ///
 /// Every `map_err` over an engine result goes through this, so a
 /// timeout cannot be mistaken for a pattern error anywhere.
-fn match_timed_out(err: &onigmo_regex::OnigmoError) -> Option<MonorubyErr> {
+fn match_timed_out(err: &naraku_regex::OnigmoError) -> Option<MonorubyErr> {
     err.is_timeout()
         .then(|| MonorubyErr::regex_timeout_err(err.message()))
 }
 
 /// [`search_failed`] for the capture-reading paths, which word it
 /// differently but must classify a timeout the same way.
-fn capture_failed(err: onigmo_regex::OnigmoError) -> MonorubyErr {
+fn capture_failed(err: naraku_regex::OnigmoError) -> MonorubyErr {
     if let Some(e) = match_timed_out(&err) {
         return e;
     }
@@ -390,12 +329,12 @@ impl RegexpInner {
     /// interrupt hook reads — so every caller binds it to a local rather
     /// than dropping it on the spot.
     #[must_use = "the deadline only applies while the guard is alive"]
-    fn deadline(&self) -> onigmo_regex::DeadlineGuard {
+    fn deadline(&self) -> naraku_regex::DeadlineGuard {
         let nanos = match self.timeout {
             0 => REGEXP_GLOBAL_TIMEOUT.with(|t| t.get()),
             own => own,
         };
-        onigmo_regex::set_timeout(match nanos {
+        naraku_regex::set_timeout(match nanos {
             0 => None,
             n => Some(std::time::Duration::from_nanos(n)),
         })
@@ -469,13 +408,6 @@ impl RegexpInner {
         crate::builtins::check_match_encoding(store, self, subject)?;
         Ok(match Self::native_codec_for(subject) {
             Some(enc) => (&self.source, self.regex.option(), enc),
-            // A 7-bit subject is matched under US-ASCII when the pattern
-            // allows it, as `find_spans` does (`engine_for`) and as CRuby's
-            // `rb_reg_prepare_enc` does for a 7-bit string: the
-            // single-byte codec is much cheaper per character.
-            None if subject.is_ascii_only() && self.ascii_eligible() => {
-                (&self.source, self.regex.option(), OnigmoEncoding::ASCII)
-            }
             None => self.capi_engine_key(),
         })
     }
@@ -490,13 +422,13 @@ impl RegexpInner {
     pub fn option_string(&self) -> String {
         let mut res = String::new();
         let option = self.option();
-        if option & onigmo_regex::ONIG_OPTION_MULTILINE != 0 {
+        if option & naraku_regex::ONIG_OPTION_MULTILINE != 0 {
             res.push('m');
         }
-        if option & onigmo_regex::ONIG_OPTION_IGNORECASE != 0 {
+        if option & naraku_regex::ONIG_OPTION_IGNORECASE != 0 {
             res.push('i');
         }
-        if option & onigmo_regex::ONIG_OPTION_EXTEND != 0 {
+        if option & naraku_regex::ONIG_OPTION_EXTEND != 0 {
             res.push('x');
         }
         // CRuby's `Regexp#inspect` includes the `n` (NOENCODING /
@@ -652,9 +584,9 @@ fn message_source(src: &str) -> String {
 /// The flag letters `rb_enc_reg_error_desc` appends to the source it
 /// renders in an error message (`option_to_str`: `m`, `i`, `x`).
 fn option_letters(option: u32) -> &'static str {
-    let m = option & onigmo_regex::ONIG_OPTION_MULTILINE != 0;
-    let i = option & onigmo_regex::ONIG_OPTION_IGNORECASE != 0;
-    let x = option & onigmo_regex::ONIG_OPTION_EXTEND != 0;
+    let m = option & naraku_regex::ONIG_OPTION_MULTILINE != 0;
+    let i = option & naraku_regex::ONIG_OPTION_IGNORECASE != 0;
+    let x = option & naraku_regex::ONIG_OPTION_EXTEND != 0;
     match (m, i, x) {
         (false, false, false) => "",
         (true, false, false) => "m",
@@ -1785,7 +1717,7 @@ impl RegexpInner {
                     reg_preprocess(
                         &source,
                         source_encoding.unwrap_or(crate::value::Encoding::UTF8),
-                        option & onigmo_regex::ONIG_OPTION_EXTEND != 0,
+                        option & naraku_regex::ONIG_OPTION_EXTEND != 0,
                     )
                 },
                 Ok,
@@ -1872,7 +1804,33 @@ impl RegexpInner {
                 })
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                match Regex::new_with_option_and_encoding(&pattern, onigmo_option, encoding) {
+                let compiled =
+                    Regex::new_with_option_and_encoding(&pattern, onigmo_option, encoding).or_else(
+                        |err| {
+                            // An unpinned US-ASCII pattern whose byte escapes
+                            // spell no UTF-8 (`\xff`): CRuby compiles it under
+                            // the US-ASCII codec, which takes the byte as it
+                            // is, and reads it again in a non-ASCII subject's
+                            // encoding when it is matched (a UTF-8 one then
+                            // refuses it). naraku's UTF-8 refuses it here, so
+                            // the 7-bit engine stands in for the UTF-8 one.
+                            if encoding == OnigmoEncoding::UTF8
+                                && declared_encoding == crate::value::Encoding::UsAscii
+                                && !fixed_encoding
+                                && source.is_ascii()
+                            {
+                                Regex::new_with_option_and_encoding(
+                                    &pattern,
+                                    onigmo_option,
+                                    OnigmoEncoding::ASCII,
+                                )
+                                .map_err(|_| err)
+                            } else {
+                                Err(err)
+                            }
+                        },
+                    );
+                match compiled {
                     Ok(regexp) => {
                         queue_regexp_warnings(&regexp);
                         let regex = Arc::new(CachedRegex::new(regexp));
@@ -1949,7 +1907,7 @@ impl RegexpInner {
                 reg_preprocess(
                     &source,
                     source_enc,
-                    onigmo_option & onigmo_regex::ONIG_OPTION_EXTEND != 0,
+                    onigmo_option & naraku_regex::ONIG_OPTION_EXTEND != 0,
                 )
             },
             Ok,
@@ -2083,63 +2041,17 @@ impl RegexpInner {
         self.captures_from_pos(given, 0, vm, origin)
     }
 
-    /// Subjects up to this many bytes are probed for 7-bit content when
-    /// the caller has no cached code range; a longer subject takes the
-    /// UTF-8 engine unless the caller says otherwise. This bounds the
-    /// probe on repeated searches deep into one long string
-    /// (`index(re, pos)` in a loop), which would otherwise rescan the
-    /// whole string per call.
-    const ASCII_PROBE_LIMIT: usize = 2048;
-
-    /// The engine for the UTF-8-view subject `given`: the US-ASCII
-    /// compile of the pattern when the subject is 7-bit (`known_ascii`
-    /// from the caller's cached code range, else a bounded probe of
-    /// `given`), otherwise the UTF-8 one.
+    /// The engine for the UTF-8-view subject `given`: the UTF-8 one.
     ///
-    /// CRuby does the same in `rb_reg_prepare_enc`: a 7-bit pattern
-    /// whose encoding is not pinned is a US-ASCII regexp, and a 7-bit
-    /// subject is matched with it as is. Under the UTF-8 codec Onigmo
-    /// goes through `mbc_enc_len` / `onigenc_mbclen_approximate` at
-    /// every position and through Unicode case folding for `/i`; on
-    /// 7-bit data the results are identical, only slower
-    /// (`/[a-z]/i.match?(s)` took 4.5x CRuby's time). The US-ASCII
-    /// compile is the `native` slot's, shared with BINARY subjects
-    /// (`onigmo_encoding_for(Ascii8)` is `ASCII` as well).
-    fn engine_for(&self, given: &str, known_ascii: Option<bool>) -> &Regex {
-        let ascii = match known_ascii {
-            Some(ascii) => ascii,
-            None => given.len() <= Self::ASCII_PROBE_LIMIT && given.is_ascii(),
-        };
-        if ascii && let Some(re) = self.ascii_engine() {
-            re
-        } else {
-            &self.regex.engine
-        }
-    }
-
-    /// Whether the US-ASCII compile of this pattern can stand in for
-    /// the UTF-8 one on a 7-bit subject. Eligible: a 7-bit source whose
-    /// encoding is not pinned, with no `\p{…}` / `\P{…}` (CRuby pins
-    /// those to UTF-8, and Onigmo's US-ASCII codec knows only the POSIX
-    /// classes) and no `\u` (the engine pattern carries the expanded
-    /// form, not the source). Decided once per regexp; a compile
-    /// failure — anything else the US-ASCII codec rejects — settles on
-    /// "no" as well.
-    fn ascii_eligible(&self) -> bool {
-        match self.ascii_state.get() & 0b11 {
-            1 => true,
-            2 => false,
-            _ => {
-                let eligible = self.encoding == OnigmoEncoding::UTF8
-                    && !self.fixed_encoding
-                    && self.source.is_ascii()
-                    && !has_escape(&self.source, b"pPu")
-                    && self.native_regex(OnigmoEncoding::ASCII).is_ok();
-                self.ascii_state
-                    .set((self.ascii_state.get() & !0b11) | if eligible { 1 } else { 2 });
-                eligible
-            }
-        }
+    /// Under Onigmo a 7-bit subject went to a second, US-ASCII compile
+    /// of the pattern, as CRuby's `rb_reg_prepare_enc` does: Onigmo's
+    /// UTF-8 codec was several times slower per character on 7-bit data.
+    /// naraku's UTF-8 engine is not, and the second compile (and its
+    /// match state) cost more than it saved, so every UTF-8-view subject
+    /// takes the one engine. The parameters stay for the callers that
+    /// know the code range.
+    fn engine_for(&self, _given: &str, _known_ascii: Option<bool>) -> &Regex {
+        &self.regex.engine
     }
 
     const SRC_PLAIN: u8 = 0b0100;
@@ -2182,21 +2094,6 @@ impl RegexpInner {
         }
     }
 
-    /// The US-ASCII compile of this pattern, when
-    /// [`ascii_eligible`](Self::ascii_eligible).
-    fn ascii_engine(&self) -> Option<&Regex> {
-        if !self.ascii_eligible() {
-            return None;
-        }
-        // The slot holds another codec if the regexp met that one first;
-        // the UTF-8 engine is still correct, so take it rather than a
-        // global-cache lookup per match.
-        match self.native.get() {
-            Some(re) if self.native_enc.get() == OnigmoEncoding::ASCII => Some(re),
-            _ => None,
-        }
-    }
-
     pub fn captures_from_pos<'a>(
         &self,
         given: &'a str,
@@ -2207,21 +2104,21 @@ impl RegexpInner {
         self.captures_from_pos_with(self.engine_for(given, None), given, pos, vm, origin)
     }
 
-    /// [`captures_from_pos`](Self::captures_from_pos) with `\G` pinned
-    /// to `gpos` rather than to `pos` (see
-    /// [`find_spans_gpos`](Self::find_spans_gpos)).
-    pub fn captures_from_pos_gpos<'a>(
+    /// The match `String#rindex` / `#byterindex` report: the start
+    /// positions are tried from `start` down to 0 (one backward search,
+    /// with `\G` at `start`; the match may end past it), and `$~` is set
+    /// to the first that matches, or cleared.
+    pub fn rcaptures_from_pos<'a>(
         &self,
         given: &'a str,
-        gpos: usize,
-        pos: usize,
+        start: usize,
         vm: &mut Executor,
         origin: MatchOrigin,
     ) -> Result<Option<Captures<'a>>> {
         let _deadline = self.deadline();
         match self
             .engine_for(given, None)
-            .captures_from_pos_gpos(given, gpos, pos)
+            .rcaptures_from_pos(given, start)
         {
             Ok(res) => {
                 if let Some(captures) = &res {
@@ -2266,22 +2163,14 @@ impl RegexpInner {
     /// subject can be scanned with a table lookup per byte instead of
     /// an `onig_search` per match. Decided once per regexp; anything
     /// the classifier does not understand is "no", never a guess (see
-    /// [`single_byte_class_of`]).
+    /// [`naraku_regex::ByteRun::of`], which the engine classifies the
+    /// pattern with once, when it compiles it).
     pub(crate) fn single_byte_class(&self) -> Option<&[u64; 4]> {
-        // Classified from the engine's pattern (the cache key: the
-        // source with `\u{}` expanded), so every `RegexpInner` sharing
-        // the compiled pattern shares the answer.
         self.regex
-            .byte_class
-            .get_or_init(|| {
-                single_byte_class_of(self.regex.engine.as_bytes(), self.regex.engine.option())
-            })
-            .as_ref()
-    }
-
-    pub fn captures_iter<'a>(&self, given: &'a str) -> FindCaptures<'_, 'a> {
-        // One probe for the whole walk: the iteration is O(len) anyway.
-        self.engine_for(given, Some(given.is_ascii())).captures_iter(given)
+            .engine
+            .byte_run()
+            .filter(|r| !r.repeat)
+            .map(|r| &r.set)
     }
 
     /// The `OnigmoEncoding` for a subject of Ruby encoding `enc`, or
@@ -2410,7 +2299,7 @@ impl RegexpInner {
         // An unpinned pattern is read a byte at a time when its own
         // encoding cannot read it: a US-ASCII regexp whose only high byte
         // is escaped (`\é` in an ISO-8859-1 source pins nothing).
-        let extended = option & onigmo_regex::ONIG_OPTION_EXTEND != 0;
+        let extended = option & naraku_regex::ONIG_OPTION_EXTEND != 0;
         let rewritten =
             if enc != OnigmoEncoding::UTF8 && self.declared_encoding.is_ascii_compatible() {
                 reg_preprocess(&self.source, self.declared_encoding, extended)
@@ -2460,9 +2349,35 @@ impl RegexpInner {
         pos: usize,
         vm: &mut Executor,
         origin: MatchOrigin,
-    ) -> Result<Option<onigmo_regex::CapturesBytes<'a>>> {
+    ) -> Result<Option<naraku_regex::CapturesBytes<'a>>> {
         let native = self.native_regex(enc)?;
         match native.captures_bytes_from_pos(given, pos) {
+            Ok(res) => {
+                if let Some(captures) = &res {
+                    vm.save_capture_special_variables_bytes(captures, given_value, origin);
+                } else {
+                    vm.clear_capture_special_variables();
+                }
+                Ok(res)
+            }
+            Err(err) => Err(capture_failed(err)),
+        }
+    }
+
+    /// [`rcaptures_from_pos`](Self::rcaptures_from_pos) on the bytes of
+    /// a subject matched under its own codec `enc`.
+    pub fn rcaptures_bytes_from_pos<'a>(
+        &self,
+        given: &'a [u8],
+        given_value: Value,
+        enc: OnigmoEncoding,
+        start: usize,
+        vm: &mut Executor,
+        origin: MatchOrigin,
+    ) -> Result<Option<naraku_regex::CapturesBytes<'a>>> {
+        let native = self.native_regex(enc)?;
+        let _deadline = self.deadline();
+        match native.rcaptures_bytes_from_pos(given, start) {
             Ok(res) => {
                 if let Some(captures) = &res {
                     vm.save_capture_special_variables_bytes(captures, given_value, origin);
@@ -2503,9 +2418,9 @@ impl RegexpInner {
             // The wrapper is spelled in the pattern's own encoding, a
             // unit per character; the source is copied as it is.
             let enc = self.declared_encoding();
-            let m = option & onigmo_regex::ONIG_OPTION_MULTILINE != 0;
-            let i = option & onigmo_regex::ONIG_OPTION_IGNORECASE != 0;
-            let x = option & onigmo_regex::ONIG_OPTION_EXTEND != 0;
+            let m = option & naraku_regex::ONIG_OPTION_MULTILINE != 0;
+            let i = option & naraku_regex::ONIG_OPTION_IGNORECASE != 0;
+            let x = option & naraku_regex::ONIG_OPTION_EXTEND != 0;
             let head = format!(
                 "(?{}{}{}{}{}{}{}:",
                 if m { "m" } else { "" },
@@ -2532,9 +2447,9 @@ impl RegexpInner {
             put(&mut out, b')');
             return out;
         }
-        let mut m = option & onigmo_regex::ONIG_OPTION_MULTILINE != 0;
-        let mut i = option & onigmo_regex::ONIG_OPTION_IGNORECASE != 0;
-        let mut x = option & onigmo_regex::ONIG_OPTION_EXTEND != 0;
+        let mut m = option & naraku_regex::ONIG_OPTION_MULTILINE != 0;
+        let mut i = option & naraku_regex::ONIG_OPTION_IGNORECASE != 0;
+        let mut x = option & naraku_regex::ONIG_OPTION_EXTEND != 0;
         // CRuby `rb_reg_to_s`: while the whole pattern is a single
         // wrapping option group `(?on-off:body)` (or `(?:body)`), fold
         // its flags into the displayed options and recurse on `body`.
@@ -2949,10 +2864,10 @@ impl<'a> Subject<'a> {
 /// to the patterns it has seen, and `onig_search` resizes and clears it
 /// itself, so a match allocates nothing. A walk that re-enters (a block
 /// running another `gsub`) simply takes a second one.
-pub(crate) struct ScratchRegion(std::mem::ManuallyDrop<onigmo_regex::Region>);
+pub(crate) struct ScratchRegion(std::mem::ManuallyDrop<naraku_regex::Region>);
 
 thread_local! {
-    static REGION_POOL: std::cell::RefCell<Vec<onigmo_regex::Region>> =
+    static REGION_POOL: std::cell::RefCell<Vec<naraku_regex::Region>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2966,7 +2881,7 @@ impl ScratchRegion {
             .ok()
             .flatten();
         Self(std::mem::ManuallyDrop::new(
-            pooled.unwrap_or_else(onigmo_regex::Region::new),
+            pooled.unwrap_or_else(naraku_regex::Region::new),
         ))
     }
 }
@@ -2986,20 +2901,20 @@ impl Drop for ScratchRegion {
 }
 
 impl std::ops::Deref for ScratchRegion {
-    type Target = onigmo_regex::Region;
-    fn deref(&self) -> &onigmo_regex::Region {
+    type Target = naraku_regex::Region;
+    fn deref(&self) -> &naraku_regex::Region {
         &self.0
     }
 }
 
 impl std::ops::DerefMut for ScratchRegion {
-    fn deref_mut(&mut self) -> &mut onigmo_regex::Region {
+    fn deref_mut(&mut self) -> &mut naraku_regex::Region {
         &mut self.0
     }
 }
 
 /// The group spans in `region` after a successful search.
-pub(crate) fn spans_of(region: &onigmo_regex::Region) -> Spans {
+pub(crate) fn spans_of(region: &naraku_regex::Region) -> Spans {
     (0..region.len()).map(|i| region.pos(i)).collect()
 }
 
@@ -3093,40 +3008,67 @@ impl RegexpInner {
         &self,
         subject: &Subject,
         pos: usize,
-        region: &mut onigmo_regex::Region,
-    ) -> Result<bool> {
-        self.find_spans_gpos(subject, pos, pos, region)
-    }
-
-    /// [`find_spans`](Self::find_spans) with `\G` pinned to `gpos`
-    /// rather than to `pos`.
-    ///
-    /// A reverse search (`String#rindex`) anchors `\G` at the offset it
-    /// was given and then looks for the *last* match starting at or
-    /// before it, which it does by probing forward from every candidate
-    /// start. Each probe is its own search, so without this every probe
-    /// would rebind `\G` to itself; the match may also end past `gpos`
-    /// (`/YOU.+\G.+/`), which is why the probes stay forward searches
-    /// to the end of the subject rather than one backward search.
-    pub(crate) fn find_spans_gpos(
-        &self,
-        subject: &Subject,
-        gpos: usize,
-        pos: usize,
-        region: &mut onigmo_regex::Region,
+        region: &mut naraku_regex::Region,
     ) -> Result<bool> {
         let _deadline = self.deadline();
         let r = match (subject.as_text(), subject.native) {
             (Some(s), _) => self
                 .engine_for(s, Some(subject.is_ascii()))
-                .search_with_region_gpos(s.as_bytes(), gpos, pos, region),
-            (None, Some(enc)) => self.native_regex(enc)?.search_bytes_gpos(
+                .search_with_region(s.as_bytes(), pos, region),
+            (None, Some(enc)) => self.native_regex(enc)?.search_bytes(
                 subject.as_bytes(),
-                gpos,
                 pos,
                 subject.len(),
                 Some(region),
             ),
+            (None, None) => unreachable!("a byte subject always has a codec"),
+        };
+        r.map(|r| r.is_some()).map_err(search_failed)
+    }
+
+    /// An anchored match at `pos` (`rb_reg_start_with_p`'s `onig_match`):
+    /// only a match that begins exactly there counts, and nothing past
+    /// `pos` is searched. Records the registers into `region`. Never
+    /// touches `$~`.
+    pub(crate) fn find_spans_at(
+        &self,
+        subject: &Subject,
+        pos: usize,
+        region: &mut naraku_regex::Region,
+    ) -> Result<bool> {
+        let _deadline = self.deadline();
+        let r = match (subject.as_text(), subject.native) {
+            (Some(s), _) => self
+                .engine_for(s, Some(subject.is_ascii()))
+                .match_at_with_region(s.as_bytes(), pos, region),
+            (None, Some(enc)) => {
+                self.native_regex(enc)?
+                    .match_at_with_region(subject.as_bytes(), pos, region)
+            }
+            (None, None) => unreachable!("a byte subject always has a codec"),
+        };
+        r.map(|r| r.is_some()).map_err(search_failed)
+    }
+
+    /// The search `String#rindex` makes: the start positions from `start`
+    /// down to 0 are tried in turn (one backward search, `\G` at `start`;
+    /// the match may end past it), and the first match's registers are
+    /// recorded into `region`. Never touches `$~`.
+    pub(crate) fn find_spans_backward(
+        &self,
+        subject: &Subject,
+        start: usize,
+        region: &mut naraku_regex::Region,
+    ) -> Result<bool> {
+        let _deadline = self.deadline();
+        let r = match (subject.as_text(), subject.native) {
+            (Some(s), _) => self
+                .engine_for(s, Some(subject.is_ascii()))
+                .search_backward_with_region(s.as_bytes(), start, region),
+            (None, Some(enc)) => {
+                self.native_regex(enc)?
+                    .search_bytes(subject.as_bytes(), start, 0, Some(region))
+            }
             (None, None) => unreachable!("a byte subject always has a codec"),
         };
         r.map(|r| r.is_some()).map_err(search_failed)
@@ -3786,7 +3728,7 @@ impl RegexpInner {
         sub: &str,
         anchored: bool,
         ascii: bool,
-        region: &mut onigmo_regex::Region,
+        region: &mut naraku_regex::Region,
     ) -> Result<bool> {
         let engine = self.engine_for(sub, Some(ascii));
         let _deadline = self.deadline();
@@ -3808,7 +3750,7 @@ impl RegexpInner {
         sub: &[u8],
         anchored: bool,
         enc: OnigmoEncoding,
-        region: &mut onigmo_regex::Region,
+        region: &mut naraku_regex::Region,
     ) -> Result<bool> {
         let native = self.native_regex(enc)?;
         let _deadline = self.deadline();
@@ -3831,11 +3773,9 @@ impl RegexpInner {
     ) -> Result<bool> {
         let native = self.native_regex(enc)?;
         let _deadline = self.deadline();
-        // A predicate needs no capture groups: search without a region.
-        native
-            .search_bytes(bytes, byte_pos, bytes.len(), None)
-            .map(|res| res.is_some())
-            .map_err(search_failed)
+        // A predicate needs no capture groups: naraku's existence search,
+        // which may answer from its DFA without the backtracker.
+        native.is_match_from(bytes, byte_pos).map_err(search_failed)
     }
 
     /// Like `match_one` but returns only a boolean and does NOT set `$~`.
@@ -3858,12 +3798,11 @@ impl RegexpInner {
                 None => return Ok(false),
             }
         };
-        // A predicate needs no capture groups: search without a region,
-        // which skips the region allocation and the capture bookkeeping.
+        // A predicate needs no capture groups: naraku's existence search,
+        // which may answer from its DFA without the backtracker.
         let _deadline = re.deadline();
         re.engine_for(given, None)
-            .search(given, byte_pos, given.len(), None)
-            .map(|res| res.is_some())
+            .is_match_from(given.as_bytes(), byte_pos)
             .map_err(search_failed)
     }
 
@@ -4380,259 +4319,6 @@ impl Expansion {
     }
 }
 
-/// Look up the replacement string for a `String#sub`/`#gsub` match
-/// when the second argument is a `Hash`. Calls `Hash#[]` so that any
-/// user-defined `default` / `default_proc` fires; missing keys
-/// (where `[]` returns `nil` because no default is set) are replaced
-/// with the empty string. Values are coerced via `Object#to_s` per
-/// CRuby.
-/// Classify a regexp source as a single-byte class: `Some(set)` when
-/// the pattern matches exactly one ASCII character from `set`, and
-/// nothing else, under `option` (Onigmo's bits). Accepted: a top-level
-/// alternation of one-character atoms, or a single such atom, where an
-/// atom is a literal character, a `\`-escaped punctuation character,
-/// a control escape (`\n` `\t` `\r` `\f` `\v` `\a` `\e`), `\xHH` below
-/// 0x80, one of `\d` `\w` `\s` `\h` and their negations (ASCII-only in
-/// Ruby), or a bracket class of those plus ranges (`a-z`), optionally
-/// negated. The `i` option folds ASCII case. Everything else — a
-/// quantifier, a group, an anchor, `.`, a POSIX or nested class, `&&`,
-/// `x` mode, a non-ASCII source — is `None`: this is a pure
-/// recognizer, never a guess, so the caller's scan stays exact.
-///
-/// The set is meant for ASCII-only subjects: a negated class also
-/// matches non-ASCII characters (as whole characters), which the byte
-/// table cannot express, so callers must not use it on any other.
-fn single_byte_class_of(src: &[u8], option: u32) -> Option<[u64; 4]> {
-    if src.is_empty() || !src.is_ascii() || option & onigmo_regex::ONIG_OPTION_EXTEND != 0 {
-        return None;
-    }
-    let mut set = [0u64; 4];
-    let mut i = 0;
-    loop {
-        i = byte_class_atom(src, i, &mut set)?;
-        // A quantifier would make the atom match more than one byte.
-        if i < src.len() && matches!(src[i], b'*' | b'+' | b'?' | b'{') {
-            return None;
-        }
-        if i == src.len() {
-            break;
-        }
-        if src[i] != b'|' {
-            return None;
-        }
-        i += 1;
-        if i == src.len() {
-            // A trailing `|` is an empty alternative: zero-width.
-            return None;
-        }
-    }
-    if option & onigmo_regex::ONIG_OPTION_IGNORECASE != 0 {
-        for c in b'a'..=b'z' {
-            let u = c.to_ascii_uppercase();
-            if byte_set_has(&set, c) || byte_set_has(&set, u) {
-                byte_set_add(&mut set, c);
-                byte_set_add(&mut set, u);
-            }
-        }
-    }
-    Some(set)
-}
-
-fn byte_set_has(set: &[u64; 4], b: u8) -> bool {
-    set[(b >> 6) as usize] & (1u64 << (b & 63)) != 0
-}
-
-fn byte_set_add(set: &mut [u64; 4], b: u8) {
-    set[(b >> 6) as usize] |= 1u64 << (b & 63);
-}
-
-/// One character-or-class item of a pattern, as [`single_byte_class_of`]
-/// understands it.
-enum ByteClassItem {
-    /// One byte.
-    Byte(u8),
-    /// A predefined class (`\d` and friends), already as a set.
-    Set([u64; 4]),
-}
-
-/// Parse one top-level atom of `src` at `i` into `set`; the index past
-/// it, or `None` for anything that is not a one-byte atom.
-fn byte_class_atom(src: &[u8], i: usize, set: &mut [u64; 4]) -> Option<usize> {
-    match src[i] {
-        b'[' => byte_class_bracket(src, i + 1, set),
-        // Groups, quantifiers, anchors, any-char, an empty alternative
-        // or a stray `]`.
-        b'(' | b')' | b'*' | b'+' | b'?' | b'{' | b'}' | b'^' | b'$' | b'.' | b'|' | b']' => None,
-        _ => {
-            let (item, next) = byte_class_char(src, i)?;
-            match item {
-                ByteClassItem::Byte(b) => byte_set_add(set, b),
-                ByteClassItem::Set(s) => {
-                    for (d, x) in set.iter_mut().zip(s) {
-                        *d |= x;
-                    }
-                }
-            }
-            Some(next)
-        }
-    }
-}
-
-/// Parse a bracket class whose body starts at `i` (just past the `[`)
-/// into `set`; the index past the closing `]`.
-fn byte_class_bracket(src: &[u8], mut i: usize, set: &mut [u64; 4]) -> Option<usize> {
-    let negate = src.get(i) == Some(&b'^');
-    if negate {
-        i += 1;
-    }
-    let mut class = [0u64; 4];
-    let mut any = false;
-    loop {
-        match *src.get(i)? {
-            b']' if any => break,
-            // An empty class, a nested or POSIX class, an intersection.
-            b']' | b'[' => return None,
-            b'&' if src.get(i + 1) == Some(&b'&') => return None,
-            _ => {}
-        }
-        let (item, next) = byte_class_char(src, i)?;
-        any = true;
-        i = next;
-        match item {
-            ByteClassItem::Set(s) => {
-                for (d, x) in class.iter_mut().zip(s) {
-                    *d |= x;
-                }
-            }
-            // `a-z`: a range, unless the `-` is the last character
-            // before `]` (then it is a literal, added on the next turn).
-            ByteClassItem::Byte(lo) if src.get(i) == Some(&b'-') && src.get(i + 1) != Some(&b']') => {
-                if lo == b'-' {
-                    return None;
-                }
-                let (hi, next) = byte_class_char(src, i + 1)?;
-                let ByteClassItem::Byte(hi) = hi else {
-                    return None;
-                };
-                if lo > hi {
-                    return None;
-                }
-                for b in lo..=hi {
-                    byte_set_add(&mut class, b);
-                }
-                i = next;
-            }
-            ByteClassItem::Byte(b) => byte_set_add(&mut class, b),
-        }
-    }
-    if negate {
-        // Within ASCII: the callers only ever scan ASCII-only subjects.
-        class[0] = !class[0];
-        class[1] = !class[1];
-        class[2] = 0;
-        class[3] = 0;
-    }
-    for (d, x) in set.iter_mut().zip(class) {
-        *d |= x;
-    }
-    Some(i + 1)
-}
-
-/// Parse one character (literal or escaped) or predefined class at
-/// `i`; `None` for any escape the recognizer does not know.
-fn byte_class_char(src: &[u8], i: usize) -> Option<(ByteClassItem, usize)> {
-    let c = *src.get(i)?;
-    if c != b'\\' {
-        return Some((ByteClassItem::Byte(c), i + 1));
-    }
-    let e = *src.get(i + 1)?;
-    let byte = |b: u8| Some((ByteClassItem::Byte(b), i + 2));
-    let class = |members: &dyn Fn(u8) -> bool, negate: bool| {
-        let mut s = [0u64; 4];
-        for b in 0u8..128 {
-            if members(b) != negate {
-                byte_set_add(&mut s, b);
-            }
-        }
-        Some((ByteClassItem::Set(s), i + 2))
-    };
-    match e {
-        b'n' => byte(b'\n'),
-        b't' => byte(b'\t'),
-        b'r' => byte(b'\r'),
-        b'f' => byte(0x0c),
-        b'v' => byte(0x0b),
-        b'a' => byte(0x07),
-        b'e' => byte(0x1b),
-        b'd' | b'D' => class(&|b| b.is_ascii_digit(), e == b'D'),
-        b'w' | b'W' => class(&|b| b.is_ascii_alphanumeric() || b == b'_', e == b'W'),
-        b's' | b'S' => class(&|b| matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'), e == b'S'),
-        b'h' | b'H' => class(&|b| b.is_ascii_hexdigit(), e == b'H'),
-        b'x' => {
-            let hex = |k: usize| src.get(i + 2 + k).and_then(|d| (*d as char).to_digit(16));
-            let d0 = hex(0)?;
-            match hex(1) {
-                Some(d1) => {
-                    let v = d0 * 16 + d1;
-                    (v < 0x80).then(|| (ByteClassItem::Byte(v as u8), i + 4))
-                }
-                None => Some((ByteClassItem::Byte(d0 as u8), i + 3)),
-            }
-        }
-        // `\b` `\A` `\z` `\p{..}` `\k<..>` `\1` `\cX` `\u...` and the rest.
-        _ if e.is_ascii_alphanumeric() => None,
-        // An escaped punctuation character stands for itself.
-        _ => byte(e),
-    }
-}
-
-#[cfg(test)]
-mod byte_class_tests {
-    use super::single_byte_class_of;
-
-    fn members(src: &str, option: u32) -> Option<Vec<u8>> {
-        single_byte_class_of(src.as_bytes(), option)
-            .map(|set| (0u8..=255).filter(|b| super::byte_set_has(&set, *b)).collect())
-    }
-
-    #[test]
-    fn accepts_single_byte_classes() {
-        assert_eq!(members(">|<|&", 0), Some(b"&<>".to_vec()));
-        assert_eq!(members("['&\\\"<>]", 0), Some(b"\"&'<>".to_vec()));
-        assert_eq!(members("a", 0), Some(b"a".to_vec()));
-        assert_eq!(members("\\.", 0), Some(b".".to_vec()));
-        assert_eq!(members("[a-c]", 0), Some(b"abc".to_vec()));
-        assert_eq!(members("[-a]", 0), Some(b"-a".to_vec()));
-        assert_eq!(members("[a-]", 0), Some(b"-a".to_vec()));
-        assert_eq!(members("[\\-a]", 0), Some(b"-a".to_vec()));
-        assert_eq!(members("\\d", 0), Some(b"0123456789".to_vec()));
-        assert_eq!(members("[\\s]", 0), Some(b"\t\n\x0b\x0c\r ".to_vec()));
-        assert_eq!(members("\\x41|\\x2", 0), Some(b"\x02A".to_vec()));
-        assert_eq!(members("a\\|b", 0), None);
-        let uri = members("[^*\\-.0-9A-Z_a-z]", 0).unwrap();
-        assert!(uri.contains(&b'/') && uri.contains(&b' ') && uri.contains(&0));
-        assert!(!uri.contains(&b'-') && !uri.contains(&b'*') && !uri.contains(&b'Z'));
-        assert!(!uri.contains(&0x80) && !uri.contains(&0xff));
-        assert_eq!(
-            members("[a-c]", onigmo_regex::ONIG_OPTION_IGNORECASE),
-            Some(b"ABCabc".to_vec())
-        );
-        assert_eq!(members("\\D", 0).map(|v| v.len()), Some(128 - 10));
-    }
-
-    #[test]
-    fn rejects_anything_else() {
-        for src in [
-            "", "a+", "a*", "a?", "a{1}", "[ab]+", "ab", "a|bc", "(a)", "(?:a)", ".", "^a", "a$",
-            "\\A", "\\ba", "\\1", "\\u0041", "\\p{Alpha}", "[[:alpha:]]", "[a[b]]", "[a&&b]",
-            "[]", "[^]", "[z-a]", "a|", "|a", "[--a]", "\\x80", "\\cA", "é", "[é]", "\\M-a",
-        ] {
-            assert_eq!(members(src, 0), None, "{src:?}");
-        }
-        assert_eq!(members("a", onigmo_regex::ONIG_OPTION_EXTEND), None);
-    }
-}
-
 /// The replacement `hash_val` yields for the matched text `key`: CRuby's
 /// `rb_hash_aref` followed by `rb_obj_as_string`. `rb_hash_aref` reads
 /// the map directly — a redefined `Hash#[]`, on a subclass, a singleton
@@ -4785,7 +4471,7 @@ mod expand_unicode_braces_tests {
 #[cfg(test)]
 mod regex_cache_tests {
     use super::*;
-    use onigmo_regex::OnigmoEncoding;
+    use naraku_regex::OnigmoEncoding;
 
     /// `Subject::of` answers `is_ascii` from the receiver's cached code
     /// range; it must agree with the scan `Subject::text` runs on the view.

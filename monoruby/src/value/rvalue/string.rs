@@ -2199,7 +2199,7 @@ pub(crate) fn may_be_native_mbc(enc: Encoding) -> bool {
 /// replicas of ISO-8859-8, ISO-8859-6 and ISO-8859-11, and take their
 /// tables.
 pub(crate) fn single_byte_print_table(enc: Encoding) -> Option<u128> {
-    use onigmo_regex::OnigmoEncoding as O;
+    use naraku_regex::OnigmoEncoding as O;
     let onig = match enc {
         Encoding::Iso8859(_) => super::RegexpInner::onigmo_encoding_for(enc)?,
         Encoding::NamedByte(_) => match enc.name() {
@@ -2223,7 +2223,7 @@ pub(crate) fn single_byte_print_table(enc: Encoding) -> Option<u128> {
     let mut table = 0u128;
     for b in 0x80u32..=0xFF {
         // SAFETY: as above.
-        if unsafe { is_code_ctype(b, onigmo_regex::ONIGENC_CTYPE_PRINT, ty) } != 0 {
+        if unsafe { is_code_ctype(b, naraku_regex::ONIGENC_CTYPE_PRINT, ty) } != 0 {
             table |= 1 << (b - 0x80);
         }
     }

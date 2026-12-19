@@ -2892,20 +2892,19 @@ pub(crate) fn string_start_with(
                 }
             };
             let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
-            if re.find_spans(&subject, 0, &mut region)? {
+            // `rb_reg_start_with_p` matches at the start only (an
+            // anchored match), so a match further on is no match and
+            // leaves `$~` nil.
+            if re.find_spans_at(&subject, 0, &mut region)? {
                 let spans = spans_of(&region);
-                // `rb_reg_start_with_p` matches at the start only, so a
-                // match further on is no match and leaves `$~` nil.
-                if spans[0].unwrap().0 == 0 {
-                    // A Symbol receiver has no String for `$~` to be a
-                    // match over until one matches.
-                    let owner = match owner.is_rstring_inner() {
-                        Some(_) => owner,
-                        None => Value::string_from_inner(self_inner.clone()),
-                    };
-                    save_spans(vm, &subject, &spans, owner, MatchOrigin::Regexp(*v));
-                    return Ok(Value::bool(true));
-                }
+                // A Symbol receiver has no String for `$~` to be a match
+                // over until one matches.
+                let owner = match owner.is_rstring_inner() {
+                    Some(_) => owner,
+                    None => Value::string_from_inner(self_inner.clone()),
+                };
+                save_spans(vm, &subject, &spans, owner, MatchOrigin::Regexp(*v));
+                return Ok(Value::bool(true));
             }
             vm.clear_capture_special_variables();
             continue;
@@ -5606,7 +5605,7 @@ fn pattern_mode(
     globals: &Globals,
     self_val: Value,
     pattern: Value,
-) -> Result<(bool, Option<onigmo_regex::OnigmoEncoding>)> {
+) -> Result<(bool, Option<naraku_regex::OnigmoEncoding>)> {
     let inner = self_val.as_rstring_inner();
     // `rb_reg_prepare_enc` runs for every Regexp pattern, whatever view
     // the subject is then walked through: a UTF-16 receiver meets an
@@ -6714,8 +6713,8 @@ fn string_strscan_match(
     arg2: Value,
 ) -> Result<Value> {
     thread_local! {
-        static STRSCAN_REGION: std::cell::RefCell<onigmo_regex::Region> =
-            std::cell::RefCell::new(onigmo_regex::Region::new());
+        static STRSCAN_REGION: std::cell::RefCell<naraku_regex::Region> =
+            std::cell::RefCell::new(naraku_regex::Region::new());
     }
     // No `to_int`: this is strscan.rb's primitive, called with its own
     // `@pos`, and it must stay a leaf (`LeafCall`).
@@ -6790,7 +6789,7 @@ fn string_strscan_match(
     // the lone continuation byte).
     let native_enc = if utf8_view && !ascii && !s.check_utf8()?.is_char_boundary(byte_pos) {
         super::regexp::check_match_encoding(&globals.store, &re, &s)?;
-        Some(onigmo_regex::OnigmoEncoding::UTF8)
+        Some(naraku_regex::OnigmoEncoding::UTF8)
     } else {
         native_enc
     };
@@ -7243,45 +7242,28 @@ fn byterindex(
 
     let re = coerce_pattern_for_byte_search(vm, globals, arg0)?;
     let origin = MatchOrigin::Regexp(re.as_val());
-    // A receiver Onigmo walks natively: the same forward scan as below,
-    // over the receiver's own bytes and character heads.
+    // A receiver the engine walks natively: the same backward search as
+    // below, over the receiver's own bytes and character heads.
     if let Some(native_enc) = RegexpInner::native_codec_for(&given) {
         if !is_byte_pos_boundary(&given, byte_offset) {
             return Err(MonorubyErr::indexerr(format!(
                 "offset {byte_offset} does not land on character boundary"
             )));
         }
-        let enc = given.encoding();
-        let mut best: Option<usize> = None;
-        let mut pos = 0usize;
-        while pos <= bytesize {
-            let start =
-                match re.captures_bytes_from_pos(haystack, self_, native_enc, pos, vm, origin)? {
-                    None => break,
-                    Some(c) => c.pos(0).map_or(0, |(b, _)| b),
-                };
-            if start > byte_offset {
-                break;
-            }
-            best = Some(start);
-            let next = match crate::value::precise_mbclen(enc, haystack, start) {
-                PreciseLen::Char(n) => start + n,
-                _ => start + enc.unit_width().max(1),
-            };
-            pos = if next <= pos { pos + 1 } else { next };
-        }
-        return Ok(match best {
-            Some(p) => {
-                // The last probe ran past `p`; re-run there so `$~` is
-                // the match reported.
-                re.captures_bytes_from_pos(haystack, self_, native_enc, p, vm, origin)?;
-                Value::integer(p as i64)
-            }
-            None => {
-                vm.clear_capture_special_variables();
-                Value::nil()
-            }
-        });
+        // One backward search from the offset; it sets or clears `$~`.
+        return Ok(
+            match re.rcaptures_bytes_from_pos(
+                haystack,
+                self_,
+                native_enc,
+                byte_offset,
+                vm,
+                origin,
+            )? {
+                Some(c) => Value::integer(c.pos(0).map_or(0, |(b, _)| b) as i64),
+                None => Value::nil(),
+            },
+        );
     }
     let s = std::str::from_utf8(haystack).map_err(|e| MonorubyErr::runtimeerr(e.to_string()))?;
 
@@ -7291,42 +7273,12 @@ fn byterindex(
         )));
     }
 
-    // Forward scan, keeping the last match whose byte-start is at or
-    // before `byte_offset`. Each probe is its own search, so `\G` — which
-    // Onigmo binds to the search start — is pinned to `byte_offset`
-    // instead: CRuby anchors it at the offset the caller passed, not at
-    // the probe, and the match may still run past it (`/YOU.+\G.+/`).
-    let mut best: Option<usize> = None;
-    let mut pos = 0usize;
-    while pos <= s.len() {
-        let captures = match re.captures_from_pos_gpos(s, byte_offset, pos, vm, origin)? {
-            None => break,
-            Some(c) => c,
-        };
-        let m = captures.get(0).unwrap();
-        let match_start = m.start();
-        let match_end = m.end();
-        if match_start > byte_offset {
-            break;
-        }
-        best = Some(match_start);
-        // Advance one Unicode scalar past the match start. We need
-        // to consider overlapping matches (`/aba/` in `"ababa"`
-        // matches at byte 0 *and* byte 2), so we cannot simply jump
-        // to `match_end`. Empty matches use the same bump to avoid
-        // an infinite loop.
-        let _ = match_end;
-        let next = next_char_boundary(s, match_start);
-        if next <= pos {
-            pos += 1;
-        } else {
-            pos = next;
-        }
-    }
-
-    rindex_set_backref(vm, &re, s, byte_offset, best)?;
-    Ok(match best {
-        Some(p) => Value::integer(p as i64),
+    // One backward search: the start positions from `byte_offset` down
+    // to 0 are tried in turn, `\G` is at `byte_offset` (where CRuby
+    // anchors it) and the match may run past it (`/YOU.+\G.+/`). It sets
+    // or clears `$~`.
+    Ok(match re.rcaptures_from_pos(s, byte_offset, vm, origin)? {
+        Some(c) => Value::integer(c.get(0).unwrap().start() as i64),
         None => Value::nil(),
     })
 }
@@ -7417,14 +7369,6 @@ fn coerce_pattern_for_byte_search(
     ))
 }
 
-fn next_char_boundary(s: &str, p: usize) -> usize {
-    let mut next = p + 1;
-    while next < s.len() && !s.is_char_boundary(next) {
-        next += 1;
-    }
-    next
-}
-
 ///
 /// ### String#rindex
 ///
@@ -7494,93 +7438,28 @@ fn string_rindex(
         char_len
     };
 
-    // `\G` anchors at the offset the caller passed — the *search* start of
-    // this reverse search — not at the probe each candidate start makes,
-    // and the match may end past it. Pin it there for every probe
-    // (`find_spans_gpos`); with no `\G` in the pattern nothing changes.
-    let gpos = bounds.get(max_char_pos).copied().unwrap_or(len);
-    // The start of the leftmost match at or after `pos`, without
-    // touching `$~`.
+    // One backward search: the start positions from the offset down to 0
+    // are tried in turn, `\G` is at the offset (the *search* start of
+    // this reverse search, as in CRuby) and the match may end past it.
+    let start = bounds.get(max_char_pos).copied().unwrap_or(len);
     let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
-    let mut search = |pos: usize| -> Result<Option<usize>> {
-        Ok(if re.find_spans_gpos(&subject, gpos, pos, &mut region)? {
-            Some(region.pos(0).unwrap().0)
-        } else {
-            None
-        })
-    };
-    // The answer, with `$~` set to the match at it (CRuby behaviour) or
-    // cleared for nil.
-    let finish = |vm: &mut Executor, last_char_pos: Option<usize>| -> Result<Value> {
-        let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
-        match last_char_pos {
-            Some(cp) => {
-                let bp = bounds.get(cp).copied().unwrap_or(len);
-                if re.find_spans_gpos(&subject, gpos, bp, &mut region)? {
-                    let spans = spans_of(&region);
-                    save_spans(
-                        vm,
-                        &subject,
-                        &spans,
-                        self_,
-                        MatchOrigin::Regexp(re.as_val()),
-                    );
-                } else {
-                    vm.clear_capture_special_variables();
-                }
-                Ok(Value::integer(cp as i64))
-            }
-            None => {
-                vm.clear_capture_special_variables();
-                Ok(Value::nil())
-            }
-        }
-    };
-
-    let mut last_byte_pos = match search(0)? {
-        None => {
-            vm.clear_capture_special_variables();
-            return Ok(Value::nil());
-        }
-        Some(start) => start,
-    };
-
-    let mut last_char_pos = if last_byte_pos == 0 { Some(0) } else { None };
-    for (char_pos, &byte_pos) in bounds.iter().enumerate() {
-        if last_byte_pos == byte_pos {
-            if char_pos > max_char_pos {
-                return finish(vm, last_char_pos);
-            }
-            last_char_pos = Some(char_pos);
-        }
-        if last_byte_pos >= byte_pos {
-            continue;
-        }
-        match search(byte_pos)? {
-            None => {
-                return finish(vm, last_char_pos);
-            }
-            Some(start) => {
-                last_byte_pos = start;
-                if last_byte_pos == byte_pos {
-                    if char_pos > max_char_pos {
-                        return finish(vm, last_char_pos);
-                    }
-                    last_char_pos = Some(char_pos);
-                }
-            }
-        }
+    if !re.find_spans_backward(&subject, start, &mut region)? {
+        vm.clear_capture_special_variables();
+        return Ok(Value::nil());
     }
-    // A match at the end of the string (a zero-width match past the
-    // last character).
-    if char_len <= max_char_pos {
-        if last_byte_pos == len {
-            last_char_pos = Some(char_len);
-        } else if last_byte_pos < len && search(len)? == Some(len) {
-            last_char_pos = Some(char_len);
-        }
-    }
-    finish(vm, last_char_pos)
+    let spans = spans_of(&region);
+    let byte_pos = spans[0].unwrap().0;
+    save_spans(
+        vm,
+        &subject,
+        &spans,
+        self_,
+        MatchOrigin::Regexp(re.as_val()),
+    );
+    // The match starts on a character head (`\K` moves it only to
+    // another one), or at the end.
+    let char_pos = bounds.partition_point(|&b| b < byte_pos);
+    Ok(Value::integer(char_pos as i64))
 }
 
 /// `String#rindex` with a String argument. Splits off from
@@ -7591,29 +7470,6 @@ fn string_rindex(
 /// matches right-to-left and is bytewise correct because it works on
 /// `&str`: candidate positions inside a multibyte char's interior are
 /// skipped by `str::Searcher`'s boundary check.
-/// Final `$~` fix-up for the `byterindex`-style forward scan: the loop
-/// probes *past* the match it ends up returning, leaving `$~` as the
-/// last (failed or too-far) probe. Re-run one probe at the returned
-/// match's byte position so `$~` reflects the result (CRuby
-/// behaviour); a `None` result clears `$~`. The re-probe carries the
-/// same `\G` position (`gpos`) as the scan, or it would find a
-/// different match than the one being reported.
-fn rindex_set_backref(
-    vm: &mut Executor,
-    re: &Regexp,
-    s: &str,
-    gpos: usize,
-    byte_pos: Option<usize>,
-) -> Result<()> {
-    match byte_pos {
-        Some(p) => {
-            re.captures_from_pos_gpos(s, gpos, p, vm, MatchOrigin::Regexp(re.as_val()))?;
-        }
-        None => vm.clear_capture_special_variables(),
-    }
-    Ok(())
-}
-
 /// Character index of `needle`'s bytes within the receiver,
 /// constrained to character boundaries in the receiver's declared
 /// encoding (so an ASCII needle never matches a Shift_JIS trail byte;

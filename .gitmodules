@@ -1,0 +1,3 @@
+[submodule "naraku_regex/naraku"]
+	path = naraku_regex/naraku
+	url = https://github.com/makenowjust/naraku.git

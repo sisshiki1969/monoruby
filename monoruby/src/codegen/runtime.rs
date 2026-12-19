@@ -1937,7 +1937,7 @@ pub(super) extern "C" fn concatenate_regexp(
     // encoding (`/#{euc_str}/.encoding == EUC-JP`).
     let mut pieces = DregexpPieces {
         noencoding: option & RegexpInner::NOENCODING != 0,
-        extended: option & onigmo_regex::ONIG_OPTION_EXTEND != 0,
+        extended: option & naraku_regex::ONIG_OPTION_EXTEND != 0,
         fixed: None,
     };
     let s_val = match concatenate_string_inner(vm, globals, arg, len, Some(&mut pieces)) {

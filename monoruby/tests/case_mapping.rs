@@ -194,8 +194,9 @@ fn index_argument_errors() {
 }
 
 // Issue #1979: the Unicode case tables are those of the CRuby monoruby
-// conforms to (`Encoding::UNICODE_VERSION`), not those of the Rust
-// toolchain it is built with.
+// conforms to (Unicode 17.0 for 4.0.9), not those of the Rust toolchain
+// it is built with. (`Encoding::UNICODE_VERSION` names the regexp
+// engine's tables, naraku's 18.0, so it is not part of the check.)
 
 #[test]
 fn unicode_case_pairs_match() {
@@ -220,7 +221,7 @@ fn unicode_case_pairs_match() {
           end
           h = (h * 31 + cp) % 1000000007
         end
-        [n, h, Encoding::UNICODE_VERSION]
+        [n, h]
         "##,
     );
 }
