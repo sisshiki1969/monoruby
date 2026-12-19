@@ -36,6 +36,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
+mod byteclass;
 mod captures;
 mod error;
 mod matcher;
@@ -43,6 +44,7 @@ pub mod messages;
 mod region;
 mod timeout;
 
+pub use byteclass::ByteRun;
 pub use captures::{Captures, CapturesBytes, Match, SubCaptures};
 pub use error::OnigmoError;
 pub use region::Region;
@@ -221,6 +223,14 @@ impl OnigmoEncoding {
         )
     }
 
+    /// Whether a byte below 0x80 is always a character of its own, never
+    /// a byte inside a multibyte one (not so in Shift_JIS, Big5, GBK, …,
+    /// whose trail bytes reach into ASCII).
+    pub(crate) fn has_whole_ascii(&self) -> bool {
+        use OnigmoEncoding::*;
+        self.is_single_byte() || matches!(self, UTF8 | EUC_JP | EUC_CN | EUC_KR | EUC_TW | CESU_8)
+    }
+
     /// Whether ASCII is encoded as itself (not UTF-16/32).
     pub(crate) fn is_ascii_compatible(&self) -> bool {
         use OnigmoEncoding::*;
@@ -303,6 +313,10 @@ pub struct Regex {
     /// group numbers in ascending order.
     names: Vec<(Vec<u8>, Vec<u32>)>,
     linear_time: std::sync::OnceLock<bool>,
+    /// The pattern is one ASCII byte class, or one repeated with `+`,
+    /// matched without the engine while the subject reads ASCII (in an
+    /// ASCII-compatible encoding).
+    byte_run: Option<ByteRun>,
     matcher: Matcher,
 }
 
@@ -423,6 +437,12 @@ impl Regex {
                 num_captures: nk_program_num_captures(program),
                 names,
                 linear_time: std::sync::OnceLock::new(),
+                byte_run: if encoding.is_ascii_compatible() {
+                    ByteRun::of(pattern, option)
+                        .map(|r| r.with_encoding(encoding.has_whole_ascii()))
+                } else {
+                    None
+                },
                 matcher: Matcher::new(program),
             })
         }
@@ -463,6 +483,7 @@ impl Regex {
     /// `heystack`, writing the groups to `region` (sized to the groups
     /// first). Returns where the matching began (Onigmo's search result;
     /// for [`Search::At`], `start`).
+    #[inline(always)]
     fn run(
         &self,
         heystack: &[u8],
@@ -474,8 +495,21 @@ impl Regex {
         if start > heystack.len() {
             return Ok(None);
         }
+        if let Some(run) = &self.byte_run
+            && let Some(found) = run.find(heystack, start, search)
+        {
+            return Ok(found.map(|(begin, end)| {
+                region.set_whole(begin, end);
+                begin
+            }));
+        }
         self.matcher
             .run(heystack, start, search, region.as_mut_ptr())
+    }
+
+    /// The pattern as a byte class (or a run of one), if it is one.
+    pub fn byte_run(&self) -> Option<&ByteRun> {
+        self.byte_run.as_ref()
     }
 
     /// Whether there is a match starting at or after `from`, without the
@@ -484,6 +518,16 @@ impl Regex {
     pub fn is_match_from(&self, heystack: &[u8], from: usize) -> Result<bool, OnigmoError> {
         if from > heystack.len() {
             return Ok(false);
+        }
+        let search = Search::Forward {
+            last: heystack.len(),
+        };
+        if let Some(found) = self
+            .byte_run
+            .as_ref()
+            .and_then(|r| r.find(heystack, from, search))
+        {
+            return Ok(found.is_some());
         }
         self.matcher.exists(heystack, from)
     }
@@ -644,6 +688,13 @@ impl Regex {
         }
         if start > heystack.len() {
             return Ok(None);
+        }
+        if let Some(found) = self
+            .byte_run
+            .as_ref()
+            .and_then(|r| r.find(heystack, start, search))
+        {
+            return Ok(found.map(|(begin, _)| begin));
         }
         let mut captures = [UNSET; INLINE];
         self.matcher

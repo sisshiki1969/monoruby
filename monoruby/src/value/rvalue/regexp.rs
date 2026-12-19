@@ -75,10 +75,6 @@ struct RegexCache(HashMap<(String, u32, OnigmoEncoding), Arc<CachedRegex>>);
 #[derive(Debug)]
 struct CachedRegex {
     engine: Regex,
-    /// The 256-bit byte set of a pattern that is a single-byte class
-    /// (see [`RegexpInner::single_byte_class`]); `Some(None)` once
-    /// decided not to be one.
-    byte_class: std::sync::OnceLock<Option<[u64; 4]>>,
     /// The group names, one per group in group order (empty for an
     /// unnamed group), as the bytes Onigmo registered them under — in
     /// the pattern's encoding, which need not be UTF-8 (see
@@ -90,7 +86,6 @@ impl CachedRegex {
     fn new(engine: Regex) -> Self {
         Self {
             engine,
-            byte_class: std::sync::OnceLock::new(),
             names: std::sync::OnceLock::new(),
         }
     }
@@ -2168,17 +2163,14 @@ impl RegexpInner {
     /// subject can be scanned with a table lookup per byte instead of
     /// an `onig_search` per match. Decided once per regexp; anything
     /// the classifier does not understand is "no", never a guess (see
-    /// [`single_byte_class_of`]).
+    /// [`naraku_regex::ByteRun::of`], which the engine classifies the
+    /// pattern with once, when it compiles it).
     pub(crate) fn single_byte_class(&self) -> Option<&[u64; 4]> {
-        // Classified from the engine's pattern (the cache key: the
-        // source with `\u{}` expanded), so every `RegexpInner` sharing
-        // the compiled pattern shares the answer.
         self.regex
-            .byte_class
-            .get_or_init(|| {
-                single_byte_class_of(self.regex.engine.as_bytes(), self.regex.engine.option())
-            })
-            .as_ref()
+            .engine
+            .byte_run()
+            .filter(|r| !r.repeat)
+            .map(|r| &r.set)
     }
 
     /// The `OnigmoEncoding` for a subject of Ruby encoding `enc`, or
@@ -4324,259 +4316,6 @@ impl Expansion {
                 Ok(buf.finish())
             }
         }
-    }
-}
-
-/// Look up the replacement string for a `String#sub`/`#gsub` match
-/// when the second argument is a `Hash`. Calls `Hash#[]` so that any
-/// user-defined `default` / `default_proc` fires; missing keys
-/// (where `[]` returns `nil` because no default is set) are replaced
-/// with the empty string. Values are coerced via `Object#to_s` per
-/// CRuby.
-/// Classify a regexp source as a single-byte class: `Some(set)` when
-/// the pattern matches exactly one ASCII character from `set`, and
-/// nothing else, under `option` (Onigmo's bits). Accepted: a top-level
-/// alternation of one-character atoms, or a single such atom, where an
-/// atom is a literal character, a `\`-escaped punctuation character,
-/// a control escape (`\n` `\t` `\r` `\f` `\v` `\a` `\e`), `\xHH` below
-/// 0x80, one of `\d` `\w` `\s` `\h` and their negations (ASCII-only in
-/// Ruby), or a bracket class of those plus ranges (`a-z`), optionally
-/// negated. The `i` option folds ASCII case. Everything else — a
-/// quantifier, a group, an anchor, `.`, a POSIX or nested class, `&&`,
-/// `x` mode, a non-ASCII source — is `None`: this is a pure
-/// recognizer, never a guess, so the caller's scan stays exact.
-///
-/// The set is meant for ASCII-only subjects: a negated class also
-/// matches non-ASCII characters (as whole characters), which the byte
-/// table cannot express, so callers must not use it on any other.
-fn single_byte_class_of(src: &[u8], option: u32) -> Option<[u64; 4]> {
-    if src.is_empty() || !src.is_ascii() || option & naraku_regex::ONIG_OPTION_EXTEND != 0 {
-        return None;
-    }
-    let mut set = [0u64; 4];
-    let mut i = 0;
-    loop {
-        i = byte_class_atom(src, i, &mut set)?;
-        // A quantifier would make the atom match more than one byte.
-        if i < src.len() && matches!(src[i], b'*' | b'+' | b'?' | b'{') {
-            return None;
-        }
-        if i == src.len() {
-            break;
-        }
-        if src[i] != b'|' {
-            return None;
-        }
-        i += 1;
-        if i == src.len() {
-            // A trailing `|` is an empty alternative: zero-width.
-            return None;
-        }
-    }
-    if option & naraku_regex::ONIG_OPTION_IGNORECASE != 0 {
-        for c in b'a'..=b'z' {
-            let u = c.to_ascii_uppercase();
-            if byte_set_has(&set, c) || byte_set_has(&set, u) {
-                byte_set_add(&mut set, c);
-                byte_set_add(&mut set, u);
-            }
-        }
-    }
-    Some(set)
-}
-
-fn byte_set_has(set: &[u64; 4], b: u8) -> bool {
-    set[(b >> 6) as usize] & (1u64 << (b & 63)) != 0
-}
-
-fn byte_set_add(set: &mut [u64; 4], b: u8) {
-    set[(b >> 6) as usize] |= 1u64 << (b & 63);
-}
-
-/// One character-or-class item of a pattern, as [`single_byte_class_of`]
-/// understands it.
-enum ByteClassItem {
-    /// One byte.
-    Byte(u8),
-    /// A predefined class (`\d` and friends), already as a set.
-    Set([u64; 4]),
-}
-
-/// Parse one top-level atom of `src` at `i` into `set`; the index past
-/// it, or `None` for anything that is not a one-byte atom.
-fn byte_class_atom(src: &[u8], i: usize, set: &mut [u64; 4]) -> Option<usize> {
-    match src[i] {
-        b'[' => byte_class_bracket(src, i + 1, set),
-        // Groups, quantifiers, anchors, any-char, an empty alternative
-        // or a stray `]`.
-        b'(' | b')' | b'*' | b'+' | b'?' | b'{' | b'}' | b'^' | b'$' | b'.' | b'|' | b']' => None,
-        _ => {
-            let (item, next) = byte_class_char(src, i)?;
-            match item {
-                ByteClassItem::Byte(b) => byte_set_add(set, b),
-                ByteClassItem::Set(s) => {
-                    for (d, x) in set.iter_mut().zip(s) {
-                        *d |= x;
-                    }
-                }
-            }
-            Some(next)
-        }
-    }
-}
-
-/// Parse a bracket class whose body starts at `i` (just past the `[`)
-/// into `set`; the index past the closing `]`.
-fn byte_class_bracket(src: &[u8], mut i: usize, set: &mut [u64; 4]) -> Option<usize> {
-    let negate = src.get(i) == Some(&b'^');
-    if negate {
-        i += 1;
-    }
-    let mut class = [0u64; 4];
-    let mut any = false;
-    loop {
-        match *src.get(i)? {
-            b']' if any => break,
-            // An empty class, a nested or POSIX class, an intersection.
-            b']' | b'[' => return None,
-            b'&' if src.get(i + 1) == Some(&b'&') => return None,
-            _ => {}
-        }
-        let (item, next) = byte_class_char(src, i)?;
-        any = true;
-        i = next;
-        match item {
-            ByteClassItem::Set(s) => {
-                for (d, x) in class.iter_mut().zip(s) {
-                    *d |= x;
-                }
-            }
-            // `a-z`: a range, unless the `-` is the last character
-            // before `]` (then it is a literal, added on the next turn).
-            ByteClassItem::Byte(lo) if src.get(i) == Some(&b'-') && src.get(i + 1) != Some(&b']') => {
-                if lo == b'-' {
-                    return None;
-                }
-                let (hi, next) = byte_class_char(src, i + 1)?;
-                let ByteClassItem::Byte(hi) = hi else {
-                    return None;
-                };
-                if lo > hi {
-                    return None;
-                }
-                for b in lo..=hi {
-                    byte_set_add(&mut class, b);
-                }
-                i = next;
-            }
-            ByteClassItem::Byte(b) => byte_set_add(&mut class, b),
-        }
-    }
-    if negate {
-        // Within ASCII: the callers only ever scan ASCII-only subjects.
-        class[0] = !class[0];
-        class[1] = !class[1];
-        class[2] = 0;
-        class[3] = 0;
-    }
-    for (d, x) in set.iter_mut().zip(class) {
-        *d |= x;
-    }
-    Some(i + 1)
-}
-
-/// Parse one character (literal or escaped) or predefined class at
-/// `i`; `None` for any escape the recognizer does not know.
-fn byte_class_char(src: &[u8], i: usize) -> Option<(ByteClassItem, usize)> {
-    let c = *src.get(i)?;
-    if c != b'\\' {
-        return Some((ByteClassItem::Byte(c), i + 1));
-    }
-    let e = *src.get(i + 1)?;
-    let byte = |b: u8| Some((ByteClassItem::Byte(b), i + 2));
-    let class = |members: &dyn Fn(u8) -> bool, negate: bool| {
-        let mut s = [0u64; 4];
-        for b in 0u8..128 {
-            if members(b) != negate {
-                byte_set_add(&mut s, b);
-            }
-        }
-        Some((ByteClassItem::Set(s), i + 2))
-    };
-    match e {
-        b'n' => byte(b'\n'),
-        b't' => byte(b'\t'),
-        b'r' => byte(b'\r'),
-        b'f' => byte(0x0c),
-        b'v' => byte(0x0b),
-        b'a' => byte(0x07),
-        b'e' => byte(0x1b),
-        b'd' | b'D' => class(&|b| b.is_ascii_digit(), e == b'D'),
-        b'w' | b'W' => class(&|b| b.is_ascii_alphanumeric() || b == b'_', e == b'W'),
-        b's' | b'S' => class(&|b| matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'), e == b'S'),
-        b'h' | b'H' => class(&|b| b.is_ascii_hexdigit(), e == b'H'),
-        b'x' => {
-            let hex = |k: usize| src.get(i + 2 + k).and_then(|d| (*d as char).to_digit(16));
-            let d0 = hex(0)?;
-            match hex(1) {
-                Some(d1) => {
-                    let v = d0 * 16 + d1;
-                    (v < 0x80).then(|| (ByteClassItem::Byte(v as u8), i + 4))
-                }
-                None => Some((ByteClassItem::Byte(d0 as u8), i + 3)),
-            }
-        }
-        // `\b` `\A` `\z` `\p{..}` `\k<..>` `\1` `\cX` `\u...` and the rest.
-        _ if e.is_ascii_alphanumeric() => None,
-        // An escaped punctuation character stands for itself.
-        _ => byte(e),
-    }
-}
-
-#[cfg(test)]
-mod byte_class_tests {
-    use super::single_byte_class_of;
-
-    fn members(src: &str, option: u32) -> Option<Vec<u8>> {
-        single_byte_class_of(src.as_bytes(), option)
-            .map(|set| (0u8..=255).filter(|b| super::byte_set_has(&set, *b)).collect())
-    }
-
-    #[test]
-    fn accepts_single_byte_classes() {
-        assert_eq!(members(">|<|&", 0), Some(b"&<>".to_vec()));
-        assert_eq!(members("['&\\\"<>]", 0), Some(b"\"&'<>".to_vec()));
-        assert_eq!(members("a", 0), Some(b"a".to_vec()));
-        assert_eq!(members("\\.", 0), Some(b".".to_vec()));
-        assert_eq!(members("[a-c]", 0), Some(b"abc".to_vec()));
-        assert_eq!(members("[-a]", 0), Some(b"-a".to_vec()));
-        assert_eq!(members("[a-]", 0), Some(b"-a".to_vec()));
-        assert_eq!(members("[\\-a]", 0), Some(b"-a".to_vec()));
-        assert_eq!(members("\\d", 0), Some(b"0123456789".to_vec()));
-        assert_eq!(members("[\\s]", 0), Some(b"\t\n\x0b\x0c\r ".to_vec()));
-        assert_eq!(members("\\x41|\\x2", 0), Some(b"\x02A".to_vec()));
-        assert_eq!(members("a\\|b", 0), None);
-        let uri = members("[^*\\-.0-9A-Z_a-z]", 0).unwrap();
-        assert!(uri.contains(&b'/') && uri.contains(&b' ') && uri.contains(&0));
-        assert!(!uri.contains(&b'-') && !uri.contains(&b'*') && !uri.contains(&b'Z'));
-        assert!(!uri.contains(&0x80) && !uri.contains(&0xff));
-        assert_eq!(
-            members("[a-c]", naraku_regex::ONIG_OPTION_IGNORECASE),
-            Some(b"ABCabc".to_vec())
-        );
-        assert_eq!(members("\\D", 0).map(|v| v.len()), Some(128 - 10));
-    }
-
-    #[test]
-    fn rejects_anything_else() {
-        for src in [
-            "", "a+", "a*", "a?", "a{1}", "[ab]+", "ab", "a|bc", "(a)", "(?:a)", ".", "^a", "a$",
-            "\\A", "\\ba", "\\1", "\\u0041", "\\p{Alpha}", "[[:alpha:]]", "[a[b]]", "[a&&b]",
-            "[]", "[^]", "[z-a]", "a|", "|a", "[--a]", "\\x80", "\\cA", "é", "[é]", "\\M-a",
-        ] {
-            assert_eq!(members(src, 0), None, "{src:?}");
-        }
-        assert_eq!(members("a", naraku_regex::ONIG_OPTION_EXTEND), None);
     }
 }
 
