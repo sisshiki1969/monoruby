@@ -86,6 +86,9 @@ pub(crate) struct Vm {
     /// Where `codegen` keeps the VM's class-version word; null until
     /// `codegen` exists. See [`class_version`].
     class_version_word: Cell<*const u32>,
+    /// Whether branch coverage is set up (`coverage::branch_markers`),
+    /// for the parser, which is handed no `Store`.
+    branch_markers: Cell<bool>,
 }
 
 impl Vm {
@@ -115,6 +118,7 @@ impl Vm {
             ivar_tys: RefCell::new(Default::default()),
             ancestry: RefCell::new(Default::default()),
             class_version_word: Cell::new(std::ptr::null()),
+            branch_markers: Cell::new(false),
         }
     }
 }
@@ -344,6 +348,8 @@ pub(crate) fn zero_probe_memos() {
         }
     });
 }
+
+pub(crate) static BRANCH_MARKERS: VmField<Cell<bool>> = VmField::new(|vm| &vm.branch_markers);
 
 pub(crate) static AS_CLASS_ID_CACHE: VmField<Cell<Option<ClassId>>> =
     VmField::new(|vm| &vm.as_class_id_cache);

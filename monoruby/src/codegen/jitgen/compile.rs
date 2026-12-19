@@ -606,8 +606,14 @@ impl<'a> JitContext<'a> {
                     state.exec_gc(ir, false, pc);
                 }
             }
-            // Touches no slot and no allocated register.
-            TraceIr::Cover(addr) => ir.push(AsmInst::Cover(addr)),
+            // Touches no slot and no allocated register. But a counted
+            // hit is observable: a frameless body that left after it by a
+            // redo exit (the caller performs the whole call again) would
+            // count it twice, so from here on its exits materialize.
+            TraceIr::Cover(addr) => {
+                state.unset_side_effect_guard();
+                ir.push(AsmInst::Cover(addr));
+            }
             TraceIr::LoopEnd => {
                 state.flush_gp(ir);
                 state.unset_side_effect_guard();

@@ -708,6 +708,7 @@ fn try_prism_inner(
         // warnings like "argument of top-level return is ignored".
         eval_parse: is_eval && !main_script,
         anon_forwarding,
+        branch_markers: crate::coverage::branch_markers(),
     });
     let root = ctx.tree.root();
     let mut lowerer = Lowerer::new(&ctx);

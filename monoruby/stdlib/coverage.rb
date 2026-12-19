@@ -25,7 +25,7 @@ module Coverage
     unless mode.is_a?(::Symbol)
       raise ::TypeError, "wrong argument type #{mode.class} (expected Symbol)"
     end
-    mode == :lines || mode == :methods || mode == :eval
+    mode == :lines || mode == :branches || mode == :methods || mode == :eval
   end
 
   def self.__type_name(obj) # :nodoc:
@@ -99,12 +99,26 @@ module Coverage
     end
     mode = ::Coverage.__send__(:__mode)
     res = {}
-    ::Coverage.__send__(:__peek).each do |path, lines, methods|
+    ::Coverage.__send__(:__peek).each do |path, lines, methods, branches|
       if mode == 0
         res[path] = lines.freeze
       else
         h = {}
         h[:lines] = lines.freeze if mode & MODE_LINES != 0
+        if mode & MODE_BRANCHES != 0
+          b = {}
+          id = 0
+          branches.each do |label, l1, c1, l2, c2, arms|
+            children = {}
+            b[[label, id, l1, c1, l2, c2]] = children
+            id += 1
+            arms.each do |alabel, al1, ac1, al2, ac2, count|
+              children[[alabel, id, al1, ac1, al2, ac2]] = count
+              id += 1
+            end
+          end
+          h[:branches] = b
+        end
         if mode & MODE_METHODS != 0
           m = {}
           methods.each do |owner, name, l1, c1, l2, c2, count|

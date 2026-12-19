@@ -4,6 +4,7 @@
 //!
 
 use super::*;
+use crate::parser::branch_kind;
 
 impl<'pr> Lowerer<'pr> {
     pub(super) fn lower_optional_statements(
@@ -46,6 +47,9 @@ impl<'pr> Lowerer<'pr> {
                 loc,
             },
         };
+        let location = node.location();
+        let then_ = self.mark_branch(then_, branch_kind::IF, &location, 0);
+        let else_ = self.mark_branch(else_, branch_kind::IF, &location, 1);
         Ok(Node {
             kind: NodeKind::If {
                 cond: Box::new(cond),
@@ -71,6 +75,11 @@ impl<'pr> Lowerer<'pr> {
                 loc,
             },
         };
+        let location = node.location();
+        // Branch 0 is the side a true condition takes (the `else`
+        // clause), as in CRuby.
+        let then_for_unless = self.mark_branch(then_for_unless, branch_kind::UNLESS, &location, 1);
+        let else_for_unless = self.mark_branch(else_for_unless, branch_kind::UNLESS, &location, 0);
         // ruruby has no separate `Unless` variant; it represents
         // `unless cond ; A ; else ; B ; end` as
         // `If { cond, then_: B, else_: A }` with the branches swapped.
@@ -89,6 +98,7 @@ impl<'pr> Lowerer<'pr> {
         let cond = self.lower_node(&node.predicate())?;
         let stmts = node.statements();
         let body = self.lower_optional_statements(stmts.as_ref(), loc)?;
+        let body = self.mark_branch(body, branch_kind::WHILE, &node.location(), 0);
         // bytecodegen's `gen_while_begin_postfix` (do-while semantics —
         // run body once before testing the condition) is only selected
         // when the body is `NodeKind::Begin { .. }`. Prism's
@@ -124,6 +134,7 @@ impl<'pr> Lowerer<'pr> {
         let cond = self.lower_node(&node.predicate())?;
         let stmts = node.statements();
         let body = self.lower_optional_statements(stmts.as_ref(), loc)?;
+        let body = self.mark_branch(body, branch_kind::UNTIL, &node.location(), 0);
         let body = if node.is_begin_modifier() {
             Node {
                 kind: NodeKind::Begin {

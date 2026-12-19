@@ -709,6 +709,11 @@ struct BytecodeGen<'a> {
     rescue_sites: Vec<(usize, Loc)>,
     /// `ISeqInfo::detached`, as instruction indices.
     detached: Vec<(usize, usize)>,
+    /// The labels at a `LoopStart`, which the loop's own back edges (and
+    /// `next`) jump to: a jump there does not count the loop's line again
+    /// (`Coverage`). Another label at the same place (the end of the
+    /// statement before the loop) does.
+    loop_heads: Vec<Label>,
     /// Where a method's body starts, past its parameter defaults: its
     /// call is counted there (`Coverage`), as CRuby's `:call` is raised
     /// there.
@@ -808,6 +813,7 @@ impl<'a> BytecodeGen<'a> {
             rescue_depth: 0,
             rescue_sites: vec![],
             detached: vec![],
+            loop_heads: vec![],
             body_start: 1,
             cur_loc: Loc::default(),
             ret_loc: None,
@@ -1493,6 +1499,14 @@ impl<'a> BytecodeGen<'a> {
         let label = self.labels.len();
         self.labels.push(None);
         Label(label)
+    }
+
+    /// The head of a loop: *label* (where its back edges go) and the
+    /// `LoopStart` there.
+    fn apply_loop_head(&mut self, label: Label, loc: Loc) {
+        self.apply_label(label);
+        self.loop_heads.push(label);
+        self.emit(BytecodeInst::LoopStart, loc);
     }
 
     /// apply current instruction pointer to the destination label.

@@ -16,9 +16,11 @@ use std::sync::atomic::{AtomicI8, Ordering};
 use crate::ast::{LvarCollector, ParseResult};
 use crate::globals::MonorubyErr;
 
+mod branch_sites;
 mod parse_error;
 mod prism_backend;
 mod trace_lines;
+pub(crate) use branch_sites::{BranchKey, CodePos, branch_bases, kind as branch_kind};
 pub(crate) use parse_error::ErrorLevel;
 pub(crate) use trace_lines::{SiteOp, SourceLines};
 
