@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-733d874d.js";
+            window.path_to_searchindex_js = "../../searchindex-7d0afec0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -220,7 +220,25 @@ naraku の <code>nk_program_t</code> を包む <code>Matcher</code> を持つ。
 </table>
 </div>
 <p><code>Region</code> は naraku のレイアウト（<code>[beg0, end0, beg1, end1, ...]</code>、未設定は
-<code>usize::MAX</code>）の <code>Vec&lt;usize&gt;</code>。<code>Regexp.timeout</code> は naraku の割り込み点
+<code>usize::MAX</code>）の <code>SmallVec&lt;[usize; 8]&gt;</code>（グループ 3 つまではヒープを使わない）。
+MatchData は <code>Region::raw()</code> から一度に組み立てる。</p>
+<p><strong>エンジンを通さない照合（<code>ByteRun</code>）。</strong> naraku の 1 回の探索は subject を
+読む前にプリフィルタ・DFA・捕獲用 VM の準備で数百命令かかり、<code>gsub(/\s+/, " ")</code>、
+<code>split(/,/)</code>、<code>scan(/\w+/)</code> のように短い一致が多いとそれが大半を占める。
+パターンが ASCII 1 バイトのクラス 1 つ（選択 <code>a|b</code>、ブラケット、<code>\d</code> <code>\w</code>
+<code>\s</code> <code>\h</code> とその否定、<code>i</code> は ASCII の大小を畳む。否定ブラケットでは畳んで
+から否定する）か、その後ろに <code>+</code> が 1 つだけのものなら、コンパイル時に
+<code>naraku_regex::ByteRun</code> に分類し、<code>run</code> / <code>is_match_from</code> /
+<code>run_without_region</code> は読んだバイトが ASCII の間は表引きで照合する。
+一致の前、または <code>+</code> の連続の直後に非 ASCII バイトが来たら、探索開始位置から
+エンジンに任せる（<code>\w</code> は全文字体系の文字、否定クラスは非 ASCII 文字すべて、
+<code>/k/i</code> はケルビン記号にも一致するので、ASCII 外の判断は常にエンジン）。
+ASCII 互換エンコーディングに限る。クラスが 1 バイトだけで、エンコーディングが
+ASCII バイトを他の文字の一部に使わない（UTF-8、EUC 系、CESU-8、1 バイト系）
+なら <code>memchr</code> で探し、非 ASCII でもエンジンに戻らない（Shift_JIS・Big5・GBK
+などは後続バイトが ASCII 域に入るので対象外）。<code>gsub</code> + Hash の 1 バイト
+クラス表引き（§3）も同じ分類を使う。</p>
+<p><code>Regexp.timeout</code> は naraku の割り込み点
 （<code>interrupt_check</code>）でスレッドローカルの締め切りを見る。</p>
 <p>Onigmo 時代は 7-bit の subject に US-ASCII で 2 本目のコンパイルを使って
 いた（Onigmo の UTF-8 コーデックが 7-bit データで遅かったため）。naraku の
@@ -602,7 +620,7 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <tr><td><code>$~</code> の格納</td><td>MFP の <code>vm_svar</code></td><td>同じ設計を意図的に写す: LEP の <code>LFP_SVAR</code>、遅延確保の <code>[$~, $_]</code>、ブロック / lambda が <code>outer</code> を辿る。追加で <code>is_internal_builtin</code>（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い）</td></tr>
 <tr><td><code>Regexp#match?</code> の <code>MatchData</code> 回避</td><td>あり（<code>rb_reg_match_p</code>）</td><td>あり（<code>match_pred</code>）。CRuby より広く <code>Array#grep</code> / <code>Enumerable#grep</code> も使う</td></tr>
 <tr><td><code>MatchData</code> オブジェクトの再利用</td><td><code>rb_reg_search0</code> が backref スロットの busy でない <code>MatchData</code> を再利用</td><td><strong>常に新規確保</strong>。40 バイトのペイロード、<code>SmallVec&lt;[Span; 2]&gt;</code> の inline 容量、コピー無しの CoW haystack スナップショットで緩和</td></tr>
-<tr><td><code>onig_region</code> の再利用</td><td>照合ごとに再利用</td><td><code>captures_from_pos</code> は照合ごとに <code>Region</code>（<code>Vec&lt;usize&gt;</code>）を確保。再利用は StringScanner のプリミティブ（スレッドローカル <code>Region</code>）<strong>のみ</strong>。naraku の照合状態はパターンごとに 1 つを使い回す</td></tr>
+<tr><td><code>onig_region</code> の再利用</td><td>照合ごとに再利用</td><td><code>captures_from_pos</code> は照合ごとに <code>Region</code>（<code>SmallVec</code>、グループ 3 つまではスタック上）を作る。再利用は StringScanner のプリミティブ（スレッドローカル <code>Region</code>）<strong>のみ</strong>。naraku の照合状態はパターンごとに 1 つを使い回す</td></tr>
 <tr><td>リテラル接頭辞の最適探索 / <code>ONIG_OPTION_FIND_NOT_EMPTY</code></td><td>使う</td><td>使わない。代わりに <code>scan</code> / <code>replace_repeat</code> / <code>replace_all_block_inner</code> / <code>scan_block_loop</code> で<strong>手動走査</strong>（クレートの <code>captures_iter</code> は CRuby が yield するはずのゼロ幅一致を落とすため）</td></tr>
 <tr><td><code>Regexp.timeout</code></td><td>強制（ReDoS 中断）</td><td>同じ。naraku の割り込み点（<code>interrupt_check</code>）がスレッドローカルの deadline を見て、<code>Regexp::TimeoutError</code> を上げる</td></tr>
 <tr><td>照合の線形時間保証（match cache）</td><td>あり（3.2 以降）。<code>onig_check_linear_time</code> が分類</td><td>naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も <code>Regexp.linear_time?</code> が true）</td></tr>
