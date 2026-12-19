@@ -42,7 +42,8 @@ const MAX_ERROR_PAR_LEN: usize = 50;
 fn quoted(name: &[u8]) -> String {
     if name.len() > MAX_ERROR_PAR_LEN - 3 {
         let mut cut = MAX_ERROR_PAR_LEN - 3;
-        // Onigmo copies whole characters; do not split a UTF-8 one.
+        // Onigmo cuts at the byte and may split a character, which
+        // leaves its message invalid; cut before that character instead.
         while cut > 0 && cut < name.len() && (name[cut] & 0xC0) == 0x80 {
             cut -= 1;
         }

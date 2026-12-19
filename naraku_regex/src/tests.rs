@@ -981,3 +981,76 @@ fn every_encoding_compiles() {
         assert_eq!(1, enc.char_len(&pat, pat.len()));
     }
 }
+
+#[test]
+fn match_errors_and_timeout_switch() {
+    // A `(*timeout=...)` switch in the pattern reads naraku's clock.
+    let re = Regex::new(r"(*timeout=0.000001)\A(a*)*\1b").unwrap();
+    let subject = "a".repeat(5000);
+    let err = re.search_bytes(subject.as_bytes(), 0, subject.len(), None);
+    if let Err(err) = err {
+        assert!(err.is_timeout(), "{}", err.message());
+    }
+    assert_eq!(None, deadline());
+    {
+        let _guard = set_timeout(Some(std::time::Duration::from_secs(60)));
+        assert!(deadline().is_some());
+    }
+    assert_eq!(None, deadline());
+    for (err, msg, code) in [
+        (
+            NK_ERR_MATCH_TIMEOUT,
+            "regexp match timeout",
+            Some(ONIGERR_TIMEOUT),
+        ),
+        (
+            NK_ERR_MATCH_INTERRUPTED,
+            "regexp match timeout",
+            Some(ONIGERR_TIMEOUT),
+        ),
+        (
+            NK_ERR_MATCH_STACK_LIMIT_EXCEEDED,
+            "match-stack limit over",
+            Some(ONIGERR_MATCH_STACK_LIMIT_OVER),
+        ),
+        (
+            NK_ERR_MEMORY_ALLOCATION_FAILED,
+            "failed to allocate memory",
+            Some(ONIGERR_MEMORY),
+        ),
+        (
+            NK_ERR_INVALID_BYTE_SEQUENCE,
+            "invalid byte sequence",
+            Some(ONIGERR_INVALID_WIDE_CHAR_VALUE),
+        ),
+    ] {
+        let e = OnigmoError::from_match_error(err);
+        assert_eq!(msg, e.message());
+        assert_eq!(code.map(|c| c as isize), e.code());
+    }
+    let other = OnigmoError::from_match_error(NK_ERR_EMPTY_CHAR_CLASS);
+    assert_eq!(None, other.code());
+    assert_eq!(Some(NK_ERR_EMPTY_CHAR_CLASS), other.naraku_code());
+}
+
+#[test]
+fn long_names_are_cut_as_onigmo_cuts_them() {
+    // Onigmo quotes at most MAX_ERROR_PAR_LEN - 3 bytes of a name, then
+    // `...`. It cuts in the middle of a character (CRuby's message then
+    // holds a lone lead byte); this cuts before that character instead.
+    let ascii = "y".repeat(60);
+    assert_eq!(
+        format!("invalid character property name {{{}...}}", "y".repeat(47)),
+        Regex::new(&format!(r"\p{{{ascii}}}"))
+            .unwrap_err()
+            .message()
+    );
+    let name = "x".repeat(46) + "日本";
+    let err = Regex::new(&format!(r"\p{{{name}}}")).unwrap_err();
+    assert_eq!(
+        format!("invalid character property name {{{}...}}", "x".repeat(46)),
+        err.message()
+    );
+    assert!(!messages::naraku_warning_message(9999).is_empty());
+    assert!(!messages::naraku_error_message(NK_ERR_EMPTY_CHAR_CLASS).is_empty());
+}

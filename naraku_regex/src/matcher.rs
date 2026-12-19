@@ -88,12 +88,6 @@ impl Matcher {
         unsafe { nk_program_linear_time(self.program) }
     }
 
-    pub(crate) fn program_size(&self) -> usize {
-        let _held = self.lock();
-        // SAFETY: under the lock.
-        unsafe { nk_program_size(self.program) }
-    }
-
     fn lock(&self) -> Held<'_> {
         while self
             .busy
