@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-3d7afcdd.js";
+            window.path_to_searchindex_js = "../searchindex-733d874d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -597,14 +597,16 @@ VALUE を鍵と値に持つ TypedData（mark で <code>st_foreach</code>）を C
 oj / ruby-prof / stackprof のような <code>st_table</code> を使う gem がこれで
 ビルドできる。</p>
 <h3 id="313-rubyreh段階-6"><a class="header" href="#313-rubyreh段階-6">3.13 <code>ruby/re.h</code>（段階 6）</a></h3>
-<p>strscan のように Onigmo を自分で回す拡張のための面。<code>ruby/onigmo.h</code> は
-monoruby がリンクしている <code>onigmo-regex</code> crate の <code>onigmo/onigmo.h</code>
-そのもの（Onigmo 6.2）で、<code>OnigRegion</code> / <code>struct re_registers</code> は本物の
-構造体なので <code>regs-&gt;beg[i]</code> の読み書きは CRuby と同じ。ただし crate の
-Onigmo は <code>RUBY</code> を定義せずにビルドされていて <code>OnigRegion</code> が
-<code>history_root</code> を持つ（32 バイト、CRuby は 24）ため、ヘッダの先頭で
-<code>USE_CAPTURE_HISTORY</code> を強制し、拡張がスタックに置く構造体をライブラリと
-そろえる（そろえないと <code>onig_region_init</code> がスタックを壊す）。</p>
+<p>strscan のように Onigmo を自分で回す拡張のための面。エンジンは naraku
+（<code>naraku_regex/naraku</code>、固定コミットのサブモジュール）で、<code>ruby/onigmo.h</code>
+は naraku の Onigmo 互換ヘッダ <code>include/naraku_onigmo.h</code>（Onigmo 6.2 の API）
+をほぼそのまま写したもの。<code>OnigRegion</code> / <code>struct re_registers</code> は本物の
+構造体なので <code>regs-&gt;beg[i]</code> の読み書きは CRuby と同じ。naraku には capture
+history が無く <code>OnigRegion</code> は <code>history_root</code> を持たない（24 バイト、CRuby と
+同じ）。<code>OnigEncodingType</code> は末尾に naraku の <code>naraku_encoding</code> ポインタを
+持ち、層は encoding のレコードをコピーする（<code>enc_register</code>）ので、
+ヘッダの構造体はライブラリのものと同じでなければならない。naraku の版を
+動かしたらこのヘッダも作り直す。</p>
 <p>拡張の <code>.so</code> は monoruby のバイナリのシンボルを解決できないので、
 <code>onig_search</code> / <code>onig_match</code> / <code>onig_region_*</code> / <code>onig_free</code> /
 <code>onig_name_to_backref_number</code> / <code>onig_foreach_name</code> /

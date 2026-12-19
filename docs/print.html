@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3d7afcdd.js";
+            window.path_to_searchindex_js = "searchindex-733d874d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12418,31 +12418,44 @@ String 側の表現（共有部分文字列、code range、<code>regex_view</cod
 <a href="#string-の実装と最適化">string.md</a> が前提になる。共通の前提は <a href="design/runtime_optimization">README.md</a>。</p>
 <hr>
 <h2 id="1-エンジンとコンパイル済みパターン"><a class="header" href="#1-エンジンとコンパイル済みパターン">1. エンジンとコンパイル済みパターン</a></h2>
-<h3 id="11-onigmo-regex-クレート"><a class="header" href="#11-onigmo-regex-クレート">1.1 <code>onigmo-regex</code> クレート</a></h3>
-<p>エンジンは CRuby と同じ Onigmo で、<code>onigmo-regex</code> クレート（git 依存）が
-束ねている。<code>Regex</code> は生の <code>re_pattern_buffer</code> ポインタ、コンパイル時の
-パターンバイト列、オプション語、<code>OnigmoEncoding</code>、コンパイル時の診断
-<code>Vec&lt;String&gt;</code> を持ち、<code>unsafe impl Send + Sync</code> なので、プロセス全体で 1 つの
-<code>Arc&lt;Regex&gt;</code> をスレッド間で共有できる。</p>
-<p>構築は <code>Regex::new_bytes_with_encoding</code> の 1 本に集約され、<code>onig_new</code> を
-<code>OnigSyntaxRuby</code> で呼び、Onigmo の <code>onig_syntax_warn</code> 出力をフックで拾って
-<code>warnings</code> に溜める。</p>
-<p>照合の入口は 3 つ:</p>
+<h3 id="11-naraku_regex-クレート"><a class="header" href="#11-naraku_regex-クレート">1.1 <code>naraku_regex</code> クレート</a></h3>
+<p>エンジンは naraku（makenowjust/naraku、CRuby の正規表現と互換を目指す
+エンジン）で、ワークスペースの <code>naraku_regex</code> クレートが naraku の
+ネイティブ API を束ねている。naraku の C ソースはサブモジュール
+<code>naraku_regex/naraku</code> で、API の変更に備えて <strong>1 つのコミットに固定</strong>して
+いる。<code>build.rs</code> が <code>cc</code> でビルドし、bindgen でバインディングを作る。</p>
+<p><code>Regex</code> はパターンのバイト列、オプション語、<code>OnigmoEncoding</code>、コンパイル時の
+診断 <code>Vec&lt;String&gt;</code>（CRuby の文言に直したもの、<code>messages.rs</code>）、グループ名、
+naraku の <code>nk_program_t</code> を包む <code>Matcher</code> を持つ。<code>nk_pattern_new</code> で解析し、
+プログラムを作ったらパターンは捨てる（naraku のコンパイルは遅延で、
+<code>Regexp.linear_time?</code> が聞かれたときだけ全体をコンパイルする）。</p>
+<p>照合の状態（<code>nk_match_state_t</code>）はパターンごとに 1 つ、初回の照合で作って
+使い回す。naraku の Onigmo 互換層は C 拡張のスレッド安全のために照合ごとに
+状態を作り直し、それが 1 回あたりの主なコストだった。monoruby は GVL の
+下で照合するので、<code>Matcher</code> のスピンロック 1 つで足りる（ロックが取れない
+再入は起きない）。</p>
+<p>照合の入口:</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>入口</th><th>Onigmo</th><th>Region</th></tr>
+<tr><th>入口</th><th>naraku</th><th>Region</th></tr>
 </thead>
 <tbody>
-<tr><td><code>captures_from_pos</code></td><td><code>onig_search</code></td><td><strong>呼び出しごとに新規確保</strong>（<code>onig_region_new</code> / <code>free</code> が 1 回ずつ）</td></tr>
-<tr><td><code>match_at_with_region</code></td><td><code>onig_match</code>（アンカー、前方探索無し）</td><td>呼び出し側が持つ再利用 <code>Region</code></td></tr>
-<tr><td><code>search_with_region</code></td><td><code>onig_search</code></td><td>同上</td></tr>
+<tr><td><code>captures_from_pos</code></td><td><code>nk_search</code> / <code>nk_search_in_span</code></td><td>呼び出しごとに新規</td></tr>
+<tr><td><code>match_at_with_region</code></td><td><code>nk_match_at</code>（アンカー）</td><td>呼び出し側が持つ再利用 <code>Region</code></td></tr>
+<tr><td><code>search_with_region</code></td><td><code>nk_search</code></td><td>同上</td></tr>
+<tr><td><code>search_backward_with_region</code> / <code>rcaptures_*</code></td><td><code>nk_search_backward</code></td><td><code>String#rindex</code> / <code>#byterindex</code>（§3）</td></tr>
+<tr><td><code>is_match_from</code></td><td><code>nk_search_exists</code></td><td>持たない</td></tr>
 </tbody>
 </table>
 </div>
-<p>後ろ 2 つは StringScanner のために追加された（§3.6）。<code>Captures</code> は
-<code>Region</code> と haystack への <code>&amp;str</code> を持ち、グループ参照はレジスタ配列を直接
-読むのでグループごとの確保は無い。</p>
+<p><code>Region</code> は naraku のレイアウト（<code>[beg0, end0, beg1, end1, ...]</code>、未設定は
+<code>usize::MAX</code>）の <code>Vec&lt;usize&gt;</code>。<code>Regexp.timeout</code> は naraku の割り込み点
+（<code>interrupt_check</code>）でスレッドローカルの締め切りを見る。</p>
+<p>Onigmo 時代は 7-bit の subject に US-ASCII で 2 本目のコンパイルを使って
+いた（Onigmo の UTF-8 コーデックが 7-bit データで遅かったため）。naraku の
+UTF-8 エンジンはそうではなく、2 本目のコンパイルと照合状態の方が高く
+ついたので廃止した（動的に作る Regexp で Ir −35 %）。</p>
 <h3 id="12-regexpinner"><a class="header" href="#12-regexpinner">1.2 <code>RegexpInner</code></a></h3>
 <pre><code>regex: Arc&lt;Regex&gt;            // 共有されるコンパイル済みパターン
 source: Arc&lt;[u8]&gt;            // CRuby から見える #source の生バイト列（\u{} 展開前）
@@ -12769,7 +12782,7 @@ splice 端点が UTF-8 境界なら変更後の code range 分類を O(1) に短
 する。</p>
 <p>Rust 側の <code>String#__strscan_match</code>:</p>
 <ul>
-<li><code>thread_local! STRSCAN_REGION: RefCell&lt;onigmo_regex::Region&gt;</code> — <strong>スレッド
+<li><code>thread_local! STRSCAN_REGION: RefCell&lt;naraku_regex::Region&gt;</code> — <strong>スレッド
 全体で 1 つの再利用 region</strong> なので、グループ無しのヒットは確保ゼロ。</li>
 <li>String パターンはリテラルバイト列: アンカー時 <code>starts_with</code>、それ以外は
 <code>windows().position()</code> — Onigmo に入らない。</li>
@@ -12819,12 +12832,14 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <tr><td><code>$~</code> の格納</td><td>MFP の <code>vm_svar</code></td><td>同じ設計を意図的に写す: LEP の <code>LFP_SVAR</code>、遅延確保の <code>[$~, $_]</code>、ブロック / lambda が <code>outer</code> を辿る。追加で <code>is_internal_builtin</code>（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い）</td></tr>
 <tr><td><code>Regexp#match?</code> の <code>MatchData</code> 回避</td><td>あり（<code>rb_reg_match_p</code>）</td><td>あり（<code>match_pred</code>）。CRuby より広く <code>Array#grep</code> / <code>Enumerable#grep</code> も使う</td></tr>
 <tr><td><code>MatchData</code> オブジェクトの再利用</td><td><code>rb_reg_search0</code> が backref スロットの busy でない <code>MatchData</code> を再利用</td><td><strong>常に新規確保</strong>。40 バイトのペイロード、<code>SmallVec&lt;[Span; 2]&gt;</code> の inline 容量、コピー無しの CoW haystack スナップショットで緩和</td></tr>
-<tr><td><code>onig_region</code> の再利用</td><td>照合ごとに再利用</td><td><code>captures_from_pos</code> は照合ごとに <code>OnigRegion</code> を確保・解放。再利用は StringScanner のプリミティブ（スレッドローカル <code>Region</code>）<strong>のみ</strong>（<code>onig_region_clear</code> + memset で約 3.3 %）</td></tr>
+<tr><td><code>onig_region</code> の再利用</td><td>照合ごとに再利用</td><td><code>captures_from_pos</code> は照合ごとに <code>Region</code>（<code>Vec&lt;usize&gt;</code>）を確保。再利用は StringScanner のプリミティブ（スレッドローカル <code>Region</code>）<strong>のみ</strong>。naraku の照合状態はパターンごとに 1 つを使い回す</td></tr>
 <tr><td>リテラル接頭辞の最適探索 / <code>ONIG_OPTION_FIND_NOT_EMPTY</code></td><td>使う</td><td>使わない。代わりに <code>scan</code> / <code>replace_repeat</code> / <code>replace_all_block_inner</code> / <code>scan_block_loop</code> で<strong>手動走査</strong>（クレートの <code>captures_iter</code> は CRuby が yield するはずのゼロ幅一致を落とすため）</td></tr>
-<tr><td><code>Regexp.timeout</code></td><td>強制（ReDoS 中断）</td><td>同じ。<code>onig_set_interrupt_func</code> のフックが読むスレッドローカルの deadline を match ループ内で観測し、<code>Regexp::TimeoutError</code> を上げる。CRuby は <code>rb_reg_timeout_p</code> を同じ位置で呼ぶ</td></tr>
-<tr><td>照合の線形時間保証（match cache）</td><td>あり（3.2 以降）。<code>onig_check_linear_time</code> が分類</td><td>同じ。vendored Onigmo に移植済みで、<code>num_fails</code> が <code>(end - str) * num_cache_opcodes</code> を越えてから遅延で有効化するので、線形しか戻らない照合は走査もバッファ確保もしない</td></tr>
+<tr><td><code>Regexp.timeout</code></td><td>強制（ReDoS 中断）</td><td>同じ。naraku の割り込み点（<code>interrupt_check</code>）がスレッドローカルの deadline を見て、<code>Regexp::TimeoutError</code> を上げる</td></tr>
+<tr><td>照合の線形時間保証（match cache）</td><td>あり（3.2 以降）。<code>onig_check_linear_time</code> が分類</td><td>naraku の memoization。CRuby より広く線形になる（再帰しない部分式呼び出し、先読み内の捕獲、入れ子の大きい有界反復も <code>Regexp.linear_time?</code> が true）</td></tr>
 <tr><td><code>Regexp#==</code> / <code>#hash</code></td><td><code>hash</code> はエンコーディングフラグを無視、<code>==</code> は無視しない</td><td>同じ非対称を写す: <code>==</code> は <code>REGEXP_EQ_OPTION_MASK</code>（m / i / x）+ <code>declared_encoding</code>、<code>hash</code> はソース + マスクのみ</td></tr>
-<tr><td>エラーメッセージ</td><td>Onigmo の文言 + <code>: /&lt;source&gt;/</code></td><td><code>pre_validate_regex</code> / <code>expand_unicode_braces</code> / キャッシュミスのエラー腕が CRuby の文言を手で再現</td></tr>
+<tr><td>エラーメッセージ</td><td>Onigmo の文言 + <code>: /&lt;source&gt;/</code></td><td><code>pre_validate_regex</code> / <code>expand_unicode_braces</code> が CRuby の文言を手で再現し、naraku のエラー・警告コードは <code>naraku_regex/src/messages.rs</code> が Onigmo の文言に写す</td></tr>
+<tr><td>Onigmo のバグ</td><td>そのまま</td><td>naraku の修正に従う（<code>naraku_regex/naraku/docs/en/spec/onigmo_bugs/</code>）。例: 後読みの制限が無い、<code>\K</code> を look-around 内で拒否、Windows-1252 などの 0x80–0x9F の印字可能文字（<code>String#inspect</code> も変わる）、<code>(?&lt;a+&gt;)</code> のような名前を受ける</td></tr>
+<tr><td>Unicode の版</td><td>17.0</td><td>naraku の 18.0（<code>Encoding::UNICODE_VERSION</code>、RbConfig も 18.0.0）。<code>String#upcase</code> などの大文字小文字表は従来どおり 17.0</td></tr>
 <tr><td><code>String#index</code>（String needle）</td><td><code>$~</code> を設定しない</td><td>同じ（issue #721）。さらにエンジンにも入らない</td></tr>
 <tr><td><code>\k&lt;name&gt;</code> の重複名</td><td>最後に参加したグループ</td><td>同じ（<code>get_group_members</code> 上で実装）</td></tr>
 <tr><td><code>Regexp#initialize</code></td><td>private、再初期化は raise</td><td>private で常に raise: frozen リテラルは <code>FrozenError</code>、それ以外は <code>TypeError: already initialized regexp</code>。埋めるのは <code>allocate</code> の placeholder 経路だけ</td></tr>
@@ -12836,17 +12851,13 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <ol>
 <li><code>REGEX_CACHE</code> と <code>NATIVE_CACHE</code> は上限が無く evict されない。<code>REGEX_CACHE</code>
 は構築のたびに<strong>書き込み</strong>ロックを取りキー <code>String</code> を確保する。</li>
-<li><code>captures_from_pos</code> は照合ごとに <code>OnigRegion</code> を確保・解放する。再利用は
+<li><code>captures_from_pos</code> は照合ごとに <code>Region</code> を確保する。再利用は
 StringScanner だけ。</li>
 <li><code>$~</code> の死活解析が無いので <code>str =~ /x/</code> と <code>case … when /x/</code> は結果を
 使わなくても評価ごとに <code>MatchData</code> を確保する。</li>
-<li>match cache は入れ子の <code>OP_REPEAT</code> を扱えない。小さい有界反復は
-Onigmo が展開するので該当しないが（<code>/(?:a{1,2}){1,3}/</code> は true）、
-展開の閾値を越える反復の入れ子 —— <code>/(?:a{10,20})+/</code>、
-<code>/(a{100,200})*/</code> など —— は false になる。CRuby も同じ
-（<code>count_num_cache_opcodes_inner</code> の “A nested OP_REPEAT is not yet
-supported”）。<code>Regexp.linear_time?</code> が false を返すものを縛るには
-<code>Regexp.timeout</code> を使う。</li>
+<li>naraku の memoization が効かないパターン（後方参照、再帰する部分式
+呼び出し、不在演算子など）は <code>Regexp.linear_time?</code> が false を返す。
+それを縛るには <code>Regexp.timeout</code> を使う。</li>
 <li><code>Regexp#multiline?</code> は未実装。</li>
 <li>非 UTF-8 レシーバに対する Regexp 付き <code>String#slice!</code>、同一エンコーディング
 の多バイト <code>tr</code> / <code>count</code> 集合は追記予定として <code>string.rs</code> に記録がある。</li>
@@ -13292,14 +13303,16 @@ VALUE を鍵と値に持つ TypedData（mark で <code>st_foreach</code>）を C
 oj / ruby-prof / stackprof のような <code>st_table</code> を使う gem がこれで
 ビルドできる。</p>
 <h3 id="313-rubyreh段階-6"><a class="header" href="#313-rubyreh段階-6">3.13 <code>ruby/re.h</code>（段階 6）</a></h3>
-<p>strscan のように Onigmo を自分で回す拡張のための面。<code>ruby/onigmo.h</code> は
-monoruby がリンクしている <code>onigmo-regex</code> crate の <code>onigmo/onigmo.h</code>
-そのもの（Onigmo 6.2）で、<code>OnigRegion</code> / <code>struct re_registers</code> は本物の
-構造体なので <code>regs-&gt;beg[i]</code> の読み書きは CRuby と同じ。ただし crate の
-Onigmo は <code>RUBY</code> を定義せずにビルドされていて <code>OnigRegion</code> が
-<code>history_root</code> を持つ（32 バイト、CRuby は 24）ため、ヘッダの先頭で
-<code>USE_CAPTURE_HISTORY</code> を強制し、拡張がスタックに置く構造体をライブラリと
-そろえる（そろえないと <code>onig_region_init</code> がスタックを壊す）。</p>
+<p>strscan のように Onigmo を自分で回す拡張のための面。エンジンは naraku
+（<code>naraku_regex/naraku</code>、固定コミットのサブモジュール）で、<code>ruby/onigmo.h</code>
+は naraku の Onigmo 互換ヘッダ <code>include/naraku_onigmo.h</code>（Onigmo 6.2 の API）
+をほぼそのまま写したもの。<code>OnigRegion</code> / <code>struct re_registers</code> は本物の
+構造体なので <code>regs-&gt;beg[i]</code> の読み書きは CRuby と同じ。naraku には capture
+history が無く <code>OnigRegion</code> は <code>history_root</code> を持たない（24 バイト、CRuby と
+同じ）。<code>OnigEncodingType</code> は末尾に naraku の <code>naraku_encoding</code> ポインタを
+持ち、層は encoding のレコードをコピーする（<code>enc_register</code>）ので、
+ヘッダの構造体はライブラリのものと同じでなければならない。naraku の版を
+動かしたらこのヘッダも作り直す。</p>
 <p>拡張の <code>.so</code> は monoruby のバイナリのシンボルを解決できないので、
 <code>onig_search</code> / <code>onig_match</code> / <code>onig_region_*</code> / <code>onig_free</code> /
 <code>onig_name_to_backref_number</code> / <code>onig_foreach_name</code> /
