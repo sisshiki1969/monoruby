@@ -19,6 +19,22 @@ fn encode_span(m: Option<(usize, usize)>) -> Span {
     }
 }
 
+/// The spans of a match's region, sized once (a pattern with more
+/// groups than the inline two would otherwise grow the vector as it
+/// went).
+fn encode_region(region: &naraku_regex::Region) -> SmallVec<[Span; 2]> {
+    let raw = region.raw();
+    let mut spans = SmallVec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        spans.push(if pair[0] == usize::MAX {
+            NO_MATCH
+        } else {
+            (pair[0] as u32, pair[1] as u32)
+        });
+    }
+    spans
+}
+
 #[inline]
 fn decode_span(span: Span) -> Option<(usize, usize)> {
     if span == NO_MATCH {
@@ -107,14 +123,10 @@ impl MatchDataInner {
             heystack.len() < u32::MAX as usize,
             "match subject longer than 4GiB is not supported"
         );
-        let matches = captures
-            .iter()
-            .map(|m| encode_span(m.as_ref().map(|m| (m.start(), m.end()))))
-            .collect();
         MatchDataInner {
             regex: None,
             heystack: Self::snapshot(heystack, resolved),
-            matches,
+            matches: encode_region(captures.region()),
             substring: false,
             char_cached: false,
         }
@@ -199,13 +211,10 @@ impl MatchDataInner {
             len < u32::MAX as usize,
             "match subject longer than 4GiB is not supported"
         );
-        let matches = (0..captures.len())
-            .map(|i| encode_span(captures.pos(i)))
-            .collect();
         MatchDataInner {
             regex: None,
             heystack: string_substring(heystack, 0, len),
-            matches,
+            matches: encode_region(captures.region()),
             substring: false,
             char_cached: false,
         }
