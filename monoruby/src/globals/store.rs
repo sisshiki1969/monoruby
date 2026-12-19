@@ -132,6 +132,8 @@ pub struct Store {
     /// is asked for too. Non-zero means nothing is compiled and nothing
     /// compiled is entered.
     pub(crate) trace_level: u8,
+    /// What `Coverage` counts (`crate::coverage`).
+    pub(crate) coverage: crate::coverage::Coverage,
     /// Whether any object has had an instance-variable order recorded
     /// (`Store::ordered_ivars`): until one has, no listing looks for one.
     pub(crate) ivar_order_used: bool,
@@ -506,6 +508,7 @@ impl Store {
             basic_ops: basic_op::BasicOpTable::new(),
             iseqs: vec![],
             trace_level: 0,
+            coverage: crate::coverage::Coverage::default(),
             ivar_order_used: false,
             trace_saved_hints: vec![],
             trace_saved_entries: vec![],

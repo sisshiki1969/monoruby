@@ -163,6 +163,15 @@ impl Codegen {
                     None => 0,
                 };
                 let funcid = proc.func_id().get();
+                // `Coverage`: the call of a covered `define_method` method.
+                if let Some(addr) = globals.store.coverage.bmethod_addr(fid) {
+                    monoasm_arm64!(&mut self.jit,
+                        mov x9, (addr as u64);
+                        ldr x10, [x9];
+                        add x10, x10, #1;
+                        str x10, [x9];
+                    );
+                }
                 // Pre-load the outer pointer into X12 (caller-saved, but we
                 // don't call anything between this and the str below).
                 monoasm_arm64!(&mut self.jit,

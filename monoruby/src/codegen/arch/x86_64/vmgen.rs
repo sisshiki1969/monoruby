@@ -546,6 +546,7 @@ impl Codegen {
             store_const: self.vm_store_const(),
             loop_start: self.vm_loop_start(),
             loop_end: self.vm_loop_end(),
+            cover: self.vm_cover(),
             load_ivar: self.vm_load_ivar(),
             store_ivar: self.vm_store_ivar(),
             check_const: self.vm_check_const(),
@@ -1221,6 +1222,18 @@ impl Codegen {
 
     fn vm_loop_end(&mut self) -> CodePtr {
         let label = self.jit.get_current_address();
+        self.fetch_and_dispatch();
+        label
+    }
+
+    /// op 9 `Cover`: add one to the counter at the address in the second
+    /// word (`crate::coverage`).
+    fn vm_cover(&mut self) -> CodePtr {
+        let label = self.jit.get_current_address();
+        monoasm! { &mut self.jit,
+            movq rax, [r13 - 8];
+            addq [rax], 1;
+        };
         self.fetch_and_dispatch();
         label
     }

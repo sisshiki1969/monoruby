@@ -97,6 +97,7 @@ impl Codegen {
         // loop_start (14): drives the loop (partial) JIT and polls GC/signals
         // on the back-edge (see `a64_op_loop_start`).
         let loop_end = self.a64_op_loop();
+        let cover = self.a64_op_cover();
         let loop_start = self.a64_op_loop_start();
 
         // branches (the shared `branch` target lives inside `br_inst`).
@@ -238,6 +239,7 @@ impl Codegen {
             store_const,
             loop_start,
             loop_end,
+            cover,
             load_ivar,
             store_ivar,
             check_const,
@@ -1247,6 +1249,21 @@ impl Codegen {
             mov x9, (runtime::ensure_end as *const () as u64);
             blr x9;
             cbnz x0, raise;
+            add x(PC.0), x(PC.0), #(16);
+        );
+        self.a64_fetch_and_dispatch();
+        p
+    }
+
+    /// op 9 `Cover`: add one to the counter at the address in the second
+    /// word (`crate::coverage`). x86 `vm_cover`.
+    pub(in crate::codegen) fn a64_op_cover(&mut self) -> CodePtr {
+        let p = self.jit.get_current_address();
+        monoasm_arm64!(&mut self.jit,
+            ldr x9, [x(PC.0), #(8)];
+            ldr x10, [x9];
+            add x10, x10, #(1);
+            str x10, [x9];
             add x(PC.0), x(PC.0), #(16);
         );
         self.a64_fetch_and_dispatch();

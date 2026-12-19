@@ -4,9 +4,11 @@ use crate::ast::{
     ArgList, BinOp, BlockInfo, CaseBranch, CmpKind, Loc, LvarCollector, Node, NodeKind,
     ParseResult, RescueEntry, SourceInfoRef, UnOp,
 };
+use crate::coverage::UnitKind;
 use num::{BigInt, ToPrimitive};
 
 mod binary;
+mod coverage;
 mod defined;
 mod encode;
 mod expression;
@@ -19,20 +21,26 @@ use inst::*;
 pub fn bytecode_compile_script(globals: &mut Globals, mut result: ParseResult) -> Result<FuncId> {
     globals.store.compile_warnings.append(&mut result.warnings);
     let (main_fid, info) = globals.store.new_main(result)?;
-    bytecode_compile(globals, main_fid, info, None)?;
+    bytecode_compile(globals, main_fid, info, None, UnitKind::Script)?;
     Ok(main_fid)
 }
 
-pub fn bytecode_compile_eval(
+///
+/// Compile an `eval`'s source. *kind* is [`UnitKind::Script`] for the
+/// main script, which runs as an eval of the top-level binding but is
+/// covered as the file it is.
+///
+pub(crate) fn bytecode_compile_eval(
     globals: &mut Globals,
     mut result: ParseResult,
     outer: ISeqId,
     loc: Loc,
     binding: Option<LvarCollector>,
+    kind: UnitKind,
 ) -> Result<FuncId> {
     globals.store.compile_warnings.append(&mut result.warnings);
     let (main_fid, info) = globals.store.new_eval(outer, result, loc)?;
-    bytecode_compile(globals, main_fid, info, binding)?;
+    bytecode_compile(globals, main_fid, info, binding, kind)?;
     Ok(main_fid)
 }
 
@@ -51,11 +59,25 @@ fn bytecode_compile(
     main_fid: FuncId,
     info: CompileInfo,
     binding: Option<LvarCollector>,
+    kind: UnitKind,
 ) -> Result<()> {
     assert!(globals.store.func_len() > main_fid.get() as usize);
     #[cfg(feature = "prof")]
     let _phase = crate::prof::phase(crate::prof::Phase::Parse);
-    compile_iseq(&mut globals.store, main_fid, info, binding)?;
+    if globals.store.coverage.wants_unit() {
+        let source = globals.store[globals.store[main_fid].as_iseq()].sourceinfo.clone();
+        globals.store.coverage.begin_unit(
+            kind,
+            &source.file_name(),
+            &source.code,
+            source.newline_added,
+            source.line_offset + 1,
+            source.untraced,
+        );
+    }
+    let res = compile_iseq(&mut globals.store, main_fid, info, binding);
+    globals.store.coverage.end_unit();
+    res?;
     let mut fid = main_fid;
     while globals.store.func_len() > fid.get() as usize {
         globals.gen_wrapper(fid);
@@ -685,6 +707,12 @@ struct BytecodeGen<'a> {
     /// instruction, and the clause. They become the iseq's
     /// `rescue_sites` (TracePoint's `:rescue`).
     rescue_sites: Vec<(usize, Loc)>,
+    /// `ISeqInfo::detached`, as instruction indices.
+    detached: Vec<(usize, usize)>,
+    /// Where a method's body starts, past its parameter defaults: its
+    /// call is counted there (`Coverage`), as CRuby's `:call` is raised
+    /// there.
+    body_start: usize,
     /// The node being compiled: what an instruction emitted with no
     /// location of its own (a `Mov`, a literal, `Ret`) is recorded
     /// under, so that every instruction of a statement lies inside it in
@@ -779,6 +807,8 @@ impl<'a> BytecodeGen<'a> {
             scope_locals: vec![],
             rescue_depth: 0,
             rescue_sites: vec![],
+            detached: vec![],
+            body_start: 1,
             cur_loc: Loc::default(),
             ret_loc: None,
             block_param,
@@ -949,12 +979,15 @@ impl<'a> BytecodeGen<'a> {
         // A hinted method is answered without a frame, so it would raise no
         // `:call` in trace mode (`Store::trace_unhint`): a body compiled
         // there simply goes without the hint.
+        // Nor does a body that counts its calls or its lines.
         if !prologue_has_side_effects
             && self.store.trace_level == 0
+            && !self.store.coverage.covering()
             && let Some(hint) = self.hint(&ast, info.params.req_num())
         {
             self.store[self.iseq_id].hint = hint;
         }
+        self.body_start = self.ir.len();
         self.apply_label(self.redo_label);
         self.gen_expr(ast, UseMode2::Ret)?;
         self.replace_init(&info.params);

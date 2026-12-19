@@ -386,6 +386,8 @@ pub(crate) enum TraceIr {
         jit_addr: *const u8,
     },
     LoopEnd,
+    /// `Coverage`: add one to the counter at this address.
+    Cover(usize),
 }
 
 impl TraceIr {
@@ -419,6 +421,7 @@ impl TraceIr {
                     TraceIr::FrozenLiteral(SlotId::new(op1_w), Value::from_u64(op2))
                 }
                 Opcode::Literal => TraceIr::Literal(SlotId::new(op1_w), Value::from_u64(op2)),
+                Opcode::Cover => TraceIr::Cover(op2 as usize),
                 Opcode::StringFreeze => {
                     TraceIr::StringFreeze(SlotId::new(op1_w), Value::from_u64(op2))
                 }
@@ -940,7 +943,8 @@ impl TraceIr {
             | TraceIr::DefinedIvar { .. }
             | TraceIr::DefinedCvar { .. }
             | TraceIr::LoopStart { .. }
-            | TraceIr::LoopEnd => false,
+            | TraceIr::LoopEnd
+            | TraceIr::Cover(..) => false,
             TraceIr::ArrayConcat { .. }
             | TraceIr::Hash { .. }
             | TraceIr::HashInsert { .. }
@@ -1059,7 +1063,8 @@ impl TraceIr {
             | TraceIr::DefinedIvar { .. }
             | TraceIr::DefinedCvar { .. }
             | TraceIr::LoopStart { .. }
-            | TraceIr::LoopEnd => ReadSlots::new(),
+            | TraceIr::LoopEnd
+            | TraceIr::Cover(..) => ReadSlots::new(),
             TraceIr::CondBr(slot, ..)
             | TraceIr::NilBr(slot, _)
             | TraceIr::CheckLocal(slot, _)
@@ -1576,6 +1581,7 @@ impl TraceIr {
                 format!("loop_start counter={counter} jit-addr={:?}", jit_addr)
             }
             TraceIr::LoopEnd => "loop_end".to_string(),
+            TraceIr::Cover(addr) => format!("cover {addr:#x}"),
         };
         Some(s)
     }

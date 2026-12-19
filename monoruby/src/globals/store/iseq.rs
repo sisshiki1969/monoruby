@@ -293,6 +293,13 @@ pub struct ISeqInfo {
     ///
     pub(crate) rescue_sites: Vec<(u32, Loc)>,
     ///
+    /// The exception-path copies of `ensure` bodies, as instruction
+    /// ranges: CRuby compiles each into an iseq of its own, so where its
+    /// `:line`s are is worked out apart from the code around it
+    /// ([`SourceLines::line_sites`](crate::parser::SourceLines::line_sites)).
+    ///
+    pub(crate) detached: Vec<(u32, u32)>,
+    ///
     /// The refinement set code written in this body resolves under, or
     /// `None` to inherit the enclosing body's (see
     /// `Store::iseq_refinements`, the only reader).
@@ -490,6 +497,7 @@ impl ISeqInfo {
             uses_block: false,
             nested_definee: None,
             rescue_sites: Vec::new(),
+            detached: Vec::new(),
             refinements: None,
             singleton_classdef: false,
             module_classdef: false,

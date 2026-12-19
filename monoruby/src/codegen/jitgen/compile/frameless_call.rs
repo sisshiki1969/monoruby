@@ -393,6 +393,7 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             // "Loops" section above).
             | TraceIr::LoopStart { .. }
             | TraceIr::LoopEnd
+            | TraceIr::Cover(..)
             | TraceIr::InlineCache => true,
             // A short multiple assignment copies an `Array` in place and
             // deopts on anything else (`AsmInst::ExpandArrayGuarded`).

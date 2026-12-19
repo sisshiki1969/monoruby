@@ -3,7 +3,7 @@ use crate::alloc::GC;
 use crate::ast::{Loc, SourceInfoRef};
 use crate::bytecode::BytecodePtr;
 use crate::executor::Cfp;
-use crate::parser::SourceLines;
+use crate::parser::{SiteOp, SourceLines};
 use std::rc::Rc;
 
 //
@@ -206,22 +206,13 @@ impl TraceSites {
     }
 
     ///
-    /// The sites of the body *info*, whose source has the nodes *src*.
-    ///
-    /// This replays what CRuby's compiler does (`pm_compile_node`): a
-    /// flagged node that starts on another line than the last flagged
-    /// node leaves a `:line` for the next instruction emitted, and the
-    /// event reports the line of that instruction. The sourcemap says
-    /// which node every instruction was emitted for, so the nodes an
-    /// instruction is the first of are those around it that the
-    /// instruction before it was not in. A statement that compiles to
-    /// nothing (a literal or a variable nothing reads) is never entered
-    /// and raises nothing, as on CRuby.
+    /// The sites of the body *info*, whose source has the nodes *src*:
+    /// its `:line` sites ([`SourceLines::line_sites`]), the `Ret` of
+    /// each `return` statement, and the clauses of its `rescue`s.
     ///
     /// *extent* is the first and the last byte of the body. *defined* is
     /// whether the body is one a statement of the enclosing body defines
-    /// (`def`, `class`): that statement has the same extent as the body
-    /// and is not part of it.
+    /// (`def`, `class`).
     ///
     fn build(
         src: &SourceLines,
@@ -229,10 +220,6 @@ impl TraceSites {
         extent: (usize, usize),
         defined: bool,
     ) -> Vec<TraceSite> {
-        const LOOP_START: u8 = Opcode::LoopStart.u8();
-        const LOOP_END: u8 = Opcode::LoopEnd.u8();
-        // Skipped below with the loop end: the `case` jump table.
-        const OPT_CASE: u8 = Opcode::OptCase.u8();
         const RET: u8 = Opcode::Ret.u8();
         let line = |offset: usize| info.sourceinfo.get_line(&Loc(offset, offset)).max(0) as u32;
         let mut sites: Vec<_> = info
@@ -244,77 +231,36 @@ impl TraceSites {
                 kind: TraceSiteKind::Rescue,
             })
             .collect();
-        // The nodes the last instruction was in, outermost first.
-        let mut open: Vec<usize> = vec![];
-        let mut chain: Vec<usize> = vec![];
-        let mut last_line = None;
         for (idx, loc) in info.sourcemap.iter().enumerate() {
             let opcode = info.get_pc(BcIndex::from(idx)).opcode();
-            // A jump is no instruction of CRuby's at this place, and the
-            // loop markers are recorded under the body of their loop.
-            if *loc == Loc::default() || matches!(opcode, OPT_CASE | LOOP_END) {
-                continue;
-            }
-            let idx = idx as u32;
-            if opcode == RET && src.is_return(*loc) {
+            if opcode == RET && *loc != Loc::default() && src.is_return(*loc) {
                 sites.push(TraceSite {
-                    idx,
+                    idx: idx as u32,
                     line: line(loc.0),
                     kind: TraceSiteKind::Return,
                 });
             }
-            let mut node = src.innermost(*loc);
-            if opcode == LOOP_START {
-                // The first instruction of its loop, and of nothing
-                // inside it.
-                while let Some(i) = node
-                    && !src.node(i).is_loop
-                {
-                    node = src.parent(i);
-                }
-                if node.is_none() {
-                    continue;
-                }
-            }
-            chain.clear();
-            while let Some(i) = node {
-                let n = src.node(i);
-                let (start, end) = (n.start as usize, n.end as usize);
-                // A node around this body belongs to the enclosing one.
-                let around = start <= extent.0 && extent.1 <= end;
-                if around && (defined || (start, end) != extent) {
-                    break;
-                }
-                chain.push(i);
-                node = src.parent(i);
-            }
-            chain.reverse();
-            let common = open
-                .iter()
-                .zip(chain.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            open.truncate(common);
-            let mut event = None;
-            for &i in &chain[common..] {
-                open.push(i);
-                let n = src.node(i);
-                if n.flagged {
-                    let started = line(n.start as usize);
-                    if last_line != Some(started) {
-                        last_line = Some(started);
-                        event = Some(line(n.report as usize));
-                    }
-                }
-            }
-            if let Some(line) = event {
-                sites.push(TraceSite {
+        }
+        let ops = info.sourcemap.iter().enumerate().map(|(idx, loc)| {
+            let op = match Opcode::from_u8(info.get_pc(BcIndex::from(idx)).opcode()) {
+                Some(Opcode::LoopStart) => SiteOp::LoopStart,
+                Some(Opcode::OptCase | Opcode::LoopEnd) => SiteOp::Skip,
+                _ => SiteOp::Plain,
+            };
+            (op, *loc)
+        });
+        let detached: Vec<_> = (info.detached.iter())
+            .map(|&(start, end)| (start as usize, end as usize))
+            .collect();
+        sites.extend(
+            src.line_sites(ops, extent, defined, &detached, line)
+                .into_iter()
+                .map(|(idx, line)| TraceSite {
                     idx,
                     line,
                     kind: TraceSiteKind::Line,
-                });
-            }
-        }
+                }),
+        );
         // In instruction order; a clause in front of its body's line.
         sites.sort_by_key(|site| {
             let order = match site.kind {

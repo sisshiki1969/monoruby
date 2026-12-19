@@ -349,6 +349,8 @@ pub(super) enum BytecodeInst {
     },
     LoopStart,
     LoopEnd,
+    /// `Coverage`: add one to the counter at this address.
+    Cover(usize),
 }
 
 impl BytecodeInst {

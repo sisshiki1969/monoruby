@@ -7143,6 +7143,9 @@ fn define_singleton_method(
         return Err(MonorubyErr::wrong_number_of_arg(2, 1));
     };
     vm.add_public_method(globals, class_id, name, func_id)?;
+    if block_fid_to_decorate.is_some() {
+        globals.store.coverage.method_defined(func_id, class_id, name);
+    }
     if let Some(block_fid) = block_fid_to_decorate {
         if globals.store[block_fid].name().is_none() {
             globals.store[block_fid].set_name(name);

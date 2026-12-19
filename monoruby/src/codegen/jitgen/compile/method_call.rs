@@ -1537,6 +1537,11 @@ impl<'a> JitContext<'a> {
             }
             FuncKind::Builtin { .. } => (func_id, None, func_id),
             FuncKind::Proc(proc) => {
+                // `Coverage`: the call of a covered `define_method` method
+                // (the wrapper counts the calls that go through it).
+                if let Some(addr) = self.store.coverage.bmethod_addr(func_id) {
+                    ir.push(AsmInst::Cover(addr));
+                }
                 // A `define_method` proc-method. Its body is a real iseq,
                 // so give a monomorphic site the same treatment as a plain
                 // method — hint folding and specialization — with the two

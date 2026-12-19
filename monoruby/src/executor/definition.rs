@@ -775,7 +775,10 @@ impl Executor {
         globals.store.class_modify_check(class_id)?;
         if cref.module_function {
             self.add_method(globals, class_id, name, func, Visibility::Private)?;
+            globals.store.coverage.method_defined(func, class_id, name);
             self.add_singleton_method(globals, class_id, name, func, cref.visibility)?;
+            let singleton = globals.store.get_metaclass(class_id).id();
+            globals.store.coverage.method_defined(func, singleton, name);
         } else {
             // A nested `def` inside a method body resets the visibility to
             // public (CRuby resets the def-visibility scope on method
@@ -796,6 +799,7 @@ impl Executor {
                 default_visibility
             };
             self.add_method(globals, class_id, name, func, visibility)?;
+            globals.store.coverage.method_defined(func, class_id, name);
         }
         // BOP-redefinition eviction fires inside `add_method` (after the store
         // mutation, before the `method_added` hook) — see the comment there.

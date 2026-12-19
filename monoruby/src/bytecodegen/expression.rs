@@ -496,7 +496,11 @@ impl<'a> BytecodeGen<'a> {
                 | NodeKind::EncodedString(..)
                 // `__ENCODING__` is a pure pseudo-variable; in void
                 // context it has no effect.
-                | NodeKind::SourceEncoding => return Ok(()),
+                | NodeKind::SourceEncoding
+                // Nor have an instance variable read and an Array literal
+                // of literals (CRuby compiles neither: no `:line` there).
+                | NodeKind::InstanceVar(_)
+                | NodeKind::Array(_, true) => return Ok(()),
                 _ => {}
             }
         }
@@ -816,6 +820,15 @@ impl<'a> BytecodeGen<'a> {
                 then_: deref!(then_),
                 else_: deref!(else_),
             } => {
+                // A literal condition takes one arm, and the other is
+                // never compiled: as in CRuby (`pm_compile_branch_condition`
+                // jumps, and the arm it skips is removed as unreachable),
+                // so its lines are no `:line` sites and no `Coverage`
+                // lines.
+                if let Some(truthy) = literal_truthiness(&cond.kind) {
+                    let arm = if truthy { then_ } else { else_ };
+                    return self.gen_expr(arm, use_mode);
+                }
                 let else_pos = self.new_label();
                 self.gen_opt_condbr(false, cond, else_pos)?;
                 let old = self.temp;
@@ -2839,5 +2852,25 @@ mod tests {
         // `defined?` reports a pseudo-variable, never a method.
         run_test(r#"defined?(!__ENCODING__)"#);
         run_test(r#"defined?(__ENCODING__.name)"#);
+    }
+}
+
+///
+/// Whether the literal *kind* is truthy, when it is one that CRuby's
+/// `pm_compile_branch_condition` decides at compile time.
+///
+fn literal_truthiness(kind: &NodeKind) -> Option<bool> {
+    match kind {
+        NodeKind::Nil | NodeKind::Bool(false) => Some(false),
+        NodeKind::Bool(true)
+        | NodeKind::Integer(_)
+        | NodeKind::Bignum(_)
+        | NodeKind::Float(_)
+        | NodeKind::Imaginary(_)
+        | NodeKind::Rational(..)
+        | NodeKind::RImaginary(..)
+        | NodeKind::String(_)
+        | NodeKind::Symbol(_) => Some(true),
+        _ => None,
     }
 }
