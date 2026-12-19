@@ -319,7 +319,7 @@ fn callee_shape_ok(store: &Store, func_id: FuncId, iseq_id: ISeqId, keywords: bo
         || func.kw_rest().is_some()
         || (!keywords && !func.kw_names().is_empty())
         || iseq.has_exception_handler()
-        || iseq.bytecode().len() > FRAMELESS_MAX_BYTECODES)
+        || iseq.code_size() > FRAMELESS_MAX_BYTECODES)
 }
 
 /// The call site: plain positionals, no splat, no `**hash`, no block
@@ -531,7 +531,7 @@ impl<'a> JitContext<'a> {
             self.frameless.chain_bc = 0;
         }
         let save = self.frameless.chain_bc;
-        let total = save + self.store[iseq].bytecode().len();
+        let total = save + self.store[iseq].code_size();
         if total > FRAMELESS_CHAIN_BUDGET {
             self.frameless.budget_hits += 1;
             return None;

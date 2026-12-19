@@ -50,6 +50,161 @@ fn coverage_lines_and_methods_in_compiled_code() {
 }
 
 #[test]
+fn coverage_branches_in_compiled_code() {
+    run_test(
+        r##"
+        require "coverage"
+        Coverage.start(lines: true, branches: true, eval: true)
+        eval(<<~RUBY, nil, "cov_branches.rb", 1)
+          def cov_hot(n)
+            s = 0
+            i = 0
+            while i < n
+              s += i.even? ? 1 : 2
+              s -= 1 unless i % 3 == 0
+              case i % 4
+              when 0 then s += 1
+              when 1
+              else s += 2
+              end
+              x = (i % 5 == 0 ? nil : i)
+              s += x&.abs || 0
+              i += 1
+            end
+            s
+          end
+          def cov_unless(c)
+            unless c
+              1 if c.nil?
+            else
+              2 if c
+            end
+          end
+          def cov_match(v)
+            case v
+            in Integer => n if n > 2 then n
+            in String
+            end
+          rescue NoMatchingPatternError
+            :none
+          end
+          def cov_misc(h)
+            begin
+              h.fetch(:a) if h
+            rescue => e
+              e ? 1 : 2
+            ensure
+              h.size unless h.nil?
+            end
+            h&.length&.+(1)
+            o = Struct.new(:v).new(1)
+            o&.v = h
+            i = 0
+            begin; i += 1; end while i < 3
+            i += 1 until i > 5
+            y = if false then (h ? 1 : 2) else 3 end
+            z = case
+                when h then 1
+                end
+            [y, z]
+          end
+          400.times { |k| cov_hot(k % 50) }
+          400.times { |k| cov_unless(k.odd? ? k : nil) }
+          400.times { |k| cov_match([1, 5, "s", :x][k % 4]) }
+          400.times { |k| cov_misc([nil, {a: 1}, {}][k % 3]) rescue nil }
+        RUBY
+        r = Coverage.result["cov_branches.rb"]
+        [r[:lines], r[:branches].to_a]
+        "##,
+    );
+}
+
+#[test]
+fn coverage_branches_all_and_suspend() {
+    run_test(
+        r##"
+        require "coverage"
+        require "tmpdir"
+        path = File.join(Dir.tmpdir, "monoruby_cov_branches_#{$$}.rb")
+        File.write(path, "def cov_b(x)\n  x ? :t : :f\nend\n")
+        res = []
+        Coverage.start(:all)
+        load path
+        200.times { |i| cov_b(i.odd?) }
+        res << Coverage.peek_result[path][:branches]
+        Coverage.suspend
+        100.times { |i| cov_b(true) }
+        res << Coverage.peek_result[path][:branches]
+        Coverage.resume
+        50.times { |i| cov_b(false) }
+        res << Coverage.result(stop: false, clear: true)[path].keys
+        res << Coverage.peek_result[path][:branches]
+        Coverage.result
+        File.delete(path)
+        res
+        "##,
+    );
+}
+
+/// A loop right after a conditional: the conditional's exit jumps to the
+/// loop's head, and that jump enters the loop (its line counts), unlike
+/// the loop's own back edge.
+///
+/// A call made frameless whose body leaves for the interpreter before it
+/// has done anything observable is performed again by the caller (a
+/// redo). Its counters are observable: the hits it counted before it
+/// left must not be counted again. `@fetch[addr][addr]` finds a `Method`
+/// every other time, which a frameless body hands back that way.
+#[test]
+fn coverage_loop_after_conditional_and_frameless_redo() {
+    run_test(
+        r##"
+        require "coverage"
+        Coverage.start(lines: true, branches: true, eval: true)
+        eval(<<~RUBY, nil, "cov_redo.rb", 1)
+          class CovRedo
+            def initialize
+              @fetch = Array.new(8) { |i| i.even? ? [i] * 8 : method(:peek) }
+              @n = 0
+            end
+            def peek(a)
+              @n += 1
+              a
+            end
+            def fetch(addr)
+              @fetch[addr][addr]
+            end
+            def read(addr)
+              x = addr
+              fetch(x)
+            end
+            def run(c)
+              s = 0
+              i = 0
+              s += 1 if c
+              while i < 400
+                s += read(i % 8)
+                i += 1
+              end
+              if c
+                s += 1
+              else
+                s -= 1
+              end
+              s += 1 until s % 4 == 0
+              [s, @n]
+            end
+          end
+          o = CovRedo.new
+          [o.run(true), o.run(false)]
+        RUBY
+        r = Coverage.result["cov_redo.rb"]
+        [r[:lines], r[:branches].to_a]
+        "##,
+    );
+}
+
+#[test]
 fn coverage_legacy_form_and_files() {
     run_test(
         r##"
@@ -159,7 +314,7 @@ fn coverage_errors_and_supported() {
         end
         Coverage.result
         res << Coverage.supported?(:lines) << Coverage.supported?(:methods) << Coverage.supported?(:eval)
-        res << Coverage.supported?(:foo)
+        res << Coverage.supported?(:branches) << Coverage.supported?(:foo)
         res
         "##,
     );
@@ -208,6 +363,26 @@ fn tracepoint_line_in_ensure_and_literal_conditions() {
         lines = []
         tp = TracePoint.new(:line) { |t| lines << t.lineno - __LINE__ if t.method_id == :tp_ens }
         tp.enable { tp_ens }
+        lines
+        "##,
+    );
+}
+
+#[test]
+fn tracepoint_line_case_in_guard() {
+    // A guard is part of its pattern: no `:line` of its own.
+    run_test_once(
+        r##"
+        def tp_guard(v)
+          case v
+          in Integer => n if n > 2 then n
+          in String unless v.empty?
+            :s
+          end
+        end
+        lines = []
+        tp = TracePoint.new(:line) { |t| lines << t.lineno if t.path == __FILE__ }
+        tp.enable { tp_guard(1) rescue nil; tp_guard(5); tp_guard("s"); tp_guard("") rescue nil }
         lines
         "##,
     );

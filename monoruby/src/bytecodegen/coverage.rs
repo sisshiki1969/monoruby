@@ -10,7 +10,7 @@
 //!
 
 use super::*;
-use crate::parser::SiteOp;
+use crate::parser::{BranchKey, SiteOp};
 
 /// A `Cover` to put in front of instruction `at`.
 struct Insert {
@@ -22,6 +22,29 @@ struct Insert {
 }
 
 impl<'a> BytecodeGen<'a> {
+    ///
+    /// The start of branch *arm* of the conditional *key*: count it,
+    /// when the unit is covered for its branches.
+    ///
+    pub(super) fn emit_branch_cover(&mut self, key: BranchKey, arm: u8) {
+        if let Some(addr) = self.store.coverage.branch_counter(key, arm) {
+            // No location: it is no instruction of any node (see
+            // `put_covers`).
+            self.emit_unplaced(BytecodeInst::Cover(addr));
+        }
+    }
+
+    /// The counter of branch *arm* of the `&.` call at *loc*, when its
+    /// branches are counted.
+    pub(super) fn safe_nav_counter(&mut self, loc: Loc, arm: u8) -> Option<usize> {
+        let key = BranchKey {
+            kind: crate::parser::branch_kind::SAFE_NAV,
+            start: loc.0 as u32,
+            end: loc.1 as u32,
+        };
+        self.store.coverage.branch_counter(key, arm)
+    }
+
     pub(super) fn insert_coverage(&mut self) {
         if !self.store.coverage.covering() {
             return;
@@ -113,20 +136,18 @@ impl<'a> BytecodeGen<'a> {
         }
         let moved = |i: usize| i + before[i];
         // A jump lands on the `Cover`s of its target, which belong to the
-        // statement there; not on an entry's, nor on those of a loop's
-        // head, whose line counts the loop once, as it is entered.
-        let loop_heads: Vec<bool> = self
-            .ir
-            .iter()
-            .map(|(inst, _)| matches!(inst, BytecodeInst::LoopStart))
-            .collect();
-        for label in self.labels.labels.iter_mut().flatten() {
+        // statement there; not on an entry's, nor, for a loop's own back
+        // edge, on those of its head, whose line counts the loop once, as
+        // it is entered. (A jump from before the loop to the same place,
+        // out of an `if` before it, does enter it.)
+        let mut loop_head = vec![false; self.labels.labels.len()];
+        for label in &self.loop_heads {
+            loop_head[label.0] = true;
+        }
+        for (id, label) in self.labels.labels.iter_mut().enumerate() {
+            let Some(label) = label else { continue };
             let i = label.to_usize();
-            let skip = if loop_heads.get(i).copied().unwrap_or(false) {
-                at[i]
-            } else {
-                entries[i]
-            };
+            let skip = if loop_head[id] { at[i] } else { entries[i] };
             *label = BcIndex::from(moved(i) + skip);
         }
         for (_, (_, sources)) in self.merge_info.iter_mut() {

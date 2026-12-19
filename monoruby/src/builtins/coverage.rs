@@ -61,10 +61,10 @@ fn setup(
     _: BytecodePtr,
     mode: i64,
 ) -> Result<Value> {
-    if mode as u32 & (mode::BRANCHES | mode::ONESHOT_LINES) != 0 {
+    if mode as u32 & mode::ONESHOT_LINES != 0 {
         return Err(MonorubyErr::not_implemented_err(
             &globals.store,
-            "branch and oneshot_lines coverage are not supported",
+            "oneshot_lines coverage is not supported",
         ));
     }
     globals.store.coverage.setup(mode as u32)?;
@@ -100,17 +100,33 @@ fn mode(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Resu
 }
 
 ///
-/// `Coverage.__peek`: `[[path, lines, methods], ...]`, *lines* an Array
-/// of counts and `nil`s, *methods* an Array of
+/// `Coverage.__peek`: `[[path, lines, methods, branches], ...]`, *lines*
+/// an Array of counts and `nil`s, *methods* an Array of
 /// `[owner, name, first_lineno, first_column, last_lineno, last_column,
-/// count]`.
+/// count]`, *branches* an Array of `[label, first_lineno, first_column,
+/// last_lineno, last_column, arms]` with *arms* an Array of `[label,
+/// first_lineno, first_column, last_lineno, last_column, count]`.
 ///
 #[monoruby_builtin]
 fn peek(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
     let int = |n: u64| Value::integer(n.min(i64::MAX as u64) as i64);
     let files = globals.store.coverage.snapshot();
     let mut res = vec![];
-    for (path, lines, methods) in files {
+    let pos = |(l1, c1, l2, c2): (i64, usize, i64, usize)| {
+        [
+            Value::integer(l1),
+            Value::integer(c1 as i64),
+            Value::integer(l2),
+            Value::integer(c2 as i64),
+        ]
+    };
+    for crate::coverage::FileResult {
+        path,
+        lines,
+        methods,
+        branches,
+    } in files
+    {
         let lines: Vec<_> = lines
             .into_iter()
             .map(|c| c.map_or(Value::nil(), int))
@@ -130,10 +146,30 @@ fn peek(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Resu
                 ])
             })
             .collect();
+        let branches: Vec<_> = branches
+            .into_iter()
+            .map(|b| {
+                let arms = b
+                    .arms
+                    .into_iter()
+                    .map(|(label, p, count)| {
+                        let mut v = vec![Value::symbol_from_str(label)];
+                        v.extend(pos(p));
+                        v.push(int(count));
+                        Value::array_from_vec(v)
+                    })
+                    .collect();
+                let mut v = vec![Value::symbol_from_str(b.label)];
+                v.extend(pos(b.pos));
+                v.push(Value::array_from_vec(arms));
+                Value::array_from_vec(v)
+            })
+            .collect();
         res.push(Value::array_from_vec(vec![
             Value::string_from_str(&path),
             Value::array_from_vec(lines),
             Value::array_from_vec(methods),
+            Value::array_from_vec(branches),
         ]));
     }
     Ok(Value::array_from_vec(res))

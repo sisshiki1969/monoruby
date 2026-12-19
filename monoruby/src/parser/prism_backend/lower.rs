@@ -118,6 +118,41 @@ pub(super) struct ScopeWrap {
 }
 
 impl<'pr> Lowerer<'pr> {
+    ///
+    /// *body*, branch *arm* of the conditional of *kind* at *location*,
+    /// with the marker `Coverage` counts the branch at in front of it,
+    /// while branch coverage is set up (`parser::branch_bases`).
+    ///
+    pub(super) fn mark_branch(
+        &self,
+        body: Node,
+        kind: u8,
+        location: &prism::Location<'_>,
+        arm: u8,
+    ) -> Node {
+        if !self.ctx.branch_markers {
+            return body;
+        }
+        let loc = body.loc;
+        let marker = Node {
+            kind: NodeKind::CoverBranch(crate::parser::BranchKey::new(kind, location), arm),
+            loc,
+        };
+        match body.kind {
+            NodeKind::CompStmt(mut nodes) => {
+                nodes.insert(0, marker);
+                Node {
+                    kind: NodeKind::CompStmt(nodes),
+                    loc,
+                }
+            }
+            kind => Node {
+                kind: NodeKind::CompStmt(vec![marker, Node { kind, loc }]),
+                loc,
+            },
+        }
+    }
+
     pub(super) fn new(ctx: &'pr Rc<DeferCtx>) -> Self {
         Self {
             source: ctx.tree.source(),
