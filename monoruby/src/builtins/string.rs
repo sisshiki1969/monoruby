@@ -2892,20 +2892,19 @@ pub(crate) fn string_start_with(
                 }
             };
             let mut region = crate::value::rvalue::regexp::ScratchRegion::take();
-            if re.find_spans(&subject, 0, &mut region)? {
+            // `rb_reg_start_with_p` matches at the start only (an
+            // anchored match), so a match further on is no match and
+            // leaves `$~` nil.
+            if re.find_spans_at(&subject, 0, &mut region)? {
                 let spans = spans_of(&region);
-                // `rb_reg_start_with_p` matches at the start only, so a
-                // match further on is no match and leaves `$~` nil.
-                if spans[0].unwrap().0 == 0 {
-                    // A Symbol receiver has no String for `$~` to be a
-                    // match over until one matches.
-                    let owner = match owner.is_rstring_inner() {
-                        Some(_) => owner,
-                        None => Value::string_from_inner(self_inner.clone()),
-                    };
-                    save_spans(vm, &subject, &spans, owner, MatchOrigin::Regexp(*v));
-                    return Ok(Value::bool(true));
-                }
+                // A Symbol receiver has no String for `$~` to be a match
+                // over until one matches.
+                let owner = match owner.is_rstring_inner() {
+                    Some(_) => owner,
+                    None => Value::string_from_inner(self_inner.clone()),
+                };
+                save_spans(vm, &subject, &spans, owner, MatchOrigin::Regexp(*v));
+                return Ok(Value::bool(true));
             }
             vm.clear_capture_special_variables();
             continue;

@@ -3039,6 +3039,30 @@ impl RegexpInner {
         r.map(|r| r.is_some()).map_err(search_failed)
     }
 
+    /// An anchored match at `pos` (`rb_reg_start_with_p`'s `onig_match`):
+    /// only a match that begins exactly there counts, and nothing past
+    /// `pos` is searched. Records the registers into `region`. Never
+    /// touches `$~`.
+    pub(crate) fn find_spans_at(
+        &self,
+        subject: &Subject,
+        pos: usize,
+        region: &mut naraku_regex::Region,
+    ) -> Result<bool> {
+        let _deadline = self.deadline();
+        let r = match (subject.as_text(), subject.native) {
+            (Some(s), _) => self
+                .engine_for(s, Some(subject.is_ascii()))
+                .match_at_with_region(s.as_bytes(), pos, region),
+            (None, Some(enc)) => {
+                self.native_regex(enc)?
+                    .match_at_with_region(subject.as_bytes(), pos, region)
+            }
+            (None, None) => unreachable!("a byte subject always has a codec"),
+        };
+        r.map(|r| r.is_some()).map_err(search_failed)
+    }
+
     /// The search `String#rindex` makes: the start positions from `start`
     /// down to 0 are tried in turn (one backward search, `\G` at `start`;
     /// the match may end past it), and the first match's registers are
@@ -3762,11 +3786,9 @@ impl RegexpInner {
     ) -> Result<bool> {
         let native = self.native_regex(enc)?;
         let _deadline = self.deadline();
-        // A predicate needs no capture groups: search without a region.
-        native
-            .search_bytes(bytes, byte_pos, bytes.len(), None)
-            .map(|res| res.is_some())
-            .map_err(search_failed)
+        // A predicate needs no capture groups: naraku's existence search,
+        // which may answer from its DFA without the backtracker.
+        native.is_match_from(bytes, byte_pos).map_err(search_failed)
     }
 
     /// Like `match_one` but returns only a boolean and does NOT set `$~`.
@@ -3789,12 +3811,11 @@ impl RegexpInner {
                 None => return Ok(false),
             }
         };
-        // A predicate needs no capture groups: search without a region,
-        // which skips the region allocation and the capture bookkeeping.
+        // A predicate needs no capture groups: naraku's existence search,
+        // which may answer from its DFA without the backtracker.
         let _deadline = re.deadline();
         re.engine_for(given, None)
-            .search(given, byte_pos, given.len(), None)
-            .map(|res| res.is_some())
+            .is_match_from(given.as_bytes(), byte_pos)
             .map_err(search_failed)
     }
 

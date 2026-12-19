@@ -644,11 +644,31 @@ impl Regex {
         };
         match region {
             Some(region) => self.run(heystack, from, search, region),
-            None => {
-                let mut region = Region::new();
-                self.run(heystack, from, search, &mut region)
-            }
+            None => self.run_without_region(heystack, from, search),
         }
+    }
+
+    /// [`Regex::run`] for a caller that wants no groups back: a small
+    /// pattern's groups go to a buffer on the stack rather than to a
+    /// region allocated for the call and dropped.
+    fn run_without_region(
+        &self,
+        heystack: &[u8],
+        start: usize,
+        search: Search,
+    ) -> Result<Option<usize>, OnigmoError> {
+        const INLINE: usize = 16;
+        let n = 2 * (self.num_captures + 1);
+        if n > INLINE {
+            let mut region = Region::new();
+            return self.run(heystack, start, search, &mut region);
+        }
+        if start > heystack.len() {
+            return Ok(None);
+        }
+        let mut captures = [UNSET; INLINE];
+        self.matcher
+            .run(heystack, start, search, captures.as_mut_ptr())
     }
 
     /// [`Regex::search_bytes`] over a `&str`.
