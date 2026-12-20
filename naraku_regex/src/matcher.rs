@@ -42,8 +42,7 @@ pub(crate) struct Matcher {
 /// whether it is worth having.
 ///
 /// A program is compiled once [`JitConfig::threshold`] calls could have
-/// used the code (an anchored match, or a search over a short rest of the
-/// subject), so that the compile, some tens of microseconds, is paid back
+/// used the code (an anchored match or a forward search), so that the compile, some tens of microseconds, is paid back
 /// many times over. While naraku still runs the program's fast compile the
 /// JIT waits for the upgrade to the full compile, whose peek tables make
 /// the better code, until three times the threshold. A program the JIT
@@ -63,6 +62,11 @@ struct JitSlot {
     /// Calls of the code, and how many of them bailed.
     runs: AtomicU32,
     bails: AtomicU32,
+    /// Long, prefilter-assisted searches have independent bail statistics:
+    /// dense searches must not disable the fast anchored/tiny path.
+    prefilter_off: AtomicBool,
+    prefilter_runs: AtomicU32,
+    prefilter_bails: AtomicU32,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -196,25 +200,35 @@ impl Matcher {
         }
     }
 
-    /// Counts a call of the code, and turns the code off when too many
-    /// bail.
+    /// Counts a call of the code, and turns that route off when too many
+    /// bail. The prefilter route has a separate profile from short matches.
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn jit_ran(&self, bailed: bool) {
-        let runs = self.jit.runs.load(Ordering::Relaxed).wrapping_add(1);
-        self.jit.runs.store(runs, Ordering::Relaxed);
+    fn jit_ran(&self, prefiltered: bool, bailed: bool) {
+        let (runs, bails, off) = if prefiltered {
+            (
+                &self.jit.prefilter_runs,
+                &self.jit.prefilter_bails,
+                &self.jit.prefilter_off,
+            )
+        } else {
+            (&self.jit.runs, &self.jit.bails, &self.jit.off)
+        };
+        let n = runs.load(Ordering::Relaxed).wrapping_add(1);
+        runs.store(n, Ordering::Relaxed);
         if bailed {
-            let bails = self.jit.bails.load(Ordering::Relaxed) + 1;
-            self.jit.bails.store(bails, Ordering::Relaxed);
-            if runs >= 64 && bails.saturating_mul(8) > runs {
-                self.jit.off.store(true, Ordering::Relaxed);
+            let b = bails.load(Ordering::Relaxed) + 1;
+            bails.store(b, Ordering::Relaxed);
+            if n >= 64 && b.saturating_mul(8) > n {
+                off.store(true, Ordering::Relaxed);
             }
         }
     }
 
-    /// Runs the call in the compiled code when it may: an anchored match,
-    /// or a search to the end over a short rest of the subject. None: the
-    /// call is naraku's (or the code bailed).
+    /// Anchored and tiny searches retain their lock-free path; a longer
+    /// forward search uses the current body's prefilter. No hard length
+    /// limit: the prefilter's candidate cap and the shared JIT budget
+    /// decide whether to fall back to naraku.
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn run_jit(
@@ -227,24 +241,40 @@ impl Matcher {
         let len = heystack.len();
         let anchored = match search {
             Search::At => true,
-            Search::Forward { last } if last >= len && len - start <= jit::SEARCH_WINDOW => false,
+            Search::Forward { last } if last >= len => false,
             _ => return None,
         };
+        let prefiltered = !anchored && len - start > jit::TINY_SEARCH;
+        if prefiltered && self.jit.prefilter_off.load(Ordering::Relaxed) {
+            return None;
+        }
+        // A long speculative search must not bypass Regexp.timeout.
+        if prefiltered && timeout::deadline().is_some() {
+            return None;
+        }
         let code = self.jit_code()?;
         let outcome = if anchored {
             code.match_at(heystack, start, captures)
+        } else if prefiltered {
+            // Prefilter tables belong to a program body, which can be
+            // replaced on the fast-to-full compilation upgrade.
+            code.search_hybrid(self.program, heystack, start, captures, || self.lock())
         } else {
-            code.search(heystack, start, captures)
+            code.search_small(heystack, start, captures)
         };
         let found = match outcome {
             jit::Outcome::Match(at) => Some(at),
             jit::Outcome::NoMatch => None,
             jit::Outcome::Bail => {
-                self.jit_ran(true);
+                self.jit_ran(prefiltered, true);
+                return None;
+            }
+            jit::Outcome::Unsupported => {
+                self.jit.prefilter_off.store(true, Ordering::Relaxed);
                 return None;
             }
         };
-        self.jit_ran(false);
+        self.jit_ran(prefiltered, false);
         if code.verify {
             self.verify(heystack, start, search, found, captures);
         }
@@ -456,16 +486,35 @@ impl Matcher {
         let mut answered = 0;
         for s in subjects {
             for start in 0..=s.len() {
-                for search in [Search::At, Search::Forward { last: s.len() }] {
+                for (search, mode) in [
+                    (Search::At, 0),
+                    (Search::Forward { last: s.len() }, 0),
+                    (Search::Forward { last: s.len() }, 1),
+                    (Search::Forward { last: s.len() }, 2),
+                ] {
                     let mut mine = vec![usize::MAX; n];
                     let outcome = match search {
                         Search::At => code.match_at(s, start, mine.as_mut_ptr()),
-                        _ => code.search(s, start, mine.as_mut_ptr()),
+                        _ if mode == 1 => code.search_prefiltered(
+                            self.program,
+                            s,
+                            start,
+                            mine.as_mut_ptr(),
+                            || self.lock(),
+                        ),
+                        _ if mode == 2 => code.search_hybrid(
+                            self.program,
+                            s,
+                            start,
+                            mine.as_mut_ptr(),
+                            || self.lock(),
+                        ),
+                        _ => code.search_small(s, start, mine.as_mut_ptr()),
                     };
                     let found = match outcome {
                         jit::Outcome::Match(at) => Some(at),
                         jit::Outcome::NoMatch => None,
-                        jit::Outcome::Bail => continue,
+                        jit::Outcome::Bail | jit::Outcome::Unsupported => continue,
                     };
                     answered += 1;
                     let mut theirs = vec![usize::MAX; n];
@@ -475,7 +524,7 @@ impl Matcher {
                     assert_eq!(
                         (res, if res.is_some() { theirs } else { vec![] }),
                         (found, if found.is_some() { mine } else { vec![] }),
-                        "subject={:?} start={start} search={search:?}",
+                        "subject={:?} start={start} search={search:?} mode={mode}",
                         String::from_utf8_lossy(s)
                     );
                 }

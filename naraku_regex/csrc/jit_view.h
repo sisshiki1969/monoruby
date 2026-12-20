@@ -83,4 +83,41 @@ void naraku_regex_jit_peek(const nk_program_t* prog, uint32_t str, uint8_t out[2
 /* String `str` of the current body. */
 const uint8_t* naraku_regex_jit_str(const nk_program_t* prog, uint32_t str, size_t* len);
 
+/* Results of the prefilter bridge. */
+enum {
+  /* The body's search mode cannot be driven from outside naraku. */
+  NARAKU_REGEX_JIT_PF_UNSUPPORTED = -2,
+  /* Hand the call to naraku from the original start. */
+  NARAKU_REGEX_JIT_PF_BAIL = -1,
+  NARAKU_REGEX_JIT_PF_NONE = 0,
+  NARAKU_REGEX_JIT_PF_FOUND = 1,
+};
+
+/*
+ * The first position at or after `from` (a character boundary) that the
+ * current body's prefilter lets a search from `start` try: FOUND with
+ * *pos, NONE when no position can begin a match. No position before it
+ * can. Caller holds the program lock.
+ */
+int naraku_regex_jit_prefilter_first(const nk_program_t* prog, const uint8_t* str,
+    size_t len, size_t start, size_t from, size_t* pos);
+
+/*
+ * Search with the current body's prefilter and a compiled anchored entry,
+ * from `from` (a character boundary at or after `start`; the positions
+ * before it are the caller's). Caller holds the program lock. ctx is
+ * initialized once for the original search start and its budget is shared
+ * across the tries; *tries is how many anchored tries are left, and runs
+ * out into BAIL. FOUND means a match at *matched_at.
+ *
+ * We intentionally do not start a naraku match state or use its memo
+ * table. This is a bounded speculation, not a replacement for the DFA.
+ */
+typedef int64_t (*naraku_regex_jit_entry)(void* ctx, const uint8_t* str,
+                                          size_t len, size_t at, size_t* captures);
+int naraku_regex_jit_prefilter_search(const nk_program_t* prog,
+    naraku_regex_jit_entry entry, void* ctx, const uint8_t* str,
+    size_t len, size_t start, size_t from, size_t* tries,
+    size_t* captures, size_t* matched_at);
+
 #endif

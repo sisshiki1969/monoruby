@@ -301,3 +301,121 @@ fn jit_encodings() {
         }
     }
 }
+
+/// Long forward searches must use the prefilter without changing the
+/// original search start (\G), byte offsets, or capture contents.
+#[test]
+fn jit_prefilter_long() {
+    let cases = [
+        (
+            "(?:abc|def)([0-9]+)",
+            format!("{}abc123", "x".repeat(4096)),
+            0,
+            Some((4096, 4102)),
+            Some((4099, 4102)),
+        ),
+        (
+            "(?:abc|def)([0-9]+)",
+            format!("{}abc123", "€".repeat(1024)),
+            0,
+            Some((3072, 3078)),
+            Some((3075, 3078)),
+        ),
+        (
+            "(?:abc|def)([0-9]+)",
+            "x".repeat(4096),
+            0,
+            None,
+            None,
+        ),
+        (
+            "(?:abc|def)([0-9]+)",
+            "abcX".repeat(1024),
+            0,
+            None,
+            None,
+        ),
+        (
+            "\\G(abc)|def",
+            format!("xxabc{}", "x".repeat(4096)),
+            2,
+            Some((2, 5)),
+            Some((2, 5)),
+        ),
+        (
+            "\\G(abc)|def",
+            format!("xx{}abc", "x".repeat(4096)),
+            2,
+            None,
+            None,
+        ),
+        // A failed first candidate, then a match past the byte-filter
+        // window, where the prefilter takes over again.
+        (
+            "(?:abc|def)([0-9]+)z",
+            format!("{}abc1{}abc12z", "x".repeat(20), "x".repeat(2000)),
+            0,
+            Some((2024, 2030)),
+            Some((2027, 2029)),
+        ),
+        // The same with the window ending inside a character.
+        (
+            "(?:abc|def)([0-9]+)z",
+            format!("{}abc12{}abc12z", "x".repeat(20), "€".repeat(700)),
+            0,
+            Some((2125, 2131)),
+            Some((2128, 2130)),
+        ),
+        // A match inside the window, after the probe.
+        (
+            "(?:abc|def)([0-9]+)",
+            format!("{}abcX{}abc12", "x".repeat(40), "y".repeat(300)),
+            0,
+            Some((344, 349)),
+            Some((347, 349)),
+        ),
+        // Dense false candidates beyond the try budget, then a match.
+        (
+            "(?:abc|def)([0-9]+)z",
+            format!("{}abc7z", "abc1".repeat(200)),
+            0,
+            Some((800, 805)),
+            Some((803, 804)),
+        ),
+        // No ASCII-table filter: a pattern whose first instruction is a
+        // character class that admits any byte >= 0x80.
+        (
+            "[^a](z)",
+            format!("{}€z", "a".repeat(100)),
+            0,
+            Some((100, 104)),
+            Some((103, 104)),
+        ),
+        (
+            "\\z()",
+            "x".repeat(4096),
+            0,
+            Some((4096, 4096)),
+            Some((4096, 4096)),
+        ),
+    ];
+    for (pattern, subject, start, whole, group) in cases {
+        let regex = Regex::new(pattern).unwrap();
+        let mut region = Region::new();
+        for _ in 0..3500 {
+            let found = regex
+                .search_with_region(subject.as_bytes(), start, &mut region)
+                .unwrap();
+            assert_eq!(found, whole.map(|p| p.0), "{pattern:?}");
+            if whole.is_some() {
+                assert_eq!(region.pos(0), whole, "{pattern:?}");
+                assert_eq!(region.pos(1), group, "{pattern:?}");
+            }
+            assert_eq!(
+                regex.is_match_from(subject.as_bytes(), start).unwrap(),
+                whole.is_some(),
+                "{pattern:?}"
+            );
+        }
+    }
+}
