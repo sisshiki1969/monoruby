@@ -1968,17 +1968,14 @@ fn int_digits(
             .into_iter()
             .map(|d| Value::integer(d as i64))
             .collect(),
-        (n, _) => {
-            let mut n = match n {
-                RV::Fixnum(i) => BigInt::from(i),
+        _ => {
+            // Both are Integers (`builtins/integer.rb` checked them).
+            let big = |v: Value| match v.unpack() {
                 RV::BigInt(b) => b.clone(),
-                _ => unreachable!(),
+                _ => BigInt::from(v.try_fixnum().unwrap()),
             };
-            let base = match base.unpack() {
-                RV::Fixnum(i) => BigInt::from(i),
-                RV::BigInt(b) => b.clone(),
-                _ => unreachable!(),
-            };
+            let mut n = big(lfp.self_val());
+            let base = big(base);
             let mut v = vec![];
             while !n.is_zero() {
                 let (q, r) = n.div_rem(&base);

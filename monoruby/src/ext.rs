@@ -2265,17 +2265,14 @@ unsafe extern "C" fn mr_hash_aref(ctx: *mut MrContext, hash: MrValue, key: MrVal
     }
 }
 
-/// The Integer `v`, widened to a `BigInt`; `None` (with a TypeError
-/// pending) for anything else.
+/// The Bignum `v` (the callers handle a Fixnum first); `None` (with a
+/// TypeError pending) for anything else.
 fn int_of(vm: &mut Executor, v: Value) -> Option<num::BigInt> {
-    match v.unpack() {
-        RV::Fixnum(i) => Some(num::BigInt::from(i)),
-        RV::BigInt(b) => Some(b.clone()),
-        _ => {
-            set_err(vm, MonorubyErr::typeerr("Integer expected"));
-            None
-        }
+    if let RV::BigInt(b) = v.unpack() {
+        return Some(b.clone());
     }
+    set_err(vm, MonorubyErr::typeerr("Integer expected"));
+    None
 }
 
 unsafe extern "C" fn mr_int_pack_le(
@@ -2319,10 +2316,11 @@ unsafe extern "C" fn mr_int_pack_le(
     let Some(b) = int_of(vm, v) else {
         return c_int::MIN;
     };
-    let sign = match b.sign() {
-        num::bigint::Sign::Minus => -1,
-        num::bigint::Sign::NoSign => 0,
-        num::bigint::Sign::Plus => 1,
+    // A Bignum is never zero.
+    let sign = if b.sign() == num::bigint::Sign::Minus {
+        -1
+    } else {
+        1
     };
     let (bytes, fill) = if two_comp != 0 {
         (b.to_signed_bytes_le(), if sign < 0 { 0xff } else { 0 })
@@ -3031,7 +3029,7 @@ unsafe extern "C" fn mr_call_builtin(
 /// See [`MrApi::match_nth`].
 unsafe extern "C" fn mr_match_nth(ctx: *mut MrContext, md: MrValue, nth: c_int) -> MrValue {
     // SAFETY: the table's contract.
-    let (vm, _) = unsafe { parts(ctx) };
+    let (vm, globals) = unsafe { parts(ctx) };
     let Some(md) = val(md) else {
         return MR_UNDEF;
     };
@@ -3041,7 +3039,7 @@ unsafe extern "C" fn mr_match_nth(ctx: *mut MrContext, md: MrValue, nth: c_int) 
     if md.try_rvalue().map(|rv| rv.ty()) != Some(ObjTy::MATCHDATA) {
         set_err(
             vm,
-            MonorubyErr::typeerr("wrong argument type (expected MatchData)"),
+            MonorubyErr::wrong_argument_type(&globals.store, md, "MatchData"),
         );
         return MR_UNDEF;
     }
@@ -3075,7 +3073,7 @@ unsafe extern "C" fn mr_str_to_inum(
     if s.is_str().is_none() {
         set_err(
             vm,
-            MonorubyErr::typeerr("wrong argument type (expected String)"),
+            MonorubyErr::wrong_argument_type(&globals.store, s, "String"),
         );
         return MR_UNDEF;
     }
@@ -3114,7 +3112,7 @@ unsafe extern "C" fn mr_hash_delete(
     let Some(mut h) = hash.try_hash_ty() else {
         set_err(
             vm,
-            MonorubyErr::typeerr("wrong argument type (expected Hash)"),
+            MonorubyErr::wrong_argument_type(&globals.store, hash, "Hash"),
         );
         return MR_UNDEF;
     };
