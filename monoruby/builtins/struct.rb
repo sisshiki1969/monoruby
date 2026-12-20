@@ -40,23 +40,6 @@ class Struct
   __define_twin :values, :to_a
   __define_twin :deconstruct, :to_a
 
-  # Hash of {member => value}. Block form mirrors Hash#to_h.
-  def to_h
-    return Hash[each_pair.to_a] unless block_given?
-    h = {}
-    each_pair do |k, v|
-      pair = yield k, v
-      unless pair.is_a?(Array)
-        ary = __check_ary(pair)
-        raise TypeError, "wrong element type #{pair.class} (expected array)" if ary.nil?
-        pair = ary
-      end
-      raise ArgumentError, "element has wrong array length (expected 2, was #{pair.size})" unless pair.size == 2
-      h[pair[0]] = pair[1]
-    end
-    h
-  end
-
   # Index access: by Integer, Symbol, or String. Negative indices count
   # from the end. Anything that is not a Symbol or a String is read as
   # an integer index with NUM2LONG, as CRuby's `rb_struct_pos` reads it:
@@ -168,31 +151,6 @@ class Struct
     val = __check_funcall(cur, :dig, undef_, *rest)
     raise TypeError, "#{cur.class} does not have #dig method" if undef_.equal?(val)
     val
-  end
-
-  def deconstruct_keys(keys)
-    return to_h if keys.nil?
-    raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)" unless keys.is_a?(Array)
-    # CRuby drops the partial result entirely when the number of requested
-    # keys exceeds the struct size.
-    return {} if keys.size > size
-    h = {}
-    keys.each do |k|
-      if k.is_a?(Symbol) || k.is_a?(String)
-        idx = __members.index(k.to_sym)
-        return h unless idx
-        # Preserve the caller-supplied key (Symbol stays Symbol, String
-        # stays String) per CRuby `rb_struct_deconstruct_keys`.
-        h[k] = __slot_get(idx)
-      else
-        idx = __num2long(k)
-        idx += size if idx < 0
-        return h if idx < 0 || idx >= size
-        # Position numbers are returned AS the original key in the output.
-        h[k] = __slot_get(idx)
-      end
-    end
-    h
   end
 
   # Filter / select: Enumerable's version returns Array; Struct's spec

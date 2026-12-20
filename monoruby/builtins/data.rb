@@ -7,8 +7,8 @@
 # common cases of `new` / `[]` / `with` / `initialize` (the arguments are
 # exactly the members). This file layers the rest of the protocol on top:
 # member validation, positional-to-keyword coercion, keyword validation
-# and its messages, `with` through a user `initialize`, `to_h` and
-# `deconstruct_keys`.
+# and its messages, and `with` through a user `initialize` (`to_h` and
+# `deconstruct_keys` are Rust, shared with Struct).
 class Data
   def self.define(*members, &block)
     members = members.map do |m|
@@ -50,64 +50,19 @@ class Data
 
   alias_method :to_s, :inspect
 
-  def to_h
-    ms = self.class.members
-    vs = deconstruct
-    h = {}
-    ms.each_with_index { |m, i| h[m] = vs[i] }
-    return h unless block_given?
-    r = {}
-    h.each do |k, v|
-      pair = yield k, v
-      unless pair.is_a?(Array)
-        ary = __check_ary(pair)
-        raise TypeError, "wrong element type #{pair.class} (expected array)" if ary.nil?
-        pair = ary
-      end
-      raise ArgumentError, "element has wrong array length (expected 2, was #{pair.size})" unless pair.size == 2
-      r[pair[0]] = pair[1]
-    end
-    r
-  end
-
   # `with(**kw)` (Rust, `data_with`) when `initialize` is a user's or a
   # key is not a member Symbol: a frozen copy with the given members
   # replaced. Allocates and initializes directly rather than going through
   # `new`, matching CRuby (a redefined `new` must not affect `with`).
-  def __data_with(kw)
-    h = to_h
+  # `h` is the receiver's `to_h`, made by `data_with` without a call (a
+  # `to_h` override does not count, as in CRuby).
+  def __data_with(h, kw)
     kw.each { |k, v| h[k.is_a?(::String) ? k.to_sym : k] = v }
     copy = self.class.allocate
     copy.send(:initialize, **h)
     copy
   end
   private :__data_with
-
-  # `deconstruct_keys(keys)` for pattern matching: `nil` returns all
-  # members; otherwise the requested keys (Symbol / String / `#to_str`)
-  # are looked up, stopping at the first non-member.
-  def deconstruct_keys(keys)
-    return to_h if keys.nil?
-    unless keys.is_a?(::Array)
-      raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)"
-    end
-    ms = self.class.members
-    return {} if keys.size > ms.size
-    result = {}
-    keys.each do |k|
-      sym, rkey =
-        case k
-        when ::Symbol then [k, k]
-        when ::String then [k.to_sym, k]
-        else
-          s = __check_id(k)
-          [s.to_sym, s]
-        end
-      break unless ms.include?(sym)
-      result[rkey] = send(sym)
-    end
-    result
-  end
 
   def self.__data_alloc_init(klass, args, kw, &block)
     # The rest of CRuby's `rb_data_s_new` (`data_new` has checked that

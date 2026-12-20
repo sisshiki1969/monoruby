@@ -16,11 +16,12 @@ use super::*;
 ///   `initialize` (`data_new`, `data_with`, `__data_fill`: the arguments
 ///   are exactly the members), and the identity-sensitive primitives
 ///   (`inspect`, `==`, `eql?`, `!=`, `hash`, `members`, `deconstruct`) —
-///   these need slot access and the recursion guards.
+///   these need slot access and the recursion guards — and `to_h` /
+///   `deconstruct_keys`, shared with Struct as in CRuby.
 /// * Ruby (`data.rb`): `define`'s member validation, the rest of
 ///   `new`/`[]` (positional→keyword coercion for a user `initialize`),
 ///   keyword validation and its messages (`initialize`), `with` through a
-///   user `initialize`, `to_h`, `deconstruct_keys`.
+///   user `initialize`.
 pub(super) fn init(globals: &mut Globals) {
     let klass = globals.define_class_under_obj("Data");
     let cid = klass.id();
@@ -47,6 +48,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(cid, "hash", hash, 0);
     globals.define_builtin_func(cid, "members", members, 0);
     globals.define_builtin_func(cid, "deconstruct", deconstruct, 0);
+    super::struct_class::define_to_h_and_deconstruct_keys(globals, cid);
 }
 
 /// Whether `class_id` is a `Data` subclass — i.e. its instances are the
@@ -323,11 +325,14 @@ fn data_with(
             return Ok(obj);
         }
     }
+    // `rb_struct_to_h` itself, as CRuby's `rb_data_with` calls it: a
+    // `to_h` override does not count.
+    let h = super::struct_class::to_h_noblock(vm, globals, self_val)?;
     vm.invoke_method_inner(
         globals,
         IdentId::get_id("__data_with"),
         self_val,
-        &[kw],
+        &[h, kw],
         None,
         None,
     )
@@ -679,6 +684,54 @@ mod tests {
             r << P.new(1, 2) << P.new(x: 1) << a.with(x: 5)
             h = {x: 1, y: 2}.compare_by_identity
             r << P.new(**h)
+            r.map(&:inspect)
+            "#,
+        );
+    }
+
+    #[test]
+    fn data_to_h_deconstruct_keys() {
+        // `to_h` / `deconstruct_keys` (Rust, shared with Struct) read the
+        // raw slots and the class's members: reader, `members` and
+        // `deconstruct` overrides do not count. The block form converts
+        // each pair as `Hash#to_h` does; `deconstruct_keys(nil)` passes its
+        // own block on (CRuby's `rb_block_given_p`). Keys are names only:
+        // `to_str` converts, and the String it gives is the key.
+        run_test_once(
+            r#"
+            P = Data.define(:x, :y) do
+              def x = 100
+              def members = [:z]
+              def deconstruct = [0, 0]
+            end
+            E = Data.define(:a, :b, :c, :d, :e, :f)
+            R = Data.define
+            class Sub < P; end
+            class TS; def to_str = "y"; end
+            a = P.new(1, 2)
+            e = E.new(1, 2, 3, 4, 5, 6)
+            r = []
+            r << a.to_h << e.to_h << R.new.to_h << Sub.new(3, 4).to_h
+            r << a.to_h { |k, v| [v, k] } << (a.to_h { 1 } rescue $!)
+            r << (a.to_h { [1] } rescue $!) << e.to_h { |k, v| [k.to_s, v * 2] }
+            r << a.deconstruct_keys(nil) << a.deconstruct_keys(nil) { |k, v| [v, k] }
+            r << a.deconstruct_keys([:x]) << a.deconstruct_keys(["y", :x])
+            r << a.deconstruct_keys([TS.new]) << a.deconstruct_keys([:z, :x])
+            r << a.deconstruct_keys([:x, :y, :x]) << e.deconstruct_keys([:f, :a])
+            r << R.new.deconstruct_keys([]) << (a.deconstruct_keys([0]) rescue $!)
+            r << (a.deconstruct_keys(:x) rescue $!) << a.deconstruct_keys(["no_such_member_q"])
+            Q = Data.define(:x, :y) do
+              def initialize(x:, y:) = super(x: x * 10, y: y)
+              def to_h = {x: 0, y: 0}
+            end
+            r << Q.new(1, 2).with(y: 3)
+            k = +"y"
+            h = a.deconstruct_keys([k])
+            r << h.keys[0].frozen? << h.keys[0].equal?(k)
+            case a
+            in {x: Integer => x, y:} then r << [x, y]
+            end
+            30.times { a.to_h; e.to_h; a.deconstruct_keys([:x]) }
             r.map(&:inspect)
             "#,
         );

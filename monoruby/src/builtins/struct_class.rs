@@ -53,6 +53,220 @@ pub(crate) fn init(globals: &mut Globals) {
         STRUCT_CLASS,
         builtin_sig("__slot_set", SLOT_SET_SIG).private(),
     );
+    define_to_h_and_deconstruct_keys(globals, STRUCT_CLASS);
+}
+
+/// `to_h` and `deconstruct_keys`, which `Struct` and `Data` share in
+/// CRuby (`rb_struct_to_h`, `rb_struct_deconstruct_keys`).
+/// Data's `deconstruct_keys` takes member names only (`name_only`).
+pub(super) fn define_to_h_and_deconstruct_keys(globals: &mut Globals, class_id: ClassId) {
+    globals.define_builtin(class_id, builtin("to_h", to_h, 0));
+    if class_id == STRUCT_CLASS {
+        globals.define_builtin(
+            class_id,
+            builtin_sig("deconstruct_keys", DECONSTRUCT_KEYS_SIG),
+        );
+    } else {
+        globals.define_builtin(
+            class_id,
+            builtin_sig("deconstruct_keys", DATA_DECONSTRUCT_KEYS_SIG),
+        );
+    }
+}
+
+///
+/// The `{member => value}` Hash of a Struct or Data instance: CRuby's
+/// `rb_struct_to_h` without a block. The keys are the class's member
+/// Symbols and the values the raw slots (a reader override does not
+/// count), so nothing here runs Ruby code or allocates a Ruby object
+/// before the Hash itself.
+///
+pub(super) fn to_h_noblock(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+) -> Result<Value> {
+    let members = get_members(&globals.store, self_val.get_class_obj(globals))?;
+    let s = self_val.as_struct();
+    let mut h = HashmapInner::with_capacity(s.len());
+    for (i, m) in members.iter().take(s.len()).enumerate() {
+        h.insert(*m, s.get(i), vm, globals)?;
+    }
+    Ok(Value::hash_from_inner(h))
+}
+
+///
+/// Struct#to_h -> Hash
+/// Struct#to_h {|member, value| ... } -> Hash
+/// Data#to_h -> Hash
+/// Data#to_h {|member, value| ... } -> Hash
+///
+/// CRuby's `rb_struct_to_h`. With a block, each member and its value are
+/// yielded and the 2-element Array the block answers is stored instead,
+/// as `Hash#to_h` does (`rb_hash_set_pair`).
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Struct/i/to_h.html]
+#[monoruby_builtin]
+fn to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    to_h_inner(vm, globals, lfp)
+}
+
+fn to_h_inner(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let Some(bh) = lfp.block() else {
+        return to_h_noblock(vm, globals, self_val);
+    };
+    let data = vm.get_block_data(globals, bh)?;
+    let members = get_members(&globals.store, self_val.get_class_obj(globals))?;
+    let len = self_val.as_struct().len();
+    // The pairs come from the block's fresh Arrays and must survive the
+    // following block calls: the result is a Hash on the temp stack.
+    vm.with_temp_scope(|vm| {
+        let result = Value::hash_from_inner(HashmapInner::with_capacity(len));
+        vm.temp_push(result);
+        let base = vm.temp_len();
+        for i in 0..len {
+            let k = members.get(i).copied().unwrap_or_default();
+            let v = self_val.as_struct().get(i);
+            let pair = vm.invoke_block(globals, &data, &[k, v])?;
+            // Only `to_ary` converts (`rb_check_array_type`).
+            let Some(ary) = pair.check_array_type(vm, globals)? else {
+                return Err(MonorubyErr::typeerr(format!(
+                    "wrong element type {} (expected array)",
+                    pair.get_real_class_name(&globals.store),
+                )));
+            };
+            if ary.len() != 2 {
+                return Err(MonorubyErr::argumenterr(format!(
+                    "element has wrong array length (expected 2, was {})",
+                    ary.len(),
+                )));
+            }
+            // The Array the block answered is referenced from nowhere, and
+            // the key's `hash` / `eql?` may run Ruby code: root the pair.
+            let (k, v) = (ary[0], ary[1]);
+            vm.temp_push(k);
+            vm.temp_push(v);
+            result.as_hash().aset(k, v, vm, globals)?;
+            vm.temp_clear(base);
+        }
+        Ok(result)
+    })
+}
+
+///
+/// Struct#deconstruct_keys(array_of_names) -> Hash
+///
+/// CRuby's `rb_struct_deconstruct_keys`: `nil` is `to_h` (with the
+/// block, if one is given, as CRuby's `rb_block_given_p` sees it);
+/// otherwise each key is looked up as `Struct#[]` would (`rb_struct_pos`:
+/// a Symbol or String by member name, anything else as an index through
+/// NUM2LONG), stopping at the first that names no member. More keys than
+/// members answer `{}`. The values are the raw slots.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Struct/i/deconstruct_keys.html]
+#[monoruby_builtin]
+fn deconstruct_keys(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    keys: Value,
+) -> Result<Value> {
+    deconstruct_keys_inner(vm, globals, lfp, keys, false)
+}
+
+///
+/// Data#deconstruct_keys(array_of_names) -> Hash
+///
+/// `Struct#deconstruct_keys` with member names only (CRuby's
+/// `rb_data_deconstruct_keys`): a key that is neither a Symbol nor a
+/// String is converted with `to_str` and stored as the String it gives,
+/// and one with no `to_str` is a TypeError rather than an index.
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/Data/i/deconstruct_keys.html]
+#[monoruby_builtin]
+fn data_deconstruct_keys(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    keys: Value,
+) -> Result<Value> {
+    deconstruct_keys_inner(vm, globals, lfp, keys, true)
+}
+
+/// CRuby's `deconstruct_keys(s, keys, name_only)`.
+fn deconstruct_keys_inner(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    keys: Value,
+    name_only: bool,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    if keys.is_nil() {
+        return to_h_inner(vm, globals, lfp);
+    }
+    let Some(keys) = keys.try_array_ty() else {
+        return Err(MonorubyErr::typeerr(format!(
+            "wrong argument type {} (expected Array or nil)",
+            keys.get_real_class_name(&globals.store)
+        )));
+    };
+    let len = self_val.as_struct().len();
+    if keys.len() > len {
+        return Ok(Value::hash_from_inner(HashmapInner::default()));
+    }
+    // A key's `to_str`, `to_int`, `hash` or `eql?` can run Ruby code (and
+    // a collection), and `aset` stores a frozen copy of an unfrozen String
+    // key that nothing else references: the result lives on the temp
+    // stack. The keys are re-read on each turn, as `RARRAY_AREF` does.
+    vm.with_temp_scope(|vm| {
+        let result = Value::hash_from_inner(HashmapInner::with_capacity(keys.len()));
+        vm.temp_push(result);
+        let mut i = 0;
+        while let Some(&key) = keys.get(i) {
+            i += 1;
+            let (key, pos) = if let Some(sym) = key.try_symbol() {
+                (key, member_pos(globals, self_val, sym)?)
+            } else if name_only || key.is_rstring().is_some() {
+                // `rb_check_symbol`: the String `to_str` gives is the key.
+                let Some(name) = key.check_string_type(vm, globals)? else {
+                    // `rb_check_symbol`'s message shows the key's own
+                    // `inspect`.
+                    let shown = crate::builtins::encoding::rb_inspect(vm, globals, key)?;
+                    return Err(MonorubyErr::typeerr(format!(
+                        "{} is not a symbol nor a string",
+                        String::from_utf8_lossy(shown.as_rstring_inner().as_bytes())
+                    )));
+                };
+                vm.temp_push(name);
+                let pos = match super::kernel::checked_name(vm, globals, name)? {
+                    super::kernel::CheckedName::Id(sym) => member_pos(globals, self_val, sym)?,
+                    super::kernel::CheckedName::Unknown(_) => None,
+                };
+                (name, pos)
+            } else {
+                let idx = key.num2long(vm, globals)?;
+                let len = len as i64;
+                let idx = if idx < 0 { idx + len } else { idx };
+                (key, (0..len).contains(&idx).then_some(idx as usize))
+            };
+            let Some(pos) = pos else {
+                break;
+            };
+            let v = self_val.as_struct().get(pos);
+            result.as_hash().aset(key, v, vm, globals)?;
+        }
+        Ok(result)
+    })
+}
+
+/// The slot index of member `name`, if it is one.
+fn member_pos(globals: &Globals, self_val: Value, name: IdentId) -> Result<Option<usize>> {
+    let members = get_members(&globals.store, self_val.get_class_obj(globals))?;
+    Ok(members.iter().position(|m| m.try_symbol() == Some(name)))
 }
 
 fn slot_index(globals: &Globals, self_val: Value, idx: Value) -> Result<usize> {

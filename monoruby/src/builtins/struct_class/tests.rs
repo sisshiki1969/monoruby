@@ -300,6 +300,43 @@ fn struct_deconstruct_keys_basic() {
 }
 
 #[test]
+fn struct_to_h_raw_slots() {
+    // `to_h` (Rust, shared with Data) reads the raw slots and the
+    // class's members: reader, `members` and `each_pair` overrides do not
+    // count. The block form converts each pair as `Hash#to_h` does, and
+    // `deconstruct_keys(nil)` passes its own block on. A String key is
+    // stored as a frozen copy; an index key through NUM2LONG.
+    run_test_once(
+        r#"
+        S = Struct.new(:x, :y) do
+          def x = 100
+          def members = [:z]
+          def each_pair = raise("no")
+        end
+        K = Struct.new(:a, :b, keyword_init: true)
+        L = Struct.new(:a, :b, :c, :d, :e, :f, :g, :h)
+        class Sub < S; end
+        class TI; def to_int = 1; end
+        s = S.new(1, 2)
+        l = L.new(*1..8)
+        r = []
+        r << s.to_h << K.new(a: 1, b: 2).to_h << l.to_h << Sub.new(3, 4).to_h
+        r << s.to_h { |k, v| [v, k] } << (s.to_h { 1 } rescue $!)
+        r << (s.to_h { [1] } rescue $!) << l.to_h { |k, v| [k.to_s, v * 2] }
+        r << s.deconstruct_keys(nil) { |k, v| [v, k] } << s.deconstruct_keys([-1, -2])
+        r << s.deconstruct_keys([2]) << s.deconstruct_keys([TI.new]) << s.deconstruct_keys([1.5])
+        r << (s.deconstruct_keys([2**70]) rescue $!) << (s.deconstruct_keys([Object.new]) rescue $!)
+        r << (s.deconstruct_keys(1) rescue $!) << l.deconstruct_keys([:h, "a", 3])
+        k = +"y"
+        h = s.deconstruct_keys([k])
+        r << h.keys[0].frozen? << h.keys[0].equal?(k)
+        30.times { s.to_h; l.to_h; s.deconstruct_keys([:x]) }
+        r.map { _1.inspect.gsub(/0x\h+/, "0x") }
+        "#,
+    );
+}
+
+#[test]
 fn struct_inspect_qualified_name() {
     // Nested struct uses fully-qualified module path; anonymous
     // structs render without a class label.
