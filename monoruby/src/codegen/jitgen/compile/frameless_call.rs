@@ -435,6 +435,32 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
 }
 
 ///
+/// Does the frameless block *iseq_id* (one [`yield_eligible`] passed) never
+/// use its `self`: no instruction reads slot 0 (a call on `self`, a `self`
+/// literal), none reads an instance variable, and no call passes a
+/// literal block, whose own body could reach this block's frame through
+/// the chain? Then, with a compiled body that reads neither its header
+/// nor its outer word (`SpecializedCompileResult::reads_outer`) and does
+/// not count on rdi, the yield site writes no home into the block's
+/// window and leaves it to a materializing exit (`InlineCtx::lazy_home`).
+///
+fn block_self_free(store: &Store, iseq_id: ISeqId) -> bool {
+    let iseq = &store[iseq_id];
+    (0..iseq.bytecode().len()).all(|i| {
+        let pc = iseq.get_pc(BcIndex::from(i));
+        let ir = TraceIr::from_pc(pc, store);
+        if ir.read_slots(store).contains(&SlotId::self_()) {
+            return false;
+        }
+        match ir {
+            TraceIr::LoadIvar(..) | TraceIr::StoreIvar(..) => false,
+            TraceIr::MethodCall { callid, .. } => store[callid].block_fid.is_none(),
+            _ => true,
+        }
+    })
+}
+
+///
 /// Does the call site *callid*, which passes a literal block, resolve
 /// (by its inline cache) to a Ruby iterator that could run frameless
 /// there? A conservative answer from what the VM has seen: a site not yet
@@ -884,7 +910,8 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
-            entry_rdi: _,
+            reads_outer,
+            entry_rdi,
             self_ivar_base: _,
             ret_unfrozen: _,
         } = self.compile_specialized_func(
@@ -901,6 +928,17 @@ impl<'a> JitContext<'a> {
         // find where it is.
         self.note_inline_window(spec_id);
         let delta = self.inline_window_delta();
+        // A block that never looks at its home gets none written at the
+        // yield (`block_self_free`): a materializing exit writes it, `up`
+        // above the yielding frame and so `up + delta` above the block's.
+        let lazy_home = match home {
+            YieldHome::Window(up)
+                if !reads_outer && !entry_rdi && block_self_free(&self.store, iseq) =>
+            {
+                Some(up + delta)
+            }
+            _ => None,
+        };
         let arg_hints = state.peek_gp_residents();
         // The save set was frozen when the block's compile began — see the
         // framed yield site and `specialized_compile`.
@@ -919,6 +957,7 @@ impl<'a> JitContext<'a> {
             &arg_hints,
             home,
             reads_header,
+            lazy_home,
         );
         let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
         state.capture_guard_after_call(ir, &self.store, dst);
@@ -1000,6 +1039,7 @@ impl AbstractState {
             using_fpr,
             spec,
             block_handler: block_handler(store, callid),
+            lazy_home: None,
         });
         // ... and gives it back when every return keeps it.
         if let Some((_, true)) = self_ivar_base {
@@ -1179,6 +1219,9 @@ impl AbstractState {
         arg_hints: &[(GP, SlotId)],
         home: YieldHome,
         reads_header: bool,
+        // `JitContext::compile_yield_frameless`'s decision: the home is
+        // left out of the window, this many bytes above it.
+        lazy_home: Option<i32>,
     ) {
         // The redo: deopt to this very `yield`, with this frame as it
         // stands before it. Made after `get_using_fpr`'s flush, as in
@@ -1194,6 +1237,7 @@ impl AbstractState {
             arg_hints,
             home,
             reads_header,
+            lazy_home.is_some(),
         );
         let dst = store[callid].dst;
         self.discard(dst);
@@ -1208,6 +1252,7 @@ impl AbstractState {
             using_fpr,
             spec,
             block_handler: 0,
+            lazy_home,
         });
     }
 
@@ -1230,6 +1275,7 @@ impl AbstractState {
         arg_hints: &[(GP, SlotId)],
         home: YieldHome,
         reads_header: bool,
+        lazy_home: bool,
     ) {
         let callee = &store[callee_fid];
         let callsite = &store[callid];
@@ -1269,16 +1315,23 @@ impl AbstractState {
             ir.push(AsmInst::U64ToStack(0, window(-(LFP_SELF - LFP_SVAR) / 8)));
             ir.push(AsmInst::U64ToStack(0, window(-(LFP_SELF - LFP_BLOCK) / 8)));
         }
-        // The home's LFP always: a materializing exit of the block keeps it
-        // as the frame's outer (`InlineCtx::block`). `self` through rdi and
-        // last, as `fill_window` does: the body enters with rdi still
-        // holding it (`note_rdi_holds` in the frameless `InitMethod`).
-        ir.push(match home {
-            YieldHome::Cfp(outer) => AsmInst::YieldOuterLfp { outer },
-            YieldHome::Window(up) => AsmInst::YieldWindowLfp { up },
-        });
-        ir.push(AsmInst::RegToStack(GP::Rax, window(-(LFP_SELF - LFP_OUTER) / 8)));
-        ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        // The home's LFP, unless the body never looks at it (*lazy_home*,
+        // `block_self_free`): a materializing exit of the block keeps it
+        // as the frame's outer (`InlineCtx::block`), or writes it there
+        // itself (`InlineCtx::lazy_home`). `self` through rdi and last, as
+        // `fill_window` does: the body enters with rdi still holding it
+        // (`note_rdi_holds` in the frameless `InitMethod`).
+        if !lazy_home {
+            ir.push(match home {
+                YieldHome::Cfp(outer) => AsmInst::YieldOuterLfp { outer },
+                YieldHome::Window(up) => AsmInst::YieldWindowLfp { up },
+            });
+            ir.push(AsmInst::RegToStack(
+                GP::Rax,
+                window(-(LFP_SELF - LFP_OUTER) / 8),
+            ));
+            ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        }
         // The block's `self` (`AsmIr::window_self_at`).
         ir.note_window_self(false);
     }

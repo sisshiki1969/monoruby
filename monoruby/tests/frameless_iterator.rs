@@ -272,3 +272,43 @@ fn frameless_iterator_outer_float_in_register() {
         "#,
     );
 }
+
+#[test]
+fn frameless_iterator_lazy_home_deopt() {
+    // The block never reads its `self`, so the `yield` writes no home into
+    // its window (`InlineCtx::lazy_home`): a guard failing in the block
+    // (a Float element, a Bignum sum) materializes the frames, which must
+    // find the home again — the interpreter goes on writing the caller's
+    // locals through it.
+    run_test(
+        r#"
+        def sum(a)
+          s = 0
+          n = 0
+          4.times { |i| n += 1; s += a[i] }
+          [s, n]
+        end
+        def nested(a)
+          s = 0
+          2.times { |i| a.each { |x| s += x * i } }
+          s
+        end
+        def on_self(a)
+          s = 0
+          4.times { |i| s += twice(a[i]) }
+          s
+        end
+        def twice(x) = x * 2
+        res = []
+        100.times do |k|
+          a = case k
+              when 0..79 then [1, 2, 3, 4]
+              when 80..89 then [1, 2.5, 3, 4]
+              else [1, 2, 4611686018427387903, 4]
+              end
+          res << sum(a) << nested(a) << on_self(a)
+        end
+        res
+        "#,
+    );
+}

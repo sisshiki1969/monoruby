@@ -960,7 +960,7 @@ impl Codegen {
         self.inline_frame_shift(disp);
         self.a64_gen_write_back_for_deopt(wb, base);
         let cont_stub = self.jit.get_label_address(&self.chain_cont_stub).as_ptr() as u64;
-        let levels: Vec<(i32, UsingFpr, ChainReplay, u64, bool, u64)> = self
+        let levels: Vec<(i32, UsingFpr, ChainReplay, u64, bool, u64, Option<i32>)> = self
             .inline_ctx
             .iter()
             .rev()
@@ -972,18 +972,31 @@ impl Codegen {
                     ctx.meta,
                     ctx.block,
                     ctx.block_handler,
+                    ctx.lazy_home,
                 )
             })
             .collect();
         assert!(!levels.is_empty(), "frameless materialize outside an inline body");
         let lfp = GP::R14.a64().0; // x22
         let mut total_delta = 0;
-        for (i, (delta, using_fpr, replay, meta, block, block_handler)) in
+        for (i, (delta, using_fpr, replay, meta, block, block_handler, lazy_home)) in
             levels.into_iter().enumerate()
         {
             debug_assert!(replay.write_back_all().gp_is_empty());
             let site_pc = replay.pc().as_ptr() as u64;
             let cont_data = replay.cont_data();
+            // A block whose window the yield site left without its home
+            // (`InlineCtx::lazy_home`): the home's LFP as the outer, its
+            // `self` as the block's.
+            if block && let Some(up) = lazy_home {
+                monoasm_arm64!(&mut self.jit,
+                    mov x9, (up as i64 as u64);
+                    add x9, x(lfp), x9;
+                    stur x9, [x(lfp), #(-LFP_OUTER)];
+                    ldur x10, [x9, #(-LFP_SELF)];
+                    stur x10, [x(lfp), #(-LFP_SELF)];
+                );
+            }
             // LFP header: outer 0 (a block's outer is already in the window,
             // `InlineCtx::block`), meta, svar 0, the call site's block
             // (`InlineCtx::block_handler`).

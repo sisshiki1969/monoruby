@@ -397,6 +397,19 @@ impl AsmInfo {
                 .any(|(ir, _, _)| ir.reads_frame_header())
     }
 
+    /// See [`AsmIr::reads_outer_word`].
+    pub(super) fn reads_outer_word(&self) -> bool {
+        self.ir.iter().any(|(_, ir)| ir.reads_outer_word())
+            || self
+                .inline_bridges
+                .values()
+                .any(|(ir, _)| ir.reads_outer_word())
+            || self
+                .outline_bridges
+                .iter()
+                .any(|(ir, _, _)| ir.reads_outer_word())
+    }
+
     fn dup(&self) -> Self {
         Self {
             jit_type: self.jit_type.clone(),
