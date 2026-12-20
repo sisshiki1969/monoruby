@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-9a8c96c7.js";
+            window.path_to_searchindex_js = "../../searchindex-06b79f63.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -261,9 +261,28 @@ VM と同じ意味で 1 命令ずつ訳し、subject は ASCII として読む�
 UTF-8 の仲間に限る。Shift_JIS・Big5・GBK・GB18030 は ASCII バイトを
 文字の 2 バイト目に使い、EUC は文字の頭を先頭からしか決められないので
 対象外。</li>
-<li>照合の形: アンカー付き照合（<code>match_at</code>、StringScanner の <code>scan</code>）と、
-残り 1,024 バイト以下の前方探索。長い探索は、プリフィルタと DFA で
-subject を飛ばす naraku の方が速い。</li>
+<li>照合の形: アンカー付き照合（<code>match_at</code>、StringScanner の <code>scan</code>）と
+末尾までの前方探索。残り 32 バイト以下の探索は従来のロックなしの短い
+探索を使う。それより長い探索は次の順に進める。検索長の上限はない。
+<ol>
+<li>先頭 16 バイトの ASCII 位置をロックなしで試す（先頭バイトの表が
+ないプログラムでも試す。先頭付近で一致する呼び出しは C を呼ばない）。</li>
+<li>naraku のプリフィルタに最初の候補位置を尋ねる（一致しえない長い
+区間を 1 回で飛ばす）。ただし 1. で表の候補が 2 つ以上あったときは
+尋ねない。候補が近くに並ぶ入力では、プリフィルタの needle 探索が
+候補ごとに止まって高くつくため（テキスト中の <code>\s+\d</code> で約 10 倍）。</li>
+<li>そこから 1,024 バイトの窓は、短い探索と同じ先頭バイトの表で候補を
+選ぶ。試行が 64 回を超えたら、3 バイトに 1 回より密に試している
+ときだけ bail する（疎なら 1 回の失敗が安く naraku より速い。
+ほぼ全位置を試す <code>[a-z]+[0-9]</code> のような形は naraku の DFA が速い）。</li>
+<li>窓の先は、プリフィルタに候補を選ばせて照合コードを呼ぶ（残りの
+試行回数まで）。
+共有ステップ予算と bail 率でも naraku へ戻す。プリフィルタを外から
+回せない探索モード（行単位の飛ばし、リテラルだけ・書記素だけの探索）は
+body で決まるので、最初の 1 回でこの経路を止める。timeout のある長い
+探索は naraku に任せる。</li>
+</ol>
+</li>
 </ul>
 </li>
 <li>
@@ -273,15 +292,22 @@ subject を飛ばす naraku の方が速い。</li>
 いる間は、peek 表のある full compile への昇格を待つ（3,000 回まで）。
 コンパイルできないパターンは二度と試さない。bail が 8 回に 1 回を超えた
 コードは使うのをやめる（bail した呼び出しは 2 回走るため）。
+プリフィルタ付きの探索については別に bail 率を数え、長い探索の bail で
+アンカー付き照合・短い探索の JIT を止めない。
 <code>MONORUBY_REGEXP_JIT=&lt;回数&gt;</code> でしきい値を変えられ、0 で JIT を止める。
 <code>MONORUBY_REGEXP_JIT_VERIFY</code> を付けると、コードの結果を毎回 naraku と
 照合し、違えば panic する（テスト用）。</p>
 </li>
 <li>
 <p><strong>コード。</strong> 開始位置 1 つを試す関数として作る（1 = 一致、0 = なし、
--1 = bail）。探索は、最初の命令から求めた「一致を始められる先頭バイト」の
-表で候補位置だけを呼ぶ。UTF-8 では探索開始位置より後の継続バイトを飛ばす。
-ステップ予算は探索全体で共有する。バックトラックスタックは 4 語のエントリで、
+-1 = bail）。短い探索は、最初の命令から求めた「一致を始められる先頭バイト」
+の表で候補位置だけを呼び、UTF-8 の継続バイトを飛ばす。長い探索は C ブリッジの
+<code>naraku_regex_jit_prefilter_first</code>（最初の候補）と
+<code>naraku_regex_jit_prefilter_search</code>（窓の先。<code>ink_prefilter_next_try</code> で
+cursor を共有する）を使う。プリフィルタの表は body のもので、body は昇格で
+入れ替わるので、C ブリッジは Matcher のロック内で呼ぶ。候補位置ごとに
+<code>gstart</code> を変更しない。ステップ予算は探索全体で共有する。
+バックトラックスタックは 4 語のエントリで、
 次の三種類がある。</p>
 <ul>
 <li>選択肢: 再開する命令とその位置</li>
