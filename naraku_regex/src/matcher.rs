@@ -227,8 +227,8 @@ impl Matcher {
 
     /// Anchored and tiny searches retain their lock-free path; a longer
     /// forward search uses the current body's prefilter. No hard length
-    /// limit: the prefilter's candidate cap and the shared JIT budget
-    /// decide whether to fall back to naraku.
+    /// limit: how close the tries are and the shared JIT budget decide
+    /// whether to fall back to naraku.
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn run_jit(
@@ -253,12 +253,21 @@ impl Matcher {
             return None;
         }
         let code = self.jit_code()?;
+        let mut costly = false;
         let outcome = if anchored {
             code.match_at(heystack, start, captures)
         } else if prefiltered {
             // Prefilter tables belong to a program body, which can be
             // replaced on the fast-to-full compilation upgrade.
-            code.search_hybrid(self.program, heystack, start, captures, || self.lock())
+            code.search_hybrid(
+                self.program,
+                heystack,
+                start,
+                captures,
+                || self.lock(),
+                |at| self.try_at(heystack, at, captures),
+                &mut costly,
+            )
         } else {
             code.search_small(heystack, start, captures)
         };
@@ -274,11 +283,21 @@ impl Matcher {
                 return None;
             }
         };
-        self.jit_ran(prefiltered, false);
+        self.jit_ran(prefiltered, costly);
         if code.verify {
             self.verify(heystack, start, search, found, captures);
         }
         Some(found)
+    }
+
+    /// One try of a search in naraku, for the code: whether a match
+    /// begins at `at` (its groups are in `captures` then), `None` on an
+    /// error. `\G` is at `at` here, so not for a program that reads it.
+    #[cfg(target_arch = "x86_64")]
+    fn try_at(&self, heystack: &[u8], at: usize, captures: *mut usize) -> Option<bool> {
+        self.run_engine(heystack, at, Search::At, captures)
+            .ok()
+            .map(|found| found.is_some())
     }
 
     /// Panics unless naraku finds what the code found.
@@ -493,23 +512,27 @@ impl Matcher {
                     (Search::Forward { last: s.len() }, 2),
                 ] {
                     let mut mine = vec![usize::MAX; n];
+                    let caps = mine.as_mut_ptr();
                     let outcome = match search {
-                        Search::At => code.match_at(s, start, mine.as_mut_ptr()),
+                        Search::At => code.match_at(s, start, caps),
                         _ if mode == 1 => code.search_prefiltered(
                             self.program,
                             s,
                             start,
-                            mine.as_mut_ptr(),
+                            caps,
                             || self.lock(),
+                            |at| self.try_at(s, at, caps),
                         ),
                         _ if mode == 2 => code.search_hybrid(
                             self.program,
                             s,
                             start,
-                            mine.as_mut_ptr(),
+                            caps,
                             || self.lock(),
+                            |at| self.try_at(s, at, caps),
+                            &mut false,
                         ),
-                        _ => code.search_small(s, start, mine.as_mut_ptr()),
+                        _ => code.search_small(s, start, caps),
                     };
                     let found = match outcome {
                         jit::Outcome::Match(at) => Some(at),

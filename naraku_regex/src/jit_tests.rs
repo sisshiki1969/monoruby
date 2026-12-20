@@ -321,20 +321,8 @@ fn jit_prefilter_long() {
             Some((3072, 3078)),
             Some((3075, 3078)),
         ),
-        (
-            "(?:abc|def)([0-9]+)",
-            "x".repeat(4096),
-            0,
-            None,
-            None,
-        ),
-        (
-            "(?:abc|def)([0-9]+)",
-            "abcX".repeat(1024),
-            0,
-            None,
-            None,
-        ),
+        ("(?:abc|def)([0-9]+)", "x".repeat(4096), 0, None, None),
+        ("(?:abc|def)([0-9]+)", "abcX".repeat(1024), 0, None, None),
         (
             "\\G(abc)|def",
             format!("xxabc{}", "x".repeat(4096)),
@@ -390,6 +378,125 @@ fn jit_prefilter_long() {
             0,
             Some((100, 104)),
             Some((103, 104)),
+        ),
+        // Close candidates all along a long text: the byte filter goes
+        // on past the first window (the prefilter of this body, a Teddy
+        // of many literals, is slow where spaces are frequent).
+        (
+            "\\s+(\\d)",
+            format!("{}  1", "hello world foo bar baz qux ".repeat(200)),
+            0,
+            Some((5599, 5603)),
+            Some((5602, 5603)),
+        ),
+        (
+            "\\s+(\\d)",
+            "hello world foo bar baz qux ".repeat(300),
+            0,
+            None,
+            None,
+        ),
+        // A run without candidates, close candidates, a run without
+        // again: the prefilter, the byte filter, the prefilter.
+        (
+            "\\s+(\\d)",
+            format!(
+                "{}{}{} 7",
+                "x".repeat(3000),
+                "hello world foo bar baz qux ".repeat(100),
+                "x".repeat(3000)
+            ),
+            0,
+            Some((8800, 8802)),
+            Some((8801, 8802)),
+        ),
+        // Close candidates past the first window, then far ones.
+        (
+            "(?:abc|def)([0-9]+)z",
+            format!("{}{}abc5z", "abcX".repeat(2000), "x".repeat(5000)),
+            0,
+            Some((13000, 13005)),
+            Some((13003, 13004)),
+        ),
+        // Windows that end inside a character.
+        (
+            "\\s+(\\d)",
+            format!("{} 5", "é hello ".repeat(800)),
+            0,
+            Some((7199, 7202)),
+            Some((7201, 7202)),
+        ),
+        // Text with characters >= 0x80 here and there.
+        (
+            "\\s+(\\d)",
+            format!(
+                "{} 4",
+                format!("{}— ", "hello world foo bar baz qux ".repeat(5)).repeat(40)
+            ),
+            0,
+            Some((5759, 5762)),
+            Some((5761, 5762)),
+        ),
+        // `\s` has no character >= 0x80: U+3000 is not one, and its
+        // bytes are not candidates.
+        (
+            "\\s+(\\d)",
+            format!("{}x\u{3000}7", "hello world foo bar baz qux ".repeat(100)),
+            0,
+            None,
+            None,
+        ),
+        // A set with such a character: the match begins at a candidate
+        // the code cannot try, and naraku tries it.
+        (
+            "[\\s\u{3000}]+(\\d)",
+            format!("{}x\u{3000}7", "hello world foo bar baz qux ".repeat(100)),
+            0,
+            Some((2801, 2805)),
+            Some((2804, 2805)),
+        ),
+        (
+            "[\\s\u{3000}]+(\\d)",
+            format!(
+                "{} 4",
+                format!("{}— ", "hello world foo bar baz qux ".repeat(5)).repeat(40)
+            ),
+            0,
+            Some((5759, 5762)),
+            Some((5761, 5762)),
+        ),
+        // One literal behind a run: no probe, the prefilter answers.
+        (r"(\w+)@example\.com", "x".repeat(5000), 0, None, None),
+        (
+            r"(\w+)@example\.com",
+            format!("{} bob@example.com", "x".repeat(5000)),
+            0,
+            Some((5001, 5016)),
+            Some((5001, 5004)),
+        ),
+        // A search that cannot be driven from outside: the probe alone.
+        (
+            ".*(foo)",
+            "hello world foo bar baz qux ".repeat(200),
+            0,
+            Some((0, 5587)),
+            Some((5584, 5587)),
+        ),
+        // A match at once, within the few steps of the probe.
+        (
+            "[ab](...)",
+            "abcX".repeat(1000),
+            0,
+            Some((0, 4)),
+            Some((1, 4)),
+        ),
+        // Tries that run again over what the last one read.
+        (
+            r"(\d+)\z",
+            format!("{}77", "id=12 ok\n".repeat(600)),
+            0,
+            Some((5400, 5402)),
+            Some((5400, 5402)),
         ),
         (
             "\\z()",
