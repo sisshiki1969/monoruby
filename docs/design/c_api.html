@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-6d852829.js";
+            window.path_to_searchindex_js = "../searchindex-9a8c96c7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1786,9 +1786,50 @@ callgrind の定常値）: 113.4M Ir → 110.2M Ir（−2.8%）。libyaml-safer 
 | <code>ivar_get_sym</code> / <code>ivar_set_sym</code> | <code>rb_ivar_get</code> / <code>rb_ivar_set</code> / <code>rb_attr_get</code> を名前の文字列に戻さずに。<code>@</code> のない名前（隠し ivar、liquid-c の <code>vm</code> など）は <code>/</code> 付きの名前にした ID を層が小さなキャッシュに持つ。以前は毎回名前を組み立てて intern し直していた（1 回 550 Ir） |
 | <code>str_append</code> | <code>rb_str_buf_append</code>（<code>rb_str_append</code> も）: <code>String#&lt;&lt;</code> に String を渡したときと同じ処理を呼び出しなしで（frozen 判定、エンコーディングの合わせ方、<code>Encoding::CompatibilityError</code>）。以前はエンコーディングを ABI で 3 回問い合わせてから追記していた（1 回 890 Ir → 510 Ir） |
 | <code>enc_define_dummy</code> / <code>enc_alias</code> | <code>rb_define_dummy_encoding</code> / <code>rb_enc_alias</code>: 実行時のダミーエンコーディングと別名（§3.6） |
-| <code>ary_new_from_values</code> | 値の並びから Array を一度に作る（<code>monoruby_ext</code> の <code>Ctx::ary_from</code>）。sqlite3 拡張は 1 行ぶんの列をこれで Array にする。以前は <code>ary_new</code> のあと列ごとに <code>ary_push</code> で、1 行 8 列なら ABI を 9 回渡っていた |</p>
+| <code>ary_new_from_values</code> | 値の並びから Array を一度に作る（<code>monoruby_ext</code> の <code>Ctx::ary_from</code>）。sqlite3 拡張は 1 行ぶんの列をこれで Array にする。以前は <code>ary_new</code> のあと列ごとに <code>ary_push</code> で、1 行 8 列なら ABI を 9 回渡っていた |
+| <code>int_pack_le</code> / <code>int_unpack_le</code> / <code>int_abs_bit_length</code> | <code>rb_integer_pack</code> / <code>rb_integer_unpack</code> / <code>rb_absint_size</code>（と <code>rb_big_pack</code> / <code>rb_big_unpack</code>）: 下位 <code>n</code> バイトを最下位バイトから書く・読むところまでを Rust の <code>BigInt</code> で一度に行い、ワード順・バイト順の並べ替えだけを層がする。以前は <code>&lt;=&gt;</code>・<code>abs</code>・<code>&lt;&lt;</code>・<code>-</code>・<code>&amp;</code>・<code>digits(256)</code> を rb_funcall で呼び、unpack は 16 進文字列を経由していた（naraku の 257 ビット集合で 1 回 48,500 Ir → 1,100 Ir）。<code>2COMP</code> と <code>NEGATIVE</code> を同時に指定したときは CRuby と同じく「バイト列 − 2**(8n)」を返す（以前は最上位ビットが 0 だと正の値を返していた） |
+| <code>range_new</code> | <code>rb_range_new</code>: <code>Range.new</code> / <code>initialize</code> を呼ばずに作る。<code>range_init</code> と同じく、両端が Fixnum でも nil でもないときだけ <code>&lt;=&gt;</code> で確かめる（1 回 2,360 Ir → 310 Ir） |
+| <code>hash_fetch</code> | <code>rb_hash_fetch</code>: <code>Hash#fetch(key)</code> の本体を呼び出しなしで。キーがなければ <code>receiver</code> と <code>key</code> の付いた KeyError（980 Ir → 220 Ir） |
+| <code>hash_aset</code> | <code>rb_hash_aset</code> のキーが String のとき: <code>Hash#[]=</code> と同じく新しいキーは複製して freeze する（<code>compare_by_identity</code> ではそのまま）。以前は <code>[]=</code> の funcall。String 以外のキーは従来どおり <code>hash_set</code> |
+| <code>hash_size</code> / <code>ary_store</code> | <code>rb_hash_size</code> / <code>rb_ary_store</code>（負の添字は末尾から、足りない分は nil で埋める、先頭より前は IndexError）を呼び出しなしで |
+| <code>call_builtin</code> | CRuby がメソッド呼び出しなしで処理する関数（<code>rb_ary_clear</code>、<code>rb_str_length</code>、<code>rb_mod_name</code>、<code>rb_proc_call</code>、<code>rb_struct_size</code> など 300 余り）の受け口: <code>owner</code> から上の祖先にある<strong>組み込みの</strong>メソッドを、可視性を見ずに直接起動する（下記）。モンキーパッチ・サブクラスの再定義・prepend したモジュールには届かない。レシーバが <code>owner</code> でなければ（<code>rb_io_gets</code> に StringIO を渡したときなど）、組み込みがなければ、通常のメソッド呼び出しに戻る |
+| <code>match_nth</code> | <code>rb_reg_nth_match</code>: <code>MatchData#[]</code> を呼ばずに n 番目のキャプチャ（範囲外・負の添字の扱いは CRuby と同じ）。date のパーサが多用する（1 回 1,220 Ir → 400 Ir） |
+| <code>str_to_inum</code> | <code>rb_str_to_inum</code>（String のとき）: <code>badcheck</code> なら <code>Integer()</code>、そうでなければ <code>String#to_i</code> の本体を呼び出しなしで（1,320 Ir → 630 Ir） |
+| <code>hash_delete</code> | <code>rb_hash_delete</code>: <code>Hash#delete</code> を呼ばずに消す。CRuby と同じく既定値は見ず、frozen 判定もしない（<code>Hash#delete</code> だけがする）（<code>rb_hash_aset</code> 込みで 1,180 Ir → 580 Ir） |
+| <code>time_new</code> | <code>rb_time_new</code> / <code>rb_time_nano_new</code>: <code>Time.at</code> を呼ばずに地方時の Time を作る（5,760 Ir → 2,340 Ir） |
+| <code>obj_alloc</code> | <code>rb_obj_alloc</code>: <code>allocate</code> を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |</p>
 <p>あわせて <code>ary_push</code> / <code>hash_set</code> が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。</p>
+<p><strong>CRuby が呼び出しなしで処理する関数は組み込みを直接起動する。</strong> 以前の
+<code>capi.c</code> は、CRuby では C の内部処理である関数（<code>rb_ary_join</code> は
+<code>rb_ary_join</code> の本体、<code>rb_mod_name</code> はクラスパスの読み取り）の多くを
+<code>rb_funcall(ary, "join", ...)</code> で実装していた。これだと <code>Array#join</code> の
+モンキーパッチやサブクラスの再定義が C 拡張の内部にまで届き、CRuby と
+挙動が変わる（ruby/spec の「<code>Time.at</code> を直接呼ばない」など）。いまは
+<code>capi.c</code> の <code>BCALL(owner, name, recv, ...)</code>（<code>owner</code> が <code>recv</code> 自身なら
+<code>BCALLS</code>、<code>rb_obj_class(recv)</code> なら <code>BCALLC</code>）がこれらを ABI の
+<code>call_builtin</code> に渡す。</p>
+<ul>
+<li><code>Store</code> は起動完了後に置き換えられた・消された組み込みを
+<code>original_builtins</code>（<code>(クラス, 名前)</code> → 置き換え前の FuncId）に覚える。
+<code>Executor::init</code> の <code>arm_original_builtins()</code> 以降に有効になる。</li>
+<li><code>Store::builtin_call_target</code> はレシーバのクラスの祖先から <code>owner</code> を
+探し、そこから上で最初の組み込み（<code>builtin_method_from</code>）を答える。
+<code>owner</code> がレシーバ自身なら特異クラスの祖先から（<code>Time.at</code>、
+<code>GC.start</code>、<code>Kernel.format</code>）。答えはクラスバージョンでメモ化する。</li>
+<li>起動は <code>invoke_func_named</code>（可視性は見ない。private な組み込みも
+CRuby の C 関数と同じく呼べる）。</li>
+<li>CRuby でもメソッドを呼ぶもの（<code>rb_funcall</code> 系、<code>rb_equal</code>、<code>rb_inspect</code>、
+<code>rb_obj_as_string</code>、<code>rb_io_write</code>、<code>rb_check_convert_type</code>、<code>Warning.warn</code>、
+<code>rb_obj_call_init</code>、<code>rb_block_call</code> など）は従来どおり動的に呼ぶ。</li>
+</ul>
+<p>汎用の <code>call_builtin</code> の 1 回のコストは以前の funcall と同程度で
+（探索のメモ化で funcall より少し軽い）、速さが要るものは上の専用口
+（<code>match_nth</code> など）にした。<code>tests/capi/capi_builtin.{c,rb}</code> が、
+対象のメソッドをモンキーパッチする前後で各関数を呼び、CRuby と出力を比べる。
+Encoding オブジェクトは層がインデックスごとにキャッシュし
+（<code>rb_enc_from_encoding</code> / <code>rb_to_encoding</code>）、<code>Encoding.default_external</code> の
+読み取りは 5,350 Ir → 770 Ir になった。</p>
 <h2 id="5-段階計画"><a class="header" href="#5-段階計画">5. 段階計画</a></h2>
 <div class="table-wrapper">
 <table>
