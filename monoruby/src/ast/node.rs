@@ -8,6 +8,11 @@ pub type Node = Annot<NodeKind>;
 pub enum NodeKind {
     SelfValue,
     Nil,
+    /// The start of a branch of a conditional `Coverage` counts the
+    /// branches of (`parser::branch_bases`): no value, no code but the
+    /// `Cover` of the branch's counter. The lowerer puts it only while
+    /// branch coverage is set up.
+    CoverBranch(crate::parser::BranchKey, u8),
     Integer(i64),
     Bignum(BigInt),
     Float(f64),

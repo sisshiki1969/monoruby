@@ -452,6 +452,7 @@ impl<'a> BytecodeGen<'a> {
 
 fn defined_str(node: &Node) -> &'static str {
     match &node.kind {
+        NodeKind::CoverBranch(..) => "expression",
         NodeKind::Integer(_)
         | NodeKind::Bignum(_)
         | NodeKind::Float(_)

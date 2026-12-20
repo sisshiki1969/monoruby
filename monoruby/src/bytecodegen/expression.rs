@@ -142,6 +142,10 @@ impl<'a> BytecodeGen<'a> {
     fn gen_store_expr_inner(&mut self, dst: BcReg, rhs: Node) -> Result<()> {
         let loc = rhs.loc;
         match rhs.kind {
+            NodeKind::CoverBranch(key, arm) => {
+                self.emit_branch_cover(key, arm);
+                self.emit_nil(dst);
+            }
             NodeKind::Nil => self.emit_nil(dst),
             NodeKind::Bool(b) => self.emit_literal(dst, Value::bool(b)),
             NodeKind::SelfValue => self.emit_mov(dst, BcReg::Self_),
@@ -480,6 +484,10 @@ impl<'a> BytecodeGen<'a> {
     /// * If *use_mode* is `UseMode::NotUse`, the result is discarded.
     ///
     fn gen_expr_inner(&mut self, expr: Node, use_mode: UseMode2) -> Result<()> {
+        if let NodeKind::CoverBranch(key, arm) = expr.kind {
+            self.emit_branch_cover(key, arm);
+            return self.gen_expr_inner(Node::new_nil(expr.loc), use_mode);
+        }
         if !use_mode.use_val() {
             match &expr.kind {
                 NodeKind::Nil
@@ -509,6 +517,7 @@ impl<'a> BytecodeGen<'a> {
         }
         let loc = expr.loc;
         match expr.kind {
+            NodeKind::CoverBranch(..) => unreachable!(),
             NodeKind::Nil
             | NodeKind::Bool(_)
             | NodeKind::Integer(_)
@@ -1599,6 +1608,9 @@ impl<'a> BytecodeGen<'a> {
 
         // If recv is nil, skip evaluating rhs and the setter call.
         self.emit_nilbr(recv, nil_exit, merge_sp);
+        if let Some(addr) = self.safe_nav_counter(loc, 0) {
+            self.emit_unplaced(BytecodeInst::Cover(addr));
+        }
 
         // Non-nil path: evaluate rhs, call the setter, result is rhs.
         let rhs_reg: BcReg = self.push_expr(rhs)?.into();
@@ -1610,6 +1622,9 @@ impl<'a> BytecodeGen<'a> {
 
         // Nil path: the whole expression is nil.
         self.apply_label(nil_exit);
+        if let Some(addr) = self.safe_nav_counter(loc, 1) {
+            self.emit_unplaced(BytecodeInst::Cover(addr));
+        }
         self.emit_nil(res);
 
         self.apply_label(exit);

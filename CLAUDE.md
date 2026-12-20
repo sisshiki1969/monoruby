@@ -27,8 +27,10 @@ monoruby/                   # Workspace root
 │   │   │   ├── prism_backend/   # pragmas (magic comments), diagnostics (parse-time
 │   │   │   │                    #   warnings), lower (`Lowerer`) + lower/{node,literal,
 │   │   │   │                    #   control,variable,call,pattern,def}
-│   │   │   └── trace_lines.rs   # Where TracePoint's `:line` and `Coverage`'s lines go
-│   │   │                        #   (prism's newline flag), parsed again only then
+│   │   │   ├── trace_lines.rs   # Where TracePoint's `:line` and `Coverage`'s lines go
+│   │   │   │                    #   (prism's newline flag), parsed again only then
+│   │   │   └── branch_sites.rs  # `Coverage`'s branches: the conditionals in the order
+│   │   │                        #   and at the positions CRuby's compiler declares them
 │   │   ├── ast/            # monoruby AST (node, lvar_collector, source_info, error,
 │   │   │                   #   deferred: the prism tree kept alive + unlowered def bodies)
 │   │   ├── alloc.rs        # Custom GC allocator (mark-and-sweep)

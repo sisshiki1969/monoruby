@@ -349,6 +349,46 @@ fn report(node: &prism::Node<'_>) -> u32 {
     inner.unwrap_or_else(|| extent(node).0)
 }
 
+/// Whether CRuby matches *pattern* by compiling it as an expression and
+/// calling `===` (the simple patterns of `pm_compile_pattern`).
+fn is_value_pattern(pattern: &prism::Node<'_>) -> bool {
+    use prism::Node::*;
+    matches!(
+        pattern,
+        ParenthesesNode { .. }
+            | PinnedExpressionNode { .. }
+            | ArrayNode { .. }
+            | ClassVariableReadNode { .. }
+            | ConstantPathNode { .. }
+            | ConstantReadNode { .. }
+            | FalseNode { .. }
+            | FloatNode { .. }
+            | GlobalVariableReadNode { .. }
+            | ImaginaryNode { .. }
+            | InstanceVariableReadNode { .. }
+            | ItLocalVariableReadNode { .. }
+            | IntegerNode { .. }
+            | InterpolatedRegularExpressionNode { .. }
+            | InterpolatedStringNode { .. }
+            | InterpolatedSymbolNode { .. }
+            | InterpolatedXStringNode { .. }
+            | LambdaNode { .. }
+            | LocalVariableReadNode { .. }
+            | NilNode { .. }
+            | SourceEncodingNode { .. }
+            | SourceFileNode { .. }
+            | SourceLineNode { .. }
+            | RangeNode { .. }
+            | RationalNode { .. }
+            | RegularExpressionNode { .. }
+            | SelfNode { .. }
+            | StringNode { .. }
+            | SymbolNode { .. }
+            | TrueNode { .. }
+            | XStringNode { .. }
+    )
+}
+
 #[derive(Default)]
 struct Collector {
     nodes: Vec<LineNode>,
@@ -392,6 +432,41 @@ impl<'pr> Visit<'pr> for Collector {
     fn visit_unless_node(&mut self, node: &prism::UnlessNode<'pr>) {
         self.push(&node.as_node(), !is_static(&node.predicate()), false);
         prism::visit_unless_node(self, node);
+    }
+
+    // A guard (`in pat if cond`) is part of the pattern: CRuby compiles
+    // it with the pattern (`pm_compile_pattern`), so the `if` raises no
+    // `:line`. prism still flags the pattern as the one statement of the
+    // `if`, and a pattern CRuby compiles as an expression (a value
+    // pattern, matched with `===`) raises the event for it.
+    fn visit_in_node(&mut self, node: &prism::InNode<'pr>) {
+        let pattern = node.pattern();
+        let guard = match &pattern {
+            prism::Node::IfNode { .. } => {
+                let g = pattern.as_if_node().unwrap();
+                Some((g.statements(), g.predicate()))
+            }
+            prism::Node::UnlessNode { .. } => {
+                let g = pattern.as_unless_node().unwrap();
+                Some((g.statements(), g.predicate()))
+            }
+            _ => None,
+        };
+        match guard {
+            Some((statements, predicate)) => {
+                for p in statements.iter().flat_map(|s| s.body().iter()) {
+                    if is_value_pattern(&p) {
+                        self.push(&p, true, false);
+                    }
+                    self.visit(&p);
+                }
+                self.visit(&predicate);
+            }
+            None => self.visit(&pattern),
+        }
+        if let Some(statements) = node.statements() {
+            self.visit_statements_node(&statements);
+        }
     }
 
     // The one statement of `"#{x}"` is not flagged.

@@ -20,7 +20,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::parser::SourceLines;
+use crate::parser::{BranchKey, CodePos, SourceLines};
 use crate::*;
 
 pub(crate) mod mode {
@@ -109,6 +109,19 @@ pub(crate) struct MethodCoverage {
 }
 
 ///
+/// A conditional a covered unit holds (`branches: true`), as CRuby
+/// declares it (`parser::branch_bases`): one counter per branch.
+///
+pub(crate) struct BranchCoverage {
+    /// `:if`, `:while`, ...
+    label: &'static str,
+    pos: CodePos,
+    /// Each branch's label and position, by branch id.
+    arms: Vec<(&'static str, CodePos)>,
+    counter: CounterBlock,
+}
+
+///
 /// What is counted for one file (or one `eval` path).
 ///
 pub(crate) struct FileCoverage {
@@ -118,6 +131,8 @@ pub(crate) struct FileCoverage {
     /// result).
     executable: Vec<bool>,
     methods: Vec<MethodCoverage>,
+    /// In the order CRuby declares them.
+    branches: Vec<BranchCoverage>,
 }
 
 impl FileCoverage {
@@ -127,11 +142,14 @@ impl FileCoverage {
             lines: CounterBlock::new(line_count),
             executable: vec![false; line_count],
             methods: vec![],
+            branches: vec![],
         }
     }
 
     fn blocks(&mut self) -> impl Iterator<Item = &mut CounterBlock> {
-        std::iter::once(&mut self.lines).chain(self.methods.iter_mut().map(|m| &mut m.counter))
+        std::iter::once(&mut self.lines)
+            .chain(self.methods.iter_mut().map(|m| &mut m.counter))
+            .chain(self.branches.iter_mut().map(|b| &mut b.counter))
     }
 }
 
@@ -146,6 +164,9 @@ pub(crate) struct CoverUnit {
     /// calls of its methods counted, which CRuby counts wherever the
     /// method was compiled.
     lines: bool,
+    /// Its conditionals, when branches are counted: the index of each
+    /// in the file's `branches`.
+    branch_of: HashMap<BranchKey, usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +278,7 @@ impl Coverage {
                 file: STUB,
                 src: Rc::new(SourceLines::new(code.as_bytes())),
                 lines: true,
+                branch_of: HashMap::default(),
             });
             return;
         }
@@ -299,11 +321,40 @@ impl Coverage {
                 file
             }
         };
+        let mut branch_of = HashMap::default();
+        if lines && self.counted() & mode::BRANCHES != 0 {
+            let bases = crate::parser::branch_bases(code.as_bytes(), first_lineno);
+            if let Some(f) = self.file_mut(file) {
+                for base in bases {
+                    branch_of.insert(base.key, f.branches.len());
+                    f.branches.push(BranchCoverage {
+                        label: base.label,
+                        pos: base.pos,
+                        counter: CounterBlock::new(base.arms.len()),
+                        arms: base.arms,
+                    });
+                }
+            }
+        }
         self.unit = Some(CoverUnit {
             file,
             src: Rc::new(SourceLines::new(code.as_bytes())),
             lines,
+            branch_of,
         });
+    }
+
+    ///
+    /// The counter of branch *arm* of the conditional *key* in the unit
+    /// being compiled, when its branches are counted.
+    ///
+    pub(crate) fn branch_counter(&mut self, key: BranchKey, arm: u8) -> Option<usize> {
+        let unit = self.unit.as_ref()?;
+        let idx = *unit.branch_of.get(&key)?;
+        let id = unit.file;
+        let branch = self.file_mut(id)?.branches.get(idx)?;
+        let arm = arm as usize;
+        (arm < branch.arms.len()).then(|| branch.counter.addr(arm))
     }
 
     /// Whether the next unit compiled needs [`Self::begin_unit`].
@@ -466,6 +517,7 @@ impl Coverage {
         }
         self.mode = mode;
         self.state = CoverState::Suspended;
+        crate::vm::BRANCH_MARKERS.set(mode & mode::BRANCHES != 0);
         Ok(())
     }
 
@@ -516,14 +568,16 @@ impl Coverage {
         self.blocks.clear();
         self.state = CoverState::Idle;
         self.mode = 0;
+        crate::vm::BRANCH_MARKERS.set(false);
     }
 
     ///
     /// What has been counted, for `Coverage.peek_result`: per path, the
-    /// line counts (`None` for a line without a counter) and the
-    /// methods as `(owner, name, position, count)`.
+    /// line counts (`None` for a line without a counter), the methods
+    /// as `(owner, name, position, count)` and the conditionals with
+    /// the counts of their branches.
     ///
-    pub(crate) fn snapshot(&self) -> Vec<(String, Vec<Option<u64>>, Vec<MethodResult>)> {
+    pub(crate) fn snapshot(&self) -> Vec<FileResult> {
         let state = self.state;
         self.files
             .iter()
@@ -544,10 +598,52 @@ impl Coverage {
                         })
                     })
                     .collect();
-                (path.clone(), lines, methods)
+                let branches = file
+                    .branches
+                    .iter()
+                    .map(|b| BranchResult {
+                        label: b.label,
+                        pos: b.pos,
+                        arms: b
+                            .arms
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &(label, pos))| (label, pos, b.counter.get(i, state)))
+                            .collect(),
+                    })
+                    .collect();
+                FileResult {
+                    path: path.clone(),
+                    lines,
+                    methods,
+                    branches,
+                }
             })
             .collect()
     }
+}
+
+///
+/// Whether the lowerer marks the branches of conditionals: while branch
+/// coverage is set up.
+///
+pub(crate) fn branch_markers() -> bool {
+    crate::vm::BRANCH_MARKERS
+        .try_with(|c| c.get())
+        .unwrap_or(false)
+}
+
+pub(crate) struct FileResult {
+    pub path: String,
+    pub lines: Vec<Option<u64>>,
+    pub methods: Vec<MethodResult>,
+    pub branches: Vec<BranchResult>,
+}
+
+pub(crate) struct BranchResult {
+    pub label: &'static str,
+    pub pos: CodePos,
+    pub arms: Vec<(&'static str, CodePos, u64)>,
 }
 
 pub(crate) struct MethodResult {

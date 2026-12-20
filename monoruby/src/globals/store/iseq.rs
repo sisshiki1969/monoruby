@@ -300,6 +300,12 @@ pub struct ISeqInfo {
     ///
     pub(crate) detached: Vec<(u32, u32)>,
     ///
+    /// How many of the instructions are `Cover`s (`Coverage`'s counters).
+    /// The JIT's size limits leave them out ([`Self::code_size`]), so a
+    /// body measured for coverage inlines as it would unmeasured.
+    ///
+    pub(crate) covers: u32,
+    ///
     /// The refinement set code written in this body resolves under, or
     /// `None` to inherit the enclosing body's (see
     /// `Store::iseq_refinements`, the only reader).
@@ -498,6 +504,7 @@ impl ISeqInfo {
             nested_definee: None,
             rescue_sites: Vec::new(),
             detached: Vec::new(),
+            covers: 0,
             refinements: None,
             singleton_classdef: false,
             module_classdef: false,
@@ -646,6 +653,14 @@ impl ISeqInfo {
     ///
     pub(crate) fn bytecode(&self) -> &[Bytecode] {
         self.bytecode.as_ref().unwrap()
+    }
+
+    ///
+    /// The number of instructions, `Cover`s left out: the size the JIT's
+    /// inlining limits measure.
+    ///
+    pub(crate) fn code_size(&self) -> usize {
+        self.bytecode().len() - self.covers as usize
     }
 
     ///

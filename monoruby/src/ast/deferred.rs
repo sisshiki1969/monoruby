@@ -98,6 +98,10 @@ pub struct DeferCtx {
     pub eval_parse: bool,
     /// The anonymous parameters the frames around an `eval` declared.
     pub anon_forwarding: AnonForwarding,
+    /// Whether branch coverage was set up at the parse: the lowerer
+    /// then marks where each branch of a conditional starts
+    /// (`NodeKind::CoverBranch`).
+    pub branch_markers: bool,
 }
 
 ///

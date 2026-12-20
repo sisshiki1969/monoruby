@@ -61,6 +61,11 @@ impl<'a> BytecodeGen<'a> {
         let non_temp_num = self.labels.non_temp_num;
         let temp_num = self.temp_num;
 
+        let covers = self
+            .ir
+            .iter()
+            .filter(|(inst, _)| matches!(inst, BytecodeInst::Cover(_)))
+            .count() as u32;
         self.ir_to_bc()?;
 
         for ExceptionEntry {
@@ -112,6 +117,7 @@ impl<'a> BytecodeGen<'a> {
             .map(|(start, end)| (start as u32, end as u32))
             .collect();
         let info = self.iseq_mut();
+        info.covers = covers;
         info.rescue_sites = rescue_sites;
         info.detached = detached;
         info.set_replay_spans(spans);

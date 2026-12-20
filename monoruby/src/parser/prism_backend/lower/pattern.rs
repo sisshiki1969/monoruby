@@ -37,15 +37,23 @@ impl<'pr> Lowerer<'pr> {
         // reports a missing hash key as `NoMatchingPatternKeyError`.
         let key_error =
             (conditions.len() == 1 && n.else_clause().is_none()).then(|| self.pm_temp_name());
-        let mut chain = match n.else_clause() {
+        let chain = match n.else_clause() {
             Some(e) => {
                 let stmts = e.statements();
                 self.lower_optional_statements(stmts.as_ref(), location_to_loc(&e.location()))?
             }
             None => pm_raise_no_matching_pattern(&subject, key_error.as_deref(), loc),
         };
+        let location = n.location();
+        let mut chain = self.mark_branch(
+            chain,
+            crate::parser::branch_kind::CASE_MATCH,
+            &location,
+            conditions.len() as u8,
+        );
         let saved_key_error = std::mem::replace(&mut self.pm_key_error, key_error.clone());
-        let result = self.lower_case_match_branches(conditions, &subject, &cache_name, chain);
+        let result =
+            self.lower_case_match_branches(conditions, &subject, &cache_name, chain, &location);
         self.pm_key_error = saved_key_error;
         chain = result?;
         let mut stmts = vec![subj_assign, cache_reset];
@@ -62,10 +70,11 @@ impl<'pr> Lowerer<'pr> {
         subject: &Node,
         cache_name: &str,
         mut chain: Node,
+        location: &prism::Location<'_>,
     ) -> Result<Node, MonorubyErr> {
         let subject = subject.clone();
         let cache_name = cache_name.to_string();
-        for c in conditions.into_iter().rev() {
+        for (arm, c) in conditions.into_iter().enumerate().rev() {
             let in_node = match &c {
                 prism::Node::InNode { .. } => c.as_in_node().unwrap(),
                 other => return Err(self.unsupported("case/in branch", other)),
@@ -87,6 +96,12 @@ impl<'pr> Lowerer<'pr> {
                 }
                 None => Node::new_nil(branch_loc),
             };
+            let body = self.mark_branch(
+                body,
+                crate::parser::branch_kind::CASE_MATCH,
+                location,
+                arm as u8,
+            );
             chain = Node::new_if(cond, body, chain, branch_loc);
         }
         Ok(chain)

@@ -898,6 +898,13 @@ impl<'pr> Lowerer<'pr> {
                                     loc: body_loc,
                                 },
                             };
+                            let arm = when_branches.len() as u8;
+                            let body = self.mark_branch(
+                                body,
+                                crate::parser::branch_kind::CASE,
+                                &n.location(),
+                                arm,
+                            );
                             when_branches.push(crate::ast::CaseBranch {
                                 when: conds,
                                 body: Box::new(body),
@@ -921,6 +928,12 @@ impl<'pr> Lowerer<'pr> {
                         loc,
                     }),
                 };
+                let else_branch = Box::new(self.mark_branch(
+                    *else_branch,
+                    crate::parser::branch_kind::CASE,
+                    &n.location(),
+                    when_branches.len() as u8,
+                ));
                 Node {
                     kind: NodeKind::Case {
                         cond,

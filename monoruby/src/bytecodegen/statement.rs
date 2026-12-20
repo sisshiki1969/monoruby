@@ -74,8 +74,7 @@ impl<'a> BytecodeGen<'a> {
                 );
             }
 
-            self.apply_label(loop_start);
-            self.emit(BytecodeInst::LoopStart, loc);
+            self.apply_loop_head(loop_start, loc);
             let dst = self.push().into();
             self.emit(
                 BytecodeInst::Cmp(
@@ -165,8 +164,7 @@ impl<'a> BytecodeGen<'a> {
         // the JIT never sees a second back-edge into the loop body.
         self.loop_push(loop_exit, loop_start, body_start, ret);
         let loc = body.loc;
-        self.apply_label(loop_start);
-        self.emit(BytecodeInst::LoopStart, loc);
+        self.apply_loop_head(loop_start, loc);
         self.gen_opt_condbr(!cond_op, cond, succ_pos)?;
         self.apply_label(body_start);
         self.gen_expr(body, UseMode2::NotUse)?;
@@ -221,8 +219,7 @@ impl<'a> BytecodeGen<'a> {
             self.apply_label(break_dest);
             return Ok(());
         }
-        self.apply_label(loop_start);
-        self.emit(BytecodeInst::LoopStart, loc);
+        self.apply_loop_head(loop_start, loc);
         self.gen_expr(body, UseMode2::NotUse)?;
         self.apply_label(next_dest);
         self.gen_opt_condbr(cond_op, cond, loop_start)?;

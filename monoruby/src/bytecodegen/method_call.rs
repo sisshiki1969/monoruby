@@ -173,6 +173,9 @@ impl<'a> BytecodeGen<'a> {
             let nil_exit = self.new_label();
             let merge_sp = if push_flag { old_temp + 1 } else { old_temp };
             self.emit_nilbr(recv, nil_exit, merge_sp);
+            if let Some(addr) = self.safe_nav_counter(loc, 0) {
+                self.emit_unplaced(BytecodeInst::Cover(addr));
+            }
             Some(nil_exit)
         } else {
             None
@@ -252,13 +255,24 @@ impl<'a> BytecodeGen<'a> {
         }
         self.emit_call(callid, loc);
         if let Some(nil_exit) = nil_exit {
+            // Branch coverage counts the nil side on its own.
+            let else_cover = self.safe_nav_counter(loc, 1);
             if let Some(dst) = dst
                 && dst != recv
             {
                 let exit = self.new_label();
                 self.emit_br(exit);
                 self.apply_label(nil_exit);
+                if let Some(addr) = else_cover {
+                    self.emit_unplaced(BytecodeInst::Cover(addr));
+                }
                 self.emit_nil(dst);
+                self.apply_label(exit);
+            } else if let Some(addr) = else_cover {
+                let exit = self.new_label();
+                self.emit_br(exit);
+                self.apply_label(nil_exit);
+                self.emit_unplaced(BytecodeInst::Cover(addr));
                 self.apply_label(exit);
             } else {
                 self.apply_label(nil_exit);
@@ -484,6 +498,7 @@ impl<'a> BytecodeGen<'a> {
             }
             NodeKind::SelfValue
             | NodeKind::Nil
+            | NodeKind::CoverBranch(..)
             | NodeKind::Integer(_)
             | NodeKind::Bignum(_)
             | NodeKind::Float(_)
