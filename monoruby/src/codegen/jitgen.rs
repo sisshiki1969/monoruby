@@ -1496,6 +1496,7 @@ impl Codegen {
         using_fpr: UsingFpr,
         replay: ChainReplay,
         block_handler: u64,
+        lazy_home: Option<i32>,
         class_version: DestLabel,
     ) {
         let (info, root) = self
@@ -1529,6 +1530,7 @@ impl Codegen {
             meta,
             block,
             block_handler,
+            lazy_home,
         });
         let entry = self.jit.label();
         // `prof`: the body's code, for charging samples in it to the

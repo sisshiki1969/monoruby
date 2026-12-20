@@ -1317,6 +1317,24 @@ impl AsmIr {
     }
 
     ///
+    /// Does this body read its own `LFP_OUTER` word while it runs compiled:
+    /// the generic outer-local accesses (`LoadDynVar` / `StoreDynVar`, which
+    /// walk the chain from it), or anything that reads the header
+    /// ([`Self::reads_frame_header`])? A frameless block whose body does
+    /// not, and does not read its `self`, gets no home written into its
+    /// window at the `yield` (`AbstractState::fill_yield_window`).
+    ///
+    pub(super) fn reads_outer_word(&self) -> bool {
+        self.reads_frame_header()
+            || self.inst.iter().any(|inst| {
+                matches!(
+                    inst,
+                    AsmInst::LoadDynVar { .. } | AsmInst::StoreDynVar { .. }
+                )
+            })
+    }
+
+    ///
     /// Save floating point registers in use.
     ///
     /// ### stack pointer adjustment
@@ -3410,6 +3428,12 @@ pub(super) enum AsmInst {
         /// A materializing exit writes it into the window's header, so the
         /// interpreter finds the block the call passed.
         block_handler: u64,
+        /// A block run by a frameless `yield` whose window the yield site
+        /// left without its home (`AbstractState::fill_yield_window`): the
+        /// home's LFP is this many bytes above the block's LFP, and a
+        /// materializing exit writes it as `LFP_OUTER` and the home's
+        /// `self` as slot 0 (`InlineCtx::lazy_home`).
+        lazy_home: Option<i32>,
     },
     /// `[slot] <- imm`, any 64-bit word: the header words of an inline
     /// callee's window (`0` and the callee's `Meta`), which `LitToStack`

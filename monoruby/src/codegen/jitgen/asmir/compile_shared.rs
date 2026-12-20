@@ -1647,6 +1647,7 @@ impl Codegen {
                 using_fpr,
                 spec,
                 block_handler,
+                lazy_home,
             } => {
                 let redo = self.deopt_label(labels, redo, DeoptCause::Static("inline redo"));
                 let replay = spec.into_replay(frame.base_stack_offset);
@@ -1663,6 +1664,7 @@ impl Codegen {
                             using_fpr,
                             replay,
                             block_handler,
+                            lazy_home,
                             class_version,
                         );
                     },

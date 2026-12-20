@@ -2116,6 +2116,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header: _,
+            reads_outer: _,
             entry_rdi: _,
             self_ivar_base: _,
             ret_unfrozen: _,
@@ -3077,6 +3078,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
+            reads_outer: _,
             entry_rdi,
             self_ivar_base,
             ret_unfrozen,
@@ -3283,6 +3285,9 @@ pub(super) struct SpecializedCompileResult {
     /// written at the call ([`AsmInfo::reads_frame_header`]). Always
     /// `false` for a framed callee, which builds its header itself.
     pub reads_header: bool,
+    /// A frameless body reads its `LFP_OUTER` word
+    /// ([`AsmInfo::reads_outer_word`]). Always `false` for a framed callee.
+    pub reads_outer: bool,
     /// A frameless body counts on its caller leaving `self` in rdi
     /// ([`AsmIr::entry_rdi_used`]). Always `true` for a framed callee.
     pub entry_rdi: bool,
@@ -3334,6 +3339,7 @@ impl SpecializedCompileResult {
             float_return,
             // The memo never holds a frameless callee.
             reads_header: false,
+            reads_outer: false,
             entry_rdi: true,
             self_ivar_base: None,
             ret_unfrozen: false,
@@ -3646,6 +3652,7 @@ impl<'a> JitContext<'a> {
         let frame_float_return = frame.float_return;
         let frame_has_boxed_return = frame.has_boxed_return;
         let frame_reads_header = frameless && frame.asm_info.reads_frame_header();
+        let frame_reads_outer = frameless && frame.asm_info.reads_outer_word();
         let frame_entry_rdi = !frameless || frame.asm_info.entry_rdi_used();
         let frame_self_ivar_base = (frameless && frame.asm_info.self_is_callers)
             .then_some((frame.asm_info.entry_ivar_base, frame.ret_ivar_base));
@@ -3752,6 +3759,7 @@ impl<'a> JitContext<'a> {
             using_fpr: frame_using_fpr,
             float_return: frame_float_return,
             reads_header: frame_reads_header,
+            reads_outer: frame_reads_outer,
             entry_rdi: frame_entry_rdi,
             self_ivar_base: frame_self_ivar_base,
             ret_unfrozen: frame_ret_unfrozen,

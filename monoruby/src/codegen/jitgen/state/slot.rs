@@ -2972,7 +2972,14 @@ impl LinkMode {
         handover: Option<SlotBase>,
     ) -> (Vec<Self>, Vec<(SlotId, VirtualSrc)>, Vec<(SlotId, IntRange)>) {
         let CallSiteInfo { recv, .. } = &store[callid];
-        let recv = state.mode(*recv);
+        // An elided frozen literal (`lo..hi` with immediate ends,
+        // `JitContext::try_elide_literal`) is the very same object at every
+        // evaluation: the callee gets it as a constant `self`, so what it
+        // asks of it (`begin`, `end`, `exclude_end?`) folds.
+        let recv = match state.virtual_at(*recv) {
+            Some(VirtualSrc::Literal(v)) if v.class().is_always_frozen() => LinkMode::C(v),
+            _ => state.mode(*recv),
+        };
         Self::from_caller_inner(store, fid, callid, state, recv, handover)
     }
 

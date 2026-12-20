@@ -1046,7 +1046,7 @@ impl Codegen {
         self.inline_frame_shift(disp);
         self.gen_write_back_for_deopt(wb, base);
         let cont_stub = self.jit.get_label_address(&self.chain_cont_stub).as_ptr() as u64;
-        let levels: Vec<(i32, UsingFpr, ChainReplay, u64, bool, u64)> = self
+        let levels: Vec<(i32, UsingFpr, ChainReplay, u64, bool, u64, Option<i32>)> = self
             .inline_ctx
             .iter()
             .rev()
@@ -1058,12 +1058,13 @@ impl Codegen {
                     ctx.meta,
                     ctx.block,
                     ctx.block_handler,
+                    ctx.lazy_home,
                 )
             })
             .collect();
         assert!(!levels.is_empty(), "frameless materialize outside an inline body");
         let mut total_delta = 0;
-        for (i, (delta, using_fpr, replay, meta, block, block_handler)) in
+        for (i, (delta, using_fpr, replay, meta, block, block_handler, lazy_home)) in
             levels.into_iter().enumerate()
         {
             // The caller's residents were flushed before the window was
@@ -1076,6 +1077,16 @@ impl Codegen {
             if !block {
                 monoasm! { &mut self.jit,
                     movq [r14 - (LFP_OUTER)], 0;
+                }
+            } else if let Some(up) = lazy_home {
+                // The yield site left the home out of the window
+                // (`InlineCtx::lazy_home`): its LFP as the outer, its
+                // `self` as the block's.
+                monoasm! { &mut self.jit,
+                    lea  rax, [r14 + (up)];
+                    movq [r14 - (LFP_OUTER)], rax;
+                    movq rax, [rax - (LFP_SELF)];
+                    movq [r14 - (LFP_SELF)], rax;
                 }
             }
             monoasm! { &mut self.jit,

@@ -864,6 +864,11 @@ pub(in crate::codegen) struct InlineCtx {
     /// the call site that runs a frameless iterator, as
     /// `BlockHandler::from_caller`, or 0 (`AsmInst::InlineCall`).
     pub(in crate::codegen) block_handler: u64,
+    /// The block's window was left without its home by the yield site
+    /// (`AsmInst::InlineCall::lazy_home`): a materializing exit writes the
+    /// LFP this many bytes above the window's as `LFP_OUTER`, and that
+    /// frame's `self` as slot 0.
+    pub(in crate::codegen) lazy_home: Option<i32>,
 }
 
 ///

@@ -141,6 +141,11 @@
 //!   native frame being emitted, at a static distance, when the caller is
 //!   the framed frame the chain runs in or a frameless frame of the chain
 //!   (`AsmInst::YieldWindowLfp`), and further up the chain otherwise.
+//!   A block that never looks at its home — no `self`, no instance
+//!   variable, its outer locals reached at their static distance — gets
+//!   none written at the `yield`: the static distance is recorded for the
+//!   materializing exits, which write the home's LFP and `self` into the
+//!   window themselves (`block_self_free`, `InlineCtx::lazy_home`).
 //! - A materializing exit writes the call site's block into the
 //!   iterator's header (`BlockHandler::from_caller`,
 //!   `InlineCtx::block_handler`), so the interpreter finishing the call
@@ -150,6 +155,13 @@
 //! The `to_enum(..) { size }` of the iterator's `unless block_given?` arm
 //! passes `body_ok` as a call with a block, and is never compiled:
 //! `block_given?` folds to `true` at a call site with a literal block.
+//!
+//! An iterator is only tried frameless with a block that could run
+//! frameless itself (`eligible`): the attempt would otherwise compile the
+//! block framed before the `yield` rolls everything back. The iterators
+//! written with this in mind keep the loop that matters in a body under
+//! [`FRAMELESS_MAX_BYTECODES`] and call a helper for every other shape
+//! (`Range#each` / `__each_generic`, `Numeric#step` / `__step_generic`).
 
 use super::*;
 use super::method_call::SpecializedCompileResult;
@@ -232,6 +244,32 @@ pub(super) fn eligible(
         && call_site_ok(store, func_id, callid, true, true)
         && (func.req_num()..=func.reqopt_num()).contains(&cs.pos_num)
         && body_ok(store, iseq_id, false, cs.block_fid.is_some())
+        // An iterator runs frameless only when its block does (a block
+        // frame is a frame): with a block that cannot, the attempt would
+        // compile the iterator and then the whole block, framed, only to
+        // roll both back at the `yield` — for every site and every walk
+        // of the loop around it (optcarrot's `341.step(589, 8) do .. end`
+        // around a hundred lines of PPU: 3% of a 180-frame run).
+        && cs
+            .block_fid
+            .is_none_or(|fid| block_could_run_frameless(store, fid) || !yields(store, iseq_id))
+}
+
+/// Could the literal block *fid* run frameless at some `yield`
+/// ([`yield_eligible`] without the yield site)?
+fn block_could_run_frameless(store: &Store, fid: FuncId) -> bool {
+    store[fid]
+        .is_iseq()
+        .is_some_and(|bi| callee_shape_ok(store, fid, bi, false) && body_ok(store, bi, true, false))
+}
+
+/// Does the body of *iseq_id* `yield`?
+fn yields(store: &Store, iseq_id: ISeqId) -> bool {
+    let iseq = &store[iseq_id];
+    (0..iseq.bytecode().len()).any(|i| {
+        let pc = iseq.get_pc(BcIndex::from(i));
+        matches!(TraceIr::from_pc(pc, store), TraceIr::Yield { .. })
+    })
 }
 
 ///
@@ -418,10 +456,7 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
                         Some(_) if given => true,
                         Some(fid) => {
                             frameless_iterator_cached(store, callid, &cache)
-                                && store[fid].is_iseq().is_some_and(|bi| {
-                                    callee_shape_ok(store, fid, bi, false)
-                                        && body_ok(store, bi, true, false)
-                                })
+                                && block_could_run_frameless(store, fid)
                         }
                     }
             }
@@ -430,6 +465,32 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             // and only to the literal block of the call site.
             TraceIr::Yield { .. } => !block && given,
             _ => false,
+        }
+    })
+}
+
+///
+/// Does the frameless block *iseq_id* (one [`yield_eligible`] passed) never
+/// use its `self`: no instruction reads slot 0 (a call on `self`, a `self`
+/// literal), none reads an instance variable, and no call passes a
+/// literal block, whose own body could reach this block's frame through
+/// the chain? Then, with a compiled body that reads neither its header
+/// nor its outer word (`SpecializedCompileResult::reads_outer`) and does
+/// not count on rdi, the yield site writes no home into the block's
+/// window and leaves it to a materializing exit (`InlineCtx::lazy_home`).
+///
+fn block_self_free(store: &Store, iseq_id: ISeqId) -> bool {
+    let iseq = &store[iseq_id];
+    (0..iseq.bytecode().len()).all(|i| {
+        let pc = iseq.get_pc(BcIndex::from(i));
+        let ir = TraceIr::from_pc(pc, store);
+        if ir.read_slots(store).contains(&SlotId::self_()) {
+            return false;
+        }
+        match ir {
+            TraceIr::LoadIvar(..) | TraceIr::StoreIvar(..) => false,
+            TraceIr::MethodCall { callid, .. } => store[callid].block_fid.is_none(),
+            _ => true,
         }
     })
 }
@@ -884,7 +945,8 @@ impl<'a> JitContext<'a> {
             using_fpr: frozen_using_fpr,
             float_return,
             reads_header,
-            entry_rdi: _,
+            reads_outer,
+            entry_rdi,
             self_ivar_base: _,
             ret_unfrozen: _,
         } = self.compile_specialized_func(
@@ -901,6 +963,17 @@ impl<'a> JitContext<'a> {
         // find where it is.
         self.note_inline_window(spec_id);
         let delta = self.inline_window_delta();
+        // A block that never looks at its home gets none written at the
+        // yield (`block_self_free`): a materializing exit writes it, `up`
+        // above the yielding frame and so `up + delta` above the block's.
+        let lazy_home = match home {
+            YieldHome::Window(up)
+                if !reads_outer && !entry_rdi && block_self_free(&self.store, iseq) =>
+            {
+                Some(up + delta)
+            }
+            _ => None,
+        };
         let arg_hints = state.peek_gp_residents();
         // The save set was frozen when the block's compile began — see the
         // framed yield site and `specialized_compile`.
@@ -919,6 +992,7 @@ impl<'a> JitContext<'a> {
             &arg_hints,
             home,
             reads_header,
+            lazy_home,
         );
         let res = state.def_rax2acc_return(ir, dst, return_state, float_return);
         state.capture_guard_after_call(ir, &self.store, dst);
@@ -1000,6 +1074,7 @@ impl AbstractState {
             using_fpr,
             spec,
             block_handler: block_handler(store, callid),
+            lazy_home: None,
         });
         // ... and gives it back when every return keeps it.
         if let Some((_, true)) = self_ivar_base {
@@ -1179,6 +1254,9 @@ impl AbstractState {
         arg_hints: &[(GP, SlotId)],
         home: YieldHome,
         reads_header: bool,
+        // `JitContext::compile_yield_frameless`'s decision: the home is
+        // left out of the window, this many bytes above it.
+        lazy_home: Option<i32>,
     ) {
         // The redo: deopt to this very `yield`, with this frame as it
         // stands before it. Made after `get_using_fpr`'s flush, as in
@@ -1194,6 +1272,7 @@ impl AbstractState {
             arg_hints,
             home,
             reads_header,
+            lazy_home.is_some(),
         );
         let dst = store[callid].dst;
         self.discard(dst);
@@ -1208,6 +1287,7 @@ impl AbstractState {
             using_fpr,
             spec,
             block_handler: 0,
+            lazy_home,
         });
     }
 
@@ -1230,6 +1310,7 @@ impl AbstractState {
         arg_hints: &[(GP, SlotId)],
         home: YieldHome,
         reads_header: bool,
+        lazy_home: bool,
     ) {
         let callee = &store[callee_fid];
         let callsite = &store[callid];
@@ -1269,16 +1350,23 @@ impl AbstractState {
             ir.push(AsmInst::U64ToStack(0, window(-(LFP_SELF - LFP_SVAR) / 8)));
             ir.push(AsmInst::U64ToStack(0, window(-(LFP_SELF - LFP_BLOCK) / 8)));
         }
-        // The home's LFP always: a materializing exit of the block keeps it
-        // as the frame's outer (`InlineCtx::block`). `self` through rdi and
-        // last, as `fill_window` does: the body enters with rdi still
-        // holding it (`note_rdi_holds` in the frameless `InitMethod`).
-        ir.push(match home {
-            YieldHome::Cfp(outer) => AsmInst::YieldOuterLfp { outer },
-            YieldHome::Window(up) => AsmInst::YieldWindowLfp { up },
-        });
-        ir.push(AsmInst::RegToStack(GP::Rax, window(-(LFP_SELF - LFP_OUTER) / 8)));
-        ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        // The home's LFP, unless the body never looks at it (*lazy_home*,
+        // `block_self_free`): a materializing exit of the block keeps it
+        // as the frame's outer (`InlineCtx::block`), or writes it there
+        // itself (`InlineCtx::lazy_home`). `self` through rdi and last, as
+        // `fill_window` does: the body enters with rdi still holding it
+        // (`note_rdi_holds` in the frameless `InitMethod`).
+        if !lazy_home {
+            ir.push(match home {
+                YieldHome::Cfp(outer) => AsmInst::YieldOuterLfp { outer },
+                YieldHome::Window(up) => AsmInst::YieldWindowLfp { up },
+            });
+            ir.push(AsmInst::RegToStack(
+                GP::Rax,
+                window(-(LFP_SELF - LFP_OUTER) / 8),
+            ));
+            ir.push(AsmInst::RegToStack(GP::Rdi, window(0)));
+        }
         // The block's `self` (`AsmIr::window_self_at`).
         ir.note_window_self(false);
     }
