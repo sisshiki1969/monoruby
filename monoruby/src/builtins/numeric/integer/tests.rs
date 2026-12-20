@@ -550,6 +550,20 @@ fn to_s_with_base() {
 }
 
 #[test]
+fn bignum_to_s_with_base() {
+    // Every radix, both signs, power-of-two and other bases, and values
+    // just past the Fixnum range and past one bignum digit.
+    run_test(
+        r#"
+        xs = [2**62, -(2**62), 2**64 - 1, 2**64, -(2**64), 3**100, -(7**77), 2**256 - 1, (2**257) | 1, 10**40]
+        (2..36).flat_map { |b| xs.map { |x| x.to_s(b) } }
+        "#,
+    );
+    run_test("(2**64).to_s(2).count('1') + ((2**257) - 1).to_s(2).count('1')");
+    run_test("[(-(2**62) - 1).to_s(2), (2**62 - 1).to_s(36), (-(2**62)).to_s(16)]");
+}
+
+#[test]
 fn pow_bignum_exponent() {
     run_tests(&["1 ** (2**100)", "(-1) ** (2**100)", "(-1) ** (2**100 + 1)"]);
     run_test_error("2 ** (2**100)");
