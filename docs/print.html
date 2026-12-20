@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7d0afec0.js";
+            window.path_to_searchindex_js = "searchindex-3887368e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12468,6 +12468,87 @@ ASCII バイトを他の文字の一部に使わない（UTF-8、EUC 系、CESU-
 なら <code>memchr</code> で探し、非 ASCII でもエンジンに戻らない（Shift_JIS・Big5・GBK
 などは後続バイトが ASCII 域に入るので対象外）。<code>gsub</code> + Hash の 1 バイト
 クラス表引き（§3）も同じ分類を使う。</p>
+<p><strong>JIT（x86-64、<code>naraku_regex/src/jit.rs</code>）。</strong> よく使われるパターンは、
+naraku のバックトラック VM の命令列をそのまま機械語にする（monoasm で生成）。
+VM と同じ意味で 1 命令ずつ訳し、subject は ASCII として読む。次の場合は
+<em>bail</em> して、その呼び出しを最初から naraku でやり直す。</p>
+<ul>
+<li>文字として読む必要のある 0x80 以上のバイトに当たったとき</li>
+<li>ステップ予算（失敗・後ろ向きジャンプ・<code>LOOP_SET</code> の 1 文字ごと）が尽きたとき</li>
+<li>バックトラックスタック（256 エントリ）があふれたとき</li>
+</ul>
+<p>naraku の命令は <code>csrc/jit_view.c</code> が JIT 用の番号に付け直して平らにし、表も
+写して渡すので、Rust 側は naraku の内部ヘッダを読まない。</p>
+<ul>
+<li>
+<p><strong>対象。</strong> 次の三つをすべて満たす呼び出しだけを JIT に回す。</p>
+<ul>
+<li>命令: 中核の 23 命令に限る（<code>MATCH</code> <code>JUMP</code> <code>PUSH</code> <code>LOOP_SET</code>
+<code>SPLIT_PEEK</code> <code>LOOP_PEEK</code> <code>STR</code> <code>SET</code> <code>ANY</code> 系、行と文字列の境界、<code>\G</code>
+<code>\b</code> <code>\B</code>、捕獲。先読み・後方参照・回数付き繰り返し・大小無視・
+再帰は naraku に残す）。</li>
+<li>エンコーディング: 0x80 未満のバイトが必ず 1 文字になるもの。1 バイト系と
+UTF-8 の仲間に限る。Shift_JIS・Big5・GBK・GB18030 は ASCII バイトを
+文字の 2 バイト目に使い、EUC は文字の頭を先頭からしか決められないので
+対象外。</li>
+<li>照合の形: アンカー付き照合（<code>match_at</code>、StringScanner の <code>scan</code>）と、
+残り 1,024 バイト以下の前方探索。長い探索は、プリフィルタと DFA で
+subject を飛ばす naraku の方が速い。</li>
+</ul>
+</li>
+<li>
+<p><strong>選び方。</strong> <code>Matcher</code> が、JIT に回せたはずの呼び出しを数える。1,000 回で
+コンパイルする（1 回約 13 万 Ir、約 40 µs で、1 呼び出しあたり数百 Ir の
+節約で十分に元が取れる）。naraku がまだ fast compile（DFA なし）で動いて
+いる間は、peek 表のある full compile への昇格を待つ（3,000 回まで）。
+コンパイルできないパターンは二度と試さない。bail が 8 回に 1 回を超えた
+コードは使うのをやめる（bail した呼び出しは 2 回走るため）。
+<code>MONORUBY_REGEXP_JIT=&lt;回数&gt;</code> でしきい値を変えられ、0 で JIT を止める。
+<code>MONORUBY_REGEXP_JIT_VERIFY</code> を付けると、コードの結果を毎回 naraku と
+照合し、違えば panic する（テスト用）。</p>
+</li>
+<li>
+<p><strong>コード。</strong> 開始位置 1 つを試す関数として作る（1 = 一致、0 = なし、
+-1 = bail）。探索は、最初の命令から求めた「一致を始められる先頭バイト」の
+表で候補位置だけを呼ぶ。UTF-8 では探索開始位置より後の継続バイトを飛ばす。
+ステップ予算は探索全体で共有する。バックトラックスタックは 4 語のエントリで、
+次の三種類がある。</p>
+<ul>
+<li>選択肢: 再開する命令とその位置</li>
+<li>捕獲の取り消し: スタブが元の値を書き戻す。積まれた選択肢がなければ
+取り消しは要らないので、積まない</li>
+<li><code>LOOP_SET</code> の出口の範囲: 最初と最後の出口位置を 1 エントリにまとめる。
+VM は 1 文字ごとに積む</li>
+</ul>
+<p>キーワードの <code>Regexp.union</code> のように <code>SPLIT_PEEK</code> が連なる部分は、先頭
+バイトから「最初に止まる選択肢」を引く表と間接ジャンプ 1 回にする（tinygql
+の <code>KW_RE</code> で順にたどると 1 回 350 Ir だった）。コードは状態を持たないので
+<code>Matcher</code> のロックの外で走り、プロセスに 1 つのコード領域に置く（テストの
+ハーネスはコンパイル済みの <code>Regex</code> をインタプリタ間で共有する）。解放は
+せず、領域が 64 MB に達したらコンパイルをやめる。</p>
+</li>
+<li>
+<p><strong>効果</strong>（cachegrind、定常状態の Ir、2026-12-20）:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>ベンチマーク</th><th>Ir</th><th>wall</th></tr>
+</thead>
+<tbody>
+<tr><td>tinygql</td><td>−22.5 %</td><td>−31 %</td></tr>
+<tr><td>graphql</td><td>−20.7 %</td><td>−25 %</td></tr>
+<tr><td>liquid-compile</td><td>−23.6 %</td><td>−21 %</td></tr>
+<tr><td>addressable parse</td><td>−21.2 %</td><td>−16 %</td></tr>
+<tr><td>addressable normalize</td><td>−6.6 %</td><td>—</td></tr>
+<tr><td>rack</td><td>−6.7 %</td><td>—</td></tr>
+<tr><td>mail</td><td>−1.1 %</td><td>—</td></tr>
+</tbody>
+</table>
+</div>
+<p>mail は未対応の命令と非 ASCII が多く、効きが小さい。erubi と liquid-render は
+誤差の範囲（±0.6 %）。aarch64 にはまだない。</p>
+</li>
+</ul>
 <p><code>Regexp.timeout</code> は naraku の割り込み点
 （<code>interrupt_check</code>）でスレッドローカルの締め切りを見る。</p>
 <p>Onigmo 時代は 7-bit の subject に US-ASCII で 2 本目のコンパイルを使って
