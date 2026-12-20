@@ -1913,27 +1913,16 @@ fn to_s(
             if base == 10 {
                 format!("{}", i)
             } else {
-                let negative = i < 0;
-                let abs = if negative {
-                    (i as i128).unsigned_abs()
-                } else {
-                    i as u128
-                };
-                let s = format_integer_base(abs, base);
-                if negative { format!("-{}", s) } else { s }
+                let s = format_integer_base(i.unsigned_abs(), base);
+                if i < 0 { format!("-{}", s) } else { s }
             }
         }
-        RV::BigInt(b) => {
-            if base == 10 {
-                format!("{}", b)
-            } else {
-                use num::traits::sign::Signed;
-                let negative = b.is_negative();
-                let abs = if negative { -b } else { b.clone() };
-                let s = format_bigint_base(&abs, base);
-                if negative { format!("-{}", s) } else { s }
-            }
-        }
+        // num-bigint converts a power-of-two base by slicing bits and any
+        // other base by dividing by the largest power of it that fits a
+        // digit, both far from the digit-at-a-time division this used to
+        // do (quadratic: a 256-bit `to_s(2)` took ~15 µs against CRuby's
+        // 0.7). Its digits are lowercase and the sign leads, as in Ruby.
+        RV::BigInt(b) => b.to_str_radix(base),
         _ => unreachable!(),
     };
     Ok(Value::string_from_inner(RStringInner::from_encoding(
@@ -1962,34 +1951,16 @@ fn fixnum_decimal(i: i64, buf: &mut [u8; 20]) -> &[u8] {
     &buf[at..]
 }
 
-fn format_integer_base(mut n: u128, base: u32) -> String {
+fn format_integer_base(mut n: u64, base: u32) -> String {
     if n == 0 {
         return "0".to_string();
     }
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let base = base as u128;
+    let base = base as u64;
     let mut buf = Vec::new();
     while n > 0 {
         buf.push(DIGITS[(n % base) as usize]);
         n /= base;
-    }
-    buf.reverse();
-    String::from_utf8(buf).unwrap()
-}
-
-fn format_bigint_base(n: &BigInt, base: u32) -> String {
-    use num::Zero;
-    if n.is_zero() {
-        return "0".to_string();
-    }
-    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let base_big = BigInt::from(base);
-    let mut buf = Vec::new();
-    let mut val = n.clone();
-    while !val.is_zero() {
-        let rem = &val % &base_big;
-        buf.push(DIGITS[rem.to_usize().unwrap()]);
-        val /= &base_big;
     }
     buf.reverse();
     String::from_utf8(buf).unwrap()
