@@ -16,9 +16,10 @@
 //! Only the instructions of [`naraku_regex_jit_op`] are compiled (the
 //! common core; lookaround, back references, repeats with counters, case
 //! folding and the rest leave a program to naraku), only for an
-//! ASCII-compatible encoding, and only anchored matches and searches over a
-//! short rest of the subject: a long search is naraku's, whose prefilter
-//! and DFA skip the subject far faster than trying each position.
+//! ASCII-compatible encoding. Tiny searches retain the inline byte filter;
+//! longer searches first probe a short ASCII prefix, then delegate candidate
+//! selection to naraku's prefilter, sharing the same budget over a bounded
+//! number of anchored tries.
 //!
 //! ## The code
 //!
@@ -26,7 +27,8 @@
 //! caps: *mut usize) -> i64` tries one start position: 1 with the groups in
 //! `caps` (2 × (groups + 1) entries), 0 for no match from there, -1 to hand
 //! the call to naraku. A search calls it for each position that can begin
-//! a match ([`Filter`]); the budget in `Ctx` is shared by the tries.
+//! a match (the prefilter or [`Filter`]); the budget in `Ctx` is shared
+//! by the tries.
 //!
 //! Registers: `rdi` the `Ctx`, `r8` the subject, `r9` its length, `rdx` the
 //! position, `r10` the top of the backtrack stack, `r11` the groups; `rax`,
@@ -42,9 +44,9 @@
 //! pushes the rest again, rather than one choice per character as the VM
 //! does (`PUSH_EXITS`).
 //!
-//! The code is stateless, so it runs outside the matcher's lock, and lives
-//! in one code area for the process (the test harness shares compiled
-//! regexes between interpreters). It is never freed: a program is compiled
+//! The code is stateless, so anchored and tiny searches run outside the
+//! matcher's lock. It lives in one code area for the process (the test
+//! harness shares compiled regexes between interpreters). It is never freed: a program is compiled
 //! once it is hot, and the area stops taking code at [`MAX_CODE_BYTES`].
 
 use crate::*;
@@ -61,9 +63,9 @@ const STACK_ENTRIES: usize = 256;
 const MAX_INSNS: usize = 1024;
 /// What the code area takes before it stops compiling.
 const MAX_CODE_BYTES: usize = 64 << 20;
-/// A search tries the positions itself only over this many bytes at most;
-/// a longer one is naraku's.
-pub(crate) const SEARCH_WINDOW: usize = 1024;
+/// Avoid the program lock and C call for truly tiny searches. Larger
+/// searches use naraku's prefilter, with no length limit.
+pub(crate) const TINY_SEARCH: usize = 32;
 
 /// What a compiled program works in, on the caller's stack.
 #[repr(C)]
@@ -93,7 +95,7 @@ const RUN_LAST: i32 = offset_of!(Ctx, run_last) as i32;
 const STARTS: i32 = offset_of!(Ctx, starts) as i32;
 const STACK: i32 = offset_of!(Ctx, stack) as i32;
 
-type Entry = extern "C" fn(*mut Ctx, *const u8, usize, usize, *mut usize) -> i64;
+type Entry = extern "C" fn(*mut std::ffi::c_void, *const u8, usize, usize, *mut usize) -> i64;
 
 /// Which positions can begin a match, from the first instruction that
 /// reads: a search calls the code only there.
@@ -128,7 +130,7 @@ pub(crate) enum Outcome {
 impl Code {
     fn new_ctx(len: usize, start: usize, ctx: &mut MaybeUninit<Ctx>) -> *mut Ctx {
         let p = ctx.as_mut_ptr();
-        let rest = (len - start) as i64;
+        let rest = (len - start).min(1 << 13) as i64;
         // SAFETY: the fields are written before the code reads them; the
         // rest of the `Ctx` (the stack, the starts) the code writes first.
         unsafe {
@@ -143,20 +145,19 @@ impl Code {
     pub(crate) fn match_at(&self, s: &[u8], start: usize, caps: *mut usize) -> Outcome {
         let mut ctx = MaybeUninit::<Ctx>::uninit();
         let ctx = Self::new_ctx(s.len(), start, &mut ctx);
-        match (self.entry)(ctx, s.as_ptr(), s.len(), start, caps) {
+        match (self.entry)(ctx.cast(), s.as_ptr(), s.len(), start, caps) {
             1 => Outcome::Match(start),
             0 => Outcome::NoMatch,
             _ => Outcome::Bail,
         }
     }
 
-    /// A search from `start` to the end, which must be at most
-    /// [`SEARCH_WINDOW`] bytes away.
-    pub(crate) fn search(&self, s: &[u8], start: usize, caps: *mut usize) -> Outcome {
+    /// A tiny search, for which the Rust filter avoids a lock and FFI call.
+    pub(crate) fn search_small(&self, s: &[u8], start: usize, caps: *mut usize) -> Outcome {
         let mut ctx = MaybeUninit::<Ctx>::uninit();
         let ctx = Self::new_ctx(s.len(), start, &mut ctx);
         let len = s.len();
-        let try_at = |i: usize| match (self.entry)(ctx, s.as_ptr(), len, i, caps) {
+        let try_at = |i: usize| match (self.entry)(ctx.cast(), s.as_ptr(), len, i, caps) {
             1 => Some(Outcome::Match(i)),
             0 => None,
             _ => Some(Outcome::Bail),
@@ -194,6 +195,107 @@ impl Code {
         }
         Outcome::NoMatch
     }
+
+    /// A long search first speculates on a few ASCII positions, then uses
+    /// naraku's prefilter without a length limit. The common case of a
+    /// match near the beginning therefore needs neither a C call nor the
+    /// program lock. The whole subject, not a truncated slice, is passed
+    /// to the entry, so anchors and matches crossing the probe are intact.
+    pub(crate) fn search_hybrid<H>(
+        &self,
+        program: *const nk_program_t,
+        s: &[u8],
+        start: usize,
+        caps: *mut usize,
+        lock: impl FnOnce() -> H,
+    ) -> Outcome {
+        let mut ctx = MaybeUninit::<Ctx>::uninit();
+        let ctx = Self::new_ctx(s.len(), start, &mut ctx);
+        // Do not scan an arbitrary dense sequence of candidate positions
+        // before the prefilter. Its mandatory needle can rule out all of
+        // them in one pass. The probe is limited to 16 ASCII positions.
+        match &self.filter {
+            Filter::BeginString => {
+                if start != 0 {
+                    return Outcome::NoMatch;
+                }
+                return match (self.entry)(ctx.cast(), s.as_ptr(), s.len(), start, caps) {
+                    1 => Outcome::Match(start),
+                    0 => Outcome::NoMatch,
+                    _ => Outcome::Bail,
+                };
+            }
+            Filter::Table(table) => {
+                let end = s.len().min(start.saturating_add(16));
+                for i in start..end {
+                    let b = s[i];
+                    if b >= 0x80 {
+                        break;
+                    }
+                    if table[b as usize] {
+                        match (self.entry)(ctx.cast(), s.as_ptr(), s.len(), i, caps) {
+                            1 => return Outcome::Match(i),
+                            0 => {}
+                            _ => return Outcome::Bail,
+                        }
+                    }
+                }
+            }
+            Filter::Any => {}
+        }
+        // Restart candidate selection from the original start to preserve
+        // the prefilter's anchor/needle semantics. At most 16 failed tries
+        // are repeated, and the same JIT context and budget are used.
+        let _held = lock();
+        self.prefilter_with_ctx(program, ctx, s, start, caps)
+    }
+
+    /// The prefilter-only route used by the differential tests, independently
+    /// of the short speculative probe in search_hybrid.
+    #[cfg(test)]
+    pub(crate) fn search_prefiltered(
+        &self,
+        program: *const nk_program_t,
+        s: &[u8],
+        start: usize,
+        caps: *mut usize,
+    ) -> Outcome {
+        let mut ctx = MaybeUninit::<Ctx>::uninit();
+        let ctx = Self::new_ctx(s.len(), start, &mut ctx);
+        self.prefilter_with_ctx(program, ctx, s, start, caps)
+    }
+
+    /// The caller holds the Matcher lock for the lifetime of the body.
+    fn prefilter_with_ctx(
+        &self,
+        program: *const nk_program_t,
+        ctx: *mut Ctx,
+        s: &[u8],
+        start: usize,
+        caps: *mut usize,
+    ) -> Outcome {
+        let mut matched_at = 0;
+        // SAFETY: program's body is stable under the caller's lock; the
+        // entry and context have the C ABI, and caps fits all the groups.
+        let result = unsafe {
+            naraku_regex_jit_prefilter_search(
+                program,
+                Some(self.entry),
+                ctx.cast(),
+                s.as_ptr(),
+                s.len(),
+                start,
+                caps,
+                &mut matched_at,
+            )
+        };
+        match result {
+            1 => Outcome::Match(matched_at),
+            0 => Outcome::NoMatch,
+            _ => Outcome::Bail,
+        }
+    }
+
 }
 
 /// The process's code area.

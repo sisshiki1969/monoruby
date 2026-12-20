@@ -301,3 +301,79 @@ fn jit_encodings() {
         }
     }
 }
+
+/// Long forward searches must use the prefilter without changing the
+/// original search start (\G), byte offsets, or capture contents.
+#[test]
+fn jit_prefilter_long() {
+    let cases = [
+        (
+            "(?:abc|def)([0-9]+)",
+            format!("{}abc123", "x".repeat(4096)),
+            0,
+            Some((4096, 4102)),
+            Some((4099, 4102)),
+        ),
+        (
+            "(?:abc|def)([0-9]+)",
+            format!("{}abc123", "€".repeat(1024)),
+            0,
+            Some((3072, 3078)),
+            Some((3075, 3078)),
+        ),
+        (
+            "(?:abc|def)([0-9]+)",
+            "x".repeat(4096),
+            0,
+            None,
+            None,
+        ),
+        (
+            "(?:abc|def)([0-9]+)",
+            "abcX".repeat(1024),
+            0,
+            None,
+            None,
+        ),
+        (
+            "\\G(abc)|def",
+            format!("xxabc{}", "x".repeat(4096)),
+            2,
+            Some((2, 5)),
+            Some((2, 5)),
+        ),
+        (
+            "\\G(abc)|def",
+            format!("xx{}abc", "x".repeat(4096)),
+            2,
+            None,
+            None,
+        ),
+        (
+            "\\z()",
+            "x".repeat(4096),
+            0,
+            Some((4096, 4096)),
+            Some((4096, 4096)),
+        ),
+    ];
+    for (pattern, subject, start, whole, group) in cases {
+        let regex = Regex::new(pattern).unwrap();
+        let mut region = Region::new();
+        for _ in 0..3500 {
+            let found = regex
+                .search_with_region(subject.as_bytes(), start, &mut region)
+                .unwrap();
+            assert_eq!(found, whole.map(|p| p.0), "{pattern:?}");
+            if whole.is_some() {
+                assert_eq!(region.pos(0), whole, "{pattern:?}");
+                assert_eq!(region.pos(1), group, "{pattern:?}");
+            }
+            assert_eq!(
+                regex.is_match_from(subject.as_bytes(), start).unwrap(),
+                whole.is_some(),
+                "{pattern:?}"
+            );
+        }
+    }
+}
