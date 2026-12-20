@@ -269,6 +269,10 @@ impl Matcher {
                 self.jit_ran(prefiltered, true);
                 return None;
             }
+            jit::Outcome::Unsupported => {
+                self.jit.prefilter_off.store(true, Ordering::Relaxed);
+                return None;
+            }
         };
         self.jit_ran(prefiltered, false);
         if code.verify {
@@ -491,10 +495,13 @@ impl Matcher {
                     let mut mine = vec![usize::MAX; n];
                     let outcome = match search {
                         Search::At => code.match_at(s, start, mine.as_mut_ptr()),
-                        _ if mode == 1 => {
-                            let _held = self.lock();
-                            code.search_prefiltered(self.program, s, start, mine.as_mut_ptr())
-                        }
+                        _ if mode == 1 => code.search_prefiltered(
+                            self.program,
+                            s,
+                            start,
+                            mine.as_mut_ptr(),
+                            || self.lock(),
+                        ),
                         _ if mode == 2 => code.search_hybrid(
                             self.program,
                             s,
@@ -507,7 +514,7 @@ impl Matcher {
                     let found = match outcome {
                         jit::Outcome::Match(at) => Some(at),
                         jit::Outcome::NoMatch => None,
-                        jit::Outcome::Bail => continue,
+                        jit::Outcome::Bail | jit::Outcome::Unsupported => continue,
                     };
                     answered += 1;
                     let mut theirs = vec![usize::MAX; n];

@@ -160,47 +160,75 @@ const uint8_t* naraku_regex_jit_str(const nk_program_t* prog, uint32_t str, size
 
 /* Long searches benefit from naraku's needle search (including Teddy),
  * character boundaries and cached cursor, instead of Rust's byte loop.
- * Keep the extra work bounded even when the first-byte filter is dense.
- * A failed or unsupported speculation is retried with naraku's original
- * start, which retains its memoization and DFA guarantees. */
-#define JIT_PREFILTER_MAX_TRIES 64
+ * The Rust caller bounds the tries. A failed or unsupported speculation
+ * is retried with naraku's original start, which retains its memoization
+ * and DFA guarantees. */
+
+/* Whether this body's search can be driven from outside the engine:
+   these search modes have their own candidate progression, and pure
+   literal and grapheme searches already need no matching engine. Do not
+   speculate under a native timeout (Ruby's scoped timeout is checked by
+   the Rust caller). This depends on the body alone, so a "no" holds for
+   every later call on the same body. */
+static bool prefilter_supported(const nk_program_t* prog, const ink_program_body_t* b) {
+  return !(b->search_next == INK_SEARCH_NEXT_SKIP || b->literal_search ||
+           b->grapheme_search || prog->match_limits.match_timeout_ns != 0);
+}
+
+/* Sets up the cursor and finds the first candidate at or after `from`.
+   Returns NARAKU_REGEX_JIT_PF_* (FOUND with *pos). */
+static int prefilter_start(const nk_program_t* prog, const ink_program_body_t* b,
+    const uint8_t* str, size_t len, size_t start, size_t from,
+    ink_interrupt_state_t* interrupt, ink_prefilter_cursor_t* cur, size_t* pos) {
+  if (start > len || from > len) return NARAKU_REGEX_JIT_PF_NONE;
+  if (!prefilter_supported(prog, b)) return NARAKU_REGEX_JIT_PF_UNSUPPORTED;
+  if (!ink_prefilter_begin(b, len, len, interrupt, cur))
+    return NARAKU_REGEX_JIT_PF_NONE;
+  nk_scheme_t scheme = b->enc->scheme;
+  bool ascii = (b->scheme_flags & NK_SCHEME_FLAG_ASCII_COMPATIBLE) != 0;
+  *pos = ink_prefilter_next(b, scheme, ascii, str, len, from, start, cur);
+  if (cur->err != NK_SUCCESS) return NARAKU_REGEX_JIT_PF_BAIL;
+  if (*pos == SIZE_MAX) return NARAKU_REGEX_JIT_PF_NONE;
+  return NARAKU_REGEX_JIT_PF_FOUND;
+}
+
+int naraku_regex_jit_prefilter_first(const nk_program_t* prog, const uint8_t* str,
+    size_t len, size_t start, size_t from, size_t* pos) {
+  const ink_program_body_t* b = ink_program_body(prog);
+  ink_interrupt_state_t interrupt = {0};
+  ink_prefilter_cursor_t cur;
+  return prefilter_start(prog, b, str, len, start, from, &interrupt, &cur, pos);
+}
 
 int naraku_regex_jit_prefilter_search(const nk_program_t* prog,
     naraku_regex_jit_entry entry, void* ctx, const uint8_t* str,
-    size_t len, size_t start, size_t* captures, size_t* matched_at) {
+    size_t len, size_t start, size_t from, size_t* tries,
+    size_t* captures, size_t* matched_at) {
   const ink_program_body_t* b = ink_program_body(prog);
-  if (start > len) return 0;
-  /* These search modes have their own candidate progression; pure
-     literal and grapheme searches already need no matching engine.
-     Do not speculate under a native timeout (Ruby's scoped timeout is
-     checked by the Rust caller). */
-  if (b->search_next == INK_SEARCH_NEXT_SKIP || b->literal_search ||
-      b->grapheme_search || prog->match_limits.match_timeout_ns != 0)
-    return -1;
-
-  nk_scheme_t scheme = b->enc->scheme;
-  bool ascii = (b->scheme_flags & NK_SCHEME_FLAG_ASCII_COMPATIBLE) != 0;
   ink_interrupt_state_t interrupt = {0};
   ink_prefilter_cursor_t cur;
-  if (!ink_prefilter_begin(b, len, len, &interrupt, &cur))
-    return 0;
-  size_t pos = ink_prefilter_next(b, scheme, ascii, str, len, start, start, &cur);
-  for (size_t tries = 0;; tries++) {
-    if (cur.err != NK_SUCCESS) return -1;
-    if (pos == SIZE_MAX) return 0;
-    if (tries == JIT_PREFILTER_MAX_TRIES) return -1;
+  size_t pos;
+  int r = prefilter_start(prog, b, str, len, start, from, &interrupt, &cur, &pos);
+  if (r != NARAKU_REGEX_JIT_PF_FOUND) return r;
+  nk_scheme_t scheme = b->enc->scheme;
+  bool ascii = (b->scheme_flags & NK_SCHEME_FLAG_ASCII_COMPATIBLE) != 0;
+  for (;;) {
+    if (cur.err != NK_SUCCESS) return NARAKU_REGEX_JIT_PF_BAIL;
+    if (pos == SIZE_MAX) return NARAKU_REGEX_JIT_PF_NONE;
+    if (*tries == 0) return NARAKU_REGEX_JIT_PF_BAIL;
+    --*tries;
     int64_t result = entry(ctx, str, len, pos, captures);
     if (result == 1) {
       *matched_at = pos;
-      return 1;
+      return NARAKU_REGEX_JIT_PF_FOUND;
     }
-    if (result != 0) return -1;
+    if (result != 0) return NARAKU_REGEX_JIT_PF_BAIL;
     if (ink_prefilter_only_try(b, &cur, pos, start) || pos >= len)
-      return 0;
+      return NARAKU_REGEX_JIT_PF_NONE;
     /* Just like VM SEARCH_NEXT: advance by a character, not a byte,
        then keep using the same cursor and its cached needle. */
     size_t next = ink_char_end(scheme, ascii, str, len, pos);
-    if (next <= pos || next > len) return -1;
+    if (next <= pos || next > len) return NARAKU_REGEX_JIT_PF_BAIL;
     pos = ink_prefilter_next_try(b, scheme, ascii, str, len, next, start, &cur);
   }
 }

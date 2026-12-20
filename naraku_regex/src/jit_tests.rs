@@ -349,6 +349,48 @@ fn jit_prefilter_long() {
             None,
             None,
         ),
+        // A failed first candidate, then a match past the byte-filter
+        // window, where the prefilter takes over again.
+        (
+            "(?:abc|def)([0-9]+)z",
+            format!("{}abc1{}abc12z", "x".repeat(20), "x".repeat(2000)),
+            0,
+            Some((2024, 2030)),
+            Some((2027, 2029)),
+        ),
+        // The same with the window ending inside a character.
+        (
+            "(?:abc|def)([0-9]+)z",
+            format!("{}abc12{}abc12z", "x".repeat(20), "€".repeat(700)),
+            0,
+            Some((2125, 2131)),
+            Some((2128, 2130)),
+        ),
+        // A match inside the window, after the probe.
+        (
+            "(?:abc|def)([0-9]+)",
+            format!("{}abcX{}abc12", "x".repeat(40), "y".repeat(300)),
+            0,
+            Some((344, 349)),
+            Some((347, 349)),
+        ),
+        // Dense false candidates beyond the try budget, then a match.
+        (
+            "(?:abc|def)([0-9]+)z",
+            format!("{}abc7z", "abc1".repeat(200)),
+            0,
+            Some((800, 805)),
+            Some((803, 804)),
+        ),
+        // No ASCII-table filter: a pattern whose first instruction is a
+        // character class that admits any byte >= 0x80.
+        (
+            "[^a](z)",
+            format!("{}€z", "a".repeat(100)),
+            0,
+            Some((100, 104)),
+            Some((103, 104)),
+        ),
         (
             "\\z()",
             "x".repeat(4096),
