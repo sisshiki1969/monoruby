@@ -534,8 +534,9 @@ External crates (fetched from git):
   tests.
   On x86-64 a hot program (1,000 calls that could use it) is compiled to
   machine code with monoasm (`naraku_regex/src/jit.rs`, the instructions
-  flattened by `csrc/jit_view.c`): anchored matches and searches over at
-  most 1,024 bytes, the core instructions only, single-byte and UTF-8-like
+  flattened by `csrc/jit_view.c`): anchored matches and forward searches
+  (a long one takes its candidates from naraku's prefilter and a
+  first-byte table in turns), the core instructions only, single-byte and UTF-8-like
   encodings only; the code bails to naraku on a byte >= 0x80 it must read
   as a character, on its step budget, or on a full backtrack stack, and is
   turned off when more than one call in eight bails.

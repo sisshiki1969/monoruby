@@ -78,6 +78,17 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
                                   naraku_regex_jit_insn* out, size_t cap);
 /* Set `set` of the current body as one byte (0 or 1) per ASCII character. */
 void naraku_regex_jit_set(const nk_program_t* prog, uint32_t set, uint8_t out[128]);
+/* Whether set `set` of the current body has a character >= 0x80. */
+bool naraku_regex_jit_set_high(const nk_program_t* prog, uint32_t set);
+/* Whether the current body's prefilter is a search of several literals
+   (Teddy), which costs 20 ns and more for each candidate it stops at. A
+   search of one literal or of sets is asked even among close candidates. */
+bool naraku_regex_jit_prefilter_literals(const nk_program_t* prog);
+
+/* Whether that search is slow where its literals' first bytes are
+   frequent (more literals than Teddy has buckets, one byte of
+   fingerprint). */
+bool naraku_regex_jit_prefilter_weak(const nk_program_t* prog);
 /* Peek table `str` of the current body: the ways for each byte, then the end. */
 void naraku_regex_jit_peek(const nk_program_t* prog, uint32_t str, uint8_t out[257]);
 /* String `str` of the current body. */
@@ -91,6 +102,9 @@ enum {
   NARAKU_REGEX_JIT_PF_BAIL = -1,
   NARAKU_REGEX_JIT_PF_NONE = 0,
   NARAKU_REGEX_JIT_PF_FOUND = 1,
+  /* The next candidate is close to the last try: *matched_at is that
+     candidate, not tried yet. */
+  NARAKU_REGEX_JIT_PF_DENSE = 2,
 };
 
 /*
@@ -98,17 +112,32 @@ enum {
  * current body's prefilter lets a search from `start` try: FOUND with
  * *pos, NONE when no position can begin a match. No position before it
  * can. Caller holds the program lock.
+ *
+ * `table` (may be NULL) is the caller's byte filter, 257 flags. A body
+ * whose prefilter is slow where its literals' first bytes are frequent
+ * (Teddy with more literals than buckets: every such byte is verified
+ * against several literals, 50 ns each) is not asked when the filter
+ * passes a byte of the next NARAKU_REGEX_JIT_SCOUT ones: DENSE with
+ * *pos == from, and the caller's filter picks the candidates.
  */
+#define NARAKU_REGEX_JIT_SCOUT 16
 int naraku_regex_jit_prefilter_first(const nk_program_t* prog, const uint8_t* str,
-    size_t len, size_t start, size_t from, size_t* pos);
+    size_t len, size_t start, size_t from, const uint8_t* table, size_t* pos);
 
 /*
  * Search with the current body's prefilter and a compiled anchored entry,
  * from `from` (a character boundary at or after `start`; the positions
  * before it are the caller's). Caller holds the program lock. ctx is
  * initialized once for the original search start and its budget is shared
- * across the tries; *tries is how many anchored tries are left, and runs
- * out into BAIL. FOUND means a match at *matched_at.
+ * across the tries. FOUND means a match at *matched_at. A candidate less
+ * than `near` bytes after where the search resumed (`from`, or the end of
+ * the character of the last failed try) is not tried: DENSE with
+ * *matched_at the candidate, before which no position can begin a match.
+ * The prefilter searches its needle again after each failed try, so the
+ * caller's byte filter picks close candidates for less. `dense` says that
+ * the caller's filter passed one byte in 64 or more just before `from`:
+ * a body whose prefilter is slow there (see above) answers DENSE with
+ * *matched_at == from at once.
  *
  * We intentionally do not start a naraku match state or use its memo
  * table. This is a bounded speculation, not a replacement for the DFA.
@@ -117,7 +146,7 @@ typedef int64_t (*naraku_regex_jit_entry)(void* ctx, const uint8_t* str,
                                           size_t len, size_t at, size_t* captures);
 int naraku_regex_jit_prefilter_search(const nk_program_t* prog,
     naraku_regex_jit_entry entry, void* ctx, const uint8_t* str,
-    size_t len, size_t start, size_t from, size_t* tries,
+    size_t len, size_t start, size_t from, size_t near, bool dense,
     size_t* captures, size_t* matched_at);
 
 #endif
