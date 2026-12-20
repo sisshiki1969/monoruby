@@ -814,6 +814,62 @@ pub struct MrApi {
     /// filled with nil. 0, or -1 with an error pending.
     pub ary_store:
         unsafe extern "C" fn(ctx: *mut MrContext, ary: MrValue, idx: i64, v: MrValue) -> c_int,
+    /// The builtin `owner#sym` monoruby had installed once its own
+    /// builtins were defined, run on `recv` without a method lookup:
+    /// a monkey patch of the method, a prepended module or a subclass's
+    /// override does not reach it, and its visibility is not checked —
+    /// what a CRuby C function that does its work without a method call
+    /// (`rb_ary_clear`, `rb_hash_delete`, `rb_mod_name`, …) is. `owner`
+    /// is the class the C function belongs to. Where monoruby defines no
+    /// such builtin it is
+    /// [`MrApi::funcall_sym`]. `block` as there; with `kw_splat` set, a
+    /// trailing Hash is passed as keywords, as by [`MrApi::funcall_kw`].
+    /// The search starts at `owner` and goes up its ancestors (`Kernel#dup`
+    /// for `owner` `Array`), skipping what the program defined; for a call
+    /// on `owner` itself it starts at `owner`'s singleton class
+    /// (`Time.at`, `GC.start`).
+    pub call_builtin: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        owner: MrValue,
+        sym: MrSym,
+        recv: MrValue,
+        argc: c_int,
+        argv: *const MrValue,
+        block: MrValue,
+        kw_splat: c_int,
+    ) -> MrValue,
+    /// `rb_reg_nth_match`: group `nth` of the MatchData `md` (negative
+    /// counts from the end, and reaching 0 or before it is nil, as in
+    /// re.c), nil for a group that did not take part or is out of range,
+    /// or for `md` nil.
+    pub match_nth: unsafe extern "C" fn(ctx: *mut MrContext, md: MrValue, nth: c_int) -> MrValue,
+    /// `rb_str_to_inum`: with `badcheck` the Integer `Kernel#Integer(str,
+    /// base)` answers (ArgumentError for a malformed one), else
+    /// `String#to_i(base)`. [`MR_UNDEF`] with an error pending.
+    pub str_to_inum: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        str: MrValue,
+        base: c_int,
+        badcheck: c_int,
+    ) -> MrValue,
+    /// `rb_hash_delete`: remove `key` from `hash` without a dispatch of
+    /// `delete` (a frozen Hash raises). The value it had, or [`MR_UNDEF`]
+    /// with `*found` 0 when there was none; [`MR_UNDEF`] with `*found` 1
+    /// and an error pending when the removal raised.
+    pub hash_delete: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        hash: MrValue,
+        key: MrValue,
+        found: *mut c_int,
+    ) -> MrValue,
+    /// `rb_time_nano_new`: a local Time `sec` seconds and `nsec`
+    /// nanoseconds after the epoch, without a call of `Time.at`.
+    /// [`MR_UNDEF`] with an error pending out of range.
+    pub time_new: unsafe extern "C" fn(ctx: *mut MrContext, sec: i64, nsec: i64) -> MrValue,
+    /// `rb_obj_alloc`: an instance of the class `klass` from its
+    /// allocator, without a call of `allocate` (TypeError for a module, a
+    /// singleton class or a class whose allocator is undefined).
+    pub obj_alloc: unsafe extern "C" fn(ctx: *mut MrContext, klass: MrValue) -> MrValue,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

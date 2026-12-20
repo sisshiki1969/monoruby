@@ -4394,6 +4394,16 @@ pub struct ExactOffset {
 
 /// Localize a UTC instant in the system zone, capturing the offset, the
 /// abbreviation and the DST flag `TZ` gives for it.
+/// `rb_time_nano_new`: the local Time *sec* seconds and *nsec*
+/// nanoseconds after the epoch, as `Time.at(sec, nsec, :nsec)`. `None`
+/// out of chrono's range.
+pub(crate) fn local_time_at(sec: i64, nsec: i64) -> Option<Value> {
+    let sec = sec.checked_add(nsec.div_euclid(1_000_000_000))?;
+    let nsec = nsec.rem_euclid(1_000_000_000) as u32;
+    let instant = DateTime::<Utc>::from_timestamp(sec, nsec)?;
+    Some(Value::new_time(localize(instant)))
+}
+
 fn localize(instant: DateTime<Utc>) -> TimeInner {
     let secs = instant.timestamp();
     TimeInner::Local(

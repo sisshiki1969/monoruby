@@ -279,6 +279,19 @@ struct MrApi {
     int     (*hash_aset)(MrContext *, MrValue hash, MrValue key, MrValue v);  /* rb_hash_aset: Hash#[]= (String key copied + frozen), no dispatch; -1 error */
     int64_t (*hash_size)(MrContext *, MrValue hash);  /* rb_hash_size; -1 error */
     int     (*ary_store)(MrContext *, MrValue ary, int64_t idx, MrValue v);  /* rb_ary_store; -1 error */
+    /* the builtin owner#sym monoruby had at boot (searched from owner up
+     * its ancestors; from owner's singleton class when recv == owner), run
+     * on recv without a method lookup: no monkey patch, override or
+     * visibility check. As funcall_sym (funcall_kw with kw_splat) where
+     * monoruby defines none. */
+    MrValue (*call_builtin)(MrContext *, MrValue owner, MrSym sym, MrValue recv,
+                            int argc, const MrValue *argv, MrValue block, int kw_splat);
+    MrValue (*match_nth)(MrContext *, MrValue md, int nth);                /* rb_reg_nth_match */
+    MrValue (*str_to_inum)(MrContext *, MrValue str, int base, int badcheck); /* rb_str_to_inum */
+    /* rb_hash_delete: MR_UNDEF with *found 0 when absent, 1 on error */
+    MrValue (*hash_delete)(MrContext *, MrValue hash, MrValue key, int *found);
+    MrValue (*time_new)(MrContext *, int64_t sec, int64_t nsec);           /* rb_time_nano_new, local */
+    MrValue (*obj_alloc)(MrContext *, MrValue klass);                     /* rb_obj_alloc */
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

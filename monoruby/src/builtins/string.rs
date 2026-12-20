@@ -9681,7 +9681,17 @@ fn to_i(
     _: BytecodePtr,
     arg0_: Option<Value>,
 ) -> Result<Value> {
-    let self_ = lfp.self_val();
+    str_to_i(vm, globals, lfp.self_val(), arg0_)
+}
+
+/// `String#to_i(base)` on the String *self_* (`rb_str_to_inum` with
+/// `badcheck` 0 too).
+pub(crate) fn str_to_i(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_: Value,
+    arg0_: Option<Value>,
+) -> Result<Value> {
     let inner = self_.as_rstring_inner();
     must_ascii_compatible(&globals.store, &inner)?;
     // Only the ASCII prefix is read, so a byte that is no character

@@ -2615,7 +2615,7 @@ fn kernel_must_ascii_compatible(globals: &Globals, s: &RStringInner) -> Result<(
     ))
 }
 
-fn kernel_integer_inner(
+pub(crate) fn kernel_integer_inner(
     vm: &mut Executor,
     globals: &mut Globals,
     arg0: Value,

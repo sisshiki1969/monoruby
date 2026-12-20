@@ -980,6 +980,12 @@ pub(crate) static MR_API: MrApi = MrApi {
     hash_aset: mr_hash_aset,
     hash_size: mr_hash_size,
     ary_store: mr_ary_store,
+    call_builtin: mr_call_builtin,
+    match_nth: mr_match_nth,
+    str_to_inum: mr_str_to_inum,
+    hash_delete: mr_hash_delete,
+    time_new: mr_time_new,
+    obj_alloc: mr_obj_alloc,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -2964,6 +2970,198 @@ unsafe fn funcall_id(
         &owned
     };
     match vm.invoke_method_inner(globals, method, recv, args, block_handler(block), None) {
+        Ok(v) => v.id(),
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::call_builtin`].
+unsafe extern "C" fn mr_call_builtin(
+    ctx: *mut MrContext,
+    owner: MrValue,
+    sym: MrSym,
+    recv: MrValue,
+    argc: c_int,
+    argv: *const MrValue,
+    block: MrValue,
+    kw_splat: c_int,
+) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let id = IdentId::from(sym);
+    let Some(recv) = val(recv) else {
+        return MR_UNDEF;
+    };
+    let fid = val(owner)
+        .and_then(|owner| owner.is_class_or_module())
+        .and_then(|owner| globals.store.builtin_call_target(recv, owner, id));
+    let Some(fid) = fid else {
+        // SAFETY: as above.
+        return unsafe {
+            if kw_splat != 0 {
+                mr_funcall_kw(ctx, recv.id(), sym, argc, argv, block, kw_splat)
+            } else {
+                funcall_id(ctx, recv.id(), id, argc, argv, block)
+            }
+        };
+    };
+    // SAFETY: as above — `argv` points at `argc` values.
+    let mut args = unsafe { args(argv, argc) };
+    let kw = match args.last() {
+        Some(h) if kw_splat != 0 && h.try_hash_ty().is_some() => Some(Hashmap::new(*h)),
+        _ => None,
+    };
+    if kw.is_some() {
+        args.pop();
+    }
+    // `**{}` passes nothing at all.
+    let kw = kw.filter(|h| !h.is_empty());
+    match vm.invoke_func_named(globals, fid, id, recv, &args, block_handler(block), kw) {
+        Ok(v) => v.id(),
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::match_nth`].
+unsafe extern "C" fn mr_match_nth(ctx: *mut MrContext, md: MrValue, nth: c_int) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, _) = unsafe { parts(ctx) };
+    let Some(md) = val(md) else {
+        return MR_UNDEF;
+    };
+    if md.is_nil() {
+        return Value::nil().id();
+    }
+    if md.try_rvalue().map(|rv| rv.ty()) != Some(ObjTy::MATCHDATA) {
+        set_err(
+            vm,
+            MonorubyErr::typeerr("wrong argument type (expected MatchData)"),
+        );
+        return MR_UNDEF;
+    }
+    let m = md.as_match_data();
+    let len = m.len() as i64;
+    let mut nth = nth as i64;
+    if nth >= len {
+        return Value::nil().id();
+    }
+    if nth < 0 {
+        nth += len;
+        if nth <= 0 {
+            return Value::nil().id();
+        }
+    }
+    m.at_value(nth as usize).unwrap_or_default().id()
+}
+
+/// See [`MrApi::str_to_inum`].
+unsafe extern "C" fn mr_str_to_inum(
+    ctx: *mut MrContext,
+    str: MrValue,
+    base: c_int,
+    badcheck: c_int,
+) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let Some(s) = val(str) else {
+        return MR_UNDEF;
+    };
+    if s.is_str().is_none() {
+        set_err(
+            vm,
+            MonorubyErr::typeerr("wrong argument type (expected String)"),
+        );
+        return MR_UNDEF;
+    }
+    let base = Value::integer(base as i64);
+    let res = if badcheck != 0 {
+        let mut hard = false;
+        crate::builtins::kernel::kernel_integer_inner(vm, globals, s, Some(base), true, &mut hard)
+    } else {
+        crate::builtins::string::str_to_i(vm, globals, s, Some(base))
+    };
+    match res {
+        Ok(v) => v.id(),
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::hash_delete`].
+unsafe extern "C" fn mr_hash_delete(
+    ctx: *mut MrContext,
+    hash: MrValue,
+    key: MrValue,
+    found: *mut c_int,
+) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    // SAFETY: `found` is writable, as the table's contract requires.
+    unsafe { *found = 1 };
+    let (Some(hash), Some(key)) = (val(hash), val(key)) else {
+        return MR_UNDEF;
+    };
+    // CRuby's `rb_hash_delete` skips the frozen check (only
+    // `rb_hash_delete_m`, i.e. `Hash#delete`, makes it).
+    let Some(mut h) = hash.try_hash_ty() else {
+        set_err(
+            vm,
+            MonorubyErr::typeerr("wrong argument type (expected Hash)"),
+        );
+        return MR_UNDEF;
+    };
+    let res = h.remove(key, vm, globals);
+    match res {
+        Ok(Some(v)) => v.id(),
+        Ok(None) => {
+            // SAFETY: as above.
+            unsafe { *found = 0 };
+            MR_UNDEF
+        }
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::time_new`].
+unsafe extern "C" fn mr_time_new(ctx: *mut MrContext, sec: i64, nsec: i64) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, _) = unsafe { parts(ctx) };
+    match crate::builtins::time::local_time_at(sec, nsec) {
+        Some(t) => t.id(),
+        None => {
+            set_err(vm, MonorubyErr::rangeerr("time out of range"));
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::obj_alloc`].
+unsafe extern "C" fn mr_obj_alloc(ctx: *mut MrContext, klass: MrValue) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let Some(klass) = val(klass) else {
+        return MR_UNDEF;
+    };
+    if klass.try_rvalue().map(|rv| rv.ty()) != Some(ObjTy::CLASS) {
+        let name = klass.builtin_class_name(&globals.store);
+        set_err(
+            vm,
+            MonorubyErr::typeerr(format!("wrong argument type {name} (expected Class)")),
+        );
+        return MR_UNDEF;
+    }
+    match crate::builtins::class::call_alloc_func(globals, klass.as_class_id()) {
         Ok(v) => v.id(),
         Err(e) => {
             set_err(vm, e);

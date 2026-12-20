@@ -1665,9 +1665,46 @@ CRuby と違うコードパスになる。
 | `hash_fetch` | `rb_hash_fetch`: `Hash#fetch(key)` の本体を呼び出しなしで。キーがなければ `receiver` と `key` の付いた KeyError（980 Ir → 220 Ir） |
 | `hash_aset` | `rb_hash_aset` のキーが String のとき: `Hash#[]=` と同じく新しいキーは複製して freeze する（`compare_by_identity` ではそのまま）。以前は `[]=` の funcall。String 以外のキーは従来どおり `hash_set` |
 | `hash_size` / `ary_store` | `rb_hash_size` / `rb_ary_store`（負の添字は末尾から、足りない分は nil で埋める、先頭より前は IndexError）を呼び出しなしで |
+| `call_builtin` | CRuby がメソッド呼び出しなしで処理する関数（`rb_ary_clear`、`rb_str_length`、`rb_mod_name`、`rb_proc_call`、`rb_struct_size` など 300 余り）の受け口: `owner` から上の祖先にある**組み込みの**メソッドを、可視性を見ずに直接起動する（下記）。モンキーパッチ・サブクラスの再定義・prepend したモジュールには届かない。レシーバが `owner` でなければ（`rb_io_gets` に StringIO を渡したときなど）、組み込みがなければ、通常のメソッド呼び出しに戻る |
+| `match_nth` | `rb_reg_nth_match`: `MatchData#[]` を呼ばずに n 番目のキャプチャ（範囲外・負の添字の扱いは CRuby と同じ）。date のパーサが多用する（1 回 1,220 Ir → 400 Ir） |
+| `str_to_inum` | `rb_str_to_inum`（String のとき）: `badcheck` なら `Integer()`、そうでなければ `String#to_i` の本体を呼び出しなしで（1,320 Ir → 630 Ir） |
+| `hash_delete` | `rb_hash_delete`: `Hash#delete` を呼ばずに消す。CRuby と同じく既定値は見ず、frozen 判定もしない（`Hash#delete` だけがする）（`rb_hash_aset` 込みで 1,180 Ir → 580 Ir） |
+| `time_new` | `rb_time_new` / `rb_time_nano_new`: `Time.at` を呼ばずに地方時の Time を作る（5,760 Ir → 2,340 Ir） |
+| `obj_alloc` | `rb_obj_alloc`: `allocate` を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。
+
+**CRuby が呼び出しなしで処理する関数は組み込みを直接起動する。** 以前の
+`capi.c` は、CRuby では C の内部処理である関数（`rb_ary_join` は
+`rb_ary_join` の本体、`rb_mod_name` はクラスパスの読み取り）の多くを
+`rb_funcall(ary, "join", ...)` で実装していた。これだと `Array#join` の
+モンキーパッチやサブクラスの再定義が C 拡張の内部にまで届き、CRuby と
+挙動が変わる（ruby/spec の「`Time.at` を直接呼ばない」など）。いまは
+`capi.c` の `BCALL(owner, name, recv, ...)`（`owner` が `recv` 自身なら
+`BCALLS`、`rb_obj_class(recv)` なら `BCALLC`）がこれらを ABI の
+`call_builtin` に渡す。
+
+- `Store` は起動完了後に置き換えられた・消された組み込みを
+  `original_builtins`（`(クラス, 名前)` → 置き換え前の FuncId）に覚える。
+  `Executor::init` の `arm_original_builtins()` 以降に有効になる。
+- `Store::builtin_call_target` はレシーバのクラスの祖先から `owner` を
+  探し、そこから上で最初の組み込み（`builtin_method_from`）を答える。
+  `owner` がレシーバ自身なら特異クラスの祖先から（`Time.at`、
+  `GC.start`、`Kernel.format`）。答えはクラスバージョンでメモ化する。
+- 起動は `invoke_func_named`（可視性は見ない。private な組み込みも
+  CRuby の C 関数と同じく呼べる）。
+- CRuby でもメソッドを呼ぶもの（`rb_funcall` 系、`rb_equal`、`rb_inspect`、
+  `rb_obj_as_string`、`rb_io_write`、`rb_check_convert_type`、`Warning.warn`、
+  `rb_obj_call_init`、`rb_block_call` など）は従来どおり動的に呼ぶ。
+
+汎用の `call_builtin` の 1 回のコストは以前の funcall と同程度で
+（探索のメモ化で funcall より少し軽い）、速さが要るものは上の専用口
+（`match_nth` など）にした。`tests/capi/capi_builtin.{c,rb}` が、
+対象のメソッドをモンキーパッチする前後で各関数を呼び、CRuby と出力を比べる。
+Encoding オブジェクトは層がインデックスごとにキャッシュし
+（`rb_enc_from_encoding` / `rb_to_encoding`）、`Encoding.default_external` の
+読み取りは 5,350 Ir → 770 Ir になった。
 
 ## 5. 段階計画
 

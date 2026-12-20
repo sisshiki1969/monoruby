@@ -75,6 +75,29 @@ static const MrApi *api;
  * (entries are only ever appended; `size` says how far the table goes). */
 #define HAVE_API(member) (api->size >= offsetof(MrApi, member) + sizeof(api->member))
 
+/* The builtin calls (builtin_block_kw, below). */
+static VALUE builtin_block_kw(VALUE owner, ID mid, VALUE recv, int argc, const VALUE *argv,
+                              MrValue block, int kw_splat);
+static VALUE builtin_callv(VALUE owner, ID mid, VALUE recv, int argc, const VALUE *argv);
+static VALUE builtin_call(VALUE owner, ID mid, VALUE recv, int n, ...);
+static VALUE builtin_calls(ID mid, VALUE recv, int n, ...);
+static VALUE builtin_callc(ID mid, VALUE recv, int n, ...);
+/* The ID of a literal name, interned once. */
+#define CID(name) __extension__({ static ID cid_; if (!cid_) cid_ = rb_intern(name); cid_; })
+/* `rb_funcall(recv, rb_intern(name), n, ...)`, as the builtin `owner`
+ * defines (builtin_block_kw). */
+#define BCALL(owner, name, recv, ...) builtin_call((owner), CID(name), (recv), __VA_ARGS__)
+#define BCALLV(owner, name, recv, argc, argv) builtin_callv((owner), CID(name), (recv), (argc), (argv))
+#define BCALLS(name, recv, ...) builtin_calls(CID(name), (recv), __VA_ARGS__)
+#define BCALLVS(name, recv, argc, argv) builtin_callv((recv), CID(name), (recv), (argc), (argv))
+#define BCALLC(name, recv, ...) builtin_callc(CID(name), (recv), __VA_ARGS__)
+#define BCALLVC(name, recv, argc, argv) builtin_callv(rb_obj_class(recv), CID(name), (recv), (argc), (argv))
+/* With a block (MR_UNDEF: none) and keywords (rb_funcallv_kw's kw_splat). */
+#define BCALLK(owner, name, recv, argc, argv, block, kw_splat) \
+    builtin_block_kw((owner), CID(name), (recv), (argc), (argv), (block), (kw_splat))
+/* A proc as a block argument: nil passes none. */
+#define PROC_BLOCK(procval) (NIL_P(procval) ? MR_UNDEF : M(procval))
+
 struct capi_buf {
     struct capi_buf *next;
     char data[];
@@ -834,7 +857,7 @@ rb_str_format(int argc, const VALUE *argv, VALUE fmt)
     rb_ary_push(a, fmt);
     for (int i = 0; i < argc; i++)
         rb_ary_push(a, argv[i]);
-    return rb_funcallv(rb_mKernel, rb_intern("format"), (int)RARRAY_LEN(a), RARRAY_CONST_PTR(a));
+    return BCALLVS("format", rb_mKernel, (int)RARRAY_LEN(a), RARRAY_CONST_PTR(a));
 }
 
 /* ---------------------------------------------------------------------
@@ -894,7 +917,7 @@ rb_memerror(void)
 VALUE
 rb_exc_new(VALUE klass, const char *ptr, long len)
 {
-    return rb_funcall(klass, rb_intern("new"), 1, rb_str_new(ptr, len));
+    return BCALLS("new", klass, 1, rb_str_new(ptr, len));
 }
 
 VALUE
@@ -906,14 +929,14 @@ rb_exc_new_cstr(VALUE klass, const char *ptr)
 VALUE
 rb_exc_new_str(VALUE klass, VALUE str)
 {
-    return rb_funcall(klass, rb_intern("new"), 1, str);
+    return BCALLS("new", klass, 1, str);
 }
 
 VALUE
 rb_syserr_new(int err, const char *msg)
 {
     VALUE m = msg ? rb_str_new_cstr(msg) : Qnil;
-    return rb_funcall(rb_eSystemCallError, rb_intern("new"), 2, m, INT2FIX(err));
+    return BCALLS("new", rb_eSystemCallError, 2, m, INT2FIX(err));
 }
 
 void
@@ -925,7 +948,7 @@ rb_syserr_fail(int err, const char *msg)
 void
 rb_syserr_fail_str(int err, VALUE msg)
 {
-    rb_exc_raise(rb_funcall(rb_eSystemCallError, rb_intern("new"), 2, msg, INT2FIX(err)));
+    rb_exc_raise(BCALLS("new", rb_eSystemCallError, 2, msg, INT2FIX(err)));
 }
 
 void
@@ -1410,6 +1433,86 @@ funcall_block_kw(VALUE recv, ID mid, int argc, const VALUE *argv, MrValue block,
     return check(r);
 }
 
+/*
+ * What a CRuby function that does its work without a method call does
+ * (`rb_ary_clear`, `rb_hash_delete`, `rb_mod_name`, …): run the builtin
+ * monoruby defines for `mid` — searched from `owner` up its ancestors, or
+ * from owner's singleton class when `recv` is `owner` (`Time.at`) — so a
+ * monkey patch, a subclass's override or a prepended module does not
+ * reach it, and its visibility is not checked. On an interpreter without
+ * the entry, and where monoruby defines no such builtin, the method call.
+ */
+static VALUE
+builtin_block_kw(VALUE owner, ID mid, VALUE recv, int argc, const VALUE *argv, MrValue block,
+                 int kw_splat)
+{
+    if (!HAVE_API(call_builtin))
+        return funcall_block_kw(recv, mid, argc, argv, block, kw_splat);
+    if (kw_splat && argc > 0 && !RB_TYPE_P(argv[argc - 1], T_HASH)) {
+        VALUE *a = (VALUE *)frame_buf(sizeof(VALUE) * (size_t)argc);
+        memcpy(a, argv, sizeof(VALUE) * (size_t)argc);
+        a[argc - 1] = rb_convert_type(argv[argc - 1], T_HASH, "Hash", "to_hash");
+        argv = a;
+    }
+    struct capi_frame *saved = frame();
+    MrValue small[CAPI_SMALL_ARGS];
+    if (capi_ios)
+        io_out_all();
+    MrValue r = api->call_builtin(saved->ctx, M(owner), (MrSym)mid, M(recv), argc,
+                                  mr_args(argc, argv, small), block, kw_splat);
+    capi_cur = saved;
+    if (capi_ios)
+        io_in_all();
+    return check(r);
+}
+
+static VALUE
+builtin_callv(VALUE owner, ID mid, VALUE recv, int argc, const VALUE *argv)
+{
+    return builtin_block_kw(owner, mid, recv, argc, argv, MR_UNDEF, 0);
+}
+
+static VALUE
+builtin_call(VALUE owner, ID mid, VALUE recv, int n, ...)
+{
+    VALUE argv[8];
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n && i < 8; i++)
+        argv[i] = va_arg(ap, VALUE);
+    va_end(ap);
+    return builtin_callv(owner, mid, recv, n, argv);
+}
+
+/* builtin_call with the receiver as the owner: a singleton method of a
+ * class or module (`Time.at`, `GC.start`, `Kernel.format`). */
+static VALUE
+builtin_calls(ID mid, VALUE recv, int n, ...)
+{
+    VALUE argv[8];
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n && i < 8; i++)
+        argv[i] = va_arg(ap, VALUE);
+    va_end(ap);
+    return builtin_callv(recv, mid, recv, n, argv);
+}
+
+/* builtin_call with the receiver's class as the owner: for a function
+ * whose receiver may be of several builtin classes (`rb_obj_encoding`). */
+static VALUE
+builtin_callc(ID mid, VALUE recv, int n, ...)
+{
+    VALUE argv[8];
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n && i < 8; i++)
+        argv[i] = va_arg(ap, VALUE);
+    va_end(ap);
+    return builtin_callv(rb_obj_class(recv), mid, recv, n, argv);
+}
+
+
 VALUE
 rb_funcallv_kw(VALUE recv, ID mid, int argc, const VALUE *argv, int kw_splat)
 {
@@ -1594,7 +1697,7 @@ VALUE
 rb_proc_call_with_block(VALUE proc, int argc, const VALUE *argv, VALUE passed_proc)
 {
     if (!NIL_P(passed_proc))
-        return rb_funcall_with_block(proc, rb_intern("call"), argc, argv, passed_proc);
+        return BCALLK(rb_cProc, "call", proc, argc, argv, PROC_BLOCK(passed_proc), 0);
     struct capi_frame *saved = frame();
     MrValue small[CAPI_SMALL_ARGS];
     if (capi_ios)
@@ -1874,19 +1977,19 @@ rb_gc(void)
 VALUE
 rb_gc_start(void)
 {
-    return rb_funcall(rb_mGC, rb_intern("start"), 0);
+    return BCALLS("start", rb_mGC, 0);
 }
 
 VALUE
 rb_gc_enable(void)
 {
-    return rb_funcall(rb_mGC, rb_intern("enable"), 0);
+    return BCALLS("enable", rb_mGC, 0);
 }
 
 VALUE
 rb_gc_disable(void)
 {
-    return rb_funcall(rb_mGC, rb_intern("disable"), 0);
+    return BCALLS("disable", rb_mGC, 0);
 }
 
 void
@@ -2103,7 +2206,7 @@ define_class_check(VALUE outer, const char *name, VALUE super)
      * `autoload :IPSocket, "socket"`); monoruby does not tell that case
      * apart, and loading the feature from inside its own require fails. */
     if (defined &&
-        !NIL_P(rb_funcall(where, rb_intern("autoload?"), 2, ID2SYM(id), top ? Qtrue : Qfalse)))
+        !NIL_P(BCALL(rb_cModule, "autoload?", where, 2, ID2SYM(id), top ? Qtrue : Qfalse)))
         defined = 0;
     if (defined) {
         VALUE klass = top ? rb_const_get(where, id) : rb_const_get_at(where, id);
@@ -2259,9 +2362,10 @@ define_cfunc(VALUE klass, const char *name, VALUE (*func)(ANYARGS), int argc, ui
     ID first = defined_func_name(klass, func, argc, &first_flags);
     if (first && first != mid) {
         VALUE owner = (flags & MR_METHOD_SINGLETON) ? rb_singleton_class(klass) : klass;
-        rb_funcall(owner, rb_intern("alias_method"), 2, ID2SYM(mid), ID2SYM(first));
+        BCALL(rb_cModule, "alias_method", owner, 2, ID2SYM(mid), ID2SYM(first));
         if ((flags ^ first_flags) & MR_METHOD_PRIVATE)
-            rb_funcall(owner, rb_intern((flags & MR_METHOD_PRIVATE) ? "private" : "public"), 1, ID2SYM(mid));
+            builtin_call(rb_cModule, rb_intern((flags & MR_METHOD_PRIVATE) ? "private" : "public"),
+                         owner, 1, ID2SYM(mid));
         return;
     }
     struct capi_method *m = malloc(sizeof(*m));
@@ -2308,7 +2412,7 @@ void
 rb_define_protected_method(VALUE klass, const char *name, VALUE (*func)(ANYARGS), int argc)
 {
     define_cfunc(klass, name, func, argc, 0);
-    rb_funcall(klass, rb_intern("protected"), 1, ID2SYM(rb_intern(name)));
+    BCALL(rb_cModule, "protected", klass, 1, ID2SYM(rb_intern(name)));
 }
 
 void
@@ -2336,13 +2440,13 @@ rb_define_global_function(const char *name, VALUE (*func)(ANYARGS), int argc)
 void
 rb_define_alias(VALUE klass, const char *name1, const char *name2)
 {
-    rb_funcall(klass, rb_intern("alias_method"), 2, ID2SYM(rb_intern(name1)), ID2SYM(rb_intern(name2)));
+    BCALL(rb_cModule, "alias_method", klass, 2, ID2SYM(rb_intern(name1)), ID2SYM(rb_intern(name2)));
 }
 
 void
 rb_alias(VALUE klass, ID name1, ID name2)
 {
-    rb_funcall(klass, rb_intern("alias_method"), 2, ID2SYM(name1), ID2SYM(name2));
+    BCALL(rb_cModule, "alias_method", klass, 2, ID2SYM(name1), ID2SYM(name2));
 }
 
 /* eval.c's: a frozen class or module cannot gain or lose methods (a
@@ -2354,8 +2458,8 @@ rb_class_modify_check(VALUE klass)
         Check_Type(klass, T_CLASS);
     if (!OBJ_FROZEN(klass))
         return;
-    if (RTEST(rb_funcall(klass, rb_intern("singleton_class?"), 0)))
-        klass = rb_funcall(klass, rb_intern("attached_object"), 0);
+    if (RTEST(BCALL(rb_cModule, "singleton_class?", klass, 0)))
+        klass = BCALL(rb_cClass, "attached_object", klass, 0);
     rb_error_frozen_object(klass);
 }
 
@@ -2365,18 +2469,18 @@ rb_undef_method(VALUE klass, const char *name)
     /* CRuby's adds the undef entry without looking: a name nothing
      * defines is no error (there is nothing for it to hide either). */
     VALUE sym = ID2SYM(rb_intern(name));
-    if (!RTEST(rb_funcall(klass, rb_intern("method_defined?"), 1, sym)) &&
-        !RTEST(rb_funcall(klass, rb_intern("private_method_defined?"), 1, sym))) {
+    if (!RTEST(BCALL(rb_cModule, "method_defined?", klass, 1, sym)) &&
+        !RTEST(BCALL(rb_cModule, "private_method_defined?", klass, 1, sym))) {
         rb_class_modify_check(klass);
         return;
     }
-    rb_funcall(klass, rb_intern("undef_method"), 1, sym);
+    BCALL(rb_cModule, "undef_method", klass, 1, sym);
 }
 
 void
 rb_undef(VALUE klass, ID id)
 {
-    rb_funcall(klass, rb_intern("undef_method"), 1, ID2SYM(id));
+    BCALL(rb_cModule, "undef_method", klass, 1, ID2SYM(id));
 }
 
 void
@@ -2387,13 +2491,13 @@ rb_define_attr(VALUE klass, const char *name, int read, int write)
      * rb_define_attr always defines public accessors. */
     VALUE sym = ID2SYM(rb_intern(name));
     if (read) {
-        rb_funcall(klass, rb_intern("attr_reader"), 1, sym);
-        rb_funcall(klass, rb_intern("public"), 1, sym);
+        BCALL(rb_cModule, "attr_reader", klass, 1, sym);
+        BCALL(rb_cModule, "public", klass, 1, sym);
     }
     if (write) {
         VALUE setter = rb_str_cat_cstr(rb_str_new_cstr(name), "=");
-        rb_funcall(klass, rb_intern("attr_writer"), 1, sym);
-        rb_funcall(klass, rb_intern("public"), 1, rb_str_intern(setter));
+        BCALL(rb_cModule, "attr_writer", klass, 1, sym);
+        BCALL(rb_cModule, "public", klass, 1, rb_str_intern(setter));
     }
 }
 
@@ -2405,7 +2509,7 @@ rb_define_const(VALUE klass, const char *name, VALUE val)
      * name Ruby would not accept is set as it is. */
     ID id = rb_intern(name);
     if (rb_is_const_id(id) && rb_const_defined_at(klass, id)) {
-        rb_funcall(klass, rb_intern("const_set"), 2, ID2SYM(id), val);
+        BCALL(rb_cModule, "const_set", klass, 2, ID2SYM(id), val);
         return;
     }
     api->const_set(ctx(), M(klass), name, M(val));
@@ -2422,25 +2526,25 @@ rb_define_global_const(const char *name, VALUE val)
 VALUE
 rb_const_get(VALUE klass, ID id)
 {
-    return rb_funcall(klass, rb_intern("const_get"), 1, ID2SYM(id));
+    return BCALL(rb_cModule, "const_get", klass, 1, ID2SYM(id));
 }
 
 VALUE
 rb_const_get_at(VALUE klass, ID id)
 {
-    return rb_funcall(klass, rb_intern("const_get"), 2, ID2SYM(id), Qfalse);
+    return BCALL(rb_cModule, "const_get", klass, 2, ID2SYM(id), Qfalse);
 }
 
 int
 rb_const_defined(VALUE klass, ID id)
 {
-    return RTEST(rb_funcall(klass, rb_intern("const_defined?"), 1, ID2SYM(id)));
+    return RTEST(BCALL(rb_cModule, "const_defined?", klass, 1, ID2SYM(id)));
 }
 
 int
 rb_const_defined_at(VALUE klass, ID id)
 {
-    return RTEST(rb_funcall(klass, rb_intern("const_defined?"), 2, ID2SYM(id), Qfalse));
+    return RTEST(BCALL(rb_cModule, "const_defined?", klass, 2, ID2SYM(id), Qfalse));
 }
 
 void
@@ -2474,9 +2578,9 @@ rb_path_to_class(VALUE pathname)
             pbeg = p;
         }
         ID id = rb_check_id(&seg);
-        if (!id || !RTEST(rb_funcall(c, rb_intern("const_defined?"), 2, ID2SYM(id), Qfalse)))
+        if (!id || !RTEST(BCALL(rb_cModule, "const_defined?", c, 2, ID2SYM(id), Qfalse)))
             goto undefined_class;
-        c = rb_funcall(c, rb_intern("const_get"), 2, ID2SYM(id), Qfalse);
+        c = BCALL(rb_cModule, "const_get", c, 2, ID2SYM(id), Qfalse);
         int t = RB_SPECIAL_CONST_P(c) ? -1 : TYPE(c);
         if (t != T_CLASS && t != T_MODULE)
             rb_raise(rb_eTypeError, "%" PRIsVALUE " does not refer to class/module", path);
@@ -2496,19 +2600,19 @@ rb_path2class(const char *path)
 void
 rb_include_module(VALUE klass, VALUE module)
 {
-    rb_funcall(klass, rb_intern("include"), 1, module);
+    BCALL(rb_cModule, "include", klass, 1, module);
 }
 
 void
 rb_extend_object(VALUE obj, VALUE module)
 {
-    rb_funcall(obj, rb_intern("extend"), 1, module);
+    BCALL(rb_cObject, "extend", obj, 1, module);
 }
 
 void
 rb_prepend_module(VALUE klass, VALUE module)
 {
-    rb_funcall(klass, rb_intern("prepend"), 1, module);
+    BCALL(rb_cModule, "prepend", klass, 1, module);
 }
 
 VALUE
@@ -2525,13 +2629,16 @@ rb_class_new_instance(int argc, const VALUE *argv, VALUE klass)
 VALUE
 rb_obj_alloc(VALUE klass)
 {
-    return rb_funcall(klass, rb_intern("allocate"), 0);
+    /* object.c's: the class's allocator, not a call of `allocate`. */
+    if (HAVE_API(obj_alloc))
+        return check(api->obj_alloc(ctx(), M(klass)));
+    return BCALL(rb_cClass, "allocate", klass, 0);
 }
 
 VALUE
 rb_mod_name(VALUE mod)
 {
-    return rb_funcall(mod, rb_intern("name"), 0);
+    return BCALL(rb_cModule, "name", mod, 0);
 }
 
 VALUE
@@ -2567,7 +2674,7 @@ rb_obj_classname(VALUE obj)
 VALUE
 rb_class_superclass(VALUE klass)
 {
-    return rb_funcall(klass, rb_intern("superclass"), 0);
+    return BCALL(rb_cClass, "superclass", klass, 0);
 }
 
 /* The first ancestor that is neither a singleton class nor (CRuby) an
@@ -2577,7 +2684,7 @@ rb_class_real(VALUE klass)
 {
     if (!klass)
         return 0;
-    while (klass != Qnil && RTEST(rb_funcall(klass, rb_intern("singleton_class?"), 0)))
+    while (klass != Qnil && RTEST(BCALL(rb_cModule, "singleton_class?", klass, 0)))
         klass = rb_class_superclass(klass);
     return klass;
 }
@@ -2585,7 +2692,7 @@ rb_class_real(VALUE klass)
 VALUE
 rb_singleton_class(VALUE obj)
 {
-    return rb_funcall(obj, rb_intern("singleton_class"), 0);
+    return BCALL(rb_cObject, "singleton_class", obj, 0);
 }
 
 VALUE
@@ -2623,7 +2730,7 @@ rb_class_inherited_p(VALUE mod, VALUE arg)
 {
     if (RB_SPECIAL_CONST_P(arg) || !is_module(arg))
         rb_raise(rb_eTypeError, "compared with non class/module");
-    return rb_funcall(mod, rb_intern("<="), 1, arg);
+    return BCALL(rb_cModule, "<=", mod, 1, arg);
 }
 
 /* CRuby's rb_obj_respond_to: a respond_to? the program defined is
@@ -2693,17 +2800,6 @@ rb_check_funcall(VALUE recv, ID mid, int argc, const VALUE *argv)
  * Objects
  * --------------------------------------------------------------------- */
 
-/* `Object#name` as an UnboundMethod, kept for the process. */
-static VALUE
-object_method(const char *name, VALUE *cache)
-{
-    if (!*cache) {
-        *cache = rb_funcall(rb_cObject, rb_intern("instance_method"), 1, ID2SYM(rb_intern(name)));
-        rb_gc_register_mark_object(*cache);
-    }
-    return *cache;
-}
-
 /*
  * The primitives, not the methods: an extension that defines its own
  * `freeze` (msgpack's Factory) calls rb_obj_freeze from it, as CRuby's
@@ -2716,8 +2812,7 @@ rb_obj_freeze(VALUE obj)
         api->obj_freeze(ctx(), M(obj));
         return obj;
     }
-    static VALUE um;
-    rb_funcall(object_method("freeze", &um), rb_intern("bind_call"), 1, obj);
+    BCALL(rb_cObject, "freeze", obj, 0);
     return obj;
 }
 
@@ -2726,8 +2821,7 @@ rb_obj_frozen_p(VALUE obj)
 {
     if (api->size >= offsetof(MrApi, obj_frozen) + sizeof(api->obj_frozen))
         return api->obj_frozen(ctx(), M(obj)) ? Qtrue : Qfalse;
-    static VALUE um;
-    return rb_funcall(object_method("frozen?", &um), rb_intern("bind_call"), 1, obj);
+    return BCALL(rb_cObject, "frozen?", obj, 0);
 }
 
 void
@@ -2757,19 +2851,19 @@ rb_obj_init_copy(VALUE obj, VALUE orig)
 VALUE
 rb_obj_dup(VALUE obj)
 {
-    return rb_funcall(obj, rb_intern("dup"), 0);
+    return BCALL(rb_cObject, "dup", obj, 0);
 }
 
 VALUE
 rb_obj_clone(VALUE obj)
 {
-    return rb_funcall(obj, rb_intern("clone"), 0);
+    return BCALL(rb_cObject, "clone", obj, 0);
 }
 
 VALUE
 rb_obj_id(VALUE obj)
 {
-    return rb_funcall(obj, rb_intern("object_id"), 0);
+    return BCALL(rb_cObject, "object_id", obj, 0);
 }
 
 VALUE
@@ -2844,26 +2938,25 @@ rb_any_to_s(VALUE obj)
 {
     /* Kernel#to_s's own "#<Class:0x...>" for the real class, as object.c's
      * rb_any_to_s builds it. */
-    static VALUE um;
-    return rb_funcall(object_method("to_s", &um), rb_intern("bind_call"), 1, obj);
+    return BCALL(rb_cObject, "to_s", obj, 0);
 }
 
 void
 rb_p(VALUE obj)
 {
-    rb_funcall(rb_mKernel, rb_intern("p"), 1, obj);
+    BCALLS("p", rb_mKernel, 1, obj);
 }
 
 VALUE
 rb_eval_string(const char *str)
 {
-    return rb_funcall(rb_mKernel, rb_intern("eval"), 1, rb_str_new_cstr(str));
+    return BCALLS("eval", rb_mKernel, 1, rb_str_new_cstr(str));
 }
 
 static VALUE
 eval_string_body(VALUE str)
 {
-    return rb_funcall(rb_mKernel, rb_intern("eval"), 1, str);
+    return BCALLS("eval", rb_mKernel, 1, str);
 }
 
 VALUE
@@ -2875,20 +2968,20 @@ rb_eval_string_protect(const char *str, int *state)
 VALUE
 rb_require(const char *feature)
 {
-    return rb_funcall(rb_mKernel, rb_intern("require"), 1, rb_str_new_cstr(feature));
+    return BCALLS("require", rb_mKernel, 1, rb_str_new_cstr(feature));
 }
 
 VALUE
 rb_f_require(VALUE self, VALUE feature)
 {
     (void)self;
-    return rb_funcall(rb_mKernel, rb_intern("require"), 1, feature);
+    return BCALLS("require", rb_mKernel, 1, feature);
 }
 
 VALUE
 rb_obj_instance_variables(VALUE obj)
 {
-    return rb_funcall(obj, rb_intern("instance_variables"), 0);
+    return BCALL(rb_cObject, "instance_variables", obj, 0);
 }
 
 /* The instance variables #instance_variables lists: the hidden ones
@@ -2899,11 +2992,11 @@ rb_ivar_foreach(VALUE obj, int (*func)(ID, VALUE, st_data_t), st_data_t arg)
     /* A class's or module's table holds its class variables as well
        (CRuby keeps both in one). */
     if (!RB_SPECIAL_CONST_P(obj) && is_module(obj)) {
-        VALUE cvars = rb_funcall(obj, rb_intern("class_variables"), 1, Qfalse);
+        VALUE cvars = BCALL(rb_cModule, "class_variables", obj, 1, Qfalse);
         long m = RARRAY_LEN(cvars);
         for (long i = 0; i < m; i++) {
             VALUE sym = rb_ary_entry(cvars, i);
-            VALUE v = rb_funcall(obj, rb_intern("class_variable_get"), 1, sym);
+            VALUE v = BCALL(rb_cModule, "class_variable_get", obj, 1, sym);
             if (func(SYM2ID(sym), v, arg) == ST_STOP)
                 return;
         }
@@ -2922,27 +3015,27 @@ rb_ivar_foreach(VALUE obj, int (*func)(ID, VALUE, st_data_t), st_data_t arg)
 VALUE
 rb_obj_instance_eval(int argc, const VALUE *argv, VALUE self)
 {
-    return funcall_block(self, rb_intern("instance_eval"), argc, argv,
-                         argc == 0 ? frame()->block : MR_UNDEF);
+    return BCALLK(rb_cBasicObject, "instance_eval", self, argc, argv,
+                         argc == 0 ? frame()->block : MR_UNDEF, 0);
 }
 
 VALUE
 rb_obj_instance_exec(int argc, const VALUE *argv, VALUE self)
 {
-    return funcall_block(self, rb_intern("instance_exec"), argc, argv, frame()->block);
+    return BCALLK(rb_cBasicObject, "instance_exec", self, argc, argv, frame()->block, 0);
 }
 
 VALUE
 rb_mod_module_eval(int argc, const VALUE *argv, VALUE mod)
 {
-    return funcall_block(mod, rb_intern("module_eval"), argc, argv,
-                         argc == 0 ? frame()->block : MR_UNDEF);
+    return BCALLK(rb_cModule, "module_eval", mod, argc, argv,
+                         argc == 0 ? frame()->block : MR_UNDEF, 0);
 }
 
 VALUE
 rb_mod_module_exec(int argc, const VALUE *argv, VALUE mod)
 {
-    return funcall_block(mod, rb_intern("module_exec"), argc, argv, frame()->block);
+    return BCALLK(rb_cModule, "module_exec", mod, argc, argv, frame()->block, 0);
 }
 
 /* A name without '@' is CRuby's hidden instance variable (sqlite3's
@@ -3048,7 +3141,7 @@ rb_ivar_defined(VALUE obj, ID id)
         /* rb_ivar_get's cached symbol: digest.c asks for its classes'
          * `metadata` on every call. */
         return NIL_P(rb_ivar_get(obj, id)) ? Qfalse : Qtrue;
-    return rb_funcall(obj, rb_intern("instance_variable_defined?"), 1, ID2SYM(id));
+    return BCALL(rb_cObject, "instance_variable_defined?", obj, 1, ID2SYM(id));
 }
 
 VALUE
@@ -3060,13 +3153,13 @@ rb_attr_get(VALUE obj, ID id)
 VALUE
 rb_cvar_get(VALUE klass, ID id)
 {
-    return rb_funcall(klass, rb_intern("class_variable_get"), 1, ID2SYM(id));
+    return BCALL(rb_cModule, "class_variable_get", klass, 1, ID2SYM(id));
 }
 
 void
 rb_cvar_set(VALUE klass, ID id, VALUE val)
 {
-    rb_funcall(klass, rb_intern("class_variable_set"), 2, ID2SYM(id), val);
+    BCALL(rb_cModule, "class_variable_set", klass, 2, ID2SYM(id), val);
 }
 
 VALUE
@@ -3357,25 +3450,25 @@ rb_define_readonly_variable(const char *name, const VALUE *var)
 VALUE
 rb_Integer(VALUE v)
 {
-    return rb_funcall(rb_mKernel, rb_intern("Integer"), 1, v);
+    return BCALLS("Integer", rb_mKernel, 1, v);
 }
 
 VALUE
 rb_Float(VALUE v)
 {
-    return rb_funcall(rb_mKernel, rb_intern("Float"), 1, v);
+    return BCALLS("Float", rb_mKernel, 1, v);
 }
 
 VALUE
 rb_String(VALUE v)
 {
-    return rb_funcall(rb_mKernel, rb_intern("String"), 1, v);
+    return BCALLS("String", rb_mKernel, 1, v);
 }
 
 VALUE
 rb_Complex(VALUE real, VALUE imag)
 {
-    return rb_funcall(rb_mKernel, rb_intern("Complex"), 2, real, imag);
+    return BCALLS("Complex", rb_mKernel, 2, real, imag);
 }
 
 VALUE
@@ -3387,7 +3480,7 @@ rb_complex_new(VALUE real, VALUE imag)
 VALUE
 rb_Rational(VALUE num, VALUE den)
 {
-    return rb_funcall(rb_mKernel, rb_intern("Rational"), 2, num, den);
+    return BCALLS("Rational", rb_mKernel, 2, num, den);
 }
 
 VALUE
@@ -3401,7 +3494,7 @@ rb_rational_new(VALUE num, VALUE den)
 VALUE
 rb_get_path(VALUE obj)
 {
-    return rb_funcall(rb_cFile, rb_intern("path"), 1, obj);
+    return BCALLS("path", rb_cFile, 1, obj);
 }
 
 VALUE
@@ -3413,13 +3506,13 @@ rb_rational_raw(VALUE num, VALUE den)
 VALUE
 rb_rational_num(VALUE rat)
 {
-    return rb_funcall(rat, rb_intern("numerator"), 0);
+    return BCALL(rb_cRational, "numerator", rat, 0);
 }
 
 VALUE
 rb_rational_den(VALUE rat)
 {
-    return rb_funcall(rat, rb_intern("denominator"), 0);
+    return BCALL(rb_cRational, "denominator", rat, 0);
 }
 
 /* What CRuby names in a failed coercion / comparison: special constants
@@ -3493,7 +3586,7 @@ rb_cstr_to_inum(const char *str, int base, int badcheck)
 VALUE
 rb_int_positive_pow(long x, unsigned long y)
 {
-    return rb_funcall(LONG2NUM(x), rb_intern("**"), 1, ULONG2NUM(y));
+    return BCALL(rb_cInteger, "**", LONG2NUM(x), 1, ULONG2NUM(y));
 }
 
 VALUE
@@ -3501,14 +3594,14 @@ rb_marshal_dump(VALUE obj, VALUE port)
 {
     VALUE marshal = rb_const_get(rb_cObject, rb_intern("Marshal"));
     if (NIL_P(port))
-        return rb_funcall(marshal, rb_intern("dump"), 1, obj);
-    return rb_funcall(marshal, rb_intern("dump"), 2, obj, port);
+        return BCALLS("dump", marshal, 1, obj);
+    return BCALLS("dump", marshal, 2, obj, port);
 }
 
 VALUE
 rb_marshal_load(VALUE port)
 {
-    return rb_funcall(rb_const_get(rb_cObject, rb_intern("Marshal")), rb_intern("load"), 1, port);
+    return BCALLS("load", rb_const_get(rb_cObject, rb_intern("Marshal")), 1, port);
 }
 
 
@@ -3517,7 +3610,7 @@ rb_backref_get(void)
 {
     if (HAVE_API(backref_get))
         return root(R(api->backref_get(ctx())));
-    return rb_funcall(rb_cRegexp, rb_intern("last_match"), 0);
+    return BCALLS("last_match", rb_cRegexp, 0);
 }
 
 void
@@ -3593,13 +3686,13 @@ rb_enumeratorize_with_size_kw(VALUE obj, VALUE meth, int argc, const VALUE *argv
     if (argc > 0)
         memcpy(args + 1, argv, sizeof(VALUE) * argc);
     if (!size_fn)
-        return rb_funcallv_kw(obj, rb_intern("to_enum"), argc + 1, args, kw_splat);
+        return BCALLK(rb_cObject, "to_enum", obj, argc + 1, args, MR_UNDEF, kw_splat);
     /* `to_enum`'s size block calls size_fn(obj, args, enumerator); the
      * enumerator goes into the block's data once it exists. */
     VALUE data = rb_ary_new_from_args(4, ptr2num((const void *)(uintptr_t)size_fn), obj,
                                       rb_ary_new_from_values(argc, argv), Qnil);
     VALUE blk = block_proc_new(enum_size_call, data, Qnil);
-    VALUE e = rb_funcall_with_block_kw(obj, rb_intern("to_enum"), argc + 1, args, blk, kw_splat);
+    VALUE e = BCALLK(rb_cObject, "to_enum", obj, argc + 1, args, M(blk), kw_splat);
     rb_ary_store(data, 3, e);
     return e;
 }
@@ -3633,13 +3726,13 @@ rb_frame_callee(void)
 VALUE
 rb_Array(VALUE v)
 {
-    return rb_funcall(rb_mKernel, rb_intern("Array"), 1, v);
+    return BCALLS("Array", rb_mKernel, 1, v);
 }
 
 VALUE
 rb_Hash(VALUE v)
 {
-    return rb_funcall(rb_mKernel, rb_intern("Hash"), 1, v);
+    return BCALLS("Hash", rb_mKernel, 1, v);
 }
 
 VALUE
@@ -3728,9 +3821,9 @@ rb_cmpint(VALUE val, VALUE a, VALUE b)
         long l = FIX2LONG(val);
         return l > 0 ? 1 : l < 0 ? -1 : 0;
     }
-    if (RTEST(rb_funcall(val, rb_intern(">"), 1, INT2FIX(0))))
+    if (RTEST(BCALL(rb_cInteger, ">", val, 1, INT2FIX(0))))
         return 1;
-    if (RTEST(rb_funcall(val, rb_intern("<"), 1, INT2FIX(0))))
+    if (RTEST(BCALL(rb_cInteger, "<", val, 1, INT2FIX(0))))
         return -1;
     return 0;
 }
@@ -3766,8 +3859,8 @@ rb_uint2inum(uintptr_t n)
         return rb_int2inum((intptr_t)n);
     /* 2**63 and above: (n >> 1) * 2 + (n & 1). */
     VALUE half = rb_int2inum((intptr_t)(n >> 1));
-    VALUE twice = rb_funcall(half, rb_intern("*"), 1, INT2FIX(2));
-    return rb_funcall(twice, rb_intern("+"), 1, INT2FIX(n & 1));
+    VALUE twice = BCALL(rb_cInteger, "*", half, 1, INT2FIX(2));
+    return BCALL(rb_cInteger, "+", twice, 1, INT2FIX(n & 1));
 }
 
 VALUE
@@ -3834,10 +3927,10 @@ rb_num2ll(VALUE v)
      * range is T_BIGNUM; `rb_num2long` takes those, and what it rejects
      * is reported in `long long`'s name. */
     if (RB_TYPE_P(v, T_BIGNUM)) {
-        VALUE two63 = rb_funcall(INT2FIX(1), rb_intern("<<"), 1, INT2FIX(63));
-        VALUE min = rb_funcall(two63, rb_intern("-@"), 0);
-        if (RTEST(rb_funcall(v, rb_intern("<"), 1, min)) ||
-            !RTEST(rb_funcall(v, rb_intern("<"), 1, two63)))
+        VALUE two63 = BCALL(rb_cInteger, "<<", INT2FIX(1), 1, INT2FIX(63));
+        VALUE min = BCALL(rb_cInteger, "-@", two63, 0);
+        if (RTEST(BCALL(rb_cInteger, "<", v, 1, min)) ||
+            !RTEST(BCALL(rb_cInteger, "<", v, 1, two63)))
             rb_raise(rb_eRangeError, "bignum too big to convert into 'long long'");
     }
     return rb_num2long(v);
@@ -3849,12 +3942,12 @@ num2u64_big(VALUE v, uint64_t *out)
 {
     if (!RB_TYPE_P(v, T_BIGNUM))
         return 0;
-    VALUE two64 = rb_funcall(INT2FIX(1), rb_intern("<<"), 1, INT2FIX(64));
-    if (RTEST(rb_funcall(v, rb_intern("<"), 1, INT2FIX(0))) ||
-        !RTEST(rb_funcall(v, rb_intern("<"), 1, two64)))
+    VALUE two64 = BCALL(rb_cInteger, "<<", INT2FIX(1), 1, INT2FIX(64));
+    if (RTEST(BCALL(rb_cInteger, "<", v, 1, INT2FIX(0))) ||
+        !RTEST(BCALL(rb_cInteger, "<", v, 1, two64)))
         return 0;
-    VALUE hi = rb_funcall(v, rb_intern(">>"), 1, INT2FIX(32));
-    VALUE lo = rb_funcall(v, rb_intern("&"), 1, LONG2NUM(0xffffffffL));
+    VALUE hi = BCALL(rb_cInteger, ">>", v, 1, INT2FIX(32));
+    VALUE lo = BCALL(rb_cInteger, "&", v, 1, LONG2NUM(0xffffffffL));
     *out = ((uint64_t)FIX2LONG(hi) << 32) | (uint64_t)FIX2LONG(lo);
     return 1;
 }
@@ -4024,7 +4117,7 @@ rb_monoruby_rstring_len(VALUE str)
 static VALUE
 force_encoding(VALUE str, const char *name)
 {
-    rb_funcall(str, rb_intern("force_encoding"), 1, rb_str_new_cstr(name));
+    BCALL(rb_cString, "force_encoding", str, 1, rb_str_new_cstr(name));
     return str;
 }
 
@@ -4099,7 +4192,7 @@ rb_str_new_with_class(VALUE obj, const char *ptr, long len)
     if (klass == rb_cString)
         return s;
     VALUE r = rb_obj_alloc(klass);
-    rb_funcall(r, rb_intern("replace"), 1, s);
+    BCALL(rb_cString, "replace", r, 1, s);
     return r;
 }
 
@@ -4242,7 +4335,7 @@ rb_str_buf_append(VALUE str, VALUE str2)
             return str;
         }
     }
-    return rb_funcall(str, rb_intern("<<"), 1, str2);
+    return BCALL(rb_cString, "<<", str, 1, str2);
 }
 
 VALUE
@@ -4254,19 +4347,19 @@ rb_str_append(VALUE str, VALUE str2)
 VALUE
 rb_str_concat(VALUE str, VALUE obj)
 {
-    return rb_funcall(str, rb_intern("<<"), 1, obj);
+    return BCALL(rb_cString, "<<", str, 1, obj);
 }
 
 VALUE
 rb_str_plus(VALUE a, VALUE b)
 {
-    return rb_funcall(a, rb_intern("+"), 1, b);
+    return BCALL(rb_cString, "+", a, 1, b);
 }
 
 VALUE
 rb_str_times(VALUE str, VALUE times)
 {
-    return rb_funcall(str, rb_intern("*"), 1, times);
+    return BCALL(rb_cString, "*", str, 1, times);
 }
 
 VALUE
@@ -4274,7 +4367,7 @@ rb_str_dup(VALUE str)
 {
     if (HAVE_API(str_dup) && RB_TYPE_P(str, T_STRING))
         return check(api->str_dup(ctx(), M(str)));
-    return rb_funcall(str, rb_intern("dup"), 0);
+    return BCALL(rb_cString, "dup", str, 0);
 }
 
 VALUE
@@ -4292,7 +4385,7 @@ rb_str_freeze(VALUE str)
 VALUE
 rb_str_length(VALUE str)
 {
-    return rb_funcall(str, rb_intern("length"), 0);
+    return BCALL(rb_cString, "length", str, 0);
 }
 
 long
@@ -4304,7 +4397,7 @@ rb_str_strlen(VALUE str)
 VALUE
 rb_str_substr(VALUE str, long beg, long len)
 {
-    return rb_funcall(str, rb_intern("[]"), 2, LONG2NUM(beg), LONG2NUM(len));
+    return BCALL(rb_cString, "[]", str, 2, LONG2NUM(beg), LONG2NUM(len));
 }
 
 VALUE
@@ -4312,7 +4405,7 @@ rb_str_subseq(VALUE str, long beg, long len)
 {
     if (HAVE_API(str_subseq) && RB_TYPE_P(str, T_STRING))
         return check(api->str_subseq(ctx(), M(str), (int64_t)beg, (int64_t)len));
-    return rb_funcall(str, rb_intern("byteslice"), 2, LONG2NUM(beg), LONG2NUM(len));
+    return BCALL(rb_cString, "byteslice", str, 2, LONG2NUM(beg), LONG2NUM(len));
 }
 
 VALUE
@@ -4324,7 +4417,7 @@ rb_str_equal(VALUE a, VALUE b)
 int
 rb_str_cmp(VALUE a, VALUE b)
 {
-    return rb_cmpint(rb_funcall(a, rb_intern("<=>"), 1, b), a, b);
+    return rb_cmpint(BCALL(rb_cString, "<=>", a, 1, b), a, b);
 }
 
 st_index_t
@@ -4350,19 +4443,19 @@ rb_str_inspect(VALUE str)
 VALUE
 rb_str_dump(VALUE str)
 {
-    return rb_funcall(str, rb_intern("dump"), 0);
+    return BCALL(rb_cString, "dump", str, 0);
 }
 
 VALUE
 rb_str_split(VALUE str, const char *sep)
 {
-    return rb_funcall(str, rb_intern("split"), 1, rb_str_new_cstr(sep));
+    return BCALL(rb_cString, "split", str, 1, rb_str_new_cstr(sep));
 }
 
 VALUE
 rb_str_intern(VALUE str)
 {
-    return rb_funcall(str, rb_intern("to_sym"), 0);
+    return BCALL(rb_cString, "to_sym", str, 0);
 }
 
 VALUE
@@ -4474,9 +4567,11 @@ rb_str_modify_expand(VALUE str, long expand)
 VALUE
 rb_str_to_inum(VALUE str, int base, int badcheck)
 {
+    if (HAVE_API(str_to_inum) && RB_TYPE_P(str, T_STRING))
+        return check(api->str_to_inum(ctx(), M(str), base, badcheck));
     if (badcheck)
-        return rb_funcall(rb_mKernel, rb_intern("Integer"), 2, str, INT2FIX(base));
-    return rb_funcall(str, rb_intern("to_i"), 1, INT2FIX(base));
+        return BCALLS("Integer", rb_mKernel, 2, str, INT2FIX(base));
+    return BCALL(rb_cString, "to_i", str, 1, INT2FIX(base));
 }
 
 VALUE
@@ -4497,7 +4592,7 @@ rb_str_to_dbl(VALUE str, int badcheck)
 {
     if (badcheck)
         return rb_num2dbl(rb_Float(str));
-    return rb_num2dbl(rb_funcall(str, rb_intern("to_f"), 0));
+    return rb_num2dbl(BCALL(rb_cString, "to_f", str, 0));
 }
 
 double
@@ -4574,19 +4669,19 @@ rb_ary_cat(VALUE ary, const VALUE *train, long len)
 VALUE
 rb_ary_pop(VALUE ary)
 {
-    return rb_funcall(ary, rb_intern("pop"), 0);
+    return BCALL(rb_cArray, "pop", ary, 0);
 }
 
 VALUE
 rb_ary_shift(VALUE ary)
 {
-    return rb_funcall(ary, rb_intern("shift"), 0);
+    return BCALL(rb_cArray, "shift", ary, 0);
 }
 
 VALUE
 rb_ary_unshift(VALUE ary, VALUE item)
 {
-    return rb_funcall(ary, rb_intern("unshift"), 1, item);
+    return BCALL(rb_cArray, "unshift", ary, 1, item);
 }
 
 void
@@ -4596,7 +4691,7 @@ rb_ary_store(VALUE ary, long idx, VALUE val)
         check_rc(api->ary_store(ctx(), M(ary), (int64_t)idx, M(val)));
         return;
     }
-    rb_funcall(ary, rb_intern("[]="), 2, LONG2NUM(idx), val);
+    BCALL(rb_cArray, "[]=", ary, 2, LONG2NUM(idx), val);
 }
 
 long
@@ -4683,81 +4778,83 @@ rb_ary_entry(VALUE ary, long offset)
 VALUE
 rb_ary_aref(int argc, const VALUE *argv, VALUE ary)
 {
-    return rb_funcallv(ary, rb_intern("[]"), argc, argv);
+    return BCALLV(rb_cArray, "[]", ary, argc, argv);
 }
 
 VALUE
 rb_ary_dup(VALUE ary)
 {
-    return rb_funcall(ary, rb_intern("dup"), 0);
+    /* array.c's: a new Array (not of the receiver's class) holding the
+     * same elements. */
+    return rb_ary_replace(rb_ary_new(), ary);
 }
 
 VALUE
 rb_ary_clear(VALUE ary)
 {
-    return rb_funcall(ary, rb_intern("clear"), 0);
+    return BCALL(rb_cArray, "clear", ary, 0);
 }
 
 VALUE
 rb_ary_concat(VALUE x, VALUE y)
 {
-    return rb_funcall(x, rb_intern("concat"), 1, y);
+    return BCALL(rb_cArray, "concat", x, 1, y);
 }
 
 VALUE
 rb_ary_plus(VALUE x, VALUE y)
 {
-    return rb_funcall(x, rb_intern("+"), 1, y);
+    return BCALL(rb_cArray, "+", x, 1, y);
 }
 
 VALUE
 rb_ary_join(VALUE ary, VALUE sep)
 {
     if (NIL_P(sep))
-        return rb_funcall(ary, rb_intern("join"), 0);
-    return rb_funcall(ary, rb_intern("join"), 1, sep);
+        return BCALL(rb_cArray, "join", ary, 0);
+    return BCALL(rb_cArray, "join", ary, 1, sep);
 }
 
 VALUE
 rb_ary_reverse(VALUE ary)
 {
-    return rb_funcall(ary, rb_intern("reverse!"), 0);
+    return BCALL(rb_cArray, "reverse!", ary, 0);
 }
 
 VALUE
 rb_ary_sort(VALUE ary)
 {
-    return rb_funcall(ary, rb_intern("sort"), 0);
+    return BCALL(rb_cArray, "sort", ary, 0);
 }
 
 VALUE
 rb_ary_sort_bang(VALUE ary)
 {
-    return rb_funcall(ary, rb_intern("sort!"), 0);
+    return BCALL(rb_cArray, "sort!", ary, 0);
 }
 
 VALUE
 rb_ary_includes(VALUE ary, VALUE item)
 {
-    return rb_funcall(ary, rb_intern("include?"), 1, item);
+    return BCALL(rb_cArray, "include?", ary, 1, item);
 }
 
 VALUE
 rb_ary_delete(VALUE ary, VALUE item)
 {
-    return rb_funcall(ary, rb_intern("delete"), 1, item);
+    return BCALL(rb_cArray, "delete", ary, 1, item);
 }
 
 VALUE
 rb_ary_delete_at(VALUE ary, long pos)
 {
-    return rb_funcall(ary, rb_intern("delete_at"), 1, LONG2NUM(pos));
+    return BCALL(rb_cArray, "delete_at", ary, 1, LONG2NUM(pos));
 }
 
 VALUE
 rb_ary_subseq(VALUE ary, long beg, long len)
 {
-    return rb_funcall(ary, rb_intern("[]"), 2, LONG2NUM(beg), LONG2NUM(len));
+    return BCALL(rb_cArray, "[]", ary, 2, LONG2NUM(beg), LONG2NUM(len));
 }
 
 VALUE
@@ -4784,7 +4881,7 @@ rb_ary_resize(VALUE ary, long len)
 {
     long cur = RARRAY_LEN(ary);
     if (len < cur)
-        rb_funcall(ary, rb_intern("slice!"), 2, LONG2NUM(len), LONG2NUM(cur - len));
+        BCALL(rb_cArray, "slice!", ary, 2, LONG2NUM(len), LONG2NUM(cur - len));
     else if (len > cur)
         rb_ary_store(ary, len - 1, Qnil);
     return ary;
@@ -4793,7 +4890,7 @@ rb_ary_resize(VALUE ary, long len)
 VALUE
 rb_ary_assoc(VALUE ary, VALUE key)
 {
-    return rb_funcall(ary, rb_intern("assoc"), 1, key);
+    return BCALL(rb_cArray, "assoc", ary, 1, key);
 }
 
 VALUE
@@ -4829,7 +4926,7 @@ rb_hash_aset(VALUE hash, VALUE key, VALUE val)
         if (HAVE_API(hash_aset) && RB_TYPE_P(hash, T_HASH))
             check_rc(api->hash_aset(ctx(), M(hash), M(key), M(val)));
         else
-            rb_funcall(hash, rb_intern("[]="), 2, key, val);
+            BCALL(rb_cHash, "[]=", hash, 2, key, val);
     }
     else
         check_rc(api->hash_set(ctx(), M(hash), M(key), M(val)));
@@ -4843,7 +4940,7 @@ rb_hash_aref(VALUE hash, VALUE key)
      * `default` only when that is redefined. */
     if (HAVE_API(hash_aref) && RB_TYPE_P(hash, T_HASH))
         return check(api->hash_aref(ctx(), M(hash), M(key)));
-    return rb_funcall(hash, rb_intern("[]"), 1, key);
+    return BCALL(rb_cHash, "[]", hash, 1, key);
 }
 
 VALUE
@@ -4870,19 +4967,28 @@ rb_hash_fetch(VALUE hash, VALUE key)
     /* hash.c's rb_hash_fetch is Hash#fetch's own body: no dispatch. */
     if (HAVE_API(hash_fetch) && RB_TYPE_P(hash, T_HASH))
         return check(api->hash_fetch(ctx(), M(hash), M(key)));
-    return rb_funcall(hash, rb_intern("fetch"), 1, key);
+    return BCALL(rb_cHash, "fetch", hash, 1, key);
 }
 
 VALUE
 rb_hash_delete(VALUE hash, VALUE key)
 {
-    return rb_funcall(hash, rb_intern("delete"), 1, key);
+    /* hash.c's: the value removed, nil when there was none; no block,
+     * no dispatch of `delete`. */
+    if (HAVE_API(hash_delete) && RB_TYPE_P(hash, T_HASH)) {
+        int found;
+        MrValue r = api->hash_delete(ctx(), M(hash), M(key), &found);
+        if (r == MR_UNDEF && !found)
+            return Qnil;
+        return check(r);
+    }
+    return BCALL(rb_cHash, "delete", hash, 1, key);
 }
 
 VALUE
 rb_hash_clear(VALUE hash)
 {
-    return rb_funcall(hash, rb_intern("clear"), 0);
+    return BCALL(rb_cHash, "clear", hash, 0);
 }
 
 VALUE
@@ -4895,7 +5001,7 @@ rb_hash_size(VALUE hash)
             capi_unwind();
         return LONG2NUM((long)n);
     }
-    return rb_funcall(hash, rb_intern("size"), 0);
+    return BCALL(rb_cHash, "size", hash, 0);
 }
 
 size_t
@@ -4907,7 +5013,7 @@ rb_hash_size_num(VALUE hash)
 VALUE
 rb_hash_dup(VALUE hash)
 {
-    return rb_funcall(hash, rb_intern("dup"), 0);
+    return BCALL(rb_cHash, "dup", hash, 0);
 }
 
 VALUE
@@ -4919,25 +5025,25 @@ rb_hash_freeze(VALUE hash)
 VALUE
 rb_hash_keys(VALUE hash)
 {
-    return rb_funcall(hash, rb_intern("keys"), 0);
+    return BCALL(rb_cHash, "keys", hash, 0);
 }
 
 VALUE
 rb_hash_values(VALUE hash)
 {
-    return rb_funcall(hash, rb_intern("values"), 0);
+    return BCALL(rb_cHash, "values", hash, 0);
 }
 
 VALUE
 rb_hash_has_key(VALUE hash, VALUE key)
 {
-    return rb_funcall(hash, rb_intern("key?"), 1, key);
+    return BCALL(rb_cHash, "key?", hash, 1, key);
 }
 
 VALUE
 rb_hash_set_ifnone(VALUE hash, VALUE ifnone)
 {
-    rb_funcall(hash, rb_intern("default="), 1, ifnone);
+    BCALL(rb_cHash, "default=", hash, 1, ifnone);
     return hash;
 }
 
@@ -4979,20 +5085,25 @@ rb_range_new(VALUE beg, VALUE end, int exclude_end)
        of Range.new or #initialize. */
     if (HAVE_API(range_new))
         return check(api->range_new(ctx(), M(beg), M(end), exclude_end != 0));
-    return rb_funcall(rb_cRange, rb_intern("new"), 3, beg, end, exclude_end ? Qtrue : Qfalse);
+    return BCALLS("new", rb_cRange, 3, beg, end, exclude_end ? Qtrue : Qfalse);
 }
 
 int
 rb_range_values(VALUE range, VALUE *begp, VALUE *endp, int *exclp)
 {
-    if (!RTEST(rb_obj_is_kind_of(range, rb_cRange))) {
-        /* rb_check_funcall's probe: private methods count, refinements
-           do not. */
-        const int fl = 1 | MR_RESPOND_TO_FUNCALL;
-        if (!obj_respond_to(range, rb_intern("begin"), fl) || !obj_respond_to(range, rb_intern("end"), fl) ||
-            !obj_respond_to(range, rb_intern("exclude_end?"), fl))
-            return 0;
+    if (RTEST(rb_obj_is_kind_of(range, rb_cRange))) {
+        /* A Range is read without a call, as range.c's reads its fields. */
+        *begp = BCALL(rb_cRange, "begin", range, 0);
+        *endp = BCALL(rb_cRange, "end", range, 0);
+        *exclp = RTEST(BCALL(rb_cRange, "exclude_end?", range, 0));
+        return 1;
     }
+    /* rb_check_funcall's probe: private methods count, refinements
+       do not. */
+    const int fl = 1 | MR_RESPOND_TO_FUNCALL;
+    if (!obj_respond_to(range, rb_intern("begin"), fl) || !obj_respond_to(range, rb_intern("end"), fl) ||
+        !obj_respond_to(range, rb_intern("exclude_end?"), fl))
+        return 0;
     *begp = rb_funcall(range, rb_intern("begin"), 0);
     *endp = rb_funcall(range, rb_intern("end"), 0);
     *exclp = RTEST(rb_funcall(range, rb_intern("exclude_end?"), 0));
@@ -5058,6 +5169,19 @@ range_component_beg_len(VALUE b, VALUE e, int excl, long *begp, long *lenp, long
  * numbers it would see there. Filled as the encodings are first met;
  * `enc_registered` lists the filled slots. */
 static rb_encoding *encodings[256];
+/* The Encoding object of each registered record, once asked for: the two
+ * convert into each other on every rb_enc_from_encoding / rb_to_encoding,
+ * and going through the name cost a few calls each way. */
+static VALUE enc_objs[256];
+
+static void
+enc_obj_remember(int idx, VALUE obj)
+{
+    if (idx < 0 || idx >= 256 || enc_objs[idx])
+        return;
+    enc_objs[idx] = obj;
+    rb_gc_register_address(&enc_objs[idx]);
+}
 static int enc_registered[256];
 static int n_encodings;
 
@@ -5074,9 +5198,9 @@ enc_onig(void)
 static int
 enc_list_index(const char *name)
 {
-    VALUE enc = rb_funcall(rb_cEncoding, rb_intern("find"), 1, rb_str_new_cstr(name));
-    VALUE list = rb_funcall(rb_cEncoding, rb_intern("list"), 0);
-    VALUE idx = rb_funcall(list, rb_intern("index"), 1, enc);
+    VALUE enc = BCALLS("find", rb_cEncoding, 1, rb_str_new_cstr(name));
+    VALUE list = BCALLS("list", rb_cEncoding, 0);
+    VALUE idx = BCALL(rb_cArray, "index", list, 1, enc);
     return NIL_P(idx) ? -1 : NUM2INT(idx);
 }
 
@@ -5158,26 +5282,26 @@ rb_locale_encoding(void)
 {
     static rb_encoding *locale;
     if (!locale)
-        locale = rb_to_encoding(rb_funcall(rb_cEncoding, rb_intern("find"), 1, rb_str_new_cstr("locale")));
+        locale = rb_to_encoding(BCALLS("find", rb_cEncoding, 1, rb_str_new_cstr("locale")));
     return locale;
 }
 
 rb_encoding *
 rb_filesystem_encoding(void)
 {
-    return rb_to_encoding(rb_funcall(rb_cEncoding, rb_intern("find"), 1, rb_str_new_cstr("filesystem")));
+    return rb_to_encoding(BCALLS("find", rb_cEncoding, 1, rb_str_new_cstr("filesystem")));
 }
 
 rb_encoding *
 rb_default_external_encoding(void)
 {
-    return rb_enc_from_index(rb_to_encoding_index(rb_funcall(rb_cEncoding, rb_intern("default_external"), 0)));
+    return rb_enc_from_index(rb_to_encoding_index(BCALLS("default_external", rb_cEncoding, 0)));
 }
 
 rb_encoding *
 rb_default_internal_encoding(void)
 {
-    VALUE e = rb_funcall(rb_cEncoding, rb_intern("default_internal"), 0);
+    VALUE e = BCALLS("default_internal", rb_cEncoding, 0);
     return NIL_P(e) ? NULL : rb_to_encoding(e);
 }
 
@@ -5257,7 +5381,7 @@ str_enc_fast(VALUE str)
 VALUE
 rb_obj_encoding(VALUE obj)
 {
-    return rb_funcall(obj, rb_intern("encoding"), 0);
+    return BCALLC("encoding", obj, 0);
 }
 
 rb_encoding *
@@ -5275,7 +5399,7 @@ rb_enc_get(VALUE obj)
         return rb_to_encoding(obj);
     if (!rb_respond_to(obj, rb_intern("encoding")))
         return NULL;
-    VALUE e = rb_funcall(obj, rb_intern("encoding"), 0);
+    VALUE e = BCALLC("encoding", obj, 0);
     return NIL_P(e) ? NULL : rb_to_encoding(e);
 }
 
@@ -5295,7 +5419,7 @@ rb_enc_set_index(VALUE obj, int idx)
 static VALUE
 enc_find_body(VALUE name)
 {
-    return rb_funcall(rb_cEncoding, rb_intern("find"), 1, name);
+    return BCALLS("find", rb_cEncoding, 1, name);
 }
 
 rb_encoding *
@@ -5325,10 +5449,10 @@ rb_enc_from_index(int idx)
         return NULL;
     if (encodings[idx])
         return encodings[idx];
-    VALUE enc = rb_ary_entry(rb_funcall(rb_cEncoding, rb_intern("list"), 0), idx);
+    VALUE enc = rb_ary_entry(BCALLS("list", rb_cEncoding, 0), idx);
     if (NIL_P(enc))
         return NULL;
-    VALUE name = rb_funcall(enc, rb_intern("name"), 0);
+    VALUE name = BCALL(rb_cEncoding, "name", enc, 0);
     return enc_register(StringValueCStr(name));
 }
 
@@ -5337,15 +5461,28 @@ rb_enc_from_encoding(rb_encoding *enc)
 {
     if (!enc)
         return Qnil;
-    return enc_find_body(rb_str_new_cstr(enc->name));
+    int idx = enc->ruby_encoding_index;
+    if (idx >= 0 && idx < 256 && enc_objs[idx])
+        return enc_objs[idx];
+    VALUE obj = enc_find_body(rb_str_new_cstr(enc->name));
+    if (idx >= 0 && idx < 256 && encodings[idx] == enc)
+        enc_obj_remember(idx, obj);
+    return obj;
 }
 
 rb_encoding *
 rb_to_encoding(VALUE enc)
 {
+    for (int i = 0; i < n_encodings; i++) {
+        int idx = enc_registered[i];
+        if (enc_objs[idx] && enc_objs[idx] == enc)
+            return encodings[idx];
+    }
     if (!RTEST(rb_obj_is_kind_of(enc, rb_cEncoding)))
         enc = enc_find_body(rb_String(enc));
-    return enc_of_name(rb_funcall(enc, rb_intern("name"), 0));
+    rb_encoding *e = enc_of_name(BCALL(rb_cEncoding, "name", enc, 0));
+    enc_obj_remember(e->ruby_encoding_index, enc);
+    return e;
 }
 
 int
@@ -5474,7 +5611,7 @@ static VALUE
 conv_body(VALUE p)
 {
     struct conv_args *a = (struct conv_args *)p;
-    return rb_funcall(a->str, rb_intern("encode"), 2, a->to, a->from);
+    return BCALL(rb_cString, "encode", a->str, 2, a->to, a->from);
 }
 
 VALUE
@@ -5534,9 +5671,9 @@ rb_str_encode(VALUE str, VALUE to, int ecflags, VALUE ecopts)
         rb_hash_aset(opts, ID2SYM(rb_intern("xml")), ID2SYM(rb_intern("attr")));
     VALUE r;
     if (RHASH_SIZE(opts) == 0)
-        r = rb_funcall(str, rb_intern("encode"), 1, to);
+        r = BCALL(rb_cString, "encode", str, 1, to);
     else
-        r = rb_funcallv_kw(str, rb_intern("encode"), 2, (VALUE[]){to, opts}, RB_PASS_KEYWORDS);
+        r = BCALLK(rb_cString, "encode", str, 2, ((VALUE[]){to, opts}), MR_UNDEF, RB_PASS_KEYWORDS);
     /* A new String even when nothing changed. */
     return r == str ? rb_str_dup(str) : r;
 }
@@ -5552,7 +5689,7 @@ rb_enc_asciicompat(rb_encoding *enc)
     int idx = enc->ruby_encoding_index;
     if (idx >= 0 && idx < 256 && enc_asciicompat_cache[idx])
         return enc_asciicompat_cache[idx] == 1;
-    int r = RTEST(rb_funcall(rb_enc_from_encoding(enc), rb_intern("ascii_compatible?"), 0));
+    int r = RTEST(BCALL(rb_cEncoding, "ascii_compatible?", rb_enc_from_encoding(enc), 0));
     if (idx >= 0 && idx < 256)
         enc_asciicompat_cache[idx] = r ? 1 : 2;
     return r;
@@ -5563,7 +5700,7 @@ rb_enc_str_asciionly_p(VALUE str)
 {
     if (HAVE_API(str_coderange) && RB_TYPE_P(str, T_STRING))
         return rb_enc_str_coderange(str) == ENC_CODERANGE_7BIT;
-    return RTEST(rb_funcall(str, rb_intern("ascii_only?"), 0));
+    return RTEST(BCALL(rb_cString, "ascii_only?", str, 0));
 }
 
 VALUE
@@ -5639,7 +5776,7 @@ rb_thread_current(void)
 {
     if (HAVE_API(thread_current))
         return check(api->thread_current(ctx()));
-    return rb_funcall(rb_cThread, rb_intern("current"), 0);
+    return BCALLS("current", rb_cThread, 0);
 }
 
 /* `Thread#[]` / `#[]=`: fiber-local, as CRuby's are. The read skips the
@@ -5654,19 +5791,19 @@ rb_thread_local_aref(VALUE thread, ID key)
         capi_cur = saved;
         return check(r);
     }
-    return rb_funcall(thread, rb_intern("[]"), 1, ID2SYM(key));
+    return BCALL(rb_cThread, "[]", thread, 1, ID2SYM(key));
 }
 
 VALUE
 rb_thread_local_aset(VALUE thread, ID key, VALUE val)
 {
-    return rb_funcall(thread, rb_intern("[]="), 2, ID2SYM(key), val);
+    return BCALL(rb_cThread, "[]=", thread, 2, ID2SYM(key), val);
 }
 
 void
 rb_thread_schedule(void)
 {
-    rb_funcall(rb_cThread, rb_intern("pass"), 0);
+    BCALLS("pass", rb_cThread, 0);
 }
 
 /* ---------------------------------------------------------------------
@@ -5827,8 +5964,7 @@ rb_undef_alloc_func(VALUE klass)
 static VALUE
 builtin_alloc(VALUE klass)
 {
-    VALUE allocate = rb_funcall(rb_cClass, rb_intern("instance_method"), 1, ID2SYM(rb_intern("allocate")));
-    return rb_funcall(allocate, rb_intern("bind_call"), 1, klass);
+    return BCALL(rb_cClass, "allocate", klass, 0);
 }
 
 static rb_alloc_func_t alloc_func_lookup(VALUE klass);
@@ -6220,7 +6356,7 @@ rb_check_inheritable(VALUE super)
     if (!RB_TYPE_P(super, T_CLASS))
         rb_raise(rb_eTypeError, "superclass must be an instance of Class (given an instance of %" PRIsVALUE ")",
                  rb_obj_class(super));
-    if (RTEST(rb_funcall(super, rb_intern("singleton_class?"), 0)))
+    if (RTEST(BCALL(rb_cModule, "singleton_class?", super, 0)))
         rb_raise(rb_eTypeError, "can't make subclass of singleton class");
     if (super == rb_cClass)
         rb_raise(rb_eTypeError, "can't make subclass of Class");
@@ -6231,13 +6367,13 @@ rb_class_new(VALUE super)
 {
     Check_Type(super, T_CLASS);
     rb_check_inheritable(super);
-    return rb_funcall(rb_cClass, rb_intern("new"), 1, super);
+    return BCALLS("new", rb_cClass, 1, super);
 }
 
 VALUE
 rb_module_new(void)
 {
-    return rb_funcall(rb_cModule, rb_intern("new"), 0);
+    return BCALLS("new", rb_cModule, 0);
 }
 
 VALUE
@@ -6341,8 +6477,8 @@ block_proc_new(rb_block_call_func_t func, VALUE arg, VALUE block)
     b->arg = arg;
     b->block = block;
     VALUE obj = check(api->native_new(ctx(), M(block_class), b, &block_ops));
-    VALUE m = rb_funcall(obj, rb_intern("method"), 1, ID2SYM(rb_intern("call")));
-    return rb_funcall(m, rb_intern("to_proc"), 0);
+    VALUE m = BCALL(rb_cObject, "method", obj, 1, ID2SYM(rb_intern("call")));
+    return BCALL(rb_cMethod, "to_proc", m, 0);
 }
 
 /* The current block as a Proc, or nil. */
@@ -6443,7 +6579,7 @@ rb_catch(const char *tag, rb_block_call_func_t func, VALUE data)
 void
 rb_throw_obj(VALUE tag, VALUE val)
 {
-    rb_funcall(rb_mKernel, rb_intern("throw"), 2, tag, val);
+    BCALLS("throw", rb_mKernel, 2, tag, val);
     rb_bug("rb_throw_obj: throw returned");
 }
 
@@ -6547,13 +6683,13 @@ rb_struct_define_under(VALUE outer, const char *name, ...)
 VALUE
 rb_struct_s_members(VALUE klass)
 {
-    return rb_funcall(klass, rb_intern("members"), 0);
+    return BCALLS("members", klass, 0);
 }
 
 VALUE
 rb_struct_members(VALUE st)
 {
-    return rb_funcall(st, rb_intern("members"), 0);
+    return BCALL(rb_cStruct, "members", st, 0);
 }
 
 VALUE
@@ -6588,14 +6724,14 @@ rb_struct_initialize(VALUE self, VALUE values)
     }
     /* struct.c fills a Data positionally, as Struct#initialize would,
      * and freezes it: Data#initialize takes the members by keyword. */
-    VALUE members = rb_funcall(rb_obj_class(self), rb_intern("members"), 0);
+    VALUE members = BCALLS("members", rb_obj_class(self), 0);
     long n = RARRAY_LEN(members), argc = RARRAY_LEN(values);
     if (argc > n)
         rb_raise(rb_eArgError, "struct size differs");
     VALUE kw = rb_hash_new();
     for (long i = 0; i < n; i++)
         rb_hash_aset(kw, RARRAY_AREF(members, i), i < argc ? RARRAY_AREF(values, i) : Qnil);
-    rb_funcallv_kw(self, rb_intern("initialize"), 1, &kw, RB_PASS_KEYWORDS);
+    BCALLK(rb_cStruct, "initialize", self, 1, &kw, MR_UNDEF, RB_PASS_KEYWORDS);
     rb_obj_freeze(self);
     return Qnil;
 }
@@ -6603,13 +6739,13 @@ rb_struct_initialize(VALUE self, VALUE values)
 VALUE
 rb_struct_aref(VALUE st, VALUE idx)
 {
-    return rb_funcall(st, rb_intern("[]"), 1, idx);
+    return BCALL(rb_cStruct, "[]", st, 1, idx);
 }
 
 VALUE
 rb_struct_aset(VALUE st, VALUE idx, VALUE val)
 {
-    return rb_funcall(st, rb_intern("[]="), 2, idx, val);
+    return BCALL(rb_cStruct, "[]=", st, 2, idx, val);
 }
 
 VALUE
@@ -6621,7 +6757,7 @@ rb_struct_getmember(VALUE st, ID id)
 VALUE
 rb_struct_size(VALUE st)
 {
-    return rb_funcall(st, rb_intern("size"), 0);
+    return BCALL(rb_cStruct, "size", st, 0);
 }
 
 /* ---- stage 4: what bcrypt, msgpack and json asked for ------------------ */
@@ -6667,17 +6803,17 @@ rb_big2dbl(VALUE big)
 VALUE
 rb_big2str(VALUE big, int base)
 {
-    return rb_funcall(big, rb_intern("to_s"), 1, INT2FIX(base));
+    return BCALL(rb_cInteger, "to_s", big, 1, INT2FIX(base));
 }
 
 VALUE
 rb_dbl2big(double d)
 {
-    return rb_funcall(rb_float_new(d), rb_intern("to_i"), 0);
+    return BCALL(rb_cFloat, "to_i", rb_float_new(d), 0);
 }
 
 #define BIG_BINOP(name, op) \
-    VALUE name(VALUE x, VALUE y) { return rb_funcall(x, rb_intern(op), 1, y); }
+    VALUE name(VALUE x, VALUE y) { return BCALL(rb_cInteger, op, x, 1, y); }
 BIG_BINOP(rb_big_cmp, "<=>")
 BIG_BINOP(rb_big_eq, "==")
 BIG_BINOP(rb_big_plus, "+")
@@ -6704,7 +6840,7 @@ rb_monoruby_integer_positive_p(VALUE i)
 {
     if (FIXNUM_P(i))
         return FIX2LONG(i) >= 0;
-    return !RTEST(rb_funcall(i, rb_intern("negative?"), 0));
+    return !RTEST(BCALL(rb_cInteger, "negative?", i, 0));
 }
 
 size_t
@@ -6717,8 +6853,8 @@ rb_absint_size(VALUE val, int *nlz_bits_ret)
             capi_unwind();
         bits = (long)b;
     } else {
-        VALUE abs = rb_funcall(val, rb_intern("abs"), 0);
-        bits = NUM2LONG(rb_funcall(abs, rb_intern("bit_length"), 0));
+        VALUE abs = BCALL(rb_cInteger, "abs", val, 0);
+        bits = NUM2LONG(BCALL(rb_cInteger, "bit_length", abs, 0));
     }
     size_t size = (size_t)((bits + 7) / 8);
     if (nlz_bits_ret)
@@ -6762,14 +6898,14 @@ rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t
         return sign;
     }
     int sign = FIXNUM_P(val) ? (FIX2LONG(val) > 0) - (FIX2LONG(val) < 0)
-                             : NUM2INT(rb_funcall(val, rb_intern("<=>"), 1, INT2FIX(0)));
-    VALUE abs = rb_funcall(val, rb_intern("abs"), 0);
-    VALUE limit = rb_funcall(INT2FIX(1), rb_intern("<<"), 1, SIZET2NUM(n * 8));
-    int cmp = NUM2INT(rb_funcall(abs, rb_intern("<=>"), 1, limit));
+                             : NUM2INT(BCALL(rb_cInteger, "<=>", val, 1, INT2FIX(0)));
+    VALUE abs = BCALL(rb_cInteger, "abs", val, 0);
+    VALUE limit = BCALL(rb_cInteger, "<<", INT2FIX(1), 1, SIZET2NUM(n * 8));
+    int cmp = NUM2INT(BCALL(rb_cInteger, "<=>", abs, 1, limit));
     int overflow = cmp > 0 || (cmp == 0 && !(sign < 0 && (flags & INTEGER_PACK_2COMP)));
     VALUE src = (flags & INTEGER_PACK_2COMP) ? val : abs;
-    VALUE mask = rb_funcall(limit, rb_intern("-"), 1, INT2FIX(1));
-    VALUE bytes = rb_funcall(rb_funcall(src, rb_intern("&"), 1, mask), rb_intern("digits"), 1, INT2FIX(256));
+    VALUE mask = BCALL(rb_cInteger, "-", limit, 1, INT2FIX(1));
+    VALUE bytes = BCALL(rb_cInteger, "digits", BCALL(rb_cInteger, "&", src, 1, mask), 1, INT2FIX(256));
     long have = RARRAY_LEN(bytes);
     unsigned char *out = (unsigned char *)words;
     for (size_t i = 0; i < n; i++) {
@@ -6785,12 +6921,12 @@ rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t
 int
 rb_absint_singlebit_p(VALUE val)
 {
-    VALUE abs = rb_funcall(val, rb_intern("abs"), 0);
-    if (!RTEST(rb_funcall(abs, rb_intern(">"), 1, INT2FIX(0))))
+    VALUE abs = BCALL(rb_cInteger, "abs", val, 0);
+    if (!RTEST(BCALL(rb_cInteger, ">", abs, 1, INT2FIX(0))))
         return 0;
-    VALUE below = rb_funcall(abs, rb_intern("-"), 1, INT2FIX(1));
-    VALUE and = rb_funcall(abs, rb_intern("&"), 1, below);
-    return RTEST(rb_funcall(and, rb_intern("=="), 1, INT2FIX(0)));
+    VALUE below = BCALL(rb_cInteger, "-", abs, 1, INT2FIX(1));
+    VALUE and = BCALL(rb_cInteger, "&", abs, 1, below);
+    return RTEST(BCALL(rb_cInteger, "==", and, 1, INT2FIX(0)));
 }
 
 /* ---- Proc / IO -------------------------------------------------------- */
@@ -6798,13 +6934,13 @@ rb_absint_singlebit_p(VALUE val)
 int
 rb_proc_arity(VALUE proc)
 {
-    return NUM2INT(rb_funcall(proc, rb_intern("arity"), 0));
+    return NUM2INT(BCALL(rb_cProc, "arity", proc, 0));
 }
 
 VALUE
 rb_proc_lambda_p(VALUE proc)
 {
-    return rb_funcall(proc, rb_intern("lambda?"), 0);
+    return BCALL(rb_cProc, "lambda?", proc, 0);
 }
 
 VALUE
@@ -6816,7 +6952,7 @@ rb_io_write(VALUE io, VALUE str)
 VALUE
 rb_io_flush(VALUE io)
 {
-    return rb_funcall(io, rb_intern("flush"), 0);
+    return BCALL(rb_cIO, "flush", io, 0);
 }
 
 /* io.c's rb_io_puts / rb_io_print / rb_io_printf: written over `write`
@@ -6924,7 +7060,7 @@ rb_io_print(int argc, const VALUE *argv, VALUE out)
 VALUE
 rb_f_sprintf(int argc, const VALUE *argv)
 {
-    return rb_funcallv(rb_mKernel, rb_intern("format"), argc, argv);
+    return BCALLVS("format", rb_mKernel, argc, argv);
 }
 
 VALUE
@@ -6937,31 +7073,31 @@ rb_io_printf(int argc, const VALUE *argv, VALUE out)
 VALUE
 rb_io_gets(VALUE io)
 {
-    return rb_funcall(io, rb_intern("gets"), 0);
+    return BCALL(rb_cIO, "gets", io, 0);
 }
 
 VALUE
 rb_io_getbyte(VALUE io)
 {
-    return rb_funcall(io, rb_intern("getbyte"), 0);
+    return BCALL(rb_cIO, "getbyte", io, 0);
 }
 
 VALUE
 rb_io_close(VALUE io)
 {
-    return rb_funcall(io, rb_intern("close"), 0);
+    return BCALL(rb_cIO, "close", io, 0);
 }
 
 VALUE
 rb_io_eof(VALUE io)
 {
-    return rb_funcall(io, rb_intern("eof?"), 0);
+    return BCALL(rb_cIO, "eof?", io, 0);
 }
 
 VALUE
 rb_io_binmode(VALUE io)
 {
-    return rb_funcall(io, rb_intern("binmode"), 0);
+    return BCALL(rb_cIO, "binmode", io, 0);
 }
 
 VALUE
@@ -7539,8 +7675,8 @@ rb_econv_prepare_options(VALUE opthash, VALUE *opts, int ecflags)
     v = rb_hash_aref(opthash, ID2SYM(rb_intern("replace")));
     if (!NIL_P(v)) {
         StringValue(v);
-        if (!RTEST(rb_funcall(v, rb_intern("valid_encoding?"), 0))) {
-            VALUE dumped = rb_funcall(v, rb_intern("dump"), 0);
+        if (!RTEST(BCALL(rb_cString, "valid_encoding?", v, 0))) {
+            VALUE dumped = BCALL(rb_cString, "dump", v, 0);
             rb_raise(rb_eArgError, "replacement string is broken: %s as %s",
                      StringValueCStr(dumped), rb_enc_name(rb_enc_get(v)));
         }
@@ -7584,7 +7720,7 @@ rb_enc_warn(rb_encoding *enc, const char *fmt, ...)
 VALUE
 rb_str_replace(VALUE str, VALUE str2)
 {
-    return rb_funcall(str, rb_intern("replace"), 1, str2);
+    return BCALL(rb_cString, "replace", str, 1, str2);
 }
 
 /* CRuby's fstring table deduplicates; `String#-@` is monoruby's
@@ -7592,7 +7728,7 @@ rb_str_replace(VALUE str, VALUE str2)
 VALUE
 rb_str_to_interned_str(VALUE str)
 {
-    return rb_funcall(str, rb_intern("-@"), 0);
+    return BCALL(rb_cString, "-@", str, 0);
 }
 
 /* ---- encoding --------------------------------------------------------- */
@@ -7606,9 +7742,9 @@ rb_enc_str_coderange(VALUE str)
             capi_unwind();
         return cr == 1 ? ENC_CODERANGE_7BIT : cr == 2 ? ENC_CODERANGE_VALID : ENC_CODERANGE_BROKEN;
     }
-    if (!RTEST(rb_funcall(str, rb_intern("valid_encoding?"), 0)))
+    if (!RTEST(BCALL(rb_cString, "valid_encoding?", str, 0)))
         return ENC_CODERANGE_BROKEN;
-    if (RTEST(rb_funcall(str, rb_intern("ascii_only?"), 0)))
+    if (RTEST(BCALL(rb_cString, "ascii_only?", str, 0)))
         return ENC_CODERANGE_7BIT;
     return ENC_CODERANGE_VALID;
 }
@@ -7662,7 +7798,7 @@ rb_enc_compatible(VALUE str1, VALUE str2)
             return NULL;
         }
     }
-    VALUE e = rb_funcall(rb_cEncoding, rb_intern("compatible?"), 2, str1, str2);
+    VALUE e = BCALLS("compatible?", rb_cEncoding, 2, str1, str2);
     return NIL_P(e) ? NULL : rb_to_encoding(e);
 }
 
@@ -7801,7 +7937,7 @@ rb_enc_unicode_p(rb_encoding *enc)
 int
 rb_enc_dummy_p(rb_encoding *enc)
 {
-    return enc && RTEST(rb_funcall(rb_enc_from_encoding(enc), rb_intern("dummy?"), 0));
+    return enc && RTEST(BCALL(rb_cEncoding, "dummy?", rb_enc_from_encoding(enc), 0));
 }
 
 void
@@ -8031,7 +8167,7 @@ ruby_qsort(void *base, const size_t nel, const size_t size,
 char *
 ruby_getcwd(void)
 {
-    VALUE cwd = rb_funcall(rb_path2class("Dir"), rb_intern("pwd"), 0);
+    VALUE cwd = BCALLS("pwd", rb_path2class("Dir"), 0);
     return ruby_strdup(StringValueCStr(cwd));
 }
 
@@ -8220,14 +8356,18 @@ check_time(VALUE t)
 VALUE
 rb_time_new(time_t sec, long usec)
 {
-    return rb_funcall(rb_cTime, rb_intern("at"), 3, TIMET2NUM(sec), LONG2NUM(usec),
+    if (HAVE_API(time_new) && usec > -1000000000L && usec < 1000000000L)
+        return check(api->time_new(ctx(), (int64_t)sec, (int64_t)usec * 1000));
+    return BCALLS("at", rb_cTime, 3, TIMET2NUM(sec), LONG2NUM(usec),
                       ID2SYM(rb_intern("microsecond")));
 }
 
 VALUE
 rb_time_nano_new(time_t sec, long nsec)
 {
-    return rb_funcall(rb_cTime, rb_intern("at"), 3, TIMET2NUM(sec), LONG2NUM(nsec),
+    if (HAVE_API(time_new))
+        return check(api->time_new(ctx(), (int64_t)sec, (int64_t)nsec));
+    return BCALLS("at", rb_cTime, 3, TIMET2NUM(sec), LONG2NUM(nsec),
                       ID2SYM(rb_intern("nanosecond")));
 }
 
@@ -8240,9 +8380,9 @@ rb_time_timespec_new(const struct timespec *ts, int offset)
     if (offset == INT_MAX)
         return t;
     if (offset == INT_MAX - 1)
-        return rb_funcall(t, rb_intern("utc"), 0);
+        return BCALL(rb_cTime, "utc", t, 0);
     if (-86400 < offset && offset < 86400)
-        return rb_funcall(t, rb_intern("localtime"), 1, INT2FIX(offset));
+        return BCALL(rb_cTime, "localtime", t, 1, INT2FIX(offset));
     rb_raise(rb_eArgError, "utc_offset out of range");
 }
 
@@ -8251,10 +8391,10 @@ rb_time_timespec_new(const struct timespec *ts, int offset)
 VALUE
 rb_time_num_new(VALUE timev, VALUE off)
 {
-    VALUE t = rb_funcall(rb_cTime, rb_intern("at"), 1, timev);
+    VALUE t = BCALLS("at", rb_cTime, 1, timev);
     if (NIL_P(off) || off == Qundef)
         return t;
-    return rb_funcall(t, rb_intern("localtime"), 1, off);
+    return BCALL(rb_cTime, "localtime", t, 1, off);
 }
 
 static struct timespec
@@ -8286,20 +8426,20 @@ num_to_timespec(VALUE num, int interval)
             nsec = 1000000000L - nsec;
             f -= 1;
         }
-        ts.tv_sec = NUM2TIMET(rb_funcall(rb_float_new(f), rb_intern("to_i"), 0));
+        ts.tv_sec = NUM2TIMET(BCALL(rb_cFloat, "to_i", rb_float_new(f), 0));
         ts.tv_nsec = nsec;
         return ts;
     }
     else if (RB_INTEGER_TYPE_P(num) || RTEST(rb_obj_is_kind_of(num, rb_cRational))) {
-        if (interval && RTEST(rb_funcall(num, rb_intern("<"), 1, INT2FIX(0))))
+        if (interval && RTEST(BCALLC("<", num, 1, INT2FIX(0))))
             rb_raise(rb_eArgError, "%s must not be negative", tstr);
-        t = rb_funcall(rb_cTime, rb_intern("at"), 1, num);
+        t = BCALLS("at", rb_cTime, 1, num);
     }
     else {
         rb_raise(rb_eTypeError, "can't convert %" PRIsVALUE " into %s", rb_obj_class(num), tstr);
     }
-    ts.tv_sec = NUM2TIMET(rb_funcall(t, rb_intern("to_i"), 0));
-    ts.tv_nsec = NUM2LONG(rb_funcall(t, rb_intern("nsec"), 0));
+    ts.tv_sec = NUM2TIMET(BCALL(rb_cTime, "to_i", t, 0));
+    ts.tv_nsec = NUM2LONG(BCALL(rb_cTime, "nsec", t, 0));
     return ts;
 }
 
@@ -8339,7 +8479,7 @@ rb_time_interval(VALUE num)
 VALUE
 rb_time_utc_offset(VALUE time)
 {
-    return rb_funcall(check_time(time), rb_intern("utc_offset"), 0);
+    return BCALL(rb_cTime, "utc_offset", check_time(time), 0);
 }
 
 /* Weak: strptime's ruby_time.c carries a definition of its own, which
@@ -8368,7 +8508,7 @@ rb_reg_ptr(VALUE re)
 VALUE
 rb_reg_source(VALUE re)
 {
-    return rb_funcall(re, rb_intern("source"), 0);
+    return BCALL(rb_cRegexp, "source", re, 0);
 }
 
 regex_t *
@@ -8394,7 +8534,7 @@ rb_reg_onig_match(VALUE re, VALUE str,
           default: {
             OnigUChar err[ONIG_MAX_ERROR_MESSAGE_LEN] = "";
             onig_error_code_to_str(err, result);
-            rb_raise(rb_eRegexpError, "%s: %s", (const char *)err, RSTRING_PTR(rb_funcall(re, rb_intern("source"), 0)));
+            rb_raise(rb_eRegexpError, "%s: %s", (const char *)err, RSTRING_PTR(BCALL(rb_cRegexp, "source", re, 0)));
           }
         }
     }
@@ -8439,13 +8579,13 @@ rb_memsearch(const void *x0, long m, const void *y0, long n, rb_encoding *enc)
 VALUE
 rb_reg_regcomp(VALUE str)
 {
-    return rb_funcall(rb_cRegexp, rb_intern("new"), 1, str);
+    return BCALLS("new", rb_cRegexp, 1, str);
 }
 
 VALUE
 rb_reg_new_str(VALUE src, int options)
 {
-    return rb_funcall(rb_cRegexp, rb_intern("new"), 2, src, INT2FIX(options));
+    return BCALLS("new", rb_cRegexp, 2, src, INT2FIX(options));
 }
 
 VALUE
@@ -8457,13 +8597,13 @@ rb_reg_new(const char *src, long len, int options)
 VALUE
 rb_reg_quote(VALUE str)
 {
-    return rb_funcall(rb_cRegexp, rb_intern("escape"), 1, str);
+    return BCALLS("escape", rb_cRegexp, 1, str);
 }
 
 VALUE
 rb_reg_match(VALUE re, VALUE str)
 {
-    return rb_funcall(re, rb_intern("=~"), 1, str);
+    return BCALL(rb_cRegexp, "=~", re, 1, str);
 }
 
 VALUE
@@ -8471,7 +8611,9 @@ rb_reg_nth_match(int n, VALUE md)
 {
     if (NIL_P(md))
         return Qnil;
-    return rb_funcall(md, rb_intern("[]"), 1, INT2FIX(n));
+    if (HAVE_API(match_nth))
+        return check(api->match_nth(ctx(), M(md), n));
+    return BCALL(rb_cMatch, "[]", md, 1, INT2FIX(n));
 }
 
 VALUE
@@ -8485,7 +8627,7 @@ rb_reg_match_pre(VALUE md)
 {
     if (NIL_P(md))
         return Qnil;
-    return rb_funcall(md, rb_intern("pre_match"), 0);
+    return BCALL(rb_cMatch, "pre_match", md, 0);
 }
 
 VALUE
@@ -8493,13 +8635,13 @@ rb_reg_match_post(VALUE md)
 {
     if (NIL_P(md))
         return Qnil;
-    return rb_funcall(md, rb_intern("post_match"), 0);
+    return BCALL(rb_cMatch, "post_match", md, 0);
 }
 
 int
 rb_reg_options(VALUE re)
 {
-    return (int)NUM2INT(rb_funcall(re, rb_intern("options"), 0));
+    return (int)NUM2INT(BCALL(rb_cRegexp, "options", re, 0));
 }
 
 void
@@ -8519,7 +8661,7 @@ rb_long2int(long n)
 void
 rb_deprecate_constant(VALUE mod, const char *name)
 {
-    rb_funcall(mod, rb_intern("deprecate_constant"), 1, ID2SYM(rb_intern(name)));
+    BCALL(rb_cModule, "deprecate_constant", mod, 1, ID2SYM(rb_intern(name)));
 }
 
 /* ---- characters (encoding.h) ------------------------------------------ */
@@ -8527,7 +8669,7 @@ rb_deprecate_constant(VALUE mod, const char *name)
 VALUE
 rb_enc_uint_chr(unsigned int code, rb_encoding *enc)
 {
-    return rb_funcall(UINT2NUM(code), rb_intern("chr"), 1, rb_enc_from_encoding(enc));
+    return BCALL(rb_cInteger, "chr", UINT2NUM(code), 1, rb_enc_from_encoding(enc));
 }
 
 int
@@ -8739,37 +8881,37 @@ mutex_class(void)
 VALUE
 rb_mutex_new(void)
 {
-    return rb_funcall(mutex_class(), rb_intern("new"), 0);
+    return BCALLS("new", mutex_class(), 0);
 }
 
 VALUE
 rb_mutex_locked_p(VALUE mutex)
 {
-    return rb_funcall(mutex, rb_intern("locked?"), 0);
+    return BCALL(mutex_class(), "locked?", mutex, 0);
 }
 
 VALUE
 rb_mutex_trylock(VALUE mutex)
 {
-    return rb_funcall(mutex, rb_intern("try_lock"), 0);
+    return BCALL(mutex_class(), "try_lock", mutex, 0);
 }
 
 VALUE
 rb_mutex_lock(VALUE mutex)
 {
-    return rb_funcall(mutex, rb_intern("lock"), 0);
+    return BCALL(mutex_class(), "lock", mutex, 0);
 }
 
 VALUE
 rb_mutex_unlock(VALUE mutex)
 {
-    return rb_funcall(mutex, rb_intern("unlock"), 0);
+    return BCALL(mutex_class(), "unlock", mutex, 0);
 }
 
 VALUE
 rb_mutex_sleep(VALUE mutex, VALUE timeout)
 {
-    return rb_funcall(mutex, rb_intern("sleep"), 1, timeout);
+    return BCALL(mutex_class(), "sleep", mutex, 1, timeout);
 }
 
 VALUE
@@ -8783,7 +8925,7 @@ VALUE
 rb_file_open_str(VALUE fname, const char *modestr)
 {
     FilePathValue(fname);
-    return rb_funcall(rb_cFile, rb_intern("open"), 2, fname, rb_str_new_cstr(modestr));
+    return BCALLS("open", rb_cFile, 2, fname, rb_str_new_cstr(modestr));
 }
 
 VALUE
@@ -8841,11 +8983,24 @@ struct rb_econv_t {
     rb_econv_result_t last;
 };
 
+/* Encoding::Converter, looked up once. */
+static VALUE
+econv_class(void)
+{
+    static VALUE klass;
+    if (!klass) {
+        klass = rb_path2class("Encoding::Converter");
+        rb_gc_register_address(&klass);
+    }
+    return klass;
+}
+
 static VALUE
 econv_new_body(VALUE argp)
 {
     VALUE *a = (VALUE *)argp;
-    return rb_funcallv_kw(rb_path2class("Encoding::Converter"), rb_intern("new"), 3, a, RB_PASS_KEYWORDS);
+    VALUE klass = econv_class();
+    return BCALLK(klass, "new", klass, 3, a, MR_UNDEF, RB_PASS_KEYWORDS);
 }
 
 rb_econv_t *
@@ -8915,7 +9070,7 @@ rb_econv_convert(rb_econv_t *ec, const unsigned char **sp, const unsigned char *
     if (flags & ECONV_AFTER_OUTPUT)
         rb_hash_aset(opts, ID2SYM(rb_intern("after_output")), Qtrue);
     VALUE args[5] = {src, dst, Qnil, LONG2NUM(de - *dp), opts};
-    VALUE r = rb_funcallv_kw(ec->conv, rb_intern("primitive_convert"), 5, args, RB_PASS_KEYWORDS);
+    VALUE r = BCALLK(econv_class(), "primitive_convert", ec->conv, 5, args, MR_UNDEF, RB_PASS_KEYWORDS);
     long out = RSTRING_LEN(dst);
     if (out > de - *dp)
         out = de - *dp;
@@ -8935,9 +9090,9 @@ rb_econv_convert(rb_econv_t *ec, const unsigned char **sp, const unsigned char *
 VALUE
 rb_econv_str_convert(rb_econv_t *ec, VALUE src, int flags)
 {
-    VALUE r = rb_funcall(ec->conv, rb_intern("convert"), 1, src);
+    VALUE r = BCALL(econv_class(), "convert", ec->conv, 1, src);
     if (!(flags & ECONV_PARTIAL_INPUT))
-        rb_str_buf_append(r, rb_funcall(ec->conv, rb_intern("finish"), 0));
+        rb_str_buf_append(r, BCALL(econv_class(), "finish", ec->conv, 0));
     ec->last = econv_finished;
     return r;
 }
@@ -8947,7 +9102,7 @@ rb_econv_check_error(rb_econv_t *ec)
 {
     if (ec->last == econv_invalid_byte_sequence || ec->last == econv_undefined_conversion ||
         ec->last == econv_incomplete_input) {
-        VALUE err = rb_funcall(ec->conv, rb_intern("last_error"), 0);
+        VALUE err = BCALL(econv_class(), "last_error", ec->conv, 0);
         if (!NIL_P(err))
             rb_exc_raise(err);
     }
@@ -8962,7 +9117,7 @@ conv_opts_body(VALUE argp)
 {
     struct conv_opts_args *a = (struct conv_opts_args *)argp;
     VALUE args[3] = {a->to, a->from, a->kw};
-    return rb_funcallv_kw(a->str, rb_intern("encode"), 3, args, RB_PASS_KEYWORDS);
+    return BCALLK(rb_cString, "encode", a->str, 3, args, MR_UNDEF, RB_PASS_KEYWORDS);
 }
 
 VALUE
@@ -9437,7 +9592,7 @@ rb_io_get_write_io(VALUE io)
 VALUE
 rb_io_ascii8bit_binmode(VALUE io)
 {
-    rb_funcall(io, rb_intern("binmode"), 0);
+    BCALL(rb_cIO, "binmode", io, 0);
     return io;
 }
 
@@ -9445,7 +9600,7 @@ VALUE
 rb_io_fdopen(int fd, int flags, const char *path)
 {
     (void)path;
-    return rb_funcall(rb_cIO, rb_intern("new"), 2, INT2FIX(fd), INT2FIX(flags));
+    return BCALLS("new", rb_cIO, 2, INT2FIX(fd), INT2FIX(flags));
 }
 
 /* io.c's: a fiber scheduler answers for itself (nil, false or the
@@ -9458,8 +9613,8 @@ rb_io_wait(VALUE io, VALUE events, VALUE timeout)
     if (!NIL_P(scheduler))
         return rb_fiber_scheduler_io_wait(scheduler, io, events, timeout);
     if (NIL_P(timeout) && rb_obj_respond_to(io, rb_intern("timeout"), 0))
-        timeout = rb_funcall(io, rb_intern("timeout"), 0);
-    VALUE r = rb_funcall(io, rb_intern("wait"), 2, events, timeout);
+        timeout = BCALL(rb_cIO, "timeout", io, 0);
+    VALUE r = BCALL(rb_cIO, "wait", io, 2, events, timeout);
     if (NIL_P(r) || r == Qfalse)
         return Qfalse;
     if (FIXNUM_P(r))
@@ -9973,7 +10128,7 @@ VALUE
 rb_fiber_scheduler_get(void)
 {
     VALUE fiber = rb_const_get(rb_cObject, rb_intern("Fiber"));
-    return rb_funcall(fiber, rb_intern("scheduler"), 0);
+    return BCALLS("scheduler", fiber, 0);
 }
 
 VALUE
@@ -9983,7 +10138,7 @@ rb_fiber_scheduler_current(void)
     if (NIL_P(s))
         return Qnil;
     VALUE fiber = rb_const_get(rb_cObject, rb_intern("Fiber"));
-    if (RTEST(rb_funcall(fiber, rb_intern("blocking?"), 0)))
+    if (RTEST(BCALLS("blocking?", fiber, 0)))
         return Qnil;
     return s;
 }
@@ -10021,7 +10176,7 @@ rb_attr(VALUE klass, ID id, int need_reader, int need_writer, int honour_visibil
 VALUE
 rb_str_drop_bytes(VALUE str, long len)
 {
-    rb_funcall(str, rb_intern("bytesplice"), 3, LONG2NUM(0), LONG2NUM(len), rb_str_new(NULL, 0));
+    BCALL(rb_cString, "bytesplice", str, 3, LONG2NUM(0), LONG2NUM(len), rb_str_new(NULL, 0));
     return str;
 }
 
@@ -10127,13 +10282,13 @@ rb_class_get_superclass(VALUE klass)
 VALUE
 rb_class_attached_object(VALUE klass)
 {
-    return rb_funcall(klass, rb_intern("attached_object"), 0);
+    return BCALL(rb_cClass, "attached_object", klass, 0);
 }
 
 VALUE
 rb_class_subclasses(VALUE klass)
 {
-    return rb_funcall(klass, rb_intern("subclasses"), 0);
+    return BCALL(rb_cClass, "subclasses", klass, 0);
 }
 
 /* The permanent name, or nil for an anonymous class or module. */
@@ -10146,67 +10301,67 @@ rb_class_path_cached(VALUE mod)
 VALUE
 rb_class_instance_methods(int argc, const VALUE *argv, VALUE mod)
 {
-    return rb_funcallv(mod, rb_intern("instance_methods"), argc, argv);
+    return BCALLV(rb_cModule, "instance_methods", mod, argc, argv);
 }
 
 VALUE
 rb_class_public_instance_methods(int argc, const VALUE *argv, VALUE mod)
 {
-    return rb_funcallv(mod, rb_intern("public_instance_methods"), argc, argv);
+    return BCALLV(rb_cModule, "public_instance_methods", mod, argc, argv);
 }
 
 VALUE
 rb_class_protected_instance_methods(int argc, const VALUE *argv, VALUE mod)
 {
-    return rb_funcallv(mod, rb_intern("protected_instance_methods"), argc, argv);
+    return BCALLV(rb_cModule, "protected_instance_methods", mod, argc, argv);
 }
 
 VALUE
 rb_class_private_instance_methods(int argc, const VALUE *argv, VALUE mod)
 {
-    return rb_funcallv(mod, rb_intern("private_instance_methods"), argc, argv);
+    return BCALLV(rb_cModule, "private_instance_methods", mod, argc, argv);
 }
 
 VALUE
 rb_obj_singleton_methods(int argc, const VALUE *argv, VALUE obj)
 {
-    return rb_funcallv(obj, rb_intern("singleton_methods"), argc, argv);
+    return BCALLV(rb_cObject, "singleton_methods", obj, argc, argv);
 }
 
 VALUE
 rb_mod_ancestors(VALUE mod)
 {
-    return rb_funcall(mod, rb_intern("ancestors"), 0);
+    return BCALL(rb_cModule, "ancestors", mod, 0);
 }
 
 VALUE
 rb_mod_include_p(VALUE child, VALUE parent)
 {
-    return rb_funcall(child, rb_intern("include?"), 1, parent);
+    return BCALL(rb_cModule, "include?", child, 1, parent);
 }
 
 VALUE
 rb_mod_included_modules(VALUE mod)
 {
-    return rb_funcall(mod, rb_intern("included_modules"), 0);
+    return BCALL(rb_cModule, "included_modules", mod, 0);
 }
 
 VALUE
 rb_mod_constants(int argc, const VALUE *argv, VALUE mod)
 {
-    return rb_funcallv(mod, rb_intern("constants"), argc, argv);
+    return BCALLV(rb_cModule, "constants", mod, argc, argv);
 }
 
 VALUE
 rb_mod_class_variables(int argc, const VALUE *argv, VALUE mod)
 {
-    return rb_funcallv(mod, rb_intern("class_variables"), argc, argv);
+    return BCALLV(rb_cModule, "class_variables", mod, argc, argv);
 }
 
 VALUE
 rb_mod_remove_const(VALUE space, VALUE name)
 {
-    return rb_funcall(space, rb_intern("remove_const"), 1, name);
+    return BCALL(rb_cModule, "remove_const", space, 1, name);
 }
 
 VALUE
@@ -10218,7 +10373,7 @@ rb_const_remove(VALUE space, ID name)
 VALUE
 rb_mod_remove_cvar(VALUE mod, VALUE name)
 {
-    return rb_funcall(mod, rb_intern("remove_class_variable"), 1, name);
+    return BCALL(rb_cModule, "remove_class_variable", mod, 1, name);
 }
 
 /* CRuby's rb_const_get_from / rb_const_defined_from: `space` and its
@@ -10234,7 +10389,7 @@ const_owner_from(VALUE space, ID name)
         VALUE mod = rb_ary_entry(ancestors, i);
         if (mod == rb_cObject && space != rb_cObject)
             break;
-        if (RTEST(rb_funcall(mod, rb_intern("const_defined?"), 2, sym, Qfalse)))
+        if (RTEST(BCALL(rb_cModule, "const_defined?", mod, 2, sym, Qfalse)))
             return mod;
     }
     return Qundef;
@@ -10246,7 +10401,7 @@ rb_const_get_from(VALUE space, ID name)
     VALUE owner = const_owner_from(space, name);
     if (owner == Qundef)
         return rb_funcall(space, rb_intern("const_missing"), 1, ID2SYM(name));
-    return rb_funcall(owner, rb_intern("const_get"), 2, ID2SYM(name), Qfalse);
+    return BCALL(rb_cModule, "const_get", owner, 2, ID2SYM(name), Qfalse);
 }
 
 int
@@ -10258,7 +10413,7 @@ rb_const_defined_from(VALUE space, ID name)
 VALUE
 rb_obj_remove_instance_variable(VALUE obj, VALUE name)
 {
-    return rb_funcall(obj, rb_intern("remove_instance_variable"), 1, name);
+    return BCALL(rb_cObject, "remove_instance_variable", obj, 1, name);
 }
 
 /* CRuby frees the ivar table of an object that keeps its instance
@@ -10285,9 +10440,9 @@ int
 rb_method_boundp(VALUE klass, ID id, int ex)
 {
     VALUE sym = ID2SYM(id);
-    int pub = RTEST(rb_funcall(klass, rb_intern("public_method_defined?"), 1, sym));
-    int prot = !pub && RTEST(rb_funcall(klass, rb_intern("protected_method_defined?"), 1, sym));
-    int priv = !pub && !prot && RTEST(rb_funcall(klass, rb_intern("private_method_defined?"), 1, sym));
+    int pub = RTEST(BCALL(rb_cModule, "public_method_defined?", klass, 1, sym));
+    int prot = !pub && RTEST(BCALL(rb_cModule, "protected_method_defined?", klass, 1, sym));
+    int priv = !pub && !prot && RTEST(BCALL(rb_cModule, "private_method_defined?", klass, 1, sym));
     if (!pub && !prot && !priv)
         return 0;
     if (ex & ~2) {
@@ -10302,26 +10457,26 @@ rb_method_boundp(VALUE klass, ID id, int ex)
 VALUE
 rb_obj_method(VALUE recv, VALUE mid)
 {
-    return rb_funcall(recv, rb_intern("method"), 1, mid);
+    return BCALL(rb_cObject, "method", recv, 1, mid);
 }
 
 int
 rb_obj_method_arity(VALUE obj, ID mid)
 {
-    return NUM2INT(rb_funcall(rb_obj_method(obj, ID2SYM(mid)), rb_intern("arity"), 0));
+    return NUM2INT(BCALL(rb_cMethod, "arity", rb_obj_method(obj, ID2SYM(mid)), 0));
 }
 
 int
 rb_mod_method_arity(VALUE mod, ID mid)
 {
-    VALUE m = rb_funcall(mod, rb_intern("instance_method"), 1, ID2SYM(mid));
-    return NUM2INT(rb_funcall(m, rb_intern("arity"), 0));
+    VALUE m = BCALL(rb_cModule, "instance_method", mod, 1, ID2SYM(mid));
+    return NUM2INT(BCALL(rb_cUnboundMethod, "arity", m, 0));
 }
 
 VALUE
 rb_cvar_defined(VALUE klass, ID id)
 {
-    return RTEST(rb_funcall(klass, rb_intern("class_variable_defined?"), 1, ID2SYM(id))) ? Qtrue
+    return RTEST(BCALL(rb_cModule, "class_variable_defined?", klass, 1, ID2SYM(id))) ? Qtrue
                                                                                         : Qfalse;
 }
 
@@ -10334,7 +10489,7 @@ rb_define_class_variable(VALUE klass, const char *name, VALUE val)
 VALUE
 rb_f_global_variables(void)
 {
-    return rb_funcall(rb_mKernel, rb_intern("global_variables"), 0);
+    return BCALLS("global_variables", rb_mKernel, 0);
 }
 
 /* ---------------------------------------------------------------------
@@ -10356,7 +10511,7 @@ static VALUE
 identity_hash_new(void)
 {
     VALUE h = rb_hash_new();
-    rb_funcall(h, rb_intern("compare_by_identity"), 0);
+    BCALL(rb_cHash, "compare_by_identity", h, 0);
     return h;
 }
 
@@ -10551,7 +10706,7 @@ category_enabled(rb_warning_category_t category)
     if (NIL_P(sym))
         return 0;
     VALUE warning = rb_const_get(rb_cObject, rb_intern("Warning"));
-    return RTEST(rb_funcall(warning, rb_intern("[]"), 1, sym));
+    return RTEST(BCALLS("[]", warning, 1, sym));
 }
 
 /* `Warning.warn(message, category: cat)`, as CRuby's rb_warn_category. */
@@ -10641,7 +10796,7 @@ rb_sys_warning(const char *fmt, ...)
 VALUE
 rb_make_backtrace(void)
 {
-    return rb_funcall(rb_mKernel, rb_intern("caller"), 1, INT2FIX(0));
+    return BCALLS("caller", rb_mKernel, 1, INT2FIX(0));
 }
 
 void
@@ -10673,7 +10828,7 @@ rb_set_end_proc(void (*func)(VALUE arg), VALUE arg)
 {
     VALUE data = rb_ary_new_from_args(2, LONG2NUM((long)(intptr_t)func), arg);
     VALUE proc = rb_proc_new(end_proc_call, data);
-    rb_funcall_with_block(rb_mKernel, rb_intern("at_exit"), 0, NULL, proc);
+    BCALLK(rb_mKernel, "at_exit", rb_mKernel, 0, NULL, M(proc), 0);
 }
 
 /* ---------------------------------------------------------------------
@@ -10690,10 +10845,10 @@ rb_arithmetic_sequence_extract(VALUE obj, rb_arithmetic_sequence_components_t *c
             api->gc_pin(ctx(), M(arith_seq));
     }
     if (!NIL_P(arith_seq) && RTEST(rb_obj_is_kind_of(obj, arith_seq))) {
-        component->begin = rb_funcall(obj, rb_intern("begin"), 0);
-        component->end = rb_funcall(obj, rb_intern("end"), 0);
-        component->step = rb_funcall(obj, rb_intern("step"), 0);
-        component->exclude_end = RTEST(rb_funcall(obj, rb_intern("exclude_end?"), 0));
+        component->begin = BCALLC("begin", obj, 0);
+        component->end = BCALLC("end", obj, 0);
+        component->step = BCALLC("step", obj, 0);
+        component->exclude_end = RTEST(BCALLC("exclude_end?", obj, 0));
         return 1;
     }
     if (rb_range_values(obj, &component->begin, &component->end, &component->exclude_end)) {
@@ -10807,7 +10962,7 @@ rb_str_update(VALUE str, long beg, long len, VALUE val)
     long slen = str_char_len(str);
     if (slen < beg || (beg < 0 && beg + slen < 0))
         rb_raise(rb_eIndexError, "index %ld out of string", beg);
-    rb_funcall(str, rb_intern("[]="), 3, LONG2NUM(beg), LONG2NUM(len), val);
+    BCALL(rb_cString, "[]=", str, 3, LONG2NUM(beg), LONG2NUM(len), val);
 }
 
 VALUE
@@ -10885,17 +11040,17 @@ rb_str_ellipsize(VALUE str, long len)
 VALUE
 rb_str_scrub(VALUE str, VALUE repl)
 {
-    if (RTEST(rb_funcall(str, rb_intern("valid_encoding?"), 0)))
+    if (RTEST(BCALL(rb_cString, "valid_encoding?", str, 0)))
         return Qnil;
     if (NIL_P(repl))
-        return rb_funcall(str, rb_intern("scrub"), 0);
-    return rb_funcall(str, rb_intern("scrub"), 1, repl);
+        return BCALL(rb_cString, "scrub", str, 0);
+    return BCALL(rb_cString, "scrub", str, 1, repl);
 }
 
 VALUE
 rb_str_succ(VALUE orig)
 {
-    return rb_funcall(orig, rb_intern("succ"), 0);
+    return BCALL(rb_cString, "succ", orig, 0);
 }
 
 VALUE
@@ -10910,7 +11065,7 @@ VALUE
 rb_interned_str(const char *ptr, long len)
 {
     VALUE s = has_nonascii(ptr, len) ? rb_str_new(ptr, len) : rb_usascii_str_new(ptr, len);
-    return rb_funcall(s, rb_intern("-@"), 0);
+    return BCALL(rb_cString, "-@", s, 0);
 }
 
 VALUE
@@ -11023,7 +11178,7 @@ rb_ary_rotate(VALUE ary, long cnt)
     long len = RARRAY_LEN(ary);
     if (cnt == 0 || len <= 1 || cnt % len == 0)
         return Qnil;
-    rb_funcall(ary, rb_intern("rotate!"), 1, LONG2NUM(cnt));
+    BCALL(rb_cArray, "rotate!", ary, 1, LONG2NUM(cnt));
     return ary;
 }
 
@@ -11032,19 +11187,19 @@ rb_ary_cmp(VALUE ary1, VALUE ary2)
 {
     if (NIL_P(rb_check_array_type(ary2)))
         return Qnil;
-    return rb_funcall(ary1, rb_intern("<=>"), 1, ary2);
+    return BCALL(rb_cArray, "<=>", ary1, 1, ary2);
 }
 
 VALUE
 rb_ary_replace(VALUE copy, VALUE orig)
 {
-    return rb_funcall(copy, rb_intern("replace"), 1, orig);
+    return BCALL(rb_cArray, "replace", copy, 1, orig);
 }
 
 VALUE
 rb_ary_rassoc(VALUE ary, VALUE value)
 {
-    return rb_funcall(ary, rb_intern("rassoc"), 1, value);
+    return BCALL(rb_cArray, "rassoc", ary, 1, value);
 }
 
 /* Array#each itself: yields to the calling method's block, or answers
@@ -11052,7 +11207,7 @@ rb_ary_rassoc(VALUE ary, VALUE value)
 VALUE
 rb_ary_each(VALUE ary)
 {
-    return rb_funcall_passing_block(ary, rb_intern("each"), 0, NULL);
+    return BCALLK(rb_cArray, "each", ary, 0, NULL, frame()->block, 0);
 }
 
 /* Hash */
@@ -11067,7 +11222,7 @@ rb_hash_bulk_insert(long argc, const VALUE *argv, VALUE hash)
 VALUE
 rb_hash_delete_if(VALUE hash)
 {
-    return rb_funcall_passing_block(hash, rb_intern("delete_if"), 0, NULL);
+    return BCALLK(rb_cHash, "delete_if", hash, 0, NULL, frame()->block, 0);
 }
 
 struct hash_update_by_arg {
@@ -11079,7 +11234,7 @@ static int
 hash_update_by_i(VALUE key, VALUE value, VALUE data)
 {
     struct hash_update_by_arg *a = (struct hash_update_by_arg *)data;
-    if (a->func && RTEST(rb_funcall(a->hash, rb_intern("key?"), 1, key)))
+    if (a->func && RTEST(BCALL(rb_cHash, "key?", a->hash, 1, key)))
         value = (*a->func)(key, rb_hash_aref(a->hash, key), value);
     rb_hash_aset(a->hash, key, value);
     return ST_CONTINUE;
@@ -11113,31 +11268,31 @@ rb_set_new_capa(size_t capa)
 bool
 rb_set_lookup(VALUE set, VALUE element)
 {
-    return RTEST(rb_funcall(set, rb_intern("include?"), 1, element));
+    return RTEST(BCALL(rb_cSet, "include?", set, 1, element));
 }
 
 bool
 rb_set_add(VALUE set, VALUE element)
 {
-    return !NIL_P(rb_funcall(set, rb_intern("add?"), 1, element));
+    return !NIL_P(BCALL(rb_cSet, "add?", set, 1, element));
 }
 
 VALUE
 rb_set_clear(VALUE set)
 {
-    return rb_funcall(set, rb_intern("clear"), 0);
+    return BCALL(rb_cSet, "clear", set, 0);
 }
 
 bool
 rb_set_delete(VALUE set, VALUE element)
 {
-    return !NIL_P(rb_funcall(set, rb_intern("delete?"), 1, element));
+    return !NIL_P(BCALL(rb_cSet, "delete?", set, 1, element));
 }
 
 size_t
 rb_set_size(VALUE set)
 {
-    return NUM2SIZET(rb_funcall(set, rb_intern("size"), 0));
+    return NUM2SIZET(BCALL(rb_cSet, "size", set, 0));
 }
 
 /* Each element of a snapshot, until `func` answers ST_STOP; ST_DELETE
@@ -11145,14 +11300,14 @@ rb_set_size(VALUE set)
 void
 rb_set_foreach(VALUE set, int (*func)(VALUE element, VALUE arg), VALUE arg)
 {
-    VALUE elems = rb_funcall(set, rb_intern("to_a"), 0);
+    VALUE elems = BCALL(rb_cSet, "to_a", set, 0);
     for (long i = 0; i < RARRAY_LEN(elems); i++) {
         VALUE e = RARRAY_AREF(elems, i);
         int st = (*func)(e, arg);
         if (st == ST_STOP)
             break;
         if (st == ST_DELETE)
-            rb_funcall(set, rb_intern("delete"), 1, e);
+            BCALL(rb_cSet, "delete", set, 1, e);
     }
 }
 
@@ -11290,7 +11445,7 @@ rb_fix2ushort(VALUE num)
 VALUE
 rb_fix2str(VALUE val, int base)
 {
-    return rb_funcall(val, rb_intern("to_s"), 1, INT2FIX(base));
+    return BCALL(rb_cInteger, "to_s", val, 1, INT2FIX(base));
 }
 
 VALUE
@@ -11325,13 +11480,13 @@ rb_check_to_float(VALUE val)
 int
 rb_big_sign(VALUE num)
 {
-    return !RTEST(rb_funcall(num, rb_intern("negative?"), 0));
+    return !RTEST(BCALL(rb_cInteger, "negative?", num, 0));
 }
 
 int
 rb_bigzero_p(VALUE x)
 {
-    return RTEST(rb_funcall(x, rb_intern("zero?"), 0));
+    return RTEST(BCALL(rb_cInteger, "zero?", x, 0));
 }
 
 VALUE
@@ -11344,19 +11499,19 @@ rb_big_clone(VALUE num)
 VALUE
 rb_big_eql(VALUE x, VALUE y)
 {
-    return RTEST(rb_funcall(x, rb_intern("eql?"), 1, y)) ? Qtrue : Qfalse;
+    return RTEST(BCALL(rb_cInteger, "eql?", x, 1, y)) ? Qtrue : Qfalse;
 }
 
 VALUE
 rb_big_idiv(VALUE x, VALUE y)
 {
-    return rb_funcall(x, rb_intern("div"), 1, y);
+    return BCALL(rb_cInteger, "div", x, 1, y);
 }
 
 VALUE
 rb_big_divmod(VALUE x, VALUE y)
 {
-    return rb_funcall(x, rb_intern("divmod"), 1, y);
+    return BCALL(rb_cInteger, "divmod", x, 1, y);
 }
 
 /* bignum.c's absint_numwords_generic: words of `word_numbits` bits the
@@ -11364,8 +11519,8 @@ rb_big_divmod(VALUE x, VALUE y)
 size_t
 rb_absint_numwords(VALUE val, size_t word_numbits, size_t *nlz_bits_ret)
 {
-    VALUE abs = rb_funcall(rb_to_int(val), rb_intern("abs"), 0);
-    size_t bits = NUM2SIZET(rb_funcall(abs, rb_intern("bit_length"), 0));
+    VALUE abs = BCALL(rb_cInteger, "abs", rb_to_int(val), 0);
+    size_t bits = NUM2SIZET(BCALL(rb_cInteger, "bit_length", abs, 0));
     size_t words = (bits + word_numbits - 1) / word_numbits;
     if (nlz_bits_ret)
         *nlz_bits_ret = words * word_numbits - bits;
@@ -11417,15 +11572,15 @@ rb_integer_unpack(const void *words, size_t numwords, size_t wordsize, size_t na
     if (flags & INTEGER_PACK_2COMP) {
         int top = n > 0 && (hex[0] >= '8');
         if ((flags & INTEGER_PACK_NEGATIVE) || top) {
-            VALUE limit = rb_funcall(INT2FIX(1), rb_intern("<<"), 1, SIZET2NUM(numwords * wordsize * 8));
-            if ((flags & INTEGER_PACK_NEGATIVE) && RTEST(rb_funcall(v, rb_intern("zero?"), 0)))
-                v = rb_funcall(limit, rb_intern("-@"), 0);
+            VALUE limit = BCALL(rb_cInteger, "<<", INT2FIX(1), 1, SIZET2NUM(numwords * wordsize * 8));
+            if ((flags & INTEGER_PACK_NEGATIVE) && RTEST(BCALL(rb_cInteger, "zero?", v, 0)))
+                v = BCALL(rb_cInteger, "-@", limit, 0);
             else if (top)
-                v = rb_funcall(v, rb_intern("-"), 1, limit);
+                v = BCALL(rb_cInteger, "-", v, 1, limit);
         }
     }
     else if (flags & INTEGER_PACK_NEGATIVE)
-        v = rb_funcall(v, rb_intern("-@"), 0);
+        v = BCALL(rb_cInteger, "-@", v, 0);
     return v;
 }
 
@@ -11446,13 +11601,13 @@ rb_big_unpack(unsigned long *buf, long num_longs)
 VALUE
 rb_flt_rationalize(VALUE flt)
 {
-    return rb_funcall(flt, rb_intern("rationalize"), 0);
+    return BCALL(rb_cFloat, "rationalize", flt, 0);
 }
 
 VALUE
 rb_flt_rationalize_with_prec(VALUE flt, VALUE prec)
 {
-    return rb_funcall(flt, rb_intern("rationalize"), 1, prec);
+    return BCALL(rb_cFloat, "rationalize", flt, 1, prec);
 }
 
 /* Complex */
@@ -11460,7 +11615,7 @@ rb_flt_rationalize_with_prec(VALUE flt, VALUE prec)
 VALUE
 rb_complex_raw(VALUE real, VALUE imag)
 {
-    return rb_funcall(rb_cComplex, rb_intern("rect"), 2, real, imag);
+    return BCALLS("rect", rb_cComplex, 2, real, imag);
 }
 
 VALUE
@@ -11472,7 +11627,7 @@ rb_dbl_complex_new(double real, double imag)
 VALUE
 rb_complex_new_polar(VALUE abs, VALUE arg)
 {
-    return rb_funcall(rb_cComplex, rb_intern("polar"), 2, abs, arg);
+    return BCALLS("polar", rb_cComplex, 2, abs, arg);
 }
 
 VALUE
@@ -11482,9 +11637,9 @@ rb_complex_polar(VALUE abs, VALUE arg)
 }
 
 #define COMPLEX_UNARY(name, meth)                       \
-    VALUE name(VALUE z) { return rb_funcall(z, rb_intern(meth), 0); }
+    VALUE name(VALUE z) { return BCALL(rb_cComplex, meth, z, 0); }
 #define COMPLEX_BINARY(name, meth)                      \
-    VALUE name(VALUE x, VALUE y) { return rb_funcall(x, rb_intern(meth), 1, y); }
+    VALUE name(VALUE x, VALUE y) { return BCALL(rb_cComplex, meth, x, 1, y); }
 COMPLEX_UNARY(rb_complex_real, "real")
 COMPLEX_UNARY(rb_complex_imag, "imaginary")
 COMPLEX_UNARY(rb_complex_abs, "abs")
@@ -11586,7 +11741,7 @@ symname_type(VALUE str)
         if (c >= 'A' && c <= 'Z')
             type = IDS_CONST;
         else if (c >= 0x80 &&
-                 RTEST(rb_funcall(str, rb_intern("match?"), 1, rb_reg_new("\\A[[:upper:]]", 13, 0))))
+                 RTEST(BCALL(rb_cString, "match?", str, 1, rb_reg_new("\\A[[:upper:]]", 13, 0))))
             type = IDS_CONST;
         else if (ident_char(c))
             type = IDS_LOCAL;
@@ -11658,7 +11813,7 @@ rb_name_error(ID id, const char *fmt, ...)
     va_start(ap, fmt);
     VALUE msg = rb_vsprintf(fmt, ap);
     va_end(ap);
-    rb_exc_raise(rb_funcall(rb_eNameError, rb_intern("new"), 2, msg, ID2SYM(id)));
+    rb_exc_raise(BCALLS("new", rb_eNameError, 2, msg, ID2SYM(id)));
 }
 
 void
@@ -11668,7 +11823,7 @@ rb_name_error_str(VALUE str, const char *fmt, ...)
     va_start(ap, fmt);
     VALUE msg = rb_vsprintf(fmt, ap);
     va_end(ap);
-    rb_exc_raise(rb_funcall(rb_eNameError, rb_intern("new"), 2, msg, str));
+    rb_exc_raise(BCALLS("new", rb_eNameError, 2, msg, str));
 }
 
 /* Whether a Symbol can spell the name without quotes. */
@@ -11695,7 +11850,7 @@ rb_symname_p(const char *name)
 VALUE
 rb_sym_all_symbols(void)
 {
-    return rb_funcall(rb_cSymbol, rb_intern("all_symbols"), 0);
+    return BCALLS("all_symbols", rb_cSymbol, 0);
 }
 
 /* ---------------------------------------------------------------------
@@ -11721,19 +11876,19 @@ args_with_head(VALUE head, int argc, const VALUE *argv)
 VALUE
 rb_proc_call_kw(VALUE proc, VALUE args, int kw_splat)
 {
-    return rb_funcallv_kw(proc, rb_intern("call"), (int)RARRAY_LEN(args), RARRAY_CONST_PTR(args), kw_splat);
+    return BCALLK(rb_cProc, "call", proc, (int)RARRAY_LEN(args), RARRAY_CONST_PTR(args), MR_UNDEF, kw_splat);
 }
 
 VALUE
 rb_proc_call_with_block_kw(VALUE proc, int argc, const VALUE *argv, VALUE passed_proc, int kw_splat)
 {
-    return rb_funcall_with_block_kw(proc, rb_intern("call"), argc, argv, passed_proc, kw_splat);
+    return BCALLK(rb_cProc, "call", proc, argc, argv, PROC_BLOCK(passed_proc), kw_splat);
 }
 
 VALUE
 rb_method_call_with_block_kw(int argc, const VALUE *argv, VALUE method, VALUE passed_proc, int kw_splat)
 {
-    return rb_funcall_with_block_kw(method, rb_intern("call"), argc, argv, passed_proc, kw_splat);
+    return BCALLK(rb_cMethod, "call", method, argc, argv, PROC_BLOCK(passed_proc), kw_splat);
 }
 
 VALUE
@@ -11761,7 +11916,7 @@ rb_yield_values_kw(int argc, const VALUE *argv, int kw_splat)
 {
     if (kw_splat == RB_NO_KEYWORDS)
         return rb_yield_values2(argc, argv);
-    return rb_funcallv_kw(rb_block_proc(), rb_intern("call"), argc, argv, kw_splat);
+    return BCALLK(rb_cProc, "call", rb_block_proc(), argc, argv, MR_UNDEF, kw_splat);
 }
 
 VALUE
@@ -11780,7 +11935,7 @@ rb_yield_block(RB_BLOCK_CALL_FUNC_ARGLIST(yielded_arg, callback_arg))
 {
     (void)yielded_arg;
     (void)callback_arg;
-    return rb_funcall_with_block(rb_block_proc(), rb_intern("call"), argc, argv, blockarg);
+    return BCALLK(rb_cProc, "call", rb_block_proc(), argc, argv, PROC_BLOCK(blockarg), 0);
 }
 
 VALUE
@@ -11797,7 +11952,7 @@ rb_eval_cmd_kw(VALUE cmd, VALUE arg, int kw_splat)
 {
     if (!RB_TYPE_P(cmd, T_STRING))
         return rb_funcallv_kw(cmd, rb_intern("call"), (int)RARRAY_LEN(arg), RARRAY_CONST_PTR(arg), kw_splat);
-    return rb_funcall(rb_mKernel, rb_intern("eval"), 1, cmd);
+    return BCALLS("eval", rb_mKernel, 1, cmd);
 }
 
 /* Whether `klass#mid` is still the interpreter's own definition. The
@@ -11807,11 +11962,11 @@ rb_eval_cmd_kw(VALUE cmd, VALUE arg, int kw_splat)
 int
 rb_method_basic_definition_p(VALUE klass, ID mid)
 {
-    if (!RTEST(rb_funcall(klass, rb_intern("method_defined?"), 1, ID2SYM(mid))) &&
-        !RTEST(rb_funcall(klass, rb_intern("private_method_defined?"), 1, ID2SYM(mid))))
+    if (!RTEST(BCALL(rb_cModule, "method_defined?", klass, 1, ID2SYM(mid))) &&
+        !RTEST(BCALL(rb_cModule, "private_method_defined?", klass, 1, ID2SYM(mid))))
         return 0;
-    VALUE m = rb_funcall(klass, rb_intern("instance_method"), 1, ID2SYM(mid));
-    return NIL_P(rb_funcall(m, rb_intern("source_location"), 0));
+    VALUE m = BCALL(rb_cModule, "instance_method", klass, 1, ID2SYM(mid));
+    return NIL_P(BCALL(rb_cUnboundMethod, "source_location", m, 0));
 }
 
 /* --- Fiber ------------------------------------------------------------ */
@@ -11827,10 +11982,10 @@ fiber_new(rb_block_call_func_t func, VALUE obj, VALUE storage)
 {
     VALUE blk = block_proc_new(func, obj, Qnil);
     if (storage == Qundef || storage == Qtrue)
-        return rb_funcall_with_block(fiber_class(), rb_intern("new"), 0, NULL, blk);
+        return BCALLK(fiber_class(), "new", fiber_class(), 0, NULL, M(blk), 0);
     VALUE kw = rb_hash_new();
     rb_hash_aset(kw, ID2SYM(rb_intern("storage")), storage);
-    return rb_funcall_with_block_kw(fiber_class(), rb_intern("new"), 1, &kw, blk, RB_PASS_KEYWORDS);
+    return BCALLK(fiber_class(), "new", fiber_class(), 1, &kw, M(blk), RB_PASS_KEYWORDS);
 }
 
 VALUE
@@ -11848,19 +12003,19 @@ rb_fiber_new_storage(rb_block_call_func_t func, VALUE obj, VALUE storage)
 VALUE
 rb_fiber_current(void)
 {
-    return rb_funcall(fiber_class(), rb_intern("current"), 0);
+    return BCALLS("current", fiber_class(), 0);
 }
 
 VALUE
 rb_fiber_alive_p(VALUE fiber)
 {
-    return rb_funcall(fiber, rb_intern("alive?"), 0);
+    return BCALL(fiber_class(), "alive?", fiber, 0);
 }
 
 VALUE
 rb_fiber_resume_kw(VALUE fiber, int argc, const VALUE *argv, int kw_splat)
 {
-    return rb_funcallv_kw(fiber, rb_intern("resume"), argc, argv, kw_splat);
+    return BCALLK(fiber_class(), "resume", fiber, argc, argv, MR_UNDEF, kw_splat);
 }
 
 VALUE
@@ -11872,7 +12027,7 @@ rb_fiber_resume(VALUE fiber, int argc, const VALUE *argv)
 VALUE
 rb_fiber_yield_kw(int argc, const VALUE *argv, int kw_splat)
 {
-    return rb_funcallv_kw(fiber_class(), rb_intern("yield"), argc, argv, kw_splat);
+    return BCALLK(fiber_class(), "yield", fiber_class(), argc, argv, MR_UNDEF, kw_splat);
 }
 
 VALUE
@@ -11884,7 +12039,7 @@ rb_fiber_yield(int argc, const VALUE *argv)
 VALUE
 rb_fiber_transfer_kw(VALUE fiber, int argc, const VALUE *argv, int kw_splat)
 {
-    return rb_funcallv_kw(fiber, rb_intern("transfer"), argc, argv, kw_splat);
+    return BCALLK(fiber_class(), "transfer", fiber, argc, argv, MR_UNDEF, kw_splat);
 }
 
 VALUE
@@ -11896,7 +12051,7 @@ rb_fiber_transfer(VALUE fiber, int argc, const VALUE *argv)
 VALUE
 rb_fiber_raise(VALUE fiber, int argc, const VALUE *argv)
 {
-    return rb_funcallv(fiber, rb_intern("raise"), argc, argv);
+    return BCALLV(fiber_class(), "raise", fiber, argc, argv);
 }
 
 /* --- Thread ----------------------------------------------------------- */
@@ -11917,32 +12072,32 @@ rb_thread_create(VALUE (*fn)(void *), void *arg)
 {
     VALUE data = rb_ary_new_from_args(2, ptr2num((const void *)(uintptr_t)fn), ptr2num(arg));
     VALUE blk = block_proc_new(thread_start, data, Qnil);
-    return rb_funcall_with_block(rb_cThread, rb_intern("new"), 0, NULL, blk);
+    return BCALLK(rb_cThread, "new", rb_cThread, 0, NULL, M(blk), 0);
 }
 
 VALUE
 rb_thread_main(void)
 {
-    return rb_funcall(rb_cThread, rb_intern("main"), 0);
+    return BCALLS("main", rb_cThread, 0);
 }
 
 int
 rb_thread_alone(void)
 {
-    return RARRAY_LEN(rb_funcall(rb_cThread, rb_intern("list"), 0)) == 1;
+    return RARRAY_LEN(BCALLS("list", rb_cThread, 0)) == 1;
 }
 
 VALUE
 rb_thread_wakeup(VALUE thread)
 {
-    return rb_funcall(thread, rb_intern("wakeup"), 0);
+    return BCALL(rb_cThread, "wakeup", thread, 0);
 }
 
 /* As rb_thread_wakeup, but nil for a dead thread instead of ThreadError. */
 VALUE
 rb_thread_wakeup_alive(VALUE thread)
 {
-    if (!RTEST(rb_funcall(thread, rb_intern("alive?"), 0)))
+    if (!RTEST(BCALL(rb_cThread, "alive?", thread, 0)))
         return Qnil;
     return rb_thread_wakeup(thread);
 }
@@ -11950,31 +12105,31 @@ rb_thread_wakeup_alive(VALUE thread)
 VALUE
 rb_thread_run(VALUE thread)
 {
-    return rb_funcall(thread, rb_intern("run"), 0);
+    return BCALL(rb_cThread, "run", thread, 0);
 }
 
 VALUE
 rb_thread_kill(VALUE thread)
 {
-    return rb_funcall(thread, rb_intern("kill"), 0);
+    return BCALL(rb_cThread, "kill", thread, 0);
 }
 
 VALUE
 rb_thread_stop(void)
 {
-    return rb_funcall(rb_cThread, rb_intern("stop"), 0);
+    return BCALLS("stop", rb_cThread, 0);
 }
 
 void
 rb_thread_sleep(int sec)
 {
-    rb_funcall(rb_mKernel, rb_intern("sleep"), 1, INT2FIX(sec));
+    BCALLS("sleep", rb_mKernel, 1, INT2FIX(sec));
 }
 
 void
 rb_thread_sleep_forever(void)
 {
-    rb_funcall(rb_mKernel, rb_intern("sleep"), 0);
+    BCALLS("sleep", rb_mKernel, 0);
 }
 
 void
@@ -11987,13 +12142,13 @@ void
 rb_thread_wait_for(struct timeval time)
 {
     double sec = (double)time.tv_sec + (double)time.tv_usec / 1e6;
-    rb_funcall(rb_mKernel, rb_intern("sleep"), 1, DBL2NUM(sec));
+    BCALLS("sleep", rb_mKernel, 1, DBL2NUM(sec));
 }
 
 int
 rb_thread_interrupted(VALUE thread)
 {
-    return RTEST(rb_funcall(thread, rb_intern("pending_interrupt?"), 0));
+    return RTEST(BCALL(rb_cThread, "pending_interrupt?", thread, 0));
 }
 
 /* No thread of monoruby's blocks inside the layer on a descriptor it
@@ -12054,7 +12209,7 @@ rb_make_exception(int argc, const VALUE *argv)
 VALUE
 rb_syserr_new_str(int n, VALUE arg)
 {
-    return rb_funcall(rb_eSystemCallError, rb_intern("new"), 2, arg, INT2FIX(n));
+    return BCALLS("new", rb_eSystemCallError, 2, arg, INT2FIX(n));
 }
 
 VALUE
@@ -12065,7 +12220,7 @@ rb_syserr_new_path_in(const char *func_name, int n, VALUE path)
     if (n == 0)
         rb_bug("rb_sys_fail_path_in(%s, %s) - errno == 0", func_name ? func_name : "(null)",
                NIL_P(path) ? "" : RSTRING_PTR(path));
-    return rb_funcall(rb_eSystemCallError, rb_intern("new"), 3, path, INT2FIX(n),
+    return BCALLS("new", rb_eSystemCallError, 3, path, INT2FIX(n),
                       rb_str_new_cstr(func_name ? func_name : "(null)"));
 }
 
@@ -12089,7 +12244,7 @@ frozen_error_new(VALUE mesg, VALUE recv)
     VALUE kw = rb_hash_new();
     rb_hash_aset(kw, ID2SYM(rb_intern("receiver")), recv);
     VALUE args[2] = {mesg, kw};
-    return rb_funcallv_kw(rb_eFrozenError, rb_intern("new"), 2, args, RB_PASS_KEYWORDS);
+    return BCALLK(rb_eFrozenError, "new", rb_eFrozenError, 2, args, MR_UNDEF, RB_PASS_KEYWORDS);
 }
 
 void
@@ -12170,32 +12325,32 @@ rb_interrupt(void)
 void
 rb_exit(int status)
 {
-    rb_funcall(rb_mKernel, rb_intern("exit"), 1, INT2FIX(status));
+    BCALLS("exit", rb_mKernel, 1, INT2FIX(status));
     UNREACHABLE;
 }
 
 VALUE
 rb_f_exit(int argc, const VALUE *argv)
 {
-    return rb_funcallv(rb_mKernel, rb_intern("exit"), argc, argv);
+    return BCALLVS("exit", rb_mKernel, argc, argv);
 }
 
 VALUE
 rb_f_abort(int argc, const VALUE *argv)
 {
-    return rb_funcallv(rb_mKernel, rb_intern("abort"), argc, argv);
+    return BCALLVS("abort", rb_mKernel, argc, argv);
 }
 
 VALUE
 rb_f_exec(int argc, const VALUE *argv)
 {
-    return rb_funcallv(rb_mKernel, rb_intern("exec"), argc, argv);
+    return BCALLVS("exec", rb_mKernel, argc, argv);
 }
 
 VALUE
 rb_f_kill(int argc, const VALUE *argv)
 {
-    return rb_funcallv(rb_mProcess, rb_intern("kill"), argc, argv);
+    return BCALLVS("kill", rb_mProcess, argc, argv);
 }
 
 /* --- IO --------------------------------------------------------------- */
@@ -12203,38 +12358,38 @@ rb_f_kill(int argc, const VALUE *argv)
 VALUE
 rb_io_closed_p(VALUE io)
 {
-    return rb_funcall(io, rb_intern("closed?"), 0);
+    return BCALL(rb_cIO, "closed?", io, 0);
 }
 
 VALUE
 rb_io_path(VALUE io)
 {
-    VALUE p = rb_funcall(io, rb_intern("path"), 0);
+    VALUE p = BCALL(rb_cIO, "path", io, 0);
     return NIL_P(p) ? p : rb_obj_dup(p);
 }
 
 VALUE
 rb_io_timeout(VALUE io)
 {
-    return rb_funcall(io, rb_intern("timeout"), 0);
+    return BCALL(rb_cIO, "timeout", io, 0);
 }
 
 VALUE
 rb_io_set_timeout(VALUE io, VALUE timeout)
 {
-    return rb_funcall(io, rb_intern("timeout="), 1, timeout);
+    return BCALL(rb_cIO, "timeout=", io, 1, timeout);
 }
 
 VALUE
 rb_io_ungetc(VALUE io, VALUE c)
 {
-    return rb_funcall(io, rb_intern("ungetc"), 1, c);
+    return BCALL(rb_cIO, "ungetc", io, 1, c);
 }
 
 VALUE
 rb_io_ungetbyte(VALUE io, VALUE b)
 {
-    return rb_funcall(io, rb_intern("ungetbyte"), 1, b);
+    return BCALL(rb_cIO, "ungetbyte", io, 1, b);
 }
 
 ssize_t
@@ -12266,11 +12421,11 @@ rb_io_open_descriptor(VALUE klass, int descriptor, int mode, VALUE path, VALUE t
         rb_hash_aset(kw, ID2SYM(rb_intern("path")), path);
     VALUE args[3] = {INT2FIX(descriptor), mstr, kw};
     VALUE io = rb_obj_alloc(klass);
-    rb_funcallv_kw(io, rb_intern("initialize"), 3, args, RB_PASS_KEYWORDS);
+    BCALLK(rb_cIO, "initialize", io, 3, args, MR_UNDEF, RB_PASS_KEYWORDS);
     if (!NIL_P(timeout) && timeout != Qundef)
         rb_io_set_timeout(io, timeout);
     if (mode & FMODE_SYNC)
-        rb_funcall(io, rb_intern("sync="), 1, Qtrue);
+        BCALL(rb_cIO, "sync=", io, 1, Qtrue);
     if (encoding) {
         VALUE ext = encoding->enc ? rb_enc_from_encoding(encoding->enc) : Qnil;
         VALUE in = encoding->enc2 ? rb_enc_from_encoding(encoding->enc2) : Qnil;
@@ -12278,9 +12433,9 @@ rb_io_open_descriptor(VALUE klass, int descriptor, int mode, VALUE path, VALUE t
             /* CRuby's rb_io_encoding: enc2 is the external one when both
              * are set, enc the internal one. */
             if (!NIL_P(in))
-                rb_funcall(io, rb_intern("set_encoding"), 2, in, ext);
+                BCALL(rb_cIO, "set_encoding", io, 2, in, ext);
             else
-                rb_funcall(io, rb_intern("set_encoding"), 1, ext);
+                BCALL(rb_cIO, "set_encoding", io, 1, ext);
         }
     }
     return io;
@@ -12361,7 +12516,7 @@ rb_fdopen(int fd, const char *modestr)
 size_t
 rb_gc_count(void)
 {
-    return NUM2SIZET(rb_funcall(rb_mGC, rb_intern("count"), 0));
+    return NUM2SIZET(BCALLS("count", rb_mGC, 0));
 }
 
 /* gc.c's: a Symbol answers that one counter, a Hash is filled. */
@@ -12369,8 +12524,8 @@ size_t
 rb_gc_stat(VALUE key)
 {
     if (SYMBOL_P(key))
-        return NUM2SIZET(rb_funcall(rb_mGC, rb_intern("stat"), 1, key));
-    rb_funcall(rb_mGC, rb_intern("stat"), 1, key);
+        return NUM2SIZET(BCALLS("stat", rb_mGC, 1, key));
+    BCALLS("stat", rb_mGC, 1, key);
     return 0;
 }
 
@@ -12379,7 +12534,7 @@ rb_gc_latest_gc_info(VALUE key)
 {
     if (!SYMBOL_P(key) && !RB_TYPE_P(key, T_HASH))
         rb_raise(rb_eTypeError, "non-hash or symbol given");
-    return rb_funcall(rb_mGC, rb_intern("latest_gc_info"), 1, key);
+    return BCALLS("latest_gc_info", rb_mGC, 1, key);
 }
 
 /* The collector is not told about memory outside its heap. */
@@ -12413,14 +12568,14 @@ VALUE
 rb_define_finalizer(VALUE obj, VALUE block)
 {
     VALUE os = rb_const_get(rb_cObject, rb_intern("ObjectSpace"));
-    return rb_funcall(os, rb_intern("define_finalizer"), 2, obj, block);
+    return BCALLS("define_finalizer", os, 2, obj, block);
 }
 
 VALUE
 rb_undefine_finalizer(VALUE obj)
 {
     VALUE os = rb_const_get(rb_cObject, rb_intern("ObjectSpace"));
-    return rb_funcall(os, rb_intern("undefine_finalizer"), 1, obj);
+    return BCALLS("undefine_finalizer", os, 1, obj);
 }
 
 /* --- Processes and files ---------------------------------------------- */
@@ -12428,13 +12583,13 @@ rb_undefine_finalizer(VALUE obj)
 static VALUE
 waitpid_call(VALUE args)
 {
-    return rb_funcallv(rb_mProcess, rb_intern("waitpid2"), 2, RARRAY_CONST_PTR(args));
+    return BCALLVS("waitpid2", rb_mProcess, 2, RARRAY_CONST_PTR(args));
 }
 
 static VALUE
 waitpid_rescue(VALUE errnop, VALUE exc)
 {
-    VALUE e = rb_funcall(exc, rb_intern("errno"), 0);
+    VALUE e = BCALL(rb_eSystemCallError, "errno", exc, 0);
     /* The class's Errno when the exception does not carry one. */
     if (NIL_P(e) && rb_const_defined_at(rb_obj_class(exc), rb_intern("Errno")))
         e = rb_const_get_at(rb_obj_class(exc), rb_intern("Errno"));
@@ -12460,7 +12615,7 @@ rb_waitpid(rb_pid_t pid, int *status, int flags)
     }
     if (status) {
         VALUE st = rb_ary_entry(r, 1);
-        *status = NUM2INT(rb_funcall(st, rb_intern("to_i"), 0));
+        *status = NUM2INT(BCALLC("to_i", st, 0));
     }
     return NUM2PIDT(rb_ary_entry(r, 0));
 }
@@ -12475,20 +12630,20 @@ rb_syswait(rb_pid_t pid)
 VALUE
 rb_detach_process(rb_pid_t pid)
 {
-    return rb_funcall(rb_mProcess, rb_intern("detach"), 1, PIDT2NUM(pid));
+    return BCALLS("detach", rb_mProcess, 1, PIDT2NUM(pid));
 }
 
 rb_pid_t
 rb_spawn(int argc, const VALUE *argv)
 {
-    return NUM2PIDT(rb_funcallv(rb_mProcess, rb_intern("spawn"), argc, argv));
+    return NUM2PIDT(BCALLVS("spawn", rb_mProcess, argc, argv));
 }
 
 VALUE
 rb_proc_times(VALUE obj)
 {
     (void)obj;
-    return rb_funcall(rb_mProcess, rb_intern("times"), 0);
+    return BCALLS("times", rb_mProcess, 0);
 }
 
 VALUE
@@ -12500,44 +12655,44 @@ rb_last_status_get(void)
 VALUE
 rb_file_expand_path(VALUE fname, VALUE dname)
 {
-    return rb_funcall(rb_cFile, rb_intern("expand_path"), 2, fname, dname);
+    return BCALLS("expand_path", rb_cFile, 2, fname, dname);
 }
 
 VALUE
 rb_file_absolute_path(VALUE fname, VALUE dname)
 {
-    return rb_funcall(rb_cFile, rb_intern("absolute_path"), 2, fname, dname);
+    return BCALLS("absolute_path", rb_cFile, 2, fname, dname);
 }
 
 VALUE
 rb_file_s_expand_path(int argc, const VALUE *argv)
 {
-    return rb_funcallv(rb_cFile, rb_intern("expand_path"), argc, argv);
+    return BCALLVS("expand_path", rb_cFile, argc, argv);
 }
 
 VALUE
 rb_file_s_absolute_path(int argc, const VALUE *argv)
 {
-    return rb_funcallv(rb_cFile, rb_intern("absolute_path"), argc, argv);
+    return BCALLVS("absolute_path", rb_cFile, argc, argv);
 }
 
 VALUE
 rb_file_dirname(VALUE fname)
 {
-    return rb_funcall(rb_cFile, rb_intern("dirname"), 1, fname);
+    return BCALLS("dirname", rb_cFile, 1, fname);
 }
 
 VALUE
 rb_file_directory_p(VALUE obj, VALUE fname)
 {
     (void)obj;
-    return rb_funcall(rb_cFile, rb_intern("directory?"), 1, fname);
+    return BCALLS("directory?", rb_cFile, 1, fname);
 }
 
 VALUE
 rb_file_size(VALUE file)
 {
-    return rb_funcall(file, rb_intern("size"), 0);
+    return BCALL(rb_cFile, "size", file, 0);
 }
 
 /* --- Odds and ends ---------------------------------------------------- */
@@ -12545,13 +12700,13 @@ rb_file_size(VALUE file)
 VALUE
 rb_ident_hash_new(void)
 {
-    return rb_funcall(rb_hash_new(), rb_intern("compare_by_identity"), 0);
+    return BCALL(rb_cHash, "compare_by_identity", rb_hash_new(), 0);
 }
 
 VALUE
 rb_gcd(VALUE x, VALUE y)
 {
-    return rb_funcall(x, rb_intern("gcd"), 1, y);
+    return BCALL(rb_cInteger, "gcd", x, 1, y);
 }
 
 VALUE
@@ -12564,7 +12719,7 @@ void
 ruby_setenv(const char *name, const char *value)
 {
     VALUE env = rb_const_get(rb_cObject, rb_intern("ENV"));
-    rb_funcall(env, rb_intern("[]="), 2, rb_str_new_cstr(name),
+    BCALLS("[]=", env, 2, rb_str_new_cstr(name),
                value ? rb_str_new_cstr(value) : Qnil);
 }
 
@@ -12583,7 +12738,7 @@ ruby_signal_name(int no)
     if (no < 0 || no >= 128)
         return NULL;
     if (!names[no]) {
-        VALUE s = rb_funcall(rb_const_get(rb_cObject, rb_intern("Signal")), rb_intern("signame"), 1,
+        VALUE s = BCALLS("signame", rb_const_get(rb_cObject, rb_intern("Signal")), 1,
                              INT2FIX(no));
         if (NIL_P(s))
             return NULL;
@@ -12597,7 +12752,7 @@ ruby_signal_name(int no)
 static VALUE
 caller_location(void)
 {
-    VALUE locs = rb_funcall(rb_mKernel, rb_intern("caller_locations"), 2, INT2FIX(1), INT2FIX(1));
+    VALUE locs = BCALLS("caller_locations", rb_mKernel, 2, INT2FIX(1), INT2FIX(1));
     return RARRAY_LEN(locs) > 0 ? RARRAY_AREF(locs, 0) : Qnil;
 }
 
@@ -12610,13 +12765,13 @@ source_location(int *line)
 {
     *line = 0;
     if (init_frame && frame()->owner == init_frame)
-        return rb_funcall(rb_mKernel, rb_intern("__loading_extension"), 0);
+        return BCALLS("__loading_extension", rb_mKernel, 0);
     VALUE loc = caller_location();
     if (NIL_P(loc))
         return Qnil;
-    VALUE path = rb_funcall(loc, rb_intern("path"), 0);
+    VALUE path = BCALLC("path", loc, 0);
     if (!NIL_P(path))
-        *line = NUM2INT(rb_funcall(loc, rb_intern("lineno"), 0));
+        *line = NUM2INT(BCALLC("lineno", loc, 0));
     return path;
 }
 
@@ -12657,8 +12812,8 @@ rb_frame_method_id_and_class(ID *idp, VALUE *klassp)
         VALUE self = frame()->owner->self_val;
         *klassp = Qnil;
         if (self != Qundef) {
-            VALUE m = rb_funcall(self, rb_intern("method"), 1, ID2SYM(id));
-            *klassp = rb_funcall(m, rb_intern("owner"), 0);
+            VALUE m = BCALL(rb_cObject, "method", self, 1, ID2SYM(id));
+            *klassp = BCALL(rb_cMethod, "owner", m, 0);
         }
     }
     return 1;
@@ -12701,28 +12856,28 @@ rb_tracepoint_new(VALUE target_thread, rb_event_flag_t events, void (*func)(VALU
     VALUE hook = block_proc_new(tracepoint_call, arg, Qnil);
     /* `TracePoint.__new(flags, proc)`: `TracePoint.new` past the event
      * names (builtins/tracepoint.rb). */
-    return rb_funcall(tracepoint_class(), rb_intern("__new"), 2, UINT2NUM(events), hook);
+    return BCALLS("__new", tracepoint_class(), 2, UINT2NUM(events), hook);
 }
 
 /* CRuby answers Qundef from these two. */
 VALUE
 rb_tracepoint_enable(VALUE tpval)
 {
-    rb_funcall(tpval, rb_intern("enable"), 0);
+    BCALL(tracepoint_class(), "enable", tpval, 0);
     return Qundef;
 }
 
 VALUE
 rb_tracepoint_disable(VALUE tpval)
 {
-    rb_funcall(tpval, rb_intern("disable"), 0);
+    BCALL(tracepoint_class(), "disable", tpval, 0);
     return Qundef;
 }
 
 VALUE
 rb_tracepoint_enabled_p(VALUE tpval)
 {
-    return rb_funcall(tpval, rb_intern("enabled?"), 0);
+    return BCALL(tracepoint_class(), "enabled?", tpval, 0);
 }
 
 /*
@@ -12735,7 +12890,7 @@ rb_tracepoint_enabled_p(VALUE tpval)
 static VALUE
 tracearg_attr(const char *name)
 {
-    return rb_funcall(rb_mKernel, rb_intern("__tp_attr"), 1, ID2SYM(rb_intern(name)));
+    return BCALLS("__tp_attr", rb_mKernel, 1, ID2SYM(rb_intern(name)));
 }
 
 rb_trace_arg_t *
@@ -12755,7 +12910,7 @@ rb_tracearg_event(rb_trace_arg_t *trace_arg)
 rb_event_flag_t
 rb_tracearg_event_flag(rb_trace_arg_t *trace_arg)
 {
-    VALUE flag = rb_funcall(rb_mKernel, rb_intern("__tp_event_flag"), 1,
+    VALUE flag = BCALLS("__tp_event_flag", rb_mKernel, 1,
                             rb_tracearg_event(trace_arg));
     return NIL_P(flag) ? 0 : NUM2UINT(flag);
 }
@@ -12797,8 +12952,8 @@ VALUE
 rb_debug_inspector_open(rb_debug_inspector_func_t func, void *data)
 {
     rb_debug_inspector_t dc;
-    dc.frames = rb_funcall(rb_mKernel, rb_intern("__debug_frames"), 0);
-    dc.locations = rb_funcall(rb_mKernel, rb_intern("caller_locations"), 1, INT2FIX(0));
+    dc.frames = BCALLS("__debug_frames", rb_mKernel, 0);
+    dc.locations = BCALLS("caller_locations", rb_mKernel, 1, INT2FIX(0));
     return func(&dc, data);
 }
 
@@ -12843,7 +12998,7 @@ rb_debug_inspector_frame_iseq_get(const rb_debug_inspector_t *dc, long index)
     VALUE id = inspector_frame(dc, index, 3);
     if (NIL_P(id)) return Qnil;
     VALUE klass = rb_path2class("TracePoint::InstructionSequence");
-    return rb_funcall(klass, rb_intern("__of_id"), 1, id);
+    return BCALLS("__of_id", klass, 1, id);
 }
 
 /* debug.gem's non-MRI build turns a frame's iseq into its realpath
@@ -12862,14 +13017,14 @@ VALUE
 rb_iseq_realpath(const rb_iseq_t *iseq)
 {
     if (iseq == NULL) return Qnil;
-    return rb_funcall((VALUE)iseq, rb_intern("absolute_path"), 0);
+    return BCALLC("absolute_path", (VALUE)iseq, 0);
 }
 
 VALUE
 rb_iseq_path(const rb_iseq_t *iseq)
 {
     if (iseq == NULL) return Qnil;
-    return rb_funcall((VALUE)iseq, rb_intern("path"), 0);
+    return BCALLC("path", (VALUE)iseq, 0);
 }
 
 /* How deep the frame is, counted from the outermost one: only what two
@@ -12884,6 +13039,6 @@ rb_debug_inspector_frame_depth(const rb_debug_inspector_t *dc, long index)
 VALUE
 rb_debug_inspector_current_depth(void)
 {
-    VALUE locs = rb_funcall(rb_mKernel, rb_intern("caller_locations"), 1, INT2FIX(0));
+    VALUE locs = BCALLS("caller_locations", rb_mKernel, 1, INT2FIX(0));
     return LONG2NUM(RARRAY_LEN(locs));
 }
