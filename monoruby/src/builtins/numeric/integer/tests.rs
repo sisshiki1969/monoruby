@@ -362,6 +362,20 @@ fn to_f_2() {
 }
 
 #[test]
+fn bignum_digits() {
+    // Fixnum and Bignum receivers in radixes up to 256 (one pass), past
+    // 256 and a Bignum radix (division), against CRuby.
+    run_test(
+        r#"
+        xs = [7, 2**62 - 1, 2**64, 2**256 - 1, 3**200, 10**50]
+        bs = [2, 3, 10, 16, 36, 255, 256, 257, 1000, 2**40, 2**64, 2**70 + 1]
+        xs.flat_map { |x| bs.map { |b| x.digits(b) } }
+        "#,
+    );
+    run_test("(2**256 - 1).digits(256).sum + (3**300).digits.size");
+}
+
+#[test]
 fn digits() {
     run_tests(&[
         "100.digits",

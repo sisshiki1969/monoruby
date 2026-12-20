@@ -758,6 +758,118 @@ pub struct MrApi {
     /// MR_UNDEF with a TypeError pending if any of them is MR_UNDEF.
     pub ary_new_from_values:
         unsafe extern "C" fn(ctx: *mut MrContext, ptr: *const MrValue, len: usize) -> MrValue,
+    /// `rb_integer_pack`'s bytes: the low `n` bytes of the Integer `v`,
+    /// least significant first, into `out` — its two's complement when
+    /// `two_comp` is set, its absolute value otherwise. Answers `v`'s sign
+    /// (-1, 0, 1), doubled when the absolute value does not fit (CRuby's
+    /// overflow rule); `c_int::MIN` with a TypeError pending when `v` is
+    /// not an Integer.
+    pub int_pack_le: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        v: MrValue,
+        out: *mut u8,
+        n: usize,
+        two_comp: c_int,
+    ) -> c_int,
+    /// `rb_integer_unpack`'s value: the Integer whose `n` bytes at
+    /// `bytes`, least significant first, are its absolute value — or,
+    /// with `two_comp`, its two's complement, read as negative when the
+    /// top bit is set. `negative` makes the result negative: the
+    /// absolute value negated, or with `two_comp` the bytes less
+    /// `2**(8n)` whatever the top bit (CRuby's reading).
+    pub int_unpack_le: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        bytes: *const u8,
+        n: usize,
+        two_comp: c_int,
+        negative: c_int,
+    ) -> MrValue,
+    /// The bit length of the Integer `v`'s absolute value (what
+    /// `rb_absint_size` derives its byte count from); -1 with a
+    /// TypeError pending when `v` is not an Integer.
+    pub int_abs_bit_length: unsafe extern "C" fn(ctx: *mut MrContext, v: MrValue) -> i64,
+    /// `rb_range_new`: a frozen Range, after `range_init`'s check that
+    /// two non-nil ends answer `<=>` (ArgumentError "bad value for range"
+    /// otherwise). No dispatch of `Range.new` / `initialize`.
+    pub range_new: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        beg: MrValue,
+        end: MrValue,
+        exclude_end: c_int,
+    ) -> MrValue,
+    /// `rb_hash_fetch`: `Hash#fetch(key)` without a dispatch — the value,
+    /// or MR_UNDEF with a KeyError pending (its `receiver` and `key` set).
+    pub hash_fetch:
+        unsafe extern "C" fn(ctx: *mut MrContext, hash: MrValue, key: MrValue) -> MrValue,
+    /// `rb_hash_aset`: `Hash#[]=` without a dispatch — a new String key
+    /// is copied and frozen (not under `compare_by_identity`), as
+    /// [`MrApi::hash_set`] does not. 0, or -1 with an error pending.
+    pub hash_aset:
+        unsafe extern "C" fn(ctx: *mut MrContext, hash: MrValue, key: MrValue, v: MrValue) -> c_int,
+    /// `rb_hash_size`: the number of pairs; -1 with a TypeError pending
+    /// when `hash` is not a Hash.
+    pub hash_size: unsafe extern "C" fn(ctx: *mut MrContext, hash: MrValue) -> i64,
+    /// `rb_ary_store`: `ary[idx] = v` for an Integer index, a negative
+    /// one counted from the end (IndexError past the start), the gap
+    /// filled with nil. 0, or -1 with an error pending.
+    pub ary_store:
+        unsafe extern "C" fn(ctx: *mut MrContext, ary: MrValue, idx: i64, v: MrValue) -> c_int,
+    /// The builtin `owner#sym` monoruby had installed once its own
+    /// builtins were defined, run on `recv` without a method lookup:
+    /// a monkey patch of the method, a prepended module or a subclass's
+    /// override does not reach it, and its visibility is not checked —
+    /// what a CRuby C function that does its work without a method call
+    /// (`rb_ary_clear`, `rb_hash_delete`, `rb_mod_name`, …) is. `owner`
+    /// is the class the C function belongs to. Where monoruby defines no
+    /// such builtin it is
+    /// [`MrApi::funcall_sym`]. `block` as there; with `kw_splat` set, a
+    /// trailing Hash is passed as keywords, as by [`MrApi::funcall_kw`].
+    /// The search starts at `owner` and goes up its ancestors (`Kernel#dup`
+    /// for `owner` `Array`), skipping what the program defined; for a call
+    /// on `owner` itself it starts at `owner`'s singleton class
+    /// (`Time.at`, `GC.start`).
+    pub call_builtin: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        owner: MrValue,
+        sym: MrSym,
+        recv: MrValue,
+        argc: c_int,
+        argv: *const MrValue,
+        block: MrValue,
+        kw_splat: c_int,
+    ) -> MrValue,
+    /// `rb_reg_nth_match`: group `nth` of the MatchData `md` (negative
+    /// counts from the end, and reaching 0 or before it is nil, as in
+    /// re.c), nil for a group that did not take part or is out of range,
+    /// or for `md` nil.
+    pub match_nth: unsafe extern "C" fn(ctx: *mut MrContext, md: MrValue, nth: c_int) -> MrValue,
+    /// `rb_str_to_inum`: with `badcheck` the Integer `Kernel#Integer(str,
+    /// base)` answers (ArgumentError for a malformed one), else
+    /// `String#to_i(base)`. [`MR_UNDEF`] with an error pending.
+    pub str_to_inum: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        str: MrValue,
+        base: c_int,
+        badcheck: c_int,
+    ) -> MrValue,
+    /// `rb_hash_delete`: remove `key` from `hash` without a dispatch of
+    /// `delete` (a frozen Hash raises). The value it had, or [`MR_UNDEF`]
+    /// with `*found` 0 when there was none; [`MR_UNDEF`] with `*found` 1
+    /// and an error pending when the removal raised.
+    pub hash_delete: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        hash: MrValue,
+        key: MrValue,
+        found: *mut c_int,
+    ) -> MrValue,
+    /// `rb_time_nano_new`: a local Time `sec` seconds and `nsec`
+    /// nanoseconds after the epoch, without a call of `Time.at`.
+    /// [`MR_UNDEF`] with an error pending out of range.
+    pub time_new: unsafe extern "C" fn(ctx: *mut MrContext, sec: i64, nsec: i64) -> MrValue,
+    /// `rb_obj_alloc`: an instance of the class `klass` from its
+    /// allocator, without a call of `allocate` (TypeError for a module, a
+    /// singleton class or a class whose allocator is undefined).
+    pub obj_alloc: unsafe extern "C" fn(ctx: *mut MrContext, klass: MrValue) -> MrValue,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

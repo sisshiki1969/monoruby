@@ -910,6 +910,9 @@ impl Executor {
         // The builtins have finished defining themselves; from here a
         // definition that lands on a basic op really is a monkey patch.
         globals.store.arm_basic_ops();
+        // And for the builtins the C API layer runs without a method
+        // call (`Store::builtin_method`).
+        globals.store.arm_original_builtins();
         // Likewise for `to_s`: what it resolves to now is what the
         // interpolation shortcuts stand for.
         globals.store.record_builtin_to_s();

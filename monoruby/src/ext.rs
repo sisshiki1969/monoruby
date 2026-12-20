@@ -972,6 +972,20 @@ pub(crate) static MR_API: MrApi = MrApi {
     enc_define_dummy: mr_enc_define_dummy,
     enc_alias: mr_enc_alias,
     ary_new_from_values: mr_ary_new_from_values,
+    int_pack_le: mr_int_pack_le,
+    int_unpack_le: mr_int_unpack_le,
+    int_abs_bit_length: mr_int_abs_bit_length,
+    range_new: mr_range_new,
+    hash_fetch: mr_hash_fetch,
+    hash_aset: mr_hash_aset,
+    hash_size: mr_hash_size,
+    ary_store: mr_ary_store,
+    call_builtin: mr_call_builtin,
+    match_nth: mr_match_nth,
+    str_to_inum: mr_str_to_inum,
+    hash_delete: mr_hash_delete,
+    time_new: mr_time_new,
+    obj_alloc: mr_obj_alloc,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -2251,6 +2265,241 @@ unsafe extern "C" fn mr_hash_aref(ctx: *mut MrContext, hash: MrValue, key: MrVal
     }
 }
 
+/// The Bignum `v` (the callers handle a Fixnum first); `None` (with a
+/// TypeError pending) for anything else.
+fn int_of(vm: &mut Executor, v: Value) -> Option<num::BigInt> {
+    if let RV::BigInt(b) = v.unpack() {
+        return Some(b.clone());
+    }
+    set_err(vm, MonorubyErr::typeerr("Integer expected"));
+    None
+}
+
+unsafe extern "C" fn mr_int_pack_le(
+    ctx: *mut MrContext,
+    v: MrValue,
+    out: *mut u8,
+    n: usize,
+    two_comp: c_int,
+) -> c_int {
+    use num::Signed;
+    // SAFETY: the table's contract.
+    let (vm, _) = unsafe { parts(ctx) };
+    let out = if n == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: the table's contract: `n` writable bytes at `out`.
+        unsafe { std::slice::from_raw_parts_mut(out, n) }
+    };
+    let Some(v) = val(v) else {
+        return c_int::MIN;
+    };
+    // A Fixnum, the common case, without a BigInt.
+    if let Some(i) = v.try_fixnum() {
+        let sign = i.signum() as c_int;
+        let bytes = if two_comp != 0 {
+            (i as i128).to_le_bytes()
+        } else {
+            (i.unsigned_abs() as u128).to_le_bytes()
+        };
+        let fill = if two_comp != 0 && i < 0 { 0xff } else { 0 };
+        for (k, b) in out.iter_mut().enumerate() {
+            *b = bytes.get(k).copied().unwrap_or(fill);
+        }
+        let abs = i.unsigned_abs();
+        let bits = (64 - abs.leading_zeros()) as usize;
+        // As below: 2**(8n) itself fits only as a negative two's complement.
+        let at_limit = bits == 8 * n + 1 && abs.trailing_zeros() as usize == 8 * n;
+        let overflow = bits > 8 * n && !(at_limit && i < 0 && two_comp != 0);
+        return if overflow { sign * 2 } else { sign };
+    }
+    let Some(b) = int_of(vm, v) else {
+        return c_int::MIN;
+    };
+    // A Bignum is never zero.
+    let sign = if b.sign() == num::bigint::Sign::Minus {
+        -1
+    } else {
+        1
+    };
+    let (bytes, fill) = if two_comp != 0 {
+        (b.to_signed_bytes_le(), if sign < 0 { 0xff } else { 0 })
+    } else {
+        (b.magnitude().to_bytes_le(), 0)
+    };
+    for (k, o) in out.iter_mut().enumerate() {
+        *o = bytes.get(k).copied().unwrap_or(fill);
+    }
+    let abs = b.abs();
+    let bits = abs.bits() as usize;
+    // CRuby: |v| >= 2**(8n) overflows, but for exactly 2**(8n) as a
+    // negative two's complement (it is the most negative value).
+    let at_limit = bits == 8 * n + 1 && abs.trailing_zeros() == Some((8 * n) as u64);
+    let overflow = bits > 8 * n && !(at_limit && sign < 0 && two_comp != 0);
+    if overflow { sign * 2 } else { sign }
+}
+
+unsafe extern "C" fn mr_int_unpack_le(
+    _: *mut MrContext,
+    bytes: *const u8,
+    n: usize,
+    two_comp: c_int,
+    negative: c_int,
+) -> MrValue {
+    let bytes = if n == 0 {
+        &[][..]
+    } else {
+        // SAFETY: the table's contract: `n` readable bytes at `bytes`.
+        unsafe { std::slice::from_raw_parts(bytes, n) }
+    };
+    let mut v = num::BigInt::from(num::BigUint::from_bytes_le(bytes));
+    if two_comp != 0 {
+        // Negative when the top bit says so or the caller does: the
+        // bytes less 2**(8n) (all-zero bytes are -2**(8n) itself).
+        let top = n > 0 && bytes[n - 1] & 0x80 != 0;
+        if negative != 0 || top {
+            v -= num::BigInt::from(1) << (8 * n);
+        }
+    } else if negative != 0 {
+        v = -v;
+    }
+    Value::bigint(v).id()
+}
+
+unsafe extern "C" fn mr_int_abs_bit_length(ctx: *mut MrContext, v: MrValue) -> i64 {
+    // SAFETY: the table's contract.
+    let (vm, _) = unsafe { parts(ctx) };
+    let Some(v) = val(v) else {
+        return -1;
+    };
+    if let Some(i) = v.try_fixnum() {
+        return (64 - i.unsigned_abs().leading_zeros()) as i64;
+    }
+    match int_of(vm, v) {
+        Some(b) => b.bits() as i64,
+        None => -1,
+    }
+}
+
+unsafe extern "C" fn mr_range_new(
+    ctx: *mut MrContext,
+    beg: MrValue,
+    end: MrValue,
+    exclude_end: c_int,
+) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let (Some(beg), Some(end)) = (val(beg), val(end)) else {
+        return MR_UNDEF;
+    };
+    // CRuby's range_init: two Fixnums, or a nil end, need no `<=>`.
+    if !(beg.try_fixnum().is_some() && end.try_fixnum().is_some()) && !beg.is_nil() && !end.is_nil()
+    {
+        match vm.compare_values_inner(globals, beg, end) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                set_err(vm, MonorubyErr::argumenterr("bad value for range"));
+                return MR_UNDEF;
+            }
+            Err(e) => {
+                set_err(vm, e);
+                return MR_UNDEF;
+            }
+        }
+    }
+    Value::range(beg, end, exclude_end != 0).id()
+}
+
+unsafe extern "C" fn mr_hash_fetch(ctx: *mut MrContext, hash: MrValue, key: MrValue) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let (Some(hash), Some(key)) = (val(hash), val(key)) else {
+        return MR_UNDEF;
+    };
+    let Some(h) = hash.try_hash_ty() else {
+        set_err(vm, MonorubyErr::typeerr("Hash expected"));
+        return MR_UNDEF;
+    };
+    match h.get(key, vm, globals) {
+        Ok(Some(v)) => v.id(),
+        Ok(None) => {
+            let msg = format!("key not found: {}", key.inspect(&globals.store));
+            set_err(vm, MonorubyErr::keyerr_with(msg, hash, key));
+            MR_UNDEF
+        }
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+unsafe extern "C" fn mr_hash_aset(
+    ctx: *mut MrContext,
+    hash: MrValue,
+    key: MrValue,
+    v: MrValue,
+) -> c_int {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let (Some(hash), Some(key), Some(v)) = (val(hash), val(key), val(v)) else {
+        return -1;
+    };
+    if hash.try_hash_ty().is_none() {
+        set_err(vm, MonorubyErr::typeerr("Hash expected"));
+        return -1;
+    }
+    let r = hash
+        .as_hash_mut(&globals.store)
+        .and_then(|mut h| h.aset(key, v, vm, globals));
+    match r {
+        Ok(_) => 0,
+        Err(e) => {
+            set_err(vm, e);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn mr_hash_size(ctx: *mut MrContext, hash: MrValue) -> i64 {
+    // SAFETY: the table's contract.
+    let (vm, _) = unsafe { parts(ctx) };
+    let Some(hash) = val(hash) else {
+        return -1;
+    };
+    match hash.try_hash_ty() {
+        Some(h) => h.len() as i64,
+        None => {
+            set_err(vm, MonorubyErr::typeerr("Hash expected"));
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn mr_ary_store(
+    ctx: *mut MrContext,
+    ary: MrValue,
+    idx: i64,
+    v: MrValue,
+) -> c_int {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let (Some(ary), Some(v)) = (val(ary), val(v)) else {
+        return -1;
+    };
+    if ary.try_array_ty().is_none() {
+        set_err(vm, MonorubyErr::typeerr("Array expected"));
+        return -1;
+    }
+    match crate::value::Array::store(&globals.store, ary, idx, v) {
+        Ok(_) => 0,
+        Err(e) => {
+            set_err(vm, e);
+            -1
+        }
+    }
+}
+
 /// CRuby keeps an exception's message in its hidden instance variable
 /// `mesg`, and C reads and writes it there (`rb_attr_get(e, "mesg")`;
 /// psych's `build_exception` does `rb_iv_set(e, "mesg", m)` on an
@@ -2719,6 +2968,198 @@ unsafe fn funcall_id(
         &owned
     };
     match vm.invoke_method_inner(globals, method, recv, args, block_handler(block), None) {
+        Ok(v) => v.id(),
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::call_builtin`].
+unsafe extern "C" fn mr_call_builtin(
+    ctx: *mut MrContext,
+    owner: MrValue,
+    sym: MrSym,
+    recv: MrValue,
+    argc: c_int,
+    argv: *const MrValue,
+    block: MrValue,
+    kw_splat: c_int,
+) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let id = IdentId::from(sym);
+    let Some(recv) = val(recv) else {
+        return MR_UNDEF;
+    };
+    let fid = val(owner)
+        .and_then(|owner| owner.is_class_or_module())
+        .and_then(|owner| globals.store.builtin_call_target(recv, owner, id));
+    let Some(fid) = fid else {
+        // SAFETY: as above.
+        return unsafe {
+            if kw_splat != 0 {
+                mr_funcall_kw(ctx, recv.id(), sym, argc, argv, block, kw_splat)
+            } else {
+                funcall_id(ctx, recv.id(), id, argc, argv, block)
+            }
+        };
+    };
+    // SAFETY: as above — `argv` points at `argc` values.
+    let mut args = unsafe { args(argv, argc) };
+    let kw = match args.last() {
+        Some(h) if kw_splat != 0 && h.try_hash_ty().is_some() => Some(Hashmap::new(*h)),
+        _ => None,
+    };
+    if kw.is_some() {
+        args.pop();
+    }
+    // `**{}` passes nothing at all.
+    let kw = kw.filter(|h| !h.is_empty());
+    match vm.invoke_func_named(globals, fid, id, recv, &args, block_handler(block), kw) {
+        Ok(v) => v.id(),
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::match_nth`].
+unsafe extern "C" fn mr_match_nth(ctx: *mut MrContext, md: MrValue, nth: c_int) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let Some(md) = val(md) else {
+        return MR_UNDEF;
+    };
+    if md.is_nil() {
+        return Value::nil().id();
+    }
+    if md.try_rvalue().map(|rv| rv.ty()) != Some(ObjTy::MATCHDATA) {
+        set_err(
+            vm,
+            MonorubyErr::wrong_argument_type(&globals.store, md, "MatchData"),
+        );
+        return MR_UNDEF;
+    }
+    let m = md.as_match_data();
+    let len = m.len() as i64;
+    let mut nth = nth as i64;
+    if nth >= len {
+        return Value::nil().id();
+    }
+    if nth < 0 {
+        nth += len;
+        if nth <= 0 {
+            return Value::nil().id();
+        }
+    }
+    m.at_value(nth as usize).unwrap_or_default().id()
+}
+
+/// See [`MrApi::str_to_inum`].
+unsafe extern "C" fn mr_str_to_inum(
+    ctx: *mut MrContext,
+    str: MrValue,
+    base: c_int,
+    badcheck: c_int,
+) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let Some(s) = val(str) else {
+        return MR_UNDEF;
+    };
+    if s.is_str().is_none() {
+        set_err(
+            vm,
+            MonorubyErr::wrong_argument_type(&globals.store, s, "String"),
+        );
+        return MR_UNDEF;
+    }
+    let base = Value::integer(base as i64);
+    let res = if badcheck != 0 {
+        let mut hard = false;
+        crate::builtins::kernel::kernel_integer_inner(vm, globals, s, Some(base), true, &mut hard)
+    } else {
+        crate::builtins::string::str_to_i(vm, globals, s, Some(base))
+    };
+    match res {
+        Ok(v) => v.id(),
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::hash_delete`].
+unsafe extern "C" fn mr_hash_delete(
+    ctx: *mut MrContext,
+    hash: MrValue,
+    key: MrValue,
+    found: *mut c_int,
+) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    // SAFETY: `found` is writable, as the table's contract requires.
+    unsafe { *found = 1 };
+    let (Some(hash), Some(key)) = (val(hash), val(key)) else {
+        return MR_UNDEF;
+    };
+    // CRuby's `rb_hash_delete` skips the frozen check (only
+    // `rb_hash_delete_m`, i.e. `Hash#delete`, makes it).
+    let Some(mut h) = hash.try_hash_ty() else {
+        set_err(
+            vm,
+            MonorubyErr::wrong_argument_type(&globals.store, hash, "Hash"),
+        );
+        return MR_UNDEF;
+    };
+    let res = h.remove(key, vm, globals);
+    match res {
+        Ok(Some(v)) => v.id(),
+        Ok(None) => {
+            // SAFETY: as above.
+            unsafe { *found = 0 };
+            MR_UNDEF
+        }
+        Err(e) => {
+            set_err(vm, e);
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::time_new`].
+unsafe extern "C" fn mr_time_new(ctx: *mut MrContext, sec: i64, nsec: i64) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, _) = unsafe { parts(ctx) };
+    match crate::builtins::time::local_time_at(sec, nsec) {
+        Some(t) => t.id(),
+        None => {
+            set_err(vm, MonorubyErr::rangeerr("time out of range"));
+            MR_UNDEF
+        }
+    }
+}
+
+/// See [`MrApi::obj_alloc`].
+unsafe extern "C" fn mr_obj_alloc(ctx: *mut MrContext, klass: MrValue) -> MrValue {
+    // SAFETY: the table's contract.
+    let (vm, globals) = unsafe { parts(ctx) };
+    let Some(klass) = val(klass) else {
+        return MR_UNDEF;
+    };
+    if klass.try_rvalue().map(|rv| rv.ty()) != Some(ObjTy::CLASS) {
+        let name = klass.builtin_class_name(&globals.store);
+        set_err(
+            vm,
+            MonorubyErr::typeerr(format!("wrong argument type {name} (expected Class)")),
+        );
+        return MR_UNDEF;
+    }
+    match crate::builtins::class::call_alloc_func(globals, klass.as_class_id()) {
         Ok(v) => v.id(),
         Err(e) => {
             set_err(vm, e);

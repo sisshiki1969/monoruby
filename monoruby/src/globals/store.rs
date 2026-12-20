@@ -733,6 +733,12 @@ impl Store {
         self.basic_ops.set_traced(traced);
     }
 
+    /// From here on a builtin a program replaces or removes is
+    /// remembered, for [`Self::builtin_method`].
+    pub(crate) fn arm_original_builtins(&mut self) {
+        self.classes.original_builtins_armed = true;
+    }
+
     pub(crate) fn arm_basic_ops(&mut self) {
         // Snapshot what every pair resolves to right now. The mixin
         // checks compare against this baseline, so that including a
@@ -2164,6 +2170,24 @@ pub struct ClassInfoTable {
     /// `builtins/*.rb` bootstrap bodies — as they are installed as
     /// methods; `is_internal_helper` finds its own helpers among them.
     pub(in crate::globals) builtin_funcs: HashSet<FuncId>,
+    /// The builtins a program replaced or removed: `(class, name)` ->
+    /// the function monoruby had installed there when its own builtins
+    /// had finished defining themselves (`original_builtins_armed`). What
+    /// the C API layer runs for a CRuby function that does its work
+    /// without a method call (`rb_ary_clear`, `rb_hash_delete`, …), so
+    /// that a monkey patch of `Array#clear` does not reach it, as it
+    /// cannot reach CRuby's C. See `Store::builtin_method`.
+    pub(in crate::globals) original_builtins: HashMap<(ClassId, IdentId), FuncId>,
+    /// Set once the builtins are defined (`Store::arm_original_builtins`):
+    /// from then on a builtin that is displaced is remembered in
+    /// `original_builtins`.
+    pub(in crate::globals) original_builtins_armed: bool,
+    /// `Store::builtin_call_target`'s answers, `(receiver's class, owner,
+    /// owner is the receiver, name)` -> builtin, valid for the class
+    /// version in `builtin_call_version` (emptied when it moves).
+    pub(in crate::globals) builtin_call_cache:
+        HashMap<(ClassId, ClassId, bool, IdentId), Option<FuncId>>,
+    pub(in crate::globals) builtin_call_version: u32,
     /// Classes whose `ClassInfo::instance_singleton` was just set, waiting
     /// for `Store::note_instance_singletons` to poison the compiled units
     /// that assumed otherwise (the unit index lives on `Store`).
@@ -2230,6 +2254,10 @@ impl ClassInfoTable {
             table: vec![ClassInfo::new(); 100],
             objects,
             builtin_funcs: HashSet::default(),
+            original_builtins: HashMap::default(),
+            original_builtins_armed: false,
+            builtin_call_cache: HashMap::default(),
+            builtin_call_version: 0,
             new_instance_singletons: vec![],
             subclass_index: Default::default(),
             autoload_index: HashMap::default(),

@@ -699,3 +699,126 @@ fn abi_class_set_alloc_flags() {
         assert!(store(ctx)[id].alloc_func().is_some());
     }
 }
+
+/// The entries that do in Rust what a CRuby C API function does without
+/// a method call (`int_pack_le` … `obj_alloc`, `call_builtin`): the
+/// inputs the layer screens out before calling them (`MR_UNDEF`, a
+/// receiver of the wrong type, `n == 0`) and the errors a callback
+/// raises from inside them (`<=>`, `hash`).
+#[test]
+fn abi_builtin_entry_edges() {
+    let mut globals = Globals::new_test();
+    let res = globals
+        .run(
+            r#"class CapiBad; def <=>(o) = raise("cmp"); def hash = raise("hash"); end
+               class CapiKw; def foo(**k) = k; end
+               $capi_keep = [{ a: 1 }, [1], /(a)/.match("a"), "12", :sym, CapiBad.new,
+                             CapiKw.new, { x: 2 }, CapiKw]"#,
+            std::path::Path::new("."),
+        )
+        .unwrap();
+    let mut vm = Executor::init(&mut globals, "abi_builtin_entry_edges").unwrap();
+    let items: Vec<Value> = res.as_array_inner().iter().copied().collect();
+    let (hash, ary, md, str, sym, bad) =
+        (items[0], items[1], items[2], items[3], items[4], items[5]);
+    let (kw_obj, kw, kw_class) = (items[6], items[7], items[8]);
+    let mut ctx = make_ctx(&mut vm, &mut globals, None, None);
+    let ctx = &mut ctx as *mut MrContext;
+    // SAFETY: a live context over this test's interpreter; every value
+    // is rooted by `$capi_keep`.
+    unsafe {
+        let failed = |ctx: *mut MrContext, msg: &str| {
+            let (vm, _) = parts(ctx);
+            let err = vm.take_error();
+            assert_eq!(err.message(), msg);
+        };
+        let mut buf = [0u8; 8];
+        let p = buf.as_mut_ptr();
+        // `int_pack_le` / `int_abs_bit_length`.
+        assert_eq!(mr_int_pack_le(ctx, Value::i32(1).id(), p, 0, 0), 2);
+        assert_eq!(mr_int_pack_le(ctx, MR_UNDEF, p, 8, 0), c_int::MIN);
+        assert_eq!(mr_int_pack_le(ctx, sym.id(), p, 8, 0), c_int::MIN);
+        failed(ctx, "Integer expected");
+        assert_eq!(mr_int_abs_bit_length(ctx, MR_UNDEF), -1);
+        assert_eq!(mr_int_abs_bit_length(ctx, sym.id()), -1);
+        failed(ctx, "Integer expected");
+        // `range_new`: `<=>` raises.
+        assert_eq!(mr_range_new(ctx, MR_UNDEF, MR_UNDEF, 0), MR_UNDEF);
+        assert_eq!(mr_range_new(ctx, bad.id(), bad.id(), 0), MR_UNDEF);
+        failed(ctx, "cmp");
+        // `hash_fetch` / `hash_aset` / `hash_size` / `hash_delete`.
+        assert_eq!(mr_hash_fetch(ctx, MR_UNDEF, sym.id()), MR_UNDEF);
+        assert_eq!(mr_hash_fetch(ctx, ary.id(), sym.id()), MR_UNDEF);
+        failed(ctx, "Hash expected");
+        assert_eq!(mr_hash_fetch(ctx, hash.id(), bad.id()), MR_UNDEF);
+        failed(ctx, "hash");
+        assert_eq!(mr_hash_aset(ctx, MR_UNDEF, sym.id(), sym.id()), -1);
+        assert_eq!(mr_hash_aset(ctx, ary.id(), sym.id(), sym.id()), -1);
+        failed(ctx, "Hash expected");
+        assert_eq!(mr_hash_size(ctx, MR_UNDEF), -1);
+        assert_eq!(mr_hash_size(ctx, ary.id()), -1);
+        failed(ctx, "Hash expected");
+        let mut found = 0;
+        assert_eq!(
+            mr_hash_delete(ctx, MR_UNDEF, sym.id(), &mut found),
+            MR_UNDEF
+        );
+        assert_eq!(
+            mr_hash_delete(ctx, ary.id(), sym.id(), &mut found),
+            MR_UNDEF
+        );
+        failed(ctx, "wrong argument type Array (expected Hash)");
+        assert_eq!(
+            mr_hash_delete(ctx, hash.id(), bad.id(), &mut found),
+            MR_UNDEF
+        );
+        failed(ctx, "hash");
+        // `ary_store`.
+        assert_eq!(mr_ary_store(ctx, MR_UNDEF, 0, sym.id()), -1);
+        assert_eq!(mr_ary_store(ctx, hash.id(), 0, sym.id()), -1);
+        failed(ctx, "Array expected");
+        // `match_nth`.
+        assert_eq!(mr_match_nth(ctx, MR_UNDEF, 0), MR_UNDEF);
+        assert_eq!(mr_match_nth(ctx, Value::nil().id(), 0), Value::nil().id());
+        assert_eq!(mr_match_nth(ctx, str.id(), 0), MR_UNDEF);
+        failed(ctx, "wrong argument type String (expected MatchData)");
+        assert_ne!(mr_match_nth(ctx, md.id(), 1), MR_UNDEF);
+        // `str_to_inum`.
+        assert_eq!(mr_str_to_inum(ctx, MR_UNDEF, 10, 0), MR_UNDEF);
+        assert_eq!(mr_str_to_inum(ctx, sym.id(), 10, 0), MR_UNDEF);
+        failed(ctx, "wrong argument type Symbol (expected String)");
+        // `time_new` past what a Time holds.
+        assert_eq!(mr_time_new(ctx, i64::MAX, 0), MR_UNDEF);
+        failed(ctx, "time out of range");
+        // `obj_alloc`.
+        assert_eq!(mr_obj_alloc(ctx, MR_UNDEF), MR_UNDEF);
+        // `call_builtin`: no receiver; a method the program defined is
+        // no builtin, so it is called, keywords and all.
+        let foo = IdentId::get_id("foo").get() as MrSym;
+        let k = [kw.id()];
+        assert_eq!(
+            mr_call_builtin(
+                ctx,
+                kw_class.id(),
+                foo,
+                MR_UNDEF,
+                0,
+                std::ptr::null(),
+                MR_UNDEF,
+                0
+            ),
+            MR_UNDEF
+        );
+        let r = mr_call_builtin(
+            ctx,
+            kw_class.id(),
+            foo,
+            kw_obj.id(),
+            1,
+            k.as_ptr(),
+            MR_UNDEF,
+            1,
+        );
+        assert_eq!(Value::from_u64(r).as_hash().len(), 1);
+    }
+}

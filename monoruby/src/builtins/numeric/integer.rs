@@ -166,6 +166,12 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         builtin_sig("__floor", INT_FLOOR_SIG).private(),
     );
     globals.define_builtin(INTEGER_CLASS, builtin_sig("__ceil", INT_CEIL_SIG).private());
+    // `digits` is Ruby (builtins/integer.rb), which checks the receiver
+    // and the radix in CRuby's order and comes here for the digits.
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin_sig("__digits", INT_DIGITS_SIG).private(),
+    );
     globals.define_builtin(
         INTEGER_CLASS,
         builtin_sig("__truncate", INT_TRUNCATE_SIG).private(),
@@ -1929,6 +1935,60 @@ fn to_s(
         s.as_bytes(),
         Encoding::UsAscii,
     )))
+}
+
+/// `Integer#digits(base)` past its checks: the digits of the positive
+/// receiver in the Integer radix *base* (≥ 2), least significant first.
+/// A Bignum in a radix up to 256 is split by `to_radix_le` in one pass
+/// (dividing by the largest power of the radix that fits a word); the
+/// digit-at-a-time division this replaced was quadratic in the length
+/// (a 256-bit `digits(256)` took 6.5 µs against CRuby's 4).
+#[monoruby_builtin]
+fn int_digits(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    base: Value,
+) -> Result<Value> {
+    use num::{Integer, ToPrimitive, Zero};
+    let digits: Vec<Value> = match (lfp.self_val().unpack(), base.try_fixnum()) {
+        (RV::Fixnum(n), Some(base)) => {
+            let (mut n, base) = (n as u64, base as u64);
+            let mut v = vec![];
+            while n > 0 {
+                v.push(Value::integer((n % base) as i64));
+                n /= base;
+            }
+            v
+        }
+        (RV::BigInt(n), Some(base)) if base <= 256 => n
+            .magnitude()
+            .to_radix_le(base as u32)
+            .into_iter()
+            .map(|d| Value::integer(d as i64))
+            .collect(),
+        _ => {
+            // Both are Integers (`builtins/integer.rb` checked them).
+            let big = |v: Value| match v.unpack() {
+                RV::BigInt(b) => b.clone(),
+                _ => BigInt::from(v.try_fixnum().unwrap()),
+            };
+            let mut n = big(lfp.self_val());
+            let base = big(base);
+            let mut v = vec![];
+            while !n.is_zero() {
+                let (q, r) = n.div_rem(&base);
+                v.push(match r.to_i64() {
+                    Some(i) => Value::integer(i),
+                    None => Value::bigint(r),
+                });
+                n = q;
+            }
+            v
+        }
+    };
+    Ok(Value::array_from_vec(digits))
 }
 
 /// `i` in decimal, written right-aligned into `buf`; returns the digits.

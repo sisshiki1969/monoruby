@@ -2973,6 +2973,7 @@ impl Store {
             self.set_bop_redefine(class_id, func_name);
         }
         self.check_refined_basic_op(class_id, func_name);
+        self.remember_original_builtin(class_id, func_name, None);
         if self.classes[class_id].methods.remove(&func_name).is_none() {
             Err(MonorubyErr::method_not_defined_in(
                 self, func_name, class_id,
@@ -3204,12 +3205,114 @@ impl Store {
     }
 
     ///
+    /// The builtin *class_id* had for *name* once monoruby's builtins
+    /// had defined themselves, whatever the program has done to the
+    /// method since: the C API layer runs it where CRuby's C function
+    /// does the work without a method call. Only *class_id*'s own table
+    /// is consulted. `None` when monoruby defines no such builtin there.
+    ///
+    pub(crate) fn builtin_method(&self, class_id: ClassId, name: IdentId) -> Option<FuncId> {
+        // Most programs displace no builtin: skip hashing the key then.
+        if !self.classes.original_builtins.is_empty()
+            && let Some(&fid) = self.classes.original_builtins.get(&(class_id, name))
+        {
+            return Some(fid);
+        }
+        let fid = self.classes[class_id].methods.get(&name)?.func_id()?;
+        self.classes.builtin_funcs.contains(&fid).then_some(fid)
+    }
+
+    ///
+    /// [`Self::builtin_method`] along *module*'s ancestors: the first
+    /// builtin for *name* on the chain, skipping what the program
+    /// defined (a monkey patch, an override in a subclass, a prepended
+    /// module).
+    ///
+    pub(crate) fn builtin_method_from(&self, module: Module, name: IdentId) -> Option<FuncId> {
+        let mut module = module;
+        loop {
+            if let Some(fid) = self.builtin_method(module.id(), name) {
+                return Some(fid);
+            }
+            module = module.superclass()?;
+        }
+    }
+
+    ///
+    /// The builtin the C API layer runs for a CRuby function that does
+    /// its work without a method call (`MrApi::call_builtin`): *name* on
+    /// *recv*'s ancestors from *owner* on — on its singleton class's when
+    /// *recv* is *owner* itself (`Time.at`, `GC.start`). `None` when *recv*
+    /// is not an *owner* (a StringIO given to `rb_io_gets`: a builtin may
+    /// rely on its receiver's type) or no builtin is found; the caller
+    /// then makes the method call. Memoized on the class version.
+    ///
+    pub(crate) fn builtin_call_target(
+        &mut self,
+        recv: Value,
+        owner: Module,
+        name: IdentId,
+    ) -> Option<FuncId> {
+        let version = Globals::class_version();
+        if self.classes.builtin_call_version != version {
+            self.classes.builtin_call_cache.clear();
+            self.classes.builtin_call_version = version;
+        }
+        let same = owner.as_val() == recv;
+        let key = (recv.class(), owner.id(), same, name);
+        if let Some(&fid) = self.classes.builtin_call_cache.get(&key) {
+            return fid;
+        }
+        let fid = (|| {
+            let start = if same {
+                self.get_module(recv.class())
+            } else {
+                // `owner` on the receiver's ancestor chain (`is_kind_of`
+                // and the start of the search in one walk).
+                let mut m = recv.get_class_obj(self);
+                while m.id() != owner.id() {
+                    m = m.superclass()?;
+                }
+                m
+            };
+            self.builtin_method_from(start, name)
+        })();
+        self.classes.builtin_call_cache.insert(key, fid);
+        fid
+    }
+
+    ///
+    /// Before *class_id*'s entry for *name* is replaced by *new* (`None`:
+    /// removed or undefined), keep the builtin it held for
+    /// [`Store::builtin_method`] — the first one displaced after boot.
+    ///
+    fn remember_original_builtin(&mut self, class_id: ClassId, name: IdentId, new: Option<FuncId>) {
+        if !self.classes.original_builtins_armed {
+            return;
+        }
+        let Some(old) = self.classes[class_id]
+            .methods
+            .get(&name)
+            .and_then(|entry| entry.func_id())
+        else {
+            return;
+        };
+        if Some(old) != new && self.classes.builtin_funcs.contains(&old) {
+            self.classes
+                .original_builtins
+                .entry((class_id, name))
+                .or_insert(old);
+        }
+    }
+
+    ///
     /// If the re-defined method is "basic operation", return true.
     ///
     /// This fn increments class version.
     ///
     fn insert_method(&mut self, class_id: ClassId, name: IdentId, entry: MethodTableEntry) {
         self.method_table_changed(name);
+        self.remember_original_builtin(class_id, name, entry.func_id());
         self.classes[class_id].methods.insert(name, entry);
         // Membership is on the `(class, method)` pair, not on whatever
         // entry was displaced: `Integer#!` / `#+@` / `#~`, `NilClass#==`
