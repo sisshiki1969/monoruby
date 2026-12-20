@@ -1,0 +1,303 @@
+//! The regexp JIT against naraku: every pattern compiled from its fast
+//! compile and from its full compile, and run on every subject from every
+//! position, anchored and as a search.
+
+use super::*;
+
+/// Subjects most patterns below have something to say about.
+const SUBJECTS: &[&str] = &[
+    "",
+    "a",
+    "ab",
+    "abc",
+    "aab",
+    "aaab",
+    "abcd",
+    "hello world",
+    "foo bar baz",
+    "foo_bar = baz",
+    "key=v\nk2 = v2\n",
+    "2026-12-19",
+    "date: 1999-01-02, 2026-12-19!",
+    "\"quoted \\\"string\\\" here\" tail",
+    "query { field(arg: 1) }",
+    "fragment on subscription",
+    "fragments directives",
+    "mutation enumerate",
+    "x\n\ny\n",
+    "  leading and trailing  ",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "http://example.com:8080/path?q=1#frag",
+    "a,b;c d\te",
+    "\n",
+    "abc\n",
+    "héllo wörld",
+    "日本語 text",
+    "{{ name | upcase }} and {% if x %}",
+];
+
+const PATTERNS: &[&str] = &[
+    "",
+    "a",
+    "abc",
+    "a|b",
+    "a|ab",
+    "(a|ab)(c|bcd)(d*)",
+    "a*",
+    "a+",
+    "a*?b",
+    "a+?",
+    "a?b",
+    "(a+)+b",
+    "(a*)*b",
+    "(?:ab)*c",
+    "[a-z]+",
+    "[^a-z]+",
+    "\\w+",
+    "\\W+",
+    "\\d+",
+    "\\s+",
+    "\\S+",
+    "(\\d+)-(\\d+)-(\\d+)",
+    "(\\w+)\\s*=\\s*(\\w+)",
+    "^\\s*(\\w+)\\s*=\\s*(.*?)$",
+    "\"((?:\\\\\"|[^\"])*)\"",
+    "\\A\\w+",
+    "\\w+\\z",
+    "\\w+\\Z",
+    "\\Gfoo",
+    "\\G\\w",
+    "^$",
+    "^",
+    "$",
+    "^abc$",
+    "x$",
+    "\\bfoo\\b",
+    "\\Bo",
+    "\\b\\w+\\b",
+    ".",
+    ".+",
+    ".*",
+    "(?m).+",
+    "(?m:.*)x",
+    "(?:directive|enum|extend|false|fragment|implements|input|interface|mutation|null|on|ON|query|scalar|schema|subscription|true|type|union)\\b",
+    "[_A-Za-z][_0-9A-Za-z]*",
+    "(foo|bar|baz)",
+    "(f)(o)(o)",
+    "((a)|b)+",
+    "(a)|(b)|(c)",
+    "(?<name>\\w+)",
+    "[,\\s]+",
+    "(?:[, \\t\\r\\n]+|#.*$)*",
+    "-?(?:0|[1-9][0-9]*)(\\.[0-9]+)?",
+    "\\{\\{|\\{%",
+    "[a-z]+://[^/]+(/.*)?",
+    "(?:a|b|c|d)+e",
+    "a{2,3}",
+    "(ab)?c",
+    "é",
+    "\\w+ö",
+    "[^\\n]+",
+    "\\n",
+    "x*y*z*",
+    "(?:a|aa)+c",
+    "(?:a|b|ab)*?b$",
+];
+
+fn subjects() -> Vec<&'static [u8]> {
+    SUBJECTS.iter().map(|s| s.as_bytes()).collect()
+}
+
+#[test]
+fn jit_matches_naraku() {
+    let subjects = subjects();
+    let mut long = "a b c ".repeat(1000);
+    long.push_str("tail");
+    let mut compiled = 0;
+    let mut answered = 0;
+    for pattern in PATTERNS {
+        let regex = Regex::new(pattern).unwrap();
+        // The fast compile first, then the full compile, to which a long
+        // subject upgrades the program.
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(long.as_bytes(), 0, &mut Region::new());
+            }
+            match regex.matcher.jit_differential(&subjects) {
+                Ok(n) => {
+                    compiled += 1;
+                    answered += n;
+                }
+                Err("op") => eprintln!("not compiled (tier {tier}): {pattern:?}"),
+                Err(why) => panic!("{pattern:?}: {why}"),
+            }
+        }
+    }
+    eprintln!("{compiled} compiled, {answered} calls answered");
+    // Nearly every pattern above compiles, and the code answers most calls.
+    assert!(compiled >= 2 * PATTERNS.len() - 12, "{compiled} compiled");
+    assert!(answered > 50_000, "{answered} answered");
+}
+
+/// The whole path through `Regex`, past the threshold, with the results
+/// checked by hand.
+#[test]
+fn jit_through_regex() {
+    let regex = Regex::new("(\\d+)-(\\d+)").unwrap();
+    let mut region = Region::new();
+    for i in 0..5000 {
+        let s = format!("x {i}-{} y", i * 7);
+        let at = regex
+            .search_with_region(s.as_bytes(), 0, &mut region)
+            .unwrap();
+        assert_eq!(at, Some(2));
+        assert_eq!(region.pos(1), Some((2, 2 + i.to_string().len())));
+        assert!(regex.is_match_from(s.as_bytes(), 0).unwrap());
+        assert!(!regex.is_match_from(b"no digits", 0).unwrap());
+        assert_eq!(
+            regex
+                .match_at_with_region(s.as_bytes(), 2, &mut region)
+                .unwrap(),
+            Some(2 + format!("{i}-{}", i * 7).len())
+        );
+        assert_eq!(
+            regex
+                .match_at_with_region(s.as_bytes(), 0, &mut region)
+                .unwrap(),
+            None
+        );
+    }
+}
+
+/// A subject the code cannot read hands the call to naraku, which answers
+/// it; and the code is turned off once too many calls do.
+#[test]
+fn jit_bails_to_naraku() {
+    let regex = Regex::new("[[:alpha:]]+d").unwrap();
+    let mut region = Region::new();
+    for _ in 0..5000 {
+        let at = regex
+            .match_at_with_region("wörd".as_bytes(), 0, &mut region)
+            .unwrap();
+        assert_eq!(at, Some("wörd".len()));
+        let at = regex
+            .match_at_with_region("word".as_bytes(), 0, &mut region)
+            .unwrap();
+        assert_eq!(at, Some(4));
+    }
+}
+
+/// Random patterns over a small alphabet against random subjects: the
+/// shapes the list above does not think of.
+#[test]
+fn jit_matches_naraku_random() {
+    // xorshift, fixed seed.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rand = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    fn atom(rand: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+        const ATOMS: &[&str] = &[
+            "a", "b", "ab", "ba", ".", "[ab]", "[^a]", "\\w", "\\d", "\\s", "\\b", "\\B", "^", "$",
+            "\\A", "\\z", "\\Z", "x", "\\n", "[a-c]", "é",
+        ];
+        if depth < 3 && rand(4) == 0 {
+            let inner = seq(rand, depth + 1);
+            let alt = if rand(2) == 0 {
+                format!("|{}", seq(rand, depth + 1))
+            } else {
+                String::new()
+            };
+            let open = ["(", "(?:"][rand(2)];
+            format!("{open}{inner}{alt})")
+        } else {
+            ATOMS[rand(ATOMS.len())].to_string()
+        }
+    }
+    fn seq(rand: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+        let mut s = String::new();
+        for _ in 0..1 + rand(3) {
+            s.push_str(&atom(rand, depth));
+            s.push_str(["", "", "*", "+", "?", "*?", "+?", "??", "{1,2}"][rand(9)]);
+        }
+        s
+    }
+    let mut subjects = vec![];
+    for _ in 0..24 {
+        let n = rand(10);
+        let s: String = (0..n)
+            .map(|_| ['a', 'b', 'x', ' ', '\n', '1', 'c'][rand(7)])
+            .collect();
+        subjects.push(s);
+    }
+    subjects.push("aé b".to_string());
+    let subjects: Vec<&[u8]> = subjects.iter().map(|s| s.as_bytes()).collect();
+    let long = "ab x\n".repeat(1200);
+    let mut compiled = 0;
+    for _ in 0..1500 {
+        let mut pattern = seq(&mut rand, 0);
+        if rand(3) == 0 {
+            pattern = format!("{pattern}|{}", seq(&mut rand, 0));
+        }
+        let Ok(regex) = Regex::new(&pattern) else {
+            continue;
+        };
+        if regex.matcher.jit_differential(&subjects).is_ok() {
+            compiled += 1;
+        }
+        // The full compile.
+        let _ = regex.search_with_region(long.as_bytes(), 0, &mut Region::new());
+        if regex.matcher.jit_differential(&subjects).is_ok() {
+            compiled += 1;
+        }
+    }
+    eprintln!("{compiled} random programs compiled");
+    // Many shapes need instructions the JIT leaves to naraku (counted
+    // repeats, empty-loop checks, ...).
+    assert!(compiled > 800, "{compiled} compiled");
+}
+
+/// A match that backtracks without end runs out of the budget and is
+/// naraku's (which memoizes it).
+#[test]
+fn jit_budget() {
+    let regex = Regex::new("(?:a|aa)+c").unwrap();
+    let s = "a".repeat(60);
+    let mut region = Region::new();
+    for _ in 0..3000 {
+        assert_eq!(
+            regex
+                .match_at_with_region(s.as_bytes(), 0, &mut region)
+                .unwrap(),
+            None
+        );
+    }
+}
+
+/// Only encodings whose bytes < 0x80 are whole characters are compiled:
+/// in Shift_JIS `\x95\x5c` is one character whose second byte reads as
+/// `\`, so trying the positions byte by byte would find a `\` there.
+#[test]
+fn jit_encodings() {
+    for (encoding, compiles) in [
+        (OnigmoEncoding::UTF8, true),
+        (OnigmoEncoding::ASCII, true),
+        (OnigmoEncoding::ISO_8859_1, true),
+        (OnigmoEncoding::Shift_JIS, false),
+        (OnigmoEncoding::Windows_31J, false),
+        (OnigmoEncoding::EUC_JP, false),
+        (OnigmoEncoding::Big5, false),
+        (OnigmoEncoding::GB18030, false),
+    ] {
+        let regex = Regex::new_bytes_with_encoding(b"\\\\,", 0, encoding).unwrap();
+        let r = regex.matcher.jit_differential(&[b"\x95\x5c,\n", b"a\\,"]);
+        assert_eq!(r.is_ok(), compiles, "{encoding:?}: {r:?}");
+        if !compiles {
+            assert_eq!(r, Err("encoding"));
+        }
+    }
+}

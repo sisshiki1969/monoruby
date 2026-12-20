@@ -32,7 +32,7 @@ fn main() {
 
     let include = naraku.join("include");
     compile(&naraku, &include, &manifest.join("csrc"));
-    bindings(&include);
+    bindings(&include, &manifest.join("csrc"));
 }
 
 /// A fresh clone has an empty `naraku/` until the submodule is checked
@@ -93,14 +93,16 @@ fn compile(naraku: &Path, include: &Path, csrc: &Path) {
         .warnings(false)
         .extra_warnings(false)
         .files(&files)
-        .file(csrc.join("xcheck.c"));
+        .file(csrc.join("xcheck.c"))
+        .file(csrc.join("jit_view.c"));
     cc.compile("naraku");
 }
 
-fn bindings(include: &Path) {
+fn bindings(include: &Path, csrc: &Path) {
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")
         .clang_arg(format!("-I{}", include.display()))
+        .clang_arg(format!("-I{}", csrc.display()))
         .allowlist_function("nk_.*")
         .allowlist_function("onig_.*")
         .allowlist_function("onigenc_.*")
@@ -113,6 +115,7 @@ fn bindings(include: &Path) {
         .allowlist_var("ONIG.*")
         .allowlist_var("naraku_regex_interrupt_hook")
         .allowlist_function("naraku_regex_.*")
+        .allowlist_type("naraku_regex_.*")
         .prepend_enum_name(false)
         .derive_default(true)
         .layout_tests(false)

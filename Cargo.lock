@@ -1082,6 +1082,8 @@ version = "0.1.0"
 dependencies = [
  "bindgen",
  "cc",
+ "monoasm",
+ "monoasm_macro",
  "smallvec 1.10.0",
 ]
 

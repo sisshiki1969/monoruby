@@ -1,0 +1,86 @@
+/*
+ * A flat view of a naraku program body for monoruby's regexp JIT
+ * (naraku_regex/src/jit/): the instructions the JIT knows, renumbered
+ * into an enum of its own, and their tables copied out, so that the Rust
+ * side needs none of naraku's internal headers.
+ */
+#ifndef NARAKU_REGEX_JIT_VIEW_H
+#define NARAKU_REGEX_JIT_VIEW_H
+
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "naraku.h"
+
+typedef enum {
+  NARAKU_JIT_MATCH = 1,
+  NARAKU_JIT_FAIL,
+  /* a = target */
+  NARAKU_JIT_JUMP,
+  /* a = target */
+  NARAKU_JIT_PUSH,
+  /* a = set, b = peek */
+  NARAKU_JIT_LOOP_SET,
+  /* a = target, b = peek */
+  NARAKU_JIT_SPLIT_PEEK,
+  /* a = target, b = peek */
+  NARAKU_JIT_LOOP_PEEK,
+  NARAKU_JIT_NOP,
+  /* a = str */
+  NARAKU_JIT_STR,
+  /* a = set */
+  NARAKU_JIT_SET,
+  NARAKU_JIT_ANY,
+  NARAKU_JIT_ANY_BUT_NEWLINE,
+  NARAKU_JIT_BEGIN_LINE,
+  NARAKU_JIT_END_LINE,
+  NARAKU_JIT_BEGIN_STRING,
+  NARAKU_JIT_END_STRING,
+  NARAKU_JIT_END_STRING_LOOSE,
+  NARAKU_JIT_END_PREVIOUS_MATCH,
+  /* a = peek */
+  NARAKU_JIT_PEEK,
+  /* a = set (the word characters) */
+  NARAKU_JIT_WORD_BOUNDARY,
+  NARAKU_JIT_NOT_WORD_BOUNDARY,
+  /* a = group */
+  NARAKU_JIT_CAPTURE_BEGIN,
+  NARAKU_JIT_CAPTURE_END,
+} naraku_regex_jit_op;
+
+typedef struct {
+  uint32_t op;
+  uint32_t a;
+  uint32_t b;
+} naraku_regex_jit_insn;
+
+typedef struct {
+  /* The number of instructions; targets are indices into them. */
+  size_t num_insns;
+  /* Not counting the whole match. */
+  size_t num_captures;
+  /* Whether the body is the fast compile (the tier before the DFA). */
+  bool fast_compile;
+  /* A single-byte encoding; otherwise UTF-8 or a kin of it, whose bytes
+     0x80..0xBF continue a character. */
+  bool single_byte;
+} naraku_regex_jit_info;
+
+/*
+ * Describes the program's current body: `info`, and the instructions into
+ * `out` when it has room for `info->num_insns` of them (call it with
+ * `cap` 0 first to learn the count). Returns NULL on success, or a short
+ * reason why the body cannot be compiled: an instruction outside the set
+ * above, an encoding where a byte < 0x80 may be part of a character, ...
+ */
+const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_info* info,
+                                  naraku_regex_jit_insn* out, size_t cap);
+/* Set `set` of the current body as one byte (0 or 1) per ASCII character. */
+void naraku_regex_jit_set(const nk_program_t* prog, uint32_t set, uint8_t out[128]);
+/* Peek table `str` of the current body: the ways for each byte, then the end. */
+void naraku_regex_jit_peek(const nk_program_t* prog, uint32_t str, uint8_t out[257]);
+/* String `str` of the current body. */
+const uint8_t* naraku_regex_jit_str(const nk_program_t* prog, uint32_t str, size_t* len);
+
+#endif
