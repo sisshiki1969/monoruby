@@ -213,6 +213,38 @@ class Numeric
   # would pay for; the order is read off the call site when it is shown.
   def step(limit = (no_limit = true; nil), step = (no_step = true; nil),
            by: (no_by = true; nil), to: (no_to = true; nil))
+    # Integer fast path: an Integer counting up by an Integer step to an
+    # Integer limit, with a block — the shape almost every
+    # `a.step(b, n) { }` has. Everything else, the argument checks
+    # included, is `__step_generic`, so this method stays small enough
+    # (`FRAMELESS_MAX_BYTECODES`) for the JIT to run it inline, with the
+    # caller's block, when the block is small too (`frameless_call.rs`,
+    # "Iterators").
+    if no_to && no_by && block_given? && self.is_a?(Integer) && limit.is_a?(Integer)
+      st = no_step ? 1 : step
+      if st.is_a?(Integer) && st > 0
+        i = self
+        while i <= limit
+          yield i
+          i += st
+        end
+        return self
+      end
+    end
+    # The order of two keywords is read off the call site, which only
+    # this frame can see (`__keyword_order`).
+    order = no_by || no_to ? nil : __keyword_order(:by, :to)
+    __step_generic(block_given?, limit, step, no_limit, no_step, by, no_by, to, no_to, order) { |x| yield x }
+  end
+
+  private
+
+  # `step` but its Integer fast path: the arguments as `step` got them,
+  # with the flags its parameter defaults set for the ones left out, and
+  # whether `step` was given a block (*blk*; this method always gets one,
+  # which forwards to it), and the order its two keywords were written in
+  # when it was given both (*order*, `__keyword_order`).
+  def __step_generic(blk, limit, step, no_limit, no_step, by, no_by, to, no_to, order)
     unless no_to
       raise ArgumentError, "to is given twice" unless no_limit
       limit = to
@@ -220,7 +252,7 @@ class Numeric
     if !no_by
       raise ArgumentError, "step is given twice" unless no_step
       step = by
-    elsif step.nil? && !no_step && block_given?
+    elsif step.nil? && !no_step && blk
       # `1.step(5, nil)` with a block: the nil was written, so it is not
       # the default (CRuby's "compatibility" check in
       # `num_step_check_fix_args`). Without a block it reads as 1.
@@ -229,7 +261,7 @@ class Numeric
     written_step = step
     step ||= 1
     raise ArgumentError, "step can't be 0" if step == 0
-    unless block_given?
+    unless blk
       # Numeric step and limit ⇒ ArithmeticSequence (introspectable via
       # `aseq.begin/end/step`, matches CRuby and `Range#step`).
       # Anything else keeps the plain-Enumerator contract: nothing is
@@ -241,8 +273,7 @@ class Numeric
         return Enumerator::ArithmeticSequence
           .__build(self, limit, step, false)
           .__set_origin(self, :step, given_args,
-                        __step_keywords(no_by, by, no_to, to,
-                                        no_by || no_to ? nil : __keyword_order(:by, :to)))
+                        __step_keywords(no_by, by, no_to, to, order))
       else
         return to_enum(:step, limit, step) { __step_size(limit, step) }
       end
@@ -351,8 +382,6 @@ class Numeric
     end
     self
   end
-
-  private
 
   # Whether a non-Numeric `step` counts downwards: `!(step > 0)`, asked
   # of the step itself. An object that has no `>` at all is the

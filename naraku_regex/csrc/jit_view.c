@@ -148,6 +148,12 @@ void naraku_regex_jit_set(const nk_program_t* prog, uint32_t set, uint8_t out[12
   for (int c = 0; c < 128; c++) out[c] = (s->ascii[c >> 5] >> (c & 31)) & 1;
 }
 
+bool naraku_regex_jit_set_high(const nk_program_t* prog, uint32_t set) {
+  const ink_code_set_t* s = &prog->body->sets[set];
+  /* The ranges are sorted `[first, last]` pairs. */
+  return s->num_ranges != 0 && s->ranges[2 * s->num_ranges - 1] >= 0x80;
+}
+
 void naraku_regex_jit_peek(const nk_program_t* prog, uint32_t str, uint8_t out[257]) {
   const uint8_t* t = ink_str_bytes(prog->body, str);
   for (int c = 0; c < INK_PEEK_SIZE; c++) out[c] = t[c];
@@ -160,7 +166,7 @@ const uint8_t* naraku_regex_jit_str(const nk_program_t* prog, uint32_t str, size
 
 /* Long searches benefit from naraku's needle search (including Teddy),
  * character boundaries and cached cursor, instead of Rust's byte loop.
- * The Rust caller bounds the tries. A failed or unsupported speculation
+ * Close candidates go back to the Rust caller's byte filter. A failed or unsupported speculation
  * is retried with naraku's original start, which retains its memoization
  * and DFA guarantees. */
 
@@ -192,9 +198,42 @@ static int prefilter_start(const nk_program_t* prog, const ink_program_body_t* b
   return NARAKU_REGEX_JIT_PF_FOUND;
 }
 
+/* Teddy verifies each position whose bytes are in its masks against the
+   literals of the buckets hit. With more literals than buckets the masks
+   are unions and a bucket holds several literals: with a fingerprint of
+   one byte, where first bytes are frequent (`\s+\d` in a text) the search
+   runs at 12 ns a byte. A longer fingerprint (`(?:abc|def)[0-9]+` has
+   three bytes) keeps it selective. */
+static bool prefilter_slow_when_dense(const ink_program_body_t* b) {
+  if (b->prefilter.kind != INK_PREFILTER_LITERALS) return false;
+  const ink_teddy_t* t = b->prefilter_needle.teddy;
+  return t != NULL && !t->single_bytes && t->num_masks == 1 &&
+         t->begins[INK_TEDDY_BUCKETS] > INK_TEDDY_BUCKETS;
+}
+
+bool naraku_regex_jit_prefilter_literals(const nk_program_t* prog) {
+  return ink_program_body(prog)->prefilter.kind == INK_PREFILTER_LITERALS;
+}
+
+bool naraku_regex_jit_prefilter_weak(const nk_program_t* prog) {
+  return prefilter_slow_when_dense(ink_program_body(prog));
+}
+
 int naraku_regex_jit_prefilter_first(const nk_program_t* prog, const uint8_t* str,
-    size_t len, size_t start, size_t from, size_t* pos) {
+    size_t len, size_t start, size_t from, const uint8_t* table, size_t* pos) {
   const ink_program_body_t* b = ink_program_body(prog);
+  if (table != NULL && from <= len && prefilter_slow_when_dense(b) &&
+      prefilter_supported(prog, b)) {
+    size_t end = len - from > NARAKU_REGEX_JIT_SCOUT ? from + NARAKU_REGEX_JIT_SCOUT : len;
+    /* No early exit: 16 loads cost less than a branch that is hard to
+       predict. */
+    unsigned hit = 0;
+    for (size_t i = from; i < end; i++) hit |= table[str[i]];
+    if (hit) {
+      *pos = from;
+      return NARAKU_REGEX_JIT_PF_DENSE;
+    }
+  }
   ink_interrupt_state_t interrupt = {0};
   ink_prefilter_cursor_t cur;
   return prefilter_start(prog, b, str, len, start, from, &interrupt, &cur, pos);
@@ -202,9 +241,13 @@ int naraku_regex_jit_prefilter_first(const nk_program_t* prog, const uint8_t* st
 
 int naraku_regex_jit_prefilter_search(const nk_program_t* prog,
     naraku_regex_jit_entry entry, void* ctx, const uint8_t* str,
-    size_t len, size_t start, size_t from, size_t* tries,
+    size_t len, size_t start, size_t from, size_t near, bool dense,
     size_t* captures, size_t* matched_at) {
   const ink_program_body_t* b = ink_program_body(prog);
+  if (dense && from <= len && prefilter_slow_when_dense(b) && prefilter_supported(prog, b)) {
+    *matched_at = from;
+    return NARAKU_REGEX_JIT_PF_DENSE;
+  }
   ink_interrupt_state_t interrupt = {0};
   ink_prefilter_cursor_t cur;
   size_t pos;
@@ -212,11 +255,14 @@ int naraku_regex_jit_prefilter_search(const nk_program_t* prog,
   if (r != NARAKU_REGEX_JIT_PF_FOUND) return r;
   nk_scheme_t scheme = b->enc->scheme;
   bool ascii = (b->scheme_flags & NK_SCHEME_FLAG_ASCII_COMPATIBLE) != 0;
+  size_t resumed = from;
   for (;;) {
     if (cur.err != NK_SUCCESS) return NARAKU_REGEX_JIT_PF_BAIL;
     if (pos == SIZE_MAX) return NARAKU_REGEX_JIT_PF_NONE;
-    if (*tries == 0) return NARAKU_REGEX_JIT_PF_BAIL;
-    --*tries;
+    if (pos - resumed < near) {
+      *matched_at = pos;
+      return NARAKU_REGEX_JIT_PF_DENSE;
+    }
     int64_t result = entry(ctx, str, len, pos, captures);
     if (result == 1) {
       *matched_at = pos;
@@ -229,6 +275,7 @@ int naraku_regex_jit_prefilter_search(const nk_program_t* prog,
        then keep using the same cursor and its cached needle. */
     size_t next = ink_char_end(scheme, ascii, str, len, pos);
     if (next <= pos || next > len) return NARAKU_REGEX_JIT_PF_BAIL;
+    resumed = next;
     pos = ink_prefilter_next_try(b, scheme, ascii, str, len, next, start, &cur);
   }
 }

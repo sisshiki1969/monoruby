@@ -17,11 +17,15 @@
 //! common core; lookaround, back references, repeats with counters, case
 //! folding and the rest leave a program to naraku), only for an
 //! ASCII-compatible encoding. Tiny searches retain the inline byte filter;
-//! longer searches first probe a short ASCII prefix, then let naraku's
+//! longer searches first probe a short ASCII prefix (with a few steps
+//! only where the prefilter is one cheap literal), then let naraku's
 //! prefilter skip to the first position that can begin a match, pick the
-//! candidates of a short window after it with the byte filter again, and
-//! past the window delegate candidate selection to the prefilter, sharing
-//! the same budget over a bounded number of anchored tries.
+//! candidates of a window after it with the byte filter again, and past
+//! the window take turns: the prefilter while its candidates are far
+//! apart, the byte filter where they are close (and all along where the
+//! prefilter is a weak Teddy). The tries share the same budget, and a
+//! search whose failed tries took more steps than naraku's DFA would
+//! have counts as a bail.
 //!
 //! ## The code
 //!
@@ -74,20 +78,39 @@ const MAX_CODE_BYTES: usize = 64 << 20;
 /// Avoid the program lock and C call for truly tiny searches. Larger
 /// searches use naraku's prefilter, with no length limit.
 pub(crate) const TINY_SEARCH: usize = 32;
-/// How many anchored tries a prefilter-assisted search makes (after the
-/// probe) before it hands the call to naraku, whose DFA and memo table
-/// handle a dense run of false candidates better. Within the window of
-/// the byte filter the tries go on past it while they are sparse.
+/// How many anchored tries the byte filter of a prefilter-assisted
+/// search picks before the search looks at how close they are: with
+/// one position in three or more tried, it hands the call to naraku,
+/// whose DFA and memo table handle a dense run of false candidates
+/// better.
 const PREFILTER_TRIES: usize = 64;
 /// How far past the prefilter's first candidate the byte filter picks
 /// the candidates: the prefilter searches its needle again after each
 /// failed try, which costs more than the filter over a short distance.
 const PREFILTER_WINDOW: usize = 1024;
+/// The window after a run the prefilter skipped, and the longest one:
+/// a window doubles while the prefilter's next candidate is close to
+/// its end, so that a text of close candidates asks it rarely.
+const PREFILTER_WINDOW_FIRST: usize = 256;
+const PREFILTER_WINDOW_MIN: usize = 64;
+const PREFILTER_WINDOW_MAX: usize = 4096;
+/// A prefilter candidate less than this many bytes after the last try
+/// is close: the byte filter scans that far for less than the
+/// prefilter's next candidate costs.
+/// The steps of the probe before a prefilter of one literal.
+const PROBE_STEPS: i64 = 16;
+/// A search that took more steps than this, and more than two for
+/// three bytes it covered, counts as a bail in the decision to turn the
+/// route off: naraku would have been faster (a step costs 2.5 ns or so
+/// with its share of a try, a byte in naraku's DFA 1.6 to 2).
+const COSTLY_STEPS: usize = 64;
+const PREFILTER_NEAR: usize = 32;
 
 /// `naraku_regex_jit_prefilter_*` results (`csrc/jit_view.h`).
 const PF_UNSUPPORTED: i32 = -2;
 const PF_NONE: i32 = 0;
 const PF_FOUND: i32 = 1;
+const PF_DENSE: i32 = 2;
 
 /// What a compiled program works in, on the caller's stack.
 #[repr(C)]
@@ -137,6 +160,18 @@ pub(crate) struct Code {
     filter: Filter,
     /// Skip a byte 0x80..0xBF (UTF-8 and its kin) in a search.
     heads_only: bool,
+    /// The program reads where the search began (`\G`): a try cannot be
+    /// handed to naraku alone, which would begin a search there.
+    gstart: bool,
+    /// The prefilter was a search of several literals when the code was
+    /// compiled (a hint: the body may have been replaced since).
+    literals: bool,
+    /// That search is slow where its literals' first bytes are frequent
+    /// (the same kind of hint).
+    weak: bool,
+    /// The program begins with a run (`\w+@`, which is one character
+    /// and a run): a try that fails can be as long as the subject.
+    run_first: bool,
     /// Check every result against naraku (`MONORUBY_REGEXP_JIT_VERIFY`).
     pub(crate) verify: bool,
 }
@@ -225,14 +260,15 @@ impl Code {
 
     /// A long search first speculates on a few ASCII positions, then asks
     /// naraku's prefilter for the first position that can begin a match,
-    /// tries the positions after it with the byte filter over a short
-    /// window, and only past the window hands candidate selection to the
-    /// prefilter. The common case of a match near the beginning needs
-    /// neither a C call nor the program lock, the prefilter skips a long
-    /// run that cannot match in one pass, and the per-candidate cost of
-    /// the prefilter (it searches its needle again after each failed try)
-    /// is paid only far from the first candidate. The tries after the
-    /// probe are bounded by [`PREFILTER_TRIES`]. The whole subject, not a
+    /// tries the positions after it with the byte filter over a window,
+    /// and past the window lets the prefilter pick the candidates while
+    /// they are far apart. The common case of a match near the beginning
+    /// needs neither a C call nor the program lock, the prefilter skips a
+    /// long run that cannot match in one pass, and the per-candidate cost
+    /// of the prefilter (it searches its needle again after each failed
+    /// try) is paid only for candidates far from each other. The tries
+    /// are bounded by the budget, and by [`PREFILTER_TRIES`] where most
+    /// positions are tried. The whole subject, not a
     /// truncated slice, is passed to the entry, so anchors and matches
     /// crossing the probe are intact.
     pub(crate) fn search_hybrid<H>(
@@ -242,53 +278,156 @@ impl Code {
         start: usize,
         caps: *mut usize,
         lock: impl Fn() -> H,
+        naraku_at: impl Fn(usize) -> Option<bool>,
+        costly: &mut bool,
     ) -> Outcome {
         let mut ctx = MaybeUninit::<Ctx>::uninit();
         let ctx = Self::new_ctx(s.len(), start, &mut ctx);
-        let try_at = |i: usize| match (self.entry)(ctx.cast(), s.as_ptr(), s.len(), i, caps) {
-            1 => Some(Outcome::Match(i)),
-            0 => None,
-            _ => Some(Outcome::Bail),
+        // SAFETY: new_ctx wrote the budget, and the code keeps it valid.
+        let full = unsafe { (*ctx).budget };
+        let mut alone = false;
+        let r = self.hybrid(program, ctx, s, start, caps, &lock, &naraku_at, &mut alone);
+        // What the tries that failed spent against what the search
+        // covered: naraku's DFA takes 2 ns a byte or so whatever the
+        // pattern, while each position costs this code a try (`\d+\z`
+        // in a log, `[a-z]+@` among words: every letter of a word begins
+        // a run to its end). The try that matched is left out: `.*foo`
+        // runs over a whole line once, and three times faster here.
+        // SAFETY: as above.
+        let (used, covered) = unsafe {
+            let covered = match r {
+                Outcome::Match(at) => at - start + 1,
+                Outcome::NoMatch => s.len() - start,
+                _ => return r,
+            };
+            ((full - (*ctx).budget) as usize, covered)
         };
-        // Do not scan an arbitrary dense sequence of candidate positions
-        // before the prefilter. Its mandatory needle can rule out all of
-        // them in one pass. The probe is limited to 16 ASCII positions,
-        // so that where it stops is a character boundary.
+        // Where the probe is all there is, naraku is no DFA either
+        // (`.*foo` takes it three times as long), and behind a weak
+        // prefilter it is slower than any number of tries (`\s+\d` in
+        // indented code: 5 ns a byte).
+        *costly = !alone
+            && !self.weak
+            && used > COSTLY_STEPS
+            && used.saturating_mul(3) > covered.saturating_mul(2);
+        r
+    }
+
+    fn hybrid<H>(
+        &self,
+        program: *const nk_program_t,
+        ctx: *mut Ctx,
+        s: &[u8],
+        start: usize,
+        caps: *mut usize,
+        lock: &impl Fn() -> H,
+        naraku_at: &impl Fn(usize) -> Option<bool>,
+        alone: &mut bool,
+    ) -> Outcome {
+        let (entry, base, len) = (self.entry, s.as_ptr(), s.len());
+        let try_at = move |i: usize| entry(ctx.cast(), base, len, i, caps);
         let table = match &self.filter {
             Filter::BeginString => {
                 if start != 0 {
                     return Outcome::NoMatch;
                 }
-                return try_at(start).unwrap_or(Outcome::NoMatch);
+                return match try_at(start) {
+                    1 => Outcome::Match(start),
+                    0 => Outcome::NoMatch,
+                    _ => Outcome::Bail,
+                };
             }
             Filter::Table(t) => Some(&**t),
             Filter::Any => None,
         };
+        // Do not scan an arbitrary dense sequence of candidate positions
+        // before the prefilter. Its mandatory needle can rule out all of
+        // them in one pass. The probe is limited to 16 ASCII positions,
+        // so that where it stops is a character boundary.
+        //
+        // A prefilter of one literal is cheap and precise, and a try can
+        // be long before it fails (`\w+@` runs to the end of a word at
+        // each position): the probe gets a few steps only there, enough
+        // for a match that begins at once, and the prefilter is asked
+        // when they run out. A run is not cut short by the steps, so a
+        // program that begins with one is not probed at all.
         let end = s.len().min(start.saturating_add(16));
         let mut from = start;
         let mut seen = 0;
+        let mut cut = !self.literals && self.run_first;
+        let probe_end = if cut { start } else { end };
+        // SAFETY: the context is live and the code is not running.
+        let full = unsafe { (*ctx).budget };
+        if !self.literals {
+            unsafe { (*ctx).budget = PROBE_STEPS };
+        }
+        let restore = move || {
+            if !self.literals {
+                // SAFETY: as above.
+                unsafe { (*ctx).budget = full - (PROBE_STEPS - (*ctx).budget) };
+            }
+        };
+        while from < probe_end {
+            let b = s[from];
+            if b >= 0x80 {
+                break;
+            }
+            if table.is_none_or(|t| t[b as usize]) {
+                // SAFETY: as above.
+                let before = unsafe { (*ctx).budget };
+                match try_at(from) {
+                    1 => {
+                        // The try that matched is not charged: see
+                        // search_hybrid.
+                        unsafe { (*ctx).budget = before };
+                        restore();
+                        return Outcome::Match(from);
+                    }
+                    0 => seen += 1,
+                    _ if self.literals => return Outcome::Bail,
+                    _ => {
+                        cut = true;
+                        break;
+                    }
+                }
+            }
+            from += 1;
+        }
+        restore();
+        // The positions before `from` are tried; the search goes on from
+        // there with the original start, for the prefilter's anchor
+        // semantics. Where the byte filter let the probe try more than
+        // one position, such positions are close together here, and a
+        // prefilter of several literals stops at each of them (`\s+\d`
+        // in a text is 10 times slower through it): the byte filter
+        // picks the candidates of the first window by itself. A search
+        // of one literal is asked all the same: it is cheap, and it may
+        // know better than the first byte (`[a-z_]+\(` looks for `(`).
+        let dense = table.is_some() && seen >= 2 && self.literals;
+        let r = self
+            .search_prefiltered_from(program, ctx, s, start, from, dense, caps, lock, naraku_at);
+        if !cut || !matches!(r, Outcome::Unsupported) {
+            return r;
+        }
+        // The body's search cannot be driven from here (`.*foo`, which
+        // naraku searches by skipping): the probe is all there is, with
+        // all the steps this time.
+        *alone = true;
         while from < end {
             let b = s[from];
             if b >= 0x80 {
                 break;
             }
             if table.is_none_or(|t| t[b as usize]) {
-                if let Some(r) = try_at(from) {
-                    return r;
+                match try_at(from) {
+                    1 => return Outcome::Match(from),
+                    0 => {}
+                    _ => return Outcome::Bail,
                 }
-                seen += 1;
             }
             from += 1;
         }
-        // The positions before `from` are tried; the search goes on from
-        // there with the original start, for the prefilter's anchor
-        // semantics. Where the byte filter let the probe try more than
-        // one position, such positions are close together here, and the
-        // prefilter's needle search stops at each of them (`\s+\d` in
-        // a text is 10 times slower through it): the byte filter picks
-        // the candidates of the first window by itself.
-        let dense = table.is_some() && seen >= 2;
-        self.search_prefiltered_from(program, ctx, s, start, from, dense, caps, &lock)
+        Outcome::Unsupported
     }
 
     /// The prefilter route alone (no probe), used by the differential
@@ -301,15 +440,19 @@ impl Code {
         start: usize,
         caps: *mut usize,
         lock: impl Fn() -> H,
+        naraku_at: impl Fn(usize) -> Option<bool>,
     ) -> Outcome {
         let mut ctx = MaybeUninit::<Ctx>::uninit();
         let ctx = Self::new_ctx(s.len(), start, &mut ctx);
-        self.search_prefiltered_from(program, ctx, s, start, start, false, caps, &lock)
+        self.search_prefiltered_from(
+            program, ctx, s, start, start, false, caps, &lock, &naraku_at,
+        )
     }
 
     /// The search from `from` (a character boundary at or after `start`)
-    /// on: the prefilter's first candidate (`from` itself when `dense`),
-    /// then the byte filter over [`PREFILTER_WINDOW`] bytes, then the
+    /// on: the prefilter's first candidate (`from` itself when `dense`,
+    /// or when the prefilter is slow among close candidates and one is
+    /// near), then in turns the byte filter over a window and the
     /// prefilter's candidates. The lock is held around each use of the
     /// program's body, which can be replaced on the fast-to-full
     /// compilation upgrade.
@@ -323,6 +466,7 @@ impl Code {
         dense: bool,
         caps: *mut usize,
         lock: &impl Fn() -> H,
+        naraku_at: &impl Fn(usize) -> Option<bool>,
     ) -> Outcome {
         let len = s.len();
         let cand = if dense {
@@ -333,79 +477,158 @@ impl Code {
             // SAFETY: the body is stable under the lock; `from` is a
             // character boundary within the subject.
             let result = unsafe {
-                naraku_regex_jit_prefilter_first(program, s.as_ptr(), len, start, from, &mut first)
+                let table = match &self.filter {
+                    Filter::Table(t) => t.as_ptr().cast::<u8>(),
+                    _ => std::ptr::null(),
+                };
+                naraku_regex_jit_prefilter_first(
+                    program,
+                    s.as_ptr(),
+                    len,
+                    start,
+                    from,
+                    table,
+                    &mut first,
+                )
             };
             match result {
-                PF_FOUND => first,
+                PF_FOUND | PF_DENSE => first,
                 PF_NONE => return Outcome::NoMatch,
                 PF_UNSUPPORTED => return Outcome::Unsupported,
                 _ => return Outcome::Bail,
             }
         };
-        // No position before `cand` can begin a match. Within the window
-        // the byte filter is cheaper per candidate than the prefilter.
-        // Past [`PREFILTER_TRIES`] tries it goes on only while fewer than
-        // one position in three is tried: a failed try is cheap then, and
-        // the code is faster than naraku (candidates four bytes apart:
-        // 1.4 ns a byte against 2.1), while with most positions tried
-        // (`[a-z]+[0-9]` in a text) naraku's DFA is twice as fast.
+        // No position before `cand` can begin a match. The search goes
+        // on in turns: the byte filter over a window, then the prefilter
+        // for as long as its candidates are far apart, then the byte
+        // filter again from the first close one.
+        //
+        // In a window, past [`PREFILTER_TRIES`] tries the search goes on
+        // only while fewer than one position in three is tried: a failed
+        // try is cheap then, and the code is faster than naraku
+        // (candidates four bytes apart: 1.4 ns a byte against 2.1), while
+        // with most positions tried (`[a-z]+[0-9]` in a text) naraku's
+        // DFA is twice as fast.
+        let mut cand = cand;
+        let table = match &self.filter {
+            Filter::Table(t) => Some(&**t),
+            _ => None,
+        };
+        // Behind a weak prefilter the byte filter is the better of the
+        // two all along. Otherwise it is a guess that candidates are
+        // close here, and it scans slower than the prefilter where they
+        // are not: a short window first, which grows where they are.
+        let mut window = if self.weak {
+            PREFILTER_WINDOW
+        } else {
+            PREFILTER_WINDOW_FIRST
+        };
         let mut tried = 0;
-        let mut wend = cand.saturating_add(PREFILTER_WINDOW).min(len);
-        if self.heads_only {
-            while wend < len && s[wend] & 0xc0 == 0x80 {
-                wend += 1;
+        let mut scanned = 0;
+        let mut handed = 0;
+        loop {
+            let tried_before = tried;
+            let mut wend = cand.saturating_add(window).min(len);
+            if self.heads_only {
+                while wend < len && s[wend] & 0xc0 == 0x80 {
+                    wend += 1;
+                }
             }
-        }
-        let last = if wend == len { len + 1 } else { wend };
-        for i in cand..last {
-            let c = if i < len { s[i] as usize } else { 256 };
-            let candidate = match &self.filter {
-                Filter::Table(t) => t[c],
-                _ => true,
+            let last = if wend == len { len + 1 } else { wend };
+            for i in cand..last {
+                let c = if i < len { s[i] as usize } else { 256 };
+                if !table.is_none_or(|t| t[c])
+                    || (i != cand && self.heads_only && c & 0x1c0 == 0x80)
+                {
+                    continue;
+                }
+                if tried >= PREFILTER_TRIES && tried * 3 > scanned + (i - cand) {
+                    return Outcome::Bail;
+                }
+                tried += 1;
+                // SAFETY: the context is live and the code is not running.
+                let before = unsafe { (*ctx).budget };
+                match (self.entry)(ctx.cast(), s.as_ptr(), len, i, caps) {
+                    1 => {
+                        unsafe { (*ctx).budget = before };
+                        return Outcome::Match(i);
+                    }
+                    0 => {}
+                    _ => {
+                        // The code gave this try up (a character >= 0x80
+                        // to read, as at each `—` for `\s`). naraku makes
+                        // this one try, at 100 ns or so, and the search
+                        // goes on: a few of them cost less than the
+                        // whole search in naraku.
+                        handed += 1;
+                        if self.gstart || handed * 64 > scanned + (i - cand) + 256 {
+                            return Outcome::Bail;
+                        }
+                        match naraku_at(i) {
+                            Some(true) => return Outcome::Match(i),
+                            Some(false) => {}
+                            None => return Outcome::Bail,
+                        }
+                    }
+                }
+            }
+            if wend == len {
+                return Outcome::NoMatch;
+            }
+            // One byte in 64 or more passed the filter in this window.
+            let dense = matches!(self.filter, Filter::Table(_))
+                && (tried - tried_before) * 64 >= wend - cand;
+            scanned += wend - cand;
+            // Past the window the prefilter picks the candidates, which
+            // skips a run that cannot match in one pass but costs 20 to
+            // 50 ns for each candidate. It hands one that is close to the
+            // last try back to the byte filter.
+            let mut at = 0;
+            // SAFETY: as above.
+            let before = unsafe { (*ctx).budget };
+            let result = {
+                let _held = lock();
+                // SAFETY: program's body is stable under the lock; the
+                // entry and context have the C ABI, and caps fits all the
+                // groups or is null for a predicate (the prefilter only
+                // forwards it); `wend` is a character boundary.
+                unsafe {
+                    naraku_regex_jit_prefilter_search(
+                        program,
+                        Some(self.entry),
+                        ctx.cast(),
+                        s.as_ptr(),
+                        len,
+                        start,
+                        wend,
+                        PREFILTER_NEAR,
+                        dense,
+                        caps,
+                        &mut at,
+                    )
+                }
             };
-            if !candidate || (i != cand && self.heads_only && c & 0x1c0 == 0x80) {
-                continue;
-            }
-            if tried >= PREFILTER_TRIES && tried * 3 > i - cand {
-                return Outcome::Bail;
-            }
-            tried += 1;
-            match (self.entry)(ctx.cast(), s.as_ptr(), len, i, caps) {
-                1 => return Outcome::Match(i),
-                0 => {}
+            match result {
+                PF_FOUND => {
+                    // The few far tries before the match go with it.
+                    unsafe { (*ctx).budget = before };
+                    return Outcome::Match(at);
+                }
+                PF_NONE => return Outcome::NoMatch,
+                PF_UNSUPPORTED => return Outcome::Unsupported,
+                PF_DENSE => {}
                 _ => return Outcome::Bail,
             }
-        }
-        if wend == len {
-            return Outcome::NoMatch;
-        }
-        // What the window left of the tries: the prefilter's candidates
-        // cost more each.
-        let mut tries = PREFILTER_TRIES.saturating_sub(tried);
-        let mut matched_at = 0;
-        let _held = lock();
-        // SAFETY: the lock stabilizes the body. The entry and context
-        // have the C ABI. caps fits all the groups or is null for a
-        // predicate (the prefilter only forwards it).
-        let result = unsafe {
-            naraku_regex_jit_prefilter_search(
-                program,
-                Some(self.entry),
-                ctx.cast(),
-                s.as_ptr(),
-                len,
-                start,
-                wend,
-                &mut tries,
-                caps,
-                &mut matched_at,
-            )
-        };
-        match result {
-            PF_FOUND => Outcome::Match(matched_at),
-            PF_NONE => Outcome::NoMatch,
-            PF_UNSUPPORTED => Outcome::Unsupported,
-            _ => Outcome::Bail,
+            // Where the candidates stayed close (the prefilter tried
+            // none), it is asked again only after a longer window; after
+            // a run it skipped, a short window sees whether they are
+            // close only here.
+            window = if at - wend < PREFILTER_NEAR {
+                (window * 2).min(PREFILTER_WINDOW_MAX)
+            } else {
+                PREFILTER_WINDOW_MIN
+            };
+            cand = at;
         }
     }
 }
@@ -435,6 +658,15 @@ impl View {
         // SAFETY: the program is live and `set` is one of its sets.
         unsafe { naraku_regex_jit_set(self.prog, set, out.as_mut_ptr()) };
         out
+    }
+
+    /// Whether the set has a character >= 0x80. Without one, a byte >=
+    /// 0x80 is not in the set whatever character it is part of (the
+    /// encodings compiled here give such a byte to no ASCII character),
+    /// and the code need not read that character.
+    fn set_high(&self, set: u32) -> bool {
+        // SAFETY: the program is live and `set` is one of its sets.
+        unsafe { naraku_regex_jit_set_high(self.prog, set) }
     }
 
     fn peek(&self, str: u32) -> [u8; 257] {
@@ -496,6 +728,20 @@ pub(crate) fn compile(
     // A search tries only the heads of characters after its start (a byte
     // 0x80..0xBF continues a UTF-8 one).
     let heads_only = !info.single_byte;
+    let gstart = view
+        .insns
+        .iter()
+        .any(|insn| insn.op == NARAKU_JIT_END_PREVIOUS_MATCH);
+    // SAFETY: the program is live, and the caller holds its lock.
+    let literals = unsafe { naraku_regex_jit_prefilter_literals(prog) };
+    let run_first = view
+        .insns
+        .iter()
+        .filter(|insn| !matches!(insn.op, NARAKU_JIT_NOP | NARAKU_JIT_CAPTURE_BEGIN))
+        .take(3)
+        .any(|insn| insn.op == NARAKU_JIT_LOOP_SET);
+    // SAFETY: as above.
+    let weak = unsafe { naraku_regex_jit_prefilter_weak(prog) };
     let mut area = AREA.lock().unwrap_or_else(|e| e.into_inner());
     let area = area.get_or_insert_with(|| Area {
         jit: JitMemory::new(),
@@ -520,6 +766,10 @@ pub(crate) fn compile(
         predicate,
         filter,
         heads_only,
+        gstart,
+        literals,
+        weak,
+        run_first,
         verify,
     })
 }
@@ -550,10 +800,26 @@ fn filter(view: &View) -> Filter {
                 table(&|c| c == b)
             }
             NARAKU_JIT_SET => {
+                let high = view.set_high(insn.a);
                 let set = view.set(insn.a);
-                table(&|c| c >= 128 && c < 256 || c < 128 && set[c] != 0)
+                table(&|c| high && c >= 128 && c < 256 || c < 128 && set[c] != 0)
             }
-            NARAKU_JIT_SPLIT_PEEK | NARAKU_JIT_LOOP_PEEK | NARAKU_JIT_LOOP_SET => {
+            NARAKU_JIT_LOOP_SET => {
+                // As the run's own table: a byte the set cannot take
+                // begins a match only where the run may stop before it.
+                let high = view.set_high(insn.a);
+                let set = view.set(insn.a);
+                let peek = view.peek(insn.b);
+                table(&|c| {
+                    let take = if c < 128 {
+                        set[c] != 0
+                    } else {
+                        high && c < 256
+                    };
+                    peek[c] & 2 != 0 || peek[c] & 1 != 0 && take
+                })
+            }
+            NARAKU_JIT_SPLIT_PEEK | NARAKU_JIT_LOOP_PEEK => {
                 let peek = view.peek(insn.b);
                 table(&|c| peek[c] & 3 != 0)
             }
@@ -627,11 +893,12 @@ impl<'a> Gen<'a> {
     }
 
     /// A table of 256 bytes for a set read as a character: 1 in the set,
-    /// 0 not, 2 a byte >= 0x80 (bail).
+    /// 0 not, 2 a byte >= 0x80 of a set that has such characters (bail).
     fn char_table(&mut self, set: u32) -> DestLabel {
+        let high = if self.view.set_high(set) { 2 } else { 0 };
         let set = self.view.set(set);
         let bytes = (0..256)
-            .map(|c| if c >= 128 { 2 } else { set[c] })
+            .map(|c| if c >= 128 { high } else { set[c] })
             .collect();
         self.table(bytes)
     }
@@ -1046,8 +1313,10 @@ impl<'a> Gen<'a> {
     ///
     /// The table has one byte for each byte and one for the end: bit 0 to
     /// take the character and go on, bit 1 when the run may stop before it
-    /// (an exit), bit 3 to bail (a character >= 0x80 the VM would read).
+    /// (an exit), bit 3 to bail (a character >= 0x80 the VM would read,
+    /// for a set that has such characters).
     fn loop_set(&mut self, i: usize, set: u32, peek: u32) {
+        let high = self.view.set_high(set);
         let set = self.view.set(set);
         let peek = self.view.peek(peek);
         let mut bytes = vec![0u8; 257];
@@ -1055,7 +1324,7 @@ impl<'a> Gen<'a> {
             let ways = peek[c] & 3;
             bytes[c] = if c < 128 {
                 (ways & 2) | u8::from(ways & 1 != 0 && set[c] != 0)
-            } else if ways & 1 != 0 {
+            } else if ways & 1 != 0 && high {
                 8
             } else {
                 ways & 2
