@@ -141,6 +141,11 @@
 //!   native frame being emitted, at a static distance, when the caller is
 //!   the framed frame the chain runs in or a frameless frame of the chain
 //!   (`AsmInst::YieldWindowLfp`), and further up the chain otherwise.
+//!   A block that never looks at its home — no `self`, no instance
+//!   variable, its outer locals reached at their static distance — gets
+//!   none written at the `yield`: the static distance is recorded for the
+//!   materializing exits, which write the home's LFP and `self` into the
+//!   window themselves (`block_self_free`, `InlineCtx::lazy_home`).
 //! - A materializing exit writes the call site's block into the
 //!   iterator's header (`BlockHandler::from_caller`,
 //!   `InlineCtx::block_handler`), so the interpreter finishing the call
@@ -150,6 +155,13 @@
 //! The `to_enum(..) { size }` of the iterator's `unless block_given?` arm
 //! passes `body_ok` as a call with a block, and is never compiled:
 //! `block_given?` folds to `true` at a call site with a literal block.
+//!
+//! An iterator is only tried frameless with a block that could run
+//! frameless itself (`eligible`): the attempt would otherwise compile the
+//! block framed before the `yield` rolls everything back. The iterators
+//! written with this in mind keep the loop that matters in a body under
+//! [`FRAMELESS_MAX_BYTECODES`] and call a helper for every other shape
+//! (`Range#each` / `__each_generic`, `Numeric#step` / `__step_generic`).
 
 use super::*;
 use super::method_call::SpecializedCompileResult;
@@ -232,6 +244,32 @@ pub(super) fn eligible(
         && call_site_ok(store, func_id, callid, true, true)
         && (func.req_num()..=func.reqopt_num()).contains(&cs.pos_num)
         && body_ok(store, iseq_id, false, cs.block_fid.is_some())
+        // An iterator runs frameless only when its block does (a block
+        // frame is a frame): with a block that cannot, the attempt would
+        // compile the iterator and then the whole block, framed, only to
+        // roll both back at the `yield` — for every site and every walk
+        // of the loop around it (optcarrot's `341.step(589, 8) do .. end`
+        // around a hundred lines of PPU: 3% of a 180-frame run).
+        && cs
+            .block_fid
+            .is_none_or(|fid| block_could_run_frameless(store, fid) || !yields(store, iseq_id))
+}
+
+/// Could the literal block *fid* run frameless at some `yield`
+/// ([`yield_eligible`] without the yield site)?
+fn block_could_run_frameless(store: &Store, fid: FuncId) -> bool {
+    store[fid]
+        .is_iseq()
+        .is_some_and(|bi| callee_shape_ok(store, fid, bi, false) && body_ok(store, bi, true, false))
+}
+
+/// Does the body of *iseq_id* `yield`?
+fn yields(store: &Store, iseq_id: ISeqId) -> bool {
+    let iseq = &store[iseq_id];
+    (0..iseq.bytecode().len()).any(|i| {
+        let pc = iseq.get_pc(BcIndex::from(i));
+        matches!(TraceIr::from_pc(pc, store), TraceIr::Yield { .. })
+    })
 }
 
 ///
@@ -418,10 +456,7 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
                         Some(_) if given => true,
                         Some(fid) => {
                             frameless_iterator_cached(store, callid, &cache)
-                                && store[fid].is_iseq().is_some_and(|bi| {
-                                    callee_shape_ok(store, fid, bi, false)
-                                        && body_ok(store, bi, true, false)
-                                })
+                                && block_could_run_frameless(store, fid)
                         }
                     }
             }

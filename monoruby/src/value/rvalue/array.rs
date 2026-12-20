@@ -444,6 +444,10 @@ impl ArrayInner {
         *self = ArrayInner::from(SmallVec::from_vec(v));
     }
 
+    // Inlined into `Array::push`: left to the optimizer, an unrelated
+    // change elsewhere in the crate flips whether it is, and the call is
+    // 1% of an optcarrot run.
+    #[inline]
     pub fn push(&mut self, value: Value) {
         self.owned_mut().push(value);
     }
