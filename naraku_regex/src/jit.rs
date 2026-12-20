@@ -1,0 +1,1049 @@
+//! A JIT for naraku's backtracking VM (x86-64).
+//!
+//! A program that a [`Matcher`](crate::matcher::Matcher) runs often enough
+//! is compiled to native code here: naraku's own instructions, one by one,
+//! with the same semantics as its VM (`naraku/src/engine/vm.c`). The code
+//! reads the subject as ASCII and gives up — *bails* — when that is not
+//! enough; the matcher then runs the same call in naraku from scratch, so a
+//! bail costs only the work done before it. The code bails
+//!
+//! - on a byte >= 0x80 that it would have to read as a character (one that
+//!   is only compared, as in a literal or a peek table, is fine),
+//! - when its step budget runs out (a match that backtracks a lot belongs
+//!   to naraku, whose memoization keeps it linear), and
+//! - when its backtrack stack is full.
+//!
+//! Only the instructions of [`naraku_regex_jit_op`] are compiled (the
+//! common core; lookaround, back references, repeats with counters, case
+//! folding and the rest leave a program to naraku), only for an
+//! ASCII-compatible encoding, and only anchored matches and searches over a
+//! short rest of the subject: a long search is naraku's, whose prefilter
+//! and DFA skip the subject far faster than trying each position.
+//!
+//! ## The code
+//!
+//! `extern "C" fn(ctx: *mut Ctx, s: *const u8, len: usize, start: usize,
+//! caps: *mut usize) -> i64` tries one start position: 1 with the groups in
+//! `caps` (2 × (groups + 1) entries), 0 for no match from there, -1 to hand
+//! the call to naraku. A search calls it for each position that can begin
+//! a match ([`Filter`]); the budget in `Ctx` is shared by the tries.
+//!
+//! Registers: `rdi` the `Ctx`, `r8` the subject, `r9` its length, `rdx` the
+//! position, `r10` the top of the backtrack stack, `r11` the groups; `rax`,
+//! `rcx` and `rsi` are scratch. Nothing callee-saved is used.
+//!
+//! The backtrack stack (in the `Ctx`) holds entries of four words, the
+//! first the address to resume at; a failure pops one, loads its words into
+//! `rdx`, `rcx` and `rax` and jumps there. A choice resumes at an
+//! instruction with the position in `rdx`. An undo entry restores groups
+//! (the address is a stub that writes them back and fails again). A greedy
+//! run of a `LOOP_SET` pushes one entry for all its exits (the first and
+//! the last position, `rdx` and `rcx`), whose stub resumes at the last and
+//! pushes the rest again, rather than one choice per character as the VM
+//! does (`PUSH_EXITS`).
+//!
+//! The code is stateless, so it runs outside the matcher's lock, and lives
+//! in one code area for the process (the test harness shares compiled
+//! regexes between interpreters). It is never freed: a program is compiled
+//! once it is hot, and the area stops taking code at [`MAX_CODE_BYTES`].
+
+use crate::*;
+use monoasm::*;
+use monoasm_macro::monoasm;
+use std::mem::{MaybeUninit, offset_of};
+use std::sync::Mutex;
+
+/// The groups a compiled program may have, the whole match included.
+pub(crate) const MAX_GROUPS: usize = 32;
+/// The entries of the backtrack stack.
+const STACK_ENTRIES: usize = 256;
+/// The instructions a compiled program may have.
+const MAX_INSNS: usize = 1024;
+/// What the code area takes before it stops compiling.
+const MAX_CODE_BYTES: usize = 64 << 20;
+/// A search tries the positions itself only over this many bytes at most;
+/// a longer one is naraku's.
+pub(crate) const SEARCH_WINDOW: usize = 1024;
+
+/// What a compiled program works in, on the caller's stack.
+#[repr(C)]
+pub(crate) struct Ctx {
+    /// Steps left: a failure, a backward jump, a character of a run.
+    budget: i64,
+    /// Where the try began (the match's start).
+    start: usize,
+    /// Where the search began (`\G`).
+    gstart: usize,
+    /// The end of `stack`.
+    limit: *mut u64,
+    /// Scratch for a `LOOP_SET` run.
+    run_start: usize,
+    run_last: usize,
+    /// Where each group open now began (the VM's `starts`).
+    starts: [usize; MAX_GROUPS],
+    stack: [[u64; 4]; STACK_ENTRIES],
+}
+
+const BUDGET: i32 = offset_of!(Ctx, budget) as i32;
+const START: i32 = offset_of!(Ctx, start) as i32;
+const GSTART: i32 = offset_of!(Ctx, gstart) as i32;
+const LIMIT: i32 = offset_of!(Ctx, limit) as i32;
+const RUN_START: i32 = offset_of!(Ctx, run_start) as i32;
+const RUN_LAST: i32 = offset_of!(Ctx, run_last) as i32;
+const STARTS: i32 = offset_of!(Ctx, starts) as i32;
+const STACK: i32 = offset_of!(Ctx, stack) as i32;
+
+type Entry = extern "C" fn(*mut Ctx, *const u8, usize, usize, *mut usize) -> i64;
+
+/// Which positions can begin a match, from the first instruction that
+/// reads: a search calls the code only there.
+enum Filter {
+    /// Any position.
+    Any,
+    /// Only the start of the subject (`\A`).
+    BeginString,
+    /// A position whose byte (or the end, 256) is set.
+    Table(Box<[bool; 257]>),
+}
+
+/// A compiled program.
+pub(crate) struct Code {
+    entry: Entry,
+    filter: Filter,
+    /// Skip a byte 0x80..0xBF (UTF-8 and its kin) in a search.
+    heads_only: bool,
+    /// Check every result against naraku (`MONORUBY_REGEXP_JIT_VERIFY`).
+    pub(crate) verify: bool,
+}
+
+/// The outcome of a call.
+pub(crate) enum Outcome {
+    /// A match that began here (the groups are written).
+    Match(usize),
+    NoMatch,
+    /// Hand the call to naraku.
+    Bail,
+}
+
+impl Code {
+    fn new_ctx(len: usize, start: usize, ctx: &mut MaybeUninit<Ctx>) -> *mut Ctx {
+        let p = ctx.as_mut_ptr();
+        let rest = (len - start) as i64;
+        // SAFETY: the fields are written before the code reads them; the
+        // rest of the `Ctx` (the stack, the starts) the code writes first.
+        unsafe {
+            (*p).budget = (256 + 16 * rest).min(1 << 17);
+            (*p).gstart = start;
+            (*p).limit = ((*p).stack.as_mut_ptr() as *mut u64).add(STACK_ENTRIES * 4);
+        }
+        p
+    }
+
+    /// An anchored match at `start`.
+    pub(crate) fn match_at(&self, s: &[u8], start: usize, caps: *mut usize) -> Outcome {
+        let mut ctx = MaybeUninit::<Ctx>::uninit();
+        let ctx = Self::new_ctx(s.len(), start, &mut ctx);
+        match (self.entry)(ctx, s.as_ptr(), s.len(), start, caps) {
+            1 => Outcome::Match(start),
+            0 => Outcome::NoMatch,
+            _ => Outcome::Bail,
+        }
+    }
+
+    /// A search from `start` to the end, which must be at most
+    /// [`SEARCH_WINDOW`] bytes away.
+    pub(crate) fn search(&self, s: &[u8], start: usize, caps: *mut usize) -> Outcome {
+        let mut ctx = MaybeUninit::<Ctx>::uninit();
+        let ctx = Self::new_ctx(s.len(), start, &mut ctx);
+        let len = s.len();
+        let try_at = |i: usize| match (self.entry)(ctx, s.as_ptr(), len, i, caps) {
+            1 => Some(Outcome::Match(i)),
+            0 => None,
+            _ => Some(Outcome::Bail),
+        };
+        // The start itself is the caller's, whatever byte it is at.
+        let head = |i: usize| !(self.heads_only && i < len && s[i] & 0xc0 == 0x80);
+        match &self.filter {
+            Filter::Any => {
+                for i in start..=len {
+                    if (i == start || head(i))
+                        && let Some(r) = try_at(i)
+                    {
+                        return r;
+                    }
+                }
+            }
+            Filter::BeginString => {
+                if start == 0
+                    && let Some(r) = try_at(0)
+                {
+                    return r;
+                }
+            }
+            Filter::Table(t) => {
+                for i in start..=len {
+                    let c = if i < len { s[i] as usize } else { 256 };
+                    if t[c]
+                        && (i == start || head(i))
+                        && let Some(r) = try_at(i)
+                    {
+                        return r;
+                    }
+                }
+            }
+        }
+        Outcome::NoMatch
+    }
+}
+
+/// The process's code area.
+struct Area {
+    jit: JitMemory,
+    bytes: usize,
+}
+
+// SAFETY: the area is only touched under `AREA`'s lock; the code in it is
+// position-independent of any thread.
+unsafe impl Send for Area {}
+
+static AREA: Mutex<Option<Area>> = Mutex::new(None);
+
+/// The program's current body as the JIT sees it.
+struct View {
+    prog: *const nk_program_t,
+    insns: Vec<naraku_regex_jit_insn>,
+    groups: usize,
+}
+
+impl View {
+    fn set(&self, set: u32) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        // SAFETY: the program is live and `set` is one of its sets.
+        unsafe { naraku_regex_jit_set(self.prog, set, out.as_mut_ptr()) };
+        out
+    }
+
+    fn peek(&self, str: u32) -> [u8; 257] {
+        let mut out = [0u8; 257];
+        // SAFETY: the program is live and `str` is one of its peek tables.
+        unsafe { naraku_regex_jit_peek(self.prog, str, out.as_mut_ptr()) };
+        out
+    }
+
+    fn str(&self, str: u32) -> &[u8] {
+        let mut len = 0usize;
+        // SAFETY: the program is live and `str` is one of its strings; the
+        // bytes live as long as the body, which outlives the compile.
+        unsafe {
+            let p = naraku_regex_jit_str(self.prog, str, &mut len);
+            std::slice::from_raw_parts(p, len)
+        }
+    }
+}
+
+/// Compiles the program's current body. `allow_fast`: compile the fast
+/// compile too (naraku upgrades a program to its full compile, with the
+/// peek tables the code is best at, after a while). The caller holds the
+/// matcher's lock. On failure, a short reason.
+pub(crate) fn compile(
+    prog: *const nk_program_t,
+    allow_fast: bool,
+    verify: bool,
+) -> Result<Code, &'static str> {
+    let mut info = naraku_regex_jit_info::default();
+    // SAFETY: the program is live; `cap` 0 writes no instructions.
+    let why = unsafe { naraku_regex_jit_view(prog, &mut info, std::ptr::null_mut(), 0) };
+    if !why.is_null() {
+        // SAFETY: the reasons are static C strings.
+        return Err(unsafe { reason(why) });
+    }
+    if info.fast_compile && !allow_fast {
+        return Err("fast");
+    }
+    if info.num_captures + 1 > MAX_GROUPS {
+        return Err("groups");
+    }
+    if info.num_insns == 0 || info.num_insns > MAX_INSNS {
+        return Err("size");
+    }
+    let mut insns = vec![naraku_regex_jit_insn::default(); info.num_insns];
+    // SAFETY: `insns` has room for every instruction.
+    let why = unsafe { naraku_regex_jit_view(prog, &mut info, insns.as_mut_ptr(), insns.len()) };
+    if !why.is_null() {
+        // SAFETY: as above.
+        return Err(unsafe { reason(why) });
+    }
+    let view = View {
+        prog,
+        insns,
+        groups: info.num_captures,
+    };
+    let filter = filter(&view);
+    // A search tries only the heads of characters after its start (a byte
+    // 0x80..0xBF continues a UTF-8 one).
+    let heads_only = !info.single_byte;
+    let mut area = AREA.lock().unwrap_or_else(|e| e.into_inner());
+    let area = area.get_or_insert_with(|| Area {
+        jit: JitMemory::new(),
+        bytes: 0,
+    });
+    if area.bytes >= MAX_CODE_BYTES {
+        return Err("full");
+    }
+    let before = area.jit.get_current();
+    let entry = Gen::new(&mut area.jit, &view).emit();
+    area.jit.finalize();
+    area.bytes += area.jit.get_current().saturating_sub(before);
+    let addr = area.jit.get_label_address(&entry);
+    // SAFETY: `entry` is the prologue just finalized, of this signature.
+    let entry = unsafe { std::mem::transmute::<*mut u8, Entry>(addr.as_ptr()) };
+    Ok(Code {
+        entry,
+        filter,
+        heads_only,
+        verify,
+    })
+}
+
+/// # Safety
+/// `why` is a NUL-terminated static string.
+unsafe fn reason(why: *const std::ffi::c_char) -> &'static str {
+    // SAFETY: the caller's.
+    unsafe { std::ffi::CStr::from_ptr(why) }
+        .to_str()
+        .unwrap_or("?")
+}
+
+fn filter(view: &View) -> Filter {
+    for insn in &view.insns {
+        let table = |f: &dyn Fn(usize) -> bool| {
+            let mut t = Box::new([false; 257]);
+            for (c, e) in t.iter_mut().enumerate() {
+                *e = f(c);
+            }
+            Filter::Table(t)
+        };
+        return match insn.op {
+            NARAKU_JIT_NOP | NARAKU_JIT_CAPTURE_BEGIN => continue,
+            NARAKU_JIT_BEGIN_STRING => Filter::BeginString,
+            NARAKU_JIT_STR => {
+                let b = view.str(insn.a)[0] as usize;
+                table(&|c| c == b)
+            }
+            NARAKU_JIT_SET => {
+                let set = view.set(insn.a);
+                table(&|c| c >= 128 && c < 256 || c < 128 && set[c] != 0)
+            }
+            NARAKU_JIT_SPLIT_PEEK | NARAKU_JIT_LOOP_PEEK | NARAKU_JIT_LOOP_SET => {
+                let peek = view.peek(insn.b);
+                table(&|c| peek[c] & 3 != 0)
+            }
+            NARAKU_JIT_PEEK => {
+                let peek = view.peek(insn.a);
+                table(&|c| peek[c] & 1 != 0)
+            }
+            _ => Filter::Any,
+        };
+    }
+    Filter::Any
+}
+
+/// The emitter of one program.
+struct Gen<'a> {
+    jit: &'a mut JitMemory,
+    view: &'a View,
+    /// The start of each instruction, and one past the last.
+    labels: Vec<DestLabel>,
+    /// Where a choice for each `SPLIT_PEEK` is pushed before going on, for
+    /// the dispatch tables of the others.
+    pushes: Vec<DestLabel>,
+    fail: DestLabel,
+    /// A failure that costs no step (after an undo).
+    fail_free: DestLabel,
+    bail: DestLabel,
+    no_match: DestLabel,
+    /// The undo stubs of each group: the `CAPTURE_BEGIN` one (both ends
+    /// and the start) and the `CAPTURE_END` one (both ends).
+    undo_begin: Vec<Option<DestLabel>>,
+    undo_end: Vec<Option<DestLabel>>,
+    /// The tables to emit after the code.
+    tables: Vec<(DestLabel, Vec<u8>)>,
+    /// The resume stubs of the `LOOP_SET`s: (stub, table, instruction).
+    runs: Vec<(DestLabel, DestLabel, usize)>,
+    /// The peek table of each `SPLIT_PEEK`, read once.
+    split_peeks: Vec<Option<Box<[u8; 257]>>>,
+}
+
+impl<'a> Gen<'a> {
+    fn new(jit: &'a mut JitMemory, view: &'a View) -> Self {
+        let n = view.insns.len();
+        let labels = (0..=n).map(|_| jit.label()).collect();
+        let pushes = (0..n).map(|_| jit.label()).collect();
+        let groups = view.groups + 1;
+        Self {
+            fail: jit.label(),
+            fail_free: jit.label(),
+            bail: jit.label(),
+            no_match: jit.label(),
+            jit,
+            view,
+            labels,
+            pushes,
+            undo_begin: vec![None; groups],
+            undo_end: vec![None; groups],
+            tables: vec![],
+            runs: vec![],
+            split_peeks: view
+                .insns
+                .iter()
+                .map(|x| (x.op == NARAKU_JIT_SPLIT_PEEK).then(|| Box::new(view.peek(x.b))))
+                .collect(),
+        }
+    }
+
+    fn table(&mut self, bytes: Vec<u8>) -> DestLabel {
+        let label = self.jit.label();
+        self.tables.push((label.clone(), bytes));
+        label
+    }
+
+    /// A table of 256 bytes for a set read as a character: 1 in the set,
+    /// 0 not, 2 a byte >= 0x80 (bail).
+    fn char_table(&mut self, set: u32) -> DestLabel {
+        let set = self.view.set(set);
+        let bytes = (0..256)
+            .map(|c| if c >= 128 { 2 } else { set[c] })
+            .collect();
+        self.table(bytes)
+    }
+
+    fn peek_table(&mut self, str: u32) -> DestLabel {
+        let peek = self.view.peek(str);
+        self.table(peek.to_vec())
+    }
+
+    fn emit(mut self) -> DestLabel {
+        let entry = self.jit.label();
+        let (fail, fail_free, bail, no_match) = (
+            self.fail.clone(),
+            self.fail_free.clone(),
+            self.bail.clone(),
+            self.no_match.clone(),
+        );
+        self.jit.bind_label(entry.clone());
+        monoasm! { &mut self.jit,
+            movq r11, r8;
+            movq r8, rsi;
+            movq r9, rdx;
+            movq rdx, rcx;
+            movq [rdi + (START)], rdx;
+            lea  r10, [rdi + (STACK)];
+        }
+        for g in 1..=self.view.groups {
+            let at = (16 * g) as i32;
+            monoasm! { &mut self.jit,
+                movq [r11 + (at)], (-1);
+                movq [r11 + (at + 8)], (-1);
+            }
+        }
+        for i in 0..self.view.insns.len() {
+            let l = self.labels[i].clone();
+            self.jit.bind_label(l);
+            self.insn(i);
+        }
+        // Off the end (a body ends with MATCH or a jump; this is a guard).
+        let end = self.labels[self.view.insns.len()].clone();
+        monoasm! { &mut self.jit,
+        end:
+            jmp fail;
+        }
+        self.stubs();
+        monoasm! { &mut self.jit,
+        fail:
+            subq [rdi + (BUDGET)], 1;
+            js   bail;
+        fail_free:
+            lea  rax, [rdi + (STACK)];
+            cmpq r10, rax;
+            je   no_match;
+            subq r10, 32;
+            movq rdx, [r10 + 8];
+            movq rcx, [r10 + 16];
+            movq rax, [r10 + 24];
+            jmp  [r10];
+        no_match:
+            xorq rax, rax;
+            ret;
+        bail:
+            movq rax, (-1);
+            ret;
+        }
+        for (label, bytes) in std::mem::take(&mut self.tables) {
+            self.jit.bind_label(label);
+            self.jit.emit(&bytes);
+        }
+        entry
+    }
+
+    /// `rcx` = the byte at the position, or 256 at the end.
+    fn load_peek_index(&mut self) {
+        let skip = self.jit.label();
+        monoasm! { &mut self.jit,
+            movq rcx, (256);
+            cmpq rdx, r9;
+            jae  skip;
+            movzxb rcx, [r8 + rdx];
+        skip:
+        }
+    }
+
+    /// One step of the budget, for a backward jump.
+    fn tick(&mut self) {
+        let bail = self.bail.clone();
+        monoasm! { &mut self.jit,
+            subq [rdi + (BUDGET)], 1;
+            js   bail;
+        }
+    }
+
+    /// Pushes a choice to resume at instruction `target`; uses `rax`.
+    fn push_choice(&mut self, target: usize) {
+        let bail = self.bail.clone();
+        let l = self.labels[target].clone();
+        monoasm! { &mut self.jit,
+            cmpq r10, [rdi + (LIMIT)];
+            jae  bail;
+            lea  rax, [rip + l];
+            movq [r10], rax;
+            movq [r10 + 8], rdx;
+            addq r10, 32;
+        }
+    }
+
+    /// Jumps to instruction `target` (from `i`), ticking when backward.
+    fn goto(&mut self, i: usize, target: usize) {
+        if target <= i {
+            self.tick();
+        }
+        if target != i + 1 {
+            let l = self.labels[target].clone();
+            monoasm! { &mut self.jit,
+                jmp l;
+            }
+        }
+    }
+
+    fn insn(&mut self, i: usize) {
+        let insn = self.view.insns[i];
+        let fail = self.fail.clone();
+        let bail = self.bail.clone();
+        let next = self.labels[i + 1].clone();
+        match insn.op {
+            NARAKU_JIT_MATCH => {
+                monoasm! { &mut self.jit,
+                    movq rax, [rdi + (START)];
+                    movq [r11], rax;
+                    movq [r11 + 8], rdx;
+                    movq rax, 1;
+                    ret;
+                }
+            }
+            NARAKU_JIT_FAIL => {
+                monoasm! { &mut self.jit,
+                    jmp fail;
+                }
+            }
+            NARAKU_JIT_JUMP => self.goto(i, insn.a as usize),
+            NARAKU_JIT_PUSH => self.push_choice(insn.a as usize),
+            NARAKU_JIT_NOP => {}
+            NARAKU_JIT_LOOP_SET => self.loop_set(i, insn.a, insn.b),
+            NARAKU_JIT_SPLIT_PEEK => self.split_peek(i),
+            NARAKU_JIT_LOOP_PEEK => {
+                // ways: 3 = both (the exit pushed), 2 = exit, 1 = body, 0 = fail.
+                let peek = self.peek_table(insn.b);
+                let body = self.jit.label();
+                self.load_peek_index();
+                monoasm! { &mut self.jit,
+                    lea  rsi, [rip + peek];
+                    movzxb rcx, [rsi + rcx];
+                    cmpq rcx, 2;
+                    je   next;
+                    testq rcx, rcx;
+                    jz   fail;
+                    cmpq rcx, 3;
+                    jne  body;
+                }
+                self.push_choice(i + 1);
+                self.jit.bind_label(body);
+                self.tick();
+                let target = self.labels[insn.a as usize].clone();
+                monoasm! { &mut self.jit,
+                    jmp target;
+                }
+            }
+            NARAKU_JIT_STR => self.str(insn.a),
+            NARAKU_JIT_SET => {
+                let table = self.char_table(insn.a);
+                monoasm! { &mut self.jit,
+                    cmpq rdx, r9;
+                    jae  fail;
+                    movzxb rcx, [r8 + rdx];
+                    lea  rsi, [rip + table];
+                    movzxb rcx, [rsi + rcx];
+                    testq rcx, rcx;
+                    jz   fail;
+                    cmpq rcx, 2;
+                    je   bail;
+                    addq rdx, 1;
+                }
+            }
+            NARAKU_JIT_ANY | NARAKU_JIT_ANY_BUT_NEWLINE => {
+                monoasm! { &mut self.jit,
+                    cmpq rdx, r9;
+                    jae  fail;
+                    movzxb rcx, [r8 + rdx];
+                }
+                if insn.op == NARAKU_JIT_ANY_BUT_NEWLINE {
+                    monoasm! { &mut self.jit,
+                        cmpq rcx, 10;
+                        je   fail;
+                    }
+                }
+                monoasm! { &mut self.jit,
+                    cmpq rcx, 0x80;
+                    jae  bail;
+                    addq rdx, 1;
+                }
+            }
+            NARAKU_JIT_BEGIN_LINE => {
+                // A newline that ends the string begins no line.
+                monoasm! { &mut self.jit,
+                    testq rdx, rdx;
+                    jz   next;
+                    cmpq rdx, r9;
+                    je   fail;
+                    cmpb [r8 + rdx - 1], 10;
+                    jne  fail;
+                }
+            }
+            NARAKU_JIT_END_LINE => {
+                monoasm! { &mut self.jit,
+                    cmpq rdx, r9;
+                    je   next;
+                    cmpb [r8 + rdx], 10;
+                    jne  fail;
+                }
+            }
+            NARAKU_JIT_BEGIN_STRING => {
+                monoasm! { &mut self.jit,
+                    testq rdx, rdx;
+                    jnz  fail;
+                }
+            }
+            NARAKU_JIT_END_STRING => {
+                monoasm! { &mut self.jit,
+                    cmpq rdx, r9;
+                    jne  fail;
+                }
+            }
+            NARAKU_JIT_END_STRING_LOOSE => {
+                monoasm! { &mut self.jit,
+                    cmpq rdx, r9;
+                    je   next;
+                    lea  rax, [rdx + 1];
+                    cmpq rax, r9;
+                    jne  fail;
+                    cmpb [r8 + rdx], 10;
+                    jne  fail;
+                }
+            }
+            NARAKU_JIT_END_PREVIOUS_MATCH => {
+                monoasm! { &mut self.jit,
+                    cmpq rdx, [rdi + (GSTART)];
+                    jne  fail;
+                }
+            }
+            NARAKU_JIT_PEEK => {
+                let peek = self.peek_table(insn.a);
+                self.load_peek_index();
+                monoasm! { &mut self.jit,
+                    lea  rsi, [rip + peek];
+                    testb [rsi + rcx], 1;
+                    jz   fail;
+                }
+            }
+            NARAKU_JIT_WORD_BOUNDARY | NARAKU_JIT_NOT_WORD_BOUNDARY => {
+                let table = self.char_table(insn.a);
+                let (before, after) = (self.jit.label(), self.jit.label());
+                monoasm! { &mut self.jit,
+                    lea  rsi, [rip + table];
+                    xorq rax, rax;
+                    testq rdx, rdx;
+                    jz   before;
+                    movzxb rcx, [r8 + rdx - 1];
+                    movzxb rax, [rsi + rcx];
+                before:
+                    xorq rcx, rcx;
+                    cmpq rdx, r9;
+                    jae  after;
+                    movzxb rcx, [r8 + rdx];
+                    movzxb rcx, [rsi + rcx];
+                after:
+                    movq rsi, rax;
+                    orq  rsi, rcx;
+                    testq rsi, 2;
+                    jnz  bail;
+                    cmpq rax, rcx;
+                }
+                if insn.op == NARAKU_JIT_WORD_BOUNDARY {
+                    monoasm! { &mut self.jit,
+                        je  fail;
+                    }
+                } else {
+                    monoasm! { &mut self.jit,
+                        jne fail;
+                    }
+                }
+            }
+            NARAKU_JIT_CAPTURE_BEGIN => {
+                let g = insn.a as usize;
+                let undo = self.undo_begin[g]
+                    .get_or_insert_with(|| self.jit.label())
+                    .clone();
+                let at = (16 * g) as i32;
+                let st = STARTS + (8 * g) as i32;
+                let skip = self.jit.label();
+                // No undo when nothing can be resumed: a failure then ends
+                // the try, and the next try starts the groups afresh.
+                monoasm! { &mut self.jit,
+                    lea  rax, [rdi + (STACK)];
+                    cmpq r10, rax;
+                    je   skip;
+                    cmpq r10, [rdi + (LIMIT)];
+                    jae  bail;
+                    movq rax, [r11 + (at)];
+                    movq [r10 + 8], rax;
+                    movq rax, [r11 + (at + 8)];
+                    movq [r10 + 16], rax;
+                    movq rax, [rdi + (st)];
+                    movq [r10 + 24], rax;
+                    lea  rax, [rip + undo];
+                    movq [r10], rax;
+                    addq r10, 32;
+                skip:
+                    movq [r11 + (at)], (-1);
+                    movq [r11 + (at + 8)], (-1);
+                    movq [rdi + (st)], rdx;
+                }
+            }
+            NARAKU_JIT_CAPTURE_END => {
+                let g = insn.a as usize;
+                let undo = self.undo_end[g]
+                    .get_or_insert_with(|| self.jit.label())
+                    .clone();
+                let at = (16 * g) as i32;
+                let st = STARTS + (8 * g) as i32;
+                let skip = self.jit.label();
+                monoasm! { &mut self.jit,
+                    lea  rax, [rdi + (STACK)];
+                    cmpq r10, rax;
+                    je   skip;
+                    cmpq r10, [rdi + (LIMIT)];
+                    jae  bail;
+                    movq rax, [r11 + (at)];
+                    movq [r10 + 8], rax;
+                    movq rax, [r11 + (at + 8)];
+                    movq [r10 + 16], rax;
+                    lea  rax, [rip + undo];
+                    movq [r10], rax;
+                    addq r10, 32;
+                skip:
+                    movq rax, [rdi + (st)];
+                    movq [r11 + (at)], rax;
+                    movq [r11 + (at + 8)], rdx;
+                }
+            }
+            _ => unreachable!("op {} outside the view", insn.op),
+        }
+    }
+
+    /// A literal: compared eight bytes at a time, then byte by byte.
+    fn str(&mut self, str: u32) {
+        let bytes = self.view.str(str).to_vec();
+        let fail = self.fail.clone();
+        let n = bytes.len() as i32;
+        monoasm! { &mut self.jit,
+            movq rax, r9;
+            subq rax, rdx;
+            cmpq rax, (n);
+            jb   fail;
+            lea  rsi, [r8 + rdx];
+        }
+        let mut k = 0usize;
+        while k + 8 <= bytes.len() {
+            let word = u64::from_le_bytes(bytes[k..k + 8].try_into().unwrap());
+            let at = k as i32;
+            monoasm! { &mut self.jit,
+                movq rax, [rsi + (at)];
+                movq rcx, (word as i64);
+                cmpq rax, rcx;
+                jne  fail;
+            }
+            k += 8;
+        }
+        while k < bytes.len() {
+            let (at, b) = (k as i32, bytes[k] as i8 as i32);
+            monoasm! { &mut self.jit,
+                cmpb [rsi + (at)], (b);
+                jne  fail;
+            }
+            k += 1;
+        }
+        monoasm! { &mut self.jit,
+            addq rdx, (n);
+        }
+    }
+
+    /// A greedy run over a set (see the module comment for its exits).
+    ///
+    /// The table has one byte for each byte and one for the end: bit 0 to
+    /// take the character and go on, bit 1 when the run may stop before it
+    /// (an exit), bit 3 to bail (a character >= 0x80 the VM would read).
+    fn loop_set(&mut self, i: usize, set: u32, peek: u32) {
+        let set = self.view.set(set);
+        let peek = self.view.peek(peek);
+        let mut bytes = vec![0u8; 257];
+        for c in 0..256 {
+            let ways = peek[c] & 3;
+            bytes[c] = if c < 128 {
+                (ways & 2) | u8::from(ways & 1 != 0 && set[c] != 0)
+            } else if ways & 1 != 0 {
+                8
+            } else {
+                ways & 2
+            };
+        }
+        bytes[256] = peek[256] & 2;
+        let table = self.table(bytes);
+        let stub = self.jit.label();
+        self.runs.push((stub.clone(), table.clone(), i));
+        let (fail, bail) = (self.fail.clone(), self.bail.clone());
+        let (top, at_end, stop, no_exit, last, no_push) = (
+            self.jit.label(),
+            self.jit.label(),
+            self.jit.label(),
+            self.jit.label(),
+            self.jit.label(),
+            self.jit.label(),
+        );
+        monoasm! { &mut self.jit,
+            movq [rdi + (RUN_START)], rdx;
+            movq rax, (-1);
+            lea  rsi, [rip + table];
+        top:
+            cmpq rdx, r9;
+            jae  at_end;
+            movzxb rcx, [r8 + rdx];
+            movzxb rcx, [rsi + rcx];
+            testq rcx, 1;
+            jz   stop;
+            testq rcx, 2;
+            jz   no_exit;
+            cmpq rax, (-1);
+            jne  last;
+            movq rax, rdx;
+        last:
+            movq [rdi + (RUN_LAST)], rdx;
+        no_exit:
+            addq rdx, 1;
+            jmp  top;
+        at_end:
+            movzxb rcx, [rsi + 256];
+        stop:
+            testq rcx, 8;
+            jnz  bail;
+            movq rsi, rdx;
+            subq rsi, [rdi + (RUN_START)];
+            subq [rdi + (BUDGET)], rsi;
+            js   bail;
+            cmpq rax, (-1);
+            je   no_push;
+            cmpq r10, [rdi + (LIMIT)];
+            jae  bail;
+            movq rsi, [rdi + (RUN_LAST)];
+            movq [r10 + 8], rax;
+            movq [r10 + 16], rsi;
+            lea  rax, [rip + stub];
+            movq [r10], rax;
+            addq r10, 32;
+        no_push:
+            testq rcx, 2;
+            jz   fail;
+        }
+    }
+
+    /// The ways of the peek table at the position: 3 = both (the target
+    /// pushed), 1 = on, 2 = the target, 0 = fail. A chain of them, as an
+    /// alternation of literals compiles to, is one table lookup and an
+    /// indirect jump: for each byte, the first of the chain that does not
+    /// just pass it on to the next.
+    fn split_peek(&mut self, i: usize) {
+        let insn = self.view.insns[i];
+        let target = insn.a as usize;
+        let fail = self.fail.clone();
+        let next = self.labels[i + 1].clone();
+        let push = self.pushes[i].clone();
+        // For each byte, where it goes: the instruction reached after the
+        // passes, and its ways there (None: not a SPLIT_PEEK).
+        let mut dests = Vec::with_capacity(257);
+        let mut chained = false;
+        let mut backward = false;
+        for c in 0..257 {
+            let mut cur = i;
+            let mut ways: Option<u8>;
+            let mut hops = 0;
+            loop {
+                let x = self.view.insns[cur];
+                if x.op != NARAKU_JIT_SPLIT_PEEK || hops > self.view.insns.len() {
+                    ways = None;
+                    break;
+                }
+                let w = self.split_peeks[cur].as_ref().unwrap()[c] & 3;
+                ways = Some(w);
+                if w != 2 {
+                    break;
+                }
+                if x.a as usize <= cur {
+                    backward = true;
+                }
+                cur = x.a as usize;
+                hops += 1;
+            }
+            if cur != i && cur != target {
+                chained = true;
+            }
+            dests.push((cur, ways));
+        }
+        if chained && !backward {
+            // dest -> slot of the jump table.
+            let mut slots: Vec<DestLabel> = vec![];
+            let mut keys: Vec<(usize, Option<u8>)> = vec![];
+            let mut class = vec![0u8; 257];
+            for (c, &(cur, ways)) in dests.iter().enumerate() {
+                let key = (cur, ways);
+                let k = match keys.iter().position(|k| *k == key) {
+                    Some(k) => k,
+                    None => {
+                        keys.push(key);
+                        slots.push(match ways {
+                            None => self.labels[cur].clone(),
+                            Some(0) => self.fail.clone(),
+                            Some(1) => self.labels[cur + 1].clone(),
+                            Some(_) => self.pushes[cur].clone(),
+                        });
+                        keys.len() - 1
+                    }
+                };
+                class[c] = k as u8;
+            }
+            let class = self.table(class);
+            // A run of absolute addresses in the constant pool, the first
+            // label its start (monoasm lays out consecutive constants in
+            // order, 8-byte aligned).
+            let jumps = slots
+                .into_iter()
+                .map(|l| self.jit.abs_address(l))
+                .collect::<Vec<_>>();
+            let jumps = jumps[0].clone();
+            self.load_peek_index();
+            monoasm! { &mut self.jit,
+                lea  rsi, [rip + class];
+                movzxb rcx, [rsi + rcx];
+                lea  rsi, [rip + jumps];
+                jmp  [rsi + rcx * 8];
+            }
+        } else {
+            let peek = self.table(self.split_peeks[i].as_ref().unwrap().to_vec());
+            let other = self.jit.label();
+            self.load_peek_index();
+            monoasm! { &mut self.jit,
+                lea  rsi, [rip + peek];
+                movzxb rcx, [rsi + rcx];
+                cmpq rcx, 1;
+                je   next;
+                cmpq rcx, 3;
+                jne  other;
+            }
+            self.jit.bind_label(push.clone());
+            self.push_choice(target);
+            monoasm! { &mut self.jit,
+                jmp  next;
+            other:
+                testq rcx, rcx;
+                jz   fail;
+            }
+            self.goto(i, target);
+            return;
+        }
+        self.jit.bind_label(push);
+        self.push_choice(target);
+        monoasm! { &mut self.jit,
+            jmp  next;
+        }
+    }
+
+    /// The undo stubs of the groups and the resume stubs of the runs.
+    fn stubs(&mut self) {
+        let fail_free = self.fail_free.clone();
+        for g in 0..self.undo_begin.len() {
+            let at = (16 * g) as i32;
+            let st = STARTS + (8 * g) as i32;
+            if let Some(undo) = self.undo_begin[g].clone() {
+                monoasm! { &mut self.jit,
+                undo:
+                    movq [r11 + (at)], rdx;
+                    movq [r11 + (at + 8)], rcx;
+                    movq [rdi + (st)], rax;
+                    jmp  fail_free;
+                }
+            }
+            if let Some(undo) = self.undo_end[g].clone() {
+                monoasm! { &mut self.jit,
+                undo:
+                    movq [r11 + (at)], rdx;
+                    movq [r11 + (at + 8)], rcx;
+                    jmp  fail_free;
+                }
+            }
+        }
+        // A run's entry: rdx = its first exit, rcx = its last. Resume at
+        // the last; push the exits before it again if there are any.
+        for (stub, table, i) in std::mem::take(&mut self.runs) {
+            let (single, find) = (self.jit.label(), self.jit.label());
+            let next = self.labels[i + 1].clone();
+            let stub2 = stub.clone();
+            monoasm! { &mut self.jit,
+            stub:
+                movq [rdi + (RUN_START)], rcx;
+                cmpq rcx, rdx;
+                je   single;
+                movq rax, rcx;
+                lea  rsi, [rip + table];
+            find:
+                subq rax, 1;
+                movzxb rcx, [r8 + rax];
+                movzxb rcx, [rsi + rcx];
+                testq rcx, 2;
+                jz   find;
+                movq [r10 + 8], rdx;
+                movq [r10 + 16], rax;
+                lea  rcx, [rip + stub2];
+                movq [r10], rcx;
+                addq r10, 32;
+            single:
+                movq rdx, [rdi + (RUN_START)];
+                jmp  next;
+            }
+        }
+    }
+}

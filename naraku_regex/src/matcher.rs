@@ -18,6 +18,8 @@
 use crate::*;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::{AtomicPtr, AtomicU32};
 
 /// The state and the settings it points to. Boxed, since naraku keeps
 /// their addresses: neither may move while the state is initialized.
@@ -32,6 +34,57 @@ pub(crate) struct Matcher {
     busy: AtomicBool,
     /// Made on the first matching.
     slot: UnsafeCell<Option<Box<Slot>>>,
+    #[cfg(target_arch = "x86_64")]
+    jit: JitSlot,
+}
+
+/// The program's compiled code (see [`crate::jit`]) and what decides
+/// whether it is worth having.
+///
+/// A program is compiled once [`JitConfig::threshold`] calls could have
+/// used the code (an anchored match, or a search over a short rest of the
+/// subject), so that the compile, some tens of microseconds, is paid back
+/// many times over. While naraku still runs the program's fast compile the
+/// JIT waits for the upgrade to the full compile, whose peek tables make
+/// the better code, until three times the threshold. A program the JIT
+/// cannot compile is not tried again; nor is the code used any more once
+/// more than one call in eight has bailed to naraku, since each bail runs
+/// the call twice. The counters are plain loads and stores: a race between
+/// interpreters only miscounts a call.
+#[cfg(target_arch = "x86_64")]
+#[derive(Default)]
+struct JitSlot {
+    /// The calls that could have used the code, until it is compiled.
+    calls: AtomicU32,
+    /// Null until compiled (a leaked `Box`, freed with the matcher).
+    code: AtomicPtr<jit::Code>,
+    /// No (more) code: it could not be compiled, or bailed too often.
+    off: AtomicBool,
+    /// Calls of the code, and how many of them bailed.
+    runs: AtomicU32,
+    bails: AtomicU32,
+}
+
+#[cfg(target_arch = "x86_64")]
+struct JitConfig {
+    /// Calls before a program is compiled; 0: no JIT.
+    threshold: u32,
+    /// Check every result of the code against naraku (and panic on a
+    /// difference): `MONORUBY_REGEXP_JIT_VERIFY`, for testing.
+    verify: bool,
+}
+
+/// `MONORUBY_REGEXP_JIT`: the threshold (1000 by default), 0 for no JIT.
+#[cfg(target_arch = "x86_64")]
+fn jit_config() -> &'static JitConfig {
+    static CONFIG: std::sync::OnceLock<JitConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| JitConfig {
+        threshold: std::env::var("MONORUBY_REGEXP_JIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000),
+        verify: std::env::var_os("MONORUBY_REGEXP_JIT_VERIFY").is_some(),
+    })
 }
 
 // SAFETY: the program and the slot are only touched under `busy`.
@@ -48,6 +101,13 @@ impl Drop for Matcher {
                 nk_match_state_destroy(&mut slot.state);
             }
             nk_program_free(self.program);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let code = *self.jit.code.get_mut();
+                if !code.is_null() {
+                    drop(Box::from_raw(code));
+                }
+            }
         }
     }
 }
@@ -77,6 +137,153 @@ impl Matcher {
             program,
             busy: AtomicBool::new(false),
             slot: UnsafeCell::new(None),
+            #[cfg(target_arch = "x86_64")]
+            jit: JitSlot::default(),
+        }
+    }
+
+    /// The compiled code, compiling the program on the call that makes it
+    /// hot (see [`JitSlot`]). Called only for calls that could use it.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn jit_code(&self) -> Option<&jit::Code> {
+        let code = self.jit.code.load(Ordering::Acquire);
+        if !code.is_null() {
+            if self.jit.off.load(Ordering::Relaxed) {
+                return None;
+            }
+            // SAFETY: set once, freed only with the matcher.
+            return Some(unsafe { &*code });
+        }
+        if self.jit.off.load(Ordering::Relaxed) {
+            return None;
+        }
+        let n = self.jit.calls.load(Ordering::Relaxed).wrapping_add(1);
+        self.jit.calls.store(n, Ordering::Relaxed);
+        let threshold = jit_config().threshold;
+        if threshold == 0 {
+            self.jit.off.store(true, Ordering::Relaxed);
+            return None;
+        }
+        if n % threshold != 0 {
+            return None;
+        }
+        self.jit_compile(n >= threshold.saturating_mul(3))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[cold]
+    fn jit_compile(&self, allow_fast: bool) -> Option<&jit::Code> {
+        let _held = self.lock();
+        let code = self.jit.code.load(Ordering::Acquire);
+        if !code.is_null() {
+            // SAFETY: as in `jit_code`.
+            return Some(unsafe { &*code });
+        }
+        // SAFETY: under the lock, so the program's body stays as it is.
+        match jit::compile(self.program, allow_fast, jit_config().verify) {
+            Ok(code) => {
+                let code = Box::into_raw(Box::new(code));
+                self.jit.code.store(code, Ordering::Release);
+                // SAFETY: as in `jit_code`.
+                Some(unsafe { &*code })
+            }
+            Err("fast") => None,
+            Err(_) => {
+                self.jit.off.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Counts a call of the code, and turns the code off when too many
+    /// bail.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn jit_ran(&self, bailed: bool) {
+        let runs = self.jit.runs.load(Ordering::Relaxed).wrapping_add(1);
+        self.jit.runs.store(runs, Ordering::Relaxed);
+        if bailed {
+            let bails = self.jit.bails.load(Ordering::Relaxed) + 1;
+            self.jit.bails.store(bails, Ordering::Relaxed);
+            if runs >= 64 && bails.saturating_mul(8) > runs {
+                self.jit.off.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Runs the call in the compiled code when it may: an anchored match,
+    /// or a search to the end over a short rest of the subject. None: the
+    /// call is naraku's (or the code bailed).
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn run_jit(
+        &self,
+        heystack: &[u8],
+        start: usize,
+        search: Search,
+        captures: *mut usize,
+    ) -> Option<Option<usize>> {
+        let len = heystack.len();
+        let anchored = match search {
+            Search::At => true,
+            Search::Forward { last } if last >= len && len - start <= jit::SEARCH_WINDOW => false,
+            _ => return None,
+        };
+        let code = self.jit_code()?;
+        let outcome = if anchored {
+            code.match_at(heystack, start, captures)
+        } else {
+            code.search(heystack, start, captures)
+        };
+        let found = match outcome {
+            jit::Outcome::Match(at) => Some(at),
+            jit::Outcome::NoMatch => None,
+            jit::Outcome::Bail => {
+                self.jit_ran(true);
+                return None;
+            }
+        };
+        self.jit_ran(false);
+        if code.verify {
+            self.verify(heystack, start, search, found, captures);
+        }
+        Some(found)
+    }
+
+    /// Panics unless naraku finds what the code found.
+    #[cfg(target_arch = "x86_64")]
+    #[cold]
+    fn verify(
+        &self,
+        heystack: &[u8],
+        start: usize,
+        search: Search,
+        found: Option<usize>,
+        captures: *mut usize,
+    ) {
+        // SAFETY: the program is live.
+        let n = 2 * (unsafe { nk_program_num_captures(self.program) } + 1);
+        let mine = if found.is_some() {
+            // SAFETY: `captures` has `n` entries, written on a match.
+            unsafe { std::slice::from_raw_parts(captures, n) }.to_vec()
+        } else {
+            vec![]
+        };
+        let mut theirs = vec![usize::MAX; n];
+        let res = self.run_engine(heystack, start, search, theirs.as_mut_ptr());
+        let theirs = if matches!(res, Ok(Some(_))) {
+            theirs
+        } else {
+            vec![]
+        };
+        if let Ok(res) = res
+            && (res != found || theirs != mine)
+        {
+            panic!(
+                "regexp JIT mismatch: subject={:?} start={start} search={search:?} jit={found:?} {mine:?} naraku={res:?} {theirs:?}",
+                String::from_utf8_lossy(heystack)
+            );
         }
     }
 
@@ -148,6 +355,20 @@ impl Matcher {
         search: Search,
         captures: *mut usize,
     ) -> Result<Option<usize>, OnigmoError> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(found) = self.run_jit(heystack, start, search, captures) {
+            return Ok(found);
+        }
+        self.run_engine(heystack, start, search, captures)
+    }
+
+    fn run_engine(
+        &self,
+        heystack: &[u8],
+        start: usize,
+        search: Search,
+        captures: *mut usize,
+    ) -> Result<Option<usize>, OnigmoError> {
         let cache = encoding_cache();
         let mut m = nk_match_t {
             captures,
@@ -194,6 +415,18 @@ impl Matcher {
 
     /// Whether a search from `start` finds a match (`nk_search_exists`).
     pub(crate) fn exists(&self, heystack: &[u8], start: usize) -> Result<bool, OnigmoError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut caps = std::mem::MaybeUninit::<[usize; 2 * jit::MAX_GROUPS]>::uninit();
+            let search = Search::Forward {
+                last: heystack.len(),
+            };
+            if let Some(found) =
+                self.run_jit(heystack, start, search, caps.as_mut_ptr() as *mut usize)
+            {
+                return Ok(found.is_some());
+            }
+        }
         let cache = encoding_cache();
         let mut matched = false;
         let (p, len) = (heystack.as_ptr(), heystack.len());
@@ -205,5 +438,49 @@ impl Matcher {
             return Err(OnigmoError::from_match_error(err));
         }
         Ok(matched)
+    }
+
+    /// Tests: compiles the program's current body (whatever its tier) and
+    /// compares the code with naraku on each subject, from each start, as
+    /// an anchored match and as a search. Returns the calls the code
+    /// answered itself (the others bailed), or the reason it would not
+    /// compile.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) fn jit_differential(&self, subjects: &[&[u8]]) -> Result<usize, &'static str> {
+        let code = {
+            let _held = self.lock();
+            jit::compile(self.program, true, false)?
+        };
+        // SAFETY: the program is live.
+        let n = 2 * (unsafe { nk_program_num_captures(self.program) } + 1);
+        let mut answered = 0;
+        for s in subjects {
+            for start in 0..=s.len() {
+                for search in [Search::At, Search::Forward { last: s.len() }] {
+                    let mut mine = vec![usize::MAX; n];
+                    let outcome = match search {
+                        Search::At => code.match_at(s, start, mine.as_mut_ptr()),
+                        _ => code.search(s, start, mine.as_mut_ptr()),
+                    };
+                    let found = match outcome {
+                        jit::Outcome::Match(at) => Some(at),
+                        jit::Outcome::NoMatch => None,
+                        jit::Outcome::Bail => continue,
+                    };
+                    answered += 1;
+                    let mut theirs = vec![usize::MAX; n];
+                    let res = self
+                        .run_engine(s, start, search, theirs.as_mut_ptr())
+                        .unwrap();
+                    assert_eq!(
+                        (res, if res.is_some() { theirs } else { vec![] }),
+                        (found, if found.is_some() { mine } else { vec![] }),
+                        "subject={:?} start={start} search={search:?}",
+                        String::from_utf8_lossy(s)
+                    );
+                }
+            }
+        }
+        Ok(answered)
     }
 }

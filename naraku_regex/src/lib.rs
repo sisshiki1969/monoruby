@@ -39,6 +39,8 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 mod byteclass;
 mod captures;
 mod error;
+#[cfg(target_arch = "x86_64")]
+mod jit;
 mod matcher;
 pub mod messages;
 mod region;
@@ -738,5 +740,7 @@ impl Regex {
     }
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+mod jit_tests;
 #[cfg(test)]
 mod tests;
