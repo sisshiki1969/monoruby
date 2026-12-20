@@ -312,3 +312,49 @@ fn frameless_iterator_lazy_home_deopt() {
         "#,
     );
 }
+
+#[test]
+fn frameless_range_each_and_step() {
+    // `Range#each` and `Numeric#step` keep their Integer loop in a body
+    // small enough to run frameless, and hand every other shape to a
+    // private helper: both halves, with the literal Range receiver a
+    // constant `self` (its `begin` / `end` fold) and with a computed one.
+    run_test(
+        r#"
+        class C
+          include Comparable
+          attr_reader :v
+          def initialize(v) = @v = v
+          def succ = C.new(@v + 1)
+          def <=>(o) = @v <=> o.v
+        end
+        def ints(n)
+          s = 0
+          (0..7).each { |i| s += i }
+          (1...n).each { |i| s += i * 2 }
+          0.step(20, 3) { |i| s += i }
+          n.step(1, -2) { |i| s += i }
+          1.step(2.0, 0.5) { |f| s += f }
+          s
+        end
+        def others(n)
+          r = []
+          ("a".."e").each { |c| r << c }
+          (:x..:z).each { |c| r << c }
+          (C.new(1)..C.new(n)).each { |c| r << c.v }
+          (n..).each { |i| break if i > n + 2; r << i }
+          begin
+            (nil..n).each { }
+          rescue TypeError => e
+            r << e.message
+          end
+          r << 1.step(10, 4).to_a << 1.step(by: 2, to: 6).inspect << 1.step(to: 6, by: 2).inspect
+          r << (0..3).each.to_a << (0...3).each { break 42 }
+          r
+        end
+        res = []
+        30.times { |k| res << ints(k % 5 + 3) << others(k % 3 + 2) }
+        res
+        "#,
+    );
+}

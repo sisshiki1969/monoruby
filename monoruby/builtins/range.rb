@@ -4,8 +4,30 @@ class Range
   def each
     return self.to_enum(:each) { size rescue nil } unless block_given?
     i = self.begin
-    raise TypeError, "can't iterate from NilClass" if i.nil?
     e = self.end
+    # Integer fast path: both endpoints are Integers — by far the most
+    # common shape, and the one CRuby's `range_each` also takes first,
+    # before any `succ` check. A plain `<=` / `+ 1` replaces the generic
+    # `<=>` / `succ` dispatch, and iterating without `Kernel#loop` both
+    # lets a StopIteration from the block propagate (CRuby-compatible) and
+    # keeps the `yield` eligible for JIT block specialization. Every other
+    # shape is `__each_generic`, so this method stays small enough for
+    # the JIT to run it inline, with the caller's block, when the block is
+    # small too (`frameless_call.rs`, "Iterators").
+    if i.is_a?(Integer) && e.is_a?(Integer)
+      last = self.exclude_end? ? e - 1 : e
+      while i <= last
+        yield i
+        i += 1
+      end
+      return self
+    end
+    __each_generic(i, e) { |x| yield x }
+    self
+  end
+
+  def __each_generic(i, e)
+    raise TypeError, "can't iterate from NilClass" if i.nil?
     # No `start <=> end` probe here: `range_each` does not compare, and
     # building the Range already did (see `gen_range`).
     # Reject elements that have no `succ`, even if the range is empty —
@@ -24,19 +46,6 @@ class Range
         i = i.succ
       end
     else
-      # Integer fast path: both endpoints are Integers — by far the most
-      # common shape. A plain `<=` / `+ 1` replaces the generic `<=>` /
-      # `succ` dispatch, and iterating without `Kernel#loop` both lets a
-      # StopIteration from the block propagate (CRuby-compatible) and keeps
-      # the `yield` eligible for JIT block specialization.
-      if i.is_a?(Integer) && e.is_a?(Integer)
-        last = excl ? e - 1 : e
-        while i <= last
-          yield i
-          i += 1
-        end
-        return self
-      end
       # String / Symbol ranges are `String#upto`, as CRuby's `range_each`
       # has them: it calls `rb_str_upto_each(beg, end, excl, …)` for a
       # String range and the same over `to_s` for a Symbol one. That
@@ -47,11 +56,11 @@ class Range
       # guards an empty endpoint needs, since `"".succ` is `""` (#1480).
       if i.is_a?(Symbol) && e.is_a?(Symbol)
         i.to_s.upto(e.to_s, excl) { |s| yield s.to_sym }
-        return self
+        return
       end
       if i.is_a?(String) && e.is_a?(String)
         i.upto(e, excl) { |s| yield s }
-        return self
+        return
       end
       # `while true`, not `Kernel#loop`: see the `e.nil?` branch above —
       # `loop` would swallow a StopIteration raised by the yielded block.
@@ -70,8 +79,8 @@ class Range
         i = i.succ
       end
     end
-    self
   end
+  private :__each_generic
 
   def reverse_each(&block)
     b = self.begin
