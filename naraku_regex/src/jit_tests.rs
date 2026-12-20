@@ -592,3 +592,25 @@ fn predicate_bail_restarts_and_disables_only_long_search() {
     assert_eq!(unsafe { call(&re.matcher, s.as_ptr(), s.len()) }, -2);
     assert_eq!(unsafe { call(&re.matcher, s.as_ptr(), 2) }, 1);
 }
+
+/// A long predicate search whose tries give up on an ASCII subject (the
+/// step budget runs out at 0) hands them to naraku one by one. naraku
+/// writes the groups of the match it finds at 1, so it needs a buffer
+/// even though the code itself got none.
+#[test]
+fn predicate_long_hands_tries_back_to_naraku() {
+    for pattern in [r"a(?:b|bb)+c|b", r"a(b|bb)+c|(b)"] {
+        let re = Regex::new(pattern).unwrap();
+        let call = re.matcher.test_predicate().unwrap();
+        let site = re.predicate_site().unwrap();
+        for s in [
+            format!("a{}xad", "b".repeat(40)),
+            format!("a{}x{}", "b".repeat(40), "y".repeat(100)),
+        ] {
+            // SAFETY: the matcher and the ASCII subject are live.
+            let result = unsafe { call(&re.matcher, s.as_ptr(), s.len()) };
+            assert!((-1..=1).contains(&result), "{pattern:?} {result}");
+            assert!(site.finish(s.as_bytes(), result).unwrap());
+        }
+    }
+}

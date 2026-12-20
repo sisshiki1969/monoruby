@@ -464,7 +464,10 @@ mark が erubi で 291 → 5）。
   `Matcher` は正規表現が保有する `Arc` で寿命を保証し、差し替わり得る
   naraku のプログラム本体へのポインタは埋め込まない。
 - `\A` なら先頭だけ、32 バイト以下なら終端を含む候補を直接試す。
-  長い非固定位置の探索には既存の `search_hybrid` を利用する。
+  長い非固定位置の探索には既存の `search_hybrid` を利用する。その中で
+  naraku に差し戻す 1 回の試行（`naraku_at`）では naraku が群を書き込む
+  ので、`Matcher::predicate_long` はスタック上の群バッファを渡す。
+  DFA より高くついた答え（`costly`）は `run_jit` と同じく bail として数える。
   後方参照などを含むパターンは JIT の対象外なので、キャプチャ領域に
   null を渡し、初期化・保存・復元の記録を省ける。`$~` は更新しない。
 - 1 と 0 はその場で Ruby の真偽値に変換する。−1 は照合の bail を表し、
@@ -473,6 +476,8 @@ mark が erubi で 291 → 5）。
   `MONORUBY_REGEXP_JIT_VERIFY=trace` で答えを naraku と照合し、
   直接呼び出しの一致・不一致・bail の初回を標準エラーに出す。
   計測例は `monoruby benchmark/regexp_predicate.rb anchored`。
+
+`match?` 以外（`=~`、`match`、`String#match?` など）にはインライン生成器は無い。
 
 - `Regexp#===` は基本演算表に**無い**（`===` は Integer / Float / Symbol /
   nil / true / false だけ）。`case/when` に regexp が来ると `Cmp(TEq)` →

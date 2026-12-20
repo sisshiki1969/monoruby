@@ -137,3 +137,17 @@ fn literal_match_p_guards_after_warmup() {
         "#,
     );
 }
+
+#[test]
+fn literal_match_p_long_search_hands_tries_to_naraku() {
+    run_test_once(
+        r#"
+        # Past 32 bytes the inlined predicate drives the long search. The
+        # try at 0 runs out of steps, so the later ones go to naraku one
+        # by one, and the one at 1 matches.
+        def check(s) = /a(?:b|bb)+c|b/.match?(s)
+        3100.times { check("x" * 40 + "b") }
+        ["a" + "b" * 40 + "xad", "a" + "b" * 40 + "x" + "y" * 100, "x" * 100].map { check(_1) }
+        "#,
+    );
+}
