@@ -1660,6 +1660,11 @@ CRuby と違うコードパスになる。
 | `str_append` | `rb_str_buf_append`（`rb_str_append` も）: `String#<<` に String を渡したときと同じ処理を呼び出しなしで（frozen 判定、エンコーディングの合わせ方、`Encoding::CompatibilityError`）。以前はエンコーディングを ABI で 3 回問い合わせてから追記していた（1 回 890 Ir → 510 Ir） |
 | `enc_define_dummy` / `enc_alias` | `rb_define_dummy_encoding` / `rb_enc_alias`: 実行時のダミーエンコーディングと別名（§3.6） |
 | `ary_new_from_values` | 値の並びから Array を一度に作る（`monoruby_ext` の `Ctx::ary_from`）。sqlite3 拡張は 1 行ぶんの列をこれで Array にする。以前は `ary_new` のあと列ごとに `ary_push` で、1 行 8 列なら ABI を 9 回渡っていた |
+| `int_pack_le` / `int_unpack_le` / `int_abs_bit_length` | `rb_integer_pack` / `rb_integer_unpack` / `rb_absint_size`（と `rb_big_pack` / `rb_big_unpack`）: 下位 `n` バイトを最下位バイトから書く・読むところまでを Rust の `BigInt` で一度に行い、ワード順・バイト順の並べ替えだけを層がする。以前は `<=>`・`abs`・`<<`・`-`・`&`・`digits(256)` を rb_funcall で呼び、unpack は 16 進文字列を経由していた（naraku の 257 ビット集合で 1 回 48,500 Ir → 1,100 Ir）。`2COMP` と `NEGATIVE` を同時に指定したときは CRuby と同じく「バイト列 − 2**(8n)」を返す（以前は最上位ビットが 0 だと正の値を返していた） |
+| `range_new` | `rb_range_new`: `Range.new` / `initialize` を呼ばずに作る。`range_init` と同じく、両端が Fixnum でも nil でもないときだけ `<=>` で確かめる（1 回 2,360 Ir → 310 Ir） |
+| `hash_fetch` | `rb_hash_fetch`: `Hash#fetch(key)` の本体を呼び出しなしで。キーがなければ `receiver` と `key` の付いた KeyError（980 Ir → 220 Ir） |
+| `hash_aset` | `rb_hash_aset` のキーが String のとき: `Hash#[]=` と同じく新しいキーは複製して freeze する（`compare_by_identity` ではそのまま）。以前は `[]=` の funcall。String 以外のキーは従来どおり `hash_set` |
+| `hash_size` / `ary_store` | `rb_hash_size` / `rb_ary_store`（負の添字は末尾から、足りない分は nil で埋める、先頭より前は IndexError）を呼び出しなしで |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。

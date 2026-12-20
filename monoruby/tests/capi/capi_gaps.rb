@@ -20,6 +20,47 @@ le, be, comp, native = G.flags
   p [v, G.pack(v, 1, 8, native | comp), G.pack(v, 1, 8, native), G.pack(v, 2, 2, be | comp), G.pack(v, 4, 1, le)]
 end
 
+# rb_integer_pack past one word, with Bignums, both orders, at the limit
+def t = (yield) rescue [$!.class, $!.message]
+neg = G.negative_flag
+[2**64 + 3, -(2**64) - 3, 2**255, -(2**255), 2**256 - 1, -(2**256), 2**256, -(2**256) - 1, 3**200, -(3**200)].each do |v|
+  p [v, G.pack(v, 4, 8, le | comp), G.pack(v, 4, 8, le), G.pack(v, 8, 4, be | comp), G.pack(v, 32, 1, le | comp), G.pack(v, 3, 8, be)]
+end
+# rb_integer_unpack, every flag combination over a few byte strings
+["", "\x00", "\x80", "\xff\xff", "\x00\x00\x00\x80", "\x12\x34\x56\x78\x9a\xbc\xde\xf0" * 5, "\xff" * 32, "\x00" * 16].each do |b|
+  b = b.b
+  [le, be, le | comp, be | comp, le | neg, be | neg, le | comp | neg, be | comp | neg].each do |f|
+    p [b.bytesize, f, G.unpack(b, b.bytesize, 1, f), (b.bytesize % 4 == 0 ? G.unpack(b, b.bytesize / 4, 4, f) : nil)]
+  end
+end
+# rb_absint_size
+p [0, 1, -1, 255, 256, -256, 2**62, -(2**62), 2**63, 2**64 - 1, -(2**64), 2**200 + 1].map { G.absint(_1) }
+
+# rb_range_new
+p G.range_new(1, 3, false), G.range_new(1, 3, true), G.range_new(nil, 3, false), G.range_new("a", nil, true)
+p G.range_new(1.5, 2**70, false), G.range_new("a", "c", false).frozen?, t { G.range_new(1, "a", false) }, t { G.range_new(Object.new, 1, true) }
+
+# rb_hash_fetch
+h = { a: 1, "b" => 2, 2**70 => 3 }
+p G.hash_fetch(h, :a), G.hash_fetch(h, "b"), G.hash_fetch(h, 2**70)
+e = (G.hash_fetch(h, :zz) rescue $!)
+p e.class, e.message, e.key, e.receiver.equal?(h)
+p t { G.hash_fetch(Hash.new(5), :x) }, t { G.hash_fetch(Hash.new { 9 }, :x) }
+
+# rb_hash_aset (a String key is copied and frozen once, not under compare_by_identity) / rb_hash_size
+h = {}
+k = +"key"
+p G.hash_aset(h, k, 1), G.hash_aset(h, k, 2), G.hash_aset(h, "lit".freeze, 3), G.hash_aset(h, :sym, 4), h
+ih = {}.compare_by_identity
+p G.hash_aset(ih, k, 1), t { G.hash_aset({}.freeze, +"x", 1) }
+
+# rb_ary_store
+p G.ary_store([1, 2, 3], 1, :x), G.ary_store([1, 2, 3], -1, :y), G.ary_store([1], 4, :z), G.ary_store([], 0, 1)
+p t { G.ary_store([1, 2], -3, 0) }, t { G.ary_store([1].freeze, 0, 2) }
+
+# rb_ary_new_from_values
+p G.ary_from_values([1, "two", :three, nil, 2**70]), G.ary_from_values((1..40).to_a)
+
 # rb_range_beg_len
 [[1..3, 5], [1...3, 5], [-2.., 5], [..-2, 5], [6..7, 5], [5..7, 5], [-6..1, 5], [2..1, 5], [nil..nil, 0]].each do |r, len|
   p [r, G.beg_len(r, len, 0), (G.beg_len(r, len, 1) rescue [$!.class, $!.message])]

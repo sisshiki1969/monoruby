@@ -4534,6 +4534,10 @@ rb_ary_tmp_new(long capa)
 VALUE
 rb_ary_new_from_values(long n, const VALUE *elts)
 {
+    if (HAVE_API(ary_new_from_values) && n > 0 && n <= INT_MAX) {
+        MrValue small[CAPI_SMALL_ARGS];
+        return check(api->ary_new_from_values(ctx(), mr_args((int)n, elts, small), (size_t)n));
+    }
     VALUE ary = rb_ary_new();
     for (long i = 0; i < n; i++)
         check_rc(api->ary_push(ctx(), M(ary), M(elts[i])));
@@ -4588,6 +4592,10 @@ rb_ary_unshift(VALUE ary, VALUE item)
 void
 rb_ary_store(VALUE ary, long idx, VALUE val)
 {
+    if (HAVE_API(ary_store) && RB_TYPE_P(ary, T_ARRAY)) {
+        check_rc(api->ary_store(ctx(), M(ary), (int64_t)idx, M(val)));
+        return;
+    }
     rb_funcall(ary, rb_intern("[]="), 2, LONG2NUM(idx), val);
 }
 
@@ -4817,8 +4825,12 @@ VALUE
 rb_hash_aset(VALUE hash, VALUE key, VALUE val)
 {
     /* A String key is copied and frozen, which `Hash#[]=` does. */
-    if (RB_TYPE_P(key, T_STRING))
-        rb_funcall(hash, rb_intern("[]="), 2, key, val);
+    if (RB_TYPE_P(key, T_STRING)) {
+        if (HAVE_API(hash_aset) && RB_TYPE_P(hash, T_HASH))
+            check_rc(api->hash_aset(ctx(), M(hash), M(key), M(val)));
+        else
+            rb_funcall(hash, rb_intern("[]="), 2, key, val);
+    }
     else
         check_rc(api->hash_set(ctx(), M(hash), M(key), M(val)));
     return val;
@@ -4855,6 +4867,9 @@ rb_hash_lookup(VALUE hash, VALUE key)
 VALUE
 rb_hash_fetch(VALUE hash, VALUE key)
 {
+    /* hash.c's rb_hash_fetch is Hash#fetch's own body: no dispatch. */
+    if (HAVE_API(hash_fetch) && RB_TYPE_P(hash, T_HASH))
+        return check(api->hash_fetch(ctx(), M(hash), M(key)));
     return rb_funcall(hash, rb_intern("fetch"), 1, key);
 }
 
@@ -4873,6 +4888,13 @@ rb_hash_clear(VALUE hash)
 VALUE
 rb_hash_size(VALUE hash)
 {
+    /* hash.c's rb_hash_size reads the table's size: no dispatch. */
+    if (HAVE_API(hash_size) && RB_TYPE_P(hash, T_HASH)) {
+        int64_t n = api->hash_size(ctx(), M(hash));
+        if (n < 0)
+            capi_unwind();
+        return LONG2NUM((long)n);
+    }
     return rb_funcall(hash, rb_intern("size"), 0);
 }
 
@@ -4953,6 +4975,10 @@ rb_hash_foreach(VALUE hash, int (*func)(VALUE, VALUE, VALUE), VALUE arg)
 VALUE
 rb_range_new(VALUE beg, VALUE end, int exclude_end)
 {
+    /* range.c's rb_range_new allocates and runs range_init: no dispatch
+       of Range.new or #initialize. */
+    if (HAVE_API(range_new))
+        return check(api->range_new(ctx(), M(beg), M(end), exclude_end != 0));
     return rb_funcall(rb_cRange, rb_intern("new"), 3, beg, end, exclude_end ? Qtrue : Qfalse);
 }
 
@@ -6684,8 +6710,16 @@ rb_monoruby_integer_positive_p(VALUE i)
 size_t
 rb_absint_size(VALUE val, int *nlz_bits_ret)
 {
-    VALUE abs = rb_funcall(val, rb_intern("abs"), 0);
-    long bits = NUM2LONG(rb_funcall(abs, rb_intern("bit_length"), 0));
+    long bits;
+    if (HAVE_API(int_abs_bit_length) && RB_INTEGER_TYPE_P(val)) {
+        int64_t b = api->int_abs_bit_length(ctx(), M(val));
+        if (b < 0)
+            capi_unwind();
+        bits = (long)b;
+    } else {
+        VALUE abs = rb_funcall(val, rb_intern("abs"), 0);
+        bits = NUM2LONG(rb_funcall(abs, rb_intern("bit_length"), 0));
+    }
     size_t size = (size_t)((bits + 7) / 8);
     if (nlz_bits_ret)
         *nlz_bits_ret = (int)(size * 8 - (size_t)bits);
@@ -6703,6 +6737,30 @@ rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t
         rb_raise(rb_eNotImpError, "rb_integer_pack: nails are not supported");
     val = rb_to_int(val);
     size_t n = numwords * wordsize;
+    int msword = flags & INTEGER_PACK_MSWORD_FIRST;
+    int msbyte = (flags & INTEGER_PACK_MSBYTE_FIRST)
+        || ((flags & INTEGER_PACK_NATIVE_BYTE_ORDER) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__);
+    if (HAVE_API(int_pack_le)) {
+        /* The interpreter writes the low n bytes, least significant
+           first; only the word and byte order is left to do here. */
+        unsigned char small[64];
+        unsigned char *out = (unsigned char *)words;
+        unsigned char *le = (!msword && !msbyte) ? out
+                          : n <= sizeof(small) ? small
+                                               : (unsigned char *)frame_buf(n);
+        int sign = api->int_pack_le(ctx(), M(val), le, n, (flags & INTEGER_PACK_2COMP) != 0);
+        if (sign == INT_MIN)
+            capi_unwind();
+        if (le != out) {
+            for (size_t i = 0; i < n; i++) {
+                size_t w = i / wordsize, b = i % wordsize;
+                size_t wi = msword ? numwords - 1 - w : w;
+                size_t bi = msbyte ? wordsize - 1 - b : b;
+                out[wi * wordsize + bi] = le[i];
+            }
+        }
+        return sign;
+    }
     int sign = FIXNUM_P(val) ? (FIX2LONG(val) > 0) - (FIX2LONG(val) < 0)
                              : NUM2INT(rb_funcall(val, rb_intern("<=>"), 1, INT2FIX(0)));
     VALUE abs = rb_funcall(val, rb_intern("abs"), 0);
@@ -6714,9 +6772,6 @@ rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t
     VALUE bytes = rb_funcall(rb_funcall(src, rb_intern("&"), 1, mask), rb_intern("digits"), 1, INT2FIX(256));
     long have = RARRAY_LEN(bytes);
     unsigned char *out = (unsigned char *)words;
-    int msword = flags & INTEGER_PACK_MSWORD_FIRST;
-    int msbyte = (flags & INTEGER_PACK_MSBYTE_FIRST)
-        || ((flags & INTEGER_PACK_NATIVE_BYTE_ORDER) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__);
     for (size_t i = 0; i < n; i++) {
         size_t w = i / wordsize, b = i % wordsize;
         unsigned char byte = (long)i < have ? (unsigned char)NUM2INT(rb_ary_entry(bytes, (long)i)) : 0;
@@ -11328,6 +11383,22 @@ rb_integer_unpack(const void *words, size_t numwords, size_t wordsize, size_t na
     int msword = flags & INTEGER_PACK_MSWORD_FIRST;
     int msbyte = (flags & INTEGER_PACK_MSBYTE_FIRST) ||
                  ((flags & INTEGER_PACK_NATIVE_BYTE_ORDER) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__);
+    if (HAVE_API(int_unpack_le)) {
+        unsigned char small[64];
+        const unsigned char *le = in;
+        if (msword || msbyte) {
+            unsigned char *buf = n <= sizeof(small) ? small : (unsigned char *)frame_buf(n);
+            for (size_t i = 0; i < n; i++) {
+                size_t w = i / wordsize, b = i % wordsize;
+                size_t wi = msword ? numwords - 1 - w : w;
+                size_t bi = msbyte ? wordsize - 1 - b : b;
+                buf[i] = in[wi * wordsize + bi];
+            }
+            le = buf;
+        }
+        return check(api->int_unpack_le(ctx(), le, n, (flags & INTEGER_PACK_2COMP) != 0,
+                                        (flags & INTEGER_PACK_NEGATIVE) != 0));
+    }
     char *hex = ALLOCA_N(char, n * 2 + 2);
     static const char digits[] = "0123456789abcdef";
     for (size_t i = 0; i < n; i++) {

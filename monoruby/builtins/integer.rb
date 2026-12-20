@@ -333,12 +333,6 @@ class Integer
     if self == 0
       return [0]
     end
-    res = []
-    n = self
-    while n > 0
-      res << n % base
-      n /= base
-    end
-    res
+    __digits(base)
   end
 end

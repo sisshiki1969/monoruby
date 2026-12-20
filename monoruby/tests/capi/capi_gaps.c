@@ -71,6 +71,76 @@ g_pack(VALUE self, VALUE v, VALUE numwords, VALUE wordsize, VALUE flags)
     return rb_ary_new_from_args(2, INT2FIX(r), rb_str_new((const char *)buf, (long)(n * w)));
 }
 
+/* rb_integer_unpack of the bytes of str as numwords * wordsize */
+static VALUE
+g_unpack(VALUE self, VALUE str, VALUE numwords, VALUE wordsize, VALUE flags)
+{
+    (void)self;
+    size_t n = NUM2SIZET(numwords), w = NUM2SIZET(wordsize);
+    if ((size_t)RSTRING_LEN(str) < n * w)
+        rb_raise(rb_eArgError, "too short");
+    return rb_integer_unpack(RSTRING_PTR(str), n, w, 0, NUM2INT(flags));
+}
+
+static VALUE
+g_negative_flag(VALUE self)
+{
+    (void)self;
+    return INT2FIX(INTEGER_PACK_NEGATIVE);
+}
+
+/* [rb_absint_size, its nlz bits] */
+static VALUE
+g_absint(VALUE self, VALUE v)
+{
+    (void)self;
+    int nlz = -1;
+    size_t n = rb_absint_size(v, &nlz);
+    return rb_ary_new_from_args(2, SIZET2NUM(n), INT2FIX(nlz));
+}
+
+static VALUE
+g_range_new(VALUE self, VALUE b, VALUE e, VALUE excl)
+{
+    (void)self;
+    return rb_range_new(b, e, RTEST(excl));
+}
+
+static VALUE
+g_hash_fetch(VALUE self, VALUE h, VALUE k)
+{
+    (void)self;
+    return rb_hash_fetch(h, k);
+}
+
+/* rb_hash_aset, then [the stored key, whether it is the given one, its frozen?, rb_hash_size] */
+static VALUE
+g_hash_aset(VALUE self, VALUE h, VALUE k, VALUE v)
+{
+    (void)self;
+    rb_hash_aset(h, k, v);
+    VALUE keys = rb_funcall(h, rb_intern("keys"), 0);
+    VALUE stored = rb_ary_entry(keys, RARRAY_LEN(keys) - 1);
+    return rb_ary_new_from_args(4, stored, stored == k ? Qtrue : Qfalse,
+                                OBJ_FROZEN(stored) ? Qtrue : Qfalse, rb_hash_size(h));
+}
+
+static VALUE
+g_ary_store(VALUE self, VALUE a, VALUE i, VALUE v)
+{
+    (void)self;
+    rb_ary_store(a, NUM2LONG(i), v);
+    return a;
+}
+
+static VALUE
+g_ary_from_values(VALUE self, VALUE a)
+{
+    (void)self;
+    VALUE r = rb_ary_new_from_values(RARRAY_LEN(a), RARRAY_CONST_PTR(a));
+    return rb_ary_new_from_args(2, r, r == a ? Qtrue : Qfalse);
+}
+
 static VALUE
 g_flags(VALUE self)
 {
@@ -415,6 +485,14 @@ Init_capi_gaps(void)
     rb_define_singleton_method(m, "protect_yield", g_protect_yield, 1);
     rb_define_singleton_method(m, "ensure_yield", g_ensure_yield, 1);
     rb_define_singleton_method(m, "pack", g_pack, 4);
+    rb_define_singleton_method(m, "unpack", g_unpack, 4);
+    rb_define_singleton_method(m, "negative_flag", g_negative_flag, 0);
+    rb_define_singleton_method(m, "absint", g_absint, 1);
+    rb_define_singleton_method(m, "range_new", g_range_new, 3);
+    rb_define_singleton_method(m, "hash_fetch", g_hash_fetch, 2);
+    rb_define_singleton_method(m, "hash_aset", g_hash_aset, 3);
+    rb_define_singleton_method(m, "ary_store", g_ary_store, 3);
+    rb_define_singleton_method(m, "ary_from_values", g_ary_from_values, 1);
     rb_define_singleton_method(m, "flags", g_flags, 0);
     rb_define_singleton_method(m, "beg_len", g_beg_len, 3);
     rb_define_singleton_method(m, "strings", g_strings, 0);

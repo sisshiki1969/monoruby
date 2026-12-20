@@ -270,6 +270,15 @@ struct MrApi {
     MrValue (*bytes_new_uninit)(MrContext *, size_t len);  /* rb_str_new(NULL, len): contents unspecified, room for the NUL */
     int     (*enc_define_dummy)(MrContext *, const char *name);  /* rb_define_dummy_encoding: the index; -1 error */
     int     (*enc_alias)(MrContext *, const char *alias, const char *orig);  /* rb_enc_alias: orig's index; -1 orig unknown, -2 error */
+    MrValue (*ary_new_from_values)(MrContext *, const MrValue *ptr, size_t len);  /* a new Array of len values in one copy; MR_UNDEF error */
+    int     (*int_pack_le)(MrContext *, MrValue v, uint8_t *out, size_t n, int two_comp);  /* rb_integer_pack's low n bytes, LSB first: v's sign, doubled on overflow; INT_MIN error */
+    MrValue (*int_unpack_le)(MrContext *, const uint8_t *bytes, size_t n, int two_comp, int negative);  /* rb_integer_unpack's value from n bytes, LSB first */
+    int64_t (*int_abs_bit_length)(MrContext *, MrValue v);  /* bit length of |v|; -1 error */
+    MrValue (*range_new)(MrContext *, MrValue beg, MrValue end, int exclude_end);  /* rb_range_new: frozen Range, range_init's <=> check; MR_UNDEF error */
+    MrValue (*hash_fetch)(MrContext *, MrValue hash, MrValue key);  /* rb_hash_fetch: Hash#fetch(key), no dispatch; MR_UNDEF KeyError */
+    int     (*hash_aset)(MrContext *, MrValue hash, MrValue key, MrValue v);  /* rb_hash_aset: Hash#[]= (String key copied + frozen), no dispatch; -1 error */
+    int64_t (*hash_size)(MrContext *, MrValue hash);  /* rb_hash_size; -1 error */
+    int     (*ary_store)(MrContext *, MrValue ary, int64_t idx, MrValue v);  /* rb_ary_store; -1 error */
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

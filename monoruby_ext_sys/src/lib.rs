@@ -758,6 +758,62 @@ pub struct MrApi {
     /// MR_UNDEF with a TypeError pending if any of them is MR_UNDEF.
     pub ary_new_from_values:
         unsafe extern "C" fn(ctx: *mut MrContext, ptr: *const MrValue, len: usize) -> MrValue,
+    /// `rb_integer_pack`'s bytes: the low `n` bytes of the Integer `v`,
+    /// least significant first, into `out` — its two's complement when
+    /// `two_comp` is set, its absolute value otherwise. Answers `v`'s sign
+    /// (-1, 0, 1), doubled when the absolute value does not fit (CRuby's
+    /// overflow rule); `c_int::MIN` with a TypeError pending when `v` is
+    /// not an Integer.
+    pub int_pack_le: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        v: MrValue,
+        out: *mut u8,
+        n: usize,
+        two_comp: c_int,
+    ) -> c_int,
+    /// `rb_integer_unpack`'s value: the Integer whose `n` bytes at
+    /// `bytes`, least significant first, are its absolute value — or,
+    /// with `two_comp`, its two's complement, read as negative when the
+    /// top bit is set. `negative` makes the result negative: the
+    /// absolute value negated, or with `two_comp` the bytes less
+    /// `2**(8n)` whatever the top bit (CRuby's reading).
+    pub int_unpack_le: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        bytes: *const u8,
+        n: usize,
+        two_comp: c_int,
+        negative: c_int,
+    ) -> MrValue,
+    /// The bit length of the Integer `v`'s absolute value (what
+    /// `rb_absint_size` derives its byte count from); -1 with a
+    /// TypeError pending when `v` is not an Integer.
+    pub int_abs_bit_length: unsafe extern "C" fn(ctx: *mut MrContext, v: MrValue) -> i64,
+    /// `rb_range_new`: a frozen Range, after `range_init`'s check that
+    /// two non-nil ends answer `<=>` (ArgumentError "bad value for range"
+    /// otherwise). No dispatch of `Range.new` / `initialize`.
+    pub range_new: unsafe extern "C" fn(
+        ctx: *mut MrContext,
+        beg: MrValue,
+        end: MrValue,
+        exclude_end: c_int,
+    ) -> MrValue,
+    /// `rb_hash_fetch`: `Hash#fetch(key)` without a dispatch — the value,
+    /// or MR_UNDEF with a KeyError pending (its `receiver` and `key` set).
+    pub hash_fetch:
+        unsafe extern "C" fn(ctx: *mut MrContext, hash: MrValue, key: MrValue) -> MrValue,
+    /// `rb_hash_aset`: `Hash#[]=` without a dispatch — a new String key
+    /// is copied and frozen (not under `compare_by_identity`), as
+    /// [`MrApi::hash_set`] does not. 0, or -1 with an error pending.
+    pub hash_aset:
+        unsafe extern "C" fn(ctx: *mut MrContext, hash: MrValue, key: MrValue, v: MrValue) -> c_int,
+    /// `rb_hash_size`: the number of pairs; -1 with a TypeError pending
+    /// when `hash` is not a Hash.
+    pub hash_size: unsafe extern "C" fn(ctx: *mut MrContext, hash: MrValue) -> i64,
+    /// `rb_ary_store`: `ary[idx] = v` for an Integer index, a negative
+    /// one counted from the end (IndexError past the start), the gap
+    /// filled with nil. 0, or -1 with an error pending.
+    pub ary_store:
+        unsafe extern "C" fn(ctx: *mut MrContext, ary: MrValue, idx: i64, v: MrValue) -> c_int,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object
