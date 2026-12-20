@@ -3778,6 +3778,35 @@ impl RegexpInner {
         native.is_match_from(bytes, byte_pos).map_err(search_failed)
     }
 
+    /// A seven-bit subject in UTF-8, US-ASCII or BINARY takes this
+    /// engine without conversion or a source re-read. Exclude /n even
+    /// on ASCII: the slow path for a later non-ASCII operand must not
+    /// invoke a Ruby warning handler from the frameless inline.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn predicate_site(&self) -> Option<naraku_regex::PredicateSite<'_>> {
+        use crate::value::Encoding;
+        if !self.initialized
+            || self.timeout != 0
+            || self.option() & Self::NOENCODING != 0
+            || self.encoding != OnigmoEncoding::UTF8
+            || !(self.declared_encoding == Encoding::UsAscii
+                || (self.fixed_encoding && self.declared_encoding == Encoding::UTF8))
+        {
+            return None;
+        }
+        self.regex.predicate_site()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn finish_predicate(&self, bytes: &[u8], result: i64) -> Result<bool> {
+        let _deadline = self.deadline();
+        self.regex
+            .predicate_site()
+            .expect("inlined regexp")
+            .finish(bytes, result)
+            .map_err(search_failed)
+    }
+
     /// Like `match_one` but returns only a boolean and does NOT set `$~`.
     pub(crate) fn match_pred(
         re: &RegexpInner,

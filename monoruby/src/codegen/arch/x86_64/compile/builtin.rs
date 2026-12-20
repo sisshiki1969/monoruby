@@ -47,6 +47,81 @@ impl Codegen {
         }
     }
 
+    /// Regexp#match?(String), subject in rcx. The two extra stack words
+    /// preserve the original Value for bailout and keep SysV alignment.
+    pub(crate) fn emit_regexp_match_p(
+        &mut self,
+        recv: u64,
+        owner: u64,
+        timeout: u64,
+        verify: bool,
+        helper: u64,
+    ) {
+        use naraku_regex::PredicateSite;
+        let cold = self.jit.label();
+        let finish = self.jit.label();
+        let exit = self.jit.label();
+        let stack = PredicateSite::STACK_BYTES + 16;
+        monoasm! { &mut self.jit,
+            // Empty wide strings can also have SevenBit code range.
+            cmpb [rcx + (crate::rvalue::STRING_TY_OFFSET)], (crate::rvalue::STRING_TY_MAX_INLINE_SHL);
+            ja   cold;
+            cmpb [rcx + (crate::rvalue::STRING_CR_OFFSET)], (CodeRange::SevenBit as u64);
+            jne  cold;
+            movq rax, (timeout);
+            cmpq [rax], 0;
+            jne  cold;
+            // Acquire load on x86-64. The code is published exactly once
+            // and remains live with the Matcher. No stale body pointer.
+            movq rdi, (owner);
+            movq rax, [rdi + (PredicateSite::CODE)];
+            testq rax, rax;
+            je   cold;
+            cmpb [rdi + (PredicateSite::OFF)], 0;
+            jne  cold;
+            lea  rdx, [rsp - (stack)];
+            cmpq rdx, [rbx + (EXECUTOR_STACK_LIMIT)];
+            // Near the Ruby frame limit use the ordinary native path.
+            // Warming a regexp must not change the recursion limit.
+            jbe  cold;
+            // Inline, heap and shared strings use the getbyte layout.
+            movq rdx, [rcx + (RVALUE_OFFSET_ARY_CAPA)];
+            lea  rsi, [rcx + (RVALUE_OFFSET_INLINE)];
+            cmpq rdx, (STRING_INLINE_CAP);
+            cmovgtq rdx, [rcx + (RVALUE_OFFSET_HEAP_LEN)];
+            cmovgtq rsi, [rcx + (RVALUE_OFFSET_HEAP_PTR)];
+            subq rsp, 8;
+            pushq rcx;
+            call [rax + (PredicateSite::ENTRY)];
+            popq rcx;
+            addq rsp, 8;
+        }
+        if verify {
+            monoasm! { &mut self.jit, jmp finish; }
+        } else {
+            monoasm! { &mut self.jit,
+                testq rax, rax;
+                js   finish;
+                salq rax, 3;
+                orq  rax, (FALSE_VALUE);
+            }
+        }
+        self.jit.select_page(1);
+        monoasm! { &mut self.jit,
+        cold:
+            movq rax, (-2);
+        finish:
+            movq r8, rax;
+            movq rdx, (recv);
+            movq rdi, rbx;
+            movq rsi, r12;
+            movq rax, (helper);
+            call rax;
+            jmp  exit;
+        }
+        self.jit.select_page(0);
+        self.jit.bind_label(exit);
+    }
 
     /// `String#getbyte`: receiver String in rdi, fixnum index in rsi →
     /// rax = byte tagged as a fixnum, or nil when the (negative-adjusted)

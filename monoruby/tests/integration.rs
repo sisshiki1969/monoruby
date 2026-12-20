@@ -260,6 +260,7 @@ mod regexp_binary_subject;
 mod regexp_byte_run;
 mod regexp_extended_grapheme;
 mod regexp_once;
+mod regexp_predicate_jit;
 mod relocatable_install;
 mod replayed_ensure_raise;
 mod replica_encoding_regexp;
