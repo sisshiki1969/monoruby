@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d7d26007.js";
+            window.path_to_searchindex_js = "searchindex-032972f7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12836,12 +12836,37 @@ mark が erubi で 291 → 5）。
 <code>_ =&gt; false</code> の腕に落ちる）。</p>
 <hr>
 <h2 id="3-vm--jit-の経路と正規表現を使う-string-メソッド"><a class="header" href="#3-vm--jit-の経路と正規表現を使う-string-メソッド">3. VM / JIT の経路と正規表現を使う String メソッド</a></h2>
-<h3 id="30-無いもの"><a class="header" href="#30-無いもの">3.0 無いもの</a></h3>
+<h3 id="30-ruby-jit-からの-regexpmatch-呼び出しx86-64"><a class="header" href="#30-ruby-jit-からの-regexpmatch-呼び出しx86-64">3.0 Ruby JIT からの <code>Regexp#match?</code> 呼び出し（x86-64）</a></h3>
+<p><code>builtins/regexp.rs</code> の <code>regexp_match_p_gen</code> は、凍結済みの具体的な
+<code>Regexp</code> が判明しているとき、位置引数を省いた <code>re.match?(s)</code> を
+インライン化する。メソッド再定義と定数の変更には通常のガードを使う。
+引数を <code>String</code> にガードし、変換が必要なら呼び出しの直前に deopt する。
+不一致を繰り返す場合は <code>ImpureHelper</code> で再コンパイルして特殊化をやめる。</p>
 <ul>
-<li><strong><code>Regexp</code> にも正規表現駆動の <code>String</code> メソッドにも、インライン生成器・JIT
-intrinsic・LIR ノードは 1 つも無い。</strong> <code>builtins/regexp.rs</code> に <code>add_inline</code> /
-<code>inline_gen2!</code> は無く、<code>codegen/</code> にある regexp 形の機械語は
-<code>ConcatRegexp</code> の実行時呼び出しだけである。</li>
+<li><code>emit_regexp_match_p</code> は毎回、文字列のエンコーディングと SevenBit、
+VM の <code>Regexp.timeout</code>、コンパイル済みコードの有無と無効化フラグを
+調べる。未コンパイル時も通常の <code>reg_match_p</code> を経て実行回数を数える。
+<code>/n</code>、個別 timeout、独自のバイト探索を持つ <code>ByteRun</code> は対象外。</li>
+<li>呼び出し先は <code>naraku_regex/src/jit_predicate.rs</code> で生成する。引数は
+<code>Matcher</code>、バイト列の先頭、長さの順で、開始位置は 0。
+<code>Matcher</code> は正規表現が保有する <code>Arc</code> で寿命を保証し、差し替わり得る
+naraku のプログラム本体へのポインタは埋め込まない。</li>
+<li><code>\A</code> なら先頭だけ、32 バイト以下なら終端を含む候補を直接試す。
+長い非固定位置の探索には既存の <code>search_hybrid</code> を利用する。その中で
+naraku に差し戻す 1 回の試行（<code>naraku_at</code>）では naraku が群を書き込む
+ので、<code>Matcher::predicate_long</code> はスタック上の群バッファを渡す。
+DFA より高くついた答え（<code>costly</code>）は <code>run_jit</code> と同じく bail として数える。
+後方参照などを含むパターンは JIT の対象外なので、キャプチャ領域に
+null を渡し、初期化・保存・復元の記録を省ける。<code>$~</code> は更新しない。</li>
+<li>1 と 0 はその場で Ruby の真偽値に変換する。−1 は照合の bail を表し、
+Ruby JIT を抜けずに元の先頭から <code>nk_search_exists</code> で一度だけ再試行する。
+−2 は長い探索が無効の場合で、通常経路へ戻す。例外には既存のエラー出口を使う。
+<code>MONORUBY_REGEXP_JIT_VERIFY=trace</code> で答えを naraku と照合し、
+直接呼び出しの一致・不一致・bail の初回を標準エラーに出す。
+計測例は <code>monoruby benchmark/regexp_predicate.rb anchored</code>。</li>
+</ul>
+<p><code>match?</code> 以外（<code>=~</code>、<code>match</code>、<code>String#match?</code> など）にはインライン生成器は無い。</p>
+<ul>
 <li><code>Regexp#===</code> は基本演算表に<strong>無い</strong>（<code>===</code> は Integer / Float / Symbol /
 nil / true / false だけ）。<code>case/when</code> に regexp が来ると <code>Cmp(TEq)</code> →
 <code>cmp_teq_case_values</code> → <code>cmp_teq_values_impl</code> に Regexp の腕が無く、汎用の
