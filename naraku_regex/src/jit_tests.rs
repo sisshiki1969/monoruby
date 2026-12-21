@@ -35,6 +35,9 @@ const SUBJECTS: &[&str] = &[
     "héllo wörld",
     "日本語 text",
     "{{ name | upcase }} and {% if x %}",
+    "Yes TRUE On nUlL",
+    "FOO Bar bAz STRASSE",
+    "\u{212a}elvin ma\u{17f}s stra\u{df}e \u{fb01}n",
 ];
 
 const PATTERNS: &[&str] = &[
@@ -103,6 +106,18 @@ const PATTERNS: &[&str] = &[
     "x*y*z*",
     "(?:a|aa)+c",
     "(?:a|b|ab)*?b$",
+    "(?i)abc",
+    "(?i)^(yes|true|on)$",
+    "(?i)\\b(?:yes|true|on|null)\\b",
+    "(?i)foo\\s+(bar|baz)",
+    "(?i)k",
+    "(?i)ss",
+    "(?i)strasse",
+    "(?i)fi",
+    "(?i)é",
+    "(?i)a1-b2",
+    "(?i:x)y",
+    "(?i)[a-c]+d",
 ];
 
 fn subjects() -> Vec<&'static [u8]> {
@@ -185,6 +200,99 @@ fn jit_bails_to_naraku() {
             .match_at_with_region("word".as_bytes(), 0, &mut region)
             .unwrap();
         assert_eq!(at, Some(4));
+    }
+}
+
+/// `STR_FOLD` (a literal under `/i`): the code reads the bytes < 0x80 by
+/// itself, and hands a character >= 0x80 where a code is due to naraku,
+/// since such a character may fold to the code (`K` U+212A to `k`) or to
+/// several (`ß` to `ss`).
+#[test]
+fn jit_case_fold() {
+    let subjects: Vec<&[u8]> = [
+        "", "y", "ye", "yes", "YES", "yEs", "yess", "ayes", "ye\n", "no", "on", "ON", "oN",
+        "true", "TRUE", "tru", "xyes", "k", "K", "\u{212a}", "s", "ss", "SS", "sS", "\u{df}",
+        "s\u{17f}", "\u{17f}\u{17f}", "stra\u{df}e", "STRASSE", "\u{fb01}", "fi", "FI", "f",
+        "\u{e9}", "\u{c9}", "e", "yes\u{e9}", "\u{e9}yes", "ye\u{e9}",
+        "x-1", "X-1", "x_1", "x-", "e_s", "E_S", "e-s", "ye!", "YE!", "ye?", "x-\u{e9}",
+    ]
+    .iter()
+    .map(|s| s.as_bytes())
+    .collect();
+    let long = "Yes no ".repeat(1000);
+    for pattern in [
+        "(?i)yes", "(?i)^(yes|true|on)$", "(?i)k", "(?i)ss", "(?i)strasse", "(?i)fi", "(?i)é",
+        "(?i)\\Ayes\\z", "a(?i:b)c", "(?i)y.s", "(?i)(y)(e)(s)", "(?i)yes|no",
+        "(?i)x-1", "(?i)e_s", "(?i)ye!",
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(long.as_bytes(), 0, &mut Region::new());
+            }
+            let n = regex
+                .matcher
+                .jit_differential(&subjects)
+                .unwrap_or_else(|why| panic!("{pattern:?} (tier {tier}): {why}"));
+            assert!(n > 0, "{pattern:?}: no call answered");
+        }
+    }
+    // Through `Regex`, past the threshold: the answers by hand.
+    let regex = Regex::new("(?i)^(yes|true|on)$").unwrap();
+    let kelvin = Regex::new("(?i)k").unwrap();
+    for _ in 0..5000 {
+        for (s, m) in [("YES", true), ("On", true), ("tRuE", true), ("no", false), ("yess", false)] {
+            assert_eq!(regex.is_match_from(s.as_bytes(), 0).unwrap(), m, "{s}");
+        }
+        assert!(kelvin.is_match_from("\u{212a}".as_bytes(), 0).unwrap());
+        assert!(kelvin.is_match_from(b"K", 0).unwrap());
+    }
+}
+
+/// A program that begins with `^` is tried at the starts of the lines
+/// only: every start position of subjects with lines of all kinds, short
+/// and past the tiny-search length.
+#[test]
+fn jit_line_starts() {
+    let long = format!("{}\nkey: v\n", "word ".repeat(300));
+    let subjects: Vec<&[u8]> = [
+        "",
+        "\n",
+        "\n\n",
+        "null",
+        "null\n",
+        "x\nnull",
+        "x\nnull\n",
+        "x\r\nnull\r\n",
+        "a\n\nb\n",
+        "# c\n",
+        "  \n",
+        "alpha: 1\nbeta: 2\n\n# note\nkey: value\nnull\n   \ntail",
+        "the quick brown fox jumps over the lazy dog",
+        "the quick brown fox jumps over the lazy dog\n",
+        "the quick brown fox jumps over the lazy dog\nkey: x",
+        "h\u{e9}llo w\u{f6}rld, a line past thirty-two bytes\nkey: \u{65e5}\u{672c}\n#",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|s| s.as_bytes())
+    .collect();
+    let upgrade = "a b c\n".repeat(1000);
+    for pattern in [
+        "^", "^$", "^null$", "^null", "^#", "^\\s*$", "^key: (\\w+)", "^(\\w+): (.*)$", "(^a|b)",
+        "(?i)^NULL$", "^\\s*#.*$", "^.*x", "(?m)^.+$", "^(?:yes|true|on)$", "^\\z",
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(upgrade.as_bytes(), 0, &mut Region::new());
+            }
+            let n = regex
+                .matcher
+                .jit_differential(&subjects)
+                .unwrap_or_else(|why| panic!("{pattern:?} (tier {tier}): {why}"));
+            assert!(n > 0, "{pattern:?}: no call answered");
+        }
     }
 }
 

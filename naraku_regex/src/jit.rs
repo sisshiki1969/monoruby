@@ -14,8 +14,9 @@
 //! - when its backtrack stack is full.
 //!
 //! Only the instructions of [`naraku_regex_jit_op`] are compiled (the
-//! common core; lookaround, back references, repeats with counters, case
-//! folding and the rest leave a program to naraku), only for an
+//! common core, with literals under `/i` where the subject is ASCII;
+//! lookaround, back references, repeats with counters, case-folded
+//! back references and the rest leave a program to naraku), only for an
 //! ASCII-compatible encoding. Tiny searches retain the inline byte filter;
 //! longer searches first probe a short ASCII prefix (with a few steps
 //! only where the prefilter is one cheap literal), then let naraku's
@@ -151,6 +152,10 @@ enum Filter {
     Any,
     /// Only the start of the subject (`\A`).
     BeginString,
+    /// Only the start of a line (`^`): the start of the subject and the
+    /// positions after a newline; of those, the ones whose byte (or the
+    /// end, 256) is set when what follows the `^` has such a table.
+    BeginLine(Option<Box<[bool; 257]>>),
     /// A position whose byte (or the end, 256) is set.
     Table(Box<[bool; 257]>),
 }
@@ -193,6 +198,26 @@ pub(crate) enum Outcome {
     Unsupported,
 }
 
+/// Bit `k` is set when `chunk[k]` is a newline. At most 64 bytes.
+fn newlines(chunk: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    let mut mask = 0u64;
+    let mut k = 0;
+    while k + 16 <= chunk.len() {
+        // SAFETY: SSE2 is part of x86-64, and 16 bytes are there.
+        let m = unsafe {
+            let v = _mm_loadu_si128(chunk.as_ptr().add(k).cast());
+            _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(10)))
+        };
+        mask |= (m as u32 as u64) << k;
+        k += 16;
+    }
+    for (i, &b) in chunk.iter().enumerate().skip(k) {
+        mask |= ((b == 10) as u64) << i;
+    }
+    mask
+}
+
 impl Code {
     fn new_ctx(len: usize, start: usize, ctx: &mut MaybeUninit<Ctx>) -> *mut Ctx {
         let p = ctx.as_mut_ptr();
@@ -216,6 +241,55 @@ impl Code {
             0 => Outcome::NoMatch,
             _ => Outcome::Bail,
         }
+    }
+
+    /// A search of a program that begins with `^`: the tries are at the
+    /// starts of the lines from `start` on, which a mask of the newlines
+    /// of 64 bytes at a time finds, rather than at every position, where
+    /// the first instruction would fail. `table` drops the lines that
+    /// what follows the `^` cannot begin at.
+    fn search_lines(
+        &self,
+        table: Option<&[bool; 257]>,
+        ctx: *mut Ctx,
+        s: &[u8],
+        start: usize,
+        caps: *mut usize,
+    ) -> Outcome {
+        let (base, len) = (s.as_ptr(), s.len());
+        let try_at = |i: usize| {
+            let c = if i < len { s[i] as usize } else { 256 };
+            if table.is_some_and(|t| !t[c]) {
+                return None;
+            }
+            match (self.entry)(ctx.cast(), base, len, i, caps) {
+                1 => Some(Outcome::Match(i)),
+                0 => None,
+                _ => Some(Outcome::Bail),
+            }
+        };
+        if start == 0
+            && let Some(r) = try_at(0)
+        {
+            return r;
+        }
+        // The newlines before a position at or after `start`, other than
+        // the last byte: a newline that ends the subject begins no line.
+        let end = len.saturating_sub(1);
+        let mut from = start.max(1) - 1;
+        while from < end {
+            let n = (end - from).min(64);
+            let mut mask = newlines(&s[from..from + n]);
+            while mask != 0 {
+                let at = from + mask.trailing_zeros() as usize + 1;
+                mask &= mask - 1;
+                if let Some(r) = try_at(at) {
+                    return r;
+                }
+            }
+            from += n;
+        }
+        Outcome::NoMatch
     }
 
     /// A tiny search, for which the Rust filter avoids a lock and FFI call.
@@ -247,6 +321,7 @@ impl Code {
                     return r;
                 }
             }
+            Filter::BeginLine(t) => return self.search_lines(t.as_deref(), ctx, s, start, caps),
             Filter::Table(t) => {
                 for i in start..=len {
                     let c = if i < len { s[i] as usize } else { 256 };
@@ -340,6 +415,12 @@ impl Code {
                     0 => Outcome::NoMatch,
                     _ => Outcome::Bail,
                 };
+            }
+            // The lines' starts are all the candidates there are, and
+            // finding them needs neither the prefilter nor its lock.
+            Filter::BeginLine(t) => {
+                *alone = true;
+                return self.search_lines(t.as_deref(), ctx, s, start, caps);
             }
             Filter::Table(t) => Some(&**t),
             Filter::Any => None,
@@ -702,6 +783,27 @@ impl View {
         out
     }
 
+    /// For each code of folded string `str` (a `STR_FOLD`), the bytes <
+    /// 0x80 that case folding `fold` turns into it: a character < 0x80
+    /// folds to one code, so only one of these reads that code. A
+    /// character >= 0x80 may fold to it too, or to several of the codes
+    /// (`K` U+212A to `k`, `ß` to `ss`): the code leaves those to naraku.
+    fn fold_str(&self, str: u32, fold: u32) -> Vec<Vec<u8>> {
+        let mut ascii = [0u32; 128];
+        let mut len = 0usize;
+        // SAFETY: the program is live, `str` and `fold` are its own, and
+        // the codes live as long as the body, which outlives the compile.
+        let codes = unsafe {
+            naraku_regex_jit_fold_ascii(self.prog, fold, ascii.as_mut_ptr());
+            let p = naraku_regex_jit_fold_str(self.prog, str, &mut len);
+            std::slice::from_raw_parts(p, len)
+        };
+        codes
+            .iter()
+            .map(|&code| (0..128u8).filter(|&b| ascii[b as usize] == code).collect())
+            .collect()
+    }
+
     fn str(&self, str: u32) -> &[u8] {
         let mut len = 0usize;
         // SAFETY: the program is live and `str` is one of its strings; the
@@ -815,7 +917,11 @@ unsafe fn reason(why: *const std::ffi::c_char) -> &'static str {
 }
 
 fn filter(view: &View) -> Filter {
-    for insn in &view.insns {
+    filter_from(view, 0)
+}
+
+fn filter_from(view: &View, from: usize) -> Filter {
+    for (i, insn) in view.insns.iter().enumerate().skip(from) {
         let table = |f: &dyn Fn(usize) -> bool| {
             let mut t = Box::new([false; 257]);
             for (c, e) in t.iter_mut().enumerate() {
@@ -826,9 +932,18 @@ fn filter(view: &View) -> Filter {
         return match insn.op {
             NARAKU_JIT_NOP | NARAKU_JIT_CAPTURE_BEGIN => continue,
             NARAKU_JIT_BEGIN_STRING => Filter::BeginString,
+            NARAKU_JIT_BEGIN_LINE => match filter_from(view, i + 1) {
+                Filter::Table(t) => Filter::BeginLine(Some(t)),
+                _ => Filter::BeginLine(None),
+            },
             NARAKU_JIT_STR => {
                 let b = view.str(insn.a)[0] as usize;
                 table(&|c| c == b)
+            }
+            NARAKU_JIT_STR_FOLD => {
+                // Any character >= 0x80 may fold to the first code.
+                let first = view.fold_str(insn.a, insn.b).swap_remove(0);
+                table(&|c| (128..256).contains(&c) || c < 128 && first.contains(&(c as u8)))
             }
             NARAKU_JIT_SET => {
                 let high = view.set_high(insn.a);
@@ -1110,6 +1225,7 @@ impl<'a> Gen<'a> {
                 }
             }
             NARAKU_JIT_STR => self.str(insn.a),
+            NARAKU_JIT_STR_FOLD => self.str_fold(insn.a, insn.b),
             NARAKU_JIT_SET => {
                 let table = self.char_table(insn.a);
                 monoasm! { &mut self.jit,
@@ -1304,6 +1420,77 @@ impl<'a> Gen<'a> {
     }
 
     /// A literal: compared eight bytes at a time, then byte by byte.
+    /// `STR_FOLD`: the VM reads characters and compares their case
+    /// foldings with the codes, one code for a character < 0x80. Here
+    /// each code is a byte < 0x80 of the few that fold to it; a byte >=
+    /// 0x80 where a code is due bails, since its character may fold to
+    /// this code or to several (see [`View::fold_str`]).
+    fn str_fold(&mut self, str: u32, fold: u32) {
+        let codes = self.view.fold_str(str, fold);
+        let (fail, bail) = (self.fail.clone(), self.bail.clone());
+        let n = codes.len() as i32;
+        let (short, short_loop, mismatch, done) = (
+            self.jit.label(),
+            self.jit.label(),
+            self.jit.label(),
+            self.jit.label(),
+        );
+        monoasm! { &mut self.jit,
+            movq rax, r9;
+            subq rax, rdx;
+            cmpq rax, (n);
+            jb   short;
+            lea  rsi, [r8 + rdx];
+        }
+        for (k, bytes) in codes.iter().enumerate() {
+            let at = k as i32;
+            monoasm! { &mut self.jit,
+                movzxb rcx, [rsi + (at)];
+            }
+            match bytes[..] {
+                // No byte < 0x80 folds to this code.
+                [] => {
+                    monoasm! { &mut self.jit,
+                        jmp  mismatch;
+                    }
+                    break;
+                }
+                // A letter in its two cases (the view compiles no other
+                // code): one comparison. The byte is < 0x80 where it is
+                // equal, 0x20 being all that is set.
+                [.., lower] => {
+                    monoasm! { &mut self.jit,
+                        movq rax, rcx;
+                        orq  rax, 0x20;
+                        cmpq rax, (lower as i32);
+                        jne  mismatch;
+                    }
+                }
+            }
+        }
+        monoasm! { &mut self.jit,
+            addq rdx, (n);
+            jmp  done;
+        // The byte in `rcx` is not one of a code's.
+        mismatch:
+            cmpq rcx, 0x80;
+            jae  bail;
+            jmp  fail;
+        // Fewer bytes than codes are left: no match if they are all <
+        // 0x80, one code each; a character >= 0x80 may fold to several.
+        short:
+            movq rcx, rdx;
+        short_loop:
+            cmpq rcx, r9;
+            jae  fail;
+            cmpb [r8 + rcx], 0;
+            js   bail;
+            addq rcx, 1;
+            jmp  short_loop;
+        done:
+        }
+    }
+
     fn str(&mut self, str: u32) {
         let bytes = self.view.str(str).to_vec();
         let fail = self.fail.clone();

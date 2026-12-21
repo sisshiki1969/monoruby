@@ -55,6 +55,27 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
       case INK_OP_END_PREVIOUS_MATCH: case INK_OP_PEEK: case INK_OP_WORD_BOUNDARY: case INK_OP_NOT_WORD_BOUNDARY:
       case INK_OP_CAPTURE_BEGIN: case INK_OP_CAPTURE_END:
         break;
+      case INK_OP_STR_FOLD: {
+        /* The code folds a byte < 0x80 by itself, to one code, and each
+           code of the literal that a byte < 0x80 folds to is a letter's:
+           its two cases and no other byte (naraku splits a literal at
+           the characters without case). */
+        const uint32_t* ascii = b->folds[ink_insn_slot(&in[pc], INK_ARG_STR_FOLD_FOLD)].ascii;
+        if (ascii == NULL) return "op";
+        for (int ch = 0; ch < 128; ch++)
+          if (ascii[ch] == INK_FOLD_MULTI) return "op";
+        const ink_codes_t* fs = &b->fold_strs[ink_insn_slot(&in[pc], INK_ARG_STR_FOLD_STR)];
+        for (size_t k = 0; k < fs->len; k++) {
+          int first = -1, count = 0;
+          for (int ch = 0; ch < 128; ch++) {
+            if (ascii[ch] != fs->codes[k]) continue;
+            if (count++ == 0) first = ch;
+            else if ((first | 0x20) != ch) return "op";
+          }
+          if (count == 1) return "op";
+        }
+        break;
+      }
       default:
         return "op";
     }
@@ -104,6 +125,11 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
       case INK_OP_STR:
         o->op = NARAKU_JIT_STR;
         o->a = ink_insn_slot(x, INK_ARG_STR_STR);
+        break;
+      case INK_OP_STR_FOLD:
+        o->op = NARAKU_JIT_STR_FOLD;
+        o->a = ink_insn_slot(x, INK_ARG_STR_FOLD_STR);
+        o->b = ink_insn_slot(x, INK_ARG_STR_FOLD_FOLD);
         break;
       case INK_OP_SET:
         o->op = NARAKU_JIT_SET;
@@ -157,6 +183,16 @@ bool naraku_regex_jit_set_high(const nk_program_t* prog, uint32_t set) {
 void naraku_regex_jit_peek(const nk_program_t* prog, uint32_t str, uint8_t out[257]) {
   const uint8_t* t = ink_str_bytes(prog->body, str);
   for (int c = 0; c < INK_PEEK_SIZE; c++) out[c] = t[c];
+}
+
+const uint32_t* naraku_regex_jit_fold_str(const nk_program_t* prog, uint32_t str, size_t* len) {
+  *len = prog->body->fold_strs[str].len;
+  return prog->body->fold_strs[str].codes;
+}
+
+void naraku_regex_jit_fold_ascii(const nk_program_t* prog, uint32_t fold, uint32_t out[128]) {
+  const uint32_t* ascii = prog->body->folds[fold].ascii;
+  for (int c = 0; c < 128; c++) out[c] = ascii[c];
 }
 
 const uint8_t* naraku_regex_jit_str(const nk_program_t* prog, uint32_t str, size_t* len) {
