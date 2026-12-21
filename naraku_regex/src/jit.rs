@@ -152,6 +152,10 @@ enum Filter {
     Any,
     /// Only the start of the subject (`\A`).
     BeginString,
+    /// Only the start of a line (`^`): the start of the subject and the
+    /// positions after a newline; of those, the ones whose byte (or the
+    /// end, 256) is set when what follows the `^` has such a table.
+    BeginLine(Option<Box<[bool; 257]>>),
     /// A position whose byte (or the end, 256) is set.
     Table(Box<[bool; 257]>),
 }
@@ -194,6 +198,26 @@ pub(crate) enum Outcome {
     Unsupported,
 }
 
+/// Bit `k` is set when `chunk[k]` is a newline. At most 64 bytes.
+fn newlines(chunk: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    let mut mask = 0u64;
+    let mut k = 0;
+    while k + 16 <= chunk.len() {
+        // SAFETY: SSE2 is part of x86-64, and 16 bytes are there.
+        let m = unsafe {
+            let v = _mm_loadu_si128(chunk.as_ptr().add(k).cast());
+            _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(10)))
+        };
+        mask |= (m as u32 as u64) << k;
+        k += 16;
+    }
+    for (i, &b) in chunk.iter().enumerate().skip(k) {
+        mask |= ((b == 10) as u64) << i;
+    }
+    mask
+}
+
 impl Code {
     fn new_ctx(len: usize, start: usize, ctx: &mut MaybeUninit<Ctx>) -> *mut Ctx {
         let p = ctx.as_mut_ptr();
@@ -217,6 +241,55 @@ impl Code {
             0 => Outcome::NoMatch,
             _ => Outcome::Bail,
         }
+    }
+
+    /// A search of a program that begins with `^`: the tries are at the
+    /// starts of the lines from `start` on, which a mask of the newlines
+    /// of 64 bytes at a time finds, rather than at every position, where
+    /// the first instruction would fail. `table` drops the lines that
+    /// what follows the `^` cannot begin at.
+    fn search_lines(
+        &self,
+        table: Option<&[bool; 257]>,
+        ctx: *mut Ctx,
+        s: &[u8],
+        start: usize,
+        caps: *mut usize,
+    ) -> Outcome {
+        let (base, len) = (s.as_ptr(), s.len());
+        let try_at = |i: usize| {
+            let c = if i < len { s[i] as usize } else { 256 };
+            if table.is_some_and(|t| !t[c]) {
+                return None;
+            }
+            match (self.entry)(ctx.cast(), base, len, i, caps) {
+                1 => Some(Outcome::Match(i)),
+                0 => None,
+                _ => Some(Outcome::Bail),
+            }
+        };
+        if start == 0
+            && let Some(r) = try_at(0)
+        {
+            return r;
+        }
+        // The newlines before a position at or after `start`, other than
+        // the last byte: a newline that ends the subject begins no line.
+        let end = len.saturating_sub(1);
+        let mut from = start.max(1) - 1;
+        while from < end {
+            let n = (end - from).min(64);
+            let mut mask = newlines(&s[from..from + n]);
+            while mask != 0 {
+                let at = from + mask.trailing_zeros() as usize + 1;
+                mask &= mask - 1;
+                if let Some(r) = try_at(at) {
+                    return r;
+                }
+            }
+            from += n;
+        }
+        Outcome::NoMatch
     }
 
     /// A tiny search, for which the Rust filter avoids a lock and FFI call.
@@ -248,6 +321,7 @@ impl Code {
                     return r;
                 }
             }
+            Filter::BeginLine(t) => return self.search_lines(t.as_deref(), ctx, s, start, caps),
             Filter::Table(t) => {
                 for i in start..=len {
                     let c = if i < len { s[i] as usize } else { 256 };
@@ -341,6 +415,12 @@ impl Code {
                     0 => Outcome::NoMatch,
                     _ => Outcome::Bail,
                 };
+            }
+            // The lines' starts are all the candidates there are, and
+            // finding them needs neither the prefilter nor its lock.
+            Filter::BeginLine(t) => {
+                *alone = true;
+                return self.search_lines(t.as_deref(), ctx, s, start, caps);
             }
             Filter::Table(t) => Some(&**t),
             Filter::Any => None,
@@ -837,7 +917,11 @@ unsafe fn reason(why: *const std::ffi::c_char) -> &'static str {
 }
 
 fn filter(view: &View) -> Filter {
-    for insn in &view.insns {
+    filter_from(view, 0)
+}
+
+fn filter_from(view: &View, from: usize) -> Filter {
+    for (i, insn) in view.insns.iter().enumerate().skip(from) {
         let table = |f: &dyn Fn(usize) -> bool| {
             let mut t = Box::new([false; 257]);
             for (c, e) in t.iter_mut().enumerate() {
@@ -848,6 +932,10 @@ fn filter(view: &View) -> Filter {
         return match insn.op {
             NARAKU_JIT_NOP | NARAKU_JIT_CAPTURE_BEGIN => continue,
             NARAKU_JIT_BEGIN_STRING => Filter::BeginString,
+            NARAKU_JIT_BEGIN_LINE => match filter_from(view, i + 1) {
+                Filter::Table(t) => Filter::BeginLine(Some(t)),
+                _ => Filter::BeginLine(None),
+            },
             NARAKU_JIT_STR => {
                 let b = view.str(insn.a)[0] as usize;
                 table(&|c| c == b)

@@ -247,6 +247,53 @@ fn jit_case_fold() {
     }
 }
 
+/// A program that begins with `^` is tried at the starts of the lines
+/// only: every start position of subjects with lines of all kinds, short
+/// and past the tiny-search length.
+#[test]
+fn jit_line_starts() {
+    let long = format!("{}\nkey: v\n", "word ".repeat(300));
+    let subjects: Vec<&[u8]> = [
+        "",
+        "\n",
+        "\n\n",
+        "null",
+        "null\n",
+        "x\nnull",
+        "x\nnull\n",
+        "x\r\nnull\r\n",
+        "a\n\nb\n",
+        "# c\n",
+        "  \n",
+        "alpha: 1\nbeta: 2\n\n# note\nkey: value\nnull\n   \ntail",
+        "the quick brown fox jumps over the lazy dog",
+        "the quick brown fox jumps over the lazy dog\n",
+        "the quick brown fox jumps over the lazy dog\nkey: x",
+        "h\u{e9}llo w\u{f6}rld, a line past thirty-two bytes\nkey: \u{65e5}\u{672c}\n#",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|s| s.as_bytes())
+    .collect();
+    let upgrade = "a b c\n".repeat(1000);
+    for pattern in [
+        "^", "^$", "^null$", "^null", "^#", "^\\s*$", "^key: (\\w+)", "^(\\w+): (.*)$", "(^a|b)",
+        "(?i)^NULL$", "^\\s*#.*$", "^.*x", "(?m)^.+$", "^(?:yes|true|on)$", "^\\z",
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(upgrade.as_bytes(), 0, &mut Region::new());
+            }
+            let n = regex
+                .matcher
+                .jit_differential(&subjects)
+                .unwrap_or_else(|why| panic!("{pattern:?} (tier {tier}): {why}"));
+            assert!(n > 0, "{pattern:?}: no call answered");
+        }
+    }
+}
+
 /// Random patterns over a small alphabet against random subjects: the
 /// shapes the list above does not think of.
 #[test]
