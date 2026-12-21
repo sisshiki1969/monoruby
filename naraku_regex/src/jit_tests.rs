@@ -214,6 +214,7 @@ fn jit_case_fold() {
         "true", "TRUE", "tru", "xyes", "k", "K", "\u{212a}", "s", "ss", "SS", "sS", "\u{df}",
         "s\u{17f}", "\u{17f}\u{17f}", "stra\u{df}e", "STRASSE", "\u{fb01}", "fi", "FI", "f",
         "\u{e9}", "\u{c9}", "e", "yes\u{e9}", "\u{e9}yes", "ye\u{e9}",
+        "x-1", "X-1", "x_1", "x-", "e_s", "E_S", "e-s", "ye!", "YE!", "ye?", "x-\u{e9}",
     ]
     .iter()
     .map(|s| s.as_bytes())
@@ -222,6 +223,7 @@ fn jit_case_fold() {
     for pattern in [
         "(?i)yes", "(?i)^(yes|true|on)$", "(?i)k", "(?i)ss", "(?i)strasse", "(?i)fi", "(?i)é",
         "(?i)\\Ayes\\z", "a(?i:b)c", "(?i)y.s", "(?i)(y)(e)(s)", "(?i)yes|no",
+        "(?i)x-1", "(?i)e_s", "(?i)ye!",
     ] {
         let regex = Regex::new(pattern).unwrap();
         for tier in 0..2 {

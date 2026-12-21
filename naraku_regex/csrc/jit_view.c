@@ -56,11 +56,24 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
       case INK_OP_CAPTURE_BEGIN: case INK_OP_CAPTURE_END:
         break;
       case INK_OP_STR_FOLD: {
-        /* The code folds a byte < 0x80 by itself, to one code. */
+        /* The code folds a byte < 0x80 by itself, to one code, and each
+           code of the literal that a byte < 0x80 folds to is a letter's:
+           its two cases and no other byte (naraku splits a literal at
+           the characters without case). */
         const uint32_t* ascii = b->folds[ink_insn_slot(&in[pc], INK_ARG_STR_FOLD_FOLD)].ascii;
         if (ascii == NULL) return "op";
         for (int ch = 0; ch < 128; ch++)
           if (ascii[ch] == INK_FOLD_MULTI) return "op";
+        const ink_codes_t* fs = &b->fold_strs[ink_insn_slot(&in[pc], INK_ARG_STR_FOLD_STR)];
+        for (size_t k = 0; k < fs->len; k++) {
+          int first = -1, count = 0;
+          for (int ch = 0; ch < 128; ch++) {
+            if (ascii[ch] != fs->codes[k]) continue;
+            if (count++ == 0) first = ch;
+            else if ((first | 0x20) != ch) return "op";
+          }
+          if (count == 1) return "op";
+        }
         break;
       }
       default:

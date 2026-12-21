@@ -1455,33 +1455,15 @@ impl<'a> Gen<'a> {
                     }
                     break;
                 }
-                [b] => {
-                    monoasm! { &mut self.jit,
-                        cmpq rcx, (b as i32);
-                        jne  mismatch;
-                    }
-                }
-                // A letter in its two cases: one comparison. The byte
-                // is < 0x80 where it is equal, 0x20 being all that is set.
-                [upper, lower] if upper | 0x20 == lower && upper != lower => {
+                // A letter in its two cases (the view compiles no other
+                // code): one comparison. The byte is < 0x80 where it is
+                // equal, 0x20 being all that is set.
+                [.., lower] => {
                     monoasm! { &mut self.jit,
                         movq rax, rcx;
                         orq  rax, 0x20;
                         cmpq rax, (lower as i32);
                         jne  mismatch;
-                    }
-                }
-                _ => {
-                    let next = self.jit.label();
-                    for &b in bytes {
-                        monoasm! { &mut self.jit,
-                            cmpq rcx, (b as i32);
-                            je   next;
-                        }
-                    }
-                    monoasm! { &mut self.jit,
-                        jmp  mismatch;
-                    next:
                     }
                 }
             }
