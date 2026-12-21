@@ -679,18 +679,21 @@ impl Matcher {
         // Matcher's lifetime. The caller keeps the subject live.
         let code = unsafe { &*self.jit.code.load(Ordering::Acquire) };
         let s = unsafe { std::slice::from_raw_parts(ptr, len) };
-        // A candidate handed back to naraku needs a real buffer: naraku
-        // always writes the groups. The code itself gets null.
-        let naraku_at = |at| {
-            let mut caps = [usize::MAX; 2 * jit::MAX_GROUPS];
-            self.try_at(s, at, caps.as_mut_ptr())
-        };
+        // The code gets a buffer for the groups, as `exists` gives it,
+        // although nothing reads them: with a null one it skips the
+        // group stores and undo records, and each try was slower all
+        // the same (0.6 ns; `(?:abc|def)([0-9]+)` over 250 candidates
+        // took 1,090 ns for 910). naraku, handed a candidate, always
+        // writes the groups and needs it anyway.
+        let mut caps = std::mem::MaybeUninit::<[usize; 2 * jit::MAX_GROUPS]>::uninit();
+        let caps = caps.as_mut_ptr() as *mut usize;
+        let naraku_at = |at| self.try_at(s, at, caps);
         let mut costly = false;
         let outcome = code.search_hybrid(
             self.program,
             s,
             0,
-            std::ptr::null_mut(),
+            caps,
             || self.lock(),
             naraku_at,
             &mut costly,
