@@ -4998,7 +4998,7 @@ impl RStringInner {
         unsafe { self.content.owned.capacity() }
     }
 
-    fn owned_spilled(&self) -> bool {
+    pub(crate) fn owned_spilled(&self) -> bool {
         // SAFETY: tag-discriminated; `owned` is the live variant.
         !self.content.is_shared() && unsafe { self.content.owned.spilled() }
     }

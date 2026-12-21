@@ -358,10 +358,21 @@ JIT の `TraceIr::ConcatStr` → `AsmInst::ConcatStr` → `LInst::CallRuntime`
 - `*` は overflow ガード後 `RStringInner::repeat` で、`cr` を再走査せず
   解析的に保つ。
 - `split` は `$~` の haystack を設定してコピー無しのスナップショットを使い、
-  非 UTF-8 で空セパレータなら `iter_char_bytes` の経路。
-- `lines` / `each_line` は**ブロックが走る前に**全行を実体化する
-  （`build_lines`）ので、ブロックがレシーバを変えても全ビューが同じ
-  frozen root を指す。
+  非 UTF-8 で空セパレータなら `iter_char_bytes` の経路。ASCII の String
+  セパレータで、レシーバが ASCII 互換かつ 1 バイト文字か UTF-8 のときは、
+  生バイトを `memmem` で探し、フィールドはレシーバの共有ビュー
+  （`string_substring`）で返す（`split_ascii_str_ranges`）。テキスト view も
+  フィールドごとのコピーも作らない。
+- `each_line`（とブロック付きの `lines`）は、行の範囲を先に求めたあと、
+  レシーバの frozen スナップショット（`string_snapshot`、CRuby の
+  `rb_str_new_frozen` に相当）から **yield の直前に 1 行ずつ**切り出す
+  （`each_line_yield`）。ブロックがレシーバを変えても、行は元のバイト列の
+  ビューになる。全行を先に実体化すると大きなレシーバで全行が同時に生き、
+  セルを再利用できない（#2579）。バッファを共有できない短い inline の
+  レシーバだけは先に全行をコピーする。ブロック無しの `lines` は
+  `build_lines` で全行のビューを作る。
+- 既定の改行区切りと段落モードは、ASCII 互換エンコーディングなら生バイトを
+  `memchr` で走査する。8 ビット文字を含む BINARY でもテキスト view は作らない。
 - `scan` / `gsub` / `sub` は先に `string_snapshot` を取り、各 match 結果は
   スナップショットの共有ビュー、`$~` も同じバッファを共有する。
 - `Array#pack` の `buffer:` は `extend_from_slice_merge_cr`、`Array#join` は

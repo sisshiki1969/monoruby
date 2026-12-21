@@ -3752,6 +3752,36 @@ fn split(
         };
     }
 
+    // An ASCII separator in an ASCII-compatible receiver whose every
+    // byte position is a character head for an ASCII byte (one byte per
+    // character, or UTF-8): its hits are found in the raw bytes and the
+    // fields are cut from the receiver itself, as views or short copies.
+    // The general walk below goes through the receiver's text view, a
+    // surrogate copy of the whole receiver when it is BINARY with 8-bit
+    // content, and copies each field out and back again (#2579).
+    if let SepKind::Str(seps) = &sep
+        && seps.is_ascii()
+        && split_enc.is_ascii_compatible()
+        && crate::value::mbc_walker(split_enc).is_none()
+    {
+        let fields =
+            split_ascii_str_ranges(&self_.as_rstring_inner(), seps.as_bytes(), lim, limit_given);
+        let trailing = fields.trailing;
+        let out: Vec<Value> = fields
+            .ranges
+            .into_iter()
+            .map(|r| string_substring(self_, r.start, r.end))
+            .collect();
+        return match lfp.block() {
+            Some(bh) => {
+                let sep = sep_string.map(|sep| (sep, trailing));
+                split_yield(vm, globals, bh, out, lim == 0, self_, sep)?;
+                Ok(lfp.self_val())
+            }
+            None => Ok(Value::array_from_vec(out)),
+        };
+    }
+
     // Element constructor that copies the receiver's encoding tag onto
     // each split fragment (so an EUC-JP / SJIS receiver gets fragments
     // tagged with its own encoding rather than UTF-8), decoding the
@@ -4039,6 +4069,62 @@ fn split(
         }
         None => Ok(Value::array_from_vec(out)),
     }
+}
+
+/// The fields [`split`] cuts with a non-empty ASCII String separator,
+/// as byte ranges of the receiver, and whether the last one is the
+/// trailing field (the rest after the last hit, after which CRuby does
+/// not check the separator). The same walk as `split`'s general String
+/// case — `split_string` in CRuby — over raw bytes, for a receiver in
+/// which no hit of an ASCII separator can land inside a character.
+struct SplitFields {
+    ranges: Vec<std::ops::Range<usize>>,
+    trailing: bool,
+}
+
+fn split_ascii_str_ranges(
+    inner: &RStringInner,
+    sep: &[u8],
+    lim: i64,
+    limit_given: bool,
+) -> SplitFields {
+    let hay = inner.as_bytes();
+    let len = hay.len();
+    let finder = memchr::memmem::Finder::new(sep);
+    let mut ranges = Vec::new();
+    // `ec` >= 0 holds empty fields back until a non-empty one follows,
+    // so trailing empties are dropped (the default limit); < 0 keeps
+    // every field.
+    let mut ec: i64 = if lim == 0 { 0 } else { -1 };
+    let mut push = |ranges: &mut Vec<std::ops::Range<usize>>, r: std::ops::Range<usize>| {
+        if ec >= 0 && r.is_empty() {
+            ec += 1;
+            return;
+        }
+        for _ in 0..ec.max(0) {
+            ranges.push(r.start..r.start);
+        }
+        ec = ec.min(0);
+        ranges.push(r);
+    };
+    let mut i: i64 = if limit_given { 1 } else { 0 };
+    let mut from = 0usize;
+    while let Some(rel) = finder.find(&hay[from..]) {
+        let pos = from + rel;
+        push(&mut ranges, from..pos);
+        from = pos + sep.len();
+        if lim > 0 {
+            i += 1;
+            if lim <= i {
+                break;
+            }
+        }
+    }
+    let trailing = len > 0 && (lim > 0 || len > from || lim < 0);
+    if trailing {
+        push(&mut ranges, from..len);
+    }
+    SplitFields { ranges, trailing }
 }
 
 /// `split`'s block form. CRuby yields the fields as it cuts them, one
@@ -7305,6 +7391,14 @@ fn is_enc_char_boundary(inner: &RStringInner, pos: usize) -> bool {
     if pos == 0 || pos == inner.len() {
         return true;
     }
+    // Only an encoding monoruby walks itself has to be walked from the
+    // start; every other one answers from the bytes around `pos`
+    // (CRuby's `rb_enc_left_char_head`), which keeps a `byteindex`
+    // loop over a long String linear (#2580).
+    let enc = inner.encoding();
+    if crate::value::mbc_walker(enc).is_none() && !matches!(enc, crate::value::Encoding::Other(_)) {
+        return enc_char_boundary(enc, inner.as_bytes(), pos);
+    }
     let mut off = 0usize;
     for ch in inner.iter_char_bytes() {
         if off >= pos {
@@ -8192,16 +8286,11 @@ fn lines(
 ) -> Result<Value> {
     let receiver = lfp.self_val();
     let chomp = chomp_.map(|v| v.as_bool()).unwrap_or(false);
-    // Zero-copy shared (CoW) line views, built eagerly before any block.
     if let Some(bh) = lfp.block() {
-        vm.with_temp_scope(|vm| {
-            let (lines, sep) = build_lines(vm, globals, receiver, arg0, chomp)?;
-            yield_lines(vm, globals, bh, lines, sep)
-        })?;
+        vm.with_temp_scope(|vm| each_line_yield(vm, globals, bh, receiver, arg0, chomp))?;
         Ok(receiver)
     } else {
-        let (lines, _) =
-            vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, arg0, chomp))?;
+        let lines = vm.with_temp_scope(|vm| build_lines(vm, globals, receiver, arg0, chomp))?;
         Ok(Value::array_from_vec(lines))
     }
 }
@@ -8847,12 +8936,7 @@ fn each_line(
     let receiver = lfp.self_val();
     if let Some(bh) = lfp.block() {
         let chomp = chomp_.map(|v| v.as_bool()).unwrap_or(false);
-        // Zero-copy shared (CoW) line views, built eagerly before the
-        // block runs so each view references the frozen root buffer.
-        vm.with_temp_scope(|vm| {
-            let (lines, sep) = build_lines(vm, globals, receiver, arg0, chomp)?;
-            yield_lines(vm, globals, bh, lines, sep)
-        })?;
+        vm.with_temp_scope(|vm| each_line_yield(vm, globals, bh, receiver, arg0, chomp))?;
         Ok(receiver)
     } else {
         let mut args = vec![];
@@ -9016,7 +9100,12 @@ fn line_ranges(
             checked,
         ));
     }
-    let mapped = inner.needs_byte_mapping();
+    // An ASCII-compatible encoding never has `\n` or `\r` inside a
+    // character (no trail byte is below 0x40), so its default and
+    // paragraph separators are found in the raw bytes whatever the
+    // receiver holds: the surrogate view would only cost a copy of the
+    // whole receiver and a count back to receiver offsets (#2579).
+    let mapped = inner.needs_byte_mapping() && !inner.encoding().is_ascii_compatible();
     // Splitting a line off is a *byte* operation: CRuby's
     // `rb_str_enumerate_lines` scans for the separator's bytes, and a
     // separator in a self-synchronizing encoding can never match inside
@@ -9066,17 +9155,99 @@ fn line_ranges(
     Ok((out, checked))
 }
 
-/// Build the line Values for `String#lines` / `#each_line` as zero-copy
-/// shared (CoW) substrings of the receiver. They are materialised
-/// eagerly — before any block runs — so every view references the same
-/// frozen root buffer even if a block later mutates the receiver.
+/// Build the line Values for `String#lines` (without a block) as
+/// zero-copy shared (CoW) substrings of the receiver.
 fn build_lines(
     vm: &mut Executor,
     globals: &mut Globals,
     receiver: Value,
     rs_arg: Option<Value>,
     chomp: bool,
-) -> Result<(Vec<Value>, Option<LinesSep>)> {
+) -> Result<Vec<Value>> {
+    let (receiver, ranges, _) = line_spans(vm, globals, receiver, rs_arg, chomp)?;
+    Ok(ranges
+        .into_iter()
+        .map(|r| string_substring(receiver, r.start, r.end))
+        .collect())
+}
+
+/// `String#each_line` / `#lines` with a block: yield each line to `bh`.
+///
+/// A receiver whose buffer can be shared is frozen into a snapshot
+/// first (CRuby's `rb_str_new_frozen` in `rb_str_enumerate_lines`), and
+/// each line is cut from it just before its yield, reading the bytes
+/// the ranges were found in whatever the block does to the receiver.
+/// Cutting every line up front instead kept all the lines of a large
+/// receiver alive at once, so none of their cells could be reused while
+/// the block ran (#2579). A small inline receiver has no buffer to
+/// share and only a few short lines; those are copied out up front, as
+/// a snapshot would be one more copy.
+fn each_line_yield(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    bh: BlockHandler,
+    receiver: Value,
+    rs_arg: Option<Value>,
+    chomp: bool,
+) -> Result<()> {
+    let (receiver, ranges, sep) = line_spans(vm, globals, receiver, rs_arg, chomp)?;
+    let shareable = receiver.is_frozen() || {
+        let inner = receiver.as_rstring_inner();
+        inner.is_shared() || inner.owned_spilled()
+    };
+    let lines = if shareable {
+        let source = string_snapshot(receiver);
+        vm.temp_push(source);
+        Lines::Lazy(source, ranges)
+    } else {
+        let lines: Vec<Value> = ranges
+            .into_iter()
+            .map(|r| string_substring(receiver, r.start, r.end))
+            .collect();
+        for &line in &lines {
+            vm.temp_push(line);
+        }
+        Lines::Eager(lines)
+    };
+    yield_lines(vm, globals, bh, lines, sep)
+}
+
+/// The lines [`yield_lines`] hands out: cut from a frozen snapshot one
+/// at a time, or already cut (and rooted by the caller).
+enum Lines {
+    Lazy(Value, Vec<std::ops::Range<usize>>),
+    Eager(Vec<Value>),
+}
+
+impl Lines {
+    fn len(&self) -> usize {
+        match self {
+            Lines::Lazy(_, ranges) => ranges.len(),
+            Lines::Eager(lines) => lines.len(),
+        }
+    }
+
+    fn get(&self, i: usize) -> Value {
+        match self {
+            Lines::Lazy(source, ranges) => {
+                string_substring(*source, ranges[i].start, ranges[i].end)
+            }
+            Lines::Eager(lines) => lines[i],
+        }
+    }
+}
+
+/// Where the lines of `String#lines` / `#each_line` are: the String to
+/// cut them from (the receiver, or the copy of it a separator's
+/// `to_str` sees), their byte ranges in it, and the separator a block
+/// must leave as it was.
+fn line_spans(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    receiver: Value,
+    rs_arg: Option<Value>,
+    chomp: bool,
+) -> Result<(Value, Vec<std::ops::Range<usize>>, Option<LinesSep>)> {
     // A separator that is not a String (or nil) yet is converted with
     // the receiver already frozen (`rb_str_new_frozen` first).
     let receiver = match rs_arg {
@@ -9092,7 +9263,7 @@ fn build_lines(
         match enc.name() {
             "UTF-16" | "UTF-32" => {
                 let len = receiver.as_rstring_inner().len();
-                return Ok((vec![string_substring(receiver, 0, len)], None));
+                return Ok((receiver, vec![0..len], None));
             }
             name => {
                 return Err(MonorubyErr::converter_not_found_error(
@@ -9112,11 +9283,7 @@ fn build_lines(
             .as_bytes()
             .ends_with(sep.as_rstring_inner().as_bytes()),
     });
-    let lines = ranges
-        .into_iter()
-        .map(|r| string_substring(receiver, r.start, r.end))
-        .collect();
-    Ok((lines, sep))
+    Ok((receiver, ranges, sep))
 }
 
 /// The separator `each_line`'s block must leave as it was, and whether
@@ -9128,34 +9295,34 @@ struct LinesSep {
     last_checked: bool,
 }
 
-/// Yield `lines` (built by [`build_lines`]) to `bh`, checking the
-/// separator against a snapshot after each line that came from a hit of
-/// it (`str_mod_check(rs, &rs_snap)` in `rb_str_enumerate_lines`, with
-/// ruby/ruby#20626): a block that changed it is `RuntimeError: string
-/// modified`. Runs inside the caller's temp scope.
+/// Yield `lines` to `bh`, checking the separator against a snapshot
+/// after each line that came from a hit of it (`str_mod_check(rs,
+/// &rs_snap)` in `rb_str_enumerate_lines`, with ruby/ruby#20626): a
+/// block that changed it is `RuntimeError: string modified`. Runs inside
+/// the caller's temp scope, which roots what `lines` holds.
 fn yield_lines(
     vm: &mut Executor,
     globals: &mut Globals,
     bh: BlockHandler,
-    lines: Vec<Value>,
+    lines: Lines,
     sep: Option<LinesSep>,
 ) -> Result<()> {
-    let Some(LinesSep { sep, last_checked }) = sep else {
-        return vm.invoke_block_iter1_rooted(globals, bh, lines);
+    let snap = match sep {
+        Some(LinesSep { sep, last_checked }) => {
+            vm.temp_push(sep);
+            Some((sep, take_str_snapshot(vm, sep), last_checked))
+        }
+        None => None,
     };
-    vm.temp_push(sep);
-    let base = vm.temp_len();
-    for &line in &lines {
-        vm.temp_push(line);
-    }
-    let snap = take_str_snapshot(vm, sep);
     let data = vm.get_block_data(globals, bh)?;
     let count = lines.len();
     for i in 0..count {
-        let line = vm.temp_at(base + i);
+        let line = lines.get(i);
         vm.invoke_block(globals, &data, &[line])?;
-        if i + 1 < count || last_checked {
-            snap.check(sep)?;
+        if let Some((sep, snap, last_checked)) = &snap
+            && (i + 1 < count || *last_checked)
+        {
+            snap.check(*sep)?;
         }
     }
     Ok(())
@@ -9165,22 +9332,35 @@ fn yield_lines(
 /// "\n" but also allows the line to end with `\r\n` or a bare `\r`,
 /// which matters only for `chomp: true`). Returns byte ranges into `b`.
 fn split_with_default_newline_ranges(b: &[u8], chomp: bool) -> Vec<std::ops::Range<usize>> {
+    // `memchr` pays a setup per call that a short rest does not repay.
+    let next_newline = |from: usize| {
+        let rest = &b[from..];
+        if rest.len() < 16 {
+            rest.iter().position(|&c| c == b'\n')
+        } else {
+            memchr::memchr(b'\n', rest)
+        }
+        .map(|p| p + from)
+    };
     let mut out = Vec::new();
     let mut start = 0usize;
-    for piece in b.split_inclusive(|c| *c == b'\n') {
-        let mut end = start + piece.len();
+    while let Some(nl) = next_newline(start) {
+        let mut end = nl + 1;
         if chomp {
             // `chomp` removes the separator, and the `\r` before it —
             // never a bare `\r` that ends the receiver, which is not a
             // line terminator: `"a\r".lines(chomp: true)` is `["a\r"]`.
-            if piece.ends_with(b"\r\n") {
-                end -= 2;
-            } else if piece.ends_with(b"\n") {
-                end -= 1;
-            }
+            end = if nl > start && b[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            };
         }
         out.push(start..end);
-        start += piece.len();
+        start = nl + 1;
+    }
+    if start < b.len() {
+        out.push(start..b.len());
     }
     out
 }
