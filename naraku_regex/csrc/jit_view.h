@@ -49,6 +49,40 @@ typedef enum {
   NARAKU_JIT_CAPTURE_END,
   /* a = fold_str, b = fold */
   NARAKU_JIT_STR_FOLD,
+  /* a = atomic */
+  NARAKU_JIT_ATOMIC_BEGIN,
+  NARAKU_JIT_ATOMIC_END,
+  /* a = look */
+  NARAKU_JIT_LOOK_BEGIN,
+  NARAKU_JIT_LOOK_END,
+  /* a = target (after the lookaround), b = look */
+  NARAKU_JIT_NEG_LOOK_BEGIN,
+  /* a = look */
+  NARAKU_JIT_NEG_LOOK_END,
+  /* a = str */
+  NARAKU_JIT_STR_BACK,
+  /* a = set */
+  NARAKU_JIT_SET_BACK,
+  NARAKU_JIT_ANY_BACK,
+  NARAKU_JIT_ANY_BUT_NEWLINE_BACK,
+  /* a = fold_str, b = fold */
+  NARAKU_JIT_STR_FOLD_BACK,
+  /* a = group */
+  NARAKU_JIT_CAPTURE_END_BACK,
+  /* a = groups */
+  NARAKU_JIT_BACK_REF,
+  /* a = group, b = target */
+  NARAKU_JIT_JUMP_IF_SET,
+  /* a = repeat */
+  NARAKU_JIT_REPEAT_INIT,
+  /* a = repeat, b = exit; the body is the second instruction after */
+  NARAKU_JIT_REPEAT_GREEDY,
+  /* a = repeat, b = exit */
+  NARAKU_JIT_REPEAT_RELUCTANT,
+  /* a = repeat */
+  NARAKU_JIT_LOOP_ENTER,
+  /* a = repeat, b = head */
+  NARAKU_JIT_REPEAT_END,
 } naraku_regex_jit_op;
 
 typedef struct {
@@ -80,6 +114,9 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
                                   naraku_regex_jit_insn* out, size_t cap);
 /* Set `set` of the current body as one byte (0 or 1) per ASCII character. */
 void naraku_regex_jit_set(const nk_program_t* prog, uint32_t set, uint8_t out[128]);
+/* The sorted ranges `[first, last]` of set `set` of the current body,
+   `*len` of them. */
+const uint32_t* naraku_regex_jit_set_ranges(const nk_program_t* prog, uint32_t set, size_t* len);
 /* Whether set `set` of the current body has a character >= 0x80. */
 bool naraku_regex_jit_set_high(const nk_program_t* prog, uint32_t set);
 /* Whether the current body's prefilter is a search of several literals
@@ -102,6 +139,20 @@ const uint32_t* naraku_regex_jit_fold_str(const nk_program_t* prog, uint32_t str
 /* Case folding `fold` of the current body for each ASCII character (one
    code each: a body with a folding that is not is not compiled). */
 void naraku_regex_jit_fold_ascii(const nk_program_t* prog, uint32_t fold, uint32_t out[128]);
+
+/* The atomic groups, the lookarounds and the counted repetitions a
+   compiled body may have. */
+#define NARAKU_REGEX_JIT_MAX_ATOMICS 8
+#define NARAKU_REGEX_JIT_MAX_LOOKS 8
+#define NARAKU_REGEX_JIT_MAX_REPEATS 8
+
+/* Group list `groups` of the current body (BACK_REF): the groups a back
+   reference may read, tried in this order. */
+const uint32_t* naraku_regex_jit_groups(const nk_program_t* prog, uint32_t groups, size_t* len);
+/* Repetition `repeat` of the current body: its bounds (`max` UINT32_MAX
+   for none) and whether it checks its iterations for an empty one. */
+void naraku_regex_jit_repeat(const nk_program_t* prog, uint32_t repeat, uint32_t* min, uint32_t* max,
+                             bool* checks_empty);
 
 /* Results of the prefilter bridge. */
 enum {

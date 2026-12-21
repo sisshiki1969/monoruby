@@ -67,11 +67,17 @@ pub(crate) use predicate::STACK_BYTES;
 use crate::*;
 use monoasm::*;
 use monoasm_macro::monoasm;
+use std::collections::HashMap;
 use std::mem::{MaybeUninit, offset_of};
 use std::sync::Mutex;
 
 /// The groups a compiled program may have, the whole match included.
 pub(crate) const MAX_GROUPS: usize = 32;
+/// The atomic groups and the lookarounds a compiled program may have
+/// (`NARAKU_REGEX_JIT_MAX_*` in csrc/jit_view.h, which refuses more).
+const MAX_ATOMICS: usize = 8;
+const MAX_LOOKS: usize = 8;
+const MAX_REPEATS: usize = 8;
 /// The entries of the backtrack stack.
 const STACK_ENTRIES: usize = 256;
 /// The instructions a compiled program may have.
@@ -129,8 +135,24 @@ pub(crate) struct Ctx {
     /// Scratch for a `LOOP_SET` run.
     run_start: usize,
     run_last: usize,
+    /// The first exit of a run while a character >= 0x80 is read, and a
+    /// word that keeps the size a multiple of 16.
+    run_first: usize,
+    _pad: usize,
     /// Where each group open now began (the VM's `starts`).
     starts: [usize; MAX_GROUPS],
+    /// The top of the stack where each atomic group was entered.
+    atomics: [usize; MAX_ATOMICS],
+    /// The top of the stack and the position where each lookaround was
+    /// entered (the VM's `looks`).
+    looks: [[usize; 2]; MAX_LOOKS],
+    /// The iterations done of each counted repetition, and where its
+    /// iteration began (the VM's `counts` and `loop_pos`).
+    counts: [usize; MAX_REPEATS],
+    loop_pos: [usize; MAX_REPEATS],
+    /// The groups of a program that reads them (a back reference, a
+    /// condition), when the caller asks for none.
+    own_caps: [usize; 2 * MAX_GROUPS],
     stack: [[u64; 4]; STACK_ENTRIES],
 }
 
@@ -140,7 +162,13 @@ const GSTART: i32 = offset_of!(Ctx, gstart) as i32;
 const LIMIT: i32 = offset_of!(Ctx, limit) as i32;
 const RUN_START: i32 = offset_of!(Ctx, run_start) as i32;
 const RUN_LAST: i32 = offset_of!(Ctx, run_last) as i32;
+const RUN_FIRST: i32 = offset_of!(Ctx, run_first) as i32;
 const STARTS: i32 = offset_of!(Ctx, starts) as i32;
+const ATOMICS: i32 = offset_of!(Ctx, atomics) as i32;
+const LOOKS: i32 = offset_of!(Ctx, looks) as i32;
+const COUNTS: i32 = offset_of!(Ctx, counts) as i32;
+const LOOP_POS: i32 = offset_of!(Ctx, loop_pos) as i32;
+const OWN_CAPS: i32 = offset_of!(Ctx, own_caps) as i32;
 const STACK: i32 = offset_of!(Ctx, stack) as i32;
 
 type Entry = extern "C" fn(*mut std::ffi::c_void, *const u8, usize, usize, *mut usize) -> i64;
@@ -232,8 +260,18 @@ impl Code {
         p
     }
 
+    /// Whether `start` is inside a UTF-8 character: naraku then goes on
+    /// through the bytes that continue it, which the tries here skip, and
+    /// the code would read the rest of the character as one.
+    fn mid_character(&self, s: &[u8], start: usize) -> bool {
+        self.heads_only && start < s.len() && s[start] & 0xc0 == 0x80
+    }
+
     /// An anchored match at `start`.
     pub(crate) fn match_at(&self, s: &[u8], start: usize, caps: *mut usize) -> Outcome {
+        if self.mid_character(s, start) {
+            return Outcome::Bail;
+        }
         let mut ctx = MaybeUninit::<Ctx>::uninit();
         let ctx = Self::new_ctx(s.len(), start, &mut ctx);
         match (self.entry)(ctx.cast(), s.as_ptr(), s.len(), start, caps) {
@@ -294,6 +332,9 @@ impl Code {
 
     /// A tiny search, for which the Rust filter avoids a lock and FFI call.
     pub(crate) fn search_small(&self, s: &[u8], start: usize, caps: *mut usize) -> Outcome {
+        if self.mid_character(s, start) {
+            return Outcome::Bail;
+        }
         let mut ctx = MaybeUninit::<Ctx>::uninit();
         let ctx = Self::new_ctx(s.len(), start, &mut ctx);
         let len = s.len();
@@ -360,6 +401,9 @@ impl Code {
         naraku_at: impl Fn(usize) -> Option<bool>,
         costly: &mut bool,
     ) -> Outcome {
+        if self.mid_character(s, start) {
+            return Outcome::Bail;
+        }
         let mut ctx = MaybeUninit::<Ctx>::uninit();
         let ctx = Self::new_ctx(s.len(), start, &mut ctx);
         // SAFETY: new_ctx wrote the budget, and the code keeps it valid.
@@ -527,6 +571,9 @@ impl Code {
         lock: impl Fn() -> H,
         naraku_at: impl Fn(usize) -> Option<bool>,
     ) -> Outcome {
+        if self.mid_character(s, start) {
+            return Outcome::Bail;
+        }
         let mut ctx = MaybeUninit::<Ctx>::uninit();
         let ctx = Self::new_ctx(s.len(), start, &mut ctx);
         self.search_prefiltered_from(
@@ -757,6 +804,82 @@ struct View {
     prog: *const nk_program_t,
     insns: Vec<naraku_regex_jit_insn>,
     groups: usize,
+    /// A single-byte encoding: a byte >= 0x80 is a character, of that
+    /// code. Otherwise UTF-8 or a kin of it.
+    single_byte: bool,
+}
+
+/// What a set makes of the characters >= 0x80.
+#[derive(Clone, PartialEq)]
+enum High {
+    /// It has none of them.
+    None,
+    /// It has them all.
+    All,
+    /// It has some: its ranges, to look a character up in.
+    Some(Vec<(u32, u32)>),
+}
+
+/// The length of the well-formed UTF-8 character a byte leads (0: none),
+/// then the least second byte and how many values above it are allowed.
+/// Surrogates, overlong forms and codes past U+10FFFF are not led to.
+const fn utf8_table() -> [u8; 768] {
+    let mut t = [0u8; 768];
+    let mut b = 0usize;
+    while b < 256 {
+        let (len, lo, hi) = match b {
+            0xc2..=0xdf => (2, 0x80, 0xbf),
+            0xe0 => (3, 0xa0, 0xbf),
+            0xe1..=0xec | 0xee | 0xef => (3, 0x80, 0xbf),
+            0xed => (3, 0x80, 0x9f),
+            0xf0 => (4, 0x90, 0xbf),
+            0xf1..=0xf3 => (4, 0x80, 0xbf),
+            0xf4 => (4, 0x80, 0x8f),
+            _ => (0, 0, 0),
+        };
+        t[b] = len;
+        t[256 + b] = lo;
+        t[512 + b] = hi - lo;
+        b += 1;
+    }
+    t
+}
+
+/// One table for every program: the code holds its address.
+static UTF8_TABLE: [u8; 768] = utf8_table();
+
+/// Whether the well-formed UTF-8 character of `len` bytes at `p` is in
+/// the ranges of `table` (a count, then `[first, last]` pairs, as
+/// `Gen::ranges_table` lays them out): `len` if it is, 0 if not.
+///
+/// # Safety
+/// `table` is such a table and `p` has `len` (2..=4) readable bytes.
+unsafe extern "C" fn high_member(table: *const u8, p: *const u8, len: usize) -> usize {
+    // SAFETY: by the contract above.
+    unsafe {
+        let b = |k: usize| *p.add(k) as u32 & 0x3f;
+        let lead = *p as u32;
+        let code = match len {
+            2 => (lead & 0x1f) << 6 | b(1),
+            3 => (lead & 0x0f) << 12 | b(1) << 6 | b(2),
+            _ => (lead & 0x07) << 18 | b(1) << 12 | b(2) << 6 | b(3),
+        };
+        let n = table.cast::<u64>().read_unaligned() as usize;
+        let pairs = table.add(8).cast::<[u32; 2]>();
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let [first, last] = pairs.add(mid).read_unaligned();
+            if code < first {
+                hi = mid;
+            } else if code > last {
+                lo = mid + 1;
+            } else {
+                return len;
+            }
+        }
+        0
+    }
 }
 
 impl View {
@@ -774,6 +897,45 @@ impl View {
     fn set_high(&self, set: u32) -> bool {
         // SAFETY: the program is live and `set` is one of its sets.
         unsafe { naraku_regex_jit_set_high(self.prog, set) }
+    }
+
+    /// What set `set` makes of the characters >= 0x80.
+    fn high(&self, set: u32) -> High {
+        let mut len = 0usize;
+        // SAFETY: the program is live and `set` is one of its sets; the
+        // ranges live as long as the body, which outlives the compile.
+        let ranges = unsafe {
+            let p = naraku_regex_jit_set_ranges(self.prog, set, &mut len);
+            std::slice::from_raw_parts(p, 2 * len)
+        };
+        let ranges: Vec<(u32, u32)> = ranges
+            .chunks(2)
+            .filter(|r| r[1] >= 0x80)
+            .map(|r| (r[0], r[1]))
+            .collect();
+        match ranges[..] {
+            [] => High::None,
+            [(first, last)] if first <= 0x80 && last >= 0x10ffff => High::All,
+            _ => High::Some(ranges),
+        }
+    }
+
+    /// Set `set` for each byte of a single-byte encoding.
+    fn set_bytes(&self, set: u32) -> [bool; 256] {
+        let ascii = self.set(set);
+        let high = match self.high(set) {
+            High::Some(ranges) => ranges,
+            High::All => vec![(0x80, 0xff)],
+            High::None => vec![],
+        };
+        std::array::from_fn(|c| {
+            if c < 128 {
+                ascii[c] != 0
+            } else {
+                high.iter()
+                    .any(|&(first, last)| (first..=last).contains(&(c as u32)))
+            }
+        })
     }
 
     fn peek(&self, str: u32) -> [u8; 257] {
@@ -802,6 +964,34 @@ impl View {
             .iter()
             .map(|&code| (0..128u8).filter(|&b| ascii[b as usize] == code).collect())
             .collect()
+    }
+
+    /// The groups a back reference may read, in the order it tries them.
+    fn group_list(&self, groups: u32) -> &[u32] {
+        let mut len = 0usize;
+        // SAFETY: the program is live and `groups` is one of its lists,
+        // which lives as long as the body, which outlives the compile.
+        unsafe {
+            let p = naraku_regex_jit_groups(self.prog, groups, &mut len);
+            std::slice::from_raw_parts(p, len)
+        }
+    }
+
+    /// A repetition's bounds (`u32::MAX`: no upper one) and whether it
+    /// checks its iterations for an empty one.
+    fn repeat(&self, repeat: u32) -> (u32, u32, bool) {
+        let (mut min, mut max, mut checks) = (0u32, 0u32, false);
+        // SAFETY: the program is live and `repeat` is one of its own.
+        unsafe { naraku_regex_jit_repeat(self.prog, repeat, &mut min, &mut max, &mut checks) };
+        (min, max, checks)
+    }
+
+    /// Whether the program reads its groups, and so keeps them whether
+    /// the caller asks for them or not.
+    fn reads_groups(&self) -> bool {
+        self.insns
+            .iter()
+            .any(|x| matches!(x.op, NARAKU_JIT_BACK_REF | NARAKU_JIT_JUMP_IF_SET))
     }
 
     fn str(&self, str: u32) -> &[u8] {
@@ -851,6 +1041,7 @@ pub(crate) fn compile(
         prog,
         insns,
         groups: info.num_captures,
+        single_byte: info.single_byte,
     };
     let filter = filter(&view);
     // A search tries only the heads of characters after its start (a byte
@@ -930,7 +1121,10 @@ fn filter_from(view: &View, from: usize) -> Filter {
             Filter::Table(t)
         };
         return match insn.op {
-            NARAKU_JIT_NOP | NARAKU_JIT_CAPTURE_BEGIN => continue,
+            NARAKU_JIT_NOP
+            | NARAKU_JIT_CAPTURE_BEGIN
+            | NARAKU_JIT_ATOMIC_BEGIN
+            | NARAKU_JIT_REPEAT_INIT => continue,
             NARAKU_JIT_BEGIN_STRING => Filter::BeginString,
             NARAKU_JIT_BEGIN_LINE => match filter_from(view, i + 1) {
                 Filter::Table(t) => Filter::BeginLine(Some(t)),
@@ -1003,6 +1197,27 @@ struct Gen<'a> {
     runs: Vec<(DestLabel, DestLabel, usize)>,
     /// The peek table of each `SPLIT_PEEK`, read once.
     split_peeks: Vec<Option<Box<[u8; 257]>>>,
+    /// The routine that takes the choices above `rax` off the stack (an
+    /// atomic group or a lookaround is left), and whether it is called.
+    cut: DestLabel,
+    cuts: bool,
+    /// The undo stub of each repetition (its count and where its
+    /// iteration began), and its exit.
+    undo_repeat: Vec<Option<DestLabel>>,
+    exits: [usize; MAX_REPEATS],
+    /// The routine that measures the UTF-8 character at the position
+    /// (`rcx` = its length, 0 if it is not well formed) and the one that
+    /// looks it up in the ranges at `rax` (`rax` = its length, 0 if it is
+    /// not among them), and whether each is called.
+    utf8_len: DestLabel,
+    utf8_lens: bool,
+    /// The routine that finds the UTF-8 character that ends at the
+    /// position: `rdx` = where it begins and `rcx` = its length, or
+    /// `rcx` = 0 if the bytes before are not one.
+    utf8_prev: DestLabel,
+    utf8_prevs: bool,
+    member: DestLabel,
+    members: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -1011,7 +1226,23 @@ impl<'a> Gen<'a> {
         let labels = (0..=n).map(|_| jit.label()).collect();
         let pushes = (0..n).map(|_| jit.label()).collect();
         let groups = view.groups + 1;
+        let mut exits = [0; MAX_REPEATS];
+        for x in &view.insns {
+            if matches!(x.op, NARAKU_JIT_REPEAT_GREEDY | NARAKU_JIT_REPEAT_RELUCTANT) {
+                exits[x.a as usize] = x.b as usize;
+            }
+        }
         Self {
+            undo_repeat: vec![None; MAX_REPEATS],
+            exits,
+            utf8_len: jit.label(),
+            utf8_lens: false,
+            utf8_prev: jit.label(),
+            utf8_prevs: false,
+            member: jit.label(),
+            members: false,
+            cut: jit.label(),
+            cuts: false,
             fail: jit.label(),
             fail_free: jit.label(),
             bail: jit.label(),
@@ -1039,14 +1270,98 @@ impl<'a> Gen<'a> {
     }
 
     /// A table of 256 bytes for a set read as a character: 1 in the set,
-    /// 0 not, 2 a byte >= 0x80 of a set that has such characters (bail).
+    /// 0 not, 2 a byte >= 0x80 of a set that has such characters (in
+    /// UTF-8: the character is to be read; a single-byte encoding has
+    /// the answer for every byte).
     fn char_table(&mut self, set: u32) -> DestLabel {
-        let high = if self.view.set_high(set) { 2 } else { 0 };
-        let set = self.view.set(set);
-        let bytes = (0..256)
-            .map(|c| if c >= 128 { high } else { set[c] })
-            .collect();
+        let bytes = if self.view.single_byte {
+            self.view.set_bytes(set).iter().map(|&b| b as u8).collect()
+        } else {
+            let high = if self.view.set_high(set) { 2 } else { 0 };
+            let set = self.view.set(set);
+            (0..256)
+                .map(|c| if c >= 128 { high } else { set[c] })
+                .collect()
+        };
         self.table(bytes)
+    }
+
+    /// The ranges of a set for `member`: their count, then the pairs.
+    /// One table for each set of ranges in the process (the code holds
+    /// its address): the ranges of `\\w` are some 6 KB, and many programs
+    /// read them, at several places each.
+    fn ranges_table(&mut self, ranges: &[(u32, u32)]) -> u64 {
+        static TABLES: Mutex<Option<HashMap<Vec<(u32, u32)>, &'static [u8]>>> = Mutex::new(None);
+        let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let table = tables
+            .get_or_insert_with(HashMap::new)
+            .entry(ranges.to_vec())
+            .or_insert_with(|| {
+                let mut bytes = (ranges.len() as u64).to_ne_bytes().to_vec();
+                for &(first, last) in ranges {
+                    bytes.extend_from_slice(&first.to_ne_bytes());
+                    bytes.extend_from_slice(&last.to_ne_bytes());
+                }
+                Box::leak(bytes.into_boxed_slice())
+            });
+        table.as_ptr() as u64
+    }
+
+    /// Reads the character >= 0x80 that ends at the position as one of
+    /// set `set`, which has such characters: `rdx` = where it begins and
+    /// `rcx` = its length, also at `not_member` where it goes if the
+    /// character is not of the set; bails if the bytes are not
+    /// well-formed UTF-8. Uses `rax`, `rsi`.
+    fn high_char_back(&mut self, set: Option<u32>, not_member: &DestLabel) {
+        let bail = self.bail.clone();
+        let utf8_prev = self.utf8_prev.clone();
+        self.utf8_prevs = true;
+        self.utf8_lens = true;
+        monoasm! { &mut self.jit,
+            call utf8_prev;
+            testq rcx, rcx;
+            jz   bail;
+        }
+        if let Some(High::Some(ranges)) = set.map(|set| self.view.high(set)) {
+            let table = self.ranges_table(&ranges);
+            let member = self.member.clone();
+            self.members = true;
+            monoasm! { &mut self.jit,
+                movq [rdi + (RUN_FIRST)], rcx;
+                movq rax, (table);
+                call member;
+                movq rcx, [rdi + (RUN_FIRST)];
+                testq rax, rax;
+                jz   not_member;
+            }
+        }
+    }
+
+    /// Reads the character >= 0x80 at the position (`rdx` < `r9`) as one
+    /// of set `set`, which has such characters: `rcx` = its length, or
+    /// to `fail` if it is not of the set; bails if it is not well-formed
+    /// UTF-8. Uses `rax`, `rsi`.
+    fn high_char(&mut self, set: u32, fail: &DestLabel) {
+        let bail = self.bail.clone();
+        let utf8_len = self.utf8_len.clone();
+        self.utf8_lens = true;
+        monoasm! { &mut self.jit,
+            call utf8_len;
+            testq rcx, rcx;
+            jz   bail;
+        }
+        if let High::Some(ranges) = self.view.high(set) {
+            let table = self.ranges_table(&ranges);
+            let member = self.member.clone();
+            self.members = true;
+            monoasm! { &mut self.jit,
+                movq rax, (table);
+                call member;
+                movq rcx, rax;
+                testq rcx, rcx;
+                jz   fail;
+            }
+        }
     }
 
     fn peek_table(&mut self, str: u32) -> DestLabel {
@@ -1071,7 +1386,15 @@ impl<'a> Gen<'a> {
             movq [rdi + (START)], rdx;
             lea  r10, [rdi + (STACK)];
         }
-        if self.view.groups != 0 {
+        if self.view.reads_groups() {
+            let has = self.jit.label();
+            monoasm! { &mut self.jit,
+                testq r11, r11;
+                jne   has;
+                lea   r11, [rdi + (OWN_CAPS)];
+            has:
+            }
+        } else if self.view.groups != 0 {
             let first = self.labels[0].clone();
             monoasm! { &mut self.jit,
                 testq r11, r11;
@@ -1226,6 +1549,124 @@ impl<'a> Gen<'a> {
             }
             NARAKU_JIT_STR => self.str(insn.a),
             NARAKU_JIT_STR_FOLD => self.str_fold(insn.a, insn.b),
+            NARAKU_JIT_STR_BACK => self.str_back(insn.a),
+            NARAKU_JIT_SET_BACK => {
+                // As SET, on the byte before the position: a byte < 0x80
+                // is a character by itself in the encodings compiled.
+                let table = self.char_table(insn.a);
+                monoasm! { &mut self.jit,
+                    testq rdx, rdx;
+                    jz   fail;
+                    movzxb rcx, [r8 + rdx - 1];
+                    lea  rsi, [rip + table];
+                    movzxb rcx, [rsi + rcx];
+                    testq rcx, rcx;
+                    jz   fail;
+                }
+                if !self.view.single_byte && self.view.set_high(insn.a) {
+                    let (one, done) = (self.jit.label(), self.jit.label());
+                    monoasm! { &mut self.jit,
+                        cmpq rcx, 2;
+                        jne  one;
+                    }
+                    // The position is then where the character begins.
+                    self.high_char_back(Some(insn.a), &fail);
+                    monoasm! { &mut self.jit,
+                        jmp  done;
+                    one:
+                        subq rdx, 1;
+                    done:
+                    }
+                } else {
+                    monoasm! { &mut self.jit,
+                        subq rdx, 1;
+                    }
+                }
+            }
+            NARAKU_JIT_ANY_BACK | NARAKU_JIT_ANY_BUT_NEWLINE_BACK => {
+                monoasm! { &mut self.jit,
+                    testq rdx, rdx;
+                    jz   fail;
+                    movzxb rcx, [r8 + rdx - 1];
+                }
+                if insn.op == NARAKU_JIT_ANY_BUT_NEWLINE_BACK {
+                    monoasm! { &mut self.jit,
+                        cmpq rcx, 10;
+                        je   fail;
+                    }
+                }
+                if self.view.single_byte {
+                    monoasm! { &mut self.jit,
+                        subq rdx, 1;
+                    }
+                } else {
+                    let (one, done) = (self.jit.label(), self.jit.label());
+                    monoasm! { &mut self.jit,
+                        cmpq rcx, 0x80;
+                        jb   one;
+                    }
+                    self.high_char_back(None, &fail);
+                    monoasm! { &mut self.jit,
+                        jmp  done;
+                    one:
+                        subq rdx, 1;
+                    done:
+                    }
+                }
+            }
+            // An atomic group: the choices pushed in it are taken off
+            // when it is left.
+            NARAKU_JIT_ATOMIC_BEGIN => {
+                let at = ATOMICS + 8 * insn.a as i32;
+                monoasm! { &mut self.jit,
+                    movq [rdi + (at)], r10;
+                }
+            }
+            NARAKU_JIT_ATOMIC_END => {
+                let at = ATOMICS + 8 * insn.a as i32;
+                let cut = self.cut();
+                monoasm! { &mut self.jit,
+                    movq rax, [rdi + (at)];
+                    call cut;
+                }
+            }
+            // A positive lookaround: as an atomic group, and the position
+            // goes back to where it was entered.
+            NARAKU_JIT_LOOK_BEGIN => {
+                let at = LOOKS + 16 * insn.a as i32;
+                monoasm! { &mut self.jit,
+                    movq [rdi + (at)], r10;
+                    movq [rdi + (at + 8)], rdx;
+                }
+            }
+            NARAKU_JIT_LOOK_END => {
+                let at = LOOKS + 16 * insn.a as i32;
+                let cut = self.cut();
+                monoasm! { &mut self.jit,
+                    movq rax, [rdi + (at)];
+                    call cut;
+                    movq rdx, [rdi + (at + 8)];
+                }
+            }
+            // A negative lookaround: a choice of what follows it, which
+            // the failure of its contents resumes; when they match, that
+            // choice goes with theirs, and the failure is of the whole.
+            NARAKU_JIT_NEG_LOOK_BEGIN => {
+                let at = LOOKS + 16 * insn.b as i32;
+                monoasm! { &mut self.jit,
+                    movq [rdi + (at)], r10;
+                }
+                self.push_choice(insn.a as usize);
+            }
+            NARAKU_JIT_NEG_LOOK_END => {
+                let at = LOOKS + 16 * insn.a as i32;
+                let cut = self.cut();
+                monoasm! { &mut self.jit,
+                    movq rax, [rdi + (at)];
+                    call cut;
+                    jmp  fail;
+                }
+            }
             NARAKU_JIT_SET => {
                 let table = self.char_table(insn.a);
                 monoasm! { &mut self.jit,
@@ -1236,9 +1677,25 @@ impl<'a> Gen<'a> {
                     movzxb rcx, [rsi + rcx];
                     testq rcx, rcx;
                     jz   fail;
-                    cmpq rcx, 2;
-                    je   bail;
-                    addq rdx, 1;
+                }
+                if !self.view.single_byte && self.view.set_high(insn.a) {
+                    let (one, done) = (self.jit.label(), self.jit.label());
+                    monoasm! { &mut self.jit,
+                        cmpq rcx, 2;
+                        jne  one;
+                    }
+                    self.high_char(insn.a, &fail);
+                    monoasm! { &mut self.jit,
+                        addq rdx, rcx;
+                        jmp  done;
+                    one:
+                        addq rdx, 1;
+                    done:
+                    }
+                } else {
+                    monoasm! { &mut self.jit,
+                        addq rdx, 1;
+                    }
                 }
             }
             NARAKU_JIT_ANY | NARAKU_JIT_ANY_BUT_NEWLINE => {
@@ -1253,10 +1710,26 @@ impl<'a> Gen<'a> {
                         je   fail;
                     }
                 }
-                monoasm! { &mut self.jit,
-                    cmpq rcx, 0x80;
-                    jae  bail;
-                    addq rdx, 1;
+                if self.view.single_byte {
+                    monoasm! { &mut self.jit,
+                        addq rdx, 1;
+                    }
+                } else {
+                    let (one, done) = (self.jit.label(), self.jit.label());
+                    let utf8_len = self.utf8_len.clone();
+                    self.utf8_lens = true;
+                    monoasm! { &mut self.jit,
+                        cmpq rcx, 0x80;
+                        jb   one;
+                        call utf8_len;
+                        testq rcx, rcx;
+                        jz   bail;
+                        addq rdx, rcx;
+                        jmp  done;
+                    one:
+                        addq rdx, 1;
+                    done:
+                    }
                 }
             }
             NARAKU_JIT_BEGIN_LINE => {
@@ -1318,6 +1791,8 @@ impl<'a> Gen<'a> {
             }
             NARAKU_JIT_WORD_BOUNDARY | NARAKU_JIT_NOT_WORD_BOUNDARY => {
                 let table = self.char_table(insn.a);
+                // In UTF-8 a character >= 0x80 on either side is read.
+                let reads = !self.view.single_byte && self.view.set_high(insn.a);
                 let (before, after) = (self.jit.label(), self.jit.label());
                 monoasm! { &mut self.jit,
                     lea  rsi, [rip + table];
@@ -1326,17 +1801,52 @@ impl<'a> Gen<'a> {
                     jz   before;
                     movzxb rcx, [r8 + rdx - 1];
                     movzxb rax, [rsi + rcx];
+                }
+                if reads {
+                    let (not_member, back) = (self.jit.label(), self.jit.label());
+                    let table = table.clone();
+                    monoasm! { &mut self.jit,
+                        cmpq rax, 2;
+                        jne  before;
+                    }
+                    self.high_char_back(Some(insn.a), &not_member);
+                    monoasm! { &mut self.jit,
+                        movq rax, 1;
+                        jmp  back;
+                    not_member:
+                        xorq rax, rax;
+                    back:
+                        addq rdx, rcx;
+                        lea  rsi, [rip + table];
+                    }
+                }
+                monoasm! { &mut self.jit,
                 before:
                     xorq rcx, rcx;
                     cmpq rdx, r9;
                     jae  after;
                     movzxb rcx, [r8 + rdx];
                     movzxb rcx, [rsi + rcx];
+                }
+                if reads {
+                    let (not_member, joined) = (self.jit.label(), self.jit.label());
+                    monoasm! { &mut self.jit,
+                        cmpq rcx, 2;
+                        jne  after;
+                        movq [rdi + (RUN_LAST)], rax;
+                    }
+                    self.high_char(insn.a, &not_member);
+                    monoasm! { &mut self.jit,
+                        movq rcx, 1;
+                        jmp  joined;
+                    not_member:
+                        xorq rcx, rcx;
+                    joined:
+                        movq rax, [rdi + (RUN_LAST)];
+                    }
+                }
+                monoasm! { &mut self.jit,
                 after:
-                    movq rsi, rax;
-                    orq  rsi, rcx;
-                    testq rsi, 2;
-                    jnz  bail;
                     cmpq rax, rcx;
                 }
                 if insn.op == NARAKU_JIT_WORD_BOUNDARY {
@@ -1415,6 +1925,180 @@ impl<'a> Gen<'a> {
                     movq [r11 + (at + 8)], rdx;
                 }
             }
+            NARAKU_JIT_CAPTURE_END_BACK => {
+                monoasm! { &mut self.jit,
+                    testq r11, r11;
+                    je    next;
+                }
+                let g = insn.a as usize;
+                let undo = self.undo_end[g]
+                    .get_or_insert_with(|| self.jit.label())
+                    .clone();
+                let at = (16 * g) as i32;
+                let st = STARTS + (8 * g) as i32;
+                let skip = self.jit.label();
+                monoasm! { &mut self.jit,
+                    lea  rax, [rdi + (STACK)];
+                    cmpq r10, rax;
+                    je   skip;
+                    cmpq r10, [rdi + (LIMIT)];
+                    jae  bail;
+                    movq rax, [r11 + (at)];
+                    movq [r10 + 8], rax;
+                    movq rax, [r11 + (at + 8)];
+                    movq [r10 + 16], rax;
+                    lea  rax, [rip + undo];
+                    movq [r10], rax;
+                    addq r10, 32;
+                skip:
+                    movq rax, [rdi + (st)];
+                    movq [r11 + (at)], rdx;
+                    movq [r11 + (at + 8)], rax;
+                }
+            }
+            NARAKU_JIT_STR_FOLD_BACK => self.str_fold_back(insn.a, insn.b),
+            NARAKU_JIT_BACK_REF => self.back_ref(insn.a),
+            NARAKU_JIT_JUMP_IF_SET => {
+                let at = (16 * insn.a) as i32;
+                let target = self.labels[insn.b as usize].clone();
+                monoasm! { &mut self.jit,
+                    cmpq [r11 + (at)], (-1);
+                    je   next;
+                }
+                self.tick();
+                monoasm! { &mut self.jit,
+                    jmp  target;
+                }
+            }
+            // A counted repetition. Its count and the start of its
+            // iteration are restored by a failure, as the groups are.
+            NARAKU_JIT_REPEAT_INIT => {
+                let k = insn.a as usize;
+                let (_, _, checks) = self.view.repeat(insn.a);
+                self.push_repeat_undo(k);
+                let (count, began) = (COUNTS + 8 * k as i32, LOOP_POS + 8 * k as i32);
+                monoasm! { &mut self.jit,
+                    movq [rdi + (count)], 0;
+                }
+                if checks {
+                    monoasm! { &mut self.jit,
+                        movq [rdi + (began)], (-1);
+                    }
+                }
+            }
+            NARAKU_JIT_REPEAT_GREEDY => {
+                let k = insn.a as usize;
+                let (min, max, checks) = self.view.repeat(insn.a);
+                let (count, began) = (COUNTS + 8 * k as i32, LOOP_POS + 8 * k as i32);
+                let exit = self.labels[insn.b as usize].clone();
+                let body = self.labels[i + 2].clone();
+                let (enter, push) = (self.jit.label(), self.jit.label());
+                monoasm! { &mut self.jit,
+                    movq rax, [rdi + (count)];
+                }
+                if min != 0 {
+                    monoasm! { &mut self.jit,
+                        cmpq rax, (min as i32);
+                        jb   enter;
+                    }
+                }
+                if max != u32::MAX {
+                    monoasm! { &mut self.jit,
+                        cmpq rax, (max as i32);
+                        jb   push;
+                    }
+                    self.tick();
+                    monoasm! { &mut self.jit,
+                        jmp  exit;
+                    }
+                }
+                self.jit.bind_label(push);
+                self.push_choice(insn.b as usize);
+                self.jit.bind_label(enter);
+                if checks {
+                    self.push_repeat_undo(k);
+                    monoasm! { &mut self.jit,
+                        movq [rdi + (began)], rdx;
+                    }
+                }
+                monoasm! { &mut self.jit,
+                    jmp  body;
+                }
+            }
+            NARAKU_JIT_REPEAT_RELUCTANT => {
+                let k = insn.a as usize;
+                let (min, max, _) = self.view.repeat(insn.a);
+                let count = COUNTS + 8 * k as i32;
+                let exit = self.labels[insn.b as usize].clone();
+                let go = self.jit.label();
+                monoasm! { &mut self.jit,
+                    movq rax, [rdi + (count)];
+                }
+                if min != 0 {
+                    monoasm! { &mut self.jit,
+                        cmpq rax, (min as i32);
+                        jb   next;
+                    }
+                }
+                if max != u32::MAX {
+                    monoasm! { &mut self.jit,
+                        cmpq rax, (max as i32);
+                        jae  go;
+                    }
+                }
+                self.push_choice(i + 1);
+                self.jit.bind_label(go);
+                self.tick();
+                monoasm! { &mut self.jit,
+                    jmp  exit;
+                }
+            }
+            NARAKU_JIT_LOOP_ENTER => {
+                let k = insn.a as usize;
+                let (_, _, checks) = self.view.repeat(insn.a);
+                if checks {
+                    let began = LOOP_POS + 8 * k as i32;
+                    self.push_repeat_undo(k);
+                    monoasm! { &mut self.jit,
+                        movq [rdi + (began)], rdx;
+                    }
+                }
+            }
+            NARAKU_JIT_REPEAT_END => {
+                let k = insn.a as usize;
+                let (min, max, checks) = self.view.repeat(insn.a);
+                let (count, began) = (COUNTS + 8 * k as i32, LOOP_POS + 8 * k as i32);
+                let head = self.labels[insn.b as usize].clone();
+                self.tick();
+                if checks {
+                    // An optional iteration that ends where it began
+                    // ends the repetition (no group is set in the body,
+                    // see jit_view.c).
+                    let exit = self.labels[self.exits[k]].clone();
+                    let go_on = self.jit.label();
+                    if min != 0 {
+                        monoasm! { &mut self.jit,
+                            movq rax, [rdi + (count)];
+                            cmpq rax, (min as i32);
+                            jb   go_on;
+                        }
+                    }
+                    monoasm! { &mut self.jit,
+                        cmpq rdx, [rdi + (began)];
+                        je   exit;
+                    go_on:
+                    }
+                }
+                if min != 0 || max != u32::MAX {
+                    self.push_repeat_undo(k);
+                    monoasm! { &mut self.jit,
+                        addq [rdi + (count)], 1;
+                    }
+                }
+                monoasm! { &mut self.jit,
+                    jmp  head;
+                }
+            }
             _ => unreachable!("op {} outside the view", insn.op),
         }
     }
@@ -1491,6 +2175,166 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Pushes the count of repetition `k` and where its iteration began,
+    /// for a failure to restore (nothing when no choice can be resumed);
+    /// uses `rax`.
+    fn push_repeat_undo(&mut self, k: usize) {
+        let undo = self.undo_repeat[k]
+            .get_or_insert_with(|| self.jit.label())
+            .clone();
+        let bail = self.bail.clone();
+        let (count, began) = (COUNTS + 8 * k as i32, LOOP_POS + 8 * k as i32);
+        let skip = self.jit.label();
+        monoasm! { &mut self.jit,
+            lea  rax, [rdi + (STACK)];
+            cmpq r10, rax;
+            je   skip;
+            cmpq r10, [rdi + (LIMIT)];
+            jae  bail;
+            movq rax, [rdi + (count)];
+            movq [r10 + 8], rax;
+            movq rax, [rdi + (began)];
+            movq [r10 + 16], rax;
+            lea  rax, [rip + undo];
+            movq [r10], rax;
+            addq r10, 32;
+        skip:
+        }
+    }
+
+    /// `BACK_REF`: the bytes of the first group of the list that is set
+    /// and whose string is at the position.
+    fn back_ref(&mut self, groups: u32) {
+        let list = self.view.group_list(groups).to_vec();
+        let fail = self.fail.clone();
+        let done = self.jit.label();
+        for g in list {
+            let at = (16 * g) as i32;
+            let (other, top, found, differ) = (
+                self.jit.label(),
+                self.jit.label(),
+                self.jit.label(),
+                self.jit.label(),
+            );
+            monoasm! { &mut self.jit,
+                movq rax, [r11 + (at)];
+                cmpq rax, (-1);
+                je   other;
+                movq rcx, [r11 + (at + 8)];
+                // The rest of the subject holds it: len - pos >= end - begin.
+                movq rsi, r9;
+                subq rsi, rdx;
+                addq rsi, rax;
+                cmpq rsi, rcx;
+                jb   other;
+                // rsi = from a byte of the group to the one to compare.
+                movq rsi, rdx;
+                subq rsi, rax;
+                movq [rdi + (RUN_START)], rdx;
+                pushq rbx;
+                addq rax, r8;
+                addq rcx, r8;
+            top:
+                cmpq rax, rcx;
+                je   found;
+                movzxb rbx, [rax];
+                movzxb rdx, [rax + rsi];
+                cmpq rbx, rdx;
+                jne  differ;
+                addq rax, 1;
+                jmp  top;
+            found:
+                popq rbx;
+                lea  rdx, [rcx + rsi];
+                subq rdx, r8;
+                jmp  done;
+            differ:
+                popq rbx;
+                movq rdx, [rdi + (RUN_START)];
+            other:
+            }
+        }
+        monoasm! { &mut self.jit,
+            jmp  fail;
+        done:
+        }
+    }
+
+    /// `STR_FOLD_BACK`: as `str_fold`, from the byte before the position
+    /// back. A byte < 0x80 is a character of one code, so one that is
+    /// not the code due fails; a byte >= 0x80 there bails.
+    fn str_fold_back(&mut self, str: u32, fold: u32) {
+        let codes = self.view.fold_str(str, fold);
+        let (fail, bail) = (self.fail.clone(), self.bail.clone());
+        let n = codes.len() as i32;
+        let (mismatch, done) = (self.jit.label(), self.jit.label());
+        monoasm! { &mut self.jit,
+            lea  rsi, [r8 + rdx];
+        }
+        for (j, bytes) in codes.iter().rev().enumerate() {
+            let back = j as i32 + 1;
+            monoasm! { &mut self.jit,
+                cmpq rdx, (back);
+                jb   fail;
+                movzxb rcx, [rsi + (-back)];
+            }
+            match bytes[..] {
+                [] => {
+                    monoasm! { &mut self.jit,
+                        jmp  mismatch;
+                    }
+                    break;
+                }
+                [.., lower] => {
+                    monoasm! { &mut self.jit,
+                        movq rax, rcx;
+                        orq  rax, 0x20;
+                        cmpq rax, (lower as i32);
+                        jne  mismatch;
+                    }
+                }
+            }
+        }
+        monoasm! { &mut self.jit,
+            subq rdx, (n);
+            jmp  done;
+        mismatch:
+            cmpq rcx, 0x80;
+            jae  bail;
+            jmp  fail;
+        done:
+        }
+    }
+
+    fn cut(&mut self) -> DestLabel {
+        self.cuts = true;
+        self.cut.clone()
+    }
+
+    /// `STR_BACK`: the bytes before the position (all < 0x80 unless the
+    /// encoding is single-byte, see jit_view.c).
+    fn str_back(&mut self, str: u32) {
+        let bytes = self.view.str(str).to_vec();
+        let fail = self.fail.clone();
+        let n = bytes.len() as i32;
+        monoasm! { &mut self.jit,
+            cmpq rdx, (n);
+            jb   fail;
+            lea  rsi, [r8 + rdx];
+            subq rsi, (n);
+        }
+        for (k, &b) in bytes.iter().enumerate() {
+            let (at, b) = (k as i32, b as i8 as i32);
+            monoasm! { &mut self.jit,
+                cmpb [rsi + (at)], (b);
+                jne  fail;
+            }
+        }
+        monoasm! { &mut self.jit,
+            subq rdx, (n);
+        }
+    }
+
     fn str(&mut self, str: u32) {
         let bytes = self.view.str(str).to_vec();
         let fail = self.fail.clone();
@@ -1534,16 +2378,28 @@ impl<'a> Gen<'a> {
     /// (an exit), bit 3 to bail (a character >= 0x80 the VM would read,
     /// for a set that has such characters).
     fn loop_set(&mut self, i: usize, set: u32, peek: u32) {
+        // For each byte: 1 = taken by the run, 2 = the run may stop
+        // before it, 8 = a byte >= 0x80 of UTF-8 that the run may take:
+        // the character is to be read (the bytes that only continue one
+        // are no place to stop at, and lead to a bail if one is met).
+        let set_id = set;
         let high = self.view.set_high(set);
+        let members = self.view.single_byte.then(|| self.view.set_bytes(set));
         let set = self.view.set(set);
         let peek = self.view.peek(peek);
         let mut bytes = vec![0u8; 257];
         for c in 0..256 {
             let ways = peek[c] & 3;
-            bytes[c] = if c < 128 {
+            bytes[c] = if let Some(members) = &members {
+                (ways & 2) | u8::from(ways & 1 != 0 && members[c])
+            } else if c < 128 {
                 (ways & 2) | u8::from(ways & 1 != 0 && set[c] != 0)
-            } else if ways & 1 != 0 && high {
+            } else if !high {
+                ways & 2
+            } else if (0x80..0xc0).contains(&c) {
                 8
+            } else if ways & 1 != 0 {
+                8 | (ways & 2)
             } else {
                 ways & 2
             };
@@ -1553,7 +2409,9 @@ impl<'a> Gen<'a> {
         let stub = self.jit.label();
         self.runs.push((stub.clone(), table.clone(), i));
         let (fail, bail) = (self.fail.clone(), self.bail.clone());
-        let (top, at_end, stop, no_exit, last, no_push) = (
+        let (top, at_end, stop, no_exit, last, no_push, high_byte, stopped) = (
+            self.jit.label(),
+            self.jit.label(),
             self.jit.label(),
             self.jit.label(),
             self.jit.label(),
@@ -1586,7 +2444,8 @@ impl<'a> Gen<'a> {
             movzxb rcx, [rsi + 256];
         stop:
             testq rcx, 8;
-            jnz  bail;
+            jnz  high_byte;
+        stopped:
             movq rsi, rdx;
             subq rsi, [rdi + (RUN_START)];
             subq [rdi + (BUDGET)], rsi;
@@ -1604,6 +2463,44 @@ impl<'a> Gen<'a> {
         no_push:
             testq rcx, 2;
             jz   fail;
+        }
+        // A character >= 0x80 the run may take: one of the set goes into
+        // the run (a place to stop at if the table says so); another
+        // stops it, with the ways of its first byte.
+        let done = self.jit.label();
+        let (not_member, no_exit, last) = (self.jit.label(), self.jit.label(), self.jit.label());
+        let table2 = table.clone();
+        let table3 = table.clone();
+        monoasm! { &mut self.jit,
+            jmp  done;
+        high_byte:
+            movq [rdi + (RUN_FIRST)], rax;
+        }
+        self.high_char(set_id, &not_member);
+        monoasm! { &mut self.jit,
+            lea  rax, [rip + table2];
+            movzxb rsi, [r8 + rdx];
+            movzxb rsi, [rax + rsi];
+            movq rax, [rdi + (RUN_FIRST)];
+            testq rsi, 2;
+            jz   no_exit;
+            cmpq rax, (-1);
+            jne  last;
+            movq rax, rdx;
+        last:
+            movq [rdi + (RUN_LAST)], rdx;
+        no_exit:
+            addq rdx, rcx;
+            lea  rsi, [rip + table3];
+            jmp  top;
+        not_member:
+            lea  rsi, [rip + table3];
+            movzxb rcx, [r8 + rdx];
+            movzxb rcx, [rsi + rcx];
+            andq rcx, 2;
+            movq rax, [rdi + (RUN_FIRST)];
+            jmp  stopped;
+        done:
         }
     }
 
@@ -1720,6 +2617,8 @@ impl<'a> Gen<'a> {
     /// The undo stubs of the groups and the resume stubs of the runs.
     fn stubs(&mut self) {
         let fail_free = self.fail_free.clone();
+        let (undo_lo, undo_hi) = (self.jit.label(), self.jit.label());
+        self.jit.bind_label(undo_lo.clone());
         for g in 0..self.undo_begin.len() {
             let at = (16 * g) as i32;
             let st = STARTS + (8 * g) as i32;
@@ -1739,6 +2638,194 @@ impl<'a> Gen<'a> {
                     movq [r11 + (at + 8)], rcx;
                     jmp  fail_free;
                 }
+            }
+        }
+        self.jit.bind_label(undo_hi.clone());
+        // A repetition's state is read only inside it, and set anew when
+        // it is entered: its undo entries need not outlive a cut.
+        for k in 0..MAX_REPEATS {
+            if let Some(undo) = self.undo_repeat[k].clone() {
+                let (count, began) = (COUNTS + 8 * k as i32, LOOP_POS + 8 * k as i32);
+                monoasm! { &mut self.jit,
+                undo:
+                    movq [rdi + (count)], rdx;
+                    movq [rdi + (began)], rcx;
+                    jmp  fail_free;
+                }
+            }
+        }
+        // The stack goes down to `rax`, where an atomic group or a
+        // lookaround was entered: its choices are not resumed. The undo
+        // entries pushed since stay, moved down in their order: the
+        // groups set in it are still to be restored by a failure that
+        // goes below it (the VM keeps them on a trail of their own). They
+        // are told by their addresses, the undo stubs being together.
+        // Without groups to report, or with nothing below to resume,
+        // there are none to keep.
+        if self.cuts {
+            let cut = self.cut.clone();
+            let (plain, done, top, skip, end) = (
+                self.jit.label(),
+                self.jit.label(),
+                self.jit.label(),
+                self.jit.label(),
+                self.jit.label(),
+            );
+            monoasm! { &mut self.jit,
+            cut:
+                cmpq r10, rax;
+                jbe  done;
+            }
+            if self.view.groups != 0 {
+                monoasm! { &mut self.jit,
+                    testq r11, r11;
+                    jz   plain;
+                    lea  rsi, [rdi + (STACK)];
+                    cmpq rax, rsi;
+                    je   plain;
+                    movq [rdi + (RUN_START)], rdx;
+                    movq rcx, rax;
+                top:
+                    cmpq rcx, r10;
+                    jae  end;
+                    movq rsi, [rcx];
+                    lea  rdx, [rip + undo_lo];
+                    cmpq rsi, rdx;
+                    jb   skip;
+                    lea  rdx, [rip + undo_hi];
+                    cmpq rsi, rdx;
+                    jae  skip;
+                    movq [rax], rsi;
+                    movq rsi, [rcx + 8];
+                    movq [rax + 8], rsi;
+                    movq rsi, [rcx + 16];
+                    movq [rax + 16], rsi;
+                    movq rsi, [rcx + 24];
+                    movq [rax + 24], rsi;
+                    addq rax, 32;
+                skip:
+                    addq rcx, 32;
+                    jmp  top;
+                end:
+                    movq rdx, [rdi + (RUN_START)];
+                }
+            }
+            monoasm! { &mut self.jit,
+            plain:
+                movq r10, rax;
+            done:
+                ret;
+            }
+        }
+        if self.utf8_lens {
+            let utf8_len = self.utf8_len.clone();
+            let table = UTF8_TABLE.as_ptr() as u64;
+            let (bad, ok) = (self.jit.label(), self.jit.label());
+            monoasm! { &mut self.jit,
+            utf8_len:
+                pushq rbx;
+                movzxb rax, [r8 + rdx];
+                movq rsi, (table);
+                movzxb rcx, [rsi + rax];
+                testq rcx, rcx;
+                jz   bad;
+                lea  rbx, [rdx + rcx];
+                cmpq rbx, r9;
+                ja   bad;
+                // The second byte, in the range its lead allows.
+                addq rsi, rax;
+                lea  rax, [r8 + rdx];
+                movzxb rbx, [rax + 1];
+                pushq rcx;
+                movzxb rcx, [rsi + 256];
+                subq rbx, rcx;
+                movzxb rcx, [rsi + 512];
+                cmpq rbx, rcx;
+                popq rcx;
+                ja   bad;
+                cmpq rcx, 2;
+                je   ok;
+                movzxb rbx, [rax + 2];
+                subq rbx, 0x80;
+                cmpq rbx, 0x3f;
+                ja   bad;
+                cmpq rcx, 3;
+                je   ok;
+                movzxb rbx, [rax + 3];
+                subq rbx, 0x80;
+                cmpq rbx, 0x3f;
+                ja   bad;
+            ok:
+                popq rbx;
+                ret;
+            bad:
+                xorq rcx, rcx;
+                popq rbx;
+                ret;
+            }
+        }
+        if self.utf8_prevs {
+            let utf8_prev = self.utf8_prev.clone();
+            let utf8_len = self.utf8_len.clone();
+            let (top, head, bad) = (self.jit.label(), self.jit.label(), self.jit.label());
+            monoasm! { &mut self.jit,
+            utf8_prev:
+                pushq rdx;
+                movq rcx, 4;
+            top:
+                testq rdx, rdx;
+                jz   bad;
+                subq rdx, 1;
+                movzxb rax, [r8 + rdx];
+                andq rax, 0xc0;
+                cmpq rax, 0x80;
+                jne  head;
+                subq rcx, 1;
+                jnz  top;
+                jmp  bad;
+            head:
+                call utf8_len;
+                testq rcx, rcx;
+                jz   bad;
+                lea  rax, [rdx + rcx];
+                cmpq rax, [rsp];
+                jne  bad;
+                addq rsp, 8;
+                ret;
+            bad:
+                xorq rcx, rcx;
+                popq rdx;
+                ret;
+            }
+        }
+        if self.members {
+            let member = self.member.clone();
+            let helper = high_member as *const () as usize as u64;
+            monoasm! { &mut self.jit,
+            member:
+                pushq rdi;
+                pushq rdx;
+                pushq r8;
+                pushq r9;
+                pushq r10;
+                pushq r11;
+                pushq rbp;
+                movq rbp, rsp;
+                andq rsp, (-16);
+                movq rdi, rax;
+                lea  rsi, [r8 + rdx];
+                movq rdx, rcx;
+                movq rax, (helper);
+                call rax;
+                movq rsp, rbp;
+                popq rbp;
+                popq r11;
+                popq r10;
+                popq r9;
+                popq r8;
+                popq rdx;
+                popq rdi;
+                ret;
             }
         }
         // A run's entry: rdx = its first exit, rcx = its last. Resume at

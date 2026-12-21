@@ -561,6 +561,29 @@ impl Matcher {
                         jit::Outcome::NoMatch => None,
                         jit::Outcome::Bail | jit::Outcome::Unsupported => continue,
                     };
+                    // Asked for no groups, the code answers the same (a
+                    // program that reads its groups keeps them itself).
+                    let null = std::ptr::null_mut();
+                    let bare = match (search, mode) {
+                        (Search::At, _) => Some(code.match_at(s, start, null)),
+                        (_, 0) => Some(code.search_small(s, start, null)),
+                        _ => None,
+                    };
+                    match bare {
+                        Some(jit::Outcome::Match(at)) => assert_eq!(
+                            Some(at),
+                            found,
+                            "no groups: subject={:?} start={start} search={search:?}",
+                            String::from_utf8_lossy(s)
+                        ),
+                        Some(jit::Outcome::NoMatch) => assert_eq!(
+                            None,
+                            found,
+                            "no groups: subject={:?} start={start} search={search:?}",
+                            String::from_utf8_lossy(s)
+                        ),
+                        _ => {}
+                    }
                     answered += 1;
                     let mut theirs = vec![usize::MAX; n];
                     let res = self
@@ -627,7 +650,10 @@ impl PredicateSite<'_> {
             }
         }
         if result >= 0 {
-            assert_eq!(result, answer as i64, "regexp JIT predicate mismatch: {subject:?}");
+            assert_eq!(
+                result, answer as i64,
+                "regexp JIT predicate mismatch: {subject:?}"
+            );
         }
         Ok(answer)
     }
