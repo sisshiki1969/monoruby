@@ -57,6 +57,8 @@
 //! harness shares compiled regexes between interpreters). It is never freed: a program is compiled
 //! once it is hot, and the area stops taking code at [`MAX_CODE_BYTES`].
 
+#[path = "jit_mask.rs"]
+mod mask;
 #[path = "jit_predicate.rs"]
 mod predicate;
 pub(crate) use predicate::STACK_BYTES;
@@ -158,6 +160,8 @@ pub(crate) struct Code {
     entry: Entry,
     pub(crate) predicate: predicate::Predicate,
     filter: Filter,
+    /// The filter table as a mask of a window (see jit_mask.rs).
+    mask: Option<mask::Mask>,
     /// Skip a byte 0x80..0xBF (UTF-8 and its kin) in a search.
     heads_only: bool,
     /// The program reads where the search began (`\G`): a try cannot be
@@ -535,42 +539,64 @@ impl Code {
                 }
             }
             let last = if wend == len { len + 1 } else { wend };
-            for i in cand..last {
-                let c = if i < len { s[i] as usize } else { 256 };
-                if !table.is_none_or(|t| t[c])
-                    || (i != cand && self.heads_only && c & 0x1c0 == 0x80)
-                {
-                    continue;
+            // The candidates of 64 bytes at a time as a bit mask, built
+            // without a branch: a loop that leaves at each candidate
+            // byte mispredicts once per candidate where they are close.
+            let scan_end = wend.min(len);
+            let mut base = cand;
+            loop {
+                let n;
+                let mut mask: u64;
+                if base < scan_end {
+                    n = (scan_end - base).min(64);
+                    mask = match (table, &self.mask) {
+                        (Some(t), Some(m)) => m.of(t, &s[base..base + n]),
+                        _ => !0u64 >> (64 - n),
+                    };
+                } else if base < last {
+                    n = 1;
+                    mask = table.is_none_or(|t| t[256]) as u64;
+                } else {
+                    break;
                 }
-                if tried >= PREFILTER_TRIES && tried * 3 > scanned + (i - cand) {
-                    return Outcome::Bail;
-                }
-                tried += 1;
-                // SAFETY: the context is live and the code is not running.
-                let before = unsafe { (*ctx).budget };
-                match (self.entry)(ctx.cast(), s.as_ptr(), len, i, caps) {
-                    1 => {
-                        unsafe { (*ctx).budget = before };
-                        return Outcome::Match(i);
+                while mask != 0 {
+                    let i = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let c = if i < len { s[i] as usize } else { 256 };
+                    if i != cand && self.heads_only && c & 0x1c0 == 0x80 {
+                        continue;
                     }
-                    0 => {}
-                    _ => {
-                        // The code gave this try up (a character >= 0x80
-                        // to read, as at each `—` for `\s`). naraku makes
-                        // this one try, at 100 ns or so, and the search
-                        // goes on: a few of them cost less than the
-                        // whole search in naraku.
-                        handed += 1;
-                        if self.gstart || handed * 64 > scanned + (i - cand) + 256 {
-                            return Outcome::Bail;
+                    if tried >= PREFILTER_TRIES && tried * 3 > scanned + (i - cand) {
+                        return Outcome::Bail;
+                    }
+                    tried += 1;
+                    // SAFETY: the context is live and the code is not running.
+                    let before = unsafe { (*ctx).budget };
+                    match (self.entry)(ctx.cast(), s.as_ptr(), len, i, caps) {
+                        1 => {
+                            unsafe { (*ctx).budget = before };
+                            return Outcome::Match(i);
                         }
-                        match naraku_at(i) {
-                            Some(true) => return Outcome::Match(i),
-                            Some(false) => {}
-                            None => return Outcome::Bail,
+                        0 => {}
+                        _ => {
+                            // The code gave this try up (a character >= 0x80
+                            // to read, as at each `—` for `\s`). naraku makes
+                            // this one try, at 100 ns or so, and the search
+                            // goes on: a few of them cost less than the
+                            // whole search in naraku.
+                            handed += 1;
+                            if self.gstart || handed * 64 > scanned + (i - cand) + 256 {
+                                return Outcome::Bail;
+                            }
+                            match naraku_at(i) {
+                                Some(true) => return Outcome::Match(i),
+                                Some(false) => {}
+                                None => return Outcome::Bail,
+                            }
                         }
                     }
                 }
+                base += n;
             }
             if wend == len {
                 return Outcome::NoMatch;
@@ -761,10 +787,15 @@ pub(crate) fn compile(
     let addr = area.jit.get_label_address(&predicate);
     // SAFETY: the wrapper emitted above implements this SysV signature.
     let predicate = unsafe { std::mem::transmute::<*mut u8, predicate::Predicate>(addr.as_ptr()) };
+    let mask = match &filter {
+        Filter::Table(t) => Some(mask::Mask::new(t)),
+        _ => None,
+    };
     Ok(Code {
         entry,
         predicate,
         filter,
+        mask,
         heads_only,
         gstart,
         literals,
