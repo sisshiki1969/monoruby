@@ -823,7 +823,7 @@ enum High {
 /// The length of the well-formed UTF-8 character a byte leads (0: none),
 /// then the least second byte and how many values above it are allowed.
 /// Surrogates, overlong forms and codes past U+10FFFF are not led to.
-const fn utf8_table() -> [u8; 768] {
+pub(crate) const fn utf8_table() -> [u8; 768] {
     let mut t = [0u8; 768];
     let mut b = 0usize;
     while b < 256 {

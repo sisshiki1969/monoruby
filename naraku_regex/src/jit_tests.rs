@@ -281,6 +281,9 @@ fn jit_case_fold() {
         "(?i)x-1",
         "(?i)e_s",
         "(?i)ye!",
+        "(?i)(?<=ye)s",
+        "(?i)(?<=\u{e9})y",
+        "(?i)(?<=y\u{e9}s)x",
     ] {
         let regex = Regex::new(pattern).unwrap();
         for tier in 0..2 {
@@ -961,6 +964,9 @@ fn jit_non_ascii() {
             "\\b\\w+\\b",
             "(?<=a).",
             "(?<!a).",
+            "(?<=.)b",
+            "(?<=a.)b",
+            "(?m:(?<=.)b)",
             "[\\x80-\\xff]+",
             "[^\\x80-\\xff]+",
             "\\xe9",
@@ -974,6 +980,37 @@ fn jit_non_ascii() {
                 Err(why) => panic!("{encoding:?} {pattern:?}: {why}"),
             }
         }
+    }
+}
+
+/// The table the code reads a character >= 0x80 by, against the
+/// standard library's validation: every lead byte with every second
+/// byte, completed with continuation bytes.
+#[test]
+fn utf8_table_is_well_formed_utf8() {
+    let table = jit::utf8_table();
+    for lead in 0..256usize {
+        let (len, lo, span) = (table[lead], table[256 + lead], table[512 + lead]);
+        if lead < 0x80 {
+            // A character of one byte: the code reads it by itself.
+            assert_eq!(len, 0, "{lead:#x}");
+            continue;
+        }
+        let mut accepted = false;
+        for second in 0..=255u8 {
+            let said = len != 0 && second.wrapping_sub(lo) <= span;
+            let valid = (2..=4usize).find(|&n| {
+                let mut bytes = vec![lead as u8, second];
+                bytes.resize(n, 0x80);
+                std::str::from_utf8(&bytes).is_ok()
+            });
+            assert_eq!(said, valid.is_some(), "{lead:#x} {second:#x}");
+            if let Some(n) = valid {
+                assert_eq!(len as usize, n, "{lead:#x} {second:#x}");
+                accepted = true;
+            }
+        }
+        assert_eq!(len != 0, accepted, "{lead:#x}");
     }
 }
 
