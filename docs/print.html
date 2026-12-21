@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-032972f7.js";
+            window.path_to_searchindex_js = "searchindex-1fc00dcd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12512,7 +12512,13 @@ UTF-8 の仲間に限る。Shift_JIS・Big5・GBK・GB18030 は ASCII バイト�
 より遅いので、候補が近いという見込みが外れたときの損を小さくする。
 表での試行が 64 回を超えたら、3 バイトに 1 回より密に試して
 いるときだけ bail する（疎なら 1 回の失敗が安く naraku より速い。
-ほぼ全位置を試す <code>[a-z]+[0-9]</code> のような形は naraku の DFA が速い）。</li>
+ほぼ全位置を試す <code>[a-z]+[0-9]</code> のような形は naraku の DFA が速い）。
+窓の中の候補位置は 64 バイトずつビットマスクにして取り出す
+（<code>jit_mask.rs</code>）。候補ごとにバイトループを抜けると、その分岐が候補
+1 つにつき 1 回外れ、候補が 4 バイトおきに並ぶ入力では試行そのもの
+より高くついた。マスクは SSSE3 があれば <code>pshufb</code> 2 回で 16 バイト分を
+作る（表を上位ニブル 16 行と見て、同じ行を 8 個までのバケットに
+まとめる。9 種類以上の行がある表はスカラで作る）。</li>
 <li>窓の先は、プリフィルタと表を交互に使う。プリフィルタに候補を
 選ばせて照合コードを呼び、直前の試行から 32 バイト未満の候補が
 出たら表に戻る（プリフィルタは候補 1 つに 20〜50 ns かかり、表は
