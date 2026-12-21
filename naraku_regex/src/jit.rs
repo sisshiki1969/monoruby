@@ -34,7 +34,9 @@
 //! `caps` (2 × (groups + 1) entries), 0 for no match from there, -1 to hand
 //! the call to naraku. A search calls it for each position that can begin
 //! a match (the prefilter or [`Filter`]); the budget in `Ctx` is shared
-//! by the tries.
+//! by the tries. A null `caps` requests only a boolean. The instruction
+//! whitelist in jit_view.c excludes all reads of captured text (including
+//! backreferences), so this also skips capture undo records.
 //!
 //! Registers: `rdi` the `Ctx`, `r8` the subject, `r9` its length, `rdx` the
 //! position, `r10` the top of the backtrack stack, `r11` the groups; `rax`,
@@ -54,6 +56,10 @@
 //! matcher's lock. It lives in one code area for the process (the test
 //! harness shares compiled regexes between interpreters). It is never freed: a program is compiled
 //! once it is hot, and the area stops taking code at [`MAX_CODE_BYTES`].
+
+#[path = "jit_predicate.rs"]
+mod predicate;
+pub(crate) use predicate::STACK_BYTES;
 
 use crate::*;
 use monoasm::*;
@@ -150,6 +156,7 @@ enum Filter {
 /// A compiled program.
 pub(crate) struct Code {
     entry: Entry,
+    pub(crate) predicate: predicate::Predicate,
     filter: Filter,
     /// Skip a byte 0x80..0xBF (UTF-8 and its kin) in a search.
     heads_only: bool,
@@ -583,7 +590,8 @@ impl Code {
                 let _held = lock();
                 // SAFETY: program's body is stable under the lock; the
                 // entry and context have the C ABI, and caps fits all the
-                // groups; `wend` is a character boundary.
+                // groups or is null for a predicate (the prefilter only
+                // forwards it); `wend` is a character boundary.
                 unsafe {
                     naraku_regex_jit_prefilter_search(
                         program,
@@ -744,13 +752,18 @@ pub(crate) fn compile(
     }
     let before = area.jit.get_current();
     let entry = Gen::new(&mut area.jit, &view).emit();
+    let predicate = predicate::emit(&mut area.jit, entry.clone(), &filter);
     area.jit.finalize();
     area.bytes += area.jit.get_current().saturating_sub(before);
     let addr = area.jit.get_label_address(&entry);
     // SAFETY: `entry` is the prologue just finalized, of this signature.
     let entry = unsafe { std::mem::transmute::<*mut u8, Entry>(addr.as_ptr()) };
+    let addr = area.jit.get_label_address(&predicate);
+    // SAFETY: the wrapper emitted above implements this SysV signature.
+    let predicate = unsafe { std::mem::transmute::<*mut u8, predicate::Predicate>(addr.as_ptr()) };
     Ok(Code {
         entry,
+        predicate,
         filter,
         heads_only,
         gstart,
@@ -912,6 +925,13 @@ impl<'a> Gen<'a> {
             movq [rdi + (START)], rdx;
             lea  r10, [rdi + (STACK)];
         }
+        if self.view.groups != 0 {
+            let first = self.labels[0].clone();
+            monoasm! { &mut self.jit,
+                testq r11, r11;
+                je    first;
+            }
+        }
         for g in 1..=self.view.groups {
             let at = (16 * g) as i32;
             monoasm! { &mut self.jit,
@@ -1013,10 +1033,14 @@ impl<'a> Gen<'a> {
         let next = self.labels[i + 1].clone();
         match insn.op {
             NARAKU_JIT_MATCH => {
+                let matched = self.jit.label();
                 monoasm! { &mut self.jit,
+                    testq r11, r11;
+                    je    matched;
                     movq rax, [rdi + (START)];
                     movq [r11], rax;
                     movq [r11 + 8], rdx;
+                matched:
                     movq rax, 1;
                     ret;
                 }
@@ -1179,6 +1203,10 @@ impl<'a> Gen<'a> {
                 }
             }
             NARAKU_JIT_CAPTURE_BEGIN => {
+                monoasm! { &mut self.jit,
+                    testq r11, r11;
+                    je    next;
+                }
                 let g = insn.a as usize;
                 let undo = self.undo_begin[g]
                     .get_or_insert_with(|| self.jit.label())
@@ -1210,6 +1238,10 @@ impl<'a> Gen<'a> {
                 }
             }
             NARAKU_JIT_CAPTURE_END => {
+                monoasm! { &mut self.jit,
+                    testq r11, r11;
+                    je    next;
+                }
                 let g = insn.a as usize;
                 let undo = self.undo_end[g]
                     .get_or_insert_with(|| self.jit.label())

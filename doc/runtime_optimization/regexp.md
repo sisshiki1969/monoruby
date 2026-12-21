@@ -447,12 +447,38 @@ mark が erubi で 291 → 5）。
 
 ## 3. VM / JIT の経路と正規表現を使う String メソッド
 
-### 3.0 無いもの
+### 3.0 Ruby JIT からの `Regexp#match?` 呼び出し（x86-64）
 
-- **`Regexp` にも正規表現駆動の `String` メソッドにも、インライン生成器・JIT
-  intrinsic・LIR ノードは 1 つも無い。** `builtins/regexp.rs` に `add_inline` /
-  `inline_gen2!` は無く、`codegen/` にある regexp 形の機械語は
-  `ConcatRegexp` の実行時呼び出しだけである。
+`builtins/regexp.rs` の `regexp_match_p_gen` は、凍結済みの具体的な
+`Regexp` が判明しているとき、位置引数を省いた `re.match?(s)` を
+インライン化する。メソッド再定義と定数の変更には通常のガードを使う。
+引数を `String` にガードし、変換が必要なら呼び出しの直前に deopt する。
+不一致を繰り返す場合は `ImpureHelper` で再コンパイルして特殊化をやめる。
+
+- `emit_regexp_match_p` は毎回、文字列のエンコーディングと SevenBit、
+  VM の `Regexp.timeout`、コンパイル済みコードの有無と無効化フラグを
+  調べる。未コンパイル時も通常の `reg_match_p` を経て実行回数を数える。
+  `/n`、個別 timeout、独自のバイト探索を持つ `ByteRun` は対象外。
+- 呼び出し先は `naraku_regex/src/jit_predicate.rs` で生成する。引数は
+  `Matcher`、バイト列の先頭、長さの順で、開始位置は 0。
+  `Matcher` は正規表現が保有する `Arc` で寿命を保証し、差し替わり得る
+  naraku のプログラム本体へのポインタは埋め込まない。
+- `\A` なら先頭だけ、32 バイト以下なら終端を含む候補を直接試す。
+  長い非固定位置の探索には既存の `search_hybrid` を利用する。その中で
+  naraku に差し戻す 1 回の試行（`naraku_at`）では naraku が群を書き込む
+  ので、`Matcher::predicate_long` はスタック上の群バッファを渡す。
+  DFA より高くついた答え（`costly`）は `run_jit` と同じく bail として数える。
+  後方参照などを含むパターンは JIT の対象外なので、キャプチャ領域に
+  null を渡し、初期化・保存・復元の記録を省ける。`$~` は更新しない。
+- 1 と 0 はその場で Ruby の真偽値に変換する。−1 は照合の bail を表し、
+  Ruby JIT を抜けずに元の先頭から `nk_search_exists` で一度だけ再試行する。
+  −2 は長い探索が無効の場合で、通常経路へ戻す。例外には既存のエラー出口を使う。
+  `MONORUBY_REGEXP_JIT_VERIFY=trace` で答えを naraku と照合し、
+  直接呼び出しの一致・不一致・bail の初回を標準エラーに出す。
+  計測例は `monoruby benchmark/regexp_predicate.rb anchored`。
+
+`match?` 以外（`=~`、`match`、`String#match?` など）にはインライン生成器は無い。
+
 - `Regexp#===` は基本演算表に**無い**（`===` は Integer / Float / Symbol /
   nil / true / false だけ）。`case/when` に regexp が来ると `Cmp(TEq)` →
   `cmp_teq_case_values` → `cmp_teq_values_impl` に Regexp の腕が無く、汎用の

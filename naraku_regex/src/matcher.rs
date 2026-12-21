@@ -76,6 +76,8 @@ struct JitConfig {
     /// Check every result of the code against naraku (and panic on a
     /// difference): `MONORUBY_REGEXP_JIT_VERIFY`, for testing.
     verify: bool,
+    /// In verify mode report the first direct hit, miss and bail.
+    trace_predicate: bool,
 }
 
 /// `MONORUBY_REGEXP_JIT`: the threshold (1000 by default), 0 for no JIT.
@@ -88,6 +90,7 @@ fn jit_config() -> &'static JitConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(1000),
         verify: std::env::var_os("MONORUBY_REGEXP_JIT_VERIFY").is_some(),
+        trace_predicate: std::env::var("MONORUBY_REGEXP_JIT_VERIFY").as_deref() == Ok("trace"),
     })
 }
 
@@ -205,6 +208,22 @@ impl Matcher {
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn jit_ran(&self, prefiltered: bool, bailed: bool) {
+        let runs = if prefiltered {
+            &self.jit.prefilter_runs
+        } else {
+            &self.jit.runs
+        };
+        let n = runs.load(Ordering::Relaxed).wrapping_add(1);
+        runs.store(n, Ordering::Relaxed);
+        if bailed {
+            self.jit_bailed(prefiltered);
+        }
+    }
+
+    /// The machine-code predicate has already charged the corresponding
+    /// run before attempting any candidate. Count only the bail here.
+    #[cfg(target_arch = "x86_64")]
+    fn jit_bailed(&self, prefiltered: bool) {
         let (runs, bails, off) = if prefiltered {
             (
                 &self.jit.prefilter_runs,
@@ -214,14 +233,11 @@ impl Matcher {
         } else {
             (&self.jit.runs, &self.jit.bails, &self.jit.off)
         };
-        let n = runs.load(Ordering::Relaxed).wrapping_add(1);
-        runs.store(n, Ordering::Relaxed);
-        if bailed {
-            let b = bails.load(Ordering::Relaxed) + 1;
-            bails.store(b, Ordering::Relaxed);
-            if n >= 64 && b.saturating_mul(8) > n {
-                off.store(true, Ordering::Relaxed);
-            }
+        let b = bails.load(Ordering::Relaxed).wrapping_add(1);
+        bails.store(b, Ordering::Relaxed);
+        let n = runs.load(Ordering::Relaxed);
+        if n >= 64 && b.saturating_mul(8) > n {
+            off.store(true, Ordering::Relaxed);
         }
     }
 
@@ -476,6 +492,12 @@ impl Matcher {
                 return Ok(found.is_some());
             }
         }
+        self.exists_engine_only(heystack, start)
+    }
+
+    /// Also the continuation after an inlined predicate bailed. Do not
+    /// speculate twice, and never restart at the failed candidate.
+    fn exists_engine_only(&self, heystack: &[u8], start: usize) -> Result<bool, OnigmoError> {
         let cache = encoding_cache();
         let mut matched = false;
         let (p, len) = (heystack.as_ptr(), heystack.len());
@@ -554,5 +576,114 @@ impl Matcher {
             }
         }
         Ok(answered)
+    }
+}
+
+/// Borrowed by the Ruby code generator. As long as the same Regex remains
+/// alive and unmoved, its Matcher and the published Code have stable
+/// addresses. No pointer to a replaceable Naraku program body escapes.
+#[cfg(target_arch = "x86_64")]
+pub struct PredicateSite<'a>(pub(crate) &'a Matcher);
+
+#[cfg(target_arch = "x86_64")]
+impl PredicateSite<'_> {
+    /// At owner + CODE, acquire-load a nullable Code pointer (plain mov
+    /// on x86). Check the OFF byte and load the entry at Code + ENTRY.
+    /// Call only for an ASCII slice, from zero, with no active timeout.
+    /// SysV arguments: owner, bytes, len. See jit_predicate.rs.
+    pub const CODE: i32 = std::mem::offset_of!(Matcher, jit.code) as i32;
+    pub const OFF: i32 = std::mem::offset_of!(Matcher, jit.off) as i32;
+    pub const ENTRY: i32 = std::mem::offset_of!(jit::Code, predicate) as i32;
+    pub const STACK_BYTES: i32 = jit::STACK_BYTES;
+
+    pub fn owner(&self) -> *const std::ffi::c_void {
+        std::ptr::from_ref(self.0).cast()
+    }
+
+    pub fn verify(&self) -> bool {
+        jit_config().verify
+    }
+
+    /// Called on a bail or for every direct result in verify mode.
+    /// No JIT retry. The caller scopes the deadline.
+    pub fn finish(&self, subject: &[u8], result: i64) -> Result<bool, OnigmoError> {
+        if result == -1 {
+            self.0.jit_bailed(subject.len() > jit::TINY_SEARCH);
+        }
+        let answer = self.0.exists_engine_only(subject, 0)?;
+        if jit_config().trace_predicate {
+            static SEEN: AtomicU32 = AtomicU32::new(0);
+            let mask = match result {
+                1 => 1,
+                0 => 2,
+                -1 => 4,
+                _ => 8,
+            };
+            if SEEN.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
+                eprintln!(
+                    "regexp JIT predicate len={} result={result} naraku={answer}",
+                    subject.len()
+                );
+            }
+        }
+        if result >= 0 {
+            assert_eq!(result, answer as i64, "regexp JIT predicate mismatch: {subject:?}");
+        }
+        Ok(answer)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Matcher {
+    pub(crate) const RUNS: i32 = std::mem::offset_of!(Self, jit.runs) as i32;
+    pub(crate) const LONG_RUNS: i32 = std::mem::offset_of!(Self, jit.prefilter_runs) as i32;
+    pub(crate) const LONG_OFF: i32 = std::mem::offset_of!(Self, jit.prefilter_off) as i32;
+
+    #[cfg(test)]
+    pub(crate) fn test_predicate(
+        &self,
+    ) -> Option<unsafe extern "C" fn(&Matcher, *const u8, usize) -> i64> {
+        self.jit_compile(true).map(|c| c.predicate)
+    }
+
+    /// Tail call from the predicate for long, unanchored searches.
+    /// The wrapper counted the call and checked both off switches.
+    pub(crate) unsafe extern "C" fn predicate_long(&self, ptr: *const u8, len: usize) -> i64 {
+        // SAFETY: only called through a published Code, retained for the
+        // Matcher's lifetime. The caller keeps the subject live.
+        let code = unsafe { &*self.jit.code.load(Ordering::Acquire) };
+        let s = unsafe { std::slice::from_raw_parts(ptr, len) };
+        // A candidate handed back to naraku needs a real buffer: naraku
+        // always writes the groups. The code itself gets null.
+        let naraku_at = |at| {
+            let mut caps = [usize::MAX; 2 * jit::MAX_GROUPS];
+            self.try_at(s, at, caps.as_mut_ptr())
+        };
+        let mut costly = false;
+        let outcome = code.search_hybrid(
+            self.program,
+            s,
+            0,
+            std::ptr::null_mut(),
+            || self.lock(),
+            naraku_at,
+            &mut costly,
+        );
+        if costly && matches!(outcome, jit::Outcome::Match(_) | jit::Outcome::NoMatch) {
+            // As run_jit: an answer that cost more than naraku's DFA
+            // counts against the route like a bail.
+            self.jit_bailed(true);
+        }
+        match outcome {
+            jit::Outcome::Match(_) => 1,
+            jit::Outcome::NoMatch => 0,
+            jit::Outcome::Bail => -1,
+            jit::Outcome::Unsupported => {
+                // Mirror run_jit. The ordinary path sees prefilter_off
+                // and runs Naraku once, without charging a budget bail.
+                self.jit.prefilter_off.store(true, Ordering::Relaxed);
+                -2
+            }
+        }
     }
 }

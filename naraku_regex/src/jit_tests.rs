@@ -526,3 +526,91 @@ fn jit_prefilter_long() {
         }
     }
 }
+
+/// Exercise the exact entry used by the Ruby JIT, including its second
+/// stack frame, rather than going through a normal Regex search.
+#[test]
+fn predicate_entries_match_naraku() {
+    let mut compiled = 0;
+    let mut answered = 0;
+    let mut subjects = SUBJECTS
+        .iter()
+        .filter(|s| s.is_ascii())
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    for n in [15, 16, 31, 32, 33, 64, 1024, 8192] {
+        subjects.push("x".repeat(n));
+        subjects.push(format!("{}abc", "x".repeat(n - 3)));
+    }
+    for pattern in PATTERNS {
+        let re = Regex::new(pattern).unwrap();
+        let Some(call) = re.matcher.test_predicate() else {
+            continue;
+        };
+        compiled += 1;
+        for s in &subjects {
+            // SAFETY: live owner, its published entry and an ASCII slice.
+            let result = unsafe { call(&re.matcher, s.as_ptr(), s.len()) };
+            assert!((-2..=1).contains(&result));
+            let oracle = PredicateSite(&re.matcher)
+                .finish(s.as_bytes(), result)
+                .unwrap();
+            if result >= 0 {
+                answered += 1;
+                assert_eq!(result, oracle as i64, "{pattern:?} {s:?}");
+            }
+        }
+    }
+    assert!(compiled > 50 && answered > 1000);
+}
+
+#[test]
+fn predicate_unsupported_disables_only_long_search() {
+    let re = Regex::new("foobar1").unwrap();
+    re.is_linear_time(); // Ensure the full body with literal search.
+    let call = re.matcher.test_predicate().unwrap();
+    // SAFETY: the matcher and each ASCII slice remain live during the call.
+    let run = |s: &[u8]| unsafe { call(&re.matcher, s.as_ptr(), s.len()) };
+    assert_eq!(run(&[b'x'; 64]), -2);
+    // A leading hit would succeed in the probe if the route were still on.
+    assert_eq!(run(b"foobar1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), -2);
+    assert_eq!(run(b"foobar1"), 1);
+}
+
+#[test]
+fn predicate_bail_restarts_and_disables_only_long_search() {
+    let re = Regex::new(r"\A(?:(?:a|aa)+c|a+)\z").unwrap();
+    let call = re.matcher.test_predicate().unwrap();
+    let site = re.predicate_site().unwrap();
+    let s = [b'a'; 80];
+    for _ in 0..64 {
+        // SAFETY: as above. The first arm exhausts the shared budget.
+        let result = unsafe { call(&re.matcher, s.as_ptr(), s.len()) };
+        assert_eq!(result, -1);
+        assert!(site.finish(&s, result).unwrap());
+    }
+    assert_eq!(unsafe { call(&re.matcher, s.as_ptr(), s.len()) }, -2);
+    assert_eq!(unsafe { call(&re.matcher, s.as_ptr(), 2) }, 1);
+}
+
+/// A long predicate search whose tries give up on an ASCII subject (the
+/// step budget runs out at 0) hands them to naraku one by one. naraku
+/// writes the groups of the match it finds at 1, so it needs a buffer
+/// even though the code itself got none.
+#[test]
+fn predicate_long_hands_tries_back_to_naraku() {
+    for pattern in [r"a(?:b|bb)+c|b", r"a(b|bb)+c|(b)"] {
+        let re = Regex::new(pattern).unwrap();
+        let call = re.matcher.test_predicate().unwrap();
+        let site = re.predicate_site().unwrap();
+        for s in [
+            format!("a{}xad", "b".repeat(40)),
+            format!("a{}x{}", "b".repeat(40), "y".repeat(100)),
+        ] {
+            // SAFETY: the matcher and the ASCII subject are live.
+            let result = unsafe { call(&re.matcher, s.as_ptr(), s.len()) };
+            assert!((-1..=1).contains(&result), "{pattern:?} {result}");
+            assert!(site.finish(s.as_bytes(), result).unwrap());
+        }
+    }
+}

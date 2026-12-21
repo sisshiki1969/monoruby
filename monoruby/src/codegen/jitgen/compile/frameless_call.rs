@@ -572,11 +572,17 @@ impl<'a> JitContext<'a> {
     /// helper instead of deopting on every call.
     ///
     pub(crate) fn pure_helper_exit(&self, state: &AbstractState, ir: &mut AsmIr) {
-        let deopt = match self.recv_miss_recompile_target() {
+        let deopt = self.pure_helper_miss(state, ir);
+        ir.deopt_if_null(deopt);
+    }
+
+    /// Also used by an inline guard before a helper that may only
+    /// accept operands requiring no Ruby coercion.
+    pub(crate) fn pure_helper_miss(&self, state: &AbstractState, ir: &mut AsmIr) -> AsmDeopt {
+        match self.recv_miss_recompile_target() {
             Some(target) => ir.new_recompile_deopt(state, RecompileReason::ImpureHelper, target),
             None => ir.new_deopt(state),
-        };
-        ir.deopt_if_null(deopt);
+        }
     }
 
     ///

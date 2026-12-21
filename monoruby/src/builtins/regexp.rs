@@ -72,7 +72,10 @@ pub(crate) fn init(globals: &mut Globals) {
     globals.define_builtin_func(REGEXP_CLASS, "encoding", encoding, 0);
     globals.define_builtin_func(REGEXP_CLASS, "fixed_encoding?", fixed_encoding_p, 0);
     globals.define_builtin_func(REGEXP_CLASS, "named_captures", named_captures, 0);
-    globals.define_builtin(REGEXP_CLASS, builtin_sig("match?", MATCH__SIG));
+    let predicate = builtin_sig("match?", MATCH__SIG);
+    #[cfg(target_arch = "x86_64")]
+    let predicate = predicate.inline(inline_gen2!(regexp_match_p_gen));
+    globals.define_builtin(REGEXP_CLASS, predicate);
     globals.define_builtin(REGEXP_CLASS, builtin_sig("match", RMATCH_SIG));
     globals.define_builtin_func(REGEXP_CLASS, "names", names, 0);
     globals.define_builtin_func(REGEXP_CLASS, "timeout", regexp_inst_timeout, 0);
@@ -1653,6 +1656,94 @@ fn options(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Resul
         return Err(MonorubyErr::typeerr("uninitialized Regexp"));
     }
     Ok(Value::integer(regexp.option() as i64))
+}
+
+/// The ordinary method lookup and version guards already proved the
+/// builtin. Only specialize a frozen, concrete Regexp: a class guard
+/// alone would not identify the pattern. Its cached Arc pins the Matcher
+/// for as long as this literal (or version-guarded constant) is live.
+#[cfg(target_arch = "x86_64")]
+fn regexp_match_p_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &jitgen::JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    arg_class: Option<CachedClass>,
+) -> bool {
+    let site = &store[callid];
+    if state.pc().impure_helper()
+        || !site.is_simple()
+        || site.block_fid.is_some()
+        || site.pos_num != 1
+        || !recv_class.is_some_and(|c| c.is(REGEXP_CLASS))
+        || arg_class.is_some_and(|c| c != CachedClass::STRING)
+    {
+        return false;
+    }
+    let Some(recv) = state.concrete_value(site.recv) else {
+        return false;
+    };
+    let Some(regex) = recv.is_regex() else {
+        return false;
+    };
+    if !recv.is_frozen() || recv.class() != REGEXP_CLASS {
+        return false;
+    }
+    let Some(predicate) = regex.predicate_site() else {
+        return false;
+    };
+    let owner = predicate.owner() as u64;
+    let verify = predicate.verify();
+    // Like the poll word, this address belongs to this VM. Read the
+    // value on every invocation: Regexp.timeout= needs no invalidation.
+    let timeout = REGEXP_GLOBAL_TIMEOUT.with(|n| n.as_ptr() as u64);
+    let miss = ctx.pure_helper_miss(state, ir);
+    state.load(ir, site.args, GP::Rcx);
+    state.guard_class(ir, site.args, GP::Rcx, CachedClass::STRING, miss);
+    let using_fpr = state.get_using_fpr(ir);
+    ir.fpr_save(using_fpr);
+    ir.inline(move |r#gen, _, _, _| {
+        r#gen.emit_regexp_match_p(
+            recv.id(),
+            owner,
+            timeout,
+            verify,
+            regexp_match_p_slow as *const () as u64,
+        )
+    });
+    ir.fpr_restore(using_fpr);
+    let error = ir.new_error_pure(state);
+    ir.handle_error(error);
+    state.def_reg2acc_class(ir, GP::Rax, site.dst, BOOL_CLASS);
+    true
+}
+
+/// No Ruby re-entry: the operand was guarded to a plain String, there
+/// is no position to coerce, and a /n warning was excluded at compile
+/// time. A cold call still warms the normal JIT. A bail never retries it.
+#[cfg(target_arch = "x86_64")]
+extern "C" fn regexp_match_p_slow(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    subject: Value,
+    result: i64,
+) -> Option<Value> {
+    let answer = if result == -2 {
+        reg_match_p(vm, globals, recv, subject, None)
+    } else {
+        recv.as_regexp_inner()
+            .finish_predicate(subject.as_rstring_inner().as_bytes(), result)
+    };
+    match answer {
+        Ok(b) => Some(Value::bool(b)),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
 }
 
 ///

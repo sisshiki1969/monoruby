@@ -53,6 +53,8 @@ pub use region::Region;
 pub use timeout::{DeadlineGuard, deadline, set_deadline, set_timeout};
 
 use matcher::Matcher;
+#[cfg(target_arch = "x86_64")]
+pub use matcher::PredicateSite;
 
 pub mod OnigmoOption {
     pub const None: u32 = crate::ONIG_OPTION_NONE;
@@ -512,6 +514,13 @@ impl Regex {
     /// The pattern as a byte class (or a run of one), if it is one.
     pub fn byte_run(&self) -> Option<&ByteRun> {
         self.byte_run.as_ref()
+    }
+
+    /// A stable call site for code specialized to this pattern. Simple
+    /// byte classes have their own path and need not warm a JIT slot.
+    #[cfg(target_arch = "x86_64")]
+    pub fn predicate_site(&self) -> Option<PredicateSite<'_>> {
+        self.byte_run.is_none().then_some(PredicateSite(&self.matcher))
     }
 
     /// Whether there is a match starting at or after `from`, without the
