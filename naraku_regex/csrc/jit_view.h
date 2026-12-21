@@ -47,6 +47,8 @@ typedef enum {
   /* a = group */
   NARAKU_JIT_CAPTURE_BEGIN,
   NARAKU_JIT_CAPTURE_END,
+  /* a = fold_str, b = fold */
+  NARAKU_JIT_STR_FOLD,
 } naraku_regex_jit_op;
 
 typedef struct {
@@ -93,6 +95,13 @@ bool naraku_regex_jit_prefilter_weak(const nk_program_t* prog);
 void naraku_regex_jit_peek(const nk_program_t* prog, uint32_t str, uint8_t out[257]);
 /* String `str` of the current body. */
 const uint8_t* naraku_regex_jit_str(const nk_program_t* prog, uint32_t str, size_t* len);
+
+/* Folded string `str` of the current body (STR_FOLD): the codes the case
+   foldings of the characters read must make, joined. */
+const uint32_t* naraku_regex_jit_fold_str(const nk_program_t* prog, uint32_t str, size_t* len);
+/* Case folding `fold` of the current body for each ASCII character (one
+   code each: a body with a folding that is not is not compiled). */
+void naraku_regex_jit_fold_ascii(const nk_program_t* prog, uint32_t fold, uint32_t out[128]);
 
 /* Results of the prefilter bridge. */
 enum {

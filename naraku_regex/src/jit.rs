@@ -14,8 +14,9 @@
 //! - when its backtrack stack is full.
 //!
 //! Only the instructions of [`naraku_regex_jit_op`] are compiled (the
-//! common core; lookaround, back references, repeats with counters, case
-//! folding and the rest leave a program to naraku), only for an
+//! common core, with literals under `/i` where the subject is ASCII;
+//! lookaround, back references, repeats with counters, case-folded
+//! back references and the rest leave a program to naraku), only for an
 //! ASCII-compatible encoding. Tiny searches retain the inline byte filter;
 //! longer searches first probe a short ASCII prefix (with a few steps
 //! only where the prefilter is one cheap literal), then let naraku's
@@ -702,6 +703,27 @@ impl View {
         out
     }
 
+    /// For each code of folded string `str` (a `STR_FOLD`), the bytes <
+    /// 0x80 that case folding `fold` turns into it: a character < 0x80
+    /// folds to one code, so only one of these reads that code. A
+    /// character >= 0x80 may fold to it too, or to several of the codes
+    /// (`K` U+212A to `k`, `ß` to `ss`): the code leaves those to naraku.
+    fn fold_str(&self, str: u32, fold: u32) -> Vec<Vec<u8>> {
+        let mut ascii = [0u32; 128];
+        let mut len = 0usize;
+        // SAFETY: the program is live, `str` and `fold` are its own, and
+        // the codes live as long as the body, which outlives the compile.
+        let codes = unsafe {
+            naraku_regex_jit_fold_ascii(self.prog, fold, ascii.as_mut_ptr());
+            let p = naraku_regex_jit_fold_str(self.prog, str, &mut len);
+            std::slice::from_raw_parts(p, len)
+        };
+        codes
+            .iter()
+            .map(|&code| (0..128u8).filter(|&b| ascii[b as usize] == code).collect())
+            .collect()
+    }
+
     fn str(&self, str: u32) -> &[u8] {
         let mut len = 0usize;
         // SAFETY: the program is live and `str` is one of its strings; the
@@ -829,6 +851,11 @@ fn filter(view: &View) -> Filter {
             NARAKU_JIT_STR => {
                 let b = view.str(insn.a)[0] as usize;
                 table(&|c| c == b)
+            }
+            NARAKU_JIT_STR_FOLD => {
+                // Any character >= 0x80 may fold to the first code.
+                let first = view.fold_str(insn.a, insn.b).swap_remove(0);
+                table(&|c| (128..256).contains(&c) || c < 128 && first.contains(&(c as u8)))
             }
             NARAKU_JIT_SET => {
                 let high = view.set_high(insn.a);
@@ -1110,6 +1137,7 @@ impl<'a> Gen<'a> {
                 }
             }
             NARAKU_JIT_STR => self.str(insn.a),
+            NARAKU_JIT_STR_FOLD => self.str_fold(insn.a, insn.b),
             NARAKU_JIT_SET => {
                 let table = self.char_table(insn.a);
                 monoasm! { &mut self.jit,
@@ -1304,6 +1332,95 @@ impl<'a> Gen<'a> {
     }
 
     /// A literal: compared eight bytes at a time, then byte by byte.
+    /// `STR_FOLD`: the VM reads characters and compares their case
+    /// foldings with the codes, one code for a character < 0x80. Here
+    /// each code is a byte < 0x80 of the few that fold to it; a byte >=
+    /// 0x80 where a code is due bails, since its character may fold to
+    /// this code or to several (see [`View::fold_str`]).
+    fn str_fold(&mut self, str: u32, fold: u32) {
+        let codes = self.view.fold_str(str, fold);
+        let (fail, bail) = (self.fail.clone(), self.bail.clone());
+        let n = codes.len() as i32;
+        let (short, short_loop, mismatch, done) = (
+            self.jit.label(),
+            self.jit.label(),
+            self.jit.label(),
+            self.jit.label(),
+        );
+        monoasm! { &mut self.jit,
+            movq rax, r9;
+            subq rax, rdx;
+            cmpq rax, (n);
+            jb   short;
+            lea  rsi, [r8 + rdx];
+        }
+        for (k, bytes) in codes.iter().enumerate() {
+            let at = k as i32;
+            monoasm! { &mut self.jit,
+                movzxb rcx, [rsi + (at)];
+            }
+            match bytes[..] {
+                // No byte < 0x80 folds to this code.
+                [] => {
+                    monoasm! { &mut self.jit,
+                        jmp  mismatch;
+                    }
+                    break;
+                }
+                [b] => {
+                    monoasm! { &mut self.jit,
+                        cmpq rcx, (b as i32);
+                        jne  mismatch;
+                    }
+                }
+                // A letter in its two cases: one comparison. The byte
+                // is < 0x80 where it is equal, 0x20 being all that is set.
+                [upper, lower] if upper | 0x20 == lower && upper != lower => {
+                    monoasm! { &mut self.jit,
+                        movq rax, rcx;
+                        orq  rax, 0x20;
+                        cmpq rax, (lower as i32);
+                        jne  mismatch;
+                    }
+                }
+                _ => {
+                    let next = self.jit.label();
+                    for &b in bytes {
+                        monoasm! { &mut self.jit,
+                            cmpq rcx, (b as i32);
+                            je   next;
+                        }
+                    }
+                    monoasm! { &mut self.jit,
+                        jmp  mismatch;
+                    next:
+                    }
+                }
+            }
+        }
+        monoasm! { &mut self.jit,
+            addq rdx, (n);
+            jmp  done;
+        // The byte in `rcx` is not one of a code's.
+        mismatch:
+            cmpq rcx, 0x80;
+            jae  bail;
+            jmp  fail;
+        // Fewer bytes than codes are left: no match if they are all <
+        // 0x80, one code each; a character >= 0x80 may fold to several.
+        short:
+            movq rcx, rdx;
+        short_loop:
+            cmpq rcx, r9;
+            jae  fail;
+            cmpb [r8 + rcx], 0;
+            js   bail;
+            addq rcx, 1;
+            jmp  short_loop;
+        done:
+        }
+    }
+
     fn str(&mut self, str: u32) {
         let bytes = self.view.str(str).to_vec();
         let fail = self.fail.clone();
