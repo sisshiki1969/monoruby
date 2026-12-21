@@ -543,6 +543,10 @@ mark が erubi で 291 → 5）。
   `MONORUBY_REGEXP_JIT_VERIFY=trace` で答えを naraku と照合し、
   直接呼び出しの一致・不一致・bail の初回を標準エラーに出す。
   計測例は `monoruby benchmark/regexp_predicate.rb anchored`。
+  前方探索は `benchmark/regexp_prefilter.rb` と `benchmark/regexp_ws.rb`
+  （偽候補の多い `/\\s+\\d/`）、Ruby を通さないエンジン単体は
+  `cargo run --release -p naraku_regex --example regexp_pfbench`
+  （`benchmark/regexp_pfbench.rs`）で測る。
 
 `match?` 以外（`=~`、`match`、`String#match?` など）にはインライン生成器は無い。
 
