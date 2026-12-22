@@ -1518,6 +1518,54 @@ fn teq_identity_receivers_redefined() {
     );
 }
 
+/// The shapes the inline `===` of an identity receiver leaves to the
+/// call, and the tests whose answer nobody reads: receivers of several
+/// classes behind one membership guard, a splat argument, a block, and
+/// `===` as a statement (a folded answer and an emitted compare alike).
+#[test]
+fn teq_identity_receivers_other_shapes() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            90.times do |i|
+              a = OBJS[i % 3]
+              out << poly(a, a) << poly(a, OBJS[0]) << poly(a, i)
+              out << poly_send(a, a) << poly_send(a, OBJS[1]) << poly_send(a, nil)
+              out << splat([nil]) << splat([i]) << blk(nil) << blk(i)
+              out << unused(i) << unused_poly(i.odd? ? i : nil)
+            end
+            out.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            class P1; end
+            class P2; end
+            class P3; end
+            OBJS = [P1.new, P2.new, P3.new]
+            def poly(a, b) = (a === b)
+            def poly_send(a, b) = a.===(b)
+            def splat(a) = nil.===(*a)
+            def blk(v) = nil.===(v) { 1 }
+            def unused(v)
+              nil.===(1)
+              nil.===(nil)
+              nil.===(v)
+              nil === 1
+              nil === v
+              true === v
+              Integer === 1
+              String === v
+              Comparable === v
+              v.class
+            end
+            def unused_poly(v)
+              nil === v
+              Integer === v
+              v.class
+            end
+        "#,
+    );
+}
+
 /// Redefining `Module#===` itself (globally) must route every class
 /// receiver back through the method, including sites already compiled
 /// with the inline.

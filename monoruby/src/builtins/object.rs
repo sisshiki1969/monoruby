@@ -572,15 +572,13 @@ fn case_eq_gen(
         return false;
     }
     // The receiver's class has to be proven (behind a class-set guard it is
-    // one of several, left to the call).
-    let Some((recv_class, eq_fid)) =
-        recv_class.and_then(|class| Some((class, ctx.funcall_eq(class)?)))
+    // one of several, left to the call), and its `==` has to be identity.
+    let Some((recv_class, eq_fid)) = recv_class
+        .and_then(|class| Some((class, ctx.funcall_eq(class)?)))
+        .filter(|&(_, eq_fid)| store.is_identity_eq(eq_fid))
     else {
         return false;
     };
-    if !store.is_identity_eq(eq_fid) {
-        return false;
-    }
     let CallSiteInfo {
         dst, recv, args, ..
     } = *callsite;
@@ -594,9 +592,7 @@ fn case_eq_gen(
         _ => None,
     };
     if let Some(answer) = decided {
-        if let Some(dst) = dst {
-            state.def_C(dst, Immediate::bool(answer));
-        }
+        state.def_C(dst, Immediate::bool(answer));
     } else if let Some(dst) = ctx.wants_cond_flags(dst) {
         let flags = state.gen_identity_cmp_flags(ir, CmpKind::Eq, dst, recv, args);
         ctx.set_cond_flags(dst, flags);

@@ -975,9 +975,7 @@ impl<'a> JitContext<'a> {
                 && let Some(answer) = crate::ancestry::answer(self.store, class, target.id())
             {
                 self.assume_ancestry(class, target.id(), answer);
-                if let Some(dst) = dst {
-                    state.def_C(dst, Immediate::bool(answer));
-                }
+                state.def_C(dst, Immediate::bool(answer));
                 return Ok(BinaryLowering::Emitted);
             }
             state.load(ir, rhs, GP::Rdi);
