@@ -1176,6 +1176,47 @@ test under emulation.
 
 ---
 
+## Issue and Pull Request Labels
+
+Every issue, **and every pull request that deals with one**, carries the
+label for what it is about. This is mandatory, for every session and every
+thread, and it is done when the issue or the pull request is created — not
+left for a later pass:
+
+| Label           | Put it on an issue / pull request about                                                                        |
+| --------------- | -------------------------------------------------------------------------------------------------------------- |
+| `bug`           | Something that does not work: an abort, a panic, a hang, a wrong dispatch or an internal mix-up                 |
+| `compatibility` | Behaviour or an API that differs from CRuby: a missing method, another result, message or exception class      |
+| `performance`   | Something slower than it should be (JIT, VM, builtins, start-up)                                               |
+
+- The labels are not exclusive. A crash that CRuby does not have is `bug`
+  **and** `compatibility`; a pull request that fixes two issues of different
+  kinds carries both labels.
+- A pull request takes the labels of the issues it fixes (its `Fixes #N`
+  lines). One that fixes a bug, an incompatibility or a slow path for which
+  no issue was filed is labelled by its own content just the same.
+- The other labels (`documentation`, `enhancement`, `ruby-bench`,
+  `rubyspec-stats`, …) keep their meaning and are added next to these where
+  they apply. A pull request that is none of the three — a refactoring, a
+  document, a new feature — needs none of the three.
+- An issue or pull request met along the way that lacks its label gets it
+  then.
+
+With the `gh` CLI (a pull request is an issue as far as labels go, so the
+same endpoint serves both):
+
+```sh
+# when filing an issue
+gh api repos/sisshiki1969/monoruby/issues -f title='…' -f body='…' \
+    -f 'labels[]=bug' -f 'labels[]=compatibility'
+
+# on an issue or a pull request that exists (adds; keeps the labels it has)
+gh api -X POST repos/sisshiki1969/monoruby/issues/<number>/labels \
+    -f 'labels[]=performance'
+```
+
+---
+
 ## Benchmarking
 
 ```sh
