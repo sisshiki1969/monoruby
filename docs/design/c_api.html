@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-a1da8068.js";
+            window.path_to_searchindex_js = "../searchindex-071d3dc7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -471,6 +471,54 @@ rubygems が <code>$LOAD_PATH</code> から読む packager 向けフック）。
 CRuby の gem home に入れると同じ gem の CRuby ビルドと上書きし合う。
 ホストの gem ディレクトリは従来どおり <code>GEM_PATH</code>（<code>Gem.path</code>）に残り、
 default gem の spec（<code>Gem.default_specifications_dir</code>）もホストのまま。</li>
+<li><strong>CRuby 向けのビルド済み gem よりソース版を取る</strong>（#2584）。C 拡張を持つ
+gem は 1 つの版をソース（platform <code>ruby</code>）とプラットフォーム別のビルド
+済み（<code>google-protobuf-4.37.1-x86_64-linux-gnu</code>）の両方で配ることが多く、
+rubygems も Bundler もローカルのプラットフォームに合うビルド済みのほうを
+選ぶ。中の <code>.so</code> は CRuby の ABI 向けで monoruby は読めず、ソースが
+入っていないので §3.24 の建て直しもできない。そこで monoruby では、同じ
+版にソース版があればそちらを選び、層でビルドする。<code>Gem.platforms</code> を
+<code>["ruby"]</code> にする（TruffleRuby の方式）のではなく「両方あるときの優先
+順位」にしてあるのは、ホストが入れたプラットフォーム別の gem を読める
+ままにするため。
+<ul>
+<li><strong>譲るのは Ruby の版に上限があるビルド済みだけ</strong>
+（<code>Gem::Platform.monoruby_bound_to_cruby_abi?</code>）。拡張は CRuby の ABI
+ごとにコンパイルするので、rake-compiler / rb-sys はビルド済み gem に
+<code>required_ruby_version: &gt;= 3.2, &lt; 4.1.dev</code> のような範囲を付ける。
+実行ファイルやライブラリを包むだけの gem（thruster、tailwindcss-ruby、
+sass-embedded、libv8-node、litestream）は上限を付けておらず、その
+ソース版は中身が空か一からのビルドなので、従来どおりプラットフォーム版
+を取る。ffi / nokogiri / prism / sqlite3 は monoruby が拡張の代役を
+持つので、上限があってもビルド済みのまま
+（<code>Gem::Platform::REUSE_AS_BINARY_ON_MONORUBY</code>。環境変数
+<code>MONORUBY_BINARY_GEMS</code> に名前を並べると足せる）。</li>
+<li><strong><code>gem install</code></strong>: <code>Gem::Resolver::InstallerSet#find_all</code> と
+<code>Gem::Resolver#select_local_platforms</code> の結果から、同じ名前・同じ版の
+ソース版がある「譲る」候補を外す
+（<code>stdlib/monoruby_hooks/rubygems_resolver.rb</code>）。前者がコマンドラインで
+名指しした gem、後者が依存 gem の選択に効く。</li>
+<li><strong>インストール済みの gem の順序</strong>: <code>Gem::Specification._resort!</code> は
+同じ版ならプラットフォーム別を先に並べる。monoruby の gem home に
+ソース版、ホストにビルド済みがあるとビルド済みが activate されて
+しまうので、ここでもソース版を前に出す。</li>
+<li><strong>Bundler</strong>: リゾルバには手を入れない。lockfile は CRuby が作るものと
+同じで、<code>ruby</code> プラットフォームを含んでいれば全ての変種が載る。その
+中からの選択（<code>MatchPlatform.select_best_local_platform_match</code>、先頭の
+「missing でないもの」がインストール / activate される）でソース版を
+前に出す（<code>monoruby_hooks/bundler_match_platform.rb</code>）。ホストの
+<code>bundle install</code> が入れた束はビルド済みだけが入っているので
+<code>Bundler.setup</code> は従来どおりそれを使う。一方 monoruby の
+<code>bundle install</code> は、ビルド済みがソース版の代わりに入っている束を
+「未完了」とみなし（<code>Definition#missing_specs?</code>、
+<code>monoruby_hooks/bundler_definition.rb</code>）、ソース版を monoruby の gem
+home に入れてビルドする。lockfile は書き換わらない。</li>
+<li>lockfile の <code>PLATFORMS</code> に <code>ruby</code> が無く、ビルド済みの変種しか載って
+いない場合は選びようがないので従来どおり（<code>bundle lock --add-platform ruby</code> で載る）。</li>
+<li><code>tests/gem_source_variant.rs</code>（リモートは代役、gem は fixture で
+オフライン）。</li>
+</ul>
+</li>
 <li><strong><code>require</code> の gem フォールバック</strong>: monoruby の <code>require</code> はホストの
 gem の <code>lib/</code> をプローブ結果から知っているが、monoruby 自身の gem home
 に入った gem は知らない。<code>$LOAD_PATH</code> にもそこにも無いときに
@@ -1084,6 +1132,19 @@ tinygql は 1 回の実行で StringScanner を約 980 万回呼ぶ。</li>
 </ol>
 <p>1 は直し（下記）、2 は層では消せないので <strong>strscan だけ Ruby 実装に戻した</strong>。
 stringio / zlib は C 拡張のまま。</p>
+<p>同じ理由で <strong>racc のパーサランタイムも Ruby 側を使う</strong>。racc gem の
+<code>racc/parser.rb</code> は C 拡張 <code>racc/cparse</code> を <code>require</code> し、LoadError なら
+同じ表駆動ループの Ruby 版（<code>_racc_do_parse_rb</code>）に落ちる。拡張はトークン
+ごとに <code>next_token</code>、還元ごとにアクションメソッドを Ruby へ呼び返すので、
+時間の大半が層の往復になる。<code>stdlib/racc/cparse.rb</code> がその LoadError を
+上げる（<code>require "racc/cparse"</code> で gem の <code>cparse.so</code> より先に見つかる。
+monoruby が <code>gem install racc</code> でビルドした <code>cparse.so</code> があっても
+こちらが勝つ: <code>Globals::built_override_of_stand_in</code>）。parser gem
+（<code>Parser::Ruby33</code>）で 2,463 行のファイルを解析する時間は、拡張で
+最小 90〜93 ms、Ruby ランタイムで 38〜43 ms（CRuby 4.0.9 + YJIT + 拡張は
+55〜66 ms）。プログラムが racc を読む前に自分で
+<code>Racc_No_Extensions = false</code> と置いた場合だけ拡張を読む
+（<code>tests/racc_runtime.rs</code>、<code>bin/test-gems</code> の 4）。</p>
 <ul>
 <li><strong>strscan</strong>: <code>stdlib/strscan.rb</code> は #1800 前の実装（照合はバイト位置の
 suffix に対する <code>String#__strscan_match</code> 1 回、MatchData を作らず <code>$~</code>
