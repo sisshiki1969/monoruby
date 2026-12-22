@@ -767,6 +767,82 @@ fn const_version_nested_block_root_heals() {
     );
 }
 
+///
+/// A *loop* compiled inside a block is a unit of its own, and its
+/// constant-version miss takes the loop's recompile entry, not the block's
+/// salvage-only one (#2656; the heal itself is pinned by the miss counter in
+/// `codegen::compiler::tests`). `scan_under` is called too few times for
+/// the block or the method to be compiled whole, so the loop unit is all
+/// there is. Here the folded constant really changes, so the salvage must
+/// fail and the loop be recompiled, on a block frame, with the new value;
+/// then an unrelated constant moves the version again.
+///
+#[test]
+fn const_version_loop_in_block_recompiles() {
+    run_test_once(
+        r##"
+        LOOP_LIMIT = 10
+        def scan_under(items)
+          r = 0
+          items.each do |item|
+            i = 0
+            while i < item.size
+              r += 1 if item[i] < LOOP_LIMIT
+              i += 1
+            end
+          end
+          r
+        end
+        item = Array.new(600) { |i| i % 40 }
+        res = [scan_under([item])]
+        Object.send(:remove_const, :LOOP_LIMIT)
+        LOOP_LIMIT = 20
+        3.times { res << scan_under([item]) }
+        LOOP_UNRELATED = 1
+        3.times { res << scan_under([item]) }
+        Class.new { include Comparable }
+        3.times { res << scan_under([item]) }
+        res
+        "##,
+    );
+}
+
+///
+/// The same with the loop two blocks deep, so the loop's recompile entry
+/// runs on a frame whose `self` and locals come through an outer block.
+///
+#[test]
+fn const_version_loop_in_nested_block_recompiles() {
+    run_test_once(
+        r##"
+        NESTED_STEP = 2
+        def scan_nested(rows)
+          out = []
+          rows.each do |row|
+            [1, 3].each do |k|
+              i = 0
+              s = 0
+              while i < row.size
+                s += row[i] * k * NESTED_STEP
+                i += 1
+              end
+              out << s
+            end
+          end
+          out
+        end
+        row = Array.new(400) { |i| i % 7 }
+        res = [scan_nested([row])]
+        Class.new { include Comparable }
+        res << scan_nested([row])
+        Object.send(:remove_const, :NESTED_STEP)
+        NESTED_STEP = 5
+        2.times { res << scan_nested([row]) }
+        res
+        "##,
+    );
+}
+
 #[test]
 fn version_guard_restamp_survives_repeated_defs() {
     // Every 7th iteration defines a fresh (unrelated) method, bumping the

@@ -368,7 +368,10 @@ pub(in crate::codegen) enum ConstMiss {
     Recompile(Option<BytecodePtr>),
     /// Re-validate the folds and re-stamp the version word, and stop there.
     ///
-    /// For block-style roots, whose whole-method recompile entry would
+    /// For the whole unit of a block-style root (a loop unit in a block
+    /// takes `Recompile(Some(pc))` like any other loop: the salvage-only
+    /// entry asks for the whole unit of the frame's function, which is not
+    /// the unit that missed, #2656), whose whole-method recompile entry would
     /// rebuild the wrong frame shape — which is why they took a bare deopt
     /// before, and so never healed. Salvage touches no frame: it reads the
     /// unit's recorded folds, compares them against the live constants, and
