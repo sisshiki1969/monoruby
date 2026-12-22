@@ -264,6 +264,7 @@ mod rbconfig;
 mod receiver_eval_order;
 mod recompile_budget;
 mod redefine;
+mod redo_side_exit;
 mod refinement_funcall;
 mod refinement_inline;
 mod regexp_ascii_engine;

@@ -44,7 +44,11 @@ impl<'a> BytecodeGen<'a> {
             };
             let loop_start = self.new_label();
             let loop_exit = self.new_label();
-            self.loop_push(break_dest, next_dest, loop_start, ret);
+            // `redo` restarts the body with the loop variable as the body
+            // left it (CRuby: the block's parameter is not bound again), so
+            // its target is behind the copy of the counter into it.
+            let body_start = self.new_label();
+            self.loop_push(break_dest, next_dest, body_start, ret);
 
             // +------+
             // | iter | (when use_value)
@@ -93,6 +97,7 @@ impl<'a> BytecodeGen<'a> {
             self.emit_condbr(dst, loop_exit, true, true);
 
             self.store_counter(counter, tmp, loc);
+            self.apply_label(body_start);
             self.gen_expr(*body.body, UseMode2::NotUse)?;
             self.apply_label(next_dest);
 
@@ -159,9 +164,10 @@ impl<'a> BytecodeGen<'a> {
         };
         // `next` re-checks the condition (→ `loop_start`); `redo` restarts the
         // body without re-evaluating it (→ `body_start`, after the condition).
-        // `redo` is emitted as a `Redo` op — a `goto` routed through the error
-        // path that the JIT treats as a bail — not a plain back-edge branch, so
-        // the JIT never sees a second back-edge into the loop body.
+        // `redo` is emitted as a `Redo` op, not a plain back-edge branch: the
+        // interpreter runs it as a `goto` routed through the error path and
+        // compiled code leaves through a side exit there, so the JIT never
+        // sees a second back-edge into the loop body.
         self.loop_push(loop_exit, loop_start, body_start, ret);
         let loc = body.loc;
         self.apply_loop_head(loop_start, loc);
