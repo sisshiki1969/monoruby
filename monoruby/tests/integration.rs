@@ -169,6 +169,7 @@ mod helper_call_site_line;
 mod hidden_ivars;
 mod hidden_state;
 mod initgroups_argf_lineno_hash_recursion_kwsplat;
+mod inject_protected_method;
 mod inspect_dispatch;
 mod install_root;
 mod integer_64bit;
