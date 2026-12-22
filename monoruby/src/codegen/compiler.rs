@@ -98,6 +98,9 @@ impl Codegen {
     ///
     /// Generate code for recompilation of the loop / method.
     ///
+    /// The stub itself is two instructions: the request goes to the shared
+    /// `JitModule::recompile_thunk` in rax (see [`RecompileRequest`]).
+    ///
     /// ### in
     /// - r12: &mut Globals
     /// - r14: Lfp
@@ -114,40 +117,21 @@ impl Codegen {
         with_recovery: Option<(DestLabel, DestLabel)>,
     ) {
         self.jit.bind_label(label);
-        monoasm!( &mut self.jit,
-            movq rdi, r12;
-            movq rsi, r14;
-        );
         if let Some(pc) = position {
-            self.jit.save_registers();
-            monoasm!( &mut self.jit,
-                movq rdx, (pc.as_ptr());
-                movl rcx, (reason as u32);
-                movq rax, (jit_recompile_loop);
-                call rax;
-            );
-            self.jit.restore_registers();
+            self.call_recompile_thunk(RecompileRequest::recompile_loop(pc, reason));
         } else if let Some((recover, unit_word)) = with_recovery {
-            self.save_registers();
-            monoasm!( &mut self.jit,
-                movl rdx, (reason as u32);
-                lea  rcx, [rip + unit_word];
-                movq rax, (jit_recompile_method_with_recovery);
-                call rax;
-            );
-            self.restore_registers();
+            // The unit's own version word, so that a frame of a unit a
+            // recompile has replaced is not resumed in place (#2520).
+            let unit_word = self.jit.get_label_address(&unit_word).as_ptr() as u64;
+            self.call_recompile_thunk(RecompileRequest::recompile_method_with_recovery(
+                unit_word, reason,
+            ));
             monoasm!( &mut self.jit,
                 testq rax, rax;
                 jnz recover;
             );
         } else {
-            self.save_registers();
-            monoasm!( &mut self.jit,
-                movl rdx, (reason as u32);
-                movq rax, (jit_recompile_method);
-                call rax;
-            );
-            self.restore_registers();
+            self.call_recompile_thunk(RecompileRequest::recompile_method(reason));
         }
     }
 
@@ -174,16 +158,7 @@ impl Codegen {
     #[cfg(target_arch = "x86_64")]
     pub(super) fn gen_salvage_const(&mut self, label: DestLabel) {
         self.jit.bind_label(label);
-        monoasm!( &mut self.jit,
-            movq rdi, r12;
-            movq rsi, r14;
-        );
-        self.save_registers();
-        monoasm!( &mut self.jit,
-            movq rax, (jit_salvage_const);
-            call rax;
-        );
-        self.restore_registers();
+        self.call_recompile_thunk(RecompileRequest::salvage_const());
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -194,15 +169,29 @@ impl Codegen {
         reason: RecompileReason,
     ) {
         self.jit.bind_label(label);
-        self.jit.save_registers();
+        self.call_recompile_thunk(RecompileRequest::recompile_specialized(idx, reason));
+    }
+
+    ///
+    /// Hand *req* to the shared recompile thunk.
+    ///
+    /// Every recompile / salvage point of a compiled unit ends up here, and
+    /// a unit has about a dozen of them. Each used to carry its own copy of
+    /// the register save and restore around the call (44 instructions, some
+    /// 400 bytes): more than half of the bytes of a small unit, and a sixth
+    /// of the time it took to compile one.
+    ///
+    /// ### destroy
+    /// - rax (the entry's answer; meaningful for
+    ///   `RecompileRequest::recompile_method_with_recovery` only)
+    ///
+    #[cfg(target_arch = "x86_64")]
+    fn call_recompile_thunk(&mut self, req: RecompileRequest) {
+        let thunk = self.jit.recompile_thunk.clone();
         monoasm!( &mut self.jit,
-            movq rdi, r12;
-            movq rsi, (idx);
-            movl rdx, (reason as u32);
-            movq rax, (jit_recompile_specialized);
-            call rax;
+            movq rax, (req.0);
+            call thunk;
         );
-        self.jit.restore_registers();
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1434,6 +1423,113 @@ extern "C" fn jit_recompile_loop(
     contain_compile_panic("recompile_loop", || {
         compile_loop(globals, lfp, pc, Some(reason))
     });
+}
+
+///
+/// What a recompile / salvage point of compiled code asks of the shared
+/// thunk (`JitModule::recompile_thunk`), packed into the one register the
+/// thunk takes: at such a point only rax is known to be free, and the thunk
+/// saves everything else before it touches it.
+///
+/// - bits 0..8: which entry (`Self::LOOP` …)
+/// - bits 8..16: the `RecompileReason`
+/// - bits 16..64: the entry's own operand: the loop's pc, the address of the
+///   unit's version word, or the index of the specialized body. The first
+///   two are user-space addresses (47 bits).
+///
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(in crate::codegen) struct RecompileRequest(pub(in crate::codegen) u64);
+
+#[cfg(target_arch = "x86_64")]
+impl RecompileRequest {
+    const LOOP: u64 = 0;
+    const METHOD: u64 = 1;
+    const METHOD_WITH_RECOVERY: u64 = 2;
+    const SPECIALIZED: u64 = 3;
+    const SALVAGE_CONST: u64 = 4;
+
+    fn new(kind: u64, reason: RecompileReason, operand: u64) -> Self {
+        assert!(operand < (1 << 48));
+        assert!((reason as u32) < (1 << 8));
+        Self(kind | ((reason as u64) << 8) | (operand << 16))
+    }
+
+    fn recompile_loop(pc: BytecodePtr, reason: RecompileReason) -> Self {
+        Self::new(Self::LOOP, reason, pc.as_ptr() as u64)
+    }
+
+    fn recompile_method(reason: RecompileReason) -> Self {
+        Self::new(Self::METHOD, reason, 0)
+    }
+
+    fn recompile_method_with_recovery(unit_word: u64, reason: RecompileReason) -> Self {
+        Self::new(Self::METHOD_WITH_RECOVERY, reason, unit_word)
+    }
+
+    fn recompile_specialized(idx: usize, reason: RecompileReason) -> Self {
+        Self::new(Self::SPECIALIZED, reason, idx as u64)
+    }
+
+    fn salvage_const() -> Self {
+        Self::new(
+            Self::SALVAGE_CONST,
+            RecompileReason::ConstVersionGuardFailed,
+            0,
+        )
+    }
+
+    fn reason(self) -> RecompileReason {
+        // SAFETY: the byte was written by `Self::new` from a
+        // `RecompileReason`, and the request reaches the thunk as an
+        // immediate of the stub that built it.
+        unsafe { std::mem::transmute::<u32, RecompileReason>((self.0 >> 8) as u8 as u32) }
+    }
+
+    fn operand(self) -> u64 {
+        self.0 >> 16
+    }
+}
+
+///
+/// The Rust half of the shared recompile thunk: run the entry *req* names.
+///
+/// Answers `jit_recompile_method_with_recovery`'s verdict for that entry and
+/// 0 for the others, which have none.
+///
+#[cfg(target_arch = "x86_64")]
+pub(in crate::codegen) extern "C" fn jit_recompile_request(
+    globals: &mut Globals,
+    lfp: Lfp,
+    req: RecompileRequest,
+) -> u64 {
+    let reason = req.reason();
+    match req.0 & 0xff {
+        RecompileRequest::LOOP => {
+            // SAFETY: the operand is the `BytecodePtr`
+            // `RecompileRequest::recompile_loop` packed.
+            let pc = unsafe { BytecodePtr::from_raw(req.operand() as *mut _) }.unwrap();
+            jit_recompile_loop(globals, lfp, pc, reason);
+            0
+        }
+        RecompileRequest::METHOD => {
+            jit_recompile_method(globals, lfp, reason);
+            0
+        }
+        RecompileRequest::METHOD_WITH_RECOVERY => {
+            jit_recompile_method_with_recovery(globals, lfp, reason, req.operand())
+        }
+        RecompileRequest::SPECIALIZED => {
+            jit_recompile_specialized(globals, req.operand() as usize, reason);
+            0
+        }
+        RecompileRequest::SALVAGE_CONST => {
+            jit_salvage_const(globals, lfp);
+            0
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// ④: before recompiling a loop body whose class-version guard failed,

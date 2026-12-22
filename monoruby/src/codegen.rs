@@ -563,6 +563,26 @@ pub struct JitModule {
     ///
     ivar_ty_observe: DestLabel,
     ///
+    /// Shared out-of-line half of every recompile / salvage point of
+    /// compiled code: saves the caller-save registers, hands the request to
+    /// `compiler::jit_recompile_request` and restores them. A unit has about
+    /// a dozen such points; inline, the save and restore were more than half
+    /// of a small unit's bytes.
+    ///
+    /// #### in
+    /// - rax: the request (`compiler::RecompileRequest`)
+    /// - r12: &mut Globals
+    /// - r14: Lfp
+    ///
+    /// #### out
+    /// - rax: the entry's answer (0 where it has none)
+    ///
+    /// #### destroy
+    /// - nothing else
+    ///
+    #[cfg(target_arch = "x86_64")]
+    recompile_thunk: DestLabel,
+    ///
     /// Raise StackOverFlow error.
     ///
     /// #### in
