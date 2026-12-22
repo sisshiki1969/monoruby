@@ -7544,7 +7544,7 @@ fn respond_to_answer(
         )
         .and_then(|e| e.func_id());
     ctx.assume_resolution(class, IdentId::RESPOND_TO_MISSING_, fid);
-    let iseq = store[fid?].is_iseq()?;
+    let iseq = store[ctx.ready(fid?)?].is_iseq()?;
     if let ISeqHint::ConstReturn(v) = store[iseq].hint {
         Some(v.as_bool())
     } else {

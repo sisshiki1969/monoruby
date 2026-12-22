@@ -1266,6 +1266,15 @@ pub struct Codegen {
     /// `:c_return` are traced (`Globals::set_native_trace`), made the
     /// first time it is needed.
     native_trace_stub: Option<CodePtr>,
+    /// The entry of every method whose body is not compiled yet
+    /// ([`Self::lazy_entry`]), made the first time it is needed.
+    lazy_entry: Option<(DestLabel, CodePtr)>,
+    /// The lazy callees the JIT front end met in the compile it has just
+    /// abandoned for them (`JitContext::ready`): `Codegen::compile`
+    /// compiles them and starts again.
+    pub(crate) lazy_callees: Vec<FuncId>,
+    /// How many times a compilation started again for them.
+    pub(crate) lazy_restarts: usize,
     /// While C calls are traced, `bop_flags` has every bit set: this is
     /// the word it goes back to, with what was redefined meanwhile.
     traced_bop_flags: Option<u64>,
@@ -1624,6 +1633,29 @@ impl Codegen {
     }
 
     ///
+    ///
+    /// The entry of a method that was defined from its parameters alone
+    /// (`LazyBody`): one stub for all of them, since the frame it is
+    /// entered with names the method.
+    ///
+    /// A caller has laid the frame out from the header's `FuncData` —
+    /// arguments bound, pc register empty — and jumped here. The stub has
+    /// the body compiled (`runtime::lazy_compile_entry`), takes the pc
+    /// and the entry the compile gave the method, and goes on there as if
+    /// the caller had. Every later caller reads those from the `FuncData`
+    /// itself and never comes here. `doc/lazy_compile.md`.
+    ///
+    pub(crate) fn lazy_entry(&mut self) -> (DestLabel, CodePtr) {
+        if let Some(entry) = &self.lazy_entry {
+            return entry.clone();
+        }
+        let label = self.gen_lazy_entry();
+        self.jit.finalize();
+        let codeptr = self.jit.get_label_address(&label);
+        self.lazy_entry = Some((label.clone(), codeptr));
+        (label, codeptr)
+    }
+
     /// The traced stub of `:c_call` / `:c_return` (`gen_native_trace_stub`).
     ///
     pub(crate) fn native_trace_stub(&mut self) -> CodePtr {
@@ -1796,6 +1828,9 @@ impl Codegen {
             bop_eviction_pending: false,
             trace_handlers: None,
             native_trace_stub: None,
+            lazy_entry: None,
+            lazy_callees: vec![],
+            lazy_restarts: 0,
             traced_bop_flags: None,
             #[cfg(any(feature = "jit-log", feature = "jit-debug"))]
             jit_compile_time: std::time::Duration::default(),

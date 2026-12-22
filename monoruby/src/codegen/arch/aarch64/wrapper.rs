@@ -347,6 +347,41 @@ impl Codegen {
     }
 
     ///
+    /// The stub of [`Codegen::lazy_entry`].
+    ///
+    /// ### in
+    /// - x22 (`LFP`): the method's frame, laid out by the caller
+    ///
+    /// The caller's frame data below `sp` is stepped over as the JIT
+    /// trigger of `gen_wrapper` does. An error of the compile is the
+    /// method's own: zero in `x0`, with the frame still the caller's to
+    /// pop.
+    ///
+    pub(in crate::codegen) fn gen_lazy_entry(&mut self) -> DestLabel {
+        let entry = self.jit.label();
+        let raise = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+        entry:
+            mov x0, x(EXEC.0);
+            mov x1, x(GLOBALS.0);
+            mov x2, x(LFP.0);
+            str x30, [sp, #-16]!;    // save LR
+            sub sp, sp, #(4080);
+            mov x9, (runtime::lazy_compile_entry as *const () as u64);
+            blr x9;
+            add sp, sp, #(4080);
+            ldr x30, [sp], #16;      // restore LR
+            cbz x0, raise;
+            ldr x(PC.0), [x0, #(FUNCDATA_PC as u32)];
+            ldr x10, [x0, #(FUNCDATA_CODEPTR as u32)];
+            br x10;
+        raise:
+            ret;                     // x0 == 0: the error is set
+        );
+        entry
+    }
+
+    ///
     /// The traced stub of `:c_call` / `:c_return` (x86
     /// `gen_native_trace_stub`): `tracepoint::native_enter`, the method's
     /// own entry it answers (0: a hook raised) with the call-site pc back

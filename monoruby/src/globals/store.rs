@@ -205,6 +205,9 @@ pub struct Store {
     /// compilation, before the compiled code runs. The `bool` marks
     /// verbose-level warnings, printed only when `$VERBOSE` is `true`.
     pub(crate) compile_warnings: Vec<(String, bool)>,
+    /// Which `def`s are compiled on their method's first call
+    /// ([`LazyBody`], [`LazyScope`]).
+    pub(crate) lazy_scope: LazyScope,
     /// Intern pool for frozen string literals emitted under a
     /// `# frozen_string_literal: true` file. Keyed by `(bytes, encoding)`
     /// so literals with identical content share one shared, frozen object
@@ -535,6 +538,7 @@ impl Store {
             inline_info: InlineTable::default(),
             method_cache: RefCell::new(GlobalMethodCache::default()),
             compile_warnings: vec![],
+            lazy_scope: LazyScope::from_env(),
             frozen_str_pool: HashMap::default(),
             refinements: RefinementTable::new(),
             main_script_fid: None,
@@ -1263,7 +1267,7 @@ impl Store {
 /// bootstrap tree — the core methods monoruby implements in Ruby but
 /// CRuby implements in C. Their frames stand in for C frames
 /// (see `Meta::set_internal_builtin`).
-fn is_internal_source(source: &SourceInfoRef) -> bool {
+pub(crate) fn is_internal_source(source: &SourceInfoRef) -> bool {
     is_builtins_path(&source.path)
 }
 
@@ -1460,6 +1464,40 @@ impl Store {
         }
         self.functions.info.push(info);
         Ok((func_id, compile_info))
+    }
+
+    ///
+    /// Define a method from its parameters alone, to be compiled on its
+    /// first call — see [`LazyBody`]. *compile_info* is the parameters
+    /// over an empty body.
+    ///
+    pub(crate) fn new_lazy_method(
+        &mut self,
+        name: Option<IdentId>,
+        compile_info: CompileInfo,
+        loc: Loc,
+        sourceinfo: SourceInfoRef,
+        lazy: LazyBody,
+    ) -> Result<FuncId> {
+        let (func_id, compile_info) =
+            self.new_iseq_method(name, compile_info, loc, sourceinfo, false)?;
+        // What a caller binds before the method is entered: `self` and
+        // the parameter slots. The frame reservation callers make around
+        // the argument binder (`FuncData::ofs`) is derived from it; the
+        // compile sets the real register count.
+        let header_regs = 1 + compile_info.params.total_args();
+        self[func_id].set_header_reg_num(u16::try_from(header_regs).unwrap());
+        let iseq = self[func_id].as_iseq();
+        self[iseq].lazy = Some(std::rc::Rc::new(lazy));
+        Ok(func_id)
+    }
+
+    /// Whether *func_id* is a method whose body is not compiled yet — see
+    /// [`LazyBody`].
+    pub(crate) fn is_lazy(&self, func_id: FuncId) -> bool {
+        self[func_id]
+            .is_iseq()
+            .is_some_and(|iseq| self[iseq].is_lazy())
     }
 
     pub(crate) fn new_block(

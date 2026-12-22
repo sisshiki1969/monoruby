@@ -329,7 +329,10 @@ parser/ + ast/        (monoruby AST; a `def` body is *not* lowered here —
     │                   prism's own node, so the file's method bodies never
     ▼                   exist as monoruby AST all at once)
 bytecodegen           (register-based bytecode; lowers each deferred body at
-    │                   its definition, compiles it, and drops it)
+    │                   its definition, compiles it, and drops it — except a
+    │                   method of `builtins/*.rb`, which is defined from its
+    │                   parameters and compiled by its first call:
+    │                   `doc/lazy_compile.md`)
     │
     ▼
 Executor (VM)         (interpreted execution)
@@ -720,6 +723,24 @@ reproducible build. It performs two jobs:
      C API layer's keys, applied in one batch). `startup.rb` itself must
      not name `RbConfig`: the gem-prelude tail of `$LOAD_PATH` is derived
      there from the same inputs without it.
+     **The methods of these files are compiled by their first call**
+     (`doc/lazy_compile.md`): a `def` there registers the method from its
+     parameters (`Store::new_lazy_method`, the body kept as prism's node
+     in `ISeqInfo::lazy`), and the body is compiled when a call site's
+     cache first resolves to it (`runtime::find_method`), when anything
+     else enters it (the stub `Codegen::lazy_entry`, which is such a
+     method's entry), or when the JIT resolves a call to it
+     (`JitContext::ready`: the compilation is thrown away, the body
+     compiled, and the JIT runs again). A start enters ~60 of ~930, which
+     halves `monoruby -e ''` (157 M → 79 M instructions). Code that looks
+     at a *callee* it has not called — its bytecode, `ISeqInfo::hint`,
+     `uses_block` — must ask `Store::is_lazy` or come through one of
+     those three; a trivial body (the ones with a hint) is compiled at
+     its `def` for that reason. `MONORUBY_LAZY_COMPILE=off` compiles
+     everything at the `def` and `=all` makes every file's methods lazy
+     (a test mode for the machinery: `MONORUBY_LAZY_COMPILE=all cargo
+     test`); the lib test `every_lazy_builtin_compiles` is what notices
+     a body of the core that does not compile.
    - `monoruby/stdlib/` and `monoruby/gem/` → `<root>/lib/` **and**
      `<root>/stub/` — monoruby's own host-independent replacements for
      C-extension-backed libraries, laid down last so they win name clashes;

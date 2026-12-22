@@ -1052,15 +1052,18 @@ impl<'a> BytecodeGen<'a> {
             }
             NodeKind::MethodDef(name, deref!(deferred)) => {
                 let name = self.ident(&name);
-                let block = self.lower_def_body(&deferred)?;
-                self.gen_method_def(name, block, use_mode, loc)?;
+                let func_id = self.def_method(name, deferred, loc)?;
+                self.emit(BytecodeInst::MethodDef { name, func_id }, loc);
+                self.gen_symbol(name, use_mode)?;
                 return Ok(());
             }
             NodeKind::SingletonMethodDef(deref!(obj), name, deref!(deferred)) => {
                 self.gen_expr(obj, UseMode2::Push)?;
                 let name = self.ident(&name);
-                let block = self.lower_def_body(&deferred)?;
-                self.gen_singleton_method_def(name, block, use_mode, loc)?;
+                let func_id = self.def_method(name, deferred, loc)?;
+                let obj = self.pop().into();
+                self.emit(BytecodeInst::SingletonMethodDef { obj, name, func_id }, loc);
+                self.gen_symbol(name, use_mode)?;
                 return Ok(());
             }
             NodeKind::ClassDef {
@@ -2483,42 +2486,13 @@ impl<'a> BytecodeGen<'a> {
     /// once: the body is built here, turned into bytecode, and dropped
     /// before the next `def` is reached.
     ///
-    fn lower_def_body(&mut self, deferred: &DeferredDef) -> Result<BlockInfo> {
+    pub(super) fn lower_def_body(&mut self, deferred: &DeferredDef) -> Result<BlockInfo> {
         let (info, warnings) = crate::parser::lower_deferred_def(deferred)?;
         // Same destination as the parse's own warnings; they are raised
         // later than they used to be, but still before anything the
         // compiled unit runs.
         self.store.compile_warnings.extend(warnings);
         Ok(info)
-    }
-
-    fn gen_method_def(
-        &mut self,
-        name: IdentId,
-        block: BlockInfo,
-        use_mode: UseMode2,
-        loc: Loc,
-    ) -> Result<()> {
-        let compile_info = Store::handle_args(block, vec![], self.source_encoding())?;
-        let func_id = self.add_method(Some(name), compile_info, loc)?;
-        self.emit(BytecodeInst::MethodDef { name, func_id }, loc);
-        self.gen_symbol(name, use_mode)?;
-        Ok(())
-    }
-
-    fn gen_singleton_method_def(
-        &mut self,
-        name: IdentId,
-        block: BlockInfo,
-        use_mode: UseMode2,
-        loc: Loc,
-    ) -> Result<()> {
-        let compile_info = Store::handle_args(block, vec![], self.source_encoding())?;
-        let func_id = self.add_method(Some(name), compile_info, loc)?;
-        let obj = self.pop().into();
-        self.emit(BytecodeInst::SingletonMethodDef { obj, name, func_id }, loc);
-        self.gen_symbol(name, use_mode)?;
-        Ok(())
     }
 
     ///

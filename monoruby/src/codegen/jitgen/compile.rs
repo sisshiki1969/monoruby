@@ -2435,7 +2435,7 @@ impl<'a> JitContext<'a> {
         if self.in_internal_builtin()
             && let Some(fid) = self.store.basic_op_armed_func(class_id.id(), name)
         {
-            return Some((fid, Visibility::Public));
+            return Some((self.ready(fid)?, Visibility::Public));
         }
         self.jit_check_method(class_id, name)
     }
@@ -2456,11 +2456,13 @@ impl<'a> JitContext<'a> {
         if self.in_internal_builtin()
             && let Some(fid) = self.store.basic_op_armed_func(class.id(), name)
         {
-            return Some(fid);
+            return self.ready(fid);
         }
-        self.store
+        let func_id = self
+            .store
             .lookup_method(class.id(), name, RefinementSetId::EMPTY, self.class_version())?
-            .func_id()
+            .func_id()?;
+        self.ready(func_id)
     }
 
     ///
@@ -2521,6 +2523,26 @@ impl<'a> JitContext<'a> {
         true
     }
 
+    ///
+    /// *func_id* as a call target this compilation may look into — `None`
+    /// for a method whose body is not compiled yet (`LazyBody`).
+    ///
+    /// Such a method is a header: no bytecode to inline, no hint, a pc
+    /// and an entry that are the shared stub's. Nothing of the front end
+    /// has to know: every resolution of a callee comes through here, the
+    /// lazy one is reported as unresolved and noted, and
+    /// `Codegen::compile` throws the compilation away, has the noted
+    /// bodies compiled and compiles again. (A call site's own cache never
+    /// names one: `runtime::find_method`.)
+    ///
+    pub(crate) fn ready(&self, func_id: FuncId) -> Option<FuncId> {
+        if self.store.is_lazy(func_id) {
+            self.lazy_callees.borrow_mut().push(func_id);
+            return None;
+        }
+        Some(func_id)
+    }
+
     fn jit_check_method(
         &self,
         class_id: CachedClass,
@@ -2547,7 +2569,7 @@ impl<'a> JitContext<'a> {
             )?
         };
         let func_id = self.store.site_target(name, refinements, entry.func_id()?);
-        Some((func_id, entry.visibility()))
+        Some((self.ready(func_id)?, entry.visibility()))
     }
 
     ///
@@ -2623,7 +2645,8 @@ impl<'a> JitContext<'a> {
         let mother = self.iseq().mother().0;
         let mother_fid = self.store[mother].func_id();
         let func_name = self.store[mother_fid].name().unwrap();
-        self.store.check_super(recv_class.id(), mother_fid, func_name)
+        let func_id = self.store.check_super(recv_class.id(), mother_fid, func_name)?;
+        self.ready(func_id)
     }
 }
 

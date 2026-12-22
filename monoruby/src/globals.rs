@@ -2556,22 +2556,36 @@ impl Globals {
     ///  - (old rbp) is to be set by callee.
     ///
     pub(crate) fn gen_wrapper(&mut self, func_id: FuncId) {
-        CODEGEN.with(|codegen| {
-            let mut codegen = codegen.borrow_mut();
-            #[cfg(feature = "perf")]
-            let pair = codegen.get_address_pair();
-            let entry = codegen.gen_wrapper(self, func_id);
-            let codeptr = codegen.jit.get_label_address(&entry);
+        CODEGEN.with(|codegen| self.gen_wrapper_with(&mut codegen.borrow_mut(), func_id));
+    }
+
+    ///
+    /// [`Self::gen_wrapper`] for a caller that holds the code generator.
+    ///
+    /// A method whose body is not compiled yet (`Store::is_lazy`) has no
+    /// wrapper of its own: its entry is the stub they all share
+    /// (`Codegen::lazy_entry`), until the compile of the body comes back
+    /// here for the real one.
+    ///
+    pub(crate) fn gen_wrapper_with(&mut self, codegen: &mut Codegen, func_id: FuncId) {
+        if self.store.is_lazy(func_id) {
+            let (entry, codeptr) = codegen.lazy_entry();
             self.store[func_id].set_entry(entry, codeptr);
-            // Defined while C calls are traced: entered through the
-            // traced stub as well.
-            self.store.trace_native(func_id);
-            #[cfg(feature = "perf")]
-            {
-                let info = codegen.get_wrapper_info(pair);
-                self.store[func_id].set_wrapper_info(info);
-            }
-        });
+            return;
+        }
+        #[cfg(feature = "perf")]
+        let pair = codegen.get_address_pair();
+        let entry = codegen.gen_wrapper(self, func_id);
+        let codeptr = codegen.jit.get_label_address(&entry);
+        self.store[func_id].set_entry(entry, codeptr);
+        // Defined while C calls are traced: entered through the
+        // traced stub as well.
+        self.store.trace_native(func_id);
+        #[cfg(feature = "perf")]
+        {
+            let info = codegen.get_wrapper_info(pair);
+            self.store[func_id].set_wrapper_info(info);
+        }
     }
 
     ///

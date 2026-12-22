@@ -24,6 +24,7 @@ Two things to know before reading:
 | Document | Lang | Kind | Answers |
 |---|---|---|---|
 | [`stack_frame.md`](stack_frame.md) | EN | reference | What a local frame looks like in memory: LFP / CFP offsets, where `self`, the block and the registers sit. |
+| [`lazy_compile.md`](lazy_compile.md) | EN | reference | Methods of `builtins/*.rb` are defined from their parameters and compiled by their first call: what such a method is before that, the three things that compile it (a call site's cache miss, the shared entry stub, the JIT starting again), and which `def`s are left out. |
 | [`hidden_ivars.md`](hidden_ivars.md) | EN | reference | Hidden (`/`-named) instance variables: how a built-in class written in Ruby keeps state that CRuby keeps in a C struct — out of `inspect` / `instance_variables`, safe from subclasses, writable when frozen — and the `# monoruby-hidden-ivars: true` magic comment that lets a Ruby file name one as `@__name`. |
 | [`block_param.md`](block_param.md) | EN | design record | The `&block` parameter: a sentinel-initialized local slot, lazy `Proc` with write-back, proxy forwarding (CRuby's scheme). |
 | [`method_args.md`](method_args.md) | JA | reference | What `pos_num`, `req_num`, `optional`, `rest` actually count, and what they exclude. |
