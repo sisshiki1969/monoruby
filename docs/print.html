@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0d0d1ced.js";
+            window.path_to_searchindex_js = "searchindex-61dd8d3c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6117,7 +6117,6 @@ GC-complete(詳細は <code>doc/threads.md</code> §2・§3.1・§12)。</p>
 </thead>
 <tbody>
 <tr><td><code>invoke_block_iter1</code></td><td><code>each</code> 系(結果を捨てる)</td></tr>
-<tr><td><code>invoke_block_iter1_rooted</code></td><td>同上。イテレート元を先に materialise してルート付けする</td></tr>
 <tr><td><code>invoke_block_map1</code></td><td><code>map</code> 系(結果を 1 個ずつ push)</td></tr>
 <tr><td><code>invoke_block_flat_map1</code></td><td><code>flat_map</code> 系(Array なら展開して push)</td></tr>
 </tbody>
@@ -12215,10 +12214,21 @@ read lock を取る前に短絡する。</li>
 <li><code>*</code> は overflow ガード後 <code>RStringInner::repeat</code> で、<code>cr</code> を再走査せず
 解析的に保つ。</li>
 <li><code>split</code> は <code>$~</code> の haystack を設定してコピー無しのスナップショットを使い、
-非 UTF-8 で空セパレータなら <code>iter_char_bytes</code> の経路。</li>
-<li><code>lines</code> / <code>each_line</code> は<strong>ブロックが走る前に</strong>全行を実体化する
-（<code>build_lines</code>）ので、ブロックがレシーバを変えても全ビューが同じ
-frozen root を指す。</li>
+非 UTF-8 で空セパレータなら <code>iter_char_bytes</code> の経路。ASCII の String
+セパレータで、レシーバが ASCII 互換かつ 1 バイト文字か UTF-8 のときは、
+生バイトを <code>memmem</code> で探し、フィールドはレシーバの共有ビュー
+（<code>string_substring</code>）で返す（<code>split_ascii_str_ranges</code>）。テキスト view も
+フィールドごとのコピーも作らない。</li>
+<li><code>each_line</code>（とブロック付きの <code>lines</code>）は、行の範囲を先に求めたあと、
+レシーバの frozen スナップショット（<code>string_snapshot</code>、CRuby の
+<code>rb_str_new_frozen</code> に相当）から <strong>yield の直前に 1 行ずつ</strong>切り出す
+（<code>each_line_yield</code>）。ブロックがレシーバを変えても、行は元のバイト列の
+ビューになる。全行を先に実体化すると大きなレシーバで全行が同時に生き、
+セルを再利用できない（#2579）。バッファを共有できない短い inline の
+レシーバだけは先に全行をコピーする。ブロック無しの <code>lines</code> は
+<code>build_lines</code> で全行のビューを作る。</li>
+<li>既定の改行区切りと段落モードは、ASCII 互換エンコーディングなら生バイトを
+<code>memchr</code> で走査する。8 ビット文字を含む BINARY でもテキスト view は作らない。</li>
 <li><code>scan</code> / <code>gsub</code> / <code>sub</code> は先に <code>string_snapshot</code> を取り、各 match 結果は
 スナップショットの共有ビュー、<code>$~</code> も同じバッファを共有する。</li>
 <li><code>Array#pack</code> の <code>buffer:</code> は <code>extend_from_slice_merge_cr</code>、<code>Array#join</code> は
