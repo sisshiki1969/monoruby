@@ -175,7 +175,15 @@ impl<'a> JitContext<'a> {
                         // enforced visibility when it warmed the cache (a
                         // private non-func-call call never caches successfully),
                         // so no compile-time visibility gate is needed here.
-                        (cache.recv_class, cache.func_id, Visibility::Public)
+                        //
+                        // The cache's target has run, or its call raised
+                        // before the method was entered: its body is
+                        // compiled either way (`runtime::find_method`).
+                        // `ready` is here for the day that stops holding.
+                        let Some(func_id) = self.ready(cache.func_id) else {
+                            return Ok(CompileResult::Recompile(RecompileReason::NotCached));
+                        };
+                        (cache.recv_class, func_id, Visibility::Public)
                     }
                 }
                 // The VM resolved this call to `method_missing` and the cached
@@ -2837,7 +2845,8 @@ impl<'a> JitContext<'a> {
                 RefinementSetId::EMPTY,
                 self.class_version(),
             )
-            .and_then(|e| e.func_id());
+            .and_then(|e| e.func_id())
+            .and_then(|fid| self.ready(fid));
         let Some(init_fid) = init_fid else {
             return false;
         };

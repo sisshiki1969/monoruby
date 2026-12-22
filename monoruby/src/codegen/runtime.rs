@@ -158,7 +158,17 @@ pub(super) extern "C" fn find_method(
     }
     .map_err(|err| vm.set_error(err))
     .ok();
-    if let Some(f) = fid {
+    // A call site's cache never names a method whose body is still to be
+    // compiled (`LazyBody`): what reads a cached target — the warning
+    // below, the JIT — reads what the body's compile decides. A body
+    // that does not compile is not this function's error to raise (zero
+    // here means "no such method"): the call goes on to the method's
+    // entry, which compiles it again and raises, and the site caches
+    // nothing.
+    let compiled = fid.is_none_or(|f| crate::bytecodegen::compile_lazy(globals, f).is_ok());
+    if !compiled {
+        cacheable = false;
+    } else if let Some(f) = fid {
         warn_unused_block(vm, globals, callid, f);
     }
     // A super target can be frame-dependent, not just receiver-class-
@@ -455,6 +465,31 @@ fn pmc_record_from_pc(
     let Some(recv) = pc.classid1() else { return };
     let arg = if binary { pc.classid2() } else { None };
     globals.store[callid].pmc.record(recv, arg, None);
+}
+
+///
+/// The Rust half of `Codegen::lazy_entry`: compile the body of the method
+/// whose frame *lfp* is, and answer its `FuncData`, which now names the
+/// body's pc and entry. Null with the error set when the body does not
+/// compile.
+///
+/// The frame was laid out from the header, whose register count covers
+/// `self` and the parameters only; it takes the body's count here, as
+/// every later frame of the method does from the start.
+///
+pub(super) extern "C" fn lazy_compile_entry(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut lfp: Lfp,
+) -> *const FuncData {
+    let func_id = lfp.func_id();
+    if let Err(err) = crate::bytecodegen::compile_lazy(globals, func_id) {
+        vm.set_error(err);
+        return std::ptr::null();
+    }
+    let data = globals.store[func_id].data_ref();
+    lfp.set_reg_num(data.meta().reg_num());
+    data
 }
 
 /// CRuby's Ruby-3.4 "unused block" warning: calling a method with a
