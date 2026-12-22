@@ -1746,12 +1746,40 @@ fn divide(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -
 ///
 /// - reset -> self
 ///
+/// The members are entered again into a table of their own, which
+/// replaces the receiver's once every member has been hashed: a member
+/// mutated after it was added is found again under its current `#hash`,
+/// members that have become `eql?` collapse into the first of them, and a
+/// `#hash` that raises leaves the receiver as it was (CRuby's
+/// `set_i_reset`; `Hash#rehash` is the same operation on a Hash).
+///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/reset.html]
 #[monoruby_builtin]
-fn reset(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    // In CRuby, reset rebuilds the internal hash. For us, it's a no-op since
-    // our hash is always consistent.
-    Ok(lfp.self_val())
+fn reset(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let hash = self_val.as_hash();
+    // As in CRuby, frozenness is reported before the walk under way.
+    self_val.ensure_not_frozen(&globals.store)?;
+    if hash.iter_active() {
+        return Err(MonorubyErr::runtimeerr("reset during iteration"));
+    }
+    // A copy for its comparison mode.
+    let mut inner = hash.inner().clone_inner();
+    inner.as_mut().clear()?;
+    let tmp = Value::hash_from_inner(inner);
+    vm.with_temp_scope(|vm| {
+        vm.temp_push(tmp);
+        hash.walk(vm, globals, |vm, globals, _, k, v| {
+            // A member `eql?` to one already entered is dropped: the
+            // store keeps the key it has.
+            tmp.as_hash().insert(k, v, vm, globals)?;
+            Ok(false)
+        })?;
+        self_val
+            .as_hash_mut(&globals.store)?
+            .replace_inner(tmp.as_hash().inner().clone_inner());
+        Ok(self_val)
+    })
 }
 
 ///
