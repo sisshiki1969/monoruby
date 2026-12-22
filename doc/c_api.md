@@ -282,15 +282,22 @@ CRuby の `extconf.rb` は `mkmf` が `RbConfig` から得る値だけでビル�
 フラグ、そして拡張がリンクする「`libruby`」（`LIBRUBYARG`）。vendored の
 `rbconfig.rb` はスナップショット元の CRuby の値を答えるので、そのままでは
 CRuby のヘッダでビルドした（monoruby では読めない）`.so` ができる。
-`builtins/capi_config.rb`（startup.rb の最後に読む）が
-`RbConfig.fire_update!` でこれらを monoruby のものに差し替える:
+`builtins/capi_config.rb` がこれらを monoruby のものに差し替える。`RbConfig`
+は autoload で（`builtins/startup.rb`、#2637）、最初に参照されたときに
+vendored の `rbconfig.rb` → `stub/monoruby_hooks/rbconfig_rebase.rb`
+（インストール先への付け替え）→ `capi_config.rb` の順に読まれる。
+`capi_config.rb` はキーを集めてから一度に適用する: `MAKEFILE_CONFIG` に
+入れ、それらを参照するキー（`sitehdrdir` など）を
+`__rbconfig_dependents` で一度だけたどって展開し直す。キーごとに
+`RbConfig.fire_update!` を呼ぶのと同じ結果になるが、`fire_update!` は
+呼ぶたびに全キーを正規表現で調べるので、21 回で起動の 1 割を占めていた:
 
 | キー | 値 |
 |---|---|
 | `rubyhdrdir` / `rubyarchhdrdir` / `topdir` | `<install root>/include` |
 | `LIBRUBYARG` / `LIBRUBYARG_SHARED` / `LIBRUBYARG_STATIC` | `-L<install root>/capi -lmonoruby_capi` |
 | `LIBRUBY` / `LIBRUBY_A` / `LIBRUBY_SO` | `libmonoruby_capi.a` |
-| macOS のみ: `CC` / `LDSHARED` / `DLDFLAGS` / `warnflags` … | clang と `-bundle` リンク（CRuby の macOS 版 rbconfig 相当）。`DLEXT` は startup.rb が `bundle` にしている |
+| macOS のみ: `CC` / `LDSHARED` / `DLDFLAGS` / `warnflags` … | clang と `-bundle` リンク（CRuby の macOS 版 rbconfig 相当）。`DLEXT` は rbconfig_rebase.rb が `bundle` にしている |
 
 - **`libmonoruby_capi.a`** は `build.rs`（`build_capi_archive`）が `cc`
   crate で `capi.c` をコンパイルして `<install root>/capi/` に置く

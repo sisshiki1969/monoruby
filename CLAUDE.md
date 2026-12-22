@@ -702,6 +702,24 @@ reproducible build. It performs two jobs:
      gems are known whatever `GEM_PATH` says, as on CRuby.
    - `monoruby/builtins/` → `<root>/builtins/` — Ruby files loaded at
      interpreter start (e.g. `startup.rb`, `enumerable.rb`, `array.rb`).
+     Not all of them at start: reading these files is most of a start
+     (#2620), so the classes few programs name are autoloads that
+     `startup.rb` registers — `Enumerator::Lazy` (`lazy.rb`), `Ractor`,
+     `Monitor` / `MonitorMixin` (`monitor.rb`), `Pathname`
+     (`pathname_builtins.rb`), next to `TracePoint`. A
+     method that must exist before the class is named goes elsewhere
+     (`Kernel#Pathname` is in `kernel.rb`), and native code that
+     resolves a class by name must go through the autoload-aware
+     `Executor::get_constant` (`Marshal.load` does). **`RbConfig` is an
+     autoload too** (#2637): the first reference, or `require
+     "rbconfig"`, loads the vendored `rbconfig.rb`, then — as a load
+     hook (`Executor::run_load_hooks`), before the constant is published
+     to other threads — `stdlib/monoruby_hooks/rbconfig_rebase.rb`, which
+     rebases the snapshot's values onto this installation and the
+     running platform and ends by loading `builtins/capi_config.rb` (the
+     C API layer's keys, applied in one batch). `startup.rb` itself must
+     not name `RbConfig`: the gem-prelude tail of `$LOAD_PATH` is derived
+     there from the same inputs without it.
    - `monoruby/stdlib/` and `monoruby/gem/` → `<root>/lib/` **and**
      `<root>/stub/` — monoruby's own host-independent replacements for
      C-extension-backed libraries, laid down last so they win name clashes;

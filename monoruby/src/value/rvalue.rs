@@ -48,7 +48,7 @@ pub(crate) use string::{
     euc_jp_variant_index, eucjp_char_width, eucjp_precise_len, eucjp_to_cp5022x_from,
     eucjp_to_stateless_iso2022jp, iso2022jp_to_stateless_from, mac_clusters, mac_to_utf8,
     inspects_natively, may_be_native_mbc, mbc_walker, named_byte_const_name, named_byte_index, precise_mbclen, scrub_mbc,
-    sjis_char_width, sjis_const_name, sjis_precise_len, stateless_iso2022jp_to_eucjp,
+    sjis_const_name, sjis_precise_len, stateless_iso2022jp_to_eucjp,
     stateless_iso2022jp_transcode_len, stateless_to_iso2022jp_from, unicode_unit_at,
     unicode_unit_codepoint, unicode_unit_encode, unicode_unit_precise_len, utf8_const_name,
     utf8_to_cesu8, utf8_to_mac, walk_mbc, walk_mbc_with,
@@ -115,6 +115,11 @@ pub const RVALUE_OFFSET_FLAG: usize = std::mem::offset_of!(RValue, header.meta.f
 pub const RVALUE_OFFSET_TY: usize = std::mem::offset_of!(RValue, header.meta.ty);
 // `ty_flags_ptr` addresses the per-type metadata byte as `ty` + 1.
 const _: () = assert!(std::mem::offset_of!(RValue, header.meta.ty_flags) == RVALUE_OFFSET_TY + 1);
+
+/// `ty_flags` bits of a Method (`ObjTy::METHOD`); see
+/// `RValue::new_method_named`.
+pub(crate) const METHOD_BOUND: u8 = 1;
+pub(crate) const METHOD_SUPER: u8 = 2;
 
 /// `ty_flags` bits of an exception (`ObjTy::EXCEPTION`).
 const EXC_UNINITIALIZED: u8 = 1;
@@ -2543,24 +2548,26 @@ impl RValue {
         }
     }
 
-    /// `bound`: made by `UnboundMethod#bind`. CRuby binds a module's
-    /// method through an iclass of the module (whether or not the
-    /// receiver's class includes it), so such a Method is displayed by
-    /// its owner alone and is not `==` to the one `receiver.method(name)`
-    /// answers. Kept in the header's `ty_flags` byte, which is written
-    /// with the rest of the header: `bind` is on the path of every call
-    /// of a wrapped method, and a field of its own would be one more
-    /// store there.
+    /// `flags`: [`METHOD_BOUND`] for a Method made by `UnboundMethod#bind`.
+    /// CRuby binds a module's method through an iclass of the module
+    /// (whether or not the receiver's class includes it), so such a
+    /// Method is displayed by its owner alone and is not `==` to the one
+    /// `receiver.method(name)` answers. [`METHOD_SUPER`] for one made by
+    /// `Method#super_method`, whose class (CRuby's `METHOD::klass`) is
+    /// its owner rather than the receiver's class. Kept in the header's
+    /// `ty_flags` byte, which is written with the rest of the header:
+    /// `bind` is on the path of every call of a wrapped method, and a
+    /// field of its own would be one more store there.
     pub(super) fn new_method_named(
         receiver: Value,
         func_id: FuncId,
         owner: ClassId,
         lookup_name: IdentId,
         original_name: IdentId,
-        bound: bool,
+        flags: u8,
     ) -> Self {
         let mut header = Header::new(METHOD_CLASS, ObjTy::METHOD);
-        header.set_ty_flags(bound as u8);
+        header.set_ty_flags(flags);
         RValue {
             header,
             kind: ObjKind::method_named(receiver, func_id, owner, lookup_name, original_name),
@@ -2603,7 +2610,14 @@ impl RValue {
     /// [`Self::new_method_named`]).
     pub(crate) fn method_is_bound(&self) -> bool {
         debug_assert_eq!(self.ty(), ObjTy::METHOD);
-        self.header.ty_flags() != 0
+        self.header.ty_flags() & METHOD_BOUND != 0
+    }
+
+    /// Whether this Method was made by `Method#super_method` (see
+    /// [`Self::new_method_named`]).
+    pub(crate) fn method_is_super(&self) -> bool {
+        debug_assert_eq!(self.ty(), ObjTy::METHOD);
+        self.header.ty_flags() & METHOD_SUPER != 0
     }
 
     pub(super) fn new_method_missing_proxy(

@@ -1765,7 +1765,8 @@ impl Store {
     /// *simple* call means that:
     /// - no splat arguments
     /// - no hash splat arguments
-    /// - no single argument expansion in block call
+    /// - no single argument expansion in block call (a `yield`'s scalar
+    ///   twin, `CallSiteInfo::no_expand`, is a site proved not to expand)
     /// - no extra positional argument
     /// - if method_call without a rest param, required + post <= (the number of positional arguments) <= required + optional + post
     /// - every required keyword is passed, and every keyword passed is
@@ -1775,7 +1776,7 @@ impl Store {
         let callsite = &self[callid];
         let info = &self[fid];
         let pos_num = callsite.pos_num;
-        if pos_num == 1 && info.single_arg_expand() {
+        if pos_num == 1 && info.single_arg_expand() && !callsite.no_expand {
             return false;
         };
         if (info.no_keyword() || info.forbid_keyword()) && callsite.kw_may_exists() {

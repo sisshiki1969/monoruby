@@ -763,6 +763,60 @@ fn block_arg_to_ary(vm: &mut Executor, globals: &mut Globals, v: Value) -> Resul
     }
 }
 
+///
+/// Whether a lone block argument *v* binds as one value: it is not an
+/// Array, and its class never converts with `to_ary`
+/// (`Store::no_conversion`, a memo: one load and compare once the class
+/// has been asked about). `false` is "not decided here" — an Array, or a
+/// value that has to be asked.
+///
+fn lone_block_arg_is_scalar(globals: &Globals, v: Value) -> bool {
+    !v.is_array_ty()
+        && globals
+            .store
+            .no_conversion(v.class(), IdentId::TO_ARY, Globals::class_version())
+}
+
+///
+/// The JIT's question at a `yield` of one value that is not an Array
+/// (`AsmInst::YieldArrayExpand`): non-zero when the value binds as the
+/// block's first parameter and the others are nil.
+///
+pub(crate) extern "C" fn yield_arg_is_scalar(globals: &Globals, v: Value) -> usize {
+    lone_block_arg_is_scalar(globals, v) as usize
+}
+
+///
+/// Bind the lone positional argument at *src* to the block *callee*, which
+/// auto-splats one (`FuncInfo::single_arg_expand`), for a call that
+/// passes no keyword and a callee that takes none: the elements of an
+/// Array, or the value itself when its class never converts with
+/// `to_ary`. `None` when the value has to be asked (`block_arg_to_ary`,
+/// which may run Ruby), with nothing bound.
+///
+/// This is every block-style one-value call but the rare object with a
+/// `to_ary` of its own, so both binders try it before their general path:
+/// `each { |a, b| .. }` over values that are not Arrays, a builtin
+/// yielding one value to a `|x, *rest|` block.
+///
+fn bind_lone_block_arg(
+    globals: &Globals,
+    callee_lfp: Lfp,
+    callee: &FuncInfo,
+    src: *const Value,
+) -> Option<Result<()>> {
+    // SAFETY: the caller passes a pointer to its one argument.
+    let v = unsafe { *src };
+    if let Some(ary) = v.try_array_ty() {
+        let ary: &[Value] = ary.as_ref();
+        Some(fill_positional_args(callee_lfp, callee, ary.as_ptr(), ary.len(), true))
+    } else if lone_block_arg_is_scalar(globals, v) {
+        Some(fill_positional_args(callee_lfp, callee, src, 1, true))
+    } else {
+        None
+    }
+}
+
 fn check_single_arg_expand(
     splat_pos: &[usize],
     pos_args: usize,
@@ -875,8 +929,9 @@ fn set_callee_frame_arguments(
     // Fast path for the overwhelmingly common call/yield shape: a plain
     // positional call with no splat, no hash-splat and no keyword arguments
     // at the call site, whose callee takes neither keyword parameters (nor
-    // `**kwrest`), auto-splats a lone block argument (`single_arg_expand`),
-    // nor needs `**nil` / `ruby2_keywords` handling. Every `yield x` to a
+    // `**kwrest`) nor needs `**nil` / `ruby2_keywords` handling. A block
+    // that auto-splats a lone argument (`single_arg_expand`) is included:
+    // `bind_lone_block_arg` decides that binding. Every `yield x` to a
     // `{ |a| }` block and most `foo(a, b)` calls land here. Binding is then
     // just `fill_positional_args`, skipping `coerce_hash_splat_args`, the
     // excess-keyword machinery, the `ruby2_keywords` promotion and the
@@ -889,11 +944,19 @@ fn set_callee_frame_arguments(
             && !callsite.kw_may_exists()
             && callee.no_keyword()
             && !callee.forbid_keyword()
-            && !callee.single_arg_expand()
             && !callee.ruby2_keywords()
         {
             let src = caller_lfp.register_ptr(callsite.args) as *const Value;
-            return fill_positional_args2(callee_lfp, callee, src, callsite.pos_num);
+            if !callee.single_arg_expand() || callsite.pos_num != 1 {
+                return fill_positional_args2(callee_lfp, callee, src, callsite.pos_num);
+            }
+            // One value to a block that auto-splats a lone argument: an
+            // Array, or a value of a class that never converts, binds
+            // right here. Only a value that may answer `to_ary` needs
+            // the rest of this function.
+            if let Some(res) = bind_lone_block_arg(globals, callee_lfp, callee, src) {
+                return res;
+            }
         }
     }
 
@@ -983,6 +1046,8 @@ fn set_callee_frame_arguments(
     // Block auto-splat: a single non-Array argument to a multi-param block
     // is coerced via `#to_ary` (kept alive here while its buffer is read).
     // Done before binding `splat_pos` so its mutable `globals` borrow ends.
+    // (The plain shape of this — no keywords, no splat — was bound by
+    // `bind_lone_block_arg` above unless the value may answer `to_ary`.)
     let coerced = if globals[callee_fid].single_arg_expand()
         && pos_args == 1
         && ex.is_none()
@@ -1815,8 +1880,9 @@ fn invoker_arguments_inner(
 
     // Fast path, the invoker's twin of the one in
     // `set_callee_frame_arguments`: no keywords passed and a callee with
-    // neither keyword parameters nor `**kwrest` (nor `**nil`), no block
-    // auto-splat. Binding is then the positional fill alone; the keyword
+    // neither keyword parameters nor `**kwrest` (nor `**nil`). Binding is
+    // then the positional fill alone (after `bind_lone_block_arg` for a
+    // block that auto-splats its one argument); the keyword
     // scaffolding below (the parameter loop, the `**nil` check, the
     // `**kwrest` slot, the trailing-hash fold, the missing-keyword check)
     // would each find nothing to do. This is the shape of nearly every
@@ -1825,10 +1891,18 @@ fn invoker_arguments_inner(
     if kw_arg.as_ref().is_none_or(|m| m.is_empty())
         && info.no_keyword()
         && !info.forbid_keyword()
-        && !info.single_arg_expand()
     {
-        fill_positional_args(callee_lfp, info, args, arg_num, upward)?;
-        return Ok(Value::nil());
+        if !info.single_arg_expand() || arg_num != 1 {
+            fill_positional_args(callee_lfp, info, args, arg_num, upward)?;
+            return Ok(Value::nil());
+        }
+        // One value to an auto-splatting block (`Proc#call`, a builtin
+        // yielding an element to `{ |a, b| .. }`): bound here unless the
+        // value may answer `to_ary`.
+        if let Some(res) = bind_lone_block_arg(globals, callee_lfp, info, args) {
+            res?;
+            return Ok(Value::nil());
+        }
     }
 
     // keyword
