@@ -190,6 +190,11 @@ impl Codegen {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Static("poll due in a frameless loop"));
                 self.emit_poll_exit(&deopt);
             }
+            AsmInst::GuardProcCall(deopt) => {
+                let deopt =
+                    self.deopt_label(labels, deopt, DeoptCause::Static("Proc#call redefined"));
+                self.emit_guard_proc_call(&deopt);
+            }
             // GC safepoint.
             AsmInst::ExecGc {
                 write_back,

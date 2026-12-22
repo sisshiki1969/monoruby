@@ -101,8 +101,20 @@ Not counted in `ISeqInfo::has_block_arg`: neither instruction reads the
 handler as a value, so a method using only these can still be specialized
 for its block.
 
+Nor do they keep a small method from running without a frame of its own
+(`compile/frameless_call.rs`, "A `&block` parameter"). A method that only
+tests or calls its parameter and never assigns it — itself or from a block
+in it — is inlined at a call site that passes a literal block or none, and
+there the call site answers all three at compile time: `if blk` is a
+constant, and `blk.call(x)` is the `yield` alone, behind one inline test
+that `Proc#call` is still the builtin (`AsmInst::GuardProcCall`, whose exit
+recompiles the unit once the mark is up). A method that assigns the
+parameter keeps its frame and reads the slot as above.
+
 Measured (instructions per call, release, JIT warm): `def f(x, &b) =
-b.call(x)` with a block literal 1,141 → 107; the caller's loop after
+b.call(x)` with a block literal 1,141 → 108 with the instructions above and
+→ 35 frameless (`def f(x) = yield(x)` is 32); `def f(x, &b) = yield(x)`
+77 → 33; `b ? yield(x) : 0` 93 → 34; the caller's loop after
 `(1..3).map { }` 213 → 17.
 
 ## Cost

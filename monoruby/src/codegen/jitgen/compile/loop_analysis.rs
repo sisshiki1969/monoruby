@@ -588,7 +588,7 @@ fn float_ops(ir: &TraceIr) -> (Vec<SlotId>, Option<SlotId>) {
 /// Every slot of its own frame *ir* writes: `TraceIr::defined_slot`, and
 /// the destinations that are not plain.
 ///
-fn written_slots(ir: &TraceIr, store: &Store) -> Vec<SlotId> {
+pub(super) fn written_slots(ir: &TraceIr, store: &Store) -> Vec<SlotId> {
     let mut written: Vec<SlotId> = ir.defined_slot(store).into_iter().collect();
     match ir {
         TraceIr::ToA { dst, .. }

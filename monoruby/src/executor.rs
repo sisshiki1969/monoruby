@@ -1669,6 +1669,12 @@ pub enum RecompileReason {
     /// interpreter, whose `send` learns the name, and the recompile gives
     /// it an arm. Budgeted per unit like `BecamePolymorphic`.
     SendNameMiss = 12,
+    /// A frameless method folded `blk.call` on its `&block` parameter
+    /// into a `yield` to the call site's block, and `Proc#call` has been
+    /// redefined since (`AsmInst::GuardProcCall`). The mark that says so
+    /// is never taken back (`Store::proc_call_redefined`), so the
+    /// recompile compiles the call and the site cannot ask again.
+    ProcCallRedefined = 13,
 }
 
 impl RecompileReason {
