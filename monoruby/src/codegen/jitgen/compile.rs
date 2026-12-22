@@ -1701,10 +1701,20 @@ impl<'a> JitContext<'a> {
                 return Ok(CompileResult::Raise);
             }
             TraceIr::Redo => {
-                state.flush_gp(ir);
-                state.locals_to_S(ir);
-                ir.push(AsmInst::Redo(pc));
-                return Ok(CompileResult::Raise);
+                // A side exit like any other, whose resume pc is the
+                // `redo` target instead of this instruction: the frame is
+                // written back in full (the temporaries too: a `for` keeps
+                // its counter in one), the suspended callers of a
+                // specialized callee are converted, and the interpreter
+                // runs the rest of the iteration. The loop's compiled code
+                // is entered again at its next back edge. The tables count
+                // every local as live in an iseq with a `redo`
+                // (`SlotAnalysis::all_live`), since they do not know this
+                // edge.
+                let dest = pc + (1 + pc.op1() as i32 as isize);
+                let exit = ir.new_deopt_with_pc(state, dest);
+                ir.push(AsmInst::Deopt(exit));
+                return Ok(CompileResult::Cease);
             }
 
             TraceIr::EnsureEnd => {

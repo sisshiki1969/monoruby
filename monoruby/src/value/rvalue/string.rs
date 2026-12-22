@@ -4414,6 +4414,21 @@ impl RStringInner {
         }
     }
 
+    /// A copy of the bytes under `enc`, for a conversion that changes
+    /// none of them. The code range is carried over where it still
+    /// holds: under the same encoding, and for 7-bit text between two
+    /// ASCII-compatible ones.
+    pub(crate) fn copy_under(&self, enc: Encoding) -> RStringInner {
+        let cr = match self.cr.get() {
+            cr if enc == self.ty => cr,
+            CodeRange::SevenBit if self.ty.is_ascii_compatible() && enc.is_ascii_compatible() => {
+                CodeRange::SevenBit
+            }
+            _ => CodeRange::Unknown,
+        };
+        RStringInner::from(SmallVec::from_slice(self.as_bytes()), enc, cr)
+    }
+
     /// Returns the cached code range, computing it on first call.
     pub fn code_range(&self) -> CodeRange {
         match self.cr.get() {

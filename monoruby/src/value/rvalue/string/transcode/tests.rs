@@ -598,4 +598,33 @@ mod tables {
             &[0x87, 0x40]
         ));
     }
+
+    /// `encoding_to_rs` names the codecs directly; every one must be the
+    /// codec `encoding_rs` itself finds under the label.
+    #[test]
+    fn encoding_to_rs_is_the_codec_of_its_label() {
+        use crate::value::Encoding as E;
+        let mut encs = vec![
+            E::Utf8(0),
+            E::Utf8(1),
+            E::Utf16Le,
+            E::Utf16Be,
+            E::Utf32Le,
+            E::Utf32Be,
+            E::UsAscii,
+            E::Ascii8,
+            E::Iso2022Jp,
+        ];
+        encs.extend((0..=16).map(E::Iso8859));
+        encs.extend((0..=8).map(E::EucJp));
+        encs.extend((0..=8).map(E::Sjis));
+        encs.extend((0..crate::rvalue::string::NAMED_BYTE_ENCODINGS.len() as u8).map(E::NamedByte));
+        let mut served = 0;
+        for enc in encs {
+            let by_label = encoding_rs_label(enc).and_then(encoding_rs::Encoding::for_label);
+            assert_eq!(encoding_to_rs(enc), by_label, "{enc:?}");
+            served += by_label.is_some() as usize;
+        }
+        assert!(served > 30);
+    }
 }

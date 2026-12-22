@@ -863,6 +863,7 @@ impl<'a> BytecodeGen<'a> {
         } else {
             self.store.open_send_profile(callid);
         }
+        self.store.open_block_form(callid);
         // The `initialize` twin of `recv.new(args)`: the receiver is the
         // object this site produces (its result slot), the arguments are
         // the site's own, the result is discarded (`new` returns the

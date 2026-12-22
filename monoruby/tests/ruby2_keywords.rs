@@ -139,3 +139,51 @@ fn ruby2_keywords_jit_tier() {
         "#,
     );
 }
+
+#[test]
+fn flagged_hash_through_a_splat_into_a_callee_without_keywords() {
+    // A `ruby2_keywords` Hash that ends a splatted argument list reaches
+    // a callee that takes no keywords as an unflagged copy. The JIT's
+    // in-line copy of a trailing splat into required parameters, and the
+    // direct build of a forwarding call (zsuper), handed over the flagged
+    // Hash itself.
+    run_test_with_prelude(
+        r#"
+        res = []
+        100.times do
+          res = [c1(A1), c2(A1), c3(A2), c1(A0), c3(A3), y1(A1) { |h| flagged(h) },
+                 y1(A1, &PK), B.new.m(k: 1), B.new.n(1, k: 1), B.new.o(1, k: 1),
+                 Hash.ruby2_keywords_hash?(A1.last), d1(A1), d2(A2)]
+        end
+        res
+        "#,
+        r#"
+        ruby2_keywords def cap(*a) = a
+        def flagged(h) = h.is_a?(Hash) ? [h, Hash.ruby2_keywords_hash?(h)] : h
+        def g1(h) = flagged(h)
+        def g2(a, h) = [a, flagged(h)]
+        def c1(a) = g1(*a)
+        def c2(a) = g2(1, *a)
+        def c3(a) = g2(*a)
+        def y1(a) = yield(*a)
+        def k1(a = nil, k: 0) = [a, k]
+        def d1(a) = k1(*a)
+        def d2(a) = k1(*a)
+        class A
+          def m(h) = Hash.ruby2_keywords_hash?(h)
+          def n(a, h) = Hash.ruby2_keywords_hash?(h)
+          def o(a, h = nil, *r) = Hash.ruby2_keywords_hash?(h)
+        end
+        class B < A
+          ruby2_keywords def m(*args) = super
+          ruby2_keywords def n(*args) = super(*args)
+          ruby2_keywords def o(*args) = super
+        end
+        A0 = [{k: 1}]
+        A1 = cap(k: 1)
+        A2 = cap(1, k: 1)
+        A3 = [1, {k: 1}]
+        PK = proc { |h| flagged(h) }
+        "#,
+    );
+}

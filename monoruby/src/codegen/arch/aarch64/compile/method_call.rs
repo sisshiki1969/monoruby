@@ -1377,6 +1377,28 @@ impl Codegen {
             );
             self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
         }
+        if expected_len != 0 {
+            // A last element that is a `ruby2_keywords` Hash is keywords
+            // in flight, whatever the call site looks like: the runtime
+            // hands the callee an unflagged copy (or the keywords).
+            let plain = self.jit.label();
+            self.a64_field_load(VAL, BASE, (8 * (expected_len - 1)) as u32);
+            monoasm_arm64!(&mut self.jit,
+                mov x9, #7;
+                and x9, x(VAL), x9;
+                cbnz x9, plain;
+                ldrb w9, [x(VAL), #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::HASH.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &plain);
+            monoasm_arm64!(&mut self.jit,
+                ldrb w9, [x(VAL), #((RVALUE_OFFSET_TY + 1) as u32)];
+                mov x10, #(HASH_R2K_BIT as u32);
+                and x9, x9, x10;
+                cbnz x9, fallback;
+            );
+            self.jit.bind_label(plain);
+        }
         // copy the `expected_len` elements into the callee arg slots.
         for j in 0..expected_len {
             self.a64_field_load(VAL, BASE, (8 * j) as u32);
