@@ -2,7 +2,7 @@ use crate::bytecodegen::BinOpK;
 use crate::executor::inline::ElementsOp;
 
 use super::*;
-use crate::codegen::jitgen::lir::ConstMiss;
+use crate::codegen::jitgen::lir::{ConstMiss, ImmediateIsA};
 
 // AsmIR→machine-code lowering. The per-arch backend (`compile`) provides the
 // emission primitives + `compile_asmir_arch`; the arch-neutral dispatcher
@@ -1299,6 +1299,8 @@ impl AsmIr {
                     | AsmInst::BlockGiven { .. }
                     | AsmInst::BlockArgProxy { .. }
                     | AsmInst::BlockArg { .. }
+                    | AsmInst::BlockParamTest { .. }
+                    | AsmInst::BlockParamRecv { .. }
                     | AsmInst::DefinedYield { .. }
                     // Not the outer locals (`LoadDynVar` and friends): they
                     // read the outer word alone, which a block's window
@@ -2258,6 +2260,38 @@ impl AsmIr {
         self.push(AsmInst::BlockArgProxy { ret, outer, slot });
     }
 
+    /// rax <- the truth of the `&block` parameter, or with `yields`,
+    /// whether `blk.call` on it is a `yield` ([`AsmInst::BlockParamTest`]).
+    pub(super) fn block_param_test(&mut self, outer: usize, slot: SlotId, yields: bool) {
+        self.push(AsmInst::BlockParamTest {
+            outer,
+            slot,
+            yields,
+        });
+    }
+
+    /// *ret* <- the receiver of `blk.call` on the `&block` parameter
+    /// ([`AsmInst::BlockParamRecv`]).
+    pub(super) fn block_param_recv(
+        &mut self,
+        state: &AbstractFrame,
+        ret: SlotId,
+        outer: usize,
+        slot: SlotId,
+        pc: BytecodePtr,
+    ) {
+        let using_fpr = state.using_fpr_offset();
+        let deopt = self.new_deopt(state);
+        self.push(AsmInst::BlockParamRecv {
+            ret,
+            outer,
+            slot,
+            using_fpr,
+            pc,
+            deopt,
+        });
+    }
+
     pub(crate) fn inline(
         &mut self,
         f: impl FnOnce(&mut Codegen, &Store, &SideExitLabels, usize) + 'static,
@@ -2950,20 +2984,38 @@ pub(super) enum AsmInst {
     GuardClassIn(GP, Box<[CachedClass]>, AsmDeopt),
     GuardArrayTy(GP, AsmDeopt),
     ///
-    /// `rax <- Value::bool(R(reg).is_a?(class))`: the inline `Module#===`
-    /// behind `case … when Klass` / `Klass === v` with a constant receiver.
+    /// `R(reg).is_a?(class)`: the inline `Module#===` behind `case … when
+    /// Klass` / `Klass === v` with a constant receiver. With *flags* the
+    /// answer is left in the condition flags for the branch that follows
+    /// (equal: it is one), otherwise `rax <- Value::bool(answer)`.
     ///
-    /// The value's class id (an immediate's by tag, a heap value's from its
-    /// header) is compared with *class*, then its class object — from the
-    /// class-object mirror (`GLOBALS_CLASS_OBJECTS`) — is walked up the
-    /// superclass chain (`MODULE_OFFSET_SUPERCLASS` / `MODULE_OFFSET_CLASS_ID`)
-    /// until *class* or the root. Everything is read at run time, so an
-    /// `include` after compile is seen without a recompile; the only baked
-    /// assumption is that `class.===` is the builtin, which the emitter
-    /// records for the class-version salvage. Clobbers rax and rcx (x9–x11
-    /// on aarch64); *reg* must be neither.
+    /// - An immediate is answered from *imm*, the answers of the six
+    ///   classes immediates have, which the emitter worked out at compile
+    ///   time and recorded for the class-version salvage
+    ///   (`JitContext::assume_ancestry`): one test of the tag bits when
+    ///   they all agree, as for every class but the numeric and the
+    ///   special ones.
+    /// - A heap value's class id is read from its header. For a class
+    ///   target, *depth* is where the target stands in the class displays
+    ///   (`ClassInfoTable::displays`) and the answer is one compare of
+    ///   the display of the value's class at that depth. Otherwise
+    ///   (a module, a singleton class) the class object — from the
+    ///   class-object mirror (`GLOBALS_CLASS_OBJECTS`) — is walked up the
+    ///   superclass chain (`MODULE_OFFSET_SUPERCLASS` /
+    ///   `MODULE_OFFSET_CLASS_ID`) until *class* or the root.
     ///
-    KindOfConst { reg: GP, class: ClassId },
+    /// The heap half reads everything at run time, so an `include` after
+    /// compile is seen without a recompile; the baked assumptions are that
+    /// `class.===` is the builtin and *imm*, which the emitter records.
+    /// Clobbers rax and rcx (x9–x11 on aarch64); *reg* must be neither.
+    ///
+    KindOfConst {
+        reg: GP,
+        class: ClassId,
+        imm: ImmediateIsA,
+        depth: Option<u32>,
+        flags: bool,
+    },
     ///
     /// `rax <- Value::bool(class(reg) ∈ classes)`: the class-membership
     /// test of `GuardClassIn` as a boolean instead of a side exit. The
@@ -2997,7 +3049,6 @@ pub(super) enum AsmInst {
     },
     Raise,
     Retry(BytecodePtr),
-    Redo(BytecodePtr),
     EnsureEnd {
         /// The `EnsureEnd` instruction's own pc, for the re-raise path's
         /// exception-table lookup in `handle_error`.
@@ -3468,15 +3519,20 @@ pub(super) enum AsmInst {
         /// argument transfer takes the direct-copy path. The first
         /// argument slot and the number of arguments.
         simple: Option<(SlotId, usize)>,
+        /// `recv.call(..)` on a Proc compiled as a yield
+        /// (`proc_call_inline`): the slot of the Proc, called instead of
+        /// the frame's block.
+        proc: Option<SlotId>,
         error: AsmError,
         evict: AsmEvict,
     },
     ///
     /// Admission test of a generic send: deopt unless the receiver in
     /// `recv`'s stack home resolves the call site's name to a target the
-    /// compiled residual may call. A hit on the send's one-entry cache
-    /// (receiver class + class version) admits inline; a miss asks
-    /// `runtime::jit_generic_send_check`, which refills the cache, saving
+    /// compiled residual may call. A hit on the call site's cache (a table
+    /// indexed by the receiver's class id; class + class version) admits
+    /// inline; a miss asks
+    /// `runtime::jit_generic_send_check`, which refills the entry, saving
     /// and restoring `using_fpr` around the C call itself, so it may sit
     /// anywhere the operands are homed.
     ///
@@ -3484,7 +3540,7 @@ pub(super) enum AsmInst {
         callid: CallSiteId,
         recv: SlotId,
         using_fpr: UsingFpr,
-        /// The send's `runtime::GenericSendCache`, by address.
+        /// The call site's `runtime::GenericSendCache`, by address.
         cache: u64,
         deopt: AsmDeopt,
     },
@@ -4249,6 +4305,36 @@ pub(super) enum AsmInst {
         outer: usize,
         slot: SlotId,
     },
+    /// rax <- the `&block` parameter of the frame `outer` levels up as a
+    /// condition, read without a Proc: its slot's value once assigned
+    /// (`slot` as in `BlockArgProxy`), else `true` / `nil` for a frame
+    /// with / without a block. With `yields`, `true` / `false`: whether
+    /// `blk.call(..)` on the parameter is a `yield` — unassigned, a
+    /// literal block or a `&:sym` no Proc stands for yet, and `Proc#call`
+    /// the builtin (`runtime::block_param_yields`).
+    ///
+    /// #### destroy
+    /// - rdi
+    BlockParamTest {
+        outer: usize,
+        slot: SlotId,
+        yields: bool,
+    },
+    /// *ret* <- the receiver of `blk.call(..)` on that parameter: `true`,
+    /// a placeholder, when the call is a `yield` (the test above, made
+    /// again in line); otherwise what `runtime::block_param_recv_ready`
+    /// has at hand (the assigned value, `nil`, the block's Proc), and a
+    /// deopt when a Proc would have to be made, which captures the
+    /// caller's frame.
+    BlockParamRecv {
+        ret: SlotId,
+        outer: usize,
+        slot: SlotId,
+        using_fpr: UsingFpr,
+        /// The instruction, for the helper to read its operands from.
+        pc: BytecodePtr,
+        deopt: AsmDeopt,
+    },
     /// The `&block` parameter of the frame `outer` levels up (the operands
     /// are read off `call_site_bc_ptr`): as a value, materialized into a
     /// Proc (`runtime::block_arg`), or with `forward`, as a block handler
@@ -4795,7 +4881,6 @@ impl AsmInst {
                 | Self::SplicedExitToOuter { .. }
                 | Self::Raise
                 | Self::Retry(_)
-                | Self::Redo(_)
                 | Self::Deopt(_)
                 | Self::RecompileDeopt { .. }
                 | Self::RecompileDeoptSpecialized { .. }

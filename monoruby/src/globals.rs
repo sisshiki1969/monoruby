@@ -8,6 +8,7 @@ use super::*;
 
 mod dump;
 mod error;
+mod finalizer;
 mod gvar;
 pub(crate) mod method;
 pub(crate) mod prng;
@@ -15,6 +16,7 @@ mod require;
 mod store;
 #[cfg(any(feature = "deopt", feature = "profile"))]
 pub(crate) use dump::log_deoptimize;
+pub(crate) use finalizer::FinalizerTable;
 pub(crate) use method::{BuiltinSig, builtin, builtin_sig};
 pub use error::*;
 
@@ -387,10 +389,23 @@ pub(crate) const GLOBALS_FUNCINFO: usize =
 pub(crate) const GLOBALS_CLASS_OBJECTS: usize =
     std::mem::offset_of!(Globals, store.classes.objects) + MONOVEC_PTR;
 
+/// Offset (from `&Globals`) of the data pointer of the class displays
+/// (`ClassInfoTable::displays`): one pointer per `ClassId` to `[len, c_0,
+/// ..]`, read by the JIT's inline `Module#===` for a class target.
+pub(crate) const GLOBALS_CLASS_DISPLAYS: usize =
+    std::mem::offset_of!(Globals, store.classes.displays) + MONOVEC_PTR;
+/// Offset of the first class id in a class display (after its length).
+pub(crate) const CLASS_DISPLAY_IDS: usize = 4;
+
 /// Offset (from `&Globals`) of `TraceHooks::events`, the union of the
 /// `TracePoint` events hooks ask for: compiled code tests the bit of
 /// `:fiber_switch` there when an inlined `Fiber.yield` returns.
 pub(crate) const GLOBALS_TRACE_EVENTS: usize = std::mem::offset_of!(Globals, trace.events);
+
+/// Offset (from `&Globals`) of `Store::proc_call_redefined`, the byte
+/// compiled code tests before it runs `blk.call(..)` as a `yield`.
+pub(crate) const GLOBALS_PROC_CALL_REDEFINED: usize =
+    std::mem::offset_of!(Globals, store.proc_call_redefined);
 
 /// Internal gvar name used by bytecodegen to save/restore `$!`
 /// (`Executor::errinfo`). `$!` itself is read-only from Ruby, so the
@@ -586,6 +601,14 @@ pub struct Globals {
     /// The aliases an extension added at run time (`rb_enc_alias`), as
     /// `(alias, canonical name)`.
     encoding_aliases: Vec<(String, String)>,
+    /// The encoding names a converter request has resolved
+    /// (`"abc".encode("UTF-8")`), keyed by the name's bytes exactly as
+    /// they were given, so the same spelling is not normalised and
+    /// looked up in the name tables on every call (#2642). Only names
+    /// that resolved are kept, and never the four that stand for a
+    /// setting (`"locale"`, `"external"`, …). Emptied whenever a name is
+    /// added to the tables at run time.
+    encoding_name_memo: HashMap<Box<[u8]>, crate::value::rvalue::Encoding>,
     /// library directries.
     load_path: Value,
     /// `lib/` directories of the host's installed (non-default) gems,
@@ -710,21 +733,11 @@ pub struct Globals {
     /// termination. Held here as GC roots: they are reachable only from
     /// this table yet must survive until the program exits.
     pub(crate) at_exit_handlers: Vec<Value>,
-    /// `ObjectSpace.define_finalizer` finalizers: `(object identity,
-    /// callable)`. Keyed by the raw `Value` bits of the object (its
-    /// `object_id`); the callable is invoked with that id at program
-    /// termination. The callables are GC roots (see `mark`). monoruby
-    /// runs finalizers only at exit, never asynchronously at GC time,
-    /// which the spec explicitly permits.
-    ///
-    /// The object itself is held (and marked) too: `object_id` is the
-    /// object's address, so a finalized object's id would be handed to
-    /// another object once its cell is reused — Tempfile's
-    /// `FinalizerManager` keys its open files by `object_id`, and a
-    /// recycled id made it `close` a `nil`. Keeping the object alive until
-    /// its finalizer runs (or is undefined) keeps its id unique, and
-    /// changes nothing observable: monoruby runs finalizers at exit only.
-    pub(crate) finalizers: Vec<(Value, Value)>,
+    /// The `ObjectSpace.define_finalizer` finalizers, by object; run with
+    /// the object's id once a collection has found it dead, or at program
+    /// termination. The callables are GC roots, the objects are held
+    /// weakly (see [`FinalizerTable`]).
+    pub(crate) finalizers: FinalizerTable,
     /// The program-argument array: the single object behind the `ARGV`
     /// constant, `$*`, and the file-name queue that `ARGF` and
     /// `Kernel#gets` consume. CRuby keeps it in a C global (`rb_argv`)
@@ -1048,17 +1061,14 @@ impl alloc::GC<RValue> for Globals {
         }
         // `at_exit` handlers and `ObjectSpace` finalizer callables are GC
         // roots: nothing else references them, yet they must survive until
-        // they run at program termination.
+        // they run.
         for v in &self.at_exit_handlers {
             v.mark(alloc);
         }
         if let Some(v) = &self.exit_trap_handler {
             v.mark(alloc);
         }
-        for (obj, v) in &self.finalizers {
-            obj.mark(alloc);
-            v.mark(alloc);
-        }
+        self.finalizers.mark(alloc);
     }
 }
 
@@ -1305,6 +1315,7 @@ impl Globals {
             encoding_objects: HashMap::default(),
             encoding_list: vec![],
             encoding_aliases: vec![],
+            encoding_name_memo: HashMap::default(),
             load_path: Value::array_empty(),
             gem_lib_dirs: vec![],
             random: Box::new(Prng::new()),
@@ -1342,7 +1353,7 @@ impl Globals {
             enum_block_arity: Vec::new(),
             exit_trap_handler: None,
             at_exit_handlers: Vec::new(),
-            finalizers: Vec::new(),
+            finalizers: Default::default(),
             argv: Value::array_empty(),
             argf: None,
             argf_gets: None,
@@ -1366,6 +1377,7 @@ impl Globals {
             ObjTy::OBJECT,
         );
         object_class.set_superclass(Some(basic_object));
+        globals.store.refresh_all_displays();
         // Seed the root of the alloc_func inheritance chain with the default
         // generic allocator. `generate_class_obj` copies this field from the
         // superclass at class-creation time, so every subsequent class picks
@@ -2556,22 +2568,36 @@ impl Globals {
     ///  - (old rbp) is to be set by callee.
     ///
     pub(crate) fn gen_wrapper(&mut self, func_id: FuncId) {
-        CODEGEN.with(|codegen| {
-            let mut codegen = codegen.borrow_mut();
-            #[cfg(feature = "perf")]
-            let pair = codegen.get_address_pair();
-            let entry = codegen.gen_wrapper(self, func_id);
-            let codeptr = codegen.jit.get_label_address(&entry);
+        CODEGEN.with(|codegen| self.gen_wrapper_with(&mut codegen.borrow_mut(), func_id));
+    }
+
+    ///
+    /// [`Self::gen_wrapper`] for a caller that holds the code generator.
+    ///
+    /// A method whose body is not compiled yet (`Store::is_lazy`) has no
+    /// wrapper of its own: its entry is the stub they all share
+    /// (`Codegen::lazy_entry`), until the compile of the body comes back
+    /// here for the real one.
+    ///
+    pub(crate) fn gen_wrapper_with(&mut self, codegen: &mut Codegen, func_id: FuncId) {
+        if self.store.is_lazy(func_id) {
+            let (entry, codeptr) = codegen.lazy_entry();
             self.store[func_id].set_entry(entry, codeptr);
-            // Defined while C calls are traced: entered through the
-            // traced stub as well.
-            self.store.trace_native(func_id);
-            #[cfg(feature = "perf")]
-            {
-                let info = codegen.get_wrapper_info(pair);
-                self.store[func_id].set_wrapper_info(info);
-            }
-        });
+            return;
+        }
+        #[cfg(feature = "perf")]
+        let pair = codegen.get_address_pair();
+        let entry = codegen.gen_wrapper(self, func_id);
+        let codeptr = codegen.jit.get_label_address(&entry);
+        self.store[func_id].set_entry(entry, codeptr);
+        // Defined while C calls are traced: entered through the
+        // traced stub as well.
+        self.store.trace_native(func_id);
+        #[cfg(feature = "perf")]
+        {
+            let info = codegen.get_wrapper_info(pair);
+            self.store[func_id].set_wrapper_info(info);
+        }
     }
 
     ///
@@ -2759,6 +2785,9 @@ impl Globals {
     }
 }
 
+/// How many names `Globals::encoding_name_memo` keeps.
+const ENCODING_NAME_MEMO_CAPA: usize = 256;
+
 // `Encoding` objects ↔ `Encoding` values
 impl Globals {
     /// Record that the constant object `obj` (an `Encoding::<NAME>`)
@@ -2819,6 +2848,32 @@ impl Globals {
 
     pub(crate) fn push_encoding(&mut self, obj: Value) {
         self.encoding_list.push(obj);
+        self.encoding_name_memo.clear();
+    }
+
+    /// The encoding the name `name` resolved to before, when it was
+    /// spelled exactly this way.
+    #[inline]
+    pub(crate) fn memoized_encoding_name(
+        &self,
+        name: &[u8],
+    ) -> Option<crate::value::rvalue::Encoding> {
+        if self.encoding_name_memo.is_empty() {
+            return None;
+        }
+        self.encoding_name_memo.get(name).copied()
+    }
+
+    /// Remember that the name `name` resolved to `enc`.
+    pub(crate) fn memoize_encoding_name(
+        &mut self,
+        name: Box<[u8]>,
+        enc: crate::value::rvalue::Encoding,
+    ) {
+        // The names come from the program, so the table is bounded.
+        if self.encoding_name_memo.len() < ENCODING_NAME_MEMO_CAPA {
+            self.encoding_name_memo.insert(name, enc);
+        }
     }
 
     /// The aliases added at run time, as `(alias, canonical name)`.
@@ -2827,6 +2882,7 @@ impl Globals {
     }
 
     pub(crate) fn add_encoding_alias(&mut self, alias: String, canonical: String) {
+        self.encoding_name_memo.clear();
         self.encoding_aliases.push((alias, canonical));
     }
 }

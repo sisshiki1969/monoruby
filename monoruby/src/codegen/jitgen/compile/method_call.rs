@@ -22,6 +22,15 @@ use super::{
 pub(super) const PMC_SET_SHARE_DIVISOR: u32 = 8;
 
 ///
+/// The most classes a `GuardClassIn` membership chain is compiled with.
+/// The PMC alone names five at most (its four ways and the inline cache's
+/// class); the counts of the site's generic send
+/// (`Store::generic_send_hits`) can add more over the recompiles, and a
+/// member stays once it is in.
+///
+const SET_GUARD_MAX: usize = 8;
+
+///
 /// What a monomorphic receiver-class guard does when it misses.
 ///
 /// The escape hatch from "compiled monomorphic before the VM saw class
@@ -166,7 +175,15 @@ impl<'a> JitContext<'a> {
                         // enforced visibility when it warmed the cache (a
                         // private non-func-call call never caches successfully),
                         // so no compile-time visibility gate is needed here.
-                        (cache.recv_class, cache.func_id, Visibility::Public)
+                        //
+                        // The cache's target has run, or its call raised
+                        // before the method was entered: its body is
+                        // compiled either way (`runtime::find_method`).
+                        // `ready` is here for the day that stops holding.
+                        let Some(func_id) = self.ready(cache.func_id) else {
+                            return Ok(CompileResult::Recompile(RecompileReason::NotCached));
+                        };
+                        (cache.recv_class, func_id, Visibility::Public)
                     }
                 }
                 // The VM resolved this call to `method_missing` and the cached
@@ -686,7 +703,15 @@ impl<'a> JitContext<'a> {
     /// single-class guard, which is the worst of both.
     ///
     /// The classes are ordered most-observed-first so the emitted
-    /// membership chain tests the hottest class first.
+    /// membership chain tests the hottest class first. From the second
+    /// compile of a site on, the members of the last one keep their places
+    /// at the head, and the newcomers follow, chosen among the PMC's ways
+    /// and the classes the site's generic send served
+    /// (`Store::generic_send_hits`: real execution counts, and the only
+    /// place a fifth-and-later class is known by name). A member is not
+    /// chosen again by its share: nothing counts a class the guard lets
+    /// through, so every member would look rare and the set would swing
+    /// at each recompile.
     ///
     /// Restricted to **native (builtin) targets**: a shared FuncId is only
     /// a shared *implementation* for those. An ISeq target's JIT code is
@@ -822,25 +847,51 @@ impl<'a> JitContext<'a> {
         let callsite = &self.store[callid];
         let name = callsite.name?;
         let pmc = &callsite.pmc;
-        let observations = pmc.observations();
-        let mut classes: Vec<(CachedClass, u32)> =
-            pmc.entries().iter().map(|e| (e.recv, e.count)).collect();
-        if !classes.iter().any(|(c, _)| *c == recv_class) {
+        // The members of the last compile stay, ahead of the newcomers.
+        // Nothing has counted them since: the PMC counts misses, and a
+        // member does not miss.
+        let mut candidates = self.store.set_guard_members(callid);
+        // The newcomers are chosen by their share of what the site saw
+        // *outside* those members: the PMC's observations, and the classes
+        // the generic send of an earlier compile served, with how often.
+        // A member's own counts are from before it was one, so they stay
+        // out of both sides of the share.
+        let mut classes: Vec<(CachedClass, u64)> = pmc
+            .entries()
+            .iter()
+            .map(|e| (e.recv, e.count as u64))
+            .collect();
+        for (class, hits) in self.store.generic_send_hits(callid) {
+            match classes.iter_mut().find(|(c, _)| *c == class) {
+                Some((_, count)) => *count += hits as u64,
+                // A class past the PMC's four ways: this is the only
+                // place it is known by name.
+                None => classes.push((class, hits as u64)),
+            }
+        }
+        classes.retain(|(c, _)| !candidates.contains(c));
+        let observations = classes
+            .iter()
+            .fold(pmc.overflow() as u64, |acc, (_, count)| acc + *count);
+        if !candidates.contains(&recv_class) && !classes.iter().any(|(c, _)| *c == recv_class) {
             classes.push((recv_class, 0));
         }
-        if classes.len() < 2 {
+        if candidates.len() + classes.len() < 2 {
             // Monomorphic — the ordinary single-class guard is strictly
             // better (it refines the state for the inliners downstream).
             return None;
         }
-        classes.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
-        let mut set = Vec::with_capacity(classes.len());
+        classes.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         for (class, count) in classes {
-            if class.is(BIGNUM_CLASS) {
+            if class != recv_class && count * (PMC_SET_SHARE_DIVISOR as u64) < observations {
+                // A rare tail: not worth a compare on the hot path.
                 continue;
             }
-            if class != recv_class && count.saturating_mul(PMC_SET_SHARE_DIVISOR) < observations {
-                // A rare tail: not worth a compare on the hot path.
+            candidates.push(class);
+        }
+        let mut set = Vec::with_capacity(candidates.len());
+        for class in candidates {
+            if class.is(BIGNUM_CLASS) {
                 continue;
             }
             let Some((fid, visibility)) = self.jit_check_call(class, Some(name)) else {
@@ -854,9 +905,20 @@ impl<'a> JitContext<'a> {
         // `recv_class` resolved to `func_id` by construction, so it survives
         // the loop; guard the invariant anyway, because a set that omits it
         // would deopt on every receiver this compile was specialized for.
-        if set.len() < 2 || !set.contains(&recv_class) {
+        if !set.contains(&recv_class) {
             return None;
         }
+        while set.len() > SET_GUARD_MAX {
+            // The tail goes first, the class this compile is arranged for
+            // excepted.
+            let last = set.len() - 1;
+            let cut = if set[last] == recv_class { last - 1 } else { last };
+            set.remove(cut);
+        }
+        if set.len() < 2 {
+            return None;
+        }
+        self.store.remember_set_guard(callid, &set);
         Some(set.into_boxed_slice())
     }
 
@@ -970,6 +1032,16 @@ impl<'a> JitContext<'a> {
         // `RecvMissMode`.
         recv_miss: RecvMissMode,
     ) -> JitResult<CompileResult> {
+        // A site with a block-form twin: the interpreter's inline cache
+        // holds the form it runs there (`runtime::find_method`), where
+        // everything below wants what the name resolves to — the native,
+        // which the twin is then compiled for further down.
+        let (func_id, visibility) = match self.store[callid].name {
+            Some(name) if self.store[callid].block_form.is_some() => self
+                .jit_check_method(recv_class, name)
+                .unwrap_or((func_id, visibility)),
+            _ => (func_id, visibility),
+        };
         // CRuby method visibility. This is the single dispatch choke point for
         // operators (`#[]`, `#[]=`, arithmetic / comparison / unary) and for
         // ordinary calls whose receiver class is known at compile time, so the
@@ -1077,6 +1149,25 @@ impl<'a> JitContext<'a> {
                     recv_miss,
                 );
             }
+        }
+
+        // `recv.max { .. }` resolved to a native that has a block form:
+        // compile the call of the form, a Ruby loop this block is
+        // compiled into (`CallSiteInfo::block_form`). As with `send`
+        // above, the entry just pushed records that the site resolved the
+        // name to the native, and the recursive call pushes its own for
+        // the form; and the same two tests keep it to a receiver whose
+        // class is proven.
+        if let Some(twin) = callsite.block_form
+            && !self.in_set_guarded_arm()
+            && !callsite.pmc.is_polymorphic()
+            && let Some(form) = self.store.block_form_of(func_id)
+            && self.store[twin].name == Some(form)
+            && let Some((target, visibility)) = self.jit_check_method(recv_class, form)
+        {
+            return self.compile_method_call(
+                state, ir, recv_class, None, target, visibility, twin, recv_miss,
+            );
         }
 
         // `send(name, ..)` with a name not known here: test the names the
@@ -2754,7 +2845,8 @@ impl<'a> JitContext<'a> {
                 RefinementSetId::EMPTY,
                 self.class_version(),
             )
-            .and_then(|e| e.func_id());
+            .and_then(|e| e.func_id())
+            .and_then(|fid| self.ready(fid));
         let Some(init_fid) = init_fid else {
             return false;
         };
@@ -4171,9 +4263,10 @@ impl AbstractState {
         self.write_back_recv_and_callargs(ir, callsite);
         let using_fpr = self.get_using_fpr(ir);
         let deopt = ir.new_deopt(self);
-        // One cache per compiled send, alive as long as the code (leaked,
-        // like the other per-site words the backends bake in by address).
-        let cache = Box::into_raw(Box::new(runtime::GenericSendCache::default())) as u64;
+        // One cache per call site, shared by every compilation of it and
+        // never freed (like the other per-site words the backends bake in
+        // by address).
+        let cache = store.generic_send_cache(callid);
         ir.push(AsmInst::GuardSendResolvable {
             callid,
             recv,
@@ -4287,12 +4380,63 @@ impl AbstractState {
     }
 
     pub(super) fn compile_yield(&mut self, ir: &mut AsmIr, store: &Store, callid: CallSiteId) {
+        self.compile_yield_to(ir, store, callid, None)
+    }
+
+    ///
+    /// `recv.call(..)` on a Proc as the generic `yield` to it
+    /// (`builtins::proc::proc_call_inline`).
+    ///
+    /// A `Symbol#to_proc` Proc is not yielded to from here: the method it
+    /// names would be entered from this frame, with no `Proc#call` frame
+    /// for `__callee__` and its relatives to read the Symbol off. The
+    /// guard in front deopts on one, and a site that keeps meeting them
+    /// is stamped and takes the ordinary call from its recompile on
+    /// (`JitContext::pure_helper_miss`, as for a helper that declines).
+    ///
+    pub(crate) fn compile_proc_call(
+        &mut self,
+        ir: &mut AsmIr,
+        ctx: &JitContext,
+        store: &Store,
+        callid: CallSiteId,
+    ) {
+        self.compile_yield_to(ir, store, callid, Some(ctx))
+    }
+
+    ///
+    /// The generic `yield` at the call site *callid*: to the frame's
+    /// block, or, with *proc_call* ([`Self::compile_proc_call`]), to the
+    /// Proc that is the site's receiver.
+    ///
+    fn compile_yield_to(
+        &mut self,
+        ir: &mut AsmIr,
+        store: &Store,
+        callid: CallSiteId,
+        proc_call: Option<&JitContext>,
+    ) {
         let callinfo = &store[callid];
         let dst = callinfo.dst;
         self.write_back_recv_and_callargs(ir, &callinfo);
         let using_fpr = self.get_using_fpr(ir);
         let error = ir.new_error(self);
         let evict = ir.new_evict();
+        let proc = proc_call.map(|ctx| {
+            // Before the continuation frame is laid out: the exit resumes
+            // the interpreter at this call.
+            let recv = callinfo.recv;
+            let miss = ctx.pure_helper_miss(self, ir);
+            ir.inline(move |r#gen, _, labels, _| {
+                let miss = r#gen.deopt_label(
+                    labels,
+                    miss,
+                    crate::jitgen::deopt_log::DeoptCause::Value(GP::Rdi),
+                );
+                r#gen.guard_block_proc(recv, &miss);
+            });
+            recv
+        });
         // Stack check only: the block body polls at its entry
         // (`InitMethod` / `vm_init`) on every yield.
         self.check_stack(ir);
@@ -4317,6 +4461,7 @@ impl AbstractState {
         ir.push(AsmInst::Yield {
             callid,
             simple,
+            proc,
             error,
             evict,
         });
@@ -5063,10 +5208,12 @@ impl AbstractState {
             // length or a non-Array operand (whose bind may coerce or
             // raise) falls back to the generic runtime inside the emitted
             // code. No keywords exist on either side (`kw_may_exists` /
-            // `no_keyword`), so no kw-rest guard is needed, and without
-            // keyword syntax at the call site no ruby2_keywords promotion
-            // can apply. A non-forwarding splat operand is an ordinary
-            // evaluated slot, so no source routing applies either.
+            // `no_keyword`), so no kw-rest guard is needed. An Array
+            // whose last element is a `ruby2_keywords` Hash still carries
+            // keywords in flight, for which this callee gets an unflagged
+            // copy: the lowering leaves that Array to the runtime too. A
+            // non-forwarding splat operand is an ordinary evaluated slot,
+            // so no source routing applies either.
             self.materialize_virtual_args(ir, callsite);
             self.write_back_recv_and_callargs(ir, callsite);
             let error = ir.new_error(self);

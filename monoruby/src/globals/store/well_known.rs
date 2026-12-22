@@ -25,6 +25,13 @@ pub(super) const TO_S_SHORTCUT_CLASSES: [ClassId; 8] = [
 /// `to_s`.
 const TO_S_ALL_BUILTIN: u8 = u8::MAX;
 
+/// The native builtins with a block form, and the form's name: see
+/// [`Store::block_form_name`].
+const BLOCK_FORMS: &[(ClassId, &str, &str)] = &[
+    (ARRAY_CLASS, "max", "__max_block"),
+    (ARRAY_CLASS, "min", "__min_block"),
+];
+
 /// The word `Store::to_s_builtin_at` holds for `classes` at `version`.
 const fn to_s_memo(version: u32, classes: u8) -> u64 {
     (version as u64) << 8 | classes as u64
@@ -90,6 +97,11 @@ pub(super) struct WellKnown {
     /// the runtime name lookup — see `CallSiteInfo::send_direct` and
     /// `JitContext::compile_method_call`.
     object_send_fids: Vec<FuncId>,
+    /// The native builtins that have a block form, each with the name of
+    /// the form; see [`Store::block_form_of`].
+    block_forms: HashMap<FuncId, IdentId>,
+    /// [`BLOCK_FORMS`]' names, interned: (method, its block form).
+    block_form_names: Vec<(IdentId, IdentId)>,
     /// Receiver escape summaries of builtins (`RecvEscape`).
     recv_escape: HashMap<FuncId, inline::RecvEscape>,
     /// `BasicObject#==`: the `==` that is object identity.
@@ -154,6 +166,11 @@ impl WellKnown {
             errno_numbers: vec![],
             errno_ivar: None,
             object_send_fids: vec![],
+            block_forms: HashMap::default(),
+            block_form_names: BLOCK_FORMS
+                .iter()
+                .map(|(_, name, form)| (IdentId::get_id(name), IdentId::get_id(form)))
+                .collect(),
             recv_escape: HashMap::default(),
             identity_eq_fid: None,
             leaf_builtins: HashMap::default(),
@@ -351,6 +368,61 @@ impl Store {
     /// Whether `fid` is a builtin `send` / `__send__`.
     pub(crate) fn is_object_send(&self, fid: FuncId) -> bool {
         self.well_known.object_send_fids.contains(&fid)
+    }
+
+    ///
+    /// The name of the block form of a method called *name* with a
+    /// literal block and no argument, when some builtin has one.
+    ///
+    /// A block form is a native builtin's twin written in Ruby for the
+    /// one shape `recv.name { .. }`: a loop that yields, private, under
+    /// this name (`Array#__max_block` in builtins/array.rb). A site of
+    /// that shape that resolves to the native runs the form instead
+    /// ([`Self::block_form_of`]), and the JIT compiles the block into
+    /// its loop, where the native calls it once per element from Rust.
+    /// The name keeps resolving to the native, so the forms without a
+    /// block lose nothing — the native's inline code, the elided
+    /// `[a, b].max` — which a Ruby method under the name itself would
+    /// cost them (#2613).
+    ///
+    pub(crate) fn block_form_name(&self, name: IdentId) -> Option<IdentId> {
+        self.well_known
+            .block_form_names
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, form)| *form)
+    }
+
+    ///
+    /// Record the block forms builtins/*.rb defines, once it has loaded:
+    /// each is tied to the native it stands for, and named after it, so
+    /// that its frame reads `Array#max` in a backtrace as the native's
+    /// does.
+    ///
+    pub(crate) fn record_block_forms(&mut self) {
+        for (class, name, form) in BLOCK_FORMS {
+            let (name, form) = (IdentId::get_id(name), IdentId::get_id(form));
+            let fid = |store: &Self, name| {
+                store
+                    .search_method_by_class_id(*class, name)
+                    .and_then(|e| e.func_id())
+            };
+            if let Some(native) = fid(self, name)
+                && matches!(self[native].kind, FuncKind::Builtin { .. })
+                && let Some(ruby) = fid(self, form)
+                && let Some(iseq) = self[ruby].is_iseq()
+            {
+                // A frame of the form is a frame of the method.
+                self[ruby].set_name(name);
+                self[iseq].rename(name);
+                self.well_known.block_forms.insert(native, form);
+            }
+        }
+    }
+
+    /// The name of *fid*'s block form, if it is a native that has one.
+    pub(crate) fn block_form_of(&self, fid: FuncId) -> Option<IdentId> {
+        self.well_known.block_forms.get(&fid).copied()
     }
 
     pub(crate) fn set_recv_escape(&mut self, fid: FuncId, info: inline::RecvEscape) {
@@ -760,6 +832,7 @@ impl Store {
     /// formats directly. Called once, when the builtins (the Rust ones and
     /// the Ruby core library) have finished defining themselves.
     pub(crate) fn record_builtin_to_s(&mut self) {
+        self.record_proc_call();
         let resolved = TO_S_SHORTCUT_CLASSES.map(|class_id| {
             self.search_method_by_class_id(class_id, IdentId::TO_S)
                 .and_then(|e| e.func_id())

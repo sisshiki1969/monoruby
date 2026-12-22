@@ -1,4 +1,5 @@
 use crate::bytecodegen::BinOpK;
+use crate::codegen::jitgen::lir::ImmediateIsA;
 use crate::executor::BinaryOpFn;
 use crate::executor::inline::InlineFuncInfo;
 
@@ -978,10 +979,34 @@ impl<'a> JitContext<'a> {
                 state.def_C(dst, Immediate::bool(answer));
                 return Ok(BinaryLowering::Emitted);
             }
+            // A value of any class: the test itself, which asks the class
+            // of the value at run time. What can be settled now is the
+            // answer of the classes immediates have — for most targets
+            // "none of them", one test of the tag bits — and, for a class
+            // target, where it stands on the chain of its subclasses, so
+            // that a heap value is one compare of its class's display
+            // instead of a walk to the root.
+            let imm = ImmediateIsA::new(ImmediateIsA::CLASSES.map(|class| {
+                let answer = crate::ancestry::answer(self.store, class, target.id())
+                    .expect("the classes of immediates have class objects");
+                self.assume_ancestry(class, target.id(), answer);
+                answer
+            }));
+            let depth = self.store.display_depth(target.id());
+            if let Some(slot) = self.wants_cond_flags(dst) {
+                // Only the branch ahead reads the answer: left in the
+                // condition flags.
+                let flags = state.gen_kind_of_flags(ir, slot, rhs, target.id(), imm, depth);
+                self.set_cond_flags(slot, flags);
+                return Ok(BinaryLowering::Emitted);
+            }
             state.load(ir, rhs, GP::Rdi);
             ir.push(AsmInst::KindOfConst {
                 reg: GP::Rdi,
                 class: target.id(),
+                imm,
+                depth,
+                flags: false,
             });
             // Leaves `Value::bool` in rax, exactly like the generic helper:
             // `binary_cmp` parks it in *dst*, for the `CondBr` to test.

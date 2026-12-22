@@ -234,6 +234,119 @@ fn set_iteration_mutation_raises() {
     run_test_error("s = Set[1, 2]; s.each { s.replace([9]) }");
 }
 
+// Issue #2636: what a Set raises when it is changed under a walk of
+// itself is worded for a Set (CRuby's set.c), not for the Hash that holds
+// its members here.
+#[test]
+fn set_add_during_iteration_message() {
+    run_test(
+        r##"
+    res = []
+    t = ->(&b) { begin; b.call; res << :ok; rescue => e; res << [e.class, e.message]; end }
+    # a new member, through every walk
+    t.() { s = Set[1, 2]; s.each { s << 99 } }
+    t.() { s = Set[1, 2]; s.each { s.add(99) } }
+    t.() { s = Set[1, 2]; s.each { s.add?(99) } }
+    t.() { s = Set[1, 2]; s.select! { s << 98; true } }
+    t.() { s = Set[1, 2]; s.reject! { s << 98; false } }
+    t.() { s = Set[1, 2]; s.keep_if { s << 98; true } }
+    t.() { s = Set[1, 2]; s.delete_if { s << 98; false } }
+    t.() { s = Set[1, 2]; s.map! { |x| s << 98; x } }
+    t.() { s = Set[1, 2]; s.map { |x| s << 97; x } }
+    t.() { s = Set[1, 2]; s.classify { |x| s << 97; x } }
+    t.() { s = Set[1, 2]; e = s.each; e.next; s << 97 }
+    t.() { s = Set["a"]; s.each { s << "b" } }
+    t.() { s = Set["a"].compare_by_identity; s.each { s << "a".dup } }
+    t.() { s = Set.new(1..100); s.each { s << 1000 } }
+    # a member it has is no change
+    t.() { s = Set[1, 2]; s.each { s << 1 }; res << s.to_a }
+    t.() { s = Set[1, 2]; s.each { res << s.add?(1) } }
+    t.() { s = Set.new(1..100); s.each { s << 50 }; res << s.size }
+    # frozenness is reported first
+    t.() { s = Set[1, 2].freeze; s.each { s << 99 } }
+    t.() { s = Set[1, 2].freeze; s.each { s.add?(1) } }
+    # a Hash keeps its own wording
+    t.() { h = {1 => 1}; h.each { h[5] = 1 } }
+    res
+    "##,
+    );
+}
+
+#[test]
+fn set_add_during_iteration_hashes_as_cruby() {
+    // Under a walk, a member is hashed once by `add` / `add?`, as it is
+    // by `add` outside one.
+    run_test(
+        r##"
+    class K2636
+      attr_reader :n
+      def initialize(n) = @n = n
+      def hash = ($h2636 << @n; @n.hash)
+      def eql?(o) = ($e2636 << @n; @n == o.n)
+    end
+    $h2636 = []; $e2636 = []
+    res = []
+    s = Set[K2636.new(1)]
+    c = ->(&b) { $h2636.clear; $e2636.clear; (b.call rescue res << $!.message); res << [$h2636.dup, $e2636.dup] }
+    c.() { s.each { s << K2636.new(3) } }
+    c.() { s.each { s << K2636.new(1) } }
+    c.() { s.each { s.add?(K2636.new(3)) } }
+    c.() { s.each { res << s.add?(K2636.new(1)) } }
+    c.() { s << K2636.new(1) }
+    c.() { res << s.add?(K2636.new(1)) }
+    c.() { s << K2636.new(5) }
+    c.() { s.merge([K2636.new(5), K2636.new(6)]) }
+    res << s.size
+    "##,
+    );
+}
+
+#[test]
+fn set_merge_and_replace_during_iteration_message() {
+    run_test(
+        r##"
+    res = []
+    t = ->(&b) { begin; b.call; res << :ok; rescue => e; res << [e.class, e.message]; end }
+    # merge refuses whatever it is given
+    t.() { s = Set[1, 2]; s.each { s.merge([99]) } }
+    t.() { s = Set[1, 2]; s.each { s.merge([1, 2]) } }
+    t.() { s = Set[1, 2]; s.each { s.merge(Set[99]) } }
+    t.() { s = Set[1, 2]; s.each { s.merge } }
+    t.() { s = Set[1, 2]; s.each { s.merge(3) } }
+    t.() { s = Set[1, 2].freeze; s.each { s.merge([3]) } }
+    t.() { Set[1, 2].merge(3) }
+    # the methods that rebuild the set
+    t.() { s = Set[1, 2]; s.each { s.replace([9]) } }
+    t.() { s = Set[1, 2]; s.each { s.replace([1, 2]) } }
+    t.() { s = Set[1, 2]; s.each { s.replace(Set[1, 2]) } }
+    t.() { s = Set[1, 2]; s.each { s.replace(3) } }
+    t.() { s = Set[1, 2].freeze; s.each { s.replace([3]) } }
+    t.() { s = Set[1, 2]; s.each { s.replace(s) }; res << s.to_a }
+    t.() { s = Set[1, 2]; res << s.replace(s).equal?(s) << s.to_a }
+    n = 0
+    t.() { s = Set[1, 2]; s.each { s.map! { |x| n += 1; x + 10 } } }
+    res << n
+    t.() { s = Set[1, 2]; s.each { s.collect! { |x| x } } }
+    t.() { s = Set[1, 2].freeze; s.each { s.map! { 1 } } }
+    t.() { s = Set[1, Set[2]]; s.each { s.flatten! } }
+    t.() { s = Set[1, 2]; s.each { res << s.flatten! } }
+    t.() { s = Set[1, 2]; s.each { s.send(:initialize_copy, Set[5]) } }
+    # compare_by_identity: refused unless the set already compares so
+    t.() { s = Set[1, 2]; s.each { s.compare_by_identity } }
+    t.() { s = Set[1, 2].compare_by_identity; s.each { s.compare_by_identity } }
+    t.() { s = Set[1, 2].freeze; s.each { s.compare_by_identity } }
+    t.() { s = Set[1, 2].compare_by_identity.freeze; res << s.compare_by_identity.equal?(s) }
+    # what stays allowed
+    t.() { s = Set[1, 2]; s.each { s.clear }; res << s.to_a }
+    t.() { s = Set[1, 2]; s.each { s.delete(1) }; res << s.to_a }
+    t.() { s = Set[1, 2]; s.each { s.subtract([1]) }; res << s.to_a }
+    t.() { s = Set[1, 2]; s.each { s.select! { |x| x == 1 } }; res << s.to_a }
+    t.() { s = Set[1, 2]; s.each { res << (s | [5]).to_a << (s ^ [5]).to_a } }
+    res
+    "##,
+    );
+}
+
 #[test]
 fn set_misc() {
     run_tests(&[

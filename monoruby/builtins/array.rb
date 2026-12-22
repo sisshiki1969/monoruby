@@ -236,6 +236,81 @@ class Array
     elem
   end
 
+  # `sort_by` on an Array: the block's values are gathered by a loop
+  # here, so that the JIT compiles the block into it, and the elements
+  # are ordered by them natively (`__sort_by_keys`). The elements are
+  # taken as the block is given them, the receiver being the block's to
+  # change. Without a block, or for a subclass with its own `each`
+  # (#2219), it is Enumerable's method.
+  def sort_by
+    return super unless block_given? && __each_basic?
+    keys = []
+    vals = []
+    i = 0
+    while i < __size
+      x = __aref(i)
+      keys << yield(x)
+      vals << x
+      i += 1
+    end
+    __sort_by_keys(keys, vals)
+  end
+
+  def sort_by!
+    return __sized_enum(__frame_this_func, :__size) unless block_given?
+    __modify_check if frozen?
+    # CRuby's is `replace(sort_by { .. })`, which a subclass's `each` is
+    # part of.
+    return __sort_by_keys!(nil, sort_by { |x| yield(x) }) unless __each_basic?
+    keys = []
+    vals = []
+    i = 0
+    while i < __size
+      x = __aref(i)
+      keys << yield(x)
+      vals << x
+      i += 1
+    end
+    __sort_by_keys!(keys, vals)
+  end
+
+  # The block forms of `max` / `min`: what `ary.max { |a, b| .. }` runs
+  # in place of the native method, so that the JIT compiles the block
+  # into this loop (`Store::block_form_name`). Nothing else reaches them:
+  # the names resolve to the native methods, which do the same from Rust
+  # (`min_max_block` in src/builtins/array.rs) — the element is the
+  # block's first argument and the running extreme its second, and the
+  # length is read every round, the block being free to change the
+  # receiver. Their frames are named after the methods.
+  def __max_block
+    return nil if __size == 0
+    best = __aref(0)
+    i = 1
+    while i < __size
+      x = __aref(i)
+      c = yield(x, best)
+      c = __cmpint(c, x, best) unless c.is_a?(::Integer)
+      best = x if c > 0
+      i += 1
+    end
+    best
+  end
+
+  def __min_block
+    return nil if __size == 0
+    best = __aref(0)
+    i = 1
+    while i < __size
+      x = __aref(i)
+      c = yield(x, best)
+      c = __cmpint(c, x, best) unless c.is_a?(::Integer)
+      best = x if c < 0
+      i += 1
+    end
+    best
+  end
+  private :__max_block, :__min_block
+
   def map!
     return __sized_enum(__frame_this_func, :__size) unless block_given?
     raise FrozenError, "can't modify frozen #{self.class}: #{self.inspect}" if frozen?

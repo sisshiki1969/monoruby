@@ -116,10 +116,22 @@ fn compare_by_identity(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    lfp.self_val().ensure_not_frozen(&globals.store)?;
     lfp.expect_no_block()?;
-    lfp.self_val().as_hash().compare_by_identity(vm, globals)?;
-    Ok(lfp.self_val())
+    let self_val = lfp.self_val();
+    let mut hash = self_val.as_hash();
+    // As `Hash#compare_by_identity`: a Set that already compares by
+    // identity is answered as it is, frozen or under a walk.
+    if hash.is_compare_by_identity() {
+        return Ok(self_val);
+    }
+    self_val.ensure_not_frozen(&globals.store)?;
+    if hash.iter_active() {
+        return Err(MonorubyErr::runtimeerr(
+            "compare_by_identity during iteration",
+        ));
+    }
+    hash.compare_by_identity(vm, globals)?;
+    Ok(self_val)
 }
 
 ///
@@ -289,6 +301,40 @@ fn is_set(val: Value, store: &Store) -> bool {
     val.is_kind_of(store, SET_CLASS)
 }
 
+/// `set_i_add`: enter `val` into `set`, a Set that is being mutated in
+/// place. While a walk of `set` is under way only a member it already
+/// has may be "added", which changes nothing, and a new one raises in a
+/// Set's own words. The store would raise too, but as the Hash the
+/// members are kept in: "can't add a new key into hash during iteration".
+/// Either way the member's `#hash` is sent once, as in CRuby.
+fn set_add(set: Value, val: Value, vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+    let mut hash = set.as_hash();
+    if hash.iter_active() {
+        if !hash.inner().contains_key(val, vm, globals)? {
+            return Err(new_item_during_iteration());
+        }
+        return Ok(());
+    }
+    hash.aset(val, Value::bool(true), vm, globals)
+}
+
+/// CRuby's `no_new_item`.
+fn new_item_during_iteration() -> MonorubyErr {
+    MonorubyErr::runtimeerr("can't add a new item into set during iteration")
+}
+
+/// What the methods that rebuild a Set in place (`replace`, `collect!`,
+/// `flatten!`) raise while a walk of it is under way: CRuby's
+/// `set_i_initialize_copy` / `set_i_replace`.
+fn check_replace_during_iteration(set: Value) -> Result<()> {
+    if set.as_hash().iter_active() {
+        return Err(MonorubyErr::runtimeerr(
+            "cannot replace set during iteration",
+        ));
+    }
+    Ok(())
+}
+
 /// Convert an enumerable Value to a Vec of elements, each of which is
 /// also pushed onto the temp stack: the callers run Ruby (`#hash` /
 /// `#eql?`) between one element and the next, while the elements of a
@@ -407,9 +453,8 @@ fn add(
     val: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    self_val
-        .as_hash_mut(&globals.store)?
-        .aset(val, Value::bool(true), vm, globals)?;
+    self_val.ensure_not_frozen(&globals.store)?;
+    set_add(self_val, val, vm, globals)?;
     Ok(self_val)
 }
 
@@ -429,14 +474,16 @@ fn add_q(
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
-    let already = self_val.as_hashmap_inner().contains_key(val, vm, globals)?;
-    if already {
-        Ok(Value::nil())
-    } else {
-        self_val
-            .as_hash().aset(val, Value::bool(true), vm, globals)?;
-        Ok(self_val)
+    let mut hash = self_val.as_hash();
+    if hash.inner().contains_key(val, vm, globals)? {
+        return Ok(Value::nil());
     }
+    // A new member: [`set_add`] without its lookup, which was just made.
+    if hash.iter_active() {
+        return Err(new_item_during_iteration());
+    }
+    hash.aset(val, Value::bool(true), vm, globals)?;
+    Ok(self_val)
 }
 
 ///
@@ -663,11 +710,7 @@ fn initialize_copy(
     // As in CRuby, before `other` is looked at. The copied table carries
     // no iteration count, so the walk under way would release its guard
     // on a table that never took it.
-    if self_val.as_hash().iter_active() {
-        return Err(MonorubyErr::runtimeerr(
-            "cannot replace set during iteration",
-        ));
-    }
+    check_replace_during_iteration(self_val)?;
     if !is_set(other, &globals.store) {
         return Err(MonorubyErr::wrong_argument_type(
             &globals.store,
@@ -698,13 +741,19 @@ fn merge(
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
+    // `set_i_merge` refuses outright while a walk is under way: before
+    // an argument is looked at, and whether or not it would add anything.
+    if self_val.as_hash().iter_active() {
+        return Err(MonorubyErr::runtimeerr(
+            "cannot add to set during iteration",
+        ));
+    }
     for arg in args.iter().copied() {
         vm.with_temp_scope(|vm| {
             let elems = enum_to_vec(vm, globals, arg)?;
             for elem in elems {
-                self_val
-                    .as_hash()
-                    .aset(elem, Value::bool(true), vm, globals)?;
+                // An element's `#hash` may have started a walk.
+                set_add(self_val, elem, vm, globals)?;
             }
             Ok(())
         })?;
@@ -753,6 +802,13 @@ fn replace(
 ) -> Result<Value> {
     let self_val = lfp.self_val();
     self_val.ensure_not_frozen(&globals.store)?;
+    // A Set replaced with itself stands as it is, even under a walk
+    // (`set_i_initialize_copy` answers before its iteration check).
+    if self_val.id() == arg.id() {
+        return Ok(self_val);
+    }
+    // Before the argument is looked at, as in CRuby.
+    check_replace_during_iteration(self_val)?;
     // Replacing with a Set adopts *its* comparison mode, in both directions
     // — CRuby implements this as `rb_hash_replace`, which copies the source
     // hash wholesale. Any other Enumerable leaves `self`'s mode alone.
@@ -768,8 +824,7 @@ fn replace(
             self_val.as_hash().set_compare_by_identity_empty(ident)?;
         }
         for elem in elems {
-            self_val
-                .as_hash().aset(elem, Value::bool(true), vm, globals)?;
+            set_add(self_val, elem, vm, globals)?;
         }
         Ok(self_val)
     })
@@ -1365,6 +1420,10 @@ fn collect_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr)
             Ok(())
         })?;
         let self_val = lfp.self_val();
+        // A walk that encloses this call. The block has run for every
+        // member by now, as in CRuby, whose `set_i_collect` ends in
+        // `set_i_initialize_copy`.
+        check_replace_during_iteration(self_val)?;
         // CRuby rebuilds `self` from a freshly allocated Set of the same
         // class — and, since 4.0.9, the same comparison mode — so the mapped
         // elements are compared the way `self` compares and the flag stays.
@@ -1372,8 +1431,7 @@ fn collect_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr)
         let n = vm.temp_at(new_elems_idx).as_array().len();
         for i in 0..n {
             let elem = vm.temp_at(new_elems_idx).as_array()[i];
-            self_val
-                .as_hash().aset(elem, Value::bool(true), vm, globals)?;
+            set_add(self_val, elem, vm, globals)?;
         }
         Ok(self_val)
     })
@@ -1457,10 +1515,11 @@ fn flatten_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
         // `replace(self, flatten(self))`: the flattened set compares like
         // `self` (since 4.0.9), so the flag survives the swap.
         let self_val = lfp.self_val();
+        check_replace_during_iteration(self_val)?;
         self_val.as_hash().clear()?;
         let new_keys = set_keys(result);
         for k in new_keys {
-            self_val.as_hash().aset(k, Value::bool(true), vm, globals)?;
+            set_add(self_val, k, vm, globals)?;
         }
         Ok(self_val)
     })
@@ -1746,12 +1805,40 @@ fn divide(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -
 ///
 /// - reset -> self
 ///
+/// The members are entered again into a table of their own, which
+/// replaces the receiver's once every member has been hashed: a member
+/// mutated after it was added is found again under its current `#hash`,
+/// members that have become `eql?` collapse into the first of them, and a
+/// `#hash` that raises leaves the receiver as it was (CRuby's
+/// `set_i_reset`; `Hash#rehash` is the same operation on a Hash).
+///
 /// [https://docs.ruby-lang.org/ja/latest/method/Set/i/reset.html]
 #[monoruby_builtin]
-fn reset(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    // In CRuby, reset rebuilds the internal hash. For us, it's a no-op since
-    // our hash is always consistent.
-    Ok(lfp.self_val())
+fn reset(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let hash = self_val.as_hash();
+    // As in CRuby, frozenness is reported before the walk under way.
+    self_val.ensure_not_frozen(&globals.store)?;
+    if hash.iter_active() {
+        return Err(MonorubyErr::runtimeerr("reset during iteration"));
+    }
+    // A copy for its comparison mode.
+    let mut inner = hash.inner().clone_inner();
+    inner.as_mut().clear()?;
+    let tmp = Value::hash_from_inner(inner);
+    vm.with_temp_scope(|vm| {
+        vm.temp_push(tmp);
+        hash.walk(vm, globals, |vm, globals, _, k, v| {
+            // A member `eql?` to one already entered is dropped: the
+            // store keeps the key it has.
+            tmp.as_hash().insert(k, v, vm, globals)?;
+            Ok(false)
+        })?;
+        self_val
+            .as_hash_mut(&globals.store)?
+            .replace_inner(tmp.as_hash().inner().clone_inner());
+        Ok(self_val)
+    })
 }
 
 ///

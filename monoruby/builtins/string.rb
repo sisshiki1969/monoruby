@@ -26,109 +26,18 @@ class String
   __define_twin :to_str, :to_s
 
   def insert(index, other)
+    # `rb_str_insert`: -1 appends, any other negative index counts from
+    # one past the end, and the rest is `rb_str_update(str, pos, 0,
+    # other)` -- `[]=`, which converts `other` before it range-checks
+    # the index and names the index it was given in its IndexError.
     index = __num2long(index)
-    # `rb_str_update` converts the replacement before it range-checks
-    # the index, so an unconvertible `other` is a TypeError even when
-    # the index is out of range.
-    other = other.is_a?(String) ? other : __to_str(other)
-    if index < 0
-      index = self.size + 1 + index
-    end
-    if index < 0 || index > self.size
-      raise IndexError, "index #{index} out of string"
-    end
-    self[index, 0] = other
-    self
-  end
-
-  def concat(*args)
-    # `rb_str_concat_multi`: with more than one argument the parts are
-    # gathered into a buffer first and appended in one go, so an
-    # argument that *is* the receiver contributes the value it had on
-    # entry — `str.concat str, str` triples it rather than quadrupling
-    # it. The buffer carries the receiver's encoding so a codepoint
-    # argument is interpreted as it would have been against `self`.
-    #
-    # The append goes through the hidden `__shl` primitive rather than
-    # `<<`: a subclass may alias `<<` to `concat` and call `super` from
-    # there (ActiveSupport::SafeBuffer), which would recurse forever.
-    if args.size > 1
-      buf = +""
-      buf.force_encoding(encoding)
-      args.each do |arg|
-        buf.__shl(arg)
-      end
-      __shl(buf)
-    elsif args.size == 1
-      __shl(args[0])
+    if index == -1
+      __shl(other.is_a?(String) ? other : __to_str(other))
+    else
+      index += 1 if index < 0
+      self[index, 0] = other
     end
     self
-  end
-
-  def prepend(*args)
-    return self if args.empty?
-    # Build the whole head first: splicing one argument at a time
-    # re-reads an argument that *is* the receiver after it has already
-    # grown (`s.prepend(s, s)`).
-    head = +""
-    args.each { |arg| head << (arg.is_a?(String) ? arg : __to_str(arg)) }
-    self[0, 0] = head
-    self
-  end
-
-  def delete_suffix(suffix)
-    s = suffix.is_a?(String) ? suffix : __to_str(suffix)
-    # `deleted_suffix_length` refuses a suffix that is broken in its
-    # own encoding before it compares anything, so the bytes may match
-    # (`end_with?` says so) and still not be deleted.
-    return dup unless s.valid_encoding?
-    if end_with?(s)
-      self[0, length - s.length]
-    else
-      dup
-    end
-  end
-
-  def delete_suffix!(suffix)
-    # A frozen receiver raises whether or not the suffix matches.
-    raise FrozenError.new("can't modify frozen String: #{inspect}", receiver: self) if frozen?
-    s = suffix.is_a?(String) ? suffix : __to_str(suffix)
-    # Deleting an empty suffix changes nothing, so the bang form
-    # reports "no change" rather than returning self; a broken suffix
-    # deletes nothing either (see `delete_suffix`).
-    if !s.empty? && s.valid_encoding? && end_with?(s)
-      result = self[0, length - s.length]
-      replace(result)
-      self
-    else
-      nil
-    end
-  end
-
-  # The non-Regexp arm of `partition`; the Regexp arm is native (see
-  # `partition_main` in builtins/string.rs), because the `$~` its search
-  # sets has to land on the caller's frame, not on this method's.
-  def __partition_str(sep)
-    empty = "".dup.force_encoding(self.encoding)
-    s = sep.is_a?(String) ? sep : __to_str(sep)
-    i = index(s)
-    if i
-      [self[0, i], s, self[i + s.length..-1]]
-    else
-      [self[0, length], empty, empty.dup]
-    end
-  end
-
-  # The non-Regexp arm of `rpartition`; see `__partition_str`.
-  def __rpartition_str(sep)
-    empty = "".dup.force_encoding(self.encoding)
-    s = sep.is_a?(String) ? sep : __to_str(sep)
-    i = rindex(s)
-    if i
-      [self[0, i], s, self[i + s.length..-1]]
-    else
-      [empty, empty.dup, self[0, length]]
-    end
   end
 
   # `rb_str_each_byte`: the length is re-read every iteration, so a
@@ -153,17 +62,31 @@ class String
     self
   end
 
-  def upto(max, exclusive = false, &block)
+  # `rb_str_upto_each`'s "both ends are all digits" test.
+  def __all_digits?
+    n = bytesize
+    return false if n == 0
+    i = 0
+    while i < n
+      b = getbyte(i)
+      return false if b < 48 || b > 57
+      i += 1
+    end
+    true
+  end
+
+  def upto(max, exclusive = false)
     # CRuby coerces `max` via `to_str`; anything else (Integer,
     # Symbol, an object without `to_str`) raises TypeError before
     # we look at length / `<=>`.
     max = __to_str(max) unless max.is_a?(String)
-    return to_enum(:upto, max, exclusive) unless block
+    return to_enum(:upto, max, exclusive) unless block_given?
     # Encoding compatibility: CRuby raises `Encoding::CompatibilityError`
     # when the receiver and `max` have incompatible encodings (matters
     # for non-ASCII content; pure-ASCII strings remain compatible
     # across all ASCII-compatible encodings).
-    if Encoding.compatible?(self, max).nil?
+    # Two ASCII-only Strings are compatible whatever their encodings.
+    if !(ascii_only? && max.ascii_only?) && Encoding.compatible?(self, max).nil?
       raise Encoding::CompatibilityError,
             "incompatible character encodings: #{self.encoding} and #{max.encoding}"
     end
@@ -176,15 +99,14 @@ class String
     #      (`"9".upto("A")` yields "9", ":", ";", "<", "=", ">", "?",
     #      "@", "A"). The default `succ` would jump "9"→"10", which
     #      would never reach a single-char max.
-    if !empty? && bytes.all? { |b| (48..57).cover?(b) } &&
-       !max.empty? && max.bytes.all? { |b| (48..57).cover?(b) }
+    if __all_digits? && max.__all_digits?
       from = self.to_i
       to = max.to_i
       width = self.length
       if exclusive
-        from.upto(to - 1) { |i| block.call(i.to_s.rjust(width, "0")) }
+        from.upto(to - 1) { |i| yield i.to_s.rjust(width, "0") }
       else
-        from.upto(to) { |i| block.call(i.to_s.rjust(width, "0")) }
+        from.upto(to) { |i| yield i.to_s.rjust(width, "0") }
       end
       return self
     end
@@ -192,7 +114,7 @@ class String
       from = bytes[0]
       to = max.bytes[0]
       stop = exclusive ? to - 1 : to
-      (from..stop).each { |b| block.call(b.chr) }
+      (from..stop).each { |b| yield b.chr }
       return self
     end
     # CRuby's `rb_str_upto_each` walks until the current value equals
@@ -209,7 +131,7 @@ class String
       # The successor is taken before the block runs, as CRuby does, so
       # a block that mutates the yielded string cannot steer the walk.
       nxt = (exclusive || current != max) ? current.succ : nil
-      block.call(current)
+      yield current
       break if nxt.nil?
       current = nxt
       break if exclusive && current == max

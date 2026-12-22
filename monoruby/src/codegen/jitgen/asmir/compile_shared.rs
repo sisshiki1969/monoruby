@@ -948,8 +948,20 @@ impl Codegen {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(reg));
                 self.encode_linst(LInst::GuardArrayTy { reg, deopt });
             }
-            AsmInst::KindOfConst { reg, class } => {
-                self.encode_linst(LInst::KindOfConst { reg, class });
+            AsmInst::KindOfConst {
+                reg,
+                class,
+                imm,
+                depth,
+                flags,
+            } => {
+                self.encode_linst(LInst::KindOfConst {
+                    reg,
+                    class,
+                    imm,
+                    depth,
+                    flags,
+                });
             }
             AsmInst::ClassInToBool(reg, classes) => {
                 self.encode_linst(LInst::ClassInToBool { reg, classes });
@@ -1183,6 +1195,26 @@ impl Codegen {
             // into a Proc value (aarch64 bails on a live fpr / range overflow).
             AsmInst::BlockArgProxy { ret, outer, slot } => {
                 self.emit_block_arg_proxy(ret, outer, slot);
+            }
+            AsmInst::BlockParamTest {
+                outer,
+                slot,
+                yields,
+            } => self.emit_block_param_test(outer, slot, yields),
+            AsmInst::BlockParamRecv {
+                ret,
+                outer,
+                slot,
+                using_fpr,
+                pc,
+                deopt,
+            } => {
+                let deopt = self.deopt_label(
+                    labels,
+                    deopt,
+                    DeoptCause::Static("block parameter needs its Proc"),
+                );
+                self.emit_block_param_recv(ret, outer, slot, using_fpr, pc, &deopt);
             }
             AsmInst::BlockArg {
                 ret,
@@ -1474,10 +1506,6 @@ impl Codegen {
                 let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
                 self.emit_retry(pc, loop_jit_spill_bytes);
             }
-            AsmInst::Redo(pc) => {
-                let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
-                self.emit_redo(pc, loop_jit_spill_bytes);
-            }
             AsmInst::EnsureEnd {
                 pc,
                 spliced_break,
@@ -1514,11 +1542,12 @@ impl Codegen {
             AsmInst::Yield {
                 callid,
                 simple,
+                proc,
                 error,
                 evict,
             } => {
                 let error = labels[error].clone();
-                self.emit_yield(callid, simple, &error, evict);
+                self.emit_yield(callid, simple, proc, &error, evict);
             }
             // Generic send (target resolved at runtime): the admission test
             // deopts before anything is reserved; the send itself records its

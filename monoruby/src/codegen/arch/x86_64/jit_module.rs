@@ -34,6 +34,8 @@ impl JitModule {
         let stack_overflow = jit.label();
         let write_barrier = jit.label();
         let ivar_ty_observe = jit.label();
+        let yield_block = jit.label();
+        let yield_proxy = jit.label();
         let recompile_thunk = jit.label();
 
         // dispatch table.
@@ -64,6 +66,8 @@ impl JitModule {
             entry_panic,
             write_barrier,
             ivar_ty_observe,
+            yield_block,
+            yield_proxy,
             recompile_thunk,
             vm_dispatch: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             trace_base: dispatch.clone().into_boxed_slice().try_into().unwrap(),
@@ -200,6 +204,7 @@ impl JitModule {
             ret;
         }
 
+        self.gen_yield_block();
         // The shared half of every recompile / salvage point (see the field
         // doc): the request is in rax. The site's rsp is 16-byte aligned and
         // the `call` that got here pushed 8 bytes, hence the extra 8.
@@ -222,6 +227,87 @@ impl JitModule {
             ret;
         }
     }
+
+    ///
+    /// Generate `yield_block` and `yield_proxy` (see the field docs): the
+    /// block resolution `runtime::get_yield_data` does, for the two
+    /// handlers that need nothing but loads — a Proc, and the block
+    /// literal of a caller.
+    ///
+    /// The literal's frame is found as `Executor::get_block` and
+    /// `resolve_block_target` find it: from the control frame of the
+    /// frame the block was given to, `depth` control frames up. Its
+    /// control frame's LFP slot is read, not a pointer kept from an
+    /// earlier yield, because the frame moves to the heap when a Proc or
+    /// a Binding captures it. A chain that ends first belongs to a fiber
+    /// (the rest is the parent's), which is left to the helper.
+    ///
+    fn gen_yield_block(&mut self) {
+        let yield_block = self.yield_block.clone();
+        let yield_proxy = self.yield_proxy.clone();
+        let home_loop = self.jit.label();
+        let home = self.jit.label();
+        let proc_ret = self.jit.label();
+        let find = self.jit.label();
+        let found = self.jit.label();
+        let hop = self.jit.label();
+        let fail = self.jit.label();
+        monoasm! { &mut self.jit,
+        yield_block:
+            movq rdi, r14;
+        home_loop:
+            movq rax, [rdi - (LFP_OUTER)];
+            testq rax, rax;
+            jz   home;
+            movq rdi, rax;
+            jmp  home_loop;
+        home:
+            movq rax, [rdi - (LFP_BLOCK)];
+            testq rax, 0b1;
+            jnz  yield_proxy;
+            testq rax, rax;
+            jz   fail;
+            testq rax, 0b111;
+            jnz  fail;
+            cmpb [rax + (RVALUE_OFFSET_TY)], (ObjTy::PROC.get());
+            jne  fail;
+            // A Proc: its own outer frame (0: not answered) and FuncId.
+            movl rdx, [rax + (PROC_FUNCID_OFFSET)];
+            movq rax, [rax + (PROC_OUTER_OFFSET)];
+            cmpl rdx, (SYMBOL_TO_PROC_BODY_FUNCID.get());
+            jne  proc_ret;
+            xorq rdx, rdx;
+        proc_ret:
+            ret;
+        yield_proxy:
+            movq rsi, [rbx + (EXECUTOR_CFP)];
+        find:
+            cmpq rdi, [rsi - (CFP_LFP)];
+            jeq  found;
+            movq rsi, [rsi];
+            testq rsi, rsi;
+            jnz  find;
+        fail:
+            xorq rax, rax;
+            ret;
+        found:
+            movq rcx, rax;
+            shrq rcx, 1;
+            andq rcx, 0xffff;
+            jz   fail;
+        hop:
+            movq rsi, [rsi];
+            testq rsi, rsi;
+            jz   fail;
+            subq rcx, 1;
+            jnz  hop;
+            movq rdx, rax;
+            shrq rdx, 17;
+            movq rax, [rsi - (CFP_LFP)];
+            ret;
+        }
+    }
+
     ///
     /// Dump stack trace and go panic.
     ///

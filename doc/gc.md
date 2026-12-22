@@ -243,7 +243,10 @@ call-site には poll を置かない — `doc/threads.md` §8.3)。aarch64 back
    `ALLOC.with(|a| a.borrow_mut().gc(&Root { globals, executor }))`。
    drain できなかった保留シグナルがある poll では収集を次の poll へ延期する
    (`doc/signal.md` §4.1)。
-5. プリエンプトビットが立っていて `scheduler::preempt_ok()` なら `scheduler::pass`
+5. **ファイナライザの実行** — 収集の直後に `FinalizerTable::settle` が、その収集で
+   死んだオブジェクトのエントリを実行待ちの列へ移す。列が空でなければ
+   `Executor::run_pending_finalizers` がここで実行する(§6.6)。
+6. プリエンプトビットが立っていて `scheduler::preempt_ok()` なら `scheduler::pass`
    (タイムスライス切替。`doc/threads.md` §8.4)。
 
 ---
@@ -280,10 +283,11 @@ struct Metadata {          // rvalue.rs
 | 2 | `0b0000_0100` | CHILLED(`Symbol#to_s` 由来の準 frozen 文字列) |
 | 3 | `0b0000_1000` | **OLD**(old 世代へ昇格済み) |
 | 4 | `0b0001_0000` | WB_UNPROTECTED(shady 用に予約。現状**未使用** — §7.3) |
-| 5 | `0b0010_0000` | 空き(旧 REMEMBERED。「remembered set 登録済み」は専用ビットではなく **`OLD ∧ ¬WB_ARMED` で導出**する) |
+| 5 | `0b0010_0000` | FSTR(fstring 表に登録された String。旧 REMEMBERED で、「remembered set 登録済み」は専用ビットではなく **`OLD ∧ ¬WB_ARMED` で導出**する) |
 | 6 | `0b0100_0000` | **WB_ARMED**(old かつ未 remembered = 書き込みバリアの slow path 対象) |
 | 7 | `0b1000_0000` | CHILLED_LITERAL(リテラル由来の chilled 文字列;警告文言の出し分け用) |
-| 8..15 | 上位バイト | **age**(生存回数;`RGENGC_OLD_AGE` で昇格。上位バイトは age 専用 — 下位バイトのフラグはここに置かないこと) |
+| 8..14 | `0x7f00` | **age**(生存回数;`RGENGC_OLD_AGE` で昇格、`AGE_MAX` = 127 で飽和。`set_age` がまとめて書き換えるので、下位バイトのフラグはここに置かないこと) |
+| 15 | `0x8000` | FINALIZER(`ObjectSpace.define_finalizer` の表 `globals::FinalizerTable` にエントリがある。CRuby の `FL_FINALIZE` 相当。`dup` / `clone` はこのビットが立っているときだけ表を引く。`NEWBORN_FLAG_MASK` には含めず、コピーはビットなしで始まる) |
 
 新規オブジェクトは `flag == 1` なので、OLD / WB_ARMED はともに 0
 (= young・バリア対象外)、age は 0 から始まる。
@@ -429,6 +433,32 @@ GC 時間全体で −50% になった(§6.4 の変更込み。12 反復の GC �
 する(`alloc.rs`)。もしマイナーが到達可能なオブジェクトを解放していれば
 (バリア漏れ/remembered set 漏れ)、この走査が解放済みセルに到達し
 `RValue::mark` の `is_live` アサートが発火する。世代別 GC の健全性テスト。
+
+### 6.6 弱参照とファイナライザ(`Root::clear_weak_refs`, `executor.rs`)
+
+マークが終わり、まだ何も回収していない時点で `GCRoot::clear_weak_refs` が 1 回呼ばれる。
+マークビットが「この回で生きている」を意味し、かつ指す先のセルがまだ存在する唯一の窓。
+
+- `ObjectSpace::WeakMap` / `WeakKeyMap`(`weakmap.rs`)は、死んだ側を含む組を捨てる。
+- `ObjectSpace.define_finalizer` の表(`globals::FinalizerTable`)は callable だけを
+  ルートとして持ち、オブジェクトは弱く持つ。マークされなかったオブジェクトのエントリを
+  「死んだ」と記録し(`collect_dead`)、その時点のマークで WeakMap を掃除したうえで、
+  死んだオブジェクトとそこから辿れるものをマークし直す(`resurrect` →
+  `Allocator::scan_resurrected`)。この回では回収しない。`object_id` はアドレスなので、
+  ファイナライザが終わるまでセルを他のオブジェクトに渡せないため。昇格フェーズは
+  終わっているので加齢はしない。
+- 収集から戻ると `settle` が死んだエントリを登録順に実行待ちの列へ移し、`execute_gc` が
+  同じセーフポイントで実行する。実行待ちの列と実行中のエントリはルート。ファイナライザ内の
+  例外・`exit`・`throw` はそのファイナライザだけを止め、`$!` は元に戻す。実行中の収集で
+  新たに死んだものは列に足すだけで、入れ子では実行しない(`running`)。
+- 実行したオブジェクトは次の収集で普通に回収される。1 回のセーフポイントで
+  `FINALIZER_BATCH_FOR_GC`(16,384)個以上を実行したときは、すぐに次の収集を要求する。
+  死んだオブジェクトが 1 回分だけ残ることで、割り当てた全ページにセルが 1 つずつ残り、
+  空になるページがなくなってヒープが伸び続けるのを防ぐ(640 万個で 399 MB → 70 MB)。
+- プロセス終了時は、実行待ちの列、表の残りの順に実行する(`Executor::run_finalizers`)。
+
+CRuby との違い: 死んだオブジェクトの中身とそこから辿れるものが、収集 1 回分(旧世代なら
+次のメジャーまで)長く残る。CRuby は中身をすぐ解放し、セルだけを保持する。
 
 ---
 
@@ -718,7 +748,22 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 
 - バッファの末尾 1 ワードに wrapper の `Value` を置く(LFP_OUTER の 1 つ上)。
   `Lfp::mark` はそれを辿って wrapper をマークし、wrapper の `mark` が
-  フレームの中身(`mark_contents`)をマークする。
+  フレームの中身(`mark_captured`)をマークする。
+- wrapper がマークするレジスタは `self`・引数・ローカル変数だけで、式の
+  一時レジスタは含めない(#2696)。一時レジスタは起動(activation)のもので、
+  フレームを作った Proc / ブロック / Binding からは読めない。一方で最後に
+  使った式の値を持ち続けるので、wrapper がマークすると
+  `register(Object.new, proc { })` の `Object.new` が Proc の寿命だけ
+  生き続ける。境界は `Meta::temp_start`(バイトコード生成時に
+  `1 + local_num` を記録。0 は不明=全レジスタをローカル扱い。ネイティブ
+  関数と、ローカルが 254 個を超える本体)。
+- 起動がまだ実行中の退避フレームは一時レジスタも必要(退避後はインタプリタが
+  ヒープ側のコピーで走る)。これは `Executor::mark` の制御フレーム走査が
+  `Lfp::mark_running` で wrapper に加えて一時レジスタを直接マークする。
+  スレッド・ファイバーの中断中のフレームも、それぞれの `Executor` の
+  制御フレーム走査で同じく拾われる。実行中フレームの一時レジスタは
+  `reg_num` まですべてマークするので、戻った呼び出しの引数はレジスタが
+  再利用されるまで残る(#2715)。
 - フレームに到達できなくなれば、スイープが wrapper の `release()` でバッファを解放する。
 
 ---

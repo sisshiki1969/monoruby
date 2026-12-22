@@ -1168,6 +1168,222 @@ fn teq_class_inline_shapes() {
     );
 }
 
+/// A class target is answered from the class displays
+/// (`ClassInfoTable::displays`): one compare at the target's depth,
+/// whatever the class of the value. Every way a value comes by its class
+/// has to put the right display behind it — a subclass, a deep chain, a
+/// class with included and prepended modules, an anonymous class, a
+/// `dup` of a class, a Struct and a Data, an exception, an object with a
+/// singleton class, an `extend`ed one, a class object (whose class is a
+/// metaclass), a `BasicObject` — for targets at every depth, shallower
+/// and deeper than the value's own class. Sites see all of them in turn,
+/// so none is decided at compile time.
+#[test]
+fn teq_class_display_shapes() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            3.times do
+              VALS.each do |v|
+                out << probe_case(v) << probe_values(v) << probe_core(v)
+              end
+            end
+            out.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            module M; end
+            module P; end
+            class A; end
+            class B < A; include M; end
+            class C < B; prepend P; end
+            class D0; end
+            class D1 < D0; end
+            class D2 < D1; end
+            class D3 < D2; end
+            class D4 < D3; end
+            class D5 < D4; end
+            class D6 < D5; end
+            class D7 < D6; end
+            class D8 < D7; end
+            Anon = Class.new(C)
+            Dup = B.dup
+            St = Struct.new(:a)
+            class St2 < St; end
+            Dt = Data.define(:a)
+            class Err < ArgumentError; end
+            class Base < BasicObject; def me = 1; end
+            class Sub < String; end
+            class Meta; class << self; def hi = 1; end; end
+            single = C.new
+            def single.hi = 1
+            ext = B.new
+            ext.extend(Comparable)
+            ext2 = A.new
+            ext2.extend(M)
+            VALS = [1, 2**70, 1.5, 1.0e300, :sym, nil, true, false, "s", Sub.new, [1], { a: 1 },
+                    1..2, /re/, A.new, B.new, C.new, D0.new, D3.new, D8.new, Anon.new, Dup.new,
+                    St.new(1), St2.new(1), Dt.new(a: 1), Err.new, RuntimeError.new, Base.new,
+                    single, ext, ext2, A, C, Meta, M, Class, single.singleton_class, Comparable,
+                    proc { 1 }, 3r, 2i, Object.new]
+            def probe_case(v)
+              case v
+              when D8 then :d8
+              when D5 then :d5
+              when D1 then :d1
+              when Anon then :anon
+              when C then :c
+              when Dup then :dup
+              when B then :b
+              when A then :a
+              when St2 then :st2
+              when St then :st
+              when Dt then :dt
+              when Err then :err
+              when StandardError then :std
+              when Class then :class
+              when Module then :module
+              else :none
+              end
+            end
+            def probe_values(v)
+              [D0 === v, D4 === v, D8 === v, A === v, B === v, C === v, Anon === v, Dup === v,
+               Struct === v, Exception === v, ArgumentError === v, Object === v, BasicObject === v]
+            end
+            def probe_core(v)
+              case v
+              when String then :str
+              when Symbol then :sym
+              when Integer then :int
+              when Float then :flo
+              when Numeric then :num
+              when Array then :ary
+              when Hash then :hash
+              when Range then :range
+              when Regexp then :re
+              when Proc then :proc
+              when NilClass then :nil
+              when TrueClass then :true
+              when FalseClass then :false
+              when Object then :obj
+              else :basic
+              end
+            end
+        "#,
+    );
+}
+
+/// The answers of the six immediate classes are settled when the site
+/// compiles (`ImmediateIsA`), so each target tests only the tag bits that
+/// tell its `true`s from its `false`s. Every target that some immediate
+/// answers `true` for, and one that none does, against every immediate
+/// and the heap values of the same classes (a Bignum, a Float outside the
+/// flonum range), as a value and as a branch.
+#[test]
+fn teq_class_immediate_answers() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            3.times do
+              VALS.each { |v| out << values(v) << branches(v) }
+            end
+            out.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            VALS = [0, -1, 2**62, -(2**80), 0.0, -2.5, 1.0e-300, Float::NAN.abs, :a, :"b c", nil, true,
+                    false, "s", [], Object.new, 1r]
+            def values(v)
+              [Integer === v, Float === v, Symbol === v, NilClass === v, TrueClass === v,
+               FalseClass === v, Numeric === v, Comparable === v, Kernel === v, Object === v,
+               BasicObject === v, String === v, Enumerable === v]
+            end
+            def branches(v)
+              r = 0
+              r |= 1 if Integer === v
+              r |= 2 if Float === v
+              r |= 4 if Symbol === v
+              r |= 8 if NilClass === v
+              r |= 16 if TrueClass === v
+              r |= 32 if FalseClass === v
+              r |= 64 if Numeric === v
+              r |= 128 if Comparable === v
+              r |= 256 if Kernel === v
+              r |= 512 if Object === v
+              r |= 1024 if BasicObject === v
+              r |= 2048 if String === v
+              r |= 4096 if Enumerable === v
+              r
+            end
+        "#,
+    );
+}
+
+/// What the compiled test bakes in beyond the method resolution: the
+/// immediates' answers, which an `include` into an immediate's class or
+/// into one of its ancestors changes, and the target's depth, which
+/// nothing changes. Modules included into the classes of the values and
+/// classes created after the sites compiled are seen as they come.
+#[test]
+fn teq_class_display_later_changes() {
+    run_test_once(
+        r#"
+            module Tag; end
+            module Tag2; end
+            class K; end
+            class L < K; end
+            def tag(v) = (Tag === v)
+            def tag2(v) = (case v when Tag2 then 1 else 0 end)
+            def k(v) = (case v when K then 1 else 0 end)
+            def l(v) = (L === v)
+            vals = [1, :s, nil, 1.5, "s", K.new, L.new, [1]]
+            r = []
+            40.times { vals.each { |v| r << tag(v) << tag2(v) << k(v) << l(v) } }
+            class Integer; include Tag; end
+            class NilClass; include Tag2; end
+            vals.each { |v| r << tag(v) << tag2(v) << k(v) << l(v) }
+            module Comparable; include Tag2; end
+            class K; include Tag; end
+            vals.each { |v| r << tag(v) << tag2(v) << k(v) << l(v) }
+            class Late < L; end
+            late = Class.new(Late)
+            o = L.new
+            def o.hi = 1
+            e = K.new
+            e.extend(Tag2)
+            [Late.new, late.new, o, e, late].each { |v| r << tag(v) << tag2(v) << k(v) << l(v) }
+            40.times { vals.each { |v| r << tag(v) << tag2(v) << k(v) << l(v) } }
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// A class made by `Class.allocate` has no superclass, and so no place
+/// in the class displays, until its `initialize` runs; the displays are
+/// rebuilt when it joins its superclass's chain, and the classes made
+/// from it afterwards stand below it. (No instances, and no site that
+/// names the class before its `initialize`: #2647.)
+#[test]
+fn teq_class_display_uninitialized_class() {
+    run_test_once(
+        r#"
+            c = Class.allocate
+            def kind(v) = (case v when Class then 1 when Module then 2 else 0 end)
+            r = []
+            40.times { r << kind(c) << kind(1) << kind(Kernel) }
+            c.send(:initialize, String)
+            K = c
+            class Sub < K; end
+            def probe(v) = (K === v)
+            def probe2(v) = (case v when K then 1 when String then 2 else 0 end)
+            40.times do
+              r << probe(1) << probe("s") << probe(K) << kind(K) << kind(Sub)
+              r << probe2(1) << probe2("s") << probe2(Sub) << (String === Sub) << (Class === Sub)
+              r << K.superclass << Sub.superclass.equal?(K) << (K <= String) << (Sub <= String)
+            end
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
 /// The inline assumes `Klass.===` is the builtin `Module#===`; a
 /// singleton `def self.===` defined *after* the site compiled must be
 /// honoured (class-version guard), as must one defined before it. A

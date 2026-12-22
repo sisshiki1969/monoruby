@@ -59,6 +59,25 @@ callsite はメソッド呼び出しのほか UnOp / BinOp / Cmp / Index / Store
 クラスはすべて同じメソッドに解決し直してあるので、クラスごとに呼び分ける
 必要がない。iseq ターゲットはレシーバクラスで特殊化されるため対象外である。
 
+メンバーの候補は次の 3 つの和集合である。
+
+- **前回のコンパイルで選んだメンバー**（`Store::set_guard_members`）。先頭に
+  同じ順で残す。
+- **PMC のエントリと IC のクラス**。
+- **generic send の残余が捌いたクラス**（`Store::generic_send_hits`、§10）。
+  PMC の 4 way に入れなかった 5 個目以降のクラスは、ここでだけ名前が分かる。
+
+新しい候補は、サイトの観測（PMC の観測数 + 残余のヒット数）に占める割合が
+`1 / PMC_SET_SHARE_DIVISOR`（1/8）以上のものだけを採る。IC のクラスは割合に
+よらず入れる。`jit_check_call` が別のメソッドを返すクラスと可視性で呼べない
+クラスは落とし、全体は `SET_GUARD_MAX`（8）個までにする。
+
+前回のメンバーを割合で選び直さないのは、数える場所がないからである。PMC の
+count はミスの回数で、メンバーになったクラスはミスしない。残余のヒット数も
+メンバー以外のクラスの数である。選び直すとメンバーは必ず「まれ」に見え、
+再コンパイルのたびに集合が入れ替わる。チェーンは線形の比較列なので、後ろに
+足したメンバーが前のメンバーのコストを増やすことはない。
+
 集合ガードの後でもインライン生成器は発火しうる（§9）。
 
 ## 4. PIC — クラスごとに解決先が違うサイト
@@ -237,11 +256,34 @@ PIC の最終アームで学習の余地がない（PMC 満杯・overflow）と�
 - **形**: 残余は `dispatch.rs` の宣言型マージの 1 アーム
   （`RecvMissMode::Residual`、`pic.rs` の最終アーム /
   `method_call_with_residual`）。ガードのミス先が残余ラベルになる。
-- **探索**: `GuardSendResolvable` がレシーバクラスを 1-way キャッシュ
-  （`runtime::GenericSendCache`: class, class version, fid）と照合し、ミスなら
-  `jit_generic_send_check` で探索して書き戻す。解決できない（未定義・private・
-  `method_missing` 経由）か、呼び先が `binding` / `eval` 系の効果を持つときは
-  0 を返し、そのときだけ deopt する。
+- **探索**: `GuardSendResolvable` がレシーバクラスをサイトのキャッシュ
+  （`runtime::GenericSendCache`）と照合する。キャッシュは 16 エントリの
+  ダイレクトマップ表で、クラス ID の下位 4 ビットで引く。エントリは
+  (class, class version, fid, hits) の 16 バイト。ヒットすると `hits` を 1
+  増やし、fid を表の先頭の語に置く（直後の `GenericSend` が読む）。ミスなら
+  `jit_generic_send_check` で探索してエントリを書き戻す。解決できない
+  （未定義・private・`method_missing` 経由）か、呼び先が `binding` / `eval`
+  系の効果を持つときは 0 を返し、そのときだけ deopt する。
+  - 表は **コールサイトごとに 1 個**（`Store::generic_send_cache`）で、
+    再コンパイルした本体も別の呼び出し元にインライン展開された複製も同じ
+    表を引く。解放はしない。
+  - 多クラスのサイトでは、クラスは違っても解決先は同じメソッドであることが
+    多い（`is_a?`、`nil?`、`respond_to?` など。ruby-bench では 1 エントリ
+    だった頃のミスの 96% が直前と同じ FuncId に解決していた）。admission は
+    クラスごとなので、1 エントリではクラスが変わるたびに探索し直していた。
+  - `jit_generic_send_check` のミス経路は、リファインメントが 1 つも有効で
+    なく、レシーバが `true` / `false` でなく、解決先が public（または
+    関数呼び出し形）なら、グローバルメソッドキャッシュを 1 回引いて PMC に
+    記録するだけで済ませる（`generic_send_resolve`）。それ以外は
+    `runtime::find_method` に任せる。
+  - 表のキーは JIT の `get_class` が返すクラスである。`true` / `false` は
+    `BOOL_CLASS`、Integer は fixnum もヒープも `Integer`。`find_method` が
+    ヒープ Integer に付ける `BIGNUM_CLASS` のタグは `Integer` のエントリに
+    入れる。`TrueClass` と `FalseClass` で解決先が違うメソッド（#713）と、
+    フレーム依存の `super` はエントリを作らず、毎回 `jit_generic_send_check`
+    に来る。
+  - `hits` は JIT が持つ唯一の「呼び出し回数」で、集合ガードのメンバー選び
+    （§3）が読む。32 ビットで、あふれたら 0 に戻る（割合の比較にしか使わない）。
 - **呼び出し**: `GenericSend` はキャッシュの fid から FuncData を取り、
   wrapper 経由で呼ぶ（self 特化本体へは wrapper が dispatch する）。splat・kw・
   ブロックのない 8 引数以下の呼び出しは、呼び先が単純なシグネチャ
@@ -266,4 +308,7 @@ deopt にとどめる。
 
 テスト: `pic.rs` の `pic_*`、`pic_overflow_generic_residual`（アリティ差・kw・
 splat+ブロック引数・`method_missing`・private・`alias tag binding`）、
-`pic_residual_indirect_binding`、`mono_guard_generic_residual`。
+`pic_residual_indirect_binding`、`mono_guard_generic_residual`。表キャッシュは
+`tests/generic_send_cache.rs`（16 を超えるクラス、クラスごとの解決先、
+`true` / `false`、Bignum、再定義、拒否される呼び先、特異クラス、
+リファインメント、残余からの集合ガードへの昇格）。

@@ -346,29 +346,69 @@ impl alloc::GC<RValue> for Lfp {
         // frame whose wrapper allocation was skipped (allocator
         // unavailable at promotion — purely defensive): walk it directly;
         // it is never reclaimed, as before.
-        if !self.on_stack() {
-            // SAFETY: every heap frame is a `wrap_promoted_frame` buffer,
-            // whose back-pointer slot sits at `lfp + 8`.
-            let wrapper: Option<Value> =
-                unsafe { *((self.0.as_ptr() as usize + 8) as *const Option<Value>) };
-            if let Some(wrapper) = wrapper {
-                wrapper.mark(alloc);
-                return;
-            }
+        if let Some(wrapper) = self.wrapper() {
+            wrapper.mark(alloc);
+            return;
         }
-        self.mark_contents(alloc);
+        self.mark_contents(alloc, self.meta().regs());
     }
 }
 
 impl Lfp {
-    /// Walk this frame's contents (registers, block, svar slot, outer
-    /// chain). Called for on-stack frames directly, and for promoted
-    /// frames from their wrapper's `mark_children` — the wrapper's page
-    /// bitmap has already de-duplicated the visit.
-    pub(crate) fn mark_contents(&self, alloc: &mut alloc::Allocator<RValue>) {
+    /// The `ObjTy::FRAME` wrapper of a heap frame (`None` for a frame on
+    /// the stack, and for a heap frame promoted without one).
+    fn wrapper(&self) -> Option<Value> {
+        if self.on_stack() {
+            return None;
+        }
+        // SAFETY: every heap frame is a `wrap_promoted_frame` buffer,
+        // whose back-pointer slot sits at `lfp + 8`.
+        unsafe { *((self.0.as_ptr() as usize + 8) as *const Option<Value>) }
+    }
+
+    /// Mark the frame of an activation that is still running: one found
+    /// on a control-frame chain.
+    ///
+    /// For a frame on the stack this is `mark`. A heap frame is marked
+    /// through its wrapper, which keeps what outlives the activation
+    /// (`mark_captured`), and its temporaries are marked here on top:
+    /// the interpreter runs on the heap copy from the moment the frame
+    /// is captured, so they hold the operands of the expression being
+    /// evaluated.
+    pub(crate) fn mark_running(&self, alloc: &mut alloc::Allocator<RValue>) {
         use alloc::GC;
-        let meta = self.meta();
-        for r in meta.regs() {
+        self.mark(alloc);
+        if self.wrapper().is_some() {
+            for r in self.meta().temp_regs() {
+                if let Some(v) = self.register(r) {
+                    v.mark(alloc);
+                }
+            }
+        }
+    }
+
+    /// Walk the contents of a promoted frame for its wrapper's
+    /// `mark_children` — the wrapper's page bitmap has already
+    /// de-duplicated the visit.
+    ///
+    /// Only what a Proc, a block or a Binding made in the frame can read
+    /// is walked: `self`, the parameters and the local variables, not
+    /// the temporaries. Those belong to the activation; while it runs
+    /// the walk of its control frame marks them (`mark_running`), and
+    /// once it has returned nothing reads them again — but they still
+    /// hold whatever the last expressions left there, such as the
+    /// arguments of the call the capturing Proc was made for, which
+    /// would live as long as the Proc does (#2696). CRuby's captured
+    /// environment has no such slots at all.
+    pub(crate) fn mark_captured(&self, alloc: &mut alloc::Allocator<RValue>) {
+        self.mark_contents(alloc, self.meta().persistent_regs());
+    }
+
+    /// Mark the registers `regs` of this frame and the rest of its
+    /// contents (block, svar slot, outer chain).
+    fn mark_contents(&self, alloc: &mut alloc::Allocator<RValue>, regs: std::ops::Range<SlotId>) {
+        use alloc::GC;
+        for r in regs {
             if let Some(v) = self.register(r) {
                 v.mark(alloc);
             }
@@ -755,6 +795,12 @@ impl Lfp {
 
     fn meta_mut(&mut self) -> &mut Meta {
         unsafe { &mut *(self.sub(LFP_META as _) as *mut Meta) }
+    }
+
+    /// Give the frame of a method whose body has just been compiled
+    /// (`runtime::lazy_compile_entry`) the body's register count.
+    pub(crate) fn set_reg_num(&mut self, reg_num: u16) {
+        self.meta_mut().set_reg_num(reg_num);
     }
 
     ///

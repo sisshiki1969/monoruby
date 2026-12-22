@@ -151,6 +151,17 @@ impl<'a> BytecodeGen<'a> {
             } else {
                 self.gen_opt_lor_condbr(jmp_if_true, lhs, rhs, else_pos)?;
             }
+        } else if let Some(outer) = self.block_param_ref(&cond) {
+            // `if blk` on a `&blk` parameter: its truth needs no Proc
+            // (`BlockParamTruth`), where reading it as a value would make
+            // one and capture the caller's frame for it.
+            let loc = cond.loc;
+            let old = self.temp;
+            let dst = self.push().into();
+            let slot = self.block_param_slot_of(outer);
+            self.emit(BytecodeInst::BlockParamTruth(dst, outer, slot), loc);
+            self.temp = old;
+            self.emit_condbr(dst, else_pos, jmp_if_true, false);
         } else if matches!(
             cond.kind,
             NodeKind::MethodCall { safe_nav: false, .. } | NodeKind::FuncCall { safe_nav: false, .. }

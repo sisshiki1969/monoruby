@@ -241,17 +241,6 @@ impl Codegen {
         if position.is_none() && globals.store[iseq_id].jit_invalidated() {
             return None;
         }
-        // A `while`/`until` `redo` (the `Redo` op) bails through the error
-        // path, whose `goto` resumes the interpreter in the current native
-        // frame without flushing JIT register state or tearing the frame
-        // down. Inside a JIT'd enclosing loop that corrupts the enclosing
-        // loop's state (method JIT) or re-enters the loop-JIT and overflows
-        // the stack (loop JIT). Decline to JIT any iseq containing one —
-        // both the method and loop JIT opt out; the interpreter runs `redo`
-        // correctly.
-        if globals.store[iseq_id].contains_redo() {
-            return None;
-        }
         #[cfg(feature = "profile")]
         {
             if let Some(reason) = &_is_recompile {
@@ -293,23 +282,49 @@ impl Codegen {
         }
 
         let now = std::time::Instant::now();
-        let (start0, start1) = self.get_address_pair();
         #[cfg(feature = "prof")]
         let prof_phase = crate::prof::phase(crate::prof::Phase::JitCompile);
 
         let const_version = self.const_version();
-        self.late_direct_calls.clear();
         #[cfg(feature = "jit-log")]
         crate::codegen::jit_timing::begin_unit();
-        let result = self.jit_compile(
-            &globals.store,
-            iseq_id,
-            self_class,
-            position,
-            entry_label.clone(),
-            class_version,
-            const_version,
-        );
+        // The front end runs again when it resolved a call to a method
+        // whose body is not compiled yet (`LazyBody`): it reports such a
+        // callee as unresolved and gives up, the bodies it met are
+        // compiled here — where the store can be written — and the next
+        // run sees them as any other method. Each round compiles at least
+        // one body, so the loop ends. Their wrappers are emitted between
+        // the rounds, which is why the unit's code span starts afresh.
+        let (result, start0, start1) = loop {
+            let (start0, start1) = self.get_address_pair();
+            self.late_direct_calls.clear();
+            let result = self.jit_compile(
+                &globals.store,
+                iseq_id,
+                self_class,
+                position,
+                entry_label.clone(),
+                class_version,
+                const_version,
+            );
+            let lazy = std::mem::take(&mut self.lazy_callees);
+            if lazy.is_empty() {
+                break (result, start0, start1);
+            }
+            self.lazy_restarts += 1;
+            #[cfg(feature = "jit-log")]
+            if self.startup_flag {
+                eprintln!("    lazy callees: {lazy:?}, compiling again");
+            }
+            let compiled = lazy
+                .into_iter()
+                .all(|fid| crate::bytecodegen::compile_lazy_with(self, globals, fid).is_ok());
+            if !compiled {
+                // A body that does not compile raises at its call, in the
+                // interpreter; this unit is not compiled.
+                break (result, start0, start1);
+            }
+        };
         let late_direct_calls = std::mem::take(&mut self.late_direct_calls);
         match result {
             Ok((

@@ -563,6 +563,46 @@ pub struct JitModule {
     ///
     ivar_ty_observe: DestLabel,
     ///
+    /// The block a `yield` in the running frame calls, found without
+    /// leaving machine code: the frame the block was given to (the end of
+    /// the running frame's outer chain), then its outer frame and FuncId
+    /// from the handler in that frame's block slot — a Proc's own, or for
+    /// the block literal of a caller (a proxy) through
+    /// [`Self::yield_proxy`]. Shared by the VM's `yield` and the JIT's
+    /// generic one; called (`call` / `bl`), a leaf.
+    ///
+    /// #### in
+    /// - r14 (x22): the running frame
+    /// - rbx (x19): &mut Executor
+    ///
+    /// #### out
+    /// - rax (x0): the block's outer frame, or 0 when this does not answer
+    ///   (no block, a Symbol, an object to convert, a control frame chain
+    ///   that ends before the literal's frame: another fiber's). The
+    ///   caller then asks `runtime::get_yield_data`, which also raises.
+    /// - rdx (x1): the block's FuncId, or 0 for a `Symbol#to_proc` Proc
+    ///   (rax is the symbol's frame), as `get_yield_data` answers.
+    ///
+    /// #### destroy
+    /// - rcx, rsi, rdi (x9 - x11)
+    ///
+    yield_block: DestLabel,
+    ///
+    /// The proxy half of [`Self::yield_block`], for a caller that has
+    /// the handler in hand: find the control frame of the frame holding
+    /// the handler, go up as many control frames as the proxy says, and
+    /// answer that frame (its live copy, had it moved to the heap) with
+    /// the proxy's FuncId.
+    ///
+    /// #### in
+    /// - rdi (x10): the frame whose block slot holds the handler
+    /// - rax (x0): the handler, a proxy (a Fixnum: `(FuncId << 16) + depth`)
+    /// - rbx (x19): &mut Executor
+    ///
+    /// #### out, destroy
+    /// - as [`Self::yield_block`]
+    ///
+    yield_proxy: DestLabel,
     /// Shared out-of-line half of every recompile / salvage point of
     /// compiled code: saves the caller-save registers, hands the request to
     /// `compiler::jit_recompile_request` and restores them. A unit has about
@@ -1266,6 +1306,15 @@ pub struct Codegen {
     /// `:c_return` are traced (`Globals::set_native_trace`), made the
     /// first time it is needed.
     native_trace_stub: Option<CodePtr>,
+    /// The entry of every method whose body is not compiled yet
+    /// ([`Self::lazy_entry`]), made the first time it is needed.
+    lazy_entry: Option<(DestLabel, CodePtr)>,
+    /// The lazy callees the JIT front end met in the compile it has just
+    /// abandoned for them (`JitContext::ready`): `Codegen::compile`
+    /// compiles them and starts again.
+    pub(crate) lazy_callees: Vec<FuncId>,
+    /// How many times a compilation started again for them.
+    pub(crate) lazy_restarts: usize,
     /// While C calls are traced, `bop_flags` has every bit set: this is
     /// the word it goes back to, with what was redefined meanwhile.
     traced_bop_flags: Option<u64>,
@@ -1320,6 +1369,9 @@ pub(crate) struct VmHandlers {
     pub block_arg_proxy: CodePtr,
     pub singleton_class_def: CodePtr,
     pub block_arg: CodePtr,
+    pub block_param_truth: CodePtr,
+    pub block_param_yields: CodePtr,
+    pub block_param_recv: CodePtr,
     pub check_cvar: CodePtr,
     pub load_gvar: CodePtr,
     pub store_gvar: CodePtr,
@@ -1483,6 +1535,9 @@ impl Codegen {
         self.dispatch[Opcode::BlockArgProxy.index()] = h.block_arg_proxy;
         self.dispatch[Opcode::SingletonClassDef.index()] = h.singleton_class_def;
         self.dispatch[Opcode::BlockArg.index()] = h.block_arg;
+        self.dispatch[Opcode::BlockParamTruth.index()] = h.block_param_truth;
+        self.dispatch[Opcode::BlockParamYields.index()] = h.block_param_yields;
+        self.dispatch[Opcode::BlockParamRecv.index()] = h.block_param_recv;
         self.dispatch[Opcode::CheckCvar.index()] = h.check_cvar;
         self.dispatch[Opcode::LoadGvar.index()] = h.load_gvar;
         self.dispatch[Opcode::StoreGvar.index()] = h.store_gvar;
@@ -1624,6 +1679,29 @@ impl Codegen {
     }
 
     ///
+    ///
+    /// The entry of a method that was defined from its parameters alone
+    /// (`LazyBody`): one stub for all of them, since the frame it is
+    /// entered with names the method.
+    ///
+    /// A caller has laid the frame out from the header's `FuncData` —
+    /// arguments bound, pc register empty — and jumped here. The stub has
+    /// the body compiled (`runtime::lazy_compile_entry`), takes the pc
+    /// and the entry the compile gave the method, and goes on there as if
+    /// the caller had. Every later caller reads those from the `FuncData`
+    /// itself and never comes here. `doc/lazy_compile.md`.
+    ///
+    pub(crate) fn lazy_entry(&mut self) -> (DestLabel, CodePtr) {
+        if let Some(entry) = &self.lazy_entry {
+            return entry.clone();
+        }
+        let label = self.gen_lazy_entry();
+        self.jit.finalize();
+        let codeptr = self.jit.get_label_address(&label);
+        self.lazy_entry = Some((label.clone(), codeptr));
+        (label, codeptr)
+    }
+
     /// The traced stub of `:c_call` / `:c_return` (`gen_native_trace_stub`).
     ///
     pub(crate) fn native_trace_stub(&mut self) -> CodePtr {
@@ -1796,6 +1874,9 @@ impl Codegen {
             bop_eviction_pending: false,
             trace_handlers: None,
             native_trace_stub: None,
+            lazy_entry: None,
+            lazy_callees: vec![],
+            lazy_restarts: 0,
             traced_bop_flags: None,
             #[cfg(any(feature = "jit-log", feature = "jit-debug"))]
             jit_compile_time: std::time::Duration::default(),

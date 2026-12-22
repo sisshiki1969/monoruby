@@ -6044,8 +6044,13 @@ fn public_send(
     // frame: the scope that wrote the `public_send`. Written by one of
     // the Ruby-written core methods it is that method's spelling of
     // `rb_funcallv_public`, which asks the class itself first
-    // (`Executor::public_funcall_refinements`).
-    let set = if vm.called_by_core() {
+    // (`Executor::public_funcall_refinements`) and, unlike
+    // `Kernel#public_send`, applies the ordinary protected rule: the
+    // `self` of the frame that makes the call — the core method's, so
+    // the receiver of `inject` for `Enumerable#inject(:name)` — may call
+    // a protected method of its own kind (#2654).
+    let by_core = vm.called_by_core();
+    let set = if by_core {
         vm.public_funcall_refinements(globals, receiver, method)
     } else {
         vm.ruby_level_refinements(globals)
@@ -6054,10 +6059,17 @@ fn public_send(
     if let Some(entry) = globals
         .store
         .check_method_with_refinements(class_id, method, set)
-        && matches!(
-            entry.visibility(),
-            Visibility::Private | Visibility::Protected
-        )
+        && match entry.visibility() {
+            Visibility::Private => true,
+            Visibility::Protected => {
+                !by_core || {
+                    // `called_by_core` saw the caller's frame.
+                    let caller_self = vm.cfp().prev().unwrap().lfp().self_val();
+                    !Executor::protected_callable_from(globals, &entry, caller_self)
+                }
+            }
+            _ => false,
+        }
     {
         let mut mm_args = Vec::with_capacity(args.len());
         mm_args.push(Value::symbol(method));
@@ -6587,6 +6599,7 @@ fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
         // mutate the original. `delegate.rb` relies on this by duping Kernel,
         // stripping a few methods, then `include`-ing the dup.
         let dup_module = globals.store.duplicate_module(module.id());
+        globals.finalizers.copy(self_val, dup_module.as_val());
         return Ok(dup_module.as_val());
     }
     refuse_copy_without_allocator(globals, self_val)?;
@@ -6599,7 +6612,13 @@ fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
         copy.change_class_fresh(real);
         globals.store.relayout_ivars(copy, self_val.class());
     }
-    copy_finalizers(globals, self_val, copy);
+    // The copy inherits the receiver's finalizers (`rb_gc_copy_finalizer`)
+    // — except from a bare String, one of class String with no instance
+    // variables, which CRuby's `rb_str_dup_m` copies on a path of its own
+    // that leaves them behind.
+    if FinalizerTable::marked(self_val) && !is_bare_string(self_val) {
+        globals.finalizers.copy(self_val, copy);
+    }
     // When the class uses the default (no-op) copy hooks, skip the hook
     // dispatch entirely and return the raw shallow copy — `dup` always
     // produces a same-class copy, so the default `initialize_copy`
@@ -6625,6 +6644,15 @@ fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     Ok(copy)
 }
 
+/// CRuby's `BARE_STRING_P`: a String of class `String` itself that has no
+/// instance variables.
+fn is_bare_string(val: Value) -> bool {
+    val.class() == STRING_CLASS
+        && val
+            .try_rvalue()
+            .is_some_and(|rv| rv.ty() == ObjTy::STRING && !rv.has_var_table())
+}
+
 /// A plain object of a class with no allocator — an `Encoding` — cannot
 /// be copied: CRuby's `rb_obj_dup` allocates the copy through the class
 /// and fails there. The types with a representation of their own are
@@ -6648,19 +6676,6 @@ fn refuse_copy_without_allocator(globals: &Globals, val: Value) -> Result<()> {
         return Err(MonorubyErr::typeerr(format!("allocator undefined for {name}")));
     }
     Ok(())
-}
-
-/// Re-register every finalizer attached to `from` onto `to`, so that
-/// `dup`/`clone` copies of an object inherit its finalizers, matching
-/// CRuby.
-fn copy_finalizers(globals: &mut Globals, from: Value, to: Value) {
-    let copied: Vec<(Value, Value)> = globals
-        .finalizers
-        .iter()
-        .filter(|(o, _)| o.id() == from.id())
-        .map(|(_, callable)| (to, *callable))
-        .collect();
-    globals.finalizers.extend(copied);
 }
 
 ///
@@ -6699,7 +6714,7 @@ fn clone_val(
 
     refuse_copy_without_allocator(globals, self_val)?;
     let mut copy = self_val.clone_value();
-    copy_finalizers(globals, self_val, copy);
+    globals.finalizers.copy(self_val, copy);
     if self_val.is_class_or_module().is_some() {
         return Ok(copy);
     }
@@ -6794,6 +6809,11 @@ fn register_finalizer(
             obj.get_real_class_name(&globals.store)
         )));
     }
+    // Nor to a frozen object (CRuby's `should_be_finalizable`), as for
+    // `undefine_finalizer`.
+    if obj.is_frozen() {
+        return Err(MonorubyErr::cant_modify_frozen(&globals.store, obj));
+    }
     // CRuby warns when the finalizer closes over (or is bound to) the very
     // object being finalized, since that keeps it alive until exit.
     let references_self = if let Some(p) = callable.is_proc() {
@@ -6811,19 +6831,14 @@ fn register_finalizer(
     }
     // A finalizer `==` to one already registered for this object is
     // recorded only once; the originally-registered callable is returned.
-    let id = obj.id();
-    let existing: Vec<Value> = globals
-        .finalizers
-        .iter()
-        .filter(|(o, _)| o.id() == id)
-        .map(|(_, c)| *c)
-        .collect();
+    let existing: smallvec::SmallVec<[Value; 1]> =
+        smallvec::SmallVec::from_slice(globals.finalizers.of(obj));
     for c in existing {
         if vm.eq_values_funcall(globals, c, callable)?.as_bool() {
             return Ok(c);
         }
     }
-    globals.finalizers.push((obj, callable));
+    globals.finalizers.push(obj, callable);
     Ok(callable)
 }
 
@@ -6842,8 +6857,7 @@ fn unregister_finalizer(
     if obj.is_frozen() {
         return Err(MonorubyErr::cant_modify_frozen(&globals.store, obj));
     }
-    let id = obj.id();
-    globals.finalizers.retain(|(o, _)| o.id() != id);
+    globals.finalizers.remove(obj);
     Ok(obj)
 }
 
@@ -7655,7 +7669,7 @@ fn respond_to_answer(
         )
         .and_then(|e| e.func_id());
     ctx.assume_resolution(class, IdentId::RESPOND_TO_MISSING_, fid);
-    let iseq = store[fid?].is_iseq()?;
+    let iseq = store[ctx.ready(fid?)?].is_iseq()?;
     if let ISeqHint::ConstReturn(v) = store[iseq].hint {
         Some(v.as_bool())
     } else {

@@ -1240,14 +1240,6 @@ impl Codegen {
         }
     }
 
-    /// `Array#clone`: `array_clone_extern(recv)`. recv in rdi → rax.
-    pub(crate) fn emit_array_clone(&mut self, f: u64) {
-        monoasm! { &mut self.jit,
-            movq rax, (f);
-            call rax;
-        }
-    }
-
     /// `Array#concat` with one Array argument: `ary_concat1(recv, arg)`.
     /// recv in rdi, arg in rsi → rax.
     pub(crate) fn emit_array_concat1(&mut self, f: u64) {
@@ -1257,7 +1249,8 @@ impl Codegen {
         }
     }
 
-    /// `Array#dup`: `array_dup_extern(recv, globals)`. recv in rdi → rax.
+    /// `Array#dup` / `#clone`: `array_dup_extern(recv, globals)` (or
+    /// `array_clone_extern`). recv in rdi → rax.
     pub(crate) fn emit_array_dup(&mut self, f: u64) {
         monoasm! { &mut self.jit,
             movq rsi, r12; // globals
