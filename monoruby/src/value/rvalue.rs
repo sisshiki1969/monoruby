@@ -1564,6 +1564,16 @@ impl RValue {
 
     /// Record `self` in the remembered set: disarm the barrier (clear
     /// WB_ARMED) and append it to the allocator's set.
+    ///
+    /// Kept out of line: it runs once per old object between two minor
+    /// collections, while the barrier's bit test in front of it is in every
+    /// store. Left to the optimizer, an unrelated change elsewhere in the
+    /// crate decides whether this body is inlined into `Array::push` and
+    /// the wrappers' `deref_mut`; when it is, the fast path gets longer and
+    /// `deref_mut` stops being inlined into its callers (1% of an optcarrot
+    /// run).
+    #[cold]
+    #[inline(never)]
     fn enter_remembered_set(&mut self) {
         self.header.enter_remembered();
         crate::alloc::ALLOC

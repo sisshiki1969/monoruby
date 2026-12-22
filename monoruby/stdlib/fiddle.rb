@@ -449,11 +449,6 @@ module Fiddle
     attr_reader :abi, :name
 
     def initialize(ptr, args_type, ret_type, abi = DEFAULT_ABI, name: nil, need_gvl: false)
-      @abi            = abi
-      @name           = name
-      # Every call holds the GVL here (which is what lets a callback run
-      # on the calling thread); the flag is only kept.
-      @need_gvl       = need_gvl
       @ptr            = ptr.respond_to?(:to_i) ? ptr.to_i : Integer(ptr)
       @argument_types = args_type.map { |t| resolve_type(t) }
       @return_type    = resolve_type(ret_type)
@@ -468,6 +463,13 @@ module Fiddle
           @prepared = nil
         end
       end
+      # Set last: `call` reads the instance variables above on every call,
+      # and these three would push them out of the object's inline slots.
+      @abi            = abi
+      @name           = name
+      # Every call holds the GVL here (which is what lets a callback run
+      # on the calling thread); the flag is only kept.
+      @need_gvl       = need_gvl
     end
 
     def call(*args)

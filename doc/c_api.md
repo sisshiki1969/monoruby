@@ -1713,10 +1713,14 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   Fiddle の呼び出しの間はスレッドローカルに `Executor` / `Globals` が
   置かれている（Fiddle 自身のクロージャ用の `CALLBACK_CONTEXT`）ので、ABI の
   `foreign_ctx` がそれを `MrContext` として渡す。`capi.c` の `frame()` は
-  層のフレームが無いとき `ambient_frame()` に落ち、スレッドごとの静的な
+  層のフレームが無いとき `ambient_frame()` に落ち、スレッドごとに 1 つの
   フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
   そこで作り直す。temp スタックは `with_callback_context` が呼び出し前の
-  高さに戻す）。`ruby_native_thread_p()` は層のフレームがあるか
+  高さに戻す）。このフレームは `__thread` 変数ではなく pthread キーの先の
+  ヒープに置く：フレームは約 600 バイトあり、glibc が `dlopen` したモジュール
+  全体に配る静的 TLS は 512 バイトしかないので、TLS ブロックに入れると
+  拡張の `__thread` アクセスがすべて動的モデル（`_dl_tlsdesc_dynamic`）に
+  なり、date_core.so の呼び出しが 5% 遅くなった。`ruby_native_thread_p()` は層のフレームがあるか
   `foreign_ctx` が 0 以外なら 1。このフレームには `rb_protect` の外へ
   例外を運ぶ先が無いので、そこで例外が上がると
   「an exception was raised in a C function that Fiddle called」で abort

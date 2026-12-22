@@ -48,6 +48,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <string.h>
 #include <stdio.h>
@@ -159,12 +160,14 @@ static void io_release(struct capi_frame *f);
 static __thread VALUE capi_errinfo = Qnil;
 static __thread MrMarker *capi_marker;
 
-static struct capi_frame *ambient_frame(void);
+/* Out of line and cold: `frame()` is inlined into most of the layer, and
+ * its callers should not pay for this call in their prologue. */
+static struct capi_frame *ambient_frame(void) __attribute__((__noinline__, __cold__));
 
 static struct capi_frame *
 frame(void)
 {
-    if (!capi_cur)
+    if (__builtin_expect(!capi_cur, 0))
         return ambient_frame();
     return capi_cur;
 }
@@ -207,13 +210,50 @@ frame_init(struct capi_frame *fr, MrContext *c, MrValue block,
  * There is no `setjmp` under such a function, so an exception that
  * reaches this frame has nowhere to go (capi_unwind): the process
  * aborts. `rb_protect` and `rb_rescue` push frames of their own and work.
+ *
+ * The frame lives on the heap behind a pthread key, not in a `__thread`
+ * variable: a frame is ~600 bytes, and glibc gives the modules it
+ * `dlopen`s 512 bytes of static TLS between them. An extension whose TLS
+ * block does not fit there gets the dynamic TLS model for *every*
+ * `__thread` access (`_dl_tlsdesc_dynamic`, ~25 instructions against 4),
+ * which made each call into date_core.so 5% slower.
  */
-static __thread struct {
+struct capi_ambient {
     struct capi_frame fr;
     MrContext c;
     uint64_t serial;
     int live;
-} ambient;
+};
+
+static pthread_key_t ambient_key;
+static pthread_once_t ambient_once = PTHREAD_ONCE_INIT;
+
+/* The thread is going away: only the C memory is released (the
+ * `struct rb_io`s of a frame are written back through the interpreter,
+ * which a thread's exit cannot call). */
+static void
+ambient_destroy(void *p)
+{
+    struct capi_ambient *a = p;
+    struct capi_buf *b = a->fr.bufs;
+    while (b) {
+        struct capi_buf *next = b->next;
+        free(b);
+        b = next;
+    }
+    for (unsigned i = 0; i < a->fr.ary_init; i++)
+        free(a->fr.ary[i].buf);
+    free(a);
+}
+
+static void
+ambient_key_init(void)
+{
+    if (pthread_key_create(&ambient_key, ambient_destroy) != 0) {
+        fprintf(stderr, "[monoruby C API] pthread_key_create failed\n");
+        abort();
+    }
+}
 
 static void free_bufs(struct capi_frame *f);
 
@@ -226,15 +266,24 @@ ambient_frame(void)
         fprintf(stderr, "[monoruby C API] a Ruby C API function was called outside a Ruby call\n");
         abort();
     }
-    if (!ambient.live || ambient.serial != serial) {
-        if (ambient.live)
-            free_bufs(&ambient.fr);
-        ambient.c = c;
-        frame_init(&ambient.fr, &ambient.c, MR_UNDEF, NULL, NULL);
-        ambient.serial = serial;
-        ambient.live = 1;
+    pthread_once(&ambient_once, ambient_key_init);
+    struct capi_ambient *a = pthread_getspecific(ambient_key);
+    if (!a) {
+        a = calloc(1, sizeof *a);
+        if (!a || pthread_setspecific(ambient_key, a) != 0) {
+            fprintf(stderr, "[monoruby C API] out of memory\n");
+            abort();
+        }
     }
-    return &ambient.fr;
+    if (!a->live || a->serial != serial) {
+        if (a->live)
+            free_bufs(&a->fr);
+        a->c = c;
+        frame_init(&a->fr, &a->c, MR_UNDEF, NULL, NULL);
+        a->serial = serial;
+        a->live = 1;
+    }
+    return &a->fr;
 }
 
 /* Leave for the innermost frame; the error is pending in the interpreter.
@@ -4060,6 +4109,8 @@ unsigned long
 rb_num2ulong(VALUE v)
 {
     uint64_t u;
+    if (RB_FIXNUM_P(v))
+        return (unsigned long)FIX2LONG(v);
     unsigned_nil_check(v);
     if (!RB_INTEGER_TYPE_P(v))
         v = to_int_value(v);
@@ -4079,6 +4130,8 @@ unsigned long long
 rb_num2ull(VALUE v)
 {
     uint64_t u;
+    if (RB_FIXNUM_P(v))
+        return (unsigned long long)FIX2LONG(v);
     unsigned_nil_check(v);
     if (!RB_INTEGER_TYPE_P(v))
         v = to_int_value(v);
