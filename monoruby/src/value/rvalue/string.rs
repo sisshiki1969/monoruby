@@ -5796,9 +5796,17 @@ pub(crate) fn string_substring(mut parent: Value, start: usize, end: usize) -> V
 ///
 /// * frozen receiver        → itself (already immutable).
 /// * shared / heap-spilled  → a frozen shared root of its buffer
-///   (`receiver` becomes a CoW sharer of the same root).
+///   (`receiver` becomes a CoW sharer of the same root), or a frozen
+///   view of that root when the root is not what the receiver is.
 /// * small inline receiver  → a frozen clone (cheap; avoids promoting
 ///   the receiver to a sharer for a buffer that views would copy anyway).
+///
+/// The snapshot is the *receiver* at this moment: its bytes, its
+/// encoding and its code range. A root only says who owns the buffer.
+/// It keeps the encoding of the String the buffer was first taken
+/// from, and a sharer re-tagged since (`byteslice` of a binary String,
+/// then `force_encoding("UTF-8")`) reads the same bytes under another
+/// one (#2577: `scan` matched such a receiver as BINARY).
 pub(crate) fn string_snapshot(mut receiver: Value) -> Value {
     if receiver.is_frozen() {
         return receiver;
@@ -5809,21 +5817,25 @@ pub(crate) fn string_snapshot(mut receiver: Value) -> Value {
     };
     if shareable {
         let (root, base) = ensure_shared_root(&mut receiver, false);
-        let view_len = receiver.as_rstring_inner().len();
+        let inner = receiver.as_rstring_inner();
+        let (len, ty, cr) = (inner.len(), inner.encoding(), inner.cr.get());
         let root_inner = root.as_rstring_inner();
-        if base == root_inner.as_ptr() && view_len == root_inner.len() {
-            root
-        } else {
-            // The receiver is a sharer viewing a sub-range of the
-            // root's buffer (e.g. a CoW substring handed out by a
-            // MatchData accessor). The snapshot must present exactly
-            // that window — returning the bare root would hand callers
-            // the whole original buffer.
-            let start = base as usize - root_inner.as_ptr() as usize;
-            let mut snap = string_substring(root, start, start + view_len);
-            snap.set_frozen();
-            snap
+        if base == root_inner.as_ptr() && len == root_inner.len() && ty == root_inner.encoding() {
+            return root;
         }
+        // The receiver is a sharer viewing a sub-range of the root's
+        // buffer (e.g. a CoW substring handed out by a MatchData
+        // accessor), or all of it under another encoding. The snapshot
+        // must present exactly that window, as the receiver reads it —
+        // returning the bare root would hand callers the whole original
+        // buffer, in the root's encoding.
+        let mut snap = Value::string_from_inner(if len > STRING_INLINE_CAP {
+            RStringInner::from_shared(root, base, len, ty, cr)
+        } else {
+            RStringInner::from(SmallVec::from_slice(inner.as_bytes()), ty, cr)
+        });
+        snap.set_frozen();
+        snap
     } else {
         let mut dup = Value::string_from_inner(receiver.as_rstring_inner().clone());
         dup.set_frozen();
