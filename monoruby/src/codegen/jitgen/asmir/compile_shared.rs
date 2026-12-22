@@ -711,6 +711,11 @@ impl Codegen {
                 rhs,
                 base: frame.base_stack_offset,
             }),
+            AsmInst::FloatCmp3 { lhs, rhs } => self.encode_linst(LInst::FloatCmp3 {
+                lhs,
+                rhs,
+                base: frame.base_stack_offset,
+            }),
             AsmInst::FloatCmpImm { kind, lhs, rhs } => self.encode_linst(LInst::FloatCmpImm {
                 kind,
                 lhs,

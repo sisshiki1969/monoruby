@@ -2734,6 +2734,23 @@ impl Codegen {
                     orr x(rax.0), x(rax.0), x9;
                 );
             }
+            LInst::FloatCmp3 { lhs, rhs, base } => {
+                let lp = self.a64_fpr_read(lhs, 0, base);
+                let rp = self.a64_fpr_read(rhs, 1, base);
+                monoasm_arm64!(&mut self.jit, fcmp d(lp), d(rp););
+                // fcmp: less → N=1 (`mi`); equal → Z=1; greater → `gt`;
+                // unordered → C=1, V=1 (`vs`), which is none of the three.
+                let rax = GP::Rax.a64().0;
+                monoasm_arm64!(&mut self.jit,
+                    mov x(rax), (1);                // Fixnum 0
+                    mov x9, (3);                    // Fixnum 1
+                    csel x(rax), x9, x(rax), gt;
+                    mov x9, (-1i64 as u64);         // Fixnum -1
+                    csel x(rax), x9, x(rax), mi;
+                    mov x9, (NIL_VALUE);
+                    csel x(rax), x9, x(rax), vs;
+                );
+            }
             LInst::FloatCmpFlags { lhs, rhs, base } => {
                 let lp = self.a64_fpr_read(lhs, 0, base);
                 let rp = self.a64_fpr_read(rhs, 1, base);

@@ -1723,11 +1723,9 @@ ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
   層のフレームが無いとき `ambient_frame()` に落ち、スレッドごとに 1 つの
   フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
   そこで作り直す。temp スタックは `with_callback_context` が呼び出し前の
-  高さに戻す）。このフレームは `__thread` 変数ではなく pthread キーの先の
-  ヒープに置く：フレームは約 600 バイトあり、glibc が `dlopen` したモジュール
-  全体に配る静的 TLS は 512 バイトしかないので、TLS ブロックに入れると
-  拡張の `__thread` アクセスがすべて動的モデル（`_dl_tlsdesc_dynamic`）に
-  なり、date_core.so の呼び出しが 5% 遅くなった。`ruby_native_thread_p()` は層のフレームがあるか
+  高さに戻す）。このフレームは約 600 バイトあるので、必要になった
+  スレッドでだけヒープに確保し、層のスレッドごとの状態
+  （`struct capi_thread`、§3.34）からたどる。`ruby_native_thread_p()` は層のフレームがあるか
   `foreign_ctx` が 0 以外なら 1。このフレームには `rb_protect` の外へ
   例外を運ぶ先が無いので、そこで例外が上がると
   「an exception was raised in a C function that Fiddle called」で abort
@@ -1765,6 +1763,71 @@ ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが
 と #2599）。`Fiddle::Function` には `to_i` / `name` / `abi` /
 `need_gvl?` / `to_proc` と `name:` / `need_gvl:` キーワードを足した
 （#2598）。`gem_tests/tests/gems/ffi.rs` が CRuby の本物の ffi と比べる。
+
+### 3.34 スレッドごとの状態は TLS のポインタ 1 個の先に（#2623）
+
+層は拡張ごとに静的リンクされる（§3.1）ので、`capi.c` の `__thread` 変数は
+拡張 1 つにつき 1 組ある。以前は現在のフレーム（`capi_cur`）、書き戻し待ちの
+`struct rb_io`、`rb_errinfo`、GC のマーカーなど 12 個が別々の `__thread`
+変数で、拡張 1 つの TLS ブロックは 144 バイトだった。
+
+glibc が `dlopen` したモジュール全体に配る静的 TLS は 512 バイト
+（`glibc.rtld.optional_static_tls`）で、そこに入らなかったモジュールの
+`__thread` アクセスは毎回 `_dl_tlsdesc_dynamic`（18 命令）で解決される
+（入れば `_dl_tlsdesc_return` の 3 命令）。144 バイトでは 3 つしか入らない
+ので、プロセスが 4 つ目以降に読んだ C API 拡張は、どれも呼び出しが約 5%
+遅かった。どの拡張がそうなるかは読み込み順で決まり、Rails のように 10 個
+以上読むプロセスではほとんどが遅い側だった。
+
+- **構造体 1 つにまとめる。** 状態はすべて `struct capi_thread` に入れ、
+  `__thread` 変数はそこへのポインタ `capi_tp` だけにした。TLS ブロックは
+  8 バイトで、64 個の拡張が静的 TLS に入る。65 個目からは読み込みは
+  失敗せず、以前と同じ遅い経路になるだけ。
+- **初期値は読み取り専用の番兵。** `capi_tp` は「まだ層に入っていない
+  スレッドの状態」である `const` の `capi_thread_none` を指して始まるので、
+  読む側に「未確保か」の検査は要らない（`frame()` は `capi_tp->cur` を
+  読むだけ）。スレッド自身の構造体は、最初に書く可能性のある場所で
+  `capi_own()` が確保する: インタプリタからの入口（`capi_dispatch` ほか、
+  `cur` を書く）、`ambient_frame`、それ以外のフィールドへの書き込み。
+  呼び出しから戻って `cur` を書き戻すところはフレームのあるスレッドなので
+  `capi_tp` をそのまま使う。番兵は `.rodata` にあり、確保前に書くコードが
+  あれば全スレッド共有の初期値を黙って壊すのではなくその場で落ちる。
+- **解放。** 構造体は pthread キーのデストラクタ（`capi_thread_free`）が
+  スレッド終了時に解放する。Fiddle から呼ばれたとき用のフレーム（§3.33）も
+  ここからたどる（別の pthread キーだったものを 1 つにした）。空きの
+  `struct capi_io` と `rb_sourcefile` の文字列も一緒に解放する（以前は
+  スレッド終了で漏れていた）。
+- **`initial-exec` にはしない。** ポインタに
+  `tls_model("initial-exec")` を付けるとアクセスは 2 命令になりさらに
+  1.3% 速いが、静的 TLS が尽きたとき遅い経路に落ちるのではなく `dlopen`
+  自体が失敗する（215 個目で「cannot allocate memory in static TLS
+  block」）。テストハーネスはインタプリタごとに拡張の私的な写しを読むので
+  届く数である。
+- **インタプリタ側には持たない。** 拡張の中の `rb_*` 関数はコンテキストを
+  引数にもらえないので、状態をインタプリタに置くと ABI の関数呼び出しで
+  取りに行くことになる。試作は今の遅い経路よりさらに 5% 遅かった（関数
+  呼び出しは TLS ディスクリプタと違い呼び出し側のレジスタを壊し、結果を
+  関数内で使い回せない）。
+
+callgrind の命令数（release、`Date.new` / `+` / `yday` / `jd` /
+`strftime` を 60,000 回。同じ 6 つの拡張を読み、date の順番だけ変える）:
+
+| | 変更前 | 変更後 | 差 |
+|---|---|---|---|
+| date を 1 番目に読む | 903.5 M | 904.9 M | +0.16% |
+| date を 6 番目に読む | 949.4 M | 904.9 M | −4.68% |
+
+4 番目以降に読んだ他の拡張では stringio（gets / read / write）−6.3%、
+digest（`SHA256.hexdigest`）−6.7%、bigdecimal（四則 + round）−5.9%、
+psych（`Psych.load`）−1.4%、zlib（deflate / inflate）−1.1%。1 番目の
++0.16% はポインタをたどる 1 命令の分。
+
+`tests/capi.rs` の `capi_extension_tls_block_is_one_pointer` が、
+インストールされた C API 拡張すべての `PT_TLS` が 8 バイト以下であることを
+見る（`__thread` 変数を足すとここで落ちる）。すでに `gem install` した
+C 拡張は、ビルドし直すまで古い層のまま（動作は変わらず、144 バイト使う）。
+x86-64 では Rust 製の拡張の TLS は `__tls_get_addr` で読まれ、この 512
+バイトは使わない。
 
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 

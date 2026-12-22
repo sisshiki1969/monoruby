@@ -379,6 +379,7 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::IntegerCmpImm { .. }
             | AsmInst::FloatCmp { .. }
             | AsmInst::FloatCmpImm { .. }
+            | AsmInst::FloatCmp3 { .. }
             | AsmInst::CmpFlags { .. }
             | AsmInst::CmpImmFlags { .. }
             | AsmInst::TestBitFlags { .. }
@@ -553,6 +554,11 @@ impl AsmIr {
     pub(super) fn redirect_deopts(&mut self, label: JitLabel) {
         debug_assert!(self.deopt_redirect.is_none());
         self.deopt_redirect = Some(label);
+    }
+
+    /// Whether a [`redirect_deopts`](Self::redirect_deopts) is in force.
+    pub(super) fn deopts_redirected(&self) -> bool {
+        self.deopt_redirect.is_some()
     }
 
     pub(super) fn end_deopt_redirect(&mut self) {
@@ -3850,6 +3856,14 @@ pub(super) enum AsmInst {
         rhs: f64,
     },
     ///
+    /// `lhs <=> rhs` on two doubles: the Fixnum `-1`, `0` or `1` in the
+    /// accumulator, or `nil` when either is NaN.
+    ///
+    FloatCmp3 {
+        lhs: FPReg,
+        rhs: FPReg,
+    },
+    ///
     /// Flag-setting integer compare `cmp lhs, rhs`: no result register, only
     /// the CPU condition flags, which the following [`Self::BrFlags`] reads.
     /// Emitted for a comparison whose boolean is consumed only by the next
@@ -4853,6 +4867,7 @@ impl AsmInst {
             Self::CFunc_F_F { src, dst, .. } => vec![*src, *dst],
             Self::CFunc_FF_F { lhs, rhs, dst, .. } => vec![*lhs, *rhs, *dst],
             Self::FloatCmp { lhs, rhs, .. } => vec![*lhs, *rhs],
+            Self::FloatCmp3 { lhs, rhs } => vec![*lhs, *rhs],
             Self::FloatCmpFlags { lhs, rhs } => vec![*lhs, *rhs],
             Self::FloatCmpImm { lhs, .. } | Self::FloatCmpFlagsImm { lhs, .. } => vec![*lhs],
             _ => vec![],
