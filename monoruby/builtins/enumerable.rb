@@ -1132,14 +1132,13 @@ module Enumerable
     res
   end
 
-  # The head of a lazy chain: forwards every source yield untouched, and
+  # The head of a lazy chain: an Enumerator over `self.each` (CRuby's
+  # `enumerable_lazy`), so it forwards every source yield untouched. It
   # carries the source's `size` (resolved on demand, so an expensive or
   # nil `size` is never computed here).
   def lazy
     src = self
-    Enumerator::Lazy.new(self, -> { __check_funcall(src, :size, nil) }) do |y, *vals|
-      y.yield(*vals)
-    end.__lazy_unnamed
+    Enumerator::Lazy.allocate.__send__(:__lazy_head, self, -> { __check_funcall(src, :size, nil) })
   end
 
   ##
