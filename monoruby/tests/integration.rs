@@ -22,6 +22,7 @@ mod array_frozen_index_assign;
 mod array_store_immediate_wb;
 mod array_initialize;
 mod array_loop_seed;
+mod array_max_by_min_by;
 mod array_needless_allocations;
 mod array_own_storage;
 mod array_predicates_ruby;
