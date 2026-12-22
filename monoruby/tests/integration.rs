@@ -310,6 +310,7 @@ mod string_search_fast_path;
 mod string_utf8_char_offset;
 mod strscan;
 mod super_called_name;
+mod super_same_name_alias;
 mod symbol_literal_block;
 mod symbol_name_methods;
 mod symbol_proc_cache;

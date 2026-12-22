@@ -587,13 +587,20 @@ impl Globals {
         } else {
             visibility
         };
+        // Not found by the walk only where `find_method_for_class`
+        // answered from outside the chain; the alias then stands for
+        // itself.
+        let alias_of = self
+            .store
+            .definition_class(source_class, old_name)
+            .unwrap_or(class_id);
         self.add_method_with_original(
             class_id,
             new_name,
             func_id,
             forced_visibility,
             original_name,
-            true,
+            Some(alias_of),
         );
         Ok(())
     }

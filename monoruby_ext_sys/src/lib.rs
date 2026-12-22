@@ -870,6 +870,24 @@ pub struct MrApi {
     /// allocator, without a call of `allocate` (TypeError for a module, a
     /// singleton class or a class whose allocator is undefined).
     pub obj_alloc: unsafe extern "C" fn(ctx: *mut MrContext, klass: MrValue) -> MrValue,
+    /// What the calling OS thread is to the interpreter, for C code that
+    /// was entered with no context: a function of the extension called
+    /// through a pointer by Fiddle or by other C code, not by a Ruby
+    /// call of the extension. Takes no context for that reason.
+    ///
+    /// - `0`: not a thread of the interpreter.
+    /// - `1`: a Ruby thread, but with nothing to call the interpreter
+    ///   through (it is not inside a Fiddle call, or that call released
+    ///   the GVL).
+    /// - `2`: a Ruby thread inside a Fiddle call that holds the GVL.
+    ///   `*out` is then a context for calling back, valid until that
+    ///   Fiddle call returns, and `*serial` a number that differs
+    ///   between two such calls of the thread. Values rooted with
+    ///   `temp_push` through it stay rooted until the Fiddle call
+    ///   returns.
+    ///
+    /// Either pointer may be null.
+    pub foreign_ctx: unsafe extern "C" fn(out: *mut MrContext, serial: *mut u64) -> c_int,
 }
 
 /// Set in [`MrIoState::mode`] next to the FMODE_* bits for an IO object

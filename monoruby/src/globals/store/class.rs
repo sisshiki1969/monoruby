@@ -507,6 +507,17 @@ pub struct ClassInfo {
     ///
     alloc_func: Option<AllocFunc>,
     ///
+    /// The class keeps the allocator it has when its superclass is given
+    /// another one. CRuby finds an allocator along the superclass chain
+    /// when it allocates, but a class made by the `class` keyword takes a
+    /// copy when it is defined (`vm_declare_class`), and so has one of its
+    /// own, as a class given one by `rb_define_alloc_func` /
+    /// `rb_undef_alloc_func` has; a class made by `Class.new` or
+    /// `rb_define_class` has none, and follows its superclass
+    /// (`ext::inherit_native_alloc`).
+    ///
+    alloc_own: bool,
+    ///
     /// Version-stamped memo: as of class_version `v`, this class (its whole
     /// ancestor chain) defines no `to_str`. Consulted by hot coercion checks
     /// (`String#==` reverse-dispatch) instead of probing the method table on
@@ -728,6 +739,7 @@ impl ClassInfo {
             instance_ty: None,
             extension: None,
             alloc_func: None,
+            alloc_own: false,
             no_to_str_at: std::cell::Cell::new(None),
             neq_basic_at: std::cell::Cell::new(None),
             eq_method_at: std::cell::Cell::new(None),
@@ -763,6 +775,7 @@ impl ClassInfo {
             instance_ty: self.instance_ty,
             extension: None,
             alloc_func: self.alloc_func,
+            alloc_own: false,
             no_to_str_at: std::cell::Cell::new(None),
             neq_basic_at: std::cell::Cell::new(None),
             eq_method_at: std::cell::Cell::new(None),
@@ -909,6 +922,15 @@ impl ClassInfo {
 
     pub(crate) fn set_alloc_func(&mut self, f: AllocFunc) {
         self.alloc_func = Some(f);
+    }
+
+    /// See the `alloc_own` field.
+    pub(crate) fn alloc_own(&self) -> bool {
+        self.alloc_own
+    }
+
+    pub(crate) fn set_alloc_own(&mut self) {
+        self.alloc_own = true;
     }
 
     /// Change what instances of this class are (an extension giving an
@@ -2866,7 +2888,7 @@ impl Store {
         func_id: FuncId,
         visibility: Visibility,
     ) {
-        self.add_method_inner(class_id, name, func_id, visibility, name, false)
+        self.add_method_inner(class_id, name, func_id, visibility, name, None)
     }
 
     ///
@@ -2882,9 +2904,9 @@ impl Store {
         func_id: FuncId,
         visibility: Visibility,
         original_name: IdentId,
-        is_alias: bool,
+        alias_of: Option<ClassId>,
     ) {
-        self.add_method_inner(class_id, name, func_id, visibility, original_name, is_alias)
+        self.add_method_inner(class_id, name, func_id, visibility, original_name, alias_of)
     }
 
     ///
@@ -2899,7 +2921,7 @@ impl Store {
         func_id: FuncId,
         visibility: Visibility,
         original_name: IdentId,
-        is_alias: bool,
+        alias_of: Option<ClassId>,
     ) {
         self[func_id].set_owner_class(owner);
         let meta = self[func_id].meta();
@@ -2922,7 +2944,7 @@ impl Store {
                 visibility,
                 original_name,
                 visibility_shadow: false,
-                is_alias,
+                alias_of,
             },
         );
         #[cfg(feature = "perf")]
@@ -2953,7 +2975,7 @@ impl Store {
                 visibility,
                 original_name: name,
                 visibility_shadow: false,
-                is_alias: false,
+                alias_of: None,
             },
         );
     }
@@ -3195,7 +3217,7 @@ impl Store {
                             visibility,
                             original_name,
                             visibility_shadow: true,
-                            is_alias: false,
+                            alias_of: None,
                         },
                     );
                 }
@@ -3881,14 +3903,16 @@ impl Store {
     }
 
     ///
-    /// Whether *class_id* is a *definition position* of the method body *fid*
-    /// under *name*: its own method table dispatches *name* to the body —
-    /// directly, or through a proc-method wrapper (a `define_method`-installed
-    /// entry whose wrapper jumps straight into the block body, so the running
-    /// frame carries the block's FuncId).
+    /// How *class_id*'s own method table dispatches *name* to the method
+    /// body *fid* — directly, or through a proc-method wrapper (a
+    /// `define_method`-installed entry whose wrapper jumps straight into
+    /// the block body, so the running frame carries the block's FuncId):
+    /// `None` if it does not, `Some(None)` if the entry is a definition,
+    /// `Some(Some(from))` if it is an alias of the definition in *from*,
+    /// another class further up.
     ///
-    /// This identifies the ancestor-chain positions that "own" an executing
-    /// frame for `super` purposes:
+    /// This is what tells the ancestor-chain positions that "own" an
+    /// executing frame for `super` purposes (`walk_super_positions`):
     /// - Matching on the *name*'s own entry (rather than any registration of
     ///   the fid) mirrors CRuby's alias semantics: an `alias_method`-created
     ///   entry re-registers the fid in the aliasing class, but `super` from
@@ -3899,18 +3923,106 @@ impl Store {
     ///   subclass shares the inherited fid in the subclass's table purely to
     ///   re-declare visibility) is not a position — or `super` in the
     ///   inherited method would re-enter itself.
+    /// - An alias of an *inherited* method under the name searched
+    ///   (`alias_method :m, :m` in a subclass, which gives the subclass its
+    ///   own entry for `m`) is not a position either, but names one: the
+    ///   class the alias was made from.
     ///
-    fn body_dispatched_by(&self, class_id: ClassId, name: IdentId, fid: FuncId) -> bool {
-        let Some(entry) = self[class_id].methods.get(&name) else {
-            return false;
-        };
+    #[inline(always)]
+    fn body_entry(
+        &self,
+        class_id: ClassId,
+        name: IdentId,
+        fid: FuncId,
+    ) -> Option<Option<ClassId>> {
+        let entry = self[class_id].methods.get(&name)?;
         if entry.is_visibility_shadow() {
-            return false;
+            return None;
         }
-        let Some(entry_fid) = entry.func_id() else {
-            return false;
-        };
-        entry_fid == fid || matches!(&self[entry_fid].kind, FuncKind::Proc(p) if p.func_id() == fid)
+        let entry_fid = entry.func_id()?;
+        if entry_fid != fid
+            && !matches!(&self[entry_fid].kind, FuncKind::Proc(p) if p.func_id() == fid)
+        {
+            return None;
+        }
+        Some(entry.alias_of().filter(|from| *from != class_id))
+    }
+
+    ///
+    /// Call *f* with each position of the method body *fid* under *name*
+    /// in *self_class*'s ancestor chain, from the bottom, until it answers
+    /// `Some`.
+    ///
+    /// A position is a module whose own table defines *name* as the body
+    /// (`body_entry`), or one that an alias further down was made from:
+    /// the body run through `alias_method :m, :m` of a subclass belongs to
+    /// the class it was defined in, whether or not that class still maps
+    /// *name* to it (it may have redefined the method since).
+    ///
+    /// This runs for every `super` the inline cache cannot answer, so the
+    /// classes aliases were made from are kept without allocating: the
+    /// first in a local, the rest (aliases of one body from two classes,
+    /// both below it in one chain) in a Vec that stays empty otherwise.
+    ///
+    #[inline(always)]
+    fn walk_super_positions<T>(
+        &self,
+        self_class: ClassId,
+        name: IdentId,
+        fid: FuncId,
+        mut f: impl FnMut(Module) -> Option<T>,
+    ) -> Option<T> {
+        let mut aliased_from: Option<ClassId> = None;
+        let mut more_aliased_from: Vec<ClassId> = Vec::new();
+        let mut module = Some(self.get_module(method_class(self_class)));
+        while let Some(m) = module {
+            if !m.has_origin() {
+                let id = m.id();
+                let here = match self.body_entry(id, name, fid) {
+                    Some(None) => true,
+                    entry => {
+                        let named = aliased_from
+                            .is_some_and(|from| from == id || more_aliased_from.contains(&id));
+                        if let Some(Some(from)) = entry {
+                            if aliased_from.is_none() {
+                                aliased_from = Some(from);
+                            } else if aliased_from != Some(from)
+                                && !more_aliased_from.contains(&from)
+                            {
+                                more_aliased_from.push(from);
+                            }
+                        }
+                        named
+                    }
+                };
+                if here && let Some(res) = f(m) {
+                    return Some(res);
+                }
+            }
+            module = m.superclass();
+        }
+        None
+    }
+
+    ///
+    /// The class whose own method table holds the definition that *name*
+    /// resolves to from *class_id*: the class an alias made of it now
+    /// belongs to for `super` (`MethodTableEntry::alias_of`). An alias
+    /// found on the way answers what it was made from, and an entry that
+    /// only re-declares visibility is looked through.
+    ///
+    pub(crate) fn definition_class(&self, class_id: ClassId, name: IdentId) -> Option<ClassId> {
+        let mut module = Some(self.get_module(method_class(class_id)));
+        while let Some(m) = module {
+            if !m.has_origin()
+                && let Some(entry) = self[m.id()].methods.get(&name)
+                && !entry.is_visibility_shadow()
+            {
+                return Some(entry.alias_of().unwrap_or(m.id()));
+            }
+            module = m.superclass();
+        }
+        None
     }
 
     ///
@@ -3933,13 +4045,10 @@ impl Store {
         name: IdentId,
     ) -> usize {
         let mut n = 0;
-        let mut module = Some(self.get_module(method_class(self_class)));
-        while let Some(m) = module {
-            if !m.has_origin() && self.body_dispatched_by(m.id(), name, current_func_id) {
-                n += 1;
-            }
-            module = m.superclass();
-        }
+        self.walk_super_positions(self_class, name, current_func_id, |_| {
+            n += 1;
+            None::<()>
+        });
         n
     }
 
@@ -3990,24 +4099,24 @@ impl Store {
         name: IdentId,
         occurrence: Option<usize>,
     ) -> Option<FuncId> {
-        let mut module = Some(self.get_module(method_class(self_class)));
         let mut matched = 0usize;
-        while let Some(m) = module {
-            if !m.has_origin() && self.body_dispatched_by(m.id(), name, current_func_id) {
-                matched += 1;
-                if occurrence.is_none_or(|k| matched >= k)
-                    && let Some(super_module) = m.superclass()
-                    && let Some(entry) = self.search_method(super_module, name)
-                    && let Some(super_fid) = entry.func_id()
-                    && (occurrence.is_some() || super_fid != current_func_id)
-                {
-                    return Some(super_fid);
-                }
-                // Legacy mode found the same func_id: a duplicate position of
-                // the same body in the chain — keep walking to the next
-                // occurrence.
+        let found = self.walk_super_positions(self_class, name, current_func_id, |m| {
+            matched += 1;
+            if occurrence.is_none_or(|k| matched >= k)
+                && let Some(super_module) = m.superclass()
+                && let Some(entry) = self.search_method(super_module, name)
+                && let Some(super_fid) = entry.func_id()
+                && (occurrence.is_some() || super_fid != current_func_id)
+            {
+                return Some(super_fid);
             }
-            module = m.superclass();
+            // Legacy mode found the same func_id: a duplicate position of
+            // the same body in the chain — keep walking to the next
+            // occurrence.
+            None
+        });
+        if found.is_some() {
+            return found;
         }
         if matched == 0 {
             // No name-based position matched. This happens when the *entry*

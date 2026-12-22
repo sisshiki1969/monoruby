@@ -13,11 +13,16 @@
  * capi/encoding_spec); and the exception an extension catches with
  * rb_protect / rb_rescue2 (the raised object, with its instance
  * variables and backtrace), and Data objects of a class whose allocator
- * is undefined or the default one (rb_data_object_check). Built against
+ * is undefined or the default one (rb_data_object_check); and what ffi
+ * uses: an alloc function given to a class that already has subclasses,
+ * NUM2ULL / NUM2ULONG of what `to_int` makes, ruby_native_thread_p, and
+ * a function of the extension that Fiddle calls and that calls Ruby.
+ * Built against
  * CRuby and monoruby by
  * tests/capi.rs; the output must be identical.
  */
 #include <ruby.h>
+#include <ruby/thread.h>
 #include <ruby/encoding.h>
 #include <ruby/io.h>
 #include <ruby/oniguruma.h>
@@ -470,6 +475,128 @@ g_has_alloc(VALUE self, VALUE klass)
     return rb_get_alloc_func(klass) ? Qtrue : Qfalse;
 }
 
+/* An alloc function given to a class after its subclasses were made. */
+struct late_box {
+    long v;
+};
+
+static const rb_data_type_t late_box_type = {
+    "late_box", { 0, RUBY_DEFAULT_FREE, 0 }, 0, 0, RUBY_TYPED_FREE_IMMEDIATELY,
+};
+
+static VALUE
+late_alloc(VALUE klass)
+{
+    struct late_box *b;
+    VALUE obj = TypedData_Make_Struct(klass, struct late_box, &late_box_type, b);
+    b->v = 7;
+    return obj;
+}
+
+static VALUE
+late_get(VALUE self)
+{
+    struct late_box *b;
+    TypedData_Get_Struct(self, struct late_box, &late_box_type, b);
+    return LONG2NUM(b->v);
+}
+
+static VALUE
+g_late_sub(VALUE self, VALUE name, VALUE super)
+{
+    return rb_define_class_under(self, StringValueCStr(name), super);
+}
+
+static VALUE
+g_late_alloc(VALUE self, VALUE klass)
+{
+    (void)self;
+    rb_define_alloc_func(klass, late_alloc);
+    rb_define_method(klass, "late_get", late_get, 0);
+    return klass;
+}
+
+static VALUE
+g_num2ull(VALUE self, VALUE v)
+{
+    (void)self;
+    return ULL2NUM(NUM2ULL(v));
+}
+
+static VALUE
+g_num2ulong(VALUE self, VALUE v)
+{
+    (void)self;
+    return ULONG2NUM(NUM2ULONG(v));
+}
+
+static VALUE
+g_to_int(VALUE self, VALUE v)
+{
+    (void)self;
+    return rb_to_int(v);
+}
+
+static VALUE
+g_native_thread(VALUE self)
+{
+    (void)self;
+    return INT2FIX(ruby_native_thread_p());
+}
+
+/* Functions of the extension that Fiddle calls through their addresses:
+ * no Ruby call of the extension is under them. */
+static VALUE fc_callable = Qnil;
+
+static long
+fc_thread(void)
+{
+    return ruby_native_thread_p() * 10 + ruby_thread_has_gvl_p();
+}
+
+static long
+fc_call(long x)
+{
+    VALUE r = rb_funcall(fc_callable, rb_intern("call"), 1, LONG2NUM(x));
+    VALUE s = rb_str_new_cstr("abc");
+    return NUM2LONG(r) + RSTRING_LEN(s);
+}
+
+static VALUE
+fc_body(VALUE arg)
+{
+    return rb_funcall(fc_callable, rb_intern("call"), 1, arg);
+}
+
+static long
+fc_protect(long x)
+{
+    int state = 0;
+    VALUE r = rb_protect(fc_body, LONG2NUM(x), &state);
+    if (state) {
+        rb_set_errinfo(Qnil);
+        return -1;
+    }
+    return NUM2LONG(r);
+}
+
+static VALUE
+g_fc_set(VALUE self, VALUE callable)
+{
+    (void)self;
+    fc_callable = callable;
+    return callable;
+}
+
+static VALUE
+g_fc_addrs(VALUE self)
+{
+    (void)self;
+    return rb_ary_new_from_args(3, ULL2NUM((unsigned long long)(uintptr_t)fc_thread),
+                                ULL2NUM((unsigned long long)(uintptr_t)fc_call),
+                                ULL2NUM((unsigned long long)(uintptr_t)fc_protect));
+}
+
 void InitVM_capi_gaps(void);
 void
 InitVM_capi_gaps(void)
@@ -521,4 +648,13 @@ Init_capi_gaps(void)
     rb_define_alloc_func(c, g_selfref_alloc);
     rb_define_method(c, "check", g_selfref_check, 0);
     ruby_vm_at_exit(g_vm_exit);
+    rb_define_singleton_method(m, "late_alloc", g_late_alloc, 1);
+    rb_define_singleton_method(m, "late_sub", g_late_sub, 2);
+    rb_define_singleton_method(m, "num2ull", g_num2ull, 1);
+    rb_define_singleton_method(m, "num2ulong", g_num2ulong, 1);
+    rb_define_singleton_method(m, "to_int", g_to_int, 1);
+    rb_define_singleton_method(m, "native_thread", g_native_thread, 0);
+    rb_gc_register_address(&fc_callable);
+    rb_define_singleton_method(m, "fc_set", g_fc_set, 1);
+    rb_define_singleton_method(m, "fc_addrs", g_fc_addrs, 0);
 }
