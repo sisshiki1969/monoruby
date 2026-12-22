@@ -693,6 +693,53 @@ fn call_with_a_block_argument() {
     );
 }
 
+/// What the compiler knows of the parameter's slot when it is assigned in
+/// compiled code: a literal, a float kept in a register (this frame's, or
+/// the enclosing method's seen from an inlined block), and a method
+/// compiled for a call without a block.
+#[test]
+fn slot_states_the_compiler_knows() {
+    run_test_with_prelude(
+        r##"
+        r = []
+        40.times do |i|
+          r << [
+            sf_truth(i) { }, sf_call(i) { }, sf_own(i) { },
+            sc_call { }, sc_inner { }, sc_wrap,
+          ]
+        end
+        r.uniq
+        "##,
+        r##"
+        def sf_truth(x, &b)
+          b = x * 1.5
+          r = nil
+          [1].each { r = b ? :t : :f }
+          r
+        end
+        def sf_call(x, &b)
+          b = x * 1.5
+          [1].map { b.call(1) rescue :no_method }
+        end
+        def sf_own(x, &b)
+          b = x * 1.5
+          [(b ? :t : :f), (b.call(1) rescue :no_method)]
+        end
+        def sc_call(&b)
+          b = nil
+          [(b.call(1) rescue :no_method), b&.call(1), (b ? 1 : 2)]
+        end
+        def sc_inner(&b)
+          b = :sym
+          [1].map { [(b ? 1 : 2), (b.call(1) rescue :no_method)] }
+        end
+        def sc_none(&b) = b ? b.call(1) : :none
+        def sc_none2(&b) = (b.call(1) rescue :no_method)
+        def sc_wrap = [sc_none, sc_none2, sc_none { |x| x + 1 }, sc_none2 { |x| x + 2 }]
+        "##,
+    );
+}
+
 /// Neither makes a Proc, where reading the parameter as a value does.
 #[test]
 fn no_proc_is_made() {
