@@ -465,9 +465,14 @@ Unknown を書く。
 **String 引数経路**: 引数が `ObjTy::STRING` のヒープオブジェクト、レシーバが
 frozen / chilled でない。タグが等しいときは両方**ペイロード無し**
 （`<= 6`）、**不一致**のときは両方 ASCII 互換（`<= 2`）で断片が SevenBit
-キャッシュ済み、レシーバが SevenBit か Valid のキャッシュ済み — これは
-`Encoding.compatible?` がレシーバのエンコーディングに解決するケース
-（コメントは「erubi のバッファの形」と呼ぶ）。断片の `cr` が単に未キャッシュ
+キャッシュ済み — これは `Encoding.compatible?` がレシーバの中身によらず
+レシーバのエンコーディングに解決するケース（コメントは「erubi のバッファの
+形」と呼ぶ）。レシーバ自身の `cr` は問わない: CRuby の `rb_str_buf_append`
+と同じく 7 ビットの断片のためにレシーバを走査しない
+（`RStringInner::compatible_encoding` も同じ順序で、断片の `cr` を先に見る。
+C 拡張の `rb_str_modify` はレシーバの `cr` を捨てるので、StringIO#write が
+毎回それを呼ぶ US-ASCII バッファへの UTF-8 リテラルの追記は、レシーバを
+分類し直すと 1 回ごとに O(バッファ長) になる — #2622）。断片の `cr` が単に未キャッシュ
 なら fallback するが、ヘルパが分類してキャッシュするので、同じ断片は
 **2 回目の追記から**インラインになる。**共有レシーバは out-of-line の
 `str_detach` + 再試行**で fallback ではない（「共有は `dup` ごとの出来事で、
