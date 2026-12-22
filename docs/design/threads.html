@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-489e4b4e.js";
+            window.path_to_searchindex_js = "../searchindex-1fe873a0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -239,9 +239,17 @@ ConditionVariable は park permit とロックで書いてある(§5)。</li>
 <p>Fiber はスレッドの中でスタックを切り替える機構。スレッドとは独立だが、
 スレッド root の扱い(§2)と GC(§3.1)で関わる:</p>
 <ul>
-<li><code>FiberInner { handle: Box&lt;Executor&gt;, proc: Proc, stack: Option&lt;NonNull&lt;u8&gt;&gt; }</code></li>
+<li><code>FiberInner { handle: Box&lt;Executor&gt;, proc: Proc, stack: Option&lt;FiberStack&gt; }</code></li>
 <li>各 Fiber は <strong>256 KiB の専用マシンスタック</strong>(最下位ページは <code>mprotect(PROT_NONE)</code> の
 ガードページ)と、自分専用の <code>Executor</code>(VM コンテキスト: cfp、エラー情報、<code>$~</code>/<code>$_</code> など)を持つ。</li>
+<li>スタックはグローバルアロケータのバッファではなく、1 本ずつの匿名 <code>mmap</code>
+(<code>value/rvalue/fiber/stack.rs</code>)。初回の起動時に確保し、<strong>本体が終了したら切り替え元で
+すぐ返す</strong>(<code>Fiber::switched_back</code>。CRuby の <code>fiber_stack_release</code> と同じ)。中断したまま
+捨てられた Fiber(<code>next</code> を 1 回だけ呼んだ Enumerator など)のスタックは GC が回収する。
+返されたスタックはプロセス全体のプール(最大 512 本)に入り、次の Fiber がシステムコール
+なしで再利用する。GC のたびに、前回の GC 以降一度も使われなかった分は 16 本を残して
+<code>munmap</code> する。malloc 起因の GC トリガには、Fiber が保持している間だけ 1 本あたり 8 KB
+として数える(256 KiB 全体を数えると 20 本ごとに GC が走る: #2674)。</li>
 <li>コンテキストスイッチは <code>Executor::rsp_save</code> フィールドの <strong>rsp 交換</strong>で実現する。
 スタブ(<code>fiber_invoker</code> / <code>resume_fiber</code> / <code>yield_fiber</code>)は callee-saved レジスタを
 スタックに退避してから rsp を差し替える。</li>
