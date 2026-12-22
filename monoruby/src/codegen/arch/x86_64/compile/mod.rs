@@ -789,7 +789,13 @@ impl Codegen {
                 self.jit.bind_label(ok);
             }
             LInst::GuardArrayTy { reg, deopt } => self.guard_array_ty(reg, &deopt),
-            LInst::KindOfConst { reg, class } => self.kind_of_const(reg, class),
+            LInst::KindOfConst {
+                reg,
+                class,
+                imm,
+                depth,
+                flags,
+            } => self.kind_of_const(reg, class, imm, depth, flags),
             // The `GuardClassIn` chain with a boolean in rax instead of a
             // side exit: a hit on any candidate is `true`, falling off the
             // end is `false`.

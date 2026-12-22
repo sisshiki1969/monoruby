@@ -2,7 +2,7 @@ use crate::bytecodegen::BinOpK;
 use crate::executor::inline::ElementsOp;
 
 use super::*;
-use crate::codegen::jitgen::lir::ConstMiss;
+use crate::codegen::jitgen::lir::{ConstMiss, ImmediateIsA};
 
 // AsmIR→machine-code lowering. The per-arch backend (`compile`) provides the
 // emission primitives + `compile_asmir_arch`; the arch-neutral dispatcher
@@ -2950,20 +2950,38 @@ pub(super) enum AsmInst {
     GuardClassIn(GP, Box<[CachedClass]>, AsmDeopt),
     GuardArrayTy(GP, AsmDeopt),
     ///
-    /// `rax <- Value::bool(R(reg).is_a?(class))`: the inline `Module#===`
-    /// behind `case … when Klass` / `Klass === v` with a constant receiver.
+    /// `R(reg).is_a?(class)`: the inline `Module#===` behind `case … when
+    /// Klass` / `Klass === v` with a constant receiver. With *flags* the
+    /// answer is left in the condition flags for the branch that follows
+    /// (equal: it is one), otherwise `rax <- Value::bool(answer)`.
     ///
-    /// The value's class id (an immediate's by tag, a heap value's from its
-    /// header) is compared with *class*, then its class object — from the
-    /// class-object mirror (`GLOBALS_CLASS_OBJECTS`) — is walked up the
-    /// superclass chain (`MODULE_OFFSET_SUPERCLASS` / `MODULE_OFFSET_CLASS_ID`)
-    /// until *class* or the root. Everything is read at run time, so an
-    /// `include` after compile is seen without a recompile; the only baked
-    /// assumption is that `class.===` is the builtin, which the emitter
-    /// records for the class-version salvage. Clobbers rax and rcx (x9–x11
-    /// on aarch64); *reg* must be neither.
+    /// - An immediate is answered from *imm*, the answers of the six
+    ///   classes immediates have, which the emitter worked out at compile
+    ///   time and recorded for the class-version salvage
+    ///   (`JitContext::assume_ancestry`): one test of the tag bits when
+    ///   they all agree, as for every class but the numeric and the
+    ///   special ones.
+    /// - A heap value's class id is read from its header. For a class
+    ///   target, *depth* is where the target stands in the class displays
+    ///   (`ClassInfoTable::displays`) and the answer is one compare of
+    ///   the display of the value's class at that depth. Otherwise
+    ///   (a module, a singleton class) the class object — from the
+    ///   class-object mirror (`GLOBALS_CLASS_OBJECTS`) — is walked up the
+    ///   superclass chain (`MODULE_OFFSET_SUPERCLASS` /
+    ///   `MODULE_OFFSET_CLASS_ID`) until *class* or the root.
     ///
-    KindOfConst { reg: GP, class: ClassId },
+    /// The heap half reads everything at run time, so an `include` after
+    /// compile is seen without a recompile; the baked assumptions are that
+    /// `class.===` is the builtin and *imm*, which the emitter records.
+    /// Clobbers rax and rcx (x9–x11 on aarch64); *reg* must be neither.
+    ///
+    KindOfConst {
+        reg: GP,
+        class: ClassId,
+        imm: ImmediateIsA,
+        depth: Option<u32>,
+        flags: bool,
+    },
     ///
     /// `rax <- Value::bool(class(reg) ∈ classes)`: the class-membership
     /// test of `GuardClassIn` as a boolean instead of a side exit. The

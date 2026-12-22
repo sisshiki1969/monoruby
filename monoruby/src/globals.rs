@@ -387,6 +387,14 @@ pub(crate) const GLOBALS_FUNCINFO: usize =
 pub(crate) const GLOBALS_CLASS_OBJECTS: usize =
     std::mem::offset_of!(Globals, store.classes.objects) + MONOVEC_PTR;
 
+/// Offset (from `&Globals`) of the data pointer of the class displays
+/// (`ClassInfoTable::displays`): one pointer per `ClassId` to `[len, c_0,
+/// ..]`, read by the JIT's inline `Module#===` for a class target.
+pub(crate) const GLOBALS_CLASS_DISPLAYS: usize =
+    std::mem::offset_of!(Globals, store.classes.displays) + MONOVEC_PTR;
+/// Offset of the first class id in a class display (after its length).
+pub(crate) const CLASS_DISPLAY_IDS: usize = 4;
+
 /// Offset (from `&Globals`) of `TraceHooks::events`, the union of the
 /// `TracePoint` events hooks ask for: compiled code tests the bit of
 /// `:fiber_switch` there when an inlined `Fiber.yield` returns.
@@ -1366,6 +1374,7 @@ impl Globals {
             ObjTy::OBJECT,
         );
         object_class.set_superclass(Some(basic_object));
+        globals.store.refresh_all_displays();
         // Seed the root of the alloc_func inheritance chain with the default
         // generic allocator. `generate_class_obj` copies this field from the
         // superclass at class-creation time, so every subsequent class picks

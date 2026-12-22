@@ -376,6 +376,53 @@ pub(in crate::codegen) enum ConstMiss {
     Salvage,
 }
 
+///
+/// `is_a?(K)` for each of the six classes an immediate value can have,
+/// for one class or module `K`: what `AsmInst::KindOfConst` answers
+/// without looking at anything but the tag bits. Bit *i* is the answer of
+/// `ImmediateIsA::CLASSES[i]`, which is the order the tags are told apart
+/// in.
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::codegen) struct ImmediateIsA(u8);
+
+impl ImmediateIsA {
+    /// A fixnum, a flonum, a Symbol, `nil`, `true`, `false`.
+    pub(in crate::codegen) const CLASSES: [ClassId; 6] = [
+        INTEGER_CLASS,
+        FLOAT_CLASS,
+        SYMBOL_CLASS,
+        NIL_CLASS,
+        TRUE_CLASS,
+        FALSE_CLASS,
+    ];
+
+    pub(in crate::codegen) fn new(answers: [bool; 6]) -> Self {
+        Self(
+            answers
+                .iter()
+                .enumerate()
+                .fold(0, |bits, (i, &answer)| bits | (answer as u8) << i),
+        )
+    }
+
+    /// The answer of `CLASSES[i]`.
+    pub(in crate::codegen) fn get(self, i: usize) -> bool {
+        self.0 >> i & 1 != 0
+    }
+
+    /// The one answer of `CLASSES[i..]`, when they agree.
+    pub(in crate::codegen) fn uniform_from(self, i: usize) -> Option<bool> {
+        let rest = self.0 >> i;
+        let all = (1u8 << (Self::CLASSES.len() - i)) - 1;
+        match rest {
+            0 => Some(false),
+            _ if rest == all => Some(true),
+            _ => None,
+        }
+    }
+}
+
 /// Resolved form of `SplicedArm` (#1185): rbp distances from the frame
 /// whose `EnsureEnd` this is.
 #[derive(Clone, Copy, Debug)]
@@ -583,10 +630,14 @@ pub(in crate::codegen) enum LInst {
         reg: GP,
         deopt: DestLabel,
     },
-    /// `rax <- Value::bool(reg is_a? class)`; see `AsmInst::KindOfConst`.
+    /// `reg is_a? class`, in the condition flags or as a bool in rax; see
+    /// `AsmInst::KindOfConst`.
     KindOfConst {
         reg: GP,
         class: ClassId,
+        imm: ImmediateIsA,
+        depth: Option<u32>,
+        flags: bool,
     },
     /// `rax <- Value::bool(class(reg) ∈ classes)`; see
     /// `AsmInst::ClassInToBool`.
