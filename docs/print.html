@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-48b9de78.js";
+            window.path_to_searchindex_js = "searchindex-9ed080ca.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2058,7 +2058,7 @@ move-only generator closure. An <code>LInst</code> is built, encoded once and dr
 <tr><td>GC / ivars</td><td><code>WriteBarrier</code>, <code>IvarTyCheck</code>, <code>IvarUnset</code>, <code>NilIfZero</code></td></tr>
 <tr><td>Guards (carry a side-exit label)</td><td><code>GuardClass</code>, <code>GuardClassIn</code>, <code>BrClassNe</code>, <code>BrClassNotIn</code>, <code>KindOfConst</code>, <code>ClassInToBool</code>, <code>GuardArrayTy</code>, <code>GuardFrozen</code>, <code>GuardConstBaseClass</code>, <code>GuardConstVersion</code>, <code>GuardCapture</code>, <code>BrIfNotCaptured</code>, <code>CheckBOP</code></td></tr>
 <tr><td>Integer arithmetic</td><td><code>IntegerBinOp</code>, <code>IntegerBinOpImm</code>, <code>IntegerDouble</code>, <code>IntegerSucc</code>, <code>FixnumNeg</code>, <code>FixnumBitNot</code></td></tr>
-<tr><td>Floating point</td><td><code>FprMove</code>, <code>F64ToFpr</code>, <code>FixnumToFpr</code>, <code>FprToStack</code>, <code>FprSwap</code>, <code>FloatToFpr</code>, <code>I64ToBoth</code>, <code>FloatBinOp</code>, <code>FloatBinOpImm</code>, <code>FloatUnOp</code>, <code>MathSqrt</code>, <code>FloatCmp</code>, <code>FloatCmpImm</code>, <code>FloatCmpFlags</code>, <code>FloatCmpFlagsImm</code>, <code>FloatCondBr</code>, <code>FprSave</code>, <code>FprRestore</code>, <code>CFunc_F_F</code>, <code>CFunc_FF_F</code>, <code>FloatRetStore</code>, <code>FloatRetLoad</code>, <code>FloatArgMove</code></td></tr>
+<tr><td>Floating point</td><td><code>FprMove</code>, <code>F64ToFpr</code>, <code>FixnumToFpr</code>, <code>FprToStack</code>, <code>FprSwap</code>, <code>FloatToFpr</code>, <code>I64ToBoth</code>, <code>FloatBinOp</code>, <code>FloatBinOpImm</code>, <code>FloatUnOp</code>, <code>MathSqrt</code>, <code>FloatCmp</code>, <code>FloatCmp3</code>, <code>FloatCmpImm</code>, <code>FloatCmpFlags</code>, <code>FloatCmpFlagsImm</code>, <code>FloatCondBr</code>, <code>FprSave</code>, <code>FprRestore</code>, <code>CFunc_F_F</code>, <code>CFunc_FF_F</code>, <code>FloatRetStore</code>, <code>FloatRetLoad</code>, <code>FloatArgMove</code></td></tr>
 <tr><td>Control</td><td><code>HandleError</code>, <code>InlineRet</code>, <code>MethodRet</code>, <code>ChainExit</code>, <code>SideExit { kind }</code>, <code>DeoptTrampoline</code> (x86-64 <code>deopt</code> builds)</td></tr>
 <tr><td>Runtime call</td><td><code>CallRuntime { func, args, using_fpr, site_pc, helper_cfp }</code></td></tr>
 <tr><td>Ordering pseudo-ops</td><td><code>SelectPage</code>, <code>BindLabel</code>, <code>SourcePos</code></td></tr>
@@ -2930,7 +2930,8 @@ shared <code>compile_asmir</code> match:</p>
 <code>GuardCapture</code>, <code>CheckBOP</code>, <code>CheckStack</code>, <code>ExecGc</code>.</li>
 <li>Arithmetic: <code>IntegerBinOpReg</code>, <code>IntegerBinOpImm</code>, <code>IntegerCmpReg</code>,
 <code>IntegerCmpImm</code>, <code>IntegerDouble</code>, <code>IntegerSucc</code>, <code>FloatBinOp</code>,
-<code>FloatUnOp</code>, <code>FloatCmp</code>, <code>FixnumNeg</code>, <code>FixnumBitNot</code>, <code>MathSqrt</code>.</li>
+<code>FloatUnOp</code>, <code>FloatCmp</code>, <code>FloatCmp3</code>, <code>FixnumNeg</code>, <code>FixnumBitNot</code>,
+<code>MathSqrt</code>.</li>
 <li>Condition flags: <code>CmpFlags</code>, <code>CmpImmFlags</code>, <code>TestBitFlags</code>,
 <code>FloatCmpFlags</code> (set the flags only) and <code>BrFlags</code> (branch on them).</li>
 <li>FP transfer: <code>FprMove</code>, <code>FprSwap</code>, <code>FixnumToFpr</code>, <code>FloatToFpr</code>,
@@ -4769,6 +4770,37 @@ generic な C 呼び出しの残余に振り分ける（<code>binary_dispatch</c
 <p>多相な <code>[]</code> サイトは、インライン化するクラスのアームと
 <code>invoke_method(:[])</code> の残余からなる 2 アームの dispatch になる
 （<code>compile/index.rs</code>）。</p>
+<h3 id="61---引数のクラスを推測する-dispatch"><a class="header" href="#61---引数のクラスを推測する-dispatch">6.1 <code>&lt;=&gt;</code> — 引数のクラスを推測する dispatch</a></h3>
+<p><code>&lt;=&gt;</code> は演算子命令ではなく通常のメソッド呼び出しとしてコンパイルされる
+ので、VM は引数のクラスを記録しない（PMC はレシーバだけを持つ）。組み込みの
+<code>Integer#&lt;=&gt;</code> / <code>Float#&lt;=&gt;</code> に解決したサイトで、引数のクラスが abstract
+state から分からないとき（ブロックやメソッドの仮引数どうしの比較がこれに
+当たる）、JIT は引数がレシーバと同じクラスだと推測して 2 アームにする
+（<code>cmp3_dispatch</code>）。</p>
+<pre><code class="language-text">        &lt;レシーバのクラスどうしのインライン比較&gt;   ガード失敗 -&gt; slow
+        br merge
+  slow: &lt;組み込み &lt;=&gt; の通常の呼び出し&gt;           どの引数でも正しい
+  merge:
+</code></pre>
+<p>プロファイルが無いので、ガード失敗で deopt しても再コンパイル後のコードは
+同じことしか知らない。そこで外れた引数（Integer に対する Float、Bignum、
+2**53 を超える整数と Float、数値以外）は deopt させず、生成器が無ければ
+このサイトが行っていた通常の呼び出しに送る。外れのコストは従来の呼び出し
+にガード 1 個分を足したものになる。引数のクラスが分かっているサイトは
+dispatch を作らず、生成器を直接使う。インラインの形は fixnum どうしが
+整数比較と条件付き移動 2 個、Float を含む組が xmm 比較と条件付き移動 3 個
+（<code>AsmInst::FloatCmp3</code>、NaN は <code>nil</code>）。</p>
+<p>フレームなしで展開された本体（<code>def cmp(a, b) = a &lt;=&gt; b</code>。
+<code>compile/frameless_call.rs</code>）では、通常の呼び出しはエラー出口を持つので本体にフレームが
+要ることになる。そこでは残余アームを pure ヘルパー <code>op::cmp_values_pure</code>
+にする（<code>wants_pure_helper</code>）。ヘルパーは数値どうしをすべて答え、Ruby の
+コードが要る引数（<code>coerce</code>）には 0 を返して deopt する。deopt はサイトに
+印を付けるので、<code>nil</code> との比較を繰り返すサイトは再コンパイル後に通常の
+呼び出し（とフレーム）に戻る。</p>
+<p>レシーバがちょうど <code>String</code> のサイトは、呼び出しの代わりにヘルパー
+<code>op::string_cmp_values</code> を呼ぶ（<code>string_cmp3_gen</code>、呼び出し先のフレームを
+作らない）。String の引数はその場で比較し、それ以外の引数にはメソッドを
+呼び出す。</p>
 <h2 id="7-pmc-の記録と-profile-ダンプ"><a class="header" href="#7-pmc-の記録と-profile-ダンプ">7. PMC の記録と profile ダンプ</a></h2>
 <ul>
 <li><strong>格納</strong>: <code>CallSiteInfo::pmc: PolyCache</code>（<code>globals/store/sites.rs</code>）。最大
