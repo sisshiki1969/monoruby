@@ -3337,6 +3337,13 @@ impl Store {
     fn insert_method(&mut self, class_id: ClassId, name: IdentId, entry: MethodTableEntry) {
         self.method_table_changed(name);
         self.remember_original_builtin(class_id, name, entry.func_id());
+        if entry.original_name != name
+            && entry
+                .func_id
+                .is_some_and(|fid| self[fid].name() == Some(name))
+        {
+            self.definition_name_aliased = true;
+        }
         self.classes[class_id].methods.insert(name, entry);
         // Membership is on the `(class, method)` pair, not on whatever
         // entry was displaced: `Integer#!` / `#+@` / `#~`, `NilClass#==`

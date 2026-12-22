@@ -102,7 +102,7 @@ class Enumerator
     end
 
     def each(&block)
-      return to_enum(:each) { size } unless block
+      return __sized_enum(:each, :size) unless block
       enums = @__enums
       raise ArgumentError, "uninitialized product" if enums.nil?
       __product_each_i(enums, 0, [], &block)
@@ -195,7 +195,7 @@ class Enumerator
     unless block_given?
       # The Enumerator records the argument as given, and only when one
       # was given; it is converted when the block form runs (#2034).
-      return omitted ? to_enum(:with_index) { size } : to_enum(:with_index, offset) { size }
+      return omitted ? __sized_enum(:with_index, :size) : __sized_enum(:with_index, :size, offset)
     end
     # `NIL_P(memo) ? 0 : rb_to_int(memo)`
     i = offset.nil? ? 0 : __to_int(offset)
@@ -234,7 +234,7 @@ class Enumerator
   def each_with_index(&block)
     # Not a bare delegation: `with_index` would build the Enumerator and
     # record *its* name. CRuby answers `#<Enumerator: …:each_with_index>`.
-    return to_enum(:each_with_index) { size } unless block_given?
+    return __sized_enum(:each_with_index, :size) unless block_given?
     # `with_index(0, &block)`, spelled out: handing the block on would
     # put a call the JIT does not inline between it and the loop.
     i = 0
@@ -264,7 +264,7 @@ class Enumerator
   # `e.with_object(memo) { |x, memo| … }` — as `with_index`, the memo in
   # place of the index, and the memo is what it answers.
   def with_object(memo, &block)
-    return to_enum(__frame_this_func, memo) { size } unless block_given?
+    return __sized_enum(__frame_this_func, :size, memo) unless block_given?
     kind = __direct_source
     if kind == 1
       __source_receiver.each { |x| yield x, memo }

@@ -292,7 +292,7 @@ module Kernel
   # StopIteration (and any subclass) ends the loop with its `#result`;
   # everything else propagates.
   def loop
-    return to_enum(:loop) { Float::INFINITY } unless block_given?
+    return __sized_enum(:loop, Float::INFINITY) unless block_given?
     begin
       while true
         yield

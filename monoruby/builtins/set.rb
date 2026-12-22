@@ -46,7 +46,7 @@ class Set
   # emptied the set (`clear`), `__live_at` answers false for what is
   # left of the range.
   def each
-    return to_enum(:each) { size } unless block_given?
+    return __sized_enum(:each, :size) unless block_given?
     guard = __iter_begin
     begin
       i = 0

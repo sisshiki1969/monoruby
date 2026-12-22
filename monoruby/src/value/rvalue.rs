@@ -603,14 +603,14 @@ impl ObjKind {
     fn enumerator(
         obj: Value,
         method: IdentId,
-        proc: Proc,
+        pc: BytecodePtr,
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
-        size: Option<Value>,
+        size: EnumSize,
     ) -> Self {
         Self {
             enumerator: ManuallyDrop::new(Box::new(EnumeratorInner::new(
-                obj, method, proc, args, kw_args, size,
+                obj, method, pc, args, kw_args, size,
             ))),
         }
     }
@@ -2721,21 +2721,21 @@ impl RValue {
         class_id: ClassId,
         obj: Value,
         method: IdentId,
-        proc: Proc,
+        pc: BytecodePtr,
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
-        size: Option<Value>,
+        size: EnumSize,
     ) -> Self {
         RValue {
             header: Header::new(class_id, ObjTy::ENUMERATOR),
-            kind: ObjKind::enumerator(obj, method, proc, args, kw_args, size),
+            kind: ObjKind::enumerator(obj, method, pc, args, kw_args, size),
             var_table: None,
         }
     }
 
     /// The RValue `Enumerator.allocate` (and any subclass's) produces:
     /// ENUMERATOR-typed but not yet given a source. See
-    /// [`EnumeratorInner::proc`].
+    /// `EnumeratorInner::initialized`.
     pub(super) fn new_uninit_enumerator(class_id: ClassId) -> Self {
         RValue {
             header: Header::new(class_id, ObjTy::ENUMERATOR),

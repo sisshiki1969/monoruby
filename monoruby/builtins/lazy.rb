@@ -538,6 +538,23 @@ class Enumerator
     end
     __define_twin :enum_for, :to_enum
 
+    # What the iterators of Enumerable / Enumerator call without a block
+    # (`Kernel#__sized_enum`): on a Lazy they answer a Lazy, as
+    # `lazy_to_enum_i` does in CRuby.
+    private def __sized_enum(meth, size, *args)
+      if Symbol === size
+        to_enum(meth, *args) { __send__(size) }
+      elsif size.nil?
+        to_enum(meth, *args)
+      else
+        to_enum(meth, *args) { size }
+      end
+    end
+
+    private def __sized_enum_by_args(meth, size, *args)
+      to_enum(meth, *args) { __send__(size, *args) }
+    end
+
     def with_object(obj, &block)
       return to_enum(__frame_this_func, obj) unless block
       super

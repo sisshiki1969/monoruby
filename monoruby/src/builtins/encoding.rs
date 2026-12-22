@@ -2104,6 +2104,12 @@ pub(super) fn ascii_only(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    let self_ = lfp.self_val();
+    Ok(Value::bool(str_ascii_only(self_.as_rstring_inner())))
+}
+
+/// `String#ascii_only?` of `inner`.
+pub(super) fn str_ascii_only(inner: &RStringInner) -> bool {
     // Use the cr-cached `is_ascii_only`, not the slice's `is_ascii`,
     // so that repeated calls on a long-but-already-classified string
     // are O(1) instead of O(n) per call.
@@ -2112,11 +2118,7 @@ pub(super) fn ascii_only(
     // ascii_only?, whatever its bytes say — an empty UTF-16 string
     // answers `false`, because `\0` there is not the ASCII NUL
     // (CRuby's `rb_enc_str_asciionly_p` asks the encoding first).
-    let self_ = lfp.self_val();
-    let inner = self_.as_rstring_inner();
-    Ok(Value::bool(
-        inner.encoding().is_ascii_compatible() && inner.is_ascii_only(),
-    ))
+    inner.encoding().is_ascii_compatible() && inner.is_ascii_only()
 }
 
 // -------------------------------------------------------

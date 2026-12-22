@@ -89,7 +89,13 @@ the class-version guard and reads the callee's `RecvEscape`:
   (`[a, b].max`, CRuby's `opt_newarray_send`; `CallSiteInfo::newarray_recv`,
   `MinMaxOp`) — which is the operand a failed comparison names (#2007);
   `Size`, `Empty` are answered at compile time; `First`, `Last` are a copy
-  of one element slot (`LoadCallerSlot` for a handed-over object). Over
+  of one element slot (`LoadCallerSlot` for a handed-over object);
+  `ValuesPack` (`Array#__values_pack`, what `rb_enum_values_pack` makes
+  of the values a block was called with) is `nil` for no element and the
+  element for one, and for two or more — where the answer is the Array —
+  not a lowering at all: the object is built and the call made on it;
+  `ValuesMany` (`Array#__values_many`) is `nil` up to two elements and
+  the built object from three (§6). Over
   the endpoints of an elided Range (`Const` or `Slot`), `RangeCover`
   (`include?`, `member?`, `cover?`, `===`) is two tagged compares inline
   for a Fixnum argument — the tag bit is the same on both sides, so
@@ -344,6 +350,63 @@ more. It is *not* handed over again: a `CallerSlots` object passed to a
 further specialized callee is materialized, except for the forwarding
 consume below.
 
+**Into a block, at an inlined `yield`** (`compile_yield_specialized`,
+`LinkMode::from_caller_yield`). A block entered by a `yield` the unit
+inlines with a frame is a specialized callee like any other, and its
+`|*xs|` starts as a `CallerSlots` object over the values of the `yield`,
+in the yielding frame's argument slots (`SlotBase::SavedFp`). Only the
+rest is handed over (an argument that is itself an elided object is
+left to the yield), and a block with a rest parameter is never
+frameless. The gate is `caller_slots_ok_yield`: `caller_slots_ok` with
+`yield` allowed in the body (`ISeqInfo::rest_no_capture`: no `super`, no
+block or lambda literal), since what these blocks do with their values
+is pass them on. A `yield` the unit inlines runs a block literal, whose
+frame is its own and whose home is the frame the method was called
+from, never this one. Any other `yield` builds the frame's objects
+first (§10).
+
+This is what `Enumerable`'s gathering blocks are written for
+(`builtins/enumerable.rb`):
+
+```ruby
+def __gather_each                 # select, find, group_by, min_by, ...
+  self.each do |*__ys|
+    __ys = __ys.__values_pack     # nil / the value / the Array
+    yield __ys
+  end
+end
+
+def any?(...)                     # map, all?, none?, one?, count, ...
+  self.each do |*xs|
+    n = xs.__values_size          # a constant
+    x = xs.__values_first
+    y = xs.__values_last
+    xs = xs.__values_many         # the Array for three or more, else nil
+    return true if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
+  end
+  false
+end
+```
+
+The rest is read and its slot written again in the block's first basic
+block, so the object is consumed before anything could make it cross a
+block boundary (§3). The readers are `Array` methods of the core's own
+(`size`, `first` and `last` under names a program does not redefine),
+each an `ElementsOp`: `ValuesPack` is `rb_enum_values_pack`, and builds
+the Array only for two or more values, where it is the value CRuby
+packs too; `ValuesMany` builds it only for three or more, the ones
+`yield(*xs)` still has to spread. So for an `each` yielding one value no
+Array is made per element by either kind (`any?` over a user class's
+`each`: 241 instructions per element to 123, `to_a` 218 to 124), and the
+methods that pass the values on make none for two either, with a plain
+`yield x, y` in place of the splat (`any? { |a, b| }`: 939 to 110). A
+body compiled without the hand-over (the interpreter, a `yield` that is
+not inlined) runs the same code on a real Array.
+
+A block of the program's own gets the same: `each { |*a| n += a.size }`
+and `each { |*a| r << a.first }` allocate nothing, and `each { |*a| r << a }`
+builds the Array where it is stored.
+
 **The forwarding consume.** The rest of `def f(...) = g(...)` is consumed
 by the `g(*rest, **kwrest, &blk)` call itself: `set_arguments`' forwarding
 arm reads the object (`SetArgumentsForwarded::deferred_src`) and copies the
@@ -579,5 +642,22 @@ no side exit in between still finds the object elided: `binding` or
 `eval` reached *in place* from compiled code, through a native method
 that calls back (`send(:binding)`, `[o].include?("x")` with `==`
 aliased to `eval`), through an operator lowered to a generic helper, or
-through `yield` to `&:name` (issue #2069). Here the object is live and
-tracked; it is the capture that would have to convert the frame.
+through `yield` to `&:name`. Here the object is live and tracked, and it
+is the capture that converts the frame (issue #2069,
+`runtime::convert_frame_for_capture`): a frame suspended at a registered
+call site gets that site's chain-deopt conversion, which builds its
+objects, and one inside a frameless helper is left through the
+instruction's error exit and run again by the interpreter.
+
+A `yield` has neither: the block is entered through an invoker, a return
+address with no conversion behind it, and `yield x` to `&:name` is
+`x.name` called from this frame — `binding` or `eval`, if that is what
+`name` is an alias of. So a `yield` that is not inlined into the unit
+builds every object of the frame first (`yield_captures`, a rule of
+`settle_virtuals` rather than of the liveness tables: what the block is
+depends on the call site the method is compiled for, and the tables are
+per iseq). An inlined one runs a block literal in a frame of its own.
+Before blocks were handed their rest (§6) no object could be live at a
+`yield` that reads none of its slots: the gate of §6 kept `yield` out of
+a body that is handed objects, and a literal's elements are in the
+temporaries the `yield` pushes its arguments over.

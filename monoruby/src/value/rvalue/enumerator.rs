@@ -3,16 +3,46 @@ use super::*;
 #[monoruby_object]
 pub struct Enumerator(Value);
 
+/// How an Enumerator answers `#size`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EnumSize {
+    /// No size was given: nil.
+    Unknown,
+    /// What `to_enum { }`, `Enumerator.new(size)` or a builtin written in
+    /// Rust gave: called when it answers `call`, the size itself when it
+    /// does not.
+    Given(Value),
+    /// The size itself, never called (`Kernel#__sized_enum` with a value).
+    Fixed(Value),
+    /// A method of the receiver, called without arguments when the size
+    /// is asked for (`Kernel#__sized_enum` with a Symbol). This is how the
+    /// iterators written in Ruby say `to_enum(:each) { size }` without a
+    /// block: no Proc, and their frame stays on the stack.
+    Method(IdentId),
+    /// The same, called with the Enumerator's arguments
+    /// (`Kernel#__sized_enum_by_args`), as CRuby's size functions are.
+    MethodWithArgs(IdentId),
+}
+
+impl From<Option<Value>> for EnumSize {
+    fn from(size: Option<Value>) -> Self {
+        match size {
+            Some(v) => EnumSize::Given(v),
+            None => EnumSize::Unknown,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct EnumeratorInner {
     pub obj: Value,
     pub method: IdentId,
     internal: Option<Fiber>,
-    /// The external-iteration driver, and the "have I been initialized
-    /// yet?" flag in one.
+    /// Whether `#initialize` (or a builtin that makes an Enumerator) has
+    /// filled this in.
     ///
     /// `Enumerator.allocate` (and `Enumerator::Lazy.allocate`) hand back
-    /// an ENUMERATOR-typed RValue with `None` here, matching CRuby's
+    /// an ENUMERATOR-typed RValue with `false` here, matching CRuby's
     /// uninitialized enumerator: the object exists and carries the right
     /// class, but every method that would iterate raises
     /// `ArgumentError: uninitialized enumerator` until `#initialize`
@@ -20,8 +50,19 @@ pub struct EnumeratorInner {
     /// than converting a plain OBJECT in `#initialize`) keeps the ivar
     /// layout stable — an OBJECT keeps its first `OBJECT_INLINE_IVAR`
     /// ivars inside the union, so a late type change would strand them.
-    pub proc: Option<Proc>,
-    pub args: Box<Vec<Value>>,
+    initialized: bool,
+    /// The pc the making builtin was handed, which the Proc driving
+    /// external iteration (`#next`, `#peek`) is made with. That Proc and
+    /// the heap frame it closes over are only made when external
+    /// iteration starts ([`Enumerator::rewind`]): an Enumerator that is
+    /// only ever iterated with a block, which is most of them, never
+    /// needs them.
+    ///
+    /// Written when `initialized` is set. Not an `Option<BytecodePtr>`: a
+    /// native reached through `send` is handed a null pc, which the
+    /// niche would read back as `None` (`"a b".send(:each_line, " ")`).
+    yielder_pc: std::mem::MaybeUninit<BytecodePtr>,
+    pub args: Vec<Value>,
     /// Keyword arguments captured at enumerator-creation time, replayed
     /// when the enumerator re-invokes `method` (e.g. `chomp:` for
     /// `String#each_line`). `None` when the source method took no
@@ -45,21 +86,23 @@ pub struct EnumeratorInner {
     /// copyable (#1624); the next `#next` restarts the iteration either
     /// way.
     producer_raised: bool,
-    /// Optional size associated with the Enumerator:
-    ///   - `None`                → unknown / fall back to method-name dispatch
-    ///   - `Some(v)` with `Proc` → evaluated lazily when `#size` is called
-    ///   - `Some(v)` otherwise   → Integer / Float returned as-is
-    size: Option<Value>,
+    /// The size associated with the Enumerator, resolved when `#size` is
+    /// called.
+    size: EnumSize,
 }
+
+// An Enumerator is made per block-less iterator call, and its payload is
+// a `malloc` of its own. One word more than this (112 bytes) cost 110
+// instructions per Enumerator in the allocator (#2649), so a field added
+// here should come with a look at that.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<EnumeratorInner>() <= 104);
 
 impl alloc::GC<RValue> for EnumeratorInner {
     fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
         self.obj.mark(alloc);
         if let Some(internal) = self.internal {
             internal.mark(alloc);
-        }
-        if let Some(proc) = self.proc {
-            proc.mark(alloc);
         }
         self.args.iter().for_each(|v| v.mark(alloc));
         if let Some(kw) = self.kw_args {
@@ -74,7 +117,7 @@ impl alloc::GC<RValue> for EnumeratorInner {
         if let Some(result) = self.stop_result {
             result.mark(alloc);
         }
-        if let Some(size) = self.size {
+        if let EnumSize::Given(size) | EnumSize::Fixed(size) = self.size {
             size.mark(alloc);
         }
     }
@@ -84,17 +127,18 @@ impl EnumeratorInner {
     pub(crate) fn new(
         obj: Value,
         method: IdentId,
-        proc: Proc,
+        pc: BytecodePtr,
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
-        size: Option<Value>,
+        size: EnumSize,
     ) -> Self {
         Self {
             obj,
             method,
             internal: None,
-            proc: Some(proc),
-            args: Box::new(args),
+            initialized: true,
+            yielder_pc: std::mem::MaybeUninit::new(pc),
+            args,
             kw_args,
             buffer: None,
             feed: None,
@@ -105,25 +149,27 @@ impl EnumeratorInner {
     }
 
     /// The state `Enumerator.allocate` leaves behind: an ENUMERATOR-typed
-    /// payload that has not been given a source yet. See [`Self::proc`].
+    /// payload that has not been given a source yet. See
+    /// [`Self::initialized`].
     pub(crate) fn new_uninit() -> Self {
         Self {
             obj: Value::nil(),
             method: IdentId::EACH,
             internal: None,
-            proc: None,
-            args: Box::new(vec![]),
+            initialized: false,
+            yielder_pc: std::mem::MaybeUninit::uninit(),
+            args: vec![],
             kw_args: None,
             buffer: None,
             feed: None,
             stop_result: None,
             producer_raised: false,
-            size: None,
+            size: EnumSize::Unknown,
         }
     }
 
     pub(crate) fn is_initialized(&self) -> bool {
-        self.proc.is_some()
+        self.initialized
     }
 
     /// Whether external iteration is part way through: a producer that
@@ -144,8 +190,9 @@ impl EnumeratorInner {
     pub(crate) fn copy_from(&mut self, other: &EnumeratorInner) {
         self.obj = other.obj;
         self.method = other.method;
-        self.proc = other.proc;
-        self.args = Box::new((*other.args).clone());
+        self.initialized = other.initialized;
+        self.yielder_pc = other.yielder_pc;
+        self.args = other.args.clone();
         self.kw_args = other.kw_args;
         self.size = other.size;
         self.internal = None;
@@ -162,16 +209,17 @@ impl EnumeratorInner {
         &mut self,
         obj: Value,
         method: IdentId,
-        proc: Proc,
+        pc: BytecodePtr,
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
-        size: Option<Value>,
+        size: EnumSize,
     ) {
         self.obj = obj;
         self.method = method;
         self.internal = None;
-        self.proc = Some(proc);
-        self.args = Box::new(args);
+        self.initialized = true;
+        self.yielder_pc = std::mem::MaybeUninit::new(pc);
+        self.args = args;
         self.kw_args = kw_args;
         self.buffer = None;
         self.feed = None;
@@ -180,8 +228,8 @@ impl EnumeratorInner {
         self.size = size;
     }
 
-    /// Raw accessor for the stored size value (before proc resolution).
-    pub fn size(&self) -> Option<Value> {
+    /// The stored size, before it is resolved.
+    pub(crate) fn size(&self) -> EnumSize {
         self.size
     }
 }
@@ -214,7 +262,15 @@ impl Enumerator {
     /// has run — every builtin entry point rejects an uninitialized
     /// enumerator first (`Enumerator::expect_initialized`).
     pub fn rewind(&mut self) {
-        let proc = self.proc.expect("uninitialized enumerator");
+        assert!(self.initialized, "uninitialized enumerator");
+        // SAFETY: `initialized` is set only together with `yielder_pc`
+        // (`EnumeratorInner::new` / `initialize` / `copy_from`).
+        let pc = unsafe { self.yielder_pc.assume_init() };
+        // The producer: `enum_yielder` run on a fiber, with the
+        // Enumerator as `self` (`Fiber::enum_yield_values`). Nothing
+        // else reads the Proc, so each restart makes its own.
+        let outer_lfp = Lfp::dummy_heap_frame_with_self(self.obj);
+        let proc = Proc::from_outer(outer_lfp, ENUM_YIELDER_FUNCID, pc);
         self.internal = Some(Fiber::from(proc));
         self.buffer = None;
         self.stop_result = None;

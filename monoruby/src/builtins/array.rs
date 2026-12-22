@@ -69,7 +69,12 @@ pub(super) fn init(globals: &mut Globals) {
         builtin("dup", dup, 0).inline(inline_gen2!(array_dup_inline)),
     );
     // `count` is Ruby (builtins/array.rb); `count(item)` comes here.
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("__count_eq", COUNT_SIG).private());
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin_sig("__count_eq", COUNT_SIG)
+            .private()
+            .serves("count"),
+    );
     globals.define_builtin(
         ARRAY_CLASS,
         builtin("empty?", empty, 0).inline(inline_gen2!(array_empty)),
@@ -125,6 +130,15 @@ pub(super) fn init(globals: &mut Globals) {
     for (name, fid) in [("__size", size_fid), ("__aset", aset_fid)] {
         globals.add_method(ARRAY_CLASS, IdentId::get_id(name), fid, Visibility::Private);
     }
+    // `size` once more, for the callers that are not the Array itself:
+    // the count of values a block of Enumerable's was called with
+    // (builtins/array.rb, `__values_pack`).
+    globals.add_method(
+        ARRAY_CLASS,
+        IdentId::get_id("__values_size"),
+        size_fid,
+        Visibility::Public,
+    );
     let aref_fid = globals.define_builtin(
         ARRAY_CLASS,
         builtin_sig("__aref", AREF_SIG).inline(inline_gen2!(array_aref)),
@@ -149,7 +163,12 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(ARRAY_CLASS, builtin_sig("zip", ZIP_SIG));
     // `inject` / `reduce` are Ruby (builtins/array.rb); the `inject(sym)` /
     // `inject(init, sym)` forms come here.
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("__inject", INJECT_SIG).private());
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin_sig("__inject", INJECT_SIG)
+            .private()
+            .serves("inject"),
+    );
     globals.define_builtin(ARRAY_CLASS, builtin_sig("join", JOIN_SIG));
     // `first` / `last` are Ruby (builtins/array.rb), as in CRuby's
     // array.rb: the no-argument form is `__aref(0)` / `__aref(-1)` there,
@@ -169,7 +188,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(ARRAY_CLASS, builtin_sig("take", TAKE_SIG));
     // `sum` is Ruby (builtins/array.rb), which runs the block form; the
     // block-less one comes here.
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("__sum", SUM_SIG).private());
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin_sig("__sum", SUM_SIG).private().serves("sum"),
+    );
     globals.define_builtin(ARRAY_CLASS, builtin_sig("min", MIN_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("max", MAX_SIG));
     globals.define_builtin_func(ARRAY_CLASS, "minmax", minmax, 0);
@@ -226,7 +248,9 @@ pub(super) fn init(globals: &mut Globals) {
     // comes here.
     globals.define_builtin(
         ARRAY_CLASS,
-        builtin_sig("__index_eq", INDEX_EQ_SIG).private(),
+        builtin_sig("__index_eq", INDEX_EQ_SIG)
+            .private()
+            .serves("find_index"),
     );
     globals.define_builtin(ARRAY_CLASS, builtin_sig("insert", INSERT_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("replace", REPLACE_SIG));
@@ -293,6 +317,16 @@ pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
     let table: &[(&str, RecvEscape)] = &[
         ("first", RecvEscape::elements(ElementsOp::First)),
         ("last", RecvEscape::elements(ElementsOp::Last)),
+        (
+            "__values_pack",
+            RecvEscape::elements(ElementsOp::ValuesPack),
+        ),
+        ("__values_first", RecvEscape::elements(ElementsOp::First)),
+        ("__values_last", RecvEscape::elements(ElementsOp::Last)),
+        (
+            "__values_many",
+            RecvEscape::elements(ElementsOp::ValuesMany),
+        ),
         ("count", RecvEscape::transparent()),
         ("sum", RecvEscape::transparent()),
         ("any?", RecvEscape::transparent()),
