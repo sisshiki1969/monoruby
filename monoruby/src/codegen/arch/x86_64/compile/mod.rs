@@ -3614,10 +3614,11 @@ impl Codegen {
         callid: CallSiteId,
         simple: Option<(SlotId, usize)>,
         proc: Option<SlotId>,
+        splat: Option<SlotId>,
         error: &DestLabel,
         evict: AsmEvict,
     ) {
-        let return_addr = self.gen_yield(callid, simple, proc, error);
+        let return_addr = self.gen_yield(callid, simple, proc, splat, error);
         self.set_deopt_with_return_addr(return_addr, evict);
     }
 
