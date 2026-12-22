@@ -148,3 +148,29 @@ fn format_width_of_non_string_arguments() {
         "##,
     );
 }
+
+/// A String that reaches the run without having been part of the
+/// encoding negotiation (the `to_s` of an argument, a value of an
+/// object converted with `to_hash`) and is not valid UTF-8 is rendered
+/// lossily for now (#2699), so only the number of characters is
+/// compared: a byte that is not well-formed UTF-8 is one character on
+/// both.
+#[test]
+fn format_width_of_unnegotiated_broken_strings() {
+    run_test(
+        r##"
+        h = Object.new
+        def h.to_hash = {a: "\xff\u65e5"}
+        o = Object.new
+        def o.to_s = "\u65e5\xff"
+        [
+          format("%-4{a}|", h),
+          format("%4.1{a}|", h),
+          format("%<a>-4s|", h),
+          format("%<a>4.1s|", h),
+          "%-4s|" % o,
+          "%4.1s|" % o,
+        ].map(&:size)
+        "##,
+    );
+}
