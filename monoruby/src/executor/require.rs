@@ -196,8 +196,14 @@ impl Executor {
                 globals.add_loaded_feature(&canonicalized_path);
             }
             globals.loading_features.remove(&canonicalized_path);
-            match res {
+            let hooked = match res {
                 Ok(()) => {
+                    // The amendments monoruby has for this file run
+                    // while its constants are still this thread's alone,
+                    // so no other thread sees `RbConfig` (or a Bundler
+                    // class) between the library's definition and the
+                    // amended one.
+                    let hooked = self.run_load_hooks(globals, &canonicalized_path);
                     // require body finished. Hand over whatever the
                     // file assigned: while it ran, those assignments
                     // were this thread's alone (see
@@ -227,6 +233,7 @@ impl Executor {
                             );
                         }
                     }
+                    hooked
                 }
                 Err(err) => {
                     // require raised. A constant the file had already
@@ -249,7 +256,7 @@ impl Executor {
                     return Err(err);
                 }
             };
-            self.run_load_hooks(globals, &canonicalized_path)?;
+            hooked?;
             // monoruby front-loads every installed gem's require path onto
             // `$LOAD_PATH` (see build.rs) and additionally serves its own
             // pure-Ruby stubs for C-extension gems (e.g. `gosu`) from
@@ -409,6 +416,16 @@ impl Executor {
                 let hook = stub_dir().join(feature);
                 self.require(globals, &hook, false)?;
             }
+        }
+        // `RbConfig` is loaded by its first reference (an autoload
+        // startup.rb registers) or by `require "rbconfig"`; what the
+        // vendored snapshot says of the machine it was taken on is
+        // rebased onto this installation then
+        // (`monoruby_hooks/rbconfig_rebase.rb`). Only monoruby's own
+        // rbconfig.rb: a gem's file of that name is not it.
+        if path.file_name().is_some_and(|f| f == "rbconfig.rb") && path.starts_with(lib_dir()) {
+            let hook = stub_dir().join("monoruby_hooks/rbconfig_rebase.rb");
+            self.require(globals, &hook, false)?;
         }
         Ok(())
     }

@@ -17,7 +17,11 @@
 module Bundler
   module MatchPlatform
     module MonorubySourceFirst
-      def select_best_local_platform_match(specs, force_ruby: false)
+      # `**`: the keywords differ by Bundler version (4.1 added
+      # `locked_platforms:`), and which Bundler runs is the bundle's
+      # choice, so whatever else is passed goes on to Bundler's own
+      # method untouched.
+      def select_best_local_platform_match(specs, force_ruby: false, **)
         matching = super
         return matching if force_ruby
         Gem::Platform.monoruby_source_first(matching)

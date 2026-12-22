@@ -326,3 +326,54 @@ fn survives_a_collection() {
         [a.last(3), b.last(3), a.size, b.size]
         "#);
 }
+
+/// "One value" is decided once the call site's splats are spread:
+/// `yield(*[x])` and `yield(x, *[])` pass one value like `yield x`, so an
+/// Array is spread and an object with `to_ary` is asked (#2713, #2719).
+/// `Enumerable#map` hands its block the values of an element this way.
+#[test]
+fn one_value_left_by_a_splat() {
+    run_test_with_prelude(
+        "t",
+        &format!(
+            "{PRELUDE}{}",
+            r#"
+        def ys(v) = yield(*v)
+        def ysx(x, v) = yield(x, *v)
+        def yxs(v, x) = yield(*v, x)
+        def yss(v, w) = yield(*v, *w)
+        def t
+          pr = proc { |a, b| [a, b] }
+          rest = proc { |a, *r| [a, r] }
+          one = proc { |a| a }
+          lm = lambda { |a, b| [a, b] }
+          [
+            VALUES.map { |v| ys([v]) { |a, b| [a, b] } },
+            VALUES.map { |v| ys([v]) { |a, *r| [a, r] } },
+            VALUES.map { |v| ys([v]) { |a, b = :dflt, *r| [a, b, r] } },
+            VALUES.map { |v| ys([v]) { |a| a.class } },
+            VALUES.map { |v| ys([v]) { |*r| r.size } },
+            VALUES.map { |v| ys([v], &pr) },
+            VALUES.map { |v| ys([v], &rest) },
+            VALUES.map { |v| ys([v], &one).class },
+            VALUES.map { |v| ysx(v, []) { |a, b| [a, b] } },
+            VALUES.map { |v| ysx(v, [], &pr) },
+            VALUES.map { |v| yxs([], v) { |a, b| [a, b] } },
+            VALUES.map { |v| yss([], [v]) { |a, b| [a, b] } },
+            VALUES.map { |v| yss([v], []) { |a, b| [a, b] } },
+            VALUES.map { |v| ysx(v, [9]) { |a, b| [a.class, b] } },
+            VALUES.map { |v| ys([v, 9]) { |a, b| [a.class, b] } },
+            VALUES.map { |v| ys(v) { |a, b| [a.class, b] } },
+            ys([]) { |a, b| [a, b] },
+            ys(nil) { |a, b| [a, b] },
+            ys([NILA]) { |a, b| [a.class, b] },
+            (ys([BAD]) { |a, b| [a, b] } rescue $!.class),
+            (ys([[1, 2]], &lm) rescue $!.class),
+            [1, [2, 3], WITH, NILA].each_entry.map { |a, b| [a, b] }.inspect,
+            [1, [2, 3], WITH, NILA].each_entry.map { |a, *r| [a, r] }.inspect,
+          ].inspect
+        end
+        "#
+        ),
+    );
+}

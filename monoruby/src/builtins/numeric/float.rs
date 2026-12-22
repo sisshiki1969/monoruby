@@ -377,7 +377,7 @@ fn float_rationalize(
 }
 
 /// Helper to raise FloatDomainError
-pub(super) fn float_domain_error(globals: &Globals, msg: &str) -> MonorubyErr {
+pub(in crate::builtins) fn float_domain_error(globals: &Globals, msg: &str) -> MonorubyErr {
     let class_id = globals
         .store
         .get_constant_noautoload(OBJECT_CLASS, IdentId::get_id("FloatDomainError"))

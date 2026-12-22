@@ -536,7 +536,8 @@ pub(crate) const CDYLIB_EXT: &str = if cfg!(target_os = "macos") {
     "so"
 };
 
-/// CRuby's `DLEXT` (`RbConfig::CONFIG["DLEXT"]`, `builtins/startup.rb`):
+/// CRuby's `DLEXT` (`RbConfig::CONFIG["DLEXT"]`,
+/// `stdlib/monoruby_hooks/rbconfig_rebase.rb`):
 /// the suffix of the C extensions built against the C API layer that
 /// monoruby ships (`<name>.<DLEXT>`, `build_capi_extensions` in
 /// `build.rs`), as CRuby names the same libraries — `date_core.bundle`
