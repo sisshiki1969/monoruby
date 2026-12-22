@@ -1118,6 +1118,15 @@ fn save_errno() {
     LAST_ERRNO.with(|c| c.set(e));
 }
 
+/// Saves `errno` when it goes out of scope.
+struct SaveErrno;
+
+impl Drop for SaveErrno {
+    fn drop(&mut self) {
+        save_errno();
+    }
+}
+
 /// ### Fiddle.___last_errno -> Integer
 #[monoruby_builtin]
 fn fiddle_last_errno(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
@@ -1201,7 +1210,12 @@ fn with_callback_context(
     globals: &mut Globals,
     call: impl FnOnce() -> Result<Value>,
 ) -> Result<Value> {
-    let outer_err = CALLBACK_ERROR.with(|e| e.borrow_mut().take());
+    // An error is the rare case and a `MonorubyErr` is large: only move
+    // one when there is one.
+    let outer_err = CALLBACK_ERROR.with(|e| {
+        let mut e = e.borrow_mut();
+        if e.is_some() { e.take() } else { None }
+    });
     let serial = CALLBACK_SERIAL.with(|s| {
         s.set(s.get() + 1);
         s.get()
@@ -1215,12 +1229,20 @@ fn with_callback_context(
             globals: globals as *mut _,
             serial,
         }));
-        let res = call();
-        save_errno();
-        res
+        // Dropped first, right after the call: a guard rather than a
+        // statement after `call()`, which would move the `Result` once more.
+        let _errno = SaveErrno;
+        call()
     };
     vm.temp_clear(temp_base);
-    let err = CALLBACK_ERROR.with(|e| std::mem::replace(&mut *e.borrow_mut(), outer_err));
+    let err = CALLBACK_ERROR.with(|e| {
+        let mut e = e.borrow_mut();
+        if e.is_none() && outer_err.is_none() {
+            None
+        } else {
+            std::mem::replace(&mut *e, outer_err)
+        }
+    });
     match err {
         Some(err) => Err(err),
         None => res,

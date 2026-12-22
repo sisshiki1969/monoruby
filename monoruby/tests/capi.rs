@@ -540,3 +540,38 @@ fn capi_extension_replaces_a_stand_in_of_its_name() {
     let out = run(monoruby(&bare).args(["-e", script]));
     assert_eq!(out, "true\n[\"constant\", nil, nil]\n[\"strscan.so\"]\n");
 }
+
+/// The layer's `__thread` variables are kept small. glibc gives the modules
+/// it `dlopen`s 512 bytes of static TLS between them
+/// (`glibc.rtld.optional_static_tls`); an extension whose TLS block does not
+/// fit there has *every* `__thread` access resolved by `_dl_tlsdesc_dynamic`
+/// (~25 instructions) instead of `_dl_tlsdesc_return` (4), and `capi.c`
+/// reads its current frame on nearly every API call: a ~600-byte frame in
+/// TLS made each call into date_core.so 5% slower. Nothing else shows that,
+/// so the size of the block is pinned here.
+#[test]
+#[cfg(target_os = "linux")]
+fn capi_extension_tls_block_stays_small() {
+    if !monoruby::tests::extensions_installed() {
+        return;
+    }
+    let so = monoruby::tests::install_root().join("ext").join("date_core.so");
+    let bytes = std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()));
+    assert_eq!(&bytes[..5], b"\x7fELF\x02", "{} is not an ELF64 file", so.display());
+    let u16_at = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap()) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+    // The program header table (e_phoff, e_phentsize, e_phnum) and, in a
+    // header, p_type and p_memsz.
+    let (phoff, phentsize, phnum) = (u64_at(0x20) as usize, u16_at(0x36), u16_at(0x38));
+    const PT_TLS: u32 = 7;
+    let tls = (0..phnum)
+        .map(|i| phoff + i * phentsize)
+        .find(|&ph| u32_at(ph) == PT_TLS)
+        .map_or(0, |ph| u64_at(ph + 0x28));
+    assert!(
+        tls <= 256,
+        "{}: the TLS block is {tls} bytes; keep large per-thread state of capi.c on the heap",
+        so.display()
+    );
+}
