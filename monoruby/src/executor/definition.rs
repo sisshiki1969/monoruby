@@ -459,7 +459,7 @@ impl Executor {
         original_name: IdentId,
     ) -> Result<()> {
         globals.store.class_modify_check(class_id)?;
-        globals.add_method_with_original(class_id, name, func_id, visibility, original_name, false);
+        globals.add_method_with_original(class_id, name, func_id, visibility, original_name, None);
         // BOP-redefinition eviction — see `add_method`.
         Codegen::check_bop_redefine(self.cfp());
         self.invoke_method_added(globals, class_id, name, Some(func_id))
@@ -912,6 +912,9 @@ impl Executor {
                 } else {
                     let new_class =
                         globals.define_class_with_identid(name, Some(superclass), parent);
+                    // The `class` keyword copies the allocator into the new
+                    // class (CRuby's `vm_declare_class`).
+                    globals.store[new_class.id()].set_alloc_own();
                     // CRuby invokes `const_added` BEFORE `inherited` when a
                     // new class is created via the `class` keyword.
                     let parent_val = globals.store[parent].get_module().into();

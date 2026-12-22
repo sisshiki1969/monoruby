@@ -398,7 +398,8 @@ module Fiddle
       return if @resolver
       @handle = Fiddle.___dlopen(library, flags)
       if @handle.nil? || @handle == 0
-        raise Fiddle::DLError, "dlopen failed: #{library.inspect}"
+        # dlerror()'s own text, as CRuby's Fiddle raises it.
+        raise Fiddle::DLError, (Fiddle.___dlerror || "dlopen failed: #{library.inspect}")
       end
     end
 
@@ -444,8 +445,15 @@ module Fiddle
     DEFAULT = DEFAULT_ABI
 
     attr_reader :ptr, :return_type, :argument_types
+    # The ABI and the name the function was made with.
+    attr_reader :abi, :name
 
-    def initialize(ptr, args_type, ret_type, abi = DEFAULT_ABI, kwargs = {})
+    def initialize(ptr, args_type, ret_type, abi = DEFAULT_ABI, name: nil, need_gvl: false)
+      @abi            = abi
+      @name           = name
+      # Every call holds the GVL here (which is what lets a callback run
+      # on the calling thread); the flag is only kept.
+      @need_gvl       = need_gvl
       @ptr            = ptr.respond_to?(:to_i) ? ptr.to_i : Integer(ptr)
       @argument_types = args_type.map { |t| resolve_type(t) }
       @return_type    = resolve_type(ret_type)
@@ -479,6 +487,21 @@ module Fiddle
 
     def arity
       @argument_types.length
+    end
+
+    # Whether the GVL is needed to call the function.
+    def need_gvl?
+      @need_gvl
+    end
+
+    # The address of the function.
+    def to_i
+      @ptr
+    end
+
+    def to_proc
+      this = self
+      lambda { |*args| this.call(*args) }
     end
 
     private
@@ -689,6 +712,15 @@ module Fiddle
     rescue StandardError
       [0, 0, 0]
     end
+
+  # `errno` as the last function this thread called through Fiddle left it.
+  def self.last_error
+    Fiddle.___last_errno
+  end
+
+  def self.last_error=(error)
+    Fiddle.___set_last_errno(error)
+  end
 
   def self.malloc(size)
     ptr = Fiddle.___malloc(size, true)

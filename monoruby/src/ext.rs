@@ -986,6 +986,7 @@ pub(crate) static MR_API: MrApi = MrApi {
     hash_delete: mr_hash_delete,
     time_new: mr_time_new,
     obj_alloc: mr_obj_alloc,
+    foreign_ctx: mr_foreign_ctx,
 };
 
 // ---- regexp (ruby/re.h) ----------------------------------------------
@@ -3145,6 +3146,32 @@ unsafe extern "C" fn mr_time_new(ctx: *mut MrContext, sec: i64, nsec: i64) -> Mr
     }
 }
 
+/// See [`MrApi::foreign_ctx`].
+unsafe extern "C" fn mr_foreign_ctx(out: *mut MrContext, serial: *mut u64) -> c_int {
+    if crate::vm::vm_try().is_none() {
+        return 0;
+    }
+    let Some((vm, globals, n)) = crate::builtins::fiddle::callback_context() else {
+        return 1;
+    };
+    // SAFETY: the caller's pointers are null or valid for a write.
+    unsafe {
+        if !out.is_null() {
+            out.write(MrContext {
+                api: &MR_API,
+                vm: vm as *mut c_void,
+                globals: globals as *mut c_void,
+                frame: std::ptr::null_mut(),
+                pc: std::ptr::null_mut(),
+            });
+        }
+        if !serial.is_null() {
+            serial.write(n);
+        }
+    }
+    2
+}
+
 /// See [`MrApi::obj_alloc`].
 unsafe extern "C" fn mr_obj_alloc(ctx: *mut MrContext, klass: MrValue) -> MrValue {
     // SAFETY: the table's contract.
@@ -3821,6 +3848,7 @@ unsafe extern "C" fn mr_class_set_alloc(ctx: *mut MrContext, klass: MrValue, fla
     let info = &mut globals.store[class_id];
     if flags & MR_ALLOC_UNDEF != 0 {
         info.clear_alloc_func();
+        info.set_alloc_own();
         return 0;
     }
     let mut rc = 0;
@@ -3855,8 +3883,38 @@ unsafe extern "C" fn mr_class_set_alloc(ctx: *mut MrContext, klass: MrValue, fla
         if flags & MR_ALLOC_DEFINE != 0 || info.alloc_func().is_some() {
             info.set_alloc_func(ext_alloc_func);
         }
+        if flags & MR_ALLOC_DEFINE != 0 {
+            info.set_alloc_own();
+            inherit_native_alloc(globals, class_id);
+        }
     }
     rc
+}
+
+/// `rb_define_alloc_func` on a class that already has subclasses. CRuby
+/// finds a class's allocator along its superclass chain when it
+/// allocates, so a subclass with none of its own gets the new one,
+/// whichever was defined first (ffi makes `StructLayout::Number` before
+/// it gives `StructLayout::Field` its allocator). Here every class holds
+/// a copy of its allocator, so the new one is handed down now: to the
+/// subclasses that have none of their own (`ClassInfo::alloc_own`: not
+/// made by the `class` keyword, not given one), and on through them. One
+/// with another built-in layout cannot carry a payload and is left alone.
+fn inherit_native_alloc(globals: &mut Globals, class_id: ClassId) {
+    let mut pending = vec![class_id];
+    while let Some(class_id) = pending.pop() {
+        for sub in globals.store.get_direct_subclasses(class_id) {
+            let sub = sub.as_class_id();
+            let info = &mut globals.store[sub];
+            if !info.alloc_own()
+                && matches!(info.instance_ty(), Some(ObjTy::OBJECT) | Some(ObjTy::NATIVE))
+            {
+                info.set_instance_ty(ObjTy::NATIVE);
+                info.set_alloc_func(ext_alloc_func);
+                pending.push(sub);
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn mr_native_take(_: *mut MrContext, obj: MrValue) -> *mut c_void {

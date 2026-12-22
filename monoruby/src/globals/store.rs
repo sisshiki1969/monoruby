@@ -63,7 +63,7 @@ pub(crate) struct MethodTableEntry {
     /// (`public :inherited_method` in a subclass): it shares the
     /// inherited `func_id` so visibility introspection works, but it is
     /// not a definition — `super` resolution must not treat the class
-    /// as a position of the method body (`Store::body_dispatched_by`).
+    /// as a position of the method body (`Store::body_entry`).
     visibility_shadow: bool,
     /// Created by `alias_method` / the `alias` keyword. `original_name`
     /// cannot stand in for this: `define_method(name, method_obj)` also
@@ -71,7 +71,13 @@ pub(crate) struct MethodTableEntry {
     /// ordinary ISEQ definition while an alias entry is its own method
     /// type (`VM_METHOD_TYPE_ALIAS`) — which `Refinement#import_methods`
     /// refuses even when the aliased body is written in Ruby.
-    is_alias: bool,
+    ///
+    /// The value is the class whose own table holds the definition the
+    /// alias was made from (CRuby's `defined_class` of the original
+    /// entry): `super` in the body starts there, not at the class the
+    /// alias was written in, when the two differ (`alias_method :m, :m`
+    /// in a subclass).
+    alias_of: Option<ClassId>,
 }
 
 impl MethodTableEntry {
@@ -96,7 +102,13 @@ impl MethodTableEntry {
     }
 
     pub fn is_alias(&self) -> bool {
-        self.is_alias
+        self.alias_of.is_some()
+    }
+
+    /// For an alias, the class whose own table holds the definition it
+    /// was made from.
+    pub fn alias_of(&self) -> Option<ClassId> {
+        self.alias_of
     }
 
     pub fn is_public(&self) -> bool {

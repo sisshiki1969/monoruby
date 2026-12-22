@@ -292,6 +292,12 @@ struct MrApi {
     MrValue (*hash_delete)(MrContext *, MrValue hash, MrValue key, int *found);
     MrValue (*time_new)(MrContext *, int64_t sec, int64_t nsec);           /* rb_time_nano_new, local */
     MrValue (*obj_alloc)(MrContext *, MrValue klass);                     /* rb_obj_alloc */
+    /* The calling OS thread, for C code entered with no context: 0 not a
+     * thread of the interpreter; 1 a Ruby thread with nothing to call back
+     * through; 2 a Ruby thread inside a Fiddle call holding the GVL, with
+     * *out a context valid until that call returns and *serial a number
+     * that differs between two such calls. Either pointer may be NULL. */
+    int     (*foreign_ctx)(MrContext *out, uint64_t *serial);
 };
 
 /* Onigmo's entry points as linked into monoruby, types erased: regex_t *

@@ -5675,10 +5675,46 @@ fn dlopen(
         // would leave `Executor::exception` populated and trip the
         // `assert_eq!(self.exception, None)` double-set guard in
         // `Executor::set_error` on the next dlopen attempt.
-        unsafe { libc::dlerror() };
+        //
+        // The text is kept for `___dlerror`, which those wrappers put in
+        // their message: the ffi gem reads the path of a linker script
+        // (`libm.so` on glibc: "invalid ELF header") out of it.
+        // SAFETY: `dlerror` answers NULL or a NUL-terminated string that
+        // is valid until the next `dl*` call of this thread.
+        let msg = unsafe {
+            let err = libc::dlerror();
+            (!err.is_null()).then(|| std::ffi::CStr::from_ptr(err).to_bytes().to_vec())
+        };
+        LAST_DLERROR.with(|e| *e.borrow_mut() = msg);
         return Ok(Value::nil());
     }
     Ok(Value::integer(handle as usize as i64))
+}
+
+thread_local! {
+    /// What `dlerror()` said about this thread's last failed `___dlopen`.
+    static LAST_DLERROR: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+///
+/// Fiddle.___dlerror
+///
+/// - ___dlerror -> String | nil
+///
+/// `dlerror()`'s message for the last `___dlopen` of this thread that
+/// failed, or nil.
+#[monoruby_builtin]
+pub(crate) fn dlerror(
+    _: &mut Executor,
+    _: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(LAST_DLERROR.with(|e| match &*e.borrow() {
+        Some(msg) => Value::string_from_vec(msg.clone()),
+        None => Value::nil(),
+    }))
 }
 
 ///

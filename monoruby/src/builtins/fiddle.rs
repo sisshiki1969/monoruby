@@ -445,7 +445,9 @@ impl FfiWorkerCall {
         // SAFETY: `self.args` outlives `ffi_args`, and the CIF was built from
         // the codes those arguments were marshalled with. The return code was
         // validated by `___prepare`, so `call_raw` cannot take its error arm.
-        unsafe { call_raw(&pf.cif, pf.ptr, &ffi_args, pf.ret_code).unwrap_or(0) }
+        let res = unsafe { call_raw(&pf.cif, pf.ptr, &ffi_args, pf.ret_code).unwrap_or(0) };
+        save_errno();
+        res
     }
 }
 
@@ -1095,6 +1097,8 @@ fn fiddle_free(
 struct CallbackContext {
     vm: *mut Executor,
     globals: *mut Globals,
+    /// Which foreign call of this thread: see `callback_context`.
+    serial: u64,
 }
 
 thread_local! {
@@ -1102,6 +1106,75 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static CALLBACK_ERROR: std::cell::RefCell<Option<MonorubyErr>> =
         const { std::cell::RefCell::new(None) };
+    static CALLBACK_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `errno` as the last foreign call of this thread left it
+    /// (`Fiddle.last_error`, `FFI.errno`): by the time Ruby code asks, the
+    /// interpreter's own system calls have overwritten the real one.
+    static LAST_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+fn save_errno() {
+    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    LAST_ERRNO.with(|c| c.set(e));
+}
+
+/// ### Fiddle.___last_errno -> Integer
+#[monoruby_builtin]
+fn fiddle_last_errno(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::integer(LAST_ERRNO.with(|c| c.get()) as i64))
+}
+
+/// ### Fiddle.___set_errno(errno) -> Integer
+///
+/// Set the C `errno` of this thread (ffi_c.so's `FFI::LastError.error=`,
+/// which leaves what `error` answers alone).
+#[monoruby_builtin]
+fn fiddle_set_errno(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    errno: Value,
+) -> Result<Value> {
+    let e = errno.coerce_to_int_i64(vm, globals)? as i32;
+    // SAFETY: the address of this thread's `errno`.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            *libc::__errno_location() = e;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            *libc::__error() = e;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = e;
+    Ok(errno)
+}
+
+/// ### Fiddle.___set_last_errno(errno) -> Integer
+#[monoruby_builtin]
+fn fiddle_set_last_errno(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    errno: Value,
+) -> Result<Value> {
+    let e = errno.coerce_to_int_i64(vm, globals)? as i32;
+    LAST_ERRNO.with(|c| c.set(e));
+    Ok(errno)
+}
+
+/// The interpreter this thread may call back into, when it is inside a
+/// foreign call that holds the GVL, and a number naming that call. For C
+/// code Fiddle called that is not one of Fiddle's own closures: a
+/// function of a C-API extension (`MrApi::foreign_ctx`).
+pub(crate) fn callback_context() -> Option<(*mut Executor, *mut Globals, u64)> {
+    CALLBACK_CONTEXT
+        .with(|c| c.get())
+        .map(|c| (c.vm, c.globals, c.serial))
 }
 
 /// Sets this thread's callback context and restores the previous one on
@@ -1129,13 +1202,24 @@ fn with_callback_context(
     call: impl FnOnce() -> Result<Value>,
 ) -> Result<Value> {
     let outer_err = CALLBACK_ERROR.with(|e| e.borrow_mut().take());
+    let serial = CALLBACK_SERIAL.with(|s| {
+        s.set(s.get() + 1);
+        s.get()
+    });
+    // A C-API extension's function called back through `foreign_ctx` roots
+    // its values here until this call returns.
+    let temp_base = vm.temp_len();
     let res = {
         let _guard = CallbackContextGuard::enter(Some(CallbackContext {
             vm: vm as *mut _,
             globals: globals as *mut _,
+            serial,
         }));
-        call()
+        let res = call();
+        save_errno();
+        res
     };
+    vm.temp_clear(temp_base);
     let err = CALLBACK_ERROR.with(|e| std::mem::replace(&mut *e.borrow_mut(), outer_err));
     match err {
         Some(err) => Err(err),
@@ -1467,6 +1551,10 @@ pub(super) fn init(globals: &mut Globals) {
             .module_function(),
     );
     globals.define_builtin_module_func(fiddle, "___dlsym", kernel::dlsym, 2);
+    globals.define_builtin_module_func(fiddle, "___dlerror", kernel::dlerror, 0);
+    globals.define_builtin_module_func(fiddle, "___last_errno", fiddle_last_errno, 0);
+    globals.define_builtin_module_func(fiddle, "___set_last_errno", fiddle_set_last_errno, 1);
+    globals.define_builtin_module_func(fiddle, "___set_errno", fiddle_set_errno, 1);
     globals.define_builtin(
         fiddle,
         builtin("___malloc", kernel::malloc, 1)

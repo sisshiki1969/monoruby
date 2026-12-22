@@ -159,13 +159,13 @@ static void io_release(struct capi_frame *f);
 static __thread VALUE capi_errinfo = Qnil;
 static __thread MrMarker *capi_marker;
 
+static struct capi_frame *ambient_frame(void);
+
 static struct capi_frame *
 frame(void)
 {
-    if (!capi_cur) {
-        fprintf(stderr, "[monoruby C API] a Ruby C API function was called outside a Ruby call\n");
-        abort();
-    }
+    if (!capi_cur)
+        return ambient_frame();
     return capi_cur;
 }
 
@@ -194,6 +194,49 @@ frame_init(struct capi_frame *fr, MrContext *c, MrValue block,
     fr->ary_next = 0;
 }
 
+/*
+ * The frame of a C function of this extension that Fiddle called through
+ * a pointer on a Ruby thread (an ffi callback handed to
+ * `Fiddle::Function`): no Ruby call of this layer is under it, so there
+ * is no frame, but the interpreter can be called through the context of
+ * the Fiddle call (`foreign_ctx`). It is not made `capi_cur`: nothing
+ * says when the function returns, so it is looked up again on every API
+ * call made outside a frame, and it is one frame for the whole Fiddle
+ * call (its buffers are freed when the next Fiddle call needs it).
+ *
+ * There is no `setjmp` under such a function, so an exception that
+ * reaches this frame has nowhere to go (capi_unwind): the process
+ * aborts. `rb_protect` and `rb_rescue` push frames of their own and work.
+ */
+static __thread struct {
+    struct capi_frame fr;
+    MrContext c;
+    uint64_t serial;
+    int live;
+} ambient;
+
+static void free_bufs(struct capi_frame *f);
+
+static struct capi_frame *
+ambient_frame(void)
+{
+    MrContext c;
+    uint64_t serial = 0;
+    if (!api || !HAVE_API(foreign_ctx) || api->foreign_ctx(&c, &serial) != 2) {
+        fprintf(stderr, "[monoruby C API] a Ruby C API function was called outside a Ruby call\n");
+        abort();
+    }
+    if (!ambient.live || ambient.serial != serial) {
+        if (ambient.live)
+            free_bufs(&ambient.fr);
+        ambient.c = c;
+        frame_init(&ambient.fr, &ambient.c, MR_UNDEF, NULL, NULL);
+        ambient.serial = serial;
+        ambient.live = 1;
+    }
+    return &ambient.fr;
+}
+
 /* Leave for the innermost frame; the error is pending in the interpreter.
    _setjmp / _longjmp throughout, never setjmp / longjmp: on macOS the
    latter save and restore the signal mask, and an unwind could leave the
@@ -203,7 +246,12 @@ frame_init(struct capi_frame *fr, MrContext *c, MrValue block,
 static CAPI_NORETURN void
 capi_unwind(void)
 {
-    _longjmp(frame()->jb, 1);
+    if (!capi_cur) {
+        fprintf(stderr, "[monoruby C API] an exception was raised in a C function that Fiddle "
+                        "called, outside a Ruby call of its extension\n");
+        abort();
+    }
+    _longjmp(capi_cur->jb, 1);
 }
 
 /*
@@ -3735,9 +3783,38 @@ rb_Hash(VALUE v)
     return BCALLS("Hash", rb_mKernel, 1, v);
 }
 
+/* The Integer `to_int` makes of `v`, which is none itself; `v` when it
+ * has no `to_int`. The interpreter's own conversion (`int_get`) is to a
+ * C `long`, so an answer beyond `long` (a `to_int` of 2**63 given to
+ * NUM2ULL) has to be taken here. It words the error for a value with no
+ * `to_int`, so that one is left to it; a `to_int` answering something
+ * else is refused here, in CRuby's words, having been called once. */
+static VALUE
+to_int_value(VALUE v)
+{
+    static ID id_to_int;
+    if (RB_SPECIAL_CONST_P(v) || RB_FLOAT_TYPE_P(v))
+        return v;
+    if (!id_to_int)
+        id_to_int = rb_intern("to_int");
+    if (!obj_respond_to(v, id_to_int, 1 | MR_RESPOND_TO_FUNCALL))
+        return v;
+    VALUE r = rb_funcall(v, id_to_int, 0);
+    if (!RB_INTEGER_TYPE_P(r)) {
+        /* Not handed on to the core, which would call `to_int` again. */
+        const char *cname = rb_obj_classname(v);
+        rb_raise(rb_eTypeError, "can't convert %s to Integer (%s#to_int gives %s)",
+                 cname, cname, rb_obj_classname(r));
+    }
+    return r;
+}
+
 VALUE
 rb_to_int(VALUE v)
 {
+    if (RB_INTEGER_TYPE_P(v))
+        return v;
+    v = to_int_value(v);
     if (RB_INTEGER_TYPE_P(v))
         return v;
     int64_t i;
@@ -3952,6 +4029,24 @@ num2u64_big(VALUE v, uint64_t *out)
     return 1;
 }
 
+/* A Bignum `num2u64_big` did not take and a `long` cannot hold either:
+ * the two range errors of bignum.c's `big2ull` / `big2ulong`, by its
+ * magnitude. Returns for one a `long` holds (-2**63 ... -2**62 is a
+ * Bignum here), which `rb_num2long` then converts. */
+static void
+unsigned_big_range(VALUE v, const char *type)
+{
+    if (!RB_TYPE_P(v, T_BIGNUM))
+        return;
+    VALUE two63 = BCALL(rb_cInteger, "<<", INT2FIX(1), 1, INT2FIX(63));
+    VALUE two64 = BCALL(rb_cInteger, "<<", INT2FIX(1), 1, INT2FIX(64));
+    VALUE mag = BCALL(rb_cInteger, "abs", v, 0);
+    if (!RTEST(BCALL(rb_cInteger, "<", mag, 1, two64)))
+        rb_raise(rb_eRangeError, "bignum too big to convert into '%s'", type);
+    if (RTEST(BCALL(rb_cInteger, ">", mag, 1, two63)))
+        rb_raise(rb_eRangeError, "bignum out of range of %s", type);
+}
+
 /* The unsigned conversions word a nil differently from `rb_num2long`
  * (numeric.c `rb_num2ulong_internal`, `rb_num2ull`). */
 static void
@@ -3966,6 +4061,8 @@ rb_num2ulong(VALUE v)
 {
     uint64_t u;
     unsigned_nil_check(v);
+    if (!RB_INTEGER_TYPE_P(v))
+        v = to_int_value(v);
     if (RB_FLOAT_TYPE_P(v)) {
         double d = RFLOAT_VALUE(v);
         if (d < ULONG_MAX_PLUS_ONE && LONG_MIN_MINUS_ONE_IS_LESS_THAN(d))
@@ -3974,6 +4071,7 @@ rb_num2ulong(VALUE v)
     }
     if (num2u64_big(v, &u))
         return (unsigned long)u;
+    unsigned_big_range(v, "unsigned long");
     return (unsigned long)rb_num2long(v);
 }
 
@@ -3982,10 +4080,17 @@ rb_num2ull(VALUE v)
 {
     uint64_t u;
     unsigned_nil_check(v);
+    if (!RB_INTEGER_TYPE_P(v))
+        v = to_int_value(v);
+    if (RB_FLOAT_TYPE_P(v)) {
+        double d = RFLOAT_VALUE(v);
+        if (d < ULONG_MAX_PLUS_ONE && LONG_MIN_MINUS_ONE_IS_LESS_THAN(d))
+            return d < 0 ? (unsigned long long)(long long)d : (unsigned long long)d;
+        float_out_of_range(v, "unsigned long long");
+    }
     if (num2u64_big(v, &u))
         return u;
-    if (RB_TYPE_P(v, T_BIGNUM))
-        rb_raise(rb_eRangeError, "bignum too big to convert into 'unsigned long long'");
+    unsigned_big_range(v, "unsigned long long");
     return (unsigned long long)rb_num2long(v);
 }
 
@@ -5821,10 +5926,16 @@ ruby_init(void)
 {
 }
 
+/* Whether this OS thread is a Ruby thread. Inside a call of this layer
+ * it is; outside one (a function of the extension called through a
+ * pointer, from Fiddle or from other C code) the interpreter is asked,
+ * since the thread can be either. */
 int
 ruby_native_thread_p(void)
 {
-    return capi_cur != NULL;
+    if (capi_cur)
+        return 1;
+    return api && HAVE_API(foreign_ctx) && api->foreign_ctx(NULL, NULL) != 0;
 }
 
 /* ---------------------------------------------------------------------

@@ -233,3 +233,59 @@ G.define_alloc(DefineThenWrap)
 G.wrap(DefineThenWrap)
 p alloc.(DefineThenWrap)
 p $capi_warnings
+
+# An alloc function given to a class whose subclasses exist already
+# reaches those with none of their own, made from C or by `Class.new`
+# (ffi's StructLayout::Field and its Number / String / ...). One made by
+# the `class` keyword took a copy of its superclass's allocator when it
+# was defined and keeps it, as one given an allocator does, and so do
+# the classes under those.
+LateBase = Class.new
+LateSub = G.late_sub("LateSub", LateBase)
+LateSubSub = Class.new(LateSub)
+class LateKw < LateBase; end
+LateKwSub = Class.new(LateKw)
+LateOwn = Class.new(LateBase)
+G.define_alloc(LateOwn)
+LateOwnSub = Class.new(LateOwn)
+LateUndef = Class.new(LateBase)
+G.undef_alloc(LateUndef)
+LateUsed = Class.new(LateBase)
+LateUsed.new
+G.late_alloc(LateBase)
+class LateAfter < LateSub; end
+p [LateBase, LateSub, LateSubSub, LateUsed, LateAfter, Class.new(LateSubSub)].map { _1.new.late_get }
+p [LateKw, LateKwSub, LateOwn, LateOwnSub, LateUndef].map { |c| t { c.new.late_get } }
+p $capi_warnings
+
+# NUM2ULL / NUM2ULONG / rb_to_int of what `to_int` makes, beyond `long`
+conv = ->(v) { Object.new.tap { |o| o.define_singleton_method(:to_int) { v } } }
+vals = [0, 5, -1, 2**62, -(2**62) - 1, 2**63 - 1, 2**63, -(2**63), -(2**63) - 1, 2**64 - 1, -(2**64) + 1, 2**64, -(2**64), 2**70]
+vals.each do |v|
+  p [v, t { G.num2ull(v) }, t { G.num2ulong(v) }, t { G.num2ull(conv.(v)) }, t { G.num2ulong(conv.(v)) }, t { G.to_int(conv.(v)) }]
+end
+[1.5, -1.5, 1e19, 1.8e19, 1e20, -1e19, -1e20, Float::NAN, Float::INFINITY].each do |f|
+  p [f, t { G.num2ull(f) }, t { G.num2ulong(f) }]
+end
+[nil, true, "1", :a, conv.("x"), conv.(nil), conv.(1.5), Object.new].each do |v|
+  p [t { G.num2ull(v) }, t { G.num2ulong(v) }, t { G.to_int(v) }]
+end
+
+# ruby_native_thread_p, and functions of the extension that Fiddle calls
+# on a Ruby thread (an ffi callback handed to Fiddle): they can call Ruby.
+require "fiddle"
+p G.native_thread, Thread.new { G.native_thread }.value
+long = Fiddle::TYPE_LONG
+thread_fn, call_fn, protect_fn = G.fc_addrs.zip([[], [long], [long]]).map do |addr, args|
+  Fiddle::Function.new(addr, args, long, need_gvl: true)
+end
+p thread_fn.call, Thread.new { thread_fn.call }.value
+G.fc_set(proc { |x| x * 2 })
+p call_fn.call(21), [call_fn.call(1), call_fn.call(2)], Thread.new { call_fn.call(5) }.value
+G.fc_set(proc { |x| x.zero? ? raise("boom") : x + 1 })
+p protect_fn.call(0), protect_fn.call(4)
+G.fc_set(proc { |x| x > 2 ? x : protect_fn.call(x + 1) })
+p protect_fn.call(0)
+GC.start
+G.fc_set(proc { |x| "a" * x; GC.start; x })
+p call_fn.call(3)

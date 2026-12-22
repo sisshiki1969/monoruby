@@ -337,18 +337,18 @@ module FFI
 
     # ---- typed writers ----
 
-    def put_int8(offset, v);    Fiddle.___write(@address + offset, TYPE_CHAR,       v); end
-    def put_uint8(offset, v);   Fiddle.___write(@address + offset, TYPE_UCHAR,      v); end
-    def put_int16(offset, v);   Fiddle.___write(@address + offset, TYPE_SHORT,      v); end
-    def put_uint16(offset, v);  Fiddle.___write(@address + offset, TYPE_USHORT,     v); end
-    def put_int32(offset, v);   Fiddle.___write(@address + offset, TYPE_INT,        v); end
-    def put_uint32(offset, v);  Fiddle.___write(@address + offset, TYPE_UINT,       v); end
-    def put_int64(offset, v);   Fiddle.___write(@address + offset, TYPE_LONG_LONG,  v); end
-    def put_uint64(offset, v);  Fiddle.___write(@address + offset, TYPE_ULONG_LONG, v); end
-    def put_float32(offset, v); Fiddle.___write(@address + offset, TYPE_FLOAT,      v); end
-    def put_float64(offset, v); Fiddle.___write(@address + offset, TYPE_DOUBLE,     v); end
-    def put_long(offset, v);    Fiddle.___write(@address + offset, TYPE_LONG,       v); end
-    def put_ulong(offset, v);   Fiddle.___write(@address + offset, TYPE_ULONG,      v); end
+    def put_int8(offset, v);    Fiddle.___write(@address + offset, TYPE_CHAR,       v); self; end
+    def put_uint8(offset, v);   Fiddle.___write(@address + offset, TYPE_UCHAR,      v); self; end
+    def put_int16(offset, v);   Fiddle.___write(@address + offset, TYPE_SHORT,      v); self; end
+    def put_uint16(offset, v);  Fiddle.___write(@address + offset, TYPE_USHORT,     v); self; end
+    def put_int32(offset, v);   Fiddle.___write(@address + offset, TYPE_INT,        v); self; end
+    def put_uint32(offset, v);  Fiddle.___write(@address + offset, TYPE_UINT,       v); self; end
+    def put_int64(offset, v);   Fiddle.___write(@address + offset, TYPE_LONG_LONG,  v); self; end
+    def put_uint64(offset, v);  Fiddle.___write(@address + offset, TYPE_ULONG_LONG, v); self; end
+    def put_float32(offset, v); Fiddle.___write(@address + offset, TYPE_FLOAT,      v); self; end
+    def put_float64(offset, v); Fiddle.___write(@address + offset, TYPE_DOUBLE,     v); self; end
+    def put_long(offset, v);    Fiddle.___write(@address + offset, TYPE_LONG,       v); self; end
+    def put_ulong(offset, v);   Fiddle.___write(@address + offset, TYPE_ULONG,      v); self; end
 
     alias put_int    put_int32
     alias put_uint   put_uint32
@@ -531,6 +531,36 @@ module FFI
       end
     end
 
+    # The generic accessors: `get(:int, 0)` is `get_int(0)`, for a type
+    # (a name or an FFI::Type) that has accessors of its own.
+    def get(type, offset)
+      __send__(:"get_#{__accessor_name(type)}", offset)
+    end
+
+    def put(type, offset, value)
+      __send__(:"put_#{__accessor_name(type)}", offset, value)
+      nil
+    end
+
+    def __accessor_name(type)
+      found = type.is_a?(FFI::Type) ? type : FFI.find_type(type)
+      found = found.native_type if found.is_a?(FFI::Type::Mapped)
+      unless found.is_a?(FFI::Type::Builtin) && respond_to?(:"get_#{found.name}")
+        raise ArgumentError, "unsupported type '#{type.inspect}'"
+      end
+      found.name
+    end
+    private :__accessor_name
+
+    # The size of the memory in bytes.
+    alias total size
+
+    # Fill the memory with zeros.
+    def clear
+      put_bytes(0, "\0".b * @size) if @size > 0 && @address != 0
+      self
+    end
+
     def [](index)
       if index.is_a?(Range)
         get_bytes(index.begin, index.size)
@@ -604,6 +634,25 @@ module FFI
     end
 
     def autorelease=(flag); end  # stub – managed externally
+
+    # Whether the memory is released when the Pointer is collected: only
+    # what a MemoryPointer allocated is.
+    def autorelease?
+      false
+    end
+
+    # The byte order the accessors read and write in. Only the native one
+    # is implemented, so asking for it answers the Pointer itself.
+    def order(order = nil)
+      native = [1].pack("S") == [1].pack("v") ? :little : :big
+      return native if order.nil?
+      order = native if order == :native
+      order = :big if order == :network
+      unless order == native
+        raise NotImplementedError, "FFI::Pointer#order(#{order.inspect}): only the native byte order is supported"
+      end
+      self
+    end
 
     def free
       Fiddle.___free(@address)
@@ -692,6 +741,10 @@ module FFI
 
     def autorelease=(flag); end  # GC-owned either way, so the flag is moot
 
+    def autorelease?
+      true
+    end
+
     def inspect
       "#<#{self.class} address=0x#{@address.to_s(16)} size=#{@size}>"
     end
@@ -701,7 +754,18 @@ module FFI
   # FFI::Buffer < Pointer  – fixed-size buffer (stack or heap)
   # =========================================================================
   class Buffer < MemoryPointer
-    alias_method :initialize, :initialize  # same as MemoryPointer
+    # ffi_c.so's Buffer says which way the data goes; the memory is the
+    # same either way.
+    class << self
+      alias alloc_in new
+      alias alloc_out new
+      alias alloc_inout new
+      alias new_in new
+      alias new_out new
+      alias new_inout new
+    end
+
+    alias length size
   end
 
   # =========================================================================
@@ -716,11 +780,24 @@ module FFI
     attr_reader :name
 
     def initialize(name, flags)
-      @name   = name
+      @name   = name || "[current process]"
       @handle = Fiddle.___dlopen(name, flags)
       if @handle.nil? || @handle == 0
-        raise LoadError, "Could not open library '#{name}'"
+        # With dlerror()'s text, as ffi_c.so: the gem's
+        # `DynamicLibrary.try_load` reads the path of a linker script
+        # ("/usr/lib/.../libm.so: invalid ELF header") out of it and opens
+        # the library the script names.
+        raise LoadError, "Could not open library '#{@name}': #{Fiddle.___dlerror}"
       end
+    end
+
+    # dlerror()'s message for the last library that could not be opened.
+    def self.last_error
+      Fiddle.___dlerror.to_s
+    end
+
+    def last_error
+      self.class.last_error
     end
 
     # Returns an FFI::DynamicLibrary::Symbol or nil
@@ -958,6 +1035,9 @@ module FFI
         # `convert_arg` tests nil before it tests the STRING type, so nil
         # becomes NULL rather than the string "".
         "(#{p}.nil? ? 0 : #{p}.is_a?(String) ? #{p} : #{p}.to_s)"
+      elsif type.equal?(FFI::Type::POINTER)
+        # No Numeric shortcut: an Integer is no pointer (`convert_arg`).
+        "(#{p}.is_a?(FFI::Pointer) ? #{p}.address : #{p}.nil? ? 0 : #{slow})"
       else
         "(#{p}.is_a?(Numeric) ? #{p} : #{p}.nil? ? 0 : " \
           "#{p}.is_a?(FFI::Pointer) ? #{p}.address : #{slow})"
@@ -986,6 +1066,11 @@ module FFI
         arg.address
       elsif arg.respond_to?(:to_ptr)
         arg.to_ptr.address
+      elsif type.equal?(FFI::Type::POINTER) && !arg.is_a?(String)
+        # ffi_c.so's getPointer: memory, a String, nil or something with
+        # `to_ptr`. An Integer taken as an address would be dereferenced
+        # by the callee.
+        raise ArgumentError, ":pointer argument is not a valid pointer"
       else
         arg
       end
@@ -1011,21 +1096,54 @@ module FFI
   # FFI::VariadicInvoker – variadic C function wrapper
   # =========================================================================
   class VariadicInvoker
-    def initialize(func, param_types, return_type, options = {})
-      @func         = func.respond_to?(:to_i) ? func.to_i : 0
-      @param_types  = param_types.map { |t| FFI::Type.find(t) }
-      @return_type  = FFI::Type.find(return_type)
+    attr_reader :return_type
+
+    # The gem's `lib/ffi/variadic.rb` defines `call` (and `attach`) on
+    # top of this class: it reads `@fixed` and `@type_map`, pairs the
+    # arguments after the fixed ones with the types named before each,
+    # and hands the whole list to `invoke`.
+    def initialize(function, param_types, return_type, options = {})
+      @function    = function
+      @return_type = FFI::Type.find(return_type)
+      @options     = options || {}
+      @type_map    = @options[:type_map]
+      @fixed       = param_types.map { |t| FFI::Type.find(t, @type_map) }
+                                .reject { |t| t.equal?(FFI::Type::VARARGS) }.freeze
+      # One prepared Function per list of argument types seen.
+      @invokers    = {}
     end
 
-    def invoke(param_types, args)
-      all_types = (@param_types + param_types.map { |t| FFI::Type.find(t) })
-      type_codes = all_types.map(&:type_code)
-      ret_code   = @return_type.type_code
-      Fiddle.___call(@func, args, type_codes, ret_code)
+    # The same table for an invoker that has been frozen: freezing a
+    # library module (`FFI::Library#freeze`) makes everything it holds
+    # shareable, the invokers and their tables included.
+    FROZEN_INVOKERS = {}.compare_by_identity
+    private_constant :FROZEN_INVOKERS
+
+    # `param_types` is the full list (fixed and variadic) of FFI::Types.
+    def invoke(param_types, param_values, &block)
+      invokers = frozen? ? (FROZEN_INVOKERS[self] ||= {}) : @invokers
+      invoker = (invokers[param_types] ||= begin
+        # C's default argument promotions: what is narrower than an int
+        # travels as an int, a float as a double.
+        types = param_types.map do |type|
+          unless type.is_a?(FFI::Type)
+            raise TypeError, "wrong type.  Expected (FFI::Type)"
+          end
+          case type
+          when FFI::Type::INT8, FFI::Type::INT16 then FFI::Type::INT32
+          when FFI::Type::UINT8, FFI::Type::UINT16 then FFI::Type::UINT32
+          when FFI::Type::FLOAT32 then FFI::Type::FLOAT64
+          else type
+          end
+        end
+        Function.new(@return_type, types, @function, @options)
+      end)
+      invoker.call(*param_values, &block)
     end
 
-    def call(*args)
-      invoke([], args)
+    # Without the gem's Ruby half: the fixed parameters only.
+    def call(*args, &block)
+      invoke(@fixed, args, &block)
     end
   end
 
@@ -1299,6 +1417,15 @@ module FFI
         end
         obj
       end
+
+      # ffi_c.so backs these with an FFI::Buffer marked for the direction
+      # the data goes; the memory is the same either way.
+      alias alloc_in new
+      alias alloc_out new
+      alias alloc_inout new
+      alias new_in new
+      alias new_out new
+      alias new_inout new
     end
 
     def [](name)
@@ -1514,6 +1641,30 @@ module FFI
     BUFFER_IN  = Type::BUFFER_IN
     BUFFER_OUT = Type::BUFFER_OUT
     BUFFER_INOUT = Type::BUFFER_INOUT
+  end
+
+  # ffi_c.so's `FFI::TYPE_INT8` and friends: the same Type objects. Four
+  # of its names (TYPE_VOID, TYPE_BOOL, TYPE_LONG, TYPE_ULONG) are taken
+  # here by the type codes above, which this file is written against.
+  NativeType.constants.each do |name|
+    const_set(:"TYPE_#{name}", NativeType.const_get(name)) unless const_defined?(:"TYPE_#{name}", false)
+  end
+
+  # =========================================================================
+  # FFI::LastError – the gem's `FFI.errno` / `FFI.errno=` are these two.
+  # As in ffi_c.so, `error` is `errno` as the last foreign call of this
+  # thread left it, and `error=` sets the C `errno` itself.
+  # =========================================================================
+  module LastError
+    module_function
+
+    def error
+      Fiddle.___last_errno
+    end
+
+    def error=(error)
+      Fiddle.___set_errno(error)
+    end
   end
 
   # =========================================================================

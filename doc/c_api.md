@@ -220,7 +220,8 @@ alloc 関数はコアの `alloc_func`（`fn(ClassId, &mut Globals) -> Value`、
 1. `rb_define_alloc_func(klass, f)` は新しい ABI 項目 `class_set_alloc` で
    `klass` のインスタンスをネイティブオブジェクトにし（既定の alloc は
    「ペイロード無しで作る」`ext_alloc_func`）、`f` を層の表に記録する。
-   Ruby で定義したサブクラスはコアの継承でそのまま同じになる。
+   そのあと定義したサブクラスはコアの継承でそのまま同じになる。既にある
+   サブクラスへの渡し方は §3.33。
 2. `new` / `allocate` / `dup` が作った空のインスタンスを、`DATA_PTR` /
    `TypedData_Get_Struct` / `rb_check_typeddata` / `RTYPEDDATA_P` が最初に
    見たとき、クラス（と祖先）の alloc 関数を呼び、できたオブジェクトから
@@ -1681,6 +1682,79 @@ CRuby と違うコードパスになる。
   （出力は CRuby の oracle と一致）。`tests/capi/capi_value.rb` が例外の
   `mesg` の読み書きを CRuby と比べる。
 
+### 3.33 ffi の C 拡張が手直しなしで動くところまで（段階 25）
+
+ffi gem 1.17.4 の `ffi_c`（`gem install ffi --platform ruby`）は層で
+ビルドできていたが、動かすには拡張側に 7 行の手直しが要り、gem 自身の
+スペック（`spec/ffi`、5,033 例）は 5,008 例通過・1 例ハングだった。層の穴を
+3 つ塞ぎ、手直しなしで 5,014 例通過・ハング 0 になった（残りは
+`ObjectSpace.memsize_of` の 10 例、Fiddle のクロージャを拡張から呼ぶ 3 例
+〔#2608〕など）。
+
+- **あとから付いた alloc 関数を既存のサブクラスへ**（#2594）。CRuby は
+  インスタンスを作るときにスーパークラスの鎖をたどって alloc 関数を探すので、
+  `rb_define_class_under(..., "Number", Field)` のあとで
+  `rb_define_alloc_func(Field, f)` しても `Number.new` は `f` を通る。
+  monoruby はクラスごとに alloc 関数の写しを持つので、
+  `class_set_alloc` が `MR_ALLOC_DEFINE` のときに既存のサブクラスへ配る
+  （`ext::inherit_native_alloc`）。配る先は自前の alloc 関数を持たない
+  クラスだけ（`ClassInfo::alloc_own`）。自前とみなすのは
+  `rb_define_alloc_func` / `rb_undef_alloc_func` されたクラスと、
+  **`class` 文で作ったクラス**。CRuby の `vm_declare_class` は
+  `rb_define_alloc_func(c, rb_get_alloc_func(c))` で定義時の alloc 関数を
+  クラスに写すので、`class S < B; end` のあとで `B` に alloc 関数を付けても
+  `S.new` には届かない（`Class.new(B)` と `rb_define_class` のサブクラスには
+  届く）。配るのを止めたクラスの下にも配らない。
+- **Fiddle から呼ばれた拡張の関数が Ruby を呼べるように**（#2595）。ffi の
+  コールバック（libffi のクロージャ）を Fiddle で呼ぶと、拡張の C 関数が
+  層のどのフレームにも入らずに走る。以前は `ruby_native_thread_p()` が 0
+  になり、ffi はそれを「Ruby のスレッドではない」と読んで非同期コールバック
+  用のスレッドに仕事を回し、そのスレッドが GVL を取れずに止まっていた。
+  Fiddle の呼び出しの間はスレッドローカルに `Executor` / `Globals` が
+  置かれている（Fiddle 自身のクロージャ用の `CALLBACK_CONTEXT`）ので、ABI の
+  `foreign_ctx` がそれを `MrContext` として渡す。`capi.c` の `frame()` は
+  層のフレームが無いとき `ambient_frame()` に落ち、スレッドごとの静的な
+  フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
+  そこで作り直す。temp スタックは `with_callback_context` が呼び出し前の
+  高さに戻す）。`ruby_native_thread_p()` は層のフレームがあるか
+  `foreign_ctx` が 0 以外なら 1。このフレームには `rb_protect` の外へ
+  例外を運ぶ先が無いので、そこで例外が上がると
+  「an exception was raised in a C function that Fiddle called」で abort
+  する（ffi のコールバックは `rb_rescue2` の中でブロックを呼ぶ）。
+  monoruby の Fiddle は GVL を持ったまま呼ぶので、
+  `ruby_thread_has_gvl_p()` はここで 1（CRuby の Fiddle は既定で GVL を
+  放すので 0。`need_gvl: true` なら同じ）。
+- **`long` を超える `to_int` の答え**（#2596）。`NUM2ULL` / `NUM2ULONG` /
+  `rb_to_int` に `to_int` を持つオブジェクトを渡すと、変換はコアの
+  `int_get`（C の `long` まで）に任せていたので、`to_int` が 2**63 以上を
+  返すと RangeError になっていた（ffi の `:uint64` フィールドに
+  `FFI::Pointer` を入れると起きる）。層が先に `to_int` を 1 回呼び
+  （`to_int_value`）、Integer が返ればそれを符号なしの変換に渡す。Integer
+  以外が返れば CRuby の文言で TypeError。範囲外の Bignum の文言も CRuby に
+  合わせた（「bignum too big to convert into 'unsigned long'」と
+  「bignum out of range of unsigned long」）。
+
+`tests/capi/capi_gaps.{c,rb}` が 3 つとも CRuby と比べる（Fiddle から呼ぶ
+関数は `need_gvl: true` で作る）。
+
+同じ PR で、拡張ではなく置き換え版 `gem/ffi_c.rb`（ホストの ffi gem の
+Ruby 側の下で Fiddle の上に載る）にも、ffi_c.so が C で定義していて
+置き換え版に無かった定義のうち安いものを足した: `Buffer` / `Struct` の
+`alloc_in` ほか 6 つ、`:varargs` の関数（`VariadicInvoker#invoke`、C の
+既定の引数昇格込み。型の並びごとに呼び出しを 1 つ用意して持つ）、
+`FFI.errno`（外部呼び出し直後の errno を Fiddle が覚える。
+`Fiddle.last_error` も同じ値）、`DynamicLibrary` の LoadError に dlerror の
+文言（gem の Ruby 側がそこからリンカスクリプトの指す先を読むので
+`ffi_lib "m"` が通る）、`AbstractMemory#get` / `#put` / `#total` /
+`#clear`、`Pointer#order` / `#autorelease?`、`TYPE_*` 定数、`put_*` が
+レシーバを返すこと、`:pointer` 引数に Integer を渡したときの
+ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが落ちる状態
+から 4,787 例通過・13 例になった（残りは構造体の配列フィールド、
+`StructLayout#members`、long double、`:buffer_out` の戻り値など、#2587
+と #2599）。`Fiddle::Function` には `to_i` / `name` / `abi` /
+`need_gvl?` / `to_proc` と `name:` / `need_gvl:` キーワードを足した
+（#2598）。`gem_tests/tests/gems/ffi.rs` が CRuby の本物の ffi と比べる。
+
 ## 4. ABI への追加（`MrApi`、末尾に追記、版は据え置き）
 
 | 項目 | 用途 |
@@ -1731,6 +1805,7 @@ CRuby と違うコードパスになる。
 | `hash_delete` | `rb_hash_delete`: `Hash#delete` を呼ばずに消す。CRuby と同じく既定値は見ず、frozen 判定もしない（`Hash#delete` だけがする）（`rb_hash_aset` 込みで 1,180 Ir → 580 Ir） |
 | `time_new` | `rb_time_new` / `rb_time_nano_new`: `Time.at` を呼ばずに地方時の Time を作る（5,760 Ir → 2,340 Ir） |
 | `obj_alloc` | `rb_obj_alloc`: `allocate` を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |
+| `foreign_ctx` | 層のフレームの外で走っている拡張の関数のための文脈: このスレッドが GVL を持ったまま Fiddle の外部呼び出しの中にいれば `MrContext` と呼び出しの通し番号を渡して 2、インタプリタのスレッドだがその状態でなければ 1、インタプリタのスレッドでなければ 0（`ruby_native_thread_p`、§3.33） |
 
 あわせて `ary_push` / `hash_set` が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。
@@ -1793,6 +1868,8 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 | 21 | CRuby の `ext/digest` を層でビルドして同梱（`ext/digest` crate と Ruby 実装を削除）、入れ子の拡張（`digest/md5.so`）の解決とインストール、拡張をまたぐ Data、`RUBY` マクロ | 済（§3.29、ruby/spec `library/digest` 全通過） |
 | 22 | `ruby/debug.h`: TracePoint の C API（`rb_tracepoint_*`、`rb_tracearg_*`）、debug inspector（`rb_debug_inspector_*`）、`RUBY_EVENT_*` | 済（§3.30、`tests/capi/capi_trace.c`、bindex / debug_inspector / debug の拡張がビルド可、#2325） |
 | 23 | `ruby/config.h` を CRuby 4.0 の答えに揃える（`HAVE_*`、型の変換と `PRI_*`、属性マクロ、feature-test マクロ、`RUBY_PLATFORM`） | 済（§3.31、`tests/capi/capi_config.c`、#2324） |
+| 24 | psych gem 5.3.1 の C 拡張を libyaml ごと層でビルドして同梱（Rust の拡張と代役を削除）、例外の隠し ivar `mesg` | 済（§3.32） |
+| 25 | あとから付いた alloc 関数を既存のサブクラスへ、Fiddle から呼ばれた拡張の関数の文脈（ABI `foreign_ctx`）、`long` を超える `to_int` の符号なし変換 | 済（§3.33、`tests/capi/capi_gaps.c`、ffi gem の C 拡張が手直しなしでスペック 5,014 / 5,033 例通過、#2594 #2595 #2596） |
 
 ## 6. 既知の制約
 
@@ -1805,6 +1882,11 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 - GC 中に走る `dfree` / mark 関数から C API の関数を呼ぶと止まる
   （markly の `RTYPEDDATA_DATA(self) = NULL`、sqlite3 の aggregate の
   finalize）。`rb_gc_mark` 系だけが使える。
+- Fiddle が呼んだ拡張の関数（層のフレームの外、§3.33）で例外が
+  `rb_protect` / `rb_rescue2` の外へ出ると abort する。そこでの
+  `ruby_thread_has_gvl_p()` は 1（CRuby の Fiddle は既定で GVL を放す）。
+  逆向き、拡張のメソッドの中から Fiddle のクロージャを呼ぶと、クロージャは
+  走らず 0 を返す（#2608）。
 - `rb_iter_break` は隠し例外で実装しているので、`rb_block_call` /
   `rb_iterate` の外（`rb_funcall` で呼んだメソッドに渡した
   `rb_proc_new` の Proc の中など）で使うとその例外が外へ出る。

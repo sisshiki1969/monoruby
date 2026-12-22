@@ -11,8 +11,9 @@
 
 - `monoruby/src/codegen/runtime.rs` — `entered_by` / `super_run` /
   `super_resolution` / `find_super` / `defined_super` / `find_method`
-- `monoruby/src/globals/store/class.rs` — `body_dispatched_by` /
-  `super_occurrences` / `check_super` / `check_super_at` /
+- `monoruby/src/globals/store/class.rs` — `body_entry` /
+  `walk_super_positions` / `super_occurrences` / `check_super` /
+  `check_super_at` / `definition_class` /
   `change_method_visibility_for_class`
 - `monoruby/src/globals/store.rs` — `MethodTableEntry`
 - `monoruby/src/codegen/jitgen/compile/method_call.rs` — JIT 側の
@@ -62,6 +63,23 @@ alias が作るエントリは `original_id = :name` を保持する。`name3` �
 super は **元の定義名 `:name`** で検索する。さらに `defined_class` は
 **元の定義位置(Alias2)** を指すため、super は Alias2 の直後
 (= Alias1)から探し始める。alias を登録した Alias3 は位置として数えない。
+
+alias の名前が元の名前と同じでも変わらない(#2593):
+
+```ruby
+class Alias3 < Alias2
+  alias_method :name, :name    # Alias3 に :name のエントリができる
+end
+Alias3.new.name   # 中の super は Alias2 の上から。Alias2#name をもう一度は走らない
+```
+
+ffi gem の Ruby 側が `initialize` をこの形で alias しており、以前は
+Alias3 のエントリを定義位置と数えて本体を 2 回走らせていた。alias が作る
+エントリは「どのクラスの定義から作ったか」を持ち
+(`MethodTableEntry::alias_of`、alias を作るときに
+`Store::definition_class` で求める。alias の alias は元の定義のクラス)、
+位置はそのクラスになる。そのクラスがあとで同じ名前を定義し直していても、
+alias は古い本体を走らせ続け、super はそのクラスの上から始まる。
 
 ### 1.3 同じ本体がチェーンに複数回現れる場合
 
@@ -244,14 +262,19 @@ super 連鎖であることをオペコードで確認するのが重要で、�
 check_super_at(self_class, current_fid, name, occurrence: Option<usize>)
 ```
 
-チェーンを歩き、**定義位置**を `body_dispatched_by` で判定する:
+チェーンを歩き(`walk_super_positions`)、**定義位置**を `body_entry` で
+判定する:
 
 > クラス/モジュール m の**自身の**メソッドテーブルが `name` を実行中本体へ
 > ディスパッチする(直接、または proc-method ラッパー経由)。ただし
-> `visibility_shadow` エントリは除外。
+> `visibility_shadow` エントリは除外。そのエントリが上のクラス D の定義から
+> 作った alias なら、位置は m ではなく D。
 
 - 名前で引く(FuncId の登録位置全部ではなく)ことで alias 登録先(1.2)を
   位置から除外する。
+- 同じ名前の alias(1.2 の後半)は、歩く途中で見つけた alias の作り元 D を
+  覚えておき、D に着いたところを位置とする。D 自身のエントリも本体を
+  指していれば 1 つの位置として数える。
 - `visibility_shadow` の除外が 1.4 に対応する。owner 登録の有無では判定
   できない(同じクラスへの `alias_method` が owner を汚染するため)。
 
