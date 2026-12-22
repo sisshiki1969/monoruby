@@ -3172,8 +3172,11 @@ fn sum(
     }
     let is_integer = |v: Value| matches!(v.unpack(), RV::Fixnum(_) | RV::BigInt(_));
     let is_rational = |v: Value| v.class() == RATIONAL_CLASS;
+    // `rb_funcall(v, '+', 1, e)`: a function call, which checks no
+    // visibility, so a private or protected `+` of the elements is called
+    // (#2726). `inject(:+)` is `rb_funcallv_public` and refuses them.
     let add = |vm: &mut Executor, globals: &mut Globals, lhs: Value, rhs: Value| {
-        executor::op::add_values(vm, globals, lhs, rhs, false).ok_or_else(|| vm.take_error())
+        executor::op::add_values(vm, globals, lhs, rhs, true).ok_or_else(|| vm.take_error())
     };
     let init_is_float = init.try_float().is_some();
     // The running total is often a fresh object that only `sum` holds (a
