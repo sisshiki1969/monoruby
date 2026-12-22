@@ -33,7 +33,9 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin_class_func(kernel_class, "__loading_extension", loading_extension, 0);
     globals.define_builtin(
         kernel_class,
-        builtin("nil?", nil, 0).inline(inline_gen2!(kernel_nil)),
+        builtin("nil?", nil, 0)
+            .inline(inline_gen2!(kernel_nil))
+            .any_receiver(),
     );
     globals.define_builtin(
         kernel_class,
@@ -420,7 +422,9 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // Kernel methods (matching CRuby: these are defined on Kernel, not Object)
     globals.define_builtin(
         kernel_class,
-        builtin("class", class, 0).inline(inline_gen2!(kernel_class_gen)),
+        builtin("class", class, 0)
+            .inline(inline_gen2!(kernel_class_gen))
+            .any_receiver(),
     );
     let kernel_hash = globals.define_builtin_func(kernel_class, "hash", hash, 0);
     globals.store.set_kernel_hash_fid(kernel_hash);
@@ -456,7 +460,8 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin(
         kernel_class,
         builtin("object_id", super::object::object_id, 0)
-            .inline(inline_gen2!(super::object::object_object_id)),
+            .inline(inline_gen2!(super::object::object_object_id))
+            .any_receiver(),
     );
     let respond_to_fid = globals.define_builtin(
         kernel_class,
@@ -476,7 +481,9 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin_sig("instance_of?", INSTANCE_OF_SIG).inline(inline_gen2!(kernel_instance_of)),
+        builtin_sig("instance_of?", INSTANCE_OF_SIG)
+            .inline(inline_gen2!(kernel_instance_of))
+            .any_receiver(),
     );
     globals.define_builtin(
         kernel_class,
@@ -499,7 +506,8 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin_sig("is_a?", IS_A_SIG)
             .aliases(&["kind_of?"])
-            .inline(inline_gen2!(kernel_is_a)),
+            .inline(inline_gen2!(kernel_is_a))
+            .any_receiver(),
     );
     let send_fid = globals.define_builtin(
         kernel_class,
@@ -6334,8 +6342,23 @@ fn kernel_is_a(
             state.def_C(dst, Immediate::bool(result));
         }
         true
+    } else if class_predicate_under_set_guard(state, ir, ctx, recv, dst, answer) {
+        true
     } else {
-        class_predicate_under_set_guard(state, ir, ctx, recv, dst, answer)
+        // No class to answer for: a multi-class dispatch arm, a set with
+        // a member the compile-time walk cannot answer for, or the
+        // residual of a receiver dispatch, where all that is known is
+        // that the receiver resolves the name to this method. Walk the
+        // receiver's own superclass chain at run time, as `Klass === v`
+        // does: any Value, any representation, and no assumption baked
+        // in (the walk reads the live chain).
+        if let Some(dst) = dst {
+            state.flush_gp(ir);
+            state.load(ir, recv, GP::Rdi);
+            ir.kind_of_const(GP::Rdi, target_id);
+            state.def_rax2acc(ir, dst);
+        }
+        true
     }
 }
 
@@ -7678,7 +7701,7 @@ fn class(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// survives it, so an IO's class is read when asked for.
 fn kernel_class_gen(
     state: &mut AbstractState,
-    _: &mut AsmIr,
+    ir: &mut AsmIr,
     _: &JitContext,
     store: &Store,
     callid: CallSiteId,
@@ -7690,17 +7713,49 @@ fn kernel_class_gen(
         return false;
     }
     // Synthetic classes (e.g. BOOL_CLASS) have no backing Module object.
-    let Some(module) = recv_class.and_then(|class| store[class.id()].try_get_module()) else {
-        return false;
-    };
-    let real = module.get_real_class();
-    if real.id() == IO_CLASS || store[IO_CLASS].get_module().is_ancestor_of(real) {
-        return false;
+    if let Some(module) = recv_class.and_then(|class| store[class.id()].try_get_module()) {
+        let real = module.get_real_class();
+        if !(real.id() == IO_CLASS || store[IO_CLASS].get_module().is_ancestor_of(real)) {
+            if let Some(dst) = callsite.dst {
+                state.def_C(dst, real.as_val());
+            }
+            return true;
+        }
     }
+    // No class proven (a multi-class dispatch arm, the class-set guard,
+    // the residual of a receiver dispatch), or one whose instances may
+    // change class: ask the receiver, without a method frame.
     if let Some(dst) = callsite.dst {
-        state.def_C(dst, real.as_val());
+        state.load(ir, callsite.recv, GP::Rdx);
+        let using_fpr = state.get_using_fpr(ir);
+        ir.fpr_save(using_fpr);
+        ir.inline(|r#gen, _, _, _| r#gen.emit_call_2args(real_class_of as *const () as u64));
+        ir.fpr_restore(using_fpr);
+        state.def_rax2acc(ir, dst);
     }
     true
+}
+
+/// `Kernel#class` for [`kernel_class_gen`], in `emit_call_2args`'s ABI.
+extern "C" fn real_class_of(
+    _: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    _: Value,
+) -> Value {
+    recv.real_class(&globals.store).as_val()
+}
+
+/// `Kernel#instance_of?` for [`kernel_instance_of`], in
+/// `emit_call_2args`'s ABI. *class* is a class or module (a literal at
+/// the call site).
+extern "C" fn instance_of_class(
+    _: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    class: Value,
+) -> Value {
+    Value::bool(recv.real_class(&globals.store).as_val().id() == class.id())
 }
 
 ///
@@ -7787,10 +7842,25 @@ fn kernel_instance_of(
             state.def_C(dst, Immediate::bool(result));
         }
         true
-    } else {
+    } else if class_predicate_under_set_guard(state, ir, ctx, recv, dst, answer) {
         // Under a same-target membership guard: a function of the admitted
         // class (see `kernel_is_a`).
-        class_predicate_under_set_guard(state, ir, ctx, recv, dst, answer)
+        true
+    } else {
+        // No class to answer for (see `kernel_is_a`): compare the
+        // receiver's real class at run time, without a method frame.
+        if let Some(dst) = dst {
+            state.load(ir, recv, GP::Rdx);
+            state.load(ir, args, GP::Rcx);
+            let using_fpr = state.get_using_fpr(ir);
+            ir.fpr_save(using_fpr);
+            ir.inline(|r#gen, _, _, _| {
+                r#gen.emit_call_2args(instance_of_class as *const () as u64)
+            });
+            ir.fpr_restore(using_fpr);
+            state.def_rax2acc(ir, dst);
+        }
+        true
     }
 }
 

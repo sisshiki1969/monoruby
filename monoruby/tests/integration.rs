@@ -280,6 +280,7 @@ mod require;
 mod require_option;
 mod rescue;
 mod residual_arm_rollback;
+mod residual_inline_arm;
 mod rest_array_inline;
 mod retry_errinfo;
 mod return_state;

@@ -1529,10 +1529,13 @@ impl Codegen {
                 using_fpr,
                 cache,
                 deopt,
+                split,
             } => {
                 let deopt =
                     self.deopt_label(labels, deopt, DeoptCause::Static("generic send target"));
-                self.emit_guard_send_resolvable(callid, recv, using_fpr, cache, &deopt);
+                let split =
+                    split.map(|(fids, other)| (fids, frame.resolve_label(&mut self.jit, other)));
+                self.emit_guard_send_resolvable(callid, recv, using_fpr, cache, &deopt, split);
             }
             AsmInst::GenericSend {
                 callid,

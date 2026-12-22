@@ -476,7 +476,13 @@ impl<'a> JitContext<'a> {
             ir.push(AsmInst::Label(residual));
             entry.note_rdi_holds(ir, recv);
             let mut rest = entry.clone();
-            self.generic_send_arm(&mut rest, ir, callid);
+            // An unseen class most likely calls what most of the seen
+            // ones do.
+            let covered: Vec<_> = groups.iter().flat_map(|g| g.classes.clone()).collect();
+            let mut by_size: Vec<_> = groups.iter().collect();
+            by_size.sort_by_key(|g| std::cmp::Reverse(g.classes.len()));
+            let arm_targets: Vec<_> = by_size.iter().map(|g| g.func_id).collect();
+            self.residual_arm(&mut rest, ir, &merge, &covered, &arm_targets, None, callid);
             self.end_arm(rest, ir, &merge, false);
         }
         self.bind_merge(state, ir, merge);

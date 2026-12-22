@@ -244,8 +244,17 @@ PMC のエントリは class-version ガードの傘の下にある（再定義�
 `object_id`）は発火し続ける。登録経路は 1 つで、クラス非依存版を別に
 登録する必要はない。
 
-`is_a?` / `instance_of?` / `respond_to?` 系は静的なクラスで畳み込むので、
-多相サイトでは辞退してビルトイン呼び出しになる。
+`is_a?` / `kind_of?` / `instance_of?` / `class` は、クラスが確定していれば
+コンパイル時に答えを畳み込み、集合ガードの背後ではメンバーごとの答えを使う。
+どちらもできないとき（`None` で、集合もないか、集合に答えの決まらない
+メンバーがある）は実行時に答えを求める。`is_a?` はレシーバのスーパークラス鎖を
+インラインで辿り（`KindOfConst`、`Klass === v` と同じコード）、`class` と
+`instance_of?` はフレームなしでヘルパーを呼ぶ。`respond_to?` は実行時の
+メソッド探索が要り、`respond_to_missing?` を呼びうるので、`None` では辞退する。
+
+残余のインラインアーム（§10.1）は、この `None` の経路をクラスガードなしで
+使う。そこに置いてよい生成器は登録時に `.any_receiver()` と宣言したものだけで
+ある（§10.1）。
 
 ## 10. generic send の残余
 
@@ -300,6 +309,54 @@ PIC の最終アームで学習の余地がない（PMC 満杯・overflow）と�
   （`arg_forwarding_jit.md`）。
 - **メソッド本体に直接書かれた `super`** も対象になる
   （`generic_send_eligible`）。ブロック付きの呼び出しは対象外である。
+
+### 10.1 残余のインラインアーム — 解決先が同じならクラスを問わず展開する
+
+多クラスのサイトの残余に来るレシーバは、クラスは違っても同じ builtin に
+解決することが多い（上記の 96%）。admission が終わった時点で、レシーバが
+解決したメソッドの FuncId はレジスタにある（x86-64 は `eax`、aarch64 は
+`w0`）。そこで残余を 2 つに分ける。
+
+```text
+残余:  GuardSendResolvable        ; 表を引く。解決した fid がレジスタに残る
+       fid が T1（か T2）でない → generic へ
+       <T1 のインライン生成器>     ; recv_class = None、クラスガードなし
+       → 合流
+generic:
+       GenericSend                ; これまでどおりのフレーム付き呼び出し
+       → 合流
+```
+
+- **証明は実行時の fid である。** 「このレシーバはこの名前を T1 に解決する」
+  ことを、表のエントリ（クラス + クラスバージョン）か
+  `jit_generic_send_check` の探索がその場で確かめている。したがって
+  インラインアームに class-version ガードは要らず、あとから定義された
+  メソッド・特異メソッド・リファインメント・`method_missing` は fid の
+  不一致として generic 側へ行く。
+- **生成器の条件。** アームのレシーバは「T1 に解決する任意の Value」で、
+  クラスガードの背後と違い表現が絞られていない（`Integer` と証明されても
+  ヒープの Integer がありうる）。そのため、ここに置く生成器は登録時に
+  `BuiltinDef::any_receiver()` と宣言したものに限る（`InlineTable` の
+  `any_receiver`）。現在は `nil?`（Kernel / NilClass）、`is_a?` / `kind_of?`、
+  `instance_of?`、`class`、`frozen?`、`object_id` / `__id__`、`equal?` /
+  `BasicObject#==`、`!`。
+- **対象の選び方**（`residual_inline_targets`）。サイトの表のヒット数と PMC の
+  観測数を FuncId ごとに足し、前段のアームが捌くクラスの分を除いて、多い順に
+  見る。最初のコンパイルでは残余の観測がまだないので、前段のアームの
+  解決先を候補にする。採るのは `.any_receiver()` の生成器を持ち、アリティが
+  合う最初の 1 つ。これに加えて、同じ native 本体を別の FuncId で登録した
+  メソッド（`Kernel#nil?` と `NilClass#nil?` など、
+  `InlineTable::same_any_receiver_body`）を `RESIDUAL_INLINE_TARGETS`（2）個
+  まで同じアームに入れる。生成器が辞退したら（引数が定数のクラスでない
+  `is_a?` など）、残余はこれまでの形に戻す。
+- **対象外。** ブロック・splat・キーワード付きの呼び出し、`super`、
+  解決先が Ruby で書かれたメソッド（`to_liquid` など）、`respond_to?`。
+- **状態。** インラインアームは Ruby のコードを呼ばないので、generic 側が
+  落とす `no_capture_guard` を保ったまま合流へ行く（合流側は 2 つの
+  アームの交わりを取る）。
+
+集合ガード・PIC のどちらの残余も同じ `residual_arm` を通る。テストは
+`tests/residual_inline_arm.rs`。
 
 ミスの扱いは `RecvMissMode` が決める。PMC がまだ単相のサイトのミスは
 再コンパイルを伴う exit（`Learn`）で、多相への切り替えの機会を与える。多相の

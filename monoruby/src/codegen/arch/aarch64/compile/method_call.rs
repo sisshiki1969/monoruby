@@ -114,6 +114,7 @@ impl Codegen {
         using_fpr: UsingFpr,
         cache: u64,
         deopt: &DestLabel,
+        split: Option<(Box<[FuncId]>, DestLabel)>,
     ) {
         let lfp = GP::R14.a64().0;
         let f = crate::codegen::runtime::jit_generic_send_check as *const () as u64;
@@ -153,9 +154,9 @@ impl Codegen {
             ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_HITS as u32)];
             add w11, w11, #1;
             str w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_HITS as u32)];
-            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_FID as u32)];
+            ldr w0, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_FID as u32)];
             mov x10, (cache);
-            str w11, [x10, #(crate::codegen::runtime::GENERIC_SEND_CACHE_FID as u32)];
+            str w0, [x10, #(crate::codegen::runtime::GENERIC_SEND_CACHE_FID as u32)];
         );
         self.jit.b_label(&hit);
         self.jit.bind_label(miss);
@@ -177,6 +178,19 @@ impl Codegen {
         let deopt = deopt.clone();
         monoasm_arm64!(&mut self.jit, cbz x0, deopt;);
         self.jit.bind_label(hit);
+        // Either way the admitted target is in w0.
+        if let Some((fids, other)) = split {
+            let same = self.jit.label();
+            for fid in fids {
+                monoasm_arm64!(&mut self.jit,
+                    mov x10, (fid.get() as u64);
+                    cmp w0, w10;
+                );
+                self.jit.bcond_label(monoasm::Cond::Eq, &same);
+            }
+            self.jit.b_label(&other);
+            self.jit.bind_label(same);
+        }
     }
 
     ///

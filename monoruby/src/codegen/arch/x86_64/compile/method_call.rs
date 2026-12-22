@@ -1011,6 +1011,7 @@ impl Codegen {
         using_fpr: UsingFpr,
         cache: u64,
         deopt: &DestLabel,
+        split: Option<(Box<[FuncId]>, DestLabel)>,
     ) {
         let miss = self.jit.label();
         let hit = self.jit.label();
@@ -1053,6 +1054,22 @@ impl Codegen {
             testq rax, rax;
             jeq  deopt;
         hit:
+        }
+        // Either way the admitted target is in eax.
+        if let Some((fids, other)) = split {
+            let same = self.jit.label();
+            let (last, init) = fids.split_last().unwrap();
+            for fid in init {
+                monoasm! { &mut self.jit,
+                    cmpl rax, (fid.get());
+                    jeq  same;
+                }
+            }
+            monoasm! { &mut self.jit,
+                cmpl rax, (last.get());
+                jne  other;
+            same:
+            }
         }
     }
 

@@ -12,7 +12,9 @@ pub(super) fn init(globals: &mut Globals) {
     // generator as Kernel's, which compare the receiver against nil.
     globals.define_builtin(
         NIL_CLASS,
-        builtin("nil?", super::kernel::nil, 0).inline(inline_gen2!(super::kernel::kernel_nil)),
+        builtin("nil?", super::kernel::nil, 0)
+            .inline(inline_gen2!(super::kernel::kernel_nil))
+            .any_receiver(),
     );
 }
 

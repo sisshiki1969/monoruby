@@ -2406,6 +2406,12 @@ impl AsmIr {
         self.inst.push(AsmInst::IsNilToBool { dst, src });
     }
 
+    /// `rax <- Value::bool(reg is_a? class)` by a run-time walk of the
+    /// value's superclass chain; see [`AsmInst::KindOfConst`].
+    pub(crate) fn kind_of_const(&mut self, reg: GP, class: ClassId) {
+        self.push(AsmInst::KindOfConst { reg, class });
+    }
+
     /// `rax <- Value::bool(class(reg) ∈ classes)`; see
     /// [`AsmInst::ClassInToBool`].
     pub(crate) fn class_in_to_bool(&mut self, reg: GP, classes: Box<[CachedClass]>) {
@@ -3481,6 +3487,12 @@ pub(super) enum AsmInst {
     /// and restoring `using_fpr` around the C call itself, so it may sit
     /// anywhere the operands are homed.
     ///
+    /// With `split`, the admitted receivers part by target: one whose
+    /// target is none of the given methods leaves for the label (where
+    /// the `GenericSend` is), and the fall-through runs only for
+    /// receivers that resolve the name to one of them, whatever their
+    /// class: the residual's inline arm (`JitContext::residual_arm`).
+    ///
     GuardSendResolvable {
         callid: CallSiteId,
         recv: SlotId,
@@ -3488,6 +3500,7 @@ pub(super) enum AsmInst {
         /// The call site's `runtime::GenericSendCache`, by address.
         cache: u64,
         deopt: AsmDeopt,
+        split: Option<(Box<[FuncId]>, JitLabel)>,
     },
     ///
     /// A send whose target is resolved at run time: take the target the

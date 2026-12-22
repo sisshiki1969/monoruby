@@ -112,13 +112,53 @@ pub(crate) enum ElementsOp {
 }
 
 #[derive(Default)]
-pub(crate) struct InlineTable(HashMap<FuncId, InlineFuncInfo>);
+pub(crate) struct InlineTable {
+    table: HashMap<FuncId, InlineFuncInfo>,
+    /// The methods whose generator answers for a receiver of any class
+    /// and representation (`BuiltinDef::any_receiver`), each with the
+    /// address of its native body.
+    any_receiver: HashMap<FuncId, usize>,
+}
+
 impl InlineTable {
     pub fn get_inline(&self, func_id: FuncId) -> Option<&InlineFuncInfo> {
-        self.0.get(&func_id)
+        self.table.get(&func_id)
     }
 
     pub(crate) fn add_inline(&mut self, func_id: FuncId, info: InlineFuncInfo) {
-        self.0.insert(func_id, info);
+        self.table.insert(func_id, info);
+    }
+
+    pub(crate) fn set_any_receiver(&mut self, func_id: FuncId, body: BuiltinFn) {
+        self.any_receiver.insert(func_id, body as usize);
+    }
+
+    ///
+    /// The generator of *func_id*, if it may fire where all that is known
+    /// of the receiver is that it resolves the call site's name to
+    /// *func_id*: neither its class nor, within a class, its
+    /// representation (an `Integer` may be a heap one there).
+    ///
+    pub(crate) fn any_receiver_gen(&self, func_id: FuncId) -> Option<&InlineGen> {
+        if !self.any_receiver.contains_key(&func_id) {
+            return None;
+        }
+        match self.table.get(&func_id)? {
+            InlineFuncInfo::InlineGen(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    ///
+    /// Whether the inline form [`Self::any_receiver_gen`] gives for *a*
+    /// is also *b*'s: two registrations of one native body
+    /// (`Kernel#nil?` and `NilClass#nil?`), which a generator that stands
+    /// for the body cannot tell apart.
+    ///
+    pub(crate) fn same_any_receiver_body(&self, a: FuncId, b: FuncId) -> bool {
+        match (self.any_receiver.get(&a), self.any_receiver.get(&b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 }
