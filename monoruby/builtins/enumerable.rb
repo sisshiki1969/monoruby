@@ -34,8 +34,12 @@ module Enumerable
       end
       return self
     end
+    # The rest parameter is read and its slot written again at once: the
+    # inlined block then builds no Array for a single value
+    # (`Array#__values_pack`, `doc/escape_analysis.md` §6).
     self.each do |*__ys|
-      yield(__ys.empty? ? nil : __ys.size == 1 ? __ys[0] : __ys)
+      __ys = __ys.__values_pack
+      yield __ys
     end
     self
   end
@@ -224,7 +228,8 @@ module Enumerable
     return __sized_enum(:each_with_index, :__enum_size, *args) unless block_given?
     i = 0
     each(*args) do |*xs|
-      yield(xs.empty? ? nil : xs.size == 1 ? xs[0] : xs, i)
+      xs = xs.__values_pack
+      yield(xs, i)
       i += 1
     end
     self
@@ -256,7 +261,20 @@ module Enumerable
     # call site can inline `each`, this block and the user's into one
     # loop (a Proc built here and `blk.call` cost 1,500 instructions per
     # element more).
-    each { |*vs| res << yield(*vs) }
+    #
+    # The values are read off the rest parameter and its slot is written
+    # again before anything else, so that the inlined block never builds
+    # the rest Array for one or two values (`doc/escape_analysis.md` §6);
+    # three or more are spread from it, and `nil` spreads to nothing, for
+    # none. `any?`, `all?`, `none?`, `one?`, `count`, `find_index` and
+    # `take_while` pass their values on the same way.
+    each do |*vs|
+      n = vs.__values_size
+      v = vs.__values_first
+      w = vs.__values_last
+      vs = vs.__values_many
+      res << (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
+    end
     res
   end
   # A redefined `each` that asks its block's arity sees the *user*
@@ -295,7 +313,11 @@ module Enumerable
       return self.to_enum(:find_index) unless block_given?
       i = 0
       each do |*xs|
-        return i if yield(*xs)
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        return i if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
         i += 1
       end
       nil
@@ -342,8 +364,13 @@ module Enumerable
     return self.to_enum(:take_while) unless block_given?
     res = []
     each do |*xs|
-      break unless yield(*xs)
-      res << (xs.empty? ? nil : xs.size == 1 ? xs[0] : xs)
+      n = xs.__values_size
+      x = xs.__values_first
+      y = xs.__values_last
+      xs = xs.__values_many
+      break unless (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
+      # The element is the packed values: none is `nil`, as `x` is.
+      res << (n <= 1 ? x : n == 2 ? [x, y] : xs)
     end
     res
   end
@@ -403,7 +430,11 @@ module Enumerable
       end
     elsif block_given?
       each do |*xs|
-        return true if yield(*xs)
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        return true if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
       end
     else
       __gather_each do |x|
@@ -425,7 +456,11 @@ module Enumerable
       end
     elsif block_given?
       each do |*xs|
-        return false if yield(*xs)
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        return false if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
       end
     else
       __gather_each do |x|
@@ -451,7 +486,11 @@ module Enumerable
       end
     elsif block_given?
       each do |*xs|
-        if yield(*xs)
+        argc = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        if (argc == 1 ? yield(x) : argc == 2 ? yield(x, y) : yield(*xs))
           n += 1
           return false if n > 1
         end
@@ -724,7 +763,13 @@ module Enumerable
       n
     elsif block_given?
       n = 0
-      each { |*xs| n += 1 if yield(*xs) }
+      each do |*xs|
+        argc = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        n += 1 if (argc == 1 ? yield(x) : argc == 2 ? yield(x, y) : yield(*xs))
+      end
       n
     else
       n = 0
@@ -847,7 +892,7 @@ module Enumerable
     end
     res = []
     self.each(*args) do |*ys|
-      res << (ys.empty? ? nil : ys.size == 1 ? ys[0] : ys)
+      res << ys.__values_pack
       # CRuby's internal `collect_all` returns nil; a Generator source
       # observes this as the value of `y.yield`.
       nil
@@ -867,8 +912,7 @@ module Enumerable
   def to_h(*args, &blk)
     h = {}
     self.each(*args) do |*xs|
-      x = xs.empty? ? nil : xs.size == 1 ? xs[0] : xs
-      pair = blk ? blk.call(*xs) : x
+      pair = blk ? blk.call(*xs) : xs.__values_pack
       unless pair.is_a?(Array)
         ary = __check_ary(pair)
         raise TypeError, "wrong element type #{pair.class} (expected array)" if ary.nil?
@@ -898,7 +942,13 @@ module Enumerable
       pat = pattern[0]
       __gather_each { |x| return false unless pat === x }
     elsif block_given?
-      each { |*xs| return false unless yield(*xs) }
+      each do |*xs|
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        return false unless (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
+      end
     else
       __gather_each { |x| return false unless x }
     end
@@ -1328,7 +1378,8 @@ module Enumerable
   def each_entry(*args)
     return __sized_enum(:each_entry, :__enum_size, *args) unless block_given?
     self.each(*args) do |*x|
-      yield(x.empty? ? nil : x.size == 1 ? x[0] : x)
+      x = x.__values_pack
+      yield x
     end
     self
   end
@@ -1350,8 +1401,8 @@ module Enumerable
     if n.nil?
       return __sized_enum_by_args(:cycle, :__cycle_size) unless block_given?
       cache = []
-      each do |*xs|
-        x = xs.empty? ? nil : xs.size == 1 ? xs[0] : xs
+      each do |*x|
+        x = x.__values_pack
         cache << x
         yield x
       end
@@ -1370,8 +1421,8 @@ module Enumerable
       return nil if n <= 0
       cache = []
       # First pass collects and yields simultaneously so `break` stops early.
-      each do |*xs|
-        x = xs.empty? ? nil : xs.size == 1 ? xs[0] : xs
+      each do |*x|
+        x = x.__values_pack
         cache << x
         yield x
       end

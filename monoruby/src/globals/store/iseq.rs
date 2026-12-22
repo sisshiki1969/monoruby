@@ -429,6 +429,13 @@ pub struct ISeqInfo {
     ///
     pub(crate) forwarding_no_escape: bool,
     ///
+    /// As [`Self::forwarding_no_escape`] with `yield` allowed: no `super`,
+    /// no block or lambda literal. The gate for handing a block its
+    /// `*rest` as an elided object at a specialized `yield`
+    /// (`JitContext::caller_slots_ok_yield`).
+    ///
+    pub(crate) rest_no_capture: bool,
+    ///
     /// `true` for a method of the core's own Ruby code whose blocks
     /// stand in for the block it was given (`Module#__given_block_arity`):
     /// a Proc made of one reports that block's arity, as the C function
@@ -577,6 +584,7 @@ impl ISeqInfo {
             module_classdef: false,
             in_singleton_lexical: false,
             forwarding_no_escape: false,
+            rest_no_capture: false,
             given_block_arity: false,
             lazy_forwarding_rest: None,
             lazy: None,

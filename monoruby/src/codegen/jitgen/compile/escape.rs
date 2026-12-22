@@ -208,7 +208,14 @@ impl<'a> JitContext<'a> {
         // its caller's frame (`binding` / `eval`,
         // `unbox_to_S_for_outgoing_block`), or a call resolved by neither
         // (a generic `send` could be any of these).
-        let capture = self.capture_point(trace_ir);
+        //
+        // And a `yield` that is not inlined: the block may be `&:name`
+        // with `name` an alias of `binding`, called with this frame as
+        // its caller and through an invoker, where the capture cannot
+        // convert the frame ([`Self::yield_captures`]).
+        let capture = self
+            .capture_point(trace_ir)
+            .or_else(|| self.yield_captures(trace_ir).then_some(Capture::Frame));
         for (dst, src) in state.virtuals().to_vec() {
             if self.may_consume_virtual(trace_ir, dst, src, bc_pos) {
                 continue;
@@ -441,6 +448,30 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// Whether *trace_ir* is a `yield` that may capture this frame in
+    /// place: any but one inlined into the unit
+    /// (`compile_yield_specialized`), whose block is a block literal and
+    /// runs in a frame of its own with another frame for its home. What
+    /// is left may be handed `&:name`, and `yield x` is then `x.name`
+    /// called from this frame: `binding` under another name hands out
+    /// this frame, and the call goes through an invoker, a return address
+    /// `Codegen::convert_for_capture` has no conversion for (the other
+    /// in-place captures have one, issue #2069). So the frame's elided
+    /// objects are built in front of such a `yield`.
+    ///
+    /// This is a rule of `settle_virtuals` and not a capture point of the
+    /// liveness tables ([`Self::capture_point`]): what the block is
+    /// depends on the call site the method is compiled for, and the
+    /// tables are per iseq.
+    ///
+    fn yield_captures(&self, trace_ir: &TraceIr) -> bool {
+        matches!(trace_ir, TraceIr::Yield { .. })
+            && !self
+                .current_method_given_block()
+                .is_some_and(|block| self.store[block.block_fid].is_iseq().is_some())
+    }
+
+    ///
     /// Whether the object the local *slot* holds may be observed after
     /// the instruction at *bc_pos*, as the interpreter sees the frame
     /// (`doc/escape_analysis.md` §10): by the rest of its basic block, or
@@ -493,6 +524,29 @@ impl<'a> JitContext<'a> {
             && iseq.forwarding_no_escape
             // The objects enter the body's first block, which must not
             // be a merge (`settle_entries`).
+            && iseq.bb_info.is_loop_begin(BasicBlockId::new(0)).is_none()
+    }
+
+    ///
+    /// [`Self::caller_slots_ok`] for a block entered by an inlined `yield`
+    /// (`compile_yield_specialized`), which is handed its `*rest` only:
+    /// `|*xs|` over the values of `yield a, b` (`doc/escape_analysis.md`
+    /// §6). The body may `yield` itself (`ISeqInfo::rest_no_capture`):
+    /// the gathering blocks of `Enumerable` pass on what they were
+    /// called with. A `yield` that is inlined runs a block literal, whose
+    /// frame and home are other frames; any other builds the objects
+    /// first ([`Self::yield_captures`]).
+    ///
+    pub(super) fn caller_slots_ok_yield(&self, fid: FuncId) -> bool {
+        let info = &self.store[fid];
+        let Some(iseq_id) = info.is_iseq() else {
+            return false;
+        };
+        let iseq = &self.store[iseq_id];
+        info.is_rest()
+            && !info.possibly_capture_without_block()
+            && !iseq.has_exception_handler()
+            && iseq.rest_no_capture
             && iseq.bb_info.is_loop_begin(BasicBlockId::new(0)).is_none()
     }
 
@@ -869,6 +923,11 @@ impl<'a> JitContext<'a> {
             Some(RecvEscape {
                 elements: Some(op), ..
             }) if block_less && !args_elided => match (elements, Self::range_ends(src)) {
+                // Two or more values pack into the Array itself, and
+                // three or more are the Array `yield(*xs)` spreads: built
+                // below, and the call follows on it.
+                (Some((_, _, len)), _) if op == ElementsOp::ValuesPack && len > 1 => None,
+                (Some((_, _, len)), _) if op == ElementsOp::ValuesMany && len > 2 => None,
                 (Some((base, src, len)), _) if pos_num == 0 => {
                     Some(ElementsPlan::Array(base, src, len))
                 }
@@ -1380,14 +1439,17 @@ impl<'a> JitContext<'a> {
             }
             ElementsOp::Size => state.def_C(dst, Value::integer(len as i64)),
             ElementsOp::Empty => state.def_C(dst, Value::bool(len == 0)),
-            ElementsOp::First | ElementsOp::Last => match dst {
+            // Gets here with two elements at most.
+            ElementsOp::ValuesMany => state.def_C(dst, Value::nil()),
+            ElementsOp::First | ElementsOp::Last | ElementsOp::ValuesPack => match dst {
                 None => {}
                 Some(dst) if len == 0 => state.def_C(dst, Value::nil()),
                 Some(dst) => {
-                    let elem = if op == ElementsOp::First {
-                        src
-                    } else {
+                    // `ValuesPack` gets here with one element only.
+                    let elem = if op == ElementsOp::Last {
                         src + (len - 1)
+                    } else {
+                        src
                     };
                     if base == SlotBase::Own {
                         self.copy_element(state, ir, elem, dst);

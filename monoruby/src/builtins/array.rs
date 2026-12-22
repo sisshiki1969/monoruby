@@ -130,6 +130,15 @@ pub(super) fn init(globals: &mut Globals) {
     for (name, fid) in [("__size", size_fid), ("__aset", aset_fid)] {
         globals.add_method(ARRAY_CLASS, IdentId::get_id(name), fid, Visibility::Private);
     }
+    // `size` once more, for the callers that are not the Array itself:
+    // the count of values a block of Enumerable's was called with
+    // (builtins/array.rb, `__values_pack`).
+    globals.add_method(
+        ARRAY_CLASS,
+        IdentId::get_id("__values_size"),
+        size_fid,
+        Visibility::Public,
+    );
     let aref_fid = globals.define_builtin(
         ARRAY_CLASS,
         builtin_sig("__aref", AREF_SIG).inline(inline_gen2!(array_aref)),
@@ -308,6 +317,16 @@ pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
     let table: &[(&str, RecvEscape)] = &[
         ("first", RecvEscape::elements(ElementsOp::First)),
         ("last", RecvEscape::elements(ElementsOp::Last)),
+        (
+            "__values_pack",
+            RecvEscape::elements(ElementsOp::ValuesPack),
+        ),
+        ("__values_first", RecvEscape::elements(ElementsOp::First)),
+        ("__values_last", RecvEscape::elements(ElementsOp::Last)),
+        (
+            "__values_many",
+            RecvEscape::elements(ElementsOp::ValuesMany),
+        ),
         ("count", RecvEscape::transparent()),
         ("sum", RecvEscape::transparent()),
         ("any?", RecvEscape::transparent()),
