@@ -199,6 +199,12 @@ impl Codegen {
         let alias_gvar = self.a64_op_alias_gvar();
 
         let block_arg = self.a64_op_block_arg();
+        let block_param_truth =
+            self.a64_op_block_param(runtime::block_param_truth as *const () as u64);
+        let block_param_yields =
+            self.a64_op_block_param(runtime::block_param_yields_op as *const () as u64);
+        let block_param_recv =
+            self.a64_op_block_param(runtime::block_param_recv as *const () as u64);
         let check_cvar = self.a64_op_check_cvar();
         let check_kw_rest = self.a64_op_check_kw_rest();
 
@@ -248,6 +254,9 @@ impl Codegen {
             block_arg_proxy,
             singleton_class_def,
             block_arg,
+            block_param_truth,
+            block_param_yields,
+            block_param_recv,
             check_cvar,
             load_gvar,
             store_gvar,
@@ -474,6 +483,13 @@ impl Codegen {
 
     /// op 23 `BlockArg`: block_arg(vm, globals, lfp, pc) -> dst `[pc+4]`.
     pub(in crate::codegen) fn a64_op_block_arg(&mut self) -> CodePtr {
+        self.a64_op_block_param(runtime::block_arg as *const () as u64)
+    }
+
+    /// An instruction with `BlockArg`'s operands, answered by
+    /// `func(vm, globals, lfp, pc) -> Option<Value>`: `BlockArg` itself
+    /// and the `BlockParam*` family. (x86 `vm_block_param_op`.)
+    pub(in crate::codegen) fn a64_op_block_param(&mut self, func: u64) -> CodePtr {
         let p = self.jit.get_current_address();
         let raise = self.entry_raise.clone();
         monoasm_arm64!(&mut self.jit,
@@ -481,7 +497,7 @@ impl Codegen {
             mov x1, x(GLOBALS.0);
             mov x2, x(LFP.0);
             mov x3, x(PC.0);  // BytecodePtr (instruction start)
-            mov x9, (runtime::block_arg as *const () as u64);
+            mov x9, (func);
             blr x9;
         );
         self.a64_checked_store_next(&raise);

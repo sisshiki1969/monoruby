@@ -160,6 +160,13 @@ pub(super) enum BytecodeInst {
     /// in that frame (`SlotId(0)`: an anonymous `&` / `...`, no slot).
     BlockArgProxy(BcReg, usize, SlotId),
     BlockArg(BcReg, usize, SlotId),
+    /// The truth of the `&block` parameter (dst, outer, slot), read
+    /// without materializing a Proc. See `doc/block_param.md`.
+    BlockParamTruth(BcReg, usize, SlotId),
+    /// Whether `blk.call` on the `&block` parameter is a `yield`.
+    BlockParamYields(BcReg, usize, SlotId),
+    /// The receiver of `blk.call` when it is not a `yield`.
+    BlockParamRecv(BcReg, usize, SlotId),
     LoadDynVar {
         /// return register of the current frame.
         dst: BcReg,

@@ -1473,6 +1473,25 @@ impl<'a> BytecodeGen<'a> {
         false
     }
 
+    /// [`Self::is_refer_block_arg`], answering the frame depth of the
+    /// parameter's frame.
+    fn block_param_ref(&mut self, node: &Node) -> Option<usize> {
+        if self.is_refer_block_arg(node)
+            && let NodeKind::LocalVar(outer, _) = &node.kind
+        {
+            Some(*outer)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the frame `outer` levels up is the enclosing method's: the
+    /// frame a `yield` written here yields the block of.
+    fn is_mother_method(&self, outer: usize) -> bool {
+        let mother_fid = self.store[self.mother.0].func_id();
+        outer == self.mother.2 && self.store[mother_fid].is_method()
+    }
+
     fn handle_block(
         &mut self,
         optional_params: Vec<(usize, BcLocal, IdentId)>,

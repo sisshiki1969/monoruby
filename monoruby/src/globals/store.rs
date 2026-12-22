@@ -135,6 +135,16 @@ pub struct Store {
     /// `(class, method)` pairs the VM / JIT fast paths assume — see
     /// `basic_op::BasicOpTable` and `doc/bop_redefinition.md`.
     basic_ops: basic_op::BasicOpTable,
+    /// The builtin `Proc#call` and its name, recorded once the builtins
+    /// have finished defining themselves (`Store::record_builtin_to_s`);
+    /// `None` until then.
+    proc_call: Option<(IdentId, FuncId)>,
+    /// Set for good once `Proc#call` has stopped resolving to that builtin
+    /// (redefined, removed, refined, or shadowed by a prepended module):
+    /// from then on `blk.call(..)` on a `&block` parameter is an ordinary
+    /// call again, not a `yield` (`Opcode::BlockParamYields`). Compiled
+    /// code tests the byte in place (`GLOBALS_PROC_CALL_REDEFINED`).
+    pub(crate) proc_call_redefined: bool,
     /// ISeq info.
     pub(crate) iseqs: Vec<ISeqInfo>,
     /// The interpreter's trace mode (`doc/tracepoint.md` §5): 0 while no
@@ -523,6 +533,8 @@ impl Store {
             jit_deps: jit_deps::JitDeps::default(),
             functions: function::Funcs::default(),
             basic_ops: basic_op::BasicOpTable::new(),
+            proc_call: None,
+            proc_call_redefined: false,
             iseqs: vec![],
             trace_level: 0,
             coverage: crate::coverage::Coverage::default(),

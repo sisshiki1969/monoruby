@@ -1299,6 +1299,8 @@ impl AsmIr {
                     | AsmInst::BlockGiven { .. }
                     | AsmInst::BlockArgProxy { .. }
                     | AsmInst::BlockArg { .. }
+                    | AsmInst::BlockParamTest { .. }
+                    | AsmInst::BlockParamRecv { .. }
                     | AsmInst::DefinedYield { .. }
                     // Not the outer locals (`LoadDynVar` and friends): they
                     // read the outer word alone, which a block's window
@@ -2256,6 +2258,38 @@ impl AsmIr {
 
     pub(super) fn block_arg_proxy(&mut self, ret: SlotId, outer: usize, slot: SlotId) {
         self.push(AsmInst::BlockArgProxy { ret, outer, slot });
+    }
+
+    /// rax <- the truth of the `&block` parameter, or with `yields`,
+    /// whether `blk.call` on it is a `yield` ([`AsmInst::BlockParamTest`]).
+    pub(super) fn block_param_test(&mut self, outer: usize, slot: SlotId, yields: bool) {
+        self.push(AsmInst::BlockParamTest {
+            outer,
+            slot,
+            yields,
+        });
+    }
+
+    /// *ret* <- the receiver of `blk.call` on the `&block` parameter
+    /// ([`AsmInst::BlockParamRecv`]).
+    pub(super) fn block_param_recv(
+        &mut self,
+        state: &AbstractFrame,
+        ret: SlotId,
+        outer: usize,
+        slot: SlotId,
+        pc: BytecodePtr,
+    ) {
+        let using_fpr = state.using_fpr_offset();
+        let deopt = self.new_deopt(state);
+        self.push(AsmInst::BlockParamRecv {
+            ret,
+            outer,
+            slot,
+            using_fpr,
+            pc,
+            deopt,
+        });
     }
 
     pub(crate) fn inline(
@@ -4248,6 +4282,36 @@ pub(super) enum AsmInst {
         ret: SlotId,
         outer: usize,
         slot: SlotId,
+    },
+    /// rax <- the `&block` parameter of the frame `outer` levels up as a
+    /// condition, read without a Proc: its slot's value once assigned
+    /// (`slot` as in `BlockArgProxy`), else `true` / `nil` for a frame
+    /// with / without a block. With `yields`, `true` / `false`: whether
+    /// `blk.call(..)` on the parameter is a `yield` — unassigned, a
+    /// literal block or a `&:sym` no Proc stands for yet, and `Proc#call`
+    /// the builtin (`runtime::block_param_yields`).
+    ///
+    /// #### destroy
+    /// - rdi
+    BlockParamTest {
+        outer: usize,
+        slot: SlotId,
+        yields: bool,
+    },
+    /// *ret* <- the receiver of `blk.call(..)` on that parameter: `true`,
+    /// a placeholder, when the call is a `yield` (the test above, made
+    /// again in line); otherwise what `runtime::block_param_recv_ready`
+    /// has at hand (the assigned value, `nil`, the block's Proc), and a
+    /// deopt when a Proc would have to be made, which captures the
+    /// caller's frame.
+    BlockParamRecv {
+        ret: SlotId,
+        outer: usize,
+        slot: SlotId,
+        using_fpr: UsingFpr,
+        /// The instruction, for the helper to read its operands from.
+        pc: BytecodePtr,
+        deopt: AsmDeopt,
     },
     /// The `&block` parameter of the frame `outer` levels up (the operands
     /// are read off `call_site_bc_ptr`): as a value, materialized into a

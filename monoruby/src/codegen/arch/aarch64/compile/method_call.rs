@@ -2363,6 +2363,128 @@ impl Codegen {
         self.a64_frame_store(rax, lfp, off);
     }
 
+    /// rax <- the `&block` parameter as a condition, or with `yields`,
+    /// whether `blk.call` on it is a `yield` (`AsmInst::BlockParamTest`;
+    /// x86 `emit_block_param_test`). Scratch: x9..x11.
+    pub(in crate::codegen::jitgen) fn emit_block_param_test(
+        &mut self,
+        outer: usize,
+        slot: SlotId,
+        yields: bool,
+    ) {
+        let lfp = GP::R14.a64().0; // x22
+        let rax = GP::Rax.a64().0; // x0
+        let slot_off = slot.0 as u32 * 8 + LFP_SELF as u32;
+        let exit = self.jit.label();
+        // x9 <- the LFP of the frame that owns the parameter.
+        if outer == 0 {
+            self.a64_lfp_into(9);
+        } else {
+            self.a64_get_outer(outer, lfp, 9);
+        }
+        if yields {
+            monoasm_arm64!(&mut self.jit, mov x(rax), #(FALSE_VALUE););
+            if slot.0 != 0 {
+                self.a64_frame_load(11, 9, slot_off);
+                monoasm_arm64!(&mut self.jit, cbnz x11, exit;);
+            }
+            self.a64_block_param_yieldable(9, &exit);
+            monoasm_arm64!(&mut self.jit, mov x(rax), #(TRUE_VALUE););
+        } else {
+            if slot.0 != 0 {
+                self.a64_frame_load(rax, 9, slot_off);
+                monoasm_arm64!(&mut self.jit, cbnz x(rax), exit;);
+            }
+            monoasm_arm64!(&mut self.jit,
+                ldur x11, [x9, #(-(LFP_BLOCK as i32))];
+                mov x(rax), #(NIL_VALUE);
+                cbz x11, exit;
+                cmp x11, #(NIL_VALUE);
+            );
+            self.jit.bcond_label(monoasm::Cond::Eq, &exit);
+            monoasm_arm64!(&mut self.jit, mov x(rax), #(TRUE_VALUE););
+        }
+        self.jit.bind_label(exit);
+    }
+
+    /// Branch to `no` unless the block of the frame whose LFP is in
+    /// `x(owner)` can be yielded to for a `blk.call`: a literal block's
+    /// proxy or a bare Symbol (an immediate; no block is 0 or nil, and a
+    /// Proc is called as one), with `Proc#call` still the builtin.
+    /// Scratch: x10, x11 (`owner` must be neither).
+    fn a64_block_param_yieldable(&mut self, owner: u32, no: &DestLabel) {
+        monoasm_arm64!(&mut self.jit,
+            ldur x11, [x(owner), #(-(LFP_BLOCK as i32))];
+            mov x10, (0b111u64);
+            tst x11, x10;
+        );
+        self.jit.bcond_label(monoasm::Cond::Eq, no);
+        monoasm_arm64!(&mut self.jit, cmp x11, #(NIL_VALUE););
+        self.jit.bcond_label(monoasm::Cond::Eq, no);
+        let no = no.clone();
+        monoasm_arm64!(&mut self.jit,
+            mov x10, (GLOBALS_PROC_CALL_REDEFINED as u64);
+            add x10, x20, x10;            // x20 = &Globals
+            ldrb w10, [x10];
+            cbnz x10, no;
+        );
+    }
+
+    /// *ret* <- the receiver of `blk.call` on the `&block` parameter
+    /// (`AsmInst::BlockParamRecv`; x86 `emit_block_param_recv`). No
+    /// `select_page`: the helper call is laid out inline and skipped when
+    /// the call is a `yield`.
+    pub(in crate::codegen::jitgen) fn emit_block_param_recv(
+        &mut self,
+        ret: SlotId,
+        outer: usize,
+        slot: SlotId,
+        using_fpr: UsingFpr,
+        pc: BytecodePtr,
+        deopt: &DestLabel,
+    ) {
+        let lfp = GP::R14.a64().0; // x22
+        let rax = GP::Rax.a64().0; // x0
+        let off = ret.0 as u32 * 8 + LFP_SELF as u32;
+        let slow = self.jit.label();
+        let exit = self.jit.label();
+        if outer == 0 {
+            self.a64_lfp_into(9);
+        } else {
+            self.a64_get_outer(outer, lfp, 9);
+        }
+        if slot.0 != 0 {
+            let slot_off = slot.0 as u32 * 8 + LFP_SELF as u32;
+            self.a64_frame_load(11, 9, slot_off);
+            monoasm_arm64!(&mut self.jit, cbnz x11, slow;);
+        }
+        self.a64_block_param_yieldable(9, &slow);
+        // The call is a `yield`: nothing reads the receiver.
+        monoasm_arm64!(&mut self.jit,
+            mov x(rax), #(TRUE_VALUE);
+            b exit;
+        );
+        self.jit.bind_label(slow);
+        self.emit_fpr_save(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x19;          // vm
+            mov x1, x20;          // globals
+        );
+        self.a64_lfp_into(2);
+        monoasm_arm64!(&mut self.jit,
+            mov x3, (pc.as_ptr() as u64);
+            str x30, [sp, #-16]!;
+            mov x9, (runtime::block_param_recv_ready as *const () as u64);
+            blr x9;               // x0 = Option<Value>
+            ldr x30, [sp], #16;
+        );
+        self.emit_fpr_restore(using_fpr, false);
+        let deopt = deopt.clone();
+        monoasm_arm64!(&mut self.jit, cbz x(rax), deopt;);
+        self.jit.bind_label(exit);
+        self.a64_frame_store(rax, lfp, off);
+    }
+
     /// `&block` captured as a Proc value: runtime::block_arg(vm, globals, lfp,
     /// call_site) materializes the current frame's block handler into a Proc
     /// (promoting the frame to the heap if needed). The Option<Value> result is

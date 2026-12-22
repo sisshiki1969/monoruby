@@ -1184,6 +1184,26 @@ impl Codegen {
             AsmInst::BlockArgProxy { ret, outer, slot } => {
                 self.emit_block_arg_proxy(ret, outer, slot);
             }
+            AsmInst::BlockParamTest {
+                outer,
+                slot,
+                yields,
+            } => self.emit_block_param_test(outer, slot, yields),
+            AsmInst::BlockParamRecv {
+                ret,
+                outer,
+                slot,
+                using_fpr,
+                pc,
+                deopt,
+            } => {
+                let deopt = self.deopt_label(
+                    labels,
+                    deopt,
+                    DeoptCause::Static("block parameter needs its Proc"),
+                );
+                self.emit_block_param_recv(ret, outer, slot, using_fpr, pc, &deopt);
+            }
             AsmInst::BlockArg {
                 ret,
                 _outer: _,
