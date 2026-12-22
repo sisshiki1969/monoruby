@@ -3435,6 +3435,23 @@ fn char_aligned_search_fwd(
     needle: &RStringInner,
     from: usize,
 ) -> Option<usize> {
+    char_aligned_search_from(inner, needle, from, 0)
+}
+
+/// [`char_aligned_search_fwd`] for a walk that looks for one match
+/// after another: `head` is a character head at or before `from` that
+/// the caller knows — the end of its previous match, or the character
+/// after it — so a walked encoding is walked from there and not from
+/// the start of the receiver again, which made a `gsub` over it
+/// quadratic. The heads are the ones a walk from 0 finds, also in a
+/// broken receiver: `head` is on that walk, being where a match of
+/// whole characters that started on it ended.
+fn char_aligned_search_from(
+    inner: &RStringInner,
+    needle: &RStringInner,
+    from: usize,
+    head: usize,
+) -> Option<usize> {
     if !needle_can_match(needle) {
         return None;
     }
@@ -3455,7 +3472,7 @@ fn char_aligned_search_fwd(
     // A walked encoding has to be walked to know where its characters
     // start, so the head cursor advances alongside the search instead
     // of restarting at every candidate.
-    let mut head = 0usize;
+    let mut head = head;
     let mut at = from;
     loop {
         let hit = byte_search_fwd(hay, n, at)?;
@@ -5508,7 +5525,7 @@ fn string_pattern_replace(
         }
     } else {
         let mut from = 0usize;
-        while let Some(hit) = char_aligned_search_fwd(&recv, &pat, from) {
+        while let Some(hit) = char_aligned_search_from(&recv, &pat, from, from) {
             out.extend_from_slice(&hay[last..hit]);
             out.extend_from_slice(rep_bytes);
             last = hit + needle.len();
@@ -5539,6 +5556,118 @@ fn string_pattern_replace(
             Some((res, false))
         }
     }
+}
+
+/// `gsub` with a String pattern and a block: the literal search of
+/// [`string_pattern_replace`], which is the search CRuby makes
+/// (`rb_pat_search0` keeps a String pattern a String and looks for it
+/// with `rb_str_index`), instead of compiling the escaped pattern into
+/// a Regexp and running the regex engine once per match. A match starts
+/// on a character head, so the `A` inside Shift_JIS `"\x83A"` is not
+/// one, and a receiver that is broken in its encoding is searched
+/// rather than refused.
+///
+/// `None`: the regex path takes the pair — a pattern that is no String,
+/// is broken, or is in an encoding that does not merge into the
+/// receiver's, and the empty pattern over the receivers where the regex
+/// path already places an empty match at every character.
+///
+/// As `RegexpInner::replace_all_block`: the first match is looked for
+/// in the live receiver, so a miss costs one copy; the walk then runs
+/// over a frozen snapshot, the receiver is checked against it after
+/// every block call (`str_mod_check`), and `$~` is each match in turn
+/// (one MatchData for the whole walk while the block takes none, see
+/// `WalkBackref`). The pattern is searched for as it was when the walk
+/// began, whatever the block does to it.
+fn string_pattern_replace_block(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    pattern: Value,
+    bh: BlockHandler,
+) -> Result<Option<(RStringInner, bool)>> {
+    let Some(pat) = pattern.is_rstring_inner() else {
+        return Ok(None);
+    };
+    let recv = self_val.as_rstring_inner();
+    let enc = recv.encoding();
+    if !pat.is_valid_encoding()
+        || !(pat.encoding() == enc || (enc.is_ascii_compatible() && pat.is_ascii_only()))
+    {
+        return Ok(None);
+    }
+    let aligned_by_construction = recv.is_ascii_only()
+        || !enc_has_interior(enc)
+        || (enc.is_utf8_compatible() && recv.is_valid_encoding());
+    if pat.is_empty() && aligned_by_construction {
+        return Ok(None);
+    }
+    // A copy of its own: the block may change the pattern.
+    let needle = RStringInner::from_encoding(pat.as_bytes(), pat.encoding());
+    let n = needle.len();
+    let finder = aligned_by_construction.then(|| memchr::memmem::Finder::new(needle.as_bytes()));
+    // The next match at or after `from`, a character head.
+    let find = |hay: &RStringInner, from: usize| match &finder {
+        Some(finder) => finder.find(&hay.as_bytes()[from..]).map(|at| from + at),
+        None => char_aligned_search_from(hay, &needle, from, from),
+    };
+
+    vm.clear_capture_special_variables();
+    let Some(first) = find(&recv, 0) else {
+        let bytes = recv.as_bytes();
+        let cr = if recv.is_ascii_only() {
+            crate::value::CodeRange::SevenBit
+        } else {
+            enc.classify(bytes)
+        };
+        let copy = RStringInner::from_buf_cr(StringBuf::from_slice(bytes), enc, cr);
+        return Ok(Some((copy, false)));
+    };
+    vm.with_temp_scope(|vm| {
+        // Frozen and temp-rooted, so its bytes stay where they are
+        // across `invoke_block`.
+        let snapshot = string_snapshot(self_val);
+        vm.temp_push(snapshot);
+        let hay = snapshot.as_rstring_inner();
+        let (bytes, seven_bit) = (hay.as_bytes(), hay.is_ascii_only());
+        let snap = StrSnapshot::new(self_val, snapshot);
+        let data = vm.get_block_data(globals, bh)?;
+        let mut buf = EncBuf::with_capacity(enc, bytes.len());
+        let backref = WalkBackref::new(vm);
+        let mut copied = 0usize;
+        let mut hit = Some(first);
+        while let Some(start) = hit {
+            let end = start + n;
+            backref.save_span(vm, snapshot, start, end);
+            let matched = string_substring(snapshot, start, end);
+            let result = vm.invoke_block(globals, &data, &[matched])?;
+            snap.check(self_val)?;
+            append_block_result(
+                vm,
+                globals,
+                &mut buf,
+                (&bytes[copied..start], enc, seven_bit),
+                result,
+                false,
+            )?;
+            copied = end;
+            hit = if n != 0 {
+                find(hay, end)
+            } else if start >= bytes.len() {
+                // An empty pattern matches at every character head and
+                // once at the end; the walk steps a character on.
+                None
+            } else {
+                find(
+                    hay,
+                    start + crate::value::rvalue::char_width_at(enc, bytes, start),
+                )
+            };
+        }
+        backref.finish(vm);
+        buf.append_stretch(&globals.store, &bytes[copied..], enc, seven_bit)?;
+        Ok(Some((buf.finish(), true)))
+    })
 }
 
 fn sub_main(
@@ -6332,6 +6461,9 @@ fn gsub_main_inner(
         match block {
             None => Err(MonorubyErr::runtimeerr("Currently, not supported.")),
             Some(bh) => {
+                if let Some(res) = string_pattern_replace_block(vm, globals, self_val, arg0, bh)? {
+                    return Ok(res);
+                }
                 let res = RegexpInner::replace_all_block(vm, globals, arg0, self_val, bh);
                 decode_replaced_all(res, self_mapped, self_enc, globals, self_val, arg0)
             }
@@ -6388,7 +6520,7 @@ fn char_aligned_scan(inner: &RStringInner, needle: &RStringInner) -> Option<Vec<
     let n = needle.as_bytes();
     let mut hits = vec![];
     let mut from = 0;
-    while let Some(hit) = char_aligned_search_fwd(inner, needle, from) {
+    while let Some(hit) = char_aligned_search_from(inner, needle, from, from) {
         hits.push((hit, hit + n.len()));
         if !n.is_empty() {
             from = hit + n.len();

@@ -85,6 +85,13 @@ pub struct MatchDataInner {
     /// than a field of its own, so that the MatchData stays the size of
     /// an `RValue` payload.
     char_cached: bool,
+    /// The block walk of a `gsub` made this MatchData for one of its
+    /// matches and nothing has taken it as an object since — the block
+    /// read no `$~` — so the walk writes its next match into it rather
+    /// than allocating another: what CRuby does with a match object
+    /// that is not `MATCH_BUSY`. Cleared wherever the object is handed
+    /// to Ruby (`Executor::get_last_matchdata`).
+    walk_owned: bool,
 }
 
 impl GC<RValue> for MatchDataInner {
@@ -129,6 +136,7 @@ impl MatchDataInner {
             matches: encode_region(captures.region()),
             substring: false,
             char_cached: false,
+            walk_owned: false,
         }
     }
 
@@ -151,6 +159,7 @@ impl MatchDataInner {
             matches: spans.iter().map(|m| encode_span(*m)).collect(),
             substring: false,
             char_cached: false,
+            walk_owned: false,
         }
     }
 
@@ -173,6 +182,7 @@ impl MatchDataInner {
             matches,
             substring: true,
             char_cached: false,
+            walk_owned: false,
         }
     }
 
@@ -190,6 +200,7 @@ impl MatchDataInner {
             matches: spans.iter().map(|m| encode_span(*m)).collect(),
             substring: false,
             char_cached: false,
+            walk_owned: false,
         }
     }
 
@@ -217,6 +228,7 @@ impl MatchDataInner {
             matches: encode_region(captures.region()),
             substring: false,
             char_cached: false,
+            walk_owned: false,
         }
     }
 
@@ -237,6 +249,45 @@ impl MatchDataInner {
     pub fn as_substring_match(mut self) -> Self {
         self.substring = true;
         self
+    }
+
+    /// Whether the `gsub` walk that made this MatchData may still write
+    /// its next match into it (see the field).
+    #[inline]
+    pub(crate) fn is_walk_owned(&self) -> bool {
+        self.walk_owned
+    }
+
+    #[inline]
+    pub(crate) fn set_walk_owned(&mut self, owned: bool) {
+        self.walk_owned = owned;
+    }
+
+    /// Turn this MatchData into the one of another match over the same
+    /// haystack by the same pattern: the registers in `region` replace
+    /// its spans. Only for a [walk-owned](Self::is_walk_owned) one.
+    pub(crate) fn reset_from_region(&mut self, region: &naraku_regex::Region) {
+        debug_assert!(self.walk_owned);
+        self.matches.clear();
+        for pair in region.raw().chunks_exact(2) {
+            self.matches.push(if pair[0] == usize::MAX {
+                NO_MATCH
+            } else {
+                (pair[0] as u32, pair[1] as u32)
+            });
+        }
+        self.char_cached = false;
+    }
+
+    /// As [`reset_from_region`](Self::reset_from_region), for a
+    /// substring match: the whole-match span `start..end`.
+    #[inline]
+    pub(crate) fn reset_span(&mut self, start: usize, end: usize) {
+        debug_assert!(self.walk_owned);
+        // The character spans a `$~.begin(0)` in the block appended.
+        self.matches.truncate(1);
+        self.matches[0] = (start as u32, end as u32);
+        self.char_cached = false;
     }
 
     /// The Regexp attached to this match: `None` for a
