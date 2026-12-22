@@ -464,26 +464,14 @@ fn env_alias_and_copy_coverage() {
 #[test]
 fn env_index_assign_updates_hash() {
     let _g = env_lock();
-    // Assignment is visible via ENV[]
+    // Assignment is visible via ENV[], and assigning nil deletes the
+    // variable.
     run_test_once(
         r##"
             ENV["MONORUBY_ENV_TEST_BASIC"] = "hello"
             v = ENV["MONORUBY_ENV_TEST_BASIC"]
             ENV["MONORUBY_ENV_TEST_BASIC"] = nil
             [v, ENV["MONORUBY_ENV_TEST_BASIC"]]
-            "##,
-    );
-}
-
-#[test]
-fn env_index_assign_delete_via_nil() {
-    let _g = env_lock();
-    run_test_once(
-        r##"
-            ENV["MONORUBY_ENV_TEST_DEL"] = "x"
-            before = ENV["MONORUBY_ENV_TEST_DEL"]
-            ENV["MONORUBY_ENV_TEST_DEL"] = nil
-            [before, ENV["MONORUBY_ENV_TEST_DEL"]]
             "##,
     );
 }

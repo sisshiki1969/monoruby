@@ -349,17 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn encoding_converter_new_utf16_32_supported() {
-        // UTF-16/UTF-32 (LE/BE) pairs are now constructible (they
-        // used to raise ConverterNotFoundError).
-        run_tests(&[
-            r#"Encoding::Converter.new("UTF-8", "UTF-32BE").class.name"#,
-            r#"Encoding::Converter.new("UTF-16LE", "UTF-8").class.name"#,
-            r#"Encoding::Converter.new("UTF-32LE", "UTF-16BE").class.name"#,
-        ]);
-    }
-
-    #[test]
     fn encoding_converter_replacement_and_flags() {
         // `#replacement=` / `invalid:`/`undef: :replace` flags
         // applied through `primitive_convert`, plus US-ASCII-dest

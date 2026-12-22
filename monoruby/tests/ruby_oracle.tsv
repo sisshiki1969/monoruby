@@ -1442,6 +1442,7 @@
 315c2ccf7305a4f566dc03cb1def3a4b	[[true, false], true, false]	__a = [];__a << (\n            a = [ "1", "2", "3" ]\n            b = [ "3", "4", 
 315c5b4ede6802af9112923bb36544ea	3	class C\n                def f\n                    yield\n           
 315fe0e279e16dfcac75e00152641d0c	[true, true, [1, 2, 3, nil, 2, nil, nil, nil, nil, nil], [1, 3, 5], [1, 3, 5], [], 1, 1, nil, 1, nil, "a", 5, 4]	__a = [];__a << (\n        (1...5).all? do |x|\n            x > 0\n        end\n    
+317a119281b2638c684e6e8be39b8a44	["Encoding::Converter", "Encoding::Converter", "Encoding::Converter", "Encoding::Converter", "Encoding::Converter"]	__a = [];__a << (Encoding::Converter.new("UTF-8", "UTF-32BE").class.name);__a <<
 318bdea838d913fccc46d8c181d3eaba	:ok	mod = Module.new { def foo; :ok; end }\n            obj = Object.new
 31a2f98d7f3401ad6b8d4ee1b71619d4	:OVERRIDDEN	class Float; def *(o); :OVERRIDDEN; end; end; 3.0 * 4.0
 31b8e652f3f33e5ffc2e6aeb47e53336	[:syntax, :syntax]	def foo(*a) = a\n        def z = eval("foo(*)")\n        def d(*) = eval(
