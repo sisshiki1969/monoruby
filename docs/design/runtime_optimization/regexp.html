@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-886fe21c.js";
+            window.path_to_searchindex_js = "../../searchindex-c875300d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -803,7 +803,7 @@ splice 端点が UTF-8 境界なら変更後の code range 分類を O(1) に短
 <tr><td><code>String#index</code></td><td><strong>String の needle はエンジンに入らない</strong> — バイト／文字境界の部分文字列探索で <code>$~</code> を触らず（issue #721）、壊れた UTF-8 も許容。Regexp 経路はミス時に <code>$~</code> を消し、末尾のゼロ幅一致を専用に扱う</td></tr>
 <tr><td><code>String#rindex</code></td><td>前方走査ループ。最終的な <code>$~</code> は返す位置での追加 1 プローブで再確立</td></tr>
 <tr><td><code>String#sub</code> / <code>sub!</code></td><td>Hash / 置換 String / ブロックの 3 腕が <code>with_coerced_regexp</code>（Regexp・String（エスケープ）・<code>to_str</code>）に集まる。結果はレシーバのエンコーディングに再タグ</td></tr>
-<tr><td><code>String#gsub</code> / <code>gsub!</code></td><td>ブロック形は <code>replace_all_block</code> が <strong>frozen スナップショットを取る前に生きたレシーバで最初の一致を先行探索</strong>する: 「一致無し」の一般的なケースがスナップショット + splice でなくコピー 1 回で済み、本走査は 0 でなく最初の一致位置から始まる（<code>gsub_block_without_a_match_probes_first</code> テスト）。ブロック結果のエンコーディング互換は文字列化前に検査</td></tr>
+<tr><td><code>String#gsub</code> / <code>gsub!</code></td><td>ブロック形は <code>replace_all_block</code> が <strong>frozen スナップショットを取る前に生きたレシーバで最初の一致を先行探索</strong>する: 「一致無し」の一般的なケースがスナップショット + splice でなくコピー 1 回で済み、本走査は 0 でなく最初の一致位置から始まる（<code>gsub_block_without_a_match_probes_first</code> テスト）。ブロック結果のエンコーディング互換は文字列化前に検査。<strong><code>$~</code> の MatchData は走査全体で 1 個</strong>（<code>WalkBackref</code>）: ブロックがオブジェクトとして取り出さない限り（<code>$~</code> / <code>Regexp.last_match</code> / <code>rb_backref_get</code> / <code>ObjectSpace.each_object</code> が <code>walk_owned</code> を落とす。<code>$1</code> / <code>$&amp;</code> / <code>Regexp.last_match(1)</code> は取り出しに当たらない）次の一致のスパンを同じ MatchData に書き込む。CRuby の <code>MATCH_BUSY</code> と同じ規則で、一致ごとの MatchData と haystack ビューの確保が消える。走査後の <code>$~</code> は最後の一致（取り出されていれば複製）。ブロックの結果が String ならコピーせず <code>EncBuf</code> に追記。<strong>String パターン + ブロックはエンジンに入らない</strong>（<code>string_pattern_replace_block</code>、CRuby の <code>rb_pat_search0</code>）: <code>memmem</code>、文字境界を歩くエンコーディングと壊れたレシーバは <code>char_aligned_search_from</code>（直前の一致の終端から歩くので線形）。次の探索位置は <code>Subject::after_match</code>（空一致の後だけ 1 文字進む。非空一致の直後の空一致は一致、#2728）。<code>tests/gsub_block_walk.rs</code>（#2680）</td></tr>
 <tr><td><code>String#scan</code></td><td>先に frozen スナップショット。yield する各断片は CoW <code>string_substring</code>。CRuby のゼロ幅一致を落とさないよう <code>captures_iter</code> でなく手動走査。ループ後 <code>$~</code> を<strong>最後の</strong>一致に戻す（終端の不一致で消えるため）</td></tr>
 <tr><td><code>String#split</code></td><td>区切り <code>SepKind::{Awk, Chars, Str, Re}</code>: <strong>空ソースの Regexp は文字分割、単一スペースのソースはリテラル文字列分割に降格し、どちらもエンジンに入らない</strong>。非 UTF-8 + 空区切りの専用文字経路、<code>limit == 1</code> の短絡、CRuby の <code>split_string</code> を写した空フィールドの遅延カウンタ</td></tr>
 <tr><td><code>String#start_with?</code></td><td>Regexp はエンジン（<code>m.start() == 0</code> でアンカー）。<strong>String は生の <code>starts_with</code> バイト検査</strong> + <code>enc_char_boundary</code> で、エンジンも確保も無し</td></tr>
