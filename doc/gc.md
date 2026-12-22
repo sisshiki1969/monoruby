@@ -560,7 +560,6 @@ GC-complete(詳細は `doc/threads.md` §2・§3.1・§12)。
 | ヘルパ | 用途 |
 | --- | --- |
 | `invoke_block_iter1` | `each` 系(結果を捨てる) |
-| `invoke_block_iter1_rooted` | 同上。イテレート元を先に materialise してルート付けする |
 | `invoke_block_map1` | `map` 系(結果を 1 個ずつ push) |
 | `invoke_block_flat_map1` | `flat_map` 系(Array なら展開して push) |
 
