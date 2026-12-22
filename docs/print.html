@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-4e573b80.js";
+            window.path_to_searchindex_js = "searchindex-38e57aaf.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -9189,6 +9189,41 @@ globals.define_builtin(klass, builtin_sig("xxx", XXX_SIG).class_method());
 <p>The conversions run before the body, in argument order. A conversion that
 has to run after something else (CRuby calls <code>to_str</code> on one argument only
 after checking another) stays in the body: declare that argument as <code>Value</code>.</p>
+<h3 id="the-native-half-of-a-builtin-written-in-ruby"><a class="header" href="#the-native-half-of-a-builtin-written-in-ruby">the native half of a builtin written in Ruby</a></h3>
+<p>A method of <code>builtins/*.rb</code> is often written in Ruby for the sake of one
+shape, the one that yields, and passes the others to a private native:</p>
+<pre><code class="language-ruby">def sum(init = (no_init = true; 0))
+  return (no_init ? __sum : __sum(init)) unless block_given?
+  ...
+</code></pre>
+<p>Declare that native as the method’s native half with <code>.serves</code>:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>globals.define_builtin(
+    ARRAY_CLASS,
+    builtin_sig("__sum", SUM_SIG).private().serves("sum"),
+);
+<span class="boring">}</span></code></pre>
+<p>Two things follow (<code>Store::native_serves</code>):</p>
+<ul>
+<li>A backtrace shows the native under the method’s name (<code>Array#sum</code>) when
+it is called from outside <code>builtins/</code>. Called from the Ruby body it has
+no frame of its own, as before, so either way the reader sees one
+<code>in 'Array#sum'</code> at the caller’s line.</li>
+<li>The JIT compiles a call site whose path through the method only hands the
+call on (<code>return __sum(init)</code> with the site’s own arguments, in order,
+and no block) as a call of the native itself
+(<code>JitContext::forward_target</code>, <code>codegen/jitgen/compile/forward.rs</code>).
+The Ruby frame it saves is 40 to 100 instructions per call.</li>
+</ul>
+<p>For the second to apply, write the method so that each such arm passes on
+exactly what it was given: <code>__sum(init)</code> where <code>init</code> is a parameter the
+site passed, not a default the method filled in (hence the two arms
+above). On the way to that call the path may only move values, load
+immediates, branch on what the call site fixes (an optional parameter
+passed or not, <code>block_given?</code>), and nothing may follow the call but the
+return of its value. A native serves one method; an alias of the method
+(<code>index</code> for <code>find_index</code>) is the same method.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="cref--class-reference--constant-reference"><a class="header" href="#cref--class-reference--constant-reference">CREF — Class Reference / Constant Reference</a></h1>
 <p>CREF is the runtime data structure that records the <em>lexical</em> environment
