@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9f4804ab.js";
+            window.path_to_searchindex_js = "searchindex-2fc2b45e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -12361,9 +12361,14 @@ Unknown を書く。</p>
 <p><strong>String 引数経路</strong>: 引数が <code>ObjTy::STRING</code> のヒープオブジェクト、レシーバが
 frozen / chilled でない。タグが等しいときは両方<strong>ペイロード無し</strong>
 （<code>&lt;= 6</code>）、<strong>不一致</strong>のときは両方 ASCII 互換（<code>&lt;= 2</code>）で断片が SevenBit
-キャッシュ済み、レシーバが SevenBit か Valid のキャッシュ済み — これは
-<code>Encoding.compatible?</code> がレシーバのエンコーディングに解決するケース
-（コメントは「erubi のバッファの形」と呼ぶ）。断片の <code>cr</code> が単に未キャッシュ
+キャッシュ済み — これは <code>Encoding.compatible?</code> がレシーバの中身によらず
+レシーバのエンコーディングに解決するケース（コメントは「erubi のバッファの
+形」と呼ぶ）。レシーバ自身の <code>cr</code> は問わない: CRuby の <code>rb_str_buf_append</code>
+と同じく 7 ビットの断片のためにレシーバを走査しない
+（<code>RStringInner::compatible_encoding</code> も同じ順序で、断片の <code>cr</code> を先に見る。
+C 拡張の <code>rb_str_modify</code> はレシーバの <code>cr</code> を捨てるので、StringIO#write が
+毎回それを呼ぶ US-ASCII バッファへの UTF-8 リテラルの追記は、レシーバを
+分類し直すと 1 回ごとに O(バッファ長) になる — #2622）。断片の <code>cr</code> が単に未キャッシュ
 なら fallback するが、ヘルパが分類してキャッシュするので、同じ断片は
 <strong>2 回目の追記から</strong>インラインになる。<strong>共有レシーバは out-of-line の
 <code>str_detach</code> + 再試行</strong>で fallback ではない（「共有は <code>dup</code> ごとの出来事で、
