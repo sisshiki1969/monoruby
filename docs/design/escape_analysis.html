@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-38e57aaf.js";
+            window.path_to_searchindex_js = "../searchindex-4dcdbbdf.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -265,7 +265,13 @@ the order the call it stands for would: <code>best &lt;=&gt; v</code> for <code>
 (<code>[a, b].max</code>, CRuby’s <code>opt_newarray_send</code>; <code>CallSiteInfo::newarray_recv</code>,
 <code>MinMaxOp</code>) — which is the operand a failed comparison names (#2007);
 <code>Size</code>, <code>Empty</code> are answered at compile time; <code>First</code>, <code>Last</code> are a copy
-of one element slot (<code>LoadCallerSlot</code> for a handed-over object). Over
+of one element slot (<code>LoadCallerSlot</code> for a handed-over object);
+<code>ValuesPack</code> (<code>Array#__values_pack</code>, what <code>rb_enum_values_pack</code> makes
+of the values a block was called with) is <code>nil</code> for no element and the
+element for one, and for two or more — where the answer is the Array —
+not a lowering at all: the object is built and the call made on it;
+<code>ValuesMany</code> (<code>Array#__values_many</code>) is <code>nil</code> up to two elements and
+the built object from three (§6). Over
 the endpoints of an elided Range (<code>Const</code> or <code>Slot</code>), <code>RangeCover</code>
 (<code>include?</code>, <code>member?</code>, <code>cover?</code>, <code>===</code>) is two tagged compares inline
 for a Fixnum argument — the tag bit is the same on both sides, so
@@ -508,6 +514,57 @@ consume it; dropped when <code>local_live_after</code> says nothing reads it any
 more. It is <em>not</em> handed over again: a <code>CallerSlots</code> object passed to a
 further specialized callee is materialized, except for the forwarding
 consume below.</p>
+<p><strong>Into a block, at an inlined <code>yield</code></strong> (<code>compile_yield_specialized</code>,
+<code>LinkMode::from_caller_yield</code>). A block entered by a <code>yield</code> the unit
+inlines with a frame is a specialized callee like any other, and its
+<code>|*xs|</code> starts as a <code>CallerSlots</code> object over the values of the <code>yield</code>,
+in the yielding frame’s argument slots (<code>SlotBase::SavedFp</code>). Only the
+rest is handed over (an argument that is itself an elided object is
+left to the yield), and a block with a rest parameter is never
+frameless. The gate is <code>caller_slots_ok_yield</code>: <code>caller_slots_ok</code> with
+<code>yield</code> allowed in the body (<code>ISeqInfo::rest_no_capture</code>: no <code>super</code>, no
+block or lambda literal), since what these blocks do with their values
+is pass them on. A <code>yield</code> the unit inlines runs a block literal, whose
+frame is its own and whose home is the frame the method was called
+from, never this one. Any other <code>yield</code> builds the frame’s objects
+first (§10).</p>
+<p>This is what <code>Enumerable</code>’s gathering blocks are written for
+(<code>builtins/enumerable.rb</code>):</p>
+<pre><code class="language-ruby">def __gather_each                 # select, find, group_by, min_by, ...
+  self.each do |*__ys|
+    __ys = __ys.__values_pack     # nil / the value / the Array
+    yield __ys
+  end
+end
+
+def any?(...)                     # map, all?, none?, one?, count, ...
+  self.each do |*xs|
+    n = xs.__values_size          # a constant
+    x = xs.__values_first
+    y = xs.__values_last
+    xs = xs.__values_many         # the Array for three or more, else nil
+    return true if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
+  end
+  false
+end
+</code></pre>
+<p>The rest is read and its slot written again in the block’s first basic
+block, so the object is consumed before anything could make it cross a
+block boundary (§3). The readers are <code>Array</code> methods of the core’s own
+(<code>size</code>, <code>first</code> and <code>last</code> under names a program does not redefine),
+each an <code>ElementsOp</code>: <code>ValuesPack</code> is <code>rb_enum_values_pack</code>, and builds
+the Array only for two or more values, where it is the value CRuby
+packs too; <code>ValuesMany</code> builds it only for three or more, the ones
+<code>yield(*xs)</code> still has to spread. So for an <code>each</code> yielding one value no
+Array is made per element by either kind (<code>any?</code> over a user class’s
+<code>each</code>: 241 instructions per element to 123, <code>to_a</code> 218 to 124), and the
+methods that pass the values on make none for two either, with a plain
+<code>yield x, y</code> in place of the splat (<code>any? { |a, b| }</code>: 939 to 110). A
+body compiled without the hand-over (the interpreter, a <code>yield</code> that is
+not inlined) runs the same code on a real Array.</p>
+<p>A block of the program’s own gets the same: <code>each { |*a| n += a.size }</code>
+and <code>each { |*a| r &lt;&lt; a.first }</code> allocate nothing, and <code>each { |*a| r &lt;&lt; a }</code>
+builds the Array where it is stored.</p>
 <p><strong>The forwarding consume.</strong> The rest of <code>def f(...) = g(...)</code> is consumed
 by the <code>g(*rest, **kwrest, &amp;blk)</code> call itself: <code>set_arguments</code>’ forwarding
 arm reads the object (<code>SetArgumentsForwarded::deferred_src</code>) and copies the
@@ -715,8 +772,24 @@ no side exit in between still finds the object elided: <code>binding</code> or
 <code>eval</code> reached <em>in place</em> from compiled code, through a native method
 that calls back (<code>send(:binding)</code>, <code>[o].include?("x")</code> with <code>==</code>
 aliased to <code>eval</code>), through an operator lowered to a generic helper, or
-through <code>yield</code> to <code>&amp;:name</code> (issue #2069). Here the object is live and
-tracked; it is the capture that would have to convert the frame.</p>
+through <code>yield</code> to <code>&amp;:name</code>. Here the object is live and tracked, and it
+is the capture that converts the frame (issue #2069,
+<code>runtime::convert_frame_for_capture</code>): a frame suspended at a registered
+call site gets that site’s chain-deopt conversion, which builds its
+objects, and one inside a frameless helper is left through the
+instruction’s error exit and run again by the interpreter.</p>
+<p>A <code>yield</code> has neither: the block is entered through an invoker, a return
+address with no conversion behind it, and <code>yield x</code> to <code>&amp;:name</code> is
+<code>x.name</code> called from this frame — <code>binding</code> or <code>eval</code>, if that is what
+<code>name</code> is an alias of. So a <code>yield</code> that is not inlined into the unit
+builds every object of the frame first (<code>yield_captures</code>, a rule of
+<code>settle_virtuals</code> rather than of the liveness tables: what the block is
+depends on the call site the method is compiled for, and the tables are
+per iseq). An inlined one runs a block literal in a frame of its own.
+Before blocks were handed their rest (§6) no object could be live at a
+<code>yield</code> that reads none of its slots: the gate of §6 kept <code>yield</code> out of
+a body that is handed objects, and a literal’s elements are in the
+temporaries the <code>yield</code> pushes its arguments over.</p>
 
                     </main>
 
