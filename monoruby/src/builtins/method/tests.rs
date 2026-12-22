@@ -1293,3 +1293,100 @@ fn super_method_past_prepended_and_included_modules() {
         "##,
     );
 }
+
+#[test]
+fn super_method_inspect_names_the_owner_alone() {
+    // The class of a Method `super_method` answers is its owner, not the
+    // receiver's class: `A#m`, where `method` answers `B(A)#m` (#2609).
+    run_test_with_prelude(
+        r##"
+        o = D.new
+        def o.m; end
+        ext = G.new
+        ext.extend(M)
+        [
+          B.new.method(:m).super_method,
+          C.new.method(:m).super_method,
+          C.new.method(:m),
+          D.new.method(:m).super_method,
+          o.method(:m).super_method,
+          o.method(:m).super_method.super_method,
+          B.method(:s).super_method,
+          C.method(:s).super_method,
+          E.new.method(:m).super_method,
+          F.new.method(:m).super_method,
+          ext.method(:m).super_method,
+          B.new.method(:m).super_method.unbind,
+          B.new.method(:m).super_method.unbind.bind(B.new),
+          B.new.method(:m).super_method.dup,
+          B.new.method(:m).super_method.clone,
+          B.instance_method(:m).super_method,
+        ].map { |m| [m.inspect, m.to_s].map { |s| s.split(' ')[0, 2] } }
+        "##,
+        r##"
+        class A; def m; end; def self.s; end; end
+        class B < A; def m; end; def self.s; end; end
+        class C < B; end
+        module M; def m; end; end
+        class D; include M; def m; end; end
+        module P; def m; end; end
+        class E; prepend P; def m; end; end
+        class F < E; end
+        class G; def m; end; end
+        "##,
+    );
+}
+
+#[test]
+fn super_method_eq_compares_the_class() {
+    // `Method#==` compares the class too (CRuby's `METHOD::klass`), which
+    // is the owner for `super_method`'s answer and the receiver's class
+    // for `bind`'s.
+    run_test_with_prelude(
+        r##"
+        b = B.new
+        e = E.new
+        sm = b.method(:m).super_method
+        [
+          sm == b.method(:m).super_method,
+          sm.eql?(b.method(:m).super_method),
+          sm == A.instance_method(:m).bind(b),
+          sm.hash == A.instance_method(:m).bind(b).hash,
+          sm.unbind == A.instance_method(:m),
+          sm.unbind.bind(b) == sm,
+          sm == sm.dup,
+          sm == sm.clone,
+          { sm => 1 }[b.method(:m).super_method],
+          e.method(:m).super_method == E.instance_method(:m).super_method.bind(e),
+          sm.owner, sm.receiver.equal?(b), sm.name,
+        ]
+        "##,
+        r##"
+        class A; def m; end; end
+        class B < A; def m; end; end
+        module P; def m; end; end
+        class E; prepend P; def m; end; end
+        "##,
+    );
+}
+
+#[test]
+fn super_method_of_an_alias_goes_by_the_original_name() {
+    // `super` in the body of an alias calls the original name's method,
+    // and that is the name of what `super_method` answers.
+    run_test_with_prelude(
+        r##"
+        [
+          B.instance_method(:k).super_method,
+          B.new.method(:k).super_method,
+          C.new.method(:k).super_method,
+        ].map { |m| [m.inspect.split(' ')[0, 2], m.name, m.original_name, m.owner] } +
+        [B.new.method(:k).super_method.call(1), B.new.k(1)]
+        "##,
+        r##"
+        class A; def m(x) = [:A, x]; def k(x) = :Ak; end
+        class B < A; def m(x) = [:B, x, super(x + 1)]; alias_method :k, :m; end
+        class C < B; end
+        "##,
+    );
+}

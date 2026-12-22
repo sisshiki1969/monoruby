@@ -85,6 +85,7 @@ fn method_eq(
     let b = other.as_method();
     if a.receiver() != b.receiver()
         || module_bound(&globals.store, self_val) != module_bound(&globals.store, other)
+        || method_klass(self_val) != method_klass(other)
     {
         return Ok(Value::bool(false));
     }
@@ -342,6 +343,31 @@ fn module_bound(store: &Store, method: Value) -> bool {
     owner.ty() == Some(ObjTy::MODULE) && owner.class() != REFINEMENT_CLASS
 }
 
+/// The class `method` belongs to, CRuby's `METHOD::klass`, which
+/// `Method#==` compares and `#inspect` names in front of the owner: the
+/// receiver's class, or the owner for a Method `#super_method` made.
+fn method_klass(method: Value) -> ClassId {
+    let inner = method.as_method();
+    if method.rvalue().method_is_super() {
+        inner.owner()
+    } else {
+        inner.receiver().class()
+    }
+}
+
+/// Whether `#inspect` names `method` by its owner alone, as it names an
+/// UnboundMethod: a module's method bound by `UnboundMethod#bind`, and a
+/// Method `#super_method` made, whose class is its owner (#2609). A
+/// singleton method is named by its receiver either way.
+fn named_by_owner(store: &Store, method: Value) -> bool {
+    module_bound(store, method)
+        || (method.rvalue().method_is_super()
+            && store[method.as_method().owner()]
+                .get_module()
+                .is_singleton()
+                .is_none())
+}
+
 /// CRuby `convert_umethod_to_method` bind check: the receiver must be
 /// `kind_of?` the module the method was defined in. A genuine `Module`
 /// owner (mixin) binds freely; a `Class`/singleton-class owner requires
@@ -487,9 +513,7 @@ fn inspect(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     let s = method_inspect_str(
         store,
         "Method",
-        // A module's method bound by `UnboundMethod#bind` is named by
-        // the module alone, as an UnboundMethod is.
-        (!module_bound(store, self_val)).then(|| method.receiver()),
+        (!named_by_owner(store, self_val)).then(|| method.receiver()),
         method.owner(),
         &name,
         method.func_id(),
@@ -740,10 +764,12 @@ fn super_method(
     let Some(name) = globals.store[method.func_id()].name() else {
         return Ok(Value::nil());
     };
-    let lookup = method.lookup_name(&globals.store);
+    // The super method is looked up by the name the method was defined
+    // under, and goes by that name: `super` in the body of an alias calls
+    // the original name's method, not the alias's.
     match resolve_super_entry(&globals.store, receiver.class(), name, method.func_id()) {
-        Some((func_id, owner, original)) => Ok(Value::new_method_named(
-            receiver, func_id, owner, lookup, original,
+        Some((func_id, owner, original)) => Ok(Value::new_method_super(
+            receiver, func_id, owner, name, original,
         )),
         None => Ok(Value::nil()),
     }
@@ -831,10 +857,9 @@ fn usuper_method(
     let Some(name) = globals.store[method.func_id()].name() else {
         return Ok(Value::nil());
     };
-    let lookup = method.lookup_name(&globals.store);
     match resolve_super_entry(&globals.store, klass, name, method.func_id()) {
         Some((func_id, sup_owner, original)) => Ok(Value::new_unbound_method_named(
-            func_id, sup_owner, lookup, original, klass,
+            func_id, sup_owner, name, original, klass,
         )),
         None => Ok(Value::nil()),
     }
