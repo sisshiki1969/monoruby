@@ -4400,7 +4400,14 @@ impl RStringInner {
         // receiver — see `emit_string_shl`.)
         if self.ty != ty {
             self.ty = ty;
-            self.cr.set(CodeRange::Unknown);
+            // No bytes are 7-bit in every encoding (`classify`), so an
+            // empty buffer made by `String.new(encoding: ..)` starts
+            // with a cached range instead of one no append can fold.
+            self.cr.set(if self.is_empty() {
+                CodeRange::SevenBit
+            } else {
+                CodeRange::Unknown
+            });
         }
     }
 
@@ -4629,20 +4636,31 @@ impl RStringInner {
             return Some(other.encoding());
         }
         if other_empty {
-            if other.encoding().is_ascii_compatible()
-                && matches!(self.code_range(), CodeRange::SevenBit)
-            {
-                return Some(self.encoding());
-            }
+            // N is `self`: its encoding wins on both arms of the rule
+            // above, so its content is not looked at.
             return Some(self.encoding());
         }
-        // Both non-empty: route through the encoding-only rule.
-        Encoding::compatible(
-            self.encoding(),
-            self.code_range(),
-            other.encoding(),
-            other.code_range(),
-        )
+        // Both non-empty: `Encoding::compatible`'s rule, asking for
+        // `other`'s code range first. A 7-bit `other` settles it for
+        // `self`'s encoding whatever `self` holds, as in CRuby's
+        // `rb_str_buf_append` / `rb_enc_cr_str_buf_cat`, which never
+        // scan the receiver for a 7-bit piece. `self` is the receiver
+        // of an append here, and its cached range may be gone before
+        // every append: a C extension's `rb_str_modify` drops it
+        // (StringIO#write calls that each time), as do `force_encoding`
+        // and `append_as_bytes`. Classifying it regardless made a run
+        // of appends of ASCII text in another encoding quadratic
+        // (#2622).
+        if !self.encoding().is_ascii_compatible() || !other.encoding().is_ascii_compatible() {
+            return None;
+        }
+        if matches!(other.code_range(), CodeRange::SevenBit) {
+            return Some(self.encoding());
+        }
+        if matches!(self.code_range(), CodeRange::SevenBit) {
+            return Some(other.encoding());
+        }
+        None
     }
 
     /// True if the `&str`-based pattern/transform machinery must go
@@ -5386,7 +5404,13 @@ impl RStringInner {
         // whole accumulated buffer (or an O(len) `size` on it). The
         // piece scan is amortized O(total appended bytes), and its
         // result is cached in the piece itself.
-        let new_cr = match (self.cr.get(), other.code_range()) {
+        // An empty receiver is 7-bit whatever its cache says.
+        let self_cr = if self.is_empty() {
+            CodeRange::SevenBit
+        } else {
+            self.cr.get()
+        };
+        let new_cr = match (self_cr, other.code_range()) {
             (CodeRange::SevenBit, CodeRange::SevenBit) => CodeRange::SevenBit,
             (CodeRange::SevenBit | CodeRange::Valid, CodeRange::SevenBit | CodeRange::Valid) => {
                 // compatible_encoding already verified the encodings are
@@ -9431,6 +9455,73 @@ mod encoding_tests {
         let mut e = RStringInner::from_str_scanned("x");
         e.extend_from_slice_merge_cr(b"");
         assert_eq!(e.cr.get(), CodeRange::SevenBit);
+    }
+
+    #[test]
+    fn compatible_encoding_leaves_the_receiver_unscanned_for_a_7bit_piece() {
+        // #2622: the receiver's range is unknown before every append
+        // when a C extension `rb_str_modify`s it first (StringIO#write).
+        // A 7-bit piece is settled without classifying the receiver.
+        let recv = RStringInner::from_encoding(b"abc\xE3\x81\x82", Encoding::UsAscii);
+        let piece = RStringInner::from_encoding(b"de", Encoding::UTF8);
+        assert_eq!(recv.compatible_encoding(&piece), Some(Encoding::UsAscii));
+        assert_eq!(recv.cr.get(), CodeRange::Unknown);
+        assert_eq!(piece.cr.get(), CodeRange::SevenBit);
+
+        // An empty piece: the receiver's encoding, nothing scanned.
+        let empty = RStringInner::from_encoding(b"", Encoding::UTF8);
+        assert_eq!(recv.compatible_encoding(&empty), Some(Encoding::UsAscii));
+        assert_eq!(recv.cr.get(), CodeRange::Unknown);
+
+        // `extend` keeps it that way from one append to the next.
+        let globals = Globals::new_test();
+        let mut buf = RStringInner::from_encoding(b"abc", Encoding::UsAscii);
+        for _ in 0..3 {
+            buf.cr.set(CodeRange::Unknown);
+            buf.extend(&piece, &globals.store).unwrap();
+            assert_eq!(buf.cr.get(), CodeRange::Unknown);
+            assert_eq!(buf.encoding(), Encoding::UsAscii);
+        }
+        assert_eq!(buf.as_bytes(), b"abcdedede");
+        assert_eq!(buf.code_range(), CodeRange::SevenBit);
+
+        // A piece that is not 7-bit still needs the receiver's range.
+        let wide = RStringInner::from_encoding("あ".as_bytes(), Encoding::UTF8);
+        let ascii = RStringInner::from_encoding(b"abc", Encoding::UsAscii);
+        assert_eq!(ascii.compatible_encoding(&wide), Some(Encoding::UTF8));
+        assert_eq!(ascii.cr.get(), CodeRange::SevenBit);
+        assert_eq!(recv.compatible_encoding(&wide), None);
+        assert_eq!(recv.cr.get(), CodeRange::Broken);
+    }
+
+    #[test]
+    fn compatible_encoding_agrees_with_the_encoding_rule() {
+        // Both sides non-empty: the same answer as `Encoding::compatible`
+        // on the two code ranges, for every pair of these.
+        let samples: &[(&[u8], Encoding)] = &[
+            (b"abc", Encoding::UTF8),
+            ("あ".as_bytes(), Encoding::UTF8),
+            (b"\xff", Encoding::UTF8),
+            (b"abc", Encoding::UsAscii),
+            (b"\xff", Encoding::UsAscii),
+            (b"abc", Encoding::Ascii8),
+            (b"\xff", Encoding::Ascii8),
+            (b"abc", Encoding::Sjis(0)),
+            (b"\x82\xa0", Encoding::Sjis(0)),
+            (b"a\x00", Encoding::Utf16Le),
+            (b"\x00\xd8", Encoding::Utf16Le),
+        ];
+        for &(a, a_enc) in samples {
+            for &(b, b_enc) in samples {
+                let lhs = RStringInner::from_encoding(a, a_enc);
+                let rhs = RStringInner::from_encoding(b, b_enc);
+                assert_eq!(
+                    lhs.compatible_encoding(&rhs),
+                    Encoding::compatible(a_enc, a_enc.classify(a), b_enc, b_enc.classify(b)),
+                    "{a:?} {a_enc:?} / {b:?} {b_enc:?}"
+                );
+            }
+        }
     }
 
     #[test]

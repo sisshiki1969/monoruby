@@ -264,8 +264,8 @@ impl Codegen {
     /// restricted to the payload-free `Encoding` discriminants 0..=6
     /// (Ascii8..Utf32Be), where one byte is the whole value — or whose
     /// mismatched pairing `Encoding.compatible?` resolves to the receiver's
-    /// encoding anyway (both ASCII-compatible, the piece cached SevenBit,
-    /// the receiver cached SevenBit/Valid — the erubi buffer shape) is
+    /// encoding anyway (both ASCII-compatible and the piece cached
+    /// SevenBit, whatever the receiver holds — the erubi buffer shape) is
     /// byte-copied straight into the receiver's spare capacity, and the
     /// cached code range is folded exactly as `RStringInner::extend` does
     /// (SevenBit+SevenBit keeps SevenBit, both ∈ {SevenBit, Valid} →
@@ -397,12 +397,13 @@ impl Codegen {
                 // counts as an equal encoding (#1562). Equal encodings
                 // pass outright; a *mismatched* pair still appends in
                 // place when both are ASCII-compatible (0..=2:
-                // Ascii8/Utf8/UsAscii), the
-                // piece is cached SevenBit, and the receiver is cached
-                // SevenBit or Valid — `Encoding.compatible?` then answers
-                // the receiver's encoding (rule 1 when the receiver is
-                // 7-bit, rule 2 when only the piece is), so the tag stays
-                // put and the fold below is unchanged. Everything else —
+                // Ascii8/Utf8/UsAscii) and the piece is cached SevenBit
+                // — `Encoding.compatible?` then answers the receiver's
+                // encoding whatever the receiver holds (rule 1 when it
+                // is 7-bit too, rule 2 when only the piece is), so the
+                // tag stays put, the receiver's own range is not asked
+                // for (it may be uncached: #2622) and the fold below is
+                // unchanged. Everything else —
                 // including a piece whose cr is merely *uncached* — falls
                 // back; the helper classifies and caches the piece's cr,
                 // so a repeated piece inlines from its second append on.
@@ -441,10 +442,6 @@ impl Codegen {
                 jgt  fallback;
                 cmpb [rsi + (crate::rvalue::STRING_CR_OFFSET)], (CodeRange::SevenBit as u64);
                 jne  fallback;
-                movzxb rdx, [rdi + (crate::rvalue::STRING_CR_OFFSET)];
-                subq rdx, 1;    // SevenBit→0, Valid→1; Unknown wraps, Broken→2
-                cmpq rdx, 1;
-                ja   fallback;
             retry:
                 movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
                 // shared (copy-on-write) receiver: detach out of line, retry

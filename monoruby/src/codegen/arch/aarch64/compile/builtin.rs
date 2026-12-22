@@ -231,8 +231,8 @@ impl Codegen {
     /// byte with the high bit set only into ASCII-8BIT. String: a heap
     /// String argument whose (payload-free) encoding equals the receiver's
     /// — or resolves to it under `Encoding.compatible?` (both
-    /// ASCII-compatible, the piece cached SevenBit, the receiver cached
-    /// SevenBit/Valid) — is byte-copied into spare capacity, with the
+    /// ASCII-compatible and the piece cached SevenBit, whatever the
+    /// receiver holds) — is byte-copied into spare capacity, with the
     /// code-range fold of
     /// `RStringInner::extend`; a shared receiver is detached in place by
     /// `detach` = `str_detach(recv)` and the append retried. Everything
@@ -394,11 +394,12 @@ impl Codegen {
             // carries a payload byte, checked below; the rest are one
             // byte whole. Equal encodings pass outright; a *mismatched*
             // pair still appends in place when both are ASCII-compatible
-            // (0..=2: Ascii8/Utf8/UsAscii), the piece is cached SevenBit,
-            // and the receiver is cached SevenBit or Valid —
-            // `Encoding.compatible?` then answers the receiver's encoding
-            // (rule 1 when the receiver is 7-bit, rule 2 when only the
-            // piece is), so the tag stays put and the fold below is
+            // (0..=2: Ascii8/Utf8/UsAscii) and the piece is cached
+            // SevenBit — `Encoding.compatible?` then answers the
+            // receiver's encoding whatever the receiver holds (rule 1
+            // when it is 7-bit too, rule 2 when only the piece is), so
+            // the tag stays put, the receiver's own range is not asked
+            // for (it may be uncached: #2622) and the fold below is
             // unchanged. Everything else — including a piece whose cr is
             // merely *uncached* — falls back; the helper classifies and
             // caches the piece's cr, so a repeated piece inlines from its
@@ -458,12 +459,6 @@ impl Codegen {
                 cmp x9, #(crate::rvalue::CodeRange::SevenBit as u32);
             );
             self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
-            monoasm_arm64!(&mut self.jit,
-                ldrb w9, [x4, #(crate::rvalue::STRING_CR_OFFSET as u32)];
-                sub x9, x9, #(1);   // SevenBit->0, Valid->1; Unknown wraps, Broken->2
-                cmp x9, #(1);
-            );
-            self.jit.bcond_label(monoasm::Cond::Hi, &fallback);
             self.jit.bind_label(retry.clone());
             monoasm_arm64!(&mut self.jit,
                 ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)]; // capa / shared tag

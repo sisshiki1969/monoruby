@@ -308,6 +308,7 @@ mod string_line_split_streaming;
 mod string_literal_inline;
 mod string_search_fast_path;
 mod string_utf8_char_offset;
+mod stringio_write_encoding;
 mod strscan;
 mod super_called_name;
 mod super_same_name_alias;
