@@ -48,7 +48,7 @@ pub(crate) use string::{
     euc_jp_variant_index, eucjp_char_width, eucjp_precise_len, eucjp_to_cp5022x_from,
     eucjp_to_stateless_iso2022jp, iso2022jp_to_stateless_from, mac_clusters, mac_to_utf8,
     inspects_natively, may_be_native_mbc, mbc_walker, named_byte_const_name, named_byte_index, precise_mbclen, scrub_mbc,
-    sjis_char_width, sjis_const_name, sjis_precise_len, stateless_iso2022jp_to_eucjp,
+    sjis_const_name, sjis_precise_len, stateless_iso2022jp_to_eucjp,
     stateless_iso2022jp_transcode_len, stateless_to_iso2022jp_from, unicode_unit_at,
     unicode_unit_codepoint, unicode_unit_encode, unicode_unit_precise_len, utf8_const_name,
     utf8_to_cesu8, utf8_to_mac, walk_mbc, walk_mbc_with,

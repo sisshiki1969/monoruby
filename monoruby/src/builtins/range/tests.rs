@@ -795,3 +795,80 @@ fn to_s_keeps_begin_string_across_end_to_s() {
             "##,
     );
 }
+
+/// `Range#size` counts from an Integer begin up to any Numeric end —
+/// a Float in C doubles, anything else with its own arithmetic — and
+/// answers `nil` rather than raising for an end that is no number
+/// (#2606).
+#[test]
+fn size_with_a_non_integer_end() {
+    run_test(
+        r##"
+        big = 2**70
+        [
+          (1..3.5), (1...3.0), (1...3.5), (5..3.0), (5...5.0), (5..5.0),
+          (0..0.3), (0...0.3), (-3..-0.5), (-3...-1.0),
+          (1..Float::INFINITY), (1...Float::INFINITY), (1..-Float::INFINITY),
+          (big..big + 2.5), (1..big.to_f), (1...big.to_f), (big..1.0), (-big..0.5),
+          (1..3.0000000000000004), (1...3.0000000000000004),
+          (0..9007199254740992.0), (0...9007199254740992.0),
+          (1..3r), (1...3r), (1...(7/2r)), (1..(7/2r)), (5..3r), (big..big + 5/2r),
+          (1..10), (10..1), (1...1), (big..big), (-big..big), (1..), (big..),
+        ].map { |r| [r.size, r.each.size] }
+        "##,
+    );
+    run_test(
+        r##"
+        class SizeNum < Numeric
+          def initialize(v); @v = v; end
+          attr_reader :v
+          def <=>(o); @v <=> (o.is_a?(SizeNum) ? o.v : o); end
+          def coerce(o); [SizeNum.new(o), self]; end
+          def -(o); SizeNum.new(@v - (o.is_a?(SizeNum) ? o.v : o)); end
+          def +(o); SizeNum.new(@v + (o.is_a?(SizeNum) ? o.v : o)); end
+          def div(o); @v.div(o.is_a?(SizeNum) ? o.v : o); end
+        end
+        class SizeCmp
+          include Comparable
+          def <=>(o); 0; end
+          def coerce(o); [o, 1]; end
+        end
+        [(1..SizeNum.new(4)).size, (1...SizeNum.new(4)).size, (5..SizeNum.new(4)).size,
+         (1..SizeCmp.new).size, (1...SizeCmp.new).size, ("a".."c").size, ("a"..).size]
+        "##,
+    );
+    run_tests(&[
+        r#"((10**400..Float::INFINITY).size rescue [$!.class, $!.message])"#,
+        r#"((10**400..Float::INFINITY).step(1).size rescue [$!.class, $!.message])"#,
+        r#"((1.0..2).size rescue [$!.class, $!.message])"#,
+        r#"((1r..3.5).size rescue [$!.class, $!.message])"#,
+        r#"((..1.5).size rescue [$!.class, $!.message])"#,
+        r#"((nil..nil).size rescue [$!.class, $!.message])"#,
+        r#"((Time.at(0)..).size rescue [$!.class, $!.message])"#,
+    ]);
+}
+
+/// `Range#to_a` / `#entries` are Enumerable's after the endless check:
+/// a subclass whose `each` yields several values at once gets them
+/// packed into an Array (#2606).
+#[test]
+fn to_a_packs_the_values_of_a_subclass_each() {
+    run_test(
+        r##"
+        class ToAMulti < Range
+          def each; yield 1; yield 2, 3; yield; yield [4]; yield nil; end
+        end
+        class ToAPlain < Range; end
+        [
+          ToAMulti.new(1, 5).to_a, ToAMulti.new(1, 5).entries,
+          (ToAMulti.new(1, nil).to_a rescue [$!.class, $!.message]),
+          (ToAMulti.new(1, nil).entries rescue [$!.class, $!.message]),
+          ToAPlain.new(1, 5).to_a, ToAPlain.new("a", "e", true).entries,
+          (1..5).to_a, (1...5).entries, (:a..:c).to_a,
+          ((1..).to_a rescue [$!.class, $!.message]),
+          ((1.0..2).to_a rescue [$!.class, $!.message]),
+          ((1..3).to_a(1) rescue [$!.class, $!.message]),
+        ]
+        "##,
+    );
+}

@@ -54,6 +54,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(RANGE_CLASS, "__builtin_map", map, 0);
     globals.define_builtin_func(RANGE_CLASS, "__builtin_flat_map", flat_map, 0);
     globals.define_builtin(RANGE_CLASS, builtin("entries", toa, 0).aliases(&["to_a"]));
+    // The Float half of `Range#size` (builtins/range.rb).
+    globals.define_builtin(
+        RANGE_CLASS,
+        builtin("__float_size", float_size, 0).private(),
+    );
     globals.define_builtin_func(RANGE_CLASS, "min", min, 0);
     globals.define_builtin_func(RANGE_CLASS, "max", max, 0);
     // Fast paths kept reachable from the Ruby-level min/max overrides
@@ -843,6 +848,22 @@ fn toa(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
     } else {
         Err(MonorubyErr::runtimeerr("not supported"))
     }
+}
+
+///
+/// ### Range#__float_size
+///
+/// - __float_size -> Integer | Float
+///
+/// `Range#size` of a Range with a Float at one end: CRuby's
+/// `ruby_float_step_size` of the two ends and a step of 1, as an Integer,
+/// or `Infinity` for an infinite end.
+#[monoruby_builtin]
+fn float_size(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    let self_ = lfp.self_val();
+    let range = self_.as_range();
+    let (start, end, excl) = (range.start(), range.end(), range.exclude_end());
+    arithmetic_sequence::float_interval_size(vm, globals, start, end, excl)
 }
 
 ///

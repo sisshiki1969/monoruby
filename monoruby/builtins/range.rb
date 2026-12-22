@@ -1128,8 +1128,15 @@ class Range
   # Symbol ranges, Float ranges, beginless) get routed through `each`,
   # producing the proper TypeError / RangeError instead of the bare
   # "not supported" runtime error.
+  #
+  # A subclass may have an `each` of its own that yields several values
+  # at once; those go to `Enumerable#to_a`, which packs them into an
+  # Array as CRuby's (`range_to_a` is that `super` after the endless
+  # check). `Range#each` itself yields one value at a time, so the walk
+  # below needs no rest parameter (3.5x the cost per element).
   def to_a
     raise RangeError, "cannot convert endless range to an array" if self.end.nil?
+    return super unless instance_of?(::Range)
     res = []
     each { |x| res << x }
     res
@@ -1168,39 +1175,34 @@ class Range
     end
   end
 
-  # Ruby 3.4 semantics: only Integer-bounded ranges (and Integer..±Infinity)
-  # are iterable; anything else either raises TypeError or returns nil.
+  # CRuby's `range_size`: an Integer begin with any Numeric end is
+  # counted (`ruby_num_interval_step_size(b, e, 1, excl)`), an Integer
+  # begin with no end is infinite; anything else is `nil` when the begin
+  # can be iterated from (it has `succ`), and a TypeError when it cannot.
   def size
     b = self.begin
     e = self.end
-    excl = self.exclude_end?
-
-    raise TypeError, "can't iterate from NilClass" if b.nil?
-    raise TypeError, "can't iterate from Float" if b.is_a?(Float)
-
-    if e.nil?
-      return Float::INFINITY if b.is_a?(Integer)
-      return nil if b.respond_to?(:succ)
-      raise TypeError, "can't iterate from #{b.class}"
-    end
 
     if b.is_a?(Integer)
       if e.is_a?(Integer)
         diff = e - b
         return 0 if diff < 0
-        return excl ? diff : diff + 1
+        return exclude_end? ? diff : diff + 1
       end
-      if e.is_a?(Float)
-        if e.infinite?
-          return e > 0 ? Float::INFINITY : 0
-        end
-        raise TypeError, "can't iterate from Float"
+      # A Float end: counted in C doubles, as `(1..3.5).step(1)` is.
+      return __float_size if e.is_a?(Float)
+      if e.is_a?(Numeric)
+        # Any other Numeric (a Rational, a user's class): its own
+        # arithmetic.
+        return 0 if b > e
+        n = (e - b).div(1)
+        n += 1 if !exclude_end? || e > b + n * 1
+        return n
       end
-      return nil if e.respond_to?(:succ)
-      raise TypeError, "can't iterate from #{e.class}"
+      return Float::INFINITY if e.nil?
     end
 
-    return nil if b.respond_to?(:succ)
-    raise TypeError, "can't iterate from #{b.class}"
+    raise TypeError, "can't iterate from #{b.class}" unless b.respond_to?(:succ)
+    nil
   end
 end
