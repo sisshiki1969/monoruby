@@ -354,6 +354,16 @@ pub(crate) fn count_regexp_heap() {
     });
 }
 
+/// Count `delta` bytes (negative: given back) of memory that does not
+/// come from the global allocator but is held by objects only a
+/// collection frees, so that it weighs on the malloc-driven GC trigger:
+/// the stack of a fiber (`rvalue::fiber::stack`).
+pub(crate) fn count_external_memory(delta: isize) {
+    if let Some(total) = malloc_account(delta) {
+        request_gc_if_malloc_over(total);
+    }
+}
+
 #[cold]
 fn flush_malloc_delta(v: isize) -> Option<usize> {
     let _ = MALLOC_FLUSHED.try_with(|f| f.set(f.get() + v));
@@ -2052,6 +2062,8 @@ impl<T: GCBox> Allocator<T> {
         let _phase = crate::prof::phase(crate::prof::Phase::Gc);
         #[cfg(feature = "prof")]
         let prof_start = std::time::Instant::now();
+        // The fiber stacks that sat in the pool since the last collection.
+        crate::value::release_idle_fiber_stacks();
         // A pending `GC.start` request forces a Major collection.
         let kind = if GC_FORCE_MAJOR.with(|f| f.replace(false)) || all_major_forced() {
             GcKind::Major
