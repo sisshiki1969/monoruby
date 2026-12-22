@@ -386,6 +386,23 @@ impl Executor {
             // The debug gem's instruction sequences, which its debug.so
             // provides only on CRuby (`monoruby_hooks/debug_session.rb`).
             ("/debug/session.rb", "monoruby_hooks/debug_session.rb"),
+            // `gem install` takes a gem's source variant over the one
+            // precompiled for CRuby (`monoruby_hooks/rubygems_resolver.rb`),
+            // and so does Bundler among the variants a lockfile holds
+            // (`monoruby_hooks/bundler_match_platform.rb`,
+            // `monoruby_hooks/bundler_definition.rb`).
+            (
+                "/rubygems/resolver.rb",
+                "monoruby_hooks/rubygems_resolver.rb",
+            ),
+            (
+                "/bundler/match_platform.rb",
+                "monoruby_hooks/bundler_match_platform.rb",
+            ),
+            (
+                "/bundler/definition.rb",
+                "monoruby_hooks/bundler_definition.rb",
+            ),
         ];
         for (suffix, feature) in LOAD_HOOKS {
             if path.to_str().is_some_and(|p| p.ends_with(suffix)) {

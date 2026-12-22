@@ -25,6 +25,8 @@
 #      home of monoruby's own, and tests/capi/gems/<gem>.rb is run there
 #      and on the host CRuby. A gem whose `.gem` is not in the host's
 #      cache is skipped (`gem install <gem>` puts it there).
+#   4. racc's C runtime, which monoruby does not use by default, is still
+#      what a program that sets `Racc_No_Extensions = false` gets.
 #
 # Usage:
 #   bin/test-gems                         # target/debug/monoruby (built if missing), `ruby` on PATH
@@ -247,6 +249,25 @@ real_gem() {
     || { echo "$name $version: output differs between CRuby (-) and monoruby (+)" >&2; return 1; }
 }
 
+# --- 4. racc's C runtime, for a program that asks for it ---------------------
+
+# monoruby's default is racc's Ruby runtime (stdlib/racc/cparse.rb raises
+# the LoadError racc/parser.rb falls back on; tests/racc_runtime.rs). A
+# program that sets `Racc_No_Extensions = false` gets the gem's extension,
+# which for the host's racc means the rebuild of check 2. Returns 2 to skip.
+check_racc_extension() {
+  local dir="$WORK/racc" user_home="$WORK/racc/user_home"
+  "$CRUBY" -e 'require "racc/cparse"' 2> /dev/null \
+    || { echo "the host CRuby has no racc with its extension" >&2; return 2; }
+  rm -rf "$dir"
+  mkdir -p "$user_home"
+  (cd "$dir" && logged "$dir/out" "$user_home" clean_env HOME="$user_home" "$MONORUBY" -e '
+    Racc_No_Extensions = false
+    require "racc/parser"
+    print Racc::Parser::Racc_Runtime_Type') || return 1
+  [ "$(cat "$dir/out")" = c ] || { echo "expected the C runtime, got: $(cat "$dir/out")" >&2; return 1; }
+}
+
 # --- driver -----------------------------------------------------------------
 
 # check <label> <function> [args...]: runs the check, records the result.
@@ -299,6 +320,7 @@ check "strptime" real_gem strptime
 check "yajl-ruby" real_gem yajl-ruby
 check "json (newest cached)" real_gem json
 check "json 2.18.0" real_gem json 2.18.0
+check "racc: Racc_No_Extensions = false loads the gem's extension" check_racc_extension
 
 echo
 echo "passed: ${#PASSED[@]}, failed: ${#FAILED[@]}, skipped: ${#SKIPPED[@]}"

@@ -1,0 +1,28 @@
+# frozen_string_literal: true
+
+# Loaded by monoruby right after Bundler's `bundler/match_platform.rb`
+# (`Executor::run_load_hooks`).
+#
+# Bundler takes a gem's source variant over the variants precompiled for
+# CRuby (`Gem::Platform.monoruby_source_first`,
+# `rubygems/defaults/operating_system.rb`, has the reasons). A lockfile
+# resolved for the `ruby` platform and the local one holds every variant
+# of such a gem, and the resolver is left alone, so monoruby writes the
+# lockfile CRuby writes. The choice among the locked variants is
+# `select_best_local_platform_match`, which answers them best first: the
+# first that is not missing is the one installed (`bundle install`) or
+# activated (`Bundler.setup`). Putting the source variant first makes it
+# that one, and where it is not installed — a bundle the host CRuby
+# installed — the platform-specific variant still is.
+module Bundler
+  module MatchPlatform
+    module MonorubySourceFirst
+      def select_best_local_platform_match(specs, force_ruby: false)
+        matching = super
+        return matching if force_ruby
+        Gem::Platform.monoruby_source_first(matching)
+      end
+    end
+    singleton_class.prepend MonorubySourceFirst
+  end
+end

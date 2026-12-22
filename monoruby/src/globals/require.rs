@@ -568,6 +568,13 @@ impl Globals {
         cand: &std::path::Path,
         entries: &[PathBuf],
     ) -> Option<PathBuf> {
+        // A stand-in that is there because the extension is the slower
+        // choice on monoruby, not because it could not be loaded, stays
+        // the answer whichever Ruby the extension was built for
+        // (`stdlib/racc/cparse.rb`).
+        if cand == std::path::Path::new("racc/cparse.rb") {
+            return None;
+        }
         if let Some(ext) = self.built_extension_on_load_path(cand, entries) {
             // The gem's own Ruby half next to the extension, when the
             // request was for the `.rb` form: strscan's `lib/strscan.rb`

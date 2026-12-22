@@ -120,6 +120,129 @@ module Gem
     own_index && own_index < index ? own_index : index
   end
 
+  # A gem that carries a C extension is often published several times
+  # per version: the source (`ruby` platform), whose extension is compiled
+  # at install time, and one variant per platform with the extension
+  # already compiled — for CRuby, against CRuby's ABI. `Gem.platforms`
+  # here is CRuby's (`ruby` and the local platform: the host's gems are
+  # read with it), so rubygems and Bundler would take the precompiled
+  # variant as the better match, and monoruby cannot load its `.so`: the
+  # extension has to be built against monoruby's C API layer, from the
+  # source variant. So on monoruby the source variant wins over such a
+  # variant of the same version wherever both are on offer (#2584).
+  #
+  # It is a preference among what is on offer and not
+  # `Gem.platforms = ["ruby"]` (TruffleRuby's setting): that would hide
+  # every platform-specific gem the host has installed, the usable ones
+  # among them. A variant with no source sibling is still chosen, and so
+  # is one that carries an executable or a library independent of the
+  # Ruby that loads it (thruster, tailwindcss-ruby, sass-embedded,
+  # libv8-node, ...), whose source variant is an empty shell or a build
+  # from scratch.
+  class Platform
+    ##
+    # The gems whose precompiled variant stays the one to take: monoruby
+    # loads its own stand-in in place of the gem's extension (`gem/ffi_c.rb`,
+    # `gem/nokogiri/`, `gem/prism/`, `gem/sqlite3/`), so the precompiled
+    # `.so` is never opened and nothing needs compiling.
+    # `MONORUBY_BINARY_GEMS` (names separated by commas or spaces) adds
+    # to it.
+    REUSE_AS_BINARY_ON_MONORUBY = (
+      %w[ffi nokogiri prism sqlite3] +
+      ENV["MONORUBY_BINARY_GEMS"].to_s.split(/[\s,]+/).reject(&:empty?)
+    ).uniq.freeze
+
+    ##
+    # Whether +spec+ declares an upper bound on the Ruby version. That is
+    # what tells a variant with extensions compiled for CRuby from one
+    # that only wraps a binary: an extension is compiled once per CRuby
+    # ABI, so the tools that package them (rake-compiler, rb-sys) restrict
+    # the gem to the versions it carries (`>= 3.2, < 4.1.dev`), and a
+    # binary wrapper has no reason to.
+    def self.monoruby_bound_to_cruby_abi?(spec) # :nodoc:
+      # Bundler's locked spec holds the real one; an installed gem's stub
+      # does not carry the requirement, its full specification does.
+      spec = spec.materialization || spec if spec.respond_to?(:materialization)
+      spec = spec.to_spec if !spec.respond_to?(:required_ruby_version) && spec.respond_to?(:to_spec)
+      return false unless spec.respond_to?(:required_ruby_version)
+      requirement = spec.required_ruby_version
+      return false unless requirement.respond_to?(:requirements)
+      requirement.requirements.any? { |op, _| op == "<" || op == "<=" || op == "~>" || op == "=" }
+    end
+
+    ##
+    # Whether +spec+ (anything with `name`, `platform` and
+    # `required_ruby_version`) is a platform-specific variant that gives
+    # way to its source sibling.
+    def self.monoruby_yields_to_source?(spec) # :nodoc:
+      platform = spec.platform
+      return false if platform.nil? || platform == Gem::Platform::RUBY
+      return false if REUSE_AS_BINARY_ON_MONORUBY.include?(spec.name)
+      # A `.gem` file named on the command line is what was asked for.
+      return false if spec.respond_to?(:source) && Gem::Source::SpecificFile === spec.source
+      monoruby_bound_to_cruby_abi?(spec)
+    end
+
+    ##
+    # +specs+ without the precompiled variants whose source variant (same
+    # name, same version) is in +specs+ too.
+    def self.monoruby_prefer_source(specs) # :nodoc:
+      sources = nil
+      specs.each do |spec|
+        platform = spec.platform
+        next unless platform.nil? || platform == Gem::Platform::RUBY
+        (sources ||= {})[[spec.name, spec.version]] = true
+      end
+      return specs unless sources
+      specs.reject do |spec|
+        sources[[spec.name, spec.version]] && monoruby_yields_to_source?(spec)
+      end
+    end
+
+    ##
+    # +specs+ (variants of one gem version, best platform match first)
+    # with the precompiled variants moved behind the source variant.
+    def self.monoruby_source_first(specs) # :nodoc:
+      return specs if specs.size < 2
+      sources, others = specs.partition do |spec|
+        platform = spec.platform
+        platform.nil? || platform == Gem::Platform::RUBY
+      end
+      return specs if sources.empty? || others.empty?
+      yielding, staying = others.partition { |spec| monoruby_yields_to_source?(spec) }
+      return specs if yielding.empty?
+      staying + sources + yielding
+    end
+  end
+
+  class << Specification
+    alias_method :__monoruby_rubygems_resort!, :_resort!
+
+    ##
+    # The order installed gems are tried in: among the variants of one
+    # version rubygems puts the platform-specific ones first. With the
+    # source variant installed in monoruby's gem home and the precompiled
+    # one in the host's, that would activate the one monoruby cannot
+    # load, so the source variant moves ahead of it here too.
+    def _resort!(specs) # :nodoc:
+      __monoruby_rubygems_resort!(specs)
+      first = 0
+      while first < specs.size
+        head = specs[first]
+        last = first + 1
+        last += 1 while last < specs.size && specs[last].name == head.name &&
+                        specs[last].version == head.version
+        if last - first > 1
+          run = specs[first...last]
+          ordered = Gem::Platform.monoruby_source_first(run)
+          specs[first...last] = ordered unless ordered.equal?(run)
+        end
+        first = last
+      end
+      specs
+    end
+  end
+
   ##
   # `--user-install` is kept apart from CRuby's user gems for the same
   # reason: `monoruby` in place of the engine name (`ruby`).
