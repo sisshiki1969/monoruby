@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f9448527.js";
+            window.path_to_searchindex_js = "searchindex-cb619bf3.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6334,7 +6334,22 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 <ul>
 <li>バッファの末尾 1 ワードに wrapper の <code>Value</code> を置く(LFP_OUTER の 1 つ上)。
 <code>Lfp::mark</code> はそれを辿って wrapper をマークし、wrapper の <code>mark</code> が
-フレームの中身(<code>mark_contents</code>)をマークする。</li>
+フレームの中身(<code>mark_captured</code>)をマークする。</li>
+<li>wrapper がマークするレジスタは <code>self</code>・引数・ローカル変数だけで、式の
+一時レジスタは含めない(#2696)。一時レジスタは起動(activation)のもので、
+フレームを作った Proc / ブロック / Binding からは読めない。一方で最後に
+使った式の値を持ち続けるので、wrapper がマークすると
+<code>register(Object.new, proc { })</code> の <code>Object.new</code> が Proc の寿命だけ
+生き続ける。境界は <code>Meta::temp_start</code>(バイトコード生成時に
+<code>1 + local_num</code> を記録。0 は不明=全レジスタをローカル扱い。ネイティブ
+関数と、ローカルが 254 個を超える本体)。</li>
+<li>起動がまだ実行中の退避フレームは一時レジスタも必要(退避後はインタプリタが
+ヒープ側のコピーで走る)。これは <code>Executor::mark</code> の制御フレーム走査が
+<code>Lfp::mark_running</code> で wrapper に加えて一時レジスタを直接マークする。
+スレッド・ファイバーの中断中のフレームも、それぞれの <code>Executor</code> の
+制御フレーム走査で同じく拾われる。実行中フレームの一時レジスタは
+<code>reg_num</code> まですべてマークするので、戻った呼び出しの引数はレジスタが
+再利用されるまで残る(#2715)。</li>
 <li>フレームに到達できなくなれば、スイープが wrapper の <code>release()</code> でバッファを解放する。</li>
 </ul>
 <hr>
