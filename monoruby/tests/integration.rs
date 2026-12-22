@@ -56,6 +56,7 @@ mod capture_callee_no_abort;
 mod capture_in_compiled_frame;
 mod capture_ret;
 mod capture_through_helper;
+mod captured_frame_temps;
 mod case;
 mod case_mapping;
 mod cesu8;

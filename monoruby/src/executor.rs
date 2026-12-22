@@ -694,8 +694,11 @@ impl alloc::GC<RValue> for Executor {
     fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
         self.temp_stack.iter().for_each(|v| v.mark(alloc));
         let mut cfp = self.cfp;
+        // Every frame on the chain is a running activation: a captured
+        // (heap) one needs its temporaries marked too, which its wrapper
+        // leaves out (`Lfp::mark_running`).
         while let Some(inner_cfp) = cfp {
-            inner_cfp.lfp().mark(alloc);
+            inner_cfp.lfp().mark_running(alloc);
             cfp = inner_cfp.prev();
         }
         // `instance_eval` / `instance_exec` install a
