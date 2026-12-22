@@ -124,6 +124,7 @@ mod fiber_scheduler_close;
 mod fiber_scheduler_io;
 mod fiddle_int64;
 mod fiddle_virtual_library;
+mod finalizers;
 mod fixpoint_chain;
 mod flip_flop;
 mod float_across_block_call;

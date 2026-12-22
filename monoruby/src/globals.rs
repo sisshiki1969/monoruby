@@ -8,6 +8,7 @@ use super::*;
 
 mod dump;
 mod error;
+mod finalizer;
 mod gvar;
 pub(crate) mod method;
 pub(crate) mod prng;
@@ -15,6 +16,7 @@ mod require;
 mod store;
 #[cfg(any(feature = "deopt", feature = "profile"))]
 pub(crate) use dump::log_deoptimize;
+pub(crate) use finalizer::FinalizerTable;
 pub(crate) use method::{BuiltinSig, builtin, builtin_sig};
 pub use error::*;
 
@@ -710,21 +712,11 @@ pub struct Globals {
     /// termination. Held here as GC roots: they are reachable only from
     /// this table yet must survive until the program exits.
     pub(crate) at_exit_handlers: Vec<Value>,
-    /// `ObjectSpace.define_finalizer` finalizers: `(object identity,
-    /// callable)`. Keyed by the raw `Value` bits of the object (its
-    /// `object_id`); the callable is invoked with that id at program
-    /// termination. The callables are GC roots (see `mark`). monoruby
-    /// runs finalizers only at exit, never asynchronously at GC time,
-    /// which the spec explicitly permits.
-    ///
-    /// The object itself is held (and marked) too: `object_id` is the
-    /// object's address, so a finalized object's id would be handed to
-    /// another object once its cell is reused — Tempfile's
-    /// `FinalizerManager` keys its open files by `object_id`, and a
-    /// recycled id made it `close` a `nil`. Keeping the object alive until
-    /// its finalizer runs (or is undefined) keeps its id unique, and
-    /// changes nothing observable: monoruby runs finalizers at exit only.
-    pub(crate) finalizers: Vec<(Value, Value)>,
+    /// The `ObjectSpace.define_finalizer` finalizers, by object; run at
+    /// program termination, each with its object's id. The objects and
+    /// the callables are GC roots (see [`FinalizerTable`] for why the
+    /// objects are held too).
+    pub(crate) finalizers: FinalizerTable,
     /// The program-argument array: the single object behind the `ARGV`
     /// constant, `$*`, and the file-name queue that `ARGF` and
     /// `Kernel#gets` consume. CRuby keeps it in a C global (`rb_argv`)
@@ -1055,10 +1047,7 @@ impl alloc::GC<RValue> for Globals {
         if let Some(v) = &self.exit_trap_handler {
             v.mark(alloc);
         }
-        for (obj, v) in &self.finalizers {
-            obj.mark(alloc);
-            v.mark(alloc);
-        }
+        self.finalizers.mark(alloc);
     }
 }
 
@@ -1342,7 +1331,7 @@ impl Globals {
             enum_block_arity: Vec::new(),
             exit_trap_handler: None,
             at_exit_handlers: Vec::new(),
-            finalizers: Vec::new(),
+            finalizers: Default::default(),
             argv: Value::array_empty(),
             argf: None,
             argf_gets: None,
