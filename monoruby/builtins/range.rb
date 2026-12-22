@@ -433,6 +433,98 @@ class Range
     res
   end
 
+  # `range_first` / `range_last`. Without an argument they answer an
+  # endpoint, which the JIT reads in place; `first(n)` is native
+  # (`__first`), and `last(n)` is `rb_int_range_last` for a Range of
+  # Integers (a beginless one included) whose `each` is Range's own, and
+  # the last of `to_a` for any other.
+  def first(n = (no_n = true; nil))
+    b = self.begin
+    raise RangeError, "cannot get the first element of beginless range" if b.nil?
+    return b if no_n
+    __first(n)
+  end
+
+  def last(n = (no_n = true; nil))
+    e = self.end
+    raise RangeError, "cannot get the last element of endless range" if e.nil?
+    return e if no_n
+    __last_n(n)
+  end
+
+  private def __last_n(n)
+    b = self.begin
+    e = self.end
+    unless e.is_a?(::Integer) && (b.nil? || b.is_a?(::Integer)) && instance_of?(::Range)
+      return to_a.last(n)
+    end
+    len = nil
+    if b.nil?
+      e -= 1 if exclude_end?
+    else
+      len = e - b
+      if exclude_end?
+        e -= 1
+      else
+        len += 1
+      end
+      return [] if len <= 0
+    end
+    n = __num2long(n)
+    raise ArgumentError, "negative array size" if n < 0
+    n = len if !len.nil? && n > len
+    raise ArgumentError, "array size too big" if n > 0x0fff_ffff_ffff_ffff
+    __array_capa_check(n) if n > 0x0fff_ffff
+    res = []
+    x = e - n
+    while n > 0
+      x += 1
+      res << x
+      n -= 1
+    end
+    res
+  end
+
+  # `range_count`: Range answers by itself only without an argument and a
+  # block, Infinity for a beginless or endless Range and `range_size` for
+  # one that starts at an Integer; the rest is Enumerable#count. (The
+  # size of an Integer..Float or Integer..Rational Range is left to that
+  # walk, which counts to the same number, unless the end is an
+  # infinity.) With a block
+  # that walks `each`, which is what is done here for a plain Range, so
+  # that the JIT compiles both blocks into one loop.
+  def count(item = (no_item = true; nil))
+    return super(item) unless no_item
+    if block_given?
+      return super() unless instance_of?(::Range)
+      n = 0
+      each { |x| n += 1 if yield(x) }
+      return n
+    end
+    b = self.begin
+    e = self.end
+    return ::Float::INFINITY if b.nil? || e.nil?
+    if b.is_a?(::Integer)
+      if e.is_a?(::Integer)
+        n = e - b
+        return 0 if n < 0
+        return exclude_end? ? n : n + 1
+      elsif e.is_a?(::Float) && e.infinite?
+        return e > 0 ? e : 0
+      end
+    end
+    super()
+  end
+
+  # Enumerable's in CRuby. The block form of a plain Range is here for
+  # the same reason as `count`'s.
+  def all?(pattern = (no_pattern = true; nil))
+    return super(pattern) unless no_pattern
+    return super() unless block_given? && instance_of?(::Range)
+    each { |x| return false unless yield(x) }
+    true
+  end
+
   def overlap?(other)
     unless other.is_a?(Range)
       raise TypeError, "wrong argument type #{other.class} (expected Range)"

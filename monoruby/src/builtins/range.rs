@@ -24,12 +24,13 @@ pub(super) fn init(globals: &mut Globals) {
         RANGE_CLASS,
         builtin("begin", begin, 0).inline(inline_gen2!(range_begin)),
     );
-    globals.define_builtin(RANGE_CLASS, builtin_sig("first", FIRST_SIG));
+    // `first` / `last` are Ruby (builtins/range.rb), which answer an
+    // endpoint without a call; `first(n)` comes here.
+    globals.define_builtin(RANGE_CLASS, builtin_sig("__first", FIRST_SIG).private());
     globals.define_builtin(
         RANGE_CLASS,
         builtin("end", end, 0).inline(inline_gen2!(range_end)),
     );
-    globals.define_builtin(RANGE_CLASS, builtin_sig("last", LAST_SIG));
     globals.define_builtin(
         RANGE_CLASS,
         builtin("exclude_end?", exclude_end, 0).inline(inline_gen2!(range_exclude_end)),
@@ -46,7 +47,6 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("__str_include_char_q", STR_INCLUDE_CHAR_Q_SIG),
     );
     globals.define_builtin(RANGE_CLASS, builtin_sig("===", TEQ_SIG));
-    globals.define_builtin_func(RANGE_CLASS, "all?", all_, 0);
     // Fast paths kept reachable from the Ruby-level map / flat_map
     // (builtins/range.rb), which add the blockless Enumerator and the
     // non-Integer walk. Each answers `nil` when its fast path does not
@@ -60,7 +60,6 @@ pub(super) fn init(globals: &mut Globals) {
     // (builtins/range.rb), which add the `min(n)` / `max(n)` forms.
     globals.define_builtin_func(RANGE_CLASS, "__builtin_min", min, 0);
     globals.define_builtin_func(RANGE_CLASS, "__builtin_max", max, 0);
-    globals.define_builtin_func(RANGE_CLASS, "count", count, 0);
     // Reached from `Range#sum` (builtins/range.rb), which owns the
     // block / fallback decision.
     globals.define_builtin(RANGE_CLASS, builtin_sig("__builtin_sum", INT_SUM_SIG));
@@ -254,104 +253,55 @@ fn range_end(
 }
 
 ///
-/// ### Range#first
+/// `Range#__first(n)` (internal): the `first(n)` form of `Range#first`
+/// (builtins/range.rb), which has refused a beginless Range already.
 ///
-/// - first -> object
-/// - first(n) -> [object]
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Range/i/first.html]
 #[monoruby_builtin]
 fn first(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    arg0: Option<Value>,
+    arg0: Value,
 ) -> Result<Value> {
     let self_ = lfp.self_val();
     let range = self_.as_range();
-    if range.start().is_nil() {
-        return Err(MonorubyErr::rangeerr(
-            "cannot get the first element of beginless range",
+    let n = arg0.num2long(vm, globals)?;
+    if n < 0 {
+        return Err(MonorubyErr::argumenterr(
+            "negative array size (or size too big)",
         ));
     }
-    if let Some(n_val) = arg0 {
-        let n = n_val.num2long(vm, globals)?;
-        if n < 0 {
-            return Err(MonorubyErr::argumenterr(
-                "negative array size (or size too big)",
-            ));
-        }
-        // `rb_ary_new2(n)`: longer than ARY_MAX_SIZE is refused.
-        if n > i64::MAX / 8 {
-            return Err(MonorubyErr::argumenterr("array size too big"));
-        }
-        let n = n as usize;
-        // … and one the allocator refuses is a NoMemoryError.
-        if n > 0x0fff_ffff && !crate::builtins::kernel::array_capa_available(n) {
-            return Err(crate::builtins::string::no_memory_error(vm, globals));
-        }
-        if let Some((start, end)) = range.try_fixnum() {
-            let vec: Vec<Value> = (start..end).take(n).map(Value::integer).collect();
-            return Ok(Value::array_from_vec(vec));
-        }
-        // Anything the Integer..Integer fast path cannot index — an
-        // endless or `Float::INFINITY`-ended range, a String range —
-        // walks `#each` and stops after `n`, exactly as CRuby's
-        // `range_first` does. `__range_first_by_each` lives in
-        // `builtins/range.rb`.
-        vm.invoke_method_inner(
-            globals,
-            IdentId::get_id("__range_first_by_each"),
-            self_,
-            &[Value::integer(n as i64)],
-            None,
-            None,
-        )
-    } else {
-        Ok(range.start())
+    // `rb_ary_new2(n)`: longer than ARY_MAX_SIZE is refused.
+    if n > i64::MAX / 8 {
+        return Err(MonorubyErr::argumenterr("array size too big"));
     }
-}
-
-///
-/// ### Range#last
-///
-/// - last -> object
-/// - last(n) -> [object]
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Range/i/last.html]
-#[monoruby_builtin]
-fn last(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-    arg0: Option<Value>,
-) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let range = self_.as_range();
-    if range.end().is_nil() {
-        return Err(MonorubyErr::rangeerr(
-            "cannot get the last element of endless range",
-        ));
+    let n = n as usize;
+    // … and one the allocator refuses is a NoMemoryError.
+    if n > 0x0fff_ffff && !crate::builtins::kernel::array_capa_available(n) {
+        return Err(crate::builtins::string::no_memory_error(vm, globals));
     }
-    if let Some(n_val) = arg0 {
-        let n = n_val.num2long(vm, globals)?;
-        if n < 0 {
-            return Err(MonorubyErr::argumenterr("negative array size"));
-        }
-        let n = n as usize;
-        if let Some((start, end)) = range.try_fixnum() {
-            let len = (end - start).max(0) as usize;
-            let skip = if n >= len { 0 } else { len - n };
-            let vec: Vec<Value> = (start..end).skip(skip).map(Value::integer).collect();
-            Ok(Value::array_from_vec(vec))
-        } else {
-            Err(MonorubyErr::runtimeerr("not supported"))
-        }
-    } else {
-        Ok(range.end())
+    // A subclass may have its own `each`, which is what `range_first`
+    // walks.
+    if self_.class() == RANGE_CLASS
+        && let Some((start, end)) = range.try_fixnum()
+    {
+        let vec: Vec<Value> = (start..end).take(n).map(Value::integer).collect();
+        return Ok(Value::array_from_vec(vec));
     }
+    // Anything the Integer..Integer fast path cannot index — an
+    // endless or `Float::INFINITY`-ended range, a String range —
+    // walks `#each` and stops after `n`, exactly as CRuby's
+    // `range_first` does. `__range_first_by_each` lives in
+    // `builtins/range.rb`.
+    vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__range_first_by_each"),
+        self_,
+        &[Value::integer(n as i64)],
+        None,
+        None,
+    )
 }
 
 /// Range#exclude_end?
@@ -772,36 +722,6 @@ fn teq(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, arg0: Value)
 }
 
 ///
-/// ### Range#all
-///
-/// - all? -> bool
-/// - all? {|item| ... } -> bool
-/// - all?(pattern) -> bool
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/all=3f.html]
-#[monoruby_builtin]
-fn all_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    if let Some(bh) = lfp.block() {
-        let self_ = lfp.self_val();
-        let range = self_.as_range();
-        if let Some((start, end)) = range.try_fixnum() {
-            let iter = (start..end).map(Value::integer);
-            let data = vm.get_block_data(globals, bh)?;
-            for val in iter {
-                if !vm.invoke_block(globals, &data, &[val])?.as_bool() {
-                    return Ok(Value::bool(false));
-                };
-            }
-            Ok(Value::bool(true))
-        } else {
-            Err(MonorubyErr::runtimeerr("not supported"))
-        }
-    } else {
-        Ok(Value::bool(true))
-    }
-}
-
-///
 /// The Integer fast path behind `Range#map` / `#collect`: a counted loop
 /// over the two Fixnum endpoints, with no `<=>` / `succ` dispatch per
 /// element. `nil` means "not this shape" — `builtins/range.rb` then hands
@@ -1019,57 +939,6 @@ fn max(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     }
 
     Ok(end)
-}
-
-///
-/// ### Range#count
-///
-/// - count -> Integer | Float::INFINITY
-/// - count(item) -> Integer
-/// - count {|item| ... } -> Integer
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Range/i/count.html]
-#[monoruby_builtin]
-fn count(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_ = lfp.self_val();
-    let range = self_.as_range();
-    let start = range.start();
-    let end = range.end();
-
-    if lfp.block().is_some() {
-        // With block: delegate to Enumerable iteration
-        if let Some((s, e)) = range.try_fixnum() {
-            let bh = lfp.expect_block()?;
-            let data = vm.get_block_data(globals, bh)?;
-            let mut count: i64 = 0;
-            for i in s..e {
-                let val = Value::integer(i);
-                if vm.invoke_block(globals, &data, &[val])?.as_bool() {
-                    count += 1;
-                }
-            }
-            Ok(Value::integer(count))
-        } else {
-            Err(MonorubyErr::runtimeerr("not supported"))
-        }
-    } else {
-        // No block, no args
-        if start.is_nil() || end.is_nil() {
-            return Ok(Value::float(f64::INFINITY));
-        }
-        // For integer ranges, calculate directly (in i128: the span of
-        // two Fixnums does not fit an i64).
-        if let Some((s, e)) = range.try_fixnum() {
-            let count = (e as i128 - s as i128).max(0);
-            Ok(match i64::try_from(count) {
-                Ok(i) => Value::integer(i),
-                Err(_) => Value::bigint(BigInt::from(count)),
-            })
-        } else {
-            // For non-integer finite ranges, fall back to iteration
-            Err(MonorubyErr::runtimeerr("not supported"))
-        }
-    }
 }
 
 ///

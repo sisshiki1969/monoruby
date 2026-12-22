@@ -167,7 +167,7 @@ fn raise_event_in_a_native_method() {
         end
         tp.enable
         $tp_line = __LINE__ + 1
-        begin; [1, 2].fetch(9); rescue IndexError; end
+        begin; [[1], [1, 2]].transpose; rescue IndexError; end
         $tp_line = __LINE__ + 1
         begin; { a: 1 }.fetch(:b); rescue KeyError; end
         $tp_line = __LINE__ + 1
@@ -376,7 +376,7 @@ fn raise_event_from_compiled_callers() {
         end
         def tp_top(a, i)
           tp_mid(a, i)
-        rescue IndexError
+        rescue KeyError
           -1
         end
         log = []
@@ -384,7 +384,7 @@ fn raise_event_from_compiled_callers() {
           b = t.binding
           log << [t.method_id, b.local_variables, b.local_variable_get(:i)]
         end
-        a = [1, 2, 3]
+        a = { 0 => 1, 1 => 2, 2 => 3 }
         30.times { |i| tp_top(a, i % 3) }
         tp.enable
         r = (0..5).map { |i| tp_top(a, i) }
@@ -2379,7 +2379,7 @@ fn c_return_on_an_exception_and_a_raising_hook() {
     run_test_once(
         r#"
         $tp_base = __LINE__
-        def tp_fetch(a) = a.fetch(1)
+        def tp_native(a) = a.transpose
         log = []
         tp = TracePoint.new(:c_call, :c_return, :raise) do |t|
           next unless t.path == __FILE__
@@ -2389,7 +2389,7 @@ fn c_return_on_an_exception_and_a_raising_hook() {
         end
         tp.enable do
           begin
-            tp_fetch([])
+            tp_native([[1], [1, 2]])
           rescue IndexError
           end
           "ab".upcase
@@ -2556,7 +2556,7 @@ fn c_events_skip_send_and_proc_call_and_survive_an_integer_redefinition() {
           raise "late"
         end
         begin
-          tp2.enable { [].fetch(1) }
+          tp2.enable { {}.fetch(1) }
         rescue => e
           r2 << e.class << e.message
         end

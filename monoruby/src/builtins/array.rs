@@ -76,7 +76,6 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(ARRAY_CLASS, "inspect", inspect, 0);
     globals.define_builtin_alias(ARRAY_CLASS, "to_s", "inspect");
-    globals.define_builtin_func(ARRAY_CLASS, "to_a", to_a, 0);
     globals.define_builtin_func(ARRAY_CLASS, "to_h", to_h, 0);
     let array_hash = globals.define_builtin_func(ARRAY_CLASS, "hash", hash, 0);
     globals.store.set_array_hash_fid(array_hash);
@@ -157,24 +156,27 @@ pub(super) fn init(globals: &mut Globals) {
     // which the JIT inlines, and `first(n)` / `last(n)` come here.
     globals.define_builtin(ARRAY_CLASS, builtin_sig("__first", FIRST_SIG).private());
     globals.define_builtin(ARRAY_CLASS, builtin_sig("__last", LAST_SIG).private());
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("fetch", FETCH_SIG));
+    // `select!` / `filter!` / `keep_if` / `reject!` / `delete_if` are Ruby
+    // (builtins/array.rb); these are the two things they leave to Rust.
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin("__modify_check", modify_check, 0).private(),
+    );
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin_sig("__close_gap", CLOSE_GAP_SIG).private(),
+    );
     globals.define_builtin(ARRAY_CLASS, builtin_sig("take", TAKE_SIG));
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("sum", SUM_SIG));
+    // `sum` is Ruby (builtins/array.rb), which runs the block form; the
+    // block-less one comes here.
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("__sum", SUM_SIG).private());
     globals.define_builtin(ARRAY_CLASS, builtin_sig("min", MIN_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("max", MAX_SIG));
     globals.define_builtin_func(ARRAY_CLASS, "minmax", minmax, 0);
-    globals.define_builtin(
-        ARRAY_CLASS,
-        builtin("filter!", filter_, 0).aliases(&["select!"]),
-    );
-    globals.define_builtin_func(ARRAY_CLASS, "keep_if", keep_if, 0);
-    globals.define_builtin_func(ARRAY_CLASS, "reject!", reject_, 0);
-    globals.define_builtin_func(ARRAY_CLASS, "delete_if", delete_if, 0);
     globals.define_builtin_func(ARRAY_CLASS, "sort", sort, 0);
     globals.define_builtin_func(ARRAY_CLASS, "sort!", sort_, 0);
     globals.define_builtin_func(ARRAY_CLASS, "sort_by!", sort_by_, 0);
     globals.define_builtin_func(ARRAY_CLASS, "sort_by", sort_by, 0);
-    globals.define_builtin_func(ARRAY_CLASS, "group_by", group_by, 0);
     // `all?` / `any?` / `find` / `detect` are Ruby (builtins/array.rb);
     // the block-less, pattern-less `any?` / `all?` come here.
     globals.define_builtin(
@@ -185,7 +187,6 @@ pub(super) fn init(globals: &mut Globals) {
         ARRAY_CLASS,
         builtin("__all_truthy?", all_truthy, 0).private(),
     );
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("rfind", RFIND_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("grep", GREP_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("include?", INCLUDE__SIG));
     globals.define_builtin_func(ARRAY_CLASS, "reverse", reverse, 0);
@@ -215,9 +216,11 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(ARRAY_CLASS, builtin_sig("shuffle!", SHUFFLE__SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("delete", DELETE_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("delete_at", DELETE_AT_SIG));
+    // `find_index` / `index` are Ruby (builtins/array.rb); `index(item)`
+    // comes here.
     globals.define_builtin(
         ARRAY_CLASS,
-        builtin_sig("find_index", FIND_INDEX_SIG).aliases(&["index"]),
+        builtin_sig("__index_eq", INDEX_EQ_SIG).private(),
     );
     globals.define_builtin(ARRAY_CLASS, builtin_sig("insert", INSERT_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("replace", REPLACE_SIG));
@@ -247,7 +250,6 @@ fn init_recv_escape(globals: &mut Globals) {
         ("[]", RecvEscape::transparent()),
         ("include?", RecvEscape::transparent()),
         ("minmax", RecvEscape::transparent()),
-        ("sum", RecvEscape::transparent()),
         ("join", RecvEscape::transparent()),
         ("pack", RecvEscape::transparent()),
         ("hash", RecvEscape::transparent()),
@@ -286,6 +288,7 @@ pub(crate) fn init_recv_escape_ruby(globals: &mut Globals) {
         ("first", RecvEscape::elements(ElementsOp::First)),
         ("last", RecvEscape::elements(ElementsOp::Last)),
         ("count", RecvEscape::transparent()),
+        ("sum", RecvEscape::transparent()),
         ("any?", RecvEscape::transparent()),
         ("all?", RecvEscape::transparent()),
     ];
@@ -690,23 +693,6 @@ fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
         },
         Value::string_from_inner(RStringInner::from_encoding(b"[...]", Encoding::UsAscii)),
     )
-}
-
-///
-/// ### Array#to_a
-///
-/// - to_a -> Array
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Object/i/to_a.html]
-#[monoruby_builtin]
-fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_val = lfp.self_val();
-    if self_val.class() != ARRAY_CLASS {
-        let ary = self_val.as_array();
-        Ok(Value::array_from_vec(ary.to_vec()))
-    } else {
-        Ok(self_val)
-    }
 }
 
 ///
@@ -3066,51 +3052,6 @@ fn last(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr, n: i64) -> 
 }
 
 ///
-/// ### Array#fetch
-///
-/// - fetch(nth) -> object
-/// - fetch(nth, ifnone) -> object
-/// - fetch(nth) {|nth| ... } -> object
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/fetch.html]
-#[monoruby_builtin]
-fn fetch(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-    arg0: Value,
-    arg1: Option<Value>,
-) -> Result<Value> {
-    let ary = lfp.self_val().as_array();
-    let index = arg0.num2long(vm, globals)?;
-    let resolved = ary.get_array_index(index);
-    if let Some(idx) = resolved {
-        if let Some(val) = ary.get(idx) {
-            return Ok(*val);
-        }
-    }
-    // Index out of bounds
-    if let Some(bh) = lfp.block() {
-        if arg1.is_some() {
-            vm.ruby_warn_caller(globals, "warning: block supersedes default value argument")?;
-        }
-        let data = vm.get_block_data(globals, bh)?;
-        let val = vm.invoke_block(globals, &data, &[arg0])?;
-        Ok(val)
-    } else if let Some(default) = arg1 {
-        Ok(default)
-    } else {
-        Err(MonorubyErr::indexerr(format!(
-            "index {} outside of array bounds: {}...{}",
-            index,
-            -(ary.len() as i64),
-            ary.len()
-        )))
-    }
-}
-
-///
 /// ### Array#take
 ///
 /// - take(n) -> Array
@@ -3138,12 +3079,65 @@ fn take(
 }
 
 ///
-/// ### Array#sum
+/// `Array#__modify_check` (internal): `rb_ary_modify_check`, the
+/// FrozenError of a frozen receiver. The Ruby methods test `frozen?`
+/// themselves and come here only to raise.
 ///
-/// - sum(init=0) -> object
-/// - sum(init=0) {|e| expr } -> object
+#[monoruby_builtin]
+fn modify_check(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    lfp.self_val().ensure_not_frozen(&globals.store)?;
+    Ok(Value::nil())
+}
+
 ///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/sum.html]
+/// `Array#__close_gap(kept, seen)` (internal): CRuby's
+/// `select_bang_ensure`, what `select!` / `keep_if` / `reject!` /
+/// `delete_if` (builtins/array.rb) run when they are left, by whatever
+/// way. Of the first `seen` elements, the `kept` ones that stay have been
+/// moved to the front already; this drops the rest of them and moves the
+/// elements not looked at yet (after a `break` or an exception) down.
+/// Nothing happens when the block shrank the receiver below `kept`.
+///
+#[monoruby_builtin]
+fn close_gap(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    kept: i64,
+    seen: i64,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    let len = self_val.as_array().len() as i64;
+    if 0 <= kept && kept < len && kept < seen {
+        let mut ary = self_val.as_array_mut(&globals.store)?;
+        if seen < len {
+            ary.drain(kept as usize..seen as usize);
+        } else {
+            ary.truncate(kept as usize);
+        }
+    }
+    Ok(Value::nil())
+}
+
+///
+/// `Array#__sum(init)` (internal): `Array#sum` without a block
+/// (builtins/array.rb runs the block form, with the same steps).
+///
+/// CRuby's `rb_ary_sum`, in three phases. While the initial value and
+/// the elements are Integers or Rationals, the sum is exact. From the
+/// first Float on it is the Kahan-Babuska compensated summation over
+/// doubles, into which Integers and Rationals are converted; the
+/// compensation is added once, at the end. An element that is no number
+/// ends that too (dropping the compensation, as CRuby does), and the
+/// rest is `+` on whatever the elements are, which is also where an
+/// initial value that is no number starts.
+///
 #[monoruby_builtin]
 fn sum(
     vm: &mut Executor,
@@ -3152,20 +3146,16 @@ fn sum(
     _: BytecodePtr,
     arg0: Option<Value>,
 ) -> Result<Value> {
-    let mut sum = if arg0.is_none() {
-        Value::i32(0)
-    } else {
-        arg0.unwrap()
-    };
-    let self_ = lfp.self_val().as_array();
-    // Fast path: no block, integer init, all-Fixnum elements, no overflow.
-    // Bypasses per-element add_values dispatch for ~30x speedup on Fixnum arrays.
-    if lfp.block().is_none()
-        && let Some(init_i) = sum.try_fixnum()
-    {
+    let self_val = lfp.self_val();
+    let init = arg0.unwrap_or(Value::i32(0));
+    if self_val.as_array().is_empty() {
+        return Ok(init);
+    }
+    // The usual case: Fixnums throughout, and a total that stays one.
+    if let Some(init_i) = init.try_fixnum() {
         let mut acc: i64 = init_i;
         let mut fast_ok = true;
-        for v in self_.iter() {
+        for v in self_val.as_array().iter() {
             let Some(x) = v.try_fixnum() else {
                 fast_ok = false;
                 break;
@@ -3179,83 +3169,143 @@ fn sum(
         if fast_ok {
             return Ok(Value::integer(acc));
         }
-        // Fall through to the generic loop with the original `sum`.
     }
-    // Kahan–Neumaier compensated summation while both the running sum and
-    // the element are Floats, matching CRuby's precise float `sum`.
-    // `comp` accumulates the lost low-order bits and is folded back in
-    // whenever we leave the all-Float fast path (and at the end); it is
-    // *not* updated when the running total goes non-finite, so a
-    // `±Infinity`/`NaN` element propagates instead of turning the
-    // `Inf - Inf` compensation into a spurious NaN. The Integer→Float
-    // transition happens naturally through `add_values`.
-    //
-    // The array is re-read by index every step (rather than held as an
-    // iterator) so a block that grows the receiver mid-sum is tolerated
-    // and the appended elements are summed too — matching CRuby.
-    let self_val = lfp.self_val();
-    let mut comp = 0.0f64;
-    let block_data = match lfp.block() {
-        Some(bh) => Some(vm.get_block_data(globals, bh)?),
-        None => None,
+    let is_integer = |v: Value| matches!(v.unpack(), RV::Fixnum(_) | RV::BigInt(_));
+    let is_rational = |v: Value| v.class() == RATIONAL_CLASS;
+    let add = |vm: &mut Executor, globals: &mut Globals, lhs: Value, rhs: Value| {
+        executor::op::add_values(vm, globals, lhs, rhs, false).ok_or_else(|| vm.take_error())
     };
+    let init_is_float = init.try_float().is_some();
     // The running total is often a fresh object that only `sum` holds (a
-    // String or Array from `sum("")` / `sum([])`, a Rational, a Bignum, a
-    // heap Float) while the block and `+` run Ruby: keep it on the temp
-    // stack at `sum_idx`, replaced whenever it changes to another heap
-    // object, or a collection there frees it.
-    fn root_sum(vm: &mut Executor, sum_idx: usize, sum: Value) {
-        if !sum.is_packed_value() {
-            vm.temp_clear(sum_idx);
-            vm.temp_push(sum);
-        }
-    }
+    // Bignum, a Rational, a String or Array from `sum("")` / `sum([])`)
+    // while `+` runs Ruby: it is kept on the temp stack, replaced
+    // whenever it changes, or a collection there frees it.
     vm.with_temp_scope(|vm| {
-        let sum_idx = vm.temp_len();
-        vm.temp_push(sum);
+        let root = vm.temp_len();
+        vm.temp_push(init);
+        let keep = |vm: &mut Executor, v: Value| {
+            vm.temp_clear(root);
+            vm.temp_push(v);
+        };
         let mut i = 0;
-        loop {
-            let v = {
-                let ary = self_val.as_array();
-                if i >= ary.len() {
+        let mut v = init;
+        if init_is_float || is_integer(init) || is_rational(init) {
+            // The exact phase. The Integers go to `v` (on top of an
+            // Integer or Rational initial value) and the Rationals to
+            // `r`, as CRuby keeps them apart.
+            if init_is_float {
+                v = Value::i32(0);
+            }
+            let mut ints = Value::i32(0);
+            let mut r: Option<Value> = None;
+            let mut stopped = None;
+            while i < self_val.as_array().len() {
+                let e = self_val.as_array()[i];
+                if is_integer(e) {
+                    ints = add(vm, globals, ints, e)?;
+                } else if is_rational(e) {
+                    r = Some(match r {
+                        Some(r) => add(vm, globals, r, e)?,
+                        None => e,
+                    });
+                } else {
+                    stopped = Some(e);
                     break;
                 }
-                ary[i]
+                // `ints` and `r` are both live across the next `+`.
+                vm.temp_clear(root);
+                vm.temp_push(v);
+                vm.temp_push(ints);
+                if let Some(r) = r {
+                    vm.temp_push(r);
+                }
+                i += 1;
+            }
+            if ints.try_fixnum() != Some(0) {
+                v = add(vm, globals, ints, v)?;
+                keep(vm, v);
+            }
+            if let Some(r) = r {
+                v = add(vm, globals, r, v)?;
+                keep(vm, v);
+            }
+            let Some(e) = stopped else {
+                return if init_is_float {
+                    add(vm, globals, init, v)
+                } else {
+                    Ok(v)
+                };
             };
-            i += 1;
-            let v = match &block_data {
-                Some(data) => vm.invoke_block(globals, data, &[v])?,
-                None => v,
-            };
-            if let (Some(f), Some(x)) = (sum.try_float(), v.try_float()) {
-                let t = f + x;
-                if t.is_finite() {
-                    comp += if f.abs() >= x.abs() {
+            if init_is_float || e.try_float().is_some() {
+                // The compensated phase. A Float initial value is its
+                // first term, ahead of the element that ended the exact
+                // phase.
+                let mut f = super::thread::num2dbl(vm, globals, v)?;
+                let mut c = 0.0f64;
+                let mut pending = if init_is_float { Some(init) } else { None };
+                let mut not_a_number = false;
+                loop {
+                    let e = match pending.take() {
+                        Some(e) => e,
+                        None => {
+                            if i >= self_val.as_array().len() {
+                                break;
+                            }
+                            let e = self_val.as_array()[i];
+                            i += 1;
+                            e
+                        }
+                    };
+                    let x = if let Some(x) = e.try_float() {
+                        x
+                    } else if is_integer(e) || is_rational(e) {
+                        super::thread::num2dbl(vm, globals, e)?
+                    } else {
+                        // Not a number: it is added again below, with `+`.
+                        i -= 1;
+                        not_a_number = true;
+                        break;
+                    };
+                    if f.is_nan() {
+                        continue;
+                    }
+                    if x.is_nan() {
+                        f = x;
+                        continue;
+                    }
+                    if x.is_infinite() {
+                        f = if f.is_infinite() && x.is_sign_negative() != f.is_sign_negative() {
+                            f64::NAN
+                        } else {
+                            x
+                        };
+                        continue;
+                    }
+                    if f.is_infinite() {
+                        continue;
+                    }
+                    let t = f + x;
+                    c += if f.abs() >= x.abs() {
                         (f - t) + x
                     } else {
                         (x - t) + f
                     };
+                    f = t;
                 }
-                sum = Value::float(t);
-            } else {
-                if comp != 0.0
-                    && let Some(f) = sum.try_float()
-                {
-                    sum = Value::float(f + comp);
-                    root_sum(vm, sum_idx, sum);
+                if !not_a_number {
+                    return Ok(Value::float(f + c));
                 }
-                comp = 0.0;
-                sum = executor::op::add_values(vm, globals, sum, v, false)
-                    .ok_or_else(|| vm.take_error())?;
+                v = Value::float(f);
+                keep(vm, v);
             }
-            root_sum(vm, sum_idx, sum);
         }
-        if comp != 0.0
-            && let Some(f) = sum.try_float()
-        {
-            sum = Value::float(f + comp);
+        while i < self_val.as_array().len() {
+            let e = self_val.as_array()[i];
+            v = add(vm, globals, v, e)?;
+            keep(vm, v);
+            i += 1;
         }
-        Ok(sum)
+        Ok(v)
     })
 }
 
@@ -3983,229 +4033,6 @@ fn sort_by(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
     }
 }
 
-/// Helper for delete_if, keep_if, filter!, reject! that properly tolerates
-/// array mutation during iteration and handles errors gracefully.
-///
-/// When `negate` is true, elements for which the block returns true are removed
-/// (delete_if/reject! semantics). When false, elements for which the block
-/// returns false are removed (filter!/select!/keep_if semantics).
-///
-/// Returns true if any elements were removed.
-fn retain_with_block(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    self_val: Value,
-    data: &ProcData,
-    negate: bool,
-) -> Result<bool> {
-    let mut i = 0;
-    let mut del = 0;
-    loop {
-        // Re-read array each iteration to see mutations from the block.
-        let ary = self_val.as_array();
-        if i >= ary.len() {
-            break;
-        }
-        let val = ary[i];
-        match vm.invoke_block(globals, data, &[val]) {
-            Ok(res) => {
-                let keep = if negate {
-                    !res.as_bool()
-                } else {
-                    res.as_bool()
-                };
-                if keep {
-                    if del > 0 {
-                        // Re-read ary in case the block mutated it.
-                        let mut ary = self_val.as_array();
-                        let val = ary[i];
-                        ary[i - del] = val;
-                    }
-                } else {
-                    del += 1;
-                }
-                i += 1;
-            }
-            Err(e) => {
-                // On error: compact elements processed so far, then re-raise.
-                if del > 0 {
-                    let mut ary = self_val.as_array();
-                    let len = ary.len();
-                    // Shift remaining unprocessed elements left by `del`.
-                    for j in i..len {
-                        let v = ary[j];
-                        ary[j - del] = v;
-                    }
-                    ary.truncate(len - del);
-                }
-                return Err(e);
-            }
-        }
-    }
-    if del > 0 {
-        let mut ary = self_val.as_array();
-        let new_len = ary.len() - del;
-        ary.truncate(new_len);
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-}
-
-///
-/// ### Array#filter!
-///
-/// - select! {|item| block } -> self | nil
-/// - select! -> Enumerator
-/// - filter! {|item| block } -> self | nil
-/// - filter! -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/filter=21.html]
-#[monoruby_builtin]
-fn filter_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(bh) = lfp.block() {
-        lfp.self_val().ensure_not_frozen(&globals.store)?;
-        let data = vm.get_block_data(globals, bh)?;
-        let changed = retain_with_block(vm, globals, lfp.self_val(), &data, false)?;
-        Ok(if changed {
-            lfp.self_val()
-        } else {
-            Value::nil()
-        })
-    } else {
-        array_enumerator(vm, globals, lfp.self_val(), IdentId::get_id("filter!"), pc)
-    }
-}
-
-///
-/// ### Array#keep_if
-///
-/// - keep_if {|item| block } -> self
-/// - keep_if -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/keep_if.html]
-#[monoruby_builtin]
-fn keep_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(bh) = lfp.block() {
-        lfp.self_val().ensure_not_frozen(&globals.store)?;
-        let data = vm.get_block_data(globals, bh)?;
-        retain_with_block(vm, globals, lfp.self_val(), &data, false)?;
-        Ok(lfp.self_val())
-    } else {
-        array_enumerator(vm, globals, lfp.self_val(), IdentId::get_id("keep_if"), pc)
-    }
-}
-
-///
-/// ### Array#reject!
-///
-/// - reject! {|x| ... } -> self | nil
-/// - reject! -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/delete_if.html]
-#[monoruby_builtin]
-fn reject_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(bh) = lfp.block() {
-        lfp.self_val().ensure_not_frozen(&globals.store)?;
-        let data = vm.get_block_data(globals, bh)?;
-        let changed = retain_with_block(vm, globals, lfp.self_val(), &data, true)?;
-        Ok(if changed {
-            lfp.self_val()
-        } else {
-            Value::nil()
-        })
-    } else {
-        array_enumerator(vm, globals, lfp.self_val(), IdentId::get_id("reject!"), pc)
-    }
-}
-
-///
-/// ### Array#delete_if
-///
-/// - delete_if {|x| ... } -> self
-/// - delete_if -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/delete_if.html]
-#[monoruby_builtin]
-fn delete_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(bh) = lfp.block() {
-        lfp.self_val().ensure_not_frozen(&globals.store)?;
-        let data = vm.get_block_data(globals, bh)?;
-        retain_with_block(vm, globals, lfp.self_val(), &data, true)?;
-        Ok(lfp.self_val())
-    } else {
-        array_enumerator(vm, globals, lfp.self_val(), IdentId::get_id("delete_if"), pc)
-    }
-}
-
-///
-/// ### Enumerable#group_by
-///
-/// - group_by -> Enumerator
-/// - group_by {|obj| ... } -> Hash
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/group_by.html]
-#[monoruby_builtin]
-fn group_by(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(res) =
-        enumerable_unless_basic_each(vm, globals, lfp.self_val(), &[], lfp.block(), "group_by")?
-    {
-        return Ok(res);
-    }
-    let self_val = lfp.self_val();
-    if let Some(bh) = lfp.block() {
-        let data = vm.get_block_data(globals, bh)?;
-        // Root the result Hash on the temp_stack before doing any block
-        // invocations so that GC can reach it (and transitively all the
-        // grouped elements) regardless of what the user's block does.
-        // `with_temp_scope` rolls the entry back on success or error.
-        vm.with_temp_scope(|vm| {
-            let h_val = Value::hash(RubyMap::default());
-            vm.temp_push(h_val);
-            group_by_inner(vm, globals, &data, self_val, h_val)?;
-            Ok(h_val)
-        })
-    } else {
-        array_enumerator(vm, globals, lfp.self_val(), IdentId::get_id("group_by"), pc)
-    }
-}
-
-fn group_by_inner(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    data: &ProcData,
-    self_val: Value,
-    h_val: Value,
-) -> Result<()> {
-    let mut i = 0;
-    while i < self_val.as_array().len() {
-        let elem = self_val.as_array()[i];
-        let key = vm.invoke_block(globals, data, &[elem])?;
-        // The key returned by the block is held only in this Rust local
-        // and is freshly allocated for many types; root it (and the
-        // freshly-allocated bucket array, when needed) before the hash
-        // get/insert calls, both of which dispatch back into Ruby (via
-        // `hash` / `eql?`) and may trigger GC. `with_temp_scope` rolls
-        // both back regardless of how the iteration ends.
-        vm.with_temp_scope(|vm| -> Result<()> {
-            vm.temp_push(key);
-            match h_val.as_hash().get(key, vm, globals)? {
-                Some(existing) => {
-                    existing.as_array().push(elem);
-                }
-                None => {
-                    let new_arr = Value::array1(elem);
-                    vm.temp_push(new_arr);
-                    h_val.as_hash().aset(key, new_arr, vm, globals)?;
-                }
-            }
-            Ok(())
-        })?;
-        i += 1;
-    }
-    Ok(())
-}
-
 
 ///
 /// `Array#__any_truthy?` (internal): `any?` without a block or a pattern.
@@ -4225,100 +4052,6 @@ fn all_truthy(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     Ok(Value::bool(
         lfp.self_val().as_array().iter().all(|v| v.as_bool()),
     ))
-}
-
-///
-/// ### Array#rfind
-///
-/// - rfind(ifnone = nil) {|item| ... } -> object
-/// - rfind(ifnone = nil) -> Enumerator
-///
-/// Like `find`/`detect`, but scans the array from the end and returns the
-/// **last** matching element. (Ruby 4.0)
-///
-/// [https://docs.ruby-lang.org/en/master/Array.html#method-i-rfind]
-#[monoruby_builtin]
-fn rfind(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    pc: BytecodePtr,
-    arg0: Option<Value>,
-) -> Result<Value> {
-    array_find(vm, globals, lfp.self_val(), arg0, lfp.block(), pc, true)
-}
-
-///
-/// Shared body of `Array#find`/`#detect` (forward) and `Array#rfind`
-/// (reverse, Ruby 4.0). With no block, returns a size-less `Enumerator`
-/// that replays the same method, carrying the `ifnone` argument. The
-/// array length is re-read every step so a block that mutates the
-/// receiver observes the current size (CRuby "rechecks the array size
-/// during iteration"): the forward scan stops at the shrinking end, and
-/// the reverse scan skips tail indices that no longer exist.
-///
-fn array_find(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    self_val: Value,
-    arg0: Option<Value>,
-    block: Option<BlockHandler>,
-    pc: BytecodePtr,
-    reverse: bool,
-) -> Result<Value> {
-    let bh = match block {
-        Some(bh) => bh,
-        None => {
-            // `find`/`rfind` short-circuit, so the yield count isn't
-            // predictable from `self.size`; CRuby leaves the enumerator's
-            // `size` at nil. Forward the `ifnone` arg if it was given.
-            let method = super::kernel::invoked_name(
-                vm,
-                globals,
-                self_val,
-                IdentId::get_id(if reverse { "rfind" } else { "find" }),
-            );
-            let args = match arg0 {
-                Some(ifnone) => vec![ifnone],
-                None => vec![],
-            };
-            return vm.generate_enumerator(method, self_val, args, pc);
-        }
-    };
-    let data = vm.get_block_data(globals, bh)?;
-    if reverse {
-        // Descend from the length captured at entry; guard each index
-        // against the current length so a block that shrinks the array
-        // does not revisit now-missing tail elements.
-        for i in (0..self_val.as_array().len()).rev() {
-            if i >= self_val.as_array().len() {
-                continue;
-            }
-            let elem = self_val.as_array()[i];
-            if vm.invoke_block(globals, &data, &[elem])?.as_bool() {
-                return Ok(elem);
-            }
-        }
-    } else {
-        let mut i = 0;
-        while i < self_val.as_array().len() {
-            let elem = self_val.as_array()[i];
-            if vm.invoke_block(globals, &data, &[elem])?.as_bool() {
-                return Ok(elem);
-            }
-            i += 1;
-        }
-    }
-    // No element matched. CRuby: if an `ifnone` callable was given (and
-    // is non-nil), call it with no arguments and return its value;
-    // otherwise return nil.
-    if let Some(ifnone) = arg0
-        && !ifnone.is_nil()
-    {
-        let call = IdentId::get_id("call");
-        return vm.invoke_method_inner(globals, call, ifnone, &[], None, None);
-    }
-    Ok(Value::nil())
 }
 
 ///
@@ -5709,62 +5442,33 @@ fn delete_at(
 }
 
 ///
-/// ### Array#find_index
+/// `Array#__index_eq(item)` (internal): the index of the first element
+/// equal to `item`, or nil. `Array#find_index` / `#index`
+/// (builtins/array.rb) come here when they are given an argument.
 ///
-/// - find_index(val) -> Integer | nil
-/// - index(val) -> Integer | nil
-/// - find_index {|item| ...} -> Integer | nil
-/// - index {|item| ...} -> Integer | nil
-/// - find_index -> Enumerator
-/// - index -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/find_index.html]
 #[monoruby_builtin]
-fn find_index(
+fn index_eq(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
-    pc: BytecodePtr,
-    arg0_: Option<Value>,
+    _: BytecodePtr,
+    arg0: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    if let Some(arg0) = arg0_ {
-        if lfp.block().is_some() {
-            vm.ruby_warn_caller(globals, "warning: given block not used")?;
+    // `rb_equal(element, argument)` — the *element* is the receiver of
+    // `==`, as in CRuby. This used to look `==` up on the argument and
+    // call it the other way round, which answers differently for any
+    // asymmetric `==`.
+    let mut search = executor::op::EqSearch::new(globals, arg0);
+    let mut i = 0;
+    while i < self_val.as_array().len() {
+        let elem = self_val.as_array()[i];
+        if vm.rb_equal_search(globals, &mut search, elem)? {
+            return Ok(Value::integer(i as i64));
         }
-        // `rb_equal(element, argument)` — the *element* is the receiver of
-        // `==`, as in CRuby. This used to look `==` up on the argument and
-        // call it the other way round, which answers differently for any
-        // asymmetric `==`.
-        let mut search = executor::op::EqSearch::new(globals, arg0);
-        let mut i = 0;
-        while i < self_val.as_array().len() {
-            let elem = self_val.as_array()[i];
-            if vm.rb_equal_search(globals, &mut search, elem)? {
-                return Ok(Value::integer(i as i64));
-            }
-            i += 1;
-        }
-        Ok(Value::nil())
-    } else if let Some(bh) = lfp.block() {
-        let data = vm.get_block_data(globals, bh)?;
-        let mut i = 0;
-        while i < self_val.as_array().len() {
-            let v = self_val.as_array()[i];
-            if vm.invoke_block(globals, &data, &[v])?.as_bool() {
-                return Ok(Value::integer(i as i64));
-            }
-            i += 1;
-        }
-        Ok(Value::nil())
-    } else {
-        // `find_index` short-circuits on the first match, so the
-        // total yield count isn't predictable from `self.size`.
-        // CRuby leaves `.size` at `nil` here — match that with the
-        // size-less `generate_enumerator` instead of routing
-        // through `array_enumerator`.
-        vm.generate_enumerator(IdentId::get_id("find_index"), lfp.self_val(), vec![], pc)
+        i += 1;
     }
+    Ok(Value::nil())
 }
 
 ///

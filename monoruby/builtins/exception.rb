@@ -56,6 +56,11 @@ class SyntaxError
 end
 
 class Exception
+  # `exc_message`: whatever `to_s` answers, a subclass's own included.
+  def message
+    to_s
+  end
+
   class << self
     # `Exception.exception(...)` is an alias of `.new`, inherited by every
     # exception subclass through the singleton-class chain. Defined here

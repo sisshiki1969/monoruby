@@ -396,7 +396,12 @@ deopt 時に `runtime::create_array` で作る。リテラルの write back が
 `combination` /
 `permutation` / `repeated_*` / `at` / `to_ary` / `deconstruct` / `drop_while` /
 `fetch_values` / `rindex` / `assoc` / `rassoc` / `values_at` / `__zip_pull` が
-ある。
+ある。ブロックを要素ごとに呼ぶものでは `any?` / `all?` / `find` (`detect`) /
+`count` / `inject` (`reduce`)、`select!` (`filter!`) / `keep_if` / `reject!` /
+`delete_if`、`rfind`、`find_index` (`index`)、`group_by`、`sum` のブロック形も
+Ruby で、`first` / `last` / `fetch` / `to_a` は「よくある形が Ruby の中で
+終わる」ために Ruby にある（引数つきの `first(n)` などは native の `__first`
+へ行く）。
 
 理由はファイル自身が書いている: ホットな `Array.new` サイトが JIT の
 特殊化された引数束縛を得られ、ブロック形では要素ごとの `yield` がインライン
@@ -427,9 +432,20 @@ deopt 時に `runtime::create_array` で作る。リテラルの write back が
 周回ごとと要素ごと。`map` は `yield` した数だけの結果を返す（途中で縮んでも
 nil で埋めない）。
 
-逆に **`Array#sum` は意図的に Ruby で開き直さない**（Rust の Fixnum 高速
-経路を迂回してしまうため）。`sample` / `shuffle` / `shuffle!` は `random:`
-の解決と `RAND_UPTO` を共有するため Rust のまま。
+`select!` / `keep_if` / `reject!` / `delete_if` は CRuby の `select_bang_i` +
+`select_bang_ensure` と同じ形: 残す要素を歩きながら前へ詰め（`__aset`）、
+抜け方が何であれ（最後まで歩いた、`break`、例外）`ensure` の
+`__close_gap(kept, seen)`（native）が隙間を閉じる。例外のときはブロックが
+例外を出した要素とそれ以降が残る。ブロックが途中でレシーバを凍結すれば
+`__aset` / `__close_gap` が `FrozenError` を出す。
+
+**`Array#sum` はブロックの有無で分かれる**。ブロック無しは native の `__sum`
+（Fixnum だけの配列なら要素あたり数命令の走査）へ渡し、ブロック形は同じ
+3 段を Ruby で回す（§5）。Ruby のメソッドから native を呼ぶ分、ブロック無しの
+`sum` は呼び出しあたり約 70 命令増えた（8 要素で 208 → 276）。`index(x)` も
+同じ理由で約 30 命令増えている。
+`sample` / `shuffle` / `shuffle!` は `random:` の解決と `RAND_UPTO` を共有する
+ため Rust のまま。
 
 組み込みを Ruby で書くと、CRuby では C なので届かない再定義が届きうる。
 演算子の再定義は内部ビルトインのフレームに届かない
@@ -442,12 +458,18 @@ nil で埋めない）。
 
 ## 5. 個別メソッドの注記
 
-- **`Array#sum`**: ブロック無し・整数の初期値・全要素 Fixnum なら
-  `checked_add` の高速経路（約 30 倍）、外れたら元の `sum` で汎用ループへ。
-  Float が続くあいだは **Kahan–Neumaier 補償加算**（CRuby と同じ精度）。
-  補償項は全 Float 経路を抜けるときと最後に畳み、非有限になったら更新
-  しない（`Inf - Inf` の偽 NaN を避ける）。配列はイテレータではなく毎回
-  添字で読み直すので、ブロックがレシーバを伸ばしても CRuby と同じく耐える。
+- **`Array#sum`**: ブロック無し（native の `__sum`）は、整数の初期値・全要素
+  Fixnum なら `checked_add` の高速経路（約 30 倍）。それ以外と、ブロック形
+  （`builtins/array.rb`）は CRuby の `rb_ary_sum` と同じ 3 段を踏む。
+  (1) 初期値と要素が Integer / Rational のあいだは**正確な和**（Integer と
+  Rational を別々に溜める）。(2) 最初の Float からは double 上の
+  **Kahan–Babuska 補償加算**で、以後の Integer / Rational も double に変換して
+  加える。補償項は最後に 1 回だけ足し、±Infinity / NaN は補償を通さずに
+  伝える。(3) 数でない要素が来たら補償項を捨てて（CRuby と同じ）、残りは
+  要素への `+`。初期値が数でなければ最初から (3)。Float の初期値は (2) の
+  最初の項になる。CRuby 4.0 はこのとき (1) を止めた要素のブロックを 2 回
+  呼ぶが、monoruby は 1 回（ruby master と同じ）。配列は毎回添字で読み直す
+  ので、ブロックがレシーバを伸ばしても CRuby と同じく耐える。
 - **`sort` / `sort!` / `min` / `max` / `minmax`**（`executor/op/sort.rs`）:
   20 要素以下は挿入ソート（マージバッファ無し）。マージ中のバッファは
   一方の run の**唯一の参照**を持ち、比較子は任意の Ruby を走らせるので、

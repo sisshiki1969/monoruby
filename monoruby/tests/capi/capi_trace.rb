@@ -21,7 +21,7 @@ thrower = Thrower.new
 def thrower.inspect = "#<Thrower>"
 try { thrower.boom(1) }
 try { thrower.bang(2) }
-try { [1, 2].fetch(9) }
+try { { a: 1 }.fetch(:b) }
 p T.disable(tp), tp.enabled?
 try { thrower.boom(3) }
 T.log.each { |e| p e }
