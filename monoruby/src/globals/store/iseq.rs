@@ -377,6 +377,14 @@ pub struct ISeqInfo {
     ///
     pub(crate) forwarding_no_escape: bool,
     ///
+    /// `true` for a method of the core's own Ruby code whose blocks
+    /// stand in for the block it was given (`Module#__given_block_arity`):
+    /// a Proc made of one reports that block's arity, as the C function
+    /// block CRuby's `enum_collect` hands to `#each` reports the user
+    /// block's (#1556). Set on the method's ISeq.
+    ///
+    pub(crate) given_block_arity: bool,
+    ///
     /// Precomputed result of the lazy `(...)`-forwarding gate for this
     /// iseq (`Store::lazy_forwarding_rest`): the rest-parameter slot
     /// when this is a pure forwarding trampoline with no param-slot
@@ -510,6 +518,7 @@ impl ISeqInfo {
             module_classdef: false,
             in_singleton_lexical: false,
             forwarding_no_escape: false,
+            given_block_arity: false,
             lazy_forwarding_rest: None,
             instance_eval_class: None,
         }

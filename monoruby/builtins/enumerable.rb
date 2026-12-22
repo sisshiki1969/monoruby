@@ -106,6 +106,25 @@ module Enumerable
           acc = __inject_send(acc, sym, x)
         end
       end
+    elsif sym == :+
+      # The one operator CRuby's `enum_inject` has a path of its own for.
+      # `acc + x` is the call `public_send(:+, x)` makes, compiled as an
+      # operator: Integer and Float operands add in line, anything else
+      # dispatches through this site's inline cache (a `public_send` per
+      # element costs 800 instructions more).
+      if !has_init
+        first = true
+        __gather_each do |x|
+          if first
+            acc = x
+            first = false
+          else
+            acc = acc + x
+          end
+        end
+      else
+        __gather_each { |x| acc = acc + x }
+      end
     elsif sym
       if !has_init
         first = true
@@ -191,12 +210,12 @@ module Enumerable
     obj
   end
 
-  def map(&blk)
+  def map
     # `__frame_this_func` so `#collect` records itself rather than `#map` —
     # CRuby names the Enumerator with `rb_frame_this_func()`, the original
     # name of the method entry the call reached (a user's alias of `map`
     # records `map`). Same for every aliased method below.
-    return to_enum(__frame_this_func) { __check_funcall(self, :size, nil) } unless blk
+    return to_enum(__frame_this_func) { __check_funcall(self, :size, nil) } unless block_given?
     res = []
     # The user block is called with the *original* values `each`
     # yields (arity-adaptive), not the packed element: for
@@ -204,18 +223,19 @@ module Enumerable
     # sees `1, 2` (matches CRuby `rb_yield_values2`). Internal
     # packed-element callers use `__gather_each` directly instead.
     #
-    # The block handed to `each` reports the *user* block's arity, so a
-    # redefined `each` that branches on `block.arity` sees what the
-    # caller wrote. CRuby's `enum_collect` copies the user block's
-    # min/max argc onto the internal one for the same reason; a
-    # Ruby-level block cannot carry an arity it did not declare, so it
-    # is said outright. `map` and `collect` are the only `Enumerable`
-    # methods CRuby does this for (#1556).
-    inner = proc { |*vs| res << blk.call(*vs) }
-    inner.__send__(:__set_arity, blk.arity)
-    self.each(&inner)
+    # A literal block and a `yield`, with no `&blk` parameter: the user
+    # block is never made a Proc, this frame stays on the stack, and a
+    # call site can inline `each`, this block and the user's into one
+    # loop (a Proc built here and `blk.call` cost 1,500 instructions per
+    # element more).
+    each { |*vs| res << yield(*vs) }
     res
   end
+  # A redefined `each` that asks its block's arity sees the *user*
+  # block's, as with CRuby's `enum_collect`, which copies the user
+  # block's min/max argc onto its internal one. `map` and `collect` are
+  # the only `Enumerable` methods CRuby does this for (#1556).
+  __given_block_arity :map
   __define_twin :collect, :map
 
   # `*args` rather than `ifnone = nil` so that an *omitted* `ifnone` is
@@ -260,7 +280,7 @@ module Enumerable
       target = args[0]
       i = 0
       __gather_each do |x|
-        return i if __rb_equal(x, target)
+        return i if x.equal?(target) || x == target
         i += 1
       end
       nil
@@ -685,37 +705,79 @@ module Enumerable
     end
   end
 
+  # CRuby's `enum_sum`. Integer and Rational terms add exactly. From the
+  # first Float on (an Integer / Rational / Float total meeting a Float
+  # term, or a Float total meeting any of the three) the total is a
+  # double summed with the Kahan-Babuska compensation, the other real
+  # terms converted; a term that is none of them (a Complex, an object
+  # with its own `+`) takes the plain total, without the compensation,
+  # through `+`, and the sum goes on from what that answers.
+  #
+  # One loop for both forms, with the step written out in it: a lambda
+  # shared by two loops cost 500 instructions per element and moved this
+  # frame to the heap.
   def sum(init = 0)
-    # Kahan compensated summation once a Float term is seen, for precision.
-    float_seen = init.is_a?(Float)
+    v = init
+    float = v.is_a?(::Float)
+    f = float ? v : 0.0
     c = 0.0
-    add = lambda do |v|
-      if !float_seen && v.is_a?(Float)
-        float_seen = true
-        init = init.to_f
-        c = 0.0
+    given = block_given?
+    __gather_each do |x|
+      x = yield(x) if given
+      unless float
+        if x.is_a?(::Float) ? (v.is_a?(::Integer) || v.is_a?(::Float) || v.is_a?(::Rational))
+                            : (v.is_a?(::Float) && (x.is_a?(::Integer) || x.is_a?(::Rational)))
+          float = true
+          f = v.to_f
+          c = 0.0
+        else
+          v = v + x
+          next
+        end
       end
-      if float_seen && v.is_a?(Float)
-        y = v - c
-        t = init + y
-        c = (t - init) - y
-        init = t
+      if x.is_a?(::Float)
+        y = x
+      elsif x.is_a?(::Integer) || x.is_a?(::Rational)
+        y = x.to_f
       else
-        init = init + v
+        float = false
+        v = f + x
+        next
       end
+      t = f + y
+      # A finite `t` says both were finite. Otherwise a NaN total stays, a
+      # NaN or infinite term replaces the total (opposite infinities make
+      # NaN) and an infinite total stays; what is left is two finite
+      # values whose sum overflowed, an ordinary step.
+      if t - t != 0.0
+        next if f.nan?
+        if y.nan?
+          f = y
+          next
+        elsif y.infinite?
+          f = f.infinite? && (y > 0.0) != (f > 0.0) ? ::Float::NAN : y
+          next
+        elsif f.infinite?
+          next
+        end
+      end
+      if (f < 0.0 ? -f : f) >= (y < 0.0 ? -y : y)
+        c += (f - t) + y
+      else
+        c += (y - t) + f
+      end
+      f = t
     end
-    if block_given?
-      __gather_each { |x| add.call(yield(x)) }
-    else
-      __gather_each { |x| add.call(x) }
-    end
-    init
+    float ? f + c : v
   end
 
   def include?(obj)
     # `rb_equal`: an element that *is* `obj` is found however its `==`
-    # answers, and without calling it.
-    __gather_each { |x| return true if __rb_equal(x, obj) }
+    # answers, and without calling it. Spelled out rather than asked of
+    # the native `__rb_equal`, so that the JIT compiles both tests in
+    # line (the identity test is two instructions, the `==` goes through
+    # this site's own inline cache).
+    __gather_each { |x| return true if x.equal?(obj) || x == obj }
     false
   end
   __define_twin :member?, :include?
