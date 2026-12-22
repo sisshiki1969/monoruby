@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-741ddbd2.js";
+            window.path_to_searchindex_js = "searchindex-97039888.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -4698,6 +4698,23 @@ TraceIR はそれを <code>polymorphic</code> として読む。</p>
 <code>jit_check_call</code> で再計算し、PMC が保存した値は使わない。ガードを通った
 クラスはすべて同じメソッドに解決し直してあるので、クラスごとに呼び分ける
 必要がない。iseq ターゲットはレシーバクラスで特殊化されるため対象外である。</p>
+<p>メンバーの候補は次の 3 つの和集合である。</p>
+<ul>
+<li><strong>前回のコンパイルで選んだメンバー</strong>（<code>Store::set_guard_members</code>）。先頭に
+同じ順で残す。</li>
+<li><strong>PMC のエントリと IC のクラス</strong>。</li>
+<li><strong>generic send の残余が捌いたクラス</strong>（<code>Store::generic_send_hits</code>、§10）。
+PMC の 4 way に入れなかった 5 個目以降のクラスは、ここでだけ名前が分かる。</li>
+</ul>
+<p>新しい候補は、サイトの観測（PMC の観測数 + 残余のヒット数）に占める割合が
+<code>1 / PMC_SET_SHARE_DIVISOR</code>（1/8）以上のものだけを採る。IC のクラスは割合に
+よらず入れる。<code>jit_check_call</code> が別のメソッドを返すクラスと可視性で呼べない
+クラスは落とし、全体は <code>SET_GUARD_MAX</code>（8）個までにする。</p>
+<p>前回のメンバーを割合で選び直さないのは、数える場所がないからである。PMC の
+count はミスの回数で、メンバーになったクラスはミスしない。残余のヒット数も
+メンバー以外のクラスの数である。選び直すとメンバーは必ず「まれ」に見え、
+再コンパイルのたびに集合が入れ替わる。チェーンは線形の比較列なので、後ろに
+足したメンバーが前のメンバーのコストを増やすことはない。</p>
 <p>集合ガードの後でもインライン生成器は発火しうる（§9）。</p>
 <h2 id="4-pic--クラスごとに解決先が違うサイト"><a class="header" href="#4-pic--クラスごとに解決先が違うサイト">4. PIC — クラスごとに解決先が違うサイト</a></h2>
 <p>観測クラスが別々のメソッドに解決するサイトは、<code>compile/pic.rs</code> が N-way の
@@ -4852,11 +4869,37 @@ megamorphic）と、観測数順の多相サイト上位 40 件を
 <li><strong>形</strong>: 残余は <code>dispatch.rs</code> の宣言型マージの 1 アーム
 （<code>RecvMissMode::Residual</code>、<code>pic.rs</code> の最終アーム /
 <code>method_call_with_residual</code>）。ガードのミス先が残余ラベルになる。</li>
-<li><strong>探索</strong>: <code>GuardSendResolvable</code> がレシーバクラスを 1-way キャッシュ
-（<code>runtime::GenericSendCache</code>: class, class version, fid）と照合し、ミスなら
-<code>jit_generic_send_check</code> で探索して書き戻す。解決できない（未定義・private・
-<code>method_missing</code> 経由）か、呼び先が <code>binding</code> / <code>eval</code> 系の効果を持つときは
-0 を返し、そのときだけ deopt する。</li>
+<li><strong>探索</strong>: <code>GuardSendResolvable</code> がレシーバクラスをサイトのキャッシュ
+（<code>runtime::GenericSendCache</code>）と照合する。キャッシュは 16 エントリの
+ダイレクトマップ表で、クラス ID の下位 4 ビットで引く。エントリは
+(class, class version, fid, hits) の 16 バイト。ヒットすると <code>hits</code> を 1
+増やし、fid を表の先頭の語に置く（直後の <code>GenericSend</code> が読む）。ミスなら
+<code>jit_generic_send_check</code> で探索してエントリを書き戻す。解決できない
+（未定義・private・<code>method_missing</code> 経由）か、呼び先が <code>binding</code> / <code>eval</code>
+系の効果を持つときは 0 を返し、そのときだけ deopt する。
+<ul>
+<li>表は <strong>コールサイトごとに 1 個</strong>（<code>Store::generic_send_cache</code>）で、
+再コンパイルした本体も別の呼び出し元にインライン展開された複製も同じ
+表を引く。解放はしない。</li>
+<li>多クラスのサイトでは、クラスは違っても解決先は同じメソッドであることが
+多い（<code>is_a?</code>、<code>nil?</code>、<code>respond_to?</code> など。ruby-bench では 1 エントリ
+だった頃のミスの 96% が直前と同じ FuncId に解決していた）。admission は
+クラスごとなので、1 エントリではクラスが変わるたびに探索し直していた。</li>
+<li><code>jit_generic_send_check</code> のミス経路は、リファインメントが 1 つも有効で
+なく、レシーバが <code>true</code> / <code>false</code> でなく、解決先が public（または
+関数呼び出し形）なら、グローバルメソッドキャッシュを 1 回引いて PMC に
+記録するだけで済ませる（<code>generic_send_resolve</code>）。それ以外は
+<code>runtime::find_method</code> に任せる。</li>
+<li>表のキーは JIT の <code>get_class</code> が返すクラスである。<code>true</code> / <code>false</code> は
+<code>BOOL_CLASS</code>、Integer は fixnum もヒープも <code>Integer</code>。<code>find_method</code> が
+ヒープ Integer に付ける <code>BIGNUM_CLASS</code> のタグは <code>Integer</code> のエントリに
+入れる。<code>TrueClass</code> と <code>FalseClass</code> で解決先が違うメソッド（#713）と、
+フレーム依存の <code>super</code> はエントリを作らず、毎回 <code>jit_generic_send_check</code>
+に来る。</li>
+<li><code>hits</code> は JIT が持つ唯一の「呼び出し回数」で、集合ガードのメンバー選び
+（§3）が読む。32 ビットで、あふれたら 0 に戻る（割合の比較にしか使わない）。</li>
+</ul>
+</li>
 <li><strong>呼び出し</strong>: <code>GenericSend</code> はキャッシュの fid から FuncData を取り、
 wrapper 経由で呼ぶ（self 特化本体へは wrapper が dispatch する）。splat・kw・
 ブロックのない 8 引数以下の呼び出しは、呼び先が単純なシグネチャ
@@ -4880,7 +4923,10 @@ JIT 側では <code>settle_operands_for_runtime_binder</code> が elided のま�
 deopt にとどめる。</p>
 <p>テスト: <code>pic.rs</code> の <code>pic_*</code>、<code>pic_overflow_generic_residual</code>（アリティ差・kw・
 splat+ブロック引数・<code>method_missing</code>・private・<code>alias tag binding</code>）、
-<code>pic_residual_indirect_binding</code>、<code>mono_guard_generic_residual</code>。</p>
+<code>pic_residual_indirect_binding</code>、<code>mono_guard_generic_residual</code>。表キャッシュは
+<code>tests/generic_send_cache.rs</code>（16 を超えるクラス、クラスごとの解決先、
+<code>true</code> / <code>false</code>、Bignum、再定義、拒否される呼び先、特異クラス、
+リファインメント、残余からの集合ガードへの昇格）。</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="escape-analysis-eliding-array-and-range-literals-and-rest"><a class="header" href="#escape-analysis-eliding-array-and-range-literals-and-rest">Escape analysis: eliding Array and Range literals and <code>*rest</code></a></h1>
 <p><code>[a, b].max</code>, <code>[:get, :head].include?(verb)</code>, <code>[x, y].first</code>,
