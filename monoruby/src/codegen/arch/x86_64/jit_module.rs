@@ -34,6 +34,7 @@ impl JitModule {
         let stack_overflow = jit.label();
         let write_barrier = jit.label();
         let ivar_ty_observe = jit.label();
+        let recompile_thunk = jit.label();
 
         // dispatch table.
         let entry_unimpl = jit.get_current_address();
@@ -63,6 +64,7 @@ impl JitModule {
             entry_panic,
             write_barrier,
             ivar_ty_observe,
+            recompile_thunk,
             vm_dispatch: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             trace_base: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             dispatch: dispatch.into_boxed_slice().try_into().unwrap(),
@@ -195,6 +197,28 @@ impl JitModule {
         self.restore_registers();
         monoasm! { &mut self.jit,
             popq rax;
+            ret;
+        }
+
+        // The shared half of every recompile / salvage point (see the field
+        // doc): the request is in rax. The site's rsp is 16-byte aligned and
+        // the `call` that got here pushed 8 bytes, hence the extra 8.
+        let label = self.recompile_thunk.clone();
+        monoasm! { &mut self.jit,
+        label:
+            subq rsp, 8;
+        }
+        self.save_registers();
+        monoasm! { &mut self.jit,
+            movq rdi, r12;
+            movq rsi, r14;
+            movq rdx, rax;
+            movq rax, (crate::codegen::compiler::jit_recompile_request);
+            call rax;
+        }
+        self.restore_registers();
+        monoasm! { &mut self.jit,
+            addq rsp, 8;
             ret;
         }
     }
