@@ -316,6 +316,52 @@ CRuby のヘッダでビルドした（monoruby では読めない）`.so` が�
   CRuby の gem home に入れると同じ gem の CRuby ビルドと上書きし合う。
   ホストの gem ディレクトリは従来どおり `GEM_PATH`（`Gem.path`）に残り、
   default gem の spec（`Gem.default_specifications_dir`）もホストのまま。
+- **CRuby 向けのビルド済み gem よりソース版を取る**（#2584）。C 拡張を持つ
+  gem は 1 つの版をソース（platform `ruby`）とプラットフォーム別のビルド
+  済み（`google-protobuf-4.37.1-x86_64-linux-gnu`）の両方で配ることが多く、
+  rubygems も Bundler もローカルのプラットフォームに合うビルド済みのほうを
+  選ぶ。中の `.so` は CRuby の ABI 向けで monoruby は読めず、ソースが
+  入っていないので §3.24 の建て直しもできない。そこで monoruby では、同じ
+  版にソース版があればそちらを選び、層でビルドする。`Gem.platforms` を
+  `["ruby"]` にする（TruffleRuby の方式）のではなく「両方あるときの優先
+  順位」にしてあるのは、ホストが入れたプラットフォーム別の gem を読める
+  ままにするため。
+  - **譲るのは Ruby の版に上限があるビルド済みだけ**
+    （`Gem::Platform.monoruby_bound_to_cruby_abi?`）。拡張は CRuby の ABI
+    ごとにコンパイルするので、rake-compiler / rb-sys はビルド済み gem に
+    `required_ruby_version: >= 3.2, < 4.1.dev` のような範囲を付ける。
+    実行ファイルやライブラリを包むだけの gem（thruster、tailwindcss-ruby、
+    sass-embedded、libv8-node、litestream）は上限を付けておらず、その
+    ソース版は中身が空か一からのビルドなので、従来どおりプラットフォーム版
+    を取る。ffi / nokogiri / prism / sqlite3 は monoruby が拡張の代役を
+    持つので、上限があってもビルド済みのまま
+    （`Gem::Platform::REUSE_AS_BINARY_ON_MONORUBY`。環境変数
+    `MONORUBY_BINARY_GEMS` に名前を並べると足せる）。
+  - **`gem install`**: `Gem::Resolver::InstallerSet#find_all` と
+    `Gem::Resolver#select_local_platforms` の結果から、同じ名前・同じ版の
+    ソース版がある「譲る」候補を外す
+    （`stdlib/monoruby_hooks/rubygems_resolver.rb`）。前者がコマンドラインで
+    名指しした gem、後者が依存 gem の選択に効く。
+  - **インストール済みの gem の順序**: `Gem::Specification._resort!` は
+    同じ版ならプラットフォーム別を先に並べる。monoruby の gem home に
+    ソース版、ホストにビルド済みがあるとビルド済みが activate されて
+    しまうので、ここでもソース版を前に出す。
+  - **Bundler**: リゾルバには手を入れない。lockfile は CRuby が作るものと
+    同じで、`ruby` プラットフォームを含んでいれば全ての変種が載る。その
+    中からの選択（`MatchPlatform.select_best_local_platform_match`、先頭の
+    「missing でないもの」がインストール / activate される）でソース版を
+    前に出す（`monoruby_hooks/bundler_match_platform.rb`）。ホストの
+    `bundle install` が入れた束はビルド済みだけが入っているので
+    `Bundler.setup` は従来どおりそれを使う。一方 monoruby の
+    `bundle install` は、ビルド済みがソース版の代わりに入っている束を
+    「未完了」とみなし（`Definition#missing_specs?`、
+    `monoruby_hooks/bundler_definition.rb`）、ソース版を monoruby の gem
+    home に入れてビルドする。lockfile は書き換わらない。
+  - lockfile の `PLATFORMS` に `ruby` が無く、ビルド済みの変種しか載って
+    いない場合は選びようがないので従来どおり（`bundle lock
+    --add-platform ruby` で載る）。
+  - `tests/gem_source_variant.rs`（リモートは代役、gem は fixture で
+    オフライン）。
 - **`require` の gem フォールバック**: monoruby の `require` はホストの
   gem の `lib/` をプローブ結果から知っているが、monoruby 自身の gem home
   に入った gem は知らない。`$LOAD_PATH` にもそこにも無いときに
@@ -958,6 +1004,20 @@ liquid-compile 26 → 38、graphql 18 → 38）。原因は二つ。
 
 1 は直し（下記）、2 は層では消せないので **strscan だけ Ruby 実装に戻した**。
 stringio / zlib は C 拡張のまま。
+
+同じ理由で **racc のパーサランタイムも Ruby 側を使う**。racc gem の
+`racc/parser.rb` は C 拡張 `racc/cparse` を `require` し、LoadError なら
+同じ表駆動ループの Ruby 版（`_racc_do_parse_rb`）に落ちる。拡張はトークン
+ごとに `next_token`、還元ごとにアクションメソッドを Ruby へ呼び返すので、
+時間の大半が層の往復になる。`stdlib/racc/cparse.rb` がその LoadError を
+上げる（`require "racc/cparse"` で gem の `cparse.so` より先に見つかる。
+monoruby が `gem install racc` でビルドした `cparse.so` があっても
+こちらが勝つ: `Globals::built_override_of_stand_in`）。parser gem
+（`Parser::Ruby33`）で 2,463 行のファイルを解析する時間は、拡張で
+最小 90〜93 ms、Ruby ランタイムで 38〜43 ms（CRuby 4.0.9 + YJIT + 拡張は
+55〜66 ms）。プログラムが racc を読む前に自分で
+`Racc_No_Extensions = false` と置いた場合だけ拡張を読む
+（`tests/racc_runtime.rs`、`bin/test-gems` の 4）。
 
 - **strscan**: `stdlib/strscan.rb` は #1800 前の実装（照合はバイト位置の
   suffix に対する `String#__strscan_match` 1 回、MatchData を作らず `$~`
