@@ -5118,10 +5118,12 @@ impl AbstractState {
             // length or a non-Array operand (whose bind may coerce or
             // raise) falls back to the generic runtime inside the emitted
             // code. No keywords exist on either side (`kw_may_exists` /
-            // `no_keyword`), so no kw-rest guard is needed, and without
-            // keyword syntax at the call site no ruby2_keywords promotion
-            // can apply. A non-forwarding splat operand is an ordinary
-            // evaluated slot, so no source routing applies either.
+            // `no_keyword`), so no kw-rest guard is needed. An Array
+            // whose last element is a `ruby2_keywords` Hash still carries
+            // keywords in flight, for which this callee gets an unflagged
+            // copy: the lowering leaves that Array to the runtime too. A
+            // non-forwarding splat operand is an ordinary evaluated slot,
+            // so no source routing applies either.
             self.materialize_virtual_args(ir, callsite);
             self.write_back_recv_and_callargs(ir, callsite);
             let error = ir.new_error(self);

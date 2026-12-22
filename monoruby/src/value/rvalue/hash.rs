@@ -121,6 +121,11 @@ pub const HASH_CONTENT_TAG_IDENT: usize = 1;
 /// (The boxed form uses the `HashContent` discriminant instead.)
 pub const HASH_INLINE_IDENT_BIT: u8 = IDENT_BIT;
 
+/// The `ruby2_keywords` bit within the `ty_flags` byte, in either
+/// representation: the Hash is "keywords in flight" when it ends a
+/// splatted argument list.
+pub const HASH_R2K_BIT: u8 = R2K_BIT;
+
 /// The boxed default slot, addressed from the start of the `RValue`. It holds
 /// an `Option<Box<HashDefault>>`, so the word is null exactly when no default
 /// is set; otherwise it points at a discriminant followed by the payload.
