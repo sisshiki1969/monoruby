@@ -280,10 +280,11 @@ struct Metadata {          // rvalue.rs
 | 2 | `0b0000_0100` | CHILLED(`Symbol#to_s` 由来の準 frozen 文字列) |
 | 3 | `0b0000_1000` | **OLD**(old 世代へ昇格済み) |
 | 4 | `0b0001_0000` | WB_UNPROTECTED(shady 用に予約。現状**未使用** — §7.3) |
-| 5 | `0b0010_0000` | 空き(旧 REMEMBERED。「remembered set 登録済み」は専用ビットではなく **`OLD ∧ ¬WB_ARMED` で導出**する) |
+| 5 | `0b0010_0000` | FSTR(fstring 表に登録された String。旧 REMEMBERED で、「remembered set 登録済み」は専用ビットではなく **`OLD ∧ ¬WB_ARMED` で導出**する) |
 | 6 | `0b0100_0000` | **WB_ARMED**(old かつ未 remembered = 書き込みバリアの slow path 対象) |
 | 7 | `0b1000_0000` | CHILLED_LITERAL(リテラル由来の chilled 文字列;警告文言の出し分け用) |
-| 8..15 | 上位バイト | **age**(生存回数;`RGENGC_OLD_AGE` で昇格。上位バイトは age 専用 — 下位バイトのフラグはここに置かないこと) |
+| 8..14 | `0x7f00` | **age**(生存回数;`RGENGC_OLD_AGE` で昇格、`AGE_MAX` = 127 で飽和。`set_age` がまとめて書き換えるので、下位バイトのフラグはここに置かないこと) |
+| 15 | `0x8000` | FINALIZER(`ObjectSpace.define_finalizer` の表 `globals::FinalizerTable` にエントリがある。CRuby の `FL_FINALIZE` 相当。`dup` / `clone` はこのビットが立っているときだけ表を引く。`NEWBORN_FLAG_MASK` には含めず、コピーはビットなしで始まる) |
 
 新規オブジェクトは `flag == 1` なので、OLD / WB_ARMED はともに 0
 (= young・バリア対象外)、age は 0 から始まる。

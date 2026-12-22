@@ -5067,6 +5067,9 @@ fn objectspace_define_finalizer_errors() {
     run_test_error(r#"ObjectSpace.define_finalizer(:sym){ 1 }"#);
     // undefine on a frozen object raises FrozenError
     run_test_error(r#"o = Object.new; o.freeze; ObjectSpace.undefine_finalizer(o)"#);
+    // and so does define
+    run_test_error(r#"ObjectSpace.define_finalizer(Object.new.freeze, proc { })"#);
+    run_test_error(r#"ObjectSpace.define_finalizer("a".freeze) { }"#);
 }
 
 #[test]

@@ -2472,6 +2472,7 @@ fn clone(
     if class_id != HASH_CLASS {
         v.change_class_fresh(class_id);
     }
+    globals.finalizers.copy(lfp.self_val(), v);
     Ok(v)
 }
 

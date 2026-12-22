@@ -509,13 +509,8 @@ fn array_empty(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/clone.html]
 #[monoruby_builtin]
-fn clone(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let recv = lfp.self_val();
-    let mut cloned = Value::array_with_class(recv.as_array_inner().clone(), recv.class());
-    if recv.is_frozen() {
-        cloned.set_frozen();
-    }
-    Ok(cloned)
+fn clone(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(array_clone_extern(lfp.self_val(), globals))
 }
 
 fn array_clone(
@@ -541,29 +536,26 @@ fn array_clone(
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
     ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
-        r#gen.emit_array_clone(array_clone_extern as *const () as u64)
+        // `emit_array_dup` is the `f(recv, globals)` call sequence.
+        r#gen.emit_array_dup(array_clone_extern as *const () as u64)
     });
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, class_id.id());
     true
 }
 
-extern "C" fn array_clone_extern(val: Value) -> Value {
+extern "C" fn array_clone_extern(val: Value, globals: &mut Globals) -> Value {
     let mut cloned = Value::array_with_class(val.as_array_inner().clone(), val.class());
     if val.is_frozen() {
         cloned.set_frozen();
     }
+    globals.finalizers.copy(val, cloned);
     cloned
 }
 
 #[monoruby_builtin]
 fn dup(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let recv = lfp.self_val();
-    let real_class_id = recv.real_class(&globals.store).id();
-    Ok(Value::array_with_class(
-        recv.as_array_inner().clone(),
-        real_class_id,
-    ))
+    Ok(array_dup_extern(lfp.self_val(), globals))
 }
 
 fn array_dup_inline(
@@ -596,9 +588,11 @@ fn array_dup_inline(
     true
 }
 
-extern "C" fn array_dup_extern(val: Value, globals: &Globals) -> Value {
+extern "C" fn array_dup_extern(val: Value, globals: &mut Globals) -> Value {
     let real_class_id = val.real_class(&globals.store).id();
-    Value::array_with_class(val.as_array_inner().clone(), real_class_id)
+    let copy = Value::array_with_class(val.as_array_inner().clone(), real_class_id);
+    globals.finalizers.copy(val, copy);
+    copy
 }
 
 ///
