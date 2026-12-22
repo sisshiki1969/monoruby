@@ -6021,8 +6021,13 @@ fn public_send(
     // frame: the scope that wrote the `public_send`. Written by one of
     // the Ruby-written core methods it is that method's spelling of
     // `rb_funcallv_public`, which asks the class itself first
-    // (`Executor::public_funcall_refinements`).
-    let set = if vm.called_by_core() {
+    // (`Executor::public_funcall_refinements`) and, unlike
+    // `Kernel#public_send`, applies the ordinary protected rule: the
+    // `self` of the frame that makes the call — the core method's, so
+    // the receiver of `inject` for `Enumerable#inject(:name)` — may call
+    // a protected method of its own kind (#2654).
+    let by_core = vm.called_by_core();
+    let set = if by_core {
         vm.public_funcall_refinements(globals, receiver, method)
     } else {
         vm.ruby_level_refinements(globals)
@@ -6031,10 +6036,17 @@ fn public_send(
     if let Some(entry) = globals
         .store
         .check_method_with_refinements(class_id, method, set)
-        && matches!(
-            entry.visibility(),
-            Visibility::Private | Visibility::Protected
-        )
+        && match entry.visibility() {
+            Visibility::Private => true,
+            Visibility::Protected => {
+                !by_core || {
+                    // `called_by_core` saw the caller's frame.
+                    let caller_self = vm.cfp().prev().unwrap().lfp().self_val();
+                    !Executor::protected_callable_from(globals, &entry, caller_self)
+                }
+            }
+            _ => false,
+        }
     {
         let mut mm_args = Vec::with_capacity(args.len());
         mm_args.push(Value::symbol(method));
