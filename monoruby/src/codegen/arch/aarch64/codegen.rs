@@ -274,6 +274,83 @@ impl Codegen {
         );
     }
 
+    /// `yield_block` / `yield_proxy` (see the field docs): the block a
+    /// `yield` calls, resolved without leaving machine code when its
+    /// handler is a Proc or the block literal of a caller. Twin of x86
+    /// `gen_yield_block`; in x22 (and x10 / x0 for `yield_proxy`), out
+    /// x0 = outer frame (0: ask `get_yield_data`), x1 = FuncId (0: a
+    /// `Symbol#to_proc` Proc). Clobbers x9-x11. Called via `bl`.
+    pub(in crate::codegen) fn a64_gen_yield_block(&mut self) {
+        let yield_block = self.yield_block.clone();
+        let yield_proxy = self.yield_proxy.clone();
+        let home_loop = self.jit.label();
+        let home = self.jit.label();
+        let proc_ret = self.jit.label();
+        let find = self.jit.label();
+        let found = self.jit.label();
+        let hop = self.jit.label();
+        let fail = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            yield_block:
+            mov x10, x22;
+            home_loop:
+            ldur x0, [x10, #(-(LFP_OUTER as i32))];
+            cbz x0, home;
+            mov x10, x0;
+            b home_loop;
+            home:
+            ldur x0, [x10, #(-(LFP_BLOCK as i32))];
+            tbnz x0, #(0), yield_proxy;
+            cbz x0, fail;
+            mov x9, (0b111u64);
+            tst x0, x9;
+        );
+        self.jit.bcond_label(Cond::Ne, &fail);
+        monoasm_arm64!(&mut self.jit,
+            ldrb w9, [x0, #(RVALUE_OFFSET_TY as u32)];
+            cmp x9, #(ObjTy::PROC.get() as u32);
+        );
+        self.jit.bcond_label(Cond::Ne, &fail);
+        monoasm_arm64!(&mut self.jit,
+            // A Proc: its own outer frame (0: not answered) and FuncId.
+            ldr w1, [x0, #(PROC_FUNCID_OFFSET as u32)];
+            ldr x0, [x0, #(PROC_OUTER_OFFSET as u32)];
+            cmp x1, #(SYMBOL_TO_PROC_BODY_FUNCID.get());
+        );
+        self.jit.bcond_label(Cond::Ne, &proc_ret);
+        monoasm_arm64!(&mut self.jit,
+            mov x1, (0u64);
+            proc_ret:
+            ret;
+            yield_proxy:
+            ldr x11, [x19, #(EXECUTOR_CFP as u32)];
+            find:
+            ldur x9, [x11, #(-(CFP_LFP as i32))];
+            cmp x9, x10;
+        );
+        self.jit.bcond_label(Cond::Eq, &found);
+        monoasm_arm64!(&mut self.jit,
+            ldr x11, [x11];
+            cbnz x11, find;
+            fail:
+            mov x0, (0u64);
+            ret;
+            found:
+            // depth: bits 1..=16 of the handler.
+            lsl x9, x0, #(47);
+            lsr x9, x9, #(48);
+            cbz x9, fail;
+            hop:
+            ldr x11, [x11];
+            cbz x11, fail;
+            sub x9, x9, #(1u32);
+            cbnz x9, hop;
+            lsr x1, x0, #(17);
+            ldur x0, [x11, #(-(CFP_LFP as i32))];
+            ret;
+        );
+    }
+
     /// VM-side safepoint poll. If any lane of the poll word is set (GC
     /// request, preempt tick, pending signal — see poll_flag.rs), call
     /// `exec_gc`. The hot path is a load and a fall-through `cbz`.

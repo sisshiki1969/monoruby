@@ -797,6 +797,12 @@ impl Lfp {
         unsafe { &mut *(self.sub(LFP_META as _) as *mut Meta) }
     }
 
+    /// Give the frame of a method whose body has just been compiled
+    /// (`runtime::lazy_compile_entry`) the body's register count.
+    pub(crate) fn set_reg_num(&mut self, reg_num: u16) {
+        self.meta_mut().set_reg_num(reg_num);
+    }
+
     ///
     /// Turn this frame into the frame of another function: for a native
     /// method that runs a second native method of the same shape (same

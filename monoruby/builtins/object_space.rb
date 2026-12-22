@@ -90,10 +90,11 @@ module ObjectSpace
   end
 
   # Register a finalizer for +obj+. The finalizer (a callable or block,
-  # invoked with the object's id) is run at program termination. monoruby
-  # never runs finalizers asynchronously at GC time, which the spec
-  # explicitly permits. The actual registry lives in the runtime; the
-  # private +__register_finalizer+ primitive records the pair.
+  # invoked with the object's id) is run once a collection has found
+  # +obj+ unreachable, at the safepoint that ran the collection, or at
+  # program termination if +obj+ lives that long. The actual registry
+  # lives in the runtime; the private +__register_finalizer+ primitive
+  # records the pair.
   def self.define_finalizer(obj, *args, &block)
     callable = block || args[0]
     if callable.nil?

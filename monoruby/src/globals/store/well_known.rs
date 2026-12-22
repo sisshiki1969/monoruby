@@ -832,6 +832,7 @@ impl Store {
     /// formats directly. Called once, when the builtins (the Rust ones and
     /// the Ruby core library) have finished defining themselves.
     pub(crate) fn record_builtin_to_s(&mut self) {
+        self.record_proc_call();
         let resolved = TO_S_SHORTCUT_CLASSES.map(|class_id| {
             self.search_method_by_class_id(class_id, IdentId::TO_S)
                 .and_then(|e| e.func_id())

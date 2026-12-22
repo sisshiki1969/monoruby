@@ -1,4 +1,6 @@
 use super::*;
+use jitgen::asmir::AsmIr;
+use jitgen::{AbstractState, JitContext};
 
 //
 // Proc class
@@ -16,7 +18,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.store[PROC_CLASS].clear_alloc_func();
     globals.define_builtin(
         PROC_CLASS,
-        builtin_sig("call", CALL_SIG).aliases(&["[]", "yield", "==="]),
+        builtin_sig("call", CALL_SIG)
+            .aliases(&["[]", "yield", "==="])
+            .inline(inline_gen2!(proc_call_inline)),
     );
     globals.define_builtin_func(PROC_CLASS, "binding", binding_, 0);
     globals.define_builtin_func(PROC_CLASS, "source_location", source_location, 0);
@@ -409,6 +413,48 @@ fn call(
     }
     let bh = lfp.block();
     vm.invoke_proc_with_block(globals, &proc, args, bh, kw)
+}
+
+///
+/// `recv.call(..)` (and `recv.(..)`, `recv[..]`, `recv.yield(..)`,
+/// `recv === x`) with no block: the generic `yield`, to the Proc in the
+/// receiver's slot instead of the frame's block (`AsmInst::Yield` with
+/// `proc`).
+///
+/// A `yield` to a Proc and `Proc#call` are the same operation: the block
+/// frame is built on the caller's frame from the Proc's outer frame and
+/// FuncId, and the block's own entry binds the arguments as a proc or as
+/// a lambda does. So the native method's frame, its argument Array and
+/// the block invoker all go, and a call with the block's exact number of
+/// plain arguments copies them straight into its frame. `Proc#call`
+/// pushes no frame a backtrace would show, so nothing observable changes.
+///
+/// A call that passes a block is left to the native method: a `yield`
+/// has no block to hand on. So is a `Symbol#to_proc` Proc, which has no
+/// block body: the guard in front of the yield deopts on one, and a site
+/// that keeps meeting them is stamped and declined here from its
+/// recompile on (`AbstractState::compile_proc_call`).
+///
+fn proc_call_inline(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let callsite = &store[callid];
+    if recv_class.is_none()
+        || callsite.block_arg.is_some()
+        || callsite.block_fid.is_some()
+        || callsite.forwarding
+        || state.pc().impure_helper()
+    {
+        return false;
+    }
+    state.compile_proc_call(ir, ctx, store, callid);
+    true
 }
 
 ///

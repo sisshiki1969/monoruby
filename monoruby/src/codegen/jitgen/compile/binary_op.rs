@@ -1,4 +1,5 @@
 use crate::bytecodegen::BinOpK;
+use crate::codegen::jitgen::lir::ImmediateIsA;
 use crate::executor::BinaryOpFn;
 use crate::executor::inline::InlineFuncInfo;
 
@@ -975,6 +976,298 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// `+ - * /` at a site whose operands are a mix of fixnums and Floats:
+    /// compute in an fpr whichever each operand turns out to be, instead of
+    /// compiling the inline cache's last pair and leaving on every other
+    /// one (#2651).
+    ///
+    /// The profile is the PMC plus the pair still sitting in the inline
+    /// cache (*ic*): the interpreter's fixnum fast path stamps
+    /// `Integer`/`Integer` into the cache without recording, so that pair
+    /// reaches the PMC only when another one displaces it. A class the
+    /// abstract state proves for an operand replaces what the profile says
+    /// of that side — `s += x` with `s` a proven Float is a site whose
+    /// argument alone varies, and the two-arm dispatch of step 2 is not
+    /// even attempted for it.
+    ///
+    /// **Form A** — every observed pair holds a Float, and nothing but
+    /// fixnums and Floats was seen:
+    ///
+    /// ```text
+    ///         [both fixnums?            -> exit]   only if both sides can be
+    ///         lhs, rhs -> fpr (a fixnum is converted, anything else exits)
+    ///         op
+    /// ```
+    ///
+    /// No arms, no merge: the result is an unboxed Float like a
+    /// monomorphic Float site's. Its exits are counter-gated recompiles:
+    /// the pair that left runs in the interpreter, which puts it in the
+    /// inline cache or the PMC, so the recompile finds it in the profile
+    /// and compiles form B, or a wider form A. The first of them stamps
+    /// the site (`RecompileReason::NumericMix`, one-shot); at a stamped
+    /// site (*mixed*) they are `BecamePolymorphic`, which the unit's
+    /// recompile budget bounds.
+    ///
+    /// **Form B** — a fixnum-fixnum pair or another class was seen:
+    ///
+    /// ```text
+    ///         lhs fixnum? rhs fixnum?   -> float   (only if the pair was seen)
+    ///         <Integer#op>              its exits (overflow, zero divisor) -> slow
+    ///         br merge
+    ///  float: lhs, rhs -> fpr           anything but a fixnum / Float -> slow
+    ///         op                        (two fixnums -> slow if there is no fixnum arm)
+    ///         br merge
+    ///   slow: <generic helper>
+    ///  merge:
+    /// ```
+    ///
+    /// The arms disagree on the kind of the result, so the merge is a
+    /// boxed value — which is what `binary_dispatch` declines such a site
+    /// for, to keep a Float site's result unboxed. Here the alternative is
+    /// a side exit on every execution of the other pair.
+    ///
+    /// Returns `Ok(false)`, with *state* and *ir* untouched, for a site
+    /// that is no such mix.
+    ///
+    #[allow(clippy::too_many_arguments)]
+    fn numeric_dispatch(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        kind: BinOpK,
+        dst: Option<SlotId>,
+        lhs: SlotId,
+        rhs: SlotId,
+        ic: Option<(CachedClass, CachedClass)>,
+        // The site is stamped by a fixnum body's arithmetic exit
+        // (`compile_binary` 2a).
+        overflowed: bool,
+        bc_pos: BcIndex,
+    ) -> JitResult<bool> {
+        if !matches!(kind, BinOpK::Add | BinOpK::Sub | BinOpK::Mul | BinOpK::Div) {
+            return Ok(false);
+        }
+        // The site is stamped by an exit of a body compiled for fewer
+        // pairs than it meets (`RecompileReason::NumericMix`).
+        let mixed = self.iseq().get_pc(bc_pos).numeric_mixed();
+        let Some(callid) = self.store.get_callsite_id(self.iseq_id(), bc_pos) else {
+            return Ok(false);
+        };
+        if !self.store[callid].is_simple() || ir.deopts_redirected() {
+            return Ok(false);
+        }
+        let binop = BinaryOp::Arith(kind);
+        let op: IdentId = binop.into();
+
+        // ---- what each side can be.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Num {
+            Fixnum,
+            Float,
+            Other,
+        }
+        let of_class = |class: CachedClass| {
+            if class == CachedClass::INTEGER {
+                Num::Fixnum
+            } else if class == CachedClass::FLOAT {
+                Num::Float
+            } else {
+                // A heap Integer (`BIGNUM_CLASS`) included.
+                Num::Other
+            }
+        };
+        let proven = |class: Option<ClassId>| class.map(|c| of_class(CachedClass::from_class(c)));
+        let (lhs_proven, rhs_proven) = (proven(state.class(lhs)), proven(state.class(rhs)));
+        if lhs_proven == Some(Num::Other)
+            || rhs_proven == Some(Num::Other)
+            || (lhs_proven.is_some() && rhs_proven.is_some())
+        {
+            return Ok(false);
+        }
+        let pmc = &self.store[callid].pmc;
+        // (lhs Float, lhs fixnum, rhs Float, rhs fixnum, a fixnum-fixnum
+        // pair, a pair this code has no arm for)
+        let (mut lf, mut li, mut rf, mut ri, mut ii) = (false, false, false, false, false);
+        let mut other = pmc.overflow() != 0;
+        let pairs = pmc
+            .entries()
+            .iter()
+            // The inline cache's pair is in the PMC too, unless it is the
+            // fast path's.
+            .filter(|e| Some((e.recv, e.arg)) != ic.map(|(l, r)| (l, Some(r))))
+            .map(|e| (e.recv, e.arg, e.count <= 1))
+            .chain(ic.map(|(l, r)| (l, Some(r), false)));
+        for (l, r, once) in pairs {
+            let l = lhs_proven.unwrap_or_else(|| of_class(l));
+            let r = rhs_proven.unwrap_or_else(|| r.map_or(Num::Other, of_class));
+            let no_float = l != Num::Float && r != Num::Float;
+            // A pair without a Float that the site took in one streak
+            // only, and is not taking now, is its history (a warm-up on
+            // Integers, an accumulator's first `nil`) rather than part of
+            // the mix: three arms for it would box every result of a site
+            // that computes Floats from here on. Should it come back, the
+            // exits below stamp the site, and a stamped site counts
+            // everything it ever saw.
+            if once && no_float && !overflowed && !mixed {
+                continue;
+            }
+            if l == Num::Other || r == Num::Other {
+                other = true;
+                continue;
+            }
+            lf |= l == Num::Float;
+            li |= l == Num::Fixnum;
+            rf |= r == Num::Float;
+            ri |= r == Num::Fixnum;
+            ii |= l == Num::Fixnum && r == Num::Fixnum;
+        }
+        // A mix only: a Float on some side, and a side that is either.
+        if !(lf || rf) || !((lf && li) || (rf && ri)) {
+            return Ok(false);
+        }
+        if state.is_bigint_literal_sign(lhs).is_some()
+            || state.is_bigint_literal_sign(rhs).is_some()
+        {
+            return Ok(false);
+        }
+        if !self.basic_op_assumable(CachedClass::INTEGER, op)
+            || !self.basic_op_assumable(CachedClass::FLOAT, op)
+        {
+            return Ok(false);
+        }
+        let fop = |float: bool, fixnum: bool| match (float, fixnum) {
+            (true, true) => FOpClass::Numeric,
+            (true, false) => FOpClass::Float,
+            _ => FOpClass::Integer,
+        };
+        let info = FBinOpInfo {
+            lhs,
+            rhs,
+            lhs_class: fop(lf, li),
+            rhs_class: fop(rf, ri),
+        };
+
+        if !ii && !other {
+            // ---- form A.
+            if let Some(target) = self.recv_miss_recompile_target() {
+                let reason = if mixed || overflowed {
+                    RecompileReason::BecamePolymorphic
+                } else {
+                    RecompileReason::NumericMix
+                };
+                ir.recompile_deopts(reason, target);
+            }
+            if li && ri {
+                // Two fixnums answer an Integer, which this body cannot.
+                let ok = self.label();
+                state.load(ir, lhs, GP::Rdi);
+                state.load(ir, rhs, GP::Rsi);
+                let deopt = ir.new_deopt(state);
+                ir.push(AsmInst::BrClassNe(GP::Rdi, CachedClass::INTEGER, ok));
+                ir.push(AsmInst::GuardClass(GP::Rsi, CachedClass::FLOAT, deopt));
+                ir.push(AsmInst::Label(ok));
+            }
+            state.binop_float(ir, kind, dst, info);
+            ir.end_deopt_recompile();
+            self.record_bop_dep(CachedClass::INTEGER, op);
+            self.record_bop_dep(CachedClass::FLOAT, op);
+            // Pure arithmetic, as the monomorphic Integer / Float bodies.
+            self.restore_unfrozen(dst);
+            return Ok(true);
+        }
+
+        // ---- form B.
+        //
+        // The helper has an error exit, which a frameless body cannot
+        // contain: it would cost the callee its frame, and a method this
+        // small is mostly its call. While the profile holds nothing but
+        // fixnums and Floats, such a body leaves where the others branch
+        // to the helper — through the stamping exit of a fixnum body
+        // (step 4), so a site that does overflow, or meets another class,
+        // gets the helper, and the frame, from the recompile on.
+        let exit_target = (self.in_frameless_frame() && !other && !overflowed)
+            .then(|| self.recv_miss_recompile_target())
+            .flatten();
+        let is_func_call = self.store[callid].is_func_call();
+        let state_save = state.clone();
+        let ir_save = ir.save();
+        let (entry, merge) = self.declare_merge(state, ir, &[lhs, rhs], dst);
+        let slow = self.label();
+        let float_arm = self.label();
+        let arm_exits = |ir: &mut AsmIr| match exit_target {
+            Some(target) => ir.recompile_deopts(RecompileReason::IntegerOverflow, target),
+            None => ir.redirect_deopts(slow),
+        };
+        let end_arm_exits = |ir: &mut AsmIr| {
+            ir.end_deopt_recompile();
+            ir.end_deopt_redirect();
+        };
+
+        if ii {
+            // ---- the fixnum arm.
+            let mut iarm = entry.clone();
+            iarm.load(ir, lhs, GP::Rdi);
+            ir.push(AsmInst::BrClassNe(GP::Rdi, CachedClass::INTEGER, float_arm));
+            iarm.guard_class_state(lhs, CachedClass::INTEGER);
+            iarm.load(ir, rhs, GP::Rsi);
+            ir.push(AsmInst::BrClassNe(GP::Rsi, CachedClass::INTEGER, float_arm));
+            iarm.guard_class_state(rhs, CachedClass::INTEGER);
+            // Overflow and a zero divisor are the helper's to answer.
+            arm_exits(ir);
+            let outcome = self.fire_binary_inline(
+                &mut iarm,
+                ir,
+                op,
+                lhs,
+                rhs,
+                CachedClass::INTEGER,
+                Some(CachedClass::INTEGER),
+                bc_pos,
+                None,
+            );
+            end_arm_exits(ir);
+            if !matches!(outcome, Some(BinaryInlineOutcome::Done)) {
+                ir.restore(ir_save);
+                *state = state_save;
+                return Ok(false);
+            }
+            self.end_arm(iarm, ir, &merge, true);
+        }
+
+        // ---- the float arm: every other pair of fixnums and Floats.
+        ir.push(AsmInst::Label(float_arm));
+        let mut farm = entry.clone();
+        if !ii && li && ri {
+            // No fixnum arm: two fixnums take the helper.
+            let ok = self.label();
+            farm.load(ir, lhs, GP::Rdi);
+            farm.load(ir, rhs, GP::Rsi);
+            ir.push(AsmInst::BrClassNe(GP::Rdi, CachedClass::INTEGER, ok));
+            ir.push(AsmInst::BrClassNe(GP::Rsi, CachedClass::INTEGER, ok));
+            ir.push(AsmInst::Br(slow));
+            ir.push(AsmInst::Label(ok));
+        }
+        arm_exits(ir);
+        farm.binop_float(ir, kind, dst, info);
+        end_arm_exits(ir);
+        self.record_bop_dep(CachedClass::INTEGER, op);
+        self.record_bop_dep(CachedClass::FLOAT, op);
+        self.end_arm(farm, ir, &merge, exit_target.is_none());
+
+        // ---- the residual arm: overflow, a zero divisor, a Bignum, any
+        // other class.
+        if exit_target.is_none() {
+            ir.push(AsmInst::Label(slow));
+            let mut rest = entry.clone();
+            self.emit_generic_binary(&mut rest, ir, binop, dst, lhs, rhs, false, is_func_call);
+            self.end_arm(rest, ir, &merge, false);
+        }
+
+        self.bind_merge(state, ir, merge);
+        Ok(true)
+    }
+
+    ///
     /// Answer a polymorphic site whose receiver the VM only ever saw as one
     /// (non-numeric) class with a two-arm dispatch around a direct call:
     ///
@@ -1189,10 +1482,34 @@ impl<'a> JitContext<'a> {
                 state.def_C(dst, Immediate::bool(answer));
                 return Ok(BinaryLowering::Emitted);
             }
+            // A value of any class: the test itself, which asks the class
+            // of the value at run time. What can be settled now is the
+            // answer of the classes immediates have — for most targets
+            // "none of them", one test of the tag bits — and, for a class
+            // target, where it stands on the chain of its subclasses, so
+            // that a heap value is one compare of its class's display
+            // instead of a walk to the root.
+            let imm = ImmediateIsA::new(ImmediateIsA::CLASSES.map(|class| {
+                let answer = crate::ancestry::answer(self.store, class, target.id())
+                    .expect("the classes of immediates have class objects");
+                self.assume_ancestry(class, target.id(), answer);
+                answer
+            }));
+            let depth = self.store.display_depth(target.id());
+            if let Some(slot) = self.wants_cond_flags(dst) {
+                // Only the branch ahead reads the answer: left in the
+                // condition flags.
+                let flags = state.gen_kind_of_flags(ir, slot, rhs, target.id(), imm, depth);
+                self.set_cond_flags(slot, flags);
+                return Ok(BinaryLowering::Emitted);
+            }
             state.load(ir, rhs, GP::Rdi);
             ir.push(AsmInst::KindOfConst {
                 reg: GP::Rdi,
                 class: target.id(),
+                imm,
+                depth,
+                flags: false,
             });
             // Leaves `Value::bool` in rax, exactly like the generic helper:
             // `binary_cmp` parks it in *dst*, for the `CondBr` to test.
@@ -1228,6 +1545,21 @@ impl<'a> JitContext<'a> {
         // are a rounding error in practice: ~24 side exits across the whole
         // benchmark set, against 1.8M for the plain `BinCmp` the dispatch
         // does take.
+        //
+        // First of all, `+ - * /` over a mix of fixnums and Floats, which
+        // needs no arm per pair: both kinds of operand unbox into an fpr.
+        // A stamped site (2a, or `RecompileReason::NumericMix`) counts as
+        // well as a polymorphic one: the exit that stamped it may have
+        // left on two fixnums, which the interpreter answers on its fast
+        // path without marking the site.
+        let mixed = self.iseq().get_pc(bc_pos).numeric_mixed();
+        if (polymorphic || overflowed || mixed)
+            && !case_semantics
+            && let BinaryOp::Arith(kind) = binop
+            && self.numeric_dispatch(state, ir, kind, dst, lhs, rhs, ic, overflowed, bc_pos)?
+        {
+            return Ok(BinaryLowering::Emitted);
+        }
         if polymorphic
             && !case_semantics
             && state.class(lhs).is_none()
@@ -1494,8 +1826,36 @@ impl<'a> JitContext<'a> {
                 && !overflowed
                 && lhs_class == CachedClass::INTEGER
                 && rhs_class == Some(CachedClass::INTEGER);
-            if overflow_recompile && let Some(target) = self.recv_miss_recompile_target() {
-                ir.recompile_deopts(RecompileReason::IntegerOverflow, target);
+            // `+ - * /` compiled for one pair of fixnum / Float with a
+            // Float in it gets an exit of the same kind, with a stamp of
+            // its own (`NumericMix`), for its operand guards, the
+            // receiver's included: a site compiled before its operands
+            // started to vary (or by a unit that read the inline cache at
+            // another moment than its neighbours) must not leave on every
+            // other pair for good. `BecamePolymorphic` would not do: two
+            // fixnums are the interpreter's fast path, which writes the
+            // inline cache without marking the site. The recompile then
+            // finds the pair that left in the cache or the PMC, and
+            // `numeric_dispatch` covers it. One-shot per site, as above.
+            let numeric_recompile = !overflowed
+                && !mixed
+                && matches!(
+                    binop,
+                    BinaryOp::Arith(BinOpK::Add | BinOpK::Sub | BinOpK::Mul | BinOpK::Div)
+                )
+                && !overflow_recompile
+                && (lhs_class == CachedClass::INTEGER || lhs_class == CachedClass::FLOAT)
+                && rhs_class.is_some_and(|c| c == CachedClass::INTEGER || c == CachedClass::FLOAT);
+            let heal = if numeric_recompile { None } else { heal };
+            if (overflow_recompile || numeric_recompile)
+                && let Some(target) = self.recv_miss_recompile_target()
+            {
+                let reason = if numeric_recompile {
+                    RecompileReason::NumericMix
+                } else {
+                    RecompileReason::IntegerOverflow
+                };
+                ir.recompile_deopts(reason, target);
             }
             let outcome = self.fire_binary_inline(
                 state,
