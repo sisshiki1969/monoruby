@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="552" viewBox="0 0 900 552" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
 <title id="t">Speed relative to CRuby + YJIT (higher is better)</title>
-<desc id="d">activerecord: ZJIT 0.94x, monoruby 1.14x; lobsters: ZJIT 1.03x, monoruby 0.86x; psych-load: ZJIT 1.00x, monoruby 1.15x; railsbench: ZJIT 0.95x, monoruby 0.73x; matmul: ZJIT 1.25x, monoruby 3.85x; nbody: ZJIT 0.86x, monoruby 3.60x; nqueens: ZJIT 1.31x, monoruby 2.62x; sudoku: ZJIT 1.49x, monoruby 2.74x; optcarrot: ZJIT 1.12x, monoruby 4.99x. ruby-bench on x86-64, 2026-12-21, commit 1e39823.</desc>
+<desc id="d">activerecord: ZJIT 1.11x, monoruby 1.08x; lobsters: ZJIT 1.03x, monoruby 0.95x; psych-load: ZJIT 0.96x, monoruby 1.10x; railsbench: ZJIT 1.06x, monoruby 0.93x; matmul: ZJIT 1.32x, monoruby 4.10x; nbody: ZJIT 0.95x, monoruby 3.74x; nqueens: ZJIT 1.34x, monoruby 2.87x; sudoku: ZJIT 1.56x, monoruby 2.59x; optcarrot: ZJIT 1.25x, monoruby 4.37x. ruby-bench on x86-64, 2026-12-22, commit f31fcc3.</desc>
 <style>
   .card { fill: #ffffff; stroke: rgba(11,11,11,0.10); }
   .t1 { fill: #191919; } .t2 { fill: #666666; }
@@ -16,7 +16,7 @@
 </style>
 <rect class="card" x="0.5" y="0.5" width="899" height="551" rx="12"/>
 <text class="t1" x="28" y="40" font-size="18" font-weight="600">Speed relative to YJIT</text>
-<text class="t2" x="872" y="40" font-size="13" text-anchor="end">higher is better · ruby-bench, x86-64 · 2026-12-21 · commit 1e39823</text>
+<text class="t2" x="872" y="40" font-size="13" text-anchor="end">higher is better · ruby-bench, x86-64 · 2026-12-22 · commit f31fcc3</text>
 <rect class="yjit" x="28" y="62" width="12" height="12" rx="3"/>
 <text class="t1" x="46" y="73" font-size="13">CRuby 4.0.9 + YJIT</text>
 <rect class="zjit" x="205.20000000000002" y="62" width="12" height="12" rx="3"/>
@@ -25,73 +25,71 @@
 <text class="t1" x="407.8" y="73" font-size="13">monoruby</text>
 <line class="base" x1="170.0" y1="98" x2="170.0" y2="494" stroke-width="1"/>
 <text class="t2" x="170.0" y="512" font-size="12" text-anchor="middle">0×</text>
-<line class="grid" x1="235.0" y1="98" x2="235.0" y2="494" stroke-width="1"/>
-<line class="par" x1="300.0" y1="98" x2="300.0" y2="494" stroke-width="1" stroke-dasharray="4 3"/>
-<text class="t2" x="300.0" y="512" font-size="12" text-anchor="middle">1×</text>
-<line class="grid" x1="365.0" y1="98" x2="365.0" y2="494" stroke-width="1"/>
-<line class="grid" x1="430.0" y1="98" x2="430.0" y2="494" stroke-width="1"/>
-<text class="t2" x="430.0" y="512" font-size="12" text-anchor="middle">2×</text>
-<line class="grid" x1="495.0" y1="98" x2="495.0" y2="494" stroke-width="1"/>
-<line class="grid" x1="560.0" y1="98" x2="560.0" y2="494" stroke-width="1"/>
-<text class="t2" x="560.0" y="512" font-size="12" text-anchor="middle">3×</text>
-<line class="grid" x1="625.0" y1="98" x2="625.0" y2="494" stroke-width="1"/>
-<line class="grid" x1="690.0" y1="98" x2="690.0" y2="494" stroke-width="1"/>
-<text class="t2" x="690.0" y="512" font-size="12" text-anchor="middle">4×</text>
-<line class="grid" x1="755.0" y1="98" x2="755.0" y2="494" stroke-width="1"/>
+<line class="grid" x1="242.2" y1="98" x2="242.2" y2="494" stroke-width="1"/>
+<line class="par" x1="314.4" y1="98" x2="314.4" y2="494" stroke-width="1" stroke-dasharray="4 3"/>
+<text class="t2" x="314.4" y="512" font-size="12" text-anchor="middle">1×</text>
+<line class="grid" x1="386.7" y1="98" x2="386.7" y2="494" stroke-width="1"/>
+<line class="grid" x1="458.9" y1="98" x2="458.9" y2="494" stroke-width="1"/>
+<text class="t2" x="458.9" y="512" font-size="12" text-anchor="middle">2×</text>
+<line class="grid" x1="531.1" y1="98" x2="531.1" y2="494" stroke-width="1"/>
+<line class="grid" x1="603.3" y1="98" x2="603.3" y2="494" stroke-width="1"/>
+<text class="t2" x="603.3" y="512" font-size="12" text-anchor="middle">3×</text>
+<line class="grid" x1="675.6" y1="98" x2="675.6" y2="494" stroke-width="1"/>
+<line class="grid" x1="747.8" y1="98" x2="747.8" y2="494" stroke-width="1"/>
+<text class="t2" x="747.8" y="512" font-size="12" text-anchor="middle">4×</text>
 <line class="grid" x1="820.0" y1="98" x2="820.0" y2="494" stroke-width="1"/>
-<text class="t2" x="820.0" y="512" font-size="12" text-anchor="middle">5×</text>
 <text class="t1" x="150" y="118.5" font-size="14" text-anchor="end">activerecord</text>
-<path class="yjit" d="M170 98H297.0Q300.0 98 300.0 101.0V104.0Q300.0 107 297.0 107H170Z"/>
-<path class="zjit" d="M170 109H289.0Q292.0 109 292.0 112.0V115.0Q292.0 118 289.0 118H170Z"/>
-<text class="t2" x="306.0" y="118" font-size="11">0.94×</text>
-<path class="mono" d="M170 120H314.75Q317.75 120 317.75 123.0V126.0Q317.75 129 314.75 129H170Z"/>
-<text class="t1" x="323.7" y="129" font-size="11" font-weight="600">1.14×</text>
+<path class="yjit" d="M170 98H311.44Q314.44 98 314.44 101.0V104.0Q314.44 107 311.44 107H170Z"/>
+<path class="zjit" d="M170 109H327.08Q330.08 109 330.08 112.0V115.0Q330.08 118 327.08 118H170Z"/>
+<text class="t2" x="336.1" y="118" font-size="11">1.11×</text>
+<path class="mono" d="M170 120H322.68Q325.68 120 325.68 123.0V126.0Q325.68 129 322.68 129H170Z"/>
+<text class="t1" x="331.7" y="129" font-size="11" font-weight="600">1.08×</text>
 <text class="t1" x="150" y="162.5" font-size="14" text-anchor="end">lobsters</text>
-<path class="yjit" d="M170 142H297.0Q300.0 142 300.0 145.0V148.0Q300.0 151 297.0 151H170Z"/>
-<path class="zjit" d="M170 153H300.36Q303.36 153 303.36 156.0V159.0Q303.36 162 300.36 162H170Z"/>
-<text class="t2" x="309.4" y="162" font-size="11">1.03×</text>
-<path class="mono" d="M170 164H278.91Q281.91 164 281.91 167.0V170.0Q281.91 173 278.91 173H170Z"/>
-<text class="t1" x="306.0" y="173" font-size="11" font-weight="600">0.86×</text>
+<path class="yjit" d="M170 142H311.44Q314.44 142 314.44 145.0V148.0Q314.44 151 311.44 151H170Z"/>
+<path class="zjit" d="M170 153H316.01Q319.01 153 319.01 156.0V159.0Q319.01 162 316.01 162H170Z"/>
+<text class="t2" x="325.0" y="162" font-size="11">1.03×</text>
+<path class="mono" d="M170 164H304.87Q307.87 164 307.87 167.0V170.0Q307.87 173 304.87 173H170Z"/>
+<text class="t1" x="320.4" y="173" font-size="11" font-weight="600">0.95×</text>
 <text class="t1" x="150" y="206.5" font-size="14" text-anchor="end">psych-load</text>
-<path class="yjit" d="M170 186H297.0Q300.0 186 300.0 189.0V192.0Q300.0 195 297.0 195H170Z"/>
-<path class="zjit" d="M170 197H296.61Q299.61 197 299.61 200.0V203.0Q299.61 206 296.61 206H170Z"/>
-<text class="t2" x="306.0" y="206" font-size="11">1.00×</text>
-<path class="mono" d="M170 208H316.53Q319.53 208 319.53 211.0V214.0Q319.53 217 316.53 217H170Z"/>
-<text class="t1" x="325.5" y="217" font-size="11" font-weight="600">1.15×</text>
+<path class="yjit" d="M170 186H311.44Q314.44 186 314.44 189.0V192.0Q314.44 195 311.44 195H170Z"/>
+<path class="zjit" d="M170 197H305.56Q308.56 197 308.56 200.0V203.0Q308.56 206 305.56 206H170Z"/>
+<text class="t2" x="320.4" y="206" font-size="11">0.96×</text>
+<path class="mono" d="M170 208H326.12Q329.12 208 329.12 211.0V214.0Q329.12 217 326.12 217H170Z"/>
+<text class="t1" x="335.1" y="217" font-size="11" font-weight="600">1.10×</text>
 <text class="t1" x="150" y="250.5" font-size="14" text-anchor="end">railsbench</text>
-<path class="yjit" d="M170 230H297.0Q300.0 230 300.0 233.0V236.0Q300.0 239 297.0 239H170Z"/>
-<path class="zjit" d="M170 241H290.61Q293.61 241 293.61 244.0V247.0Q293.61 250 290.61 250H170Z"/>
-<text class="t2" x="306.0" y="250" font-size="11">0.95×</text>
-<path class="mono" d="M170 252H262.34Q265.34 252 265.34 255.0V258.0Q265.34 261 262.34 261H170Z"/>
-<text class="t1" x="306.0" y="261" font-size="11" font-weight="600">0.73×</text>
+<path class="yjit" d="M170 230H311.44Q314.44 230 314.44 233.0V236.0Q314.44 239 311.44 239H170Z"/>
+<path class="zjit" d="M170 241H320.67Q323.67 241 323.67 244.0V247.0Q323.67 250 320.67 250H170Z"/>
+<text class="t2" x="329.7" y="250" font-size="11">1.06×</text>
+<path class="mono" d="M170 252H301.97Q304.97 252 304.97 255.0V258.0Q304.97 261 301.97 261H170Z"/>
+<text class="t1" x="320.4" y="261" font-size="11" font-weight="600">0.93×</text>
 <text class="t1" x="150" y="294.5" font-size="14" text-anchor="end">matmul</text>
-<path class="yjit" d="M170 274H297.0Q300.0 274 300.0 277.0V280.0Q300.0 283 297.0 283H170Z"/>
-<path class="zjit" d="M170 285H330.12Q333.12 285 333.12 288.0V291.0Q333.12 294 330.12 294H170Z"/>
-<text class="t2" x="339.1" y="294" font-size="11">1.25×</text>
-<path class="mono" d="M170 296H666.89Q669.89 296 669.89 299.0V302.0Q669.89 305 666.89 305H170Z"/>
-<text class="t1" x="675.9" y="305" font-size="11" font-weight="600">3.85×</text>
+<path class="yjit" d="M170 274H311.44Q314.44 274 314.44 277.0V280.0Q314.44 283 311.44 283H170Z"/>
+<path class="zjit" d="M170 285H357.27Q360.27 285 360.27 288.0V291.0Q360.27 294 357.27 294H170Z"/>
+<text class="t2" x="366.3" y="294" font-size="11">1.32×</text>
+<path class="mono" d="M170 296H758.9Q761.9 296 761.9 299.0V302.0Q761.9 305 758.9 305H170Z"/>
+<text class="t1" x="767.9" y="305" font-size="11" font-weight="600">4.10×</text>
 <text class="t1" x="150" y="338.5" font-size="14" text-anchor="end">nbody</text>
-<path class="yjit" d="M170 318H297.0Q300.0 318 300.0 321.0V324.0Q300.0 327 297.0 327H170Z"/>
-<path class="zjit" d="M170 329H279.17Q282.17 329 282.17 332.0V335.0Q282.17 338 279.17 338H170Z"/>
-<text class="t2" x="306.0" y="338" font-size="11">0.86×</text>
-<path class="mono" d="M170 340H635.48Q638.48 340 638.48 343.0V346.0Q638.48 349 635.48 349H170Z"/>
-<text class="t1" x="644.5" y="349" font-size="11" font-weight="600">3.60×</text>
+<path class="yjit" d="M170 318H311.44Q314.44 318 314.44 321.0V324.0Q314.44 327 311.44 327H170Z"/>
+<path class="zjit" d="M170 329H304.53Q307.53 329 307.53 332.0V335.0Q307.53 338 304.53 338H170Z"/>
+<text class="t2" x="320.4" y="338" font-size="11">0.95×</text>
+<path class="mono" d="M170 340H707.25Q710.25 340 710.25 343.0V346.0Q710.25 349 707.25 349H170Z"/>
+<text class="t1" x="716.3" y="349" font-size="11" font-weight="600">3.74×</text>
 <text class="t1" x="150" y="382.5" font-size="14" text-anchor="end">nqueens</text>
-<path class="yjit" d="M170 362H297.0Q300.0 362 300.0 365.0V368.0Q300.0 371 297.0 371H170Z"/>
-<path class="zjit" d="M170 373H337.03Q340.03 373 340.03 376.0V379.0Q340.03 382 337.03 382H170Z"/>
-<text class="t2" x="346.0" y="382" font-size="11">1.31×</text>
-<path class="mono" d="M170 384H508.01Q511.01 384 511.01 387.0V390.0Q511.01 393 508.01 393H170Z"/>
-<text class="t1" x="517.0" y="393" font-size="11" font-weight="600">2.62×</text>
+<path class="yjit" d="M170 362H311.44Q314.44 362 314.44 365.0V368.0Q314.44 371 311.44 371H170Z"/>
+<path class="zjit" d="M170 373H360.94Q363.94 373 363.94 376.0V379.0Q363.94 382 360.94 382H170Z"/>
+<text class="t2" x="369.9" y="382" font-size="11">1.34×</text>
+<path class="mono" d="M170 384H582.04Q585.04 384 585.04 387.0V390.0Q585.04 393 582.04 393H170Z"/>
+<text class="t1" x="591.0" y="393" font-size="11" font-weight="600">2.87×</text>
 <text class="t1" x="150" y="426.5" font-size="14" text-anchor="end">sudoku</text>
-<path class="yjit" d="M170 406H297.0Q300.0 406 300.0 409.0V412.0Q300.0 415 297.0 415H170Z"/>
-<path class="zjit" d="M170 417H360.49Q363.49 417 363.49 420.0V423.0Q363.49 426 360.49 426H170Z"/>
-<text class="t2" x="369.5" y="426" font-size="11">1.49×</text>
-<path class="mono" d="M170 428H522.89Q525.89 428 525.89 431.0V434.0Q525.89 437 522.89 437H170Z"/>
-<text class="t1" x="531.9" y="437" font-size="11" font-weight="600">2.74×</text>
+<path class="yjit" d="M170 406H311.44Q314.44 406 314.44 409.0V412.0Q314.44 415 311.44 415H170Z"/>
+<path class="zjit" d="M170 417H392.21Q395.21 417 395.21 420.0V423.0Q395.21 426 392.21 426H170Z"/>
+<text class="t2" x="401.2" y="426" font-size="11">1.56×</text>
+<path class="mono" d="M170 428H540.53Q543.53 428 543.53 431.0V434.0Q543.53 437 540.53 437H170Z"/>
+<text class="t1" x="549.5" y="437" font-size="11" font-weight="600">2.59×</text>
 <text class="t1" x="150" y="470.5" font-size="14" text-anchor="end">optcarrot</text>
-<path class="yjit" d="M170 450H297.0Q300.0 450 300.0 453.0V456.0Q300.0 459 297.0 459H170Z"/>
-<path class="zjit" d="M170 461H313.02Q316.02 461 316.02 464.0V467.0Q316.02 470 313.02 470H170Z"/>
-<text class="t2" x="322.0" y="470" font-size="11">1.12×</text>
-<path class="mono" d="M170 472H815.07Q818.07 472 818.07 475.0V478.0Q818.07 481 815.07 481H170Z"/>
-<text class="t1" x="824.1" y="481" font-size="11" font-weight="600">4.99×</text>
+<path class="yjit" d="M170 450H311.44Q314.44 450 314.44 453.0V456.0Q314.44 459 311.44 459H170Z"/>
+<path class="zjit" d="M170 461H347.18Q350.18 461 350.18 464.0V467.0Q350.18 470 347.18 470H170Z"/>
+<text class="t2" x="356.2" y="470" font-size="11">1.25×</text>
+<path class="mono" d="M170 472H798.51Q801.51 472 801.51 475.0V478.0Q801.51 481 798.51 481H170Z"/>
+<text class="t1" x="807.5" y="481" font-size="11" font-weight="600">4.37×</text>
 </svg>
