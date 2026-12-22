@@ -1212,14 +1212,27 @@ impl<'a> JitContext<'a> {
                     // interpreter (a frameless block's redo) builds it.
                     let arg = self.store[callid].args;
                     let Some(src) = state.virtual_at(arg) else {
-                        return self.compile_yield_specialized(state, ir, callid, &block_info, iseq);
+                        // One value into a block that would auto-splat it:
+                        // through the scalar twin when the value provably
+                        // is not expanded (`yield_lone_arg`).
+                        let (callid, imm_scalar) =
+                            self.yield_lone_arg(state, ir, callid, block_info.block_fid);
+                        return self.compile_yield_specialized(
+                            state,
+                            ir,
+                            callid,
+                            &block_info,
+                            iseq,
+                            imm_scalar,
+                        );
                     };
                     // `settle_virtuals` keeps an object in the argument slot
                     // only for this very consumer (`may_consume_virtual`).
                     let exp = self
                         .yield_expanded_for(callid, arg, src, bc_pos)
                         .expect("an elided yield argument without its expanded twin");
-                    let res = self.compile_yield_specialized(state, ir, exp, &block_info, iseq)?;
+                    let res =
+                        self.compile_yield_specialized(state, ir, exp, &block_info, iseq, false)?;
                     if let Some(src) = state.take_virtual(arg) {
                         state.discard_dead_elements(src, arg);
                     }

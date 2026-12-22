@@ -2062,6 +2062,85 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// How the specialized `yield` *callid* binds its argument when it
+    /// passes one value to a block that auto-splats a lone argument
+    /// (`FuncInfo::single_arg_expand`: `yield x` into `{ |a, b| .. }`).
+    ///
+    /// Whether `x` is expanded depends on `x` alone: an Array is, an
+    /// object that answers `to_ary` is asked, and anything else is the
+    /// block's first parameter. `Store::no_conversion` names the classes
+    /// of that last kind, which is nearly every class but Array, so:
+    ///
+    /// - **`x`'s class is known** and never converts: the yield goes
+    ///   through the site's scalar twin (`CallSiteInfo::yield_scalar`),
+    ///   a simple call — the arguments are filled in line, the block can
+    ///   run frameless, and it is compiled knowing its first parameter's
+    ///   type and that the others are nil. Returns the twin.
+    /// - **`x`'s class is not known** (an element of a collection): the
+    ///   site keeps its own call site and `AsmInst::YieldArrayExpand`
+    ///   decides at run time. The second answer is whether that lowering
+    ///   may bind an immediate value (Integer, Float, Symbol, nil, true,
+    ///   false) as a scalar without asking: none of the six classes
+    ///   converts.
+    ///
+    /// Either answer rests on what those classes define today, so the
+    /// facts are recorded for the class-version salvage and the guard is
+    /// emitted here, ahead of the call sequence.
+    ///
+    pub(super) fn yield_lone_arg(
+        &self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        callid: CallSiteId,
+        block_fid: FuncId,
+    ) -> (CallSiteId, bool) {
+        let cs = &self.store[callid];
+        let callee = &self.store[block_fid];
+        let Some(twin) = cs.yield_scalar else {
+            return (callid, false);
+        };
+        if !callee.single_arg_expand() {
+            return (callid, false);
+        }
+        if let Some(class) = state.class(cs.args) {
+            // The abstract state's class may be one of the synthetic
+            // tags: BOOL for `true` or `false`, BIGNUM for a heap Integer.
+            let classes: &[ClassId] = if class == BOOL_CLASS {
+                &[TRUE_CLASS, FALSE_CLASS]
+            } else if class == BIGNUM_CLASS {
+                &[INTEGER_CLASS]
+            } else {
+                &[class]
+            };
+            if self.store.is_simple_call(block_fid, twin)
+                && self.assume_no_conversion(classes, IdentId::TO_ARY)
+            {
+                self.guard_class_version(state, ir, true);
+                return (twin, false);
+            }
+            return (callid, false);
+        }
+        // The shape `set_arguments` lowers as `YieldArrayExpand`.
+        let imm_scalar = callee.meta().is_simple()
+            && callee.post_num() == 0
+            && self.assume_no_conversion(
+                &[
+                    INTEGER_CLASS,
+                    FLOAT_CLASS,
+                    SYMBOL_CLASS,
+                    NIL_CLASS,
+                    TRUE_CLASS,
+                    FALSE_CLASS,
+                ],
+                IdentId::TO_ARY,
+            );
+        if imm_scalar {
+            self.guard_class_version(state, ir, true);
+        }
+        (callid, imm_scalar)
+    }
+
+    ///
     /// Class version guard for JIT.
     ///
     /// Check the cached class version.
@@ -2106,6 +2185,8 @@ impl<'a> JitContext<'a> {
         callid: CallSiteId,
         block: &JitBlockInfo,
         iseq: ISeqId,
+        // `yield_lone_arg`'s second answer.
+        imm_scalar: bool,
     ) -> JitResult<CompileResult> {
         // A small loop-free block that never reaches its outer frame runs
         // without a frame of its own (`compile/frameless_call.rs`), as a
@@ -2205,7 +2286,7 @@ impl<'a> JitContext<'a> {
             ir,
             callid,
             callee_fid,
-            true,
+            Some(imm_scalar),
             false,
             false,
             &arg_hints,
@@ -4011,7 +4092,7 @@ impl AbstractState {
             ir,
             callid,
             bind_fid,
-            false,
+            None,
             false,
             false,
             &arg_hints,
@@ -4178,7 +4259,7 @@ impl AbstractState {
             ir,
             callid,
             callee_fid,
-            false,
+            None,
             rest_elided,
             defer_kw,
             arg_hints,
@@ -4465,9 +4546,11 @@ impl AbstractState {
         ir: &mut AsmIr,
         callid: CallSiteId,
         callee_fid: FuncId,
-        // A `yield` (the callee is a block and its frame's `self` comes
-        // from `SetupYieldFrame`), not a method call.
-        yield_site: bool,
+        // `Some` for a `yield` (the callee is a block and its frame's
+        // `self` comes from `SetupYieldFrame`), not a method call. The
+        // flag is `JitContext::yield_lone_arg`'s: a lone immediate
+        // argument is bound without being asked for `to_ary`.
+        yield_site: Option<bool>,
         rest_elided: bool,
         defer_kw: bool,
         arg_hints: &[(GP, SlotId)],
@@ -4683,7 +4766,7 @@ impl AbstractState {
             }
 
             ir.reg_add(GP::Rsp, stack_offset);
-        } else if yield_site
+        } else if let Some(imm_scalar) = yield_site
             && callsite.pos_num == 1
             && callee.single_arg_expand()
             && callee.meta().is_simple()
@@ -4700,13 +4783,16 @@ impl AbstractState {
             // this is the argument shape every `each`-style Ruby builtin yields
             // on every element.
             //
-            // The lowering peels the by-far-common case in line: when the value
+            // The lowering peels the common cases in line: when the value
             // is an Array (by ty, as the runtime's `check_single_arg_expand`
             // decides it), its elements fill the parameters directly —
             // nil-filled past the end, extras dropped, block-style loose
-            // binding. Anything else — a non-Array (whose `#to_ary` may run
-            // arbitrary code) — branches to the same generic runtime helper the
-            // arm below uses, so semantics never depend on the fast path.
+            // binding. A value of a class that never converts with `to_ary`
+            // (`runtime::yield_arg_is_scalar`; an immediate without asking
+            // when `imm_scalar`) is the first parameter, the others nil.
+            // Anything else — an object whose `#to_ary` may run arbitrary
+            // code — branches to the same generic runtime helper the arm
+            // below uses, so semantics never depend on the fast path.
             //
             // A `yield` only: the in-line fill stores the parameters and
             // nothing else, which is a whole frame for a block (its `self`
@@ -4721,6 +4807,7 @@ impl AbstractState {
                 callid,
                 callee_fid,
                 req_num,
+                imm_scalar,
             });
             ir.handle_error(error);
         } else if callsite.forwarding

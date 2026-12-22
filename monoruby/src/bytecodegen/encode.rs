@@ -948,6 +948,38 @@ impl<'a> BytecodeGen<'a> {
             );
             self.store.set_yield_expanded(callid, expanded);
         }
+        // The scalar twin of `yield x`: the same yield, its argument
+        // bound as one value (`CallSiteInfo::yield_scalar`). Only the
+        // JIT looks it up, for a block that would auto-splat `x` and an
+        // `x` it has proved neither an Array nor convertible.
+        if matches!(opcode, Opcode::Yield | Opcode::YieldSimple) && {
+            let cs = &self.store[callid];
+            cs.pos_num == 1
+                && !cs.has_splat()
+                && !cs.has_hash_splat()
+                && !cs.kw_may_exists()
+                && cs.block_arg.is_none()
+        } {
+            let twin = self.store.new_callsite(
+                Some(IdentId::get_id("<block>")),
+                bc_pos,
+                1,
+                SlotId(0),
+                indexmap::IndexMap::default(),
+                vec![],
+                vec![],
+                vec![],
+                None,
+                None,
+                arg_slot,
+                recv_slot,
+                dst_slot,
+                false,
+                false,
+                false,
+            );
+            self.store.set_yield_scalar(callid, twin);
+        }
         let op1 = enc_wl(opcode.u16(), ret, callid.get());
         let op2 = enc_www(
             0,

@@ -336,11 +336,13 @@ impl FloatSeq {
     }
 
     /// The length as `#size` answers it: `Infinity`, or an Integer.
-    fn len_value(&self) -> Result<Value> {
+    fn len_value(&self, globals: &Globals) -> Result<Value> {
         if self.len.is_infinite() {
             Ok(Value::float(self.len))
+        } else if self.len.is_nan() {
+            // What `rb_dbl2big` makes of a NaN.
+            Err(numeric::float_domain_error(globals, "NaN"))
         } else {
-            // NaN is a FloatDomainError here, as `rb_dbl2big` makes it.
             Value::coerce_f64_to_int(self.len)
         }
     }
@@ -378,6 +380,28 @@ fn float_seq(
         unit,
         len,
     }))
+}
+
+/// CRuby's `ruby_num_interval_step_size(b, e, 1, excl)` where one of the
+/// two is a Float: how many terms `b, b + 1, …` has up to `e`, counted in
+/// C doubles ([`float_step_size`]). `Range#size` answers it for an
+/// Integer begin and a Float end (`(1..3.5).size` is 3).
+pub(super) fn float_interval_size(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    b: Value,
+    e: Value,
+    excl: bool,
+) -> Result<Value> {
+    let beg = thread::num2dbl(vm, globals, b)?;
+    let end = thread::num2dbl(vm, globals, e)?;
+    FloatSeq {
+        beg,
+        end,
+        unit: 1.0,
+        len: float_step_size(beg, end, 1.0, excl),
+    }
+    .len_value(globals)
 }
 
 fn call(
@@ -570,7 +594,7 @@ fn fixnum_terms(b: i64, s: i64, start: i64, n: i64) -> Value {
 fn size(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let (b, e, s, excl) = unpack_as(lfp.self_val());
     if let Some(fs) = float_seq(vm, globals, b, e, s, excl)? {
-        return fs.len_value();
+        return fs.len_value(globals);
     }
     if e.is_nil() || value_is_zero(s) {
         return Ok(Value::float(f64::INFINITY));
@@ -628,7 +652,7 @@ fn float_step(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
     let len = if fs.len.is_nan() {
         Value::integer(0)
     } else {
-        fs.len_value()?
+        fs.len_value(globals)?
     };
     Ok(Value::array_from_vec(vec![
         Value::float(fs.beg),
