@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3deecb5e.js";
+            window.path_to_searchindex_js = "searchindex-741ddbd2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -13524,8 +13524,15 @@ callback が NULL なら自分のブロックをそのまま渡す。</p>
 フラグ、そして拡張がリンクする「<code>libruby</code>」（<code>LIBRUBYARG</code>）。vendored の
 <code>rbconfig.rb</code> はスナップショット元の CRuby の値を答えるので、そのままでは
 CRuby のヘッダでビルドした（monoruby では読めない）<code>.so</code> ができる。
-<code>builtins/capi_config.rb</code>（startup.rb の最後に読む）が
-<code>RbConfig.fire_update!</code> でこれらを monoruby のものに差し替える:</p>
+<code>builtins/capi_config.rb</code> がこれらを monoruby のものに差し替える。<code>RbConfig</code>
+は autoload で（<code>builtins/startup.rb</code>、#2637）、最初に参照されたときに
+vendored の <code>rbconfig.rb</code> → <code>stub/monoruby_hooks/rbconfig_rebase.rb</code>
+（インストール先への付け替え）→ <code>capi_config.rb</code> の順に読まれる。
+<code>capi_config.rb</code> はキーを集めてから一度に適用する: <code>MAKEFILE_CONFIG</code> に
+入れ、それらを参照するキー（<code>sitehdrdir</code> など）を
+<code>__rbconfig_dependents</code> で一度だけたどって展開し直す。キーごとに
+<code>RbConfig.fire_update!</code> を呼ぶのと同じ結果になるが、<code>fire_update!</code> は
+呼ぶたびに全キーを正規表現で調べるので、21 回で起動の 1 割を占めていた:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -13535,7 +13542,7 @@ CRuby のヘッダでビルドした（monoruby では読めない）<code>.so</
 <tr><td><code>rubyhdrdir</code> / <code>rubyarchhdrdir</code> / <code>topdir</code></td><td><code>&lt;install root&gt;/include</code></td></tr>
 <tr><td><code>LIBRUBYARG</code> / <code>LIBRUBYARG_SHARED</code> / <code>LIBRUBYARG_STATIC</code></td><td><code>-L&lt;install root&gt;/capi -lmonoruby_capi</code></td></tr>
 <tr><td><code>LIBRUBY</code> / <code>LIBRUBY_A</code> / <code>LIBRUBY_SO</code></td><td><code>libmonoruby_capi.a</code></td></tr>
-<tr><td>macOS のみ: <code>CC</code> / <code>LDSHARED</code> / <code>DLDFLAGS</code> / <code>warnflags</code> …</td><td>clang と <code>-bundle</code> リンク（CRuby の macOS 版 rbconfig 相当）。<code>DLEXT</code> は startup.rb が <code>bundle</code> にしている</td></tr>
+<tr><td>macOS のみ: <code>CC</code> / <code>LDSHARED</code> / <code>DLDFLAGS</code> / <code>warnflags</code> …</td><td>clang と <code>-bundle</code> リンク（CRuby の macOS 版 rbconfig 相当）。<code>DLEXT</code> は rbconfig_rebase.rb が <code>bundle</code> にしている</td></tr>
 </tbody>
 </table>
 </div>
