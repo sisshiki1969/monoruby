@@ -117,7 +117,11 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         FLOAT_CLASS,
         builtin_sig("<", LT_SIG).inline_binary(float_cmp_gen(CmpKind::Lt)),
     );
-    globals.define_builtin(FLOAT_CLASS, builtin_sig("<=>", CMP_SIG));
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin_sig("<=>", CMP_SIG)
+            .inline_binary(super::integer::numeric_cmp3_gen(FOpClass::Float)),
+    );
     // `floor` / `ceil` / `truncate` are Ruby (builtins/float.rb): with no
     // digit count they are `__to_i` and a comparison, which the JIT
     // compiles in line; a count comes here.
@@ -577,6 +581,12 @@ fn cmp(
     rhs: Value,
 ) -> Result<Value> {
     let lhs = lfp.self_val();
+    if lhs.is_flonum()
+        && rhs.is_flonum()
+        && let (Some(l), Some(r)) = (lhs.try_float(), rhs.try_float())
+    {
+        return Ok(l.partial_cmp(&r).map_or(Value::nil(), Value::from_ord));
+    }
     let ord = match (lhs.try_float(), super::super::op::num_cmp(lhs, rhs)) {
         (None, _) => unreachable!(),
         (Some(_), Some(ord)) => ord,
