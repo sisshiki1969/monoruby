@@ -244,6 +244,15 @@ fn inject_with_a_plus_symbol_dispatches_plus() {
         class Missing
           def method_missing(name, *args) = [name, args.size]
         end
+        # A protected `+` is callable where the receiver of `inject` is of
+        # the owner's kind, as in a call written inside the method.
+        class Tree
+          include Enumerable
+          attr_reader :v
+          def initialize(v, kids = []) = (@v = v; @kids = kids)
+          def each(&b) = @kids.each(&b)
+          protected def +(o) = Tree.new(@v + o.v)
+        end
         [
           C.new(1, 2, 3).inject(:+), C.new(1, 2.5, 3r).reduce(:+), C.new("a", "b", "c").inject(:+),
           C.new([1], [2]).inject(:+), C.new(1, 2).inject(10, :+), C.new("b").inject("a", "+"),
@@ -251,6 +260,8 @@ fn inject_with_a_plus_symbol_dispatches_plus() {
           C.new(V.new(1), V.new(2), V.new(3)).inject(:+).v,
           (C.new(Hidden.new(1), Hidden.new(2)).inject(:+) rescue [$!.class, $!.message.sub(/0x\h+/, "")]),
           C.new(Missing.new, 2).inject(:+),
+          Tree.new(0, [Tree.new(1), Tree.new(2)]).inject(:+).v, Tree.new(0, [Tree.new(1)]).inject(Tree.new(5), :+).v,
+          (C.new(Tree.new(1), Tree.new(2)).inject(:+) rescue [$!.class, $!.message.sub(/0x\h+/, "")]),
           (C.new(1, nil).inject(:+) rescue [$!.class, $!.message]),
           (C.new(nil, 1).inject(:+) rescue [$!.class, $!.message]),
           C.new([1], [2]).inject([], :+), (Shapes.new.inject([], :+) rescue [$!.class, $!.message]), C.new(1, 2, 3).inject(:-), C.new(1, 2, 3).inject(2, :*),
