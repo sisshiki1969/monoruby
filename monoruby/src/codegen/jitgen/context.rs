@@ -1033,8 +1033,16 @@ impl JitStackFrame {
             labels.push(None);
         }
         let stack_offset = store[iseq_id].stack_offset() + CONTINUATION_FRAME_SIZE; // size of continuation frame
-        // One load in a program that refines nothing.
-        let refinements = if store.refinements().is_active() {
+        // One load in a program that refines nothing. A body of the
+        // Ruby-written core resolves its call sites under no refinement,
+        // whatever its iseq is stamped with (`Executor::
+        // frame_site_refinements`, the interpreter's twin): a class body
+        // is seeded from the nearest *user* frame, which for a builtin
+        // file loaded by an autoload (`Enumerator::Lazy`, `Pathname`, …)
+        // is the scope that first named the class, `using` and all.
+        let refinements = if store.refinements().is_active()
+            && !store[store[iseq_id].func_id()].meta().is_internal_builtin()
+        {
             store.iseq_refinements(iseq_id)
         } else {
             RefinementSetId::EMPTY

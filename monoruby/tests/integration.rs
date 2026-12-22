@@ -187,6 +187,7 @@ mod kwargs_forward;
 mod kwargs_source_order;
 mod language_fixes;
 mod late_direct_call;
+mod lazy_builtins;
 mod literal;
 mod load_autoload_path_encodings;
 mod loop_analysis_outer_widen;
