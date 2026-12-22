@@ -165,6 +165,56 @@ fn key_schedule(key: u64) -> [u64; 16] {
     keys
 }
 
+/// `permute` for the tables below, which are built at compile time.
+const fn permute_const(value: u64, table: &[u8], in_bits: u32) -> u64 {
+    let mut out = 0u64;
+    let mut i = 0;
+    while i < table.len() {
+        let bit = (value >> (in_bits - table[i] as u32)) & 1;
+        out |= bit << (table.len() - 1 - i);
+        i += 1;
+    }
+    out
+}
+
+/// The expansion box by input byte: `E_BY_BYTE[n][b]` is `E` applied to
+/// byte `b` sitting in byte `n` (0 = most significant) of the 32-bit
+/// half. `E` only moves and copies bits, so the four answers OR
+/// together into the expansion of the whole half.
+const E_BY_BYTE: [[u64; 256]; 4] = {
+    let mut t = [[0u64; 256]; 4];
+    let mut n = 0;
+    while n < 4 {
+        let mut b = 0;
+        while b < 256 {
+            t[n][b] = permute_const((b as u64) << (24 - 8 * n), &E, 32);
+            b += 1;
+        }
+        n += 1;
+    }
+    t
+};
+
+/// The S-boxes with `P` already applied: `SP[box][six]` is the
+/// contribution of that box's output to the round function's result.
+const SP: [[u32; 64]; 8] = {
+    let mut t = [[0u32; 64]; 8];
+    let mut bx = 0;
+    while bx < 8 {
+        let mut six = 0;
+        while six < 64 {
+            // The outer bits pick the row, the inner four the column.
+            let row = ((six & 0x20) >> 4) | (six & 1);
+            let col = (six >> 1) & 0x0f;
+            let sout = (S[bx][row * 16 + col] as u64) << (28 - 4 * bx);
+            t[bx][six] = permute_const(sout, &P, 32) as u32;
+            six += 1;
+        }
+        bx += 1;
+    }
+    t
+};
+
 /// Encrypt `block` under `keys`, `count` passes of the sixteen rounds,
 /// with `salt` swapping the expansion box's two halves bit by bit — the
 /// one thing that is not stock DES.
@@ -175,32 +225,33 @@ fn key_schedule(key: u64) -> [u64; 16] {
 fn des_cipher(block: u64, keys: &[u64; 16], salt: u32, count: u32) -> u64 {
     let ip = permute(block, &IP, 64);
     let (mut l, mut r) = ((ip >> 32) as u32, ip as u32);
+    // Salt bit `i` trades the expansion's bit `i + 1` (counting from
+    // the top, as FIPS numbers them) with the bit twenty-four places
+    // along — the high half's bit with the low half's. As a mask over
+    // one 24-bit half, that is bit `23 - i`.
+    let mut swap = 0u64;
+    for i in 0..12 {
+        if salt & (1 << i) != 0 {
+            swap |= 1 << (23 - i);
+        }
+    }
     for _ in 0..count {
         for key in keys {
-            let mut e = permute(r as u64, &E, 32);
-            // Salt bit `i` trades the expansion's bit `i + 1` (counting
-            // from the top, as FIPS numbers them) with the bit
-            // twenty-four places along — the high half's bit with the
-            // low half's.
-            for i in 0..12 {
-                if salt & (1 << i) != 0 {
-                    let hi = (e >> (47 - i)) & 1;
-                    let lo = (e >> (23 - i)) & 1;
-                    if hi != lo {
-                        e ^= (1 << (47 - i)) | (1 << (23 - i));
-                    }
-                }
-            }
+            let mut e = E_BY_BYTE[0][(r >> 24) as usize]
+                | E_BY_BYTE[1][(r >> 16) as usize & 0xff]
+                | E_BY_BYTE[2][(r >> 8) as usize & 0xff]
+                | E_BY_BYTE[3][r as usize & 0xff];
+            let t = ((e >> 24) ^ e) & swap;
+            e ^= t | (t << 24);
             e ^= key;
-            let mut sout = 0u32;
-            for (box_index, sbox) in S.iter().enumerate() {
-                let six = ((e >> (42 - 6 * box_index)) & 0x3f) as usize;
-                // The outer bits pick the row, the inner four the column.
-                let row = ((six & 0x20) >> 4) | (six & 1);
-                let col = (six >> 1) & 0x0f;
-                sout |= (sbox[row * 16 + col] as u32) << (28 - 4 * box_index);
-            }
-            let f = permute(sout as u64, &P, 32) as u32;
+            let f = SP[0][(e >> 42) as usize & 0x3f]
+                | SP[1][(e >> 36) as usize & 0x3f]
+                | SP[2][(e >> 30) as usize & 0x3f]
+                | SP[3][(e >> 24) as usize & 0x3f]
+                | SP[4][(e >> 18) as usize & 0x3f]
+                | SP[5][(e >> 12) as usize & 0x3f]
+                | SP[6][(e >> 6) as usize & 0x3f]
+                | SP[7][e as usize & 0x3f];
             let next = l ^ f;
             l = r;
             r = next;

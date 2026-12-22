@@ -92,6 +92,18 @@ opcodes! {
     ArrayAny = 43,
     /// `ArrayTEq` of a `rescue` clause.
     RescueArrayTEq = 44,
+    /// The truth of a `&block` parameter, without making a Proc
+    /// (`if blk`): the parameter's value once assigned, else whether the
+    /// frame was given a block. Operands as `BlockArg`.
+    BlockParamTruth = 45,
+    /// `blk.call(..)` on a `&block` parameter of the enclosing method:
+    /// whether the call is a `yield` (the parameter is unassigned, the
+    /// block is a literal or `&:sym`, `Proc#call` is the builtin).
+    /// Operands as `BlockArg`.
+    BlockParamYields = 46,
+    /// The receiver of that call when it is not a `yield`, as `BlockArg`
+    /// answers it; a placeholder (`true`) when it is.
+    BlockParamRecv = 47,
 
     DefinedYield = 64,
     DefinedConst = 65,

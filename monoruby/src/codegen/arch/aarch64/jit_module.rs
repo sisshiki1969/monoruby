@@ -115,6 +115,8 @@ impl JitModule {
         let stack_overflow = jit.label();
         let write_barrier = jit.label();
         let ivar_ty_observe = jit.label();
+        let yield_block = jit.label();
+        let yield_proxy = jit.label();
 
         // TODO(aarch64): emit the real entry stubs (raise/fetch_and_dispatch/
         // panic/f64_to_val/gc). For now trap so the module links + constructs.
@@ -142,6 +144,8 @@ impl JitModule {
             entry_panic,
             write_barrier,
             ivar_ty_observe,
+            yield_block,
+            yield_proxy,
             vm_dispatch: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             trace_base: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             dispatch: dispatch.into_boxed_slice().try_into().unwrap(),

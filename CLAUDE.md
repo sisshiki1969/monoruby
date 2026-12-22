@@ -329,7 +329,10 @@ parser/ + ast/        (monoruby AST; a `def` body is *not* lowered here —
     │                   prism's own node, so the file's method bodies never
     ▼                   exist as monoruby AST all at once)
 bytecodegen           (register-based bytecode; lowers each deferred body at
-    │                   its definition, compiles it, and drops it)
+    │                   its definition, compiles it, and drops it — except a
+    │                   method of `builtins/*.rb`, which is defined from its
+    │                   parameters and compiled by its first call:
+    │                   `doc/lazy_compile.md`)
     │
     ▼
 Executor (VM)         (interpreted execution)
@@ -720,6 +723,24 @@ reproducible build. It performs two jobs:
      C API layer's keys, applied in one batch). `startup.rb` itself must
      not name `RbConfig`: the gem-prelude tail of `$LOAD_PATH` is derived
      there from the same inputs without it.
+     **The methods of these files are compiled by their first call**
+     (`doc/lazy_compile.md`): a `def` there registers the method from its
+     parameters (`Store::new_lazy_method`, the body kept as prism's node
+     in `ISeqInfo::lazy`), and the body is compiled when a call site's
+     cache first resolves to it (`runtime::find_method`), when anything
+     else enters it (the stub `Codegen::lazy_entry`, which is such a
+     method's entry), or when the JIT resolves a call to it
+     (`JitContext::ready`: the compilation is thrown away, the body
+     compiled, and the JIT runs again). A start enters ~60 of ~930, which
+     halves `monoruby -e ''` (157 M → 79 M instructions). Code that looks
+     at a *callee* it has not called — its bytecode, `ISeqInfo::hint`,
+     `uses_block` — must ask `Store::is_lazy` or come through one of
+     those three; a trivial body (the ones with a hint) is compiled at
+     its `def` for that reason. `MONORUBY_LAZY_COMPILE=off` compiles
+     everything at the `def` and `=all` makes every file's methods lazy
+     (a test mode for the machinery: `MONORUBY_LAZY_COMPILE=all cargo
+     test`); the lib test `every_lazy_builtin_compiles` is what notices
+     a body of the core that does not compile.
    - `monoruby/stdlib/` and `monoruby/gem/` → `<root>/lib/` **and**
      `<root>/stub/` — monoruby's own host-independent replacements for
      C-extension-backed libraries, laid down last so they win name clashes;
@@ -1312,6 +1333,17 @@ and the options blob are per prism version.
    compared by identity, never `hash` / `eql?`, which would have to re-enter
    the interpreter from inside a collection. `stdlib/weakref.rb` is CRuby's
    own, unmodified, on top of it. `ObjectSpace::WeakKeyMap` is still absent.
+
+   `ObjectSpace.define_finalizer` uses the same window: the table
+   (`globals::FinalizerTable`) holds its objects weakly, an entry whose
+   object was not marked is noted there, and the object is then marked
+   again and kept through that one collection — `object_id` is the
+   address, and its finalizer is handed that id. The finalizers run at
+   the safepoint that ran the collection (`execute_gc` →
+   `Executor::run_pending_finalizers`), never inside it, and the next
+   collection frees the object. A test's finalizer must not be a Proc
+   literal written where its object is a local or an argument of the same
+   call: the Proc's frame would hold the object (`doc/gc.md` §6.6).
 
 6. **Library path**: `build.rs` does **not** invoke a host `ruby` for `$LOAD_PATH` / `RUBY_VERSION` (those come from the vendored snapshot). Host-installed *non-default* gems are discovered at run time by `src/ruby_probe.rs`, which invokes a host `ruby` once if present and caches `~/.monoruby/{library_path,gem_path}`. That cache is the **only** place a non-default gem's `lib/` is listed — rubygems boots lazily (`builtins/gem_prelude.rb` autoloads `Gem`), so CRuby's spec-index `require` fallback is not installed at startup. `ruby_probe::cache_is_stale` therefore re-probes whenever `library_path` is older than any `<gem root>/specifications` directory — so a `gem install` becomes visible on the next start — and whenever **every** cached gem root has vanished (the probed Ruby was removed wholesale, e.g. an rbenv version upgrade deleted the old tree); `MONORUBY_REPROBE=1` forces a probe regardless.
 

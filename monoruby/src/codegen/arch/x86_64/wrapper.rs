@@ -111,6 +111,40 @@ impl Codegen {
     }
 
     ///
+    /// The stub of [`Codegen::lazy_entry`].
+    ///
+    /// ### in
+    /// - r14: the method's frame, laid out by the caller
+    ///
+    /// The caller's frame data below `rsp` is stepped over as the JIT
+    /// warm-up stub does (`gen_compile_patch`). An error of the compile is
+    /// the method's own: zero in `rax`, with the frame still the caller's
+    /// to pop.
+    ///
+    pub(in crate::codegen) fn gen_lazy_entry(&mut self) -> DestLabel {
+        let entry = self.jit.label();
+        let raise = self.jit.label();
+        monoasm! { &mut self.jit,
+        entry:
+            movq rdi, rbx;
+            movq rsi, r12;
+            movq rdx, r14;
+            subq rsp, 4088;
+            movq rax, (runtime::lazy_compile_entry as *const ());
+            call rax;
+            addq rsp, 4088;
+            testq rax, rax;
+            jeq  raise;
+            movq r13, [rax + (FUNCDATA_PC)];
+            jmp  [rax + (FUNCDATA_CODEPTR)];
+        raise:
+            xorq rax, rax;
+            ret;
+        }
+        entry
+    }
+
+    ///
     /// Set jit compilation stub code for an entry point of each Ruby methods.
     ///
     fn gen_jit_stub(&mut self) {

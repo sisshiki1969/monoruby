@@ -389,10 +389,23 @@ pub(crate) const GLOBALS_FUNCINFO: usize =
 pub(crate) const GLOBALS_CLASS_OBJECTS: usize =
     std::mem::offset_of!(Globals, store.classes.objects) + MONOVEC_PTR;
 
+/// Offset (from `&Globals`) of the data pointer of the class displays
+/// (`ClassInfoTable::displays`): one pointer per `ClassId` to `[len, c_0,
+/// ..]`, read by the JIT's inline `Module#===` for a class target.
+pub(crate) const GLOBALS_CLASS_DISPLAYS: usize =
+    std::mem::offset_of!(Globals, store.classes.displays) + MONOVEC_PTR;
+/// Offset of the first class id in a class display (after its length).
+pub(crate) const CLASS_DISPLAY_IDS: usize = 4;
+
 /// Offset (from `&Globals`) of `TraceHooks::events`, the union of the
 /// `TracePoint` events hooks ask for: compiled code tests the bit of
 /// `:fiber_switch` there when an inlined `Fiber.yield` returns.
 pub(crate) const GLOBALS_TRACE_EVENTS: usize = std::mem::offset_of!(Globals, trace.events);
+
+/// Offset (from `&Globals`) of `Store::proc_call_redefined`, the byte
+/// compiled code tests before it runs `blk.call(..)` as a `yield`.
+pub(crate) const GLOBALS_PROC_CALL_REDEFINED: usize =
+    std::mem::offset_of!(Globals, store.proc_call_redefined);
 
 /// Internal gvar name used by bytecodegen to save/restore `$!`
 /// (`Executor::errinfo`). `$!` itself is read-only from Ruby, so the
@@ -720,10 +733,10 @@ pub struct Globals {
     /// termination. Held here as GC roots: they are reachable only from
     /// this table yet must survive until the program exits.
     pub(crate) at_exit_handlers: Vec<Value>,
-    /// The `ObjectSpace.define_finalizer` finalizers, by object; run at
-    /// program termination, each with its object's id. The objects and
-    /// the callables are GC roots (see [`FinalizerTable`] for why the
-    /// objects are held too).
+    /// The `ObjectSpace.define_finalizer` finalizers, by object; run with
+    /// the object's id once a collection has found it dead, or at program
+    /// termination. The callables are GC roots, the objects are held
+    /// weakly (see [`FinalizerTable`]).
     pub(crate) finalizers: FinalizerTable,
     /// The program-argument array: the single object behind the `ARGV`
     /// constant, `$*`, and the file-name queue that `ARGF` and
@@ -1048,7 +1061,7 @@ impl alloc::GC<RValue> for Globals {
         }
         // `at_exit` handlers and `ObjectSpace` finalizer callables are GC
         // roots: nothing else references them, yet they must survive until
-        // they run at program termination.
+        // they run.
         for v in &self.at_exit_handlers {
             v.mark(alloc);
         }
@@ -1364,6 +1377,7 @@ impl Globals {
             ObjTy::OBJECT,
         );
         object_class.set_superclass(Some(basic_object));
+        globals.store.refresh_all_displays();
         // Seed the root of the alloc_func inheritance chain with the default
         // generic allocator. `generate_class_obj` copies this field from the
         // superclass at class-creation time, so every subsequent class picks
@@ -2554,22 +2568,36 @@ impl Globals {
     ///  - (old rbp) is to be set by callee.
     ///
     pub(crate) fn gen_wrapper(&mut self, func_id: FuncId) {
-        CODEGEN.with(|codegen| {
-            let mut codegen = codegen.borrow_mut();
-            #[cfg(feature = "perf")]
-            let pair = codegen.get_address_pair();
-            let entry = codegen.gen_wrapper(self, func_id);
-            let codeptr = codegen.jit.get_label_address(&entry);
+        CODEGEN.with(|codegen| self.gen_wrapper_with(&mut codegen.borrow_mut(), func_id));
+    }
+
+    ///
+    /// [`Self::gen_wrapper`] for a caller that holds the code generator.
+    ///
+    /// A method whose body is not compiled yet (`Store::is_lazy`) has no
+    /// wrapper of its own: its entry is the stub they all share
+    /// (`Codegen::lazy_entry`), until the compile of the body comes back
+    /// here for the real one.
+    ///
+    pub(crate) fn gen_wrapper_with(&mut self, codegen: &mut Codegen, func_id: FuncId) {
+        if self.store.is_lazy(func_id) {
+            let (entry, codeptr) = codegen.lazy_entry();
             self.store[func_id].set_entry(entry, codeptr);
-            // Defined while C calls are traced: entered through the
-            // traced stub as well.
-            self.store.trace_native(func_id);
-            #[cfg(feature = "perf")]
-            {
-                let info = codegen.get_wrapper_info(pair);
-                self.store[func_id].set_wrapper_info(info);
-            }
-        });
+            return;
+        }
+        #[cfg(feature = "perf")]
+        let pair = codegen.get_address_pair();
+        let entry = codegen.gen_wrapper(self, func_id);
+        let codeptr = codegen.jit.get_label_address(&entry);
+        self.store[func_id].set_entry(entry, codeptr);
+        // Defined while C calls are traced: entered through the
+        // traced stub as well.
+        self.store.trace_native(func_id);
+        #[cfg(feature = "perf")]
+        {
+            let info = codegen.get_wrapper_info(pair);
+            self.store[func_id].set_wrapper_info(info);
+        }
     }
 
     ///

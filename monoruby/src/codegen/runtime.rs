@@ -158,7 +158,17 @@ pub(super) extern "C" fn find_method(
     }
     .map_err(|err| vm.set_error(err))
     .ok();
-    if let Some(f) = fid {
+    // A call site's cache never names a method whose body is still to be
+    // compiled (`LazyBody`): what reads a cached target — the warning
+    // below, the JIT — reads what the body's compile decides. A body
+    // that does not compile is not this function's error to raise (zero
+    // here means "no such method"): the call goes on to the method's
+    // entry, which compiles it again and raises, and the site caches
+    // nothing.
+    let compiled = fid.is_none_or(|f| crate::bytecodegen::compile_lazy(globals, f).is_ok());
+    if !compiled {
+        cacheable = false;
+    } else if let Some(f) = fid {
         warn_unused_block(vm, globals, callid, f);
     }
     // A super target can be frame-dependent, not just receiver-class-
@@ -455,6 +465,31 @@ fn pmc_record_from_pc(
     let Some(recv) = pc.classid1() else { return };
     let arg = if binary { pc.classid2() } else { None };
     globals.store[callid].pmc.record(recv, arg, None);
+}
+
+///
+/// The Rust half of `Codegen::lazy_entry`: compile the body of the method
+/// whose frame *lfp* is, and answer its `FuncData`, which now names the
+/// body's pc and entry. Null with the error set when the body does not
+/// compile.
+///
+/// The frame was laid out from the header, whose register count covers
+/// `self` and the parameters only; it takes the body's count here, as
+/// every later frame of the method does from the start.
+///
+pub(super) extern "C" fn lazy_compile_entry(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut lfp: Lfp,
+) -> *const FuncData {
+    let func_id = lfp.func_id();
+    if let Err(err) = crate::bytecodegen::compile_lazy(globals, func_id) {
+        vm.set_error(err);
+        return std::ptr::null();
+    }
+    let data = globals.store[func_id].data_ref();
+    lfp.set_reg_num(data.meta().reg_num());
+    data
 }
 
 /// CRuby's Ruby-3.4 "unused block" warning: calling a method with a
@@ -1137,6 +1172,106 @@ pub(super) extern "C" fn block_arg_forward(
     pc: BytecodePtr,
 ) -> Option<Value> {
     block_param(vm, globals, lfp, pc, true)
+}
+
+/// The frame that owns the `&block` parameter an instruction at `pc`
+/// names (`outer` levels up from `lfp`), and the parameter's slot there.
+fn block_param_owner(mut lfp: Lfp, pc: BytecodePtr) -> (Lfp, SlotId) {
+    let op = pc.op1();
+    let outer = (op >> 16) as u16;
+    let slot = SlotId::new(op as u16);
+    for _ in 0..outer {
+        lfp = lfp.outer().unwrap();
+    }
+    (lfp, slot)
+}
+
+/// Whether `blk.call(..)` on the `&block` parameter of `lfp` (its slot
+/// `slot`) runs as a `yield` of that frame: the parameter has not been
+/// assigned, the frame's block is a literal or a `&:sym` that no Proc
+/// stands for yet, and `Proc#call` is the builtin. A block that already
+/// is a Proc is called as one, so that a `call` of its own (a singleton
+/// method, a subclass) is found.
+fn block_param_yields(globals: &Globals, lfp: Lfp, slot: SlotId) -> bool {
+    if slot.0 != 0 && lfp.register(slot).is_some() {
+        return false;
+    }
+    !globals.store.proc_call_redefined
+        && lfp
+            .block()
+            .is_some_and(|bh| bh.try_proxy().is_some() || bh.try_symbol().is_some())
+}
+
+/// `BlockParamTruth`: the `&block` parameter as a condition, which needs
+/// no Proc. The parameter's value once assigned; until then `true` when
+/// the frame was given a block, `nil` when not.
+pub(super) extern "C" fn block_param_truth(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+) -> Option<Value> {
+    let (lfp, slot) = block_param_owner(lfp, pc);
+    if slot.0 != 0
+        && let Some(v) = lfp.register(slot)
+    {
+        return Some(v);
+    }
+    Some(if lfp.block().is_some() {
+        Value::bool(true)
+    } else {
+        Value::nil()
+    })
+}
+
+/// `BlockParamYields`: see [`block_param_yields`].
+pub(super) extern "C" fn block_param_yields_op(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+) -> Option<Value> {
+    let (lfp, slot) = block_param_owner(lfp, pc);
+    Some(Value::bool(block_param_yields(globals, lfp, slot)))
+}
+
+/// `BlockParamRecv`: the receiver of `blk.call(..)` when the call is not
+/// a `yield` (what [`block_arg`] answers); `true`, a placeholder nothing
+/// calls, when it is.
+pub(super) extern "C" fn block_param_recv(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+) -> Option<Value> {
+    let (owner, slot) = block_param_owner(lfp, pc);
+    if block_param_yields(globals, owner, slot) {
+        return Some(Value::bool(true));
+    }
+    block_param(vm, globals, lfp, pc, false)
+}
+
+/// The out-of-line half of compiled `BlockParamRecv`: the receiver when it
+/// is at hand, an assigned parameter, `nil` without a block, or the
+/// block's Proc. `None` (no error) when a Proc would have to be made: the
+/// compiled code leaves that to the interpreter, since making one captures
+/// the caller's frame.
+pub(super) extern "C" fn block_param_recv_ready(
+    _: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+) -> Option<Value> {
+    let (lfp, slot) = block_param_owner(lfp, pc);
+    if slot.0 != 0
+        && let Some(v) = lfp.register(slot)
+    {
+        return Some(v);
+    }
+    match lfp.block() {
+        None => Some(Value::nil()),
+        Some(bh) => bh.try_proc().map(|p| p.into()),
+    }
 }
 
 fn block_param(

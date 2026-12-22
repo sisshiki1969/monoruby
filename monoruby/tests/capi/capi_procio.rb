@@ -87,7 +87,10 @@ P.fdsets.each { |row| p row }
 # GC
 p P.gc_misc
 p t { P.latest_gc_info("str") }
-P.finalizers(Object.new, Object.new, proc { puts "finalizer ran" })
+# The first object is kept alive, so that its finalizer runs at exit and
+# not at whichever collection finds it dead.
+$finalized = Object.new
+P.finalizers($finalized, Object.new, proc { puts "finalizer ran" })
 
 # Processes and files
 p P.processes

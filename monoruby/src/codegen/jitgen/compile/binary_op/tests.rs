@@ -620,6 +620,350 @@ fn binop_float_arg_site_dispatches() {
     );
 }
 
+/// `+ - * /` at a site whose operands mix fixnums and Floats with no
+/// fixnum-fixnum pair: one float body, each operand unboxed as "a fixnum
+/// or a Float" (`numeric_dispatch`, form A). Every pair it takes, the
+/// signed zeros, fixnums beyond the exact f64 range, and then the pairs
+/// it has to leave on: two fixnums, a Bignum, a Rational, `nil`.
+#[test]
+fn numeric_mix_float_body() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            a = [1.5, 2, -0.0, 4, 0.0, 4611686018427387903, 1e300, -3]
+            b = [2.0, 0.5, 3.0, -0.0, 7.25, 1e-5, 0.0, 2.5]
+            300.times do |i|
+              x = a[i % 8]; y = b[(i * 3) % 8]
+              out << arith(x, y) << arith(y, x) << recv_float(y, x) << arg_float(x, y)
+              out << lits(x) << lits(y) << square(x)
+            end
+            out = out.uniq.map(&:inspect).sort
+            # The pairs the float body leaves on.
+            [[3, 4], [1 << 62, 2], [1 << 70, 1.5], [1.5, 1 << 70], [3r, 0.5], [0.5, 3r], [7, 0]].each do |x, y|
+              5.times { out << (arith(x, y) rescue :zdiv).inspect }
+            end
+            [[nil, 1.5], [1.5, nil], [2, :a], ["s", 2.5]].each do |x, y|
+              out << (begin; arith(x, y); rescue => e; [e.class, e.message]; end)
+            end
+            out << arith(1.5, 2) << arith(2, 1.5) << recv_float(2.5, 4) << arg_float(4, 2.5)
+            out
+        "#,
+        r#"
+            def arith(x, y) = [x + y, x - y, x * y, x / y]
+            def recv_float(f, x)
+              s = f * 1.5
+              s += x
+              s -= x
+              s *= x
+              s / (x + 0.25)
+            end
+            def arg_float(x, f)
+              t = f + 0.5
+              [x + t, x - t, x * t, x / t]
+            end
+            def lits(x) = [x + 1.5, 2.5 - x, x * 2.0, 1.0 / (x + 0.125), x + 1, 3 - x, x * 2]
+            def square(x) = x * x - x
+        "#,
+    );
+}
+
+/// The same operators at a site that also takes two fixnums, or classes
+/// that are neither (form B): a fixnum arm, a float arm and the generic
+/// helper, merged as a boxed value. The fixnum arm's exits (overflow, a
+/// zero divisor) and everything the float arm cannot unbox are the
+/// helper's.
+#[test]
+fn numeric_mix_three_arms() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            v = [1.5, 2, -0.0, 4, 0, 7.25, -3, 2.5]
+            400.times do |i|
+              x = v[i % 8]; y = v[(i * 5 + 1) % 8]
+              out << (arith(x, y) rescue :zdiv)
+              out << wide(x, y) << lits(x) << square(y)
+            end
+            out = out.uniq.map(&:inspect).sort
+            big = 4611686018427387903
+            [[big, big], [big, 2], [-big - 1, 3], [1 << 70, 2], [2, 1 << 70], [1 << 70, 1.5],
+             [3r, 2], [2, 3r], [1.5, 3r], [big, 0.5], [7, 0], [7.0, 0], [0, 0.0]].each do |x, y|
+              5.times { out << (arith(x, y) rescue :zdiv).inspect << wide(x, y).inspect }
+            end
+            [[nil, 1], [1, nil], [1.5, nil], [nil, 1.5], [2, "s"]].each do |x, y|
+              out << (begin; arith(x, y); rescue => e; [e.class, e.message]; end)
+            end
+            out << arith(1.5, 2) << arith(3, 4) << wide(2, 1.5)
+            out
+        "#,
+        r#"
+            def arith(x, y) = [x + y, x - y, x * y, x / y]
+            # A site with a class the arms do not know.
+            def wide(x, y) = x * y + x
+            def lits(x) = [x + 1, 3 - x, x * 2, x + 1.5]
+            def square(x) = x * x
+            [[1 << 70, 2], [2, 1 << 70], [3r, 2]].each { |x, y| 3.times { wide(x, y) } }
+        "#,
+    );
+}
+
+/// Loops: an accumulator the state proves a Float against elements of
+/// either kind, the dot product of #2651, and a loop whose operands only
+/// start to vary after it was compiled for one pair.
+#[test]
+fn numeric_mix_loops() {
+    run_test_with_prelude(
+        r#"
+            f = [1.5, 2.25, -0.0, 4.5, 0.0, 7.25, 1e-3, 2.5]
+            m = [1.5, 2, -0.0, 4, 0, 7.25, -3, 2.5]
+            i = [1, 2, 3, 4, 0, 7, -3, 5]
+            out = []
+            8.times do
+              out << sum(f) << sum(m) << sum(i)
+              out << dot(f, f) << dot(f, m) << dot(m, f) << dot(m, m) << dot(i, i) << dot(m, i)
+              out << late(f, 40) << late(m, 40) << late(i, 40)
+            end
+            out.map(&:inspect).uniq
+        "#,
+        r#"
+            def sum(a)
+              s = 0.0
+              i = 0
+              while i < a.size
+                s += a[i]
+                s -= a[i] * 0.5
+                i += 1
+              end
+              s
+            end
+            def dot(a, b)
+              s = 0
+              i = 0
+              while i < a.size
+                s += a[i] * b[i]
+                i += 1
+              end
+              s
+            end
+            def late(a, n)
+              s = 1.5
+              t = 0
+              i = 0
+              while i < n
+                x = a[i & 7]
+                s = s * 0.5 + x
+                t = t + x
+                i += 1
+              end
+              [s, t]
+            end
+        "#,
+    );
+}
+
+/// A site compiled for one pair, whose operands start to vary only
+/// later: the guards of the one-pair body recompile the unit, also when
+/// what arrives is two fixnums, which the interpreter answers without
+/// marking the site.
+#[test]
+fn numeric_mix_site_compiled_before_the_mix() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            60.times { |i| out << ff(i * 0.5, 1.5) << fi(i * 0.5, 3) << if_(i, 1.5) << cmp(i * 0.5, 2.5) }
+            200.times do |i|
+              out << ff(i, i + 1) << fi(i, i * 0.5) << if_(i * 0.5, i) << cmp(i, 3)
+              out << ff(i * 0.5, 2) << ff(3, i * 0.25) << ff(1.5, 2.5)
+            end
+            out << ff(1 << 62, 1 << 62) << fi(1 << 70, 2) << if_(nil.to_a.size, 2.5)
+            out.map(&:inspect).uniq.sort
+        "#,
+        r#"
+            def ff(a, b) = [a + b, a - b, a * b, a / (b + 0.5)]
+            def fi(a, b) = a * b - b
+            def if_(a, b) = a / b + a
+            # The shape of the issue, inlined into its caller's loop.
+            def cmp(a, b, precision = 1e-10) = (a - b).abs < precision ? 0 : a <=> b
+        "#,
+    );
+}
+
+/// A site that took Integers in one streak before it was compiled and
+/// Floats since is no mix: it keeps its float body. When the Integers
+/// come back in numbers, the body's exits stamp the site and it gets its
+/// three arms after all.
+#[test]
+fn numeric_mix_one_streak_of_integers() {
+    run_test_with_prelude(
+        r#"
+            f = [1.5, 2.5, 0.25, 4.0]
+            i = [1, 2, 3, 4]
+            m = [1, 2.5, 3, 4.5]
+            big = [4611686018427387903, 4611686018427387903, 2, -4611686018427387904]
+            out = [run(i, 3), run(f, 400), run(i, 400), run(f, 50), run(m, 400), run(big, 40)]
+            out << (run([1.5, nil, 2, 3], 8) rescue :type_error)
+            out << run(i, 20) << run(f, 20)
+            out.map(&:inspect)
+        "#,
+        r#"
+            def lerp(a, b, t) = a + (b - a) * t
+            def run(v, n)
+              i = 0
+              s = 0.0
+              while i < n
+                s += lerp(v[i & 3], v[(i + 1) & 3], v[(i + 2) & 3])
+                i += 1
+              end
+              s
+            end
+        "#,
+    );
+}
+
+/// A method small enough to be expanded into its caller without a frame:
+/// its three-armed site leaves where a framed one calls the helper, until
+/// an overflow or a class the arms do not know stamps it.
+#[test]
+fn numeric_mix_in_a_frameless_callee() {
+    run_test_with_prelude(
+        r#"
+            m = [1.5, 2, 3, 4.5, 6, 7, 0.5, 8]
+            big = 4611686018427387903
+            out = []
+            3.times { out << drive(m, 300) }
+            out << drive([big, -big, 1.5, 2, big, 3, -big, 0.5], 200)
+            out << drive([1 << 70, 2, 1.5, 3r, 4, 5, 6, 7], 100)
+            out << (drive([1, 2, nil, 4, 5, 6, 7, 8], 30) rescue :type_error)
+            out << drive(m, 100)
+            out.map(&:inspect)
+        "#,
+        r#"
+            def diff(a, b) = a - b
+            def scale(a, b) = a * b
+            def drive(v, n)
+              i = 0
+              s = 0
+              t = 0
+              while i < n
+                a = v[i & 7]; b = v[(i * 3 + 1) & 7]
+                s += diff(a, b)
+                t = t / 2 + scale(a, b)
+                i += 1
+              end
+              [s, t]
+            end
+        "#,
+    );
+}
+
+/// Both forms bake in `Integer`'s and `Float`'s builtin operators, so a
+/// redefinition of either has to evict them.
+#[test]
+fn numeric_mix_bop_redefinition_evicts() {
+    run_test_once(
+        r#"
+            def body(x, y) = x + y
+            def arms(x, y) = x - y
+            def sub_f(x, y) = x - y
+            out = []
+            v = [1.5, 2, 4.5, 3]
+            80.times do |i|
+              out << body(v[i % 2] + 0.5, v[i % 4]) << arms(v[i % 4], v[(i + 1) % 4])
+              out << sub_f(v[i % 4], v[(i / 2) % 2 * 2])
+            end
+            class Integer
+              alias_method :__plus, :+
+              def +(o) = o.is_a?(Float) ? :int_plus : __plus(o)
+            end
+            out << body(2, 1.5) << body(1.5, 2) << body(1.5, 2.5)
+            class Integer
+              alias_method :+, :__plus
+            end
+            class Float
+              alias_method :__minus, :-
+              def -(o) = :float_minus
+            end
+            out << arms(1.5, 2) << arms(2, 1.5) << arms(3, 2) << sub_f(1.5, 1.5) << sub_f(4, 1.5)
+            class Float
+              alias_method :-, :__minus
+            end
+            out << arms(1.5, 2) << sub_f(4.5, 1.5) << body(2, 1.5)
+            out.map(&:inspect).uniq
+        "#,
+    );
+}
+
+/// More float temporaries than the register pool holds (`stress-spill-pool`
+/// leaves two): the numeric unbox into a spilled register, and the three
+/// arms merging with spilled operands alive around them.
+#[test]
+fn numeric_mix_spilled_registers() {
+    run_test_with_prelude(
+        r#"
+            v = [1.5, 2, -0.0, 4, 0.25, 7, -3, 2.5]
+            out = []
+            300.times do |i|
+              out << poly(v[i % 8], v[(i + 3) % 8], v[(i * 5) % 8], v[(i * 7 + 2) % 8])
+              out << keep(v[i % 8] + 0.5, v[(i + 1) % 8] + 0.25, v[(i * 3) % 8], v[(i * 5 + 1) % 8])
+            end
+            out.map(&:inspect).uniq.sort
+        "#,
+        r#"
+            def poly(a, b, c, d)
+              t1 = a * b
+              t2 = c * d
+              t3 = a - d
+              t4 = b + c
+              t1 * t2 + t3 * t4 - (t1 - t4) * (t2 + t3) + a * a - d * d
+            end
+            def keep(f, g, x, y)
+              p = f * g
+              q = f - g
+              r = f + g
+              s = x * y
+              t = x + y
+              (p + x) * (q - y) + (r * s) - t + p * q * r
+            end
+        "#,
+    );
+}
+
+/// A guard of a loop, then an inline body longer than a `tbz` reaches on
+/// aarch64 (two-arm operators in a method inlined twice into a block that
+/// is itself inlined into the loop), then the guard failing: its exit was
+/// referenced before the body and can only be bound after it, so an
+/// island of the body has to keep it in reach.
+#[test]
+fn numeric_mix_exit_across_a_large_inline_body() {
+    run_test_with_prelude(
+        r#"
+            v = [1.5, 2, -0.0, 4, 0.25, 7, -3, 2.5]
+            steps = Array.new(600, 1)
+            steps[500] = 0.5
+            out = []
+            acc = 0
+            k = 0
+            while k < 600
+              acc += steps[k]
+              3.times do |i|
+                out << poly(v[(i + k) % 8], v[(i + 3) % 8], v[(i * 5) % 8], v[(i * 7 + k) % 8])
+                out << poly(v[(i + 1) % 8], v[(i + k) % 8], v[(i * 3) % 8], v[(i * 7 + 1) % 8])
+              end
+              k += 1
+            end
+            [acc, out.size, out.sum]
+        "#,
+        r#"
+            def poly(a, b, c, d)
+              t1 = a * b
+              t2 = c * d
+              t3 = a - d
+              t4 = b + c
+              t1 * t2 + t3 * t4 - (t1 - t4) * (t2 + t3) + a * a - d * d
+            end
+        "#,
+    );
+}
+
 #[test]
 fn binop_overflow_deopt_dirty_operand() {
     // Regression: an Add whose lhs is a *dirty* GP resident (a prior
@@ -1164,6 +1508,222 @@ fn teq_class_inline_shapes() {
               res << (A === v) << (M === v) << (Comparable === v) << (Integer === v) << (Float === v)
             end
             res.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// A class target is answered from the class displays
+/// (`ClassInfoTable::displays`): one compare at the target's depth,
+/// whatever the class of the value. Every way a value comes by its class
+/// has to put the right display behind it — a subclass, a deep chain, a
+/// class with included and prepended modules, an anonymous class, a
+/// `dup` of a class, a Struct and a Data, an exception, an object with a
+/// singleton class, an `extend`ed one, a class object (whose class is a
+/// metaclass), a `BasicObject` — for targets at every depth, shallower
+/// and deeper than the value's own class. Sites see all of them in turn,
+/// so none is decided at compile time.
+#[test]
+fn teq_class_display_shapes() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            3.times do
+              VALS.each do |v|
+                out << probe_case(v) << probe_values(v) << probe_core(v)
+              end
+            end
+            out.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            module M; end
+            module P; end
+            class A; end
+            class B < A; include M; end
+            class C < B; prepend P; end
+            class D0; end
+            class D1 < D0; end
+            class D2 < D1; end
+            class D3 < D2; end
+            class D4 < D3; end
+            class D5 < D4; end
+            class D6 < D5; end
+            class D7 < D6; end
+            class D8 < D7; end
+            Anon = Class.new(C)
+            Dup = B.dup
+            St = Struct.new(:a)
+            class St2 < St; end
+            Dt = Data.define(:a)
+            class Err < ArgumentError; end
+            class Base < BasicObject; def me = 1; end
+            class Sub < String; end
+            class Meta; class << self; def hi = 1; end; end
+            single = C.new
+            def single.hi = 1
+            ext = B.new
+            ext.extend(Comparable)
+            ext2 = A.new
+            ext2.extend(M)
+            VALS = [1, 2**70, 1.5, 1.0e300, :sym, nil, true, false, "s", Sub.new, [1], { a: 1 },
+                    1..2, /re/, A.new, B.new, C.new, D0.new, D3.new, D8.new, Anon.new, Dup.new,
+                    St.new(1), St2.new(1), Dt.new(a: 1), Err.new, RuntimeError.new, Base.new,
+                    single, ext, ext2, A, C, Meta, M, Class, single.singleton_class, Comparable,
+                    proc { 1 }, 3r, 2i, Object.new]
+            def probe_case(v)
+              case v
+              when D8 then :d8
+              when D5 then :d5
+              when D1 then :d1
+              when Anon then :anon
+              when C then :c
+              when Dup then :dup
+              when B then :b
+              when A then :a
+              when St2 then :st2
+              when St then :st
+              when Dt then :dt
+              when Err then :err
+              when StandardError then :std
+              when Class then :class
+              when Module then :module
+              else :none
+              end
+            end
+            def probe_values(v)
+              [D0 === v, D4 === v, D8 === v, A === v, B === v, C === v, Anon === v, Dup === v,
+               Struct === v, Exception === v, ArgumentError === v, Object === v, BasicObject === v]
+            end
+            def probe_core(v)
+              case v
+              when String then :str
+              when Symbol then :sym
+              when Integer then :int
+              when Float then :flo
+              when Numeric then :num
+              when Array then :ary
+              when Hash then :hash
+              when Range then :range
+              when Regexp then :re
+              when Proc then :proc
+              when NilClass then :nil
+              when TrueClass then :true
+              when FalseClass then :false
+              when Object then :obj
+              else :basic
+              end
+            end
+        "#,
+    );
+}
+
+/// The answers of the six immediate classes are settled when the site
+/// compiles (`ImmediateIsA`), so each target tests only the tag bits that
+/// tell its `true`s from its `false`s. Every target that some immediate
+/// answers `true` for, and one that none does, against every immediate
+/// and the heap values of the same classes (a Bignum, a Float outside the
+/// flonum range), as a value and as a branch.
+#[test]
+fn teq_class_immediate_answers() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            3.times do
+              VALS.each { |v| out << values(v) << branches(v) }
+            end
+            out.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            VALS = [0, -1, 2**62, -(2**80), 0.0, -2.5, 1.0e-300, Float::NAN.abs, :a, :"b c", nil, true,
+                    false, "s", [], Object.new, 1r]
+            def values(v)
+              [Integer === v, Float === v, Symbol === v, NilClass === v, TrueClass === v,
+               FalseClass === v, Numeric === v, Comparable === v, Kernel === v, Object === v,
+               BasicObject === v, String === v, Enumerable === v]
+            end
+            def branches(v)
+              r = 0
+              r |= 1 if Integer === v
+              r |= 2 if Float === v
+              r |= 4 if Symbol === v
+              r |= 8 if NilClass === v
+              r |= 16 if TrueClass === v
+              r |= 32 if FalseClass === v
+              r |= 64 if Numeric === v
+              r |= 128 if Comparable === v
+              r |= 256 if Kernel === v
+              r |= 512 if Object === v
+              r |= 1024 if BasicObject === v
+              r |= 2048 if String === v
+              r |= 4096 if Enumerable === v
+              r
+            end
+        "#,
+    );
+}
+
+/// What the compiled test bakes in beyond the method resolution: the
+/// immediates' answers, which an `include` into an immediate's class or
+/// into one of its ancestors changes, and the target's depth, which
+/// nothing changes. Modules included into the classes of the values and
+/// classes created after the sites compiled are seen as they come.
+#[test]
+fn teq_class_display_later_changes() {
+    run_test_once(
+        r#"
+            module Tag; end
+            module Tag2; end
+            class K; end
+            class L < K; end
+            def tag(v) = (Tag === v)
+            def tag2(v) = (case v when Tag2 then 1 else 0 end)
+            def k(v) = (case v when K then 1 else 0 end)
+            def l(v) = (L === v)
+            vals = [1, :s, nil, 1.5, "s", K.new, L.new, [1]]
+            r = []
+            40.times { vals.each { |v| r << tag(v) << tag2(v) << k(v) << l(v) } }
+            class Integer; include Tag; end
+            class NilClass; include Tag2; end
+            vals.each { |v| r << tag(v) << tag2(v) << k(v) << l(v) }
+            module Comparable; include Tag2; end
+            class K; include Tag; end
+            vals.each { |v| r << tag(v) << tag2(v) << k(v) << l(v) }
+            class Late < L; end
+            late = Class.new(Late)
+            o = L.new
+            def o.hi = 1
+            e = K.new
+            e.extend(Tag2)
+            [Late.new, late.new, o, e, late].each { |v| r << tag(v) << tag2(v) << k(v) << l(v) }
+            40.times { vals.each { |v| r << tag(v) << tag2(v) << k(v) << l(v) } }
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// A class made by `Class.allocate` has no superclass, and so no place
+/// in the class displays, until its `initialize` runs; the displays are
+/// rebuilt when it joins its superclass's chain, and the classes made
+/// from it afterwards stand below it. (No instances, and no site that
+/// names the class before its `initialize`: #2647.)
+#[test]
+fn teq_class_display_uninitialized_class() {
+    run_test_once(
+        r#"
+            c = Class.allocate
+            def kind(v) = (case v when Class then 1 when Module then 2 else 0 end)
+            r = []
+            40.times { r << kind(c) << kind(1) << kind(Kernel) }
+            c.send(:initialize, String)
+            K = c
+            class Sub < K; end
+            def probe(v) = (K === v)
+            def probe2(v) = (case v when K then 1 when String then 2 else 0 end)
+            40.times do
+              r << probe(1) << probe("s") << probe(K) << kind(K) << kind(Sub)
+              r << probe2(1) << probe2("s") << probe2(Sub) << (String === Sub) << (Class === Sub)
+              r << K.superclass << Sub.superclass.equal?(K) << (K <= String) << (Sub <= String)
+            end
+            r.tally.sort_by { |k, _| k.to_s }
             "#,
     );
 }

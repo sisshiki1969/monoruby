@@ -2347,6 +2347,28 @@ pub(crate) fn str_inspect(globals: &mut Globals, s: &RStringInner) -> Value {
         out.push(b'"');
         return Value::string_from_inner(RStringInner::from_encoding(&out, s.encoding()));
     }
+    // Printable ASCII with nothing to escape, in an encoding where a
+    // byte below 0x80 is that character: the quoted bytes are the
+    // answer, in the result encoding.
+    let bytes = s.as_bytes();
+    if matches!(
+        s.encoding(),
+        Encoding::Utf8(_) | Encoding::UsAscii | Encoding::Ascii8
+    ) && bytes
+        .iter()
+        .all(|&b| (0x20..0x7f).contains(&b) && !matches!(b, b'"' | b'\\' | b'#'))
+    {
+        let mut out = smallvec::SmallVec::<[u8; 32]>::with_capacity(bytes.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        let enc = if globals.store.inspect_escape() {
+            globals.store.inspect_escape_encoding()
+        } else {
+            Encoding::UTF8
+        };
+        return Value::string_from_inner(RStringInner::from_ascii_bytes(out, enc));
+    }
     let text = crate::value::inspect_string(s, globals.store.inspect_escape());
     inspect_result(globals, text)
 }
