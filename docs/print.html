@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-2fc2b45e.js";
+            window.path_to_searchindex_js = "searchindex-48b9de78.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -14878,11 +14878,9 @@ Fiddle の呼び出しの間はスレッドローカルに <code>Executor</code>
 層のフレームが無いとき <code>ambient_frame()</code> に落ち、スレッドごとに 1 つの
 フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
 そこで作り直す。temp スタックは <code>with_callback_context</code> が呼び出し前の
-高さに戻す）。このフレームは <code>__thread</code> 変数ではなく pthread キーの先の
-ヒープに置く：フレームは約 600 バイトあり、glibc が <code>dlopen</code> したモジュール
-全体に配る静的 TLS は 512 バイトしかないので、TLS ブロックに入れると
-拡張の <code>__thread</code> アクセスがすべて動的モデル（<code>_dl_tlsdesc_dynamic</code>）に
-なり、date_core.so の呼び出しが 5% 遅くなった。<code>ruby_native_thread_p()</code> は層のフレームがあるか
+高さに戻す）。このフレームは約 600 バイトあるので、必要になった
+スレッドでだけヒープに確保し、層のスレッドごとの状態
+（<code>struct capi_thread</code>、§3.34）からたどる。<code>ruby_native_thread_p()</code> は層のフレームがあるか
 <code>foreign_ctx</code> が 0 以外なら 1。このフレームには <code>rb_protect</code> の外へ
 例外を運ぶ先が無いので、そこで例外が上がると
 「an exception was raised in a C function that Fiddle called」で abort
@@ -14919,6 +14917,72 @@ ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが
 と #2599）。<code>Fiddle::Function</code> には <code>to_i</code> / <code>name</code> / <code>abi</code> /
 <code>need_gvl?</code> / <code>to_proc</code> と <code>name:</code> / <code>need_gvl:</code> キーワードを足した
 （#2598）。<code>gem_tests/tests/gems/ffi.rs</code> が CRuby の本物の ffi と比べる。</p>
+<h3 id="334-スレッドごとの状態は-tls-のポインタ-1-個の先に2623"><a class="header" href="#334-スレッドごとの状態は-tls-のポインタ-1-個の先に2623">3.34 スレッドごとの状態は TLS のポインタ 1 個の先に（#2623）</a></h3>
+<p>層は拡張ごとに静的リンクされる（§3.1）ので、<code>capi.c</code> の <code>__thread</code> 変数は
+拡張 1 つにつき 1 組ある。以前は現在のフレーム（<code>capi_cur</code>）、書き戻し待ちの
+<code>struct rb_io</code>、<code>rb_errinfo</code>、GC のマーカーなど 12 個が別々の <code>__thread</code>
+変数で、拡張 1 つの TLS ブロックは 144 バイトだった。</p>
+<p>glibc が <code>dlopen</code> したモジュール全体に配る静的 TLS は 512 バイト
+（<code>glibc.rtld.optional_static_tls</code>）で、そこに入らなかったモジュールの
+<code>__thread</code> アクセスは毎回 <code>_dl_tlsdesc_dynamic</code>（18 命令）で解決される
+（入れば <code>_dl_tlsdesc_return</code> の 3 命令）。144 バイトでは 3 つしか入らない
+ので、プロセスが 4 つ目以降に読んだ C API 拡張は、どれも呼び出しが約 5%
+遅かった。どの拡張がそうなるかは読み込み順で決まり、Rails のように 10 個
+以上読むプロセスではほとんどが遅い側だった。</p>
+<ul>
+<li><strong>構造体 1 つにまとめる。</strong> 状態はすべて <code>struct capi_thread</code> に入れ、
+<code>__thread</code> 変数はそこへのポインタ <code>capi_tp</code> だけにした。TLS ブロックは
+8 バイトで、64 個の拡張が静的 TLS に入る。65 個目からは読み込みは
+失敗せず、以前と同じ遅い経路になるだけ。</li>
+<li><strong>初期値は読み取り専用の番兵。</strong> <code>capi_tp</code> は「まだ層に入っていない
+スレッドの状態」である <code>const</code> の <code>capi_thread_none</code> を指して始まるので、
+読む側に「未確保か」の検査は要らない（<code>frame()</code> は <code>capi_tp-&gt;cur</code> を
+読むだけ）。スレッド自身の構造体は、最初に書く可能性のある場所で
+<code>capi_own()</code> が確保する: インタプリタからの入口（<code>capi_dispatch</code> ほか、
+<code>cur</code> を書く）、<code>ambient_frame</code>、それ以外のフィールドへの書き込み。
+呼び出しから戻って <code>cur</code> を書き戻すところはフレームのあるスレッドなので
+<code>capi_tp</code> をそのまま使う。番兵は <code>.rodata</code> にあり、確保前に書くコードが
+あれば全スレッド共有の初期値を黙って壊すのではなくその場で落ちる。</li>
+<li><strong>解放。</strong> 構造体は pthread キーのデストラクタ（<code>capi_thread_free</code>）が
+スレッド終了時に解放する。Fiddle から呼ばれたとき用のフレーム（§3.33）も
+ここからたどる（別の pthread キーだったものを 1 つにした）。空きの
+<code>struct capi_io</code> と <code>rb_sourcefile</code> の文字列も一緒に解放する（以前は
+スレッド終了で漏れていた）。</li>
+<li><strong><code>initial-exec</code> にはしない。</strong> ポインタに
+<code>tls_model("initial-exec")</code> を付けるとアクセスは 2 命令になりさらに
+1.3% 速いが、静的 TLS が尽きたとき遅い経路に落ちるのではなく <code>dlopen</code>
+自体が失敗する（215 個目で「cannot allocate memory in static TLS
+block」）。テストハーネスはインタプリタごとに拡張の私的な写しを読むので
+届く数である。</li>
+<li><strong>インタプリタ側には持たない。</strong> 拡張の中の <code>rb_*</code> 関数はコンテキストを
+引数にもらえないので、状態をインタプリタに置くと ABI の関数呼び出しで
+取りに行くことになる。試作は今の遅い経路よりさらに 5% 遅かった（関数
+呼び出しは TLS ディスクリプタと違い呼び出し側のレジスタを壊し、結果を
+関数内で使い回せない）。</li>
+</ul>
+<p>callgrind の命令数（release、<code>Date.new</code> / <code>+</code> / <code>yday</code> / <code>jd</code> /
+<code>strftime</code> を 60,000 回。同じ 6 つの拡張を読み、date の順番だけ変える）:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th>変更前</th><th>変更後</th><th>差</th></tr>
+</thead>
+<tbody>
+<tr><td>date を 1 番目に読む</td><td>903.5 M</td><td>904.9 M</td><td>+0.16%</td></tr>
+<tr><td>date を 6 番目に読む</td><td>949.4 M</td><td>904.9 M</td><td>−4.68%</td></tr>
+</tbody>
+</table>
+</div>
+<p>4 番目以降に読んだ他の拡張では stringio（gets / read / write）−6.3%、
+digest（<code>SHA256.hexdigest</code>）−6.7%、bigdecimal（四則 + round）−5.9%、
+psych（<code>Psych.load</code>）−1.4%、zlib（deflate / inflate）−1.1%。1 番目の
++0.16% はポインタをたどる 1 命令の分。</p>
+<p><code>tests/capi.rs</code> の <code>capi_extension_tls_block_is_one_pointer</code> が、
+インストールされた C API 拡張すべての <code>PT_TLS</code> が 8 バイト以下であることを
+見る（<code>__thread</code> 変数を足すとここで落ちる）。すでに <code>gem install</code> した
+C 拡張は、ビルドし直すまで古い層のまま（動作は変わらず、144 バイト使う）。
+x86-64 では Rust 製の拡張の TLS は <code>__tls_get_addr</code> で読まれ、この 512
+バイトは使わない。</p>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
