@@ -4950,7 +4950,6 @@ b4b8f74ab1ab36ffeaae5c220a83557e	[true, true]	m = Module.new do\n              e
 b4be564e170013ffdc9167f0bb05d33c	["hello", FFI::Pointer, "hello", true, :blue, 1099511627776, FFI::Function, 21, nil, false, 40, 40, true]	require "rubygems"\n        require "ffi"\n        module FfiStubSt\n     
 b4c8d596605ba92cb37c62be6af7085f	[NameError, "undefined local variable or method 'md_bt_undefined_name' for main"]	class NameError\n              def backtrace\n                if $md_
 b4ca656b89edfc03f5ea5de29842204f	["1 2", "1 2", "1 2", "5"]	__a = [];__a << ("%<a>s %<b>s" % {a: 1, b: 2});__a << ("%{a} %{b}" % {a: 1, b: 2
-b4d24dc89d967d1eab1dc9a8961de333	[[Integer, 135], [NilClass, 45], [false, 330], [true, 300]]	class P1; end\n            class P2; end\n            class P3; end\n 
 b4d4ffeb7cbb142c8809eac7ba4b5bb0	[59, 58, 120, 116, 57, 59]	class A; def m(a, b = 1) = a + b; end\n        class B; def m(*r) = r.su
 b4da8c820c2dab4428659d300baa5cc4	[:foo]	$res = []\n            class C\n              def self.method_removed
 b4dc7971bbcd971144c79bdc0df2706e	["abcAB", [31, 133, 235, 81, 184, 30, 9, 64], 800, ["UTF-8", false], ["あA", true], "123A", "123A", "A", "A", ""]	__a = [];__a << ([65, 66].pack("cc", buffer: "abc".dup));__a << ([3.14].pack("E"
