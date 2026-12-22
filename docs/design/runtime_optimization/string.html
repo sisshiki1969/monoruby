@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-81508793.js";
+            window.path_to_searchindex_js = "../../searchindex-f9448527.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -520,6 +520,25 @@ read lock を取る前に短絡する。</li>
 スナップショットの共有ビュー、<code>$~</code> も同じバッファを共有する。</li>
 <li><code>Array#pack</code> の <code>buffer:</code> は <code>extend_from_slice_merge_cr</code>、<code>Array#join</code> は
 <code>from_vec_cr</code> を使う。</li>
+<li><code>encode</code> / <code>encode!</code> は、変換が要らない場合に変換器を開かずコピーを返す
+（CRuby の <code>str_transcode0</code> と同じ条件: オプション無しで、変換元と変換先が
+同じか、両方 ASCII 互換でレシーバが 7 ビット）。<code>converts_nothing</code> が判定し、
+<code>RStringInner::copy_under</code> がバイト列を新しいエンコーディングのもとへ複製
+する（<code>cr</code> は同じエンコーディングならそのまま、ASCII 互換同士の SevenBit も
+引き継ぐ）。そこへ着くまでの解決も名前を経由しない: <code>Encoding</code> オブジェクトは
+<code>Globals::encoding_of_object</code> で、レシーバのエンコーディングは値そのもので、
+名前の String は解決済みの綴りを覚えた表（<code>Globals::encoding_name_memo</code>、
+与えられたバイト列がキー、256 件まで、<code>rb_enc_alias</code> / ダミーエンコーディングの
+定義で空にする。<code>"locale"</code> / <code>"external"</code> / <code>"filesystem"</code> / <code>"internal"</code> は
+設定に従うので載せない）で引く。以前は <code>Encoding</code> オブジェクトもレシーバ自身の
+エンコーディングも名前に戻して正規化し直しており、<code>"abc".encode(Encoding::UTF_8)</code>
+が約 4,060 命令だった（今は約 620、CRuby 4.0.9 は 934）。オプションの Hash は
+<code>EconvKeys::read</code> が 1 回だけ歩いて 10 個の欄に読み、フラグ・置換文字列・
+<code>xml:</code>・<code>fallback:</code> はすべてそこから答える（以前は問い合わせごとに Hash を歩き、
+<code>encode(enc, invalid: :replace)</code> 1 回で 23 回）。実際の変換では
+<code>encoding_to_rs</code> が <code>encoding_rs</code> のコーデックを名前の検索なしで返す。結果は
+どの経路でもレシーバのクラスになる（<code>of_receivers_class</code>、CRuby の
+<code>encoded_dup</code>）。</li>
 <li><code>string_alloc_func</code> は空の <strong>ASCII-8BIT</strong> 文字列を作り、<code>String.new</code> は
 汎用の <code>Class#new</code> を通るのでサブクラスの <code>initialize</code> 上書きが効く。</li>
 </ul>
@@ -696,6 +715,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 <tbody>
 <tr><td><code>tests/string_bytes.rs</code></td><td><code>&lt;&lt;</code> / <code>setbyte</code> のバイト・エンコーディング・code range を CRuby と突き合わせ</td></tr>
 <tr><td><code>tests/hash_string_keys.rs</code></td><td>String キーの Hash 経路</td></tr>
+<tr><td><code>tests/encode_same_encoding.rs</code></td><td>変換の要らない <code>encode</code> のコピー、結果のクラス、名前の記憶、オプションの読み取り</td></tr>
 <tr><td><code>tests/literal.rs</code></td><td>リテラルの評価</td></tr>
 <tr><td><code>string.rs</code> の <code>shared_string_tests</code> / <code>inline_shl_encoding_tags_are_pinned</code></td><td>overlay のレイアウト、CoW の分離、タグの固定</td></tr>
 <tr><td><a href="hash.html">hash.md</a></td><td>String キーの probe、<code>frozen_hash_key</code></td></tr>
