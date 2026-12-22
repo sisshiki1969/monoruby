@@ -196,6 +196,11 @@ pub struct Store {
     /// during JIT compilation); the borrow never outlives a single
     /// cache probe/fill.
     method_cache: RefCell<GlobalMethodCache>,
+    /// What the JIT keeps about a megamorphic call site from one
+    /// compilation to the next (`sites.rs`, [`MegamorphicSite`]). Behind a
+    /// `RefCell` for the reason `method_cache` is: the compiler holds
+    /// `&Store`.
+    megamorphic_sites: RefCell<HashMap<CallSiteId, MegamorphicSite>>,
     /// Warnings produced during parsing / bytecode compilation (e.g. a
     /// hash literal with a duplicated literal key, or prism parse
     /// warnings forwarded via `ParseResult::warnings`). Bytecodegen has
@@ -534,6 +539,7 @@ impl Store {
             classes: ClassInfoTable::new(),
             inline_info: InlineTable::default(),
             method_cache: RefCell::new(GlobalMethodCache::default()),
+            megamorphic_sites: RefCell::new(HashMap::default()),
             compile_warnings: vec![],
             frozen_str_pool: HashMap::default(),
             refinements: RefinementTable::new(),
@@ -1590,8 +1596,9 @@ impl Store {
     pub(crate) fn set_func_data(&mut self, func_id: FuncId) {
         let info = self.iseq(func_id);
         let regs = info.total_reg_num();
+        let locals = info.local_num();
         let pc = info.get_top_pc();
-        self[func_id].set_pc_regnum(pc, u16::try_from(regs).unwrap());
+        self[func_id].set_pc_regnum(pc, u16::try_from(regs).unwrap(), locals);
     }
 
     ///

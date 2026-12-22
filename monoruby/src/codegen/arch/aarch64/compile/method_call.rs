@@ -129,20 +129,35 @@ impl Codegen {
             str x30, [sp, #-16]!;
         );
         self.a64_far_branch(&get_class, true); // x0 = receiver's ClassId
+        // The entry of the direct-mapped table the class id selects.
+        let ways = crate::codegen::runtime::GENERIC_SEND_CACHE_WAYS as u32;
         monoasm_arm64!(&mut self.jit,
             ldr x30, [sp], #16;
-            mov x9, (cache);
-            ldr w11, [x9];                     // cached class
+            mov x10, (crate::codegen::runtime::GENERIC_SEND_WAYS as u64 - 1);
+            and x10, x0, x10;
+            mov x9, (cache + ways as u64);
+            add x9, x9, x10, lsl #(crate::codegen::runtime::GENERIC_SEND_WAY_SHIFT);
+            ldr w11, [x9];                     // the entry's class
             cmp w0, w11;
         );
         self.jit.bcond_label(monoasm::Cond::Ne, &miss);
         monoasm_arm64!(&mut self.jit,
             mov x10, (gv_addr);
             ldr w10, [x10];                    // VM class version
-            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_CACHE_VERSION as u32)];
+            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_VERSION as u32)];
             cmp w10, w11;
         );
-        self.jit.bcond_label(monoasm::Cond::Eq, &hit);
+        self.jit.bcond_label(monoasm::Cond::Ne, &miss);
+        // A hit: count it, and leave the target for `emit_generic_send`.
+        monoasm_arm64!(&mut self.jit,
+            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_HITS as u32)];
+            add w11, w11, #1;
+            str w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_HITS as u32)];
+            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_FID as u32)];
+            mov x10, (cache);
+            str w11, [x10, #(crate::codegen::runtime::GENERIC_SEND_CACHE_FID as u32)];
+        );
+        self.jit.b_label(&hit);
         self.jit.bind_label(miss);
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,
@@ -1361,6 +1376,28 @@ impl Codegen {
                 cmp x(VAL), x9;
             );
             self.jit.bcond_label(monoasm::Cond::Ne, &fallback);
+        }
+        if expected_len != 0 {
+            // A last element that is a `ruby2_keywords` Hash is keywords
+            // in flight, whatever the call site looks like: the runtime
+            // hands the callee an unflagged copy (or the keywords).
+            let plain = self.jit.label();
+            self.a64_field_load(VAL, BASE, (8 * (expected_len - 1)) as u32);
+            monoasm_arm64!(&mut self.jit,
+                mov x9, #7;
+                and x9, x(VAL), x9;
+                cbnz x9, plain;
+                ldrb w9, [x(VAL), #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::HASH.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &plain);
+            monoasm_arm64!(&mut self.jit,
+                ldrb w9, [x(VAL), #((RVALUE_OFFSET_TY + 1) as u32)];
+                mov x10, #(HASH_R2K_BIT as u32);
+                and x9, x9, x10;
+                cbnz x9, fallback;
+            );
+            self.jit.bind_label(plain);
         }
         // copy the `expected_len` elements into the callee arg slots.
         for j in 0..expected_len {

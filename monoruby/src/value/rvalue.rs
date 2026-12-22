@@ -98,10 +98,10 @@ mod weakmap;
 
 pub const OBJECT_INLINE_IVAR: usize = 6;
 /// Header flag bit 7: marks a chilled string as literal-born (see
-/// `Header::is_chilled_literal`). Must stay inside the low byte — the
-/// high byte (bits 8..15) is the generational-GC age field, which
-/// `set_age` overwrites wholesale (issue #975: this bit previously sat
-/// on bit 8 and corrupted / was corrupted by the age counter).
+/// `Header::is_chilled_literal`). Must stay inside the low byte — bits
+/// 8..14 are the generational-GC age field, which `set_age` overwrites
+/// wholesale (issue #975: this bit previously sat on bit 8 and
+/// corrupted / was corrupted by the age counter).
 const CHILLED_LITERAL_BIT: u16 = 0b1000_0000;
 /// Flag bits a newborn copy inherits from its source (see
 /// `Header::newborn`): everything except the generational-GC state. Shared
@@ -111,6 +111,19 @@ pub const NEWBORN_FLAG_MASK: u16 = 0b0001_0111 | CHILLED_LITERAL_BIT;
 /// Header flag bit 5: the String is an fstring (see `Header::is_fstr`).
 /// Not in `NEWBORN_FLAG_MASK`: a copy is an ordinary String.
 const FSTR_BIT: u16 = 0b0010_0000;
+/// Header flag bit 15: the object has an entry in the finalizer table
+/// (`globals::FinalizerTable`; CRuby's `FL_FINALIZE`), so `dup` / `clone`
+/// know without a lookup whether there are finalizers to hand to the
+/// copy. Taken from the top of the age byte, whose counter stops at
+/// `RGENGC_OLD_AGE`. Not in `NEWBORN_FLAG_MASK`: a copy starts without
+/// it and gets it when it inherits a finalizer.
+const FINALIZER_BIT: u16 = 0x8000;
+/// The age counter's share of the flag word: bits 8..14.
+const AGE_MAX: u8 = 0x7f;
+const _: () = {
+    assert!(NEWBORN_FLAG_MASK & FINALIZER_BIT == 0);
+    assert!(alloc::RGENGC_OLD_AGE <= AGE_MAX);
+};
 pub const RVALUE_OFFSET_FLAG: usize = std::mem::offset_of!(RValue, header.meta.flag);
 pub const RVALUE_OFFSET_TY: usize = std::mem::offset_of!(RValue, header.meta.ty);
 // `ty_flags_ptr` addresses the per-type metadata byte as `ty` + 1.
@@ -1291,10 +1304,10 @@ impl alloc::GCBox for RValue {
                 // flags and byte buffers — it holds no `Value`.
                 ObjTy::CONVERTER => {}
                 ObjTy::NATIVE => self.kind.native.mark(alloc),
-                // Walk the promoted frame's contents (registers, block,
+                // Walk the promoted frame's contents (locals, block,
                 // svar, outer chain). Reaching the wrapper twice in one
                 // cycle is cut off by the page bitmap before this runs.
-                ObjTy::FRAME => self.kind.frame.lfp().mark_contents(alloc),
+                ObjTy::FRAME => self.kind.frame.lfp().mark_captured(alloc),
                 _ => unreachable!("mark {:016x} {:?}", self.id(), self.ty()),
             }
         }
@@ -1479,6 +1492,17 @@ impl RValue {
 
     pub(crate) fn is_frozen(&self) -> bool {
         self.header.is_frozen()
+    }
+
+    /// Whether `ObjectSpace.define_finalizer` gave this object a
+    /// finalizer that is still in force. Kept in step with the table by
+    /// `globals::FinalizerTable`, the only writer.
+    pub(crate) fn has_finalizer(&self) -> bool {
+        self.header.has_finalizer()
+    }
+
+    pub(crate) fn set_has_finalizer(&mut self, on: bool) {
+        self.header.set_has_finalizer(on)
     }
 
     pub(crate) fn set_frozen(&mut self) {
@@ -3346,7 +3370,8 @@ impl Header {
 
     /// A copy of this header for a newborn object (`#dup` / `#clone` /
     /// literal instantiation): the generational-GC state — age (bits
-    /// 8..15), OLD, WB_ARMED — is reset so the copy starts
+    /// 8..14), OLD, WB_ARMED — and the finalizer bit are reset so the
+    /// copy starts
     /// young and unbarriered, instead of inheriting the source's GC
     /// state without being registered in the page-side `old_bits` /
     /// remembered-set bookkeeping (issue #977). LIVE, WB_UNPROTECTED,
@@ -3486,17 +3511,34 @@ impl Header {
     }
 
     /// Generational GC age (number of collections survived), stored in
-    /// the high byte of `flag` (the byte next to `ty` belongs to the
-    /// per-type metadata, `Metadata::ty_flags`). The low byte holds the
+    /// bits 8..14 of `flag` (the byte next to `ty` belongs to the
+    /// per-type metadata, `Metadata::ty_flags`; bit 15 is
+    /// `FINALIZER_BIT`). The low byte holds the
     /// live/frozen/chilled/OLD/WB_ARMED flags and is read by the write
-    /// barrier; age occupies bits 8..15, untouched by those byte-wide
-    /// flag tests.
+    /// barrier; the age is untouched by those byte-wide flag tests. It
+    /// saturates at `AGE_MAX`.
     fn age(&self) -> u8 {
-        unsafe { (self.meta.flag >> 8) as u8 }
+        unsafe { ((self.meta.flag & !FINALIZER_BIT) >> 8) as u8 }
     }
 
     fn set_age(&mut self, age: u8) {
-        unsafe { self.meta.flag = (self.meta.flag & 0x00ff) | ((age as u16) << 8) }
+        let age = age.min(AGE_MAX) as u16;
+        unsafe { self.meta.flag = (self.meta.flag & (0x00ff | FINALIZER_BIT)) | (age << 8) }
+    }
+
+    /// The object has an entry in the finalizer table (`FINALIZER_BIT`).
+    fn has_finalizer(&self) -> bool {
+        unsafe { self.meta.flag & FINALIZER_BIT != 0 }
+    }
+
+    fn set_has_finalizer(&mut self, on: bool) {
+        unsafe {
+            if on {
+                self.meta.flag |= FINALIZER_BIT
+            } else {
+                self.meta.flag &= !FINALIZER_BIT
+            }
+        }
     }
 
     fn class(&self) -> ClassId {
@@ -3550,6 +3592,26 @@ mod header_flag_tests {
         assert!(!h.is_chilled());
         assert!(!h.is_chilled_literal());
         assert_eq!(h.age(), 3, "clear_chilled corrupted the age counter");
+    }
+
+    // #2641: the finalizer bit shares the high byte with the age counter;
+    // neither may disturb the other, and a copy starts without the bit.
+    #[test]
+    fn finalizer_bit_and_age_are_independent() {
+        let mut h = string_header();
+        h.set_has_finalizer(true);
+        assert_eq!(h.age(), 0, "the finalizer bit read as an age");
+        for age in [1, 3, AGE_MAX, 200, u8::MAX] {
+            h.set_age(age);
+            assert!(h.has_finalizer(), "aging cleared the finalizer bit");
+            assert_eq!(h.age(), age.min(AGE_MAX));
+        }
+        assert!(!h.newborn().has_finalizer(), "a copy inherited the bit");
+        h.set_has_finalizer(false);
+        assert!(!h.has_finalizer());
+        assert_eq!(h.age(), AGE_MAX, "clearing the bit changed the age");
+        h.set_age(u8::MAX);
+        assert!(!h.has_finalizer(), "a saturated age set the finalizer bit");
     }
 
     // A `Symbol#to_s` chilled string (chilled, not literal-born) must not

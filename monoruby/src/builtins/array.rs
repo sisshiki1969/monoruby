@@ -188,8 +188,14 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(ARRAY_CLASS, "minmax", minmax, 0);
     globals.define_builtin_func(ARRAY_CLASS, "sort", sort, 0);
     globals.define_builtin_func(ARRAY_CLASS, "sort!", sort_, 0);
-    globals.define_builtin_func(ARRAY_CLASS, "sort_by!", sort_by_, 0);
-    globals.define_builtin_func(ARRAY_CLASS, "sort_by", sort_by, 0);
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin_sig("__sort_by_keys", SORT_BY_KEYS_SIG).private(),
+    );
+    globals.define_builtin(
+        ARRAY_CLASS,
+        builtin_sig("__sort_by_keys!", SORT_BY_KEYS__SIG).private(),
+    );
     // `all?` / `any?` / `find` / `detect` are Ruby (builtins/array.rb);
     // the block-less, pattern-less `any?` / `all?` come here.
     globals.define_builtin(
@@ -524,13 +530,8 @@ fn array_empty(
 ///
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/clone.html]
 #[monoruby_builtin]
-fn clone(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let recv = lfp.self_val();
-    let mut cloned = Value::array_with_class(recv.as_array_inner().clone(), recv.class());
-    if recv.is_frozen() {
-        cloned.set_frozen();
-    }
-    Ok(cloned)
+fn clone(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(array_clone_extern(lfp.self_val(), globals))
 }
 
 fn array_clone(
@@ -556,29 +557,26 @@ fn array_clone(
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
     ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
-        r#gen.emit_array_clone(array_clone_extern as *const () as u64)
+        // `emit_array_dup` is the `f(recv, globals)` call sequence.
+        r#gen.emit_array_dup(array_clone_extern as *const () as u64)
     });
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, class_id.id());
     true
 }
 
-extern "C" fn array_clone_extern(val: Value) -> Value {
+extern "C" fn array_clone_extern(val: Value, globals: &mut Globals) -> Value {
     let mut cloned = Value::array_with_class(val.as_array_inner().clone(), val.class());
     if val.is_frozen() {
         cloned.set_frozen();
     }
+    globals.finalizers.copy(val, cloned);
     cloned
 }
 
 #[monoruby_builtin]
 fn dup(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let recv = lfp.self_val();
-    let real_class_id = recv.real_class(&globals.store).id();
-    Ok(Value::array_with_class(
-        recv.as_array_inner().clone(),
-        real_class_id,
-    ))
+    Ok(array_dup_extern(lfp.self_val(), globals))
 }
 
 fn array_dup_inline(
@@ -611,9 +609,11 @@ fn array_dup_inline(
     true
 }
 
-extern "C" fn array_dup_extern(val: Value, globals: &Globals) -> Value {
+extern "C" fn array_dup_extern(val: Value, globals: &mut Globals) -> Value {
     let real_class_id = val.real_class(&globals.store).id();
-    Value::array_with_class(val.as_array_inner().clone(), real_class_id)
+    let copy = Value::array_with_class(val.as_array_inner().clone(), real_class_id);
+    globals.finalizers.copy(val, copy);
+    copy
 }
 
 ///
@@ -3863,9 +3863,37 @@ pub(super) fn sort_inner(
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/sort.html]
 #[monoruby_builtin]
 fn sort_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    lfp.self_val().ensure_not_frozen(&globals.store)?;
-    let ary = lfp.self_val().as_array();
-    sort_inner(vm, globals, lfp.block(), ary)
+    let self_val = lfp.self_val();
+    self_val.ensure_not_frozen(&globals.store)?;
+    let mut ary = self_val.as_array();
+    if ary.len() < 2 {
+        return Ok(self_val);
+    }
+    // Elements whose order takes no Ruby to find are sorted where they
+    // are.
+    if lfp.block().is_none() && executor::op::sort_homogeneous(globals, &mut ary) {
+        return Ok(self_val);
+    }
+    // Anything else runs Ruby — the block, or a `<=>` — which is free to
+    // change the receiver, or to leave through `break` or an exception.
+    // As in CRuby, a copy is sorted and becomes the receiver's elements
+    // once it is: until then the receiver is as the program left it, and
+    // nothing the program does to it reaches the buffer being sorted
+    // (#2705).
+    let tmp = Array::new_from_vec(ary.to_vec());
+    vm.with_temp_scope(|vm| {
+        vm.temp_push(tmp.into());
+        sort_inner(vm, globals, lfp.block(), tmp)?;
+        // Ruby may have frozen it, too.
+        let mut ary = self_val.as_array_mut(&globals.store)?;
+        if ary.len() == tmp.len() {
+            ary.copy_from_slice(&tmp);
+        } else {
+            ary.truncate(0);
+            ary.extend_from_slice(&tmp);
+        }
+        Ok(self_val)
+    })
 }
 
 ///
@@ -3890,55 +3918,134 @@ fn sort(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
 }
 
 ///
-/// ### Array#sort_by!
+/// `Array#__sort_by_keys(keys, vals)` (internal): the second half of
+/// `sort_by`, whose first half is a loop in builtins/array.rb that the
+/// JIT compiles the block into. *vals* are the elements the block was
+/// given and *keys* what it answered, in step; *vals* comes back ordered
+/// by the keys.
 ///
-/// - sort_by! {|item| ... } -> self
-/// - sort_by! -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Array/i/sort_by=21.html]
 #[monoruby_builtin]
-fn sort_by_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(bh) = lfp.block() {
-        lfp.self_val().ensure_not_frozen(&globals.store)?;
-        let data = vm.get_block_data(globals, bh)?;
-        // Collect alternating (key, elem) pairs onto the temp_stack so the
-        // freshly-allocated keys returned from the block stay reachable
-        // through GC, both during the collection loop and during the sort
-        // (the comparator itself dispatches back into Ruby for non-Integer
-        // results, which can also trigger GC). `with_temp_scope` rolls
-        // those entries back regardless of how we exit.
+fn sort_by_keys(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    keys: Value,
+    vals: Value,
+) -> Result<Value> {
+    sort_vals_by_keys(vm, globals, keys, vals, vals)?;
+    Ok(vals)
+}
+
+///
+/// `Array#__sort_by_keys!(keys, vals)` (internal): as `__sort_by_keys`,
+/// for `sort_by!`: the receiver's elements become the ordered ones.
+/// With `nil` for *keys*, *vals* is in order already.
+///
+#[monoruby_builtin]
+fn sort_by_keys_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    keys: Value,
+    vals: Value,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    if keys.is_nil() {
+        // What a subclass's `sort_by` answered: `rb_ary_replace`, which
+        // asks anything but an Array for `to_ary`.
+        let sorted = vals.coerce_to_array(vm, globals)?.to_vec();
+        let mut ary = self_val.as_array_mut(&globals.store)?;
+        ary.truncate(0);
+        ary.extend_from_slice(&sorted);
+    } else {
+        sort_vals_by_keys(vm, globals, keys, vals, self_val)?;
+    }
+    Ok(self_val)
+}
+
+/// Up to this many elements `sort_by` orders on the stack.
+const SORT_BY_SMALL: usize = 16;
+
+/// Make *dst*'s elements those of *vals* in the order of *keys* (two
+/// Arrays of one length, which only builtins/array.rb holds). *dst* is
+/// *vals* itself or the receiver of `sort_by!`, which the block, or a
+/// `<=>` of its values, may have frozen.
+fn sort_vals_by_keys(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    keys_ary: Value,
+    vals_ary: Value,
+    dst: Value,
+) -> Result<()> {
+    // `send` reaches a private method too.
+    let (Some(key_ary), Some(val_ary)) = (keys_ary.try_array_ty(), vals_ary.try_array_ty()) else {
+        return Err(MonorubyErr::typeerr("__sort_by_keys: Array expected"));
+    };
+    let (keys, vals): (&[Value], &[Value]) = (&key_ary, &val_ary);
+    let n = keys.len();
+    // A few Integer keys, the common case by far: an insertion sort of
+    // the pairs, with nothing allocated. It leaves equal keys in the
+    // order they came in, which is what the sort below does at this
+    // length.
+    if n <= SORT_BY_SMALL
+        && vals.len() == n
+        && keys.iter().all(|k| k.is_fixnum())
+        && !crate::executor::op::cmp_redefined(globals, INTEGER_CLASS)
+    {
+        let mut pairs = [(0i64, Value::nil()); SORT_BY_SMALL];
+        for i in 0..n {
+            let x = (keys[i].try_fixnum().unwrap(), vals[i]);
+            let mut j = i;
+            while j > 0 && pairs[j - 1].0 > x.0 {
+                pairs[j] = pairs[j - 1];
+                j -= 1;
+            }
+            pairs[j] = x;
+        }
+        let mut dst = dst.as_array_mut(&globals.store)?;
+        if dst.len() == n {
+            for (d, p) in dst.iter_mut().zip(&pairs) {
+                *d = p.1;
+            }
+        } else {
+            dst.truncate(0);
+            for p in &pairs[..n] {
+                dst.push(p.1);
+            }
+        }
+        return Ok(());
+    }
+    let mut indices: Vec<usize> = (0..n).collect();
+    // Keys of one ordered class — the usual `sort_by { |x| x.foo }` —
+    // order without running Ruby, and without the error-capturing
+    // comparator closure.
+    if !crate::executor::op::sort_indices_by_homogeneous_keys(globals, keys, &mut indices) {
+        // Their `<=>` is Ruby, which must not be able to take the keys
+        // away from under the sort: it works on a copy that the temp
+        // stack keeps alive.
         vm.with_temp_scope(|vm| {
             let base = vm.temp_len();
-            sort_by_collect_pairs(vm, globals, &data, lfp.self_val())?;
-            let n = (vm.temp_len() - base) / 2;
-            // Snapshot keys as bit patterns; they remain valid as long as
-            // we do not drop the scope holding the underlying Values.
-            let keys: Vec<Value> = (0..n).map(|i| vm.temp_at(base + i * 2)).collect();
-            let mut indices: Vec<usize> = (0..n).collect();
-            // Keys of one ordered class — the usual `sort_by { |x| x.foo }`
-            // — order without running Ruby, and without the
-            // error-capturing comparator closure.
-            if !crate::executor::op::sort_indices_by_homogeneous_keys(
-                globals, &keys, &mut indices,
-            ) {
-                sort_indices_by_keys(vm, globals, &keys, &mut indices)?;
+            for k in keys {
+                vm.temp_push(*k);
             }
-            // Read elems back in sorted order from the temp_stack (still
-            // rooted) and write them to the receiver.
-            let sorted_elems: Vec<Value> = indices
-                .iter()
-                .map(|&i| vm.temp_at(base + i * 2 + 1))
-                .collect();
-            let mut ary = lfp.self_val().as_array();
-            ary.truncate(0);
-            for v in sorted_elems {
-                ary.push(v);
-            }
-            Ok(ary.into())
-        })
-    } else {
-        array_enumerator(vm, globals, lfp.self_val(), IdentId::get_id("sort_by!"), pc)
+            let keys: Vec<Value> = (0..n).map(|i| vm.temp_at(base + i)).collect();
+            sort_indices_by_keys(vm, globals, &keys, &mut indices)
+        })?;
     }
+    // Read again, Ruby having run: an index is out of range only if a
+    // `<=>` got hold of *vals*.
+    let val_ary = vals_ary.as_array();
+    let vals: &[Value] = &val_ary;
+    let sorted: Vec<Value> = indices
+        .into_iter()
+        .filter_map(|i| vals.get(i).copied())
+        .collect();
+    let mut dst = dst.as_array_mut(&globals.store)?;
+    dst.truncate(0);
+    dst.extend_from_slice(&sorted);
+    Ok(())
 }
 
 /// The general case of `sort_by`: order `indices` by the keys they index,
@@ -3978,76 +4085,6 @@ fn array_enumerator(
     let size = Value::integer(self_val.as_array().len() as i64);
     vm.generate_enumerator_with_size(method, self_val, vec![], pc, Some(size))
 }
-
-fn sort_by_collect_pairs(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    data: &ProcData,
-    self_val: Value,
-) -> Result<()> {
-    let mut i = 0;
-    loop {
-        let ary = self_val.as_array();
-        if i >= ary.len() {
-            break;
-        }
-        let elem = ary[i];
-        let key = vm.invoke_block(globals, data, &[elem])?;
-        vm.temp_push(key);
-        vm.temp_push(elem);
-        i += 1;
-    }
-    Ok(())
-}
-
-///
-/// ### Enumerable#sort_by
-///
-/// - sort_by {|item| ... } -> [object]
-/// - [NOT SUPPORTED] sort_by -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Enumerable/i/sort_by.html]
-#[monoruby_builtin]
-fn sort_by(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    if let Some(res) =
-        enumerable_unless_basic_each(vm, globals, lfp.self_val(), &[], lfp.block(), "sort_by")?
-    {
-        return Ok(res);
-    }
-    if let Some(bh) = lfp.block() {
-        let data = vm.get_block_data(globals, bh)?;
-        // Same temp_stack-rooting strategy as Array#sort_by!: keep keys
-        // and elems alive across block invocations and the comparator.
-        // Also fixes a latent semantic issue with the previous impl, which
-        // re-evaluated the block for both sides on every comparison.
-        vm.with_temp_scope(|vm| {
-            let base = vm.temp_len();
-            sort_by_collect_pairs(vm, globals, &data, lfp.self_val())?;
-            let n = (vm.temp_len() - base) / 2;
-            let keys: Vec<Value> = (0..n).map(|i| vm.temp_at(base + i * 2)).collect();
-            let mut indices: Vec<usize> = (0..n).collect();
-            // Keys of one ordered class — the usual `sort_by { |x| x.foo }`
-            // — order without running Ruby, and without the
-            // error-capturing comparator closure.
-            if !crate::executor::op::sort_indices_by_homogeneous_keys(
-                globals, &keys, &mut indices,
-            ) {
-                sort_indices_by_keys(vm, globals, &keys, &mut indices)?;
-            }
-            let sorted_elems: Vec<Value> = indices
-                .iter()
-                .map(|&i| vm.temp_at(base + i * 2 + 1))
-                .collect();
-            // The new Array RValue is allocated while the temp_stack scope
-            // is still live, so any GC triggered by the allocation can
-            // still see the sorted elements through it.
-            Ok(Value::array_from_vec(sorted_elems))
-        })
-    } else {
-        array_enumerator(vm, globals, lfp.self_val(), IdentId::get_id("sort_by"), pc)
-    }
-}
-
 
 ///
 /// `Array#__any_truthy?` (internal): `any?` without a block or a pattern.

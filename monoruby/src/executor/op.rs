@@ -1369,13 +1369,33 @@ impl Executor {
             return;
         }
         let call = IdentId::get_id("call");
-        // Draining the vector (rather than iterating a snapshot) lets a
-        // finalizer define further finalizers that then run too,
-        // matching CRuby.
-        while let Some((obj, callable)) = globals.finalizers.pop() {
-            let arg = Value::integer(obj.id() as i64);
-            if let Err(err) = self.invoke_method_inner(globals, call, callable, &[arg], None, None) {
-                self.report_finalizer_error(globals, err);
+        // Object by object, in the order the objects were first given a
+        // finalizer, and each object's finalizers in the order they were
+        // defined (CRuby's order). An entry leaves the table only when its
+        // turn comes, so a finalizer that runs earlier can still add to
+        // it or undefine it; what a finalizer defines for an object whose
+        // turn has passed, or for a new one, runs in the next round.
+        while !globals.finalizers.is_empty() {
+            for (seq, key) in globals.finalizers.order() {
+                let Some((obj, callables)) = globals.finalizers.take(seq, key) else {
+                    continue;
+                };
+                // Out of the table, nothing else may hold them: root the
+                // object and the finalizers still to run.
+                let temp = self.temp_len();
+                self.temp_push(obj);
+                for callable in &callables {
+                    self.temp_push(*callable);
+                }
+                let arg = Value::integer(obj.id() as i64);
+                for callable in callables {
+                    if let Err(err) =
+                        self.invoke_method_inner(globals, call, callable, &[arg], None, None)
+                    {
+                        self.report_finalizer_error(globals, err);
+                    }
+                }
+                self.temp_clear(temp);
             }
         }
     }

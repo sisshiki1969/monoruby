@@ -694,8 +694,11 @@ impl alloc::GC<RValue> for Executor {
     fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
         self.temp_stack.iter().for_each(|v| v.mark(alloc));
         let mut cfp = self.cfp;
+        // Every frame on the chain is a running activation: a captured
+        // (heap) one needs its temporaries marked too, which its wrapper
+        // leaves out (`Lfp::mark_running`).
         while let Some(inner_cfp) = cfp {
-            inner_cfp.lfp().mark(alloc);
+            inner_cfp.lfp().mark_running(alloc);
             cfp = inner_cfp.prev();
         }
         // `instance_eval` / `instance_exec` install a
@@ -872,6 +875,8 @@ impl Executor {
             crate::builtins::range::init_recv_escape_ruby(globals);
             crate::builtins::array::init_recv_escape_ruby(globals);
             crate::builtins::init_leaf_builtins(globals);
+            // The block forms array.rb defines for native methods.
+            globals.store.record_block_forms();
         }
         // TOPLEVEL_BINDING: registered as a *lazy* constant — defined
         // (it lists in `Object.constants` and answers `const_defined?`)

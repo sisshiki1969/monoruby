@@ -3186,7 +3186,10 @@ impl Clone for RStringInner {
             }
         } else {
             // SAFETY: tag-discriminated; `owned` is the live variant.
-            StringContent::from_owned(unsafe { (*self.content.owned).clone() })
+            // `from_slice` is one memcpy; `SmallVec::clone` extends
+            // from an iterator, a byte at a time.
+            let bytes = unsafe { self.content.owned.as_slice() };
+            StringContent::from_owned(SmallVec::from_slice(bytes))
         };
         RStringInner {
             content,
@@ -4411,6 +4414,21 @@ impl RStringInner {
         }
     }
 
+    /// A copy of the bytes under `enc`, for a conversion that changes
+    /// none of them. The code range is carried over where it still
+    /// holds: under the same encoding, and for 7-bit text between two
+    /// ASCII-compatible ones.
+    pub(crate) fn copy_under(&self, enc: Encoding) -> RStringInner {
+        let cr = match self.cr.get() {
+            cr if enc == self.ty => cr,
+            CodeRange::SevenBit if self.ty.is_ascii_compatible() && enc.is_ascii_compatible() => {
+                CodeRange::SevenBit
+            }
+            _ => CodeRange::Unknown,
+        };
+        RStringInner::from(SmallVec::from_slice(self.as_bytes()), enc, cr)
+    }
+
     /// Returns the cached code range, computing it on first call.
     pub fn code_range(&self) -> CodeRange {
         match self.cr.get() {
@@ -4425,6 +4443,15 @@ impl RStringInner {
 
     pub fn is_ascii_only(&self) -> bool {
         matches!(self.code_range(), CodeRange::SevenBit)
+    }
+
+    /// Whether the string is already known to be ASCII-only text in an
+    /// ASCII-compatible encoding, so that every byte is a character.
+    /// Reads the cached code range and never scans: `false` means "not
+    /// known", and the caller takes its general path.
+    #[inline]
+    pub(crate) fn is_known_single_byte(&self) -> bool {
+        self.cr.get() == CodeRange::SevenBit && self.ty.is_ascii_compatible()
     }
 
     pub fn is_valid_encoding(&self) -> bool {
@@ -5732,6 +5759,17 @@ impl RStringInner {
     pub fn first_code(&self) -> Result<u32> {
         if self.len() == 0 {
             return Err(MonorubyErr::argumenterr("empty string"));
+        }
+        // An ASCII first byte is the character in every encoding whose
+        // characters these three walk a byte at a time or as UTF-8.
+        let b = self.as_bytes()[0];
+        if b < 0x80
+            && matches!(
+                self.ty,
+                Encoding::Utf8(_) | Encoding::UsAscii | Encoding::Ascii8
+            )
+        {
+            return Ok(b as u32);
         }
         // CRuby's `rb_enc_codepoint_len` looks at the *first* character
         // only: `"a\xff"` still ords to 97, while a receiver whose
