@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1fe873a0.js";
+            window.path_to_searchindex_js = "searchindex-4e573b80.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3064,7 +3064,7 @@ identically to <code>Slot</code>.</p>
 </thead>
 <tbody>
 <tr><td><strong>Installing / re-pointing JIT code</strong></td><td>patches branches in place (<code>apply_jmp_patch_address</code>, the <code>patch_point</code> <code>call</code>)</td><td>indirect heap-leaked dispatch words — <code>ISeqJitState::slot</code> and <code>guard_free_slot</code> are <code>#[cfg(target_arch = "aarch64")]</code> fields</td></tr>
-<tr><td><strong>Cold-code placement</strong></td><td>cold handlers go on page 1 (<code>select_page</code>, ~90 sites)</td><td>page 1 is past <code>B</code>/<code>BL</code> range from page 0, so side-exit handlers, and the slow paths of the safepoint poll and the class- / const-version guards (<code>Codegen::a64_cold_stub</code>), go into <em>side-exit islands</em> in the same code stream: one at the frame’s end, behind a <code>b skip</code> only where code can fall into it, plus range thunks every 8 KiB of hot code (<code>a64_drain_side_exits</code>, <code>a64_thunk_side_exits</code>). The hot path is one conditional branch to cold code, as on x86. In exchange aarch64 has an optimization x86 has no use for: <code>AsmIr::as_pure_deopt</code> / <code>pure_deopt_target</code> (<code>#[cfg(target_arch = "aarch64")]</code>) emit a deopt-only block’s handler <em>at</em> the block label, so predecessors branch straight onto the deopt code</td></tr>
+<tr><td><strong>Cold-code placement</strong></td><td>cold handlers go on page 1 (<code>select_page</code>, ~90 sites)</td><td>page 1 is past <code>B</code>/<code>BL</code> range from page 0, so side-exit handlers, and the slow paths of the safepoint poll and the class- / const-version guards (<code>Codegen::a64_cold_stub</code>), go into <em>side-exit islands</em> in the same code stream: one at the frame’s end, behind a <code>b skip</code> only where code can fall into it, plus range thunks every 8 KiB of hot code (<code>a64_drain_side_exits</code>, <code>a64_thunk_side_exits</code>); the islands of an inline body carry the thunks of the frames around it too (<code>A64OuterSideExits</code>), a body being longer than a <code>tbz</code> reaches at times. The hot path is one conditional branch to cold code, as on x86. In exchange aarch64 has an optimization x86 has no use for: <code>AsmIr::as_pure_deopt</code> / <code>pure_deopt_target</code> (<code>#[cfg(target_arch = "aarch64")]</code>) emit a deopt-only block’s handler <em>at</em> the block label, so predecessors branch straight onto the deopt code</td></tr>
 <tr><td><strong>Branch range</strong></td><td>never a constraint</td><td>a large loop body can put a <code>TBZ</code>/<code>TBNZ</code> further from its deopt than imm14 (+/-32 KiB) reaches, which panics the emit. <code>jit_compile_loop</code> catches it and leaves the codeptr unpublished; <code>a64_op_loop_start</code>’s tri-state slot (<code>0</code> / <code>1</code> sentinel / codeptr) stops the retry loop</td></tr>
 <tr><td><strong>A panic inside a compile</strong></td><td>contained at every entry point (<code>compiler.rs</code> <code>contain_compile_panic</code>): nothing is published, the warm-up counter has run out so the method / loop stays interpreted, and a failed recompile leaves the old code deopting as before</td><td>the same for a first compile; a <em>recompile</em> panic additionally sets a Ruby <code>FatalError</code> (the row below)</td></tr>
 <tr><td><strong><code>RecompileDeopt</code> error exit</strong></td><td><code>error: None</code></td><td>needs <code>Some(ir.new_error(state))</code> — a recompile-time panic surfaces as a Ruby <code>FatalError</code> to branch to (<code>jitgen/compile.rs</code>)</td></tr>
@@ -4754,7 +4754,8 @@ count はミスの回数で、メンバーになったクラスはミスしな�
 dispatch では損失はないが、数値の dispatch（fixnum アーム / float アーム /
 generic 残余）では効く。格子には <code>LinkMode::Sf(fpr, SfGuarded::FixnumOrFloat)</code>
 （ボックス化したスロット + 生きた float の影）という要素があるので、
-<code>declare_merge</code> に呼び出し側が合流形を渡せるようにするのが次の段階である。</p>
+<code>declare_merge</code> に呼び出し側が合流形を渡せるようにするのが次の段階である
+（fixnum と Float が混在する算術の 3 アームは §6.2）。</p>
 <h3 id="53-abstract-state-に-union-を持たせるか"><a class="header" href="#53-abstract-state-に-union-を持たせるか">5.3 abstract state に union を持たせるか</a></h3>
 <p><code>Guarded</code> 格子は単一クラス（+ Fixnum/Float 系の特例）しか表現しない。
 <code>recv_class ∪ NilClass</code> のような 2 要素 union を表現できれば、非 nil 側の
@@ -4823,6 +4824,77 @@ dispatch を作らず、生成器を直接使う。インラインの形は fixn
 <code>op::string_cmp_values</code> を呼ぶ（<code>string_cmp3_gen</code>、呼び出し先のフレームを
 作らない）。String の引数はその場で比較し、それ以外の引数にはメソッドを
 呼び出す。</p>
+<h3 id="62-fixnum-と-float-が混在する-----"><a class="header" href="#62-fixnum-と-float-が混在する-----">6.2 fixnum と Float が混在する <code>+ - * /</code></a></h3>
+<p><code>a - b</code> のオペランドが fixnum のことも Float のこともあるサイト
+（<code>s += x</code> で <code>s</code> が Float、<code>x</code> がどちらか、という形を含む）は、
+上の 2 アームの dispatch では扱えない。アームの引数ガードが外れ続けるか、
+アームごとに結果の種類が違って合流でボックス化するかのどちらかになるので、
+<code>binary_dispatch</code> はこの形を断り、以前はインラインキャッシュに最後に入った
+組だけの単相コードが残って、他の組が来るたびに deopt していた（#2651）。
+フレームなしで展開されたメソッドの中では、その deopt が呼び出し元の
+ループごとコンパイル済みコードを抜ける。</p>
+<p><code>numeric_dispatch</code> は、両方のオペランドを「fixnum か Float」として fpr に
+読み込む（<code>AsmInst::NumericToFpr</code>、<code>AbstractState::load_fpr_numeric</code>。
+fixnum は変換し、それ以外は出口へ）。スロットはボックス化した値を保った
+まま <code>Sf(fpr, SfGuarded::FixnumOrFloat)</code> になる。プロファイルは PMC と、
+インラインキャッシュにいま入っている組を合わせたものである（インタプリタの
+fixnum どうしの高速パスはキャッシュに書くだけで PMC に記録しないので、
+その組は別の組に追い出されるまで PMC に現れない）。abstract state が
+クラスを証明しているオペランドは、プロファイルよりそちらを優先する。</p>
+<ul>
+<li><strong>形 A</strong>（観測された組がすべて Float を含み、fixnum と Float 以外が
+無い）: アームも合流も無い Float 演算 1 本。結果は単相の Float サイトと
+同じくボックス化しない。両方のオペランドが fixnum になりうるときだけ、
+「両方 fixnum なら出口へ」の検査が前に付く。出口はカウンタ付きの
+再コンパイルで、抜けた組はインタプリタが実行してキャッシュか PMC に
+入るので、再コンパイル後は形 B か、より広い形 A になる。</li>
+<li><strong>形 B</strong>（fixnum どうしの組か、他のクラスが観測された）: fixnum アーム
+（出口は残余へ）、Float アーム（fixnum / Float 以外は残余へ）、generic な
+ヘルパーの残余の 3 アーム。合流はボックス化した値になる（§5.1）。</li>
+</ul>
+<pre><code class="language-text">        lhs fixnum? rhs fixnum?   -&gt; float   （その組が観測されたときだけ）
+        &lt;Integer#op&gt;              オーバーフロー、0 除算 -&gt; slow
+        br merge
+ float: lhs, rhs -&gt; fpr           fixnum / Float 以外 -&gt; slow
+        op
+        br merge
+  slow: &lt;generic ヘルパー&gt;
+ merge:
+</code></pre>
+<p><strong>サイトの印と出口。</strong> サイトの profile バイトには、この dispatch のための
+印が 2 つある。</p>
+<ul>
+<li><code>OPCODE_SUB_NUMERIC</code>（<code>RecompileReason::NumericMix</code> の出口が付ける）:
+コンパイル済みのコードが扱えない組に出会った。1 組だけを見てコンパイル
+された単相サイト（<code>Float - Float</code> など、Float を含む組）のオペランド
+ガードと、印の無いサイトの形 A の出口がこの理由になる。
+<code>BecamePolymorphic</code> では足りない: fixnum どうしが来た場合、インタプリタは
+高速パスで答えてサイトに多相の印を付けない。印の付いたサイトは多相の印が
+無くても <code>numeric_dispatch</code> を試し、形 A の出口は <code>BecamePolymorphic</code>
+（ユニットごとの再コンパイル予算で上限がある）になる。</li>
+<li><code>OPCODE_SUB_OVERFLOW</code>（<code>IntegerOverflow</code>、§6 の fixnum サイトと共通）:
+fixnum アームがオーバーフローや 0 除算で抜けた。</li>
+</ul>
+<p>印の無いサイトでは、Float を含まない組のうち「一続きで 1 回だけ観測され
+（PMC の count が 1 以下）、いまインラインキャッシュに入っていない」ものを
+履歴とみなして数えない。整数でウォームアップした後は Float だけを計算する
+サイト（アキュムレータの最初の値など）を 3 アームにすると、以後のすべての
+結果をボックス化することになるためである。その組が戻ってきたら出口が
+<code>OPCODE_SUB_NUMERIC</code> を付け、印の付いたサイトは観測した組をすべて数える。</p>
+<p><strong>フレームなしの本体。</strong> generic なヘルパーはエラーの出口を持つので、
+フレームなしで展開される本体（<code>frameless_call</code>）には置けない。fixnum と
+Float しか観測されておらず <code>OPCODE_SUB_OVERFLOW</code> も無いあいだ、
+フレームなしの本体の形 B は残余のアームを持たず、他のアームが残余へ
+分岐するところで <code>IntegerOverflow</code> の再コンパイル出口から抜ける。実際に
+オーバーフローしたり他のクラスに出会ったりしたサイトは、その再コンパイル
+からヘルパー（とフレーム）を持つ。<code>OPCODE_SUB_NUMERIC</code> はこの判断に
+関わらないので、Float だけを見てコンパイルされた後で混在に出会った
+メソッドもフレームなしのまま展開される。</p>
+<p>aarch64 では、形 B の本体は出口のハンドラ込みで 1 演算子あたり 1 KiB を
+超えることがあり、多段に展開された本体が <code>tbz</code> / <code>tbnz</code> の届く範囲
+（±32 KiB）より長くなる。外側のフレームが本体の前で参照した出口ラベルは、
+本体の中の island が中継する（<code>A64OuterSideExits</code>、
+<code>Codegen::a64_thunk_outer_side_exits</code>）。</p>
 <h2 id="7-pmc-の記録と-profile-ダンプ"><a class="header" href="#7-pmc-の記録と-profile-ダンプ">7. PMC の記録と profile ダンプ</a></h2>
 <ul>
 <li><strong>格納</strong>: <code>CallSiteInfo::pmc: PolyCache</code>（<code>globals/store/sites.rs</code>）。最大
