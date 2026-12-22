@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9ed080ca.js";
+            window.path_to_searchindex_js = "searchindex-3deecb5e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -8758,7 +8758,7 @@ move work off the callee’s entry rather than onto it.</p>
 <ul>
 <li>splat 引数を展開</li>
 <li>callerにkeyword 引数・hash splat引数があり、かつcalleeにkeyword 仮引数・keyword rest仮引数がない場合、渡されるkeyword 引数をHashオブジェクトとし、１個の位置引数として引き渡す。</li>
-<li>callee がブロックかつ必須仮引数＋rest仮引数が複数の場合、もし引数が１個の Array なら展開する。</li>
+<li>callee がブロックかつ必須仮引数＋rest仮引数が複数の場合、もし引数が１個の Array なら展開する（下の「ブロックへの値 1 個の受け渡し」）。</li>
 <li>余ったreqは nil 、余ったoptは None で埋める</li>
 <li>位置引数の個数をチェックして不正ならエラーを返す</li>
 </ul>
@@ -8766,6 +8766,27 @@ move work off the callee’s entry rather than onto it.</p>
 <li>keyword・hash splat 引数の割り当て</li>
 <li>余った keyword 引数を keyword rest 仮引数に集める</li>
 </ul>
+<h2 id="ブロックへの値-1-個の受け渡し"><a class="header" href="#ブロックへの値-1-個の受け渡し">ブロックへの値 1 個の受け渡し</a></h2>
+<p>位置仮引数が 2 個以上あるブロック（<code>FuncInfo::single_arg_expand</code>）に値を 1 個だけ渡すとき（<code>yield x</code>、<code>proc.call(x)</code>）、束縛は <code>x</code> だけで決まる。</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th><code>x</code></th><th>束縛</th></tr>
+</thead>
+<tbody>
+<tr><td>Array（サブクラスを含む）</td><td>要素を展開する</td></tr>
+<tr><td><code>to_ary</code> に応答するオブジェクト</td><td><code>to_ary</code> を呼び、Array なら展開、nil ならそのまま、それ以外は TypeError</td></tr>
+<tr><td>それ以外</td><td>最初の仮引数に <code>x</code>、残りは nil / 既定値 / 空の rest</td></tr>
+</tbody>
+</table>
+</div>
+<p>ほとんどの値は 3 行目にあたる。「このクラスのインスタンスは <code>to_ary</code> で変換されない」は <code>Store::no_conversion(class, :to_ary, class_version)</code> が答える（<code>to_ary</code> が無く、<code>respond_to?</code> / <code>respond_to_missing?</code> / <code>method_missing</code> が組み込みのまま。クラスバージョンごとにメモされる）。Ruby を実行する必要があるのは 2 行目だけなので、1 行目と 3 行目は汎用の束縛処理を通さない。</p>
+<ul>
+<li><strong>ランタイム</strong>（<code>codegen/runtime/args.rs</code> の <code>bind_lone_block_arg</code>）: 呼び出し側の <code>set_callee_frame_arguments</code> と、Rust から呼ぶ側の <code>invoker_arguments_inner</code> が、キーワードの無い呼び出しについて最初に試す。インタプリタ、<code>Proc#call</code>、Rust で書かれたイテレータがここを通る。</li>
+<li><strong>JIT、<code>x</code> のクラスが分かっている場合</strong>（<code>JitContext::yield_lone_arg</code>）: <code>yield x</code> の呼び出しサイトには、展開しない印（<code>CallSiteInfo::no_expand</code>）の付いた双子のサイト（<code>CallSiteInfo::yield_scalar</code>）がある。クラスが変換されないと分かれば双子のサイトでコンパイルする。<code>Store::is_simple_call</code> が真になるので、引数の直接コピー、ブロックのフレームなし化、ブロック側への型の受け渡しがそのまま効く。</li>
+<li><strong>JIT、<code>x</code> のクラスが分からない場合</strong>（<code>AsmInst::YieldArrayExpand</code>）: 実行時に、Array なら要素をインラインで展開し、それ以外は <code>runtime::yield_arg_is_scalar</code>（メモを引くだけ）に尋ねて、変換されないクラスなら最初の仮引数に書く。即値の 6 クラス（Integer、Float、Symbol、nil、true、false）がどれも変換されないことをコンパイル時に確認できたときは、即値は尋ねずに書く（<code>imm_scalar</code>）。必須仮引数だけのブロックが対象で、それ以外は汎用の束縛処理（上のランタイムの近道を含む）に進む。</li>
+</ul>
+<p>JIT の 2 つは「クラスが変換されない」という前提をコードに焼き込むので、<code>no_conversion</code> が見た 4 つのメソッド解決を <code>JitContext::assume_no_conversion</code> で記録し、クラスバージョンのガードを置く。あとから <code>to_ary</code> や <code>method_missing</code> が定義されると、サルベージ（<code>doc/jit_invalidation.md</code> §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は <code>doc/singleton_class_facts.md</code> の仕組みがクラスの証明ごと取り消す。</p>
 <h2 id="callee側の処理"><a class="header" href="#callee側の処理">Callee側の処理</a></h2>
 <h3 id="prologue-での処理-initmethod"><a class="header" href="#prologue-での処理-initmethod">prologue での処理 (InitMethod)</a></h3>
 <ul>
