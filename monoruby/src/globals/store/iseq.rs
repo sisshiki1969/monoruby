@@ -585,15 +585,13 @@ impl ISeqInfo {
     }
 
     ///
-    /// Whether this iseq contains a `Redo` op, i.e. a `redo`
-    /// targeting a `while`/`until` loop body.
+    /// Whether this iseq contains a `Redo` op: a `redo` of a loop
+    /// (`while` / `until` / `for` over an Integer range) or of a block.
     ///
-    /// The loop (partial) JIT declines to compile such an iseq: a `redo`
-    /// resumes the interpreter in the current native frame (the error
-    /// path's `goto` does not tear the frame down), and re-entering a
-    /// loop-JIT'd loop from there corrupts the native stack. The method
-    /// JIT and the interpreter both run `redo` correctly, so only the
-    /// loop JIT opts out.
+    /// Compiled code leaves through a side exit there and the interpreter
+    /// resumes at the `redo` target, which is not a successor of the
+    /// instruction in the basic blocks, so the liveness tables count
+    /// every local of such an iseq as live (`SlotAnalysis::all_live`).
     ///
     pub(crate) fn contains_redo(&self) -> bool {
         self.bytecode
