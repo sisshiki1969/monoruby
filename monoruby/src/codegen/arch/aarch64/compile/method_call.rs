@@ -129,20 +129,35 @@ impl Codegen {
             str x30, [sp, #-16]!;
         );
         self.a64_far_branch(&get_class, true); // x0 = receiver's ClassId
+        // The entry of the direct-mapped table the class id selects.
+        let ways = crate::codegen::runtime::GENERIC_SEND_CACHE_WAYS as u32;
         monoasm_arm64!(&mut self.jit,
             ldr x30, [sp], #16;
-            mov x9, (cache);
-            ldr w11, [x9];                     // cached class
+            mov x10, (crate::codegen::runtime::GENERIC_SEND_WAYS as u64 - 1);
+            and x10, x0, x10;
+            mov x9, (cache + ways as u64);
+            add x9, x9, x10, lsl #(crate::codegen::runtime::GENERIC_SEND_WAY_SHIFT);
+            ldr w11, [x9];                     // the entry's class
             cmp w0, w11;
         );
         self.jit.bcond_label(monoasm::Cond::Ne, &miss);
         monoasm_arm64!(&mut self.jit,
             mov x10, (gv_addr);
             ldr w10, [x10];                    // VM class version
-            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_CACHE_VERSION as u32)];
+            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_VERSION as u32)];
             cmp w10, w11;
         );
-        self.jit.bcond_label(monoasm::Cond::Eq, &hit);
+        self.jit.bcond_label(monoasm::Cond::Ne, &miss);
+        // A hit: count it, and leave the target for `emit_generic_send`.
+        monoasm_arm64!(&mut self.jit,
+            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_HITS as u32)];
+            add w11, w11, #1;
+            str w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_HITS as u32)];
+            ldr w11, [x9, #(crate::codegen::runtime::GENERIC_SEND_WAY_FID as u32)];
+            mov x10, (cache);
+            str w11, [x10, #(crate::codegen::runtime::GENERIC_SEND_CACHE_FID as u32)];
+        );
+        self.jit.b_label(&hit);
         self.jit.bind_label(miss);
         self.emit_fpr_save(using_fpr, false);
         monoasm_arm64!(&mut self.jit,

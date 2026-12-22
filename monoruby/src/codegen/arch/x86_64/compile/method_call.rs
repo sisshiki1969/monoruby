@@ -946,12 +946,16 @@ impl Codegen {
     }
 
     ///
-    /// The admission test of a generic send: a hit on its one-entry cache
-    /// (receiver class and VM class version, as the VM's own send cache
-    /// checks them) admits; a miss asks `runtime::jit_generic_send_check`,
-    /// which refills the cache, and deopts on its refusal. The miss path is
-    /// laid out inline rather than on page 1: the residual arm this sits in
-    /// may itself be emitted in a cold block.
+    /// The admission test of a generic send: a hit on its cache admits.
+    /// The cache (`runtime::GenericSendCache`) is a direct-mapped table
+    /// indexed by the low bits of the receiver's class id; an entry hits
+    /// on the class and the VM class version, as the VM's own send cache
+    /// checks them, and the hit is counted in the entry and leaves the
+    /// entry's target where `emit_generic_send` reads it. A miss asks
+    /// `runtime::jit_generic_send_check`, which refills the entry, and
+    /// deopts on its refusal. The miss path is laid out inline rather than
+    /// on page 1: the residual arm this sits in may itself be emitted in a
+    /// cold block.
     ///
     pub(in crate::codegen::jitgen) fn emit_guard_send_resolvable(
         &mut self,
@@ -965,15 +969,26 @@ impl Codegen {
         let hit = self.jit.label();
         let get_class = self.get_class.clone();
         let class_version = self.class_version_label();
+        // An entry is 16 bytes: the index register holds twice the entry
+        // number, scaled by 8.
+        const _: () = assert!(runtime::GENERIC_SEND_WAY_SHIFT == 4);
+        let ways = runtime::GENERIC_SEND_CACHE_WAYS;
         monoasm! { &mut self.jit,
             movq rdi, [rbp - (jrbp_local(recv))];
             call get_class;                       // rax <- receiver's ClassId
+            movq rsi, rax;
+            andq rsi, (runtime::GENERIC_SEND_WAYS as i64 - 1);
+            addq rsi, rsi;
             movq r11, (cache);
-            cmpl rax, [r11];
+            cmpl rax, [r11 + rsi * 8 + (ways)];
             jne  miss;
             movl rax, [rip + class_version];
-            cmpl rax, [r11 + (runtime::GENERIC_SEND_CACHE_VERSION)];
-            jeq  hit;
+            cmpl rax, [r11 + rsi * 8 + (ways + runtime::GENERIC_SEND_WAY_VERSION)];
+            jne  miss;
+            addl [r11 + rsi * 8 + (ways + runtime::GENERIC_SEND_WAY_HITS)], 1;
+            movl rax, [r11 + rsi * 8 + (ways + runtime::GENERIC_SEND_WAY_FID)];
+            movl [r11 + (runtime::GENERIC_SEND_CACHE_FID)], rax;
+            jmp  hit;
         miss:
         }
         self.fpr_save(using_fpr);

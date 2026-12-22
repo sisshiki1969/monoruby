@@ -22,6 +22,15 @@ use super::{
 pub(super) const PMC_SET_SHARE_DIVISOR: u32 = 8;
 
 ///
+/// The most classes a `GuardClassIn` membership chain is compiled with.
+/// The PMC alone names five at most (its four ways and the inline cache's
+/// class); the counts of the site's generic send
+/// (`Store::generic_send_hits`) can add more over the recompiles, and a
+/// member stays once it is in.
+///
+const SET_GUARD_MAX: usize = 8;
+
+///
 /// What a monomorphic receiver-class guard does when it misses.
 ///
 /// The escape hatch from "compiled monomorphic before the VM saw class
@@ -653,7 +662,15 @@ impl<'a> JitContext<'a> {
     /// single-class guard, which is the worst of both.
     ///
     /// The classes are ordered most-observed-first so the emitted
-    /// membership chain tests the hottest class first.
+    /// membership chain tests the hottest class first. From the second
+    /// compile of a site on, the members of the last one keep their places
+    /// at the head, and the newcomers follow, chosen among the PMC's ways
+    /// and the classes the site's generic send served
+    /// (`Store::generic_send_hits`: real execution counts, and the only
+    /// place a fifth-and-later class is known by name). A member is not
+    /// chosen again by its share: nothing counts a class the guard lets
+    /// through, so every member would look rare and the set would swing
+    /// at each recompile.
     ///
     /// Restricted to **native (builtin) targets**: a shared FuncId is only
     /// a shared *implementation* for those. An ISeq target's JIT code is
@@ -789,25 +806,51 @@ impl<'a> JitContext<'a> {
         let callsite = &self.store[callid];
         let name = callsite.name?;
         let pmc = &callsite.pmc;
-        let observations = pmc.observations();
-        let mut classes: Vec<(CachedClass, u32)> =
-            pmc.entries().iter().map(|e| (e.recv, e.count)).collect();
-        if !classes.iter().any(|(c, _)| *c == recv_class) {
+        // The members of the last compile stay, ahead of the newcomers.
+        // Nothing has counted them since: the PMC counts misses, and a
+        // member does not miss.
+        let mut candidates = self.store.set_guard_members(callid);
+        // The newcomers are chosen by their share of what the site saw
+        // *outside* those members: the PMC's observations, and the classes
+        // the generic send of an earlier compile served, with how often.
+        // A member's own counts are from before it was one, so they stay
+        // out of both sides of the share.
+        let mut classes: Vec<(CachedClass, u64)> = pmc
+            .entries()
+            .iter()
+            .map(|e| (e.recv, e.count as u64))
+            .collect();
+        for (class, hits) in self.store.generic_send_hits(callid) {
+            match classes.iter_mut().find(|(c, _)| *c == class) {
+                Some((_, count)) => *count += hits as u64,
+                // A class past the PMC's four ways: this is the only
+                // place it is known by name.
+                None => classes.push((class, hits as u64)),
+            }
+        }
+        classes.retain(|(c, _)| !candidates.contains(c));
+        let observations = classes
+            .iter()
+            .fold(pmc.overflow() as u64, |acc, (_, count)| acc + *count);
+        if !candidates.contains(&recv_class) && !classes.iter().any(|(c, _)| *c == recv_class) {
             classes.push((recv_class, 0));
         }
-        if classes.len() < 2 {
+        if candidates.len() + classes.len() < 2 {
             // Monomorphic — the ordinary single-class guard is strictly
             // better (it refines the state for the inliners downstream).
             return None;
         }
-        classes.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
-        let mut set = Vec::with_capacity(classes.len());
+        classes.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         for (class, count) in classes {
-            if class.is(BIGNUM_CLASS) {
+            if class != recv_class && count * (PMC_SET_SHARE_DIVISOR as u64) < observations {
+                // A rare tail: not worth a compare on the hot path.
                 continue;
             }
-            if class != recv_class && count.saturating_mul(PMC_SET_SHARE_DIVISOR) < observations {
-                // A rare tail: not worth a compare on the hot path.
+            candidates.push(class);
+        }
+        let mut set = Vec::with_capacity(candidates.len());
+        for class in candidates {
+            if class.is(BIGNUM_CLASS) {
                 continue;
             }
             let Some((fid, visibility)) = self.jit_check_call(class, Some(name)) else {
@@ -821,9 +864,20 @@ impl<'a> JitContext<'a> {
         // `recv_class` resolved to `func_id` by construction, so it survives
         // the loop; guard the invariant anyway, because a set that omits it
         // would deopt on every receiver this compile was specialized for.
-        if set.len() < 2 || !set.contains(&recv_class) {
+        if !set.contains(&recv_class) {
             return None;
         }
+        while set.len() > SET_GUARD_MAX {
+            // The tail goes first, the class this compile is arranged for
+            // excepted.
+            let last = set.len() - 1;
+            let cut = if set[last] == recv_class { last - 1 } else { last };
+            set.remove(cut);
+        }
+        if set.len() < 2 {
+            return None;
+        }
+        self.store.remember_set_guard(callid, &set);
         Some(set.into_boxed_slice())
     }
 
@@ -4049,9 +4103,10 @@ impl AbstractState {
         self.write_back_recv_and_callargs(ir, callsite);
         let using_fpr = self.get_using_fpr(ir);
         let deopt = ir.new_deopt(self);
-        // One cache per compiled send, alive as long as the code (leaked,
-        // like the other per-site words the backends bake in by address).
-        let cache = Box::into_raw(Box::new(runtime::GenericSendCache::default())) as u64;
+        // One cache per call site, shared by every compilation of it and
+        // never freed (like the other per-site words the backends bake in
+        // by address).
+        let cache = store.generic_send_cache(callid);
         ir.push(AsmInst::GuardSendResolvable {
             callid,
             recv,
