@@ -4,11 +4,17 @@ use smallvec::SmallVec;
 
 /// The `ObjectSpace.define_finalizer` registry, keyed by object.
 ///
-/// monoruby runs finalizers only at exit, never at GC time (which the
-/// spec permits), so the table is what keeps a finalized object alive:
-/// `object_id` is the object's address, and Tempfile's
-/// `FinalizerManager` keys its open files by it, so a finalized object's
-/// cell must not be reused before its finalizer has run or was undefined.
+/// The table holds its objects weakly and their finalizers strongly. A
+/// collection that does not reach an object moves its entry to the run
+/// queue ([`Self::collect_dead`], [`Self::settle`]), and the safepoint
+/// that ran the collection calls its finalizers
+/// (`Executor::run_pending_finalizers`); what is left at exit runs then.
+///
+/// A dead object is kept, with what it refers to, until its finalizers
+/// have returned: `object_id` is the object's address, a finalizer is
+/// handed that id, and Tempfile's `FinalizerManager` keys its open files
+/// by it, so the cell must not be given to another object before. The
+/// collection after that frees it (#2665).
 ///
 /// An object in the table carries the header bit
 /// [`RValue::has_finalizer`] (CRuby's `FL_FINALIZE`): `Kernel#dup` /
@@ -23,6 +29,18 @@ pub(crate) struct FinalizerTable {
     map: HashMap<Key, Entry>,
     /// Stamps an entry at its creation, for the order of the exit walk.
     next_seq: u64,
+    /// Keys of the entries whose object the collection in progress did
+    /// not reach. Filled between the mark and the sweep, where the
+    /// collector holds the table shared, and emptied by [`Self::settle`]
+    /// right after the collection.
+    dead: std::cell::RefCell<Vec<Key>>,
+    /// Entries whose object died, waiting for their finalizers to run.
+    pending: std::collections::VecDeque<Entry>,
+    /// The entry whose finalizers are running.
+    current: Option<Entry>,
+    /// Finalizers are running: a collection inside one adds to `pending`
+    /// and does not start a run of its own.
+    running: bool,
 }
 
 /// An object's address, rotated: cells are 64 bytes apart, and the
@@ -144,12 +162,93 @@ impl FinalizerTable {
         Some((entry.obj, entry.callables))
     }
 
+    /// The finalizers are roots. The objects are not, which is what lets
+    /// them die, except those already found dead: they stay until their
+    /// finalizers have run.
     pub(crate) fn mark(&self, alloc: &mut alloc::Allocator<RValue>) {
         for entry in self.map.values() {
+            for c in &entry.callables {
+                c.mark(alloc);
+            }
+        }
+        for entry in self.pending.iter().chain(self.current.iter()) {
             entry.obj.mark(alloc);
             for c in &entry.callables {
                 c.mark(alloc);
             }
         }
+        // Empty during a collection's own mark; the `gc-verify` re-mark
+        // comes after `collect_dead` and has to reach what it kept.
+        for key in self.dead.borrow().iter() {
+            self.map[key].obj.mark(alloc);
+        }
+    }
+
+    /// Between the mark and the sweep: note the entries whose object was
+    /// not reached. Answers whether there is any.
+    pub(crate) fn collect_dead(&self, alloc: &alloc::Allocator<RValue>) -> bool {
+        if self.map.is_empty() {
+            return false;
+        }
+        let mut dead = self.dead.borrow_mut();
+        for (key, entry) in &self.map {
+            if !alloc.is_marked_ref(entry.obj.rvalue()) {
+                dead.push(*key);
+            }
+        }
+        !dead.is_empty()
+    }
+
+    /// Keep the objects [`Self::collect_dead`] noted, and what they refer
+    /// to, through this collection: marks them, for the caller to scan.
+    pub(crate) fn resurrect(&self, alloc: &mut alloc::Allocator<RValue>) {
+        for key in self.dead.borrow().iter() {
+            self.map[key].obj.mark(alloc);
+        }
+    }
+
+    /// After a collection: move the entries it found dead to the run
+    /// queue, in the order their objects entered the table.
+    pub(crate) fn settle(&mut self) {
+        let dead = std::mem::take(self.dead.get_mut());
+        if dead.is_empty() {
+            return;
+        }
+        let mut entries: Vec<Entry> = dead
+            .into_iter()
+            .filter_map(|key| self.map.remove(&key))
+            .collect();
+        entries.sort_unstable_by_key(|e| e.seq);
+        for mut entry in entries {
+            entry.obj.rvalue_mut().set_has_finalizer(false);
+            self.pending.push_back(entry);
+        }
+    }
+
+    /// Whether a dead object's finalizers are waiting to run.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.running
+    }
+
+    pub(crate) fn set_running(&mut self, running: bool) {
+        self.running = running;
+    }
+
+    /// Take the next dead object out of the run queue: its id and its
+    /// finalizers, in the order they were defined. The object and the
+    /// finalizers stay rooted until the next call or [`Self::finish`].
+    pub(crate) fn start_next(&mut self) -> Option<(u64, SmallVec<[Value; 1]>)> {
+        self.current = self.pending.pop_front();
+        let entry = self.current.as_ref()?;
+        Some((entry.obj.id(), entry.callables.clone()))
+    }
+
+    /// The last entry [`Self::start_next`] handed out is done.
+    pub(crate) fn finish(&mut self) {
+        self.current = None;
     }
 }

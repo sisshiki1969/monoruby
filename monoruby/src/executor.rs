@@ -1720,7 +1720,16 @@ impl<'a, 'b> alloc::GCRoot<RValue> for Root<'a, 'b> {
     }
 
     fn clear_weak_refs(&self, alloc: &mut alloc::Allocator<RValue>) {
-        crate::value::rvalue::weakmap_clear_dead(alloc);
+        // An object with a finalizer that was not reached dies here. The
+        // weak references to it are broken as for any dead object; then
+        // it is kept, with what it refers to, until its finalizers have
+        // run (`globals::FinalizerTable`).
+        if self.globals.finalizers.collect_dead(alloc) {
+            crate::value::rvalue::weakmap_clear_dead(alloc, false);
+            self.globals.finalizers.resurrect(alloc);
+            alloc.scan_resurrected();
+        }
+        crate::value::rvalue::weakmap_clear_dead(alloc, true);
         crate::vm::zero_probe_memos();
     }
 }
@@ -1874,6 +1883,15 @@ pub(crate) extern "C" fn execute_gc(
             );
         }
         alloc::ALLOC.with(|alloc| alloc.borrow_mut().gc(&Root { globals, executor }));
+        globals.finalizers.settle();
+    }
+    // The finalizers of the objects a collection found dead run here,
+    // outside the collector, as a trap handler does above. What they
+    // raise stops only them, so there is no error to hand back.
+    if globals.finalizers.has_pending() && !deferred_signal {
+        // SAFETY: as for the preemption below.
+        let vm = unsafe { &mut *current_exec };
+        vm.run_pending_finalizers(globals);
     }
     // Stress mode: re-arm the flag *before* a possible switch — `pass`
     // below transfers control to another thread, which must find the
