@@ -544,7 +544,13 @@ class Hash
       # arity-based normalization here re-split the element for every
       # non-arity-1 block, which wrongly let `->(k, v)` accept a
       # single-array yield and handed `{ |*a| }` the pair pre-splatted.)
-      each { |*vs| result << yield(*vs) }
+      each do |*vs|
+        n = vs.__values_size
+        v = vs.__values_first
+        w = vs.__values_last
+        vs = vs.__values_many
+        result << (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
+      end
     end
     result
   end

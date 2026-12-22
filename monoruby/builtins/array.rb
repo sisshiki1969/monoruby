@@ -121,6 +121,29 @@ class Array
     __last(n)
   end
 
+  # `rb_enum_values_pack` on the values a block was called with, gathered
+  # by a `*rest` parameter: `nil` for none, the value itself for one, the
+  # Array for more. Enumerable's blocks call it on their rest parameter;
+  # where the JIT hands that parameter over without building it
+  # (`doc/escape_analysis.md`), none and one make no Array at all.
+  def __values_pack
+    n = __size
+    n > 1 ? self : n == 1 ? __aref(0) : nil
+  end
+
+  # The other half of the same: a block that passes its values on as they
+  # came reads `size`, `first` and `last`, yields one or two values as
+  # they are, and spreads the Array only for three or more (`nil` spreads
+  # to nothing, for none).
+  def __values_many
+    __size > 2 ? self : nil
+  end
+
+  # The first and the last of those values, under names of the core's own:
+  # `first` and `last` are the program's to redefine.
+  def __values_first = __aref(0)
+  def __values_last = __aref(-1)
+
   # `rb_ary_to_a`: the receiver itself, or a plain Array of the elements
   # of an instance of a subclass.
   def to_a
@@ -1355,7 +1378,7 @@ class Array
     buf = []
     return buf if n == 0
     obj.each do |*x|
-      buf << (x.size <= 1 ? x[0] : x)
+      buf << x.__values_pack
       break if buf.size >= n
     end
     buf

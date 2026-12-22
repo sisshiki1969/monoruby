@@ -2259,10 +2259,23 @@ impl<'a> JitContext<'a> {
             outer,
         } = block.add(1);
         let simple = self.store.is_simple_call(callee_fid, callid);
+        let handover = {
+            let cs = &self.store[callid];
+            (simple
+                && self.caller_slots_ok_yield(callee_fid)
+                && (cs.args..cs.args + cs.pos_num).all(|s| state.virtual_at(s).is_none()))
+            .then_some(SlotBase::SavedFp)
+        };
         let args_info = if simple {
-            let (modes, ranges) =
-                LinkMode::from_caller_yield(&self.store, callee_fid, callid, state, self_class);
-            JitArgumentInfo::new(modes, vec![], ranges)
+            let (modes, virtuals, ranges) = LinkMode::from_caller_yield(
+                &self.store,
+                callee_fid,
+                callid,
+                state,
+                self_class,
+                handover,
+            );
+            JitArgumentInfo::new(modes, virtuals, ranges)
         } else {
             JitArgumentInfo::default()
         };
@@ -2341,7 +2354,7 @@ impl<'a> JitContext<'a> {
             callid,
             callee_fid,
             Some(imm_scalar),
-            false,
+            handover.is_some(),
             false,
             &arg_hints,
             &[],

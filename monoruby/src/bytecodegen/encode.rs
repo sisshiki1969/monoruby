@@ -154,6 +154,7 @@ impl<'a> BytecodeGen<'a> {
         incoming.pop();
 
         self.iseq_mut().forwarding_no_escape = Self::forwarding_no_escape(&ir);
+        self.iseq_mut().rest_no_capture = Self::rest_no_capture(&ir);
         self.iseq_mut().bb_info = BasicBlockInfo::new(incoming.branches, &BytecodeIr::new(ir));
         self.iseq_mut().set_bytecode(ops);
 
@@ -192,6 +193,22 @@ impl<'a> BytecodeGen<'a> {
             | BytecodeInst::Yield(_)
             | BytecodeInst::DefinedSuper { .. }
             | BytecodeInst::DefinedYield { .. }
+            | BytecodeInst::Lambda { .. } => false,
+            BytecodeInst::MethodCall(callsite) => callsite.block_fid.is_none(),
+            _ => true,
+        })
+    }
+
+    ///
+    /// [`Self::forwarding_no_escape`] without its ban on `yield`: nothing
+    /// in this instruction stream reads the frame's parameter slots
+    /// through the outer chain (a block or lambda literal) or as a whole
+    /// (`super`). See `ISeqInfo::rest_no_capture`.
+    ///
+    fn rest_no_capture(ir: &[(BytecodeInst, Loc)]) -> bool {
+        ir.iter().all(|(inst, _)| match inst {
+            BytecodeInst::Super(_)
+            | BytecodeInst::DefinedSuper { .. }
             | BytecodeInst::Lambda { .. } => false,
             BytecodeInst::MethodCall(callsite) => callsite.block_fid.is_none(),
             _ => true,
