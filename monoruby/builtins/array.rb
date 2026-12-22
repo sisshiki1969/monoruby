@@ -144,7 +144,7 @@ class Array
   end
 
   def each
-    return self.to_enum(:each) { __size } unless block_given?
+    return __sized_enum(:each, :__size) unless block_given?
     i = 0
     while i < __size
       yield __aref(i)
@@ -159,7 +159,7 @@ class Array
   private :__builtin_each
 
   def reverse_each
-    return self.to_enum(:reverse_each) { __size } unless block_given?
+    return __sized_enum(:reverse_each, :__size) unless block_given?
     # `rb_ary_reverse_each`: the length is read again after every
     # element, so a block that shrinks the receiver moves the walk down
     # to what is left.
@@ -180,7 +180,7 @@ class Array
   # same test.)
   def each_with_index
     return super unless __each_basic?
-    return self.to_enum(:each_with_index) { self.size } unless block_given?
+    return __sized_enum(:each_with_index, :size) unless block_given?
     i = 0
     while i < __size
       yield __aref(i), i
@@ -190,7 +190,7 @@ class Array
   end
 
   def map!
-    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless block_given?
     raise FrozenError, "can't modify frozen #{self.class}: #{self.inspect}" if frozen?
     i = 0
     while i < __size
@@ -206,7 +206,7 @@ class Array
     # entry the call reached, so `[1, 2].collect` reads `…:collect` while a
     # user's `alias my_map map` reads `…:map` (CRuby names it with
     # `rb_frame_this_func()`).
-    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless block_given?
     n = __size
     res = Array.new(n)
     i = 0
@@ -401,7 +401,7 @@ class Array
   # costs a call out to the block and back, and the collected values
   # have to be rooted by hand across it. Here they sit in the frame.
   def select
-    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless block_given?
     res = []
     i = 0
     while i < __size
@@ -423,7 +423,7 @@ class Array
   # a `break` or by an exception, which keeps the element whose block
   # raised and everything after it.
   def select!
-    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless block_given?
     __modify_check if frozen?
     seen = 0
     kept = 0
@@ -444,7 +444,7 @@ class Array
   __define_twin :filter!, :select!
 
   def keep_if
-    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless block_given?
     __modify_check if frozen?
     seen = 0
     kept = 0
@@ -464,7 +464,7 @@ class Array
   end
 
   def reject!
-    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless block_given?
     __modify_check if frozen?
     seen = 0
     kept = 0
@@ -484,7 +484,7 @@ class Array
   end
 
   def delete_if
-    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    return __sized_enum(__frame_this_func, :__size) unless block_given?
     __modify_check if frozen?
     seen = 0
     kept = 0
@@ -507,7 +507,7 @@ class Array
   # `each` yielded it.
   def find_all
     return super unless __each_basic?
-    return self.to_enum(:find_all) { self.size } unless block_given?
+    return __sized_enum(:find_all, :size) unless block_given?
     res = []
     i = 0
     while i < __size
@@ -522,7 +522,7 @@ class Array
   # key, and anything else there is replaced by a new one.
   def group_by
     return super unless __each_basic?
-    return self.to_enum(:group_by) { self.size } unless block_given?
+    return __sized_enum(:group_by, :size) unless block_given?
     h = {}
     i = 0
     while i < __size
@@ -770,7 +770,7 @@ class Array
   end
 
   def reject
-    return self.to_enum(:reject) { __size } unless block_given?
+    return __sized_enum(:reject, :__size) unless block_given?
     res = []
     i = 0
     while i < __size
@@ -783,7 +783,7 @@ class Array
 
   def partition
     return super unless __each_basic?
-    return self.to_enum(:partition) { self.size } unless block_given?
+    return __sized_enum(:partition, :size) unless block_given?
     first = []
     second = []
     i = 0
@@ -801,7 +801,7 @@ class Array
 
   def flat_map
     return super unless __each_basic?
-    return self.to_enum(__frame_this_func) { self.size } unless block_given?
+    return __sized_enum(__frame_this_func, :size) unless block_given?
     res = []
     i = 0
     while i < __size
@@ -837,13 +837,27 @@ class Array
 
   def filter_map
     return super unless __each_basic?
-    return to_enum(:filter_map) { self.size } unless block_given?
+    return __sized_enum(:filter_map, :size) unless block_given?
     res = []
     each do |x|
       y = yield(x)
       res << y if y
     end
     res
+  end
+
+  # The size of the Enumerator a block-less `cycle` makes, asked
+  # with the arguments it was given.
+  private def __cycle_size(n = (no_n = true; nil))
+    len = __size
+    if len == 0
+      0
+    elsif no_n || n.nil?
+      Float::INFINITY
+    else
+      k = __num2long(n)
+      k <= 0 ? 0 : len * k
+    end
   end
 
   def cycle(n = (no_n = true; nil))
@@ -855,18 +869,8 @@ class Array
       #   * cycle(n) with n  < 0   -> 0
       # The count is converted (CRuby's NUM2LONG) only here and when the
       # Enumerator is iterated: `cycle("x")` itself raises nothing.
-      args = no_n ? [] : [n]
-      return to_enum(:cycle, *args) {
-        len = __size
-        if len == 0
-          0
-        elsif no_n || n.nil?
-          Float::INFINITY
-        else
-          k = __num2long(n)
-          k <= 0 ? 0 : len * k
-        end
-      }
+      return __sized_enum_by_args(:cycle, :__cycle_size) if no_n
+      return __sized_enum_by_args(:cycle, :__cycle_size, n)
     end
     # `rb_ary_cycle`: the length is read again for every round and for
     # every element, so a block that empties the receiver ends the walk.
@@ -892,26 +896,30 @@ class Array
     nil
   end
 
+  # The size of the Enumerator a block-less `combination` makes, asked
+  # with the arguments it was given.
+  private def __combination_size(n)
+    k = __num2long(n)
+    len = __size
+    if k < 0 || k > len
+      0
+    elsif k == 0
+      1
+    else
+      k = len - k if k > len - k
+      v = 1
+      1.upto(k) { |i| v = v * (len - k + i) / i }
+      v
+    end
+  end
+
   def combination(n)
     unless block_given?
       # Lazily compute the binomial coefficient C(self.size, k) the
       # same way CRuby's enumerator does: 0 for k < 0 or k > size, 1
       # for k == 0, otherwise the multiplicative form so we never
       # build the full factorial.
-      return to_enum(:combination, n) {
-        k = __num2long(n)
-        len = __size
-        if k < 0 || k > len
-          0
-        elsif k == 0
-          1
-        else
-          k = len - k if k > len - k
-          v = 1
-          1.upto(k) { |i| v = v * (len - k + i) / i }
-          v
-        end
-      }
+      return __sized_enum_by_args(:combination, :__combination_size, n)
     end
     n = __num2long(n)
     # Defensive copy: CRuby snapshots the receiver before iterating,
@@ -982,6 +990,22 @@ class Array
     mode == :find_min ? low < __size ? low : nil : nil
   end
 
+  # The size of the Enumerator a block-less `permutation` makes, asked
+  # with the arguments it was given.
+  private def __permutation_size(n = (no_n = true; nil))
+    k = no_n ? __size : __num2long(n)
+    len = __size
+    if k < 0 || k > len
+      0
+    elsif k == 0
+      1
+    else
+      v = 1
+      k.times { |i| v *= (len - i) }
+      v
+    end
+  end
+
   # A count that is given as nil is "the whole length" to iterate, but
   # the Enumerator's size function converts whatever was given
   # (`rb_ary_permutation_size`): `permutation(nil).size` is a TypeError.
@@ -993,20 +1017,8 @@ class Array
       # Replay with no arg so `self.size` is recomputed; with an
       # explicit `n` the Enumerator is built with that fixed length.
       # Descending factorial size = n * (n-1) * ... * (n-k+1).
-      enum_args = no_n ? [] : [n]
-      return to_enum(:permutation, *enum_args) {
-        k = no_n ? __size : __num2long(n)
-        len = __size
-        if k < 0 || k > len
-          0
-        elsif k == 0
-          1
-        else
-          v = 1
-          k.times { |i| v *= (len - i) }
-          v
-        end
-      }
+      return __sized_enum_by_args(:permutation, :__permutation_size) if no_n
+      return __sized_enum_by_args(:permutation, :__permutation_size, n)
     end
     n = n.nil? ? __size : __num2long(n)
     if n == 0
@@ -1169,7 +1181,7 @@ class Array
   end
 
   def each_index
-    return self.to_enum(:each_index) { __size } unless block_given?
+    return __sized_enum(:each_index, :__size) unless block_given?
     i = 0
     while i < __size
       yield i
@@ -1178,20 +1190,24 @@ class Array
     self
   end
 
+  # The size of the Enumerator a block-less `repeated_permutation` makes, asked
+  # with the arguments it was given.
+  private def __repeated_permutation_size(n)
+    k = __num2long(n)
+    if k < 0
+      0
+    elsif k == 0
+      1
+    else
+      __size ** k
+    end
+  end
+
   def repeated_permutation(n)
     unless block_given?
       # size**n; 0 when n < 0 (no permutations); 1 when n == 0
       # (the empty permutation), even for an empty receiver.
-      return to_enum(:repeated_permutation, n) {
-        k = __num2long(n)
-        if k < 0
-          0
-        elsif k == 0
-          1
-        else
-          __size ** k
-        end
-      }
+      return __sized_enum_by_args(:repeated_permutation, :__repeated_permutation_size, n)
     end
     n = __num2long(n)
     copy = __aref(0, __size)
@@ -1220,26 +1236,30 @@ class Array
     self
   end
 
+  # The size of the Enumerator a block-less `repeated_combination` makes, asked
+  # with the arguments it was given.
+  private def __repeated_combination_size(n)
+    k = __num2long(n)
+    len = __size
+    if k < 0
+      0
+    elsif k == 0
+      1
+    elsif len == 0
+      0
+    else
+      # C(len + k - 1, k) using the multiplicative form.
+      v = 1
+      1.upto(k) { |i| v = v * (len + k - i) / i }
+      v
+    end
+  end
+
   def repeated_combination(n)
     unless block_given?
       # C(size + k - 1, k); 0 for k < 0; 1 for k == 0; the full
       # multiplicative form to avoid factorials of large arrays.
-      return to_enum(:repeated_combination, n) {
-        k = __num2long(n)
-        len = __size
-        if k < 0
-          0
-        elsif k == 0
-          1
-        elsif len == 0
-          0
-        else
-          # C(len + k - 1, k) using the multiplicative form.
-          v = 1
-          1.upto(k) { |i| v = v * (len + k - i) / i }
-          v
-        end
-      }
+      return __sized_enum_by_args(:repeated_combination, :__repeated_combination_size, n)
     end
     n = __num2long(n)
     # Defensive copy (see #combination): ignore block mutations.

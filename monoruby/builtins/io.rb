@@ -71,7 +71,7 @@ class IO
   end
 
   def each_byte
-    return to_enum(:each_byte) { nil } unless block_given?
+    return __sized_enum(:each_byte, nil) unless block_given?
     raise IOError, "closed stream" if closed?
     while (b = getbyte)
       yield b
@@ -80,7 +80,7 @@ class IO
   end
 
   def each_char
-    return to_enum(:each_char) { nil } unless block_given?
+    return __sized_enum(:each_char, nil) unless block_given?
     raise IOError, "closed stream" if closed?
     while (c = getc)
       yield c
@@ -89,7 +89,7 @@ class IO
   end
 
   def each_codepoint
-    return to_enum(:each_codepoint) { nil } unless block_given?
+    return __sized_enum(:each_codepoint, nil) unless block_given?
     raise IOError, "closed stream" if closed?
     each_char { |c| yield c.ord }
     self
@@ -142,7 +142,7 @@ class IO
   # `closed_io.each_char` is an Enumerator and only iterating it raises.
   def each_line(*args, chomp: false, **)
     unless block_given?
-      return to_enum(:__each_line, args, chomp) { nil }
+      return __sized_enum(:__each_line, nil, args, chomp)
     end
     __each_line(args, chomp) { |line| yield line }
   end

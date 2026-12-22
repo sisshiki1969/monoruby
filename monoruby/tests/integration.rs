@@ -290,6 +290,7 @@ mod signal_handling;
 mod signal_trap;
 mod singleton_class_facts;
 mod singleton_class_fstring;
+mod sized_enumerator;
 mod socket;
 mod sort_fast_path;
 mod spaceship_inline;

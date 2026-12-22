@@ -437,7 +437,15 @@ impl Executor {
         args: Vec<Value>,
         pc: BytecodePtr,
     ) -> Result<Value> {
-        self.generate_enumerator_inner(ENUMERATOR_CLASS, method, obj, args, None, pc, None)
+        self.generate_enumerator_inner(
+            ENUMERATOR_CLASS,
+            method,
+            obj,
+            args,
+            None,
+            pc,
+            EnumSize::Unknown,
+        )
     }
 
     /// [`generate_enumerator`](Self::generate_enumerator) with keyword
@@ -450,7 +458,15 @@ impl Executor {
         kw_args: Option<Hashmap>,
         pc: BytecodePtr,
     ) -> Result<Value> {
-        self.generate_enumerator_inner(ENUMERATOR_CLASS, method, obj, args, kw_args, pc, None)
+        self.generate_enumerator_inner(
+            ENUMERATOR_CLASS,
+            method,
+            obj,
+            args,
+            kw_args,
+            pc,
+            EnumSize::Unknown,
+        )
     }
 
     pub(crate) fn generate_enumerator_with_size(
@@ -461,7 +477,7 @@ impl Executor {
         pc: BytecodePtr,
         size: Option<Value>,
     ) -> Result<Value> {
-        self.generate_enumerator_inner(ENUMERATOR_CLASS, method, obj, args, None, pc, size)
+        self.generate_enumerator_inner(ENUMERATOR_CLASS, method, obj, args, None, pc, size.into())
     }
 
     /// Like [`Self::generate_enumerator`], but also captures the keyword
@@ -476,7 +492,15 @@ impl Executor {
         kw_args: Option<Hashmap>,
         pc: BytecodePtr,
     ) -> Result<Value> {
-        self.generate_enumerator_inner(ENUMERATOR_CLASS, method, obj, args, kw_args, pc, None)
+        self.generate_enumerator_inner(
+            ENUMERATOR_CLASS,
+            method,
+            obj,
+            args,
+            kw_args,
+            pc,
+            EnumSize::Unknown,
+        )
     }
 
     /// Both of the above: `to_enum` takes the keywords *and* a block to
@@ -490,27 +514,18 @@ impl Executor {
         pc: BytecodePtr,
         size: Option<Value>,
     ) -> Result<Value> {
-        self.generate_enumerator_inner(ENUMERATOR_CLASS, method, obj, args, kw_args, pc, size)
+        self.generate_enumerator_inner(
+            ENUMERATOR_CLASS,
+            method,
+            obj,
+            args,
+            kw_args,
+            pc,
+            size.into(),
+        )
     }
 
-    /// Like [`Self::generate_enumerator_with_size`], but builds the
-    /// Enumerator as an instance of `class_id` instead of `Enumerator`.
-    /// Used by `Enumerator.new` so that a Ruby subclass — notably
-    /// `Enumerator::Lazy` — is ENUMERATOR-backed and keeps every
-    /// inherited native method (`#each`, `#next`, `#size`, …) working.
-    pub(crate) fn generate_enumerator_with_class(
-        &mut self,
-        class_id: ClassId,
-        method: IdentId,
-        obj: Value,
-        args: Vec<Value>,
-        pc: BytecodePtr,
-        size: Option<Value>,
-    ) -> Result<Value> {
-        self.generate_enumerator_inner(class_id, method, obj, args, None, pc, size)
-    }
-
-    pub(super) fn generate_enumerator_inner(
+    pub(crate) fn generate_enumerator_inner(
         &mut self,
         class_id: ClassId,
         method: IdentId,
@@ -518,30 +533,32 @@ impl Executor {
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
         pc: BytecodePtr,
-        size: Option<Value>,
+        size: EnumSize,
     ) -> Result<Value> {
         // CRuby's `rb_enumeratorize_with_size_kw`: an Enumerator made of a
         // method of an `Enumerator::Chain` is over `chain.each`, a plain
         // Enumerator, which is what lets `chain.with_index.to_a` run
         // although `chain.with_index { }` raises (#2038).
         let obj = if crate::builtins::enumerator::is_enum_chain(obj) {
-            let outer_lfp = Lfp::dummy_heap_frame_with_self(obj);
-            let proc = Proc::from_outer(outer_lfp, ENUM_YIELDER_FUNCID, pc);
             Value::new_enumerator(
                 ENUMERATOR_CLASS,
                 obj,
                 IdentId::EACH,
-                proc,
+                pc,
                 vec![],
                 None,
-                None,
+                // `chain.each` is as long as the chain. (CRuby leaves this
+                // one without a size, and then answers `chain.each.size`
+                // with a TypeError from the size function of the outer.)
+                EnumSize::Method(IdentId::get_id("size")),
             )
         } else {
             obj
         };
-        let outer_lfp = Lfp::dummy_heap_frame_with_self(obj);
-        let proc = Proc::from_outer(outer_lfp, ENUM_YIELDER_FUNCID, pc);
-        let e = Value::new_enumerator(class_id, obj, method, proc, args, kw_args, size);
+        // The Enumerator and nothing else: the Proc that drives external
+        // iteration is made when `#next` asks for it
+        // (`Enumerator::rewind`).
+        let e = Value::new_enumerator(class_id, obj, method, pc, args, kw_args, size);
         Ok(e)
     }
 }
