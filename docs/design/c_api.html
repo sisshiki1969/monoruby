@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-269bb6e4.js";
+            window.path_to_searchindex_js = "../searchindex-9f4804ab.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -1835,10 +1835,14 @@ monoruby はクラスごとに alloc 関数の写しを持つので、
 Fiddle の呼び出しの間はスレッドローカルに <code>Executor</code> / <code>Globals</code> が
 置かれている（Fiddle 自身のクロージャ用の <code>CALLBACK_CONTEXT</code>）ので、ABI の
 <code>foreign_ctx</code> がそれを <code>MrContext</code> として渡す。<code>capi.c</code> の <code>frame()</code> は
-層のフレームが無いとき <code>ambient_frame()</code> に落ち、スレッドごとの静的な
+層のフレームが無いとき <code>ambient_frame()</code> に落ち、スレッドごとに 1 つの
 フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
 そこで作り直す。temp スタックは <code>with_callback_context</code> が呼び出し前の
-高さに戻す）。<code>ruby_native_thread_p()</code> は層のフレームがあるか
+高さに戻す）。このフレームは <code>__thread</code> 変数ではなく pthread キーの先の
+ヒープに置く：フレームは約 600 バイトあり、glibc が <code>dlopen</code> したモジュール
+全体に配る静的 TLS は 512 バイトしかないので、TLS ブロックに入れると
+拡張の <code>__thread</code> アクセスがすべて動的モデル（<code>_dl_tlsdesc_dynamic</code>）に
+なり、date_core.so の呼び出しが 5% 遅くなった。<code>ruby_native_thread_p()</code> は層のフレームがあるか
 <code>foreign_ctx</code> が 0 以外なら 1。このフレームには <code>rb_protect</code> の外へ
 例外を運ぶ先が無いので、そこで例外が上がると
 「an exception was raised in a C function that Fiddle called」で abort
