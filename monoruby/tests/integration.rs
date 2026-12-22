@@ -134,6 +134,7 @@ mod float_literal_carry;
 mod float_mod_zero_dup_keys_chain_enum;
 mod float_speculation;
 mod float_three_operand;
+mod format_width_chars;
 mod forward_builtin;
 mod forwarded_block_yield;
 mod forwarding_depth;
@@ -353,6 +354,7 @@ mod wide_string_scan;
 mod wide_string_slice_tr;
 mod yaml_scalars;
 mod yield_block_kinds;
+mod yield_one_value;
 mod zlib_deflate;
 
 /// Every `tests/*.rs` file is declared above: with automatic test

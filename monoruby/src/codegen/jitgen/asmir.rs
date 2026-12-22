@@ -3595,14 +3595,20 @@ pub(super) enum AsmInst {
     /// Block-style single-Array auto-splat for a specialized `yield` of one
     /// value into a plain multi-parameter block: with the value in `Rdi`,
     /// fill the callee frame's `req_num` parameter slots from the Array's
-    /// elements (nil past the end, extras dropped). A non-Array value takes
-    /// the generic `SetArguments` runtime call instead, inside the same
-    /// lowering, so `Rax` carries the helper's error signal either way (the
-    /// fast path reports a constant non-error).
+    /// elements (nil past the end, extras dropped). A value that is not an
+    /// Array and whose class never converts with `to_ary`
+    /// (`runtime::yield_arg_is_scalar`) is the first parameter, the others
+    /// nil; with `imm_scalar` the compiler has proved that of the six
+    /// immediate classes, and an immediate is stored without the question.
+    /// Any other value takes the generic `SetArguments` runtime call
+    /// instead, inside the same lowering, so `Rax` carries the helper's
+    /// error signal either way (the fast paths report a constant
+    /// non-error).
     YieldArrayExpand {
         callid: CallSiteId,
         callee_fid: FuncId,
         req_num: usize,
+        imm_scalar: bool,
     },
     /// `dst <- Hash#compare_by_identity?` for the hash in `base`, as a Ruby bool.
     ///

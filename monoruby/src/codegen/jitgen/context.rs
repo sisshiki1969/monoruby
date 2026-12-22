@@ -4338,6 +4338,28 @@ impl<'a> JitContext<'a> {
         self.assume_resolution_under(class, name, self.refinements(), func_id);
     }
 
+    /// Whether no instance of any of *classes* converts with *name*
+    /// (`to_ary`, `to_str`, ..: `Store::no_conversion`), recorded as this
+    /// unit's assumption when so: the four resolutions the answer rests
+    /// on, which the class-version salvage re-asks. The caller emits the
+    /// class-version guard. `false` (nothing recorded) for a class that
+    /// may convert, and for a synthetic class tag, which has no module
+    /// to ask.
+    pub(crate) fn assume_no_conversion(&self, classes: &[ClassId], name: IdentId) -> bool {
+        let version = self.class_version();
+        if !classes.iter().all(|c| {
+            self.store[*c].try_get_module().is_some() && self.store.no_conversion(*c, name, version)
+        }) {
+            return false;
+        }
+        for c in classes {
+            for (m, fid) in self.store.no_conversion_facts(*c, name, version) {
+                self.assume_funcall_resolution(CachedClass::from_class(*c), m, fid);
+            }
+        }
+        true
+    }
+
     /// [`assume_resolution`](Self::assume_resolution) for a method C code
     /// calls with `rb_funcall`: resolved with no refinement active,
     /// whatever this unit's scope activated.

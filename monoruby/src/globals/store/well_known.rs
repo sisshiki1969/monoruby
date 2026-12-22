@@ -570,6 +570,32 @@ impl Store {
         holds
     }
 
+    /// The four method resolutions [`Self::no_conversion`] answers from,
+    /// as they stand for `class_id`: `name` itself, then `respond_to?`,
+    /// `respond_to_missing?` and `method_missing`. Compiled code that
+    /// folded a `true` records them (`JitContext::assume_no_conversion`),
+    /// so the class-version salvage re-asks each and a later definition
+    /// of any of the four retires the code.
+    pub(crate) fn no_conversion_facts(
+        &self,
+        class_id: ClassId,
+        name: IdentId,
+        version: u32,
+    ) -> [(IdentId, Option<FuncId>); 4] {
+        [
+            name,
+            IdentId::RESPOND_TO_,
+            IdentId::RESPOND_TO_MISSING_,
+            IdentId::METHOD_MISSING,
+        ]
+        .map(|m| {
+            let fid = self
+                .lookup_method(class_id, m, RefinementSetId::EMPTY, version)
+                .and_then(|e| e.func_id());
+            (m, fid)
+        })
+    }
+
     /// [`Self::no_conversion`] as far as it is already known: `true`
     /// is that answer, `false` is "not decided yet".
     pub(crate) fn no_conversion_memoized(
