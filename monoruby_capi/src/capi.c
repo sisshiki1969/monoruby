@@ -9,7 +9,8 @@
  * Three pieces of state make the CRuby model work on top of an ABI whose
  * functions take an explicit context and return errors:
  *
- *   - The current frame (`capi_cur`, per OS thread): the context of the
+ *   - The current frame (`capi_cur`, per OS thread, in `struct
+ *     capi_thread`): the context of the
  *     Ruby call that entered C, the block it was given, and a jmp_buf.
  *     Every Ruby->C entry (`capi_dispatch`, `monoruby_capi_init`) and
  *     every `rb_protect` pushes one. A function that calls back into
@@ -149,16 +150,91 @@ struct capi_frame {
     jmp_buf jb;
 };
 
-static __thread struct capi_frame *capi_cur;
-/* The `struct rb_io`s handed out by GetOpenFile / MakeOpenFile and not
- * yet written back (capi.c, "rb_io_t"). */
+/*
+ * The layer's state of one OS thread. All of it is behind `capi_tp`, the
+ * only `__thread` variable of the layer, so that an extension's TLS block
+ * is one pointer: glibc gives the modules it `dlopen`s 512 bytes of static
+ * TLS between them (`glibc.rtld.optional_static_tls`), and a module whose
+ * block does not fit in what is left has *every* `__thread` access
+ * resolved by `_dl_tlsdesc_dynamic` (18 instructions) instead of
+ * `_dl_tlsdesc_return` (3). Each extension links its own copy of this
+ * file; with the 144 bytes the variables took one by one, only the first
+ * three extensions a process loaded were on the fast path, and a call
+ * into any later one was ~5% slower (#2623). At 8 bytes, 64 are.
+ *
+ * `capi_tp` starts out pointing at `capi_thread_none`, the state of a
+ * thread that has not entered the layer, shared and read-only: reading a
+ * field needs no test for "no state yet". A thread gets a state of its
+ * own (`capi_own`) where it may first write one: at the entries from the
+ * interpreter, which set `cur`, in `ambient_frame`, and at the writes of
+ * the other fields (the marker of a collection can be set on a thread
+ * new to this extension). Only the writes that put back `cur` and the
+ * list of `ios` after a call go through `capi_tp` like a read: the
+ * thread has a frame there. A write that got that wrong lands in
+ * read-only memory rather than in the state all new threads share.
+ */
 struct capi_io;
-static __thread struct capi_io *capi_ios;
+struct capi_ambient;
+/* Freed `struct capi_io`s kept for the next GetOpenFile (one per C
+ * method call on a socket). */
+#define CAPI_IO_SPARE 4
+struct capi_thread {
+    /* The innermost frame. */
+    struct capi_frame *cur;
+    /* The `struct rb_io`s handed out by GetOpenFile / MakeOpenFile and
+     * not yet written back (capi.c, "rb_io_t"). */
+    struct capi_io *ios;
+    /* `rb_errinfo`, pinned (errinfo_set). */
+    VALUE errinfo;
+    /* The marker of the GC mark callback that is running. */
+    MrMarker *marker;
+    /* The frame this extension's `Init_` runs on, while it runs: a C API
+     * call whose Ruby call is that frame comes from `Init_` itself,
+     * called from no Ruby method of the extension (`source_location`).
+     * Each extension links its own copy of the layer, so this is its
+     * own. */
+    struct capi_frame *init_frame;
+    /* The value of a pending `rb_iter_break_value`. */
+    VALUE break_value;
+    /* What `rb_ruby_verbose_ptr` / `rb_ruby_debug_ptr` point at. */
+    VALUE verbose, debug;
+    /* Inside a blocking region's function on this kernel thread
+     * (`rb_thread_call_with_gvl`). */
+    int in_nogvl;
+    int io_nspare;
+    struct capi_io *io_spare[CAPI_IO_SPARE];
+    /* What `rb_monoruby_rfile` points at. */
+    struct RFile rfile;
+    /* The string `rb_sourcefile` returned last. */
+    char *sourcefile;
+    /* The frame of a function Fiddle called (ambient_frame). */
+    struct capi_ambient *ambient;
+};
+
+static const struct capi_thread capi_thread_none = { .errinfo = Qnil };
+static __thread struct capi_thread *capi_tp = (struct capi_thread *)&capi_thread_none;
+
+static struct capi_thread *capi_thread_new(void) __attribute__((__noinline__, __cold__));
+
+/* The state of this thread, for writing. */
+static inline struct capi_thread *
+capi_own(void)
+{
+    struct capi_thread *t = capi_tp;
+    if (__builtin_expect(t == &capi_thread_none, 0))
+        t = capi_thread_new();
+    return t;
+}
+
+#define capi_cur (capi_tp->cur)
+#define capi_ios (capi_tp->ios)
+#define capi_errinfo (capi_tp->errinfo)
+#define capi_marker (capi_tp->marker)
+#define init_frame (capi_tp->init_frame)
+
 static void io_out_all(void);
 static void io_in_all(void);
 static void io_release(struct capi_frame *f);
-static __thread VALUE capi_errinfo = Qnil;
-static __thread MrMarker *capi_marker;
 
 /* Out of line and cold: `frame()` is inlined into most of the layer, and
  * its callers should not pay for this call in their prologue. */
@@ -211,12 +287,8 @@ frame_init(struct capi_frame *fr, MrContext *c, MrValue block,
  * reaches this frame has nowhere to go (capi_unwind): the process
  * aborts. `rb_protect` and `rb_rescue` push frames of their own and work.
  *
- * The frame lives on the heap behind a pthread key, not in a `__thread`
- * variable: a frame is ~600 bytes, and glibc gives the modules it
- * `dlopen`s 512 bytes of static TLS between them. An extension whose TLS
- * block does not fit there gets the dynamic TLS model for *every*
- * `__thread` access (`_dl_tlsdesc_dynamic`, ~25 instructions against 4),
- * which made each call into date_core.so 5% slower.
+ * The frame is not part of `struct capi_thread` but allocated the first
+ * time a thread needs one: it is ~600 bytes, and few threads ever do.
  */
 struct capi_ambient {
     struct capi_frame fr;
@@ -225,34 +297,57 @@ struct capi_ambient {
     int live;
 };
 
-static pthread_key_t ambient_key;
-static pthread_once_t ambient_once = PTHREAD_ONCE_INIT;
+/* Only there to have `capi_thread_free` run when a thread ends. */
+static pthread_key_t capi_thread_key;
+static pthread_once_t capi_thread_once = PTHREAD_ONCE_INIT;
 
 /* The thread is going away: only the C memory is released (the
  * `struct rb_io`s of a frame are written back through the interpreter,
  * which a thread's exit cannot call). */
 static void
-ambient_destroy(void *p)
+capi_thread_free(void *p)
 {
-    struct capi_ambient *a = p;
-    struct capi_buf *b = a->fr.bufs;
-    while (b) {
-        struct capi_buf *next = b->next;
-        free(b);
-        b = next;
+    struct capi_thread *t = p;
+    struct capi_ambient *a = t->ambient;
+    if (a) {
+        struct capi_buf *b = a->fr.bufs;
+        while (b) {
+            struct capi_buf *next = b->next;
+            free(b);
+            b = next;
+        }
+        for (unsigned i = 0; i < a->fr.ary_init; i++)
+            free(a->fr.ary[i].buf);
+        free(a);
     }
-    for (unsigned i = 0; i < a->fr.ary_init; i++)
-        free(a->fr.ary[i].buf);
-    free(a);
+    for (int i = 0; i < t->io_nspare; i++)
+        free(t->io_spare[i]);
+    free(t->sourcefile);
+    capi_tp = (struct capi_thread *)&capi_thread_none;
+    free(t);
 }
 
 static void
-ambient_key_init(void)
+capi_thread_key_init(void)
 {
-    if (pthread_key_create(&ambient_key, ambient_destroy) != 0) {
+    if (pthread_key_create(&capi_thread_key, capi_thread_free) != 0) {
         fprintf(stderr, "[monoruby C API] pthread_key_create failed\n");
         abort();
     }
+}
+
+static struct capi_thread *
+capi_thread_new(void)
+{
+    pthread_once(&capi_thread_once, capi_thread_key_init);
+    struct capi_thread *t = malloc(sizeof *t);
+    if (!t || pthread_setspecific(capi_thread_key, t) != 0) {
+        fprintf(stderr, "[monoruby C API] out of memory\n");
+        abort();
+    }
+    *t = capi_thread_none;
+    capi_tp = t;
+    return t;
 }
 
 static void free_bufs(struct capi_frame *f);
@@ -266,14 +361,16 @@ ambient_frame(void)
         fprintf(stderr, "[monoruby C API] a Ruby C API function was called outside a Ruby call\n");
         abort();
     }
-    pthread_once(&ambient_once, ambient_key_init);
-    struct capi_ambient *a = pthread_getspecific(ambient_key);
+    /* Callers write the state after `frame()` (`capi_cur = saved`). */
+    struct capi_thread *t = capi_own();
+    struct capi_ambient *a = t->ambient;
     if (!a) {
         a = calloc(1, sizeof *a);
-        if (!a || pthread_setspecific(ambient_key, a) != 0) {
+        if (!a) {
             fprintf(stderr, "[monoruby C API] out of memory\n");
             abort();
         }
+        t->ambient = a;
     }
     if (!a->live || a->serial != serial) {
         if (a->live)
@@ -609,7 +706,7 @@ capi_dispatch(MrContext *c, MrValue self, int argc, const MrValue *argv, MrValue
     volatile MrValue result = MR_UNDEF;
     frame_init(&fr, c, block, (const struct capi_method *)data, NULL);
     fr.self_val = R(self);
-    capi_cur = &fr;
+    capi_own()->cur = &fr;
     if (_setjmp(fr.jb) == 0) {
         VALUE small[CAPI_SMALL_ARGS];
         VALUE *a = rb_args(argc, argv, small);
@@ -626,12 +723,6 @@ capi_dispatch(MrContext *c, MrValue self, int argc, const MrValue *argv, MrValue
  * Called by the interpreter once the library is loaded: bind to the
  * table, fill in the global classes and run `Init_<name>`.
  */
-/* The frame this extension's `Init_` runs on, while it runs: a C API
- * call whose Ruby call is that frame comes from `Init_` itself, called
- * from no Ruby method of the extension (`source_location`). Each
- * extension links its own copy of the layer, so this is its own. */
-static __thread struct capi_frame *init_frame;
-
 __attribute__((visibility("default"))) int
 monoruby_capi_init(MrContext *c, void (*init)(void))
 {
@@ -645,7 +736,7 @@ monoruby_capi_init(MrContext *c, void (*init)(void))
     volatile int rc = -1;
     struct capi_frame *volatile outer_init = init_frame;
     frame_init(&fr, c, MR_UNDEF, NULL, NULL);
-    capi_cur = &fr;
+    capi_own()->cur = &fr;
     init_frame = &fr;
     if (_setjmp(fr.jb) == 0) {
         init_globals();
@@ -1169,7 +1260,7 @@ errinfo_set(VALUE v)
         return;
     if (!RB_SPECIAL_CONST_P(v))
         api->gc_pin(ctx(), M(v));
-    capi_errinfo = v;
+    capi_own()->errinfo = v;
     if (!RB_SPECIAL_CONST_P(old))
         api->gc_unpin(ctx(), M(old));
 }
@@ -3358,11 +3449,13 @@ static void
 gvars_mark(void *p, MrMarker *marker)
 {
     (void)p;
-    MrMarker *saved = capi_marker;
-    capi_marker = marker;
+    /* A collection can run on a thread that never entered this extension. */
+    struct capi_thread *t = capi_own();
+    MrMarker *saved = t->marker;
+    t->marker = marker;
     for (struct capi_gvar *g = capi_gvars; g; g = g->next)
         g->marker(g->var);
-    capi_marker = saved;
+    t->marker = saved;
 }
 
 static const MrNativeOps gvars_ops = { "gvars", gvars_mark, NULL, NULL };
@@ -3377,7 +3470,7 @@ gvar_get_dispatch(MrContext *c, void *data)
     struct capi_frame *volatile fp = &fr;
     volatile MrValue result = MR_UNDEF;
     frame_init(&fr, c, MR_UNDEF, NULL, NULL);
-    capi_cur = &fr;
+    capi_own()->cur = &fr;
     if (_setjmp(fr.jb) == 0)
         result = M(g->getter(g->id, g->var));
     free_bufs(fp);
@@ -3393,7 +3486,7 @@ gvar_set_dispatch(MrContext *c, void *data, MrValue val)
     struct capi_frame *volatile fp = &fr;
     volatile int rc = -1;
     frame_init(&fr, c, MR_UNDEF, NULL, NULL);
-    capi_cur = &fr;
+    capi_own()->cur = &fr;
     if (_setjmp(fr.jb) == 0) {
         g->setter(R(val), g->id, g->var);
         rc = 0;
@@ -5882,18 +5975,15 @@ struct nogvl_call {
     int err;
 };
 
-/* Inside a blocking region's function on this kernel thread
- * (`rb_thread_call_with_gvl`). */
-static __thread int capi_in_nogvl;
-
 static int64_t
 nogvl_trampoline(void *arg)
 {
     struct nogvl_call *c = arg;
-    capi_in_nogvl++;
+    struct capi_thread *t = capi_own();
+    t->in_nogvl++;
     c->result = c->func(c->data);
     c->err = errno;
-    capi_in_nogvl--;
+    t->in_nogvl--;
     return 0;
 }
 
@@ -6016,8 +6106,10 @@ data_mark(void *p, MrMarker *marker)
     struct capi_data *d = p;
     if (!d->data)
         return;
-    MrMarker *saved = capi_marker;
-    capi_marker = marker;
+    /* A collection can run on a thread that never entered this extension. */
+    struct capi_thread *t = capi_own();
+    MrMarker *saved = t->marker;
+    t->marker = marker;
     if (d->type) {
         if (d->type->function.dmark)
             d->type->function.dmark(d->data);
@@ -6025,7 +6117,7 @@ data_mark(void *p, MrMarker *marker)
     else if (d->dmark) {
         d->dmark(d->data);
     }
-    capi_marker = saved;
+    t->marker = saved;
 }
 
 static void
@@ -6596,7 +6688,6 @@ static const MrNativeOps block_ops = { "block", block_mark, block_free, NULL };
 
 static VALUE block_class;
 static VALUE break_class;
-static __thread VALUE break_value;
 
 static MrValue
 block_dispatch(MrContext *c, MrValue self, int argc, const MrValue *argv, MrValue block, void *data)
@@ -6607,7 +6698,7 @@ block_dispatch(MrContext *c, MrValue self, int argc, const MrValue *argv, MrValu
     struct capi_frame *volatile fp = &fr;
     volatile MrValue result = MR_UNDEF;
     frame_init(&fr, c, NIL_P(b->block) ? MR_UNDEF : M(b->block), NULL, NULL);
-    capi_cur = &fr;
+    capi_own()->cur = &fr;
     if (_setjmp(fr.jb) == 0) {
         VALUE blockarg = Qnil;
         if (block != MR_UNDEF)
@@ -6670,7 +6761,7 @@ break_exception(void)
 void
 rb_iter_break_value(VALUE val)
 {
-    break_value = val;
+    capi_own()->break_value = val;
     api->gc_pin(ctx(), M(val));
     rb_exc_raise(rb_exc_new_cstr(break_exception(), "break"));
 }
@@ -6688,8 +6779,9 @@ iterate_call(MrValue r)
     if (r == MR_UNDEF && break_class) {
         MrValue exc = api->error_take(ctx());
         if (rb_obj_class(R(exc)) == break_class) {
-            VALUE v = break_value;
-            break_value = Qnil;
+            struct capi_thread *t = capi_own();
+            VALUE v = t->break_value;
+            t->break_value = Qnil;
             api->gc_unpin(ctx(), M(v));
             return root(v);
         }
@@ -9558,15 +9650,12 @@ io_release(struct capi_frame *f)
 
 /* Freed entries are kept for the next GetOpenFile (one per C method call
  * on a socket): a few, per thread. */
-#define CAPI_IO_SPARE 4
-static __thread struct capi_io *io_spare[CAPI_IO_SPARE];
-static __thread int io_nspare;
-
 static void
 io_free_entry(struct capi_io *e)
 {
-    if (io_nspare < CAPI_IO_SPARE)
-        io_spare[io_nspare++] = e;
+    struct capi_thread *t = capi_own();
+    if (t->io_nspare < CAPI_IO_SPARE)
+        t->io_spare[t->io_nspare++] = e;
     else
         free(e);
 }
@@ -9591,8 +9680,9 @@ io_entry(VALUE obj)
     MrIoState st;
     if (api->io_state(ctx(), M(obj), &st) != 0)
         capi_unwind();
-    if (io_nspare > 0) {
-        e = io_spare[--io_nspare];
+    struct capi_thread *t = capi_own();
+    if (t->io_nspare > 0) {
+        e = t->io_spare[--t->io_nspare];
         memset(e, 0, sizeof(*e));
     } else if (!(e = calloc(1, sizeof(*e)))) {
         rb_memerror();
@@ -9609,8 +9699,8 @@ io_entry(VALUE obj)
     e->fptr.write_lock = Qnil;
     e->fptr.pid = 0;
     io_fill(e, &st);
-    e->next = capi_ios;
-    capi_ios = e;
+    e->next = t->ios;
+    t->ios = e;
     return e;
 }
 
@@ -9626,11 +9716,11 @@ rb_monoruby_rfile(VALUE io)
     /* Only `->fptr` is meant to be read; the struct lives with the
      * entry, which lives as long as the frame. */
     struct capi_io *e = io_entry(io);
-    static __thread struct RFile rfile;
-    rfile.basic.flags = T_FILE;
-    rfile.basic.klass = rb_obj_class(io);
-    rfile.fptr = &e->fptr;
-    return &rfile;
+    struct RFile *rfile = &capi_own()->rfile;
+    rfile->basic.flags = T_FILE;
+    rfile->basic.klass = rb_obj_class(io);
+    rfile->fptr = &e->fptr;
+    return rfile;
 }
 
 rb_io_t *
@@ -10344,20 +10434,22 @@ rb_str_drop_bytes(VALUE str, long len)
     return str;
 }
 
-static __thread VALUE capi_verbose, capi_debug;
-
 VALUE *
 rb_ruby_verbose_ptr(void)
 {
-    capi_verbose = rb_gv_get("$VERBOSE");
-    return &capi_verbose;
+    VALUE v = rb_gv_get("$VERBOSE");
+    struct capi_thread *t = capi_own();
+    t->verbose = v;
+    return &t->verbose;
 }
 
 VALUE *
 rb_ruby_debug_ptr(void)
 {
-    capi_debug = rb_gv_get("$DEBUG");
-    return &capi_debug;
+    VALUE v = rb_gv_get("$DEBUG");
+    struct capi_thread *t = capi_own();
+    t->debug = v;
+    return &t->debug;
 }
 
 /* Re-entering Ruby from inside a blocking region is not supported: the
@@ -10367,7 +10459,7 @@ rb_ruby_debug_ptr(void)
 void *
 rb_thread_call_with_gvl(void *(*func)(void *), void *data1)
 {
-    if (capi_in_nogvl || !capi_cur)
+    if (capi_tp->in_nogvl || !capi_cur)
         return NULL;
     return func(data1);
 }
@@ -12334,7 +12426,7 @@ rb_thread_check_trap_pending(void)
 int
 ruby_thread_has_gvl_p(void)
 {
-    return capi_in_nogvl == 0;
+    return capi_tp->in_nogvl == 0;
 }
 
 /* --- Exceptions ------------------------------------------------------- */
@@ -12942,7 +13034,6 @@ source_location(int *line)
 const char *
 rb_sourcefile(void)
 {
-    static __thread char *file;
     int line;
     VALUE path = source_location(&line);
     if (NIL_P(path))
@@ -12950,9 +13041,10 @@ rb_sourcefile(void)
     char *s = strndup(RSTRING_PTR(path), (size_t)RSTRING_LEN(path));
     if (!s)
         rb_memerror();
-    free(file);
-    file = s;
-    return file;
+    struct capi_thread *t = capi_own();
+    free(t->sourcefile);
+    t->sourcefile = s;
+    return s;
 }
 
 int
