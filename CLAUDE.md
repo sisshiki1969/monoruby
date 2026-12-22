@@ -1194,6 +1194,55 @@ test under emulation.
 
 ---
 
+## Issue and Pull Request Labels
+
+Every issue, **and every pull request that deals with one**, carries the
+label for what it is about. This is mandatory, for every session and every
+thread, and it is done when the issue or the pull request is created — not
+left for a later pass.
+
+There are three such labels, and as a rule an issue or a pull request
+carries **exactly one** of them. Where more than one would fit, the first
+that fits in this order wins:
+
+| Priority | Label           | Put it on an issue / pull request about                                                                   |
+| -------- | --------------- | --------------------------------------------------------------------------------------------------------- |
+| 1        | `bug`           | Something that does not work: an abort, a panic, a hang, a wrong dispatch or an internal mix-up            |
+| 2        | `compatibility` | Behaviour or an API that differs from CRuby: a missing method, another result, message or exception class |
+| 3        | `performance`   | Something slower than it should be (JIT, VM, builtins, start-up)                                          |
+
+- A crash that CRuby does not have is `bug`, not `bug` and `compatibility`;
+  a method that is both missing behaviour and slow is `compatibility`.
+- A pull request takes the label of the issues it fixes (its `Fixes #N`
+  lines); when those differ, the first in the order above. One that fixes a
+  bug, an incompatibility or a slow path for which no issue was filed is
+  labelled by its own content just the same.
+- The other labels (`documentation`, `enhancement`, `ruby-bench`,
+  `rubyspec-stats`, …) serve other purposes and are not part of this
+  choice: they stay next to the one label above where they apply. A pull
+  request that is none of the three — a refactoring, a document, a new
+  feature — needs none of the three.
+- An issue or pull request met along the way that lacks its label, or
+  carries more than one of the three, is put right then.
+
+With the `gh` CLI (a pull request is an issue as far as labels go, so the
+same endpoints serve both):
+
+```sh
+# when filing an issue
+gh api repos/sisshiki1969/monoruby/issues -f title='…' -f body='…' \
+    -f 'labels[]=compatibility'
+
+# on an issue or a pull request that exists (adds; keeps the labels it has)
+gh api -X POST repos/sisshiki1969/monoruby/issues/<number>/labels \
+    -f 'labels[]=performance'
+
+# take one off
+gh api -X DELETE repos/sisshiki1969/monoruby/issues/<number>/labels/performance
+```
+
+---
+
 ## Benchmarking
 
 ```sh
