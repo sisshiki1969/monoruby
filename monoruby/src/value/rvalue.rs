@@ -1286,10 +1286,10 @@ impl alloc::GCBox for RValue {
                 // flags and byte buffers — it holds no `Value`.
                 ObjTy::CONVERTER => {}
                 ObjTy::NATIVE => self.kind.native.mark(alloc),
-                // Walk the promoted frame's contents (registers, block,
+                // Walk the promoted frame's contents (locals, block,
                 // svar, outer chain). Reaching the wrapper twice in one
                 // cycle is cut off by the page bitmap before this runs.
-                ObjTy::FRAME => self.kind.frame.lfp().mark_contents(alloc),
+                ObjTy::FRAME => self.kind.frame.lfp().mark_captured(alloc),
                 _ => unreachable!("mark {:016x} {:?}", self.id(), self.ty()),
             }
         }
