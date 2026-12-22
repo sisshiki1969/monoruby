@@ -403,6 +403,28 @@ Ruby で、`first` / `last` / `fetch` / `to_a` は「よくある形が Ruby の
 終わる」ために Ruby にある（引数つきの `first(n)` などは native の `__first`
 へ行く）。
 
+`max_by` / `min_by`、`sort_by` / `sort_by!` のブロック形も Ruby にある。
+`sort_by` はブロックの値を集めるループだけが Ruby で、並べ替えは native の
+`__sort_by_keys(keys, vals)` が行う（Integer のキーが 16 個以下なら組の
+挿入ソートで、何も確保しない）。要素はブロックに渡した時点のものを取る。
+`sort_by!` は CRuby と同じ `replace(sort_by { .. })` で、ブロックが全要素を
+見終えるまでレシーバは元のまま、凍結は前後で確かめ、`each` を持つ
+サブクラスではその `each` を通る。
+
+**`max { }` / `min { }` はブロック形（block form）で動く**。`max` / `min` と
+いう名前は native のままで、ブロック無しの形が持つもの（インライン生成、
+`[a, b].max` の配列を作らない形）を失わない。リテラルのブロックを持ち引数の
+無いサイトだけ、bytecodegen が `__max_block` / `__min_block`（`array.rb` の
+ループ）を指す双子の call site を用意し（`CallSiteInfo::block_form`）、その
+サイトが native の `Array#max` に解決したときに VM は双子の指す Ruby 版を
+実行し（`runtime::find_method`）、JIT は双子をコンパイルしてブロックを
+ループの中へ展開する（`JitContext::compile_method_call`。8 要素で
+1,764 → 514 命令）。名前が別のもの（再定義、refinement、サブクラスの
+`max`）に解決すれば双子は使われない。Ruby 版のフレームは `Array#max` と
+表示される（`Store::record_block_forms`）。`sort { }` はこの形にしていない:
+Ruby のマージソートは 1,000 要素では native より速いが、8 要素以下では
+作業用配列の確保のぶん遅い。
+
 理由はファイル自身が書いている: ホットな `Array.new` サイトが JIT の
 特殊化された引数束縛を得られ、ブロック形では要素ごとの `yield` がインライン
 展開される（native 版は要素ごとに native→Ruby のブロック呼び出しを払って
@@ -481,7 +503,11 @@ nil で埋めない）。
   unstable で良い。許可は `BASIC_OP_DEFS` + `cmp_redefined`。`cmpint` は
   `rb_cmpint` に従い、Bignum は符号を直接読み、非 Integer は `<=> 0` でなく
   `> 0` と `< 0` を尋ねる。`min(n)` / `max(n)` は部分選択ではなく rooted な
-  コピーの 1 回ソートを使う。
+  コピーの 1 回ソートを使う。`sort!` は、Ruby を走らせる場合（ブロック、
+  ユーザー定義の `<=>`）には CRuby と同じく rooted なコピーを並べ替え、
+  終わってからレシーバの中身にする（#2705）: 比較の途中でレシーバを
+  伸ばしても並べ替え中のバッファには届かず、`break` や例外で抜ければ
+  レシーバは元のまま、途中で凍結されていれば最後に `FrozenError`。
 - **`hash` / `eql?`**: 外側再帰は `exec_recursive_outer` で
   畳み、循環構造はすべて同じ番兵にハッシュする（`rec.hash == [{x: rec}].hash`
   が `eql?` と整合する）。`Store::has_builtin_container_hash` が「この
