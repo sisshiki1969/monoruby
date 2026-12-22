@@ -1056,6 +1056,7 @@ fn salvage_const(
 ) -> bool {
     #[cfg(feature = "jit-log")]
     crate::codegen::jit_stats::bump(&crate::codegen::jit_stats::CONST_RECOVERY_ATTEMPT);
+    CODEGEN.with(|codegen| codegen.borrow_mut().const_guard_misses += 1);
     match globals
         .store
         .salvage_const_unit(iseq_id, self_class, loop_index)
@@ -1526,6 +1527,90 @@ mod tests {
             end
             s
             "#,
+        );
+    }
+
+    /// The constant-version guard misses of this thread's interpreter that
+    /// reached the runtime.
+    fn const_guard_misses() -> usize {
+        CODEGEN.with(|codegen| codegen.borrow().const_guard_misses)
+    }
+
+    ///
+    /// A loop compiled as a loop unit inside a *block* heals after the
+    /// constant version moves (#2656).
+    ///
+    /// The block is entered four times, far below the method threshold, so
+    /// neither it nor `scan` is ever compiled as a whole: the only compiled
+    /// code is the `while` loop's unit, which folds `Numeric` and guards the
+    /// constant version. `include` moves that version for every name. The
+    /// guard's miss used to take the block's salvage-only entry, which
+    /// re-stamps the *whole* unit of the block and so left the loop unit
+    /// missing on each of the 3,000 iterations that follow; it must miss a
+    /// handful of times at most (once, plus the bounded deferrals of
+    /// `Store::salvage_const_unit`). The answer is the same either way.
+    ///
+    #[test]
+    fn loop_unit_in_block_heals_a_const_version_miss() {
+        let before = const_guard_misses();
+        run_test_once(
+            r#"
+            module LoopHealM; end
+            def scan(items)
+              r = 0
+              items.each do |item|
+                i = 0
+                while i < item.size
+                  r += 1 if item[i].kind_of?(Numeric)
+                  i += 1
+                end
+              end
+              r
+            end
+            item = Array.new(1000, 1)
+            res = [scan([item])]
+            Class.new { include LoopHealM }
+            3.times { res << scan([item]) }
+            res
+            "#,
+        );
+        let misses = const_guard_misses() - before;
+        assert!(
+            misses <= 8,
+            "the loop unit's constant-version guard missed {misses} times"
+        );
+    }
+
+    ///
+    /// The same loop directly in a method body, which has always taken the
+    /// loop's recompile entry: the two shapes must behave alike.
+    ///
+    #[test]
+    fn loop_unit_in_method_heals_a_const_version_miss() {
+        let before = const_guard_misses();
+        run_test_once(
+            r#"
+            module LoopHealN; end
+            def scan(item)
+              r = 0
+              i = 0
+              while i < item.size
+                r += 1 if item[i].kind_of?(Numeric)
+                i += 1
+              end
+              r
+            end
+            item = Array.new(1000, 1)
+            res = [scan(item)]
+            Class.new { include LoopHealN }
+            3.times { res << scan(item) }
+            res
+            "#,
+        );
+        let misses = const_guard_misses() - before;
+        assert!(
+            misses <= 8,
+            "the loop unit's constant-version guard missed {misses} times"
         );
     }
 }
