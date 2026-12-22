@@ -273,6 +273,7 @@ mod require;
 mod require_option;
 mod rescue;
 mod residual_arm_rollback;
+mod rest_array_inline;
 mod retry_errinfo;
 mod return_state;
 mod rs_setter_module_bind_time_range_complex_parts_ary_growth;
