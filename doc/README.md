@@ -26,6 +26,7 @@ Two things to know before reading:
 | [`stack_frame.md`](stack_frame.md) | EN | reference | What a local frame looks like in memory: LFP / CFP offsets, where `self`, the block and the registers sit. |
 | [`hidden_ivars.md`](hidden_ivars.md) | EN | reference | Hidden (`/`-named) instance variables: how a built-in class written in Ruby keeps state that CRuby keeps in a C struct — out of `inspect` / `instance_variables`, safe from subclasses, writable when frozen — and the `# monoruby-hidden-ivars: true` magic comment that lets a Ruby file name one as `@__name`. |
 | [`block_param.md`](block_param.md) | EN | design record | The `&block` parameter: a sentinel-initialized local slot, lazy `Proc` with write-back, proxy forwarding (CRuby's scheme). |
+| [`block_call.md`](block_call.md) | EN | reference | Calling a block that is not inlined: which handler a `yield` meets, the `yield_block` / `yield_proxy` stub that resolves a Proc or a caller's block literal in machine code for the VM and the JIT, and `Proc#call` compiled as a `yield`. |
 | [`method_args.md`](method_args.md) | JA | reference | What `pos_num`, `req_num`, `optional`, `rest` actually count, and what they exclude. |
 | [`native_func.md`](native_func.md) | EN | reference | How to declare a builtin that takes optional / rest / keyword parameters. |
 | [`super_resolution.md`](super_resolution.md) | JA | design record | The two non-obvious questions `super` has to answer — *which* name, and *which* position in the chain — and how monoruby answers them from the frame rather than from a method entry. |

@@ -1542,11 +1542,12 @@ impl Codegen {
             AsmInst::Yield {
                 callid,
                 simple,
+                proc,
                 error,
                 evict,
             } => {
                 let error = labels[error].clone();
-                self.emit_yield(callid, simple, &error, evict);
+                self.emit_yield(callid, simple, proc, &error, evict);
             }
             // Generic send (target resolved at runtime): the admission test
             // deopts before anything is reserved; the send itself records its

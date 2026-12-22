@@ -563,6 +563,46 @@ pub struct JitModule {
     ///
     ivar_ty_observe: DestLabel,
     ///
+    /// The block a `yield` in the running frame calls, found without
+    /// leaving machine code: the frame the block was given to (the end of
+    /// the running frame's outer chain), then its outer frame and FuncId
+    /// from the handler in that frame's block slot — a Proc's own, or for
+    /// the block literal of a caller (a proxy) through
+    /// [`Self::yield_proxy`]. Shared by the VM's `yield` and the JIT's
+    /// generic one; called (`call` / `bl`), a leaf.
+    ///
+    /// #### in
+    /// - r14 (x22): the running frame
+    /// - rbx (x19): &mut Executor
+    ///
+    /// #### out
+    /// - rax (x0): the block's outer frame, or 0 when this does not answer
+    ///   (no block, a Symbol, an object to convert, a control frame chain
+    ///   that ends before the literal's frame: another fiber's). The
+    ///   caller then asks `runtime::get_yield_data`, which also raises.
+    /// - rdx (x1): the block's FuncId, or 0 for a `Symbol#to_proc` Proc
+    ///   (rax is the symbol's frame), as `get_yield_data` answers.
+    ///
+    /// #### destroy
+    /// - rcx, rsi, rdi (x9 - x11)
+    ///
+    yield_block: DestLabel,
+    ///
+    /// The proxy half of [`Self::yield_block`], for a caller that has
+    /// the handler in hand: find the control frame of the frame holding
+    /// the handler, go up as many control frames as the proxy says, and
+    /// answer that frame (its live copy, had it moved to the heap) with
+    /// the proxy's FuncId.
+    ///
+    /// #### in
+    /// - rdi (x10): the frame whose block slot holds the handler
+    /// - rax (x0): the handler, a proxy (a Fixnum: `(FuncId << 16) + depth`)
+    /// - rbx (x19): &mut Executor
+    ///
+    /// #### out, destroy
+    /// - as [`Self::yield_block`]
+    ///
+    yield_proxy: DestLabel,
     /// Shared out-of-line half of every recompile / salvage point of
     /// compiled code: saves the caller-save registers, hands the request to
     /// `compiler::jit_recompile_request` and restores them. A unit has about

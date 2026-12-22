@@ -3595,10 +3595,11 @@ impl Codegen {
         &mut self,
         callid: CallSiteId,
         simple: Option<(SlotId, usize)>,
+        proc: Option<SlotId>,
         error: &DestLabel,
         evict: AsmEvict,
     ) {
-        let return_addr = self.gen_yield(callid, simple, error);
+        let return_addr = self.gen_yield(callid, simple, proc, error);
         self.set_deopt_with_return_addr(return_addr, evict);
     }
 
