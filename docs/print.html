@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c875300d.js";
+            window.path_to_searchindex_js = "searchindex-24fcea76.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -5910,6 +5910,9 @@ drain し、最小番号のシグナルを <code>Signal.trap</code> ハンドラ
 <code>ALLOC.with(|a| a.borrow_mut().gc(&amp;Root { globals, executor }))</code>。
 drain できなかった保留シグナルがある poll では収集を次の poll へ延期する
 (<code>doc/signal.md</code> §4.1)。</li>
+<li><strong>ファイナライザの実行</strong> — 収集の直後に <code>FinalizerTable::settle</code> が、その収集で
+死んだオブジェクトのエントリを実行待ちの列へ移す。列が空でなければ
+<code>Executor::run_pending_finalizers</code> がここで実行する(§6.6)。</li>
 <li>プリエンプトビットが立っていて <code>scheduler::preempt_ok()</code> なら <code>scheduler::pass</code>
 (タイムスライス切替。<code>doc/threads.md</code> §8.4)。</li>
 </ol>
@@ -6087,6 +6090,30 @@ GC 時間全体で −50% になった(§6.4 の変更込み。12 反復の GC �
 する(<code>alloc.rs</code>)。もしマイナーが到達可能なオブジェクトを解放していれば
 (バリア漏れ/remembered set 漏れ)、この走査が解放済みセルに到達し
 <code>RValue::mark</code> の <code>is_live</code> アサートが発火する。世代別 GC の健全性テスト。</p>
+<h3 id="66-弱参照とファイナライザrootclear_weak_refs-executorrs"><a class="header" href="#66-弱参照とファイナライザrootclear_weak_refs-executorrs">6.6 弱参照とファイナライザ(<code>Root::clear_weak_refs</code>, <code>executor.rs</code>)</a></h3>
+<p>マークが終わり、まだ何も回収していない時点で <code>GCRoot::clear_weak_refs</code> が 1 回呼ばれる。
+マークビットが「この回で生きている」を意味し、かつ指す先のセルがまだ存在する唯一の窓。</p>
+<ul>
+<li><code>ObjectSpace::WeakMap</code> / <code>WeakKeyMap</code>(<code>weakmap.rs</code>)は、死んだ側を含む組を捨てる。</li>
+<li><code>ObjectSpace.define_finalizer</code> の表(<code>globals::FinalizerTable</code>)は callable だけを
+ルートとして持ち、オブジェクトは弱く持つ。マークされなかったオブジェクトのエントリを
+「死んだ」と記録し(<code>collect_dead</code>)、その時点のマークで WeakMap を掃除したうえで、
+死んだオブジェクトとそこから辿れるものをマークし直す(<code>resurrect</code> →
+<code>Allocator::scan_resurrected</code>)。この回では回収しない。<code>object_id</code> はアドレスなので、
+ファイナライザが終わるまでセルを他のオブジェクトに渡せないため。昇格フェーズは
+終わっているので加齢はしない。</li>
+<li>収集から戻ると <code>settle</code> が死んだエントリを登録順に実行待ちの列へ移し、<code>execute_gc</code> が
+同じセーフポイントで実行する。実行待ちの列と実行中のエントリはルート。ファイナライザ内の
+例外・<code>exit</code>・<code>throw</code> はそのファイナライザだけを止め、<code>$!</code> は元に戻す。実行中の収集で
+新たに死んだものは列に足すだけで、入れ子では実行しない(<code>running</code>)。</li>
+<li>実行したオブジェクトは次の収集で普通に回収される。1 回のセーフポイントで
+<code>FINALIZER_BATCH_FOR_GC</code>(16,384)個以上を実行したときは、すぐに次の収集を要求する。
+死んだオブジェクトが 1 回分だけ残ることで、割り当てた全ページにセルが 1 つずつ残り、
+空になるページがなくなってヒープが伸び続けるのを防ぐ(640 万個で 399 MB → 70 MB)。</li>
+<li>プロセス終了時は、実行待ちの列、表の残りの順に実行する(<code>Executor::run_finalizers</code>)。</li>
+</ul>
+<p>CRuby との違い: 死んだオブジェクトの中身とそこから辿れるものが、収集 1 回分(旧世代なら
+次のメジャーまで)長く残る。CRuby は中身をすぐ解放し、セルだけを保持する。</p>
 <hr>
 <h2 id="7-書き込みバリア"><a class="header" href="#7-書き込みバリア">7. 書き込みバリア</a></h2>
 <p>world 停止型・非移動なので、必要なのは <strong>old→young 辺を remembered set に記録する
