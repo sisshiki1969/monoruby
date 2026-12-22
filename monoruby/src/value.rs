@@ -2006,7 +2006,7 @@ impl Value {
         lookup_name: IdentId,
         original_name: IdentId,
     ) -> Self {
-        RValue::new_method_named(receiver, func_id, owner, lookup_name, original_name, false).pack()
+        RValue::new_method_named(receiver, func_id, owner, lookup_name, original_name, 0).pack()
     }
 
     /// [`Self::new_method_named`] for `UnboundMethod#bind` (see
@@ -2018,7 +2018,21 @@ impl Value {
         lookup_name: IdentId,
         original_name: IdentId,
     ) -> Self {
-        RValue::new_method_named(receiver, func_id, owner, lookup_name, original_name, true).pack()
+        let flags = rvalue::METHOD_BOUND;
+        RValue::new_method_named(receiver, func_id, owner, lookup_name, original_name, flags).pack()
+    }
+
+    /// [`Self::new_method_named`] for `Method#super_method` (see
+    /// `RValue::new_method_named`).
+    pub(crate) fn new_method_super(
+        receiver: Value,
+        func_id: FuncId,
+        owner: ClassId,
+        lookup_name: IdentId,
+        original_name: IdentId,
+    ) -> Self {
+        let flags = rvalue::METHOD_SUPER;
+        RValue::new_method_named(receiver, func_id, owner, lookup_name, original_name, flags).pack()
     }
 
     pub fn new_method_missing_proxy(
