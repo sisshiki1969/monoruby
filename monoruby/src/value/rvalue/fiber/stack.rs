@@ -20,9 +20,15 @@ use std::sync::Mutex;
 
 pub(super) const FIBER_STACK_SIZE: usize = 256 * 1024;
 
-/// How much of the bottom of a stack is asked to be inaccessible. The
-/// system rounds it up to its own page size.
-const GUARD_SIZE: usize = 4096;
+/// How much of the bottom of a stack is inaccessible: one page of the
+/// system's, which is 16 KB on Apple Silicon. Asking for less protects
+/// the whole page all the same, so this is also where the usable part
+/// of the stack starts.
+fn guard_size() -> usize {
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page > 0 { page as usize } else { 4096 }
+}
 
 /// What one stack in a fiber's hands counts for in the malloc-driven GC
 /// trigger, rather than the size of the mapping: the page a fiber that
@@ -152,7 +158,7 @@ impl FiberStack {
         // limit of mappings (`vm.max_map_count`: the guard splits the
         // mapping in two) is refused it and runs this stack unguarded.
         // SAFETY: the range is the bottom of the mapping just made.
-        unsafe { libc::mprotect(bottom, GUARD_SIZE, libc::PROT_NONE) };
+        unsafe { libc::mprotect(bottom, guard_size(), libc::PROT_NONE) };
         Ok(Self(NonNull::new(bottom as *mut u8).unwrap()))
     }
 
@@ -166,7 +172,7 @@ impl FiberStack {
     #[cfg(feature = "prof")]
     pub(super) fn usable_bottom(&self) -> *mut u8 {
         // SAFETY: inside the mapping.
-        unsafe { self.0.as_ptr().add(GUARD_SIZE) }
+        unsafe { self.0.as_ptr().add(guard_size()) }
     }
 }
 
@@ -248,7 +254,7 @@ mod tests {
         // SAFETY: both bytes are inside the mapping, above the guard.
         unsafe {
             top.sub(1).write(1);
-            top.sub(FIBER_STACK_SIZE - GUARD_SIZE).write(2);
+            top.sub(FIBER_STACK_SIZE - guard_size()).write(2);
             assert_eq!(1, top.sub(1).read());
         }
         drop(stack);
