@@ -1222,6 +1222,350 @@ fn teq_class_inline_include_into_immediate() {
     );
 }
 
+/// A subject whose class the compiler knows — a literal, a constant, a
+/// value an earlier instruction guarded — decides `Klass === v` at
+/// compile time (#2614): the answer is the walk's, for hits, misses,
+/// modules and every `when` of a `case`.
+#[test]
+fn teq_class_known_subject_folds() {
+    run_test_with_prelude(
+        r#"
+            r = []
+            30.times do
+              r << f_int << f_str << f_sym << f_nil << f_flo << f_big << f_true << f_obj << f_guarded(D.new) << f_guarded(3)
+            end
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            module M; end
+            class B; end
+            class D < B; include M; def tag = :d; end
+            class Integer; def tag = :i; end
+            KI = 3; KS = "abc"; KF = 1.5; KB = 2**70; KO = D.new
+            def f_int = [Integer === KI, String === KI, Comparable === KI, (case KI when String then 1 when Numeric then 2 else 3 end)]
+            def f_str = [String === KS, Integer === KS, Comparable === KS, (case KS when Integer then 1 when String then 2 end)]
+            def f_sym = [Symbol === :a, String === :a, (case :a when String, Integer then 1 when Symbol then 2 end)]
+            def f_nil = [NilClass === nil, Object === nil, Integer === nil, (case nil when Integer then 1 when NilClass then 2 end)]
+            def f_flo = [Float === KF, Numeric === KF, Integer === KF, Float === 1.0e300]
+            def f_big = [Integer === KB, Numeric === KB, String === KB]
+            def f_true = [TrueClass === true, FalseClass === true, Object === false, (case true when FalseClass then 1 when TrueClass then 2 end)]
+            def f_obj = [D === KO, B === KO, M === KO, String === KO, BasicObject === KO]
+            def f_guarded(v)
+              t = v.tag
+              [t, D === v, B === v, M === v, Integer === v, (case v when Integer then 1 when B then 2 else 3 end)]
+            end
+        "#,
+    );
+}
+
+/// A site that has seen one class of subject guards that class and
+/// folds, so the first `when` decides the whole `case` and the selected
+/// body knows the class (#2614). A subject of another class leaves
+/// through the guard and must get the right arm: at once, in the
+/// interpreter, and after the unit is recompiled for several classes.
+#[test]
+fn teq_class_monomorphic_site_then_other_classes() {
+    run_test_once(
+        r#"
+            module M; end
+            class A; def name = :a; end
+            class B < A; def name = :b; end
+            class C; include M; def name = :c; end
+            def probe(v)
+              case v
+              when B then [1, v.name]
+              when A then [2, v.name]
+              when M then [3, v.name]
+              when Integer then [4, v + 1]
+              when nil then [5, v]
+              else [6, v]
+              end
+            end
+            def teq(v) = [A === v, M === v, Integer === v]
+            r = []
+            a = A.new
+            60.times { r << probe(a) << teq(a) }
+            vals = [B.new, C.new, 7, 2**70, nil, :s, 1.5, "s", a, true]
+            200.times { |i| v = vals[i % vals.size]; r << probe(v)[0] << teq(v) }
+            60.times { r << probe(a) << teq(a) }
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// Every representation a monomorphic site can be compiled for: the
+/// fixnum and flonum tags, a heap Float, a Bignum (profiled under its
+/// own tag, never guarded as `Integer`), `nil`, the booleans (one
+/// inline-cache class for two classes), a Symbol and a heap object.
+#[test]
+fn teq_class_monomorphic_site_per_representation() {
+    run_test_with_prelude(
+        r#"
+            r = []
+            [1, 1.5, 1.0e300, 2**70, nil, true, false, :sym, "str", [1], Sub.new].each_with_index do |v, i|
+              40.times { r << [i, send("probe#{i}", v)] }
+            end
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            class Sub < String; end
+            11.times do |i|
+              eval <<~RUBY
+                def probe#{i}(v)
+                  [Integer === v, Float === v, Numeric === v, Comparable === v, NilClass === v,
+                   TrueClass === v, FalseClass === v, Symbol === v, String === v, Sub === v,
+                   Array === v, Object === v,
+                   (case v
+                    when Integer then 1
+                    when Float then 2
+                    when NilClass then 3
+                    when TrueClass, FalseClass then 4
+                    when Symbol then 5
+                    when Sub then 6
+                    when String then 7
+                    else 8
+                    end)]
+                end
+              RUBY
+            end
+        "#,
+    );
+}
+
+/// The folded answer is an assumption about the class's ancestors: a
+/// module included or prepended after the site compiled, into the
+/// subject's class or a superclass of it, must change the answer (the
+/// class version moves, and the salvage re-walks the recorded chains
+/// instead of re-stamping the unit).
+#[test]
+fn teq_class_fold_sees_later_include() {
+    run_test_once(
+        r#"
+            module Late; end
+            module Pre; end
+            class P; end
+            class Q < P; end
+            KQ = Q.new
+            def by_guard(v) = (case v when Late then 1 when Pre then 2 when P then 3 else 4 end)
+            def by_const = [Late === KQ, Pre === KQ, P === KQ]
+            def on_int(v) = (Late === v)
+            r = []
+            q = Q.new
+            60.times { r << by_guard(q) << by_const << on_int(5) }
+            class P; include Late; end
+            r << by_guard(q) << by_const << on_int(5)
+            class Q; prepend Pre; end
+            r << by_guard(q) << by_const
+            class Integer; include Late; end
+            r << on_int(5) << on_int(2**70)
+            60.times { r << by_guard(q) << by_const << on_int(5) }
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// An object given a singleton class after the site compiled for its
+/// class is no longer of that class to the guard: `extend` and a
+/// singleton `include` must be seen, for a subject that is an argument
+/// and for one that is a constant.
+#[test]
+fn teq_class_fold_sees_later_singleton_class() {
+    run_test_once(
+        r#"
+            module Ext; end
+            class K; end
+            KO = K.new
+            def by_guard(v) = (case v when Ext then 1 when K then 2 else 3 end)
+            def by_const = (case KO when Ext then 1 when K then 2 else 3 end)
+            r = []
+            o = K.new
+            60.times { r << by_guard(o) << by_const }
+            o.extend(Ext)
+            KO.extend(Ext)
+            r << by_guard(o) << by_const << by_guard(K.new)
+            60.times { r << by_guard(o) << by_const << by_guard(K.new) }
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// The fold is still the builtin `Module#===`: a singleton `def self.===`
+/// or a redefined `Module#===` after a monomorphic site compiled must be
+/// called.
+#[test]
+fn teq_class_fold_redefinition() {
+    run_test_once(
+        r#"
+            class K; end
+            class L; end
+            def probe(v) = (case v when K then 1 when L then 2 else 3 end)
+            r = []
+            k = K.new
+            60.times { r << probe(k) }
+            class K; def self.===(v) = false; end
+            r << probe(k)
+            60.times { r << probe(k) }
+            class Module
+              alias_method :__orig_teq, :===
+              def ===(v) = self == L ? true : __orig_teq(v)
+            end
+            r << probe(k)
+            60.times { r << probe(k) }
+            class Module
+              alias_method :===, :__orig_teq
+            end
+            r << probe(k)
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// The same in a loop compiled on its own (no method entry): the
+/// subject is one class while the loop compiles and others later.
+#[test]
+fn teq_class_fold_in_a_loop() {
+    run_test(
+        r#"
+            class A; end
+            class B < A; end
+            vals = Array.new(400) { A.new } + [B.new, 1, nil, "s", :s, 2.5] * 20
+            n = 0
+            i = 0
+            while i < vals.size
+              v = vals[i]
+              n += case v
+                   when B then 1
+                   when A then 10
+                   when Integer then 100
+                   when String, Symbol then 1000
+                   when nil then 10000
+                   else 100000
+                   end
+              i += 1
+            end
+            n
+            "#,
+    );
+}
+
+/// `nil === x`, `true === x`, `false === x` and `obj === x` for an
+/// object whose `==` is identity are a compare of the two words (#2630):
+/// every kind of argument, at sites that see one class and several, as a
+/// value and as the test of a `case`.
+#[test]
+fn teq_identity_receivers_inline() {
+    run_test_with_prelude(
+        r#"
+            r = []
+            vals = [nil, true, false, 1, 2**70, 1.5, :s, "s", [nil], KO, Plain.new]
+            vals.each { |v| 30.times { r << on_nil(v) << on_true(v) << on_false(v) << on_obj(v) << pick(v) } }
+            30.times { r << mono_nil(nil) << mono_int(7) << mono_bool(true) << mono_bool(false) << after_class("s") << after_class(nil) }
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            class Plain; end
+            KO = Plain.new
+            def on_nil(v) = (nil === v)
+            def on_true(v) = (true === v)
+            def on_false(v) = (false === v)
+            def on_obj(v) = (KO === v)
+            def pick(v)
+              case v
+              when nil then :nil
+              when true then :true
+              when false then :false
+              when KO then :ko
+              when Integer then :int
+              else :other
+              end
+            end
+            def mono_nil(v) = [nil === v, (case v when nil then 1 else 2 end)]
+            def mono_int(v) = [nil === v, true === v, (case v when nil then 1 when false then 2 else 3 end)]
+            def mono_bool(v) = [true === v, false === v, nil === v, (case v when true then 1 when false then 2 else 3 end)]
+            def after_class(v) = (case v when String then 1 when nil then 2 when true then 3 else 4 end)
+        "#,
+    );
+}
+
+/// The inline `===` of `nil` / `true` / `false` is `rb_equal`: it stands
+/// on the receiver's `==`, so a `==` or a `===` defined on the class
+/// after a site compiled must be called, and removing it again restores
+/// the builtin answer.
+#[test]
+fn teq_identity_receivers_redefined() {
+    run_test_once(
+        r#"
+            class Plain; end
+            KO = Plain.new
+            def on_nil(v) = (case v when nil then 1 else 2 end)
+            def on_true(v) = (true === v)
+            def on_obj(v) = (KO === v)
+            r = []
+            60.times { r << on_nil(5) << on_true(5) << on_obj(5) }
+            class NilClass; def ==(o) = o == 5; end
+            r << on_nil(5) << on_nil(6) << on_nil(nil)
+            class NilClass; remove_method :==; end
+            r << on_nil(5) << on_nil(nil)
+            class TrueClass; def ===(o) = o == 5; end
+            r << on_true(5) << on_true(true)
+            class TrueClass; remove_method :===; end
+            r << on_true(5) << on_true(true)
+            class Plain; def ==(o) = o == 5; end
+            r << on_obj(5) << on_obj(6) << on_obj(KO)
+            60.times { r << on_nil(5) << on_true(5) << on_obj(5) << on_obj(6) }
+            r.tally.sort_by { |k, _| k.to_s }
+            "#,
+    );
+}
+
+/// The shapes the inline `===` of an identity receiver leaves to the
+/// call, and the tests whose answer nobody reads: receivers of several
+/// classes behind one membership guard, a splat argument, a block, and
+/// `===` as a statement (a folded answer and an emitted compare alike).
+#[test]
+fn teq_identity_receivers_other_shapes() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            90.times do |i|
+              a = OBJS[i % 3]
+              out << poly(a, a) << poly(a, OBJS[0]) << poly(a, i)
+              out << poly_send(a, a) << poly_send(a, OBJS[1]) << poly_send(a, nil)
+              out << splat([nil]) << splat([i]) << blk(nil) << blk(i)
+              out << unused(i) << unused_poly(i.odd? ? i : nil)
+            end
+            out.tally.sort_by { |k, _| k.to_s }
+            "#,
+        r#"
+            class P1; end
+            class P2; end
+            class P3; end
+            OBJS = [P1.new, P2.new, P3.new]
+            def poly(a, b) = (a === b)
+            def poly_send(a, b) = a.===(b)
+            def splat(a) = nil.===(*a)
+            def blk(v) = nil.===(v) { 1 }
+            def unused(v)
+              nil.===(1)
+              nil.===(nil)
+              nil.===(v)
+              nil === 1
+              nil === v
+              true === v
+              Integer === 1
+              String === v
+              Comparable === v
+              v.class
+            end
+            def unused_poly(v)
+              nil === v
+              Integer === v
+              v.class
+            end
+        "#,
+    );
+}
+
 /// Redefining `Module#===` itself (globally) must route every class
 /// receiver back through the method, including sites already compiled
 /// with the inline.

@@ -28,7 +28,9 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(SET_CLASS, "clear", clear, 0);
     globals.define_builtin(SET_CLASS, builtin_sig("delete", DELETE_SIG));
     globals.define_builtin(SET_CLASS, builtin_sig("delete?", DELETE_Q_SIG));
-    globals.define_builtin_func(SET_CLASS, "each", each, 0);
+    // `each` is Ruby (builtins/set.rb), so that a call site can inline
+    // both the method and its block; these are the parts it cannot express.
+    super::hash::init_set_walk(globals);
     globals.define_builtin_func(SET_CLASS, "to_a", to_a, 0);
     // One FuncId, so that `Set#to_s` and `Set#inspect` compare equal as
     // Method objects.
@@ -553,31 +555,6 @@ fn delete_q(
     } else {
         Ok(Value::nil())
     }
-}
-
-///
-/// ### Set#each
-///
-/// - each {|o| ... } -> self
-/// - each -> Enumerator
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Set/i/each.html]
-#[monoruby_builtin]
-fn each(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
-    let bh = match lfp.block() {
-        None => {
-            let id = IdentId::EACH;
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
-        }
-        Some(block) => block,
-    };
-    let self_val = lfp.self_val();
-    let data = vm.get_block_data(globals, bh)?;
-    set_walk(vm, globals, self_val, |vm, globals, val| {
-        vm.invoke_block(globals, &data, &[val])?;
-        Ok(())
-    })?;
-    Ok(lfp.self_val())
 }
 
 ///
