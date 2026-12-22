@@ -1494,6 +1494,152 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// `recv <=> arg` at a call site that resolved to the builtin
+    /// `Integer#<=>` / `Float#<=>` (*func_id*, generator *f*) and whose
+    /// argument class the abstract state does not know:
+    ///
+    /// ```text
+    ///         <f, for an argument of the receiver's class>
+    ///                                   its guards -> slow
+    ///         br merge
+    ///   slow: <the ordinary call of the builtin>
+    ///   merge:
+    /// ```
+    ///
+    /// A method call, unlike an operator instruction, records no argument
+    /// class in the VM, so there is no profile to read the class off and no
+    /// way to learn it by deopting: the body compiled after the side exit
+    /// would know exactly as little. The site therefore speculates —
+    /// numbers are mostly compared with numbers of their own kind — and a
+    /// miss (a Float against an Integer receiver, a Bignum, an operand
+    /// beyond the exact f64 range, anything that is not a number) makes
+    /// the call the site would have made without the generator, instead of
+    /// leaving compiled code. A miss so costs what it cost before, plus the
+    /// failed check.
+    ///
+    /// The caller has emitted the class-version and receiver guards, which
+    /// stand before the split, so the receiver in the residual arm is still
+    /// of the class that resolved to the builtin.
+    ///
+    /// In a frameless body the call would be the end of the attempt (it
+    /// has an error exit, and the callee is no leaf: `coerce`). The
+    /// residual arm is the pure helper there (`op::cmp_values_pure`,
+    /// `Self::wants_pure_helper`): it answers every pair of numbers and
+    /// deopts on an argument that is none, which stamps the site, so a
+    /// site that keeps comparing with `nil` gets the call — and its frame —
+    /// from the recompile on.
+    ///
+    /// Returns `false` (leaving *state* and *ir* untouched) when the site
+    /// does not qualify, so the caller emits the ordinary call.
+    ///
+    pub(super) fn cmp3_dispatch(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        f: &crate::globals::InlineGenBinary,
+        callid: CallSiteId,
+        func_id: FuncId,
+        recv_class: CachedClass,
+    ) -> bool {
+        let callsite = &self.store[callid];
+        if callsite.name != Some(IdentId::_CMP)
+            || !callsite.is_simple()
+            || callsite.pos_num != 1
+            || callsite.block_fid.is_some()
+            // The arm's exits are redirected to the residual arm, and one
+            // redirection is all `AsmIr` holds.
+            || ir.deopts_redirected()
+        {
+            return false;
+        }
+        if recv_class != CachedClass::INTEGER && recv_class != CachedClass::FLOAT {
+            return false;
+        }
+        let CallSiteInfo {
+            recv, args, dst, ..
+        } = *callsite;
+        let is_func_call = callsite.is_func_call();
+
+        let state_save = state.clone();
+        let ir_save = ir.save();
+        let (entry, merge) = self.declare_merge(state, ir, &[recv, args], dst);
+        let slow = self.label();
+
+        // ---- the speculated arm. Everything it would side-exit on is a
+        // case the residual arm answers from the same operands (the entry
+        // state has them at their stack homes, and the generator emits
+        // nothing observable before its checks).
+        let mut fast = entry.clone();
+        ir.redirect_deopts(slow);
+        let outcome =
+            self.inline_asm_binary(&mut fast, ir, f, callid, recv_class, Some(recv_class));
+        ir.end_deopt_redirect();
+        if !matches!(outcome, BinaryInlineOutcome::Done) {
+            ir.restore(ir_save);
+            *state = state_save;
+            return false;
+        }
+        self.end_arm(fast, ir, &merge, true);
+
+        // ---- residual arm: every other argument.
+        ir.push(AsmInst::Label(slow));
+        let mut rest = entry.clone();
+        if self.wants_pure_helper(&rest) {
+            ir.generic_binop(
+                &rest,
+                recv,
+                args,
+                crate::executor::op::cmp_values_pure,
+                is_func_call,
+            );
+            self.pure_helper_exit(&rest, ir);
+            rest.def_rax2acc(ir, dst);
+        } else {
+            self.builtin_call(&mut rest, ir, callid, func_id, recv_class);
+        }
+        self.end_arm(rest, ir, &merge, false);
+
+        self.bind_merge(state, ir, merge);
+        true
+    }
+
+    ///
+    /// `lhs <=> rhs` for the inline generator of `String#<=>`, whose
+    /// receiver is exactly a `String`: a call of `op::string_cmp_values`,
+    /// which compares a String argument without the callee frame an
+    /// ordinary call builds and calls the method for any other argument.
+    ///
+    /// A generator runs behind its call site's class-version and receiver
+    /// guards, so none is emitted here; what the helper may have run is
+    /// accounted for as after any call.
+    ///
+    pub(crate) fn string_cmp3(
+        &self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        dst: Option<SlotId>,
+        lhs: SlotId,
+        rhs: SlotId,
+        is_func_call: bool,
+    ) {
+        state.write_back_slots(ir, &[lhs, rhs]);
+        let error = ir.new_error(state);
+        ir.generic_binop(
+            state,
+            lhs,
+            rhs,
+            crate::executor::op::string_cmp_values,
+            is_func_call,
+        );
+        ir.handle_error(error);
+        state.unset_class_version_guard();
+        state.unset_const_version_guard();
+        state.unset_side_effect_guard();
+        state.def_rax2acc(ir, dst);
+        self.check_bop_after_helper(state, ir);
+    }
+
+    ///
     /// Emit the class-independent C implementation of *binop*: no
     /// receiver-class guard, so the site never side-exits on receiver class
     /// variance (the rubykon `== nil` vs `== Symbol` pattern). The

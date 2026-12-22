@@ -189,6 +189,53 @@ class Array
     self
   end
 
+  # `max_by` / `min_by` with a block and no count: Enumerable's in CRuby
+  # (`max_by_i` / `min_by_i` under `each`), a loop over the storage here,
+  # so that the JIT compiles the block and the `<=>` of its values into
+  # it. The first element's value is the first extreme, and a later
+  # element replaces it only when its value is strictly greater (less),
+  # so the first of several equals wins. Everything else (no block, a
+  # count, a subclass with its own `each`: #2219) is Enumerable's method.
+  def max_by(n = nil)
+    return super unless block_given? && n.nil? && __each_basic?
+    return nil if __size == 0
+    elem = __aref(0)
+    key = yield(elem)
+    i = 1
+    while i < __size
+      x = __aref(i)
+      k = yield(x)
+      c = k <=> key
+      c = __cmpint(c, k, key) unless c.is_a?(::Integer)
+      if c > 0
+        elem = x
+        key = k
+      end
+      i += 1
+    end
+    elem
+  end
+
+  def min_by(n = nil)
+    return super unless block_given? && n.nil? && __each_basic?
+    return nil if __size == 0
+    elem = __aref(0)
+    key = yield(elem)
+    i = 1
+    while i < __size
+      x = __aref(i)
+      k = yield(x)
+      c = k <=> key
+      c = __cmpint(c, k, key) unless c.is_a?(::Integer)
+      if c < 0
+        elem = x
+        key = k
+      end
+      i += 1
+    end
+    elem
+  end
+
   def map!
     return self.to_enum(__frame_this_func) { __size } unless block_given?
     raise FrozenError, "can't modify frozen #{self.class}: #{self.inspect}" if frozen?
@@ -264,12 +311,14 @@ class Array
           low = mid + 1
         end
       when :find_exact
+        # A negative answer says the wanted element is smaller than
+        # this one (`{ |x| target <=> x }`): search the left half.
         if res.nil?
           low = mid + 1
         elsif res < 0
-          low = mid + 1
-        elsif res > 0
           high = mid
+        elsif res > 0
+          low = mid + 1
         else
           return val
         end
@@ -964,12 +1013,14 @@ class Array
           low = mid + 1
         end
       when :find_exact
+        # A negative answer says the wanted element is smaller than
+        # this one (`{ |x| target <=> x }`): search the left half.
         if res.nil?
           low = mid + 1
         elsif res < 0
-          low = mid + 1
-        elsif res > 0
           high = mid
+        elsif res > 0
+          low = mid + 1
         else
           return mid
         end

@@ -809,6 +809,13 @@ pub(in crate::codegen) enum LInst {
         rhs: FPReg,
         base: usize,
     },
+    /// `lhs <=> rhs` on two doubles: the Fixnum `-1`, `0` or `1` in the
+    /// accumulator, `nil` when the two are unordered (either is NaN).
+    FloatCmp3 {
+        lhs: FPReg,
+        rhs: FPReg,
+        base: usize,
+    },
     /// [`Self::FloatCmp`] against the constant `rhs`.
     FloatCmpImm {
         kind: CmpKind,
