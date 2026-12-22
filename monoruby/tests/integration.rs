@@ -96,6 +96,7 @@ mod encode_cjk_sweep;
 mod encode_cp5022x;
 mod encode_first_failure;
 mod encode_kddi_ibm037;
+mod encode_same_encoding;
 mod encode_xml_invalid;
 mod encoding_locale;
 mod ensure_end_deferral_gate;
