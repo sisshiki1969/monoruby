@@ -104,6 +104,7 @@ mod enumerable_generic_each;
 mod erb_escape;
 mod env_grep_gvar_format_file_stat;
 mod eq_funcall;
+mod eq_polymorphic_site;
 mod eq_search;
 mod equal_identity;
 mod errinfo_inline_load;

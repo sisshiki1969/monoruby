@@ -203,6 +203,41 @@ dispatch を作らず、生成器を直接使う。インラインの形は fixn
 作らない）。String の引数はその場で比較し、それ以外の引数にはメソッドを
 呼び出す。
 
+### 6.2 `==` / `!=` — 同一性で比べるクラスのアーム
+
+`==` を定義していないクラス（解決先が `BasicObject#==`）のインスタンスは、
+両辺のビットを比べれば答えが出る。レシーバが複数クラスの `==` / `!=`
+サイトでは、PMC が観測したクラスのうちこれに当たるものを集め
+（`identity_cmp_classes`）、クラス集合の分岐とレジスタ比較のアームを
+generic な残余の手前に置く（`emit_identity_cmp_arm`、#2652）。
+
+```text
+        br_class_not_in rdi, {C0, C1, ..} -> slow
+        cmp rdi, rsi
+        br merge
+  slow: <generic ヘルパー>                 どのオペランドでも正しい
+  merge:
+```
+
+- 対象はヒープ上のクラスだけ。即値（Integer、nil、true / false、Symbol）は
+  残余の先頭にあるインライン比較（`opt_eq_cmp`）が答えるので、アームに
+  入れても分岐が増えるだけになる（Symbol を入れた試作は rubykon で +0.2%）。
+- 前提は「このクラスの `==` は `BasicObject#==` で、サイトから呼べる」。
+  `!=` のサイトでは「`!=` は `BasicObject#!=` で、refinement なしの `==` は
+  `BasicObject#==`」。クラスバージョンのガードの下に置き、解決先と可視性を
+  `inline_method_cache` に記録する。後からの `def ==` や `private :==` は
+  salvage の再確認で不一致になり、再コンパイルされる。
+- 数値のインラインアームを持つサイト（`binary_dispatch`）では nil アームの
+  後ろに入り、持たないサイトでは単独の dispatch
+  （`binary_identity_dispatch`）になる。条件分岐に融合した比較
+  （`if a == b`）でも使い、そのときは答えをフラグに残してアームごとに
+  分岐する。
+- 残余のヘルパー（`eq_values_vis` / `eq_values_pure`）も、数値・String・即値
+  以外のレシーバについてはメソッドキャッシュを引かず、クラスごとのメモ
+  （`Store::funcall_eq_entry`）から `==` を取り、`BasicObject#==` なら呼ばずに
+  比べる（`Executor::plain_eq`）。PMC に入りきらなかったクラスと
+  インタプリタ実行はこちらを通る。
+
 ## 7. PMC の記録と profile ダンプ
 
 - **格納**: `CallSiteInfo::pmc: PolyCache`（`globals/store/sites.rs`）。最大

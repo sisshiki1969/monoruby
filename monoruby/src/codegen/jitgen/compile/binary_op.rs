@@ -743,10 +743,22 @@ impl<'a> JitContext<'a> {
             self.record_bop_dep(CachedClass::NIL, op);
         }
 
-        // ---- residual arm: every other operand pair, through the generic
-        // helper.
+        // ---- identity arm: the receivers whose `==` is `BasicObject#==`,
+        // in front of the helper (see `identity_cmp_classes`).
         ir.push(AsmInst::Label(slow));
         let mut rest = entry.clone();
+        if let Some(kind) = binop.cmp_kind() {
+            let identity = self.identity_cmp_classes(kind, callid);
+            if !identity.is_empty() {
+                let miss = self.label();
+                self.guard_class_version(&mut rest, ir, true);
+                self.emit_identity_cmp_arm(&rest, ir, &merge, kind, identity, dst, lhs, rhs, miss);
+                ir.push(AsmInst::Label(miss));
+            }
+        }
+
+        // ---- residual arm: every other operand pair, through the generic
+        // helper.
         self.emit_generic_binary(
             &mut rest,
             ir,
@@ -761,6 +773,205 @@ impl<'a> JitContext<'a> {
 
         self.bind_merge(state, ir, merge);
         Ok(true)
+    }
+
+    ///
+    /// The receiver classes the VM saw at this `==` / `!=` site (*kind*)
+    /// for which the operator is the identity test and nothing else:
+    /// `==` resolves to `BasicObject#==` — and, for `!=`, `!=` to
+    /// `BasicObject#!=`, which asks `==` as C does, with no refinement —
+    /// through a method the site may call. Each with the visibility the
+    /// operator's method has, for the record.
+    ///
+    /// Such a site is answered by comparing the two operands' bits; it
+    /// used to run the generic helper, which finds that out with a method
+    /// lookup on every execution (#2652). Empty for any other operator.
+    ///
+    /// Heap classes only. The immediates are what `opt_eq_cmp` decides
+    /// inline in front of the helper anyway, and a Float or a Bignum is a
+    /// representation no class branch tests.
+    ///
+    fn identity_cmp_classes(
+        &self,
+        kind: CmpKind,
+        callid: CallSiteId,
+    ) -> Vec<(CachedClass, Visibility)> {
+        if !matches!(kind, CmpKind::Eq | CmpKind::Ne) {
+            return vec![];
+        }
+        let (Some(identity), Some(default_neq)) =
+            (self.store.identity_eq_fid(), self.store.default_neq())
+        else {
+            return vec![];
+        };
+        let is_func_call = self.store[callid].is_func_call();
+        let mut classes: Vec<(CachedClass, Visibility)> = vec![];
+        for entry in self.store[callid].pmc.entries() {
+            let class = entry.recv;
+            if OPT_EQ_IMMEDIATE_CLASSES.iter().any(|c| class.is(*c))
+                || class == CachedClass::FLOAT
+                // A synthetic tag (`BOOL_CLASS`, `BIGNUM_CLASS`).
+                || self.store[class.id()].try_get_module().is_none()
+                || classes.iter().any(|(c, _)| *c == class)
+            {
+                continue;
+            }
+            let resolved = if kind == CmpKind::Eq {
+                self.jit_check_method(class, IdentId::_EQ)
+                    .filter(|(fid, _)| *fid == identity)
+            } else {
+                self.jit_check_method(class, IdentId::_NEQ)
+                    .filter(|(fid, _)| *fid == default_neq)
+                    .filter(|_| self.funcall_eq_fid(class) == Some(identity))
+            };
+            if let Some((_, visibility)) = resolved
+                && (is_func_call || visibility == Visibility::Public)
+            {
+                classes.push((class, visibility));
+            }
+        }
+        classes
+    }
+
+    /// `class#==` as `BasicObject#!=` finds it: with no refinement.
+    fn funcall_eq_fid(&self, class: CachedClass) -> Option<FuncId> {
+        self.store
+            .lookup_method(
+                class.id(),
+                IdentId::_EQ,
+                RefinementSetId::EMPTY,
+                self.class_version(),
+            )?
+            .func_id()
+    }
+
+    ///
+    /// The arm of [`identity_cmp_classes`](Self::identity_cmp_classes): a
+    /// receiver of one of *classes* is compared with the argument bit for
+    /// bit, any other goes to *miss*.
+    ///
+    /// *base* is the state at the dispatch's entry with the class version
+    /// guarded — the arm rests on the resolutions recorded here, which the
+    /// class-version salvage re-asks (visibility included: `private :==`
+    /// changes no resolution and makes the call an error).
+    ///
+    #[allow(clippy::too_many_arguments)]
+    fn emit_identity_cmp_arm(
+        &mut self,
+        base: &AbstractState,
+        ir: &mut AsmIr,
+        merge: &super::dispatch::DispatchMerge,
+        kind: CmpKind,
+        classes: Vec<(CachedClass, Visibility)>,
+        dst: Option<SlotId>,
+        lhs: SlotId,
+        rhs: SlotId,
+        miss: JitLabel,
+    ) {
+        debug_assert!(base.class_version_guard());
+        let identity = self.store.identity_eq_fid();
+        let (name, func_id) = if kind == CmpKind::Eq {
+            (IdentId::_EQ, identity)
+        } else {
+            (IdentId::_NEQ, self.store.default_neq())
+        };
+        for &(class, visibility) in &classes {
+            self.deps.inline_method_cache.push(InlineCacheEntry {
+                recv_class: class,
+                name: Some(name),
+                refinements: self.refinements(),
+                func_id,
+                super_of: None,
+                visibility: Some(visibility),
+            });
+            if kind == CmpKind::Ne {
+                self.assume_funcall_resolution(class, IdentId::_EQ, identity);
+            }
+        }
+        let classes: Box<[CachedClass]> = classes.into_iter().map(|(class, _)| class).collect();
+        let mut arm = base.clone();
+        arm.load(ir, lhs, GP::Rdi);
+        ir.push(AsmInst::BrClassNotIn(GP::Rdi, classes, miss));
+        arm.load(ir, rhs, GP::Rsi);
+        if let Some(slot) = self.wants_cond_flags(dst) {
+            // Only the branch that follows reads the answer: it is left
+            // in the flags (a raw `cmp`, which is the question here).
+            ir.cmp_flags(GP::Rdi, GP::Rsi);
+            arm.def_C(slot, Value::nil());
+            self.set_cond_flags(slot, CondFlags::Int(kind));
+        } else {
+            ir.push(AsmInst::IntegerCmpReg {
+                kind,
+                dst: None,
+                lhs: GP::Rdi,
+                rhs: GP::Rsi,
+            });
+            arm.def_rax2acc(ir, dst);
+        }
+        self.end_arm(arm, ir, merge, true);
+    }
+
+    ///
+    /// Answer a polymorphic `==` / `!=` site with no inline arm whose
+    /// receivers include classes that compare by identity
+    /// ([`identity_cmp_classes`](Self::identity_cmp_classes)):
+    ///
+    /// ```text
+    ///         br_class_not_in rdi, {C0, C1, ..} -> slow
+    ///         cmp rdi, rsi
+    ///         br merge
+    ///   slow: <generic helper>               (correct for *any* operand pair)
+    ///   merge:
+    /// ```
+    ///
+    /// Returns `false` (leaving *state* and *ir* untouched) when the site
+    /// does not qualify.
+    ///
+    #[allow(clippy::too_many_arguments)]
+    fn binary_identity_dispatch(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        binop: BinaryOp,
+        dst: Option<SlotId>,
+        lhs: SlotId,
+        rhs: SlotId,
+        case_semantics: bool,
+        bc_pos: BcIndex,
+    ) -> bool {
+        let Some(kind) = binop.cmp_kind() else {
+            return false;
+        };
+        let Some(callid) = self.store.get_callsite_id(self.iseq_id(), bc_pos) else {
+            return false;
+        };
+        let classes = self.identity_cmp_classes(kind, callid);
+        if classes.is_empty() {
+            return false;
+        }
+        let is_func_call = self.store[callid].is_func_call();
+
+        let (entry, merge) = self.declare_merge(state, ir, &[lhs, rhs], dst);
+        let slow = self.label();
+        let mut rest = entry;
+        self.guard_class_version(&mut rest, ir, true);
+        self.emit_identity_cmp_arm(&rest, ir, &merge, kind, classes, dst, lhs, rhs, slow);
+
+        ir.push(AsmInst::Label(slow));
+        self.emit_generic_binary(
+            &mut rest,
+            ir,
+            binop,
+            dst,
+            lhs,
+            rhs,
+            case_semantics,
+            is_func_call,
+        );
+        self.end_arm(rest, ir, &merge, false);
+
+        self.bind_merge(state, ir, merge);
+        true
     }
 
     ///
@@ -1332,6 +1543,12 @@ impl<'a> JitContext<'a> {
             if !fused
                 && self.binary_recv_dispatch(state, ir, binop, dst, lhs, rhs, case_semantics, bc_pos)?
             {
+                return Ok(BinaryLowering::Emitted);
+            }
+            // Several receiver classes, some of which compare by identity
+            // (`==` / `!=` only, so the fused form is the same question:
+            // its funcall semantics are `===`'s).
+            if self.binary_identity_dispatch(state, ir, binop, dst, lhs, rhs, case_semantics, bc_pos) {
                 return Ok(BinaryLowering::Emitted);
             }
             // Any C-ABI call flushes at its `get_using_fpr` chokepoint; the
