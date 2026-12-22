@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-97039888.js";
+            window.path_to_searchindex_js = "searchindex-5ec9089f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -5946,10 +5946,11 @@ struct Metadata {          // rvalue.rs
 <tr><td>2</td><td><code>0b0000_0100</code></td><td>CHILLED(<code>Symbol#to_s</code> 由来の準 frozen 文字列)</td></tr>
 <tr><td>3</td><td><code>0b0000_1000</code></td><td><strong>OLD</strong>(old 世代へ昇格済み)</td></tr>
 <tr><td>4</td><td><code>0b0001_0000</code></td><td>WB_UNPROTECTED(shady 用に予約。現状<strong>未使用</strong> — §7.3)</td></tr>
-<tr><td>5</td><td><code>0b0010_0000</code></td><td>空き(旧 REMEMBERED。「remembered set 登録済み」は専用ビットではなく <strong><code>OLD ∧ ¬WB_ARMED</code> で導出</strong>する)</td></tr>
+<tr><td>5</td><td><code>0b0010_0000</code></td><td>FSTR(fstring 表に登録された String。旧 REMEMBERED で、「remembered set 登録済み」は専用ビットではなく <strong><code>OLD ∧ ¬WB_ARMED</code> で導出</strong>する)</td></tr>
 <tr><td>6</td><td><code>0b0100_0000</code></td><td><strong>WB_ARMED</strong>(old かつ未 remembered = 書き込みバリアの slow path 対象)</td></tr>
 <tr><td>7</td><td><code>0b1000_0000</code></td><td>CHILLED_LITERAL(リテラル由来の chilled 文字列;警告文言の出し分け用)</td></tr>
-<tr><td>8..15</td><td>上位バイト</td><td><strong>age</strong>(生存回数;<code>RGENGC_OLD_AGE</code> で昇格。上位バイトは age 専用 — 下位バイトのフラグはここに置かないこと)</td></tr>
+<tr><td>8..14</td><td><code>0x7f00</code></td><td><strong>age</strong>(生存回数;<code>RGENGC_OLD_AGE</code> で昇格、<code>AGE_MAX</code> = 127 で飽和。<code>set_age</code> がまとめて書き換えるので、下位バイトのフラグはここに置かないこと)</td></tr>
+<tr><td>15</td><td><code>0x8000</code></td><td>FINALIZER(<code>ObjectSpace.define_finalizer</code> の表 <code>globals::FinalizerTable</code> にエントリがある。CRuby の <code>FL_FINALIZE</code> 相当。<code>dup</code> / <code>clone</code> はこのビットが立っているときだけ表を引く。<code>NEWBORN_FLAG_MASK</code> には含めず、コピーはビットなしで始まる)</td></tr>
 </tbody>
 </table>
 </div>
