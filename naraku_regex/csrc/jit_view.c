@@ -41,6 +41,10 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
     return "encoding";
   info->single_byte = (flags & NK_SCHEME_FLAG_FIXED_WIDTH) != 0;
   if (b->has_levels) return "levels";
+  if (b->num_atomics > NARAKU_REGEX_JIT_MAX_ATOMICS || b->num_looks > NARAKU_REGEX_JIT_MAX_LOOKS) return "op";
+  if (b->num_repeats > NARAKU_REGEX_JIT_MAX_REPEATS) return "op";
+  for (size_t k = 0; k < b->num_repeats; k++)
+    if (b->repeats[k].max != INK_REPEAT_INFINITE && b->repeats[k].max >= UINT32_MAX) return "op";
   info->num_captures = b->num_captures;
   info->fast_compile = b->fast_compile;
   size_t n = 0;
@@ -54,8 +58,43 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
       case INK_OP_BEGIN_STRING: case INK_OP_END_STRING: case INK_OP_END_STRING_LOOSE:
       case INK_OP_END_PREVIOUS_MATCH: case INK_OP_PEEK: case INK_OP_WORD_BOUNDARY: case INK_OP_NOT_WORD_BOUNDARY:
       case INK_OP_CAPTURE_BEGIN: case INK_OP_CAPTURE_END:
+      case INK_OP_ATOMIC_BEGIN: case INK_OP_ATOMIC_END: case INK_OP_LOOK_BEGIN: case INK_OP_LOOK_END:
+      case INK_OP_NEG_LOOK_BEGIN: case INK_OP_NEG_LOOK_END:
+      case INK_OP_SET_BACK: case INK_OP_ANY_BACK: case INK_OP_ANY_BUT_NEWLINE_BACK:
+      case INK_OP_CAPTURE_END_BACK: case INK_OP_BACK_REF: case INK_OP_JUMP_IF_SET:
+      case INK_OP_REPEAT_INIT: case INK_OP_REPEAT_RELUCTANT: case INK_OP_LOOP_ENTER:
         break;
-      case INK_OP_STR_FOLD: {
+      case INK_OP_REPEAT_GREEDY:
+        /* The body is found as the second instruction after. */
+        if (pc + UNITS[op] >= b->num_insns || ink_insn_op(&in[pc + UNITS[op]]) != INK_OP_LOOP_ENTER) return "op";
+        break;
+      case INK_OP_REPEAT_END: {
+        /* An iteration that ends where it began ends the repetition
+           only if the groups are as they were when it began (the VM
+           reads its trail back). The code takes that for granted, which
+           holds when no group is set in the body. */
+        if (!b->repeats[ink_insn_slot(&in[pc], INK_ARG_REPEAT_END_REPEAT)].checks_empty) break;
+        size_t head = ink_insn_slot(&in[pc], INK_ARG_REPEAT_END_HEAD);
+        if (head > pc) return "op";
+        for (size_t q = head; q < pc; q += UNITS[ink_insn_op(&in[q])]) {
+          uint32_t inner = ink_insn_op(&in[q]);
+          if (inner >= NUM_OPS || UNITS[inner] == 0) return "op";
+          if (inner == INK_OP_CAPTURE_BEGIN || inner == INK_OP_CAPTURE_END || inner == INK_OP_CAPTURE_END_BACK)
+            return "op";
+        }
+        break;
+      }
+      case INK_OP_STR_BACK: {
+        /* The VM checks that the string read backward begins at the
+           head of a character. The position is at the end of one, so
+           bytes equal to the literal are whole characters once its
+           first byte is not one that continues a character. */
+        uint32_t str = ink_insn_slot(&in[pc], INK_ARG_STR_BACK_STR);
+        const uint8_t* bytes = ink_str_bytes(b, str);
+        if (!info->single_byte && b->strs[str].len != 0 && (bytes[0] & 0xc0) == 0x80) return "op";
+        break;
+      }
+      case INK_OP_STR_FOLD: case INK_OP_STR_FOLD_BACK: {
         /* The code folds a byte < 0x80 by itself, to one code, and each
            code of the literal that a byte < 0x80 folds to is a letter's:
            its two cases and no other byte (naraku splits a literal at
@@ -126,6 +165,82 @@ const char* naraku_regex_jit_view(const nk_program_t* prog, naraku_regex_jit_inf
         o->op = NARAKU_JIT_STR;
         o->a = ink_insn_slot(x, INK_ARG_STR_STR);
         break;
+      case INK_OP_ATOMIC_BEGIN:
+        o->op = NARAKU_JIT_ATOMIC_BEGIN;
+        o->a = ink_insn_slot(x, INK_ARG_ATOMIC_BEGIN_ATOMIC);
+        break;
+      case INK_OP_ATOMIC_END:
+        o->op = NARAKU_JIT_ATOMIC_END;
+        o->a = ink_insn_slot(x, INK_ARG_ATOMIC_END_ATOMIC);
+        break;
+      case INK_OP_LOOK_BEGIN:
+        o->op = NARAKU_JIT_LOOK_BEGIN;
+        o->a = ink_insn_slot(x, INK_ARG_LOOK_BEGIN_LOOK);
+        break;
+      case INK_OP_LOOK_END:
+        o->op = NARAKU_JIT_LOOK_END;
+        o->a = ink_insn_slot(x, INK_ARG_LOOK_END_LOOK);
+        break;
+      case INK_OP_NEG_LOOK_BEGIN:
+        o->op = NARAKU_JIT_NEG_LOOK_BEGIN;
+        o->a = (uint32_t)index_of(index, ink_insn_slot(x, INK_ARG_NEG_LOOK_BEGIN_AFTER));
+        o->b = ink_insn_slot(x, INK_ARG_NEG_LOOK_BEGIN_LOOK);
+        break;
+      case INK_OP_NEG_LOOK_END:
+        o->op = NARAKU_JIT_NEG_LOOK_END;
+        o->a = ink_insn_slot(x, INK_ARG_NEG_LOOK_END_LOOK);
+        break;
+      case INK_OP_STR_BACK:
+        o->op = NARAKU_JIT_STR_BACK;
+        o->a = ink_insn_slot(x, INK_ARG_STR_BACK_STR);
+        break;
+      case INK_OP_SET_BACK:
+        o->op = NARAKU_JIT_SET_BACK;
+        o->a = ink_insn_slot(x, INK_ARG_SET_BACK_SET);
+        break;
+      case INK_OP_ANY_BACK: o->op = NARAKU_JIT_ANY_BACK; break;
+      case INK_OP_ANY_BUT_NEWLINE_BACK: o->op = NARAKU_JIT_ANY_BUT_NEWLINE_BACK; break;
+      case INK_OP_STR_FOLD_BACK:
+        o->op = NARAKU_JIT_STR_FOLD_BACK;
+        o->a = ink_insn_slot(x, INK_ARG_STR_FOLD_BACK_STR);
+        o->b = ink_insn_slot(x, INK_ARG_STR_FOLD_BACK_FOLD);
+        break;
+      case INK_OP_CAPTURE_END_BACK:
+        o->op = NARAKU_JIT_CAPTURE_END_BACK;
+        o->a = ink_insn_slot(x, INK_ARG_CAPTURE_END_BACK_GROUP);
+        break;
+      case INK_OP_BACK_REF:
+        o->op = NARAKU_JIT_BACK_REF;
+        o->a = ink_insn_slot(x, INK_ARG_BACK_REF_GROUPS);
+        break;
+      case INK_OP_JUMP_IF_SET:
+        o->op = NARAKU_JIT_JUMP_IF_SET;
+        o->a = ink_insn_slot(x, INK_ARG_JUMP_IF_SET_GROUP);
+        o->b = (uint32_t)index_of(index, ink_insn_slot(x, INK_ARG_JUMP_IF_SET_TARGET));
+        break;
+      case INK_OP_REPEAT_INIT:
+        o->op = NARAKU_JIT_REPEAT_INIT;
+        o->a = ink_insn_slot(x, INK_ARG_REPEAT_INIT_REPEAT);
+        break;
+      case INK_OP_REPEAT_GREEDY:
+        o->op = NARAKU_JIT_REPEAT_GREEDY;
+        o->a = ink_insn_slot(x, INK_ARG_REPEAT_GREEDY_REPEAT);
+        o->b = (uint32_t)index_of(index, b->repeats[o->a].exit);
+        break;
+      case INK_OP_REPEAT_RELUCTANT:
+        o->op = NARAKU_JIT_REPEAT_RELUCTANT;
+        o->a = ink_insn_slot(x, INK_ARG_REPEAT_RELUCTANT_REPEAT);
+        o->b = (uint32_t)index_of(index, b->repeats[o->a].exit);
+        break;
+      case INK_OP_LOOP_ENTER:
+        o->op = NARAKU_JIT_LOOP_ENTER;
+        o->a = ink_insn_slot(x, INK_ARG_LOOP_ENTER_REPEAT);
+        break;
+      case INK_OP_REPEAT_END:
+        o->op = NARAKU_JIT_REPEAT_END;
+        o->a = ink_insn_slot(x, INK_ARG_REPEAT_END_REPEAT);
+        o->b = (uint32_t)index_of(index, ink_insn_slot(x, INK_ARG_REPEAT_END_HEAD));
+        break;
       case INK_OP_STR_FOLD:
         o->op = NARAKU_JIT_STR_FOLD;
         o->a = ink_insn_slot(x, INK_ARG_STR_FOLD_STR);
@@ -174,6 +289,12 @@ void naraku_regex_jit_set(const nk_program_t* prog, uint32_t set, uint8_t out[12
   for (int c = 0; c < 128; c++) out[c] = (s->ascii[c >> 5] >> (c & 31)) & 1;
 }
 
+const uint32_t* naraku_regex_jit_set_ranges(const nk_program_t* prog, uint32_t set, size_t* len) {
+  const ink_code_set_t* s = &prog->body->sets[set];
+  *len = s->num_ranges;
+  return s->ranges;
+}
+
 bool naraku_regex_jit_set_high(const nk_program_t* prog, uint32_t set) {
   const ink_code_set_t* s = &prog->body->sets[set];
   /* The ranges are sorted `[first, last]` pairs. */
@@ -193,6 +314,19 @@ const uint32_t* naraku_regex_jit_fold_str(const nk_program_t* prog, uint32_t str
 void naraku_regex_jit_fold_ascii(const nk_program_t* prog, uint32_t fold, uint32_t out[128]) {
   const uint32_t* ascii = prog->body->folds[fold].ascii;
   for (int c = 0; c < 128; c++) out[c] = ascii[c];
+}
+
+const uint32_t* naraku_regex_jit_groups(const nk_program_t* prog, uint32_t groups, size_t* len) {
+  *len = prog->body->group_lists[groups].len;
+  return prog->body->group_lists[groups].nums;
+}
+
+void naraku_regex_jit_repeat(const nk_program_t* prog, uint32_t repeat, uint32_t* min, uint32_t* max,
+                             bool* checks_empty) {
+  const ink_repeat_t* rep = &prog->body->repeats[repeat];
+  *min = rep->min;
+  *max = rep->max == INK_REPEAT_INFINITE ? UINT32_MAX : (uint32_t)rep->max;
+  *checks_empty = rep->checks_empty;
 }
 
 const uint8_t* naraku_regex_jit_str(const nk_program_t* prog, uint32_t str, size_t* len) {

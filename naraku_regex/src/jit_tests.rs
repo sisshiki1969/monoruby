@@ -210,20 +210,80 @@ fn jit_bails_to_naraku() {
 #[test]
 fn jit_case_fold() {
     let subjects: Vec<&[u8]> = [
-        "", "y", "ye", "yes", "YES", "yEs", "yess", "ayes", "ye\n", "no", "on", "ON", "oN",
-        "true", "TRUE", "tru", "xyes", "k", "K", "\u{212a}", "s", "ss", "SS", "sS", "\u{df}",
-        "s\u{17f}", "\u{17f}\u{17f}", "stra\u{df}e", "STRASSE", "\u{fb01}", "fi", "FI", "f",
-        "\u{e9}", "\u{c9}", "e", "yes\u{e9}", "\u{e9}yes", "ye\u{e9}",
-        "x-1", "X-1", "x_1", "x-", "e_s", "E_S", "e-s", "ye!", "YE!", "ye?", "x-\u{e9}",
+        "",
+        "y",
+        "ye",
+        "yes",
+        "YES",
+        "yEs",
+        "yess",
+        "ayes",
+        "ye\n",
+        "no",
+        "on",
+        "ON",
+        "oN",
+        "true",
+        "TRUE",
+        "tru",
+        "xyes",
+        "k",
+        "K",
+        "\u{212a}",
+        "s",
+        "ss",
+        "SS",
+        "sS",
+        "\u{df}",
+        "s\u{17f}",
+        "\u{17f}\u{17f}",
+        "stra\u{df}e",
+        "STRASSE",
+        "\u{fb01}",
+        "fi",
+        "FI",
+        "f",
+        "\u{e9}",
+        "\u{c9}",
+        "e",
+        "yes\u{e9}",
+        "\u{e9}yes",
+        "ye\u{e9}",
+        "x-1",
+        "X-1",
+        "x_1",
+        "x-",
+        "e_s",
+        "E_S",
+        "e-s",
+        "ye!",
+        "YE!",
+        "ye?",
+        "x-\u{e9}",
     ]
     .iter()
     .map(|s| s.as_bytes())
     .collect();
     let long = "Yes no ".repeat(1000);
     for pattern in [
-        "(?i)yes", "(?i)^(yes|true|on)$", "(?i)k", "(?i)ss", "(?i)strasse", "(?i)fi", "(?i)é",
-        "(?i)\\Ayes\\z", "a(?i:b)c", "(?i)y.s", "(?i)(y)(e)(s)", "(?i)yes|no",
-        "(?i)x-1", "(?i)e_s", "(?i)ye!",
+        "(?i)yes",
+        "(?i)^(yes|true|on)$",
+        "(?i)k",
+        "(?i)ss",
+        "(?i)strasse",
+        "(?i)fi",
+        "(?i)é",
+        "(?i)\\Ayes\\z",
+        "a(?i:b)c",
+        "(?i)y.s",
+        "(?i)(y)(e)(s)",
+        "(?i)yes|no",
+        "(?i)x-1",
+        "(?i)e_s",
+        "(?i)ye!",
+        "(?i)(?<=ye)s",
+        "(?i)(?<=\u{e9})y",
+        "(?i)(?<=y\u{e9}s)x",
     ] {
         let regex = Regex::new(pattern).unwrap();
         for tier in 0..2 {
@@ -241,7 +301,13 @@ fn jit_case_fold() {
     let regex = Regex::new("(?i)^(yes|true|on)$").unwrap();
     let kelvin = Regex::new("(?i)k").unwrap();
     for _ in 0..5000 {
-        for (s, m) in [("YES", true), ("On", true), ("tRuE", true), ("no", false), ("yess", false)] {
+        for (s, m) in [
+            ("YES", true),
+            ("On", true),
+            ("tRuE", true),
+            ("no", false),
+            ("yess", false),
+        ] {
             assert_eq!(regex.is_match_from(s.as_bytes(), 0).unwrap(), m, "{s}");
         }
         assert!(kelvin.is_match_from("\u{212a}".as_bytes(), 0).unwrap());
@@ -279,8 +345,21 @@ fn jit_line_starts() {
     .collect();
     let upgrade = "a b c\n".repeat(1000);
     for pattern in [
-        "^", "^$", "^null$", "^null", "^#", "^\\s*$", "^key: (\\w+)", "^(\\w+): (.*)$", "(^a|b)",
-        "(?i)^NULL$", "^\\s*#.*$", "^.*x", "(?m)^.+$", "^(?:yes|true|on)$", "^\\z",
+        "^",
+        "^$",
+        "^null$",
+        "^null",
+        "^#",
+        "^\\s*$",
+        "^key: (\\w+)",
+        "^(\\w+): (.*)$",
+        "(^a|b)",
+        "(?i)^NULL$",
+        "^\\s*#.*$",
+        "^.*x",
+        "(?m)^.+$",
+        "^(?:yes|true|on)$",
+        "^\\z",
     ] {
         let regex = Regex::new(pattern).unwrap();
         for tier in 0..2 {
@@ -294,6 +373,736 @@ fn jit_line_starts() {
             assert!(n > 0, "{pattern:?}: no call answered");
         }
     }
+}
+
+/// Lookarounds and atomic groups: leaving one takes its choices off the
+/// stack but keeps the undo entries of the groups set in it, which a
+/// later failure still has to restore.
+#[test]
+fn jit_lookaround() {
+    let long = format!(
+        "{}a\r\nb\nc\rd foo=1, bar = 22;",
+        "line one\r\nline two\n".repeat(40)
+    );
+    let subjects: Vec<&[u8]> = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "aab",
+        "ba",
+        "a\nb",
+        "a\r\nb\rc\n",
+        "\r",
+        "\n",
+        "\r\n",
+        "foo bar",
+        "foobar",
+        "foo=1, bar = 22",
+        "12 a3 4b 567",
+        "x1y22z333",
+        "(1..10) ( a .. b )",
+        "aaa",
+        "aaab",
+        "abab",
+        "abcabc",
+        "caf\u{e9} 12",
+        "\u{e9}1 a\u{e9}",
+        "\u{65e5}\u{672c}a1",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|s| s.as_bytes())
+    .collect();
+    let upgrade = "a b c\n".repeat(1000);
+    let mut compiled = 0;
+    let patterns = [
+        // negative lookahead / lookbehind
+        "a(?!b)",
+        "(?!a)\\w",
+        "(?<!a)b",
+        "(?<!\\r)\\n|\\r(?!\\n)",
+        "(?<!\\d)\\d+(?!\\d)",
+        "\\b(?!foo)\\w+",
+        "(?<![a-z])\\d",
+        "(?<!.)a",
+        "(?m)(?<!.)a",
+        "(?!$)",
+        "(?<!^)b",
+        "(?<!ab)c",
+        "(?i)(?<!A)b",
+        // positive lookahead / lookbehind
+        "a(?=b)",
+        "(?=a)\\w+",
+        "(?<=a)b",
+        "(?<=\\d)[a-z]",
+        "\\w+(?==)",
+        "(?<=foo)bar",
+        "(?<=\\s)\\w+(?=\\s)",
+        "(?=(a+))a*b",
+        "(?=(a)|b)\\w",
+        // groups set in a lookaround, then a failure past it
+        "(?:(?=(a))a|(b))+c",
+        "(?:(?=(\\w)(\\w))\\w)+\\d",
+        "(?!(a)c)(a)(b)",
+        "(?:(?!(a)b)\\w)+",
+        "((?=(a))a|b)*\\z",
+        // nested, and in a loop
+        "(?:(?!b)(?=\\w)\\w)+",
+        "(?=a(?!b))\\w+",
+        "(?!(?=a)b)\\w",
+        "(?:a(?!a))*",
+        "(?<!(?<!x)a)b",
+        // atomic groups and possessive quantifiers
+        "(?>a+)b",
+        "(?>a+)ab",
+        "(?>a|ab)c",
+        "(?>(a+))b",
+        "(?>(a)|(ab))c",
+        "(?:(?>(\\w)\\w)|(\\w))+\\d",
+        "a++b",
+        "a*+a",
+        "\\w++\\d",
+        "(?>\\s*)(\\S+)",
+        "\\A\\(\\s*(?>(\\S+)\\s*\\.\\.)\\s*(\\S+)\\s*\\)\\z",
+        "(?>(?>a+)b|a)c",
+        "(?:(?>a)|b)+",
+        "(?>(?=a)a)b",
+    ];
+    for pattern in patterns {
+        let regex = Regex::new(pattern).unwrap_or_else(|e| panic!("{pattern:?}: {e:?}"));
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(upgrade.as_bytes(), 0, &mut Region::new());
+            }
+            match regex.matcher.jit_differential(&subjects) {
+                Ok(n) => {
+                    assert!(n > 0, "{pattern:?}: no call answered");
+                    compiled += 1;
+                }
+                Err("op") => eprintln!("not compiled (tier {tier}): {pattern:?}"),
+                Err(why) => panic!("{pattern:?}: {why}"),
+            }
+        }
+    }
+    eprintln!("{compiled} of {} compiled", 2 * patterns.len());
+    assert!(compiled >= 2 * patterns.len() - 8, "{compiled} compiled");
+}
+
+/// Random patterns with lookarounds and atomic groups among the groups.
+#[test]
+fn jit_lookaround_random() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    fn atom(rand: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+        const ATOMS: &[&str] = &[
+            "a", "b", "ab", ".", "[ab]", "[^a]", "\\w", "\\d", "\\s", "\\b", "^", "$", "x", "\\n",
+            "c",
+        ];
+        const OPEN: &[&str] = &[
+            "(", "(?:", "(?=", "(?!", "(?<=", "(?<!", "(?>", "(?!", "(?>",
+        ];
+        if depth < 3 && rand(3) == 0 {
+            let open = OPEN[rand(OPEN.len())];
+            // A lookbehind of one fixed length.
+            if open.starts_with("(?<") {
+                let inner = ["a", "b", "ab", "\\w", "\\d", "[ab]", "\\n", "."][rand(8)];
+                return format!("{open}{inner})");
+            }
+            let inner = seq(rand, depth + 1);
+            let alt = if rand(2) == 0 {
+                format!("|{}", seq(rand, depth + 1))
+            } else {
+                String::new()
+            };
+            format!("{open}{inner}{alt})")
+        } else {
+            ATOMS[rand(ATOMS.len())].to_string()
+        }
+    }
+    fn seq(rand: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+        let mut s = String::new();
+        for _ in 0..1 + rand(3) {
+            s.push_str(&atom(rand, depth));
+            s.push_str(["", "", "", "*", "+", "?", "*?", "+?"][rand(8)]);
+        }
+        s
+    }
+    let mut subjects = vec![];
+    for _ in 0..24 {
+        let n = rand(10);
+        let s: String = (0..n)
+            .map(|_| ['a', 'b', 'x', ' ', '\n', '1', 'c'][rand(7)])
+            .collect();
+        subjects.push(s);
+    }
+    subjects.push("a\u{e9} b".to_string());
+    let subjects: Vec<&[u8]> = subjects.iter().map(|s| s.as_bytes()).collect();
+    let long = "ab x\n".repeat(1200);
+    let (mut compiled, mut special) = (0, 0);
+    for _ in 0..4000 {
+        let mut pattern = seq(&mut rand, 0);
+        if rand(3) == 0 {
+            pattern = format!("{pattern}|{}", seq(&mut rand, 0));
+        }
+        let Ok(regex) = Regex::new(&pattern) else {
+            continue;
+        };
+        let has = pattern.contains("(?=")
+            || pattern.contains("(?!")
+            || pattern.contains("(?<")
+            || pattern.contains("(?>");
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(long.as_bytes(), 0, &mut Region::new());
+            }
+            if regex.matcher.jit_differential(&subjects).is_ok() {
+                compiled += 1;
+                special += has as usize;
+            }
+        }
+    }
+    eprintln!(
+        "{compiled} random programs compiled, {special} with a lookaround or an atomic group"
+    );
+    assert!(special > 600, "{special} compiled");
+}
+
+/// Counted repetitions, back references, conditions, and what a
+/// lookbehind reads under /i or sets.
+#[test]
+fn jit_repeat_back_ref() {
+    let long = format!("{}aa bb abab 2024-12-21 xyzzy", "ab 12 cd\n".repeat(60));
+    let subjects: Vec<&[u8]> = [
+        "",
+        "a",
+        "aa",
+        "aaa",
+        "aaaa",
+        "aaaaa",
+        "ab",
+        "abab",
+        "ababab",
+        "abababab",
+        "abcabc",
+        "abcab",
+        "aXa",
+        "abba",
+        "xyzzy",
+        "a,b,,c",
+        "2024-12-21",
+        "12-3 1234-56-78",
+        "'a' \"b\" 'c\"",
+        "<a>x</a><b>y</a>",
+        "aa bb cd",
+        "AbAB aB",
+        "(a) a (b",
+        "a\n\nb",
+        "caf\u{e9}caf\u{e9}",
+        "\u{e9}\u{e9} a\u{e9}a",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|s| s.as_bytes())
+    .collect();
+    let upgrade = "ab 12\n".repeat(1000);
+    let mut compiled = 0;
+    let patterns = [
+        // counted repetitions
+        "(?:ab){2}",
+        "(?:ab){2,3}",
+        "(?:ab){2,}",
+        "(?:ab){0,2}c",
+        "(?:ab){1,2}?ab",
+        "(?:ab){2,}?c",
+        "(?:a|ab){2,3}c",
+        "(a|b){2,3}",
+        "(?:(a)|b){3}",
+        "(?:\\d{2}-){2}\\d",
+        "\\d{4}-\\d{2}-\\d{2}",
+        "(?:\\w+ ){2,4}",
+        "(?:a{2}){2}",
+        "(?:(?:ab){2}c?){1,2}",
+        "(?:a(?:b|c){1,2}){2}",
+        "(?:ab){3,5}+a",
+        "(?>(?:ab){1,3})ab",
+        "(?=(?:a){2,3})a+",
+        "(?!(?:ab){3})(?:ab){2}",
+        // an iteration that may be empty
+        "(?:a*)*b",
+        "(?:a?){2,}b",
+        "(?:a*|b)*c",
+        "(?:a?){3}",
+        "(?:\\s*,?)*c",
+        "(?:(?:a*)*b)*c",
+        "(?:a*)*?b",
+        "(a*)*b",
+        "(?:(a)|b*)*c",
+        // back references
+        "(a)\\1",
+        "(\\w)\\1",
+        "(\\w+) \\1",
+        "(a+)b\\1",
+        "(['\"]).*?\\1",
+        "<(\\w+)>.*?</\\1>",
+        "(a)|\\1b",
+        "(a)?\\1b",
+        "(?:(a)|(b))\\1?\\2?",
+        "(\\w)(\\w)\\2\\1",
+        "(\\w)\\1{2}",
+        "(?:(\\w)\\1)+",
+        "(a*)\\1",
+        "(?<x>a)\\k<x>",
+        "(?<x>a)|(?<x>b)\\k<x>",
+        "(?:(?<x>a)|(?<x>b))\\k<x>",
+        "(?=(\\w))\\1",
+        "(?!(a)\\1)\\w+",
+        "(?>(\\w+))-\\1",
+        "(\\d+)-(?:\\1|0)",
+        // conditions
+        "(a)?(?(1)b|c)",
+        "(?:(a)|b)(?(1)a|b)",
+        "(\\()?\\w+(?(1)\\))",
+        "(?<q>')?\\w(?(<q>)')",
+        // read backward
+        "(?i)(?<!A)b",
+        "(?i)(?<=ab)c",
+        "(?i)(?<=a)B",
+        "(?<=(a))b",
+        "(?<=(\\w)(\\w))\\d",
+        "(?<!(a))b",
+        "(?:(?<=(a))b|(?<=(b))a)+",
+    ];
+    for pattern in patterns {
+        let regex = Regex::new(pattern).unwrap_or_else(|e| panic!("{pattern:?}: {e:?}"));
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(upgrade.as_bytes(), 0, &mut Region::new());
+            }
+            match regex.matcher.jit_differential(&subjects) {
+                Ok(n) => {
+                    assert!(n > 0, "{pattern:?}: no call answered");
+                    compiled += 1;
+                }
+                Err("op") => eprintln!("not compiled (tier {tier}): {pattern:?}"),
+                Err(why) => panic!("{pattern:?}: {why}"),
+            }
+        }
+    }
+    eprintln!("{compiled} of {} compiled", 2 * patterns.len());
+    assert!(compiled >= 2 * patterns.len() - 16, "{compiled} compiled");
+}
+
+/// Random patterns with counted repetitions and back references.
+#[test]
+fn jit_repeat_back_ref_random() {
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut rand = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    fn atom(rand: &mut dyn FnMut(usize) -> usize, depth: usize, groups: &mut usize) -> String {
+        const ATOMS: &[&str] = &[
+            "a", "b", "ab", ".", "[ab]", "\\w", "\\d", "\\b", "x", " ", "c",
+        ];
+        match rand(8) {
+            0 | 1 if depth < 3 => {
+                let open = ["(", "(?:", "(?:", "(?>", "(?=", "(?!"][rand(6)];
+                if open == "(" {
+                    *groups += 1;
+                }
+                let inner = seq(rand, depth + 1, groups);
+                let alt = if rand(2) == 0 {
+                    format!("|{}", seq(rand, depth + 1, groups))
+                } else {
+                    String::new()
+                };
+                format!("{open}{inner}{alt})")
+            }
+            2 if *groups > 0 => format!("\\{}", 1 + rand(*groups)),
+            3 if *groups > 0 && depth < 3 => {
+                let g = 1 + rand(*groups);
+                format!(
+                    "(?({g}){}|{})",
+                    seq(rand, depth + 1, groups),
+                    seq(rand, depth + 1, groups)
+                )
+            }
+            _ => ATOMS[rand(ATOMS.len())].to_string(),
+        }
+    }
+    fn seq(rand: &mut dyn FnMut(usize) -> usize, depth: usize, groups: &mut usize) -> String {
+        const QUANTS: &[&str] = &[
+            "", "", "", "*", "+", "?", "*?", "{2}", "{1,2}", "{2,}", "{0,2}", "{1,3}?", "{2,}?",
+            "{2,3}+",
+        ];
+        let mut s = String::new();
+        for _ in 0..1 + rand(3) {
+            s.push_str(&atom(rand, depth, groups));
+            s.push_str(QUANTS[rand(QUANTS.len())]);
+        }
+        s
+    }
+    let mut subjects = vec![];
+    for _ in 0..24 {
+        let n = rand(12);
+        let s: String = (0..n)
+            .map(|_| ['a', 'b', 'a', 'b', 'x', ' ', '1', 'c'][rand(8)])
+            .collect();
+        subjects.push(s);
+    }
+    subjects.push("ab\u{e9}ab".to_string());
+    let subjects: Vec<&[u8]> = subjects.iter().map(|s| s.as_bytes()).collect();
+    let long = "ab x1\n".repeat(1000);
+    let (mut compiled, mut special) = (0, 0);
+    for _ in 0..2500 {
+        let mut groups = 0;
+        let pattern = seq(&mut rand, 0, &mut groups);
+        let Ok(regex) = Regex::new(&pattern) else {
+            continue;
+        };
+        let has = pattern.contains('{') || pattern.contains("\\1") || pattern.contains("\\2");
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(long.as_bytes(), 0, &mut Region::new());
+            }
+            match regex.matcher.jit_differential(&subjects) {
+                Ok(_) => {
+                    compiled += 1;
+                    special += has as usize;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    eprintln!(
+        "{compiled} random programs compiled, {special} with a repetition or a back reference"
+    );
+    assert!(special > 600, "{special} compiled");
+}
+
+/// Characters >= 0x80: read as UTF-8 characters, and as bytes in a
+/// single-byte encoding.
+#[test]
+fn jit_non_ascii() {
+    let long = format!(
+        "{}末尾 end, 終わり。",
+        "日本語のテキスト、text と 123。\n".repeat(60)
+    );
+    let subjects: Vec<&[u8]> = [
+        "",
+        "a",
+        "é",
+        "aé",
+        "éa",
+        "日本語",
+        "日本語 text",
+        "text 日本語",
+        "こんにちは、世界。",
+        "名前: 山田 太郎, 年齢: 42",
+        "key=値, other=другой",
+        "カタカナ ひらがな 漢字 abc",
+        "a,b,あ,い,,う",
+        "😀 emoji 🎉🎉 x",
+        "한국어 텍스트",
+        "ไทย ภาษา",
+        "ǅ ß ſ K",
+        "\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}",
+        "\u{d7ff}\u{e000} \u{fffd}",
+        "a\u{300}e\u{301}",
+        "“quoted” — dash…",
+        "１２３ 全角ＡＢＣ",
+        "x\u{a0}y\u{3000}z",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|s| s.as_bytes())
+    .collect();
+    let upgrade = "日本語 text 123\n".repeat(600);
+    let mut compiled = 0;
+    let patterns = [
+        ".",
+        ".+",
+        ".*?,",
+        "(?m).+",
+        "[^,]+",
+        "[^,\\s]+",
+        "[^a-z]+",
+        "\\S+",
+        "\\s+",
+        "\\w+",
+        "\\W+",
+        "\\d+",
+        "\\D+",
+        "[ぁ-ん]+",
+        "[ァ-ヶー]+",
+        "[一-龠]+",
+        "[ぁ-んa-z]+",
+        "[^ぁ-ん]+",
+        "\\p{Han}+",
+        "\\p{Hiragana}+\\p{Han}",
+        "[[:alpha:]]+",
+        "[[:space:]]",
+        "[[:punct:]]+",
+        "(\\w+)[:：]\\s*(\\S+)",
+        "(.)(.)",
+        "(?:.,)+",
+        ".{3}",
+        "(.)\\1",
+        "[^ ]+ [^ ]+",
+        "\\w+(?=、)",
+        "(?<=、)\\w+",
+        "(?<!\\w)\\w",
+        "\\b\\w+\\b",
+        "\\B.",
+        "\\b",
+        "(?<=[ぁ-ん])\\w",
+        "(?<=.)a",
+        "(?<=.)[^a]",
+        "(?<![^a ])\\S",
+        "(?<=\\S)\\s",
+        "(?<=日本)語",
+        "(?<!é)a",
+        "(?<=\\w\\w)\\W",
+        "(?m)(?<=.)$",
+        "a.b",
+        "é",
+        "日本",
+        "(?i)é",
+        "[é]",
+        "[^é]",
+        "\\A.*\\z",
+        "\\A[^\\n]*$",
+        "[😀-🙏]",
+        "[\\u{10000}-\\u{10ffff}]+",
+        "\\X",
+    ];
+    for pattern in patterns {
+        let regex = Regex::new(pattern).unwrap_or_else(|e| panic!("{pattern:?}: {e:?}"));
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(upgrade.as_bytes(), 0, &mut Region::new());
+            }
+            match regex.matcher.jit_differential(&subjects) {
+                Ok(n) => {
+                    assert!(n > 0, "{pattern:?}: no call answered");
+                    compiled += 1;
+                }
+                Err("op") => eprintln!("not compiled (tier {tier}): {pattern:?}"),
+                Err(why) => panic!("{pattern:?}: {why}"),
+            }
+        }
+    }
+    eprintln!("{compiled} of {} compiled", 2 * patterns.len());
+    assert!(compiled >= 2 * patterns.len() - 12, "{compiled} compiled");
+
+    // Bytes that are not well-formed UTF-8: the code bails where it
+    // would read one as a character, so what it answers is naraku's.
+    // (Not where a match begins at a stray continuation byte, a position
+    // a search skips: monoruby refuses a broken subject before it
+    // matches, as CRuby does.)
+    let broken: Vec<&[u8]> = vec![
+        b"a\xffb",
+        b"\x80",
+        b"a\xe3\x81",
+        b"\xc0\x80",
+        b"\xed\xa0\x80x",
+        b"\xf4\x90\x80\x80",
+        b"\xe3\x81\x82\xe3",
+        b"ab\xc3",
+        b"\xf0\x9f\x98",
+        b"\xe3\x81xy",
+        b"\xe3xx",
+        b"\xf0\x9f\x98xz",
+        b"\xf0\x9fxxz",
+    ];
+    for pattern in [
+        ".",
+        ".+",
+        "[^,]+",
+        "\\w+",
+        "\\S+",
+        "[ぁ-ん]+",
+        "a.",
+        "a(.)\\1",
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        regex.matcher.jit_differential(&broken).unwrap();
+    }
+
+    // A single-byte encoding: a byte >= 0x80 is a character.
+    let bytes: Vec<&[u8]> = vec![
+        b"",
+        b"a",
+        b"\xe9",
+        b"a\xe9b",
+        b"\xff\xfe\x00\x01",
+        b"caf\xe9, na\xefve",
+        b"\x80\x81 \xa0\xbf",
+        b"key=\xc0\xc1\xc2;",
+    ];
+    for encoding in [OnigmoEncoding::ASCII, OnigmoEncoding::ISO_8859_1] {
+        for pattern in [
+            ".",
+            ".+",
+            "[^,]+",
+            "[^,\\s]+",
+            "\\w+",
+            "\\W+",
+            "\\S+",
+            "[a-z]+",
+            "[^a-z]+",
+            "(.)(.)",
+            "a.b",
+            "\\b\\w+\\b",
+            "(?<=a).",
+            "(?<!a).",
+            "(?<=.)b",
+            "(?<=a.)b",
+            "(?m:(?<=.)b)",
+            "[\\x80-\\xff]+",
+            "[^\\x80-\\xff]+",
+            "\\xe9",
+            "[\\xe9]",
+        ] {
+            let regex = Regex::new_bytes_with_encoding(pattern.as_bytes(), 0, encoding)
+                .unwrap_or_else(|e| panic!("{pattern:?}: {e:?}"));
+            match regex.matcher.jit_differential(&bytes) {
+                Ok(n) => assert!(n > 0, "{encoding:?} {pattern:?}: no call answered"),
+                Err("op") => eprintln!("not compiled ({encoding:?}): {pattern:?}"),
+                Err(why) => panic!("{encoding:?} {pattern:?}: {why}"),
+            }
+        }
+    }
+}
+
+/// The table the code reads a character >= 0x80 by, against the
+/// standard library's validation: every lead byte with every second
+/// byte, completed with continuation bytes.
+#[test]
+fn utf8_table_is_well_formed_utf8() {
+    let table = jit::utf8_table();
+    for lead in 0..256usize {
+        let (len, lo, span) = (table[lead], table[256 + lead], table[512 + lead]);
+        if lead < 0x80 {
+            // A character of one byte: the code reads it by itself.
+            assert_eq!(len, 0, "{lead:#x}");
+            continue;
+        }
+        let mut accepted = false;
+        for second in 0..=255u8 {
+            let said = len != 0 && second.wrapping_sub(lo) <= span;
+            let valid = (2..=4usize).find(|&n| {
+                let mut bytes = vec![lead as u8, second];
+                bytes.resize(n, 0x80);
+                std::str::from_utf8(&bytes).is_ok()
+            });
+            assert_eq!(said, valid.is_some(), "{lead:#x} {second:#x}");
+            if let Some(n) = valid {
+                assert_eq!(len as usize, n, "{lead:#x} {second:#x}");
+                accepted = true;
+            }
+        }
+        assert_eq!(len != 0, accepted, "{lead:#x}");
+    }
+}
+
+/// Random patterns against random subjects with characters >= 0x80.
+#[test]
+fn jit_non_ascii_random() {
+    let mut seed = 0x0fed_cba9_8765_4321u64;
+    let mut rand = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    fn atom(rand: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+        const ATOMS: &[&str] = &[
+            "a",
+            "あ",
+            "é",
+            ".",
+            "[^a]",
+            "[^あ]",
+            "[あ-ん]",
+            "[a-zあ]",
+            "\\w",
+            "\\W",
+            "\\s",
+            "\\S",
+            "\\d",
+            "\\b",
+            "^",
+            "$",
+            " ",
+            "[^ ]",
+            "😀",
+            "[é-ん]",
+            "\\p{Han}",
+            "日",
+        ];
+        if depth < 3 && rand(4) == 0 {
+            let open = ["(", "(?:", "(?=", "(?!", "(?>", "(?<=", "(?<!"][rand(7)];
+            if open.starts_with("(?<") {
+                let inner = ["a", "あ", ".", "\\w", "[^a]", "[あ-ん]", "\\S", "日"][rand(8)];
+                return format!("{open}{inner})");
+            }
+            let inner = seq(rand, depth + 1);
+            let alt = if rand(2) == 0 {
+                format!("|{}", seq(rand, depth + 1))
+            } else {
+                String::new()
+            };
+            format!("{open}{inner}{alt})")
+        } else {
+            ATOMS[rand(ATOMS.len())].to_string()
+        }
+    }
+    fn seq(rand: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+        let mut s = String::new();
+        for _ in 0..1 + rand(3) {
+            s.push_str(&atom(rand, depth));
+            s.push_str(["", "", "", "*", "+", "?", "*?", "+?", "{2}", "{1,2}"][rand(10)]);
+        }
+        s
+    }
+    let mut subjects = vec![];
+    for _ in 0..28 {
+        let n = rand(10);
+        let s: String = (0..n)
+            .map(|_| ['a', 'あ', 'ん', 'é', ' ', '日', '1', '😀', 'b', '\n', '、'][rand(11)])
+            .collect();
+        subjects.push(s);
+    }
+    let subjects: Vec<&[u8]> = subjects.iter().map(|s| s.as_bytes()).collect();
+    let long = "あa 日1\n".repeat(800);
+    let (mut compiled, mut answered) = (0, 0);
+    for _ in 0..2500 {
+        let pattern = seq(&mut rand, 0);
+        let Ok(regex) = Regex::new(&pattern) else {
+            continue;
+        };
+        for tier in 0..2 {
+            if tier == 1 {
+                let _ = regex.search_with_region(long.as_bytes(), 0, &mut Region::new());
+            }
+            if let Ok(n) = regex.matcher.jit_differential(&subjects) {
+                compiled += 1;
+                answered += n;
+            }
+        }
+    }
+    eprintln!("{compiled} random programs compiled, {answered} calls answered");
+    // The tests of one process share the code area, which may be full.
+    assert!(compiled > 1500, "{compiled} compiled");
 }
 
 /// Random patterns over a small alphabet against random subjects: the

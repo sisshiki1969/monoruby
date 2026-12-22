@@ -19,9 +19,13 @@
 # The interpreter's own half of the ABI, `monoruby/src/ext.rs`, is measured
 # as usual and is deliberately not ignored; so is `monoruby_ext_sys/`,
 # which the binary links.
+#
+# `benchmark/` holds measurement programs (`regexp_pfbench.rs` is an
+# example target of `naraku_regex`): nothing in the test run executes them.
 ignore:
   - "ext/**"
   - "monoruby_ext/**"
+  - "benchmark/**"
 
 coverage:
   status:
