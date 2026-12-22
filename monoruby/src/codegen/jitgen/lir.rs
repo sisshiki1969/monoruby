@@ -798,6 +798,13 @@ pub(in crate::codegen) enum LInst {
         deopt: DestLabel,
         base: usize,
     },
+    /// As `FloatToFpr`, but a fixnum in `src` is converted.
+    NumericToFpr {
+        src: GP,
+        dst: FPReg,
+        deopt: DestLabel,
+        base: usize,
+    },
     /// Materialize the constant integer `i` as both a boxed `Value` (into frame
     /// `slot`) and an f64 (into FP register `dst`).
     I64ToBoth {

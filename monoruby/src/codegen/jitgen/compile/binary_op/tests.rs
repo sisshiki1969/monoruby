@@ -620,6 +620,350 @@ fn binop_float_arg_site_dispatches() {
     );
 }
 
+/// `+ - * /` at a site whose operands mix fixnums and Floats with no
+/// fixnum-fixnum pair: one float body, each operand unboxed as "a fixnum
+/// or a Float" (`numeric_dispatch`, form A). Every pair it takes, the
+/// signed zeros, fixnums beyond the exact f64 range, and then the pairs
+/// it has to leave on: two fixnums, a Bignum, a Rational, `nil`.
+#[test]
+fn numeric_mix_float_body() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            a = [1.5, 2, -0.0, 4, 0.0, 4611686018427387903, 1e300, -3]
+            b = [2.0, 0.5, 3.0, -0.0, 7.25, 1e-5, 0.0, 2.5]
+            300.times do |i|
+              x = a[i % 8]; y = b[(i * 3) % 8]
+              out << arith(x, y) << arith(y, x) << recv_float(y, x) << arg_float(x, y)
+              out << lits(x) << lits(y) << square(x)
+            end
+            out = out.uniq.map(&:inspect).sort
+            # The pairs the float body leaves on.
+            [[3, 4], [1 << 62, 2], [1 << 70, 1.5], [1.5, 1 << 70], [3r, 0.5], [0.5, 3r], [7, 0]].each do |x, y|
+              5.times { out << (arith(x, y) rescue :zdiv).inspect }
+            end
+            [[nil, 1.5], [1.5, nil], [2, :a], ["s", 2.5]].each do |x, y|
+              out << (begin; arith(x, y); rescue => e; [e.class, e.message]; end)
+            end
+            out << arith(1.5, 2) << arith(2, 1.5) << recv_float(2.5, 4) << arg_float(4, 2.5)
+            out
+        "#,
+        r#"
+            def arith(x, y) = [x + y, x - y, x * y, x / y]
+            def recv_float(f, x)
+              s = f * 1.5
+              s += x
+              s -= x
+              s *= x
+              s / (x + 0.25)
+            end
+            def arg_float(x, f)
+              t = f + 0.5
+              [x + t, x - t, x * t, x / t]
+            end
+            def lits(x) = [x + 1.5, 2.5 - x, x * 2.0, 1.0 / (x + 0.125), x + 1, 3 - x, x * 2]
+            def square(x) = x * x - x
+        "#,
+    );
+}
+
+/// The same operators at a site that also takes two fixnums, or classes
+/// that are neither (form B): a fixnum arm, a float arm and the generic
+/// helper, merged as a boxed value. The fixnum arm's exits (overflow, a
+/// zero divisor) and everything the float arm cannot unbox are the
+/// helper's.
+#[test]
+fn numeric_mix_three_arms() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            v = [1.5, 2, -0.0, 4, 0, 7.25, -3, 2.5]
+            400.times do |i|
+              x = v[i % 8]; y = v[(i * 5 + 1) % 8]
+              out << (arith(x, y) rescue :zdiv)
+              out << wide(x, y) << lits(x) << square(y)
+            end
+            out = out.uniq.map(&:inspect).sort
+            big = 4611686018427387903
+            [[big, big], [big, 2], [-big - 1, 3], [1 << 70, 2], [2, 1 << 70], [1 << 70, 1.5],
+             [3r, 2], [2, 3r], [1.5, 3r], [big, 0.5], [7, 0], [7.0, 0], [0, 0.0]].each do |x, y|
+              5.times { out << (arith(x, y) rescue :zdiv).inspect << wide(x, y).inspect }
+            end
+            [[nil, 1], [1, nil], [1.5, nil], [nil, 1.5], [2, "s"]].each do |x, y|
+              out << (begin; arith(x, y); rescue => e; [e.class, e.message]; end)
+            end
+            out << arith(1.5, 2) << arith(3, 4) << wide(2, 1.5)
+            out
+        "#,
+        r#"
+            def arith(x, y) = [x + y, x - y, x * y, x / y]
+            # A site with a class the arms do not know.
+            def wide(x, y) = x * y + x
+            def lits(x) = [x + 1, 3 - x, x * 2, x + 1.5]
+            def square(x) = x * x
+            [[1 << 70, 2], [2, 1 << 70], [3r, 2]].each { |x, y| 3.times { wide(x, y) } }
+        "#,
+    );
+}
+
+/// Loops: an accumulator the state proves a Float against elements of
+/// either kind, the dot product of #2651, and a loop whose operands only
+/// start to vary after it was compiled for one pair.
+#[test]
+fn numeric_mix_loops() {
+    run_test_with_prelude(
+        r#"
+            f = [1.5, 2.25, -0.0, 4.5, 0.0, 7.25, 1e-3, 2.5]
+            m = [1.5, 2, -0.0, 4, 0, 7.25, -3, 2.5]
+            i = [1, 2, 3, 4, 0, 7, -3, 5]
+            out = []
+            8.times do
+              out << sum(f) << sum(m) << sum(i)
+              out << dot(f, f) << dot(f, m) << dot(m, f) << dot(m, m) << dot(i, i) << dot(m, i)
+              out << late(f, 40) << late(m, 40) << late(i, 40)
+            end
+            out.map(&:inspect).uniq
+        "#,
+        r#"
+            def sum(a)
+              s = 0.0
+              i = 0
+              while i < a.size
+                s += a[i]
+                s -= a[i] * 0.5
+                i += 1
+              end
+              s
+            end
+            def dot(a, b)
+              s = 0
+              i = 0
+              while i < a.size
+                s += a[i] * b[i]
+                i += 1
+              end
+              s
+            end
+            def late(a, n)
+              s = 1.5
+              t = 0
+              i = 0
+              while i < n
+                x = a[i & 7]
+                s = s * 0.5 + x
+                t = t + x
+                i += 1
+              end
+              [s, t]
+            end
+        "#,
+    );
+}
+
+/// A site compiled for one pair, whose operands start to vary only
+/// later: the guards of the one-pair body recompile the unit, also when
+/// what arrives is two fixnums, which the interpreter answers without
+/// marking the site.
+#[test]
+fn numeric_mix_site_compiled_before_the_mix() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            60.times { |i| out << ff(i * 0.5, 1.5) << fi(i * 0.5, 3) << if_(i, 1.5) << cmp(i * 0.5, 2.5) }
+            200.times do |i|
+              out << ff(i, i + 1) << fi(i, i * 0.5) << if_(i * 0.5, i) << cmp(i, 3)
+              out << ff(i * 0.5, 2) << ff(3, i * 0.25) << ff(1.5, 2.5)
+            end
+            out << ff(1 << 62, 1 << 62) << fi(1 << 70, 2) << if_(nil.to_a.size, 2.5)
+            out.map(&:inspect).uniq.sort
+        "#,
+        r#"
+            def ff(a, b) = [a + b, a - b, a * b, a / (b + 0.5)]
+            def fi(a, b) = a * b - b
+            def if_(a, b) = a / b + a
+            # The shape of the issue, inlined into its caller's loop.
+            def cmp(a, b, precision = 1e-10) = (a - b).abs < precision ? 0 : a <=> b
+        "#,
+    );
+}
+
+/// A site that took Integers in one streak before it was compiled and
+/// Floats since is no mix: it keeps its float body. When the Integers
+/// come back in numbers, the body's exits stamp the site and it gets its
+/// three arms after all.
+#[test]
+fn numeric_mix_one_streak_of_integers() {
+    run_test_with_prelude(
+        r#"
+            f = [1.5, 2.5, 0.25, 4.0]
+            i = [1, 2, 3, 4]
+            m = [1, 2.5, 3, 4.5]
+            big = [4611686018427387903, 4611686018427387903, 2, -4611686018427387904]
+            out = [run(i, 3), run(f, 400), run(i, 400), run(f, 50), run(m, 400), run(big, 40)]
+            out << (run([1.5, nil, 2, 3], 8) rescue :type_error)
+            out << run(i, 20) << run(f, 20)
+            out.map(&:inspect)
+        "#,
+        r#"
+            def lerp(a, b, t) = a + (b - a) * t
+            def run(v, n)
+              i = 0
+              s = 0.0
+              while i < n
+                s += lerp(v[i & 3], v[(i + 1) & 3], v[(i + 2) & 3])
+                i += 1
+              end
+              s
+            end
+        "#,
+    );
+}
+
+/// A method small enough to be expanded into its caller without a frame:
+/// its three-armed site leaves where a framed one calls the helper, until
+/// an overflow or a class the arms do not know stamps it.
+#[test]
+fn numeric_mix_in_a_frameless_callee() {
+    run_test_with_prelude(
+        r#"
+            m = [1.5, 2, 3, 4.5, 6, 7, 0.5, 8]
+            big = 4611686018427387903
+            out = []
+            3.times { out << drive(m, 300) }
+            out << drive([big, -big, 1.5, 2, big, 3, -big, 0.5], 200)
+            out << drive([1 << 70, 2, 1.5, 3r, 4, 5, 6, 7], 100)
+            out << (drive([1, 2, nil, 4, 5, 6, 7, 8], 30) rescue :type_error)
+            out << drive(m, 100)
+            out.map(&:inspect)
+        "#,
+        r#"
+            def diff(a, b) = a - b
+            def scale(a, b) = a * b
+            def drive(v, n)
+              i = 0
+              s = 0
+              t = 0
+              while i < n
+                a = v[i & 7]; b = v[(i * 3 + 1) & 7]
+                s += diff(a, b)
+                t = t / 2 + scale(a, b)
+                i += 1
+              end
+              [s, t]
+            end
+        "#,
+    );
+}
+
+/// Both forms bake in `Integer`'s and `Float`'s builtin operators, so a
+/// redefinition of either has to evict them.
+#[test]
+fn numeric_mix_bop_redefinition_evicts() {
+    run_test_once(
+        r#"
+            def body(x, y) = x + y
+            def arms(x, y) = x - y
+            def sub_f(x, y) = x - y
+            out = []
+            v = [1.5, 2, 4.5, 3]
+            80.times do |i|
+              out << body(v[i % 2] + 0.5, v[i % 4]) << arms(v[i % 4], v[(i + 1) % 4])
+              out << sub_f(v[i % 4], v[(i / 2) % 2 * 2])
+            end
+            class Integer
+              alias_method :__plus, :+
+              def +(o) = o.is_a?(Float) ? :int_plus : __plus(o)
+            end
+            out << body(2, 1.5) << body(1.5, 2) << body(1.5, 2.5)
+            class Integer
+              alias_method :+, :__plus
+            end
+            class Float
+              alias_method :__minus, :-
+              def -(o) = :float_minus
+            end
+            out << arms(1.5, 2) << arms(2, 1.5) << arms(3, 2) << sub_f(1.5, 1.5) << sub_f(4, 1.5)
+            class Float
+              alias_method :-, :__minus
+            end
+            out << arms(1.5, 2) << sub_f(4.5, 1.5) << body(2, 1.5)
+            out.map(&:inspect).uniq
+        "#,
+    );
+}
+
+/// More float temporaries than the register pool holds (`stress-spill-pool`
+/// leaves two): the numeric unbox into a spilled register, and the three
+/// arms merging with spilled operands alive around them.
+#[test]
+fn numeric_mix_spilled_registers() {
+    run_test_with_prelude(
+        r#"
+            v = [1.5, 2, -0.0, 4, 0.25, 7, -3, 2.5]
+            out = []
+            300.times do |i|
+              out << poly(v[i % 8], v[(i + 3) % 8], v[(i * 5) % 8], v[(i * 7 + 2) % 8])
+              out << keep(v[i % 8] + 0.5, v[(i + 1) % 8] + 0.25, v[(i * 3) % 8], v[(i * 5 + 1) % 8])
+            end
+            out.map(&:inspect).uniq.sort
+        "#,
+        r#"
+            def poly(a, b, c, d)
+              t1 = a * b
+              t2 = c * d
+              t3 = a - d
+              t4 = b + c
+              t1 * t2 + t3 * t4 - (t1 - t4) * (t2 + t3) + a * a - d * d
+            end
+            def keep(f, g, x, y)
+              p = f * g
+              q = f - g
+              r = f + g
+              s = x * y
+              t = x + y
+              (p + x) * (q - y) + (r * s) - t + p * q * r
+            end
+        "#,
+    );
+}
+
+/// A guard of a loop, then an inline body longer than a `tbz` reaches on
+/// aarch64 (two-arm operators in a method inlined twice into a block that
+/// is itself inlined into the loop), then the guard failing: its exit was
+/// referenced before the body and can only be bound after it, so an
+/// island of the body has to keep it in reach.
+#[test]
+fn numeric_mix_exit_across_a_large_inline_body() {
+    run_test_with_prelude(
+        r#"
+            v = [1.5, 2, -0.0, 4, 0.25, 7, -3, 2.5]
+            steps = Array.new(600, 1)
+            steps[500] = 0.5
+            out = []
+            acc = 0
+            k = 0
+            while k < 600
+              acc += steps[k]
+              3.times do |i|
+                out << poly(v[(i + k) % 8], v[(i + 3) % 8], v[(i * 5) % 8], v[(i * 7 + k) % 8])
+                out << poly(v[(i + 1) % 8], v[(i + k) % 8], v[(i * 3) % 8], v[(i * 7 + 1) % 8])
+              end
+              k += 1
+            end
+            [acc, out.size, out.sum]
+        "#,
+        r#"
+            def poly(a, b, c, d)
+              t1 = a * b
+              t2 = c * d
+              t3 = a - d
+              t4 = b + c
+              t1 * t2 + t3 * t4 - (t1 - t4) * (t2 + t3) + a * a - d * d
+            end
+        "#,
+    );
+}
+
 #[test]
 fn binop_overflow_deopt_dirty_operand() {
     // Regression: an Add whose lhs is a *dirty* GP resident (a prior

@@ -1014,6 +1014,29 @@ impl AllocFastState {
     }
 }
 
+/// aarch64: the side-exit handler labels a frame still has references
+/// to while an inline body is laid down inside it (`AsmInst::InlineCall`).
+///
+/// The frame's own thunk pass (`Codegen::a64_thunk_side_exits`) runs
+/// between its `AsmInst`s, so it cannot run before the body is over, and
+/// a body with its islands can be longer than the `TBZ` / `TBNZ` reach
+/// on its own (bodies nested in bodies; a body of two-arm numeric
+/// operators, each with exits of its own). So the body's islands bind
+/// these labels as well, to `b successor` thunks, once the run since
+/// *watermark* passes the drain threshold; the frame takes the
+/// successors back when the body is over.
+#[cfg(target_arch = "aarch64")]
+pub(in crate::codegen) struct A64OuterSideExits {
+    /// The frame's `side_exit_watermark` at the `InlineCall`: no
+    /// reference to one of the labels is older.
+    pub(in crate::codegen) watermark: usize,
+    /// `(index in the frame's `pending_side_exits`, the label its
+    /// handler is to be bound under)`; the successors once *thunked*.
+    pub(in crate::codegen) entries: Vec<(usize, DestLabel)>,
+    /// Whether an island of the body has bound the labels.
+    pub(in crate::codegen) thunked: bool,
+}
+
 /// aarch64: one out-of-line slow path waiting for the next side-exit
 /// island (`Codegen::pending_cold_stubs`, `Codegen::a64_cold_stub`).
 #[cfg(target_arch = "aarch64")]
@@ -1291,6 +1314,11 @@ pub struct Codegen {
     /// conditional branch to cold code, as x86's cold page gives it.
     #[cfg(target_arch = "aarch64")]
     pub(in crate::codegen) pending_cold_stubs: Vec<A64ColdStub>,
+    /// aarch64: one entry per `InlineCall` being lowered, outermost
+    /// first: what the islands of the body have to bind for the frames
+    /// around it. See [`A64OuterSideExits`].
+    #[cfg(target_arch = "aarch64")]
+    pub(in crate::codegen) outer_side_exits: Vec<A64OuterSideExits>,
     /// Set by [`Self::set_bop_redefine`], consumed by the next
     /// [`Self::check_bop_redefine`]. On-stack eviction has to happen for the
     /// definition that *made* a basic op stale, not for every definition that
@@ -1871,6 +1899,8 @@ impl Codegen {
             pending_redo_trampolines: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             pending_cold_stubs: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
+            outer_side_exits: Vec::new(),
             bop_eviction_pending: false,
             trace_handlers: None,
             native_trace_stub: None,

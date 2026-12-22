@@ -1222,6 +1222,7 @@ impl Codegen {
         if self.inline_ctx.is_empty() {
             self.pending_redo_trampolines.clear();
             self.pending_cold_stubs.clear();
+            self.outer_side_exits.clear();
         }
 
         #[cfg(all(feature = "perf", target_arch = "x86_64"))]

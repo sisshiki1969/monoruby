@@ -408,6 +408,10 @@ pub const OPCODE_SUB_OVERFLOW: u8 = 2;
 /// `opcode_sub` bit: a frameless body's pure helper call at this site
 /// declined (set by the `ImpureHelper` recompile exit).
 pub const OPCODE_SUB_IMPURE: u8 = 4;
+/// `opcode_sub` bit: a `+ - * /` site compiled for one pair of fixnum /
+/// Float operands, or for the pairs with a Float in them, met another
+/// pair (set by the `NumericMix` recompile exit).
+pub const OPCODE_SUB_NUMERIC: u8 = 8;
 
 impl std::ops::Sub<isize> for BytecodePtr {
     type Output = BytecodePtr;
@@ -479,8 +483,9 @@ impl BytecodePtr {
     /// The instruction's profile byte (op1 bits 63:56). A bit set:
     /// [`OPCODE_SUB_POLY`] by the interpreter when a site's receiver /
     /// operand class changed, [`OPCODE_SUB_OVERFLOW`] / [`OPCODE_SUB_IMPURE`]
-    /// by a JIT side exit (`RecompileReason::IntegerOverflow` /
-    /// `ImpureHelper`). Every writer `or`s its bit in.
+    /// / [`OPCODE_SUB_NUMERIC`] by a JIT side exit
+    /// (`RecompileReason::IntegerOverflow` / `ImpureHelper` /
+    /// `NumericMix`). Every writer `or`s its bit in.
     ///
     pub fn opcode_sub(&self) -> u8 {
         (self.op1 >> 56) as u8
@@ -495,6 +500,12 @@ impl BytecodePtr {
     /// arithmetic exit (see `RecompileReason::IntegerOverflow`).
     pub fn integer_overflowed(&self) -> bool {
         self.opcode_sub() & OPCODE_SUB_OVERFLOW != 0
+    }
+
+    /// An arithmetic site here, compiled for some pairs of fixnum / Float
+    /// operands, met another one (see `RecompileReason::NumericMix`).
+    pub fn numeric_mixed(&self) -> bool {
+        self.opcode_sub() & OPCODE_SUB_NUMERIC != 0
     }
 
     /// A pure helper call a frameless body made here declined (see

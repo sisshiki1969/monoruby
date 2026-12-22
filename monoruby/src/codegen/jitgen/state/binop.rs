@@ -740,7 +740,7 @@ impl AbstractState {
         let fpr = self.fetch_float_assume(ir, op.var, op.class);
         match op.imm_class {
             FOpClass::Float => self.use_as_float(op.imm_slot),
-            FOpClass::Integer => self.use_as_value(op.imm_slot),
+            FOpClass::Integer | FOpClass::Numeric => self.use_as_value(op.imm_slot),
         }
         fpr
     }
@@ -1497,6 +1497,7 @@ impl AbstractState {
         match class {
             FOpClass::Integer => self.load_fpr_fixnum(ir, rhs),
             FOpClass::Float => self.load_fpr(ir, rhs),
+            FOpClass::Numeric => self.load_fpr_numeric(ir, rhs),
         }
     }
 }
