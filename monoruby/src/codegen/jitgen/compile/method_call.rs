@@ -4165,6 +4165,18 @@ impl AbstractState {
     }
 
     pub(super) fn compile_yield(&mut self, ir: &mut AsmIr, store: &Store, callid: CallSiteId) {
+        self.compile_yield_to(ir, store, callid, None)
+    }
+
+    /// P2644: `proc` is the slot of the Proc to call (`recv.call(..)`),
+    /// `None` for a `yield` to the frame's block.
+    pub(crate) fn compile_yield_to(
+        &mut self,
+        ir: &mut AsmIr,
+        store: &Store,
+        callid: CallSiteId,
+        proc: Option<SlotId>,
+    ) {
         let callinfo = &store[callid];
         let dst = callinfo.dst;
         self.write_back_recv_and_callargs(ir, &callinfo);
@@ -4195,6 +4207,7 @@ impl AbstractState {
         ir.push(AsmInst::Yield {
             callid,
             simple,
+            proc,
             error,
             evict,
         });

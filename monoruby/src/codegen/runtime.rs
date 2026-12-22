@@ -750,6 +750,28 @@ impl ProcData {
     }
 }
 
+// P2644 / P2646 study counters (MONORUBY_PCOUNT=1): printed at exit.
+static P_COUNTS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+static P_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+extern "C" fn p_dump() {
+    let v: Vec<u64> = P_COUNTS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    eprintln!("PCOUNT proc_call plain={} with_block={} kw={} | get_yield_data proxy_method={} proxy_inblock={} proc_method={} proc_inblock={} symbol={} other={} none={} | proc_call_slow={}", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
+}
+pub(crate) fn p_counting() -> bool {
+    *P_ON.get_or_init(|| {
+        let on = std::env::var("MONORUBY_PCOUNT").is_ok();
+        if on {
+            unsafe { libc::atexit(p_dump) };
+        }
+        on
+    })
+}
+pub(crate) fn p_count(i: usize) {
+    if p_counting() {
+        P_COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 ///
 /// Get *BlockData* for yield.
 ///
@@ -762,6 +784,19 @@ impl ProcData {
 /// - rdx: FuncId
 ///
 pub(super) extern "C" fn get_yield_data(vm: &mut Executor, globals: &mut Globals) -> ProcData {
+    if p_counting() {
+        let cfp = vm.cfp();
+        let lfp = cfp.lfp();
+        let inblk = lfp.outer().is_some();
+        let k = match lfp.yield_home().block() {
+            None => 9,
+            Some(bh) if bh.try_proxy().is_some() => if inblk { 4 } else { 3 },
+            Some(bh) if bh.try_proc().is_some() => if inblk { 6 } else { 5 },
+            Some(bh) if bh.try_symbol().is_some() => 7,
+            Some(_) => 8,
+        };
+        p_count(k);
+    }
     let bh = match vm.get_block() {
         Some(data) => data,
         None => {
@@ -864,6 +899,33 @@ pub(super) extern "C" fn yield_symbol_proc(
             })
     };
     res.map_err(|err| vm.set_error(err)).ok()
+}
+
+///
+/// P2644: `recv.call(args)` from JIT code where the inline path does not
+/// apply (a `Symbol#to_proc` Proc): what `Proc#call` does, the receiver
+/// and the plain positional arguments read off the call site.
+///
+pub(super) extern "C" fn jit_proc_call_slow(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    callid: CallSiteId,
+) -> Option<Value> {
+    p_count(10);
+    let recv = lfp.register(globals.store[callid].recv).unwrap();
+    let res = vm
+        .callsite_args(globals, lfp, callid, None)
+        .and_then(|(args, kw)| {
+            crate::builtins::proc::proc_call_inner(vm, globals, recv, &args, None, kw)
+        });
+    match res {
+        Ok(val) => Some(val),
+        Err(err) => {
+            vm.set_error(err);
+            None
+        }
+    }
 }
 
 ///

@@ -3462,6 +3462,9 @@ pub(super) enum AsmInst {
         /// argument transfer takes the direct-copy path. The first
         /// argument slot and the number of arguments.
         simple: Option<(SlotId, usize)>,
+        /// P2644: `recv.call(..)` on a Proc: the Proc is in this slot
+        /// instead of the frame's block slot.
+        proc: Option<SlotId>,
         error: AsmError,
         evict: AsmEvict,
     },
