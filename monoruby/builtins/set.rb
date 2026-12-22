@@ -31,6 +31,36 @@ class Set
   end
   private :initialize
 
+  # Set#each
+  # each {|o| ... } -> self / each -> Enumerator
+  #
+  # In Ruby for the reason `Hash#each_key` is: a hot call site specializes
+  # the method and inlines the block into the yield, where a native `each`
+  # called the block through the generic invoker for every member (and
+  # every `Enumerable` method of a Set runs on top of this one). The walk
+  # is CRuby's `set_iter`: by position over the live table. A member
+  # deleted meanwhile is tombstoned in place, so one not yet reached is
+  # skipped and positions stay stable. The iteration reference held
+  # across the yields makes *adding* a member raise, so the table never
+  # grows under the walk and its bound is read once; where the block
+  # emptied the set (`clear`), `__live_at` answers false for what is
+  # left of the range.
+  def each
+    return to_enum(:each) { size } unless block_given?
+    guard = __iter_begin
+    begin
+      i = 0
+      bound = __entry_count
+      while i < bound
+        yield __key_at(i) if __live_at(i)
+        i += 1
+      end
+    ensure
+      __iter_end(guard)
+    end
+    self
+  end
+
   def to_set
     self
   end
