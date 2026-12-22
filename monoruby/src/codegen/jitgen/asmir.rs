@@ -362,6 +362,7 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::FprToStack(..)
             | AsmInst::FixnumToFpr(..)
             | AsmInst::FloatToFpr(..)
+            | AsmInst::NumericToFpr(..)
             | AsmInst::GuardClass(..)
             | AsmInst::GuardClassIn(..)
             | AsmInst::GuardFrozen { .. }
@@ -2913,6 +2914,8 @@ pub(super) enum AsmInst {
     /// - rax, rdi
     ///
     FloatToFpr(GP, FPReg, AsmDeopt),
+    /// As `FloatToFpr`, converting a fixnum instead of leaving.
+    NumericToFpr(GP, FPReg, AsmDeopt),
 
     ///
     /// Class version guard for JIT.
@@ -4870,7 +4873,7 @@ impl AsmInst {
                 }
             }
             Self::FixnumToFpr(_, x) => vec![*x],
-            Self::FloatToFpr(_, x, _) => vec![*x],
+            Self::FloatToFpr(_, x, _) | Self::NumericToFpr(_, x, _) => vec![*x],
             Self::CFunc_F_F { src, dst, .. } => vec![*src, *dst],
             Self::CFunc_FF_F { lhs, rhs, dst, .. } => vec![*lhs, *rhs, *dst],
             Self::FloatCmp { lhs, rhs, .. } => vec![*lhs, *rhs],
@@ -4912,6 +4915,7 @@ impl AsmInst {
             Self::LitToStack(val, slot) => format!("{:?} = {}", slot, val.debug(store)),
             Self::DeepCopyLit(val, _using_fpr) => format!("DeepCopyLiteral {}", val.debug(store)),
             Self::FloatToFpr(gpr, fpr, _deopt) => format!("{:?} = {:?} Float to f64", fpr, gpr),
+            Self::NumericToFpr(gpr, fpr, _deopt) => format!("{:?} = {:?} Numeric to f64", fpr, gpr),
             Self::GuardClassVersion {
                 position: _,
                 with_recovery: _,

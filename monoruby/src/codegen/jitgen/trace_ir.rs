@@ -5,6 +5,8 @@ use crate::bytecodegen::{BinOpK, UnOpK, inst::*};
 pub(crate) enum FOpClass {
     Float,
     Integer,
+    /// A fixnum or a Float, decided at run time.
+    Numeric,
 }
 
 impl Into<ClassId> for FOpClass {
@@ -12,6 +14,7 @@ impl Into<ClassId> for FOpClass {
         match self {
             FOpClass::Float => FLOAT_CLASS,
             FOpClass::Integer => INTEGER_CLASS,
+            FOpClass::Numeric => unreachable!(),
         }
     }
 }

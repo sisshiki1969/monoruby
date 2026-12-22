@@ -454,6 +454,15 @@ impl Codegen {
                     base: frame.base_stack_offset,
                 });
             }
+            AsmInst::NumericToFpr(reg, x, deopt) => {
+                let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(reg));
+                self.encode_linst(LInst::NumericToFpr {
+                    src: reg,
+                    dst: x,
+                    deopt,
+                    base: frame.base_stack_offset,
+                });
+            }
             AsmInst::FprToStack(x, slot) => self.encode_linst(LInst::FprToStack {
                 src: x,
                 slot,

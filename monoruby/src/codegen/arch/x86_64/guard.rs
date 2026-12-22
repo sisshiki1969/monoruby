@@ -479,6 +479,44 @@ impl Codegen {
         }
     }
 
+    ///
+    /// Unbox a Float or a fixnum Value as f64.
+    ///
+    /// As [`Self::float_to_f64`], but a fixnum is converted instead of
+    /// leaving. Anything else goes to *deopt*.
+    ///
+    /// ### in
+    ///
+    /// - R(*reg*): Value
+    ///
+    /// ### out
+    ///
+    /// - xmm(*dst*)
+    ///
+    /// ### destroy
+    ///
+    /// - rax, rdi
+    ///
+    pub(super) fn numeric_to_f64(&mut self, reg: GP, dst: u64, deopt: &DestLabel) {
+        let integer = self.jit.label();
+        let exit = self.jit.label();
+        monoasm!( &mut self.jit,
+            testq R(reg as _), 0b001;
+            jnz integer;
+        );
+        self.float_val_to_f64(reg, dst, deopt);
+        monoasm!( &mut self.jit,
+            jmp exit;
+        integer:
+            movq rax, R(reg as _);
+            sarq rax, 1;
+            // The zero idiom breaks the dependency on `dst`'s old value.
+            vxorps xmm(dst), xmm(dst), xmm(dst);
+            vcvtsi2sdq xmm(dst), xmm(dst), rax;
+        exit:
+        );
+    }
+
     /*///
     /// Convert Value to f64.
     ///

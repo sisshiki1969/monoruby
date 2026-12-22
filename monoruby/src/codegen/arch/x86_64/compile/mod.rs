@@ -101,6 +101,7 @@ impl Codegen {
             | AsmInst::F64ToFpr(..)
             | AsmInst::FixnumToFpr(..)
             | AsmInst::FloatToFpr(..)
+            | AsmInst::NumericToFpr(..)
             | AsmInst::FprToStack(..)
             | AsmInst::FloatRetStore(..)
             | AsmInst::FloatRetLoad(..)
@@ -1009,6 +1010,23 @@ impl Codegen {
                 #[cfg(feature = "profile")]
                 let deopt = self.class_guard_fail_recorder(&deopt);
                 self.float_to_f64(src, work, &deopt);
+                if let Some(off) = spill_off {
+                    monoasm!( &mut self.jit,
+                        vmovq [rbp - (off)], xmm(work);
+                    );
+                }
+            }
+            LInst::NumericToFpr {
+                src,
+                dst,
+                deopt,
+                base,
+            } => {
+                let (work, spill_off) = match PhysMap::new(base).resolve(dst) {
+                    FPRegLoc::Xmm(p) => (p, None),
+                    FPRegLoc::Spill(off) => (0u64, Some(off)),
+                };
+                self.numeric_to_f64(src, work, &deopt);
                 if let Some(off) = spill_off {
                     monoasm!( &mut self.jit,
                         vmovq [rbp - (off)], xmm(work);
