@@ -112,6 +112,16 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(STRING_CLASS, builtin_sig("scan", SCAN_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("match", STRING_MATCH_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("partition", PARTITION_SIG));
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("delete_suffix", DELETE_SUFFIX_SIG),
+    );
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("delete_suffix!", DELETE_SUFFIX__SIG),
+    );
+    globals.define_builtin(STRING_CLASS, builtin_sig("prepend", PREPEND_SIG));
+    globals.define_builtin(STRING_CLASS, builtin_sig("concat", CONCAT_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("rpartition", RPARTITION_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("match?", STRING_MATCH__SIG));
     globals.define_builtin(
@@ -1561,13 +1571,11 @@ fn slice_subject<'a>(
 
 /// Shared body of `String#partition` / `String#rpartition`.
 ///
-/// Only the Regexp separator runs here. CRuby's `rb_str_partition` is C,
-/// so the `$~` its search sets lands on the *caller's* frame; a Ruby
-/// `partition` calling `match` would set its own frame's instead, which
-/// is why this arm is native. Everything else (a String, or an object
-/// with `to_str`) is `builtins/string.rb`'s `__partition_str` /
-/// `__rpartition_str`, which touch no backref — as CRuby's String arm
-/// does not either.
+/// A Regexp separator is matched here: CRuby's `rb_str_partition` is C,
+/// so the `$~` its search sets lands on the *caller's* frame. Everything
+/// else (a String, or an object with `to_str`) is
+/// [`partition_by_string`], which touches no backref — as CRuby's
+/// String arm does not either.
 fn partition_main(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -1581,12 +1589,7 @@ fn partition_main(
         // Any String, whatever its encoding says about its bytes — a
         // Shift_JIS or broken separator is still a String separator.
         let sep = sep.coerce_to_pattern_string(vm, globals)?;
-        let name = if from_end {
-            IdentId::get_id("__rpartition_str")
-        } else {
-            IdentId::get_id("__partition_str")
-        };
-        return vm.invoke_method_inner(globals, name, self_val, &[sep], None, None);
+        return partition_by_string(globals, self_val, sep, from_end);
     };
     let inner = self_val.as_rstring_inner();
     super::regexp::check_match_encoding(&globals.store, &re, &inner)?;
@@ -1631,6 +1634,33 @@ fn partition_main(
         subject.chunk(None, start..end),
         subject.chunk(None, end..subject.len()),
     ]))
+}
+
+/// `partition` / `rpartition` by a String separator (`rb_str_index` /
+/// `rb_str_rindex`, then three `rb_str_subseq`): a byte search that only
+/// accepts a hit on one of the receiver's character boundaries. Nothing
+/// here runs Ruby, and `$~` is left alone.
+fn partition_by_string(
+    globals: &Globals,
+    self_val: Value,
+    sep: Value,
+    from_end: bool,
+) -> Result<Value> {
+    let inner = self_val.as_rstring_inner();
+    let sep_inner = sep.as_rstring_inner();
+    check_string_encoding_compat(inner, sep_inner, globals)?;
+    let len = inner.len();
+    let hit = if from_end {
+        char_aligned_search_bwd(inner, sep_inner, len)
+    } else {
+        char_aligned_search_fwd(inner, sep_inner, 0)
+    };
+    let part = |from: usize, to: usize| string_substring(self_val, from, to);
+    Ok(Value::array_from_vec(match hit {
+        Some(at) => vec![part(0, at), sep, part(at + sep_inner.len(), len)],
+        None if from_end => vec![part(0, 0), part(0, 0), part(0, len)],
+        None => vec![part(0, len), part(0, 0), part(0, 0)],
+    }))
 }
 
 ///
@@ -1958,98 +1988,40 @@ fn index_assign(
     let subst_val = replacement_string(vm, globals, arg_val)?;
     let subst_inner = subst_val.as_rstring_inner();
     let self_ = lfp.self_val();
-    // The `&str` path below rebuilds the receiver as a Rust String and
-    // splices a `&str` into it, so it can only serve a receiver and a
-    // replacement that are both really UTF-8. Anything else takes the
-    // byte route, where `get_range` walks the declared encoding and
-    // `bytesplice_with` settles the result's encoding and code range.
-    //
-    // The two sides are judged differently. The receiver keeps its
-    // encoding, and the `&str` path would rebuild it as UTF-8, so an
-    // ASCII-only EUC-JP receiver has to stay on the byte route as much as
-    // a multibyte one: its declared encoding decides. The replacement
-    // only has to survive the trip through a `&str`, which ASCII-only
-    // bytes do whatever their encoding, and which broken UTF-8 does not:
-    // encoding alone cannot say, since ASCII-8BIT is `valid_encoding?`
-    // whatever its bytes while UTF-8 may be broken. A UTF-8 receiver
-    // holding broken bytes is no more rebuildable as a Rust String than a
-    // EUC-JP one, so its code range is asked as well.
-    let recv_inner = self_.as_rstring_inner();
-    let recv_is_utf8 = recv_inner.encoding().is_utf8_compatible() && recv_inner.is_valid_encoding();
-    let subst_is_utf8 = subst_inner.is_ascii_only()
-        || (subst_inner.encoding().is_utf8_compatible() && subst_inner.is_valid_encoding());
-    if !recv_is_utf8 || !subst_is_utf8 {
-        let inner = self_.as_rstring_inner();
-        let char_len = inner.char_length();
-        let (start, len) = match target {
-            Target::Index(idx, len) => {
-                let start = if idx == char_len as i64 {
-                    char_len
-                } else {
-                    match conv_index(idx, char_len) {
-                        Some(i) => i,
-                        None => return Err(index_out_of_string(idx)),
-                    }
-                };
-                let len = match len {
-                    Some(len) => len,
-                    None if start == char_len => 0,
-                    None => 1,
-                };
-                (start, len)
-            }
-            Target::Range(start_raw, end_raw, exclude_end) => {
-                match assign_range_beg_count(start_raw, end_raw, exclude_end, char_len) {
-                    Some(v) => v,
-                    None => return Err(assign_range_error(start_raw, end_raw, exclude_end)),
+    // `get_range` walks the receiver's declared encoding (O(1) on a
+    // single-byte-optimizable one) and `bytesplice_with` settles the
+    // result's encoding and code range from the two operands, so the
+    // receiver is spliced in place whatever it holds. (A valid UTF-8
+    // receiver used to be rebuilt through a Rust `String`: two copies
+    // and three scans of the whole receiver for one `s[i] = c`, #2658.)
+    let inner = self_.as_rstring_inner();
+    let char_len = inner.char_length();
+    let (start, len) = match target {
+        Target::Index(idx, len) => {
+            let start = if idx == char_len as i64 {
+                char_len
+            } else {
+                match conv_index(idx, char_len) {
+                    Some(i) => i,
+                    None => return Err(index_out_of_string(idx)),
                 }
-            }
-        };
-        let r = inner.get_range(start, len);
-        replace_byte_range(globals, self_, r.start, r.end, subst_inner)?;
-        return Ok(arg_val);
-    }
-    let subst = subst_inner.to_str()?;
-    // The result's encoding is the one `rb_enc_check` negotiated — the
-    // receiver's own for a 7-bit replacement — not UTF-8 because the
-    // splice ran on a UTF-8 view.
-    let result_enc = recv_inner
-        .compatible_encoding(subst_inner)
-        .unwrap_or_else(|| recv_inner.encoding());
-    let mut lhs = self_.expect_string(globals)?;
-    let len = lhs.chars().count();
-    match target {
-        Target::Index(idx, len_arg) => {
-            index_assign_by_int(&mut lhs, idx, len_arg, &subst, len)?;
+            };
+            let len = match len {
+                Some(len) => len,
+                None if start == char_len => 0,
+                None => 1,
+            };
+            (start, len)
         }
         Target::Range(start_raw, end_raw, exclude_end) => {
-            let char_len = len;
-            // CRuby: a positive Range begin past `length` raises, but
-            // begin == length is allowed (appends).
-            let (start_char, count) =
-                match assign_range_beg_count(start_raw, end_raw, exclude_end, char_len) {
-                    Some(v) => v,
-                    None => return Err(assign_range_error(start_raw, end_raw, exclude_end)),
-                };
-            let byte_start = lhs
-                .char_indices()
-                .nth(start_char)
-                .map(|(i, _)| i)
-                .unwrap_or(lhs.len());
-            let byte_end = if count == 0 {
-                byte_start
-            } else {
-                lhs.char_indices()
-                    .nth(start_char + count)
-                    .map(|(i, _)| i)
-                    .unwrap_or(lhs.len())
-            };
-            lhs.replace_range(byte_start..byte_end, &subst);
+            match assign_range_beg_count(start_raw, end_raw, exclude_end, char_len) {
+                Some(v) => v,
+                None => return Err(assign_range_error(start_raw, end_raw, exclude_end)),
+            }
         }
-    }
-    self_.ensure_not_frozen(&globals.store)?;
-    *lfp.self_val().as_rstring_inner_mut() =
-        RStringInner::from_encoding_scanned(lhs.as_bytes(), result_enc);
+    };
+    let r = inner.get_range(start, len);
+    replace_byte_range(globals, self_, r.start, r.end, subst_inner)?;
     Ok(arg_val)
 }
 
@@ -2057,46 +2029,6 @@ fn index_assign(
 /// the receiver.
 fn index_out_of_string(idx: i64) -> MonorubyErr {
     MonorubyErr::indexerr(format!("index {idx} out of string"))
-}
-
-/// Integer-index assignment (`s[idx] = val` / `s[idx, len] = val`), the
-/// length already converted and checked not to be negative.
-/// Allows the special case `""[0] = "..."` and `s[length] = "..."`
-/// (append) per CRuby.
-fn index_assign_by_int(
-    lhs: &mut String,
-    idx: i64,
-    len_arg: Option<usize>,
-    subst: &str,
-    char_len: usize,
-) -> Result<()> {
-    let start = if idx == char_len as i64 {
-        // Append at end.
-        char_len
-    } else {
-        match conv_index(idx, char_len) {
-            Some(i) => i,
-            None => return Err(index_out_of_string(idx)),
-        }
-    };
-    let byte_start = lhs
-        .char_indices()
-        .nth(start)
-        .map(|(i, _)| i)
-        .unwrap_or(lhs.len());
-    let len = match len_arg {
-        Some(len) => len,
-        // Single-arg form with index == length: append (length 0).
-        None if start == char_len => 0,
-        None => 1,
-    };
-    let byte_end = lhs
-        .char_indices()
-        .nth(start + len)
-        .map(|(i, _)| i)
-        .unwrap_or(lhs.len());
-    lhs.replace_range(byte_start..byte_end, subst);
-    Ok(())
 }
 
 /// Locate the byte range to replace for `s[/regex/] = val` /
@@ -2208,6 +2140,15 @@ fn replace_byte_range(
     subst: &RStringInner,
 ) -> Result<()> {
     self_val.ensure_not_frozen(&globals.store)?;
+    // `s[i] = s`, `s.prepend(s)`: the splice may reallocate the buffer
+    // the replacement would be read from, so it reads a copy.
+    let snapshot;
+    let subst = if std::ptr::eq(subst, self_val.as_rstring_inner()) {
+        snapshot = subst.clone();
+        &snapshot
+    } else {
+        subst
+    };
     let inner = self_val.as_rstring_inner_mut();
     inner.bytesplice_with(start, end - start, subst, &globals.store)
 }
@@ -3174,6 +3115,169 @@ fn deleted_prefix_length(
         return Ok(None);
     }
     Ok(Some(arg_bytes.len()))
+}
+
+/// The byte length `suffix` deletes from `self_val`, zero when it
+/// deletes nothing.
+///
+/// `deleted_suffix_length`: a suffix that is broken in its own encoding
+/// deletes nothing, before the encodings are compared; one that would
+/// cut a character in half deletes nothing either.
+fn deleted_suffix_length(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    suffix: Value,
+) -> Result<usize> {
+    let suffix = replacement_string(vm, globals, suffix)?;
+    // Read after the conversion, whose `to_str` may have changed the
+    // receiver.
+    let inner = self_val.as_rstring_inner();
+    let suffix_inner = suffix.as_rstring_inner();
+    if !suffix_inner.is_valid_encoding() {
+        return Ok(0);
+    }
+    let self_enc = inner.encoding();
+    let self_bytes = inner.as_bytes();
+    check_encoding_compat(self_enc, self_bytes, suffix_inner, globals)?;
+    let suffix_bytes = suffix_inner.as_bytes();
+    if self_bytes.ends_with(suffix_bytes)
+        && (inner.is_known_single_byte()
+            || enc_char_boundary(self_enc, self_bytes, self_bytes.len() - suffix_bytes.len()))
+    {
+        return Ok(suffix_bytes.len());
+    }
+    Ok(0)
+}
+
+///
+/// ### String#delete_suffix
+///
+/// - delete_suffix(suffix) -> String
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/String/i/delete_suffix.html]
+#[monoruby_builtin]
+fn delete_suffix(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let self_ = lfp.self_val();
+    let cut = deleted_suffix_length(vm, globals, self_, arg0)?;
+    let len = self_.as_rstring_inner().len();
+    Ok(string_substring(self_, 0, len - cut))
+}
+
+///
+/// ### String#delete_suffix!
+///
+/// - delete_suffix!(suffix) -> self | nil
+///
+/// [https://docs.ruby-lang.org/ja/latest/method/String/i/delete_suffix=21.html]
+#[monoruby_builtin]
+fn delete_suffix_(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    // A frozen receiver raises whether or not the suffix matches.
+    lfp.self_val().ensure_string_mutable(vm, globals)?;
+    let mut self_ = lfp.self_val();
+    let cut = deleted_suffix_length(vm, globals, self_, arg0)?;
+    // Deleting nothing is "no change", not a successful deletion.
+    if cut == 0 {
+        return Ok(Value::nil());
+    }
+    let inner = self_.as_rstring_inner();
+    let rest = RStringInner::from_substring(inner, 0, inner.len() - cut);
+    self_.replace_with_inner(rest);
+    Ok(self_)
+}
+
+///
+/// ### String#prepend
+///
+/// - prepend(*others) -> self
+///
+/// `rb_str_prepend_multi`: one argument is spliced in at the front
+/// (`rb_str_update(str, 0, 0, arg)`); several are gathered into one head
+/// first, since splicing them one at a time would re-read an argument
+/// that *is* the receiver after it has grown (`s.prepend(s, s)`).
+#[monoruby_builtin]
+fn prepend(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[variadic] args: &[Value],
+) -> Result<Value> {
+    // `str_modifiable` comes first, whatever the arguments are.
+    lfp.self_val().ensure_string_mutable(vm, globals)?;
+    let self_ = lfp.self_val();
+    match args.len() {
+        0 => {}
+        1 => {
+            let head = replacement_string(vm, globals, args[0])?;
+            check_replacement_encoding_compat(globals, self_, head)?;
+            replace_byte_range(globals, self_, 0, 0, head.as_rstring_inner())?;
+        }
+        _ => vm.with_temp_scope(|vm| {
+            let head = Value::string_from_inner(RStringInner::from_encoding(b"", Encoding::UTF8));
+            vm.temp_push(head);
+            for &arg in args {
+                let part = replacement_string(vm, globals, arg)?;
+                shl_inner(vm, globals, head, part)?;
+            }
+            check_replacement_encoding_compat(globals, self_, head)?;
+            replace_byte_range(globals, self_, 0, 0, head.as_rstring_inner())
+        })?,
+    }
+    Ok(self_)
+}
+
+///
+/// ### String#concat
+///
+/// - concat(*others) -> self
+///
+/// `rb_str_concat_multi`: one argument is `<<`; several are gathered
+/// into a buffer first and appended in one go, so an argument that *is*
+/// the receiver contributes the value it had on entry (`s.concat(s, s)`
+/// triples it). The buffer carries the receiver's encoding, so that a
+/// codepoint argument is read as it would have been against the
+/// receiver.
+#[monoruby_builtin]
+fn concat(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    #[variadic] args: &[Value],
+) -> Result<Value> {
+    let self_ = lfp.self_val();
+    if args.len() == 1 {
+        return shl_inner(vm, globals, self_, args[0]);
+    }
+    // `str_modifiable` comes first, whatever the arguments are.
+    lfp.self_val().ensure_string_mutable(vm, globals)?;
+    if args.is_empty() {
+        return Ok(self_);
+    }
+    vm.with_temp_scope(|vm| {
+        let buf = Value::string_from_inner(RStringInner::from_encoding(
+            b"",
+            self_.as_rstring_inner().encoding(),
+        ));
+        vm.temp_push(buf);
+        for &arg in args {
+            shl_inner(vm, globals, buf, arg)?;
+        }
+        shl_inner(vm, globals, self_, buf)
+    })
 }
 
 ///
@@ -13142,6 +13246,10 @@ fn replace(
     arg0: Value,
 ) -> Result<Value> {
     lfp.self_val().ensure_string_mutable(vm, globals)?;
+    // `rb_str_replace`: replacing a String with itself is done already.
+    if arg0.id() == lfp.self_val().id() {
+        return Ok(lfp.self_val());
+    }
     // Preserve the source string's bytes *and* its encoding (CRuby's
     // `String#replace` copies both). `coerce_to_string` returned a
     // bare Rust String which loses encoding information; instead we

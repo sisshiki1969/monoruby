@@ -5701,6 +5701,10 @@ impl RStringInner {
             && is_utf8_char_boundary(self.as_bytes(), start)
             && is_utf8_char_boundary(self.as_bytes(), end);
 
+        // Whether the bytes about to go held a non-ASCII character: if
+        // they did, it may have been the receiver's last one.
+        let removes_non_ascii = !self.as_bytes()[start..end].is_ascii();
+
         self.splice_bytes(start, end, repl_bytes);
         self.ty = result_enc;
 
@@ -5717,7 +5721,19 @@ impl RStringInner {
         // UTF-8 (or pure ASCII) and the splice respects character
         // boundaries — the result is well-formed UTF-8 too.
         if utf8_boundaries_ok && matches!(repl_cr, CodeRange::SevenBit | CodeRange::Valid) {
-            self.cr.set(CodeRange::Valid);
+            // Well-formed, but 7-bit or not is only known when a
+            // non-ASCII character surely remains: one the replacement
+            // brings, or one the splice did not touch. Otherwise the
+            // range is left to be scanned when it is asked for, as
+            // `rb_str_update_0` leaves it (`"aéa"[1] = "e"` is
+            // `ascii_only?`).
+            let known_valid = matches!(repl_cr, CodeRange::Valid)
+                || (matches!(prev_cr, CodeRange::Valid) && !removes_non_ascii);
+            self.cr.set(if known_valid {
+                CodeRange::Valid
+            } else {
+                CodeRange::Unknown
+            });
             return Ok(());
         }
         // Slow path: re-classify the whole buffer. Caching the
