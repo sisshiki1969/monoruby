@@ -711,6 +711,22 @@ fn forwarded_set_arguments_core(
         for i in (sp + 1)..pos_args {
             buf.push(unsafe { *args_ptr.sub(i) });
         }
+        // A last value that is a `ruby2_keywords` Hash is keywords in
+        // flight (`ruby2_keywords def m(*args) = super`): what it becomes
+        // for this callee, its keywords or an unflagged copy, is the
+        // generic path's to decide. A callee with a rest parameter is
+        // left as it was: there CRuby keeps the flag on a Hash that
+        // reaches a required or optional parameter, as the build below
+        // does.
+        if !globals.store[callee_fid].is_rest()
+            && buf.last().is_some_and(|v| {
+                v.try_hash_ty().is_some() && v.as_hashmap_inner().ruby2_keywords_flag()
+            })
+        {
+            return set_callee_frame_arguments(
+                vm, globals, callid, callee_fid, callee_lfp, caller_lfp,
+            );
+        }
         fill_positional_args1(callee_lfp, &globals.store[callee_fid], &buf)?;
         store_empty_kw_rest(globals, callee_lfp, callee_fid);
         Ok(())

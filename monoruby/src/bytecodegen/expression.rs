@@ -994,7 +994,8 @@ impl<'a> BytecodeGen<'a> {
                 // Run `ensure` blocks nested inside the loop before
                 // re-executing the body.
                 self.gen_loop_pending_ensures(ensure_depth)?;
-                // Use the `Redo` op (a `goto` via the error path) rather than a
+                // Use the `Redo` op (a `goto` via the error path in the
+                // interpreter, a side exit in compiled code) rather than a
                 // plain `Br`: its target can sit in the middle of the loop body
                 // (skipping the condition) without the JIT seeing a second
                 // back-edge into the loop, which its loop analysis can't merge.

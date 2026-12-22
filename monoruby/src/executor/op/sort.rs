@@ -33,7 +33,24 @@ impl Executor {
     /// error for a `Float`/`Bignum` comparator and swallowed the
     /// `ArgumentError` for `nil` (#1076).
     ///
+    #[inline]
     pub(crate) fn cmpint(
+        &mut self,
+        globals: &mut Globals,
+        res: Value,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<std::cmp::Ordering> {
+        // What a comparator answers all but always, and all a sort's
+        // inner loop should have to look at.
+        match res.try_fixnum() {
+            Some(i) => Ok(i.cmp(&0)),
+            None => self.cmpint_slow(globals, res, lhs, rhs),
+        }
+    }
+
+    #[inline(never)]
+    fn cmpint_slow(
         &mut self,
         globals: &mut Globals,
         res: Value,
@@ -169,7 +186,7 @@ pub(crate) fn cmp_redefined(globals: &Globals, class: ClassId) -> bool {
 /// class gets its own `sort_unstable_by*` call rather than one call through
 /// a shared comparator, so the key extraction is monomorphic and inlines.
 ///
-fn sort_homogeneous(globals: &Globals, vec: &mut [Value]) -> bool {
+pub(crate) fn sort_homogeneous(globals: &Globals, vec: &mut [Value]) -> bool {
     if vec.len() < 2 {
         return true;
     }

@@ -3003,7 +3003,6 @@ pub(super) enum AsmInst {
     },
     Raise,
     Retry(BytecodePtr),
-    Redo(BytecodePtr),
     EnsureEnd {
         /// The `EnsureEnd` instruction's own pc, for the re-raise path's
         /// exception-table lookup in `handle_error`.
@@ -4809,7 +4808,6 @@ impl AsmInst {
                 | Self::SplicedExitToOuter { .. }
                 | Self::Raise
                 | Self::Retry(_)
-                | Self::Redo(_)
                 | Self::Deopt(_)
                 | Self::RecompileDeopt { .. }
                 | Self::RecompileDeoptSpecialized { .. }

@@ -1474,10 +1474,6 @@ impl Codegen {
                 let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
                 self.emit_retry(pc, loop_jit_spill_bytes);
             }
-            AsmInst::Redo(pc) => {
-                let loop_jit_spill_bytes = frame.loop_jit_spill_bytes;
-                self.emit_redo(pc, loop_jit_spill_bytes);
-            }
             AsmInst::EnsureEnd {
                 pc,
                 spliced_break,
