@@ -8,7 +8,9 @@
 //! which monoruby does not call. `src/onigmo/api.c` is built with
 //! `-DNARAKU_ONIGMO_XCHECK` against `csrc/naraku_onigmo_xcheck.h`, so a
 //! matching through the Onigmo-compatible API (the C extension layer's
-//! `onig_search`) sees `Regexp.timeout` too.
+//! `onig_search`) sees `Regexp.timeout` too. Everything is built with
+//! `-DNARAKU_XALLOCATOR` against `csrc/naraku_xallocator.h`, which counts
+//! the bytes naraku allocates so that the interpreter's collector can.
 //!
 //! naraku's Makefile builds with `-Werror` and a long warning list; that is
 //! for its own development (and GCC 13 trips over it), so none of it is
@@ -89,11 +91,13 @@ fn compile(naraku: &Path, include: &Path, csrc: &Path) {
         .include(include)
         .include(csrc)
         .define("NARAKU_ONIGMO_XCHECK", None)
+        .define("NARAKU_XALLOCATOR", None)
         .opt_level(2)
         .warnings(false)
         .extra_warnings(false)
         .files(&files)
         .file(csrc.join("xcheck.c"))
+        .file(csrc.join("xallocator.c"))
         .file(csrc.join("jit_view.c"));
     cc.compile("naraku");
 }

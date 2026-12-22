@@ -1,20 +1,96 @@
 use super::*;
 use naraku_regex::{Captures, OnigmoEncoding, Regex};
 use crate::fork::{ForkGuard, ForkableRwLock};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+/// The compile cache: a `Regexp.new` of a source some live Regexp was
+/// built from is a lookup, not a compile. See [`CompileCache`] for what
+/// it keeps alive (nearly nothing).
+///
 /// Process-global like the identifier table, and taken for writing by
 /// every compile that misses, so a `fork(2)` on one OS thread can catch
 /// another thread inside it; the forking thread takes it first
 /// ([`prepare_fork`]) and the child replaces it (`crate::fork`).
-static REGEX_CACHE: ForkableRwLock<RegexCache> = ForkableRwLock::new(RegexCache::new);
+static REGEX_CACHE: ForkableRwLock<RegexCache> = ForkableRwLock::new(RegexCache::default);
 
 /// The native-encoding compile cache (see [`RegexpInner::native_regex`]):
 /// the regular [`REGEX_CACHE`] is keyed on the UTF-8-view pattern, native
 /// compiles use the raw source bytes, so they get their own.
-type NativeRegexCache = HashMap<(Vec<u8>, u32, OnigmoEncoding), Arc<Regex>>;
+type NativeRegexCache = CompileCache<(Vec<u8>, u32, OnigmoEncoding), Regex>;
 static NATIVE_CACHE: ForkableRwLock<NativeRegexCache> =
     ForkableRwLock::new(NativeRegexCache::default);
+
+/// A cache of compiled patterns that does not own them.
+///
+/// The table holds `Weak`s: a compiled pattern lives as long as some
+/// `RegexpInner` holds it, and is freed with the last one, as CRuby
+/// frees a pattern with its Regexp. A table of `Arc`s kept every pattern
+/// a process ever compiled, so one that builds regexps from its input
+/// (`Regexp.new(line)`, `/#{word}/`, `str.match?(word)`) grew without
+/// bound (#2578).
+///
+/// The last [`Self::RECENT`] compiles are held strongly as well, in a
+/// ring. Without it a pattern compiled for a single call and dropped
+/// when the call returns (the regexp a String pattern is turned into,
+/// which never becomes an object) would be compiled again by the next
+/// call; CRuby keeps one such pattern (`rb_reg_regcomp`'s `reg_cache`).
+#[derive(Debug)]
+struct CompileCache<K, V> {
+    table: HashMap<K, Weak<V>>,
+    /// The most recent compiles, oldest overwritten first.
+    recent: Vec<Arc<V>>,
+    /// The slot of `recent` the next compile takes, once it is full.
+    next: usize,
+    /// The table size at which its dead entries are removed next: twice
+    /// what the last removal left, so the walks stay amortized O(1) per
+    /// insert and the table stays within twice the live entries.
+    prune_at: usize,
+}
+
+impl<K, V> Default for CompileCache<K, V> {
+    fn default() -> Self {
+        Self {
+            table: HashMap::default(),
+            recent: Vec::new(),
+            next: 0,
+            prune_at: Self::PRUNE_MIN,
+        }
+    }
+}
+
+impl<K, V> CompileCache<K, V> {
+    /// How many of the latest compiles the cache itself keeps alive.
+    const RECENT: usize = 64;
+    /// The table is not walked for dead entries below this size.
+    const PRUNE_MIN: usize = 1024;
+}
+
+impl<K: std::hash::Hash + Eq, V> CompileCache<K, V> {
+    /// The compiled pattern for `key`, if anything still holds it.
+    fn get(&self, key: &K) -> Option<Arc<V>> {
+        self.table.get(key)?.upgrade()
+    }
+
+    /// Record a fresh compile.
+    fn insert(&mut self, key: K, compiled: &Arc<V>) {
+        if self.table.len() >= self.prune_at {
+            self.table.retain(|_, entry| entry.strong_count() != 0);
+            self.prune_at = (self.table.len() * 2).max(Self::PRUNE_MIN);
+        }
+        self.table.insert(key, Arc::downgrade(compiled));
+        if self.recent.len() < Self::RECENT {
+            self.recent.push(compiled.clone());
+        } else {
+            self.recent[self.next] = compiled.clone();
+            self.next = (self.next + 1) % Self::RECENT;
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.table.len()
+    }
+}
 
 /// Both compile caches' locks, held across a `fork(2)` — see
 /// [`crate::fork`].
@@ -65,8 +141,7 @@ fn queue_regexp_warnings(regex: &Regex) {
     });
 }
 
-#[derive(Debug, Default)]
-struct RegexCache(HashMap<(String, u32, OnigmoEncoding), Arc<CachedRegex>>);
+type RegexCache = CompileCache<(String, u32, OnigmoEncoding), CachedRegex>;
 
 /// A compiled pattern as the cache holds it, shared by every
 /// `RegexpInner` built from the same (pattern, option, encoding), with
@@ -102,12 +177,6 @@ impl std::ops::Deref for CachedRegex {
     type Target = Regex;
     fn deref(&self) -> &Regex {
         &self.engine
-    }
-}
-
-impl RegexCache {
-    fn new() -> Self {
-        Self(HashMap::default())
     }
 }
 
@@ -1778,19 +1847,18 @@ impl RegexpInner {
         } else {
             expand_unicode_braces(&reg_str)?
         };
-        match REGEX_CACHE
-            .write()
-            .unwrap()
-            .0
-            .entry((pattern.clone(), onigmo_option, encoding))
-        {
-            std::collections::hash_map::Entry::Occupied(entry) => {
+        let key = (pattern, onigmo_option, encoding);
+        // (The guard is a temporary: the lock is not held over the
+        // compile, nor when the cached pattern is dropped.)
+        let cached = REGEX_CACHE.read().unwrap().get(&key);
+        match cached {
+            Some(regex) => {
                 // The cached Regex still carries its compile-time
                 // diagnostics; CRuby re-warns on every compile of the
                 // same pattern, so re-queue on cache hits too.
-                queue_regexp_warnings(entry.get());
+                queue_regexp_warnings(&regex);
                 Ok(RegexpInner {
-                    regex: entry.get().clone(),
+                    regex,
                     source,
                     encoding,
                     declared_encoding,
@@ -1803,9 +1871,11 @@ impl RegexpInner {
                     timeout: 0,
                 })
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
+            None => {
+                let pattern = &key.0;
+                crate::alloc::count_regexp_heap();
                 let compiled =
-                    Regex::new_with_option_and_encoding(&pattern, onigmo_option, encoding).or_else(
+                    Regex::new_with_option_and_encoding(pattern, onigmo_option, encoding).or_else(
                         |err| {
                             // An unpinned US-ASCII pattern whose byte escapes
                             // spell no UTF-8 (`\xff`): CRuby compiles it under
@@ -1820,7 +1890,7 @@ impl RegexpInner {
                                 && source.is_ascii()
                             {
                                 Regex::new_with_option_and_encoding(
-                                    &pattern,
+                                    pattern,
                                     onigmo_option,
                                     OnigmoEncoding::ASCII,
                                 )
@@ -1834,7 +1904,7 @@ impl RegexpInner {
                     Ok(regexp) => {
                         queue_regexp_warnings(&regexp);
                         let regex = Arc::new(CachedRegex::new(regexp));
-                        entry.insert(regex.clone());
+                        REGEX_CACHE.write().unwrap().insert(key, &regex);
                         Ok(RegexpInner {
                             regex,
                             source,
@@ -1935,17 +2005,20 @@ impl RegexpInner {
             onigmo_option,
             encoding,
         );
-        let cached = REGEX_CACHE.read().unwrap().0.get(&key).cloned();
+        let cached = REGEX_CACHE.read().unwrap().get(&key);
         let regex = match cached {
             Some(re) => {
                 queue_regexp_warnings(&re);
                 re
             }
-            None => match Regex::new_bytes_with_encoding(pattern, onigmo_option, encoding) {
+            None => match {
+                crate::alloc::count_regexp_heap();
+                Regex::new_bytes_with_encoding(pattern, onigmo_option, encoding)
+            } {
                 Ok(regexp) => {
                     queue_regexp_warnings(&regexp);
                     let re = Arc::new(CachedRegex::new(regexp));
-                    REGEX_CACHE.write().unwrap().0.insert(key, re.clone());
+                    REGEX_CACHE.write().unwrap().insert(key, &re);
                     re
                 }
                 Err(err) => {
@@ -2317,13 +2390,15 @@ impl RegexpInner {
             };
         let pattern: &[u8] = rewritten.as_deref().unwrap_or(&self.source);
         let key = (pattern.to_vec(), option, enc);
-        let re = if let Some(re) = NATIVE_CACHE.read().unwrap().get(&key) {
-            re.clone()
+        let cached = NATIVE_CACHE.read().unwrap().get(&key);
+        let re = if let Some(re) = cached {
+            re
         } else {
+            crate::alloc::count_regexp_heap();
             match Regex::new_bytes_with_encoding(pattern, option, enc) {
                 Ok(re) => {
                     let re = Arc::new(re);
-                    NATIVE_CACHE.write().unwrap().insert(key, re.clone());
+                    NATIVE_CACHE.write().unwrap().insert(key, &re);
                     re
                 }
                 Err(err) => return Err(MonorubyErr::regexerr(err.to_string())),
@@ -4539,11 +4614,8 @@ mod regex_cache_tests {
 
     #[test]
     fn cache_hit_returns_same_arc() {
-        // First call lands in the Vacant arm and inserts an Arc<CachedRegex>;
-        // second call lands in the Occupied arm and clones the same
-        // Arc back out. Both pass through the cache lookup chain
-        // (`REGEX_CACHE.write().unwrap().0.entry(...)`), exercising
-        // the `.0` field access on the RegexCache tuple struct.
+        // The first call compiles and records the pattern; the second
+        // finds it, since `r1` holds it.
         let r1 = RegexpInner::with_option_and_encoding(SRC_HIT, 0, OnigmoEncoding::UTF8)
             .expect("first compile");
         let r2 = RegexpInner::with_option_and_encoding(SRC_HIT, 0, OnigmoEncoding::UTF8)
@@ -4552,6 +4624,112 @@ mod regex_cache_tests {
             Arc::ptr_eq(&r1.regex, &r2.regex),
             "second compile should reuse the cached Arc<CachedRegex>",
         );
+    }
+
+    /// A pattern nothing holds any more is freed, where the cache used
+    /// to keep every pattern for the life of the process (#2578). The
+    /// cache itself holds the latest compiles, so the pattern goes once
+    /// that many others have been compiled after it.
+    #[test]
+    fn cache_frees_a_pattern_with_its_last_holder() {
+        let src = "regex_cache_tests::cache_frees_a_pattern_with_its_last_holder";
+        let re = RegexpInner::with_option_and_encoding(src, 0, OnigmoEncoding::UTF8).unwrap();
+        let held = Arc::downgrade(&re.regex);
+        let other = |i: usize| {
+            RegexpInner::with_option_and_encoding(format!("{src}/{i}"), 0, OnigmoEncoding::UTF8)
+                .unwrap()
+        };
+        // Held by `re`: however many compiles follow, it is the cached
+        // one. (Other tests compile too, which changes nothing here.)
+        for i in 0..RegexCache::RECENT + 1 {
+            other(i);
+        }
+        let again = RegexpInner::with_option_and_encoding(src, 0, OnigmoEncoding::UTF8).unwrap();
+        assert!(Arc::ptr_eq(&re.regex, &again.regex));
+        drop((re, again));
+        assert!(
+            held.upgrade().is_none(),
+            "the cache kept a dropped pattern alive"
+        );
+        // And it compiles again.
+        RegexpInner::with_option_and_encoding(src, 0, OnigmoEncoding::UTF8).unwrap();
+    }
+
+    /// The same for the native-encoding compiles.
+    #[test]
+    fn native_cache_frees_a_pattern_with_its_last_holder() {
+        let compile = |src: &str| {
+            let re = RegexpInner::with_option_and_encoding(src, 0, OnigmoEncoding::UTF8).unwrap();
+            let native = re.native_regex(OnigmoEncoding::EUC_JP).unwrap();
+            assert!(Arc::ptr_eq(
+                &native,
+                &re.native_regex(OnigmoEncoding::EUC_JP).unwrap()
+            ));
+            native
+        };
+        let src = "regex_cache_tests::native_cache_frees_a_pattern_with_its_last_holder";
+        let held = Arc::downgrade(&compile(src));
+        for i in 0..NativeRegexCache::RECENT + 1 {
+            compile(&format!("{src}/{i}"));
+        }
+        assert!(
+            held.upgrade().is_none(),
+            "the cache kept a dropped pattern alive"
+        );
+    }
+
+    /// A pattern dropped right after its use is still there for the next
+    /// use: the regexp a String pattern is compiled to for one call.
+    #[test]
+    fn compile_cache_holds_the_latest_compiles() {
+        type Cache = CompileCache<usize, usize>;
+        let mut cache = Cache::default();
+        cache.insert(0, &Arc::new(0));
+        for i in 1..Cache::RECENT {
+            cache.insert(i, &Arc::new(i));
+            assert_eq!(cache.get(&0).as_deref(), Some(&0), "after {i} more");
+        }
+        cache.insert(Cache::RECENT, &Arc::new(Cache::RECENT));
+        assert_eq!(cache.get(&0), None);
+        // The ring keeps going round: each compile drops the oldest.
+        for i in 1..=Cache::RECENT * 3 {
+            assert_eq!(cache.get(&i).as_deref(), Some(&i));
+            let next = Cache::RECENT + i;
+            cache.insert(next, &Arc::new(next));
+            assert_eq!(cache.get(&i), None);
+            assert_eq!(cache.get(&next).as_deref(), Some(&next));
+        }
+        // What something else holds stays, whatever its age.
+        let kept = Arc::new(usize::MAX);
+        cache.insert(usize::MAX, &kept);
+        for i in 0..Cache::RECENT * 2 {
+            cache.insert(1_000_000 + i, &Arc::new(i));
+        }
+        assert!(Arc::ptr_eq(&cache.get(&usize::MAX).unwrap(), &kept));
+    }
+
+    /// The table does not grow with the patterns that have come and
+    /// gone: their entries are removed, at most twice the live ones
+    /// (and `PRUNE_MIN`) staying behind.
+    #[test]
+    fn compile_cache_forgets_dead_entries() {
+        type Cache = CompileCache<usize, usize>;
+        let mut cache = Cache::default();
+        let kept: Vec<_> = (0..100).map(Arc::new).collect();
+        for (i, v) in kept.iter().enumerate() {
+            cache.insert(i, v);
+        }
+        for i in 100..100_000 {
+            cache.insert(i, &Arc::new(i));
+            assert!(
+                cache.len() <= Cache::PRUNE_MIN,
+                "{} entries after {i}",
+                cache.len()
+            );
+        }
+        for (i, v) in kept.iter().enumerate() {
+            assert!(Arc::ptr_eq(&cache.get(&i).unwrap(), v));
+        }
     }
 
     #[test]

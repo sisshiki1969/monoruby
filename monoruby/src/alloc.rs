@@ -289,21 +289,22 @@ thread_local! {
     static MALLOC_DELTA: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
 thread_local! {
-    /// Everything this thread has passed to [`malloc_account`], never
-    /// flushed or reset: what a test reads to see its own allocations
-    /// and frees, which `MALLOC_AMOUNT` mixes with those of every other
-    /// test running in the process.
-    static THREAD_MALLOC_NET: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// What this thread has moved out of `MALLOC_DELTA` into
+    /// `MALLOC_AMOUNT` so far (see [`thread_malloc_net`]). Written only
+    /// when a batch is flushed.
+    static MALLOC_FLUSHED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 /// Net tracked bytes the calling thread has allocated (and not freed)
 /// through the global allocator so far. A difference of two reads is
-/// exactly what the thread allocated minus what it freed in between.
-#[cfg(test)]
+/// exactly what the thread allocated minus what it freed in between,
+/// which `MALLOC_AMOUNT` mixes with what every other thread did: the
+/// sweep reads it to learn what it freed, and a test to see its own
+/// allocations.
 pub(crate) fn thread_malloc_net() -> isize {
-    THREAD_MALLOC_NET.with(|n| n.get())
+    MALLOC_FLUSHED.try_with(|f| f.get()).unwrap_or(0)
+        + MALLOC_DELTA.try_with(|d| d.get()).unwrap_or(0)
 }
 
 /// Record `delta` bytes of tracked malloc growth (negative: shrinkage).
@@ -311,8 +312,6 @@ pub(crate) fn thread_malloc_net() -> isize {
 /// which is the only time the GC trigger needs checking.
 #[inline]
 fn malloc_account(delta: isize) -> Option<usize> {
-    #[cfg(test)]
-    let _ = THREAD_MALLOC_NET.try_with(|n| n.set(n.get() + delta));
     match MALLOC_DELTA.try_with(|d| {
         let v = d.get() + delta;
         if v.abs() < MALLOC_FLUSH {
@@ -331,8 +330,33 @@ fn malloc_account(delta: isize) -> Option<usize> {
     }
 }
 
+/// Count the regexp engine's C heap in `MALLOC_AMOUNT`, from the first
+/// call on.
+///
+/// naraku allocates with libc's `malloc`, behind the global allocator's
+/// back, so a compiled pattern (a few kilobytes) weighed nothing on the
+/// malloc-driven GC trigger: a loop making Regexps ran a collection only
+/// when the arena filled, and held hundreds of megabytes of dead patterns
+/// in between (#2578). Called ahead of every compile; what naraku holds
+/// at the first one (an encoding's tables, at most) is charged here.
+pub(crate) fn count_regexp_heap() {
+    /// naraku allocated (or, negative, freed) `delta` bytes. Runs on
+    /// naraku's C stack: nothing here can panic.
+    unsafe extern "C" fn hook(delta: isize) {
+        if let Some(total) = malloc_account(delta) {
+            request_gc_if_malloc_over(total);
+        }
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let held = naraku_regex::set_heap_hook(hook);
+        malloc_account(held as isize);
+    });
+}
+
 #[cold]
 fn flush_malloc_delta(v: isize) -> Option<usize> {
+    let _ = MALLOC_FLUSHED.try_with(|f| f.set(f.get() + v));
     let total = MALLOC_AMOUNT.fetch_add(v, Ordering::Relaxed) + v;
     (v > 0).then_some(total.max(0) as usize)
 }
@@ -517,6 +541,7 @@ pub(crate) fn malloc_amount() -> usize {
     // Fold in this thread's pending batch first, so a thread reading the
     // amount around its own allocations sees them exactly.
     if let Ok(v) = MALLOC_DELTA.try_with(|d| d.replace(0)) {
+        let _ = MALLOC_FLUSHED.try_with(|f| f.set(f.get() + v));
         MALLOC_AMOUNT.fetch_add(v, Ordering::Relaxed);
     }
     malloc_amount_relaxed()
@@ -560,6 +585,13 @@ pub(crate) fn is_unswept_garbage<T: GCBox>(cell: &T) -> bool {
         let index = (*page).get_index(ptr);
         (*page).mark_bits[index / 64] & (1 << (index % 64)) == 0
     }
+}
+
+/// The `MALLOC_AMOUNT` at which the next collection is requested, when
+/// `live` bytes of it are known (or, while a sweep is pending, assumed)
+/// to be live: half as much again, and at least `MALLOC_THRESHOLD` more.
+fn malloc_trigger(live: usize) -> usize {
+    live + (live / 2).max(MALLOC_THRESHOLD)
 }
 
 /// Request a GC at the next VM safepoint when live malloc has crossed the
@@ -955,6 +987,11 @@ pub struct Allocator<T: GCBox> {
     /// released to the OS, or when a malloc-driven collection request
     /// asks for the memory those cells hold (`gc`).
     salvage_pending: VecDeque<PageRef<T>>,
+    /// The tracked malloc amount the last collection saw, less what its
+    /// sweep has freed since: the amount that is live, once nothing of
+    /// that collection's garbage is left. The malloc trigger of the next
+    /// collection is derived from it (`note_swept`).
+    malloc_live: usize,
     /// `GC.start` asked for this collection (see [`request_gc`]): it must
     /// collect even if finishing the previous sweep already brought
     /// malloc under its threshold.
@@ -1435,6 +1472,7 @@ impl<T: GCBox> Allocator<T> {
             sweep_cursor: 0,
             unswept_free: 0,
             salvage_pending: VecDeque::new(),
+            malloc_live: 0,
             explicit_request: false,
             total_gc_counter: 0,
             minor_gc_count: 0,
@@ -2186,14 +2224,18 @@ impl<T: GCBox> Allocator<T> {
         if self.stress {
             crate::poll_flag::set_gc();
         }
-        let malloced = malloc_amount();
         // Allow malloc to grow by half the live amount (at least
         // MALLOC_THRESHOLD) before the next GC. Additive-only growth would
         // GC every 256 KB even on a multi-GB heap; the multiplicative term
         // keeps the trigger proportional so large but stable heaps don't
         // thrash, while small heaps (e.g. a `String#<<` loop) stay bounded.
-        let next_threshold = malloced + (malloced / 2).max(MALLOC_THRESHOLD);
-        MALLOC_GC_THRESHOLD.store(next_threshold, Ordering::Relaxed);
+        //
+        // What is live is not known yet: the amount still counts the
+        // buffers of every dead cell the sweep has not reached. The
+        // trigger starts from all of it and comes down as the sweep frees
+        // them (`note_swept`).
+        self.malloc_live = malloc_amount();
+        MALLOC_GC_THRESHOLD.store(malloc_trigger(self.malloc_live), Ordering::Relaxed);
         #[cfg(feature = "prof")]
         crate::prof::on_gc(
             kind == GcKind::Major,
@@ -2696,6 +2738,7 @@ impl<T: GCBox> Allocator<T> {
     /// what they hold, onto the free list.
     ///
     fn sweep_page(&mut self, mut pref: PageRef<T>) {
+        let held = thread_malloc_net();
         let mut anchor = T::new_invalid();
         let mut head = (&mut anchor) as *mut T;
         let mut log = free_log_enabled().then(Vec::new);
@@ -2741,6 +2784,7 @@ impl<T: GCBox> Allocator<T> {
         self.unswept_free -= c;
         self.total_freed_objects += freed;
         self.flush_free_log(log);
+        self.note_swept(held);
     }
 
     /// Whether the last collection's garbage still has pages to sweep.
@@ -2823,7 +2867,6 @@ impl<T: GCBox> Allocator<T> {
             self.free_pages.push_back(page);
         }
         self.release_excess_free_pages();
-        self.rearm_malloc_threshold();
         self.account_sweep_time(started);
     }
 
@@ -2832,8 +2875,10 @@ impl<T: GCBox> Allocator<T> {
         // SAFETY: a salvaged page is owned and no live object is on it.
         let page = unsafe { page.as_mut() };
         debug_assert!(page.sweep_pending);
+        let held = thread_malloc_net();
         self.total_freed_objects += page.drop_inner_cells();
         page.sweep_pending = false;
+        self.note_swept(held);
     }
 
     /// The sweep of the last collection is done: every dead cell it
@@ -2843,17 +2888,26 @@ impl<T: GCBox> Allocator<T> {
         self.unswept.clear();
         self.sweep_cursor = 0;
         self.unswept_free = 0;
-        self.rearm_malloc_threshold();
     }
 
-    /// The collection set the malloc trigger from the amount it saw,
-    /// which still counted the buffers of the cells it had not swept.
-    /// Once those are freed the amount is the live one, and the trigger
-    /// comes down to what an eager sweep would have set (never up).
-    fn rearm_malloc_threshold(&mut self) {
-        let malloced = malloc_amount();
-        let next = malloced + (malloced / 2).max(MALLOC_THRESHOLD);
-        MALLOC_GC_THRESHOLD.fetch_min(next, Ordering::Relaxed);
+    /// A page's dead cells were just dropped; `held` is
+    /// [`thread_malloc_net`] from before. What that freed was garbage in
+    /// the amount the collection set the malloc trigger from, so the
+    /// trigger comes down with it (never up), and is what an eager sweep
+    /// would have set once the last page is done.
+    ///
+    /// Reading the amount itself when the sweep completes does not do
+    /// this. The sweep advances only as fast as the program allocates
+    /// cells, so by then the buffers it freed have been replaced by as
+    /// many new ones, the amount is where the collection left it, and
+    /// the trigger stays at one and a half times live *plus garbage*: a
+    /// loop of short-lived Strings held ~190 MB of dead buffers (#2581).
+    fn note_swept(&mut self, held: isize) {
+        let freed = held - thread_malloc_net();
+        if freed > 0 {
+            self.malloc_live = self.malloc_live.saturating_sub(freed as usize);
+            MALLOC_GC_THRESHOLD.fetch_min(malloc_trigger(self.malloc_live), Ordering::Relaxed);
+        }
     }
 
     /// The start of a stretch of sweeping done outside the collection's
@@ -3364,6 +3418,66 @@ mod arena_size_tests {
         assert_eq!((2 * GIB) as usize / ALLOC_SIZE, arena_pages_within(15 * GIB / 2));
         assert_eq!(MIN_ARENA_PAGES, arena_pages_within(GIB));
         assert_eq!(MIN_ARENA_PAGES, arena_pages_within(0));
+    }
+}
+
+#[cfg(test)]
+mod malloc_trigger_tests {
+    use super::*;
+    use crate::Globals;
+
+    /// The malloc trigger is one and a half times what is live, and a
+    /// collection that leaves its sweep for later does not know what is:
+    /// the amount it sees still counts the buffers of the dead cells. It
+    /// has to come down by what the sweep frees, whenever that happens
+    /// (#2581: read again only at the end of the sweep, when the program
+    /// had replaced the freed buffers with new ones, it never came down).
+    ///
+    /// The bytes are counted per thread, so the other tests of this
+    /// process do not show; the trigger itself is theirs too, and is not
+    /// read here.
+    #[test]
+    fn the_sweep_takes_its_garbage_off_the_malloc_trigger() {
+        const STRINGS: usize = 20_000;
+        const LEN: usize = 1024;
+        let mut globals = Globals::new_test();
+        // The strings die together, so their pages die whole, and the
+        // ones the reserve keeps hold their cells until someone wants
+        // them. (A page that died in part is swept by the end of the
+        // run, when the open files are looked for.)
+        let code = format!(
+            r#"a = Array.new({STRINGS}) {{ "x" * {LEN} }}
+               a = nil
+               GC.start(immediate_sweep: false)
+               nil"#
+        );
+        let res = globals.run(code, std::path::Path::new("."));
+        assert!(res.is_ok(), "{:?}", res.err());
+        assert_eq!(malloc_trigger(0), MALLOC_THRESHOLD);
+        assert_eq!(malloc_trigger(1 << 30), 3 << 29);
+        // Under per-safepoint stress the program's own tail collects
+        // again, and what is left pending is not the point there.
+        if cfg!(feature = "gc-stress") {
+            return;
+        }
+        let (pending, live) = ALLOC.with(|alloc| {
+            let alloc = alloc.borrow();
+            (alloc.garbage_pending(), alloc.malloc_live)
+        });
+        assert!(pending, "the collection swept everything itself");
+        let held = thread_malloc_net();
+        ALLOC.with(|alloc| alloc.borrow_mut().complete_sweep());
+        let freed = held - thread_malloc_net();
+        assert!(
+            freed >= (STRINGS * LEN / 4) as isize,
+            "the sweep freed {freed} bytes"
+        );
+        // (Not to the byte: the list of free pages may have grown.)
+        let left = ALLOC.with(|alloc| alloc.borrow().malloc_live);
+        assert!(
+            (live - left).abs_diff(freed as usize) < 4096,
+            "{live} - {freed} -> {left}"
+        );
     }
 }
 

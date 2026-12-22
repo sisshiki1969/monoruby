@@ -302,6 +302,29 @@ pub(crate) enum Search {
     At,
 }
 
+/// The bytes naraku holds on the C heap, process-wide: the compiled
+/// patterns, their match states and the encodings' tables. naraku
+/// allocates with libc's `malloc`, so none of this goes through Rust's
+/// global allocator (`csrc/naraku_xallocator.h` counts it).
+pub fn heap_bytes() -> usize {
+    // SAFETY: an atomic load.
+    unsafe { naraku_regex_heap_bytes() }
+}
+
+/// Report every change of [`heap_bytes`] to `hook` from now on, as the
+/// bytes allocated or (negative) freed, and return the count it starts
+/// from. For a host whose garbage collector runs on the memory its
+/// objects hold: a Regexp's compiled pattern is naraku's, and would
+/// count as nothing.
+///
+/// The hook runs on naraku's C stack, on whichever thread allocates or
+/// frees, so it must not unwind.
+pub fn set_heap_hook(hook: unsafe extern "C" fn(delta: isize)) -> usize {
+    // SAFETY: the hook is stored atomically, and has the signature the C
+    // side calls it with (`ptrdiff_t` is `isize`).
+    unsafe { naraku_regex_set_heap_hook(Some(hook)) }
+}
+
 /// A compiled regular expression.
 pub struct Regex {
     /// The pattern bytes as compiled.
