@@ -132,7 +132,13 @@ pub(crate) fn homogeneous_ord(globals: &Globals, vals: &[Value]) -> Option<Homog
     if vals.iter().all(|v| v.is_fixnum()) {
         return (!cmp_redefined(globals, INTEGER_CLASS)).then_some(HomogeneousOrd::Fixnum);
     }
-    if vals.iter().all(|v| v.is_rstring_inner().is_some()) {
+    // Exactly `String`, as CRuby's `STRING_P` asks: an instance of a
+    // subclass, or a String with a singleton class, may have a `<=>` of
+    // its own, which the (String, `<=>`) pair says nothing about (#2628).
+    if vals.iter().all(|v| {
+        v.try_rvalue()
+            .is_some_and(|rv| rv.ty() == ObjTy::STRING && rv.class() == STRING_CLASS)
+    }) {
         return (!cmp_redefined(globals, STRING_CLASS)).then_some(HomogeneousOrd::String);
     }
     if vals

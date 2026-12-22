@@ -371,6 +371,39 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// The ordinary call of the builtin *func_id* at *callid*, for a
+    /// receiver proven to be of *recv_class* and a site with no block:
+    /// what [`Self::compile_method_call`] ends in for such a callee,
+    /// without its guards and inline attempts, for a dispatch that has
+    /// made both already (`Self::cmp3_dispatch`).
+    ///
+    pub(super) fn builtin_call(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        callid: CallSiteId,
+        func_id: FuncId,
+        recv_class: CachedClass,
+    ) {
+        debug_assert!(matches!(self.store[func_id].kind, FuncKind::Builtin { .. }));
+        debug_assert!(self.store[callid].block_fid.is_none());
+        self.settle_virtual_args(state, ir, callid);
+        let leaf = self
+            .leaf_call(state, func_id, callid)
+            .then(|| self.iseq_id());
+        state.send(
+            ir,
+            &self.store,
+            callid,
+            func_id,
+            func_id,
+            Some(recv_class.id()),
+            None,
+            leaf,
+        );
+    }
+
+    ///
     /// The enclosing method's block leaves this unit here, for code that
     /// may run it where the compiler cannot see its stores: drop the
     /// claims on its home chain and mark the frame as having yielded
@@ -1380,6 +1413,14 @@ impl<'a> JitContext<'a> {
                 InlineFuncInfo::InlineGenBinary(f) => {
                     if let BinaryInlineOutcome::Done =
                         self.inline_asm_binary(state, ir, f, callid, recv_class, arg_class)
+                    {
+                        return Ok(CompileResult::Continue);
+                    }
+                    // `<=>` with an argument of unproven class: the inline
+                    // form for the likely class, with the ordinary call
+                    // behind it for the rest.
+                    if arg_class.is_none()
+                        && self.cmp3_dispatch(state, ir, f, callid, func_id, recv_class)
                     {
                         return Ok(CompileResult::Continue);
                     }

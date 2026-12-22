@@ -1657,8 +1657,16 @@ impl Executor {
             // `String#<=>` is a byte compare with an encoding tie-break —
             // no Ruby code runs for a String pair, so answering it here
             // saves the dispatch every comparison of a string sort paid.
-            (RV::String(lhs), RV::String(rhs)) => {
-                Some(crate::builtins::string::string_byte_then_encoding_cmp(lhs, rhs))
+            //
+            // Only for two operands that are exactly `String`, as CRuby's
+            // `OPTIMIZED_CMP` asks (`RBASIC_CLASS(a) == rb_cString`): a
+            // subclass, or a String with a singleton class, may have a
+            // `<=>` of its own, which the (String, `<=>`) pair checked
+            // above says nothing about (#2628).
+            (RV::String(l), RV::String(r))
+                if lhs.class() == STRING_CLASS && rhs.class() == STRING_CLASS =>
+            {
+                Some(crate::builtins::string::string_byte_then_encoding_cmp(l, r))
             }
             _ => return Ok(self.dispatch_cmp(globals, lhs, rhs)?),
         };
@@ -1694,6 +1702,48 @@ impl Executor {
         // that error is what the caller sees.
         Ok(Some(self.cmpint(globals, res, lhs, rhs)?))
     }
+}
+
+///
+/// `lhs <=> rhs` for a `String` receiver, for compiled code that resolved
+/// the call to the builtin `String#<=>` and holds the guards for it
+/// (`JitContext::string_cmp3`): the receiver is exactly a `String` and
+/// its `<=>` is the builtin. A String argument of any class is compared
+/// here, as `rb_str_cmp_m` compares it, without asking it; for any other
+/// argument (one with a `to_str` and a `<=>` of its own, say) the method
+/// is called, as the call instruction would have.
+///
+pub(crate) extern "C" fn string_cmp_values(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lhs: Value,
+    rhs: Value,
+    is_func_call: bool,
+) -> Option<Value> {
+    if let (Some(l), Some(r)) = (lhs.is_rstring_inner(), rhs.is_rstring_inner()) {
+        return Some(Value::from_ord(
+            crate::builtins::string::string_byte_then_encoding_cmp(l, r),
+        ));
+    }
+    vm.invoke_method_at_site(globals, IdentId::_CMP, is_func_call, lhs, &[rhs])
+}
+
+///
+/// `lhs <=> rhs` for two numbers (Integer or Float, either way round) as
+/// the builtin `Integer#<=>` / `Float#<=>` answers it, and 0 — nothing
+/// raised — for any other argument, which takes Ruby code to answer
+/// (`coerce`): the residual arm of an inlined `<=>` in a frameless body
+/// (`JitContext::cmp3_dispatch`), which deopts on the 0. The site's
+/// guards say that the receiver's `<=>` is the builtin.
+///
+pub(crate) extern "C" fn cmp_values_pure(
+    _vm: &mut Executor,
+    _globals: &mut Globals,
+    lhs: Value,
+    rhs: Value,
+    _is_func_call: bool,
+) -> Option<Value> {
+    num_cmp(lhs, rhs).map(|ord| ord.map_or(Value::nil(), Value::from_ord))
 }
 
 /// Guarded entry for callers that skipped the method lookup. See

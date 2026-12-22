@@ -120,6 +120,7 @@ impl Codegen {
             | AsmInst::FloatUnOp { .. }
             | AsmInst::I64ToBoth(..)
             | AsmInst::FloatCmp { .. }
+            | AsmInst::FloatCmp3 { .. }
             | AsmInst::FloatCmpImm { .. }
             | AsmInst::FloatCmpFlags { .. }
             | AsmInst::FloatCmpFlagsImm { .. }
@@ -1079,6 +1080,10 @@ impl Codegen {
                 };
                 self.cmp_float((lhs, rhs), base);
                 self.setflag_float(kind);
+            }
+            LInst::FloatCmp3 { lhs, rhs, base } => {
+                self.cmp_float((lhs, rhs), base);
+                self.setcmp3_float();
             }
             LInst::FloatCmpFlags { lhs, rhs, base } => self.cmp_float((lhs, rhs), base),
             LInst::FloatBinOpImm {

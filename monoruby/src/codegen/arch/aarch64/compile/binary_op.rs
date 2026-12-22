@@ -207,6 +207,23 @@ impl Codegen {
         );
     }
 
+    /// Inlined `Integer#<=>` for two fixnums: Rdi (x4) `<=>` Rcx, the Fixnum
+    /// `-1`, `0` or `1` in Rdi. Tagged fixnums order as their values do, so
+    /// the operands are compared as they are. aarch64 twin of the x86
+    /// `gen_fixnum_cmp3`; destroys x9.
+    pub(crate) fn gen_fixnum_cmp3(&mut self) {
+        let rdi = GP::Rdi.a64().0;
+        let rcx = GP::Rcx.a64().0;
+        monoasm_arm64!(&mut self.jit,
+            cmp x(rdi), x(rcx);
+            mov x(rdi), (1);                // Fixnum 0
+            mov x9, (3);                    // Fixnum 1
+            csel x(rdi), x9, x(rdi), gt;
+            mov x9, (-1i64 as u64);         // Fixnum -1
+            csel x(rdi), x9, x(rdi), lt;
+        );
+    }
+
     /// Inlined `Integer#even?` / `#odd?`: bit 0 of `n` is bit 1 of the
     /// tagged `2n+1`, so mask it, (for `even?`) flip it, and widen the
     /// 0/2 into `FALSE_VALUE` (0x14) / `TRUE_VALUE` (0x1c), which differ
