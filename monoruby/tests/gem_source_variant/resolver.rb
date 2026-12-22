@@ -53,7 +53,11 @@ class FakeRemoteSet < Gem::Resolver::Set
   def prefetch(reqs); end
 end
 
-def names(specs) = specs.map { |s| "#{s.name}-#{s.version}-#{s.platform}" }.sort
+# The local platform is spelled PLATFORM before the sort, so that the order
+# does not depend on how its name compares with "ruby".
+def names(specs, platform)
+  specs.map { |s| "#{s.name}-#{s.version}-#{s.platform.to_s == platform ? "PLATFORM" : s.platform}" }.sort
+end
 
 remote = FakeRemoteSet.new(platform)
 result = {}
@@ -70,7 +74,7 @@ result = {}
   request = Gem::Resolver::DependencyRequest.new(Gem::Dependency.new(name), nil)
   resolver = Gem::Resolver.new([], remote)
   possible, = resolver.find_possible(request)
-  result[name] = [top, names(possible)]
+  result[name] = [top, names(possible, platform)]
 end
 
 result.each do |name, (top, possible)|

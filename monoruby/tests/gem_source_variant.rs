@@ -76,9 +76,9 @@ fn gem_install_resolves_to_the_source_variant() {
     assert_eq!(
         stdout(cmd),
         "mrbvar: mrbvar-1.0 | mrbvar-0.9-PLATFORM mrbvar-1.0-ruby\n\
-         mrbbin: mrbbin-1.0-PLATFORM | mrbbin-1.0-ruby mrbbin-1.0-PLATFORM\n\
-         nokogiri: nokogiri-1.0-PLATFORM | nokogiri-1.0-ruby nokogiri-1.0-PLATFORM\n\
-         mrbkeep: mrbkeep-1.0-PLATFORM | mrbkeep-1.0-ruby mrbkeep-1.0-PLATFORM"
+         mrbbin: mrbbin-1.0-PLATFORM | mrbbin-1.0-PLATFORM mrbbin-1.0-ruby\n\
+         nokogiri: nokogiri-1.0-PLATFORM | nokogiri-1.0-PLATFORM nokogiri-1.0-ruby\n\
+         mrbkeep: mrbkeep-1.0-PLATFORM | mrbkeep-1.0-PLATFORM mrbkeep-1.0-ruby"
     );
 }
 
