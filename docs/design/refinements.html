@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-cb619bf3.js";
+            window.path_to_searchindex_js = "../searchindex-886fe21c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -639,7 +639,11 @@ scope of whoever called them, except that a call <em>from the Ruby-written
 core</em> gets no refinement. There <code>x.respond_to?(:m)</code> followed by <code>x.m</code> is
 the core’s spelling of <code>rb_check_funcall</code> and <code>x.__send__(:m)</code> of
 <code>rb_funcall</code>; the core says <code>public_send</code> where CRuby says
-<code>rb_funcallv_public</code>.</p>
+<code>rb_funcallv_public</code>, and gets that function’s protected rule with it:
+a protected method is callable when the <code>self</code> of the core method’s
+frame is of the owner’s kind (<code>Enumerable#inject(:name)</code> on a receiver
+of the method’s own class), which <code>Kernel#public_send</code> written by a
+program never allows.</p>
 <p>Four places where CRuby’s own rule is less obvious, and monoruby follows
 it:</p>
 <ul>
