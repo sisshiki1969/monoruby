@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-c23a8eeb.js";
+            window.path_to_searchindex_js = "../../searchindex-269bb6e4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -533,7 +533,12 @@ deopt 時に <code>runtime::create_array</code> で作る。リテラルの writ
 <code>combination</code> /
 <code>permutation</code> / <code>repeated_*</code> / <code>at</code> / <code>to_ary</code> / <code>deconstruct</code> / <code>drop_while</code> /
 <code>fetch_values</code> / <code>rindex</code> / <code>assoc</code> / <code>rassoc</code> / <code>values_at</code> / <code>__zip_pull</code> が
-ある。</p>
+ある。ブロックを要素ごとに呼ぶものでは <code>any?</code> / <code>all?</code> / <code>find</code> (<code>detect</code>) /
+<code>count</code> / <code>inject</code> (<code>reduce</code>)、<code>select!</code> (<code>filter!</code>) / <code>keep_if</code> / <code>reject!</code> /
+<code>delete_if</code>、<code>rfind</code>、<code>find_index</code> (<code>index</code>)、<code>group_by</code>、<code>sum</code> のブロック形も
+Ruby で、<code>first</code> / <code>last</code> / <code>fetch</code> / <code>to_a</code> は「よくある形が Ruby の中で
+終わる」ために Ruby にある（引数つきの <code>first(n)</code> などは native の <code>__first</code>
+へ行く）。</p>
 <p>理由はファイル自身が書いている: ホットな <code>Array.new</code> サイトが JIT の
 特殊化された引数束縛を得られ、ブロック形では要素ごとの <code>yield</code> がインライン
 展開される（native 版は要素ごとに native→Ruby のブロック呼び出しを払って
@@ -559,9 +564,19 @@ deopt 時に <code>runtime::create_array</code> で作る。リテラルの writ
 <code>reverse_each</code> は <code>yield</code> の後（縮んだら残りの末尾へ移る）、<code>cycle</code> は
 周回ごとと要素ごと。<code>map</code> は <code>yield</code> した数だけの結果を返す（途中で縮んでも
 nil で埋めない）。</p>
-<p>逆に <strong><code>Array#sum</code> は意図的に Ruby で開き直さない</strong>（Rust の Fixnum 高速
-経路を迂回してしまうため）。<code>sample</code> / <code>shuffle</code> / <code>shuffle!</code> は <code>random:</code>
-の解決と <code>RAND_UPTO</code> を共有するため Rust のまま。</p>
+<p><code>select!</code> / <code>keep_if</code> / <code>reject!</code> / <code>delete_if</code> は CRuby の <code>select_bang_i</code> +
+<code>select_bang_ensure</code> と同じ形: 残す要素を歩きながら前へ詰め（<code>__aset</code>）、
+抜け方が何であれ（最後まで歩いた、<code>break</code>、例外）<code>ensure</code> の
+<code>__close_gap(kept, seen)</code>（native）が隙間を閉じる。例外のときはブロックが
+例外を出した要素とそれ以降が残る。ブロックが途中でレシーバを凍結すれば
+<code>__aset</code> / <code>__close_gap</code> が <code>FrozenError</code> を出す。</p>
+<p><strong><code>Array#sum</code> はブロックの有無で分かれる</strong>。ブロック無しは native の <code>__sum</code>
+（Fixnum だけの配列なら要素あたり数命令の走査）へ渡し、ブロック形は同じ
+3 段を Ruby で回す（§5）。Ruby のメソッドから native を呼ぶ分、ブロック無しの
+<code>sum</code> は呼び出しあたり約 70 命令増えた（8 要素で 208 → 276）。<code>index(x)</code> も
+同じ理由で約 30 命令増えている。
+<code>sample</code> / <code>shuffle</code> / <code>shuffle!</code> は <code>random:</code> の解決と <code>RAND_UPTO</code> を共有する
+ため Rust のまま。</p>
 <p>組み込みを Ruby で書くと、CRuby では C なので届かない再定義が届きうる。
 演算子の再定義は内部ビルトインのフレームに届かない
 （<a href="../bop_redefinition.html"><code>../bop_redefinition.md</code></a> §6）が、<code>size</code> / <code>[]</code> の
@@ -571,12 +586,18 @@ nil で埋めない）。</p>
 <hr>
 <h2 id="5-個別メソッドの注記"><a class="header" href="#5-個別メソッドの注記">5. 個別メソッドの注記</a></h2>
 <ul>
-<li><strong><code>Array#sum</code></strong>: ブロック無し・整数の初期値・全要素 Fixnum なら
-<code>checked_add</code> の高速経路（約 30 倍）、外れたら元の <code>sum</code> で汎用ループへ。
-Float が続くあいだは <strong>Kahan–Neumaier 補償加算</strong>（CRuby と同じ精度）。
-補償項は全 Float 経路を抜けるときと最後に畳み、非有限になったら更新
-しない（<code>Inf - Inf</code> の偽 NaN を避ける）。配列はイテレータではなく毎回
-添字で読み直すので、ブロックがレシーバを伸ばしても CRuby と同じく耐える。</li>
+<li><strong><code>Array#sum</code></strong>: ブロック無し（native の <code>__sum</code>）は、整数の初期値・全要素
+Fixnum なら <code>checked_add</code> の高速経路（約 30 倍）。それ以外と、ブロック形
+（<code>builtins/array.rb</code>）は CRuby の <code>rb_ary_sum</code> と同じ 3 段を踏む。
+(1) 初期値と要素が Integer / Rational のあいだは<strong>正確な和</strong>（Integer と
+Rational を別々に溜める）。(2) 最初の Float からは double 上の
+<strong>Kahan–Babuska 補償加算</strong>で、以後の Integer / Rational も double に変換して
+加える。補償項は最後に 1 回だけ足し、±Infinity / NaN は補償を通さずに
+伝える。(3) 数でない要素が来たら補償項を捨てて（CRuby と同じ）、残りは
+要素への <code>+</code>。初期値が数でなければ最初から (3)。Float の初期値は (2) の
+最初の項になる。CRuby 4.0 はこのとき (1) を止めた要素のブロックを 2 回
+呼ぶが、monoruby は 1 回（ruby master と同じ）。配列は毎回添字で読み直す
+ので、ブロックがレシーバを伸ばしても CRuby と同じく耐える。</li>
 <li><strong><code>sort</code> / <code>sort!</code> / <code>min</code> / <code>max</code> / <code>minmax</code></strong>（<code>executor/op/sort.rs</code>）:
 20 要素以下は挿入ソート（マージバッファ無し）。マージ中のバッファは
 一方の run の<strong>唯一の参照</strong>を持ち、比較子は任意の Ruby を走らせるので、
