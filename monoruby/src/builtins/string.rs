@@ -2939,15 +2939,24 @@ pub(crate) fn string_start_with(
             vm.clear_capture_special_variables();
             continue;
         }
-        let arg_inner = coerce_to_rstring_inner(v, vm, globals)?;
+        let converted;
+        let arg_inner = match v.is_rstring_inner() {
+            Some(inner) => inner,
+            None => {
+                converted = coerce_to_rstring_inner(v, vm, globals)?;
+                &converted
+            }
+        };
         // Read after the conversion, whose `to_str` may have changed the
         // receiver (`rb_str_start_with`'s `StringValue` comes first).
         let self_enc = self_inner.encoding();
         let self_bytes = self_inner.as_bytes();
-        check_encoding_compat(self_enc, self_bytes, &arg_inner, globals)?;
+        check_encoding_compat(self_enc, self_bytes, arg_inner, globals)?;
         let arg_bytes = arg_inner.as_bytes();
         if self_bytes.starts_with(arg_bytes) {
-            if !enc_prefix_boundary(self_enc, self_bytes, arg_bytes.len()) {
+            if !self_inner.is_known_single_byte()
+                && !enc_prefix_boundary(self_enc, self_bytes, arg_bytes.len())
+            {
                 continue;
             }
             return Ok(Value::bool(true));
@@ -2987,15 +2996,24 @@ pub(crate) fn string_end_with(
                 "no implicit conversion of Regexp into String",
             ));
         }
-        let arg_inner = coerce_to_rstring_inner(v, vm, globals)?;
+        let converted;
+        let arg_inner = match v.is_rstring_inner() {
+            Some(inner) => inner,
+            None => {
+                converted = coerce_to_rstring_inner(v, vm, globals)?;
+                &converted
+            }
+        };
         // Read after the conversion, as `start_with?` does.
         let self_enc = self_inner.encoding();
         let self_bytes = self_inner.as_bytes();
-        check_encoding_compat(self_enc, self_bytes, &arg_inner, globals)?;
+        check_encoding_compat(self_enc, self_bytes, arg_inner, globals)?;
         let arg_bytes = arg_inner.as_bytes();
         if self_bytes.ends_with(arg_bytes) {
             let boundary = self_bytes.len() - arg_bytes.len();
-            if !enc_char_boundary(self_enc, self_bytes, boundary) {
+            if !self_inner.is_known_single_byte()
+                && !enc_char_boundary(self_enc, self_bytes, boundary)
+            {
                 continue;
             }
             return Ok(Value::bool(true));
@@ -4936,7 +4954,7 @@ fn strip_selector_offsets(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-    args: Array,
+    args: &[Value],
     left: bool,
     right: bool,
 ) -> Result<(usize, usize)> {
@@ -4947,7 +4965,7 @@ fn strip_selector_offsets(
     // before the receiver is read: its `to_str` may change the
     // receiver, and the walk below cuts slices out of the receiver's
     // buffer that must not outlive it. The converted Strings are rooted
-    // on the temp stack, and so is the Array that carries them on.
+    // on the temp stack.
     vm.with_temp_scope(|vm| {
         let mut strs = Vec::with_capacity(args.len());
         for a in args.iter() {
@@ -4955,16 +4973,8 @@ fn strip_selector_offsets(
             vm.temp_push(s);
             strs.push(s);
         }
-        let converted = Value::array_from_vec(strs);
-        vm.temp_push(converted);
-        strip_selector_offsets_str(
-            vm,
-            globals,
-            &self_val.as_rstring_inner(),
-            converted.as_array(),
-            left,
-            right,
-        )
+        let inner = self_val.as_rstring_inner();
+        strip_selector_offsets_str(vm, globals, inner, &strs, left, right)
     })
 }
 
@@ -4974,7 +4984,7 @@ fn strip_selector_offsets_str(
     vm: &mut Executor,
     globals: &mut Globals,
     inner: &RStringInner,
-    args: Array,
+    args: &[Value],
     left: bool,
     right: bool,
 ) -> Result<(usize, usize)> {
@@ -5104,7 +5114,7 @@ fn check_tr_arg_encodings(
     Ok(())
 }
 
-fn check_selector_encodings(globals: &Globals, recv: &RStringInner, args: Array) -> Result<()> {
+fn check_selector_encodings(globals: &Globals, recv: &RStringInner, args: &[Value]) -> Result<()> {
     for a in args.iter() {
         let Some(set) = a.is_rstring_inner() else {
             continue;
@@ -5132,11 +5142,11 @@ fn strip(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     check_dummy_enc(&globals.store, &lfp.self_val().as_rstring_inner())?;
     let self_val = lfp.self_val();
-    let (new_start, new_end) = if args.len() == 0 {
+    let (new_start, new_end) = if args.is_empty() {
         let inner = self_val.as_rstring_inner();
         let bytes = inner.as_bytes();
         lstrip_invalid_check(&inner, strip_start(bytes, bytes.len(), inner.encoding()))?;
@@ -5162,12 +5172,12 @@ fn strip_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     check_dummy_enc(&globals.store, &lfp.self_val().as_rstring_inner())?;
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let self_val = lfp.self_val();
-    let (new_start, new_end) = if args.len() == 0 {
+    let (new_start, new_end) = if args.is_empty() {
         let inner = self_val.as_rstring_inner();
         let bytes = inner.as_bytes();
         lstrip_invalid_check(&inner, strip_start(bytes, bytes.len(), inner.encoding()))?;
@@ -5199,11 +5209,11 @@ fn rstrip(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     check_dummy_enc(&globals.store, &lfp.self_val().as_rstring_inner())?;
     let self_val = lfp.self_val();
-    let (start, new_end) = if args.len() == 0 {
+    let (start, new_end) = if args.is_empty() {
         let inner = self_val.as_rstring_inner();
         rstrip_broken_check(&globals.store, &inner)?;
         (0, strip_end(inner.as_bytes(), inner.encoding()))
@@ -5226,12 +5236,12 @@ fn rstrip_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     check_dummy_enc(&globals.store, &lfp.self_val().as_rstring_inner())?;
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let self_val = lfp.self_val();
-    let (start, new_end) = if args.len() == 0 {
+    let (start, new_end) = if args.is_empty() {
         let inner = self_val.as_rstring_inner();
         rstrip_broken_check(&globals.store, &inner)?;
         (0, strip_end(inner.as_bytes(), inner.encoding()))
@@ -5259,10 +5269,10 @@ fn lstrip(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     let self_val = lfp.self_val();
-    let (new_start, end) = if args.len() == 0 {
+    let (new_start, end) = if args.is_empty() {
         let inner = self_val.as_rstring_inner();
         let bytes = inner.as_bytes();
         let start = strip_start(bytes, bytes.len(), inner.encoding());
@@ -5287,11 +5297,11 @@ fn lstrip_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let self_val = lfp.self_val();
-    let (new_start, end) = if args.len() == 0 {
+    let (new_start, end) = if args.is_empty() {
         let inner = self_val.as_rstring_inner();
         let start = strip_start(inner.as_bytes(), inner.len(), inner.encoding());
         lstrip_invalid_check(&inner, start)?;
@@ -5405,7 +5415,7 @@ fn require_sub_block_or_replacement(
 /// ASCII-only or valid UTF-8 — where an ASCII byte never occurs inside
 /// a multibyte character, so a byte scan is exact. `None` sends every
 /// other shape through `Charset::parse`.
-fn single_ascii_byte_set(args: Array, recv: &RStringInner) -> Option<u8> {
+fn single_ascii_byte_set(args: &[Value], recv: &RStringInner) -> Option<u8> {
     if args.len() != 1 {
         return None;
     }
@@ -5689,7 +5699,7 @@ fn casemap_mustnot_broken(store: &Store, inner: &RStringInner) -> Result<()> {
 /// UTF-32) — the encoding has no characters to operate on.
 fn check_dummy_enc(store: &Store, inner: &RStringInner) -> Result<()> {
     let enc = inner.encoding();
-    if crate::value::transcode::is_cruby_dummy_name(enc.name()) {
+    if enc.is_cruby_dummy() {
         return Err(MonorubyErr::encoding_compatibility_error_with_store(
             store,
             format!("incompatible encoding with this operation: {}", enc.name()),
@@ -8032,7 +8042,7 @@ fn append_as_bytes(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
     self_.ensure_not_frozen(&globals.store)?;
@@ -10638,8 +10648,8 @@ fn case_map(
 }
 
 /// `String#upcase` and its three siblings: a new string.
-fn case_method(globals: &Globals, self_val: Value, arg0: Value, op: CaseOp) -> Result<Value> {
-    let mode = parse_case_options(arg0.as_array(), op)?;
+fn case_method(globals: &Globals, self_val: Value, arg0: &[Value], op: CaseOp) -> Result<Value> {
+    let mode = parse_case_options(arg0, op)?;
     casemap_mustnot_broken(&globals.store, self_val.as_rstring_inner())?;
     Ok(Value::string_from_inner(case_map(
         globals, self_val, op, mode,
@@ -10654,10 +10664,10 @@ fn case_method_bang(
     vm: &mut Executor,
     globals: &mut Globals,
     mut self_val: Value,
-    arg0: Value,
+    arg0: &[Value],
     op: CaseOp,
 ) -> Result<Value> {
-    let mode = parse_case_options(arg0.as_array(), op)?;
+    let mode = parse_case_options(arg0, op)?;
     self_val.ensure_string_mutable(vm, globals)?;
     casemap_mustnot_broken(&globals.store, self_val.as_rstring_inner())?;
     let mapped = case_map(globals, self_val, op, mode)?;
@@ -10680,9 +10690,9 @@ fn upcase(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    case_method(globals, lfp.self_val(), rest.as_val(), CaseOp::Upcase)
+    case_method(globals, lfp.self_val(), rest, CaseOp::Upcase)
 }
 
 ///
@@ -10697,9 +10707,9 @@ fn upcase_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    case_method_bang(vm, globals, lfp.self_val(), rest.as_val(), CaseOp::Upcase)
+    case_method_bang(vm, globals, lfp.self_val(), rest, CaseOp::Upcase)
 }
 
 ///
@@ -10714,9 +10724,9 @@ fn downcase(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    case_method(globals, lfp.self_val(), rest.as_val(), CaseOp::Downcase)
+    case_method(globals, lfp.self_val(), rest, CaseOp::Downcase)
 }
 
 ///
@@ -10731,9 +10741,9 @@ fn downcase_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    case_method_bang(vm, globals, lfp.self_val(), rest.as_val(), CaseOp::Downcase)
+    case_method_bang(vm, globals, lfp.self_val(), rest, CaseOp::Downcase)
 }
 
 ///
@@ -10748,9 +10758,9 @@ fn capitalize(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    case_method(globals, lfp.self_val(), rest.as_val(), CaseOp::Capitalize)
+    case_method(globals, lfp.self_val(), rest, CaseOp::Capitalize)
 }
 
 ///
@@ -10765,15 +10775,9 @@ fn capitalize_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    case_method_bang(
-        vm,
-        globals,
-        lfp.self_val(),
-        rest.as_val(),
-        CaseOp::Capitalize,
-    )
+    case_method_bang(vm, globals, lfp.self_val(), rest, CaseOp::Capitalize)
 }
 
 ///
@@ -10788,9 +10792,9 @@ fn swapcase(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    case_method(globals, lfp.self_val(), rest.as_val(), CaseOp::Swapcase)
+    case_method(globals, lfp.self_val(), rest, CaseOp::Swapcase)
 }
 
 ///
@@ -10805,9 +10809,9 @@ fn swapcase_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    case_method_bang(vm, globals, lfp.self_val(), rest.as_val(), CaseOp::Swapcase)
+    case_method_bang(vm, globals, lfp.self_val(), rest, CaseOp::Swapcase)
 }
 
 /// Operation type for the `apply_case` helper.
@@ -10840,7 +10844,7 @@ enum CaseMode {
 /// else is as `invalid` as an unknown name. Two options are a pair only
 /// as `:turkic` and `:lithuanian`, in either order; `:ascii` and `:fold`
 /// stand alone, and three are too many whatever they are.
-fn parse_case_options(args: Array, op: CaseOp) -> Result<CaseMode> {
+fn parse_case_options(args: &[Value], op: CaseOp) -> Result<CaseMode> {
     let is = |v: Value, name: &str| v.try_symbol() == Some(IdentId::get_id(name));
     let second = |locale: &str, mode: CaseMode| match args.get(1) {
         None => Ok(mode),
@@ -11672,7 +11676,7 @@ fn delete(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
     if !all_strings(args.iter().copied()) {
         return converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
@@ -11699,7 +11703,7 @@ fn delete_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let result = delete_compute(vm, globals, lfp.self_val(), rest)?;
@@ -11718,7 +11722,7 @@ fn delete_compute(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-    args: Array,
+    args: &[Value],
 ) -> Result<RStringInner> {
     if args.is_empty() {
         return Err(MonorubyErr::argumenterr(
@@ -12561,9 +12565,9 @@ fn count(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] args: Array,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
-    if args.len() == 0 {
+    if args.is_empty() {
         return Err(MonorubyErr::argumenterr(
             "wrong number of arguments (given 0, expected 1+)",
         ));
@@ -12641,15 +12645,15 @@ fn squeeze(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
     if !all_strings(rest.iter().copied()) {
         return converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
-            let inner = squeeze_compute(vm, globals, self_, rest.as_val())?;
+            let inner = squeeze_compute(vm, globals, self_, rest)?;
             Ok(Value::string_from_inner(inner))
         });
     }
-    let inner = squeeze_compute(vm, globals, lfp.self_val(), rest.as_val())?;
+    let inner = squeeze_compute(vm, globals, lfp.self_val(), rest)?;
     Ok(Value::string_from_inner(inner))
 }
 
@@ -12665,10 +12669,10 @@ fn squeeze_(
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
-    #[rest] rest: Array,
+    #[variadic] rest: &[Value],
 ) -> Result<Value> {
     lfp.self_val().ensure_string_mutable(vm, globals)?;
-    let result = squeeze_compute(vm, globals, lfp.self_val(), rest.as_val())?;
+    let result = squeeze_compute(vm, globals, lfp.self_val(), rest)?;
     let mut self_ = lfp.self_val();
     if result.as_bytes() == self_.as_rstring_inner().as_bytes() {
         return Ok(Value::nil());
@@ -12684,9 +12688,8 @@ fn squeeze_compute(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
-    rest_arg: Value,
+    args: &[Value],
 ) -> Result<RStringInner> {
-    let args = rest_arg.as_array();
     let inner = self_val.as_rstring_inner();
     check_selector_encodings(globals, &inner, args)?;
     mustnot_broken_multibyte(&inner)?;
@@ -12978,7 +12981,7 @@ fn set_codepoints(recv_enc: crate::value::Encoding, set: &RStringInner) -> Resul
 fn nonutf8_charsets(
     globals: &Globals,
     recv: &RStringInner,
-    args: Array,
+    args: &[Value],
 ) -> Result<Option<Vec<CpCharset>>> {
     // A US-ASCII receiver that is broken has no UTF-8 view to walk, and
     // CRuby does not ask for one: it is `single_byte_optimizable`, so
@@ -13723,6 +13726,17 @@ fn center(
 fn next(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let inner = self_.as_rstring_inner();
+    // The everyday case: ASCII-only text ending in a letter or digit
+    // that does not carry. Only that last byte changes.
+    if inner.is_known_single_byte()
+        && let Some(&last) = inner.as_bytes().last()
+        && last.is_ascii_alphanumeric()
+        && !matches!(last, b'9' | b'z' | b'Z')
+    {
+        let mut out = RStringInner::from_substring(inner, 0, inner.len());
+        out.set_byte(inner.len() - 1, last + 1);
+        return Ok(Value::string_from_inner(out));
+    }
     if succ_walks_its_own_encoding(&inner) {
         let out = enc_str_succ(inner.as_bytes(), inner.encoding());
         return Ok(Value::string_from_inner(RStringInner::from_encoding(

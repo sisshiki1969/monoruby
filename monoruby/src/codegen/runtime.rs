@@ -180,24 +180,75 @@ pub(super) extern "C" fn find_method(
 }
 
 ///
-/// The one-entry inline cache of a JIT generic send: the receiver class
-/// (the inline-cache tag `runtime::find_method` answers), the VM class
-/// version it was resolved under, and the admitted target. Heap-leaked per
-/// compiled send, so its address can be baked into the code on both arches.
-/// `class == 0` (never a valid `ClassId`) is the empty cache.
+/// Number of entries of a generic send's cache. A power of two: the
+/// receiver's class id is masked into an index.
+pub(crate) const GENERIC_SEND_WAYS: usize = 16;
+
+///
+/// One entry of a [`GenericSendCache`]: a receiver class (as the JIT's
+/// `get_class` answers it: `BOOL_CLASS` for `true` / `false`, `Integer` for
+/// every Integer), the VM class version the target was resolved under, the
+/// admitted target, and how many times the compiled probe hit this entry.
+/// `class == 0` (never a valid `ClassId`) is an empty entry.
 ///
 #[repr(C)]
-#[derive(Default)]
-pub(crate) struct GenericSendCache {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GenericSendWay {
     pub class: u32,
     pub version: u32,
     pub fid: u32,
-    _pad: u32,
+    pub hits: u32,
 }
 
-pub(crate) const GENERIC_SEND_CACHE_VERSION: i32 =
-    std::mem::offset_of!(GenericSendCache, version) as i32;
+///
+/// The inline cache of a JIT generic send: a direct-mapped table of
+/// [`GENERIC_SEND_WAYS`] entries, indexed by the low bits of the receiver's
+/// class id. One per call site (`Store::generic_send_cache`), shared by
+/// every compilation of that site and heap-leaked, so its address can be
+/// baked into the code on both arches.
+///
+/// A megamorphic site's receivers mostly resolve to one method (`is_a?`,
+/// `nil?`, `respond_to?`: 96% of the misses of the one-entry cache this
+/// replaced, across ruby-bench), but the admission is per class, so a
+/// single entry was refilled by every change of class at 390 instructions
+/// a time.
+///
+/// `hits` is the one count of a site's traffic the JIT has: the VM's
+/// polymorphic method cache counts misses. `JitContext::
+/// pmc_same_target_classes` reads it to move a class that turns out to be
+/// frequent here into the site's class-set guard at the next compile.
+/// It wraps; the reader only compares shares.
+///
+#[repr(C)]
+pub(crate) struct GenericSendCache {
+    /// The target the admission test admitted for the send that follows
+    /// it: written by the probe on a hit and by
+    /// [`jit_generic_send_check`] on a miss, read by `GenericSend`.
+    pub fid: u32,
+    _pad: [u32; 3],
+    pub ways: [GenericSendWay; GENERIC_SEND_WAYS],
+}
+
+impl Default for GenericSendCache {
+    fn default() -> Self {
+        Self {
+            fid: 0,
+            _pad: [0; 3],
+            ways: [GenericSendWay::default(); GENERIC_SEND_WAYS],
+        }
+    }
+}
+
 pub(crate) const GENERIC_SEND_CACHE_FID: i32 = std::mem::offset_of!(GenericSendCache, fid) as i32;
+pub(crate) const GENERIC_SEND_CACHE_WAYS: i32 = std::mem::offset_of!(GenericSendCache, ways) as i32;
+pub(crate) const GENERIC_SEND_WAY_SHIFT: u32 = std::mem::size_of::<GenericSendWay>().ilog2();
+pub(crate) const GENERIC_SEND_WAY_VERSION: i32 =
+    std::mem::offset_of!(GenericSendWay, version) as i32;
+pub(crate) const GENERIC_SEND_WAY_FID: i32 = std::mem::offset_of!(GenericSendWay, fid) as i32;
+pub(crate) const GENERIC_SEND_WAY_HITS: i32 = std::mem::offset_of!(GenericSendWay, hits) as i32;
+
+const _: () = assert!(GENERIC_SEND_WAYS.is_power_of_two());
+const _: () = assert!(std::mem::size_of::<GenericSendWay>() == 16);
 
 ///
 /// The admission test of a JIT generic send (`AsmInst::GuardSendResolvable`),
@@ -209,12 +260,13 @@ pub(crate) const GENERIC_SEND_CACHE_FID: i32 = std::mem::offset_of!(GenericSendC
 /// (both are the VM's `method_missing` / `NoMethodError` business), or when
 /// the target can capture its caller's frame (`eval` / `binding`): a
 /// compiled caller keeps locals in registers, so it cannot hand its frame
-/// out. Otherwise the resolved `FuncId`, which is also stamped into *cache*
-/// — where `GenericSend` reads it, with no Ruby code run in between. A
-/// refused target is never cached, so it keeps missing and keeps deopting.
+/// out. Otherwise the resolved `FuncId`, which is also left in *cache* —
+/// where `GenericSend` reads it, with no Ruby code run in between — and
+/// entered in its table under the receiver's class. A refused target is
+/// never cached, so it keeps missing and keeps deopting.
 ///
-/// Goes through [`find_method`] so the class the residual serves still
-/// reaches the call site's PMC: a site whose receivers the compiled
+/// Either way the class the residual serves reaches the call site's PMC,
+/// as it does from [`find_method`]: a site whose receivers the compiled
 /// dispatch does not cover keeps recording them.
 ///
 pub(crate) extern "C" fn jit_generic_send_check(
@@ -224,22 +276,88 @@ pub(crate) extern "C" fn jit_generic_send_check(
     recv: Value,
     cache: &mut GenericSendCache,
 ) -> u64 {
-    let res = find_method(vm, globals, callid, recv);
-    let fid = res as u32;
-    if fid == 0 {
-        vm.discard_error();
-        return 0;
-    }
-    if globals.store[FuncId::new(fid)].possibly_capture_without_block() {
-        return 0;
-    }
-    *cache = GenericSendCache {
-        class: (res >> 32) as u32,
-        version: Globals::class_version(),
-        fid,
-        _pad: 0,
+    // What the compiled probe keys the table with (`get_class`).
+    let key = recv.class_for_ic();
+    let version = Globals::class_version();
+    let (tag, fid) = match generic_send_resolve(vm, globals, callid, recv, key, version) {
+        Some(fid) => (key.u32(), fid),
+        None => {
+            let res = find_method(vm, globals, callid, recv);
+            if res as u32 == 0 {
+                vm.discard_error();
+                return 0;
+            }
+            ((res >> 32) as u32, FuncId::new(res as u32))
+        }
     };
-    fid as u64
+    if globals.store[fid].possibly_capture_without_block() {
+        return 0;
+    }
+    cache.fid = fid.get();
+    // `find_method` tags a receiver apart from its probe key in three
+    // cases. A heap Integer (`BIGNUM_CLASS`) resolves as every Integer
+    // does, so it shares the `Integer` entry. `true` / `false` whose
+    // classes resolve the name differently (#713), and a `super` whose
+    // target depends on the frame (tag 0), have no entry: they come back
+    // here each time.
+    if tag == key.u32() || tag == BIGNUM_CLASS.u32() {
+        let way = &mut cache.ways[key.u32() as usize & (GENERIC_SEND_WAYS - 1)];
+        *way = GenericSendWay {
+            class: key.u32(),
+            version,
+            fid: fid.get(),
+            // This execution counts as one, like a hit of the probe. A
+            // class that displaced another starts over.
+            hits: if way.class == key.u32() {
+                way.hits.wrapping_add(1)
+            } else {
+                1
+            },
+        };
+    }
+    fid.get() as u64
+}
+
+///
+/// The short way through [`find_method`] for the common miss of a generic
+/// send: a named call on a receiver that is neither `true` nor `false`, in
+/// a scope with no refinement active, resolving to a method the site may
+/// call without a look at the caller. One probe of the global method cache
+/// and the PMC record. `None` for everything else, an unresolved name
+/// included: [`find_method`] then decides (and reports).
+///
+fn generic_send_resolve(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    callid: CallSiteId,
+    recv: Value,
+    key: CachedClass,
+    class_version: u32,
+) -> Option<FuncId> {
+    let site = &globals.store[callid];
+    let name = site.name?;
+    let is_func_call = site.is_func_call();
+    if key == CachedClass::BOOL || !vm.site_refinements(globals).is_empty() {
+        return None;
+    }
+    let entry =
+        globals
+            .store
+            .lookup_method(key.id(), name, RefinementSetId::EMPTY, class_version)?;
+    let fid = entry.func_id()?;
+    // A private or protected target of a receiver-qualified call is
+    // refused, or needs the caller's `self`: `find_method_in`'s business.
+    if !is_func_call && entry.visibility() != Visibility::Public {
+        return None;
+    }
+    // The tag `find_method` records: a heap Integer apart from the fixnums.
+    let tag = if key == CachedClass::INTEGER && !recv.is_fixnum() {
+        CachedClass::from_class(BIGNUM_CLASS)
+    } else {
+        key
+    };
+    globals.store[callid].pmc.record(tag, None, Some(fid));
+    Some(fid)
 }
 
 ///

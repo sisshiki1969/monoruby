@@ -574,6 +574,88 @@ impl PolyCache {
 }
 
 ///
+/// What the JIT keeps about a megamorphic call site from one compilation
+/// to the next (`Store::megamorphic_sites`; `doc/polymorphic_call.md`).
+///
+#[derive(Default)]
+pub(crate) struct MegamorphicSite {
+    /// The cache of the site's generic send, once one was compiled: one
+    /// per call site, so that every compilation of it (a recompile, a copy
+    /// inlined into another caller) probes and fills the same table, and
+    /// the hit counts add up. Heap-leaked: compiled code holds its
+    /// address.
+    cache: Option<std::ptr::NonNull<crate::codegen::runtime::GenericSendCache>>,
+    /// The classes the site's class-set guard was last compiled with, in
+    /// guard order.
+    set_members: Vec<CachedClass>,
+}
+
+impl Store {
+    ///
+    /// The cache of *callid*'s generic send, by address. Allocated on the
+    /// first compile that emits one and never freed.
+    ///
+    pub(crate) fn generic_send_cache(&self, callid: CallSiteId) -> u64 {
+        let mut sites = self.megamorphic_sites.borrow_mut();
+        let site = sites.entry(callid).or_default();
+        site.cache
+            .get_or_insert_with(|| {
+                std::ptr::NonNull::from(Box::leak(Box::new(
+                    crate::codegen::runtime::GenericSendCache::default(),
+                )))
+            })
+            .as_ptr() as u64
+    }
+
+    ///
+    /// How often each receiver class went through *callid*'s generic send:
+    /// the entries of its cache with their hit counts. Empty when the site
+    /// never compiled one.
+    ///
+    /// A class is listed under the key the compiled probe uses, which is
+    /// the PMC's tag except that every Integer is `Integer` here. The
+    /// counts are of the classes the table holds *now*: a class another
+    /// one displaced from its entry starts over.
+    ///
+    pub(crate) fn generic_send_hits(&self, callid: CallSiteId) -> Vec<(CachedClass, u32)> {
+        let sites = self.megamorphic_sites.borrow();
+        let Some(cache) = sites.get(&callid).and_then(|site| site.cache) else {
+            return vec![];
+        };
+        // SAFETY: the cache is leaked, so the pointer is valid; compiled
+        // code and `jit_generic_send_check` write it only while running,
+        // under the GVL this thread holds, and none of them runs during
+        // this read.
+        let cache = unsafe { cache.as_ref() };
+        cache
+            .ways
+            .iter()
+            .filter_map(|way| {
+                ClassId::from(way.class).map(|class| (CachedClass::from_class(class), way.hits))
+            })
+            .collect()
+    }
+
+    /// The classes *callid*'s class-set guard was last compiled with.
+    pub(crate) fn set_guard_members(&self, callid: CallSiteId) -> Vec<CachedClass> {
+        self.megamorphic_sites
+            .borrow()
+            .get(&callid)
+            .map(|site| site.set_members.clone())
+            .unwrap_or_default()
+    }
+
+    /// Record the classes *callid*'s class-set guard is being compiled with.
+    pub(crate) fn remember_set_guard(&self, callid: CallSiteId, members: &[CachedClass]) {
+        let mut sites = self.megamorphic_sites.borrow_mut();
+        let site = sites.entry(callid).or_default();
+        if site.set_members != members {
+            site.set_members = members.to_vec();
+        }
+    }
+}
+
+///
 /// The argument shapes only a small minority of call sites have.
 ///
 /// A site with none of them is the overwhelming majority — 99.8% of the

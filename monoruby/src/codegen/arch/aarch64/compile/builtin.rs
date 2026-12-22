@@ -1433,19 +1433,6 @@ impl Codegen {
         self.emit_fpr_restore(using_fpr, false);
     }
 
-    /// Inlined `Array#clone`: `array_clone_extern(recv)`. recv (Rdi/x4) -> arg0.
-    /// Result Value in Rax (x0). FP pool saved by the surrounding fpr_save.
-    pub(crate) fn emit_array_clone(&mut self, f: u64) {
-        let rdi = GP::Rdi.a64().0; // x4
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x(rdi);       // recv -> arg0
-            mov x9, (f);
-            str x30, [sp, #-16]!;
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-    }
-
     /// Inlined `Array#concat` with one Array argument:
     /// `ary_concat1(recv, arg)`. recv (Rdi/x4) -> arg0, arg (Rsi/x3) ->
     /// arg1. Result Value in Rax (x0).
@@ -1462,8 +1449,10 @@ impl Codegen {
         );
     }
 
-    /// Inlined `Array#dup`: `array_dup_extern(recv, globals)`. recv (Rdi/x4) ->
-    /// arg0, globals (GLOBALS/x20) -> arg1. Result Value in Rax (x0).
+    /// Inlined `Array#dup` / `#clone`: `array_dup_extern(recv, globals)` (or
+    /// `array_clone_extern`). recv (Rdi/x4) -> arg0, globals (GLOBALS/x20) ->
+    /// arg1. Result Value in Rax (x0). FP pool saved by the surrounding
+    /// fpr_save.
     pub(crate) fn emit_array_dup(&mut self, f: u64) {
         let rdi = GP::Rdi.a64().0; // x4
         monoasm_arm64!(&mut self.jit,
