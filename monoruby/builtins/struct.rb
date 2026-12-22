@@ -11,14 +11,14 @@ class Struct
   # Returns self when a block is given, an Enumerator (sized to size)
   # otherwise.
   def each
-    return to_enum(:each) { size } unless block_given?
+    return __sized_enum(:each, :size) unless block_given?
     size.times { |i| yield __slot_get(i) }
     self
   end
 
   # Yield [name, value] for each member.
   def each_pair(&blk)
-    return to_enum(:each_pair) { size } unless block_given?
+    return __sized_enum(:each_pair, :size) unless block_given?
     # CRuby yields `key, value` as two values only when the block can
     # actually take two (`rb_block_pair_yield_optimizable`, i.e. min
     # arity > 1); otherwise it yields a single `[key, value]` pair. That
@@ -156,7 +156,7 @@ class Struct
   # Filter / select: Enumerable's version returns Array; Struct's spec
   # also expects an Array (not a Struct).
   def select(&block)
-    return to_enum(__frame_this_func) { size } unless block
+    return __sized_enum(__frame_this_func, :size) unless block
     to_a.select(&block)
   end
   __define_twin :filter, :select

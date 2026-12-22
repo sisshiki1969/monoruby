@@ -25,7 +25,7 @@ class Hash
   # pair (CRuby's `rb_yield(rb_assoc_new(k, v))`).
   def each
     # `__frame_this_func` so `#each_pair` records itself rather than `#each`.
-    return to_enum(__frame_this_func) { size } unless block_given?
+    return __sized_enum(__frame_this_func, :size) unless block_given?
     guard = __iter_begin
     begin
       # Walk the live entry vector by position. A delete during the loop
@@ -71,7 +71,7 @@ class Hash
   # so a deleted not-yet-visited entry is skipped (CRuby) — and the
   # iteration reference makes adding a key raise.
   def each_key
-    return to_enum(:each_key) { size } unless block_given?
+    return __sized_enum(:each_key, :size) unless block_given?
     guard = __iter_begin
     begin
       i = __entry_count > 8 ? __walk_head : 0
@@ -90,7 +90,7 @@ class Hash
   end
 
   def each_value
-    return to_enum(:each_value) { size } unless block_given?
+    return __sized_enum(:each_value, :size) unless block_given?
     guard = __iter_begin
     begin
       i = __entry_count > 8 ? __walk_head : 0
@@ -191,7 +191,7 @@ class Hash
   # delete during the block tombstones in place and adding a key raises.
   def transform_keys(hash = (no_arg = true; nil))
     hash = __to_hash_type(hash) unless no_arg
-    return to_enum(:transform_keys) { size } unless block_given? || hash
+    return __sized_enum(:transform_keys, :size) unless block_given? || hash
     h = __new_hash_with_capacity(size)
     guard = __iter_begin
     begin
@@ -264,7 +264,7 @@ class Hash
   #   block's changes are kept and a new key raises under iteration.
   def transform_keys!(hash = (no_arg = true; nil))
     hash = __to_hash_type(hash) unless no_arg
-    return to_enum(:transform_keys!) { size } unless block_given? || hash
+    return __sized_enum(:transform_keys!, :size) unless block_given? || hash
     raise FrozenError.new("can't modify frozen Hash: #{inspect}", receiver: self) if frozen?
     return self if empty?
     ident = compare_by_identity?
@@ -383,7 +383,7 @@ class Hash
   # copy the block can't reach), so no iteration guard is needed and
   # every position is live.
   def transform_values
-    return to_enum(:transform_values) { size } unless block_given?
+    return __sized_enum(:transform_values, :size) unless block_given?
     h = __dup_table
     i = 0
     n = h.__entry_count
@@ -399,7 +399,7 @@ class Hash
   # a delete tombstones in place) and skips dead positions; a store to a
   # position the block just deleted is a no-op.
   def transform_values!
-    return to_enum(:transform_values!) { size } unless block_given?
+    return __sized_enum(:transform_values!, :size) unless block_given?
     raise FrozenError.new("can't modify frozen Hash: #{inspect}", receiver: self) if frozen?
     guard = __iter_begin
     begin
@@ -509,7 +509,7 @@ class Hash
   # what writing `map` in Ruby is for. The one thing the block object was
   # needed for, its shape, `__block_splits_pair?` answers off the frame.
   def map
-    return to_enum(__frame_this_func) { size } unless block_given?
+    return __sized_enum(__frame_this_func, :size) unless block_given?
     result = []
     if method(:each).owner == ::Hash
       # Own `each` — not overridden by a subclass or a singleton method —
@@ -571,7 +571,7 @@ class Hash
     # With a count this is Enumerable's (`min_by(2) { }`); the loop below
     # is the single-entry form only.
     return super unless n.empty?
-    return to_enum(:min_by) { size } unless block_given?
+    return __sized_enum(:min_by, :size) unless block_given?
     min_entry = nil
     min_val = nil
     each do |k, v|

@@ -18,8 +18,10 @@ class Integer
   # floor, ceil, truncate are below; round is Rust (integer.rs), its
   # argument-less call compiled in line.
 
+  private def __times_size = self > 0 ? self : 0
+
   def times
-    return self.to_enum(:times) { self > 0 ? self : 0 } unless block_given?
+    return __sized_enum(:times, :__times_size) unless block_given?
     i = 0
     while i < self
       yield i
@@ -33,9 +35,15 @@ class Integer
   # beats a native loop crossing the Rust->block invoker boundary every
   # iteration for the common short spans (and allocates nothing — a
   # `&block` parameter would materialize a Proc per call).
+  # The sizes of the Enumerators a block-less `upto` / `downto` make
+  # (`int_upto_size`, `int_downto_size`).
+  private def __upto_size(limit) = self <= limit ? limit - self + 1 : 0
+
+  private def __downto_size(limit) = self >= limit ? self - limit + 1 : 0
+
   def upto(limit)
     unless block_given?
-      return to_enum(:upto, limit) { self <= limit ? limit - self + 1 : 0 }
+      return __sized_enum_by_args(:upto, :__upto_size, limit)
     end
     i = self
     while i <= limit
@@ -47,7 +55,7 @@ class Integer
 
   def downto(limit)
     unless block_given?
-      return to_enum(:downto, limit) { self >= limit ? self - limit + 1 : 0 }
+      return __sized_enum_by_args(:downto, :__downto_size, limit)
     end
     i = self
     while i >= limit

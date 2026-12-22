@@ -275,7 +275,7 @@ class Numeric
           .__set_origin(self, :step, given_args,
                         __step_keywords(no_by, by, no_to, to, order))
       else
-        return to_enum(:step, limit, step) { __step_size(limit, step) }
+        return __sized_enum_by_args(:step, :__step_size, limit, step)
       end
     end
 

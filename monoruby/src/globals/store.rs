@@ -159,6 +159,13 @@ pub struct Store {
     /// Whether any object has had an instance-variable order recorded
     /// (`Store::ordered_ivars`): until one has, no listing looks for one.
     pub(crate) ivar_order_used: bool,
+    /// Whether some method entry holds the definition name of its
+    /// function over another original name: `alias map collect` where
+    /// `collect` is a core twin of `map` (`Module#__define_twin`), whose
+    /// original name is its own. Until one does, a frame dispatched by
+    /// its definition name went through an entry of that original name
+    /// (`builtins::kernel::calling_method_name`).
+    definition_name_aliased: bool,
     /// The trivial-body hints taken off their iseqs while in trace mode
     /// (a hinted method is answered without a frame, so it would raise no
     /// event), with the entry of each such method's frameless wrapper.
@@ -264,6 +271,13 @@ pub struct Store {
     /// renderers that need it — `Value::debug`, `inspect_symbol` — are
     /// handed a `Store` and nothing more.
     inspect_escape: Option<crate::value::Encoding>,
+}
+
+impl Store {
+    /// See the field.
+    pub(crate) fn definition_name_aliased(&self) -> bool {
+        self.definition_name_aliased
+    }
 }
 
 impl Store {
@@ -542,6 +556,7 @@ impl Store {
             trace_level: 0,
             coverage: crate::coverage::Coverage::default(),
             ivar_order_used: false,
+            definition_name_aliased: false,
             trace_saved_hints: vec![],
             trace_saved_entries: vec![],
             native_trace_stub: None,
