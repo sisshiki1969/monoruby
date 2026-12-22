@@ -536,9 +536,11 @@ External crates (fetched from git):
   machine code with monoasm (`naraku_regex/src/jit.rs`, the instructions
   flattened by `csrc/jit_view.c`): anchored matches and forward searches
   (a long one takes its candidates from naraku's prefilter and a
-  first-byte table in turns), the core instructions only, single-byte and UTF-8-like
-  encodings only; the code bails to naraku on a byte >= 0x80 it must read
-  as a character, on its step budget, or on a full backtrack stack, and is
+  first-byte table in turns), most instructions (not subexpression calls, `\K`, `\X`,
+  case-insensitive back references), single-byte and UTF-8-like
+  encodings only; the code bails to naraku on bytes that are not
+  well-formed UTF-8 where it reads a character, on its step budget, or on
+  a full backtrack stack, and is
   turned off when more than one call in eight bails.
   `MONORUBY_REGEXP_JIT=<calls>` sets the threshold (0: off) and
   `MONORUBY_REGEXP_JIT_VERIFY` checks every result against naraku. See
