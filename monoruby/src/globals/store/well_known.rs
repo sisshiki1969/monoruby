@@ -50,6 +50,13 @@ pub(super) struct WellKnown {
     /// frame-free fast path only when a receiver resolves `respond_to?` to
     /// exactly this body.
     respond_to_fid: Option<FuncId>,
+    /// The builtin `Kernel#block_given?`, which the JIT answers at compile
+    /// time for a call site it is following into a builtin
+    /// (`JitContext::forward_target`).
+    block_given_fid: Option<FuncId>,
+    /// Natives that are the native half of a method `builtins/*.rb`
+    /// defines, with that method's name — see [`Store::native_serves`].
+    native_serves: HashMap<FuncId, IdentId>,
     /// Direct-mapped memo of `(class, name, class_version)` triples for
     /// which [`Store::no_conversion`] holds.
     no_conversion_memo: [std::cell::Cell<(u32, u32, u32)>; Store::NO_CONVERSION_SLOTS],
@@ -144,6 +151,8 @@ impl WellKnown {
             kernel_binding_fid: None,
             array_hash_fid: None,
             respond_to_fid: None,
+            block_given_fid: None,
+            native_serves: HashMap::default(),
             no_conversion_memo: std::array::from_fn(|_| std::cell::Cell::new((0, 0, 0))),
             hash_hash_fid: None,
             class_new_fid: None,
@@ -379,6 +388,34 @@ impl Store {
 
     pub(crate) fn set_array_hash_fid(&mut self, fid: FuncId) {
         self.well_known.array_hash_fid = Some(fid);
+    }
+
+    pub(crate) fn set_block_given_fid(&mut self, fid: FuncId) {
+        self.well_known.block_given_fid = Some(fid);
+    }
+
+    /// Whether `fid` is the builtin `Kernel#block_given?`.
+    pub(crate) fn is_kernel_block_given(&self, fid: FuncId) -> bool {
+        self.well_known.block_given_fid == Some(fid)
+    }
+
+    pub(crate) fn set_native_serves(&mut self, fid: FuncId, method: IdentId) {
+        self.well_known.native_serves.insert(fid, method);
+    }
+
+    ///
+    /// The method of `builtins/*.rb` the native *fid* is the native half
+    /// of (`BuiltinDef::serves`): `Array#__sum` serves `Array#sum`, which
+    /// is written in Ruby for the sake of its block and hands every other
+    /// call to `__sum`.
+    ///
+    /// Such a native has no frame of its own in a backtrace when the Ruby
+    /// method calls it, and is shown under the method's name when anything
+    /// else does — which is what lets the JIT call it in the method's place
+    /// (`JitContext::forward_target`).
+    ///
+    pub(crate) fn native_serves(&self, fid: FuncId) -> Option<IdentId> {
+        self.well_known.native_serves.get(&fid).copied()
     }
 
     pub(crate) fn set_respond_to_fid(&mut self, fid: FuncId) {

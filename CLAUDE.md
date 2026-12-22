@@ -1075,7 +1075,8 @@ The workspace `Cargo.toml` sets `-Cforce-frame-pointers=yes` in `[profile.dev]` 
    methods say the rest: `.max(n)` (optional positionals), `.rest()`,
    `.kw(&[..])`, `.kw_rest()`, `.aliases(&[..])`, `.private()`,
    `.class_method()`, `.module_function()`, `.variadic()`, `.effect(e)`,
-   `.basic_op()`, `.inline(gen)`. `define_builtin_func` /
+   `.basic_op()`, `.inline(gen)`, `.serves(method)` (the native half of a
+   method written in `builtins/*.rb`, see `doc/native_func.md`). `define_builtin_func` /
    `define_builtin_class_func` / `define_builtin_module_func` are
    shorthands for the plain fixed-arity case.
 3. Prefer declaring the arguments in the signature over reading them with

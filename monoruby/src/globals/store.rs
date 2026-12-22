@@ -1120,7 +1120,13 @@ impl Store {
                 }
             }
         } else {
-            if let Some(name) = info.name() {
+            // The native half of a method builtins/*.rb defines is that
+            // method to a reader of a backtrace (`Self::native_serves`).
+            let served = match label {
+                LabelStyle::Description => None,
+                LabelStyle::Label | LabelStyle::Base => self.native_serves(func_id),
+            };
+            if let Some(name) = served.or(info.name()) {
                 format!("{:?}", name)
             } else {
                 String::new()

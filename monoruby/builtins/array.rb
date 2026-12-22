@@ -356,8 +356,10 @@ class Array
   # A Float initial value is the first term of the compensated sum, ahead
   # of the value that ended the exact phase. CRuby 4.0 runs the block a
   # second time for that element; here it runs once (as on ruby master).
-  def sum(init = 0)
-    return __sum(init) unless block_given?
+  def sum(init = (no_init = true; 0))
+    # Each arm hands the call on with the arguments it came with, which is
+    # the shape the JIT compiles as a call of `__sum` itself.
+    return (no_init ? __sum : __sum(init)) unless block_given?
     return init if __size == 0
     i = 0
     v = init

@@ -970,6 +970,30 @@ impl<'a> JitContext<'a> {
         // `RecvMissMode`.
         recv_miss: RecvMissMode,
     ) -> JitResult<CompileResult> {
+        self.compile_method_call_as(
+            state, ir, recv_class, arg_class, func_id, visibility, callid, recv_miss, None,
+        )
+    }
+
+    ///
+    /// [`Self::compile_method_call`], with the name *func_id* was resolved
+    /// under when that is not the call site's own: the native a Ruby-defined
+    /// builtin hands this call on to (`forward_target`). Such a native is
+    /// private and is reached here on the builtin's behalf, so the
+    /// visibility gate does not apply to it.
+    ///
+    fn compile_method_call_as(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        recv_class: CachedClass,
+        arg_class: Option<CachedClass>,
+        func_id: FuncId,
+        visibility: Visibility,
+        callid: CallSiteId,
+        recv_miss: RecvMissMode,
+        resolved_as: Option<IdentId>,
+    ) -> JitResult<CompileResult> {
         // CRuby method visibility. This is the single dispatch choke point for
         // operators (`#[]`, `#[]=`, arithmetic / comparison / unary) and for
         // ordinary calls whose receiver class is known at compile time, so the
@@ -977,18 +1001,50 @@ impl<'a> JitContext<'a> {
         // method reached without a func-call receiver deopts to the VM, which
         // raises `NoMethodError` (a plain `obj[i]` / `obj + x` while an
         // explicit-`self` `self[i]` / `self + x` compiles inline).
-        if self.jit_visibility_blocks(callid, visibility, func_id) {
+        if resolved_as.is_none() && self.jit_visibility_blocks(callid, visibility, func_id) {
             return Ok(CompileResult::Deopt);
         }
         let callsite = &self.store[callid];
+        let site_name = resolved_as.or(callsite.name);
         self.deps.inline_method_cache.push(InlineCacheEntry {
             recv_class,
-            name: callsite.name,
+            name: site_name,
             refinements: self.refinements(),
             func_id: Some(func_id),
-            super_of: self.super_of(callsite.name),
+            super_of: self.super_of(site_name),
             visibility: Some(visibility),
         });
+
+        // A builtin written in Ruby whose body, entered from this call
+        // site, only hands the call on to its native half (`Array#sum`
+        // without a block is `__sum(init)`): compile the call of the native.
+        // The frame the builtin would run in is all it adds — 40 to 100
+        // instructions, since a native that calls back or raises cannot be
+        // called from a frameless body (issue #2618).
+        //
+        // The entry just pushed records that this site resolved its own
+        // name to the builtin, `forward_target` records what the walk
+        // assumed about `block_given?`, and the nested call pushes the
+        // native under the name the builtin calls it by: redefining any of
+        // the three moves the class version and fails the repair. A deopt
+        // re-executes the call instruction in the interpreter, which runs
+        // the builtin's Ruby body as written.
+        if resolved_as.is_none()
+            && let Some((name, target, visibility)) =
+                self.forward_target(recv_class, func_id, callid)
+        {
+            return self.compile_method_call_as(
+                state,
+                ir,
+                recv_class,
+                arg_class,
+                target,
+                visibility,
+                callid,
+                recv_miss,
+                Some(name),
+            );
+        }
 
         // `recv.send(:foo, ...)` with a literal method name: resolve the
         // name here and compile the direct call, instead of the runtime
@@ -1241,6 +1297,9 @@ impl<'a> JitContext<'a> {
         }
         if !same_target_set_guarded && state.class(recv) != Some(recv_class.id()) {
             if recv_miss != RecvMissMode::PartB
+                // The set is of classes that agree on the site's own name;
+                // a forwarded native was resolved for `recv_class` alone.
+                && resolved_as.is_none()
                 && let Some(classes) = self.pmc_same_target_classes(callid, recv_class, func_id)
             {
                 // The site is polymorphic, but every receiver class the VM
