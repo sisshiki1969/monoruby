@@ -166,9 +166,14 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // no digit count they are the receiver, and a count comes here.
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin_sig("__floor", INT_FLOOR_SIG).private(),
+        builtin_sig("__floor", INT_FLOOR_SIG)
+            .private()
+            .serves("floor"),
     );
-    globals.define_builtin(INTEGER_CLASS, builtin_sig("__ceil", INT_CEIL_SIG).private());
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin_sig("__ceil", INT_CEIL_SIG).private().serves("ceil"),
+    );
     // `digits` is Ruby (builtins/integer.rb), which checks the receiver
     // and the radix in CRuby's order and comes here for the digits.
     globals.define_builtin(
@@ -177,7 +182,9 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     );
     globals.define_builtin(
         INTEGER_CLASS,
-        builtin_sig("__truncate", INT_TRUNCATE_SIG).private(),
+        builtin_sig("__truncate", INT_TRUNCATE_SIG)
+            .private()
+            .serves("truncate"),
     );
     // Any keyword is taken (`kw_rest`): `int_round` returns the receiver
     // before it looks at them when no digit count is given. Not Ruby like

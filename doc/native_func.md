@@ -68,3 +68,44 @@ globals.define_builtin(klass, builtin_sig("xxx", XXX_SIG).class_method());
 The conversions run before the body, in argument order. A conversion that
 has to run after something else (CRuby calls `to_str` on one argument only
 after checking another) stays in the body: declare that argument as `Value`.
+
+### the native half of a builtin written in Ruby
+
+A method of `builtins/*.rb` is often written in Ruby for the sake of one
+shape, the one that yields, and passes the others to a private native:
+
+```ruby
+def sum(init = (no_init = true; 0))
+  return (no_init ? __sum : __sum(init)) unless block_given?
+  ...
+```
+
+Declare that native as the method's native half with `.serves`:
+
+```rust
+globals.define_builtin(
+    ARRAY_CLASS,
+    builtin_sig("__sum", SUM_SIG).private().serves("sum"),
+);
+```
+
+Two things follow (`Store::native_serves`):
+
+- A backtrace shows the native under the method's name (`Array#sum`) when
+  it is called from outside `builtins/`. Called from the Ruby body it has
+  no frame of its own, as before, so either way the reader sees one
+  `in 'Array#sum'` at the caller's line.
+- The JIT compiles a call site whose path through the method only hands the
+  call on (`return __sum(init)` with the site's own arguments, in order,
+  and no block) as a call of the native itself
+  (`JitContext::forward_target`, `codegen/jitgen/compile/forward.rs`).
+  The Ruby frame it saves is 40 to 100 instructions per call.
+
+For the second to apply, write the method so that each such arm passes on
+exactly what it was given: `__sum(init)` where `init` is a parameter the
+site passed, not a default the method filled in (hence the two arms
+above). On the way to that call the path may only move values, load
+immediates, branch on what the call site fixes (an optional parameter
+passed or not, `block_given?`), and nothing may follow the call but the
+return of its value. A native serves one method; an alias of the method
+(`index` for `find_index`) is the same method.

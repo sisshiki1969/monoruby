@@ -11,6 +11,7 @@ mod unary_op;
 #[cfg(feature = "emit-cfg")]
 mod dump_cfg;
 pub(in crate::codegen::jitgen) mod escape;
+mod forward;
 mod frameless_call;
 mod index;
 mod loop_analysis;

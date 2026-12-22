@@ -141,6 +141,7 @@ mod float_mod_zero_dup_keys_chain_enum;
 mod float_speculation;
 mod float_three_operand;
 mod format_width_chars;
+mod forward_builtin;
 mod forwarded_block_yield;
 mod forwarding_depth;
 mod forwarding_megamorphic;

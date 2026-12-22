@@ -89,12 +89,13 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin_sig("fail", RAISE_SIG).module_function(),
     );
-    globals.define_builtin(
+    let block_given_fid = globals.define_builtin(
         kernel_class,
         builtin("block_given?", block_given, 0)
             .module_function()
             .inline(inline_gen2!(kernel_block_given)),
     );
+    globals.store.set_block_given_fid(block_given_fid);
     globals.define_builtin(
         kernel_class,
         builtin_sig("format", FORMAT_SIG).module_function(),
@@ -321,11 +322,15 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin_sig("__String", KERNEL_STRING_SIG).private(),
+        builtin_sig("__String", KERNEL_STRING_SIG)
+            .private()
+            .serves("String"),
     );
     globals.define_builtin(
         kernel_class,
-        builtin_sig("__Hash", KERNEL_HASH_SIG).private(),
+        builtin_sig("__Hash", KERNEL_HASH_SIG)
+            .private()
+            .serves("Hash"),
     );
     // Called by `monoruby_hooks/bundler_runtime.rb` once `Bundler.setup`
     // has run: the bundle is now the only set of gems `require` sees.
