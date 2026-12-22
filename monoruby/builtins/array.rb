@@ -264,12 +264,14 @@ class Array
           low = mid + 1
         end
       when :find_exact
+        # A negative answer says the wanted element is smaller than
+        # this one (`{ |x| target <=> x }`): search the left half.
         if res.nil?
           low = mid + 1
         elsif res < 0
-          low = mid + 1
-        elsif res > 0
           high = mid
+        elsif res > 0
+          low = mid + 1
         else
           return val
         end
@@ -964,12 +966,14 @@ class Array
           low = mid + 1
         end
       when :find_exact
+        # A negative answer says the wanted element is smaller than
+        # this one (`{ |x| target <=> x }`): search the left half.
         if res.nil?
           low = mid + 1
         elsif res < 0
-          low = mid + 1
-        elsif res > 0
           high = mid
+        elsif res > 0
+          low = mid + 1
         else
           return mid
         end

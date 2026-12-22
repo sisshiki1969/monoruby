@@ -291,6 +291,7 @@ mod singleton_class_facts;
 mod singleton_class_fstring;
 mod socket;
 mod sort_fast_path;
+mod spaceship_inline;
 mod spawn_fds;
 mod spec_conformance;
 mod spliced_exit_chain;
