@@ -555,6 +555,11 @@ impl Codegen {
             block_arg_proxy: self.vm_block_arg_proxy(),
             singleton_class_def: self.vm_singleton_class_def(),
             block_arg: self.vm_block_arg(),
+            block_param_truth: self
+                .vm_block_param_op(runtime::block_param_truth as *const () as u64),
+            block_param_yields: self
+                .vm_block_param_op(runtime::block_param_yields_op as *const () as u64),
+            block_param_recv: self.vm_block_param_op(runtime::block_param_recv as *const () as u64),
             check_cvar: self.vm_check_cvar(),
             load_gvar: self.vm_load_gvar(),
             store_gvar: self.vm_store_gvar(),
@@ -1589,6 +1594,13 @@ impl Codegen {
     // +---+---+---+---++---+---+---+---+
     //
     fn vm_block_arg(&mut self) -> CodePtr {
+        self.vm_block_param_op(runtime::block_arg as *const () as u64)
+    }
+
+    /// An instruction with `BlockArg`'s operands, answered by
+    /// `func(vm, globals, lfp, pc) -> Option<Value>`: `BlockArg` itself
+    /// and the `BlockParam*` family.
+    fn vm_block_param_op(&mut self, func: u64) -> CodePtr {
         let label = self.jit.get_current_address();
         let raise = self.entry_raise();
         self.fetch2();
@@ -1597,7 +1609,7 @@ impl Codegen {
             movq rsi, r12;
             movq rdx, r14;
             lea  rcx, [r13 - 16];
-            movq rax, (runtime::block_arg);
+            movq rax, (func);
             call rax;
             testq rax, rax;
             jz raise;

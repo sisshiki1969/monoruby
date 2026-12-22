@@ -1032,6 +1032,7 @@ impl Store {
                 Some(
                     Opcode::BlockArgProxy
                     | Opcode::BlockArg
+                    | Opcode::BlockParamRecv
                     | Opcode::SuperSimple
                     | Opcode::Super
                     | Opcode::YieldSimple

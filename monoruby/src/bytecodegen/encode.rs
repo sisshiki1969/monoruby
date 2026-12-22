@@ -506,6 +506,36 @@ impl<'a> BytecodeGen<'a> {
                 let op1 = self.slot_id(&dst);
                 Bytecode::from(enc_www(Opcode::BlockArg.u16(), op1.0, outer as u16, slot.0))
             }
+            BytecodeInst::BlockParamTruth(dst, outer, slot) => {
+                // 45
+                let op1 = self.slot_id(&dst);
+                Bytecode::from(enc_www(
+                    Opcode::BlockParamTruth.u16(),
+                    op1.0,
+                    outer as u16,
+                    slot.0,
+                ))
+            }
+            BytecodeInst::BlockParamYields(dst, outer, slot) => {
+                // 46
+                let op1 = self.slot_id(&dst);
+                Bytecode::from(enc_www(
+                    Opcode::BlockParamYields.u16(),
+                    op1.0,
+                    outer as u16,
+                    slot.0,
+                ))
+            }
+            BytecodeInst::BlockParamRecv(dst, outer, slot) => {
+                // 47
+                let op1 = self.slot_id(&dst);
+                Bytecode::from(enc_www(
+                    Opcode::BlockParamRecv.u16(),
+                    op1.0,
+                    outer as u16,
+                    slot.0,
+                ))
+            }
             BytecodeInst::CheckCvar { dst, name } => {
                 // 24
                 let op1 = self.slot_id(&dst);

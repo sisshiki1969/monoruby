@@ -138,6 +138,12 @@ pub(crate) enum TraceIr {
     /// parameter's local slot there (`SlotId(0)`: anonymous, no slot).
     BlockArgProxy(SlotId, usize, SlotId),
     BlockArg(SlotId, usize, SlotId),
+    /// The truth of the `&block` parameter, read without a Proc.
+    BlockParamTruth(SlotId, usize, SlotId),
+    /// Whether `blk.call` on the `&block` parameter is a `yield`.
+    BlockParamYields(SlotId, usize, SlotId),
+    /// The receiver of `blk.call` when it is not a `yield`.
+    BlockParamRecv(SlotId, usize, SlotId),
 
     LoadConst(SlotId, ConstSiteId),
     StoreConst(SlotId, ConstSiteId),
@@ -479,6 +485,18 @@ impl TraceIr {
                 Opcode::BlockArg => {
                     let (dst, outer, slot) = dec_www(op1);
                     TraceIr::BlockArg(SlotId::new(dst), outer as usize, SlotId::new(slot))
+                }
+                Opcode::BlockParamTruth => {
+                    let (dst, outer, slot) = dec_www(op1);
+                    TraceIr::BlockParamTruth(SlotId::new(dst), outer as usize, SlotId::new(slot))
+                }
+                Opcode::BlockParamYields => {
+                    let (dst, outer, slot) = dec_www(op1);
+                    TraceIr::BlockParamYields(SlotId::new(dst), outer as usize, SlotId::new(slot))
+                }
+                Opcode::BlockParamRecv => {
+                    let (dst, outer, slot) = dec_www(op1);
+                    TraceIr::BlockParamRecv(SlotId::new(dst), outer as usize, SlotId::new(slot))
                 }
                 Opcode::CheckCvar => TraceIr::CheckCvar {
                     dst: SlotId::new(op1_w),
@@ -917,6 +935,9 @@ impl TraceIr {
             | TraceIr::Lambda
             | TraceIr::BlockArgProxy(..)
             | TraceIr::BlockArg(..)
+            | TraceIr::BlockParamTruth(..)
+            | TraceIr::BlockParamYields(..)
+            | TraceIr::BlockParamRecv(..)
             | TraceIr::LoadDynVar(..)
             | TraceIr::StoreDynVar(..)
             | TraceIr::LoadIvar(..)
@@ -1002,6 +1023,9 @@ impl TraceIr {
             | TraceIr::Index { _dst: dst, .. }
             | TraceIr::BlockArgProxy(dst, ..)
             | TraceIr::BlockArg(dst, ..)
+            | TraceIr::BlockParamTruth(dst, ..)
+            | TraceIr::BlockParamYields(dst, ..)
+            | TraceIr::BlockParamRecv(dst, ..)
             | TraceIr::BlockCode { dst, .. } => Some(*dst),
             TraceIr::BinOp { dst, .. } | TraceIr::BinCmp { dst, .. } => *dst,
             TraceIr::ConcatStr(dst, ..) => *dst,
@@ -1042,6 +1066,9 @@ impl TraceIr {
             | TraceIr::Lambda
             | TraceIr::BlockArgProxy(..)
             | TraceIr::BlockArg(..)
+            | TraceIr::BlockParamTruth(..)
+            | TraceIr::BlockParamYields(..)
+            | TraceIr::BlockParamRecv(..)
             | TraceIr::LoadConst(..)
             | TraceIr::LoadDynVar(..)
             | TraceIr::LoadIvar(..)
@@ -1320,6 +1347,15 @@ impl TraceIr {
             }
             TraceIr::BlockArg(dst, outer, slot) => {
                 format!("{:?} = block_arg({outer}, {:?})", dst, slot)
+            }
+            TraceIr::BlockParamTruth(dst, outer, slot) => {
+                format!("{:?} = block_param_truth({outer}, {:?})", dst, slot)
+            }
+            TraceIr::BlockParamYields(dst, outer, slot) => {
+                format!("{:?} = block_param_yields({outer}, {:?})", dst, slot)
+            }
+            TraceIr::BlockParamRecv(dst, outer, slot) => {
+                format!("{:?} = block_param_recv({outer}, {:?})", dst, slot)
             }
             TraceIr::LoadDynVar(dst, src) => {
                 format!("{:?} = {:?}", dst, src)

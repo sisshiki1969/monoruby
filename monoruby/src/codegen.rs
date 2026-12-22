@@ -1294,6 +1294,9 @@ pub(crate) struct VmHandlers {
     pub block_arg_proxy: CodePtr,
     pub singleton_class_def: CodePtr,
     pub block_arg: CodePtr,
+    pub block_param_truth: CodePtr,
+    pub block_param_yields: CodePtr,
+    pub block_param_recv: CodePtr,
     pub check_cvar: CodePtr,
     pub load_gvar: CodePtr,
     pub store_gvar: CodePtr,
@@ -1457,6 +1460,9 @@ impl Codegen {
         self.dispatch[Opcode::BlockArgProxy.index()] = h.block_arg_proxy;
         self.dispatch[Opcode::SingletonClassDef.index()] = h.singleton_class_def;
         self.dispatch[Opcode::BlockArg.index()] = h.block_arg;
+        self.dispatch[Opcode::BlockParamTruth.index()] = h.block_param_truth;
+        self.dispatch[Opcode::BlockParamYields.index()] = h.block_param_yields;
+        self.dispatch[Opcode::BlockParamRecv.index()] = h.block_param_recv;
         self.dispatch[Opcode::CheckCvar.index()] = h.check_cvar;
         self.dispatch[Opcode::LoadGvar.index()] = h.load_gvar;
         self.dispatch[Opcode::StoreGvar.index()] = h.store_gvar;

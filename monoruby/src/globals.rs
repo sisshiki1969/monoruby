@@ -392,6 +392,11 @@ pub(crate) const GLOBALS_CLASS_OBJECTS: usize =
 /// `:fiber_switch` there when an inlined `Fiber.yield` returns.
 pub(crate) const GLOBALS_TRACE_EVENTS: usize = std::mem::offset_of!(Globals, trace.events);
 
+/// Offset (from `&Globals`) of `Store::proc_call_redefined`, the byte
+/// compiled code tests before it runs `blk.call(..)` as a `yield`.
+pub(crate) const GLOBALS_PROC_CALL_REDEFINED: usize =
+    std::mem::offset_of!(Globals, store.proc_call_redefined);
+
 /// Internal gvar name used by bytecodegen to save/restore `$!`
 /// (`Executor::errinfo`). `$!` itself is read-only from Ruby, so the
 /// generated save/restore code writes through this hooked entry instead.

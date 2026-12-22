@@ -1,0 +1,775 @@
+//! A `&blk` parameter that is only tested (`if blk`) or only called
+//! (`blk.call(..)`) needs no Proc: the test reads the frame's block
+//! handler (`BlockParamTruth`), and the call is a `yield` when the
+//! parameter still stands for the block the method was given
+//! (`BlockParamYields` / `BlockParamRecv`). Making the Proc captures the
+//! caller's frame, after which its loops run interpreted (#2615), so
+//! neither may make one, and both must answer as the Proc would have.
+
+extern crate monoruby;
+use monoruby::tests::*;
+
+const PRELUDE: &str = r##"
+    def truth(&b) = b ? :given : :none
+    def untruth(&b)
+      return :none unless b
+      :given
+    end
+    def bc(x, &b) = b.call(x)
+    def bc0(&b) = b.call
+    def bcs(*a, &b) = b.call(*a)
+    def bckw(x, &b) = b.call(x, k: x)
+    def bcdot(x, &b) = b.(x)
+    def guarded(x, &b)
+      if b
+        b.call(x)
+      else
+        :none
+      end
+    end
+    def safe(x, &b) = b&.call(x)
+    def nested(a, &b) = a.map { |x| b.call(x) }
+    def nested2(a, &b) = a.map { |x| [x].map { |y| b.call(y) }.first }
+    def try
+      yield
+    rescue StandardError => e
+      [e.class, e.message.sub(/0x\h+/, "XX")]
+    end
+"##;
+
+fn prelude(extra: &str) -> String {
+    format!("{PRELUDE}{extra}")
+}
+
+/// The truth of the parameter, for every kind of block argument.
+#[test]
+fn truth_of_every_kind_of_block() {
+    run_test_with_prelude(
+        r##"
+        pr = proc { 1 }
+        [
+          truth { },
+          truth,
+          truth(&pr),
+          truth(&:to_s),
+          truth(&nil),
+          truth(&1.method(:+)),
+          untruth { },
+          untruth,
+          untruth(&pr),
+          untruth(&nil),
+        ]
+        "##,
+        PRELUDE,
+    );
+}
+
+/// An assigned parameter answers with what was assigned, whatever the
+/// frame's block is.
+#[test]
+fn truth_of_an_assigned_parameter() {
+    run_test_with_prelude(
+        r##"
+        [
+          t_nil { }, t_nil,
+          t_false { }, t_false,
+          t_obj { }, t_obj,
+          t_float { }, t_float,
+          t_default { }, t_default,
+          t_cond(true) { }, t_cond(false) { }, t_cond(true), t_cond(false),
+        ]
+        "##,
+        &prelude(
+            r##"
+        def t_nil(&b)
+          b = nil
+          b ? :t : :f
+        end
+        def t_false(&b)
+          b = false
+          b ? :t : :f
+        end
+        def t_obj(&b)
+          b = Object.new
+          b ? :t : :f
+        end
+        def t_float(&b)
+          b = 1.5
+          b ? :t : :f
+        end
+        def t_default(&b)
+          b = :default unless b
+          b ? b.class : :f
+        end
+        def t_cond(c, &b)
+          b = nil if c
+          b ? :t : :f
+        end
+        "##,
+        ),
+    );
+}
+
+/// Every place a condition is written.
+#[test]
+fn truth_in_every_kind_of_condition() {
+    run_test_with_prelude(
+        r##"
+        [
+          c_and(1) { }, c_and(1), c_and(nil) { },
+          c_or(nil) { }, c_or(nil), c_or(1),
+          c_while { }, c_while,
+          c_until { }, c_until,
+          c_mod { }, c_mod,
+          c_not { }, c_not,
+          c_case { }, c_case,
+        ]
+        "##,
+        &prelude(
+            r##"
+        def c_and(x, &b)
+          if x && b
+            :both
+          else
+            :not
+          end
+        end
+        def c_or(x, &b) = (x || b) ? :either : :neither
+        def c_while(&b)
+          i = 0
+          i += 1 while b && i < 3
+          i
+        end
+        def c_until(&b)
+          i = 0
+          i += 1 until b || i >= 3
+          i
+        end
+        def c_mod(&b)
+          r = :a
+          r = :b if b
+          r = :c unless b
+          r
+        end
+        def c_not(&b) = !b ? :none : :given
+        def c_case(&b)
+          case
+          when b then :given
+          else :none
+          end
+        end
+        "##,
+        ),
+    );
+}
+
+/// The parameter of an enclosing frame, and a block's own.
+#[test]
+fn truth_from_a_nested_block() {
+    run_test_with_prelude(
+        r##"
+        pr = proc { |&b| b ? :given : :none }
+        la = lambda { |&b| b ? :given : :none }
+        o = Object.new
+        o.define_singleton_method(:dm) { |&b| b ? :given : :none }
+        [
+          n1 { }, n1,
+          n2 { }, n2,
+          n_assigned { }, n_assigned,
+          pr.call { }, pr.call,
+          la.call { }, la.call,
+          o.dm { }, o.dm,
+        ]
+        "##,
+        &prelude(
+            r##"
+        def n1(&b) = [1, 2].map { |x| b ? x : -x }
+        def n2(&b) = [1].map { |x| [2].map { |y| b ? x + y : 0 } }
+        def n_assigned(&b)
+          b = nil
+          [1, 2].map { |x| b ? x : -x }
+        end
+        "##,
+        ),
+    );
+}
+
+/// The parameter read as a value after it was tested is one Proc.
+#[test]
+fn value_after_truth() {
+    run_test_with_prelude(
+        r##"
+        [
+          v_same { },
+          v_same,
+          v_call { |x| x * 2 },
+          v_call,
+          v_arity { |a, b| },
+          v_store { 5 }.call,
+        ]
+        "##,
+        &prelude(
+            r##"
+        def v_same(&b)
+          return :none unless b
+          b.equal?(b) && b.class
+        end
+        def v_call(&b) = b ? b.call(21) : :none
+        def v_arity(&b) = b ? b.arity : :none
+        def v_store(&b)
+          @b = b if b
+          @b
+        end
+        "##,
+        ),
+    );
+}
+
+/// `blk.call` for every kind of block argument, and without one.
+#[test]
+fn call_every_kind_of_block() {
+    run_test_with_prelude(
+        r##"
+        pr = proc { |x| x * 2 }
+        la = lambda { |x| x + 1 }
+        [
+          bc(1) { |x| x + 10 },
+          bc(1, &pr),
+          bc(1, &la),
+          bc(1, &:succ),
+          bc(1, &1.method(:+)),
+          bc(1, &:succ.to_proc),
+          bcdot(1) { |x| x + 10 },
+          bcdot(1, &:succ),
+          try { bc(1) },
+          try { bc(1, &nil) },
+          try { bc(1, &:no_such_method) },
+          try { bc0(&:upcase) },
+          guarded(1) { |x| x + 10 },
+          guarded(1),
+          guarded(1, &pr),
+          safe(1) { |x| x + 10 },
+          safe(1),
+          safe(1, &:succ),
+        ]
+        "##,
+        PRELUDE,
+    );
+}
+
+/// Arguments bind as they do for the Proc: a literal block takes them as
+/// a block does, a lambda as a method does.
+#[test]
+fn call_binds_arguments() {
+    run_test_with_prelude(
+        r##"
+        [
+          bcs(1, 2) { |a| a },
+          bcs(1, 2) { |a, b| [a, b] },
+          bcs(1) { |a, b| [a, b] },
+          bcs([1, 2]) { |a, b| [a, b] },
+          bcs([1, 2]) { |a| a },
+          bcs([1, 2], 3) { |(a, b), c| [a, b, c] },
+          bcs { |a| a },
+          bcs(1, 2, 3) { |a, *r| [a, r] },
+          bcs(1, 2, 3) { |*r| r },
+          bcs(1) { |a, b = 5| [a, b] },
+          bckw(1) { |a, k: 0| [a, k] },
+          bckw(1) { |a, **o| [a, o] },
+          bckw(1) { |a, b| [a, b] },
+          bckw(1) { |a| a },
+          try { bcs(1, 2, &->(a) { a }) },
+          try { bcs([1, 2], &->(a, b) { a }) },
+          bcs(1, 2, &->(a, b) { [a, b] }),
+          bcs(1, 2, &:+),
+          bc0 { 7 },
+          bc0 { |a| a },
+        ]
+        "##,
+        PRELUDE,
+    );
+}
+
+/// `break`, `next` and `return` in the block leave as they do under
+/// `yield`.
+#[test]
+fn call_and_jumps() {
+    run_test_with_prelude(
+        r##"
+        [
+          j_break { |x| break x + 100 },
+          j_next { |x| next x + 100; 0 },
+          j_ret,
+          j_break_nested { |x| break x if x == 2 },
+          j_ensure { |x| break x },
+          $j,
+        ]
+        "##,
+        &prelude(
+            r##"
+        def j_break(&b)
+          b.call(1)
+          :not_reached
+        end
+        def j_next(&b) = [b.call(1), :after]
+        def j_ret0(&b)
+          b.call(1)
+          :after
+        end
+        def j_ret
+          j_ret0 { |x| return x + 100 }
+          :not_reached
+        end
+        def j_break_nested(&b)
+          [1, 2, 3].each { |x| b.call(x) }
+          :not_reached
+        end
+        def j_ensure(&b)
+          b.call(1)
+        ensure
+          $j = :ensured
+        end
+        "##,
+        ),
+    );
+}
+
+/// From a block of the method, one and two levels in, in loops the
+/// compiler inlines.
+#[test]
+fn call_from_a_nested_block() {
+    run_test_with_prelude(
+        r##"
+        s = 0
+        [
+          nested([1, 2, 3]) { |x| x * 2 },
+          nested([1, 2, 3], &:succ),
+          nested([1, 2, 3], &->(x) { -x }),
+          nested2([1, 2]) { |x| x + 1 },
+          try { nested([1]) },
+          nested([1, 2, 3]) { |x| s += x },
+          s,
+          n_times(4) { |i| i * i },
+          n_two([1, 2]) { |x, i| [x, i] },
+          n_yield_and_call(3) { |x| x + 1 },
+        ]
+        "##,
+        &prelude(
+            r##"
+        def n_times(n, &b)
+          a = []
+          n.times { |i| a << b.call(i) }
+          a
+        end
+        def n_two(a, &b)
+          r = []
+          a.each_with_index { |x, i| r << b.call(x, i) }
+          r
+        end
+        def n_yield_and_call(x, &b) = [yield(x), b.call(x), [x].map { |y| b.call(y) + yield(y) }]
+        "##,
+        ),
+    );
+}
+
+/// An assigned parameter is called as what was assigned, and the receiver
+/// is evaluated before the arguments.
+#[test]
+fn call_an_assigned_parameter() {
+    run_test_with_prelude(
+        r##"
+        [
+          a_default(1),
+          a_default(1) { |x| x + 10 },
+          a_wrap(1) { |x| x + 10 },
+          try { a_nil(1) { |x| x } },
+          a_in_args(1) { |x| [:orig, x.class] },
+          a_in_block([1, 2]) { |x| x + 10 },
+          a_obj(1) { |x| x },
+          try { a_float { 1 } },
+        ]
+        "##,
+        &prelude(
+            r##"
+        def a_default(x, &b)
+          b = ->(y) { y * 100 } unless b
+          b.call(x)
+        end
+        def a_wrap(x, &b)
+          inner = b
+          b = ->(y) { inner.call(y) * 2 }
+          b.call(x)
+        end
+        def a_nil(x, &b)
+          b = nil
+          b.call(x)
+        end
+        def a_in_args(x, &b) = b.call(b = ->(y) { [:new, y] })
+        def a_in_block(a, &b)
+          a.map do |x|
+            r = b.call(x)
+            b = ->(y) { -y }
+            r
+          end
+        end
+        class ACallable
+          def call(x) = [:callable, x]
+        end
+        def a_obj(x, &b)
+          b = ACallable.new
+          b.call(x)
+        end
+        def a_float(&b)
+          b = 1.5
+          [1].each { b.call }
+        end
+        "##,
+        ),
+    );
+}
+
+/// A Proc that has a `call` of its own is called as a Proc: the block is
+/// yielded to only while no Proc stands for it.
+#[test]
+fn call_honours_a_proc_s_own_call() {
+    run_test_with_prelude(
+        r##"
+        pr = proc { |x| x }
+        def pr.call(x) = [:singleton, x]
+        sub = SubProc.new { |x| x }
+        [
+          bc(1, &pr),
+          bc(1, &sub),
+          nested([1], &pr),
+          own_singleton(1) { |x| x },
+        ]
+        "##,
+        &prelude(
+            r##"
+        class SubProc < Proc
+          def call(x) = [:subclass, x]
+        end
+        def own_singleton(x, &b)
+          def b.call(x) = [:own, x]
+          b.call(x)
+        end
+        "##,
+        ),
+    );
+}
+
+/// The Proc exists once the method frame outlives the call, and is what
+/// gets called then.
+#[test]
+fn call_after_the_frame_escaped() {
+    run_test_with_prelude(
+        r##"
+        [
+          e_lambda { |x| x * 7 }.call,
+          e_thread { |x| x + 1 },
+          e_enum { |x| x * 2 },
+          e_binding { |x| x + 5 },
+          e_eval { |x| x + 6 },
+          e_eval_truth { }, e_eval_truth,
+          EIter.new.each.next,
+          EIter.new.each { |x| x }.size,
+        ]
+        "##,
+        &prelude(
+            r##"
+        def e_lambda(&b) = -> { b.call(3) }
+        def e_thread(&b) = Thread.new { b.call(4) }.value
+        def e_enum(&b) = [1, 2].each_slice(1).map { |(x)| b.call(x) }
+        def e_binding(&b)
+          bd = binding
+          [b.call(1), bd.local_variable_get(:b).call(2)]
+        end
+        def e_eval(&b) = eval("b.call(1)")
+        def e_eval_truth(&b) = eval("b ? :given : :none")
+        class EIter
+          def each(&b)
+            return to_enum(:each) unless b
+            [1, 2, 3].each { |x| b.call(x) }
+          end
+        end
+        "##,
+        ),
+    );
+}
+
+/// The methods of the next tests, which change `Proc` for good and so run
+/// once: compiled before the change, they must notice it.
+const ONCE: &str = r##"
+    def bc(x, &b) = b.call(x)
+    def guarded(x, &b) = b ? b.call(x) : :none
+    def nested(a, &b) = a.map { |x| b.call(x) }
+    def round(i)
+      pr = proc { |x| x * 2 }
+      [
+        bc(i) { |x| x + 1 },
+        nested([i]) { |x| x + 1 },
+        bc(i, &:succ),
+        bc(i, &pr),
+        guarded(i) { |x| x },
+        guarded(i),
+      ]
+    end
+"##;
+
+/// `Proc#call` replaced, removed, refined or shadowed is found again: the
+/// `yield` is only for the builtin.
+#[test]
+fn call_with_proc_call_redefined() {
+    run_test_once(&format!(
+        r##"{ONCE}
+        r = []
+        40.times {{ |i| r << round(i) }}
+        class Proc
+          alias_method :__bp_call, :call
+          def call(*a) = [:redefined, *a]
+        end
+        40.times {{ |i| r << round(i) }}
+        class Proc
+          alias_method :call, :__bp_call
+          remove_method :__bp_call
+        end
+        40.times {{ |i| r << round(i) }}
+        r
+        "##
+    ));
+}
+
+#[test]
+fn call_with_proc_call_prepended() {
+    run_test_once(&format!(
+        r##"{ONCE}
+        module PCallShadow
+          def call(*a) = [:prepended, super]
+        end
+        r = []
+        40.times {{ |i| r << round(i) }}
+        Proc.prepend(PCallShadow)
+        40.times {{ |i| r << round(i) }}
+        r
+        "##
+    ));
+}
+
+#[test]
+fn call_with_a_module_given_call_after_it_was_prepended() {
+    run_test_once(&format!(
+        r##"{ONCE}
+        module PCallLate; end
+        Proc.prepend(PCallLate)
+        r = []
+        40.times {{ |i| r << round(i) }}
+        PCallLate.module_eval {{ def call(*a) = [:late, super] }}
+        40.times {{ |i| r << round(i) }}
+        r
+        "##
+    ));
+}
+
+/// The other ways `Proc#call` stops being the public builtin.
+#[test]
+fn call_with_proc_call_made_private() {
+    run_test_once(&format!(
+        r##"{ONCE}
+        def e
+          yield
+        rescue NoMethodError
+          :no_method
+        end
+        r = []
+        40.times {{ |i| r << round(i) }}
+        class Proc; private :call; end
+        r << e {{ bc(1) {{ |x| x + 1 }} }}
+        r << e {{ nested([1]) {{ |x| x + 1 }} }}
+        r << e {{ bc(1, &:succ) }}
+        class Proc; public :call; end
+        40.times {{ |i| r << round(i) }}
+        r
+        "##
+    ));
+}
+
+#[test]
+fn call_with_proc_call_aliased_and_defined() {
+    run_test_once(&format!(
+        r##"{ONCE}
+        r = []
+        40.times {{ |i| r << round(i) }}
+        class Proc
+          alias_method :__bp_call, :call
+          alias_method :call, :lambda?
+        end
+        r << (bc(1) {{ |x| x }} rescue :error)
+        Proc.define_method(:call) {{ |*a| [:defined, a] }}
+        40.times {{ |i| r << round(i) }}
+        r
+        "##
+    ));
+}
+
+/// A module that reaches `Proc`'s ancestry through another one.
+#[test]
+fn call_with_a_module_included_in_a_prepended_one() {
+    run_test_once(&format!(
+        r##"{ONCE}
+        module PCallOuter; end
+        module PCallInner
+          def call(*a) = [:inner, super]
+        end
+        Proc.prepend(PCallOuter)
+        r = []
+        40.times {{ |i| r << round(i) }}
+        PCallOuter.prepend(PCallInner)
+        pr = proc {{ |x| x + 1 }}
+        # (CRuby's `yield` does not see this one for a block literal.)
+        r << pr.call(1) << bc(1, &pr)
+        r
+        "##
+    ));
+}
+
+#[test]
+fn call_with_proc_call_removed() {
+    run_test_once(&format!(
+        r##"{ONCE}
+        r = []
+        40.times {{ |i| r << round(i) }}
+        class Proc
+          alias_method :__bp_call, :call
+          undef_method :call
+        end
+        r << (begin; bc(1) {{ |x| x + 1 }}; rescue NoMethodError; :no_method; end)
+        r << (begin; nested([1]) {{ |x| x + 1 }}; rescue NoMethodError; :no_method; end)
+        class Proc
+          alias_method :call, :__bp_call
+          remove_method :__bp_call
+        end
+        40.times {{ |i| r << round(i) }}
+        r
+        "##
+    ));
+}
+
+#[test]
+fn call_with_proc_call_refined() {
+    run_test_with_prelude(
+        r##"
+        [rbc(1) { |x| x + 1 }, rnested([1]) { |x| x + 1 }, rbc(1, &:succ)]
+        "##,
+        r##"
+        module PCallRefine
+          refine Proc do
+            def call(*a) = [:refined, super]
+          end
+        end
+        using PCallRefine
+        def rbc(x, &b) = b.call(x)
+        def rnested(a, &b) = a.map { |x| b.call(x) }
+        "##,
+    );
+}
+
+/// The call with a block of its own is an ordinary call.
+#[test]
+fn call_with_a_block_argument() {
+    run_test_with_prelude(
+        r##"
+        pr = proc { 3 }
+        [
+          wb { |x, &c| [x, c.call] },
+          wba(pr) { |x, &c| [x, c.call] },
+        ]
+        "##,
+        &prelude(
+            r##"
+        def wb(&b) = b.call(1) { 2 }
+        def wba(pr, &b) = b.call(1, &pr)
+        "##,
+        ),
+    );
+}
+
+/// Neither makes a Proc, where reading the parameter as a value does.
+#[test]
+fn no_proc_is_made() {
+    run_test_with_prelude(
+        r##"
+        # (The Proc of a `&:sym` is made once and kept.)
+        bc(0, &:succ)
+        GC.disable
+        c0 = procs
+        c1 = procs
+        40.times do |i|
+          truth { }
+          untruth { }
+          bc(i) { |x| x }
+          guarded(i) { |x| x }
+          safe(i) { |x| x }
+          nested([i]) { |x| x }
+          bc(i, &:succ)
+        end
+        c2 = procs
+        40.times { value { } }
+        c3 = procs
+        GC.enable
+        # What a count itself costs is `c1 - c0`.
+        [c2 - c1 - (c1 - c0), c3 - c2 - (c1 - c0)]
+        "##,
+        &prelude(
+            r##"
+        def procs = ObjectSpace.each_object(Proc).count
+        def value(&b) = b
+        "##,
+        ),
+    );
+}
+
+/// The frame of the caller is not captured: its locals stay where the
+/// compiled loop keeps them, and a later `binding` sees them.
+#[test]
+fn the_caller_is_not_captured() {
+    run_test_with_prelude(
+        r##"
+        a = [1, 2, 3]
+        t = 0
+        (1..3).map { |x| t += x }
+        guarded(1) { |x| t += x }
+        nested(a) { |x| t += x }
+        i = 0
+        while i < 300
+          t += bc(i) { |x| x + a.size }
+          i += 1
+        end
+        [t, i, binding.local_variable_get(:t)]
+        "##,
+        PRELUDE,
+    );
+}
+
+/// The method inlined into a loop, called with and without a block and
+/// with a block that changes between calls.
+#[test]
+fn call_in_a_compiled_loop() {
+    run_test_with_prelude(
+        r##"
+        pr = proc { |x| x * 2 }
+        s = []
+        i = 0
+        while i < 60
+          s << bc(i) { |x| x + 1 }
+          s << guarded(i)
+          s << guarded(i) { |x| -x }
+          s << bc(i, &(i.odd? ? pr : :succ))
+          s << safe(i)
+          s << nested([i]) { |x| x + i }
+          i += 1
+        end
+        s
+        "##,
+        PRELUDE,
+    );
+}

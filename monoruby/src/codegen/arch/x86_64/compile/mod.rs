@@ -160,6 +160,8 @@ impl Codegen {
             | AsmInst::ReloadIfCaptured(..)
             | AsmInst::BlockArgProxy { .. }
             | AsmInst::BlockArg { .. }
+            | AsmInst::BlockParamTest { .. }
+            | AsmInst::BlockParamRecv { .. }
             | AsmInst::LoopJitRspBump { .. }
             | AsmInst::StoreSelfIVarHeap { .. }
             | AsmInst::LoadSelfIVarBase
@@ -3634,6 +3636,128 @@ impl Codegen {
         self.block_arg(using_fpr, call_site_bc_ptr, forward);
         self.handle_error(error);
         self.store_rax(ret);
+    }
+
+    ///
+    /// rax <- the `&block` parameter as a condition, or with `yields`,
+    /// whether `blk.call` on it is a `yield` (`AsmInst::BlockParamTest`).
+    ///
+    /// ### destroy
+    /// - rdi
+    ///
+    pub(in crate::codegen::jitgen) fn emit_block_param_test(
+        &mut self,
+        outer: usize,
+        slot: SlotId,
+        yields: bool,
+    ) {
+        let exit = self.jit.label();
+        let off = slot.0 as i32 * 8 + LFP_SELF;
+        self.get_method_lfp(outer);
+        monoasm! { &mut self.jit,
+            movq rdi, rax;
+        };
+        if yields {
+            monoasm! { &mut self.jit,
+                movq rax, (FALSE_VALUE);
+            };
+            if slot.0 != 0 {
+                monoasm! { &mut self.jit,
+                    cmpq [rdi - (off)], 0;
+                    jne  exit;
+                };
+            }
+            monoasm! { &mut self.jit,
+                movq rdi, [rdi - (LFP_BLOCK)];
+                // A literal block's proxy or a bare Symbol is an immediate;
+                // no block is 0 or nil, and a Proc is called as one.
+                testq rdi, 0b111;
+                jz   exit;
+                cmpq rdi, (NIL_VALUE);
+                jeq  exit;
+                testb [r12 + (GLOBALS_PROC_CALL_REDEFINED as i32)], 1;
+                jnz  exit;
+                movq rax, (TRUE_VALUE);
+            };
+        } else {
+            if slot.0 != 0 {
+                monoasm! { &mut self.jit,
+                    movq rax, [rdi - (off)];
+                    testq rax, rax;
+                    jnz  exit;
+                };
+            }
+            monoasm! { &mut self.jit,
+                movq rdi, [rdi - (LFP_BLOCK)];
+                movq rax, (NIL_VALUE);
+                testq rdi, rdi;
+                jz   exit;
+                cmpq rdi, (NIL_VALUE);
+                jeq  exit;
+                movq rax, (TRUE_VALUE);
+            };
+        }
+        self.jit.bind_label(exit);
+    }
+
+    ///
+    /// *ret* <- the receiver of `blk.call` on the `&block` parameter
+    /// (`AsmInst::BlockParamRecv`).
+    ///
+    /// ### destroy
+    /// - caller save registers
+    ///
+    pub(in crate::codegen::jitgen) fn emit_block_param_recv(
+        &mut self,
+        ret: SlotId,
+        outer: usize,
+        slot: SlotId,
+        using_fpr: UsingFpr,
+        pc: BytecodePtr,
+        deopt: &DestLabel,
+    ) {
+        let slow = self.jit.label();
+        let exit = self.jit.label();
+        self.get_method_lfp(outer);
+        if slot.0 != 0 {
+            let off = slot.0 as i32 * 8 + LFP_SELF;
+            monoasm! { &mut self.jit,
+                cmpq [rax - (off)], 0;
+                jne  slow;
+            };
+        }
+        monoasm! { &mut self.jit,
+            movq rax, [rax - (LFP_BLOCK)];
+            testq rax, 0b111;
+            jz   slow;
+            cmpq rax, (NIL_VALUE);
+            jeq  slow;
+            testb [r12 + (GLOBALS_PROC_CALL_REDEFINED as i32)], 1;
+            jnz  slow;
+            // The call is a `yield`: nothing reads the receiver.
+            movq rax, (TRUE_VALUE);
+        exit:
+        };
+        self.store_rax(ret);
+
+        self.select_page(1);
+        self.jit.bind_label(slow);
+        self.fpr_save(using_fpr);
+        self.lfp_into(GP::Rdx);
+        monoasm! { &mut self.jit,
+            movq rdi, rbx;
+            movq rsi, r12;
+            movq rcx, (pc.as_ptr() as u64);
+            movq rax, (runtime::block_param_recv_ready);
+            call rax;
+        };
+        self.fpr_restore(using_fpr);
+        monoasm! { &mut self.jit,
+            testq rax, rax;
+            jz   deopt;
+            jmp  exit;
+        };
+        self.select_page(0);
     }
 
     // ---- heap instance-variable store (former per-arch arm) ----

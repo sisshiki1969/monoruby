@@ -3001,6 +3001,7 @@ impl Store {
                 self, func_name, class_id,
             ))
         } else {
+            self.check_proc_call(class_id, func_name);
             Ok(())
         }
     }
@@ -3183,6 +3184,7 @@ impl Store {
                         entry.func_id = Some(fid);
                     }
                     self.method_table_changed(*name);
+                    self.check_proc_call(class_id, *name);
                 }
                 None => {
                     // Optimization (matches CRuby `set_method_visibility`):
@@ -3345,6 +3347,48 @@ impl Store {
         }
         self.check_refined_basic_op(class_id, name);
         self.check_mixed_in_basic_op(class_id, name);
+        self.check_proc_call(class_id, name);
+    }
+
+    ///
+    /// Notice that `Proc#call` is no longer the builtin, after the method
+    /// tables or an ancestry changed: *name* was defined in or removed
+    /// from *class_id* (pass `None` for a mixin, which can put any name in
+    /// front of `Proc`'s), or its visibility changed there. A refinement
+    /// of `Proc#call` counts wherever it is active, as a redefined basic
+    /// operation does in CRuby (`BOP_CALL`). Nothing is noticed before the
+    /// builtins have finished defining themselves
+    /// (`Store::record_proc_call`).
+    ///
+    /// The mark is never taken back: see `Store::proc_call_redefined`.
+    ///
+    pub(crate) fn check_proc_call(&mut self, class_id: impl Into<Option<ClassId>>, name: IdentId) {
+        let Some((call, builtin)) = self.proc_call else {
+            return;
+        };
+        if self.proc_call_redefined || name != call {
+            return;
+        }
+        if class_id
+            .into()
+            .is_some_and(|id| self.classes[id].refined_class() == Some(PROC_CLASS))
+            || !self
+                .search_method(self[PROC_CLASS].get_module(), name)
+                .is_some_and(|e| e.func_id() == Some(builtin) && e.visibility == Visibility::Public)
+        {
+            self.proc_call_redefined = true;
+        }
+    }
+
+    ///
+    /// Remember the builtin `Proc#call`: from here on a `call` that
+    /// replaces it is the program's (`Self::check_proc_call`).
+    ///
+    pub(crate) fn record_proc_call(&mut self) {
+        let call = IdentId::get_id("call");
+        self.proc_call = self
+            .resolve_basic_op(PROC_CLASS, call)
+            .map(|fid| (call, fid));
     }
 
     ///
@@ -3422,6 +3466,11 @@ impl Store {
     /// operator.
     ///
     pub(crate) fn check_mixin_basic_ops(&mut self, module: Module) {
+        // The module, or one it carries, may define `call` and now stand
+        // in front of `Proc`'s.
+        if let Some((call, _)) = self.proc_call {
+            self.check_proc_call(None, call);
+        }
         let mut names = vec![];
         let mut cur = Some(module);
         while let Some(m) = cur {
