@@ -44,6 +44,18 @@ pub(crate) fn convert_type(
     }
 }
 
+/// CRuby's `rb_must_asciicompat`, as `rb_str_to_inum` / `rb_str_to_dbl`
+/// ask it of the String a numeric `sprintf` directive converts.
+fn must_asciicompat(globals: &Globals, s: &RStringInner) -> Result<()> {
+    if s.encoding().is_ascii_compatible() {
+        return Ok(());
+    }
+    Err(MonorubyErr::encoding_compatibility_error_with_store(
+        &globals.store,
+        format!("ASCII incompatible encoding: {}", s.encoding().name()),
+    ))
+}
+
 fn is_string(v: Value) -> bool {
     v.is_rstring().is_some()
 }
@@ -346,6 +358,7 @@ impl Value {
                 // so they honour `0x`/`0b`/`0o` prefixes, leading-zero
                 // octal, and underscore separators. Routing through the
                 // shared parser keeps the behaviour aligned.
+                must_asciicompat(globals, s)?;
                 let s = s.check_utf8()?;
                 let v = crate::builtins::parse_kernel_integer(s, 0)?;
                 return Ok(match v.unpack() {
@@ -390,6 +403,7 @@ impl Value {
                 // Match `Kernel#Float(s)` semantics here so sprintf's
                 // float specifiers (%e/%E/%f/%g/%G/%a/%A) accept hex
                 // floats and underscore separators consistently.
+                must_asciicompat(globals, s)?;
                 let s = s.check_utf8()?;
                 let v = crate::builtins::parse_kernel_float(s)?;
                 if let RV::Float(f) = v.unpack() {
@@ -602,21 +616,6 @@ impl Value {
 
     pub(crate) fn coerce_to_str(&self, vm: &mut Executor, globals: &mut Globals) -> Result<String> {
         self.coerce_to_string(vm, globals)
-    }
-
-    /// Call Ruby-level `to_s` (explicit conversion) on the value.
-    /// This is used by sprintf %s to match CRuby behavior.
-    pub(crate) fn coerce_to_s(&self, vm: &mut Executor, globals: &mut Globals) -> Result<String> {
-        if let Some(s) = self.is_str() {
-            return Ok(s.to_string());
-        }
-        if let Some(func_id) = globals.check_method(*self, IdentId::TO_S) {
-            let result = vm.invoke_func_inner(globals, func_id, *self, &[], None, None)?;
-            if let Some(s) = result.is_str() {
-                return Ok(s.to_string());
-            }
-        }
-        Ok(self.to_s(&globals.store))
     }
 
     pub(crate) fn coerce_to_path_rstring(

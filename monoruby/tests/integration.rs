@@ -135,6 +135,7 @@ mod float_literal_carry;
 mod float_mod_zero_dup_keys_chain_enum;
 mod float_speculation;
 mod float_three_operand;
+mod format_to_s_encoding;
 mod format_width_chars;
 mod forwarded_block_yield;
 mod forwarding_depth;

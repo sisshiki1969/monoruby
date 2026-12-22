@@ -2153,8 +2153,14 @@ pub(crate) fn sprintf_result(globals: &mut Globals, s: String) -> Value {
 /// Unlike [`inspect_embedded`], this dispatches `#inspect`, so a
 /// user-defined one is what gets embedded.
 pub(crate) fn rb_inspect(vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<Value> {
+    let res = inspect_as_string(vm, globals, obj)?;
+    // ASCII text shows in every result encoding: the common answer
+    // does not have to look that encoding up.
+    if is_ascii_text(res.as_rstring_inner()) {
+        return Ok(res);
+    }
     let resenc = inspect_resenc(globals);
-    rb_inspect_in(vm, globals, obj, resenc)
+    Ok(escape_for_resenc(res, resenc))
 }
 
 /// `rb_inspect`'s result encoding, as [`rb_inspect_in`] takes it:
@@ -2172,25 +2178,39 @@ pub(crate) fn rb_inspect_in(
     obj: Value,
     resenc: Encoding,
 ) -> Result<Value> {
+    let res = inspect_as_string(vm, globals, obj)?;
+    Ok(escape_for_resenc(res, resenc))
+}
+
+/// `obj.inspect`, as `rb_obj_as_string` turns its answer into a String.
+fn inspect_as_string(vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<Value> {
     let res = vm.invoke_method_inner(globals, IdentId::INSPECT, obj, &[], None, None)?;
-    let res = if res.is_rstring_inner().is_some() {
-        res
+    if res.is_rstring_inner().is_some() {
+        Ok(res)
     } else {
-        rb_obj_as_string(vm, globals, res)?
-    };
+        rb_obj_as_string(vm, globals, res)
+    }
+}
+
+/// The code range is cached on the piece, so the container appending
+/// it does not scan it again.
+fn is_ascii_text(inner: &RStringInner) -> bool {
+    inner.encoding().is_ascii_compatible() && inner.is_ascii_only()
+}
+
+/// The String `res` that `#inspect` answered, escaped when `resenc`
+/// cannot show it.
+fn escape_for_resenc(res: Value, resenc: Encoding) -> Value {
     let inner = res.as_rstring_inner();
     let enc = inner.encoding();
-    // The code range is cached on the piece, so the container appending
-    // it does not scan it again.
-    let ascii_only = enc.is_ascii_compatible() && inner.is_ascii_only();
-    let escape = !ascii_only && (!resenc.is_ascii_compatible() || enc != resenc);
+    let escape = !is_ascii_text(inner) && (!resenc.is_ascii_compatible() || enc != resenc);
     if !escape {
-        return Ok(res);
+        return res;
     }
-    Ok(Value::string_from_inner(RStringInner::from_encoding(
+    Value::string_from_inner(RStringInner::from_encoding(
         str_escape(inner).as_bytes(),
         Encoding::UsAscii,
-    )))
+    ))
 }
 
 /// `rb_str_inspect`: what `String#inspect` answers for `s`, without
@@ -2222,21 +2242,7 @@ pub(crate) fn rb_obj_as_string(
     globals: &mut Globals,
     v: Value,
 ) -> Result<Value> {
-    if v.is_rstring_inner().is_some() {
-        return Ok(v);
-    }
-    let s = vm.invoke_method_inner(globals, IdentId::TO_S, v, &[], None, None)?;
-    if s.is_rstring_inner().is_some() {
-        return Ok(s);
-    }
-    // `rb_any_to_s` builds it with `rb_sprintf`: ASCII-8BIT when the
-    // class name is ASCII.
-    let class_name = v.get_real_class_name(&globals.store);
-    Ok(Value::string_sprintf(format!(
-        "#<{}:0x{:016x}>",
-        class_name,
-        v.id()
-    )))
+    vm.obj_as_string(globals, v)
 }
 
 /// A rendering built the way CRuby's container `#inspect`s build theirs

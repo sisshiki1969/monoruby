@@ -1,6 +1,6 @@
 use super::*;
 use crate::value::IntegerBase;
-use crate::value::rvalue::{Encoding, RStringInner, char_width_at, map_bytes_to_utf8};
+use crate::value::rvalue::{CodeRange, Encoding, RStringInner, char_width_at, map_bytes_to_utf8};
 use num::Signed;
 
 ///
@@ -8,22 +8,64 @@ use num::Signed;
 /// tagged with, and whether the run happens in the byte↔U+00XX
 /// surrogate space (see [`RStringInner::regex_view`]).
 ///
+/// Both follow the run. CRuby's `rb_str_format` starts the result in
+/// the format String's encoding and checks every String it appends
+/// (`%s`, `%p`, `%{name}`, a String for `%c`) against the result *as it
+/// stands then* (`rb_enc_check(result, str)`), so the encoding of a
+/// `to_s` result that no one could know beforehand takes part like a
+/// String argument's does (#2699): see [`FormatCtx::join`].
+///
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FormatCtx {
-    /// Negotiated encoding of the result String.
+    /// Encoding of the result String, so far.
     enc: Encoding,
     /// Every String taking part is viewed as one `char` per byte
     /// ([`map_bytes_to_utf8`]) and the finished text is decoded back
     /// with [`RStringInner::from_mapped_utf8`]. Needed whenever raw
-    /// bytes must survive the `&str`-space formatter: a byte-oriented
-    /// result encoding, or a participant whose bytes are not valid
+    /// bytes must survive the `&str`-space formatter: a result encoding
+    /// that is not UTF-8, or a participant whose bytes are not valid
     /// UTF-8 (CRuby formats `"%s" % "\x80"` into a result that simply
     /// reports `valid_encoding? == false`, it does not substitute
-    /// U+FFFD).
+    /// U+FFFD). A run enters it when it has to
+    /// ([`FormatCtx::enter_byte_space`]) and never leaves it.
     byte_space: bool,
+    /// The format String's own view was taken in byte space, so its
+    /// literal text is in it already. Otherwise a run that entered byte
+    /// space later maps each literal character as it copies it.
+    fmt_mapped: bool,
+}
+
+/// Whether a result in `enc` is built in byte space from the start.
+/// US-ASCII joins the byte-oriented encodings because `%c` can put a
+/// high byte into a US-ASCII format's result. Everything else that
+/// stays US-ASCII is 7-bit, for which the surrogate view is the
+/// identity, so this costs nothing.
+fn needs_byte_space(enc: Encoding) -> bool {
+    enc.is_byte_oriented() || enc == Encoding::UsAscii || !enc.is_ascii_compatible()
 }
 
 impl FormatCtx {
+    /// The run for the format String `fmt`: CRuby's `rb_must_asciicompat`
+    /// and the encoding the result starts with.
+    pub(crate) fn new(store: &Store, fmt: &RStringInner) -> Result<Self> {
+        // A format String that cannot hold ASCII cannot hold the
+        // directives either; CRuby rejects it before reading a single
+        // specifier.
+        if !fmt.encoding().is_ascii_compatible() {
+            return Err(MonorubyErr::encoding_compatibility_error_with_store(
+                store,
+                format!("ASCII incompatible encoding: {}", fmt.encoding().name()),
+            ));
+        }
+        let enc = fmt.encoding();
+        let byte_space = needs_byte_space(enc) || !fmt.is_valid_encoding();
+        Ok(FormatCtx {
+            enc,
+            byte_space,
+            fmt_mapped: byte_space,
+        })
+    }
+
     /// A `&str`-space view of `s` for this run.
     fn view<'a>(&self, s: &'a RStringInner) -> Result<std::borrow::Cow<'a, str>> {
         if self.byte_space {
@@ -35,13 +77,13 @@ impl FormatCtx {
 
     /// [`Self::view`] as an owned `String` (the format string itself,
     /// which the formatter iterates by `char`).
-    pub(crate) fn view_owned(&self, s: &RStringInner) -> Result<String> {
+    fn view_owned(&self, s: &RStringInner) -> Result<String> {
         self.view(s).map(|v| v.into_owned())
     }
 
     /// Turn finished format text back into a String value, undoing the
     /// surrogate view when the run used one.
-    pub(crate) fn finish(&self, s: &str) -> Value {
+    fn finish(&self, s: &str) -> Value {
         let inner = if self.byte_space && !s.is_ascii() {
             RStringInner::from_mapped_utf8(s, self.enc)
         } else {
@@ -50,37 +92,97 @@ impl FormatCtx {
         Value::string_from_inner(inner)
     }
 
+    /// Move the run, whose text so far is `out`, into byte space.
+    /// Outside it `out` holds the result's own bytes.
+    fn enter_byte_space(&mut self, out: &mut String) {
+        if !self.byte_space {
+            if !out.is_ascii() {
+                *out = map_bytes_to_utf8(out.as_bytes());
+            }
+            self.byte_space = true;
+        }
+    }
+
+    /// One literal character of the format String.
+    fn push_literal(&self, out: &mut String, c: char) {
+        if self.byte_space && !self.fmt_mapped && !c.is_ascii() {
+            let mut buf = [0u8; 4];
+            out.extend(c.encode_utf8(&mut buf).bytes().map(|b| b as char));
+        } else {
+            out.push(c);
+        }
+    }
+
+    /// CRuby's `rb_enc_check(result, str)` for the String `piece` about
+    /// to be appended to the text `out`: the result takes the encoding
+    /// the two are compatible in (`rb_enc_compatible`'s rule for two
+    /// Strings, where an empty one gives way and a 7-bit one fits any
+    /// ASCII-compatible encoding), or the call raises
+    /// `Encoding::CompatibilityError`. Answers `piece`'s view.
+    fn join(&mut self, store: &Store, out: &mut String, piece: &RStringInner) -> Result<String> {
+        let other = piece.encoding();
+        if other != self.enc && !piece.is_empty() {
+            let seven_bit = matches!(piece.code_range(), CodeRange::SevenBit);
+            let enc = if out.is_empty() {
+                if self.enc.is_ascii_compatible() && seven_bit {
+                    self.enc
+                } else {
+                    other
+                }
+            } else if !self.enc.is_ascii_compatible() || !other.is_ascii_compatible() {
+                return Err(MonorubyErr::incompatible_encoding(store, self.enc, other));
+            } else if seven_bit {
+                self.enc
+            } else if out.is_ascii() {
+                other
+            } else {
+                return Err(MonorubyErr::incompatible_encoding(store, self.enc, other));
+            };
+            self.enc = enc;
+            if needs_byte_space(enc) {
+                self.enter_byte_space(out);
+            }
+        }
+        match self.view(piece) {
+            Ok(v) => Ok(v.into_owned()),
+            // Bytes that are not well-formed UTF-8: they go into the
+            // result as they are.
+            Err(_) => {
+                self.enter_byte_space(out);
+                self.view_owned(piece)
+            }
+        }
+    }
+
     /// The bytes of the first `prec` characters of `s` (all of it when
     /// `prec` is `None`) and how many characters that is — CRuby's
     /// `rb_enc_strlen` / `rb_enc_nth` for a `%s` argument. `src` is
-    /// the encoding of the String `s` is the [`Self::view`] of, `None`
-    /// for text that is no String's view (it is plain UTF-8 then). In
-    /// byte space a view's `char`s are the String's bytes, and a
-    /// character is what the String's encoding says it is: two bytes
-    /// of EUC-JP, one byte that is not well-formed UTF-8.
-    fn char_prefix(&self, s: &str, src: Option<Encoding>, prec: Option<usize>) -> (usize, usize) {
-        if s.is_ascii() {
+    /// the encoding of the String `s` is the [`Self::view`] of. In byte
+    /// space a view's `char`s are the String's bytes, and a character
+    /// is what the String's encoding says it is: two bytes of EUC-JP,
+    /// one byte that is not well-formed UTF-8. Outside it the view is
+    /// the UTF-8 text itself.
+    fn char_prefix(&self, s: &str, src: Encoding, prec: Option<usize>) -> (usize, usize) {
+        // (The bytes of UTF-16 text can all be ASCII ones.)
+        if s.is_ascii() && src.is_ascii_compatible() {
             let n = prec.map_or(s.len(), |p| p.min(s.len()));
             return (n, n);
         }
         let limit = prec.unwrap_or(usize::MAX);
         let (mut end, mut chars) = (0, 0);
-        match src {
-            Some(enc) if self.byte_space => {
-                let bytes: Vec<u8> = s.chars().map(|c| c as u32 as u8).collect();
-                let mut taken = 0;
-                while taken < bytes.len() && chars < limit {
-                    taken += char_width_at(enc, &bytes, taken);
-                    chars += 1;
-                }
-                // `taken` counts bytes, which are `char`s of `s`.
-                end = s.char_indices().nth(taken).map_or(s.len(), |(pos, _)| pos);
+        if self.byte_space {
+            let bytes: Vec<u8> = s.chars().map(|c| c as u32 as u8).collect();
+            let mut taken = 0;
+            while taken < bytes.len() && chars < limit {
+                taken += char_width_at(src, &bytes, taken);
+                chars += 1;
             }
-            _ => {
-                for c in s.chars().take(limit) {
-                    end += c.len_utf8();
-                    chars += 1;
-                }
+            // `taken` counts bytes, which are `char`s of `s`.
+            end = s.char_indices().nth(taken).map_or(s.len(), |(pos, _)| pos);
+        } else {
+            for c in s.chars().take(limit) {
+                end += c.len_utf8();
+                chars += 1;
             }
         }
         (end, chars)
@@ -93,7 +195,7 @@ impl FormatCtx {
     fn pad_text(
         &self,
         s: &str,
-        src: Option<Encoding>,
+        src: Encoding,
         prec: Option<usize>,
         width: usize,
         left_align: bool,
@@ -115,77 +217,6 @@ fn pad_chars(s: &str, chars: usize, width: usize, left_align: bool) -> String {
         out.extend(std::iter::repeat_n(' ', fill));
     }
     out
-}
-
-///
-/// Negotiate the result encoding for `fmt % arguments`: start from the
-/// format String's encoding and fold in each String argument's via
-/// `compatible_encoding`, raising `Encoding::CompatibilityError` on an
-/// incompatible pair (CRuby semantics). Also decides whether the run
-/// needs byte space, for which the values of a trailing named-reference
-/// Hash count too — they reach the output just like positional ones.
-///
-pub(crate) fn negotiate_format(
-    store: &Store,
-    fmt: &RStringInner,
-    arguments: &[Value],
-) -> Result<FormatCtx> {
-    // A format String that cannot hold ASCII cannot hold the directives
-    // either; CRuby rejects it before reading a single specifier.
-    if !fmt.encoding().is_ascii_compatible() {
-        return Err(MonorubyErr::encoding_compatibility_error_with_store(
-            store,
-            format!("ASCII incompatible encoding: {}", fmt.encoding().name()),
-        ));
-    }
-    let mut result_inner = fmt.clone();
-    let mut broken = !fmt.is_valid_encoding();
-    for v in arguments {
-        let Some(inner) = v.is_rstring_inner() else {
-            continue;
-        };
-        if !inner.is_valid_encoding() {
-            broken = true;
-        }
-        match result_inner.compatible_encoding(&inner) {
-            Some(combined) => {
-                if combined != result_inner.encoding() {
-                    result_inner.set_encoding(combined);
-                }
-            }
-            None => {
-                return Err(MonorubyErr::incompatible_encoding(
-                    store,
-                    result_inner.encoding(),
-                    inner.encoding(),
-                ));
-            }
-        }
-    }
-    // `%{name}` / `%<name>spec` read their values from a trailing Hash.
-    // They only inform the byte-space decision here: folding them into
-    // the encoding negotiation as well would be closer to CRuby, but
-    // would also start raising `CompatibilityError` for pairs monoruby
-    // has always accepted.
-    if let Some(hash) = arguments.last().and_then(|v| v.try_hash_ty()) {
-        for (_, v) in hash.iter() {
-            if let Some(inner) = v.is_rstring_inner()
-                && !inner.is_valid_encoding()
-            {
-                broken = true;
-            }
-        }
-    }
-    let enc = result_inner.encoding();
-    Ok(FormatCtx {
-        enc,
-        // US-ASCII joins the byte-oriented encodings because `%c` can
-        // put a high byte into a US-ASCII result (onigmo's `%c` code
-        // space for it is the full byte range). Everything else that
-        // stays US-ASCII is 7-bit, for which the surrogate view is the
-        // identity, so this costs nothing.
-        byte_space: enc.is_byte_oriented() || enc == Encoding::UsAscii || broken,
-    })
 }
 
 ///
@@ -278,41 +309,30 @@ fn encode_codepoint(code: i64, enc: Encoding) -> Result<Vec<u8>> {
 }
 
 ///
-/// `%c`: one character in the result encoding. An Integer goes through
-/// [`encode_codepoint`]; anything else contributes its first character
-/// (a String directly, other objects via `to_int` / `to_str`).
+/// `%c` of anything but a String (whose first character goes the way
+/// of a `%.1s`): one character in the result encoding. An Integer goes
+/// through [`encode_codepoint`]; other objects via `to_int` / `to_str`.
 ///
 fn format_char(
     vm: &mut Executor,
     globals: &mut Globals,
     val: Value,
-    ctx: FormatCtx,
+    ctx: &mut FormatCtx,
 ) -> Result<String> {
     if let RV::Fixnum(i) = val.unpack() {
+        // CRuby's `rb_ascii8bit_appendable_encoding_index`: a byte that
+        // US-ASCII cannot hold makes the result a binary String
+        // (#2693).
+        if ctx.enc == Encoding::UsAscii && (0x80..=0xFF).contains(&i) {
+            ctx.enc = Encoding::Ascii8;
+        }
         let bytes = encode_codepoint(i, ctx.enc)?;
         return Ok(if ctx.byte_space {
             map_bytes_to_utf8(&bytes)
         } else {
-            // Outside byte space `enc` is UTF-8 or US-ASCII, so the
-            // bytes `encode_codepoint` produced are valid UTF-8.
+            // Outside byte space `enc` is UTF-8, so the bytes
+            // `encode_codepoint` produced are valid UTF-8.
             String::from_utf8_lossy(&bytes).into_owned()
-        });
-    }
-    if let Some(inner) = val.is_rstring_inner() {
-        // Take the argument's leading character *in its own encoding*,
-        // so a byte-oriented or broken String contributes whole bytes
-        // instead of raising on the UTF-8 check.
-        let view = ctx.view(&inner)?;
-        if ctx.byte_space {
-            // The view has one `char` per byte, so the character is
-            // as many of them as it has bytes (a byte that starts no
-            // character stands on its own).
-            let width = char_width_at(inner.encoding(), inner.as_bytes(), 0);
-            return Ok(view.chars().take(width).collect());
-        }
-        return Ok(match view.chars().next() {
-            Some(c) => c.to_string(),
-            None => String::new(),
         });
     }
     Ok(match val.coerce_to_char(vm, globals)? {
@@ -935,16 +955,57 @@ fn hash_lookup_or_keyerror(
 }
 
 impl Executor {
-    pub(crate) fn format_by_args(
+    /// CRuby's `rb_str_format`: `arguments` formatted by the format
+    /// String `fmt`.
+    ///
+    /// The formatter runs in `&str` space; [`FormatCtx`] carries the
+    /// result's encoding and, when raw bytes must survive the round
+    /// trip, puts the run into the byte↔U+00XX surrogate view that
+    /// [`FormatCtx::finish`] decodes again.
+    pub(crate) fn sprintf(
         &mut self,
         globals: &mut Globals,
-        self_str: &str,
+        fmt: &RStringInner,
         arguments: &[Value],
-        ctx: FormatCtx,
-    ) -> Result<String> {
+    ) -> Result<Value> {
+        let mut ctx = FormatCtx::new(&globals.store, fmt)?;
+        // A copy: a `to_s` the run calls may change the format String.
+        let fmt = ctx.view_owned(fmt)?;
         // The scope of the Hash a named reference converted its
         // argument to (`named_hash`).
-        self.with_temp_scope(|vm| vm.format_by_args_inner(globals, self_str, arguments, ctx))
+        self.with_temp_scope(|vm| {
+            let text = vm.format_by_args_inner(globals, &fmt, arguments, &mut ctx)?;
+            Ok(ctx.finish(&text))
+        })
+    }
+
+    /// `%s`, `%{name}`, a String's `%c` and what `%p` inspected: `val`
+    /// as a String (`rb_obj_as_string`), cut to `prec` characters and
+    /// padded to `width`, appended to `out`. The String's encoding
+    /// takes part in the result's ([`FormatCtx::join`]).
+    fn format_string_piece(
+        &mut self,
+        globals: &mut Globals,
+        ctx: &mut FormatCtx,
+        out: &mut String,
+        val: Value,
+        prec: Option<usize>,
+        width: usize,
+        left_align: bool,
+    ) -> Result<()> {
+        // `%s` never tries `to_str`. A `to_s` that answers something
+        // else than a String gives the argument's default rendering,
+        // `#<Class:0x…>`, not that answer's (#2718); an object without
+        // `to_s` (a bare `BasicObject`) raises `NoMethodError`.
+        let string = self.obj_as_string(globals, val)?;
+        let inner = string.as_rstring_inner();
+        // The text goes on with the encoding of the String it is the
+        // view of: the width and the precision count that encoding's
+        // characters.
+        let src = inner.encoding();
+        let text = ctx.join(&globals.store, out, inner)?;
+        *out += &ctx.pad_text(&text, src, prec, width, left_align);
+        Ok(())
     }
 
     fn format_by_args_inner(
@@ -952,7 +1013,7 @@ impl Executor {
         globals: &mut Globals,
         self_str: &str,
         arguments: &[Value],
-        ctx: FormatCtx,
+        ctx: &mut FormatCtx,
     ) -> Result<String> {
         let mut arg_no = 0;
         // Which kinds of argument reference the format string has used:
@@ -1001,7 +1062,7 @@ impl Executor {
 
         while i < flen {
             if fchars[i] != '%' {
-                format_str.push(fchars[i]);
+                ctx.push_literal(&mut format_str, fchars[i]);
                 i += 1;
                 continue;
             }
@@ -1362,19 +1423,15 @@ impl Executor {
                 let key_val = Value::symbol_from_str(&key);
                 let val =
                     hash_lookup_or_keyerror(self, globals, &hash, key_val, key.as_str(), '{')?;
-                // A String value goes through the run's view so its raw
-                // bytes survive (`%{k}` with a binary or broken value),
-                // exactly like `%s` below.
-                let (s, src) = match val.is_rstring_inner() {
-                    Some(inner) => match ctx.view(&inner) {
-                        Ok(v) => (v.into_owned(), Some(inner.encoding())),
-                        // Broken bytes outside byte space: keep the old
-                        // lossy render rather than raising.
-                        Err(_) => (val.coerce_to_s(self, globals)?, None),
-                    },
-                    None => (val.coerce_to_s(self, globals)?, None),
-                };
-                format_str += &ctx.pad_text(&s, src, precision, width, minus_flag);
+                self.format_string_piece(
+                    globals,
+                    ctx,
+                    &mut format_str,
+                    val,
+                    precision,
+                    width,
+                    minus_flag,
+                )?;
                 i = j + 1;
                 continue;
             }
@@ -1425,70 +1482,42 @@ impl Executor {
             i += 1; // consume the specifier character
             // Specifier
             let format = match ch {
+                'c' | 's' if ch == 's' || val.is_rstring_inner().is_some() => {
+                    // A String's `%c` is its first character, an empty
+                    // String's none: CRuby's `%.1s`.
+                    let prec = if ch == 'c' { Some(1) } else { precision };
+                    self.format_string_piece(
+                        globals,
+                        ctx,
+                        &mut format_str,
+                        val,
+                        prec,
+                        width,
+                        minus_flag,
+                    )?;
+                    continue;
+                }
                 'c' => {
-                    // One character, whatever its bytes (an empty
-                    // String argument: none).
+                    // One character, whatever its bytes.
                     let s = format_char(self, globals, val, ctx)?;
                     pad_chars(&s, !s.is_empty() as usize, width, minus_flag)
                 }
-                's' => {
-                    // `%s` always dispatches to `Object#to_s` — it
-                    // never tries `to_str`. If the receiver doesn't
-                    // respond to `to_s` (e.g. a bare `BasicObject`),
-                    // CRuby raises `NoMethodError`. Don't fall back
-                    // to the C-level inspect.
-                    //
-                    // String arguments go through the run's view so a
-                    // byte-oriented or broken 8-bit string contributes
-                    // its bytes as U+00XX surrogates (decoded again by
-                    // `FormatCtx::finish`) instead of being lossily
-                    // re-rendered with U+FFFD.
-                    //
-                    // The text goes on with the encoding of the String
-                    // it is the view of: the width and the precision
-                    // count that encoding's characters.
-                    let (s, src) = if let Some(inner) = val.is_rstring_inner() {
-                        match ctx.view(&inner) {
-                            Ok(v) => (v.into_owned(), Some(inner.encoding())),
-                            // Broken UTF-8: keep the old lossy render
-                            // instead of raising.
-                            Err(_) => (val.to_s(&globals.store), None),
-                        }
-                    } else if let Some(func_id) = globals.check_method(val, IdentId::TO_S) {
-                        let result =
-                            self.invoke_func_inner(globals, func_id, val, &[], None, None)?;
-                        if let Some(inner) = result.is_rstring_inner() {
-                            match ctx.view(&inner) {
-                                Ok(v) => (v.into_owned(), Some(inner.encoding())),
-                                Err(_) => (result.to_s(&globals.store), None),
-                            }
-                        } else {
-                            (result.to_s(&globals.store), None)
-                        }
-                    } else {
-                        return Err(MonorubyErr::method_not_found(
-                            &globals.store,
-                            IdentId::TO_S,
-                            val,
-                        ));
-                    };
-                    ctx.pad_text(&s, src, precision, width, minus_flag)
-                }
                 'p' => {
-                    // `%p` dispatches to `Object#inspect` (Ruby-level)
-                    // so user-defined `inspect` overrides are honoured.
-                    let s = if let Some(func_id) = globals.check_method(val, IdentId::INSPECT) {
-                        let result =
-                            self.invoke_func_inner(globals, func_id, val, &[], None, None)?;
-                        if let Some(string) = result.is_str() {
-                            string.to_string()
-                        } else {
-                            result.to_s(&globals.store)
-                        }
-                    } else {
-                        val.inspect(&globals.store)
-                    };
-                    ctx.pad_text(&s, None, precision, width, minus_flag)
+                    // `inspect`, called as `rb_funcall` calls it, and
+                    // what it answers as a String. That String takes
+                    // part in the result's encoding as a `%s` argument
+                    // does.
+                    let inspected = crate::builtins::encoding::rb_inspect(self, globals, val)?;
+                    self.format_string_piece(
+                        globals,
+                        ctx,
+                        &mut format_str,
+                        inspected,
+                        precision,
+                        width,
+                        minus_flag,
+                    )?;
+                    continue;
                 }
                 'd' | 'i' | 'u' => {
                     let ival = val.coerce_to_integer(self, globals)?;

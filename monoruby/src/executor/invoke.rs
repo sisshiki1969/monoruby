@@ -727,8 +727,19 @@ impl Executor {
     /// it sees that scope's refinements (CRuby's `objtostring` has a call
     /// cache of its own).
     pub(crate) fn tos_dispatch(&mut self, globals: &mut Globals, receiver: Value) -> Result<Value> {
-        let func_id = self.find_method_at_site(globals, receiver, IdentId::TO_S, true)?;
-        self.invoke_func_inner(globals, func_id, receiver, &[], None, None)
+        match self.find_method_at_site(globals, receiver, IdentId::TO_S, true) {
+            Ok(func_id) => self.invoke_func_inner(globals, func_id, receiver, &[], None, None),
+            // An ordinary call: a `method_missing` may answer it.
+            Err(err) => self.invoke_method_missing_for(
+                globals,
+                receiver,
+                IdentId::TO_S,
+                &[],
+                None,
+                None,
+                err,
+            ),
+        }
     }
 
     /// CRuby's `rb_obj_as_string`: a String is its own answer, anything
@@ -739,20 +750,23 @@ impl Executor {
         if v.is_rstring_inner().is_some() {
             return Ok(v);
         }
-        // `rb_funcall`: no refinement, whatever scope called the builtin.
-        let func_id = self.find_method(globals, v, IdentId::TO_S, true)?;
-        let s = self.invoke_func_inner(globals, func_id, v, &[], None, None)?;
+        // `rb_funcall`: no refinement, whatever scope called the builtin,
+        // and a `method_missing` that answers `to_s` counts.
+        let s = match self.find_method(globals, v, IdentId::TO_S, true) {
+            Ok(func_id) => self.invoke_func_inner(globals, func_id, v, &[], None, None)?,
+            Err(err) => {
+                self.invoke_method_missing_for(globals, v, IdentId::TO_S, &[], None, None, err)?
+            }
+        };
         if s.is_rstring_inner().is_some() {
             return Ok(s);
         }
-        let s = format!(
+        // A class name that is not ASCII makes it a UTF-8 String.
+        Ok(Value::string_sprintf(format!(
             "#<{}:0x{:016x}>",
             v.get_real_class_name(&globals.store),
             v.id()
-        );
-        Ok(Value::string_from_inner(
-            crate::value::rvalue::RStringInner::from_encoding(s.as_bytes(), Encoding::Ascii8),
-        ))
+        )))
     }
 
     ///
