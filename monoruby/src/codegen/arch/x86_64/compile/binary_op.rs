@@ -569,6 +569,53 @@ impl Codegen {
         }
     }
 
+    ///
+    /// The answer of `<=>` from the flags of [`cmp_float`](Self::cmp_float),
+    /// in rax: the Fixnum `1`, `0` or `-1`, or `nil` when the operands are
+    /// unordered. `mov` and `cmov` leave the flags alone, so the four
+    /// outcomes are read off the one compare.
+    ///
+    /// ### destroy
+    /// - rdi
+    ///
+    pub(super) fn setcmp3_float(&mut self) {
+        // ucomisd: above → CF=0, ZF=0; below → CF=1; equal → ZF=1;
+        // unordered → ZF=PF=CF=1, which `cmovb` takes for "below" and the
+        // last `cmovp` corrects.
+        monoasm! { &mut self.jit,
+            movq rax, 1;        // Fixnum 0
+            movq rdi, 3;        // Fixnum 1
+            cmovaq rax, rdi;
+            movq rdi, (-1);     // Fixnum -1
+            cmovbq rax, rdi;
+            movq rdi, (NIL_VALUE);
+            cmovpq rax, rdi;
+        }
+    }
+
+    ///
+    /// `rdi <=> rcx` for two fixnums: the Fixnum `-1`, `0` or `1` in rdi.
+    /// Tagged fixnums order as their values do, so the operands are
+    /// compared as they are.
+    ///
+    /// ### in
+    /// - rdi: lhs (Fixnum)
+    /// - rcx: rhs (Fixnum)
+    ///
+    /// ### destroy
+    /// - rcx
+    ///
+    pub(crate) fn gen_fixnum_cmp3(&mut self) {
+        monoasm! { &mut self.jit,
+            cmpq rdi, rcx;
+            movq rdi, 1;        // Fixnum 0
+            movq rcx, 3;        // Fixnum 1
+            cmovgtq rdi, rcx;
+            movq rcx, (-1);     // Fixnum -1
+            cmovltq rdi, rcx;
+        }
+    }
+
     pub(super) fn setflag_float(&mut self, kind: CmpKind) {
         // ucomisd sets ZF=1, PF=1, CF=1 for NaN (unordered).
         // - Gt (seta: CF=0 && ZF=0) and Ge (setae: CF=0) are correct (NaN → false).

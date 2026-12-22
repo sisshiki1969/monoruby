@@ -131,7 +131,10 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
         INTEGER_CLASS,
         builtin("<", lt, 1).inline_binary(integer_cmp_gen(CmpKind::Lt)),
     );
-    globals.define_builtin(INTEGER_CLASS, builtin_sig("<=>", CMP_SIG));
+    globals.define_builtin(
+        INTEGER_CLASS,
+        builtin_sig("<=>", CMP_SIG).inline_binary(numeric_cmp3_gen(FOpClass::Integer)),
+    );
     globals.define_builtin(
         INTEGER_CLASS,
         builtin_sig("[]", INDEX_SIG).inline(inline_gen2!(integer_index)),
@@ -486,6 +489,9 @@ fn cmp(
     rhs: Value,
 ) -> Result<Value> {
     let lhs = lfp.self_val();
+    if let (Some(l), Some(r)) = (lhs.try_fixnum(), rhs.try_fixnum()) {
+        return Ok(Value::from_ord(l.cmp(&r)));
+    }
     let ord = match super::super::op::num_cmp(lhs, rhs) {
         Some(Some(ord)) => ord,
         // A NaN.
@@ -498,6 +504,60 @@ fn cmp(
         }
     };
     Ok(Value::from_ord(ord))
+}
+
+///
+/// JIT-inline `Integer#<=>` / `Float#<=>` (*lhs_class* says which) for an
+/// Integer or a Float argument: a fixnum pair is one integer compare and
+/// two conditional moves, any pair with a Float in it one xmm compare and
+/// three (`AsmInst::FloatCmp3`, which answers `nil` for a NaN). Constant
+/// pairs fold. The answer is a value, never the condition flags: `<=>`
+/// feeding a branch is truthy for every outcome but the NaN one.
+///
+/// At a call site the argument's class is known only when the abstract
+/// state has proven it (a literal, an earlier guard) — a method call
+/// records no argument class in the VM. For an argument of unproven class
+/// the site is compiled as a two-arm dispatch around this generator
+/// (`JitContext::cmp3_dispatch`), which hands it the class it speculates.
+///
+pub(in crate::builtins) fn numeric_cmp3_gen(lhs_class: FOpClass) -> Box<InlineGenBinary> {
+    Box::new(
+        move |state, ir, _ctx, store, callid, _recv_class, rhs_class| {
+            let callsite = &store[callid];
+            if !callsite.is_simple() || callsite.pos_num != 1 {
+                return BinaryInlineOutcome::Declined;
+            }
+            let CallSiteInfo {
+                dst, recv, args, ..
+            } = *callsite;
+            let rhs_class = match rhs_class {
+                Some(CachedClass::INTEGER) => FOpClass::Integer,
+                Some(CachedClass::FLOAT) => FOpClass::Float,
+                _ => return BinaryInlineOutcome::Declined,
+            };
+            // A constant operand that is neither a fixnum nor a Float (a
+            // Bignum literal, whose class is Integer all the same) has no
+            // register form to compare.
+            if state.is_C_non_f64(recv) || state.is_C_non_f64(args) {
+                return BinaryInlineOutcome::Declined;
+            }
+            if lhs_class == FOpClass::Integer && rhs_class == FOpClass::Integer {
+                state.gen_cmp3_integer(ir, dst, recv, args);
+            } else {
+                let info = FBinOpInfo {
+                    lhs: recv,
+                    rhs: args,
+                    lhs_class,
+                    rhs_class,
+                };
+                if !state.float_cmp_literals_exact(info) {
+                    return BinaryInlineOutcome::Declined;
+                }
+                state.gen_cmp3_float(ir, dst, info);
+            }
+            BinaryInlineOutcome::Done
+        },
+    )
 }
 
 macro_rules! cmpop {

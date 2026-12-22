@@ -969,6 +969,52 @@ impl AbstractState {
         self.def_rax2acc(ir, dst);
     }
 
+    ///
+    /// `lhs <=> rhs` for two fixnums: the Fixnum `-1`, `0` or `1` in `dst`.
+    /// An operand the state has not proven a fixnum is guarded (a deopt, or
+    /// the residual arm of `JitContext::cmp3_dispatch`).
+    ///
+    pub(crate) fn gen_cmp3_integer(
+        &mut self,
+        ir: &mut AsmIr,
+        dst: Option<SlotId>,
+        lhs: SlotId,
+        rhs: SlotId,
+    ) {
+        if let Some((lhs, rhs)) = self.check_concrete_i64(lhs, rhs) {
+            // The fold redefines `dst`; drop any stale GP cache of it.
+            if let Some(dst) = dst {
+                self.gp_regfile.invalidate(dst);
+            }
+            self.def_C(dst, Value::from_ord(lhs.cmp(&rhs)));
+            return;
+        }
+        self.load_fixnum(ir, lhs, GP::Rdi);
+        self.load_fixnum(ir, rhs, GP::Rcx);
+        ir.inline_keeping_ivar_base(|r#gen, _, _, _| r#gen.gen_fixnum_cmp3());
+        self.def_reg2acc_fixnum(ir, GP::Rdi, dst);
+    }
+
+    ///
+    /// `lhs <=> rhs` on doubles (a fixnum operand converted, within the
+    /// range where that is exact): the Fixnum `-1`, `0` or `1` in `dst`, or
+    /// `nil` when either operand is NaN.
+    ///
+    pub(crate) fn gen_cmp3_float(&mut self, ir: &mut AsmIr, dst: Option<SlotId>, info: FBinOpInfo) {
+        if let Some((lhs, rhs)) = self.check_binary_C_f64(info.lhs, info.rhs) {
+            if let Some(dst) = dst {
+                self.gp_regfile.invalidate(dst);
+            }
+            let res = lhs.partial_cmp(&rhs).map_or(Value::nil(), Value::from_ord);
+            self.def_C(dst, res);
+            return;
+        };
+        self.guard_float_cmp_exact(ir, info);
+        let (lhs, rhs) = self.load_binary_fpr(ir, info);
+        ir.push(AsmInst::FloatCmp3 { lhs, rhs });
+        self.def_rax2acc(ir, dst);
+    }
+
     /// The register-allocated fixnum compare whose answer is consumed only by
     /// the following conditional branch: like `gen_cmp_integer_gp`, but the
     /// boolean is never materialized — the compare leaves it in the condition

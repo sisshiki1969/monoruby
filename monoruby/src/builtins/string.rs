@@ -48,7 +48,10 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin_sig("===", EQ_SIG).inline(inline_gen2!(string_eq_gen)),
     );
-    globals.define_builtin(STRING_CLASS, builtin_sig("<=>", CMP_SIG));
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("<=>", CMP_SIG).inline(inline_gen2!(string_cmp3_gen)),
+    );
     globals.define_builtin(STRING_CLASS, builtin_sig("casecmp", CASECMP_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("casecmp?", CASECMP_P_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig(">=", GE_SIG));
@@ -579,6 +582,33 @@ fn string_eq_baked_gen(
         }
         (None, None) => false,
     }
+}
+
+///
+/// JIT `String#<=>` for a receiver that is exactly a `String`: a helper
+/// (`JitContext::string_cmp3`) instead of the call. For two Strings the
+/// helper compares the bytes itself, with no frame for the callee; an
+/// argument of any other kind has it call `String#<=>` as the site would
+/// have.
+///
+fn string_cmp3_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let callsite = &store[callid];
+    if recv_class != Some(CachedClass::STRING) || !callsite.is_simple() || callsite.pos_num != 1 {
+        return false;
+    }
+    let CallSiteInfo {
+        dst, recv, args, ..
+    } = *callsite;
+    ctx.string_cmp3(state, ir, dst, recv, args, callsite.is_func_call());
+    true
 }
 
 fn string_cmp_const_gen(

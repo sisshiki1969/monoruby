@@ -541,37 +541,73 @@ fn capi_extension_replaces_a_stand_in_of_its_name() {
     assert_eq!(out, "true\n[\"constant\", nil, nil]\n[\"strscan.so\"]\n");
 }
 
-/// The layer's `__thread` variables are kept small. glibc gives the modules
-/// it `dlopen`s 512 bytes of static TLS between them
-/// (`glibc.rtld.optional_static_tls`); an extension whose TLS block does not
-/// fit there has *every* `__thread` access resolved by `_dl_tlsdesc_dynamic`
-/// (~25 instructions) instead of `_dl_tlsdesc_return` (4), and `capi.c`
-/// reads its current frame on nearly every API call: a ~600-byte frame in
-/// TLS made each call into date_core.so 5% slower. Nothing else shows that,
-/// so the size of the block is pinned here.
+/// The layer's only `__thread` variable is one pointer (`capi_tp` in
+/// `capi.c`), in every extension. glibc gives the modules it `dlopen`s 512
+/// bytes of static TLS between them (`glibc.rtld.optional_static_tls`); an
+/// extension whose TLS block does not fit in what is left has *every*
+/// `__thread` access resolved by `_dl_tlsdesc_dynamic` (18 instructions)
+/// instead of `_dl_tlsdesc_return` (3), and `capi.c` reads its current
+/// frame on nearly every API call. At the 144 bytes the layer's variables
+/// once took, the fourth extension a process loaded and every later one
+/// ran ~5% slower (#2623); at 8 bytes 64 extensions fit. Nothing else
+/// shows a `__thread` variable added to the layer, so the size of the
+/// block is pinned here.
 #[test]
 #[cfg(target_os = "linux")]
-fn capi_extension_tls_block_stays_small() {
+fn capi_extension_tls_block_is_one_pointer() {
     if !monoruby::tests::extensions_installed() {
         return;
     }
-    let so = monoruby::tests::install_root().join("ext").join("date_core.so");
-    let bytes = std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()));
-    assert_eq!(&bytes[..5], b"\x7fELF\x02", "{} is not an ELF64 file", so.display());
-    let u16_at = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap()) as usize;
-    let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-    let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
-    // The program header table (e_phoff, e_phentsize, e_phnum) and, in a
-    // header, p_type and p_memsz.
-    let (phoff, phentsize, phnum) = (u64_at(0x20) as usize, u16_at(0x36), u16_at(0x38));
-    const PT_TLS: u32 = 7;
-    let tls = (0..phnum)
-        .map(|i| phoff + i * phentsize)
-        .find(|&ph| u32_at(ph) == PT_TLS)
-        .map_or(0, |ph| u64_at(ph + 0x28));
-    assert!(
-        tls <= 256,
-        "{}: the TLS block is {tls} bytes; keep large per-thread state of capi.c on the heap",
-        so.display()
-    );
+    // The size of the PT_TLS segment of an ELF64 file, 0 without one.
+    fn tls_size(bytes: &[u8]) -> u64 {
+        let u16_at = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap()) as usize;
+        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+        // The program header table (e_phoff, e_phentsize, e_phnum) and, in
+        // a header, p_type and p_memsz.
+        let (phoff, phentsize, phnum) = (u64_at(0x20) as usize, u16_at(0x36), u16_at(0x38));
+        const PT_TLS: u32 = 7;
+        (0..phnum)
+            .map(|i| phoff + i * phentsize)
+            .find(|&ph| u32_at(ph) == PT_TLS)
+            .map_or(0, |ph| u64_at(ph + 0x28))
+    }
+    let ext = monoruby::tests::install_root().join("ext");
+    let mut dirs = vec![ext];
+    let mut seen = vec![];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "so") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            // The extensions that link the layer export its entry point
+            // (the Rust ones, over `monoruby_ext`, do not).
+            let entry = b"monoruby_capi_init\0";
+            if !bytes.windows(entry.len()).any(|w| w == entry) {
+                continue;
+            }
+            assert_eq!(
+                &bytes[..5],
+                b"\x7fELF\x02",
+                "{} is not an ELF64 file",
+                path.display()
+            );
+            let tls = tls_size(&bytes);
+            assert!(
+                tls <= 8,
+                "{}: the TLS block is {tls} bytes; keep the per-thread state of capi.c in \
+                 `struct capi_thread`",
+                path.display()
+            );
+            seen.push(path);
+        }
+    }
+    // date_core.so, digest.so and the digests under ext/digest/ at least.
+    assert!(seen.len() >= 5, "only {seen:?} link the C API layer");
 }

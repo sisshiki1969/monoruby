@@ -71,7 +71,8 @@ shared `compile_asmir` match:
   `GuardCapture`, `CheckBOP`, `CheckStack`, `ExecGc`.
 - Arithmetic: `IntegerBinOpReg`, `IntegerBinOpImm`, `IntegerCmpReg`,
   `IntegerCmpImm`, `IntegerDouble`, `IntegerSucc`, `FloatBinOp`,
-  `FloatUnOp`, `FloatCmp`, `FixnumNeg`, `FixnumBitNot`, `MathSqrt`.
+  `FloatUnOp`, `FloatCmp`, `FloatCmp3`, `FixnumNeg`, `FixnumBitNot`,
+  `MathSqrt`.
 - Condition flags: `CmpFlags`, `CmpImmFlags`, `TestBitFlags`,
   `FloatCmpFlags` (set the flags only) and `BrFlags` (branch on them).
 - FP transfer: `FprMove`, `FprSwap`, `FixnumToFpr`, `FloatToFpr`,

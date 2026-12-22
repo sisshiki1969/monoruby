@@ -146,6 +146,44 @@ generic な C 呼び出しの残余に振り分ける（`binary_dispatch`、
 `invoke_method(:[])` の残余からなる 2 アームの dispatch になる
 （`compile/index.rs`）。
 
+### 6.1 `<=>` — 引数のクラスを推測する dispatch
+
+`<=>` は演算子命令ではなく通常のメソッド呼び出しとしてコンパイルされる
+ので、VM は引数のクラスを記録しない（PMC はレシーバだけを持つ）。組み込みの
+`Integer#<=>` / `Float#<=>` に解決したサイトで、引数のクラスが abstract
+state から分からないとき（ブロックやメソッドの仮引数どうしの比較がこれに
+当たる）、JIT は引数がレシーバと同じクラスだと推測して 2 アームにする
+（`cmp3_dispatch`）。
+
+```text
+        <レシーバのクラスどうしのインライン比較>   ガード失敗 -> slow
+        br merge
+  slow: <組み込み <=> の通常の呼び出し>           どの引数でも正しい
+  merge:
+```
+
+プロファイルが無いので、ガード失敗で deopt しても再コンパイル後のコードは
+同じことしか知らない。そこで外れた引数（Integer に対する Float、Bignum、
+2**53 を超える整数と Float、数値以外）は deopt させず、生成器が無ければ
+このサイトが行っていた通常の呼び出しに送る。外れのコストは従来の呼び出し
+にガード 1 個分を足したものになる。引数のクラスが分かっているサイトは
+dispatch を作らず、生成器を直接使う。インラインの形は fixnum どうしが
+整数比較と条件付き移動 2 個、Float を含む組が xmm 比較と条件付き移動 3 個
+（`AsmInst::FloatCmp3`、NaN は `nil`）。
+
+フレームなしで展開された本体（`def cmp(a, b) = a <=> b`。
+`compile/frameless_call.rs`）では、通常の呼び出しはエラー出口を持つので本体にフレームが
+要ることになる。そこでは残余アームを pure ヘルパー `op::cmp_values_pure`
+にする（`wants_pure_helper`）。ヘルパーは数値どうしをすべて答え、Ruby の
+コードが要る引数（`coerce`）には 0 を返して deopt する。deopt はサイトに
+印を付けるので、`nil` との比較を繰り返すサイトは再コンパイル後に通常の
+呼び出し（とフレーム）に戻る。
+
+レシーバがちょうど `String` のサイトは、呼び出しの代わりにヘルパー
+`op::string_cmp_values` を呼ぶ（`string_cmp3_gen`、呼び出し先のフレームを
+作らない）。String の引数はその場で比較し、それ以外の引数にはメソッドを
+呼び出す。
+
 ## 7. PMC の記録と profile ダンプ
 
 - **格納**: `CallSiteInfo::pmc: PolyCache`（`globals/store/sites.rs`）。最大

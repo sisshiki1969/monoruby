@@ -120,6 +120,7 @@ impl Codegen {
             | AsmInst::FloatUnOp { .. }
             | AsmInst::I64ToBoth(..)
             | AsmInst::FloatCmp { .. }
+            | AsmInst::FloatCmp3 { .. }
             | AsmInst::FloatCmpImm { .. }
             | AsmInst::FloatCmpFlags { .. }
             | AsmInst::FloatCmpFlagsImm { .. }
@@ -1080,6 +1081,10 @@ impl Codegen {
                 self.cmp_float((lhs, rhs), base);
                 self.setflag_float(kind);
             }
+            LInst::FloatCmp3 { lhs, rhs, base } => {
+                self.cmp_float((lhs, rhs), base);
+                self.setcmp3_float();
+            }
             LInst::FloatCmpFlags { lhs, rhs, base } => self.cmp_float((lhs, rhs), base),
             LInst::FloatBinOpImm {
                 kind,
@@ -1576,14 +1581,65 @@ impl Codegen {
     // result exists for the aarch64 twins, which bail on a live xmm / range
     // overflow).
 
-    /// rax <- Array of the `len` slots starting at `src`.
+    /// rax <- Array of the `len` slots starting at `src` (the `*rest` of a
+    /// callee whose frame is being filled).
+    ///
+    /// One that fits the inline buffer is allocated in line, as an Array
+    /// literal is (`new_array_inline`, which has the correctness
+    /// argument): the runtime call costs about 190 instructions for one
+    /// element, and every `{ |*xs| .. }` block and `def f(*rest)` method
+    /// pays it per call.
     pub(in crate::codegen::jitgen) fn emit_create_array(&mut self, src: SlotId, len: usize) {
+        let cont = self.jit.label();
+        if self.inline_array_ok(len) {
+            let slow = self.jit.label();
+            self.emit_inline_array_cell(len, &slow);
+            for k in 0..len {
+                let slot = SlotId(src.0 + k as u16);
+                let off = RVALUE_OFFSET_INLINE as i32 + (k as i32) * 8;
+                monoasm! { &mut self.jit,
+                    movq rcx, [r14 - (jconv(slot))];
+                    movq [rax + (off)], rcx;
+                }
+            }
+            monoasm! { &mut self.jit,
+                jmp  cont;
+            slow:
+            }
+        }
         monoasm!( &mut self.jit,
             lea  rdi, [r14 - (jconv(src))];
             movq rsi, (len);
             movq rax, (runtime::create_array);
             call rax;
+        cont:
         );
+    }
+
+    /// Whether an Array of `len` elements is built in line
+    /// (`emit_inline_array_cell`): it fits the inline buffer and the
+    /// allocator's addresses were captured at startup.
+    fn inline_array_ok(&self, len: usize) -> bool {
+        len <= ARRAY_INLINE_CAPA && !self.alloc_free_head_addr.is_null()
+    }
+
+    /// rax <- a fresh inline-storage Array cell of `len`
+    /// (`<= ARRAY_INLINE_CAPA`) elements: header, `var_table` and length
+    /// written, the elements left to the caller, who must store all of
+    /// them before the next GC safepoint. Jumps to `slow` where the
+    /// runtime must allocate (`emit_alloc_cell`).
+    ///
+    /// #### destroy
+    /// - rdi, rcx
+    fn emit_inline_array_cell(&mut self, len: usize, slow: &DestLabel) {
+        // 8-byte object header: flag=1 (live) | ty=ARRAY<<16 | class=ARRAY_CLASS<<32.
+        let header: u64 =
+            ((ARRAY_CLASS.u32() as u64) << 32) | ((ObjTy::ARRAY.get() as u64) << 16) | 1;
+        self.emit_alloc_cell(CellHeader::Imm(header), slow);
+        monoasm! { &mut self.jit,
+            movq [rax + (RVALUE_OFFSET_VAR)], 0;      // var_table = None
+            movq [rax + (RVALUE_OFFSET_ARY_CAPA)], (len as i32);  // inline length (capa == len <= 5)
+        }
     }
 
     /// rax <- Array literal (splat-aware) via the call site.
@@ -1769,14 +1825,7 @@ impl Codegen {
     ) {
         let slow = self.jit.label();
         let cont = self.jit.label();
-        // 8-byte object header: flag=1 (live) | ty=ARRAY<<16 | class=ARRAY_CLASS<<32.
-        let header: u64 =
-            ((ARRAY_CLASS.u32() as u64) << 32) | ((ObjTy::ARRAY.get() as u64) << 16) | 1;
-        self.emit_alloc_cell(CellHeader::Imm(header), &slow);
-        monoasm! { &mut self.jit,
-            movq [rax + (RVALUE_OFFSET_VAR)], 0;      // var_table = None
-            movq [rax + (RVALUE_OFFSET_ARY_CAPA)], (len as i32);  // inline length (capa == len <= 5)
-        }
+        self.emit_inline_array_cell(len as usize, &slow);
         for k in 0..len {
             let slot = SlotId(args.0 + k);
             let off = RVALUE_OFFSET_INLINE as i32 + (k as i32) * 8;
@@ -1940,6 +1989,27 @@ impl Codegen {
         len: u16,
         using_fpr: UsingFpr,
     ) {
+        // In line when it fits the inline buffer, as `emit_create_array`.
+        let cont = self.jit.label();
+        if self.inline_array_ok(len as usize) {
+            let slow = self.jit.label();
+            self.emit_inline_array_cell(len as usize, &slow);
+            if len != 0 {
+                // The window runs down from `src`.
+                self.caller_slot_addr(base, src, GP::Rdx);
+            }
+            for k in 0..len as i32 {
+                let off = RVALUE_OFFSET_INLINE as i32 + k * 8;
+                monoasm! { &mut self.jit,
+                    movq rcx, [rdx - (k * 8)];
+                    movq [rax + (off)], rcx;
+                }
+            }
+            monoasm! { &mut self.jit,
+                jmp  cont;
+            slow:
+            }
+        }
         self.fpr_save(using_fpr);
         self.caller_slot_addr(base, src, GP::Rdi);
         monoasm!( &mut self.jit,
@@ -1948,6 +2018,9 @@ impl Codegen {
             call rax;
         );
         self.fpr_restore(using_fpr);
+        monoasm!( &mut self.jit,
+        cont:
+        );
     }
 
     /// rax <- the value of `slot`, addressed in the frame `base` names
