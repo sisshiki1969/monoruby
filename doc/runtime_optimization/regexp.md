@@ -272,8 +272,8 @@ initialized: bool            // Regexp.allocate の placeholder だけ false
 
 ### 1.3 プロセス全体の正規表現キャッシュ `REGEX_CACHE`
 
-`static REGEX_CACHE: LazyLock<RwLock<HashMap<(String, u32, OnigmoEncoding),
-Arc<Regex>>>>`。キーは **`\u{}` 展開後のエンジン向けパターン文字列、Onigmo
+`static REGEX_CACHE: ForkableRwLock<CompileCache<(String, u32, OnigmoEncoding),
+CachedRegex>>`。キーは **`\u{}` 展開後のエンジン向けパターン文字列、Onigmo
 だけのオプションビット、エンジンエンコーディング**。Ruby だけのビット
 （`NOENCODING` / `FIXEDENCODING` / `KCODE_*`）はキーを作る前に落とすので
 `/x/` と `/x/n` はコンパイル済み `Regex` を共有する
@@ -286,9 +286,29 @@ Arc<Regex>>>>`。キーは **`\u{}` 展開後のエンジン向けパターン�
 コンパイルするたびに警告し直す）。ミスならコンパイルして挿入し、Onigmo の
 エラーを CRuby の `"<msg>: /<source>/"` に整形する。
 
-コストの注記: 探索は常に**書き込みロック**を取り、ヒットでもキーの
-`String` を確保する（`reg_str.clone()`）。マップは**決して evict されない**
-ので、`Regexp.new` で無限に異なるソースを作るプログラムは際限なく育つ。
+**キャッシュはコンパイル済みパターンを所有しない**（`CompileCache`）。表が
+持つのは `Weak` で、パターンはそれを持つ最後の `RegexpInner` と一緒に解放
+される（CRuby が Regexp と一緒に `onig_free` するのと同じ）。表が `Arc` を
+持っていた頃は、プロセスがコンパイルした全パターンが残り、入力から regexp を
+作るプログラム（`Regexp.new(line)`、`/#{word}/`、`str.match?(word)`）は
+際限なく育った（#2578: 異なるパターン 20 万個で +537 MB、CRuby は +1 MB）。
+
+- **直近 64 件（`CompileCache::RECENT`）のコンパイルは強参照でも持つ**（リング）。
+  String パターンから 1 回の呼び出しのために作られ、オブジェクトにならずに
+  捨てられる regexp（`String#scan(str)` の `from_escaped` など）が、次の
+  呼び出しで再コンパイルにならないようにするため。CRuby が同じ目的で持つのは
+  1 件（`rb_reg_regcomp` の `reg_cache`）。
+- 死んだエントリは、表が前回の掃除後の 2 倍（最低 1,024 件）になったときに
+  まとめて除く。表は生きているパターンの 2 倍以内に収まる。
+- 探索は**読み取りロック**で、コンパイルはロックの外で行う。ミスしたときだけ
+  書き込みロックで登録する。
+
+naraku は libc の `malloc` を直接呼ぶので、コンパイル済みパターン（1 つ数 KB）は
+グローバルアロケータの `MALLOC_AMOUNT` に入らず、GC の malloc トリガーから
+見えなかった。naraku を `-DNARAKU_XALLOCATOR` でビルドし
+（`naraku_regex/csrc/naraku_xallocator.h`）、確保と解放のバイト数をフックで
+`MALLOC_AMOUNT` に計上している（`alloc::count_regexp_heap`）。naraku は解放と
+再確保のたびにブロックのサイズを渡すので、アロケータへの問い合わせは要らない。
 
 ### 1.4 第 2 のキャッシュ（native エンコーディング）
 
@@ -693,7 +713,7 @@ Rust 側の `String#__strscan_match`:
 |---|---|---|
 | **`/o`（once）** | 補間リテラルを 1 回だけコンパイルして再利用 | `o` を**パーサが落とす**ので `/#{x}/o` は評価ごとに組み直す。`REGEX_CACHE` のヒットで再構築はハッシュ探索で済むが、`Regexp` オブジェクトの同一性は違う。ruby/spec の regexp 関連で唯一の失敗タグ（`spec/tags/language/regexp/modifiers_tags.txt` の "supports /o (once)"） |
 | 非補間リテラル | 1 回コンパイル、frozen、共有 | 同じだがさらに早く、*bytecodegen* 時にコンパイルして `FrozenLiteral` で出す。コンパイルエラーは実行時 `RegexpError` でなく**ロード時の構文エラー** |
-| エンコーディング別の再コンパイル | `rb_reg_prepare_re` が regexp オブジェクト上にキャッシュ | **プロセス全体**の 2 つのキャッシュ（`REGEX_CACHE` / `NATIVE_CACHE`）、どちらも `RwLock<HashMap>` で**上限無し**。`Arc<Regex>` でスレッド間共有 |
+| エンコーディング別の再コンパイル | `rb_reg_prepare_re` が regexp オブジェクト上にキャッシュ | **プロセス全体**の 2 つのキャッシュ（`REGEX_CACHE` / `NATIVE_CACHE`）。どちらも弱参照の表で、パターンは最後の Regexp と一緒に解放される（§1.3）。`Arc<Regex>` でスレッド間共有 |
 | エンジンが見るエンコーディング | 被照合の実エンコーディングで Onigmo が動く | 既定で UTF-8 / ASCII。`Regexp#match` + 非 SevenBit + 対応コーデックだけ native 経路。多バイト `NamedByte`（Big5 / GB18030 / EUC-KR/TW）は意図的に除外。他はバイト ↔ `U+00XX` の代理空間 |
 | `$~` の格納 | MFP の `vm_svar` | 同じ設計を意図的に写す: LEP の `LFP_SVAR`、遅延確保の `[$~, $_]`、ブロック / lambda が `outer` を辿る。追加で `is_internal_builtin`（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い） |
 | `Regexp#match?` の `MatchData` 回避 | あり（`rb_reg_match_p`） | あり（`match_pred`）。CRuby より広く `Array#grep` / `Enumerable#grep` も使う |
@@ -714,8 +734,9 @@ Rust 側の `String#__strscan_match`:
 
 ## 6. 現在の限界
 
-1. `REGEX_CACHE` と `NATIVE_CACHE` は上限が無く evict されない。`REGEX_CACHE`
-   は構築のたびに**書き込み**ロックを取りキー `String` を確保する。
+1. C 拡張に渡す `regex_t` のキャッシュ（`ext.rs` の `CAPI_REGEX_CACHE`）は
+   解放しない（拡張がポインタを保持し続けるため）。正規表現 JIT のコード領域
+   （64 MB まで）も、パターンが解放されても回収しない。
 2. `captures_from_pos` は照合ごとに `Region` を確保する。再利用は
    StringScanner だけ。
 3. `$~` の死活解析が無いので `str =~ /x/` と `case … when /x/` は結果を

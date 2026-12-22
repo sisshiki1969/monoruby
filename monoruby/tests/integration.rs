@@ -196,6 +196,7 @@ mod loop_jit_dead_loop_end;
 mod loop_jit_exit_sp;
 mod loop_pin;
 mod main_script;
+mod malloc_gc_trigger;
 mod marshal_exception_fields;
 mod match_data_char_offsets;
 mod method_call;

@@ -523,7 +523,13 @@ External crates (fetched from git):
   pattern). naraku's C sources are the git submodule `naraku_regex/naraku`,
   **pinned to one commit** against API changes upstream (`build.rs` runs
   `git submodule update --init` when it is missing and compiles it with the
-  `cc` crate; bindgen makes the bindings). naraku's fixes of Onigmo bugs
+  `cc` crate; bindgen makes the bindings). It is built with
+  `NARAKU_XALLOCATOR` (`naraku_regex/csrc/naraku_xallocator.h`): its
+  allocations stay libc's, but their bytes are counted and reported to
+  `alloc::count_regexp_heap`, so compiled patterns weigh on the GC's malloc
+  trigger; the compile caches hold them weakly (`CompileCache`,
+  `value/rvalue/regexp.rs`), so a pattern is freed with its last Regexp.
+  naraku's fixes of Onigmo bugs
   (`docs/en/spec/onigmo_bugs/`) are followed rather than CRuby's behaviour;
   error and warning texts are mapped back to CRuby's wording in
   `naraku_regex/src/messages.rs`. Its Unicode tables are 18.0 (CRuby 4.0.9:

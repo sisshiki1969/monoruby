@@ -1045,6 +1045,7 @@ fn capi_regex_shared(key: (Vec<u8>, u32, naraku_regex::OnigmoEncoding)) -> Resul
         return Ok(re.0 as *mut c_void);
     }
     let (pattern, option, enc) = &key;
+    crate::alloc::count_regexp_heap();
     let mut raw: *mut naraku_regex::regex_t = std::ptr::null_mut();
     let mut einfo = std::mem::MaybeUninit::<naraku_regex::OnigErrorInfo>::uninit();
     // SAFETY: the pattern bytes outlive the call; `raw` and `einfo` are

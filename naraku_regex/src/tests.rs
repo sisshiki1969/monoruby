@@ -1054,3 +1054,53 @@ fn long_names_are_cut_as_onigmo_cuts_them() {
     assert!(!messages::naraku_warning_message(9999).is_empty());
     assert!(!messages::naraku_error_message(NK_ERR_EMPTY_CHAR_CLASS).is_empty());
 }
+
+/// A pattern as distinct patterns come: an alternation with a group, a
+/// class and a number of its own.
+fn numbered(i: usize) -> Regex {
+    Regex::new(&format!("foo(\\d+)bar{i}|baz[a-z]+{i}")).unwrap()
+}
+
+/// naraku's C heap is counted, the hook is told of every byte, and a
+/// dropped pattern gives its bytes back: what lets the interpreter's
+/// collector weigh a Regexp.
+#[test]
+fn heap_hook_follows_the_patterns() {
+    use std::cell::Cell;
+    thread_local! {
+        /// What the hook has seen on this thread: it runs on the thread
+        /// that allocates or frees, so the other tests of the process,
+        /// which the count mixes in, do not show here.
+        static SEEN: Cell<isize> = const { Cell::new(0) };
+    }
+    unsafe extern "C" fn hook(delta: isize) {
+        let _ = SEEN.try_with(|seen| seen.set(seen.get() + delta));
+    }
+    const PATTERNS: usize = 500;
+    set_heap_hook(hook);
+    // (The first compile of a thread makes its encoding cache, which
+    // stays.)
+    drop(numbered(0));
+    let before = SEEN.get();
+    let patterns: Vec<_> = (1..=PATTERNS).map(numbered).collect();
+    let compiled = SEEN.get() - before;
+    assert!(
+        compiled >= (PATTERNS * 1024) as isize,
+        "{PATTERNS} patterns hold {compiled} bytes"
+    );
+    for (i, re) in patterns.iter().enumerate() {
+        // (The first matching makes the match state, freed with the
+        // pattern too.)
+        assert!(
+            re.captures(&format!("foo12bar{}", i + 1))
+                .unwrap()
+                .is_some()
+        );
+    }
+    let held = SEEN.get() - before;
+    assert!(held >= compiled);
+    // The count is every thread's.
+    assert!(heap_bytes() as isize >= held);
+    drop(patterns);
+    assert_eq!(SEEN.get(), before, "bytes left of {held}");
+}
