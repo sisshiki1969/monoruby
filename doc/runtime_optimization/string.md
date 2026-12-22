@@ -377,6 +377,25 @@ JIT の `TraceIr::ConcatStr` → `AsmInst::ConcatStr` → `LInst::CallRuntime`
   スナップショットの共有ビュー、`$~` も同じバッファを共有する。
 - `Array#pack` の `buffer:` は `extend_from_slice_merge_cr`、`Array#join` は
   `from_vec_cr` を使う。
+- `encode` / `encode!` は、変換が要らない場合に変換器を開かずコピーを返す
+  （CRuby の `str_transcode0` と同じ条件: オプション無しで、変換元と変換先が
+  同じか、両方 ASCII 互換でレシーバが 7 ビット）。`converts_nothing` が判定し、
+  `RStringInner::copy_under` がバイト列を新しいエンコーディングのもとへ複製
+  する（`cr` は同じエンコーディングならそのまま、ASCII 互換同士の SevenBit も
+  引き継ぐ）。そこへ着くまでの解決も名前を経由しない: `Encoding` オブジェクトは
+  `Globals::encoding_of_object` で、レシーバのエンコーディングは値そのもので、
+  名前の String は解決済みの綴りを覚えた表（`Globals::encoding_name_memo`、
+  与えられたバイト列がキー、256 件まで、`rb_enc_alias` / ダミーエンコーディングの
+  定義で空にする。`"locale"` / `"external"` / `"filesystem"` / `"internal"` は
+  設定に従うので載せない）で引く。以前は `Encoding` オブジェクトもレシーバ自身の
+  エンコーディングも名前に戻して正規化し直しており、`"abc".encode(Encoding::UTF_8)`
+  が約 4,060 命令だった（今は約 620、CRuby 4.0.9 は 934）。オプションの Hash は
+  `EconvKeys::read` が 1 回だけ歩いて 10 個の欄に読み、フラグ・置換文字列・
+  `xml:`・`fallback:` はすべてそこから答える（以前は問い合わせごとに Hash を歩き、
+  `encode(enc, invalid: :replace)` 1 回で 23 回）。実際の変換では
+  `encoding_to_rs` が `encoding_rs` のコーデックを名前の検索なしで返す。結果は
+  どの経路でもレシーバのクラスになる（`of_receivers_class`、CRuby の
+  `encoded_dup`）。
 - `string_alloc_func` は空の **ASCII-8BIT** 文字列を作り、`String.new` は
   汎用の `Class#new` を通るのでサブクラスの `initialize` 上書きが効く。
 
@@ -564,6 +583,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 |---|---|
 | `tests/string_bytes.rs` | `<<` / `setbyte` のバイト・エンコーディング・code range を CRuby と突き合わせ |
 | `tests/hash_string_keys.rs` | String キーの Hash 経路 |
+| `tests/encode_same_encoding.rs` | 変換の要らない `encode` のコピー、結果のクラス、名前の記憶、オプションの読み取り |
 | `tests/literal.rs` | リテラルの評価 |
 | `string.rs` の `shared_string_tests` / `inline_shl_encoding_tags_are_pinned` | overlay のレイアウト、CoW の分離、タグの固定 |
 | [hash.md](hash.md) | String キーの probe、`frozen_hash_key` |
