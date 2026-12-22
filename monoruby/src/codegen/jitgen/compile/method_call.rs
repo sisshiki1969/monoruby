@@ -1024,6 +1024,16 @@ impl<'a> JitContext<'a> {
         // `RecvMissMode`.
         recv_miss: RecvMissMode,
     ) -> JitResult<CompileResult> {
+        // A site with a block-form twin: the interpreter's inline cache
+        // holds the form it runs there (`runtime::find_method`), where
+        // everything below wants what the name resolves to — the native,
+        // which the twin is then compiled for further down.
+        let (func_id, visibility) = match self.store[callid].name {
+            Some(name) if self.store[callid].block_form.is_some() => self
+                .jit_check_method(recv_class, name)
+                .unwrap_or((func_id, visibility)),
+            _ => (func_id, visibility),
+        };
         // CRuby method visibility. This is the single dispatch choke point for
         // operators (`#[]`, `#[]=`, arithmetic / comparison / unary) and for
         // ordinary calls whose receiver class is known at compile time, so the
@@ -1131,6 +1141,25 @@ impl<'a> JitContext<'a> {
                     recv_miss,
                 );
             }
+        }
+
+        // `recv.max { .. }` resolved to a native that has a block form:
+        // compile the call of the form, a Ruby loop this block is
+        // compiled into (`CallSiteInfo::block_form`). As with `send`
+        // above, the entry just pushed records that the site resolved the
+        // name to the native, and the recursive call pushes its own for
+        // the form; and the same two tests keep it to a receiver whose
+        // class is proven.
+        if let Some(twin) = callsite.block_form
+            && !self.in_set_guarded_arm()
+            && !callsite.pmc.is_polymorphic()
+            && let Some(form) = self.store.block_form_of(func_id)
+            && self.store[twin].name == Some(form)
+            && let Some((target, visibility)) = self.jit_check_method(recv_class, form)
+        {
+            return self.compile_method_call(
+                state, ir, recv_class, None, target, visibility, twin, recv_miss,
+            );
         }
 
         // `send(name, ..)` with a name not known here: test the names the

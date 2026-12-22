@@ -647,6 +647,13 @@ impl ISeqInfo {
         Some(SlotId(1 + local.0))
     }
 
+    /// Give the body another name: what its frames are labelled with.
+    /// For the block form of a native method, which is that method to
+    /// everything a program can see (`Store::record_block_forms`).
+    pub(crate) fn rename(&mut self, name: IdentId) {
+        self.name = Some(name);
+    }
+
     ///
     /// Get the name of iseq.
     ///
