@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-071d3dc7.js";
+            window.path_to_searchindex_js = "../searchindex-c23a8eeb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -378,7 +378,8 @@ fixture は <code>tests/capi/capi_nogvl.c</code>。</li>
 <li><code>rb_define_alloc_func(klass, f)</code> は新しい ABI 項目 <code>class_set_alloc</code> で
 <code>klass</code> のインスタンスをネイティブオブジェクトにし（既定の alloc は
 「ペイロード無しで作る」<code>ext_alloc_func</code>）、<code>f</code> を層の表に記録する。
-Ruby で定義したサブクラスはコアの継承でそのまま同じになる。</li>
+そのあと定義したサブクラスはコアの継承でそのまま同じになる。既にある
+サブクラスへの渡し方は §3.33。</li>
 <li><code>new</code> / <code>allocate</code> / <code>dup</code> が作った空のインスタンスを、<code>DATA_PTR</code> /
 <code>TypedData_Get_Struct</code> / <code>rb_check_typeddata</code> / <code>RTYPEDDATA_P</code> が最初に
 見たとき、クラス（と祖先）の alloc 関数を呼び、できたオブジェクトから
@@ -1804,6 +1805,76 @@ callgrind の定常値）: 113.4M Ir → 110.2M Ir（−2.8%）。libyaml-safer 
 （出力は CRuby の oracle と一致）。<code>tests/capi/capi_value.rb</code> が例外の
 <code>mesg</code> の読み書きを CRuby と比べる。</li>
 </ul>
+<h3 id="333-ffi-の-c-拡張が手直しなしで動くところまで段階-25"><a class="header" href="#333-ffi-の-c-拡張が手直しなしで動くところまで段階-25">3.33 ffi の C 拡張が手直しなしで動くところまで（段階 25）</a></h3>
+<p>ffi gem 1.17.4 の <code>ffi_c</code>（<code>gem install ffi --platform ruby</code>）は層で
+ビルドできていたが、動かすには拡張側に 7 行の手直しが要り、gem 自身の
+スペック（<code>spec/ffi</code>、5,033 例）は 5,008 例通過・1 例ハングだった。層の穴を
+3 つ塞ぎ、手直しなしで 5,014 例通過・ハング 0 になった（残りは
+<code>ObjectSpace.memsize_of</code> の 10 例、Fiddle のクロージャを拡張から呼ぶ 3 例
+〔#2608〕など）。</p>
+<ul>
+<li><strong>あとから付いた alloc 関数を既存のサブクラスへ</strong>（#2594）。CRuby は
+インスタンスを作るときにスーパークラスの鎖をたどって alloc 関数を探すので、
+<code>rb_define_class_under(..., "Number", Field)</code> のあとで
+<code>rb_define_alloc_func(Field, f)</code> しても <code>Number.new</code> は <code>f</code> を通る。
+monoruby はクラスごとに alloc 関数の写しを持つので、
+<code>class_set_alloc</code> が <code>MR_ALLOC_DEFINE</code> のときに既存のサブクラスへ配る
+（<code>ext::inherit_native_alloc</code>）。配る先は自前の alloc 関数を持たない
+クラスだけ（<code>ClassInfo::alloc_own</code>）。自前とみなすのは
+<code>rb_define_alloc_func</code> / <code>rb_undef_alloc_func</code> されたクラスと、
+<strong><code>class</code> 文で作ったクラス</strong>。CRuby の <code>vm_declare_class</code> は
+<code>rb_define_alloc_func(c, rb_get_alloc_func(c))</code> で定義時の alloc 関数を
+クラスに写すので、<code>class S &lt; B; end</code> のあとで <code>B</code> に alloc 関数を付けても
+<code>S.new</code> には届かない（<code>Class.new(B)</code> と <code>rb_define_class</code> のサブクラスには
+届く）。配るのを止めたクラスの下にも配らない。</li>
+<li><strong>Fiddle から呼ばれた拡張の関数が Ruby を呼べるように</strong>（#2595）。ffi の
+コールバック（libffi のクロージャ）を Fiddle で呼ぶと、拡張の C 関数が
+層のどのフレームにも入らずに走る。以前は <code>ruby_native_thread_p()</code> が 0
+になり、ffi はそれを「Ruby のスレッドではない」と読んで非同期コールバック
+用のスレッドに仕事を回し、そのスレッドが GVL を取れずに止まっていた。
+Fiddle の呼び出しの間はスレッドローカルに <code>Executor</code> / <code>Globals</code> が
+置かれている（Fiddle 自身のクロージャ用の <code>CALLBACK_CONTEXT</code>）ので、ABI の
+<code>foreign_ctx</code> がそれを <code>MrContext</code> として渡す。<code>capi.c</code> の <code>frame()</code> は
+層のフレームが無いとき <code>ambient_frame()</code> に落ち、スレッドごとの静的な
+フレームをこの文脈で使う（Fiddle の呼び出し 1 回ごとに通し番号が変わり、
+そこで作り直す。temp スタックは <code>with_callback_context</code> が呼び出し前の
+高さに戻す）。<code>ruby_native_thread_p()</code> は層のフレームがあるか
+<code>foreign_ctx</code> が 0 以外なら 1。このフレームには <code>rb_protect</code> の外へ
+例外を運ぶ先が無いので、そこで例外が上がると
+「an exception was raised in a C function that Fiddle called」で abort
+する（ffi のコールバックは <code>rb_rescue2</code> の中でブロックを呼ぶ）。
+monoruby の Fiddle は GVL を持ったまま呼ぶので、
+<code>ruby_thread_has_gvl_p()</code> はここで 1（CRuby の Fiddle は既定で GVL を
+放すので 0。<code>need_gvl: true</code> なら同じ）。</li>
+<li><strong><code>long</code> を超える <code>to_int</code> の答え</strong>（#2596）。<code>NUM2ULL</code> / <code>NUM2ULONG</code> /
+<code>rb_to_int</code> に <code>to_int</code> を持つオブジェクトを渡すと、変換はコアの
+<code>int_get</code>（C の <code>long</code> まで）に任せていたので、<code>to_int</code> が 2**63 以上を
+返すと RangeError になっていた（ffi の <code>:uint64</code> フィールドに
+<code>FFI::Pointer</code> を入れると起きる）。層が先に <code>to_int</code> を 1 回呼び
+（<code>to_int_value</code>）、Integer が返ればそれを符号なしの変換に渡す。Integer
+以外が返れば CRuby の文言で TypeError。範囲外の Bignum の文言も CRuby に
+合わせた（「bignum too big to convert into ‘unsigned long’」と
+「bignum out of range of unsigned long」）。</li>
+</ul>
+<p><code>tests/capi/capi_gaps.{c,rb}</code> が 3 つとも CRuby と比べる（Fiddle から呼ぶ
+関数は <code>need_gvl: true</code> で作る）。</p>
+<p>同じ PR で、拡張ではなく置き換え版 <code>gem/ffi_c.rb</code>（ホストの ffi gem の
+Ruby 側の下で Fiddle の上に載る）にも、ffi_c.so が C で定義していて
+置き換え版に無かった定義のうち安いものを足した: <code>Buffer</code> / <code>Struct</code> の
+<code>alloc_in</code> ほか 6 つ、<code>:varargs</code> の関数（<code>VariadicInvoker#invoke</code>、C の
+既定の引数昇格込み。型の並びごとに呼び出しを 1 つ用意して持つ）、
+<code>FFI.errno</code>（外部呼び出し直後の errno を Fiddle が覚える。
+<code>Fiddle.last_error</code> も同じ値）、<code>DynamicLibrary</code> の LoadError に dlerror の
+文言（gem の Ruby 側がそこからリンカスクリプトの指す先を読むので
+<code>ffi_lib "m"</code> が通る）、<code>AbstractMemory#get</code> / <code>#put</code> / <code>#total</code> /
+<code>#clear</code>、<code>Pointer#order</code> / <code>#autorelease?</code>、<code>TYPE_*</code> 定数、<code>put_*</code> が
+レシーバを返すこと、<code>:pointer</code> 引数に Integer を渡したときの
+ArgumentError。同じスペックで 1,388 例通過・82 例でプロセスが落ちる状態
+から 4,787 例通過・13 例になった（残りは構造体の配列フィールド、
+<code>StructLayout#members</code>、long double、<code>:buffer_out</code> の戻り値など、#2587
+と #2599）。<code>Fiddle::Function</code> には <code>to_i</code> / <code>name</code> / <code>abi</code> /
+<code>need_gvl?</code> / <code>to_proc</code> と <code>name:</code> / <code>need_gvl:</code> キーワードを足した
+（#2598）。<code>gem_tests/tests/gems/ffi.rs</code> が CRuby の本物の ffi と比べる。</p>
 <h2 id="4-abi-への追加mrapi末尾に追記版は据え置き"><a class="header" href="#4-abi-への追加mrapi末尾に追記版は据え置き">4. ABI への追加（<code>MrApi</code>、末尾に追記、版は据え置き）</a></h2>
 <div class="table-wrapper">
 <table>
@@ -1858,7 +1929,8 @@ callgrind の定常値）: 113.4M Ir → 110.2M Ir（−2.8%）。libyaml-safer 
 | <code>str_to_inum</code> | <code>rb_str_to_inum</code>（String のとき）: <code>badcheck</code> なら <code>Integer()</code>、そうでなければ <code>String#to_i</code> の本体を呼び出しなしで（1,320 Ir → 630 Ir） |
 | <code>hash_delete</code> | <code>rb_hash_delete</code>: <code>Hash#delete</code> を呼ばずに消す。CRuby と同じく既定値は見ず、frozen 判定もしない（<code>Hash#delete</code> だけがする）（<code>rb_hash_aset</code> 込みで 1,180 Ir → 580 Ir） |
 | <code>time_new</code> | <code>rb_time_new</code> / <code>rb_time_nano_new</code>: <code>Time.at</code> を呼ばずに地方時の Time を作る（5,760 Ir → 2,340 Ir） |
-| <code>obj_alloc</code> | <code>rb_obj_alloc</code>: <code>allocate</code> を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |</p>
+| <code>obj_alloc</code> | <code>rb_obj_alloc</code>: <code>allocate</code> を呼ばずにクラスのアロケータを直接（840 Ir → 340 Ir） |
+| <code>foreign_ctx</code> | 層のフレームの外で走っている拡張の関数のための文脈: このスレッドが GVL を持ったまま Fiddle の外部呼び出しの中にいれば <code>MrContext</code> と呼び出しの通し番号を渡して 2、インタプリタのスレッドだがその状態でなければ 1、インタプリタのスレッドでなければ 0（<code>ruby_native_thread_p</code>、§3.33） |</p>
 <p>あわせて <code>ary_push</code> / <code>hash_set</code> が frozen なレシーバを拒むようにした
 （以前は素通りしていた）。</p>
 <p><strong>CRuby が呼び出しなしで処理する関数は組み込みを直接起動する。</strong> 以前の
@@ -1921,6 +1993,8 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 <tr><td>21</td><td>CRuby の <code>ext/digest</code> を層でビルドして同梱（<code>ext/digest</code> crate と Ruby 実装を削除）、入れ子の拡張（<code>digest/md5.so</code>）の解決とインストール、拡張をまたぐ Data、<code>RUBY</code> マクロ</td><td>済（§3.29、ruby/spec <code>library/digest</code> 全通過）</td></tr>
 <tr><td>22</td><td><code>ruby/debug.h</code>: TracePoint の C API（<code>rb_tracepoint_*</code>、<code>rb_tracearg_*</code>）、debug inspector（<code>rb_debug_inspector_*</code>）、<code>RUBY_EVENT_*</code></td><td>済（§3.30、<code>tests/capi/capi_trace.c</code>、bindex / debug_inspector / debug の拡張がビルド可、#2325）</td></tr>
 <tr><td>23</td><td><code>ruby/config.h</code> を CRuby 4.0 の答えに揃える（<code>HAVE_*</code>、型の変換と <code>PRI_*</code>、属性マクロ、feature-test マクロ、<code>RUBY_PLATFORM</code>）</td><td>済（§3.31、<code>tests/capi/capi_config.c</code>、#2324）</td></tr>
+<tr><td>24</td><td>psych gem 5.3.1 の C 拡張を libyaml ごと層でビルドして同梱（Rust の拡張と代役を削除）、例外の隠し ivar <code>mesg</code></td><td>済（§3.32）</td></tr>
+<tr><td>25</td><td>あとから付いた alloc 関数を既存のサブクラスへ、Fiddle から呼ばれた拡張の関数の文脈（ABI <code>foreign_ctx</code>）、<code>long</code> を超える <code>to_int</code> の符号なし変換</td><td>済（§3.33、<code>tests/capi/capi_gaps.c</code>、ffi gem の C 拡張が手直しなしでスペック 5,014 / 5,033 例通過、#2594 #2595 #2596）</td></tr>
 </tbody>
 </table>
 </div>
@@ -1935,6 +2009,11 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
 <li>GC 中に走る <code>dfree</code> / mark 関数から C API の関数を呼ぶと止まる
 （markly の <code>RTYPEDDATA_DATA(self) = NULL</code>、sqlite3 の aggregate の
 finalize）。<code>rb_gc_mark</code> 系だけが使える。</li>
+<li>Fiddle が呼んだ拡張の関数（層のフレームの外、§3.33）で例外が
+<code>rb_protect</code> / <code>rb_rescue2</code> の外へ出ると abort する。そこでの
+<code>ruby_thread_has_gvl_p()</code> は 1（CRuby の Fiddle は既定で GVL を放す）。
+逆向き、拡張のメソッドの中から Fiddle のクロージャを呼ぶと、クロージャは
+走らず 0 を返す（#2608）。</li>
 <li><code>rb_iter_break</code> は隠し例外で実装しているので、<code>rb_block_call</code> /
 <code>rb_iterate</code> の外（<code>rb_funcall</code> で呼んだメソッドに渡した
 <code>rb_proc_new</code> の Proc の中など）で使うとその例外が外へ出る。</li>

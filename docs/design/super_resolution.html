@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-071d3dc7.js";
+            window.path_to_searchindex_js = "../searchindex-c23a8eeb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -188,8 +188,9 @@
 <ul>
 <li><code>monoruby/src/codegen/runtime.rs</code> — <code>entered_by</code> / <code>super_run</code> /
 <code>super_resolution</code> / <code>find_super</code> / <code>defined_super</code> / <code>find_method</code></li>
-<li><code>monoruby/src/globals/store/class.rs</code> — <code>body_dispatched_by</code> /
-<code>super_occurrences</code> / <code>check_super</code> / <code>check_super_at</code> /
+<li><code>monoruby/src/globals/store/class.rs</code> — <code>body_entry</code> /
+<code>walk_super_positions</code> / <code>super_occurrences</code> / <code>check_super</code> /
+<code>check_super_at</code> / <code>definition_class</code> /
 <code>change_method_visibility_for_class</code></li>
 <li><code>monoruby/src/globals/store.rs</code> — <code>MethodTableEntry</code></li>
 <li><code>monoruby/src/codegen/jitgen/compile/method_call.rs</code> — JIT 側の
@@ -234,6 +235,19 @@ Alias3.new.name3   # 中の super は :name で検索される
 super は <strong>元の定義名 <code>:name</code></strong> で検索する。さらに <code>defined_class</code> は
 <strong>元の定義位置(Alias2)</strong> を指すため、super は Alias2 の直後
 (= Alias1)から探し始める。alias を登録した Alias3 は位置として数えない。</p>
+<p>alias の名前が元の名前と同じでも変わらない(#2593):</p>
+<pre><code class="language-ruby">class Alias3 &lt; Alias2
+  alias_method :name, :name    # Alias3 に :name のエントリができる
+end
+Alias3.new.name   # 中の super は Alias2 の上から。Alias2#name をもう一度は走らない
+</code></pre>
+<p>ffi gem の Ruby 側が <code>initialize</code> をこの形で alias しており、以前は
+Alias3 のエントリを定義位置と数えて本体を 2 回走らせていた。alias が作る
+エントリは「どのクラスの定義から作ったか」を持ち
+(<code>MethodTableEntry::alias_of</code>、alias を作るときに
+<code>Store::definition_class</code> で求める。alias の alias は元の定義のクラス)、
+位置はそのクラスになる。そのクラスがあとで同じ名前を定義し直していても、
+alias は古い本体を走らせ続け、super はそのクラスの上から始まる。</p>
 <h3 id="13-同じ本体がチェーンに複数回現れる場合"><a class="header" href="#13-同じ本体がチェーンに複数回現れる場合">1.3 同じ本体がチェーンに複数回現れる場合</a></h3>
 <pre><code class="language-ruby">class Base
   def self.whatever
@@ -394,15 +408,20 @@ loop:
 </span><span class="boring">fn main() {
 </span>check_super_at(self_class, current_fid, name, occurrence: Option&lt;usize&gt;)
 <span class="boring">}</span></code></pre>
-<p>チェーンを歩き、<strong>定義位置</strong>を <code>body_dispatched_by</code> で判定する:</p>
+<p>チェーンを歩き(<code>walk_super_positions</code>)、<strong>定義位置</strong>を <code>body_entry</code> で
+判定する:</p>
 <blockquote>
 <p>クラス/モジュール m の<strong>自身の</strong>メソッドテーブルが <code>name</code> を実行中本体へ
 ディスパッチする(直接、または proc-method ラッパー経由)。ただし
-<code>visibility_shadow</code> エントリは除外。</p>
+<code>visibility_shadow</code> エントリは除外。そのエントリが上のクラス D の定義から
+作った alias なら、位置は m ではなく D。</p>
 </blockquote>
 <ul>
 <li>名前で引く(FuncId の登録位置全部ではなく)ことで alias 登録先(1.2)を
 位置から除外する。</li>
+<li>同じ名前の alias(1.2 の後半)は、歩く途中で見つけた alias の作り元 D を
+覚えておき、D に着いたところを位置とする。D 自身のエントリも本体を
+指していれば 1 つの位置として数える。</li>
 <li><code>visibility_shadow</code> の除外が 1.4 に対応する。owner 登録の有無では判定
 できない(同じクラスへの <code>alias_method</code> が owner を汚染するため)。</li>
 </ul>
