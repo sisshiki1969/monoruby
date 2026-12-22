@@ -259,7 +259,7 @@ pub(super) fn init(globals: &mut Globals) {
         klass,
         builtin_sig("__pidfd_open", PROCESS_PIDFD_OPEN_SIG).module_function(),
     );
-    // The running executable's path (startup.rb points RbConfig's
+    // The running executable's path (rbconfig_rebase.rb points RbConfig's
     // `bindir` at it where there is no /proc/self/exe), nil if unknown.
     globals.define_builtin_module_func(klass, "__executable", process_executable, 0);
 

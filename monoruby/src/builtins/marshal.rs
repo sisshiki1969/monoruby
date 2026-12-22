@@ -609,13 +609,13 @@ impl<'a> MarshalReader<'a> {
             // Resolves to the named class. CRuby raises ArgumentError
             // when the constant is missing and TypeError when it
             // resolves to a module instead of a class.
-            b'c' => self.read_class_ref(globals),
+            b'c' => self.read_class_ref(vm, globals),
             // 'm' (TYPE_MODULE) — same shape as 'c' but the constant
             // must resolve to a *module*. (Class ⇒ TypeError.)
-            b'm' => self.read_module_ref(globals),
+            b'm' => self.read_module_ref(vm, globals),
             // 'M' (TYPE_MODULE_OLD) — legacy tag that accepts either
             // a class or a module (Ruby 1.8 wrote this for both).
-            b'M' => self.read_class_or_module_ref(globals),
+            b'M' => self.read_class_or_module_ref(vm, globals),
             _ => Err(MonorubyErr::argumenterr(format!(
                 "dump format error(0x{tag:x})"
             ))),
@@ -978,7 +978,7 @@ impl<'a> MarshalReader<'a> {
 
         // Look up the class, walking a `::`-separated path so nested
         // classes (e.g. `MarshalSpec::Foo`) resolve correctly.
-        let module = resolve_class(globals, &class_name)?;
+        let module = resolve_class(vm, globals, &class_name)?;
         // Classes with a custom allocator have internal storage (e.g.
         // Range, Time, Exception). Creating a generic Value::object for
         // them would violate later invariants and cause native panics when
@@ -1240,7 +1240,7 @@ impl<'a> MarshalReader<'a> {
             self.objects.push(payload);
             return Ok(payload);
         }
-        let module = resolve_class(globals, &class_name)?;
+        let module = resolve_class(vm, globals, &class_name)?;
         let load_id = IdentId::get_id("_load");
         let mut result =
             vm.invoke_method_inner(globals, load_id, module.as_val(), &[payload], None, None)?;
@@ -1324,7 +1324,7 @@ impl<'a> MarshalReader<'a> {
     ) -> Result<Value> {
         let class_sym = self.read_symbol(vm, globals)?;
         let class_name = class_sym.get_name();
-        let module = resolve_class(globals, &class_name)?;
+        let module = resolve_class(vm, globals, &class_name)?;
         // Rational / Complex dump via #marshal_dump but are immutable
         // numerics with no Ruby-level allocator or #marshal_load; rebuild
         // them through their Kernel constructor (`Rational(n, d)` /
@@ -1376,7 +1376,7 @@ impl<'a> MarshalReader<'a> {
         let class_sym = self.read_symbol(vm, globals)?;
         let value = self.read_value(vm, globals)?;
         let class_name = class_sym.get_name();
-        let module = resolve_class(globals, &class_name)?;
+        let module = resolve_class(vm, globals, &class_name)?;
         // `_load_data` must be defined (CRuby raises TypeError with
         // this exact message when it is missing).
         let load_data_id = IdentId::get_id("_load_data");
@@ -1421,7 +1421,7 @@ impl<'a> MarshalReader<'a> {
         // the one Rails hands `Marshal.dump` for every cached template —
         // never resolved, so `Marshal.load` raised `undefined
         // class/module` on a dump monoruby had written itself.
-        let module = resolve_class(globals, &class_name)?;
+        let module = resolve_class(vm, globals, &class_name)?;
         // A `C :Hash` wrapper around a Hash is CRuby's marker for a
         // compare_by_identity hash (not an actual class change).
         if module.id() == HASH_CLASS && inner.ty() == Some(ObjTy::HASH) {
@@ -1485,7 +1485,7 @@ impl<'a> MarshalReader<'a> {
     fn read_extended(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let module_sym = self.read_symbol(vm, globals)?;
         let module_name = module_sym.get_name();
-        let module = resolve_class_path(globals, &module_name)?;
+        let module = resolve_class_path(vm, globals, &module_name)?;
         if module.as_val().is_class().is_some() {
             // CRuby: a Class here records a module prepended to the
             // object's own class; it must name that very class.
@@ -1559,7 +1559,7 @@ impl<'a> MarshalReader<'a> {
         self.objects.push(Value::nil());
 
         let class_name = class_sym.get_name();
-        let module = resolve_class(globals, &class_name)?;
+        let module = resolve_class(vm, globals, &class_name)?;
 
         // The declared member list lives on the class (or an
         // ancestor — direct `class A < SomeStruct` subclasses
@@ -1631,9 +1631,9 @@ impl<'a> MarshalReader<'a> {
     /// class (not a module). Mirrors CRuby's `r_object0` TYPE_CLASS
     /// branch (`ArgumentError` on missing constant, `TypeError` if
     /// the resolved constant is a Module).
-    fn read_class_ref(&mut self, globals: &mut Globals) -> Result<Value> {
+    fn read_class_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let name = self.read_class_or_module_name()?;
-        let module = resolve_class_path(globals, &name)?;
+        let module = resolve_class_path(vm, globals, &name)?;
         if module.as_val().ty() == Some(ObjTy::MODULE) {
             return Err(MonorubyErr::argumenterr(format!(
                 "{} does not refer to class",
@@ -1647,9 +1647,9 @@ impl<'a> MarshalReader<'a> {
 
     /// Read a 'm' (TYPE_MODULE) reference — mirror of `read_class_ref`
     /// but rejects Class with `TypeError`.
-    fn read_module_ref(&mut self, globals: &mut Globals) -> Result<Value> {
+    fn read_module_ref(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         let name = self.read_class_or_module_name()?;
-        let module = resolve_class_path(globals, &name)?;
+        let module = resolve_class_path(vm, globals, &name)?;
         if module.as_val().ty() != Some(ObjTy::MODULE) {
             return Err(MonorubyErr::argumenterr(format!(
                 "{} does not refer to module",
@@ -1663,9 +1663,13 @@ impl<'a> MarshalReader<'a> {
 
     /// Read a 'M' (TYPE_MODULE_OLD) reference — legacy CRuby 1.8 tag
     /// that accepts either a class or a module.
-    fn read_class_or_module_ref(&mut self, globals: &mut Globals) -> Result<Value> {
+    fn read_class_or_module_ref(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> Result<Value> {
         let name = self.read_class_or_module_name()?;
-        let module = resolve_class_path(globals, &name)?;
+        let module = resolve_class_path(vm, globals, &name)?;
         let val = module.as_val();
         self.objects.push(val);
         Ok(val)
@@ -1676,17 +1680,18 @@ impl<'a> MarshalReader<'a> {
 /// (`rb_path_to_class`): a segment that is not there is the
 /// ArgumentError `undefined class/module …` (naming the path up to it),
 /// and one that is no class or module the TypeError `… does not refer
-/// to class/module`.
-fn resolve_class_path(globals: &Globals, path: &str) -> Result<Module> {
+/// to class/module`. A segment registered as an autoload is loaded, as
+/// `rb_const_search` does there — several builtin classes (`Pathname`,
+/// `Monitor`, …) are autoloads until first named.
+fn resolve_class_path(vm: &mut Executor, globals: &mut Globals, path: &str) -> Result<Module> {
     let mut current_class_id = OBJECT_CLASS;
     let mut last: Option<Module> = None;
     let mut end = 0;
     for segment in path.split("::") {
         end += if last.is_some() { 2 } else { 0 } + segment.len();
         let name = IdentId::get_id(segment);
-        let val = globals
-            .get_constant(current_class_id, name)
-            .and_then(|s| s.loaded_value())
+        let val = vm
+            .get_constant(globals, current_class_id, name)?
             .ok_or_else(|| {
                 MonorubyErr::argumenterr(format!("undefined class/module {}", &path[..end]))
             })?;
@@ -1701,8 +1706,8 @@ fn resolve_class_path(globals: &Globals, path: &str) -> Result<Module> {
 
 /// `path2class`: [`resolve_class_path`], and a module where a class is
 /// wanted is the ArgumentError `… does not refer to class`.
-fn resolve_class(globals: &Globals, path: &str) -> Result<Module> {
-    let module = resolve_class_path(globals, path)?;
+fn resolve_class(vm: &mut Executor, globals: &mut Globals, path: &str) -> Result<Module> {
+    let module = resolve_class_path(vm, globals, path)?;
     if module.as_val().ty() == Some(ObjTy::MODULE) {
         return Err(MonorubyErr::argumenterr(format!(
             "{path} does not refer to class"

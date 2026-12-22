@@ -82,6 +82,27 @@ fn gem_install_resolves_to_the_source_variant() {
     );
 }
 
+/// The Bundler hook under either signature of the method it overrides:
+/// Bundler 4.1 passes `locked_platforms:`, 4.0 does not have it (#2687).
+#[test]
+fn the_bundler_hook_passes_on_the_keywords_of_its_bundler() {
+    let run = |version: &str| {
+        let mut cmd = monoruby();
+        cmd.arg(scripts().join("match_platform_keywords.rb"))
+            .arg(version);
+        stdout(cmd)
+    };
+    assert_eq!(
+        run("4.0"),
+        "[:source, :precompiled]\n[:precompiled, :source]\n[[false], [true]]"
+    );
+    assert_eq!(
+        run("4.1"),
+        "[:source, :precompiled]\n[:precompiled, :source]\n\
+         [[false, [:locked]], [true, [:locked]]]"
+    );
+}
+
 const REQUIRE_BOTH: &str = r#"require "mrbvar"; require "mrbbin"; p [MRBVAR, MRBBIN]"#;
 
 #[test]
