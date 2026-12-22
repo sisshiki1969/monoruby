@@ -102,6 +102,7 @@ impl Codegen {
             | AsmInst::F64ToFpr(..)
             | AsmInst::FixnumToFpr(..)
             | AsmInst::FloatToFpr(..)
+            | AsmInst::NumericToFpr(..)
             | AsmInst::FprToStack(..)
             | AsmInst::FloatRetStore(..)
             | AsmInst::FloatRetLoad(..)
@@ -791,7 +792,13 @@ impl Codegen {
                 self.jit.bind_label(ok);
             }
             LInst::GuardArrayTy { reg, deopt } => self.guard_array_ty(reg, &deopt),
-            LInst::KindOfConst { reg, class } => self.kind_of_const(reg, class),
+            LInst::KindOfConst {
+                reg,
+                class,
+                imm,
+                depth,
+                flags,
+            } => self.kind_of_const(reg, class, imm, depth, flags),
             // The `GuardClassIn` chain with a boolean in rax instead of a
             // side exit: a hit on any candidate is `true`, falling off the
             // end is `false`.
@@ -1011,6 +1018,23 @@ impl Codegen {
                 #[cfg(feature = "profile")]
                 let deopt = self.class_guard_fail_recorder(&deopt);
                 self.float_to_f64(src, work, &deopt);
+                if let Some(off) = spill_off {
+                    monoasm!( &mut self.jit,
+                        vmovq [rbp - (off)], xmm(work);
+                    );
+                }
+            }
+            LInst::NumericToFpr {
+                src,
+                dst,
+                deopt,
+                base,
+            } => {
+                let (work, spill_off) = match PhysMap::new(base).resolve(dst) {
+                    FPRegLoc::Xmm(p) => (p, None),
+                    FPRegLoc::Spill(off) => (0u64, Some(off)),
+                };
+                self.numeric_to_f64(src, work, &deopt);
                 if let Some(off) = spill_off {
                     monoasm!( &mut self.jit,
                         vmovq [rbp - (off)], xmm(work);
@@ -3600,10 +3624,11 @@ impl Codegen {
         &mut self,
         callid: CallSiteId,
         simple: Option<(SlotId, usize)>,
+        proc: Option<SlotId>,
         error: &DestLabel,
         evict: AsmEvict,
     ) {
-        let return_addr = self.gen_yield(callid, simple, error);
+        let return_addr = self.gen_yield(callid, simple, proc, error);
         self.set_deopt_with_return_addr(return_addr, evict);
     }
 

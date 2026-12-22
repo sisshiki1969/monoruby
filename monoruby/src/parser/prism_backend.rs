@@ -130,6 +130,18 @@ pub(super) fn lower_deferred_def(
     Ok((info, lowerer.warnings))
 }
 
+///
+/// The parameters of a [`DeferredDef`] over an empty body: what
+/// bytecodegen needs to define a method whose body it compiles on the
+/// first call. The warnings of this pass are dropped — the full lowering
+/// raises them again.
+///
+pub(super) fn lower_deferred_def_params(deferred: &DeferredDef) -> Result<BlockInfo, MonorubyErr> {
+    let ctx = deferred.ctx();
+    let mut lowerer = Lowerer::new_deferred(ctx, deferred.scope_level(), deferred.pm_temp());
+    lowerer.lower_def_params(deferred.node())
+}
+
 /// CRuby lexes an eval source in the string's *own* encoding. The
 /// vendored ruby-prism wrapper does not expose
 /// `pm_options_encoding_set`, but prism honours a `# encoding:` magic

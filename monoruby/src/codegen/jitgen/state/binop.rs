@@ -8,6 +8,7 @@
 //! the register-allocator internals stay private to `state`.
 //!
 
+use crate::codegen::jitgen::lir::ImmediateIsA;
 use num::Zero;
 
 use crate::bytecodegen::{BinOpK, UnOpK};
@@ -739,7 +740,7 @@ impl AbstractState {
         let fpr = self.fetch_float_assume(ir, op.var, op.class);
         match op.imm_class {
             FOpClass::Float => self.use_as_float(op.imm_slot),
-            FOpClass::Integer => self.use_as_value(op.imm_slot),
+            FOpClass::Integer | FOpClass::Numeric => self.use_as_value(op.imm_slot),
         }
         fpr
     }
@@ -1122,6 +1123,37 @@ impl AbstractState {
     }
 
     ///
+    /// `subject.is_a?(class)` (`AsmInst::KindOfConst`) with the answer left
+    /// in the condition flags for the branch that follows; `dst` is the
+    /// branch's temp. The block-terminator protocol of
+    /// [`Self::gen_cmp_integer_flags`].
+    ///
+    pub(crate) fn gen_kind_of_flags(
+        &mut self,
+        ir: &mut AsmIr,
+        dst: SlotId,
+        subject: SlotId,
+        class: ClassId,
+        imm: ImmediateIsA,
+        depth: Option<u32>,
+    ) -> CondFlags {
+        let (reg, _) = self.gp_ensure(ir, subject, &[]);
+        self.gp_regfile.invalidate(dst);
+        let next_sp = self.next_sp();
+        self.gp_regfile.free_above_sp(next_sp);
+        self.flush_gp_keep_pin(ir);
+        ir.push(AsmInst::KindOfConst {
+            reg,
+            class,
+            imm,
+            depth,
+            flags: true,
+        });
+        self.def_C(dst, Value::nil());
+        CondFlags::Int(CmpKind::Eq)
+    }
+
+    ///
     /// `dst = lhs == rhs` (or `!=`) as a bool, decided by the raw words
     /// alone; see [`Self::gen_identity_cmp_flags`].
     ///
@@ -1465,6 +1497,7 @@ impl AbstractState {
         match class {
             FOpClass::Integer => self.load_fpr_fixnum(ir, rhs),
             FOpClass::Float => self.load_fpr(ir, rhs),
+            FOpClass::Numeric => self.load_fpr_numeric(ir, rhs),
         }
     }
 }

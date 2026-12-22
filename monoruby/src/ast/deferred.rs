@@ -220,6 +220,41 @@ impl DeferredDef {
         unsafe { std::mem::transmute::<&DefNode<'static>, &DefNode<'_>>(&self.node) }
     }
 
+    ///
+    /// Whether the body is empty or a single literal, `self`, local
+    /// variable or `return` — what bytecodegen may give a trivial-body
+    /// hint (`ISeqHint`). Read off prism's node, without lowering it; a
+    /// shape more than the hint takes is fine, one less is not asked for
+    /// (see `BytecodeGen::lazy_def`).
+    ///
+    pub fn has_trivial_body(&self) -> bool {
+        let Some(body) = self.node().body() else {
+            return true;
+        };
+        let Some(stmts) = body.as_statements_node() else {
+            return false;
+        };
+        let mut stmts = stmts.body().iter();
+        match (stmts.next(), stmts.next()) {
+            (None, _) => true,
+            (Some(stmt), None) => matches!(
+                stmt,
+                prism::Node::NilNode { .. }
+                    | prism::Node::TrueNode { .. }
+                    | prism::Node::FalseNode { .. }
+                    | prism::Node::IntegerNode { .. }
+                    | prism::Node::FloatNode { .. }
+                    | prism::Node::SymbolNode { .. }
+                    | prism::Node::SourceLineNode { .. }
+                    | prism::Node::SelfNode { .. }
+                    | prism::Node::LocalVariableReadNode { .. }
+                    | prism::Node::ReturnNode { .. }
+                    | prism::Node::ParenthesesNode { .. }
+            ),
+            _ => false,
+        }
+    }
+
     pub fn scope_level(&self) -> u32 {
         self.scope_level
     }

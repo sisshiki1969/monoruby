@@ -1042,3 +1042,92 @@ fn fiber_yield_inline_sees_redefined_method() {
             "#,
     );
 }
+
+/// What running `code` after `setup` leaves counted in the malloc-driven
+/// GC trigger, as this thread saw it.
+fn malloc_growth(setup: &str, code: &str) -> isize {
+    let mut globals = crate::Globals::new_test();
+    let path = std::path::Path::new(".");
+    globals.run(setup, path).unwrap();
+    let before = crate::alloc::thread_malloc_net();
+    globals.run(code, path).unwrap();
+    crate::alloc::thread_malloc_net() - before
+}
+
+#[test]
+fn a_suspended_fiber_weighs_pages_not_its_whole_stack() {
+    // #2674: the 256 KiB stack of each fiber counted as malloc growth, so
+    // twenty fibers asked for a collection.
+    let growth = malloc_growth(
+        "$keep = []; GC.start; nil",
+        "200.times { f = Fiber.new { Fiber.yield 1 }; f.resume; $keep << f }; nil",
+    );
+    assert!(growth < 200 * 32 * 1024, "{growth}");
+    // The stack still counts for something: only a collection gives back
+    // the stack of a fiber that is dropped suspended.
+    assert!(growth >= 200 * 8 * 1024, "{growth}");
+}
+
+#[test]
+fn a_terminated_fiber_holds_no_stack() {
+    // The fibers are all alive as objects, so no collection gave their
+    // stacks back: the switch back from the finished body did.
+    let growth = malloc_growth(
+        "$keep = []; GC.start; nil",
+        "200.times { f = Fiber.new { 1 }; f.resume; $keep << f }
+         200.times { e = [1, 2].each; e.next; e.next; (e.next rescue nil); $keep << e }
+         nil",
+    );
+    assert!(growth < 400 * 8 * 1024, "{growth}");
+}
+
+#[test]
+fn fiber_stacks_are_reused() {
+    let (many, depth) = if cfg!(feature = "gc-stress") {
+        (20, 10_000)
+    } else {
+        (300, 1_000_000)
+    };
+    run_test_once(&format!(
+        r##"
+            def deep(n) = n == 0 ? 0 : 1 + deep(n - 1)
+            res = []
+            # A finished fiber's stack goes to the next one.
+            res << {many}.times.map {{ |i| Fiber.new {{ |x| x * 2 }}.resume(i) }}.sum
+            # Suspended ones each keep their own, across a collection.
+            fs = {many}.times.map {{ |i|
+              f = Fiber.new {{ |x| y = Fiber.yield(x + 1); x + y }}
+              [f, f.resume(i)]
+            }}
+            GC.start
+            res << fs.each_with_index.map {{ |(f, v), i| v + f.resume(i) }}.sum
+            res << fs.map {{ |f, _| f.alive? }}.uniq
+            # A stack that overflowed serves the next fiber, and overflows
+            # again where it should.
+            res << 3.times.map {{
+              Fiber.new {{
+                begin
+                  deep({depth})
+                rescue SystemStackError
+                  :stack_error
+                end
+              }}.resume
+            }}
+            res << Fiber.new {{ deep(100) }}.resume
+            # One that ended by an exception or a kill.
+            res << 5.times.map {{ (Fiber.new {{ raise "x" }}.resume rescue $!.message) }}
+            f = Fiber.new {{ Fiber.yield 1 }}
+            f.resume
+            res << f.kill.alive?
+            res << Fiber.new {{ :after }}.resume
+            # Enumerators dropped after one `next`.
+            a = [1, 2, 3]
+            res << {many}.times.sum {{ a.each.next }}
+            e = a.each
+            e.next
+            GC.start
+            res << e.next
+            res
+        "##
+    ));
+}

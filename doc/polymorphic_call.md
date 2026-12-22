@@ -121,7 +121,8 @@ PMC が 1 クラスしか持たないサイトは、abstract state がレシー�
 dispatch では損失はないが、数値の dispatch（fixnum アーム / float アーム /
 generic 残余）では効く。格子には `LinkMode::Sf(fpr, SfGuarded::FixnumOrFloat)`
 （ボックス化したスロット + 生きた float の影）という要素があるので、
-`declare_merge` に呼び出し側が合流形を渡せるようにするのが次の段階である。
+`declare_merge` に呼び出し側が合流形を渡せるようにするのが次の段階である
+（fixnum と Float が混在する算術の 3 アームは §6.2）。
 
 ### 5.3 abstract state に union を持たせるか
 
@@ -202,6 +203,84 @@ dispatch を作らず、生成器を直接使う。インラインの形は fixn
 `op::string_cmp_values` を呼ぶ（`string_cmp3_gen`、呼び出し先のフレームを
 作らない）。String の引数はその場で比較し、それ以外の引数にはメソッドを
 呼び出す。
+
+### 6.2 fixnum と Float が混在する `+ - * /`
+
+`a - b` のオペランドが fixnum のことも Float のこともあるサイト
+（`s += x` で `s` が Float、`x` がどちらか、という形を含む）は、
+上の 2 アームの dispatch では扱えない。アームの引数ガードが外れ続けるか、
+アームごとに結果の種類が違って合流でボックス化するかのどちらかになるので、
+`binary_dispatch` はこの形を断り、以前はインラインキャッシュに最後に入った
+組だけの単相コードが残って、他の組が来るたびに deopt していた（#2651）。
+フレームなしで展開されたメソッドの中では、その deopt が呼び出し元の
+ループごとコンパイル済みコードを抜ける。
+
+`numeric_dispatch` は、両方のオペランドを「fixnum か Float」として fpr に
+読み込む（`AsmInst::NumericToFpr`、`AbstractState::load_fpr_numeric`。
+fixnum は変換し、それ以外は出口へ）。スロットはボックス化した値を保った
+まま `Sf(fpr, SfGuarded::FixnumOrFloat)` になる。プロファイルは PMC と、
+インラインキャッシュにいま入っている組を合わせたものである（インタプリタの
+fixnum どうしの高速パスはキャッシュに書くだけで PMC に記録しないので、
+その組は別の組に追い出されるまで PMC に現れない）。abstract state が
+クラスを証明しているオペランドは、プロファイルよりそちらを優先する。
+
+- **形 A**（観測された組がすべて Float を含み、fixnum と Float 以外が
+  無い）: アームも合流も無い Float 演算 1 本。結果は単相の Float サイトと
+  同じくボックス化しない。両方のオペランドが fixnum になりうるときだけ、
+  「両方 fixnum なら出口へ」の検査が前に付く。出口はカウンタ付きの
+  再コンパイルで、抜けた組はインタプリタが実行してキャッシュか PMC に
+  入るので、再コンパイル後は形 B か、より広い形 A になる。
+- **形 B**（fixnum どうしの組か、他のクラスが観測された）: fixnum アーム
+  （出口は残余へ）、Float アーム（fixnum / Float 以外は残余へ）、generic な
+  ヘルパーの残余の 3 アーム。合流はボックス化した値になる（§5.1）。
+
+```text
+        lhs fixnum? rhs fixnum?   -> float   （その組が観測されたときだけ）
+        <Integer#op>              オーバーフロー、0 除算 -> slow
+        br merge
+ float: lhs, rhs -> fpr           fixnum / Float 以外 -> slow
+        op
+        br merge
+  slow: <generic ヘルパー>
+ merge:
+```
+
+**サイトの印と出口。** サイトの profile バイトには、この dispatch のための
+印が 2 つある。
+
+- `OPCODE_SUB_NUMERIC`（`RecompileReason::NumericMix` の出口が付ける）:
+  コンパイル済みのコードが扱えない組に出会った。1 組だけを見てコンパイル
+  された単相サイト（`Float - Float` など、Float を含む組）のオペランド
+  ガードと、印の無いサイトの形 A の出口がこの理由になる。
+  `BecamePolymorphic` では足りない: fixnum どうしが来た場合、インタプリタは
+  高速パスで答えてサイトに多相の印を付けない。印の付いたサイトは多相の印が
+  無くても `numeric_dispatch` を試し、形 A の出口は `BecamePolymorphic`
+  （ユニットごとの再コンパイル予算で上限がある）になる。
+- `OPCODE_SUB_OVERFLOW`（`IntegerOverflow`、§6 の fixnum サイトと共通）:
+  fixnum アームがオーバーフローや 0 除算で抜けた。
+
+印の無いサイトでは、Float を含まない組のうち「一続きで 1 回だけ観測され
+（PMC の count が 1 以下）、いまインラインキャッシュに入っていない」ものを
+履歴とみなして数えない。整数でウォームアップした後は Float だけを計算する
+サイト（アキュムレータの最初の値など）を 3 アームにすると、以後のすべての
+結果をボックス化することになるためである。その組が戻ってきたら出口が
+`OPCODE_SUB_NUMERIC` を付け、印の付いたサイトは観測した組をすべて数える。
+
+**フレームなしの本体。** generic なヘルパーはエラーの出口を持つので、
+フレームなしで展開される本体（`frameless_call`）には置けない。fixnum と
+Float しか観測されておらず `OPCODE_SUB_OVERFLOW` も無いあいだ、
+フレームなしの本体の形 B は残余のアームを持たず、他のアームが残余へ
+分岐するところで `IntegerOverflow` の再コンパイル出口から抜ける。実際に
+オーバーフローしたり他のクラスに出会ったりしたサイトは、その再コンパイル
+からヘルパー（とフレーム）を持つ。`OPCODE_SUB_NUMERIC` はこの判断に
+関わらないので、Float だけを見てコンパイルされた後で混在に出会った
+メソッドもフレームなしのまま展開される。
+
+aarch64 では、形 B の本体は出口のハンドラ込みで 1 演算子あたり 1 KiB を
+超えることがあり、多段に展開された本体が `tbz` / `tbnz` の届く範囲
+（±32 KiB）より長くなる。外側のフレームが本体の前で参照した出口ラベルは、
+本体の中の island が中継する（`A64OuterSideExits`、
+`Codegen::a64_thunk_outer_side_exits`）。
 
 ## 7. PMC の記録と profile ダンプ
 

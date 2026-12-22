@@ -2,7 +2,7 @@ use crate::bytecodegen::BinOpK;
 use crate::executor::inline::ElementsOp;
 
 use super::*;
-use crate::codegen::jitgen::lir::ConstMiss;
+use crate::codegen::jitgen::lir::{ConstMiss, ImmediateIsA};
 
 // AsmIR→machine-code lowering. The per-arch backend (`compile`) provides the
 // emission primitives + `compile_asmir_arch`; the arch-neutral dispatcher
@@ -362,6 +362,7 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             | AsmInst::FprToStack(..)
             | AsmInst::FixnumToFpr(..)
             | AsmInst::FloatToFpr(..)
+            | AsmInst::NumericToFpr(..)
             | AsmInst::GuardClass(..)
             | AsmInst::GuardClassIn(..)
             | AsmInst::GuardFrozen { .. }
@@ -2948,6 +2949,8 @@ pub(super) enum AsmInst {
     /// - rax, rdi
     ///
     FloatToFpr(GP, FPReg, AsmDeopt),
+    /// As `FloatToFpr`, converting a fixnum instead of leaving.
+    NumericToFpr(GP, FPReg, AsmDeopt),
 
     ///
     /// Class version guard for JIT.
@@ -2985,20 +2988,38 @@ pub(super) enum AsmInst {
     GuardClassIn(GP, Box<[CachedClass]>, AsmDeopt),
     GuardArrayTy(GP, AsmDeopt),
     ///
-    /// `rax <- Value::bool(R(reg).is_a?(class))`: the inline `Module#===`
-    /// behind `case … when Klass` / `Klass === v` with a constant receiver.
+    /// `R(reg).is_a?(class)`: the inline `Module#===` behind `case … when
+    /// Klass` / `Klass === v` with a constant receiver. With *flags* the
+    /// answer is left in the condition flags for the branch that follows
+    /// (equal: it is one), otherwise `rax <- Value::bool(answer)`.
     ///
-    /// The value's class id (an immediate's by tag, a heap value's from its
-    /// header) is compared with *class*, then its class object — from the
-    /// class-object mirror (`GLOBALS_CLASS_OBJECTS`) — is walked up the
-    /// superclass chain (`MODULE_OFFSET_SUPERCLASS` / `MODULE_OFFSET_CLASS_ID`)
-    /// until *class* or the root. Everything is read at run time, so an
-    /// `include` after compile is seen without a recompile; the only baked
-    /// assumption is that `class.===` is the builtin, which the emitter
-    /// records for the class-version salvage. Clobbers rax and rcx (x9–x11
-    /// on aarch64); *reg* must be neither.
+    /// - An immediate is answered from *imm*, the answers of the six
+    ///   classes immediates have, which the emitter worked out at compile
+    ///   time and recorded for the class-version salvage
+    ///   (`JitContext::assume_ancestry`): one test of the tag bits when
+    ///   they all agree, as for every class but the numeric and the
+    ///   special ones.
+    /// - A heap value's class id is read from its header. For a class
+    ///   target, *depth* is where the target stands in the class displays
+    ///   (`ClassInfoTable::displays`) and the answer is one compare of
+    ///   the display of the value's class at that depth. Otherwise
+    ///   (a module, a singleton class) the class object — from the
+    ///   class-object mirror (`GLOBALS_CLASS_OBJECTS`) — is walked up the
+    ///   superclass chain (`MODULE_OFFSET_SUPERCLASS` /
+    ///   `MODULE_OFFSET_CLASS_ID`) until *class* or the root.
     ///
-    KindOfConst { reg: GP, class: ClassId },
+    /// The heap half reads everything at run time, so an `include` after
+    /// compile is seen without a recompile; the baked assumptions are that
+    /// `class.===` is the builtin and *imm*, which the emitter records.
+    /// Clobbers rax and rcx (x9–x11 on aarch64); *reg* must be neither.
+    ///
+    KindOfConst {
+        reg: GP,
+        class: ClassId,
+        imm: ImmediateIsA,
+        depth: Option<u32>,
+        flags: bool,
+    },
     ///
     /// `rax <- Value::bool(class(reg) ∈ classes)`: the class-membership
     /// test of `GuardClassIn` as a boolean instead of a side exit. The
@@ -3510,6 +3531,10 @@ pub(super) enum AsmInst {
         /// argument transfer takes the direct-copy path. The first
         /// argument slot and the number of arguments.
         simple: Option<(SlotId, usize)>,
+        /// `recv.call(..)` on a Proc compiled as a yield
+        /// (`proc_call_inline`): the slot of the Proc, called instead of
+        /// the frame's block.
+        proc: Option<SlotId>,
         error: AsmError,
         evict: AsmEvict,
     },
@@ -4941,7 +4966,7 @@ impl AsmInst {
                 }
             }
             Self::FixnumToFpr(_, x) => vec![*x],
-            Self::FloatToFpr(_, x, _) => vec![*x],
+            Self::FloatToFpr(_, x, _) | Self::NumericToFpr(_, x, _) => vec![*x],
             Self::CFunc_F_F { src, dst, .. } => vec![*src, *dst],
             Self::CFunc_FF_F { lhs, rhs, dst, .. } => vec![*lhs, *rhs, *dst],
             Self::FloatCmp { lhs, rhs, .. } => vec![*lhs, *rhs],
@@ -4983,6 +5008,7 @@ impl AsmInst {
             Self::LitToStack(val, slot) => format!("{:?} = {}", slot, val.debug(store)),
             Self::DeepCopyLit(val, _using_fpr) => format!("DeepCopyLiteral {}", val.debug(store)),
             Self::FloatToFpr(gpr, fpr, _deopt) => format!("{:?} = {:?} Float to f64", fpr, gpr),
+            Self::NumericToFpr(gpr, fpr, _deopt) => format!("{:?} = {:?} Numeric to f64", fpr, gpr),
             Self::GuardClassVersion {
                 position: _,
                 with_recovery: _,

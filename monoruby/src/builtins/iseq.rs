@@ -81,10 +81,17 @@ pub(crate) fn is_script(globals: &Globals, iseq: ISeqId) -> bool {
     func.is_toplevel() || info.is_eval || func.name() == Some(IdentId::_MAIN)
 }
 
-fn checked(globals: &Globals, id: Value) -> Result<ISeqId> {
-    id.try_fixnum()
+/// The body *id* names — compiled, if it was waiting for its method's
+/// first call (`LazyBody`): what an instruction sequence is asked for
+/// (its locals, its events, the bodies inside it) is the body's.
+fn checked(globals: &mut Globals, id: Value) -> Result<ISeqId> {
+    let iseq = id
+        .try_fixnum()
         .and_then(|id| iseq_of_id(globals, id))
-        .ok_or_else(|| MonorubyErr::argumenterr("not an instruction sequence"))
+        .ok_or_else(|| MonorubyErr::argumenterr("not an instruction sequence"))?;
+    let func_id = globals.store[iseq].func_id();
+    crate::bytecodegen::compile_lazy(globals, func_id)?;
+    Ok(iseq)
 }
 
 /// The column of the byte *pos* of *source*.

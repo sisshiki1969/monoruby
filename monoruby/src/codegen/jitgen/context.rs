@@ -1455,6 +1455,10 @@ pub(crate) struct JitContext<'a> {
     /// The locals whose float stores from an inlined block are not
     /// deferred in this compilation — see [`NoDeferral`].
     pub(in crate::codegen) no_deferral: std::rc::Rc<NoDeferral>,
+    /// The methods this compilation resolved a call to whose bodies are
+    /// not compiled yet ([`Self::ready`]). Shared with the walks, which
+    /// resolve call sites too.
+    pub(in crate::codegen) lazy_callees: std::rc::Rc<std::cell::RefCell<Vec<FuncId>>>,
     /// The deferrals this compilation ended inside the call they were
     /// made under, as the owner's iseq and slot
     /// ([`Self::resolve_dyn_var_offsets`], `store_dynvar`). A `RefCell`
@@ -1567,6 +1571,7 @@ impl<'a> JitContext<'a> {
             spec_memo: Default::default(),
             loop_hoist_disabled: Default::default(),
             no_deferral: Default::default(),
+            lazy_callees: Default::default(),
             deferral_cuts: Default::default(),
             specialized_iseqs: HashMap::default(),
             break_boxes: vec![],
@@ -1646,6 +1651,7 @@ impl<'a> JitContext<'a> {
             // A walk must place the floats where the code generation
             // pass will. It finds no cuts: only emitted code has them.
             no_deferral: self.no_deferral.clone(),
+            lazy_callees: self.lazy_callees.clone(),
             deferral_cuts: Default::default(),
             specialized_iseqs: HashMap::default(),
             break_boxes: vec![],

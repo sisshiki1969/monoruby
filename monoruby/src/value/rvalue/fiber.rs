@@ -1,5 +1,9 @@
 use super::*;
 
+mod stack;
+use stack::FiberStack;
+pub(crate) use stack::release_idle as release_idle_fiber_stacks;
+
 #[monoruby_object]
 #[derive(PartialEq, Eq)]
 pub struct Fiber(Value);
@@ -35,7 +39,9 @@ pub enum FiberHandle {
 pub struct FiberInner {
     handle: FiberHandle,
     proc: Option<Proc>,
-    stack: Option<std::ptr::NonNull<u8>>,
+    /// The machine stack, from the first activation until the fiber is
+    /// seen terminated (or is collected, whichever comes first).
+    stack: Option<FiberStack>,
     /// Object id of the `Thread` this fiber belongs to (0 = unchecked:
     /// enumerator-internal fibers). Explicit Fiber API calls from another
     /// thread raise FiberError.
@@ -53,33 +59,6 @@ pub struct FiberInner {
     /// wraps the user's Ruby proc directly, so it has to opt out here
     /// to keep that behaviour.
     svar_isolated: bool,
-}
-
-const FIBER_STACK_SIZE: usize = 1024 * 256;
-
-impl Drop for FiberInner {
-    fn drop(&mut self) {
-        use std::alloc::*;
-        if let Some(stack) = self.stack {
-            let layout = Layout::from_size_align(FIBER_STACK_SIZE, 4096).unwrap();
-            unsafe {
-                // The guard page goes back to the allocator readable *and*
-                // writable. `PROT_WRITE` alone happens to be readable on
-                // the hardware, but qemu-user records the page as
-                // write-only and then refuses it as the buffer of a
-                // `read(2)` (EFAULT) once malloc hands it out again: every
-                // later file read of the process could fail, which showed
-                // as a spurious `LoadError` at startup in the aarch64 runs.
-                libc::mprotect(
-                    stack.as_ptr() as _,
-                    4096,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                );
-                dealloc(stack.as_ptr(), layout);
-            }
-            self.stack = None;
-        }
-    }
 }
 
 impl alloc::GC<RValue> for FiberInner {
@@ -347,7 +326,7 @@ impl Fiber {
             // parameters; what the switch brought is nil then (CRuby's
             // `rb_fiber_start` clears `cont.value`).
             FiberState::Created => {
-                self.prepare_activation(vm, return_to, false);
+                self.prepare_activation(vm, return_to, false)?;
                 let res = self.invoke_fiber_inner(vm, globals, args, None, false);
                 self.receive_switch_back(vm, globals, res)
             }
@@ -531,22 +510,34 @@ impl Fiber {
         }
     }
 
-    fn initialize(&mut self) {
-        use std::alloc::*;
-        let layout = Layout::from_size_align(FIBER_STACK_SIZE, 4096).unwrap();
-        unsafe {
-            let stack_bottom = alloc(layout);
-            libc::mprotect(stack_bottom as _, 4096, libc::PROT_NONE);
-            let stack_top = stack_bottom.add(FIBER_STACK_SIZE);
-            self.stack = Some(std::ptr::NonNull::new(stack_bottom).unwrap());
-            let handle = self.executor_mut();
-            handle.save_rsp(stack_top);
-            handle.set_stack_limit(stack_top);
-            #[cfg(feature = "prof")]
-            {
-                handle.prof_stack = (stack_bottom as usize + 4096, stack_top as usize);
-            }
+    /// Take the stack the fiber is going to run on.
+    fn initialize(&mut self) -> Result<()> {
+        let stack = FiberStack::acquire().map_err(|err| {
+            MonorubyErr::fibererr(format!("can't alloc machine stack to fiber: {err}"))
+        })?;
+        let stack_top = stack.top();
+        #[cfg(feature = "prof")]
+        let prof_stack = (stack.usable_bottom() as usize, stack_top as usize);
+        self.stack = Some(stack);
+        let handle = self.executor_mut();
+        handle.save_rsp(stack_top);
+        handle.set_stack_limit(stack_top);
+        #[cfg(feature = "prof")]
+        {
+            handle.prof_stack = prof_stack;
         }
+        Ok(())
+    }
+
+    /// Give the stack of a terminated fiber back at once, without waiting
+    /// for the fiber to be collected (CRuby's `fiber_stack_release`): the
+    /// body has returned, so nothing runs on it or points into it any
+    /// more. Called on another stack than the fiber's own.
+    #[inline]
+    fn release_stack(&mut self) {
+        debug_assert_eq!(FiberState::Terminated, self.state());
+        debug_assert!(self.executor().try_cfp().is_none());
+        self.stack = None;
     }
 
     /// Pre-switch bookkeeping shared by first activations: allocate the
@@ -557,16 +548,17 @@ impl Fiber {
         vm: &mut Executor,
         return_to: std::ptr::NonNull<Executor>,
         resume_style: bool,
-    ) {
+    ) -> Result<()> {
         assert_eq!(FiberState::Created, self.state());
         let fiber_val = self.0;
-        self.initialize();
+        self.initialize()?;
         if resume_style {
             vm.set_resuming_fiber(std::ptr::NonNull::new(self.executor_ptr()));
         }
         let handle = self.executor_mut();
         handle.set_current_fiber(fiber_val);
         handle.set_return_to(return_to);
+        Ok(())
     }
 
     ///
@@ -582,7 +574,7 @@ impl Fiber {
         arg: &[Value],
     ) -> Result<Value> {
         let vm_ptr = std::ptr::NonNull::new(vm as *mut Executor).unwrap();
-        self.prepare_activation(vm, vm_ptr, true);
+        self.prepare_activation(vm, vm_ptr, true)?;
         let res = self.invoke_fiber_inner(vm, globals, arg, None, true);
         self.receive_switch_back(vm, globals, res)
     }
@@ -600,7 +592,7 @@ impl Fiber {
         self_val: Value,
     ) -> Result<Value> {
         let vm_ptr = std::ptr::NonNull::new(vm as *mut Executor).unwrap();
-        self.prepare_activation(vm, vm_ptr, true);
+        self.prepare_activation(vm, vm_ptr, true)?;
         let res = self.invoke_fiber_inner(vm, globals, arg, Some(self_val), true);
         self.receive_switch_back(vm, globals, res)
     }
@@ -758,6 +750,9 @@ impl Fiber {
         #[cfg(feature = "prof")]
         crate::prof::set_executor(vm);
         vm.set_resuming_fiber(None);
+        if self.stack.is_some() && self.is_terminated() {
+            self.release_stack();
+        }
         {
             let child = self.executor_mut();
             if child.fiber_state() == FiberState::Suspended {

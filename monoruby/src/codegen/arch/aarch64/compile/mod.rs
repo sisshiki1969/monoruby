@@ -33,9 +33,9 @@ fn a64_lreg(r: LReg) -> u32 {
 use monoasm_macro::monoasm_arm64;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
 use crate::bytecode::OPCODE_SUB_POLY;
-use crate::codegen::jitgen::lir::ConstMiss;
+use crate::codegen::jitgen::lir::{ConstMiss, ImmediateIsA};
 use crate::codegen::jitgen::{fdisp, set_fdisp};
-use crate::codegen::A64ColdStub;
+use crate::codegen::{A64ColdStub, A64OuterSideExits};
 
 /// The LFP (x22) and the frame pointer (x29). Inside a frameless body they
 /// stay where the host frame put them, and the body addresses its window
@@ -130,7 +130,23 @@ fn a64_float_cond_for_cmp(kind: CmpKind, brkind: BrKind) -> monoasm::Cond {
 /// the hot run itself. With an 8 KiB trigger the worst case is
 /// 8 KiB (run) + 16 KiB (island of one two-word thunk per instruction)
 /// ≈ 24 KiB, comfortably inside imm14.
+///
+/// An inline body (`AsmInst::InlineCall`) is one instruction of the frame
+/// around it and has no such bound, so while one is laid down the run of
+/// that frame is watched from inside the body, and the body's islands
+/// bind the frame's labels too ([`A64OuterSideExits`]).
 const SIDE_EXIT_DRAIN_THRESHOLD: usize = 8 * 1024;
+
+impl A64OuterSideExits {
+    /// Whether the run since the frame's last island has reached the
+    /// length at which the frame itself would lay one (*now*: the
+    /// current code position), with references still waiting for it.
+    fn is_due(&self, now: usize) -> bool {
+        !self.thunked
+            && !self.entries.is_empty()
+            && now - self.watermark > SIDE_EXIT_DRAIN_THRESHOLD
+    }
+}
 
 /// How far the hot path may run past an out-of-line slow path's
 /// conditional branch (`b.cond` / `cbnz`, imm19: ±1 MiB) before the
@@ -152,6 +168,7 @@ impl Codegen {
         if frame.pending_side_exits.is_empty()
             && self.pending_redo_trampolines.is_empty()
             && self.pending_cold_stubs.is_empty()
+            && !self.a64_outer_side_exits_due()
         {
             frame.side_exit_watermark = self.jit.get_current();
             return;
@@ -171,6 +188,10 @@ impl Codegen {
         // re-thunks its own remainder whenever the run since the watermark
         // grows past the threshold — same trick as the mid-block pass, one
         // extra taken `b` per crossing, cold path only.
+        // An inline body's island keeps the frames around the body in reach
+        // as well (`A64OuterSideExits`): here, and between the handlers
+        // and stubs below, each of which leaves unconditionally.
+        self.a64_thunk_outer_side_exits();
         let mut pending: Vec<Option<LInst>> = std::mem::take(&mut frame.pending_side_exits)
             .into_iter()
             .map(Some)
@@ -186,6 +207,7 @@ impl Codegen {
         let mut oldest_fresh = stubs.iter().filter_map(|stub| stub.referenced_at).min();
         for i in 0..pending.len() {
             self.a64_cold_range_check(&mut stubs, 0, &mut oldest_fresh);
+            self.a64_thunk_outer_side_exits();
             if self.jit.get_current() - frame.side_exit_watermark > SIDE_EXIT_DRAIN_THRESHOLD {
                 // The island is outgrowing the range invariant; re-thunk the
                 // *referenced* remainder (same selection as the mid-stream
@@ -217,6 +239,7 @@ impl Codegen {
         // the frame displacement of the code that branches to it.
         for i in 0..stubs.len() {
             self.a64_cold_range_check(&mut stubs, i, &mut oldest_fresh);
+            self.a64_thunk_outer_side_exits();
             let entry = stubs[i].entry.clone();
             self.jit.bind_label(entry);
             let saved = set_fdisp(stubs[i].fdisp);
@@ -469,6 +492,90 @@ impl Codegen {
         }
     }
 
+    /// Whether a frame around the inline body being emitted has
+    /// references that this body is carrying out of the `TBZ` / `TBNZ`
+    /// reach ([`A64OuterSideExits`]): the next island has to bind their
+    /// labels.
+    fn a64_outer_side_exits_due(&self) -> bool {
+        let now = self.jit.get_current();
+        self.outer_side_exits.iter().any(|outer| outer.is_due(now))
+    }
+
+    /// Inside an island of an inline body (where nothing falls through):
+    /// bind the handler labels of the frames around the body whose
+    /// references are due to `b successor` thunks, as
+    /// [`Self::a64_thunk_side_exits`] does for the frame's own. Once per
+    /// frame and body: no reference to a successor is made before the
+    /// body is over, when the frame takes the successors back (`gen_asm`).
+    fn a64_thunk_outer_side_exits(&mut self) {
+        if !self.a64_outer_side_exits_due() {
+            return;
+        }
+        let now = self.jit.get_current();
+        let mut levels = std::mem::take(&mut self.outer_side_exits);
+        for outer in levels.iter_mut().filter(|outer| outer.is_due(now)) {
+            for (_, entry) in outer.entries.iter_mut() {
+                let succ = self.jit.label();
+                self.jit.bind_label(std::mem::replace(entry, succ.clone()));
+                monoasm_arm64!(&mut self.jit, b succ;);
+            }
+            outer.thunked = true;
+        }
+        self.outer_side_exits = levels;
+    }
+
+    /// Lower an `AsmInst::InlineCall` of *frame*: the same as any other
+    /// instruction, but the handler labels *frame* has referenced are
+    /// handed to the islands of the body for its length
+    /// ([`A64OuterSideExits`]), and taken back afterwards.
+    fn a64_compile_inline_call(
+        &mut self,
+        store: &Store,
+        frame: &mut AsmInfo,
+        labels: &mut SideExitLabels,
+        links: &[(usize, usize)],
+        inst: AsmInst,
+        class_version: DestLabel,
+    ) {
+        frame.touched_side_exits.extend(labels.take_touched());
+        let entries = frame
+            .touched_side_exits
+            .iter()
+            .map(|&idx| {
+                let LInst::SideExit { entry, .. } = &frame.pending_side_exits[idx] else {
+                    unreachable!("pending_side_exits holds only LInst::SideExit");
+                };
+                (idx, entry.clone())
+            })
+            .collect();
+        self.outer_side_exits.push(A64OuterSideExits {
+            watermark: frame.side_exit_watermark,
+            entries,
+            thunked: false,
+        });
+        self.compile_asmir(store, frame, labels, inst, class_version);
+        let outer = self.outer_side_exits.pop().unwrap();
+        if !outer.thunked {
+            return;
+        }
+        // Every reference made before the call is resolved: the handlers
+        // go on under the successors, and the run starts again here.
+        for (idx, succ) in outer.entries {
+            let LInst::SideExit { entry, .. } = &mut frame.pending_side_exits[idx] else {
+                unreachable!();
+            };
+            *entry = succ;
+        }
+        frame.touched_side_exits.clear();
+        for (pending_idx, label_idx) in links {
+            let LInst::SideExit { entry, .. } = &frame.pending_side_exits[*pending_idx] else {
+                unreachable!();
+            };
+            labels.set(*label_idx, entry.clone());
+        }
+        frame.side_exit_watermark = self.jit.get_current();
+    }
+
     /// Range-extension thunks (mid-block): when the hot run since the last
     /// island approaches the `TBZ`/`TBNZ` imm14 reach, bind every pending
     /// handler label *here* to a one-instruction `b successor` thunk and
@@ -487,12 +594,15 @@ impl Codegen {
     ) {
         self.a64_thunk_cold_stubs();
         frame.touched_side_exits.extend(labels.take_touched());
-        if frame.touched_side_exits.is_empty() {
+        if frame.touched_side_exits.is_empty() && !self.a64_outer_side_exits_due() {
             frame.side_exit_watermark = self.jit.get_current();
             return;
         }
         let skip = self.jit.label();
         monoasm_arm64!(&mut self.jit, b skip;);
+        // In an inline body: the frames around it first, their references
+        // being the older ones.
+        self.a64_thunk_outer_side_exits();
         // Bind only the labels actually referenced since their last thunk:
         // a handler-heavy frame accumulates tens of thousands of pending
         // handlers, and binding them all made the island itself outgrow the
@@ -833,12 +943,27 @@ impl Codegen {
         for inst in ir.inst {
             #[cfg(feature = "emit-asm")]
             self.record_asmir(store, frame.iseq_id, &inst);
-            self.compile_asmir(store, frame, &labels, inst, class_version.clone());
+            if matches!(inst, AsmInst::InlineCall { .. }) {
+                let class_version = class_version.clone();
+                self.a64_compile_inline_call(
+                    store,
+                    frame,
+                    &mut labels,
+                    &links,
+                    inst,
+                    class_version,
+                );
+            } else {
+                self.compile_asmir(store, frame, &labels, inst, class_version.clone());
+            }
             // Range-extension check, per instruction: a single block can be
             // arbitrarily large (optcarrot `--opt` generates multi-thousand-
             // instruction bodies), so the hot-run length is watched inside
-            // the block, not just between blocks.
-            if self.jit.get_current() - frame.side_exit_watermark > SIDE_EXIT_DRAIN_THRESHOLD {
+            // the block, not just between blocks. In an inline body the
+            // run of the frames around it counts too.
+            if self.jit.get_current() - frame.side_exit_watermark > SIDE_EXIT_DRAIN_THRESHOLD
+                || self.a64_outer_side_exits_due()
+            {
                 self.a64_thunk_side_exits(frame, &mut labels, &links);
             }
         }
@@ -2356,73 +2481,148 @@ impl Codegen {
                 self.jit.bind_label(exit);
             }
             // Inline `Module#===`: see `AsmInst::KindOfConst` and the x86
-            // `kind_of_const`. x9 = class id / scratch, x10 = target class
-            // id, x11 = class object pointer during the walk.
-            LInst::KindOfConst { reg, class } => {
+            // `kind_of_const`, whose layout this follows. The answer is
+            // the Z flag at `exit` (set: it is one). x9 = class id /
+            // scratch, x10 = target class id, x11 = display or class
+            // object pointer.
+            LInst::KindOfConst {
+                reg,
+                class,
+                imm,
+                depth,
+                flags,
+            } => {
                 let r = reg.a64().0;
                 let rax = GP::Rax.a64().0;
                 assert!(r != rax && r != 9 && r != 10 && r != 11);
                 let heap = self.jit.label();
-                let have = self.jit.label();
-                let walk = self.jit.label();
                 let hit = self.jit.label();
                 let miss = self.jit.label();
                 let exit = self.jit.label();
                 monoasm_arm64!(&mut self.jit,
                     mov x9, (0b111);
                     and x9, x(r), x9;
-                    cbz x9, heap;                          // heap object
-                    mov x9, (INTEGER_CLASS.u32() as u64);
-                    tbnz x(r), #(0), have;                 // fixnum
-                    mov x9, (FLOAT_CLASS.u32() as u64);
-                    tbnz x(r), #(1), have;                 // flonum
-                    mov x9, (0xff);
-                    and x9, x(r), x9;
-                    cmp x9, #(TAG_SYMBOL as u32);
-                    mov x9, (SYMBOL_CLASS.u32() as u64);
                 );
-                self.jit.bcond_label(monoasm::Cond::Eq, &have);
+                if imm.uniform_from(0) == Some(false) {
+                    // An immediate: not zero, so the flags say "is not".
+                    monoasm_arm64!(&mut self.jit,
+                        cmp x9, #(0);
+                    );
+                    self.jit.bcond_label(monoasm::Cond::Ne, &exit);
+                } else {
+                    monoasm_arm64!(&mut self.jit,
+                        cbz x9, heap;                      // heap object
+                    );
+                    for i in 0..ImmediateIsA::CLASSES.len() {
+                        if let Some(answer) = imm.uniform_from(i) {
+                            let dest = if answer { &hit } else { &miss };
+                            monoasm_arm64!(&mut self.jit, b dest; );
+                            break;
+                        }
+                        let dest = if imm.get(i) { &hit } else { &miss };
+                        match i {
+                            0 => monoasm_arm64!(&mut self.jit,
+                                tbnz x(r), #(0), dest;     // fixnum
+                            ),
+                            1 => monoasm_arm64!(&mut self.jit,
+                                tbnz x(r), #(1), dest;     // flonum
+                            ),
+                            2 => {
+                                monoasm_arm64!(&mut self.jit,
+                                    mov x9, (0xff);
+                                    and x9, x(r), x9;
+                                    cmp x9, #(TAG_SYMBOL as u32);
+                                );
+                                self.jit.bcond_label(monoasm::Cond::Eq, dest);
+                            }
+                            3 => {
+                                monoasm_arm64!(&mut self.jit,
+                                    cmp x(r), #(NIL_VALUE as u32);
+                                );
+                                self.jit.bcond_label(monoasm::Cond::Eq, dest);
+                            }
+                            4 => {
+                                monoasm_arm64!(&mut self.jit,
+                                    cmp x(r), #(TRUE_VALUE as u32);
+                                );
+                                self.jit.bcond_label(monoasm::Cond::Eq, dest);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    // x20 is `&Globals`: never zero.
+                    monoasm_arm64!(&mut self.jit,
+                    hit:
+                        cmp x9, x9;
+                        b exit;
+                    miss:
+                        cmp x20, #(0);
+                        b exit;
+                    );
+                }
                 monoasm_arm64!(&mut self.jit,
-                    cmp x(r), #(NIL_VALUE as u32);
-                    mov x9, (NIL_CLASS.u32() as u64);
-                );
-                self.jit.bcond_label(monoasm::Cond::Eq, &have);
-                monoasm_arm64!(&mut self.jit,
-                    cmp x(r), #(TRUE_VALUE as u32);
-                    mov x9, (TRUE_CLASS.u32() as u64);
-                );
-                self.jit.bcond_label(monoasm::Cond::Eq, &have);
-                monoasm_arm64!(&mut self.jit,
-                    mov x9, (FALSE_CLASS.u32() as u64);
-                    b have;
                 heap:
                     ldr w9, [x(r), #(RVALUE_OFFSET_CLASS as u32)];  // class id
-                have:
                     mov x10, (class.u32() as u64);
-                    cmp x9, x10;
                 );
-                self.jit.bcond_label(monoasm::Cond::Eq, &hit);
+                match depth {
+                    Some(depth) => {
+                        monoasm_arm64!(&mut self.jit,
+                            mov x11, (GLOBALS_CLASS_DISPLAYS as u64);
+                            add x11, x20, x11;             // x20 = &Globals
+                            ldr x11, [x11];                // displays table data ptr
+                            ldr x11, [x11, x9, lsl #3];    // the class's display
+                            ldr w9, [x11];                 // its length
+                            cmp x9, #(depth + 1);
+                        );
+                        // Too short: lower, so the flags say "is not".
+                        self.jit.bcond_label(monoasm::Cond::Lo, &exit);
+                        monoasm_arm64!(&mut self.jit,
+                            ldr w9, [x11, #(CLASS_DISPLAY_IDS as u32 + 4 * depth)];
+                            cmp x9, x10;
+                        );
+                    }
+                    None => {
+                        let walk = self.jit.label();
+                        let root = self.jit.label();
+                        monoasm_arm64!(&mut self.jit,
+                            cmp x9, x10;
+                        );
+                        self.jit.bcond_label(monoasm::Cond::Eq, &exit);
+                        monoasm_arm64!(&mut self.jit,
+                            mov x11, (GLOBALS_CLASS_OBJECTS as u64);
+                            add x11, x20, x11;             // x20 = &Globals
+                            ldr x11, [x11];                // objects table data ptr
+                            ldr x11, [x11, x9, lsl #3];    // class object (or 0)
+                        walk:
+                            cbz x11, root;
+                            ldr x11, [x11, #(MODULE_OFFSET_SUPERCLASS as u32)];
+                            cbz x11, root;
+                            ldr w9, [x11, #(MODULE_OFFSET_CLASS_ID as u32)];
+                            cmp x9, x10;
+                        );
+                        self.jit.bcond_label(monoasm::Cond::Ne, &walk);
+                        monoasm_arm64!(&mut self.jit,
+                            b exit;
+                        root:
+                            cmp x20, #(0);
+                        );
+                    }
+                }
                 monoasm_arm64!(&mut self.jit,
-                    mov x11, (GLOBALS_CLASS_OBJECTS as u64);
-                    add x11, x20, x11;                 // x20 = &Globals
-                    ldr x11, [x11];                    // objects table data ptr
-                    ldr x11, [x11, x9, lsl #3];        // class object (or 0)
-                walk:
-                    cbz x11, miss;
-                    ldr x11, [x11, #(MODULE_OFFSET_SUPERCLASS as u32)];
-                    cbz x11, miss;
-                    ldr w9, [x11, #(MODULE_OFFSET_CLASS_ID as u32)];
-                    cmp x9, x10;
-                );
-                self.jit.bcond_label(monoasm::Cond::Ne, &walk);
-                monoasm_arm64!(&mut self.jit,
-                hit:
-                    mov x(rax), (TRUE_VALUE);
-                    b exit;
-                miss:
-                    mov x(rax), (FALSE_VALUE);
                 exit:
                 );
+                if !flags {
+                    let done = self.jit.label();
+                    monoasm_arm64!(&mut self.jit,
+                        mov x(rax), (FALSE_VALUE);
+                    );
+                    self.jit.bcond_label(monoasm::Cond::Ne, &done);
+                    monoasm_arm64!(&mut self.jit,
+                        mov x(rax), (TRUE_VALUE);
+                    done:
+                    );
+                }
             }
             LInst::GuardFrozen { deopt } => {
                 let rdi = GP::Rdi.a64().0;
@@ -2651,6 +2851,49 @@ impl Codegen {
                     orr x10, x10, x9;
                     ror x10, x10, #(3);       // rotate_right 3
                     fmov d(p), x10;
+                    b exit;
+                    heap:
+                );
+                self.a64_guard_rvalue(r, FLOAT_CLASS, &deopt);
+                monoasm_arm64!(&mut self.jit,
+                    ldr d(p), [x(r), #(RVALUE_OFFSET_KIND as u32)];
+                    exit:
+                );
+                self.a64_fpr_commit(dst, 0, base);
+            }
+            LInst::NumericToFpr {
+                src,
+                dst,
+                deopt,
+                base,
+            } => {
+                // As `FloatToFpr`, a fixnum converted instead of leaving.
+                let p = self.a64_fpr_wtmp(dst, 0, base);
+                let r = src.a64().0;
+                let fixnum = self.jit.label();
+                let heap = self.jit.label();
+                let exit = self.jit.label();
+                monoasm_arm64!(&mut self.jit,
+                    tbnz x(r), #(0), fixnum;
+                    tbz x(r), #(1), heap;     // not flonum -> heap Float
+                    // flonum: handle 0.0, else decode.
+                    fmov d(p), xzr;
+                    mov x9, (FLOAT_ZERO);
+                    cmp x(r), x9;
+                );
+                self.jit.bcond_label(monoasm::Cond::Eq, &exit);
+                monoasm_arm64!(&mut self.jit,
+                    asr x9, x(r), #(63);      // sign: all-1s / all-0s
+                    add x9, x9, #(2);         // 2 - signbit  (1 or 2)
+                    lsr x10, x(r), #(2);
+                    lsl x10, x10, #(2);       // reg & ~3
+                    orr x10, x10, x9;
+                    ror x10, x10, #(3);       // rotate_right 3
+                    fmov d(p), x10;
+                    b exit;
+                    fixnum:
+                    asr x9, x(r), #(1);       // untag: value >> 1
+                    scvtf d(p), x9;
                     b exit;
                     heap:
                 );

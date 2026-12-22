@@ -342,6 +342,9 @@ fn class_initialize(
         globals.store.object_class()
     };
     self_module.set_superclass(Some(superclass));
+    // The class joins its superclass's chain only now, and so does every
+    // class made from it while it had none.
+    globals.store.refresh_all_displays();
     Ok(lfp.self_val())
 }
 

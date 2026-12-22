@@ -150,9 +150,27 @@ impl Codegen {
         // Stack check only — the block body's entry poll (`vm_init` / JIT
         // `InitMethod`) fires on every yield, so no call-site poll is needed.
         self.vm_check_stack();
+        // A Proc or the block literal of a caller is resolved in machine
+        // code (`yield_block`); the helper is for the rest, and for the
+        // errors.
+        let yield_block = self.yield_block.clone();
+        let slow = self.jit.label();
+        let resolved = self.jit.label();
+        monoasm! { &mut self.jit,
+            call yield_block;
+            testq rax, rax;
+            jz   slow;
+        resolved:
+        }
+        self.jit.select_page(1);
+        self.jit.bind_label(slow);
         self.get_proc_data();
-        // rax: outer, rdx: FuncId
         self.vm_handle_error_no_reload();
+        monoasm! { &mut self.jit,
+            jmp  resolved;
+        }
+        self.jit.select_page(0);
+        // rax: outer, rdx: FuncId
         // `&:sym` answers no FuncId, the symbol's frame in rax: the named
         // method is called straight from this frame, with no block frame
         // between (`yield_symbol_proc`).

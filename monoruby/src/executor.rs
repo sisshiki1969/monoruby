@@ -1669,12 +1669,22 @@ pub enum RecompileReason {
     /// interpreter, whose `send` learns the name, and the recompile gives
     /// it an arm. Budgeted per unit like `BecamePolymorphic`.
     SendNameMiss = 12,
+    /// A `+ - * /` site compiled for one pair of fixnum / Float operands
+    /// with a Float in it, or for every such pair but two fixnums, met a
+    /// pair it has no code for. That pair may be two fixnums, which the
+    /// interpreter answers on its fast path without marking the site
+    /// polymorphic, so the exit stamps the site itself
+    /// (`OPCODE_SUB_NUMERIC`). The recompile reads the pairs off the
+    /// inline cache and the PMC and unboxes either kind
+    /// (`JitContext::numeric_dispatch`). One-shot per site: the exits of
+    /// a stamped site are the budgeted `BecamePolymorphic` ones.
+    NumericMix = 13,
     /// A frameless method folded `blk.call` on its `&block` parameter
     /// into a `yield` to the call site's block, and `Proc#call` has been
     /// redefined since (`AsmInst::GuardProcCall`). The mark that says so
     /// is never taken back (`Store::proc_call_redefined`), so the
     /// recompile compiles the call and the site cannot ask again.
-    ProcCallRedefined = 13,
+    ProcCallRedefined = 14,
 }
 
 impl RecompileReason {
@@ -1684,6 +1694,7 @@ impl RecompileReason {
         match self {
             Self::IntegerOverflow => Some(crate::bytecode::OPCODE_SUB_OVERFLOW),
             Self::ImpureHelper => Some(crate::bytecode::OPCODE_SUB_IMPURE),
+            Self::NumericMix => Some(crate::bytecode::OPCODE_SUB_NUMERIC),
             _ => None,
         }
     }

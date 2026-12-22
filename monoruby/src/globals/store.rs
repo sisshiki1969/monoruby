@@ -220,6 +220,9 @@ pub struct Store {
     /// compilation, before the compiled code runs. The `bool` marks
     /// verbose-level warnings, printed only when `$VERBOSE` is `true`.
     pub(crate) compile_warnings: Vec<(String, bool)>,
+    /// Which `def`s are compiled on their method's first call
+    /// ([`LazyBody`], [`LazyScope`]).
+    pub(crate) lazy_scope: LazyScope,
     /// Intern pool for frozen string literals emitted under a
     /// `# frozen_string_literal: true` file. Keyed by `(bytes, encoding)`
     /// so literals with identical content share one shared, frozen object
@@ -553,6 +556,7 @@ impl Store {
             method_cache: RefCell::new(GlobalMethodCache::default()),
             megamorphic_sites: RefCell::new(HashMap::default()),
             compile_warnings: vec![],
+            lazy_scope: LazyScope::from_env(),
             frozen_str_pool: HashMap::default(),
             refinements: RefinementTable::new(),
             main_script_fid: None,
@@ -1281,7 +1285,7 @@ impl Store {
 /// bootstrap tree — the core methods monoruby implements in Ruby but
 /// CRuby implements in C. Their frames stand in for C frames
 /// (see `Meta::set_internal_builtin`).
-fn is_internal_source(source: &SourceInfoRef) -> bool {
+pub(crate) fn is_internal_source(source: &SourceInfoRef) -> bool {
     is_builtins_path(&source.path)
 }
 
@@ -1478,6 +1482,40 @@ impl Store {
         }
         self.functions.info.push(info);
         Ok((func_id, compile_info))
+    }
+
+    ///
+    /// Define a method from its parameters alone, to be compiled on its
+    /// first call — see [`LazyBody`]. *compile_info* is the parameters
+    /// over an empty body.
+    ///
+    pub(crate) fn new_lazy_method(
+        &mut self,
+        name: Option<IdentId>,
+        compile_info: CompileInfo,
+        loc: Loc,
+        sourceinfo: SourceInfoRef,
+        lazy: LazyBody,
+    ) -> Result<FuncId> {
+        let (func_id, compile_info) =
+            self.new_iseq_method(name, compile_info, loc, sourceinfo, false)?;
+        // What a caller binds before the method is entered: `self` and
+        // the parameter slots. The frame reservation callers make around
+        // the argument binder (`FuncData::ofs`) is derived from it; the
+        // compile sets the real register count.
+        let header_regs = 1 + compile_info.params.total_args();
+        self[func_id].set_header_reg_num(u16::try_from(header_regs).unwrap());
+        let iseq = self[func_id].as_iseq();
+        self[iseq].lazy = Some(std::rc::Rc::new(lazy));
+        Ok(func_id)
+    }
+
+    /// Whether *func_id* is a method whose body is not compiled yet — see
+    /// [`LazyBody`].
+    pub(crate) fn is_lazy(&self, func_id: FuncId) -> bool {
+        self[func_id]
+            .is_iseq()
+            .is_some_and(|iseq| self[iseq].is_lazy())
     }
 
     pub(crate) fn new_block(
@@ -2188,6 +2226,27 @@ impl Store {
     }
 }
 
+/// The deepest class `AsmInst::KindOfConst` tests through the class
+/// displays (its depth is an immediate of the compare and a load offset);
+/// a deeper one keeps the superclass walk.
+const CLASS_DISPLAY_MAX_DEPTH: usize = 500;
+
+/// A class's display for machine code: `[len, c_0, .., c_{len-1}]`, see
+/// `ClassInfoTable::displays`.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(in crate::globals) struct ClassDisplayPtr(*const u32);
+
+impl ClassDisplayPtr {
+    const EMPTY: Self = Self(&0u32 as *const u32);
+}
+
+/// Whether *module* is an entry of the class displays: a class, not a
+/// module, an ICLASS or a singleton(-like) class.
+fn is_display_class(module: Module) -> bool {
+    !module.is_module() && !module.is_iclass() && !module.is_singleton_like()
+}
+
 pub struct ClassInfoTable {
     table: Vec<ClassInfo>,
     /// `ClassInfo::object` mirrored into a flat, machine-code-readable
@@ -2197,6 +2256,23 @@ pub struct ClassInfoTable {
     /// superclass chain from here through `GLOBALS_CLASS_OBJECTS`. Kept in
     /// step by `set_object` and the growth paths below.
     pub(in crate::globals) objects: MonoVec<Option<Module>>,
+    /// The *class display* of each class, for machine code: `displays[id]`
+    /// points at `[len, c_0, .., c_{len-1}]` (`u32`s), the ids of the real
+    /// classes on *id*'s superclass chain, root first — `[4, BasicObject,
+    /// Object, Numeric, Integer]` for Integer. Included modules and
+    /// singleton classes are not in it (a singleton class has the display
+    /// of the class it specializes), and a class's own depth never
+    /// changes, so "is an instance of class *id* a `K`", for a real class
+    /// `K` at depth *d*, is `len > d && c_d == K`: the one compare
+    /// `AsmInst::KindOfConst` makes of it, where the superclass walk reads
+    /// every link up to the root on a miss (CRuby's
+    /// `class_search_class_ancestor`). Never null: a class id without a
+    /// class object has the empty display. Kept in step by `set_object`
+    /// and `refresh_display`.
+    pub(in crate::globals) displays: MonoVec<ClassDisplayPtr>,
+    /// What `displays` points into; a singleton class shares the display
+    /// of its class.
+    display_store: Vec<Option<std::rc::Rc<[u32]>>>,
     /// The functions monoruby itself defines — natives and the
     /// `builtins/*.rb` bootstrap bodies — as they are installed as
     /// methods; `is_internal_helper` finds its own helpers among them.
@@ -2278,12 +2354,16 @@ impl std::ops::IndexMut<ClassId> for ClassInfoTable {
 impl ClassInfoTable {
     fn new() -> Self {
         let mut objects = MonoVec::with_capacity(256);
+        let mut displays = MonoVec::with_capacity(256);
         for _ in 0..100 {
             objects.push(None);
+            displays.push(ClassDisplayPtr::EMPTY);
         }
         Self {
             table: vec![ClassInfo::new(); 100],
             objects,
+            displays,
+            display_store: vec![None; 100],
             builtin_funcs: HashSet::default(),
             original_builtins: HashMap::default(),
             original_builtins_armed: false,
@@ -2351,6 +2431,88 @@ impl ClassInfoTable {
     pub(in crate::globals) fn set_object(&mut self, id: ClassId, obj: Module) {
         self.table[id.u32() as usize].object = Some(obj);
         self.objects[id.u32() as usize] = Some(obj);
+        self.refresh_display(id);
+    }
+
+    /// Rebuild the class display of *id* (see `displays`): the display of
+    /// the nearest class above it on its superclass chain, with *id*
+    /// itself added when it is an entry. A class that is not — a
+    /// singleton class, above all — shares that display as it is: no
+    /// allocation for `def obj.m` or `extend`.
+    ///
+    /// Called when the class object is attached, which is when a class
+    /// gets its superclass; the two places that give a class a superclass
+    /// later (`Object` at start-up and `Class#initialize` on an allocated
+    /// class) rebuild them all. `include` / `prepend` only put ICLASSes on
+    /// the chain, which the display leaves out.
+    pub(crate) fn refresh_display(&mut self, id: ClassId) {
+        let i = id.u32() as usize;
+        let display = self.table[i].object.and_then(|module| {
+            let mut cur = module.superclass();
+            while let Some(m) = cur
+                && !is_display_class(m)
+            {
+                cur = m.superclass();
+            }
+            let above = cur.and_then(|m| self.display_store[m.id().u32() as usize].clone());
+            if !is_display_class(module) {
+                return above;
+            }
+            let above = above.as_deref().map_or(&[][..], |d| &d[1..]);
+            // Length first, then the classes from the root down.
+            let display: std::rc::Rc<[u32]> = std::iter::once(above.len() as u32 + 1)
+                .chain(above.iter().copied())
+                .chain(std::iter::once(id.u32()))
+                .collect();
+            Some(display)
+        });
+        self.displays[i] = display
+            .as_ref()
+            .map_or(ClassDisplayPtr::EMPTY, |d| ClassDisplayPtr(d.as_ptr()));
+        self.display_store[i] = display;
+    }
+
+    /// [`refresh_display`](Self::refresh_display) for every class: a
+    /// class that may already have subclasses was given its superclass.
+    /// In the order the classes were made, which puts a class before the
+    /// classes made from it.
+    pub(crate) fn refresh_all_displays(&mut self) {
+        for i in 0..self.table.len() {
+            if self.table[i].object.is_some() {
+                self.refresh_display(ClassId::new(i as u32));
+            }
+        }
+    }
+
+    fn display(&self, id: ClassId) -> &[u32] {
+        match &self.display_store[id.u32() as usize] {
+            Some(display) => &display[1..],
+            None => &[],
+        }
+    }
+
+    /// The depth of *target* in the class displays, when `is_a?(target)`
+    /// can be answered from them: *target* is a real class (not a module,
+    /// not a singleton class) whose chain reaches `BasicObject`, so its
+    /// depth is final and the display of every class below it holds it
+    /// there. (A class made by `Class.allocate` has no superclass until
+    /// its `initialize` runs, and so no final depth.)
+    pub(crate) fn display_depth(&self, target: ClassId) -> Option<u32> {
+        if !is_display_class(self[target].object?) {
+            return None;
+        }
+        let display = self.display(target);
+        let depth = display.len().checked_sub(1)?;
+        (display[0] == BASIC_OBJECT_CLASS.u32()
+            && display[depth] == target.u32()
+            && depth <= CLASS_DISPLAY_MAX_DEPTH)
+            .then_some(depth as u32)
+    }
+
+    /// What the machine code reads: is an instance of *class* a *target*,
+    /// a class at *depth* (`display_depth`)?
+    pub(crate) fn display_is_a(&self, class: ClassId, target: ClassId, depth: u32) -> bool {
+        self.display(class).get(depth as usize) == Some(&target.u32())
     }
 
     /// Number of slots in the class table, including the unused
@@ -2365,6 +2527,8 @@ impl ClassInfoTable {
         let id = self.table.len();
         self.table.push(ClassInfo::new());
         self.objects.push(None);
+        self.displays.push(ClassDisplayPtr::EMPTY);
+        self.display_store.push(None);
         ClassId::new(id as u32)
     }
 
@@ -2373,12 +2537,16 @@ impl ClassInfoTable {
         let info = self[original_class].copy();
         self.objects.push(info.object);
         self.table.push(info);
+        self.displays.push(ClassDisplayPtr::EMPTY);
+        self.display_store.push(None);
         ClassId::new(id as u32)
     }
 
     fn def_builtin_class(&mut self, class: ClassId) {
         self[class] = ClassInfo::new();
         self.objects[class.u32() as usize] = None;
+        self.displays[class.u32() as usize] = ClassDisplayPtr::EMPTY;
+        self.display_store[class.u32() as usize] = None;
     }
 
     pub(crate) fn search_method_by_class_id(

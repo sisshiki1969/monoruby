@@ -459,6 +459,15 @@ impl Codegen {
                     base: frame.base_stack_offset,
                 });
             }
+            AsmInst::NumericToFpr(reg, x, deopt) => {
+                let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(reg));
+                self.encode_linst(LInst::NumericToFpr {
+                    src: reg,
+                    dst: x,
+                    deopt,
+                    base: frame.base_stack_offset,
+                });
+            }
             AsmInst::FprToStack(x, slot) => self.encode_linst(LInst::FprToStack {
                 src: x,
                 slot,
@@ -953,8 +962,20 @@ impl Codegen {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(reg));
                 self.encode_linst(LInst::GuardArrayTy { reg, deopt });
             }
-            AsmInst::KindOfConst { reg, class } => {
-                self.encode_linst(LInst::KindOfConst { reg, class });
+            AsmInst::KindOfConst {
+                reg,
+                class,
+                imm,
+                depth,
+                flags,
+            } => {
+                self.encode_linst(LInst::KindOfConst {
+                    reg,
+                    class,
+                    imm,
+                    depth,
+                    flags,
+                });
             }
             AsmInst::ClassInToBool(reg, classes) => {
                 self.encode_linst(LInst::ClassInToBool { reg, classes });
@@ -1535,11 +1556,12 @@ impl Codegen {
             AsmInst::Yield {
                 callid,
                 simple,
+                proc,
                 error,
                 evict,
             } => {
                 let error = labels[error].clone();
-                self.emit_yield(callid, simple, &error, evict);
+                self.emit_yield(callid, simple, proc, &error, evict);
             }
             // Generic send (target resolved at runtime): the admission test
             // deopts before anything is reserved; the send itself records its
