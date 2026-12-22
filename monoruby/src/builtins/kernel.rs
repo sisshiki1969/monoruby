@@ -1429,24 +1429,16 @@ fn format(
     }
     let fmt_val = args[0];
     let arguments = &args[1..];
-    // Negotiate the result encoding across the format String and every
-    // String argument (matching String#%): the compatible union wins (so
-    // the format's encoding is preserved, or widened to an argument's),
-    // and two ASCII-incompatible non-ASCII encodings raise
-    // Encoding::CompatibilityError.
+    // The result starts in the format String's encoding and takes on
+    // that of the Strings formatted into it (as `String#%`).
     if let Some(fmt_inner) = fmt_val.is_rstring_inner() {
-        let ctx = crate::executor::format::negotiate_format(&globals.store, fmt_inner, arguments)?;
-        let fmt = ctx.view_owned(fmt_inner)?;
-        let result = vm.format_by_args(globals, &fmt, arguments, ctx)?;
-        Ok(ctx.finish(&result))
+        vm.sprintf(globals, fmt_inner, arguments)
     } else {
         // A non-String format (an object with `to_str`) has no encoding
         // of its own; format its conversion as plain UTF-8.
         let fmt = fmt_val.coerce_to_str(vm, globals)?;
         let inner = RStringInner::from_encoding_scanned(fmt.as_bytes(), Encoding::UTF8);
-        let ctx = crate::executor::format::negotiate_format(&globals.store, &inner, arguments)?;
-        let result = vm.format_by_args(globals, &fmt, arguments, ctx)?;
-        Ok(ctx.finish(&result))
+        vm.sprintf(globals, &inner, arguments)
     }
 }
 
