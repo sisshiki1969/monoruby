@@ -339,6 +339,7 @@ mod time_interval;
 mod time_timezone;
 mod to_c_enum_size_integer_complex_pow_stdout_lazy;
 mod to_hash_conversion;
+mod tr_delete_squeeze_error_order;
 mod tr_wide_replacement;
 mod tracepoint;
 mod type_error_names;
