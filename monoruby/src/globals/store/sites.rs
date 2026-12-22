@@ -103,6 +103,7 @@ impl Store {
             yield_scalar: None,
             no_expand: false,
             newarray_recv: false,
+            block_form: None,
             symbol_twins: Vec::new(),
             send_profile: false,
             send_twins: Vec::new(),
@@ -145,6 +146,42 @@ impl Store {
             true,
             false,
         )
+    }
+
+    ///
+    /// Give *callid* its block-form twin when it is a site one could
+    /// apply to: `recv.max { .. }` — a literal block, no argument — with
+    /// a name some builtin has a block form under
+    /// ([`Store::block_form_name`]). See [`CallSiteInfo::block_form`].
+    ///
+    pub(crate) fn open_block_form(&mut self, callid: CallSiteId) {
+        let cs = &self[callid];
+        if cs.block_fid.is_none() || cs.pos_num != 0 || !cs.is_simple() || cs.forwarding {
+            return;
+        }
+        let Some(form) = cs.name.and_then(|name| self.block_form_name(name)) else {
+            return;
+        };
+        let cs = &self[callid];
+        let twin = self.new_callsite(
+            Some(form),
+            cs.bc_pos,
+            0,
+            SlotId(0),
+            indexmap::IndexMap::default(),
+            vec![],
+            vec![],
+            vec![],
+            cs.block_fid,
+            None,
+            cs.args,
+            cs.recv,
+            cs.dst,
+            false,
+            true,
+            false,
+        );
+        self.callsite_info[callid.0 as usize].block_form = Some(twin);
     }
 
     /// Open a `send(name, ..)` site whose name is not a literal for
@@ -795,6 +832,17 @@ pub struct CallSiteInfo {
     /// The builtin (`array::newarray_send`) and the JIT's elided form
     /// (`runtime::opt_newarray_min`) read the flag.
     pub(crate) newarray_recv: bool,
+    /// For `recv.max { .. }` — a literal block and no argument, under a
+    /// name some native builtin has a *block form* for
+    /// ([`Store::block_form_name`]): an alternate call site naming that
+    /// form (`__max_block`), with the same receiver, block and result
+    /// slot, and `bypass_visibility` (the forms are private). When the
+    /// site resolves to that native, the interpreter runs the form in
+    /// its place (`runtime::find_method`) and the JIT compiles this twin
+    /// in place of the call (`JitContext::compile_method_call`), whose
+    /// inline-cache entry then says what was really assumed: that the
+    /// form's name resolves to the form.
+    pub(crate) block_form: Option<CallSiteId>,
     /// For a `yield x` site: the call `x.sym` it amounts to for each
     /// `&:sym` block it has been reached with — see [`SymbolTwin`]. The
     /// one answered last comes first.

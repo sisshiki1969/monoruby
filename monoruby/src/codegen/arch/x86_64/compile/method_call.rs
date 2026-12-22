@@ -1546,6 +1546,22 @@ impl Codegen {
                 jne  fallback;
             }
         }
+        if expected_len != 0 {
+            // A last element that is a `ruby2_keywords` Hash is keywords
+            // in flight, whatever the call site looks like: the runtime
+            // hands the callee an unflagged copy (or the keywords).
+            let plain = self.jit.label();
+            monoasm! { &mut self.jit,
+                movq r8, [rsi + ((8 * (expected_len - 1)) as i32)];
+                testq r8, 0b111;
+                jnz  plain;
+                cmpb [r8 + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
+                jne  plain;
+                testb [r8 + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_R2K_BIT as i32);
+                jnz  fallback;
+            plain:
+            }
+        }
         monoasm! { &mut self.jit,
             // two-pointer copy of the `...` array into callee slots
             // [lead_num ..]: src ascends, dst (callee LFP) descends

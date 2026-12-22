@@ -542,7 +542,11 @@ scope of whoever called them, except that a call *from the Ruby-written
 core* gets no refinement. There `x.respond_to?(:m)` followed by `x.m` is
 the core's spelling of `rb_check_funcall` and `x.__send__(:m)` of
 `rb_funcall`; the core says `public_send` where CRuby says
-`rb_funcallv_public`.
+`rb_funcallv_public`, and gets that function's protected rule with it:
+a protected method is callable when the `self` of the core method's
+frame is of the owner's kind (`Enumerable#inject(:name)` on a receiver
+of the method's own class), which `Kernel#public_send` written by a
+program never allows.
 
 Four places where CRuby's own rule is less obvious, and monoruby follows
 it:

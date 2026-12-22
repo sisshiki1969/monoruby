@@ -21,9 +21,58 @@ mod tests;
 
 use carrier::carrier_utf8_form;
 
+/// The `encoding_rs` codec for `enc`.
+///
+/// It is what `encoding_rs::Encoding::for_label` answers for
+/// [`encoding_rs_label`]'s label, named directly: the lookup by label
+/// (a trim, a case fold and a binary search) ran several times per
+/// conversion, 700 instructions of a three-byte `encode` to UTF-16LE.
+/// WHATWG reads `iso-8859-1` as windows-1252, and so does this.
 pub(crate) fn encoding_to_rs(
     enc: crate::value::Encoding,
 ) -> Option<&'static encoding_rs::Encoding> {
+    use encoding_rs as rs;
+    Some(match encoding_rs_label(enc)? {
+        b"utf-8" => rs::UTF_8,
+        b"utf-16le" => rs::UTF_16LE,
+        b"utf-16be" => rs::UTF_16BE,
+        b"iso-8859-1" => rs::WINDOWS_1252,
+        b"iso-8859-2" => rs::ISO_8859_2,
+        b"iso-8859-3" => rs::ISO_8859_3,
+        b"iso-8859-4" => rs::ISO_8859_4,
+        b"iso-8859-5" => rs::ISO_8859_5,
+        b"iso-8859-6" => rs::ISO_8859_6,
+        b"iso-8859-7" => rs::ISO_8859_7,
+        b"iso-8859-8" => rs::ISO_8859_8,
+        b"iso-8859-10" => rs::ISO_8859_10,
+        b"iso-8859-13" => rs::ISO_8859_13,
+        b"iso-8859-14" => rs::ISO_8859_14,
+        b"iso-8859-15" => rs::ISO_8859_15,
+        b"iso-8859-16" => rs::ISO_8859_16,
+        b"euc-jp" => rs::EUC_JP,
+        b"shift_jis" => rs::SHIFT_JIS,
+        b"windows-1250" => rs::WINDOWS_1250,
+        b"windows-1251" => rs::WINDOWS_1251,
+        b"windows-1252" => rs::WINDOWS_1252,
+        b"windows-1253" => rs::WINDOWS_1253,
+        b"windows-1254" => rs::WINDOWS_1254,
+        b"windows-1255" => rs::WINDOWS_1255,
+        b"windows-1256" => rs::WINDOWS_1256,
+        b"windows-1257" => rs::WINDOWS_1257,
+        b"koi8-r" => rs::KOI8_R,
+        b"koi8-u" => rs::KOI8_U,
+        b"ibm866" => rs::IBM866,
+        b"big5" => rs::BIG5,
+        b"gbk" => rs::GBK,
+        b"gb18030" => rs::GB18030,
+        b"euc-kr" => rs::EUC_KR,
+        label => return rs::Encoding::for_label(label),
+    })
+}
+
+/// The `encoding_rs` label of the codec that reads and writes `enc`,
+/// for the encodings it serves.
+fn encoding_rs_label(enc: crate::value::Encoding) -> Option<&'static [u8]> {
     use crate::value::Encoding as E;
     let label: &[u8] = match enc {
         E::Utf8(_) => b"utf-8",
@@ -100,7 +149,7 @@ pub(crate) fn encoding_to_rs(
         // Handled by callers as fast paths / no native codec.
         E::Utf32Le | E::Utf32Be | E::Ascii8 | E::UsAscii | E::Other(_) => return None,
     };
-    encoding_rs::Encoding::for_label(label)
+    Some(label)
 }
 
 /// ASCII-8BIT read *as a source*: its 7-bit half is ASCII and every
@@ -4590,7 +4639,7 @@ pub(crate) fn refuse_pair_without_converter(
     if src == dst {
         return Ok(());
     }
-    let missing = |e: crate::value::Encoding| is_cruby_dummy_name(e.name()) && !has_codec(e);
+    let missing = |e: crate::value::Encoding| !has_codec(e) && is_cruby_dummy_name(e.name());
     if missing(src) || missing(dst) {
         return Err(converter_not_found_named(
             store,

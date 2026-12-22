@@ -1044,6 +1044,26 @@ fn resolve_converter_pair(
     for_encode: bool,
     ecflags: i64,
 ) -> Result<(crate::value::Encoding, crate::value::Encoding)> {
+    // Both sides known without reading a name: an `Encoding` object
+    // carries its encoding, the receiver's is at hand, and a name that
+    // resolved before is remembered as it was spelled.
+    let known_src = match &src {
+        ConverterSrc::Given(v) => known_encoding_of(globals, *v),
+        ConverterSrc::Receiver(e) => Some(*e),
+    };
+    if let Some(s) = known_src
+        && let Some(d) = known_encoding_of(globals, dst)
+        && !econv_conflict(ecflags)
+    {
+        return Ok((s, d));
+    }
+    let (src_arg, dst_arg) = (
+        match &src {
+            ConverterSrc::Given(v) => Some(*v),
+            ConverterSrc::Receiver(_) => None,
+        },
+        dst,
+    );
     let resolve_src = |vm: &mut Executor, globals: &mut Globals| match src {
         ConverterSrc::Given(v) => resolve_enc_label(vm, globals, v),
         ConverterSrc::Receiver(e) => Ok(Ok(encoding_const_name(e))),
@@ -1077,7 +1097,45 @@ fn resolve_converter_pair(
             not_found(&globals.store)
         });
     }
+    if let Some(v) = src_arg {
+        memoize_encoding_arg(globals, v, src);
+    }
+    memoize_encoding_arg(globals, dst_arg, dst);
     Ok((src, dst))
+}
+
+/// The encoding `arg` stands for when no name has to be resolved for
+/// it: an `Encoding` constant object, or a String spelling a name that
+/// resolved before.
+#[inline]
+fn known_encoding_of(globals: &Globals, arg: Value) -> Option<crate::value::Encoding> {
+    if let Some(enc) = globals.encoding_of_object(arg) {
+        return Some(enc);
+    }
+    let inner = arg.is_rstring_inner()?;
+    if !inner.encoding().is_ascii_compatible() {
+        return None;
+    }
+    globals.memoized_encoding_name(inner.as_bytes())
+}
+
+/// Remember what the name `arg` spells resolved to. The four names that
+/// stand for a setting (`"locale"`, `"external"`, …) are not
+/// remembered: what they name moves with the setting. Nor is a name in
+/// an encoding that is not ASCII-compatible, whose bytes are not read
+/// as the same bytes of an ordinary String are.
+fn memoize_encoding_arg(globals: &mut Globals, arg: Value, enc: crate::value::Encoding) {
+    let Some(inner) = arg.is_rstring_inner() else {
+        return;
+    };
+    let name = inner.as_bytes();
+    if inner.encoding().is_ascii_compatible()
+        && !["locale", "external", "filesystem", "internal"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n.as_bytes()))
+    {
+        globals.memoize_encoding_name(name.into(), enc);
+    }
 }
 
 /// The constant name (`enc_name_to_const`'s answer) of an `Encoding`,
@@ -1367,7 +1425,11 @@ pub(super) fn encode(
     // reported ahead of a bad encoding name, and the decorators they
     // ask for are named when a converter cannot be found.
     let opts_val = get_options_hash_value([lfp.try_arg(0), lfp.try_arg(1), lfp.try_arg(2)]);
-    let ecflags = econv_opts(opts_val.and_then(|v| v.try_hash_ty()))?;
+    let keys = EconvKeys::of(opts_val);
+    let ecflags = match &keys {
+        Some(keys) => econv_flags(keys)?,
+        None => 0,
+    };
     let (src_enc, dst_enc_opt) = resolve_encode_pair(
         vm,
         globals,
@@ -1380,23 +1442,87 @@ pub(super) fn encode(
     // to the receiver's own encoding — the options still apply, so this
     // is not a no-op: `"a\n".encode(crlf_newline: true)` converts.
     let dst_enc = dst_enc_opt.unwrap_or(self_enc);
+    if keys.is_none() && converts_nothing(self_val, self_enc, src_enc, dst_enc) {
+        let copy = self_val.as_rstring_inner().copy_under(dst_enc);
+        return Ok(of_receivers_class(
+            globals,
+            self_val,
+            Value::string_from_inner(copy),
+        ));
+    }
     // `rb_econv_open` comes first: a pair no converter serves is refused
     // before the input is looked at, so a UTF-7 source (or a broken one
     // bound for UTF-7) is `ConverterNotFoundError`, never a complaint
     // about its bytes.
     refuse_pair_without_converter(src_enc, dst_enc, ecflags, &globals.store)?;
-    if let Some(v) = handle_xml_option(globals, self_val, opts_val, dst_enc)? {
-        return Ok(v);
+    if keys
+        .as_ref()
+        .is_some_and(|k| k.get(EconvKey::Xml).is_some())
+        && let Some(v) = handle_xml_option(globals, self_val, opts_val, dst_enc)?
+    {
+        return Ok(of_receivers_class(globals, self_val, v));
     }
-    let opts = parse_transcode_opts(opts_val, &globals.store);
-    let fallback = parse_fallback_opt(opts_val);
+    let (opts, fallback) = match &keys {
+        Some(keys) => (
+            transcode_opts_of(keys, ecflags, &globals.store),
+            keys.fallback(),
+        ),
+        None => (TranscodeOpts::default(), None),
+    };
     let src_bytes = self_val.as_rstring_inner().as_bytes().to_vec();
     let bytes = transcode_with_fallback(
         vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
     )?;
-    Ok(Value::string_from_inner(
-        crate::value::RStringInner::from_encoding_scanned(&bytes, dst_enc),
-    ))
+    let encoded = Value::string_from_inner(crate::value::RStringInner::from_encoding_scanned(
+        &bytes, dst_enc,
+    ));
+    Ok(of_receivers_class(globals, self_val, encoded))
+}
+
+/// Whether `String#encode` with no option at all has nothing to ask of
+/// a converter: the bytes are the same in both encodings, because the
+/// two agree, or because both are ASCII-compatible and the text is
+/// 7-bit. CRuby's `str_transcode0` hands back a copy then without
+/// opening one (so without the lookups, and without the errors, that
+/// opening one brings), and so do the callers here, before anything
+/// else is set up: `s.encode("UTF-8")` on a String that is UTF-8
+/// already is the common call (#2642).
+///
+/// No dummy encoding is ASCII-compatible, so the pairs
+/// `refuse_pair_without_converter` refuses are never answered for.
+#[inline]
+fn converts_nothing(
+    self_val: Value,
+    self_enc: crate::value::Encoding,
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+) -> bool {
+    if src_enc == dst_enc {
+        return true;
+    }
+    if !(src_enc.is_ascii_compatible() && dst_enc.is_ascii_compatible()) {
+        return false;
+    }
+    let inner = self_val.as_rstring_inner();
+    if src_enc == self_enc {
+        // The receiver's own (cached) code range.
+        inner.is_ascii_only()
+    } else {
+        inner.as_bytes().is_ascii()
+    }
+}
+
+/// `String#encode`'s answer is of the receiver's class, whether or not
+/// anything was converted (`encoded_dup`: `rb_str_dup(str)`, or the
+/// converted String given `rb_obj_class(str)`) — unlike most String
+/// methods, which answer a plain String for a subclass's instance
+/// (#2667). `v` is the String just made.
+#[inline]
+fn of_receivers_class(globals: &Globals, self_val: Value, mut v: Value) -> Value {
+    if self_val.rvalue().class() != STRING_CLASS {
+        v.change_class_fresh(self_val.real_class(&globals.store).id());
+    }
+    v
 }
 
 ///
@@ -1418,7 +1544,11 @@ pub(super) fn encode_(
     self_val.ensure_string_mutable(vm, globals)?;
     let self_enc = self_val.as_rstring_inner().encoding();
     let opts_val = get_options_hash_value([lfp.try_arg(0), lfp.try_arg(1), lfp.try_arg(2)]);
-    let ecflags = econv_opts(opts_val.and_then(|v| v.try_hash_ty()))?;
+    let keys = EconvKeys::of(opts_val);
+    let ecflags = match &keys {
+        Some(keys) => econv_flags(keys)?,
+        None => 0,
+    };
     let (src_enc, dst_enc_opt) = resolve_encode_pair(
         vm,
         globals,
@@ -1428,8 +1558,21 @@ pub(super) fn encode_(
         ecflags,
     )?;
     let dst_enc = dst_enc_opt.unwrap_or(self_enc);
+    // As in `encode`: bytes that are the same in both encodings stay
+    // where they are, and are re-tagged when the encoding changes.
+    if keys.is_none() && converts_nothing(self_val, self_enc, src_enc, dst_enc) {
+        if dst_enc != self_enc {
+            let copy = self_val.as_rstring_inner().copy_under(dst_enc);
+            self_val.replace_with_inner(copy);
+        }
+        return Ok(self_val);
+    }
     refuse_pair_without_converter(src_enc, dst_enc, ecflags, &globals.store)?;
-    if let Some(v) = handle_xml_option(globals, self_val, opts_val, dst_enc)? {
+    if keys
+        .as_ref()
+        .is_some_and(|k| k.get(EconvKey::Xml).is_some())
+        && let Some(v) = handle_xml_option(globals, self_val, opts_val, dst_enc)?
+    {
         // CRuby's `encode!` just `replace`s self with the encoded
         // form when xml is given.
         if let Some(inner) = v.is_rstring_inner() {
@@ -1437,8 +1580,13 @@ pub(super) fn encode_(
         }
         return Ok(self_val);
     }
-    let opts = parse_transcode_opts(opts_val, &globals.store);
-    let fallback = parse_fallback_opt(opts_val);
+    let (opts, fallback) = match &keys {
+        Some(keys) => (
+            transcode_opts_of(keys, ecflags, &globals.store),
+            keys.fallback(),
+        ),
+        None => (TranscodeOpts::default(), None),
+    };
     let src_bytes = self_val.as_rstring_inner().as_bytes().to_vec();
     let bytes = transcode_with_fallback(
         vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
@@ -1495,22 +1643,24 @@ fn parse_transcode_opts(opts_val: Option<Value>, store: &Store) -> TranscodeOpts
         return TranscodeOpts::default();
     };
     let hash = opts_val.try_hash_ty().unwrap();
+    let keys = EconvKeys::read(&hash);
+    // The callers have run `econv_opts` over this Hash already and
+    // refused what it refuses, so its answer is only read here.
+    let flags = econv_flags(&keys).unwrap_or(0);
+    transcode_opts_of(&keys, flags, store)
+}
+
+/// `parse_transcode_opts` for options read already, `flags` being what
+/// `econv_flags` answered for them.
+fn transcode_opts_of(keys: &EconvKeys, flags: i64, store: &Store) -> TranscodeOpts {
     let mut out = TranscodeOpts::default();
-    if let Some(v) = find_hash_value_for_symbol(&hash, "invalid") {
-        if let Some(sym) = v.try_symbol() {
-            if sym.get_name() == "replace" {
-                out.invalid_replace = true;
-            }
-        }
+    if keys.get(EconvKey::Invalid).is_some_and(is_replace_sym) {
+        out.invalid_replace = true;
     }
-    if let Some(v) = find_hash_value_for_symbol(&hash, "undef") {
-        if let Some(sym) = v.try_symbol() {
-            if sym.get_name() == "replace" {
-                out.undef_replace = true;
-            }
-        }
+    if keys.get(EconvKey::Undef).is_some_and(is_replace_sym) {
+        out.undef_replace = true;
     }
-    if let Some(v) = find_hash_value_for_symbol(&hash, "replace") {
+    if let Some(v) = keys.get(EconvKey::Replace) {
         if let Some(s) = replacement_text(v, store) {
             out.replace = Some(s);
             out.replace_enc = v.is_rstring_inner().map(|i| i.encoding());
@@ -1523,9 +1673,6 @@ fn parse_transcode_opts(opts_val: Option<Value>, store: &Store) -> TranscodeOpts
             }
         }
     }
-    // The callers have run `econv_opts` over this Hash already and
-    // refused what it refuses, so its answer is only read here.
-    let flags = econv_opts(Some(hash)).unwrap_or(0);
     with_newline_flags(out, flags)
 }
 
@@ -1611,16 +1758,6 @@ pub(crate) fn io_transcode_opts(
         out.replace_enc = v.is_rstring_inner().map(|i| i.encoding());
     }
     out
-}
-
-/// Pull the `fallback:` option value off `String#encode`'s kwargs (the
-/// conversion-time callback consulted for undefined characters). Kept
-/// out of [`TranscodeOpts`] because invoking it needs the VM.
-fn parse_fallback_opt(opts_val: Option<Value>) -> Option<Value> {
-    let opts_val = opts_val?;
-    let hash = opts_val.try_hash_ty()?;
-    let v = find_hash_value_for_symbol(&hash, "fallback")?;
-    if v.is_nil() { None } else { Some(v) }
 }
 
 /// Whether `err` is an `Encoding::UndefinedConversionError`.
@@ -2230,6 +2367,28 @@ pub(crate) fn str_inspect(globals: &mut Globals, s: &RStringInner) -> Value {
         out.push(b'"');
         return Value::string_from_inner(RStringInner::from_encoding(&out, s.encoding()));
     }
+    // Printable ASCII with nothing to escape, in an encoding where a
+    // byte below 0x80 is that character: the quoted bytes are the
+    // answer, in the result encoding.
+    let bytes = s.as_bytes();
+    if matches!(
+        s.encoding(),
+        Encoding::Utf8(_) | Encoding::UsAscii | Encoding::Ascii8
+    ) && bytes
+        .iter()
+        .all(|&b| (0x20..0x7f).contains(&b) && !matches!(b, b'"' | b'\\' | b'#'))
+    {
+        let mut out = smallvec::SmallVec::<[u8; 32]>::with_capacity(bytes.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        let enc = if globals.store.inspect_escape() {
+            globals.store.inspect_escape_encoding()
+        } else {
+            Encoding::UTF8
+        };
+        return Value::string_from_inner(RStringInner::from_ascii_bytes(out, enc));
+    }
     let text = crate::value::inspect_string(s, globals.store.inspect_escape());
     inspect_result(globals, text)
 }
@@ -2498,7 +2657,101 @@ fn econv_opts(hash: Option<crate::value::Hashmap>) -> Result<i64> {
     let Some(hash) = hash else {
         return Ok(0);
     };
-    let get = |key: &str| find_hash_value_for_symbol(&hash, key).filter(|v| !v.is_nil());
+    econv_flags(&EconvKeys::read(&hash))
+}
+
+/// The conversion options of an options Hash, read in one walk of it.
+///
+/// `String#encode` asks for every one of them, some more than once
+/// (the flags, the replacement, the xml decorator, the fallback), and
+/// asking the Hash each time was a walk of it and a lookup of the name
+/// in the identifier table per question: 23 of them for one
+/// `encode(enc, invalid: :replace)` (#2672).
+struct EconvKeys([Option<Value>; ECONV_KEY_NAMES.len()]);
+
+/// An option `EconvKeys` holds; the discriminant indexes
+/// [`ECONV_KEY_NAMES`].
+#[derive(Clone, Copy)]
+enum EconvKey {
+    Invalid,
+    Undef,
+    Replace,
+    Xml,
+    Newline,
+    UniversalNewline,
+    CrlfNewline,
+    CrNewline,
+    LfNewline,
+    Fallback,
+}
+
+const ECONV_KEY_NAMES: [&str; 10] = [
+    "invalid",
+    "undef",
+    "replace",
+    "xml",
+    "newline",
+    "universal_newline",
+    "crlf_newline",
+    "cr_newline",
+    "lf_newline",
+    "fallback",
+];
+
+/// The Symbols of [`ECONV_KEY_NAMES`], interned once.
+static ECONV_KEY_IDS: std::sync::LazyLock<[IdentId; ECONV_KEY_NAMES.len()]> =
+    std::sync::LazyLock::new(|| ECONV_KEY_NAMES.map(IdentId::get_id));
+
+impl EconvKeys {
+    /// As `find_hash_value_for_symbol` for every name at once: the
+    /// first key that spells a name, as a Symbol or as a String, is
+    /// that option's. The Hash's default is not consulted (CRuby does
+    /// consult it: #2682).
+    fn read(hash: &crate::value::Hashmap) -> Self {
+        let ids = &*ECONV_KEY_IDS;
+        let mut out = [None; ECONV_KEY_NAMES.len()];
+        for (k, v) in hash.iter() {
+            let i = if let Some(sym) = k.try_symbol() {
+                ids.iter().position(|id| *id == sym)
+            } else if let Some(s) = k.is_str() {
+                ECONV_KEY_NAMES.iter().position(|n| *n == s)
+            } else {
+                None
+            };
+            if let Some(i) = i
+                && out[i].is_none()
+            {
+                out[i] = Some(v);
+            }
+        }
+        Self(out)
+    }
+
+    /// The options of `String#encode`'s arguments, when a Hash was
+    /// among them.
+    fn of(opts_val: Option<Value>) -> Option<Self> {
+        Some(Self::read(&opts_val?.try_hash_ty()?))
+    }
+
+    #[inline]
+    fn get(&self, key: EconvKey) -> Option<Value> {
+        self.0[key as usize]
+    }
+
+    /// The `fallback:` option, when it is not nil.
+    fn fallback(&self) -> Option<Value> {
+        self.get(EconvKey::Fallback).filter(|v| !v.is_nil())
+    }
+}
+
+/// `v` is the Symbol `:replace`.
+fn is_replace_sym(v: Value) -> bool {
+    v.try_symbol() == Some(ECONV_KEY_IDS[EconvKey::Replace as usize])
+}
+
+/// `econv_opts` for options read already.
+fn econv_flags(keys: &EconvKeys) -> Result<i64> {
+    let get = |key: EconvKey| keys.get(key).filter(|v| !v.is_nil());
     let is_sym = |v: Value, name: &str| v.try_symbol().is_some_and(|s| s.get_name() == name);
     // `unexpected value for xml option: foo` names a Symbol it does
     // not know, and names nothing for any other value.
@@ -2510,26 +2763,26 @@ fn econv_opts(hash: Option<crate::value::Hashmap>) -> Result<i64> {
         None => MonorubyErr::argumenterr(format!("unexpected value for {option} option")),
     };
     let mut flags = 0;
-    if let Some(v) = get("invalid") {
-        if !is_sym(v, "replace") {
+    if let Some(v) = get(EconvKey::Invalid) {
+        if !is_replace_sym(v) {
             return Err(MonorubyErr::argumenterr(
                 "unknown value for invalid character option",
             ));
         }
         flags |= ECONV_INVALID_REPLACE;
     }
-    if let Some(v) = get("undef") {
-        if !is_sym(v, "replace") {
+    if let Some(v) = get(EconvKey::Undef) {
+        if !is_replace_sym(v) {
             return Err(MonorubyErr::argumenterr(
                 "unknown value for undefined character option",
             ));
         }
         flags |= ECONV_UNDEF_REPLACE;
     }
-    if get("replace").is_some() && flags & ECONV_INVALID_REPLACE == 0 {
+    if get(EconvKey::Replace).is_some() && flags & ECONV_INVALID_REPLACE == 0 {
         flags |= ECONV_UNDEF_REPLACE;
     }
-    if let Some(v) = get("xml") {
+    if let Some(v) = get(EconvKey::Xml) {
         if is_sym(v, "text") {
             flags |= ECONV_XML_TEXT;
         } else if is_sym(v, "attr") {
@@ -2538,7 +2791,7 @@ fn econv_opts(hash: Option<crate::value::Hashmap>) -> Result<i64> {
             return Err(unexpected("xml", v));
         }
     }
-    if let Some(v) = get("newline") {
+    if let Some(v) = get(EconvKey::Newline) {
         flags |= [
             ("universal", ECONV_UNIVERSAL_NEWLINE),
             ("crlf", ECONV_CRLF_NEWLINE),
@@ -2551,12 +2804,12 @@ fn econv_opts(hash: Option<crate::value::Hashmap>) -> Result<i64> {
         .ok_or_else(|| unexpected("newline", v))?;
     } else {
         for (key, bit) in [
-            ("universal_newline", ECONV_UNIVERSAL_NEWLINE),
-            ("crlf_newline", ECONV_CRLF_NEWLINE),
-            ("cr_newline", ECONV_CR_NEWLINE),
-            ("lf_newline", ECONV_LF_NEWLINE),
+            (EconvKey::UniversalNewline, ECONV_UNIVERSAL_NEWLINE),
+            (EconvKey::CrlfNewline, ECONV_CRLF_NEWLINE),
+            (EconvKey::CrNewline, ECONV_CR_NEWLINE),
+            (EconvKey::LfNewline, ECONV_LF_NEWLINE),
         ] {
-            if find_hash_value_for_symbol(&hash, key).is_some_and(|v| v.as_bool()) {
+            if keys.get(key).is_some_and(|v| v.as_bool()) {
                 flags |= bit;
             }
         }

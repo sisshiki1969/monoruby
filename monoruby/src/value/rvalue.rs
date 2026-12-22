@@ -36,7 +36,9 @@ pub use range::{RANGE_END_OFFSET, RANGE_EXCLUDE_END_OFFSET, RANGE_START_OFFSET, 
 pub use rational::{IntegerRepr, RationalFloorResult, RationalInner};
 pub(crate) use rational::gcd_u128;
 pub use regexp::{Regexp, RegexpInner};
-pub(crate) use regexp::{Spans, Subject, save_spans, spans_of};
+pub(crate) use regexp::{
+    Spans, Subject, WalkBackref, append_block_result, save_spans, spans_of,
+};
 pub(crate) use string::pack::*;
 pub(crate) use string::transcode;
 pub(crate) use string::transcode_bytes_with_opts;
@@ -1304,10 +1306,10 @@ impl alloc::GCBox for RValue {
                 // flags and byte buffers — it holds no `Value`.
                 ObjTy::CONVERTER => {}
                 ObjTy::NATIVE => self.kind.native.mark(alloc),
-                // Walk the promoted frame's contents (registers, block,
+                // Walk the promoted frame's contents (locals, block,
                 // svar, outer chain). Reaching the wrapper twice in one
                 // cycle is cut off by the page bitmap before this runs.
-                ObjTy::FRAME => self.kind.frame.lfp().mark_contents(alloc),
+                ObjTy::FRAME => self.kind.frame.lfp().mark_captured(alloc),
                 _ => unreachable!("mark {:016x} {:?}", self.id(), self.ty()),
             }
         }

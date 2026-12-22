@@ -2537,7 +2537,8 @@ mod new_api_tests {
             pid = fork do
               r.close
               at_exit { w.syswrite("at_exit ") }
-              ObjectSpace.define_finalizer(Object.new, proc { w.syswrite("finalizer ") })
+              $kept = Object.new
+              ObjectSpace.define_finalizer($kept, proc { w.syswrite("finalizer ") })
               w.syswrite("block ")
             end
             w.close

@@ -4876,28 +4876,6 @@ impl Codegen {
         self.a64_far_branch(&raise, false);
     }
 
-    /// `redo` — like `retry` but runtime::err_redo(vm).
-    pub(in crate::codegen::jitgen) fn emit_redo(
-        &mut self,
-        pc: BytecodePtr,
-        loop_jit_spill_bytes: usize,
-    ) {
-        let raise = self.entry_raise();
-        // PC at the redo instruction itself (see `emit_retry` for why).
-        let pcv = pc.as_ptr() as u64;
-        let f = runtime::err_redo as *const () as u64;
-        monoasm_arm64!(&mut self.jit,
-            mov x21, (pcv);          // PC <- redo instruction
-            mov x0, x19;             // vm
-            str x30, [sp, #-16]!;
-            mov x9, (f);
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.a64_undo_loop_rsp_bump(loop_jit_spill_bytes);
-        self.a64_far_branch(&raise, false);
-    }
-
     /// End of an `ensure` clause — runtime::ensure_end(vm) returns a nonzero
     /// value when a pending exception must keep propagating (→ entry_raise);
     /// zero means fall through to the normal continuation.
