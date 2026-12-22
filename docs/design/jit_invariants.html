@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-24fcea76.js";
+            window.path_to_searchindex_js = "../searchindex-489e4b4e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -368,7 +368,12 @@ VM に戻る必要がない。<code>self</code> は変わらず、定数・Float
 <p><strong>specialize の拒否</strong>: <code>&amp;block</code> を転送する（<code>BlockArg</code> を持つ）callee は
 インライン展開しない。specialize すると <code>pop_frame</code> が無いため、昇格後に
 r14 がヒープコピーへ更新されず、以後のローカル読みが tombstone と
-ヒープコピーに分裂する。</p>
+ヒープコピーに分裂する。
+<code>BlockParamTruth</code> / <code>BlockParamYields</code> / <code>BlockParamRecv</code>
+（<code>doc/block_param.md</code>）は数えない。前の二つはハンドラを値として読まず、
+<code>BlockParamRecv</code> のコンパイル済みコードは Proc を作る必要が生じると
+deopt する（<code>runtime::block_param_recv_ready</code>）ので、コンパイル済みコードが
+自分の呼び出し元のフレームを昇格させることはない。</p>
 <h3 id="36-i6-eval-族"><a class="header" href="#36-i6-eval-族">3.6 I6: <code>eval</code> 族</a></h3>
 <p><code>eval</code> / <code>instance_eval</code> / <code>class_eval</code> / <code>module_eval</code> / <code>Binding#eval</code> は
 <code>Effect::EVAL</code>、<code>Kernel#binding</code> は <code>Effect::CAPTURE | Effect::BINDING</code> を

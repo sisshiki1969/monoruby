@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-24fcea76.js";
+            window.path_to_searchindex_js = "searchindex-489e4b4e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -3292,7 +3292,12 @@ VM に戻る必要がない。<code>self</code> は変わらず、定数・Float
 <p><strong>specialize の拒否</strong>: <code>&amp;block</code> を転送する（<code>BlockArg</code> を持つ）callee は
 インライン展開しない。specialize すると <code>pop_frame</code> が無いため、昇格後に
 r14 がヒープコピーへ更新されず、以後のローカル読みが tombstone と
-ヒープコピーに分裂する。</p>
+ヒープコピーに分裂する。
+<code>BlockParamTruth</code> / <code>BlockParamYields</code> / <code>BlockParamRecv</code>
+（<code>doc/block_param.md</code>）は数えない。前の二つはハンドラを値として読まず、
+<code>BlockParamRecv</code> のコンパイル済みコードは Proc を作る必要が生じると
+deopt する（<code>runtime::block_param_recv_ready</code>）ので、コンパイル済みコードが
+自分の呼び出し元のフレームを昇格させることはない。</p>
 <h3 id="36-i6-eval-族"><a class="header" href="#36-i6-eval-族">3.6 I6: <code>eval</code> 族</a></h3>
 <p><code>eval</code> / <code>instance_eval</code> / <code>class_eval</code> / <code>module_eval</code> / <code>Binding#eval</code> は
 <code>Effect::EVAL</code>、<code>Kernel#binding</code> は <code>Effect::CAPTURE | Effect::BINDING</code> を
@@ -8957,6 +8962,8 @@ assignment can never be mistaken for the empty state.</p>
 <tbody>
 <tr><td>assignment (<code>block = v</code>, from this frame or a nested block)</td><td>a plain local store</td><td>the slot is no longer 0</td></tr>
 <tr><td>read as a value (<code>block</code>, <code>block.call</code>)</td><td><code>BlockArg(dst, outer, slot)</code></td><td>the slot’s value if non-zero; else the handler materialized into a <code>Proc</code> (<code>Executor::block_param_proc</code>), <strong>cached back into <code>LFP_BLOCK</code></strong> so every read answers the same object (<code>b.equal?(b)</code>)</td></tr>
+<tr><td>truth test (<code>if block</code>, <code>unless block</code>, <code>block ? a : b</code>, <code>while block</code>, an operand of <code>&amp;&amp;</code> / <code>||</code> in a condition)</td><td><code>BlockParamTruth(dst, outer, slot)</code></td><td>the slot’s value if non-zero; else <code>true</code> / <code>nil</code> by whether the frame has a block. <strong>No Proc</strong></td></tr>
+<tr><td><code>block.call(args)</code> (also <code>block&amp;.call</code>, <code>block.()</code>)</td><td><code>BlockParamYields</code> + <code>BlockParamRecv</code> + a <code>yield</code> and a call (below)</td><td>a block literal or a <code>&amp;:sym</code> is yielded to. <strong>No Proc</strong></td></tr>
 <tr><td><code>&amp;block</code> forwarding</td><td><code>BlockArgProxy(dst, outer, slot)</code></td><td>the slot’s value if non-zero; else the handler, a proxy re-encoded with the extra frame depth: +1 for <code>outer == 0</code>, and for a nested block the live control frames between it and the method, counted at run time (<code>Executor::forward_block_param</code>), so forwarding never materializes a Proc or promotes a frame (it falls back to the Proc only when the depth overflows a proxy)</td></tr>
 <tr><td><code>yield</code> / <code>block_given?</code></td><td>unchanged</td><td>the frame’s block handler, never the local (CRuby: <code>yield</code> after <code>b = proc {}</code> still calls the original block)</td></tr>
 <tr><td><code>binding.local_variable_get(:block)</code></td><td><code>Binding#local_variable_get</code></td><td>an empty slot answers <code>block_param_proc</code></td></tr>
@@ -8969,6 +8976,53 @@ parameter (no slot, no check). Bytecodegen never emits a plain slot read for
 the parameter’s name (<code>refer_local</code> / <code>refer_dynamic_local_read</code> answer
 <code>None</code> for it), so the empty slot is never observed by Ruby code. The GC
 already skips empty slots (a not-given optional argument is one too).</p>
+<h2 id="without-the-proc-the-truth-test-and-blockcall"><a class="header" href="#without-the-proc-the-truth-test-and-blockcall">Without the Proc: the truth test and <code>block.call</code></a></h2>
+<p>Making the Proc is not just an allocation: it moves the <strong>caller’s</strong> frame
+to the heap, and a heap frame cannot run compiled code (the JIT addresses
+locals off <code>rbp</code>). After <code>def each(&amp;block); return to_enum unless block; …</code>
+the caller’s remaining loops ran interpreted, 213 instructions per iteration
+against 17 (#2615). The two commonest uses of the parameter need no Proc, as
+in CRuby (<code>getblockparamproxy</code>).</p>
+<p><strong>The truth test.</strong> Where the parameter is the whole of a condition
+(<code>gen_opt_condbr</code>), <code>BlockParamTruth</code> answers the assigned value, or <code>true</code> /
+<code>nil</code> for an empty slot. <code>!block</code>, <code>block.nil?</code> and <code>block || x</code> as a value
+still read it with <code>BlockArg</code>.</p>
+<p><strong><code>block.call(args)</code>.</strong> A call of <code>call</code> on the parameter of the method the
+code is in (also from a nested block), with no block argument of its own, is
+compiled as both a <code>yield</code> and a call, chosen at run time:</p>
+<pre><code>  %c = block_param_yields            ; can this be a yield?
+  %r = block_param_recv              ; the receiver, if it cannot
+  &lt;arguments&gt;
+  condnotbr %c, call
+  %dst = yield &lt;arguments&gt;
+  br merge
+call:
+  %dst = %r.call(&lt;arguments&gt;)
+merge:
+</code></pre>
+<p><code>BlockParamYields</code> is <code>true</code> when the slot is empty, the handler is a block
+literal’s proxy or a bare Symbol, and <code>Proc#call</code> is the builtin. A handler
+that is already a <code>Proc</code> takes the call: it may carry a singleton <code>call</code>,
+and nothing is saved by yielding to it. <code>BlockParamRecv</code> answers a
+placeholder (<code>true</code>) under the same condition and <code>BlockArg</code>’s answer
+otherwise, so the receiver of the call is evaluated before the arguments as
+written, and a Proc is made exactly when the call is the one that runs.</p>
+<p><em><code>Proc#call</code> is the builtin</em> is <code>Store::proc_call_redefined</code>, a flag that
+only ever goes up: <code>ClassInfoTable::check_proc_call</code> looks at every method
+defined in or removed from <code>Proc</code> or a module in its ancestry, every
+<code>include</code> / <code>prepend</code>, and every refinement of <code>Proc</code> (a refinement is not
+resolved per call site here: one that exists anywhere turns the yield off
+everywhere). Compiled code tests the byte inline.</p>
+<p>The JIT folds what it knows: <code>BlockParamYields</code> is <code>false</code> in a method
+specialized for “no block”, and a slot the state holds a literal for answers
+from the literal. A <code>block_param_recv</code> whose slow path would have to make
+the Proc deopts instead (<code>runtime::block_param_recv_ready</code>): compiled code
+never moves its own caller’s frame.</p>
+<p>Not counted in <code>ISeqInfo::has_block_arg</code>: neither instruction reads the
+handler as a value, so a method using only these can still be specialized
+for its block.</p>
+<p>Measured (instructions per call, release, JIT warm): <code>def f(x, &amp;b) = b.call(x)</code> with a block literal 1,141 → 107; the caller’s loop after
+<code>(1..3).map { }</code> 213 → 17.</p>
 <h2 id="cost"><a class="header" href="#cost">Cost</a></h2>
 <p>Nothing changes for a method that only <code>yield</code>s. A method that names its
 block pays one store at entry and one test-for-zero per reference; repeated
