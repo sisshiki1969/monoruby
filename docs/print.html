@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5ec9089f.js";
+            window.path_to_searchindex_js = "searchindex-d0f7548b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -8001,7 +8001,14 @@ current frame’s <code>FuncKind</code>:</p>
 <ol>
 <li>
 <p><strong>Retry/Redo</strong> (<code>jit_module.rs:106</code>) — take the error and <code>goto</code> the
-begin-region / loop start encoded in the instruction. No trace, no object.</p>
+begin-region / loop start encoded in the instruction. No trace, no object.
+Only the interpreter raises <code>Redo</code>: compiled code lowers the <code>Redo</code>
+instruction to a side exit whose resume pc is the <code>redo</code> target (the
+frame is written back in full, suspended callers of an inlined callee
+are converted by the chain walk), so an iseq containing <code>redo</code> is
+compiled like any other and its liveness tables count every local as
+live (<code>SlotAnalysis::all_live</code>). <code>Retry</code> occurs only in handler blocks,
+which are never compiled.</p>
 </li>
 <li>
 <p><strong>MethodReturn</strong> (<code>jit_module.rs:118</code>) — if this frame is the target <code>lfp</code>,
