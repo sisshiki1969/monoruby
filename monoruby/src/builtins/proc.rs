@@ -88,29 +88,23 @@ pub(super) fn proc_is_lambda(globals: &Globals, proc: &Proc) -> bool {
 /// method's own blocks (`ISeqInfo::given_block_arity`).
 ///
 /// The given block is read off the frame the internal block was written
-/// in, in whatever form the handler has there: none of them is converted.
+/// in.
 fn given_block_arity(globals: &Globals, proc: &Proc) -> Option<i64> {
     let iseq = globals[proc.func_id()].is_iseq()?;
     let method = globals.store[iseq].mother().0;
     if !globals.store[method].given_block_arity {
         return None;
     }
+    // Making this Proc moved the method's frame to the heap, which turned a
+    // literal block held there into a Proc
+    // (`materialize_escaped_block_handlers`), and a `&obj` other than a
+    // Symbol was converted where the call was made. So the handler is a
+    // Proc or a `&:sym` here; anything else answers for itself.
     let bh = proc.outer_lfp()?.yield_home().block()?;
-    if let Some(given) = bh.try_proc() {
-        Some(proc_arity_value(globals, &given))
-    } else if let Some((fid, _)) = bh.try_proxy() {
-        // A literal block at the call site.
-        Some(globals[fid].arity())
-    } else if let Some(m) = bh.get().is_method() {
-        // `&method(:m)`, whose `to_proc` is applied lazily.
-        Some(if m.method_missing_name().is_some() {
-            -1
-        } else {
-            globals[m.func_id()].arity()
-        })
-    } else {
-        // `&:sym`: `Symbol#to_proc` is a lambda of arity -2.
-        bh.try_symbol().map(|_| -2)
+    match bh.try_proc() {
+        Some(given) => Some(proc_arity_value(globals, &given)),
+        // `Symbol#to_proc` is a lambda of arity -2.
+        None => bh.try_symbol().map(|_| -2),
     }
 }
 

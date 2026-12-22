@@ -134,6 +134,43 @@ fn map_reports_the_given_blocks_arity_in_every_handler_form() {
     ]);
 }
 
+/// `Module#__given_block_arity` on a class of the program's own, and the
+/// names it refuses: it takes a method written in Ruby that the module
+/// itself defines.
+#[test]
+fn given_block_arity_declaration() {
+    let res = run_test_no_result_check(
+        r##"
+        class Each
+          def each(&b)
+            $arity << b.arity
+            yield 1
+          end
+        end
+        c = Class.new do
+          def relay(e) = e.each { |*vs| yield(*vs) }
+          def plain(e) = e.each { |*vs| yield(*vs) }
+        end
+        $arity = []
+        r = [c.send(:__given_block_arity, :relay)]
+        o = c.new
+        e = Each.new
+        o.relay(e) { |a, b| a }
+        o.relay(e, &:succ)
+        o.relay(e, &->(a, b = 1) { a })
+        o.plain(e) { |a, b| a }
+        [:nope, :to_s, :new].each do |name|
+          r << (c.send(:__given_block_arity, name) rescue $!.class)
+        end
+        expected = [:relay, NameError, NameError, NameError]
+        ok = r == expected && $arity == [2, -2, -2, -1]
+        $stderr.puts [r, $arity].inspect unless ok
+        ok ? 0 : 1
+        "##,
+    );
+    assert_eq!(res.try_fixnum(), Some(0));
+}
+
 #[test]
 fn sum_is_compensated_and_follows_the_operands() {
     run_test_with_prelude(
