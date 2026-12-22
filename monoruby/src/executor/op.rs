@@ -1286,6 +1286,11 @@ pub(crate) fn cmp_teq_values_bool(
     Ok(b)
 }
 
+/// How many dead objects' finalizers one safepoint has to run before it
+/// asks for another collection (`Executor::run_pending_finalizers`): an
+/// eighth of the cells a collection's budget of pages holds.
+const FINALIZER_BATCH_FOR_GC: usize = 16_384;
+
 impl Executor {
     /// Run the `Kernel#at_exit` handlers (LIFO) at program termination.
     /// Invoked once from `Globals::run` after the script body finishes,
@@ -1365,9 +1370,11 @@ impl Executor {
     /// Method, or an object with `call`) and receive the object's id; an
     /// error is reported and does not affect the exit status.
     pub(crate) fn run_finalizers(&mut self, globals: &mut Globals) {
-        if globals.finalizers.is_empty() {
-            return;
-        }
+        // From here on nothing starts a run from a safepoint: what a
+        // collection inside a finalizer finds dead is run below, after
+        // that finalizer.
+        globals.finalizers.set_running(true);
+        self.drain_pending_finalizers(globals);
         let call = IdentId::get_id("call");
         // Object by object, in the order the objects were first given a
         // finalizer, and each object's finalizers in the order they were
@@ -1396,8 +1403,59 @@ impl Executor {
                     }
                 }
                 self.temp_clear(temp);
+                self.drain_pending_finalizers(globals);
             }
         }
+    }
+
+    /// Run the finalizers of the objects a collection found dead. Called
+    /// at the safepoint that ran the collection (`execute_gc`), never
+    /// inside it; a finalizer is any Ruby code, and what it raises stops
+    /// only itself (CRuby: `finalize_deferred`).
+    pub(crate) fn run_pending_finalizers(&mut self, globals: &mut Globals) {
+        if globals.finalizers.running() || !globals.finalizers.has_pending() {
+            return;
+        }
+        globals.finalizers.set_running(true);
+        let ran = self.drain_pending_finalizers(globals);
+        globals.finalizers.set_running(false);
+        // The objects just finalized are garbage now, but the collection
+        // that found them dead had to keep them. A large batch of them
+        // pins a cell in every page they were allocated from, so no page
+        // empties and the heap grows by a collection's budget each time.
+        // Collect again soon; there is little to mark.
+        if ran >= FINALIZER_BATCH_FOR_GC {
+            crate::alloc::request_gc(false);
+        }
+    }
+
+    /// Run the queue of dead objects' finalizers to its end, and answer
+    /// how many objects that was.
+    fn drain_pending_finalizers(&mut self, globals: &mut Globals) -> usize {
+        if !globals.finalizers.has_pending() {
+            return 0;
+        }
+        // `$!` belongs to the code the safepoint interrupted.
+        let errinfo = self.errinfo();
+        let temp = self.temp_len();
+        self.temp_push(errinfo);
+        let call = IdentId::get_id("call");
+        let mut ran = 0;
+        while let Some((id, callables)) = globals.finalizers.start_next() {
+            ran += 1;
+            let arg = Value::integer(id as i64);
+            for callable in callables {
+                if let Err(err) =
+                    self.invoke_method_inner(globals, call, callable, &[arg], None, None)
+                {
+                    self.report_finalizer_error(globals, err);
+                }
+            }
+        }
+        globals.finalizers.finish();
+        self.set_errinfo(errinfo);
+        self.temp_clear(temp);
+        ran
     }
 
     /// Report (or swallow) an error escaping an `ObjectSpace` finalizer.

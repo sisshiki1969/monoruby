@@ -243,7 +243,10 @@ call-site には poll を置かない — `doc/threads.md` §8.3)。aarch64 back
    `ALLOC.with(|a| a.borrow_mut().gc(&Root { globals, executor }))`。
    drain できなかった保留シグナルがある poll では収集を次の poll へ延期する
    (`doc/signal.md` §4.1)。
-5. プリエンプトビットが立っていて `scheduler::preempt_ok()` なら `scheduler::pass`
+5. **ファイナライザの実行** — 収集の直後に `FinalizerTable::settle` が、その収集で
+   死んだオブジェクトのエントリを実行待ちの列へ移す。列が空でなければ
+   `Executor::run_pending_finalizers` がここで実行する(§6.6)。
+6. プリエンプトビットが立っていて `scheduler::preempt_ok()` なら `scheduler::pass`
    (タイムスライス切替。`doc/threads.md` §8.4)。
 
 ---
@@ -430,6 +433,32 @@ GC 時間全体で −50% になった(§6.4 の変更込み。12 反復の GC �
 する(`alloc.rs`)。もしマイナーが到達可能なオブジェクトを解放していれば
 (バリア漏れ/remembered set 漏れ)、この走査が解放済みセルに到達し
 `RValue::mark` の `is_live` アサートが発火する。世代別 GC の健全性テスト。
+
+### 6.6 弱参照とファイナライザ(`Root::clear_weak_refs`, `executor.rs`)
+
+マークが終わり、まだ何も回収していない時点で `GCRoot::clear_weak_refs` が 1 回呼ばれる。
+マークビットが「この回で生きている」を意味し、かつ指す先のセルがまだ存在する唯一の窓。
+
+- `ObjectSpace::WeakMap` / `WeakKeyMap`(`weakmap.rs`)は、死んだ側を含む組を捨てる。
+- `ObjectSpace.define_finalizer` の表(`globals::FinalizerTable`)は callable だけを
+  ルートとして持ち、オブジェクトは弱く持つ。マークされなかったオブジェクトのエントリを
+  「死んだ」と記録し(`collect_dead`)、その時点のマークで WeakMap を掃除したうえで、
+  死んだオブジェクトとそこから辿れるものをマークし直す(`resurrect` →
+  `Allocator::scan_resurrected`)。この回では回収しない。`object_id` はアドレスなので、
+  ファイナライザが終わるまでセルを他のオブジェクトに渡せないため。昇格フェーズは
+  終わっているので加齢はしない。
+- 収集から戻ると `settle` が死んだエントリを登録順に実行待ちの列へ移し、`execute_gc` が
+  同じセーフポイントで実行する。実行待ちの列と実行中のエントリはルート。ファイナライザ内の
+  例外・`exit`・`throw` はそのファイナライザだけを止め、`$!` は元に戻す。実行中の収集で
+  新たに死んだものは列に足すだけで、入れ子では実行しない(`running`)。
+- 実行したオブジェクトは次の収集で普通に回収される。1 回のセーフポイントで
+  `FINALIZER_BATCH_FOR_GC`(16,384)個以上を実行したときは、すぐに次の収集を要求する。
+  死んだオブジェクトが 1 回分だけ残ることで、割り当てた全ページにセルが 1 つずつ残り、
+  空になるページがなくなってヒープが伸び続けるのを防ぐ(640 万個で 399 MB → 70 MB)。
+- プロセス終了時は、実行待ちの列、表の残りの順に実行する(`Executor::run_finalizers`)。
+
+CRuby との違い: 死んだオブジェクトの中身とそこから辿れるものが、収集 1 回分(旧世代なら
+次のメジャーまで)長く残る。CRuby は中身をすぐ解放し、セルだけを保持する。
 
 ---
 

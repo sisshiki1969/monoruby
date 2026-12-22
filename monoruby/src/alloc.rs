@@ -799,6 +799,10 @@ pub trait GCRoot<T: GCBox>: GC<T> {
     /// exists. The default does nothing, for heaps with no weak
     /// references.
     ///
+    /// It may also decide that some unreached objects live through this
+    /// collection after all (objects with a finalizer still to run): it
+    /// marks them and calls [`Allocator::scan_resurrected`].
+    ///
     fn clear_weak_refs(&self, _alloc: &mut Allocator<T>) {}
 }
 
@@ -2366,6 +2370,16 @@ impl<T: GCBox> Allocator<T> {
             }
         }
         self.mark_scanning = None;
+    }
+
+    ///
+    /// Scan what the root's `clear_weak_refs` marked: the objects that
+    /// died in this collection and are kept until their finalizers have
+    /// run. They are not aged (`promoting` is off by then), so the next
+    /// collection of their generation frees them.
+    ///
+    pub(crate) fn scan_resurrected(&mut self) {
+        self.drain_mark_queue();
     }
 
     ///

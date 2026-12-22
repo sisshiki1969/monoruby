@@ -712,10 +712,10 @@ pub struct Globals {
     /// termination. Held here as GC roots: they are reachable only from
     /// this table yet must survive until the program exits.
     pub(crate) at_exit_handlers: Vec<Value>,
-    /// The `ObjectSpace.define_finalizer` finalizers, by object; run at
-    /// program termination, each with its object's id. The objects and
-    /// the callables are GC roots (see [`FinalizerTable`] for why the
-    /// objects are held too).
+    /// The `ObjectSpace.define_finalizer` finalizers, by object; run with
+    /// the object's id once a collection has found it dead, or at program
+    /// termination. The callables are GC roots, the objects are held
+    /// weakly (see [`FinalizerTable`]).
     pub(crate) finalizers: FinalizerTable,
     /// The program-argument array: the single object behind the `ARGV`
     /// constant, `$*`, and the file-name queue that `ARGF` and
@@ -1040,7 +1040,7 @@ impl alloc::GC<RValue> for Globals {
         }
         // `at_exit` handlers and `ObjectSpace` finalizer callables are GC
         // roots: nothing else references them, yet they must survive until
-        // they run at program termination.
+        // they run.
         for v in &self.at_exit_handlers {
             v.mark(alloc);
         }

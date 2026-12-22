@@ -1264,6 +1264,17 @@ and the options blob are per prism version.
    the interpreter from inside a collection. `stdlib/weakref.rb` is CRuby's
    own, unmodified, on top of it. `ObjectSpace::WeakKeyMap` is still absent.
 
+   `ObjectSpace.define_finalizer` uses the same window: the table
+   (`globals::FinalizerTable`) holds its objects weakly, an entry whose
+   object was not marked is noted there, and the object is then marked
+   again and kept through that one collection — `object_id` is the
+   address, and its finalizer is handed that id. The finalizers run at
+   the safepoint that ran the collection (`execute_gc` →
+   `Executor::run_pending_finalizers`), never inside it, and the next
+   collection frees the object. A test's finalizer must not be a Proc
+   literal written where its object is a local or an argument of the same
+   call: the Proc's frame would hold the object (`doc/gc.md` §6.6).
+
 6. **Library path**: `build.rs` does **not** invoke a host `ruby` for `$LOAD_PATH` / `RUBY_VERSION` (those come from the vendored snapshot). Host-installed *non-default* gems are discovered at run time by `src/ruby_probe.rs`, which invokes a host `ruby` once if present and caches `~/.monoruby/{library_path,gem_path}`. That cache is the **only** place a non-default gem's `lib/` is listed — rubygems boots lazily (`builtins/gem_prelude.rb` autoloads `Gem`), so CRuby's spec-index `require` fallback is not installed at startup. `ruby_probe::cache_is_stale` therefore re-probes whenever `library_path` is older than any `<gem root>/specifications` directory — so a `gem install` becomes visible on the next start — and whenever **every** cached gem root has vanished (the probed Ruby was removed wholesale, e.g. an rbenv version upgrade deleted the old tree); `MONORUBY_REPROBE=1` forces a probe regardless.
 
    *Which* Ruby gets probed is not simply `ruby` on `PATH`. The CRuby release monoruby conforms to lives in the source as `ruby_probe::COMPAT_RUBY_VERSION` (baked by `build.rs` from `vendor/ruby-stdlib/.ruby-version`, with `FALLBACK_RUBY_VERSION` as the compiled-in stand-in) and is also what `RUBY_VERSION` reports. `host_ruby::find` (the `host_ruby` crate, shared with the test harness and `bin/test` — gotcha 3) ranks `ruby` on `PATH` together with every versioned install of rbenv / rvm / asdf / mise by distance from it — same `major.minor` first, then nearest teeny, newer winning an exact tie, `PATH` winning ties overall — and takes the closest, as the absolute path of its executable. The versioned installs are read off directory names, so that costs `read_dir` and no spawn. The winner is recorded in `~/.monoruby/probed_ruby` (executable + version), and `ruby_probe::preferred_ruby_changed` re-probes once a closer Ruby appears — an `rbenv install` of the pinned version, or a `.ruby-version` switch that moved `ruby` off it — which is what keeps the cache from describing a Ruby whose default gems disagree with the vendored stdlib. `MONORUBY_RUBY=<path>` pins one explicitly and suppresses both the ranking and that re-probe. If no host Ruby is found, those caches stay empty and a warning is printed at startup, but the vendored stdlib still loads from the per-version install root (`~/.monoruby/v<version>/lib`).
