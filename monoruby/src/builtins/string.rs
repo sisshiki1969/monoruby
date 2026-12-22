@@ -5889,10 +5889,16 @@ fn mustnot_broken(inner: &RStringInner) -> Result<()> {
     if inner.is_valid_encoding() {
         return Ok(());
     }
-    Err(MonorubyErr::argumenterr(format!(
+    Err(broken_receiver(inner))
+}
+
+/// The refusal of [`mustnot_broken`].
+#[cold]
+fn broken_receiver(inner: &RStringInner) -> MonorubyErr {
+    MonorubyErr::argumenterr(format!(
         "invalid byte sequence in {}",
         inner.encoding().name()
-    )))
+    ))
 }
 
 /// True for the encodings a character can span more than one byte in —
@@ -11916,11 +11922,11 @@ fn delete(
 ) -> Result<Value> {
     if !all_strings(args.iter().copied()) {
         return converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
-            let result = delete_compute(vm, globals, self_, args)?;
+            let result = delete_compute(vm, globals, self_, args, false)?;
             Ok(Value::string_from_inner(result))
         });
     }
-    let result = delete_compute(vm, globals, lfp.self_val(), args)?;
+    let result = delete_compute(vm, globals, lfp.self_val(), args, false)?;
     Ok(Value::string_from_inner(result))
 }
 
@@ -11941,8 +11947,9 @@ fn delete_(
     _: BytecodePtr,
     #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    lfp.self_val().ensure_string_mutable(vm, globals)?;
-    let result = delete_compute(vm, globals, lfp.self_val(), rest)?;
+    // The frozen check is inside, where `rb_str_delete_bang` has it:
+    // after the sets are read (#2662).
+    let result = delete_compute(vm, globals, lfp.self_val(), rest, true)?;
     let mut self_ = lfp.self_val();
     if result.as_bytes().len() == self_.as_rstring_inner().as_bytes().len() {
         return Ok(Value::nil());
@@ -11951,24 +11958,55 @@ fn delete_(
     Ok(self_)
 }
 
-/// Shared body of `String#delete` / `String#delete!`. Has a byte-level
-/// fast path for ASCII receivers and falls back to `chars()` for
-/// multibyte content.
+///
+/// Where `delete!` / `squeeze!` turn from their arguments to the
+/// receiver: CRuby's `str_modify_keep_cr`, which comes after every set is
+/// converted, checked against the receiver's encoding and parsed, and
+/// before the walk that refuses a broken receiver. So a frozen receiver
+/// reports a bad argument first, and its FrozenError before its own
+/// invalid bytes (#2662). `bang` is false for the non-bang forms, which
+/// build a new String. (`tr!` / `tr_s!` keep the same order in
+/// [`tr_bang`].)
+///
+#[inline(always)]
+fn sets_read(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_val: Value,
+    bang: bool,
+) -> Result<()> {
+    if bang {
+        self_val.ensure_string_mutable(vm, globals)?;
+    }
+    Ok(())
+}
+
+/// Shared body of `String#delete` / `String#delete!` (`bang`: see
+/// [`sets_read`]). Has a byte-level fast path for ASCII receivers and
+/// falls back to `chars()` for multibyte content.
 fn delete_compute(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
     args: &[Value],
+    bang: bool,
 ) -> Result<RStringInner> {
+    let inner = self_val.as_rstring_inner();
+    // `rb_str_delete_bang` leaves an empty receiver before it counts,
+    // converts or parses its arguments, and before it asks whether the
+    // receiver is frozen: `"".freeze.delete!` is nil.
+    if inner.as_bytes().is_empty() {
+        return Ok(RStringInner::from_encoding_scanned(&[], inner.encoding()));
+    }
     if args.is_empty() {
         return Err(MonorubyErr::argumenterr(
             "wrong number of arguments (given 0, expected 1+)",
         ));
     }
-    let inner = self_val.as_rstring_inner();
     check_selector_encodings(globals, &inner, args)?;
-    mustnot_broken(&inner)?;
     if let Some(b) = single_ascii_byte_set(args, &inner) {
+        // An ASCII-only or valid UTF-8 receiver: never a broken one.
+        sets_read(vm, globals, self_val, bang)?;
         let bytes = inner.as_bytes();
         let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::with_capacity(bytes.len());
         let mut last = 0;
@@ -11982,6 +12020,8 @@ fn delete_compute(
     // Non-UTF-8 receiver: delete by character via the encoding-aware
     // iterator.
     if let Some(sets2) = nonutf8_charsets(globals, &inner, args)? {
+        sets_read(vm, globals, self_val, bang)?;
+        mustnot_broken(&inner)?;
         let enc = inner.encoding();
         let mut out: SmallVec<[u8; STRING_INLINE_CAP]> =
             SmallVec::with_capacity(inner.as_bytes().len());
@@ -11996,15 +12036,15 @@ fn delete_compute(
     // The `char`-space sets are parsed only once the character walk
     // below has declined this receiver: parsing them means reading the
     // sets through the surrogate view, where a Shift_JIS `"ぁ-ん"` is a
-    // descending byte range and raises.
-    let strs: Vec<String> = args
+    // descending byte range and raises. Each set is converted and parsed
+    // before the next one is looked at, as in `rb_str_delete_bang`'s
+    // loop: `delete("z-a", 1)` is the invalid range, not the TypeError.
+    let sets: Vec<Charset> = args
         .iter()
-        .map(|arg| tr_set_view(vm, globals, *arg))
-        .collect::<Result<Vec<_>>>()?;
-    let sets: Vec<Charset> = strs
-        .iter()
-        .map(|s| Charset::parse(s))
+        .map(|arg| Charset::parse(&tr_set_view(vm, globals, *arg)?))
         .collect::<Result<_>>()?;
+    sets_read(vm, globals, self_val, bang)?;
+    mustnot_broken(&inner)?;
 
     if inner.is_ascii_only() {
         let bytes = inner.as_bytes();
@@ -12084,37 +12124,67 @@ fn tr(
     arg1: Value,
 ) -> Result<Value> {
     if all_strings([arg0, arg1]) {
-        return tr_body(vm, globals, arg0, arg1, lfp.self_val());
+        return tr_body(vm, globals, arg0, arg1, lfp.self_val(), false, None);
     }
     converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
-        tr_body(vm, globals, arg0, arg1, self_)
+        let converted = tr_convert_sets(vm, globals, arg0, arg1)?;
+        tr_body(vm, globals, arg0, arg1, self_, false, Some(converted))
     })
 }
 
-#[inline]
+///
+/// The body of `String#tr` (`squeeze` false) and `String#tr_s`, in the
+/// order of [`tr_bang`] without its frozen check: CRuby runs `tr_trans`
+/// on a copy of the receiver. `converted` is [`tr_convert_sets`]'s
+/// answer when a set was not a String.
+///
+#[inline(always)]
 fn tr_body(
     vm: &mut Executor,
     globals: &mut Globals,
     arg0: Value,
     arg1: Value,
     self_: Value,
+    squeeze: bool,
+    converted: Option<(String, String)>,
 ) -> Result<Value> {
     let inner = self_.as_rstring_inner();
+    // An empty receiver is asked nothing more, and neither are the
+    // sets: `"".tr("z-a", "b")` is "".
+    if inner.as_bytes().is_empty() {
+        return Ok(Value::string_from_inner(
+            RStringInner::from_encoding_scanned(&[], inner.encoding()),
+        ));
+    }
     check_tr_arg_encodings(globals, &inner, arg0, arg1)?;
-    // `#tr` walks characters only where the encoding has them.
-    mustnot_broken_multibyte(inner)?;
+    // The walk is what meets a broken receiver's invalid bytes, after
+    // the sets are parsed: a bad set is reported first.
+    let broken = tr_refuses_receiver(inner, squeeze);
     // The character walk goes first: the paths below read the sets
     // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
     // descending byte range and raises before anything has matched.
     if let Some((enc, f, t)) = tr_sets_cp(globals, &inner, arg0, arg1)? {
-        let (b, _) = tr_translate_cp(&inner, enc, &f, &t, false)?;
+        if broken {
+            tr_parse_cp_sets(&f, &t)?;
+            return Err(broken_receiver(inner));
+        }
+        let (b, _) = tr_translate_cp(&inner, enc, &f, &t, squeeze)?;
         return Ok(Value::string_from_inner(
             RStringInner::from_encoding_scanned(&b, enc),
         ));
     }
-    let from = tr_set_view(vm, globals, arg0)?;
-    let to = tr_set_view(vm, globals, arg1)?;
-    if let Some((bytes, _)) = ascii_tr_translate(inner, &from, &to, false)? {
+    let (from, to) = match converted {
+        Some(sets) => sets,
+        None => {
+            let from = tr_set_view(vm, globals, arg0)?;
+            (from, tr_set_view(vm, globals, arg1)?)
+        }
+    };
+    if broken {
+        tr_build_map(&from, &to)?;
+        return Err(broken_receiver(inner));
+    }
+    if let Some((bytes, _)) = ascii_tr_translate(inner, &from, &to, squeeze)? {
         return Ok(Value::string_from_inner(RStringInner::from_ascii_bytes(
             bytes,
             inner.encoding(),
@@ -12122,8 +12192,26 @@ fn tr_body(
     }
     let mapped = inner.needs_byte_mapping();
     let rec = inner.regex_view()?;
-    let (res, _) = tr_translate(&rec, &from, &to, false)?;
+    let (res, _) = tr_translate(&rec, &from, &to, squeeze)?;
     Ok(transform_result(&res, self_, mapped))
+}
+
+///
+/// The two sets of `tr` / `tr_s` / `tr!` / `tr_s!` when one of them is
+/// not a String. `tr_trans` converts both (`StringValue`) before it
+/// looks at anything else: such a set is a TypeError even for an empty
+/// receiver, and before the other set is checked against the receiver's
+/// encoding. A converted set takes the `char` path.
+///
+#[cold]
+fn tr_convert_sets(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg0: Value,
+    arg1: Value,
+) -> Result<(String, String)> {
+    let from = tr_set_view(vm, globals, arg0)?;
+    Ok((from, tr_set_view(vm, globals, arg1)?))
 }
 
 ///
@@ -12141,32 +12229,98 @@ fn tr_(
     arg0: Value,
     arg1: Value,
 ) -> Result<Value> {
-    lfp.self_val().ensure_string_mutable(vm, globals)?;
-    check_tr_arg_encodings(
-        globals,
-        &lfp.self_val().as_rstring_inner(),
-        arg0,
-        arg1,
-    )?;
-    mustnot_broken_multibyte(&lfp.self_val().as_rstring_inner())?;
-    let mut self_ = lfp.self_val();
+    tr_bang(vm, globals, lfp.self_val(), arg0, arg1, false)
+}
+
+///
+/// Whether `tr` / `tr_s` refuse this receiver as broken in its own
+/// encoding ([`mustnot_broken`]): `#tr_s` squeezes, which CRuby refuses
+/// on any broken receiver; `#tr` walks characters only where the
+/// encoding has them ([`mustnot_broken_multibyte`]).
+///
+#[inline(always)]
+fn tr_refuses_receiver(inner: &RStringInner, squeeze: bool) -> bool {
+    !inner.is_valid_encoding() && (squeeze || multibyte_encoding(inner.encoding()))
+}
+
+///
+/// `tr!` / `tr_s!` on a receiver that is broken in its own encoding.
+/// CRuby meets the invalid bytes only in its walk, which comes after the
+/// sets are parsed and after `str_modify_keep_cr`: a bad set (`parsed`)
+/// is reported first, then a frozen receiver, then the invalid bytes.
+///
+#[cold]
+fn tr_bang_broken_receiver(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_: Value,
+    parsed: Result<()>,
+) -> MonorubyErr {
+    match parsed.and_then(|_| self_.ensure_string_mutable(vm, globals)) {
+        Ok(()) => broken_receiver(self_.as_rstring_inner()),
+        Err(err) => err,
+    }
+}
+
+///
+/// The body of `String#tr!` (`squeeze` false) and `String#tr_s!`.
+///
+/// The order is `tr_trans`'s: both sets are converted; an empty receiver
+/// is nil; the sets are checked against the receiver's encoding and
+/// parsed; only then is the receiver asked whether it may be modified
+/// (#2662), and walked.
+///
+#[inline(always)]
+fn tr_bang(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_: Value,
+    arg0: Value,
+    arg1: Value,
+    squeeze: bool,
+) -> Result<Value> {
+    let converted = if arg0.is_rstring().is_some() && arg1.is_rstring().is_some() {
+        None
+    } else {
+        Some(tr_convert_sets(vm, globals, arg0, arg1)?)
+    };
+    // An empty receiver is asked nothing more, and neither are the
+    // sets: `"".freeze.tr!("z-a", "b")` is nil.
+    if self_.as_rstring_inner().as_bytes().is_empty() {
+        return Ok(Value::nil());
+    }
+    check_tr_arg_encodings(globals, &self_.as_rstring_inner(), arg0, arg1)?;
+    let broken = tr_refuses_receiver(self_.as_rstring_inner(), squeeze);
     // The character walk goes first: the paths below read the sets
     // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
     // descending byte range and raises before anything has matched.
-    if let Some((enc, f, t)) =
-        tr_sets_cp(globals, &self_.as_rstring_inner(), arg0, arg1)?
-    {
-        let (b, changed) = tr_translate_cp(&self_.as_rstring_inner(), enc, &f, &t, false)?;
+    if let Some((enc, f, t)) = tr_sets_cp(globals, &self_.as_rstring_inner(), arg0, arg1)? {
+        if broken {
+            let parsed = tr_parse_cp_sets(&f, &t).map(|_| ());
+            return Err(tr_bang_broken_receiver(vm, globals, self_, parsed));
+        }
+        let (b, changed) = tr_translate_cp(&self_.as_rstring_inner(), enc, &f, &t, squeeze)?;
+        self_.ensure_string_mutable(vm, globals)?;
         if !changed {
             return Ok(Value::nil());
         }
         self_.replace_with_inner(RStringInner::from_encoding_scanned(&b, enc));
         return Ok(self_);
     }
-    let from = tr_set_view(vm, globals, arg0)?;
-    let to = tr_set_view(vm, globals, arg1)?;
-    let fast = ascii_tr_translate(self_.as_rstring_inner(), &from, &to, false)?;
+    let (from, to) = match converted {
+        Some(sets) => sets,
+        None => {
+            let from = tr_set_view(vm, globals, arg0)?;
+            (from, tr_set_view(vm, globals, arg1)?)
+        }
+    };
+    if broken {
+        let parsed = tr_build_map(&from, &to).map(|_| ());
+        return Err(tr_bang_broken_receiver(vm, globals, self_, parsed));
+    }
+    let fast = ascii_tr_translate(self_.as_rstring_inner(), &from, &to, squeeze)?;
     if let Some((bytes, changed)) = fast {
+        self_.ensure_string_mutable(vm, globals)?;
         if !changed {
             return Ok(Value::nil());
         }
@@ -12178,7 +12332,8 @@ fn tr_(
     let mapped = inner.needs_byte_mapping();
     let enc = inner.encoding();
     let rec = inner.regex_view()?.into_owned();
-    let (res, changed) = tr_translate(&rec, &from, &to, false)?;
+    let (res, changed) = tr_translate(&rec, &from, &to, squeeze)?;
+    self_.ensure_string_mutable(vm, globals)?;
     if !changed {
         return Ok(Value::nil());
     }
@@ -12210,46 +12365,12 @@ fn tr_s(
     arg1: Value,
 ) -> Result<Value> {
     if all_strings([arg0, arg1]) {
-        return tr_s_body(vm, globals, arg0, arg1, lfp.self_val());
+        return tr_body(vm, globals, arg0, arg1, lfp.self_val(), true, None);
     }
     converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
-        tr_s_body(vm, globals, arg0, arg1, self_)
+        let converted = tr_convert_sets(vm, globals, arg0, arg1)?;
+        tr_body(vm, globals, arg0, arg1, self_, true, Some(converted))
     })
-}
-
-#[inline]
-fn tr_s_body(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    arg0: Value,
-    arg1: Value,
-    self_: Value,
-) -> Result<Value> {
-    let inner = self_.as_rstring_inner();
-    check_tr_arg_encodings(globals, &inner, arg0, arg1)?;
-    // `#tr_s` squeezes, which CRuby refuses on any broken receiver.
-    mustnot_broken(inner)?;
-    // The character walk goes first: the paths below read the sets
-    // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
-    // descending byte range and raises before anything has matched.
-    if let Some((enc, f, t)) = tr_sets_cp(globals, &inner, arg0, arg1)? {
-        let (b, _) = tr_translate_cp(&inner, enc, &f, &t, true)?;
-        return Ok(Value::string_from_inner(
-            RStringInner::from_encoding_scanned(&b, enc),
-        ));
-    }
-    let from = tr_set_view(vm, globals, arg0)?;
-    let to = tr_set_view(vm, globals, arg1)?;
-    if let Some((bytes, _)) = ascii_tr_translate(inner, &from, &to, true)? {
-        return Ok(Value::string_from_inner(RStringInner::from_ascii_bytes(
-            bytes,
-            inner.encoding(),
-        )));
-    }
-    let mapped = inner.needs_byte_mapping();
-    let rec = inner.regex_view()?;
-    let (res, _) = tr_translate(&rec, &from, &to, true)?;
-    Ok(transform_result(&res, self_, mapped))
 }
 
 ///
@@ -12267,53 +12388,7 @@ fn tr_s_(
     arg0: Value,
     arg1: Value,
 ) -> Result<Value> {
-    lfp.self_val().ensure_string_mutable(vm, globals)?;
-    check_tr_arg_encodings(
-        globals,
-        &lfp.self_val().as_rstring_inner(),
-        arg0,
-        arg1,
-    )?;
-    mustnot_broken(&lfp.self_val().as_rstring_inner())?;
-    let mut self_ = lfp.self_val();
-    // The character walk goes first: the paths below read the sets
-    // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
-    // descending byte range and raises before anything has matched.
-    if let Some((enc, f, t)) =
-        tr_sets_cp(globals, &self_.as_rstring_inner(), arg0, arg1)?
-    {
-        let (b, changed) = tr_translate_cp(&self_.as_rstring_inner(), enc, &f, &t, true)?;
-        if !changed {
-            return Ok(Value::nil());
-        }
-        self_.replace_with_inner(RStringInner::from_encoding_scanned(&b, enc));
-        return Ok(self_);
-    }
-    let from = tr_set_view(vm, globals, arg0)?;
-    let to = tr_set_view(vm, globals, arg1)?;
-    let fast = ascii_tr_translate(self_.as_rstring_inner(), &from, &to, true)?;
-    if let Some((bytes, changed)) = fast {
-        if !changed {
-            return Ok(Value::nil());
-        }
-        let enc = self_.as_rstring_inner().encoding();
-        self_.replace_with_inner(RStringInner::from_ascii_bytes(bytes, enc));
-        return Ok(self_);
-    }
-    let inner = self_.as_rstring_inner();
-    let mapped = inner.needs_byte_mapping();
-    let enc = inner.encoding();
-    let rec = inner.regex_view()?.into_owned();
-    let (res, changed) = tr_translate(&rec, &from, &to, true)?;
-    if !changed {
-        return Ok(Value::nil());
-    }
-    if mapped {
-        self_.replace_with_inner(RStringInner::from_mapped_utf8(&res, enc));
-    } else {
-        self_.replace_str(&res);
-    }
-    Ok(self_)
+    tr_bang(vm, globals, lfp.self_val(), arg0, arg1, true)
 }
 
 /// Byte-level `tr` / `tr_s` for ASCII receivers. Returns
@@ -12609,6 +12684,18 @@ fn tr_sets_cp(
     Ok(Some((enc, from, to)))
 }
 
+/// The two sets of [`tr_translate_cp`], parsed: every error a set can
+/// raise there comes from here. No replacement set at all is `None`.
+fn tr_parse_cp_sets(from: &[u32], to: &[u32]) -> Result<(CpCharset, Option<CpCharset>)> {
+    let from_set = CpCharset::parse(from)?;
+    let to_set = if to.is_empty() {
+        None
+    } else {
+        Some(CpCharset::parse_literal(to)?)
+    };
+    Ok((from_set, to_set))
+}
+
 /// `tr` / `tr_s` over a receiver whose characters are its own bytes:
 /// the walk is per character, and the sets are compared on the
 /// codepoints of [`mbc_codepoint`], so a Shift_JIS `"あ"` is one
@@ -12620,12 +12707,7 @@ fn tr_translate_cp(
     to: &[u32],
     squeeze: bool,
 ) -> Result<(SmallVec<[u8; STRING_INLINE_CAP]>, bool)> {
-    let from_set = CpCharset::parse(from)?;
-    let to_set = if to.is_empty() {
-        None
-    } else {
-        Some(CpCharset::parse_literal(to)?)
-    };
+    let (from_set, to_set) = tr_parse_cp_sets(from, to)?;
     // The pairing CRuby builds: each `from` character takes the `to`
     // character written at the same position, the last one repeating
     // for however many are left over.
@@ -12811,13 +12893,16 @@ fn count(
     let self_ = lfp.self_val();
     let inner = self_.as_rstring_inner();
     check_selector_encodings(globals, inner, args)?;
-    mustnot_broken(inner)?;
     if let Some(b) = single_ascii_byte_set(args, inner) {
+        // An ASCII-only or valid UTF-8 receiver: never a broken one.
         let n = memchr::memchr_iter(b, inner.as_bytes()).count();
         return Ok(Value::integer(n as i64));
     }
-    // Non-UTF-8 receiver: walk the encoding-aware char iterator.
+    // Non-UTF-8 receiver: walk the encoding-aware char iterator. The
+    // walk is what meets a broken receiver's invalid bytes, after the
+    // sets are read: a bad set is reported first (`rb_str_count`).
     if let Some(sets) = nonutf8_charsets(globals, &inner, args)? {
+        mustnot_broken(inner)?;
         let enc = inner.encoding();
         let mut c = 0i64;
         for ch in inner.iter_char_bytes() {
@@ -12831,15 +12916,14 @@ fn count(
     // The `char`-space sets are parsed only once the character walk
     // below has declined this receiver: parsing them means reading the
     // sets through the surrogate view, where a Shift_JIS `"ぁ-ん"` is a
-    // descending byte range and raises.
-    let strs: Vec<String> = args
+    // descending byte range and raises. Each set is converted and parsed
+    // before the next one is looked at: `count("z-a", 1)` is the invalid
+    // range, not the TypeError.
+    let sets: Vec<Charset> = args
         .iter()
-        .map(|arg| tr_set_view(vm, globals, *arg))
-        .collect::<Result<Vec<_>>>()?;
-    let sets: Vec<Charset> = strs
-        .iter()
-        .map(|s| Charset::parse(s))
+        .map(|arg| Charset::parse(&tr_set_view(vm, globals, *arg)?))
         .collect::<Result<_>>()?;
+    mustnot_broken(inner)?;
 
     // ASCII haystack fast path: bitmap test per byte, branchless
     // `all(...)` over the intersection of sets.
@@ -12885,11 +12969,11 @@ fn squeeze(
 ) -> Result<Value> {
     if !all_strings(rest.iter().copied()) {
         return converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
-            let inner = squeeze_compute(vm, globals, self_, rest)?;
+            let inner = squeeze_compute(vm, globals, self_, rest, false)?;
             Ok(Value::string_from_inner(inner))
         });
     }
-    let inner = squeeze_compute(vm, globals, lfp.self_val(), rest)?;
+    let inner = squeeze_compute(vm, globals, lfp.self_val(), rest, false)?;
     Ok(Value::string_from_inner(inner))
 }
 
@@ -12907,8 +12991,9 @@ fn squeeze_(
     _: BytecodePtr,
     #[variadic] rest: &[Value],
 ) -> Result<Value> {
-    lfp.self_val().ensure_string_mutable(vm, globals)?;
-    let result = squeeze_compute(vm, globals, lfp.self_val(), rest)?;
+    // The frozen check is inside, where `rb_str_squeeze_bang` has it:
+    // after the sets are read (#2662).
+    let result = squeeze_compute(vm, globals, lfp.self_val(), rest, true)?;
     let mut self_ = lfp.self_val();
     if result.as_bytes() == self_.as_rstring_inner().as_bytes() {
         return Ok(Value::nil());
@@ -12919,17 +13004,19 @@ fn squeeze_(
 
 /// Apply the squeeze. Empty argument list squeezes every character.
 /// Has a byte-level fast path for ASCII receivers, falls back to a
-/// `chars()` walk otherwise.
+/// `chars()` walk otherwise. `bang`: see [`sets_read`].
 fn squeeze_compute(
     vm: &mut Executor,
     globals: &mut Globals,
     self_val: Value,
     args: &[Value],
+    bang: bool,
 ) -> Result<RStringInner> {
     let inner = self_val.as_rstring_inner();
     check_selector_encodings(globals, &inner, args)?;
-    mustnot_broken_multibyte(&inner)?;
     if let Some(b) = single_ascii_byte_set(args, &inner) {
+        // An ASCII-only or valid UTF-8 receiver: never a broken one.
+        sets_read(vm, globals, self_val, bang)?;
         let bytes = inner.as_bytes();
         let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::with_capacity(bytes.len());
         let mut prev_hit = false;
@@ -12949,6 +13036,8 @@ fn squeeze_compute(
     // Non-UTF-8 receiver: collapse runs of identical *characters*
     // via the encoding-aware iterator.
     if let Some(sets2) = nonutf8_charsets(globals, &inner, args)? {
+        sets_read(vm, globals, self_val, bang)?;
+        mustnot_broken_multibyte(&inner)?;
         let enc = inner.encoding();
         let squeeze_all2 = sets2.is_empty();
         let mut out: SmallVec<[u8; STRING_INLINE_CAP]> =
@@ -12968,15 +13057,15 @@ fn squeeze_compute(
     // The `char`-space sets are parsed only once the character walk
     // above has declined this receiver: parsing them means reading the
     // sets through the surrogate view, where a Shift_JIS `"ぁ-ん"` is a
-    // descending byte range and raises.
-    let strs: Vec<String> = args
+    // descending byte range and raises. Each set is converted and parsed
+    // before the next one is looked at, as in `rb_str_squeeze_bang`'s
+    // loop: `squeeze("z-a", 1)` is the invalid range, not the TypeError.
+    let sets: Vec<Charset> = args
         .iter()
-        .map(|a| tr_set_view(vm, globals, *a))
-        .collect::<Result<Vec<_>>>()?;
-    let sets: Vec<Charset> = strs
-        .iter()
-        .map(|s| Charset::parse(s))
+        .map(|a| Charset::parse(&tr_set_view(vm, globals, *a)?))
         .collect::<Result<_>>()?;
+    sets_read(vm, globals, self_val, bang)?;
+    mustnot_broken_multibyte(&inner)?;
     let squeeze_all = sets.is_empty();
 
     // ASCII fast path: branchless byte-test against the intersection,
