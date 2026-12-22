@@ -112,7 +112,37 @@ impl Codegen {
     }*/
 
     ///
+    /// The guard in front of a `recv.call(..)` compiled as a yield
+    /// (`AsmInst::Yield` with `proc`): the value in *slot* is a Proc with
+    /// a block body of its own, over an outer frame. Anything else leaves
+    /// through *deopt* — a `Symbol#to_proc` Proc above all, which calls
+    /// the named method and is left to the native `Proc#call`:
+    /// `__callee__` and its relatives in that method read the Symbol off
+    /// that method's frame.
+    ///
+    /// ### destroy
+    /// - rdi
+    ///
+    pub(crate) fn guard_block_proc(&mut self, slot: SlotId, deopt: &DestLabel) {
+        monoasm! { &mut self.jit,
+            movq rdi, [r14 - (conv(slot))];
+            testq rdi, 0b111;
+            jnz  deopt;
+            cmpb [rdi + (RVALUE_OFFSET_TY)], (ObjTy::PROC.get());
+            jne  deopt;
+            cmpl [rdi + (PROC_FUNCID_OFFSET)], (SYMBOL_TO_PROC_BODY_FUNCID.get());
+            jeq  deopt;
+            cmpq [rdi + (PROC_OUTER_OFFSET)], 0;
+            jeq  deopt;
+        }
+    }
+
+    ///
     /// Set up a callee block frame for yield.
+    ///
+    /// *proc* is the slot of the Proc to call, for a `recv.call(..)`
+    /// compiled as a yield (`proc_call_inline`); `None` is a `yield` to
+    /// the frame's block.
     ///
     /// ### out
     /// - rax: return value
@@ -132,142 +162,88 @@ impl Codegen {
         let done = self.jit.label();
         let slow = self.jit.label();
         let resolved = self.jit.label();
-        // The block of a method body sits in its own frame. A Proc there
-        // carries its outer frame (always a heap frame, so never an
-        // invalidated one) and FuncId, and a Symbol is called by name, so
-        // neither needs `get_yield_data`: that is for a block literal of
-        // the caller (found by walking the frames, at every yield since
-        // the caller's frame may have moved to the heap), for a `yield`
-        // written inside a block, and for the errors.
+        // rax <- outer, rdx <- FuncId at `resolved`.
+        //
+        // A Proc carries its outer frame (always a heap frame, so never
+        // an invalidated one) and FuncId, so it is resolved here: the
+        // receiver of a `call`, or the block of a method body, which
+        // sits in the frame itself. The block literal of a caller (a
+        // proxy) and a `yield` written inside a block go through the
+        // shared `yield_block` / `yield_proxy`, still without leaving
+        // machine code. `get_yield_data` is left with a Symbol, an
+        // object to convert, a literal in another fiber, and the errors.
+        //
+        // `yield x` to a bare `&:sym`: `x.sym`, with no call site to read.
         let symbol1 = match simple {
             Some((args, 1)) if proc.is_none() => Some((args, self.jit.label())),
             _ => None,
         };
-        let p2646 = std::env::var("MONORUBY_P2646").is_ok();
-        let inblock = self.jit.label();
-        let home = self.jit.label();
-        let proxy = self.jit.label();
-        let symproc = self.jit.label();
-        // rdi <- the frame whose block `yield` refers to
         if let Some(proc) = proc {
-            // P2644: the Proc is the receiver of `call`.
+            // A Proc with a body of its own and an outer frame:
+            // `guard_block_proc` has just said so.
             monoasm! { &mut self.jit,
                 movq rax, [r14 - (conv(proc))];
+                movl rdx, [rax + (PROC_FUNCID_OFFSET)];
+                movq rax, [rax + (PROC_OUTER_OFFSET)];
             }
         } else {
+            let in_block = self.jit.label();
+            let proxy = self.jit.label();
+            let yield_block = self.yield_block.clone();
+            let yield_proxy = self.yield_proxy.clone();
             monoasm! { &mut self.jit,
-                movq rdi, r14;
                 movq rax, [r14 - (LFP_OUTER)];
                 testq rax, rax;
-                jnz  inblock;
-            home:
-                movq rax, [rdi - (LFP_BLOCK)];
+                jnz  in_block;
+                movq rax, [r14 - (LFP_BLOCK)];
             }
-        }
-        if let Some((_, symbol1)) = &symbol1 {
-            monoasm! { &mut self.jit,
-                movzxb rdx, [rdi - (LFP_BLOCK)];
-                cmpq rdx, (TAG_SYMBOL);
-                jeq  symbol1;
+            if let Some((_, symbol1)) = &symbol1 {
+                monoasm! { &mut self.jit,
+                    movzxb rdx, [r14 - (LFP_BLOCK)];
+                    cmpq rdx, (TAG_SYMBOL);
+                    jeq  symbol1;
+                }
             }
-        }
-        monoasm! { &mut self.jit,
-            testq rax, rax;
-            jz   slow;
-            testq rax, 0b1;
-            jnz  proxy;
-            testq rax, 0b111;
-            jnz  slow;
-            cmpb [rax + (RVALUE_OFFSET_TY)], (ObjTy::PROC.get());
-            jne  slow;
-            movl rdx, [rax + (PROC_FUNCID_OFFSET)];
-            cmpl rdx, (SYMBOL_TO_PROC_BODY_FUNCID.get());
-            jeq  symproc;
-            movq rax, [rax + (PROC_OUTER_OFFSET)];
-            testq rax, rax;
-            jz   slow;
-        resolved:
-        }
-        self.jit.select_page(1);
-        if proc.is_some() {
-            // `:sym.to_proc.call(x)`: the symbol's frame, no FuncId, as
-            // `get_yield_data` answers for it.
             monoasm! { &mut self.jit,
-            symproc:
+                testq rax, 0b1;
+                jnz  proxy;
+                testq rax, rax;
+                jz   slow;
+                testq rax, 0b111;
+                jnz  slow;
+            }
+            self.jit.select_page(1);
+            monoasm! { &mut self.jit,
+            in_block:
+                call yield_block;
+                testq rax, rax;
+                jnz  resolved;
+                jmp  slow;
+            proxy:
+                movq rdi, r14;
+                call yield_proxy;
+                testq rax, rax;
+                jnz  resolved;
+                jmp  slow;
+            }
+            self.jit.select_page(0);
+            monoasm! { &mut self.jit,
+                cmpb [rax + (RVALUE_OFFSET_TY)], (ObjTy::PROC.get());
+                jne  slow;
+                movl rdx, [rax + (PROC_FUNCID_OFFSET)];
                 movq rax, [rax + (PROC_OUTER_OFFSET)];
                 testq rax, rax;
                 jz   slow;
-                xorq rdx, rdx;
-                jmp  resolved;
-            }
-        } else {
-            monoasm! { &mut self.jit,
-            symproc:
-                jmp  slow;
+                // A `Symbol#to_proc` Proc: the named method is called
+                // from this frame, rax being the symbol's frame.
+                cmpl rdx, (SYMBOL_TO_PROC_BODY_FUNCID.get());
+                jeq  symbol;
             }
         }
-        if proc.is_some() {
-            self.jit.bind_label(home.clone());
-        }
-        if p2646 {
-            let find = self.jit.label();
-            let found = self.jit.label();
-            let hop = self.jit.label();
-            monoasm! { &mut self.jit,
-            inblock:
-                movq rdi, rax;
-                movq rax, [rdi - (LFP_OUTER)];
-                testq rax, rax;
-                jnz  inblock;
-                jmp  home;
-            // A block literal of a caller (a proxy: FuncId and the number
-            // of control frames from the home frame to the literal's).
-            proxy:
-                movq rsi, [rbx + (EXECUTOR_CFP)];
-            find:
-                cmpq rdi, [rsi - (CFP_LFP)];
-                jeq  found;
-                movq rsi, [rsi];
-                testq rsi, rsi;
-                jnz  find;
-                jmp  slow;
-            found:
-                movq rcx, rax;
-                shrq rcx, 1;
-                andq rcx, 0xffff;
-                jz   slow;
-            hop:
-                movq rsi, [rsi];
-                testq rsi, rsi;
-                jz   slow;
-                subq rcx, 1;
-                jnz  hop;
-                movq rdx, rax;
-                shrq rdx, 17;
-                movq rax, [rsi - (CFP_LFP)];
-                jmp  resolved;
-            }
-        } else {
-            monoasm! { &mut self.jit,
-            inblock:
-            proxy:
-                jmp slow;
-            }
-        }
-        self.jit.bind_label(slow);
-        if proc.is_some() {
-            // A `Symbol#to_proc` Proc, or not a Proc at all: what the
-            // native method does.
-            self.lfp_into(GP::Rdx);
-            monoasm! { &mut self.jit,
-                movq rdi, rbx;
-                movq rsi, r12;
-                movl rcx, (callid.get());
-                movq rax, (runtime::jit_proc_call_slow);
-                call rax;
-                jmp  done;
-            }
-        } else {
+        self.jit.bind_label(resolved.clone());
+        self.jit.select_page(1);
+        if proc.is_none() {
+            self.jit.bind_label(slow);
             self.get_proc_data();
             self.handle_error(&error);
             monoasm! { &mut self.jit,

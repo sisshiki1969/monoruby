@@ -347,25 +347,22 @@ fn call(
     #[variadic] args: &[Value],
     #[kw_rest] kw: Option<Value>,
 ) -> Result<Value> {
+    let proc = Proc::new(lfp.self_val());
+    // `Proc#call` is declared with keyword-rest, so trailing keyword
+    // arguments land in the kw-rest slot (after the variadic positional
+    // slots, `Lfp::variadic_kw`). Forward them to the block invoker
+    // so the *block's own* signature decides whether they bind to
+    // keyword parameters or fold into a trailing positional Hash
+    // (matches CRuby; previously these were dropped).
     let kw = match kw {
         Some(v) if v.ty() == Some(ObjTy::HASH) && !Hashmap::new(v).inner().is_empty() => {
             Some(Hashmap::new(v))
         }
         _ => None,
     };
-    crate::codegen::runtime::p_count(if lfp.block().is_some() { 1 } else if kw.is_some() { 2 } else { 0 });
-    proc_call_inner(vm, globals, lfp.self_val(), args, lfp.block(), kw)
-}
-
-pub(crate) fn proc_call_inner(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    recv: Value,
-    args: &[Value],
-    bh: Option<BlockHandler>,
-    kw: Option<Hashmap>,
-) -> Result<Value> {
-    let proc = Proc::new(recv);
+    // Fast path for Symbol#to_proc procs: dispatch directly so that the
+    // block passed to Proc#call is forwarded to the invoked method. The
+    // regular invoke_proc/block_invoker path currently drops block handlers.
     if proc.func_id() == SYMBOL_TO_PROC_BODY_FUNCID {
         let outer = proc
             .outer_lfp()
@@ -374,7 +371,11 @@ pub(crate) fn proc_call_inner(
             .self_val()
             .try_symbol()
             .expect("symbol-to-proc outer self is not a Symbol");
+        let bh = lfp.block();
         let Some((recv, rest)) = args.split_first() else {
+            // Keywords alone are the receiver: `:to_s.to_proc.call(k: 1)`
+            // is `{k: 1}.to_s` in CRuby, the body having no keyword
+            // parameters to bind them to.
             if let Some(kw) = kw {
                 return vm.dispatch_symbol_proc(
                     globals,
@@ -388,37 +389,53 @@ pub(crate) fn proc_call_inner(
             }
             return Err(MonorubyErr::argumenterr("no receiver given"));
         };
+        // Same dispatch as a yield to this proc, the arguments still
+        // rooted by this frame's slots.
         return vm.dispatch_symbol_proc(globals, symbol_id, outer, *recv, rest, bh, kw);
     }
+    let bh = lfp.block();
     vm.invoke_proc_with_block(globals, &proc, args, bh, kw)
 }
 
-/// P2644: `Proc#call` with plain positional arguments and no block, as
-/// the generic `yield` to a Proc.
-pub fn proc_call_inline(
+///
+/// `recv.call(..)` (and `recv.(..)`, `recv[..]`, `recv.yield(..)`,
+/// `recv === x`) with no block: the generic `yield`, to the Proc in the
+/// receiver's slot instead of the frame's block (`AsmInst::Yield` with
+/// `proc`).
+///
+/// A `yield` to a Proc and `Proc#call` are the same operation: the block
+/// frame is built on the caller's frame from the Proc's outer frame and
+/// FuncId, and the block's own entry binds the arguments as a proc or as
+/// a lambda does. So the native method's frame, its argument Array and
+/// the block invoker all go, and a call with the block's exact number of
+/// plain arguments copies them straight into its frame. `Proc#call`
+/// pushes no frame a backtrace would show, so nothing observable changes.
+///
+/// A call that passes a block is left to the native method: a `yield`
+/// has no block to hand on. So is a `Symbol#to_proc` Proc, which has no
+/// block body: the guard in front of the yield deopts on one, and a site
+/// that keeps meeting them is stamped and declined here from its
+/// recompile on (`AbstractState::compile_proc_call`).
+///
+fn proc_call_inline(
     state: &mut AbstractState,
     ir: &mut AsmIr,
-    _: &JitContext,
+    ctx: &JitContext,
     store: &Store,
     callid: CallSiteId,
     recv_class: Option<CachedClass>,
     _: Option<CachedClass>,
 ) -> bool {
-    if std::env::var("MONORUBY_P2644").is_err() {
-        return false;
-    }
     let callsite = &store[callid];
-    let strict = std::env::var("MONORUBY_P2644").is_ok_and(|v| v == "simple");
     if recv_class.is_none()
         || callsite.block_arg.is_some()
         || callsite.block_fid.is_some()
         || callsite.forwarding
-        || (strict && (!callsite.is_simple() || !callsite.hash_splat_pos().is_empty()))
+        || state.pc().impure_helper()
     {
         return false;
     }
-    let recv = callsite.recv;
-    state.compile_yield_to(ir, store, callid, Some(recv));
+    state.compile_proc_call(ir, ctx, store, callid);
     true
 }
 

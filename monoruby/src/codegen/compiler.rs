@@ -71,19 +71,6 @@ impl Codegen {
     /// operator inlined — like a method that was never compiled. Returns
     /// `false` when the wrapper has no stub (`--no-jit`, a trivial body).
     ///
-    /// P2646 (boost): let the warm-up stub of the wrapper at *entry* run
-    /// out at its next call.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn boost_jit_stub(&mut self, entry: monoasm::CodePtr) -> bool {
-        let Some(stub) = self.jit_stubs.get(&(entry.as_ptr() as u64)).cloned() else {
-            return false;
-        };
-        let counter = self.jit.get_label_address(&stub.counter).as_ptr() as *mut i32;
-        // SAFETY: as `rearm_jit_stub`.
-        unsafe { *counter = 1 };
-        true
-    }
-
     pub(crate) fn rearm_jit_stub(&mut self, entry: monoasm::CodePtr) -> bool {
         let Some(stub) = self.jit_stubs.get(&(entry.as_ptr() as u64)).cloned() else {
             return false;
@@ -1142,11 +1129,6 @@ pub(in crate::codegen) extern "C" fn jit_recompile_specialized(
 /// `entry_patch_point` is the stub's patch/slot pointer, forwarded verbatim to
 /// `compile_patch` (an entry to branch-patch on x86; an indirect-dispatch slot
 /// on aarch64).
-fn p2646_boost() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MONORUBY_P2646B").is_ok())
-}
-
 pub(in crate::codegen) extern "C" fn jit_profile_patch(
     globals: &mut Globals,
     lfp: Lfp,
@@ -1173,26 +1155,6 @@ pub(in crate::codegen) extern "C" fn jit_profile_patch(
                     .compile_patch(globals, lfp, entry_patch_point);
             });
         });
-        // P2646 (boost): a block compiled as a unit of its own was not
-        // inlined into its home: compile the home at its next call.
-        #[cfg(target_arch = "x86_64")]
-        if p2646_boost()
-            && let Some(outer) = lfp.outer()
-        {
-            let pfid = outer.func_id();
-            if let Some(piseq) = globals.store[pfid].is_iseq()
-                && !globals.store[piseq].has_jit_entry()
-            {
-                let pclass = outer.self_val().class();
-                globals.store[piseq].boost_self_class(pclass);
-                let label = globals.store[pfid].entry_label();
-                CODEGEN.with(|codegen| {
-                    let mut codegen = codegen.borrow_mut();
-                    let entry = codegen.jit.get_label_address(&label);
-                    codegen.boost_jit_stub(entry);
-                });
-            }
-        }
     } else {
         // Not hot yet — keep interpreting and sample again later, after the
         // interval the stub was armed with: `count_start_compile()` for the

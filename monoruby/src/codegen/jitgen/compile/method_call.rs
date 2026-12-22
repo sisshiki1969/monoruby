@@ -4209,14 +4209,38 @@ impl AbstractState {
         self.compile_yield_to(ir, store, callid, None)
     }
 
-    /// P2644: `proc` is the slot of the Proc to call (`recv.call(..)`),
-    /// `None` for a `yield` to the frame's block.
-    pub(crate) fn compile_yield_to(
+    ///
+    /// `recv.call(..)` on a Proc as the generic `yield` to it
+    /// (`builtins::proc::proc_call_inline`).
+    ///
+    /// A `Symbol#to_proc` Proc is not yielded to from here: the method it
+    /// names would be entered from this frame, with no `Proc#call` frame
+    /// for `__callee__` and its relatives to read the Symbol off. The
+    /// guard in front deopts on one, and a site that keeps meeting them
+    /// is stamped and takes the ordinary call from its recompile on
+    /// (`JitContext::pure_helper_miss`, as for a helper that declines).
+    ///
+    pub(crate) fn compile_proc_call(
+        &mut self,
+        ir: &mut AsmIr,
+        ctx: &JitContext,
+        store: &Store,
+        callid: CallSiteId,
+    ) {
+        self.compile_yield_to(ir, store, callid, Some(ctx))
+    }
+
+    ///
+    /// The generic `yield` at the call site *callid*: to the frame's
+    /// block, or, with *proc_call* ([`Self::compile_proc_call`]), to the
+    /// Proc that is the site's receiver.
+    ///
+    fn compile_yield_to(
         &mut self,
         ir: &mut AsmIr,
         store: &Store,
         callid: CallSiteId,
-        proc: Option<SlotId>,
+        proc_call: Option<&JitContext>,
     ) {
         let callinfo = &store[callid];
         let dst = callinfo.dst;
@@ -4224,6 +4248,21 @@ impl AbstractState {
         let using_fpr = self.get_using_fpr(ir);
         let error = ir.new_error(self);
         let evict = ir.new_evict();
+        let proc = proc_call.map(|ctx| {
+            // Before the continuation frame is laid out: the exit resumes
+            // the interpreter at this call.
+            let recv = callinfo.recv;
+            let miss = ctx.pure_helper_miss(self, ir);
+            ir.inline(move |r#gen, _, labels, _| {
+                let miss = r#gen.deopt_label(
+                    labels,
+                    miss,
+                    crate::jitgen::deopt_log::DeoptCause::Value(GP::Rdi),
+                );
+                r#gen.guard_block_proc(recv, &miss);
+            });
+            recv
+        });
         // Stack check only: the block body polls at its entry
         // (`InitMethod` / `vm_init`) on every yield.
         self.check_stack(ir);

@@ -681,19 +681,6 @@ impl ISeqInfo {
     /// at most once and is evicted by later classes, so it never reaches the
     /// threshold and is never compiled for. A genuinely hot (mono- or modestly
     /// polymorphic) receiver is sampled repeatedly and crosses the threshold.
-    /// P2646 (boost): make the next warm-up sample of *class* a hot one.
-    pub(crate) fn boost_self_class(&mut self, class: ClassId) {
-        let prof = &mut self.jit.class_profile;
-        if let Some(idx) = prof.iter().position(|(c, _)| *c == class) {
-            prof[idx].1 = u32::MAX / 2;
-        } else {
-            if prof.len() >= 8 {
-                prof.remove(0);
-            }
-            prof.push((class, u32::MAX / 2));
-        }
-    }
-
     pub(crate) fn profile_self_class(&mut self, class: ClassId) -> bool {
         const PROFILE_CAP: usize = 8;
         const PROFILE_THRESHOLD: u32 = 2;
