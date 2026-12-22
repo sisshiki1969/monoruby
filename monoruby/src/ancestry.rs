@@ -37,14 +37,19 @@ pub(crate) static ANCESTRY: vm::VmField<RefCell<AncestryTable>> = vm::VmField::n
 /// seen) looking for `target`. `None` for a class with no backing Module
 /// object (the synthetic BOOL_CLASS), whose chain is not meaningful.
 pub(crate) fn answer(store: &Store, class: ClassId, target: ClassId) -> Option<bool> {
-    let mut cur = Some(store[class].try_get_module()?);
+    Some(is_a(store[class].try_get_module()?, target))
+}
+
+/// Is *target* on the raw superclass chain of *class* (itself included)?
+pub(crate) fn is_a(class: Module, target: ClassId) -> bool {
+    let mut cur = Some(class);
     while let Some(m) = cur {
         if m.id() == target {
-            return Some(true);
+            return true;
         }
         cur = m.superclass();
     }
-    Some(false)
+    false
 }
 
 /// File a freshly compiled unit's assumptions under its class-version

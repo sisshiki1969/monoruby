@@ -948,8 +948,20 @@ impl Codegen {
                 let deopt = self.deopt_label(labels, deopt, DeoptCause::Value(reg));
                 self.encode_linst(LInst::GuardArrayTy { reg, deopt });
             }
-            AsmInst::KindOfConst { reg, class } => {
-                self.encode_linst(LInst::KindOfConst { reg, class });
+            AsmInst::KindOfConst {
+                reg,
+                class,
+                imm,
+                depth,
+                flags,
+            } => {
+                self.encode_linst(LInst::KindOfConst {
+                    reg,
+                    class,
+                    imm,
+                    depth,
+                    flags,
+                });
             }
             AsmInst::ClassInToBool(reg, classes) => {
                 self.encode_linst(LInst::ClassInToBool { reg, classes });

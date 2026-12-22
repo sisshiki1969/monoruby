@@ -33,7 +33,7 @@ fn a64_lreg(r: LReg) -> u32 {
 use monoasm_macro::monoasm_arm64;
 use crate::codegen::jitgen::deopt_log::DeoptCause;
 use crate::bytecode::OPCODE_SUB_POLY;
-use crate::codegen::jitgen::lir::ConstMiss;
+use crate::codegen::jitgen::lir::{ConstMiss, ImmediateIsA};
 use crate::codegen::jitgen::{fdisp, set_fdisp};
 use crate::codegen::A64ColdStub;
 
@@ -2356,73 +2356,148 @@ impl Codegen {
                 self.jit.bind_label(exit);
             }
             // Inline `Module#===`: see `AsmInst::KindOfConst` and the x86
-            // `kind_of_const`. x9 = class id / scratch, x10 = target class
-            // id, x11 = class object pointer during the walk.
-            LInst::KindOfConst { reg, class } => {
+            // `kind_of_const`, whose layout this follows. The answer is
+            // the Z flag at `exit` (set: it is one). x9 = class id /
+            // scratch, x10 = target class id, x11 = display or class
+            // object pointer.
+            LInst::KindOfConst {
+                reg,
+                class,
+                imm,
+                depth,
+                flags,
+            } => {
                 let r = reg.a64().0;
                 let rax = GP::Rax.a64().0;
                 assert!(r != rax && r != 9 && r != 10 && r != 11);
                 let heap = self.jit.label();
-                let have = self.jit.label();
-                let walk = self.jit.label();
                 let hit = self.jit.label();
                 let miss = self.jit.label();
                 let exit = self.jit.label();
                 monoasm_arm64!(&mut self.jit,
                     mov x9, (0b111);
                     and x9, x(r), x9;
-                    cbz x9, heap;                          // heap object
-                    mov x9, (INTEGER_CLASS.u32() as u64);
-                    tbnz x(r), #(0), have;                 // fixnum
-                    mov x9, (FLOAT_CLASS.u32() as u64);
-                    tbnz x(r), #(1), have;                 // flonum
-                    mov x9, (0xff);
-                    and x9, x(r), x9;
-                    cmp x9, #(TAG_SYMBOL as u32);
-                    mov x9, (SYMBOL_CLASS.u32() as u64);
                 );
-                self.jit.bcond_label(monoasm::Cond::Eq, &have);
+                if imm.uniform_from(0) == Some(false) {
+                    // An immediate: not zero, so the flags say "is not".
+                    monoasm_arm64!(&mut self.jit,
+                        cmp x9, #(0);
+                    );
+                    self.jit.bcond_label(monoasm::Cond::Ne, &exit);
+                } else {
+                    monoasm_arm64!(&mut self.jit,
+                        cbz x9, heap;                      // heap object
+                    );
+                    for i in 0..ImmediateIsA::CLASSES.len() {
+                        if let Some(answer) = imm.uniform_from(i) {
+                            let dest = if answer { &hit } else { &miss };
+                            monoasm_arm64!(&mut self.jit, b dest; );
+                            break;
+                        }
+                        let dest = if imm.get(i) { &hit } else { &miss };
+                        match i {
+                            0 => monoasm_arm64!(&mut self.jit,
+                                tbnz x(r), #(0), dest;     // fixnum
+                            ),
+                            1 => monoasm_arm64!(&mut self.jit,
+                                tbnz x(r), #(1), dest;     // flonum
+                            ),
+                            2 => {
+                                monoasm_arm64!(&mut self.jit,
+                                    mov x9, (0xff);
+                                    and x9, x(r), x9;
+                                    cmp x9, #(TAG_SYMBOL as u32);
+                                );
+                                self.jit.bcond_label(monoasm::Cond::Eq, dest);
+                            }
+                            3 => {
+                                monoasm_arm64!(&mut self.jit,
+                                    cmp x(r), #(NIL_VALUE as u32);
+                                );
+                                self.jit.bcond_label(monoasm::Cond::Eq, dest);
+                            }
+                            4 => {
+                                monoasm_arm64!(&mut self.jit,
+                                    cmp x(r), #(TRUE_VALUE as u32);
+                                );
+                                self.jit.bcond_label(monoasm::Cond::Eq, dest);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    // x20 is `&Globals`: never zero.
+                    monoasm_arm64!(&mut self.jit,
+                    hit:
+                        cmp x9, x9;
+                        b exit;
+                    miss:
+                        cmp x20, #(0);
+                        b exit;
+                    );
+                }
                 monoasm_arm64!(&mut self.jit,
-                    cmp x(r), #(NIL_VALUE as u32);
-                    mov x9, (NIL_CLASS.u32() as u64);
-                );
-                self.jit.bcond_label(monoasm::Cond::Eq, &have);
-                monoasm_arm64!(&mut self.jit,
-                    cmp x(r), #(TRUE_VALUE as u32);
-                    mov x9, (TRUE_CLASS.u32() as u64);
-                );
-                self.jit.bcond_label(monoasm::Cond::Eq, &have);
-                monoasm_arm64!(&mut self.jit,
-                    mov x9, (FALSE_CLASS.u32() as u64);
-                    b have;
                 heap:
                     ldr w9, [x(r), #(RVALUE_OFFSET_CLASS as u32)];  // class id
-                have:
                     mov x10, (class.u32() as u64);
-                    cmp x9, x10;
                 );
-                self.jit.bcond_label(monoasm::Cond::Eq, &hit);
+                match depth {
+                    Some(depth) => {
+                        monoasm_arm64!(&mut self.jit,
+                            mov x11, (GLOBALS_CLASS_DISPLAYS as u64);
+                            add x11, x20, x11;             // x20 = &Globals
+                            ldr x11, [x11];                // displays table data ptr
+                            ldr x11, [x11, x9, lsl #3];    // the class's display
+                            ldr w9, [x11];                 // its length
+                            cmp x9, #(depth + 1);
+                        );
+                        // Too short: lower, so the flags say "is not".
+                        self.jit.bcond_label(monoasm::Cond::Lo, &exit);
+                        monoasm_arm64!(&mut self.jit,
+                            ldr w9, [x11, #(CLASS_DISPLAY_IDS as u32 + 4 * depth)];
+                            cmp x9, x10;
+                        );
+                    }
+                    None => {
+                        let walk = self.jit.label();
+                        let root = self.jit.label();
+                        monoasm_arm64!(&mut self.jit,
+                            cmp x9, x10;
+                        );
+                        self.jit.bcond_label(monoasm::Cond::Eq, &exit);
+                        monoasm_arm64!(&mut self.jit,
+                            mov x11, (GLOBALS_CLASS_OBJECTS as u64);
+                            add x11, x20, x11;             // x20 = &Globals
+                            ldr x11, [x11];                // objects table data ptr
+                            ldr x11, [x11, x9, lsl #3];    // class object (or 0)
+                        walk:
+                            cbz x11, root;
+                            ldr x11, [x11, #(MODULE_OFFSET_SUPERCLASS as u32)];
+                            cbz x11, root;
+                            ldr w9, [x11, #(MODULE_OFFSET_CLASS_ID as u32)];
+                            cmp x9, x10;
+                        );
+                        self.jit.bcond_label(monoasm::Cond::Ne, &walk);
+                        monoasm_arm64!(&mut self.jit,
+                            b exit;
+                        root:
+                            cmp x20, #(0);
+                        );
+                    }
+                }
                 monoasm_arm64!(&mut self.jit,
-                    mov x11, (GLOBALS_CLASS_OBJECTS as u64);
-                    add x11, x20, x11;                 // x20 = &Globals
-                    ldr x11, [x11];                    // objects table data ptr
-                    ldr x11, [x11, x9, lsl #3];        // class object (or 0)
-                walk:
-                    cbz x11, miss;
-                    ldr x11, [x11, #(MODULE_OFFSET_SUPERCLASS as u32)];
-                    cbz x11, miss;
-                    ldr w9, [x11, #(MODULE_OFFSET_CLASS_ID as u32)];
-                    cmp x9, x10;
-                );
-                self.jit.bcond_label(monoasm::Cond::Ne, &walk);
-                monoasm_arm64!(&mut self.jit,
-                hit:
-                    mov x(rax), (TRUE_VALUE);
-                    b exit;
-                miss:
-                    mov x(rax), (FALSE_VALUE);
                 exit:
                 );
+                if !flags {
+                    let done = self.jit.label();
+                    monoasm_arm64!(&mut self.jit,
+                        mov x(rax), (FALSE_VALUE);
+                    );
+                    self.jit.bcond_label(monoasm::Cond::Ne, &done);
+                    monoasm_arm64!(&mut self.jit,
+                        mov x(rax), (TRUE_VALUE);
+                    done:
+                    );
+                }
             }
             LInst::GuardFrozen { deopt } => {
                 let rdi = GP::Rdi.a64().0;
