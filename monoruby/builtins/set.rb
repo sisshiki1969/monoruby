@@ -2,6 +2,9 @@ class Set
   include Enumerable
 
   def initialize(enum = nil, &block)
+    # Once per object: a second call raises "cannot reinitialize set"
+    # (`set_i_initialize`, #2722).
+    __initialize_once
     if enum.nil?
       # empty set
     elsif Array === enum
@@ -28,6 +31,7 @@ class Set
     else
       raise ArgumentError, "value must be enumerable"
     end
+    self
   end
   private :initialize
 

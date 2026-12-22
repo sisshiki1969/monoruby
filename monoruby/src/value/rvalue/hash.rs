@@ -27,7 +27,7 @@ use std::ptr::NonNull;
 // | 4-5  | inline iteration depth (saturating; boxed hashes     |
 // |      | count in `BoxedHash::iter_lev` instead)              |
 // | 6    | inline hash is `compare_by_identity` (`IDENT_BIT`)   |
-// | 7    | reserved (zero)                                      |
+// | 7    | a Set has been through `initialize` (`SET_INIT_BIT`) |
 //
 // A zeroed byte — the `Header::new` default — is a valid empty inline
 // hash, and dup/clone (`Header::newborn`) preserve the byte, so the
@@ -41,6 +41,13 @@ const R2K_BIT: u8 = 0b0000_1000;
 const ITER_MASK: u8 = 0b0011_0000;
 const ITER_SHIFT: u8 = 4;
 const ITER_MAX: u8 = 3;
+/// The object is a Set that `Set#initialize` has run on: CRuby's
+/// `RSET_INITIALIZED`, which makes a second `initialize` raise (#2722).
+/// It belongs to the object and not to its table, so whatever rebuilds
+/// or replaces the table keeps it (`promote`, `install`, `replace_inner`),
+/// and a dup / clone starts without it ([`sanitize_dup_flags`]), as
+/// `rb_obj_dup` copies none of the user flags. Never set on a Hash.
+const SET_INIT_BIT: u8 = 0b1000_0000;
 
 // A tombstoned (deleted-during-iteration) entry in a boxed hash's entry
 // vector carries the key `None`: the boxed maps are keyed by
@@ -160,8 +167,8 @@ pub(super) fn flags_is_boxed(flags: u8) -> bool {
 
 /// The flags a dup/clone of a hash must carry: the representation and
 /// identity-mode bits travel with the copied body, while the
-/// ruby2_keywords flag and any live iteration count belong to the
-/// source object only.
+/// ruby2_keywords flag, any live iteration count and a Set's
+/// "initialized" mark belong to the source object only.
 pub(super) fn sanitize_dup_flags(flags: u8) -> u8 {
     flags & (REP_MASK | IDENT_BIT)
 }
@@ -1934,6 +1941,14 @@ impl<'a> HashRefMut<'a> {
         self.set_flags((f & !REP_MASK) | rep);
     }
 
+    /// Mark a Set as initialized ([`SET_INIT_BIT`]); `false` when it
+    /// was marked already.
+    fn mark_set_initialized(&mut self) -> bool {
+        let f = self.flags();
+        self.set_flags(f | SET_INIT_BIT);
+        f & SET_INIT_BIT == 0
+    }
+
     fn body_mut(&mut self) -> &mut HashBody {
         unsafe { self.body.as_mut() }
     }
@@ -2000,7 +2015,7 @@ impl<'a> HashRefMut<'a> {
             boxed: ManuallyDrop::new(boxed),
         };
         // rep := boxed, iteration bits cleared (now tracked in iter_lev)
-        self.set_flags((flags & R2K_BIT) | REP_BOXED);
+        self.set_flags((flags & (R2K_BIT | SET_INIT_BIT)) | REP_BOXED);
         Ok(())
     }
 
@@ -2274,6 +2289,50 @@ impl<'a> HashRefMut<'a> {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::aset`] of a key that has to be asked ([`is_observed_key`])
+    /// into a Hash that compares by `eql?`, unless the Hash has the key:
+    /// `true` when *k* => *v* went in, `false` — with the pair left as
+    /// it is — when the key is there. `set_table_insert_wb` as
+    /// `Set#add?` uses it (#2723): `#hash` is sent once, and the probe
+    /// made with that hash value settles both the answer and where a new
+    /// pair goes. (A lookup and then a store hash such a key twice, and
+    /// the count of pairs before and after a store cannot stand in for
+    /// the answer: the key's `#hash` / `#eql?` may themselves change the
+    /// Hash.)
+    ///
+    /// Not for a Hash that is being walked: the caller answers that
+    /// case in its own words.
+    fn aset_observed_if_absent(
+        &mut self,
+        k: Value,
+        v: Value,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> Result<bool> {
+        debug_assert!(self.observes(k, globals));
+        // As in `aset`: an unfrozen String with a singleton class goes
+        // in as its frozen copy, which is made first and is a key that
+        // is not asked.
+        let copy = k.frozen_hash_key(&globals.store);
+        if copy.id() != k.id() {
+            if self.as_ref().pos_unasked(copy, vm, globals)?.is_some() {
+                return Ok(false);
+            }
+            self.insert(copy, v, vm, globals)?;
+            return Ok(true);
+        }
+        let hash_value = k.hash_value(vm, globals)?;
+        if self
+            .as_ref()
+            .pos_with_hash(k, hash_value, vm, globals)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        self.append_observed::<false>(k, hash_value, v, vm, globals)?;
+        Ok(true)
     }
 
     /// `st_update` with one probe: the value stored under `k` (or `None`)
@@ -3223,6 +3282,34 @@ impl Hashmap {
         Ok(())
     }
 
+    /// [`HashRefMut::aset_observed_if_absent`] with the generational
+    /// write barrier: store *k* => *v* unless the Hash has *k*, sending
+    /// the key's `#hash` once, and answer whether it was stored. For a
+    /// key that has to be asked ([`is_observed_key`]), in a Hash that
+    /// compares by `eql?` and is not being walked.
+    pub(crate) fn aset_observed_if_absent(
+        &mut self,
+        k: Value,
+        v: Value,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> Result<bool> {
+        let new = self
+            .0
+            .as_hashmap_inner_mut()
+            .aset_observed_if_absent(k, v, vm, globals)?;
+        if new {
+            self.0.write_barrier_bulk();
+        }
+        Ok(new)
+    }
+
+    /// `set_i_initialize`'s first two lines: mark a Set as one that
+    /// `initialize` has run on, answering `false` when it had already.
+    pub(crate) fn mark_set_initialized(&mut self) -> bool {
+        self.0.as_hashmap_inner_mut().mark_set_initialized()
+    }
+
     ///
     /// [`Self::aset`] for each of `pairs`, in order. The write barrier
     /// runs after every store and not once at the end: a later key's
@@ -3401,8 +3488,9 @@ impl Hashmap {
                     inline: empty_pairs(),
                 },
             );
-            // Empty inline, not compared by identity; r2k stays.
-            s.set_flags(flags & R2K_BIT);
+            // Empty inline, not compared by identity; r2k stays, and so
+            // does what is the object's own.
+            s.set_flags(flags & (R2K_BIT | SET_INIT_BIT));
             (flags, body)
         };
         {
