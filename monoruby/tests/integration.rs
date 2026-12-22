@@ -325,6 +325,7 @@ mod string_literal_inline;
 mod string_search_fast_path;
 mod string_short_fast_paths;
 mod string_snapshot_encoding;
+mod string_splice_natives;
 mod string_utf8_char_offset;
 mod stringio_write_encoding;
 mod strscan;
