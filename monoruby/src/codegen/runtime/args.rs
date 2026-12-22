@@ -817,6 +817,40 @@ fn bind_lone_block_arg(
     }
 }
 
+///
+/// The one value a call site passes once its splats are spread, when it
+/// passes exactly one: `f(x)`, `f(*[x])`, `f(x, *[])`. *src* is the first
+/// of the site's *pos_args* argument slots; a splat operand that is not
+/// an Array counts as the general path of `set_callee_frame_arguments`
+/// counts it (nil: nothing, anything else: itself).
+///
+fn lone_positional(splat_pos: &[usize], pos_args: usize, src: *const Value) -> Option<Value> {
+    let mut lone = None;
+    let mut n = 0;
+    for i in 0..pos_args {
+        // SAFETY: the call site has `pos_args` argument slots from `src` down.
+        let v = unsafe { *src.sub(i) };
+        if splat_pos.contains(&i) {
+            if let Some(ary) = v.try_array_ty() {
+                n += ary.len();
+                if let Some(first) = ary.first() {
+                    lone = Some(*first);
+                }
+            } else if !v.is_nil() {
+                n += 1;
+                lone = Some(v);
+            }
+        } else {
+            n += 1;
+            lone = Some(v);
+        }
+        if n > 1 {
+            return None;
+        }
+    }
+    lone
+}
+
 fn check_single_arg_expand(
     splat_pos: &[usize],
     pos_args: usize,
@@ -1043,18 +1077,23 @@ fn set_callee_frame_arguments(
         None
     };
 
-    // Block auto-splat: a single non-Array argument to a multi-param block
-    // is coerced via `#to_ary` (kept alive here while its buffer is read).
+    // Block auto-splat: a lone argument to a multi-param block is spread
+    // when it is an Array, and otherwise coerced via `#to_ary` (kept alive
+    // here while its buffer is read). "Lone" is decided on the positional
+    // list as it stands once the call site's splats are spread, as CRuby
+    // decides it: `yield(*[obj])` and `yield(x, *[])` pass one value too.
     // Done before binding `splat_pos` so its mutable `globals` borrow ends.
     // (The plain shape of this — no keywords, no splat — was bound by
     // `bind_lone_block_arg` above unless the value may answer `to_ary`.)
     let coerced = if globals[callee_fid].single_arg_expand()
-        && pos_args == 1
         && ex.is_none()
-        && globals[callid].splat_pos().is_empty()
-        && !unsafe { *src }.is_array_ty()
+        && let Some(v) = lone_positional(globals[callid].splat_pos(), pos_args, src)
     {
-        block_arg_to_ary(vm, globals, unsafe { *src })?
+        if v.is_array_ty() {
+            Some(v)
+        } else {
+            block_arg_to_ary(vm, globals, v)?
+        }
     } else {
         None
     };
@@ -1088,11 +1127,6 @@ fn set_callee_frame_arguments(
             ary.len(),
             true,
         )?;
-    } else if globals[callee_fid].single_arg_expand()
-        && let Some((ptr, len)) = check_single_arg_expand(splat_pos, pos_args, src, ex)
-    {
-        // single array argument expansion for blocks
-        fill_positional_args(callee_lfp, &globals[callee_fid], ptr, len, true)?;
     } else if splat_pos.is_empty() && ex.is_none() {
         fill_positional_args2(callee_lfp, &globals[callee_fid], src, pos_args)?;
     } else if pos_args == 1
