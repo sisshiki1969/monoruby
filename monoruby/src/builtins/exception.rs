@@ -166,7 +166,6 @@ pub(super) fn init(globals: &mut Globals) {
         FROZEN_ERROR_CLASS,
         builtin_sig("initialize", FROZENERROR_INITIALIZE_SIG),
     );
-    globals.define_builtin_func(EXCEPTION_CLASS, "message", message, 0);
     globals.define_builtin_func(EXCEPTION_CLASS, "to_s", to_s, 0);
     globals.define_builtin_func(EXCEPTION_CLASS, "backtrace", backtrace, 0);
     globals.define_builtin_func(EXCEPTION_CLASS, "__raise_backtrace", raise_backtrace, 0);
@@ -690,20 +689,6 @@ pub(crate) fn set_mesg(ex: &mut MonorubyErr, mesg: Value) {
     ex.raw_message = raw;
     ex.given_message = true;
     ex.mesg = Some(mesg);
-}
-
-///
-/// ### Exception#message
-///
-/// - message -> String
-/// - to_s -> String
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Exception/i/message.html]
-#[monoruby_builtin]
-fn message(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    // CRuby's `Exception#message` is `self.to_s`, so a subclass that
-    // overrides `#to_s` changes the reported message too.
-    vm.invoke_method_inner(globals, IdentId::TO_S, lfp.self_val(), &[], None, None)
 }
 
 ///

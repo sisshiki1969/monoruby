@@ -121,6 +121,28 @@ class Array
     __last(n)
   end
 
+  # `rb_ary_to_a`: the receiver itself, or a plain Array of the elements
+  # of an instance of a subclass.
+  def to_a
+    instance_of?(::Array) ? self : __aref(0, __size)
+  end
+
+  # `rb_ary_fetch`. The warning comes first, whether or not the index is
+  # in range, and the block is given the argument as it was passed, not
+  # the Integer it converted to.
+  def fetch(index, default = (no_default = true; nil))
+    if block_given? && !no_default
+      __warn_caller "warning: block supersedes default value argument"
+    end
+    i = __num2long(index)
+    n = __size
+    j = i < 0 ? i + n : i
+    return __aref(j) if j >= 0 && j < n
+    return yield(index) if block_given?
+    return default unless no_default
+    raise IndexError, "index #{i} outside of array bounds: #{-n}...#{n}"
+  end
+
   def each
     return self.to_enum(:each) { __size } unless block_given?
     i = 0
@@ -153,9 +175,9 @@ class Array
   # `each_with_index`, `partition`, `flat_map` / `collect_concat`,
   # `filter_map`, `find_all` and `tally` are Enumerable's in CRuby, which
   # walk the elements with `each`: an Array subclass that overrides
-  # `each` gets Enumerable's method (#2219). (`grep`, `group_by`,
-  # `inject` / `reduce` and `sort_by`, written in Rust, make the same
-  # test.)
+  # `each` gets Enumerable's method (#2219). (`group_by` below and
+  # `grep`, `inject` / `reduce` and `sort_by`, written in Rust, make the
+  # same test.)
   def each_with_index
     return super unless __each_basic?
     return self.to_enum(:each_with_index) { self.size } unless block_given?
@@ -268,9 +290,101 @@ class Array
     val
   end
 
-  # Array#sum is implemented in Rust (see builtins/array.rs::sum) with a
-  # Fixnum fast-path. Falling back to the Ruby version below would skip
-  # that fast-path, so it stays out of the Array re-opens.
+  # `rb_ary_sum`. Without a block it is native (`__sum`,
+  # builtins/array.rs), where a scan over Fixnums costs a few
+  # instructions an element; with one it is the same three phases here,
+  # so that the JIT compiles the block into the loop.
+  #
+  # While the initial value and the block's values are Integers or
+  # Rationals, the sum is exact. From the first Float on it is the
+  # Kahan-Babuska compensated summation over doubles, into which Integers
+  # and Rationals are converted; the compensation is added once, at the
+  # end. A value that is no number ends that too (dropping the
+  # compensation, as CRuby does), and the rest is `+` on whatever the
+  # values are, which is also where an initial value that is no number
+  # starts.
+  #
+  # A Float initial value is the first term of the compensated sum, ahead
+  # of the value that ended the exact phase. CRuby 4.0 runs the block a
+  # second time for that element; here it runs once (as on ruby master).
+  def sum(init = 0)
+    return __sum(init) unless block_given?
+    return init if __size == 0
+    i = 0
+    v = init
+    float_init = init.is_a?(::Float)
+    if float_init || init.is_a?(::Integer) || init.is_a?(::Rational)
+      v = 0 if float_init
+      ints = 0
+      rats = nil
+      e = nil
+      exact = true
+      while i < __size
+        e = yield(__aref(i))
+        i += 1
+        if e.is_a?(::Integer)
+          ints += e
+        elsif e.is_a?(::Rational)
+          rats = rats.nil? ? e : rats + e
+        else
+          exact = false
+          break
+        end
+      end
+      v = ints + v if ints != 0
+      v = rats + v unless rats.nil?
+      return float_init ? init + v : v if exact
+      if float_init || e.is_a?(::Float)
+        f = __num2dbl(v)
+        c = 0.0
+        x = float_init ? init : e
+        again = float_init
+        number = true
+        while true
+          if x - x == 0.0 && f - f == 0.0
+            # Both finite, which is the usual case.
+            t = f + x
+            if (f < 0.0 ? -f : f) >= (x < 0.0 ? -x : x)
+              c += (f - t) + x
+            else
+              c += (x - t) + f
+            end
+            f = t
+          elsif f != f
+            # NaN stays.
+          elsif x != x
+            f = x
+          elsif x - x != 0.0
+            # An infinity: NaN against the opposite one.
+            f = (f - f != 0.0 && (x > 0.0) != (f > 0.0)) ? ::Float::NAN : x
+          end
+          if again
+            again = false
+          else
+            break unless i < __size
+            e = yield(__aref(i))
+            i += 1
+          end
+          if e.is_a?(::Float)
+            x = e
+          elsif e.is_a?(::Integer) || e.is_a?(::Rational)
+            x = __num2dbl(e)
+          else
+            number = false
+            break
+          end
+        end
+        return f + c if number
+        v = f
+      end
+      v = v + e
+    end
+    while i < __size
+      v = v + yield(__aref(i))
+      i += 1
+    end
+    v
+  end
 
   def tally(hash = nil)
     return __tally_into(hash) unless hash.nil? && __each_basic?
@@ -299,6 +413,94 @@ class Array
   end
   __define_twin :filter, :select
 
+  # `select!` / `filter!`, `keep_if`, `reject!` and `delete_if`: CRuby's
+  # `select_bang_i` / `reject_bang_i` under `rb_ensure`. The elements that
+  # stay are moved to the front as the walk goes, and `__close_gap`
+  # (`select_bang_ensure`) drops what is left between them and the
+  # elements not looked at yet, however the method is left: at the end, by
+  # a `break` or by an exception, which keeps the element whose block
+  # raised and everything after it.
+  def select!
+    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    __modify_check if frozen?
+    seen = 0
+    kept = 0
+    begin
+      while seen < __size
+        x = __aref(seen)
+        if yield(x)
+          __aset(kept, x) if kept != seen
+          kept += 1
+        end
+        seen += 1
+      end
+    ensure
+      __close_gap(kept, seen) if kept < seen
+    end
+    kept == seen ? nil : self
+  end
+  __define_twin :filter!, :select!
+
+  def keep_if
+    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    __modify_check if frozen?
+    seen = 0
+    kept = 0
+    begin
+      while seen < __size
+        x = __aref(seen)
+        if yield(x)
+          __aset(kept, x) if kept != seen
+          kept += 1
+        end
+        seen += 1
+      end
+    ensure
+      __close_gap(kept, seen) if kept < seen
+    end
+    self
+  end
+
+  def reject!
+    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    __modify_check if frozen?
+    seen = 0
+    kept = 0
+    begin
+      while seen < __size
+        x = __aref(seen)
+        unless yield(x)
+          __aset(kept, x) if kept != seen
+          kept += 1
+        end
+        seen += 1
+      end
+    ensure
+      __close_gap(kept, seen) if kept < seen
+    end
+    kept == seen ? nil : self
+  end
+
+  def delete_if
+    return self.to_enum(__frame_this_func) { __size } unless block_given?
+    __modify_check if frozen?
+    seen = 0
+    kept = 0
+    begin
+      while seen < __size
+        x = __aref(seen)
+        unless yield(x)
+          __aset(kept, x) if kept != seen
+          kept += 1
+        end
+        seen += 1
+      end
+    ensure
+      __close_gap(kept, seen) if kept < seen
+    end
+    self
+  end
+
   # Enumerable's in CRuby, unlike `select`: it collects each element as
   # `each` yielded it.
   def find_all
@@ -312,6 +514,26 @@ class Array
       i += 1
     end
     res
+  end
+
+  # Enumerable's too (`group_by_i`): a group is the Array found under the
+  # key, and anything else there is replaced by a new one.
+  def group_by
+    return super unless __each_basic?
+    return self.to_enum(:group_by) { self.size } unless block_given?
+    h = {}
+    i = 0
+    while i < __size
+      x = __aref(i)
+      key = yield(x)
+      if (group = h[key])
+        group << x
+      else
+        h[key] = [x]
+      end
+      i += 1
+    end
+    h
   end
 
   # `any?`, `all?`, `find` and the block form of `count` are Array's own
@@ -379,6 +601,40 @@ class Array
     ifnone.nil? ? nil : ifnone.call
   end
   __define_twin :detect, :find
+
+  # `rb_ary_rfind`: from the last element down. After each block the
+  # index is brought back inside a receiver the block shrank.
+  def rfind(ifnone = (no_ifnone = true; nil))
+    unless block_given?
+      return no_ifnone ? self.to_enum(__frame_this_func) : self.to_enum(__frame_this_func, ifnone)
+    end
+    i = __size
+    while i > 0
+      i -= 1
+      x = __aref(i)
+      return x if yield(x)
+      n = __size
+      i = n if i > n
+    end
+    ifnone.nil? ? nil : ifnone.call
+  end
+
+  # `find_index(item)` is `__index_eq` (`rb_equal` with the element as
+  # the receiver, as `include?`).
+  def find_index(item = (no_item = true; nil))
+    unless no_item
+      __warn_caller "warning: given block not used" if block_given?
+      return __index_eq(item)
+    end
+    return self.to_enum(__frame_this_func) unless block_given?
+    i = 0
+    while i < __size
+      return i if yield(__aref(i))
+      i += 1
+    end
+    nil
+  end
+  __define_twin :index, :find_index
 
   # `count(item)` is `__count_eq` (`rb_equal` with the element as the
   # receiver, as `include?`).
