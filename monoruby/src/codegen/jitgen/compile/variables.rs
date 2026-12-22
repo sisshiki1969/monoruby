@@ -559,7 +559,24 @@ impl<'a> JitContext<'a> {
         // deopts (59,278 of 85,818 over two iterations), concentrated in a
         // handful of blocks — `ActiveRecord::Result#indexed_rows`'s block
         // alone accounted for 31,400 of them.
-        let miss = if self.store[self.func_id()].is_block_style() {
+        //
+        // That is about the block's *whole* unit, and only that one. A loop
+        // unit of a block (`position()` is `Some`) is a different unit with
+        // its own version word and its own salvage record, and the
+        // salvage-only entry does not look at it: it asks for the whole
+        // unit of the frame's function. So a loop in a block took the
+        // salvage route, nothing re-stamped its word, and its guard missed
+        // on every iteration for the rest of the run — the next `loop_start`
+        // entered the same code again, since a block that is called a few
+        // times with a long loop never gets a whole compile to replace it
+        // (#2656: one `include` anywhere, and hexapdf's
+        // `SimpleTextSegmentation.call` block deopted 700,000 times per
+        // benchmark iteration, 18% of all instructions). The frame-shape
+        // objection does not apply to a loop: its recompile entry compiles
+        // the loop at `position`, whatever the function's style, and
+        // salvages the loop unit first. The class-version guard has always
+        // sent a loop there (`GuardClassVersion { position, .. }`).
+        let miss = if self.store[self.func_id()].is_block_style() && self.position().is_none() {
             ConstMiss::Salvage
         } else {
             ConstMiss::Recompile(self.position())

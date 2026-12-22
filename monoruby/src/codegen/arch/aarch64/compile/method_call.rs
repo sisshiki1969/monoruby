@@ -1026,27 +1026,37 @@ impl Codegen {
     /// `gen_yield_array_expand` — see there for the semantics.
     ///
     /// ### destroy
-    /// - x0 (Rax), x1 (Rcx), x2 (Rdx), x9, x10 (+ caller-save on the slow path)
+    /// - x0 (Rax), x1 (Rcx), x2 (Rdx), x9, x10 (+ caller-save off the Array path)
     pub(in crate::codegen::jitgen) fn gen_yield_array_expand(
         &mut self,
         callid: CallSiteId,
         fid: FuncId,
         req_num: usize,
+        imm_scalar: bool,
         offset: usize,
     ) {
         let slow = self.jit.label();
         let done = self.jit.label();
+        let ask = self.jit.label();
+        let scalar = self.jit.label();
+        // Where an immediate goes: straight to the scalar fill, or to the
+        // question like any other value that is not an Array.
+        let packed = if imm_scalar {
+            self.jit.label()
+        } else {
+            ask.clone()
+        };
         monoasm_arm64!(&mut self.jit,
             mov x9, (0b111u64);
             and x9, x4, x9;
             cmp x9, #(0);
         );
-        self.jit.bcond_label(monoasm::Cond::Ne, &slow);
+        self.jit.bcond_label(monoasm::Cond::Ne, &packed);
         monoasm_arm64!(&mut self.jit,
             ldrb w9, [x4, #(RVALUE_OFFSET_TY as u32)];
             cmp x9, #(ObjTy::ARRAY.get() as u32);
         );
-        self.jit.bcond_label(monoasm::Cond::Ne, &slow);
+        self.jit.bcond_label(monoasm::Cond::Ne, &ask);
         monoasm_arm64!(&mut self.jit,
             // len -> x0, data ptr -> x1 (inline vs heap storage select)
             ldr x0, [x4, #(RVALUE_OFFSET_ARY_CAPA as u32)];
@@ -1072,6 +1082,50 @@ impl Codegen {
             store:
             );
             // x10 <- &callee_slot(1 + i); x9 is a64_rsp_slot_addr's scratch.
+            self.a64_rsp_slot_addr(-((LFP_ARG0 + (8 * i) as i32)), 10);
+            monoasm_arm64!(&mut self.jit, str x2, [x10];);
+        }
+        monoasm_arm64!(&mut self.jit,
+            mov x0, #(NIL_VALUE);
+            b done;
+        );
+        if imm_scalar {
+            self.jit.bind_label(packed);
+            self.a64_rsp_slot_addr(-LFP_ARG0, 10);
+            monoasm_arm64!(&mut self.jit,
+                str x4, [x10];
+                b scalar;
+            );
+        }
+        // The value goes into the first parameter before the question
+        // (`yield_arg_is_scalar(globals, v)`), so nothing has to survive
+        // the call; the callee frame is kept clear of it as in
+        // `a64_set_arguments`.
+        let f = crate::runtime::yield_arg_is_scalar as *const () as u64;
+        self.jit.bind_label(ask);
+        self.a64_rsp_slot_addr(-LFP_ARG0, 10);
+        monoasm_arm64!(&mut self.jit,
+            str x4, [x10];
+            mov x0, x20;                       // globals
+            mov x1, x4;                        // the value
+            str x30, [sp, #-16]!;              // save LR
+        );
+        self.a64_sp_sub(offset as u32);        // reserve callee scratch
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (f);
+            blr x9;
+        );
+        self.a64_sp_add(offset as u32);
+        monoasm_arm64!(&mut self.jit,
+            ldr x30, [sp], #16;                // restore LR
+            cmp x0, #(0);
+        );
+        self.jit.bcond_label(monoasm::Cond::Eq, &slow);
+        monoasm_arm64!(&mut self.jit,
+        scalar:
+            mov x2, #(NIL_VALUE);
+        );
+        for i in 1..req_num {
             self.a64_rsp_slot_addr(-((LFP_ARG0 + (8 * i) as i32)), 10);
             monoasm_arm64!(&mut self.jit, str x2, [x10];);
         }

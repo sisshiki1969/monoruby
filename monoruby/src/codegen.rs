@@ -603,6 +603,25 @@ pub struct JitModule {
     /// - as [`Self::yield_block`]
     ///
     yield_proxy: DestLabel,
+    /// Shared out-of-line half of every recompile / salvage point of
+    /// compiled code: saves the caller-save registers, hands the request to
+    /// `compiler::jit_recompile_request` and restores them. A unit has about
+    /// a dozen such points; inline, the save and restore were more than half
+    /// of a small unit's bytes.
+    ///
+    /// #### in
+    /// - rax: the request (`compiler::RecompileRequest`)
+    /// - r12: &mut Globals
+    /// - r14: Lfp
+    ///
+    /// #### out
+    /// - rax: the entry's answer (0 where it has none)
+    ///
+    /// #### destroy
+    /// - nothing else
+    ///
+    #[cfg(target_arch = "x86_64")]
+    recompile_thunk: DestLabel,
     ///
     /// Raise StackOverFlow error.
     ///
@@ -1228,6 +1247,12 @@ pub struct Codegen {
     /// around each run: on x86-64 such a panic is always a bug, and the
     /// code it leaves interpreted still answers correctly.
     pub(crate) contained_panics: usize,
+    /// The constant-version guard misses that reached the runtime
+    /// (`compiler::salvage_const`): one per execution of a guard whose
+    /// unit's version word is behind. A unit that heals misses once per
+    /// version move, one that does not misses on every execution (#2656),
+    /// and the answers are the same either way, so tests read this.
+    pub(crate) const_guard_misses: usize,
     /// Calls lowered in the unit being compiled that wait for their iseq
     /// callee's body for a proven receiver class: `(callee, class, x86: the
     /// address of the `call` through the wrapper / aarch64: the guard-free
@@ -1798,6 +1823,7 @@ impl Codegen {
             #[cfg(feature = "emit-asm")]
             asmir_dump: Vec::new(),
             contained_panics: 0,
+            const_guard_misses: 0,
             late_direct_calls: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             far_branch_mode: false,

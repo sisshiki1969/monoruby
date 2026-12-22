@@ -1686,6 +1686,7 @@ impl Codegen {
                 callid,
                 callee_fid,
                 req_num,
+                imm_scalar,
             } => {
                 let offset = store[callee_fid].get_offset();
                 self.lower_via_inline(
@@ -1693,7 +1694,7 @@ impl Codegen {
                     labels,
                     frame.base_stack_offset,
                     move |cg, _, _, _| {
-                        cg.gen_yield_array_expand(callid, callee_fid, req_num, offset);
+                        cg.gen_yield_array_expand(callid, callee_fid, req_num, imm_scalar, offset);
                     },
                 );
             }

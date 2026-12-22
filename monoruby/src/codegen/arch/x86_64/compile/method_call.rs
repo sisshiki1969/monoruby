@@ -371,27 +371,45 @@ impl Codegen {
     /// branchy rather than `cmov`ed because a `cmov` memory operand always
     /// reads, and an empty heap array's data pointer is dangling.
     ///
+    /// A value that is not an Array is the first parameter, the others nil,
+    /// when its class never converts with `to_ary`: `yield_arg_is_scalar`
+    /// answers that from a memo, and with `imm_scalar` (the compiler proved
+    /// it of the six immediate classes, under the unit's class-version
+    /// guard) an immediate is not even asked about. The value is stored
+    /// into the first parameter before the question, so nothing has to
+    /// survive the call.
+    ///
     /// Anything else branches to the same `jit_generic_set_arguments` call
     /// the generic arm uses (its `#to_ary` coercion can run arbitrary Ruby),
-    /// so `rax` carries that helper's error signal; the fast path reports a
+    /// so `rax` carries that helper's error signal; the fast paths report a
     /// constant non-error for the shared `HandleError` that follows.
     ///
     /// ### destroy
-    /// - rax, rcx, rdx (+ caller-save on the slow path)
+    /// - rax, rcx, rdx (+ caller-save off the Array path)
     pub(in crate::codegen::jitgen) fn gen_yield_array_expand(
         &mut self,
         callid: CallSiteId,
         fid: FuncId,
         req_num: usize,
+        imm_scalar: bool,
         offset: usize,
     ) {
         let slow = self.jit.label();
         let done = self.jit.label();
+        let ask = self.jit.label();
+        let scalar = self.jit.label();
+        // Where an immediate goes: straight to the scalar fill, or to the
+        // question like any other value that is not an Array.
+        let packed = if imm_scalar {
+            self.jit.label()
+        } else {
+            ask.clone()
+        };
         monoasm! { &mut self.jit,
             testq rdi, (0b111);
-            jne  slow;
+            jne  packed;
             cmpb [rdi + (RVALUE_OFFSET_TY)], (ObjTy::ARRAY.get());
-            jne  slow;
+            jne  ask;
             // len -> rax, data ptr -> rcx (inline vs heap storage select)
             movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
             lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
@@ -411,6 +429,35 @@ impl Codegen {
                 movq rdx, (NIL_VALUE);
             store:
                 movq [rsp - (RSP_LOCAL_FRAME + LFP_ARG0 + (8 * i) as i32)], rdx;
+            }
+        }
+        monoasm! { &mut self.jit,
+            movq rax, (NIL_VALUE);
+            jmp  done;
+        }
+        if imm_scalar {
+            monoasm! { &mut self.jit,
+            packed:
+                movq [rsp - (RSP_LOCAL_FRAME + LFP_ARG0)], rdi;
+                jmp  scalar;
+            }
+        }
+        monoasm! { &mut self.jit,
+        ask:
+            movq [rsp - (RSP_LOCAL_FRAME + LFP_ARG0)], rdi;
+            movq rsi, rdi;
+            movq rdi, r12;
+            subq rsp, (offset);
+            movq rax, (crate::runtime::yield_arg_is_scalar);
+            call rax;
+            addq rsp, (offset);
+            testq rax, rax;
+            jz   slow;
+        scalar:
+        }
+        for i in 1..req_num {
+            monoasm! { &mut self.jit,
+                movq [rsp - (RSP_LOCAL_FRAME + LFP_ARG0 + (8 * i) as i32)], (NIL_VALUE);
             }
         }
         monoasm! { &mut self.jit,

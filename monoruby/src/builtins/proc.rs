@@ -28,12 +28,6 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_alias(PROC_CLASS, "inspect", "to_s");
     globals.define_builtin_func(PROC_CLASS, "lambda?", lambda_, 0);
     globals.define_builtin_func(PROC_CLASS, "arity", proc_arity, 0);
-    // Private: `Enumerable#map` builds a block for `#each` and has to
-    // make it answer for the user block it stands in for (#1556).
-    globals.define_builtin(
-        PROC_CLASS,
-        builtin_sig("__set_arity", PROC_SET_ARITY_SIG).private(),
-    );
     globals.define_builtin_func(PROC_CLASS, "to_proc", to_proc, 0);
     // `==` / `eql?` compare the underlying block; `eql?` is registered as
     // an alias so they share the same FuncId (ruby/spec requires
@@ -93,13 +87,37 @@ pub(super) fn proc_is_lambda(globals: &Globals, proc: &Proc) -> bool {
     !globals[proc.func_id()].is_block_style()
 }
 
-/// `Proc#arity`-equivalent for the curry-time default (mirrors
-/// `proc_arity`): a `Method#to_proc` proc reports the bound method's
+/// The arity of the block a method flagged with
+/// `Module#__given_block_arity` was given, when `proc` is one of that
+/// method's own blocks (`ISeqInfo::given_block_arity`).
+///
+/// The given block is read off the frame the internal block was written
+/// in.
+fn given_block_arity(globals: &Globals, proc: &Proc) -> Option<i64> {
+    let iseq = globals[proc.func_id()].is_iseq()?;
+    let method = globals.store[iseq].mother().0;
+    if !globals.store[method].given_block_arity {
+        return None;
+    }
+    // Making this Proc moved the method's frame to the heap, which turned a
+    // literal block held there into a Proc
+    // (`materialize_escaped_block_handlers`), and a `&obj` other than a
+    // Symbol was converted where the call was made. So the handler is a
+    // Proc or a `&:sym` here; anything else answers for itself.
+    let bh = proc.outer_lfp()?.yield_home().block()?;
+    match bh.try_proc() {
+        Some(given) => Some(proc_arity_value(globals, &given)),
+        // `Symbol#to_proc` is a lambda of arity -2.
+        None => bh.try_symbol().map(|_| -2),
+    }
+}
+
+/// `Proc#arity`: a `Method#to_proc` proc reports the bound method's
 /// arity, everything else the func's arity.
 pub(super) fn proc_arity_value(globals: &Globals, proc: &Proc) -> i64 {
-    // An internal block built to stand in for a user block reports the
-    // user block's arity (#1556).
-    if let Some(arity) = proc.arity_override() {
+    // An internal block standing in for a user block reports the user
+    // block's arity (#1556).
+    if let Some(arity) = given_block_arity(globals, proc) {
         return arity;
     }
     if proc.func_id() == METHOD_TO_PROC_BODY_FUNCID
@@ -816,47 +834,11 @@ pub(crate) fn signature_string(store: &Store, func_id: FuncId) -> String {
     format!("({})", parts.join(", "))
 }
 
-/// Report `arity` from this proc in place of its own.
-///
-/// `Enumerable#map` passes `#each` a block it built itself, and CRuby's
-/// `enum_collect` copies the user block's min/max argc onto the
-/// internal one so a redefined `#each` sees the arity the caller wrote.
-/// A Ruby-level block cannot carry an arity it did not declare, so the
-/// Ruby implementation says it here instead (#1556).
-#[monoruby_builtin]
-fn proc_set_arity(
-    _: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-    arg0: Value,
-) -> Result<Value> {
-    let arity = arg0.coerce_to_i64(&globals.store)?;
-    let mut proc = Proc::new(lfp.self_val());
-    proc.set_arity_override(arity);
-    Ok(lfp.self_val())
-}
-
 /// ### Proc#arity
 #[monoruby_builtin]
 fn proc_arity(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let proc = Proc::new(lfp.self_val());
-    // An internal block standing in for a user block (#1556).
-    if let Some(arity) = proc.arity_override() {
-        return Ok(Value::integer(arity));
-    }
-    // A Method#to_proc proc reports the *method's* arity, not the
-    // shared rest-style body's (-1).
-    if proc.func_id() == METHOD_TO_PROC_BODY_FUNCID
-        && let Some(m) = proc.self_val().is_method()
-    {
-        if m.method_missing_name().is_some() {
-            return Ok(Value::integer(-1));
-        }
-        return Ok(Value::integer(globals[m.func_id()].arity()));
-    }
-    let func_id = proc.func_id();
-    Ok(Value::integer(globals[func_id].arity()))
+    Ok(Value::integer(proc_arity_value(globals, &proc)))
 }
 
 ///

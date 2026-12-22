@@ -101,6 +101,7 @@ mod encode_xml_invalid;
 mod encoding_locale;
 mod ensure_end_deferral_gate;
 mod enumerable;
+mod enumerable_generic_each;
 mod erb_escape;
 mod env_grep_gvar_format_file_stat;
 mod eq_funcall;
@@ -352,6 +353,7 @@ mod wide_string_scan;
 mod wide_string_slice_tr;
 mod yaml_scalars;
 mod yield_block_kinds;
+mod yield_one_value;
 mod zlib_deflate;
 
 /// Every `tests/*.rs` file is declared above: with automatic test
