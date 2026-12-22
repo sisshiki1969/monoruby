@@ -1162,11 +1162,6 @@ class Pathname
   undef =~ if Kernel.method_defined?(:=~)
 end
 
-module Kernel
-  # Creates a Pathname object.
-  def Pathname(path) # :doc:
-    return path if Pathname === path
-    Pathname.new(path)
-  end
-  module_function :Pathname
-end
+
+# `Kernel#Pathname` is in kernel.rb: this file is loaded by the first
+# reference to `Pathname` (startup.rb), which that method's can be.
