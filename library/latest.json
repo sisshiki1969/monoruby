@@ -1,1 +1,1 @@
-{"schemaVersion":1,"label":"ruby/spec library","message":"98.93%","color":"blue","timestamp":"2026-12-22T12:17:42Z","commit":"b442d8b","branch":"master","examples":6627,"pass":6556,"failures":15,"errors":56}
+{"schemaVersion":1,"label":"ruby/spec library","message":"99.00%","color":"blue","timestamp":"2026-12-22T12:49:20Z","commit":"1a19fdb","branch":"master","examples":6627,"pass":6561,"failures":15,"errors":51}
