@@ -1,8 +1,6 @@
 use super::*;
 use crate::value::IntegerBase;
-use crate::value::rvalue::{
-    Encoding, RStringInner, eucjp_char_width, map_bytes_to_utf8, sjis_char_width,
-};
+use crate::value::rvalue::{Encoding, RStringInner, char_width_at, map_bytes_to_utf8};
 use num::Signed;
 
 ///
@@ -51,6 +49,72 @@ impl FormatCtx {
         };
         Value::string_from_inner(inner)
     }
+
+    /// The bytes of the first `prec` characters of `s` (all of it when
+    /// `prec` is `None`) and how many characters that is — CRuby's
+    /// `rb_enc_strlen` / `rb_enc_nth` for a `%s` argument. `src` is
+    /// the encoding of the String `s` is the [`Self::view`] of, `None`
+    /// for text that is no String's view (it is plain UTF-8 then). In
+    /// byte space a view's `char`s are the String's bytes, and a
+    /// character is what the String's encoding says it is: two bytes
+    /// of EUC-JP, one byte that is not well-formed UTF-8.
+    fn char_prefix(&self, s: &str, src: Option<Encoding>, prec: Option<usize>) -> (usize, usize) {
+        if s.is_ascii() {
+            let n = prec.map_or(s.len(), |p| p.min(s.len()));
+            return (n, n);
+        }
+        let limit = prec.unwrap_or(usize::MAX);
+        let (mut end, mut chars) = (0, 0);
+        match src {
+            Some(enc) if self.byte_space => {
+                let bytes: Vec<u8> = s.chars().map(|c| c as u32 as u8).collect();
+                let mut taken = 0;
+                while taken < bytes.len() && chars < limit {
+                    taken += char_width_at(enc, &bytes, taken);
+                    chars += 1;
+                }
+                // `taken` counts bytes, which are `char`s of `s`.
+                end = s.char_indices().nth(taken).map_or(s.len(), |(pos, _)| pos);
+            }
+            _ => {
+                for c in s.chars().take(limit) {
+                    end += c.len_utf8();
+                    chars += 1;
+                }
+            }
+        }
+        (end, chars)
+    }
+
+    /// `%s` / `%p` / `%{name}`: cut `s` to `prec` characters and pad it
+    /// with spaces to `width` *characters*. Counting bytes instead left
+    /// multibyte text too narrow (#2670). `src` as in
+    /// [`Self::char_prefix`].
+    fn pad_text(
+        &self,
+        s: &str,
+        src: Option<Encoding>,
+        prec: Option<usize>,
+        width: usize,
+        left_align: bool,
+    ) -> String {
+        let (end, chars) = self.char_prefix(s, src, prec);
+        pad_chars(&s[..end], chars, width, left_align)
+    }
+}
+
+/// `s`, which is `chars` characters, padded with spaces to `width`.
+fn pad_chars(s: &str, chars: usize, width: usize, left_align: bool) -> String {
+    let fill = width.saturating_sub(chars);
+    let mut out = String::with_capacity(s.len() + fill);
+    if !left_align {
+        out.extend(std::iter::repeat_n(' ', fill));
+    }
+    out.push_str(s);
+    if left_align {
+        out.extend(std::iter::repeat_n(' ', fill));
+    }
+    out
 }
 
 ///
@@ -240,12 +304,10 @@ fn format_char(
         // instead of raising on the UTF-8 check.
         let view = ctx.view(&inner)?;
         if ctx.byte_space {
-            let width = match inner.encoding() {
-                Encoding::EucJp(_) => eucjp_char_width(inner.as_bytes()),
-                Encoding::Sjis(_) => sjis_char_width(inner.as_bytes()),
-                _ => None,
-            }
-            .unwrap_or(1);
+            // The view has one `char` per byte, so the character is
+            // as many of them as it has bytes (a byte that starts no
+            // character stands on its own).
+            let width = char_width_at(inner.encoding(), inner.as_bytes(), 0);
             return Ok(view.chars().take(width).collect());
         }
         return Ok(match view.chars().next() {
@@ -702,12 +764,6 @@ fn format_neg_tc(
         let body = format!("{}..{}", prefix, digits);
         apply_width(&body, width, minus_flag, ' ')
     }
-}
-
-/// Truncate `s` to at most `n` characters (Ruby string precision counts
-/// characters, not bytes).
-fn take_chars(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
 }
 
 /// Format integer for %b/%B/%o/%x/%X with sign, prefix, and flags.
@@ -1309,21 +1365,16 @@ impl Executor {
                 // A String value goes through the run's view so its raw
                 // bytes survive (`%{k}` with a binary or broken value),
                 // exactly like `%s` below.
-                let mut s = match val.is_rstring_inner() {
+                let (s, src) = match val.is_rstring_inner() {
                     Some(inner) => match ctx.view(&inner) {
-                        Ok(v) => v.into_owned(),
+                        Ok(v) => (v.into_owned(), Some(inner.encoding())),
                         // Broken bytes outside byte space: keep the old
                         // lossy render rather than raising.
-                        Err(_) => val.coerce_to_s(self, globals)?,
+                        Err(_) => (val.coerce_to_s(self, globals)?, None),
                     },
-                    None => val.coerce_to_s(self, globals)?,
+                    None => (val.coerce_to_s(self, globals)?, None),
                 };
-                if let Some(prec) = precision {
-                    if s.chars().count() > prec {
-                        s = s.chars().take(prec).collect();
-                    }
-                }
-                format_str += &apply_width(&s, width, minus_flag, ' ');
+                format_str += &ctx.pad_text(&s, src, precision, width, minus_flag);
                 i = j + 1;
                 continue;
             }
@@ -1375,8 +1426,10 @@ impl Executor {
             // Specifier
             let format = match ch {
                 'c' => {
+                    // One character, whatever its bytes (an empty
+                    // String argument: none).
                     let s = format_char(self, globals, val, ctx)?;
-                    apply_width(&s, width, minus_flag, ' ')
+                    pad_chars(&s, !s.is_empty() as usize, width, minus_flag)
                 }
                 's' => {
                     // `%s` always dispatches to `Object#to_s` — it
@@ -1390,23 +1443,27 @@ impl Executor {
                     // its bytes as U+00XX surrogates (decoded again by
                     // `FormatCtx::finish`) instead of being lossily
                     // re-rendered with U+FFFD.
-                    let mut s = if let Some(inner) = val.is_rstring_inner() {
+                    //
+                    // The text goes on with the encoding of the String
+                    // it is the view of: the width and the precision
+                    // count that encoding's characters.
+                    let (s, src) = if let Some(inner) = val.is_rstring_inner() {
                         match ctx.view(&inner) {
-                            Ok(v) => v.into_owned(),
+                            Ok(v) => (v.into_owned(), Some(inner.encoding())),
                             // Broken UTF-8: keep the old lossy render
                             // instead of raising.
-                            Err(_) => val.to_s(&globals.store),
+                            Err(_) => (val.to_s(&globals.store), None),
                         }
                     } else if let Some(func_id) = globals.check_method(val, IdentId::TO_S) {
                         let result =
                             self.invoke_func_inner(globals, func_id, val, &[], None, None)?;
                         if let Some(inner) = result.is_rstring_inner() {
                             match ctx.view(&inner) {
-                                Ok(v) => v.into_owned(),
-                                Err(_) => result.to_s(&globals.store),
+                                Ok(v) => (v.into_owned(), Some(inner.encoding())),
+                                Err(_) => (result.to_s(&globals.store), None),
                             }
                         } else {
-                            result.to_s(&globals.store)
+                            (result.to_s(&globals.store), None)
                         }
                     } else {
                         return Err(MonorubyErr::method_not_found(
@@ -1415,12 +1472,7 @@ impl Executor {
                             val,
                         ));
                     };
-                    if let Some(prec) = precision {
-                        if s.chars().count() > prec {
-                            s = take_chars(&s, prec);
-                        }
-                    }
-                    apply_width(&s, width, minus_flag, ' ')
+                    ctx.pad_text(&s, src, precision, width, minus_flag)
                 }
                 'p' => {
                     // `%p` dispatches to `Object#inspect` (Ruby-level)
@@ -1436,11 +1488,7 @@ impl Executor {
                     } else {
                         val.inspect(&globals.store)
                     };
-                    let s = match precision {
-                        Some(prec) if s.chars().count() > prec => take_chars(&s, prec),
-                        _ => s,
-                    };
-                    apply_width(&s, width, minus_flag, ' ')
+                    ctx.pad_text(&s, None, precision, width, minus_flag)
                 }
                 'd' | 'i' | 'u' => {
                     let ival = val.coerce_to_integer(self, globals)?;
