@@ -16,7 +16,9 @@ fn at_exit_then_thread_ensure_then_finalizers() {
         ensure
           $stdout.syswrite("thread ")
         end
-        ObjectSpace.define_finalizer(Object.new, proc { $stdout.syswrite("finalizer ") })
+        # Kept alive: a dropped object's finalizer runs when it is collected.
+        $kept = Object.new
+        ObjectSpace.define_finalizer($kept, proc { $stdout.syswrite("finalizer ") })
         at_exit { $stdout.syswrite("at_exit ") }
         Thread.pass until t.status == "sleep"
     "#;
