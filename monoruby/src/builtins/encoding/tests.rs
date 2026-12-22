@@ -1867,7 +1867,9 @@ fn converter_utf16_32_pairs_supported() {
     run_tests(&[
         r#"Encoding::Converter.new("UTF-8", "UTF-32BE").class.name"#,
         r#"Encoding::Converter.new("UTF-32LE", "UTF-8").class.name"#,
+        r#"Encoding::Converter.new("UTF-16LE", "UTF-8").class.name"#,
         r#"Encoding::Converter.new("UTF-16BE", "UTF-32LE").class.name"#,
+        r#"Encoding::Converter.new("UTF-32LE", "UTF-16BE").class.name"#,
     ]);
 }
 

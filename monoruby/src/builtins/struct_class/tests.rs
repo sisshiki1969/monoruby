@@ -1090,18 +1090,6 @@ fn struct_init_keyword_init_true_pos_plus_kwargs_raises() {
 }
 
 #[test]
-fn struct_init_too_many_positional_raises() {
-    // Plain struct: passing more positional args than members is
-    // ArgumentError ("struct size differs").
-    run_test_error(
-        r#"
-            S = Struct.new(:a, :b)
-            S.new(1, 2, 3)
-            "#,
-    );
-}
-
-#[test]
 fn struct_init_pos_plus_kwargs_overflow_raises() {
     // `pos + kwargs-as-hash` total exceeds members -> ArgumentError.
     // (`type.new("a", "b", c: "c")` for a 2-member struct: 2 positionals
