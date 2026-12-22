@@ -36,7 +36,9 @@ pub use range::{RANGE_END_OFFSET, RANGE_EXCLUDE_END_OFFSET, RANGE_START_OFFSET, 
 pub use rational::{IntegerRepr, RationalFloorResult, RationalInner};
 pub(crate) use rational::gcd_u128;
 pub use regexp::{Regexp, RegexpInner};
-pub(crate) use regexp::{Spans, Subject, save_spans, spans_of};
+pub(crate) use regexp::{
+    Spans, Subject, WalkBackref, append_block_result, save_spans, spans_of,
+};
 pub(crate) use string::pack::*;
 pub(crate) use string::transcode;
 pub(crate) use string::transcode_bytes_with_opts;

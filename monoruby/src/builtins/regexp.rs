@@ -1136,8 +1136,7 @@ fn regexp_last_match(
     // arbitrary `Object` that doesn't respond to `to_int`). Test
     // the no-match case before dispatching so we don't surface
     // a coercion `TypeError` that wouldn't fire on CRuby.
-    let md = vm.get_last_matchdata();
-    if md.is_nil() {
+    if vm.current_match_data().is_none() {
         return Ok(Value::nil());
     }
     // Symbol / String name → look up as a named capture in the
@@ -1148,7 +1147,10 @@ fn regexp_last_match(
     if is_name {
         // Dispatch to `MatchData#[]` so the name-lookup logic
         // (and the IndexError on missing name) lives in one
-        // place rather than duplicating it here.
+        // place rather than duplicating it here. The MatchData is
+        // handed to a method here; the numbered form below reads a
+        // group out of it and hands the object to nobody.
+        let md = vm.get_last_matchdata();
         return vm.invoke_method_inner(
             globals,
             IdentId::get_id("[]"),

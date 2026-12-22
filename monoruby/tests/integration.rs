@@ -150,6 +150,7 @@ mod gem_source_variant;
 mod given_block_escape;
 mod gp_float_reuse_repro;
 mod gsub_binary_replacement;
+mod gsub_block_walk;
 mod gsub_wide_replacement;
 mod hash_builder_string_keys;
 mod hash_compare_by_identity;
