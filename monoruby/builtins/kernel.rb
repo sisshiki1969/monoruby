@@ -561,3 +561,14 @@ module Kernel
     false
   end
 end
+
+module Kernel
+  # Creates a Pathname object. Defined here and not with the class
+  # (pathname_builtins.rb), which is loaded when `Pathname` is first
+  # referenced -- by this method, for one.
+  def Pathname(path) # :doc:
+    return path if Pathname === path
+    Pathname.new(path)
+  end
+  module_function :Pathname
+end

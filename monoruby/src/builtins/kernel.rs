@@ -5409,9 +5409,11 @@ fn callee_(vm: &mut Executor, globals: &mut Globals, _lfp: Lfp, _: BytecodePtr) 
 /// The keys of the unexpanded RbConfig hash *config* (`MAKEFILE_CONFIG`)
 /// whose values refer, through `$(name)` / `${name}` and directly or not,
 /// to one of *keys*, which are left out: what `RbConfig.fire_update!`
-/// re-expands, for several keys at once. `builtins/startup.rb` rebases
-/// the vendored snapshot's directories with it (#2354); the walk is here
-/// because in Ruby it cost as much as the rest of the rebase together.
+/// re-expands, for several keys at once.
+/// `stub/monoruby_hooks/rbconfig_rebase.rb` rebases the vendored
+/// snapshot's directories with it (#2354) and `builtins/capi_config.rb`
+/// sets the C API layer's keys; the walk is here because in Ruby it cost
+/// as much as the rest of the rebase together.
 #[monoruby_builtin]
 fn rbconfig_dependents(
     _vm: &mut Executor,

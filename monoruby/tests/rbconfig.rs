@@ -159,3 +159,116 @@ fn ruby_description_contains_version_and_platform() {
         "##,
     );
 }
+
+fn spawn(code: &str) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_monoruby"))
+        .arg("--disable=gems")
+        .arg("-e")
+        .arg(code)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+// #2637: rbconfig.rb is not read at start-up. `RbConfig` is an autoload
+// (as is `CROSS_COMPILING`, the other constant the file defines), and
+// the first reference loads the vendored file and rebases it onto this
+// installation before the constant is visible.
+#[test]
+fn rbconfig_is_loaded_by_its_first_reference() {
+    let got = spawn(
+        r##"loaded = -> { $LOADED_FEATURES.count { |f| f.end_with?("/rbconfig.rb") } }
+        before = [loaded.(), Object.autoload?(:RbConfig), defined?(RbConfig),
+                  Object.const_defined?(:RbConfig), Object.constants.include?(:RbConfig)]
+        c = RbConfig::CONFIG
+        after = [loaded.(), Object.autoload?(:RbConfig), require("rbconfig"),
+                 c["bindir"] == File.dirname(RbConfig.ruby),
+                 c["arch"] == RUBY_PLATFORM,
+                 RbConfig::TOPDIR == c["prefix"],
+                 c["rubyhdrdir"].end_with?("/include"),
+                 CROSS_COMPILING]
+        print [before, after].inspect"##,
+    );
+    assert_eq!(
+        got,
+        r#"[[0, "rbconfig", "constant", true, true], [1, nil, false, true, true, true, true, nil]]"#
+    );
+}
+
+// `require "rbconfig"` and a reference to `CROSS_COMPILING` end in the
+// same place as a reference to `RbConfig`.
+#[test]
+fn rbconfig_by_require_and_by_cross_compiling() {
+    let check = r##"c = RbConfig::CONFIG
+        print [c["ruby_install_name"] == File.basename(RbConfig.ruby),
+               c["sitearch"] == RUBY_PLATFORM,
+               c["LIBRUBYARG"].include?("monoruby_capi"),
+               $LOADED_FEATURES.count { |f| f.end_with?("/rbconfig_rebase.rb") }].inspect"##;
+    assert_eq!(
+        spawn(&format!("r = require('rbconfig'); print r; {check}")),
+        "true[true, true, true, 1]"
+    );
+    assert_eq!(
+        spawn(&format!("print CROSS_COMPILING.inspect; {check}")),
+        "nil[true, true, true, 1]"
+    );
+}
+
+// The rebase runs before the autoload publishes the constant: a thread
+// that was waiting for the load must not see the snapshot's values.
+#[test]
+fn rbconfig_first_reference_from_several_threads() {
+    let got = spawn(
+        r##"vals = 8.times.map {
+          Thread.new { [RbConfig::CONFIG["bindir"], RbConfig::CONFIG["rubyhdrdir"], RbConfig::CONFIG["arch"]] }
+        }.map(&:value).uniq
+        print [vals.size, vals[0] == [File.dirname(RbConfig.ruby), RbConfig::CONFIG["rubyhdrdir"], RUBY_PLATFORM]].inspect"##,
+    );
+    assert_eq!(got, "[1, true]");
+}
+
+// The keys the C API layer sets (builtins/capi_config.rb) go into
+// MAKEFILE_CONFIG and CONFIG together, and what refers to them follows,
+// as with one `RbConfig.fire_update!` per key.
+#[test]
+fn rbconfig_capi_keys_are_in_both_tables() {
+    let got = spawn(
+        r##"c = RbConfig::CONFIG
+        mk = RbConfig::MAKEFILE_CONFIG
+        keys = %w[rubyhdrdir rubyarchhdrdir topdir LIBRUBY LIBRUBY_A LIBRUBYARG
+                  LIBRUBYARG_STATIC LIBRUBYARG_SHARED EXTDLDFLAGS warnflags
+                  MKDIR_P INSTALL SHELL]
+        print [keys.all? { |k| RbConfig.expand(mk[k].dup) == c[k] },
+               c["sitehdrdir"] == "#{c["rubyhdrdir"]}/site_ruby",
+               c["vendorhdrdir"] == "#{c["rubyhdrdir"]}/vendor_ruby",
+               mk["sitehdrdir"], mk["vendorhdrdir"],
+               c["warnflags"].include?("-Wno-error=implicit-function-declaration"),
+               c.values.none?(&:frozen?)].inspect"##,
+    );
+    assert_eq!(
+        got,
+        r#"[true, true, true, "$(rubyhdrdir)/site_ruby", "$(rubyhdrdir)/vendor_ruby", true, true]"#
+    );
+}
+
+// A file named rbconfig.rb that is not monoruby's own is not `RbConfig`:
+// loading it runs no rebase (and loads no `RbConfig`).
+#[test]
+fn rbconfig_hook_is_for_the_vendored_file_only() {
+    let dir = std::env::temp_dir().join(format!("monoruby_rbconfig_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rbconfig.rb"), "$mine = 1\n").unwrap();
+    let got = spawn(&format!(
+        r##"require {:?}
+        print [$mine, Object.autoload?(:RbConfig),
+               $LOADED_FEATURES.count {{ |f| f.end_with?("/rbconfig_rebase.rb") }}].inspect"##,
+        dir.join("rbconfig.rb").to_str().unwrap()
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(got, r#"[1, "rbconfig", 0]"#);
+}
