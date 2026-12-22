@@ -3474,9 +3474,10 @@ pub(super) enum AsmInst {
     ///
     /// Admission test of a generic send: deopt unless the receiver in
     /// `recv`'s stack home resolves the call site's name to a target the
-    /// compiled residual may call. A hit on the send's one-entry cache
-    /// (receiver class + class version) admits inline; a miss asks
-    /// `runtime::jit_generic_send_check`, which refills the cache, saving
+    /// compiled residual may call. A hit on the call site's cache (a table
+    /// indexed by the receiver's class id; class + class version) admits
+    /// inline; a miss asks
+    /// `runtime::jit_generic_send_check`, which refills the entry, saving
     /// and restoring `using_fpr` around the C call itself, so it may sit
     /// anywhere the operands are homed.
     ///
@@ -3484,7 +3485,7 @@ pub(super) enum AsmInst {
         callid: CallSiteId,
         recv: SlotId,
         using_fpr: UsingFpr,
-        /// The send's `runtime::GenericSendCache`, by address.
+        /// The call site's `runtime::GenericSendCache`, by address.
         cache: u64,
         deopt: AsmDeopt,
     },

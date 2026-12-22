@@ -138,6 +138,7 @@ mod format_width_chars;
 mod forwarded_block_yield;
 mod forwarding_depth;
 mod forwarding_megamorphic;
+mod generic_send_cache;
 mod forwarding_recompile;
 mod fp_inline_const_operand;
 mod frameless_call;
