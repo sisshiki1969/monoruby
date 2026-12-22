@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-61dd8d3c.js";
+            window.path_to_searchindex_js = "../../searchindex-a1da8068.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2dc4913e.js"></script>
@@ -457,7 +457,7 @@ initialized: bool            // Regexp.allocate の placeholder だけ false
 <code>Arc::ptr_eq</code> で短絡する。<strong><code>Value</code> を 1 つも持たない</strong>ことが <code>ObjTy::REGEXP</code>
 を GC で昇格可能にしている（§2.6）。</p>
 <h3 id="13-プロセス全体の正規表現キャッシュ-regex_cache"><a class="header" href="#13-プロセス全体の正規表現キャッシュ-regex_cache">1.3 プロセス全体の正規表現キャッシュ <code>REGEX_CACHE</code></a></h3>
-<p><code>static REGEX_CACHE: LazyLock&lt;RwLock&lt;HashMap&lt;(String, u32, OnigmoEncoding), Arc&lt;Regex&gt;&gt;&gt;&gt;</code>。キーは <strong><code>\u{}</code> 展開後のエンジン向けパターン文字列、Onigmo
+<p><code>static REGEX_CACHE: ForkableRwLock&lt;CompileCache&lt;(String, u32, OnigmoEncoding), CachedRegex&gt;&gt;</code>。キーは <strong><code>\u{}</code> 展開後のエンジン向けパターン文字列、Onigmo
 だけのオプションビット、エンジンエンコーディング</strong>。Ruby だけのビット
 （<code>NOENCODING</code> / <code>FIXEDENCODING</code> / <code>KCODE_*</code>）はキーを作る前に落とすので
 <code>/x/</code> と <code>/x/n</code> はコンパイル済み <code>Regex</code> を共有する
@@ -468,9 +468,29 @@ initialized: bool            // Regexp.allocate の placeholder だけ false
 複製して<strong>コンパイル警告を再キューする</strong>（CRuby は同じパターンを
 コンパイルするたびに警告し直す）。ミスならコンパイルして挿入し、Onigmo の
 エラーを CRuby の <code>"&lt;msg&gt;: /&lt;source&gt;/"</code> に整形する。</p>
-<p>コストの注記: 探索は常に<strong>書き込みロック</strong>を取り、ヒットでもキーの
-<code>String</code> を確保する（<code>reg_str.clone()</code>）。マップは<strong>決して evict されない</strong>
-ので、<code>Regexp.new</code> で無限に異なるソースを作るプログラムは際限なく育つ。</p>
+<p><strong>キャッシュはコンパイル済みパターンを所有しない</strong>（<code>CompileCache</code>）。表が
+持つのは <code>Weak</code> で、パターンはそれを持つ最後の <code>RegexpInner</code> と一緒に解放
+される（CRuby が Regexp と一緒に <code>onig_free</code> するのと同じ）。表が <code>Arc</code> を
+持っていた頃は、プロセスがコンパイルした全パターンが残り、入力から regexp を
+作るプログラム（<code>Regexp.new(line)</code>、<code>/#{word}/</code>、<code>str.match?(word)</code>）は
+際限なく育った（#2578: 異なるパターン 20 万個で +537 MB、CRuby は +1 MB）。</p>
+<ul>
+<li><strong>直近 64 件（<code>CompileCache::RECENT</code>）のコンパイルは強参照でも持つ</strong>（リング）。
+String パターンから 1 回の呼び出しのために作られ、オブジェクトにならずに
+捨てられる regexp（<code>String#scan(str)</code> の <code>from_escaped</code> など）が、次の
+呼び出しで再コンパイルにならないようにするため。CRuby が同じ目的で持つのは
+1 件（<code>rb_reg_regcomp</code> の <code>reg_cache</code>）。</li>
+<li>死んだエントリは、表が前回の掃除後の 2 倍（最低 1,024 件）になったときに
+まとめて除く。表は生きているパターンの 2 倍以内に収まる。</li>
+<li>探索は<strong>読み取りロック</strong>で、コンパイルはロックの外で行う。ミスしたときだけ
+書き込みロックで登録する。</li>
+</ul>
+<p>naraku は libc の <code>malloc</code> を直接呼ぶので、コンパイル済みパターン（1 つ数 KB）は
+グローバルアロケータの <code>MALLOC_AMOUNT</code> に入らず、GC の malloc トリガーから
+見えなかった。naraku を <code>-DNARAKU_XALLOCATOR</code> でビルドし
+（<code>naraku_regex/csrc/naraku_xallocator.h</code>）、確保と解放のバイト数をフックで
+<code>MALLOC_AMOUNT</code> に計上している（<code>alloc::count_regexp_heap</code>）。naraku は解放と
+再確保のたびにブロックのサイズを渡すので、アロケータへの問い合わせは要らない。</p>
 <h3 id="14-第-2-のキャッシュnative-エンコーディング"><a class="header" href="#14-第-2-のキャッシュnative-エンコーディング">1.4 第 2 のキャッシュ（native エンコーディング）</a></h3>
 <p><code>RegexpInner::native_regex</code> は <code>NATIVE_CACHE</code>（生ソースバイト列 + オプション</p>
 <ul>
@@ -845,7 +865,7 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <tbody>
 <tr><td><strong><code>/o</code>（once）</strong></td><td>補間リテラルを 1 回だけコンパイルして再利用</td><td><code>o</code> を<strong>パーサが落とす</strong>ので <code>/#{x}/o</code> は評価ごとに組み直す。<code>REGEX_CACHE</code> のヒットで再構築はハッシュ探索で済むが、<code>Regexp</code> オブジェクトの同一性は違う。ruby/spec の regexp 関連で唯一の失敗タグ（<code>spec/tags/language/regexp/modifiers_tags.txt</code> の “supports /o (once)”）</td></tr>
 <tr><td>非補間リテラル</td><td>1 回コンパイル、frozen、共有</td><td>同じだがさらに早く、<em>bytecodegen</em> 時にコンパイルして <code>FrozenLiteral</code> で出す。コンパイルエラーは実行時 <code>RegexpError</code> でなく<strong>ロード時の構文エラー</strong></td></tr>
-<tr><td>エンコーディング別の再コンパイル</td><td><code>rb_reg_prepare_re</code> が regexp オブジェクト上にキャッシュ</td><td><strong>プロセス全体</strong>の 2 つのキャッシュ（<code>REGEX_CACHE</code> / <code>NATIVE_CACHE</code>）、どちらも <code>RwLock&lt;HashMap&gt;</code> で<strong>上限無し</strong>。<code>Arc&lt;Regex&gt;</code> でスレッド間共有</td></tr>
+<tr><td>エンコーディング別の再コンパイル</td><td><code>rb_reg_prepare_re</code> が regexp オブジェクト上にキャッシュ</td><td><strong>プロセス全体</strong>の 2 つのキャッシュ（<code>REGEX_CACHE</code> / <code>NATIVE_CACHE</code>）。どちらも弱参照の表で、パターンは最後の Regexp と一緒に解放される（§1.3）。<code>Arc&lt;Regex&gt;</code> でスレッド間共有</td></tr>
 <tr><td>エンジンが見るエンコーディング</td><td>被照合の実エンコーディングで Onigmo が動く</td><td>既定で UTF-8 / ASCII。<code>Regexp#match</code> + 非 SevenBit + 対応コーデックだけ native 経路。多バイト <code>NamedByte</code>（Big5 / GB18030 / EUC-KR/TW）は意図的に除外。他はバイト ↔ <code>U+00XX</code> の代理空間</td></tr>
 <tr><td><code>$~</code> の格納</td><td>MFP の <code>vm_svar</code></td><td>同じ設計を意図的に写す: LEP の <code>LFP_SVAR</code>、遅延確保の <code>[$~, $_]</code>、ブロック / lambda が <code>outer</code> を辿る。追加で <code>is_internal_builtin</code>（monoruby の Ruby 実装コアメソッド用。CRuby はそれらを C で書くので相当物が無い）</td></tr>
 <tr><td><code>Regexp#match?</code> の <code>MatchData</code> 回避</td><td>あり（<code>rb_reg_match_p</code>）</td><td>あり（<code>match_pred</code>）。CRuby より広く <code>Array#grep</code> / <code>Enumerable#grep</code> も使う</td></tr>
@@ -867,8 +887,9 @@ against X string」）、<code>Regexp#match</code> の <code>ArgumentError: inva
 <hr>
 <h2 id="6-現在の限界"><a class="header" href="#6-現在の限界">6. 現在の限界</a></h2>
 <ol>
-<li><code>REGEX_CACHE</code> と <code>NATIVE_CACHE</code> は上限が無く evict されない。<code>REGEX_CACHE</code>
-は構築のたびに<strong>書き込み</strong>ロックを取りキー <code>String</code> を確保する。</li>
+<li>C 拡張に渡す <code>regex_t</code> のキャッシュ（<code>ext.rs</code> の <code>CAPI_REGEX_CACHE</code>）は
+解放しない（拡張がポインタを保持し続けるため）。正規表現 JIT のコード領域
+（64 MB まで）も、パターンが解放されても回収しない。</li>
 <li><code>captures_from_pos</code> は照合ごとに <code>Region</code> を確保する。再利用は
 StringScanner だけ。</li>
 <li><code>$~</code> の死活解析が無いので <code>str =~ /x/</code> と <code>case … when /x/</code> は結果を

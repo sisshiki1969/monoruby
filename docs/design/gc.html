@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-61dd8d3c.js";
+            window.path_to_searchindex_js = "../searchindex-a1da8068.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -789,7 +789,13 @@ String は fstring でないこと)</li>
 (<code>GC.start</code> でもページ圧でも stress でもない)は、前回のゴミが残っていれば、まず
 <code>finish_sweep</code> と全滅ページのドロップを行い、それで malloc が閾値を下回れば収集
 せずに戻る。malloc の閾値は収集の終わりに(未解放のバッファ込みの量から)設定し、
-スイープ完了時にその時点の量から計算し直して下げる(上げはしない)。遅延スイープの
+スイープがページを 1 枚処理するたびに、解放したバイト数だけ基準(<code>malloc_live</code>)を
+引いて下げる(<code>note_swept</code>。上げはしない)。スイープが終わると、基準は一括スイープが
+見たはずの生存量になる。解放量はスレッドローカルの計数(<code>thread_malloc_net</code>)の差で
+測るので、他スレッドの確保は混ざらない。スイープ完了時に「その時点の量」を読み直す
+だけでは下がらない: スイープは割り当てに引かれて進むので、完了した頃には解放した
+分と同じだけ新しいバッファができていて、閾値が「生存量 + ゴミ」の 1.5 倍に張り付く
+(#2581: 短命な String のループが約 190 MB の死んだバッファを抱えた)。遅延スイープの
 時間は <code>GC.stat(:time)</code> / <code>:sweeping_time</code> に含める(CRuby と同じ)。停止時間は
 <code>GC::Profiler</code> の <code>GC_TIME</code> に出る。</p>
 <p>Rails のサンプル(<code>samples/rails</code> の /posts、puma 1 スレッド)では、1 回の停止が
@@ -843,8 +849,12 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 <li><code>request_gc_if_malloc_over</code>(<code>alloc.rs</code>)が <code>MALLOC_AMOUNT &gt;= MALLOC_GC_THRESHOLD</code>
 で poll ワードの GC レーンを立てる(GC 要求;割り当てフリーで安全)。</li>
 <li>閾値 <code>MALLOC_GC_THRESHOLD</code> は各 GC 後に
-<code>malloced + max(malloced/2, MALLOC_THRESHOLD)</code> へ再設定(<code>alloc.rs</code>)。
-加算のみだと巨大ヒープでも 256KB ごとに GC してしまうので、乗算項で比例させる。</li>
+<code>live + max(live/2, MALLOC_THRESHOLD)</code> へ再設定(<code>malloc_trigger</code>, <code>alloc.rs</code>)。
+加算のみだと巨大ヒープでも 256KB ごとに GC してしまうので、乗算項で比例させる。
+<code>live</code> は収集が見た量から、そのスイープが解放した分を引いたもの(§9 の遅延スイープ)。</li>
+<li>正規表現エンジン(naraku)は libc の <code>malloc</code> を直接呼ぶが、確保・解放のバイト数を
+フックで <code>MALLOC_AMOUNT</code> に計上する(<code>count_regexp_heap</code>)。コンパイル済みパターンが
+GC から見えないと、Regexp を作り続けるループで収集が走らない(#2578)。</li>
 <li>この経路の収集は<strong>メジャー強制しない</strong>(一過性バッファは若くして死ぬのでマイナーで
 回収でき、old のバッファゴミは §6.1 のメジャートリガが拾う)。</li>
 </ul>
