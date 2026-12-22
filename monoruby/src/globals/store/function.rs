@@ -80,6 +80,10 @@ impl FuncData {
         self.set_offset(reg_num);
     }
 
+    fn set_local_num(&mut self, local_num: usize) {
+        self.meta.set_local_num(local_num);
+    }
+
     fn set_offset(&mut self, reg_num: u16) {
         self.ofs =
             ((reg_num as usize * 8 + (RSP_LOCAL_FRAME + LFP_SELF) as usize + 31) / 16) as u16;
@@ -108,7 +112,7 @@ impl FuncData {
 /// ~~~text
 ///   7   6   5   4    3   2    1    0
 /// +-------+-------+---------+----+----+
-/// |    FuncId     | reg_num |mode|kind|
+/// |    FuncId     | reg_num |temp|kind|
 /// +-------+-------+---------+----+----+
 /// ~~~
 ///
@@ -117,7 +121,13 @@ impl FuncData {
 pub struct Meta {
     func_id: FuncId,
     reg_num: u16,
-    mode: u8,
+    /// The first temporary register of a Ruby frame: the registers below
+    /// it are `self`, the parameters and the local variables, the ones
+    /// from it up to `reg_num` are the expression temporaries. `0` when
+    /// not known (a native function, a body with more locals than the
+    /// byte can say): every register then counts as a local. Read by the
+    /// collector alone, see `Lfp::mark_captured`.
+    temp_start: u8,
     /// bit 7:  0:on_stack 1:on_heap
     /// bit 6:  1:svar-transparent frame (a core builtin written in
     ///         Ruby; it stands in for a CRuby C function, which owns
@@ -140,7 +150,7 @@ impl std::default::Default for Meta {
         Self {
             func_id: FuncId::new(1),
             reg_num: 0,
-            mode: 0,
+            temp_start: 0,
             kind: 0,
         }
     }
@@ -171,7 +181,7 @@ impl Meta {
         Self {
             func_id,
             reg_num,
-            mode: 0,
+            temp_start: 0,
             kind: (is_simple as u8) << 4 | (is_block_style as u8) << 2 | (is_native as u8) << 1,
         }
     }
@@ -211,6 +221,41 @@ impl Meta {
 
     pub fn regs(&self) -> std::ops::Range<SlotId> {
         SlotId(0)..SlotId(self.reg_num)
+    }
+
+    ///
+    /// The registers that outlive the activation of the frame: `self`,
+    /// the parameters and the local variables, which a block, a Proc or
+    /// a Binding made in the frame can still read once it has returned.
+    /// Every register where the frame does not say which ones are
+    /// temporaries (`temp_start`).
+    ///
+    pub(crate) fn persistent_regs(&self) -> std::ops::Range<SlotId> {
+        SlotId(0)..SlotId(self.first_temp())
+    }
+
+    ///
+    /// The expression temporaries of the frame: live only while the
+    /// frame's activation runs, and never read after it.
+    ///
+    pub(crate) fn temp_regs(&self) -> std::ops::Range<SlotId> {
+        SlotId(self.first_temp())..SlotId(self.reg_num)
+    }
+
+    fn first_temp(&self) -> u16 {
+        match self.temp_start {
+            0 => self.reg_num,
+            t => (t as u16).min(self.reg_num),
+        }
+    }
+
+    ///
+    /// Record that a Ruby body has `local_num` parameters and local
+    /// variables (`self` not counted), so that its registers past them
+    /// are temporaries.
+    ///
+    fn set_local_num(&mut self, local_num: usize) {
+        self.temp_start = u8::try_from(local_num + 1).unwrap_or(0);
     }
 
     ///
@@ -1613,11 +1658,14 @@ impl FuncInfo {
     }
 
     ///
-    /// Set a program counter (BcPc) and the number of registers of this function.
+    /// Set a program counter (BcPc) and the number of registers of this
+    /// function, `local_num` of which (after `self`) are its parameters
+    /// and local variables.
     ///
-    pub(super) fn set_pc_regnum(&mut self, pc: BytecodePtrBase, reg_num: u16) {
+    pub(super) fn set_pc_regnum(&mut self, pc: BytecodePtrBase, reg_num: u16, local_num: usize) {
         self.data.set_pc(pc);
         self.data.set_reg_num(reg_num);
+        self.data.set_local_num(local_num);
     }
 
     pub(in crate::globals) fn set_entry(&mut self, entry: DestLabel, codeptr: monoasm::CodePtr) {

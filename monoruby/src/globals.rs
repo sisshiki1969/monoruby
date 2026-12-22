@@ -588,6 +588,14 @@ pub struct Globals {
     /// The aliases an extension added at run time (`rb_enc_alias`), as
     /// `(alias, canonical name)`.
     encoding_aliases: Vec<(String, String)>,
+    /// The encoding names a converter request has resolved
+    /// (`"abc".encode("UTF-8")`), keyed by the name's bytes exactly as
+    /// they were given, so the same spelling is not normalised and
+    /// looked up in the name tables on every call (#2642). Only names
+    /// that resolved are kept, and never the four that stand for a
+    /// setting (`"locale"`, `"external"`, …). Emptied whenever a name is
+    /// added to the tables at run time.
+    encoding_name_memo: HashMap<Box<[u8]>, crate::value::rvalue::Encoding>,
     /// library directries.
     load_path: Value,
     /// `lib/` directories of the host's installed (non-default) gems,
@@ -1294,6 +1302,7 @@ impl Globals {
             encoding_objects: HashMap::default(),
             encoding_list: vec![],
             encoding_aliases: vec![],
+            encoding_name_memo: HashMap::default(),
             load_path: Value::array_empty(),
             gem_lib_dirs: vec![],
             random: Box::new(Prng::new()),
@@ -2748,6 +2757,9 @@ impl Globals {
     }
 }
 
+/// How many names `Globals::encoding_name_memo` keeps.
+const ENCODING_NAME_MEMO_CAPA: usize = 256;
+
 // `Encoding` objects ↔ `Encoding` values
 impl Globals {
     /// Record that the constant object `obj` (an `Encoding::<NAME>`)
@@ -2808,6 +2820,32 @@ impl Globals {
 
     pub(crate) fn push_encoding(&mut self, obj: Value) {
         self.encoding_list.push(obj);
+        self.encoding_name_memo.clear();
+    }
+
+    /// The encoding the name `name` resolved to before, when it was
+    /// spelled exactly this way.
+    #[inline]
+    pub(crate) fn memoized_encoding_name(
+        &self,
+        name: &[u8],
+    ) -> Option<crate::value::rvalue::Encoding> {
+        if self.encoding_name_memo.is_empty() {
+            return None;
+        }
+        self.encoding_name_memo.get(name).copied()
+    }
+
+    /// Remember that the name `name` resolved to `enc`.
+    pub(crate) fn memoize_encoding_name(
+        &mut self,
+        name: Box<[u8]>,
+        enc: crate::value::rvalue::Encoding,
+    ) {
+        // The names come from the program, so the table is bounded.
+        if self.encoding_name_memo.len() < ENCODING_NAME_MEMO_CAPA {
+            self.encoding_name_memo.insert(name, enc);
+        }
     }
 
     /// The aliases added at run time, as `(alias, canonical name)`.
@@ -2816,6 +2854,7 @@ impl Globals {
     }
 
     pub(crate) fn add_encoding_alias(&mut self, alias: String, canonical: String) {
+        self.encoding_name_memo.clear();
         self.encoding_aliases.push((alias, canonical));
     }
 }

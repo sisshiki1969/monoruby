@@ -203,7 +203,9 @@ impl InstSummary {
 pub(crate) struct SlotAnalysis {
     total_reg_num: usize,
     /// Every local may be read at any point: the iseq rescues, and a
-    /// handler block could read anything. The tables are still built
+    /// handler block could read anything, or it has a `redo`, whose side
+    /// exit resumes the interpreter at the start of the body, an edge the
+    /// basic blocks do not have. The tables are still built
     /// (the handler-only instructions as empty summaries) for the
     /// questions that stay local to a basic block.
     all_live: bool,
@@ -352,7 +354,7 @@ impl SlotAnalysis {
 
         Self {
             total_reg_num,
-            all_live: iseq.has_exception_handler(),
+            all_live: iseq.has_exception_handler() || iseq.contains_redo(),
             insts: insts.into_boxed_slice(),
             reads: reads.into_boxed_slice(),
             bb_use,

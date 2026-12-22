@@ -94,6 +94,36 @@ pub(crate) extern "C" fn str_detach(mut v: Value) {
     v.as_rstring_inner_mut().detach();
 }
 
+///
+/// What the site *callid*, which resolved its name to *fid*, calls: the
+/// block form of *fid* when the site is `recv.max { .. }` and *fid* a
+/// native that has one (`CallSiteInfo::block_form`), else *fid*.
+///
+/// The form is the same method as a Ruby loop, which is what the JIT
+/// wants to compile the block into, and it has to run here too: a body
+/// the interpreter never ran has no inline cache for the compiler to
+/// read. The JIT goes the same way from the name
+/// (`JitContext::compile_method_call`), so that what its code assumes is
+/// what the name resolves to.
+///
+fn block_form_target(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    callid: CallSiteId,
+    recv: Value,
+    fid: FuncId,
+) -> FuncId {
+    if let Some(twin) = globals[callid].block_form
+        && let Some(form) = globals.store.block_form_of(fid)
+        && globals[twin].name == Some(form)
+        && let Ok(target) = vm.find_method_at_site(globals, recv, form, true)
+    {
+        target
+    } else {
+        fid
+    }
+}
+
 /// Resolve the method for a call-site inline-cache miss.
 ///
 /// Returns the resolved `FuncId` in the **low 32 bits** (0 = not found /
@@ -119,6 +149,7 @@ pub(super) extern "C" fn find_method(
     let fid = if let Some(func_name) = name {
         let is_func_call = globals[callid].is_func_call();
         vm.find_method_at_site(globals, recv, func_name, is_func_call)
+            .map(|fid| block_form_target(vm, globals, callid, recv, fid))
     } else {
         find_super(vm, globals, callid).map(|(fid, c)| {
             cacheable = c;

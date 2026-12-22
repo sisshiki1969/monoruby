@@ -50,6 +50,39 @@ fn encoding_object_records_are_constants() {
     }
 }
 
+/// The names `String#encode` has resolved (#2642): a name is found
+/// only under the bytes it was given as, the table stops growing at
+/// its capacity, and a name added to the encoding tables at run time
+/// (`rb_enc_alias`, `rb_define_dummy_encoding`) empties it, since the
+/// new name can change what a spelling stands for.
+#[test]
+fn the_encoding_name_memo_is_bounded_and_emptied_by_new_names() {
+    use crate::value::Encoding as E;
+    let mut globals = crate::Globals::new_test();
+    assert_eq!(globals.memoized_encoding_name(b"utf-8"), None);
+    globals.memoize_encoding_name((*b"utf-8").into(), E::Utf8(0));
+    globals.memoize_encoding_name((*b"eucJP").into(), E::EUC_JP);
+    assert_eq!(globals.memoized_encoding_name(b"utf-8"), Some(E::Utf8(0)));
+    assert_eq!(globals.memoized_encoding_name(b"eucJP"), Some(E::EUC_JP));
+    assert_eq!(globals.memoized_encoding_name(b"UTF-8"), None);
+    assert_eq!(globals.memoized_encoding_name(b""), None);
+    for i in 0..1000 {
+        globals.memoize_encoding_name(format!("name-{i}").into_bytes().into(), E::UsAscii);
+    }
+    assert_eq!(globals.memoized_encoding_name(b"name-0"), Some(E::UsAscii));
+    assert_eq!(globals.memoized_encoding_name(b"name-999"), None);
+    assert_eq!(globals.memoized_encoding_name(b"utf-8"), Some(E::Utf8(0)));
+
+    globals.add_encoding_alias("MY-UTF8".to_string(), "UTF-8".to_string());
+    assert_eq!(globals.memoized_encoding_name(b"utf-8"), None);
+    assert_eq!(globals.memoized_encoding_name(b"name-0"), None);
+
+    globals.memoize_encoding_name((*b"utf-8").into(), E::Utf8(0));
+    let obj = crate::Value::nil();
+    globals.push_encoding(obj);
+    assert_eq!(globals.memoized_encoding_name(b"utf-8"), None);
+}
+
 /// The same through Ruby: a name that is not a constant (the String
 /// operand of `force_encoding`) is read as a name whatever cell it
 /// sits in, also after the constant's object is gone.
