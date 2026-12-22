@@ -6,6 +6,7 @@ pub(crate) mod complex;
 mod float;
 mod integer;
 pub(super) use float::float_cmp_inline;
+pub(super) use float::float_domain_error;
 pub(super) use integer::integer_cmp_inline;
 pub(super) mod rational;
 

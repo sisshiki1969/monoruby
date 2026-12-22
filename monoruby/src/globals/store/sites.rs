@@ -100,6 +100,8 @@ impl Store {
             send_direct: None,
             class_new_init: None,
             yield_expanded: None,
+            yield_scalar: None,
+            no_expand: false,
             newarray_recv: false,
             symbol_twins: Vec::new(),
             send_profile: false,
@@ -234,6 +236,13 @@ impl Store {
 
     /// Attach the expanded twin of a `yield [e1, .., en]` site — see
     /// [`CallSiteInfo::yield_expanded`].
+    /// Attach the scalar twin of a `yield x` site — see
+    /// [`CallSiteInfo::yield_scalar`].
+    pub(crate) fn set_yield_scalar(&mut self, callid: CallSiteId, twin: CallSiteId) {
+        self.callsite_info[twin.0 as usize].no_expand = true;
+        self.callsite_info[callid.0 as usize].yield_scalar = Some(twin);
+    }
+
     pub(crate) fn set_yield_expanded(&mut self, callid: CallSiteId, expanded: CallSiteId) {
         self.callsite_info[callid.0 as usize].yield_expanded = Some(expanded);
     }
@@ -679,6 +688,19 @@ pub struct CallSiteInfo {
     /// builds the Array (`JitContext::yield_expanded_for`). Prepared by
     /// bytecodegen and never executed by the VM.
     pub(crate) yield_expanded: Option<CallSiteId>,
+    /// For `yield x` (one plain positional, no keyword): an alternate call
+    /// site describing the same yield with [`Self::no_expand`] set — `x`
+    /// is bound as one value, never auto-splatted. A block that auto-splats
+    /// a lone argument (`FuncInfo::single_arg_expand`) binds an `x` that
+    /// is neither an Array nor answers `to_ary` exactly so, and the JIT
+    /// yields through this twin when it has proved that of `x`'s class
+    /// (`JitContext::yield_scalar_for`): the site is then a simple call
+    /// (`Store::is_simple_call`), with everything that follows from one.
+    /// Prepared by bytecodegen and never executed by the VM.
+    pub(crate) yield_scalar: Option<CallSiteId>,
+    /// This site is the [`Self::yield_scalar`] twin of a `yield`: its one
+    /// argument is not expanded, whatever the block's parameters.
+    pub(crate) no_expand: bool,
     /// `[e1, .., en].min` / `.max` written on a non-constant Array literal
     /// itself, with no argument and no block — the shape CRuby compiles
     /// to `opt_newarray_send`, which never builds the Array and compares

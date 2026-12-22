@@ -49,6 +49,10 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         MODULE_CLASS,
+        builtin_sig("__given_block_arity", GIVEN_BLOCK_ARITY_SIG).private(),
+    );
+    globals.define_builtin(
+        MODULE_CLASS,
         builtin_sig("__block_arity", BLOCK_ARITY_SIG).private(),
     );
     globals.define_builtin(MODULE_CLASS, builtin_sig("attr", ATTR_SIG));
@@ -671,6 +675,42 @@ fn block_arity(
         .and_then(|entry| entry.func_id())
         .ok_or_else(|| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?;
     globals.store[func_id].set_block_arity(with_block, without_block)?;
+    Ok(Value::symbol(name))
+}
+
+///
+/// ### Module#__given_block_arity (internal)
+///
+/// - __given_block_arity(name) -> Symbol
+///
+/// Records that the blocks written in the method *name* of this module
+/// (one written in Ruby) stand in for the block the method was given:
+/// when a callee turns one into a Proc, `Proc#arity` answers the given
+/// block's arity instead of the internal block's own.
+///
+/// `Enumerable#map` hands `#each` a block of its own, and CRuby's
+/// `enum_collect` copies the user block's min/max argc onto its internal
+/// one, so a redefined `#each` that asks `block.arity` sees what the
+/// caller wrote (#1556). A Ruby-level block cannot declare an arity it
+/// does not have, so the method says it here; nothing is paid for it
+/// until a Proc of such a block is asked.
+#[monoruby_builtin]
+fn given_block_arity(
+    _vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let class_id = lfp.self_val().as_class_id();
+    let name = arg0.expect_symbol_or_string(&globals.store)?;
+    let iseq = globals
+        .store
+        .own_method_entry(class_id, name)
+        .and_then(|entry| entry.func_id())
+        .and_then(|func_id| globals.store[func_id].is_iseq())
+        .ok_or_else(|| MonorubyErr::method_name_error(&globals.store, name, class_id, None))?;
+    globals.store[iseq].given_block_arity = true;
     Ok(Value::symbol(name))
 }
 

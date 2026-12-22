@@ -4747,5 +4747,35 @@ fn keep_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
     Ok(lfp.self_val())
 }
 
+///
+/// The positional-walk primitives of `Hash#each` on `Set`, for the
+/// Ruby-level `Set#each` (builtins/set.rb): a Set's storage is a Hash
+/// table (an `ObjTy::HASH` cell of class Set), so the same natives and
+/// the same inline code read it. Called from `set::init`, once the Set
+/// class exists.
+///
+pub(super) fn init_set_walk(globals: &mut Globals) {
+    globals.define_builtin(
+        SET_CLASS,
+        builtin_sig("__key_at", KEY_AT_SIG).inline(inline_gen2!(hash_key_at)),
+    );
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("__entry_count", entry_count, 0).inline(inline_gen2!(hash_entry_count)),
+    );
+    globals.define_builtin(
+        SET_CLASS,
+        builtin_sig("__live_at", LIVE_AT_SIG).inline(inline_gen2!(hash_live_at)),
+    );
+    globals.define_builtin(
+        SET_CLASS,
+        builtin("__iter_begin", iter_begin, 0).inline(inline_gen2!(hash_iter_begin_gen)),
+    );
+    globals.define_builtin(
+        SET_CLASS,
+        builtin_sig("__iter_end", ITER_END_SIG).inline(inline_gen2!(hash_iter_end_gen)),
+    );
+}
+
 #[cfg(test)]
 mod tests;
