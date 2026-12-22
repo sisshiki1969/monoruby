@@ -34,7 +34,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(STRING_CLASS, builtin_sig("+", ADD_SIG));
     globals.define_builtin_func(STRING_CLASS, "+@", uplus, 0);
     globals.define_builtin(STRING_CLASS, builtin_sig("*", MUL_SIG));
-    globals.define_builtin_func(STRING_CLASS, "hash", hash, 0);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("hash", hash, 0).inline(inline_gen2!(string_hash_gen)),
+    );
     globals.define_builtin_func(STRING_CLASS, "inspect", inspect, 0);
     globals.define_builtin(
         STRING_CLASS,
@@ -52,7 +55,10 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin_sig("<=>", CMP_SIG).inline(inline_gen2!(string_cmp3_gen)),
     );
-    globals.define_builtin(STRING_CLASS, builtin_sig("casecmp", CASECMP_SIG));
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("casecmp", CASECMP_SIG).inline(inline_gen2!(string_casecmp_gen)),
+    );
     globals.define_builtin(STRING_CLASS, builtin_sig("casecmp?", CASECMP_P_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig(">=", GE_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig(">", GT_SIG));
@@ -79,8 +85,14 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("[]", INDEX_SIG).aliases(&["slice"]),
     );
     globals.define_builtin(STRING_CLASS, builtin_sig("[]=", INDEX_ASSIGN_SIG));
-    globals.define_builtin(STRING_CLASS, builtin_sig("start_with?", START_WITH_SIG));
-    globals.define_builtin(STRING_CLASS, builtin_sig("end_with?", END_WITH_SIG));
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("start_with?", START_WITH_SIG).inline(inline_gen2!(string_start_with_gen)),
+    );
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("end_with?", END_WITH_SIG).inline(inline_gen2!(string_end_with_gen)),
+    );
     globals.define_builtin(STRING_CLASS, builtin_sig("include?", INCLUDE__SIG));
     globals.define_builtin(
         STRING_CLASS,
@@ -140,7 +152,10 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin("bytesize", bytesize, 0).inline(inline_gen2!(string_bytesize)),
     );
-    globals.define_builtin_func(STRING_CLASS, "ord", ord, 0);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("ord", ord, 0).inline(inline_gen2!(string_ord_gen)),
+    );
     globals.define_builtin_func(STRING_CLASS, "chr", chr, 0);
     globals.define_builtin(
         STRING_CLASS,
@@ -219,7 +234,11 @@ pub(super) fn init(globals: &mut Globals) {
         STRING_CLASS,
         builtin("next!", next_mut, 0).aliases(&["succ!"]),
     );
-    globals.define_builtin_func(STRING_CLASS, "encoding", super::encoding::str_encoding, 0);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("encoding", super::encoding::str_encoding, 0)
+            .inline(inline_gen2!(string_encoding_gen)),
+    );
     globals.define_builtin_func(STRING_CLASS, "b", super::encoding::b, 0);
     globals.define_builtin(
         STRING_CLASS,
@@ -249,13 +268,16 @@ pub(super) fn init(globals: &mut Globals) {
         super::encoding::force_encoding,
         1,
     );
-    globals.define_builtin_func(
+    globals.define_builtin(
         STRING_CLASS,
-        "valid_encoding?",
-        super::encoding::valid_encoding,
-        0,
+        builtin("valid_encoding?", super::encoding::valid_encoding, 0)
+            .inline(inline_gen2!(string_valid_encoding_gen)),
     );
-    globals.define_builtin_func(STRING_CLASS, "ascii_only?", super::encoding::ascii_only, 0);
+    globals.define_builtin(
+        STRING_CLASS,
+        builtin("ascii_only?", super::encoding::ascii_only, 0)
+            .inline(inline_gen2!(string_ascii_only_gen)),
+    );
     globals.define_builtin(
         STRING_CLASS,
         builtin_sig("unicode_normalize", UNICODE_NORMALIZE_SIG),
@@ -424,11 +446,14 @@ fn mul(
 /// [https://docs.ruby-lang.org/ja/latest/method/String/i/hash.html]
 #[monoruby_builtin]
 fn hash(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    // The number a Hash files a String key under (`Value::hash_value`).
     let _ = (vm, globals);
-    Ok(Value::integer(
-        lfp.self_val().as_rstring_inner().hash_value(),
-    ))
+    Ok(string_hash(lfp.self_val()))
+}
+
+/// The number a Hash files a String key under (`Value::hash_value`),
+/// which is a Fixnum.
+fn string_hash(self_: Value) -> Value {
+    Value::integer(self_.as_rstring_inner().hash_value())
 }
 
 ///
@@ -845,16 +870,23 @@ fn casecmp(
     let Some(rhs) = rhs.check_string_type(vm, globals)? else {
         return Ok(Value::nil());
     };
-    let rhs_inner_ref = rhs.as_rstring_inner();
-    let lhs_inner = lhs.as_rstring_inner();
-    if lhs_inner.compatible_encoding(rhs_inner_ref).is_none() {
-        return Ok(Value::nil());
+    Ok(string_casecmp(
+        lhs.as_rstring_inner(),
+        rhs.as_rstring_inner(),
+    ))
+}
+
+/// `casecmp` of two Strings: nil when their encodings cannot be
+/// negotiated, else the order of the bytes with ASCII letters folded.
+fn string_casecmp(lhs: &RStringInner, rhs: &RStringInner) -> Value {
+    if lhs.compatible_encoding(rhs).is_none() {
+        return Value::nil();
     }
-    let ord = lhs_inner
+    let ord = lhs
         .iter()
         .map(|b| b.to_ascii_lowercase())
-        .cmp(rhs_inner_ref.iter().map(|b| b.to_ascii_lowercase()));
-    Ok(Value::from_ord(ord))
+        .cmp(rhs.iter().map(|b| b.to_ascii_lowercase()));
+    Value::from_ord(ord)
 }
 
 ///
@@ -2890,20 +2922,30 @@ pub(crate) fn string_start_with(
         };
         // Read after the conversion, whose `to_str` may have changed the
         // receiver (`rb_str_start_with`'s `StringValue` comes first).
-        let self_enc = self_inner.encoding();
-        let self_bytes = self_inner.as_bytes();
-        check_encoding_compat(self_enc, self_bytes, arg_inner, globals)?;
-        let arg_bytes = arg_inner.as_bytes();
-        if self_bytes.starts_with(arg_bytes) {
-            if !self_inner.is_known_single_byte()
-                && !enc_prefix_boundary(self_enc, self_bytes, arg_bytes.len())
-            {
-                continue;
-            }
+        if starts_with_string(self_inner, arg_inner, globals)? {
             return Ok(Value::bool(true));
         }
     }
     Ok(Value::bool(false))
+}
+
+/// Whether `self_inner` starts with the String `prefix`: its bytes, ending
+/// on one of the receiver's character boundaries. An error only for two
+/// encodings that cannot be compared (`rb_enc_check`).
+fn starts_with_string(
+    self_inner: &RStringInner,
+    prefix: &RStringInner,
+    globals: &Globals,
+) -> Result<bool> {
+    let self_enc = self_inner.encoding();
+    let self_bytes = self_inner.as_bytes();
+    if self_enc != prefix.encoding() {
+        check_encoding_compat(self_enc, self_bytes, prefix, globals)?;
+    }
+    let prefix = prefix.as_bytes();
+    Ok(self_bytes.starts_with(prefix)
+        && (self_inner.is_known_single_byte()
+            || enc_prefix_boundary(self_enc, self_bytes, prefix.len())))
 }
 
 ///
@@ -2946,21 +2988,29 @@ pub(crate) fn string_end_with(
             }
         };
         // Read after the conversion, as `start_with?` does.
-        let self_enc = self_inner.encoding();
-        let self_bytes = self_inner.as_bytes();
-        check_encoding_compat(self_enc, self_bytes, arg_inner, globals)?;
-        let arg_bytes = arg_inner.as_bytes();
-        if self_bytes.ends_with(arg_bytes) {
-            let boundary = self_bytes.len() - arg_bytes.len();
-            if !self_inner.is_known_single_byte()
-                && !enc_char_boundary(self_enc, self_bytes, boundary)
-            {
-                continue;
-            }
+        if ends_with_string(self_inner, arg_inner, globals)? {
             return Ok(Value::bool(true));
         }
     }
     Ok(Value::bool(false))
+}
+
+/// Whether `self_inner` ends with the String `suffix`, as
+/// [`starts_with_string`] answers for a prefix.
+fn ends_with_string(
+    self_inner: &RStringInner,
+    suffix: &RStringInner,
+    globals: &Globals,
+) -> Result<bool> {
+    let self_enc = self_inner.encoding();
+    let self_bytes = self_inner.as_bytes();
+    if self_enc != suffix.encoding() {
+        check_encoding_compat(self_enc, self_bytes, suffix, globals)?;
+    }
+    let suffix = suffix.as_bytes();
+    Ok(self_bytes.ends_with(suffix)
+        && (self_inner.is_known_single_byte()
+            || enc_char_boundary(self_enc, self_bytes, self_bytes.len() - suffix.len())))
 }
 
 /// Coerce a Value to RStringInner for start_with?/end_with?.
@@ -3372,7 +3422,12 @@ fn enc_prefix_boundary(enc: crate::value::Encoding, bytes: &[u8], pos: usize) ->
         // Fixed-width: the arithmetic answers without a walk.
         E::Utf16Le | E::Utf16Be => pos % 2 == 0,
         E::Utf32Le | E::Utf32Be => pos % 4 == 0,
-        _ if trail_class(enc).is_some() => {
+        _ if let Some(trail) = trail_class(enc) => {
+            // A byte that cannot continue a character is its own head:
+            // the scan below would not move.
+            if !trail.contains(&bytes[pos]) {
+                return true;
+            }
             // `rb_enc_right_char_head`: scan back to a head, then take
             // one character forward. A run of trail bytes longer than
             // one character therefore does *not* round up to `pos` —
@@ -8144,6 +8199,280 @@ fn string_length_gen(
     };
     state.def_C(callsite.dst, imm);
     true
+}
+
+/// What compiled code may assume about the answer of a String leaf call.
+#[derive(Clone, Copy)]
+enum LeafAnswer {
+    Fixnum,
+    Bool,
+    Any,
+}
+
+///
+/// A String builtin with at most one argument, compiled as a direct call
+/// of `f(vm, globals, recv, arg)` with no frame for the method: the
+/// native wrapper, the frame and the argument marshalling of a builtin
+/// call cost more than these methods do on a short receiver.
+///
+/// `f` must neither run Ruby code nor raise (see
+/// [`super::hash::inline_helper_call`]: the code after the call keeps
+/// what was compiled before it, and an error raised here would have no
+/// frame of the method in its backtrace). So with `declines`, `f` answers
+/// 0 for a receiver or an argument it cannot answer that way (an empty
+/// receiver of `ord`, a prefix that is not a String), and the compiled
+/// code deopts: the interpreter makes the call in a frame of its own.
+/// A site that keeps declining is stamped
+/// (`RecompileReason::ImpureHelper`) and is the ordinary call from its
+/// recompile on.
+///
+#[allow(clippy::too_many_arguments)]
+fn string_leaf_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    pos_num: usize,
+    f: u64,
+    declines: bool,
+    answer: LeafAnswer,
+) -> bool {
+    let callsite = &store[callid];
+    if !callsite.is_simple()
+        || callsite.pos_num != pos_num
+        || (declines && state.pc().impure_helper())
+    {
+        return false;
+    }
+    debug_assert!(pos_num <= 1);
+    if pos_num == 1 {
+        state.load(ir, callsite.args, GP::Rcx);
+    }
+    state.load(ir, callsite.recv, GP::Rdx);
+    let using_fpr = state.get_using_fpr(ir);
+    ir.fpr_save(using_fpr);
+    ir.inline(move |r#gen, _, _, _| r#gen.emit_call_2args(f));
+    ir.fpr_restore(using_fpr);
+    if declines {
+        ctx.pure_helper_exit(state, ir);
+    }
+    match answer {
+        LeafAnswer::Fixnum => state.def_reg2acc_fixnum(ir, GP::Rax, callsite.dst),
+        LeafAnswer::Bool => state.def_reg2acc_class(ir, GP::Rax, callsite.dst, BOOL_CLASS),
+        LeafAnswer::Any => state.def_rax2acc(ir, callsite.dst),
+    }
+    true
+}
+
+/// `String#ord`; declines when there is no first character to answer
+/// (an empty or a broken receiver), which is an ArgumentError.
+extern "C" fn string_ord_leaf(
+    _: &mut Executor,
+    _: &mut Globals,
+    recv: Value,
+    _: Value,
+) -> Option<Value> {
+    let code = recv.as_rstring_inner().first_code().ok()?;
+    Some(Value::integer(code as _))
+}
+
+fn string_ord_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let f = string_ord_leaf as *const () as u64;
+    string_leaf_gen(
+        state,
+        ir,
+        ctx,
+        store,
+        callid,
+        0,
+        f,
+        true,
+        LeafAnswer::Fixnum,
+    )
+}
+
+/// `String#hash`.
+extern "C" fn string_hash_leaf(_: &mut Executor, _: &mut Globals, recv: Value, _: Value) -> Value {
+    string_hash(recv)
+}
+
+fn string_hash_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let f = string_hash_leaf as *const () as u64;
+    string_leaf_gen(
+        state,
+        ir,
+        ctx,
+        store,
+        callid,
+        0,
+        f,
+        false,
+        LeafAnswer::Fixnum,
+    )
+}
+
+/// `String#ascii_only?`.
+extern "C" fn string_ascii_only_leaf(
+    _: &mut Executor,
+    _: &mut Globals,
+    recv: Value,
+    _: Value,
+) -> Value {
+    Value::bool(super::encoding::str_ascii_only(recv.as_rstring_inner()))
+}
+
+fn string_ascii_only_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let f = string_ascii_only_leaf as *const () as u64;
+    string_leaf_gen(state, ir, ctx, store, callid, 0, f, false, LeafAnswer::Bool)
+}
+
+/// `String#valid_encoding?`.
+extern "C" fn string_valid_encoding_leaf(
+    _: &mut Executor,
+    _: &mut Globals,
+    recv: Value,
+    _: Value,
+) -> Value {
+    Value::bool(recv.as_rstring_inner().valid())
+}
+
+fn string_valid_encoding_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let f = string_valid_encoding_leaf as *const () as u64;
+    string_leaf_gen(state, ir, ctx, store, callid, 0, f, false, LeafAnswer::Bool)
+}
+
+/// `String#encoding`; declines until the builtin has looked the
+/// encoding's object up once (a constant lookup).
+extern "C" fn string_encoding_leaf(
+    _: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    _: Value,
+) -> Option<Value> {
+    globals.cached_encoding_object(recv.as_rstring_inner().encoding())
+}
+
+fn string_encoding_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let f = string_encoding_leaf as *const () as u64;
+    string_leaf_gen(state, ir, ctx, store, callid, 0, f, true, LeafAnswer::Any)
+}
+
+/// `String#casecmp` with a String; declines for any other argument (a
+/// `to_str` to call, or nil to answer after asking for one).
+extern "C" fn string_casecmp_leaf(
+    _: &mut Executor,
+    _: &mut Globals,
+    recv: Value,
+    arg: Value,
+) -> Option<Value> {
+    Some(string_casecmp(
+        recv.as_rstring_inner(),
+        arg.is_rstring_inner()?,
+    ))
+}
+
+fn string_casecmp_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let f = string_casecmp_leaf as *const () as u64;
+    string_leaf_gen(state, ir, ctx, store, callid, 1, f, true, LeafAnswer::Any)
+}
+
+/// `String#start_with?` with one String; declines for any other
+/// argument (a Regexp sets `$~`, another object has a `to_str` to call)
+/// and for two encodings that cannot be compared, which is an error.
+extern "C" fn string_start_with_leaf(
+    _: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    arg: Value,
+) -> Option<Value> {
+    let found = starts_with_string(recv.as_rstring_inner(), arg.is_rstring_inner()?, globals);
+    Some(Value::bool(found.ok()?))
+}
+
+fn string_start_with_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let f = string_start_with_leaf as *const () as u64;
+    string_leaf_gen(state, ir, ctx, store, callid, 1, f, true, LeafAnswer::Bool)
+}
+
+/// `String#end_with?` with one String, as [`string_start_with_leaf`].
+extern "C" fn string_end_with_leaf(
+    _: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    arg: Value,
+) -> Option<Value> {
+    let found = ends_with_string(recv.as_rstring_inner(), arg.is_rstring_inner()?, globals);
+    Some(Value::bool(found.ok()?))
+}
+
+fn string_end_with_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let f = string_end_with_leaf as *const () as u64;
+    string_leaf_gen(state, ir, ctx, store, callid, 1, f, true, LeafAnswer::Bool)
 }
 
 /// `String#empty?` for a `LinkMode::C` receiver: a compile-time bool.
