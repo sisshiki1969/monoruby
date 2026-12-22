@@ -619,33 +619,40 @@ impl<'a> JitContext<'a> {
         // that state already says the slots hold; the two calls after the
         // `unset` emit nothing at a site `residual_inline_targets` takes.)
         let targets = self.residual_inline_targets(callid, covered, arm_targets);
-        let entry = targets.map(|targets| (targets, state.clone()));
+        let arm = targets.map(|targets| (targets, state.clone()));
         state.unset_no_capture_guard(self);
         self.note_given_block_escape(state, ir, callid);
         self.settle_operands_for_runtime_binder(state, ir, callid);
-        if let Some((targets, mut arm)) = entry {
-            let ir_save = ir.save();
-            let state_save = state.clone();
-            let generic = self.label();
-            let target = targets[0];
-            let admitted =
-                state.generic_send_admit(ir, self.store, callid, Some((targets, generic)));
-            let fired = self.with_arm(true, |this| {
-                let f = this.store.inline_info.any_receiver_gen(target).unwrap();
-                this.inline_asm(&mut arm, ir, f, callid, None, arg_class)
-            });
-            if fired {
-                arm.unset_side_effect_guard();
-                self.end_arm(arm, ir, merge, true);
-                ir.push(AsmInst::Label(generic));
-                state.generic_send_call(ir, self.store, callid, admitted);
-                return;
-            }
-            // The generator declined this site: the plain residual.
+        let Some((targets, mut arm)) = arm else {
+            state.generic_send(ir, self.store, callid);
+            return;
+        };
+        let generic = self.label();
+        let target = targets[0];
+        let admitted = state.generic_send_admit(ir, self.store, callid, Some((targets, generic)));
+        // The generator runs on the arm's own state, which is dropped if
+        // it declines: no copy of the state is kept for that (a state is
+        // the frame's every slot, and a residual is compiled at every
+        // polymorphic site).
+        let ir_save = ir.save();
+        let store = self.store;
+        let fired = self.with_arm(true, |this| {
+            let f = store.inline_info.any_receiver_gen(target).unwrap();
+            f(&mut arm, ir, this, store, callid, None, arg_class)
+        });
+        if fired {
+            arm.unset_side_effect_guard();
+            self.end_arm(arm, ir, merge, true);
+        } else {
+            // The generator declined this site (an argument its inline
+            // form does not take). The admission test stays as emitted:
+            // the receivers it kept for the arm fall into the call with
+            // the others.
             ir.restore(ir_save);
-            *state = state_save;
+            self.clear_cond_flags();
         }
-        state.generic_send(ir, self.store, callid);
+        ir.push(AsmInst::Label(generic));
+        state.generic_send_call(ir, self.store, callid, admitted);
     }
 
     ///

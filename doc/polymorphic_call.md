@@ -348,7 +348,9 @@ generic:
   メソッド（`Kernel#nil?` と `NilClass#nil?` など、
   `InlineTable::same_any_receiver_body`）を `RESIDUAL_INLINE_TARGETS`（2）個
   まで同じアームに入れる。生成器が辞退したら（引数が定数のクラスでない
-  `is_a?` など）、残余はこれまでの形に戻す。
+  `is_a?` など）、アームは空になり、分岐の両側が同じ `GenericSend` に入る。
+  辞退に備えて状態の複製を取っておくことはしない（状態はフレームの
+  全スロットを持ち、残余は多相サイトごとにコンパイルされる）。
 - **対象外。** ブロック・splat・キーワード付きの呼び出し、`super`、
   解決先が Ruby で書かれたメソッド（`to_liquid` など）、`respond_to?`。
 - **状態。** インラインアームは Ruby のコードを呼ばないので、generic 側が
