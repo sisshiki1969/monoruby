@@ -945,6 +945,41 @@ impl<'a> JitContext<'a> {
                 visibility: None,
             });
             self.guard_class_version(state, ir, true);
+            // The answer is a function of the tested value's class, so a
+            // class the abstract state has proven decides it here, as
+            // `Kernel#is_a?` does (`kernel_is_a`): the walk runs at compile
+            // time, the `CondBr` ahead resolves on the constant and the
+            // side not taken is never compiled. At a site the VM saw with
+            // one class of value only, the guard that proves it is emitted
+            // first; the first `when` of a `case` then decides every later
+            // one, and the body it selects knows the class of the subject.
+            // A value of another class leaves through the guard and, once
+            // the VM has marked the site polymorphic, recompiles the unit
+            // into the walk below (which no class can miss).
+            // An `include` / `prepend` that changes an answer moves the
+            // class version without changing a method resolution, so each
+            // answer is recorded for the salvage to re-walk
+            // (`crate::ancestry`).
+            let mut subject = state.class(rhs);
+            if subject.is_none()
+                && !polymorphic
+                && let Some((_, profiled)) = ic
+                && !profiled.is(BIGNUM_CLASS)
+                && crate::ancestry::answer(self.store, profiled.id(), target.id()).is_some()
+            {
+                let heal = self.recv_miss_recompile_target();
+                state.guard_recv_class(ir, rhs, profiled, heal);
+                subject = state.class(rhs);
+            }
+            if let Some(class) = subject
+                && let Some(answer) = crate::ancestry::answer(self.store, class, target.id())
+            {
+                self.assume_ancestry(class, target.id(), answer);
+                if let Some(dst) = dst {
+                    state.def_C(dst, Immediate::bool(answer));
+                }
+                return Ok(BinaryLowering::Emitted);
+            }
             state.load(ir, rhs, GP::Rdi);
             ir.push(AsmInst::KindOfConst {
                 reg: GP::Rdi,

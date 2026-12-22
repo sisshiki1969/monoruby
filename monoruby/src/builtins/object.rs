@@ -18,14 +18,24 @@ pub(super) fn init_kernel(globals: &mut Globals, kernel_class: ClassId) {
     // BasicObject would trap `===` for BasicObject subclasses (like
     // mspec's `SpecPositiveOperatorMatcher`) instead of routing through
     // `method_missing`, breaking the `actual.should === expected` idiom.
-    globals.define_builtin(kernel_class, builtin_sig("===", CASE_EQ_SIG));
+    let case_eq_def = || builtin_sig("===", CASE_EQ_SIG).inline(inline_gen2!(case_eq_gen));
+    globals.define_builtin(kernel_class, case_eq_def());
     // `nil`, `true` and `false` have a `===` of their own in CRuby — the
     // same `case_equal` (`rb_equal`: identity, then `==`), defined on
     // NilClass, TrueClass and FalseClass as well as on Kernel — so
     // `nil.method(:===).owner` is NilClass (#2017).
-    for class_id in [NIL_CLASS, TRUE_CLASS, FALSE_CLASS] {
-        globals.define_builtin(class_id, builtin_sig("===", CASE_EQ_SIG));
-    }
+    globals.define_builtin(NIL_CLASS, case_eq_def());
+    // One function for the two boolean classes, as for every method the
+    // JIT resolves on the shared inline-cache class `BOOL_CLASS`
+    // (`bool_class::define_bool_method`): a `true === x` site compiles
+    // for both.
+    let bool_teq = globals.define_builtin(TRUE_CLASS, case_eq_def());
+    globals.store.add_method(
+        FALSE_CLASS,
+        IdentId::_TEQ,
+        bool_teq,
+        crate::executor::Visibility::Public,
+    );
     globals.define_builtin_func(kernel_class, "freeze", freeze, 0);
     globals.define_builtin(
         kernel_class,
@@ -530,6 +540,71 @@ fn object_ne(
         ctx.assume_funcall_eq(recv_class, eq_fid);
     }
     fired
+}
+
+///
+/// JIT-inline `Kernel#===` (and the `===` of `nil`, `true` and `false`,
+/// which is the same function) for a receiver whose `==` is object
+/// identity: `rb_equal` answers `true` for the identical object and asks
+/// the receiver's `==` otherwise, so the whole test is a compare of the
+/// two words — `case x when nil`, `when true`, `when SOME_OBJECT`. It
+/// feeds the branch of the `case` directly (#2630).
+///
+/// The `==` asked about is the one `rb_funcall` finds — no refinement —
+/// and its resolution is recorded for the class-version salvage, as
+/// `object_ne` does: a `==` defined on the receiver's class later
+/// recompiles the site, which then declines here and calls the builtin.
+/// (A site fired guard-free for `nil` / `true` / `false` stands on the
+/// `(class, "===")` basic-op pair as well, which a redefinition of the
+/// class's `==` takes down with it — `Store::set_bop_redefine`.)
+///
+fn case_eq_gen(
+    state: &mut AbstractState,
+    ir: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    recv_class: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let callsite = &store[callid];
+    if !callsite.is_simple() || callsite.pos_num != 1 {
+        return false;
+    }
+    // The receiver's class has to be proven (behind a class-set guard it is
+    // one of several, left to the call).
+    let Some((recv_class, eq_fid)) =
+        recv_class.and_then(|class| Some((class, ctx.funcall_eq(class)?)))
+    else {
+        return false;
+    };
+    if !store.is_identity_eq(eq_fid) {
+        return false;
+    }
+    let CallSiteInfo {
+        dst, recv, args, ..
+    } = *callsite;
+    // `nil` is the only instance of its class, so a proven class on the
+    // other side decides the test: the `when nil` of a `case` whose
+    // subject an earlier `when SomeClass` guarded.
+    let decided = match (state.class(recv), state.class(args)) {
+        (Some(NIL_CLASS), Some(other)) | (Some(other), Some(NIL_CLASS)) => {
+            Some(other == NIL_CLASS)
+        }
+        _ => None,
+    };
+    if let Some(answer) = decided {
+        if let Some(dst) = dst {
+            state.def_C(dst, Immediate::bool(answer));
+        }
+    } else if let Some(dst) = ctx.wants_cond_flags(dst) {
+        let flags = state.gen_identity_cmp_flags(ir, CmpKind::Eq, dst, recv, args);
+        ctx.set_cond_flags(dst, flags);
+    } else {
+        state.gen_identity_cmp(ir, CmpKind::Eq, dst, recv, args);
+    }
+    ctx.assume_funcall_eq(recv_class, eq_fid);
+    true
 }
 
 /// Default `Object#===` — identical objects compare true without consulting
