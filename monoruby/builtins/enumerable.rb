@@ -71,6 +71,20 @@ module Enumerable
   # (`doc/escape_analysis.md` §6), so the test of the count costs
   # nothing there.
 
+  # What a block handed to `each` answers
+  # -------------------------------------
+  # `each` may be a method that reads its block's value: an Enumerator
+  # made without a block (`a.find`, `a.delete_if`, `a.map!`,
+  # `a.take_while`) runs that method with the block it is walked with. So
+  # every block below ends with what CRuby's function for it returns
+  # (`collect_i`, `find_all_i`, ... in enum.c), which is nil except for
+  # `each_with_index` / `each_with_object` (the value of the block they
+  # were given), `each_slice` / `each_cons` (that value for an element
+  # that completed a slice, nil for the others) and `to_h` (the Hash).
+  # `[1, 2, 3].find.map { |x| x }` is `[1, 2, 3]` for that reason, and
+  # `a.delete_if.map { true }` deletes nothing (#2837). The trailing `nil`
+  # of a block is not dead code.
+
   # `inject` (a.k.a. `reduce`) accepts five argument shapes:
   #   inject() { |acc, x| ... }            # first element seeds acc
   #   inject(init) { |acc, x| ... }        # `init` seeds acc
@@ -136,6 +150,7 @@ module Enumerable
         else
           acc = __inject_send(acc, sym, x)
         end
+        nil
       end
     elsif sym == :+
       # The one operator CRuby's `enum_inject` has a path of its own for.
@@ -152,9 +167,10 @@ module Enumerable
           else
             acc = acc + x
           end
+          nil
         end
       else
-        __gather_each { |x| acc = acc + x }
+        __gather_each { |x| acc = acc + x; nil }
       end
     elsif sym
       if !has_init
@@ -166,9 +182,10 @@ module Enumerable
           else
             acc = acc.public_send(sym, x)
           end
+          nil
         end
       else
-        __gather_each { |x| acc = acc.public_send(sym, x) }
+        __gather_each { |x| acc = acc.public_send(sym, x); nil }
       end
     else
       if !has_init
@@ -180,9 +197,10 @@ module Enumerable
           else
             acc = yield(acc, x)
           end
+          nil
         end
       else
-        __gather_each { |x| acc = yield(acc, x) }
+        __gather_each { |x| acc = yield(acc, x); nil }
       end
     end
     acc
@@ -243,8 +261,9 @@ module Enumerable
     __gather_each do |x|
       slice << x
       if slice.size == n
-        yield slice
+        v = yield slice
         slice = []
+        v
       end
     end
     yield slice if !slice.empty?
@@ -256,8 +275,9 @@ module Enumerable
     i = 0
     each(*args) do |*xs|
       xs = xs.__values_pack
-      yield(xs, i)
+      j = i
       i += 1
+      yield(xs, j)
     end
     self
   end
@@ -301,6 +321,7 @@ module Enumerable
       w = vs.__values_last
       vs = vs.__values_many
       res << (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
+      nil
     end
     res
   end
@@ -349,6 +370,7 @@ module Enumerable
         xs = xs.__values_many
         return i if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
         i += 1
+        nil
       end
       nil
     else
@@ -362,6 +384,7 @@ module Enumerable
       __gather_each do |x|
         return i if x.equal?(target) || x == target
         i += 1
+        nil
       end
       nil
     end
@@ -377,6 +400,7 @@ module Enumerable
       if (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
         res << x
       end
+      nil
     end
     res
   end
@@ -394,6 +418,7 @@ module Enumerable
       vs = vs.__values_many
       y = (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
       res << y if y
+      nil
     end
     res
   end
@@ -409,6 +434,7 @@ module Enumerable
       break unless (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
       # The element is the packed values: none is `nil`, as `x` is.
       res << (n <= 1 ? x : n == 2 ? [x, y] : xs)
+      nil
     end
     res
   end
@@ -426,6 +452,7 @@ module Enumerable
         dropping = false
       end
       res << x
+      nil
     end
     res
   end
@@ -455,6 +482,7 @@ module Enumerable
     __gather_each do |x|
       res << x if i >= n
       i += 1
+      nil
     end
     res
   end
@@ -524,6 +552,7 @@ module Enumerable
           n += 1
           return false if n > 1
         end
+        nil
       end
     elsif block_given?
       each do |*xs|
@@ -535,6 +564,7 @@ module Enumerable
           n += 1
           return false if n > 1
         end
+        nil
       end
     elsif pattern.empty?
       __gather_each do |x|
@@ -542,6 +572,7 @@ module Enumerable
           n += 1
           return false if n > 1
         end
+        nil
       end
     else
       raise ArgumentError, "wrong number of arguments (given #{pattern.size}, expected 0..1)"
@@ -572,6 +603,7 @@ module Enumerable
             res = r
           end
         end
+        nil
       end
       elem
     else
@@ -599,6 +631,7 @@ module Enumerable
       else
         res.concat(a)
       end
+      nil
     end
     res
   end
@@ -618,7 +651,7 @@ module Enumerable
     h = hash || {}
     # `tally_up` rather than `h[x] = ...`: the element is the key as it
     # is (no frozen copy of a String), whatever default the Hash has.
-    __gather_each { |x| __tally_up(h, x) }
+    __gather_each { |x| __tally_up(h, x); nil }
     h
   end
   private :__tally_into
@@ -665,6 +698,7 @@ module Enumerable
           current_key = key
           current_ary = [x]
         end
+        nil
       end
       y << [current_key, current_ary] unless first
     end
@@ -690,6 +724,7 @@ module Enumerable
           current = [x]
           prev = x
         end
+        nil
       end
       y << current unless first
     end
@@ -715,6 +750,7 @@ module Enumerable
           current << x
           prev = x
         end
+        nil
       end
       y << current unless first
     end
@@ -766,6 +802,7 @@ module Enumerable
       x = x.__values_pack
       key = (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
       (h[key] ||= []) << x
+      nil
     end
     h
   end
@@ -786,6 +823,7 @@ module Enumerable
       n = x.__values_size
       x = x.__values_pack
       pairs << [(n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)), x]
+      nil
     end
     # The keys are what is compared (CRuby's `sort_by_cmp`), so two that
     # cannot be are named in the error — not the pairs holding them.
@@ -816,6 +854,7 @@ module Enumerable
             res = r
           end
         end
+        nil
       end
       elem
     else
@@ -831,7 +870,7 @@ module Enumerable
       __warn_caller "warning: given block not used" if block_given?
       target = args[0]
       n = 0
-      __gather_each { |x| n += 1 if x == target }
+      __gather_each { |x| n += 1 if x == target; nil }
       n
     elsif block_given?
       n = 0
@@ -841,11 +880,12 @@ module Enumerable
         y = xs.__values_last
         xs = xs.__values_many
         n += 1 if (argc == 1 ? yield(x) : argc == 2 ? yield(x, y) : yield(*xs))
+        nil
       end
       n
     else
       n = 0
-      __gather_each { |_| n += 1 }
+      __gather_each { |_| n += 1; nil }
       n
     end
   end
@@ -927,6 +967,7 @@ module Enumerable
         c += (y - t) + f
       end
       f = t
+      nil
     end
     float ? f + c : v
   end
@@ -1007,6 +1048,7 @@ module Enumerable
       end
       raise ArgumentError, "element has wrong array length (expected 2, was #{pair.size})" unless pair.size == 2
       h[pair[0]] = pair[1]
+      h
     end
     h
   end
@@ -1019,6 +1061,7 @@ module Enumerable
       n = x.__values_size
       x = x.__values_pack
       res << x unless (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
+      nil
     end
     res
   end
@@ -1091,6 +1134,7 @@ module Enumerable
         limit = __nmin_filter(keys, vals, n, by, rev, blk)
         has_limit = true
       end
+      nil
     end
     __nmin_filter(keys, vals, n, by, rev, blk)
     res = if by
@@ -1184,6 +1228,7 @@ module Enumerable
             cmp = __cmpint(cmp, x, m) unless Integer === cmp
             m = x if cmp < 0
           end
+          nil
         end
       else
         __gather_each do |x|
@@ -1195,6 +1240,7 @@ module Enumerable
             cmp = __cmpint(cmp, x, m) unless Integer === cmp
             m = x if cmp < 0
           end
+          nil
         end
       end
       m
@@ -1223,6 +1269,7 @@ module Enumerable
             cmp = __cmpint(cmp, x, m) unless Integer === cmp
             m = x if cmp > 0
           end
+          nil
         end
       else
         __gather_each do |x|
@@ -1234,6 +1281,7 @@ module Enumerable
             cmp = __cmpint(cmp, x, m) unless Integer === cmp
             m = x if cmp > 0
           end
+          nil
         end
       end
       m
@@ -1285,6 +1333,7 @@ module Enumerable
           mx = j
           seen = true
         end
+        nil
       end
       if pending
         if seen
@@ -1325,6 +1374,7 @@ module Enumerable
           mx = j
           seen = true
         end
+        nil
       end
       if pending
         if seen
@@ -1358,6 +1408,7 @@ module Enumerable
           h[key] = true
           res << (n <= 1 ? x : n == 2 ? [x, y] : xs)
         end
+        nil
       end
     else
       __gather_each do |x|
@@ -1365,6 +1416,7 @@ module Enumerable
           h[x] = true
           res << x
         end
+        nil
       end
     end
     res
@@ -1386,7 +1438,7 @@ module Enumerable
   # Returns a new Array with nil elements removed.
   def compact
     res = []
-    __gather_each { |x| res << x unless x.nil? }
+    __gather_each { |x| res << x unless x.nil?; nil }
     res
   end
 
@@ -1404,6 +1456,7 @@ module Enumerable
       else
         no_arr << x
       end
+      nil
     end
     [yes_arr, no_arr]
   end
@@ -1460,6 +1513,7 @@ module Enumerable
         max_elem = j
         seen = true
       end
+      nil
     end
     if pending
       if seen
@@ -1486,6 +1540,7 @@ module Enumerable
       n = x.__values_size
       x = x.__values_pack
       n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)
+      nil
     end
     self
   end
@@ -1532,6 +1587,7 @@ module Enumerable
       end
       cache << x
       c == 1 ? yield(x) : c == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)
+      nil
     end
     return nil if cache.empty?
     while n.nil? || (n -= 1) > 0
@@ -1566,6 +1622,7 @@ module Enumerable
           __check_str(x)
         end
         res << x if str && pattern.match?(str)
+        nil
       end
     else
       # With block, `===` sets $~ so the block can use it.
@@ -1576,6 +1633,7 @@ module Enumerable
         if pattern === x
           res << (block ? (n == 1 ? block.call(x) : n == 0 ? block.call : (asked ? lam : (asked = true; lam = __block_lambda?)) ? block.call(*__lambda_args(x)) : block.call(x)) : x)
         end
+        nil
       end
     end
     res
@@ -1595,6 +1653,7 @@ module Enumerable
           __check_str(x)
         end
         res << x unless str && pattern.match?(str)
+        nil
       end
     else
       asked = lam = false
@@ -1604,6 +1663,7 @@ module Enumerable
         unless pattern === x
           res << (block ? (n == 1 ? block.call(x) : n == 0 ? block.call : (asked ? lam : (asked = true; lam = __block_lambda?)) ? block.call(*__lambda_args(x)) : block.call(x)) : x)
         end
+        nil
       end
     end
     res
@@ -1637,6 +1697,7 @@ module Enumerable
           current ||= []
           current << x
         end
+        nil
       end
       y << current if current
     end
@@ -1663,6 +1724,7 @@ module Enumerable
           y << current
           current = []
         end
+        nil
       end
       y << current unless current.empty?
     end
