@@ -209,13 +209,15 @@ impl<'a> JitContext<'a> {
         // `unbox_to_S_for_outgoing_block`), or a call resolved by neither
         // (a generic `send` could be any of these).
         //
-        // And a `yield` that is not inlined: the block may be `&:name`
-        // with `name` an alias of `binding`, called with this frame as
-        // its caller and through an invoker, where the capture cannot
-        // convert the frame ([`Self::yield_captures`]).
-        let capture = self
-            .capture_point(trace_ir)
-            .or_else(|| self.yield_captures(trace_ir).then_some(Capture::Frame));
+        // A `yield` is none of these, inlined or not. A block that
+        // reaches this frame converts it when it does
+        // (`runtime::convert_frame_for_capture`): `&:name` with `name`
+        // an alias of `binding` / `eval`, called with this frame as its
+        // caller, gives the `yield` back to the interpreter through its
+        // error exit, which builds what is still elided (#2762), and
+        // the Proc of a Method object of `eval` is called at a
+        // registered call site.
+        let capture = self.capture_point(trace_ir);
         for (dst, src) in state.virtuals().to_vec() {
             if self.may_consume_virtual(trace_ir, dst, src, bc_pos) {
                 continue;
@@ -448,30 +450,6 @@ impl<'a> JitContext<'a> {
     }
 
     ///
-    /// Whether *trace_ir* is a `yield` that may capture this frame in
-    /// place: any but one inlined into the unit
-    /// (`compile_yield_specialized`), whose block is a block literal and
-    /// runs in a frame of its own with another frame for its home. What
-    /// is left may be handed `&:name`, and `yield x` is then `x.name`
-    /// called from this frame: `binding` under another name hands out
-    /// this frame, and the call goes through an invoker, a return address
-    /// `Codegen::convert_for_capture` has no conversion for (the other
-    /// in-place captures have one, issue #2069). So the frame's elided
-    /// objects are built in front of such a `yield`.
-    ///
-    /// This is a rule of `settle_virtuals` and not a capture point of the
-    /// liveness tables ([`Self::capture_point`]): what the block is
-    /// depends on the call site the method is compiled for, and the
-    /// tables are per iseq.
-    ///
-    fn yield_captures(&self, trace_ir: &TraceIr) -> bool {
-        matches!(trace_ir, TraceIr::Yield { .. })
-            && !self
-                .current_method_given_block()
-                .is_some_and(|block| self.store[block.block_fid].is_iseq().is_some())
-    }
-
-    ///
     /// Whether the object the local *slot* holds may be observed after
     /// the instruction at *bc_pos*, as the interpreter sees the frame
     /// (`doc/escape_analysis.md` §10): by the rest of its basic block, or
@@ -534,8 +512,10 @@ impl<'a> JitContext<'a> {
     /// §6). The body may `yield` itself (`ISeqInfo::rest_no_capture`):
     /// the gathering blocks of `Enumerable` pass on what they were
     /// called with. A `yield` that is inlined runs a block literal, whose
-    /// frame and home are other frames; any other builds the objects
-    /// first ([`Self::yield_captures`]).
+    /// frame and home are other frames; any other that reaches this
+    /// frame (`&:name` with `name` an alias of `binding` / `eval`)
+    /// converts it first, which builds the objects
+    /// (`runtime::convert_frame_for_capture`).
     ///
     pub(super) fn caller_slots_ok_yield(&self, fid: FuncId) -> bool {
         let info = &self.store[fid];
