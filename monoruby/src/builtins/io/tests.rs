@@ -5525,3 +5525,54 @@ fn pipe_read_with_another_thread_alive() {
         "##,
     );
 }
+
+/// The conversion options of a stream (`invalid:` / `undef:` /
+/// `replace:`) are its write converter's too, however they were given
+/// (#2940).
+#[test]
+fn write_converts_with_the_stream_options() {
+    run_test_once(
+        r##"
+            require "tempfile"
+            err = ->(&b) { b.call rescue [$!.class, $!.message] }
+            texts = ["a\u3042b", "a\u00e9b", "a\xFFb", "a\u3042b".encode("UTF-16LE"), "a\xFFb".b, "\xA4\xA2\xFF".dup.force_encoding("EUC-JP")]
+            opts = [{}, { undef: :replace }, { invalid: :replace }, { undef: :replace, replace: "!!" },
+                    { replace: "\u3044" }, { invalid: :replace, undef: :replace, replace: "?!" }]
+            Tempfile.create("x") do |f|
+              path = f.path
+              read = -> { File.binread(path) }
+              %w[ISO-8859-1 US-ASCII Shift_JIS UTF-8 UTF-16LE ISO-2022-JP CP50221].map { |e|
+                opts.map { |o|
+                  texts.map { |t|
+                    [
+                      err.() { File.open(path, "w") { |g| g.set_encoding(e, **o); g.write(t) }; read.() },
+                      err.() { File.open(path, "w:#{e}", **o) { |g| g << t }; read.() },
+                      err.() { File.open(path, "w", encoding: e, **o) { |g| g.puts(t) }; read.() },
+                      err.() { File.write(path, t, encoding: e, **o); read.() },
+                    ]
+                  }
+                }
+              } << [
+                err.() { io = IO.new(IO.sysopen(path, "w"), "w:US-ASCII", undef: :replace); io.write(texts[0]); io.close; read.() },
+                err.() { File.open(path, "w:US-ASCII", undef: :replace) { |g| h = g.dup; h.write(texts[0]); h.close }; read.() },
+                err.() { File.open(path, "w:US-ASCII", undef: :replace, crlf_newline: true) { |g| g.write("\u3042\n") }; read.() },
+                # Setting the encoding again without options.
+                err.() { File.open(path, "w:US-ASCII", undef: :replace) { |g| g.set_encoding("US-ASCII"); g.write(texts[0]) }; read.() },
+              ]
+            end
+            "##,
+    );
+}
+
+/// The write half of a `popen("r+")` is an IO of its own in CRuby, which
+/// is given neither the encodings nor the newline decorator.
+#[test]
+fn popen_duplex_writes_unconverted() {
+    run_test_once(
+        r##"
+            [{}, { external_encoding: "US-ASCII" }, { external_encoding: "US-ASCII", undef: :replace }, { crlf_newline: true }].map { |o|
+              IO.popen(["cat"], "r+", **o) { |io| io.write("a\u3042\n"); io.close_write; io.read.b }
+            } << IO.popen(["cat"], "r+") { |io| io.set_encoding("US-ASCII"); io.write("\u3042"); io.close_write; io.read.b }
+            "##,
+    );
+}

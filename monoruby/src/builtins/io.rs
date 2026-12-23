@@ -1669,6 +1669,12 @@ pub(super) fn bytes_for_write(
     } else {
         Value::string(vm.to_s(globals, v)?)
     };
+    // The write half of a `popen("r+")` is a stream of its own in CRuby
+    // (`tied_io_for_writing`), one that is never given the encodings,
+    // the options or the newline decorator of the IO it belongs to.
+    if io.as_io_inner().is_duplex_pipe() {
+        return Ok(sval.is_rstring().unwrap().to_vec());
+    }
     // The `newline:` write decorator applies whatever the encodings do
     // (CRuby converts on output even in binary / ASCII-8BIT mode).
     let newline = io.as_io_inner().newline();
@@ -1680,25 +1686,62 @@ pub(super) fn bytes_for_write(
                 .into_owned());
         }
     };
-    let same = match (
-        sval.is_rstring().map(|r| r.encoding()),
-        enc_obj_to_enum(globals, ext),
-    ) {
-        (Some(se), Some(ee)) => se == ee,
-        _ => false,
+    // The stream's `invalid:` / `undef:` / `replace:` are the write
+    // converter's too (`make_writeconv` takes `encs.ecflags` / `ecopts`).
+    let kw = match io_ecopts(globals, io) {
+        (0, None) => None,
+        (flags, replace) => Some(writeconv_keywords(vm, globals, flags, replace)?),
     };
-    if same {
+    let ext_enc = enc_obj_to_enum(globals, ext);
+    // Nothing to convert, unless an option asks for the text to be
+    // looked at all the same (`invalid: :replace` scrubs).
+    if kw.is_none() && sval.is_rstring().map(|r| r.encoding()) == ext_enc {
         return Ok(newline
             .apply(sval.is_rstring().unwrap().as_bytes())
             .into_owned());
     }
-    let encoded =
-        vm.invoke_method_inner(globals, IdentId::get_id("encode"), sval, &[ext], None, None)?;
+    let encode = IdentId::get_id("encode");
+    // An encoding with an ASCII-compatible partner (UTF-16, ISO-2022-JP,
+    // ...) is written in two steps, `rb_str_encode` to the partner and
+    // then the stream's converter, so an error of the first step names
+    // that conversion alone.
+    let sval = match ext_enc.and_then(super::encoding::asciicompat_encoding_of) {
+        Some(partner) => {
+            let partner = Value::string_from_str(partner);
+            vm.invoke_method_inner(globals, encode, sval, &[partner], None, kw)?
+        }
+        None => sval,
+    };
+    let encoded = vm.invoke_method_inner(globals, encode, sval, &[ext], None, kw)?;
     let bytes = match encoded.is_rstring() {
         Some(r) => r.to_vec(),
         None => encoded.to_s(&globals.store).into_bytes(),
     };
     Ok(newline.apply(&bytes).into_owned())
+}
+
+/// A stream's conversion options ([`io_ecopts`]) as the keywords of the
+/// `String#encode` call [`bytes_for_write`] converts with.
+#[cold]
+fn writeconv_keywords(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    flags: i64,
+    replace: Option<Value>,
+) -> Result<Hashmap> {
+    use super::encoding::{IO_INVALID_REPLACE, IO_UNDEF_REPLACE};
+    let mut map = RubyMap::default();
+    let sym = |s: &str| Value::symbol_from_str(s);
+    if flags & IO_INVALID_REPLACE != 0 {
+        map.insert(sym("invalid"), sym("replace"), vm, globals)?;
+    }
+    if flags & IO_UNDEF_REPLACE != 0 {
+        map.insert(sym("undef"), sym("replace"), vm, globals)?;
+    }
+    if let Some(r) = replace {
+        map.insert(sym("replace"), r, vm, globals)?;
+    }
+    Ok(Hashmap::new(Value::hash(map)))
 }
 
 /// CRuby's `rb_write_error_str`: what the default `Warning.warn` (and a
