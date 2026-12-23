@@ -1930,15 +1930,36 @@ fn is_undefined_conversion_error(store: &Store, err: &MonorubyErr) -> bool {
         == Some(*cid)
 }
 
-/// Transcode with `String#encode`'s `fallback:` semantics: run the
-/// plain conversion first, and when it fails with an
-/// `UndefinedConversionError`, retry character by character consulting
-/// the fallback object — anything responding to `[]` (Hash, Proc,
-/// Method, an object with `#[]`) — for each unrepresentable character.
-/// `nil` from the fallback re-raises the original error; a non-String
-/// result goes through `#to_str` (never `#to_s`); a replacement the
-/// destination cannot encode raises `ArgumentError: too big fallback
-/// string`, all per CRuby.
+/// Transcode with `String#encode`'s `fallback:` semantics, which are
+/// `transcode_loop`'s: the conversion runs until a character has no
+/// place to go (an `UndefinedConversionError`), the fallback object —
+/// a Hash, a Proc, a Method, anything responding to `[]` — is asked
+/// for that character, its answer is written where the character would
+/// have been, and the conversion goes on behind it.
+///
+/// - The character is handed over as the hop that refused it read it:
+///   the source's own bytes for a cell that has no character
+///   (`"\xA9\xDF"` in CP51932, #2904), UTF-8 for a character the
+///   destination has no cell for, `"\x8F\xAB\xB1"` in EUC-JP on the way
+///   into ISO-2022-JP, the vendor's `UTF8-DoCoMo` on the way into
+///   `SJIS-DoCoMo`.
+/// - `nil` from the fallback raises the error of that character; a
+///   non-String answer goes through `#to_str` (never `#to_s`).
+/// - The answer is converted into the text the last transcoder writes
+///   from (`insert_text_encoding`: the destination itself, or the
+///   stateless form in front of an escape-sequence encoder) and
+///   inserted behind the decorators, so a newline in it is not
+///   rewritten. One that does not convert is `ArgumentError: too big
+///   fallback string`.
+///
+/// monoruby's transcoder takes its whole input through one hop after
+/// the other, so there is no converter to stop and resume. The walk
+/// below gets the same answer from conversions of pieces: the text is
+/// cut between characters, a piece that converts is done with, and a
+/// piece that does not is halved until the one character at fault is
+/// left. The pieces start small after a refused character and double,
+/// so the work stays near one conversion of the text however many
+/// characters are refused.
 ///
 /// `src_bytes` is a copy of `source`'s bytes, so the fallback (Ruby
 /// code) cannot pull them from under the walk; `source` itself is
@@ -1968,88 +1989,256 @@ fn transcode_with_fallback(
     if globals.check_method(fallback, index_id).is_none() {
         return Err(err);
     }
-    // Decode the whole source to characters first (honouring
-    // `invalid:` and the newline decorators), then encode one
-    // character at a time.
-    let decode_opts = TranscodeOpts {
-        invalid_replace: opts.invalid_replace,
-        replace: opts.replace.clone(),
-        ..Default::default()
+    // Not `src_bytes`' length: a decorator between two encodings that
+    // are not ASCII-compatible had the receiver converted to UTF-8
+    // first (`decorated_source`).
+    let source_len = source.as_rstring_inner().len();
+    // An error of a piece is worded for the piece; the conversion it
+    // is part of is this one.
+    let whole = |mut e: MonorubyErr| {
+        if let Some(msg) = name_whole_chain(e.message(), src_enc, dst_enc) {
+            e.set_msg(msg);
+        }
+        e
     };
-    let decoded_bytes = transcode_bytes_with_opts(
-        src_bytes,
-        src_enc,
-        crate::value::Encoding::UTF8,
-        &decode_opts,
-        &globals.store,
-    )?;
-    let mut decoded = String::from_utf8_lossy(&decoded_bytes).into_owned();
-    if opts.has_newline() {
-        decoded = opts.apply_newline(&decoded);
+    // The text the pieces are written in, and the encoder behind it
+    // that runs once, over all of it, at the end.
+    let work_dst = fallback_text_encoding(dst_enc);
+    // The pieces convert without the newline decorators, which run on
+    // what the conversion wrote and not on what the fallback answered.
+    let piece_opts = TranscodeOpts {
+        replace: (opts.invalid_replace || opts.undef_replace)
+            .then(|| opts.replace_str(dst_enc).to_string()),
+        universal_newline: false,
+        crlf_newline: false,
+        cr_newline: false,
+        lf_newline: false,
+        ..opts.clone()
+    };
+    // A source that cannot be cut between its characters — escape
+    // sequences, a byte order mark, UTF8-MAC's composing reader — goes
+    // through its own first hop whole.
+    let mut cur = src_enc;
+    let mut held: Option<Vec<u8>> = None;
+    while cur != work_dst && reads_across_characters(cur) {
+        let Some(next) = econv_path(cur, work_dst).and_then(|p| p.get(1).copied()) else {
+            return Err(err);
+        };
+        let bytes = held.as_deref().unwrap_or(src_bytes);
+        held = Some(
+            transcode_bytes_with_opts(bytes, cur, next, &piece_opts, &globals.store)
+                .map_err(whole)?,
+        );
+        cur = next;
     }
-    let mut out: Vec<u8> = Vec::with_capacity(decoded.len());
-    for c in decoded.chars() {
-        let mut buf = [0u8; 4];
-        let cs = c.encode_utf8(&mut buf);
-        match transcode_bytes_with_opts(
-            cs.as_bytes(),
-            crate::value::Encoding::UTF8,
-            dst_enc,
-            &TranscodeOpts::default(),
-            &globals.store,
-        ) {
-            Ok(b) => out.extend_from_slice(&b),
-            Err(cerr) => {
-                if !is_undefined_conversion_error(&globals.store, &cerr) {
-                    return Err(cerr);
+    let bytes = held.as_deref().unwrap_or(src_bytes);
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    // What the conversion wrote since the last answer of the fallback,
+    // not decorated yet.
+    let mut run: Vec<u8> = vec![];
+    let decorate = |out: &mut Vec<u8>, run: &mut Vec<u8>| {
+        if opts.has_newline() {
+            out.extend(crate::value::apply_newline_bytes(run, opts));
+        } else {
+            out.extend_from_slice(run);
+        }
+        run.clear();
+    };
+    const FIRST_SPAN: usize = 1;
+    let mut span = FIRST_SPAN;
+    let mut pos = 0;
+    while cur != work_dst && pos < bytes.len() {
+        let cuts = cut_points(cur, bytes, pos, span);
+        let piece = |end: usize, store: &Store| {
+            transcode_bytes_with_opts(&bytes[pos..end], cur, work_dst, &piece_opts, store)
+        };
+        let end = cuts[cuts.len() - 1];
+        let mut bad = match piece(end, &globals.store) {
+            Ok(b) => {
+                run.extend(b);
+                pos = end;
+                span = (span * 2).min(1 << 16);
+                continue;
+            }
+            Err(e) => e,
+        };
+        // `cuts[good - 1]` is the last cut the text converts up to
+        // (`pos` itself for 0), `cuts[fails]` the first it does not.
+        let (mut good, mut fails) = (0, cuts.len() - 1);
+        let mut converted = vec![];
+        while good < fails {
+            let mid = (good + fails) / 2;
+            match piece(cuts[mid], &globals.store) {
+                Ok(b) => {
+                    good = mid + 1;
+                    converted = b;
                 }
-                let rep = vm.invoke_method_inner(
+                Err(e) => {
+                    fails = mid;
+                    bad = e;
+                }
+            }
+        }
+        run.extend(converted);
+        let start = if good == 0 { pos } else { cuts[good - 1] };
+        let stop = cuts[fails];
+        if !is_undefined_conversion_error(&globals.store, &bad) {
+            // Malformed bytes: what follows them is part of how they
+            // are reported, and the piece may have ended on them.
+            return Err(
+                match transcode_bytes_with_opts(
+                    &bytes[start..],
+                    cur,
+                    work_dst,
+                    &piece_opts,
+                    &globals.store,
+                ) {
+                    Err(e) if !is_undefined_conversion_error(&globals.store, &e) => e,
+                    _ => bad,
+                },
+            );
+        }
+        let bad = whole(bad);
+        let (ch, ch_enc) =
+            error_char_of(bad.message()).unwrap_or_else(|| (bytes[start..stop].to_vec(), cur));
+        let ch = Value::string_from_inner(crate::value::RStringInner::from_encoding(&ch, ch_enc));
+        let rep = vm.invoke_method_inner(globals, index_id, fallback, &[ch], None, None)?;
+        crate::value::rvalue::check_string_not_modified(source, source_len)?;
+        if rep.is_nil() {
+            return Err(bad);
+        }
+        let rep_str = if rep.is_rstring_inner().is_some() {
+            rep
+        } else if let Some(converted) =
+            crate::coerce::check_funcall(vm, globals, rep, IdentId::TO_STR)?
+        {
+            if converted.is_rstring_inner().is_none() {
+                return Err(MonorubyErr::cant_convert_error(
                     globals,
-                    index_id,
-                    fallback,
-                    &[Value::string_from_str(cs)],
-                    None,
-                    None,
-                )?;
-                crate::value::rvalue::check_string_not_modified(source, src_bytes.len())?;
-                if rep.is_nil() {
-                    return Err(cerr);
-                }
-                let rep_str = if rep.is_str().is_some() {
-                    rep
-                } else if let Some(converted) =
-                    crate::coerce::check_funcall(vm, globals, rep, IdentId::TO_STR)?
-                {
-                    if converted.is_str().is_none() {
-                        return Err(MonorubyErr::cant_convert_error(
-                            globals,
-                            rep,
-                            converted,
-                            "String",
-                            IdentId::TO_STR,
-                        ));
-                    }
-                    converted
-                } else {
-                    return Err(MonorubyErr::typeerr(format!(
-                        "no implicit conversion of {} into String",
-                        rep.builtin_class_name(globals)
-                    )));
-                };
-                let inner = rep_str.as_rstring_inner();
-                let rep_bytes = transcode_bytes_with_opts(
+                    rep,
+                    converted,
+                    "String",
+                    IdentId::TO_STR,
+                ));
+            }
+            converted
+        } else {
+            return Err(MonorubyErr::typeerr(format!(
+                "no implicit conversion of {} into String",
+                rep.builtin_class_name(globals)
+            )));
+        };
+        decorate(&mut out, &mut run);
+        let inner = rep_str.as_rstring_inner();
+        if inner.encoding() == work_dst {
+            // `rb_econv_insert_output` converts only between two
+            // encodings: bytes already in the one it writes go in as
+            // they are.
+            out.extend_from_slice(inner.as_bytes());
+        } else {
+            out.extend(
+                transcode_bytes_with_opts(
                     inner.as_bytes(),
                     inner.encoding(),
-                    dst_enc,
+                    work_dst,
                     &TranscodeOpts::default(),
                     &globals.store,
                 )
-                .map_err(|_| MonorubyErr::argumenterr("too big fallback string"))?;
-                out.extend_from_slice(&rep_bytes);
+                .map_err(|_| MonorubyErr::argumenterr("too big fallback string"))?,
+            );
+        }
+        pos = stop;
+        span = FIRST_SPAN;
+    }
+    if cur == work_dst {
+        // Nothing to cut: the only hop left is the encoder's.
+        run.extend_from_slice(&bytes[pos..]);
+    }
+    decorate(&mut out, &mut run);
+    if work_dst == dst_enc {
+        return Ok(out);
+    }
+    transcode_bytes_with_opts(&out, work_dst, dst_enc, &piece_opts, &globals.store).map_err(whole)
+}
+
+/// The text `rb_econv_insert_output` writes into, which is where the
+/// decorators have already run: the destination, or what its encoder
+/// reads when the last transcoder is one (`asciicompat_encoder`: the
+/// UTF-16 / UTF-32 forms, the escape-sequence encodings, and IBM037,
+/// which CRuby reaches from ISO-8859-1).
+fn fallback_text_encoding(dst: crate::value::Encoding) -> crate::value::Encoding {
+    if dst.name() == "IBM037" {
+        return crate::value::Encoding::Iso8859(1);
+    }
+    crate::value::insert_text_encoding(dst).unwrap_or(dst)
+}
+
+/// Whether a reader of `enc` carries something from one character to
+/// the next, so that its text cannot be converted in pieces: the
+/// designation an escape sequence left, the byte order a mark gave,
+/// the base character UTF8-MAC may still compose a mark onto.
+fn reads_across_characters(enc: crate::value::Encoding) -> bool {
+    jis_wrapper(enc).is_some()
+        || dummy_wide_target(enc).is_some()
+        || enc == crate::value::Encoding::Utf8(crate::value::UTF8_MAC)
+}
+
+/// The places `bytes` of `enc` may be cut at behind `from`, in order,
+/// ending with one at least `span` characters on (or with the end of
+/// the text). A cut is between two characters, and never inside a run
+/// of bytes that are no character: how such a run is divided is the
+/// reader's business.
+fn cut_points(enc: crate::value::Encoding, bytes: &[u8], from: usize, span: usize) -> Vec<usize> {
+    use crate::value::PreciseLen;
+    // The converter's own idea of a character, which is wider than the
+    // encoding's for the Big5 family and narrower for CP51932.
+    let walker = conversion_walker(enc);
+    let unit = |at: usize| match walker.map_or_else(
+        || crate::value::precise_mbclen(enc, bytes, at),
+        |(_, precise)| precise(bytes, at),
+    ) {
+        PreciseLen::Char(n) => (n, true),
+        _ => (enc.unit_width().min(bytes.len() - at), false),
+    };
+    let mut cuts = Vec::with_capacity(span.min(bytes.len() - from) + 1);
+    let mut at = from;
+    let mut walked = 0;
+    let mut before = true;
+    while at < bytes.len() {
+        let (len, valid) = unit(at);
+        if at > from && (before || valid) {
+            cuts.push(at);
+            if walked >= span {
+                return cuts;
             }
         }
+        before = valid;
+        at += len;
+        walked += 1;
     }
-    Ok(out)
+    cuts.push(bytes.len());
+    cuts
+}
+
+/// The character an `UndefinedConversionError`'s message names, in
+/// the encoding the hop that refused it read it in: `U+XXXX` is a
+/// character of UTF-8; a hop that does not read UTF-8 quotes the
+/// character's bytes instead (`"\x8F\xAB\xB1" to stateless-ISO-2022-JP
+/// in conversion from …`), and the character is those bytes in the
+/// encoding the hop reads (#2668).
+fn error_char_of(msg: &str) -> Option<(Vec<u8>, crate::value::Encoding)> {
+    if let Some(rest) = msg.strip_prefix("U+") {
+        let hex_end = rest
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(rest.len());
+        let c = char::from_u32(u32::from_str_radix(&rest[..hex_end], 16).ok()?)?;
+        return Some((c.to_string().into_bytes(), crate::value::Encoding::UTF8));
+    }
+    let bytes = unquote_error_bytes(msg)?;
+    let enc = parse_enc_err_pair(msg)
+        .and_then(|(src, _)| crate::value::Encoding::try_from_str(&src).ok())
+        .unwrap_or(crate::value::Encoding::Ascii8);
+    Some((bytes, enc))
 }
 
 ///
@@ -5136,25 +5325,7 @@ fn enc_err_error_char(
     let Some(msg) = enc_err_message(globals, lfp.self_val()) else {
         return Ok(Value::string_from_str(""));
     };
-    if let Some(rest) = msg.strip_prefix("U+") {
-        let hex_end = rest
-            .find(|c: char| !c.is_ascii_hexdigit())
-            .unwrap_or(rest.len());
-        let hex = &rest[..hex_end];
-        if let Ok(cp) = u32::from_str_radix(hex, 16)
-            && let Some(c) = char::from_u32(cp)
-        {
-            return Ok(Value::string(c.to_string()));
-        }
-    }
-    // A hop that does not read UTF-8 quotes the character's bytes
-    // instead (`"\x8F\xAB\xB1" to stateless-ISO-2022-JP in conversion
-    // from …`), and the character is those bytes in the encoding the
-    // hop reads (#2668).
-    if let Some(bytes) = unquote_error_bytes(&msg) {
-        let enc = parse_enc_err_pair(&msg)
-            .and_then(|(src, _)| crate::value::Encoding::try_from_str(&src).ok())
-            .unwrap_or(crate::value::Encoding::Ascii8);
+    if let Some((bytes, enc)) = error_char_of(&msg) {
         return Ok(Value::string_from_inner(
             crate::value::RStringInner::from_encoding(&bytes, enc),
         ));

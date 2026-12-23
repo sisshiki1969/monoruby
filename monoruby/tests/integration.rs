@@ -104,6 +104,7 @@ mod encode_big5_family;
 mod encode_cjk_sweep;
 mod encode_cp5022x;
 mod encode_first_failure;
+mod encode_fallback_carrier_binary;
 mod encode_ibm_euc_tables;
 mod encode_kddi_ibm037;
 mod encode_same_encoding;
