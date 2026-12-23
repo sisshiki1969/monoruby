@@ -6671,12 +6671,15 @@ fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Resu
     // produces a same-class copy, so the default `initialize_copy`
     // validation would always pass. This is the hot path for
     // `String#dup`, `Object#dup`, … (CRuby skips it the same way).
+    // A bare String never runs one, whatever `String#initialize_copy`
+    // has become: it is copied by `rb_str_dup_m` itself.
     let version = Globals::class_version();
-    if globals.store.uses_default_copy_hooks(copy.class(), version) {
+    if globals.store.uses_default_copy_hooks(copy.class(), version) || is_bare_string(self_val) {
         return Ok(copy);
     }
     // Run the `initialize_dup` hook (default validates; a subclass may
     // override it). Root `copy` across the dispatch (it allocates).
+    blank_before_copy_hooks(&mut copy);
     let temp = vm.temp_len();
     vm.temp_push(copy);
     vm.invoke_method_inner(
@@ -6689,6 +6692,24 @@ fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Resu
     )?;
     vm.temp_clear(temp);
     Ok(copy)
+}
+
+/// Empty the shallow copy of a String, an Array, a Hash or a Set that is
+/// about to be handed to copy hooks of the program's. CRuby allocates
+/// the copy (`rb_obj_alloc`: `""` in BINARY, `[]`, `{}` with no default,
+/// an empty Set) and leaves its contents to `initialize_copy`, which is
+/// `replace` in these classes: a hook that does not reach it by `super`
+/// has an empty copy, and one that does sees it empty until then. The
+/// instance variables are copied before the hooks, there as here.
+fn blank_before_copy_hooks(copy: &mut Value) {
+    match copy.ty() {
+        Some(ObjTy::ARRAY) => copy.as_array().clear(),
+        Some(ObjTy::HASH) => copy
+            .as_hash()
+            .replace_inner(HashmapInner::new(RubyMap::default())),
+        Some(ObjTy::STRING) => *copy.as_rstring_inner_mut() = RStringInner::bytes(&[]),
+        _ => {}
+    }
 }
 
 /// CRuby's `BARE_STRING_P`: a String of class `String` itself that has no
@@ -6812,6 +6833,7 @@ fn clone_object(
         // forward it as a keyword argument (matching CRuby), so a hook that does
         // not accept keywords raises ArgumentError. Root `copy` across the
         // dispatch (it allocates).
+        blank_before_copy_hooks(&mut copy);
         let temp = vm.temp_len();
         vm.temp_push(copy);
         let kw = if let Some(v) = freeze_arg {
