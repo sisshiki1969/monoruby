@@ -8652,3 +8652,222 @@ fn tr_with_an_empty_replacement_refuses_a_broken_receiver() {
         "##,
     );
 }
+
+/// `to_i` with no radix parses a short decimal number straight from the
+/// bytes; everything that is not one (an underscore, a `0d` prefix, more
+/// than 18 digits, a byte that is not ASCII) is the general parser's.
+#[test]
+fn to_i_decimal_prefix() {
+    run_test(
+        r##"
+        ["", "0", "12", " 12", "\t\n\v\f\r 12", "-12", "+12", "--12", "+-12", "- 12", "-", "+",
+         "12abc", "abc", "0x1A", "0b11", "0o17", "0d19", "0D19", "0d", "00d1", "012", "1_000",
+         "1__0", "_1", "1_", "-0", "12.5", "1e5", "999999999999999999", "-999999999999999999",
+         "1000000000000000000", "9223372036854775807", "9223372036854775808",
+         "-9223372036854775808", "123456789012345678901234567890", "000000000000000000000012",
+         "12\xFF3", "\xFF12", "１２", "12\u00a0", "12\0003", "\00012", "1 2", "1-2", "0_8",
+         "0 d1", " +0d12", "0d_1", "-0d5", "00", "1d2"].map do |s|
+          [s.to_i, s.b.to_i]
+        end
+        "##,
+    );
+    run_test(
+        r##"["12".encode("Shift_JIS").to_i, "12\xE9".dup.force_encoding("ISO-8859-1").to_i]"##,
+    );
+    run_test_error(r##""12".encode("UTF-16LE").to_i"##);
+}
+
+/// `casecmp?` on two ASCII-only sides in UTF-8, US-ASCII or BINARY is a
+/// byte comparison; every other pair folds (or is nil) as before.
+#[test]
+fn casecmp_p_ascii_only_sides() {
+    run_test(
+        r##"
+        pairs = [["abc", "ABC"], ["abc", "abd"], ["abc", "ab"], ["", ""], ["a", ""],
+                 ["aBc", "AbC"], ["[", "{"], ["@", "`"], ["a\0b", "A\0B"], ["ß", "ss"],
+                 ["é", "É"], ["abc", "ÀBC"], ["ǆ", "Ǆ"]]
+        us = ->(s) { s.ascii_only? ? s.encode("US-ASCII") : s }
+        pairs.map do |a, b|
+          [a.casecmp?(b), b.casecmp?(a), a.b.casecmp?(b.b), us.(a).casecmp?(b),
+           a.casecmp?(us.(b)), us.(a).casecmp?(us.(b)),
+           (a + b).ascii_only? ? us.(a).casecmp?(b.b) : nil]
+        end
+        "##,
+    );
+    run_test(
+        r##"
+        class CaseCmpStr < String; end
+        o = Object.new
+        def o.to_str = "ABC"
+        u16 = "abc".encode("UTF-16LE")
+        sj = "abc".encode("Shift_JIS")
+        [
+          "abc".casecmp?(nil), "abc".casecmp?(1), "abc".casecmp?(:ABC), "abc".casecmp?(o),
+          CaseCmpStr.new("abc").casecmp?(CaseCmpStr.new("ABC")),
+          u16.casecmp?("ABC"), "abc".casecmp?(u16), u16.casecmp?("ABC".encode("UTF-16LE")),
+          sj.casecmp?("ABC"), "abc".casecmp?(sj.upcase),
+          "abc".dup.force_encoding("UTF8-MAC").casecmp?("ABC"),
+          "abc".dup.force_encoding("CESU-8").casecmp?("ABC"),
+          "ab\xFF".dup.force_encoding("US-ASCII").casecmp?("AB\xFF".dup.force_encoding("US-ASCII")),
+          "ab\xFFc".b.casecmp?("AB\xFFC".b),
+        ]
+        "##,
+    );
+    run_test_error(r##""ab\xFFc".casecmp?("ab")"##);
+}
+
+/// `center` / `ljust` / `rjust` with a one-byte ASCII pad on an
+/// ASCII-only receiver fill and copy; the other shapes walk characters.
+#[test]
+fn justify_ascii_receiver_and_pad_byte() {
+    run_test(
+        r##"
+        class JustStr < String; end
+        recvs = ["abc", "", "あい", "abc".b, "abc".encode("US-ASCII"), "abc".encode("ISO-8859-1"),
+                 "ab\xE9".dup.force_encoding("ISO-8859-1"), "あいう".encode("Shift_JIS"),
+                 "ab\xFFc", JustStr.new("abc"), "abc".freeze]
+        pads = [nil, " ", "0", "ab", "あ", "x".b, "x".encode("US-ASCII"), "\0", "\xFF".b]
+        out = []
+        recvs.each do |r|
+          [-1, 0, 2, 3, 4, 7, 8, 40].each do |w|
+            pads.each do |pad|
+              %i[center ljust rjust].each do |m|
+                v = begin
+                  s = pad ? r.send(m, w, pad) : r.send(m, w)
+                  [s.b, s.encoding.to_s, s.ascii_only?, s.valid_encoding?, s.frozen?, s.class, s.equal?(r)]
+                rescue => e
+                  [e.class, e.message]
+                end
+                out << v
+              end
+            end
+          end
+        end
+        out
+        "##,
+    );
+    run_test_error(r##""abc".ljust(1 << 62)"##);
+    run_test_error(r##""abc".center(7, "")"##);
+}
+
+/// `chomp` with the default separator, over receivers of every width.
+#[test]
+fn chomp_default_separator() {
+    run_test(
+        r##"
+        recvs = ["abc", "abc\n", "abc\r\n", "abc\r", "abc\n\r", "abc\n\n", "\n", "", "\r\n",
+                 "abc\r\n\r\n", "あ\n", "ab\xFFc\n", "abc\n".b, "abc".encode("UTF-16LE"),
+                 "abc\n".encode("UTF-16LE"), "abc\r\n".encode("UTF-16BE"),
+                 "abc\n".encode("UTF-32BE"), "abc\r".encode("UTF-32LE"),
+                 "あいう\n".encode("Shift_JIS"), "a\x00\n".encode("UTF-16LE").b]
+        recvs.map do |r|
+          [r.chomp.b, r.chomp("\n").b, r.chomp("").b, r.dup.chomp!&.b, r.chomp.encoding.to_s]
+        end
+        "##,
+    );
+}
+
+/// `tr` / `tr_s` and their bang forms with ASCII-only Strings as sets on
+/// an ASCII-only receiver read the sets where they are.
+#[test]
+fn tr_ascii_sets_on_ascii_receiver() {
+    run_test(
+        r##"
+        class TrStr < String; end
+        recvs = ["abc", "hello world", "", "aabbcc", "a-b^c\\d", "あいabc", "abc".b,
+                 "abc".encode("US-ASCII"), "abc".encode("ISO-8859-1"),
+                 "ab\xE9".dup.force_encoding("ISO-8859-1"), TrStr.new("hello"), "ab\xFFc".b]
+        sets = [["b", "z"], ["lo", "xy"], ["a-c", "A-C"], ["a-y", "b-z"], ["el", "ip"],
+                ["^a", "*"], ["^a-c", "*"], ["a", "^"], ["^", "x"], ["a^", "xy"], ["abc", ""],
+                ["", "x"], ["", ""], ["a\\-c", "xyz"], ["a-", "xy"], ["-a", "xy"], ["\\", "/"],
+                ["a\\", "xy"], ["\\a", "x"], ["aa", "xy"], ["abc", "x"], ["a", "xyz"],
+                ["a-cx", "A-C"], ["---", "x"], ["a-c-e", "XYZWV"], ["b".b, "z".b],
+                ["b".encode("US-ASCII"), "z"], ["a-zA-Z", "A-Za-z"], ["a-za-za-za-z", "A-Z"],
+                ["^b", "x".b], ["\0", "x"], ["a-c", "\0"], ["^", "^"], ["^^", "x"],
+                ["^\\^", "x"], ["b", "é"], ["あ", "a"]]
+        out = []
+        recvs.each do |r|
+          sets.each do |f, t|
+            %i[tr tr_s].each do |m|
+              begin
+                s = r.send(m, f, t)
+                out << [s.unpack1("H*"), s.encoding.to_s, s.class, s.equal?(r)] unless f == "あ"
+                x = r.dup
+                out << [x.send(:"#{m}!", f, t)&.equal?(x), x.unpack1("H*"), x.encoding.to_s]
+              rescue Encoding::CompatibilityError, ArgumentError => e
+                out << [e.class, e.message]
+              end
+            end
+          end
+        end
+        out
+        "##,
+    );
+    run_test(
+        r##"
+        [["c-a", "x"], ["a-c", "z-x"], ["a", "z-x"]].map do |f, t|
+          %i[tr tr_s tr! tr_s!].map do |m|
+            begin
+              "abc".dup.send(m, f, t)
+            rescue ArgumentError => e
+              e.message
+            end
+          end
+        end
+        "##,
+    );
+    run_test_error(r##""abc".freeze.tr!("a", "b")"##);
+    run_test_error(r##""abc".freeze.tr!("x", "b")"##);
+}
+
+/// `scan` with a String pattern on a UTF-8, US-ASCII or BINARY receiver
+/// is a literal search: the matches, `$~` and the block's view of it.
+#[test]
+fn scan_string_pattern_literal_search() {
+    run_test(
+        r##"
+        class ScanStr < String; end
+        recvs = ["abc", "hello world", "", "aaa", "ababab", "あいあい", "aあaあ", "abc".b,
+                 "abc".encode("US-ASCII"), ScanStr.new("hello"), "hello".freeze, "a.b.c",
+                 "a\nb", "ab\xFFab".b, "é".b, "éé"]
+        pats = ["b", "lo", "", "a", "aa", "ab", "あ", "い", ".", "\n", "l", "x", "abcdef",
+                "b".b, "b".encode("US-ASCII"), "\xFF".b, "\xA9".b, "\xC3".b, "é", "[", "a|b",
+                "\\"]
+        out = []
+        recvs.each do |r|
+          pats.each do |pat|
+            v = begin
+              found = r.scan(pat)
+              md = $~ && [$~[0], $~.begin(0), $~.end(0), $~.pre_match, $~.post_match, $~.size]
+              seen = []
+              same = r.scan(pat) { |m| seen << [m, $~[0], $~.begin(0)] }.equal?(r)
+              [found, found.map { |x| [x.encoding.to_s, x.class, x.frozen?] }, md, $`, $',
+               seen, same, $~ && [$~[0], $~.begin(0)]]
+            rescue => e
+              [e.class, e.message]
+            end
+            out << v
+          end
+        end
+        out
+        "##,
+    );
+    run_test(
+        r##"
+        o = Object.new
+        def o.to_str = "BC"
+        "hello".scan("l")
+        md = $~
+        "abc" =~ /b/
+        "abc".scan("x")
+        none = $~
+        ["aBCaBC".scan(o), md.regexp == /l/, md.names, md.captures, md.to_a, md.offset(0), none]
+        "##,
+    );
+    run_test_error(
+        r##"
+        s = +"aaaa"
+        s.scan("a") { s << "a" }
+        "##,
+    );
+}
