@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-4dcdbbdf.js";
+            window.path_to_searchindex_js = "../searchindex-0c55672c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -420,6 +420,38 @@ Float しか観測されておらず <code>OPCODE_SUB_OVERFLOW</code> も無い�
 （±32 KiB）より長くなる。外側のフレームが本体の前で参照した出口ラベルは、
 本体の中の island が中継する（<code>A64OuterSideExits</code>、
 <code>Codegen::a64_thunk_outer_side_exits</code>）。</p>
+<h3 id="63-----同一性で比べるクラスのアーム"><a class="header" href="#63-----同一性で比べるクラスのアーム">6.3 <code>==</code> / <code>!=</code> — 同一性で比べるクラスのアーム</a></h3>
+<p><code>==</code> を定義していないクラス（解決先が <code>BasicObject#==</code>）のインスタンスは、
+両辺のビットを比べれば答えが出る。レシーバが複数クラスの <code>==</code> / <code>!=</code>
+サイトでは、PMC が観測したクラスのうちこれに当たるものを集め
+（<code>identity_cmp_classes</code>）、クラス集合の分岐とレジスタ比較のアームを
+generic な残余の手前に置く（<code>emit_identity_cmp_arm</code>、#2652）。</p>
+<pre><code class="language-text">        br_class_not_in rdi, {C0, C1, ..} -&gt; slow
+        cmp rdi, rsi
+        br merge
+  slow: &lt;generic ヘルパー&gt;                 どのオペランドでも正しい
+  merge:
+</code></pre>
+<ul>
+<li>対象はヒープ上のクラスだけ。即値（Integer、nil、true / false、Symbol）は
+残余の先頭にあるインライン比較（<code>opt_eq_cmp</code>）が答えるので、アームに
+入れても分岐が増えるだけになる（Symbol を入れた試作は rubykon で +0.2%）。</li>
+<li>前提は「このクラスの <code>==</code> は <code>BasicObject#==</code> で、サイトから呼べる」。
+<code>!=</code> のサイトでは「<code>!=</code> は <code>BasicObject#!=</code> で、refinement なしの <code>==</code> は
+<code>BasicObject#==</code>」。クラスバージョンのガードの下に置き、解決先と可視性を
+<code>inline_method_cache</code> に記録する。後からの <code>def ==</code> や <code>private :==</code> は
+salvage の再確認で不一致になり、再コンパイルされる。</li>
+<li>数値のインラインアームを持つサイト（<code>binary_dispatch</code>）では nil アームの
+後ろに入り、持たないサイトでは単独の dispatch
+（<code>binary_identity_dispatch</code>）になる。条件分岐に融合した比較
+（<code>if a == b</code>）でも使い、そのときは答えをフラグに残してアームごとに
+分岐する。</li>
+<li>残余のヘルパー（<code>eq_values_vis</code> / <code>eq_values_pure</code>）も、数値・String・即値
+以外のレシーバについてはメソッドキャッシュを引かず、クラスごとのメモ
+（<code>Store::funcall_eq_entry</code>）から <code>==</code> を取り、<code>BasicObject#==</code> なら呼ばずに
+比べる（<code>Executor::plain_eq</code>）。PMC に入りきらなかったクラスと
+インタプリタ実行はこちらを通る。</li>
+</ul>
 <h2 id="7-pmc-の記録と-profile-ダンプ"><a class="header" href="#7-pmc-の記録と-profile-ダンプ">7. PMC の記録と profile ダンプ</a></h2>
 <ul>
 <li><strong>格納</strong>: <code>CallSiteInfo::pmc: PolyCache</code>（<code>globals/store/sites.rs</code>）。最大
