@@ -2099,6 +2099,34 @@ impl<'a> JitContext<'a> {
                 // calls (`symbol_yield`). A Symbol written where
                 // refinements are active is a Proc by now (`BlockCode`),
                 // not this constant.
+                // `recv.m(&b)` handing on the block this method was
+                // given, when that block is a literal of the unit, is as
+                // good as the literal written here
+                // (`JitContext::passes_own_block`): the callee's `yield`
+                // is specialized on it, and so is the `yield` of the
+                // block it gathers its values with
+                // (`def each(&b) = @a.each(&b)` under `Enumerable`).
+                // The same refusal at a site already on the stack as for
+                // a literal block, and for the same reason.
+                //
+                // Only for a callee of the core (`Array#each`,
+                // `Hash#each`, `Integer#times`, …): those are the
+                // iterators such a method delegates to, and their bodies
+                // are small. A program's own chains of `m(&block)`
+                // (a validation that hands its error block down through
+                // five methods) stay under the budget like any other
+                // call: exempt, each of them is compiled into every unit
+                // that gives the first one a block (hexapdf spent
+                // 400 M instructions more on compilation in a short
+                // run).
+                let forwarded_block = block_fid.is_none()
+                    && self.store[func_id].meta().is_internal_builtin()
+                    && !self.callsite_on_specialization_stack(callid)
+                    && self.passes_own_block(self.stack_frame_len() - 1, callid)
+                    && self
+                        .current_method_given_block()
+                        .is_some_and(|bi| self.store[bi.block_fid].is_iseq().is_some());
+
                 let symbol_block = callsite
                     .block_arg
                     .and_then(|slot| state.is_symbol_literal(slot))
@@ -2130,6 +2158,7 @@ impl<'a> JitContext<'a> {
                     && !callee_in_unit
                     && (forward_exempt || self.specialize_level() < SPECIALIZE_DEPTH_LIMIT))
                     || block_exempt
+                    || forwarded_block
                     || symbol_block.is_some())
                     && !self.in_dispatch_arm()
                     && recv_class_proven
