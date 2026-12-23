@@ -13,6 +13,7 @@ use jitgen::JitContext;
 use jitgen::{AbstractState, JitContext};
 
 mod byte_case;
+mod tr;
 
 //
 // String class
@@ -5068,34 +5069,15 @@ fn strip_unit(bytes: &[u8], pos: usize, enc: Encoding) -> bool {
 
 /// CRuby `lstrip_offset` decodes the leading whitespace run plus the
 /// first non-space character: an invalid character there raises
-/// `ArgumentError` (`"\xDFabc".lstrip!`). Valid receivers and
-/// byte-oriented encodings pass through.
+/// `ArgumentError` (`"\xDFabc".lstrip!`), in any encoding that has
+/// characters wider than a byte — a `single_byte_optimizable` receiver
+/// (US-ASCII, BINARY, the single-byte code pages, the dummies) is walked
+/// by bytes and refuses nothing.
 fn lstrip_invalid_check(inner: &RStringInner, start: usize) -> Result<()> {
-    if inner.is_valid_encoding() {
+    if inner.is_valid_encoding() || inner.is_single_byte_optimizable() || start >= inner.len() {
         return Ok(());
     }
-    let enc = inner.encoding();
-    if enc.is_wide() {
-        // The first character after the whitespace is decoded too.
-        return match crate::value::rvalue::unicode_unit_precise_len(inner.as_bytes(), start, enc) {
-            crate::value::PreciseLen::Char(_) => Ok(()),
-            _ if start >= inner.len() => Ok(()),
-            _ => Err(MonorubyErr::argumenterr(format!(
-                "invalid byte sequence in {}",
-                enc.name()
-            ))),
-        };
-    }
-    if !enc.is_utf8_compatible() {
-        return Ok(());
-    }
-    let bytes = &inner.as_bytes()[start..];
-    match std::str::from_utf8(bytes) {
-        Err(e) if e.valid_up_to() == 0 && !bytes.is_empty() => Err(MonorubyErr::argumenterr(
-            format!("invalid byte sequence in {}", inner.encoding().name()),
-        )),
-        _ => Ok(()),
-    }
+    tr::codepoint_at(inner.encoding(), inner.as_bytes(), start).map(|_| ())
 }
 
 /// CRuby `rstrip_offset` refuses to walk a broken receiver at all:
@@ -5120,6 +5102,16 @@ fn rstrip_broken_check(store: &Store, inner: &RStringInner) -> Result<()> {
 /// `left` / `right` say which ends to trim, so `#lstrip` and `#rstrip`
 /// share the walk.
 ///
+/// The order is CRuby's: the sets are converted, checked against the
+/// receiver's encoding and read (`tr_setup_table_multi`); the leading
+/// run is walked (`lstrip_offset_table`), which decodes every character
+/// it passes and the first one it keeps, in any encoding — a dummy one
+/// included, whose characters are its bytes; and only the trailing walk
+/// (`rstrip_offset_table`) refuses a dummy encoding and a broken
+/// receiver (#2861). So `"aab".encode("UTF-16").strip("a".b)` is the
+/// incompatible set, and `lstrip` works on a UTF-16 receiver where
+/// `rstrip` and `strip` raise.
+///
 /// With no arguments this is not called at all: the no-selector form
 /// strips CRuby's whitespace-plus-NUL byte set, which is what
 /// [`strip_start`] / [`strip_end`] do.
@@ -5131,215 +5123,31 @@ fn strip_selector_offsets(
     left: bool,
     right: bool,
 ) -> Result<(usize, usize)> {
-    if args.iter().all(|a| a.is_rstring().is_some()) {
-        return strip_selector_offsets_str(vm, globals, &self_val.as_rstring_inner(), args, left, right);
-    }
-    // A selector that is not a String is converted (`StringValue`)
-    // before the receiver is read: its `to_str` may change the
-    // receiver, and the walk below cuts slices out of the receiver's
-    // buffer that must not outlive it. The converted Strings are rooted
-    // on the temp stack.
-    vm.with_temp_scope(|vm| {
-        let mut strs = Vec::with_capacity(args.len());
-        for a in args.iter() {
-            let s = a.coerce_to_rstring(vm, globals)?.as_val();
-            vm.temp_push(s);
-            strs.push(s);
-        }
-        let inner = self_val.as_rstring_inner();
-        strip_selector_offsets_str(vm, globals, inner, &strs, left, right)
-    })
-}
-
-/// [`strip_selector_offsets`] once every selector is a String: nothing
-/// here runs Ruby, so the slices of `inner` it takes stay valid.
-fn strip_selector_offsets_str(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    inner: &RStringInner,
-    args: &[Value],
-    left: bool,
-    right: bool,
-) -> Result<(usize, usize)> {
-    if inner.as_bytes().is_empty() {
-        empty_receiver_sets(vm, globals, inner.encoding(), args)?;
-        return Ok((0, 0));
-    }
-    check_selector_encodings(globals, inner, args)?;
-    // The units to trim, as (offset, bytes). They have to be the same
-    // units the membership test below works in, or the two walks slide
-    // out of step: `regex_view` maps a byte-oriented receiver one byte
-    // to one char, while a UTF-8 one keeps whole characters. That is
-    // the same per-byte-vs-per-character split `String#count` and
-    // `#delete` have on an EUC-JP / Shift_JIS receiver (#1475).
-    // Which walk applies is decided by whether the sets can be
-    // compared per character at all: when they can, so must the
-    // receiver be, or a Shift_JIS `"を"` is two bytes that separately
-    // fail to match the character the set holds.
-    let cp_sets = nonutf8_charsets(globals, inner, args)?;
-    let by_byte = cp_sets.is_none() && inner.needs_byte_mapping();
-    let mut pieces: Vec<(usize, &[u8])> = Vec::new();
-    let mut pos = 0;
-    if by_byte {
-        for (i, b) in inner.as_bytes().iter().enumerate() {
-            pieces.push((i, std::slice::from_ref(b)));
-        }
-    } else {
-        for cb in inner.iter_char_bytes() {
-            pieces.push((pos, cb));
-            pos += cb.len();
-        }
-    }
-    // Membership per character, in the same two flavours `String#count`
-    // uses: ASCII-only sets walked over a non-UTF-8 receiver's own
-    // characters, or the `regex_view` both sides are mapped into.
-    let member: Vec<bool> = if let Some(sets) = cp_sets {
-        let enc = inner.encoding();
-        pieces
-            .iter()
-            .map(|(_, cb)| cp_sets_contain(&sets, enc, cb))
-            .collect()
-    } else {
-        let strs: Vec<String> = args
-            .iter()
-            .map(|arg| tr_set_view(vm, globals, *arg))
-            .collect::<Result<Vec<_>>>()?;
-        let sets: Vec<Charset> = strs
-            .iter()
-            .map(|s| Charset::parse(s))
-            .collect::<Result<_>>()?;
-        // A valid receiver goes through `regex_view`, whose characters
-        // line up one-for-one with `iter_char_bytes` and are in the
-        // same space the sets were mapped into. A broken one cannot be
-        // viewed at all: only its ASCII bytes can match, and the walk
-        // stops at the first byte that is not a character anyway —
-        // where the checks below raise, as they do without selectors.
-        let view = if inner.is_valid_encoding() {
-            Some(inner.regex_view()?)
-        } else {
-            None
-        };
-        match &view {
-            Some(v) => v
-                .chars()
-                .map(|c| sets.iter().all(|s| s.contains_char(c)))
-                .collect(),
-            None => pieces
-                .iter()
-                .map(|(_, cb)| {
-                    cb.len() == 1
-                        && cb[0] < 0x80
-                        && sets.iter().all(|s| s.contains_char(cb[0] as char))
-                })
-                .collect(),
-        }
-    };
-    let mut start = 0;
+    let table = tr::selector_table(vm, globals, self_val, args)?;
+    // The receiver is read only now: a selector's `to_str` may have
+    // changed it.
+    let inner = self_val.as_rstring_inner();
+    let start = if left { table.leading(inner)? } else { 0 };
     let mut end = inner.len();
-    if left {
-        for (i, (off, cb)) in pieces.iter().enumerate() {
-            if !member.get(i).copied().unwrap_or(false) {
-                break;
-            }
-            start = off + cb.len();
-        }
-        // CRuby's `lstrip_offset` decodes the first character it keeps,
-        // so an invalid one there is an ArgumentError — with or without
-        // selectors.
-        lstrip_invalid_check(inner, start)?;
-    }
     if right {
-        // `rstrip_offset` refuses to walk a broken receiver at all.
+        check_dummy_enc(&globals.store, inner)?;
         rstrip_broken_check(&globals.store, inner)?;
-        for (i, (off, _)) in pieces.iter().enumerate().rev() {
-            if *off < start || !member.get(i).copied().unwrap_or(false) {
-                break;
-            }
-            end = *off;
-        }
+        end = table.trailing(inner, start);
     }
     Ok((start, end))
 }
 
-/// CRuby's `rb_enc_check` between the receiver and each `tr`-style
-/// selector argument, which happens before any set is parsed: a
-/// selector whose encoding does not combine with the receiver's is an
-/// `Encoding::CompatibilityError`, even when the receiver is UTF-8
-/// (`"\u3042".count("\u3042".encode("EUC-JP"))`).
-/// [`check_selector_encodings`] for `#tr` / `#tr_s`, whose two sets
-/// arrive as fixed arguments rather than a rest array. CRuby checks
-/// both against the receiver, so `"\u3042".tr("a", euc_jp_set)` raises
-/// just as `"\u3042".tr(euc_jp_set, "x")` does.
-fn check_tr_arg_encodings(
-    globals: &Globals,
-    recv: &RStringInner,
-    from: Value,
-    to: Value,
-) -> Result<()> {
-    for a in [from, to] {
-        let Some(set) = a.is_rstring_inner() else {
-            continue;
-        };
-        if recv.compatible_encoding(&set).is_none() {
-            return Err(MonorubyErr::incompatible_encoding(
-                &globals.store,
-                recv.encoding(),
-                set.encoding(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-///
-/// The sets of `squeeze` / `count` / `strip` when the receiver is empty. There is
-/// nothing to walk, but `rb_str_squeeze_bang` and `rb_str_count` still
-/// convert, check and parse each set, and `rb_enc_check` against an
-/// empty String answers the *set's* encoding (the receiver's when the
-/// set is empty, or is 7-bit and the receiver ASCII-compatible): no set
-/// is incompatible, each is read in its own encoding, and a bad one is
-/// still an error — `"".squeeze("あ".encode("EUC-JP"))` is "", and
-/// `"".count("z-a".encode("UTF-16LE"))` is the invalid range (#2803).
-///
-fn empty_receiver_sets(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    recv_enc: crate::value::Encoding,
-    args: &[Value],
-) -> Result<()> {
-    for arg in args.iter() {
-        let set_val = arg.coerce_to_rstring(vm, globals)?.as_val();
-        let set = set_val.as_rstring_inner();
-        let enc = if set.as_bytes().is_empty()
-            || (recv_enc.is_ascii_compatible() && set.is_ascii_only())
-        {
-            recv_enc
-        } else {
-            set.encoding()
-        };
-        if matches!(enc, crate::value::Encoding::Utf8(_)) || enc.is_utf8_compatible() {
-            Charset::parse(&tr_set_view(vm, globals, set_val)?)?;
-        } else {
-            CpCharset::parse(&set_codepoints(enc, set)?)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_selector_encodings(globals: &Globals, recv: &RStringInner, args: &[Value]) -> Result<()> {
-    for a in args.iter() {
-        let Some(set) = a.is_rstring_inner() else {
-            continue;
-        };
-        if recv.compatible_encoding(&set).is_none() {
-            return Err(MonorubyErr::incompatible_encoding(
-                &globals.store,
-                recv.encoding(),
-                set.encoding(),
-            ));
-        }
-    }
-    Ok(())
+/// `strip` without selectors: the kept span, in CRuby's order — the
+/// leading walk (`lstrip_offset`, which refuses an invalid first kept
+/// character), then the trailing one (`rstrip_offset`, which refuses a
+/// dummy encoding and a broken receiver).
+fn strip_offsets(store: &Store, inner: &RStringInner) -> Result<(usize, usize)> {
+    let bytes = inner.as_bytes();
+    lstrip_invalid_check(inner, strip_start(bytes, bytes.len(), inner.encoding()))?;
+    check_dummy_enc(store, inner)?;
+    rstrip_broken_check(store, inner)?;
+    let end = strip_end(bytes, inner.encoding());
+    Ok((strip_start(bytes, end, inner.encoding()), end))
 }
 
 ///
@@ -5356,15 +5164,9 @@ fn strip(
     _: BytecodePtr,
     #[variadic] args: &[Value],
 ) -> Result<Value> {
-    check_dummy_enc(&globals.store, &lfp.self_val().as_rstring_inner())?;
     let self_val = lfp.self_val();
     let (new_start, new_end) = if args.is_empty() {
-        let inner = self_val.as_rstring_inner();
-        let bytes = inner.as_bytes();
-        lstrip_invalid_check(&inner, strip_start(bytes, bytes.len(), inner.encoding()))?;
-        rstrip_broken_check(&globals.store, &inner)?;
-        let end = strip_end(bytes, inner.encoding());
-        (strip_start(bytes, end, inner.encoding()), end)
+        strip_offsets(&globals.store, self_val.as_rstring_inner())?
     } else {
         strip_selector_offsets(vm, globals, self_val, args, true, true)?
     };
@@ -5386,16 +5188,12 @@ fn strip_(
     _: BytecodePtr,
     #[variadic] args: &[Value],
 ) -> Result<Value> {
-    check_dummy_enc(&globals.store, &lfp.self_val().as_rstring_inner())?;
+    // `str_modify_keep_cr` comes first: a frozen receiver is reported
+    // before a dummy encoding, a bad selector or its own invalid bytes.
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let self_val = lfp.self_val();
     let (new_start, new_end) = if args.is_empty() {
-        let inner = self_val.as_rstring_inner();
-        let bytes = inner.as_bytes();
-        lstrip_invalid_check(&inner, strip_start(bytes, bytes.len(), inner.encoding()))?;
-        rstrip_broken_check(&globals.store, &inner)?;
-        let end = strip_end(bytes, inner.encoding());
-        (strip_start(bytes, end, inner.encoding()), end)
+        strip_offsets(&globals.store, self_val.as_rstring_inner())?
     } else {
         strip_selector_offsets(vm, globals, self_val, args, true, true)?
     };
@@ -5423,10 +5221,10 @@ fn rstrip(
     _: BytecodePtr,
     #[variadic] args: &[Value],
 ) -> Result<Value> {
-    check_dummy_enc(&globals.store, &lfp.self_val().as_rstring_inner())?;
     let self_val = lfp.self_val();
     let (start, new_end) = if args.is_empty() {
         let inner = self_val.as_rstring_inner();
+        check_dummy_enc(&globals.store, inner)?;
         rstrip_broken_check(&globals.store, &inner)?;
         (0, strip_end(inner.as_bytes(), inner.encoding()))
     } else {
@@ -5450,11 +5248,11 @@ fn rstrip_(
     _: BytecodePtr,
     #[variadic] args: &[Value],
 ) -> Result<Value> {
-    check_dummy_enc(&globals.store, &lfp.self_val().as_rstring_inner())?;
     lfp.self_val().ensure_string_mutable(vm, globals)?;
     let self_val = lfp.self_val();
     let (start, new_end) = if args.is_empty() {
         let inner = self_val.as_rstring_inner();
+        check_dummy_enc(&globals.store, inner)?;
         rstrip_broken_check(&globals.store, &inner)?;
         (0, strip_end(inner.as_bytes(), inner.encoding()))
     } else {
@@ -5634,6 +5432,11 @@ fn single_ascii_byte_set(args: &[Value], recv: &RStringInner) -> Option<u8> {
     let set = args[0].is_rstring_inner()?;
     let bytes = set.as_bytes();
     if bytes.len() != 1 || !bytes[0].is_ascii() {
+        return None;
+    }
+    // An ASCII byte of an ASCII-compatible encoding, against a receiver
+    // of one: the pair is always compatible (`rb_enc_check`).
+    if !set.encoding().is_ascii_compatible() || !recv.encoding().is_ascii_compatible() {
         return None;
     }
     if recv.is_ascii_only() || (recv.encoding().is_utf8_compatible() && recv.is_valid_encoding()) {
@@ -6002,15 +5805,6 @@ fn multibyte_encoding(enc: crate::value::Encoding) -> bool {
     matches!(enc, crate::value::Encoding::Utf8(_))
         || enc.is_wide()
         || crate::value::mbc_walker(enc).is_some()
-}
-
-/// [`mustnot_broken`] for the methods CRuby only refuses when the
-/// receiver's encoding actually has multi-byte characters.
-fn mustnot_broken_multibyte(inner: &RStringInner) -> Result<()> {
-    if !multibyte_encoding(inner.encoding()) {
-        return Ok(());
-    }
-    mustnot_broken(inner)
 }
 
 /// The case-mapping family words the same refusal differently — the
@@ -12528,10 +12322,20 @@ fn delete_(
     _: BytecodePtr,
     #[variadic] rest: &[Value],
 ) -> Result<Value> {
+    delete_bang(vm, globals, lfp.self_val(), rest)
+}
+
+/// `rb_str_delete_bang`, which `tr!` / `tr_s!` with an empty
+/// replacement set are too.
+fn delete_bang(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_: Value,
+    sets: &[Value],
+) -> Result<Value> {
     // The frozen check is inside, where `rb_str_delete_bang` has it:
     // after the sets are read (#2662).
-    let result = delete_compute(vm, globals, lfp.self_val(), rest, true)?;
-    let mut self_ = lfp.self_val();
+    let result = delete_compute(vm, globals, self_, sets, true)?;
     if result.as_bytes().len() == self_.as_rstring_inner().as_bytes().len() {
         return Ok(Value::nil());
     }
@@ -12562,9 +12366,27 @@ fn sets_read(
     Ok(())
 }
 
+/// The bytes a `delete` / `squeeze` walk left of `recv`, as a String
+/// of its encoding. What is left of a 7-bit receiver is 7-bit and needs
+/// no scan.
+#[inline(always)]
+fn walked_string(recv: &RStringInner, out: SmallVec<[u8; STRING_INLINE_CAP]>) -> RStringInner {
+    let enc = recv.encoding();
+    if recv.is_ascii_only() {
+        RStringInner::from_ascii_bytes(out, enc)
+    } else {
+        let cr = enc.classify(&out);
+        RStringInner::from_buf_cr(out, enc, cr)
+    }
+}
+
 /// Shared body of `String#delete` / `String#delete!` (`bang`: see
-/// [`sets_read`]). Has a byte-level fast path for ASCII receivers and
-/// falls back to `chars()` for multibyte content.
+/// [`sets_read`]): CRuby's `rb_str_delete_bang`. An empty receiver is
+/// answered before the arguments are counted, converted or read, and
+/// before it is asked whether it is frozen: `"".freeze.delete!` is nil.
+/// Then the sets, one at a time ([`tr::selector_table`]); then the
+/// frozen check; then the walk, which refuses a receiver that is broken
+/// in its own encoding.
 fn delete_compute(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -12573,9 +12395,6 @@ fn delete_compute(
     bang: bool,
 ) -> Result<RStringInner> {
     let inner = self_val.as_rstring_inner();
-    // `rb_str_delete_bang` leaves an empty receiver before it counts,
-    // converts or parses its arguments, and before it asks whether the
-    // receiver is frozen: `"".freeze.delete!` is nil.
     if inner.as_bytes().is_empty() {
         return Ok(RStringInner::from_encoding_scanned(&[], inner.encoding()));
     }
@@ -12584,7 +12403,6 @@ fn delete_compute(
             "wrong number of arguments (given 0, expected 1+)",
         ));
     }
-    check_selector_encodings(globals, &inner, args)?;
     if let Some(b) = single_ascii_byte_set(args, &inner) {
         // An ASCII-only or valid UTF-8 receiver: never a broken one.
         sets_read(vm, globals, self_val, bang)?;
@@ -12596,86 +12414,31 @@ fn delete_compute(
             last = p + 1;
         }
         out.extend_from_slice(&bytes[last..]);
-        return Ok(RStringInner::from_encoding_scanned(&out, inner.encoding()));
+        return Ok(walked_string(inner, out));
     }
-    // Non-UTF-8 receiver: delete by character via the encoding-aware
-    // iterator.
-    if let Some(sets2) = nonutf8_charsets(globals, &inner, args)? {
-        sets_read(vm, globals, self_val, bang)?;
-        mustnot_broken(&inner)?;
-        let enc = inner.encoding();
-        let mut out: SmallVec<[u8; STRING_INLINE_CAP]> =
-            SmallVec::with_capacity(inner.as_bytes().len());
-        for ch in inner.iter_char_bytes() {
-            if !cp_sets_contain(&sets2, enc, ch) {
-                out.extend_from_slice(ch);
-            }
-        }
-        return Ok(RStringInner::from_encoding_scanned(&out, inner.encoding()));
-    }
-
-    // The `char`-space sets are parsed only once the character walk
-    // below has declined this receiver: parsing them means reading the
-    // sets through the surrogate view, where a Shift_JIS `"ぁ-ん"` is a
-    // descending byte range and raises. Each set is converted and parsed
-    // before the next one is looked at, as in `rb_str_delete_bang`'s
-    // loop: `delete("z-a", 1)` is the invalid range, not the TypeError.
-    let sets: Vec<Charset> = args
-        .iter()
-        .map(|arg| Charset::parse(&tr_set_view(vm, globals, *arg)?))
-        .collect::<Result<_>>()?;
+    let table = tr::selector_table(vm, globals, self_val, args)?;
     sets_read(vm, globals, self_val, bang)?;
-    mustnot_broken(&inner)?;
-
-    if inner.is_ascii_only() {
-        let bytes = inner.as_bytes();
-        let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::with_capacity(bytes.len());
-        for &b in bytes {
-            if !sets.iter().all(|s| s.contains_ascii_byte(b)) {
-                out.push(b);
-            }
+    // The receiver is read only now: a set's `to_str` may have changed
+    // it (`delete!`; the other form works on a copy).
+    let inner = self_val.as_rstring_inner();
+    let (out, wide_left) = table.delete(inner)?;
+    let enc = inner.encoding();
+    if enc.is_ascii_compatible() {
+        if !wide_left {
+            // Only ASCII characters are left.
+            return Ok(RStringInner::from_ascii_bytes(out, enc));
         }
-        return Ok(RStringInner::from_ascii_bytes(out, inner.encoding()));
-    }
-
-    let mapped = inner.needs_byte_mapping();
-    let s = inner.regex_view()?;
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if !sets.iter().all(|set| set.contains_char(ch)) {
-            out.push(ch);
-        }
-    }
-    if mapped {
-        return Ok(RStringInner::from_mapped_utf8(&out, inner.encoding()));
-    }
-    Ok(RStringInner::from_encoding_scanned(
-        out.as_bytes(),
-        inner.encoding(),
-    ))
-}
-
-/// Coerce a `tr`/`tr_s`/`delete`/`squeeze`/`count` set argument to
-/// the `&str` form the char-walking machinery consumes: a
-/// byte-oriented 8-bit String maps through the same byte↔U+00XX
-/// surrogate space as the receiver's `regex_view`, everything else
-/// through `to_str` + UTF-8 validation as before.
-fn tr_set_view(vm: &mut Executor, globals: &mut Globals, arg: Value) -> Result<String> {
-    if let Some(inner) = arg.is_rstring_inner() {
-        if inner.needs_byte_mapping() {
-            return Ok(crate::value::rvalue::map_bytes_to_utf8(inner.as_bytes()));
-        }
-        // CRuby's `tr_trans` walks the set with the encoding's own
-        // decoder and reports a broken set as an ArgumentError, not the
-        // generic "invalid byte sequence: ..." a `to_str` would give.
-        if !inner.is_valid_encoding() {
-            return Err(MonorubyErr::argumenterr(format!(
-                "invalid byte sequence in {}",
-                inner.encoding().name()
-            )));
+        if inner.is_valid_encoding() {
+            // Characters of a valid String, one of them outside ASCII.
+            debug_assert_eq!(enc.classify(&out), crate::value::CodeRange::Valid);
+            return Ok(RStringInner::from_buf_cr(
+                out,
+                enc,
+                crate::value::CodeRange::Valid,
+            ));
         }
     }
-    arg.coerce_to_string(vm, globals)
+    Ok(walked_string(inner, out))
 }
 
 /// Decode a transform result built in surrogate space back into the
@@ -12705,29 +12468,33 @@ fn tr(
     arg1: Value,
 ) -> Result<Value> {
     if all_strings([arg0, arg1]) {
-        return tr_body(vm, globals, arg0, arg1, lfp.self_val(), false, None);
+        return tr_body(vm, globals, arg0, arg1, lfp.self_val(), false);
     }
     converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
-        let converted = tr_convert_sets(vm, globals, arg0, arg1)?;
-        tr_body(vm, globals, arg0, arg1, self_, false, Some(converted))
+        let (arg0, arg1) = tr_convert_sets(vm, globals, arg0, arg1)?;
+        tr_body(vm, globals, arg0, arg1, self_, false)
     })
 }
 
 ///
 /// The body of `String#tr` (`squeeze` false) and `String#tr_s`, in the
 /// order of [`tr_bang`] without its frozen check: CRuby runs `tr_trans`
-/// on a copy of the receiver. `converted` is [`tr_convert_sets`]'s
-/// answer when a set was not a String.
+/// on a copy of the receiver. Both sets are Strings
+/// ([`tr_convert_sets`]).
+///
+/// The copy takes the negotiated encoding only once a character of it
+/// was translated: with nothing in the set the answer is the receiver's
+/// bytes in the receiver's encoding — `"abc".b.tr("あ", "a")` is BINARY
+/// (#2790).
 ///
 #[inline(always)]
 fn tr_body(
     vm: &mut Executor,
     globals: &mut Globals,
-    arg0: Value,
-    arg1: Value,
+    src: Value,
+    repl: Value,
     self_: Value,
     squeeze: bool,
-    converted: Option<(String, String)>,
 ) -> Result<Value> {
     let inner = self_.as_rstring_inner();
     // An empty receiver is asked nothing more, and neither are the
@@ -12737,65 +12504,17 @@ fn tr_body(
             RStringInner::from_encoding_scanned(&[], inner.encoding()),
         ));
     }
-    check_tr_arg_encodings(globals, &inner, arg0, arg1)?;
-    // The walk is what meets a broken receiver's invalid bytes, after
-    // the sets are parsed: a bad set is reported first.
-    let broken = tr_refuses_receiver(inner, squeeze || tr_deletes(arg1, &converted));
-    // The character walk goes first: the paths below read the sets
-    // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
-    // descending byte range and raises before anything has matched.
-    if let Some((enc, src_enc, f, t)) = tr_sets_cp(globals, &inner, arg0, arg1)? {
-        if broken {
-            tr_parse_cp_sets(&f, &t)?;
-            return Err(broken_receiver(inner));
-        }
-        let (b, changed) = tr_translate_cp(&inner, enc, &f, &t, squeeze)?;
-        // `tr_trans` runs on a copy of the receiver and gives it the
-        // negotiated encoding only once it has translated a character:
-        // with nothing in the set the copy is the receiver's bytes in
-        // the receiver's encoding — `"abc".b.tr("あ", "a")` is BINARY
-        // (#2790). One case is left as it was, with CRuby: `#tr_s`
-        // whose replacement alone moved the encoding. There `tr_trans`
-        // compares each kept character with the bytes *after* it
-        // (its `s` is already advanced), takes that for a change, and
-        // the result has the negotiated encoding all the same.
-        if !changed && !(squeeze && src_enc != enc) {
-            return Ok(string_whole(self_));
-        }
-        return Ok(Value::string_from_inner(
-            RStringInner::from_encoding_scanned(&b, enc),
-        ));
+    if repl.as_rstring_inner().as_bytes().is_empty() {
+        let result = delete_compute(vm, globals, self_, &[src], false)?;
+        return Ok(Value::string_from_inner(result));
     }
-    if !broken
-        && converted.is_none()
-        && let Some((bytes, _)) = ascii_tr_translate_bytes(inner, arg0, arg1, squeeze)?
-    {
-        return Ok(Value::string_from_inner(RStringInner::from_ascii_bytes(
-            bytes,
-            inner.encoding(),
-        )));
-    }
-    let (from, to) = match converted {
-        Some(sets) => sets,
-        None => {
-            let from = tr_set_view(vm, globals, arg0)?;
-            (from, tr_set_view(vm, globals, arg1)?)
-        }
-    };
-    if broken {
-        tr_build_map(&from, &to)?;
-        return Err(broken_receiver(inner));
-    }
-    if let Some((bytes, _)) = ascii_tr_translate(inner, &from, &to, squeeze)? {
-        return Ok(Value::string_from_inner(RStringInner::from_ascii_bytes(
-            bytes,
-            inner.encoding(),
-        )));
-    }
-    let mapped = inner.needs_byte_mapping();
-    let rec = inner.regex_view()?;
-    let (res, _) = tr_translate(&rec, &from, &to, squeeze)?;
-    Ok(transform_result(&res, self_, mapped))
+    let (src, repl) = (src.as_rstring_inner(), repl.as_rstring_inner());
+    let mut map = tr::TrMap::blank(tr::TrMap::encodings(&globals.store, inner, src, repl)?);
+    map.read(src.as_bytes(), repl.as_bytes())?;
+    Ok(match map.walk(inner, squeeze)? {
+        Some(result) => Value::string_from_inner(result),
+        None => string_whole(self_),
+    })
 }
 
 ///
@@ -12803,7 +12522,9 @@ fn tr_body(
 /// not a String. `tr_trans` converts both (`StringValue`) before it
 /// looks at anything else: such a set is a TypeError even for an empty
 /// receiver, and before the other set is checked against the receiver's
-/// encoding. A converted set takes the `char` path.
+/// encoding. From there on a converted set is the String its `to_str`
+/// answered, encoding included (#2749). Both are rooted on the temp
+/// stack: call it inside [`Executor::with_temp_scope`].
 ///
 #[cold]
 fn tr_convert_sets(
@@ -12811,9 +12532,12 @@ fn tr_convert_sets(
     globals: &mut Globals,
     arg0: Value,
     arg1: Value,
-) -> Result<(String, String)> {
-    let from = tr_set_view(vm, globals, arg0)?;
-    Ok((from, tr_set_view(vm, globals, arg1)?))
+) -> Result<(Value, Value)> {
+    let from = arg0.coerce_to_rstring(vm, globals)?.as_val();
+    vm.temp_push(from);
+    let to = arg1.coerce_to_rstring(vm, globals)?.as_val();
+    vm.temp_push(to);
+    Ok((from, to))
 }
 
 ///
@@ -12835,151 +12559,65 @@ fn tr_(
 }
 
 ///
-/// Whether the replacement of a `tr` is empty. `tr_trans` hands such a
-/// call to `rb_str_delete_bang`, whose walk decodes every character
-/// outside ASCII and so refuses any broken receiver, as a squeeze does
-/// (#2805): `"a\xE9".force_encoding("US-ASCII").tr("b", "")` raises.
-///
-#[inline(always)]
-fn tr_deletes(arg1: Value, converted: &Option<(String, String)>) -> bool {
-    match converted {
-        Some((_, to)) => to.is_empty(),
-        None => arg1.as_rstring_inner().as_bytes().is_empty(),
-    }
-}
-
-///
-/// Whether `tr` / `tr_s` refuse this receiver as broken in its own
-/// encoding ([`mustnot_broken`]): `#tr_s` squeezes, which CRuby refuses
-/// on any broken receiver, and so does a `#tr` that deletes
-/// ([`tr_deletes`]); any other `#tr` walks characters only where the
-/// encoding has them ([`mustnot_broken_multibyte`]).
-///
-#[inline(always)]
-fn tr_refuses_receiver(inner: &RStringInner, squeeze: bool) -> bool {
-    !inner.is_valid_encoding() && (squeeze || multibyte_encoding(inner.encoding()))
-}
-
-///
-/// `tr!` / `tr_s!` on a receiver that is broken in its own encoding.
-/// CRuby meets the invalid bytes only in its walk, which comes after the
-/// sets are parsed and after `str_modify_keep_cr`: a bad set (`parsed`)
-/// is reported first, then a frozen receiver, then the invalid bytes.
-///
-#[cold]
-fn tr_bang_broken_receiver(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    mut self_: Value,
-    parsed: Result<()>,
-) -> MonorubyErr {
-    match parsed.and_then(|_| self_.ensure_string_mutable(vm, globals)) {
-        Ok(()) => broken_receiver(self_.as_rstring_inner()),
-        Err(err) => err,
-    }
-}
-
-///
 /// The body of `String#tr!` (`squeeze` false) and `String#tr_s!`.
 ///
 /// The order is `tr_trans`'s: both sets are converted; an empty receiver
-/// is nil; the sets are checked against the receiver's encoding and
-/// parsed; only then is the receiver asked whether it may be modified
-/// (#2662), and walked.
+/// is nil; an empty replacement set hands the call over to `delete!`
+/// (`rb_str_delete_bang`: no squeeze, the receiver's encoding kept, any
+/// broken receiver refused, #2750); otherwise the sets are checked
+/// against the receiver's encoding and read; only then is the receiver
+/// asked whether it may be modified (#2662), and walked.
 ///
 #[inline(always)]
 fn tr_bang(
     vm: &mut Executor,
     globals: &mut Globals,
-    mut self_: Value,
+    self_: Value,
     arg0: Value,
     arg1: Value,
     squeeze: bool,
 ) -> Result<Value> {
-    let converted = if arg0.is_rstring().is_some() && arg1.is_rstring().is_some() {
-        None
-    } else {
-        Some(tr_convert_sets(vm, globals, arg0, arg1)?)
-    };
+    if all_strings([arg0, arg1]) {
+        return tr_bang_strings(vm, globals, self_, arg0, arg1, squeeze);
+    }
+    vm.with_temp_scope(|vm| {
+        let (arg0, arg1) = tr_convert_sets(vm, globals, arg0, arg1)?;
+        tr_bang_strings(vm, globals, self_, arg0, arg1, squeeze)
+    })
+}
+
+/// [`tr_bang`] once both sets are Strings.
+#[inline(always)]
+fn tr_bang_strings(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_: Value,
+    src: Value,
+    repl: Value,
+    squeeze: bool,
+) -> Result<Value> {
     // An empty receiver is asked nothing more, and neither are the
     // sets: `"".freeze.tr!("z-a", "b")` is nil.
     if self_.as_rstring_inner().as_bytes().is_empty() {
         return Ok(Value::nil());
     }
-    check_tr_arg_encodings(globals, &self_.as_rstring_inner(), arg0, arg1)?;
-    let broken = tr_refuses_receiver(
+    if repl.as_rstring_inner().as_bytes().is_empty() {
+        return delete_bang(vm, globals, self_, &[src]);
+    }
+    let (src, repl) = (src.as_rstring_inner(), repl.as_rstring_inner());
+    let mut map = tr::TrMap::blank(tr::TrMap::encodings(
+        &globals.store,
         self_.as_rstring_inner(),
-        squeeze || tr_deletes(arg1, &converted),
-    );
-    // The character walk goes first: the paths below read the sets
-    // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
-    // descending byte range and raises before anything has matched.
-    if let Some((enc, _, f, t)) = tr_sets_cp(globals, &self_.as_rstring_inner(), arg0, arg1)? {
-        if broken {
-            let parsed = tr_parse_cp_sets(&f, &t).map(|_| ());
-            return Err(tr_bang_broken_receiver(vm, globals, self_, parsed));
-        }
-        let (b, changed) = tr_translate_cp(&self_.as_rstring_inner(), enc, &f, &t, squeeze)?;
-        self_.ensure_string_mutable(vm, globals)?;
-        if !changed {
-            return Ok(Value::nil());
-        }
-        self_.replace_with_inner(RStringInner::from_encoding_scanned(&b, enc));
-        return Ok(self_);
-    }
-    if !broken
-        && converted.is_none()
-        && let Some(done) =
-            ascii_tr_translate_bytes(self_.as_rstring_inner(), arg0, arg1, squeeze)?
-    {
-        return tr_bang_ascii(vm, globals, self_, done);
-    }
-    let (from, to) = match converted {
-        Some(sets) => sets,
-        None => {
-            let from = tr_set_view(vm, globals, arg0)?;
-            (from, tr_set_view(vm, globals, arg1)?)
-        }
-    };
-    if broken {
-        let parsed = tr_build_map(&from, &to).map(|_| ());
-        return Err(tr_bang_broken_receiver(vm, globals, self_, parsed));
-    }
-    if let Some(done) = ascii_tr_translate(self_.as_rstring_inner(), &from, &to, squeeze)? {
-        return tr_bang_ascii(vm, globals, self_, done);
-    }
+        src,
+        repl,
+    )?);
+    map.read(src.as_bytes(), repl.as_bytes())?;
+    self_.ensure_string_mutable(vm, globals)?;
     let inner = self_.as_rstring_inner();
-    let mapped = inner.needs_byte_mapping();
-    let enc = inner.encoding();
-    let rec = inner.regex_view()?.into_owned();
-    let (res, changed) = tr_translate(&rec, &from, &to, squeeze)?;
-    self_.ensure_string_mutable(vm, globals)?;
-    if !changed {
+    let Some(result) = map.walk(inner, squeeze)? else {
         return Ok(Value::nil());
-    }
-    if mapped {
-        self_.replace_with_inner(RStringInner::from_mapped_utf8(&res, enc));
-    } else {
-        self_.replace_str(&res);
-    }
-    Ok(self_)
-}
-
-/// The end of [`tr_bang`] on an ASCII-only receiver, given what
-/// [`ascii_tr_translate`] made of it: the frozen check comes after the
-/// sets are parsed, and an untouched receiver is nil.
-fn tr_bang_ascii(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    mut self_: Value,
-    (bytes, changed): (SmallVec<[u8; STRING_INLINE_CAP]>, bool),
-) -> Result<Value> {
-    self_.ensure_string_mutable(vm, globals)?;
-    if !changed {
-        return Ok(Value::nil());
-    }
-    let enc = self_.as_rstring_inner().encoding();
-    self_.replace_with_inner(RStringInner::from_ascii_bytes(bytes, enc));
+    };
+    self_.replace_with_inner(result);
     Ok(self_)
 }
 
@@ -13003,11 +12641,11 @@ fn tr_s(
     arg1: Value,
 ) -> Result<Value> {
     if all_strings([arg0, arg1]) {
-        return tr_body(vm, globals, arg0, arg1, lfp.self_val(), true, None);
+        return tr_body(vm, globals, arg0, arg1, lfp.self_val(), true);
     }
     converting_on_a_copy(vm, lfp.self_val(), |vm, self_| {
-        let converted = tr_convert_sets(vm, globals, arg0, arg1)?;
-        tr_body(vm, globals, arg0, arg1, self_, true, Some(converted))
+        let (arg0, arg1) = tr_convert_sets(vm, globals, arg0, arg1)?;
+        tr_body(vm, globals, arg0, arg1, self_, true)
     })
 }
 
@@ -13027,546 +12665,6 @@ fn tr_s_(
     arg1: Value,
 ) -> Result<Value> {
     tr_bang(vm, globals, lfp.self_val(), arg0, arg1, true)
-}
-
-/// Byte-level `tr` / `tr_s` for ASCII receivers. Returns
-/// `Some((output_bytes, changed))` when the fast path applies (self
-/// is ASCII-only AND both `from` / `to` parse to ASCII-only char
-/// lists), or `None` to fall back to the existing `chars()` walk.
-///
-/// The Rust `to_chars`-then-table construction keeps CRuby's
-/// "later-`from`-duplicate wins" semantics (`"aa".tr("aa","AB") → "BB"`)
-/// because each write to `table[b]` overwrites the previous.
-///
-/// `changed` is set both when a byte's translated value differs from
-/// itself AND when `tr_s`-mode squeeze drops a byte. CRuby's
-/// `tr_s!("a","a")` returns self for `"aabb"` even though no byte
-/// was *replaced*, only squeezed — covered by the second source of
-/// changed.
-fn ascii_tr_translate(
-    self_inner: &RStringInner,
-    from: &str,
-    to: &str,
-    squeeze: bool,
-) -> Result<Option<(SmallVec<[u8; STRING_INLINE_CAP]>, bool)>> {
-    ascii_tr_translate_chars(self_inner, from.chars(), to.chars(), squeeze)
-}
-
-/// [`ascii_tr_translate`] with both sets ASCII-only Strings, read where
-/// they are: no copy of a set, and none of its members on the heap
-/// while there are few. `None` unless the receiver is ASCII-only too.
-fn ascii_tr_translate_bytes(
-    self_inner: &RStringInner,
-    from: Value,
-    to: Value,
-    squeeze: bool,
-) -> Result<Option<(SmallVec<[u8; STRING_INLINE_CAP]>, bool)>> {
-    if let Some(from) = from.is_rstring_inner()
-        && let Some(to) = to.is_rstring_inner()
-        && self_inner.is_ascii_only()
-        && from.as_bytes().is_ascii()
-        && to.as_bytes().is_ascii()
-    {
-        return ascii_tr_translate_chars(
-            self_inner,
-            ascii_set_chars(from.as_bytes()),
-            ascii_set_chars(to.as_bytes()),
-            squeeze,
-        );
-    }
-    Ok(None)
-}
-
-fn ascii_tr_translate_chars<I: Iterator<Item = char> + Clone>(
-    self_inner: &RStringInner,
-    from: I,
-    to: I,
-    squeeze: bool,
-) -> Result<Option<(SmallVec<[u8; STRING_INLINE_CAP]>, bool)>> {
-    if !self_inner.is_ascii_only() {
-        return Ok(None);
-    }
-    let mut from_chars: SmallVec<[char; 32]> = SmallVec::new();
-    let from_negated = expand_tr_chars(from, true, |c| from_chars.push(c))?;
-    if !from_chars.iter().all(|c| c.is_ascii()) {
-        return Ok(None);
-    }
-    let self_bytes = self_inner.as_bytes();
-
-    // Empty `to` ⇒ pure deletion (negation flips which bytes drop).
-    if to.clone().next().is_none() {
-        let mut bitmap = [0u64; 2];
-        for c in &from_chars {
-            let b = *c as u8;
-            bitmap[(b >> 6) as usize] |= 1u64 << (b & 63);
-        }
-        let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::with_capacity(self_bytes.len());
-        let mut changed = false;
-        for &b in self_bytes {
-            let in_set = bitmap[(b >> 6) as usize] & (1u64 << (b & 63)) != 0;
-            let drop = in_set ^ from_negated;
-            if drop {
-                changed = true;
-            } else {
-                out.push(b);
-            }
-        }
-        return Ok(Some((out, changed)));
-    }
-
-    let mut to_chars: SmallVec<[char; 32]> = SmallVec::new();
-    expand_tr_chars(to, false, |c| to_chars.push(c))?;
-    if !to_chars.iter().all(|c| c.is_ascii()) {
-        return Ok(None);
-    }
-    // `to_chars` is non-empty: `to` is non-empty and `expand_tr_spec`
-    // emits at least one char for any non-empty input.
-    let last_to = *to_chars.last().unwrap() as u8;
-
-    if from_negated {
-        let mut from_bitmap = [0u64; 2];
-        for c in &from_chars {
-            let b = *c as u8;
-            from_bitmap[(b >> 6) as usize] |= 1u64 << (b & 63);
-        }
-        let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::with_capacity(self_bytes.len());
-        let mut changed = false;
-        let mut last_out: Option<u8> = None;
-        for &b in self_bytes {
-            let in_from = from_bitmap[(b >> 6) as usize] & (1u64 << (b & 63)) != 0;
-            if !in_from {
-                // Translated: byte b is *not* in `from`, replace with
-                // `last_to`. `changed` is set on every match, matching
-                // CRuby's "matched the negated set = modified" rule
-                // (`"a-b".tr!("^a-z", "-") → self`).
-                changed = true;
-                let r = last_to;
-                if squeeze && Some(r) == last_out {
-                    // squeeze drops this byte; still translated above.
-                } else {
-                    out.push(r);
-                }
-                last_out = Some(r);
-            } else {
-                out.push(b);
-                last_out = None;
-            }
-        }
-        return Ok(Some((out, changed)));
-    }
-
-    let mut table = [0u8; 128];
-    let mut in_from = [false; 128];
-    for (i, c) in from_chars.iter().enumerate() {
-        let b = *c as u8;
-        let r = to_chars.get(i).copied().unwrap_or(last_to as char) as u8;
-        table[b as usize] = r;
-        in_from[b as usize] = true;
-    }
-
-    let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::with_capacity(self_bytes.len());
-    let mut changed = false;
-    let mut last_out: Option<u8> = None;
-    for &b in self_bytes {
-        if in_from[b as usize] {
-            // `changed` is set on every matched byte, even when the
-            // mapping is a no-op (`tr!("a","a")`) — CRuby's tr! flags
-            // the receiver as modified on any from-match.
-            changed = true;
-            let r = table[b as usize];
-            if squeeze && Some(r) == last_out {
-                // squeeze drops this byte.
-            } else {
-                out.push(r);
-            }
-            last_out = Some(r);
-        } else {
-            out.push(b);
-            last_out = None;
-        }
-    }
-    Ok(Some((out, changed)))
-}
-
-/// Expand a `tr`-style spec into a flat sequence of characters.
-/// Handles `a-z` ranges and a leading `^` for negation. The leading
-/// `^` is *not* part of the returned chars; instead `negated` is set.
-/// `\\` escapes the next char (so `\-` is a literal `-`).
-fn expand_tr_spec(spec: &str) -> Result<(Vec<char>, bool)> {
-    expand_tr_spec_with(spec, true)
-}
-
-/// [`expand_tr_spec`] for a replacement set, where a leading `^` is a
-/// character rather than a negation — only a *source* set negates.
-fn expand_tr_repl(spec: &str) -> Result<Vec<char>> {
-    Ok(expand_tr_spec_with(spec, false)?.0)
-}
-
-fn expand_tr_spec_with(spec: &str, source: bool) -> Result<(Vec<char>, bool)> {
-    let mut chars: Vec<char> = Vec::with_capacity(spec.len());
-    let negated = expand_tr_chars(spec.chars(), source, |c| chars.push(c))?;
-    Ok((chars, negated))
-}
-
-/// [`expand_tr_spec_with`] over any walk of the set's characters, each
-/// member handed to `push`; the answer is whether the set is negated.
-fn expand_tr_chars(
-    spec: impl Iterator<Item = char> + Clone,
-    source: bool,
-    mut push: impl FnMut(char),
-) -> Result<bool> {
-    let several = spec.clone().nth(1).is_some();
-    let mut iter = spec.peekable();
-    let negated = if source && iter.peek() == Some(&'^') && several {
-        iter.next();
-        true
-    } else {
-        false
-    };
-    while let Some(c) = iter.next() {
-        let ch = if c == '\\' {
-            iter.next().unwrap_or('\\')
-        } else {
-            c
-        };
-        // Detect `<ch>-<end>` range. CRuby treats a trailing `-` as
-        // a literal (no end char follows), but a `-` between two
-        // characters is always a range marker — even when the end is
-        // itself `-` (so `---` parses as range `-..-`, i.e. just `-`).
-        if iter.peek() == Some(&'-') {
-            let mut probe = iter.clone();
-            probe.next();
-            if probe.peek().is_some() {
-                iter.next(); // consume '-'
-                let end_raw = iter.next().unwrap();
-                let end_ch = if end_raw == '\\' {
-                    iter.next().unwrap_or('\\')
-                } else {
-                    end_raw
-                };
-                if (ch as u32) > (end_ch as u32) {
-                    return Err(invalid_tr_range(ch as u32, end_ch as u32));
-                }
-                for code in (ch as u32)..=(end_ch as u32) {
-                    if let Some(c) = char::from_u32(code) {
-                        push(c);
-                    }
-                }
-                continue;
-            }
-        }
-        push(ch);
-    }
-    Ok(negated)
-}
-
-/// The characters of an ASCII-only set, for [`expand_tr_chars`].
-fn ascii_set_chars(set: &[u8]) -> impl Iterator<Item = char> + Clone + '_ {
-    set.iter().map(|&b| b as char)
-}
-
-/// Build the `from`-character → replacement-character mapping for tr.
-/// Returns either:
-/// - `Ok(Some(map))` – per-char replacement (negation produces the
-///   wildcard map handled by callers as "everything not in `from`").
-/// - `Ok(None)` if `to` is empty, signalling pure deletion.
-fn tr_build_map(from: &str, to: &str) -> Result<TrMap> {
-    let (from_chars, negated) = expand_tr_spec(from)?;
-    if to.is_empty() {
-        return Ok(TrMap::Delete {
-            chars: from_chars,
-            negated,
-        });
-    }
-    let to_chars = expand_tr_repl(to)?;
-    let last_to = *to_chars.last().unwrap();
-    if negated {
-        return Ok(TrMap::Negated {
-            from_set: from_chars,
-            replacement: last_to,
-        });
-    }
-    let mut map: indexmap::IndexMap<char, char> = indexmap::IndexMap::new();
-    for (i, c) in from_chars.iter().enumerate() {
-        let r = to_chars.get(i).copied().unwrap_or(last_to);
-        map.insert(*c, r);
-    }
-    Ok(TrMap::Map(map))
-}
-
-enum TrMap {
-    Map(indexmap::IndexMap<char, char>),
-    Delete {
-        chars: Vec<char>,
-        negated: bool,
-    },
-    Negated {
-        from_set: Vec<char>,
-        replacement: char,
-    },
-}
-
-/// The encoding a `tr` / `tr_s` result carries, and its two sets as
-/// codepoints in it.
-///
-/// The encoding is the one CRuby's `tr_trans` negotiates with
-/// `rb_enc_check`: the receiver's, unless a set carries characters the
-/// receiver's encoding has none of — `"abc".tr("a", euc_jp_あ)` comes
-/// back as EUC-JP, holding that set's own bytes (#1477).
-///
-/// `Ok(None)` leaves a receiver and sets that all agree on a UTF-8
-/// compatible encoding — where the surrogate view *is* the string —
-/// or a non-String set on the `char` path; `Err` is a set that cannot
-/// meet the receiver at all (`Encoding::CompatibilityError`).
-fn tr_sets_cp(
-    globals: &Globals,
-    recv: &RStringInner,
-    a: Value,
-    b: Value,
-) -> Result<
-    Option<(
-        crate::value::Encoding,
-        crate::value::Encoding,
-        Vec<u32>,
-        Vec<u32>,
-    )>,
-> {
-    let mut enc = recv.encoding();
-    let mut src_enc = enc;
-    // A broken US-ASCII receiver has no UTF-8 view; CRuby's
-    // `single_byte_optimizable` walks its bytes instead, which is what
-    // the codepoint path below does. (See `nonutf8_charsets`.)
-    let single_byte_broken =
-        !matches!(enc, crate::value::Encoding::Utf8(_)) && !recv.is_valid_encoding();
-    // An ASCII-only receiver and ASCII-only sets: the byte paths are
-    // already per character, and cheaper.
-    if !single_byte_broken
-        && recv.is_ascii_only()
-        && [a, b].iter().all(|v| {
-            v.is_rstring_inner()
-                .is_some_and(|s| s.as_bytes().is_ascii())
-        })
-    {
-        return Ok(None);
-    }
-    for (i, v) in [a, b].into_iter().enumerate() {
-        let Some(s) = v.is_rstring_inner() else {
-            return Ok(None);
-        };
-        if i == 1 {
-            src_enc = enc;
-        }
-        if !s.as_bytes().is_ascii() {
-            let Some(merged) = recv.compatible_encoding(&s) else {
-                return Err(MonorubyErr::incompatible_encoding(
-                    &globals.store,
-                    recv.encoding(),
-                    s.encoding(),
-                ));
-            };
-            if merged != enc && enc != recv.encoding() {
-                // Two sets, each pulling the result towards its own
-                // encoding: not a case CRuby reaches without one of
-                // them being incompatible, so leave it alone.
-                return Ok(None);
-            }
-            enc = merged;
-        }
-    }
-    if enc.is_utf8_compatible() && enc == recv.encoding() && !single_byte_broken {
-        return Ok(None);
-    }
-    let mut sets = Vec::with_capacity(2);
-    for v in [a, b] {
-        let s = v.is_rstring_inner().unwrap();
-        sets.push(set_codepoints(enc, &s)?);
-    }
-    let to = sets.pop().unwrap();
-    let from = sets.pop().unwrap();
-    Ok(Some((enc, src_enc, from, to)))
-}
-
-/// The two sets of [`tr_translate_cp`], parsed: every error a set can
-/// raise there comes from here. No replacement set at all is `None`.
-fn tr_parse_cp_sets(from: &[u32], to: &[u32]) -> Result<(CpCharset, Option<CpCharset>)> {
-    let from_set = CpCharset::parse(from)?;
-    let to_set = if to.is_empty() {
-        None
-    } else {
-        Some(CpCharset::parse_literal(to)?)
-    };
-    Ok((from_set, to_set))
-}
-
-/// `tr` / `tr_s` over a receiver whose characters are its own bytes:
-/// the walk is per character, and the sets are compared on the
-/// codepoints of [`mbc_codepoint`], so a Shift_JIS `"あ"` is one
-/// member rather than two bytes that separately match (#1475).
-fn tr_translate_cp(
-    inner: &RStringInner,
-    enc: crate::value::Encoding,
-    from: &[u32],
-    to: &[u32],
-    squeeze: bool,
-) -> Result<(SmallVec<[u8; STRING_INLINE_CAP]>, bool)> {
-    let (from_set, to_set) = tr_parse_cp_sets(from, to)?;
-    // The pairing CRuby builds: each `from` character takes the `to`
-    // character written at the same position, the last one repeating
-    // for however many are left over.
-    let last_to = to_set.as_ref().map(|t| *t.members().last().unwrap());
-    let map: Option<indexmap::IndexMap<u32, u32>> = match (&to_set, from_set.negated) {
-        (Some(t), false) => {
-            let tos = t.members();
-            let last = *tos.last().unwrap();
-            let mut m = indexmap::IndexMap::new();
-            for (i, f) in from_set.members().iter().enumerate() {
-                m.insert(*f, tos.get(i).copied().unwrap_or(last));
-            }
-            Some(m)
-        }
-        _ => None,
-    };
-    // CRuby's squeeze path keeps a 256-entry table and consults a hash
-    // of the wider characters only when the set put something in it.
-    // With a negated set that is all ASCII, that hash is absent, so a
-    // character past the table is kept rather than translated —
-    // `"\u3042a".tr("^a", "z")` replaces the あ and `#tr_s` does not.
-    let table_only = squeeze
-        && !to.is_empty()
-        && from_set.negated
-        && from_set.ranges.iter().all(|&(_, hi)| hi < 0x100);
-    enum Out {
-        Keep,
-        Drop,
-        Repl(u32),
-    }
-    let mut out: SmallVec<[u8; STRING_INLINE_CAP]> =
-        SmallVec::with_capacity(inner.as_bytes().len());
-    let mut changed = false;
-    let mut last_translated: Option<u32> = None;
-    for ch in inner.iter_char_bytes() {
-        let cp = mbc_codepoint(enc, ch);
-        if table_only && cp >= 0x100 {
-            out.extend_from_slice(ch);
-            last_translated = None;
-            continue;
-        }
-        let outcome = match (&map, last_to) {
-            // No replacement set at all: the matched characters go.
-            (_, None) => {
-                if from_set.contains(cp) {
-                    Out::Drop
-                } else {
-                    Out::Keep
-                }
-            }
-            // A negated set replaces everything *outside* itself.
-            (None, Some(r)) => {
-                if from_set.contains_raw(cp) {
-                    Out::Keep
-                } else {
-                    Out::Repl(r)
-                }
-            }
-            (Some(m), Some(_)) => match m.get(&cp) {
-                Some(r) => Out::Repl(*r),
-                None => Out::Keep,
-            },
-        };
-        match outcome {
-            Out::Drop => {
-                changed = true;
-                last_translated = None;
-            }
-            Out::Repl(r) => {
-                changed = true;
-                if !(squeeze && Some(r) == last_translated) {
-                    out.extend_from_slice(&cp_to_bytes(enc, r));
-                }
-                last_translated = Some(r);
-            }
-            Out::Keep => {
-                out.extend_from_slice(ch);
-                last_translated = None;
-            }
-        }
-    }
-    Ok((out, changed))
-}
-
-/// Run a `tr` translation. Returns `(result, changed)` so callers can
-/// distinguish "no-op → return nil" for the bang variants.
-/// `squeeze` collapses consecutive identical *output* characters that
-/// were produced by the translation (for `tr_s`).
-fn tr_translate(s: &str, from: &str, to: &str, squeeze: bool) -> Result<(String, bool)> {
-    let map = tr_build_map(from, to)?;
-    // CRuby's squeeze path keeps a 256-entry table and consults a hash
-    // of the wider characters only when the set put something in it.
-    // With a negated set that is all ASCII that hash is absent, so a
-    // character past the table is kept rather than translated —
-    // `"\u3042a".tr("^a", "z")` replaces the あ and `#tr_s` does not.
-    let table_only = squeeze
-        && match &map {
-            TrMap::Negated { from_set, .. } => from_set.iter().all(|c| (*c as u32) < 0x100),
-            _ => false,
-        };
-    let mut out = String::with_capacity(s.len());
-    let mut changed = false;
-    let mut last_translated: Option<char> = None;
-    for ch in s.chars() {
-        if table_only && (ch as u32) >= 0x100 {
-            out.push(ch);
-            last_translated = None;
-            continue;
-        }
-        let (replacement, was_translated) = match &map {
-            TrMap::Map(m) => match m.get(&ch) {
-                Some(r) => (Some(*r), true),
-                None => (Some(ch), false),
-            },
-            TrMap::Delete { chars, negated } => {
-                let in_set = chars.contains(&ch);
-                let drop = if *negated { !in_set } else { in_set };
-                if drop {
-                    changed = true;
-                    (None, true)
-                } else {
-                    (Some(ch), false)
-                }
-            }
-            TrMap::Negated {
-                from_set,
-                replacement,
-            } => {
-                if from_set.contains(&ch) {
-                    (Some(ch), false)
-                } else {
-                    (Some(*replacement), true)
-                }
-            }
-        };
-        match replacement {
-            None => {
-                last_translated = None;
-            }
-            Some(r) => {
-                // CRuby's `tr!`/`tr_s!` flag the receiver as modified
-                // whenever any char *matched* the `from` set, even when
-                // the mapping is a no-op like `tr!("a","a")`. Match
-                // that — the per-byte fast path uses the same rule.
-                if was_translated {
-                    changed = true;
-                }
-                if squeeze && was_translated && Some(r) == last_translated {
-                    // skip duplicate
-                } else {
-                    out.push(r);
-                }
-                last_translated = if was_translated { Some(r) } else { None };
-            }
-        }
-    }
-    Ok((out, changed))
 }
 
 ///
@@ -13594,64 +12692,18 @@ fn count(
     }
     let self_ = lfp.self_val();
     let inner = self_.as_rstring_inner();
-    if inner.as_bytes().is_empty() {
-        empty_receiver_sets(vm, globals, inner.encoding(), args)?;
-        return Ok(Value::integer(0));
-    }
-    check_selector_encodings(globals, inner, args)?;
     if let Some(b) = single_ascii_byte_set(args, inner) {
         // An ASCII-only or valid UTF-8 receiver: never a broken one.
         let n = memchr::memchr_iter(b, inner.as_bytes()).count();
         return Ok(Value::integer(n as i64));
     }
-    // Non-UTF-8 receiver: walk the encoding-aware char iterator. The
-    // walk is what meets a broken receiver's invalid bytes, after the
-    // sets are read: a bad set is reported first (`rb_str_count`).
-    if let Some(sets) = nonutf8_charsets(globals, &inner, args)? {
-        mustnot_broken(inner)?;
-        let enc = inner.encoding();
-        let mut c = 0i64;
-        for ch in inner.iter_char_bytes() {
-            if cp_sets_contain(&sets, enc, ch) {
-                c += 1;
-            }
-        }
-        return Ok(Value::integer(c));
-    }
-
-    // The `char`-space sets are parsed only once the character walk
-    // below has declined this receiver: parsing them means reading the
-    // sets through the surrogate view, where a Shift_JIS `"ぁ-ん"` is a
-    // descending byte range and raises. Each set is converted and parsed
-    // before the next one is looked at: `count("z-a", 1)` is the invalid
-    // range, not the TypeError.
-    let sets: Vec<Charset> = args
-        .iter()
-        .map(|arg| Charset::parse(&tr_set_view(vm, globals, *arg)?))
-        .collect::<Result<_>>()?;
-    mustnot_broken(inner)?;
-
-    // ASCII haystack fast path: bitmap test per byte, branchless
-    // `all(...)` over the intersection of sets.
-    if inner.is_ascii_only() {
-        let bytes = inner.as_bytes();
-        let mut c = 0i64;
-        for &b in bytes {
-            if sets.iter().all(|s| s.contains_ascii_byte(b)) {
-                c += 1;
-            }
-        }
-        return Ok(Value::integer(c));
-    }
-
-    let target = inner.regex_view()?;
-    let mut c = 0i64;
-    for ch in target.chars() {
-        if sets.iter().all(|s| s.contains_char(ch)) {
-            c += 1;
-        }
-    }
-    Ok(Value::integer(c))
+    // `rb_str_count`: the sets one at a time, then the walk, which
+    // decodes every character outside ASCII — so a bad set is reported
+    // before a receiver that is broken in its own encoding, and an
+    // empty receiver still has its sets read.
+    let table = tr::selector_table(vm, globals, self_, args)?;
+    let n = table.count(self_.as_rstring_inner())?;
+    Ok(Value::integer(n as i64))
 }
 
 ///
@@ -13708,9 +12760,9 @@ fn squeeze_(
     Ok(self_)
 }
 
-/// Apply the squeeze. Empty argument list squeezes every character.
-/// Has a byte-level fast path for ASCII receivers, falls back to a
-/// `chars()` walk otherwise. `bang`: see [`sets_read`].
+/// Apply the squeeze (`rb_str_squeeze_bang`). An empty argument list
+/// squeezes every character. `bang`: see [`sets_read`] — the sets are
+/// read first, for an empty receiver too.
 fn squeeze_compute(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -13719,13 +12771,6 @@ fn squeeze_compute(
     bang: bool,
 ) -> Result<RStringInner> {
     let inner = self_val.as_rstring_inner();
-    if inner.as_bytes().is_empty() && !args.is_empty() {
-        let enc = inner.encoding();
-        empty_receiver_sets(vm, globals, enc, args)?;
-        sets_read(vm, globals, self_val, bang)?;
-        return Ok(RStringInner::from_encoding_scanned(&[], enc));
-    }
-    check_selector_encodings(globals, &inner, args)?;
     if let Some(b) = single_ascii_byte_set(args, &inner) {
         // An ASCII-only or valid UTF-8 receiver: never a broken one.
         sets_read(vm, globals, self_val, bang)?;
@@ -13743,415 +12788,19 @@ fn squeeze_compute(
             }
             out.push(c);
         }
-        return Ok(RStringInner::from_encoding_scanned(&out, inner.encoding()));
+        return Ok(walked_string(inner, out));
     }
-    // Non-UTF-8 receiver: collapse runs of identical *characters*
-    // via the encoding-aware iterator.
-    if let Some(sets2) = nonutf8_charsets(globals, &inner, args)? {
-        sets_read(vm, globals, self_val, bang)?;
-        mustnot_broken_multibyte(&inner)?;
-        let enc = inner.encoding();
-        let squeeze_all2 = sets2.is_empty();
-        let mut out: SmallVec<[u8; STRING_INLINE_CAP]> =
-            SmallVec::with_capacity(inner.as_bytes().len());
-        let mut prev: Option<SmallVec<[u8; 4]>> = None;
-        for ch in inner.iter_char_bytes() {
-            let in_set = squeeze_all2 || cp_sets_contain(&sets2, enc, ch);
-            if in_set && prev.as_deref() == Some(ch) {
-                continue;
-            }
-            out.extend_from_slice(ch);
-            prev = Some(SmallVec::from_slice(ch));
-        }
-        return Ok(RStringInner::from_encoding_scanned(&out, inner.encoding()));
-    }
-
-    // The `char`-space sets are parsed only once the character walk
-    // above has declined this receiver: parsing them means reading the
-    // sets through the surrogate view, where a Shift_JIS `"ぁ-ん"` is a
-    // descending byte range and raises. Each set is converted and parsed
-    // before the next one is looked at, as in `rb_str_squeeze_bang`'s
-    // loop: `squeeze("z-a", 1)` is the invalid range, not the TypeError.
-    let sets: Vec<Charset> = args
-        .iter()
-        .map(|a| Charset::parse(&tr_set_view(vm, globals, *a)?))
-        .collect::<Result<_>>()?;
-    sets_read(vm, globals, self_val, bang)?;
-    mustnot_broken_multibyte(&inner)?;
-    let squeeze_all = sets.is_empty();
-
-    // ASCII fast path: branchless byte-test against the intersection,
-    // no allocation when nothing collapses (we still allocate when
-    // building the output, but the inner loop is one bitmap test).
-    if inner.is_ascii_only() {
-        let bytes = inner.as_bytes();
-        let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::with_capacity(bytes.len());
-        let mut prev: Option<u8> = None;
-        for &b in bytes {
-            let in_squeeze_set = squeeze_all || sets.iter().all(|s| s.contains_ascii_byte(b));
-            if in_squeeze_set && Some(b) == prev {
-                continue;
-            }
-            out.push(b);
-            prev = Some(b);
-        }
-        return Ok(RStringInner::from_ascii_bytes(out, inner.encoding()));
-    }
-
-    let mapped = inner.needs_byte_mapping();
-    let s = inner.regex_view()?;
-    let mut out = String::with_capacity(s.len());
-    let mut prev: Option<char> = None;
-    for ch in s.chars() {
-        let in_squeeze_set = squeeze_all || sets.iter().all(|set| set.contains_char(ch));
-        if in_squeeze_set && Some(ch) == prev {
-            continue;
-        }
-        out.push(ch);
-        prev = Some(ch);
-    }
-    let enc = inner.encoding();
-    if mapped {
-        return Ok(RStringInner::from_mapped_utf8(&out, enc));
-    }
-    Ok(RStringInner::from_encoding_scanned(out.as_bytes(), enc))
-}
-
-/// Pre-parsed `tr`-style character set used by `String#count` /
-/// `#delete` / `#squeeze` (and the membership half of `#tr` / `#tr_s`).
-///
-/// Two parallel representations live in one struct so callers can pick
-/// the right one for their haystack shape:
-///
-/// - `ascii_bitmap` is a 128-bit map over the ASCII range. ASCII
-///   haystacks test membership in a single bitwise op — the dominant
-///   case in the bench suite and the reason this PR exists.
-/// - `non_ascii` holds the spec's non-ASCII chars in a `BTreeSet` so
-///   char-level paths still work for receivers like `"あい".count(...)`.
-///
-/// Empty specs match nothing (`"".count("") == 0`); `negated` is the
-/// leading `^` flag from `expand_tr_spec`.
-/// For a non-UTF-8 receiver, classify the `tr`-style set arguments:
-/// - `Ok(Some(sets))`  — every set is ASCII-only; safe to use.
-/// The codepoint CRuby gives a character (`rb_enc_mbc_to_codepoint`):
-/// the Unicode scalar in a Unicode encoding, the character's own bytes
-/// packed big-endian in any other. A `tr`-style range compares on this
-/// value, and in Shift_JIS that is nothing like the Unicode order —
-/// `"\x81\x50-\x81\x60"` is the seventeen characters between those two
-/// byte pairs, whose scalars wander from U+FFE3 down to U+2010 and
-/// back up again (#1475).
-fn mbc_codepoint(enc: crate::value::Encoding, bytes: &[u8]) -> u32 {
-    // What is no character of `enc` (a stray byte, a lone surrogate)
-    // keeps its packed bytes, which no set of a valid string can name.
-    crate::value::enc_codepoint(enc, bytes)
-        .unwrap_or_else(|| bytes.iter().fold(0u32, |acc, b| (acc << 8) | u32::from(*b)))
-}
-
-/// The bytes of the character numbered `cp`: the inverse of
-/// [`mbc_codepoint`] — a scalar's encoded form in a Unicode encoding
-/// (UTF-16 / UTF-32 code units and CESU-8's surrogate pairs included,
-/// #1986), and for any other encoding the packed value with its leading
-/// zero bytes dropped.
-fn cp_to_bytes(enc: crate::value::Encoding, cp: u32) -> SmallVec<[u8; 4]> {
-    use crate::value::Encoding as E;
-    let mut out: SmallVec<[u8; 4]> = SmallVec::new();
-    if (matches!(enc, E::Utf8(_))
-        || enc.unit_width() > 1
-        || enc == E::NamedByte(crate::value::CESU_8))
-        && let Ok(bytes) = crate::value::enc_mbcput(enc, cp)
-    {
-        out.extend_from_slice(&bytes);
-        return out;
-    }
-    if cp <= 0xff {
-        out.push(cp as u8);
-        return out;
-    }
-    let mut started = false;
-    for shift in [24u32, 16, 8, 0] {
-        let b = ((cp >> shift) & 0xff) as u8;
-        started |= b != 0;
-        if started {
-            out.push(b);
-        }
-    }
-    out
-}
-
-/// CRuby quotes the offending endpoints only when both are ASCII;
-/// anything wider gets the bare message (`trnext`).
-fn invalid_tr_range(lo: u32, hi: u32) -> MonorubyErr {
-    if lo < 0x80 && hi < 0x80 {
-        MonorubyErr::argumenterr(format!(
-            "invalid range \"{}-{}\" in string transliteration",
-            char::from(lo as u8),
-            char::from(hi as u8)
-        ))
+    let table = if args.is_empty() {
+        None
     } else {
-        MonorubyErr::argumenterr("invalid range in string transliteration")
-    }
-}
-
-/// [`expand_tr_spec`] over codepoints, as ranges: `\` escapes the next
-/// character, a leading `^` negates a set of more than one, `a-b` is a
-/// range (a trailing `-` is a literal), and a descending range is
-/// refused.
-fn expand_cp_spec(cps: &[u32], source: bool) -> Result<(Vec<(u32, u32)>, bool)> {
-    let mut ranges: Vec<(u32, u32)> = vec![];
-    let mut i = 0usize;
-    // Only a *source* set negates: `"x".tr("x", "^y")` replaces `x`
-    // with `^`, because `tr_trans` tests the leading caret of `src`
-    // alone and walks `repl` straight through `trnext`.
-    let negated = source && cps.first() == Some(&0x5e) && cps.len() > 1;
-    if negated {
-        i = 1;
-    }
-    while i < cps.len() {
-        let mut ch = cps[i];
-        i += 1;
-        if ch == 0x5c && i < cps.len() {
-            ch = cps[i];
-            i += 1;
-        }
-        if i + 1 < cps.len() && cps[i] == 0x2d {
-            i += 1;
-            let mut end = cps[i];
-            i += 1;
-            if end == 0x5c && i < cps.len() {
-                end = cps[i];
-                i += 1;
-            }
-            if ch > end {
-                return Err(invalid_tr_range(ch, end));
-            }
-            ranges.push((ch, end));
-            continue;
-        }
-        ranges.push((ch, ch));
-    }
-    Ok((ranges, negated))
-}
-
-/// A `tr`-style set parsed in the receiver's own encoding, over the
-/// codepoints of [`mbc_codepoint`] rather than `char`s: an EUC-JP or
-/// Shift_JIS character has no `char` of its own here.
-struct CpCharset {
-    ranges: Vec<(u32, u32)>,
-    negated: bool,
-    empty: bool,
-}
-
-impl CpCharset {
-    fn parse(cps: &[u32]) -> Result<Self> {
-        Self::parse_with(cps, true)
-    }
-
-    /// A replacement set, where a leading `^` is a character.
-    fn parse_literal(cps: &[u32]) -> Result<Self> {
-        Self::parse_with(cps, false)
-    }
-
-    fn parse_with(cps: &[u32], source: bool) -> Result<Self> {
-        if cps.is_empty() {
-            return Ok(Self {
-                ranges: vec![],
-                negated: false,
-                empty: true,
-            });
-        }
-        let (ranges, negated) = expand_cp_spec(cps, source)?;
-        Ok(Self {
-            ranges,
-            negated,
-            empty: false,
-        })
-    }
-
-    /// Membership ignoring the leading `^`.
-    fn contains_raw(&self, cp: u32) -> bool {
-        !self.empty && self.ranges.iter().any(|&(lo, hi)| lo <= cp && cp <= hi)
-    }
-
-    fn contains(&self, cp: u32) -> bool {
-        if self.empty {
-            return false;
-        }
-        self.contains_raw(cp) ^ self.negated
-    }
-
-    /// The set's characters in the order they were written, which is
-    /// what `#tr` pairs against its replacement set. Only meaningful
-    /// for a set that is not negated.
-    fn members(&self) -> Vec<u32> {
-        let mut out = vec![];
-        for &(lo, hi) in &self.ranges {
-            out.extend(lo..=hi);
-        }
-        out
-    }
-}
-
-/// The set's characters as codepoints. A set that is not whole
-/// characters in its own encoding is refused before any matching, the
-/// way CRuby's `tr_setup_table` refuses it — `"\xA4"` is no set in
-/// EUC-JP, though it is one in Shift_JIS, where that byte is a
-/// halfwidth katakana of its own.
-fn set_codepoints(recv_enc: crate::value::Encoding, set: &RStringInner) -> Result<Vec<u32>> {
-    if !set.is_valid_encoding() {
-        return Err(MonorubyErr::argumenterr(format!(
-            "invalid byte sequence in {}",
-            set.encoding().name()
-        )));
-    }
-    Ok(set
-        .iter_char_bytes()
-        .map(|cb| mbc_codepoint(recv_enc, cb))
-        .collect())
-}
-
-/// - `Err(..)`         — a set has non-ASCII bytes in a *different*
-///   encoding than the receiver, which has some of its own →
-///   `Encoding::CompatibilityError` (CRuby behaviour, e.g.
-///   `euc.count("あ")` for an `euc` that is not 7-bit).
-/// - `Ok(None)`        — UTF-8 receiver (its view is the string
-///   itself, so the existing `char` path is already per character),
-///   or a set that is not a String.
-fn nonutf8_charsets(
-    globals: &Globals,
-    recv: &RStringInner,
-    args: &[Value],
-) -> Result<Option<Vec<CpCharset>>> {
-    // A US-ASCII receiver that is broken has no UTF-8 view to walk, and
-    // CRuby does not ask for one: it is `single_byte_optimizable`, so
-    // each byte is its own character and the codepoint path below is
-    // that byte walk.
-    // A set with characters of its own in another encoding than the
-    // receiver's got here because the receiver is 7-bit, and is read in
-    // that encoding of its own below, whatever the receiver's is: the
-    // view the `char` path would take of it is another String, in which
-    // the `a` that is the second byte of a Shift_JIS character is a
-    // member, and a range between two of its characters can run
-    // backwards (#2834).
-    let foreign_set = |a: &Value| {
-        a.is_rstring_inner()
-            .is_some_and(|s| !s.as_bytes().is_ascii() && s.encoding() != recv.encoding())
+        Some(tr::selector_table(vm, globals, self_val, args)?)
     };
-    if (matches!(recv.encoding(), crate::value::Encoding::Utf8(_))
-        || (recv.encoding().is_utf8_compatible() && recv.is_valid_encoding()))
-        && !(args.iter().any(foreign_set) && recv.is_ascii_only())
-    {
-        return Ok(None);
-    }
-    // An ASCII-only receiver has no character wider than the byte the
-    // view would give it, so the byte paths below are already the
-    // per-character ones — as long as the sets hold no wider character
-    // either.
-    if recv.is_ascii_only()
-        && args.iter().all(|a| {
-            a.is_rstring_inner()
-                .is_some_and(|s| s.as_bytes().is_ascii())
-        })
-    {
-        return Ok(None);
-    }
-    let mut sets = Vec::with_capacity(args.len());
-    for a in args.iter() {
-        let Some(s) = a.is_rstring_inner() else {
-            return Ok(None);
-        };
-        // The encoding the set is read in is the one `rb_enc_check`
-        // answers for the pair. A set with characters of its own in
-        // another encoding has that one only against a receiver that is
-        // 7-bit, whose bytes are the same characters in either: none of
-        // the set's wide members can be in it, but its ASCII ones, a
-        // range that runs up from one and a `^` in front still say what
-        // matches — `"aab".encode("EUC-JP").count("^あ")` is 3 (#2834).
-        let set_enc = if !s.as_bytes().is_ascii() && s.encoding() != recv.encoding() {
-            if !recv.is_ascii_only() {
-                return Err(MonorubyErr::incompatible_encoding(
-                    &globals.store,
-                    recv.encoding(),
-                    s.encoding(),
-                ));
-            }
-            s.encoding()
-        } else {
-            recv.encoding()
-        };
-        sets.push(CpCharset::parse(&set_codepoints(set_enc, &s)?)?);
-    }
-    Ok(Some(sets))
-}
-
-/// Membership of one character, given as its raw bytes under the
-/// receiver's encoding, in the intersection of `sets`.
-fn cp_sets_contain(sets: &[CpCharset], enc: crate::value::Encoding, ch: &[u8]) -> bool {
-    let cp = mbc_codepoint(enc, ch);
-    sets.iter().all(|s| s.contains(cp))
-}
-
-struct Charset {
-    ascii_bitmap: [u64; 2],
-    non_ascii: std::collections::BTreeSet<char>,
-    negated: bool,
-    empty: bool,
-}
-
-impl Charset {
-    fn parse(spec: &str) -> Result<Self> {
-        if spec.is_empty() {
-            return Ok(Self {
-                ascii_bitmap: [0; 2],
-                non_ascii: std::collections::BTreeSet::new(),
-                negated: false,
-                empty: true,
-            });
-        }
-        let (chars, negated) = expand_tr_spec(spec)?;
-        let mut ascii_bitmap = [0u64; 2];
-        let mut non_ascii = std::collections::BTreeSet::new();
-        for c in chars {
-            if c.is_ascii() {
-                let b = c as u8;
-                ascii_bitmap[(b >> 6) as usize] |= 1u64 << (b & 63);
-            } else {
-                non_ascii.insert(c);
-            }
-        }
-        Ok(Self {
-            ascii_bitmap,
-            non_ascii,
-            negated,
-            empty: false,
-        })
-    }
-
-    fn contains_char(&self, ch: char) -> bool {
-        if self.empty {
-            return false;
-        }
-        let in_set = if ch.is_ascii() {
-            let b = ch as u8;
-            self.ascii_bitmap[(b >> 6) as usize] & (1u64 << (b & 63)) != 0
-        } else {
-            self.non_ascii.contains(&ch)
-        };
-        in_set ^ self.negated
-    }
-
-    /// Byte-level membership for ASCII haystacks. Caller must ensure
-    /// `b < 0x80`. Negated sets work correctly: `^a-z` against an
-    /// ASCII haystack still byte-tests on the 128-bit bitmap because
-    /// every ASCII byte's "not in {a..z}" answer is well-defined.
-    #[inline]
-    fn contains_ascii_byte(&self, b: u8) -> bool {
-        debug_assert!(b < 0x80);
-        if self.empty {
-            return false;
-        }
-        let in_set = self.ascii_bitmap[(b >> 6) as usize] & (1u64 << (b & 63)) != 0;
-        in_set ^ self.negated
-    }
+    sets_read(vm, globals, self_val, bang)?;
+    // The receiver is read only now: a set's `to_str` may have changed
+    // it (`squeeze!`; the other form works on a copy).
+    let inner = self_val.as_rstring_inner();
+    let out = tr::squeeze_walk(inner, table.as_ref())?;
+    Ok(walked_string(inner, out))
 }
 
 ///
