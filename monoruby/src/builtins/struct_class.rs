@@ -505,7 +505,7 @@ fn struct_initialize(
     globals.define_builtin_class_func(class_id, "keyword_init?", keyword_init_p, 0);
     // CRuby's `setup_struct` gives the class a singleton `inspect` too
     // (listed by `S.singleton_methods`; it reads as `Module#inspect`).
-    globals.define_builtin_class_func(class_id, "inspect", super::module::tos, 0);
+    globals.define_builtin_class_func(class_id, "inspect", struct_class_inspect, 0);
     // `initialize`, `==`, `eql?`, `!=`, `hash` are inherited from `Struct`
     // (installed in `init`). Defining them per-subclass would shadow any
     // module the user later `include`s into the subclass — and the `hash`
@@ -709,7 +709,11 @@ fn initialize(
     let mut self_val = lfp.self_val();
     let class_obj = self_val.get_class_obj(globals);
     let members = get_members(&globals.store, class_obj)?;
-    let keyword_init = is_keyword_init(globals, class_obj);
+    let setting = keyword_init_setting(&globals.store, class_obj);
+    let keyword_init = setting.as_bool();
+    // `keyword_init: false`: keywords are never the members, only one
+    // more positional Hash.
+    let never_by_keyword = setting == Value::bool(false);
 
     if keyword_init {
         // `Struct.new(:a, :b, keyword_init: true)`. Accepts kwargs (preferred)
@@ -781,7 +785,7 @@ fn initialize(
     // positional (`type.new("a", b: "b")` -> `s.b == {b: "b"}`), preserving
     // the historical behavior the spec still tests.
     if let Some(kw_hash) = kw_args {
-        if pos_args.is_empty() {
+        if pos_args.is_empty() && !never_by_keyword {
             // Validate kwargs are member symbols.
             let known: Vec<IdentId> = members.iter().filter_map(|m| m.try_symbol()).collect();
             for (k, _) in kw_hash.iter() {
@@ -839,25 +843,48 @@ fn initialize(
     Ok(Value::nil())
 }
 
-/// Returns whether *class_obj* (a Struct subclass) was created with
-/// `keyword_init: true` (any truthy value, matching `keyword_init?`).
-fn is_keyword_init(globals: &Globals, class_obj: Module) -> bool {
-    struct_keyword_init(&globals.store, class_obj)
+/// The `keyword_init:` *class* was made with, or `nil`: its own, or that
+/// of the class made by `Struct.new` it descends from (CRuby's
+/// `struct_ivar_get`), as `/members` is looked up in `get_members`.
+fn keyword_init_setting(store: &Store, mut class: Module) -> Value {
+    loop {
+        if let Some(v) = store.get_ivar(class.as_val(), IdentId::_KEYWORD_INIT) {
+            return v;
+        }
+        match class.superclass() {
+            Some(s) if s.id() != STRUCT_CLASS => class = s,
+            _ => return Value::nil(),
+        }
+    }
 }
 
 /// Whether instances of `class_obj` are built by keyword (`Struct.new(...,
-/// keyword_init: true)`). Fixed once `Struct.new` returns, so the JIT may
-/// bake it (`inline_class_new`).
+/// keyword_init: true)`, or a subclass of such a class). Fixed once the
+/// class exists, so the JIT may bake it (`inline_class_new`).
 pub(crate) fn struct_keyword_init(store: &Store, class_obj: Module) -> bool {
-    let v = match store.get_ivar(class_obj.as_val(), IdentId::_KEYWORD_INIT) {
-        Some(v) => v,
-        None => return false,
-    };
-    if v.is_nil() || v == Value::bool(false) {
-        false
-    } else {
-        true
+    keyword_init_setting(store, class_obj).as_bool()
+}
+
+///
+/// The singleton `inspect` of a class made by `Struct.new`, and of its
+/// subclasses: the class's name, and `(keyword_init: true)` after it for
+/// a class built by keyword (CRuby's `rb_struct_s_inspect`). `to_s` and
+/// `name` stay plain.
+///
+#[monoruby_builtin]
+fn struct_class_inspect(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    let name = super::module::module_to_s(vm, globals, lfp.self_val())?;
+    if !struct_keyword_init(&globals.store, lfp.self_val().as_class()) {
+        return Ok(name);
     }
+    let mut inner = name.as_rstring_inner().clone();
+    inner.extend_from_slice_checked(b"(keyword_init: true)")?;
+    Ok(Value::string_from_inner(inner))
 }
 
 #[monoruby_builtin]
@@ -1283,10 +1310,7 @@ fn keyword_init_p(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
-    let v = globals
-        .store
-        .get_ivar(lfp.self_val(), IdentId::_KEYWORD_INIT)
-        .unwrap_or(Value::nil());
+    let v = keyword_init_setting(&globals.store, lfp.self_val().as_class());
     if v.is_nil() {
         Ok(Value::nil())
     } else if v == Value::bool(false) {
