@@ -115,14 +115,22 @@ fn a_blocked_lock_wait_lets_other_threads_run() {
         r#"{FLOCK_PRELUDE}
         path = "/tmp/monoruby_fcntl_lock_live_#{{Process.pid}}"
         File.write(path, "x")
-        # A child process holds the lock for a while.
+        # A child process holds the lock for a while, and says so once it
+        # has it: a fixed sleep here let a slow child (a loaded CI runner)
+        # reach its fcntl after the waiter had taken the lock (#2740).
+        ready_r, ready_w = IO.pipe
         child = fork do
+          ready_r.close
           f = File.open(path, "r+")
           f.fcntl(Fcntl::F_SETLKW, flock_struct(Fcntl::F_WRLCK))
+          ready_w.write("x")
+          ready_w.close
           sleep 0.4
           exit!(0)
         end
-        sleep 0.15
+        ready_w.close
+        ready_r.read(1)
+        ready_r.close
 
         waiter = Thread.new do
           File.open(path, "r+") {{ |f| f.fcntl(Fcntl::F_SETLKW, flock_struct(Fcntl::F_WRLCK)) }}

@@ -292,6 +292,13 @@ impl GpRegFile {
         self.pins.iter().flatten().any(|p| p.reg == reg)
     }
 
+    /// True when a C call may come next: no register is occupied and no pin
+    /// register is taken to hold its slot's value (the state `flush_gp`
+    /// leaves).
+    pub(in crate::codegen::jitgen) fn is_flushed(&self) -> bool {
+        self.is_empty() && self.pins.iter().flatten().all(|p| !p.valid)
+    }
+
     /// True when no register is occupied (the common case — flushing then is a
     /// no-op, so the hot path pays nothing).
     pub(in crate::codegen::jitgen) fn is_empty(&self) -> bool {
