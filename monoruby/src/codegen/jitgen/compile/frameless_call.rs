@@ -595,17 +595,27 @@ fn body_ok(store: &Store, iseq_id: ISeqId, block: bool, given: bool) -> bool {
             // instruction: an Array as it is, anything else a deopt
             // (`TraceIr::ToA` in `compile_instruction`), until one has
             // been met there. Any other splat is an argument of a call
-            // that needs a frame.
+            // that needs a frame. `blk.call(*xs)` on the method's `&blk`
+            // has the branch between its `yield` and its call in between
+            // (`doc/block_param.md`).
             TraceIr::ToA { .. } => {
+                let at = |i: usize| {
+                    (i < iseq.bytecode().len())
+                        .then(|| TraceIr::from_pc(iseq.get_pc(BcIndex::from(i)), store))
+                };
+                let splat_yield = |i: usize| {
+                    matches!(
+                        at(i),
+                        Some(TraceIr::Yield { callid })
+                            if store[callid].pos_num == 1 && store[callid].splat_pos() == [0]
+                    )
+                };
                 !block
                     && given
                     && !pc.impure_helper()
-                    && i + 1 < iseq.bytecode().len()
-                    && matches!(
-                        TraceIr::from_pc(iseq.get_pc(BcIndex::from(i + 1)), store),
-                        TraceIr::Yield { callid }
-                            if store[callid].pos_num == 1 && store[callid].splat_pos() == [0]
-                    )
+                    && (splat_yield(i + 1)
+                        || (matches!(at(i + 1), Some(TraceIr::CondBr(_, _, _, BrKind::BrIfNot)))
+                            && splat_yield(i + 2)))
             }
             TraceIr::LoadDynVar(..) | TraceIr::StoreDynVar(..) => block,
             // The method's own `&block` parameter, read in place: what the

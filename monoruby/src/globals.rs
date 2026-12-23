@@ -1856,7 +1856,7 @@ impl Globals {
         executor.run_finalizers(self);
         crate::rvalue::io::flush_open_files();
         executor.temp_clear(root_len);
-        crate::rvalue::io::flush_std_streams();
+        crate::rvalue::io::finish_std_streams();
         std::process::exit(handler_status.unwrap_or(status))
     }
 
@@ -1967,7 +1967,7 @@ impl Globals {
         // thread can still be using the objects.
         executor.run_finalizers(self);
         crate::rvalue::io::flush_open_files();
-        crate::rvalue::io::flush_std_streams();
+        crate::rvalue::io::finish_std_streams();
         #[cfg(any(feature = "profile", feature = "jit-log"))]
         self.show_stats();
         #[cfg(feature = "prof")]

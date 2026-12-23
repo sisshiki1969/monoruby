@@ -1102,7 +1102,14 @@ fn flock_(
     arg0: Value,
 ) -> Result<Value> {
     let op = arg0.num2long(vm, globals)? as i32;
-    let self_ = lfp.self_val();
+    let mut self_ = lfp.self_val();
+    // `rb_io_flush_raw`: what was written under the lock is in the file
+    // when the lock is let go, and nothing read before it is taken stays
+    // behind as read-ahead.
+    if self_.as_io_inner().is_writable() {
+        self_.as_io_inner_mut().flush(&globals.store)?;
+        self_.as_io_inner_mut().give_back_read_ahead();
+    }
     let fd = self_.as_io_inner().fileno()?;
     let (r, errno) = if (op & libc::LOCK_NB) != 0 || (op & libc::LOCK_UN) != 0 {
         // Non-blocking request / unlock: never blocks, run inline.
@@ -2761,6 +2768,11 @@ fn file_truncate_instance(
         let err = std::io::Error::from_raw_os_error(libc::EINVAL);
         return Err(MonorubyErr::errno_with_msg(&globals.store, &err, "ftruncate"));
     }
+    // `rb_io_flush_raw`: what was written before belongs to what is cut,
+    // and the next write goes to where the program has read to.
+    let mut self_ = lfp.self_val();
+    self_.as_io_inner_mut().flush(&globals.store)?;
+    self_.as_io_inner_mut().give_back_read_ahead();
     let fd = lfp.self_val().as_io_inner().fileno()?;
     // SAFETY: `fd` is this File's open descriptor; `ftruncate` only resizes it.
     let rc = unsafe { libc::ftruncate(fd, length as libc::off_t) };

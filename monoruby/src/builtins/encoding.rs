@@ -1197,7 +1197,10 @@ fn xml_mode_of(
 /// and so do both quotes in an attribute value (the apostrophe since
 /// CRuby 4.0). The decorators are transcoders over single bytes, so no
 /// character is looked at as a whole.
-fn xml_escape_bytes(text: &[u8], mode: XmlMode) -> Vec<u8> {
+pub(super) fn xml_escape_bytes(text: &[u8], mode: XmlMode) -> Vec<u8> {
+    if matches!(mode, XmlMode::References) {
+        return text.to_vec();
+    }
     let attr = matches!(mode, XmlMode::Attr);
     let mut out = Vec::with_capacity(text.len() + 8);
     for &b in text {
@@ -1686,24 +1689,59 @@ fn transcode_opts_of(
     with_newline_flags(out, flags)
 }
 
-/// `invalid: :replace` in an IO's read-conversion flags.
+/// `invalid: :replace` in an IO's conversion flags.
 pub(crate) const IO_INVALID_REPLACE: i64 = 1;
-/// `undef: :replace` in an IO's read-conversion flags.
+/// `undef: :replace` in an IO's conversion flags.
 pub(crate) const IO_UNDEF_REPLACE: i64 = 2;
+/// `xml: :text` in an IO's conversion flags.
+pub(crate) const IO_XML_TEXT: i64 = 4;
+/// `xml: :attr` in an IO's conversion flags.
+pub(crate) const IO_XML_ATTR: i64 = 8;
+/// The opening quote of `xml: :attr` has been read, not a choice of the
+/// options but where the read converter is.
+pub(crate) const IO_XML_READ_OPEN: i64 = 16;
+/// As [`IO_XML_READ_OPEN`], for the closing quote.
+pub(crate) const IO_XML_READ_CLOSED: i64 = 32;
 
-/// The conversion options an IO keeps for what it reads, after
-/// `rb_econv_prepare_options(opthash, &ecopts, ecflags)` with the
-/// stream's current flags as `prev_flags`: the new flags
-/// (`IO_INVALID_REPLACE` / `IO_UNDEF_REPLACE`) and the `replace:`
-/// String as given (the stream keeps a frozen copy of it, made when the
-/// options are stored, so nothing is allocated here for a caller to
-/// root).
+/// The conversion options an IO keeps for what it reads and writes:
+/// CRuby's `encs.ecflags` and `encs.ecopts`. The objects are the ones
+/// the options Hash holds until the options are stored on the stream,
+/// so nothing is allocated here for a caller to root.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct IoEcopts {
+    /// `IO_INVALID_REPLACE` and its like.
+    pub flags: i64,
+    /// The `replace:` String.
+    pub replace: Option<Value>,
+    /// The `fallback:` object, which only the write side asks.
+    pub fallback: Option<Value>,
+}
+
+impl IoEcopts {
+    pub(crate) fn is_default(&self) -> bool {
+        self.flags == 0 && self.replace.is_none() && self.fallback.is_none()
+    }
+
+    pub(crate) fn xml(&self) -> Option<XmlMode> {
+        if self.flags & IO_XML_TEXT != 0 {
+            Some(XmlMode::Text)
+        } else if self.flags & IO_XML_ATTR != 0 {
+            Some(XmlMode::Attr)
+        } else {
+            None
+        }
+    }
+}
+
+/// The options of a stream after `rb_econv_prepare_options(opthash,
+/// &ecopts, ecflags)` with the stream's current flags as `prev_flags`.
 ///
-/// CRuby keeps the `invalid:` / `undef:` choices as bits of
+/// CRuby keeps the `invalid:` / `undef:` / `xml:` choices as bits of
 /// `encs.ecflags`, which `econv_opts` only ever *sets*, and the
-/// `replace:` string in `encs.ecopts`, which is rebuilt from the new
-/// Hash each time — so a later `#set_encoding` without options keeps
-/// `invalid: :replace` but goes back to the default replacement.
+/// `replace:` String and the `fallback:` object in `encs.ecopts`, which
+/// is rebuilt from the new Hash each time — so a later `#set_encoding`
+/// without options keeps `invalid: :replace` but goes back to the
+/// default replacement.
 /// `hash` is `None` when no options were given. A value other than
 /// `:replace` (or nil) for `invalid:` / `undef:` is CRuby's
 /// ArgumentError, and a non-String `replace:` its TypeError.
@@ -1711,10 +1749,13 @@ pub(crate) fn io_read_ecopts(
     globals: &Globals,
     prev_flags: i64,
     hash: Option<crate::value::Hashmap>,
-) -> Result<(i64, Option<Value>)> {
-    let mut flags = prev_flags;
+) -> Result<IoEcopts> {
+    let mut flags = prev_flags & !(IO_XML_READ_OPEN | IO_XML_READ_CLOSED);
     let Some(hash) = hash else {
-        return Ok((flags, None));
+        return Ok(IoEcopts {
+            flags,
+            ..IoEcopts::default()
+        });
     };
     let get = |key: &str| find_hash_value_for_symbol(&hash, key).filter(|v| !v.is_nil());
     let is_replace = |v: Value| v.try_symbol().is_some_and(|s| s.get_name() == "replace");
@@ -1748,8 +1789,7 @@ pub(crate) fn io_read_ecopts(
         }
         replace = Some(v);
     }
-    // `xml:` does nothing to what a stream reads, and its value is
-    // checked all the same, as `newline:`'s is wherever the options
+    // The value of `newline:` is checked here too, wherever the options
     // are read (`econv_opts`, #2682).
     for (option, known) in [
         ("xml", &["text", "attr"][..]),
@@ -1766,22 +1806,81 @@ pub(crate) fn io_read_ecopts(
             }));
         }
     }
-    Ok((flags, replace))
+    if let Some(v) = get("xml") {
+        flags |= if v == Value::symbol_from_str("attr") {
+            IO_XML_ATTR
+        } else {
+            IO_XML_TEXT
+        };
+    }
+    Ok(IoEcopts {
+        flags,
+        replace,
+        fallback: get("fallback"),
+    })
 }
 
-/// The [`TranscodeOpts`] an IO's read conversion runs with, from what
+/// The last step of a write stream's conversion, from `text` in the
+/// ASCII-compatible partner of `dst` to `dst`: CRuby's `fptr->writeconv`,
+/// which has the stream's `invalid:` / `undef:` / `replace:` but not its
+/// `fallback:`, and of `xml:` only the numeric references.
+pub(super) fn encode_from_partner(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    text: Value,
+    dst: crate::value::Encoding,
+    ecopts: &IoEcopts,
+) -> Result<Vec<u8>> {
+    let src = text.as_rstring_inner().encoding();
+    let bytes = text.as_rstring_inner().as_bytes().to_vec();
+    let opts = io_transcode_opts(&globals.store, ecopts);
+    let xml = ecopts.xml().map(|_| XmlMode::References);
+    transcode_with_fallback(vm, globals, text, &bytes, src, dst, &opts, None, xml)
+}
+
+/// `bytes`, read from a stream opened with `xml:`, in the encoding the
+/// stream reads into: the conversion with the escapes and the numeric
+/// references. The quotes of `:attr` belong around everything the
+/// stream reads, so the ones around this piece are left out.
+pub(super) fn read_with_xml(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    bytes: &[u8],
+    (src, dst): (crate::value::Encoding, crate::value::Encoding),
+    mode: XmlMode,
+    ecopts: &IoEcopts,
+) -> Result<Vec<u8>> {
+    if src == dst {
+        return Ok(xml_escape_bytes(bytes, mode));
+    }
+    let source = Value::bytes(bytes.to_vec());
+    let opts = io_transcode_opts(&globals.store, ecopts);
+    let mut out =
+        transcode_with_fallback(vm, globals, source, bytes, src, dst, &opts, None, Some(mode))?;
+    if matches!(mode, XmlMode::Attr) {
+        let quote = xml_quote(&globals.store, dst).len();
+        out.truncate(out.len() - quote);
+        out.drain(..quote);
+    }
+    Ok(out)
+}
+
+/// The quote of `xml: :attr` in `enc`.
+pub(super) fn xml_quote(store: &Store, enc: crate::value::Encoding) -> Vec<u8> {
+    let utf8 = crate::value::Encoding::UTF8;
+    transcode_bytes_with_opts(b"\"", utf8, enc, &TranscodeOpts::default(), store)
+        .unwrap_or_else(|_| b"\"".to_vec())
+}
+
+/// The [`TranscodeOpts`] an IO's conversion runs with, from what
 /// [`io_read_ecopts`] settled.
-pub(crate) fn io_transcode_opts(
-    store: &Store,
-    flags: i64,
-    replace: Option<Value>,
-) -> TranscodeOpts {
+pub(crate) fn io_transcode_opts(store: &Store, ecopts: &IoEcopts) -> TranscodeOpts {
     let mut out = TranscodeOpts {
-        invalid_replace: flags & IO_INVALID_REPLACE != 0,
-        undef_replace: flags & IO_UNDEF_REPLACE != 0,
+        invalid_replace: ecopts.flags & IO_INVALID_REPLACE != 0,
+        undef_replace: ecopts.flags & IO_UNDEF_REPLACE != 0,
         ..TranscodeOpts::default()
     };
-    if let Some(v) = replace {
+    if let Some(v) = ecopts.replace {
         out.replace = replacement_text(v, store);
         out.replace_enc = v.is_rstring_inner().map(|i| i.encoding());
     }
