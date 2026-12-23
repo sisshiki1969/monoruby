@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d862a6c3.js";
+            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -348,7 +348,7 @@ kinds are:</p>
 <tbody>
 <tr><td>waiting for the GVL</td><td><code>Gvl::acquire</code>’s slow path and <code>Gvl::yield_now</code>, while another thread holds it</td></tr>
 <tr><td>blocking call without the GVL</td><td><code>scheduler::without_gvl</code>: a syscall that blocks in the kernel (<code>flock</code>, <code>waitpid</code>, <code>getaddrinfo</code>) or a blocking extension call, which may also be computing</td></tr>
-<tr><td>sleep / Queue / Mutex / ConditionVariable</td><td>parked (<code>scheduler::park</code>) in <code>sleep</code>, <code>Thread.stop</code>, <code>Queue#pop</code>, <code>Mutex#lock</code>, <code>ConditionVariable#wait</code>; and the <code>nanosleep</code> of <code>sleep</code> when no other thread exists</td></tr>
+<tr><td>sleep / Queue / Mutex / ConditionVariable</td><td>parked (<code>scheduler::park</code>) in <code>sleep</code>, <code>Thread.stop</code>, <code>Queue#pop</code>, <code>Mutex#lock</code>, <code>ConditionVariable#wait</code> (<code>sleep</code> parks whether or not another thread exists)</td></tr>
 <tr><td>Thread#join / #value</td><td>parked in a join</td></tr>
 <tr><td>waiting for IO</td><td>parked until an fd is ready (<code>IO#read</code>, <code>IO.select</code>, <code>accept</code>); and, when no other thread exists, an IO operation on an fd that was not ready when it started (the operation itself blocks: the wait includes it)</td></tr>
 </tbody>

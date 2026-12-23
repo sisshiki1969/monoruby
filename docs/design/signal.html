@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-d862a6c3.js";
+            window.path_to_searchindex_js = "../searchindex-cadb4f5b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -247,10 +247,12 @@ libc 呼び出しに触れられない。そこで <strong>2 段階</strong>に�
         PENDING_SIGNALS.fetch_or(1 &lt;&lt; (signo - 1) as u32, Ordering::Relaxed);
     }
     crate::poll_flag::set_signal_from_handler(); // SIGNAL レーンを fetch_or
+    wake_from_handler();                         // wake パイプに 1 byte(§7.1)
 }
 <span class="boring">}</span></code></pre>
-<p><strong>async-signal-safe な理由</strong>: 本体は lock-free な relaxed アトミック演算 2 つだけ。
-ロックなし・確保なし・TLS なし・libc 呼び出しなし。poll ワードのアドレスは
+<p><strong>async-signal-safe な理由</strong>: 本体は lock-free な relaxed アトミック演算 2 つと、
+non-blocking な fd への <code>write(2)</code> 1 回(<code>errno</code> は保存して戻す)だけ。
+ロックなし・確保なし・TLS なし。poll ワードのアドレスは
 <code>poll_flag.rs</code> のプロセスグローバルなレジストリ(<code>AtomicUsize</code>、最後に登録した
 <code>Codegen</code> が勝つ — <code>sigaction</code> のプロセスワイド性と対応)から取得する。</p>
 <p>ハンドラを JIT コードにしないのは、(1) lock なし RMW だとプリエンプトタイマの
@@ -409,10 +411,44 @@ SignalException を read の外へ raise、trap ハンドラなら実行して�
 <li><code>is_would_block_interrupt()</code> ならスケジューラの fd ポーラで park(<code>doc/threads.md</code> §7)。</li>
 </ol>
 <h3 id="その他の-eintrpoll-経路いずれも-sa_restart-なし"><a class="header" href="#その他の-eintrpoll-経路いずれも-sa_restart-なし">その他の EINTR→poll 経路(いずれも <code>SA_RESTART</code> なし)</a></h3>
-<p><code>Process.waitpid</code>、<code>Kernel#sleep</code>(nanosleep 前に保留シグナルを drain)、<code>IO#write</code>/flush、
-スレッドの park(<code>scheduler/native.rs</code> の <code>park</code> / fd 待ち)、<code>native_pool</code>(素の EINTR は再試行)。
+<p><code>Process.waitpid</code>、<code>IO#write</code>/flush、<code>native_pool</code>(素の EINTR は再試行)。
 <strong>自分宛の <code>Process.kill</code></strong> は、単一スレッドではシグナルが <code>kill(2)</code> 復帰前に配送されビットが
 既に立っているので、<code>kill</code> 呼び出し内で <code>execute_gc</code> を<strong>インライン</strong>で回して配送する(CRuby 同様)。</p>
+<h3 id="71-wake-パイプ--eintr-が来ない隙間2816"><a class="header" href="#71-wake-パイプ--eintr-が来ない隙間2816">7.1 wake パイプ — EINTR が来ない隙間(#2816)</a></h3>
+<p>「保留ビットマップを見る → カーネルで待つ」という待ちは、<code>EINTR</code> だけでは守れない。
+<strong>見た後・syscall に入る前</strong>に届いたシグナルは、syscall が始まる時点でハンドラが
+走り終えているので何も中断せず、待ちは他の理由で終わるまで続く。fork した子が
+<code>sleep 5</code> の中で <code>SIGTERM</code> を逃して 5 秒後に status 0 で終わる、というのがこれだった
+(隙間を 2 ms に広げると 300 回中 173 回)。カーネルが別のカーネルスレッドでハンドラを
+走らせた場合も、main の syscall は中断されない。</p>
+<p>そこでハンドラは <strong>wake パイプ</strong>(<code>signal_table::WAKE_PIPE</code>、プロセスグローバル、両端
+non-blocking + close-on-exec、最初の待ちで作る)に 1 byte 書き、main スレッドの park
+(<code>scheduler/native.rs</code> の <code>park</code>)は自分の wake パイプ・待つ fd と一緒にその読み端も
+<code>poll</code> する。パイプの byte は poll が始まる時点でも残っているので、どれだけ早く
+書かれていても poll は即座に返る。</p>
+<ul>
+<li><strong>失わない順序</strong>: 「<code>drain_wake</code> → ビットマップを見る → poll」。見る前のシグナルは
+ビットマップで、見た後のシグナルは byte で拾う。park は poll の後で drain し、
+保留があれば <code>EINTR</code> のときと同じ経路(待ちの中で <code>execute_gc</code>)に入る。
+通常の poll 地点で変換されたシグナルの byte は残るが、次の park が 1 回空振りする
+だけ(呼び出し側は条件を見直してもう一度 park する)。</li>
+<li><strong>待ちはすべて park</strong>: <code>Kernel#sleep</code>、<code>IO.select</code>、<code>IO#wait*</code>、would-block の
+fd 待ちは、他スレッドの有無にかかわらず park を通る(以前は単独スレッドのとき
+自前の <code>nanosleep</code> / <code>select(2)</code> / <code>poll(2)</code> で待っており、それぞれ同じ隙間があった)。
+park のタイムアウトは Linux では <code>ppoll</code>(ナノ秒)、他では <code>poll</code>(ミリ秒)+
+最後の 1 ms 未満だけ <code>nanosleep</code>。</li>
+<li><strong>fork</strong>: 子は親とパイプを共有してしまうので、作り直す
+(<code>reset_wake_pipe_in_child</code>、スレッドの wake パイプと同じ場所)。</li>
+<li><strong>残っている隙間</strong>: fd の poll を経ない待ち — 単独スレッドでの <code>read(2)</code> / <code>write(2)</code>
+そのもの(<code>blocking_io_region</code> の <code>f()</code>)、<code>waitpid</code>、<code>flock</code>、FIFO の <code>open</code>、
+<code>getaddrinfo</code>、拡張の blocking 呼び出し(<code>without_gvl</code>)— は今も <code>EINTR</code> 頼みで、
+同じ隙間に落ちたシグナルは syscall が自分で戻るまで変換されない。</li>
+<li><strong>終了時の変換</strong>: main スレッドの終わり(スクリプト本体・<code>fork { }</code> のブロックが
+正常に終わった時点)で保留シグナルが残っていれば、終了シーケンスの前に poll 地点を
+1 回通す(<code>Globals::deliver_signals_at_exit</code>。CRuby の <code>rb_ec_cleanup</code> 冒頭の
+<code>RUBY_VM_CHECK_INTS</code> に相当)。poll 地点のない native メソッドの中で届いたシグナルが、
+status 0 の終了に化けない。</li>
+</ul>
 <hr>
 <h2 id="8-ハングウォッチドッグbwatchdogrs"><a class="header" href="#8-ハングウォッチドッグbwatchdogrs">8. ハングウォッチドッグ(B+;<code>watchdog.rs</code>)</a></h2>
 <p>単一スレッド・非プリエンプティブなプログラムは、前進のないままスピン/ブロックしうる。
