@@ -428,9 +428,7 @@ pub(super) fn io_init_from_fd(
         {
             obj.as_io_inner_mut().set_newline(nl);
         }
-        if readable
-            && mode_str.is_some()
-            && reads_universal_newline(vm, globals, fmode_text, kw)? {
+        if readable && mode_str.is_some() && reads_universal_newline(vm, globals, fmode_text, kw)? {
             obj.as_io_inner_mut().set_universal_newline(true);
         }
     }
@@ -1620,7 +1618,6 @@ pub(crate) extern "C" fn io_alloc_func(class_id: ClassId, _: &mut Globals) -> Va
     Value::new_io_with_class(IoInner::uninit(), class_id)
 }
 
-
 /// Apply the IO's external-encoding conversion to a to-be-written value
 /// (CRuby's `do_writeconv`): with a fixed, non-BINARY external encoding
 /// that differs from the string's own, the string is transcoded through
@@ -1663,9 +1660,7 @@ pub(super) fn bytes_for_write(
                 && Some(sval.as_rstring_inner().encoding()) == ext_enc)
     {
         let inner = sval.as_rstring_inner();
-        if ext.is_none()
-            && newline != NewlineMode::None
-            && !inner.encoding().is_ascii_compatible()
+        if ext.is_none() && newline != NewlineMode::None && !inner.encoding().is_ascii_compatible()
         {
             return Err(MonorubyErr::argumenterr(format!(
                 "ASCII incompatible string written for text mode IO without encoding conversion: {}",
@@ -3051,7 +3046,9 @@ fn read_line_of_chars(
     sep: &[u8],
     args: &LineArgs,
 ) -> Result<Option<(Value, bool)>> {
-    let &LineArgs { limit, chomp, ext, .. } = args;
+    let &LineArgs {
+        limit, chomp, ext, ..
+    } = args;
     let enc = args.intl.unwrap_or(ext);
     let tagged = |bytes: Vec<u8>| {
         let mut s = Value::string_from_vec(bytes);
