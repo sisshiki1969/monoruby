@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-eb8cae31.js";
+            window.path_to_searchindex_js = "searchindex-63c7e0eb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -10744,6 +10744,17 @@ count private methods, as the call that follows does;
 <code>rb_respond_to</code> sees the Ruby-level refinements
 (<code>MR_RESPOND_TO_FUNCALL</code>).</li>
 </ul>
+<p>A call the scope’s lookup <strong>refuses</strong> — the method it found is private,
+or protected and the caller is not of its kind — goes to <code>method_missing</code>
+like one that found nothing, and <code>method_missing</code> itself is found blind.
+The default one (<code>BasicObject#method_missing</code>) words the NoMethodError by
+the refusal: “private method ‘q’ called for …”, not “undefined method”.
+CRuby hands it the reason (<code>ec-&gt;method_missing_reason</code>); monoruby looks
+the name up again, and does so under the set the call was looked up with,
+which the dispatcher leaves next to the call style
+(<code>Executor::set_method_missing_call</code>, with the name the set is for), so a
+private method that only a refinement supplies is still reported as
+private (#2907).</p>
 <p>Two things CRuby does that monoruby does not reproduce, both a
 refinement-aware <code>rb_respond_to</code> followed by a blind call that then
 raises: <code>Marshal.dump</code> of an object whose <code>marshal_dump</code> exists only in a
