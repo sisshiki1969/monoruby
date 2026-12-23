@@ -60,7 +60,9 @@ impl PrismTree {
         // SAFETY: as for `source`: boxed, never mutated, dropped after
         // `result`.
         let opts: &'static prism::ParseOptions = unsafe { std::mem::transmute(&*options) };
-        let result = prism::parse_with_options(borrowed, opts);
+        let result = crate::parser::with_prism_stack(borrowed.len(), || {
+            prism::parse_with_options(borrowed, opts)
+        });
         Self {
             result,
             _options: options,

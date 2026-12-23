@@ -9,6 +9,10 @@ use super::*;
 
 impl<'pr> Lowerer<'pr> {
     pub(super) fn lower_node(&mut self, node: &prism::Node<'pr>) -> Result<Node, MonorubyErr> {
+        // One activation per nesting level of the source, and no Ruby
+        // frame in between: `SystemStackError` rather than the guard
+        // page, as on CRuby (#2743).
+        crate::machine_stack::check()?;
         let loc = location_to_loc(&node.location());
         Ok(match node {
             prism::Node::NilNode { .. } => Node {

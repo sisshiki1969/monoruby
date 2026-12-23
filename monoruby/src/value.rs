@@ -561,10 +561,16 @@ impl Value {
                 // cyclic structure hashes the same whether it is asked
                 // directly or found inside another: `a.hash == [a].hash`
                 // for `a = [a]`.
+                //
+                // One nesting level of the structure is one level of
+                // this recursion, in Rust all the way: the machine stack
+                // is checked at each (#2743).
                 ObjTy::ARRAY if g.store.has_builtin_container_hash(self, ObjTy::ARRAY) => {
+                    crate::machine_stack::check()?;
                     self.array_hash_value(e, g, true)
                 }
                 ObjTy::HASH if g.store.has_builtin_container_hash(self, ObjTy::HASH) => {
+                    crate::machine_stack::check()?;
                     exec_recursive_outer(
                         self.id(),
                         || crate::builtins::hash::hash_hash_value(e, g, self),
@@ -768,6 +774,9 @@ impl RubyEql<Executor, Globals, MonorubyErr> for Value {
                             if lhs.as_array().len() != rhs.as_array().len() {
                                 return Ok(false);
                             }
+                            // Nested Arrays are compared by this
+                            // function calling itself.
+                            crate::machine_stack::check()?;
                             let (lhs, rhs) = (*self, *other);
                             return exec_recursive_paired(
                                 lhs.id(),
@@ -781,6 +790,7 @@ impl RubyEql<Executor, Globals, MonorubyErr> for Value {
                             lhs.as_range().eql(rhs.as_range(), vm, globals)?
                         }
                         (ObjTy::HASH, ObjTy::HASH) => {
+                            crate::machine_stack::check()?;
                             let lhs_id = self.id();
                             let rhs_id = other.id();
                             return exec_recursive_paired(

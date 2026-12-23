@@ -57,6 +57,15 @@ Fiber はスレッドの中でスタックを切り替える機構。スレッ�
   ガードページ。上から 256 KiB が Ruby のフレーム用 `FIBER_STACK_BUDGET`、残り約 768 KiB が
   その下で動く Rust のフレーム用。触れたページしか常駐しないので、浅い Fiber が持つのは
   大きさによらず 4 KB)と、自分専用の `Executor`(VM コンテキスト: cfp、エラー情報、`$~`/`$_` など)を持つ。
+- Ruby のフレームは `Executor::stack_limit` で止まるが、Rust の再帰(入れ子のデータを辿る
+  `Marshal.dump` / `Array#hash` / `join`、ソースを辿るパーサとバイトコード生成)は
+  `machine_stack::check()` で止まる(`src/machine_stack.rs`)。スレッドのスタックなら底から
+  256 KiB、Fiber のスタックなら 128 KiB を残して `SystemStackError` を返す。`Executor` を
+  持たないコードからも呼べるよう、どのスタックにいるかは sp だけで決める: スレッドの
+  スタックの範囲はスレッドローカルに持ち、それ以外は Fiber のスタックで、マッピングを
+  `FIBER_STACK_SIZE` の倍数に揃えてあるので sp を切り下げれば底になる。検査を入れられない
+  C の再帰(prism の構文解析、naraku の正規表現コンパイル)は、深さの上限から必要量を
+  見積もり、足りなければ `machine_stack::with_room` が別に `mmap` したスタックの上で走らせる。
 - スタックはグローバルアロケータのバッファではなく、1 本ずつの匿名 `mmap`
   (`value/rvalue/fiber/stack.rs`)。初回の起動時に確保し、**本体が終了したら切り替え元で
   すぐ返す**(`Fiber::switched_back`。CRuby の `fiber_stack_release` と同じ)。中断したまま

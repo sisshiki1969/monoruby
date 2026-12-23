@@ -127,6 +127,31 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Compile *pattern* with the machine stack naraku can take for it.
+///
+/// Its parser and the passes over what it parsed are recursive C that
+/// cannot be made to check the stack; what stops them is the parse depth
+/// limit (4,096, Onigmo's: "parse depth limit over"). At that limit they
+/// are megabytes deep, where a fiber's stack is one in all, so a pattern
+/// that does not surely fit what is left is compiled on a stack mapped
+/// for the call (`machine_stack::with_room`). A level of nesting takes a
+/// byte of the pattern at least, so a short pattern is compiled in place.
+fn compile_regex(
+    pattern: &[u8],
+    option: u32,
+    encoding: OnigmoEncoding,
+) -> std::result::Result<Regex, naraku_regex::OnigmoError> {
+    /// The limit `Regex::new_bytes_with_encoding` sets.
+    const PARSE_DEPTH_LIMIT: usize = 4096;
+    /// What one level takes: 650 bytes measured on x86-64 Linux for
+    /// groups, look-arounds and nested character classes. With a margin.
+    const FRAME: usize = 896;
+    let depth = pattern.len().saturating_add(16).min(PARSE_DEPTH_LIMIT + 16);
+    crate::machine_stack::with_room(depth * FRAME, || {
+        Regex::new_bytes_with_encoding(pattern, option, encoding)
+    })
+}
+
 fn queue_regexp_warnings(regex: &Regex) {
     if regex.warnings().is_empty() {
         return;
@@ -1875,31 +1900,25 @@ impl RegexpInner {
                 let pattern = &key.0;
                 crate::alloc::count_regexp_heap();
                 let compiled =
-                    Regex::new_with_option_and_encoding(pattern, onigmo_option, encoding).or_else(
-                        |err| {
-                            // An unpinned US-ASCII pattern whose byte escapes
-                            // spell no UTF-8 (`\xff`): CRuby compiles it under
-                            // the US-ASCII codec, which takes the byte as it
-                            // is, and reads it again in a non-ASCII subject's
-                            // encoding when it is matched (a UTF-8 one then
-                            // refuses it). naraku's UTF-8 refuses it here, so
-                            // the 7-bit engine stands in for the UTF-8 one.
-                            if encoding == OnigmoEncoding::UTF8
-                                && declared_encoding == crate::value::Encoding::UsAscii
-                                && !fixed_encoding
-                                && source.is_ascii()
-                            {
-                                Regex::new_with_option_and_encoding(
-                                    pattern,
-                                    onigmo_option,
-                                    OnigmoEncoding::ASCII,
-                                )
+                    compile_regex(pattern.as_bytes(), onigmo_option, encoding).or_else(|err| {
+                        // An unpinned US-ASCII pattern whose byte escapes
+                        // spell no UTF-8 (`\xff`): CRuby compiles it under
+                        // the US-ASCII codec, which takes the byte as it
+                        // is, and reads it again in a non-ASCII subject's
+                        // encoding when it is matched (a UTF-8 one then
+                        // refuses it). naraku's UTF-8 refuses it here, so
+                        // the 7-bit engine stands in for the UTF-8 one.
+                        if encoding == OnigmoEncoding::UTF8
+                            && declared_encoding == crate::value::Encoding::UsAscii
+                            && !fixed_encoding
+                            && source.is_ascii()
+                        {
+                            compile_regex(pattern.as_bytes(), onigmo_option, OnigmoEncoding::ASCII)
                                 .map_err(|_| err)
-                            } else {
-                                Err(err)
-                            }
-                        },
-                    );
+                        } else {
+                            Err(err)
+                        }
+                    });
                 match compiled {
                     Ok(regexp) => {
                         queue_regexp_warnings(&regexp);
@@ -2013,7 +2032,7 @@ impl RegexpInner {
             }
             None => match {
                 crate::alloc::count_regexp_heap();
-                Regex::new_bytes_with_encoding(pattern, onigmo_option, encoding)
+                compile_regex(pattern, onigmo_option, encoding)
             } {
                 Ok(regexp) => {
                     queue_regexp_warnings(&regexp);
@@ -2395,7 +2414,7 @@ impl RegexpInner {
             re
         } else {
             crate::alloc::count_regexp_heap();
-            match Regex::new_bytes_with_encoding(pattern, option, enc) {
+            match compile_regex(pattern, option, enc) {
                 Ok(re) => {
                     let re = Arc::new(re);
                     NATIVE_CACHE.write().unwrap().insert(key, &re);
