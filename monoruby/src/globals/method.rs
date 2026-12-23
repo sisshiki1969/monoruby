@@ -51,6 +51,10 @@ pub(crate) struct BuiltinDef<'a> {
     visi: Visibility,
     binding: BuiltinBinding,
     kind: BuiltinKind,
+    /// Whether the positionals past the arity sit in fixed slots
+    /// ([`BuiltinKind::Variadic`]); kept apart from `kind` so that a
+    /// variadic body can have an effect as well (`instance_exec`).
+    variadic: bool,
     inline: Option<inline::InlineFuncInfo>,
     any_receiver: bool,
     serves: Option<&'a str>,
@@ -74,6 +78,7 @@ pub(crate) fn builtin(name: &str, address: BuiltinFn, arity: usize) -> BuiltinDe
         visi: Visibility::Public,
         binding: BuiltinBinding::Method,
         kind: BuiltinKind::Plain,
+        variadic: false,
         inline: None,
         any_receiver: false,
         serves: None,
@@ -197,7 +202,10 @@ impl<'a> BuiltinDef<'a> {
     pub(crate) fn variadic(mut self) -> Self {
         self.max = crate::executor::frame::VARIADIC_CAP;
         self.rest = true;
-        self.kind = BuiltinKind::Variadic;
+        self.variadic = true;
+        if self.kind == BuiltinKind::Plain {
+            self.kind = BuiltinKind::Variadic;
+        }
         self
     }
 
@@ -266,6 +274,7 @@ impl Globals {
             visi,
             binding,
             kind,
+            variadic,
             inline,
             any_receiver,
             serves,
@@ -282,17 +291,16 @@ impl Globals {
                 self.store
                     .new_basic_op(name.to_string(), address, min, max, rest)
             }
-            BuiltinKind::Effect(effect) => {
-                assert!(kw.is_empty() && !kw_rest, "{name}: keywords with an effect");
-                self.store.new_builtin_func_with_effect(
-                    name.to_string(),
-                    address,
-                    min,
-                    max,
-                    rest,
-                    effect,
-                )
-            }
+            BuiltinKind::Effect(effect) => self.store.new_builtin_func_with_effect(
+                name.to_string(),
+                address,
+                min,
+                max,
+                rest,
+                kw,
+                kw_rest,
+                effect,
+            ),
         };
         match binding {
             BuiltinBinding::Method | BuiltinBinding::ClassMethod => {
@@ -324,7 +332,7 @@ impl Globals {
                 }
             }
         }
-        if kind == BuiltinKind::Variadic {
+        if variadic {
             self.store[func_id].set_native_variadic();
         }
         if let Some(info) = inline {
