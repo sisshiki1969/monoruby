@@ -3049,6 +3049,19 @@ mod new_api_tests {
         );
     }
 
+    /// The spawn hook of the test below: status 77 for a child of *parent*
+    /// that starts a thread through std.
+    #[coverage(off)] // runs only when a child has gone back to std's spawn
+    fn no_spawn_in_a_child_of(parent: u32) -> impl Fn(&std::thread::Thread) -> fn() {
+        move |_| {
+            if std::process::id() != parent {
+                // SAFETY: end only the forked child, before the spawn.
+                unsafe { libc::_exit(77) };
+            }
+            || {}
+        }
+    }
+
     /// #2918: fork while another thread continually enters and leaves
     /// std's stack-overflow thread table. The child needs both a worker
     /// and a timer: the busy loop never hands over the GVL voluntarily.
@@ -3058,14 +3071,7 @@ mod new_api_tests {
         // thread. Fail deterministically on a std spawn in its child,
         // even if the fork happened to miss the table's locked window.
         let test = std::thread::spawn(|| {
-            let parent = std::process::id();
-            std::thread::add_spawn_hook(move |_| {
-                if std::process::id() != parent {
-                    // SAFETY: end only the forked child, before the spawn.
-                    unsafe { libc::_exit(77) };
-                }
-                || {}
-            });
+            std::thread::add_spawn_hook(no_spawn_in_a_child_of(std::process::id()));
             run_fork_test(
                 r#"
                 preempt = !ENV["MONORUBY_NO_PREEMPT"]

@@ -28,11 +28,7 @@ impl JoinHandle {
         // SAFETY: this handle uniquely owns a joinable thread. Take the
         // id so Drop cannot detach it after the join.
         let tid = self.tid.take().unwrap();
-        let err = unsafe { libc::pthread_join(tid, std::ptr::null_mut()) };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err));
-        }
-        Ok(())
+        check(unsafe { libc::pthread_join(tid, std::ptr::null_mut()) })
     }
 
     #[cfg(test)]
@@ -48,6 +44,14 @@ impl Drop for JoinHandle {
             // forget inherited handles without dropping them (#2423).
             unsafe { libc::pthread_detach(tid) };
         }
+    }
+}
+
+/// The pthread functions return the error number and leave `errno` alone.
+fn check(err: libc::c_int) -> io::Result<()> {
+    match err {
+        0 => Ok(()),
+        err => Err(io::Error::from_raw_os_error(err)),
     }
 }
 
@@ -80,10 +84,7 @@ pub(crate) fn spawn<F: FnOnce() + Send + 'static>(
     // SAFETY: attr stays in place from init through destroy. The thread
     // receives only the boxed Send + 'static closure and completion flag.
     unsafe {
-        let err = libc::pthread_attr_init(attr.as_mut_ptr());
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err));
-        }
+        check(libc::pthread_attr_init(attr.as_mut_ptr()))?;
         let err = libc::pthread_attr_setstacksize(attr.as_mut_ptr(), stack_size);
         if err != 0 {
             libc::pthread_attr_destroy(attr.as_mut_ptr());
@@ -114,6 +115,16 @@ mod tests {
         let captured = token.clone();
         let err = spawn(1, move || drop(captured)).err().unwrap();
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    /// The size is a valid one, but no address space holds such a stack:
+    /// `pthread_create` itself fails, and the body comes back to us.
+    #[test]
+    fn a_thread_that_cannot_be_created_drops_the_body() {
+        let token = Arc::new(());
+        let captured = token.clone();
+        assert!(spawn(1 << 50, move || drop(captured)).is_err());
         assert_eq!(Arc::strong_count(&token), 1);
     }
 }
