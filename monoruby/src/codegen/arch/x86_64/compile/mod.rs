@@ -67,6 +67,7 @@ impl Codegen {
             | AsmInst::DeoptIfNull(..)
             | AsmInst::CheckStack { .. }
             | AsmInst::PollExit(..)
+            | AsmInst::GuardProcCall(..)
             | AsmInst::Cover(..)
             | AsmInst::ExecGc { .. }
             | AsmInst::GuardConstBaseClass { .. }
@@ -1547,6 +1548,16 @@ impl Codegen {
         monoasm! { &mut self.jit,
             cmpl [rip + poll_flag], 0;
             jne  deopt;
+        };
+    }
+
+    /// `AsmInst::GuardProcCall`: jump to *deopt* once `Proc#call` is no
+    /// longer the builtin.
+    pub(in crate::codegen::jitgen) fn emit_guard_proc_call(&mut self, deopt: &DestLabel) {
+        let deopt = deopt.clone();
+        monoasm! { &mut self.jit,
+            testb [r12 + (GLOBALS_PROC_CALL_REDEFINED as i32)], 1;
+            jnz  deopt;
         };
     }
 

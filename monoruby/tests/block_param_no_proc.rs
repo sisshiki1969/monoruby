@@ -820,3 +820,216 @@ fn call_in_a_compiled_loop() {
         PRELUDE,
     );
 }
+
+/// Methods small enough to run without a frame of their own (#2701): the
+/// call site's block then answers for the parameter at compile time.
+const FRAMELESS: &str = r##"
+    class FlBox; attr_accessor :v; end
+    def fl_y(x, &b) = yield(x)
+    def fl_t(x, &b) = b ? yield(x) : -1
+    def fl_c(x, &b) = b.call(x)
+    def fl_s(x, &b) = b&.call(x)
+    def fl_tc(x, &b) = b ? yield(x) : b.call(x)
+    def fl_c2(x, y, &b) = b.call(x, y)
+    def fl_cc(x, &b) = b.(x) + b.call(x)
+    def fl_u(x, &b) = (b ? 1 : 2) + x
+    def fl_n(x, &b) = x
+    def fl_loop(n, &b)
+      i = 0; s = 0
+      while i < n
+        s += b.call(i)
+        i += 1
+      end
+      s
+    end
+"##;
+
+/// Every kind of block argument at the call site, the literal block and
+/// no block (the frameless ones) among them.
+#[test]
+fn frameless_method_and_every_kind_of_block() {
+    run_test_with_prelude(
+        r##"
+        pr = proc { |z| z - 1 }
+        r = []
+        100.times do |i|
+          r << fl_y(i) { |z| z + 1 }
+          r << fl_t(i) { |z| z + 2 }
+          r << fl_t(i)
+          r << fl_c(i) { |z| z + 3 }
+          r << fl_s(i) { |z| z + 4 }
+          r << fl_s(i)
+          r << fl_tc(i) { |z| z + 5 }
+          r << fl_c2(i, 2) { |z, w| z * w }
+          r << fl_cc(i) { |z| z + 6 }
+          r << fl_u(i) { }
+          r << fl_u(i)
+          r << fl_n(i) { }
+          r << fl_c(i, &pr)
+          r << fl_c(i, &:succ)
+          r << fl_t(i, &pr)
+          r << fl_t(i, &nil)
+          r << fl_y(i, &:to_s)
+          r << fl_loop(i % 5) { |z| z + 1 }
+        end
+        r
+        "##,
+        FRAMELESS,
+    );
+}
+
+/// The block leaves the frameless method by `break`, `next` or an
+/// exception.
+#[test]
+fn frameless_method_and_jumps() {
+    run_test_with_prelude(
+        r##"
+        r = []
+        100.times do |i|
+          r << (fl_c(i) { |z| break 77 if z == 99; z })
+          r << (fl_c(i) { |z| next 78 if z == 98; z })
+          begin
+            r << fl_c(i) { |z| raise "boom" if z == 97; z }
+          rescue => e
+            r << e.message
+          end
+          begin
+            r << fl_c(i)
+          rescue NoMethodError => e
+            r << e.class
+          end
+        end
+        r
+        "##,
+        FRAMELESS,
+    );
+}
+
+/// The compiled body is left after a side effect (an overflow, a result
+/// of another class): the interpreter takes the call over in a frame made
+/// of the window, where the parameter must read as not assigned and the
+/// block as the call site's.
+#[test]
+fn frameless_method_left_after_a_side_effect() {
+    run_test_with_prelude(
+        r##"
+        o = FlBox.new
+        big = 4611686018427387903
+        r = []
+        100.times do |i|
+          x = i == 90 ? big : i
+          r << fl_m1(o, x) { |z| z }
+          r << fl_m1(o, x)
+          r << o.v
+          r << fl_m2(o, x) { |z| z }
+          r << fl_m3(o, i) { |z| i == 95 ? z + 0.5 : z }
+        end
+        r
+        "##,
+        &format!(
+            r##"{FRAMELESS}
+            def fl_m1(o, x, &b)
+              o.v = x
+              y = x + 1
+              b ? yield(y) : -5
+            end
+            def fl_m2(o, x, &b)
+              o.v = x
+              y = x * 2
+              b.call(y)
+            end
+            def fl_m3(o, x, &b)
+              o.v = x
+              r = b.call(x)
+              r + 1
+            end
+            "##
+        ),
+    );
+}
+
+/// A parameter the method assigns, itself or from a block, or that
+/// `binding` reaches, is read from its slot: such a method keeps its
+/// frame.
+#[test]
+fn assigned_parameter_keeps_the_frame() {
+    run_test_with_prelude(
+        r##"
+        r = []
+        100.times do |i|
+          r << fl_a1(i) { |z| z + 7 }
+          r << fl_a2(i) { |z| z + 8 }
+          r << fl_a3(i) { |z| z + 9 }
+          r << fl_a4(i) { |z| z + 10 }
+          r << fl_a5(i) { |z| z + 11 }
+          r << fl_a6(i) { |z| z + 12 }
+        end
+        r
+        "##,
+        r##"
+        def fl_a1(x, &b)
+          b = nil if x.odd?
+          b ? yield(x) : -x
+        end
+        def fl_a2(x, &b)
+          [1].each { b = nil if x % 3 == 0 }
+          b ? yield(x) : -x
+        end
+        def fl_a3(x, &b)
+          b = proc { |z| z * 100 } if x % 5 == 0
+          b.call(x)
+        end
+        def fl_a4(x, &b)
+          binding.local_variable_set(:b, nil) if x % 7 == 0
+          b ? yield(x) : -x
+        end
+        def fl_a5(x, &b)
+          b = 3 if x % 4 == 0
+          b ? (b == 3 ? 3 : yield(x)) : 0
+        end
+        def fl_a6(x, &b)
+          [1].each { [2].each { b = nil if x % 6 == 0 } }
+          b ? yield(x) : -x
+        end
+        "##,
+    );
+}
+
+/// `Proc#call` is redefined while a loop is running the folded `yield`:
+/// the very next call must find the new method, and the ones after it
+/// too (the exit recompiles).
+#[test]
+fn frameless_method_with_proc_call_redefined_under_it() {
+    run_test_once(&format!(
+        r##"{FRAMELESS}
+        def fl_run(n)
+          i = 0; s = 0; o = []
+          while i < n
+            s += fl_c(i) {{ |z| z + 1 }}
+            s += fl_s(i) {{ |z| z + 2 }}
+            s += fl_tc(i) {{ |z| z + 3 }}
+            if i == n / 2 && $fl_change
+              $fl_change.call
+            end
+            i += 1
+          end
+          s
+        end
+        r = [fl_run(500), fl_run(500)]
+        $fl_change = -> {{
+          $fl_change = nil
+          class Proc
+            alias_method :__fl_call, :call
+            def call(*a) = __fl_call(*a) * 2
+          end
+        }}
+        r << fl_run(500) << fl_run(500) << fl_run(2000)
+        class Proc
+          alias_method :call, :__fl_call
+          remove_method :__fl_call
+        end
+        r << fl_run(500)
+        r
+        "##
+    ));
+}

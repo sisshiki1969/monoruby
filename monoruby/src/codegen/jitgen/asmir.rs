@@ -403,6 +403,7 @@ fn keeps_self_ivar_base(inst: &AsmInst) -> bool {
             // Element read: in place, or nil (no call).
             | AsmInst::ArrayIndex { .. }
             | AsmInst::GuardClassVersionSpecialized { .. }
+            | AsmInst::GuardProcCall(..)
             | AsmInst::U64ToStack(..)
             // A method's entry: only a frameless callee on its caller's
             // `self` starts with the base (`InlineCall`'s entry
@@ -3274,6 +3275,14 @@ pub(super) enum AsmInst {
     /// else. See the "Loops" section of `compile/frameless_call.rs`.
     ///
     PollExit(AsmDeopt),
+    ///
+    /// Take *deopt* unless `Proc#call` is still the builtin
+    /// (`Store::proc_call_redefined`): what lets a frameless method fold
+    /// `blk.call` on its `&block` parameter into a `yield`
+    /// (`JitContext::frameless_block_param`). Touches no register but a
+    /// scratch one (aarch64: x9) and the flags.
+    ///
+    GuardProcCall(AsmDeopt),
     ///
     /// `Coverage`: add one to the counter at this address
     /// (`crate::coverage`). Uses rax / x9, x10 and the flags only.
