@@ -125,11 +125,19 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     // `floor` / `ceil` / `truncate` are Ruby (builtins/float.rb): with no
     // digit count they are `__to_i` and a comparison, which the JIT
     // compiles in line; a count comes here.
-    globals.define_builtin(FLOAT_CLASS, builtin_sig("__floor", FLOOR_SIG).private());
-    globals.define_builtin(FLOAT_CLASS, builtin_sig("__ceil", CEIL_SIG).private());
     globals.define_builtin(
         FLOAT_CLASS,
-        builtin_sig("__truncate", TRUNCATE_SIG).private(),
+        builtin_sig("__floor", FLOOR_SIG).private().serves("floor"),
+    );
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin_sig("__ceil", CEIL_SIG).private().serves("ceil"),
+    );
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin_sig("__truncate", TRUNCATE_SIG)
+            .private()
+            .serves("truncate"),
     );
     // `round` is Ruby too: a digit count or `half:` comes here as
     // (ndigits, half), 0 and nil when not given.

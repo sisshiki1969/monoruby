@@ -2065,8 +2065,7 @@ fn printf(
         return Err(MonorubyErr::argumenterr("too few arguments"));
     };
     let fmt_val = *fmt_val;
-    // Format through the shared encoding negotiation so a binary or
-    // broken argument reaches the fd as its own bytes.
+    // A binary or broken argument reaches the fd as its own bytes.
     let fmt_inner = match fmt_val.is_rstring_inner() {
         Some(inner) => inner.clone(),
         None => {
@@ -2074,10 +2073,8 @@ fn printf(
             RStringInner::from_encoding_scanned(s.as_bytes(), Encoding::UTF8)
         }
     };
-    let ctx = crate::executor::format::negotiate_format(&globals.store, &fmt_inner, args)?;
-    let format_str = ctx.view_owned(&fmt_inner)?;
-    let out = vm.format_by_args(globals, &format_str, args, ctx)?;
-    let buf = ctx.finish(&out).as_rstring_inner().as_bytes().to_vec();
+    let out = vm.sprintf(globals, &fmt_inner, args)?;
+    let buf = out.as_rstring_inner().as_bytes().to_vec();
     let mut done = 0;
     blocking_io_region(vm, globals, lfp.self_val(), libc::POLLOUT, |_store| {
         lfp.self_val()

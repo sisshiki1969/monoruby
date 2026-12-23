@@ -34,8 +34,12 @@ module Enumerable
       end
       return self
     end
+    # The rest parameter is read and its slot written again at once: the
+    # inlined block then builds no Array for a single value
+    # (`Array#__values_pack`, `doc/escape_analysis.md` §6).
     self.each do |*__ys|
-      yield(__ys.empty? ? nil : __ys.size == 1 ? __ys[0] : __ys)
+      __ys = __ys.__values_pack
+      yield __ys
     end
     self
   end
@@ -170,10 +174,38 @@ module Enumerable
     end
   end
 
+  # The sizes of the Enumerators the block-less iterators below make,
+  # asked with the arguments the iterator was given (`__sized_enum_by_args`:
+  # CRuby's `enum_each_slice_size` and its relatives).
+  private def __each_slice_size(n)
+    sz = __enum_size
+    return sz if sz.nil? || (Float === sz && sz.infinite?)
+    (sz.to_f / n).ceil
+  end
+
+  private def __each_cons_size(n)
+    sz = __enum_size
+    sz.nil? ? nil : [sz - n + 1, 0].max
+  end
+
+  private def __cycle_size(n = nil)
+    sz = __enum_size
+    if sz.nil?
+      nil
+    elsif sz == 0
+      0
+    elsif n.nil?
+      Float::INFINITY
+    else
+      k = __num2long(n)
+      k <= 0 ? 0 : sz * k
+    end
+  end
+
   def each_slice(n)
     n = __num2long(n)
     raise ArgumentError, "invalid slice size" if n <= 0
-    return to_enum(:each_slice, n) { sz = __check_funcall(self, :size, nil); sz.nil? ? nil : (sz.to_f / n).ceil } unless block_given?
+    return __sized_enum_by_args(:each_slice, :__each_slice_size, n) unless block_given?
     # CRuby's `limit_by_enum_size`: a slice is no longer than the
     # receiver's `size` says the whole is (an allocation bound there,
     # visible when `size` and `each` disagree). Only a Fixnum counts,
@@ -193,17 +225,18 @@ module Enumerable
   end
 
   def each_with_index(*args)
-    return to_enum(:each_with_index, *args) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:each_with_index, :__enum_size, *args) unless block_given?
     i = 0
     each(*args) do |*xs|
-      yield(xs.empty? ? nil : xs.size == 1 ? xs[0] : xs, i)
+      xs = xs.__values_pack
+      yield(xs, i)
       i += 1
     end
     self
   end
 
   def each_with_object(obj)
-    return to_enum(:each_with_object, obj) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:each_with_object, :__enum_size, obj) unless block_given?
     __gather_each do |x|
       yield x, obj
     end
@@ -215,7 +248,7 @@ module Enumerable
     # CRuby names the Enumerator with `rb_frame_this_func()`, the original
     # name of the method entry the call reached (a user's alias of `map`
     # records `map`). Same for every aliased method below.
-    return to_enum(__frame_this_func) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(__frame_this_func, :__enum_size) unless block_given?
     res = []
     # The user block is called with the *original* values `each`
     # yields (arity-adaptive), not the packed element: for
@@ -228,7 +261,20 @@ module Enumerable
     # call site can inline `each`, this block and the user's into one
     # loop (a Proc built here and `blk.call` cost 1,500 instructions per
     # element more).
-    each { |*vs| res << yield(*vs) }
+    #
+    # The values are read off the rest parameter and its slot is written
+    # again before anything else, so that the inlined block never builds
+    # the rest Array for one or two values (`doc/escape_analysis.md` §6);
+    # three or more are spread from it, and `nil` spreads to nothing, for
+    # none. `any?`, `all?`, `none?`, `one?`, `count`, `find_index` and
+    # `take_while` pass their values on the same way.
+    each do |*vs|
+      n = vs.__values_size
+      v = vs.__values_first
+      w = vs.__values_last
+      vs = vs.__values_many
+      res << (n == 1 ? yield(v) : n == 2 ? yield(v, w) : yield(*vs))
+    end
     res
   end
   # A redefined `each` that asks its block's arity sees the *user*
@@ -267,7 +313,11 @@ module Enumerable
       return self.to_enum(:find_index) unless block_given?
       i = 0
       each do |*xs|
-        return i if yield(*xs)
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        return i if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
         i += 1
       end
       nil
@@ -288,7 +338,7 @@ module Enumerable
   end
 
   def filter
-    return to_enum(__frame_this_func) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(__frame_this_func, :__enum_size) unless block_given?
     res = []
     __gather_each do |x|
       if yield(x)
@@ -301,7 +351,7 @@ module Enumerable
   __define_twin :find_all, :filter
 
   def filter_map
-    return self.to_enum(:filter_map) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:filter_map, :__enum_size) unless block_given?
     res = []
     __gather_each do |x|
       y = yield(x)
@@ -314,8 +364,13 @@ module Enumerable
     return self.to_enum(:take_while) unless block_given?
     res = []
     each do |*xs|
-      break unless yield(*xs)
-      res << (xs.empty? ? nil : xs.size == 1 ? xs[0] : xs)
+      n = xs.__values_size
+      x = xs.__values_first
+      y = xs.__values_last
+      xs = xs.__values_many
+      break unless (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
+      # The element is the packed values: none is `nil`, as `x` is.
+      res << (n <= 1 ? x : n == 2 ? [x, y] : xs)
     end
     res
   end
@@ -375,7 +430,11 @@ module Enumerable
       end
     elsif block_given?
       each do |*xs|
-        return true if yield(*xs)
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        return true if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
       end
     else
       __gather_each do |x|
@@ -397,7 +456,11 @@ module Enumerable
       end
     elsif block_given?
       each do |*xs|
-        return false if yield(*xs)
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        return false if (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
       end
     else
       __gather_each do |x|
@@ -423,7 +486,11 @@ module Enumerable
       end
     elsif block_given?
       each do |*xs|
-        if yield(*xs)
+        argc = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        if (argc == 1 ? yield(x) : argc == 2 ? yield(x, y) : yield(*xs))
           n += 1
           return false if n > 1
         end
@@ -442,7 +509,7 @@ module Enumerable
   end
 
   def min_by(n = nil)
-    return to_enum(:min_by, *(n.nil? ? [] : [n])) { __check_funcall(self, :size, nil) } unless block_given?
+    return (n.nil? ? __sized_enum(:min_by, :__enum_size) : __sized_enum(:min_by, :__enum_size, n)) unless block_given?
     if n.nil?
       elem = nil
       res = nil
@@ -471,7 +538,7 @@ module Enumerable
   end
 
   def flat_map
-    return to_enum(__frame_this_func) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(__frame_this_func, :__enum_size) unless block_given?
     res = []
     __gather_each do |x|
       r = yield(x)
@@ -631,7 +698,7 @@ module Enumerable
   end
 
   def group_by
-    return to_enum(:group_by) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:group_by, :__enum_size) unless block_given?
     h = {}
     __gather_each do |x|
       key = yield(x)
@@ -645,7 +712,7 @@ module Enumerable
   end
 
   def sort_by
-    return to_enum(:sort_by) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:sort_by, :__enum_size) unless block_given?
     # Use the *packed* element (`__gather_each`) — `sort_by` treats a
     # multi-value `yield` as a single Array element. (Public `map`
     # forwards the raw values arity-adaptively, which is the wrong
@@ -659,7 +726,7 @@ module Enumerable
   end
 
   def max_by(n = nil)
-    return to_enum(:max_by, *(n.nil? ? [] : [n])) { __check_funcall(self, :size, nil) } unless block_given?
+    return (n.nil? ? __sized_enum(:max_by, :__enum_size) : __sized_enum(:max_by, :__enum_size, n)) unless block_given?
     if n.nil?
       elem = nil
       res = nil
@@ -696,7 +763,13 @@ module Enumerable
       n
     elsif block_given?
       n = 0
-      each { |*xs| n += 1 if yield(*xs) }
+      each do |*xs|
+        argc = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        n += 1 if (argc == 1 ? yield(x) : argc == 2 ? yield(x, y) : yield(*xs))
+      end
       n
     else
       n = 0
@@ -819,7 +892,7 @@ module Enumerable
     end
     res = []
     self.each(*args) do |*ys|
-      res << (ys.empty? ? nil : ys.size == 1 ? ys[0] : ys)
+      res << ys.__values_pack
       # CRuby's internal `collect_all` returns nil; a Generator source
       # observes this as the value of `y.yield`.
       nil
@@ -839,8 +912,7 @@ module Enumerable
   def to_h(*args, &blk)
     h = {}
     self.each(*args) do |*xs|
-      x = xs.empty? ? nil : xs.size == 1 ? xs[0] : xs
-      pair = blk ? blk.call(*xs) : x
+      pair = blk ? blk.call(*xs) : xs.__values_pack
       unless pair.is_a?(Array)
         ary = __check_ary(pair)
         raise TypeError, "wrong element type #{pair.class} (expected array)" if ary.nil?
@@ -853,7 +925,7 @@ module Enumerable
   end
 
   def reject
-    return to_enum(:reject) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:reject, :__enum_size) unless block_given?
     res = []
     __gather_each do |x|
       res << x unless yield(x)
@@ -870,7 +942,13 @@ module Enumerable
       pat = pattern[0]
       __gather_each { |x| return false unless pat === x }
     elsif block_given?
-      each { |*xs| return false unless yield(*xs) }
+      each do |*xs|
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        return false unless (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
+      end
     else
       __gather_each { |x| return false unless x }
     end
@@ -880,7 +958,7 @@ module Enumerable
   def each_cons(n)
     n = __num2long(n)
     raise ArgumentError, "invalid size" if n <= 0
-    return to_enum(:each_cons, n) { sz = __check_funcall(self, :size, nil); sz.nil? ? nil : [sz - n + 1, 0].max } unless block_given?
+    return __sized_enum_by_args(:each_cons, :__each_cons_size, n) unless block_given?
     # CRuby's `enum_size_over_p`: nothing to yield when the receiver's
     # `size` (a Fixnum, read as unsigned) is below the window.
     sz = __enum_size
@@ -1216,7 +1294,7 @@ module Enumerable
 
   # Returns `[truthy_array, falsey_array]`.
   def partition
-    return to_enum(:partition) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:partition, :__enum_size) unless block_given?
     yes_arr = []
     no_arr = []
     __gather_each do |x|
@@ -1232,7 +1310,7 @@ module Enumerable
   # Returns `[obj_with_smallest_score, obj_with_largest_score]` after
   # mapping each element through the block.
   def minmax_by
-    return to_enum(:minmax_by) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:minmax_by, :__enum_size) unless block_given?
     # CRuby's `minmax_by_i`: pairwise, like `minmax` above, over the
     # block's values.
     min_elem = max_elem = nil
@@ -1298,9 +1376,10 @@ module Enumerable
   # yields as Arrays (matches CRuby's `each_entry`). Mostly useful on
   # enumerables whose `each` yields more than one value at a time.
   def each_entry(*args)
-    return to_enum(:each_entry, *args) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:each_entry, :__enum_size, *args) unless block_given?
     self.each(*args) do |*x|
-      yield(x.empty? ? nil : x.size == 1 ? x[0] : x)
+      x = x.__values_pack
+      yield x
     end
     self
   end
@@ -1310,7 +1389,7 @@ module Enumerable
   # an efficient native `reverse_each` (Array, String, …) override
   # this on their own class.
   def reverse_each(*args)
-    return to_enum(:reverse_each, *args) { __check_funcall(self, :size, nil) } unless block_given?
+    return __sized_enum(:reverse_each, :__enum_size, *args) unless block_given?
     self.to_a.reverse_each { |x| yield(x) }
     self
   end
@@ -1320,10 +1399,10 @@ module Enumerable
   # returns `nil` without calling `each`.
   def cycle(n = nil)
     if n.nil?
-      return to_enum(:cycle) { sz = __check_funcall(self, :size, nil); sz.nil? ? nil : (sz == 0 ? 0 : Float::INFINITY) } unless block_given?
+      return __sized_enum_by_args(:cycle, :__cycle_size) unless block_given?
       cache = []
-      each do |*xs|
-        x = xs.empty? ? nil : xs.size == 1 ? xs[0] : xs
+      each do |*x|
+        x = x.__values_pack
         cache << x
         yield x
       end
@@ -1336,24 +1415,14 @@ module Enumerable
       # `cycle("x")` without a block raises only once it is iterated or
       # sized (`enum_cycle_size`, which asks the receiver's size first).
       unless block_given?
-        return to_enum(:cycle, n) {
-          sz = __check_funcall(self, :size, nil)
-          if sz.nil?
-            nil
-          elsif sz == 0
-            0
-          else
-            k = __num2long(n)
-            k <= 0 ? 0 : sz * k
-          end
-        }
+        return __sized_enum_by_args(:cycle, :__cycle_size, n)
       end
       n = __num2long(n)
       return nil if n <= 0
       cache = []
       # First pass collects and yields simultaneously so `break` stops early.
-      each do |*xs|
-        x = xs.empty? ? nil : xs.size == 1 ? xs[0] : xs
+      each do |*x|
+        x = x.__values_pack
         cache << x
         yield x
       end
@@ -1529,7 +1598,7 @@ class Enumerator
     end
 
     def each(&block)
-      return to_enum(:each) { size } unless block
+      return __sized_enum(:each, :size) unless block
       @__pos = -1
       @__enums.each_with_index do |e, i|
         @__pos = i

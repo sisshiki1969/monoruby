@@ -599,7 +599,7 @@ pub(crate) fn enum_yielder(
     let e = Enumerator::new(lfp.self_val());
     let receiver = e.obj;
     let method = e.method;
-    let args = &*e.args;
+    let args = &e.args;
     let kw_args = e.kw_args;
     vm.invoke_method_inner(
         globals,

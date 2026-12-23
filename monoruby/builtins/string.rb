@@ -47,7 +47,7 @@ class String
   # `bytesize` / `getbyte` / `yield` here, which makes this about 3x
   # faster per byte.
   def each_byte
-    return to_enum(:each_byte) { bytesize } unless block_given?
+    return __sized_enum(:each_byte, :bytesize) unless block_given?
     i = 0
     while i < bytesize
       yield getbyte(i)

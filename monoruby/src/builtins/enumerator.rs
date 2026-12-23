@@ -301,8 +301,21 @@ fn enumerator_size(
     if !inner.is_initialized() {
         return Err(MonorubyErr::argumenterr("uninitialized enumerator"));
     }
-    let Some(stored) = inner.size() else {
-        return Ok(Value::nil());
+    let stored = match inner.size() {
+        EnumSize::Unknown => return Ok(Value::nil()),
+        EnumSize::Fixed(size) => return Ok(size),
+        // A builtin iterator's size: a method of the receiver, as
+        // CRuby's is a C function of it (and of the arguments).
+        EnumSize::Method(name) => {
+            let obj = inner.obj;
+            return vm.invoke_method_inner(globals, name, obj, &[], None, None);
+        }
+        EnumSize::MethodWithArgs(name) => {
+            let obj = inner.obj;
+            let args = inner.args.clone();
+            return vm.invoke_method_inner(globals, name, obj, &args, None, None);
+        }
+        EnumSize::Given(stored) => stored,
     };
     if let Some(proc) = stored.is_proc() {
         return vm.invoke_proc(globals, &proc, &[]);
@@ -399,11 +412,14 @@ fn enumerator_initialize(
     vm.temp_pop();
     let size = size.transpose()?;
     let obj = Value::new_generator(proc);
-    let outer_lfp = Lfp::dummy_heap_frame_with_self(obj);
-    let yielder = Proc::from_outer(outer_lfp, ENUM_YIELDER_FUNCID, pc);
-    self_val
-        .as_enumerator_inner_mut()
-        .initialize(obj, IdentId::EACH, yielder, vec![], None, size);
+    self_val.as_enumerator_inner_mut().initialize(
+        obj,
+        IdentId::EACH,
+        pc,
+        vec![],
+        None,
+        size.into(),
+    );
     Ok(self_val)
 }
 
@@ -481,15 +497,17 @@ fn each(
             return Ok(lfp.self_val());
         }
         // `e.each(*args)` without a block hands back a *new* enumerator
-        // carrying the extra arguments (CRuby's `enumerator_each`).
+        // carrying the extra arguments, of unknown size (CRuby's
+        // `enumerator_each`: `e->size = Qnil; e->size_fn = 0`).
         let args: Vec<Value> = self_val.args.iter().chain(extra.iter()).copied().collect();
-        return vm.generate_enumerator_with_class(
+        return vm.generate_enumerator_inner(
             lfp.self_val().real_class(&globals.store).id(),
             self_val.method,
             self_val.obj,
             args,
+            None,
             pc,
-            self_val.size(),
+            EnumSize::Unknown,
         );
     };
 
@@ -614,11 +632,9 @@ fn enum_init_method(
     let method = arg1.expect_symbol_or_to_str(vm, globals)?;
     let args: Vec<Value> = arg2.as_array().iter().copied().collect();
     let size = arg3.filter(|v| !v.is_nil());
-    let outer_lfp = Lfp::dummy_heap_frame_with_self(obj);
-    let yielder = Proc::from_outer(outer_lfp, ENUM_YIELDER_FUNCID, pc);
     self_val
         .as_enumerator_inner_mut()
-        .initialize(obj, method, yielder, args, None, size);
+        .initialize(obj, method, pc, args, None, size.into());
     Ok(self_val)
 }
 

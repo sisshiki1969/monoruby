@@ -173,7 +173,7 @@ class Enumerator
     # External iteration (`next`, `peek`, `rewind`, …, Enumerator's own)
     # runs over the sequence's `#each`.
     def __enum
-      __cached_enum(false) || __cache_enum(false, to_enum(:each) { size })
+      __cached_enum(false) || __cache_enum(false, __sized_enum(:each, :size))
     end
 
     # Enumerator's iterators (`with_index`, `with_object`,
@@ -185,7 +185,7 @@ class Enumerator
       return cached if cached
       origin = __origin
       e = if origin.nil?
-        to_enum(:each) { size }
+        __sized_enum(:each, :size)
       else
         recv, meth, args, kw = origin
         seq = self

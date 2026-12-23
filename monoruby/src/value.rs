@@ -2092,12 +2092,12 @@ impl Value {
         class_id: ClassId,
         obj: Value,
         method: IdentId,
-        proc: Proc,
+        pc: BytecodePtr,
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
-        size: Option<Value>,
+        size: EnumSize,
     ) -> Self {
-        RValue::new_enumerator(class_id, obj, method, proc, args, kw_args, size).pack()
+        RValue::new_enumerator(class_id, obj, method, pc, args, kw_args, size).pack()
     }
 
     pub(crate) fn new_uninit_enumerator(class_id: ClassId) -> Self {

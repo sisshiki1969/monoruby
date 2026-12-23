@@ -1,8 +1,16 @@
 class Range
   include Enumerable
   
+  # The size of the Enumerator a block-less `each` / `map` / `flat_map`
+  # makes: `size`, or nil where that raises.
+  private def __each_size
+    size
+  rescue
+    nil
+  end
+
   def each
-    return self.to_enum(:each) { size rescue nil } unless block_given?
+    return __sized_enum(:each, :__each_size) unless block_given?
     i = self.begin
     e = self.end
     # Integer fast path: both endpoints are Integers — by far the most
@@ -82,6 +90,36 @@ class Range
   end
   private :__each_generic
 
+  # The size of the Enumerator a block-less `reverse_each` makes. It is
+  # made only for a range `reverse_each` accepts, so the checks that raise
+  # there are not repeated here.
+  private def __reverse_each_size
+    b = self.begin
+    e = self.end
+    if (e.is_a?(Integer) || e.is_a?(Float)) && (b.nil? || b.is_a?(Integer))
+      if b.nil?
+        # Beginless is only iterable when end is Integer.
+        unless e.is_a?(Integer)
+          raise TypeError, "can't iterate from #{e.class}"
+        end
+        return Float::INFINITY
+      end
+      if e.is_a?(Float)
+        top = e.floor
+        top -= 1 if exclude_end? && e == top
+      else
+        top = exclude_end? ? e - 1 : e
+      end
+      top >= b ? top - b + 1 : 0
+    elsif b.is_a?(Numeric) || e.is_a?(Numeric)
+      # Match CRuby: report the end's class (falling back to begin's).
+      reported = e.nil? ? b.class : e.class
+      raise TypeError, "can't iterate from #{reported}"
+    else
+      nil
+    end
+  end
+
   def reverse_each(&block)
     b = self.begin
     e = self.end
@@ -99,19 +137,7 @@ class Range
       else
         top = excl ? e - 1 : e
       end
-      unless block_given?
-        return to_enum(:reverse_each) do
-          if b.nil?
-            # Beginless is only iterable when end is Integer.
-            unless e.is_a?(Integer)
-              raise TypeError, "can't iterate from #{e.class}"
-            end
-            Float::INFINITY
-          else
-            top >= b ? top - b + 1 : 0
-          end
-        end
-      end
+      return __sized_enum(:reverse_each, :__reverse_each_size) unless block_given?
       i = top
       if b.nil?
         loop do
@@ -131,17 +157,7 @@ class Range
       raise TypeError, "can't iterate from NilClass"
     end
 
-    unless block_given?
-      return to_enum(:reverse_each) do
-        if b.is_a?(Numeric) || e.is_a?(Numeric)
-          # Match CRuby: report the end's class (falling back to begin's).
-          reported = e.nil? ? b.class : e.class
-          raise TypeError, "can't iterate from #{reported}"
-        else
-          nil
-        end
-      end
-    end
+    return __sized_enum(:reverse_each, :__reverse_each_size) unless block_given?
 
     unless b.respond_to?(:succ)
       raise TypeError, "can't iterate from #{b.class}"
@@ -159,14 +175,14 @@ class Range
   # type that only has `succ` — which then walks `Range#each` by way of
   # `Enumerable`. `map` always builds an Array, so `nil` is unambiguous.
   def map(&block)
-    return to_enum(__frame_this_func) { size rescue nil } unless block
+    return __sized_enum(__frame_this_func, :__each_size) unless block
     res = __builtin_map(&block)
     res.nil? ? super : res
   end
   __define_twin :collect, :map
 
   def flat_map(&block)
-    return to_enum(__frame_this_func) { size rescue nil } unless block
+    return __sized_enum(__frame_this_func, :__each_size) unless block
     res = __builtin_flat_map(&block)
     res.nil? ? super : res
   end
@@ -605,7 +621,7 @@ class Range
       end
       # No `<=>` probe: building the Range already compared the
       # endpoints (see `Range#each`).
-      return no_step ? to_enum(:step) { nil } : to_enum(:step, step_arg) { nil }
+      return no_step ? __sized_enum(:step, nil) : __sized_enum(:step, nil, step_arg)
     end
 
     if b.nil?
@@ -632,7 +648,7 @@ class Range
     if seq.is_a?(Enumerator::ArithmeticSequence)
       seq.__set_origin(self, :%, [step_arg])
     else
-      to_enum(:%, step_arg) { nil }
+      __sized_enum(:%, nil, step_arg)
     end
   end
 
