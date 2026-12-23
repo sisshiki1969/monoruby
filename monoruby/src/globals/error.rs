@@ -178,6 +178,13 @@ pub struct MonorubyErr {
     /// When set, `take_ex_obj` records it as the exception's cause and
     /// suppresses the implicit `$!` chaining.
     pub explicit_cause: Option<Value>,
+    /// `$!` as it was when this exception was raised, noted by the first
+    /// rescue clause the exception left on its way up (`handle_error`):
+    /// that clause puts `$!` back as it leaves, and the implicit cause is
+    /// only read when the exception object is made, at the catch
+    /// (`Executor::chain_cause`). `None`: no clause was left yet, so `$!`
+    /// still is what it was at the raise.
+    pub(crate) handled_at_raise: Option<Value>,
     /// Kind-specific extra data, surfaced as ivars when the exception
     /// object is materialized (`take_ex_obj`): for `LocalJumpError` the
     /// jump value + reason (`"return"`, …) → `#exit_value` / `#reason`;
@@ -277,6 +284,7 @@ impl MonorubyErr {
             original: None,
             raise_traced: false,
             explicit_cause: None,
+            handled_at_raise: None,
             payload: None,
             raw_message: None,
             default_message_class: None,
@@ -392,6 +400,7 @@ impl MonorubyErr {
             original: None,
             raise_traced: false,
             explicit_cause: None,
+            handled_at_raise: None,
             payload: None,
             raw_message: ex.raw_message.clone(),
             default_message_class: ex.default_message_class,
@@ -425,6 +434,7 @@ impl MonorubyErr {
             original: None,
             raise_traced: false,
             explicit_cause: None,
+            handled_at_raise: None,
             raw_message: None,
             payload: None,
             default_message_class: None,
@@ -458,6 +468,9 @@ impl MonorubyErr {
         }
         if let Some(cause) = self.explicit_cause {
             f(cause);
+        }
+        if let Some(handled) = self.handled_at_raise {
+            f(handled);
         }
         if let Some((val, _)) = self.payload {
             f(val);
@@ -1457,11 +1470,19 @@ impl MonorubyErr {
         MonorubyErr::new(MonorubyErrKind::DivideByZero, "divided by 0".to_string())
     }
 
+    /// A `yield` without a block.
     pub(crate) fn no_block_given() -> MonorubyErr {
         MonorubyErr::new(
             MonorubyErrKind::LocalJump,
             "no block given (yield)".to_string(),
         )
+    }
+
+    /// A builtin that needs a block was called without one: CRuby's
+    /// `rb_need_block`, and its `rb_yield` from C. Only the `yield`
+    /// instruction says "(yield)".
+    pub(crate) fn need_block() -> MonorubyErr {
+        MonorubyErr::new(MonorubyErrKind::LocalJump, "no block given".to_string())
     }
 
     pub(crate) fn fibererr(msg: String) -> MonorubyErr {

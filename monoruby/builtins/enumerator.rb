@@ -280,6 +280,11 @@ class Enumerator
   # One method under two names, as in CRuby (overrides Enumerable's).
   __define_twin :each_with_object, :with_object
 
+  # The object behind `Enumerator.new { |y| ... }`; `each` runs the body.
+  class Generator
+    include Enumerable
+  end
+
   class Yielder
     # A C struct in CRuby, with no `_dump_data`: `Marshal.dump` refuses it.
     @__no_dump_data = true

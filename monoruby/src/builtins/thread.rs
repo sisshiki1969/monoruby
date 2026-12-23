@@ -167,12 +167,12 @@ pub(super) fn init(globals: &mut Globals) {
 
 /// Parse a `{Class => :immediate | :on_blocking | :never}` mask hash.
 fn parse_interrupt_mask(
+    vm: &mut Executor,
     globals: &mut Globals,
     hash: Value,
 ) -> Result<Vec<(Value, InterruptTiming)>> {
-    let Some(h) = hash.try_hash_ty() else {
-        return Err(MonorubyErr::argumenterr("unknown mask signature"));
-    };
+    // CRuby's `rb_to_hash_type`.
+    let h = hash.coerce_to_hash(vm, globals)?;
     let mut mask = vec![];
     let _guard = h.iter_guard();
     for (k, v) in h.iter() {
@@ -189,7 +189,6 @@ fn parse_interrupt_mask(
         };
         mask.push((k, timing));
     }
-    let _ = globals;
     Ok(mask)
 }
 
@@ -212,8 +211,11 @@ fn handle_interrupt(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
-    let bh = lfp.expect_block()?;
-    let mask = parse_interrupt_mask(globals, arg0)?;
+    // The block is asked for before the mask is looked at.
+    let Some(bh) = lfp.block() else {
+        return Err(MonorubyErr::argumenterr("block is needed."));
+    };
+    let mask = parse_interrupt_mask(vm, globals, arg0)?;
     let cur = scheduler::current_thread(vm);
     scheduler::push_interrupt_mask(vm, mask);
     // Entry delivery point (non-blocking): a pending interrupt the new

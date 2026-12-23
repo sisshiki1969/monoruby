@@ -96,7 +96,10 @@ impl Executor {
 
     /// Park a consumer block, bound to the object that stands for the
     /// enumerator call. See [`adapter_blocks`](Self::adapter_blocks).
-    pub(crate) fn push_adapter_block(&mut self, key: Value, data: ProcData) {
+    ///
+    /// `None` is a call that got no block: the generator body runs all
+    /// the same, and only its use of the yielder is the error.
+    pub(crate) fn push_adapter_block(&mut self, key: Value, data: Option<ProcData>) {
         self.adapter_blocks.push((key, data));
     }
 
@@ -105,8 +108,9 @@ impl Executor {
     }
 
     /// The consumer block bound to `key`. Innermost first, so a nested
-    /// enumerator call finds its own.
-    pub(crate) fn adapter_block(&self, key: Value) -> Option<ProcData> {
+    /// enumerator call finds its own. `Some(None)`: the call `key` stands
+    /// for is running, without a block.
+    pub(crate) fn adapter_block(&self, key: Value) -> Option<Option<ProcData>> {
         self.adapter_blocks
             .iter()
             .rev()

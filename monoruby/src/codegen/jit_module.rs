@@ -172,9 +172,9 @@ fn handle_error_inner(
                 // Leaving a frame suspended inside a rescue clause
                 // (whether passing through or returning from it)
                 // restores `$!` to the region-entry save — the inline
-                // bytecodegen restore only covers local exits. Not
-                // needed on the error path: a propagating exception
-                // overwrites `$!` wherever it is caught.
+                // bytecodegen restore only covers local exits. (An
+                // exception that leaves the frame does the same at the
+                // end of this function, `leave_rescue_clauses`.)
                 //
                 // Both lookups already know when the exiting frame's own
                 // regions are settled: bytecodegen replays them inline
@@ -339,6 +339,14 @@ fn handle_error_inner(
                     unsafe { lfp.set_register(err_reg, Some(err_val)) };
                 }
                 return ErrorReturn::goto(bc_base + rescue);
+            }
+            // Nothing here rescues it: the exception leaves this frame,
+            // and with it every rescue clause the frame stopped inside.
+            if let Some(outermost) = info
+                .errinfo_slots_outermost_first(pc)
+                .find_map(|slot| lfp.register(slot))
+            {
+                vm.leave_rescue_clauses(outermost);
             }
         }
         FuncKind::Builtin { .. } => {

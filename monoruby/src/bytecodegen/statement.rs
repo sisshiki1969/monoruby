@@ -800,6 +800,8 @@ impl<'a> BytecodeGen<'a> {
             if ensure.is_some() {
                 self.detached.push((detached_start, self.ir.len()));
             }
+            let handled_end = self.new_label();
+            self.apply_label(handled_end);
 
             self.exception_table.push(ExceptionEntry {
                 region_id,
@@ -816,6 +818,10 @@ impl<'a> BytecodeGen<'a> {
                 // caught exception; a non-local exit passing through
                 // must restore it from the region-entry save.
                 rescue_range: Some(rescue_pos..no_match_pos),
+                // ... and so has one that got past the clauses: no
+                // clause matched, or the exception path's `ensure` body
+                // is running, up to the re-raise.
+                handled_range: Some(rescue_pos..handled_end),
                 errinfo_save,
             });
             // An exception (or `return` / `throw`) raised while matching a
@@ -832,6 +838,7 @@ impl<'a> BytecodeGen<'a> {
                     ensure: Some(ensure_label),
                     err_reg: Some(err_reg),
                     rescue_range: None,
+                    handled_range: None,
                     errinfo_save: None,
                 });
             }
@@ -863,6 +870,8 @@ impl<'a> BytecodeGen<'a> {
                 // (`ISeqInfo::detached`).
                 self.detached.push((start, self.ir.len()));
                 self.pop();
+                let handled_end = self.new_label();
+                self.apply_label(handled_end);
 
                 self.exception_table.push(ExceptionEntry {
                     region_id,
@@ -871,7 +880,10 @@ impl<'a> BytecodeGen<'a> {
                     ensure: Some(ensure_label),
                     err_reg: Some(err_reg),
                     rescue_range: None,
-                    errinfo_save: None,
+                    // The body runs with `$!` set to the exception that
+                    // brought it here.
+                    handled_range: Some(rescue_pos..handled_end),
+                    errinfo_save,
                 });
             } else {
                 self.exception_table.push(ExceptionEntry {
@@ -881,6 +893,7 @@ impl<'a> BytecodeGen<'a> {
                     ensure: None,
                     err_reg: None,
                     rescue_range: None,
+                    handled_range: None,
                     errinfo_save: None,
                 });
             }
