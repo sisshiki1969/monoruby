@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-509d2d83.js";
+            window.path_to_searchindex_js = "searchindex-69e7eaf4.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -6900,6 +6900,15 @@ ConditionVariable は park permit とロックで書いてある(§5)。</li>
 ガードページ。上から 256 KiB が Ruby のフレーム用 <code>FIBER_STACK_BUDGET</code>、残り約 768 KiB が
 その下で動く Rust のフレーム用。触れたページしか常駐しないので、浅い Fiber が持つのは
 大きさによらず 4 KB)と、自分専用の <code>Executor</code>(VM コンテキスト: cfp、エラー情報、<code>$~</code>/<code>$_</code> など)を持つ。</li>
+<li>Ruby のフレームは <code>Executor::stack_limit</code> で止まるが、Rust の再帰(入れ子のデータを辿る
+<code>Marshal.dump</code> / <code>Array#hash</code> / <code>join</code>、ソースを辿るパーサとバイトコード生成)は
+<code>machine_stack::check()</code> で止まる(<code>src/machine_stack.rs</code>)。スレッドのスタックなら底から
+256 KiB、Fiber のスタックなら 128 KiB を残して <code>SystemStackError</code> を返す。<code>Executor</code> を
+持たないコードからも呼べるよう、どのスタックにいるかは sp だけで決める: スレッドの
+スタックの範囲はスレッドローカルに持ち、それ以外は Fiber のスタックで、マッピングを
+<code>FIBER_STACK_SIZE</code> の倍数に揃えてあるので sp を切り下げれば底になる。検査を入れられない
+C の再帰(prism の構文解析、naraku の正規表現コンパイル)は、深さの上限から必要量を
+見積もり、足りなければ <code>machine_stack::with_room</code> が別に <code>mmap</code> したスタックの上で走らせる。</li>
 <li>スタックはグローバルアロケータのバッファではなく、1 本ずつの匿名 <code>mmap</code>
 (<code>value/rvalue/fiber/stack.rs</code>)。初回の起動時に確保し、<strong>本体が終了したら切り替え元で
 すぐ返す</strong>(<code>Fiber::switched_back</code>。CRuby の <code>fiber_stack_release</code> と同じ)。中断したまま
