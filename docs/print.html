@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-9d8d16b8.js";
+            window.path_to_searchindex_js = "searchindex-4759ae1b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -7070,10 +7070,18 @@ ConditionVariable は park permit とロックで書いてある(§5)。</li>
 <code>machine_stack::check()</code> で止まる(<code>src/machine_stack.rs</code>)。スレッドのスタックなら底から
 256 KiB、Fiber のスタックなら 128 KiB を残して <code>SystemStackError</code> を返す。
 CRuby が再帰せずに辿るもの(<code>Array#flatten</code>)と、深さの上限を引数で外せるもの
-(<code>JSON.parse</code> の <code>max_nesting: false</code>)は、こちらでも自前のスタックで辿り、マシンスタックの
-深さに縛られない。<code>Marshal</code> は CRuby と同じく再帰するので、1 段あたりのフレームを
-小さく保ってある(<code>builtins/marshal.rs</code>: エラーを <code>Box</code> で返し、型ごとの処理を
-<code>#[inline(never)]</code> の関数に分ける)。<code>Executor</code> を
+(<code>JSON.parse</code> / <code>JSON.generate</code> の <code>max_nesting: 0</code>)は、こちらでも自前のスタックで辿り、
+マシンスタックの深さに縛られない。<code>Marshal</code> は CRuby と同じく再帰するので、1 段あたりの
+フレームを小さく保ってある(<code>builtins/marshal.rs</code>: エラーを <code>Box</code> で返し、型ごとの処理を
+<code>#[inline(never)]</code> の関数に分ける)。Array / Hash の <code>==</code>・<code>&lt;=&gt;</code>・<code>inspect</code> は、入れ子の
+Array / Hash のメソッドが組み込みのままなら、呼び出しをせずに Rust の関数 1 段で入る
+(<code>globals::Walker</code>。<code>eql?</code> / <code>hash</code> の <code>Value::eql</code> / <code>hash_value</code> と同じ形)。メソッドの
+フレームを 1 段ごとに積むと 2〜3 KB かかり、CRuby (約 400 バイト) の 5〜7 分の 1 の深さで
+止まっていた。再定義されたもの、サブクラスや特異メソッドが上書きしたもの、<code>:c_call</code> の
+トレース中は従来どおり呼び出す。呼び出さずに入った段は、例外が抜けるときに
+バックトレースへ書き足す(<code>Store::trace_walker_frame</code>)ので、バックトレースは CRuby と同じ
+行になる(<code>caller</code> には出ない)。辿っている入れ子の Array / Hash は、要素のメソッドが
+親から外して GC を走らせても残るよう、その間 temp スタックに置く。<code>Executor</code> を
 持たないコードからも呼べるよう、どのスタックにいるかは sp だけで決める: スレッドの
 スタックの範囲はスレッドローカルに持ち、それ以外は Fiber のスタックで、マッピングを
 <code>FIBER_STACK_SIZE</code> の倍数に揃えてあるので sp を切り下げれば底になる。検査を入れられない
