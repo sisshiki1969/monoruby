@@ -56,7 +56,7 @@
 //! code pages at all.
 
 use crate::rvalue::{io, regexp};
-use crate::{id_table, preempt};
+use crate::{environ, id_table, preempt};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -149,6 +149,8 @@ pub(crate) struct ForkGuards {
     gvl: crate::gvl::GvlForkGuard,
     idents: id_table::ForkLock,
     regexps: regexp::ForkLocks,
+    /// Only for a child that runs Ruby ([`environ::prepare_fork`]).
+    environ: Option<ForkGuard<()>>,
     _streams: io::ForkLocks,
     preempt: preempt::ForkState,
     jit: JitInheritance,
@@ -430,6 +432,7 @@ pub(crate) fn prepare(kind: ForkKind) -> ForkGuards {
     let gvl = crate::scheduler::native::gvl_fork_guard();
     let idents = id_table::prepare_fork();
     let regexps = regexp::prepare_fork();
+    let environ = (kind == ForkKind::Continue).then(environ::prepare_fork);
     let streams = io::prepare_fork();
     // Not a lock: the timer thread is not quiesced, it just ticks, so
     // the child abandons its lock instead (`preempt::ForkState`).
@@ -440,6 +443,7 @@ pub(crate) fn prepare(kind: ForkKind) -> ForkGuards {
         gvl,
         idents,
         regexps,
+        environ,
         _streams: streams,
         preempt,
         jit,
@@ -455,6 +459,7 @@ impl ForkGuards {
             gvl,
             idents,
             regexps,
+            environ,
             _streams,
             preempt,
             jit,
@@ -465,6 +470,7 @@ impl ForkGuards {
         preempt.reset_child();
         idents.reset_child();
         regexps.reset_child();
+        environ.into_iter().for_each(ForkGuard::reset_child);
         // `_streams` unlock here, on the thread that took them.
     }
 }
@@ -612,16 +618,35 @@ mod tests {
     /// did: three `cargo test` runs queued behind one wedged child).
     #[test]
     fn a_forked_child_can_intern_while_another_thread_interns() {
+        // `get_id_from_string` takes the write lock on every
+        // call, hit or miss, so cycling through a few names
+        // hammers the lock without growing the table.
+        fork_under_churn(
+            |i| _ = IdentId::get_id_from_string(format!("fork_churn_{}", i % 64)),
+            || _ = IdentId::get_id("fork_child_probe"),
+        );
+    }
+
+    /// The same for the environment's lock: a child hung in `exec`,
+    /// looking for `PATH`.
+    #[test]
+    fn a_forked_child_can_use_the_environment_while_another_thread_reads_it() {
+        fork_under_churn(
+            |_| _ = environ::Snapshot::take(),
+            || drop(environ::write_lock()),
+        );
+    }
+
+    /// Fork over and over while another thread runs `churn` without
+    /// pause, each child running `child` and exiting.
+    fn fork_under_churn(churn: fn(usize), child: fn()) {
         let stop = Arc::new(AtomicBool::new(false));
         let churn = {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                // `get_id_from_string` takes the write lock on every
-                // call, hit or miss, so cycling through a few names
-                // hammers the lock without growing the table.
                 let mut i = 0usize;
                 while !stop.load(Ordering::Relaxed) {
-                    IdentId::get_id_from_string(format!("fork_churn_{}", i % 64));
+                    churn(i);
                     i = i.wrapping_add(1);
                 }
             })
@@ -638,13 +663,13 @@ mod tests {
         let deadline = std::time::Duration::from_secs(10);
         for round in 0..200 {
             let guards = prepare(ForkKind::Continue);
-            // SAFETY: fork(2); the child only interns one name and
-            // `_exit`s, the parent waits for it.
+            // SAFETY: fork(2); the child only takes one lock and
+            // exits, the parent waits for it.
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
             if pid == 0 {
                 guards.reset_child();
-                let _ = IdentId::get_id("fork_child_probe");
+                child();
                 // `exit` rather than `_exit`, so the child's coverage
                 // profile is flushed (as `fill_closed_std_fds_repairs_closed_stderr`
                 // does): `reset_child`'s child-side paths run nowhere else.
@@ -654,7 +679,7 @@ mod tests {
             let status = wait_or_kill(
                 pid,
                 deadline,
-                &format!("round {round}: the child never got past get_id (a lock it inherited held)"),
+                &format!("round {round}: the child never exited (a lock it inherited held)"),
             );
             assert!(
                 libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
