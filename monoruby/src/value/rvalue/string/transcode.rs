@@ -3798,6 +3798,15 @@ pub(crate) fn canonical_econv_message(msg: String) -> String {
             words[i - 1] = "UTF8-DOCOMO".to_string();
         }
     }
+    // The hop that refused is named as its table names it, and the hop
+    // out of `SJIS-DOCOMO` is that table's.
+    if let Some(i) = (1..words.len()).find(|&i| words[i] == "in" && words[i - 1] == "UTF8-DoCoMo")
+        && words
+            .windows(3)
+            .any(|w| w[0] == "SJIS-DOCOMO" && w[1] == "to" && w[2] == "UTF8-DOCOMO")
+    {
+        words[i - 1] = "UTF8-DOCOMO".to_string();
+    }
     let msg = words.join(" ");
     // `{what} to {d} in conversion from {a} to {b}` with `b == d`: a
     // single hop, which is the short form `{what} from {a} to {b}`.
@@ -9441,49 +9450,91 @@ pub(crate) fn econv_path(
     src: crate::value::Encoding,
     dst: crate::value::Encoding,
 ) -> Option<Vec<crate::value::Encoding>> {
+    if src == dst {
+        return None;
+    }
+    // The same few questions are asked again and again: every error of
+    // a conversion words its path, and a conversion with `fallback:`
+    // has one per character it finds no place for.
+    const REMEMBERED: usize = 8;
+    type Asked = (
+        (crate::value::Encoding, crate::value::Encoding),
+        Option<Vec<crate::value::Encoding>>,
+    );
+    thread_local! {
+        static ASKED: std::cell::RefCell<Vec<Asked>> = const { std::cell::RefCell::new(vec![]) };
+    }
+    if let Some(found) = ASKED.with(|asked| {
+        asked
+            .borrow()
+            .iter()
+            .find(|(pair, _)| *pair == (src, dst))
+            .map(|(_, path)| path.clone())
+    }) {
+        return found;
+    }
+    let path = find_econv_path(src, dst);
+    ASKED.with(|asked| {
+        let mut asked = asked.borrow_mut();
+        if asked.len() == REMEMBERED {
+            asked.remove(0);
+        }
+        asked.push(((src, dst), path.clone()));
+    });
+    path
+}
+
+/// [`econv_path`] without its memory.
+fn find_econv_path(
+    src: crate::value::Encoding,
+    dst: crate::value::Encoding,
+) -> Option<Vec<crate::value::Encoding>> {
     use crate::value::Encoding as E;
     use crate::value::{
         SJIS_DOCOMO, SJIS_KDDI, SJIS_SOFTBANK, UTF8_DOCOMO, UTF8_KDDI, UTF8_SOFTBANK,
     };
-    if src == dst {
-        return None;
-    }
-    let iso2022jp_kddi = E::Other(7);
-    let (cp50220, cp50221) = (E::Other(1), E::Other(2));
-    let utf8 = |i| E::Utf8(i);
-    let sjis = |i| E::Sjis(i);
     // The transcoders that do not have UTF-8 at one end; each exists
-    // in both directions.
-    let direct = [
-        (E::EUC_JP, E::Sjis(0)),
-        (E::EUC_JP, stateless_enc()),
-        (stateless_enc(), E::Iso2022Jp),
-        (cp51932_enc(), cp50220),
-        (cp51932_enc(), cp50221),
-        (E::Iso8859(1), ibm037_enc()),
-        (utf8(UTF8_DOCOMO), sjis(SJIS_DOCOMO)),
-        (utf8(UTF8_KDDI), sjis(SJIS_KDDI)),
-        (utf8(UTF8_SOFTBANK), sjis(SJIS_SOFTBANK)),
-        (utf8(UTF8_DOCOMO), utf8(UTF8_KDDI)),
-        (utf8(UTF8_DOCOMO), utf8(UTF8_SOFTBANK)),
-        (utf8(UTF8_KDDI), utf8(UTF8_SOFTBANK)),
-        (utf8(UTF8_KDDI), stateless_kddi_enc()),
-        (stateless_kddi_enc(), iso2022jp_kddi),
-    ];
-    // The far ends of those lines, which reach UTF-8 only through
-    // their neighbour.
-    let off_pivot = [
-        E::Iso2022Jp,
-        stateless_enc(),
-        cp50220,
-        cp50221,
-        ibm037_enc(),
-        sjis(SJIS_DOCOMO),
-        sjis(SJIS_KDDI),
-        sjis(SJIS_SOFTBANK),
-        stateless_kddi_enc(),
-        iso2022jp_kddi,
-    ];
+    // in both directions. And the far ends of those lines, which reach
+    // UTF-8 only through their neighbour. (Built once: several of the
+    // encodings are found by name.)
+    type Lines = ([(E, E); 14], [E; 10]);
+    static LINES: std::sync::OnceLock<Lines> = std::sync::OnceLock::new();
+    let (direct, off_pivot) = *LINES.get_or_init(|| {
+        let iso2022jp_kddi = E::Other(7);
+        let (cp50220, cp50221) = (E::Other(1), E::Other(2));
+        let utf8 = |i| E::Utf8(i);
+        let sjis = |i| E::Sjis(i);
+        (
+            [
+                (E::EUC_JP, E::Sjis(0)),
+                (E::EUC_JP, stateless_enc()),
+                (stateless_enc(), E::Iso2022Jp),
+                (cp51932_enc(), cp50220),
+                (cp51932_enc(), cp50221),
+                (E::Iso8859(1), ibm037_enc()),
+                (utf8(UTF8_DOCOMO), sjis(SJIS_DOCOMO)),
+                (utf8(UTF8_KDDI), sjis(SJIS_KDDI)),
+                (utf8(UTF8_SOFTBANK), sjis(SJIS_SOFTBANK)),
+                (utf8(UTF8_DOCOMO), utf8(UTF8_KDDI)),
+                (utf8(UTF8_DOCOMO), utf8(UTF8_SOFTBANK)),
+                (utf8(UTF8_KDDI), utf8(UTF8_SOFTBANK)),
+                (utf8(UTF8_KDDI), stateless_kddi_enc()),
+                (stateless_kddi_enc(), iso2022jp_kddi),
+            ],
+            [
+                E::Iso2022Jp,
+                stateless_enc(),
+                cp50220,
+                cp50221,
+                ibm037_enc(),
+                sjis(SJIS_DOCOMO),
+                sjis(SJIS_KDDI),
+                sjis(SJIS_SOFTBANK),
+                stateless_kddi_enc(),
+                iso2022jp_kddi,
+            ],
+        )
+    });
     let pivots = |e: E| e != E::UTF8 && has_codec(e) && !off_pivot.contains(&e);
     let linked = |a: E, b: E| {
         direct.contains(&(a, b))
@@ -9491,11 +9542,33 @@ pub(crate) fn econv_path(
             || (a == E::UTF8 && pivots(b))
             || (b == E::UTF8 && pivots(a))
     };
+    // Two encodings with no transcoder but their own to and from UTF-8
+    // meet there, and that is nearly every conversion asked for.
+    let on_a_line = |e: E| direct.iter().any(|(a, b)| *a == e || *b == e);
+    if !on_a_line(src) && !on_a_line(dst) {
+        return match (src == E::UTF8, dst == E::UTF8) {
+            (true, _) => pivots(dst).then(|| vec![src, dst]),
+            (_, true) => pivots(src).then(|| vec![src, dst]),
+            _ => (pivots(src) && pivots(dst)).then(|| vec![src, E::UTF8, dst]),
+        };
+    }
+    search_econv_path(src, dst, &direct, &linked)
+}
+
+/// [`econv_path`]'s breadth-first search, over the encodings on
+/// `direct`'s lines and the two ends.
+fn search_econv_path(
+    src: crate::value::Encoding,
+    dst: crate::value::Encoding,
+    direct: &[(crate::value::Encoding, crate::value::Encoding)],
+    linked: &dyn Fn(crate::value::Encoding, crate::value::Encoding) -> bool,
+) -> Option<Vec<crate::value::Encoding>> {
+    use crate::value::Encoding as E;
     // Every path runs over the two ends, the pivot and the encodings
     // with a transcoder of their own, so those are all the nodes.
     let mut nodes = vec![src, dst, E::UTF8];
     for (a, b) in direct {
-        for e in [a, b] {
+        for e in [*a, *b] {
             if !nodes.contains(&e) {
                 nodes.push(e);
             }
