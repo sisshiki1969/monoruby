@@ -2777,6 +2777,33 @@ impl MinMaxOp {
     }
 }
 
+/// How `AsmInst::YieldArrayExpand` binds the one value of a `yield` to
+/// a block that auto-splats a lone argument. Parameters are named by
+/// their index (`LFP_ARG0 + 8 * index`).
+#[derive(Debug, Clone)]
+pub(crate) struct LoneArgFill {
+    /// The value in `Rdi` is the operand of the site's one `*splat`: an
+    /// Array of one element stands for that element, one of any other
+    /// length is spread (in line when `array_req`), and a last element
+    /// that is a `ruby2_keywords` Hash goes to the runtime.
+    pub splat: bool,
+    /// The parameter count of a block with required parameters only,
+    /// whose Array argument is spread in line. `None`: an Array goes to
+    /// the runtime.
+    pub array_req: Option<usize>,
+    /// The six immediate classes are proven not to convert with
+    /// `to_ary`: an immediate is bound without the question.
+    pub imm_scalar: bool,
+    /// The parameter a value that is not spread binds to.
+    pub value: usize,
+    /// The parameters that are then nil (required and post ones).
+    pub nil: Vec<usize>,
+    /// The optional parameters left unset, for the block to default.
+    pub unset: Vec<usize>,
+    /// The rest parameter, which is then an empty Array.
+    pub rest: Option<usize>,
+}
+
 #[derive(Debug)]
 pub(super) enum AsmInst {
     BcIndex(BcIndex),
@@ -3535,6 +3562,10 @@ pub(super) enum AsmInst {
         /// (`proc_call_inline`): the slot of the Proc, called instead of
         /// the frame's block.
         proc: Option<SlotId>,
+        /// The site's whole argument list is one `*splat`, in this slot:
+        /// an Array of exactly the count a block with required
+        /// parameters only takes is copied in line.
+        splat: Option<SlotId>,
         error: AsmError,
         evict: AsmEvict,
     },
@@ -3675,8 +3706,7 @@ pub(super) enum AsmInst {
     YieldArrayExpand {
         callid: CallSiteId,
         callee_fid: FuncId,
-        req_num: usize,
-        imm_scalar: bool,
+        fill: Box<LoneArgFill>,
     },
     /// `dst <- Hash#compare_by_identity?` for the hash in `base`, as a Ruby bool.
     ///
