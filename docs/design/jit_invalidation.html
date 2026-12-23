@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ed139aad.js";
+            window.path_to_searchindex_js = "../searchindex-b23e2443.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -358,7 +358,10 @@ through <code>check_version</code> would reintroduce the bug.</p>
 <p><code>JitInfo</code> / <code>LoopJitInfo</code> carry an <code>inline_cache_map: Vec&lt;InlineCacheEntry&gt;</code>
 — every method call the compiler resolved at compile time, as
 <code>(recv_class, name, refinements, func_id)</code>, plus the visibility the call
-depended on. <code>Store::salvage_method_unit</code> /
+depended on and the class of <code>self</code> of the frame the site is in (<code>caller</code>):
+a protected method is that frame’s to call or not, by the class its entry
+belongs to (<code>Store::visibility_from</code>; <code>protected :name</code> in a subclass moves
+it without moving <code>func_id</code> or the visibility). <code>Store::salvage_method_unit</code> /
 <code>salvage_loop_unit</code> (<code>globals/store/class.rs</code>) re-ask each question with
 <code>check_method_for_name</code> and compare the answer:</p>
 <ul>
