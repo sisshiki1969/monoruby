@@ -942,6 +942,12 @@ struct FuncExt {
     /// carrying the ruby2_keywords flag, so a later `*rest` splat can
     /// turn them back into keywords.
     ruby2_keywords: bool,
+    /// A function this platform does not have (CRuby's
+    /// `rb_f_notimplement`, `VM_METHOD_TYPE_NOTIMPLEMENTED`): the method
+    /// exists and raises NotImplementedError when called, but
+    /// `respond_to?` and `method_defined?` answer false for it, and it
+    /// reports no parameters.
+    not_implemented: bool,
     /// Where an `attr_reader` / `attr_writer` / `attr_accessor` call
     /// that defined this method was written.
     ///
@@ -1109,6 +1115,7 @@ impl FuncInfo {
                 params,
                 effect,
                 ruby2_keywords: false,
+                not_implemented: false,
                 def_site: None,
                 #[cfg(feature = "perf")]
                 wrapper: None,
@@ -1449,6 +1456,15 @@ impl FuncInfo {
         self.ext.ruby2_keywords = true;
     }
 
+    /// See `FuncExt::not_implemented`.
+    pub(crate) fn is_not_implemented(&self) -> bool {
+        self.ext.not_implemented
+    }
+
+    pub(crate) fn set_not_implemented(&mut self) {
+        self.ext.not_implemented = true;
+    }
+
     /// Where the `attr_*` call that defined this attribute method was
     /// written — see [`FuncExt::def_site`].
     pub(crate) fn def_site(&self) -> Option<&(SourceInfoRef, Loc)> {
@@ -1644,6 +1660,11 @@ impl FuncInfo {
             || self.meta().func_id() == SYMBOL_TO_PROC_BODY_FUNCID
         {
             return None;
+        }
+        // CRuby's `rb_method_entry_arity` answers 0 for a function the
+        // platform lacks, whatever it was declared with.
+        if self.is_not_implemented() {
+            return Some(Some(0));
         }
         let p = &self.ext.params;
         let fixed = self.opt_num() == 0

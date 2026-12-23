@@ -58,6 +58,9 @@ pub(crate) struct BuiltinDef<'a> {
     inline: Option<inline::InlineFuncInfo>,
     any_receiver: bool,
     serves: Option<&'a str>,
+    /// A function this platform does not have: see
+    /// [`BuiltinDef::not_implemented`].
+    not_implemented: bool,
 }
 
 ///
@@ -82,6 +85,7 @@ pub(crate) fn builtin(name: &str, address: BuiltinFn, arity: usize) -> BuiltinDe
         inline: None,
         any_receiver: false,
         serves: None,
+        not_implemented: false,
     }
 }
 
@@ -187,6 +191,15 @@ impl<'a> BuiltinDef<'a> {
         self
     }
 
+    /// A function this platform does not have (CRuby's
+    /// `rb_f_notimplement`). The body raises NotImplementedError;
+    /// `respond_to?` and `method_defined?` answer false for the method,
+    /// and its arity is 0 whatever the definition says.
+    pub(crate) fn not_implemented(mut self) -> Self {
+        self.not_implemented = true;
+        self
+    }
+
     pub(crate) fn basic_op(mut self) -> Self {
         self.kind = BuiltinKind::BasicOp;
         self
@@ -278,6 +291,7 @@ impl Globals {
             inline,
             any_receiver,
             serves,
+            not_implemented,
         } = def;
         let func_id = match kind {
             BuiltinKind::Plain | BuiltinKind::Variadic => self
@@ -302,6 +316,9 @@ impl Globals {
                 effect,
             ),
         };
+        if not_implemented {
+            self.store[func_id].set_not_implemented();
+        }
         match binding {
             BuiltinBinding::Method | BuiltinBinding::ClassMethod => {
                 let class_id = if binding == BuiltinBinding::ClassMethod {

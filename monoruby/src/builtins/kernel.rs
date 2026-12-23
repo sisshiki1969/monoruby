@@ -7720,9 +7720,14 @@ pub(crate) fn basic_obj_respond_to(
         .store
         .check_method_with_refinements(recv.class(), name, set)
     {
-        Some(entry) => {
-            entry.func_id().is_some() && (include_all || entry.visibility() == Visibility::Public)
-        }
+        Some(entry) => match entry.func_id() {
+            // A function the platform lacks: not responded to, and
+            // `respond_to_missing?` is not asked (CRuby's
+            // `rb_method_boundp` answers 2 for it under `BOUND_RESPONDS`).
+            Some(fid) if globals.store[fid].is_not_implemented() => return Ok(false),
+            Some(_) => include_all || entry.visibility() == Visibility::Public,
+            None => false,
+        },
         None => false,
     };
     if found {
@@ -7819,6 +7824,13 @@ fn respond_to_answer(
     let entry =
         store.lookup_method(class.id(), method_name, RefinementSetId::EMPTY, ctx.class_version());
     ctx.assume_resolution(class, method_name, entry.as_ref().and_then(|e| e.func_id()));
+    // A function the platform lacks answers false whatever
+    // `respond_to_missing?` would say (`basic_obj_respond_to`).
+    if let Some(fid) = entry.as_ref().and_then(|e| e.func_id())
+        && store[fid].is_not_implemented()
+    {
+        return Some(false);
+    }
     if let Some(entry) = entry
         && (include_all || entry.is_public())
     {

@@ -199,6 +199,9 @@ pub enum MrErrorKind {
 pub const MR_METHOD_PRIVATE: u32 = 1;
 /// Define on the singleton class (a class method).
 pub const MR_METHOD_SINGLETON: u32 = 2;
+/// A function this platform does not have (CRuby's `rb_f_notimplement`):
+/// `respond_to?` and `method_defined?` answer false for the method.
+pub const MR_METHOD_NOTIMPLEMENTED: u32 = 4;
 /// `define_class` flag: instances carry a native payload
 /// (`native_new` / `native_set` / `native_data`).
 pub const MR_CLASS_NATIVE: u32 = 1;

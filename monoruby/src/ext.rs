@@ -1859,6 +1859,11 @@ fn define_ext_method(
     } else {
         builtin(name, t, argc as usize)
     };
+    let def = if flags & MR_METHOD_NOTIMPLEMENTED != 0 {
+        def.not_implemented()
+    } else {
+        def
+    };
     let fid = match (singleton, private) {
         (false, false) => globals.define_builtin(class_id, def),
         (false, true) => globals.define_builtin(class_id, def.private()),
@@ -2865,7 +2870,27 @@ unsafe extern "C" fn mr_obj_respond_to(
             } else {
                 vm.ruby_level_refinements(globals)
             };
-            crate::builtins::basic_obj_respond_to(vm, globals, recv, name, include_all, set)
+            // The probe asks whether a call will find a method, and a
+            // function the platform lacks is one it finds (and that then
+            // raises NotImplementedError): CRuby's `rb_check_funcall`
+            // calls it, and `rb_funcallv_public` of a private one is a
+            // NoMethodError. `respond_to?` itself says no.
+            match globals
+                .store
+                .check_method_with_refinements(recv.class(), name, set)
+            {
+                Some(entry)
+                    if funcall
+                        && entry
+                            .func_id()
+                            .is_some_and(|fid| globals.store[fid].is_not_implemented()) =>
+                {
+                    Ok(include_all || entry.visibility() == Visibility::Public)
+                }
+                _ => {
+                    crate::builtins::basic_obj_respond_to(vm, globals, recv, name, include_all, set)
+                }
+            }
         }
     };
     match res {
