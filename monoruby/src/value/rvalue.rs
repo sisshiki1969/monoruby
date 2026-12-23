@@ -818,7 +818,7 @@ impl RValue {
         unsafe {
             match self.ty() {
                 ObjTy::CLASS | ObjTy::MODULE => store.debug_class_name(self.as_class_id()),
-                ObjTy::TIME => self.as_time().to_string(),
+                ObjTy::TIME => crate::builtins::time::time_inspect(store, self),
                 ObjTy::ARRAY => self.as_array().debug(store),
                 ObjTy::OBJECT => self.object_debug(store),
                 ObjTy::RANGE => self.as_range().debug(store),
@@ -3142,7 +3142,7 @@ impl RValue {
         unsafe { &mut self.kind.proc }
     }
 
-    pub(super) fn as_time(&self) -> &TimeInner {
+    pub(crate) fn as_time(&self) -> &TimeInner {
         unsafe { &self.kind.time }
     }
 
