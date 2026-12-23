@@ -1167,12 +1167,16 @@ impl Codegen {
             self.a64_gen_write_back_for_deopt(replay.write_back_all(), replay.base());
             total_delta += delta;
         }
+        // An error exit is no deopt and has no registered exit (see the
+        // x86 twin).
         #[cfg(any(feature = "deopt", feature = "profile"))]
-        self.a64_call_log_deoptimize(
-            pc,
-            #[cfg(feature = "deopt")]
-            exit_id,
-        );
+        if !error {
+            self.a64_call_log_deoptimize(
+                pc,
+                #[cfg(feature = "deopt")]
+                exit_id,
+            );
+        }
         if chain != 0 {
             self.a64_call_chain_deopt(chain);
         }
