@@ -6051,3 +6051,390 @@ fn xml_decorator_helpers() {
     assert!(Holds::of(enc("Shift_JIS"), E::UsAscii).is_none());
     assert!(Holds::of(enc("UTF8-DoCoMo"), E::UsAscii).is_none());
 }
+
+/// What a converter's error names is the hop of CRuby's path that gave
+/// up and the character as that hop read it; a carrier source into a
+/// stateful destination closes the stream once, at the end; and no
+/// path leads from an encoding to itself (#2901).
+#[test]
+fn converter_errors_name_the_hop_and_carrier_streams_stay_open() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            err = ->(&b) {
+              begin
+                r = b.call
+                r.is_a?(String) ? r.unpack1("H*") : r
+              rescue => e
+                [e.class.to_s, e.message]
+              end
+            }
+            whole = ->(s, d, t, **o) {
+              c = conv.new(s, d, **o)
+              begin
+                [(c.convert(t.dup.force_encoding(s)) + c.finish).unpack1("H*")]
+              rescue => e
+                [e.class.to_s, e.message, c.primitive_errinfo.map { |x| x.is_a?(String) ? x.unpack1("H*") : x }]
+              end
+            }
+            steps = ->(s, d, t, cap = nil, **o) {
+              c = conv.new(s, d, **o)
+              src = t.dup.force_encoding(s); dst = +""; rs = []
+              30.times {
+                r = c.primitive_convert(src, dst, nil, cap)
+                rs << r
+                break if r == :finished
+              }
+              [rs, dst.unpack1("H*")]
+            }
+            [
+              # search_convpath between an encoding and itself (#2901)
+              err.() { conv.search_convpath("UTF-8", "UTF-8") },
+              err.() { conv.search_convpath("EUC-JP", "EUC-JP", crlf_newline: true) },
+              # The hop and the character a converter's error names (#2901)
+              whole.("UTF-8", "SJIS-KDDI", "\u00e9"),
+              whole.("UTF-8", "SJIS-DoCoMo", "\u00e9"),
+              whole.("UTF-8", "stateless-ISO-2022-JP", "\u00e9"),
+              whole.("UTF8-KDDI", "ISO-2022-JP-KDDI", "\u00e9"),
+              whole.("UTF8-DoCoMo", "stateless-ISO-2022-JP", "\u2600"),
+              whole.("IBM037", "CP50220", "\x51"),
+              # No closing escape per chunk from a carrier source (#2901)
+              whole.("UTF8-KDDI", "ISO-2022-JP-KDDI", "\u3042"),
+              whole.("SJIS-KDDI", "CP50221", "\x82\xA0"),
+              whole.("SJIS-DoCoMo", "ISO-2022-JP-KDDI", "\xF8\x9F"),
+              ["UTF8-KDDI", "SJIS-KDDI"].map { |s|
+                c = conv.new(s, "ISO-2022-JP")
+                t = "\u3042".encode(s == "UTF8-KDDI" ? "UTF-8" : "Shift_JIS").b
+                [c.convert(t), c.convert("a"), c.convert(t), c.finish].map { |x| x.unpack1("H*") }
+              },
+              [1, 2, 3, 4, 5, 8].map { |cap| steps.("UTF8-KDDI", "ISO-2022-JP", "a\u3042\u3044b", cap) },
+              [1, 2, 3, 5].map { |cap| steps.("UTF-8", "ISO-2022-JP", "a\u3042\u3044b", cap) },
+            ]
+            "#,
+    );
+}
+
+/// A converter into a carrier encoding keeps what a `dst_bytesize` cap
+/// cut off, and one reading a carrier encoding consumes what it
+/// reports (so the usual loop ends) and honours `invalid: :replace`.
+#[test]
+fn converter_carrier_streams_read_on() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            steps = ->(s, d, t, cap = nil, **o) {
+              c = conv.new(s, d, **o)
+              src = t.dup.force_encoding(s); dst = +""; rs = []
+              30.times {
+                r = c.primitive_convert(src, dst, nil, cap)
+                rs << r
+                rs << c.primitive_errinfo.map { |x| x.is_a?(String) ? x.unpack1("H*") : x } unless %i[finished destination_buffer_full source_buffer_empty].include?(r)
+                break if r == :finished
+              }
+              [rs, dst.unpack1("H*"), src.unpack1("H*")]
+            }
+            [
+              # A converter into a carrier encoding under a cap keeps what the
+              # cap cut off.
+              [1, 2, 3, 4].map { |cap| steps.("UTF-8", "SJIS-KDDI", "a\u3042\u3044b", cap) },
+              [1, 2, 3].map { |cap| steps.("UTF-8", "UTF8-DoCoMo", "a\u3042\u2600b", cap) },
+              # One reading a carrier encoding reads on past what it reports.
+              steps.("UTF8-DoCoMo", "EUC-JP", "a\u00e9b\u{1F600}c"),
+              steps.("UTF8-DoCoMo", "EUC-JP", "a\xFFb\xE3\x81c"),
+              steps.("SJIS-KDDI", "EUC-JP", "a\x82b\xFDc"),
+              steps.("UTF8-KDDI", "Shift_JIS", "a\xE3\x81"),
+              steps.("UTF8-DoCoMo", "EUC-JP", "a\xFFb\xE3\x81c", invalid: :replace),
+              steps.("UTF8-SoftBank", "Shift_JIS", "\xFFa\xFF\xFE\u3042", invalid: :replace),
+              steps.("SJIS-DoCoMo", "UTF-8", "a\x82b\xFDc", invalid: :replace),
+              [1, 2, 3].map { |cap| steps.("UTF8-DoCoMo", "EUC-JP", "a\xFF\u3042\xFFb", cap, invalid: :replace) },
+              [2, 3, 4].map { |cap| steps.("UTF8-DoCoMo", "stateless-ISO-2022-JP", "a\u3042b", cap) },
+              [1, 2, 3].map { |cap| steps.("UTF8-KDDI", "EUC-JP", "a\u3042\u3044b", cap) },
+            ]
+            "#,
+    );
+}
+
+/// The bytes the Windows code pages leave undefined (#2912); a later
+/// hop's refusal of an earlier character before an earlier hop's of a
+/// later one, and the character a `fallback:` is asked about; a
+/// `replace:` given in another encoding (#2892).
+#[test]
+fn undefined_bytes_and_the_order_of_hops() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            err = ->(&b) {
+              begin
+                r = b.call
+                r.is_a?(String) ? r.unpack1("H*") : r
+              rescue => e
+                [e.class.to_s, e.message]
+              end
+            }
+            whole = ->(s, d, t, **o) {
+              c = conv.new(s, d, **o)
+              begin
+                [(c.convert(t.dup.force_encoding(s)) + c.finish).unpack1("H*")]
+              rescue => e
+                [e.class.to_s, e.message, c.primitive_errinfo.map { |x| x.is_a?(String) ? x.unpack1("H*") : x }]
+              end
+            }
+            holes = %w[Windows-1250 Windows-1251 Windows-1252 Windows-1253 Windows-1254 Windows-1255 Windows-1256 Windows-1257]
+            [
+              # Bytes the Windows code pages leave undefined (#2912)
+              holes.map { |e| (0x80..0xFF).reject { |b| b.chr.force_encoding(e).encode("UTF-8") rescue nil }.map { |b| "%02X" % b }.join },
+              err.() { "\x81".force_encoding("Windows-1252").encode("UTF-8") },
+              err.() { "a\x81b".force_encoding("Windows-1252").encode("UTF-8", undef: :replace) },
+              err.() { "a\x81b".force_encoding("Windows-1252").encode("EUC-JP") },
+              err.() { "a\x81b".force_encoding("Windows-1252").encode("ISO-2022-JP") },
+              err.() { "a\x81b".force_encoding("Windows-1252").encode("UTF-16LE", undef: :replace) },
+              err.() { "a\x81b".force_encoding("Windows-1252").encode("EUC-JP", xml: :text) },
+              whole.("Windows-1252", "UTF-8", "a\x81b"),
+              whole.("Windows-1250", "EUC-JP", "a\x81b"),
+              whole.("Windows-1252", "UTF-8", "a\x81b", undef: :replace),
+              # A later hop's refusal of an earlier character comes first (#2892)
+              err.() { "\xE9\x81".force_encoding("Windows-1252").encode("EUC-JP") },
+              err.() { "\xE9\x81".force_encoding("Windows-1252").encode("US-ASCII") },
+              err.() { "a\x80\x81".force_encoding("Windows-1252").encode("ISO-8859-1") },
+              err.() { "\xA1\xDB".force_encoding("TIS-620").encode("ISO-8859-1") },
+              err.() { "\xE9\x81".force_encoding("Windows-1252").encode("EUC-JP", xml: :text) },
+              err.() { "\xE9\x81".force_encoding("Windows-1252").encode("US-ASCII", fallback: { "\u00e9" => "e" }) },
+              err.() { "\xE9\x81".force_encoding("Windows-1252").encode("US-ASCII", fallback: ->(c) { nil }) },
+              whole.("Windows-1252", "EUC-JP", "\xE9\x81"),
+              whole.("Windows-1252", "US-ASCII", "a\xE9\x81"),
+              err.() { "\u00e9\u3042\u{1F600}".encode("stateless-ISO-2022-JP") },
+              err.() { "\uFF71\u{1F600}".encode("stateless-ISO-2022-JP") },
+              err.() { "\u00e9\u3042\u{1F600}".encode("UTF-16LE").encode("stateless-ISO-2022-JP") },
+              err.() { "\u3042\u{1F600}\u00e9".encode("stateless-ISO-2022-JP") },
+              # The fallback is asked about the character as the failing hop read it
+              err.() { seen = []; r = "\u00e9\u3042\u{1F600}".encode("ISO-2022-JP", fallback: ->(c) { seen << [c.unpack1("H*"), c.encoding.to_s]; "?" }); [r.unpack1("H*"), seen] },
+              err.() { seen = []; r = "\uFF71\u00e9".encode("stateless-ISO-2022-JP", fallback: ->(c) { seen << [c.unpack1("H*"), c.encoding.to_s]; "?" }); [r.unpack1("H*"), seen] },
+              err.() { seen = []; r = "a\u00e9".encode("ISO-8859-2", fallback: ->(c) { seen << [c.unpack1("H*"), c.encoding.to_s]; "?" }); [r.unpack1("H*"), seen] },
+              # A `replace:` given in another encoding is converted (#2892)
+              err.() { "a\u00e9".encode("US-ASCII", undef: :replace, replace: "!".encode("UTF-16LE")) },
+              err.() { "a\u00e9".encode("EUC-JP", undef: :replace, replace: "\u3042".encode("UTF-16BE")) },
+              err.() { "a\xFF".encode("UTF-16LE", invalid: :replace, replace: "?".encode("UTF-32LE")) },
+              err.() { "a\u00e9".encode("ISO-2022-JP", undef: :replace, replace: "\u3042".encode("ISO-2022-JP")) },
+            ]
+            "#,
+    );
+}
+
+/// SO, SI and ESC on their way into the ISO-2022-JP family, and out
+/// of stateless-ISO-2022-JP (#2892).
+#[test]
+fn iso_2022_jp_family_refuses_its_controls() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            err = ->(&b) {
+              begin
+                r = b.call
+                r.is_a?(String) ? r.unpack1("H*") : r
+              rescue => e
+                [e.class.to_s, e.message]
+              end
+            }
+            whole = ->(s, d, t, **o) {
+              c = conv.new(s, d, **o)
+              begin
+                [(c.convert(t.dup.force_encoding(s)) + c.finish).unpack1("H*")]
+              rescue => e
+                [e.class.to_s, e.message, c.primitive_errinfo.map { |x| x.is_a?(String) ? x.unpack1("H*") : x }]
+              end
+            }
+            steps = ->(s, d, t, cap = nil, **o) {
+              c = conv.new(s, d, **o)
+              src = t.dup.force_encoding(s); dst = +""; rs = []
+              30.times {
+                r = c.primitive_convert(src, dst, nil, cap)
+                rs << r
+                rs << c.primitive_errinfo.map { |x| x.is_a?(String) ? x.unpack1("H*") : x } unless %i[finished destination_buffer_full source_buffer_empty].include?(r)
+                break if r == :finished
+              }
+              [rs, dst.unpack1("H*"), src.unpack1("H*")]
+            }
+            dsts = %w[ISO-2022-JP CP50220 CP50221 ISO-2022-JP-KDDI stateless-ISO-2022-JP]
+            [
+            [
+              # SO, SI and ESC have no place in the ISO-2022-JP family (#2892)
+              dsts.map { |d|
+                ["a\eb", "a\x0Eb", "\u3042\x0F", "\e"].map { |t|
+                  [
+                    err.() { t.encode(d) },
+                    err.() { t.encode(d, undef: :replace) },
+                    err.() { t.encode(d, invalid: :replace, replace: "!") },
+                    err.() { t.encode(d, xml: :text) },
+                    err.() { t.encode(d, fallback: ->(c) { "<#{c.unpack1("H*")}>" }) },
+                    whole.("UTF-8", d, t),
+                    whole.("UTF-8", d, t, undef: :replace),
+                    steps.("UTF-8", d, t),
+                  ]
+                }
+              },
+              %w[EUC-JP Shift_JIS US-ASCII UTF-16LE Windows-31J CP51932 ISO-8859-1].map { |s|
+                %w[ISO-2022-JP CP50221 ISO-2022-JP-KDDI stateless-ISO-2022-JP].map { |d|
+                  next if s == d
+                  t = s =~ /ASCII|8859/ ? "c\eb" : "\u3042\eb"
+                  [err.() { t.encode(s).encode(d) }, whole.(s, d, t.encode(s).b), err.() { "a\eb".encode(s).encode(d) }]
+                }
+              },
+              err.() { "a\eb".encode("UTF-8").encode("EUC-JP") },
+              err.() { "\u3042\eb".encode("EUC-JP").encode("stateless-ISO-2022-JP", undef: :replace, replace: "\u3044".encode("EUC-JP")) },
+              err.() { "\u3042\e\uFF71\x0E\u00e9b\x0F".encode("stateless-ISO-2022-JP", undef: :replace) },
+              err.() { "\u3042\e\uFF71".encode("EUC-JP").encode("stateless-ISO-2022-JP", undef: :replace) },
+              steps.("EUC-JP", "stateless-ISO-2022-JP", "\u3042\e\uFF71b".encode("EUC-JP").b, undef: :replace),
+              [1, 2, 4].map { |cap| steps.("UTF-8", "ISO-2022-JP", "\u3042\eb", cap) },
+            ],
+            [
+              ["ISO-2022-JP", "CP50221", "EUC-JP", "UTF-8"].map { |d|
+                x = "a\eb".dup.force_encoding("stateless-ISO-2022-JP")
+                [(x.encode(d).unpack1("H*") rescue [$!.class.to_s, $!.message]), whole.("stateless-ISO-2022-JP", d, "a\eb")]
+              },
+            ]
+            ]
+            "#,
+    );
+}
+
+/// A high surrogate before a cut unit in UTF-16LE (#2912), and
+/// UTF-16 / UTF-32 to themselves with `invalid: :replace`, which is
+/// `scrub` (#2892).
+#[test]
+fn utf16_cut_surrogate_and_wide_scrub() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            err = ->(&b) {
+              begin
+                r = b.call
+                r.is_a?(String) ? r.unpack1("H*") : r
+              rescue => e
+                [e.class.to_s, e.message]
+              end
+            }
+            [
+              # A high surrogate and a cut unit, little-endian, are one character
+              # cut short (#2912)
+              ["\x00\xD8a", "a\x00\x00\xD8b", "\x00\xD8", "\x00\xD8a\x00", "\x00\xD8\x00\xD8a", "a\x00\x00\xDCb"].map { |x|
+                [
+                  err.() { x.dup.force_encoding("UTF-16LE").encode("UTF-8", invalid: :replace) },
+                  err.() { x.dup.force_encoding("UTF-16LE").encode("EUC-JP", invalid: :replace, replace: "?") },
+                  err.() { x.dup.force_encoding("UTF-16LE").scrub("?".encode("UTF-16LE")) },
+                  err.() { x.dup.force_encoding("UTF-16LE").encode("UTF-16LE", invalid: :replace) },
+                  err.() { x.dup.force_encoding("UTF-16LE").encode("UTF-8") },
+                  err.() { y = x.bytes.each_slice(2).flat_map { |a| a.size == 2 ? a.reverse : a }.pack("C*"); y.force_encoding("UTF-16BE").encode("UTF-8", invalid: :replace) },
+                  err.() { y = x.bytes.each_slice(2).flat_map { |a| a.size == 2 ? a.reverse : a }.pack("C*"); y.force_encoding("UTF-16BE").scrub("?".encode("UTF-16BE")) },
+                ]
+              },
+              # UTF-16 / UTF-32 to themselves with `invalid: :replace` is `scrub` (#2892)
+              %w[UTF-32LE UTF-32BE UTF-16LE UTF-16BE].map { |e|
+                ["\xC3\xA9\xFF\xE3\x81\x82", "a\x00\x00\x00\x00\xD8\x00\x00b", "a\x00\x00\xD8b", "\xFE\xFF\x00a\xD8\x00\x00", "a\x00b\x00"].map { |x|
+                  [
+                    err.() { x.dup.force_encoding(e).encode(e, invalid: :replace) },
+                    err.() { x.dup.force_encoding(e).encode(e, invalid: :replace, replace: "?".encode(e)) },
+                    err.() { y = x.dup.force_encoding(e); y.valid_encoding? ? :valid : y.encode(e, invalid: :replace, replace: "?") },
+                    err.() { x.dup.force_encoding(e).encode(e, undef: :replace) },
+                    err.() { x.dup.force_encoding(e).scrub },
+                  ]
+                }
+              },
+            ]
+            "#,
+    );
+}
+
+/// `Encoding::Converter#insert_output` (#2912), and the closing escape
+/// of an ISO-2022-JP stream written a byte at a time.
+#[test]
+fn converter_insert_output() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            err = ->(&b) {
+              begin
+                r = b.call
+                r.is_a?(String) ? r.unpack1("H*") : r
+              rescue => e
+                [e.class.to_s, e.message]
+              end
+            }
+            [
+              # Encoding::Converter#insert_output (#2912)
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); [c.insert_output("<x>"), c.convert("a")] },
+              err.() { c = conv.new("UTF-8", "ISO-2022-JP"); r = c.convert("\u3042"); c.insert_output("?"); r + c.convert("\u3044") + c.finish },
+              err.() { c = conv.new("UTF-8", "UTF-16LE"); c.insert_output("\u3042"); c.convert("a") },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); c.insert_output("\u3042") },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); d = +""; r = c.primitive_convert("a\u3042b", d); c.insert_output("?"); r2 = c.primitive_convert("", d); [r, r2, d] },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); c.insert_output(1) },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); c.insert_output(nil) },
+              err.() { o = Object.new; def o.to_str = "!"; c = conv.new("UTF-8", "ISO-8859-1"); c.insert_output(o); c.finish },
+              err.() { c = conv.new("UTF-8", "ISO-2022-JP"); c.insert_output("\u3042"); c.convert("a") + c.finish },
+              err.() { c = conv.new("UTF-8", "ISO-2022-JP"); c.insert_output("\u3042"); c.finish },
+              err.() { c = conv.new("UTF-8", "ISO-2022-JP"); c.insert_output("\u3042".encode("EUC-JP")); c.convert("\u3044") + c.finish },
+              err.() { c = conv.new("UTF-8", "ISO-2022-JP"); c.insert_output("\u00e9") },
+              err.() { c = conv.new("UTF-8", "CP50221"); r = c.convert("\uFF71"); c.insert_output("?"); r + c.convert("\u3044") + c.finish },
+              err.() { c = conv.new("UTF-8", "UTF-16"); c.insert_output("a"); c.convert("b") + c.finish },
+              err.() { c = conv.new("UTF-8", "EUC-JP"); c.insert_output("\u3042".encode("Shift_JIS")); c.insert_output("b"); c.finish },
+              err.() { c = conv.new("UTF-8", "EUC-JP"); o = +""; c.insert_output("abc"); r = c.primitive_convert("d", o, nil, 2); [r, o, c.finish] },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); o = +""; r = c.primitive_convert("a\u3042b", o); c.insert_output("\u00e9"); r2 = c.primitive_convert("b", o); [r, r2, o.unpack1("H*")] },
+              err.() { c = conv.new("UTF-8", "ISO-2022-JP"); o = +""; r = c.primitive_convert("\u3042\u00e9\u3044", o); c.insert_output("?"); r2 = c.primitive_convert("\u3044", o); [r, r2, o.unpack1("H*")] },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); c.insert_output("\xE9".dup.force_encoding("ISO-8859-1")); c.convert("a") },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); c.insert_output("a".encode("UTF-16LE")); c.convert("b") },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); c.insert_output("a".b); c.convert("b") },
+              err.() { c = conv.new("UTF-8", "stateless-ISO-2022-JP"); c.insert_output("\u3042"); c.convert("a") },
+              err.() { c = conv.new("EUC-JP", "UTF-8"); c.insert_output("\u3042"); c.convert("a") },
+              err.() { c = conv.new("UTF-8", "ISO-8859-1"); c.insert_output("x"); begin; c.convert("\u3042"); rescue => e; end; c.insert_output("y"); c.finish },
+              # The closing escape of an ISO-2022-JP stream, written a byte at a time
+              [1, 2, 3].map { |cap|
+                c = conv.new("EUC-JP", "ISO-2022-JP"); src = "\u3042".encode("EUC-JP").b; dst = +""; rs = []
+                20.times { r = c.primitive_convert(src, dst, nil, cap); rs << r; break if r == :finished }
+                [rs, dst.unpack1("H*")]
+              },
+            ]
+            "#,
+    );
+}
+
+/// `fallback:` into CP50220 / CP50221: the bytes their encoder refuses
+/// are asked about as characters of CP51932, in the order of the text
+/// with the characters an earlier hop refused, and so is such a byte
+/// in an answer (#2892).
+#[test]
+fn fallback_for_the_controls_cp5022x_refuses() {
+    run_test_once(
+        r#"
+            err = ->(&b) { b.call rescue [$!.class.to_s, $!.message] }
+            [
+              %w[CP50220 CP50221 ISO-2022-JP].map { |d|
+                ["\u{1F600}\e\u{1F601}\x0F", "\e\e", "a\eb", "\u3042\x0E\uFF71"].map { |t|
+                  %w[UTF-8 UTF-16LE CP51932 EUC-JP].map { |s|
+                    asked = []
+                    x = (t.encode(s) rescue next)
+                    fb = ->(c) { asked << [c.unpack1("H*"), c.encoding.to_s]; "x\ny" }
+                    [{}, { crlf_newline: true }].map { |o|
+                      asked.clear
+                      [err.() { x.encode(d, fallback: fb, **o).unpack1("H*") }, asked.dup]
+                    }
+                  }
+                }
+              },
+              # An answer the encoder refuses in turn. (One byte, with
+              # nothing behind it: CRuby writes the next answer behind
+              # what its encoder had read ahead, text or answer.)
+              ["\e", "a\e", "\u3042\x0F"].map { |t|
+                asked = []
+                fb = ->(c) { asked << c.unpack1("H*"); asked.size > 6 ? "z" : (c == "\e" ? "\x0E" : "\x0F") }
+                [err.() { t.encode("CP50221", fallback: fb).unpack1("H*") }, asked]
+              },
+              "a\eb".encode("CP50221", fallback: { "\e".encode("CP51932") => "E" }).unpack1("H*"),
+              err.() { "a\eb".encode("CP50221", fallback: {}) },
+              err.() { "\u3042\eb".encode("EUC-JP").encode("CP50221", fallback: ->(c) { nil }) },
+              err.() { "a\eb".encode("CP50221", fallback: ->(c) { 1 }) },
+              err.() { "a\eb".encode("CP50221", fallback: ->(c) { "\u{1F600}" }) },
+              err.() { "a\eb".dup.force_encoding("CP51932").encode("CP50221", fallback: ->(c) { "\uFF71" }).unpack1("H*") },
+              err.() { "a\eb\xA4".dup.force_encoding("CP51932").encode("CP50221", fallback: ->(c) { "q" }) },
+            ]
+            "#,
+    );
+}

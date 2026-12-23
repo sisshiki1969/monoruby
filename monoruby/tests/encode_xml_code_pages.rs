@@ -81,6 +81,15 @@ fn xml_is_a_decorator_on_the_conversion() {
         res << t.() { r = big.encode("Shift_JIS", xml: :text, crlf_newline: true); [r.bytesize, r.b[0, 60], r.bytes.sum] }
         res << t.() { r = big.encode("Shift_JIS").encode("US-ASCII", xml: :attr); [r.bytesize, r.b[0, 60], r.bytes.sum] }
         res << log
+        # A control the destination's encoder refuses is a character like
+        # any other: a reference, or the fallback's (#2892).
+        %w[CP50221 ISO-2022-JP].each do |d|
+          res << t.() { "a\e<b\u3042".encode(d, xml: :text) }
+          res << t.() { "a\e<b\u3042".encode(d, xml: :attr, crlf_newline: true) }
+          res << t.() { "a\x0e<\nb".encode(d, xml: :text, crlf_newline: true, fallback: ->(c) { "<#{c.unpack1('H*')}>" }) }
+          res << t.() { "a\e<b".encode("Shift_JIS").encode(d, xml: :text) }
+        end
+        res << t.() { "a\e<b".encode("ISO-2022-JP-KDDI", xml: :text) }
         res
         "##,
     );

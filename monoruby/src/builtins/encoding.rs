@@ -781,6 +781,10 @@ pub(super) fn init_encoding(globals: &mut Globals) {
         builtin_sig("convert", CONVERTER_CONVERT_SIG),
     );
     globals.define_builtin_func(converter.id(), "finish", converter_finish, 0);
+    globals.define_builtin(
+        converter.id(),
+        builtin_sig("insert_output", CONVERTER_INSERT_OUTPUT_SIG),
+    );
     globals.define_builtin_func(converter.id(), "inspect", converter_inspect, 0);
     // Streaming-API stubs. monoruby's transcoder is single-shot
     // (`convert` runs the whole input at once and either succeeds
@@ -1334,7 +1338,9 @@ pub(super) fn encode(
     // to the receiver's own encoding — the options still apply, so this
     // is not a no-op: `"a\n".encode(crlf_newline: true)` converts.
     let dst_enc = dst_enc_opt.unwrap_or(self_enc);
-    if keys.is_none() && converts_nothing(self_val, self_enc, src_enc, dst_enc) {
+    if (keys.is_none() || seven_bit_with_no_decorator(self_val, src_enc, dst_enc, ecflags))
+        && converts_nothing(self_val, self_enc, src_enc, dst_enc)
+    {
         let mut copy = crate::value::rvalue::string_copy_inner(self_val);
         copy.retag_under(dst_enc);
         return Ok(of_receivers_class(
@@ -1461,6 +1467,25 @@ fn converts_nothing(
     }
 }
 
+/// Whether options that ask for no decorator leave [`converts_nothing`]
+/// its say: between two different ASCII-compatible encodings a 7-bit
+/// receiver is handed back whatever `invalid:` / `undef:` / `replace:`
+/// / `fallback:` say, since `str_transcode0` opens no converter for it.
+/// (It shows where a converter would have refused something 7-bit:
+/// ESC on its way into stateless-ISO-2022-JP, #2892.) An encoding and
+/// itself is another matter: `invalid: :replace` scrubs there.
+#[inline]
+fn seven_bit_with_no_decorator(
+    self_val: Value,
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+    ecflags: i64,
+) -> bool {
+    ecflags & ECONV_DECORATORS == 0
+        && src_enc != dst_enc
+        && self_val.as_rstring_inner().as_bytes().is_ascii()
+}
+
 /// `String#encode`'s answer is of the receiver's class, whether or not
 /// anything was converted (`encoded_dup`: `rb_str_dup(str)`, or the
 /// converted String given `rb_obj_class(str)`) — unlike most String
@@ -1514,7 +1539,9 @@ pub(super) fn encode_(
     let dst_enc = dst_enc_opt.unwrap_or(self_enc);
     // As in `encode`: bytes that are the same in both encodings stay
     // where they are, and are re-tagged when the encoding changes.
-    if keys.is_none() && converts_nothing(self_val, self_enc, src_enc, dst_enc) {
+    if (keys.is_none() || seven_bit_with_no_decorator(self_val, src_enc, dst_enc, ecflags))
+        && converts_nothing(self_val, self_enc, src_enc, dst_enc)
+    {
         if dst_enc != self_enc {
             self_val.as_rstring_inner_mut().retag_under(dst_enc);
         }
@@ -1572,8 +1599,10 @@ fn replacement_text_bytes(
     enc: crate::value::Encoding,
     store: &Store,
 ) -> Option<String> {
+    // (7-bit bytes are the text only where the encoding reads them
+    // as ASCII: `"!"` in UTF-16LE is two of them, #2892.)
     if let Ok(s) = std::str::from_utf8(bytes)
-        && (bytes.is_ascii() || enc.is_utf8_compatible())
+        && ((bytes.is_ascii() && enc.is_ascii_compatible()) || enc.is_utf8_compatible())
     {
         return Some(s.to_string());
     }
@@ -1985,6 +2014,13 @@ fn transcode_with_fallback(
         source,
         source_len,
         conversion: (src_enc, dst_enc),
+        piece_opts: &piece_opts,
+        // CP50220's and CP50221's encoders have no cell for the bytes
+        // that would read as their own escapes (`jis_refused_control`),
+        // so the hop behind the walk refuses characters too (#2892).
+        encoder_refuses_controls: work_dst != dst_enc
+            && transcode_bytes_with_opts(&[0x1b], work_dst, dst_enc, &piece_opts, &globals.store)
+                .is_err_and(|e| is_undefined_conversion_error(&globals.store, &e)),
     };
     if matches!(xml, Some(XmlMode::Attr)) {
         // CRuby's quote decorator writes the opening quote with the
@@ -2030,7 +2066,7 @@ fn transcode_with_fallback(
     {
         // Nothing (more) to insert: the text converts as it does
         // without the option.
-        w.run.extend(b);
+        w.converted(vm, globals, &b)?;
         pos = bytes.len();
     }
     while cur != work_dst && pos < bytes.len() {
@@ -2041,7 +2077,7 @@ fn transcode_with_fallback(
         let end = cuts[cuts.len() - 1];
         let mut bad = match piece(end, &globals.store) {
             Ok(b) => {
-                w.run.extend(b);
+                w.converted(vm, globals, &b)?;
                 pos = end;
                 span = (span * 2).min(1 << 16);
                 continue;
@@ -2065,7 +2101,7 @@ fn transcode_with_fallback(
                 }
             }
         }
-        w.run.extend(converted);
+        w.converted(vm, globals, &converted)?;
         let start = if good == 0 { pos } else { cuts[good - 1] };
         let stop = cuts[fails];
         pos = stop;
@@ -2130,7 +2166,7 @@ fn transcode_with_fallback(
             let one = &became[at..next];
             at = next;
             match transcode_bytes_with_opts(one, ch_enc, work_dst, &piece_opts, &globals.store) {
-                Ok(b) => w.run.extend(b),
+                Ok(b) => w.converted(vm, globals, &b)?,
                 Err(e) if is_undefined_conversion_error(&globals.store, &e) => {
                     let (ch, ch_enc) =
                         error_char_of(e.message()).unwrap_or_else(|| (one.to_vec(), ch_enc));
@@ -2142,7 +2178,7 @@ fn transcode_with_fallback(
     }
     if cur == work_dst {
         // Nothing to cut: the only hop left is the encoder's.
-        w.run.extend_from_slice(&bytes[pos..]);
+        w.converted(vm, globals, &bytes[pos..])?;
     }
     w.decorate();
     let mut out = w.out;
@@ -2174,6 +2210,11 @@ struct Insertions<'a> {
     source_len: usize,
     /// The conversion asked for, which an error is worded for.
     conversion: (crate::value::Encoding, crate::value::Encoding),
+    /// The options a piece converts with.
+    piece_opts: &'a TranscodeOpts,
+    /// Whether the encoder from `work_dst` to the destination refuses
+    /// bytes of its own.
+    encoder_refuses_controls: bool,
 }
 
 impl Insertions<'_> {
@@ -2207,20 +2248,92 @@ impl Insertions<'_> {
         self.out.extend_from_slice(text);
     }
 
+    /// Text the conversion wrote, in `work_dst`. A byte in it the
+    /// encoder refuses is settled where it stands, as the character of
+    /// `work_dst` it is: CRuby's last transcoder is that encoder, and
+    /// it stops there.
+    fn converted(&mut self, vm: &mut Executor, globals: &mut Globals, text: &[u8]) -> Result<()> {
+        let mut rest = text;
+        while self.encoder_refuses_controls
+            && let Some(at) = jis_refused_control(rest)
+        {
+            let Some(refusal) = self.encoder_refusal(rest[at], &globals.store) else {
+                self.run.extend_from_slice(&rest[..=at]);
+                rest = &rest[at + 1..];
+                continue;
+            };
+            self.run.extend_from_slice(&rest[..at]);
+            self.refused(vm, globals, refusal, &rest[at..=at], self.work_dst)?;
+            rest = &rest[at + 1..];
+        }
+        self.run.extend_from_slice(rest);
+        Ok(())
+    }
+
+    /// The error of the encoder for `byte` of `work_dst`, if it
+    /// refuses the byte.
+    fn encoder_refusal(&self, byte: u8, store: &Store) -> Option<MonorubyErr> {
+        transcode_bytes_with_opts(
+            &[byte],
+            self.work_dst,
+            self.conversion.1,
+            self.piece_opts,
+            store,
+        )
+        .err()
+        .filter(|e| is_undefined_conversion_error(store, e))
+    }
+
     /// Settles the character `ch` (in `ch_enc`) that a hop refused
-    /// with the error `bad`, the error of a piece: its numeric
-    /// reference under `xml:` when it has one, else the fallback's
-    /// answer, else the error, worded for the whole conversion.
+    /// with the error `bad`, the error of a piece, and writes what
+    /// stands for it behind the decorators. The encoder reads that
+    /// like the rest of the text, so a byte in it that the encoder
+    /// refuses is settled in turn — for as long as the fallback
+    /// answers with one, as on CRuby.
     fn refused(
         &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        bad: MonorubyErr,
+        ch: &[u8],
+        ch_enc: crate::value::Encoding,
+    ) -> Result<()> {
+        let mut answer = self.settle(vm, globals, bad, ch, ch_enc)?;
+        self.decorate();
+        let mut from = 0;
+        while self.encoder_refuses_controls
+            && let Some(at) = jis_refused_control(&answer[from..]).map(|at| from + at)
+        {
+            match self.encoder_refusal(answer[at], &globals.store) {
+                None => from = at + 1,
+                Some(refusal) => {
+                    let again =
+                        self.settle(vm, globals, refusal, &answer[at..=at], self.work_dst)?;
+                    answer.splice(at..=at, again);
+                    from = at;
+                }
+            }
+        }
+        self.out.extend(answer);
+        Ok(())
+    }
+
+    /// What stands for the refused character `ch` (in `ch_enc`), in
+    /// `work_dst`: its numeric reference under `xml:` when it has one,
+    /// else the fallback's answer, else the error `bad`, worded for
+    /// the whole conversion.
+    fn settle(
+        &self,
         vm: &mut Executor,
         globals: &mut Globals,
         mut bad: MonorubyErr,
         ch: &[u8],
         ch_enc: crate::value::Encoding,
-    ) -> Result<()> {
-        if self.xml.is_some() && self.hex_charrefs(ch, ch_enc, &globals.store) {
-            return Ok(());
+    ) -> Result<Vec<u8>> {
+        if self.xml.is_some()
+            && let Some(refs) = hex_charrefs(ch, ch_enc, &globals.store)
+        {
+            return Ok(refs);
         }
         let (src_enc, dst_enc) = self.conversion;
         if let Some(msg) = name_whole_chain(bad.message(), src_enc, dst_enc) {
@@ -2262,53 +2375,40 @@ impl Insertions<'_> {
             // `rb_econv_insert_output` converts only between two
             // encodings: bytes already in the one it writes go in as
             // they are.
-            self.insert(inner.as_bytes());
-        } else {
-            let converted = transcode_bytes_with_opts(
-                inner.as_bytes(),
-                inner.encoding(),
-                self.work_dst,
-                &TranscodeOpts::default(),
-                &globals.store,
-            )
-            .map_err(|_| MonorubyErr::argumenterr("too big fallback string"))?;
-            self.insert(&converted);
+            return Ok(inner.as_bytes().to_vec());
         }
-        Ok(())
+        transcode_bytes_with_opts(
+            inner.as_bytes(),
+            inner.encoding(),
+            self.work_dst,
+            &TranscodeOpts::default(),
+            &globals.store,
+        )
+        .map_err(|_| MonorubyErr::argumenterr("too big fallback string"))
     }
 }
 
-impl Insertions<'_> {
-    /// Inserts the numeric character references of a refused
-    /// character under `xml:`: `ch`, in the encoding `enc` the hop
-    /// that refused it read it in, as `&#xHEX;` per code point.
-    /// `false`, with nothing written, when the character has no
-    /// Unicode meaning (a cell without a character, a carrier's emoji
-    /// outside Unicode): CRuby's `output_hex_charref` fails to convert
-    /// it to UTF-32BE then, and the undefined conversion stands.
-    fn hex_charrefs(&mut self, ch: &[u8], enc: crate::value::Encoding, store: &Store) -> bool {
-        let utf8 = crate::value::Encoding::UTF8;
-        let converted;
-        let text = if enc == utf8 {
-            std::str::from_utf8(ch)
-        } else {
-            match transcode_bytes_with_opts(ch, enc, utf8, &TranscodeOpts::DEFAULT, store) {
-                Ok(b) => {
-                    converted = b;
-                    std::str::from_utf8(&converted)
-                }
-                Err(_) => return false,
-            }
-        };
-        let Ok(text) = text else {
-            return false;
-        };
-        self.decorate();
-        for c in text.chars() {
-            push_hex_charref(&mut self.out, c);
-        }
-        true
+/// The numeric character references of a character refused under
+/// `xml:`: `ch`, in the encoding `enc` the hop that refused it read it
+/// in, as `&#xHEX;` per code point. `None` when the character has no
+/// Unicode meaning (a cell without a character, a carrier's emoji
+/// outside Unicode): CRuby's `output_hex_charref` fails to convert it
+/// to UTF-32BE then, and the undefined conversion stands.
+fn hex_charrefs(ch: &[u8], enc: crate::value::Encoding, store: &Store) -> Option<Vec<u8>> {
+    let utf8 = crate::value::Encoding::UTF8;
+    let converted;
+    let text = if enc == utf8 {
+        std::str::from_utf8(ch).ok()?
+    } else {
+        converted =
+            transcode_bytes_with_opts(ch, enc, utf8, &TranscodeOpts::DEFAULT, store).ok()?;
+        std::str::from_utf8(&converted).ok()?
+    };
+    let mut refs = Vec::with_capacity(10);
+    for c in text.chars() {
+        push_hex_charref(&mut refs, c);
     }
+    Some(refs)
 }
 
 /// `&#xHEX;` of `c`, in upper-case digits, behind `out`.
@@ -3735,7 +3835,40 @@ fn converter_convert(
     _: BytecodePtr,
     arg: Value,
 ) -> Result<Value> {
-    let mut conv = Converter::new(lfp.self_val());
+    let conv = Converter::new(lfp.self_val());
+    behind_inserted_output(conv, |conv| convert_chunk(vm, globals, conv, arg))
+}
+
+/// What `#convert` / `#finish` answer, behind the output
+/// `#insert_output` put in front of it: the two write everything they
+/// have, so what was inserted (or is still held from a capped
+/// `#primitive_convert`) goes out with them — and is gone with them
+/// when they raise, as the rest of what they had written is.
+fn behind_inserted_output(
+    mut conv: Converter,
+    body: impl FnOnce(Converter) -> Result<Value>,
+) -> Result<Value> {
+    let held = conv.pending_out().to_vec();
+    if held.is_empty() {
+        return body(conv);
+    }
+    conv.set_pending_out(vec![]);
+    let v = body(conv)?;
+    let inner = v.as_rstring_inner();
+    let mut bytes = held;
+    bytes.extend_from_slice(inner.as_bytes());
+    Ok(Value::string_from_inner(
+        crate::value::RStringInner::from_encoding_scanned(&bytes, inner.encoding()),
+    ))
+}
+
+/// `#convert`'s conversion of one chunk.
+fn convert_chunk(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut conv: Converter,
+    arg: Value,
+) -> Result<Value> {
     // The argument is converted before the converter's state is
     // looked at, as CRuby's `StringValue` is reached first: a
     // finished converter handed a non-String still answers the
@@ -3782,6 +3915,7 @@ fn converter_convert(
         conv.set_pending(input[input.len() - tail..].to_vec());
         let meta = ErrMeta::default();
         store_conversion_outcome(
+            &globals.store,
             &mut conv,
             StreamConvertResult::SourceBufferEmpty,
             &meta,
@@ -3858,6 +3992,7 @@ fn converter_convert(
             pending.extend_from_slice(&input[consumed..]);
             conv.set_pending(pending);
             store_conversion_outcome(
+                &globals.store,
                 &mut conv,
                 StreamConvertResult::SourceBufferEmpty,
                 &ErrMeta::default(),
@@ -3869,8 +4004,8 @@ fn converter_convert(
             // What the decoder was holding when it stopped is still
             // its: the next call reads it first (#1617).
             conv.set_pending(meta.hold_src.clone());
-            let msg =
-                store_conversion_outcome(&mut conv, result, &meta, src, dst).unwrap_or_default();
+            let msg = store_conversion_outcome(&globals.store, &mut conv, result, &meta, src, dst)
+                .unwrap_or_default();
             return Err(converter_last_error_raise(vm, globals, conv, result, msg));
         }
     }
@@ -3896,7 +4031,74 @@ fn converter_finish(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    let conv = Converter::new(lfp.self_val());
+    behind_inserted_output(conv, |conv| finish_stream(vm, globals, conv))
+}
+
+///
+/// ### Encoding::Converter#insert_output
+/// - insert_output(string) -> nil
+///
+/// Puts `string`, converted from its own encoding into the
+/// destination's, in front of what the converter writes next. A
+/// stateful destination writes it in the state the stream is in
+/// (ISO-2022-JP designates ASCII for a `"?"` after a kanji), which
+/// is what makes it the tool for writing a replacement of one's own
+/// after `:undefined_conversion` (#2912).
+///
+#[monoruby_builtin]
+fn converter_insert_output(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    string: Value,
+) -> Result<Value> {
     let mut conv = Converter::new(lfp.self_val());
+    let text = string.coerce_to_rstring(vm, globals)?;
+    let (bytes, enc) = (text.as_bytes().to_vec(), text.encoding());
+    let dst = conv.dst();
+    let dst_stream = dummy_wide_target(dst).unwrap_or(dst);
+    let plain = TranscodeOpts::default();
+    let converted = if let Some(w) = crate::value::transcode::jis_wrapper(dst_stream) {
+        // In the stream's state, which it leaves as the text left it.
+        let opts = TranscodeOpts {
+            iso_state: conv.iso_state(),
+            ..TranscodeOpts::default()
+        };
+        let (result, _, out, meta) =
+            stream_convert(&bytes, enc, dst_stream, None, true, &opts, &globals.store);
+        if !matches!(
+            result,
+            StreamConvertResult::Finished | StreamConvertResult::SourceBufferEmpty
+        ) {
+            // Refused: the conversion of the text alone words it,
+            // into the encoding the stateful writer reads.
+            transcode_bytes_with_opts(&bytes, enc, w.inner, &plain, &globals.store)?;
+            return Err(MonorubyErr::argumenterr("too big string"));
+        }
+        conv.set_iso_state(meta.iso_state_out);
+        out
+    } else if enc == dst_stream
+        || (bytes.is_ascii() && enc.is_ascii_compatible() && dst_stream.is_ascii_compatible())
+    {
+        bytes
+    } else {
+        transcode_bytes_with_opts(&bytes, enc, dst_stream, &plain, &globals.store)?
+    };
+    let mut held = conv.pending_out().to_vec();
+    // The BOM of a dummy destination comes first, whatever is written
+    // first.
+    if !converted.is_empty() {
+        held.extend_from_slice(&converter_take_dst_bom(&mut conv, dst));
+    }
+    held.extend_from_slice(&converted);
+    conv.set_pending_out(held);
+    Ok(Value::nil())
+}
+
+/// `#finish`'s end of the stream.
+fn finish_stream(vm: &mut Executor, globals: &mut Globals, mut conv: Converter) -> Result<Value> {
     conv.set_finished();
     let src_enc = conv.src();
     let dst = conv.dst();
@@ -3980,7 +4182,8 @@ fn converter_finish(
                 ),
             };
             let msg =
-                store_conversion_outcome(&mut conv, kind, &meta, src_enc, dst).unwrap_or_default();
+                store_conversion_outcome(&globals.store, &mut conv, kind, &meta, src_enc, dst)
+                    .unwrap_or_default();
             return Err(converter_last_error_raise(vm, globals, conv, kind, msg));
         }
     }
@@ -4010,6 +4213,7 @@ fn converter_finish(
     // answers `:finished` after it, not the error a previous call
     // reported and already consumed.
     store_conversion_outcome(
+        &globals.store,
         &mut conv,
         StreamConvertResult::Finished,
         &ErrMeta::default(),
@@ -4148,11 +4352,70 @@ fn conversion_error_message_as_named(
     }
 }
 
+/// An undefined conversion, as the conversion of that one character
+/// on its own reports it.
+///
+/// The streams find the character and a hop; which hop of CRuby's
+/// path gave up, how it spells the character (`U+00E9`, or the bytes
+/// of the encoding that hop reads) and the chain are the business of
+/// `String#encode`'s conversion, which words them for every pair
+/// (#2668). A converter's error is the same error (#2901), so the
+/// character is taken back to the source encoding and converted
+/// alone, and the message, the hop and the bytes are read off what
+/// that raises. `None` when it does not raise the same kind of error,
+/// which leaves the stream's own answer.
+fn undefined_as_the_conversion_words_it(
+    store: &Store,
+    stream: &ConverterError,
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+) -> Option<ConverterError> {
+    use crate::value::Encoding as E;
+    let plain = TranscodeOpts::default();
+    // The bytes are the character in the encoding the stream says the
+    // hop reads, or, where a stream names a hop of its own making, in
+    // the pivot.
+    let read_as = E::try_from_str(&stream.stage_src).ok()?;
+    let refusal = |read_as: E| {
+        let in_src = if read_as == src_enc || (read_as == E::UTF8 && src_enc.is_utf8_compatible()) {
+            stream.error_bytes.clone()
+        } else {
+            transcode_bytes_with_opts(&stream.error_bytes, read_as, src_enc, &plain, store).ok()?
+        };
+        transcode_bytes_with_opts(&in_src, src_enc, dst_enc, &plain, store)
+            .err()
+            .filter(|err| is_undefined_conversion_error(store, err))
+    };
+    let err = refusal(read_as).or_else(|| {
+        (read_as != E::UTF8 && std::str::from_utf8(&stream.error_bytes).is_ok())
+            .then(|| refusal(E::UTF8))
+            .flatten()
+    })?;
+    let message = err.message().to_string();
+    let (stage_src, stage_dst) = parse_enc_err_pair(&message)?;
+    let error_bytes = match unquote_error_bytes(&message) {
+        Some(bytes) => bytes,
+        None => {
+            let hex = message.strip_prefix("U+")?.split(' ').next()?;
+            let c = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+            c.to_string().into_bytes()
+        }
+    };
+    Some(ConverterError {
+        message,
+        stage_src,
+        stage_dst,
+        error_bytes,
+        readagain_bytes: vec![],
+    })
+}
+
 /// Record the outcome of a conversion step on the converter object:
 /// the `primitive_errinfo` tuple, the read-again buffer, and the
 /// structured last-error data. Returns the error message when the
 /// outcome was an error (for the raising callers).
 fn store_conversion_outcome(
+    store: &Store,
     recv: &mut ConverterInner,
     result: StreamConvertResult,
     meta: &ErrMeta,
@@ -4172,12 +4435,17 @@ fn store_conversion_outcome(
             .stage
             .clone()
             .unwrap_or_else(|| error_stage_names(src_enc, dst_enc, decode_stage));
-        ConverterError {
+        let stream = ConverterError {
             message: conversion_error_message(result, meta, src_enc, dst_enc),
             stage_src,
             stage_dst,
             error_bytes: meta.error_bytes.clone(),
             readagain_bytes: meta.readagain_bytes.clone(),
+        };
+        if matches!(result, StreamConvertResult::UndefinedConversion) {
+            undefined_as_the_conversion_words_it(store, &stream, src_enc, dst_enc).unwrap_or(stream)
+        } else {
+            stream
         }
     });
     let msg = error.as_ref().map(|e| e.message.clone());
@@ -4481,7 +4749,14 @@ fn converter_primitive_convert(
         let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_enc);
         dst_arg.replace_with_inner(new_dst);
         let result = StreamConvertResult::DestinationBufferFull;
-        store_conversion_outcome(&mut conv, result, &ErrMeta::default(), src_enc, dst_enc);
+        store_conversion_outcome(
+            &globals.store,
+            &mut conv,
+            result,
+            &ErrMeta::default(),
+            src_enc,
+            dst_enc,
+        );
         return Ok(Value::symbol_from_str(result.symbol_name()));
     }
     conv.set_pending_out(vec![]);
@@ -4493,7 +4768,7 @@ fn converter_primitive_convert(
         new_dst_bytes.extend_from_slice(&held_out);
         let new_dst = crate::value::RStringInner::from_encoding_scanned(&new_dst_bytes, dst_enc);
         dst_arg.replace_with_inner(new_dst);
-        store_conversion_outcome(&mut conv, result, &meta, src_enc, dst_enc);
+        store_conversion_outcome(&globals.store, &mut conv, result, &meta, src_enc, dst_enc);
         return Ok(Value::symbol_from_str(result.symbol_name()));
     }
     // Whatever it took is off this call's allowance.
@@ -4566,6 +4841,35 @@ fn converter_primitive_convert(
         conv.set_iso_state(meta.iso_state_out);
         converter_note_late_bom(&mut conv, src_enc, &src_bytes, src_consumed);
     }
+    // An ISO-2022-JP writer that closed the stream and could not fit
+    // all of it: what is held ends in its `ESC ( B`.
+    let closing = b"\x1b(B";
+    if deco.is_none()
+        && !partial_input
+        && matches!(result, StreamConvertResult::DestinationBufferFull)
+        && meta.iso_state_out.is_none()
+        && !meta.dst_full_out.is_empty()
+        && [out_bytes.as_slice(), meta.dst_full_out.as_slice()]
+            .concat()
+            .ends_with(closing)
+        && crate::value::transcode::jis_wrapper(dst_stream).is_some()
+    {
+        conv.set_close_held();
+    }
+    // The call that writes the last of it has nothing left to close:
+    // the writer's "one more call" for a destination filled to the
+    // byte is for a close it has not tried yet (#2901).
+    let result = if matches!(result, StreamConvertResult::DestinationBufferFull)
+        && wrote_held
+        && out_bytes.is_empty()
+        && meta.dst_full_out.is_empty()
+        && src_bytes.is_empty()
+        && conv.take_close_held()
+    {
+        StreamConvertResult::Finished
+    } else {
+        result
+    };
     // The BOM goes in front of the first output there is, and is
     // itself output: a cap too small to hold it writes what fits and
     // holds the rest for the next call, the way a character's bytes
@@ -4788,7 +5092,7 @@ fn converter_primitive_convert(
     dst_arg.replace_with_inner(new_dst);
 
     // Record errinfo / read-again / last-error state.
-    store_conversion_outcome(&mut conv, result, &meta, src_enc, dst_enc);
+    store_conversion_outcome(&globals.store, &mut conv, result, &meta, src_enc, dst_enc);
 
     Ok(Value::symbol_from_str(result.symbol_name()))
 }
@@ -5009,6 +5313,16 @@ fn converter_search_convpath(
         false,
         decorators,
     )?;
+    // No transcoder leads from an encoding to itself, with or without
+    // a decorator: the same refusal as `Converter.new`'s (#2901).
+    if src.name() == dst.name() {
+        return Err(converter_not_found_named(
+            &globals.store,
+            src.name(),
+            dst.name(),
+            decorators,
+        ));
+    }
     validate_converter_pair(src, dst, decorators, &globals.store)?;
     Ok(build_convpath(globals, src, dst, decorators))
 }
