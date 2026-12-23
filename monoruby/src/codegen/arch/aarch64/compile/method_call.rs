@@ -20,7 +20,7 @@ struct CacheEntry {
 struct Cache([CacheEntry; CACHE_SIZE]);
 
 extern "C" fn no_method_name(vm: &mut Executor) -> Option<Value> {
-    let err = MonorubyErr::argumenterr("no method name given.");
+    let err = MonorubyErr::argumenterr("no method name given");
     vm.set_error(err);
     None
 }
@@ -888,20 +888,11 @@ impl Codegen {
         self.emit_cont_frame_pc(call_site_pc, None);
         // resolve arg0 -> FuncId in x0
         if no_splat {
-            if pos_num < 1 {
-                let error = error.clone();
-                monoasm_arm64!(&mut self.jit,
-                    mov x0, x19;
-                    str x30, [sp, #-16]!;
-                    mov x9, (no_method_name as *const () as u64);
-                    blr x9;
-                    ldr x30, [sp], #16;
-                    b error;
-                );
-            } else {
-                self.a64_frame_load(11, lfp, conv(args) as u32); // x11 = arg0
-                self.object_send_inner(recv, callid, cache_addr, &missing, error);
-            }
+            // The generator (`builtins::object_send`) declines a site with
+            // no argument to take the name from.
+            assert!(pos_num >= 1);
+            self.a64_frame_load(11, lfp, conv(args) as u32); // x11 = arg0
+            self.object_send_inner(recv, callid, cache_addr, &missing, error);
         } else {
             self.object_send_splat_arg0(args, error);
             self.object_send_inner(recv, callid, cache_addr, &missing, error);

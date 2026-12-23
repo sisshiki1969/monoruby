@@ -6267,6 +6267,13 @@ pub fn object_send(
     if !callsite.is_simple() && no_splat {
         return false;
     }
+    // `o.send` with nothing to take the method name from can only raise.
+    // The builtin raises it; the inline path below reads the name from the
+    // first argument slot and counts the callee's arguments as
+    // `pos_num - 1` (#2821).
+    if no_splat && callsite.pos_num == 0 {
+        return false;
+    }
 
     state.write_back_recv_and_callargs(ir, callsite);
     let using_fpr = state.get_using_fpr(ir);
