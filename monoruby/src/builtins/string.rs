@@ -915,79 +915,27 @@ fn casecmp_p(
     let Some(rhs) = rhs.check_string_type(vm, globals)? else {
         return Ok(Value::nil());
     };
-    let (rhs_bytes, rhs_enc) = {
-        let inner = rhs.as_rstring_inner();
-        (inner.as_bytes().to_vec(), inner.encoding())
-    };
     let lhs_inner = lhs.as_rstring_inner();
-    let lhs_enc = lhs_inner.encoding();
+    let rhs_inner = rhs.as_rstring_inner();
     // A pair no encoding can hold is nil, by `rb_enc_compatible`'s
     // rule — so a UTF-16 or dummy receiver against a UTF-8 argument.
-    if lhs_inner
-        .compatible_encoding(&RStringInner::from_encoding(&rhs_bytes, rhs_enc))
-        .is_none()
-    {
+    if lhs_inner.compatible_encoding(rhs_inner).is_none() {
         return Ok(Value::nil());
     }
-    // Folding is case mapping wherever a character can span more than
-    // one byte, so a receiver broken in its own encoding is refused
-    // with `rb_str_casemap`'s wording — including EUC-JP and Shift_JIS,
-    // which take the byte comparison below but are not exempt from the
-    // check the way a `single_byte_optimizable` receiver is.
-    casemap_mustnot_broken(&globals.store, &lhs_inner)?;
-    // Unicode folding needs both sides decodable. A US-ASCII string
-    // that is broken is not — and CRuby does not ask it to be: it is
-    // `single_byte_optimizable`, so the byte comparison below is what
-    // runs, exactly as for BINARY.
-    let foldable = |enc: crate::value::Encoding, broken: bool| {
-        enc.is_utf8_compatible() && (matches!(enc, crate::value::Encoding::Utf8(_)) || !broken)
-    };
-    // CESU-8 folds as Unicode too, over the scalars its bytes spell
-    // (#1975). The other side of a compatible pair is CESU-8 as well,
-    // or ASCII.
-    let cesu = crate::value::Encoding::NamedByte(crate::value::CESU_8);
-    if lhs_enc == cesu || rhs_enc == cesu {
-        let text = |bytes: &[u8], enc| {
-            if enc == cesu {
-                crate::value::cesu8_to_utf8(bytes)
-            } else {
-                std::str::from_utf8(bytes).ok().map(str::to_string)
-            }
-        };
-        if let (Some(l), Some(r)) = (
-            text(lhs_inner.as_bytes(), lhs_enc),
-            text(&rhs_bytes, rhs_enc),
-        ) {
-            return Ok(Value::bool(
-                apply_case(&l, CaseOp::Downcase, CaseMode::Fold)
-                    == apply_case(&r, CaseOp::Downcase, CaseMode::Fold),
-            ));
-        }
-    }
-    if foldable(lhs_enc, !lhs_inner.is_valid_encoding())
-        && foldable(rhs_enc, std::str::from_utf8(&rhs_bytes).is_err())
-    {
-        // Case folding is case mapping, so a broken receiver gets
-        // `rb_str_casemap`'s wording rather than the encoding check's.
-        casemap_mustnot_broken(&globals.store, &lhs_inner)?;
-        // UTF-8 compatible: do Unicode case folding.
-        let lhs_str = lhs_inner.check_utf8()?;
-        let rhs_str = std::str::from_utf8(&rhs_bytes)
-            .map_err(|_| MonorubyErr::argumenterr("invalid byte sequence in UTF-8".to_string()))?;
-        // Full case folding, not lowercasing: `ß` and `ss` are the
-        // same string to `#casecmp?`, and only folding says so.
-        let lhs_folded = apply_case(lhs_str, CaseOp::Downcase, CaseMode::Fold);
-        let rhs_folded = apply_case(rhs_str, CaseOp::Downcase, CaseMode::Fold);
-        Ok(Value::bool(lhs_folded == rhs_folded))
-    } else {
-        // Binary: ASCII-only case-insensitive byte comparison.
-        let eq = lhs_inner.len() == rhs_bytes.len()
-            && lhs_inner
-                .iter()
-                .zip(rhs_bytes.iter())
-                .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase());
-        Ok(Value::bool(eq))
-    }
+    // `str_casecmp_p`: each side is folded on its own, in its own
+    // encoding (`rb_str_downcase` with `:fold`), and the two results
+    // are compared as `eql?` compares them. So the map is the
+    // encoding's — Unicode folding where the encoding is a Unicode
+    // one, the byte map of ISO-8859-1 and its like elsewhere — and an
+    // ASCII-only side meets the other whatever its own encoding is
+    // (`"ß".casecmp?("ss".b)`, #2788). Folding is case mapping, so a
+    // side broken in an encoding with multi-byte characters is refused
+    // with `rb_str_casemap`'s wording, the receiver first.
+    casemap_mustnot_broken(&globals.store, lhs_inner)?;
+    let lhs_folded = case_map(globals, lhs, CaseOp::Downcase, CaseMode::Fold)?;
+    casemap_mustnot_broken(&globals.store, rhs_inner)?;
+    let rhs_folded = case_map(globals, rhs, CaseOp::Downcase, CaseMode::Fold)?;
+    Ok(Value::bool(lhs_folded == rhs_folded))
 }
 
 ///
@@ -4681,36 +4629,29 @@ fn chomp_byte_end(bytes: &[u8], rs: &[u8], enc: Encoding) -> usize {
     // chomps to `"abc"`, not to a stray `\0\0\0`.
     let nl = ascii_char_bytes(enc, b'\n');
     let cr = ascii_char_bytes(enc, b'\r');
-    let ends_with =
-        |end: usize, pat: &[u8]| end >= pat.len() && &bytes[end - pat.len()..end] == pat;
+    // Where the last character before `end` starts, when it is `pat`
+    // (one of the two terminators, so one code unit). In UTF-16 /
+    // UTF-32 that is the last whole code unit: bytes left over behind
+    // it belong to it (`rb_enc_left_char_head`), so they go with a
+    // terminator and hide nothing in front of them.
+    let unit = enc.unit_width();
+    let last_is = |end: usize, pat: &[u8]| -> Option<usize> {
+        let head = end.checked_sub(unit)? / unit * unit;
+        (bytes[head..head + unit] == *pat).then_some(head)
+    };
     if rs.is_empty() {
-        // Paragraph mode: iteratively strip trailing `\r\n` / `\n`.
+        // Paragraph mode: every trailing `\n`, each with the `\r` in
+        // front of it.
         let mut end = bytes.len();
-        loop {
-            let prev = end;
-            while ends_with(end, &nl) && ends_with(end - nl.len(), &cr) {
-                end -= cr.len() + nl.len();
-            }
-            if ends_with(end, &nl) {
-                end -= nl.len();
-            }
-            if end == prev {
-                break;
-            }
+        while let Some(head) = last_is(end, &nl) {
+            end = last_is(head, &cr).unwrap_or(head);
         }
         end
     } else if rs == b"\n" {
         // Default: remove ONE trailing `\r\n` / `\n` / `\r`.
         let end = bytes.len();
-        if ends_with(end, &nl) && ends_with(end - nl.len(), &cr) {
-            end - nl.len() - cr.len()
-        } else if ends_with(end, &nl) {
-            end - nl.len()
-        } else if ends_with(end, &cr) {
-            end - cr.len()
-        } else {
-            end
-        }
+        let end = last_is(end, &nl).unwrap_or(end);
+        last_is(end, &cr).unwrap_or(end)
     } else {
         // Explicit separator: remove exactly one trailing occurrence
         // (`"abcabc".chomp("abc")` is `"abc"`, not `""`), and only when
@@ -4921,8 +4862,10 @@ fn chomp(
     let rs_bytes: &[u8] = if let Some(arg0) = &arg0 {
         if arg0.is_nil() {
             // `chomp(nil)` returns a copy of `self` per CRuby — never
-            // the same instance, even when there's nothing to strip.
-            return Ok(lfp.self_val().dup());
+            // the same instance, even when there's nothing to strip —
+            // and a String whatever the receiver's class is
+            // (`str_duplicate(rb_cString, str)`, #2789).
+            return Ok(string_whole(lfp.self_val()));
         }
         rs_owned = arg0.coerce_to_rstring(vm, globals)?;
         rs_owned.as_bytes()
@@ -4932,7 +4875,7 @@ fn chomp(
         {
             let v = globals.rs();
             if v.is_nil() {
-                return Ok(lfp.self_val().dup());
+                return Ok(string_whole(lfp.self_val()));
             }
             rs_owned = v.coerce_to_rstring(vm, globals)?;
             rs_owned.as_bytes()
@@ -4944,29 +4887,58 @@ fn chomp(
     // doesn't actually parse (e.g. `"\xa0\xa1\n".chomp`) can still
     // have their trailing newline stripped.
     let inner = self_.as_rstring_inner();
-    if !chomp_separator_chomps(globals, &inner, &rs_owned)? {
-        return Ok(self_.dup());
-    }
+    let Some(rs_bytes) = chomp_separator(globals, &inner, &rs_owned, rs_bytes)? else {
+        return Ok(string_whole(self_));
+    };
     let new_end = chomp_byte_end(inner.as_bytes(), rs_bytes, inner.encoding());
     // Zero-copy shared substring (CoW) for long enough results.
     Ok(string_substring(self_, 0, new_end))
 }
 
+/// All of the receiver as a new String — what `#chomp` answers when
+/// it removes nothing (`rb_str_subseq(str, 0, len)`) and `#tr` when it
+/// translates nothing: a String for an instance of a subclass too,
+/// with the receiver's bytes and encoding.
+fn string_whole(self_: Value) -> Value {
+    let len = self_.as_rstring_inner().len();
+    string_substring(self_, 0, len)
+}
+
 /// The separator tests `chompped_length` runs before it compares any
-/// bytes: past its `"\n"` shortcut (which looks at neither encoding)
-/// the two have to meet, and a separator broken in its own encoding
-/// chomps nothing at all — `"\x81A".chomp("A")` in Shift_JIS keeps its
-/// trail byte, and so does `"A\xA1".chomp("\xA1")` in US-ASCII (#1458).
-fn chomp_separator_chomps(
+/// bytes, answering the separator [`chomp_byte_end`] is to look for —
+/// `None` when nothing is chomped at all.
+///
+/// A separator that is the one character `"\n"` *in its own encoding*
+/// asks for the default chomp (`\n`, `\r\n` or `\r`, as characters
+/// of the receiver) and is not checked against the receiver's
+/// encoding: `"abc\r\n".chomp("\n".encode("UTF-16LE"))` is `"abc"`
+/// (#2789). Past that shortcut the two have to meet, and a separator
+/// broken in its own encoding chomps nothing — `"\x81A".chomp("A")` in
+/// Shift_JIS keeps its trail byte, and so does
+/// `"A\xA1".chomp("\xA1")` in US-ASCII (#1458).
+fn chomp_separator<'a>(
     globals: &mut Globals,
     inner: &RStringInner,
     rs: &RStringInner,
-) -> Result<bool> {
-    if rs.as_bytes() == b"\n" || rs.as_bytes().len() > inner.as_bytes().len() {
-        return Ok(true);
+    rs_bytes: &'a [u8],
+) -> Result<Option<&'a [u8]>> {
+    // A separator longer than the receiver is asked nothing.
+    if rs_bytes.len() > inner.as_bytes().len() {
+        return Ok(Some(rs_bytes));
+    }
+    let rs_enc = rs.encoding();
+    let width = rs_enc.unit_width();
+    let newline = if width == 1 {
+        rs_bytes == b"\n"
+    } else {
+        rs_bytes.len() == width
+            && crate::value::rvalue::unicode_unit_at(rs_bytes, 0, rs_enc) == Some(u32::from(b'\n'))
+    };
+    if newline {
+        return Ok(Some(b"\n"));
     }
     check_string_encoding_compat(inner, rs, globals)?;
-    Ok(rs.is_valid_encoding())
+    Ok(rs.is_valid_encoding().then_some(rs_bytes))
 }
 
 ///
@@ -5006,9 +4978,9 @@ fn chomp_(
 
     let self_ = lfp.self_val();
     let inner = self_.as_rstring_inner();
-    if !chomp_separator_chomps(globals, &inner, &rs_owned)? {
+    let Some(rs_bytes) = chomp_separator(globals, &inner, &rs_owned, rs_bytes)? else {
         return Ok(Value::nil());
-    }
+    };
     let self_len = inner.as_bytes().len();
     let new_end = chomp_byte_end(inner.as_bytes(), rs_bytes, inner.encoding());
     if new_end == self_len {
@@ -6677,7 +6649,13 @@ fn char_aligned_scan(inner: &RStringInner, needle: &RStringInner) -> Option<Vec<
     if !(crate::value::mbc_walker(enc).is_some() || wide)
         || !inner.is_valid_encoding()
         || !needle.is_valid_encoding()
-        || !(needle.encoding() == enc || (enc.is_ascii_compatible() && needle.is_ascii_only()))
+        // An empty pattern is compatible with any receiver
+        // (`rb_enc_compatible`), whatever its own encoding: it matches
+        // in front of every character of a UTF-16 receiver, not at
+        // every byte as the regexp built from it would (#2791).
+        || !(needle.encoding() == enc
+            || needle.as_bytes().is_empty()
+            || (enc.is_ascii_compatible() && needle.is_ascii_only()))
     {
         return None;
     }
@@ -10504,7 +10482,7 @@ pub(crate) fn str_to_i(
     } else {
         10
     };
-    let (s, sign) = strip_sign(s.trim_start());
+    let (s, sign) = strip_sign(skip_c_space(s));
     // A leading sign is permitted exactly once and must come before any
     // base prefix. `++2`, `+-2`, `0b-1`, etc. are invalid and CRuby
     // returns 0 for them.
@@ -10516,6 +10494,24 @@ pub(crate) fn str_to_i(
         return Ok(Value::integer(0));
     }
     Ok(parse_int_value(s, radix, sign))
+}
+
+/// CRuby's `ISSPACE`: space and `\t` … `\r`. These are the blanks a
+/// number in a String may be preceded by (and, for the strict
+/// conversions of `Kernel`, followed by) — not Unicode's `White_Space`,
+/// which is what `str::trim` strips: `"\u00A012".to_i` is 0 (#2787).
+pub(crate) fn is_c_space(c: char) -> bool {
+    matches!(c, ' ' | '\t'..='\r')
+}
+
+/// *s* without its leading [`is_c_space`] characters.
+pub(crate) fn skip_c_space(s: &str) -> &str {
+    s.trim_start_matches(is_c_space)
+}
+
+/// *s* without its leading and trailing [`is_c_space`] characters.
+pub(crate) fn trim_c_space(s: &str) -> &str {
+    s.trim_matches(is_c_space)
 }
 
 /// Strip a leading `+` or `-` sign. Returns the remaining string and
@@ -10578,7 +10574,7 @@ fn hex(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     // receivers from panicking (the replacement char stops the parse
     // exactly where CRuby's first non-digit byte would).
     let lossy = String::from_utf8_lossy(self_.as_rstring_inner().as_bytes());
-    let s = lossy.trim_start();
+    let s = skip_c_space(&lossy);
     // Handle optional sign before 0x/0X prefix
     let (s, negative) = if let Some(rest) = s.strip_prefix('-') {
         (rest, true)
@@ -10612,7 +10608,7 @@ fn oct(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     // See `hex`: lossy view so non-UTF-8 receivers parse their ASCII
     // prefix instead of panicking.
     let lossy = String::from_utf8_lossy(self_.as_rstring_inner().as_bytes());
-    let s = lossy.trim_start();
+    let s = skip_c_space(&lossy);
     // Handle optional sign before prefix
     let (s, negative) = if let Some(rest) = s.strip_prefix('-') {
         (rest, true)
@@ -10666,8 +10662,10 @@ fn parse_i64(s: &str, radix: u32) -> Option<(i64, bool)> {
     let mut i = 0i64;
     let mut sign = None;
     let mut allow_underscore = false;
-    let iter = s.chars().skip_while(|c| c.is_ascii_whitespace());
-    for c in iter {
+    // No blank is skipped here: *s* is what follows the sign and the
+    // base prefix, where only a digit continues the number —
+    // `"- 12".to_i` is 0 (#2787).
+    for c in s.chars() {
         if allow_underscore && c == '_' {
             allow_underscore = false;
             continue;
@@ -10704,8 +10702,10 @@ fn parse_bigint(s: &str, radix: u32) -> BigInt {
     let mut i = BigInt::zero();
     let mut sign = None;
     let mut allow_underscore = false;
-    let iter = s.chars().skip_while(|c| c.is_ascii_whitespace());
-    for c in iter {
+    // No blank is skipped here: *s* is what follows the sign and the
+    // base prefix, where only a digit continues the number —
+    // `"- 12".to_i` is 0 (#2787).
+    for c in s.chars() {
         if allow_underscore && c == '_' {
             allow_underscore = false;
             continue;
@@ -12492,16 +12492,28 @@ fn tr_body(
     check_tr_arg_encodings(globals, &inner, arg0, arg1)?;
     // The walk is what meets a broken receiver's invalid bytes, after
     // the sets are parsed: a bad set is reported first.
-    let broken = tr_refuses_receiver(inner, squeeze);
+    let broken = tr_refuses_receiver(inner, squeeze || tr_deletes(arg1, &converted));
     // The character walk goes first: the paths below read the sets
     // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
     // descending byte range and raises before anything has matched.
-    if let Some((enc, f, t)) = tr_sets_cp(globals, &inner, arg0, arg1)? {
+    if let Some((enc, src_enc, f, t)) = tr_sets_cp(globals, &inner, arg0, arg1)? {
         if broken {
             tr_parse_cp_sets(&f, &t)?;
             return Err(broken_receiver(inner));
         }
-        let (b, _) = tr_translate_cp(&inner, enc, &f, &t, squeeze)?;
+        let (b, changed) = tr_translate_cp(&inner, enc, &f, &t, squeeze)?;
+        // `tr_trans` runs on a copy of the receiver and gives it the
+        // negotiated encoding only once it has translated a character:
+        // with nothing in the set the copy is the receiver's bytes in
+        // the receiver's encoding — `"abc".b.tr("あ", "a")` is BINARY
+        // (#2790). One case is left as it was, with CRuby: `#tr_s`
+        // whose replacement alone moved the encoding. There `tr_trans`
+        // compares each kept character with the bytes *after* it
+        // (its `s` is already advanced), takes that for a change, and
+        // the result has the negotiated encoding all the same.
+        if !changed && !(squeeze && src_enc != enc) {
+            return Ok(string_whole(self_));
+        }
         return Ok(Value::string_from_inner(
             RStringInner::from_encoding_scanned(&b, enc),
         ));
@@ -12566,9 +12578,24 @@ fn tr_(
 }
 
 ///
+/// Whether the replacement of a `tr` is empty. `tr_trans` hands such a
+/// call to `rb_str_delete_bang`, whose walk decodes every character
+/// outside ASCII and so refuses any broken receiver, as a squeeze does
+/// (#2805): `"a\xE9".force_encoding("US-ASCII").tr("b", "")` raises.
+///
+#[inline(always)]
+fn tr_deletes(arg1: Value, converted: &Option<(String, String)>) -> bool {
+    match converted {
+        Some((_, to)) => to.is_empty(),
+        None => arg1.as_rstring_inner().as_bytes().is_empty(),
+    }
+}
+
+///
 /// Whether `tr` / `tr_s` refuse this receiver as broken in its own
 /// encoding ([`mustnot_broken`]): `#tr_s` squeezes, which CRuby refuses
-/// on any broken receiver; `#tr` walks characters only where the
+/// on any broken receiver, and so does a `#tr` that deletes
+/// ([`tr_deletes`]); any other `#tr` walks characters only where the
 /// encoding has them ([`mustnot_broken_multibyte`]).
 ///
 #[inline(always)]
@@ -12623,11 +12650,14 @@ fn tr_bang(
         return Ok(Value::nil());
     }
     check_tr_arg_encodings(globals, &self_.as_rstring_inner(), arg0, arg1)?;
-    let broken = tr_refuses_receiver(self_.as_rstring_inner(), squeeze);
+    let broken = tr_refuses_receiver(
+        self_.as_rstring_inner(),
+        squeeze || tr_deletes(arg1, &converted),
+    );
     // The character walk goes first: the paths below read the sets
     // through the surrogate view, where a Shift_JIS `"ひ-ん"` is a
     // descending byte range and raises before anything has matched.
-    if let Some((enc, f, t)) = tr_sets_cp(globals, &self_.as_rstring_inner(), arg0, arg1)? {
+    if let Some((enc, _, f, t)) = tr_sets_cp(globals, &self_.as_rstring_inner(), arg0, arg1)? {
         if broken {
             let parsed = tr_parse_cp_sets(&f, &t).map(|_| ());
             return Err(tr_bang_broken_receiver(vm, globals, self_, parsed));
@@ -12965,8 +12995,16 @@ fn tr_sets_cp(
     recv: &RStringInner,
     a: Value,
     b: Value,
-) -> Result<Option<(crate::value::Encoding, Vec<u32>, Vec<u32>)>> {
+) -> Result<
+    Option<(
+        crate::value::Encoding,
+        crate::value::Encoding,
+        Vec<u32>,
+        Vec<u32>,
+    )>,
+> {
     let mut enc = recv.encoding();
+    let mut src_enc = enc;
     // A broken US-ASCII receiver has no UTF-8 view; CRuby's
     // `single_byte_optimizable` walks its bytes instead, which is what
     // the codepoint path below does. (See `nonutf8_charsets`.)
@@ -12983,10 +13021,13 @@ fn tr_sets_cp(
     {
         return Ok(None);
     }
-    for v in [a, b] {
+    for (i, v) in [a, b].into_iter().enumerate() {
         let Some(s) = v.is_rstring_inner() else {
             return Ok(None);
         };
+        if i == 1 {
+            src_enc = enc;
+        }
         if !s.as_bytes().is_ascii() {
             let Some(merged) = recv.compatible_encoding(&s) else {
                 return Err(MonorubyErr::incompatible_encoding(
@@ -13014,7 +13055,7 @@ fn tr_sets_cp(
     }
     let to = sets.pop().unwrap();
     let from = sets.pop().unwrap();
-    Ok(Some((enc, from, to)))
+    Ok(Some((enc, src_enc, from, to)))
 }
 
 /// The two sets of [`tr_translate_cp`], parsed: every error a set can
