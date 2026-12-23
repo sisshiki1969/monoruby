@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-52286d75.js";
+            window.path_to_searchindex_js = "searchindex-9f7e8764.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -8753,7 +8753,8 @@ object with <code>take_ex_obj</code>, store it into <code>$!</code> and the hand
 slot, and <code>goto</code> the rescue clause.</li>
 <li><strong>ensure</strong> → <code>defer_unwind</code> (§6) and <code>goto</code> the ensure body.</li>
 <li><strong>neither</strong> → <code>return ErrorReturn::return_err()</code>, unwinding one frame; the
-caller re-enters <code>handle_error</code>.</li>
+caller re-enters <code>handle_error</code>. A frame that stopped inside a rescue
+clause puts <code>$!</code> back first (<code>leave_rescue_clauses</code>, §5).</li>
 </ul>
 </li>
 </ol>
@@ -8780,6 +8781,26 @@ control can leave a frame while it is <em>suspended inside a rescue clause</em> 
 saved into a bytecode slot, and <code>restore_errinfo_on_exit</code>
 (<code>jit_module.rs</code>) replays those saves (outermost wins) when such a frame is
 exited. <code>errinfo_restore_slots</code> enumerates the relevant slots.</p>
+<p>An exception that leaves the frame from there does the same
+(<code>Executor::leave_rescue_clauses</code>, the last step of <code>handle_error</code>’s ISeq
+arm). A <code>rescue</code> further up would overwrite <code>$!</code> anyway, but a builtin that
+takes the error and goes on does not (<code>Integer(obj, exception: false)</code> with a
+<code>to_int</code> that re-raises from a clause), and the stale <code>$!</code> then survived every
+later <code>rescue</code>, each of which puts back what it found (#2913). Two things
+follow from doing it there:</p>
+<ul>
+<li>The span is wider than the clauses. With <code>$!</code> set by the handler entry, a
+region is “handling” from its first clause to the re-raise that ends it: the
+clauses, the fall-through when none matched, and the exception path’s copy
+of the <code>ensure</code> body (all there is of an <code>ensure</code>-only region). That is
+<code>ExceptionMapEntry::handled_range</code>, which <code>errinfo_restore_slots</code> is keyed
+on; <code>rescue_range</code> stays the clauses alone, for <code>invalid_exit_dest</code>.</li>
+<li>The implicit cause is <code>$!</code> <em>at the raise</em>, and it is only read when the
+object is made, at the catch (§8). So the first clause an exception leaves
+notes <code>$!</code> in <code>MonorubyErr::handled_at_raise</code> before putting it back, and
+<code>chain_cause</code> reads that in place of <code>$!</code>. Until a clause is left, <code>$!</code> is
+still what it was at the raise.</li>
+</ul>
 <p>Only the generic unwind replays them, so a frame owing one cannot take the
 JIT’s specialized teardown — <code>ISeqInfo::nonlocal_exit_needs_vm_unwind</code> pairs
 that condition with <code>covering_ensure</code> as the two reasons a non-local exit has
@@ -9215,7 +9236,9 @@ kind-specific hidden ivars — <code>LoadError#path</code>, <code>SystemExit#sta
 <li><strong>Cause chaining</strong> (<code>chain_cause</code>, <code>executor/error.rs</code>): an explicit <code>cause:</code>
 keyword wins; otherwise CRuby’s <code>exc_setup_cause</code> — if a different exception
 is currently being handled (<code>$!</code>), record it as <code>/cause</code>. <code>cause: nil</code>
-suppresses the implicit chain.</li>
+suppresses the implicit chain. “Currently” is at the raise:
+<code>MonorubyErr::handled_at_raise</code> when the exception has left a rescue clause
+since (§5), else <code>$!</code> as it is.</li>
 </ul>
 <h3 id="cruby-contrast-3"><a class="header" href="#cruby-contrast-3">CRuby contrast</a></h3>
 <p>CRuby builds the exception object at <code>raise</code> (it <em>is</em> the raise). monoruby’s
@@ -9263,6 +9286,7 @@ prints only the origin (e.g. <code>SyntaxError</code>, which also gets a source 
 <tr><td>spliced-exit regression tests</td><td><code>../monoruby/tests/nonlocal_exit_ensure.rs</code>, <code>tests/nonlocal_exit_intermediate_ensure.rs</code>, <code>tests/nonlocal_exit_rescue.rs</code></td></tr>
 <tr><td><code>EnsureEnd</code> gate tests (§6.1)</td><td><code>../monoruby/tests/ensure_end_deferral_gate.rs</code></td></tr>
 <tr><td>region-entry <code>$!</code> tests (§6.2)</td><td><code>../monoruby/tests/errinfo_inline_load.rs</code></td></tr>
+<tr><td><code>$!</code> / cause after a clause is left by an exception (§5)</td><td><code>../monoruby/tests/errinfo_left_by_exception.rs</code></td></tr>
 </tbody>
 </table>
 </div>
