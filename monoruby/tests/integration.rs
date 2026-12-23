@@ -204,6 +204,7 @@ mod jit_send;
 mod json;
 mod kernel_warn;
 mod key_search_protocol;
+mod keyword_binding;
 mod kwargs_forward;
 mod kwargs_source_order;
 mod language_fixes;

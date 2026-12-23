@@ -412,7 +412,64 @@ fn call(
         return vm.dispatch_symbol_proc(globals, symbol_id, outer, *recv, rest, bh, kw);
     }
     let bh = lfp.block();
+    // The two cases in which the call site decides the binding, and not
+    // this frame's arguments alone.
+    let body = &globals.store[proc.func_id()];
+    if match kw {
+        Some(_) => body.forbid_keyword() && !body.is_rest(),
+        None => args.len() == 1 && body.single_arg_expand() && !body.lead_params_only(),
+    } && let Some(res) = call_by_site(vm, globals, &proc, args, bh, kw)
+    {
+        return res;
+    }
     vm.invoke_proc_with_block(globals, &proc, args, bh, kw)
+}
+
+///
+/// `Proc#call` where the way the call was written decides the binding;
+/// `None` when it turns out not to (the caller's ordinary call follows).
+///
+/// - Keywords for a `**nil` body with no rest parameter. A Hash that a
+///   `ruby2_keywords` method flagged and a splat passed on stays a
+///   positional argument (#2851: `proc { |a, b, **nil| }.call(*flagged)`),
+///   while keywords written at the call are refused by the block invoker
+///   (as either kind is when there is a rest parameter). Both arrive here
+///   as this frame's keywords, a new Hash.
+/// - One value that could be spread, for a body with more than required
+///   parameters. A call written with keywords that turned out to be none
+///   (`pr.call(x, **{})`, `pr.call(...)`) is still a call with keywords
+///   for the block invoker, which then spreads no lone Array over the
+///   parameters (#2798); it is told so by an empty keyword Hash.
+///
+#[cold]
+#[inline(never)]
+fn call_by_site(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    proc: &Proc,
+    args: &[Value],
+    bh: Option<BlockHandler>,
+    kw: Option<Hashmap>,
+) -> Option<Result<Value>> {
+    if let Some(h) = kw {
+        if crate::ext::keyword_given(vm, globals) != Some(false) {
+            return None;
+        }
+        let mut positional = args.to_vec();
+        positional.push(h.as_val());
+        return Some(vm.invoke_proc_with_block(globals, proc, &positional, bh, None));
+    }
+    if crate::codegen::runtime::yield_arg_is_scalar(globals, args[0]) != 0
+        || crate::ext::keyword_given(vm, globals) != Some(true)
+    {
+        return None;
+    }
+    let empty = Value::hash(RubyMap::default());
+    let temp = vm.temp_len();
+    vm.temp_push(empty);
+    let res = vm.invoke_proc_with_block(globals, proc, args, bh, empty.try_hash_ty());
+    vm.temp_clear(temp);
+    Some(res)
 }
 
 ///

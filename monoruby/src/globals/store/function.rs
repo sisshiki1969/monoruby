@@ -1711,6 +1711,26 @@ impl FuncInfo {
     }
 
     ///
+    /// Whether these parameters are required ones and nothing else
+    /// (`|a, b|`, `|a,|`, `|a, (b, c)|`): no optional, rest or post
+    /// parameter, no keyword, no `**nil` and no `&blk`. CRuby's
+    /// `rb_simple_iseq_p`, which is what decides how a block looks for a
+    /// lone Array among its arguments: such a block looks at what the
+    /// call passes once its keywords have become a trailing Hash (or
+    /// nothing, when there are none in them), every other block spreads
+    /// nothing as soon as the call is written with keywords
+    /// (`setup_parameters_complex`: `allow_autosplat = !kw_flag`).
+    ///
+    pub(crate) fn lead_params_only(&self) -> bool {
+        self.opt_num() == 0
+            && self.post_num() == 0
+            && !self.is_explicit_rest()
+            && self.no_keyword()
+            && !self.forbid_keyword()
+            && self.ext.params.block_param.is_none()
+    }
+
+    ///
     /// Given the number of positional arguments, return (required, optional, post, rest) arguments to apply.
     ///
     pub(crate) fn apply_args(
