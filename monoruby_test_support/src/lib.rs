@@ -65,6 +65,16 @@ fn find_ruby() -> String {
 /// and a nested `cargo build` on it would wait forever. Once per process
 /// per crate; a build failure panics with cargo's output.
 ///
+/// Under nextest every test is a process, so "once per process" is one
+/// `cargo build` per test that needs an extension: the first few wait
+/// for the build that one of them runs (~45 s of a test slot each on the
+/// CI runner), and each of the hundred after them pays for cargo finding
+/// nothing to do. `bin/test` therefore builds the extensions into the
+/// same directory before it starts the tests and says so with
+/// `MONORUBY_TEST_EXT_PREBUILT`; the library is then taken as it is.
+/// A library that is not there is built as ever, whatever the variable
+/// says.
+///
 pub fn build_extension(name: &str) -> PathBuf {
     use std::sync::Mutex;
     static BUILT: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -90,6 +100,20 @@ pub fn build_extension(name: &str) -> PathBuf {
     let target = workspace.join("target/ext");
     let dir = target.join(&triple).join(profile);
     if built.iter().any(|n| n == name) {
+        return dir;
+    }
+    let library = dir.join(format!(
+        "lib{name}.{}",
+        if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        }
+    ));
+    if std::env::var_os("MONORUBY_TEST_EXT_PREBUILT").is_some_and(|v| !v.is_empty())
+        && library.is_file()
+    {
+        built.push(name.to_string());
         return dir;
     }
     let mut cmd =
