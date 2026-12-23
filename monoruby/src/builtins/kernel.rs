@@ -4779,19 +4779,6 @@ fn sleep(
     Ok(Value::integer(now.elapsed().as_secs() as i64))
 }
 
-/// Run *f*, a `nanosleep` of the single-threaded `sleep`, as a wait the
-/// profiler records (it parks no thread, so the scheduler's hooks do not
-/// see it). `errno` is kept for the caller's `EINTR` check.
-#[inline(always)]
-fn sleep_waiting(f: impl FnOnce() -> libc::c_int) -> libc::c_int {
-    #[cfg(feature = "prof")]
-    let wait = crate::prof::wait_begin();
-    let r = f();
-    #[cfg(feature = "prof")]
-    crate::prof::wait_end(wait, crate::prof::Wait::Sleep);
-    r
-}
-
 /// The wait of `Kernel#sleep` outside a fiber scheduler: park the calling
 /// thread for `sec` seconds, or until it is woken when `sec` is `None`.
 /// Answers whether a wake-up ended it (`true`) or the time ran out
@@ -4801,130 +4788,24 @@ pub(crate) fn sleep_thread(
     globals: &mut Globals,
     sec: Option<Value>,
 ) -> Result<bool> {
-    let now = std::time::Instant::now();
     // The interval is converted, and refused, before anything waits.
     let dur = match sec {
         Some(sec) => Some(time_interval(vm, globals, sec)?),
         None => None,
     };
-    // With other live threads, sleeping must release the GVL so they
-    // run during the wait (and a no-duration sleep
-    // parks until Thread#wakeup instead of returning immediately).
-    if crate::scheduler::has_other_live_threads() {
-        let (_, woken) = crate::scheduler::sleep_woken(vm, globals, dur)?;
-        return Ok(woken);
-    }
-    // No other thread exists to wake this one, so only the time running
-    // out ends the wait.
-    if let Some(dur) = dur {
-        // Sleep interruptibly, like CRuby: a delivered signal (whose async
-        // handler set a pending bit) breaks nanosleep with EINTR; drain it
-        // at this safepoint so a SIGTERM etc. raises its SignalException
-        // (or runs its trap handler) *immediately*, not after the full
-        // duration. `std::thread::sleep` must not be used here — it
-        // transparently retries on EINTR, so a signaled sleeper would
-        // otherwise doze the whole interval and only convert the signal at
-        // some later poll point (racy: the surrounding block may end
-        // first, and e.g. a fork child would then exit 0 instead of dying
-        // signal-terminated).
-        // A span no clock can hold (`sleep(2**62)`) is, for every
-        // purpose, the longest one it can.
-        let deadline = now
-            .checked_add(dur)
-            .unwrap_or_else(|| now + std::time::Duration::from_secs(u32::MAX as u64));
-        loop {
-            // Drain signals that arrived *before* (re-)entering nanosleep —
-            // e.g. delivered between fork return and this call. Such a
-            // signal's bit is already set, so it will never EINTR the
-            // upcoming nanosleep; without this check the sleeper dozes the
-            // full interval and the surrounding block can end without ever
-            // reaching a poll (a fork child would then exit 0 instead of
-            // dying signal-terminated).
-            if crate::codegen::signal_table::PENDING_SIGNALS
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0
-                && crate::executor::execute_gc(vm, globals).is_none()
-            {
-                return Err(vm.take_error());
-            }
-            let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
-                Some(d) if !d.is_zero() => d,
-                _ => break,
-            };
-            let ts = libc::timespec {
-                tv_sec: remaining.as_secs() as libc::time_t,
-                tv_nsec: remaining.subsec_nanos() as libc::c_long,
-            };
-            // SAFETY: plain POSIX nanosleep on a valid timespec.
-            let r = sleep_waiting(|| unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) });
-            if r == 0 {
-                break;
-            }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
-            }
-            // A signal interrupted the sleep: run the poll point. An error
-            // (converted SignalException) aborts the sleep; a trap handler
-            // runs and the sleep resumes for the remainder (CRuby+`trap`
-            // semantics on Linux SA_RESTART-less nanosleep).
-            if crate::executor::execute_gc(vm, globals).is_none() {
-                return Err(vm.take_error());
-            }
-        }
-    } else {
-        // No other thread can ever wake this sleeper, but a signal
-        // still can, so `sleep` must block here exactly as CRuby's
-        // argument-less form does: run any trap handler at the poll point
-        // and go back to sleep, returning only when the interrupt raises
-        // (a converted SignalException) — verified against CRuby, whose
-        // `sleep` sleeps *through* a plain trap handler.
-        //
-        // Returning immediately instead (what this arm used to do, from
-        // when monoruby had no threads and no signals) was observable: a
-        // fork child parked in `sleep` ran off the end of its block and
-        // exited at once, so a parent that meant to signal it later raced
-        // a child that was already gone. On Linux the child usually
-        // survived by accident — its pipe write leaves an fd-polling
-        // thread live, which routes `sleep` through the scheduler arm
-        // above — but on darwin nothing kept it alive, which is why
-        // `process_wait_wnohang_nil` failed there on every run.
-        loop {
-            // Drain signals that arrived *before* (re-)entering nanosleep;
-            // their pending bit is already set, so they would not EINTR
-            // the upcoming sleep (same reasoning as the timed arm above).
-            if crate::codegen::signal_table::PENDING_SIGNALS
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0
-                && crate::executor::execute_gc(vm, globals).is_none()
-            {
-                return Err(vm.take_error());
-            }
-            // Sleep in bounded chunks rather than one enormous interval:
-            // a signal whose handler only sets a pending bit (delivered on
-            // another OS thread, so no EINTR here) is then noticed at the
-            // next poll point within a second instead of never.
-            let ts = libc::timespec {
-                tv_sec: 1,
-                tv_nsec: 0,
-            };
-            // SAFETY: plain POSIX nanosleep on a valid timespec.
-            let r = sleep_waiting(|| unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) });
-            if r != 0 {
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    // Not an interruption — nanosleep itself failed;
-                    // fall out rather than spin on a failing syscall.
-                    break;
-                }
-                // A signal interrupted the sleep: run the poll point. An
-                // error (converted SignalException) aborts the sleep; a
-                // trap handler runs and the sleep resumes.
-                if crate::executor::execute_gc(vm, globals).is_none() {
-                    return Err(vm.take_error());
-                }
-            }
-        }
-    }
-    Ok(false)
+    // One wait whether or not other threads exist: the scheduler's park.
+    // It releases the GVL for the others, and on the main thread it is
+    // the wait a signal ends at once — whenever the signal arrives, also
+    // between the park's look at the pending signals and its poll, where
+    // an `EINTR` never comes (#2816: this used to be a `nanosleep` of
+    // its own on a lone thread, and a forked child inside `sleep 5`
+    // slept on through a `SIGTERM` and exited 0). A trap handler runs
+    // inside the wait and the sleep goes on for the rest of its time; a
+    // converted `SignalException` ends it. Without a duration the lone
+    // thread waits for exactly that, as CRuby's argument-less `sleep`
+    // does.
+    let (_, woken) = crate::scheduler::sleep_woken(vm, globals, dur)?;
+    Ok(woken)
 }
 
 ///
