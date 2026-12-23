@@ -1131,3 +1131,73 @@ fn fiber_stacks_are_reused() {
         "##
     ));
 }
+
+#[test]
+fn a_fiber_has_room_to_load_code() {
+    // #2741: turning a file's syntax tree into bytecode takes several
+    // hundred KiB of native stack, more than the 192 KiB a fiber used to
+    // have beneath its Ruby frames, so a `require`, an `eval` or the first
+    // use of an autoloaded builtin class ran into the guard page there.
+    run_test_once(
+        r##"
+            res = []
+            res << Fiber.new { require "time"; Time.respond_to?(:parse) }.resume
+            res << Fiber.new { require "erb"; ERB.new("<%= 1 + 2 %>").result }.resume
+            res << Fiber.new { eval("[" * 24 + "]" * 24).flatten.size }.resume
+            res << Fiber.new { eval("(" * 12 + "1" + ")" * 12) }.resume
+            res << Fiber.new { require "rbconfig"; RbConfig::CONFIG["host_os"].class.to_s }.resume
+            res << Fiber.new { (1..3).lazy.map { _1 * 2 }.first(2) }.resume
+            res << Enumerator.new { |y| y << (1..4).lazy.select(&:even?).to_a }.next
+            res
+        "##,
+    );
+}
+
+#[test]
+fn a_fiber_recurses_as_deep_as_on_cruby() {
+    // #2742: with a 64 KiB budget for its Ruby frames a fiber gave up at
+    // 406 plain calls (CRuby: 1,360) and at 139 through a block (476), and
+    // could not `inspect` an Array nested 30 deep.
+    run_test_once(
+        r##"
+            def plain(n) = n == 0 ? 0 : 1 + plain(n - 1)
+            def through_a_block(n)
+              return 0 if n == 0
+              [1].each { return 1 + through_a_block(n - 1) }
+            end
+            def with_keywords(n, a: 1, b: 2) = n == 0 ? 0 : 1 + with_keywords(n - 1, a: a, b: b)
+            nested = []
+            50.times { nested = [nested] }
+            [
+              Fiber.new { plain(1200) }.resume,
+              Fiber.new { through_a_block(400) }.resume,
+              Fiber.new { with_keywords(1000) }.resume,
+              Fiber.new { nested.inspect.size }.resume,
+              Fiber.new { nested == Marshal.load(Marshal.dump(nested)) }.resume,
+              Enumerator.new { |y| y << plain(1200) }.next,
+            ]
+        "##,
+    );
+}
+
+#[test]
+fn nested_source_is_lowered_within_a_fiber_s_stack() {
+    // #2741: every level of nesting goes through `Lowerer::lower_node`,
+    // whose frame was 24 KiB in a release build (each arm of its `match`
+    // kept its temporaries in a slot of its own), so that twenty nested
+    // calls overflowed even a 1 MiB fiber stack.
+    run_test_once(
+        r##"
+            def f(x) = x
+            [
+              Fiber.new { eval("[" * 50 + "]" * 50).flatten.size }.resume,
+              Fiber.new { eval("(" * 70 + "1" + ")" * 70) }.resume,
+              Fiber.new { eval("f(" * 50 + "2" + ")" * 50) }.resume,
+              Fiber.new { eval("{a: " * 50 + "3" + "}" * 50).to_s.size }.resume,
+              Fiber.new { eval("if true then " * 50 + "4" + " end" * 50) }.resume,
+              Fiber.new { eval("[5].each { " * 25 + "$nested = 6" + " }" * 25); $nested }.resume,
+              Fiber.new { eval("!" * 100 + "true") }.resume,
+            ]
+        "##,
+    );
+}
