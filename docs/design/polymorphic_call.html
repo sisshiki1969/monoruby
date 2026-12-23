@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-69cb3dd7.js";
+            window.path_to_searchindex_js = "../searchindex-7abb140a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -493,8 +493,18 @@ megamorphic）と、観測数順の多相サイト上位 40 件を
 表現だけを読む生成器（<code>nil?</code>、<code>frozen?</code>（<code>emit_frozen_pred</code>）、<code>__id__</code>、
 <code>object_id</code>）は発火し続ける。登録経路は 1 つで、クラス非依存版を別に
 登録する必要はない。</p>
-<p><code>is_a?</code> / <code>instance_of?</code> / <code>respond_to?</code> 系は静的なクラスで畳み込むので、
-多相サイトでは辞退してビルトイン呼び出しになる。</p>
+<p><code>is_a?</code> / <code>kind_of?</code> / <code>instance_of?</code> / <code>class</code> は、クラスが確定していれば
+コンパイル時に答えを畳み込み、集合ガードの背後ではメンバーごとの答えを使う。
+どちらもできないとき（<code>None</code> で、集合もないか、集合に答えの決まらない
+メンバーがある）は実行時に答えを求める。<code>is_a?</code> は <code>Klass === v</code> と同じ
+<code>KindOfConst</code> を出す（<code>JitContext::kind_of_any_class</code>）。ヒープの値はクラスを
+実行時に読み、即値のクラス（Integer、Float、Symbol、nil、true、false）の答えは
+コンパイル時に求めて <code>assume_ancestry</code> に記録するので、class-version ガードの
+背後に置く。<code>class</code> と <code>instance_of?</code> はフレームなしでヘルパーを呼ぶ。<code>respond_to?</code> は実行時の
+メソッド探索が要り、<code>respond_to_missing?</code> を呼びうるので、<code>None</code> では辞退する。</p>
+<p>残余のインラインアーム（§10.1）は、この <code>None</code> の経路をクラスガードなしで
+使う。そこに置いてよい生成器は登録時に <code>.any_receiver()</code> と宣言したものだけで
+ある（§10.1）。</p>
 <h2 id="10-generic-send-の残余"><a class="header" href="#10-generic-send-の残余">10. generic send の残余</a></h2>
 <p>PIC の最終アームで学習の余地がない（PMC 満杯・overflow）とき、および PMC が
 既に多相を観測しているサイトの単相 / 集合ガードのミスは、deopt ではなく
@@ -551,6 +561,53 @@ JIT 側では <code>settle_operands_for_runtime_binder</code> が elided のま�
 <li><strong>メソッド本体に直接書かれた <code>super</code></strong> も対象になる
 （<code>generic_send_eligible</code>）。ブロック付きの呼び出しは対象外である。</li>
 </ul>
+<h3 id="101-残余のインラインアーム--解決先が同じならクラスを問わず展開する"><a class="header" href="#101-残余のインラインアーム--解決先が同じならクラスを問わず展開する">10.1 残余のインラインアーム — 解決先が同じならクラスを問わず展開する</a></h3>
+<p>多クラスのサイトの残余に来るレシーバは、クラスは違っても同じ builtin に
+解決することが多い（上記の 96%）。admission が終わった時点で、レシーバが
+解決したメソッドの FuncId はレジスタにある（x86-64 は <code>eax</code>、aarch64 は
+<code>w0</code>）。そこで残余を 2 つに分ける。</p>
+<pre><code class="language-text">残余:  GuardSendResolvable        ; 表を引く。解決した fid がレジスタに残る
+       fid が T1（か T2）でない → generic へ
+       &lt;T1 のインライン生成器&gt;     ; recv_class = None、クラスガードなし
+       → 合流
+generic:
+       GenericSend                ; これまでどおりのフレーム付き呼び出し
+       → 合流
+</code></pre>
+<ul>
+<li><strong>証明は実行時の fid である。</strong> 「このレシーバはこの名前を T1 に解決する」
+ことを、表のエントリ（クラス + クラスバージョン）か
+<code>jit_generic_send_check</code> の探索がその場で確かめている。したがって
+「どのメソッドを呼ぶか」に class-version ガードは要らず、あとから定義された
+メソッド・特異メソッド・リファインメント・<code>method_missing</code> は fid の
+不一致として generic 側へ行く。生成器が別の仮定を焼き込むとき（<code>is_a?</code> の
+即値クラスの答え、§9）は、生成器が自分でガードを出す。</li>
+<li><strong>生成器の条件。</strong> アームのレシーバは「T1 に解決する任意の Value」で、
+クラスガードの背後と違い表現が絞られていない（<code>Integer</code> と証明されても
+ヒープの Integer がありうる）。そのため、ここに置く生成器は登録時に
+<code>BuiltinDef::any_receiver()</code> と宣言したものに限る（<code>InlineTable</code> の
+<code>any_receiver</code>）。現在は <code>nil?</code>（Kernel / NilClass）、<code>is_a?</code> / <code>kind_of?</code>、
+<code>instance_of?</code>、<code>class</code>、<code>frozen?</code>、<code>object_id</code> / <code>__id__</code>、<code>equal?</code> /
+<code>BasicObject#==</code>、<code>!</code>。</li>
+<li><strong>対象の選び方</strong>（<code>residual_inline_targets</code>）。サイトの表のヒット数と PMC の
+観測数を FuncId ごとに足し、前段のアームが捌くクラスの分を除いて、多い順に
+見る。最初のコンパイルでは残余の観測がまだないので、前段のアームの
+解決先を候補にする。採るのは <code>.any_receiver()</code> の生成器を持ち、アリティが
+合う最初の 1 つ。これに加えて、同じ native 本体を別の FuncId で登録した
+メソッド（<code>Kernel#nil?</code> と <code>NilClass#nil?</code> など、
+<code>InlineTable::same_any_receiver_body</code>）を <code>RESIDUAL_INLINE_TARGETS</code>（2）個
+まで同じアームに入れる。生成器が辞退したら（引数が定数のクラスでない
+<code>is_a?</code> など）、アームは空になり、分岐の両側が同じ <code>GenericSend</code> に入る。
+辞退に備えて状態の複製を取っておくことはしない（状態はフレームの
+全スロットを持ち、残余は多相サイトごとにコンパイルされる）。</li>
+<li><strong>対象外。</strong> ブロック・splat・キーワード付きの呼び出し、<code>super</code>、
+解決先が Ruby で書かれたメソッド（<code>to_liquid</code> など）、<code>respond_to?</code>。</li>
+<li><strong>状態。</strong> インラインアームは Ruby のコードを呼ばないので、generic 側が
+落とす <code>no_capture_guard</code> を保ったまま合流へ行く（合流側は 2 つの
+アームの交わりを取る）。</li>
+</ul>
+<p>集合ガード・PIC のどちらの残余も同じ <code>residual_arm</code> を通る。テストは
+<code>tests/residual_inline_arm.rs</code>。</p>
 <p>ミスの扱いは <code>RecvMissMode</code> が決める。PMC がまだ単相のサイトのミスは
 再コンパイルを伴う exit（<code>Learn</code>）で、多相への切り替えの機会を与える。多相の
 ゲートが既に辞退したサイトでは、再コンパイルしても同じ本体になるので通常の
