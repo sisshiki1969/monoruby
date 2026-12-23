@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-69e7eaf4.js";
+            window.path_to_searchindex_js = "searchindex-23032c7c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -7553,6 +7553,11 @@ trap ハンドラ)と <code>deliver_pending_now</code>(kill / raise の配送)�
 FFI / 拡張の呼び出しは再発行しない(<code>NativeOp::retries_eintr</code>)。
 戻ってきた <code>EINTR</code> は C 側の流儀に任せ、戻った後で配送する。
 <code>waitpid</code> は既存の <code>EINTR</code> ループ(poll point → 再試行)がそのまま使える。</li>
+<li><strong>main のシグナルは送り直す</strong>: main が「保留シグナルを見る → syscall に入る」の間に
+シグナルを受けると、その syscall には <code>EINTR</code> が来ない。保留が残っているあいだ
+main のカーネルスレッドに同じ <code>SIGVTALRM</code> を送り続けて治す
+(<code>scheduler/kicker.rs</code>: Linux はカーネルのタイマー、他はスレッド。
+<code>doc/signal.md</code> §7.2)。</li>
 <li><strong>fd 待ちは park</strong>: §7 の <code>blocking_io_region</code>(fd 待ち)は park 経路の
 まま。読み取りバッファを GVL の内外で分けて
 <code>read(2)</code> 自体を GVL 外に出す設計は採っていない — park が GVL を手放す
@@ -8288,15 +8293,58 @@ park のタイムアウトは Linux では <code>ppoll</code>(ナノ秒)、他�
 最後の 1 ms 未満だけ <code>nanosleep</code>。</li>
 <li><strong>fork</strong>: 子は親とパイプを共有してしまうので、作り直す
 (<code>reset_wake_pipe_in_child</code>、スレッドの wake パイプと同じ場所)。</li>
-<li><strong>残っている隙間</strong>: fd の poll を経ない待ち — 単独スレッドでの <code>read(2)</code> / <code>write(2)</code>
-そのもの(<code>blocking_io_region</code> の <code>f()</code>)、<code>waitpid</code>、<code>flock</code>、FIFO の <code>open</code>、
-<code>getaddrinfo</code>、拡張の blocking 呼び出し(<code>without_gvl</code>)— は今も <code>EINTR</code> 頼みで、
-同じ隙間に落ちたシグナルは syscall が自分で戻るまで変換されない。</li>
+<li><strong>poll でない待ち</strong>: 単独スレッドでの <code>read(2)</code> / <code>write(2)</code> そのもの
+(<code>blocking_io_region</code> の <code>f()</code>)、<code>waitpid</code>、<code>flock</code>、FIFO の <code>open</code>、
+<code>getaddrinfo</code>、拡張の blocking 呼び出し(<code>without_gvl</code>)には見張る fd がない。
+こちらは §7.2 の送り直しで塞ぐ。</li>
 <li><strong>終了時の変換</strong>: main スレッドの終わり(スクリプト本体・<code>fork { }</code> のブロックが
 正常に終わった時点)で保留シグナルが残っていれば、終了シーケンスの前に poll 地点を
 1 回通す(<code>Globals::deliver_signals_at_exit</code>。CRuby の <code>rb_ec_cleanup</code> 冒頭の
 <code>RUBY_VM_CHECK_INTS</code> に相当)。poll 地点のない native メソッドの中で届いたシグナルが、
 status 0 の終了に化けない。</li>
+</ul>
+<h3 id="72-送り直し--poll-でない待ち2840schedulerkickerrs"><a class="header" href="#72-送り直し--poll-でない待ち2840schedulerkickerrs">7.2 送り直し — poll でない待ち(#2840、<code>scheduler/kicker.rs</code>)</a></h3>
+<p><code>read(2)</code> や <code>waitpid(2)</code> には wake パイプを並べて待つ手段がないので、同じ隙間に落ちた
+シグナルは syscall が自分で戻るまで変換されなかった(隙間を 2 ms に広げると 100 回中
+<code>read</code> で 2 回、<code>Process.wait</code> で 16 回。CRuby 4.0.9 は 0 回)。</p>
+<p>CRuby もこの隙間自体は塞いでおらず、タイマースレッドがブロック中のスレッドを戻るまで
+何度も割り込む(<code>ubf_wakeup_all_threads</code>)。monoruby も同じ治し方をする:
+<strong>シグナルが保留のあいだ、main のカーネルスレッドに <code>SIGVTALRM</code>(§12.7 の ubf と同じ、
+ハンドラは空)を送り続ける</strong>。最初は 1 ms 後、その後は 10 ms 以内の間隔。syscall の中に
+当たった 1 発が <code>EINTR</code> を起こし、呼び出し側の poll 地点がシグナルを変換する。
+syscall の前に当たっても次が来る。</p>
+<ul>
+<li><strong>ほとんどのシグナルでは 1 発も送らない</strong>: main が走っていれば数 µs で次の poll 地点が
+変換するので、最初の 1 ms が来る前に保留は消えている。</li>
+<li><strong>送る相手は main、場所は問わない</strong>: ブロック中でも、poll 地点のない長い native 処理の
+途中でもよい。害は実行中の syscall が <code>EINTR</code> になることだけで、それはシグナル本体が
+少し遅く届いていれば起きたことと同じ(IO プリミティブは保留のない <code>EINTR</code> を再試行する)。</li>
+<li><strong>Linux はカーネルのタイマー</strong>: <code>timer_create(CLOCK_MONOTONIC, SIGEV_THREAD_ID)</code> で
+main のカーネルスレッド宛のタイマーを 1 つ持ち(<code>Codegen::new</code>)、シグナルハンドラが
+<code>timer_settime</code> で arm し、main がビットマップを空にしたとき
+(<code>take_pending_signals</code>)に disarm する。disarm の直前にハンドラが走っていた場合に
+備えて、disarm 後にビットマップを見直して arm し直す。glibc の <code>timer_*</code> ではなく
+生の syscall を使う(ハンドラから id だけで arm できるように)。
+<strong>スレッドは作らない</strong>: 2 本目のスレッドがあると、プロセス(とくに fork した子)が
+終わるたびにそのスレッドがスケジュールされて死ぬのを待つことになり、仮想マシン上で
+fork 1 回あたり 1.2 ms 遅くなった。</li>
+<li><strong>それ以外(macOS には <code>timer_create</code> がない)はスレッド</strong>: ハンドラが 2 本目のパイプ
+(<code>KICK_PIPE</code>)に 1 byte 書いて起こし、スレッドが保留を見ながら <code>pthread_kill</code> する。
+アトミックと生の syscall だけで動き、全シグナルをブロックする。終了したスレッドへの
+<code>pthread_kill</code> は未定義なので、送り先はスピンフラグの下で読み、登録したスレッドは
+終了時(thread-local のデストラクタ)に同じフラグの下で自分を外す。</li>
+<li><strong>fork</strong>: タイマーは子に引き継がれない(スレッドも)ので作り直す
+(<code>kicker::reset_in_child</code>)。</li>
+<li><strong>exec</strong>: <code>child_exec</code> は全シグナルの disposition を既定に戻し、<code>SIGVTALRM</code> の既定動作は
+終了なので、プロセス内 <code>exec</code> のあいだは送り直しを止める(<code>kicker::suspend</code>。
+失敗して戻ったら再開)。</li>
+<li><strong><code>EINTR</code> を握り潰していた 2 箇所</strong>もあわせて直した: バッククォートの読み取り
+(<code>read_to_end</code> は <code>EINTR</code> を無条件に再試行する)と、popen の <code>close</code> / バッククォートが
+子を待つ <code>waitpid</code> ループ(poll 地点を通さず再試行していた)。どちらも隙間に関係なく、
+子が終わるまでシグナルに反応しなかった。</li>
+<li><strong>残り</strong>: main だけが動いているときに、unblock 関数つきの
+<code>rb_thread_call_without_gvl</code> が <code>EINTR</code> を自分で再試行する C のループに入っていると、
+送り直しでは戻らない(他スレッドがいれば <code>unblock_main_for_signal</code> が関数を呼ぶ)。</li>
 </ul>
 <hr>
 <h2 id="8-ハングウォッチドッグbwatchdogrs"><a class="header" href="#8-ハングウォッチドッグbwatchdogrs">8. ハングウォッチドッグ(B+;<code>watchdog.rs</code>)</a></h2>

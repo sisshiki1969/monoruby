@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-69e7eaf4.js";
+            window.path_to_searchindex_js = "../searchindex-23032c7c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -897,6 +897,11 @@ trap ハンドラ)と <code>deliver_pending_now</code>(kill / raise の配送)�
 FFI / 拡張の呼び出しは再発行しない(<code>NativeOp::retries_eintr</code>)。
 戻ってきた <code>EINTR</code> は C 側の流儀に任せ、戻った後で配送する。
 <code>waitpid</code> は既存の <code>EINTR</code> ループ(poll point → 再試行)がそのまま使える。</li>
+<li><strong>main のシグナルは送り直す</strong>: main が「保留シグナルを見る → syscall に入る」の間に
+シグナルを受けると、その syscall には <code>EINTR</code> が来ない。保留が残っているあいだ
+main のカーネルスレッドに同じ <code>SIGVTALRM</code> を送り続けて治す
+(<code>scheduler/kicker.rs</code>: Linux はカーネルのタイマー、他はスレッド。
+<code>doc/signal.md</code> §7.2)。</li>
 <li><strong>fd 待ちは park</strong>: §7 の <code>blocking_io_region</code>(fd 待ち)は park 経路の
 まま。読み取りバッファを GVL の内外で分けて
 <code>read(2)</code> 自体を GVL 外に出す設計は採っていない — park が GVL を手放す
