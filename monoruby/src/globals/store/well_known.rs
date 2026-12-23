@@ -994,18 +994,25 @@ impl Store {
     /// refinement, no visibility — memoized per class_version on the
     /// ClassInfo. `None`: the class has none (`undef_method :==`).
     ///
+    #[inline]
     pub(crate) fn funcall_eq_entry(&self, class_id: ClassId, version: u32) -> Option<FuncallEq> {
         if let Some((v, eq)) = self[class_id].eq_method_at()
             && v == version
         {
             return Some(eq);
         }
-        let func_id = self
-            .search_method_by_class_id(class_id, IdentId::_EQ)?
-            .func_id()?;
+        self.resolve_funcall_eq(class_id, version)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_funcall_eq(&self, class_id: ClassId, version: u32) -> Option<FuncallEq> {
+        let entry = self.search_method_by_class_id(class_id, IdentId::_EQ)?;
+        let func_id = entry.func_id()?;
         let eq = FuncallEq {
             func_id,
             native: self.native_unary_entry(func_id),
+            public: entry.visibility() == Visibility::Public,
         };
         self[class_id].set_eq_method_at(version, eq);
         Some(eq)

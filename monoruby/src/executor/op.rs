@@ -423,7 +423,62 @@ fn eq_arm(store: &Store, lhs: Value, rhs: Value) -> EqArm {
     EqArm::Decided(b)
 }
 
+/// What [`Executor::plain_eq`] found.
+enum PlainEq {
+    /// `BasicObject#==`: the identity test, with nothing to call.
+    Identity,
+    Method(FuncId),
+}
+
 impl Executor {
+    ///
+    /// The `==` the operator written in *scope* calls on a receiver of
+    /// *class* — one whose `==` is a lookup whatever the argument
+    /// ([`dispatched_eq_class`]) — where that is the class's own public
+    /// `==` (any `==` for a func-call site) and nothing else has a say:
+    /// the pair is no replaced basic operation (which also covers traced
+    /// C calls, where even `BasicObject#==` is a call), and no refinement
+    /// of `==` is active in the scope. `None` otherwise: the ordinary
+    /// path decides.
+    ///
+    /// This is the answer [`Self::find_method_at_site`] gives for such a
+    /// receiver, read from the class's own memo (`Store::funcall_eq_entry`)
+    /// instead of the method cache: a site whose receivers are of several
+    /// classes runs the generic helper every time, and the lookup was
+    /// most of its cost (#2652).
+    ///
+    #[inline(always)]
+    fn plain_eq(
+        &self,
+        globals: &Globals,
+        class: ClassId,
+        is_func_call: bool,
+        scope: PureScope,
+    ) -> Option<PlainEq> {
+        let store = &globals.store;
+        if store.basic_op_redefined() && store.basic_op_redefined_for(class, IdentId::_EQ) {
+            return None;
+        }
+        if store.refinements().is_active()
+            && store.refinements().is_refined_name(IdentId::_EQ)
+            && scope == PureScope::Frame
+            && self.in_refined_scope(globals)
+        {
+            return None;
+        }
+        let eq = store.funcall_eq_entry(class, Globals::class_version())?;
+        if !eq.public && !is_func_call {
+            // A protected `==` depends on the caller's `self`, a private
+            // one raises.
+            return None;
+        }
+        Some(if store.identity_eq_fid() == Some(eq.func_id) {
+            PlainEq::Identity
+        } else {
+            PlainEq::Method(eq.func_id)
+        })
+    }
+
     ///
     /// `==` as a builtin asks it — CRuby's `rb_funcall(lhs, idEq, 1, rhs)`,
     /// which is what `rb_equal` comes down to once the two are not the
@@ -454,7 +509,48 @@ impl Executor {
     /// refinements that scope activated. The reverse dispatches are the
     /// builtin's own and ask as C does ([`Self::eq_values_funcall`]).
     ///
+    #[inline(always)]
     pub(crate) fn eq_values_vis(
+        &mut self,
+        globals: &mut Globals,
+        lhs: Value,
+        rhs: Value,
+        is_func_call: bool,
+    ) -> Result<Value> {
+        // One class test in front of two bodies, each out of the other's
+        // frame: a receiver whose `==` is a lookup and nothing else never
+        // enters the arms, and one of the arms' own classes pays the test
+        // alone.
+        match dispatched_eq_class(lhs) {
+            Some(class) => self.eq_values_vis_plain(globals, class, lhs, rhs, is_func_call),
+            None => self.eq_values_vis_arms(globals, lhs, rhs, is_func_call),
+        }
+    }
+
+    /// [`Self::eq_values_vis`] for a receiver of *class*, whose `==` is a
+    /// lookup ([`dispatched_eq_class`]).
+    #[inline(never)]
+    fn eq_values_vis_plain(
+        &mut self,
+        globals: &mut Globals,
+        class: ClassId,
+        lhs: Value,
+        rhs: Value,
+        is_func_call: bool,
+    ) -> Result<Value> {
+        match self.plain_eq(globals, class, is_func_call, PureScope::Frame) {
+            // As CRuby's `opt_eq` answers for `rb_obj_equal`.
+            Some(PlainEq::Identity) => Ok(Value::bool(lhs.id() == rhs.id())),
+            Some(PlainEq::Method(func_id)) => {
+                self.at_site(|vm| vm.invoke_func_inner(globals, func_id, lhs, &[rhs], None, None))
+            }
+            None => self.eq_values_vis_arms(globals, lhs, rhs, is_func_call),
+        }
+    }
+
+    /// [`Self::eq_values_vis`] for the receivers [`Self::plain_eq`] leaves.
+    #[inline(never)]
+    fn eq_values_vis_arms(
         &mut self,
         globals: &mut Globals,
         lhs: Value,
@@ -880,7 +976,47 @@ impl Executor {
     /// fails. This is `==` for a frameless body
     /// (`JitContext::wants_pure_helper`), written in *scope*.
     ///
+    #[inline(always)]
     fn eq_values_pure(
+        &mut self,
+        globals: &mut Globals,
+        lhs: Value,
+        rhs: Value,
+        is_func_call: bool,
+        scope: PureScope,
+    ) -> Option<bool> {
+        // As in `eq_values_vis`.
+        match dispatched_eq_class(lhs) {
+            Some(class) => {
+                self.eq_values_pure_plain(globals, class, lhs, rhs, is_func_call, scope)
+            }
+            None => self.eq_values_pure_arms(globals, lhs, rhs, is_func_call, scope),
+        }
+    }
+
+    /// [`Self::eq_values_pure`] for a receiver of *class*, whose `==` is
+    /// a lookup ([`dispatched_eq_class`]).
+    #[inline(never)]
+    fn eq_values_pure_plain(
+        &mut self,
+        globals: &mut Globals,
+        class: ClassId,
+        lhs: Value,
+        rhs: Value,
+        is_func_call: bool,
+        scope: PureScope,
+    ) -> Option<bool> {
+        match self.plain_eq(globals, class, is_func_call, scope) {
+            Some(PlainEq::Identity) => Some(lhs.id() == rhs.id()),
+            Some(PlainEq::Method(_)) => None,
+            None => self.eq_values_pure_arms(globals, lhs, rhs, is_func_call, scope),
+        }
+    }
+
+    /// [`Self::eq_values_pure`] for the receivers [`Self::plain_eq`]
+    /// leaves.
+    #[inline(never)]
+    fn eq_values_pure_arms(
         &mut self,
         globals: &mut Globals,
         lhs: Value,
