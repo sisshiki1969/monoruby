@@ -948,7 +948,7 @@ impl Executor {
 
     ///
     /// Set stack limit to (*rsp* - FIBER_STACK_BUDGET). Used for fiber
-    /// contexts, whose 256 KiB stack allocations bound the
+    /// contexts, whose 1 MiB stack mappings bound the
     /// budget; the primary context gets the much larger MAIN_STACK_SIZE
     /// via `init_stack_limit`.
     ///

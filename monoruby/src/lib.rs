@@ -113,11 +113,17 @@ const MAIN_STACK_SIZE: usize = 3 * 1024 * 1024;
 /// Ruby frame, for the Rust frames of builtins running beneath it (and
 /// the raise of the `SystemStackError` itself).
 const NATIVE_STACK_HEADROOM: usize = 1024 * 1024;
-/// Ruby-frame stack budget for fiber contexts, whose stacks
-/// are fixed 256 KiB mappings (`FIBER_STACK_SIZE`)
-/// with a guard page at the bottom: a 64 KiB Ruby budget leaves ~192 KiB of
-/// Rust headroom below the limit before the guard page can be hit.
-const FIBER_STACK_BUDGET: usize = 64 * 1024;
+/// Ruby-frame stack budget for fiber contexts, whose stacks are fixed
+/// 1 MiB mappings (`FIBER_STACK_SIZE`) with a guard page at the bottom.
+/// 256 KiB lets a fiber recurse a little deeper than CRuby's does (its
+/// 128 KiB VM stack holds smaller frames: a plain call 1,360 deep there,
+/// about 1,600 here) and leaves ~768 KiB below the limit for the Rust
+/// frames of whatever runs beneath the deepest Ruby frame. That is not
+/// a spare: lowering a required file's syntax tree takes several hundred
+/// KiB, and with the 192 KiB a fiber had before, a `require`, an `eval`
+/// or the first use of an autoloaded class inside one ran into the guard
+/// page (#2741).
+const FIBER_STACK_BUDGET: usize = 256 * 1024;
 const CONTINUATION_FRAME_SIZE: usize = 16;
 /// How much of a JIT frame's recorded `total` sits *above* its local area:
 /// the continuation frame plus the 16 bytes of iseq bookkeeping that

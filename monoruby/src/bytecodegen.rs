@@ -1637,6 +1637,40 @@ impl<'a> BytecodeGen<'a> {
         self.add_block(self.iseq_id, compile_info, loc)
     }
 
+    /// [`Self::handle_block`] for the `each` arm of a `for` over a
+    /// literal Integer Range (`ISeqInfo::for_each_arm`).
+    fn handle_for_each_arm_block(
+        &mut self,
+        optional_params: Vec<(usize, BcLocal, IdentId)>,
+        block: BlockInfo,
+    ) -> Result<FuncId> {
+        let loc = block.loc;
+        let compile_info = Store::handle_args(block, optional_params, self.source_encoding())?;
+        let sourceinfo = self.sourceinfo.clone();
+        let (fid, info) =
+            self.store
+                .new_block(self.iseq_id, compile_info, true, loc, sourceinfo)?;
+        let iseq = self.store[fid].as_iseq();
+        self.store[iseq].for_each_arm = true;
+        self.propagate_singleton_lexical(fid);
+        compile_iseq(self.store, fid, info, None)?;
+        Ok(fid)
+    }
+
+    /// Whether this code is, or is in a block of, the `each` arm of a
+    /// `for` (`ISeqInfo::for_each_arm`).
+    fn in_for_each_arm(&self) -> bool {
+        let mut iseq = Some(self.iseq_id);
+        while let Some(id) = iseq {
+            let info = &self.store[id];
+            if info.for_each_arm {
+                return true;
+            }
+            iseq = info.outer;
+        }
+        false
+    }
+
     fn handle_lambda(&mut self, block: BlockInfo) -> Result<FuncId> {
         let loc = block.loc;
         let compile_info = Store::handle_args(block, vec![], self.source_encoding())?;

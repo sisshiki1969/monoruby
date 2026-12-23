@@ -52,6 +52,7 @@ pub(crate) struct BuiltinDef<'a> {
     binding: BuiltinBinding,
     kind: BuiltinKind,
     inline: Option<inline::InlineFuncInfo>,
+    any_receiver: bool,
     serves: Option<&'a str>,
 }
 
@@ -74,6 +75,7 @@ pub(crate) fn builtin(name: &str, address: BuiltinFn, arity: usize) -> BuiltinDe
         binding: BuiltinBinding::Method,
         kind: BuiltinKind::Plain,
         inline: None,
+        any_receiver: false,
         serves: None,
     }
 }
@@ -204,6 +206,21 @@ impl<'a> BuiltinDef<'a> {
         self.with_inline(inline::InlineFuncInfo::new_inline_gen(inline_gen))
     }
 
+    ///
+    /// The generator given to [`Self::inline`] also answers when called
+    /// with no receiver class for a receiver about which nothing is known
+    /// but that it resolves the name to this method: it reads the
+    /// receiver's `Value` through tests that hold for every class and
+    /// representation (a heap `Integer` included), or hands it to a
+    /// helper that does. Such a generator may fire in the residual of a
+    /// receiver dispatch, on the target its admission test found at run
+    /// time (`JitContext::residual_arm`).
+    ///
+    pub(crate) fn any_receiver(mut self) -> Self {
+        self.any_receiver = true;
+        self
+    }
+
     /// A unary-operator generator (see [`InlineGenUnary`]).
     pub(crate) fn inline_unary(self, inline_gen: Box<InlineGenUnary>) -> Self {
         self.with_inline(inline::InlineFuncInfo::new_inline_gen_unary(inline_gen))
@@ -250,6 +267,7 @@ impl Globals {
             binding,
             kind,
             inline,
+            any_receiver,
             serves,
         } = def;
         let func_id = match kind {
@@ -311,6 +329,9 @@ impl Globals {
         }
         if let Some(info) = inline {
             self.store.inline_info.add_inline(func_id, info);
+            if any_receiver {
+                self.store.inline_info.set_any_receiver(func_id, address);
+            }
         }
         if let Some(method) = serves {
             self.store

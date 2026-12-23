@@ -17,6 +17,22 @@ ex. def f(a,(b,c),d,e=42,f:100) => pos_num = 4
 - keyword・hash splat 引数の割り当て
 - 余った keyword 引数を keyword rest 仮引数に集める
 
+## インタプリタの呼び出しでの束縛
+
+インタプリタ（x86-64 は `vm_send` / `vm_yield` の `vm_call`、aarch64 は `a64_op_send` / `a64_op_yield`）は、引数を次の 3 か所のどれかで束縛する。上のものほど安い。
+
+1. **その場でのコピー**。呼び出しサイトが位置引数だけを渡し（`SendSimple` / `SuperSimple` / `YieldSimple`：キーワード、splat、ブロックリテラル、`&arg` が無い）、呼び出し先が必須仮引数だけを持ち（`Meta::is_simple`）、個数が一致するとき。
+2. **2 つ目のインライン束縛**（`JitModule::vm_bind_args`、ハンドラから `call` / `bl` で呼ぶ共有サブルーチン）。1 と同じ種類のサイトで、呼び出し先が次のどちらかのとき。
+   - 省略可能仮引数、既定値のあるキーワード仮引数、`&block` 仮引数を持つメソッドまたはネイティブ関数（rest・post・必須キーワード・`**rest`・`**nil` が無いもの。`FuncData::inl_min` が必須仮引数の個数、対象外の関数では `u16::MAX`）。渡された値をコピーし、その後ろの省略可能仮引数とキーワード仮引数のスロット（`FuncData::inl_fill` まで）を `None` にする。`None` は呼び出し先の prologue（ネイティブ関数では引数の読み出し）が「渡されなかった」と読む値である。`&block` のスロットは prologue が自分で初期化する。
+   - 必須仮引数だけのブロックに、仮引数と違う個数の値を渡すとき。入る分だけコピーし、残りの仮引数を nil にする。値 1 個を仮引数 2 個以上のブロックに渡す場合は、Array なら展開するのでここでは扱わない。
+3. **ランタイム**（`runtime::vm_handle_arguments` → `args::set_frame_arguments`）。その先頭に近道が 2 つある。どちらも splat と `**hash` の無いサイトが対象で、変換・展開・問い合わせが要らないので値をそのままスロットに書く。
+   - 位置引数だけのサイト（`CallSiteInfo::positional_only`）: `fill_positional_args` のあと、キーワード仮引数を未設定にする（`handle_keyword_simple`）。ブロックリテラルつきの呼び出し（`a.each { }` は `SendSimple` にならない）や rest 仮引数を持つ呼び出し先がここを通る。
+   - 位置引数とリテラルの `k: v` だけのサイト（`CallSiteInfo::literal_keywords`）: `bind_literal_keywords` が呼び出し先のキーワード仮引数ごとにサイトのキーワードを探して書く。仮引数に無いキーワードは `**rest` があれば Hash に集め、無ければ一般の経路に戻して「unknown keyword」を作らせる。
+
+   どちらにも当てはまらない呼び出し（splat、`**hash`、`...` の転送、`ruby2_keywords` や `**nil` の呼び出し先、値 1 個を展開しうるブロック）は `set_callee_frame_arguments` に進む。
+
+JIT がコンパイルしたコードの呼び出しは、この節の 1・2 を通らない（コンパイル時に束縛を決める）。実行時に解決する汎用の呼び出しだけが 3 を通る。
+
 ## ブロックへの値 1 個の受け渡し
 
 位置仮引数が 2 個以上あるブロック（`FuncInfo::single_arg_expand`）に値を 1 個だけ渡すとき（`yield x`、`proc.call(x)`）、束縛は `x` だけで決まる。

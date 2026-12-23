@@ -125,10 +125,9 @@ impl Codegen {
         // --- simple path: zero block + copy positional args directly ---
         monoasm_arm64!(&mut self.jit,
             stur x12, [sp, #(-((RSP_LOCAL_FRAME + LFP_BLOCK) as i32))];  // block = 0
-            ldrh x10, [x(PC.0), #(SEND_ARG as u32)];  // arg slot
-            neg x10, x10;
-            add x10, x(LFP.0), x10, lsl #(3);
-            sub x10, x10, #(LFP_SELF as u32);  // args base (caller)
+        );
+        self.a64_send_args_base();
+        monoasm_arm64!(&mut self.jit,
             cbz x9, argdone;
             neg x9, x9;
             argloop:
@@ -141,9 +140,22 @@ impl Codegen {
             cbnz x9, argloop;
             argdone:
             b docall;
+            generic:
+        );
+        if is_simple {
+            // The second in-line binding (`JitModule::vm_bind_args`):
+            // optional parameters, defaulted keywords, a `&block`
+            // parameter.
+            let bind = self.vm_bind_args.clone();
+            self.a64_send_args_base();
+            monoasm_arm64!(&mut self.jit,
+                bl bind;
+                cbnz x0, docall;
+            );
+        }
+        monoasm_arm64!(&mut self.jit,
         // --- generic path: vm_handle_arguments(exec, globals, caller_lfp,
         // callee_lfp, callid). Handles rest/optional/keyword/splat + block. ---
-            generic:
             sub x3, sp, #(RSP_LOCAL_FRAME as u32);  // callee lfp
         // Reserve scratch below the callee frame (= ofs*16 + 16, 16-aligned)
         // so the C call's frame can't trample the callee frame being built.
@@ -290,8 +302,9 @@ impl Codegen {
     /// `+0` callid, `+4` ret slot. The block's func/outer come from
     /// `get_yield_data`; self is the block's captured self. Args are set up
     /// via the runtime arg massager (callsite-driven).
-    pub(in crate::codegen) fn a64_op_yield(&mut self) -> CodePtr {
+    pub(in crate::codegen) fn a64_op_yield(&mut self, is_simple: bool) -> CodePtr {
         let p = self.jit.get_current_address();
+        let docall = self.jit.label();
         let raise = self.entry_raise.clone();
         let skip = self.jit.label();
         let symbol = self.jit.label();
@@ -347,6 +360,23 @@ impl Codegen {
             stur x10, [sp, #(-((RSP_LOCAL_FRAME + LFP_SELF) as i32))];
             ldr x14, [x15, #(FUNCDATA_META as u32)];
             stur x14, [sp, #(-((RSP_LOCAL_FRAME + LFP_META) as i32))];
+        );
+        if is_simple {
+            // A site with positional arguments only (`YieldSimple`) and a
+            // block with required parameters only: bound in line
+            // (`JitModule::vm_bind_args`), whatever the count, except a
+            // lone value for several parameters.
+            let bind = self.vm_bind_args.clone();
+            monoasm_arm64!(&mut self.jit,
+                ldrh x9, [x(PC.0), #(SEND_POS_NUM as u32)];  // pos_num
+            );
+            self.a64_send_args_base();
+            monoasm_arm64!(&mut self.jit,
+                bl bind;
+                cbnz x0, docall;
+            );
+        }
+        monoasm_arm64!(&mut self.jit,
         // generic arg setup: vm_handle_arguments(vm, globals, caller_lfp,
         // callee_lfp, callid). Reserve scratch; preserve SP/funcdata.
             sub x3, sp, #(RSP_LOCAL_FRAME as u32);  // callee_lfp
@@ -366,6 +396,7 @@ impl Codegen {
             mov x15, x26;
             mov sp, x25;
             cbz x0, raise;
+            docall:
         // call_funcdata
             ldr x10, [x(EXEC.0), #(EXECUTOR_CFP as u32)];
             sub x11, sp, #(RSP_CFP as u32);
@@ -413,6 +444,110 @@ impl Codegen {
         );
         self.jit.b_label(&done);
         p
+    }
+
+    /// x10 <- the address of the first argument of the send / yield at PC
+    /// (the caller's register `SEND_ARG`).
+    fn a64_send_args_base(&mut self) {
+        monoasm_arm64!(&mut self.jit,
+            ldrh x10, [x(PC.0), #(SEND_ARG as u32)];  // arg slot
+            neg x10, x10;
+            add x10, x(LFP.0), x10, lsl #(3);
+            sub x10, x10, #(LFP_SELF as u32);
+        );
+    }
+
+    /// `vm_bind_args` (see the field doc), the twin of the x86-64
+    /// `gen_vm_bind_args`. Entered by `bl`, so the callee frame under
+    /// construction is where the call site has it.
+    pub(in crate::codegen) fn a64_gen_vm_bind_args(&mut self) {
+        let vm_bind_args = self.vm_bind_args.clone();
+        let block = self.jit.label();
+        let block_ok = self.jit.label();
+        let copy = self.jit.label();
+        let copy_loop = self.jit.label();
+        let fill_head = self.jit.label();
+        let fill_loop = self.jit.label();
+        let bound = self.jit.label();
+        let runtime = self.jit.label();
+        monoasm_arm64!(&mut self.jit,
+            vm_bind_args:
+            ldrh x16, [x15, #(FUNCDATA_INL_MIN as u32)];
+            cmp x9, x16;
+        );
+        self.jit.bcond_label(Cond::Lo, &block);
+        monoasm_arm64!(&mut self.jit,
+            ldrh x16, [x15, #(FUNCDATA_MAX as u32)];
+            cmp x9, x16;
+        );
+        self.jit.bcond_label(Cond::Hi, &runtime);
+        monoasm_arm64!(&mut self.jit,
+        // A method or a native function: `None` up to the last optional /
+        // keyword slot.
+            ldrh x16, [x15, #(FUNCDATA_INL_FILL as u32)];
+            mov x17, (0);
+            copy:
+        // x9: the number of values to copy
+        // x16: the last slot to fill
+        // x17: the value for the slots past the values
+            mov x12, (0);
+            stur x12, [sp, #(-((RSP_LOCAL_FRAME + LFP_BLOCK) as i32))];  // block = 0
+            sub x13, sp, #((RSP_LOCAL_FRAME + LFP_SELF) as u32);  // the callee's self slot
+            neg x16, x16;
+            neg x11, x9;
+            cbz x9, fill_head;
+            neg x9, x9;
+            copy_loop:
+            add x12, x10, x9, lsl #(3);
+            ldr x12, [x12, #(8)];  // src = [base + i*8 + 8]
+            add x0, x13, x9, lsl #(3);
+            str x12, [x0];  // dst = callee self slot + i*8
+            add x9, x9, #(1);
+            cbnz x9, copy_loop;
+            fill_head:
+            cmp x11, x16;
+        );
+        self.jit.bcond_label(Cond::Eq, &bound);
+        monoasm_arm64!(&mut self.jit,
+            fill_loop:
+            sub x11, x11, #(1);
+            add x0, x13, x11, lsl #(3);
+            str x17, [x0];
+            cmp x11, x16;
+        );
+        self.jit.bcond_label(Cond::Ne, &fill_loop);
+        monoasm_arm64!(&mut self.jit,
+            bound:
+            mov x0, (1);
+            ret;
+            block:
+        // A block (bit 2 of the kind byte) with required parameters only
+        // (bit 4).
+            tbz x14, #(60), runtime;
+            tbz x14, #(58), runtime;
+            ldrh x16, [x15, #(FUNCDATA_MIN as u32)];
+        // A lone value for several parameters may be an Array to spread.
+            cmp x9, #(1);
+        );
+        self.jit.bcond_label(Cond::Ne, &block_ok);
+        monoasm_arm64!(&mut self.jit,
+            cmp x16, #(1);
+        );
+        self.jit.bcond_label(Cond::Hi, &runtime);
+        monoasm_arm64!(&mut self.jit,
+            block_ok:
+            mov x17, (NIL_VALUE);
+            cmp x9, x16;
+        );
+        self.jit.bcond_label(Cond::Ls, &copy);
+        monoasm_arm64!(&mut self.jit,
+        // More values than parameters: the excess is dropped.
+            mov x9, x16;
+            b copy;
+            runtime:
+            mov x0, (0);
+            ret;
+        );
     }
 
     /// Stamp the method-call inline cache so the JIT can specialize this call

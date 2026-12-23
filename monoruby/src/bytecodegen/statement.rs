@@ -15,10 +15,14 @@ impl<'a> BytecodeGen<'a> {
         use_value: bool,
     ) -> Result<()> {
         let loc = iter.loc;
-        // The counted loop binds one loop variable. `for x, y in 1..3`
-        // is a block of two parameters (`y` is `nil`), so it is left to
-        // `each` (#2795).
+        // `for v in <Integer literal>..<expr>` is a counted loop written
+        // out here, with no call of `Range#each` and no block, while that
+        // is what `Range#each` would do (`gen_counted_for`). It binds one
+        // loop variable: `for x, y in 1..3` is a block of two parameters
+        // (`y` is `nil`), so it is left to `each` (#2795), as is the
+        // endless `1..nil`.
         if param.len() == 1
+            && !self.in_for_each_arm()
             && let NodeKind::Range {
                 start: Some(start),
                 end: Some(end),
@@ -26,102 +30,166 @@ impl<'a> BytecodeGen<'a> {
                 ..
             } = &iter.kind
             && let NodeKind::Integer(_) = start.kind
+            && end.kind != NodeKind::Nil
         {
-            let c_name = self.ident(&param[0].1);
-            let c_outer = param[0].0;
-            let counter = if c_outer == 0 {
-                Counter::Local(self.assign_local(c_name).into())
-            } else {
-                Counter::DynLocal(
-                    c_outer,
-                    self.refer_dynamic_local(c_outer, c_name).unwrap().into(),
-                )
-            };
-
-            let break_dest = self.new_label();
-            let next_dest = self.new_label();
-            let ret = if use_value {
-                Some(self.sp().into())
-            } else {
-                None
-            };
-            let loop_start = self.new_label();
-            let loop_exit = self.new_label();
-            // `redo` restarts the body with the loop variable as the body
-            // left it (CRuby: the block's parameter is not bound again), so
-            // its target is behind the copy of the counter into it.
-            let body_start = self.new_label();
-            self.loop_push(break_dest, next_dest, body_start, ret);
-
-            // +------+
-            // | iter | (when use_value)
-            // +------+
-            // | tmp  |
-            // +------+
-            // | end  |
-            // +------+
-            // | dst  |
-            // +------+
-            let iter = if use_value {
-                Some(self.push().into())
-            } else {
-                None
-            };
-            let tmp = self.push_expr(start.clone())?.into();
-            let end = self.push_expr(end.clone())?.into();
-            if let Some(iter) = iter {
-                self.emit(
-                    BytecodeInst::Range {
-                        ret: iter,
-                        start: tmp,
-                        end,
-                        exclude_end: *exclude_end,
-                    },
-                    loc,
-                );
-            }
-
-            self.apply_loop_head(loop_start, loc);
-            let dst = self.push().into();
-            self.emit(
-                BytecodeInst::Cmp(
-                    if *exclude_end {
-                        CmpKind::Ge
-                    } else {
-                        CmpKind::Gt
-                    },
-                    Some(dst),
-                    (tmp, end),
-                    true,
-                ),
-                loc,
-            );
-            self.pop(); // pop *dst*
-            self.emit_condbr(dst, loop_exit, true, true);
-
-            self.store_counter(counter, tmp, loc);
-            self.apply_label(body_start);
-            self.gen_expr(*body.body, UseMode2::NotUse)?;
-            self.apply_label(next_dest);
-
-            self.inc_reg(tmp, loc);
-            self.emit_br(loop_start);
-
-            self.apply_label(loop_exit);
-            self.pop(); // pop *end*
-            self.pop(); // pop *tmp*
-
-            self.loop_pop();
-            self.apply_label(break_dest);
-            self.emit(BytecodeInst::LoopEnd, loc);
+            let (start, end, exclude_end) = ((*start).clone(), (*end).clone(), *exclude_end);
+            self.gen_counted_for(param, start, end, exclude_end, body, use_value, loc)
         } else {
             let use_mode = if use_value {
                 UseMode2::Push
             } else {
                 UseMode2::NotUse
             };
-            self.gen_each(param, iter, body, use_mode, loc)?;
+            self.gen_each(param, iter, body, use_mode, loc)
         }
+    }
+
+    ///
+    /// `for <param> in <start>..<end>` with an Integer literal *start*.
+    ///
+    /// CRuby's `for` is a call of `each` with a block. The loop is
+    /// compiled twice here, and a test where it is entered picks one
+    /// (`Integer#__for_counted_q`, a constant in compiled code): the
+    /// counted loop — a compare, the body in line and an increment —
+    /// while `Range#each` is the builtin one and so are the operators of
+    /// Integer the loop counts with; otherwise the Range and a call of
+    /// its `each` with the body as a block (#2796). The second copy of
+    /// the body costs its compilation and nothing at run time; a `for`
+    /// inside it is compiled to `each` alone (`ISeqInfo::for_each_arm`).
+    ///
+    fn gen_counted_for(
+        &mut self,
+        param: Vec<(usize, String)>,
+        start: Node,
+        end: Node,
+        exclude_end: bool,
+        body: BlockInfo,
+        use_value: bool,
+        loc: Loc,
+    ) -> Result<()> {
+        let c_name = self.ident(&param[0].1);
+        let c_outer = param[0].0;
+        let counter = if c_outer == 0 {
+            Counter::Local(self.assign_local(c_name).into())
+        } else {
+            Counter::DynLocal(
+                c_outer,
+                self.refer_dynamic_local(c_outer, c_name).unwrap().into(),
+            )
+        };
+        let each_body = body.clone();
+
+        let break_dest = self.new_label();
+        let next_dest = self.new_label();
+        let ret = if use_value {
+            Some(self.sp().into())
+        } else {
+            None
+        };
+        let loop_start = self.new_label();
+        let loop_exit = self.new_label();
+        let each_arm = self.new_label();
+        let for_end = self.new_label();
+        // `redo` restarts the body with the loop variable as the body
+        // left it (CRuby: the block's parameter is not bound again), so
+        // its target is behind the copy of the counter into it.
+        let body_start = self.new_label();
+        self.loop_push(break_dest, next_dest, body_start, ret);
+
+        // +------+
+        // | iter | (when use_value)
+        // +------+
+        // | tmp  |
+        // +------+
+        // | end  |
+        // +------+
+        // | dst  |
+        // +------+
+        let iter = if use_value {
+            Some(self.push().into())
+        } else {
+            None
+        };
+        let tmp: BcReg = self.push_expr(start)?.into();
+        let end: BcReg = self.push_expr(end)?.into();
+
+        // Does the counted loop stand for `each` of this Range?
+        let dst = self.push().into();
+        let mut callsite = CallSite::unary(IdentId::get_id("__for_counted_q"), tmp, Some(dst));
+        callsite.bypass_visibility = true;
+        self.emit_call(callsite, loc);
+        self.pop(); // pop *dst*
+        self.emit_condbr(dst, each_arm, false, false);
+
+        if let Some(iter) = iter {
+            self.emit(
+                BytecodeInst::Range {
+                    ret: iter,
+                    start: tmp,
+                    end,
+                    exclude_end,
+                },
+                loc,
+            );
+        }
+
+        self.apply_loop_head(loop_start, loc);
+        let dst = self.push().into();
+        self.emit(
+            BytecodeInst::Cmp(
+                if exclude_end {
+                    CmpKind::Ge
+                } else {
+                    CmpKind::Gt
+                },
+                Some(dst),
+                (tmp, end),
+                true,
+            ),
+            loc,
+        );
+        self.pop(); // pop *dst*
+        self.emit_condbr(dst, loop_exit, true, true);
+
+        self.store_counter(counter, tmp, loc);
+        self.apply_label(body_start);
+        self.gen_expr(*body.body, UseMode2::NotUse)?;
+        self.apply_label(next_dest);
+
+        self.inc_reg(tmp, loc);
+        self.emit_br(loop_start);
+
+        self.apply_label(loop_exit);
+        self.pop(); // pop *end*
+        self.pop(); // pop *tmp*
+
+        self.loop_pop();
+        self.apply_label(break_dest);
+        self.emit(BytecodeInst::LoopEnd, loc);
+        self.emit_br(for_end);
+
+        // The other arm: `(<tmp>..<end>).each { |<param>| <body> }`,
+        // with *tmp* and *end* on the stack as the test left them.
+        self.push(); // *tmp*
+        self.push(); // *end*
+        self.apply_label(each_arm);
+        self.emit(
+            BytecodeInst::Range {
+                ret: tmp,
+                start: tmp,
+                end,
+                exclude_end,
+            },
+            loc,
+        );
+        self.pop(); // pop *end*: the Range is in *tmp*
+        let optional_params = self.for_block_params(param);
+        let use_mode = match iter {
+            Some(iter) => UseMode2::Store(iter),
+            None => UseMode2::NotUse,
+        };
+        self.gen_each_with_params(optional_params, None, each_body, use_mode, true, loc)?;
+        self.apply_label(for_end);
         Ok(())
     }
 
@@ -858,6 +926,8 @@ mod test {
             "a = []; i = 42; 1.times { for i in 0..3; a << i; end }; a << i; a",
             "a = []; for i in 0..2; a << i; i = i + 10; end; [a, i]",
             "a = []; i = 42; 1.times { for i in 0..2; a << i; i = i + 10; end }; [a, i]",
+            "for i in 1..nil; break i if i > 2; end",
+            "a = []; for i in 1...nil; a << i; break if i > 2; end; a",
         ]);
     }
 
@@ -873,6 +943,188 @@ mod test {
             "$a = []; for $x, @y in 1..2; $a << [$x, @y]; end; $a",
             "for x, y in 1..3; end",
             "for x, y in 1..3; break x + 10 if x == 2; end",
+        ]);
+    }
+
+    /// What the cases below run: `for` loops over a literal Integer
+    /// Range in every shape the counted loop has (a literal or a computed
+    /// end, a nest, the loop's value, `break` / `next`, a loop variable of
+    /// an enclosing scope, a non-local target, a local born in the body).
+    const COUNTED_FORS: &str = r##"
+        def lit; a = []; for x in 1..3; a << x; end; a; end
+        def upto(n); a = []; for x in 1..n; a << x; end; a << x; a; end
+        def excl(n); a = []; for x in 0...n; a << x; end; a; end
+        def nest(n)
+          a = []
+          for i in 1..n
+            for j in 0...n
+              for k in 0..1
+                a << i * 100 + j * 10 + k
+              end
+            end
+          end
+          a
+        end
+        def value(n) = [(for x in 1..n; end), (for x in 1..n; break x * 2; end)]
+        def skip(n); a = []; for x in 1..n; next if x.odd?; a << x; end; a; end
+        def outer(n); x = 0; a = []; 1.times { for x in 1..n; a << x; end }; a << x; a; end
+        def ivar(n); for @v in 1..n; end; @v; end
+        def born(n); for x in 1..n; y = x; end; y; end
+        def ret(n); for x in 1..n; return x; end; :none; end
+        def sum(n); s = 0; for x in 1..n; s += x; end; s; end
+        def all = [lit, upto(3), excl(3), nest(2), value(3), skip(4), outer(2), ivar(2), born(3), ret(3), sum(100)]
+    "##;
+
+    /// #2796: a `for` over a literal Integer Range is a call of
+    /// `Range#each` as the program has it. The redefinition comes after
+    /// the loops have been compiled, and goes away again.
+    #[test]
+    fn for_range_calls_a_redefined_each() {
+        run_test_once(
+            &[
+                COUNTED_FORS,
+                r##"
+            res = []
+            x = nil
+            40.times { x = all }
+            res << x
+            class Range
+              alias_method :__builtin_each, :each
+              def each; yield 7; yield 8, 9; end
+            end
+            40.times { x = all }
+            res << x
+            class Range
+              alias_method :each, :__builtin_each
+            end
+            40.times { x = all }
+            res << x
+            # Wrapped: another method, although it walks the same.
+            class Range
+              def each(&b) = __builtin_each(&b)
+            end
+            res << all
+            class Range
+              alias_method :each, :__builtin_each
+            end
+            res << all
+            "##,
+            ]
+            .concat(),
+        );
+    }
+
+    /// The same for an `each` that a module prepended to Range brings.
+    #[test]
+    fn for_range_calls_a_prepended_each() {
+        run_test_once(
+            &[
+                COUNTED_FORS,
+                r##"
+            res = []
+            x = nil
+            40.times { x = all }
+            res << x
+            module ForEachTwice
+              def each; super { |v| yield v; yield v }; end
+            end
+            Range.prepend(ForEachTwice)
+            40.times { x = all }
+            res << x
+            "##,
+            ]
+            .concat(),
+        );
+    }
+
+    /// CRuby's `Range#each` over two Integers calls no method of
+    /// Integer, so a redefined `Integer#+` / `#>` / `#>=` does not change
+    /// how many times the loop runs.
+    #[test]
+    fn for_range_ignores_redefined_integer_operators() {
+        run_test_once(
+            &[
+                COUNTED_FORS,
+                r##"
+            res = []
+            x = nil
+            40.times { x = all }
+            res << x
+            class Integer
+              alias_method :__plus, :+
+              alias_method :__gt, :>
+              alias_method :__ge, :>=
+              def +(o) = __plus(o).__plus(1)
+            end
+            # Often enough for the loops to be compiled again.
+            10.times { x = [lit, upto(3), excl(3), skip(4), ret(3), sum(4)] }
+            class Integer
+              alias_method :+, :__plus
+              def >(o) = true
+              def >=(o) = true
+            end
+            y = [lit, upto(3), excl(3), nest(2), value(3), outer(2), born(3), sum(4)]
+            class Integer
+              alias_method :>, :__gt
+              alias_method :>=, :__ge
+            end
+            res << x << y
+            40.times { x = all }
+            res << x
+            "##,
+            ]
+            .concat(),
+        );
+    }
+
+    /// An end that is a number but no Fixnum: the counted loop compares
+    /// with it as `Range#each` does.
+    #[test]
+    fn for_range_with_an_end_that_is_no_fixnum() {
+        run_test(
+            r##"
+            def upto(n); a = []; for x in 1..n; a << x; break if a.size > 4; end; a; end
+            def below(n); a = []; for x in 1...n; a << x; break if a.size > 4; end; a; end
+            [
+              upto(3.5), below(3.0), below(3.5), upto(-1.5), upto(2**70), below(2**64 - 2**64 + 3),
+              upto(Float::INFINITY), upto(3r), upto(2.9),
+            ]
+            "##,
+        );
+    }
+
+    /// The body of a `for` that is a block (every `for` but the counted
+    /// loop, and that one's `each` arm) shares the enclosing scope:
+    /// what a definition is made on or under is an expression of that
+    /// scope (#2819), `||=` may be the first to name a local, and a block
+    /// parameter's default sees the block's own parameters (#2808).
+    #[test]
+    fn for_body_as_a_block_keeps_the_enclosing_scope() {
+        run_tests(&[
+            "for i in [1]; o = Object.new; class << o; def q = 1; end; r = o.q; end; r",
+            "for i in [1]; o = Object.new; 2.times { class << o; FBQ ||= :q; end }; r = o.singleton_class.const_get(:FBQ); end; r",
+            "for i in [1]; o = Object.new; class << o; FBW ||= :q; end; r = o.singleton_class.const_get(:FBW); end; r",
+            "for i in [1]; sup = String; class FbA < sup; end; r = FbA.superclass; end; r",
+            "for i in [1]; m = Module.new; class m::FbB; end; module m::FbM; end; r = m.constants.sort; end; r",
+            "for i in [1]; sup = String; 1.times { class FbC < sup; end }; r = FbC.superclass; end; r",
+            "for i in [1]; o = Object.new; def o.foo = 7; r = o.foo; end; r",
+            "for i in [1]; o = Object.new; 1.times { def o.bar = 8 }; r = o.bar; end; r",
+            "def fb_m; for i in [1, 2]; zz ||= i; yy = (yy || 0) + i; end; [zz, yy]; end; fb_m",
+            "for i in [1]; r = [->(a, b = a) { b }.call(5), ->(a = a) { a }.call, ->(a, k: a) { k }.call(6)]; end; r",
+            "for i in [1]; c = 3; r = [[1, 2]].map { |a, b = a| a + b + c }; l = ->(x, y = x + c) { [x, y] }.(2); end; [r, l]",
+            // The same in the `each` arm of the counted loop.
+            "class Range; alias_method :__fb_each, :each; def each(&b) = __fb_each(&b); end
+             begin
+               for i in 0..0
+                 o = Object.new; class << o; def q = 1; end; def o.foo = 7
+                 sup = Array; class FbD < sup; end
+                 zz ||= 5
+                 r = [o.q, o.foo, FbD.superclass, zz, ->(a, b = a) { b }.call(5)]
+               end
+             ensure
+               class Range; alias_method :each, :__fb_each; end
+             end
+             r",
         ]);
     }
 

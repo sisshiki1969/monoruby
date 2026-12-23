@@ -33,7 +33,9 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin_class_func(kernel_class, "__loading_extension", loading_extension, 0);
     globals.define_builtin(
         kernel_class,
-        builtin("nil?", nil, 0).inline(inline_gen2!(kernel_nil)),
+        builtin("nil?", nil, 0)
+            .inline(inline_gen2!(kernel_nil))
+            .any_receiver(),
     );
     globals.define_builtin(
         kernel_class,
@@ -285,6 +287,16 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin("__each_is_array_each", kernel_each_is_array_each, 0).private(),
     );
+    // `rb_yield_force_blockarg` for the blocks of `Enumerable`
+    // (`builtins/enumerable.rb`).
+    globals.define_builtin(
+        kernel_class,
+        builtin("__block_lambda?", kernel_block_lambda, 0).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin("__lambda_args", kernel_lambda_args, 1).private(),
+    );
     globals.define_builtin(kernel_class, builtin("__undef", kernel_undef, 0).private());
     // `rb_equal` for the Ruby-level searches (`Array#rindex` / `assoc` /
     // `rassoc`, `Enumerable#include?` / `find_index`), which need the
@@ -425,7 +437,9 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     // Kernel methods (matching CRuby: these are defined on Kernel, not Object)
     globals.define_builtin(
         kernel_class,
-        builtin("class", class, 0).inline(inline_gen2!(kernel_class_gen)),
+        builtin("class", class, 0)
+            .inline(inline_gen2!(kernel_class_gen))
+            .any_receiver(),
     );
     let kernel_hash = globals.define_builtin_func(kernel_class, "hash", hash, 0);
     globals.store.set_kernel_hash_fid(kernel_hash);
@@ -469,7 +483,8 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin(
         kernel_class,
         builtin("object_id", super::object::object_id, 0)
-            .inline(inline_gen2!(super::object::object_object_id)),
+            .inline(inline_gen2!(super::object::object_object_id))
+            .any_receiver(),
     );
     let respond_to_fid = globals.define_builtin(
         kernel_class,
@@ -489,7 +504,9 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin_sig("instance_of?", INSTANCE_OF_SIG).inline(inline_gen2!(kernel_instance_of)),
+        builtin_sig("instance_of?", INSTANCE_OF_SIG)
+            .inline(inline_gen2!(kernel_instance_of))
+            .any_receiver(),
     );
     globals.define_builtin(
         kernel_class,
@@ -512,7 +529,8 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin_sig("is_a?", IS_A_SIG)
             .aliases(&["kind_of?"])
-            .inline(inline_gen2!(kernel_is_a)),
+            .inline(inline_gen2!(kernel_is_a))
+            .any_receiver(),
     );
     let send_fid = globals.define_builtin(
         kernel_class,
@@ -2760,6 +2778,12 @@ fn swallowed_by_protect(e: &MonorubyErr) -> bool {
     )
 }
 
+/// *s* as `String#inspect` writes it: how the `invalid value for …`
+/// messages quote the string they refuse (`%+"PRIsVALUE`).
+fn inspect_str(s: &str) -> String {
+    format!("\"{}\"", RStringInner::from_str(s).inspect())
+}
+
 /// Parse `s` as an integer literal the way `Kernel#Integer(s, base)`
 /// does. `base` may be 0 (auto-detect from a `0x`/`0b`/`0o`/`0d`
 /// prefix or a leading `0`) or a value in `2..=36`. Returns the same
@@ -2767,9 +2791,11 @@ fn swallowed_by_protect(e: &MonorubyErr) -> bool {
 /// original input, quoted).
 pub(crate) fn parse_kernel_integer(s: &str, given_base: u32) -> Result<Value> {
     let raw = s;
-    let invalid = || MonorubyErr::argumenterr(format!("invalid value for Integer(): \"{}\"", raw));
-    // CRuby trims leading/trailing whitespace.
-    let trimmed = s.trim();
+    let invalid =
+        || MonorubyErr::argumenterr(format!("invalid value for Integer(): {}", inspect_str(raw)));
+    // CRuby trims leading/trailing whitespace: `ISSPACE`, not
+    // Unicode's (#2787).
+    let trimmed = super::string::trim_c_space(s);
     if trimmed.is_empty() {
         return Err(invalid());
     }
@@ -2792,8 +2818,8 @@ pub(crate) fn parse_kernel_integer(s: &str, given_base: u32) -> Result<Value> {
     }
     // Prefix detection. When `given_base == 0`, infer from the prefix
     // (or a leading `0` ⇒ octal). When `given_base != 0`, accept a
-    // matching prefix and reject a conflicting one.
-    let (effective_base, mut digits_start) = detect_base(&bytes[i..], given_base, &invalid)?;
+    // matching prefix; any other is read as digits.
+    let (effective_base, mut digits_start) = detect_base(&bytes[i..], given_base);
     digits_start += i;
     let digits = &bytes[digits_start..];
     if digits.is_empty() {
@@ -2832,11 +2858,7 @@ pub(crate) fn parse_kernel_integer(s: &str, given_base: u32) -> Result<Value> {
     Ok(Value::bigint(signed))
 }
 
-fn detect_base(
-    bytes: &[u8],
-    given_base: u32,
-    invalid: &dyn Fn() -> MonorubyErr,
-) -> Result<(u32, usize)> {
+fn detect_base(bytes: &[u8], given_base: u32) -> (u32, usize) {
     // Look at the leading two bytes for `0X`-style prefixes.
     let prefix_base = if bytes.len() >= 2 && bytes[0] == b'0' {
         match bytes[1] {
@@ -2850,15 +2872,15 @@ fn detect_base(
         None
     };
     match (given_base, prefix_base) {
-        (0, Some((b, off))) => Ok((b, off)),
+        (0, Some((b, off))) => (b, off),
         // Leading `0` followed by digit(s) → octal under autodetect.
-        (0, None) if bytes.len() >= 2 && bytes[0] == b'0' && bytes[1].is_ascii_digit() => {
-            Ok((8, 1))
-        }
-        (0, None) => Ok((10, 0)),
-        (b, Some((pb, off))) if b == pb => Ok((b, off)),
-        (_, Some(_)) => Err(invalid()),
-        (b, None) => Ok((b, 0)),
+        (0, None) if bytes.len() >= 2 && bytes[0] == b'0' && bytes[1].is_ascii_digit() => (8, 1),
+        (0, None) => (10, 0),
+        (b, Some((pb, off))) if b == pb => (b, off),
+        // A prefix of another base is no prefix: its letter is a digit
+        // (`Integer("0b11", 16)` is 0xb11) or the string is refused
+        // where the digits are read (`Integer("0x1f", 10)`).
+        (b, _) => (b, 0),
     }
 }
 
@@ -2885,8 +2907,15 @@ fn is_digit_for_base(b: u8, base: u32) -> bool {
 /// for Float(): \"...\"")` with the original input quoted.
 pub(crate) fn parse_kernel_float(s: &str) -> Result<Value> {
     let raw = s;
-    let invalid = || MonorubyErr::argumenterr(format!("invalid value for Float(): \"{}\"", raw));
-    let trimmed = s.trim();
+    let invalid =
+        || MonorubyErr::argumenterr(format!("invalid value for Float(): {}", inspect_str(raw)));
+    // `rb_str_to_dbl` with `badcheck`.
+    if s.contains('\0') {
+        return Err(MonorubyErr::argumenterr(
+            "string for Float contains null byte",
+        ));
+    }
+    let trimmed = super::string::trim_c_space(s);
     if trimmed.is_empty() {
         return Err(invalid());
     }
@@ -2903,7 +2932,9 @@ pub(crate) fn parse_kernel_float(s: &str) -> Result<Value> {
         }
         _ => false,
     };
-    if i >= bytes.len() {
+    // One sign only: `Float("--12")` is refused, and Rust's parser
+    // would take the second.
+    if i >= bytes.len() || matches!(bytes[i], b'+' | b'-') {
         return Err(invalid());
     }
     // Hex prefix branch.
@@ -3370,8 +3401,8 @@ fn parse_complex_string(globals: &mut Globals, b: &RStringInner) -> Result<Value
             Ok(Value::complex(re, im))
         }
         None => Err(MonorubyErr::argumenterr(format!(
-            "invalid value for convert(): {:?}",
-            original
+            "invalid value for convert(): {}",
+            inspect_str(original)
         ))),
     }
 }
@@ -3379,7 +3410,7 @@ fn parse_complex_string(globals: &mut Globals, b: &RStringInner) -> Result<Value
 /// Parse a complex literal string into `(real, imaginary)` `Value`s.
 /// Returns `None` for any unrecognised / garbage input.
 fn parse_complex_literal(s: &str) -> Option<(Value, Value)> {
-    let s = s.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r');
+    let s = super::string::trim_c_space(s);
     if s.is_empty() {
         return Some((Value::integer(0), Value::integer(0)));
     }
@@ -3467,15 +3498,22 @@ fn find_complex_sign_split(s: &str) -> Option<usize> {
 /// Parse a single real component: an integer, float, or `a/b` rational.
 /// Returns `None` for garbage (including `Infinity`/`NaN`).
 fn parse_complex_component(s: &str) -> Option<Value> {
-    let s = s.trim();
+    // No blank is skipped in here: `read_comp` allows none inside a
+    // number, and the caller has taken the ones around the whole
+    // string off (#2787).
     if s.is_empty() {
         return None;
     }
     // Rational `a/b`.
     if let Some(slash) = s.find('/') {
-        let num = s[..slash].trim();
-        let den = s[slash + 1..].trim();
+        let num = &s[..slash];
+        let den = &s[slash + 1..];
         let n: i64 = parse_strict_int(num)?;
+        // The denominator carries no sign (`Complex("1/-3")` is
+        // refused).
+        if !den.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
         let d: i64 = parse_strict_int(den)?;
         if d == 0 {
             return None;
@@ -3498,7 +3536,6 @@ fn parse_complex_component(s: &str) -> Option<Value> {
 /// Parse a strict optionally-signed decimal integer. Rejects empty and
 /// any non-digit characters.
 fn parse_strict_int(s: &str) -> Option<i64> {
-    let s = s.trim();
     if s.is_empty() {
         return None;
     }
@@ -3774,7 +3811,8 @@ pub(crate) fn parse_rational_str(s: &str, strict: bool) -> Option<(num::BigInt, 
         Some((num, den))
     }
 
-    let s = s.trim();
+    // `skip_ws` in CRuby's `parse_rat` is C's `isspace` (#2787).
+    let s = super::string::trim_c_space(s);
     let mut p = P { b: s.as_bytes(), i: 0 };
     let (mut num, mut den) = number(&mut p, true)?;
     if p.peek() == Some(b'/') {
@@ -3808,7 +3846,8 @@ fn rational_from_str(s: &str) -> Result<RationalInner> {
             Ok(RationalInner::new(num, den))
         }
         None => Err(MonorubyErr::argumenterr(format!(
-            "invalid value for convert(): {s:?}"
+            "invalid value for convert(): {}",
+            inspect_str(s)
         ))),
     }
 }
@@ -6369,8 +6408,20 @@ fn kernel_is_a(
             state.def_C(dst, Immediate::bool(result));
         }
         true
+    } else if class_predicate_under_set_guard(state, ir, ctx, recv, dst, answer) {
+        true
     } else {
-        class_predicate_under_set_guard(state, ir, ctx, recv, dst, answer)
+        // No class to answer for: a multi-class dispatch arm, a set with
+        // a member the compile-time walk cannot answer for, or the
+        // residual of a receiver dispatch, where all that is known is
+        // that the receiver resolves the name to this method. Ask the
+        // receiver's class at run time, as `Klass === v` does: any Value,
+        // in any representation.
+        if let Some(dst) = dst {
+            ctx.kind_of_any_class(state, ir, recv, target_id);
+            state.def_rax2acc(ir, dst);
+        }
+        true
     }
 }
 
@@ -6589,7 +6640,24 @@ fn builtin_enumerator(
 /// [https://docs.ruby-lang.org/ja/latest/method/Object/i/clone.html]
 #[monoruby_builtin]
 fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let self_val = lfp.self_val();
+    dup_object(vm, globals, lfp.self_val())
+}
+
+/// `Kernel#dup` for a class with a faster `dup` of its own for the plain
+/// receiver (`Hash#dup`): the receivers that are not plain are handed
+/// here. Out of line, so that the fast path does not carry this body.
+#[inline(never)]
+pub(super) fn dup_generic(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+) -> Result<Value> {
+    dup_object(vm, globals, self_val)
+}
+
+/// `Kernel#dup` of *self_val* (CRuby's `rb_obj_dup`).
+#[inline(always)]
+fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Result<Value> {
     if let Some(module) = self_val.is_class_or_module() {
         if module.id() == BASIC_OBJECT_CLASS {
             return Err(MonorubyErr::typeerr("can't copy the root class"));
@@ -6624,12 +6692,15 @@ fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     // produces a same-class copy, so the default `initialize_copy`
     // validation would always pass. This is the hot path for
     // `String#dup`, `Object#dup`, … (CRuby skips it the same way).
+    // A bare String never runs one, whatever `String#initialize_copy`
+    // has become: it is copied by `rb_str_dup_m` itself.
     let version = Globals::class_version();
-    if globals.store.uses_default_copy_hooks(copy.class(), version) {
+    if globals.store.uses_default_copy_hooks(copy.class(), version) || is_bare_string(self_val) {
         return Ok(copy);
     }
     // Run the `initialize_dup` hook (default validates; a subclass may
     // override it). Root `copy` across the dispatch (it allocates).
+    blank_before_copy_hooks(&mut copy);
     let temp = vm.temp_len();
     vm.temp_push(copy);
     vm.invoke_method_inner(
@@ -6642,6 +6713,24 @@ fn dup(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     )?;
     vm.temp_clear(temp);
     Ok(copy)
+}
+
+/// Empty the shallow copy of a String, an Array, a Hash or a Set that is
+/// about to be handed to copy hooks of the program's. CRuby allocates
+/// the copy (`rb_obj_alloc`: `""` in BINARY, `[]`, `{}` with no default,
+/// an empty Set) and leaves its contents to `initialize_copy`, which is
+/// `replace` in these classes: a hook that does not reach it by `super`
+/// has an empty copy, and one that does sees it empty until then. The
+/// instance variables are copied before the hooks, there as here.
+fn blank_before_copy_hooks(copy: &mut Value) {
+    match copy.ty() {
+        Some(ObjTy::ARRAY) => copy.as_array().clear(),
+        Some(ObjTy::HASH) => copy
+            .as_hash()
+            .replace_inner(HashmapInner::new(RubyMap::default())),
+        Some(ObjTy::STRING) => *copy.as_rstring_inner_mut() = RStringInner::bytes(&[]),
+        _ => {}
+    }
 }
 
 /// CRuby's `BARE_STRING_P`: a String of class `String` itself that has no
@@ -6692,7 +6781,32 @@ fn clone_val(
     _: BytecodePtr,
     #[kw(freeze)] freeze_arg: Option<Value>,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
+    clone_object(vm, globals, lfp.self_val(), freeze_arg)
+}
+
+/// `Kernel#clone` for a class with a faster `clone` of its own for the
+/// plain call (`Array#clone`, `Hash#clone`): the rest is handed here —
+/// a `freeze:`, a receiver with a singleton class. Out of line, so that
+/// the fast path does not carry this body.
+#[inline(never)]
+pub(super) fn clone_generic(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    freeze_arg: Option<Value>,
+) -> Result<Value> {
+    clone_object(vm, globals, self_val, freeze_arg)
+}
+
+/// `Kernel#clone` of *self_val* (CRuby's `rb_obj_clone2`), *freeze_arg*
+/// being the `freeze:` keyword.
+#[inline(always)]
+fn clone_object(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+    freeze_arg: Option<Value>,
+) -> Result<Value> {
     // `freeze:` keyword (slot 0): `None` = not passed, `Some(v)` = passed
     // (including `Some(nil)`). Only nil / true / false are accepted.
     if let Some(v) = freeze_arg {
@@ -6740,6 +6854,7 @@ fn clone_val(
         // forward it as a keyword argument (matching CRuby), so a hook that does
         // not accept keywords raises ArgumentError. Root `copy` across the
         // dispatch (it allocates).
+        blank_before_copy_hooks(&mut copy);
         let temp = vm.temp_len();
         vm.temp_push(copy);
         let kw = if let Some(v) = freeze_arg {
@@ -7081,6 +7196,83 @@ fn kernel_rb_equal(
     arg1: Value,
 ) -> Result<Value> {
     Ok(Value::bool(vm.rb_equal(globals, arg0, arg1)?))
+}
+
+/// The body of the block the method of the calling Ruby frame was given,
+/// when that block is a lambda written in Ruby (`&->(a, b) { }`, a
+/// `lambda { }`): the one kind of block whose parameters are bound the way
+/// a method's are, where `rb_yield_force_blockarg` binds them the way a
+/// block's are.
+///
+/// A lambda literal written as the block argument itself
+/// (`select(&->(a, b) { })`) is handed over as a literal block is, without
+/// a Proc; its body says what it is either way. A `Method#to_proc` or a
+/// `Symbol#to_proc` body takes the one packed value whichever way it is
+/// called.
+fn calling_lambda_block(vm: &Executor, globals: &Globals) -> Option<FuncId> {
+    let bh = vm.cfp().prev()?.lfp().yield_home().block()?;
+    let func_id = match bh.try_proxy() {
+        Some((func_id, _)) => func_id,
+        None => bh.try_proc()?.func_id(),
+    };
+    let info = &globals.store[func_id];
+    (info.is_iseq().is_some() && !info.is_block_style()).then_some(func_id)
+}
+
+/// `Kernel#__block_lambda?`: whether the block of the calling method is
+/// a lambda written in Ruby ([`calling_lambda_block`]).
+///
+/// CRuby's `enum_yield` hands several values to the block as one Array
+/// through `rb_yield_force_blockarg`, which binds the parameters of a
+/// lambda the way it binds a block's: the Array is spread over them, nil
+/// for the ones left over, the rest dropped. Nothing a Ruby method can
+/// write does that to a lambda, so the methods of `Enumerable` that yield
+/// this way ask here (once, at the first yield of several values) and
+/// yield the arguments [`kernel_lambda_args`] makes of the Array (#2717).
+#[monoruby_builtin]
+fn kernel_block_lambda(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+) -> Result<Value> {
+    Ok(Value::bool(calling_lambda_block(vm, globals).is_some()))
+}
+
+/// `Kernel#__lambda_args(ary)`: the arguments that bind the parameters of
+/// the calling method's lambda block ([`calling_lambda_block`]) the way a
+/// block of the same parameters binds the lone Array *ary*, as an Array to
+/// spread into the `yield`.
+///
+/// That is *ary*'s elements when a block would take them one by one
+/// (`FuncInfo::spreads_lone_array`) and *ary* itself otherwise, with nil
+/// for the required parameters left over and without the values past the
+/// last parameter, which a lambda would refuse. Keywords are left to the
+/// call, as a block's are.
+#[monoruby_builtin]
+fn kernel_lambda_args(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    _: Lfp,
+    _: BytecodePtr,
+    arg0: Value,
+) -> Result<Value> {
+    let Some(func_id) = calling_lambda_block(vm, globals) else {
+        return Ok(Value::array1(arg0));
+    };
+    let info = &globals.store[func_id];
+    let mut args = match arg0.try_array_ty() {
+        Some(ary) if info.spreads_lone_array() => ary.to_vec(),
+        _ => vec![arg0],
+    };
+    let min = info.min_positional_args();
+    let max = info.max_positional_args();
+    if args.len() < min {
+        args.resize(min, Value::nil());
+    } else if args.len() > max && !info.is_explicit_rest() {
+        args.truncate(max);
+    }
+    Ok(Value::array_from_vec(args))
 }
 
 /// `Kernel#__each_is_array_each`: whether `self` is an Array whose
@@ -7801,7 +7993,7 @@ fn class(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 /// survives it, so an IO's class is read when asked for.
 fn kernel_class_gen(
     state: &mut AbstractState,
-    _: &mut AsmIr,
+    ir: &mut AsmIr,
     _: &JitContext,
     store: &Store,
     callid: CallSiteId,
@@ -7813,17 +8005,49 @@ fn kernel_class_gen(
         return false;
     }
     // Synthetic classes (e.g. BOOL_CLASS) have no backing Module object.
-    let Some(module) = recv_class.and_then(|class| store[class.id()].try_get_module()) else {
-        return false;
-    };
-    let real = module.get_real_class();
-    if real.id() == IO_CLASS || store[IO_CLASS].get_module().is_ancestor_of(real) {
-        return false;
+    if let Some(module) = recv_class.and_then(|class| store[class.id()].try_get_module()) {
+        let real = module.get_real_class();
+        if !(real.id() == IO_CLASS || store[IO_CLASS].get_module().is_ancestor_of(real)) {
+            if let Some(dst) = callsite.dst {
+                state.def_C(dst, real.as_val());
+            }
+            return true;
+        }
     }
+    // No class proven (a multi-class dispatch arm, the class-set guard,
+    // the residual of a receiver dispatch), or one whose instances may
+    // change class: ask the receiver, without a method frame.
     if let Some(dst) = callsite.dst {
-        state.def_C(dst, real.as_val());
+        state.load(ir, callsite.recv, GP::Rdx);
+        let using_fpr = state.get_using_fpr(ir);
+        ir.fpr_save(using_fpr);
+        ir.inline(|r#gen, _, _, _| r#gen.emit_call_2args(real_class_of as *const () as u64));
+        ir.fpr_restore(using_fpr);
+        state.def_rax2acc(ir, dst);
     }
     true
+}
+
+/// `Kernel#class` for [`kernel_class_gen`], in `emit_call_2args`'s ABI.
+extern "C" fn real_class_of(
+    _: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    _: Value,
+) -> Value {
+    recv.real_class(&globals.store).as_val()
+}
+
+/// `Kernel#instance_of?` for [`kernel_instance_of`], in
+/// `emit_call_2args`'s ABI. *class* is a class or module (a literal at
+/// the call site).
+extern "C" fn instance_of_class(
+    _: &mut Executor,
+    globals: &mut Globals,
+    recv: Value,
+    class: Value,
+) -> Value {
+    Value::bool(recv.real_class(&globals.store).as_val().id() == class.id())
 }
 
 ///
@@ -7910,10 +8134,25 @@ fn kernel_instance_of(
             state.def_C(dst, Immediate::bool(result));
         }
         true
-    } else {
+    } else if class_predicate_under_set_guard(state, ir, ctx, recv, dst, answer) {
         // Under a same-target membership guard: a function of the admitted
         // class (see `kernel_is_a`).
-        class_predicate_under_set_guard(state, ir, ctx, recv, dst, answer)
+        true
+    } else {
+        // No class to answer for (see `kernel_is_a`): compare the
+        // receiver's real class at run time, without a method frame.
+        if let Some(dst) = dst {
+            state.load(ir, recv, GP::Rdx);
+            state.load(ir, args, GP::Rcx);
+            let using_fpr = state.get_using_fpr(ir);
+            ir.fpr_save(using_fpr);
+            ir.inline(|r#gen, _, _, _| {
+                r#gen.emit_call_2args(instance_of_class as *const () as u64)
+            });
+            ir.fpr_restore(using_fpr);
+            state.def_rax2acc(ir, dst);
+        }
+        true
     }
 }
 

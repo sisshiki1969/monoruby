@@ -673,6 +673,34 @@ impl Store {
             .collect()
     }
 
+    ///
+    /// What the receivers that went through *callid*'s generic send
+    /// resolved its name to: the entries of its cache, each as its class
+    /// (the key the compiled probe uses), its target and its hit count.
+    /// Empty when the site never compiled one. An entry resolved under an
+    /// older class version is listed too: this is a hint of where the
+    /// traffic goes, and no proof of anything.
+    ///
+    pub(crate) fn generic_send_targets(
+        &self,
+        callid: CallSiteId,
+    ) -> Vec<(CachedClass, FuncId, u32)> {
+        let sites = self.megamorphic_sites.borrow();
+        let Some(cache) = sites.get(&callid).and_then(|site| site.cache) else {
+            return vec![];
+        };
+        // SAFETY: as in `generic_send_hits`.
+        let cache = unsafe { cache.as_ref() };
+        cache
+            .ways
+            .iter()
+            .filter_map(|way| {
+                let class = CachedClass::from_class(ClassId::from(way.class)?);
+                Some((class, FuncId::new(way.fid), way.hits))
+            })
+            .collect()
+    }
+
     /// The classes *callid*'s class-set guard was last compiled with.
     pub(crate) fn set_guard_members(&self, callid: CallSiteId) -> Vec<CachedClass> {
         self.megamorphic_sites
@@ -936,6 +964,19 @@ impl CallSiteInfo {
             KwElem::Kw(name) => order[i + 1..].contains(&KwElem::Kw(name)),
             KwElem::Splat => false,
         }
+    }
+
+    /// No splat, no keyword and no `**hash` at this site.
+    pub(crate) fn positional_only(&self) -> bool {
+        self.extra.is_none()
+    }
+
+    /// The keywords of a site that passes literal `k: v` pairs and
+    /// nothing else out of the ordinary: no splat and no `**hash`.
+    pub(crate) fn literal_keywords(&self) -> Option<&CallSiteExtra> {
+        self.extra
+            .as_deref()
+            .filter(|e| e.splat_pos.is_empty() && e.hash_splat_pos.is_empty())
     }
 
     pub fn kw_may_exists(&self) -> bool {

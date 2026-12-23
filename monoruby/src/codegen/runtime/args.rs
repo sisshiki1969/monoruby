@@ -46,6 +46,36 @@ pub(crate) fn set_frame_arguments(
             return Ok(());
         }
     }
+    // The two shapes most calls that reach the binder have: positional
+    // arguments only, or positional arguments and literal `k: v` pairs,
+    // with no splat and no `**hash` at the site. Nothing has to be
+    // converted, spread or asked, so the values go straight to their
+    // slots. Left to the general path: a lone value to a block that may
+    // spread it, a `**nil` or `ruby2_keywords` callee, and a keyword the
+    // callee has no parameter for (which is reported there).
+    {
+        let cs = &globals.store[callid];
+        let callee = &globals.store[callee_fid];
+        let keywords = cs.literal_keywords();
+        if (cs.positional_only() || (keywords.is_some() && !callee.no_keyword()))
+            && !cs.forwarding
+            && !callee.forbid_keyword()
+            && !callee.ruby2_keywords()
+            && !(callee.single_arg_expand() && cs.pos_num == 1)
+        {
+            let src = caller_lfp.register_ptr(cs.args) as *const Value;
+            fill_positional_args2(callee_lfp, callee, src, cs.pos_num)?;
+            match keywords {
+                None if callee.no_keyword() => return Ok(()),
+                None => return handle_keyword_simple(callee, callee_lfp),
+                Some(keywords) => {
+                    if bind_literal_keywords(callee, cs, keywords, callee_lfp, caller_lfp)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     // Forwarding callsites (`g(x.., ...)` — most importantly the
     // `o.initialize(...)` in a Ruby-level `Class#new`) have a statically
     // known shape; route them through the same direct positional build
@@ -1074,19 +1104,25 @@ fn set_callee_frame_arguments(
     {
         let callsite = &globals.store[callid];
         let callee = &globals.store[callee_fid];
-        if !callsite.kw_may_exists()
-            && callee.no_keyword()
-            && !callee.forbid_keyword()
-            && !callee.ruby2_keywords()
-        {
+        if !callsite.kw_may_exists() && !callee.forbid_keyword() && !callee.ruby2_keywords() {
             let src = caller_lfp.register_ptr(callsite.args) as *const Value;
-            if callsite.has_splat() {
+            let lone_block_arg = callee.single_arg_expand() && callsite.pos_num == 1;
+            if !callee.no_keyword() {
+                // A callee with keyword parameters, handed none: they stay
+                // unbound and `**kwrest` is nil, as on the JIT's simple
+                // path (`set_frame_arguments_simple`). `clone` — which
+                // takes `freeze:` and is seldom given it — lands here.
+                if !callsite.has_splat() && !lone_block_arg {
+                    fill_positional_args2(callee_lfp, callee, src, callsite.pos_num)?;
+                    return handle_keyword_simple(callee, callee_lfp);
+                }
+            } else if callsite.has_splat() {
                 // `f(*a)`, `yield(x, *a)`: the same binding once the
                 // splats are spread, unless a value has to be asked.
                 if bind_splat_args(globals, callee_lfp, callee, callsite, src)? {
                     return Ok(());
                 }
-            } else if !callee.single_arg_expand() || callsite.pos_num != 1 {
+            } else if !lone_block_arg {
                 return fill_positional_args2(callee_lfp, callee, src, callsite.pos_num);
             } else if bind_lone_block_arg(globals, callee_lfp, callee, src)? {
                 // One value to a block that auto-splats a lone argument: an
@@ -1721,6 +1757,91 @@ fn any_keyword_passed(
     Ok(false)
 }
 
+///
+/// Bind the literal `k: v` pairs of *cs*, a site with no splat and no
+/// `**hash`, to the keyword parameters of *callee*, which has some.
+///
+/// `Ok(false)` when a pair names no parameter and there is no `**kwrest`
+/// to take it: the caller binds again through the general path, which
+/// reports the unknown keywords in CRuby's order and wording.
+///
+#[inline(always)]
+fn bind_literal_keywords(
+    callee: &FuncInfo,
+    cs: &CallSiteInfo,
+    extra: &CallSiteExtra,
+    callee_lfp: Lfp,
+    caller_lfp: Lfp,
+) -> Result<bool> {
+    let names = callee.kw_names();
+    let order = &extra.kw_order[..];
+    // The keyword parameters' slots and the site's keyword window, both
+    // downward in memory.
+    let dst = callee_lfp.register_ptr(callee.kw_reg_pos());
+    let src = caller_lfp.register_ptr(cs.kw_pos) as *const Value;
+    let mut bound = 0;
+    let mut missing = false;
+    for (id, name) in names.iter().enumerate() {
+        // The last pair of a key written twice is the one passed
+        // (`CallSiteInfo::kw_overwritten_literal`).
+        let v = match order.iter().rposition(|e| *e == KwElem::Kw(*name)) {
+            Some(i) => {
+                bound += 1;
+                // SAFETY: the keyword window of the site is `order.len()`
+                // registers of the caller frame, all written.
+                Some(unsafe { *src.sub(i) })
+            }
+            None => {
+                missing |= callee.kw_is_required(id);
+                None
+            }
+        };
+        // SAFETY: the callee frame has a slot for each keyword parameter.
+        unsafe { *dst.sub(id) = v }
+    }
+    // `kw_args` has one entry for each key the site writes.
+    let others = bound != extra.kw_args.len();
+    if let Some(slot) = callee.kw_rest() {
+        // nil: the sentinel the callee's prologue makes an empty Hash
+        // from.
+        let h = if others {
+            literal_keyword_rest(names, cs, caller_lfp)
+        } else {
+            Value::nil()
+        };
+        // SAFETY: the callee frame has a slot for its `**kwrest`.
+        unsafe { *callee_lfp.register_ptr(slot) = Some(h) }
+    } else if others {
+        return Ok(false);
+    }
+    if missing {
+        return missing_keywords(callee, callee_lfp).map(|_| true);
+    }
+    Ok(true)
+}
+
+/// The `**kwrest` Hash of `bind_literal_keywords`: the pairs that name
+/// no parameter, in source order.
+#[inline(never)]
+fn literal_keyword_rest(
+    names: &[IdentId],
+    cs: &CallSiteInfo,
+    caller_lfp: Lfp,
+) -> Value {
+    let mut rest = RubyMap::default();
+    for (i, elem) in cs.kw_order().iter().enumerate() {
+        let KwElem::Kw(name) = *elem else {
+            unreachable!("a site with no `**hash`")
+        };
+        if cs.kw_overwritten_literal(i) || names.contains(&name) {
+            continue;
+        }
+        let v = caller_lfp.register(cs.kw_pos + i).unwrap();
+        rest.insert_sym(RubySymbol::new(name), v);
+    }
+    Value::hash(rest)
+}
+
 fn handle_keyword_simple(callee: &FuncInfo, mut callee_lfp: Lfp) -> Result<()> {
     let callee_kw_pos = callee.kw_reg_pos(); // .pos_num() + 1;
     for (id, _) in callee.kw_names().iter().enumerate() {
@@ -1742,7 +1863,23 @@ fn handle_keyword_simple(callee: &FuncInfo, mut callee_lfp: Lfp) -> Result<()> {
 /// hash splats) have been applied. An unbound optional keyword slot is
 /// left as None on purpose — the method prologue fills in the default.
 ///
+#[inline]
 fn check_missing_keyword(callee: &FuncInfo, callee_lfp: Lfp) -> Result<()> {
+    let kw_pos = callee.kw_reg_pos();
+    let names = callee.kw_names();
+    if (0..names.len())
+        .all(|i| !callee.kw_is_required(i) || callee_lfp.register(kw_pos + i).is_some())
+    {
+        return Ok(());
+    }
+    missing_keywords(callee, callee_lfp)
+}
+
+/// The error of `check_missing_keyword`, out of line: building it keeps
+/// a Vec and a frame the check itself has no use for.
+#[cold]
+#[inline(never)]
+fn missing_keywords(callee: &FuncInfo, callee_lfp: Lfp) -> Result<()> {
     let kw_pos = callee.kw_reg_pos();
     let mut missing = vec![];
     for (i, name) in callee.kw_names().iter().enumerate() {

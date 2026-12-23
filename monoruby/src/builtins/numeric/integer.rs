@@ -29,6 +29,12 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     );
     globals.define_builtin(
         INTEGER_CLASS,
+        builtin("__for_counted_q", for_counted_q, 0)
+            .private()
+            .inline(inline_gen2!(integer_for_counted_q)),
+    );
+    globals.define_builtin(
+        INTEGER_CLASS,
         builtin("to_f", to_f, 0).inline(inline_gen2!(integer_tof)),
     );
     globals.define_builtin(
@@ -283,6 +289,73 @@ fn succ(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
         RV::BigInt(b) => Value::bigint(b + 1),
         _ => unreachable!(),
     })
+}
+
+/// The operators of Integer the counted loop of a `for` counts with.
+const FOR_COUNTED_OPS: [IdentId; 3] = [IdentId::_ADD, IdentId::_GT, IdentId::_GE];
+
+///
+/// ### Integer#__for_counted_q
+///
+/// - __for_counted_q -> bool
+///
+/// Whether the counted loop `BytecodeGen::gen_counted_for` compiles
+/// `for v in self..e` to stands for `(self..e).each` (#2796):
+/// `Range#each` is the builtin one, and so are `Integer#+`, `#>` and
+/// `#>=`, which the loop counts with and CRuby's `Range#each` does not
+/// call. Asked once, where the loop is entered.
+///
+#[monoruby_builtin]
+fn for_counted_q(_: &mut Executor, globals: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    let store = &globals.store;
+    let b = store.range_each_is_builtin(RANGE_CLASS, Globals::class_version())
+        && FOR_COUNTED_OPS
+            .iter()
+            .all(|op| !store.basic_op_replaced(INTEGER_CLASS, *op));
+    Ok(Value::bool(b))
+}
+
+/// `__for_counted_q` in compiled code: the answer itself. The
+/// resolutions it stands on (`each` of a Range, the operators of
+/// Integer) are recorded as the unit's assumptions, so a later
+/// definition that changes one fails the unit's class-version guard for
+/// good (`doc/jit_invalidation.md`).
+fn integer_for_counted_q(
+    state: &mut AbstractState,
+    _: &mut AsmIr,
+    ctx: &JitContext,
+    store: &Store,
+    callid: CallSiteId,
+    _: Option<CachedClass>,
+    _: Option<CachedClass>,
+) -> bool {
+    let callsite = &store[callid];
+    if !callsite.is_simple() || callsite.pos_num != 0 {
+        return false;
+    }
+    // A replaced operator is asked about where the loop is entered.
+    if FOR_COUNTED_OPS
+        .iter()
+        .any(|op| store.basic_op_replaced(INTEGER_CLASS, *op))
+    {
+        return false;
+    }
+    let resolve = |class: ClassId, name: IdentId| {
+        let found = store
+            .lookup_method(class, name, RefinementSetId::EMPTY, ctx.class_version())
+            .and_then(|e| e.func_id());
+        ctx.assume_funcall_resolution(CachedClass::from_class(class), name, found);
+        found
+    };
+    for op in FOR_COUNTED_OPS {
+        resolve(INTEGER_CLASS, op);
+    }
+    let each = resolve(RANGE_CLASS, IdentId::EACH);
+    state.def_C(
+        callsite.dst,
+        Immediate::bool(store.is_builtin_range_each(each)),
+    );
+    true
 }
 
 /// JIT inliner for `Integer#succ` / `#next`: a tagged-fixnum increment.
@@ -1104,8 +1177,7 @@ fn integer_pow_float_rhs(
         // else: fall through to runtime call
     }
 
-    let lhs_fpr = state.load_fpr_fixnum(ir, recv);
-    let rhs_fpr = state.load_fpr(ir, args);
+    let (lhs_fpr, rhs_fpr) = state.load_fpr_fixnum_and_float(ir, recv, args);
     let using_fpr = state.get_using_fpr(ir);
     ir.inline(move |r#gen, _, _, base| r#gen.gen_int_pow_if(lhs_fpr, rhs_fpr, using_fpr, base));
     state.def_reg2acc(ir, GP::Rax, dst);
