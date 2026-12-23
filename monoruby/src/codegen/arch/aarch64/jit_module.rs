@@ -117,6 +117,7 @@ impl JitModule {
         let ivar_ty_observe = jit.label();
         let yield_block = jit.label();
         let yield_proxy = jit.label();
+        let vm_bind_args = jit.label();
 
         // TODO(aarch64): emit the real entry stubs (raise/fetch_and_dispatch/
         // panic/f64_to_val/gc). For now trap so the module links + constructs.
@@ -146,6 +147,7 @@ impl JitModule {
             ivar_ty_observe,
             yield_block,
             yield_proxy,
+            vm_bind_args,
             vm_dispatch: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             trace_base: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             dispatch: dispatch.into_boxed_slice().try_into().unwrap(),

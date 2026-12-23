@@ -603,6 +603,42 @@ pub struct JitModule {
     /// - as [`Self::yield_block`]
     ///
     yield_proxy: DestLabel,
+    ///
+    /// The interpreter's second in-line argument binding, shared by its
+    /// `send` / `super` / `yield` handlers: called (`call` / `bl`, a
+    /// leaf) when a call site that passes positional arguments only
+    /// (`SendSimple` and its like) meets a callee the first in-line
+    /// binding (required parameters only, as many values) leaves out.
+    /// The callee frame is under construction below the stack pointer.
+    ///
+    /// It binds:
+    /// - a method or a native function with optional parameters, keyword
+    ///   parameters that all have a default, or a `&block` parameter
+    ///   (`FuncData::inl_min`): the values passed, and `None` in the
+    ///   optional and keyword slots after them, which is what the
+    ///   callee's prologue (a native function's argument reader) takes
+    ///   for "not given";
+    /// - a block with required parameters only handed another count of
+    ///   values: the values that fit, nil for the parameters left over.
+    ///   Not a lone value to a block with several parameters, which may
+    ///   be an Array to spread.
+    ///
+    /// Everything else is left to `runtime::vm_handle_arguments`.
+    ///
+    /// #### in
+    /// - r9 (x9): the number of positional arguments
+    /// - rdx (x10): the address of the first argument
+    /// - rax: the `kind` byte of the callee's `Meta` (x14: the `Meta`)
+    /// - r15 (x15): &FuncData
+    ///
+    /// #### out
+    /// - ZF set (x0 != 0) when the arguments are bound, the block slot
+    ///   of the callee frame included
+    ///
+    /// #### destroy
+    /// - rax, rdi, rsi, r8, r9 (x0, x9, x11 - x13, x16, x17)
+    ///
+    vm_bind_args: DestLabel,
     /// Shared out-of-line half of every recompile / salvage point of
     /// compiled code: saves the caller-save registers, hands the request to
     /// `compiler::jit_recompile_request` and restores them. A unit has about
