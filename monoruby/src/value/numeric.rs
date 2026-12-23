@@ -133,7 +133,16 @@ impl std::ops::Neg for Real {
 
 impl std::ops::Add<Real> for Real {
     type Output = Real;
+    /// The sum of two parts of a Complex, as CRuby's `f_add` makes it:
+    /// an Integer zero answers the other operand as it is, so that a
+    /// `-0.0` part keeps its sign (`-0.0 + 0` as numbers is `0.0`).
     fn add(self, other: Real) -> Self::Output {
+        if self.0.try_fixnum() == Some(0) {
+            return other;
+        }
+        if other.0.try_fixnum() == Some(0) {
+            return self;
+        }
         (RealKind::from(self) + (RealKind::from(other))).into()
     }
 }

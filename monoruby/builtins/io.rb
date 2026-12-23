@@ -95,9 +95,7 @@ class IO
     self
   end
 
-  # Enumerator-replay helper: positional-only arguments survive the
-  # to_enum round-trip (a `chomp:` keyword would come back as a
-  # positional Hash and be misparsed as a separator/limit).
+  # The walk of `each_line`, with its arguments parsed.
   def __each_line(args, chomp)
     # CRuby rejects a zero limit before it reads (a zero-limit #gets
     # would return "" forever), but only once the walk starts: without a
@@ -140,11 +138,14 @@ class IO
 
   # CRuby builds the Enumerator before it looks at the stream, so
   # `closed_io.each_char` is an Enumerator and only iterating it raises.
-  def each_line(*args, chomp: false, **)
+  def each_line(*args, **kw)
     unless block_given?
-      return __sized_enum(:__each_line, nil, args, chomp)
+      # The Enumerator records the call as it was written, keywords
+      # included (`each_line("x", chomp: true)`, #2708).
+      return __sized_enum(__frame_this_func, nil, *args) if kw.empty?
+      return to_enum(__frame_this_func, *args, **kw)
     end
-    __each_line(args, chomp) { |line| yield line }
+    __each_line(args, kw.fetch(:chomp, false)) { |line| yield line }
   end
   __define_twin :each, :each_line
 
