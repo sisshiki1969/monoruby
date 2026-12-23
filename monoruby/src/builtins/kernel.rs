@@ -6853,10 +6853,10 @@ fn at_exit(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 ///
 /// `ObjectSpace.define_finalizer` registry primitive (private).
 ///
-/// Validation of the callable (`respond_to?(:call)`) happens in the Ruby
-/// wrapper; here we reject non-reference objects, warn about a
-/// self-referencing finalizer, deduplicate, and record the `(object id,
-/// callable)` pair (run at program termination). Returns the effective
+/// In the order of CRuby's `define_final` / `rb_define_finalizer`: warn
+/// about a self-referencing finalizer, reject non-reference and frozen
+/// objects, then a finalizer that does not answer `call`; deduplicate,
+/// and record the `(object id, callable)` pair. Returns the effective
 /// callable — the originally-registered one when a duplicate is given.
 #[monoruby_builtin]
 fn register_finalizer(
@@ -6867,6 +6867,21 @@ fn register_finalizer(
     obj: Value,
     callable: Value,
 ) -> Result<Value> {
+    // CRuby warns when the finalizer closes over (or is bound to) the very
+    // object being finalized, since that keeps it alive until exit.
+    let references_self = if let Some(p) = callable.is_proc() {
+        p.self_val().id() == obj.id()
+    } else if let Some(m) = callable.is_method() {
+        m.receiver().id() == obj.id()
+    } else {
+        false
+    };
+    if references_self {
+        vm.ruby_warn_caller(
+            globals,
+            "warning: finalizer references object to be finalized",
+        )?;
+    }
     // Immediates (Integer, Symbol, Float-flonum, nil, true, false) have
     // no stable per-object identity, so a finalizer cannot be attached.
     if obj.is_packed_value() {
@@ -6880,20 +6895,23 @@ fn register_finalizer(
     if obj.is_frozen() {
         return Err(MonorubyErr::cant_modify_frozen(&globals.store, obj));
     }
-    // CRuby warns when the finalizer closes over (or is bound to) the very
-    // object being finalized, since that keeps it alive until exit.
-    let references_self = if let Some(p) = callable.is_proc() {
-        p.self_val().id() == obj.id()
-    } else if let Some(m) = callable.is_method() {
-        m.receiver().id() == obj.id()
-    } else {
-        false
-    };
-    if references_self {
-        vm.ruby_warn(
+    // `rb_obj_respond_to(block, idCall, TRUE)`: a private `call` counts.
+    let call = Value::symbol(IdentId::get_id("call"));
+    if !vm
+        .invoke_method_inner(
             globals,
-            "warning: finalizer references object to be finalized",
-        )?;
+            IdentId::RESPOND_TO_,
+            callable,
+            &[call, Value::bool(true)],
+            None,
+            None,
+        )?
+        .as_bool()
+    {
+        return Err(MonorubyErr::argumenterr(format!(
+            "wrong type argument {} (should be callable)",
+            callable.get_real_class_name(&globals.store)
+        )));
     }
     // A finalizer `==` to one already registered for this object is
     // recorded only once; the originally-registered callable is returned.

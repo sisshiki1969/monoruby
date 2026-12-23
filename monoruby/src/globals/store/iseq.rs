@@ -25,6 +25,10 @@ struct ExceptionMapEntry {
     // non-local exit (block `return` / `break`) unwinding this frame
     // restores `$!` from `errinfo_slot` (the region-entry save).
     rescue_range: Option<std::ops::Range<BcIndex>>,
+    // Everything of the region that runs with `$!` set to the exception
+    // it took: the clause span and, past it, the exception path's copy of
+    // the `ensure` body with its re-raise.
+    handled_range: Option<std::ops::Range<BcIndex>>,
     errinfo_slot: Option<SlotId>,
 }
 
@@ -36,6 +40,7 @@ impl ExceptionMapEntry {
         ensure_pc: Option<BcIndex>,
         error_slot: Option<SlotId>,
         rescue_range: Option<std::ops::Range<BcIndex>>,
+        handled_range: Option<std::ops::Range<BcIndex>>,
         errinfo_slot: Option<SlotId>,
     ) -> Self {
         ExceptionMapEntry {
@@ -45,6 +50,7 @@ impl ExceptionMapEntry {
             ensure_pc,
             error_slot,
             rescue_range,
+            handled_range,
             errinfo_slot,
         }
     }
@@ -1002,6 +1008,7 @@ impl ISeqInfo {
         ensure: Option<BcIndex>,
         err_reg: Option<SlotId>,
         rescue_range: Option<std::ops::Range<BcIndex>>,
+        handled_range: Option<std::ops::Range<BcIndex>>,
         errinfo_slot: Option<SlotId>,
     ) {
         self.exception_map.push(ExceptionMapEntry::new(
@@ -1011,6 +1018,7 @@ impl ISeqInfo {
             ensure,
             err_reg,
             rescue_range,
+            handled_range,
             errinfo_slot,
         ));
     }
@@ -1034,29 +1042,41 @@ impl ISeqInfo {
         self.covering_ensure(pc).is_some() || !self.errinfo_restore_slots(pc).is_empty()
     }
 
-    /// `$!` save slots of every rescue-clause span covering *pc*,
-    /// innermost first (entries are pushed inner regions first).
-    /// A non-local exit unwinding a frame suspended at *pc* restores
-    /// them in order — the last (outermost) save wins.
+    /// `$!` save slots of every region that has taken an exception and
+    /// is still handling it at *pc* (its rescue clauses, or the exception
+    /// path's copy of its `ensure` body), innermost first (entries are
+    /// pushed inner regions first). A non-local exit or an exception
+    /// unwinding a frame suspended at *pc* restores them in order — the
+    /// last (outermost) save wins.
     ///
-    /// Keyed on the rescue *clause* spans rather than the region spans, so
+    /// Keyed on those spans rather than the region spans, so
     /// it cannot go through [`Self::active_entries`] — but it takes the
     /// same replay-span cut, and for the same reason: a replayed body is
     /// preceded by its region's `$!` restore, so restoring again on the
     /// way out would undo whatever the body did to `$!`.
     pub(crate) fn errinfo_restore_slots(&self, pc: BcIndex) -> Vec<SlotId> {
-        self.exception_map
-            .iter()
-            .filter_map(|e| {
-                if e.rescue_range.as_ref().is_some_and(|r| r.contains(&pc))
-                    && !self.is_replayed_at(pc, e.region_id)
-                {
-                    e.errinfo_slot
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.errinfo_slots_at(pc).collect()
+    }
+
+    /// The same slots, outermost first and without the Vec: what the
+    /// unwind of an exception asks of every frame it leaves.
+    pub(crate) fn errinfo_slots_outermost_first(
+        &self,
+        pc: BcIndex,
+    ) -> impl Iterator<Item = SlotId> + '_ {
+        self.errinfo_slots_at(pc).rev()
+    }
+
+    fn errinfo_slots_at(&self, pc: BcIndex) -> impl DoubleEndedIterator<Item = SlotId> + '_ {
+        self.exception_map.iter().filter_map(move |e| {
+            if e.handled_range.as_ref().is_some_and(|r| r.contains(&pc))
+                && !self.is_replayed_at(pc, e.region_id)
+            {
+                e.errinfo_slot
+            } else {
+                None
+            }
+        })
     }
 
     /// Whether *pc* sits in a replayed copy of an `ensure` body that runs

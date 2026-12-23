@@ -582,6 +582,13 @@ struct ExceptionEntry {
     /// `$!` from `errinfo_save` at runtime — the bytecodegen inline
     /// restore only covers local exits.
     rescue_range: Option<std::ops::Range<Label>>,
+    /// Everything of this region that runs with `$!` set to the
+    /// exception it took: the rescue clauses and, past them, the
+    /// exception path's copy of the `ensure` body with its re-raise (all
+    /// there is of an `ensure`-only region). An exception that leaves the
+    /// frame from inside it puts `$!` back from `errinfo_save`, as a
+    /// non-local exit does.
+    handled_range: Option<std::ops::Range<Label>>,
     /// The hidden local holding `$!` as of region entry.
     errinfo_save: Option<BcReg>,
 }

@@ -14,6 +14,25 @@ impl Executor {
         std::mem::take(&mut self.exception).unwrap()
     }
 
+    /// An exception is leaving a frame that stopped inside rescue
+    /// clauses (or the exception path's copy of an `ensure` body), and
+    /// `outermost` is what `$!` was before the outermost of them: `$!`
+    /// goes back to it, as it does when a clause is left any other way.
+    /// Whoever catches the exception without a `rescue` of its own (a
+    /// builtin that takes the error and goes on, `Integer(obj,
+    /// exception: false)`) then finds `$!` as CRuby leaves it. The
+    /// exception's implicit cause is `$!` at the raise, read only when
+    /// the object is made, so it is noted first.
+    pub(crate) fn leave_rescue_clauses(&mut self, outermost: Value) {
+        let handled = self.errinfo;
+        if let Some(err) = &mut self.exception
+            && err.handled_at_raise.is_none()
+        {
+            err.handled_at_raise = Some(handled);
+        }
+        self.errinfo = outermost;
+    }
+
     /// Run `f` with the pending error (if any) set aside, rooted, and
     /// put it back afterwards. An error `f` leaves pending is dropped.
     pub(crate) fn with_pending_error_held<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -250,6 +269,7 @@ impl Executor {
     pub(crate) fn take_ex_obj(&mut self, globals: &mut Globals) -> Value {
         let mut err = self.take_error();
         let explicit_cause = err.explicit_cause;
+        let handled_at_raise = err.handled_at_raise;
         // Re-raise of an existing exception object (`raise exc`): return
         // that object so its identity and instance variables are
         // preserved. CRuby only assigns a backtrace if the exception
@@ -280,7 +300,7 @@ impl Executor {
                 };
                 let _ = globals.store.set_ivar(orig, bt_id, fresh);
             }
-            return self.chain_cause(globals, orig, explicit_cause);
+            return self.chain_cause(globals, orig, explicit_cause, handled_at_raise);
         }
         let v = match err.kind() {
             MonorubyErrKind::Load(path) => {
@@ -483,7 +503,7 @@ impl Executor {
                 v
             }
         };
-        self.chain_cause(globals, v, explicit_cause)
+        self.chain_cause(globals, v, explicit_cause, handled_at_raise)
     }
 
     /// Record `v`'s cause. An explicit `cause:` keyword (`explicit_cause`,
@@ -492,12 +512,15 @@ impl Executor {
     /// is currently being handled (`$!`) and `v` is neither it nor already
     /// given a cause, record `$!` as `v`'s cause. `take_ex_obj` runs
     /// *before* the caller sets `$!` to the new exception, so `$!` here is
-    /// the enclosing handler's exception.
+    /// the enclosing handler's exception — unless the exception has left
+    /// a rescue clause since it was raised, which put `$!` back and noted
+    /// what it was in `handled_at_raise`.
     pub(super) fn chain_cause(
         &mut self,
         globals: &mut Globals,
         mut v: Value,
         explicit_cause: Option<Value>,
+        handled_at_raise: Option<Value>,
     ) -> Value {
         // What `Marshal.dump` writes ahead of `bt_locations`, which CRuby
         // sets at the first raise (#2013).
@@ -517,7 +540,7 @@ impl Executor {
             return v;
         }
         if globals.store.get_ivar(v, cause_id).is_none() {
-            let active = self.errinfo;
+            let active = handled_at_raise.unwrap_or(self.errinfo);
             // No implicit chaining onto an exception that already sits
             // in `$!`'s own cause chain — re-raising `e1` while
             // rescuing an `e2` whose cause is `e1` must not create a

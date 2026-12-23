@@ -194,7 +194,8 @@ current frame's `FuncKind`:
      slot, and `goto` the rescue clause.
    - **ensure** → `defer_unwind` (§6) and `goto` the ensure body.
    - **neither** → `return ErrorReturn::return_err()`, unwinding one frame; the
-     caller re-enters `handle_error`.
+     caller re-enters `handle_error`. A frame that stopped inside a rescue
+     clause puts `$!` back first (`leave_rescue_clauses`, §5).
 
 **Builtin (native) frames**: the control-flow kinds pass through
 (`Throw`, `FiberKill`, `BlockBreak`) or stop at their target
@@ -227,6 +228,26 @@ control can leave a frame while it is *suspended inside a rescue clause* (a
 saved into a bytecode slot, and `restore_errinfo_on_exit`
 (`jit_module.rs`) replays those saves (outermost wins) when such a frame is
 exited. `errinfo_restore_slots` enumerates the relevant slots.
+
+An exception that leaves the frame from there does the same
+(`Executor::leave_rescue_clauses`, the last step of `handle_error`'s ISeq
+arm). A `rescue` further up would overwrite `$!` anyway, but a builtin that
+takes the error and goes on does not (`Integer(obj, exception: false)` with a
+`to_int` that re-raises from a clause), and the stale `$!` then survived every
+later `rescue`, each of which puts back what it found (#2913). Two things
+follow from doing it there:
+
+- The span is wider than the clauses. With `$!` set by the handler entry, a
+  region is "handling" from its first clause to the re-raise that ends it: the
+  clauses, the fall-through when none matched, and the exception path's copy
+  of the `ensure` body (all there is of an `ensure`-only region). That is
+  `ExceptionMapEntry::handled_range`, which `errinfo_restore_slots` is keyed
+  on; `rescue_range` stays the clauses alone, for `invalid_exit_dest`.
+- The implicit cause is `$!` *at the raise*, and it is only read when the
+  object is made, at the catch (§8). So the first clause an exception leaves
+  notes `$!` in `MonorubyErr::handled_at_raise` before putting it back, and
+  `chain_cause` reads that in place of `$!`. Until a clause is left, `$!` is
+  still what it was at the raise.
 
 Only the generic unwind replays them, so a frame owing one cannot take the
 JIT's specialized teardown — `ISeqInfo::nonlocal_exit_needs_vm_unwind` pairs
@@ -724,7 +745,9 @@ Ruby `Value`, called only at a catch point or the top level:
 - **Cause chaining** (`chain_cause`, `executor/error.rs`): an explicit `cause:`
   keyword wins; otherwise CRuby's `exc_setup_cause` — if a different exception
   is currently being handled (`$!`), record it as `/cause`. `cause: nil`
-  suppresses the implicit chain.
+  suppresses the implicit chain. "Currently" is at the raise:
+  `MonorubyErr::handled_at_raise` when the exception has left a rescue clause
+  since (§5), else `$!` as it is.
 
 ### CRuby contrast
 
@@ -778,6 +801,7 @@ prints only the origin (e.g. `SyntaxError`, which also gets a source excerpt).
 | spliced-exit regression tests        | `../monoruby/tests/nonlocal_exit_ensure.rs`, `tests/nonlocal_exit_intermediate_ensure.rs`, `tests/nonlocal_exit_rescue.rs` |
 | `EnsureEnd` gate tests (§6.1)        | `../monoruby/tests/ensure_end_deferral_gate.rs` |
 | region-entry `$!` tests (§6.2)       | `../monoruby/tests/errinfo_inline_load.rs` |
+| `$!` / cause after a clause is left by an exception (§5) | `../monoruby/tests/errinfo_left_by_exception.rs` |
 
 ---
 

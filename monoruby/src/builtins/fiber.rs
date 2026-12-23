@@ -255,10 +255,9 @@ fn fiber_new(
     pc: BytecodePtr,
     arg0: Option<Value>,
 ) -> Result<Value> {
+    // CRuby's `rb_block_proc()`.
     let Some(bh) = lfp.block() else {
-        return Err(MonorubyErr::argumenterr(
-            "tried to create a Fiber without a block",
-        ));
+        return Err(MonorubyErr::create_proc_no_block());
     };
     // Keywords (`blocking:`, `storage:`) arrive as a trailing hash.
     let mut blocking = false;

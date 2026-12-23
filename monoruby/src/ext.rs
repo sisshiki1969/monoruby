@@ -3251,7 +3251,7 @@ unsafe extern "C" fn mr_yield_block(
     // SAFETY: the table's contract.
     let (vm, globals) = unsafe { parts(ctx) };
     let Some(bh) = block_handler(block) else {
-        set_err(vm, MonorubyErr::localjumperr("no block given (yield)"));
+        set_err(vm, MonorubyErr::need_block());
         return MR_UNDEF;
     };
     let args = unsafe { args(argv, argc) };
