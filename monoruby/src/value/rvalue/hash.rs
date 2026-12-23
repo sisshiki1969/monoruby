@@ -1275,14 +1275,21 @@ impl<'a> HashRef<'a> {
     ///   pair is reached.
     ///
     pub(crate) fn walk_bound(&self, bound: usize) -> Result<usize> {
+        match self.walk_bound_or_outgrown(bound) {
+            Some(bound) => Ok(bound),
+            None => Err(representation_changed()),
+        }
+    }
+
+    /// [`Self::walk_bound`], `None` where it raises.
+    #[inline]
+    fn walk_bound_or_outgrown(&self, bound: usize) -> Option<usize> {
         if bound > WALK_AR_MAX || self.is_compare_by_identity() {
-            Ok(self.entry_count())
+            Some(self.entry_count())
         } else if self.len() > WALK_AR_MAX {
-            Err(MonorubyErr::runtimeerr(
-                "hash representation was changed during iteration",
-            ))
+            None
         } else {
-            Ok(bound)
+            Some(bound)
         }
     }
 
@@ -1604,8 +1611,38 @@ impl<'a> HashRef<'a> {
         start: usize,
         vm: &mut Executor,
         globals: &mut Globals,
-        mut f: impl FnMut(&mut Executor, &mut Globals, usize, Value, Value) -> Result<bool>,
+        f: impl FnMut(&mut Executor, &mut Globals, usize, Value, Value) -> Result<bool>,
     ) -> Result<bool> {
+        self.walk_from_as(start, vm, globals, f)
+    }
+
+    /// [`Self::walk`] for a walk that is one level of a native recursion
+    /// and passes its error boxed (`machine_stack::Deep`).
+    #[inline]
+    pub(crate) fn walk_deep(
+        &self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        f: impl FnMut(&mut Executor, &mut Globals, usize, Value, Value) -> Deep<bool>,
+    ) -> Deep<bool> {
+        self.walk_from_as(0, vm, globals, f)
+    }
+
+    /// [`Self::walk_from`], whatever the error is carried in.
+    #[inline]
+    fn walk_from_as<E: From<MonorubyErr>>(
+        &self,
+        start: usize,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        mut f: impl FnMut(
+            &mut Executor,
+            &mut Globals,
+            usize,
+            Value,
+            Value,
+        ) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<bool, E> {
         let _iter_guard = self.iter_guard();
         vm.with_temp_scope(|vm| {
             // Two slots, kept for the walk. An immediate is never
@@ -1623,7 +1660,10 @@ impl<'a> HashRef<'a> {
                     if self.entry_count() == bound {
                         return Ok(false);
                     }
-                    bound = self.walk_bound(bound)?;
+                    bound = match self.walk_bound_or_outgrown(bound) {
+                        Some(bound) => bound,
+                        None => return Err(representation_changed().into()),
+                    };
                     if i >= bound {
                         return Ok(false);
                     }
@@ -3192,6 +3232,29 @@ impl Hashmap {
         self.inner().walk_from(start, vm, globals, f)
     }
 
+    /// See [`HashRef::walk_deep`].
+    #[inline]
+    pub(crate) fn walk_deep(
+        &self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        f: impl FnMut(&mut Executor, &mut Globals, usize, Value, Value) -> Deep<bool>,
+    ) -> Deep<bool> {
+        self.inner().walk_deep(vm, globals, f)
+    }
+
+    /// [`Self::get`] with its error boxed, out of line, for a walk that
+    /// is one level of a native recursion (`machine_stack::Deep`).
+    #[inline(never)]
+    pub(crate) fn get_deep(
+        &self,
+        k: Value,
+        vm: &mut Executor,
+        globals: &mut Globals,
+    ) -> Deep<Option<Value>> {
+        Ok(self.inner().get(k, vm, globals)?)
+    }
+
     pub fn keys(&self) -> Vec<Value> {
         self.inner().keys()
     }
@@ -3522,6 +3585,13 @@ impl Hashmap {
     pub(crate) fn unset_ruby2_keywords_flag(&mut self) {
         self.0.as_hashmap_inner_mut().unset_ruby2_keywords_flag();
     }
+}
+
+/// A walk found its table outgrown (`HashRef::walk_bound`).
+#[cold]
+#[inline(never)]
+fn representation_changed() -> MonorubyErr {
+    MonorubyErr::runtimeerr("hash representation was changed during iteration")
 }
 
 #[cfg(test)]

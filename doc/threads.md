@@ -62,10 +62,18 @@ Fiber はスレッドの中でスタックを切り替える機構。スレッ�
   `machine_stack::check()` で止まる(`src/machine_stack.rs`)。スレッドのスタックなら底から
   256 KiB、Fiber のスタックなら 128 KiB を残して `SystemStackError` を返す。
   CRuby が再帰せずに辿るもの(`Array#flatten`)と、深さの上限を引数で外せるもの
-  (`JSON.parse` の `max_nesting: false`)は、こちらでも自前のスタックで辿り、マシンスタックの
-  深さに縛られない。`Marshal` は CRuby と同じく再帰するので、1 段あたりのフレームを
-  小さく保ってある(`builtins/marshal.rs`: エラーを `Box` で返し、型ごとの処理を
-  `#[inline(never)]` の関数に分ける)。`Executor` を
+  (`JSON.parse` / `JSON.generate` の `max_nesting: 0`)は、こちらでも自前のスタックで辿り、
+  マシンスタックの深さに縛られない。`Marshal` は CRuby と同じく再帰するので、1 段あたりの
+  フレームを小さく保ってある(`builtins/marshal.rs`: エラーを `Box` で返し、型ごとの処理を
+  `#[inline(never)]` の関数に分ける)。Array / Hash の `==`・`<=>`・`inspect` は、入れ子の
+  Array / Hash のメソッドが組み込みのままなら、呼び出しをせずに Rust の関数 1 段で入る
+  (`globals::Walker`。`eql?` / `hash` の `Value::eql` / `hash_value` と同じ形)。メソッドの
+  フレームを 1 段ごとに積むと 2〜3 KB かかり、CRuby (約 400 バイト) の 5〜7 分の 1 の深さで
+  止まっていた。再定義されたもの、サブクラスや特異メソッドが上書きしたもの、`:c_call` の
+  トレース中は従来どおり呼び出す。呼び出さずに入った段は、例外が抜けるときに
+  バックトレースへ書き足す(`Store::trace_walker_frame`)ので、バックトレースは CRuby と同じ
+  行になる(`caller` には出ない)。辿っている入れ子の Array / Hash は、要素のメソッドが
+  親から外して GC を走らせても残るよう、その間 temp スタックに置く。`Executor` を
   持たないコードからも呼べるよう、どのスタックにいるかは sp だけで決める: スレッドの
   スタックの範囲はスレッドローカルに持ち、それ以外は Fiber のスタックで、マッピングを
   `FIBER_STACK_SIZE` の倍数に揃えてあるので sp を切り下げれば底になる。検査を入れられない

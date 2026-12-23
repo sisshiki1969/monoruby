@@ -841,6 +841,61 @@ impl Executor {
     }
 
     ///
+    /// `rb_equal(lhs, rhs)` for two elements that are not the same
+    /// object, asked by the builtin `==` of an Array or a Hash.
+    ///
+    /// A nested Array / Hash whose `==` is still the builtin is walked
+    /// from here (see [`Walker`]): one Rust call per nesting level, which
+    /// is why this is inlined into the walk and passes its error boxed.
+    ///
+    #[inline(always)]
+    pub(crate) fn eq_element(
+        &mut self,
+        globals: &mut Globals,
+        lhs: Value,
+        rhs: Value,
+    ) -> Deep<bool> {
+        if let Some(l) = lhs.try_rvalue()
+            && let Some(r) = rhs.try_rvalue()
+        {
+            let walker = match (l.ty(), r.ty()) {
+                (ObjTy::ARRAY, ObjTy::ARRAY) => Some(Walker::ArrayEq),
+                (ObjTy::HASH, ObjTy::HASH) => Some(Walker::HashEq),
+                _ => None,
+            };
+            if let Some(walker) = walker
+                && globals.store.eq_is_walker(l.class(), walker)
+            {
+                crate::machine_stack::check_deep()?;
+                // A nested Array / Hash is reachable only through what
+                // holds it, which an element's `==` may change: the two
+                // are held while they are compared.
+                let held = self.temp_len();
+                self.temp_push(lhs);
+                self.temp_push(rhs);
+                let mut res = if walker == Walker::ArrayEq {
+                    crate::builtins::array::eq_arrays(self, globals, lhs, rhs)
+                } else {
+                    crate::builtins::hash::eq_hashes(self, globals, lhs, rhs)
+                };
+                self.temp_clear(held);
+                if let Err(err) = &mut res {
+                    globals.store.trace_walker_frame(err, walker, lhs);
+                }
+                return res;
+            }
+        }
+        self.eq_values_deep(globals, lhs, rhs)
+    }
+
+    /// [`Self::eq_values_bool`] with its error boxed, out of line: the
+    /// frame that holds the `MonorubyErr` is gone before the walk goes on.
+    #[inline(never)]
+    fn eq_values_deep(&mut self, globals: &mut Globals, lhs: Value, rhs: Value) -> Deep<bool> {
+        Ok(self.eq_values_bool(globals, lhs, rhs)?)
+    }
+
+    ///
     /// [`Executor::rb_equal`] against a needle prepared by
     /// [`EqSearch::new`], for a linear search: the same answer, with no
     /// dispatch for the elements the needle's class decides by itself.

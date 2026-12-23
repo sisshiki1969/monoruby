@@ -2833,6 +2833,67 @@ pub(crate) fn rb_inspect_in(
     Ok(escape_for_resenc(res, resenc))
 }
 
+/// [`rb_inspect_in`] for an element of an Array or a Hash that the
+/// builtin `inspect` is rendering.
+///
+/// A nested Array / Hash whose `inspect` is still the builtin is
+/// rendered from here (see [`Walker`]): one Rust call per nesting level,
+/// which is why this is inlined into the walk and passes its error
+/// boxed.
+#[inline(always)]
+pub(crate) fn rb_inspect_deep(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    obj: Value,
+    resenc: Encoding,
+) -> Deep<Value> {
+    if let Some(rv) = obj.try_rvalue() {
+        let walker = match rv.ty() {
+            ObjTy::ARRAY => Some(Walker::ArrayInspect),
+            ObjTy::HASH => Some(Walker::HashInspect),
+            _ => None,
+        };
+        if let Some(walker) = walker
+            && globals
+                .store
+                .is_walker(rv.class(), IdentId::INSPECT, walker)
+        {
+            crate::machine_stack::check_deep()?;
+            // A nested Array / Hash is reachable only through what holds
+            // it, which an element's `inspect` may change: it is held
+            // while it is rendered.
+            let held = vm.temp_len();
+            vm.temp_push(obj);
+            let res = if walker == Walker::ArrayInspect {
+                crate::builtins::array::inspect_array(vm, globals, obj)
+            } else {
+                crate::builtins::hash::inspect_hash(vm, globals, obj)
+            };
+            vm.temp_clear(held);
+            return match res {
+                Ok(res) => Ok(escape_for_resenc(res, resenc)),
+                Err(mut err) => {
+                    globals.store.trace_walker_frame(&mut err, walker, obj);
+                    Err(err)
+                }
+            };
+        }
+    }
+    inspect_by_call(vm, globals, obj, resenc)
+}
+
+/// The call of [`rb_inspect_deep`], out of line: its `MonorubyErr` is in
+/// a frame that is gone before the walk goes on.
+#[inline(never)]
+fn inspect_by_call(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    obj: Value,
+    resenc: Encoding,
+) -> Deep<Value> {
+    Ok(rb_inspect_in(vm, globals, obj, resenc)?)
+}
+
 /// `obj.inspect`, as `rb_obj_as_string` turns its answer into a String.
 fn inspect_as_string(vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<Value> {
     let res = vm.invoke_method_inner(globals, IdentId::INSPECT, obj, &[], None, None)?;
@@ -2851,6 +2912,7 @@ fn is_ascii_text(inner: &RStringInner) -> bool {
 
 /// The String `res` that `#inspect` answered, escaped when `resenc`
 /// cannot show it.
+#[inline(never)]
 fn escape_for_resenc(res: Value, resenc: Encoding) -> Value {
     let inner = res.as_rstring_inner();
     let enc = inner.encoding();
@@ -2973,6 +3035,34 @@ impl InspectBuf {
     /// `String` (always UTF-8), such as a Hash's symbol label.
     pub(crate) fn append_str(&mut self, store: &Store, s: &str) -> Result<()> {
         self.0.append(store, s.as_bytes(), Encoding::UTF8, false)
+    }
+
+    /// [`append`](Self::append) of the String *piece* an element's
+    /// `inspect` answered, with its error boxed, out of line (for a walk
+    /// that is one level of a native recursion).
+    #[inline(never)]
+    pub(crate) fn append_deep(&mut self, store: &Store, piece: Value) -> Deep<()> {
+        Ok(self.append(store, piece.as_rstring_inner())?)
+    }
+
+    /// [`append_deep`](Self::append_deep) of the rendering that starts
+    /// an entry: after *sep*, or as the *first*, whose encoding the
+    /// buffer takes.
+    #[inline(never)]
+    pub(crate) fn append_piece(
+        &mut self,
+        store: &Store,
+        piece: Value,
+        first: bool,
+        sep: &str,
+    ) -> Deep<()> {
+        let piece = piece.as_rstring_inner();
+        if first {
+            self.copy_encoding(piece);
+        } else {
+            self.cat(sep);
+        }
+        Ok(self.append(store, piece)?)
     }
 
     pub(crate) fn into_value(self) -> Value {

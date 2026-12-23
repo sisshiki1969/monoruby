@@ -52,6 +52,8 @@ pub(super) struct WellKnown {
     /// Ruby frame (#1665). See `method_call_inline_bails`.
     kernel_binding_fid: Option<FuncId>,
     array_hash_fid: Option<FuncId>,
+    /// The builtins of [`Walker`], recorded at registration.
+    walkers: [Option<FuncId>; Walker::COUNT],
     /// The standard `Kernel#respond_to?` builtin, recorded at registration:
     /// the runtime conversion probes (`default_responds_to`) take their
     /// frame-free fast path only when a receiver resolves `respond_to?` to
@@ -181,6 +183,7 @@ impl WellKnown {
             kernel_eql_fid: None,
             kernel_binding_fid: None,
             array_hash_fid: None,
+            walkers: [None; Walker::COUNT],
             respond_to_fid: None,
             block_given_fid: None,
             native_serves: HashMap::default(),
@@ -544,6 +547,60 @@ impl Store {
 
     pub(crate) fn respond_to_fid(&self) -> Option<FuncId> {
         self.well_known.respond_to_fid
+    }
+
+    pub(crate) fn set_walker(&mut self, walker: Walker, fid: FuncId) {
+        self.well_known.walkers[walker as usize] = Some(fid);
+    }
+
+    ///
+    /// Record in `err`'s backtrace the frame of the builtin *walker* on
+    /// *self_val*, an Array / Hash that the walk of the one holding it
+    /// entered without a call, as the error leaves it: CRuby has that
+    /// method's C frame there (`Executor::trace_elided_frame`).
+    ///
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn trace_walker_frame(&self, err: &mut MonorubyErr, walker: Walker, self_val: Value) {
+        if let Some(fid) = self.well_known.walkers[walker as usize]
+            && err.is_traced()
+        {
+            err.push_internal_trace_with_self(fid, self_val);
+        }
+    }
+
+    ///
+    /// Whether `class_id` resolves `==` — as `rb_funcall` finds it — to
+    /// the builtin *walker* (`Walker::ArrayEq` / `Walker::HashEq`), so
+    /// that a builtin comparing a nested Array / Hash may walk it itself
+    /// instead of calling the method. See [`Walker`].
+    ///
+    #[inline]
+    pub(crate) fn eq_is_walker(&self, class_id: ClassId, walker: Walker) -> bool {
+        let builtin = self.well_known.walkers[walker as usize];
+        builtin.is_some()
+            && self.funcall_eq(class_id, Globals::class_version()) == builtin
+            && !self.native_traced()
+    }
+
+    ///
+    /// Whether `class_id` resolves `name` — as `rb_funcall` finds it — to
+    /// the builtin *walker*. See [`Walker`].
+    ///
+    #[inline]
+    pub(crate) fn is_walker(&self, class_id: ClassId, name: IdentId, walker: Walker) -> bool {
+        let builtin = self.well_known.walkers[walker as usize];
+        builtin.is_some()
+            && self
+                .lookup_method(
+                    class_id,
+                    name,
+                    RefinementSetId::EMPTY,
+                    Globals::class_version(),
+                )
+                .and_then(|entry| entry.func_id())
+                == builtin
+            && !self.native_traced()
     }
 
     pub(crate) fn set_hash_hash_fid(&mut self, fid: FuncId) {

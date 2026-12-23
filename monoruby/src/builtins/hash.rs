@@ -69,7 +69,8 @@ pub(super) fn init(globals: &mut Globals) {
         HASH_CLASS,
         builtin_sig("default=", DEFAULT_ASSIGN_SIG).inline(inline_gen2!(hash_default_assign)),
     );
-    globals.define_builtin(HASH_CLASS, builtin_sig("==", EQ_SIG));
+    let fid = globals.define_builtin(HASH_CLASS, builtin_sig("==", EQ_SIG));
+    globals.store.set_walker(Walker::HashEq, fid);
     globals.define_builtin(HASH_CLASS, builtin_sig("eql?", EQL_SIG));
     let hash_hash = globals.define_builtin_func(HASH_CLASS, "hash", hash, 0);
     globals.store.set_hash_hash_fid(hash_hash);
@@ -201,7 +202,8 @@ pub(super) fn init(globals: &mut Globals) {
             .aliases(&["has_key?", "key?", "member?"])
             .inline(inline_gen2!(hash_include_gen)),
     );
-    globals.define_builtin_func(HASH_CLASS, "inspect", inspect, 0);
+    let fid = globals.define_builtin_func(HASH_CLASS, "inspect", inspect, 0);
+    globals.store.set_walker(Walker::HashInspect, fid);
     globals.define_builtin_alias(HASH_CLASS, "to_s", "inspect");
     globals.define_builtin(HASH_CLASS, builtin_sig("assoc", ASSOC_SIG));
     globals.define_builtin(HASH_CLASS, builtin_sig("rassoc", RASSOC_SIG));
@@ -773,43 +775,64 @@ fn eq(
     _: BytecodePtr,
     rhs_v: Value,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
+    if rhs_v.try_hash_ty().is_none() {
+        return Ok(Value::bool(false));
+    }
+    Ok(Value::bool(
+        eq_hashes(vm, globals, lfp.self_val(), rhs_v).map_err(|err| *err)?,
+    ))
+}
+
+/// `lhs == rhs` for two Hashes: `rb_hash_equal` past its type check.
+///
+/// Called for the receiver of `Hash#==` and, through
+/// [`Executor::eq_element`], for every Hash nested in it (or in an
+/// Array) whose `==` is this one ([`Walker`]): a level of nesting is one
+/// frame of this function, kept small for that (no `MonorubyErr` in it,
+/// and the walk compiled into it rather than called). The two Hashes are
+/// the caller's to keep alive.
+pub(crate) fn eq_hashes(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lhs_v: Value,
+    rhs_v: Value,
+) -> Deep<bool> {
     // A Hash equals itself, whatever it holds — `rb_hash_equal` answers
     // that before looking at a single entry, and it is not only a
     // shortcut: `h = { x: Float::NAN }; h == h` is true in CRuby, and was
     // false here.
-    if self_val.id() == rhs_v.id() {
-        return Ok(Value::bool(true));
+    if lhs_v.id() == rhs_v.id() {
+        return Ok(true);
     }
-    let lhs = self_val.as_hash();
-    let rhs = if let Some(rhs) = rhs_v.try_hash_ty() {
-        rhs
-    } else {
-        return Ok(Value::bool(false));
-    };
+    let (lhs, rhs) = (lhs_v.as_hash(), rhs_v.as_hash());
     if lhs.len() != rhs.len() {
-        return Ok(Value::bool(false));
+        return Ok(false);
     }
     // Two *non-empty* hashes that differ only in `compare_by_identity` are
     // not equal (their key-equality semantics differ). Two empty hashes
     // are equal regardless of the flag, matching CRuby.
     if lhs.len() != 0 && lhs.is_compare_by_identity() != rhs.is_compare_by_identity() {
-        return Ok(Value::bool(false));
+        return Ok(false);
     }
-    crate::value::exec_recursive_paired(self_val.id(), rhs_v.id(), || {
-        // Walked as `rb_hash_foreach(hash1, eql_i)` walks it: the keys'
-        // `hash` / `eql?` and the values' `==` may change the receiver.
-        let differ = lhs.walk(vm, globals, |vm, globals, _, k, lhs_value| {
-            // `rb_equal` per value, identity included: that is what makes
-            // `{ x: Float::NAN } == { x: Float::NAN }` true, since both
-            // hold the same NaN.
-            Ok(match rhs.get(k, vm, globals)? {
-                Some(rhs_value) => !vm.rb_equal(globals, lhs_value, rhs_value)?,
-                None => true,
-            })
-        })?;
-        Ok(Value::bool(!differ))
-    }, Value::bool(true))
+    let pair = (lhs_v.id(), rhs_v.id());
+    if !crate::value::enter_paired(pair) {
+        return Ok(true);
+    }
+    // Walked as `rb_hash_foreach(hash1, eql_i)` walks it: the keys'
+    // `hash` / `eql?` and the values' `==` may change the receiver.
+    let differ = lhs.walk_deep(vm, globals, |vm, globals, _, k, lhs_value| {
+        // `rb_equal` per value, identity included: that is what makes
+        // `{ x: Float::NAN } == { x: Float::NAN }` true, since both
+        // hold the same NaN.
+        Ok(match rhs.get_deep(k, vm, globals)? {
+            Some(rhs_value) => {
+                lhs_value.id() != rhs_value.id() && !vm.eq_element(globals, lhs_value, rhs_value)?
+            }
+            None => true,
+        })
+    });
+    crate::value::leave_paired(pair);
+    Ok(!differ?)
 }
 
 ///
@@ -2800,74 +2823,94 @@ fn include(
 /// [https://docs.ruby-lang.org/ja/latest/method/Hash/i/inspect.html]
 #[monoruby_builtin]
 fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    use crate::builtins::encoding::{InspectBuf, inspect_resenc, rb_inspect_in};
-    let self_val = lfp.self_val();
+    inspect_hash(vm, globals, lfp.self_val()).map_err(|err| *err)
+}
+
+/// `rb_hash_inspect`.
+///
+/// Called for the receiver of `Hash#inspect` and, through
+/// `encoding::rb_inspect_deep`, for every Hash nested in it (or in an
+/// Array) whose `inspect` is this one ([`Walker`]): a level of nesting
+/// is one frame of this function. The Hash is the caller's to keep
+/// alive.
+pub(crate) fn inspect_hash(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+) -> Deep<Value> {
+    use crate::builtins::encoding::{InspectBuf, inspect_resenc, rb_inspect_deep};
     if self_val.as_hash().len() == 0 {
         return Ok(Value::string_from_inner(RStringInner::from_encoding(
             b"{}",
             Encoding::UsAscii,
         )));
     }
-    crate::value::exec_recursive(
-        self_val.id(),
-        || {
-            // CRuby's `inspect_hash` / `inspect_i`: keys and values
-            // through `rb_inspect`, a Symbol key as its name, the result
-            // taking the first key's encoding and then that of any
-            // non-ASCII piece (#1841).
-            let resenc = inspect_resenc(globals);
-            let escape = globals.store.inspect_escape();
-            let mut buf = InspectBuf::new("{");
-            let mut first = true;
-            // Walked as `rb_hash_foreach(hash, inspect_i)` walks it: a
-            // key's or a value's `inspect` may change the receiver.
-            let hash = self_val.as_hash();
-            hash.walk(vm, globals, |vm, globals, _, k, v| {
-                if let Some(sym) = k.try_symbol() {
-                    // `rb_sym2str(key)` gives the encoding; the label is
-                    // the bare name, or `"name"` when it needs quoting
-                    // (stricter than `Symbol#inspect`: operators,
-                    // `=`-setters, `@` / `$` names are quoted).
-                    if first {
-                        buf.copy_encoding(&crate::builtins::symbol::symbol_string_inner(sym));
-                    } else {
-                        buf.cat(", ");
-                    }
-                    if let Some(label) =
-                        crate::value::symbol_hash_label_in_resenc(sym, &globals.store)
-                    {
-                        buf.append(&globals.store, &label)?;
-                    } else {
-                        let label = crate::value::symbol_hash_label(sym, escape);
-                        let label = if escape {
-                            crate::value::escape_nonascii_to_u(&label)
-                        } else {
-                            label
-                        };
-                        buf.append_str(&globals.store, &label)?;
-                    }
-                    buf.cat(": ");
-                } else {
-                    let ks = rb_inspect_in(vm, globals, k, resenc)?;
-                    let ks = ks.as_rstring_inner();
-                    if first {
-                        buf.copy_encoding(ks);
-                    } else {
-                        buf.cat(", ");
-                    }
-                    buf.append(&globals.store, ks)?;
-                    buf.cat(" => ");
-                }
-                first = false;
-                let vs = rb_inspect_in(vm, globals, v, resenc)?;
-                buf.append(&globals.store, vs.as_rstring_inner())?;
-                Ok(false)
-            })?;
-            buf.cat("}");
-            Ok(buf.into_value())
-        },
-        Value::string_from_inner(RStringInner::from_encoding(b"{...}", Encoding::UsAscii)),
-    )
+    if !crate::value::enter_inspect(self_val.id()) {
+        return Ok(Value::string_from_inner(RStringInner::from_encoding(
+            b"{...}",
+            Encoding::UsAscii,
+        )));
+    }
+    // CRuby's `inspect_hash` / `inspect_i`: keys and values through
+    // `rb_inspect`, a Symbol key as its name, the result taking the
+    // first key's encoding and then that of any non-ASCII piece (#1841).
+    let resenc = inspect_resenc(globals);
+    let escape = globals.store.inspect_escape();
+    let mut buf = InspectBuf::new("{");
+    let mut first = true;
+    // Walked as `rb_hash_foreach(hash, inspect_i)` walks it: a key's or
+    // a value's `inspect` may change the receiver.
+    let hash = self_val.as_hash();
+    let res = hash.walk_deep(vm, globals, |vm, globals, _, k, v| {
+        if let Some(sym) = k.try_symbol() {
+            append_symbol_key(&mut buf, globals, sym, first, escape)?;
+        } else {
+            let ks = rb_inspect_deep(vm, globals, k, resenc)?;
+            buf.append_piece(&globals.store, ks, first, ", ")?;
+            buf.cat(" => ");
+        }
+        first = false;
+        let vs = rb_inspect_deep(vm, globals, v, resenc)?;
+        buf.append_deep(&globals.store, vs)?;
+        Ok(false)
+    });
+    crate::value::leave_inspect(self_val.id());
+    res?;
+    buf.cat("}");
+    Ok(buf.into_value())
+}
+
+/// The Symbol key *sym* of a Hash being inspected, as `inspect_i`
+/// writes it: `name: `, after `, ` unless it is the first.
+#[inline(never)]
+fn append_symbol_key(
+    buf: &mut crate::builtins::encoding::InspectBuf,
+    globals: &Globals,
+    sym: IdentId,
+    first: bool,
+    escape: bool,
+) -> Deep<()> {
+    // `rb_sym2str(key)` gives the encoding; the label is the bare name,
+    // or `"name"` when it needs quoting (stricter than `Symbol#inspect`:
+    // operators, `=`-setters, `@` / `$` names are quoted).
+    if first {
+        buf.copy_encoding(&crate::builtins::symbol::symbol_string_inner(sym));
+    } else {
+        buf.cat(", ");
+    }
+    if let Some(label) = crate::value::symbol_hash_label_in_resenc(sym, &globals.store) {
+        buf.append(&globals.store, &label)?;
+    } else {
+        let label = crate::value::symbol_hash_label(sym, escape);
+        let label = if escape {
+            crate::value::escape_nonascii_to_u(&label)
+        } else {
+            label
+        };
+        buf.append_str(&globals.store, &label)?;
+    }
+    buf.cat(": ");
+    Ok(())
 }
 
 ///

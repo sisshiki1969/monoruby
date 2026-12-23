@@ -1859,14 +1859,19 @@ fn partial_generate(
             buf: Vec::with_capacity(capacity),
             vstate: None,
             roots,
+            open: smallvec::SmallVec::new(),
         };
-        match func {
-            Func::Any => generator.generate(vm, globals, obj)?,
-            Func::Object => generator.object(vm, globals, obj)?,
-            Func::Array => generator.array(vm, globals, obj)?,
-            Func::Integer => generator.integer(vm, globals, obj)?,
-            Func::Float => generator.float(vm, globals, obj)?,
-            Func::String => generator.string(vm, globals, obj)?,
+        let written = match func {
+            Func::Any => generator.generate(vm, globals, obj),
+            Func::Object => generator.object(vm, globals, obj),
+            Func::Array => generator.array(vm, globals, obj),
+            Func::Integer => generator.integer(vm, globals, obj),
+            Func::Float => generator.float(vm, globals, obj),
+            Func::String => generator.string(vm, globals, obj),
+        };
+        if let Err(err) = written {
+            generator.give_up();
+            return Err(err);
         }
         let result = utf8_string(&generator.buf);
         match io {
@@ -1910,6 +1915,10 @@ struct Generator {
     /// it could reach an Array holding them (through
     /// `ObjectSpace.each_object`) and empty it.
     roots: usize,
+    /// The Arrays and Hashes that are started and not finished,
+    /// outermost first: one per level of the nesting the generator is
+    /// in ([`Generator::run`]).
+    open: smallvec::SmallVec<[Open; 4]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2048,6 +2057,62 @@ impl Generator {
     /// everything else through its `to_json` (or `to_s`) — or, under
     /// `strict:`, through `as_json` or not at all.
     fn generate(&mut self, vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<()> {
+        let outer = self.open.len();
+        self.value(vm, globals, obj)?;
+        self.run(vm, globals, outer)
+    }
+
+    /// At an error: what is still open is given up on, and its Hashes
+    /// are not being walked any more. (They are still there, on the temp
+    /// stack.)
+    #[cold]
+    #[inline(never)]
+    fn give_up(&mut self) {
+        for open in self.open.drain(..).rev() {
+            if let Open::Object(open) = open {
+                open.obj.as_hash().iter_decr(open.iterating);
+            }
+        }
+    }
+
+    /// `generate_json_object`, for a Hash of any class (`Hash#to_json`).
+    fn object(&mut self, vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<()> {
+        let outer = self.open.len();
+        self.open_object(vm, globals, obj)?;
+        self.run(vm, globals, outer)
+    }
+
+    /// `generate_json_array`, for an Array of any class (`Array#to_json`).
+    fn array(&mut self, vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<()> {
+        let outer = self.open.len();
+        self.open_array(vm, globals, obj)?;
+        self.run(vm, globals, outer)
+    }
+
+    /// Write what is left of the Arrays and Hashes in `open` past the
+    /// first *outer*, innermost first.
+    ///
+    /// CRuby's `generate_json` calls itself for every value of an Array
+    /// or a Hash. Here the ones being written are a list, so that the
+    /// nesting of the data costs heap rather than machine stack (#2930):
+    /// the order in which things are written, and in which the Ruby
+    /// methods of the values are called, is the same.
+    #[inline]
+    fn run(&mut self, vm: &mut Executor, globals: &mut Globals, outer: usize) -> Result<()> {
+        while self.open.len() > outer {
+            let innermost = self.open.len() - 1;
+            match self.open[innermost] {
+                Open::Array(array) => self.array_rest(vm, globals, innermost, array)?,
+                Open::Object(object) => self.object_rest(vm, globals, innermost, object)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// One value: written, unless it is an Array or a Hash with
+    /// something in it, which is opened — it is then the innermost of
+    /// `open` — for the caller to write the rest of ([`Self::run`]).
+    fn value(&mut self, vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<()> {
         let mut obj = obj;
         let mut as_json_called = false;
         loop {
@@ -2072,9 +2137,15 @@ impl Generator {
             if let Some(rv) = obj.try_rvalue() {
                 let class = obj.class();
                 match rv.ty() {
-                    ObjTy::BIGNUM => return self.integer(vm, globals, obj),
-                    ObjTy::HASH if class == HASH_CLASS => return self.object(vm, globals, obj),
-                    ObjTy::ARRAY if class == ARRAY_CLASS => return self.array(vm, globals, obj),
+                    ObjTy::BIGNUM => {
+                        return self.integer(vm, globals, obj);
+                    }
+                    ObjTy::HASH if class == HASH_CLASS => {
+                        return self.open_object(vm, globals, obj);
+                    }
+                    ObjTy::ARRAY if class == ARRAY_CLASS => {
+                        return self.open_array(vm, globals, obj);
+                    }
                     ObjTy::STRING if class == STRING_CLASS => {
                         if valid_json_string(obj) {
                             return self.raw_string(vm, globals, obj);
@@ -2091,7 +2162,9 @@ impl Generator {
                             continue;
                         }
                     }
-                    ObjTy::FLOAT if class == FLOAT_CLASS => return self.float(vm, globals, obj),
+                    ObjTy::FLOAT if class == FLOAT_CLASS => {
+                        return self.float(vm, globals, obj);
+                    }
                     ObjTy::STRUCT if Some(class) == FRAGMENT_CLASS.get() => {
                         let fragment = obj.as_struct().get(0);
                         check_string(globals, fragment)?;
@@ -2405,11 +2478,18 @@ impl Generator {
         Ok(s)
     }
 
-    /// `generate_json_object`. The Hash is held while it is written: a
-    /// key's `to_s` or a value's `to_json` may take it off whatever held
-    /// it, and collect (CRuby's `obj` is on the C stack). What is held
-    /// for it is let go once it is written (see `release`).
-    fn object(&mut self, vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<()> {
+    /// The start of `generate_json_object`: `{}` for an empty Hash, and
+    /// for another its `{` and what [`Self::object_rest`] needs to write
+    /// its pairs. The Hash is held while it is written: a key's `to_s`
+    /// or a value's `to_json` may take it off whatever held it, and
+    /// collect (CRuby's `obj` is on the C stack). What is held for it is
+    /// let go once it is written (see `release`).
+    fn open_object(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        obj: Value,
+    ) -> Result<()> {
         let saved = vm.temp_len();
         vm.temp_push(obj);
         let depth = self.increase_depth(vm, globals)?;
@@ -2426,96 +2506,48 @@ impl Generator {
 
         // No new key while the pairs are walked (`rb_hash_foreach`),
         // and the pairs stay reachable if a `to_json` deletes one.
-        let _iter_guard = hash.iter_guard();
-        let pairs: Vec<(Value, Value)> = hash.iter().collect();
-        for &(k, v) in &pairs {
-            vm.temp_push(k);
-            vm.temp_push(v);
-        }
+        // They are read from the temp stack, as they are now.
+        let iterating = hash.iter_incr();
+        let pairs = vm.temp_len();
+        let len = vm.temp_push_pairs(hash);
+        self.open.push(Open::Object(OpenObject {
+            obj,
+            iterating,
+            pairs,
+            len,
+            next: 0,
+            depth,
+            saved,
+            first_key_type: None,
+            mixed_keys_encountered: false,
+        }));
+        Ok(())
+    }
 
-        let mut first_key_type = None;
-        let mut mixed_keys_encountered = false;
-        for (key, val) in pairs {
-            let mut key = key;
-            let mut kt = key_type(key);
-
-            let first_key_type = match first_key_type {
-                None => {
-                    first_key_type = Some(kt);
-                    kt
-                }
-                Some(first) => {
-                    self.buf.push(b',');
-                    first
-                }
-            };
-
-            self.append_opt(self.config.object_nl);
-            self.append_indent(depth);
-
-            let mut as_json_called = false;
-            let key_to_s = loop {
-                match kt {
-                    KeyType::String => {
-                        if first_key_type != KeyType::String {
-                            self.mixed_keys(vm, globals, obj, &mut mixed_keys_encountered)?;
-                        }
-                        break Some(if key.class() == STRING_CLASS {
-                            key
-                        } else {
-                            Self::key_to_s(vm, globals, key)?
-                        });
-                    }
-                    KeyType::Symbol => {
-                        if first_key_type != KeyType::Symbol {
-                            self.mixed_keys(vm, globals, obj, &mut mixed_keys_encountered)?;
-                        }
-                        if self.symbol_key(key.as_symbol()) {
-                            break None;
-                        }
-                        let name = Value::string_from_inner(super::symbol::symbol_string_inner(
-                            key.as_symbol(),
-                        ));
-                        vm.temp_push(name);
-                        break Some(name);
-                    }
-                    KeyType::Other => {
-                        if self.config.strict {
-                            if self.config.as_json.is_some() && !as_json_called {
-                                key = self.call_as_json(vm, globals, key, true)?;
-                                kt = key_type(key);
-                                as_json_called = true;
-                                continue;
-                            }
-                            let class = globals.store.get_class_name(key.class());
-                            return Err(generator_error(
-                                vm,
-                                globals,
-                                key,
-                                format!("{class} not allowed as object key in JSON"),
-                            ));
-                        }
-                        break Some(Self::key_to_s(vm, globals, key)?);
-                    }
-                }
-            };
-
-            if let Some(key_to_s) = key_to_s {
-                let key_to_s =
-                    self.ensure_valid_encoding(vm, globals, key_to_s, as_json_called, true)?;
-
-                if key_to_s.is_rstring_inner().is_some() && key_to_s.class() == STRING_CLASS {
-                    self.raw_string(vm, globals, key_to_s)?;
-                } else {
-                    self.generate(vm, globals, key_to_s)?;
-                }
-            }
+    /// The pairs of the open Hash *open*, the one at *innermost*, that
+    /// are still to write, up to the first value that is an Array or a
+    /// Hash with something in it: that one is opened, and this is called
+    /// again once it is written. Past the last pair the Hash is closed.
+    fn object_rest(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        innermost: usize,
+        mut open: OpenObject,
+    ) -> Result<()> {
+        while open.next < open.len {
+            let (key, val) = vm.temp_pair(open.pairs, open.next);
+            open.next += 1;
+            self.key(vm, globals, &mut open, key)?;
             self.append_opt(self.config.space_before);
             self.buf.push(b':');
             self.append_opt(self.config.space);
-            self.generate(vm, globals, val)?;
+            self.value(vm, globals, val)?;
+            if self.open.len() > innermost + 1 {
+                self.open[innermost] = Open::Object(open);
+                return Ok(());
+            }
         }
-
         self.depth -= 1;
         let depth = self.depth;
         if self.config.object_nl.is_some() {
@@ -2523,7 +2555,99 @@ impl Generator {
             self.append_indent(depth);
         }
         self.buf.push(b'}');
-        Self::release(vm, saved);
+        open.obj.as_hash().iter_decr(open.iterating);
+        Self::release(vm, open.saved);
+        self.open.pop();
+        Ok(())
+    }
+
+    /// A key of an open Hash, and what goes in front of it.
+    #[inline(always)]
+    fn key(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        open: &mut OpenObject,
+        key: Value,
+    ) -> Result<()> {
+        let obj = open.obj;
+        let mut key = key;
+        let mut kt = key_type(key);
+
+        let first_key_type = match open.first_key_type {
+            None => {
+                open.first_key_type = Some(kt);
+                kt
+            }
+            Some(first) => {
+                self.buf.push(b',');
+                first
+            }
+        };
+
+        self.append_opt(self.config.object_nl);
+        self.append_indent(open.depth);
+
+        let mut as_json_called = false;
+        let key_to_s = loop {
+            match kt {
+                KeyType::String => {
+                    if first_key_type != KeyType::String {
+                        self.mixed_keys(vm, globals, obj, &mut open.mixed_keys_encountered)?;
+                    }
+                    break Some(if key.class() == STRING_CLASS {
+                        key
+                    } else {
+                        Self::key_to_s(vm, globals, key)?
+                    });
+                }
+                KeyType::Symbol => {
+                    if first_key_type != KeyType::Symbol {
+                        self.mixed_keys(vm, globals, obj, &mut open.mixed_keys_encountered)?;
+                    }
+                    if self.symbol_key(key.as_symbol()) {
+                        break None;
+                    }
+                    let name = Value::string_from_inner(super::symbol::symbol_string_inner(
+                        key.as_symbol(),
+                    ));
+                    vm.temp_push(name);
+                    break Some(name);
+                }
+                KeyType::Other => {
+                    if self.config.strict {
+                        if self.config.as_json.is_some() && !as_json_called {
+                            key = self.call_as_json(vm, globals, key, true)?;
+                            kt = key_type(key);
+                            as_json_called = true;
+                            continue;
+                        }
+                        let class = globals.store.get_class_name(key.class());
+                        return Err(generator_error(
+                            vm,
+                            globals,
+                            key,
+                            format!("{class} not allowed as object key in JSON"),
+                        ));
+                    }
+                    break Some(Self::key_to_s(vm, globals, key)?);
+                }
+            }
+        };
+
+        if let Some(key_to_s) = key_to_s {
+            let key_to_s =
+                self.ensure_valid_encoding(vm, globals, key_to_s, as_json_called, true)?;
+
+            if key_to_s.is_rstring_inner().is_some() && key_to_s.class() == STRING_CLASS {
+                self.raw_string(vm, globals, key_to_s)?;
+            } else {
+                // Not a String any more, or one of a subclass: whatever
+                // its `to_json` (or `as_json`) makes of it, written here
+                // and now, as the key.
+                self.generate(vm, globals, key_to_s)?;
+            }
+        }
         Ok(())
     }
 
@@ -2535,10 +2659,16 @@ impl Generator {
         vm.temp_clear(saved);
     }
 
-    /// `generate_json_array`, the Array held while it is written, as a
-    /// Hash is (`object`). The length is read afresh at each element, as
-    /// `RARRAY_LEN` is.
-    fn array(&mut self, vm: &mut Executor, globals: &mut Globals, obj: Value) -> Result<()> {
+    /// The start of `generate_json_array`: `[]` for an empty Array, and
+    /// for another its `[` and what [`Self::array_rest`] needs to write
+    /// its elements. The Array is held while it is written, as a Hash is
+    /// ([`Self::open_object`]).
+    fn open_array(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        obj: Value,
+    ) -> Result<()> {
         let saved = vm.temp_len();
         vm.temp_push(obj);
         let depth = self.increase_depth(vm, globals)?;
@@ -2552,27 +2682,92 @@ impl Generator {
 
         self.buf.push(b'[');
         self.append_opt(self.config.array_nl);
-        let mut i = 0;
-        while i < obj.as_array().len() {
+        self.open.push(Open::Array(OpenArray {
+            obj,
+            next: 0,
+            depth,
+            saved,
+        }));
+        Ok(())
+    }
+
+    /// The elements of the open Array *open*, the one at *innermost*,
+    /// that are still to write, up to the first that is an Array or a
+    /// Hash with something in it: that one is opened, and this is called
+    /// again once it is written. Past the last element the Array is
+    /// closed. The length is read afresh at each element, as
+    /// `RARRAY_LEN` is.
+    fn array_rest(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        innermost: usize,
+        open: OpenArray,
+    ) -> Result<()> {
+        let mut i = open.next;
+        while let Some(elem) = open.obj.as_array().get(i).copied() {
             if i > 0 {
                 self.buf.push(b',');
                 self.append_opt(self.config.array_nl);
             }
-            self.append_indent(depth);
-            let elem = obj.as_array()[i];
-            self.generate(vm, globals, elem)?;
+            self.append_indent(open.depth);
             i += 1;
+            self.value(vm, globals, elem)?;
+            if self.open.len() > innermost + 1 {
+                self.open[innermost] = Open::Array(OpenArray { next: i, ..open });
+                return Ok(());
+            }
         }
-        let depth = depth - 1;
+        let depth = open.depth - 1;
         self.depth = depth;
         if self.config.array_nl.is_some() {
             self.append_opt(self.config.array_nl);
             self.append_indent(depth);
         }
         self.buf.push(b']');
-        Self::release(vm, saved);
+        Self::release(vm, open.saved);
+        self.open.pop();
         Ok(())
     }
+}
+
+/// An Array or a Hash the generator has started and not finished.
+#[derive(Clone, Copy)]
+enum Open {
+    Array(OpenArray),
+    Object(OpenObject),
+}
+
+#[derive(Clone, Copy)]
+struct OpenArray {
+    obj: Value,
+    /// The index of the element to write next.
+    next: usize,
+    /// `Generator::depth` inside the Array.
+    depth: i64,
+    /// The temp stack's length before the Array was pushed.
+    saved: usize,
+}
+
+#[derive(Clone, Copy)]
+struct OpenObject {
+    obj: Value,
+    /// Whether the Hash counts this walk among its iterations
+    /// (`HashRef::iter_incr`'s answer), until it is written or given up
+    /// on.
+    iterating: bool,
+    /// Where on the temp stack the pairs are, as they were when the Hash
+    /// was opened (`Executor::temp_pair`), and how many.
+    pairs: usize,
+    len: usize,
+    /// The index of the pair to write next.
+    next: usize,
+    /// `Generator::depth` inside the Hash.
+    depth: i64,
+    /// The temp stack's length before the Hash was pushed.
+    saved: usize,
+    first_key_type: Option<KeyType>,
+    mixed_keys_encountered: bool,
 }
 
 const HEXDIG: &[u8; 16] = b"0123456789abcdef";
