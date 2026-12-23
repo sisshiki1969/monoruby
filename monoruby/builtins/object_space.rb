@@ -8,6 +8,19 @@
 #
 # Object iteration is still unsupported: `each_object` answers nothing.
 module ObjectSpace
+  # The functions of ObjectSpace are module functions in CRuby: each has
+  # a private instance copy for `include ObjectSpace`.
+  private
+
+  def _id2ref(...) = ObjectSpace._id2ref(...)
+  def count_objects(...) = ObjectSpace.count_objects(...)
+  def define_finalizer(...) = ObjectSpace.define_finalizer(...)
+  def each_object(...) = ObjectSpace.each_object(...)
+  def garbage_collect(...) = ObjectSpace.garbage_collect(...)
+  def undefine_finalizer(...) = ObjectSpace.undefine_finalizer(...)
+
+  public
+
   class WeakMap
     # `include Enumerable` happens in `startup.rb`, next to `IO`'s:
     # this file is loaded before `enumerable.rb`, so the module does not

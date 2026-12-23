@@ -28,6 +28,7 @@ pub(super) fn init(globals: &mut Globals) {
         builtin_sig("__request_gc", REQUEST_GC_SIG).module_function(),
     );
     globals.define_builtin_module_func(klass, "__complete_sweep", complete_sweep, 0);
+    globals.define_builtin_class_func(klass, "__slot_size", slot_size, 0);
     globals.define_builtin_module_func(klass, "__allow_full_mark", allow_full_mark, 0);
     globals.define_builtin_module_func(klass, "__latest_gc_major", latest_gc_major, 0);
     globals.define_builtin(
@@ -181,6 +182,12 @@ fn stat_full_hash(vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
         inner.insert(Value::symbol_from_str(key), v, vm, globals)?;
     }
     Ok(Value::hash_from_inner(inner))
+}
+
+/// The size of a heap slot in bytes, for `GC.stat_heap` (`gc.rb`).
+#[monoruby_builtin]
+fn slot_size(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::integer(std::mem::size_of::<RValue>() as i64))
 }
 
 ///

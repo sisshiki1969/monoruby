@@ -31,6 +31,47 @@ module GC
     nil
   end
 
+  # `GC.stat_heap`: the figures of one heap, or of every heap by its
+  # number. monoruby's slots are all one size, so there is one heap, 0.
+  def self.stat_heap(heap_name = nil, hash_or_key = nil)
+    unless heap_name.nil? || Integer === heap_name
+      raise TypeError, "heap_name must be nil or an Integer"
+    end
+    if heap_name.nil?
+      unless hash_or_key.nil? || Hash === hash_or_key
+        raise TypeError, "non-hash given"
+      end
+      heaps = hash_or_key || {}
+      heaps[0] = __stat_heap(Hash === heaps[0] ? heaps[0] : {})
+      return heaps
+    end
+    raise ArgumentError, "size pool index out of range" unless heap_name == 0
+    case hash_or_key
+    when nil then __stat_heap({})
+    when Hash then __stat_heap(hash_or_key)
+    when Symbol
+      __stat_heap({}).fetch(hash_or_key) { raise ArgumentError, "unknown key: #{hash_or_key}" }
+    else
+      raise TypeError, "non-hash or symbol given"
+    end
+  end
+
+  def self.__stat_heap(hash)
+    hash[:slot_size] = __slot_size
+    hash[:heap_live_slots] = stat(:heap_live_slots)
+    hash[:heap_free_slots] = stat(:heap_free_slots)
+    hash[:heap_final_slots] = stat(:heap_final_slots)
+    hash[:heap_eden_pages] = stat(:heap_eden_pages)
+    hash[:heap_eden_slots] = stat(:heap_available_slots)
+    hash[:total_allocated_pages] = stat(:total_allocated_pages)
+    hash[:force_major_gc_count] = 0
+    hash[:force_incremental_marking_finish_count] = 0
+    hash[:total_allocated_objects] = stat(:total_allocated_objects)
+    hash[:total_freed_objects] = stat(:total_freed_objects)
+    hash
+  end
+  private_class_method :__stat_heap
+
   # Instance form (available via `obj.extend(GC)`).
   def garbage_collect(full_mark: true, immediate_mark: true, immediate_sweep: true)
     GC.start(full_mark: full_mark, immediate_mark: immediate_mark,

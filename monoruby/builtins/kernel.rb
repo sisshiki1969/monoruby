@@ -572,3 +572,12 @@ module Kernel
   end
   module_function :Pathname
 end
+
+# `Binding#irb`, as CRuby's prelude has it: the method loads irb, whose
+# own `Binding#irb` replaces this one and is what the call then reaches.
+class Binding
+  def irb(...)
+    require "irb"
+    irb(...)
+  end
+end

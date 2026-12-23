@@ -13,6 +13,9 @@ module Process
     Process::Waiter.__detach(pid)
   end
 
+  # `detach` is a module function in CRuby.
+  private def detach(pid) = Process.detach(pid)
+
   # A Struct, as in CRuby (`Process.times.to_a`, `#<struct Process::Tms
   # utime=...>`).
   Tms = Struct.new(:utime, :stime, :cutime, :cstime)

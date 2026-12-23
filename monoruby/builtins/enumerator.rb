@@ -34,17 +34,36 @@ class Enumerator
     end
     unknown = kw.keys.reject { |k| k == :size }
     unless unknown.empty?
-      raise ArgumentError, "unknown keywords: #{unknown.map { |k| k.inspect }.join(', ')}"
+      raise ArgumentError,
+            "unknown keyword#{'s' if unknown.size > 1}: #{unknown.map { |k| k.inspect }.join(', ')}"
     end
-    size = kw.key?(:size) ? kw[:size] : Float::INFINITY
-    has_init = !init.empty?
-    first = init[0]
-    Enumerator.new(size) do |y|
-      value = has_init ? first : block.call(nil)
-      # `loop` swallows the StopIteration the block may raise, which is
-      # how CRuby's `producer_each` terminates.
+    # The size is read the way `Enumerator.new(size)` reads it.
+    sized = Enumerator.new(kw.key?(:size) ? kw[:size] : Float::INFINITY) { }
+    producer = Producer.new
+    producer.__producer_set(block, !init.empty?, init[0])
+    producer.to_enum(:each) { sized.size }
+  end
+
+  # What `Enumerator.produce` enumerates: `each` yields the initial
+  # value, when there is one, and then what the block makes of the
+  # previous value, for ever.
+  class Producer
+    def __producer_set(block, has_init, init)
+      @__proc = block
+      @__has_init = has_init
+      @__init = init
+    end
+
+    def each
+      block = @__proc
+      raise ArgumentError, "uninitialized producer" unless block
+      has_value = @__has_init
+      value = @__init
+      # `loop` swallows a StopIteration, the block's or the caller's,
+      # which is how CRuby's `producer_each` terminates.
       loop do
-        y << value
+        yield value if has_value
+        has_value = true
         value = block.call(value)
       end
     end
