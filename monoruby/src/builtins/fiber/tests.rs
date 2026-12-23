@@ -1179,3 +1179,25 @@ fn a_fiber_recurses_as_deep_as_on_cruby() {
         "##,
     );
 }
+
+#[test]
+fn nested_source_is_lowered_within_a_fiber_s_stack() {
+    // #2741: every level of nesting goes through `Lowerer::lower_node`,
+    // whose frame was 24 KiB in a release build (each arm of its `match`
+    // kept its temporaries in a slot of its own), so that twenty nested
+    // calls overflowed even a 1 MiB fiber stack.
+    run_test_once(
+        r##"
+            def f(x) = x
+            [
+              Fiber.new { eval("[" * 50 + "]" * 50).flatten.size }.resume,
+              Fiber.new { eval("(" * 70 + "1" + ")" * 70) }.resume,
+              Fiber.new { eval("f(" * 50 + "2" + ")" * 50) }.resume,
+              Fiber.new { eval("{a: " * 50 + "3" + "}" * 50).to_s.size }.resume,
+              Fiber.new { eval("if true then " * 50 + "4" + " end" * 50) }.resume,
+              Fiber.new { eval("[5].each { " * 25 + "$nested = 6" + " }" * 25); $nested }.resume,
+              Fiber.new { eval("!" * 100 + "true") }.resume,
+            ]
+        "##,
+    );
+}
