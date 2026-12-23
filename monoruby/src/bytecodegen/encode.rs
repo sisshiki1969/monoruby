@@ -75,6 +75,7 @@ impl<'a> BytecodeGen<'a> {
             ensure,
             err_reg,
             rescue_range,
+            handled_range,
             errinfo_save,
         } in std::mem::take(&mut self.exception_table)
         {
@@ -87,6 +88,7 @@ impl<'a> BytecodeGen<'a> {
             let ensure = ensure.map(|l| self[l]);
             let err_reg = err_reg.map(|reg| self.slot_id(&reg));
             let rescue_range = rescue_range.map(|r| self[r.start]..self[r.end]);
+            let handled_range = handled_range.map(|r| self[r.start]..self[r.end]);
             let errinfo_save = errinfo_save.map(|reg| self.slot_id(&reg));
             self.iseq_mut().exception_push(
                 start..end,
@@ -95,6 +97,7 @@ impl<'a> BytecodeGen<'a> {
                 ensure,
                 err_reg,
                 rescue_range,
+                handled_range,
                 errinfo_save,
             );
         }

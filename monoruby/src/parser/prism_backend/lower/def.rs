@@ -87,6 +87,7 @@ impl<'pr> Lowerer<'pr> {
                     lvar: class_lvars,
                     loc,
                     is_lambda: false,
+                    delegator: false,
                 })
             }
             Err(e) => {
@@ -295,6 +296,16 @@ impl<'pr> Lowerer<'pr> {
         with_body: bool,
     ) -> Result<BlockInfo, MonorubyErr> {
         let loc = location_to_loc(&node.location());
+        // `def f(*a, **k, &b) = g(*a, **k, &b)`: compiled as `def f(...) =
+        // g(...)` is. Decided from the parameters and the body alike, so
+        // a method defined from its parameters alone gets the same answer.
+        let delegator = match super::super::delegator::sites(node) {
+            Some(sites) => {
+                self.delegate_sites.extend(sites);
+                true
+            }
+            None => false,
+        };
         let saved = self.enter_prism_scope();
         let home_depth = self.flip_flop_homes.len();
         self.push_flip_flop_home();
@@ -351,6 +362,7 @@ impl<'pr> Lowerer<'pr> {
                     lvar: method_lvars,
                     loc,
                     is_lambda: false,
+                    delegator,
                 })
             }
             Err(e) => {
@@ -452,6 +464,7 @@ impl<'pr> Lowerer<'pr> {
                         lvar: lambda_lvars,
                         loc,
                         is_lambda: true,
+                        delegator: false,
                     })),
                     loc,
                 })
@@ -556,6 +569,7 @@ impl<'pr> Lowerer<'pr> {
                         lvar: block_lvars,
                         loc,
                         is_lambda: false,
+                        delegator: false,
                     })),
                     loc,
                 })

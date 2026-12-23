@@ -1241,7 +1241,7 @@ fn locked_block(
     }
     let bh = lfp
         .block()
-        .ok_or_else(|| MonorubyErr::localjumperr("no block given (yield)"))?;
+        .ok_or_else(MonorubyErr::need_block)?;
     buf.locked = true;
     let result = vm.invoke_block_once(globals, bh, &[buf.into()]);
     // Unlocked however the block ends (CRuby 4.0; up to 3.4 an exception

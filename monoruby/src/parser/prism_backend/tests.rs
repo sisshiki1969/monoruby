@@ -661,3 +661,91 @@ fn only_the_eager_parse_looks_inside_a_def_body() {
     assert_eq!(warns(true), 0, "the deferred parse should not look inside");
     assert_eq!(warns(false), 1, "the eager parse should lower the body");
 }
+
+/// `delegator::sites`: which `def`s only pass their `*rest, **kwrest[,
+/// &blk]` on, and how many passing calls they have.
+#[test]
+fn delegators_are_recognized() {
+    let sites = |src: &str| {
+        let result = prism::parse(src.as_bytes());
+        let program = result.node();
+        let def = program
+            .as_program_node()
+            .unwrap()
+            .statements()
+            .body()
+            .iter()
+            .next()
+            .unwrap();
+        delegator::sites(&def.as_def_node().unwrap()).map(|s| s.len())
+    };
+    for (src, expected) in [
+        ("def f(*a, **k) = g(*a, **k)", Some(1)),
+        ("def f(*a, **k, &b) = g(*a, **k, &b)", Some(1)),
+        ("def f(*a, **k, &b) = g(*a, **k)", Some(1)),
+        ("def f(*, **, &) = g(*, **, &)", Some(1)),
+        ("def f(*, **) = g(*, **)", Some(1)),
+        ("def f(x, y, *a, **k) = @t.g(y, x, *a, **k)", Some(1)),
+        ("def f(*a, **k) = T.new(*a, **k).call", Some(1)),
+        ("def f(n, *a, **k, &b) = @t.public_send(n, *a, **k, &b)", Some(1)),
+        ("def self.f(*a, **k) = g(*a, **k)", Some(1)),
+        ("def f(*a, **k)\n  @n += 1\n  r = g(*a, **k)\n  h(1, *a, **k) if r\nend", Some(2)),
+        ("def f(*a, **k)\n  super(*a, **k)\n  @x = 1\nend", Some(1)),
+        ("def f(*a, **k, &b) = super(*a, **k, &b)", Some(1)),
+        ("def f(*a, **k) = g(*a, **k) rescue nil", Some(1)),
+        // The parameters.
+        ("def f(*a) = g(*a)", None),
+        ("def f(**k) = g(**k)", None),
+        ("def f(o = 1, *a, **k) = g(*a, **k)", None),
+        ("def f(*a, z, **k) = g(*a, **k)", None),
+        ("def f(*a, x: 1, **k) = g(*a, **k)", None),
+        ("def f(*a, **nil) = g(*a)", None),
+        ("def f(...) = g(...)", None),
+        ("def f = g", None),
+        // Not passed on at all.
+        ("def f(*a, **k) = 1", None),
+        // Mentioned anywhere else.
+        ("def f(*a, **k) = (a.size > 2 ? nil : g(*a, **k))", None),
+        ("def f(*a, **k) = g(*a, **k).merge(k)", None),
+        ("def f(*a, **k, &b) = (g(*a, **k, &b); b.call)", None),
+        ("def f(*a, **k) = (k = k.dup; g(*a, **k))", None),
+        ("def f(*a, **k) = (a += [1]; g(*a, **k))", None),
+        ("def f(*a, **k) = (a ||= []; g(*a, **k))", None),
+        ("def f(*a, **k) = (k &&= {}; g(*a, **k))", None),
+        ("def f(*a, **k) = (def a.h = 1; g(*a, **k))", None),
+        ("def f(*, **) = g(*x, **)", None),
+        ("def f(*a, **k) = g(*a, **)", None),
+        ("def f(*a, **k) = (x, a = 1, 2; g(*a, **k))", None),
+        ("def f(*a, **k) = \"#{a}\" + g(*a, **k)", None),
+        ("def f(*a, **k) = [g(*a, **k), [*a]]", None),
+        ("def f(*, **) = [g(*, **), [*]]", None),
+        ("def f(*, **) = [g(*, **), {**}]", None),
+        ("def f(*, **, &) = [g(*, **, &), h(&)]", None),
+        // Not all together, or with something between.
+        ("def f(*a, **k) = g(*a)", None),
+        ("def f(*a, **k) = g(**k)", None),
+        ("def f(*a, **k) = g(*a, 1, **k)", None),
+        ("def f(*a, **k) = g(*a, x: 1, **k)", None),
+        ("def f(*a, **k) = g(*a, **k, x: 1)", None),
+        ("def f(*a, **k) = g(*a, **k, **k)", None),
+        ("def f(*a, **k) = g(*k, **a)", None),
+        ("def f(*a, **k) = g(a, **k)", None),
+        ("def f(*a, **k, &b) = g(*a, **k, &:x)", None),
+        ("def f(*a, **k) = yield(*a, **k)", None),
+        ("def f(*a, **k) = @t[*a, **k]", None),
+        // What could keep the frame, or reads every parameter.
+        ("def f(*a, **k) = g(*a, **k) { 1 }", None),
+        ("def f(*a, **k) = [h { 1 }, g(*a, **k)]", None),
+        ("def f(*a, **k) = [-> { 1 }, g(*a, **k)]", None),
+        ("def f(*a, **k)\n  for x in [1]\n    g(*a, **k)\n  end\nend", None),
+        ("def f(*a, **k) = (super; g(*a, **k))", None),
+        ("def f(*a, **k) = (class << self; end; g(*a, **k))", None),
+        ("def f(*a, **k) = (END { 1 }; g(*a, **k))", None),
+        ("def f(*a, **k, &b) = g(*a, **k) { 1 }", None),
+        ("def f(*a, **k, &b) = g(*a, **k, &:x)", None),
+        // A scope of its own does not count.
+        ("def f(*a, **k) = (def h(a) = a; g(*a, **k))", Some(1)),
+    ] {
+        assert_eq!(sites(src), expected, "{src}");
+    }
+}

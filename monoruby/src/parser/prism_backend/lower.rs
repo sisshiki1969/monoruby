@@ -47,6 +47,10 @@ pub(super) struct Lowerer<'pr> {
     /// ActionView's `capture(*, **) { yield(*, **) }` yielded nothing.
     anon_rest_levels: Vec<u32>,
     anon_kwrest_levels: Vec<u32>,
+    /// The passing calls of the delegators lowered so far, by the extent
+    /// of their node (`delegator::sites`): each is lowered as the
+    /// forwarding call `g(...)` would be (`Self::pass_on`).
+    delegate_sites: std::collections::HashSet<super::delegator::Site>,
     /// Prism scope levels at which the lowerer synthesized a closure
     /// scope prism doesn't know about (currently only the hidden
     /// `at_exit` block wrapping an `END { ... }` body). A local
@@ -164,6 +168,7 @@ impl<'pr> Lowerer<'pr> {
             prism_scope_level: 0,
             anon_rest_levels: Vec::new(),
             anon_kwrest_levels: Vec::new(),
+            delegate_sites: Default::default(),
             scope_wraps: Vec::new(),
             warnings: Vec::new(),
             eval_parse: ctx.eval_parse,

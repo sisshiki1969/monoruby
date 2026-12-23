@@ -906,7 +906,7 @@ impl Lfp {
         if let Some(block) = self.block() {
             Ok(block)
         } else {
-            Err(MonorubyErr::no_block_given())
+            Err(MonorubyErr::need_block())
         }
     }
 

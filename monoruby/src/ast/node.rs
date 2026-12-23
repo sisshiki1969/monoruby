@@ -207,6 +207,13 @@ pub struct BlockInfo {
     /// that distinguishes `foo(&-> {...})` (must stay a lambda) from
     /// `foo {...}` when a block argument is compiled.
     pub is_lambda: bool,
+    /// `true` for a `def` that takes `*rest, **kwrest[, &blk]` and does
+    /// nothing with them but pass them on, all three together, to other
+    /// calls: `def f(*a, **k, &b) = g(*a, **k, &b)`. Such a method is
+    /// compiled as `def f(...) = g(...)` is (`ParamsInfo::delegator`), its
+    /// passing calls as forwarding ones (`ArgList::forwarding`). Decided
+    /// by the lowerer (`prism_backend::delegator`).
+    pub delegator: bool,
 }
 
 impl BlockInfo {
@@ -217,6 +224,7 @@ impl BlockInfo {
             lvar,
             loc,
             is_lambda: false,
+            delegator: false,
         }
     }
 }
@@ -294,6 +302,10 @@ pub struct ArgList {
     pub forwarding: bool,
     /// anonymous block forwarding (&)
     pub delegate_block: bool,
+    /// With `forwarding`: the call passes the method's `*rest` and
+    /// `**kwrest` on but not its block — `g(*a, **k)` in a delegator
+    /// (`BlockInfo::delegator`), where `g(...)` would pass all three.
+    pub forward_no_block: bool,
     /// has splat argument
     pub splat: bool,
     /// zsuper (`super` without an argument list) that carries a literal
@@ -325,6 +337,7 @@ impl ArgList {
             block: None,
             forwarding: false,
             delegate_block: false,
+            forward_no_block: false,
             splat: false,
             zsuper: false,
         }

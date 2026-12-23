@@ -91,7 +91,7 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         GENERATOR_CLASS,
-        builtin("new", generator_new, 0)
+        builtin_sig("new", GENERATOR_NEW_SIG)
             .class_method()
             .effect(Effect::CAPTURE),
     );
@@ -380,29 +380,26 @@ fn enumerator_new(
 /// generator body; `size` is kept when it is nil, callable or
 /// `Float::INFINITY` and otherwise converted with `to_int`
 /// (`convert_to_feasible_size_value`), and resolved lazily by `#size`.
+///
+/// The order is CRuby's `enumerator_initialize`: the block first
+/// (`rb_block_proc()`, so no block is that error whatever the arguments
+/// are), then the number of arguments, then the conversion of the size,
+/// and the receiver is looked at last.
 #[monoruby_builtin]
 fn enumerator_initialize(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
-    arg0: Option<Value>,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
-    let mut self_val = lfp.self_val();
-    if self_val.ty() != Some(ObjTy::ENUMERATOR) {
-        return Err(MonorubyErr::typeerr("not an Enumerator"));
-    }
-    if self_val.is_frozen() {
-        return Err(MonorubyErr::frozenerr(format!(
-            "can't modify frozen {}",
-            self_val.get_real_class_name(&globals.store)
-        )));
-    }
     let Some(bh) = lfp.block() else {
-        return Err(MonorubyErr::argumenterr(
-            "wrong number of arguments (given 0, expected 1+)",
-        ));
+        return Err(MonorubyErr::create_proc_no_block());
     };
+    if args.len() > 1 {
+        return Err(MonorubyErr::wrong_number_of_arg_range(args.len(), 0..=1));
+    }
+    let arg0 = args.first().copied();
     let proc = vm.generate_proc(globals, bh, pc)?;
     vm.temp_push(proc.into());
     let size = match arg0.filter(|v| !v.is_nil()) {
@@ -411,6 +408,13 @@ fn enumerator_initialize(
     };
     vm.temp_pop();
     let size = size.transpose()?;
+    let mut self_val = lfp.self_val();
+    if self_val.is_frozen() {
+        return Err(MonorubyErr::cant_modify_frozen(&globals.store, self_val));
+    }
+    if self_val.ty() != Some(ObjTy::ENUMERATOR) {
+        return Err(MonorubyErr::typeerr("not an Enumerator"));
+    }
     let obj = Value::new_generator(proc);
     self_val.as_enumerator_inner_mut().initialize(
         obj,
@@ -1053,7 +1057,9 @@ fn yielder_call(
 ) -> Result<Value> {
     let data = vm
         .adapter_block(yielder)
-        .ok_or_else(|| MonorubyErr::runtimeerr("yielder used outside its Generator#each"))?;
+        .ok_or_else(|| MonorubyErr::runtimeerr("yielder used outside its Generator#each"))?
+        // `each` without a block: CRuby's yielder is `rb_yield`.
+        .ok_or_else(MonorubyErr::need_block)?;
     vm.invoke_block(globals, &data, args)
 }
 
@@ -1061,17 +1067,39 @@ fn yielder_call(
 ///
 /// ### Generator.new
 ///
-/// - new() {|y| ... } -> Enumerator
+/// - new() {|y| ... } -> Enumerator::Generator
+/// - new(proc) -> Enumerator::Generator
 ///
+/// CRuby's `generator_initialize`: without an argument the block is the
+/// body, with one the argument is, and it has to be a Proc (a block
+/// given next to it is not used).
 #[monoruby_builtin]
 fn generator_new(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     pc: BytecodePtr,
+    #[variadic] args: &[Value],
 ) -> Result<Value> {
-    let bh = lfp.expect_block()?;
-    let proc = vm.generate_proc(globals, bh, pc)?;
+    let proc = match args {
+        [] => {
+            let bh = lfp.expect_block()?;
+            vm.generate_proc(globals, bh, pc)?
+        }
+        [body] => {
+            let Some(proc) = body.is_proc() else {
+                return Err(MonorubyErr::typeerr(format!(
+                    "wrong argument type {} (expected Proc)",
+                    body.get_real_class_name(&globals.store)
+                )));
+            };
+            if lfp.block().is_some() {
+                vm.ruby_warn_caller(globals, "warning: given block not used")?;
+            }
+            proc
+        }
+        _ => return Err(MonorubyErr::wrong_number_of_arg(1, args.len())),
+    };
     Ok(Value::new_generator(proc))
 }
 
@@ -1098,7 +1126,11 @@ fn generator_each(
     // under every `#each`, cut the generator body off from the caller's
     // backtrace and `ensure` handling, and cost two extra context
     // switches per element.
-    let data = vm.get_block_data(globals, lfp.expect_block()?)?;
+    // A body that never uses its yielder needs no block.
+    let data = match lfp.block() {
+        Some(bh) => Some(vm.get_block_data(globals, bh)?),
+        None => None,
+    };
     let yielder = Value::yielder_object();
     vm.temp_push(yielder);
     vm.push_adapter_block(yielder, data);

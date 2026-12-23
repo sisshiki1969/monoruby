@@ -123,6 +123,7 @@ impl<'a> BytecodeGen<'a> {
                                 ensure: None,
                                 err_reg: None,
                 rescue_range: None,
+                handled_range: None,
                 errinfo_save: None,
             });
                         } else {
@@ -186,6 +187,7 @@ impl<'a> BytecodeGen<'a> {
                         ensure: None,
                         err_reg: None,
                 rescue_range: None,
+                handled_range: None,
                 errinfo_save: None,
             });
                     // `ret` already holds "method"; the operator method
@@ -249,6 +251,7 @@ impl<'a> BytecodeGen<'a> {
                         ensure: None,
                         err_reg: None,
                 rescue_range: None,
+                handled_range: None,
                 errinfo_save: None,
             });
                 } else {
@@ -310,6 +313,7 @@ impl<'a> BytecodeGen<'a> {
                         ensure: None,
                         err_reg: None,
                 rescue_range: None,
+                handled_range: None,
                 errinfo_save: None,
             });
                 } else {
@@ -354,6 +358,7 @@ impl<'a> BytecodeGen<'a> {
                         ensure: None,
                         err_reg: None,
                 rescue_range: None,
+                handled_range: None,
                 errinfo_save: None,
             });
                 } else {
@@ -389,6 +394,7 @@ impl<'a> BytecodeGen<'a> {
                         ensure: None,
                         err_reg: None,
                 rescue_range: None,
+                handled_range: None,
                 errinfo_save: None,
             });
                     Some(base)

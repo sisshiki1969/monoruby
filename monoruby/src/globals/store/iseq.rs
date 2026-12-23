@@ -25,6 +25,10 @@ struct ExceptionMapEntry {
     // non-local exit (block `return` / `break`) unwinding this frame
     // restores `$!` from `errinfo_slot` (the region-entry save).
     rescue_range: Option<std::ops::Range<BcIndex>>,
+    // Everything of the region that runs with `$!` set to the exception
+    // it took: the clause span and, past it, the exception path's copy of
+    // the `ensure` body with its re-raise.
+    handled_range: Option<std::ops::Range<BcIndex>>,
     errinfo_slot: Option<SlotId>,
 }
 
@@ -36,6 +40,7 @@ impl ExceptionMapEntry {
         ensure_pc: Option<BcIndex>,
         error_slot: Option<SlotId>,
         rescue_range: Option<std::ops::Range<BcIndex>>,
+        handled_range: Option<std::ops::Range<BcIndex>>,
         errinfo_slot: Option<SlotId>,
     ) -> Self {
         ExceptionMapEntry {
@@ -45,6 +50,7 @@ impl ExceptionMapEntry {
             ensure_pc,
             error_slot,
             rescue_range,
+            handled_range,
             errinfo_slot,
         }
     }
@@ -1002,6 +1008,7 @@ impl ISeqInfo {
         ensure: Option<BcIndex>,
         err_reg: Option<SlotId>,
         rescue_range: Option<std::ops::Range<BcIndex>>,
+        handled_range: Option<std::ops::Range<BcIndex>>,
         errinfo_slot: Option<SlotId>,
     ) {
         self.exception_map.push(ExceptionMapEntry::new(
@@ -1011,6 +1018,7 @@ impl ISeqInfo {
             ensure,
             err_reg,
             rescue_range,
+            handled_range,
             errinfo_slot,
         ));
     }
@@ -1034,29 +1042,41 @@ impl ISeqInfo {
         self.covering_ensure(pc).is_some() || !self.errinfo_restore_slots(pc).is_empty()
     }
 
-    /// `$!` save slots of every rescue-clause span covering *pc*,
-    /// innermost first (entries are pushed inner regions first).
-    /// A non-local exit unwinding a frame suspended at *pc* restores
-    /// them in order — the last (outermost) save wins.
+    /// `$!` save slots of every region that has taken an exception and
+    /// is still handling it at *pc* (its rescue clauses, or the exception
+    /// path's copy of its `ensure` body), innermost first (entries are
+    /// pushed inner regions first). A non-local exit or an exception
+    /// unwinding a frame suspended at *pc* restores them in order — the
+    /// last (outermost) save wins.
     ///
-    /// Keyed on the rescue *clause* spans rather than the region spans, so
+    /// Keyed on those spans rather than the region spans, so
     /// it cannot go through [`Self::active_entries`] — but it takes the
     /// same replay-span cut, and for the same reason: a replayed body is
     /// preceded by its region's `$!` restore, so restoring again on the
     /// way out would undo whatever the body did to `$!`.
     pub(crate) fn errinfo_restore_slots(&self, pc: BcIndex) -> Vec<SlotId> {
-        self.exception_map
-            .iter()
-            .filter_map(|e| {
-                if e.rescue_range.as_ref().is_some_and(|r| r.contains(&pc))
-                    && !self.is_replayed_at(pc, e.region_id)
-                {
-                    e.errinfo_slot
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.errinfo_slots_at(pc).collect()
+    }
+
+    /// The same slots, outermost first and without the Vec: what the
+    /// unwind of an exception asks of every frame it leaves.
+    pub(crate) fn errinfo_slots_outermost_first(
+        &self,
+        pc: BcIndex,
+    ) -> impl Iterator<Item = SlotId> + '_ {
+        self.errinfo_slots_at(pc).rev()
+    }
+
+    fn errinfo_slots_at(&self, pc: BcIndex) -> impl DoubleEndedIterator<Item = SlotId> + '_ {
+        self.exception_map.iter().filter_map(move |e| {
+            if e.handled_range.as_ref().is_some_and(|r| r.contains(&pc))
+                && !self.is_replayed_at(pc, e.region_id)
+            {
+                e.errinfo_slot
+            } else {
+                None
+            }
+        })
     }
 
     /// Whether *pc* sits in a replayed copy of an `ensure` body that runs
@@ -1294,6 +1314,11 @@ pub(crate) struct ParamsInfo {
     pub kw_rest: Option<SlotId>,
     pub block_param: Option<IdentId>,
     forwarding: bool,
+    /// `def f(*a, **k, &b) = g(*a, **k, &b)`: a method that only passes
+    /// its rest, keyword rest and block on, compiled as `def f(...) =
+    /// g(...)` is (`ast::BlockInfo::delegator`). The parameters keep
+    /// their names; see [`Self::forwards`].
+    delegator: bool,
     /// `true` when the sole parameter is the implicit `it` (Ruby 3.4).
     /// `#parameters` then reports it without a name.
     it_param: bool,
@@ -1389,9 +1414,14 @@ impl ParamsInfo {
             kw_rest,
             block_param,
             forwarding,
+            delegator: false,
             it_param,
             forbid_keyword,
         }
+    }
+
+    pub(crate) fn set_delegator(&mut self) {
+        self.delegator = true;
     }
 
     /// `**nil` — the definition explicitly forbids keyword arguments.
@@ -1424,6 +1454,7 @@ impl ParamsInfo {
             kw_rest: None,
             block_param: None,
             forwarding: false,
+            delegator: false,
             it_param: false,
             forbid_keyword: false,
         }
@@ -1461,6 +1492,7 @@ impl ParamsInfo {
             },
             block_param: None,
             forwarding: false,
+            delegator: false,
             it_param: false,
             forbid_keyword: false,
         }
@@ -1565,8 +1597,33 @@ impl ParamsInfo {
         self.rest_is_implicit
     }
 
+    /// Written `(...)`. What the method *is* for the compiler is
+    /// [`Self::forwards`]; this is how it reads (`parameters`, `inspect`,
+    /// whether `...` may be written in code eval'd in its scope).
     pub fn forwarding(&self) -> bool {
         self.forwarding
+    }
+
+    ///
+    /// The method passes its rest, its keyword rest and perhaps its block
+    /// on, and does nothing else with them: `(...)`, or a delegator
+    /// written out (`*a, **k, &b`).
+    ///
+    /// Its keyword rest is `nil`, not an empty Hash, when it is given no
+    /// keyword (no `CheckKwRest`), and its rest may be the marker of the
+    /// lazy calling convention (`Store::lazy_forwarding_rest`): only the
+    /// forwarding calls read the two, and they know. Whatever could read
+    /// them by name puts the objects there first
+    /// (`runtime::materialize_lazy_forwarding`).
+    ///
+    pub fn forwards(&self) -> bool {
+        self.forwarding || self.delegator
+    }
+
+    /// See [`Self::forwards`]: the keyword rest of a delegator written
+    /// out, which has a name to be read by.
+    pub(crate) fn delegator_kw_rest(&self) -> Option<SlotId> {
+        self.delegator.then_some(self.kw_rest).flatten()
     }
 
     ///

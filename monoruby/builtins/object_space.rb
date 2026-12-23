@@ -108,17 +108,18 @@ module ObjectSpace
   # program termination if +obj+ lives that long. The actual registry
   # lives in the runtime; the private +__register_finalizer+ primitive
   # records the pair.
-  def self.define_finalizer(obj, *args, &block)
-    callable = block || args[0]
-    if callable.nil?
-      raise ArgumentError, "wrong number of arguments (given 1, expected 2)"
+  def self.define_finalizer(obj, callable = (no_callable = true), &block)
+    # CRuby's `define_final`: the block is the finalizer only when there
+    # is no second argument (`rb_block_proc()`, hence its error without
+    # one); next to a second argument it is not looked at.
+    if no_callable
+      raise ArgumentError, "tried to create Proc object without a block" unless block
+      callable = block
     end
-    unless callable.respond_to?(:call)
-      raise ArgumentError, "wrong type argument #{callable.class} (should be callable)"
-    end
-    # The primitive returns the effective callable: the one already
-    # registered when an equal finalizer was given before, else +callable+.
-    [0, __register_finalizer(obj, callable)]
+    # The primitive checks both objects and returns the effective
+    # callable: the one already registered when an equal finalizer was
+    # given before, else +callable+.
+    [0, __register_finalizer(obj, callable)].freeze
   end
 
   def self.undefine_finalizer(obj)

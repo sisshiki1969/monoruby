@@ -421,7 +421,7 @@ pub struct Executor {
     /// (`#with_index` / `#with_object` used to key here too; their block
     /// now rides in the adapter's own state Array, so it survives an
     /// adapter that outlives the call — see `enum_adapter_call`.)
-    adapter_blocks: Vec<(Value, ProcData)>,
+    adapter_blocks: Vec<(Value, Option<ProcData>)>,
     /// Stack of `break` barriers: the CFP at each synchronous
     /// thread-body invocation (`Thread#__invoke_body`). A `break`
     /// escaping a block must not resolve its defining frame *across*
@@ -758,7 +758,7 @@ impl alloc::GC<RValue> for Executor {
         // call back into it.
         for (key, data) in &self.adapter_blocks {
             key.mark(alloc);
-            if let Some(outer) = data.outer() {
+            if let Some(outer) = data.as_ref().and_then(|data| data.outer()) {
                 outer.mark(alloc);
             }
         }

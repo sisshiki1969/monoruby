@@ -1443,6 +1443,7 @@ impl Store {
             lvar: LvarCollector::new(),
             loc: Loc::default(),
             is_lambda: false,
+            delegator: false,
         };
         let compile_info = Store::handle_args(info, vec![], crate::value::Encoding::UTF8)?;
         self.new_iseq_method(
@@ -1587,6 +1588,7 @@ impl Store {
             lvar: LvarCollector::new(),
             loc,
             is_lambda: false,
+            delegator: false,
         };
         let compile_info = Store::handle_args(info, vec![], crate::value::Encoding::UTF8)?;
         // eval'd code is block-style: a `return` / `break` in the string
@@ -2088,6 +2090,7 @@ impl Store {
             body: deref!(body),
             loc,
             lvar,
+            delegator,
             ..
         } = info;
         let mut args_names = vec![];
@@ -2247,6 +2250,10 @@ impl Store {
             it_param,
             forbid_keyword,
         );
+        let mut params_info = params_info;
+        if delegator {
+            params_info.set_delegator();
+        }
         let compile_info = CompileInfo::new(
             body,
             params_info,

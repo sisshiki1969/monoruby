@@ -582,6 +582,13 @@ struct ExceptionEntry {
     /// `$!` from `errinfo_save` at runtime — the bytecodegen inline
     /// restore only covers local exits.
     rescue_range: Option<std::ops::Range<Label>>,
+    /// Everything of this region that runs with `$!` set to the
+    /// exception it took: the rescue clauses and, past them, the
+    /// exception path's copy of the `ensure` body with its re-raise (all
+    /// there is of an `ensure`-only region). An exception that leaves the
+    /// frame from inside it puts `$!` back from `errinfo_save`, as a
+    /// non-local exit does.
+    handled_range: Option<std::ops::Range<Label>>,
     /// The hidden local holding `$!` as of region entry.
     errinfo_save: Option<BcReg>,
 }
@@ -1090,9 +1097,10 @@ impl<'a> BytecodeGen<'a> {
         // as a forwarding hash-splat, and every hash-splat consumer treats
         // nil as "no keyword arguments" (see `hash_splat_and_kw_rest` /
         // the JIT `CheckKwRest` D1 note), so skip the per-call empty-Hash
-        // materialization for it.
+        // materialization for it. So is the `**k` of a delegator written
+        // out (`ParamsInfo::forwards`).
         if let Some(kw_rest) = info.params.kw_rest
-            && !info.params.forwarding()
+            && !info.params.forwards()
         {
             let local = BcLocal(kw_rest.0 - 1).into();
             self.emit_check_kw_rest(local);
