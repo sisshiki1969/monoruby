@@ -1183,7 +1183,8 @@ pub(super) fn system_wait(
 /// which is a hook answering `nil` (nothing was reaped) or a Status that
 /// carries an errno rather than a child. The scheduler's `#process_wait`
 /// takes the wait when there is one; otherwise `waitpid(2)` runs with the
-/// GVL released, since it lasts as long as the child does.
+/// GVL released, since it lasts as long as the child does, and is issued
+/// again after a signal that did not raise.
 pub(crate) fn wait_popen_child(
     vm: &mut Executor,
     globals: &mut Globals,
@@ -1195,7 +1196,28 @@ pub(crate) fn wait_popen_child(
             Hooked::Reaped(_, raw, status) => Some((raw, status)),
         });
     }
-    let raw = crate::scheduler::without_gvl(vm, move || crate::value::rvalue::io::reap_child(pid));
+    let mut raw: i32 = 0;
+    loop {
+        let (ret, err) = crate::scheduler::without_gvl(vm, || {
+            // SAFETY: waitpid on our own child, into a stack slot.
+            let ret = unsafe { libc::waitpid(pid as libc::pid_t, &mut raw, 0) };
+            (ret, std::io::Error::last_os_error())
+        });
+        if ret >= 0 {
+            break;
+        }
+        if err.raw_os_error() != Some(libc::EINTR) {
+            // Reaped by someone else: no status to report.
+            raw = 0;
+            break;
+        }
+        // A signal: the poll point converts it, inside the wait, as
+        // `rb_waitpid` checks interrupts. One that raises leaves the
+        // child unreaped, as there.
+        if crate::executor::execute_gc(vm, globals).is_none() {
+            return Err(vm.take_error());
+        }
+    }
     Ok(Some((raw, new_status(vm, globals, raw, pid as i32)?)))
 }
 
@@ -2685,6 +2707,56 @@ mod new_api_tests {
             t.kill
             t.join
             ok
+            "#,
+        );
+    }
+
+    /// A collection in the child must not walk the frames of a thread
+    /// the child does not have (#2765). libc hands such a thread's stack
+    /// to the next thread the child starts, so the frame chain its
+    /// executor still pointed at was whatever that thread had written
+    /// there: the child died of `SIGSEGV`, or walked the chain for ever.
+    #[test]
+    fn fork_child_collects_without_the_threads_it_lacks() {
+        run_test_once(
+            r#"
+            t = Thread.new { loop { Thread.pass } }
+            ok = 0
+            20.times do
+              pid = fork do
+                fine = Thread.new { GC.start; 2 }.value == 2
+                GC.start
+                exit!(fine ? 0 : 1)
+              end
+              deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+              st = nil
+              until (st = Process.wait2(pid, Process::WNOHANG))
+                if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+                  Process.kill(:KILL, pid)
+                  Process.wait(pid)
+                  break
+                end
+                sleep 0.001
+              end
+              ok += 1 if st && st[1].exitstatus == 0
+            end
+            t.kill
+            t.join
+            ok
+            "#,
+        );
+        // The same when the forking thread is not the main one: the
+        // child lacks the parent's main thread too.
+        run_test_once(
+            r#"
+            Thread.new do
+              pid = fork do
+                fine = Thread.new { GC.start; 2 }.value == 2
+                GC.start
+                exit!(fine ? 0 : 1)
+              end
+              Process.wait2(pid)[1].exitstatus
+            end.value
             "#,
         );
     }

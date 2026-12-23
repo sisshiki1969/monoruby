@@ -18,12 +18,7 @@
 use std::ptr::NonNull;
 use std::sync::Mutex;
 
-/// The Ruby frames of a fiber get the top `FIBER_STACK_BUDGET` of it, the
-/// Rust frames beneath them the rest. Only the pages a fiber touches
-/// become resident, so the size costs address space, not memory: a
-/// fiber suspended in a shallow frame holds 4 KB of it at any size.
-/// Under 2 MiB, so that no transparent huge page can back one.
-pub(super) const FIBER_STACK_SIZE: usize = 1024 * 1024;
+use crate::FIBER_STACK_SIZE;
 const _: () = assert!(crate::FIBER_STACK_BUDGET * 2 <= FIBER_STACK_SIZE);
 
 /// How much of the bottom of a stack is inaccessible: one page of the
@@ -146,20 +141,37 @@ impl FiberStack {
         const FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_STACK;
         #[cfg(not(target_os = "linux"))]
         const FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON;
-        // SAFETY: a fresh anonymous mapping, owned by the value returned.
+        // Twice the size is asked for and the surplus given back, so that
+        // the stack starts at a multiple of its size: the bottom of the
+        // stack some code runs on is then its stack pointer rounded down
+        // (`machine_stack::room`). The two extra `munmap`s are paid once
+        // per mapping, and a stack is reused through the pool.
+        // SAFETY: a fresh anonymous mapping, owned by the value returned
+        // but for the head and the tail unmapped here, which nothing else
+        // has seen.
         let bottom = unsafe {
-            libc::mmap(
+            let start = libc::mmap(
                 std::ptr::null_mut(),
-                FIBER_STACK_SIZE,
+                2 * FIBER_STACK_SIZE,
                 libc::PROT_READ | libc::PROT_WRITE,
                 FLAGS,
                 -1,
                 0,
-            )
+            );
+            if start == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error());
+            }
+            let start = start as usize;
+            let bottom = start.next_multiple_of(FIBER_STACK_SIZE);
+            if bottom > start {
+                libc::munmap(start as _, bottom - start);
+            }
+            let tail = FIBER_STACK_SIZE - (bottom - start);
+            if tail > 0 {
+                libc::munmap((bottom + FIBER_STACK_SIZE) as _, tail);
+            }
+            bottom as *mut libc::c_void
         };
-        if bottom == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
         // The guard stays for the life of the mapping. A process at its
         // limit of mappings (`vm.max_map_count`: the guard splits the
         // mapping in two) is refused it and runs this stack unguarded.
@@ -263,6 +275,8 @@ mod tests {
             top.sub(FIBER_STACK_SIZE - guard_size()).write(2);
             assert_eq!(1, top.sub(1).read());
         }
+        // At a multiple of its size (`machine_stack` relies on it).
+        assert_eq!(0, top as usize % FIBER_STACK_SIZE);
         drop(stack);
         // Whatever the other tests of the process do to the pool in
         // between, taking and giving back many stacks stays sound.

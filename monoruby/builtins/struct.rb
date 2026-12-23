@@ -20,12 +20,13 @@ class Struct
   def each_pair(&blk)
     return __sized_enum(:each_pair, :size) unless block_given?
     # CRuby yields `key, value` as two values only when the block can
-    # actually take two (`rb_block_pair_yield_optimizable`, i.e. min
-    # arity > 1); otherwise it yields a single `[key, value]` pair. That
-    # is what makes `s.each_pair { |k, v| }` and
+    # actually take two (`rb_block_pair_yield_optimizable`: not a lambda,
+    # and min arity > 1); otherwise it yields a single `[key, value]`
+    # pair. That is what makes `s.each_pair { |k, v| }` and
     # `s.each_pair.map { |pair| pair }` both behave correctly — the
-    # latter reaches here through Enumerable's internal `|*vs|` block.
-    if blk.arity > 1
+    # latter reaches here through Enumerable's internal `|*vs|` block —
+    # and what makes a lambda of two parameters refuse the pair.
+    if blk.arity > 1 && !blk.lambda?
       __members.each_with_index { |m, i| yield m, __slot_get(i) }
     else
       __members.each_with_index { |m, i| yield [m, __slot_get(i)] }

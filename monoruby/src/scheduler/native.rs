@@ -41,7 +41,7 @@ const NATIVE_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// interrupt. Its handler does nothing; the signal exists to make the
 /// kernel return. CRuby's `ubf_pthread` uses the same signal, which is
 /// why `SIGVTALRM` is one of the reserved, untrappable ones.
-const UBF_SIGNAL: libc::c_int = libc::SIGVTALRM;
+pub(super) const UBF_SIGNAL: libc::c_int = libc::SIGVTALRM;
 
 /// How often a waiter re-sends the unblocking signal to a target that
 /// stays in `Blocking` with a deliverable interrupt queued — the heal
@@ -59,7 +59,7 @@ extern "C" fn ubf_handler(_: libc::c_int) {}
 /// signal is reserved), but a failed in-process `exec` leaves every
 /// disposition at its default (`spawn::child_exec`), and foreign code
 /// can do as it likes.
-fn ensure_ubf_handler() {
+pub(super) fn ensure_ubf_handler() {
     let handler = ubf_handler as *const () as usize as libc::sighandler_t;
     // SAFETY: plain sigaction calls with a handler that lives in the
     // executable for the process lifetime.
@@ -274,6 +274,10 @@ pub(super) fn without_gvl<R>(vm: &mut Executor, f: impl FnOnce() -> R) -> R {
         publish_main_exec(vm);
     }
     release();
+    #[cfg(test)]
+    if is_main {
+        before_block_hook(BlockSite::GvlLess);
+    }
     #[cfg(feature = "prof")]
     let wait = crate::prof::wait_begin();
     let r = f();
@@ -627,6 +631,40 @@ thread_local! {
 #[cfg(test)]
 fn before_poll_hook(is_main: bool) {
     if is_main && let Some(hook) = BEFORE_POLL.with(|h| h.get()) {
+        hook();
+    }
+}
+
+/// Where a test's [`BEFORE_BLOCK`] hook runs: each is the last look at
+/// the pending signals before a blocking syscall that is not a poll.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BlockSite {
+    /// A GVL-less region (`without_gvl`), after the lock is released.
+    GvlLess,
+    /// `blocking_io_region`, between its look and the IO operation, for
+    /// the operations that go straight to the syscall (`sysread`,
+    /// `readpartial`).
+    IoCall,
+    /// An IO primitive that looks again itself before every kernel entry
+    /// (`read`, `gets`, `write`), after that look.
+    IoSyscall,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by the main thread between its look at the pending signals
+    /// and a blocking syscall that is not a poll, at the one site named:
+    /// the window the re-kick heals (`kicker`). A test sends the
+    /// signal from here.
+    pub(crate) static BEFORE_BLOCK: std::cell::Cell<Option<(BlockSite, fn())>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn before_block_hook(site: BlockSite) {
+    if let Some((at, hook)) = BEFORE_BLOCK.with(|h| h.get())
+        && at == site
+    {
         hook();
     }
 }
@@ -1131,6 +1169,13 @@ pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
         // Gone from `Thread.list` too, as a thread that finished is.
         s.threads.retain(|t| Some(*t) == cur);
         if cur.is_some() {
+            if s.main != cur {
+                // The parent's main thread is one of those the child
+                // does not have: what it published is its executor, on
+                // its stack. The new main publishes its own at its
+                // first release of the GVL.
+                s.main_exec = None;
+            }
             s.main = cur;
         }
         // The parent's kernel threads do not exist here, so their handles
@@ -1152,8 +1197,10 @@ pub(super) fn fork_child_reset_threads(cur: Option<Thread>) {
         // A new process, so a new kernel thread id.
         inner.native_tid = Some(super::current_kernel_tid());
     }
-    // So is the pipe a signal wakes main through.
+    // So is the pipe a signal wakes main through, and what interrupts
+    // main's other waits for one (a timer, or a thread) is the parent's.
     crate::codegen::signal_table::reset_wake_pipe_in_child();
+    super::kicker::reset_in_child();
     // The GVL itself was reset through the guard `crate::fork::prepare`
     // took (`GvlForkGuard::reset_child`), before this runs.
     // A non-main thread that forked is now the main thread, and must

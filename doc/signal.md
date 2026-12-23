@@ -270,15 +270,60 @@ non-blocking + close-on-exec、最初の待ちで作る)に 1 byte 書き、main
   最後の 1 ms 未満だけ `nanosleep`。
 - **fork**: 子は親とパイプを共有してしまうので、作り直す
   (`reset_wake_pipe_in_child`、スレッドの wake パイプと同じ場所)。
-- **残っている隙間**: fd の poll を経ない待ち — 単独スレッドでの `read(2)` / `write(2)`
-  そのもの(`blocking_io_region` の `f()`)、`waitpid`、`flock`、FIFO の `open`、
-  `getaddrinfo`、拡張の blocking 呼び出し(`without_gvl`)— は今も `EINTR` 頼みで、
-  同じ隙間に落ちたシグナルは syscall が自分で戻るまで変換されない。
+- **poll でない待ち**: 単独スレッドでの `read(2)` / `write(2)` そのもの
+  (`blocking_io_region` の `f()`)、`waitpid`、`flock`、FIFO の `open`、
+  `getaddrinfo`、拡張の blocking 呼び出し(`without_gvl`)には見張る fd がない。
+  こちらは §7.2 の送り直しで塞ぐ。
 - **終了時の変換**: main スレッドの終わり(スクリプト本体・`fork { }` のブロックが
   正常に終わった時点)で保留シグナルが残っていれば、終了シーケンスの前に poll 地点を
   1 回通す(`Globals::deliver_signals_at_exit`。CRuby の `rb_ec_cleanup` 冒頭の
   `RUBY_VM_CHECK_INTS` に相当)。poll 地点のない native メソッドの中で届いたシグナルが、
   status 0 の終了に化けない。
+
+### 7.2 送り直し — poll でない待ち(#2840、`scheduler/kicker.rs`)
+
+`read(2)` や `waitpid(2)` には wake パイプを並べて待つ手段がないので、同じ隙間に落ちた
+シグナルは syscall が自分で戻るまで変換されなかった(隙間を 2 ms に広げると 100 回中
+`read` で 2 回、`Process.wait` で 16 回。CRuby 4.0.9 は 0 回)。
+
+CRuby もこの隙間自体は塞いでおらず、タイマースレッドがブロック中のスレッドを戻るまで
+何度も割り込む(`ubf_wakeup_all_threads`)。monoruby も同じ治し方をする:
+**シグナルが保留のあいだ、main のカーネルスレッドに `SIGVTALRM`(§12.7 の ubf と同じ、
+ハンドラは空)を送り続ける**。最初は 1 ms 後、その後は 10 ms 以内の間隔。syscall の中に
+当たった 1 発が `EINTR` を起こし、呼び出し側の poll 地点がシグナルを変換する。
+syscall の前に当たっても次が来る。
+
+- **ほとんどのシグナルでは 1 発も送らない**: main が走っていれば数 µs で次の poll 地点が
+  変換するので、最初の 1 ms が来る前に保留は消えている。
+- **送る相手は main、場所は問わない**: ブロック中でも、poll 地点のない長い native 処理の
+  途中でもよい。害は実行中の syscall が `EINTR` になることだけで、それはシグナル本体が
+  少し遅く届いていれば起きたことと同じ(IO プリミティブは保留のない `EINTR` を再試行する)。
+- **Linux はカーネルのタイマー**: `timer_create(CLOCK_MONOTONIC, SIGEV_THREAD_ID)` で
+  main のカーネルスレッド宛のタイマーを 1 つ持ち(`Codegen::new`)、シグナルハンドラが
+  `timer_settime` で arm し、main がビットマップを空にしたとき
+  (`take_pending_signals`)に disarm する。disarm の直前にハンドラが走っていた場合に
+  備えて、disarm 後にビットマップを見直して arm し直す。glibc の `timer_*` ではなく
+  生の syscall を使う(ハンドラから id だけで arm できるように)。
+  **スレッドは作らない**: 2 本目のスレッドがあると、プロセス(とくに fork した子)が
+  終わるたびにそのスレッドがスケジュールされて死ぬのを待つことになり、仮想マシン上で
+  fork 1 回あたり 1.2 ms 遅くなった。
+- **それ以外(macOS には `timer_create` がない)はスレッド**: ハンドラが 2 本目のパイプ
+  (`KICK_PIPE`)に 1 byte 書いて起こし、スレッドが保留を見ながら `pthread_kill` する。
+  アトミックと生の syscall だけで動き、全シグナルをブロックする。終了したスレッドへの
+  `pthread_kill` は未定義なので、送り先はスピンフラグの下で読み、登録したスレッドは
+  終了時(thread-local のデストラクタ)に同じフラグの下で自分を外す。
+- **fork**: タイマーは子に引き継がれない(スレッドも)ので作り直す
+  (`kicker::reset_in_child`)。
+- **exec**: `child_exec` は全シグナルの disposition を既定に戻し、`SIGVTALRM` の既定動作は
+  終了なので、プロセス内 `exec` のあいだは送り直しを止める(`kicker::suspend`。
+  失敗して戻ったら再開)。
+- **`EINTR` を握り潰していた 2 箇所**もあわせて直した: バッククォートの読み取り
+  (`read_to_end` は `EINTR` を無条件に再試行する)と、popen の `close` / バッククォートが
+  子を待つ `waitpid` ループ(poll 地点を通さず再試行していた)。どちらも隙間に関係なく、
+  子が終わるまでシグナルに反応しなかった。
+- **残り**: main だけが動いているときに、unblock 関数つきの
+  `rb_thread_call_without_gvl` が `EINTR` を自分で再試行する C のループに入っていると、
+  送り直しでは戻らない(他スレッドがいれば `unblock_main_for_signal` が関数を呼ぶ)。
 
 ---
 

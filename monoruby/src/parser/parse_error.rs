@@ -107,39 +107,49 @@ const COLOR_GRAY: &[u8] = b"\x1b[2m";
 const COLOR_RED: &[u8] = b"\x1b[1;31m";
 const COLOR_RESET: &[u8] = b"\x1b[m";
 const ERROR_TRUNCATE: usize = 30;
+/// The size a report stops at. CRuby shows every error, and an error
+/// far into a line costs a marker line of that many blanks, so the
+/// report of many errors on one long line grows with the square of
+/// their number: 400 MB for 20,000 nested `[`, which prism 2.x refuses
+/// with four errors a level (#2866). No report of a program somebody
+/// wrote comes near this; one that does says how many errors it left
+/// out.
+const REPORT_LIMIT: usize = 1 << 20;
 
 /// `pm_parse_errors_format_sort`: the errors by line and column. An
 /// error is put in front of those already there at its position, so
 /// errors at one position come out in the reverse of prism's order.
+///
+/// CRuby inserts each error into the sorted list, which is quadratic in
+/// their number; prism 2.x reports four errors for every level of
+/// nesting past its limit, 360,000 of them for 100,000 `[` (#2866). The
+/// same order is the errors last first, sorted stably.
 fn sort<'a>(source: &Source<'_>, errors: &[&'a Diagnostic]) -> Vec<ParseError<'a>> {
-    let mut sorted: Vec<ParseError<'a>> = Vec::with_capacity(errors.len());
-    for error in errors {
-        let (line, column) = source.line_column(error.start, source.start_line);
-        let (end_line, end_column) = source.line_column(error.end, source.start_line);
-        let index = sorted
-            .iter()
-            .position(|e| !(e.line < line || (e.line == line && e.column_start < column)))
-            .unwrap_or(sorted.len());
-        let mut column_end = if line == end_line {
-            end_column
-        } else {
-            let at = (line - source.start_line) as usize;
-            source.offsets[at + 1] - source.offsets[at] - 1
-        };
-        // At least one column of error.
-        if column == column_end {
-            column_end += 1;
-        }
-        sorted.insert(
-            index,
+    let mut sorted: Vec<ParseError<'a>> = errors
+        .iter()
+        .rev()
+        .map(|error| {
+            let (line, column) = source.line_column(error.start, source.start_line);
+            let (end_line, end_column) = source.line_column(error.end, source.start_line);
+            let mut column_end = if line == end_line {
+                end_column
+            } else {
+                let at = (line - source.start_line) as usize;
+                source.offsets[at + 1] - source.offsets[at] - 1
+            };
+            // At least one column of error.
+            if column == column_end {
+                column_end += 1;
+            }
             ParseError {
                 error,
                 line,
                 column_start: column,
                 column_end,
-            },
-        );
-    }
+            }
+        })
+        .collect();
+    sorted.sort_by_key(|e| (e.line, e.column_start));
     sorted
 }
 
@@ -271,7 +281,13 @@ fn format_errors(
     // shown twice when two errors are close.
     let mut last_line = source.start_line - 1;
     let mut last_column_start = 0;
+    let limit = out.len() + REPORT_LIMIT;
     for (index, error) in errors.iter().enumerate() {
+        if out.len() >= limit {
+            let left = errors.len() - index;
+            out.extend_from_slice(format!("... {left} more errors not shown\n").as_bytes());
+            break;
+        }
         if error.line - last_line > 1 {
             if error.line - last_line > 2 {
                 if index != 0 && error.line - last_line > 3 {
@@ -374,15 +390,37 @@ fn format_errors(
 /// `pm_parse_process_error_utf8_p`: whether the lines the error touches
 /// are valid UTF-8. A message is assumed to be UTF-8 text, so the
 /// source is only quoted when they are.
-fn utf8_lines(source: &Source<'_>, error: &Diagnostic) -> bool {
-    let (start_line, _) = source.line_column(error.start, 1);
-    let (end_line, _) = source.line_column(error.end, 1);
-    let start = source.offsets[start_line as usize - 1];
-    let end = match source.offsets.get(end_line as usize) {
-        Some(end) => *end,
-        None => source.bytes.len(),
-    };
-    std::str::from_utf8(&source.bytes[start..end]).is_ok()
+///
+/// Each line is validated once and remembered: CRuby validates the
+/// lines of every error again, which for the errors of a deep nesting
+/// on one line is their number times the length of that line (#2866).
+/// No character continues over a newline, so the lines are valid one by
+/// one exactly when their run is.
+struct Utf8Lines {
+    valid: Vec<Option<bool>>,
+}
+
+impl Utf8Lines {
+    fn new(source: &Source<'_>) -> Self {
+        Utf8Lines {
+            valid: vec![None; source.offsets.len()],
+        }
+    }
+
+    fn check(&mut self, source: &Source<'_>, error: &Diagnostic) -> bool {
+        let (start_line, _) = source.line_column(error.start, 1);
+        let (end_line, _) = source.line_column(error.end, 1);
+        (start_line as usize - 1..end_line as usize).all(|line| {
+            *self.valid[line].get_or_insert_with(|| {
+                let start = source.offsets[line];
+                let end = match source.offsets.get(line + 1) {
+                    Some(end) => *end,
+                    None => source.bytes.len(),
+                };
+                std::str::from_utf8(&source.bytes[start..end]).is_ok()
+            })
+        })
+    }
 }
 
 /// `pm_parse_process_error`: the class and the message of the error to
@@ -401,14 +439,15 @@ pub(super) fn process_error(
         buffer.extend_from_slice(format!(":{line}: ").as_bytes());
     };
     let mut valid_utf8 = true;
+    let mut utf8_lines = Utf8Lines::new(source);
     for error in errors {
         match error_level(&error.message) {
-            ErrorLevel::Syntax => valid_utf8 = valid_utf8 && utf8_lines(source, error),
+            ErrorLevel::Syntax => valid_utf8 = valid_utf8 && utf8_lines.check(source, error),
             // Takes over as the only error raised.
             ErrorLevel::Argument => {
                 position(&mut buffer, error);
                 buffer.extend_from_slice(&error.message);
-                if utf8_lines(source, error) {
+                if utf8_lines.check(source, error) {
                     buffer.push(b'\n');
                     format_errors(source, &[error], &mut buffer, highlight, false);
                 }
@@ -615,6 +654,116 @@ mod tests {
     fn source_that_is_not_utf8_is_not_quoted() {
         let source = Source::new(b"\xff )\n)\n", 1, &utf8_width);
         let errors = [diag("first", 2, 3), diag("second", 4, 5)];
+        let (level, message) = process_error(&source, b"t.rb", &errors, 0);
+        assert_eq!(level, ErrorLevel::Syntax);
+        assert_eq!(
+            message,
+            b"t.rb:1: syntax errors found\nt.rb:1: first\nt.rb:2: second"
+        );
+    }
+
+    /// The order CRuby's insertion sort leaves the errors in: by line
+    /// and column, and at one position the later error first.
+    #[test]
+    fn errors_are_shown_by_position_and_last_first_at_one() {
+        let src = "aa bb\ncc dd\n";
+        let errors = [
+            diag("2:0 first", 6, 7),
+            diag("1:3 first", 3, 4),
+            diag("2:3", 9, 10),
+            diag("2:0 second", 6, 7),
+            diag("1:0", 0, 1),
+            diag("1:3 second", 3, 4),
+            diag("2:0 third", 6, 7),
+        ];
+        let report = report(src, 1, &errors, 0);
+        let shown: Vec<&str> = report
+            .lines()
+            .filter_map(|l| l.split("^ ").nth(1))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "1:0",
+                "1:3 second",
+                "1:3 first",
+                "2:0 third",
+                "2:0 second",
+                "2:0 first",
+                "2:3"
+            ]
+        );
+    }
+
+    /// #2866: every error far into a line costs a marker line of that
+    /// many blanks, so the errors along one long line make a report of
+    /// their number squared (32 MB here). It stops at its limit and
+    /// says how many errors it left out; what it shows is what the
+    /// whole report starts with.
+    #[test]
+    fn a_report_stops_at_its_limit() {
+        const ERRORS: usize = 8000;
+        let src = ")".repeat(ERRORS);
+        let errors: Vec<Diagnostic> = (0..ERRORS).map(|i| diag("m", i, i + 1)).collect();
+        let report = report(&src, 1, &errors, 0);
+        assert!(report.len() >= REPORT_LIMIT);
+        // The limit, the error that crossed it and the note.
+        assert!(report.len() < REPORT_LIMIT + 2 * ERRORS + 100);
+        let shown = report.lines().filter(|l| l.ends_with("^ m")).count();
+        let note = report.lines().last().unwrap();
+        assert_eq!(
+            note,
+            format!("... {} more errors not shown", ERRORS - shown)
+        );
+        assert!(shown > 1000 && shown < ERRORS);
+        // Error *i* is under a marker *i* columns in.
+        let marker = |i: usize| format!("    | {}^ m", " ".repeat(i));
+        assert!(
+            report.lines().eq([
+                "t.rb:1: syntax errors found".to_string(),
+                format!("> 1 | {}", src),
+            ]
+            .into_iter()
+            .chain((0..shown).map(marker))
+            .chain([note.to_string()]))
+        );
+    }
+
+    /// The same through `eval`: 3,000 stray `)` on one line are 3,000
+    /// errors, a report of 9 MB on CRuby.
+    #[test]
+    fn eval_of_a_line_with_many_errors() {
+        let res = crate::tests::run_test_no_result_check(
+            r##"
+            begin
+              eval(") " * 3000)
+              false
+            rescue SyntaxError => e
+              m = e.message
+              m.bytesize.between?(1 << 20, (1 << 20) + 20_000) &&
+                m.lines.last.match?(/\A\.\.\. \d+ more errors not shown\n\z/)
+            end
+            "##,
+        );
+        assert_eq!(res, crate::Value::bool(true));
+    }
+
+    /// The lines of an error are checked for UTF-8 once, whatever the
+    /// number of errors on them, and a line that is not UTF-8 leaves
+    /// the source out of the whole report.
+    #[test]
+    fn lines_are_checked_for_utf8_once() {
+        let source = Source::new(b"a )\n\xff )\nb )\n", 1, &utf8_width);
+        let mut lines = Utf8Lines::new(&source);
+        assert!(lines.check(&source, &diag("m", 2, 3)));
+        assert!(!lines.check(&source, &diag("m", 6, 7)));
+        // From the first line into the second, and the second alone again.
+        assert!(!lines.check(&source, &diag("m", 2, 7)));
+        assert!(!lines.check(&source, &diag("m", 5, 6)));
+        assert!(lines.check(&source, &diag("m", 10, 11)));
+        assert_eq!(lines.valid, [Some(true), Some(false), Some(true), None]);
+
+        let errors = [diag("first", 2, 3), diag("second", 6, 7)];
         let (level, message) = process_error(&source, b"t.rb", &errors, 0);
         assert_eq!(level, ErrorLevel::Syntax);
         assert_eq!(

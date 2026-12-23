@@ -60,6 +60,7 @@ mod globals;
 mod gvl;
 mod id_table;
 mod ivar_ty;
+mod machine_stack;
 mod native_pool;
 pub mod parser;
 mod poll_flag;
@@ -124,6 +125,15 @@ const NATIVE_STACK_HEADROOM: usize = 1024 * 1024;
 /// or the first use of an autoloaded class inside one ran into the guard
 /// page (#2741).
 const FIBER_STACK_BUDGET: usize = 256 * 1024;
+/// The size of a fiber's stack, guard page included. The Ruby frames of
+/// a fiber get the top `FIBER_STACK_BUDGET` of it, the Rust frames
+/// beneath them the rest. Only the pages a fiber touches become
+/// resident, so the size costs address space, not memory: a fiber
+/// suspended in a shallow frame holds 4 KB of it at any size. Under
+/// 2 MiB, so that no transparent huge page can back one, and a power of
+/// two: a stack is mapped at a multiple of it, which is how
+/// `machine_stack` finds the bottom of the one it is called on.
+const FIBER_STACK_SIZE: usize = 1024 * 1024;
 const CONTINUATION_FRAME_SIZE: usize = 16;
 /// How much of a JIT frame's recorded `total` sits *above* its local area:
 /// the continuation frame plus the 16 bytes of iseq bookkeeping that

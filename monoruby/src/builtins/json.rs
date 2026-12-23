@@ -874,6 +874,8 @@ impl<'a> Parser<'a> {
 
     /// One level deeper, within `max_nesting`.
     fn enter(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+        // `max_nesting: 0` leaves the machine stack as the only limit.
+        crate::machine_stack::check()?;
         self.nesting += 1;
         if self.config.max_nesting != 0 && self.config.max_nesting < self.nesting {
             let message = format!("nesting of {} is too deep", self.nesting);
@@ -1962,6 +1964,8 @@ impl Generator {
 
     /// `increase_depth`: the message names the depth reached.
     fn increase_depth(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<i64> {
+        // `max_nesting: 0` leaves the machine stack as the only limit.
+        crate::machine_stack::check()?;
         self.depth += 1;
         let depth = self.depth;
         if self.config.max_nesting != 0 && depth > self.config.max_nesting {

@@ -62,7 +62,8 @@ impl SourceLines {
         let options = prism::Options::default()
             .version(prism::Version::CRuby4_0)
             .build();
-        let result = prism::parse_with_options(code, &options);
+        let result =
+            super::with_prism_stack(code.len(), || prism::parse_with_options(code, &options));
         let mut collector = Collector::default();
         collector.visit(&result.node());
         let Collector {
