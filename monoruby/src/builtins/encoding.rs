@@ -2998,16 +2998,30 @@ fn converter_resolve_src_bom(
     }
     if let Some((enc, _)) = dummy_wide_source(src_enc, input) {
         conv.set_src_bom(enc);
-    } else if conv.flags().invalid_replace()
-        && let Some((_, enc)) = dummy_wide_late_bom(src_enc, input)
-    {
-        // Under `invalid: :replace` the units in front of a BOM are
-        // replaced and the stream goes on behind it.
-        conv.set_src_bom(enc);
     }
     // Either way this chunk is the one the BOM is in, or the one that
     // shows there is none; the dummy is what reads it.
     src_enc
+}
+
+/// Under `invalid: :replace` the code units in front of a dummy
+/// source's BOM are replaced and the stream goes on behind it, in the
+/// byte order it names — once the conversion has read that far (a
+/// capped destination can stop it among the refused units).
+fn converter_note_late_bom(
+    conv: &mut ConverterInner,
+    src_enc: crate::value::Encoding,
+    input: &[u8],
+    consumed: usize,
+) {
+    if conv.src_bom().is_some() || !conv.invalid_replace() {
+        return;
+    }
+    if let Some((at, enc)) = dummy_wide_late_bom(src_enc, input)
+        && consumed > at
+    {
+        conv.set_src_bom(enc);
+    }
 }
 
 /// The destination's own BOM. The endianness-less dummies write one
@@ -3445,6 +3459,7 @@ fn converter_convert(
         ),
     };
     conv.set_iso_state(meta.iso_state_out);
+    converter_note_late_bom(&mut conv, src, &input, consumed);
     let out = if out.is_empty() {
         out
     } else {
@@ -4164,6 +4179,7 @@ fn converter_primitive_convert(
     };
     if !already_finished {
         conv.set_iso_state(meta.iso_state_out);
+        converter_note_late_bom(&mut conv, src_enc, &src_bytes, src_consumed);
     }
     // The BOM goes in front of the first output there is, and is
     // itself output: a cap too small to hold it writes what fits and

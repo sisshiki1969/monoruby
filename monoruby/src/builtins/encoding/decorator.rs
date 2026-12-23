@@ -362,20 +362,30 @@ pub(super) fn decorated_stream(
     let mut strict = opts.clone();
     strict.invalid_replace = false;
     strict.undef_replace = false;
-    // `work[pos..]` is what is left to read. It is `input`, until an
-    // error leaves the decoder holding source it had read (a UTF8-MAC
-    // cluster): those bytes are read again, in place of everything up
-    // to the error. `work[held..]` is then `input[skipped + held..]`.
-    let mut work: Cow<[u8]> = Cow::Borrowed(input);
-    let (mut pos, mut held, mut skipped) = (0usize, 0usize, 0usize);
+    // The replacement is the converter's own (`#replacement`), which
+    // is not always what the destination would choose: `?` for a
+    // `UTF8-MAC` source into UTF-8.
+    let with_default;
+    let opts = if opts.replace.is_none() {
+        let text = inserted_replacement(insert_encoding(conv.src(), conv.dst()));
+        with_default = TranscodeOpts {
+            replace: Some(text.to_string()),
+            ..opts.clone()
+        };
+        &with_default
+    } else {
+        opts
+    };
+    // `input[pos..]` is what is left to read.
+    let mut pos = 0usize;
     let mut out = vec![];
     let mut src = src;
     loop {
         // A dummy `UTF-16` / `UTF-32` source is the dummy up to its
         // BOM, and what the BOM named from there on.
-        let settled = dummy_wide_source(src, &work[pos..]).map(|(wide, _)| wide);
+        let settled = dummy_wide_source(src, &input[pos..]).map(|(wide, _)| wide);
         let (result, consumed, converted, mut meta) =
-            stream_convert(&work[pos..], src, dst, None, partial_input, &strict, store);
+            stream_convert(&input[pos..], src, dst, None, partial_input, &strict, store);
         if let Some(wide) = settled
             && consumed > 0
         {
@@ -422,18 +432,46 @@ pub(super) fn decorated_stream(
                 deco.close(&mut st, &mut out);
             }
             conv.set_decorators(st);
-            let mut at = pos + consumed;
-            if at < held {
-                // Not an error, and the bytes read again were not all
-                // taken: they are still the decoder's.
-                let mut hold = work[at..held].to_vec();
-                hold.extend_from_slice(&meta.hold_src);
-                meta.hold_src = hold;
-                at = held;
-            }
             meta.iso_state_out = strict.iso_state;
-            return (result, at + skipped, out, meta);
+            return (result, pos + consumed, out, meta);
         };
+        // What the decoder was holding when it met bytes that are no
+        // character (the last character of a `UTF8-MAC` source, in
+        // case a mark followed) is ahead of them, and complete.
+        if matches!(
+            result,
+            StreamConvertResult::InvalidByteSequence | StreamConvertResult::IncompleteInput
+        ) && !meta.hold_src.is_empty()
+        {
+            let held_src = std::mem::take(&mut meta.hold_src);
+            conv.set_decorators(st);
+            let inner_opts = TranscodeOpts {
+                iso_state: strict.iso_state,
+                ..opts.clone()
+            };
+            let (inner, _, text, inner_meta) = decorated_stream(
+                conv,
+                deco,
+                &held_src,
+                src,
+                dst,
+                false,
+                false,
+                &inner_opts,
+                store,
+            );
+            st = conv.decorators();
+            out.extend_from_slice(&text);
+            strict.iso_state = inner_meta.iso_state_out;
+            if !matches!(inner, StreamConvertResult::Finished) {
+                // It has no place in the destination, and nothing
+                // replaces it: that is the answer, with the bytes
+                // behind it still to read.
+                let bad = meta.error_bytes.len() + meta.readagain_bytes.len();
+                let at = (pos + consumed).saturating_sub(bad);
+                return (inner, at, out, inner_meta);
+            }
+        }
         // CRuby inserts in front of the hop that writes the escape
         // sequences, so the insertion is written in the designation
         // the text is in, as that hop would.
@@ -456,27 +494,18 @@ pub(super) fn decorated_stream(
         let next = if matches!(result, StreamConvertResult::IncompleteInput) {
             // The tail that was half a character is what the
             // insertion stands for.
-            work.len()
+            input.len()
         } else {
             // The read-again bytes are read again.
             (pos + consumed).saturating_sub(meta.readagain_bytes.len())
         };
-        if meta.hold_src.is_empty() {
-            if next <= pos && pos < work.len() {
-                // An error that took nothing cannot be stepped over;
-                // it is the answer.
-                conv.set_decorators(st);
-                meta.iso_state_out = strict.iso_state;
-                return (result, pos.max(held) + skipped, out, meta);
-            }
-            pos = next;
-        } else {
-            let mut reread = meta.hold_src.clone();
-            reread.extend_from_slice(&work[next..]);
-            held = meta.hold_src.len();
-            skipped = (skipped + next).saturating_sub(held);
-            work = Cow::Owned(reread);
-            pos = 0;
+        if next <= pos && pos < input.len() {
+            // An error that took nothing cannot be stepped over; it
+            // is the answer.
+            conv.set_decorators(st);
+            meta.iso_state_out = strict.iso_state;
+            return (result, pos, out, meta);
         }
+        pos = next;
     }
 }

@@ -5867,3 +5867,66 @@ fn converter_iso2022jp_capped_destination() {
             "#,
     );
 }
+
+/// Corners of the decorated conversion: UTF-32 and IBM037 layouts, an
+/// empty replacement, a CR held in front of a byte that is not ASCII,
+/// what a `UTF8-MAC` source was holding when it met a bad byte, the
+/// end of the input after an error, and a BOM that comes late in a
+/// capped `UTF-16` / `UTF-32` stream (#2682, #2909).
+#[test]
+fn converter_decorators_corners() {
+    run_test_once(
+        r#"
+            conv = Encoding::Converter
+            run = ->(s, d, o, t) {
+              c = conv.new(s, d, **o)
+              begin
+                (c.convert(t.dup.force_encoding(s)) + c.finish).unpack1("H*")
+              rescue => e
+                [e.class.to_s, e.message]
+              end
+            }
+            loop_errors = ->(s, d, o, t, cap = nil) {
+              c = conv.new(s, d, **o)
+              src = t.dup.force_encoding(s); dst = +""; rs = []
+              30.times {
+                r = c.primitive_convert(src, dst, nil, cap)
+                rs << r
+                break if r == :finished
+              }
+              [rs, dst.unpack1("H*")]
+            }
+            [
+              run.("UTF-8", "UTF-32LE", { xml: :text, crlf_newline: true }, "a<\n"),
+              run.("UTF-8", "UTF-32BE", { xml: :attr, universal_newline: true }, "a\r\"\r\n"),
+              run.("UTF-8", "ISO-8859-1", { universal_newline: true }, "a\r\u00e9\r"),
+              run.("UTF-8", "ISO-8859-1", { xml: :text, invalid: :replace, replace: "" }, "a\xFF<"),
+              run.("UTF-8", "IBM037", { xml: :text, invalid: :replace, replace: "" }, "a\xFF<\u00e9"),
+              run.("UTF-8", "UTF-16LE", { xml: :text, invalid: :replace, replace: "" }, "a\xFF<"),
+              run.("UTF-8", "IBM037", { xml: :attr, crlf_newline: true }, "\u00e9<\n\u00e9"),
+              loop_errors.("UTF-8", "ISO-2022-JP", { xml: :text }, "\u3042\xFF"),
+              loop_errors.("UTF-8", "ISO-2022-JP", { xml: :attr }, "\u3042\xFF<"),
+              loop_errors.("UTF-8", "ISO-8859-1", { xml: :attr }, "a\xFF"),
+              run.("UTF8-MAC", "ISO-8859-1", { xml: :text, undef: :replace }, "a\u3042<e\u0301>"),
+              run.("UTF8-MAC", "ISO-8859-1", { crlf_newline: true, undef: :replace, invalid: :replace }, "a\n\u3042\xFFe\u0301\n"),
+              run.("UTF8-MAC", "UTF-8", { xml: :text, invalid: :replace }, "e\u0301<\xFFa\u0301"),
+              run.("UTF8-MAC", "ISO-8859-1", { xml: :text }, "a\u0301\u3042<"),
+              loop_errors.("UTF8-MAC", "ISO-8859-1", { xml: :text }, "ab\u3042<e\u0301\u3044>"),
+              [{ xml: :text }, { xml: :attr }, { universal_newline: true }].map { |o|
+                ["\u3042\xE3", "\u3042\r\xE3"].map { |t|
+                  c = conv.new("UTF-8", "ISO-2022-JP", **o)
+                  dst = +""
+                  rs = [c.primitive_convert(t.dup, dst, nil, nil, partial_input: true)]
+                  3.times { rs << c.primitive_convert(+"", dst) }
+                  [rs, dst.unpack1("H*")]
+                }
+              },
+              %w[UTF-16 UTF-32].map { |s|
+                ["a\x00\xFF\xFEb\x00", "abcd\xFF\xFE\x00\x00b\x00\x00\x00", "a\x00\xFE\xFF\x00b"].map { |x|
+                  [3, 4, nil].map { |cap| loop_errors.(s, "UTF-8", { invalid: :replace }, x.b, cap) }
+                }
+              },
+            ]
+            "#,
+    );
+}
