@@ -199,9 +199,10 @@ String 自身のバッファを返す。書き込み可能で、`rb_str_new(NULL
   `RUBY_UBF_IO` は関数なしで、割り込みの `SIGVTALRM` がシステムコールを
   `EINTR` で切る。
   fixture は `tests/capi/capi_nogvl.c`。
-- 多くの関数は Ruby のメソッドを `rb_funcall` で呼ぶだけの薄い実装
-  （TruffleRuby の `Truffle::CExt` と同じ方針）。正しさ優先で、ホットな
-  ものから順に ABI 側へ寄せる。
+- 多くの関数は組み込みメソッドを起動するだけの薄い実装。CRuby が
+  メソッド呼び出しなしで処理するものは ABI の `call_builtin` で組み込みを
+  直接起動し（§4）、CRuby もメソッドを呼ぶものだけ `rb_funcall` を使う。
+  ホットなものは専用の ABI 項目を持つ。
 
 ### 3.7 Data / TypedData と alloc 関数（段階 2）
 
@@ -425,7 +426,8 @@ yield self` の形）で、ブロック literal 付きの再帰呼び出しが�
   `SIZEOF_UINT64_T` / `HAVE_(U)INT64_T`。
 - **Bignum 系**: `rb_big2ll` / `rb_big2ull` / `rb_big2long` / `rb_big2ulong`
   / `rb_big2dbl` / `rb_big2str` / `rb_dbl2big`、`rb_big_cmp` / `eq` / 四則 /
-  ビット演算 / シフト（すべて `rb_funcall` 経由）、`RBIGNUM_SIGN` /
+  ビット演算 / シフト（当時はすべて `rb_funcall` 経由。今は §4 の
+  `call_builtin`）、`RBIGNUM_SIGN` /
   `RBIGNUM_POSITIVE_P`、`rb_absint_size`（`abs.bit_length` から）、
   `rb_absint_singlebit_p`。`rb_num2ll` は Fixnum が 63 bit なので
   `long long` の端 1/64 が T_BIGNUM になることを踏まえて範囲を判定し、
@@ -436,8 +438,8 @@ yield self` の形）で、ブロック literal 付きの再帰呼び出しが�
   String に載せて GC に解放させるが、ここでは `ruby_xmalloc` の
   ポインタを VALUE スロットに入れて `ALLOCV_END` で `free` する。
 - **encoding.h**: `ENCODING_GET` / `SET`（`_INLINED` 含む）、coderange
-  定数と `ENC_CODERANGE(obj)`（`valid_encoding?` / `ascii_only?` から毎回
-  計算、`SET` / `CLEAR` は no-op）、`rb_enc_check` / `rb_enc_compatible` /
+  定数と `ENC_CODERANGE(obj)`（当時は `valid_encoding?` / `ascii_only?` から
+  毎回計算、今は ABI の `str_coderange`。`SET` / `CLEAR` は no-op）、`rb_enc_check` / `rb_enc_compatible` /
   `rb_enc_strlen` / `rb_enc_mbclen` / `rb_enc_precise_mbclen` /
   `rb_enc_codelen` / `rb_enc_codepoint_len` / `rb_enc_mbminlen` /
   `mbmaxlen` / `unicode_p` / `dummy_p`、`rb_enc_raise`、`rb_intern3`、
@@ -1984,7 +1986,6 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
   フレームから直接）では CRuby の `load_ext` フレームと同じく拡張自身の
   パスと行 0（`<path>: warning: ...`、パスは `Kernel.__loading_extension`）。
   `rb_sourcefile` / `rb_sourceline` も同じ位置を返す。
-- `rb_gv_get` / `rb_gv_set` は `eval` 経由。
 - mkmf の `create_header` は使えるが、`$(hdrdir)/ruby/backward/2/*` の中身
   は無い。`RbConfig::CONFIG["CC"]` は Linux では
   スナップショットの `gcc` のまま（`CC` 環境変数で上書きできる）。
@@ -1992,11 +1993,9 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
   書き込みは Array に届かず、1 回の Ruby 呼び出しの中で 9 本目の Array の
   ポインタを取ると最初のものが使い回される。
 - `ruby/re.h` は `onig_new` と Onigmo のテーブル群を出さない（§3.13）。
-  `OnigRegion` は CRuby より 8 バイト大きい（`history_root`）。
   `rb_reg_prepare_re` のバッファは解放されない。
-- `rb_enc_codepoint_len` が符号位置を組み立てるのは UTF-8 だけ（ほかの
-  多バイト encoding では先頭バイトを返す）。`ENC_CODERANGE` は呼ぶたびに
-  計算する。
+- `ENC_CODERANGE` は String 自身のキャッシュを ABI の `str_coderange` で読む
+  関数呼び出しで、`ENC_CODERANGE_SET` / `CLEAR` は何もしない。
 - `ALLOCV` の確保は例外で巻き戻ると解放されない（CRuby は String に
   載せて GC に任せる）。
 - ホスト CRuby に同じ gem があると、`require "msgpack"` の Ruby 側
@@ -2004,8 +2003,11 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
   `.so` だけ monoruby の gem home のものになる。`gem "msgpack"` で
   monoruby 側を先に activate すれば両方そろう。
 - `gem install` は monoruby の gem home に入れる。ホスト CRuby で
-  入れた C 拡張 gem の `.so` は monoruby では読めない（stub のあるものは
-  stub が読まれる）ので、monoruby で使うには monoruby で入れ直す。
+  入れた C 拡張 gem の `.so` はそのままでは読めないが、stub のあるものは
+  stub が読まれ、拡張がすべて `extconf.rb` の gem は最初の `require` で
+  gem のソースから層に対して自動で建て直される（§3.24）。入れ直しが要るのは、
+  ソースを含まないビルド済み gem（§3.10）、`extconf.rb` 以外でビルドする
+  拡張、建て直しに失敗した gem。
 - 組み込みのレイアウトを持つクラス（String / Array などの派生）には
   `rb_define_alloc_func` できない（TypeError）。普通のクラスでも alloc
   関数は遅延して走るので、`klass.allocate` の直後にはまだ走っていない（§3.7）。
@@ -2018,7 +2020,7 @@ Encoding オブジェクトは層がインデックスごとにキャッシュ�
   `rb_class_new` は呼ばない）。`rb_method_basic_definition_p` はソース位置
   の有無で決める近似。`rb_io_mode` は `FMODE_CREATE` / `FMODE_TRUNC` を
   返さない（core が開いたときのフラグを持たない）。`rb_io_set_write_io`
-  と `rb_io_stdio_file` は無い。`rb_exc_fatal` は `fatal` クラスが無いので
+  と `rb_io_stdio_file` は無い。`rb_exc_fatal` は `fatal` にはせず、
   渡した例外をそのまま上げる。
 - `rb_call_super` はエイリアスで二つの名前に定義した同じ C 関数の
   super を区別しない。`rb_errinfo` は Ruby の `$!` と別物（`rb_protect`

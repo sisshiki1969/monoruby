@@ -133,6 +133,8 @@ impl<'pr> Lowerer<'pr> {
         subject: &Node,
         cache: Option<&str>,
     ) -> Result<Node, MonorubyErr> {
+        // A pattern nests without passing through `lower_node`.
+        crate::machine_stack::check()?;
         let loc = location_to_loc(&pat.location());
         Ok(match pat {
             prism::Node::ArrayPatternNode { .. } => {

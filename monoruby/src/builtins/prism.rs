@@ -198,7 +198,7 @@ pub(crate) fn node_id_at(source: &[u8], loc: crate::ast::Loc) -> Option<u32> {
     unsafe {
         let arena = pm_arena_new();
         let parser = pm_parser_new(arena, source.as_ptr(), source.len(), std::ptr::null());
-        let root = pm_parse(parser);
+        let root = crate::parser::with_prism_stack(source.len(), || pm_parse(parser));
         if !root.is_null() {
             pm_visit_node(
                 root,
@@ -271,15 +271,20 @@ fn serialize(
             return Err(MonorubyErr::runtimeerr("Prism: could not allocate the buffer"));
         }
         let data = options_ptr(options);
-        match kind {
-            0 => pm_serialize_parse(buffer, source.as_ptr(), source.len(), data),
-            1 => pm_serialize_lex(buffer, source.as_ptr(), source.len(), data),
-            2 => pm_serialize_parse_lex(buffer, source.as_ptr(), source.len(), data),
-            3 => pm_serialize_parse_comments(buffer, source.as_ptr(), source.len(), data),
-            _ => {
-                pm_buffer_free(buffer);
-                return Err(MonorubyErr::argumenterr(format!("unknown serializer {kind}")));
+        let (ptr, len) = (source.as_ptr(), source.len());
+        let known = crate::parser::with_prism_stack(len, || {
+            match kind {
+                0 => pm_serialize_parse(buffer, ptr, len, data),
+                1 => pm_serialize_lex(buffer, ptr, len, data),
+                2 => pm_serialize_parse_lex(buffer, ptr, len, data),
+                3 => pm_serialize_parse_comments(buffer, ptr, len, data),
+                _ => return false,
             }
+            true
+        });
+        if !known {
+            pm_buffer_free(buffer);
+            return Err(MonorubyErr::argumenterr(format!("unknown serializer {kind}")));
         }
         let bytes = std::slice::from_raw_parts(pm_buffer_value(buffer) as *const u8, pm_buffer_length(buffer)).to_vec();
         pm_buffer_free(buffer);

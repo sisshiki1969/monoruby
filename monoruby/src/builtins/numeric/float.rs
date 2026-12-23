@@ -145,6 +145,14 @@ pub(super) fn init(globals: &mut Globals, numeric: Module) {
     globals.define_builtin_func(FLOAT_CLASS, "finite?", finite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "infinite?", infinite, 0);
     globals.define_builtin_func(FLOAT_CLASS, "nan?", nan, 0);
+    // The half of `Float#__for_counted_q` (builtins/float.rb) that is
+    // `Integer#__for_counted_q`.
+    globals.define_builtin(
+        FLOAT_CLASS,
+        builtin("__for_counted_num_q", super::integer::for_counted_q, 0)
+            .private()
+            .inline(inline_gen2!(super::integer::integer_for_counted_q)),
+    );
     globals.define_builtin_func(FLOAT_CLASS, "abs", abs, 0);
     globals.define_builtin_alias(FLOAT_CLASS, "magnitude", "abs");
     globals.define_builtin(

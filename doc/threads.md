@@ -57,6 +57,15 @@ Fiber はスレッドの中でスタックを切り替える機構。スレッ�
   ガードページ。上から 256 KiB が Ruby のフレーム用 `FIBER_STACK_BUDGET`、残り約 768 KiB が
   その下で動く Rust のフレーム用。触れたページしか常駐しないので、浅い Fiber が持つのは
   大きさによらず 4 KB)と、自分専用の `Executor`(VM コンテキスト: cfp、エラー情報、`$~`/`$_` など)を持つ。
+- Ruby のフレームは `Executor::stack_limit` で止まるが、Rust の再帰(入れ子のデータを辿る
+  `Marshal.dump` / `Array#hash` / `join`、ソースを辿るパーサとバイトコード生成)は
+  `machine_stack::check()` で止まる(`src/machine_stack.rs`)。スレッドのスタックなら底から
+  256 KiB、Fiber のスタックなら 128 KiB を残して `SystemStackError` を返す。`Executor` を
+  持たないコードからも呼べるよう、どのスタックにいるかは sp だけで決める: スレッドの
+  スタックの範囲はスレッドローカルに持ち、それ以外は Fiber のスタックで、マッピングを
+  `FIBER_STACK_SIZE` の倍数に揃えてあるので sp を切り下げれば底になる。検査を入れられない
+  C の再帰(prism の構文解析、naraku の正規表現コンパイル)は、深さの上限から必要量を
+  見積もり、足りなければ `machine_stack::with_room` が別に `mmap` したスタックの上で走らせる。
 - スタックはグローバルアロケータのバッファではなく、1 本ずつの匿名 `mmap`
   (`value/rvalue/fiber/stack.rs`)。初回の起動時に確保し、**本体が終了したら切り替え元で
   すぐ返す**(`Fiber::switched_back`。CRuby の `fiber_stack_release` と同じ)。中断したまま
@@ -415,7 +424,7 @@ poll ワードは **GC・シグナルと同じ 1 つの `u32`** で、8bit×4 �
   (`invoke_method` / `invoke_block`)は caller 側にルート化されていないヒープ Value を
   ローカルに握るので、caller 側で poll してはならない(汎用 `invoke_block` の caller-side
   poll が `File.open {}` を壊した実績あり)。この callee-entry poll のおかげで、
-  Rust 側のイテレーションビルトイン(`Kernel#loop` / `Array#each` 等)もブロック本体が
+  Rust 側のイテレーションビルトイン(`Range#each` 等)もブロック本体が
   poll-free でも 1 反復ごとにプリエンプト・シグナル応答可能になる(ビルトインごとの
   監査は不要)。
 - **ループバックエッジ**(`vm_loop_start`):同じく poll。
@@ -431,10 +440,12 @@ poll ワードは **GC・シグナルと同じ 1 つの `u32`** で、8bit×4 �
 3. 保留シグナルを drain(エラーを立てて `None` を返しうる)。
 4. GC レーンが立っているときだけ実際に GC(純プリエンプト tick は GC レーンに触れないので
    スキップ = 偽の full GC を起こさない)。
-5. `stress_renudge()` — stress モードでは切替の**前に**レーンを再武装し、切替先スレッドも
+5. 収集で死んだオブジェクトのファイナライザを実行(`run_pending_finalizers`)。
+6. `stress_renudge()` — stress モードでは切替の**前に**レーンを再武装し、切替先スレッドも
    poll するようにする。
-6. `if preempt && scheduler::preempt_ok() { scheduler::pass(vm, globals)? }`。
+7. `if preempt && scheduler::preempt_ok() { scheduler::pass(vm, globals)? }`。
    `pass` の `Err`(kill/raise がこのスレッドに配送された)は `set_error` + `None` で浮上。
+8. 1〜7 の間に poll したフレームの前提が崩れていれば `POLL_DEOPT` を返す(§12.9)。
 
 `preempt_ok()` = `main.is_some() && has_other_live_threads()`。
 
@@ -527,7 +538,7 @@ park 中の main への trap ハンドラ配送(§12.8)。)
 
 ## 11. テスト
 
-- `builtins/thread.rs` の `#[cfg(test)]`: CRuby 4.0.2 との差分テスト
+- `builtins/thread.rs` の `#[cfg(test)]`: CRuby との差分テスト
   (インターリーブ順序、status ポーリング、kill/raise 意味論、同期プリミティブ、
   thread+IO の各パターン、IO.select エッジ、fiber-local / thread-variable、
   `native_offload_flock_and_fifo`(flock / FIFO open が呼び出したスレッドだけを
@@ -728,6 +739,11 @@ fd で待てないカーネル待ち — `flock` / FIFO の `open` / `fcntl(F_SE
   FFI / 拡張の呼び出しは再発行しない(`NativeOp::retries_eintr`)。
   戻ってきた `EINTR` は C 側の流儀に任せ、戻った後で配送する。
   `waitpid` は既存の `EINTR` ループ(poll point → 再試行)がそのまま使える。
+- **main のシグナルは送り直す**: main が「保留シグナルを見る → syscall に入る」の間に
+  シグナルを受けると、その syscall には `EINTR` が来ない。保留が残っているあいだ
+  main のカーネルスレッドに同じ `SIGVTALRM` を送り続けて治す
+  (`scheduler/kicker.rs`: Linux はカーネルのタイマー、他はスレッド。
+  `doc/signal.md` §7.2)。
 - **fd 待ちは park**: §7 の `blocking_io_region`(fd 待ち)は park 経路の
   まま。読み取りバッファを GVL の内外で分けて
   `read(2)` 自体を GVL 外に出す設計は採っていない — park が GVL を手放す

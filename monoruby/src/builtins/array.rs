@@ -844,13 +844,20 @@ fn to_h(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
             Some(bh) => Some(vm.get_block_data(globals, bh)?),
             None => None,
         };
+        // CRuby calls the block through `rb_yield_force_blockarg`: a
+        // lambda has the element bound to its parameters the way a
+        // block's are (`[[1, 2]].to_h(&->(k, v) { [v, k] })`).
+        let lambda = bh.and_then(|bh| super::kernel::lambda_block_func(globals, bh));
         let mut i = 0;
         while i < self_val.as_array().len() {
             let orig_elem = self_val.as_array()[i];
-            let elem = if let Some(p) = &block {
-                vm.invoke_block(globals, p, &[orig_elem])?
-            } else {
-                orig_elem
+            let elem = match (&block, lambda) {
+                (Some(p), Some(func_id)) => {
+                    let args = super::kernel::blockarg_args(globals, func_id, orig_elem);
+                    vm.invoke_block(globals, p, &args)?
+                }
+                (Some(p), None) => vm.invoke_block(globals, p, &[orig_elem])?,
+                (None, _) => orig_elem,
             };
             // `rb_check_array_type`
             let elem = if let Some(a) = elem.check_array_type(vm, globals)? {
@@ -2677,6 +2684,12 @@ fn zip(
         // or pushed into result_ary) before the next Ruby callback, so it does
         // not need its own temp protection.
         if let Some(bh) = lfp.block() {
+            // CRuby yields the row's elements as that many values when
+            // `rb_block_arity() > 1`, and the row as one Array otherwise.
+            // A block spreads the Array over its parameters anyway, so
+            // only a lambda can tell: `->(x, y) { }` takes a row of two.
+            let in_values =
+                super::hash::lambda_block_arity(vm, globals, bh)?.is_some_and(|ar| ar > 1);
             let data = vm.get_block_data(globals, bh)?;
             for (i, val) in self_ary.iter().enumerate() {
                 let mut row = Array::new_empty();
@@ -2685,7 +2698,16 @@ fn zip(
                     let arg = vm.temp_at(base + j).as_array();
                     row.push(if i < arg.len() { arg[i] } else { Value::nil() });
                 }
-                vm.invoke_block(globals, &data, &[row.as_val()])?;
+                if in_values {
+                    // `row` is reachable only from here while the block
+                    // runs: keep it on the temp stack.
+                    vm.temp_push(row.as_val());
+                    let res = vm.invoke_block(globals, &data, &row);
+                    vm.temp_pop();
+                    res?;
+                } else {
+                    vm.invoke_block(globals, &data, &[row.as_val()])?;
+                }
             }
             Ok(Value::nil())
         } else {
@@ -3072,6 +3094,8 @@ fn array_join(
     out: &mut Vec<u8>,
     state: &mut Option<(Encoding, CodeRange)>,
 ) -> Result<()> {
+    // One level of this recursion per nesting level of the Array.
+    crate::machine_stack::check()?;
     // By index, re-reading `ary` at every step as CRuby's `ary_join_1`
     // does: the conversions below run Ruby, which may resize it.
     let mut i = 0;
@@ -5005,6 +5029,8 @@ fn flatten_inner(
     changed: &mut bool,
     seen: &mut Vec<u64>,
 ) -> Result<()> {
+    // One level of this recursion per nesting level of the Array.
+    crate::machine_stack::check()?;
     let id = ary.id();
     if seen.contains(&id) {
         return Err(MonorubyErr::argumenterr("tried to flatten recursive array"));

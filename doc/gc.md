@@ -4,7 +4,7 @@ monoruby のガベージコレクタの**現行実装**を、コードに即し�
 本書は「いま実際に動いているもの」を対象とする。
 
 > 補足: `CLAUDE.md` は GC を「mark-and-sweep」と一言で書いているが、現行実装は
-> より正確には **非移動(non-moving)・単一スレッド・stop-the-world の
+> より正確には **非移動(non-moving)・stop-the-world の
 > 世代別 mark & sweep**(CRuby の RGenGC に相当)である。世代別化は既に有効で、
 > オブジェクトは実際に old 世代へ昇格し、マイナー/メジャー GC が使い分けられる。
 > `alloc.rs` に残る一部コメント(「old_bits is always empty」「not enabled yet」等)は
@@ -27,9 +27,9 @@ monoruby のガベージコレクタの**現行実装**を、コードに即し�
 - **非移動 (non-moving)**: オブジェクトは一度確保したセルから動かない。コピーや
   コンパクションを行わないので、生ポインタ(`*const RValue`)を保持したまま GC を
   跨いでも安全。ページ・フリーリスト・スイープ機構をそのまま世代別化に流用できる。
-- **単一スレッド・stop-the-world**: monoruby の VM は 1 本の OS スレッドで走る。
-  GC は VM セーフポイントで同期的に実行され、並行 GC やインクリメンタル GC は
-  持たない。
+- **stop-the-world**: Ruby の `Thread` はそれぞれカーネルスレッドだが、ヒープに触れるのは
+  GVL を持つ 1 本だけである(`doc/threads.md` §12)。GC は GVL を持つスレッドが VM
+  セーフポイントで同期的に実行し、並行 GC やインクリメンタル GC は持たない。
 - **世代別 (generational)**: 弱い世代別仮説(多くのオブジェクトは若くして死ぬ)に
   基づき、マイナー GC ではマーク対象を「若い世代 + old→young 参照」に限定する。
   長命オブジェクトを多数抱えるワークロード(Rails 系・optcarrot 等)でのマーク
@@ -56,8 +56,8 @@ pub(crate) static ALLOC: VmField<RefCell<Allocator<RValue>>>   // vm.rs(alloc.rs
 ```
 
 `Allocator<RValue>` はインタプリタ・インスタンス(`vm::Vm`、`src/vm.rs`)が持つ
-シングルトン。`Vm` は OS スレッドごとに 1 つ遅延生成されるので、実態は従来どおり
-スレッドローカル(`ALLOC.with(|a| …)` の呼び出し形も同じ)。
+シングルトン。`Vm` は最初に触れた OS スレッドが遅延生成し、Ruby の `Thread` の
+カーネルスレッドは起動側の `Vm` を共有する(`vm::adopt`)。
 `RValue` は 64 バイト固定(`GCBOX_SIZE`、`Allocator::new` で
 `assert_eq!(64, GCBOX_SIZE)`)。
 
@@ -89,11 +89,12 @@ const PAGE_LEN: usize    = 64 * SIZE;                     // 4096 セル/ペー�
 const DATA_LEN: usize    = 64 * (SIZE - 1);               // 4032 データセル
 const THRESHOLD: usize   = 64 * (SIZE - 2);               // 3968(ページ圧力を数える位置)
 const ALLOC_SIZE: usize  = PAGE_LEN * GCBOX_SIZE;         // 262144 = 256KB
-const MAX_PAGES: usize   = 8192;
+const MAX_PAGES: usize   = 1 << 18;                       // 262144
 ```
 
-- アリーナは起動時に **`ALLOC_SIZE * MAX_PAGES`(= 2GB)を 1 回だけ予約**する
-  (`Allocator::new`、`System.alloc`)。実 RSS はページを使うぶんだけ増える
+- アリーナは起動時に **`ALLOC_SIZE * MAX_PAGES`(= 64GiB)を 1 回だけ予約**する
+  (`reserve_arena`、`MAP_NORESERVE` の `mmap`)。OS が断れば `MIN_ARENA_PAGES`(1024
+  ページ)まで半分ずつ減らす。実 RSS はページを使うぶんだけ増える
   (予約は仮想アドレス空間)。ページは 256KB 境界に整列。
 - ページからポインタへの逆引きは**アドレスマスク**で O(1):
   `get_page(ptr) = ptr & !(ALLOC_SIZE - 1)`(`alloc.rs`)。これにより任意の
@@ -106,6 +107,7 @@ struct Page<T> {
     data:      [T; DATA_LEN],       // 4032 セル
     mark_bits: [u64; SIZE - 1],     // 63 ワード = セル1つにつき1ビットのマークビットマップ
     old_bits:  [u64; SIZE - 1],     // 63 ワード = old 世代ビットマップ(mark_bits と並行)
+    sweep_pending: bool,            // 遅延スイープ待ち(§9)
 }
 ```
 
@@ -191,7 +193,7 @@ byte が分かれているため互いを踏み潰す競合は原理的にない
 
 ```
 gc_trigger_pages() = max(PAGES_PER_GC_TRIGGER, 稼働ページ数 / GC_HEAP_FRACTION)
-                   = max(8, pages / 16)
+                   = max(32, pages / 16)
 ```
 
 収集 1 回のコスト(ルート走査・remembered set 走査・ビットマップ走査)は**生存量**で
@@ -199,8 +201,10 @@ gc_trigger_pages() = max(PAGES_PER_GC_TRIGGER, 稼働ページ数 / GC_HEAP_FRAC
 プログラムでは総 GC コストが O(生存量 × 総確保量) になってしまうため、予算をヒープに
 比例させてコレクタ/ミュータタ比を有界に保つ。
 
-- 128 ページ(32MB)未満のヒープでは `max` の下限が効き、**従来と完全に同一挙動**
-  (optcarrot・aobench・sudoku 等はページ数・収集回数・RSS すべて不変)。
+- 512 ページ(128MB)未満のヒープでは `max` の下限(32 ページ = 8MB のセル)が効く。
+  下限は以前 8 だった。マイナー GC も毎回ルート全体(全 ISeq のリテラル、全クラス)を
+  走査するので、Rails 規模のコードを読み込んだ小さなヒープでは、固定費が回収する若い
+  世代を上回っていた。32 にして graphql −8%、activerecord −6.5%、RSS は +3〜10 MB。
 - 代償は浮遊ゴミで、ヒープの最大 1/16 が回収を先送りされる。plb2 bedcov(生存 270 万
   オブジェクト)では マイナー 202 → 83 回、GC 時間 −35%、実行時間 −12%、RSS +23%
   (それでも同プログラムの CRuby の RSS より小さい)。
@@ -219,8 +223,8 @@ exit:
 ;   write_back(生きたレジスタを退避)
 ;   call exec_gc      ; = execute_gc()
 ;   testq rax, rax
-;   jne  exit         ; nil 以外(=正常)なら復帰
-;   jmp  error        ; None(=例外/シグナル)なら伝播
+;   jeq  error        ; None(=例外/シグナル)なら伝播
+;   jmp  exit         ; それ以外は復帰(JIT は POLL_DEOPT なら deopt、doc/safepoint.md §7)
 ```
 
 この poll は**呼び出し先エントリ(callee entry)とループのバックエッジ**という
@@ -518,12 +522,16 @@ young(flag=1) ──[age>=3 で昇格]──▶ old
 型のみ。現状 `ty()` で判定し、以下が `true`:
 
 ```
-OBJECT | STRING | BIGNUM | FLOAT | ARRAY | STRUCT | HASH
+OBJECT | STRING | BIGNUM | FLOAT | ARRAY | STRUCT | HASH | CLASS | MODULE
+| TIME | REGEXP | UMETHOD | RATIONAL | RANGE | COMPLEX
 ```
 
 - OBJECT と各リーフ(String バイト列 / Bignum / ヒープ Float)は ivar 経由でしか
   Value を持たず、ivar ストアは全経路バリア済み。
 - Array/Struct の要素ストア、Hash ストアもインタプリタ・JIT 双方でバリア済み。
+- クラスオブジェクトは superclass / origin / ivar の書き込みがすべてバリア済み。
+- TIME / REGEXP / UMETHOD / RATIONAL は自分では `Value` を持たない。RANGE は書き込みが
+  `Range#initialize` だけ(バリア済み)、COMPLEX は生成後に書き換わらない。
 - それ以外の型は昇格しない(マイナーで毎回走査される young のまま)。
 
 > **WB_UNPROTECTED(bit4)** は「shady(バリアで追えない)オブジェクトは昇格しない」
@@ -537,21 +545,25 @@ OBJECT | STRING | BIGNUM | FLOAT | ARRAY | STRUCT | HASH
 `Root`(`executor.rs`)の `mark`(`executor.rs`)が起点:
 
 ```
-Root::mark → YIELDER.mark      (ブロック/ファイバの yielder)
-           → Globals::mark     (globals.rs)
+Root::mark → Globals::mark     (globals.rs)
            → Executor::mark    (executor.rs)
-           → scheduler::mark    (executor.rs — Ruby スレッドの root)
+           → thread_root の Executor::mark (ファイバ実行中の GC で、スレッドの root も辿る)
+           → scheduler::mark   (scheduler.rs — Ruby スレッドの root)
 ```
 
 `Executor::mark`(`executor.rs`)が辿るもの:
 
 - `temp_stack` の全 Value(ビルトインが GC を跨いで生かしたい一時値の退避先)。
-- `cfp` 連鎖の各 `lfp()`(= すべての生きたスタックフレームのローカル変数・レシーバ等)。
+- `cfp` 連鎖の各 `lfp()`(= すべての生きたスタックフレームのローカル変数・レシーバ等。
+  `Lfp::mark_running` なので一時レジスタも含む。§10)。
 - `lexical_class` 上の `DefinitionContext::Receiver(Value)`
   (`instance_eval`/`instance_exec` 中のレシーバ)。
 - 保留例外 `exception`(`MonorubyErr` は packed Value を持つ;`MonorubyErr::mark`)。
 - マッチ処理の一時退避 `sp_match_regex` / `sp_match_haystack`。
 - `deferred_unwind`(ensure で中断した `MethodReturn`/`Throw` が握る Value と Lfp)。
+- `$!`(`errinfo`)、`$~` / `$_` のコンテナ(`root_svar`)、fiber-local、現在の `Fiber`
+  オブジェクト、Enumerator の外部イテレーションのブロックが閉じ込めた外側フレーム
+  (`adapter_blocks`)など、その実行コンテキストだけが持つ値。
 
 `Globals::mark` はクラステーブル・定数・グローバル変数・呼び出しサイト等の
 恒久ルートをマークする。
@@ -724,8 +736,8 @@ Rails のサンプル(`samples/rails` の /posts、puma 1 スレッド)では、
 その場でドロップする)、OS に返すとき、または上記の malloc 起因の要求のときに行う。
 ドロップ済みのページは `free_pages` にある。
 
-`free_pages` と `salvage_pending` を合わせた予備(稼働中ページ数の 1/8、最低 2 枚:
-`FREE_PAGE_RESERVE_FRACTION` / `FREE_PAGE_RESERVE_MIN`)を超えた分は
+`free_pages` と `salvage_pending` を合わせた予備(稼働中ページ数の 1/8、`gc_trigger_pages()`、2 枚の
+うち最大のもの: `free_page_reserve`)を超えた分は
 `release_excess_free_pages` が OS に返す(`released_pages` へ移し、Linux は
 `madvise(MADV_DONTNEED)`、macOS は `MADV_FREE_REUSABLE`)。アドレスはアリーナ予約内に
 留まり、`salvage_pending` と `free_pages` が尽きたときに `take_free_page` が(macOS では `MADV_FREE_REUSE`
@@ -733,7 +745,7 @@ Rails のサンプル(`samples/rails` の /posts、puma 1 スレッド)では、
 `clear_old_bits` とバンプ割り当てが読む前にすべて書き直すので問題ない。
 
 空きページを常駐させたままにすると、ワークロードのピーク時のヒープがそのまま
-RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)。予備は 2 回の収集ぶんの成長(トリガー予算は稼働ページの 1/16)を賄うので、
+RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)。予備は収集 1 回ぶんの割り当て予算(§4.1)を下回らないので、
 定常状態のヒープは常駐ページを回し、縮んだヒープだけが再タッチのページフォルトを払う。
 
 ---
@@ -780,7 +792,7 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
   `ruby_xmalloc` などは libc の `malloc`/`free` を直接呼ぶので、二つの
   アロケータの間でポインタは行き来しない。
 - **`MALLOC_TRACK_LIMIT = 64MB` 以上の確保は無視**。これは JIT メモリ予約
-  (monoasm が起動時に 3 × 256MB を確保)のような一過性インフラ確保を除外するため。
+  (monoasm が起動時に 1 ページ 1GiB で予約する)のような一過性インフラ確保を除外するため。
   無視すると閾値が GB 級に張り付き、通常の String/Array/Hash 成長で永遠に GC が
   発火しなくなる。同じ判定で `dealloc` も gate するので `MALLOC_AMOUNT` は
   アンダーフローしない。
@@ -824,7 +836,7 @@ RSS に残る(lee: 生存 22 ページに対して常駐 ~140 ページ、30 MB)
 | --- | --- |
 | `gc-log` | 終了時に GC 統計を出力(old 数の実 popcount 等)。 |
 | `gc-debug` | GC 中の各種アサート・ダンプ。`old_count` と実 popcount の一致検証など。 |
-| `gc-stress` | **毎セーフポイントで無条件に強制 GC**(実行時 `GC.stress` フラグとは独立。`execute_gc` が常に収集し、GC レーンを常時再アーム)。`bin/test` の nextest フェーズが使用(CI では x86-64 のみ)。世代別のバリア/remembered set 漏れや、Rust ローカルに保持したままの未ルート `Value` を最も強く炙り出す。 |
+| `gc-stress` | **毎セーフポイントで無条件に強制 GC**(実行時 `GC.stress` フラグとは独立。`execute_gc` が常に収集し、GC レーンを常時再アーム)。既定では使わない: `GC_STRESS=1` を付けた `bin/test` と、手動の `gc-stress` ワークフローだけが有効にする。世代別のバリア/remembered set 漏れや、Rust ローカルに保持したままの未ルート `Value` を最も強く炙り出す。 |
 | `gc-verify` | マイナー GC 後に独立フル再マークで健全性検証(§6.5)。 |
 
 環境変数 `MONORUBY_MALLOC_HARD_LIMIT`(例 `3G`。K/M/G サフィックス可)を設定すると、
@@ -839,7 +851,7 @@ stderr へ出力して abort する(`alloc.rs` の `malloc_hard_limit`)。OOM �
 
 ## 14. まとめ
 
-- monoruby の GC は **非移動・単一スレッドの世代別 mark & sweep**。マークは
+- monoruby の GC は **非移動の世代別 mark & sweep**(GVL を持つスレッドが実行)。マークは
   stop-the-world、スイープは割り当てが進める**遅延スイープ**(§9)。
 - 256KB ページ + マーク/old の 2 枚のビットマップ(mark-external)で、非移動と
   世代別を両立。ページはアドレスマスクで O(1) 逆引き。

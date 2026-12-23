@@ -80,6 +80,9 @@ pub(super) struct WellKnown {
     /// recorded once the bootstrap sources have loaded; see
     /// [`Store::array_each_is_basic`].
     array_each_fid: Option<FuncId>,
+    /// `Hash#each`'s `FuncId` (builtins/hash.rb), as `array_each_fid`:
+    /// [`Store::hash_each_is_basic`].
+    hash_each_fid: Option<FuncId>,
     /// `FuncId` of the native twin of `Class#new` a call site resolves to
     /// instead when its scope may refine `initialize` — see
     /// [`Store::site_target`].
@@ -133,10 +136,14 @@ pub(super) struct WellKnown {
     /// and skip the copy-hook dispatch. Set once during builtin init.
     default_copy_hooks: Option<[FuncId; 3]>,
     /// The builtin `Array#` / `String#` / `Hash#` / `Set#initialize_copy`,
-    /// each its class's `replace`. A copy the hook fills is, in the end,
-    /// the shallow copy, so a class that resolves the hook to one of them
-    /// counts as using the default ones.
-    replacing_initialize_copy: [Option<FuncId>; 4],
+    /// each its class's `replace`, and `Range#` / `Struct#` /
+    /// `Data#initialize_copy`, which take the members over. A copy the
+    /// hook fills is, in the end, the shallow copy (frozen, for a Data),
+    /// so a class that resolves the hook to one of them counts as using
+    /// the default ones.
+    replacing_initialize_copy: [Option<FuncId>; 8],
+    /// `Data#initialize_copy`, the one of them that freezes the copy.
+    data_initialize_copy: Option<FuncId>,
     /// What `to_s` resolved to, once the builtins had finished defining
     /// themselves, on each class whose instances an interpolation formats
     /// without a dispatch (`TO_S_SHORTCUT_CLASSES`). `None` until then:
@@ -181,6 +188,7 @@ impl WellKnown {
             hash_hash_fid: None,
             class_new_fid: None,
             array_each_fid: None,
+            hash_each_fid: None,
             class_new_refined_fid: None,
             struct_initialize_fid: None,
             errno_classes: 0..0,
@@ -200,7 +208,8 @@ impl WellKnown {
             symbol_to_proc_fid: None,
             symbol_to_proc_memo: std::cell::Cell::new((u32::MAX, true)),
             default_copy_hooks: None,
-            replacing_initialize_copy: [None; 4],
+            replacing_initialize_copy: [None; 8],
+            data_initialize_copy: None,
             builtin_to_s: None,
             enum_direct_sources: [None; 3],
             range_each_fid: None,
@@ -248,11 +257,35 @@ impl Store {
             .and_then(|e| e.func_id());
     }
 
-    /// Record `Array#each`'s `FuncId`, once array.rb has run.
+    /// Record `Array#each`'s and `Hash#each`'s `FuncId`s, once array.rb
+    /// and hash.rb have run.
     pub(crate) fn record_array_each_fid(&mut self) {
         self.well_known.array_each_fid = self
             .search_method_by_class_id(ARRAY_CLASS, IdentId::EACH)
             .and_then(|e| e.func_id());
+        self.well_known.hash_each_fid = self
+            .search_method_by_class_id(HASH_CLASS, IdentId::EACH)
+            .and_then(|e| e.func_id());
+    }
+
+    /// Whether `each` on a Hash of class `class_id` (a subclass or a
+    /// singleton class included) is still the builtin `Hash#each`, which
+    /// yields one `[key, value]` per entry: what a method Hash has of its
+    /// own in place of Enumerable's must know before it walks the entries
+    /// in another shape. One probe of the method cache; false without the
+    /// bootstrap.
+    pub(crate) fn hash_each_is_basic(&self, class_id: ClassId) -> bool {
+        let basic = self.well_known.hash_each_fid;
+        basic.is_some()
+            && self
+                .lookup_method(
+                    class_id,
+                    IdentId::EACH,
+                    RefinementSetId::EMPTY,
+                    Globals::class_version(),
+                )
+                .and_then(|e| e.func_id())
+                == basic
     }
 
     /// Whether `each` on an Array of class `class_id` (a subclass or a
@@ -816,16 +849,24 @@ impl Store {
         self.well_known.default_copy_hooks = Some([copy, dup, clone]);
     }
 
-    /// Record a builtin `initialize_copy` that is its class's `replace`
-    /// (Array's, String's, Hash's, Set's).
+    /// Record a builtin `initialize_copy` that fills the copy with what
+    /// the shallow copy holds: its class's `replace` (Array's, String's,
+    /// Hash's, Set's), or the members (Range's, Struct's, Data's).
     pub(crate) fn add_replacing_initialize_copy(&mut self, copy: FuncId) {
         let slot = self
             .well_known
             .replacing_initialize_copy
             .iter_mut()
             .find(|slot| slot.is_none())
-            .expect("a fifth `initialize_copy` that replaces");
+            .expect("more `initialize_copy`s that fill the copy than there are slots");
         *slot = Some(copy);
+    }
+
+    /// Record `Data#initialize_copy`: it fills the copy as Struct's
+    /// does, and freezes it.
+    pub(crate) fn set_data_initialize_copy(&mut self, copy: FuncId) {
+        self.add_replacing_initialize_copy(copy);
+        self.well_known.data_initialize_copy = Some(copy);
     }
 
     ///
@@ -849,6 +890,22 @@ impl Store {
             || self.resolve_default_copy_hooks(class_id, version)
     }
 
+    /// [`Self::uses_default_copy_hooks`], with what the hooks the copy is
+    /// then made without would have done to it besides filling it:
+    /// `Some(true)` when they would have frozen it, as
+    /// `Data#initialize_copy` does.
+    #[inline]
+    pub(crate) fn default_copy_hooks(&self, class_id: ClassId, version: u32) -> Option<bool> {
+        let info = &self[class_id];
+        if info.default_copy_at() == Some(version)
+            || self.resolve_default_copy_hooks(class_id, version)
+        {
+            Some(info.default_copy_freezes())
+        } else {
+            None
+        }
+    }
+
     /// [`Self::uses_default_copy_hooks`] past its memo.
     #[inline(never)]
     fn resolve_default_copy_hooks(&self, class_id: ClassId, version: u32) -> bool {
@@ -865,7 +922,8 @@ impl Store {
             && dup_fid == Some(dup)
             && clone_fid == Some(clone)
         {
-            self[class_id].set_default_copy_at(version);
+            let freezes = copy_fid == self.well_known.data_initialize_copy;
+            self[class_id].set_default_copy_at(version, freezes);
             true
         } else {
             false

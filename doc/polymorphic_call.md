@@ -7,7 +7,7 @@
 
 自フレームの self クラスによる本体の切り替え（メソッド入口のクラス dispatch
 stub と megamorphic gate）は別の仕組みで、`docs/src/jit-compiler.md` と
-`codegen/class_dispatch.rs` を参照。
+`globals/store/class_dispatch.rs` を参照。
 
 ---
 
@@ -47,7 +47,7 @@ TraceIR はそれを `polymorphic` として読む。
 
 callsite はメソッド呼び出しのほか UnOp / BinOp / Cmp / Index / StoreIndex
 にもあり（`bytecodegen/encode.rs` の `new_callsite` +
-`new_callsite_map_entry`）、`IseqInfo::callsite_map` で `CallSiteInfo` に
+`new_callsite_map_entry`）、`ISeqInfo::callsite_map` で `CallSiteInfo` に
 届く。例外は `RescueTEq` だけである（rescue 節のマッチ専用で IC を持たない）。
 
 ## 3. 集合ガード — 観測クラスが同じメソッドに解決するサイト

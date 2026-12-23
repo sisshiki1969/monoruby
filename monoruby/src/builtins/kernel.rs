@@ -4605,16 +4605,38 @@ fn command(
     let (pid, reader, _) = crate::builtins::spawn::do_popen(vm, globals, &spec, true, false)?;
     // Reading lasts as long as the child writes, so it runs with the GVL
     // released, and the other threads of this process keep running.
-    let output = crate::scheduler::without_gvl(vm, move || {
-        use std::io::Read;
-        let mut bytes = vec![];
-        // (`readable` was asked for, so there is a read end.)
-        reader
-            .map_or(Ok(0), |reader| {
-                std::fs::File::from(reader).read_to_end(&mut bytes)
-            })
-            .map(|_| bytes)
-    });
+    // (`readable` was asked for, so there is a read end.)
+    let mut reader = reader.map(std::fs::File::from);
+    let mut bytes = vec![];
+    let output = loop {
+        let res: std::io::Result<()> = crate::scheduler::without_gvl(vm, || {
+            use std::io::Read;
+            let Some(reader) = reader.as_mut() else {
+                return Ok(());
+            };
+            // One `read(2)` at a time rather than `read_to_end`, which
+            // swallows `EINTR`: a signal has to end this region.
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf)? {
+                    0 => return Ok(()),
+                    n => bytes.extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        match res {
+            // A signal: the poll point converts it and the read goes
+            // on, unless it raised — the child is then left to itself,
+            // as CRuby leaves it (`rb_f_backquote` has no `ensure`).
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if crate::executor::execute_gc(vm, globals).is_none() {
+                    return Err(vm.take_error());
+                }
+            }
+            res => break res.map(|()| std::mem::take(&mut bytes)),
+        }
+    };
+    drop(reader);
     // The wait is the close of that pipe's: the fiber scheduler's
     // `#process_wait` in a non-blocking fiber, read as `rb_waitpid` reads
     // it, and `waitpid(2)` with the GVL released otherwise.
@@ -6583,7 +6605,15 @@ fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Resu
     // A bare String never runs one, whatever `String#initialize_copy`
     // has become: it is copied by `rb_str_dup_m` itself.
     let version = Globals::class_version();
-    if globals.store.uses_default_copy_hooks(copy.class(), version) || is_bare_string(self_val) {
+    // (`real` is the copy's class by now.)
+    if let Some(frozen) = globals.store.default_copy_hooks(real, version) {
+        // `Data#initialize_copy` would have frozen it.
+        if frozen {
+            copy.set_frozen();
+        }
+        return Ok(copy);
+    }
+    if is_bare_string(self_val) {
         return Ok(copy);
     }
     // Run the `initialize_dup` hook (default validates; a subclass may
@@ -6603,13 +6633,16 @@ fn dup_object(vm: &mut Executor, globals: &mut Globals, self_val: Value) -> Resu
     Ok(copy)
 }
 
-/// Empty the shallow copy of a String, an Array, a Hash or a Set that is
-/// about to be handed to copy hooks of the program's. CRuby allocates
-/// the copy (`rb_obj_alloc`: `""` in BINARY, `[]`, `{}` with no default,
-/// an empty Set) and leaves its contents to `initialize_copy`, which is
-/// `replace` in these classes: a hook that does not reach it by `super`
-/// has an empty copy, and one that does sees it empty until then. The
-/// instance variables are copied before the hooks, there as here.
+/// Empty the shallow copy of a String, an Array, a Hash, a Set, a Range,
+/// a Struct or a Data that is about to be handed to copy hooks of the
+/// program's. CRuby allocates the copy (`rb_obj_alloc`: `""` in BINARY,
+/// `[]`, `{}` with no default, an empty Set, `nil..nil`, a Struct or a
+/// Data whose members are all `nil`) and leaves its contents to
+/// `initialize_copy`, which is `replace` in the first four classes and
+/// takes the members over in the others: a hook that does not reach it
+/// by `super` has an empty copy, and one that does sees it empty until
+/// then. The instance variables are copied before the hooks, there as
+/// here.
 fn blank_before_copy_hooks(copy: &mut Value) {
     match copy.ty() {
         Some(ObjTy::ARRAY) => copy.as_array().clear(),
@@ -6617,6 +6650,8 @@ fn blank_before_copy_hooks(copy: &mut Value) {
             .as_hash()
             .replace_inner(HashmapInner::new(RubyMap::default())),
         Some(ObjTy::STRING) => *copy.as_rstring_inner_mut() = RStringInner::bytes(&[]),
+        Some(ObjTy::RANGE) => *copy.as_range_mut() = RangeInner::new_uninit(),
+        Some(ObjTy::STRUCT) => copy.clear_struct_slots(),
         _ => {}
     }
 }
@@ -6737,7 +6772,15 @@ fn clone_object(
     // Skip the no-op copy-hook dispatch when the class uses the default hooks
     // (see `dup` / `uses_default_copy_hooks`).
     let version = Globals::class_version();
-    if !globals.store.uses_default_copy_hooks(copy.class(), version) {
+    let class_id = match copy.try_rvalue() {
+        Some(rv) => rv.class(),
+        None => copy.class(),
+    };
+    let target_frozen = if let Some(frozen) = globals.store.default_copy_hooks(class_id, version) {
+        // `Data#initialize_copy` would have frozen it, whatever `freeze:`
+        // says.
+        target_frozen || frozen
+    } else {
         // Run the `initialize_clone` hook. When `freeze:` was passed explicitly,
         // forward it as a keyword argument (matching CRuby), so a hook that does
         // not accept keywords raises ArgumentError. Root `copy` across the
@@ -6761,7 +6804,8 @@ fn clone_object(
             kw,
         )?;
         vm.temp_clear(temp);
-    }
+        target_frozen
+    };
     // Packed immediates (Integer/Symbol/true/…) are always frozen and have no
     // mutable header, so only real heap values need the frozen flag applied.
     if target_frozen && !copy.is_packed_value() {
@@ -7099,12 +7143,40 @@ fn kernel_rb_equal(
 /// called.
 fn calling_lambda_block(vm: &Executor, globals: &Globals) -> Option<FuncId> {
     let bh = vm.cfp().prev()?.lfp().yield_home().block()?;
+    lambda_block_func(globals, bh)
+}
+
+/// [`calling_lambda_block`] for the block handler *bh*.
+pub(super) fn lambda_block_func(globals: &Globals, bh: BlockHandler) -> Option<FuncId> {
     let func_id = match bh.try_proxy() {
         Some((func_id, _)) => func_id,
         None => bh.try_proc()?.func_id(),
     };
     let info = &globals.store[func_id];
     (info.is_iseq().is_some() && !info.is_block_style()).then_some(func_id)
+}
+
+/// The arguments that bind the parameters of the lambda *func_id* the way
+/// a block of the same parameters binds the lone value *arg0*
+/// (`rb_yield_force_blockarg`): its elements when it is an Array a block
+/// would take one by one (`FuncInfo::spreads_lone_array`) and *arg0*
+/// itself otherwise, with nil for the required parameters left over and
+/// without the values past the last parameter, which a lambda would
+/// refuse. Keywords are left to the call, as a block's are.
+pub(super) fn blockarg_args(globals: &Globals, func_id: FuncId, arg0: Value) -> Vec<Value> {
+    let info = &globals.store[func_id];
+    let mut args = match arg0.try_array_ty() {
+        Some(ary) if info.spreads_lone_array() => ary.to_vec(),
+        _ => vec![arg0],
+    };
+    let min = info.min_positional_args();
+    let max = info.max_positional_args();
+    if args.len() < min {
+        args.resize(min, Value::nil());
+    } else if args.len() > max && !info.is_explicit_rest() {
+        args.truncate(max);
+    }
+    args
 }
 
 /// `Kernel#__block_lambda?`: whether the block of the calling method is
@@ -7130,13 +7202,7 @@ fn kernel_block_lambda(
 /// `Kernel#__lambda_args(ary)`: the arguments that bind the parameters of
 /// the calling method's lambda block ([`calling_lambda_block`]) the way a
 /// block of the same parameters binds the lone Array *ary*, as an Array to
-/// spread into the `yield`.
-///
-/// That is *ary*'s elements when a block would take them one by one
-/// (`FuncInfo::spreads_lone_array`) and *ary* itself otherwise, with nil
-/// for the required parameters left over and without the values past the
-/// last parameter, which a lambda would refuse. Keywords are left to the
-/// call, as a block's are.
+/// spread into the `yield` ([`blockarg_args`]).
 #[monoruby_builtin]
 fn kernel_lambda_args(
     vm: &mut Executor,
@@ -7148,19 +7214,7 @@ fn kernel_lambda_args(
     let Some(func_id) = calling_lambda_block(vm, globals) else {
         return Ok(Value::array1(arg0));
     };
-    let info = &globals.store[func_id];
-    let mut args = match arg0.try_array_ty() {
-        Some(ary) if info.spreads_lone_array() => ary.to_vec(),
-        _ => vec![arg0],
-    };
-    let min = info.min_positional_args();
-    let max = info.max_positional_args();
-    if args.len() < min {
-        args.resize(min, Value::nil());
-    } else if args.len() > max && !info.is_explicit_rest() {
-        args.truncate(max);
-    }
-    Ok(Value::array_from_vec(args))
+    Ok(Value::array_from_vec(blockarg_args(globals, func_id, arg0)))
 }
 
 /// `Kernel#__each_is_array_each`: whether `self` is an Array whose

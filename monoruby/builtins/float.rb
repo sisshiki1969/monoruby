@@ -3,6 +3,13 @@ class Float
     self
   end
 
+  # Whether the counted loop of `for v in a..self` stands for
+  # `(a..self).each` (`Integer#__for_counted_q`, asked where the loop is
+  # entered): as for an Integer end, unless this is a NaN, which is no
+  # end of a Range (`bad value for range`). Written here so that
+  # compiled code has it in line: a compare and a constant.
+  private def __for_counted_q = self == self && __for_counted_num_q
+
   # With no digit count: the truncation `__to_i` (`to_i`, compiled in
   # line), one step down or up when it is on the wrong side. NaN and the
   # infinities raise in `__to_i` as they do in CRuby's `floor` (a native

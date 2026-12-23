@@ -3898,6 +3898,15 @@ fn split(
     };
 
     mustnot_broken(&self_.as_rstring_inner())?;
+    // An empty receiver is compatible with a separator in any encoding
+    // (`rb_enc_check`) and has nothing to split. The regexp a wide String
+    // separator is searched as would refuse the pair (#2831).
+    if matches!(sep, SepKind::Re(_, false)) && self_.as_rstring_inner().as_bytes().is_empty() {
+        return Ok(match lfp.block() {
+            Some(_) => self_,
+            None => Value::array_empty(),
+        });
+    }
     // A UTF-16 / UTF-32 receiver has no `&str` view to walk; its awk
     // split goes by code unit.
     if matches!(sep, SepKind::Awk) && self_.as_rstring_inner().encoding().unit_width() > 1 {
@@ -8140,13 +8149,12 @@ fn string_rindex_string(given: &RString, needle_val: Value, pos_arg: Option<i64>
         );
     }
 
-    // The regex path requires valid UTF-8; preserve that contract for
-    // the fast path so behaviour is identical (broken UTF-8 keeps
-    // raising ArgumentError rather than silently scanning bytes).
     // The receiver is valid in a UTF-8-compatible encoding (checked
-    // above), so its bytes need no second validation pass.
+    // above), so its bytes need no second validation pass. The needle
+    // is searched for as bytes: one in another encoding passed
+    // `rb_enc_check` because the receiver is ASCII only or empty, and
+    // its non-ASCII bytes are then simply not found (#2830).
     let bytes = given.as_bytes();
-    let needle_str = needle_inner.check_utf8()?;
 
     // Translate the char-level cap into a byte cap on the match start.
     // ASCII-only haystacks skip the count; for those byte == char.
@@ -8169,7 +8177,7 @@ fn string_rindex_string(given: &RString, needle_val: Value, pos_arg: Option<i64>
     // stepped over the earlier of two overlapping ones and answered nil.
     // UTF-8 is self-synchronizing, so a valid needle can only match on a
     // character boundary — the byte cap needs no boundary alignment.
-    let needle_b = needle_str.as_bytes();
+    let needle_b = needle_bytes;
     let end = max_byte_start
         .saturating_add(needle_b.len())
         .min(bytes.len());

@@ -7,6 +7,29 @@ use crate::ast::{
 use crate::coverage::UnitKind;
 use num::{BigInt, ToPrimitive};
 
+thread_local! {
+    /// The expressions whose compile was refused because the machine
+    /// stack was about to run out ([`BytecodeGen::gen_expr`]), kept from
+    /// being dropped there: dropping a tree recurses as deep as the tree
+    /// is, and what is left of the stack at that point is the reserve.
+    /// They go once the compile has unwound ([`drop_buried`]), from where
+    /// the tree was lowered and so fits.
+    static BURIED: std::cell::RefCell<Vec<Node>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keep *node* until the compile has unwound; see [`BURIED`].
+#[cold]
+#[inline(never)]
+fn bury(node: Node) {
+    BURIED.with(|buried| buried.borrow_mut().push(node));
+}
+
+/// Drop what [`bury`] kept. Called where a compile ends.
+fn drop_buried() {
+    let buried = BURIED.with(|buried| std::mem::take(&mut *buried.borrow_mut()));
+    drop(buried);
+}
+
 mod binary;
 mod coverage;
 mod defined;
@@ -77,6 +100,9 @@ fn bytecode_compile(
     }
     let res = compile_iseq(&mut globals.store, main_fid, info, binding);
     globals.store.coverage.end_unit();
+    if res.is_err() {
+        drop_buried();
+    }
     res?;
     let mut fid = main_fid;
     while globals.store.func_len() > fid.get() as usize {
@@ -133,6 +159,7 @@ pub(crate) fn compile_lazy_with(
         compile_iseq(&mut globals.store, func_id, info, None)
     });
     if let Err(err) = res {
+        drop_buried();
         globals.store[iseq] = header;
         globals.store[iseq].lazy = Some(lazy);
         return Err(err);
@@ -808,6 +835,10 @@ struct BytecodeGen<'a> {
     /// under, so that every instruction of a statement lies inside it in
     /// the sourcemap. TracePoint's `:line` sites are derived from that.
     cur_loc: Loc,
+    /// Set by a walk over the tree that gave up because the machine
+    /// stack was about to run out (`level_down`, which has no `Result`
+    /// to say so): the caller raises `SystemStackError` for it.
+    walk_overflowed: bool,
     /// The `return` statement being compiled: its `Ret` is recorded
     /// under it rather than under the returned expression, which is how
     /// `:return` tells it from a body running off its end.
@@ -901,6 +932,7 @@ impl<'a> BytecodeGen<'a> {
             loop_heads: vec![],
             body_start: 1,
             cur_loc: Loc::default(),
+            walk_overflowed: false,
             ret_loc: None,
             block_param,
             redo_label: Label(0),
@@ -2818,6 +2850,53 @@ mod tests {
         (1..globals.store.func_len())
             .filter(|i| globals.store.is_lazy(FuncId::new(*i as u32)))
             .count()
+    }
+
+    #[test]
+    fn a_compile_that_runs_out_of_stack_raises() {
+        // The tree is lowered with the whole stack at hand and compiled
+        // with what a deep caller would have left, at every amount from
+        // none to plenty: each compile either succeeds or answers
+        // SystemStackError, whichever of the recursions (`gen_expr`,
+        // `gen_store_expr`, the `level_down` walk of a `for` body) the
+        // stack ends in, and what was refused is dropped afterwards.
+        let nested = format!("{}1{}", "[".repeat(30), "]".repeat(30));
+        let sources = [
+            nested.clone(),
+            format!("x = {nested}"),
+            format!("a = b = c = d = {nested}"),
+            format!("x = 0; for i in [1]; x = {nested}; end"),
+            format!("x = 0; for i in 0..3; x = [i, {nested}]; end"),
+        ];
+        let mut globals = Globals::new_test();
+        for source in sources {
+            let (mut compiled, mut refused) = (0, 0);
+            for limit in (0..256 * 1024).step_by(128) {
+                let result = crate::parser::parse_program(source.clone(), "stack_test.rb")
+                    .unwrap_or_else(|err| panic!("{err:?}"));
+                let mut result = Some(result);
+                let mut res = None;
+                crate::machine_stack::with_at_most(limit, &mut || {
+                    res = Some(bytecode_compile_script(
+                        &mut globals,
+                        result.take().unwrap(),
+                    ));
+                });
+                match res.unwrap() {
+                    Ok(_) => compiled += 1,
+                    Err(err) => {
+                        assert_eq!(
+                            &MonorubyErrKind::Other(SYSTEM_STACK_ERROR_CLASS),
+                            err.kind(),
+                            "{err:?}"
+                        );
+                        refused += 1;
+                    }
+                }
+                super::BURIED.with(|buried| assert!(buried.borrow().is_empty()));
+            }
+            assert!(compiled > 0 && refused > 0, "{compiled} {refused} {source}");
+        }
     }
 
     #[test]

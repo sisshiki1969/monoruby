@@ -1002,7 +1002,7 @@ module Enumerable
       pair = blk ? blk.call(*xs) : xs.__values_pack
       unless pair.is_a?(Array)
         ary = __check_ary(pair)
-        raise TypeError, "wrong element type #{pair.class} (expected array)" if ary.nil?
+        raise TypeError, "wrong element type #{__builtin_class_name(pair)} (expected array)" if ary.nil?
         pair = ary
       end
       raise ArgumentError, "element has wrong array length (expected 2, was #{pair.size})" unless pair.size == 2

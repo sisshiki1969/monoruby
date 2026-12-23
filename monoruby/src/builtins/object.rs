@@ -57,6 +57,10 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin(
         BASIC_OBJECT_CLASS,
+        builtin("__for_counted_q", bo_for_counted_q, 0).private(),
+    );
+    globals.define_builtin(
+        BASIC_OBJECT_CLASS,
         builtin("__id__", object_id, 0)
             .inline(inline_gen2!(object_object_id))
             .any_receiver(),
@@ -115,6 +119,20 @@ pub(super) fn init(globals: &mut Globals) {
         BASIC_OBJECT_CLASS,
         builtin("singleton_method_undefined", bo_noop_hook, 1).private(),
     );
+}
+
+///
+/// ### BasicObject#__for_counted_q
+///
+/// - __for_counted_q -> false
+///
+/// `Integer#__for_counted_q` for an end of the Range of a `for` that is
+/// no number: the loop is `(a..self).each`, whatever that does (an
+/// endless Range for `nil`, `bad value for range` for a String).
+///
+#[monoruby_builtin]
+fn bo_for_counted_q(_: &mut Executor, _: &mut Globals, _: Lfp, _: BytecodePtr) -> Result<Value> {
+    Ok(Value::bool(false))
 }
 
 ///
