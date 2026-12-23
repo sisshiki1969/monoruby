@@ -154,7 +154,48 @@ impl<'a> BytecodeGen<'a> {
                 }
                 _ => false,
             };
+        // `blk.call(..)` on the `&blk` parameter of the enclosing method,
+        // with no block of its own: a `yield` when the parameter still
+        // stands for the block the method was given and `Proc#call` is the
+        // builtin (CRuby's `getblockparamproxy`), which needs no Proc and
+        // so captures no frame. Two instructions ahead of the arguments
+        // decide (`BlockParamYields`) and, when it is not a `yield`,
+        // produce the receiver (`BlockParamRecv`); the arguments are
+        // evaluated once and the two calls share them:
+        //
+        //         %c = block_param_yields
+        //         %r = block_param_recv      ; `true` when %c
+        //         <arguments>
+        //         condnotbr %c, call
+        //         %dst = yield <arguments>
+        //         br merge
+        //   call: %dst = %r.call(<arguments>)
+        //   merge:
+        //
+        // See `doc/block_param.md`.
+        let block_param_call = match &receiver {
+            Some(receiver)
+                if method == IdentId::get_id("call")
+                    && !arglist.forwarding
+                    && !arglist.delegate_block
+                    && arglist.block.is_none() =>
+            {
+                self.block_param_ref(receiver)
+                    .filter(|outer| self.is_mother_method(*outer))
+                    .map(|outer| (outer, receiver.loc))
+            }
+            _ => None,
+        };
+        let yields = block_param_call.map(|(outer, loc)| {
+            let slot = self.block_param_slot_of(outer);
+            let cond: BcReg = self.push().into();
+            self.emit(BytecodeInst::BlockParamYields(cond, outer, slot), loc);
+            let recv: BcReg = self.push().into();
+            self.emit(BytecodeInst::BlockParamRecv(recv, outer, slot), loc);
+            (cond, recv)
+        });
         let recv = match receiver {
+            _ if let Some((_, recv)) = yields => recv,
             Some(receiver) => {
                 if receiver.kind == NodeKind::SelfValue {
                     BcReg::Self_
@@ -249,11 +290,37 @@ impl<'a> BytecodeGen<'a> {
             callid.class_new_init = true;
         }
 
-        self.temp = old_temp;
-        if push_flag {
-            self.push();
+        if let Some((cond, _)) = yields {
+            let call = self.new_label();
+            let merge = self.new_label();
+            let mut site = callid.clone();
+            site.name = Some(IdentId::get_id("<block>"));
+            site.recv = BcReg::Self_;
+            // The arguments stay live across the branch: both arms read
+            // them.
+            let args_temp = self.temp;
+            self.emit_condbr(cond, call, false, false);
+            self.temp = old_temp;
+            if push_flag {
+                self.push();
+            }
+            self.emit_yield(site, loc);
+            self.emit_br(merge);
+            self.temp = args_temp;
+            self.apply_label(call);
+            self.temp = old_temp;
+            if push_flag {
+                self.push();
+            }
+            self.emit_call(callid, loc);
+            self.apply_label(merge);
+        } else {
+            self.temp = old_temp;
+            if push_flag {
+                self.push();
+            }
+            self.emit_call(callid, loc);
         }
-        self.emit_call(callid, loc);
         if let Some(nil_exit) = nil_exit {
             // Branch coverage counts the nil side on its own.
             let else_cover = self.safe_nav_counter(loc, 1);

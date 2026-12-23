@@ -36,7 +36,9 @@ pub use range::{RANGE_END_OFFSET, RANGE_EXCLUDE_END_OFFSET, RANGE_START_OFFSET, 
 pub use rational::{IntegerRepr, RationalFloorResult, RationalInner};
 pub(crate) use rational::gcd_u128;
 pub use regexp::{Regexp, RegexpInner};
-pub(crate) use regexp::{Spans, Subject, save_spans, spans_of};
+pub(crate) use regexp::{
+    Spans, Subject, WalkBackref, append_block_result, save_spans, spans_of,
+};
 pub(crate) use string::pack::*;
 pub(crate) use string::transcode;
 pub(crate) use string::transcode_bytes_with_opts;
@@ -601,14 +603,14 @@ impl ObjKind {
     fn enumerator(
         obj: Value,
         method: IdentId,
-        proc: Proc,
+        pc: BytecodePtr,
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
-        size: Option<Value>,
+        size: EnumSize,
     ) -> Self {
         Self {
             enumerator: ManuallyDrop::new(Box::new(EnumeratorInner::new(
-                obj, method, proc, args, kw_args, size,
+                obj, method, pc, args, kw_args, size,
             ))),
         }
     }
@@ -2719,21 +2721,21 @@ impl RValue {
         class_id: ClassId,
         obj: Value,
         method: IdentId,
-        proc: Proc,
+        pc: BytecodePtr,
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
-        size: Option<Value>,
+        size: EnumSize,
     ) -> Self {
         RValue {
             header: Header::new(class_id, ObjTy::ENUMERATOR),
-            kind: ObjKind::enumerator(obj, method, proc, args, kw_args, size),
+            kind: ObjKind::enumerator(obj, method, pc, args, kw_args, size),
             var_table: None,
         }
     }
 
     /// The RValue `Enumerator.allocate` (and any subclass's) produces:
     /// ENUMERATOR-typed but not yet given a source. See
-    /// [`EnumeratorInner::proc`].
+    /// `EnumeratorInner::initialized`.
     pub(super) fn new_uninit_enumerator(class_id: ClassId) -> Self {
         RValue {
             header: Header::new(class_id, ObjTy::ENUMERATOR),

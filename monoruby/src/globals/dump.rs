@@ -87,7 +87,11 @@ impl Globals {
                 .iter()
                 .enumerate()
                 .for_each(|(_id, info)| match &info.kind {
-                    FuncKind::ISeq(iseq) => self.store.dump_iseq(*iseq),
+                    // A body that is not compiled yet is dumped when it is
+                    // (`bytecodegen::compile_lazy_with`).
+                    FuncKind::ISeq(iseq) if !self.store[*iseq].is_lazy() => {
+                        self.store.dump_iseq(*iseq)
+                    }
                     _ => {}
                 });
         }

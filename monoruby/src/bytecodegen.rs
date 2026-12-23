@@ -87,6 +87,91 @@ fn bytecode_compile(
 }
 
 ///
+/// Compile the body of a method that was defined from its parameters
+/// alone ([`LazyBody`]): lower prism's node of the `def`, compile it into
+/// the function *func_id* already names, and give the function — and
+/// every block and method its body defines — its entry.
+///
+/// Nothing happens when the body is compiled already. On an error the
+/// function is left as it was (no method of `builtins/` has one: the
+/// crate's `every_lazy_builtin_compiles` test compiles them all).
+///
+pub(crate) fn compile_lazy(globals: &mut Globals, func_id: FuncId) -> Result<()> {
+    if !globals.store.is_lazy(func_id) {
+        return Ok(());
+    }
+    crate::codegen::CODEGEN
+        .with(|codegen| compile_lazy_with(&mut codegen.borrow_mut(), globals, func_id))
+}
+
+///
+/// [`compile_lazy`] for a caller that holds the code generator: the JIT,
+/// which compiles the lazy callees it met before it starts again
+/// (`Codegen::compile`).
+///
+pub(crate) fn compile_lazy_with(
+    codegen: &mut crate::codegen::Codegen,
+    globals: &mut Globals,
+    func_id: FuncId,
+) -> Result<()> {
+    let Some(iseq) = globals.store[func_id].is_iseq() else {
+        return Ok(());
+    };
+    let Some(lazy) = globals.store[iseq].lazy.take() else {
+        return Ok(());
+    };
+    #[cfg(feature = "prof")]
+    let _phase = crate::prof::phase(crate::prof::Phase::Parse);
+    let first_new = globals.store.func_len();
+    // The compile fills the header in as it goes (the locals first), so
+    // one that fails half-way is undone from this copy: the next call
+    // compiles again, and raises again.
+    let header = globals.store[iseq].clone();
+    let res = crate::parser::lower_deferred_def(&lazy.deferred).and_then(|(block, warnings)| {
+        globals.store.compile_warnings.extend(warnings);
+        let info = Store::handle_args(block, vec![], lazy.src_enc)?;
+        compile_iseq(&mut globals.store, func_id, info, None)
+    });
+    if let Err(err) = res {
+        globals.store[iseq] = header;
+        globals.store[iseq].lazy = Some(lazy);
+        return Err(err);
+    }
+    // Its turn in `Globals::dump_bc` came while it had no bytecode; what
+    // it defines is dumped there.
+    #[cfg(feature = "emit-bc")]
+    if codegen.startup_flag {
+        globals.store.dump_iseq(iseq);
+    }
+    globals.gen_wrapper_with(codegen, func_id);
+    let mut fid = FuncId::new(first_new as u32);
+    while globals.store.func_len() > fid.get() as usize {
+        globals.gen_wrapper_with(codegen, fid);
+        fid = FuncId::new(fid.get() + 1);
+    }
+    Ok(())
+}
+
+///
+/// Compile every body that is still waiting for its method's first call,
+/// those the compiled bodies define in turn included, and answer how many
+/// that was.
+///
+#[cfg(test)]
+pub(crate) fn compile_all_lazy(globals: &mut Globals) -> Result<usize> {
+    let mut compiled = 0;
+    let mut fid = FuncId::new(1);
+    while globals.store.func_len() > fid.get() as usize {
+        if globals.store.is_lazy(fid) {
+            compile_lazy(globals, fid)?;
+            compiled += 1;
+        }
+        fid = FuncId::new(fid.get() + 1);
+    }
+    Ok(compiled)
+}
+
+///
 /// Compile one already-registered function from its [`CompileInfo`].
 ///
 fn compile_iseq(
@@ -1126,6 +1211,56 @@ impl<'a> BytecodeGen<'a> {
         Ok(fid)
     }
 
+    ///
+    /// Whether a `def` compiled now is only *declared* — its parameters
+    /// read, its body left to the method's first call ([`LazyBody`]).
+    ///
+    /// So far that is the methods of monoruby's own Ruby-written core:
+    /// they are a fixed set, compiled without an error or a warning
+    /// (which a lazy body would report at the call instead of at the
+    /// load), and what a start pays for. A unit `Coverage` counts is
+    /// compiled whole, since its counters are laid out as it is compiled.
+    ///
+    /// A trivial body (`def respond_to_missing?(*) = false`) is compiled
+    /// at once: its hint is what a caller answers from *instead of*
+    /// calling it (`Executor::invoke_func_inner`, the frameless wrapper,
+    /// `respond_to?`), and a header has no hint.
+    ///
+    fn lazy_def(&self, deferred: &DeferredDef) -> bool {
+        let in_scope = match self.store.lazy_scope {
+            LazyScope::Off => false,
+            LazyScope::Builtins => self.store[self.func_id].meta().is_internal_builtin(),
+            LazyScope::All => true,
+        };
+        in_scope && !self.store.coverage.covering() && !deferred.has_trivial_body()
+    }
+
+    ///
+    /// Register the method of a `def`: compiled now, or declared and
+    /// compiled on its first call ([`Self::lazy_def`]).
+    ///
+    fn def_method(&mut self, name: IdentId, deferred: DeferredDef, loc: Loc) -> Result<FuncId> {
+        if self.lazy_def(&deferred) {
+            let src_enc = self.source_encoding();
+            let block = crate::parser::lower_deferred_def_params(&deferred)?;
+            let compile_info = Store::handle_args(block, vec![], src_enc)?;
+            let sourceinfo = self.sourceinfo.clone();
+            let fid = self.store.new_lazy_method(
+                Some(name),
+                compile_info,
+                loc,
+                sourceinfo,
+                LazyBody { deferred, src_enc },
+            )?;
+            // Read by the body's compile, whenever that is.
+            self.propagate_singleton_lexical(fid);
+            return Ok(fid);
+        }
+        let block = self.lower_def_body(&deferred)?;
+        let compile_info = Store::handle_args(block, vec![], self.source_encoding())?;
+        self.add_method(Some(name), compile_info, loc)
+    }
+
     fn add_classdef(
         &mut self,
         name: Option<IdentId>,
@@ -1471,6 +1606,25 @@ impl<'a> BytecodeGen<'a> {
             }
         }
         false
+    }
+
+    /// [`Self::is_refer_block_arg`], answering the frame depth of the
+    /// parameter's frame.
+    fn block_param_ref(&mut self, node: &Node) -> Option<usize> {
+        if self.is_refer_block_arg(node)
+            && let NodeKind::LocalVar(outer, _) = &node.kind
+        {
+            Some(*outer)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the frame `outer` levels up is the enclosing method's: the
+    /// frame a `yield` written here yields the block of.
+    fn is_mother_method(&self, outer: usize) -> bool {
+        let mother_fid = self.store[self.mother.0].func_id();
+        outer == self.mother.2 && self.store[mother_fid].is_method()
     }
 
     fn handle_block(
@@ -2624,6 +2778,114 @@ impl UnOpK {
 #[cfg(test)]
 mod tests {
     use crate::tests::*;
+    use crate::*;
+
+    fn lazy_count(globals: &Globals) -> usize {
+        (1..globals.store.func_len())
+            .filter(|i| globals.store.is_lazy(FuncId::new(*i as u32)))
+            .count()
+    }
+
+    #[test]
+    fn every_lazy_builtin_compiles() {
+        // A method of `builtins/*.rb` is compiled by its first call, so a
+        // body nothing calls is no longer compiled by a start, and one
+        // that does not compile would raise where it is first called.
+        // Compile them all — the files loaded on first reference too.
+        let mut globals = Globals::new_test();
+        globals.store.lazy_scope = LazyScope::Builtins;
+        globals
+            .run(
+                "[Ractor, Monitor, MonitorMixin, Enumerator::Lazy, Pathname, TracePoint, RbConfig].size",
+                std::path::Path::new("."),
+            )
+            .unwrap_or_else(|err| panic!("{err:?}"));
+        let lazy = lazy_count(&globals);
+        // Most of them: a start calls few.
+        assert!(lazy > 800, "only {lazy} lazy bodies");
+        let warnings = globals.store.compile_warnings.len();
+        let compiled =
+            super::compile_all_lazy(&mut globals).unwrap_or_else(|err| panic!("{err:?}"));
+        assert!(compiled >= lazy);
+        assert_eq!(lazy_count(&globals), 0);
+        // A warning of such a body would be reported at some later
+        // compile's flush: there is none to report.
+        assert_eq!(globals.store.compile_warnings.len(), warnings);
+        // And the interpreter runs on them.
+        let res = globals
+            .run(
+                "[[3, 1, 2].each_slice(2).to_a, (1..4).each_cons(2).map(&:sum), 5.clamp(1, 3)]",
+                std::path::Path::new("."),
+            )
+            .unwrap_or_else(|err| panic!("{err:?}"));
+        assert_eq!(res.inspect(&globals.store), "[[[3, 1], [2]], [3, 5, 7], 3]");
+    }
+
+    #[test]
+    fn jit_starts_again_for_a_lazy_callee() {
+        // The JIT resolves a call to a method nothing has called: after
+        // the `include`, the compiled `lz_f` fails its class-version
+        // guard and is compiled again on the spot, and its call site now
+        // resolves to `Comparable#between?`, a header. The front end is
+        // told "unresolved", the body is compiled, and the front end
+        // runs again (`Codegen::compile`).
+        let mut globals = Globals::new_test();
+        let restarts = || crate::codegen::CODEGEN.with(|c| c.borrow().lazy_restarts);
+        assert_eq!(restarts(), 0);
+        let res = globals
+            .run(
+                r#"
+                class LzBase; def between?(a, b) = [a, b]; end
+                class LzFoo < LzBase; def <=>(o) = 0; end
+                def lz_f(x) = x.between?(1, 2)
+                o = LzFoo.new
+                r = 40.times.map { lz_f(o) }.uniq
+                class LzFoo; include Comparable; end
+                r + 40.times.map { lz_f(o) }.uniq
+                "#,
+                std::path::Path::new("."),
+            )
+            .unwrap_or_else(|err| panic!("{err:?}"));
+        assert_eq!(res.inspect(&globals.store), "[[1, 2], true]");
+        assert_eq!(restarts(), 1);
+    }
+
+    #[test]
+    fn a_body_that_does_not_compile_raises_at_its_call() {
+        // With every `def` lazy (`LazyScope::All`), a body bytecodegen
+        // rejects is found by the method's first call: that call raises
+        // — through the entry stub's error exit when it is not a call
+        // site's — the method stays what it was, and so does everything
+        // around it.
+        let mut globals = Globals::new_test();
+        globals.store.lazy_scope = LazyScope::All;
+        let res = globals
+            .run(
+                r#"
+                def lz_ok(a, b = 2) = [a, b]
+                def lz_bad(x) = [x, /\p{NoSuchProperty}/]
+                try = ->(&b) { begin; b.call; rescue SyntaxError, RegexpError => e; e.class; end }
+                r = [try.() { lz_bad(1) }, try.() { send(:lz_bad, 1) }, try.() { method(:lz_bad).call(1) },
+                     try.() { [1].each { |x| lz_bad(x) } }]
+                [r.uniq.size, r[0].nil?, lz_ok(1), method(:lz_bad).arity, try.() { lz_bad(1) } == r[0]]
+                "#,
+                std::path::Path::new("."),
+            )
+            .unwrap_or_else(|err| panic!("{err:?}"));
+        assert_eq!(res.inspect(&globals.store), "[1, false, [1, 2], 1, true]");
+    }
+
+    #[test]
+    fn eager_compile_switch() {
+        // `MONORUBY_LAZY_COMPILE=off` (read when the store is made):
+        // every body is compiled where its `def` is.
+        let mut globals = Globals::new_test();
+        globals.store.lazy_scope = LazyScope::Off;
+        globals
+            .run("Enumerator::Lazy", std::path::Path::new("."))
+            .unwrap_or_else(|err| panic!("{err:?}"));
+        assert_eq!(lazy_count(&globals), 0);
+    }
 
     #[test]
     fn optional_param_self_reference() {

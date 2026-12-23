@@ -143,18 +143,7 @@ impl Executor {
     /// Allocate `md` as the current scope's `$~`, with the Regexp
     /// `origin` names attached, or marked as a substring search's.
     pub(super) fn store_match(&mut self, md: MatchDataInner, origin: MatchOrigin) {
-        let md = match origin {
-            MatchOrigin::Regexp(regex_val) => match regex_val.is_regex() {
-                Some(regex) => md.with_regex(regex),
-                None => md,
-            },
-            MatchOrigin::Substring => md.as_substring_match(),
-        };
-        // The allocation can collect, and nothing else may be holding
-        // the Regexp.
-        self.sp_match_regex = Some(origin);
-        let md_val = RValue::new_match_data_from_inner(md).pack();
-        self.sp_match_regex = None;
+        let md_val = self.new_match(md, origin);
         self.set_backref(md_val);
     }
 
@@ -361,7 +350,54 @@ impl Executor {
 
     /// `$~` reader — returns the MatchData `Value` from the current
     /// LEP, or `nil` if no match has been recorded in this scope.
+    ///
+    /// This is where `$~` leaves the interpreter as an object (`$~`,
+    /// `Regexp.last_match`, the C API's `rb_backref_get`), so a
+    /// MatchData a `gsub` walk was going to reuse for its next match is
+    /// taken from the walk here (CRuby's `rb_match_busy`).
     pub(crate) fn get_last_matchdata(&self) -> Value {
-        self.current_match_data().unwrap_or_else(Value::nil)
+        match self.current_match_data() {
+            Some(mut md) => {
+                md.as_match_data_mut().set_walk_owned(false);
+                md
+            }
+            None => Value::nil(),
+        }
+    }
+
+    /// The container `$~` is written to from the frame that is running
+    /// (see [`set_backref`](Self::set_backref)), made if the frame has
+    /// none yet, for a walk that saves one match after another from the
+    /// same native frame: the container is the frame's for good, so
+    /// [`set_backref_in`](Self::set_backref_in) on it is `set_backref`
+    /// without the walk up the frames. `None` outside Ruby execution.
+    pub(crate) fn backref_container(&mut self) -> Option<Value> {
+        self.svar_container_create()
+    }
+
+    /// Write `$~` into `container`, which
+    /// [`backref_container`](Self::backref_container) answered.
+    #[inline]
+    pub(crate) fn set_backref_in(container: Value, val: Value) {
+        container.as_array()[SVAR_BACKREF] = val;
+    }
+
+    /// Allocate `md` as a MatchData with the Regexp `origin` names
+    /// attached, or marked as a substring search's, without making it
+    /// `$~`.
+    pub(crate) fn new_match(&mut self, md: MatchDataInner, origin: MatchOrigin) -> Value {
+        let md = match origin {
+            MatchOrigin::Regexp(regex_val) => match regex_val.is_regex() {
+                Some(regex) => md.with_regex(regex),
+                None => md,
+            },
+            MatchOrigin::Substring => md.as_substring_match(),
+        };
+        // The allocation can collect, and nothing else may be holding
+        // the Regexp.
+        self.sp_match_regex = Some(origin);
+        let md_val = RValue::new_match_data_from_inner(md).pack();
+        self.sp_match_regex = None;
+        md_val
     }
 }

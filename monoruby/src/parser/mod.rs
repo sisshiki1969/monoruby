@@ -284,6 +284,16 @@ pub(crate) fn lower_deferred_def(
     prism_backend::lower_deferred_def(deferred)
 }
 
+/// Lower the parameters of a `def` the parse deferred, over an empty
+/// body (a method compiled on its first call).
+pub(crate) fn lower_deferred_def_params(
+    deferred: &crate::ast::DeferredDef,
+) -> Result<crate::ast::BlockInfo, MonorubyErr> {
+    #[cfg(feature = "prof")]
+    let _phase = crate::prof::phase(crate::prof::Phase::Parse);
+    prism_backend::lower_deferred_def_params(deferred)
+}
+
 /// `eval` / `instance_eval` / `class_eval`. The Prism backend receives
 /// the surrounding scopes via the vendored ruby-prism's
 /// `parse_with_options` (see `vendor/ruby-prism/src/lib.rs`).

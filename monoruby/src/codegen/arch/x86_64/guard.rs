@@ -1,4 +1,5 @@
 use super::*;
+use crate::codegen::jitgen::lir::ImmediateIsA;
 
 impl Codegen {
     /// Compare the global class version against this unit's snapshot.
@@ -236,65 +237,129 @@ impl Codegen {
     }
 
     ///
-    /// `rax <- Value::bool(R(reg).is_a?(class))` — see `AsmInst::KindOfConst`.
+    /// `R(reg).is_a?(class)` — see `AsmInst::KindOfConst`.
     ///
-    /// The value's class id goes to eax (an immediate's by tag test, a heap
-    /// value's from `RValue.class`); a hit on *class* answers at once,
-    /// otherwise the class object (from the `GLOBALS_CLASS_OBJECTS` mirror)
-    /// is walked up the superclass chain — included modules sit in it as
-    /// iclasses — until *class* or the root. Clobbers rax and rcx.
+    /// Everything up to *exit* leaves the answer in ZF (set: it is one),
+    /// and each path is laid out so that the flags it arrives with are the
+    /// answer where it can: an immediate that no immediate class answers
+    /// `true` for leaves on the `jnz` of its own tag test, a display too
+    /// short on the `jb` of the length compare, the root of the chain on
+    /// the `jb` of `cmp rcx, 1`. The others go through the two stubs.
+    /// Without *flags* the answer is then made a bool in rax.
     ///
-    pub(super) fn kind_of_const(&mut self, reg: GP, class: ClassId) {
+    pub(super) fn kind_of_const(
+        &mut self,
+        reg: GP,
+        class: ClassId,
+        imm: ImmediateIsA,
+        depth: Option<u32>,
+        flags: bool,
+    ) {
         assert!(!matches!(reg, GP::Rax | GP::Rcx));
         let heap = self.jit.label();
-        let have = self.jit.label();
-        let walk = self.jit.label();
         let hit = self.jit.label();
         let miss = self.jit.label();
         let exit = self.jit.label();
         let class_id = class.u32();
+        if imm.uniform_from(0) == Some(false) {
+            monoasm!( &mut self.jit,
+                testq R(reg as _), 0b111;
+                jnz  exit;
+            );
+        } else {
+            monoasm!( &mut self.jit,
+                testq R(reg as _), 0b111;
+                jz   heap;
+            );
+            // The tags in the order of `ImmediateIsA::CLASSES`, as far as
+            // the answers still differ.
+            for i in 0..ImmediateIsA::CLASSES.len() {
+                if let Some(answer) = imm.uniform_from(i) {
+                    let dest = if answer { &hit } else { &miss };
+                    monoasm!( &mut self.jit, jmp dest; );
+                    break;
+                }
+                let dest = if imm.get(i) { &hit } else { &miss };
+                match i {
+                    0 => monoasm!( &mut self.jit,
+                        testq R(reg as _), 0b001;
+                        jnz  dest;
+                    ),
+                    1 => monoasm!( &mut self.jit,
+                        testq R(reg as _), 0b010;
+                        jnz  dest;
+                    ),
+                    2 => monoasm!( &mut self.jit,
+                        cmpb R(reg as _), (TAG_SYMBOL);
+                        jeq  dest;
+                    ),
+                    3 => monoasm!( &mut self.jit,
+                        cmpq R(reg as _), (NIL_VALUE);
+                        jeq  dest;
+                    ),
+                    4 => monoasm!( &mut self.jit,
+                        cmpq R(reg as _), (TRUE_VALUE);
+                        jeq  dest;
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+            // r12 is `&Globals`: never zero.
+            monoasm!( &mut self.jit,
+            hit:
+                cmpq r12, r12;
+                jmp  exit;
+            miss:
+                testq r12, r12;
+                jmp  exit;
+            );
+        }
         monoasm!( &mut self.jit,
-            testq R(reg as _), 0b111;
-            jz   heap;
-            movl rax, (INTEGER_CLASS.u32());
-            testq R(reg as _), 0b001;
-            jnz  have;
-            movl rax, (FLOAT_CLASS.u32());
-            testq R(reg as _), 0b010;
-            jnz  have;
-            movl rax, (SYMBOL_CLASS.u32());
-            cmpb R(reg as _), (TAG_SYMBOL);
-            jeq  have;
-            movl rax, (NIL_CLASS.u32());
-            cmpq R(reg as _), (NIL_VALUE);
-            jeq  have;
-            movl rax, (TRUE_CLASS.u32());
-            cmpq R(reg as _), (TRUE_VALUE);
-            jeq  have;
-            movl rax, (FALSE_CLASS.u32());
-            jmp  have;
         heap:
             movl rax, [R(reg as _) + (RVALUE_OFFSET_CLASS)];
-        have:
-            cmpl rax, (class_id);
-            jeq  hit;
-            movq rcx, [r12 + (GLOBALS_CLASS_OBJECTS)];
-            movq rcx, [rcx + rax * 8];
-        walk:
-            testq rcx, rcx;
-            jz   miss;
-            movq rcx, [rcx + (MODULE_OFFSET_SUPERCLASS)];
-            testq rcx, rcx;
-            jz   miss;
-            cmpl [rcx + (MODULE_OFFSET_CLASS_ID)], (class_id);
-            jne  walk;
-        hit:
-            movq rax, (TRUE_VALUE);
-            jmp  exit;
-        miss:
-            movq rax, (FALSE_VALUE);
+        );
+        match depth {
+            Some(depth) => {
+                let len = depth as i32 + 1;
+                let at = (CLASS_DISPLAY_IDS + 4 * depth as usize) as i32;
+                monoasm!( &mut self.jit,
+                    movq rcx, [r12 + (GLOBALS_CLASS_DISPLAYS)];
+                    movq rcx, [rcx + rax * 8];
+                    cmpl [rcx], (len);
+                    jb   exit;
+                    cmpl [rcx + (at)], (class_id);
+                );
+            }
+            None => {
+                let walk = self.jit.label();
+                monoasm!( &mut self.jit,
+                    cmpl rax, (class_id);
+                    jeq  exit;
+                    movq rcx, [r12 + (GLOBALS_CLASS_OBJECTS)];
+                    movq rcx, [rcx + rax * 8];
+                walk:
+                    cmpq rcx, 1;
+                    jb   exit;
+                    movq rcx, [rcx + (MODULE_OFFSET_SUPERCLASS)];
+                    cmpq rcx, 1;
+                    jb   exit;
+                    cmpl [rcx + (MODULE_OFFSET_CLASS_ID)], (class_id);
+                    jne  walk;
+                );
+            }
+        }
+        monoasm!( &mut self.jit,
         exit:
         );
+        if !flags {
+            let done = self.jit.label();
+            monoasm!( &mut self.jit,
+                movq rax, (FALSE_VALUE);
+                jne  done;
+                movq rax, (TRUE_VALUE);
+            done:
+            );
+        }
     }
 
     ///
@@ -477,6 +542,44 @@ impl Codegen {
             skip:
             );
         }
+    }
+
+    ///
+    /// Unbox a Float or a fixnum Value as f64.
+    ///
+    /// As [`Self::float_to_f64`], but a fixnum is converted instead of
+    /// leaving. Anything else goes to *deopt*.
+    ///
+    /// ### in
+    ///
+    /// - R(*reg*): Value
+    ///
+    /// ### out
+    ///
+    /// - xmm(*dst*)
+    ///
+    /// ### destroy
+    ///
+    /// - rax, rdi
+    ///
+    pub(super) fn numeric_to_f64(&mut self, reg: GP, dst: u64, deopt: &DestLabel) {
+        let integer = self.jit.label();
+        let exit = self.jit.label();
+        monoasm!( &mut self.jit,
+            testq R(reg as _), 0b001;
+            jnz integer;
+        );
+        self.float_val_to_f64(reg, dst, deopt);
+        monoasm!( &mut self.jit,
+            jmp exit;
+        integer:
+            movq rax, R(reg as _);
+            sarq rax, 1;
+            // The zero idiom breaks the dependency on `dst`'s old value.
+            vxorps xmm(dst), xmm(dst), xmm(dst);
+            vcvtsi2sdq xmm(dst), xmm(dst), rax;
+        exit:
+        );
     }
 
     /*///

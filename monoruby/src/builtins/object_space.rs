@@ -190,7 +190,13 @@ fn live_objects(
             if rv.ty() == ObjTy::FRAME {
                 return;
             }
-            let v = Value::from_rvalue_ref(rv);
+            let mut v = Value::from_rvalue_ref(rv);
+            // A MatchData that a `gsub` walk would write its next match
+            // into is handed out here like any other object: it stops
+            // being the walk's.
+            if rv.ty() == ObjTy::MATCHDATA {
+                v.as_match_data_mut().set_walk_owned(false);
+            }
             if let Some(module) = v.is_class_or_module() {
                 // An iclass is the proxy a module becomes when it is
                 // included; it is not a Ruby object and CRuby skips it.

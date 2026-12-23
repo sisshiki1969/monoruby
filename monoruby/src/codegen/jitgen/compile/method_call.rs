@@ -192,7 +192,15 @@ impl<'a> JitContext<'a> {
                         // enforced visibility when it warmed the cache (a
                         // private non-func-call call never caches successfully),
                         // so no compile-time visibility gate is needed here.
-                        (cache.recv_class, cache.func_id, Visibility::Public)
+                        //
+                        // The cache's target has run, or its call raised
+                        // before the method was entered: its body is
+                        // compiled either way (`runtime::find_method`).
+                        // `ready` is here for the day that stops holding.
+                        let Some(func_id) = self.ready(cache.func_id) else {
+                            return Ok(CompileResult::Recompile(RecompileReason::NotCached));
+                        };
+                        (cache.recv_class, func_id, Visibility::Public)
                     }
                 }
                 // The VM resolved this call to `method_missing` and the cached
@@ -1212,6 +1220,30 @@ impl<'a> JitContext<'a> {
                 .unwrap_or((func_id, visibility)),
             _ => (func_id, visibility),
         };
+        self.compile_method_call_as(
+            state, ir, recv_class, arg_class, func_id, visibility, callid, recv_miss, None,
+        )
+    }
+
+    ///
+    /// [`Self::compile_method_call`], with the name *func_id* was resolved
+    /// under when that is not the call site's own: the native a Ruby-defined
+    /// builtin hands this call on to (`forward_target`). Such a native is
+    /// private and is reached here on the builtin's behalf, so the
+    /// visibility gate does not apply to it.
+    ///
+    fn compile_method_call_as(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        recv_class: CachedClass,
+        arg_class: Option<CachedClass>,
+        func_id: FuncId,
+        visibility: Visibility,
+        callid: CallSiteId,
+        recv_miss: RecvMissMode,
+        resolved_as: Option<IdentId>,
+    ) -> JitResult<CompileResult> {
         // CRuby method visibility. This is the single dispatch choke point for
         // operators (`#[]`, `#[]=`, arithmetic / comparison / unary) and for
         // ordinary calls whose receiver class is known at compile time, so the
@@ -1219,18 +1251,50 @@ impl<'a> JitContext<'a> {
         // method reached without a func-call receiver deopts to the VM, which
         // raises `NoMethodError` (a plain `obj[i]` / `obj + x` while an
         // explicit-`self` `self[i]` / `self + x` compiles inline).
-        if self.jit_visibility_blocks(callid, visibility, func_id) {
+        if resolved_as.is_none() && self.jit_visibility_blocks(callid, visibility, func_id) {
             return Ok(CompileResult::Deopt);
         }
         let callsite = &self.store[callid];
+        let site_name = resolved_as.or(callsite.name);
         self.deps.inline_method_cache.push(InlineCacheEntry {
             recv_class,
-            name: callsite.name,
+            name: site_name,
             refinements: self.refinements(),
             func_id: Some(func_id),
-            super_of: self.super_of(callsite.name),
+            super_of: self.super_of(site_name),
             visibility: Some(visibility),
         });
+
+        // A builtin written in Ruby whose body, entered from this call
+        // site, only hands the call on to its native half (`Array#sum`
+        // without a block is `__sum(init)`): compile the call of the native.
+        // The frame the builtin would run in is all it adds — 40 to 100
+        // instructions, since a native that calls back or raises cannot be
+        // called from a frameless body (issue #2618).
+        //
+        // The entry just pushed records that this site resolved its own
+        // name to the builtin, `forward_target` records what the walk
+        // assumed about `block_given?`, and the nested call pushes the
+        // native under the name the builtin calls it by: redefining any of
+        // the three moves the class version and fails the repair. A deopt
+        // re-executes the call instruction in the interpreter, which runs
+        // the builtin's Ruby body as written.
+        if resolved_as.is_none()
+            && let Some((name, target, visibility)) =
+                self.forward_target(recv_class, func_id, callid)
+        {
+            return self.compile_method_call_as(
+                state,
+                ir,
+                recv_class,
+                arg_class,
+                target,
+                visibility,
+                callid,
+                recv_miss,
+                Some(name),
+            );
+        }
 
         // `recv.send(:foo, ...)` with a literal method name: resolve the
         // name here and compile the direct call, instead of the runtime
@@ -1502,6 +1566,9 @@ impl<'a> JitContext<'a> {
         }
         if !same_target_set_guarded && state.class(recv) != Some(recv_class.id()) {
             if recv_miss != RecvMissMode::PartB
+                // The set is of classes that agree on the site's own name;
+                // a forwarded native was resolved for `recv_class` alone.
+                && resolved_as.is_none()
                 && let Some(classes) = self.pmc_same_target_classes(callid, recv_class, func_id)
             {
                 // The site is polymorphic, but every receiver class the VM
@@ -2466,10 +2533,23 @@ impl<'a> JitContext<'a> {
             outer,
         } = block.add(1);
         let simple = self.store.is_simple_call(callee_fid, callid);
+        let handover = {
+            let cs = &self.store[callid];
+            (simple
+                && self.caller_slots_ok_yield(callee_fid)
+                && (cs.args..cs.args + cs.pos_num).all(|s| state.virtual_at(s).is_none()))
+            .then_some(SlotBase::SavedFp)
+        };
         let args_info = if simple {
-            let (modes, ranges) =
-                LinkMode::from_caller_yield(&self.store, callee_fid, callid, state, self_class);
-            JitArgumentInfo::new(modes, vec![], ranges)
+            let (modes, virtuals, ranges) = LinkMode::from_caller_yield(
+                &self.store,
+                callee_fid,
+                callid,
+                state,
+                self_class,
+                handover,
+            );
+            JitArgumentInfo::new(modes, virtuals, ranges)
         } else {
             JitArgumentInfo::default()
         };
@@ -2548,7 +2628,7 @@ impl<'a> JitContext<'a> {
             callid,
             callee_fid,
             Some(imm_scalar),
-            false,
+            handover.is_some(),
             false,
             &arg_hints,
             &[],
@@ -3015,7 +3095,8 @@ impl<'a> JitContext<'a> {
                 RefinementSetId::EMPTY,
                 self.class_version(),
             )
-            .and_then(|e| e.func_id());
+            .and_then(|e| e.func_id())
+            .and_then(|fid| self.ready(fid));
         let Some(init_fid) = init_fid else {
             return false;
         };
@@ -4583,12 +4664,63 @@ impl AbstractState {
     }
 
     pub(super) fn compile_yield(&mut self, ir: &mut AsmIr, store: &Store, callid: CallSiteId) {
+        self.compile_yield_to(ir, store, callid, None)
+    }
+
+    ///
+    /// `recv.call(..)` on a Proc as the generic `yield` to it
+    /// (`builtins::proc::proc_call_inline`).
+    ///
+    /// A `Symbol#to_proc` Proc is not yielded to from here: the method it
+    /// names would be entered from this frame, with no `Proc#call` frame
+    /// for `__callee__` and its relatives to read the Symbol off. The
+    /// guard in front deopts on one, and a site that keeps meeting them
+    /// is stamped and takes the ordinary call from its recompile on
+    /// (`JitContext::pure_helper_miss`, as for a helper that declines).
+    ///
+    pub(crate) fn compile_proc_call(
+        &mut self,
+        ir: &mut AsmIr,
+        ctx: &JitContext,
+        store: &Store,
+        callid: CallSiteId,
+    ) {
+        self.compile_yield_to(ir, store, callid, Some(ctx))
+    }
+
+    ///
+    /// The generic `yield` at the call site *callid*: to the frame's
+    /// block, or, with *proc_call* ([`Self::compile_proc_call`]), to the
+    /// Proc that is the site's receiver.
+    ///
+    fn compile_yield_to(
+        &mut self,
+        ir: &mut AsmIr,
+        store: &Store,
+        callid: CallSiteId,
+        proc_call: Option<&JitContext>,
+    ) {
         let callinfo = &store[callid];
         let dst = callinfo.dst;
         self.write_back_recv_and_callargs(ir, &callinfo);
         let using_fpr = self.get_using_fpr(ir);
         let error = ir.new_error(self);
         let evict = ir.new_evict();
+        let proc = proc_call.map(|ctx| {
+            // Before the continuation frame is laid out: the exit resumes
+            // the interpreter at this call.
+            let recv = callinfo.recv;
+            let miss = ctx.pure_helper_miss(self, ir);
+            ir.inline(move |r#gen, _, labels, _| {
+                let miss = r#gen.deopt_label(
+                    labels,
+                    miss,
+                    crate::jitgen::deopt_log::DeoptCause::Value(GP::Rdi),
+                );
+                r#gen.guard_block_proc(recv, &miss);
+            });
+            recv
+        });
         // Stack check only: the block body polls at its entry
         // (`InitMethod` / `vm_init`) on every yield.
         self.check_stack(ir);
@@ -4613,6 +4745,7 @@ impl AbstractState {
         ir.push(AsmInst::Yield {
             callid,
             simple,
+            proc,
             error,
             evict,
         });

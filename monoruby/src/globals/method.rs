@@ -53,6 +53,7 @@ pub(crate) struct BuiltinDef<'a> {
     kind: BuiltinKind,
     inline: Option<inline::InlineFuncInfo>,
     any_receiver: bool,
+    serves: Option<&'a str>,
 }
 
 ///
@@ -75,6 +76,7 @@ pub(crate) fn builtin(name: &str, address: BuiltinFn, arity: usize) -> BuiltinDe
         kind: BuiltinKind::Plain,
         inline: None,
         any_receiver: false,
+        serves: None,
     }
 }
 
@@ -172,6 +174,14 @@ impl<'a> BuiltinDef<'a> {
     }
 
     /// A basic operation (see [`BuiltinKind::BasicOp`]).
+    /// The native half of the method *method* that `builtins/*.rb` defines
+    /// on the same class, which calls it with its own arguments for the
+    /// calls it does not handle in Ruby (`Store::native_serves`).
+    pub(crate) fn serves(mut self, method: &'a str) -> Self {
+        self.serves = Some(method);
+        self
+    }
+
     pub(crate) fn basic_op(mut self) -> Self {
         self.kind = BuiltinKind::BasicOp;
         self
@@ -258,6 +268,7 @@ impl Globals {
             kind,
             inline,
             any_receiver,
+            serves,
         } = def;
         let func_id = match kind {
             BuiltinKind::Plain | BuiltinKind::Variadic => self
@@ -321,6 +332,10 @@ impl Globals {
             if any_receiver {
                 self.store.inline_info.set_any_receiver(func_id, address);
             }
+        }
+        if let Some(method) = serves {
+            self.store
+                .set_native_serves(func_id, IdentId::get_id(method));
         }
         func_id
     }

@@ -14,7 +14,7 @@ module Kernel
   end
 
   def then
-    return to_enum(:then) { 1 } unless block_given?
+    return __sized_enum(:then, 1) unless block_given?
     yield self
   end
   alias yield_self then

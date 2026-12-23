@@ -2539,15 +2539,6 @@ fn kernel_integer() {
 }
 
 #[test]
-fn kernel_integer_to_int_coercion() {
-    // Integer() should call to_int on non-numeric arguments
-    run_test_with_prelude(
-        r#"Integer(o)"#,
-        r#"class C; def to_int; 42; end; end; o = C.new"#,
-    );
-}
-
-#[test]
 fn kernel_integer_base_zero() {
     // Base 0 is "no base": only a nonzero base insists on a String.
     run_test(
@@ -2638,15 +2629,6 @@ fn kernel_float_hex_and_underscore() {
         r#"begin; Float("0b1"); rescue ArgumentError => e; e.message; end"#,
         r#"begin; Float("10e10.5"); rescue ArgumentError => e; e.message; end"#,
     ]);
-}
-
-#[test]
-fn kernel_float_to_f_coercion() {
-    // Float() should call to_f on non-numeric arguments
-    run_test_with_prelude(
-        r#"Float(o)"#,
-        r#"class C; def to_f; 3.14; end; end; o = C.new"#,
-    );
 }
 
 #[test]

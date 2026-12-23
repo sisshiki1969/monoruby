@@ -275,6 +275,25 @@ impl<'pr> Lowerer<'pr> {
     /// [`super::lower_deferred_def`].
     ///
     pub(in crate::parser::prism_backend) fn lower_def_body(&mut self, node: &DefNode<'pr>) -> Result<BlockInfo, MonorubyErr> {
+        self.lower_def_inner(node, true)
+    }
+
+    /// [`Self::lower_def_body`] without the body: the parameters only,
+    /// over an empty body. What a method compiled on its first call
+    /// (`ISeqInfo::lazy`) needs when it is defined — its arity, its
+    /// `parameters` and the slots the caller binds the arguments to.
+    pub(in crate::parser::prism_backend) fn lower_def_params(
+        &mut self,
+        node: &DefNode<'pr>,
+    ) -> Result<BlockInfo, MonorubyErr> {
+        self.lower_def_inner(node, false)
+    }
+
+    fn lower_def_inner(
+        &mut self,
+        node: &DefNode<'pr>,
+        with_body: bool,
+    ) -> Result<BlockInfo, MonorubyErr> {
         let loc = location_to_loc(&node.location());
         let saved = self.enter_prism_scope();
         let home_depth = self.flip_flop_homes.len();
@@ -300,7 +319,14 @@ impl<'pr> Lowerer<'pr> {
                 // and miss the `ConstReturn(false)` annotation; without
                 // it the JIT can't fold trivial helpers like the default
                 // `Object#respond_to_missing?`.
-                let body_inner = this.lower_compact_body(node.body(), loc)?;
+                let body_inner = if with_body {
+                    this.lower_compact_body(node.body(), loc)?
+                } else {
+                    Node {
+                        kind: NodeKind::CompStmt(vec![]),
+                        loc,
+                    }
+                };
                 let body_inner = this.pop_flip_flop_home(body_inner, loc);
                 let body = Node {
                     kind: NodeKind::Begin {

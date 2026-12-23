@@ -74,6 +74,58 @@ impl ISeqId {
 }
 
 ///
+/// What is kept of a `def` whose body is compiled on the first call of the
+/// method rather than when the definition is compiled: prism's own node
+/// (which keeps the file's parse alive) and the encoding its identifiers
+/// are read in.
+///
+/// Only the methods of monoruby's Ruby-written core (`builtins/*.rb`) are
+/// compiled this way (`BytecodeGen::lazy_def`): a start reads ~930 of
+/// them and enters ~60 (#2620). The method is defined at once from its
+/// parameters alone (`Store::new_lazy_method`); calling it enters the
+/// shared stub `Codegen::lazy_entry`, which has the body compiled
+/// (`bytecodegen::compile_lazy`) and goes on into it. See
+/// `doc/lazy_compile.md`.
+///
+pub(crate) struct LazyBody {
+    pub(crate) deferred: crate::ast::DeferredDef,
+    pub(crate) src_enc: crate::value::Encoding,
+}
+
+///
+/// Which `def`s are compiled on their method's first call
+/// (`BytecodeGen::lazy_def`). `MONORUBY_LAZY_COMPILE` chooses: `0` /
+/// `off` for none, `all` for every file's.
+///
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LazyScope {
+    /// None: every body is compiled where its `def` is.
+    Off,
+    /// The methods of monoruby's Ruby-written core, `builtins/*.rb`.
+    Builtins,
+    /// Every method. Not a mode to run programs in — a body's compile
+    /// errors and warnings come at its first call instead of at the load
+    /// — but the way to put the machinery under all the code there is:
+    /// run the test suite with it after changing the machinery.
+    All,
+}
+
+impl LazyScope {
+    /// Off under the `perf` feature, whose symbol map is written from
+    /// each method's own wrapper when the method is defined.
+    pub(crate) fn from_env() -> Self {
+        if cfg!(feature = "perf") {
+            return Self::Off;
+        }
+        match std::env::var("MONORUBY_LAZY_COMPILE").as_deref() {
+            Ok("0") | Ok("off") => Self::Off,
+            Ok("all") => Self::All,
+            _ => Self::Builtins,
+        }
+    }
+}
+
+///
 /// Hint for ISeq optimization.
 /// When an ISeq is detected as a trivial method during bytecode compilation,
 /// the interpreter and JIT can skip method frame creation.
@@ -377,6 +429,13 @@ pub struct ISeqInfo {
     ///
     pub(crate) forwarding_no_escape: bool,
     ///
+    /// As [`Self::forwarding_no_escape`] with `yield` allowed: no `super`,
+    /// no block or lambda literal. The gate for handing a block its
+    /// `*rest` as an elided object at a specialized `yield`
+    /// (`JitContext::caller_slots_ok_yield`).
+    ///
+    pub(crate) rest_no_capture: bool,
+    ///
     /// `true` for a method of the core's own Ruby code whose blocks
     /// stand in for the block it was given (`Module#__given_block_arity`):
     /// a Proc made of one reports that block's arity, as the C function
@@ -393,6 +452,13 @@ pub struct ISeqInfo {
     /// call, so it must be a single load.
     ///
     pub(crate) lazy_forwarding_rest: Option<SlotId>,
+    ///
+    /// The body of a method that is compiled on its first call
+    /// ([`LazyBody`]). While this is `Some` the iseq is a *header*: its
+    /// name, location, parameters and lexical flags are final, and it has
+    /// no bytecode, no locals beyond the parameters and no hint.
+    ///
+    pub(crate) lazy: Option<std::rc::Rc<LazyBody>>,
     ///
     /// `Some(receiver.class)` for an `instance_eval("...")` body.
     /// CRuby resolves unqualified constants there in a blended order:
@@ -518,8 +584,10 @@ impl ISeqInfo {
             module_classdef: false,
             in_singleton_lexical: false,
             forwarding_no_escape: false,
+            rest_no_capture: false,
             given_block_arity: false,
             lazy_forwarding_rest: None,
+            lazy: None,
             instance_eval_class: None,
         }
     }
@@ -558,6 +626,11 @@ impl ISeqInfo {
 
     pub(crate) fn mother(&self) -> (ISeqId, usize) {
         self.mother
+    }
+
+    /// Whether the body is still to be compiled — see [`LazyBody`].
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.lazy.is_some()
     }
 
     ///
@@ -1046,6 +1119,7 @@ impl Store {
                 Some(
                     Opcode::BlockArgProxy
                     | Opcode::BlockArg
+                    | Opcode::BlockParamRecv
                     | Opcode::SuperSimple
                     | Opcode::Super
                     | Opcode::YieldSimple

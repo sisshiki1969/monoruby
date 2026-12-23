@@ -168,7 +168,15 @@ pub(crate) fn register(v: Value) {
 /// mark bit set by now, and no cell has been reclaimed yet, so reading
 /// a pair's mark bit is both meaningful and safe.
 ///
-pub(crate) fn clear_dead(alloc: &mut crate::alloc::Allocator<RValue>) {
+/// With `prune` unset, the maps that were not reached are cleared too
+/// and stay registered: the caller is about to keep some dead objects
+/// for their finalizers (`FinalizerTable::resurrect`), and one of these
+/// maps may be among what they refer to. It calls again with `prune` set
+/// once that is decided; the pairs were judged on the marks of the first
+/// call, so a weak reference to an object that died is broken before its
+/// finalizer runs, as in CRuby.
+///
+pub(crate) fn clear_dead(alloc: &mut crate::alloc::Allocator<RValue>, prune: bool) {
     WEAKMAPS.with(|maps| {
         let mut maps = maps.borrow_mut();
         maps.retain(|&p| {
@@ -176,7 +184,7 @@ pub(crate) fn clear_dead(alloc: &mut crate::alloc::Allocator<RValue>) {
             // yet, and a map is dropped from this list in the same cycle
             // it is found dead — so `p` still points at a live cell.
             let rv = unsafe { &mut *p };
-            if !alloc.is_marked_ref(rv) {
+            if prune && !alloc.is_marked_ref(rv) {
                 return false;
             }
             rv.as_weakmap_mut().clear_dead(alloc);

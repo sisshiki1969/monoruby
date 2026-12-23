@@ -33,6 +33,8 @@ assignment can never be mistaken for the empty state.
 |---|---|---|
 | assignment (`block = v`, from this frame or a nested block) | a plain local store | the slot is no longer 0 |
 | read as a value (`block`, `block.call`) | `BlockArg(dst, outer, slot)` | the slot's value if non-zero; else the handler materialized into a `Proc` (`Executor::block_param_proc`), **cached back into `LFP_BLOCK`** so every read answers the same object (`b.equal?(b)`) |
+| truth test (`if block`, `unless block`, `block ? a : b`, `while block`, an operand of `&&` / `\|\|` in a condition) | `BlockParamTruth(dst, outer, slot)` | the slot's value if non-zero; else `true` / `nil` by whether the frame has a block. **No Proc** |
+| `block.call(args)` (also `block&.call`, `block.()`) | `BlockParamYields` + `BlockParamRecv` + a `yield` and a call (below) | a block literal or a `&:sym` is yielded to. **No Proc** |
 | `&block` forwarding | `BlockArgProxy(dst, outer, slot)` | the slot's value if non-zero; else the handler, a proxy re-encoded with the extra frame depth: +1 for `outer == 0`, and for a nested block the live control frames between it and the method, counted at run time (`Executor::forward_block_param`), so forwarding never materializes a Proc or promotes a frame (it falls back to the Proc only when the depth overflows a proxy) |
 | `yield` / `block_given?` | unchanged | the frame's block handler, never the local (CRuby: `yield` after `b = proc {}` still calls the original block) |
 | `binding.local_variable_get(:block)` | `Binding#local_variable_get` | an empty slot answers `block_param_proc` |
@@ -43,6 +45,65 @@ parameter (no slot, no check). Bytecodegen never emits a plain slot read for
 the parameter's name (`refer_local` / `refer_dynamic_local_read` answer
 `None` for it), so the empty slot is never observed by Ruby code. The GC
 already skips empty slots (a not-given optional argument is one too).
+
+## Without the Proc: the truth test and `block.call`
+
+Making the Proc is not just an allocation: it moves the **caller's** frame
+to the heap, and a heap frame cannot run compiled code (the JIT addresses
+locals off `rbp`). After `def each(&block); return to_enum unless block; …`
+the caller's remaining loops ran interpreted, 213 instructions per iteration
+against 17 (#2615). The two commonest uses of the parameter need no Proc, as
+in CRuby (`getblockparamproxy`).
+
+**The truth test.** Where the parameter is the whole of a condition
+(`gen_opt_condbr`), `BlockParamTruth` answers the assigned value, or `true` /
+`nil` for an empty slot. `!block`, `block.nil?` and `block || x` as a value
+still read it with `BlockArg`.
+
+**`block.call(args)`.** A call of `call` on the parameter of the method the
+code is in (also from a nested block), with no block argument of its own, is
+compiled as both a `yield` and a call, chosen at run time:
+
+```
+  %c = block_param_yields            ; can this be a yield?
+  %r = block_param_recv              ; the receiver, if it cannot
+  <arguments>
+  condnotbr %c, call
+  %dst = yield <arguments>
+  br merge
+call:
+  %dst = %r.call(<arguments>)
+merge:
+```
+
+`BlockParamYields` is `true` when the slot is empty, the handler is a block
+literal's proxy or a bare Symbol, and `Proc#call` is the builtin. A handler
+that is already a `Proc` takes the call: it may carry a singleton `call`,
+and nothing is saved by yielding to it. `BlockParamRecv` answers a
+placeholder (`true`) under the same condition and `BlockArg`'s answer
+otherwise, so the receiver of the call is evaluated before the arguments as
+written, and a Proc is made exactly when the call is the one that runs.
+
+*`Proc#call` is the builtin* is `Store::proc_call_redefined`, a flag that
+only ever goes up: `ClassInfoTable::check_proc_call` looks at every method
+defined in or removed from `Proc` or a module in its ancestry, every
+`include` / `prepend`, and every refinement of `Proc` (a refinement is not
+resolved per call site here: one that exists anywhere turns the yield off
+everywhere). Compiled code tests the byte inline.
+
+The JIT folds what it knows: `BlockParamYields` is `false` in a method
+specialized for "no block", and a slot the state holds a literal for answers
+from the literal. A `block_param_recv` whose slow path would have to make
+the Proc deopts instead (`runtime::block_param_recv_ready`): compiled code
+never moves its own caller's frame.
+
+Not counted in `ISeqInfo::has_block_arg`: neither instruction reads the
+handler as a value, so a method using only these can still be specialized
+for its block.
+
+Measured (instructions per call, release, JIT warm): `def f(x, &b) =
+b.call(x)` with a block literal 1,141 → 107; the caller's loop after
+`(1..3).map { }` 213 → 17.
 
 ## Cost
 

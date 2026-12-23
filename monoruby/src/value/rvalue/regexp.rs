@@ -2854,6 +2854,22 @@ impl<'a> Subject<'a> {
         }
     }
 
+    /// Where a `gsub` walk looks for its next match after the match
+    /// `start..end` (CRuby's `str_gsub`): at the end of a match that
+    /// took something, one character past an empty one — past the end
+    /// of the subject when the empty match was there, which ends the
+    /// walk. An empty match right at the end of the previous match is
+    /// therefore a match: `"ab".gsub(/b?/, "-")` is `"-a--"`.
+    pub(crate) fn after_match(&self, start: usize, end: usize) -> usize {
+        if end > start {
+            end
+        } else if start >= self.len() {
+            self.len() + 1
+        } else {
+            self.next_char_boundary(start)
+        }
+    }
+
     /// The byte offset every character starts at.
     pub(crate) fn char_boundaries(&self) -> Vec<usize> {
         match self.text {
@@ -3037,6 +3053,147 @@ pub(crate) fn save_spans(
         Some(s) => vm.save_capture_spans_in(spans, s, owner, origin),
         None => vm.save_capture_spans_bytes(spans, owner, origin),
     }
+}
+
+/// `$~` over the turns of a block walk (`gsub` with a block): the
+/// MatchData of one turn is the next turn's too, with the new spans
+/// written into it, unless Ruby took it as an object in between — the
+/// block read `$~`, or another walk's match replaced it and something
+/// read that. CRuby's `rb_reg_search_set_match` reuses the backref the
+/// same way while it is not `MATCH_BUSY`. A block that reads only `$1`
+/// / `$&` / `Regexp.last_match(1)`, or nothing at all, then costs no
+/// MatchData and no haystack view per match.
+///
+/// The walk's MatchData lives in a temp-stack slot of its own (pushed
+/// by [`new`](Self::new), popped with the caller's temp scope): the
+/// block may have put a match of its own in `$~`, and the walk still
+/// has to put its last one back when it is over.
+pub(crate) struct WalkBackref {
+    slot: usize,
+    /// Where `$~` goes from the frame the walk runs in.
+    container: Option<Value>,
+}
+
+impl WalkBackref {
+    pub(crate) fn new(vm: &mut Executor) -> Self {
+        let slot = vm.temp_len();
+        vm.temp_push(Value::nil());
+        WalkBackref {
+            slot,
+            container: vm.backref_container(),
+        }
+    }
+
+    /// The previous turn's MatchData, when this turn may rewrite it.
+    #[inline]
+    fn reusable(&self, vm: &Executor) -> Option<Value> {
+        let md = vm.temp_at(self.slot);
+        (!md.is_nil() && md.as_match_data().is_walk_owned()).then_some(md)
+    }
+
+    #[inline]
+    fn set(&self, md: Value) {
+        if let Some(container) = self.container {
+            Executor::set_backref_in(container, md);
+        }
+    }
+
+    /// A MatchData the walk has just allocated becomes its own.
+    fn adopt(&self, vm: &mut Executor, mut md: Value, reuse: bool) {
+        md.as_match_data_mut().set_walk_owned(reuse);
+        vm.temp_set(self.slot, md);
+        self.set(md);
+    }
+
+    /// Make the match in `region` (over `subject`, whose bytes are
+    /// `owner`'s) `$~`. `direct`: the registers are the spans `$~`
+    /// holds, so a reused MatchData takes them as they are.
+    fn save_region(
+        &self,
+        vm: &mut Executor,
+        subject: &Subject,
+        region: &naraku_regex::Region,
+        owner: Value,
+        origin: MatchOrigin,
+        direct: bool,
+    ) {
+        if direct && let Some(mut md) = self.reusable(vm) {
+            md.as_match_data_mut().reset_from_region(region);
+            self.set(md);
+            return;
+        }
+        let spans = spans_of(region);
+        save_spans(vm, subject, &spans, owner, origin);
+        if let Some(md) = vm.current_match_data() {
+            self.adopt(vm, md, direct);
+        }
+    }
+
+    /// Make the substring match `start..end` of `owner` `$~`.
+    // Not inlined into the walk in `builtins/string.rs`: the accessors
+    // it uses are inlined here and are calls from there.
+    #[inline(never)]
+    pub(crate) fn save_span(&self, vm: &mut Executor, owner: Value, start: usize, end: usize) {
+        if let Some(mut md) = self.reusable(vm) {
+            md.as_match_data_mut().reset_span(start, end);
+            self.set(md);
+            return;
+        }
+        self.save_new_span(vm, owner, start, end);
+    }
+
+    #[cold]
+    fn save_new_span(&self, vm: &mut Executor, owner: Value, start: usize, end: usize) {
+        let md = MatchDataInner::from_byte_span(owner, start, end);
+        let md = vm.new_match(md, MatchOrigin::Substring);
+        self.adopt(vm, md, true);
+    }
+
+    /// The walk is over: its last match is `$~`, whatever the block
+    /// left there, and is nobody's to rewrite any more. When Ruby took
+    /// that MatchData — the block read `$~` in the last turn — `$~` is
+    /// a second one like it, as after CRuby's `str_gsub`, which searches
+    /// the last match once more to set the backref and gets a new
+    /// object when the old one is busy.
+    pub(crate) fn finish(&self, vm: &mut Executor) {
+        let mut md = vm.temp_at(self.slot);
+        if md.is_nil() {
+            return;
+        }
+        if md.as_match_data().is_walk_owned() {
+            md.as_match_data_mut().set_walk_owned(false);
+        } else {
+            // `md` stays in its slot, and holds everything the copy
+            // refers to, while the copy is allocated.
+            md = RValue::new_match_data_from_inner(md.as_match_data().clone()).pack();
+        }
+        self.set(md);
+    }
+}
+
+/// Append one turn of a block walk to `buf`: the `stretch` of the
+/// receiver since the previous match (its bytes, their encoding and
+/// whether they are known to be 7-bit), then what the block answered.
+/// The answer's `to_s`, when it is no String, runs before either is
+/// appended. A String answer is appended from where it is, uncopied.
+pub(crate) fn append_block_result(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    buf: &mut EncBuf,
+    stretch: (&[u8], crate::value::Encoding, bool),
+    result: Value,
+    mapped: bool,
+) -> Result<()> {
+    let (piece, enc, seven_bit) = stretch;
+    if !mapped && let Some(replace) = result.is_rstring_inner() {
+        // Nothing below runs Ruby or allocates on the GC heap, so the
+        // borrow of the block's result holds.
+        buf.append_stretch(&globals.store, piece, enc, seven_bit)?;
+        return buf.append_inner(&globals.store, replace);
+    }
+    let replace = block_result_to_inner(vm, globals, result, mapped)?;
+    buf.append_stretch(&globals.store, piece, enc, seven_bit)?;
+    buf.append_inner(&globals.store, &replace)
 }
 
 impl RegexpInner {
@@ -3417,48 +3574,50 @@ impl RegexpInner {
         let mut copied = 0usize;
 
         vm.clear_capture_special_variables();
-        // The non-overlapping walk of `captures_iter`, started at `first`
-        // (the caller's probe found nothing before it): an empty match
-        // right where the previous match ended is skipped by one
-        // character rather than looping forever.
+        // The non-overlapping walk of `str_gsub`, started at `first`
+        // (the caller's probe found nothing before it): the search
+        // resumes where a match ended, and one character further on
+        // after an empty one (`Subject::after_match`).
         let mut region = ScratchRegion::take();
         let mut pos = first;
-        let mut last_match_end: Option<usize> = None;
-        let mut last_spans: Option<Spans> = None;
+        let mut changed = false;
+        let backref = WalkBackref::new(vm);
+        // A surrogate image that reads one character per byte has its
+        // spans turned into byte offsets of the string it stands for
+        // (`save_spans`), so the registers are not what `$~` holds.
+        let direct = !(subject.mapped()
+            && subject
+                .as_text()
+                .is_some_and(|s| s.chars().count() == inner.len()));
         while pos <= subject.len() {
             if !self.find_spans(&subject, pos, &mut region)? {
                 break;
             }
-            let spans = spans_of(&region);
-            let (start, end) = spans[0].unwrap();
-            if start == end && last_match_end == Some(end) {
-                pos = subject.next_char_boundary(pos);
-                continue;
-            }
-            pos = end;
-            last_match_end = Some(end);
+            let (start, end) = region.pos(0).unwrap();
+            pos = subject.after_match(start, end);
+            changed = true;
 
+            backref.save_region(vm, &subject, &region, snapshot, origin, direct);
             let matched = subject.chunk(Some(snapshot), start..end);
-            save_spans(vm, &subject, &spans, snapshot, origin);
-            last_spans = Some(spans);
             let result = vm.invoke_block(globals, &data, &[matched])?;
             snap.check(recv)?;
-            let replace = block_result_to_inner(vm, globals, result, subject.mapped())?;
-            buf.append_stretch(&globals.store, &bytes[copied..start], enc, seven_bit)?;
-            buf.append_inner(&globals.store, &replace)?;
+            append_block_result(
+                vm,
+                globals,
+                &mut buf,
+                (&bytes[copied..start], enc, seven_bit),
+                result,
+                subject.mapped(),
+            )?;
             copied = end;
         }
 
         // CRuby's `str_gsub` sets `$~` to *its* last match once the walk
         // is over, so a block that matched something of its own does not
         // leave that behind as the caller's backref.
-        if let Some(spans) = &last_spans {
-            save_spans(vm, &subject, spans, snapshot, origin);
-        }
-
-        let is_empty = last_spans.is_none();
+        backref.finish(vm);
         buf.append_stretch(&globals.store, &bytes[copied..], enc, seven_bit)?;
-        Ok((buf.finish(), !is_empty))
+        Ok((buf.finish(), changed))
     }
 
     /// Replaces the first match in `subject` using hash lookup. The
@@ -3726,19 +3885,13 @@ impl RegexpInner {
         vm.clear_capture_special_variables();
         let mut region = ScratchRegion::take();
         let mut pos = 0usize;
-        let mut last_match_end: Option<usize> = None;
         while pos <= subject.len() {
             if !self.find_spans(&subject, pos, &mut region)? {
                 break;
             }
             let spans = spans_of(&region);
             let (start, end) = spans[0].unwrap();
-            if start == end && last_match_end == Some(end) {
-                pos = subject.next_char_boundary(pos);
-                continue;
-            }
-            pos = end;
-            last_match_end = Some(end);
+            pos = subject.after_match(start, end);
 
             let key = subject.chunk(Some(snapshot), start..end);
             save_spans(vm, &subject, &spans, snapshot, MatchOrigin::of(re_val));

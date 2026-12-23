@@ -354,6 +354,16 @@ pub(crate) fn count_regexp_heap() {
     });
 }
 
+/// Count `delta` bytes (negative: given back) of memory that does not
+/// come from the global allocator but is held by objects only a
+/// collection frees, so that it weighs on the malloc-driven GC trigger:
+/// the stack of a fiber (`rvalue::fiber::stack`).
+pub(crate) fn count_external_memory(delta: isize) {
+    if let Some(total) = malloc_account(delta) {
+        request_gc_if_malloc_over(total);
+    }
+}
+
 #[cold]
 fn flush_malloc_delta(v: isize) -> Option<usize> {
     let _ = MALLOC_FLUSHED.try_with(|f| f.set(f.get() + v));
@@ -798,6 +808,10 @@ pub trait GCRoot<T: GCBox>: GC<T> {
     /// bit both means "live this cycle" and still describes a cell that
     /// exists. The default does nothing, for heaps with no weak
     /// references.
+    ///
+    /// It may also decide that some unreached objects live through this
+    /// collection after all (objects with a finalizer still to run): it
+    /// marks them and calls [`Allocator::scan_resurrected`].
     ///
     fn clear_weak_refs(&self, _alloc: &mut Allocator<T>) {}
 }
@@ -2052,6 +2066,8 @@ impl<T: GCBox> Allocator<T> {
         let _phase = crate::prof::phase(crate::prof::Phase::Gc);
         #[cfg(feature = "prof")]
         let prof_start = std::time::Instant::now();
+        // The fiber stacks that sat in the pool since the last collection.
+        crate::value::release_idle_fiber_stacks();
         // A pending `GC.start` request forces a Major collection.
         let kind = if GC_FORCE_MAJOR.with(|f| f.replace(false)) || all_major_forced() {
             GcKind::Major
@@ -2366,6 +2382,16 @@ impl<T: GCBox> Allocator<T> {
             }
         }
         self.mark_scanning = None;
+    }
+
+    ///
+    /// Scan what the root's `clear_weak_refs` marked: the objects that
+    /// died in this collection and are kept until their finalizers have
+    /// run. They are not aged (`promoting` is off by then), so the next
+    /// collection of their generation frees them.
+    ///
+    pub(crate) fn scan_resurrected(&mut self) {
+        self.drain_mark_queue();
     }
 
     ///

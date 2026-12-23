@@ -103,32 +103,10 @@ impl Executor {
                         // exactly as it bypasses the private one — CRuby's
                         // rb_funcallv dispatches with FCALL, which skips both.
                         //
-                        // For receiver-qualified calls, CRuby permits a
-                        // protected call when the caller's self is_a? the
-                        // method's DEFINING class/module
-                        // (vm_call_method_each_type:
-                        // rb_obj_is_kind_of(cfp->self, me->defined_class)) —
-                        // not the receiver's class. The two diverge between
-                        // sibling subclasses (a Base-defined protected method
-                        // called on an A from inside a B must be allowed) and
-                        // for module-defined protected methods, where the
-                        // receiver's class check rejected calls CRuby accepts
-                        // (ActiveRecord::Calculations#aggregate_column called
-                        // across Relation subclasses). Fall back to the
-                        // receiver-class rule when no owner is recorded.
+                        // For receiver-qualified calls, the caller's `self`
+                        // decides — see `Self::protected_callable_from`.
                         let caller_self = self.cfp().lfp().self_val();
-                        let owners = entry
-                            .func_id()
-                            .map(|fid| globals.store[fid].owner_class())
-                            .unwrap_or(&[]);
-                        // Every definition path records an owner
-                        // (`add_method_inner`), so `owners` is only empty for
-                        // a func-id-less placeholder entry — which cannot be
-                        // called anyway (the match below reports it as method
-                        // not found); denying it here is fine.
-                        let allowed = owners
-                            .iter()
-                            .any(|c| caller_self.is_kind_of(&globals.store, *c));
+                        let allowed = Self::protected_callable_from(globals, &entry, caller_self);
                         if !allowed {
                             return Err(MonorubyErr::protected_method_called(
                                 globals, func_name, recv,
@@ -144,6 +122,38 @@ impl Executor {
             }
             None => Err(MonorubyErr::method_not_found(globals, func_name, recv)),
         }
+    }
+
+    ///
+    /// Whether the protected method *entry* may be called with an explicit
+    /// receiver by a frame whose `self` is *caller_self*.
+    ///
+    /// CRuby permits a protected call when the caller's self is_a? the
+    /// method's DEFINING class/module (vm_call_method_each_type and
+    /// rb_method_call_status: rb_obj_is_kind_of(self, me->defined_class))
+    /// — not the receiver's class. The two diverge between sibling
+    /// subclasses (a Base-defined protected method called on an A from
+    /// inside a B must be allowed) and for module-defined protected
+    /// methods, where the receiver's class check rejected calls CRuby
+    /// accepts (ActiveRecord::Calculations#aggregate_column called across
+    /// Relation subclasses).
+    ///
+    pub(crate) fn protected_callable_from(
+        globals: &Globals,
+        entry: &MethodTableEntry,
+        caller_self: Value,
+    ) -> bool {
+        // Every definition path records an owner (`add_method_inner`), so
+        // `owners` is only empty for a func-id-less placeholder entry —
+        // which cannot be called anyway (the caller reports it as method
+        // not found); denying it here is fine.
+        let owners = entry
+            .func_id()
+            .map(|fid| globals.store[fid].owner_class())
+            .unwrap_or(&[]);
+        owners
+            .iter()
+            .any(|c| caller_self.is_kind_of(&globals.store, *c))
     }
 
     ///
@@ -727,8 +737,19 @@ impl Executor {
     /// it sees that scope's refinements (CRuby's `objtostring` has a call
     /// cache of its own).
     pub(crate) fn tos_dispatch(&mut self, globals: &mut Globals, receiver: Value) -> Result<Value> {
-        let func_id = self.find_method_at_site(globals, receiver, IdentId::TO_S, true)?;
-        self.invoke_func_inner(globals, func_id, receiver, &[], None, None)
+        match self.find_method_at_site(globals, receiver, IdentId::TO_S, true) {
+            Ok(func_id) => self.invoke_func_inner(globals, func_id, receiver, &[], None, None),
+            // An ordinary call: a `method_missing` may answer it.
+            Err(err) => self.invoke_method_missing_for(
+                globals,
+                receiver,
+                IdentId::TO_S,
+                &[],
+                None,
+                None,
+                err,
+            ),
+        }
     }
 
     /// CRuby's `rb_obj_as_string`: a String is its own answer, anything
@@ -739,20 +760,23 @@ impl Executor {
         if v.is_rstring_inner().is_some() {
             return Ok(v);
         }
-        // `rb_funcall`: no refinement, whatever scope called the builtin.
-        let func_id = self.find_method(globals, v, IdentId::TO_S, true)?;
-        let s = self.invoke_func_inner(globals, func_id, v, &[], None, None)?;
+        // `rb_funcall`: no refinement, whatever scope called the builtin,
+        // and a `method_missing` that answers `to_s` counts.
+        let s = match self.find_method(globals, v, IdentId::TO_S, true) {
+            Ok(func_id) => self.invoke_func_inner(globals, func_id, v, &[], None, None)?,
+            Err(err) => {
+                self.invoke_method_missing_for(globals, v, IdentId::TO_S, &[], None, None, err)?
+            }
+        };
         if s.is_rstring_inner().is_some() {
             return Ok(s);
         }
-        let s = format!(
+        // A class name that is not ASCII makes it a UTF-8 String.
+        Ok(Value::string_sprintf(format!(
             "#<{}:0x{:016x}>",
             v.get_real_class_name(&globals.store),
             v.id()
-        );
-        Ok(Value::string_from_inner(
-            crate::value::rvalue::RStringInner::from_encoding(s.as_bytes(), Encoding::Ascii8),
-        ))
+        )))
     }
 
     ///

@@ -1669,6 +1669,16 @@ pub enum RecompileReason {
     /// interpreter, whose `send` learns the name, and the recompile gives
     /// it an arm. Budgeted per unit like `BecamePolymorphic`.
     SendNameMiss = 12,
+    /// A `+ - * /` site compiled for one pair of fixnum / Float operands
+    /// with a Float in it, or for every such pair but two fixnums, met a
+    /// pair it has no code for. That pair may be two fixnums, which the
+    /// interpreter answers on its fast path without marking the site
+    /// polymorphic, so the exit stamps the site itself
+    /// (`OPCODE_SUB_NUMERIC`). The recompile reads the pairs off the
+    /// inline cache and the PMC and unboxes either kind
+    /// (`JitContext::numeric_dispatch`). One-shot per site: the exits of
+    /// a stamped site are the budgeted `BecamePolymorphic` ones.
+    NumericMix = 13,
 }
 
 impl RecompileReason {
@@ -1678,6 +1688,7 @@ impl RecompileReason {
         match self {
             Self::IntegerOverflow => Some(crate::bytecode::OPCODE_SUB_OVERFLOW),
             Self::ImpureHelper => Some(crate::bytecode::OPCODE_SUB_IMPURE),
+            Self::NumericMix => Some(crate::bytecode::OPCODE_SUB_NUMERIC),
             _ => None,
         }
     }
@@ -1720,7 +1731,16 @@ impl<'a, 'b> alloc::GCRoot<RValue> for Root<'a, 'b> {
     }
 
     fn clear_weak_refs(&self, alloc: &mut alloc::Allocator<RValue>) {
-        crate::value::rvalue::weakmap_clear_dead(alloc);
+        // An object with a finalizer that was not reached dies here. The
+        // weak references to it are broken as for any dead object; then
+        // it is kept, with what it refers to, until its finalizers have
+        // run (`globals::FinalizerTable`).
+        if self.globals.finalizers.collect_dead(alloc) {
+            crate::value::rvalue::weakmap_clear_dead(alloc, false);
+            self.globals.finalizers.resurrect(alloc);
+            alloc.scan_resurrected();
+        }
+        crate::value::rvalue::weakmap_clear_dead(alloc, true);
         crate::vm::zero_probe_memos();
     }
 }
@@ -1874,6 +1894,15 @@ pub(crate) extern "C" fn execute_gc(
             );
         }
         alloc::ALLOC.with(|alloc| alloc.borrow_mut().gc(&Root { globals, executor }));
+        globals.finalizers.settle();
+    }
+    // The finalizers of the objects a collection found dead run here,
+    // outside the collector, as a trap handler does above. What they
+    // raise stops only them, so there is no error to hand back.
+    if globals.finalizers.has_pending() && !deferred_signal {
+        // SAFETY: as for the preemption below.
+        let vm = unsafe { &mut *current_exec };
+        vm.run_pending_finalizers(globals);
     }
     // Stress mode: re-arm the flag *before* a possible switch — `pass`
     // below transfers control to another thread, which must find the

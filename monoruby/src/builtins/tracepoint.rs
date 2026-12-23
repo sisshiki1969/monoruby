@@ -632,6 +632,21 @@ fn target_of(
         line: line.map(|line| u32::try_from(line).unwrap_or(u32::MAX)),
     };
     let on_line = |line: u32| target.line.is_none_or(|l| l == line);
+    // The bodies are what is looked at below, and one that waits for its
+    // method's first call (`LazyBody`) is not there yet — nor are the
+    // blocks and methods it defines, which is why this goes round.
+    loop {
+        let lazy = globals
+            .store
+            .iseqs_where(|info| info.is_lazy() && target.covers(info));
+        if lazy.is_empty() {
+            break;
+        }
+        for iseq in lazy {
+            let func_id = globals.store[iseq].func_id();
+            crate::bytecodegen::compile_lazy(globals, func_id)?;
+        }
+    }
     // What something in the target raises at all, and what it raises on
     // the line asked for.
     let mut present = 0;

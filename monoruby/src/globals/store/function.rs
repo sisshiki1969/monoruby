@@ -599,7 +599,7 @@ pub(crate) fn enum_yielder(
     let e = Enumerator::new(lfp.self_val());
     let receiver = e.obj;
     let method = e.method;
-    let args = &*e.args;
+    let args = &e.args;
     let kw_args = e.kw_args;
     vm.invoke_method_inner(
         globals,
@@ -1666,6 +1666,12 @@ impl FuncInfo {
         self.data.set_pc(pc);
         self.data.set_reg_num(reg_num);
         self.data.set_local_num(local_num);
+    }
+
+    /// The register count of a method that is not compiled yet
+    /// (`Store::new_lazy_method`).
+    pub(super) fn set_header_reg_num(&mut self, reg_num: u16) {
+        self.data.set_reg_num(reg_num);
     }
 
     pub(in crate::globals) fn set_entry(&mut self, entry: DestLabel, codeptr: monoasm::CodePtr) {

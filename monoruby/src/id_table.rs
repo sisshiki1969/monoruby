@@ -407,6 +407,11 @@ impl IdentId {
     /// The hidden ivar where an object that had an instance variable
     /// removed keeps the order of the rest (`Store::ordered_ivars`).
     pub const IVAR_ORDER: IdentId = id!(226);
+    /// The names a call is forwarded by, which the dispatch of a frame is
+    /// traced through (`rb_frame_this_func`, `__callee__`).
+    pub const SEND: IdentId = id!(227);
+    pub const __SEND__: IdentId = id!(228);
+    pub const PUBLIC_SEND: IdentId = id!(229);
 
     /// Name ↔ id pairing for the block above — the single source of truth:
     /// `IdentifierTable::new` interns from it, and [`Self::special_gvar_name`]
@@ -694,7 +699,7 @@ impl IdentifierTable {
     /// Slots the predefined ids occupy; new names are numbered after
     /// them. The ASCII range below `IdentId::PREDEFINED_FIRST` holds only
     /// the operators, the other slots there stay unnamed.
-    const PREDEFINED_LEN: usize = 226;
+    const PREDEFINED_LEN: usize = 229;
 
     pub(crate) fn new() -> Self {
         let mut table = IdentifierTable {
@@ -806,6 +811,9 @@ impl IdentifierTable {
         table.set_id("$DEFAULT_INTERNAL", IdentId::GVAR_DEFAULT_INTERNAL);
         table.set_id("const_missing", IdentId::CONST_MISSING);
         table.set_id("/ivar_order", IdentId::IVAR_ORDER);
+        table.set_id("send", IdentId::SEND);
+        table.set_id("__send__", IdentId::__SEND__);
+        table.set_id("public_send", IdentId::PUBLIC_SEND);
         table
     }
 

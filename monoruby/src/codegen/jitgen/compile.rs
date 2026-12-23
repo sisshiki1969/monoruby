@@ -11,6 +11,7 @@ mod unary_op;
 #[cfg(feature = "emit-cfg")]
 mod dump_cfg;
 pub(in crate::codegen::jitgen) mod escape;
+mod forward;
 mod frameless_call;
 mod index;
 mod loop_analysis;
@@ -18,6 +19,18 @@ mod method_call;
 mod pic;
 mod send_dispatch;
 mod variables;
+
+/// What the compiler knows of a `&block` parameter's slot
+/// (`JitContext::block_param_slot`).
+enum BlockParamSlot {
+    /// Assigned this literal, which the slot may not hold yet.
+    Const(Value),
+    /// Assigned a Float by an outer frame of the unit, which holds it raw:
+    /// the slot is stale.
+    StaleFloat,
+    /// The memory slot is current (0: not assigned).
+    Memory,
+}
 
 impl<'a> JitContext<'a> {
     /// The `&block` parameter's slot value when the abstract state knows
@@ -37,6 +50,38 @@ impl<'a> JitContext<'a> {
         match state.mode(slot) {
             LinkMode::C(v) => Some(v),
             _ => None,
+        }
+    }
+
+    /// What the compiler knows of the slot of the `&block` parameter of
+    /// the frame `outer` lexical levels out, for the instructions that
+    /// read it in place (`BlockParamTruth` / `Yields` / `Recv`). The
+    /// memory slot is current unless a frame of this unit still holds the
+    /// value it assigned: a literal (never written out while the claim
+    /// stands) or a raw float. This frame's float is written out here.
+    fn block_param_slot(
+        &self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        outer: usize,
+        slot: SlotId,
+    ) -> BlockParamSlot {
+        if slot.0 == 0 {
+            return BlockParamSlot::Memory;
+        }
+        let mode = if outer == 0 {
+            Some(state.mode(slot))
+        } else {
+            state.outer_mode(outer, slot)
+        };
+        match mode {
+            Some(LinkMode::C(v)) => BlockParamSlot::Const(v),
+            Some(LinkMode::F(_)) if outer == 0 => {
+                state.write_back_range(ir, slot, 1);
+                BlockParamSlot::Memory
+            }
+            Some(LinkMode::F(_)) => BlockParamSlot::StaleFloat,
+            _ => BlockParamSlot::Memory,
         }
     }
 
@@ -980,6 +1025,56 @@ impl<'a> JitContext<'a> {
                 state.def_S(ret);
                 ir.block_arg(state, ret, outer, pc, false);
                 state.unset_side_effect_guard();
+            }
+            TraceIr::BlockParamTruth(ret, outer, slot) => {
+                state.flush_gp(ir);
+                match self.block_param_slot(state, ir, outer, slot) {
+                    BlockParamSlot::Const(v) => state.def_C(ret, v),
+                    // An assigned Float: true.
+                    BlockParamSlot::StaleFloat => state.def_C(ret, Value::bool(true)),
+                    BlockParamSlot::Memory => {
+                        ir.block_param_test(outer, slot, false);
+                        state.def_rax2acc(ir, ret);
+                    }
+                }
+                // Loads and compares: transparent.
+                self.restore_unfrozen(Some(ret));
+            }
+            TraceIr::BlockParamYields(ret, outer, slot) => {
+                state.flush_gp(ir);
+                match self.block_param_slot(state, ir, outer, slot) {
+                    // Assigned: `blk.call` calls what was assigned.
+                    BlockParamSlot::Const(_) | BlockParamSlot::StaleFloat => {
+                        state.def_C(ret, Value::bool(false))
+                    }
+                    // The parameter is the enclosing method's (bytecodegen
+                    // emits the instruction for no other), so a call site
+                    // known to pass no block leaves nothing to yield to.
+                    BlockParamSlot::Memory if matches!(self.resolve_given_block(), Some(None)) => {
+                        state.def_C(ret, Value::bool(false))
+                    }
+                    BlockParamSlot::Memory => {
+                        ir.block_param_test(outer, slot, true);
+                        state.def_rax2acc(ir, ret);
+                    }
+                }
+                self.restore_unfrozen(Some(ret));
+            }
+            TraceIr::BlockParamRecv(ret, outer, slot) => {
+                state.flush_gp(ir);
+                match self.block_param_slot(state, ir, outer, slot) {
+                    BlockParamSlot::Const(v) => state.def_C(ret, v),
+                    // `blk = 1.5` in an outer frame of the unit, then
+                    // `blk.call` in a block: the interpreter's to run.
+                    BlockParamSlot::StaleFloat => return Ok(CompileResult::Deopt),
+                    BlockParamSlot::Memory => {
+                        // Never makes a Proc here (it deopts instead), so
+                        // the method's block does not leave the unit, and
+                        // the helper runs no Ruby code.
+                        ir.block_param_recv(state, ret, outer, slot, pc);
+                        state.def_S(ret);
+                    }
+                }
             }
 
             TraceIr::UnOp {
@@ -2445,7 +2540,7 @@ impl<'a> JitContext<'a> {
         if self.in_internal_builtin()
             && let Some(fid) = self.store.basic_op_armed_func(class_id.id(), name)
         {
-            return Some((fid, Visibility::Public));
+            return Some((self.ready(fid)?, Visibility::Public));
         }
         self.jit_check_method(class_id, name)
     }
@@ -2466,11 +2561,13 @@ impl<'a> JitContext<'a> {
         if self.in_internal_builtin()
             && let Some(fid) = self.store.basic_op_armed_func(class.id(), name)
         {
-            return Some(fid);
+            return self.ready(fid);
         }
-        self.store
+        let func_id = self
+            .store
             .lookup_method(class.id(), name, RefinementSetId::EMPTY, self.class_version())?
-            .func_id()
+            .func_id()?;
+        self.ready(func_id)
     }
 
     ///
@@ -2531,6 +2628,26 @@ impl<'a> JitContext<'a> {
         true
     }
 
+    ///
+    /// *func_id* as a call target this compilation may look into — `None`
+    /// for a method whose body is not compiled yet (`LazyBody`).
+    ///
+    /// Such a method is a header: no bytecode to inline, no hint, a pc
+    /// and an entry that are the shared stub's. Nothing of the front end
+    /// has to know: every resolution of a callee comes through here, the
+    /// lazy one is reported as unresolved and noted, and
+    /// `Codegen::compile` throws the compilation away, has the noted
+    /// bodies compiled and compiles again. (A call site's own cache never
+    /// names one: `runtime::find_method`.)
+    ///
+    pub(crate) fn ready(&self, func_id: FuncId) -> Option<FuncId> {
+        if self.store.is_lazy(func_id) {
+            self.lazy_callees.borrow_mut().push(func_id);
+            return None;
+        }
+        Some(func_id)
+    }
+
     fn jit_check_method(
         &self,
         class_id: CachedClass,
@@ -2557,7 +2674,7 @@ impl<'a> JitContext<'a> {
             )?
         };
         let func_id = self.store.site_target(name, refinements, entry.func_id()?);
-        Some((func_id, entry.visibility()))
+        Some((self.ready(func_id)?, entry.visibility()))
     }
 
     ///
@@ -2633,7 +2750,8 @@ impl<'a> JitContext<'a> {
         let mother = self.iseq().mother().0;
         let mother_fid = self.store[mother].func_id();
         let func_name = self.store[mother_fid].name().unwrap();
-        self.store.check_super(recv_class.id(), mother_fid, func_name)
+        let func_id = self.store.check_super(recv_class.id(), mother_fid, func_name)?;
+        self.ready(func_id)
     }
 }
 

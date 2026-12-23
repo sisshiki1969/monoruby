@@ -91,12 +91,13 @@ pub(super) fn init(globals: &mut Globals) -> Module {
         kernel_class,
         builtin_sig("fail", RAISE_SIG).module_function(),
     );
-    globals.define_builtin(
+    let block_given_fid = globals.define_builtin(
         kernel_class,
         builtin("block_given?", block_given, 0)
             .module_function()
             .inline(inline_gen2!(kernel_block_given)),
     );
+    globals.store.set_block_given_fid(block_given_fid);
     globals.define_builtin(
         kernel_class,
         builtin_sig("format", FORMAT_SIG).module_function(),
@@ -323,11 +324,15 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     );
     globals.define_builtin(
         kernel_class,
-        builtin_sig("__String", KERNEL_STRING_SIG).private(),
+        builtin_sig("__String", KERNEL_STRING_SIG)
+            .private()
+            .serves("String"),
     );
     globals.define_builtin(
         kernel_class,
-        builtin_sig("__Hash", KERNEL_HASH_SIG).private(),
+        builtin_sig("__Hash", KERNEL_HASH_SIG)
+            .private()
+            .serves("Hash"),
     );
     // Called by `monoruby_hooks/bundler_runtime.rb` once `Bundler.setup`
     // has run: the bundle is now the only set of gems `require` sees.
@@ -455,6 +460,14 @@ pub(super) fn init(globals: &mut Globals) -> Module {
     globals.define_builtin(
         kernel_class,
         builtin_sig("enum_for", TO_ENUM_SIG).aliases(&["to_enum"]),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__sized_enum", SIZED_ENUM_SIG).private(),
+    );
+    globals.define_builtin(
+        kernel_class,
+        builtin_sig("__sized_enum_by_args", SIZED_ENUM_BY_ARGS_SIG).private(),
     );
     globals.define_builtin(kernel_class, builtin_sig("extend", EXTEND_SIG));
     globals.define_builtin(
@@ -1424,24 +1437,16 @@ fn format(
     }
     let fmt_val = args[0];
     let arguments = &args[1..];
-    // Negotiate the result encoding across the format String and every
-    // String argument (matching String#%): the compatible union wins (so
-    // the format's encoding is preserved, or widened to an argument's),
-    // and two ASCII-incompatible non-ASCII encodings raise
-    // Encoding::CompatibilityError.
+    // The result starts in the format String's encoding and takes on
+    // that of the Strings formatted into it (as `String#%`).
     if let Some(fmt_inner) = fmt_val.is_rstring_inner() {
-        let ctx = crate::executor::format::negotiate_format(&globals.store, fmt_inner, arguments)?;
-        let fmt = ctx.view_owned(fmt_inner)?;
-        let result = vm.format_by_args(globals, &fmt, arguments, ctx)?;
-        Ok(ctx.finish(&result))
+        vm.sprintf(globals, fmt_inner, arguments)
     } else {
         // A non-String format (an object with `to_str`) has no encoding
         // of its own; format its conversion as plain UTF-8.
         let fmt = fmt_val.coerce_to_str(vm, globals)?;
         let inner = RStringInner::from_encoding_scanned(fmt.as_bytes(), Encoding::UTF8);
-        let ctx = crate::executor::format::negotiate_format(&globals.store, &inner, arguments)?;
-        let result = vm.format_by_args(globals, &fmt, arguments, ctx)?;
-        Ok(ctx.finish(&result))
+        vm.sprintf(globals, &inner, arguments)
     }
 }
 
@@ -5195,8 +5200,7 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
     let caller_fid = caller_lfp.func_id();
     let caller_func = &store[caller_fid];
     if caller_lfp.meta().is_native() {
-        if store.is_object_send(caller_fid) || caller_func.name() == Some(IdentId::get_id("public_send"))
-        {
+        if store.is_object_send(caller_fid) || caller_func.name() == Some(IdentId::PUBLIC_SEND) {
             return direct(name_of(*caller_lfp.variadic_args().first()?)?);
         }
         let recv = caller_lfp.self_val();
@@ -5254,7 +5258,10 @@ fn dispatched_name(store: &Store, method_cfp: Cfp) -> Option<Dispatched> {
     {
         return direct(m.as_method().lookup_name(store));
     }
-    if matches!(name.get_name().as_str(), "send" | "__send__" | "public_send") {
+    if matches!(
+        name,
+        IdentId::SEND | IdentId::__SEND__ | IdentId::PUBLIC_SEND
+    ) {
         // A `send` the JIT compiled in place: the literal is on the
         // direct call site it compiled instead, and anything else is the
         // first argument, which the inlined `send` writes back to the
@@ -5508,8 +5515,21 @@ fn calling_method_name(
     let Some((outer, name)) = enclosing_method(&globals.store, caller) else {
         return Value::nil();
     };
-    let called = method_frame(caller, outer)
-        .and_then(|f| called_entry(&globals.store, f, outer.self_val(), name));
+    let frame = method_frame(caller, outer);
+    // Dispatched by the definition's own name: the entry it went through
+    // is the definition, whose original name is that name, and `pick`
+    // answers it either way. No lookup is needed to see that, unless some
+    // entry holds a definition's name over another original name
+    // (`alias map collect`, `collect` being a core twin).
+    if !globals.store.definition_name_aliased()
+        && let Some(f) = frame
+        && let Some(d) = dispatched_name(&globals.store, f)
+        && d.name == name
+        && !d.via_super
+    {
+        return Value::symbol(name);
+    }
+    let called = frame.and_then(|f| called_entry(&globals.store, f, outer.self_val(), name));
     Value::symbol(called.map_or(name, pick))
 }
 
@@ -6029,8 +6049,13 @@ fn public_send(
     // frame: the scope that wrote the `public_send`. Written by one of
     // the Ruby-written core methods it is that method's spelling of
     // `rb_funcallv_public`, which asks the class itself first
-    // (`Executor::public_funcall_refinements`).
-    let set = if vm.called_by_core() {
+    // (`Executor::public_funcall_refinements`) and, unlike
+    // `Kernel#public_send`, applies the ordinary protected rule: the
+    // `self` of the frame that makes the call — the core method's, so
+    // the receiver of `inject` for `Enumerable#inject(:name)` — may call
+    // a protected method of its own kind (#2654).
+    let by_core = vm.called_by_core();
+    let set = if by_core {
         vm.public_funcall_refinements(globals, receiver, method)
     } else {
         vm.ruby_level_refinements(globals)
@@ -6039,10 +6064,17 @@ fn public_send(
     if let Some(entry) = globals
         .store
         .check_method_with_refinements(class_id, method, set)
-        && matches!(
-            entry.visibility(),
-            Visibility::Private | Visibility::Protected
-        )
+        && match entry.visibility() {
+            Visibility::Private => true,
+            Visibility::Protected => {
+                !by_core || {
+                    // `called_by_core` saw the caller's frame.
+                    let caller_self = vm.cfp().prev().unwrap().lfp().self_val();
+                    !Executor::protected_callable_from(globals, &entry, caller_self)
+                }
+            }
+            _ => false,
+        }
     {
         let mut mm_args = Vec::with_capacity(args.len());
         mm_args.push(Value::symbol(method));
@@ -6479,6 +6511,94 @@ fn to_enum(
         .filter(|v| v.try_hash_ty().is_some_and(|h| !h.is_empty()))
         .map(Hashmap::new);
     vm.generate_enumerator_with_kw_and_size(method, lfp.self_val(), args, kw, pc, size)
+}
+
+///
+/// ### Kernel#__sized_enum (internal)
+///
+/// - __sized_enum(method, size, *args) -> Enumerator
+///
+/// `to_enum(method, *args) { size }` for the iterators written in Ruby,
+/// without the block: CRuby's `RETURN_SIZED_ENUMERATOR`. *size* is
+///
+/// - a Symbol: the method of the receiver that answers the size, called
+///   when `Enumerator#size` is asked for (`__sized_enum(:each, :__size)`);
+/// - nil: no size;
+/// - anything else: the size itself.
+///
+/// A block would cost a Proc and move the calling builtin's frame to the
+/// heap for every Enumerator, to serve a `size` that is seldom asked for
+/// (#2649). Unlike `to_enum`, it is not looked up on the receiver again:
+/// a class's own `to_enum` is not what its inherited iterators answer
+/// with (nor is it in CRuby), `Enumerator::Lazy` aside, which overrides
+/// this method as CRuby special-cases it.
+#[monoruby_builtin]
+fn sized_enum(
+    vm: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    method: Value,
+    size: Value,
+    #[variadic] args: &[Value],
+) -> Result<Value> {
+    let size = match size.try_symbol() {
+        Some(name) => EnumSize::Method(name),
+        None if size.is_nil() => EnumSize::Unknown,
+        None => EnumSize::Fixed(size),
+    };
+    builtin_enumerator(vm, lfp, pc, method, size, args)
+}
+
+///
+/// ### Kernel#__sized_enum_by_args (internal)
+///
+/// - __sized_enum_by_args(method, size_method, *args) -> Enumerator
+///
+/// [`sized_enum`] for a size that depends on the arguments: the method
+/// named *size_method* is called with the Enumerator's arguments, as
+/// CRuby's size functions are (`__sized_enum_by_args(:each_slice,
+/// :__each_slice_size, n)`).
+#[monoruby_builtin]
+fn sized_enum_by_args(
+    vm: &mut Executor,
+    _: &mut Globals,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    method: Value,
+    size: Value,
+    #[variadic] args: &[Value],
+) -> Result<Value> {
+    let Some(name) = size.try_symbol() else {
+        return Err(MonorubyErr::typeerr(
+            "__sized_enum_by_args: the size method must be a Symbol",
+        ));
+    };
+    builtin_enumerator(vm, lfp, pc, method, EnumSize::MethodWithArgs(name), args)
+}
+
+fn builtin_enumerator(
+    vm: &mut Executor,
+    lfp: Lfp,
+    pc: BytecodePtr,
+    method: Value,
+    size: EnumSize,
+    args: &[Value],
+) -> Result<Value> {
+    let Some(method) = method.try_symbol() else {
+        return Err(MonorubyErr::typeerr(
+            "__sized_enum: the method must be a Symbol",
+        ));
+    };
+    vm.generate_enumerator_inner(
+        ENUMERATOR_CLASS,
+        method,
+        lfp.self_val(),
+        args.to_vec(),
+        None,
+        pc,
+        size,
+    )
 }
 
 ///
@@ -7569,7 +7689,7 @@ fn respond_to_answer(
         )
         .and_then(|e| e.func_id());
     ctx.assume_resolution(class, IdentId::RESPOND_TO_MISSING_, fid);
-    let iseq = store[fid?].is_iseq()?;
+    let iseq = store[ctx.ready(fid?)?].is_iseq()?;
     if let ISeqHint::ConstReturn(v) = store[iseq].hint {
         Some(v.as_bool())
     } else {

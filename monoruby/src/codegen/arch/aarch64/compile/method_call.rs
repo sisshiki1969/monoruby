@@ -2086,6 +2086,37 @@ impl Codegen {
         );
     }
 
+    ///
+    /// The guard in front of a `recv.call(..)` compiled as a yield
+    /// (`AsmInst::Yield` with `proc`): the value in *slot* is a Proc with
+    /// a block body of its own, over an outer frame. Anything else leaves
+    /// through *deopt* — a `Symbol#to_proc` Proc above all, left to the native
+    /// `Proc#call` (see the x86 twin). The value is left in `GP::Rdi`
+    /// (x4) for the exit's record; clobbers x9.
+    ///
+    pub(crate) fn guard_block_proc(&mut self, slot: SlotId, deopt: &DestLabel) {
+        let lfp = GP::R14.a64().0; // x22
+        let r = GP::Rdi.a64().0;
+        self.a64_frame_load(r, lfp, conv(slot) as u32);
+        monoasm_arm64!(&mut self.jit,
+            mov x9, #(0b111);
+            and x9, x(r), x9;
+            cbnz x9, deopt;
+            ldrb w9, [x(r), #(RVALUE_OFFSET_TY as u32)];
+            cmp x9, #(ObjTy::PROC.get() as u32);
+        );
+        self.jit.bcond_label(monoasm::Cond::Ne, deopt);
+        monoasm_arm64!(&mut self.jit,
+            ldr w9, [x(r), #(PROC_FUNCID_OFFSET as u32)];
+            cmp x9, #(SYMBOL_TO_PROC_BODY_FUNCID.get());
+        );
+        self.jit.bcond_label(monoasm::Cond::Eq, deopt);
+        monoasm_arm64!(&mut self.jit,
+            ldr x9, [x(r), #(PROC_OUTER_OFFSET as u32)];
+            cbz x9, deopt;
+        );
+    }
+
     /// Lower the generic `Yield` (block call whose target is resolved at runtime
     /// via `get_yield_data`). Mirrors x86 `gen_yield`: fetch the block's
     /// ProcData, build the callee block frame, massage arguments, then call the
@@ -2105,6 +2136,7 @@ impl Codegen {
         &mut self,
         callid: CallSiteId,
         simple: Option<(SlotId, usize)>,
+        proc: Option<SlotId>,
         error: &DestLabel,
         evict: AsmEvict,
     ) {
@@ -2124,48 +2156,61 @@ impl Codegen {
         let done = self.jit.label();
         let slow = self.jit.label();
         let resolved = self.jit.label();
+        let in_block = self.jit.label();
+        let proxy = self.jit.label();
         // `yield x` to a bare `&:sym`: `x.sym`, with no call site to read.
         let symbol1 = match simple {
-            Some((args, 1)) => Some((args, self.jit.label())),
+            Some((args, 1)) if proc.is_none() => Some((args, self.jit.label())),
             _ => None,
         };
-        // The block of a method body sits in its own frame. A Proc there
-        // carries its outer frame (always a heap frame, so never an
-        // invalidated one) and FuncId, and a Symbol is called by name, so
-        // neither needs `get_yield_data`: that is for a block literal of
-        // the caller, for a `yield` written inside a block, and for the
-        // errors. Twin of the head of x86 `gen_yield`.
-        // x0 = outer Lfp, x1 = FuncId at `resolved`.
-        self.a64_frame_load(0, lfp, LFP_OUTER as u32);
-        monoasm_arm64!(&mut self.jit, cbnz x0, slow;);
-        self.a64_frame_load(0, lfp, LFP_BLOCK as u32);
-        if let Some((_, symbol1)) = &symbol1 {
-            let symbol1 = symbol1.clone();
+        // x0 = outer Lfp, x1 = FuncId at `resolved`. Twin of the head of
+        // x86 `gen_yield`: a Proc (the receiver of a `call` compiled as a
+        // yield, `proc`, or the block of a method body) is resolved here,
+        // the block literal of a caller and a `yield` written inside a
+        // block by the shared `yield_block` / `yield_proxy`, and
+        // `get_yield_data` is left with a Symbol, an object to convert, a
+        // literal in another fiber, and the errors.
+        if let Some(proc) = proc {
+            // A Proc with a body of its own and an outer frame:
+            // `guard_block_proc` has just said so.
+            self.a64_frame_load(0, lfp, conv(proc) as u32);
             monoasm_arm64!(&mut self.jit,
-                mov x9, #(0xff);
-                and x9, x0, x9;
-                cmp x9, #(TAG_SYMBOL as u32);
+                ldr w1, [x0, #(PROC_FUNCID_OFFSET as u32)];
+                ldr x0, [x0, #(PROC_OUTER_OFFSET as u32)];
             );
-            self.jit.bcond_label(monoasm::Cond::Eq, &symbol1);
+        } else {
+            self.a64_frame_load(0, lfp, LFP_OUTER as u32);
+            monoasm_arm64!(&mut self.jit, cbnz x0, in_block;);
+            self.a64_frame_load(0, lfp, LFP_BLOCK as u32);
+            if let Some((_, symbol1)) = &symbol1 {
+                let symbol1 = symbol1.clone();
+                monoasm_arm64!(&mut self.jit,
+                    mov x9, #(0xff);
+                    and x9, x0, x9;
+                    cmp x9, #(TAG_SYMBOL as u32);
+                );
+                self.jit.bcond_label(monoasm::Cond::Eq, &symbol1);
+            }
+            monoasm_arm64!(&mut self.jit,
+                tbnz x0, #(0), proxy;                         // a block literal of a caller
+                cbz x0, slow;                                 // no block
+                mov x9, #(0b111);
+                and x9, x0, x9;
+                cbnz x9, slow;                                // another immediate
+                ldrb w9, [x0, #(RVALUE_OFFSET_TY as u32)];
+                cmp x9, #(ObjTy::PROC.get() as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Ne, &slow);
+            monoasm_arm64!(&mut self.jit,
+                ldr w1, [x0, #(PROC_FUNCID_OFFSET as u32)];
+                ldr x0, [x0, #(PROC_OUTER_OFFSET as u32)];
+                cbz x0, slow;
+                // A `Symbol#to_proc` Proc: the named method is called
+                // from this frame, x0 being the symbol's frame.
+                cmp x1, #(SYMBOL_TO_PROC_BODY_FUNCID.get());
+            );
+            self.jit.bcond_label(monoasm::Cond::Eq, &symbol);
         }
-        monoasm_arm64!(&mut self.jit,
-            cbz x0, slow;                                 // no block
-            mov x9, #(0b111);
-            and x9, x0, x9;
-            cbnz x9, slow;                                // a proxy (or another immediate)
-            ldrb w9, [x0, #(RVALUE_OFFSET_TY as u32)];
-            cmp x9, #(ObjTy::PROC.get() as u32);
-        );
-        self.jit.bcond_label(monoasm::Cond::Ne, &slow);
-        monoasm_arm64!(&mut self.jit,
-            ldr w1, [x0, #(PROC_FUNCID_OFFSET as u32)];
-            cmp x1, #(SYMBOL_TO_PROC_BODY_FUNCID.get());
-        );
-        self.jit.bcond_label(monoasm::Cond::Eq, &slow);
-        monoasm_arm64!(&mut self.jit,
-            ldr x0, [x0, #(PROC_OUTER_OFFSET as u32)];
-            cbz x0, slow;
-        );
         self.jit.bind_label(resolved.clone());
         // `&:sym` answers no FuncId, the symbol's frame in x0: the named
         // method is called straight from this frame, with no block frame
@@ -2287,19 +2332,45 @@ impl Codegen {
         );
         self.jit.b_label(&done);
 
-        // get_yield_data(vm, globals) -> x0 = outer Lfp, x1 = FuncId.
-        self.jit.bind_label(slow);
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x19;
-            mov x1, x20;
-            str x30, [sp, #-16]!;
-            mov x9, (f_yield);
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-        self.a64_resolve_invalidated_outer(0);
-        self.emit_handle_error(error); // null outer (no block given) -> error
-        self.jit.b_label(&resolved);
+        if proc.is_none() {
+            // `yield` inside a block, and to the block literal of a
+            // caller: x0 = outer Lfp (0: not answered), x1 = FuncId.
+            let yield_block = self.yield_block.clone();
+            let yield_proxy = self.yield_proxy.clone();
+            // (x30 is this unit's own return address: kept across the
+            // `bl`, as around every helper call here.)
+            self.jit.bind_label(in_block);
+            monoasm_arm64!(&mut self.jit, str x30, [sp, #-16]!;);
+            self.a64_far_branch(&yield_block, true);
+            monoasm_arm64!(&mut self.jit,
+                ldr x30, [sp], #16;
+                cbnz x0, resolved;
+                b slow;
+            );
+            self.jit.bind_label(proxy);
+            monoasm_arm64!(&mut self.jit,
+                mov x10, x(lfp);
+                str x30, [sp, #-16]!;
+            );
+            self.a64_far_branch(&yield_proxy, true);
+            monoasm_arm64!(&mut self.jit,
+                ldr x30, [sp], #16;
+                cbnz x0, resolved;
+            );
+            self.jit.bind_label(slow);
+            // get_yield_data(vm, globals) -> x0 = outer Lfp, x1 = FuncId.
+            monoasm_arm64!(&mut self.jit,
+                mov x0, x19;
+                mov x1, x20;
+                str x30, [sp, #-16]!;
+                mov x9, (f_yield);
+                blr x9;
+                ldr x30, [sp], #16;
+            );
+            self.a64_resolve_invalidated_outer(0);
+            self.emit_handle_error(error); // null outer (no block given) -> error
+            self.jit.b_label(&resolved);
+        }
 
         if let Some((args, symbol1)) = symbol1 {
             // yield_symbol_proc1(vm, globals, recv, symbol, callid) -> x0 =
@@ -2374,6 +2445,128 @@ impl Codegen {
         }
         monoasm_arm64!(&mut self.jit, exit:);
         // store_rax(ret): [lfp - off] <- x0
+        self.a64_frame_store(rax, lfp, off);
+    }
+
+    /// rax <- the `&block` parameter as a condition, or with `yields`,
+    /// whether `blk.call` on it is a `yield` (`AsmInst::BlockParamTest`;
+    /// x86 `emit_block_param_test`). Scratch: x9..x11.
+    pub(in crate::codegen::jitgen) fn emit_block_param_test(
+        &mut self,
+        outer: usize,
+        slot: SlotId,
+        yields: bool,
+    ) {
+        let lfp = GP::R14.a64().0; // x22
+        let rax = GP::Rax.a64().0; // x0
+        let slot_off = slot.0 as u32 * 8 + LFP_SELF as u32;
+        let exit = self.jit.label();
+        // x9 <- the LFP of the frame that owns the parameter.
+        if outer == 0 {
+            self.a64_lfp_into(9);
+        } else {
+            self.a64_get_outer(outer, lfp, 9);
+        }
+        if yields {
+            monoasm_arm64!(&mut self.jit, mov x(rax), #(FALSE_VALUE););
+            if slot.0 != 0 {
+                self.a64_frame_load(11, 9, slot_off);
+                monoasm_arm64!(&mut self.jit, cbnz x11, exit;);
+            }
+            self.a64_block_param_yieldable(9, &exit);
+            monoasm_arm64!(&mut self.jit, mov x(rax), #(TRUE_VALUE););
+        } else {
+            if slot.0 != 0 {
+                self.a64_frame_load(rax, 9, slot_off);
+                monoasm_arm64!(&mut self.jit, cbnz x(rax), exit;);
+            }
+            monoasm_arm64!(&mut self.jit,
+                ldur x11, [x9, #(-(LFP_BLOCK as i32))];
+                mov x(rax), #(NIL_VALUE);
+                cbz x11, exit;
+                cmp x11, #(NIL_VALUE);
+            );
+            self.jit.bcond_label(monoasm::Cond::Eq, &exit);
+            monoasm_arm64!(&mut self.jit, mov x(rax), #(TRUE_VALUE););
+        }
+        self.jit.bind_label(exit);
+    }
+
+    /// Branch to `no` unless the block of the frame whose LFP is in
+    /// `x(owner)` can be yielded to for a `blk.call`: a literal block's
+    /// proxy or a bare Symbol (an immediate; no block is 0 or nil, and a
+    /// Proc is called as one), with `Proc#call` still the builtin.
+    /// Scratch: x10, x11 (`owner` must be neither).
+    fn a64_block_param_yieldable(&mut self, owner: u32, no: &DestLabel) {
+        monoasm_arm64!(&mut self.jit,
+            ldur x11, [x(owner), #(-(LFP_BLOCK as i32))];
+            mov x10, (0b111u64);
+            tst x11, x10;
+        );
+        self.jit.bcond_label(monoasm::Cond::Eq, no);
+        monoasm_arm64!(&mut self.jit, cmp x11, #(NIL_VALUE););
+        self.jit.bcond_label(monoasm::Cond::Eq, no);
+        let no = no.clone();
+        monoasm_arm64!(&mut self.jit,
+            mov x10, (GLOBALS_PROC_CALL_REDEFINED as u64);
+            add x10, x20, x10;            // x20 = &Globals
+            ldrb w10, [x10];
+            cbnz x10, no;
+        );
+    }
+
+    /// *ret* <- the receiver of `blk.call` on the `&block` parameter
+    /// (`AsmInst::BlockParamRecv`; x86 `emit_block_param_recv`). No
+    /// `select_page`: the helper call is laid out inline and skipped when
+    /// the call is a `yield`.
+    pub(in crate::codegen::jitgen) fn emit_block_param_recv(
+        &mut self,
+        ret: SlotId,
+        outer: usize,
+        slot: SlotId,
+        using_fpr: UsingFpr,
+        pc: BytecodePtr,
+        deopt: &DestLabel,
+    ) {
+        let lfp = GP::R14.a64().0; // x22
+        let rax = GP::Rax.a64().0; // x0
+        let off = ret.0 as u32 * 8 + LFP_SELF as u32;
+        let slow = self.jit.label();
+        let exit = self.jit.label();
+        if outer == 0 {
+            self.a64_lfp_into(9);
+        } else {
+            self.a64_get_outer(outer, lfp, 9);
+        }
+        if slot.0 != 0 {
+            let slot_off = slot.0 as u32 * 8 + LFP_SELF as u32;
+            self.a64_frame_load(11, 9, slot_off);
+            monoasm_arm64!(&mut self.jit, cbnz x11, slow;);
+        }
+        self.a64_block_param_yieldable(9, &slow);
+        // The call is a `yield`: nothing reads the receiver.
+        monoasm_arm64!(&mut self.jit,
+            mov x(rax), #(TRUE_VALUE);
+            b exit;
+        );
+        self.jit.bind_label(slow);
+        self.emit_fpr_save(using_fpr, false);
+        monoasm_arm64!(&mut self.jit,
+            mov x0, x19;          // vm
+            mov x1, x20;          // globals
+        );
+        self.a64_lfp_into(2);
+        monoasm_arm64!(&mut self.jit,
+            mov x3, (pc.as_ptr() as u64);
+            str x30, [sp, #-16]!;
+            mov x9, (runtime::block_param_recv_ready as *const () as u64);
+            blr x9;               // x0 = Option<Value>
+            ldr x30, [sp], #16;
+        );
+        self.emit_fpr_restore(using_fpr, false);
+        let deopt = deopt.clone();
+        monoasm_arm64!(&mut self.jit, cbz x(rax), deopt;);
+        self.jit.bind_label(exit);
         self.a64_frame_store(rax, lfp, off);
     }
 

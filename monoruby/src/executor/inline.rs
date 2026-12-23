@@ -94,6 +94,15 @@ pub(crate) enum ElementsOp {
     First,
     /// `last` — the last element (or nil).
     Last,
+    /// `__values_pack` — what `rb_enum_values_pack` makes of the values a
+    /// block was called with: `nil` for none, the value itself for one.
+    /// Two or more are the Array, so the object is built there.
+    ValuesPack,
+    /// `__values_many` — the values a block was called with when there
+    /// are three or more, else `nil`: what `yield(*xs)` still needs of
+    /// them once `size`, `first` and `last` are read. The object is built
+    /// only for three or more.
+    ValuesMany,
     /// `Range#include?` / `member?` / `cover?` / `===` — the endpoint
     /// compare in place (`AsmInst::RangeCover`, `runtime::range_cover`).
     RangeCover,

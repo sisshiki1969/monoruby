@@ -263,24 +263,34 @@ fn time_and_date_compare_through_spaceship() {
     );
 }
 
-/// A finalized object's `object_id` must stay unique for as long as its
-/// finalizer is registered: Tempfile's `FinalizerManager` keys its open
-/// files by it, and monoruby's ids are addresses, so a recycled cell
+/// A finalized object's `object_id` must not be handed to another object
+/// before its finalizer has run: Tempfile's `FinalizerManager` keys its
+/// open files by it, and monoruby's ids are addresses, so a recycled cell
 /// handed a later Tempfile the same id and the finalizer `close`d nil
-/// (lobsters' request bodies go through `Rack::RewindableInput`).
+/// (lobsters' request bodies go through `Rack::RewindableInput`). Once
+/// the finalizer has run the cell is free again, so the ids of dead
+/// objects repeat here and do not on CRuby; the count of clashes is what
+/// the two agree on.
 #[test]
-fn finalized_object_ids_stay_unique() {
+fn finalized_object_ids_are_not_reused_before_the_finalizer() {
     run_test_once(
         r##"
-        ids = []
-        300.times do |i|
+        $live = {}
+        $clash = 0
+        def fin = proc { |id| $clash += 1 unless $live.delete(id) }
+        def make
           o = Object.new
-          ids << o.object_id
-          ObjectSpace.define_finalizer(o, proc { |id| })
-          o = nil
+          id = o.object_id
+          $clash += 1 if $live[id]
+          $live[id] = true
+          ObjectSpace.define_finalizer(o, fin)
+          nil
+        end
+        300.times do |i|
+          make
           GC.start if i % 7 == 0
         end
-        [ids.uniq.size, ids.size]
+        $clash
         "##,
     );
 }

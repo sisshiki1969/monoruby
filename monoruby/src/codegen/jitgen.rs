@@ -836,6 +836,15 @@ impl Codegen {
             ctx.frameless.failed = self.frameless_failed();
             ctx.no_deferral = std::rc::Rc::new(no_deferral.clone());
             let frame = ctx.traceir_to_asmir(frame, None);
+            // A callee whose body is still to be compiled was reported to
+            // this run as unresolved (`JitContext::ready`): what it built
+            // is not the code of this unit. Nothing of it is kept; the
+            // caller compiles those bodies and comes back.
+            let lazy = std::mem::take(&mut *ctx.lazy_callees.borrow_mut());
+            if !lazy.is_empty() {
+                self.lazy_callees = lazy;
+                return Err(CompileError);
+            }
             // Only now: every walk of this compilation answered from the
             // same set (`FramelessPolicy::failed`).
             self.note_frameless_failures(std::mem::take(&mut ctx.frameless.new_failures));
@@ -1213,6 +1222,7 @@ impl Codegen {
         if self.inline_ctx.is_empty() {
             self.pending_redo_trampolines.clear();
             self.pending_cold_stubs.clear();
+            self.outer_side_exits.clear();
         }
 
         #[cfg(all(feature = "perf", target_arch = "x86_64"))]

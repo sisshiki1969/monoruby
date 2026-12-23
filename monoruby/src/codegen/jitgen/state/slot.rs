@@ -2989,10 +2989,14 @@ impl LinkMode {
         callid: CallSiteId,
         state: &AbstractState,
         self_class: ClassId,
-    ) -> (Vec<Self>, Vec<(SlotId, IntRange)>) {
+        handover: Option<SlotBase>,
+    ) -> (
+        Vec<Self>,
+        Vec<(SlotId, VirtualSrc)>,
+        Vec<(SlotId, IntRange)>,
+    ) {
         let recv = LinkMode::S(Guarded::Class(self_class));
-        let (modes, _, ranges) = Self::from_caller_inner(store, fid, callid, state, recv, None);
-        (modes, ranges)
+        Self::from_caller_inner(store, fid, callid, state, recv, handover)
     }
 
     fn from_caller_inner(

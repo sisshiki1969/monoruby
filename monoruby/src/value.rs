@@ -1213,14 +1213,19 @@ impl Value {
     }
 
     pub(crate) fn is_kind_of(self, store: &Store, class: ClassId) -> bool {
-        let mut obj_class = Some(self.get_class_obj(store));
-        while let Some(obj_class_inner) = obj_class {
-            if obj_class_inner.id() == class {
-                return true;
-            }
-            obj_class = obj_class_inner.superclass();
+        let answer = crate::ancestry::is_a(self.get_class_obj(store), class);
+        // The class displays compiled code answers this from
+        // (`AsmInst::KindOfConst`) must say the same.
+        #[cfg(debug_assertions)]
+        if let Some(depth) = store.display_depth(class) {
+            let obj_class = self.get_class_obj(store).id();
+            assert_eq!(
+                store.display_is_a(obj_class, class, depth),
+                answer,
+                "class display of {obj_class:?} disagrees with its superclass chain about {class:?}",
+            );
         }
-        false
+        answer
     }
 
     pub fn is_nil(&self) -> bool {
@@ -2087,12 +2092,12 @@ impl Value {
         class_id: ClassId,
         obj: Value,
         method: IdentId,
-        proc: Proc,
+        pc: BytecodePtr,
         args: Vec<Value>,
         kw_args: Option<Hashmap>,
-        size: Option<Value>,
+        size: EnumSize,
     ) -> Self {
-        RValue::new_enumerator(class_id, obj, method, proc, args, kw_args, size).pack()
+        RValue::new_enumerator(class_id, obj, method, pc, args, kw_args, size).pack()
     }
 
     pub(crate) fn new_uninit_enumerator(class_id: ClassId) -> Self {

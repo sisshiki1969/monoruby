@@ -52,9 +52,17 @@ Thread / Fiber の状態遷移図(mermaid + SVG)と遷移⇔実装対応表。
 Fiber はスレッドの中でスタックを切り替える機構。スレッドとは独立だが、
 スレッド root の扱い(§2)と GC(§3.1)で関わる:
 
-- `FiberInner { handle: Box<Executor>, proc: Proc, stack: Option<NonNull<u8>> }`
+- `FiberInner { handle: Box<Executor>, proc: Proc, stack: Option<FiberStack> }`
 - 各 Fiber は **256 KiB の専用マシンスタック**(最下位ページは `mprotect(PROT_NONE)` の
   ガードページ)と、自分専用の `Executor`(VM コンテキスト: cfp、エラー情報、`$~`/`$_` など)を持つ。
+- スタックはグローバルアロケータのバッファではなく、1 本ずつの匿名 `mmap`
+  (`value/rvalue/fiber/stack.rs`)。初回の起動時に確保し、**本体が終了したら切り替え元で
+  すぐ返す**(`Fiber::switched_back`。CRuby の `fiber_stack_release` と同じ)。中断したまま
+  捨てられた Fiber(`next` を 1 回だけ呼んだ Enumerator など)のスタックは GC が回収する。
+  返されたスタックはプロセス全体のプール(最大 512 本)に入り、次の Fiber がシステムコール
+  なしで再利用する。GC のたびに、前回の GC 以降一度も使われなかった分は 16 本を残して
+  `munmap` する。malloc 起因の GC トリガには、Fiber が保持している間だけ 1 本あたり 8 KB
+  として数える(256 KiB 全体を数えると 20 本ごとに GC が走る: #2674)。
 - コンテキストスイッチは `Executor::rsp_save` フィールドの **rsp 交換**で実現する。
   スタブ(`fiber_invoker` / `resume_fiber` / `yield_fiber`)は callee-saved レジスタを
   スタックに退避してから rsp を差し替える。
