@@ -397,6 +397,14 @@ fn pow(
                 }
                 return Ok(Value::float(result));
             }
+            // `rb_rational_pow`'s `k_exact_zero_p(other)`: a Complex that
+            // equals zero is an exact zero exponent (#2852).
+            if let Some(c) = rhs.try_complex()
+                && c.re().is_zero()
+                && c.im().is_zero()
+            {
+                return Ok(Value::rational(BigInt::from(1), BigInt::from(1)));
+            }
             // Fallback: use coerce protocol when the argument is not a Numeric.
             crate::value::coerce::num_coerce_bin(
                 vm,
@@ -419,7 +427,7 @@ fn pow_by_integer(lhs: &RationalInner, exp: &BigInt) -> Result<Value> {
     use num::Zero;
     use num::bigint::Sign;
     if exp.is_zero() {
-        return Ok(Value::rational(1, 1));
+        return Ok(Value::rational(BigInt::from(1), BigInt::from(1)));
     }
     if lhs.is_zero() {
         if exp.sign() == Sign::Minus {
@@ -431,7 +439,7 @@ fn pow_by_integer(lhs: &RationalInner, exp: &BigInt) -> Result<Value> {
     let is_one = lhs.num().is_one() && lhs.den().is_one();
     let is_neg_one = *lhs.num() == IntegerRepr::Small(-1) && lhs.den().is_one();
     if is_one {
-        return Ok(Value::rational(1, 1));
+        return Ok(Value::rational(BigInt::from(1), BigInt::from(1)));
     }
     if is_neg_one {
         // (-1)^exp is 1 if exp even, -1 if odd.

@@ -108,6 +108,7 @@ impl Store {
             send_profile: false,
             send_twins: Vec::new(),
             send_twin_counts: Vec::new(),
+            protected_targets: None,
         });
         id
     }
@@ -888,6 +889,78 @@ pub struct CallSiteInfo {
     /// `send_twins` (same order), for the JIT's name dispatch
     /// (`JitContext::compile_send_name_dispatch`) to order its arms by.
     send_twin_counts: Vec<u32>,
+    /// The protected methods this site called last through a receiver,
+    /// the latest first — see [`ProtectedTarget`]. (Boxed: few sites
+    /// have one.)
+    protected_targets: Option<Box<[ProtectedTarget; PROTECTED_TARGETS]>>,
+}
+
+/// How many [`ProtectedTarget`]s a call site keeps: as many as its PMC
+/// has ways.
+const PROTECTED_TARGETS: usize = 4;
+
+impl CallSiteInfo {
+    /// The protected method this site called last through a receiver.
+    pub(crate) fn protected_target(&self) -> Option<ProtectedTarget> {
+        self.protected_targets.as_ref().map(|t| t[0])
+    }
+
+    /// What the site calls for a receiver of class *recv* when the
+    /// caller's `self` is of class *caller*, if it has resolved that pair
+    /// under the class version *version* to a protected method.
+    #[inline]
+    pub(crate) fn protected_target_for(
+        &self,
+        recv: ClassId,
+        caller: ClassId,
+        version: u32,
+    ) -> Option<FuncId> {
+        self.protected_targets.as_ref()?.iter().find_map(|t| {
+            (t.version == version && t.recv.id() == recv && t.caller == caller).then_some(t.fid)
+        })
+    }
+
+    /// Note such a resolution.
+    pub(crate) fn set_protected_target(&mut self, target: ProtectedTarget) {
+        match &mut self.protected_targets {
+            Some(targets) => {
+                targets.rotate_right(1);
+                targets[0] = target;
+            }
+            None => self.protected_targets = Some(Box::new([target; PROTECTED_TARGETS])),
+        }
+    }
+}
+
+///
+/// What a call site `recv.name` resolved to when *name* is a protected
+/// method of *recv*: whether such a call is allowed is decided by the
+/// `self` of the calling frame (`Executor::protected_callable_from`), so
+/// the answer is good for one class of receiver *and* one class of caller.
+///
+/// The site's inline cache is keyed by the receiver's class alone and
+/// one site is run by callers of several classes (a method of a module,
+/// or of a common superclass), so such a resolution never goes there
+/// (#2666): the interpreter comes back to `runtime::find_method` on every
+/// execution, which answers from here, and the JIT, whose units are
+/// compiled for one class of `self`, resolves the receiver class named
+/// here under its own (`JitContext::jit_visibility_blocks`). A site
+/// keeps the last four, for the method of a superclass that instances of
+/// several subclasses run, or call on, in turns. The cache of a generic
+/// send (`runtime::GenericSendCache`) is one per call site as well,
+/// shared by the units of every class of `self`, so a protected target
+/// has no entry there either: the compiled residual comes to
+/// `find_method` for it too.
+///
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProtectedTarget {
+    /// The receiver's class, as an inline cache names it.
+    pub(crate) recv: CachedClass,
+    /// The class of the caller's `self` the call was allowed for.
+    pub(crate) caller: ClassId,
+    /// The class version the answer was made under.
+    pub(crate) version: u32,
+    pub(crate) fid: FuncId,
 }
 
 ///

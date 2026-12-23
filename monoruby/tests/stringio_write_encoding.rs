@@ -113,3 +113,32 @@ fn jit_string_shl_mixed_encoding_with_an_uncached_receiver() {
         "##,
     );
 }
+
+// The default record separator of a buffer that is not ASCII-compatible
+// (#2601): stringio.c builds it with `rb_str_buf_cat_ascii`, which has to
+// append "\n" as a character of the buffer's encoding, not as one byte.
+#[test]
+fn stringio_lines_of_a_wide_buffer() {
+    run_test(
+        r##"
+        require "stringio"
+        res = []
+        ["UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE"].each do |enc|
+          src = "line1\nl\u0a0a2\n\nlast".encode(enc)
+          io = StringIO.new(src)
+          a = io.gets
+          res << [enc, a.b, a.encoding.to_s, a.valid_encoding?, io.pos, io.lineno]
+          res << io.gets.b << io.gets.b << io.gets.b << io.gets
+          res << StringIO.new(src).each_line.map(&:b)
+          res << StringIO.new(src).readlines.map(&:b)
+          res << StringIO.new(src).each_line(chomp: true).map(&:b)
+          res << StringIO.new(src).readlines(7).map(&:b)
+          res << StringIO.new(src).gets(nil).b
+          res << StringIO.new(src).gets("").b
+          res << StringIO.new(src).gets("\n".encode(enc)).b
+          res << (StringIO.new(src).gets("l") rescue [$!.class, $!.message])
+        end
+        res
+        "##,
+    );
+}

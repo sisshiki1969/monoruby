@@ -1019,3 +1019,38 @@ fn reject_include_and_max_of_a_walked_range() {
         EACH_USERS,
     );
 }
+
+#[test]
+fn each_enumerator_size_of_a_range_that_cannot_be_iterated() {
+    // #2675: `range_enum_size` is `Range#size`, with its TypeError.
+    run_test(
+        r##"
+        res = []
+        [(1.0..2), (1..2.5), ("a".."c"), (1..), (..1), (1...2.5), (3..1), (1..2r)].each do |r|
+          %i[each map collect flat_map collect_concat select each_slice].each do |m|
+            args = m == :each_slice ? [2] : []
+            res << (r.send(m, *args).size rescue [$!.class, $!.message])
+          end
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn reverse_each_enumerator_is_made_before_the_range_is_checked() {
+    // A Range that cannot be walked backwards raises when the Enumerator
+    // is sized or iterated (`range_reverse_size`), not when it is made;
+    // an Integer begin with a Rational end is counted.
+    run_test(
+        r##"
+        res = []
+        [(1..3), (1...3), (3..1), (1..2.5), (1..2r), (1...2r), (1.0..2), (..3), (..2.5), (..2r),
+         (1..), (nil..nil), ("a".."c"), (.."c"), (1..-Float::INFINITY)].each do |r|
+          e = r.reverse_each
+          res << e.class << (e.size rescue [$!.class, $!.message]) << (e.first(2) rescue [$!.class, $!.message])
+        end
+        res
+        "##,
+    );
+}

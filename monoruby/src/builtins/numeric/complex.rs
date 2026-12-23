@@ -927,9 +927,9 @@ pub(crate) fn exact_parts_op(
         let (re, im) = if op == IdentId::_MUL {
             comp_mul(vm, globals, a, b)?
         } else {
-            let re = vm.invoke_method_inner(globals, op, a.0, &[b.0], None, None)?;
+            let re = f_add_sub(vm, globals, op, a.0, b.0)?;
             vm.temp_push(re);
-            let im = vm.invoke_method_inner(globals, op, a.1, &[b.1], None, None)?;
+            let im = f_add_sub(vm, globals, op, a.1, b.1)?;
             (re, im)
         };
         Ok(Value::complex(
@@ -949,7 +949,7 @@ fn with_real(
     real: Value,
 ) -> Result<Value> {
     vm.with_temp_scope(|vm| {
-        let re = vm.invoke_method_inner(globals, op, a_re, &[real], None, None)?;
+        let re = f_add_sub(vm, globals, op, a_re, real)?;
         vm.temp_push(re);
         let im = if op == IdentId::_MUL {
             vm.invoke_method_inner(globals, op, a_im, &[real], None, None)?
@@ -1017,8 +1017,31 @@ fn safe_multiply(
     f_mul(vm, globals, a, b)
 }
 
+/// CRuby's `f_add`: an Integer zero answers the other operand as it is,
+/// so that a `-0.0` part keeps its sign (as `Real`'s `+` does).
 fn f_add(vm: &mut Executor, globals: &mut Globals, x: Value, y: Value) -> Result<Value> {
+    if x.try_fixnum() == Some(0) {
+        return Ok(y);
+    }
+    if y.try_fixnum() == Some(0) && (x.try_float().is_some() || x.try_rational().is_some()) {
+        return Ok(x);
+    }
     vm.invoke_method_inner(globals, IdentId::_ADD, x, &[y], None, None)
+}
+
+/// `x op y` for the parts of two operands: [`f_add`] for `+`, the
+/// operator itself for the others.
+fn f_add_sub(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    op: IdentId,
+    x: Value,
+    y: Value,
+) -> Result<Value> {
+    if op == IdentId::_ADD {
+        return f_add(vm, globals, x, y);
+    }
+    vm.invoke_method_inner(globals, op, x, &[y], None, None)
 }
 
 fn f_sub(vm: &mut Executor, globals: &mut Globals, x: Value, y: Value) -> Result<Value> {
@@ -1104,8 +1127,13 @@ fn f_divide(
     other: Value,
     quo: IdentId,
 ) -> Result<Value> {
+    // `rb_numeric_quo` divides by a Float with `fdiv`, which for a
+    // Rational part and a zero divisor is not what its `quo` answers
+    // (`1r.fdiv(-0.0)` is `Infinity`, #2852).
+    let fdiv = IdentId::get_id("fdiv");
     let f_quo = |vm: &mut Executor, globals: &mut Globals, x: Value, y: Value| {
-        vm.invoke_method_inner(globals, quo, x, &[y], None, None)
+        let id = if y.try_float().is_some() { fdiv } else { quo };
+        vm.invoke_method_inner(globals, id, x, &[y], None, None)
     };
     let (a_re, a_im) = {
         let c = self_val.as_complex();
@@ -1248,6 +1276,15 @@ fn pow(
     mut rhs: Value,
 ) -> Result<Value> {
     let self_val = lfp.self_val();
+    // `rb_complex_pow` starts with `k_exact_zero_p(other)`, where exact
+    // only means "no Float object": a Complex that equals zero is an
+    // exact zero exponent whatever its parts are (#2852).
+    if let Some(c) = rhs.try_complex()
+        && c.re().is_zero()
+        && c.im().is_zero()
+    {
+        return Ok(Value::complex(Real::from(1), Real::from(0)));
+    }
     // `rb_complex_pow`'s canonicalization of the exponent: a Rational
     // with denominator 1 is its numerator, a Complex with an exact zero
     // imaginary part its real part.
@@ -2041,6 +2078,54 @@ mod tests {
             r = 3.times.map { c ** e }
             $stderr = STDERR
             r.map { [_1.real, _1.imaginary] }.uniq
+            "##,
+        );
+    }
+
+    /// #2678: CRuby's `f_add` answers the other operand for an Integer
+    /// zero, so a `-0.0` part keeps its sign where `-0.0 + 0` would not.
+    #[test]
+    fn signed_zero_parts_meet_an_integer_zero() {
+        run_test(
+            r##"
+            c = Complex(1, 2)
+            zs = [-0.0, 0.0, 0, Complex(-0.0, 0), Complex(0, -0.0), Complex(-0.0, -0.0), Complex(0, 0), Complex(0.0, -0.0)]
+            res = []
+            zs.each do |z|
+              [c, Complex(1.0, 2.0), Complex(2, 1), Complex(-1, -2), Complex(0, 0), 0, 1, -0.0].each do |o|
+                %i[+ - * /].each do |op|
+                  [[z, o], [o, z]].each do |a, b|
+                    r = (a.send(op, b) rescue next)
+                    res << (r.is_a?(Complex) ? r.rect.map(&:to_s) : r.to_s)
+                  end
+                end
+              end
+            end
+            res
+            "##,
+        );
+    }
+
+    /// #2852: a Float divisor divides each part with `fdiv`
+    /// (`rb_numeric_quo`), and an exponent that equals zero is exact
+    /// whatever its parts are.
+    #[test]
+    fn float_divisor_and_complex_zero_exponent() {
+        run_test(
+            r##"
+            res = []
+            [Complex(1r, 0), Complex(1r, 2r), Complex(1, 0), Complex(1r, 2), Complex(3r, 2)].each do |c|
+              [-0.0, 0.0, 2.0, Complex(0.0, -0.0), Complex(2.0, 1)].each do |d|
+                res << (c / d).rect.map(&:to_s) << c.quo(d).rect.map(&:to_s) << c.fdiv(d).rect.map(&:to_s)
+              end
+            end
+            [Complex(1, 2), 2, 2r, 2.0, 2**70, 0, 0r].each do |b|
+              [Complex(0.0, 0), Complex(-0.0, 0), Complex(0, 0.0), Complex(0, 0), Complex(0.0, 0.0), 0.0].each do |e|
+                r = b ** e
+                res << [r.class, r.to_s]
+              end
+            end
+            res
             "##,
         );
     }
