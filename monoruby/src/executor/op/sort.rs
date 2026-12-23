@@ -182,9 +182,14 @@ pub(crate) fn cmp_redefined(globals: &Globals, class: ClassId) -> bool {
 /// Sort *vec* in place without running any Ruby, when [`homogeneous_ord`]
 /// classifies it. Returns whether it did.
 ///
-/// Ruby's sort is not stable, so an unstable sort is a valid answer. Each
-/// class gets its own `sort_unstable_by*` call rather than one call through
-/// a shared comparator, so the key extraction is monomorphic and inlines.
+/// CRuby's sort is glibc's merge sort (`merge_sort` below), which leaves
+/// equal elements in the order they came in, as every stable sort does:
+/// the library's stable sort gives the same Array. That order shows for
+/// Strings, which are equal and still different objects, and for Floats
+/// in `0.0` and `-0.0`; two equal Fixnums are one value, so those take
+/// the unstable sort. Each class gets its own call rather than one
+/// through a shared comparator, so the key extraction is monomorphic and
+/// inlines.
 ///
 pub(crate) fn sort_homogeneous(globals: &Globals, vec: &mut [Value]) -> bool {
     if vec.len() < 2 {
@@ -194,13 +199,13 @@ pub(crate) fn sort_homogeneous(globals: &Globals, vec: &mut [Value]) -> bool {
         // SAFETY of the unwraps here and below: `homogeneous_ord` proved
         // every element is of the class.
         Some(HomogeneousOrd::Fixnum) => vec.sort_unstable_by_key(|v| v.try_fixnum().unwrap()),
-        Some(HomogeneousOrd::String) => vec.sort_unstable_by(|a, b| {
+        Some(HomogeneousOrd::String) => vec.sort_by(|a, b| {
             crate::builtins::string::string_byte_then_encoding_cmp(
                 a.is_rstring_inner().unwrap(),
                 b.is_rstring_inner().unwrap(),
             )
         }),
-        Some(HomogeneousOrd::Float) => vec.sort_unstable_by(|a, b| {
+        Some(HomogeneousOrd::Float) => vec.sort_by(|a, b| {
             a.try_float()
                 .unwrap()
                 .partial_cmp(&b.try_float().unwrap())
@@ -212,38 +217,285 @@ pub(crate) fn sort_homogeneous(globals: &Globals, vec: &mut [Value]) -> bool {
 }
 
 ///
-/// [`sort_homogeneous`] for a *sort_by*-shaped sort: the values being
-/// ordered are the keys, and what gets permuted is `indices` into them.
-/// Returns whether it sorted.
+/// The keys of a `sort_by` that are ordered without running Ruby, as
+/// [`sort_by_key_kind`] classifies them. Each has its own sort in CRuby,
+/// and with it its own order of the elements whose keys are equal, which
+/// is what a program sees of an unstable sort (#2747).
 ///
-pub(crate) fn sort_indices_by_homogeneous_keys(
-    globals: &Globals,
-    keys: &[Value],
-    indices: &mut [usize],
-) -> bool {
-    if indices.len() < 2 {
-        return true;
-    }
-    match homogeneous_ord(globals, keys) {
-        Some(HomogeneousOrd::Fixnum) => {
-            indices.sort_unstable_by_key(|&i| keys[i].try_fixnum().unwrap())
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SortByKeys {
+    /// Every key a Fixnum: [`uniform_intro_sort`] over `i64`s.
+    Fixnum,
+    /// Every key a Float, none of them NaN: the same over `f64`s.
+    Float,
+    /// Fixnums and Floats together, or Floats with a NaN among them,
+    /// whose comparison raises: the same over [`NumKey`]s.
+    Numeric,
+    /// Every key exactly a String: CRuby's `qsort_r`, glibc's merge sort,
+    /// which keeps equal keys in order, as any stable sort does, so it
+    /// need not be that one.
+    String,
+}
+
+///
+/// Which of CRuby's two sorts `sort_by` runs for *keys*, and on what:
+/// `enum_sort_by` keeps three bits while it gathers the keys ("all
+/// Fixnum or Float", "all Float", "all Fixnum", each cleared from the
+/// start when the `<=>` it stands for is redefined) and takes its own
+/// intro sort when one is left, `qsort_r` with `OPTIMIZED_CMP` otherwise.
+/// `None` when ordering the keys may run Ruby.
+///
+pub(crate) fn sort_by_key_kind(globals: &Globals, keys: &[Value]) -> Option<SortByKeys> {
+    let (mut fix, mut flo, mut nan) = (true, true, false);
+    for k in keys {
+        if k.is_fixnum() {
+            flo = false;
+        } else if let Some(f) = k.try_float() {
+            fix = false;
+            nan |= f.is_nan();
+        } else {
+            // Exactly `String`, as in `homogeneous_ord`.
+            return (keys.iter().all(|v| {
+                v.try_rvalue()
+                    .is_some_and(|rv| rv.ty() == ObjTy::STRING && rv.class() == STRING_CLASS)
+            }) && !cmp_redefined(globals, STRING_CLASS))
+            .then_some(SortByKeys::String);
         }
-        Some(HomogeneousOrd::String) => indices.sort_unstable_by(|&a, &b| {
-            crate::builtins::string::string_byte_then_encoding_cmp(
-                keys[a].is_rstring_inner().unwrap(),
-                keys[b].is_rstring_inner().unwrap(),
-            )
-        }),
-        Some(HomogeneousOrd::Float) => indices.sort_unstable_by(|&a, &b| {
-            keys[a]
-                .try_float()
-                .unwrap()
-                .partial_cmp(&keys[b].try_float().unwrap())
-                .expect("NaN was excluded above")
-        }),
-        None => return false,
     }
-    true
+    let int_ok = || !cmp_redefined(globals, INTEGER_CLASS);
+    let flo_ok = || !cmp_redefined(globals, FLOAT_CLASS);
+    if fix {
+        int_ok().then_some(SortByKeys::Fixnum)
+    } else if flo {
+        flo_ok().then_some(if nan {
+            SortByKeys::Numeric
+        } else {
+            SortByKeys::Float
+        })
+    } else {
+        (int_ok() && flo_ok()).then_some(SortByKeys::Numeric)
+    }
+}
+
+///
+/// A Fixnum or Float key of `sort_by`, compared as CRuby's
+/// `rb_uniform_is_less` / `rb_uniform_is_larger` compare two such
+/// *VALUE*s.
+///
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NumKey {
+    Fix(i64),
+    Flo(f64),
+}
+
+impl NumKey {
+    pub(crate) fn new(v: Value) -> Option<Self> {
+        match v.try_fixnum() {
+            Some(i) => Some(NumKey::Fix(i)),
+            None => v.try_float().map(NumKey::Flo),
+        }
+    }
+
+    fn value(self) -> Value {
+        match self {
+            NumKey::Fix(i) => Value::integer(i),
+            NumKey::Flo(f) => Value::float(f),
+        }
+    }
+
+    ///
+    /// The ordering of `self` relative to *other*. A NaN is an error, and
+    /// the Float is the one that was asked (`rb_float_cmp`), so it is
+    /// "comparison of Float with 1 failed" whichever side the NaN is on.
+    ///
+    pub(crate) fn cmp(self, other: Self, store: &Store) -> Result<std::cmp::Ordering> {
+        let ord = match (self, other) {
+            (NumKey::Fix(a), NumKey::Fix(b)) => return Ok(a.cmp(&b)),
+            (NumKey::Fix(i), NumKey::Flo(f)) => match fixnum_cmp_float(i, f) {
+                Some(ord) => return Ok(ord),
+                None => return Err(cmperr(store, other.value(), self.value())),
+            },
+            (NumKey::Flo(f), NumKey::Fix(i)) => {
+                fixnum_cmp_float(i, f).map(std::cmp::Ordering::reverse)
+            }
+            (NumKey::Flo(a), NumKey::Flo(b)) => a.partial_cmp(&b),
+        };
+        ord.ok_or_else(|| cmperr(store, self.value(), other.value()))
+    }
+}
+
+///
+/// CRuby's `rb_uniform_intro_sort_2` (enum.c), the sort `sort_by` runs
+/// over keys that are all Fixnums and Floats: nothing when the keys are
+/// already in order, and otherwise a quicksort (median of three, Hoare's
+/// partition, the right part first) that hands 16 elements or fewer to an
+/// insertion sort and, past `2 * log2(n)` levels, the part it is in to a
+/// heap sort.
+///
+/// It is ported comparison by comparison: the order it leaves equal keys
+/// in is CRuby's (kept up to 16 elements, not beyond), and so is the pair
+/// a NaN is first met in, which the error names. `cmp(a, b)` is the
+/// ordering of `a` relative to `b`; an error ends the sort, and leaves
+/// *v* in no particular state.
+///
+pub(crate) fn uniform_intro_sort<K, T, E, F>(v: &mut [(K, T)], cmp: F) -> std::result::Result<(), E>
+where
+    K: Copy,
+    T: Copy,
+    F: Fn(K, K) -> std::result::Result<std::cmp::Ordering, E> + Copy,
+{
+    use std::cmp::Ordering;
+    let n = v.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let mut sorted = true;
+    for i in 1..n {
+        if cmp(v[i - 1].0, v[i].0)? == Ordering::Greater {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
+        return Ok(());
+    }
+    return quicksort(v, (n.ilog2() as usize) << 1, cmp);
+
+    fn quicksort<K, T, E, F>(v: &mut [(K, T)], d: usize, cmp: F) -> std::result::Result<(), E>
+    where
+        K: Copy,
+        T: Copy,
+        F: Fn(K, K) -> std::result::Result<Ordering, E> + Copy,
+    {
+        let less = |a: K, b: K| Ok(cmp(a, b)? == Ordering::Less);
+        let n = v.len();
+        if n <= 16 {
+            return insertion_sort(v, cmp);
+        }
+        if d == 0 {
+            return heap_sort(v, cmp);
+        }
+        let (a, b, c) = (v[0].0, v[n >> 1].0, v[n - 1].0);
+        let x = if less(a, b)? {
+            if less(b, c)? {
+                b
+            } else if less(c, a)? {
+                a
+            } else {
+                c
+            }
+        } else if less(c, b)? {
+            b
+        } else if less(a, c)? {
+            a
+        } else {
+            c
+        };
+        // `j` goes one below `i`, which may be 0.
+        let (mut i, mut j) = (0isize, n as isize - 1);
+        loop {
+            while less(v[i as usize].0, x)? {
+                i += 1;
+            }
+            while less(x, v[j as usize].0)? {
+                j -= 1;
+            }
+            if i <= j {
+                v.swap(i as usize, j as usize);
+                i += 1;
+                j -= 1;
+            }
+            if i > j {
+                break;
+            }
+        }
+        let (i, j) = (i as usize, (j + 1) as usize);
+        if n - j > 1 {
+            quicksort(&mut v[j..], d - 1, cmp)?;
+        }
+        if i > 1 {
+            quicksort(&mut v[..i], d - 1, cmp)?;
+        }
+        Ok(())
+    }
+
+    fn insertion_sort<K, T, E, F>(v: &mut [(K, T)], cmp: F) -> std::result::Result<(), E>
+    where
+        K: Copy,
+        T: Copy,
+        F: Fn(K, K) -> std::result::Result<Ordering, E> + Copy,
+    {
+        let less = |a: K, b: K| Ok(cmp(a, b)? == Ordering::Less);
+        for index in 1..v.len() {
+            let tmp = v[index];
+            let mut j = index;
+            if less(tmp.0, v[0].0)? {
+                v.copy_within(0..index, 1);
+                j = 0;
+            } else {
+                // Ends at `v[0]` at the latest, which the test above
+                // found not to be greater.
+                while less(tmp.0, v[j - 1].0)? {
+                    v[j] = v[j - 1];
+                    j -= 1;
+                }
+            }
+            v[j] = tmp;
+        }
+        Ok(())
+    }
+
+    /// Sift `v[offset]` down the heap `v[..=last]`.
+    fn heap_down<K, T, E, F>(
+        v: &mut [(K, T)],
+        mut offset: usize,
+        last: usize,
+        cmp: F,
+    ) -> std::result::Result<(), E>
+    where
+        K: Copy,
+        T: Copy,
+        F: Fn(K, K) -> std::result::Result<Ordering, E> + Copy,
+    {
+        let less = |a: K, b: K| Ok(cmp(a, b)? == Ordering::Less);
+        let tmp = v[offset];
+        loop {
+            let mut c = (offset << 1) + 1;
+            if c > last {
+                break;
+            }
+            if c < last && less(v[c].0, v[c + 1].0)? {
+                c += 1;
+            }
+            if !less(tmp.0, v[c].0)? {
+                break;
+            }
+            v[offset] = v[c];
+            offset = c;
+        }
+        v[offset] = tmp;
+        Ok(())
+    }
+
+    fn heap_sort<K, T, E, F>(v: &mut [(K, T)], cmp: F) -> std::result::Result<(), E>
+    where
+        K: Copy,
+        T: Copy,
+        F: Fn(K, K) -> std::result::Result<Ordering, E> + Copy,
+    {
+        let n = v.len();
+        if n < 2 {
+            return Ok(());
+        }
+        for offset in (0..n >> 1).rev() {
+            heap_down(v, offset, n - 1, cmp)?;
+        }
+        for offset in (1..n).rev() {
+            v.swap(0, offset);
+            heap_down(v, 0, offset - 1, cmp)?;
+        }
+        Ok(())
+    }
 }
 
 ///
