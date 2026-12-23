@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-dcf88c6b.js";
+            window.path_to_searchindex_js = "../searchindex-833bbb54.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -213,7 +213,14 @@
 <ul>
 <li><strong>ランタイム</strong>（<code>codegen/runtime/args.rs</code> の <code>bind_lone_block_arg</code>）: 呼び出し側の <code>set_callee_frame_arguments</code> と、Rust から呼ぶ側の <code>invoker_arguments_inner</code> が、キーワードの無い呼び出しについて最初に試す。インタプリタ、<code>Proc#call</code>、Rust で書かれたイテレータがここを通る。</li>
 <li><strong>JIT、<code>x</code> のクラスが分かっている場合</strong>（<code>JitContext::yield_lone_arg</code>）: <code>yield x</code> の呼び出しサイトには、展開しない印（<code>CallSiteInfo::no_expand</code>）の付いた双子のサイト（<code>CallSiteInfo::yield_scalar</code>）がある。クラスが変換されないと分かれば双子のサイトでコンパイルする。<code>Store::is_simple_call</code> が真になるので、引数の直接コピー、ブロックのフレームなし化、ブロック側への型の受け渡しがそのまま効く。</li>
-<li><strong>JIT、<code>x</code> のクラスが分からない場合</strong>（<code>AsmInst::YieldArrayExpand</code>）: 実行時に、Array なら要素をインラインで展開し、それ以外は <code>runtime::yield_arg_is_scalar</code>（メモを引くだけ）に尋ねて、変換されないクラスなら最初の仮引数に書く。即値の 6 クラス（Integer、Float、Symbol、nil、true、false）がどれも変換されないことをコンパイル時に確認できたときは、即値は尋ねずに書く（<code>imm_scalar</code>）。必須仮引数だけのブロックが対象で、それ以外は汎用の束縛処理（上のランタイムの近道を含む）に進む。</li>
+<li><strong>JIT、<code>x</code> のクラスが分からない場合</strong>（<code>AsmInst::YieldArrayExpand</code>）: 実行時に、Array なら要素をインラインで展開し、それ以外は <code>runtime::yield_arg_is_scalar</code>（メモを引くだけ）に尋ねて、変換されないクラスなら最初の仮引数に書く。即値の 6 クラス（Integer、Float、Symbol、nil、true、false）がどれも変換されないことをコンパイル時に確認できたときは、即値は尋ねずに書く（<code>imm_scalar</code>）。対象は位置仮引数だけのブロック（キーワードを受け取らないもの）で、展開しない値の束縛はコンパイル時に決まる（<code>LoneArgFill</code>: 値の入る仮引数、nil にする必須・post 仮引数、未設定のままにする省略可能仮引数、空の Array を作る rest 仮引数）。Array の展開をインラインで行うのは必須仮引数だけのブロックで、省略可能・rest・post 仮引数のあるブロックへの Array は汎用の束縛処理（上のランタイムの近道を含む）に進む。</li>
+</ul>
+<h3 id="splat-のある-yield"><a class="header" href="#splat-のある-yield">splat のある <code>yield</code></a></h3>
+<p><code>yield(*v)</code> の値の個数は <code>v</code> を展開して初めて決まり、1 個だけになれば上の規則が適用される（<code>yield(*[x])</code> は <code>yield x</code> と同じ）。</p>
+<ul>
+<li><strong>ランタイム</strong>（<code>bind_splat_args</code>）: <code>set_callee_frame_arguments</code> が、キーワードの無い splat つきの呼び出しを、キーワードを受け取らない呼び出し先について最初に試す。splat が 1 個だけなら Array のバッファからそのまま束縛する。Array でない splat 対象、<code>ruby2_keywords</code> の Hash で終わる並び、<code>to_ary</code> を尋ねる必要のある 1 個の値は一般の経路に残す。メソッド呼び出し（<code>f(*a)</code>）もここを通る。</li>
+<li><strong>JIT、ブロックがコンパイル時に分かっている場合</strong>: <code>YieldArrayExpand</code> を splat の対象に使う（<code>LoneArgFill::splat</code>）。対象が Array で、最後の要素が <code>ruby2_keywords</code> の Hash でなければ、要素 1 個ならその要素を「1 個の値」として上の経路に流し、それ以外の個数なら（必須仮引数だけのブロックでは）そのまま展開する。</li>
+<li><strong>JIT、ブロックが分からない場合</strong>（汎用の <code>yield</code>、<code>AsmInst::Yield::splat</code>）: 引数が <code>*v</code> だけのとき、ブロックが必須仮引数だけで <code>v</code> の要素数がその個数に等しく、最後の要素が <code>ruby2_keywords</code> の Hash でなければ、要素を機械語でコピーする。必須仮引数だけのブロックに同じ個数の値を渡すなら展開は起きない（1 個の値は 1 個の仮引数に入る）ので、<code>to_ary</code> を尋ねる場面は無い。それ以外は <code>jit_handle_arguments_no_block</code> に進む。 <code>f.call(*v)</code> も <code>Proc#call</code> が汎用の <code>yield</code> としてコンパイルされる（<code>doc/block_call.md</code>）ので同じ経路を通り、lambda は個数が一致したときだけコピーされる（一致しなければ汎用の束縛が ArgumentError を出す）。</li>
 </ul>
 <p>JIT の 2 つは「クラスが変換されない」という前提をコードに焼き込むので、<code>no_conversion</code> が見た 4 つのメソッド解決を <code>JitContext::assume_no_conversion</code> で記録し、クラスバージョンのガードを置く。あとから <code>to_ary</code> や <code>method_missing</code> が定義されると、サルベージ（<code>doc/jit_invalidation.md</code> §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は <code>doc/singleton_class_facts.md</code> の仕組みがクラスの証明ごと取り消す。</p>
 <h2 id="callee側の処理"><a class="header" href="#callee側の処理">Callee側の処理</a></h2>
