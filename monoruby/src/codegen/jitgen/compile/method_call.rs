@@ -5261,29 +5261,35 @@ impl AbstractState {
                 let error = ir.new_error(self);
                 ir.push(AsmInst::SetArguments { callid, callee_fid });
                 ir.handle_error(error);
-            } else {
+            } else if callsite.kw_len() != 0 || callsite.hash_splat_pos().len() > 1 {
+                // The site passes keywords the in-line fill's one guard
+                // (`kwrest_guard`, a nil `**kwrest`) does not see: the
+                // zsuper of `def m(*a, k: 1)` passes `k:`. They become
+                // the callee's keywords or its last positional argument,
+                // which the forwarding helper's keyword path binds.
                 let error = ir.new_error(self);
-                if false {
-                    // Eager (the `...` Array really was materialized): the
-                    // bind length is only known at run time, so anything but
-                    // a plain req-only callee — optional params, a `*rest`
-                    // to size, or a `**kwrest` slot to initialize — keeps the
-                    // proven specialized runtime helper. The inline fast path
-                    // below guards on an exact length and would have to
-                    // re-derive all of that at run time.
-                    ir.push(AsmInst::SetArgumentsForwardedHelper { callid, callee_fid });
-                } else {
-                    ir.push(AsmInst::SetArgumentsForwarded {
-                        callid,
-                        callee_fid,
-                        recv,
-                        args,
-                        lead_num,
-                        kwrest_guard,
-                        deferred_src,
-                        kw_route: None,
-                    });
-                }
+                ir.push(AsmInst::SetArgumentsForwardedHelper { callid, callee_fid });
+                ir.handle_error(error);
+            } else {
+                // Eager (the `...` Array really was materialized): the
+                // bind length is only known at run time. The lowering
+                // takes any length the callee does — a range for one with
+                // optional parameters, a lower bound for one with a
+                // `*rest` — and initializes a bare `**kwrest` slot once it
+                // has seen that no keyword is forwarded (`kwrest_guard`);
+                // what it leaves goes to the forwarding helper
+                // (`jit_forwarded_set_arguments`).
+                let error = ir.new_error(self);
+                ir.push(AsmInst::SetArgumentsForwarded {
+                    callid,
+                    callee_fid,
+                    recv,
+                    args,
+                    lead_num,
+                    kwrest_guard,
+                    deferred_src,
+                    kw_route: None,
+                });
                 ir.handle_error(error);
             }
         } else if callsite.forwarding
@@ -5345,19 +5351,29 @@ impl AbstractState {
             && (!callee.is_rest() || callee.is_explicit_rest())
             && (0..callee.kw_names().len()).all(|i| !callee.kw_is_required(i))
         {
-            // Plain trailing-splat call `g(x.., *ary)` into a req-only
-            // callee — `item_check(*node)`-style recursion is this shape on
-            // every call. The eager `SetArgumentsForwarded` lowering fits
-            // it exactly: if at run time the splat operand is an `Array` of
-            // exactly `req_num - lead_num` elements, the leading args and
-            // the elements copy straight into the callee frame; any other
-            // length or a non-Array operand (whose bind may coerce or
-            // raise) falls back to the generic runtime inside the emitted
-            // code. No keywords exist on either side (`kw_may_exists` /
-            // `no_keyword`), so no kw-rest guard is needed. An Array
-            // whose last element is a `ruby2_keywords` Hash still carries
-            // keywords in flight, for which this callee gets an unflagged
-            // copy: the lowering leaves that Array to the runtime too. A
+            // Plain trailing-splat call `g(x.., *ary)` into a callee
+            // without post parameters — `item_check(*node)`-style
+            // recursion is this shape on every call, and so is every
+            // `o.m(*args)` of a delegator. The eager
+            // `SetArgumentsForwarded` lowering fits it: if at run time
+            // the splat operand is an `Array` of a length the callee
+            // takes (`FuncInfo::splat_layout`: exactly
+            // `req_num - lead_num` for a req-only callee, up to
+            // `reqopt_num - lead_num` with optional parameters, any
+            // number from `req_num - lead_num` with an explicit `*rest`),
+            // the leading args and the elements copy straight into the
+            // callee frame, natives included (same frame protocol); any
+            // other length or a non-Array operand (whose bind may coerce
+            // or raise) falls back to the generic runtime inside the
+            // emitted code. The site passes no keyword (`kw_may_exists`),
+            // so no kw-rest guard is needed and the callee's keyword
+            // parameters are all left unbound — which a required keyword
+            // forbids (the runtime raises for it). An Array whose last
+            // element is a `ruby2_keywords` Hash still carries keywords
+            // in flight: the lowering leaves that Array to the runtime
+            // too. An *implicit* rest (`|a,|`) takes no surplus, and a
+            // block-style callee auto-splats a lone Array
+            // (`single_arg_expand`); neither is modelled. A
             // non-forwarding splat operand is an ordinary evaluated slot,
             // so no source routing applies either.
             self.materialize_virtual_args(ir, callsite);

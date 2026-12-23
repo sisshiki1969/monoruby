@@ -975,6 +975,39 @@ pub(crate) struct ForwardedLayout {
     pub kw_rest: Option<SlotId>,
 }
 
+///
+/// Callee-frame layout of a call whose last positional argument is a
+/// splat `Array` of a length only known at run time. See
+/// `FuncInfo::splat_layout`.
+///
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SplatLayout {
+    /// The fewest elements the splat must supply: the required
+    /// parameters the leading arguments do not cover.
+    pub min: usize,
+    /// The most elements the required and optional parameters take.
+    /// Anything past it goes to `rest`.
+    pub max: usize,
+    /// The callee's `*rest`: its positional slot, and whether an empty
+    /// one is the `None` sentinel instead of an empty `Array` (a
+    /// variadic native).
+    pub rest: Option<(u16, bool)>,
+    /// The callee's keyword parameters (first register, count). The
+    /// site passes no keyword, so every one is left unbound for the
+    /// callee prologue to default.
+    pub kw: (SlotId, usize),
+    /// The callee's bare `**kwrest` slot, initialized to `nil`.
+    pub kw_rest: Option<SlotId>,
+}
+
+impl SplatLayout {
+    /// Does the callee take a fixed number of elements and nothing
+    /// else? Then the bind is a copy of that many values.
+    pub(crate) fn is_exact(&self) -> bool {
+        self.min == self.max && self.rest.is_none() && self.kw.1 == 0 && self.kw_rest.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FuncInfo {
     /// function data.
@@ -1496,6 +1529,31 @@ impl FuncInfo {
                     src_offset: bound - lead_num,
                     len: n - bound,
                 }),
+            kw_rest: self.kw_rest(),
+        }
+    }
+
+    ///
+    /// The layout of a bind of `lead_num` leading arguments followed by
+    /// one splat `Array`, for a callee without post parameters or
+    /// required keywords, at a site that passes no keyword (the gate in
+    /// `jitgen/compile/method_call.rs` also guarantees
+    /// `reqopt >= lead_num`).
+    ///
+    /// The leading arguments fill the first positional slots, so an
+    /// `Array` of `len` elements binds without a look at the call site
+    /// when `min <= len` and either `len <= max` or the callee has a
+    /// `*rest`: its first `min(len, max)` elements go to the next
+    /// required and optional slots, the optional slots it does not
+    /// reach get the `None` sentinel, and the surplus becomes the rest
+    /// `Array`.
+    ///
+    pub(crate) fn splat_layout(&self, lead_num: usize) -> SplatLayout {
+        SplatLayout {
+            min: self.req_num().saturating_sub(lead_num),
+            max: self.reqopt_num() - lead_num,
+            rest: self.rest_pos().map(|pos| (pos, self.native_rest_optional())),
+            kw: (self.kw_reg_pos(), self.kw_names().len()),
             kw_rest: self.kw_rest(),
         }
     }

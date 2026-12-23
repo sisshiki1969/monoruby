@@ -316,6 +316,7 @@ mod sort_fast_path;
 mod spaceship_inline;
 mod spawn_fds;
 mod spec_conformance;
+mod splat_call;
 mod spliced_exit_chain;
 mod spliced_exit_claim;
 mod spliced_exit_delivery;

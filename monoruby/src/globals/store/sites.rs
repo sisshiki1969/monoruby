@@ -124,14 +124,13 @@ impl Store {
     fn new_send_twin(&mut self, callid: CallSiteId, name: IdentId) -> CallSiteId {
         let cs = &self[callid];
         let count = cs.pos_num - 1;
-        let splat_pos = cs.splat_pos().iter().map(|p| p - 1).collect();
         self.new_callsite(
             Some(name),
             cs.bc_pos,
             count,
             SlotId(0),
             indexmap::IndexMap::default(),
-            splat_pos,
+            vec![],
             vec![],
             vec![],
             cs.block_fid,
@@ -191,11 +190,7 @@ impl Store {
     pub(crate) fn open_send_profile(&mut self, callid: CallSiteId) {
         let cs = &mut self.callsite_info[callid.0 as usize];
         if cs.send_direct.is_none()
-            && (cs.is_simple()
-                || (cs.kw_len() == 0
-                    && cs.block_arg.is_none()
-                    && cs.pos_num >= 2
-                    && cs.splat_pos() == [cs.pos_num - 1]))
+            && cs.is_simple()
             && cs.block_fid.is_none()
             && !cs.forwarding
             && cs.pos_num > 0

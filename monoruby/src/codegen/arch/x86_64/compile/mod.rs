@@ -295,8 +295,9 @@ impl Codegen {
                 let offset = store[callee_fid].get_offset();
                 // D1 source-routed: the whole bind is a compile-time
                 // constant (see `forwarded_deferred_layout`). Eager: the
-                // gate guarantees a plain req-only callee with
-                // `req_num() >= lead_num`, so the length guard is exact.
+                // length is the operand's at run time (`splat_layout`); a
+                // plain req-only callee takes exactly `req_num() - lead_num`
+                // elements, which the lowering guards on.
                 let layout = deferred_src.map(|(_, len)| {
                     store[callee_fid].forwarded_deferred_layout(lead_num, len as usize)
                 });
@@ -304,23 +305,8 @@ impl Codegen {
                     Some(l) => l.from_src,
                     None => store[callee_fid].req_num().saturating_sub(lead_num),
                 };
-                let shape = {
-                    let callee = &store[callee_fid];
-                    let max = callee.reqopt_num() - lead_num;
-                    let kw_pos = callee.kw_reg_pos();
-                    let kw_none: Vec<SlotId> =
-                        (0..callee.kw_names().len()).map(|i| kw_pos + i).collect();
-                    let kw_rest = callee.kw_rest();
-                    method_call::SplatShape {
-                        max,
-                        rest: callee
-                            .rest_pos()
-                            .map(|p| (p as usize, callee.native_rest_optional())),
-                        kw_none,
-                        kw_rest,
-                        forwarding: store[callid].forwarding,
-                    }
-                };
+                let splat = store[callee_fid].splat_layout(lead_num);
+                let forwarding = store[callid].forwarding;
                 // K1: pair the routed caller slots with the callee's kw
                 // register base.
                 let kw_route = kw_route.map(|route| (store[callee_fid].kw_reg_pos(), route));
@@ -336,7 +322,8 @@ impl Codegen {
                     kwrest_guard,
                     deferred_src,
                     kw_route,
-                    shape,
+                    splat,
+                    forwarding,
                 );
             }
         }
