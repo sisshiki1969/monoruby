@@ -14966,18 +14966,7 @@ fn unpack_offset(
 fn dump(_: &mut Executor, _: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
     let inner = self_.as_rstring_inner();
-    // A non-ASCII-compatible encoding cannot be recovered from the
-    // escaped bytes alone, so CRuby appends the call that restores it
-    // and the dumped form carries UTF-8 instead of the receiver's.
-    let dumped = if inner.encoding().is_ascii_compatible() {
-        format!(r#""{}""#, inner.dump())
-    } else {
-        format!(
-            r#""{}".dup.force_encoding("{}")"#,
-            inner.dump(),
-            inner.encoding().name()
-        )
-    };
+    let dumped = inner.dump_quoted();
     // CRuby keeps the receiver's encoding on the (all-ASCII) dumped
     // form for ASCII-compatible encodings; the form that carries the
     // `force_encoding` call is BINARY (`rb_str_dump` gives it
