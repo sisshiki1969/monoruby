@@ -3383,13 +3383,13 @@ fn read(
                         // in the buffer.
                         if let Some(done) = done {
                             let done = prepend_pending(done, &pending);
-                            *out.as_rstring_inner_mut() = (*done.as_rstring_inner()).clone();
+                            out.replace_with_inner((*done.as_rstring_inner()).clone());
                         }
                         return Err(err);
                     }
                 };
                 let tagged = prepend_pending(tagged, &pending);
-                *out.as_rstring_inner_mut() = (*tagged.as_rstring_inner()).clone();
+                out.replace_with_inner((*tagged.as_rstring_inner()).clone());
             }
             if eof_nil { Ok(Value::nil()) } else { Ok(out) }
         }

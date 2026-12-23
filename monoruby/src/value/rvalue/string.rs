@@ -4157,6 +4157,23 @@ impl RStringInner {
         unsafe { &mut self.content.owned }
     }
 
+    /// [`Self::owned_mut`] for an append of `additional` bytes: a shared
+    /// view is detached into a buffer that already has the room, sized as
+    /// `SmallVec` would have grown it, so the copy-on-write and the growth
+    /// are one allocation and one copy instead of an exact-fit copy that
+    /// the append reallocates at once.
+    #[inline]
+    fn owned_mut_for_append(
+        &mut self,
+        additional: usize,
+    ) -> &mut SmallVec<[u8; STRING_INLINE_CAP]> {
+        if self.content.is_shared() {
+            self.uniquify_with_room(additional);
+        }
+        // SAFETY: owned is the live variant (just uniquified if needed).
+        unsafe { &mut self.content.owned }
+    }
+
     /// Grow the owned buffer so it can hold `cap` bytes without
     /// reallocating — `String.new(capacity:)`'s allocation hint. A
     /// shared view is detached first: a sharer has no buffer of its own
@@ -4387,6 +4404,39 @@ impl RStringInner {
         }
     }
 
+    /// [`Self::uniquify`] ahead of an append of `additional` bytes: the
+    /// owned buffer gets the capacity `SmallVec::reserve` would grow an
+    /// exact-fit copy to.
+    fn uniquify_with_room(&mut self, additional: usize) {
+        debug_assert!(self.content.is_shared());
+        let bytes = self.content.as_slice();
+        let cap = bytes
+            .len()
+            .checked_add(additional)
+            .and_then(usize::checked_next_power_of_two)
+            .expect("capacity overflow");
+        // A `Vec` of that capacity, adopted as it is: one allocation and
+        // one copy (`SmallVec::with_capacity` goes through its general
+        // `try_grow`).
+        let mut buf = Vec::<u8>::with_capacity(cap);
+        // SAFETY: `cap >= bytes.len()`, and a fresh allocation cannot
+        // overlap the root's buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), bytes.len());
+            buf.set_len(bytes.len());
+        }
+        // Plain assignment, as in `uniquify`.
+        self.content = StringContent::from_owned(SmallVec::from_vec(buf));
+    }
+
+    /// [`Self::detach`] for a caller about to append (the JIT's inline
+    /// `String#<<`): the owned buffer has room to grow into.
+    pub(crate) fn detach_for_append(&mut self) {
+        if self.content.is_shared() {
+            self.uniquify_with_room(1);
+        }
+    }
+
     pub fn encoding(&self) -> Encoding {
         self.ty
     }
@@ -4414,11 +4464,11 @@ impl RStringInner {
         }
     }
 
-    /// A copy of the bytes under `enc`, for a conversion that changes
+    /// Read the same bytes under `enc`, for a conversion that changes
     /// none of them. The code range is carried over where it still
     /// holds: under the same encoding, and for 7-bit text between two
     /// ASCII-compatible ones.
-    pub(crate) fn copy_under(&self, enc: Encoding) -> RStringInner {
+    pub(crate) fn retag_under(&mut self, enc: Encoding) {
         let cr = match self.cr.get() {
             cr if enc == self.ty => cr,
             CodeRange::SevenBit if self.ty.is_ascii_compatible() && enc.is_ascii_compatible() => {
@@ -4426,7 +4476,8 @@ impl RStringInner {
             }
             _ => CodeRange::Unknown,
         };
-        RStringInner::from(SmallVec::from_slice(self.as_bytes()), enc, cr)
+        self.ty = enc;
+        self.cr.set(cr);
     }
 
     /// Returns the cached code range, computing it on first call.
@@ -5456,7 +5507,7 @@ impl RStringInner {
             // piece is Broken -- fall back to lazy re-classify.
             _ => CodeRange::Unknown,
         };
-        buf_append(self.owned_mut(), other.as_bytes());
+        buf_append(self.owned_mut_for_append(other.len()), other.as_bytes());
         self.ty = result_enc;
         self.cr.set(new_cr);
         Ok(())
@@ -5489,7 +5540,7 @@ impl RStringInner {
             }
             _ => CodeRange::Unknown,
         };
-        buf_append(self.owned_mut(), slice);
+        buf_append(self.owned_mut_for_append(slice.len()), slice);
         self.cr.set(new_cr);
         Ok(())
     }
@@ -5498,7 +5549,7 @@ impl RStringInner {
     /// `String#append_as_bytes` where deliberately producing
     /// "broken" sequences in the receiver's encoding is permitted.
     pub fn extend_from_slice_no_validate(&mut self, slice: &[u8]) {
-        self.owned_mut().extend_from_slice(slice);
+        buf_append(self.owned_mut_for_append(slice.len()), slice);
         self.cr.set(CodeRange::Unknown);
     }
 
@@ -5532,7 +5583,7 @@ impl RStringInner {
             }
             _ => CodeRange::Unknown,
         };
-        self.owned_mut().extend_from_slice(slice);
+        buf_append(self.owned_mut_for_append(slice.len()), slice);
         self.cr.set(new_cr);
     }
 
@@ -5824,9 +5875,27 @@ impl RStringInner {
             CodeRange::SevenBit | CodeRange::Valid => CodeRange::Valid,
             _ => CodeRange::Unknown,
         };
-        self.owned_mut().extend_from_slice(bytes);
+        buf_append(self.owned_mut_for_append(bytes.len()), bytes);
         self.cr.set(cr);
     }
+}
+
+/// Whether a String made of `len` bytes of `parent` (a substring, or a
+/// copy of the whole) is a view of `parent`'s buffer rather than a copy
+/// of the bytes.
+///
+/// Share only when the copy would have to heap-allocate anyway (an
+/// inline copy is at most STRING_INLINE_CAP bytes and cheaper than a
+/// root allocation + GC edge). An fstring is never turned into a view
+/// (see `RStringInner::fstring_copy`): one whose buffer has no spare
+/// byte, and so cannot serve as its own root, is copied from instead.
+#[inline]
+fn shares_buffer(parent: Value, len: usize) -> bool {
+    let inner = parent.as_rstring_inner();
+    len > STRING_INLINE_CAP
+        && (inner.is_shared()
+            || (inner.owned_spilled()
+                && !(inner.owned_capacity() == inner.len() && parent.rvalue().is_fstr())))
 }
 
 ///
@@ -5846,17 +5915,7 @@ pub(crate) fn string_substring(mut parent: Value, start: usize, end: usize) -> V
     let len = end - start;
     let ty = inner.encoding();
     let cr = RStringInner::propagated_cr(inner, start, end);
-    // Share only when the copy would have to heap-allocate anyway
-    // (an inline copy is at most STRING_INLINE_CAP bytes and cheaper
-    // than a root allocation + GC edge). An fstring is never turned
-    // into a view (see `RStringInner::fstring_copy`): one whose buffer
-    // has no spare byte, and so cannot serve as its own root, is copied
-    // from instead.
-    if len > STRING_INLINE_CAP
-        && (inner.is_shared()
-            || (inner.owned_spilled()
-                && !(inner.owned_capacity() == inner.len() && parent.rvalue().is_fstr())))
-    {
+    if shares_buffer(parent, len) {
         let (root, base) = ensure_shared_root(&mut parent, false);
         // SAFETY: `base..base+parent.len()` is a live range of the
         // root's heap buffer and `start..end` is within it.
@@ -5869,6 +5928,79 @@ pub(crate) fn string_substring(mut parent: Value, start: usize, end: usize) -> V
             cr,
         ))
     }
+}
+
+/// The length from which a copy of a whole *mutable* String shares its
+/// buffer ([`string_copy_inner`]).
+///
+/// Sharing a mutable String costs a hidden root (one more cell, ~200
+/// instructions with its collection) the first time, and the String pays
+/// for a buffer of its own if it is written to afterwards — `snapshot =
+/// buf.dup; buf << more` is ~400 instructions (50-90 ns) dearer shared
+/// than copied, at any length. What sharing saves is the copy, which
+/// grows with the length: ~300 instructions (15 ns) at 256 bytes, ~540
+/// (50 ns) at 1 KiB, 17,000 (700 ns) at 16 KiB. From 1 KiB up the saving
+/// is at least what the worst pattern loses. (CRuby copies a String that
+/// fits its object slot, up to ~600 bytes, and shares a longer one.)
+pub(crate) const STRING_SHARE_COPY_MIN: usize = 1024;
+
+///
+/// The content of a copy of the whole String `src`: what `dup`, `clone`,
+/// `String.new(src)`, `replace` and a conversion that changes no byte
+/// (`encode` to the receiver's own encoding) give the copy.
+///
+/// A long String shares its buffer with the copy instead of handing it a
+/// copy of the bytes, as CRuby's `str_duplicate` does (#2710): `src`
+/// becomes a copy-on-write view of a hidden frozen root (or serves as
+/// the root itself when it is frozen), exactly as when a substring is
+/// taken from it ([`string_substring`]), and the copy is another view of
+/// the whole of it, with `src`'s encoding and cached code range.
+/// Whichever of the two is written to first pays for its own buffer then
+/// (`RStringInner::owned_mut`); a copy that is only read never does.
+///
+/// "Long" is anything past the inline capacity for a frozen `src`, which
+/// can never be written to and, with a spare byte in its buffer, needs
+/// no root either (`+CONSTANT`, `CONSTANT.dup`), and
+/// [`STRING_SHARE_COPY_MIN`] for a mutable one. A shorter String, and an
+/// fstring that cannot be its own root, are copied as before.
+///
+/// The result may hold a reference to a root: stored into a String that
+/// already exists it needs the write barrier (`Value::replace_with_inner`).
+///
+#[inline(always)]
+pub(crate) fn string_copy_inner(src: Value) -> RStringInner {
+    if copy_shares_buffer(src) {
+        share_whole(src)
+    } else {
+        // A view's clone is one more view of its root.
+        src.as_rstring_inner().clone()
+    }
+}
+
+/// Whether a copy of the whole String `src` is made by [`share_whole`]
+/// rather than by cloning its content ([`string_copy_inner`]'s rule).
+#[inline(always)]
+pub(crate) fn copy_shares_buffer(src: Value) -> bool {
+    let inner = src.as_rstring_inner();
+    // The copies are of short Strings mostly: one that lives inline sees
+    // a single test here.
+    if !inner.owned_spilled() {
+        return false;
+    }
+    let len = inner.len();
+    len > STRING_INLINE_CAP
+        && (len >= STRING_SHARE_COPY_MIN || src.rvalue().is_frozen())
+        && !(inner.owned_capacity() == len && src.rvalue().is_fstr())
+}
+
+/// [`string_copy_inner`] of a String that shares its buffer
+/// ([`copy_shares_buffer`]).
+#[inline(never)]
+pub(crate) fn share_whole(mut src: Value) -> RStringInner {
+    let inner = src.as_rstring_inner();
+    let (len, ty, cr) = (inner.len(), inner.ty, inner.cr.get());
+    let (root, base) = ensure_shared_root(&mut src, false);
+    RStringInner::from_shared(root, base, len, ty, cr)
 }
 
 ///
@@ -9859,6 +9991,139 @@ mod shared_string_tests {
         assert_eq!(m, 64);
         assert_eq!(unsafe { *q.add(m) }, 0);
         assert_eq!(unsafe { std::slice::from_raw_parts(q, m) }, &src[64..128]);
+    }
+
+    /// #2710: a copy of a whole long String is a view of its buffer. A
+    /// mutable one shares from `STRING_SHARE_COPY_MIN` bytes, through a
+    /// hidden root; below that it is copied.
+    #[test]
+    fn copy_of_a_long_mutable_string_shares_its_buffer() {
+        let _globals = Globals::new_test();
+        let src = "m".repeat(STRING_SHARE_COPY_MIN);
+        let mut parent = Value::string(src.clone());
+        let addr = parent.as_rstring_inner().as_ptr();
+        let _ = parent.as_rstring_inner().code_range();
+        let mut copy = string_copy_inner(parent);
+        assert!(copy.is_shared());
+        assert!(parent.as_rstring_inner().is_shared());
+        let root = copy.shared_root().unwrap();
+        assert!(root.is_frozen());
+        assert_eq!(parent.as_rstring_inner().shared_root(), Some(root));
+        // The whole of it, in place, with the encoding and the cached
+        // code range of the original.
+        assert_eq!(copy.as_ptr(), addr);
+        assert_eq!(copy.len(), src.len());
+        assert_eq!(copy.encoding(), parent.as_rstring_inner().encoding());
+        assert_eq!(copy.cr.get(), CodeRange::SevenBit);
+        // A second copy is one more view of the same root.
+        let again = string_copy_inner(parent);
+        assert_eq!(again.shared_root(), Some(root));
+        // Writing to the copy leaves the original alone, and the other
+        // way round.
+        copy.set_byte(0, b'X');
+        assert!(!copy.is_shared());
+        assert_eq!(parent.as_rstring_inner().as_bytes(), src.as_bytes());
+        parent.as_rstring_inner_mut().set_byte(1, b'Y');
+        assert!(!parent.as_rstring_inner().is_shared());
+        assert_eq!(again.as_bytes(), src.as_bytes());
+        assert_eq!(&copy.as_bytes()[..2], b"Xm");
+
+        // One byte shorter: a copy of the bytes, and the original stays
+        // the owner of its buffer.
+        let short = Value::string("m".repeat(STRING_SHARE_COPY_MIN - 1));
+        let copy = string_copy_inner(short);
+        assert!(!copy.is_shared());
+        assert!(!short.as_rstring_inner().is_shared());
+        assert_ne!(copy.as_ptr(), short.as_rstring_inner().as_ptr());
+    }
+
+    /// A frozen String shares as soon as it is too long to live inline:
+    /// it can never be written to, and with a spare byte in its buffer it
+    /// is the root itself.
+    #[test]
+    fn copy_of_a_frozen_string_shares_past_the_inline_capacity() {
+        let _globals = Globals::new_test();
+        let src: Vec<u8> = (b'a'..=b'z').cycle().take(STRING_INLINE_CAP + 1).collect();
+        let parent = frozen_string_with_spare(&src, 4);
+        let copy = string_copy_inner(parent);
+        assert_eq!(copy.shared_root(), Some(parent));
+        assert!(!parent.as_rstring_inner().is_shared());
+        assert_eq!(copy.as_bytes(), &src[..]);
+
+        // With no spare byte the buffer moves to a hidden root (#2410).
+        let parent = frozen_string_with_spare(&src, 0);
+        let copy = string_copy_inner(parent);
+        let root = copy.shared_root().unwrap();
+        assert_ne!(root, parent);
+        assert_eq!(parent.as_rstring_inner().shared_root(), Some(root));
+        assert_eq!(copy.as_bytes(), &src[..]);
+
+        // ...unless it is an fstring, which never becomes a view (#2559):
+        // that one is copied.
+        let mut fstr = frozen_string_with_spare(&src, 0);
+        fstr.rvalue_mut().set_fstr();
+        let copy = string_copy_inner(fstr);
+        assert!(!copy.is_shared());
+        assert!(!fstr.as_rstring_inner().is_shared());
+        assert_eq!(copy.as_bytes(), &src[..]);
+
+        // A String that fits inline is copied, frozen or not.
+        let mut tiny = Value::string("t".repeat(STRING_INLINE_CAP));
+        tiny.set_frozen();
+        assert!(!string_copy_inner(tiny).is_shared());
+    }
+
+    /// A view that is appended to is detached into a buffer with the room
+    /// `SmallVec` would have grown an exact-fit copy to: one allocation,
+    /// not two.
+    #[test]
+    fn appending_to_a_view_detaches_with_room() {
+        let _globals = Globals::new_test();
+        let store = &_globals.store;
+        let src = "v".repeat(1000);
+        let parent = Value::string(src.clone());
+        let mut view = string_substring(parent, 0, 1000);
+        assert!(view.as_rstring_inner().is_shared());
+        let tail = RStringInner::from_str("!");
+        view.as_rstring_inner_mut().extend(&tail, store).unwrap();
+        let inner = view.as_rstring_inner();
+        assert!(!inner.is_shared());
+        assert_eq!(inner.len(), 1001);
+        assert_eq!(inner.owned_capacity(), 1024);
+        assert_eq!(parent.as_rstring_inner().as_bytes(), src.as_bytes());
+
+        // The inline `String#<<` asks for room before it retries.
+        let mut view = string_substring(parent, 0, 1000);
+        view.as_rstring_inner_mut().detach_for_append();
+        assert!(!view.as_rstring_inner().is_shared());
+        assert_eq!(view.as_rstring_inner().owned_capacity(), 1024);
+        assert_eq!(view.as_rstring_inner().as_bytes(), src.as_bytes());
+        // Nothing to do for a String that owns its buffer.
+        let ptr = view.as_rstring_inner().as_ptr();
+        view.as_rstring_inner_mut().detach_for_append();
+        assert_eq!(view.as_rstring_inner().as_ptr(), ptr);
+    }
+
+    /// `encode` to an encoding that reads the same bytes re-tags them.
+    #[test]
+    fn retag_under_keeps_the_code_range_where_it_holds() {
+        let mut s = RStringInner::from_str("abc");
+        assert_eq!(s.code_range(), CodeRange::SevenBit);
+        s.retag_under(Encoding::UsAscii);
+        assert_eq!(s.encoding(), Encoding::UsAscii);
+        assert_eq!(s.cr.get(), CodeRange::SevenBit);
+        let mut s = RStringInner::from_str("é");
+        assert_eq!(s.code_range(), CodeRange::Valid);
+        let enc = s.encoding();
+        s.retag_under(enc);
+        assert_eq!(s.cr.get(), CodeRange::Valid);
+        s.retag_under(Encoding::Ascii8);
+        assert_eq!(s.cr.get(), CodeRange::Unknown);
+        // No byte is 7-bit in UTF-16.
+        let mut s = RStringInner::from_str("abc");
+        let _ = s.code_range();
+        s.retag_under(Encoding::Utf16Le);
+        assert_eq!(s.cr.get(), CodeRange::Unknown);
     }
 
     #[test]

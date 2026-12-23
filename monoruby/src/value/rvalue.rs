@@ -63,7 +63,8 @@ pub use string::{
 };
 pub(crate) use string::{
     STRING_SHARED_TAG, StrSnapshot, StringBuf, buf_append, check_string_not_modified,
-    share_string_buffer, string_snapshot, string_substring, take_str_snapshot,
+    copy_shares_buffer, share_string_buffer, share_whole, string_copy_inner, string_snapshot,
+    string_substring, take_str_snapshot,
 };
 pub use struct_inner::{STRUCT_INLINE_SLOTS, StructInner};
 pub use thread::*;
@@ -2044,9 +2045,19 @@ impl RValue {
                             complex: ManuallyDrop::new(self.kind.complex.dup()),
                         },
                         ObjTy::RATIONAL => ObjKind::rational((*self.kind.rational).clone()),
-                        ObjTy::STRING => ObjKind {
-                            string: self.kind.string.clone(),
-                        },
+                        // A long String shares its buffer with the copy
+                        // (`string_copy_inner`, spelled out so that the
+                        // clone of a short one is built in place).
+                        ObjTy::STRING => {
+                            let src = Value::from_rvalue_ref(self);
+                            if copy_shares_buffer(src) {
+                                ObjKind::string_from_inner(share_whole(src))
+                            } else {
+                                ObjKind {
+                                    string: self.kind.string.clone(),
+                                }
+                            }
+                        }
                         ObjTy::TIME => ObjKind {
                             time: self.kind.time.clone(),
                         },
