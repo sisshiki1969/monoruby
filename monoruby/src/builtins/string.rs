@@ -2136,7 +2136,7 @@ fn replace_byte_range(
     end: usize,
     subst: &RStringInner,
 ) -> Result<()> {
-    self_val.ensure_not_frozen(&globals.store)?;
+    self_val.ensure_str_unlocked_and_unfrozen(&globals.store)?;
     // `s[i] = s`, `s.prepend(s)`: the splice may reallocate the buffer
     // the replacement would be read from, so it reads a copy.
     let snapshot;
@@ -5400,7 +5400,7 @@ fn sub_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> R
     // The Ruby that ran meanwhile — a `to_str`, the block, the Hash's
     // default — may have frozen the receiver (`str_modifiable` after
     // the pattern is converted, `rb_check_frozen` after the block).
-    self_.ensure_not_frozen(&globals.store)?;
+    self_.ensure_str_unlocked_and_unfrozen(&globals.store)?;
     self_.replace_with_inner(res);
     let res = if changed { self_ } else { Value::nil() };
     Ok(res)
@@ -6347,7 +6347,7 @@ fn gsub_(
         return Ok(Value::nil());
     }
     // The Ruby that ran meanwhile may have frozen the receiver.
-    self_.ensure_not_frozen(&globals.store)?;
+    self_.ensure_str_unlocked_and_unfrozen(&globals.store)?;
     self_.replace_with_inner(res);
     Ok(self_)
 }
@@ -8735,7 +8735,7 @@ fn append_as_bytes(
     #[variadic] args: &[Value],
 ) -> Result<Value> {
     let mut self_ = lfp.self_val();
-    self_.ensure_not_frozen(&globals.store)?;
+    self_.ensure_str_unlocked_and_unfrozen(&globals.store)?;
     for arg in args.iter().copied() {
         match arg.unpack() {
             RV::String(s) => {
@@ -9159,7 +9159,7 @@ fn setbyte(
     if idx < 0 || idx >= len {
         return Err(MonorubyErr::indexerr(format!("index {pos} out of string")));
     }
-    self_.ensure_not_frozen(&globals.store)?;
+    self_.ensure_str_unlocked_and_unfrozen(&globals.store)?;
     self_
         .as_rstring_inner_mut()
         .set_byte(idx as usize, byte_val as u8);
@@ -9616,7 +9616,7 @@ fn bytesplice(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr
         str_enc
     };
     let repl_inner = RStringInner::from_encoding_scanned(replacement, repl_enc);
-    self_.ensure_not_frozen(&globals.store)?;
+    self_.ensure_str_unlocked_and_unfrozen(&globals.store)?;
     self_
         .as_rstring_inner_mut()
         .bytesplice_with(start, splice_len, &repl_inner, &globals.store)?;
@@ -14014,7 +14014,7 @@ fn scrub_(
     // The receiver is being modified, so it must not be frozen. CRuby
     // checks this only when an actual replacement occurs (it raises
     // FrozenError after running the block, not before).
-    self_.ensure_not_frozen(&globals.store)?;
+    self_.ensure_str_unlocked_and_unfrozen(&globals.store)?;
     self_.replace_with_inner(scrubbed);
     Ok(self_)
 }
@@ -14565,12 +14565,16 @@ fn unicode_normalize_(
 ) -> Result<Value> {
     let enc = lfp.self_val().as_rstring_inner().encoding();
     ensure_unicode_normalizable(globals, enc)?;
+    // CRuby's is `replace(unicode_normalize(form))`: the receiver is
+    // looked at once the normalized text is there.
     if enc == Encoding::UsAscii {
+        lfp.self_val().ensure_string_mutable(vm, globals)?;
         return Ok(lfp.self_val());
     }
     let s = normalizable_text(globals, &lfp.self_val().as_rstring_inner())?;
     let form = normalize_form(vm, globals, arg0)?;
     let result = normalize_text(&s, form);
+    lfp.self_val().ensure_string_mutable(vm, globals)?;
     let old_len = lfp.self_val().as_rstring_inner().len();
     // The output is well-formed by construction, so a pre-classified
     // buffer lets the splice land in the Valid / SevenBit fast path

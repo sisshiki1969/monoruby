@@ -1094,8 +1094,38 @@ impl Value {
         vm: &mut Executor,
         globals: &mut Globals,
     ) -> Result<()> {
+        // Neither frozen nor chilled, which a temporarily locked String
+        // is as well: nothing to say.
+        if self.try_rvalue().is_some_and(|rv| rv.is_plainly_mutable()) {
+            return Ok(());
+        }
         self.warn_chilled_mutation(vm, globals)?;
-        self.ensure_not_frozen(&globals.store)
+        self.ensure_str_unlocked_and_unfrozen(&globals.store)
+    }
+
+    /// The rest of CRuby's `str_modifiable` after the chilled String's
+    /// warning: `rb_check_lockedtmp`, then `rb_check_frozen`. For a
+    /// String mutator that warned earlier (`warn_chilled_mutation`) and
+    /// stores only after Ruby code of its arguments has run.
+    pub(crate) fn ensure_str_unlocked_and_unfrozen(&self, store: &Store) -> Result<()> {
+        if self.is_str_tmplocked() {
+            return Err(MonorubyErr::str_tmplocked());
+        }
+        self.ensure_not_frozen(store)
+    }
+
+    /// Whether `self` is a String under `rb_str_locktmp`: native code
+    /// holds a pointer into its buffer, and a mutator must refuse it.
+    pub(crate) fn is_str_tmplocked(&self) -> bool {
+        self.try_rvalue().is_some_and(|rv| rv.is_str_tmplocked())
+    }
+
+    /// CRuby's `rb_str_locktmp` / `rb_str_unlocktmp` for a caller that
+    /// has made sure of the String's state (`ensure_string_mutable`
+    /// before locking; a locked String cannot be frozen, so the unlock
+    /// has nothing to refuse). `self` must be a String.
+    pub(crate) fn set_str_tmplocked(&mut self, on: bool) {
+        self.rvalue_mut().set_str_tmplocked(on)
     }
 
     ///

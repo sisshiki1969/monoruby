@@ -10,6 +10,15 @@ class IO
     class InvalidatedError < RuntimeError; end
     class MaskError < ArgumentError; end
 
+    # What the first buffer of the process says (`experimental` in
+    # builtins/io_buffer.rs calls this once), at the caller's line.
+    def self.__experimental
+      at = caller(1, 1)&.first&.sub(/:in .*\z/, "")
+      Kernel.warn("#{at}#{": " if at}warning: IO::Buffer is experimental and both the Ruby and C " \
+                  "interface may change in the future!", category: :experimental)
+    end
+    private_class_method :__experimental
+
     # read(io, length = nil, offset = 0) -> Integer
     #
     # Reads from `io` into the buffer from `offset` on, until at least

@@ -162,6 +162,11 @@ fn bo_noop_hook(_: &mut Executor, _: &mut Globals, _lfp: Lfp, _: BytecodePtr) ->
 fn freeze(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let mut self_val = lfp.self_val();
     if !self_val.is_packed_value() {
+        // `rb_str_freeze` is a modification of the String as far as a
+        // temporary lock goes (`rb_str_locktmp`).
+        if self_val.is_str_tmplocked() && !self_val.is_frozen() {
+            return Err(MonorubyErr::str_tmplocked());
+        }
         self_val.set_frozen();
         // Freezing an object also freezes its singleton class, if one has
         // already been created (CRuby "Frozen properties").

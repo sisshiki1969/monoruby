@@ -6012,6 +6012,46 @@ fn fallback_walk_helpers() {
     assert!(!reads_across_characters(enc("Shift_JIS")));
 }
 
+/// The pieces of the `xml:` decorators: the escapes over bytes, the
+/// numeric reference, and the hops whose cells can be asked for
+/// without running them (#2935).
+#[test]
+fn xml_decorator_helpers() {
+    use super::{Holds, push_hex_charref, xml_escape_bytes};
+    use crate::value::Encoding as E;
+    use crate::value::transcode::XmlMode;
+    let enc = |n: &str| E::try_from_str(n).unwrap();
+    assert_eq!(
+        xml_escape_bytes(b"a<&>\"'\x82\xa0", XmlMode::Text),
+        b"a&lt;&amp;&gt;\"'\x82\xa0"
+    );
+    assert_eq!(
+        xml_escape_bytes(b"a<&>\"'", XmlMode::Attr),
+        b"a&lt;&amp;&gt;&quot;&apos;"
+    );
+    assert_eq!(xml_escape_bytes(b"", XmlMode::Attr), b"");
+
+    let mut out = b"x".to_vec();
+    push_hex_charref(&mut out, '\u{e9}');
+    push_hex_charref(&mut out, '\u{1f600}');
+    assert_eq!(out, b"x&#xE9;&#x1F600;");
+
+    // Only the one hop out of UTF-8, into a destination whose cells
+    // are a table or nothing above ASCII.
+    let ascii = Holds::of(E::UTF8, E::UsAscii).unwrap();
+    assert!(ascii.holds('a') && !ascii.holds('\u{e9}'));
+    assert!(Holds::of(E::UTF8, E::Ascii8).is_some());
+    let cp1252 = Holds::of(E::UTF8, enc("Windows-1252")).unwrap();
+    assert!(cp1252.holds('\u{e9}') && cp1252.holds('\u{20ac}') && cp1252.holds('~'));
+    assert!(!cp1252.holds('\u{81}') && !cp1252.holds('\u{3042}'));
+    let cp1255 = Holds::of(E::UTF8, enc("Windows-1255")).unwrap();
+    assert!(cp1255.holds('\u{fb2e}') && !cp1255.holds('\u{fb37}'));
+    assert!(Holds::of(E::UTF8, enc("Shift_JIS")).is_none());
+    assert!(Holds::of(E::UTF8, enc("UTF-16LE")).is_none());
+    assert!(Holds::of(enc("Shift_JIS"), E::UsAscii).is_none());
+    assert!(Holds::of(enc("UTF8-DoCoMo"), E::UsAscii).is_none());
+}
+
 /// What a converter's error names is the hop of CRuby's path that gave
 /// up and the character as that hop read it; a carrier source into a
 /// stateful destination closes the stream once, at the end; and no

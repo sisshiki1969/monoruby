@@ -3488,6 +3488,11 @@ unsafe extern "C" fn mr_str_modify(ctx: *mut MrContext, v: MrValue) -> c_int {
     let Some(mut s) = string_arg(vm, globals, v) else {
         return -1;
     };
+    // `rb_check_lockedtmp`; the layer has done `rb_check_frozen`.
+    if s.is_str_tmplocked() {
+        set_err(vm, MonorubyErr::str_tmplocked());
+        return -1;
+    }
     s.as_rstring_inner_mut().c_modify();
     0
 }
@@ -3799,7 +3804,7 @@ unsafe extern "C" fn mr_str_resize(ctx: *mut MrContext, v: MrValue, len: usize) 
     let Some(mut s) = string_arg(vm, globals, v) else {
         return -1;
     };
-    if let Err(e) = s.ensure_not_frozen(&globals.store) {
+    if let Err(e) = s.ensure_str_unlocked_and_unfrozen(&globals.store) {
         set_err(vm, e);
         return -1;
     }

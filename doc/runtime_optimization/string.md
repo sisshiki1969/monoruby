@@ -120,6 +120,36 @@ clone が安価で独立していることを固定する。
 
 ---
 
+### 1.4 一時ロック（CRuby の `STR_TMPLOCK`）
+
+`IO::Buffer.for(string) { |buf| ... }` は、ブロックのあいだ `buf` が String の
+バッファを直接指すので、その String を一時ロックする（CRuby の
+`rb_str_locktmp`）。ロック中の破壊的メソッドは `RuntimeError`
+"can't modify string; temporarily locked" になる。frozen ではない
+（`frozen?` は false、`freeze` も拒否される）し、`dup` / `clone` はロックを
+引き継がない。
+
+印は String の `ty_flags` の `STR_TMPLOCK`（`value/rvalue.rs`）。加えて、
+ロック中は**ヘッダの chilled ビットも立てる**。String に書き込む高速経路
+（JIT のインライン `<<` / `setbyte`、§5.4・§5.5）は chilled なレシーバを
+既に組み込み関数へ回しているので、ロックの検査はその先の
+`Value::ensure_string_mutable` に置くだけで済み、高速経路には 1 命令も
+足していない。Rust 側の `is_chilled()` は「ロックのためだけに立っている
+ビット」を除いて答える。ロックする側は先に `rb_str_modify` 相当
+（`ensure_string_mutable`）を済ませるので、chilled な String は警告を出して
+chilled でなくなってからロックされる。ロック中の String が本当に chilled で
+あることはない。
+
+検査の順は CRuby の `str_modifiable` と同じ: chilled の警告、ロック、frozen。
+`ensure_string_mutable` は frozen も chilled も立っていない String をヘッダの
+1 回の検査で通す。引数の Ruby コードが走ったあとに書き込むメソッド
+（`sub!` / `gsub!` / `setbyte` など）は、後半だけの
+`ensure_str_unlocked_and_unfrozen` を書き込みの直前に呼ぶ。
+
+C API の `rb_str_locktmp` / `rb_str_unlocktmp` は今のところロックを掛けない
+（frozen の検査だけ）。`rb_str_modify` / `rb_str_resize` は Ruby 側で掛かった
+ロックを見る。
+
 ## 2. エンコーディングと code range
 
 - `CodeRange { Unknown=0, SevenBit=1, Valid=2, Broken=3 }` は `repr(u8)` で
@@ -613,6 +643,7 @@ inline（≤ 3 ペア）Hash のキーとして許され、リテラルキーも
 | root | 共有の親自身が共有でありうる（連鎖、`rb_str_shared_root` で解決） | 隠れた **frozen** root。sharer は連鎖しない。frozen な親は自分自身が root |
 | CoW | `rb_str_modify` → `str_make_independent` | `owned_mut()` / `uniquify()` の単一入口 |
 | `rb_fstring` の重複排除 | pragma のリテラル**と**実行時の `-"str"` / `String#-@` / Hash キーに適用 | 同じ範囲。リテラルと `-str` は GC root のプール `Store::frozen_str_pool`（`(bytes, encoding)` キー）、Hash の String キーのコピーは弱いテーブル `rvalue::fstring`（§3.1）で、互いに同一オブジェクトになる |
+| 一時ロック | `STR_TMPLOCK`（RBasic のフラグ）。`str_modifiable` が検査 | `ty_flags` の `STR_TMPLOCK` + ロック中は chilled ビットも立てる（§1.4）。高速経路の検査は増えない。C API の `rb_str_locktmp` は未対応 |
 | chilled リテラル | CRuby 3.4 の `STR_CHILLED` | ヘッダフラグのビット 7 `CHILLED_LITERAL_BIT`、`Symbol#to_s` 用の別の `is_chilled` ビット、`--debug-frozen-string-literal` の出自テーブル |
 | coderange | `ENC_CODERANGE_*` を RBasic のフラグにキャッシュ | JIT 既知オフセットの `Cell<CodeRange>`（`repr(u8)`）。**遅延**計算で、追記・部分文字列・repeat では再計算でなく O(1) で畳む |
 | `String#hash` | seeded SipHash。fstring 側でキャッシュ | seeded な multiply-fold ミキサー（`RubyHasher`、Hash のバケッティングと同じ関数）。**String ごとのキャッシュ無し**（2026-09 の yjit-bench 調査が未解決コストとして挙げる） |
