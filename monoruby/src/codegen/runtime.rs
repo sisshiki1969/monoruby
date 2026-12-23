@@ -179,8 +179,8 @@ pub(super) extern "C" fn find_method(
     let mut by_caller = false;
     let fid = if let Some(func_name) = name {
         let is_func_call = globals[callid].is_func_call();
-        let fid;
-        (fid, by_caller) = vm.find_method_at_site_for(globals, recv, func_name, is_func_call);
+        let fid =
+            vm.find_method_at_site_for(globals, recv, func_name, is_func_call, &mut by_caller);
         // Such a call was allowed, or refused, for the `self` of this
         // frame, which is no part of the inline cache's key: the cache
         // stays empty (#2666, `ProtectedTarget`).
