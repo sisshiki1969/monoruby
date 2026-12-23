@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fce8a64e.js";
+            window.path_to_searchindex_js = "searchindex-5595e3a2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -2601,7 +2601,10 @@ forwarding サイト（<code>g(...)</code>、zsuper）は <code>jit_forwarded_se
 nil を確認する）だけとは限らない。<code>def m(*a, k: 1) = super</code> の zsuper は
 <code>k:</code> を通常のキーワード引数として渡すので、インライン束縛には載せず段 C へ
 送る（#2817: required のみの callee で長さが一致するとキーワードが消えて
-いた）。</p>
+いた）。判定は「サイトにリテラルのキーワード引数があるか」（<code>kw_args()</code>、
+または <code>**</code> が 2 個以上）で、キーワード窓の大きさ（<code>kw_len()</code>）ではない:
+後者は <code>g(...)</code> が必ず持つ <code>**kwrest</code> のレジスタも数えるので、インライン化
+されない <code>g(...)</code> がすべて段 C に回っていた（#2853）。</p>
 <h3 id="32-increment-15--optpostrest-を持つ-gruntime-ヘルパ方式"><a class="header" href="#32-increment-15--optpostrest-を持つ-gruntime-ヘルパ方式">3.2 Increment 1.5 — opt/post/rest を持つ <code>g</code>（runtime ヘルパ方式）</a></h3>
 <p>post 引数を持つ <code>g</code>（<code>def g(a,*r,z)</code> 等）や、splat が末尾でない転送
 （<code>def m(a,*r,z)</code> の暗黙 <code>super</code>）は<strong>専用 runtime ヘルパ</strong>方式（末尾 splat で
@@ -9413,6 +9416,9 @@ move work off the callee’s entry rather than onto it.</p>
 <p>JIT の 2 つは「クラスが変換されない」という前提をコードに焼き込むので、<code>no_conversion</code> が見た 4 つのメソッド解決を <code>JitContext::assume_no_conversion</code> で記録し、クラスバージョンのガードを置く。あとから <code>to_ary</code> や <code>method_missing</code> が定義されると、サルベージ（<code>doc/jit_invalidation.md</code> §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は <code>doc/singleton_class_facts.md</code> の仕組みがクラスの証明ごと取り消す。</p>
 <h3 id="末尾が-splat-のメソッド呼び出し"><a class="header" href="#末尾が-splat-のメソッド呼び出し">末尾が splat のメソッド呼び出し</a></h3>
 <p><code>g(*v)</code>、<code>g(x, *v)</code>、転送の <code>g(...)</code>、暗黙の <code>super</code> のように、最後の位置引数が splat でキーワードを渡さない呼び出しは、呼び出し先に post 仮引数が無ければ JIT が機械語で束縛する（<code>AsmInst::SetArgumentsForwarded</code>、配置は <code>FuncInfo::splat_layout</code>）。<code>v</code> が Array で、その要素数を呼び出し先が受け取れ（必須仮引数の数以上、<code>*rest</code> が無ければ必須 + 省略可能の数以下）、最後の要素が <code>ruby2_keywords</code> の Hash でないとき、要素を必須・省略可能の仮引数へコピーし、届かなかった省略可能仮引数は未設定のまま残し（デフォルト式は呼び出し先の prologue が実行する）、余りを <code>*rest</code> の Array にする。キーワード仮引数（必須のものが無いこと）は未設定、<code>**kwrest</code> は nil になる。ネイティブメソッドも同じフレームの規約なので対象になる。それ以外（Array でない対象、受け取れない要素数、フラグつきの Hash）はランタイムの束縛に進む。詳細は <code>doc/arg_forwarding_jit.md</code> §3.1。</p>
+<p>転送側の呼び出しがキーワードを自分で渡す場合（<code>def m(*a, k: 1) = super</code> の暗黙の <code>super</code> は <code>k:</code> を渡す）だけは転送用のヘルパー（<code>jit_forwarded_set_arguments</code>）が束縛する。<code>g(...)</code> が必ず持つ <code>**kwrest</code> のレジスタはこれに当たらない（機械語側のガードが nil かどうかを見る）ので、判定は「リテラルのキーワード引数があるか」（<code>kw_args()</code>）で行う。キーワード窓の大きさ（<code>kw_len()</code>）で判定すると、インライン化されない <code>g(...)</code> がすべてヘルパーに回る（#2853）。</p>
+<h3 id="sendname-args--sendname-args-blk"><a class="header" href="#sendname-args--sendname-args-blk"><code>send(:name, *args)</code> / <code>send(name, *args, &amp;blk)</code></a></h3>
+<p><code>send</code> / <code>__send__</code> の呼び出しは、名前より後ろが「通常の位置引数、そのあとに splat が高々 1 個（末尾）、ブロック引数があってもよい、キーワードなし」の形（<code>CallSiteInfo::send_twin_shape</code>）なら、JIT が呼び出し先そのものの呼び出しとしてコンパイルする。名前がリテラルの Symbol ならバイトコード生成時に、変数ならインタプリタがその呼び出しで見た名前ごとに、名前を除いた引数を持つ「双子」の呼び出しサイトを用意しておき（<code>CallSiteInfo::send_direct</code>、<code>Store::note_symbol_send</code>）、JIT は <code>send</code> が組み込みのままであることを確かめたうえで双子のほうをコンパイルする。双子は末尾 splat つきの普通の呼び出しサイトなので、Array は上の経路で機械語のまま束縛される。<code>def method_missing(name, *args, &amp;blk) = @target.send(name, *args, &amp;blk)</code> のような委譲がこの形になる。リテラルのブロックつき、キーワードつき、名前自体が splat に含まれる <code>send(*args)</code>、<code>public_send</code> は対象外で、組み込みの <code>send</code> を呼ぶ。</p>
 <h2 id="callee側の処理"><a class="header" href="#callee側の処理">Callee側の処理</a></h2>
 <h3 id="prologue-での処理-initmethod"><a class="header" href="#prologue-での処理-initmethod">prologue での処理 (InitMethod)</a></h3>
 <ul>

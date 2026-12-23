@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-fce8a64e.js";
+            window.path_to_searchindex_js = "../searchindex-5595e3a2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -317,7 +317,10 @@ forwarding サイト（<code>g(...)</code>、zsuper）は <code>jit_forwarded_se
 nil を確認する）だけとは限らない。<code>def m(*a, k: 1) = super</code> の zsuper は
 <code>k:</code> を通常のキーワード引数として渡すので、インライン束縛には載せず段 C へ
 送る（#2817: required のみの callee で長さが一致するとキーワードが消えて
-いた）。</p>
+いた）。判定は「サイトにリテラルのキーワード引数があるか」（<code>kw_args()</code>、
+または <code>**</code> が 2 個以上）で、キーワード窓の大きさ（<code>kw_len()</code>）ではない:
+後者は <code>g(...)</code> が必ず持つ <code>**kwrest</code> のレジスタも数えるので、インライン化
+されない <code>g(...)</code> がすべて段 C に回っていた（#2853）。</p>
 <h3 id="32-increment-15--optpostrest-を持つ-gruntime-ヘルパ方式"><a class="header" href="#32-increment-15--optpostrest-を持つ-gruntime-ヘルパ方式">3.2 Increment 1.5 — opt/post/rest を持つ <code>g</code>（runtime ヘルパ方式）</a></h3>
 <p>post 引数を持つ <code>g</code>（<code>def g(a,*r,z)</code> 等）や、splat が末尾でない転送
 （<code>def m(a,*r,z)</code> の暗黙 <code>super</code>）は<strong>専用 runtime ヘルパ</strong>方式（末尾 splat で
