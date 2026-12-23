@@ -13,8 +13,9 @@ use monoruby::tests::*;
 #[test]
 #[cfg(target_os = "linux")]
 fn glob_keeps_the_bytes_of_a_name() {
-    run_test_once(
-        r##"
+    in_own_process(|| {
+        run_test_once(
+            r##"
         require "tmpdir"
         r = []
         Dir.mktmpdir do |d|
@@ -54,7 +55,8 @@ fn glob_keeps_the_bytes_of_a_name() {
         r << File.fnmatch("[A-C]", "b", File::FNM_CASEFOLD)
         r
         "##,
-    );
+        );
+    });
 }
 
 #[test]
