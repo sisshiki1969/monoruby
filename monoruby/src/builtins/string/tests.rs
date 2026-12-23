@@ -8425,3 +8425,230 @@ fn index_assign_by_regexp_and_group_name() {
         "##,
     );
 }
+
+#[test]
+fn numbers_in_a_string_are_preceded_by_c_spaces_only() {
+    // #2787: `ISSPACE` (space, `\t` … `\r`) and not Unicode's
+    // `White_Space`; nothing but a digit or a base prefix after the
+    // sign.
+    run_test_once(
+        r##"
+        ws = ["\u00A0", "\u3000", "\u0085", "\u2028", " ", "\t", "\n", "\v", "\f", "\r", "\x1c"]
+        res = ws.map do |w|
+          [(w + "12").to_i, (w + "12").to_i(0), (w + "-1f").to_i(16), (w + "ff").hex, (w + "0x1f").hex,
+           (w + "17").oct, (w + "0b11").oct, (w + "3/4").to_r, (w + "-12").to_r, (w + "1.5").to_f,
+           (w + "123456789012345678901234567890").to_i]
+        end
+        signs = ["- 12", "+ 12", "-\t12", "- -12", "--12", "-+12", "0x 1f", "0x-1f", "- 0x1f", "0 12", "0b 1", "-_12", "1__2"]
+        res << signs.map { |s| [s.to_i, s.to_i(0), s.to_i(16), s.hex, s.oct, s.to_r] }
+        res << ["- 123456789012345678901234567890".to_i, "-123456789012345678901234567890".to_i,
+                "- ffffffffffffffffffffffff".hex, "- 7777777777777777777777777777".oct]
+        res
+        "##,
+    );
+}
+
+#[test]
+fn kernel_number_conversions_trim_c_spaces_only() {
+    // #2787 for `Integer()` / `Float()` / `Rational()` / `Complex()`:
+    // a Unicode space around the number is refused, and the message
+    // quotes the string as `#inspect` writes it.
+    run_test_once(
+        r##"
+        f = ->(&b) { begin; b.call; rescue ArgumentError, ZeroDivisionError => e; e.class; end }
+        ws = ["\u00A0", "\u3000", "\u0085", " ", "\t", "\n", "\v", "\f", "\r"]
+        res = ws.map do |w|
+          [f.() { Integer(w + "12") }, f.() { Integer("12" + w) }, f.() { Integer(w + "1f", 16) },
+           f.() { Float(w + "1.5") }, f.() { Float("1.5" + w) },
+           f.() { Rational(w + "1/3") }, f.() { Rational("1/3" + w) },
+           f.() { Complex(w + "1+2i") }, f.() { Complex("1+2i" + w) },
+           Integer(w + "12", exception: false), Float("1.5" + w, exception: false)]
+        end
+        m = ->(&b) { begin; b.call; rescue ArgumentError => e; e.message; end }
+        res << [m.() { Integer("a\"b") }, m.() { Integer("1\t2") }, m.() { Float("x\ny") }, m.() { Float("1\0") },
+                m.() { Float("--12") }, m.() { Float("-+12") }, m.() { Rational("1 /2") }, m.() { Complex("a\e") },
+                m.() { Complex("1/-3") }, m.() { Complex("1 +2i") }, m.() { Integer("0x1f", 10) }, m.() { Integer("0b", 2) }]
+        # A prefix of another base is digits of the given one.
+        res << [Integer("0b11", 16), Integer("0b", 16), Integer("0d7", 16), Integer("0o7", 36), Integer(" 0B11 ", 16),
+                Integer("0x1f", 16), Integer("0b11", 2), Integer("0o17", 8), Integer("0d19", 10)]
+        res << [format("%d", " 12 "), (format("%d", "\u00A012") rescue :err), (format("%f", "\u30001.5") rescue :err)]
+        res
+        "##,
+    );
+}
+
+#[test]
+fn casecmp_p_folds_each_side_in_its_own_encoding() {
+    // #2788: `str_casecmp_p` is `downcase(:fold)` of each side, then
+    // `eql?` — so an ASCII-only side of another encoding meets a
+    // folded one, and a single-byte encoding folds through its own
+    // case map.
+    run_test_once(
+        r##"
+        e = ->(s, enc) { s.b.force_encoding(enc) }
+        res = []
+        res << ["ß".casecmp?("ss".b), "ss".b.casecmp?("ß"), "k".b.casecmp?("\u212A"), "\u212A".casecmp?("K".b),
+                "ß".casecmp?("SS".encode("US-ASCII")), "SS".encode("US-ASCII").casecmp?("ß"), "ß".casecmp?("sz".b),
+                "ﬁ".casecmp?("FI".b), "ß".b.casecmp?("ss"), "é".casecmp?("É".b), "é".b.casecmp?("É".b)]
+        %w[ISO-8859-1 ISO-8859-2 ISO-8859-15 Windows-1252 Windows-1253 ISO-8859-7 BINARY US-ASCII].each do |enc|
+          a = e.("ab\xE9", enc); b = e.("AB\xC9", enc)
+          res << [a.casecmp?(b), b.casecmp?(a), e.("\xDF", enc).casecmp?(e.("ss", enc)), e.("ss", enc).casecmp?(e.("\xDF", enc)),
+                  e.("\xDF", enc).casecmp?("SS"), e.("\xF2", enc).casecmp?(e.("\xF3", enc)), a.casecmp?("ab"), a.casecmp?("ABé")]
+        end
+        # EUC-JP / Shift_JIS / UTF-16 pairs, and pairs with no common encoding.
+        res << [e.("\xA3\xC1", "EUC-JP").casecmp?(e.("\xA3\xE1", "EUC-JP")), e.("\x82\x60", "Shift_JIS").casecmp?(e.("\x82\x81", "Shift_JIS")),
+                "Ab".encode("UTF-16LE").casecmp?("aB".encode("UTF-16LE")), "ß".encode("UTF-16LE").casecmp?("SS".encode("UTF-16LE")),
+                "a".encode("UTF-16LE").casecmp?("A"), "é".casecmp?(e.("\xE9", "ISO-8859-1")), "".casecmp?("".encode("UTF-16LE"))]
+        # A broken side is refused with the case-mapping wording, the receiver first.
+        m = ->(&b) { begin; b.call; rescue ArgumentError => x; x.message; end }
+        res << [m.() { "ab".casecmp?("ab\xFFc") }, m.() { "ab\xFF".casecmp?("ab") }, m.() { "".casecmp?("\xFF") },
+                m.() { "a".casecmp?(e.("\x81", "Shift_JIS")) }, m.() { "\xFF".b.casecmp?("\xFF".b) },
+                m.() { e.("a\xFF", "US-ASCII").casecmp?("A\xFF".b) }, m.() { "a".casecmp?(e.("A\xFF", "US-ASCII")) }]
+        res << [:ß.casecmp?(:SS), :é.casecmp?(:É), :a.casecmp?("a")]
+        res
+        "##,
+    );
+}
+
+#[test]
+fn chomp_answers_a_string_and_takes_a_wide_newline_separator() {
+    // #2789: `chomp(nil)` (and a chomp that removes nothing) answers a
+    // String for an instance of a subclass; a separator that is the one
+    // character "\n" in its own encoding is the default chomp, not
+    // checked against the receiver's encoding.
+    run_test_once(
+        r##"
+        d = ->(s) { [s.class, s.encoding.name, s.unpack1("H*")] }
+        MyChompS = Class.new(String) { attr_accessor :x }
+        m = MyChompS.new("abc\n"); m.x = 1
+        res = []
+        res << [d.(m.chomp(nil)), m.chomp(nil).instance_variables, m.chomp(nil).equal?(m), d.(m.chomp), d.(m.chomp("x")),
+                m.chomp("x").equal?(m), d.(m.chomp("\xFF")), d.(MyChompS.new("").chomp(nil)), d.(MyChompS.new("").chomp("")),
+                "abc\n".freeze.chomp(nil).frozen?, "abc".freeze.chomp("x").frozen?]
+        wide = %w[UTF-16LE UTF-16BE UTF-32LE UTF-32BE]
+        recvs = ["abc\n", "abc\r\n", "abc\r", "abc", "abc\n\n", "\n", "a"]
+        wide.each do |w|
+          nl = "\n".encode(w)
+          res << recvs.map { |r| d.(r.chomp(nl)) }
+          res << recvs.map { |r| x = r.dup; [x.chomp!(nl)&.unpack1("H*"), x.unpack1("H*")] }
+          res << recvs.map { |r| d.(r.encode("EUC-JP").chomp(nl)) }
+          res << recvs.map { |r| d.(r.encode(w).chomp("\n")) } << recvs.map { |r| d.(r.encode(w).chomp) }
+          res << wide.map { |w2| d.("abc\r\n".encode(w2).chomp(nl)) }
+          # Any other separator still has to meet the receiver.
+          res << ["c\n", "\r", "\r\n", "\n\n"].map { |sp| ("abc\n".chomp(sp.encode(w)) rescue $!.class) }
+          res << d.("abc".chomp("".encode(w)))
+        end
+        # A terminator of a UTF-16 receiver sits on a code unit.
+        res << d.("abc\n\x00".b.force_encoding("UTF-16LE").chomp) << d.("a\x00\n\x00\x00".b.force_encoding("UTF-16LE").chomp("\n"))
+        res
+        "##,
+    );
+}
+
+#[test]
+fn chomp_under_a_nil_or_wide_record_separator() {
+    run_test_once(
+        r##"
+        $VERBOSE = nil
+        d = ->(s) { [s.class, s.encoding.name, s.unpack1("H*")] }
+        m = Class.new(String).new("abc\n")
+        res = []
+        begin
+          $/ = nil
+          res << [d.(m.chomp), "abc\n".chomp, "abc\n".dup.chomp!]
+          $/ = "\n".encode("UTF-16LE")
+          res << [d.(m.chomp), "abc\r\n".chomp, "abc\n".dup.chomp!]
+        ensure
+          $/ = "\n"
+        end
+        res
+        "##,
+    );
+}
+
+#[test]
+fn tr_that_translates_nothing_keeps_the_receivers_encoding() {
+    // #2790: `tr_trans` gives its copy of the receiver the negotiated
+    // encoding only when it translated a character.
+    run_test_once(
+        r##"
+        d = ->(s) { [s.class, s.encoding.name, s.unpack1("H*"), s.ascii_only?] }
+        e = ->(s, enc) { s.b.force_encoding(enc) }
+        euc = "あ".encode("EUC-JP"); sjis = "あ".encode("Shift_JIS"); l1 = e.("\xE9", "ISO-8859-1")
+        res = []
+        recvs = ["abc".b, "abc".encode("US-ASCII"), "abc".encode("ISO-8859-1"), "abc", "abc".encode("EUC-JP"), "aabbcc".b]
+        recvs.each do |r|
+          res << [d.(r.tr("あ", "a")), d.(r.tr("x", "é")), d.(r.tr("x-z", "あ-う")), d.(r.tr(euc, "a")), d.(r.tr("x", euc)),
+                  d.(r.tr(sjis, sjis)), d.(r.tr("x", l1)), d.(r.tr("\xE9".b, "x")), d.(r.tr("^あ", "x")),
+                  d.(r.tr_s("あ", "a")), d.(r.tr_s(euc, "a")), d.(r.tr_s(sjis, sjis)), d.(r.tr_s("\xE9".b, "x")),
+                  # A translated character moves the encoding, also one translated to itself.
+                  d.(r.tr("a", "é")), d.(r.tr("aあ", "a")), d.(r.tr("a", euc)), d.(r.tr("a-c", "あ")), d.(r.tr_s("a", "é")),
+                  d.(r.tr_s("aあ", "a")), d.(r.tr_s("b", euc)),
+                  # `#tr_s` whose replacement alone moved the encoding.
+                  d.(r.tr_s("x", "é")), d.(r.tr_s("x", euc))]
+          res << [r.dup.tr!("あ", "a"), r.dup.tr!("x", "é"), r.dup.tr!(euc, "a"), r.dup.tr_s!("あ", "a"),
+                  d.(r.dup.tr!("a", "é")), d.(r.dup.tr_s!("a", "é")), d.(r.dup.tr!("a", euc))]
+        end
+        my = Class.new(String)
+        res << d.(my.new("abc").tr("あ", "a")) << d.(my.new("abc").force_encoding("BINARY").tr("あ", "a")) << d.(my.new("abc").tr("a", "あ"))
+        res << d.("".b.tr("あ", "a")) << d.("abc".freeze.tr("あ", "a")) << "abc".freeze.tr("あ", "a").frozen?
+        res
+        "##,
+    );
+}
+
+#[test]
+fn scan_empty_string_pattern_steps_by_character() {
+    // #2791: an empty String pattern of any encoding matches in front
+    // of every character and at the end, also in UTF-16 / UTF-32.
+    run_test_once(
+        r##"
+        res = []
+        recvs = ["abc", "aあb", "\u{1F600}x", ""]
+        pats = ["", "".b, "".encode("US-ASCII"), "".encode("EUC-JP"), "".encode("UTF-16LE"), "".encode("UTF-16BE"), "".encode("UTF-32LE")]
+        %w[UTF-16LE UTF-16BE UTF-32LE UTF-32BE UTF-8 EUC-JP Shift_JIS BINARY].each do |enc|
+          recvs.each do |r|
+            s = (r.encode(enc) rescue next)
+            pats.each do |pt|
+              acc = []
+              s.scan(pt) { |m| acc << [m.encoding.name, m.bytesize, $~.begin(0), $~.end(0), $~.byteoffset(0), $~.pre_match.bytesize] }
+              res << [s.scan(pt).size, s.scan(pt).map { |x| x.encoding.name }.uniq, acc]
+            end
+          end
+        end
+        # Any other pattern still has to meet the receiver.
+        res << ("abc".encode("UTF-16LE").scan("b") rescue $!.class) << "abc".encode("UTF-16LE").scan("b".encode("UTF-16LE")).size
+        res
+        "##,
+    );
+}
+
+#[test]
+fn tr_with_an_empty_replacement_refuses_a_broken_receiver() {
+    // #2805: `tr(set, "")` is `delete(set)`, whose walk decodes every
+    // character outside ASCII.
+    run_test_once(
+        r##"
+        res = []
+        a = "a\xE9".dup.force_encoding("US-ASCII")
+        [["b", ""], ["^b", ""], ["b", "c"], ["a", ""]].each do |from, to|
+          %i[tr tr_s tr! tr_s!].each do |m|
+            r = begin
+              x = a.dup.send(m, from, to)
+              x && x.unpack1("H*")
+            rescue ArgumentError => e
+              e.message
+            end
+            res << [m, from, to, r]
+          end
+        end
+        # a bad set is reported first, then a frozen receiver
+        res << (a.tr("z-a", "") rescue $!.message)
+        res << (a.dup.freeze.tr!("b", "") rescue $!.class.name)
+        # not broken in these
+        res << a.b.tr("b", "").unpack1("H*")
+        res << a.dup.force_encoding("ISO-8859-1").tr("a", "").unpack1("H*")
+        res
+        "##,
+    );
+}
