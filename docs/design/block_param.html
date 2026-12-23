@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-e3a81d1d.js";
+            window.path_to_searchindex_js = "../searchindex-66cd0799.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -253,6 +253,21 @@ and nothing is saved by yielding to it. <code>BlockParamRecv</code> answers a
 placeholder (<code>true</code>) under the same condition and <code>BlockArg</code>’s answer
 otherwise, so the receiver of the call is evaluated before the arguments as
 written, and a Proc is made exactly when the call is the one that runs.</p>
+<p>The arguments may be anything: <code>blk.call(x + 1)</code>, <code>blk.call(item.name)</code>,
+<code>blk.call(*xs)</code>. The lowering wraps a local read ahead of operands that can
+run code in a one-statement <code>CompStmt</code> (<code>Lowerer::lower_operand_before</code>:
+<code>x.to_s(x = 2)</code> must see the old <code>x</code>), and the rule looks through that
+wrapper, since the two instructions are ahead of the arguments by
+themselves. What an argument does to the parameter therefore does not change
+which block is called: <code>blk.call(blk = other)</code> calls the block the method
+was given, and an argument that reads <code>blk</code> as a value makes the Proc, which
+is then the frame’s handler and the one the <code>yield</code> goes to. The one
+difference from CRuby is in the order of the test: <em><code>Proc#call</code> is the
+builtin</em> is decided here, before the arguments, and by CRuby at the call, so
+an argument that itself redefines <code>Proc#call</code> is not seen by this one call.
+(Until #2971 the wrapper hid the receiver from the rule, and every such call
+made the Proc: 1,246 instructions for <code>blk.call(x + 1)</code> against 32 for
+<code>blk.call(x)</code>.)</p>
 <p><em><code>Proc#call</code> is the builtin</em> is <code>Store::proc_call_redefined</code>, a flag that
 only ever goes up: <code>ClassInfoTable::check_proc_call</code> looks at every method
 defined in or removed from <code>Proc</code> or a module in its ancestry, every
@@ -279,7 +294,11 @@ parameter keeps its frame and reads the slot as above.</p>
 <p>Measured (instructions per call, release, JIT warm): <code>def f(x, &amp;b) = b.call(x)</code> with a block literal 1,141 → 108 with the instructions above and
 → 35 frameless (<code>def f(x) = yield(x)</code> is 32); <code>def f(x, &amp;b) = yield(x)</code>
 77 → 33; <code>b ? yield(x) : 0</code> 93 → 34; the caller’s loop after
-<code>(1..3).map { }</code> 213 → 17.</p>
+<code>(1..3).map { }</code> 213 → 17. With computed arguments (#2971): <code>b.call(x + 1)</code>
+1,246 → 32, <code>b.call(a[0])</code> 1,254 → 46, <code>b.call(*a)</code> 1,276 → 64
+(<code>yield(*a)</code> is 61; a frameless body takes the <code>*a</code> of this call as it takes
+a <code>yield</code>’s, an Array as it is and an exit for anything else),
+<code>b.call(i + 1)</code> in a <code>while</code> loop 158 → 17 an iteration.</p>
 <h2 id="cost"><a class="header" href="#cost">Cost</a></h2>
 <p>Nothing changes for a method that only <code>yield</code>s. A method that names its
 block pays one store at entry and one test-for-zero per reference; repeated
