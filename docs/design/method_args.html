@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-63c7e0eb.js";
+            window.path_to_searchindex_js = "../searchindex-4e4540dd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -245,7 +245,24 @@
 <li><strong>JIT、ブロックがコンパイル時に分かっている場合</strong>: <code>YieldArrayExpand</code> を splat の対象に使う（<code>LoneArgFill::splat</code>）。対象が Array で、最後の要素が <code>ruby2_keywords</code> の Hash でなければ、要素 1 個ならその要素を「1 個の値」として上の経路に流し、それ以外の個数なら（必須仮引数だけのブロックでは）そのまま展開する。</li>
 <li><strong>JIT、ブロックが分からない場合</strong>（汎用の <code>yield</code>、<code>AsmInst::Yield::splat</code>）: 引数が <code>*v</code> だけのとき、ブロックが必須仮引数だけで <code>v</code> の要素数がその個数に等しく、最後の要素が <code>ruby2_keywords</code> の Hash でなければ、要素を機械語でコピーする。必須仮引数だけのブロックに同じ個数の値を渡すなら展開は起きない（1 個の値は 1 個の仮引数に入る）ので、<code>to_ary</code> を尋ねる場面は無い。それ以外は <code>jit_handle_arguments_no_block</code> に進む。 <code>f.call(*v)</code> も <code>Proc#call</code> が汎用の <code>yield</code> としてコンパイルされる（<code>doc/block_call.md</code>）ので同じ経路を通り、lambda は個数が一致したときだけコピーされる（一致しなければ汎用の束縛が ArgumentError を出す）。</li>
 </ul>
-<p>JIT の 2 つは「クラスが変換されない」という前提をコードに焼き込むので、<code>no_conversion</code> が見た 4 つのメソッド解決を <code>JitContext::assume_no_conversion</code> で記録し、クラスバージョンのガードを置く。あとから <code>to_ary</code> や <code>method_missing</code> が定義されると、サルベージ（<code>doc/jit_invalidation.md</code> §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は <code>doc/singleton_class_facts.md</code> の仕組みがクラスの証明ごと取り消す。</p>
+<h3 id="ブロックがフレームなしで走る場合"><a class="header" href="#ブロックがフレームなしで走る場合">ブロックがフレームなしで走る場合</a></h3>
+<p>上の JIT の経路はどれもブロックのフレームを作る。ブロックの本体がフレームを必要としないとき（<code>compile/frameless_call.rs</code>）は、単純な呼び出しでなくても、引数の展開だけが理由ならフレームなしで走らせる（<code>frameless_call::yield_expand_eligible</code>）。対象は必須仮引数だけのブロックへの次の 3 つで、ブロックの窓にある仮引数のスロットを <code>AsmInst::YieldExpandWindow</code> が直接埋める（<code>WindowFill</code>）。</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th><code>yield</code></th><th>ブロック</th><th>埋め方</th></tr>
+</thead>
+<tbody>
+<tr><td><code>yield x</code></td><td><code>{ |a, b| }</code></td><td>Array なら要素（足りない分は nil、余りは捨てる）。変換されないクラスの値なら最初の仮引数に書き、残りは nil（<code>Lone</code>）</td></tr>
+<tr><td><code>yield(*xs)</code></td><td><code>{ |a, b| }</code></td><td><code>xs</code> の要素が 1 個ならその要素を上と同じに扱い、それ以外の個数なら要素をそのまま並べる（<code>Splat</code>）</td></tr>
+<tr><td><code>yield(*xs)</code></td><td><code>{ |a| }</code>、<code>{ }</code></td><td>要素をそのまま並べる（<code>Spread</code>）</td></tr>
+</tbody>
+</table>
+</div>
+<p>窓にはランタイムへ渡すフレームが無いので、インラインで決められないもの（<code>to_ary</code> を尋ねる必要のある値、Array でない splat 対象、<code>ruby2_keywords</code> の Hash で終わる Array の splat）は、<code>yield</code> に何も手を付けないうちにインタプリタへ抜けて、インタプリタが <code>yield</code> を実行する。この出口はサイトに印を付け（<code>RecompileReason::ImpureHelper</code>。出口が 50 回使われると再コンパイルされる）、印の付いたサイトは次のコンパイルからフレームつきのブロック（上の <code>YieldArrayExpand</code>）に戻る。印は <code>yield</code> のあるバイトコードに付くので、組み込みのイテレータ（<code>Array#each</code> など）の <code>yield</code> は、そういう値が一度通ると、どの呼び出し元からもフレームつきになる。</p>
+<p><code>yield(*xs)</code> だけが理由でフレームなしになれないメソッドも同じ扱いで、splat の <code>to_a</code>（<code>TraceIr::ToA</code>）を「Array ならそのまま、それ以外は同じ出口」としてコンパイルする。</p>
+<p>1 回の <code>yield</code> あたりの命令数（x86-64）は、<code>yield(*a)</code> を <code>{ |x, y| }</code> へが 190 → 61、<code>yield(a)</code>（<code>a</code> は Array）を <code>{ |x, y| }</code> へが 171 → 52、<code>PAIRS.each { |a, b| }</code> が 98 → 54、<code>yield(*a)</code> を <code>{ |x| }</code> へが 187 → 53。</p>
+<p>JIT の経路は「クラスが変換されない」という前提をコードに焼き込むので、<code>no_conversion</code> が見た 4 つのメソッド解決を <code>JitContext::assume_no_conversion</code> で記録し、クラスバージョンのガードを置く。あとから <code>to_ary</code> や <code>method_missing</code> が定義されると、サルベージ（<code>doc/jit_invalidation.md</code> §3）がその解決を問い直して再コンパイルになる。オブジェクトが特異クラスを得る場合は <code>doc/singleton_class_facts.md</code> の仕組みがクラスの証明ごと取り消す。</p>
 <h3 id="末尾が-splat-のメソッド呼び出し"><a class="header" href="#末尾が-splat-のメソッド呼び出し">末尾が splat のメソッド呼び出し</a></h3>
 <p><code>g(*v)</code>、<code>g(x, *v)</code>、転送の <code>g(...)</code>、暗黙の <code>super</code> のように、最後の位置引数が splat でキーワードを渡さない呼び出しは、呼び出し先に post 仮引数が無ければ JIT が機械語で束縛する（<code>AsmInst::SetArgumentsForwarded</code>、配置は <code>FuncInfo::splat_layout</code>）。<code>v</code> が Array で、その要素数を呼び出し先が受け取れ（必須仮引数の数以上、<code>*rest</code> が無ければ必須 + 省略可能の数以下）、最後の要素が <code>ruby2_keywords</code> の Hash でないとき、要素を必須・省略可能の仮引数へコピーし、届かなかった省略可能仮引数は未設定のまま残し（デフォルト式は呼び出し先の prologue が実行する）、余りを <code>*rest</code> の Array にする。キーワード仮引数（必須のものが無いこと）は未設定、<code>**kwrest</code> は nil になる。ネイティブメソッドも同じフレームの規約なので対象になる。それ以外（Array でない対象、受け取れない要素数、フラグつきの Hash）はランタイムの束縛に進む。詳細は <code>doc/arg_forwarding_jit.md</code> §3.1。</p>
 <p><code>def f(*a, **k, &amp;b) = g(*a, **k, &amp;b)</code> のように <code>*rest</code> と <code>**kwrest</code>（と <code>&amp;blk</code>）を受けてそのまま渡すだけのメソッドは、構文の段階で <code>def f(...) = g(...)</code> と同じバイトコードになり（<code>parser/prism_backend/delegator.rs</code>）、上の束縛に乗る。<code>parameters</code> と <code>arity</code> は書かれたとおりのまま。詳細は <code>doc/arg_forwarding_jit.md</code> §3.8。</p>
