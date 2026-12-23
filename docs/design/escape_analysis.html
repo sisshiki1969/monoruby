@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-7abb140a.js";
+            window.path_to_searchindex_js = "../searchindex-107023eb.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -778,18 +778,21 @@ is the capture that converts the frame (issue #2069,
 call site gets that site’s chain-deopt conversion, which builds its
 objects, and one inside a frameless helper is left through the
 instruction’s error exit and run again by the interpreter.</p>
-<p>A <code>yield</code> has neither: the block is entered through an invoker, a return
-address with no conversion behind it, and <code>yield x</code> to <code>&amp;:name</code> is
-<code>x.name</code> called from this frame — <code>binding</code> or <code>eval</code>, if that is what
-<code>name</code> is an alias of. So a <code>yield</code> that is not inlined into the unit
-builds every object of the frame first (<code>yield_captures</code>, a rule of
-<code>settle_virtuals</code> rather than of the liveness tables: what the block is
-depends on the call site the method is compiled for, and the tables are
-per iseq). An inlined one runs a block literal in a frame of its own.
-Before blocks were handed their rest (§6) no object could be live at a
-<code>yield</code> that reads none of its slots: the gate of §6 kept <code>yield</code> out of
-a body that is handed objects, and a literal’s elements are in the
-temporaries the <code>yield</code> pushes its arguments over.</p>
+<p>A <code>yield</code> is of the second kind when the block is <code>&amp;:name</code>: <code>yield x</code> is
+then <code>x.name</code> called from this frame, with no block frame between —
+<code>binding</code> or <code>eval</code>, if that is what <code>name</code> is an alias of — and it is
+called from a runtime helper (<code>runtime::yield_symbol_proc</code> /
+<code>yield_symbol_proc1</code>) through an invoker, a return address with no
+conversion behind it. The two helper calls are bracketed like the other
+helpers that may run Ruby (<code>Executor::jit_helper_cfp</code>), so the capture
+fails with <code>JitReenter</code>, the <code>yield</code>’s error exit writes the frame back
+and builds its objects, and the interpreter runs the <code>yield</code> again
+(issue #2762). Any other block is called through its funcdata, at a
+registered call site: a block literal runs in a frame of its own whose
+home is another frame, and the Proc of a Method object of <code>eval</code>, which
+does evaluate in the yielding frame, converts it as any native method
+calling back does. So a <code>yield</code> builds nothing in front of itself,
+inlined into the unit or not.</p>
 
                     </main>
 
