@@ -1404,7 +1404,7 @@ unsafe extern "C" fn mr_keyword_given(ctx: *mut MrContext) -> c_int {
 /// keyword flag travels with the arguments. A Ruby frame whose pc is not
 /// a send (a yield), a native caller of any other kind (an extension's
 /// `rb_funcall`), or the bottom of the stack ends the walk with `None`.
-fn keyword_given(vm: &Executor, globals: &Globals) -> Option<bool> {
+pub(crate) fn keyword_given(vm: &Executor, globals: &Globals) -> Option<bool> {
     let mut cfp = vm.cfp();
     loop {
         if let Some((_, callid)) = crate::codegen::runtime::entered_by(globals, cfp) {

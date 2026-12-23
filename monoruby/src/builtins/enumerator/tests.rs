@@ -969,3 +969,42 @@ fn dir_foreach_enumerator_keywords() {
             "##,
     );
 }
+
+#[test]
+fn enumerator_differences_of_2708() {
+    // #2708: the sizes of `upto` / `downto` with a limit that is no
+    // Integer and of the block-less Set iterators, a frozen Enumerator
+    // under external iteration, and the call `IO#each_line` records.
+    run_test(
+        r##"
+        res = [1.upto(4.5).size, 4.downto(1.5).size, 1.upto(4).size, 4.downto(1).size]
+        res << 1.upto(0.5).size << 1.downto(1.5).size << 1.upto(7r/2).size << 4.downto(3r/2).size
+        res << 1.upto(Float::INFINITY).size << 1.downto(-Float::INFINITY).size
+        res << (2**70).upto(2**70 + 2.5).size << 1.upto(4.5).to_a << 4.downto(1.5).to_a
+        res << (1.upto("a").size rescue $!.message) << (1.downto(nil).size rescue $!.message)
+        res
+        "##,
+    );
+    run_test_once(
+        r##"
+        require "set"
+        s = Set[1, 2, 3]
+        res = %i[reject! select! filter! delete_if keep_if map! collect! classify divide each].map { |m| s.send(m).size }
+        e = s.delete_if
+        s << 4
+        res << e.size << e.inspect
+        %i[next peek rewind next_values peek_values].each do |m|
+          res << ([1].each.freeze.send(m) rescue [$!.class, $!.message])
+        end
+        res << ([1].each.freeze.feed(1) rescue [$!.class, $!.message])
+        res << (1.step(3).freeze.next rescue [$!.class, $!.message])
+        res << ([1].lazy.freeze.peek rescue [$!.class, $!.message])
+        e = [1, 2].each.freeze
+        res << e.size << e.to_a << e.with_index.to_a << e.frozen?
+        res << $stdin.each_line.inspect << $stdin.each.inspect
+        res << $stdin.each_line("x", chomp: true).inspect << $stdin.each(nil, 2, chomp: false).inspect
+        res << $stdin.each_line(0).inspect
+        res
+        "##,
+    );
+}
