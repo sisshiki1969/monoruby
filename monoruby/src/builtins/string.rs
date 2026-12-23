@@ -211,6 +211,14 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(STRING_CLASS, builtin_sig("count", COUNT_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("sum", SUM_SIG));
     globals.define_builtin(STRING_CLASS, builtin_sig("replace", REPLACE_SIG));
+    // A method of its own, as in CRuby (`rb_str_replace`), and private
+    // as every `initialize_copy` is: what fills the copy `dup` / `clone`
+    // hand to a subclass's hooks (`kernel::blank_before_copy_hooks`).
+    let init_copy_fid = globals.define_builtin(
+        STRING_CLASS,
+        builtin_sig("initialize_copy", REPLACE_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.define_builtin_func(STRING_CLASS, "reverse", reverse, 0);
     globals.define_builtin_func(STRING_CLASS, "reverse!", reverse_, 0);
     globals.define_builtin(

@@ -319,6 +319,140 @@ fn hash_copies_run_the_copy_hooks() {
     "#);
 }
 
+/// The copy handed to a subclass's hooks starts empty (#2778): CRuby
+/// allocates it and `initialize_copy` — `replace` in String, Array, Hash
+/// and Set — fills it. The instance variables are there from the start.
+#[test]
+fn copies_are_filled_by_initialize_copy() {
+    run(r#"
+        class FillString < String
+          def initialize_copy(o); $s = [to_s.dup, encoding.to_s, frozen?, @x]; super; $s << to_s << encoding.to_s; end
+        end
+        class FillArray < Array
+          def initialize_copy(o); $s = [to_a, frozen?, @x]; super; $s << to_a; end
+        end
+        class FillHash < Hash
+          def initialize_copy(o)
+            $s = [to_h, default, default_proc.class, compare_by_identity?, frozen?, @x]
+            super
+            $s << to_h << default << compare_by_identity?
+          end
+        end
+        class FillSet < Set
+          def initialize_copy(o); $s = [to_a, compare_by_identity?, @x]; super; $s << to_a << compare_by_identity?; end
+        end
+        s = FillString.new("abc".encode("EUC-JP"))
+        a = FillArray.new([1, 2])
+        h = FillHash.new(5); h[1] = 2; h.compare_by_identity
+        e = FillSet[1, 2]; e.compare_by_identity
+        res = []
+        [s, a, h, e].each do |o|
+          o.instance_variable_set(:@x, 1)
+          # (a Set's `inspect` is not something the harness reads back)
+          show = ->(c) { c.is_a?(Set) ? c.to_a : c }
+          res << t.() { c = o.dup; [$s, show.(c), c.class.to_s, c.frozen?, c.instance_variables] }
+          res << t.() { c = o.clone; [$s, show.(c), c.frozen?] }
+          res << t.() { c = o.clone(freeze: true); [$s, show.(c), c.frozen?] }
+          o.freeze
+          res << t.() { c = o.dup; [$s, show.(c), c.frozen?] }
+          res << t.() { c = o.clone; [$s, show.(c), c.frozen?] }
+          res << t.() { c = o.clone(freeze: false); [$s, show.(c), c.frozen?] }
+        end
+        res
+    "#);
+}
+
+/// A hook that does not reach the builtin `initialize_copy` leaves the
+/// copy empty.
+#[test]
+fn copy_hooks_without_super_leave_the_copy_empty() {
+    run(r#"
+        class BareString < String; def initialize_copy(o); end; end
+        class BareArray < Array; def initialize_copy(o); end; end
+        class BareHash < Hash; def initialize_copy(o); end; end
+        class BareSet < Set; def initialize_copy(o); end; end
+        class BareDup < Array
+          def initialize_dup(o); end
+          def initialize_clone(o, freeze: nil); end
+        end
+        res = []
+        s = BareString.new("abc".encode("EUC-JP"))
+        res << [s.dup, s.dup.encoding.to_s, s.clone, s.dup.frozen?, s.clone(freeze: true).frozen?]
+        s.freeze
+        res << [s.dup, s.clone, s.clone.frozen?, s.dup.frozen?, s]
+        a = BareArray.new([1])
+        res << [a.dup, a.clone, a.clone.class, a.freeze.clone.frozen?, a]
+        h = BareHash.new(5); h[1] = 2
+        res << [h.dup, h.dup.default, h.clone, h.freeze.clone.frozen?, h]
+        e = BareSet[1]
+        res << [e.dup.to_a, e.clone.to_a, e.to_a]
+        res << [BareDup.new([1]).dup, BareDup.new([1]).clone]
+        # a hook of the singleton class, of an extending module
+        x = [1, 2]
+        def x.initialize_copy(o); end
+        res << [x.clone, x.dup]
+        m = Module.new { def initialize_copy(o); end }
+        y = {a: 1}.extend(m)
+        res << [y.clone, y.dup]
+        res
+    "#);
+}
+
+/// `String#initialize_copy` and `Hash#initialize_copy` are methods of
+/// their classes, private, and `replace` when called directly.
+#[test]
+fn string_and_hash_have_an_initialize_copy() {
+    run(r#"
+        res = []
+        res << [String, Hash, Array].map { |c| c.instance_method(:initialize_copy).owner.to_s }
+        res << [String, Hash, Array].map { |c| c.private_instance_methods(false).include?(:initialize_copy) }
+        res << t.() { x = "ab"; x.send(:initialize_copy, "cd".encode("EUC-JP")); [x, x.encoding.to_s] }
+        res << t.() { x = {a: 1}; x.send(:initialize_copy, Hash.new(3).merge(b: 2)); [x, x.default] }
+        res << t.() { x = "ab"; x.send(:initialize_copy, x).equal?(x) }
+        res << t.() { "ab".freeze.send(:initialize_copy, "cd") }
+        res << t.() { {}.freeze.send(:initialize_copy, {b: 2}) }
+        res << t.() { "ab".send(:initialize_copy, 1) }
+        res << t.() { {}.send(:initialize_copy, 1) }
+        res << t.() { "ab".initialize_copy("cd") }.first
+        # plain copies are what they were
+        res << ["ab".dup, "ab".freeze.clone.frozen?, {a: 1}.dup, {a: 1}.clone(freeze: true).frozen?]
+        res << [Set[1, 2].dup.to_a, Set[1].freeze.clone.frozen?, Set[1].compare_by_identity.dup.compare_by_identity?]
+        res
+    "#);
+}
+
+/// `Array#initialize_copy` reopened: its `super` is `Kernel`'s, which
+/// copies nothing, in compiled code too. `dup` of a String of class
+/// String with no instance variables is the exception: it never runs a
+/// hook (CRuby's `rb_str_dup_m`).
+#[test]
+fn builtin_initialize_copy_redefined() {
+    run_test_once(
+        r#"
+        def plain_dup(a) = a.dup
+        def plain_clone(a) = a.clone
+        res = []
+        300.times { plain_dup([1]); plain_clone([1]); plain_dup("s"); plain_dup({a: 1}) }
+        class Array
+          def initialize_copy(o); $log = :array; super; end
+        end
+        class String
+          def initialize_copy(o); $log = :string; super; end
+        end
+        class Hash
+          def initialize_copy(o); $log = :hash; super; end
+        end
+        res << plain_dup([1, 2]) << $log << plain_clone([1, 2]) << [3].dup
+        res << plain_dup("ab") << $log << "cd".clone << $log
+        iv = "ef"
+        iv.instance_variable_set(:@x, 1)
+        res << iv.dup << Class.new(String).new("gh").dup
+        res << plain_dup({a: 1}) << $log << {b: 2}.clone
+        res
+    "#,
+    );
+}
+
 /// A method or block with keyword parameters, called with none: in the
 /// interpreter this is bound without the keyword machinery (`clone` is
 /// such a call). The parameters get their defaults, `**rest` is empty,

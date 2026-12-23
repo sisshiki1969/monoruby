@@ -163,6 +163,14 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_func(HASH_CLASS, "clear", clear, 0);
     globals.define_builtin(HASH_CLASS, builtin_sig("replace", REPLACE_SIG));
+    // A method of its own, as in CRuby (`rb_hash_replace`), and private
+    // as every `initialize_copy` is: what fills the copy `dup` / `clone`
+    // hand to a subclass's hooks (`kernel::blank_before_copy_hooks`).
+    let init_copy_fid = globals.define_builtin(
+        HASH_CLASS,
+        builtin_sig("initialize_copy", REPLACE_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.define_builtin_func(HASH_CLASS, "compare_by_identity", compare_by_identity, 0);
     globals.define_builtin_func(HASH_CLASS, "rehash", rehash, 0);
     globals.define_builtin(HASH_CLASS, builtin_sig("delete", DELETE_SIG));
