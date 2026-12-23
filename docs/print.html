@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-45de0abe.js";
+            window.path_to_searchindex_js = "searchindex-ed139aad.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -4900,13 +4900,30 @@ state から分からないとき（ブロックやメソッドの仮引数ど�
   merge:
 </code></pre>
 <p>プロファイルが無いので、ガード失敗で deopt しても再コンパイル後のコードは
-同じことしか知らない。そこで外れた引数（Integer に対する Float、Bignum、
-2**53 を超える整数と Float、数値以外）は deopt させず、生成器が無ければ
-このサイトが行っていた通常の呼び出しに送る。外れのコストは従来の呼び出し
-にガード 1 個分を足したものになる。引数のクラスが分かっているサイトは
-dispatch を作らず、生成器を直接使う。インラインの形は fixnum どうしが
-整数比較と条件付き移動 2 個、Float を含む組が xmm 比較と条件付き移動 3 個
-（<code>AsmInst::FloatCmp3</code>、NaN は <code>nil</code>）。</p>
+同じことしか知らない。そこで外れた引数（Bignum、2**53 を超える整数と
+Float、数値以外）は deopt させず、生成器が無ければこのサイトが行っていた
+通常の呼び出しに送る。外れのコストは従来の呼び出しにガード 1 個分を足した
+ものになる。引数のクラスが分かっているサイトは dispatch を作らず、生成器を
+直接使う。インラインの形は fixnum どうしが整数比較と条件付き移動 2 個、
+Float を含む組が xmm 比較と条件付き移動 3 個（<code>AsmInst::FloatCmp3</code>、NaN は
+<code>nil</code>）。</p>
+<p>引数が fixnum のことも Float のこともあるサイト（#2812）のために、推測
+するのは「レシーバと同じクラス」だけではない。</p>
+<ul>
+<li>レシーバが Float のとき、アームは引数を「fixnum か Float」として fpr に
+読む（<code>AsmInst::NumericToFpr</code>、§6.2）。xmm 比較 1 回がどちらの引数にも
+答えるので、アームは 1 本のままである。</li>
+<li>レシーバが fixnum のとき、整数比較のアームの後ろに Float の引数のアームを
+もう 1 本置く。整数比較のガードが外れた引数はまずそこへ行き、Float でも
+なければ残余へ行く。</li>
+</ul>
+<pre><code class="language-text">        &lt;fixnum どうしの整数比較&gt;                  ガード失敗 -&gt; float
+        br merge
+ float: &lt;fixnum と Float の xmm 比較&gt;              Float 以外、2**53 超 -&gt; slow
+        br merge
+  slow: &lt;組み込み &lt;=&gt; の通常の呼び出し&gt;
+  merge:
+</code></pre>
 <p>フレームなしで展開された本体（<code>def cmp(a, b) = a &lt;=&gt; b</code>。
 <code>compile/frameless_call.rs</code>）では、通常の呼び出しはエラー出口を持つので本体にフレームが
 要ることになる。そこでは残余アームを pure ヘルパー <code>op::cmp_values_pure</code>
@@ -4918,7 +4935,7 @@ dispatch を作らず、生成器を直接使う。インラインの形は fixn
 <code>op::string_cmp_values</code> を呼ぶ（<code>string_cmp3_gen</code>、呼び出し先のフレームを
 作らない）。String の引数はその場で比較し、それ以外の引数にはメソッドを
 呼び出す。</p>
-<h3 id="62-fixnum-と-float-が混在する-----"><a class="header" href="#62-fixnum-と-float-が混在する-----">6.2 fixnum と Float が混在する <code>+ - * /</code></a></h3>
+<h3 id="62-fixnum-と-float-が混在する------と比較"><a class="header" href="#62-fixnum-と-float-が混在する------と比較">6.2 fixnum と Float が混在する <code>+ - * /</code> と比較</a></h3>
 <p><code>a - b</code> のオペランドが fixnum のことも Float のこともあるサイト
 （<code>s += x</code> で <code>s</code> が Float、<code>x</code> がどちらか、という形を含む）は、
 上の 2 アームの dispatch では扱えない。アームの引数ガードが外れ続けるか、
@@ -4989,6 +5006,55 @@ Float しか観測されておらず <code>OPCODE_SUB_OVERFLOW</code> も無い�
 （±32 KiB）より長くなる。外側のフレームが本体の前で参照した出口ラベルは、
 本体の中の island が中継する（<code>A64OuterSideExits</code>、
 <code>Codegen::a64_thunk_outer_side_exits</code>）。</p>
+<h4 id="比較-------"><a class="header" href="#比較-------">比較 <code>&lt; &lt;= &gt; &gt;= == != ===</code></a></h4>
+<p>比較の答えは、どの組でも true / false である。算術の形 B が要るのは
+fixnum どうしの結果が Integer、他が Float と種類が分かれるからで、比較には
+その事情が無い。そこで混在サイトの比較（#2812）は、fixnum どうしの組が
+観測されていても形 A と同じ 1 本になる（<code>numeric_cmp</code>）。アームも合流も
+無く、条件分岐に融合した比較（<code>if a &lt; b</code>）では答えをフラグに残す。</p>
+<pre><code class="language-text">        lhs, rhs -&gt; fpr           fixnum / Float 以外、2**53 を超える fixnum -&gt; 出口
+        compare
+</code></pre>
+<ul>
+<li>プロファイルは算術と同じ <code>numeric_profile</code>。fixnum と Float 以外の組が
+観測されたサイトは断り、従来の経路（<code>binary_dispatch</code>、融合した比較の
+残余など）に任せる。</li>
+<li>前提は <code>Integer#op</code> と <code>Float#op</code> の両方が組み込みのままであること
+（<code>numeric_cmp_licence</code>）。<code>!=</code> は両クラスとも <code>BasicObject#!=</code> で、
+refinement なしの <code>==</code> が組み込みであることも確かめて記録する
+（<code>object_ne</code> と同じ）。<code>===</code> は両クラスとも <code>==</code> と同じ比較になる。</li>
+<li>fixnum を f64 に変換して比べてよいのは <code>[-2**53, 2**53)</code> の範囲だけ
+（それを超えると変換が丸める。Ruby は Integer と Float を正確に比べる）。
+そこで比較のための読み込みは範囲検査付きになる
+（<code>NumericToFpr</code> の <code>exact</code>）。算術のサイトで既に fpr に載っている
+オペランド（<code>Sf(_, FixnumOrFloat)</code>）は、スタック上のボックス化した値で
+検査する（<code>guard_numeric_f64_exact</code>）。</li>
+</ul>
+<p><strong>出口と印。</strong> この 1 本の出口はカウンタ付きの再コンパイルで、サイトに
+<code>OPCODE_SUB_OVERFLOW</code> を付ける（比較にはオーバーフローが無いので、この
+ビットは比較サイトでは「float 比較の出口から抜けた」を表す）。抜けた原因が
+他のクラスなら、インタプリタがそれをプロファイルに入れるので、再コンパイル
+後のサイトは <code>numeric_cmp</code> を断られて従来の経路になる。原因が 2**53 を
+超える fixnum なら、プロファイルには何も現れない。印の付いたサイトは
+同じ比較をアームにして、出口を generic なヘルパーへ向ける。fixnum どうしの
+組が観測されていれば、その前に整数比較のアームを置く（fixnum どうしは
+大きさによらず正確に比べられる）。</p>
+<pre><code class="language-text">        [lhs fixnum? rhs fixnum?  -&gt; float
+         &lt;Integer#op&gt;
+         br merge]
+ float: lhs, rhs -&gt; fpr           それ以外 -&gt; slow
+        compare
+        br merge
+  slow: &lt;generic ヘルパー&gt;
+ merge:
+</code></pre>
+<p><strong>混在する前にコンパイルされたサイト。</strong> 1 組だけを見てコンパイルされた
+比較（ステップ 4 の単相の本体）は、レシーバと引数のどちらのガードが外れても
+<code>NumericMix</code> の出口から抜けて <code>OPCODE_SUB_NUMERIC</code> を付ける（算術と違い、
+fixnum どうしの本体も対象になる。比較には <code>IntegerOverflow</code> の出口が無い）。
+以前は引数のガードがただの deopt で、<code>Float &lt; Float</code> としてコンパイルされた
+サイトに fixnum の引数が来るたびにコンパイル済みコードを抜け、再コンパイルも
+されなかった。印の付いたサイトは多相の印が無くても <code>numeric_cmp</code> を試す。</p>
 <h3 id="63-----同一性で比べるクラスのアーム"><a class="header" href="#63-----同一性で比べるクラスのアーム">6.3 <code>==</code> / <code>!=</code> — 同一性で比べるクラスのアーム</a></h3>
 <p><code>==</code> を定義していないクラス（解決先が <code>BasicObject#==</code>）のインスタンスは、
 両辺のビットを比べれば答えが出る。レシーバが複数クラスの <code>==</code> / <code>!=</code>
