@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-4759ae1b.js";
+            window.path_to_searchindex_js = "../searchindex-1dcb7a7e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -222,12 +222,20 @@ TraceIR はそれを <code>polymorphic</code> として読む。</p>
 <code>new_callsite_map_entry</code>）、<code>ISeqInfo::callsite_map</code> で <code>CallSiteInfo</code> に
 届く。例外は <code>RescueTEq</code> だけである（rescue 節のマッチ専用で IC を持たない）。</p>
 <h2 id="3-集合ガード--観測クラスが同じメソッドに解決するサイト"><a class="header" href="#3-集合ガード--観測クラスが同じメソッドに解決するサイト">3. 集合ガード — 観測クラスが同じメソッドに解決するサイト</a></h2>
-<p>観測したクラスがすべて同じ <strong>native</strong> メソッドに解決するサイト（<code>nil?</code>、
-<code>is_a?</code>、<code>frozen?</code> …）は、クラス集合のメンバーシップガード <code>GuardClassIn</code>
+<p>観測したクラスがすべて同じメソッドに解決するサイト（<code>nil?</code>、<code>is_a?</code>、
+<code>frozen?</code> …）は、クラス集合のメンバーシップガード <code>GuardClassIn</code>
 （<code>pmc_same_target_classes</code>）の後で通常呼び出しを出す。FuncId は
 <code>jit_check_call</code> で再計算し、PMC が保存した値は使わない。ガードを通った
 クラスはすべて同じメソッドに解決し直してあるので、クラスごとに呼び分ける
-必要がない。iseq ターゲットはレシーバクラスで特殊化されるため対象外である。</p>
+必要がない。</p>
+<p>対象から外れるのは、<strong>このサイトから特殊化しうる iseq ターゲット</strong>
+（<code>is_iseq()</code> かつ <code>is_simple_call()</code>）である。集合ガードは「レシーバは
+このクラス 1 つ」という証明を手放すので、呼び先をそのクラス専用に展開する
+ことができなくなる。その利益のほうが大きいため（activerecord では集合ガード
+にすると deopt が 40% 減っても 7% 遅くなった）、こうしたサイトは
+インラインキャッシュのクラス 1 つの高速アームと、generic send の残余（§10）
+の 2 アームになる。splat 付きの呼び出しのように特殊化できない形なら、
+iseq ターゲットも集合ガードになる。</p>
 <p>メンバーの候補は次の 3 つの和集合である。</p>
 <ul>
 <li><strong>前回のコンパイルで選んだメンバー</strong>（<code>Store::set_guard_members</code>）。先頭に
@@ -269,6 +277,37 @@ count はミスの回数で、メンバーになったクラスはミスしな�
 （<code>AbstractState::gen_bridge_all</code>）。アームの事後状態が揃っている必要は
 ないので、ゲートは健全でない形とコンパイルを abort させる形だけを除外すれば
 よい。</p>
+<p>最終アームのミスの行き先は、PMC に空きがあるかどうか（<code>PicPlan::can_learn</code>）
+で変わる。上の図は PMC が埋まった後の形である。空きがあるうちは残余を持たず、
+カウンタ付きの再コンパイル出口（<code>BecamePolymorphic</code>）になる。抜けたクラスを
+VM が PMC に記録するので、作り直したチェーンはアームが増える。</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>PMC</th><th>本体</th><th>初めてのクラスが来ると</th></tr>
+</thead>
+<tbody>
+<tr><td>1 クラス</td><td>単一クラスガード</td><td>11 回の deopt の後に再コンパイル</td></tr>
+<tr><td>2〜3 クラス</td><td>2〜3 アーム</td><td>10 回の deopt の後に再コンパイル</td></tr>
+<tr><td>4 クラス以上</td><td>4 アーム + generic send</td><td>残余が捌く。deopt も再コンパイルもしない</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>最初の遷移だけ 1 回多いのは、サイトに多相の印（<code>OPCODE_SUB_POLY</code>）が付く
+まで出口がカウンタを減らさないためである。印を付けるのは、1 回目の deopt の
+後に命令を実行し直す VM である。</li>
+<li>回数は <code>COUNT_DEOPT_RECOMPILE</code>（10）で、特殊化された本体の中の出口では
+<code>COUNT_DEOPT_RECOMPILE_SPECIALIZED</code>（50）になる。</li>
+<li>その間に複数のクラスが来れば、1 回の再コンパイルでまとめてアームになる。</li>
+<li>アームになるのは PMC に先に入った 4 クラスで、頻度は問わない。PMC の
+エントリは追い出されない。</li>
+<li><code>BecamePolymorphic</code> の再コンパイルは、コンパイル単位（iseq + self クラス、
+ループならループ先頭も）ごとに <code>MAX_RECOMPILES_PER_METHOD</code>（4）回まで。
+1 つのサイトが 1 クラスずつ増えても 3 回で足りるが、予算は単位内の全サイトで
+共有する。使い切ると、空きのあるチェーンのまま残った本体は、アームの無い
+クラスが来るたびに deopt し続ける。</li>
+</ul>
 <p>PMC が 1 クラスしか持たないサイトは、abstract state がレシーバを特定でき
 なくても単相とみなして単一ガードのままにする。実測ではこれがゲートの拒否
 理由の大半を占める。</p>

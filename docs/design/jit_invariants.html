@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-4759ae1b.js";
+            window.path_to_searchindex_js = "../searchindex-1dcb7a7e.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -416,9 +416,12 @@ JIT が <code>LoadIVarInline</code> / <code>StoreIVarHeap</code> をガード無
 <h3 id="38-i8-単相性"><a class="header" href="#38-i8-単相性">3.8 I8: 単相性</a></h3>
 <p>単相前提でコンパイルしたサイトに 2 つ目のクラスが来ると、クラスガードが
 外れる。ここは素の deopt ではなく <code>SideExit::RecompileDeoptimize</code> で、
-ミスカウンタが尽きた時に<strong>多相形（クラス集合ガードまたは PIC）へ
-一度だけ</strong>作り直す（<code>RecompileReason::BecamePolymorphic</code>）。作り直した
-サイトにはレシーバクラスガードが無いので再発しない（単調・一回限り）。</p>
+ミスカウンタが尽きた時に<strong>多相形（クラス集合ガードまたは PIC）へ</strong>
+作り直す（<code>RecompileReason::BecamePolymorphic</code>）。PIC は PMC に空きがある
+あいだ、最終アームのミスで再び作り直してアームを増やす。PMC は増える一方で
+4 クラスで埋まり、そこから先は generic send が捌くので、作り直しは有限回で
+止まる（単調）。加えてコンパイル単位ごとに 4 回の上限がある
+（<a href="polymorphic_call.html"><code>polymorphic_call.md</code></a> §4）。</p>
 <p>対になるのが<strong>メガモルフィックゲート</strong>: クラスガードチェーンを全部外した
 レシーバはインタプリタで実行され、スタブのウォームアップサンプラが 2 回
 観測して初めてそのクラス用のコードを作る。この脱出先ラベルが未バインドで
