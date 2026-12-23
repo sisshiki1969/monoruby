@@ -2322,7 +2322,7 @@ impl AsmIr {
     /// registers and branches to its deopt / error labels, or calls a
     /// runtime helper that runs no Ruby code, reaches no safepoint and
     /// never touches an ivar table (the Array mutators: `ary_shl`,
-    /// `ary_rotate_`, ...): no write of `SELF_IVAR_BASE`, which is
+    /// `ary_concat1`, ...): no write of `SELF_IVAR_BASE`, which is
     /// callee-saved on both arches, so `self`'s ivar buffer stays in the
     /// base register across it (`keeps_self_ivar_base`).
     ///
