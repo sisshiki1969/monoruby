@@ -194,7 +194,8 @@ begin
 rescue NotImplementedError => e
   p [e.class, e.message]
 end
-p R.boundp(R::Lacking, :absent).first(2), R.boundp(R::Lacking, :nothing)
+p R.boundp(R::Lacking, :absent), R.boundp(R::Lacking, :absent_priv), R.boundp(R::Lacking, :nothing)
+p R.probe(lack, :absent), R.probe(lack, :absent_priv), R.probe(lack, :nothing), R.probe(lack, :nil?)
 
 R.end_proc($stdout)
 puts "main done"

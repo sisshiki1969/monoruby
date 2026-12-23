@@ -475,6 +475,44 @@ r_instance_exec(VALUE self, VALUE obj)
     return rb_block_call(obj, rb_intern("instance_exec"), 0, NULL, r_block_data, rb_str_new_cstr("data"));
 }
 
+/* What the probing functions say about a method, and what the calls
+ * that probe first do with it. */
+static VALUE
+r_probe_check_funcall(VALUE args)
+{
+    VALUE r = rb_check_funcall(rb_ary_entry(args, 0), rb_to_id(rb_ary_entry(args, 1)), 0, NULL);
+    return r == Qundef ? ID2SYM(rb_intern("undef")) : r;
+}
+
+static VALUE
+r_probe_funcall_public(VALUE args)
+{
+    return rb_funcallv_public(rb_ary_entry(args, 0), rb_to_id(rb_ary_entry(args, 1)), 0, NULL);
+}
+
+static VALUE
+r_probe_rescued(VALUE arg, VALUE exc)
+{
+    (void)arg;
+    return rb_obj_class(exc);
+}
+
+static VALUE
+r_probe(VALUE self, VALUE obj, VALUE name)
+{
+    (void)self;
+    ID id = rb_to_id(name);
+    VALUE args = rb_ary_new_from_args(2, obj, name);
+    VALUE r = rb_ary_new();
+    rb_ary_push(r, rb_respond_to(obj, id) ? Qtrue : Qfalse);
+    rb_ary_push(r, rb_obj_respond_to(obj, id, 1) ? Qtrue : Qfalse);
+    rb_ary_push(r, rb_rescue2(r_probe_check_funcall, args, r_probe_rescued, Qnil,
+                              rb_eNotImpError, rb_eNoMethodError, (VALUE)0));
+    rb_ary_push(r, rb_rescue2(r_probe_funcall_public, args, r_probe_rescued, Qnil,
+                              rb_eNotImpError, rb_eNoMethodError, (VALUE)0));
+    return r;
+}
+
 void
 Init_capi_reflect(void)
 {
@@ -511,6 +549,7 @@ Init_capi_reflect(void)
     rb_define_private_method(lacking, "absent_priv", rb_f_notimplement, 0);
     rb_define_singleton_method(lacking, "absent_s", rb_f_notimplement, 1);
     rb_define_module_function(m, "absent_f", rb_f_notimplement, -1);
+    rb_define_module_function(m, "probe", r_probe, 2);
     rb_define_module_function(m, "aseq", r_aseq, 3);
     rb_define_module_function(m, "range_beg_len", r_range_beg_len, 3);
     rb_define_module_function(m, "path2class", r_path2class, 1);

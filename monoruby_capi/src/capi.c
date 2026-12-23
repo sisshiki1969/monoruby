@@ -10735,8 +10735,20 @@ rb_ivar_count(VALUE obj)
     return (st_index_t)RARRAY_LEN(rb_obj_instance_variables(obj));
 }
 
+/* Whether *klass* lists *sym* among the instance methods *list* names
+ * ("public_instance_methods", …). */
+static int
+method_listed(VALUE klass, const char *list, VALUE sym)
+{
+    return RTEST(rb_ary_includes(builtin_call(rb_cModule, rb_intern(list), klass, 0), sym));
+}
+
 /* CRuby's vm_method.c: `ex` & 1 (BOUND_PRIVATE) leaves private methods
- * out, and with `ex` & 2 (BOUND_RESPONDS) protected ones too. */
+ * out, and with `ex` & 2 (BOUND_RESPONDS) protected ones too. A function
+ * the platform lacks (rb_f_notimplement) is not bound, except that under
+ * BOUND_RESPONDS the answer for one that passed the visibility test is 2,
+ * which is how CRuby's respond_to? tells it from a method that is
+ * missing. */
 int
 rb_method_boundp(VALUE klass, ID id, int ex)
 {
@@ -10744,8 +10756,20 @@ rb_method_boundp(VALUE klass, ID id, int ex)
     int pub = RTEST(BCALL(rb_cModule, "public_method_defined?", klass, 1, sym));
     int prot = !pub && RTEST(BCALL(rb_cModule, "protected_method_defined?", klass, 1, sym));
     int priv = !pub && !prot && RTEST(BCALL(rb_cModule, "private_method_defined?", klass, 1, sym));
-    if (!pub && !prot && !priv)
-        return 0;
+    if (!pub && !prot && !priv) {
+        /* Not defined for `method_defined?`, yet listed: not implemented.
+         * Only BOUND_RESPONDS asks, so the lists are built for it alone. */
+        if (!(ex & 2))
+            return 0;
+        if (method_listed(klass, "public_instance_methods", sym))
+            return 2;
+        if (ex & ~2)
+            return 0;
+        return (method_listed(klass, "protected_instance_methods", sym) ||
+                method_listed(klass, "private_instance_methods", sym))
+                   ? 2
+                   : 0;
+    }
     if (ex & ~2) {
         if (priv)
             return 0;
