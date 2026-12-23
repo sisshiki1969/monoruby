@@ -2705,6 +2705,7 @@ impl<'a> JitContext<'a> {
             func_id,
             super_of: None,
             visibility: None,
+            caller: None,
         });
         self.guard_class_version(state, ir, true);
         true
@@ -2756,7 +2757,10 @@ impl<'a> JitContext<'a> {
             )?
         };
         let func_id = self.store.site_target(name, refinements, entry.func_id()?);
-        Some((self.ready(func_id)?, entry.visibility()))
+        // As the frame being compiled sees it: a protected method its
+        // `self` may not call is private to it.
+        let visibility = self.store.visibility_from(&entry, self.self_class());
+        Some((self.ready(func_id)?, visibility))
     }
 
     ///
@@ -2772,44 +2776,24 @@ impl<'a> JitContext<'a> {
     /// `NoMethodError`. `Public` methods, func-call sites, and `super` (which
     /// `jit_check_call` resolves as `Public`) are always inlinable.
     ///
-    /// A `Protected` method reached without a func-call receiver is decided
-    /// as the VM decides it (`Executor::find_method`, CRuby's
-    /// `vm_call_method_each_type`): the call is valid when the caller's
-    /// `self` is a kind of one of the method's owners. The unit is compiled
-    /// for one class of `self`, so that is a compile-time answer; when it is
-    /// "no" the site is the VM's, which raises `NoMethodError` (or accepts
-    /// a `self` whose singleton class includes the owner). This is not left
-    /// to "a hot site was already validated by the VM": a method re-scoped
-    /// with `protected :name` after the site warmed up resolves to the same
-    /// `FuncId` with the new visibility (#2183).
+    /// A `Protected` method is one the frame being compiled may call: the
+    /// resolution (`jit_check_method`) answers `Private` for a protected
+    /// method whose class the frame's `self` is not a kind of
+    /// (`Store::visibility_from`, CRuby's `vm_call_method`). The frame is
+    /// compiled for one class of `self`, so that is a compile-time answer;
+    /// when it is "no" the site is the VM's, which raises `NoMethodError`
+    /// (or accepts a `self` whose singleton class includes the class).
+    /// This is not left to "a hot site was already validated by the VM":
+    /// a method re-scoped with `protected :name` after the site warmed up
+    /// resolves to the same `FuncId` with the new visibility (#2183).
     ///
     /// *visibility* is the target method's visibility resolved alongside
-    /// *fid* (see `jit_check_method`), so this gate performs no lookup.
+    /// the target (see `jit_check_method`), so this gate performs no lookup.
     ///
-    fn jit_visibility_blocks(
-        &self,
-        callid: CallSiteId,
-        visibility: Visibility,
-        fid: FuncId,
-    ) -> bool {
+    fn jit_visibility_blocks(&self, callid: CallSiteId, visibility: Visibility) -> bool {
         // A func-call receiver (literal `self` / visibility-bypassing send)
         // may call private and protected methods.
-        if visibility == Visibility::Public || self.store[callid].is_func_call() {
-            return false;
-        }
-        if visibility == Visibility::Private {
-            return true;
-        }
-        // `Value::is_kind_of`, on the class the unit was compiled for.
-        let owners = self.store[fid].owner_class();
-        let mut class = Some(self.store[self.self_class()].get_module());
-        while let Some(c) = class {
-            if owners.contains(&c.id()) {
-                return false;
-            }
-            class = c.superclass();
-        }
-        true
+        visibility == Visibility::Private && !self.store[callid].is_func_call()
     }
 
     ///

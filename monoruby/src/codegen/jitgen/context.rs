@@ -4445,6 +4445,7 @@ impl<'a> JitContext<'a> {
             func_id,
             super_of: None,
             visibility: None,
+            caller: None,
         };
         let mut extra = self.deps.inline_cache_extra.borrow_mut();
         if !extra.contains(&entry) {

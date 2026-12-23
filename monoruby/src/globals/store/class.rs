@@ -2067,6 +2067,60 @@ impl ClassInfoTable {
         !module.is_singleton_like() && !module.is_iclass()
     }
 
+    ///
+    /// The class a protected call of *entry* is checked against: the
+    /// caller's `self` must be a kind of it. CRuby's `defined_class` of
+    /// the method entry the call resolved to (`vm_call_method`:
+    /// `rb_obj_is_kind_of(cfp->self, me->defined_class)`), which is a fact
+    /// of the *entry*, not of the method body:
+    ///
+    /// - a method the class defines: that class (or module);
+    /// - `protected :name` in a subclass, for a method it inherits: the
+    ///   subclass. The lookup hands such an entry out with the owner of
+    ///   the visibility declaration (`search_method_from`), so a caller
+    ///   that is a kind of the class the body was written in, but not of
+    ///   the subclass, is refused (#2745);
+    /// - a body another class installed again (`define_method(:m,
+    ///   Base.instance_method(:m))`): the class that installed it;
+    /// - an alias of a class's method: the class of the method it was made
+    ///   of (CRuby copies the original's `defined_class`), but an alias of
+    ///   a *module's* method is checked against the class the alias is
+    ///   in (a module's entry has no `defined_class` to copy);
+    /// - a method of a refinement: the class it refines
+    ///   (`vm_defined_class_for_protected_call`), which no `self` is a
+    ///   kind of the refinement module instead of.
+    ///
+    pub(crate) fn protected_scope(&self, entry: &MethodTableEntry) -> ClassId {
+        let class = match entry.alias_of() {
+            Some(from) if !self[from].get_module().is_module() => from,
+            _ => entry.owner(),
+        };
+        self[class].refined_class().unwrap_or(class)
+    }
+
+    ///
+    /// The visibility of *entry* as a frame whose `self` is of class
+    /// *caller* meets it at a call with an explicit receiver: a protected
+    /// method that frame may not call is `Private` to it, one it may call
+    /// stays `Protected`. This is the one answer the compiler
+    /// (`JitContext::jit_check_method`) and the class-version salvage
+    /// (`check_method_for_name`) both go by, so a unit stands exactly as
+    /// long as its calls are still the program's to make.
+    ///
+    pub(crate) fn visibility_from(&self, entry: &MethodTableEntry, caller: ClassId) -> Visibility {
+        match entry.visibility() {
+            Visibility::Protected
+                if !crate::ancestry::is_a(
+                    self[caller].get_module(),
+                    self.protected_scope(entry),
+                ) =>
+            {
+                Visibility::Private
+            }
+            visibility => visibility,
+        }
+    }
+
     fn is_protected(entry: &MethodTableEntry) -> bool {
         entry.func_id().is_some() && entry.visibility() == Visibility::Protected
     }
@@ -3661,6 +3715,7 @@ impl Store {
         name: Option<IdentId>,
         super_of: Option<FuncId>,
         refinements: RefinementSetId,
+        caller: Option<ClassId>,
     ) -> (Option<FuncId>, Option<Visibility>) {
         let func_id = if let Some(method_name) = name {
             // Re-ask with the *same* refinement set the compiler used;
@@ -3672,7 +3727,13 @@ impl Store {
                 .as_ref()
                 .and_then(|entry| entry.func_id())
                 .map(|fid| self.site_target(method_name, refinements, fid));
-            return (func_id, entry.map(|entry| entry.visibility()));
+            // As the frame the site is in sees it, when the record names
+            // that frame's class (`InlineCacheEntry::caller`).
+            let visibility = entry.map(|entry| match caller {
+                Some(caller) => self.visibility_from(&entry, caller),
+                None => entry.visibility(),
+            });
+            return (func_id, visibility);
         } else if let Some(func_id) = super_of {
             // The question the compiler asked (`jit_check_super`): the JIT
             // compiles a `super` only where its answer does not depend on
@@ -3764,6 +3825,7 @@ impl Store {
                 entry.name,
                 entry.super_of,
                 entry.refinements,
+                entry.caller,
             );
             // A re-scoped method is the same method: `private :name`
             // after the compile leaves `func_id` what it was, and the
@@ -3946,6 +4008,7 @@ impl Store {
                 entry.name,
                 entry.super_of,
                 entry.refinements,
+                entry.caller,
             );
             // A re-scoped method is the same method: `private :name`
             // after the compile leaves `func_id` what it was, and the

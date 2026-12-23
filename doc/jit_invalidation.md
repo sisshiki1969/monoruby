@@ -179,7 +179,10 @@ The word is reachable afterwards through the unit's salvage record:
 `JitInfo` / `LoopJitInfo` carry an `inline_cache_map: Vec<InlineCacheEntry>`
 — every method call the compiler resolved at compile time, as
 `(recv_class, name, refinements, func_id)`, plus the visibility the call
-depended on. `Store::salvage_method_unit` /
+depended on and the class of `self` of the frame the site is in (`caller`):
+a protected method is that frame's to call or not, by the class its entry
+belongs to (`Store::visibility_from`; `protected :name` in a subclass moves
+it without moving `func_id` or the visibility). `Store::salvage_method_unit` /
 `salvage_loop_unit` (`globals/store/class.rs`) re-ask each question with
 `check_method_for_name` and compare the answer:
 

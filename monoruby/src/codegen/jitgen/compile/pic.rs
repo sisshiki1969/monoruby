@@ -205,7 +205,7 @@ impl<'a> JitContext<'a> {
                 dropped.push(class);
                 continue;
             };
-            if self.jit_visibility_blocks(callid, visibility, func_id)
+            if self.jit_visibility_blocks(callid, visibility)
                 || self.store[func_id].possibly_capture_without_block()
             {
                 #[cfg(feature = "deopt")]
