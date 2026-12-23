@@ -611,6 +611,153 @@ impl Codegen {
         self.jit.bind_label(done);
     }
 
+    ///
+    /// Lower `YieldExpandWindow`: what [`Self::gen_yield_array_expand`]
+    /// does for a block frame under construction, for the window of a
+    /// block that runs frameless. The parameters are slots of this frame
+    /// (*dst* and the `len - 1` below it), and there is no frame to hand
+    /// to the runtime: whatever the in-line cases do not cover leaves
+    /// through *deopt* with nothing of the yield done.
+    ///
+    /// The value is stored into the first parameter before the question
+    /// (`yield_arg_is_scalar`), so nothing has to survive that call but
+    /// the FP pool (*using_fpr*), which the exit's write-back reads.
+    ///
+    /// ### in
+    /// - rdi: the value, or the operand of `*splat`
+    ///
+    /// ### destroy
+    /// - rax, rcx, rdx, rdi (+ caller-save where the value is asked about)
+    pub(in crate::codegen::jitgen) fn gen_yield_expand_window(
+        &mut self,
+        dst: SlotId,
+        len: usize,
+        fill: WindowFill,
+        using_fpr: UsingFpr,
+        deopt: &DestLabel,
+    ) {
+        // Whether the site has a `*splat`, and whether a lone value is
+        // taken apart, with or without asking about an immediate.
+        let (splat, lone) = match fill {
+            WindowFill::Lone { imm_scalar } => (false, Some(imm_scalar)),
+            WindowFill::Splat { imm_scalar } => (true, Some(imm_scalar)),
+            WindowFill::Spread => (true, None),
+        };
+        let done = self.jit.label();
+        let spread = self.jit.label();
+        // `dst` descends: parameter `i` sits `i * 8` below `&dst`.
+        let slot = |i: usize| jrbp_local(dst) + (8 * i) as i32;
+        if splat {
+            let plain = self.jit.label();
+            monoasm! { &mut self.jit,
+                testq rdi, (0b111);
+                jne  deopt;
+                cmpb [rdi + (RVALUE_OFFSET_TY)], (ObjTy::ARRAY.get());
+                jne  deopt;
+                movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
+                lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
+                cmpq rax, (ARRAY_INLINE_CAPA);
+                cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
+                cmovgtq rcx, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
+                testq rax, rax;
+                jz   spread;
+                // A last element that is a `ruby2_keywords` Hash is
+                // keywords in flight: the runtime decides what it becomes.
+                movq rdx, [rcx + rax * 8 - 8];
+                testq rdx, (0b111);
+                jne  plain;
+                cmpb [rdx + (RVALUE_OFFSET_TY)], (ObjTy::HASH.get());
+                jne  plain;
+                testb [rdx + ((RVALUE_OFFSET_TY + 1) as i32)], (HASH_R2K_BIT as i32);
+                jnz  deopt;
+            plain:
+            }
+            if lone.is_some() {
+                monoasm! { &mut self.jit,
+                    cmpq rax, 1;
+                    jne  spread;
+                    // One element stands for itself.
+                    movq rdi, [rcx];
+                }
+            }
+        }
+        let ask = self.jit.label();
+        let scalar = self.jit.label();
+        let packed = match lone {
+            Some(true) => self.jit.label(),
+            _ => ask.clone(),
+        };
+        if lone.is_some() {
+            monoasm! { &mut self.jit,
+                testq rdi, (0b111);
+                jne  packed;
+                cmpb [rdi + (RVALUE_OFFSET_TY)], (ObjTy::ARRAY.get());
+                jne  ask;
+                // len -> rax, data ptr -> rcx (inline vs heap storage select)
+                movq rax, [rdi + (RVALUE_OFFSET_ARY_CAPA)];
+                lea  rcx, [rdi + (RVALUE_OFFSET_INLINE)];
+                cmpq rax, (ARRAY_INLINE_CAPA);
+                cmovgtq rax, [rdi + (RVALUE_OFFSET_HEAP_LEN)];
+                cmovgtq rcx, [rdi + (RVALUE_OFFSET_HEAP_PTR)];
+            }
+        }
+        self.jit.bind_label(spread);
+        // Branchy rather than `cmov`ed, as in `gen_yield_array_expand`: an
+        // empty heap array's data pointer is dangling.
+        for i in 0..len {
+            let fill_nil = self.jit.label();
+            let store = self.jit.label();
+            monoasm! { &mut self.jit,
+                cmpq rax, (i as i32);
+                jle  fill_nil;
+                movq rdx, [rcx + ((8 * i) as i32)];
+                jmp  store;
+            fill_nil:
+                movq rdx, (NIL_VALUE);
+            store:
+                movq [rbp - (slot(i))], rdx;
+            }
+        }
+        let Some(imm_scalar) = lone else {
+            // The elements one for one: nothing else to tell apart.
+            self.jit.bind_label(done);
+            return;
+        };
+        monoasm! { &mut self.jit,
+            jmp  done;
+        }
+        if imm_scalar {
+            monoasm! { &mut self.jit,
+            packed:
+                movq [rbp - (slot(0))], rdi;
+                jmp  scalar;
+            }
+        }
+        monoasm! { &mut self.jit,
+        ask:
+            movq [rbp - (slot(0))], rdi;
+            movq rsi, rdi;
+            movq rdi, r12;
+        }
+        self.fpr_save(using_fpr);
+        monoasm! { &mut self.jit,
+            movq rax, (crate::runtime::yield_arg_is_scalar);
+            call rax;
+        }
+        self.fpr_restore(using_fpr);
+        monoasm! { &mut self.jit,
+            testq rax, rax;
+            jz   deopt;
+        scalar:
+        }
+        for i in 1..len {
+            monoasm! { &mut self.jit,
+                movq [rbp - (slot(i))], (NIL_VALUE);
+            }
+        }
+        self.jit.bind_label(done);
+    }
+
     /// Set up a callee method frame for send.
     ///
     /// ### destroy

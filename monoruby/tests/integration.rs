@@ -404,6 +404,7 @@ mod yaml_scalars;
 mod yield_block_kinds;
 mod yield_one_value;
 mod yield_rest_handover;
+mod yield_window;
 mod zlib_deflate;
 
 /// Every `tests/*.rs` file is declared above: with automatic test

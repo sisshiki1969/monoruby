@@ -2790,6 +2790,22 @@ impl MinMaxOp {
     }
 }
 
+/// What `AsmInst::YieldExpandWindow` makes of the value in `Rdi`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WindowFill {
+    /// `yield x` into a block that takes a lone argument apart
+    /// (`{ |a, b| .. }`): an Array is spread, any other value is the
+    /// first parameter. With `imm_scalar` the compiler has proved that
+    /// none of the six immediate classes converts with `to_ary`.
+    Lone { imm_scalar: bool },
+    /// `yield(*xs)` into such a block: an Array of one element stands for
+    /// the element (as `Lone`), one of any other length is spread.
+    Splat { imm_scalar: bool },
+    /// `yield(*xs)` into a block that takes its arguments as they are
+    /// (`{ |a| .. }`): the elements, one for one.
+    Spread,
+}
+
 /// How `AsmInst::YieldArrayExpand` binds the one value of a `yield` to
 /// a block that auto-splats a lone argument. Parameters are named by
 /// their index (`LFP_ARG0 + 8 * index`).
@@ -3736,6 +3752,34 @@ pub(super) enum AsmInst {
         callid: CallSiteId,
         callee_fid: FuncId,
         fill: Box<LoneArgFill>,
+    },
+    /// The window counterpart of `YieldArrayExpand`: bind the one value of
+    /// a `yield` (in `Rdi`) to the `len` required parameters of a block
+    /// that runs frameless (`AbstractState::fill_yield_window`), whose
+    /// slots in this frame's window start at *dst* and descend.
+    ///
+    /// What becomes of the value is *fill* ([`WindowFill`]). An Array (by
+    /// ty) is spread: its elements, `nil` past the end, extras dropped.
+    /// Where the block takes a lone value apart, a value of a class that
+    /// never converts with `to_ary` is the first parameter, the others
+    /// `nil`: an immediate without asking when `imm_scalar`, anything
+    /// else by `runtime::yield_arg_is_scalar`, called with *using_fpr*
+    /// saved around it.
+    ///
+    /// What is left has to run Ruby or is the runtime's to decide — a
+    /// value that must be asked for `to_ary`, a splat operand that is not
+    /// an Array, a splatted Array ending in a `ruby2_keywords` Hash — and
+    /// a window has no frame for that: it leaves through *deopt*, with
+    /// nothing of the yield done, and the interpreter yields.
+    ///
+    /// ### destroy
+    /// - rax, rcx, rdx, rdi (+ caller-save where the value is asked about)
+    YieldExpandWindow {
+        dst: SlotId,
+        len: usize,
+        fill: WindowFill,
+        using_fpr: UsingFpr,
+        deopt: AsmDeopt,
     },
     /// `dst <- Hash#compare_by_identity?` for the hash in `base`, as a Ruby bool.
     ///
