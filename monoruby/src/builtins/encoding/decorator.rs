@@ -415,7 +415,7 @@ pub(super) fn decorated_stream(
     // as that one got through, and more again while nothing is wrong,
     // or a long text with many replacements would be decoded to its end
     // for each of them.
-    const SHORTEST_RUN: usize = if cfg!(test) { 4 } else { 64 };
+    const SHORTEST_RUN: usize = if cfg!(test) { 4 } else { 16 };
     // Two ISO-2022-JP encodings have to be given it all: a run hands on
     // one designation, and the next would need the reader's and the
     // writer's.
