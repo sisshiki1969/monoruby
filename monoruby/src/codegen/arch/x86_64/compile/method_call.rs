@@ -848,7 +848,7 @@ impl std::fmt::Debug for CacheEntry {
 struct Cache([CacheEntry; CACHE_SIZE]);
 
 extern "C" fn no_method_name(vm: &mut Executor) -> Option<Value> {
-    let err = MonorubyErr::argumenterr("no method name given.");
+    let err = MonorubyErr::argumenterr("no method name given");
     vm.set_error(err);
     None
 }
@@ -918,19 +918,13 @@ impl Codegen {
         self.fpr_save_with_cont(using_fpr, true);
         self.emit_cont_frame_pc(call_site_pc, None);
         if no_splat {
-            if pos_num < 1 {
-                monoasm! { &mut self.jit,
-                    movq rdi, rbx;
-                    movq rax, (no_method_name);
-                    call rax;
-                    jmp error;
-                }
-            } else {
-                monoasm! { &mut self.jit,
-                    movq rcx, [rbp - (jrbp_local(args))];
-                }
-                self.object_send_inner(recv, callid, cache, &missing, &error);
+            // The generator (`builtins::object_send`) declines a site with
+            // no argument to take the name from.
+            assert!(pos_num >= 1);
+            monoasm! { &mut self.jit,
+                movq rcx, [rbp - (jrbp_local(args))];
             }
+            self.object_send_inner(recv, callid, cache, &missing, &error);
         } else {
             self.object_send_splat_arg0(args, &error);
             self.object_send_inner(recv, callid, cache, &missing, &error);
