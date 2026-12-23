@@ -2312,9 +2312,10 @@ impl<'a> JitContext<'a> {
                 return Some(None);
             }
             // A dynamic block argument. Only the `(...)` forwarding
-            // shape provably passes the enclosing method's own block
-            // onward; an explicit `&blk` stays unknown.
-            if !callsite.forwarding {
+            // shape, and the method's own `&b` handed on untouched
+            // (`passes_own_block`), provably pass the enclosing method's
+            // own block onward; any other `&blk` stays unknown.
+            if !callsite.forwarding && !self.passes_own_block(caller, callid) {
                 return None;
             }
             // The forwarded block belongs to the method lexically
@@ -2370,6 +2371,47 @@ impl<'a> JitContext<'a> {
             method_pos = pos;
         }
         homes
+    }
+
+    ///
+    /// Does the call site *callid*, written in the frame at *pos* of the
+    /// specialization stack, pass on the block that frame's method was
+    /// given: `recv.m(&b)` with `b` the method's own `&b` parameter (or
+    /// an anonymous `&`), which nothing in the method assigns?
+    ///
+    /// Such a site is to the block what a `(...)` site is: the callee
+    /// runs the block of the method's caller.
+    ///
+    pub(crate) fn passes_own_block(&self, pos: usize, callid: CallSiteId) -> bool {
+        let callsite = &self.store[callid];
+        let Some(block_arg) = callsite.block_arg else {
+            return false;
+        };
+        let frame = &self.stack_frame[pos];
+        if frame.outer.is_some() || !frame.is_not_block {
+            return false;
+        }
+        let iseq_id = frame.iseq_id;
+        let iseq = &self.store[iseq_id];
+        // `TraceIr::from_pc` does not read a handler's instructions, and
+        // `block_param_assigned` answers "assigned" for such a body.
+        if iseq.outer.is_some() || iseq.has_exception_handler() {
+            return false;
+        }
+        // bytecodegen lays the proxy out right before the call.
+        let bc_pos = callsite.bc_pos;
+        if bc_pos == BcIndex::from(0usize) || iseq.bb_info.is_bb_head(bc_pos).is_some() {
+            return false;
+        }
+        let prev = bc_pos + (-1i64);
+        match TraceIr::from_pc(iseq.get_pc(prev), self.store) {
+            TraceIr::BlockArgProxy(ret, 0, slot) if ret == block_arg => {
+                slot.0 == 0
+                    || (iseq.block_param_slot() == Some(slot)
+                        && !super::compile::block_param_assigned(self.store, iseq_id))
+            }
+            _ => false,
+        }
     }
 
     ///

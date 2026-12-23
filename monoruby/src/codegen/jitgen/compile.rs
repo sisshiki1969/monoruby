@@ -4,6 +4,7 @@ use super::*;
 
 pub(in crate::codegen) use method_call::RecvMissMode;
 pub(in crate::codegen::jitgen) use frameless_call::YieldHome;
+pub(in crate::codegen::jitgen) use frameless_call::block_param_assigned;
 
 mod binary_op;
 mod dispatch;
