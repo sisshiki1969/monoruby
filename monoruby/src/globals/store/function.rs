@@ -1628,8 +1628,28 @@ impl FuncInfo {
         self.is_block_style() && !self.is_rest()
     }*/
 
+    /// Whether a block binds a lone Array argument (or one that answers
+    /// `to_ary`) element by element (`yield [1, 2]` into `{ |a, b| }`).
     pub(crate) fn single_arg_expand(&self) -> bool {
-        self.is_block_style() && (self.total_positional_args() > 1)
+        self.is_block_style() && self.spreads_lone_array()
+    }
+
+    ///
+    /// The parameter half of [`Self::single_arg_expand`]: whether these
+    /// parameters, bound the way a block's are, take a lone Array element
+    /// by element.
+    ///
+    /// CRuby's rule (`setup_parameters_complex` and
+    /// `vm_callee_setup_block_arg` in `vm_args.c` / `vm_insnhelper.c`):
+    /// more than one positional parameter (a rest counts, the implicit
+    /// one of `|a,|` too), of which one is required or two are optional.
+    /// So `|a, b|`, `|a, *r|`, `|a,|`, `|a = 1, b = 2|` and `|*r, z|`
+    /// spread, and `|a|`, `|*r|`, `|a = 1|` and `|a = 1, *r|` take the
+    /// Array as it is (#2716).
+    ///
+    pub(crate) fn spreads_lone_array(&self) -> bool {
+        self.total_positional_args() > 1
+            && (self.min_positional_args() > 0 || self.opt_num() > 1)
     }
 
     ///

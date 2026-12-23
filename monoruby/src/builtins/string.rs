@@ -1181,8 +1181,8 @@ extern "C" fn string_shl(
 /// `string_shl` call carrying the builtin's full semantics (encoding
 /// negotiation, Integer codepoint encoding, `#to_str` coercion,
 /// frozen/chilled and range errors, buffer growth). A shared (copy-on-write)
-/// receiver is detached in place via `runtime::str_detach` and the String
-/// append retried, so `dup`ed receivers stay on the fast path. No
+/// receiver is detached in place via `runtime::str_detach_for_append` and the
+/// String append retried, so `dup`ed receivers stay on the fast path. No
 /// receiver-class restriction is needed: a String subclass resolves to the
 /// same builtin, and error cases surface through the ordinary HandleError
 /// path.
@@ -1216,7 +1216,7 @@ fn string_shl_gen(
     ir.inline(move |r#gen, _, _, _| {
         r#gen.emit_string_shl(
             string_shl as *const () as u64,
-            crate::codegen::runtime::str_detach as *const () as u64,
+            crate::codegen::runtime::str_detach_for_append as *const () as u64,
             hint,
         )
     });
@@ -8759,8 +8759,12 @@ fn pad_string_inner(
     debug_assert_eq!(out.len(), total);
 
     // Output ASCII-ness is closed under concatenation: SevenBit + SevenBit
-    // stays SevenBit, so we can tag the result without re-scanning.
-    if self_inner.is_ascii_only() && pad_inner.is_ascii_only() {
+    // stays SevenBit, so we can tag the result without re-scanning. Not
+    // in an encoding that is not ASCII-compatible, where the one
+    // `SevenBit` receiver is the empty one and the padded result is
+    // bytes of the default `" "` rather than ASCII text: that takes the
+    // path below (#2802).
+    if self_inner.is_ascii_only() && pad_inner.is_ascii_only() && out_enc.is_ascii_compatible() {
         return Some(RStringInner::from_ascii_bytes(out, out_enc));
     }
     // `rb_str_justify` records the receiver's code range, AND-ed with
@@ -13797,8 +13801,8 @@ fn replace(
     // bare Rust String which loses encoding information; instead we
     // route through `coerce_to_rstring` and clone the inner.
     let other = arg0.coerce_to_rstring(vm, globals)?;
-    let new_inner = (*other).clone();
-    *lfp.self_val().as_rstring_inner_mut() = new_inner;
+    let new_inner = crate::value::rvalue::string_copy_inner(other.as_val());
+    lfp.self_val().replace_with_inner(new_inner);
     Ok(lfp.self_val())
 }
 
@@ -13850,7 +13854,8 @@ fn initialize(
         lfp.self_val().ensure_string_mutable(vm, globals)?;
         // Go through `coerce_to_rstring` and clone the inner so the
         // source string's encoding is preserved.
-        let inner = (*other.coerce_to_rstring(vm, globals)?).clone();
+        let other = other.coerce_to_rstring(vm, globals)?;
+        let inner = crate::value::rvalue::string_copy_inner(other.as_val());
         lfp.self_val().replace_with_inner(inner);
     } else if enc_arg.is_some() {
         lfp.self_val().ensure_string_mutable(vm, globals)?;
@@ -14687,7 +14692,7 @@ fn scrub_(
     // checks this only when an actual replacement occurs (it raises
     // FrozenError after running the block, not before).
     self_.ensure_not_frozen(&globals.store)?;
-    *self_.as_rstring_inner_mut() = scrubbed;
+    self_.replace_with_inner(scrubbed);
     Ok(self_)
 }
 

@@ -95,6 +95,15 @@ pub(crate) extern "C" fn str_detach(mut v: Value) {
 }
 
 ///
+/// [`str_detach`] for the inline `String#<<`, which is about to append:
+/// the owned buffer comes with room to grow into
+/// (`RStringInner::detach_for_append`), so the retried append finds its
+/// byte's place instead of reallocating the copy just made.
+pub(crate) extern "C" fn str_detach_for_append(mut v: Value) {
+    v.as_rstring_inner_mut().detach_for_append();
+}
+
+///
 /// What the site *callid*, which resolved its name to *fid*, calls: the
 /// block form of *fid* when the site is `recv.max { .. }` and *fid* a
 /// native that has one (`CallSiteInfo::block_form`), else *fid*.

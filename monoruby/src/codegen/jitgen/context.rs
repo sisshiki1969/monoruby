@@ -4431,6 +4431,23 @@ impl<'a> JitContext<'a> {
         true
     }
 
+    /// Do `initialize_copy`, `initialize_dup` and `initialize_clone` of
+    /// *class* do nothing to a fresh shallow copy
+    /// (`Store::uses_default_copy_hooks`)? A `true` is an assumption of
+    /// this unit: the inlined `Array#dup` / `#clone` run no hook, so the
+    /// three resolutions are recorded and a hook defined later retires
+    /// the code.
+    pub(crate) fn assume_default_copy_hooks(&self, class: ClassId) -> bool {
+        let version = self.class_version();
+        if !self.store.uses_default_copy_hooks(class, version) {
+            return false;
+        }
+        for (m, fid) in self.store.copy_hook_facts(class, version) {
+            self.assume_funcall_resolution(CachedClass::from_class(class), m, fid);
+        }
+        true
+    }
+
     /// [`assume_resolution`](Self::assume_resolution) for a method C code
     /// calls with `rb_funcall`: resolved with no refinement active,
     /// whatever this unit's scope activated.

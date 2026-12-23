@@ -260,8 +260,12 @@ impl Codegen {
                 movq rdi, rbx;
                 movq rsi, r12;
                 movl r8, (callid.get());
+                // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
+                movq rax, [rbx + (EXECUTOR_CFP)];
+                movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
                 movq rax, (runtime::yield_symbol_proc1);
                 call rax;
+                movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
                 jmp  done;
             }
         }
@@ -413,8 +417,12 @@ impl Codegen {
             movq rdi, rbx;
             movq rsi, r12;
             movl rdx, (callid.get());
+            // In a helper that may run Ruby: `Executor::jit_helper_cfp`.
+            movq rax, [rbx + (EXECUTOR_CFP)];
+            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], rax;
             movq rax, (runtime::yield_symbol_proc);
             call rax;
+            movq [rbx + (EXECUTOR_JIT_HELPER_CFP)], 0;
             jmp  done;
         }
         self.jit.select_page(0);
@@ -1218,6 +1226,7 @@ impl Codegen {
         using_fpr: UsingFpr,
         cache: u64,
         deopt: &DestLabel,
+        split: Option<(Box<[FuncId]>, DestLabel)>,
     ) {
         let miss = self.jit.label();
         let hit = self.jit.label();
@@ -1260,6 +1269,22 @@ impl Codegen {
             testq rax, rax;
             jeq  deopt;
         hit:
+        }
+        // Either way the admitted target is in eax.
+        if let Some((fids, other)) = split {
+            let same = self.jit.label();
+            let (last, init) = fids.split_last().unwrap();
+            for fid in init {
+                monoasm! { &mut self.jit,
+                    cmpl rax, (fid.get());
+                    jeq  same;
+                }
+            }
+            monoasm! { &mut self.jit,
+                cmpl rax, (last.get());
+                jne  other;
+            same:
+            }
         }
     }
 
