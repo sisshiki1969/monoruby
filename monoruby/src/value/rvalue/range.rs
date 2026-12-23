@@ -11,6 +11,12 @@ pub struct RangeInner {
     start: Value,
     end: Value,
     exclude_end: u32,
+    /// 0 in a `Range.allocate`d range that no `initialize` /
+    /// `initialize_copy` has filled yet (it reads as `nil..nil`, as
+    /// CRuby's), 1 otherwise. A field of its own, in what was padding:
+    /// compiled code turns `exclude_end` into a boolean by arithmetic,
+    /// which holds for 0 and 1 only.
+    initialized: u32,
 }
 
 impl GC<RValue> for RangeInner {
@@ -42,31 +48,30 @@ impl RubyEql<Executor, Globals, MonorubyErr> for RangeInner {
 }
 
 impl RangeInner {
-    /// `exclude_end` sentinel for a `Range.allocate`d, not-yet-initialized
-    /// range. Only `Range#initialize` consults it (to reject a second
-    /// initialize per CRuby); every other reader treats it as truthy,
-    /// so an uninitialized range degrades to `nil...nil` instead of
-    /// CRuby's per-method TypeError.
-    pub const UNINITIALIZED: u32 = 2;
-
     pub fn new(start: Value, end: Value, exclude_end: bool) -> Self {
         RangeInner {
             start,
             end,
-            exclude_end: if exclude_end { 1 } else { 0 },
+            exclude_end: exclude_end as u32,
+            initialized: 1,
         }
     }
 
+    /// What `Range.allocate` makes, and what `dup` / `clone` hand to a
+    /// subclass's copy hooks: `nil..nil`, which `Range#initialize` or
+    /// `Range#initialize_copy` may still fill (once: CRuby's
+    /// "'initialize' called twice").
     pub fn new_uninit() -> Self {
         RangeInner {
             start: Value::nil(),
             end: Value::nil(),
-            exclude_end: Self::UNINITIALIZED,
+            exclude_end: 0,
+            initialized: 0,
         }
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.exclude_end != Self::UNINITIALIZED
+        self.initialized != 0
     }
 
     /// Fill in the fields from `Range#initialize`. Write barriers are the
@@ -74,7 +79,8 @@ impl RangeInner {
     pub fn initialize(&mut self, start: Value, end: Value, exclude_end: bool) {
         self.start = start;
         self.end = end;
-        self.exclude_end = if exclude_end { 1 } else { 0 };
+        self.exclude_end = exclude_end as u32;
+        self.initialized = 1;
     }
 
     pub fn start(&self) -> Value {
