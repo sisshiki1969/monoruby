@@ -884,29 +884,6 @@ fn nested_data_overflows_into_system_stack_error_in_a_fiber() {
     );
 }
 
-#[test]
-fn nested_json_overflows_into_system_stack_error() {
-    run_test_once(
-        r##"
-        require "json"
-        def nested(n) = (a = []; n.times { a = [a] }; a)
-        def outcome
-          yield
-          :ok
-        rescue SystemStackError => e
-          [e.class, e.message]
-        end
-        r = []
-        deep = nested(200_000)
-        r << outcome { JSON.generate(deep, max_nesting: 0) }
-        r << Fiber.new { deep = nested(20_000); outcome { JSON.generate(deep, max_nesting: 0) } }.resume
-        r << JSON.generate(nested(50), max_nesting: 0).size
-        r << JSON.parse("[" * 50 + "]" * 50, max_nesting: 0).flatten.size
-        r
-        "##,
-    );
-}
-
 // #2865: `Array#flatten` keeps its own stack, as CRuby's does, and takes
 // any depth; so does `JSON.parse` (below).
 #[test]
@@ -956,6 +933,73 @@ fn json_parse_is_not_limited_by_the_machine_stack() {
         "[200001, 1, [7], JSON::ParserError, \"unexpected character: 'x' at line 1000 column 1\", \
          \"nesting of 101 is too deep\", \"nesting of 7 is too deep\"]",
         v.as_str()
+    );
+}
+
+// #2930: `JSON.generate` keeps the Arrays and Hashes it is inside of in
+// a list of its own, so `max_nesting: 0` leaves memory as the only
+// limit. (The json gem's generator recurses: some 70,000 levels of
+// Arrays on an 8 MiB stack, so nothing is compared with the host.)
+#[test]
+fn json_generate_is_not_limited_by_the_machine_stack() {
+    let v = run_test_no_result_check(
+        r##"
+        require "json"
+        a = [1, "s"]
+        100_000.times { |i| a = i.odd? ? {"k" => a, "n" => nil} : [1, a, "s"] }
+        s = JSON.generate(a, max_nesting: 0)
+        r = [s.size, s[0, 24], s[-24, 24]]
+        r << Fiber.new { b = [7]; 20_000.times { b = [b] }; JSON.generate(b, max_nesting: 0).size }.resume
+        r << Fiber.new { b = {"a" => 7}; 20_000.times { b = {"a" => b} }; b.to_json(max_nesting: 0).size }.resume
+        r << JSON.pretty_generate([[{"a" => [[], {}]}]])
+        # `max_nesting` is the limit there is.
+        r << (JSON.generate(a) rescue $!.message)
+        r << (JSON.generate([[[1]]], max_nesting: 2) rescue $!.message)
+        # An error that deep: the Hashes on the way are not left as
+        # being iterated.
+        bad = Object.new
+        def bad.to_json(*) = raise("boom")
+        inner = {"a" => bad}
+        top = inner
+        1_000.times { top = {"x" => top} }
+        r << (JSON.generate(top, max_nesting: 0) rescue $!.message)
+        inner["new"] = 1
+        top["new"] = 2
+        r << inner.size << top.size
+        r.inspect
+        "##,
+    );
+    assert_eq!(
+        r###"[1150007, "{\"k\":[1,{\"k\":[1,{\"k\":[1,", "\"n\":null},\"s\"],\"n\":null}", 40003, 120007, "[\n  [\n    {\n      \"a\": [\n        [],\n        {}\n      ]\n    }\n  ]\n]", "nesting of 100 is too deep. Did you try to serialize objects with circular references?", "nesting of 2 is too deep. Did you try to serialize objects with circular references?", "boom", 2, 2]"###,
+        v.as_str()
+    );
+}
+
+// #2930: `==`, `<=>` and `inspect` of an Array or a Hash enter the ones
+// nested in it without a call, a small frame per level, where they used
+// 2 to 3 KB of machine stack per level (CRuby: some 400 bytes). The
+// depths are ones CRuby holds, on a thread's stack and on a fiber's
+// (and ones this harness's 2 MiB threads hold: three times as deep on
+// the main thread).
+#[test]
+fn nested_eq_cmp_inspect_hold_the_nesting_cruby_holds() {
+    run_test_once(
+        r##"
+        def array(n) = (a = [1, "s", :t, 2.5, nil]; n.times { a = [1, "s", a, :t] }; a)
+        def hash(n) = (h = {a: 1}; n.times { |i| h = i.odd? ? {"k" => 1, b: h} : {"k" => 1, 3 => [h]} }; h)
+        def checks(n)
+          a, b, c = array(n), array(n), array(n - 1)
+          h, g, f = hash(n), hash(n), hash(n - 1)
+          r = [a == b, a == c, a <=> b, a <=> c, c <=> a, h == g, h == f]
+          r << a.inspect.size << h.inspect.size << [a, {k: h}].to_s.size
+          a, b = array(n / 4), array(n / 4)
+          h, g = hash(n / 4), hash(n / 4)
+          r << a.eql?(b) << h.eql?(g) << (a.hash == b.hash) << (h.hash == g.hash)
+        end
+        r = [checks(1_200)]
+        r << Fiber.new { checks(200) }.resume
+        r
+        "##,
     );
 }
 

@@ -336,8 +336,8 @@ fn deconstruct_keys_(
     let t = self_.as_time();
 
     let (yday, wday) = match t {
-        TimeInner::Local(t, _) => (t.ordinal(), t.weekday().num_days_from_sunday()),
-        TimeInner::Utc(t) => (t.ordinal(), t.weekday().num_days_from_sunday()),
+        TimeInner::Local(t, ..) => (t.ordinal(), t.weekday().num_days_from_sunday()),
+        TimeInner::Utc(t, ..) => (t.ordinal(), t.weekday().num_days_from_sunday()),
     };
     let (year, month, day, hour, min, sec, subsec_ns) = (
         t.year(),
@@ -399,8 +399,8 @@ fn deconstruct_keys_(
 
 fn wday_val(self_val: Value) -> u32 {
     match self_val.as_time() {
-        TimeInner::Local(t, _) => t.weekday().num_days_from_sunday(),
-        TimeInner::Utc(t) => t.weekday().num_days_from_sunday(),
+        TimeInner::Local(t, ..) => t.weekday().num_days_from_sunday(),
+        TimeInner::Utc(t, ..) => t.weekday().num_days_from_sunday(),
     }
 }
 
@@ -523,9 +523,11 @@ fn dst_q(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 /// object instead, so callers look in `ZONE_IVAR` first.
 pub(crate) fn time_zone_abbr(t: &TimeInner) -> Option<String> {
     match t {
-        TimeInner::Utc(_) => Some("UTC".to_string()),
-        TimeInner::Local(_, Zone::Fixed { .. }) => None,
-        TimeInner::Local(_, Zone::System { name, .. }) => name.map(|n| n.get_name().to_string()),
+        TimeInner::Utc(..) => Some("UTC".to_string()),
+        TimeInner::Local(_, Zone::Fixed { .. }, ..) => None,
+        TimeInner::Local(_, Zone::System { name, .. }, ..) => {
+            name.map(|n| n.get_name().to_string())
+        }
     }
 }
 
@@ -533,7 +535,7 @@ pub(crate) fn time_zone_abbr(t: &TimeInner) -> Option<String> {
 /// in the system zone can say: a plain offset — and UTC — is always
 /// `false`, whatever the zone would report at that instant.
 pub(crate) fn time_is_dst(t: &TimeInner) -> bool {
-    matches!(t, TimeInner::Local(_, Zone::System { dst: true, .. }))
+    matches!(t, TimeInner::Local(_, Zone::System { dst: true, .. }, ..))
 }
 
 ///
@@ -582,11 +584,8 @@ fn zone(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 #[monoruby_builtin]
 fn getutc(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let self_ = lfp.self_val();
-    let new = match self_.as_time() {
-        TimeInner::Local(t, _) => TimeInner::Utc(t.with_timezone(&Utc)),
-        TimeInner::Utc(t) => TimeInner::Utc(*t),
-    };
-    derived_time(globals, self_, new)
+    let (instant, cycles) = self_.as_time().instant();
+    derived_time(globals, self_, TimeInner::Utc(instant, cycles))
 }
 
 ///
@@ -610,8 +609,8 @@ fn getlocal(
     let new = if let Some(arg0) = arg0_.filter(|v| !v.is_nil()) {
         // A timezone object (responding to `#utc_to_local`) re-zones the
         // time and becomes its `#zone`.
-        let utc_dt = time_utc_instant(lfp.self_val().as_time());
-        if let Some(t) = time_at_with_timezone(vm, globals, utc_dt, arg0, TIME_CLASS)? {
+        let (utc_dt, cycles) = lfp.self_val().as_time().instant();
+        if let Some(t) = time_at_with_timezone(vm, globals, utc_dt, cycles, arg0, TIME_CLASS)? {
             let (n, d) = exact_subsec_parts(globals, lfp.self_val());
             store_exact_subsec(globals, t, n, d)?;
             return Ok(t);
@@ -630,7 +629,8 @@ fn getlocal(
                 if arg0.is_str().is_some() {
                     let cls = lfp.self_val().real_class(&globals.store).as_val();
                     if let Some(tz) = find_timezone(vm, globals, cls, arg0)?
-                        && let Some(t) = time_at_with_timezone(vm, globals, utc_dt, tz, TIME_CLASS)?
+                        && let Some(t) =
+                            time_at_with_timezone(vm, globals, utc_dt, cycles, tz, TIME_CLASS)?
                     {
                         return Ok(t);
                     }
@@ -639,19 +639,18 @@ fn getlocal(
             }
         };
         let utc = offset_arg_is_utc(arg0);
-        let instant = match lfp.self_val().as_time() {
-            TimeInner::Local(t, _) => t.with_timezone(&Utc),
-            TimeInner::Utc(t) => *t,
-        };
-        time_in_offset(instant, fixed, utc)
+        time_in_offset(utc_dt, cycles, fixed, utc)
     } else {
         // No argument means the *system* zone. A receiver already in it
         // keeps the zone it captured — CRuby does not re-localize one,
         // so a `TZ` change between the two calls does not show up here —
         // while a UTC or fixed-offset receiver is localized now.
         match lfp.self_val().as_time() {
-            t @ TimeInner::Local(_, Zone::System { .. }) => t.clone(),
-            t => localize(time_utc_instant(t)),
+            t @ TimeInner::Local(_, Zone::System { .. }, ..) => t.clone(),
+            t => {
+                let (instant, cycles) = t.instant();
+                localize(instant, cycles)
+            }
         }
     };
     derived_time(globals, lfp.self_val(), new)
@@ -671,8 +670,8 @@ fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     let t = self_.as_time();
 
     let (wday, yday) = match t {
-        TimeInner::Local(t, _) => (t.weekday().num_days_from_sunday(), t.ordinal()),
-        TimeInner::Utc(t) => (t.weekday().num_days_from_sunday(), t.ordinal()),
+        TimeInner::Local(t, ..) => (t.weekday().num_days_from_sunday(), t.ordinal()),
+        TimeInner::Utc(t, ..) => (t.weekday().num_days_from_sunday(), t.ordinal()),
     };
     let (sec, min, hour, day, mon, year) = (
         t.second(),
@@ -706,15 +705,17 @@ fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///
 /// - _dump(*) -> String
 ///
-/// Marshal-format hook. Returns the 8-byte little-endian
-/// representation CRuby uses for `Marshal.dump(time)`. Layout
+/// Marshal-format hook. Returns the little-endian representation
+/// CRuby uses for `Marshal.dump(time)`: eight bytes, and after them,
+/// for a year the sixteen bits cannot say, how far it is past the end
+/// of the field. Layout
 /// (CRuby `time.c`, `time_mdump`):
 ///
 /// ```text
 /// high u32:
 ///   bit 31      : 1 (new format marker)
 ///   bit 30      : 1 if UTC, else 0
-///   bits 14..29 : year - 1900
+///   bits 14..29 : year - 1900 (0 before 1900, 0xFFFF after 67435)
 ///   bits 10..13 : month - 1
 ///   bits 5..9   : mday
 ///   bits 0..4   : hour
@@ -722,6 +723,9 @@ fn to_a(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 ///   bits 26..31 : min
 ///   bits 20..25 : sec
 ///   bits 0..19  : usec
+/// then, for a year outside 1900..=67435 only:
+///   the size n of what follows, as Marshal writes a small Integer
+///   n bytes     : 1900 - year, or year - 67435, little end first
 /// ```
 ///
 /// The clock in the payload is always **UTC**, whatever zone the time
@@ -744,9 +748,10 @@ fn _dump(
     let self_ = lfp.self_val();
     let t = self_.as_time();
     let is_utc = t.is_utc();
-    let utc = time_utc_instant(t).naive_utc();
+    let (utc, cycles) = t.instant();
+    let utc = utc.naive_utc();
     let (year, month, day, hour, min, sec, usec) = (
-        utc.year(),
+        utc.year() as i64 + 400 * cycles as i64,
         utc.month(),
         utc.day(),
         utc.hour(),
@@ -754,16 +759,35 @@ fn _dump(
         utc.second(),
         utc.nanosecond() / 1000,
     );
+    // The year has sixteen bits, for 1900..=67435. One outside is
+    // written as the nearer end, and how far it is past it follows the
+    // eight bytes (`year_extend`): its size as a marshalled Integer,
+    // then that many bytes, little end first.
+    const YEAR_MIN: i64 = 1900;
+    const YEAR_MAX: i64 = 1900 + 0xFFFF;
+    let (year_field, year_extend) = if year < YEAR_MIN {
+        (0, (YEAR_MIN - year) as u64)
+    } else if year > YEAR_MAX {
+        (0xFFFF, (year - YEAR_MAX) as u64)
+    } else {
+        ((year - YEAR_MIN) as u32, 0)
+    };
     let high: u32 = (1u32 << 31)
         | ((is_utc as u32) << 30)
-        | (((year - 1900) as u32 & 0xFFFF) << 14)
+        | (year_field << 14)
         | ((month - 1) << 10)
         | (day << 5)
         | hour;
     let low: u32 = (min << 26) | (sec << 20) | (usec & 0xFFFFF);
-    let mut bytes = Vec::with_capacity(8);
+    let mut bytes = Vec::with_capacity(17);
     bytes.extend_from_slice(&high.to_le_bytes());
     bytes.extend_from_slice(&low.to_le_bytes());
+    if year_extend != 0 {
+        let size = 8 - year_extend.leading_zeros() as usize / 8;
+        // A small positive Integer `n` is marshalled as the byte `n + 5`.
+        bytes.push(size as u8 + 5);
+        bytes.extend_from_slice(&year_extend.to_le_bytes()[..size]);
+    }
     Ok(Value::bytes(bytes))
 }
 
@@ -792,7 +816,7 @@ fn _load(
         .is_class_or_module()
         .map_or(TIME_CLASS, |m| m.id());
     let bytes = arg.expect_bytes(&globals.store)?;
-    if bytes.len() != 8 {
+    if bytes.len() < 8 {
         return Err(MonorubyErr::typeerr(
             "marshaled time format error".to_string(),
         ));
@@ -805,10 +829,31 @@ fn _load(
         let nsec = low.saturating_mul(1000);
         let dt = DateTime::<Utc>::from_timestamp(secs, nsec)
             .ok_or_else(|| MonorubyErr::argumenterr("marshaled time data has out-of-range secs"))?;
-        return Ok(Value::new_time_with_class(TimeInner::Utc(dt), cls));
+        return Ok(Value::new_time_with_class(TimeInner::Utc(dt, 0), cls));
     }
     let is_utc = (high >> 30) & 1 == 1;
-    let year = ((high >> 14) & 0xFFFF) as i32 + 1900;
+    let out_of_range = || MonorubyErr::argumenterr("marshaled time data out of range");
+    let year_field = ((high >> 14) & 0xFFFF) as i64;
+    // What follows the eight bytes is how far the year is past the end
+    // of the field (`_dump`): the size, then that many bytes.
+    let year_extend = match &bytes[8..] {
+        [] => 0,
+        [size, rest @ ..] if (6..=13).contains(size) && rest.len() >= (*size - 5) as usize => {
+            let mut le = [0u8; 8];
+            let size = (*size - 5) as usize;
+            le[..size].copy_from_slice(&rest[..size]);
+            i64::try_from(u64::from_le_bytes(le)).map_err(|_| out_of_range())?
+        }
+        _ => return Err(out_of_range()),
+    };
+    let year = match year_field {
+        0 => 1900 - year_extend,
+        0xFFFF => year_extend
+            .checked_add(1900 + 0xFFFF)
+            .ok_or_else(out_of_range)?,
+        field => 1900 + field,
+    };
+    let (year, cycles) = split_year(year).ok_or_else(out_of_range)?;
     let month = (high >> 10) & 0xF;
     let day = (high >> 5) & 0x1F;
     let hour = high & 0x1F;
@@ -817,28 +862,31 @@ fn _load(
     let usec = low & 0xFFFFF;
     let naive = NaiveDate::from_ymd_opt(year, month + 1, day)
         .and_then(|d| d.and_hms_micro_opt(hour, min, sec, usec))
-        .ok_or_else(|| MonorubyErr::argumenterr("marshaled time data out of range"))?;
+        .ok_or_else(out_of_range)?;
     // The payload's clock is UTC either way; a non-UTC time is localized
     // here and then re-zoned by the `:offset` ivar, if the dump carries
     // one, without moving the instant.
     let instant = Utc.from_utc_datetime(&naive);
     if is_utc {
-        Ok(Value::new_time_with_class(TimeInner::Utc(instant), cls))
+        Ok(Value::new_time_with_class(
+            TimeInner::Utc(instant, cycles),
+            cls,
+        ))
     } else {
-        Ok(Value::new_time_with_class(localize(instant), cls))
+        Ok(Value::new_time_with_class(localize(instant, cycles), cls))
     }
 }
 
 /// Marshal support: whether this time is UTC.
 pub(crate) fn time_is_utc(t: &TimeInner) -> bool {
-    matches!(t, TimeInner::Utc(_))
+    matches!(t, TimeInner::Utc(..))
 }
 
 /// Marshal support: the UTC offset in seconds (0 for a UTC time).
 pub(crate) fn time_utc_offset(t: &TimeInner) -> i32 {
     match t {
-        TimeInner::Local(dt, _) => dt.offset().local_minus_utc(),
-        TimeInner::Utc(_) => 0,
+        TimeInner::Local(dt, ..) => dt.offset().local_minus_utc(),
+        TimeInner::Utc(..) => 0,
     }
 }
 
@@ -890,8 +938,8 @@ pub(crate) fn time_marshal_add_subnano(
 pub(crate) fn time_add_nanos(mut time: Value, ns: i64) {
     let dur = chrono::Duration::nanoseconds(ns);
     let inner = match time.as_time() {
-        TimeInner::Local(dt, zone) => TimeInner::Local(*dt + dur, *zone),
-        TimeInner::Utc(dt) => TimeInner::Utc(*dt + dur),
+        TimeInner::Local(dt, zone, cycles) => TimeInner::Local(*dt + dur, *zone, *cycles),
+        TimeInner::Utc(dt, cycles) => TimeInner::Utc(*dt + dur, *cycles),
     };
     *time.as_time_mut() = inner;
 }
@@ -901,14 +949,17 @@ pub(crate) fn time_add_nanos(mut time: Value, ns: i64) {
 /// this only changes the zone it is read in — moving the wall clock, not
 /// the moment.
 pub(crate) fn time_reinterpret_offset(mut time: Value, offset_secs: i32) {
-    let instant = time_utc_instant(time.as_time());
+    let (instant, cycles) = time.as_time().instant();
     let fixed =
         FixedOffset::east_opt(offset_secs).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
     // A dump records the offset, not the zone it came from, so the
     // rebuilt time is at a plain offset — CRuby's loaded time answers
     // `#dst?` false however its `:zone` string reads.
-    *time.as_time_mut() =
-        TimeInner::Local(instant.with_timezone(&fixed), Zone::Fixed { exact: None });
+    *time.as_time_mut() = TimeInner::Local(
+        instant.with_timezone(&fixed),
+        Zone::Fixed { exact: None },
+        cycles,
+    );
 }
 
 ///
@@ -946,8 +997,8 @@ fn iso8601(
     let self_ = lfp.self_val();
     let t = self_.as_time();
     let suffix = match t {
-        TimeInner::Local(t, _) => t.format("%:z").to_string(),
-        TimeInner::Utc(_) => "Z".to_string(),
+        TimeInner::Local(t, ..) => t.format("%:z").to_string(),
+        TimeInner::Utc(..) => "Z".to_string(),
     };
     let (year, mon, mday, h, mi, s) = (
         t.year(),
@@ -991,8 +1042,8 @@ fn asctime(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
     // The year is spelled here rather than by chrono, which writes a
     // five-digit one as `+10000`.
     let s = match t {
-        TimeInner::Local(dt, _) => dt.format("%a %b %e %H:%M:%S").to_string(),
-        TimeInner::Utc(dt) => dt.format("%a %b %e %H:%M:%S").to_string(),
+        TimeInner::Local(dt, ..) => dt.format("%a %b %e %H:%M:%S").to_string(),
+        TimeInner::Utc(dt, ..) => dt.format("%a %b %e %H:%M:%S").to_string(),
     };
     Ok(Value::string(format!("{s} {}", year_digits(t.year()))))
 }
@@ -1000,9 +1051,9 @@ fn asctime(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr)
 /// A year as `%Y` spells it: at least four digits, and the sign on top
 /// of them rather than inside them. chrono writes anything past four
 /// digits as `+10000`, where Ruby writes `10000`.
-fn year_digits(y: i32) -> String {
+fn year_digits(y: i64) -> String {
     if y < 0 {
-        format!("-{:04}", -(y as i64))
+        format!("-{:04}", -y)
     } else {
         format!("{y:04}")
     }
@@ -1058,7 +1109,7 @@ fn apply_subsec(
     let billion = num::BigInt::from(1_000_000_000i64);
     let new_ns = ((&frac_num * &billion) / &scale).to_u32().unwrap_or(0);
     let inner = match inner {
-        TimeInner::Local(t, zone) => {
+        TimeInner::Local(t, zone, cycles) => {
             let zone = *zone;
             let mut result = t.with_nanosecond(0).unwrap();
             if carry {
@@ -1066,16 +1117,16 @@ fn apply_subsec(
             } else {
                 result = result.with_nanosecond(new_ns).unwrap();
             }
-            TimeInner::Local(result, zone)
+            TimeInner::Local(result, zone, *cycles)
         }
-        TimeInner::Utc(t) => {
+        TimeInner::Utc(t, cycles) => {
             let mut result = t.with_nanosecond(0).unwrap();
             if carry {
                 result += Duration::seconds(1);
             } else {
                 result = result.with_nanosecond(new_ns).unwrap();
             }
-            TimeInner::Utc(result)
+            TimeInner::Utc(result, *cycles)
         }
     };
     (inner, frac_num, scale)
@@ -1273,13 +1324,13 @@ fn time_build(
             // A timezone object (`#utc_to_local`) first — `Time.now(in: tz)`
             // went straight to the offset parser, which has no idea what
             // to make of one ("can't convert … into an exact number").
-            if let Some(t) = time_at_with_timezone(vm, globals, now, off, cls)? {
+            if let Some(t) = time_at_with_timezone(vm, globals, now, 0, off, cls)? {
                 return Ok(t);
             }
             let fixed = parse_utc_offset(vm, globals, off)?;
-            time_in_offset(now, fixed, offset_arg_is_utc(off))
+            time_in_offset(now, 0, fixed, offset_arg_is_utc(off))
         } else {
-            localize(now)
+            localize(now, 0)
         };
         return Ok(Value::new_time_with_class(time_info, cls));
     }
@@ -1318,15 +1369,15 @@ fn time_build(
         ));
     }
     let utc_offset_arg = in_arg.or(args[6]);
-    let (naive, fnum, fden) = from_args_skip_last(
+    let (naive, cycles, fnum, fden) = from_args_skip_last(
         vm, globals, args[0], args[1], args[2], args[3], args[4], args[5],
     )?
     .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
     let time_info = if let Some(off_arg) = utc_offset_arg {
         if off_arg.is_nil() {
             // Same shape as `Time.local(year, …)` — local-zone time.
-            local_from_naive(naive, None)?
-        } else if let Some(t) = time_new_with_timezone(vm, globals, naive, off_arg, cls)? {
+            local_from_naive(naive, cycles, None)?
+        } else if let Some(t) = time_new_with_timezone(vm, globals, naive, cycles, off_arg, cls)? {
             // A timezone object (`#local_to_utc`) rather than a utc_offset.
             store_exact_subsec(globals, t, fnum, fden)?;
             return Ok(t);
@@ -1339,6 +1390,7 @@ fn time_build(
                         .ok_or_else(|| MonorubyErr::argumenterr("argument out of range."))?;
                     time_in_offset_exact(
                         dt.with_timezone(&Utc),
+                        cycles,
                         offset,
                         exact,
                         offset_arg_is_utc(off_arg),
@@ -1349,7 +1401,8 @@ fn time_build(
                 Err(e) => {
                     if off_arg.is_str().is_some()
                         && let Some(tz) = find_timezone(vm, globals, tz_lookup, off_arg)?
-                        && let Some(t) = time_new_with_timezone(vm, globals, naive, tz, cls)?
+                        && let Some(t) =
+                            time_new_with_timezone(vm, globals, naive, cycles, tz, cls)?
                     {
                         store_exact_subsec(globals, t, fnum, fden)?;
                         return Ok(t);
@@ -1359,7 +1412,7 @@ fn time_build(
             }
         }
     } else {
-        local_from_naive(naive, None)?
+        local_from_naive(naive, cycles, None)?
     };
     let built = Value::new_time_with_class(time_info, cls);
     store_exact_subsec(globals, built, fnum, fden)?;
@@ -1419,8 +1472,8 @@ fn offset_str_is_utc(s: &str) -> bool {
 
 /// A `TimeInner` for the instant `dt` shown in `fixed`, or as UTC when
 /// the offset argument designated UTC (see [`offset_arg_is_utc`]).
-fn time_in_offset(dt: DateTime<Utc>, fixed: FixedOffset, utc: bool) -> TimeInner {
-    time_in_offset_exact(dt, fixed, None, utc)
+fn time_in_offset(dt: DateTime<Utc>, cycles: Cycles, fixed: FixedOffset, utc: bool) -> TimeInner {
+    time_in_offset_exact(dt, cycles, fixed, None, utc)
 }
 
 /// [`time_in_offset`], remembering the exact offset when it had a
@@ -1441,14 +1494,15 @@ fn time_in_offset(dt: DateTime<Utc>, fixed: FixedOffset, utc: bool) -> TimeInner
 /// answering `(1/2)` rather than `1` does not have to wait for it.
 fn time_in_offset_exact(
     dt: DateTime<Utc>,
+    cycles: Cycles,
     fixed: FixedOffset,
     exact: Option<ExactOffset>,
     utc: bool,
 ) -> TimeInner {
     if utc {
-        TimeInner::Utc(dt)
+        TimeInner::Utc(dt, cycles)
     } else {
-        TimeInner::Local(dt.with_timezone(&fixed), Zone::Fixed { exact })
+        TimeInner::Local(dt.with_timezone(&fixed), Zone::Fixed { exact }, cycles)
     }
 }
 
@@ -1675,10 +1729,7 @@ fn time_ratio_to_f64_big(num: &num::BigInt, den: &num::BigInt) -> f64 {
 /// A `Time`'s exact instant in seconds since the epoch, as
 /// `(numerator, denominator)` with `denominator > 0`.
 fn exact_instant_parts(globals: &Globals, time: Value) -> (num::BigInt, num::BigInt) {
-    let secs = match time.as_time() {
-        TimeInner::Local(t, _) => t.timestamp(),
-        TimeInner::Utc(t) => t.timestamp(),
-    };
+    let secs = time.as_time().timestamp();
     let (fnum, fden) = exact_subsec_parts(globals, time);
     (num::BigInt::from(secs) * &fden + fnum, fden)
 }
@@ -1730,10 +1781,7 @@ fn exact_subsec_small(globals: &Globals, time: Value) -> Option<(i128, i128)> {
 
 /// [`exact_instant_parts`] as `i128`s.
 fn exact_instant_small(globals: &Globals, time: Value) -> Option<(i128, i128)> {
-    let secs = match time.as_time() {
-        TimeInner::Local(t, _) => t.timestamp(),
-        TimeInner::Utc(t) => t.timestamp(),
-    } as i128;
+    let secs = time.as_time().timestamp() as i128;
     let (fnum, fden) = exact_subsec_small(globals, time)?;
     Some((secs.checked_mul(fden)?.checked_add(fnum)?, fden))
 }
@@ -1937,11 +1985,12 @@ fn zone_wall_clock_epoch(vm: &mut Executor, globals: &mut Globals, v: Value) -> 
         let min = zone_field(vm, globals, v, &["min"])?.unwrap_or(0);
         let sec = zone_field(vm, globals, v, &["sec"])?.unwrap_or(0);
         let bad = || MonorubyErr::argumenterr("argument out of range");
-        let naive = NaiveDate::from_ymd_opt(year as i32, month as u32, day as u32)
+        let (year, cycles) = split_year(year).ok_or_else(bad)?;
+        let naive = NaiveDate::from_ymd_opt(year, month as u32, day as u32)
             .ok_or_else(bad)?
             .and_hms_opt(hour as u32, min as u32, sec as u32)
             .ok_or_else(bad)?;
-        Ok(naive.and_utc().timestamp())
+        Ok(epoch_secs(naive.and_utc().timestamp(), cycles))
     })
 }
 
@@ -1963,6 +2012,7 @@ fn time_new_with_timezone(
     vm: &mut Executor,
     globals: &mut Globals,
     naive: NaiveDateTime,
+    cycles: Cycles,
     tz: Value,
     cls: ClassId,
 ) -> Result<Option<Value>> {
@@ -1978,8 +2028,8 @@ fn time_new_with_timezone(
         // collect) before `tz` is stored as the zone.
         vm.temp_push(tz);
         // The Time-like argument is a UTC time with the requested wall clock.
-        let wall = Value::new_time(TimeInner::Utc(naive.and_utc()));
-        let wall_i = naive.and_utc().timestamp();
+        let wall = Value::new_time(TimeInner::Utc(naive.and_utc(), cycles));
+        let wall_i = epoch_secs(naive.and_utc().timestamp(), cycles);
         let result = vm.invoke_method_inner(
             globals,
             IdentId::get_id("local_to_utc"),
@@ -1994,7 +2044,10 @@ fn time_new_with_timezone(
             .from_local_datetime(&naive)
             .single()
             .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
-        let t = Value::new_time_with_class(TimeInner::Local(dt, Zone::Fixed { exact: None }), cls);
+        let t = Value::new_time_with_class(
+            TimeInner::Local(dt, Zone::Fixed { exact: None }, cycles),
+            cls,
+        );
         globals.store.set_ivar(t, IdentId::get_id(ZONE_IVAR), tz)?;
         Ok(Some(t))
     })
@@ -2006,6 +2059,7 @@ fn time_at_with_timezone(
     vm: &mut Executor,
     globals: &mut Globals,
     dt: DateTime<Utc>,
+    cycles: Cycles,
     tz: Value,
     cls: ClassId,
 ) -> Result<Option<Value>> {
@@ -2014,11 +2068,15 @@ fn time_at_with_timezone(
         // nothing else holds while the fields of `#utc_to_local`'s result
         // are read (Ruby that can collect) before it is stored as the zone.
         vm.temp_push(tz);
-        let Some(fixed) = utc_to_local_fixed(vm, globals, dt, tz)? else {
+        let Some(fixed) = utc_to_local_fixed(vm, globals, dt, cycles, tz)? else {
             return Ok(None);
         };
         let t = Value::new_time_with_class(
-            TimeInner::Local(dt.with_timezone(&fixed), Zone::Fixed { exact: None }),
+            TimeInner::Local(
+                dt.with_timezone(&fixed),
+                Zone::Fixed { exact: None },
+                cycles,
+            ),
             cls,
         );
         globals.store.set_ivar(t, IdentId::get_id(ZONE_IVAR), tz)?;
@@ -2125,14 +2183,6 @@ fn derived_time(globals: &mut Globals, base: Value, inner: TimeInner) -> Result<
     Ok(derived)
 }
 
-/// The UTC instant of a Time.
-fn time_utc_instant(t: &TimeInner) -> DateTime<Utc> {
-    match t {
-        TimeInner::Local(dt, _) => dt.with_timezone(&Utc),
-        TimeInner::Utc(dt) => *dt,
-    }
-}
-
 /// Derive the fixed offset for `tz.utc_to_local(utc)` — used by
 /// `Time.at(t, in: tz)`, `Time#getlocal(tz)`, and `Time#localtime(tz)`.
 /// Returns `None` when `tz` is not a timezone object (no `#utc_to_local`).
@@ -2145,6 +2195,7 @@ fn utc_to_local_fixed(
     vm: &mut Executor,
     globals: &mut Globals,
     dt: DateTime<Utc>,
+    cycles: Cycles,
     tz: Value,
 ) -> Result<Option<FixedOffset>> {
     if globals
@@ -2153,7 +2204,7 @@ fn utc_to_local_fixed(
     {
         return Ok(None);
     }
-    let utc = Value::new_time(TimeInner::Utc(dt));
+    let utc = Value::new_time(TimeInner::Utc(dt, cycles));
     let result = vm.invoke_method_inner(
         globals,
         IdentId::get_id("utc_to_local"),
@@ -2163,7 +2214,9 @@ fn utc_to_local_fixed(
         None,
     )?;
     let wall = zone_wall_clock_epoch(vm, globals, result)?;
-    Ok(Some(zone_offset_fixed(wall - dt.timestamp())?))
+    Ok(Some(zone_offset_fixed(
+        wall - epoch_secs(dt.timestamp(), cycles),
+    )?))
 }
 
 fn parse_utc_offset_string(s: &str) -> Result<FixedOffset> {
@@ -2419,10 +2472,12 @@ fn parse_time_string(
 /// Replace the sub-second part of a parsed local time.
 fn set_nsec(t: TimeInner, nsec: u32) -> TimeInner {
     match t {
-        TimeInner::Local(dt, zone) => {
-            TimeInner::Local(dt.with_nanosecond(nsec).unwrap_or(dt), zone)
+        TimeInner::Local(dt, zone, cycles) => {
+            TimeInner::Local(dt.with_nanosecond(nsec).unwrap_or(dt), zone, cycles)
         }
-        TimeInner::Utc(dt) => TimeInner::Utc(dt.with_nanosecond(nsec).unwrap_or(dt)),
+        TimeInner::Utc(dt, cycles) => {
+            TimeInner::Utc(dt.with_nanosecond(nsec).unwrap_or(dt), cycles)
+        }
     }
 }
 
@@ -2442,7 +2497,8 @@ fn build_time_string(
     in_arg: Option<Value>,
 ) -> Result<TimeInner> {
     let bad = || MonorubyErr::argumenterr("argument out of range");
-    let naive = validated_naive_datetime(year as i32, mon, day, hh, mi, ss, 0)?;
+    let (year, cycles) = split_year(year).ok_or_else(bad)?;
+    let naive = validated_naive_datetime(year, mon, day, hh, mi, ss, 0)?;
     let (fixed, utc) = if !off_str.is_empty() {
         (
             Some(parse_utc_offset_string(off_str)?),
@@ -2459,9 +2515,9 @@ fn build_time_string(
     match fixed {
         Some(fixed) => {
             let dt = fixed.from_local_datetime(&naive).single().ok_or_else(bad)?;
-            Ok(time_in_offset(dt.with_timezone(&Utc), fixed, utc))
+            Ok(time_in_offset(dt.with_timezone(&Utc), cycles, fixed, utc))
         }
-        None => local_from_naive(naive, None),
+        None => local_from_naive(naive, cycles, None),
     }
 }
 
@@ -2499,12 +2555,12 @@ fn time_at(
         if let Some(off) = r#in
             && !off.is_nil()
         {
-            let dt = time_utc_instant(&inner);
-            if let Some(t) = time_at_with_timezone(vm, globals, dt, off, cls)? {
+            let (dt, cycles) = inner.instant();
+            if let Some(t) = time_at_with_timezone(vm, globals, dt, cycles, off, cls)? {
                 return Ok(t);
             }
             let fixed = parse_utc_offset(vm, globals, off)?;
-            let info = time_in_offset(dt, fixed, offset_arg_is_utc(off));
+            let info = time_in_offset(dt, cycles, fixed, offset_arg_is_utc(off));
             let copy = Value::new_time_with_class(info, cls);
             let (n, d) = exact_subsec_parts(globals, secs_val);
             store_exact_subsec(globals, copy, n, d)?;
@@ -2574,7 +2630,7 @@ fn time_at(
         .to_u32()
         .unwrap_or(0)
         .min(999_999_999);
-    let dt = DateTime::from_timestamp(norm_secs, norm_nsec)
+    let (dt, cycles) = utc_at(norm_secs, norm_nsec)
         .ok_or_else(|| MonorubyErr::argumenterr("out of Time range"))?;
     // `Time.at(t, ..., in: offset)` — keyword UTC offset.  The
     // `in:` keyword now sits at positional index 3 (after secs,
@@ -2582,16 +2638,16 @@ fn time_at(
     let built = if let Some(off) = r#in
         && !off.is_nil()
     {
-        if let Some(t) = time_at_with_timezone(vm, globals, dt, off, cls)? {
+        if let Some(t) = time_at_with_timezone(vm, globals, dt, cycles, off, cls)? {
             // A timezone object (`#utc_to_local`) rather than a utc_offset.
             t
         } else {
             let fixed = parse_utc_offset(vm, globals, off)?;
-            let info = time_in_offset(dt, fixed, offset_arg_is_utc(off));
+            let info = time_in_offset(dt, cycles, fixed, offset_arg_is_utc(off));
             Value::new_time_with_class(info, cls)
         }
     } else {
-        Value::new_time_with_class(localize(dt), cls)
+        Value::new_time_with_class(localize(dt, cycles), cls)
     };
     store_exact_subsec(globals, built, frac_num, total_den)?;
     Ok(built)
@@ -2611,13 +2667,13 @@ pub(crate) fn time_nano_new(secs: i64, nsec: i64) -> Result<Value> {
         .checked_add(nsec.div_euclid(NANOS))
         .ok_or_else(out_of_range)?;
     let nsec = nsec.rem_euclid(NANOS) as u32;
-    let dt = DateTime::from_timestamp(secs, nsec).ok_or_else(out_of_range)?;
-    Ok(Value::new_time(localize(dt)))
+    let (dt, cycles) = utc_at(secs, nsec).ok_or_else(out_of_range)?;
+    Ok(Value::new_time(localize(dt, cycles)))
 }
 
 /// Allocator for `Time` and its subclasses.
 pub(crate) extern "C" fn time_alloc_func(class_id: ClassId, _: &mut Globals) -> Value {
-    let time_info = TimeInner::Utc(DateTime::<Utc>::default());
+    let time_info = TimeInner::Utc(DateTime::<Utc>::default(), 0);
     Value::new_time_with_class(time_info, class_id)
 }
 
@@ -2657,11 +2713,11 @@ fn time_local(
         arg8,
         arg9,
     ];
-    let (naive, fnum, fden) = from_args(vm, globals, &args)?
+    let (naive, cycles, fnum, fden) = from_args(vm, globals, &args)?
         .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
     // The C-style form's `isdst` picks the side of a fall-back, where
     // the wall clock alone is ambiguous.
-    let time_info = local_from_naive(naive, isdst_arg(&args))?;
+    let time_info = local_from_naive(naive, cycles, isdst_arg(&args))?;
     let built = Value::new_time_with_class(time_info, cls);
     store_exact_subsec(globals, built, fnum, fden)?;
     Ok(built)
@@ -2675,11 +2731,16 @@ fn time_local(
 /// derives the instant by subtracting the offset — walks back into the
 /// gap. `local_naive_to_utc_isdst` already has the instant; this keeps
 /// it.
-fn local_from_naive(naive: NaiveDateTime, isdst: Option<bool>) -> Result<TimeInner> {
+fn local_from_naive(
+    naive: NaiveDateTime,
+    cycles: Cycles,
+    isdst: Option<bool>,
+) -> Result<TimeInner> {
     let bad = || MonorubyErr::argumenterr("argument out of range");
     let secs = local_naive_to_utc_isdst(naive, isdst).ok_or_else(bad)?;
     Ok(localize(
         DateTime::from_timestamp(secs, naive.nanosecond()).ok_or_else(bad)?,
+        cycles,
     ))
 }
 
@@ -2730,13 +2791,15 @@ fn time_gm(
         arg8,
         arg9,
     ];
-    let (t, fnum, fden) = generate_time(vm, globals, Utc, &args)?;
-    let built = Value::new_time_with_class(TimeInner::Utc(t), cls);
+    let (t, cycles, fnum, fden) = generate_time(vm, globals, Utc, &args)?;
+    let built = Value::new_time_with_class(TimeInner::Utc(t, cycles), cls);
     store_exact_subsec(globals, built, fnum, fden)?;
     Ok(built)
 }
 
-type ArgsResult = Option<(NaiveDateTime, num::BigInt, num::BigInt)>;
+/// The wall clock the arguments name, the cycles it is held by
+/// ([`TimeInner`]), and the exact fractional second.
+type ArgsResult = Option<(NaiveDateTime, Cycles, num::BigInt, num::BigInt)>;
 
 fn from_args(
     vm: &mut Executor,
@@ -2776,10 +2839,10 @@ fn from_fields(
     [year_arg, mon_arg, day_arg, hour_arg, min_arg, sec_arg]: [Option<Value>; 6],
     usec_arg: Option<Value>,
 ) -> Result<ArgsResult> {
-    let year = match year_arg {
-        Some(v) => match i32::try_from(time_arg_to_i64(vm, globals, v)?) {
-            Ok(i) => i,
-            Err(_) => return Ok(None),
+    let (year, cycles) = match year_arg {
+        Some(v) => match split_year(time_arg_to_i64(vm, globals, v)?) {
+            Some(split) => split,
+            None => return Ok(None),
         },
         None => {
             return Err(MonorubyErr::typeerr(
@@ -2854,6 +2917,7 @@ fn from_fields(
     };
     Ok(Some((
         build_naive_datetime(year, mon, day, hour, min, sec_u32, nsec)?,
+        cycles,
         frac_num,
         frac_den,
     )))
@@ -3179,14 +3243,14 @@ fn generate_time<Tz: TimeZone>(
     globals: &mut Globals,
     tz: Tz,
     args: &[Option<Value>; 10],
-) -> Result<(DateTime<Tz>, num::BigInt, num::BigInt)> {
-    let (naive, fnum, fden) = from_args(vm, globals, args)?
+) -> Result<(DateTime<Tz>, Cycles, num::BigInt, num::BigInt)> {
+    let (naive, cycles, fnum, fden) = from_args(vm, globals, args)?
         .ok_or_else(|| MonorubyErr::argumenterr("argument out of range"))?;
     let dt = match naive.and_local_timezone(tz) {
         LocalResult::Single(t) => t,
         _ => return Err(MonorubyErr::argumenterr("argument out of range")),
     };
-    Ok((dt, fnum, fden))
+    Ok((dt, cycles, fnum, fden))
 }
 
 ///
@@ -3249,11 +3313,14 @@ fn localtime(
     if let Some(arg0) = arg0_.filter(|v| !v.is_nil()) {
         // A timezone object (`#utc_to_local`) re-zones the receiver in
         // place and becomes its `#zone`.
-        let utc_dt = time_utc_instant(self_val.as_time());
-        if let Some(fixed) = utc_to_local_fixed(vm, globals, utc_dt, arg0)? {
+        let (utc_dt, cycles) = self_val.as_time().instant();
+        if let Some(fixed) = utc_to_local_fixed(vm, globals, utc_dt, cycles, arg0)? {
             self_val.ensure_not_frozen(&globals.store)?;
-            *self_val.as_time_mut() =
-                TimeInner::Local(utc_dt.with_timezone(&fixed), Zone::Fixed { exact: None });
+            *self_val.as_time_mut() = TimeInner::Local(
+                utc_dt.with_timezone(&fixed),
+                Zone::Fixed { exact: None },
+                cycles,
+            );
             globals
                 .store
                 .set_ivar(self_val, IdentId::get_id(ZONE_IVAR), arg0)?;
@@ -3265,11 +3332,7 @@ fn localtime(
                 return Ok(self_val);
             }
             self_val.ensure_not_frozen(&globals.store)?;
-            let instant = match self_val.as_time() {
-                TimeInner::Local(t, _) => t.with_timezone(&Utc),
-                TimeInner::Utc(t) => *t,
-            };
-            *self_val.as_time_mut() = TimeInner::Utc(instant);
+            *self_val.as_time_mut() = TimeInner::Utc(utc_dt, cycles);
             return Ok(self_val);
         }
         // No short-circuit for an offset the receiver already has: CRuby
@@ -3283,7 +3346,10 @@ fn localtime(
     // No argument: the *system* zone. Already there → no-op; a UTC or
     // fixed-offset receiver is re-zoned, and loses any zone object or
     // dumped zone name it was carrying.
-    if matches!(self_val.as_time(), TimeInner::Local(_, Zone::System { .. })) {
+    if matches!(
+        self_val.as_time(),
+        TimeInner::Local(_, Zone::System { .. }, ..)
+    ) {
         return Ok(self_val);
     }
     self_val.ensure_not_frozen(&globals.store)?;
@@ -3325,7 +3391,7 @@ fn inspect(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
         None => format!(".{}", format!("{:09}", nsec).trim_end_matches('0')),
     };
     let body = match t {
-        TimeInner::Local(dt, _) => {
+        TimeInner::Local(dt, ..) => {
             format!(
                 "{}{} {}",
                 format_args!("{}-{}", year_digits(t.year()), dt.format("%m-%d %H:%M:%S")),
@@ -3333,7 +3399,7 @@ fn inspect(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) 
                 offset_hhmm(dt.offset().local_minus_utc(), true)
             )
         }
-        TimeInner::Utc(dt) => format!(
+        TimeInner::Utc(dt, ..) => format!(
             "{}-{}{} UTC",
             year_digits(t.year()),
             dt.format("%m-%d %H:%M:%S"),
@@ -3393,12 +3459,12 @@ fn strftime(
     let pre = preprocess_strftime(&inner, &fmt_str, zone_abbr.as_deref(), &subsec)?;
     use std::fmt::Write;
     let s = match &inner {
-        TimeInner::Local(t, _) => {
+        TimeInner::Local(t, ..) => {
             let mut result = String::new();
             let _ = write!(result, "{}", t.format(&pre));
             result
         }
-        TimeInner::Utc(t) => {
+        TimeInner::Utc(t, ..) => {
             let mut result = String::new();
             let _ = write!(result, "{}", t.format(&pre));
             result
@@ -3667,16 +3733,16 @@ fn directive_core(
     macro_rules! f {
         ($m:ident) => {
             match inner {
-                TimeInner::Local(t, _) => t.$m(),
-                TimeInner::Utc(t) => t.$m(),
+                TimeInner::Local(t, ..) => t.$m(),
+                TimeInner::Utc(t, ..) => t.$m(),
             }
         };
     }
     // A name chrono already knows how to spell.
     let name = |spec: &str| -> String {
         match inner {
-            TimeInner::Local(t, _) => t.format(spec).to_string(),
-            TimeInner::Utc(t) => t.format(spec).to_string(),
+            TimeInner::Local(t, ..) => t.format(spec).to_string(),
+            TimeInner::Utc(t, ..) => t.format(spec).to_string(),
         }
     };
     let num = |v: i64, width: usize, pad: char| Some((v.to_string(), Num { width, pad }));
@@ -3685,7 +3751,7 @@ fn directive_core(
     // five-digit year as `+10000`, where CRuby — and `%Y` itself —
     // write `10000`, so the compounds cannot go through chrono for it.
     let year4 = || {
-        let y = f!(year) as i64;
+        let y = inner.year();
         if y < 0 {
             format!("-{:04}", -y)
         } else {
@@ -3698,13 +3764,13 @@ fn directive_core(
     let hour = f!(hour) as i64;
     Some(match conv {
         b'Y' => {
-            let y = f!(year) as i64;
+            let y = inner.year();
             return num(y, year_width(y), '0');
         }
         // The century and the year within it are floor-divided, so a
         // year of -1 is century -1, year 99 — not century 0, year -1.
-        b'C' => return num((f!(year) as i64).div_euclid(100), 2, '0'),
-        b'y' => return num((f!(year) as i64).rem_euclid(100), 2, '0'),
+        b'C' => return num(inner.year().div_euclid(100), 2, '0'),
+        b'y' => return num(inner.year().rem_euclid(100), 2, '0'),
         b'm' => return num(f!(month) as i64, 2, '0'),
         b'd' => return num(f!(day) as i64, 2, '0'),
         b'e' => return num(f!(day) as i64, 2, ' '),
@@ -3715,16 +3781,7 @@ fn directive_core(
         b'l' => return num(if hour % 12 == 0 { 12 } else { hour % 12 }, 2, ' '),
         b'M' => return num(f!(minute) as i64, 2, '0'),
         b'S' => return num(f!(second) as i64, 2, '0'),
-        b's' => {
-            return num(
-                match inner {
-                    TimeInner::Local(t, _) => t.timestamp(),
-                    TimeInner::Utc(t) => t.timestamp(),
-                },
-                0,
-                '0',
-            );
-        }
+        b's' => return num(inner.timestamp(), 0, '0'),
         b'A' | b'a' | b'B' | b'b' | b'h' | b'p' | b'P' => {
             // `%h` is CRuby's synonym for `%b`, which chrono does not take.
             let spec = if conv == b'h' {
@@ -3738,8 +3795,8 @@ fn directive_core(
             match zone_abbr {
                 Some(a) => a.to_string(),
                 None => match inner {
-                    TimeInner::Utc(_) => "UTC".to_string(),
-                    TimeInner::Local(_, _) => String::new(),
+                    TimeInner::Utc(..) => "UTC".to_string(),
+                    TimeInner::Local(_, ..) => String::new(),
                 },
             },
             Name,
@@ -3748,10 +3805,10 @@ fn directive_core(
         b'w' => return num(f!(weekday).num_days_from_sunday() as i64, 1, '0'),
         b'V' => return num(f!(iso_week).week() as i64, 2, '0'),
         b'G' => {
-            let y = f!(iso_week).year() as i64;
+            let y = inner.iso_year();
             return num(y, year_width(y), '0');
         }
-        b'g' => return num((f!(iso_week).year() as i64).rem_euclid(100), 2, '0'),
+        b'g' => return num(inner.iso_year().rem_euclid(100), 2, '0'),
         // Weeks counted from the year's first Sunday (`%U`) or first
         // Monday (`%W`); the days before it are week 0.
         b'U' | b'W' => {
@@ -3784,7 +3841,7 @@ fn directive_core(
                 "{:>2}-{}-{:04}",
                 f!(day),
                 MONTH_UPPER_ABBR[(f!(month) as usize - 1).min(11)],
-                f!(year)
+                inner.year()
             ),
             Compound,
         ),
@@ -3880,8 +3937,8 @@ fn format_offset(
 ) -> String {
     // Total offset in seconds (signed).
     let total_secs: i64 = match inner {
-        TimeInner::Utc(_) => 0,
-        TimeInner::Local(t, _) => t.offset().local_minus_utc() as i64,
+        TimeInner::Utc(..) => 0,
+        TimeInner::Local(t, ..) => t.offset().local_minus_utc() as i64,
     };
     // CRuby's `%-z` rule: a UTC-mode time emits the "unknown offset"
     // form `-0000` / `-00:00` / `-00:00:00`. That is `Time.utc(...)`,
@@ -3889,7 +3946,7 @@ fn format_offset(
     // one UTC mode too) and `Time.new(.., "+03:00").utc`. A *fixed*
     // `+00:00` offset keeps `+0000`, and every non-zero offset ignores
     // the `-` flag entirely.
-    let negative_zero = flag_minus && matches!(inner, TimeInner::Utc(_));
+    let negative_zero = flag_minus && matches!(inner, TimeInner::Utc(..));
     let (sign, abs) = if negative_zero {
         ('-', 0i64)
     } else if total_secs < 0 {
@@ -3971,12 +4028,12 @@ fn to_s(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
     // The year is spelled here rather than by chrono, which writes a
     // five-digit one as `+10000`.
     let rest = match t {
-        TimeInner::Local(dt, _) => format!(
+        TimeInner::Local(dt, ..) => format!(
             "{} {}",
             dt.format("%m-%d %H:%M:%S"),
             offset_hhmm(dt.offset().local_minus_utc(), false)
         ),
-        TimeInner::Utc(dt) => dt.format("%m-%d %H:%M:%S UTC").to_string(),
+        TimeInner::Utc(dt, ..) => dt.format("%m-%d %H:%M:%S UTC").to_string(),
     };
     let s = format!("{}-{rest}", year_digits(t.year()));
     let mut v = Value::string(s);
@@ -4026,8 +4083,8 @@ fn day(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> 
 #[monoruby_builtin]
 fn yday(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let d = match lfp.self_val().as_time() {
-        TimeInner::Local(t, _) => t.ordinal(),
-        TimeInner::Utc(t) => t.ordinal(),
+        TimeInner::Local(t, ..) => t.ordinal(),
+        TimeInner::Utc(t, ..) => t.ordinal(),
     };
     Ok(Value::integer(d as _))
 }
@@ -4040,8 +4097,8 @@ fn yday(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) ->
 #[monoruby_builtin]
 fn wday(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
     let w = match lfp.self_val().as_time() {
-        TimeInner::Local(t, _) => t.weekday().num_days_from_sunday(),
-        TimeInner::Utc(t) => t.weekday().num_days_from_sunday(),
+        TimeInner::Local(t, ..) => t.weekday().num_days_from_sunday(),
+        TimeInner::Utc(t, ..) => t.weekday().num_days_from_sunday(),
     };
     Ok(Value::integer(w as _))
 }
@@ -4109,11 +4166,7 @@ fn subsec(_vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 /// ### Time#to_i
 #[monoruby_builtin]
 fn to_i(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    let s = match lfp.self_val().as_time() {
-        TimeInner::Local(t, _) => t.timestamp(),
-        TimeInner::Utc(t) => t.timestamp(),
-    };
-    Ok(Value::integer(s))
+    Ok(Value::integer(lfp.self_val().as_time().timestamp()))
 }
 
 ///
@@ -4158,38 +4211,67 @@ fn utc_offset(
         // A fractional offset is answered as the exact Rational it was
         // given, as CRuby does; the `FixedOffset` beside it is the
         // rounded copy `%z` renders from.
-        TimeInner::Local(_, Zone::Fixed { exact: Some(e) }) => Ok(Value::rational(e.num, e.den)),
-        TimeInner::Local(t, _) => Ok(Value::integer(t.offset().local_minus_utc() as _)),
-        TimeInner::Utc(_) => Ok(Value::integer(0)),
+        TimeInner::Local(_, Zone::Fixed { exact: Some(e) }, ..) => {
+            Ok(Value::rational(e.num, e.den))
+        }
+        TimeInner::Local(t, ..) => Ok(Value::integer(t.offset().local_minus_utc() as _)),
+        TimeInner::Utc(..) => Ok(Value::integer(0)),
     }
 }
 
 /// `t` moved by `whole` nanoseconds, or "out of Time range" when the
-/// result falls outside chrono's calendar.
+/// result is past the bound of `Time` ([`MAX_CYCLES`]).
+fn shift_whole_nanos(t: &TimeInner, whole: i128) -> Result<TimeInner> {
+    if let Some(moved) = shift_near(t, whole) {
+        return Ok(moved);
+    }
+    let out_of_range = || MonorubyErr::argumenterr("out of Time range");
+    // From the seconds since the epoch, which the cycles are part of.
+    let total = (t.timestamp() as i128 * NANOS_I128 + t.nanosecond() as i128)
+        .checked_add(whole)
+        .ok_or_else(out_of_range)?;
+    let secs = i64::try_from(total.div_euclid(NANOS_I128)).map_err(|_| out_of_range())?;
+    let nsec = total.rem_euclid(NANOS_I128) as u32;
+    let (moved, cycles) = utc_at(secs, nsec).ok_or_else(out_of_range)?;
+    Ok(match t {
+        TimeInner::Local(_, Zone::System { .. }, _) => localize(moved, cycles),
+        TimeInner::Local(t, zone, _) => {
+            TimeInner::Local(moved.with_timezone(t.offset()), *zone, cycles)
+        }
+        TimeInner::Utc(..) => TimeInner::Utc(moved, cycles),
+    })
+}
+
+/// [`shift_whole_nanos`] for the times programs have: one held as it is
+/// that stays so, moved by chrono's own arithmetic. `None` sends the
+/// caller to the general form.
 ///
 /// The offset is split into seconds and a nanosecond remainder rather
 /// than handed to `Duration::nanoseconds`, whose `i64` runs out at about
 /// 292 years — far short of where the calendar itself ends (#1656).
-fn shift_whole_nanos(t: &TimeInner, whole: i128) -> Result<TimeInner> {
-    let out_of_range = || MonorubyErr::argumenterr("out of Time range");
-    let secs = i64::try_from(whole.div_euclid(NANOS_I128)).map_err(|_| out_of_range())?;
+fn shift_near(t: &TimeInner, whole: i128) -> Option<TimeInner> {
+    let secs = i64::try_from(whole.div_euclid(NANOS_I128)).ok()?;
     let nanos = whole.rem_euclid(NANOS_I128) as i64;
-    let dur = Duration::try_seconds(secs)
-        .and_then(|d| d.checked_add(&Duration::nanoseconds(nanos)))
-        .ok_or_else(out_of_range)?;
-    Ok(match t {
-        // As in `impl Add<Duration> for TimeInner`: a system-zone time is
-        // localized again at the new instant.
-        TimeInner::Local(t, Zone::System { .. }) => localize(
-            t.checked_add_signed(dur)
-                .ok_or_else(out_of_range)?
-                .with_timezone(&Utc),
-        ),
-        TimeInner::Local(t, zone) => {
-            TimeInner::Local(t.checked_add_signed(dur).ok_or_else(out_of_range)?, *zone)
+    let dur = Duration::try_seconds(secs)?.checked_add(&Duration::nanoseconds(nanos))?;
+    let near = |secs: i64| (NEAR_SECS_START..NEAR_SECS_END).contains(&secs);
+    match t {
+        // A system-zone time is localized again at the new instant, so a
+        // span that crosses a DST boundary lands on the right side of it
+        // (CRuby's `time_add` does the same); a plain offset simply shifts.
+        TimeInner::Local(t, Zone::System { .. }, 0) => {
+            let moved = t.checked_add_signed(dur)?.with_timezone(&Utc);
+            near(moved.timestamp()).then(|| localize(moved, 0))
         }
-        TimeInner::Utc(t) => TimeInner::Utc(t.checked_add_signed(dur).ok_or_else(out_of_range)?),
-    })
+        TimeInner::Local(t, zone, 0) => {
+            let moved = t.checked_add_signed(dur)?;
+            near(moved.timestamp()).then_some(TimeInner::Local(moved, *zone, 0))
+        }
+        TimeInner::Utc(t, 0) => {
+            let moved = t.checked_add_signed(dur)?;
+            near(moved.timestamp()).then_some(TimeInner::Utc(moved, 0))
+        }
+        _ => None,
+    }
 }
 
 /// Advance `base` by an exact number of seconds, keeping whatever
@@ -4329,10 +4411,94 @@ fn add(
     shift_by_exact(vm, globals, self_, rhs_rv, 1)
 }
 
+///
+/// A `Time`'s instant and the zone it is read in.
+///
+/// The calendar is chrono's, which stops at the years ±262143, and
+/// CRuby's `Time` has no such bound. A time further out is held as the
+/// moment a whole number of 400-year Gregorian cycles nearer the epoch
+/// — the last field, [`Cycles`] — which chrono can hold: a cycle is
+/// 146,097 days, a whole number of weeks, so the month, the day, the
+/// weekday, the day of the year, the ISO week and the clock are the same
+/// 400 years apart, and so are a zone's rules. Only the year
+/// ([`TimeInner::year`]) and the seconds since the epoch
+/// ([`TimeInner::timestamp`]) differ, by `400 * cycles` years and
+/// `cycles * CYCLE_SECS` seconds. Every time between the years -200000
+/// and 200000 has no cycles and is exactly what it was.
+///
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimeInner {
-    Local(DateTime<FixedOffset>, Zone),
-    Utc(DateTime<Utc>),
+    Local(DateTime<FixedOffset>, Zone, Cycles),
+    Utc(DateTime<Utc>, Cycles),
+}
+
+/// How many 400-year cycles the moment a [`TimeInner`] holds is nearer
+/// the epoch than the time it stands for: zero for every time between
+/// the years -200000 and 200000.
+pub type Cycles = i32;
+
+// The cycles ride in the padding of the object's cell: a `Time` is no
+// larger for them.
+const _: () = assert!(std::mem::size_of::<TimeInner>() <= 48);
+
+/// The seconds of a 400-year Gregorian cycle.
+const CYCLE_SECS: i64 = 146_097 * 86_400;
+/// The seconds from 0000-01-01 00:00:00 UTC, where a cycle starts, to
+/// the epoch.
+const EPOCH_IN_CYCLE: i64 = 719_528 * 86_400;
+/// The years held as they are, `-NEAR_YEARS..NEAR_YEARS`: a whole number
+/// of cycles either side of year zero, and well inside chrono's range,
+/// so that an offset or a rounding carry on top never leaves it.
+const NEAR_YEARS: i64 = 200_000;
+/// [`NEAR_YEARS`] as seconds since the epoch: the first instant of the
+/// year 200000 and of the year -200000.
+const NEAR_SECS_END: i64 = NEAR_YEARS / 400 * CYCLE_SECS - EPOCH_IN_CYCLE;
+const NEAR_SECS_START: i64 = -NEAR_YEARS / 400 * CYCLE_SECS - EPOCH_IN_CYCLE;
+/// The most cycles a time may be away: the seconds since the epoch stay
+/// an `i64`, with room for the held moment on top. That is the bound of
+/// `Time` here, some 292 billion years either way.
+const MAX_CYCLES: i64 = 730_000_000;
+
+/// The cycles to hold a time by, from the index of the 400-year cycle
+/// its year is in (`year.div_euclid(400)`): the held year is then one
+/// of 4000..4400, or of -4400..-4000 for a time before year zero. Both
+/// windows are far from chrono's limits, and past the last (before the
+/// first) transition a zone file lists, where the system zone follows
+/// the rule it has for all years after (before) it, as it does for the
+/// year itself. `None` past [`MAX_CYCLES`].
+fn far_cycles(cycle_index: i64) -> Option<Cycles> {
+    let cycles = if cycle_index >= 0 {
+        cycle_index - 10
+    } else {
+        cycle_index + 11
+    };
+    (cycles.abs() <= MAX_CYCLES).then_some(cycles as Cycles)
+}
+
+/// A civil year as the year to hold and the cycles it is held by.
+fn split_year(year: i64) -> Option<(i32, Cycles)> {
+    if (-NEAR_YEARS..NEAR_YEARS).contains(&year) {
+        return Some((year as i32, 0));
+    }
+    let cycles = far_cycles(year.div_euclid(400))?;
+    Some(((year - 400 * cycles as i64) as i32, cycles))
+}
+
+/// The UTC moment *secs* seconds and *nsec* nanoseconds after the
+/// epoch, as the moment to hold and the cycles it is held by. `None`
+/// past the bound of [`MAX_CYCLES`].
+fn utc_at(secs: i64, nsec: u32) -> Option<(DateTime<Utc>, Cycles)> {
+    if (NEAR_SECS_START..NEAR_SECS_END).contains(&secs) {
+        return Some((DateTime::from_timestamp(secs, nsec)?, 0));
+    }
+    let cycles = far_cycles(secs.checked_add(EPOCH_IN_CYCLE)?.div_euclid(CYCLE_SECS))?;
+    let held = secs - cycles as i64 * CYCLE_SECS;
+    Some((DateTime::from_timestamp(held, nsec)?, cycles))
+}
+
+/// The seconds since the epoch of a held moment's own *held_secs*.
+fn epoch_secs(held_secs: i64, cycles: Cycles) -> i64 {
+    held_secs + cycles as i64 * CYCLE_SECS
 }
 
 ///
@@ -4396,19 +4562,22 @@ pub struct ExactOffset {
 /// abbreviation and the DST flag `TZ` gives for it.
 /// `rb_time_nano_new`: the local Time *sec* seconds and *nsec*
 /// nanoseconds after the epoch, as `Time.at(sec, nsec, :nsec)`. `None`
-/// out of chrono's range.
+/// past the bound of `Time` ([`MAX_CYCLES`]).
 pub(crate) fn local_time_at(sec: i64, nsec: i64) -> Option<Value> {
     let sec = sec.checked_add(nsec.div_euclid(1_000_000_000))?;
     let nsec = nsec.rem_euclid(1_000_000_000) as u32;
-    let instant = DateTime::<Utc>::from_timestamp(sec, nsec)?;
-    Some(Value::new_time(localize(instant)))
+    let (instant, cycles) = utc_at(sec, nsec)?;
+    Some(Value::new_time(localize(instant, cycles)))
 }
 
-fn localize(instant: DateTime<Utc>) -> TimeInner {
+fn localize(instant: DateTime<Utc>, cycles: Cycles) -> TimeInner {
+    // The zone is asked at the held moment: its rules are the same a
+    // whole number of 400-year cycles away.
     let secs = instant.timestamp();
     TimeInner::Local(
         instant.with_timezone(&local_offset_at(secs)),
         system_zone_at(secs),
+        cycles,
     )
 }
 
@@ -4429,19 +4598,10 @@ impl PartialOrd for TimeInner {
 
 impl Ord for TimeInner {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Normalise both sides to UTC before comparing — `Local` and
-        // `Utc` variants both back onto the same `DateTime<Tz>` /
-        // `DateTime<Utc>` instants, just with a different display
-        // offset. CRuby compares Time by absolute instant.
-        let l = match self {
-            TimeInner::Local(t, _) => t.with_timezone(&Utc),
-            TimeInner::Utc(t) => *t,
-        };
-        let r = match other {
-            TimeInner::Local(t, _) => t.with_timezone(&Utc),
-            TimeInner::Utc(t) => *t,
-        };
-        l.cmp(&r)
+        // By the instant, whatever zone each side is read in and however
+        // many cycles each is held by. CRuby compares Time by absolute
+        // instant.
+        (self.timestamp(), self.nanosecond()).cmp(&(other.timestamp(), other.nanosecond()))
     }
 }
 
@@ -4648,51 +4808,13 @@ fn hash(_: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Re
     Ok(Value::from_hash_digest(hasher.finish()))
 }
 
-impl std::ops::Sub<Self> for TimeInner {
-    type Output = Duration;
-    fn sub(self, rhs: Self) -> Self::Output {
-        match (self, rhs) {
-            (TimeInner::Local(t, _), TimeInner::Local(rhs, _)) => t - rhs,
-            (TimeInner::Local(t, _), TimeInner::Utc(rhs)) => t.with_timezone(&Utc) - rhs,
-            (TimeInner::Utc(t), TimeInner::Local(rhs, _)) => t - rhs.with_timezone(&Utc),
-            (TimeInner::Utc(t), TimeInner::Utc(rhs)) => t - rhs,
-        }
-    }
-}
-
-impl std::ops::Sub<Duration> for TimeInner {
-    type Output = TimeInner;
-    fn sub(self, rhs: Duration) -> Self::Output {
-        match self {
-            // A system-zone time is localized again at the new
-            // instant, so a span that crosses a DST boundary lands on
-            // the right side of it (CRuby's `time_add` does the same);
-            // a plain offset simply shifts.
-            TimeInner::Local(t, Zone::System { .. }) => localize((t - rhs).with_timezone(&Utc)),
-            TimeInner::Local(t, zone) => TimeInner::Local(t - rhs, zone),
-            TimeInner::Utc(t) => TimeInner::Utc(t - rhs),
-        }
-    }
-}
-
-impl std::ops::Add<Duration> for TimeInner {
-    type Output = TimeInner;
-    fn add(self, rhs: Duration) -> Self::Output {
-        match self {
-            TimeInner::Local(t, Zone::System { .. }) => localize((t + rhs).with_timezone(&Utc)),
-            TimeInner::Local(t, zone) => TimeInner::Local(t + rhs, zone),
-            TimeInner::Utc(t) => TimeInner::Utc(t + rhs),
-        }
-    }
-}
-
 impl std::fmt::Display for TimeInner {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         // The year goes through `year_digits` for the same reason
         // `%Y` does: chrono spells a five-digit one `+10000`.
         let year = year_digits(self.year());
         match self {
-            TimeInner::Local(t, _) => {
+            TimeInner::Local(t, ..) => {
                 write!(
                     f,
                     "{year}-{} {}",
@@ -4700,7 +4822,7 @@ impl std::fmt::Display for TimeInner {
                     offset_hhmm(t.offset().local_minus_utc(), false)
                 )
             }
-            TimeInner::Utc(t) => write!(f, "{year}-{}", t.format("%m-%d %H:%M:%S UTC")),
+            TimeInner::Utc(t, ..) => write!(f, "{year}-{}", t.format("%m-%d %H:%M:%S UTC")),
         }
     }
 }
@@ -4708,86 +4830,126 @@ impl std::fmt::Display for TimeInner {
 impl TimeInner {
     fn utc(&mut self) {
         *self = match self {
-            TimeInner::Local(t, _) => TimeInner::Utc((*t).into()),
-            TimeInner::Utc(_) => return,
+            TimeInner::Local(t, _, cycles) => TimeInner::Utc((*t).into(), *cycles),
+            TimeInner::Utc(..) => return,
         }
     }
 
     fn local(&mut self) {
         // Already in the system zone: nothing to do. A fixed-offset time
         // is *not* — CRuby's `#localtime` re-zones it.
-        if matches!(self, TimeInner::Local(_, Zone::System { .. })) {
+        if matches!(self, TimeInner::Local(_, Zone::System { .. }, ..)) {
             return;
         }
-        *self = localize(time_utc_instant(self));
+        let (instant, cycles) = self.instant();
+        *self = localize(instant, cycles);
     }
 
     /// Move to a fixed-offset zone, recomputing the local clock fields.
     /// Used by `Time#localtime(offset)`.
     fn shift_to_offset(&mut self, offset: FixedOffset) {
         *self = match self {
-            TimeInner::Local(t, _) => {
-                TimeInner::Local(t.with_timezone(&offset), Zone::Fixed { exact: None })
-            }
-            TimeInner::Utc(t) => {
-                TimeInner::Local(t.with_timezone(&offset), Zone::Fixed { exact: None })
-            }
+            TimeInner::Local(t, _, cycles) => TimeInner::Local(
+                t.with_timezone(&offset),
+                Zone::Fixed { exact: None },
+                *cycles,
+            ),
+            TimeInner::Utc(t, cycles) => TimeInner::Local(
+                t.with_timezone(&offset),
+                Zone::Fixed { exact: None },
+                *cycles,
+            ),
         }
     }
 
     fn is_utc(&self) -> bool {
         match self {
-            TimeInner::Local(_, _) => false,
-            TimeInner::Utc(_) => true,
+            TimeInner::Local(_, ..) => false,
+            TimeInner::Utc(..) => true,
         }
     }
 
-    pub fn year(&self) -> i32 {
+    /// The cycles the held moment is away from the time itself.
+    #[inline]
+    pub(crate) fn cycles(&self) -> Cycles {
         match self {
-            TimeInner::Local(t, _) => t.year(),
-            TimeInner::Utc(t) => t.year(),
+            TimeInner::Local(_, _, cycles) | TimeInner::Utc(_, cycles) => *cycles,
         }
+    }
+
+    /// The seconds since the epoch.
+    #[inline]
+    pub(crate) fn timestamp(&self) -> i64 {
+        match self {
+            TimeInner::Local(t, _, cycles) => epoch_secs(t.timestamp(), *cycles),
+            TimeInner::Utc(t, cycles) => epoch_secs(t.timestamp(), *cycles),
+        }
+    }
+
+    /// The UTC moment held, and the cycles it is held by.
+    fn instant(&self) -> (DateTime<Utc>, Cycles) {
+        match self {
+            TimeInner::Local(t, _, cycles) => (t.with_timezone(&Utc), *cycles),
+            TimeInner::Utc(t, cycles) => (*t, *cycles),
+        }
+    }
+
+    #[inline]
+    pub fn year(&self) -> i64 {
+        match self {
+            TimeInner::Local(t, _, cycles) => t.year() as i64 + 400 * *cycles as i64,
+            TimeInner::Utc(t, cycles) => t.year() as i64 + 400 * *cycles as i64,
+        }
+    }
+
+    /// The year of the ISO 8601 week the time is in (`%G`).
+    fn iso_year(&self) -> i64 {
+        let held = match self {
+            TimeInner::Local(t, ..) => t.iso_week().year(),
+            TimeInner::Utc(t, ..) => t.iso_week().year(),
+        };
+        held as i64 + 400 * self.cycles() as i64
     }
 
     pub fn month(&self) -> u32 {
         match self {
-            TimeInner::Local(t, _) => t.month(),
-            TimeInner::Utc(t) => t.month(),
+            TimeInner::Local(t, ..) => t.month(),
+            TimeInner::Utc(t, ..) => t.month(),
         }
     }
 
     pub fn day(&self) -> u32 {
         match self {
-            TimeInner::Local(t, _) => t.day(),
-            TimeInner::Utc(t) => t.day(),
+            TimeInner::Local(t, ..) => t.day(),
+            TimeInner::Utc(t, ..) => t.day(),
         }
     }
 
     pub fn hour(&self) -> u32 {
         match self {
-            TimeInner::Local(t, _) => t.hour(),
-            TimeInner::Utc(t) => t.hour(),
+            TimeInner::Local(t, ..) => t.hour(),
+            TimeInner::Utc(t, ..) => t.hour(),
         }
     }
 
     pub fn minute(&self) -> u32 {
         match self {
-            TimeInner::Local(t, _) => t.minute(),
-            TimeInner::Utc(t) => t.minute(),
+            TimeInner::Local(t, ..) => t.minute(),
+            TimeInner::Utc(t, ..) => t.minute(),
         }
     }
 
     pub fn second(&self) -> u32 {
         match self {
-            TimeInner::Local(t, _) => t.second(),
-            TimeInner::Utc(t) => t.second(),
+            TimeInner::Local(t, ..) => t.second(),
+            TimeInner::Utc(t, ..) => t.second(),
         }
     }
 
     pub fn nanosecond(&self) -> u32 {
         match self {
-            TimeInner::Local(t, _) => t.nanosecond(),
-            TimeInner::Utc(t) => t.nanosecond(),
+            TimeInner::Local(t, ..) => t.nanosecond(),
+            TimeInner::Utc(t, ..) => t.nanosecond(),
         }
     }
 }

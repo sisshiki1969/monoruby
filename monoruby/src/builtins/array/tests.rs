@@ -3785,3 +3785,214 @@ fn index_assign_frozen_checks_the_index_first() {
         "##,
     );
 }
+
+/// `==`, `<=>` and `inspect` enter an Array or a Hash nested in the
+/// receiver without a call when its method is the builtin (#2930). One
+/// with a method of its own — a subclass's, a singleton method, a
+/// `to_ary` object on the other side — is still asked.
+#[test]
+fn nested_walks_call_what_is_redefined() {
+    run_test(
+        r##"
+        $log = []
+        class NestEqA < Array; def ==(o) = ($log << :eqa; super); end
+        class NestCmpA < Array; def <=>(o) = ($log << :cmpa; super); end
+        class NestInsA < Array; def inspect = "INS#{super}"; end
+        class NestPlainA < Array; end
+        class NestEqH < Hash; def ==(o) = ($log << :eqh; super); end
+        class NestInsH < Hash; def inspect = "INSH#{super}"; end
+        class NestLeaf
+          attr_reader :v
+          def initialize(v) = @v = v
+          def ==(o) = ($log << [:leaf, @v]; o.is_a?(NestLeaf) && o.v == @v)
+          def <=>(o) = ($log << [:lcmp, @v]; @v <=> o.v)
+          def inspect = "L#{@v}"
+        end
+        class NestToAry
+          def initialize(a) = @a = a
+          def to_ary = @a
+          def ==(o) = ($log << :toary_eq; o == @a)
+        end
+        r = []
+        [NestEqA, NestCmpA, NestInsA, NestPlainA].each do |k|
+          $log.clear
+          a = k[1, k[2, k[3]]]
+          b = k[1, k[2, k[3]]]
+          r << ([[a], {x: a}] == [[b], {x: b}]) << ([[a]] == [[[1, [2, [3]]]]]) << ([[[1, [2, [3]]]]] == [[a]])
+          r << ([[a]] <=> [[b]]) << ([[[1, [2, [4]]]]] <=> [[a]])
+          r << [[a], {a => a}].inspect << $log.dup
+        end
+        [NestEqH, NestInsH].each do |k|
+          $log.clear
+          a = k[1, k[2, k[3, 4]]]
+          b = k[1, k[2, k[3, 4]]]
+          r << ([[a], {x: a}] == [[b], {x: b}]) << ([{1 => {2 => {3 => 4}}}] == [a])
+          r << [[a], {a => a}].inspect << $log.dup
+        end
+        $log.clear
+        x = [1, 2]
+        def x.==(o) = ($log << :sing_eq; false)
+        def x.<=>(o) = ($log << :sing_cmp; 7)
+        def x.inspect = "SING"
+        h = {a: 1}
+        def h.==(o) = ($log << :sing_heq; true)
+        def h.inspect = "SINGH"
+        r << ([[x]] == [[[1, 2]]]) << ([[[1, 2]]] == [[x]]) << ([[x]] <=> [[[1, 2]]])
+        r << [[x], {x => x}].inspect
+        r << ([{k: h}] == [{k: {a: 2}}]) << [[h], {h => h}].inspect << $log.dup
+        $log.clear
+        r << ([[1, [2]]] == [NestToAry.new([1, [2]])]) << ([[[1, [2]]]] == [[NestToAry.new([1, [2]])]])
+        r << ([[[1, [2]]]] <=> [[NestToAry.new([1, [2]])]]) << $log.dup
+        $log.clear
+        l = [[NestLeaf.new(1), [NestLeaf.new(2)]], {k: [NestLeaf.new(3)]}]
+        m = [[NestLeaf.new(1), [NestLeaf.new(2)]], {k: [NestLeaf.new(4)]}]
+        r << (l == m) << (l == l) << (l[0] <=> m[0]) << l.inspect << $log.dup
+        # What `==` is between the leaves.
+        nan = Float::NAN
+        r << ([[nan]] == [[nan]]) << ([[nan]] == [[Float::NAN]]) << ({a: [nan]} == {a: [nan]})
+        r << ([[1]] == [[1.0]]) << ([[1]].eql?([[1.0]])) << ([[2**70]] == [[2**70]]) << ([{a: [1r]}] == [{a: [1]}])
+        r << ([[1, [2, 3]]] <=> [[1, [2]]]) << ([[1, [2]]] <=> [[1, [2, 3]]]) << ([[1, [2, 3]]] <=> [[1, 5]])
+        r << ([[{a: 1}]] <=> [[{a: 1}]]) << ([[{a: 1}]] <=> [[{a: 2}]])
+        r
+        "##,
+    );
+}
+
+/// Recursive structures, and what an element's method does to the
+/// structure being walked: emptied (and collected), grown, shrunk.
+#[test]
+fn nested_walks_recursion_and_mutation() {
+    run_test(
+        r##"
+        r = []
+        a = [1]; a << a
+        b = [1]; b << b
+        r << (a == a) << (a == b) << ([a] == [b]) << (a == [1, a]) << (a == [1, [1, a]])
+        r << (a <=> b) << ([a] <=> [b]) << (a <=> [1, [1, [2]]]) << a.inspect << [a, {k: a}].inspect
+        h = {}; h[:h] = h
+        g = {}; g[:h] = g
+        r << (h == g) << ([h] == [g]) << (h == {h: h}) << h.inspect << [h, [h]].inspect
+        m = [h]; h[:m] = m
+        r << m.inspect << (m == [h]) << (m == [{h: h, m: [h]}])
+        class NestMut
+          def initialize(&b) = @b = b
+          def ==(o) = (@b.call; true)
+          def <=>(o) = (@b.call; 0)
+          def inspect = (@b.call; "M")
+        end
+        outer = nil
+        mk = -> { outer = [[[NestMut.new { outer.clear; GC.start }, 2, 3], 4], 5]; outer }
+        r << (mk.() == [[[9, 2, 3], 4], 5]) << ([[[9, 2, 3], 4], 5] == mk.())
+        r << (mk.() <=> [[[9, 2, 3], 4], 5]) << mk.().inspect
+        inner = nil
+        grow = -> { inner = [NestMut.new { inner << 9 }, 2]; [[inner]] }
+        r << (grow.() == [[[1, 2]]]) << (grow.() <=> [[[1, 2]]]) << grow.().inspect
+        shrink = -> { inner = [NestMut.new { inner.pop }, 2]; [[inner]] }
+        r << (shrink.() == [[[1, 2]]]) << (shrink.() <=> [[[1, 2]]]) << (shrink.() <=> [[[1]]]) << shrink.().inspect
+        hh = nil
+        del = -> { hh = {a: {b: NestMut.new { hh[:a].delete(:c) }, c: 1}}; hh }
+        r << (del.() == {a: {b: 1, c: 1}}) << del.().inspect
+        add = -> { hh = {a: {b: NestMut.new { hh[:a][:z] = 1 }, c: 1}}; hh }
+        r << ((add.() == {a: {b: 1, c: 1}}) rescue $!.message) << (add.().inspect rescue $!.message)
+        # An error from inside leaves nothing behind.
+        boom = Class.new do
+          def ==(o) = raise("boom eq")
+          def <=>(o) = raise("boom cmp")
+          def inspect = raise("boom ins")
+        end
+        r << (([[{k: [boom.new]}]] == [[{k: [1]}]]) rescue $!.message)
+        r << (([[[boom.new]]] <=> [[[1]]]) rescue $!.message)
+        r << ([[{k: [boom.new]}]].inspect rescue $!.message)
+        r << (a == b) << a.inspect << (h == g) << h.inspect
+        r
+        "##,
+    );
+}
+
+/// A redefinition of the builtin itself is seen by the walk, and so is
+/// its undoing; a `:c_call` tracer sees every level's call.
+#[test]
+fn nested_walks_see_a_redefined_builtin() {
+    run_test_once(
+        r##"
+        $log = []
+        r = []
+        class Array
+          alias __nest_eq ==
+          def ==(o) = ($log << :patched; __nest_eq(o))
+          alias __nest_ins inspect
+          def inspect = "P#{__nest_ins}"
+          alias __nest_cmp <=>
+          def <=>(o) = ($log << :cmp; __nest_cmp(o))
+        end
+        r << ([[[1]], {k: [2]}] == [[[1]], {k: [2]}]) << ([[1, [2]]] <=> [[1, [3]]]) << $log.dup
+        r << [[1], {k: [2]}].inspect << {k: [[2]]}.inspect
+        class Array
+          alias == __nest_eq
+          alias inspect __nest_ins
+          alias <=> __nest_cmp
+        end
+        $log.clear
+        r << ([[[1]], {k: [2]}] == [[[1]], {k: [2]}]) << ([[1, [2]]] <=> [[1, [3]]]) << $log.dup
+        r << [[1], {k: [2]}].inspect
+        class Hash
+          alias __nest_heq ==
+          def ==(o) = ($log << :hpatched; __nest_heq(o))
+          alias __nest_hins inspect
+          def inspect = "PH#{__nest_hins}"
+        end
+        r << ([[{a: {b: 1}}]] == [[{a: {b: 1}}]]) << [[{a: {b: 1}}]].inspect << $log.dup
+        class Hash
+          alias == __nest_heq
+          alias inspect __nest_hins
+        end
+        $log.clear
+        r << ([[{a: {b: 1}}]] == [[{a: {b: 1}}]]) << [[{a: {b: 1}}]].inspect << $log.dup
+        calls = []
+        tp = TracePoint.new(:c_call) do |x|
+          calls << x.method_id if [:==, :inspect, :<=>].include?(x.method_id) && x.defined_class == Array
+        end
+        tp.enable { [[[1]]].__nest_eq([[[1]]]); [[[1]]].__nest_ins; [[[1]]].__nest_cmp([[[2]]]) }
+        r << calls.tally << ([[[1]]] == [[[1]]])
+        r
+        "##,
+    );
+}
+
+/// #2944: `eql?` and `hash` enter a nested Array or Hash without a call
+/// too, and an element's `eql?` / `hash` that takes it out of the
+/// structure and collects used to leave them reading a freed object.
+#[test]
+fn eql_and_hash_hold_the_nested_container_they_walk() {
+    run_test_once(
+        r##"
+        class NestEvil
+          def initialize(outer) = @outer = outer
+          def churn
+            @outer.clear
+            GC.start
+            $keep = Array.new(3000) { |i| "string number #{i} that is long enough to be on the heap" }
+          end
+          def hash = (churn; 1)
+          def eql?(o) = (churn; true)
+        end
+        r = []
+        3.times do
+          outer = []
+          outer << [[NestEvil.new(outer), 2, 3, 4, 5, 6, 7, 8, 9, 10], 4, 5]
+          r << outer.eql?([[[NestEvil.new([]), 2, 3, 4, 5, 6, 7, 8, 9, 10], 4, 5]])
+          outer = []
+          outer << [[NestEvil.new(outer), 2, 3, 4, 5, 6, 7, 8, 9, 10], 4, 5]
+          r << outer.hash.class
+          outer = []
+          outer << {[NestEvil.new(outer), 2, 3, 4, 5, 6, 7, 8, 9, 10] => 1, 4 => 5}
+          r << outer.hash.class
+          outer = []
+          outer << {k: [NestEvil.new(outer), 2, 3, 4, 5, 6, 7, 8, 9, 10], l: [4, 5]}
+          r << outer.eql?([{k: [NestEvil.new([]), 2, 3, 4, 5, 6, 7, 8, 9, 10], l: [4, 5]}])
+        end
+        r
+        "##,
+    );
+}
+

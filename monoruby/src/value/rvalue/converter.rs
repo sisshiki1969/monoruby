@@ -269,6 +269,12 @@ impl ConverterInner {
         self.finished = true;
     }
 
+    /// The input that had ended is not used up after all: an error left
+    /// some of it to read.
+    pub(crate) fn reopen(&mut self) {
+        self.finished = false;
+    }
+
     pub(crate) fn pending(&self) -> &[u8] {
         &self.pending
     }

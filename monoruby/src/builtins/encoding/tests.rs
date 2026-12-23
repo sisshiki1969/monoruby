@@ -6438,3 +6438,208 @@ fn fallback_for_the_controls_cp5022x_refuses() {
             "#,
     );
 }
+
+/// `invalid: :replace` / `undef: :replace` answer the errors of
+/// `#primitive_convert` for every pair, whatever branch of the stream it
+/// runs through, and with the converter's own replacement (#2941).
+#[test]
+fn primitive_convert_replaces() {
+    run_test_once(
+        r#"
+            c = Encoding::Converter
+            run = ->(s, d, x, cap: nil, part: false, **o) {
+              conv = c.new(s, d, **o)
+              src = [x].pack("H*"); dst = +""; rs = []
+              40.times {
+                rs << r = conv.primitive_convert(src, dst, nil, cap, partial_input: part)
+                break if r == :finished || r == :source_buffer_empty
+                rs << conv.primitive_errinfo unless r == :destination_buffer_full
+              }
+              [rs, dst.unpack1("H*"), src.unpack1("H*"), (conv.finish.unpack1("H*") rescue $!.message)]
+            }
+            bad = {
+              "UTF-8" => %w[61ff62 61e3ff818262 61e38182 61e381],
+              "UTF-16LE" => %w[610000d86200 6100423062 61000030ff62],
+              "UTF-16BE" => %w[0061d8000062 006130ff420062],
+              "UTF-32LE" => %w[610000004230ff0062000000 6100000062],
+              "EUC-JP" => %w[61ff62 61a4a2a4],
+              "Shift_JIS" => %w[61ff62 6182a082],
+              "ISO-2022-JP" => %w[611b2442242222ff1b284262 61ff62],
+              "UTF8-MAC" => %w[6162ff63 65cc81ff62 6162e3],
+            }
+            dsts = %w[UTF-8 EUC-JP ISO-8859-1 Shift_JIS US-ASCII UTF-16LE Windows-1252 IBM037]
+            opts = [{ invalid: :replace }, { undef: :replace }, { invalid: :replace, undef: :replace, replace: "!" }]
+            bad.flat_map { |s, xs|
+              (dsts - [s]).map { |d|
+                xs.map { |x| opts.map { |o| [run.(s, d, x, **o), run.(s, d, x, part: true, **o)] } }
+              }
+            } << [
+              run.("UTF-8", "ISO-2022-JP", "61ffe3818262", invalid: :replace),
+              run.("UTF-8", "ISO-2022-JP", "e38182ffe38184", invalid: :replace, replace: "\u3046"),
+              run.("UTF-8", "ISO-8859-1", "61ffff6263", invalid: :replace, cap: 1),
+              run.("UTF8-MAC", "ISO-8859-1", "61e3818262ff", invalid: :replace),
+              run.("UTF-16", "EUC-JP", "feff0061d8000062", invalid: :replace),
+              run.("TIS-620", "UTF8-MAC", "61db62", undef: :replace),
+              run.("ISO-2022-JP", "CP50221", "61ff62", invalid: :replace),
+            ]
+            "#,
+    );
+}
+
+/// A strict stream reports what comes first in the text: a character
+/// with no place in the destination ahead of the malformed bytes behind
+/// it. A group of UTF-32 a chunk ends inside is no error, and the bytes
+/// behind an error the converter had read before stay its own (#2941).
+#[test]
+fn primitive_convert_reports_in_text_order() {
+    run_test_once(
+        r#"
+            c = Encoding::Converter
+            run = ->(s, d, x, part = false) {
+              conv = c.new(s, d)
+              src = [x].pack("H*"); dst = +""; rs = []
+              12.times {
+                rs << (r = conv.primitive_convert(src, dst, partial_input: part)) << src.unpack1("H*")
+                break if r == :finished || r == :source_buffer_empty
+                rs << conv.primitive_errinfo
+              }
+              [rs, dst.unpack1("H*")]
+            }
+            [
+              %w[US-ASCII ISO-8859-1 EUC-JP Shift_JIS].map { |d|
+                [run.("UTF-16BE", d, "0061ffff420062"), run.("UTF-16LE", d, "6100ff30004262"),
+                 run.("UTF-32LE", d, "61000000ff300000004200006200"), run.("UTF-8", d, "61e3ff818262"),
+                 run.("UTF-8", d, "61e380d8818262")]
+              },
+              run.("UTF8-MAC", "ISO-2022-JP", "6165cc81f09f62"),
+              run.("UTF8-MAC", "UTF-8", "6162e3"),
+              %w[4230ff 42d800 ffffff 4230ff00].map { |x| [run.("UTF-32LE", "UTF-8", x), run.("UTF-32LE", "UTF-8", x, true)] },
+              %w[ff 0011 0000d8 0000d800].map { |x| [run.("UTF-32BE", "UTF-8", x), run.("UTF-32BE", "UTF-8", x, true)] },
+            ]
+            "#,
+    );
+}
+
+/// `#convert` in replacement mode: chunks, `#finish`, and a text with
+/// more errors than one run answers (#2941).
+#[test]
+fn converter_convert_replaces_in_chunks() {
+    run_test_once(
+        r#"
+            c = Encoding::Converter
+            both = { invalid: :replace, undef: :replace }
+            cv = ->(s, d, *parts, **o) {
+              conv = c.new(s, d, **o)
+              out = parts.map { |x| conv.convert([x].pack("H*")).unpack1("H*") rescue [$!.class, $!.message] }
+              out << (conv.finish.unpack1("H*") rescue [$!.class, $!.message])
+            }
+            long = ->(s, d, **o) {
+              t = ("ab\u3042\u00e9\u{1F600}cdefgh" * 60 + "z" * 300 + "\u3042" * 40).encode(s, undef: :replace).b
+              t = t + t.sub("\x63".b, "\xFF".b)
+              conv = c.new(s, d, **o)
+              one = conv.convert(t) + conv.finish
+              conv = c.new(s, d, **o)
+              two = t.bytes.each_slice(97).map { |x| conv.convert(x.pack("C*")) }.join + conv.finish
+              [one.b.sum, one.bytesize, one.b == two.b]
+            }
+            [
+              cv.("CP51932", "CP50221", "61a4", "a262"),
+              cv.("CP51932", "CP50221", "61a4", "a262", **both),
+              cv.("CP51932", "CP50221", "61a4", **both),
+              cv.("UTF8-MAC", "Shift_JIS", "6165cc81f09f80d89880620d0a3c", **both),
+              cv.("UTF8-MAC", "EUC-JP", "6162", "ff63", "cc8164", **both),
+              cv.("UTF8-MAC", "UTF-8", "6162ff63", **both),
+              cv.("UTF-16", "ISO-2022-JP", "feff0061ff30420062", undef: :replace),
+              cv.("UTF-8", "ISO-2022-JP", "61ff62", "e38182", "ff", **both),
+              cv.("UTF-8", "EUC-JP", "61e3", "818262", "e3", invalid: :replace, crlf_newline: true),
+              %w[UTF-8 UTF-16LE EUC-JP UTF8-MAC UTF-32BE].map { |s|
+                (%w[UTF-8 ISO-8859-1 US-ASCII EUC-JP ISO-2022-JP UTF-16BE] - [s]).map { |d|
+                  [long.(s, d, **both), long.(s, d, universal_newline: true, replace: "?!", **both)]
+                }
+              },
+            ]
+            "#,
+    );
+}
+
+/// `Encoding::Converter.asciicompat_encoding` knows every encoding CRuby
+/// has a partner for, by alias too.
+#[test]
+fn converter_asciicompat_encoding_all() {
+    run_test_once(
+        r#"
+            Encoding.name_list.sort.map { |n|
+              [n, Encoding::Converter.asciicompat_encoding(n)&.name] unless n =~ /\A(locale|external|filesystem|internal)\z/
+            }.compact.select(&:last) +
+              [Encoding::IBM037, Encoding::UTF_8, "nope"].map { |e| Encoding::Converter.asciicompat_encoding(e)&.name }
+            "#,
+    );
+}
+
+/// A destination that fills up in front of an ill-formed byte: what did
+/// not fit is written by the next call, whatever the text in front of
+/// that byte was read through (#2961).
+#[test]
+fn primitive_convert_capped_before_an_ill_formed_byte() {
+    run_test_once(
+        r#"
+            c = Encoding::Converter
+            pairs = [
+              ["CP51932", "EUC-JP", "61a4a262ff"], ["CP51932", "ISO-2022-JP", "61a4a262ff"],
+              ["Big5", "UTF-8", "61a4a462ff"], ["UTF-16BE", "UTF-8", "00610030420062ff"],
+              ["UTF-16LE", "EUC-JP", "610042306200ff"], ["UTF-32LE", "ISO-2022-JP", "610000004230000062000000ff"],
+              ["CESU-8", "US-ASCII", "61e3818262ff"], ["CESU-8", "ISO-2022-JP", "61e3818262ff"],
+              ["ISO-2022-JP", "GB18030", "611b244224221b284262ff"], ["ISO-2022-JP", "UTF-8", "611b244224221b284262ff"],
+            ]
+            conv = c.new("ISO-2022-JP", "CP50221", invalid: :replace)
+            src = "a\xFFbc".b; held = +""
+            nil until conv.primitive_convert(src, held, nil, 3) == :finished
+            [held] + pairs.flat_map { |s, d, x|
+              [{}, { invalid: :replace, undef: :replace }].flat_map { |o|
+                [1, 2, 3].map { |cap|
+                  conv = c.new(s, d, **o)
+                  src = [x].pack("H*"); dst = +""; rs = []
+                  40.times {
+                    rs << (r = conv.primitive_convert(src, dst, nil, cap))
+                    break if r == :finished
+                    rs << conv.primitive_errinfo unless r == :destination_buffer_full
+                  }
+                  [s, d, o, cap, rs, dst.unpack1("H*"), src.unpack1("H*")]
+                }
+              }
+            }
+            "#,
+    );
+}
+
+/// Where a capped destination stops a replacing converter: the source
+/// is read no further than the character it has no room for, a
+/// replacement is held like any other output, and an ISO-2022-JP
+/// destination is still closed (#2941).
+#[test]
+fn primitive_convert_replaces_under_a_cap() {
+    run_test_once(
+        r#"
+            c = Encoding::Converter
+            rows = [
+              ["UTF-8", "EUC-JP", "61c3a96263", { undef: :replace }],
+              ["UTF-8", "ISO-8859-1", "61ff62ff63", { invalid: :replace, replace: "<?>" }],
+              ["UTF-8", "ISO-2022-JP", "e38182c3a9", { undef: :replace, replace: "\u3044" }],
+              ["UTF-8", "ISO-2022-JP", "61ff", { invalid: :replace }],
+              ["UTF-16LE", "UTF-8", "610000d86200", { invalid: :replace }],
+            ]
+            rows.flat_map { |s, d, x, o|
+              [0, 1, 2, 4].map { |cap|
+                conv = c.new(s, d, **o)
+                src = [x].pack("H*"); dst = +""; rs = []
+                20.times {
+                  r = conv.primitive_convert(src, dst, nil, cap)
+                  rs << [r, src.bytesize, dst.unpack1("H*")]
+                  break if r == :finished
+                }
+                [s, d, cap, rs]
+              }
+            }
+            "#,
+    );
+}

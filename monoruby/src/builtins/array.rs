@@ -79,7 +79,8 @@ pub(super) fn init(globals: &mut Globals) {
         ARRAY_CLASS,
         builtin("empty?", empty, 0).inline(inline_gen2!(array_empty)),
     );
-    globals.define_builtin_func(ARRAY_CLASS, "inspect", inspect, 0);
+    let fid = globals.define_builtin_func(ARRAY_CLASS, "inspect", inspect, 0);
+    globals.store.set_walker(Walker::ArrayInspect, fid);
     globals.define_builtin_alias(ARRAY_CLASS, "to_s", "inspect");
     globals.define_builtin_func(ARRAY_CLASS, "to_h", to_h, 0);
     let array_hash = globals.define_builtin_func(ARRAY_CLASS, "hash", hash, 0);
@@ -106,9 +107,11 @@ pub(super) fn init(globals: &mut Globals) {
     );
     globals.define_builtin_alias(ARRAY_CLASS, "append", "push");
     globals.define_builtin(ARRAY_CLASS, builtin_sig("pop", POP_SIG));
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("==", EQ_SIG));
+    let fid = globals.define_builtin(ARRAY_CLASS, builtin_sig("==", EQ_SIG));
+    globals.store.set_walker(Walker::ArrayEq, fid);
     globals.define_builtin(ARRAY_CLASS, builtin_sig("eql?", EQL_SIG));
-    globals.define_builtin(ARRAY_CLASS, builtin_sig("<=>", CMP_SIG));
+    let fid = globals.define_builtin(ARRAY_CLASS, builtin_sig("<=>", CMP_SIG));
+    globals.store.set_walker(Walker::ArrayCmp, fid);
     globals.define_builtin(
         ARRAY_CLASS,
         builtin_sig("[]", INDEX_SIG)
@@ -785,40 +788,66 @@ fn empty(_vm: &mut Executor, _globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -
 /// [https://docs.ruby-lang.org/ja/latest/method/Array/i/inspect.html]
 #[monoruby_builtin]
 fn inspect(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
-    use crate::builtins::encoding::{InspectBuf, inspect_resenc, rb_inspect_in};
-    let self_val = lfp.self_val();
+    inspect_array_inline(vm, globals, lfp.self_val()).map_err(|err| *err)
+}
+
+/// [`inspect_array_inline`] for an Array nested in another (or in a
+/// Hash), out of line: a level of nesting is one frame of this function.
+pub(crate) fn inspect_array(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+) -> Deep<Value> {
+    inspect_array_inline(vm, globals, self_val)
+}
+
+/// `rb_ary_inspect`.
+///
+/// For the receiver of `Array#inspect` and, through
+/// `encoding::rb_inspect_deep` and [`inspect_array`], for every Array
+/// nested in it whose `inspect` is this one ([`Walker`]). The Array is
+/// the caller's to keep alive.
+#[inline(always)]
+fn inspect_array_inline(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    self_val: Value,
+) -> Deep<Value> {
+    use crate::builtins::encoding::{InspectBuf, inspect_resenc, rb_inspect_deep};
     if self_val.as_array().len() == 0 {
         return Ok(Value::string_from_inner(RStringInner::from_encoding(
             b"[]",
             Encoding::UsAscii,
         )));
     }
-    crate::value::exec_recursive(
-        self_val.id(),
-        || {
-            // CRuby's `inspect_ary`: each element through `rb_inspect`,
-            // the result taking the first element's encoding and then
-            // that of any non-ASCII one (#1841).
-            let resenc = inspect_resenc(globals);
-            let mut buf = InspectBuf::new("[");
-            let mut i = 0;
-            // The array may change under a user-defined `#inspect`.
-            while let Some(elem) = self_val.as_array().get(i).copied() {
-                let s = rb_inspect_in(vm, globals, elem, resenc)?;
-                let s = s.as_rstring_inner();
-                if i > 0 {
-                    buf.cat(", ");
-                } else {
-                    buf.copy_encoding(s);
-                }
-                buf.append(&globals.store, s)?;
-                i += 1;
-            }
-            buf.cat("]");
-            Ok(buf.into_value())
-        },
-        Value::string_from_inner(RStringInner::from_encoding(b"[...]", Encoding::UsAscii)),
-    )
+    if !crate::value::enter_inspect(self_val.id()) {
+        return Ok(Value::string_from_inner(RStringInner::from_encoding(
+            b"[...]",
+            Encoding::UsAscii,
+        )));
+    }
+    // CRuby's `inspect_ary`: each element through `rb_inspect`, the
+    // result taking the first element's encoding and then that of any
+    // non-ASCII one (#1841).
+    let resenc = inspect_resenc(globals);
+    let mut buf = InspectBuf::new("[");
+    let mut i = 0;
+    let mut res = Ok(());
+    // The array may change under a user-defined `#inspect`.
+    while let Some(elem) = self_val.as_array().get(i).copied() {
+        res = match rb_inspect_deep(vm, globals, elem, resenc) {
+            Ok(s) => buf.append_piece(&globals.store, s, i == 0, ", "),
+            Err(err) => Err(err),
+        };
+        if res.is_err() {
+            break;
+        }
+        i += 1;
+    }
+    crate::value::leave_inspect(self_val.id());
+    res?;
+    buf.cat("]");
+    Ok(buf.into_value())
 }
 
 ///
@@ -1757,10 +1786,7 @@ fn eq(
     if self_val.id() == arg.id() {
         return Ok(Value::bool(true));
     }
-    let lhs = self_val.as_array();
-    let rhs = if let Some(rhs) = arg.try_array_ty() {
-        rhs
-    } else {
+    if arg.try_array_ty().is_none() {
         // If the other object responds to #to_ary, delegate to other == self.
         // Nearly none does, and for a class that leaves `respond_to?` and
         // its relatives alone that is known without asking
@@ -1785,39 +1811,78 @@ fn eq(
                 .map(|v| Value::bool(v.as_bool()));
         }
         return Ok(Value::bool(false));
-    };
-    if lhs.len() != rhs.len() {
-        return Ok(Value::bool(false));
     }
-    crate::value::exec_recursive_paired(
-        self_val.id(),
-        arg.id(),
-        || {
-            // `recursive_equal`: an element's `==` is Ruby and may
-            // resize either Array, so the lengths are read again after
-            // each call; Arrays that no longer match in length differ.
-            let mut len = lhs.len();
-            let mut i = 0;
-            while i < len {
-                let (l, r) = (lhs[i], rhs[i]);
-                // CRuby first checks #equal? (identity), which makes
-                // [NaN] == [NaN] true since NaN.equal?(NaN) is true.
-                if l.id() != r.id() {
-                    // `rb_equal`: the element's own `==`, never `!=`.
-                    if !vm.eq_values_bool(globals, l, r)? {
-                        return Ok(Value::bool(false));
-                    }
-                    len = lhs.len();
-                    if len != rhs.len() {
-                        return Ok(Value::bool(false));
-                    }
+    Ok(Value::bool(
+        eq_arrays_inline(vm, globals, self_val, arg).map_err(|err| *err)?,
+    ))
+}
+
+/// [`eq_arrays_inline`] for an Array nested in another, out of line: a
+/// level of nesting is one frame of this function.
+pub(crate) fn eq_arrays(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lhs: Value,
+    rhs: Value,
+) -> Deep<bool> {
+    eq_arrays_inline(vm, globals, lhs, rhs)
+}
+
+/// `lhs == rhs` for two Arrays: `rb_ary_equal` past its type checks.
+///
+/// For the receiver of `Array#==` and, through [`Executor::eq_element`]
+/// and [`eq_arrays`], for every Array nested in it whose `==` is this
+/// one ([`Walker`]). It is kept small for that (no `MonorubyErr` in
+/// it). The two Arrays are the caller's to keep alive.
+#[inline(always)]
+fn eq_arrays_inline(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lhs: Value,
+    rhs: Value,
+) -> Deep<bool> {
+    // An Array equals itself without any element being looked at, which is
+    // where `rb_ary_equal` starts too.
+    if lhs.id() == rhs.id() {
+        return Ok(true);
+    }
+    let (l, r) = (lhs.as_array(), rhs.as_array());
+    let mut len = l.len();
+    if len != r.len() {
+        return Ok(false);
+    }
+    let pair = (lhs.id(), rhs.id());
+    if !crate::value::enter_paired(pair) {
+        return Ok(true);
+    }
+    // `recursive_equal`: an element's `==` is Ruby and may resize either
+    // Array, so the lengths are read again after each call; Arrays that
+    // no longer match in length differ.
+    let mut res = Ok(true);
+    let mut i = 0;
+    while i < len {
+        let (a, b) = (l[i], r[i]);
+        // CRuby first checks #equal? (identity), which makes
+        // [NaN] == [NaN] true since NaN.equal?(NaN) is true.
+        if a.id() != b.id() {
+            // `rb_equal`: the element's own `==`, never `!=`.
+            match vm.eq_element(globals, a, b) {
+                Ok(true) => {}
+                other => {
+                    res = other;
+                    break;
                 }
-                i += 1;
             }
-            Ok(Value::bool(true))
-        },
-        Value::bool(true),
-    )
+            len = l.len();
+            if len != r.len() {
+                res = Ok(false);
+                break;
+            }
+        }
+        i += 1;
+    }
+    crate::value::leave_paired(pair);
+    res
 }
 
 ///
@@ -1845,39 +1910,102 @@ fn cmp(
     }
     // `rhs` may be a fresh Array `#to_ary` made, held only here across
     // every element's `<=>`: root it, or a collection there frees it.
-    vm.with_temp_scope(|vm| {
-        vm.temp_push(rhs.into());
-        // `recursive_cmp`: the first pair whose `<=>` is not exactly the
-        // Fixnum `0` decides, with its *raw* answer (`nil`, `±1`, or even
-        // a String). The pairs are those below the shorter length *as it
-        // was on entry*; an element's `<=>` may resize either Array, so
-        // each element is read afresh, and one that is gone by then is
-        // `nil` (`rb_ary_elt`).
-        let mut decided = None;
-        crate::value::exec_recursive_paired(
-            self_val.id(),
-            rhs.id(),
-            || {
-                let len = self_val.as_array().len().min(rhs.len());
-                for i in 0..len {
-                    let l = self_val.as_array().get(i).copied().unwrap_or_default();
-                    let r = rhs.get(i).copied().unwrap_or_default();
-                    let res =
-                        vm.invoke_method_inner(globals, IdentId::_CMP, l, &[r], None, None)?;
-                    if res.try_fixnum() != Some(0) {
-                        decided = Some(res);
-                        break;
-                    }
+    let rhs: Value = rhs.into();
+    let held = vm.temp_len();
+    vm.temp_push(rhs);
+    let res = cmp_arrays_inline(vm, globals, self_val, rhs);
+    vm.temp_clear(held);
+    res.map_err(|err| *err)
+}
+
+/// [`cmp_arrays_inline`] for an Array nested in another, out of line: a
+/// level of nesting is one frame of this function.
+fn cmp_arrays(vm: &mut Executor, globals: &mut Globals, lhs: Value, rhs: Value) -> Deep<Value> {
+    cmp_arrays_inline(vm, globals, lhs, rhs)
+}
+
+/// `lhs <=> rhs` for two Arrays: `rb_ary_cmp` past its type check.
+///
+/// As [`eq_arrays_inline`]: for the receiver of `Array#<=>` and, through
+/// [`cmp_element`] and [`cmp_arrays`], for the Arrays nested in the two.
+/// The two Arrays are the caller's to keep alive.
+#[inline(always)]
+fn cmp_arrays_inline(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    lhs: Value,
+    rhs: Value,
+) -> Deep<Value> {
+    if lhs.id() == rhs.id() {
+        return Ok(Value::integer(Ordering::Equal as i64));
+    }
+    // `recursive_cmp`: the first pair whose `<=>` is not exactly the
+    // Fixnum `0` decides, with its *raw* answer (`nil`, `±1`, or even a
+    // String). The pairs are those below the shorter length *as it was
+    // on entry*; an element's `<=>` may resize either Array, so each
+    // element is read afresh, and one that is gone by then is `nil`
+    // (`rb_ary_elt`).
+    let mut res = Ok(None);
+    let pair = (lhs.id(), rhs.id());
+    if crate::value::enter_paired(pair) {
+        let len = lhs.as_array().len().min(rhs.as_array().len());
+        for i in 0..len {
+            let l = lhs.as_array().get(i).copied().unwrap_or_default();
+            let r = rhs.as_array().get(i).copied().unwrap_or_default();
+            match cmp_element(vm, globals, l, r) {
+                Ok(v) if v.try_fixnum() == Some(0) => {}
+                Ok(v) => {
+                    res = Ok(Some(v));
+                    break;
                 }
-                Ok(Value::nil())
-            },
-            Value::nil(),
-        )?;
-        // No pair decided, or this very pair is already being compared
-        // further up: the lengths as they are now do.
-        Ok(decided
-            .unwrap_or_else(|| Value::integer(self_val.as_array().len().cmp(&rhs.len()) as i64)))
-    })
+                Err(err) => {
+                    res = Err(err);
+                    break;
+                }
+            }
+        }
+        crate::value::leave_paired(pair);
+    }
+    // No pair decided, or this very pair is already being compared
+    // further up: the lengths as they are now do.
+    Ok(res?.unwrap_or_else(|| {
+        Value::integer(lhs.as_array().len().cmp(&rhs.as_array().len()) as i64)
+    }))
+}
+
+/// `l <=> r` for a pair of elements: by [`cmp_arrays`] itself for two
+/// Arrays whose `<=>` is the builtin ([`Walker`]), by a call otherwise.
+#[inline(always)]
+fn cmp_element(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> Deep<Value> {
+    if let Some(lv) = l.try_rvalue()
+        && lv.ty() == ObjTy::ARRAY
+        && r.try_rvalue().is_some_and(|rv| rv.ty() == ObjTy::ARRAY)
+        && globals
+            .store
+            .is_walker(lv.class(), IdentId::_CMP, Walker::ArrayCmp)
+    {
+        crate::machine_stack::check_deep()?;
+        // A nested Array is reachable only through the one that holds
+        // it, which an element's `<=>` may change: the two are held
+        // while they are compared.
+        let held = vm.temp_len();
+        vm.temp_push(l);
+        vm.temp_push(r);
+        let mut res = cmp_arrays(vm, globals, l, r);
+        vm.temp_clear(held);
+        if let Err(err) = &mut res {
+            globals.store.trace_walker_frame(err, Walker::ArrayCmp, l);
+        }
+        return res;
+    }
+    cmp_by_call(vm, globals, l, r)
+}
+
+/// The call of [`cmp_element`], out of line: its `MonorubyErr` is in a
+/// frame that is gone before the walk goes on.
+#[inline(never)]
+fn cmp_by_call(vm: &mut Executor, globals: &mut Globals, l: Value, r: Value) -> Deep<Value> {
+    Ok(vm.invoke_method_inner(globals, IdentId::_CMP, l, &[r], None, None)?)
 }
 
 ///

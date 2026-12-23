@@ -1469,8 +1469,9 @@ fn time_to_f_matches_cruby_rounding() {
 }
 
 /// `shift_whole_nanos` on each zone kind: an offset past `i64`
-/// nanoseconds lands, and one past chrono's calendar (or past `i64`
-/// seconds) is "out of Time range" rather than a chrono panic.
+/// nanoseconds lands, one past chrono's calendar lands too (the result
+/// is held by cycles, and comes back by the same offset), and one past
+/// `i64` seconds is "out of Time range" rather than a chrono panic.
 #[test]
 fn shift_whole_nanos_range() {
     use super::{TimeInner, Zone, shift_whole_nanos};
@@ -1478,14 +1479,15 @@ fn shift_whole_nanos_range() {
     let utc = DateTime::<Utc>::from_timestamp(1_700_000_000, 5).unwrap();
     let fixed = utc.with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap());
     let times = [
-        TimeInner::Utc(utc),
-        TimeInner::Local(fixed, Zone::Fixed { exact: None }),
+        TimeInner::Utc(utc, 0),
+        TimeInner::Local(fixed, Zone::Fixed { exact: None }, 0),
         TimeInner::Local(
             fixed,
             Zone::System {
                 name: None,
                 dst: false,
             },
+            0,
         ),
     ];
     let ns = 1_000_000_000i128;
@@ -1495,13 +1497,21 @@ fn shift_whole_nanos_range() {
         let earlier = shift_whole_nanos(t, -(1i128 << 35) * ns - 7).unwrap();
         assert_eq!(earlier.year(), 935);
         assert_eq!(earlier.nanosecond(), 999_999_998);
-        // Past the calendar, past `Duration`, past `i64` seconds.
-        for whole in [
-            10i128.pow(13) * ns,
-            -(10i128.pow(13) * ns),
-            1i128 << 100,
-            -(1i128 << 120),
-        ] {
+        // Past chrono's calendar and past `Duration`.
+        let far = shift_whole_nanos(t, 10i128.pow(13) * ns).unwrap();
+        assert_eq!(far.timestamp(), 1_700_000_000 + 10i64.pow(13));
+        assert_eq!(far.year(), 318_911);
+        assert_ne!(far.cycles(), 0);
+        let back = shift_whole_nanos(&far, -(10i128.pow(13) * ns)).unwrap();
+        assert_eq!(
+            (back.timestamp(), back.nanosecond(), back.cycles()),
+            (1_700_000_000, 5, 0)
+        );
+        let before = shift_whole_nanos(t, -(10i128.pow(13) * ns)).unwrap();
+        assert_eq!(before.timestamp(), 1_700_000_000 - 10i64.pow(13));
+        assert_eq!(before.year(), -314_864);
+        // Past `i64` seconds.
+        for whole in [1i128 << 100, -(1i128 << 120)] {
             assert!(shift_whole_nanos(t, whole).is_err(), "{whole}");
         }
     }
