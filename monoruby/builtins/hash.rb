@@ -454,7 +454,7 @@ class Hash
   end
 
   def each_with_object(obj)
-    return to_enum(:each_with_object, obj) unless block_given?
+    return __sized_enum(:each_with_object, :size, obj) unless block_given?
     each { |k, v| yield [k, v], obj }
     obj
   end

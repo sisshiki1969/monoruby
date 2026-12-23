@@ -87,8 +87,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(SET_CLASS, builtin_sig("<", PROPER_SUBSET__SIG));
     globals.define_builtin(SET_CLASS, builtin_sig(">", PROPER_SUPERSET__SIG));
     globals.define_builtin(SET_CLASS, builtin_sig("<=>", SPACESHIP_SIG));
-    globals.define_builtin(SET_CLASS, builtin_sig("disjoint?", DISJOINT__SIG));
-    globals.define_builtin(SET_CLASS, builtin_sig("intersect?", INTERSECT__SIG));
+    globals.define_builtin(
+        SET_CLASS,
+        builtin_sig("__intersect_set?", INTERSECT_SET_SIG).private(),
+    );
     globals.define_builtin_func(SET_CLASS, "delete_if", delete_if, 0);
     globals.define_builtin_func(SET_CLASS, "keep_if", keep_if, 0);
     globals.define_builtin(
@@ -1254,76 +1256,20 @@ fn spaceship(
     }
 }
 
-///
-/// ### Set#disjoint?
-///
-/// - disjoint?(enum) -> bool
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Set/i/disjoint=3f.html]
+/// `Set#intersect?` / `#disjoint?` with a Set (`builtins/set.rb`).
 #[monoruby_builtin]
-fn disjoint_(
+fn intersect_set(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
     other: Value,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
-
-    if is_set(other, &globals.store) {
-        Ok(Value::bool(!sets_intersect(vm, globals, self_val, other)?))
-    } else {
-        vm.with_temp_scope(|vm| {
-            let elems = match enum_to_vec(vm, globals, other) {
-                Ok(v) => v,
-                Err(_) => return Err(MonorubyErr::argumenterr("value must be enumerable")),
-            };
-            let self_inner = self_val.as_hashmap_inner();
-            for elem in elems {
-                // Hashed even when the Set is empty (#2207).
-                if self_inner.contains_key_hashing(elem, vm, globals)? {
-                    return Ok(Value::bool(false));
-                }
-            }
-            Ok(Value::bool(true))
-        })
+    if !is_set(other, &globals.store) {
+        return Err(MonorubyErr::argumenterr("value must be a set"));
     }
-}
-
-///
-/// ### Set#intersect?
-///
-/// - intersect?(enum) -> bool
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Set/i/intersect=3f.html]
-#[monoruby_builtin]
-fn intersect_(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-    other: Value,
-) -> Result<Value> {
-    let self_val = lfp.self_val();
-
-    if is_set(other, &globals.store) {
-        Ok(Value::bool(sets_intersect(vm, globals, self_val, other)?))
-    } else {
-        vm.with_temp_scope(|vm| {
-            let elems = match enum_to_vec(vm, globals, other) {
-                Ok(v) => v,
-                Err(_) => return Err(MonorubyErr::argumenterr("value must be enumerable")),
-            };
-            let self_inner = self_val.as_hashmap_inner();
-            for elem in elems {
-                // Hashed even when the Set is empty (#2207).
-                if self_inner.contains_key_hashing(elem, vm, globals)? {
-                    return Ok(Value::bool(true));
-                }
-            }
-            Ok(Value::bool(false))
-        })
-    }
+    let hit = sets_intersect(vm, globals, lfp.self_val(), other)?;
+    Ok(Value::bool(hit))
 }
 
 /// `disjoint?` / `intersect?` with a Set: whether `set` and `other` share
