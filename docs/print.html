@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f5239491.js";
+            window.path_to_searchindex_js = "searchindex-e3a81d1d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -5290,6 +5290,15 @@ megamorphic）と、観測数順の多相サイト上位 40 件を
 <li>表は <strong>コールサイトごとに 1 個</strong>（<code>Store::generic_send_cache</code>）で、
 再コンパイルした本体も別の呼び出し元にインライン展開された複製も同じ
 表を引く。解放はしない。</li>
+<li>例外は protected メソッドをレシーバ付きで呼んだことのあるサイト
+（<code>ProtectedTarget</code> を持つサイト）で、表を <strong>呼び出し元の <code>self</code> の
+クラスごとに</strong> 持つ（<code>Store::generic_send_key</code>、
+<code>GenericSendCache::caller</code>）。呼べるかどうかが <code>self</code> のクラスで決まる
+ためである。コードは <code>self</code> のクラスごとにコンパイルされるので、表を
+引くのはそのクラスのフレームだけになり、許可された protected の解決先も
+エントリに入れられる（#2886）。拒否された呼び出しは入れない。共有の表で
+コンパイルした後に初めて protected に解決したサイトは、再コンパイル
+されるまで毎回 <code>jit_generic_send_check</code> に来る。</li>
 <li>多クラスのサイトでは、クラスは違っても解決先は同じメソッドであることが
 多い（<code>is_a?</code>、<code>nil?</code>、<code>respond_to?</code> など。ruby-bench では 1 エントリ
 だった頃のミスの 96% が直前と同じ FuncId に解決していた）。admission は
