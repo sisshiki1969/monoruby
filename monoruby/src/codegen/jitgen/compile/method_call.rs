@@ -5,6 +5,7 @@ use crate::{
 
 use super::{
     context::{JitArgumentInfo, JitBlockInfo},
+    dispatch::DispatchMerge,
     *,
 };
 
@@ -22,6 +23,11 @@ use super::{
 pub(super) const PMC_SET_SHARE_DIVISOR: u32 = 8;
 
 ///
+/// The most methods the inline arm of a residual is entered for
+/// ([`JitContext::residual_inline_targets`]): each is one more compare
+/// ahead of the generic send.
+const RESIDUAL_INLINE_TARGETS: usize = 2;
+
 /// The most classes a `GuardClassIn` membership chain is compiled with.
 /// The PMC alone names five at most (its four ways and the inline cache's
 /// class); the counts of the site's generic send
@@ -59,6 +65,17 @@ pub(in crate::codegen) enum RecvMissMode {
     /// [`JitContext::method_call_with_residual`]). The receiver guard
     /// becomes a branch, so this compile's body is only the fast arm.
     Residual(JitLabel),
+}
+
+///
+/// What the admission test of a generic send hands to the call that
+/// follows it (`AbstractState::generic_send_admit` /
+/// `generic_send_call`).
+///
+pub(super) struct GenericSendAdmitted {
+    using_fpr: UsingFpr,
+    /// The call site's `runtime::GenericSendCache`, by address.
+    cache: u64,
 }
 
 /// Whether a specialized `yield` binds its argument through
@@ -266,7 +283,7 @@ impl<'a> JitContext<'a> {
     /// `(...)` forwarding site qualifies: the run-time binder is the VM's
     /// own (`vm_handle_arguments`), which reads the forwarded rest as an
     /// `Array` or resolves the lazy forwarding marker in its place, and
-    /// [`Self::generic_send_arm`] has the rest and the `**kwrest` built
+    /// [`Self::residual_arm`] has the rest and the `**kwrest` built
     /// when this frame took them over elided.
     ///
     /// A `super` site qualifies when written in the method body itself.
@@ -291,35 +308,6 @@ impl<'a> JitContext<'a> {
                     && !self.store[self.func_id()].params().forwarding()
             }
         }
-    }
-
-    ///
-    /// Emit the residual arm of a receiver dispatch: a generic send, from
-    /// the arm's entry state *state*.
-    ///
-    /// The target is unknown here, and so is what it reaches. The admission
-    /// test turns away a target that captures its caller directly
-    /// (`Kernel#binding`, `eval`), but not one that gets there through a
-    /// builtin that calls back by name: `x.send(:binding)`, `alias tag
-    /// send`, `[x].map(&:binding)` — each anchors the Binding at the
-    /// nearest Ruby frame, which is this one. So the arm drops the frame's
-    /// no-capture invariant: the result is homed through the LFP, and the
-    /// capture guard after the call deopts if the frame was promoted to the
-    /// heap, so the rest of the method runs against the heap copy — the one
-    /// the Binding wrote — in the VM. (Without it, the compiled
-    /// continuation read the abandoned stack copy: a `send`-aliased `tag`
-    /// reaching `binding` answered `nil`.)
-    ///
-    pub(super) fn generic_send_arm(
-        &mut self,
-        state: &mut AbstractState,
-        ir: &mut AsmIr,
-        callid: CallSiteId,
-    ) {
-        state.unset_no_capture_guard(self);
-        self.note_given_block_escape(state, ir, callid);
-        self.settle_operands_for_runtime_binder(state, ir, callid);
-        state.generic_send(ir, self.store, callid);
     }
 
     ///
@@ -598,10 +586,203 @@ impl<'a> JitContext<'a> {
         self.end_arm(fast, ir, &merge, true);
         ir.push(AsmInst::Label(residual));
         let mut rest = entry;
-        self.generic_send_arm(&mut rest, ir, callid);
+        // What the fast arm takes: its class, or the class set its guard
+        // was just compiled with.
+        let mut covered = self.store.set_guard_members(callid);
+        covered.push(recv_class);
+        self.residual_arm(
+            &mut rest,
+            ir,
+            &merge,
+            &covered,
+            &[func_id],
+            arg_class,
+            callid,
+        );
         self.end_arm(rest, ir, &merge, false);
         self.bind_merge(state, ir, merge);
         Ok(Some(CompileResult::Continue))
+    }
+
+    ///
+    /// The residual of a receiver dispatch
+    /// ([`Self::method_call_with_residual`], the PIC): a generic send,
+    /// with an inline arm ahead of the call when the receivers that get
+    /// here mostly resolve the name to one builtin whose generator needs
+    /// no class.
+    ///
+    /// ```text
+    ///   residual:
+    ///         <admission test>                  ; target unresolvable -> deopt
+    ///         br_target_ne F -> generic         ; the admitted target
+    ///         <F's inline form, for any receiver>
+    ///         br merge
+    ///   generic:
+    ///         <the call of the admitted target>
+    /// ```
+    ///
+    /// A megamorphic site is rarely megamorphic in what it calls: `is_a?`,
+    /// `nil?`, `class`, `frozen?` reach the one `Kernel` method from every
+    /// class (96% of the generic sends across ruby-bench found the target
+    /// of the send before them). The admission test resolves the target
+    /// per class anyway and leaves it in a register, so one comparison
+    /// with *F* proves at run time what a class guard proves in a fast
+    /// arm — this receiver calls *F* here — with no class named. The
+    /// generator then runs with no receiver class and no class set, and
+    /// only one registered as answering for any receiver
+    /// (`BuiltinDef::any_receiver`) is asked: a generator may otherwise
+    /// take a class's guard for a proof of its representation (the Integer
+    /// ones read a fixnum), which the comparison does not give.
+    ///
+    /// Which method is called needs no class version guard: the proof is
+    /// made at run time, by the admission test, whose cache is keyed by
+    /// the class version. A generator that bakes in something else emits
+    /// the guard itself (`is_a?`: the answers of the classes immediates
+    /// have, `Self::kind_of_any_class`).
+    ///
+    /// The target of the generic send is unknown here, and so is what it
+    /// reaches. The admission test turns away a target that captures its
+    /// caller directly (`Kernel#binding`, `eval`), but not one that gets
+    /// there through a builtin that calls back by name:
+    /// `x.send(:binding)`, `alias tag send`, `[x].map(&:binding)` — each
+    /// anchors the Binding at the nearest Ruby frame, which is this one.
+    /// So the generic send drops the frame's no-capture invariant: the
+    /// result is homed through the LFP, and the capture guard after the
+    /// call deopts if the frame was promoted to the heap, so the rest of
+    /// the method runs against the heap copy — the one the Binding wrote
+    /// — in the VM. (Without it, the compiled continuation read the
+    /// abandoned stack copy: a `send`-aliased `tag` reaching `binding`
+    /// answered `nil`.)
+    ///
+    /// *state* is the arm's entry state, and is left as the generic send
+    /// leaves it, for the caller to close as the last arm.
+    ///
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn residual_arm(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        merge: &DispatchMerge,
+        // The classes the arms ahead of the residual take.
+        covered: &[CachedClass],
+        // Their targets, the likeliest for an unseen class first.
+        arm_targets: &[FuncId],
+        arg_class: Option<CachedClass>,
+        callid: CallSiteId,
+    ) {
+        // The inline arm calls nothing, so it keeps the no-capture
+        // invariant the generic send gives up below: its state is the
+        // arm's entry state. (What is emitted between here and the arm —
+        // the operands' write-back for the admission test — stores what
+        // that state already says the slots hold; the two calls after the
+        // `unset` emit nothing at a site `residual_inline_targets` takes.)
+        let targets = self.residual_inline_targets(callid, covered, arm_targets);
+        let arm = targets.map(|targets| (targets, state.clone()));
+        state.unset_no_capture_guard(self);
+        self.note_given_block_escape(state, ir, callid);
+        self.settle_operands_for_runtime_binder(state, ir, callid);
+        let Some((targets, mut arm)) = arm else {
+            state.generic_send(ir, self.store, callid);
+            return;
+        };
+        let generic = self.label();
+        let target = targets[0];
+        let admitted = state.generic_send_admit(ir, self.store, callid, Some((targets, generic)));
+        // The generator runs on the arm's own state, which is dropped if
+        // it declines: no copy of the state is kept for that (a state is
+        // the frame's every slot, and a residual is compiled at every
+        // polymorphic site).
+        let ir_save = ir.save();
+        let store = self.store;
+        let fired = self.with_arm(true, |this| {
+            let f = store.inline_info.any_receiver_gen(target).unwrap();
+            f(&mut arm, ir, this, store, callid, None, arg_class)
+        });
+        if fired {
+            arm.unset_side_effect_guard();
+            self.end_arm(arm, ir, merge, true);
+        } else {
+            // The generator declined this site (an argument its inline
+            // form does not take). The admission test stays as emitted:
+            // the receivers it kept for the arm fall into the call with
+            // the others.
+            ir.restore(ir_save);
+            self.clear_cond_flags();
+        }
+        ir.push(AsmInst::Label(generic));
+        state.generic_send_call(ir, self.store, callid, admitted);
+    }
+
+    ///
+    /// The methods the inline arm of *callid*'s residual is compiled for
+    /// ([`Self::residual_arm`]), if any: the first one being the method
+    /// whose generator is run, the others registrations of the same
+    /// native body, which the same inline form serves (`Kernel#nil?` and
+    /// `NilClass#nil?`).
+    ///
+    /// The method is the one most of the residual's receivers resolve the
+    /// name to, as far as the site has shown: the classes that went
+    /// through its generic send in an earlier compile (the hit counts of
+    /// its cache) and the ones the VM recorded (the PMC), leaving out
+    /// those the arms ahead of the residual take now (*covered*). With
+    /// nothing to go by, what those arms call (*arm_targets*): at a site
+    /// that calls one method on every class, the rest calls it too.
+    ///
+    fn residual_inline_targets(
+        &self,
+        callid: CallSiteId,
+        covered: &[CachedClass],
+        arm_targets: &[FuncId],
+    ) -> Option<Box<[FuncId]>> {
+        let callsite = &self.store[callid];
+        // A named call with plain positional arguments and no block: what
+        // the generators take, and a site whose generic send needs no
+        // preparation of its operands (`Self::residual_arm`).
+        if callsite.name.is_none() || callsite.block_fid.is_some() || !callsite.is_simple() {
+            return None;
+        }
+        let mut seen: Vec<(FuncId, u64)> = vec![];
+        let observed = self
+            .store
+            .generic_send_targets(callid)
+            .into_iter()
+            .map(|(class, fid, hits)| (class, fid, hits as u64))
+            .chain(
+                callsite
+                    .pmc
+                    .entries()
+                    .iter()
+                    .filter_map(|e| Some((e.recv, e.fid?, e.count as u64))),
+            );
+        for (class, fid, count) in observed {
+            if covered.contains(&class) {
+                continue;
+            }
+            match seen.iter_mut().find(|(f, _)| *f == fid) {
+                Some((_, n)) => *n += count,
+                None => seen.push((fid, count)),
+            }
+        }
+        seen.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        let candidates: Vec<FuncId> = seen
+            .into_iter()
+            .map(|(fid, _)| fid)
+            .chain(arm_targets.iter().copied())
+            .collect();
+        let inline_info = &self.store.inline_info;
+        let target = *candidates.iter().find(|&&fid| {
+            inline_info.any_receiver_gen(fid).is_some() && self.inline_arity_ok(fid, callid)
+        })?;
+        let mut targets = vec![target];
+        for fid in candidates {
+            if !targets.contains(&fid)
+                && targets.len() < RESIDUAL_INLINE_TARGETS
+                && inline_info.same_any_receiver_body(target, fid)
+            {
+                targets.push(fid);
+            }
+        }
+        Some(targets.into_boxed_slice())
     }
 
     ///
@@ -4373,8 +4554,25 @@ impl AbstractState {
     /// build and the argument binding done at run time.
     ///
     pub(super) fn generic_send(&mut self, ir: &mut AsmIr, store: &Store, callid: CallSiteId) {
+        let admitted = self.generic_send_admit(ir, store, callid, None);
+        self.generic_send_call(ir, store, callid, admitted);
+    }
+
+    ///
+    /// The admission test of a generic send, which
+    /// [`Self::generic_send_call`] follows. With *split*, the receivers it
+    /// admits for another target than the one given leave for the label
+    /// (`AsmInst::GuardSendResolvable`).
+    ///
+    pub(super) fn generic_send_admit(
+        &mut self,
+        ir: &mut AsmIr,
+        store: &Store,
+        callid: CallSiteId,
+        split: Option<(Box<[FuncId]>, JitLabel)>,
+    ) -> GenericSendAdmitted {
         let callsite = &store[callid];
-        let (recv, dst) = (callsite.recv, callsite.dst);
+        let recv = callsite.recv;
         // The run-time binder reads the receiver, the arguments, the
         // keywords and a block argument out of this frame.
         self.write_back_recv_and_callargs(ir, callsite);
@@ -4390,7 +4588,24 @@ impl AbstractState {
             using_fpr,
             cache,
             deopt,
+            split,
         });
+        GenericSendAdmitted { using_fpr, cache }
+    }
+
+    ///
+    /// The call of a generic send: the target
+    /// [`Self::generic_send_admit`] admitted, with no Ruby code run since.
+    ///
+    pub(super) fn generic_send_call(
+        &mut self,
+        ir: &mut AsmIr,
+        store: &Store,
+        callid: CallSiteId,
+        GenericSendAdmitted { using_fpr, cache }: GenericSendAdmitted,
+    ) {
+        let callsite = &store[callid];
+        let (recv, dst) = (callsite.recv, callsite.dst);
         let evict = ir.new_evict();
         self.check_stack(ir);
         ir.fpr_save_cont(using_fpr);

@@ -15,15 +15,18 @@ impl<'a> BytecodeGen<'a> {
         use_value: bool,
     ) -> Result<()> {
         let loc = iter.loc;
-        if let NodeKind::Range {
-            start: Some(start),
-            end: Some(end),
-            exclude_end,
-            ..
-        } = &iter.kind
+        // The counted loop binds one loop variable. `for x, y in 1..3`
+        // is a block of two parameters (`y` is `nil`), so it is left to
+        // `each` (#2795).
+        if param.len() == 1
+            && let NodeKind::Range {
+                start: Some(start),
+                end: Some(end),
+                exclude_end,
+                ..
+            } = &iter.kind
             && let NodeKind::Integer(_) = start.kind
         {
-            assert_eq!(1, param.len());
             let c_name = self.ident(&param[0].1);
             let c_outer = param[0].0;
             let counter = if c_outer == 0 {
@@ -855,6 +858,34 @@ mod test {
             "a = []; i = 42; 1.times { for i in 0..3; a << i; end }; a << i; a",
             "a = []; for i in 0..2; a << i; i = i + 10; end; [a, i]",
             "a = []; i = 42; 1.times { for i in 0..2; a << i; i = i + 10; end }; [a, i]",
+        ]);
+    }
+
+    /// #2795: several loop variables over a literal Integer Range are a
+    /// block of several parameters, not the counted loop of one.
+    #[test]
+    fn for_range_with_several_variables() {
+        run_tests(&[
+            "a = []; for x, y in 1..3; a << [x, y]; end; a << x << y; a",
+            "a = []; n = 3; for x, y in 0...n; a << [x, y]; end; a",
+            "a = []; for x, (y, z) in 1..2; a << [x, y, z]; end; a",
+            "a = []; x = y = 42; 1.times { for x, y in 1..2; a << [x, y]; end }; a << x << y; a",
+            "$a = []; for $x, @y in 1..2; $a << [$x, @y]; end; $a",
+            "for x, y in 1..3; end",
+            "for x, y in 1..3; break x + 10 if x == 2; end",
+        ]);
+    }
+
+    /// A lone splat as the loop variable: `*a = <element>` per element.
+    #[test]
+    fn for_with_a_lone_splat() {
+        run_tests(&[
+            "a = []; for *x in [[1, 2], [3], 4, nil]; a << x; end; a << x; a",
+            "a = []; for *x in 1..2; a << x; end; a",
+            "for * in [[1]]; end",
+            "a = []; for *@iv in [[1, 2], 3]; a << @iv; end; a",
+            "a = []; x = 42; 1.times { for *x in [[1, [2]]]; a << x; end }; a << x; a",
+            "def m; a = []; for *x in [[1, 2], [3]]; a << x; end; a; end; m",
         ]);
     }
 
