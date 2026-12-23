@@ -59,7 +59,7 @@ class Enumerator
       # `*args` are the ones `#each` / `#force` were called with; CRuby's
       # `lazy_init_block` forwards them to the source's `each` too.
       __enumerator_init__(size) do |y, *args|
-        obj.each(*args) { |*vals| block.call(y, *vals) }
+        obj.each(*args) { |*vals| block.call(y, *vals); nil }
       end
       self
     end
@@ -556,7 +556,7 @@ class Enumerator
     end
 
     def with_object(obj, &block)
-      return to_enum(__frame_this_func, obj) unless block
+      return __sized_enum(__frame_this_func, :size, obj) unless block
       super
     end
     __define_twin :each_with_object, :with_object

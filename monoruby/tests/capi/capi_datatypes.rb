@@ -42,6 +42,17 @@ p r[1], src.bytes
 p D.export_to_enc("plain", Encoding::UTF_8)
 p D.sprintf_value(8, 5, "Hello"), D.sprintf_value(0, 3, "Hello"), D.sprintf_value(0, 8, :sym)
 p D.value_cstr("Hello".encode("UTF-16BE")), t { D.value_cstr("a\0b") }, t { D.value_cstr("a\0".encode("UTF-16LE")) }
+# rb_str_buf_cat_ascii: ASCII text as characters of the string's encoding.
+%w[UTF-8 US-ASCII ASCII-8BIT Shift_JIS UTF-16LE UTF-16BE UTF-32LE UTF-32BE UTF-16 UTF-32 ISO-2022-JP UTF-7].each do |e|
+  r = D.buf_cat_ascii(String.new(encoding: e), "a\n")
+  p [r.encoding, r.bytes, r.valid_encoding?]
+end
+r = D.buf_cat_ascii("\u3042".encode("UTF-16LE"), "0123456789" * 7)
+p r.bytesize, r.valid_encoding?, r.encode("UTF-8")
+r = D.buf_cat_ascii("\u3042".encode("UTF-32BE"), "0123456789" * 7)
+p r.bytesize, r.valid_encoding?, r.encode("UTF-8")
+p D.buf_cat_ascii("x".encode("UTF-16BE"), ""), t { D.buf_cat_ascii("x".encode("UTF-16LE").freeze, "y") }
+p D.buf_cat_ascii("x".encode("UTF-16LE"), "\u3042").bytes, D.buf_cat_ascii(+"x", "\u3042")
 
 # Array
 p D.ary_misc([1, 2], [1, 3]), D.ary_misc([1, 2], 3)

@@ -87,8 +87,10 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin(SET_CLASS, builtin_sig("<", PROPER_SUBSET__SIG));
     globals.define_builtin(SET_CLASS, builtin_sig(">", PROPER_SUPERSET__SIG));
     globals.define_builtin(SET_CLASS, builtin_sig("<=>", SPACESHIP_SIG));
-    globals.define_builtin(SET_CLASS, builtin_sig("disjoint?", DISJOINT__SIG));
-    globals.define_builtin(SET_CLASS, builtin_sig("intersect?", INTERSECT__SIG));
+    globals.define_builtin(
+        SET_CLASS,
+        builtin_sig("__intersect_set?", INTERSECT_SET_SIG).private(),
+    );
     globals.define_builtin_func(SET_CLASS, "delete_if", delete_if, 0);
     globals.define_builtin_func(SET_CLASS, "keep_if", keep_if, 0);
     globals.define_builtin(
@@ -1254,76 +1256,20 @@ fn spaceship(
     }
 }
 
-///
-/// ### Set#disjoint?
-///
-/// - disjoint?(enum) -> bool
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Set/i/disjoint=3f.html]
+/// `Set#intersect?` / `#disjoint?` with a Set (`builtins/set.rb`).
 #[monoruby_builtin]
-fn disjoint_(
+fn intersect_set(
     vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
     other: Value,
 ) -> Result<Value> {
-    let self_val = lfp.self_val();
-
-    if is_set(other, &globals.store) {
-        Ok(Value::bool(!sets_intersect(vm, globals, self_val, other)?))
-    } else {
-        vm.with_temp_scope(|vm| {
-            let elems = match enum_to_vec(vm, globals, other) {
-                Ok(v) => v,
-                Err(_) => return Err(MonorubyErr::argumenterr("value must be enumerable")),
-            };
-            let self_inner = self_val.as_hashmap_inner();
-            for elem in elems {
-                // Hashed even when the Set is empty (#2207).
-                if self_inner.contains_key_hashing(elem, vm, globals)? {
-                    return Ok(Value::bool(false));
-                }
-            }
-            Ok(Value::bool(true))
-        })
+    if !is_set(other, &globals.store) {
+        return Err(MonorubyErr::argumenterr("value must be a set"));
     }
-}
-
-///
-/// ### Set#intersect?
-///
-/// - intersect?(enum) -> bool
-///
-/// [https://docs.ruby-lang.org/ja/latest/method/Set/i/intersect=3f.html]
-#[monoruby_builtin]
-fn intersect_(
-    vm: &mut Executor,
-    globals: &mut Globals,
-    lfp: Lfp,
-    _: BytecodePtr,
-    other: Value,
-) -> Result<Value> {
-    let self_val = lfp.self_val();
-
-    if is_set(other, &globals.store) {
-        Ok(Value::bool(sets_intersect(vm, globals, self_val, other)?))
-    } else {
-        vm.with_temp_scope(|vm| {
-            let elems = match enum_to_vec(vm, globals, other) {
-                Ok(v) => v,
-                Err(_) => return Err(MonorubyErr::argumenterr("value must be enumerable")),
-            };
-            let self_inner = self_val.as_hashmap_inner();
-            for elem in elems {
-                // Hashed even when the Set is empty (#2207).
-                if self_inner.contains_key_hashing(elem, vm, globals)? {
-                    return Ok(Value::bool(true));
-                }
-            }
-            Ok(Value::bool(false))
-        })
-    }
+    let hit = sets_intersect(vm, globals, lfp.self_val(), other)?;
+    Ok(Value::bool(hit))
 }
 
 /// `disjoint?` / `intersect?` with a Set: whether `set` and `other` share
@@ -1346,6 +1292,25 @@ fn sets_intersect(
     })
 }
 
+/// The Enumerator a block-less Set iterator answers: as long as the set
+/// is at the time it is asked (CRuby's `set_enum_size`, #2708).
+fn sized_enumerator(
+    vm: &mut Executor,
+    self_val: Value,
+    method: &str,
+    pc: BytecodePtr,
+) -> Result<Value> {
+    vm.generate_enumerator_inner(
+        ENUMERATOR_CLASS,
+        IdentId::get_id(method),
+        self_val,
+        vec![],
+        None,
+        pc,
+        EnumSize::Method(IdentId::get_id("size")),
+    )
+}
+
 ///
 /// ### Set#delete_if
 ///
@@ -1357,8 +1322,7 @@ fn sets_intersect(
 fn delete_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("delete_if");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "delete_if", pc);
         }
         Some(block) => block,
     };
@@ -1377,8 +1341,7 @@ fn delete_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr
 fn keep_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("keep_if");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "keep_if", pc);
         }
         Some(block) => block,
     };
@@ -1399,8 +1362,7 @@ fn keep_if(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 fn select_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("select!");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "select!", pc);
         }
         Some(block) => block,
     };
@@ -1422,8 +1384,7 @@ fn select_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 fn reject_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("reject!");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "reject!", pc);
         }
         Some(block) => block,
     };
@@ -1447,8 +1408,7 @@ fn reject_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) 
 fn collect_(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("collect!");
-            return vm.generate_enumerator(id, lfp.self_val(), lfp.iter().collect(), pc);
+            return sized_enumerator(vm, lfp.self_val(), "collect!", pc);
         }
         Some(block) => block,
     };
@@ -1628,8 +1588,7 @@ fn join(
 fn classify(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("classify");
-            return vm.generate_enumerator(id, lfp.self_val(), vec![], pc);
+            return sized_enumerator(vm, lfp.self_val(), "classify", pc);
         }
         Some(block) => block,
     };
@@ -1682,8 +1641,7 @@ fn classify(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr)
 fn divide(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, pc: BytecodePtr) -> Result<Value> {
     let bh = match lfp.block() {
         None => {
-            let id = IdentId::get_id("divide");
-            return vm.generate_enumerator(id, lfp.self_val(), vec![], pc);
+            return sized_enumerator(vm, lfp.self_val(), "divide", pc);
         }
         Some(block) => block,
     };

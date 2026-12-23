@@ -168,7 +168,9 @@ impl<'a> JitContext<'a> {
             // predecessor, and the site resolves for real on the recompile
             // its first ten executions ask for. A site that never executes
             // never pays for that, which is exactly the case this is for.
-            if matches!(cache, MethodCache::None) {
+            // (A site whose cache is empty because its target is a
+            // protected method has run: `ProtectedTarget`.)
+            if matches!(cache, MethodCache::None) && callsite.protected_target().is_none() {
                 return Ok(CompileResult::Recompile(RecompileReason::NotCached));
             }
             // the receiver class is known.
@@ -232,6 +234,20 @@ impl<'a> JitContext<'a> {
                     version,
                 } if version == self.class_version() && callsite.name.is_some() => {
                     return self.compile_method_missing(state, ir, recv_class, callid);
+                }
+                // A protected method called through a receiver is never in
+                // the inline cache, whose key says nothing of the caller
+                // (`ProtectedTarget`): the site names the receiver class
+                // the interpreter last saw, and the call is resolved for
+                // the class of `self` this unit is compiled for
+                // (`jit_visibility_blocks`, in `compile_method_call`).
+                MethodCache::None
+                    if let Some(target) = callsite.protected_target()
+                        && let Some((func_id, visibility)) =
+                            self.jit_check_call(target.recv, callsite.name)
+                        && visibility == Visibility::Protected =>
+                {
+                    (target.recv, func_id, visibility)
                 }
                 // No cache, or a stale method_missing cache (the resolution may
                 // have changed): fall back to the recompile-once path, which

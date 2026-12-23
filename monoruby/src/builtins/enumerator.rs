@@ -445,6 +445,27 @@ fn feasible_size(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<V
     v.coerce_to_int(vm, globals)
 }
 
+/// External iteration changes the Enumerator's state, so `next`, `peek`,
+/// `rewind`, `feed` and their `_values` forms refuse a frozen receiver
+/// (`rb_check_frozen` in enumerator.c, #2708).
+fn check_not_frozen(vm: &mut Executor, globals: &mut Globals, lfp: Lfp) -> Result<()> {
+    let self_val = lfp.self_val();
+    if !self_val.is_frozen() {
+        return Ok(());
+    }
+    // The receiver's own `inspect`: a Lazy and an arithmetic sequence
+    // have one in Ruby.
+    let inspect = super::encoding::rb_inspect(vm, globals, self_val)?;
+    Err(MonorubyErr::new(
+        MonorubyErrKind::Frozen(Some(self_val)),
+        format!(
+            "can't modify frozen {}: {}",
+            self_val.get_real_class_name(&globals.store),
+            String::from_utf8_lossy(inspect.as_rstring_inner().as_bytes()),
+        ),
+    ))
+}
+
 ///
 /// ### Enumerator#next
 ///
@@ -453,6 +474,7 @@ fn feasible_size(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<V
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator/i/next.html]
 #[monoruby_builtin]
 fn next(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    check_not_frozen(vm, globals, lfp)?;
     let mut e = receiver(vm, globals, lfp.self_val(), Backing::Each)?;
     e.next(vm, globals)
 }
@@ -470,6 +492,7 @@ fn next_values(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    check_not_frozen(vm, globals, lfp)?;
     let mut e = receiver(vm, globals, lfp.self_val(), Backing::Each)?;
     Ok(e.next_values(vm, globals)?.into())
 }
@@ -895,6 +918,7 @@ fn enum_adapter_call(
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator/i/peek.html]
 #[monoruby_builtin]
 fn peek(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    check_not_frozen(vm, globals, lfp)?;
     let mut e = receiver(vm, globals, lfp.self_val(), Backing::Each)?;
     e.peek(vm, globals)
 }
@@ -916,6 +940,7 @@ fn peek_values(
     lfp: Lfp,
     _: BytecodePtr,
 ) -> Result<Value> {
+    check_not_frozen(vm, globals, lfp)?;
     let mut e = receiver(vm, globals, lfp.self_val(), Backing::Each)?;
     Ok(e.peek_values(vm, globals)?.into())
 }
@@ -928,6 +953,7 @@ fn peek_values(
 /// [https://docs.ruby-lang.org/ja/latest/method/Enumerator/i/rewind.html]
 #[monoruby_builtin]
 fn rewind(vm: &mut Executor, globals: &mut Globals, lfp: Lfp, _: BytecodePtr) -> Result<Value> {
+    check_not_frozen(vm, globals, lfp)?;
     let mut e = receiver(vm, globals, lfp.self_val(), Backing::Each)?;
     // CRuby's `enumerator_rewind` first asks the source to rewind, if it
     // knows how (`rb_check_funcall(e->obj, id_rewind, 0, 0)`), then drops
@@ -962,6 +988,7 @@ fn feed(
     _: BytecodePtr,
     arg0: Value,
 ) -> Result<Value> {
+    check_not_frozen(vm, globals, lfp)?;
     let mut e = receiver(vm, globals, lfp.self_val(), Backing::Each)?;
     e.set_feed(arg0)?;
     Ok(Value::nil())

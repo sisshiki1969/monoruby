@@ -1237,8 +1237,16 @@ fn set_callee_frame_arguments(
     // The decision is made on the positional list as it stands after the
     // call site's splats are spread (`yield(*[obj])`, `yield(x, *[])`),
     // as CRuby makes it.
+    //
+    // A call written with keywords (`yield(x, k: 1)`, `yield(x, **h)`,
+    // `pr.call(...)`) spreads nothing, whatever is in them, unless the
+    // block has required parameters only (#2798, `lead_params_only`):
+    // `yield([1, 2], k: 3)` into `{ |a, b, k: 0| }` binds `a` to the
+    // Array. A block of required parameters alone gets the keywords as a
+    // trailing Hash (`ex`), and with none in them is handed one value.
     let coerced = if globals[callee_fid].single_arg_expand()
         && ex.is_none()
+        && (!globals[callid].kw_may_exists() || globals[callee_fid].lead_params_only())
         && let Some(v) = lone_positional(globals[callid].splat_pos(), pos_args, src)
     {
         if v.is_array_ty() {
@@ -1366,9 +1374,11 @@ pub(crate) fn positional_invoker(
     pos_args: usize,
     upward: bool,
     ex: Option<Value>,
+    auto_splat: bool,
 ) -> Result<()> {
     // single array argument expansion for blocks
-    if callee.single_arg_expand()
+    if auto_splat
+        && callee.single_arg_expand()
         && let Some((ptr, len)) = check_single_arg_expand(&vec![], pos_args, args, ex)
     {
         return fill_positional_args(callee_lfp, callee, ptr, len, true);
@@ -2186,6 +2196,12 @@ fn invoker_arguments_inner(
 ) -> Result<Value> {
     let callee_fid = callee_lfp.func_id();
     let info = &globals.store[callee_fid];
+    // Whether a lone Array may be spread over a block's parameters: not
+    // by a call written with keywords, unless the block has required
+    // parameters only (#2798; `set_callee_frame_arguments` has the rule).
+    // A keyword Hash is the call's keyword syntax here, an empty one too:
+    // `Proc#call` hands one over for `pr.call(x, **{})`.
+    let auto_splat = kw_arg.is_none() || info.lead_params_only();
 
     // Fast path, the invoker's twin of the one in
     // `set_callee_frame_arguments`: no keywords passed and a callee with
@@ -2201,7 +2217,7 @@ fn invoker_arguments_inner(
         && info.no_keyword()
         && !info.forbid_keyword()
     {
-        if !info.single_arg_expand() || arg_num != 1 {
+        if !info.single_arg_expand() || arg_num != 1 || !auto_splat {
             fill_positional_args(callee_lfp, info, args, arg_num, upward)?;
             return Ok(Value::nil());
         }
@@ -2243,6 +2259,7 @@ fn invoker_arguments_inner(
         return Err(MonorubyErr::argumenterr("no keywords accepted"));
     }
 
+    let mut unknown = None;
     // keyword rest
     let ex = if let Some(kw_rest) = info.kw_rest() {
         let v = if let Some(kw_arg) = kw_arg {
@@ -2276,8 +2293,12 @@ fn invoker_arguments_inner(
                 Some(sym) => format!(":{sym}"),
                 None => k.inspect(&globals.store),
             })
-            .collect();
-        return Err(unknown_keyword_err(unknowns));
+            .collect::<Vec<_>>();
+        // Reported last, as CRuby does and as the call-site path does:
+        // a call that also passes the wrong number of positional
+        // arguments, or lacks a required keyword, says that (#2875).
+        unknown = Some(unknowns);
+        None
     } else {
         None
     };
@@ -2291,6 +2312,7 @@ fn invoker_arguments_inner(
     // SAFETY: with one argument `args` points at it whichever way the
     // caller laid its arguments out.
     let args = if single_arg_expand
+        && auto_splat
         && arg_num == 1
         && ex.is_none()
         && !unsafe { *args }.is_array_ty()
@@ -2304,12 +2326,15 @@ fn invoker_arguments_inner(
     let info = &globals.store[callee_fid];
 
     // required + optional + post + rest
-    positional_invoker(info, callee_lfp, args, arg_num, upward, ex)?;
+    positional_invoker(info, callee_lfp, args, arg_num, upward, ex, auto_splat)?;
 
     // After the positional check, so a call that is wrong in both ways
     // reports the positional arity error first, like CRuby.
     check_missing_keyword(info, callee_lfp)?;
 
+    if let Some(unknowns) = unknown {
+        return Err(unknown_keyword_err(unknowns));
+    }
     Ok(Value::nil())
 }
 

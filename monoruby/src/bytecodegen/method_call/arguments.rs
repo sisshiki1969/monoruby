@@ -195,6 +195,41 @@ impl<'a> BytecodeGen<'a> {
         let kw_list = &mother_args.kw_names;
         let kw = if kw_list.is_empty() && mother_args.kw_rest.is_none() {
             None
+        } else if let Some(kw_rest) = mother_args.kw_rest
+            && !kw_list.is_empty()
+        {
+            // Keyword parameters and a `**kwrest`: CRuby passes a copy of
+            // the `**kwrest` with the keyword parameters stored into it
+            // (`compile_super`), so the `**kwrest` comes first in the
+            // window and a key found in both (`o = {k: 5}; super`) keeps
+            // its place there and takes the parameter's value (#2818).
+            // The frame lays the `**kwrest` out behind the keyword
+            // locals, so the window is a copy in that order.
+            let kw_start = self.sp().into();
+            let load = |this: &mut Self, local: u16| {
+                let dst = this.push().into();
+                let src = BcLocal(local).into();
+                if outer == 0 {
+                    this.emit_mov(dst, src);
+                } else {
+                    this.emit(BytecodeInst::LoadDynVar { dst, src, outer }, loc);
+                }
+                dst
+            };
+            let hash_splat_pos = vec![load(self, kw_rest.0 - 1)];
+            let mut kw_args = indexmap::IndexMap::<IdentId, usize>::default();
+            let mut kw_order = vec![KwElem::Splat];
+            for (i, name) in kw_list.iter().enumerate() {
+                load(self, (pos_len + i) as u16);
+                kw_args.insert(*name, i + 1);
+                kw_order.push(KwElem::Kw(*name));
+            }
+            Some(KeywordArgs {
+                kw_start,
+                kw_args,
+                hash_splat_pos,
+                kw_order,
+            })
         } else {
             let kw_start = if outer == 0 {
                 BcLocal(pos_len as u16).into()
@@ -222,9 +257,8 @@ impl<'a> BytecodeGen<'a> {
             } else {
                 vec![]
             };
-            // The window is the mother's keyword locals in declaration
-            // order (the frame lays `**kwrest` out right behind them),
-            // so source order is exactly that, splat last.
+            // Keyword parameters alone, or a `**kwrest` alone: the window
+            // is the mother's own locals.
             let mut kw_order: Vec<KwElem> = kw_list.iter().map(|n| KwElem::Kw(*n)).collect();
             kw_order.extend(hash_splat_pos.iter().map(|_| KwElem::Splat));
             Some(KeywordArgs {

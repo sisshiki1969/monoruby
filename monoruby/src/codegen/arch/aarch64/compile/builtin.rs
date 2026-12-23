@@ -1662,28 +1662,6 @@ impl Codegen {
         self.jit.bind_label(exit);
     }
 
-    /// `Array#rotate!`: `ary_rotate_(recv, count)`. recv (Rdi/x4) -> arg0;
-    /// the count arrives tagged in Rsi (x3) — or is the implicit `1` — and
-    /// the callee takes a plain `i64`. Result Value in Rax (x0).
-    pub(crate) fn emit_array_rotate_(&mut self, f: u64, has_arg: bool) {
-        let rdi = GP::Rdi.a64().0; // x4
-        let rsi = GP::Rsi.a64().0; // x3
-        monoasm_arm64!(&mut self.jit,
-            mov x0, x(rdi);       // recv -> arg0
-        );
-        if has_arg {
-            monoasm_arm64!(&mut self.jit, asr x1, x(rsi), #(1u32););
-        } else {
-            monoasm_arm64!(&mut self.jit, mov x1, #(1););
-        }
-        monoasm_arm64!(&mut self.jit,
-            mov x9, (f);
-            str x30, [sp, #-16]!;
-            blr x9;
-            ldr x30, [sp], #16;
-        );
-    }
-
     /// `Array#<<` — append, with the no-grow case emitted inline. aarch64
     /// twin of x86 `emit_array_shl`; see there for why the receiver's
     /// `SmallVec` residency decides which pair of fields holds the length.

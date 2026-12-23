@@ -2307,14 +2307,12 @@ fn shl_jit_inline() {
     );
 }
 
-/// `Array#rotate!` is JIT-inlined by `array_rotate_`: the call site drops
-/// generic dispatch and `coerce_to_int_i64`, and `ary_rotate_` /
-/// `wrap_rotate_count` skip the `%` when the count is already in range.
-/// Covers both arities, all four `wrap_rotate_count` branches, the empty
-/// receiver, and the shapes that stay generic (a splat call site, a
-/// non-Integer count) plus the frozen deopt.
+/// `Array#rotate!` from compiled code: `wrap_rotate_count` skips the `%`
+/// when the count is already in range. Covers both arities, all four
+/// `wrap_rotate_count` branches, the empty receiver, a splat call site, a
+/// non-Integer count and a frozen receiver.
 #[test]
-fn rotate_jit_inline() {
+fn rotate_jit() {
     run_test(
         r##"
         class Cnt; def to_int = 2; end

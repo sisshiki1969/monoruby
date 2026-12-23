@@ -49,11 +49,33 @@ impl Executor {
         func_name: IdentId,
         is_func_call: bool,
     ) -> Result<FuncId> {
+        self.find_method_at_site_for(globals, recv, func_name, is_func_call)
+            .0
+    }
+
+    ///
+    /// [`Self::find_method_at_site`], with whether the answer holds for
+    /// this caller only: `true` for a protected method called through a
+    /// receiver, which the `self` of the calling frame was allowed to
+    /// call or was refused (`Self::protected_callable_from`). Another
+    /// frame running the same call site, with the same class of receiver,
+    /// may get the other answer.
+    ///
+    pub(crate) fn find_method_at_site_for(
+        &mut self,
+        globals: &mut Globals,
+        recv: Value,
+        func_name: IdentId,
+        is_func_call: bool,
+    ) -> (Result<FuncId>, bool) {
         // `EMPTY` — every scope in a program that never refines anything
         // — takes the same path as before.
         let set = self.site_refinements(globals);
-        let fid = self.find_method_in(globals, recv, func_name, is_func_call, set)?;
-        Ok(globals.store.site_target(func_name, set, fid))
+        let (fid, by_caller) = self.find_method_in_for(globals, recv, func_name, is_func_call, set);
+        (
+            fid.map(|fid| globals.store.site_target(func_name, set, fid)),
+            by_caller,
+        )
     }
 
     ///
@@ -68,6 +90,22 @@ impl Executor {
         is_func_call: bool,
         set: RefinementSetId,
     ) -> Result<FuncId> {
+        self.find_method_in_for(globals, recv, func_name, is_func_call, set)
+            .0
+    }
+
+    ///
+    /// [`Self::find_method_in`], with whether the answer holds for this
+    /// caller only (see [`Self::find_method_at_site_for`]).
+    ///
+    fn find_method_in_for(
+        &mut self,
+        globals: &mut Globals,
+        recv: Value,
+        func_name: IdentId,
+        is_func_call: bool,
+        set: RefinementSetId,
+    ) -> (Result<FuncId>, bool) {
         // Use the IC class (BOOL_CLASS for bools) so the VM caches a
         // single class id for `true` / `false` receivers. Lookup on
         // BOOL_CLASS is implemented in `check_method_for_class` and only
@@ -86,14 +124,16 @@ impl Executor {
                     None
                 }
             });
-        match entry {
+        let mut by_caller = false;
+        let res = match entry {
             Some(entry) => {
                 match entry.visibility() {
                     Visibility::Private => {
                         if !is_func_call {
-                            return Err(MonorubyErr::private_method_called(
-                                globals, func_name, recv,
-                            ));
+                            return (
+                                Err(MonorubyErr::private_method_called(globals, func_name, recv)),
+                                false,
+                            );
                         }
                     }
                     Visibility::Protected if !is_func_call => {
@@ -108,10 +148,14 @@ impl Executor {
                         let caller_self = self.cfp().lfp().self_val();
                         let allowed = Self::protected_callable_from(globals, &entry, caller_self);
                         if !allowed {
-                            return Err(MonorubyErr::protected_method_called(
-                                globals, func_name, recv,
-                            ));
+                            return (
+                                Err(MonorubyErr::protected_method_called(
+                                    globals, func_name, recv,
+                                )),
+                                true,
+                            );
                         }
+                        by_caller = true;
                     }
                     _ => {}
                 }
@@ -121,7 +165,8 @@ impl Executor {
                 }
             }
             None => Err(MonorubyErr::method_not_found(globals, func_name, recv)),
-        }
+        };
+        (res, by_caller)
     }
 
     ///

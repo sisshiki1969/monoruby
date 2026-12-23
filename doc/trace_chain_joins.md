@@ -176,10 +176,11 @@ owner's frame, baked into callee code as an address — not a per-path
 belief, so its id space cannot live in the per-path-cloned state; the
 parked copy had provided it by accident of being one-per-frame. The
 ledger is context-side (one per frame, never cloned per branch; analysis
-clones inherit the mark and their bumps die with them), promotions and
-adoptions issue `max(ledger, the allocating path's file length)` and
-bind on the live chain only, the stage-2 gate reads the live chain, and
-on resume every frame's file is grown to its ledger mark. That growth —
+clones inherit the mark and their bumps die with them), adoptions issue
+`max(ledger, the allocating path's file length)` and bind on the live
+chain only, and on resume every frame's file is grown to its ledger mark.
+(The stage-2 promotion at a dominating store, which issued homes the
+same way, was removed in 2026-12: it fired in no benchmark.) That growth —
 together with capping the allocator's vacant-pick and demote-victim
 phases at the physical pool — closes a reuse hazard the parked scheme
 left open: spill-resident values are not saved across calls, and callee

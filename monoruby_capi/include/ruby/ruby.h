@@ -1018,7 +1018,7 @@ VALUE rb_str_cat_cstr(VALUE str, const char *ptr);
 #define rb_str_cat2 rb_str_cat_cstr
 #define rb_str_buf_cat rb_str_cat
 #define rb_str_buf_cat2 rb_str_cat_cstr
-#define rb_str_buf_cat_ascii rb_str_cat_cstr
+VALUE rb_str_buf_cat_ascii(VALUE str, const char *ptr);
 #define rb_str_cat_lit(str, s) rb_str_cat((str), (s), (long)(sizeof(s) - 1))
 VALUE rb_str_buf_append(VALUE str, VALUE str2);
 VALUE rb_str_append(VALUE str, VALUE str2);

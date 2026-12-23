@@ -220,10 +220,7 @@ pub(super) fn init(globals: &mut Globals) {
     globals.define_builtin_func(ARRAY_CLASS, "reverse", reverse, 0);
     globals.define_builtin_func(ARRAY_CLASS, "reverse!", reverse_, 0);
     globals.define_builtin_func(ARRAY_CLASS, "transpose", transpose, 0);
-    globals.define_builtin(
-        ARRAY_CLASS,
-        builtin_sig("rotate!", ROTATE__SIG).inline(inline_gen2!(array_rotate_)),
-    );
+    globals.define_builtin(ARRAY_CLASS, builtin_sig("rotate!", ROTATE__SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("rotate", ROTATE_SIG));
     globals.define_builtin(ARRAY_CLASS, builtin_sig("product", PRODUCT_SIG));
 
@@ -1622,75 +1619,6 @@ fn array_shl(
     let using_fpr = state.get_using_fpr(ir);
     ir.fpr_save(using_fpr);
     ir.inline_keeping_ivar_base(move |r#gen, _, _, _| r#gen.emit_array_shl(ary_shl as *const () as u64, wb));
-    ir.fpr_restore(using_fpr);
-    state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
-    true
-}
-
-///
-/// `Array#rotate!` with the count already narrowed to an `i64` — the body
-/// `rotate_` runs once its argument handling is done. Called directly from
-/// JIT code, which has proven the receiver is an unfrozen `Array` and the
-/// count a Fixnum, so none of `rotate_`'s coercion / frozen / arity work is
-/// needed.
-///
-extern "C" fn ary_rotate_(mut ary: Array, count: i64) -> Value {
-    let ary_len = ary.len() as i64;
-    if ary_len != 0 {
-        if count > 0 {
-            ary.rotate_left(wrap_rotate_count(count, ary_len));
-        } else {
-            ary.rotate_right(wrap_rotate_count(count, ary_len));
-        }
-    }
-    ary.into()
-}
-
-fn array_rotate_(
-    state: &mut AbstractState,
-    ir: &mut AsmIr,
-    _: &JitContext,
-    store: &Store,
-    callid: CallSiteId,
-    recv_class: Option<CachedClass>,
-    arg_class: Option<CachedClass>,
-) -> bool {
-    let Some(recv_class) = recv_class else {
-        // The call site could not prove the receiver's class (a multi-class
-        // dispatch arm / the class-set guard); this generator needs it.
-        return false;
-    };
-    let callsite = &store[callid];
-    if !callsite.is_simple() || callsite.pos_num > 1 {
-        return false;
-    }
-    // `arg_class` is only fed for 1-positional-argument sites, which is
-    // exactly the form we narrow; the 0-argument form rotates by 1.
-    let has_arg = callsite.pos_num == 1;
-    if has_arg && arg_class != Some(CachedClass::INTEGER) {
-        return false;
-    }
-    let CallSiteInfo {
-        dst, args, recv, ..
-    } = *callsite;
-    state.load(ir, recv, GP::Rdi);
-    let deopt = ir.new_deopt(state);
-    ir.guard_frozen(deopt);
-    if has_arg {
-        state.load_fixnum(ir, args, GP::Rsi);
-    }
-    // As for `<<`: no exit resumes here, and `ary_rotate_` reaches no
-    // safepoint.
-    if has_arg {
-        state.drop_consumed_gp(&[recv, args], dst);
-    } else {
-        state.drop_consumed_gp(&[recv], dst);
-    }
-    let using_fpr = state.get_using_fpr(ir);
-    ir.fpr_save(using_fpr);
-    ir.inline_keeping_ivar_base(move |r#gen, _, _, _| {
-        r#gen.emit_array_rotate_(ary_rotate_ as *const () as u64, has_arg)
-    });
     ir.fpr_restore(using_fpr);
     state.def_reg2acc_class(ir, GP::Rax, dst, recv_class.id());
     true
