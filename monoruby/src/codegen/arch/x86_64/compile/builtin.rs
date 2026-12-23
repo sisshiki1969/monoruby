@@ -293,8 +293,8 @@ impl Codegen {
     /// - rax: the receiver (`<<` returns self) / the helper's result
     ///
     /// ### destroy
-    /// - rax, rcx, rdx, r8-r11 (+ caller-saved on the fallback call; the
-    ///   GP pool was flushed by the generator's `get_using_fpr`)
+    /// - rax, rcx, rdx, r8-r11, xmm0 (+ caller-saved on the fallback and
+    ///   `memcpy` calls; the GP pool was flushed by the generator's `get_using_fpr`)
     pub(crate) fn emit_string_shl(&mut self, f: u64, detach: u64, hint: StringShlHint) {
         let fallback = self.jit.label();
         let exit = self.jit.label();
@@ -369,13 +369,17 @@ impl Codegen {
         }
         let retry = self.jit.label();
         let detach_path = self.jit.label();
+        let copy_long = self.jit.label();
+        let copy_done = self.jit.label();
         if hint != StringShlHint::Fixnum {
             let enc_mixed = self.jit.label();
             let enc_same = self.jit.label();
             let recv_ready = self.jit.label();
             let arg_ready = self.jit.label();
             let copy_loop = self.jit.label();
-            let copy_done = self.jit.label();
+            let copy_8 = self.jit.label();
+            let copy_16 = self.jit.label();
+            let copy_tail = self.jit.label();
             let set_valid = self.jit.label();
             let set_unknown = self.jit.label();
             self.jit.bind_label(str_entry);
@@ -481,7 +485,37 @@ impl Codegen {
                 // `s << s` the ranges cannot overlap: the source is
                 // [0, len) and the destination [len, 2*len).
                 addq r8, rcx;
+                // Under 8 bytes: one at a time. 8..=15: two 8-byte moves
+                // that overlap in the middle. 16..=STRING_SHL_INLINE_COPY_MAX: 16 at a
+                // time, the last block overlapping the one before it. Every
+                // access stays inside [0, len) of the piece. Longer: memcpy.
                 xorq rcx, rcx;
+                cmpq r10, 8;
+                jlt  copy_loop;
+                cmpq r10, 16;
+                jlt  copy_8;
+                cmpq r10, (STRING_SHL_INLINE_COPY_MAX);
+                jgt  copy_long;
+                // rdx = offset of the last 16-byte block
+                movq rdx, r10;
+                subq rdx, 16;
+            copy_16:
+                cmpq rcx, rdx;
+                jge  copy_tail;
+                vmovups xmm0, [r11 + rcx];
+                vmovups [r8 + rcx], xmm0;
+                addq rcx, 16;
+                jmp  copy_16;
+            copy_tail:
+                vmovups xmm0, [r11 + rdx];
+                vmovups [r8 + rdx], xmm0;
+                jmp  copy_done;
+            copy_8:
+                movq rdx, [r11];
+                movq rcx, [r11 + r10 * 1 - 8];
+                movq [r8], rdx;
+                movq [r8 + r10 * 1 - 8], rcx;
+                jmp  copy_done;
             copy_loop:
                 cmpq rcx, r10;
                 jge  copy_done;
@@ -534,6 +568,24 @@ impl Codegen {
                 popq rsi;
                 popq rdi;
                 jmp  retry;
+            copy_long:
+                // memcpy(recv_data + recv_len, arg_data, arg_len). Kept
+                // across the call: recv, arg, the new length (rax) and the
+                // length-slot address (r9).
+                pushq rdi;
+                pushq rsi;
+                pushq r9;
+                pushq rax;
+                movq rdi, r8;
+                movq rsi, r11;
+                movq rdx, r10;
+                movq rax, (libc::memcpy as *const () as u64);
+                call rax;
+                popq rax;
+                popq r9;
+                popq rsi;
+                popq rdi;
+                jmp  copy_done;
             }
         }
         monoasm! { &mut self.jit,

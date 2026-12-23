@@ -4174,6 +4174,7 @@
 8d6682fb19a48479ea8e34afb6ec8be4	["{\\n  \\"a\\":[    1,    2]\\n}", "\\t", " "]	require "json"\n  t = ->(&b) { begin; b.call; rescue Exception => e; [e.class,
 8d79a95a9c94d782628a4f1a36105103	[1, [2], 3]	class MyNum; def to_int; 1; end; end\nn = MyNum.new\n[[1,[2]],3].flatten(n)
 8d79bdb7bb04a35de428175015469668	[[1, 2, 3], "hello", {a: 1}, true, true, true]	__a = [];__a << ([1,2,3].clone);__a << ("hello".clone);__a << ({a: 1}.clone);__a
+8d7cf95e4b8d4df9a0689fb3ce0858e5	[[1, true, 2], [5, true, 10], [8, true, 16], [13, true, 26], [16, true, 32], [30, true, 60], [33, true, 66], [64, true, 128], [65, true, 130], [200, true, 400]]	def dbl1(s)\n          s << s\n        end\n        [1, 5, 8, 13, 16, 30, 
 8d830e1b0b9fd01963265a605718108d	[false, false, TypeError, TypeError, "a/b/c", [ArgumentError, "string contains null byte"], "/", ".", "."]	(a=File.directory?(STDIN); o=Object.new; def o.to_io; STDIN; end; b=File.directo
 8d916d9065ba26090b617a40420b4122	373301	SweepS = Struct.new(:a, :b)\n            SweepL = Struct.new(:a, :b,
 8d9530b39ee52f718426ea8687708e0f	"data"	path = "/tmp/monoruby_test_filewrite_kw_#{Process.pid}_#{rand(10000
@@ -5744,6 +5745,7 @@ c0fa4dd933e73be538acef4681119d8c	[[nil, true], [nil, true], [nil, true], [nil, t
 c0fc5c9d36ed7b1d3ff8613fea6eecd0	[[[28, 2], [28, 3], [28, 4], 33, [28, 6]], [[29, 2], [29, 3], [29, 4], 34, [29, 6]]]	def f1(a, b)\n          x, y, = a, b\n        end\n        def f2(a, b)\n  
 c0fd3826d738dd0e25254698c7fc028d	true	require "monitor"; Monitor.instance_methods(false).include?(:try_enter)
 c1015afc775f0c3ca2b3f55dbd8bf17f	[["false", "r_eq", "r_ieq"], ["true", "r_ne"], ["false", "true"], ["true", "false"]]	class FooBlk1973; end\n        class BarBlk1973; end\n        module RBlk
+c10930599753f638d0f6bcf9d2dec289	[[92.375, 5.0, -1342041.1646301886, 90], [92.375, 5.0, -1342041.1646301886, 360], [92.375, 5.0, -1342041.1646301886, 1200], [92.375, 5.0, -1342041.1646301886, 3000]]	def app(s, piece, n)\n          a = 0.5\n          b = 1.25\n          c =
 c1115c20142acf811917f45366cfe9fe	[:intercepted, true]	module PcMiss\n              X = 1\n              private_constant :X
 c1400ecaa753cb02fd775414dfb367fa	[[TCPSocket, TCPSocket, true, true, true], "ab\\n", [IOError, "recv for buffered IO"], "cd", :wait_readable, "xyz", "xyz", [true, false, false], "", IOError, [false, IOError], [true, [IOError, "closed stream"]]]	require "socket"\n        res = []\n        srv = TCPServer.new("127.0.0.
 c156933e6602c868faaa2ed9b64aa3db	"4.0nil"	def f\n          if $a\n            a = 1.0\n            b = 1.0\n         
@@ -7385,6 +7387,7 @@ f6cef84e94a43a487f077dc59578c5a8	[:blk, :none]	class FwdC\n          attr_reader
 f6d5b89b275d33f1f12c12094375b18a	[400, 320, "UTF-8", false, true, "séé"]	def app_mb(s, n)\n          i = 0\n          while i < n\n            s <<
 f6ec98ec9fcc9661c49542bfeedfe7eb	["#<Method: Object(Kernel)#to_s()>", "#<Method: Object(Kernel)#to_s()>", "#<Method: #<Object:0x>.foo() LOC>", "#<Method: Math.sqrt(_)>", "#<Method: Process.pid()>", "#<UnboundMethod: Integer#+(_)>", "#<Method: MiB(MiA)#foo() LOC>", "#<UnboundMethod: MiA#foo() LOC>", "#<Method: MiC(MiM)#mm() LOC>", "#<Method: Object(MiM)#mm() LOC>"]	t = ->(&b) {\n    begin\n      b.call.inspect.gsub(/0x\\h+/, "0x").gsub(/ [^ ]*:
 f718786fc35226bf1b8c5f1953d2ce52	[[10, 40, 90], [[10, 0], [20, 1], [30, 2]], [10, 21, 32], [10, 21, 32]]	a = [10, 20, 30]\n            [a.map.with_index(1) { |v, i| v * i },
+f71878a15e205896d86707e28a8a7f7d	[]	def app(s, piece)\n          s << piece\n        end\n        src = (0...1
 f71e151724102a7e195f6bc2a3c7f037	[[[48, 49], [51, 50], [48, 49], [50, 51]], [9223372036854775784, 9223372036854775783, 106068778423829921516, -4611686018427387880, 4611686018427387903], [9223372036854775808, 10633823966279326980924613473029062656, 4611686018427387903]]	def firsts(a, b) = [(a..b).first(2), (a..b).max(2), (a...b).min(2), (a.
 f736ab01b7f73c593f6fc9713eeae554	["boom", false, "boom"]	require "tmpdir"\n        # Use a per-process unique path so parallel te
 f737663b432448f456c427af4fb221bd	["[\\"MR\\\\xFFK\\"]", "[\\"MR\\\\xFFK\\"]", "[\\"\\\\xFF\\"]", "ArgumentError: invalid byte sequence in UTF-8", "[]", "[:abc, \\"abd\\"]", "1", "[\\"é\\"]", "Encoding::CompatibilityError: incompatible encoding regexp match (US-ASCII regexp with UTF-16LE string)"]	def t\n    yield.inspect\n  rescue Exception => e\n    "#{e.class}: #{e

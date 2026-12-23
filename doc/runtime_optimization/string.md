@@ -539,12 +539,19 @@ C 拡張の `rb_str_modify` はレシーバの `cr` を捨てるので、StringI
 **2 回目の追記から**インラインになる。**共有レシーバは out-of-line の
 `str_detach_for_append` + 再試行**で fallback ではない（「共有は `dup` ごとの出来事で、
 高速経路を永久に離れる理由ではない」）。**引数**は共有でも overlay 経由で
-正しく読める。両側の inline / heap 選択、容量検査、1 バイトずつのコピーループ
+正しく読める。両側の inline / heap 選択、容量検査、コピー
 （`s << s` は重ならない: 元 `[0,len)`、先 `[len,2len)`）、生きているスロット
 （inline なら `capa`、あふれなら `heap_len`）への長さ書き戻し。
 **cr の畳み込みはレジスタ内で** `RStringInner::extend` と同じ: `sub 1` で
 SevenBit→0、Valid→1、Unknown はラップ、Broken→2 とし、`ja` 1 つで「整形
 でない」を捕まえ、2 つの `or` で SevenBit か Valid を決める。
+
+**コピーは断片の長さで方法を選ぶ**: 8 バイト未満は 1 バイトずつ、8〜15 は
+中央で重なる 8 バイト転送 2 回、16〜64 は 16 バイトずつ（x86-64 は
+`vmovups`、aarch64 は `ldp` / `stp`）で最後のブロックを直前と重ねて端数を
+埋める。どのアクセスも断片の `[0,len)` を出ない。
+`STRING_SHL_INLINE_COPY_MAX`（64）を超えたら `memcpy` を呼ぶ。以前は長さに
+よらず 1 バイトずつで、100 バイト以上の追記は `concat` より遅かった。
 
 fallback は生成コードの中で `string_shl(vm, globals, recv, arg)` を
 **deopt 無しで**末尾呼び出しし、builtin の完全な意味論を運ぶ。
