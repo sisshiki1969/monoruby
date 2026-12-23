@@ -3008,12 +3008,34 @@ mod new_api_tests {
         );
     }
 
+    /// The parent has to enforce the deadline: the child may be stuck
+    /// starting a thread while still holding its GVL (#2918).
+    fn run_fork_test(code: &str) {
+        run_test_no_result_check(&format!(
+            r#"
+            def check_child(pid)
+              deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+              until (st = Process.wait2(pid, Process::WNOHANG))
+                if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+                  Process.kill(:KILL, pid)
+                  Process.wait(pid)
+                  raise "forked child timed out"
+                end
+                sleep 0.001
+              end
+              raise "child failed: #{{st[1]}}" unless st[1].exitstatus == 0
+            end
+            {code}
+            "#
+        ));
+    }
+
     /// A fork from a thread other than main: the forking thread is the
     /// child's only thread and its main (its own GVL handle, not the
     /// `Vm`'s main one, is the survivor's).
     #[test]
     fn fork_from_a_non_main_thread() {
-        run_test_once(
+        run_fork_test(
             r#"
             Thread.new do
               pid = fork do
@@ -3021,10 +3043,52 @@ mod new_api_tests {
                 fine &&= Thread.new { 3 }.value == 3
                 exit!(fine ? 0 : 1)
               end
-              Process.wait2(pid)[1].exitstatus
+              check_child(pid)
             end.value
             "#,
         );
+    }
+
+    /// #2918: fork while another thread continually enters and leaves
+    /// std's stack-overflow thread table. The child needs both a worker
+    /// and a timer: the busy loop never hands over the GVL voluntarily.
+    #[test]
+    fn fork_while_std_threads_start_and_exit() {
+        // Spawn hooks cannot be removed, so confine this one to a fresh
+        // thread. Fail deterministically on a std spawn in its child,
+        // even if the fork happened to miss the table's locked window.
+        let test = std::thread::spawn(|| {
+            let parent = std::process::id();
+            std::thread::add_spawn_hook(move |_| {
+                if std::process::id() != parent {
+                    // SAFETY: end only the forked child, before the spawn.
+                    unsafe { libc::_exit(77) };
+                }
+                || {}
+            });
+            run_fork_test(
+                r#"
+                preempt = !ENV["MONORUBY_NO_PREEMPT"]
+                8.times do
+                  pid = fork do
+                    done = false
+                    t = Thread.new { done = true; 3 }
+                    if preempt
+                      nil until done
+                    end
+                    exit!(t.value == 3 ? 0 : 1)
+                  end
+                  check_child(pid)
+                end
+                "#,
+            );
+        });
+        while !test.is_finished() {
+            std::thread::spawn(|| {}).join().unwrap();
+            // Limit the churn during VM startup and on a timeout.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        test.join().unwrap();
     }
 
     /// A fork after other threads have finished: the child must not
@@ -3121,7 +3185,7 @@ mod new_api_tests {
         );
         // The same when the forking thread is not the main one: the
         // child lacks the parent's main thread too.
-        run_test_once(
+        run_fork_test(
             r#"
             Thread.new do
               pid = fork do
@@ -3129,7 +3193,7 @@ mod new_api_tests {
                 GC.start
                 exit!(fine ? 0 : 1)
               end
-              Process.wait2(pid)[1].exitstatus
+              check_child(pid)
             end.value
             "#,
         );

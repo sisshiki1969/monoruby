@@ -390,11 +390,15 @@ mod tests {
         if thread_stack().1 == usize::MAX {
             return;
         }
-        let handle = std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(|| recurse(0).is_err())
-            .unwrap();
-        assert!(handle.join().unwrap());
+        // Use the same pthread entry as Ruby workers, which do not have
+        // std's stack-overflow handler (#2918).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = crate::native_thread::spawn(2 * 1024 * 1024, move || {
+            let _ = tx.send(recurse(0).is_err());
+        })
+        .unwrap();
+        handle.join().unwrap();
+        assert!(rx.recv().unwrap());
     }
 
     /// How deep a recursion gets until less than *bytes* are left.

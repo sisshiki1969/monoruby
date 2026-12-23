@@ -3,6 +3,7 @@
 #![feature(iter_next_chunk)]
 #![feature(step_trait)]
 #![feature(coverage_attribute)]
+#![cfg_attr(test, feature(thread_spawn_hook))]
 
 /// Wrap a JIT inline-method generator for `BuiltinDef::inline`
 /// (`globals/method.rs`). On x86-64 it boxes the generator. The inline asm of these
@@ -62,6 +63,7 @@ mod id_table;
 mod ivar_ty;
 mod machine_stack;
 mod native_pool;
+mod native_thread;
 pub mod parser;
 mod poll_flag;
 mod preempt;

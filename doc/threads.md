@@ -570,7 +570,7 @@ Ruby `Thread` 1 つにカーネルスレッド 1 つを割り当てる。
 ### 12.2 スレッドの一生(`native::spawn` → `thread_main`)
 
 1. `Thread#initialize` → `scheduler::spawn` → `native::spawn`: GVL に `register`
-   し、`Parker` を作り、`std::thread::Builder`(8 MiB スタック)でカーネルスレッドを
+   し、`Parker` を作り、`native_thread::spawn`(8 MiB スタック)でカーネルスレッドを
    起動。起動側は新スレッドが **GVL の待ち行列に並ぶまで** spin(`Gvl::is_waiting`)
    してから戻る。GVL は起動側が持ったまま(CRuby と同じ、#2345):新スレッドの
    本体は起動側が次にブロックする・`Thread.pass` する・プリエンプトされる時点で
@@ -687,6 +687,14 @@ dead になったカーネルスレッドを `join` してから戻る — イ�
   (`Globals::exit_forked_child`: at_exit → 未捕捉例外の報告 → finalizer →
   ストリーム flush。`exit` の status はそのまま、ハンドラ内の `exit` が優先、
   シグナル例外はそのシグナルで死ぬ)。
+- Ruby スレッド、プリエンプションタイマ、macOS 等のシグナル配送補助スレッドは
+  `native_thread::spawn` から `pthread_create` で直接起動する(#2918)。
+  Rust の `std::thread` は起動・終了時にスタックオーバーフロー診断用の表をロックする。
+  別のスレッドがそのロックを持ったまま fork すると、子で新しいスレッドが
+  GVL の待ち行列に並ぶ前に止まる。これは GVL を解放した後の終了処理でも起きる。
+  pthread のガードページと VM のスタック残量チェックは引き続き有効。
+  親から継承したスレッドとタイマのハンドルは子で `join` も `detach` もせずに
+  `forget` する。スレッド記述子がすでに解放されていることがあるため(#2423)。
 - プロセス終了の順序は CRuby と同じ: `at_exit` ハンドラ →
   `terminate_all`(残りスレッドを kill し ensure を走らせ、カーネルスレッドを
   join)→ `ObjectSpace` の finalizer(`Executor::run_at_exit_handlers` /
