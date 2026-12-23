@@ -59,9 +59,13 @@ module FFI
   TYPE_SIZE_T     = TYPE_ULONG
   TYPE_SSIZE_T    = TYPE_LONG
 
-  # Picked an unused positive value for TYPE_BOOL — CRuby's Fiddle 1.1
-  # doesn't expose one, but FFI's `:bool` argument routes through Fiddle.
-  TYPE_BOOL       =  9
+  # C's bool, one byte. A call takes and answers true / false for it;
+  # `___read` / `___write` deal in the byte.
+  TYPE_BOOL       = 11
+
+  # Added to the code of an integer wider than a byte, `___read` /
+  # `___write` have its bytes in the order that is not the machine's.
+  TYPE_SWAPPED    = 0x100
 
   # SIZEOF_* for x86-64 Linux. ffi_c.so does not actually export these
   # (they are a Fiddle convention), but monoruby has always defined them
@@ -74,7 +78,7 @@ module FFI
   SIZEOF_LONG_LONG = 8
   SIZEOF_FLOAT     = 4
   SIZEOF_DOUBLE    = 8
-  SIZEOF_BOOL      = 4
+  SIZEOF_BOOL      = 1
   SIZEOF_INTPTR_T  = 8
   SIZEOF_UINTPTR_T = 8
   SIZEOF_PTRDIFF_T = 8
@@ -119,17 +123,21 @@ module FFI
     class Builtin < Type
       # type_code: integer constant used when calling Fiddle.___call
       attr_reader :type_code
+      # Whether this is a C number: what `NUM2INT`, `NUM2DBL` and their like
+      # convert, which `___invoke` / `___call` / `___write` do themselves.
+      attr_reader :__number
 
       def initialize(name, size, alignment, type_code)
         super(name, size, alignment)
         @type_code = type_code
+        @__number = type_code != TYPE_VOIDP && type_code != TYPE_VOID && type_code != TYPE_BOOL
       end
     end
 
     # ---------- built-in type constants ------------------------------------
 
     VOID     = Builtin.new('void',      0, 1,  TYPE_VOID)
-    BOOL     = Builtin.new('bool',      4, 4,  TYPE_BOOL)
+    BOOL     = Builtin.new('bool',      1, 1,  TYPE_BOOL)
 
     INT8     = Builtin.new('int8',      1, 1,  TYPE_CHAR)
     UINT8    = Builtin.new('uint8',     1, 1,  TYPE_UCHAR)
@@ -305,6 +313,12 @@ module FFI
       @address == 0
     end
 
+    # Whether integers are in the byte order that is not the machine's
+    # (`Pointer#order`).
+    def __swapped?
+      false
+    end
+
     # ---- typed readers ----
 
     def get_int8(offset);    Fiddle.___read(@address + offset, TYPE_CHAR);       end
@@ -367,7 +381,8 @@ module FFI
     alias put_uchar  put_uint8
 
     def put_pointer(offset, ptr)
-      Fiddle.___write(@address + offset, TYPE_VOIDP, ptr.to_i)
+      Fiddle.___write(@address + offset, TYPE_VOIDP, FFI.__pointer_value(ptr))
+      self
     end
 
     def put_bytes(offset, str, start = 0, length = str.bytesize - start)
@@ -418,26 +433,32 @@ module FFI
 
     def put_array_of_int32(offset, ary)
       ary.each_with_index { |v, i| put_int32(offset + i * 4, v) }
+      self
     end
 
     def put_array_of_uint32(offset, ary)
       ary.each_with_index { |v, i| put_uint32(offset + i * 4, v) }
+      self
     end
 
     def put_array_of_int64(offset, ary)
       ary.each_with_index { |v, i| put_int64(offset + i * 8, v) }
+      self
     end
 
     def put_array_of_uint64(offset, ary)
       ary.each_with_index { |v, i| put_uint64(offset + i * 8, v) }
+      self
     end
 
     def put_array_of_float64(offset, ary)
       ary.each_with_index { |v, i| put_float64(offset + i * 8, v) }
+      self
     end
 
     def put_array_of_pointer(offset, ary)
       ary.each_with_index { |v, i| put_pointer(offset + i * 8, v) }
+      self
     end
 
     # read_array_of_* (no-offset convenience wrappers)
@@ -543,18 +564,27 @@ module FFI
     # The generic accessors: `get(:int, 0)` is `get_int(0)`, for a type
     # (a name or an FFI::Type) that has accessors of its own.
     def get(type, offset)
-      __send__(:"get_#{__accessor_name(type)}", offset)
+      name = __accessor_name(type)
+      # ffi_c.so has no `get_bool`; only this method reads one.
+      return get_uint8(offset) != 0 if name == 'bool'
+      __send__(:"get_#{name}", offset)
     end
 
     def put(type, offset, value)
-      __send__(:"put_#{__accessor_name(type)}", offset, value)
+      name = __accessor_name(type)
+      if name == 'bool'
+        put_uint8(offset, value ? 1 : 0)
+      else
+        __send__(:"put_#{name}", offset, value)
+      end
       nil
     end
 
     def __accessor_name(type)
       found = type.is_a?(FFI::Type) ? type : FFI.find_type(type)
       found = found.native_type if found.is_a?(FFI::Type::Mapped)
-      unless found.is_a?(FFI::Type::Builtin) && respond_to?(:"get_#{found.name}")
+      unless found.is_a?(FFI::Type::Builtin) &&
+             (found.name == 'bool' || respond_to?(:"get_#{found.name}"))
         raise ArgumentError, "unsupported type '#{type.inspect}'"
       end
       found.name
@@ -665,17 +695,29 @@ module FFI
       false
     end
 
-    # The byte order the accessors read and write in. Only the native one
-    # is implemented, so asking for it answers the Pointer itself.
-    def order(order = nil)
-      native = [1].pack("S") == [1].pack("v") ? :little : :big
-      return native if order.nil?
-      order = native if order == :native
-      order = :big if order == :network
-      unless order == native
-        raise NotImplementedError, "FFI::Pointer#order(#{order.inspect}): only the native byte order is supported"
+    # The byte order the accessors have integers in, or with an argument
+    # (:big, :little or :network) a Pointer to the same memory with the
+    # order asked for: this one when it has it already. ffi_c.so ignores
+    # an argument that is no Symbol.
+    def order(*args)
+      return __swapped? ? OTHER_ORDER : NATIVE_ORDER if args.empty?
+      if args.size > 1
+        raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)"
       end
-      self
+      order = args[0]
+      return self unless order.is_a?(Symbol)
+      order = :big if order == :network
+      unless order == :big || order == :little
+        raise ArgumentError, "unknown byte order"
+      end
+      return self if order == self.order
+      __with_order(!__swapped?)
+    end
+
+    # The same memory, kept alive by the new Pointer, in the native byte
+    # order or the other one.
+    def __with_order(swapped)
+      (swapped ? SwappedPointer : Pointer).new(@address).__view!(self, @size)
     end
 
     def free
@@ -689,6 +731,71 @@ module FFI
   end
 
   Pointer::NULL = Pointer.new(0)
+
+  NATIVE_ORDER = [1].pack("S") == [1].pack("v") ? :little : :big
+  OTHER_ORDER  = NATIVE_ORDER == :little ? :big : :little
+  private_constant :NATIVE_ORDER, :OTHER_ORDER
+
+  # The accessors of a memory object in the byte order that is not the
+  # machine's. As in ffi_c.so only the integers are swapped, not the
+  # floating-point numbers and the pointers.
+  module SwappedAccess
+    { int16: TYPE_SHORT, uint16: TYPE_USHORT, int32: TYPE_INT, uint32: TYPE_UINT,
+      int64: TYPE_LONG_LONG, uint64: TYPE_ULONG_LONG,
+      long: TYPE_LONG, ulong: TYPE_ULONG }.each do |t, code|
+      class_eval <<-code, __FILE__, __LINE__ + 1
+        def get_#{t}(offset);    Fiddle.___read(@address + offset, #{code + TYPE_SWAPPED});     end
+        def put_#{t}(offset, v); Fiddle.___write(@address + offset, #{code + TYPE_SWAPPED}, v); self; end
+      code
+    end
+    { short: :int16, ushort: :uint16, int: :int32, uint: :uint32,
+      long_long: :int64, ulong_long: :uint64 }.each do |name, t|
+      alias_method :"get_#{name}", :"get_#{t}"
+      alias_method :"put_#{name}", :"put_#{t}"
+    end
+
+    def __swapped?
+      true
+    end
+
+    # Memory reached from this one keeps its byte order.
+    def +(offset)
+      super.__with_order(true)
+    end
+
+    def slice(offset, length)
+      super.__with_order(true)
+    end
+  end
+  private_constant :SwappedAccess
+
+  # What `Pointer#order` answers for the other byte order. A class of its
+  # own costs the native accessors nothing; ffi_c.so keeps a flag in the
+  # object, so to a program this is an FFI::Pointer.
+  class SwappedPointer < Pointer
+    include SwappedAccess
+
+    def class
+      FFI::Pointer
+    end
+  end
+  private_constant :SwappedPointer
+
+  # The address `value` stands for where a pointer is stored: ffi_c.so's
+  # `get_pointer_value`.
+  def self.__pointer_value(value)
+    if value.is_a?(Pointer)
+      value.address
+    elsif value.nil?
+      0
+    elsif value.is_a?(Integer)
+      value
+    elsif value.respond_to?(:to_ptr)
+      __pointer_value(value.to_ptr)
+    else
+      raise ArgumentError, "value is not a pointer"
+    end
+  end
 
   # =========================================================================
   # FFI::MemoryPointer < Pointer  – auto-allocated heap memory
@@ -722,7 +829,7 @@ module FFI
         # Via the $__ffi_gc_buffer global — see FFI::Struct.new for why a
         # method shared by several receiver classes (FFI::Buffer
         # subclasses this) must not load a constant on its hot path.
-        @_backing = $__ffi_gc_buffer.new(total)
+        @_backing = $__ffi_gc_buffer.__alloc(total)
         addr = @_backing.__address || 0
         raise NoMemoryError, "FFI::MemoryPointer malloc(#{total}) failed" if addr == 0
       else
@@ -790,7 +897,26 @@ module FFI
     end
 
     alias length size
+
+    def __with_order(swapped)
+      return super unless swapped
+      SwappedBuffer.allocate.__over!(@address).__view!(self, @size)
+    end
   end
+
+  class SwappedBuffer < Buffer
+    include SwappedAccess
+
+    def class
+      FFI::Buffer
+    end
+
+    def __over!(address)
+      @address = address
+      self
+    end
+  end
+  private_constant :SwappedBuffer
 
   # =========================================================================
   # FFI::DynamicLibrary – dlopen wrapper
@@ -1054,9 +1180,6 @@ module FFI
         call
       elsif @return_type.equal?(FFI::Type::POINTER)
         "FFI::Pointer.new(#{call})"
-      elsif @return_type.equal?(FFI::Type::BOOL)
-        # A C bool is one byte; the bits above it are not the callee's.
-        "(#{call} & 0xff) != 0"
       else
         call
       end
@@ -1073,12 +1196,15 @@ module FFI
       if type.is_a?(FFI::Type::Mapped)
         slow
       elsif type.equal?(FFI::Type::STRING)
-        # `convert_arg` tests nil before it tests the STRING type, so nil
-        # becomes NULL rather than the string "".
-        "(#{p}.nil? ? 0 : #{p}.is_a?(String) ? #{p} : #{p}.to_s)"
+        "(#{p}.is_a?(String) ? #{p} : #{p}.nil? ? 0 : #{slow})"
       elsif type.equal?(FFI::Type::POINTER)
         # No Numeric shortcut: an Integer is no pointer (`convert_arg`).
         "(#{p}.is_a?(FFI::Pointer) ? #{p}.address : #{p}.nil? ? 0 : #{slow})"
+      elsif type.equal?(FFI::Type::BOOL)
+        "(true.equal?(#{p}) || false.equal?(#{p}) ? #{p} : #{slow})"
+      elsif FFI.__number_type?(type)
+        # Converted, or refused, by the call itself.
+        p
       else
         "(#{p}.is_a?(Numeric) ? #{p} : #{p}.nil? ? 0 : " \
           "#{p}.is_a?(FFI::Pointer) ? #{p}.address : #{slow})"
@@ -1087,9 +1213,9 @@ module FFI
 
     def convert_arg(type, arg)
       if type.is_a?(FFI::Type::Mapped)
-        arg = type.to_native(arg, nil)
-        return arg.is_a?(FFI::Pointer) ? arg.address : arg
+        return convert_arg(type.native_type, type.to_native(arg, nil))
       end
+      return arg if FFI.__number_type?(type)
       # A callback parameter takes a C function pointer: an FFI::Pointer, an
       # FFI::Function, nil, or a proc, which becomes a closure cached on the
       # proc for as long as the proc lives (ffi_c.so's callback_param).
@@ -1097,12 +1223,18 @@ module FFI
         return FFI.__callback_for(type, arg).address
       end
       if type.equal?(FFI::Type::BOOL)
-        arg ? 1 : 0
+        unless true.equal?(arg) || false.equal?(arg)
+          raise TypeError, "wrong argument type  (expected a boolean parameter)"
+        end
+        arg
       elsif arg.nil?
         0  # NULL pointer
       elsif type.equal?(FFI::Type::STRING)
         # Pass Ruby String as raw char* pointer
-        arg.is_a?(String) ? arg : arg.to_s
+        unless arg.is_a?(String) || arg.respond_to?(:to_str)
+          raise TypeError, "no implicit conversion of #{FFI.__type_word(arg)} into String"
+        end
+        arg.is_a?(String) ? arg : arg.to_str
       elsif arg.is_a?(FFI::Pointer)
         arg.address
       elsif arg.respond_to?(:to_ptr)
@@ -1125,8 +1257,6 @@ module FFI
         Fiddle.___read_string(result)
       elsif type.equal?(FFI::Type::POINTER)
         FFI::Pointer.new(result.to_i)
-      elsif type.equal?(FFI::Type::BOOL)
-        (result & 0xff) != 0
       else
         result
       end
@@ -1275,12 +1405,22 @@ module FFI
     elsif type.equal?(Type::POINTER)
       Pointer.new(raw)
     elsif type.equal?(Type::BOOL)
-      raw != 0
+      # The byte out of memory, true / false for an argument.
+      raw && raw != 0
     elsif type.is_a?(FunctionType)
       Function.new(type.return_type, type.param_types, Pointer.new(raw))
     else
       raw
     end
+  end
+
+  def self.__number_type?(type)
+    type.is_a?(Type::Builtin) && type.__number
+  end
+
+  # How CRuby names an object in "no implicit conversion of … into …".
+  def self.__type_word(obj)
+    true.equal?(obj) || false.equal?(obj) ? obj.to_s : obj.class.to_s
   end
 
   def self.__callback_ret(type, val)
@@ -1289,7 +1429,8 @@ module FFI
     elsif type.is_a?(Type::Mapped)
       __callback_ret(type.native_type, type.to_native(val, nil))
     elsif type.equal?(Type::BOOL)
-      val ? 1 : 0
+      # ffi_c.so's invoke_callback compares with Qtrue.
+      true.equal?(val)
     elsif type.equal?(Type::POINTER) || type.equal?(Type::STRING) || type.is_a?(FunctionType)
       if val.is_a?(Pointer)
         val.address
@@ -1301,13 +1442,27 @@ module FFI
         0
       end
     else
-      val
+      # nil is 0 for a number, as for a pointer.
+      val.nil? ? 0 : val
     end
   end
 
   # =========================================================================
   # FFI::Struct / FFI::Union – basic struct layout support
   # =========================================================================
+
+  # The type code that reads or writes a value of `code` in the other byte
+  # order: its own for what has none (a byte) or keeps it (a float, a
+  # pointer).
+  def self.__swapped_code(code)
+    case code
+    when TYPE_SHORT, TYPE_USHORT, TYPE_INT, TYPE_UINT, TYPE_LONG, TYPE_ULONG,
+         TYPE_LONG_LONG, TYPE_ULONG_LONG
+      code + TYPE_SWAPPED
+    else
+      code
+    end
+  end
 
   # Reading and writing one C value in memory, for the three things that
   # do it: a struct (`Struct#[]`), a field of a layout (`Field#get`) and an
@@ -1318,7 +1473,8 @@ module FFI
 
     # The value of type `type` at `addr`, a struct field or an element of an
     # inline array, as ffi_c.so reads it. `memory` is what owns the bytes: a
-    # nested struct is a view into them and keeps it alive.
+    # nested struct is a view into them and keeps it alive, and integers are
+    # in its byte order.
     def __field_get(type, addr, memory)
       if type.is_a?(FFI::Type::Struct)
         # Borrowed, not owned: the parent owns the lifetime.
@@ -1327,17 +1483,20 @@ module FFI
         sub.size     = type.size
         sub.owned    = false
         sub._backing = memory
+        sub.__swapped = true if memory.__swapped?
         sub
       else
         # A `:string` field reads as a String (nil for NULL), a pointer as
         # an FFI::Pointer, a bool as true / false, a mapped type through its
         # `from_native`.
         native = type.is_a?(FFI::Type::Mapped) ? type.native_type : type
-        FFI.__from_native(type, Fiddle.___read(addr, native.type_code))
+        code = native.type_code
+        code = FFI.__swapped_code(code) if memory.__swapped?
+        FFI.__from_native(type, Fiddle.___read(addr, code))
       end
     end
 
-    def __field_put(type, addr, value)
+    def __field_put(type, addr, value, memory)
       if type.is_a?(FFI::Type::Struct)
         # Copy the source struct's bytes into the slot. The source must be
         # of the same struct class (or a subclass).
@@ -1354,18 +1513,17 @@ module FFI
           value = value ? 1 : 0
         elsif type.equal?(FFI::Type::STRING)
           raise ArgumentError, "Cannot set :string fields"
-        elsif value.nil? && type.type_code == TYPE_VOIDP
-          value = 0
-        elsif value.is_a?(FFI::Pointer)
-          value = value.address
-        elsif type.is_a?(FFI::FunctionType) && (value.is_a?(Proc) || value.is_a?(Method))
+        elsif type.type_code == TYPE_VOIDP
           # A callable in a callback field: a closure kept on the callable,
           # as for a callback argument.
-          value = FFI.__callback_for(type, value).address
-        elsif value.respond_to?(:to_ptr)
-          value = value.to_ptr.address
+          if type.is_a?(FFI::FunctionType) && (value.is_a?(Proc) || value.is_a?(Method))
+            value = FFI.__callback_for(type, value)
+          end
+          value = FFI.__pointer_value(value)
         end
-        Fiddle.___write(addr, type.type_code, value)
+        code = type.type_code
+        code = FFI.__swapped_code(code) if memory.__swapped?
+        Fiddle.___write(addr, code, value)
       end
     end
   end
@@ -1403,7 +1561,7 @@ module FFI
       end
 
       def put(ptr, value)
-        __field_put(@type, ptr.address + @offset, value)
+        __field_put(@type, ptr.address + @offset, value, ptr)
         self
       end
     end
@@ -1423,7 +1581,7 @@ module FFI
       end
 
       def put(ptr, value)
-        __field_put(@type, ptr.address + @offset, value)
+        __field_put(@type, ptr.address + @offset, value, ptr)
         self
       end
     end
@@ -1525,6 +1683,12 @@ module FFI
     # The Pointer `#pointer` answers: the one the struct was made over, or
     # one made on first use.
     attr_writer :__pointer
+    # Whether the integers are in the other byte order (`#order`).
+    attr_writer :__swapped
+
+    def __swapped?
+      @__swapped ? true : false
+    end
 
     class << self
       attr_reader :layout
@@ -1591,7 +1755,7 @@ module FFI
           # recompile this method on every call (burning time and
           # accreting JIT code for as long as the program draws). A
           # global-variable read has no such cache to miss.
-          backing = $__ffi_gc_buffer.new(size)
+          backing = $__ffi_gc_buffer.__alloc(size)
           addr = backing.__address || 0
           raise NoMemoryError, "FFI::Struct malloc(#{size}) failed" if addr == 0
           obj._backing = backing
@@ -1605,7 +1769,10 @@ module FFI
           obj.owned   = false
           # The struct is a view of that memory: keep it alive, and
           # answer it from #pointer as ffi_c.so does.
-          obj.__pointer = ptr if ptr.is_a?(FFI::Pointer)
+          if ptr.is_a?(FFI::Pointer)
+            obj.__pointer = ptr
+            obj.__swapped = true if ptr.__swapped?
+          end
         end
         obj
       end
@@ -1626,7 +1793,9 @@ module FFI
       type = field.type
       if type.is_a?(FFI::Type::Builtin)
         # The common case, a C scalar, without the detour.
-        FFI.__from_native(type, Fiddle.___read(@address + field.offset, type.type_code))
+        code = type.type_code
+        code = FFI.__swapped_code(code) if @__swapped
+        FFI.__from_native(type, Fiddle.___read(@address + field.offset, code))
       elsif type.is_a?(FFI::Type::Array)
         FFI.__array_field_get(field, self)
       else
@@ -1638,17 +1807,24 @@ module FFI
       field = (@__layout || self.class.layout)[name]
       raise ArgumentError, "No such field '#{name}'" unless field
       type = field.type
-      if type.is_a?(FFI::Type::Array)
+      if type.is_a?(FFI::Type::Builtin) && type.__number
+        code = type.type_code
+        code = FFI.__swapped_code(code) if @__swapped
+        Fiddle.___write(@address + field.offset, code, value)
+      elsif type.is_a?(FFI::Type::Array)
         FFI.__array_field_put(type, @address + field.offset, value)
       else
-        __field_put(type, @address + field.offset, value)
+        __field_put(type, @address + field.offset, value, self)
       end
     end
 
     # The memory of the struct: the Pointer it was made over, or a view of
     # the memory it allocated, the same object on every call.
     def pointer
-      @__pointer ||= FFI::Pointer.new(@address).__view!(self, @size)
+      @__pointer ||= begin
+        ptr = FFI::Pointer.new(@address).__view!(self, @size)
+        @__swapped ? ptr.__with_order(true) : ptr
+      end
     end
 
     def to_ptr
@@ -1672,9 +1848,8 @@ module FFI
       members.each_with_object({}) { |m, h| h[m] = self[m] }
     end
 
-    # The byte order of the memory (no argument), or this struct over the
-    # same memory read in the byte order asked for. Only the native order
-    # is implemented, as for FFI::Pointer#order.
+    # The byte order of the memory (no argument), or a struct over the same
+    # memory in the byte order asked for, as FFI::Pointer#order.
     def order(*args)
       return pointer.order if args.empty?
       self.class.new(pointer.order(*args))
@@ -1696,10 +1871,12 @@ module FFI
     # A copy has memory of its own, with the same bytes.
     def initialize_copy(other)
       bytes = Fiddle.___read_bytes(other.address, @size)
-      @_backing = $__ffi_gc_buffer.new(@size)
+      @_backing = $__ffi_gc_buffer.__alloc(@size)
       @address = @_backing.__address
       @owned = true
       @__pointer = nil
+      # New memory is in the native order, whatever this was read in.
+      @__swapped = false
       Fiddle.___write_bytes(@address, bytes) if @size > 0
     end
 
@@ -1716,6 +1893,7 @@ module FFI
       @owned = false
       @_backing = nil
       @__pointer = pointer
+      @__swapped = pointer.__swapped?
     end
   end
 
@@ -1756,7 +1934,7 @@ module FFI
           end
           Fiddle.___write_bytes(addr, Fiddle.___read_bytes(value.address, @__esize))
         else
-          __field_put(@__elem, addr, value)
+          __field_put(@__elem, addr, value, @__memory)
         end
         value
       end
@@ -1777,7 +1955,8 @@ module FFI
 
       # The memory of the array, as a Pointer into the struct's.
       def to_ptr
-        FFI::Pointer.new(@__base).__view!(@__memory, @__bytes)
+        ptr = FFI::Pointer.new(@__base).__view!(@__memory, @__bytes)
+        @__memory.__swapped? ? ptr.__with_order(true) : ptr
       end
 
       private

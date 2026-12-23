@@ -1,4 +1,5 @@
 use super::*;
+use crate::value::coerce::CInt;
 use std::{
     fs::File,
     io::{Seek, SeekFrom},
@@ -1790,7 +1791,7 @@ fn umask(
     arg0_: Option<Value>,
 ) -> Result<Value> {
     if let Some(arg0) = arg0_ {
-        let mask = arg0.coerce_to_int_i64(vm, globals)? as u32;
+        let mask = arg0.num2cint(vm, globals, CInt::UInt)? as u32;
         // SAFETY: umask is a POSIX system call that is safe to call.
         let old = unsafe { libc::umask(mask as libc::mode_t) };
         Ok(Value::integer(old as i64))

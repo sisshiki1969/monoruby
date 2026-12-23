@@ -1,6 +1,7 @@
 use num::ToPrimitive;
 
 use super::*;
+use crate::value::coerce::CInt;
 use crate::codegen::signal_table;
 
 use self::clock_gettime::TimeSpec;
@@ -913,7 +914,7 @@ fn obtain_gid(vm: &mut Executor, globals: &mut Globals, v: Value) -> Result<libc
         v.check_string_type(vm, globals)?
     };
     let Some(name) = name else {
-        return Ok(crate::builtins::spawn::num2uint(vm, globals, v)? as libc::gid_t);
+        return Ok(v.num2cint(vm, globals, CInt::UInt)? as libc::gid_t);
     };
     let name = name.as_rstring_inner();
     name.check_c_str()?;
