@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-23032c7c.js";
+            window.path_to_searchindex_js = "../searchindex-77043657.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-2dc4913e.js"></script>
@@ -294,6 +294,58 @@ the authority, and <code>BlockArgProxy</code> / <code>BlockArg</code> always tes
 knows was assigned on the path folds to it. The “no block given” nil folding
 of a forwarded block is kept only for an anonymous <code>&amp;</code> / <code>...</code> (no slot, so
 nothing can be assigned), which is the case it was written for.</p>
+<h2 id="handing-the-block-on"><a class="header" href="#handing-the-block-on">Handing the block on</a></h2>
+<p><code>def each(&amp;b) = @a.each(&amp;b)</code> — a method whose whole job is to pass its
+block to another iterator — is how most containers written in Ruby get
+their <code>each</code>, and every <code>Enumerable</code> method then runs over it.</p>
+<p>The call site <code>@a.each(&amp;b)</code> has no block literal: its block argument is
+the <code>BlockArgProxy</code> right before it. When that proxy reads the method’s
+own parameter — an anonymous <code>&amp;</code>, or a named one that nothing assigns
+(<code>frameless_call::block_param_assigned</code>, the test a frameless method’s
+<code>&amp;block</code> takes) — and the method is a frame of the unit whose block is a
+literal of the unit, the site is as good as that literal written there
+(<code>JitContext::passes_own_block</code>):</p>
+<ul>
+<li>a callee of the core (<code>Array#each</code>, <code>Hash#each</code>, <code>Integer#times</code>, …)
+is specialized for the site like one given a block literal
+(<code>forwarded_block</code> next to <code>block_exempt</code> in <code>compile_method_call</code>,
+with the same refusal at a site that is already on the specialization
+stack), and</li>
+<li>its <code>yield</code> resolves through the site to the literal
+(<code>resolve_given_block</code> hops such a site as it hops a <code>(...)</code> forward),
+so the block is inlined into the callee’s loop.</li>
+</ul>
+<p>Under <code>Enumerable</code> that is two blocks deep: <code>Array#each</code> yields to the
+block <code>__gather_each</code> gathers its values with, whose <code>yield</code> is the
+caller’s block. Both are in the unit, so the gathering block’s <code>|*ys|</code>
+is never built and nothing is called.</p>
+<p>Only a core callee is exempt from the specialization budget. A program’s
+own method behind the forward is specialized when the budget allows it,
+like any call, and then resolves its <code>yield</code> the same way; exempting
+those too compiles every method of a chain of <code>m(&amp;block)</code> into every
+unit that gives the first one a block (hexapdf’s validation hands its
+error block down five methods, and a class method forwards to itself on
+the superclass: a short run spent 411 M instructions more on
+compilation, 2.7 %, against 80 M with the core only).</p>
+<p>The shape is refused, and the site stays the generic call it was, when
+the proxy is not the instruction right before the call, when the site is
+in a block of the method (the frames in between are counted at run
+time), when the method has an exception handler, and when the parameter
+is assigned anywhere in the method or in a block of it. A write the
+compiler cannot see — <code>eval("b = …")</code>, a Binding — captures the frame,
+which leaves compiled code before the next instruction, and the
+interpreter’s <code>BlockArgProxy</code> reads the slot.</p>
+<p>Measured (instructions per element, release, JIT warm, 1,000 elements):
+<code>Enumerable</code> over <code>def each(&amp;b) = @a.each(&amp;b)</code>: <code>any?</code> 800 → 120, <code>map</code>
+827 → 149, <code>count</code> 812 → 130, <code>min</code> 793 → 136, <code>inject</code> 901 → 175,
+plain <code>each</code> 125 → 41 — what the same methods cost over an <code>each</code> that
+yields in a <code>while</code> loop (123 / 151 / 43). <code>def each(&amp;)</code> and
+<code>def each(...)</code> are the same. With a Hash behind the forward <code>any?</code> is
+1,183 → 288. A call that leaves early (<code>first</code>, <code>find</code>, <code>take(1)</code>,
+<code>break</code>) is 2,000-3,500 → 200-700 per call. An Enumerator in between
+(<code>@a.each_entry.any?</code>) is not covered, nor is a second method of the
+program between the two (<code>def each(&amp;b) = @inner.each(&amp;b)</code> with <code>@inner</code>
+such a container itself), unless the budget lets it in.</p>
 
                     </main>
 
