@@ -1827,10 +1827,18 @@ fn eq(
         rhs
     } else {
         // If the other object responds to #to_ary, delegate to other == self.
-        let respond_to = IdentId::get_id("respond_to?");
+        // Nearly none does, and for a class that leaves `respond_to?` and
+        // its relatives alone that is known without asking
+        // (`rb_respond_to`'s own shortcut).
+        if globals
+            .store
+            .no_conversion(arg.class(), IdentId::TO_ARY, Globals::class_version())
+        {
+            return Ok(Value::bool(false));
+        }
         let respond = vm.invoke_method_inner(
             globals,
-            respond_to,
+            IdentId::RESPOND_TO_,
             arg,
             &[Value::symbol(IdentId::TO_ARY)],
             None,

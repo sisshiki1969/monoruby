@@ -807,7 +807,7 @@ pub(crate) extern "C" fn yield_arg_is_scalar(globals: &Globals, v: Value) -> usi
 /// auto-splats one (`FuncInfo::single_arg_expand`), for a call that
 /// passes no keyword and a callee that takes none: the elements of an
 /// Array, or the value itself when its class never converts with
-/// `to_ary`. `None` when the value has to be asked (`block_arg_to_ary`,
+/// `to_ary`. `Ok(false)` when the value has to be asked (`block_arg_to_ary`,
 /// which may run Ruby), with nothing bound.
 ///
 /// This is every block-style one-value call but the rare object with a
@@ -820,17 +820,101 @@ fn bind_lone_block_arg(
     callee_lfp: Lfp,
     callee: &FuncInfo,
     src: *const Value,
-) -> Option<Result<()>> {
+) -> Result<bool> {
     // SAFETY: the caller passes a pointer to its one argument.
     let v = unsafe { *src };
     if let Some(ary) = v.try_array_ty() {
         let ary: &[Value] = ary.as_ref();
-        Some(fill_positional_args(callee_lfp, callee, ary.as_ptr(), ary.len(), true))
+        fill_positional_args(callee_lfp, callee, ary.as_ptr(), ary.len(), true)?;
     } else if lone_block_arg_is_scalar(globals, v) {
-        Some(fill_positional_args(callee_lfp, callee, src, 1, true))
+        fill_positional_args(callee_lfp, callee, src, 1, true)?;
     } else {
-        None
+        return Ok(false);
     }
+    Ok(true)
+}
+
+///
+/// Bind the positional arguments of a call site with splats and no
+/// keyword to *callee*, which takes none: the leading values and the
+/// elements of each splatted Array, in order. `Ok(false)`, with nothing bound,
+/// when the general path has to decide: a splat operand that is not an
+/// Array, a last value that is a `ruby2_keywords` Hash, or a lone value a
+/// block may have to ask for `to_ary`.
+///
+/// `yield(*a)` and `f.call(*a)` take their values straight from the
+/// Array's buffer.
+///
+/// Out of line, so that the calls that do not come here keep the
+/// binder's frame as small as it was.
+#[inline(never)]
+fn bind_splat_args(
+    globals: &Globals,
+    callee_lfp: Lfp,
+    callee: &FuncInfo,
+    callsite: &CallSiteInfo,
+    src: *const Value,
+) -> Result<bool> {
+    if callsite.pos_num == 1 {
+        // SAFETY: the call site has one argument slot, the splat operand.
+        let Some(ary) = unsafe { *src }.try_array_ty() else {
+            return Ok(false);
+        };
+        // The Array stays in its caller's slot, and nothing below runs
+        // Ruby or changes it while the slice is read.
+        return bind_spread_args(globals, callee_lfp, callee, &ary);
+    }
+    bind_splat_args_buffered(globals, callee_lfp, callee, callsite, src)
+}
+
+/// [`bind_splat_args`] for a site with other arguments next to the
+/// splat, which are gathered in a buffer first. Out of line: the buffer
+/// is not paid for by `f(*a)`.
+#[inline(never)]
+fn bind_splat_args_buffered(
+    globals: &Globals,
+    callee_lfp: Lfp,
+    callee: &FuncInfo,
+    callsite: &CallSiteInfo,
+    src: *const Value,
+) -> Result<bool> {
+    let splat_pos = callsite.splat_pos();
+    let mut buf: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
+    for i in 0..callsite.pos_num {
+        // SAFETY: `pos_num` argument slots from `src` down.
+        let v = unsafe { *src.sub(i) };
+        if splat_pos.contains(&i) {
+            let Some(ary) = v.try_array_ty() else {
+                return Ok(false);
+            };
+            buf.extend_from_slice(&ary);
+        } else {
+            buf.push(v);
+        }
+    }
+    bind_spread_args(globals, callee_lfp, callee, &buf)
+}
+
+/// Bind *args*, the positional arguments of a call site after its splats
+/// were spread; see [`bind_splat_args`] for the `Ok(false)` cases.
+#[inline]
+fn bind_spread_args(
+    globals: &Globals,
+    callee_lfp: Lfp,
+    callee: &FuncInfo,
+    args: &[Value],
+) -> Result<bool> {
+    if let Some(last) = args.last()
+        && last.try_hash_ty().is_some()
+        && last.as_hashmap_inner().ruby2_keywords_flag()
+    {
+        return Ok(false);
+    }
+    if args.len() == 1 && callee.single_arg_expand() {
+        return bind_lone_block_arg(globals, callee_lfp, callee, args.as_ptr());
+    }
+    fill_positional_args(callee_lfp, callee, args.as_ptr(), args.len(), true)?;
+    Ok(true)
 }
 
 ///
@@ -990,11 +1074,7 @@ fn set_callee_frame_arguments(
     {
         let callsite = &globals.store[callid];
         let callee = &globals.store[callee_fid];
-        if !callsite.has_splat()
-            && !callsite.kw_may_exists()
-            && !callee.forbid_keyword()
-            && !callee.ruby2_keywords()
-        {
+        if !callsite.kw_may_exists() && !callee.forbid_keyword() && !callee.ruby2_keywords() {
             let src = caller_lfp.register_ptr(callsite.args) as *const Value;
             let lone_block_arg = callee.single_arg_expand() && callsite.pos_num == 1;
             if !callee.no_keyword() {
@@ -1002,18 +1082,24 @@ fn set_callee_frame_arguments(
                 // unbound and `**kwrest` is nil, as on the JIT's simple
                 // path (`set_frame_arguments_simple`). `clone` — which
                 // takes `freeze:` and is seldom given it — lands here.
-                if !lone_block_arg {
+                if !callsite.has_splat() && !lone_block_arg {
                     fill_positional_args2(callee_lfp, callee, src, callsite.pos_num)?;
                     return handle_keyword_simple(callee, callee_lfp);
                 }
+            } else if callsite.has_splat() {
+                // `f(*a)`, `yield(x, *a)`: the same binding once the
+                // splats are spread, unless a value has to be asked.
+                if bind_splat_args(globals, callee_lfp, callee, callsite, src)? {
+                    return Ok(());
+                }
             } else if !lone_block_arg {
                 return fill_positional_args2(callee_lfp, callee, src, callsite.pos_num);
-            } else if let Some(res) = bind_lone_block_arg(globals, callee_lfp, callee, src) {
+            } else if bind_lone_block_arg(globals, callee_lfp, callee, src)? {
                 // One value to a block that auto-splats a lone argument: an
                 // Array, or a value of a class that never converts, binds
                 // right here. Only a value that may answer `to_ary` needs
                 // the rest of this function.
-                return res;
+                return Ok(());
             }
         }
     }
@@ -1109,6 +1195,9 @@ fn set_callee_frame_arguments(
     // Done before binding `splat_pos` so its mutable `globals` borrow ends.
     // (The plain shape of this — no keywords, no splat — was bound by
     // `bind_lone_block_arg` above unless the value may answer `to_ary`.)
+    // The decision is made on the positional list as it stands after the
+    // call site's splats are spread (`yield(*[obj])`, `yield(x, *[])`),
+    // as CRuby makes it.
     let coerced = if globals[callee_fid].single_arg_expand()
         && ex.is_none()
         && let Some(v) = lone_positional(globals[callid].splat_pos(), pos_args, src)
@@ -1359,6 +1448,28 @@ fn fill_positional_args(
                 unsafe { *dst.sub(offset + i) = Some(*ptr.sub(range.start + i)) };
             }
         }
+    }
+
+    // A block with required parameters only (`{ |a, b| }`, "simple": no
+    // optional, rest, post, keyword or block parameter): the values that
+    // fit, nil for the parameters left over. A call with no value at all
+    // goes on, for the check of the `Symbol#to_proc` body below.
+    if buf_len != 0 && callee.meta().is_simple() && callee.is_block_style() {
+        let req = callee.req_num();
+        let n = buf_len.min(req);
+        if n == 1 {
+            // One value, whichever way the source runs: the store itself,
+            // not the copy loop's set-up.
+            // SAFETY: `buf_len != 0`, and the block has a parameter.
+            unsafe { *dst = Some(*buf_ptr) };
+        } else {
+            memcpy(dst, 0, buf_ptr, 0..n, upward);
+        }
+        for i in n..req {
+            // SAFETY: the callee frame has a slot for each parameter.
+            unsafe { *dst.sub(i) = Some(Value::nil()) };
+        }
+        return Ok(());
     }
 
     // Exact arity against required parameters only (`def m(a, b)` called
@@ -1957,8 +2068,7 @@ fn invoker_arguments_inner(
         // One value to an auto-splatting block (`Proc#call`, a builtin
         // yielding an element to `{ |a, b| .. }`): bound here unless the
         // value may answer `to_ary`.
-        if let Some(res) = bind_lone_block_arg(globals, callee_lfp, info, args) {
-            res?;
+        if bind_lone_block_arg(globals, callee_lfp, info, args)? {
             return Ok(Value::nil());
         }
     }

@@ -85,6 +85,43 @@ impl<'a> JitContext<'a> {
         }
     }
 
+    /// Is this the `&block` parameter of the frameless method being
+    /// compiled? Nothing assigns it there (`frameless_call::eligible`
+    /// asks that of the body, and a frameless body calls nothing that
+    /// could reach its window), so what the call site passes answers the
+    /// instructions that read the parameter in place: `Some(given)`, a
+    /// literal block or none (`resolve_given_block`).
+    fn frameless_block_param(&self, outer: usize, slot: SlotId) -> Option<bool> {
+        if outer != 0 || !self.in_frameless_frame() {
+            return None;
+        }
+        let iseq = self.iseq();
+        if iseq.outer.is_some()
+            || iseq.block_param_slot() != Some(slot)
+            || frameless_call::block_param_assigned(self.store, self.iseq_id())
+        {
+            return None;
+        }
+        self.resolve_block_given()
+    }
+
+    /// Does the `BlockParamYields` of the same parameter come right before
+    /// *bc_pos* in its basic block, as bytecodegen lays out `blk.call`?
+    /// Then its answer, and the guard it took, stand at *bc_pos* too.
+    fn follows_block_param_yields(&self, bc_pos: BcIndex, outer: usize, slot: SlotId) -> bool {
+        if bc_pos == BcIndex::from(0usize) {
+            return false;
+        }
+        let prev = bc_pos + (-1i64);
+        let iseq = self.iseq();
+        // Not a block's head: only its predecessor in line reaches it.
+        iseq.bb_info.is_bb_head(bc_pos).is_none()
+            && matches!(
+                TraceIr::from_pc(iseq.get_pc(prev), self.store),
+                TraceIr::BlockParamYields(_, o, s) if o == outer && s == slot
+            )
+    }
+
     pub(super) fn traceir_to_asmir(
         &mut self,
         frame: JitStackFrame,
@@ -1027,6 +1064,18 @@ impl<'a> JitContext<'a> {
                 state.unset_side_effect_guard();
             }
             TraceIr::BlockParamTruth(ret, outer, slot) => {
+                // A frameless method's parameter is what its call site
+                // passes.
+                if let Some(given) = self.frameless_block_param(outer, slot) {
+                    let v = if given {
+                        Value::bool(true)
+                    } else {
+                        Value::nil()
+                    };
+                    state.def_C(ret, v);
+                    self.restore_unfrozen(Some(ret));
+                    return Ok(CompileResult::Continue);
+                }
                 state.flush_gp(ir);
                 match self.block_param_slot(state, ir, outer, slot) {
                     BlockParamSlot::Const(v) => state.def_C(ret, v),
@@ -1041,6 +1090,28 @@ impl<'a> JitContext<'a> {
                 self.restore_unfrozen(Some(ret));
             }
             TraceIr::BlockParamYields(ret, outer, slot) => {
+                // A frameless method's parameter is what its call site
+                // passes: with a literal block, `blk.call` is a `yield`
+                // for as long as `Proc#call` is the builtin. The mark is
+                // never taken back, so the exit's recompile finds it set
+                // and compiles the call.
+                if let Some(given) = self.frameless_block_param(outer, slot) {
+                    let yields = given && !self.store.proc_call_redefined;
+                    if yields {
+                        let deopt = match self.recv_miss_recompile_target() {
+                            Some(target) => ir.new_recompile_deopt(
+                                state,
+                                RecompileReason::ProcCallRedefined,
+                                target,
+                            ),
+                            None => ir.new_deopt(state),
+                        };
+                        ir.push(AsmInst::GuardProcCall(deopt));
+                    }
+                    state.def_C(ret, Value::bool(yields));
+                    self.restore_unfrozen(Some(ret));
+                    return Ok(CompileResult::Continue);
+                }
                 state.flush_gp(ir);
                 match self.block_param_slot(state, ir, outer, slot) {
                     // Assigned: `blk.call` calls what was assigned.
@@ -1061,6 +1132,17 @@ impl<'a> JitContext<'a> {
                 self.restore_unfrozen(Some(ret));
             }
             TraceIr::BlockParamRecv(ret, outer, slot) => {
+                // The placeholder of a `blk.call` that yields: this very
+                // answer of the `BlockParamYields` before it, under its
+                // guard.
+                if self.frameless_block_param(outer, slot) == Some(true)
+                    && !self.store.proc_call_redefined
+                    && self.follows_block_param_yields(bc_pos, outer, slot)
+                {
+                    state.def_C(ret, Value::bool(true));
+                    self.restore_unfrozen(Some(ret));
+                    return Ok(CompileResult::Continue);
+                }
                 state.flush_gp(ir);
                 match self.block_param_slot(state, ir, outer, slot) {
                     BlockParamSlot::Const(v) => state.def_C(ret, v),

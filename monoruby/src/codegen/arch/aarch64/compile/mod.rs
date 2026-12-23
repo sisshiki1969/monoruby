@@ -3448,6 +3448,18 @@ impl Codegen {
         );
     }
 
+    /// `AsmInst::GuardProcCall`: branch to *deopt* once `Proc#call` is no
+    /// longer the builtin. Scratch: x9.
+    pub(in crate::codegen::jitgen) fn emit_guard_proc_call(&mut self, deopt: &DestLabel) {
+        let deopt = deopt.clone();
+        monoasm_arm64!(&mut self.jit,
+            mov x9, (GLOBALS_PROC_CALL_REDEFINED as u64);
+            add x9, x20, x9;              // x20 = &Globals
+            ldrb w9, [x9];
+            cbnz x9, deopt;
+        );
+    }
+
     pub(in crate::codegen::jitgen) fn emit_exec_gc(
         &mut self,
         write_back: WriteBack,
