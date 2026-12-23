@@ -1611,38 +1611,8 @@ impl<'a> HashRef<'a> {
         start: usize,
         vm: &mut Executor,
         globals: &mut Globals,
-        f: impl FnMut(&mut Executor, &mut Globals, usize, Value, Value) -> Result<bool>,
+        mut f: impl FnMut(&mut Executor, &mut Globals, usize, Value, Value) -> Result<bool>,
     ) -> Result<bool> {
-        self.walk_from_as(start, vm, globals, f)
-    }
-
-    /// [`Self::walk`] for a walk that is one level of a native recursion
-    /// and passes its error boxed (`machine_stack::Deep`).
-    #[inline]
-    pub(crate) fn walk_deep(
-        &self,
-        vm: &mut Executor,
-        globals: &mut Globals,
-        f: impl FnMut(&mut Executor, &mut Globals, usize, Value, Value) -> Deep<bool>,
-    ) -> Deep<bool> {
-        self.walk_from_as(0, vm, globals, f)
-    }
-
-    /// [`Self::walk_from`], whatever the error is carried in.
-    #[inline]
-    fn walk_from_as<E: From<MonorubyErr>>(
-        &self,
-        start: usize,
-        vm: &mut Executor,
-        globals: &mut Globals,
-        mut f: impl FnMut(
-            &mut Executor,
-            &mut Globals,
-            usize,
-            Value,
-            Value,
-        ) -> std::result::Result<bool, E>,
-    ) -> std::result::Result<bool, E> {
         let _iter_guard = self.iter_guard();
         vm.with_temp_scope(|vm| {
             // Two slots, kept for the walk. An immediate is never
@@ -3232,27 +3202,16 @@ impl Hashmap {
         self.inner().walk_from(start, vm, globals, f)
     }
 
-    /// See [`HashRef::walk_deep`].
-    #[inline]
-    pub(crate) fn walk_deep(
-        &self,
-        vm: &mut Executor,
-        globals: &mut Globals,
-        f: impl FnMut(&mut Executor, &mut Globals, usize, Value, Value) -> Deep<bool>,
-    ) -> Deep<bool> {
-        self.inner().walk_deep(vm, globals, f)
-    }
-
-    /// [`Self::get`] with its error boxed, out of line, for a walk that
-    /// is one level of a native recursion (`machine_stack::Deep`).
+    /// [`Self::get`] out of line, for a walk that is one level of a
+    /// native recursion: its frame is gone before the walk goes on.
     #[inline(never)]
     pub(crate) fn get_deep(
         &self,
         k: Value,
         vm: &mut Executor,
         globals: &mut Globals,
-    ) -> Deep<Option<Value>> {
-        Ok(self.inner().get(k, vm, globals)?)
+    ) -> Result<Option<Value>> {
+        self.inner().get(k, vm, globals)
     }
 
     pub fn keys(&self) -> Vec<Value> {

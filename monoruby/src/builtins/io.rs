@@ -2655,14 +2655,14 @@ fn bump_lineno(globals: &mut Globals, mut io: Value) -> Result<()> {
 /// carries the errno and CRuby's message already. For any other, the
 /// errno comes out of the ` (os error N)` tail, which is dropped: the
 /// message is the description, as CRuby's for a stream with no path.
-fn errnoify(globals: &Globals, err: MonorubyErr) -> MonorubyErr {
+fn errnoify(globals: &Globals, mut err: MonorubyErr) -> MonorubyErr {
     if !matches!(err.kind(), MonorubyErrKind::Runtime) {
         return err;
     }
     if let Some((errno, crate::globals::OS_ERRNO_PAYLOAD)) = err.payload {
         let io_err = std::io::Error::from_raw_os_error(errno.try_fixnum().unwrap_or(0) as i32);
         let mut e = MonorubyErr::from_io_err(&globals.store, &io_err, err.message().to_string());
-        e.raw_message = err.raw_message;
+        e.raw_message = err.raw_message.take();
         return e;
     }
     let msg = err.message();

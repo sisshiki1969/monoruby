@@ -4978,7 +4978,8 @@ pub(crate) fn error_on_dummy_wide(
     err.message = err
         .message
         .replace(&format!("from {from} to "), &format!("from {to} to "));
-    if let Some((detail, _)) = &mut err.payload
+    let body = &mut *err;
+    if let Some((detail, _)) = &mut body.payload
         && let Some(fields) = detail.try_array_ty()
         && fields
             .first()
@@ -4999,10 +5000,10 @@ pub(crate) fn error_on_dummy_wide(
             && again.is_nil()
             && *incomplete == Value::bool(false)
             && bad.is_rstring_inner().is_some_and(|b| b.len() < 4)
-            && err.message.starts_with('"')
+            && body.message.starts_with('"')
         {
             *incomplete = Value::bool(true);
-            err.message.insert_str(0, "incomplete ");
+            body.message.insert_str(0, "incomplete ");
         }
         *detail = Value::array_from_vec(fields);
     }

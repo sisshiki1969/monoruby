@@ -159,8 +159,41 @@ pub type TraceEntry = (
 ///
 /// Exception information which is stored in *Executor*.
 ///
+/// A pointer to its contents ([`ErrorBody`], about 200 bytes), so that a
+/// `Result<Value>` is two words and comes back in registers. Held by
+/// value, the contents came back through a slot of the caller's frame,
+/// which every function that passes a `Result` on with `?` reserved: the
+/// frames of the builtins were 600 to 1,000 bytes, and a recursion
+/// through them reached a fraction of the depth it reaches on CRuby
+/// (#2960).
+///
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonorubyErr {
+    body: Box<ErrorBody>,
+}
+
+// `Result<Value>` in registers is what the box is for.
+const _: () = assert!(std::mem::size_of::<Result<Value>>() == 16);
+
+impl std::ops::Deref for MonorubyErr {
+    type Target = ErrorBody;
+    #[inline(always)]
+    fn deref(&self) -> &ErrorBody {
+        &self.body
+    }
+}
+
+impl std::ops::DerefMut for MonorubyErr {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut ErrorBody {
+        &mut self.body
+    }
+}
+
+/// What a [`MonorubyErr`] points to; its fields and methods are reached
+/// through the `MonorubyErr`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ErrorBody {
     pub kind: MonorubyErrKind,
     pub message: String,
     pub trace: Vec<TraceEntry>,
@@ -266,6 +299,12 @@ pub struct MonorubyErr {
 }
 
 impl MonorubyErr {
+    fn from_body(body: ErrorBody) -> Self {
+        MonorubyErr {
+            body: Box::new(body),
+        }
+    }
+
     pub fn new(kind: MonorubyErrKind, message: impl ToString) -> Self {
         Self::with_message(kind, message.to_string())
     }
@@ -277,7 +316,7 @@ impl MonorubyErr {
     /// allocation per exception on the path every `Class#new` takes.
     ///
     pub fn with_message(kind: MonorubyErrKind, message: String) -> Self {
-        MonorubyErr {
+        MonorubyErr::from_body(ErrorBody {
             kind,
             message,
             trace: vec![],
@@ -293,7 +332,7 @@ impl MonorubyErr {
             given_message: false,
             ivars_at_raise: None,
             mesg: None,
-        }
+        })
     }
 
     ///
@@ -393,7 +432,7 @@ impl MonorubyErr {
         let kind = ex.kind().clone();
         let msg = ex.message().to_string();
         let trace = ex.trace().to_vec();
-        MonorubyErr {
+        MonorubyErr::from_body(ErrorBody {
             kind,
             message: msg,
             trace,
@@ -409,7 +448,7 @@ impl MonorubyErr {
             given_message: ex.given_message,
             ivars_at_raise: ex.ivars_at_raise,
             mesg: ex.mesg,
-        }
+        })
     }
 
     /// Tag this error with the original exception object so its identity
@@ -427,7 +466,7 @@ impl MonorubyErr {
         func_id: impl Into<Option<FuncId>>,
     ) -> Self {
         let func_id = func_id.into();
-        MonorubyErr {
+        MonorubyErr::from_body(ErrorBody {
             kind,
             message: msg,
             trace: vec![(Some((loc, sourceinfo)), func_id, None)],
@@ -443,7 +482,7 @@ impl MonorubyErr {
             given_message: false,
             ivars_at_raise: None,
             mesg: None,
-        }
+        })
     }
 
     ///

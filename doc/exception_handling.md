@@ -71,7 +71,9 @@ catch point, and defers string formatting to `#backtrace`.
 ## 2. `MonorubyErr` — the in-flight error
 
 `MonorubyErr` is the value held in `Executor.exception` while an
-error is propagating. It is a Rust struct, **not** a Ruby object:
+error is propagating. It is a Rust struct, **not** a Ruby object, and is held
+as a pointer to its contents (`ErrorBody`, about 200 bytes), which keeps
+`Result<Value>` in two registers and the frames of the builtins small (#2960):
 
 | field            | purpose                                                                 |
 | ---------------- | ----------------------------------------------------------------------- |
