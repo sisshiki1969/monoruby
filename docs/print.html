@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-ac95b15c.js";
+            window.path_to_searchindex_js = "searchindex-807f601c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2dc4913e.js"></script>
@@ -9127,6 +9127,29 @@ move work off the callee’s entry rather than onto it.</p>
 <li>keyword・hash splat 引数の割り当て</li>
 <li>余った keyword 引数を keyword rest 仮引数に集める</li>
 </ul>
+<h2 id="インタプリタの呼び出しでの束縛"><a class="header" href="#インタプリタの呼び出しでの束縛">インタプリタの呼び出しでの束縛</a></h2>
+<p>インタプリタ（x86-64 は <code>vm_send</code> / <code>vm_yield</code> の <code>vm_call</code>、aarch64 は <code>a64_op_send</code> / <code>a64_op_yield</code>）は、引数を次の 3 か所のどれかで束縛する。上のものほど安い。</p>
+<ol>
+<li>
+<p><strong>その場でのコピー</strong>。呼び出しサイトが位置引数だけを渡し（<code>SendSimple</code> / <code>SuperSimple</code> / <code>YieldSimple</code>：キーワード、splat、ブロックリテラル、<code>&amp;arg</code> が無い）、呼び出し先が必須仮引数だけを持ち（<code>Meta::is_simple</code>）、個数が一致するとき。</p>
+</li>
+<li>
+<p><strong>2 つ目のインライン束縛</strong>（<code>JitModule::vm_bind_args</code>、ハンドラから <code>call</code> / <code>bl</code> で呼ぶ共有サブルーチン）。1 と同じ種類のサイトで、呼び出し先が次のどちらかのとき。</p>
+<ul>
+<li>省略可能仮引数、既定値のあるキーワード仮引数、<code>&amp;block</code> 仮引数を持つメソッドまたはネイティブ関数（rest・post・必須キーワード・<code>**rest</code>・<code>**nil</code> が無いもの。<code>FuncData::inl_min</code> が必須仮引数の個数、対象外の関数では <code>u16::MAX</code>）。渡された値をコピーし、その後ろの省略可能仮引数とキーワード仮引数のスロット（<code>FuncData::inl_fill</code> まで）を <code>None</code> にする。<code>None</code> は呼び出し先の prologue（ネイティブ関数では引数の読み出し）が「渡されなかった」と読む値である。<code>&amp;block</code> のスロットは prologue が自分で初期化する。</li>
+<li>必須仮引数だけのブロックに、仮引数と違う個数の値を渡すとき。入る分だけコピーし、残りの仮引数を nil にする。値 1 個を仮引数 2 個以上のブロックに渡す場合は、Array なら展開するのでここでは扱わない。</li>
+</ul>
+</li>
+<li>
+<p><strong>ランタイム</strong>（<code>runtime::vm_handle_arguments</code> → <code>args::set_frame_arguments</code>）。その先頭に近道が 2 つある。どちらも splat と <code>**hash</code> の無いサイトが対象で、変換・展開・問い合わせが要らないので値をそのままスロットに書く。</p>
+<ul>
+<li>位置引数だけのサイト（<code>CallSiteInfo::positional_only</code>）: <code>fill_positional_args</code> のあと、キーワード仮引数を未設定にする（<code>handle_keyword_simple</code>）。ブロックリテラルつきの呼び出し（<code>a.each { }</code> は <code>SendSimple</code> にならない）や rest 仮引数を持つ呼び出し先がここを通る。</li>
+<li>位置引数とリテラルの <code>k: v</code> だけのサイト（<code>CallSiteInfo::literal_keywords</code>）: <code>bind_literal_keywords</code> が呼び出し先のキーワード仮引数ごとにサイトのキーワードを探して書く。仮引数に無いキーワードは <code>**rest</code> があれば Hash に集め、無ければ一般の経路に戻して「unknown keyword」を作らせる。</li>
+</ul>
+<p>どちらにも当てはまらない呼び出し（splat、<code>**hash</code>、<code>...</code> の転送、<code>ruby2_keywords</code> や <code>**nil</code> の呼び出し先、値 1 個を展開しうるブロック）は <code>set_callee_frame_arguments</code> に進む。</p>
+</li>
+</ol>
+<p>JIT がコンパイルしたコードの呼び出しは、この節の 1・2 を通らない（コンパイル時に束縛を決める）。実行時に解決する汎用の呼び出しだけが 3 を通る。</p>
 <h2 id="ブロックへの値-1-個の受け渡し"><a class="header" href="#ブロックへの値-1-個の受け渡し">ブロックへの値 1 個の受け渡し</a></h2>
 <p>位置仮引数が 2 個以上あるブロック（<code>FuncInfo::single_arg_expand</code>）に値を 1 個だけ渡すとき（<code>yield x</code>、<code>proc.call(x)</code>）、束縛は <code>x</code> だけで決まる。</p>
 <div class="table-wrapper">
