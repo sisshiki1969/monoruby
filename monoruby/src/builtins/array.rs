@@ -4,7 +4,7 @@ use jitgen::JitContext;
 #[cfg(target_arch = "aarch64")]
 use jitgen::{AbstractState, JitContext};
 use rubymap::RubyEql;
-use smallvec::smallvec;
+use smallvec::{SmallVec, smallvec};
 use std::cmp::Ordering;
 
 //
@@ -4939,63 +4939,146 @@ fn try_convert_to_array(
     }
 }
 
-/// Flatten `ary` onto the temp stack, each element pushed in turn on top
-/// of what is there.
+/// An Array `flatten` has stepped out of into one of its elements.
+#[derive(Clone, Copy)]
+struct FlattenOuter {
+    /// Its id, for "tried to flatten recursive array".
+    id: u64,
+    /// The index to go on from once the inner Array is done.
+    resume: usize,
+}
+
+/// Past this many levels a `flatten` without a level looks the Arrays
+/// it is inside of up in a set (CRuby's `memo`, an identity Hash). Up to
+/// here, which is every nesting met in practice, comparing the few ids
+/// is cheaper than hashing each; without the set, a walk of n levels
+/// would compare n²/2 of them.
+const FLATTEN_LINEAR_LEVELS: usize = 8;
+
+/// Flatten `this` onto the temp stack, each element pushed in turn on
+/// top of what is there.
 ///
-/// The result is collected there rather than in a Rust `Vec`, and `ary` is
-/// read by index at every step, as CRuby's `flatten` reads it: the
-/// `#to_ary` probes run Ruby, which may resize `ary` or remove from it
+/// The result is collected there rather than in a Rust `Vec`, and an
+/// Array is read by index at every step, as CRuby's `flatten` reads it:
+/// the `#to_ary` probes run Ruby, which may resize it or remove from it
 /// elements that would then be held only by the result. The Arrays being
 /// walked are kept in `roots`, an Array on the temp stack, instead, so that
 /// they do not land in the result.
+///
+/// The walk keeps its own stack (`outer`, next to `roots`) instead of
+/// recursing, as CRuby's does: the nesting of the data is not limited
+/// by the machine stack (#2865).
+///
+/// `lv` is how many levels to flatten, `None` for all of them. Only then
+/// is a recursive Array an error; with a level, CRuby walks it that many
+/// levels deep.
 fn flatten_inner(
     vm: &mut Executor,
     globals: &mut Globals,
-    ary: Array,
+    this: Array,
     mut roots: Array,
     lv: Option<usize>,
     changed: &mut bool,
-    seen: &mut Vec<u64>,
 ) -> Result<()> {
-    // One level of this recursion per nesting level of the Array.
-    crate::machine_stack::check()?;
-    let id = ary.id();
-    if seen.contains(&id) {
-        return Err(MonorubyErr::argumenterr("tried to flatten recursive array"));
-    }
-    seen.push(id);
+    let all_levels = lv.is_none();
+    let levels = lv.unwrap_or(usize::MAX);
+    // The Arrays the walk is inside of, the outermost first, less the
+    // one it is reading (`ary`). Inline for the usual few levels.
+    let mut outer: SmallVec<[FlattenOuter; FLATTEN_LINEAR_LEVELS]> = SmallVec::new();
+    // Their ids and `ary`'s, once there are too many to compare.
+    let mut inside: Option<HashSet<u64>> = None;
+    // `outer.len()`, at hand for the test every element takes.
+    let mut depth = 0;
+    let mut ary = this;
     let mut i = 0;
-    while let Some(&v) = ary.get(i) {
-        i += 1;
-        // At level 0, no flattening occurs — do not call to_ary.
-        if let Some(0) = lv {
-            vm.temp_push(v);
-            continue;
-        }
-        if let Some(inner) = try_convert_to_array(&v, vm, globals)? {
+    loop {
+        while let Some(&v) = ary.get(i) {
+            i += 1;
+            // At the last level, no flattening occurs — do not call to_ary.
+            if depth >= levels {
+                vm.temp_push(v);
+                continue;
+            }
+            let Some(inner) = try_convert_to_array(&v, vm, globals)? else {
+                vm.temp_push(v);
+                continue;
+            };
             *changed = true;
+            if all_levels {
+                let id = inner.id();
+                let recursive = match &mut inside {
+                    Some(inside) => !inside.insert(id),
+                    None => id == ary.id() || outer.iter().any(|outer| outer.id == id),
+                };
+                if recursive {
+                    return Err(MonorubyErr::argumenterr("tried to flatten recursive array"));
+                }
+                if inside.is_none() && depth == FLATTEN_LINEAR_LEVELS {
+                    inside = Some(
+                        outer
+                            .iter()
+                            .map(|outer| outer.id)
+                            .chain([ary.id(), id])
+                            .collect(),
+                    );
+                }
+            }
             // `inner` may be a fresh Array an element's `#to_ary` made
             // (ActiveRecord's `Relation#to_ary` answers `records.dup`),
             // held only here while its own elements are probed: root it,
             // or a collection there frees it under the walk.
             roots.push(inner.into());
-            let res = flatten_inner(
-                vm,
-                globals,
-                inner,
-                roots,
-                lv.map(|lv| lv - 1),
-                changed,
-                seen,
-            );
-            roots.pop();
-            res?;
-        } else {
-            vm.temp_push(v);
+            outer.push(FlattenOuter {
+                id: ary.id(),
+                resume: i,
+            });
+            depth += 1;
+            ary = inner;
+            i = 0;
         }
+        let Some(FlattenOuter { resume, .. }) = outer.pop() else {
+            return Ok(());
+        };
+        depth -= 1;
+        if let Some(inside) = &mut inside {
+            inside.remove(&ary.id());
+        }
+        roots.pop();
+        ary = match roots.last() {
+            Some(outer) => outer.as_array(),
+            None => this,
+        };
+        i = resume;
     }
-    seen.pop();
-    Ok(())
+}
+
+/// The level argument of `flatten` / `flatten!`: how many levels to
+/// take apart, `None` for all of them (no argument, `nil`, or a
+/// negative number). It is an `int` in CRuby (`NUM2INT`).
+fn flatten_level(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg: Option<Value>,
+) -> Result<Option<usize>> {
+    let Some(arg) = arg else { return Ok(None) };
+    if arg.is_nil() {
+        return Ok(None);
+    }
+    let level = arg.num2long(vm, globals)?;
+    if level < 0 {
+        if level < i32::MIN as i64 {
+            return Err(MonorubyErr::rangeerr(format!(
+                "integer {level} too small to convert to 'int'"
+            )));
+        }
+        return Ok(None);
+    }
+    if level > i32::MAX as i64 {
+        return Err(MonorubyErr::rangeerr(format!(
+            "integer {level} too big to convert to 'int'"
+        )));
+    }
+    Ok(Some(level as usize))
 }
 
 ///
@@ -5013,33 +5096,13 @@ fn flatten(
     arg0_: Option<Value>,
 ) -> Result<Value> {
     let ary = lfp.self_val().as_array();
-    let lv = if let Some(arg0) = arg0_ {
-        if arg0.is_nil() {
-            None
-        } else {
-            match arg0.num2long(vm, globals)? {
-                i if i >= 0 => Some(i as usize),
-                _ => None,
-            }
-        }
-    } else {
-        None
-    };
+    let lv = flatten_level(vm, globals, arg0_)?;
     let mut changed = false;
-    let mut seen = vec![];
     vm.with_temp_scope(|vm| {
         let roots = Value::array_empty();
         vm.temp_push(roots);
         let base = vm.temp_len();
-        flatten_inner(
-            vm,
-            globals,
-            ary,
-            roots.as_array(),
-            lv,
-            &mut changed,
-            &mut seen,
-        )?;
+        flatten_inner(vm, globals, ary, roots.as_array(), lv, &mut changed)?;
         Ok(Value::array_from_vec(vm.temp_values_from(base)))
     })
 }
@@ -5059,33 +5122,13 @@ fn flatten_(
     arg0_: Option<Value>,
 ) -> Result<Value> {
     let mut ary = lfp.self_val().as_array_mut(&globals.store)?;
-    let lv = if let Some(arg0) = arg0_ {
-        if arg0.is_nil() {
-            None
-        } else {
-            match arg0.num2long(vm, globals)? {
-                i if i >= 0 => Some(i as usize),
-                _ => None,
-            }
-        }
-    } else {
-        None
-    };
+    let lv = flatten_level(vm, globals, arg0_)?;
     let mut changed = false;
-    let mut seen = vec![];
     let res = vm.with_temp_scope(|vm| {
         let roots = Value::array_empty();
         vm.temp_push(roots);
         let base = vm.temp_len();
-        flatten_inner(
-            vm,
-            globals,
-            ary,
-            roots.as_array(),
-            lv,
-            &mut changed,
-            &mut seen,
-        )?;
+        flatten_inner(vm, globals, ary, roots.as_array(), lv, &mut changed)?;
         Ok(vm.temp_values_from(base))
     })?;
     ary.replace(res);

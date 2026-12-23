@@ -907,36 +907,101 @@ fn nested_json_overflows_into_system_stack_error() {
     );
 }
 
+// #2865: `Array#flatten` keeps its own stack, as CRuby's does, and takes
+// any depth; so does `JSON.parse` (below).
 #[test]
-fn nested_data_cruby_walks_without_recursion_overflows_too() {
-    // `Array#flatten` and `JSON.parse` keep their own stack in CRuby and
-    // take any depth; here they recurse, and at least do not end the
-    // process.
+fn flatten_is_not_limited_by_the_machine_stack() {
+    run_test_once(
+        r##"
+        def nested(n, leaf = []) = (a = leaf; n.times { a = [a] }; a)
+        r = []
+        deep = nested(200_000, [1, [2], 3])
+        r << deep.flatten << deep.flatten(200_000) << deep.flatten(199_999).size
+        r << deep.flatten!.size << deep
+        r << Fiber.new { nested(20_000, [:a, [:b]]).flatten }.resume
+        r << Fiber.new { a = nested(20_000, [:a, [:b]]); [a.flatten!(20_000), a.flatten!] }.resume
+        r
+        "##,
+    );
+}
+
+#[test]
+fn json_parse_is_not_limited_by_the_machine_stack() {
+    // The json gem's parser has kept the open containers off the machine
+    // stack since 3.0; 2.18.0, the one CRuby 4.0.9 comes with, recursed
+    // and gave out between 30,000 and 100,000 levels. What the host
+    // answers depends on the json it loads, so nothing is compared.
     let v = run_test_no_result_check(
         r##"
         require "json"
-        def nested(n) = (a = []; n.times { a = [a] }; a)
-        def outcome
-          yield
-          :ok
-        rescue SystemStackError
-          :stack_error
+        v = JSON.parse('[{"a":' * 100_000 + "[1, 2]" + "}]" * 100_000, max_nesting: 0)
+        depth = 0
+        while v.is_a?(Array) || v.is_a?(Hash)
+          v = v.is_a?(Array) ? v[0] : v["a"]
+          depth += 1
         end
-        deep = nested(200_000)
-        json = "[" * 200_000 + "]" * 200_000
-        r = []
-        r << outcome { deep.flatten }
-        r << outcome { deep.flatten! }
-        r << outcome { JSON.parse(json, max_nesting: 0) }
-        r << Fiber.new { outcome { nested(20_000).flatten } }.resume
-        r << Fiber.new { outcome { JSON.parse("[" * 20_000 + "]" * 20_000, max_nesting: 0) } }.resume
-        r << nested(100).flatten
+        r = [depth, v]
+        r << Fiber.new { JSON.parse("[" * 20_000 + "7" + "]" * 20_000, max_nesting: 0).flatten }.resume
+        # An error that deep is reported from there (json 2.18.0 counts
+        # the line of a character that starts one from 0).
+        r << (JSON.parse("[" * 200_000 + "]" * 199_999, max_nesting: 0) rescue $!.class)
+        r << (JSON.parse("[\n" * 1_000 + "x", max_nesting: 0) rescue $!.message)
+        # `max_nesting` is the limit there is.
+        r << (JSON.parse("[" * 101 + "1" + "]" * 101) rescue $!.message)
+        r << (JSON.parse('{"a":' * 5 + "[[1]]" + "}" * 5, max_nesting: 6) rescue $!.message)
         r.inspect
         "##,
     );
     assert_eq!(
-        "[:stack_error, :stack_error, :stack_error, :stack_error, :stack_error, []]",
+        "[200001, 1, [7], JSON::ParserError, \"unexpected character: 'x' at line 1000 column 1\", \
+         \"nesting of 101 is too deep\", \"nesting of 7 is too deep\"]",
         v.as_str()
+    );
+}
+
+// #2865: `Marshal` recurses, as CRuby's does, and used some 2 KB of
+// machine stack per nesting level where CRuby uses 200 bytes: a few
+// thousand levels on an 8 MiB stack, a few hundred in a fiber. The
+// depths are ones CRuby holds, on a thread's stack and on a fiber's.
+#[test]
+fn marshal_holds_the_nesting_cruby_holds() {
+    run_test_once(
+        r##"
+        S = Struct.new(:a, :b)
+        class Link
+          def initialize(v) = @v = v
+          def depth = (d = 0; o = self; (d += 1; o = o.instance_variable_get(:@v)) while o; d)
+        end
+        def array(n) = (a = [:leaf]; n.times { a = [a] }; a)
+        def hash(n) = (h = {leaf: 1}; n.times { h = {"k" => h} }; h)
+        def struct(n) = (s = nil; n.times { s = S.new(s, 1) }; s)
+        def links(n) = (o = nil; n.times { o = Link.new(o) }; o)
+        def round_trip(obj) = Marshal.load(Marshal.dump(obj))
+        def depth(obj)
+          d = 0
+          loop do
+            obj = case obj
+                  when Array then obj[0]
+                  when Hash then obj["k"]
+                  when S then obj.a
+                  else break
+                  end
+            d += 1
+          end
+          d
+        end
+        r = []
+        n = 2_500
+        r << depth(round_trip(array(n))) << depth(round_trip(hash(n))) << depth(round_trip(struct(n)))
+        r << round_trip(links(n)).depth
+        r << round_trip(array(n)).flatten << Marshal.dump(hash(n)).bytesize
+        n = 800
+        r << Fiber.new {
+          [depth(round_trip(array(n))), depth(round_trip(hash(n))), depth(round_trip(struct(n))),
+           round_trip(links(n)).depth]
+        }.resume
+        r
+        "##,
     );
 }
 
