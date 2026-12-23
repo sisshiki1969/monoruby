@@ -181,6 +181,10 @@ fn parse_value_type(name: &str) -> Option<(usize, ValKind, bool)> {
         "F32" => (4, ValKind::Float, true),
         "f64" => (8, ValKind::Float, false),
         "F64" => (8, ValKind::Float, true),
+        "u128" => (16, ValKind::Unsigned, false),
+        "U128" => (16, ValKind::Unsigned, true),
+        "s128" => (16, ValKind::Signed, false),
+        "S128" => (16, ValKind::Signed, true),
         _ => return None,
     })
 }
@@ -189,14 +193,14 @@ fn value_type_arg(globals: &Globals, v: Value) -> Result<(usize, ValKind, bool)>
     // get/set_value sit on every wasm-style memory access, so resolve the
     // type symbol by interned id — `IdentId::get_name` allocates a String
     // per call, and that alone showed up at several percent of a DOOM run.
-    // An 18-entry linear scan of u32 ids: SipHashing the IdentId for a
-    // HashMap cost ~2% of the same run.
-    static TABLE: std::sync::OnceLock<[(IdentId, (usize, ValKind, bool)); 18]> =
+    // A linear scan of u32 ids, the common types first: SipHashing the
+    // IdentId for a HashMap cost ~2% of the same run.
+    static TABLE: std::sync::OnceLock<[(IdentId, (usize, ValKind, bool)); 22]> =
         std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         [
             "u32", "u64", "U8", "S8", "u16", "U16", "s16", "S16", "U32", "s32", "S32", "U64",
-            "s64", "S64", "f32", "F32", "f64", "F64",
+            "s64", "S64", "f32", "F32", "f64", "F64", "u128", "U128", "s128", "S128",
         ]
         .map(|name| (IdentId::get_id(name), parse_value_type(name).unwrap()))
     });
@@ -326,6 +330,18 @@ fn set_values(
 
 fn decode_value(bytes: &[u8], kind: ValKind, big: bool) -> Value {
     let width = bytes.len();
+    if width == 16 {
+        let wide: [u8; 16] = bytes.try_into().unwrap();
+        let raw = if big {
+            u128::from_be_bytes(wide)
+        } else {
+            u128::from_le_bytes(wide)
+        };
+        return Value::bigint(match kind {
+            ValKind::Signed => num::BigInt::from(raw as i128),
+            _ => num::BigInt::from(raw),
+        });
+    }
     let mut buf = [0u8; 8];
     buf[..width].copy_from_slice(bytes);
     let raw = if big {
@@ -468,7 +484,10 @@ fn encode_value(
     width: usize,
     kind: ValKind,
     big: bool,
-) -> Result<[u8; 8]> {
+) -> Result<[u8; 16]> {
+    if width == 16 {
+        return encode_128(v, kind, big);
+    }
     let raw: u64 = match kind {
         ValKind::Float => {
             let f = if let Some(f) = v.try_float() {
@@ -497,13 +516,40 @@ fn encode_value(
         }
         _ => coerce_int_for_type(vm, globals, v, width, kind)?,
     };
-    let mut out = [0u8; 8];
+    let mut out = [0u8; 16];
     if big {
         out[..width].copy_from_slice(&raw.to_be_bytes()[8 - width..]);
     } else {
         out[..width].copy_from_slice(&raw.to_le_bytes()[..width]);
     }
     Ok(out)
+}
+
+/// The 128-bit types (CRuby 4.0, #2894) take an Integer only, with no
+/// conversion and no wrapping: `rb_integer_pack` after a range check.
+fn encode_128(v: Value, kind: ValKind, big: bool) -> Result<[u8; 16]> {
+    use num::{Signed, ToPrimitive};
+    let wide = match v.unpack() {
+        RV::Fixnum(i) => num::BigInt::from(i),
+        RV::BigInt(b) => b.clone(),
+        _ => return Err(MonorubyErr::typeerr("not an integer")),
+    };
+    let raw = if kind == ValKind::Signed {
+        wide.to_i128().map(|i| i as u128).ok_or("signed")
+    } else if wide.is_negative() {
+        return Err(MonorubyErr::rangeerr(
+            "negative integer cannot be converted to unsigned 128-bit integer",
+        ));
+    } else {
+        wide.to_u128().ok_or("unsigned")
+    };
+    match raw {
+        Ok(raw) if big => Ok(raw.to_be_bytes()),
+        Ok(raw) => Ok(raw.to_le_bytes()),
+        Err(sign) => Err(MonorubyErr::rangeerr(format!(
+            "bignum too big to convert into '{sign} 128-bit integer'"
+        ))),
+    }
 }
 
 ///
@@ -634,7 +680,7 @@ pub(crate) extern "C" fn io_buffer_s64_bits(v: Value) -> IoBufferBits {
 fn inline_value_type(state: &AbstractState, slot: SlotId) -> Option<(u8, ValKind)> {
     let id = state.is_symbol_literal(slot)?;
     let (width, kind, big) = parse_value_type(&id.get_name())?;
-    if big || (kind == ValKind::Float && width != 8) {
+    if big || width > 8 || (kind == ValKind::Float && width != 8) {
         return None;
     }
     Some((width as u8, kind))
@@ -970,6 +1016,29 @@ pub(crate) extern "C" fn io_buffer_alloc_func(class_id: ClassId, _: &mut Globals
     v
 }
 
+/// CRuby's `io_buffer_experimental`: the first buffer a process makes
+/// says that the class is experimental. Once, and the once is used up
+/// even while the category is off. CRuby says it in the alloc function;
+/// that has no `Executor` here, so the class methods that make a buffer
+/// say it (a buffer made by an instance method is never the first).
+fn experimental(vm: &mut Executor, globals: &mut Globals) -> Result<()> {
+    if std::mem::replace(&mut globals.io_buffer_warned, true)
+        || !globals.warning_category_enabled(crate::globals::WarningCategory::Experimental)
+    {
+        return Ok(());
+    }
+    let class = globals.store[IO_BUFFER_CLASS].get_module().as_val();
+    vm.invoke_method_inner(
+        globals,
+        IdentId::get_id("__experimental"),
+        class,
+        &[],
+        None,
+        None,
+    )?;
+    Ok(())
+}
+
 fn buffer_err(globals: &mut Globals, name: &str, msg: &str) -> MonorubyErr {
     // IO::Buffer's error classes are defined in startup.rb; raise by
     // constant lookup so `rescue IO::Buffer::LockedError` works.
@@ -1027,6 +1096,7 @@ fn initialize(
     arg0: Option<Value>,
     arg1: Option<Value>,
 ) -> Result<Value> {
+    experimental(vm, globals)?;
     let size = match arg0 {
         None => 65536,
         Some(v) => {
@@ -1105,6 +1175,7 @@ fn buffer_for(
         ));
     };
     let size = rs.as_bytes().len();
+    experimental(vm, globals)?;
     match lfp.block() {
         None => {
             // Without a block the buffer snapshots the string's bytes
@@ -1173,6 +1244,7 @@ fn buffer_string(
     let bh = lfp
         .block()
         .ok_or_else(|| MonorubyErr::localjumperr("no block given"))?;
+    experimental(vm, globals)?;
     let mut string = RString::bytes(vec![0u8; len as usize]);
     let inner = IoBufferInner::string_backed(string, len as usize, BUF_EXTERNAL);
     let buf_val = Value::new_io_buffer(inner);
@@ -1901,6 +1973,7 @@ fn buffer_map(
     arg2: Option<Value>,
     arg3: Option<Value>,
 ) -> Result<Value> {
+    experimental(vm, globals)?;
     let fd = if io_v.try_rvalue().is_some_and(|rv| rv.ty() == ObjTy::IO) {
         io_v.as_io_inner().fileno()?
     } else if globals

@@ -754,3 +754,74 @@ fn io_buffer_values_and_io_transfers() {
             "##,
     );
 }
+
+/// #2894: the 128-bit types of CRuby 4.0. They take an Integer only and
+/// refuse what does not fit instead of wrapping.
+#[test]
+fn io_buffer_128bit_types() {
+    run_test(
+        r##"
+            Warning[:experimental] = false
+            b = IO::Buffer.new(32)
+            er = ->(&blk) { begin; blk.call; rescue => e; [e.class, e.message]; end }
+            r = [IO::Buffer.size_of(:u128), IO::Buffer.size_of([:U128, :s128, :S128])]
+            [[:u128, 2**128 - 1], [:u128, 0], [:U128, 1], [:s128, 2**127 - 1], [:s128, -2**127], [:S128, -2], [:s128, 2**64]].each do |ty, v|
+              b.clear
+              r << [b.set_value(ty, 0, v), b.get_value(ty, 0), b.get_string(0, 16).unpack("C*")]
+            end
+            [[:u128, -1], [:u128, 2**128], [:u128, -2**200], [:s128, 2**127], [:s128, -2**127 - 1],
+             [:u128, 1.9], [:u128, "1"], [:u128, nil], [:s128, 3r]].each do |ty, v|
+              r << er.call { b.set_value(ty, 0, v) }
+            end
+            r << er.call { b.get_value(:u128, 17) } << er.call { b.set_value(:U128, 17, 1) }
+            b.clear
+            b.set_value(:u128, 16, 2**100)
+            r << [b.get_value(:u64, 16), b.get_value(:u64, 24), b.get_value(:U128, 16), b.get_value(:S128, 16)]
+            r << b.set_values([:u128, :S128], 0, [5, -5]) << b.get_values([:u128, :S128], 0)
+            r << b.values(:u128) << b.each(:S128).to_a << b.each(:u128, 16, 1).to_a
+            r << 20.times.sum { |i| b.set_value(:s128, 0, -i); b.get_value(:s128, 0) }
+            r
+            "##,
+    );
+}
+
+/// #2949: the first buffer of the process says that the class is
+/// experimental, through `Warning.warn` with the category, and no later
+/// one does.
+#[test]
+fn io_buffer_experimental_warning() {
+    run_test_once(
+        r##"
+            log = []
+            Warning.define_singleton_method(:warn) { |m, category: nil| log << [m[/warning: .*/m], category] }
+            Warning[:experimental] = true
+            a = IO::Buffer.for("abc")
+            b = IO::Buffer.new(4)
+            IO::Buffer.string(2) { }
+            [log, a.size, b.size]
+            "##,
+    );
+    // The once is used up while the category is off.
+    run_test_once(
+        r##"
+            log = []
+            Warning.define_singleton_method(:warn) { |m, category: nil| log << [m, category] }
+            Warning[:experimental] = false
+            IO::Buffer.new(1)
+            Warning[:experimental] = true
+            IO::Buffer.new(1)
+            IO::Buffer.for("a")
+            log
+            "##,
+    );
+    // `map` says it before it looks at its argument, `for` after.
+    run_test_once(
+        r##"
+            log = []
+            Warning.define_singleton_method(:warn) { |m, category: nil| log << category }
+            r = [(IO::Buffer.for(1) rescue $!.class), log.dup, (IO::Buffer.map(1) rescue $!.class), log.dup]
+            IO::Buffer.new(1)
+            r << log
+            "##,
+    );
+}
