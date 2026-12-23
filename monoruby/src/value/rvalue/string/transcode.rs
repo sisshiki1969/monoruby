@@ -15,6 +15,7 @@ use super::*;
 pub(crate) mod carrier;
 mod cjk;
 mod cp51932;
+mod eucjp_variants;
 mod kddi;
 #[cfg(test)]
 mod tests;
@@ -142,8 +143,8 @@ fn encoding_rs_label(enc: crate::value::Encoding) -> Option<&'static [u8]> {
             "GB18030" => b"gb18030",
             "EUC-KR" | "CP949" => b"euc-kr",
             // EUC-TW and the DOS codepages other than IBM866 have no
-            // encoding_rs codec; IBM437 is served by the in-tree
-            // single-byte table instead.
+            // encoding_rs codec; the code pages are served by the
+            // in-tree single-byte tables instead (`single_byte_table`).
             _ => return None,
         },
         // Handled by callers as fast paths / no native codec.
@@ -2354,6 +2355,178 @@ pub(crate) fn single_byte_table(
         Some('\u{A4}'),
     ];
 
+    /// A table written as its 128 code points, `0` for a cell the
+    /// encoding assigns no character to (no high half holds U+0000).
+    const fn high_half(cells: [u16; 128]) -> [Option<char>; 128] {
+        let mut t = [None; 128];
+        let mut i = 0;
+        while i < 128 {
+            if cells[i] != 0 {
+                t[i] = char::from_u32(cells[i] as u32);
+            }
+            i += 1;
+        }
+        t
+    }
+
+    /// The DOS code pages left: Turkish, Portuguese, Icelandic, Hebrew,
+    /// Canadian French, Arabic, Nordic and Greek. CRuby converts all
+    /// eight and these are its tables, read off CRuby 4.0.9 byte by
+    /// byte; every one is one-to-one, so the way back is the same
+    /// table (#2668).
+    #[rustfmt::skip]
+    const IBM857: [Option<char>; 128] = high_half([
+        0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7,
+        0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x0131, 0x00C4, 0x00C5,
+        0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9,
+        0x0130, 0x00D6, 0x00DC, 0x00F8, 0x00A3, 0x00D8, 0x015E, 0x015F,
+        0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x011E, 0x011F,
+        0x00BF, 0x00AE, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x00C1, 0x00C2, 0x00C0,
+        0x00A9, 0x2563, 0x2551, 0x2557, 0x255D, 0x00A2, 0x00A5, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x00E3, 0x00C3,
+        0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x00A4,
+        0x00BA, 0x00AA, 0x00CA, 0x00CB, 0x00C8, 0x0000, 0x00CD, 0x00CE,
+        0x00CF, 0x2518, 0x250C, 0x2588, 0x2584, 0x00A6, 0x00CC, 0x2580,
+        0x00D3, 0x00DF, 0x00D4, 0x00D2, 0x00F5, 0x00D5, 0x00B5, 0x0000,
+        0x00D7, 0x00DA, 0x00DB, 0x00D9, 0x00EC, 0x00FF, 0x00AF, 0x00B4,
+        0x00AD, 0x00B1, 0x0000, 0x00BE, 0x00B6, 0x00A7, 0x00F7, 0x00B8,
+        0x00B0, 0x00A8, 0x00B7, 0x00B9, 0x00B3, 0x00B2, 0x25A0, 0x00A0,
+    ]);
+    #[rustfmt::skip]
+    const IBM860: [Option<char>; 128] = high_half([
+        0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E3, 0x00E0, 0x00C1, 0x00E7,
+        0x00EA, 0x00CA, 0x00E8, 0x00CD, 0x00D4, 0x00EC, 0x00C3, 0x00C2,
+        0x00C9, 0x00C0, 0x00C8, 0x00F4, 0x00F5, 0x00F2, 0x00DA, 0x00F9,
+        0x00CC, 0x00D5, 0x00DC, 0x00A2, 0x00A3, 0x00D9, 0x20A7, 0x00D3,
+        0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA,
+        0x00BF, 0x00D2, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+        0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F,
+        0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+        0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B,
+        0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+        0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4,
+        0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+        0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,
+        0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+    ]);
+    #[rustfmt::skip]
+    const IBM861: [Option<char>; 128] = high_half([
+        0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7,
+        0x00EA, 0x00EB, 0x00E8, 0x00D0, 0x00F0, 0x00DE, 0x00C4, 0x00C5,
+        0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00FE, 0x00FB, 0x00DD,
+        0x00FD, 0x00D6, 0x00DC, 0x00F8, 0x00A3, 0x00D8, 0x20A7, 0x0192,
+        0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00C1, 0x00CD, 0x00D3, 0x00DA,
+        0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+        0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F,
+        0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+        0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B,
+        0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+        0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4,
+        0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+        0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,
+        0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+    ]);
+    #[rustfmt::skip]
+    const IBM862: [Option<char>; 128] = high_half([
+        0x05D0, 0x05D1, 0x05D2, 0x05D3, 0x05D4, 0x05D5, 0x05D6, 0x05D7,
+        0x05D8, 0x05D9, 0x05DA, 0x05DB, 0x05DC, 0x05DD, 0x05DE, 0x05DF,
+        0x05E0, 0x05E1, 0x05E2, 0x05E3, 0x05E4, 0x05E5, 0x05E6, 0x05E7,
+        0x05E8, 0x05E9, 0x05EA, 0x00A2, 0x00A3, 0x00A5, 0x20A7, 0x0192,
+        0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA,
+        0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+        0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F,
+        0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+        0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B,
+        0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+        0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4,
+        0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+        0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,
+        0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+    ]);
+    #[rustfmt::skip]
+    const IBM863: [Option<char>; 128] = high_half([
+        0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00C2, 0x00E0, 0x00B6, 0x00E7,
+        0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x2017, 0x00C0, 0x00A7,
+        0x00C9, 0x00C8, 0x00CA, 0x00F4, 0x00CB, 0x00CF, 0x00FB, 0x00F9,
+        0x00A4, 0x00D4, 0x00DC, 0x00A2, 0x00A3, 0x00D9, 0x00DB, 0x0192,
+        0x00A6, 0x00B4, 0x00F3, 0x00FA, 0x00A8, 0x00B8, 0x00B3, 0x00AF,
+        0x00CE, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00BE, 0x00AB, 0x00BB,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+        0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F,
+        0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+        0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B,
+        0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+        0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4,
+        0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+        0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,
+        0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+    ]);
+    #[rustfmt::skip]
+    const IBM864: [Option<char>; 128] = high_half([
+        0x00B0, 0x00B7, 0x2219, 0x221A, 0x2592, 0x2500, 0x2502, 0x253C,
+        0x2524, 0x252C, 0x251C, 0x2534, 0x2510, 0x250C, 0x2514, 0x2518,
+        0x03B2, 0x221E, 0x03C6, 0x00B1, 0x00BD, 0x00BC, 0x2248, 0x00AB,
+        0x00BB, 0xFEF7, 0xFEF8, 0x0000, 0x0000, 0xFEFB, 0xFEFC, 0xFE73,
+        0x00A0, 0x00AD, 0xFE82, 0x00A3, 0x00A4, 0xFE84, 0x0000, 0x20AC,
+        0xFE8E, 0xFE8F, 0xFE95, 0xFE99, 0x060C, 0xFE9D, 0xFEA1, 0xFEA5,
+        0x0660, 0x0661, 0x0662, 0x0663, 0x0664, 0x0665, 0x0666, 0x0667,
+        0x0668, 0x0669, 0xFED1, 0x061B, 0xFEB1, 0xFEB5, 0xFEB9, 0x061F,
+        0x00A2, 0xFE80, 0xFE81, 0xFE83, 0xFE85, 0xFECA, 0xFE8B, 0xFE8D,
+        0xFE91, 0xFE93, 0xFE97, 0xFE9B, 0xFE9F, 0xFEA3, 0xFEA7, 0xFEA9,
+        0xFEAB, 0xFEAD, 0xFEAF, 0xFEB3, 0xFEB7, 0xFEBB, 0xFEBF, 0xFEC1,
+        0xFEC5, 0xFECB, 0xFECF, 0x00A6, 0x00AC, 0x00F7, 0x00D7, 0xFEC9,
+        0x0640, 0xFED3, 0xFED7, 0xFEDB, 0xFEDF, 0xFEE3, 0xFEE7, 0xFEEB,
+        0xFEED, 0xFEEF, 0xFEF3, 0xFEBD, 0xFECC, 0xFECE, 0xFECD, 0xFEE1,
+        0xFE7D, 0x0651, 0xFEE5, 0xFEE9, 0xFEEC, 0xFEF0, 0xFEF2, 0xFED0,
+        0xFED5, 0xFEF5, 0xFEF6, 0xFEDD, 0xFED9, 0xFEF1, 0x25A0, 0x0000,
+    ]);
+    #[rustfmt::skip]
+    const IBM865: [Option<char>; 128] = high_half([
+        0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7,
+        0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x00EC, 0x00C4, 0x00C5,
+        0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9,
+        0x00FF, 0x00D6, 0x00DC, 0x00F8, 0x00A3, 0x00D8, 0x20A7, 0x0192,
+        0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA,
+        0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00A4,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+        0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F,
+        0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+        0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B,
+        0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+        0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4,
+        0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+        0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,
+        0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0,
+    ]);
+    #[rustfmt::skip]
+    const IBM869: [Option<char>; 128] = high_half([
+        0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0386, 0x0000,
+        0x00B7, 0x00AC, 0x00A6, 0x2018, 0x2019, 0x0388, 0x2015, 0x0389,
+        0x038A, 0x03AA, 0x038C, 0x0000, 0x0000, 0x038E, 0x03AB, 0x00A9,
+        0x038F, 0x00B2, 0x00B3, 0x03AC, 0x00A3, 0x03AD, 0x03AE, 0x03AF,
+        0x03CA, 0x0390, 0x03CC, 0x03CD, 0x0391, 0x0392, 0x0393, 0x0394,
+        0x0395, 0x0396, 0x0397, 0x00BD, 0x0398, 0x0399, 0x00AB, 0x00BB,
+        0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x039A, 0x039B, 0x039C,
+        0x039D, 0x2563, 0x2551, 0x2557, 0x255D, 0x039E, 0x039F, 0x2510,
+        0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x03A0, 0x03A1,
+        0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x03A3,
+        0x03A4, 0x03A5, 0x03A6, 0x03A7, 0x03A8, 0x03A9, 0x03B1, 0x03B2,
+        0x03B3, 0x2518, 0x250C, 0x2588, 0x2584, 0x03B4, 0x03B5, 0x2580,
+        0x03B6, 0x03B7, 0x03B8, 0x03B9, 0x03BA, 0x03BB, 0x03BC, 0x03BD,
+        0x03BE, 0x03BF, 0x03C0, 0x03C1, 0x03C3, 0x03C2, 0x03C4, 0x0384,
+        0x00AD, 0x00B1, 0x03C5, 0x03C6, 0x03C7, 0x00A7, 0x03C8, 0x0385,
+        0x00B0, 0x00A8, 0x03C9, 0x03CB, 0x03B0, 0x03CE, 0x25A0, 0x00A0,
+    ]);
+
     use crate::value::Encoding as E;
     match enc {
         E::Iso8859(1) => Some(&ISO8859_1),
@@ -2373,6 +2546,14 @@ pub(crate) fn single_byte_table(
             "Windows-874" => Some(&WINDOWS874),
             "CP852" | "IBM852" => Some(&CP852),
             "CP855" | "IBM855" => Some(&CP855),
+            "IBM857" => Some(&IBM857),
+            "IBM860" => Some(&IBM860),
+            "IBM861" => Some(&IBM861),
+            "IBM862" => Some(&IBM862),
+            "IBM863" => Some(&IBM863),
+            "IBM864" => Some(&IBM864),
+            "IBM865" => Some(&IBM865),
+            "IBM869" => Some(&IBM869),
             "macRoman" => Some(&MACROMAN),
             "macCyrillic" => Some(&MACCYRILLIC),
             "macCroatian" => Some(&MACCROATIAN),
@@ -2844,10 +3025,46 @@ static CP51932_FIXUP: std::sync::LazyLock<JpFixup> = std::sync::LazyLock::new(||
     ..EUCJP_FIXUP
 });
 
+/// eucJP-ms is EUC-JP as Windows and the Unix vendors extended it: NEC
+/// row 13 in the two-byte plane, the IBM extensions in rows `F3` /
+/// `F4` of the three-byte one, the user-defined area in rows
+/// `F5..=FE` of both (`U+E000..=U+E757`), and the Windows reading of
+/// the cells JIS and Windows disagree on. The JIS X 0212 plane is
+/// EUC-JP's, so the fallback onto it stays. The tables are read off
+/// CRuby by `bin/gen-eucjp-variant-tables`; before them the encoding
+/// answered with EUC-JP's (#2668).
+static EUCJP_MS_FIXUP: JpFixup = JpFixup {
+    enc: crate::value::Encoding::EucJp(crate::value::euc_jp_variant_index("EUCJP_MS")),
+    decode: &eucjp_variants::EUCJP_MS_DECODE,
+    encode: &eucjp_variants::EUCJP_MS_ENCODE,
+    reject: &eucjp_variants::EUCJP_MS_REJECT,
+    ..EUCJP_FIXUP
+};
+
+/// EUC-JIS-2004 is JIS X 0213 in EUC form: plane 1 fills the rows JIS
+/// X 0208 leaves empty (`U+00E9` is `A9 DF` there), and the
+/// three-byte `0x8F` form is plane 2 rather than JIS X 0212, so every
+/// cell of that form is either in the table or has no character
+/// (#2668). The tables are read off CRuby by
+/// `bin/gen-eucjp-variant-tables`.
+static EUC_JIS_2004_FIXUP: JpFixup = JpFixup {
+    enc: crate::value::Encoding::EucJp(crate::value::euc_jp_variant_index("EUC_JIS_2004")),
+    second_plane: false,
+    decode: &eucjp_variants::EUC_JIS_2004_DECODE,
+    encode: &eucjp_variants::EUC_JIS_2004_ENCODE,
+    reject: &eucjp_variants::EUC_JIS_2004_REJECT,
+    dead_rows: &[(0x8f, 0x8f), (0xa9, 0xaf), (0xf5, 0xfe)],
+    ..EUCJP_FIXUP
+};
+
 pub(crate) fn jp_fixup(enc: crate::value::Encoding) -> Option<&'static JpFixup> {
     use crate::value::Encoding as E;
     match enc {
         E::EucJp(i) if i == crate::value::euc_jp_variant_index("CP51932") => Some(&CP51932_FIXUP),
+        E::EucJp(i) if i == crate::value::euc_jp_variant_index("EUCJP_MS") => Some(&EUCJP_MS_FIXUP),
+        E::EucJp(i) if i == crate::value::euc_jp_variant_index("EUC_JIS_2004") => {
+            Some(&EUC_JIS_2004_FIXUP)
+        }
         E::EucJp(_) => Some(&EUCJP_FIXUP),
         E::Sjis(0) => Some(&SJIS_FIXUP),
         // MacJapanese has no converter in CRuby at all, so it gets no
@@ -2900,9 +3117,13 @@ fn jp_decode_needs_fixup(fx: &JpFixup, bytes: &[u8]) -> bool {
                 }
                 pos += n;
             }
-            // Not a character: `encoding_rs` decides what to do with
-            // it, exactly as it does today.
-            _ => pos += 1,
+            // Not a character to this walk, so not the codec's to
+            // read either. For most of these that is nothing new —
+            // the encoding's own walk is the same one and has called
+            // the buffer broken already — but CP51932's converter
+            // refuses the `0x8F` lead its encoding accepts, and the
+            // codec would read the cell behind it as JIS X 0212.
+            _ => return true,
         }
     }
     false
@@ -3150,20 +3371,9 @@ pub(crate) fn cell_decode<'a>(
 /// non-UTF-8 source reaches the pivot as "<src> to UTF-8", except
 /// ISO-2022-JP, whose transcoder goes the long way round.
 pub(crate) fn pivot_chain(src_enc: crate::value::Encoding) -> String {
-    if let Some(chain) = jis_family_chain(src_enc, crate::value::Encoding::UTF8) {
-        chain_names(&chain)
-    } else if let Some(utf8_form) = carrier_utf8_form(src_enc) {
-        // A `UTF8-*` carrier reads straight into UTF-8; an `SJIS-*`
-        // one goes through its vendor's `UTF8-*` first (#1530).
-        if utf8_form == src_enc {
-            format!("{} to UTF-8", src_enc.name())
-        } else {
-            format!("{} to {} to UTF-8", src_enc.name(), utf8_form.name())
-        }
-    } else if src_enc == crate::value::Encoding::EUC_JP {
-        "EUC-JP to UTF-8".to_string()
-    } else {
-        format!("{} to UTF-8", src_enc.name())
+    match econv_path(src_enc, crate::value::Encoding::UTF8) {
+        Some(chain) => chain_names(&chain),
+        None => format!("{} to UTF-8", src_enc.name()),
     }
 }
 
@@ -3565,8 +3775,9 @@ pub(crate) fn transcoder_spelling(name: &str) -> String {
 ///
 /// Every name in the message is a transcoder's spelling
 /// ([`transcoder_spelling`]), the ends included — and `UTF8-DoCoMo`
-/// is `UTF8-DOCOMO` when it is the hop *out of* `SJIS-DOCOMO`, whose
-/// table spells it so. With the ends spelled that way, a conversion of
+/// is `UTF8-DOCOMO` when it is the hop *out of* `SJIS-DOCOMO`, or the
+/// source of a conversion whose first hop is *into* it: that pair's
+/// tables spell it so. With the ends spelled that way, a conversion of
 /// one hop is always the short form, `U+3042 from UTF-8 to
 /// WINDOWS-1252`: `make_econv_exception` writes the chain out only
 /// when the failing hop's names differ from the converter's.
@@ -3578,6 +3789,15 @@ pub(crate) fn canonical_econv_message(msg: String) -> String {
     for i in 2..words.len() {
         if words[i] == "UTF8-DoCoMo" && words[i - 1] == "to" && words[i - 2] == "SJIS-DOCOMO" {
             words[i] = "UTF8-DOCOMO".to_string();
+        }
+        // The same table the other way round names the chain's first
+        // encoding when the conversion starts there.
+        if words[i - 2] == "from"
+            && words[i - 1] == "UTF8-DoCoMo"
+            && words[i] == "to"
+            && words.get(i + 1).is_some_and(|w| w == "SJIS-DOCOMO")
+        {
+            words[i - 1] = "UTF8-DOCOMO".to_string();
         }
     }
     let msg = words.join(" ");
@@ -3594,6 +3814,50 @@ pub(crate) fn canonical_econv_message(msg: String) -> String {
     msg
 }
 
+/// An undefined-conversion message that names one hop, reworded to
+/// name the whole conversion from `src` to `dst` when that hop is one
+/// of several on CRuby's path between them ([`econv_path`]).
+///
+/// `"\xA9\xDF" from CP51932 to UTF-8` is how the stage that reads
+/// CP51932 words it, knowing only itself; in a conversion to Shift_JIS
+/// CRuby says `"\xA9\xDF" to UTF-8 in conversion from CP51932 to UTF-8
+/// to Shift_JIS`. A message that already names a chain is widened the
+/// same way when its chain is a part of the whole. `None` for anything
+/// else: a message that is not of this kind, a hop that is not on the
+/// path, a conversion of one hop.
+pub(crate) fn name_whole_chain(
+    msg: &str,
+    src: crate::value::Encoding,
+    dst: crate::value::Encoding,
+) -> Option<String> {
+    let (what, a, b) = if let Some((head, chain)) = msg.split_once(" in conversion from ") {
+        let (what, b) = head.rsplit_once(" to ")?;
+        let hops: Vec<&str> = chain.split(" to ").collect();
+        let at = hops.iter().position(|h| h.eq_ignore_ascii_case(b))?;
+        (what, *hops.get(at.checked_sub(1)?)?, b)
+    } else {
+        let (head, b) = msg.rsplit_once(" to ")?;
+        let (what, a) = head.rsplit_once(" from ")?;
+        (what, a, b)
+    };
+    if what.contains(' ') || a.contains(' ') || b.contains(' ') {
+        return None;
+    }
+    let path = econv_path(src, dst)?;
+    if path.len() < 3 {
+        return None;
+    }
+    let names: Vec<String> = (0..path.len()).map(|i| chain_hop_name(&path, i)).collect();
+    let at = (1..names.len())
+        .find(|&i| names[i].eq_ignore_ascii_case(b) && names[i - 1].eq_ignore_ascii_case(a))?;
+    let whole = canonical_econv_message(format!(
+        "{what} to {} in conversion from {}",
+        names[at],
+        names.join(" to ")
+    ));
+    (whole != msg).then_some(whole)
+}
+
 /// `"\xEE\x97\x8D" from UTF8-KDDI to UTF-8`, `"\xEE\x97\x8D" to UTF-8 in
 /// conversion from SJIS-KDDI to UTF8-KDDI to UTF-8 to EUC-JP`: a
 /// carrier emoji with no Unicode meaning is refused on the way out of
@@ -3604,21 +3868,14 @@ pub(crate) fn carrier_no_unicode_message(
     src_enc: crate::value::Encoding,
     dst_enc: crate::value::Encoding,
 ) -> String {
-    let quoted = quote_error_bytes(pua);
-    if dst_enc == crate::value::Encoding::UTF8 && carrier_utf8_form(src_enc) == Some(src_enc) {
-        format!("{quoted} from {} to UTF-8", src_enc.name())
-    } else if dst_enc == crate::value::Encoding::UTF8 {
-        format!(
-            "{quoted} to UTF-8 in conversion from {}",
-            pivot_chain(src_enc)
-        )
-    } else {
-        format!(
-            "{quoted} to UTF-8 in conversion from {} to {}",
-            pivot_chain(src_enc),
-            transcoder_spelling(dst_enc.name())
-        )
-    }
+    // One wording for every length of chain: a conversion of one hop
+    // is put in the short form where the message is finished
+    // (`canonical_econv_message`).
+    format!(
+        "{} to UTF-8 in conversion from {}",
+        quote_error_bytes(pua),
+        conversion_chain(src_enc, dst_enc)
+    )
 }
 
 /// The `UTF8-*` spelling of a carrier's character, when the character
@@ -3765,22 +4022,46 @@ pub(crate) fn stateless_iso2022jp(enc: crate::value::Encoding) -> Option<crate::
 }
 
 /// The same for a character that never reached EUC-JP: the hop that
-/// gave up is `… → EUC-JP`, and the chain carries the UTF-8 pivot
-/// when the source needs one.
+/// gave up is `… → EUC-JP`, and the chain is the whole conversion's,
+/// with the UTF-8 pivot when the source needs one.
 pub(crate) fn undefined_before_eucjp_message(
     c: char,
     src_enc: crate::value::Encoding,
     dst_enc: crate::value::Encoding,
 ) -> String {
-    let chain = if src_enc.is_utf8_compatible() {
-        src_enc.name().to_string()
-    } else {
-        pivot_chain(src_enc)
-    };
     format!(
-        "U+{:04X} to EUC-JP in conversion from {chain} to EUC-JP to {}",
+        "U+{:04X} to EUC-JP in conversion from {}",
         c as u32,
-        dst_enc.name()
+        conversion_chain(src_enc, dst_enc)
+    )
+}
+
+/// The whole of a conversion as an error message spells it after `in
+/// conversion from`: every hop of [`econv_path`].
+pub(crate) fn conversion_chain(
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+) -> String {
+    let chain = econv_path(src_enc, dst_enc).unwrap_or_else(|| vec![src_enc, dst_enc]);
+    chain_names(&chain)
+}
+
+/// A character an `SJIS-*` carrier has no cell for. The hop that gave
+/// up reads the vendor's `UTF8-*` form, not UTF-8, so CRuby quotes the
+/// character's bytes rather than naming its code point, and the chain
+/// carries that hop: `"\xC3\xA9" to SJIS-DOCOMO in conversion from
+/// ISO-8859-1 to UTF-8 to UTF8-DoCoMo to SJIS-DOCOMO` (#2668).
+pub(crate) fn sjis_carrier_undefined_message(
+    c: char,
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+) -> String {
+    let mut buf = [0u8; 4];
+    format!(
+        "{} to {} in conversion from {}",
+        quote_error_bytes(c.encode_utf8(&mut buf).as_bytes()),
+        dst_enc.name(),
+        conversion_chain(src_enc, dst_enc)
     )
 }
 
@@ -8859,6 +9140,8 @@ pub(crate) fn binary_string(bytes: &[u8]) -> Value {
 /// UTF-8`; and `CP50220 — CP51932 — UTF-8` (CP50221 likewise). A
 /// conversion walks its line, so the cells never become Unicode
 /// unless the other end is outside the family (#1609, #1520, #1530).
+/// The hops themselves are [`econv_path`]'s; this is the question of
+/// whether the pair is one of the family's.
 pub(crate) fn jis_family_chain(
     src: crate::value::Encoding,
     dst: crate::value::Encoding,
@@ -8867,84 +9150,126 @@ pub(crate) fn jis_family_chain(
     if src == dst {
         return None;
     }
-    let jis = [E::Iso2022Jp, stateless_enc(), E::EUC_JP, E::Sjis(0)];
-    let kddi = [
-        crate::value::Encoding::Other(7),
+    // The members that make a pair this function's business: the
+    // stateful and stateless spellings and IBM037, not the ordinary
+    // encodings their lines pass through.
+    let own = [
+        E::Iso2022Jp,
+        stateless_enc(),
+        E::Other(7),
         stateless_kddi_enc(),
-        utf8_kddi_enc(),
-        E::UTF8,
+        E::Other(1),
+        E::Other(2),
+        ibm037_enc(),
     ];
-    let cp50220 = [E::Other(1), cp51932_enc(), E::UTF8];
-    let cp50221 = [E::Other(2), cp51932_enc(), E::UTF8];
-    let ebcdic = [ibm037_enc(), E::Iso8859(1), E::UTF8];
-    // Each line, the index of its gateway to the pivot (EUC-JP has a
-    // hop to UTF-8; the other lines end at UTF-8 itself), and how many
-    // of its members make a pair this function's business — the
-    // stateful and stateless spellings, not the ordinary encodings a
-    // line passes through.
-    let lines: [(&[E], usize, usize); 5] = [
-        (&jis, 2, 2),
-        (&kddi, 3, 2),
-        (&cp50220, 2, 1),
-        (&cp50221, 2, 1),
-        (&ebcdic, 2, 1),
-    ];
-    let (line, gateway) = lines
-        .iter()
-        .find(|(l, _, own)| l[..*own].contains(&src) || l[..*own].contains(&dst))
-        .map(|(l, g, _)| (*l, *g))?;
-    let rank = |e: crate::value::Encoding| line.iter().position(|&x| x == e);
-    let mut hops: Vec<crate::value::Encoding> = Vec::new();
-    match (rank(src), rank(dst)) {
-        (Some(a), Some(b)) => {
-            let mut i = a;
-            hops.push(line[i]);
-            while i != b {
-                i = if b > i { i + 1 } else { i - 1 };
-                hops.push(line[i]);
-            }
-        }
-        // Into the line from outside: reach its gateway first, which
-        // is the only member with a hop to the pivot — by the source's
-        // own line when it is on one (#1530).
-        (None, Some(b)) => {
-            match jis_family_chain(src, E::UTF8) {
-                Some(pre) => hops.extend(pre),
-                None => {
-                    hops.push(src);
-                    if src != E::UTF8 {
-                        hops.push(E::UTF8);
-                    }
-                }
-            }
-            let mut i = gateway;
-            hops.push(line[i]);
-            while i != b {
-                i -= 1;
-                hops.push(line[i]);
-            }
-        }
-        (Some(a), None) => {
-            let mut i = a;
-            hops.push(line[i]);
-            while i != gateway {
-                i += 1;
-                hops.push(line[i]);
-            }
-            match jis_family_chain(E::UTF8, dst) {
-                Some(post) => hops.extend(post),
-                None => {
-                    if dst != E::UTF8 {
-                        hops.push(E::UTF8);
-                    }
-                    hops.push(dst);
-                }
-            }
-        }
-        (None, None) => return None,
+    if !own.contains(&src) && !own.contains(&dst) {
+        return None;
     }
-    hops.dedup();
-    (hops.len() >= 2).then_some(hops)
+    econv_path(src, dst)
+}
+
+/// The encodings a conversion from `src` to `dst` passes through, both
+/// ends included: what `Encoding::Converter.search_convpath` answers
+/// and what an error message spells after `in conversion from`.
+///
+/// CRuby finds it by a breadth-first search over its transcoders, and
+/// so does this, over the same graph. Nearly every encoding has one
+/// transcoder each way, to and from UTF-8; the rest hang off one that
+/// does — ISO-2022-JP off stateless-ISO-2022-JP off EUC-JP, CP50220 /
+/// CP50221 off CP51932, IBM037 off ISO-8859-1, a carrier's `SJIS-*`
+/// and ISO-2022-JP-KDDI's line off its `UTF8-*` — and a few pairs
+/// have a transcoder of their own that saves the pivot (EUC-JP and
+/// Shift_JIS, the three `UTF8-*` carriers among themselves). No pair
+/// has two shortest paths, so the search needs no tie-break. `None`
+/// for a pair with no path, and for `src == dst` (#2668).
+pub(crate) fn econv_path(
+    src: crate::value::Encoding,
+    dst: crate::value::Encoding,
+) -> Option<Vec<crate::value::Encoding>> {
+    use crate::value::Encoding as E;
+    use crate::value::{
+        SJIS_DOCOMO, SJIS_KDDI, SJIS_SOFTBANK, UTF8_DOCOMO, UTF8_KDDI, UTF8_SOFTBANK,
+    };
+    if src == dst {
+        return None;
+    }
+    let iso2022jp_kddi = E::Other(7);
+    let (cp50220, cp50221) = (E::Other(1), E::Other(2));
+    let utf8 = |i| E::Utf8(i);
+    let sjis = |i| E::Sjis(i);
+    // The transcoders that do not have UTF-8 at one end; each exists
+    // in both directions.
+    let direct = [
+        (E::EUC_JP, E::Sjis(0)),
+        (E::EUC_JP, stateless_enc()),
+        (stateless_enc(), E::Iso2022Jp),
+        (cp51932_enc(), cp50220),
+        (cp51932_enc(), cp50221),
+        (E::Iso8859(1), ibm037_enc()),
+        (utf8(UTF8_DOCOMO), sjis(SJIS_DOCOMO)),
+        (utf8(UTF8_KDDI), sjis(SJIS_KDDI)),
+        (utf8(UTF8_SOFTBANK), sjis(SJIS_SOFTBANK)),
+        (utf8(UTF8_DOCOMO), utf8(UTF8_KDDI)),
+        (utf8(UTF8_DOCOMO), utf8(UTF8_SOFTBANK)),
+        (utf8(UTF8_KDDI), utf8(UTF8_SOFTBANK)),
+        (utf8(UTF8_KDDI), stateless_kddi_enc()),
+        (stateless_kddi_enc(), iso2022jp_kddi),
+    ];
+    // The far ends of those lines, which reach UTF-8 only through
+    // their neighbour.
+    let off_pivot = [
+        E::Iso2022Jp,
+        stateless_enc(),
+        cp50220,
+        cp50221,
+        ibm037_enc(),
+        sjis(SJIS_DOCOMO),
+        sjis(SJIS_KDDI),
+        sjis(SJIS_SOFTBANK),
+        stateless_kddi_enc(),
+        iso2022jp_kddi,
+    ];
+    let pivots = |e: E| e != E::UTF8 && has_codec(e) && !off_pivot.contains(&e);
+    let linked = |a: E, b: E| {
+        direct.contains(&(a, b))
+            || direct.contains(&(b, a))
+            || (a == E::UTF8 && pivots(b))
+            || (b == E::UTF8 && pivots(a))
+    };
+    // Every path runs over the two ends, the pivot and the encodings
+    // with a transcoder of their own, so those are all the nodes.
+    let mut nodes = vec![src, dst, E::UTF8];
+    for (a, b) in direct {
+        for e in [a, b] {
+            if !nodes.contains(&e) {
+                nodes.push(e);
+            }
+        }
+    }
+    let mut parent: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut seen = vec![false; nodes.len()];
+    seen[0] = true;
+    let mut queue = std::collections::VecDeque::from([0usize]);
+    while let Some(at) = queue.pop_front() {
+        if at == 1 {
+            let mut path = vec![dst];
+            let mut i = at;
+            while let Some(p) = parent[i] {
+                path.push(nodes[p]);
+                i = p;
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for next in 0..nodes.len() {
+            if !seen[next] && linked(nodes[at], nodes[next]) {
+                seen[next] = true;
+                parent[next] = Some(at);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
 }
 
 /// Encoding names that CRuby flags as "dummy" — registered but not

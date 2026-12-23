@@ -132,7 +132,7 @@ fn newly_registered_encodings_match_cruby() {
 fn the_euc_jp_family_keeps_its_own_names() {
     // `eucJP-ms`, `CP51932` and `EUC-JIS-2004` share EUC-JP's byte
     // structure exactly — checked over every one- and two-byte
-    // sequence against CRuby — and differ only in vendor mapping
+    // sequence against CRuby — and differ only in their mapping
     // tables. They used to collapse onto EUC-JP, so a string asked
     // to be `CP51932` came back labelled `EUC-JP` while
     // `Encoding.find` answered correctly (#1562).
@@ -770,14 +770,10 @@ fn stateless_iso_2022_jp_converts_through_euc_jp() {
 
 #[test]
 fn the_euc_jp_family_converts_under_its_own_name() {
-    // Naming an encoding monoruby only approximates is safe here
-    // because the cases it cannot do *raise*: every byte it
-    // produces is CRuby's, and the vendor-extension characters
-    // CRuby maps through the per-vendor tables (U+FF5E, U+2460,
-    // U+3231) are an honest UndefinedConversionError rather than
-    // EUC-JP's bytes under another name. That is what the UTF-8
-    // family fails — it silently yields plain UTF-8 — and why
-    // those names are still not preserved (#1562).
+    // The characters all four spell alike. (When this was written the
+    // variants converted through EUC-JP's table and raised for the
+    // characters their own tables place elsewhere; they carry those
+    // tables now, #2668 — `tests/encode_ibm_euc_tables.rs`.)
     crate::tests::run_test_once(
         r##"
             ["A", "\uFFE5", "\u3042", "\u4E2D"].map { |ch|

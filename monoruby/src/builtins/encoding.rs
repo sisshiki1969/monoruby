@@ -3516,9 +3516,12 @@ fn conversion_error_message(
     src_enc: crate::value::Encoding,
     dst_enc: crate::value::Encoding,
 ) -> String {
-    canonical_econv_message(conversion_error_message_as_named(
+    let msg = canonical_econv_message(conversion_error_message_as_named(
         result, meta, src_enc, dst_enc,
-    ))
+    ));
+    // A stage words its own hop; the converter's path is the whole
+    // conversion (#2668).
+    crate::value::transcode::name_whole_chain(&msg, src_enc, dst_enc).unwrap_or(msg)
 }
 
 fn conversion_error_message_as_named(
@@ -3705,7 +3708,7 @@ fn build_last_error_object(vm: &mut Executor, globals: &mut Globals, recv: Conve
     let _ = globals.store.set_ivar(
         obj,
         IdentId::get_id("/source_encoding_name"),
-        Value::string(err.stage_src),
+        Value::string(err.stage_src.clone()),
     );
     let _ = globals.store.set_ivar(
         obj,
@@ -3713,14 +3716,19 @@ fn build_last_error_object(vm: &mut Executor, globals: &mut Globals, recv: Conve
         Value::string(err.stage_dst),
     );
     // `UndefinedConversionError#error_char`: the offending character,
-    // whose bytes `stream_convert` stored UTF-8-encoded (the stage
-    // source encoding for every path that can reach an undef error).
-    if matches!(kind, StreamConvertResult::UndefinedConversion)
-        && let Ok(text) = String::from_utf8(err.error_bytes)
-    {
+    // which is the error bytes in the encoding the failing hop reads
+    // (`UTF8-KDDI` for a character the hop into
+    // stateless-ISO-2022-JP-KDDI refused, #2668).
+    if matches!(kind, StreamConvertResult::UndefinedConversion) {
+        let enc = crate::value::Encoding::try_from_str(&err.stage_src)
+            .unwrap_or(crate::value::Encoding::UTF8);
+        let text = Value::string_from_inner(crate::value::RStringInner::from_encoding(
+            &err.error_bytes,
+            enc,
+        ));
         let _ = globals
             .store
-            .set_ivar(obj, IdentId::get_id("/error_char"), Value::string(text));
+            .set_ivar(obj, IdentId::get_id("/error_char"), text);
     }
     vm.temp_clear(temp);
     obj
@@ -4344,10 +4352,11 @@ fn converter_asciicompat_encoding(
 /// - search_convpath(src, dst) -> Array
 ///
 /// Returns the list of encoding pairs the converter would walk
-/// through. monoruby's transcoder is direct (decode src → UTF-8 →
-/// encode dst, all in a single step), so for any supported pair
-/// we report `[[src, dst]]`. Pairs `Encoding::Converter.new`
-/// would reject raise `ConverterNotFoundError`, mirroring CRuby.
+/// through. monoruby's transcoder has no such steps of its own, so the
+/// answer is CRuby's path between the two (`transcode::econv_path`,
+/// its search over the transcoders CRuby has). Pairs
+/// `Encoding::Converter.new` would reject raise
+/// `ConverterNotFoundError`, mirroring CRuby.
 ///
 #[monoruby_builtin]
 fn converter_search_convpath(
@@ -4387,38 +4396,17 @@ fn build_convpath(
     dst: crate::value::Encoding,
     crlf: bool,
 ) -> Value {
-    use crate::value::Encoding as E;
     let mut elems: Vec<Value> = vec![];
-    // The JIS family reaches Unicode through each other, not through
-    // the pivot: ISO-2022-JP writes stateless-ISO-2022-JP, which
-    // writes EUC-JP, which writes Shift_JIS — and only EUC-JP has a
-    // hop to UTF-8 at all (#1609).
-    if let Some(chain) = jis_family_chain(src, dst) {
-        for pair in chain.windows(2) {
-            elems.push(Value::array2(
-                encoding_value(globals, pair[0]),
-                encoding_value(globals, pair[1]),
-            ));
-        }
-    } else if src == E::UTF8
-        || dst == E::UTF8
-        || src == dst
-        // EUC-JP ↔ Shift_JIS is one step: CRuby has a converter that
-        // maps the shared JIS X 0208 plane directly (#1460).
-        || jis_direct_from_euc(src, dst).is_some()
-    {
+    // CRuby's own search over its transcoders: most pairs pivot
+    // through UTF-8, the JIS family and the carriers reach it through
+    // each other, and a few pairs have a transcoder that saves the
+    // pivot (#1609, #1460, #2668). A pair it has no path for has been
+    // refused before this, except `src == dst`, which is one step.
+    let chain = econv_path(src, dst).unwrap_or_else(|| vec![src, dst]);
+    for pair in chain.windows(2) {
         elems.push(Value::array2(
-            encoding_value(globals, src),
-            encoding_value(globals, dst),
-        ));
-    } else {
-        elems.push(Value::array2(
-            encoding_value(globals, src),
-            encoding_value(globals, E::UTF8),
-        ));
-        elems.push(Value::array2(
-            encoding_value(globals, E::UTF8),
-            encoding_value(globals, dst),
+            encoding_value(globals, pair[0]),
+            encoding_value(globals, pair[1]),
         ));
     }
     if crlf {
@@ -4735,7 +4723,16 @@ fn parse_enc_err_pair(msg: &str) -> Option<(String, String)> {
     {
         let hops: Vec<&str> = chain.split(" to ").map(str::trim).collect();
         if let Some(i) = hops.iter().skip(1).position(|h| *h == hop_dst.trim()) {
-            return Some((hops[i].to_string(), hop_dst.trim().to_string()));
+            // The chain spells an encoding as the transcoder *into* it
+            // does; the hop's own transcoder can spell its source
+            // another way, and DoCoMo's two do: `UTF8-DOCOMO` next to
+            // `SJIS-DOCOMO`, `UTF8-DoCoMo` next to anything else.
+            let src = match (hops[i], hop_dst.trim()) {
+                ("UTF8-DoCoMo", "SJIS-DOCOMO") => "UTF8-DOCOMO",
+                ("UTF8-DOCOMO", dst) if dst != "SJIS-DOCOMO" => "UTF8-DoCoMo",
+                (src, _) => src,
+            };
+            return Some((src.to_string(), hop_dst.trim().to_string()));
         }
     }
     if let Some(rest) = msg.split_once(" from ").map(|(_, b)| b)
@@ -4890,7 +4887,47 @@ fn enc_err_error_char(
             return Ok(Value::string(c.to_string()));
         }
     }
+    // A hop that does not read UTF-8 quotes the character's bytes
+    // instead (`"\x8F\xAB\xB1" to stateless-ISO-2022-JP in conversion
+    // from …`), and the character is those bytes in the encoding the
+    // hop reads (#2668).
+    if let Some(bytes) = unquote_error_bytes(&msg) {
+        let enc = parse_enc_err_pair(&msg)
+            .and_then(|(src, _)| crate::value::Encoding::try_from_str(&src).ok())
+            .unwrap_or(crate::value::Encoding::Ascii8);
+        return Ok(Value::string_from_inner(
+            crate::value::RStringInner::from_encoding(&bytes, enc),
+        ));
+    }
     Ok(Value::string_from_str(""))
+}
+
+/// The bytes a message opens with when it quotes them
+/// (`quote_error_bytes`'s rendering, read back).
+fn unquote_error_bytes(msg: &str) -> Option<Vec<u8>> {
+    let mut it = msg.strip_prefix('"')?.bytes();
+    let mut out = vec![];
+    loop {
+        match it.next()? {
+            b'"' => return Some(out),
+            b'\\' => match it.next()? {
+                b'x' => {
+                    let hex = [it.next()?, it.next()?];
+                    out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+                }
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b't' => out.push(0x09),
+                b'n' => out.push(0x0a),
+                b'v' => out.push(0x0b),
+                b'f' => out.push(0x0c),
+                b'r' => out.push(0x0d),
+                b'e' => out.push(0x1b),
+                other => out.push(other),
+            },
+            b => out.push(b),
+        }
+    }
 }
 
 /// `Encoding::InvalidByteSequenceError#incomplete_input?` —

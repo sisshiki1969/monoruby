@@ -515,10 +515,12 @@ pub enum Encoding {
     /// every byte is "valid" in the encoding.
     Iso8859(u8),
     /// EUC-JP and the encodings that share its byte structure exactly
-    /// and differ only in vendor mapping tables monoruby does not
-    /// carry: `eucJP-ms`, `CP51932`, `stateless-ISO-2022-JP`,
-    /// `EUC-JIS-2004` and `stateless-ISO-2022-JP-KDDI`. ASCII-compatible
-    /// multibyte.
+    /// and differ in their mapping tables: `eucJP-ms`, `CP51932`,
+    /// `stateless-ISO-2022-JP`, `EUC-JIS-2004` and
+    /// `stateless-ISO-2022-JP-KDDI`. ASCII-compatible multibyte. Each
+    /// converts with its own table (`transcode::jp_fixup`: `CP51932`'s
+    /// NEC / IBM rows, `eucJP-ms`'s vendor rows and user-defined area,
+    /// `EUC-JIS-2004`'s JIS X 0213, #2668).
     ///
     /// The payload indexes [`EUC_JP_VARIANTS`] and decides the name
     /// only — as `Sjis`'s does for Windows-31J and MacJapanese. Without
@@ -6376,6 +6378,26 @@ pub(crate) fn transcode_bytes_with_opts(
     opts: &TranscodeOpts,
     store: &Store,
 ) -> Result<Vec<u8>> {
+    transcode_bytes_one_level(src_bytes, src_enc, dst_enc, opts, store).map_err(|mut err| {
+        // The stage that refused may have known only its own hop. The
+        // message names the whole conversion, and this is where it is
+        // known: at every level, so a wrapper's inner conversion is
+        // widened again by the wrapper's own (#2668).
+        let named = opts.report_src.unwrap_or(src_enc);
+        if let Some(msg) = transcode::name_whole_chain(err.message(), named, dst_enc) {
+            err.set_msg(msg);
+        }
+        err
+    })
+}
+
+fn transcode_bytes_one_level(
+    src_bytes: &[u8],
+    src_enc: crate::value::Encoding,
+    dst_enc: crate::value::Encoding,
+    opts: &TranscodeOpts,
+    store: &Store,
+) -> Result<Vec<u8>> {
     use crate::value::Encoding as E;
     // A replacement the destination cannot spell is refused here,
     // before any of the input is read, because that is where CRuby
@@ -6760,7 +6782,11 @@ pub(crate) fn transcode_bytes_with_opts(
                 }
                 Err(c) => Err(MonorubyErr::undefined_conversion_error(
                     store,
-                    undefined_char_message(c, opts.report_src.unwrap_or(src_enc), dst_enc),
+                    transcode::sjis_carrier_undefined_message(
+                        c,
+                        opts.report_src.unwrap_or(src_enc),
+                        dst_enc,
+                    ),
                 )),
             };
         }
@@ -6976,7 +7002,11 @@ pub(crate) fn transcode_bytes_with_opts(
                     match first_char_eucjp_refuses(src_bytes, src_enc, store) {
                         Some(c) => MonorubyErr::undefined_conversion_error(
                             store,
-                            undefined_before_eucjp_message(c, src_enc, stateless),
+                            undefined_before_eucjp_message(
+                                c,
+                                opts.report_src.unwrap_or(src_enc),
+                                stateless,
+                            ),
                         ),
                         None => e,
                     }
@@ -7032,7 +7062,11 @@ pub(crate) fn transcode_bytes_with_opts(
                     }
                     Err(MonorubyErr::undefined_conversion_error(
                         store,
-                        undefined_stateless_cell_message(cell, src_enc, stateless),
+                        undefined_stateless_cell_message(
+                            cell,
+                            opts.report_src.unwrap_or(src_enc),
+                            stateless,
+                        ),
                     ))
                 }
             };
@@ -7791,7 +7825,7 @@ fn wrapper_dst_error(
     if !matches!(kind, StreamConvertResult::UndefinedConversion) {
         return e;
     }
-    wrapper_dst_undefined(&mut meta, src_enc, dst_enc, w);
+    wrapper_dst_undefined(&mut meta, opts.report_src.unwrap_or(src_enc), dst_enc, w);
     match meta.message {
         Some(msg) => MonorubyErr::undefined_conversion_error(store, msg),
         None => e,
@@ -7871,11 +7905,12 @@ fn undefined_stateless_cell_message(
     if src_enc == crate::value::Encoding::EUC_JP {
         format!("{bytes} from EUC-JP to {}", dst_enc.name())
     } else {
+        // Every hop the source takes to get to EUC-JP is named, the
+        // UTF-8 pivot included (#2668).
         format!(
-            "{bytes} to {} in conversion from {} to EUC-JP to {}",
+            "{bytes} to {} in conversion from {}",
             dst_enc.name(),
-            src_enc.name(),
-            dst_enc.name()
+            transcode::conversion_chain(src_enc, dst_enc)
         )
     }
 }
@@ -8024,12 +8059,14 @@ fn carrier_hop(
                 }
                 // `text` is already Unicode, so what is left is the
                 // ordinary conversion into the destination form —
-                // which is where its own table runs.
+                // which is where its own table runs. A refusal there
+                // is worded against the conversion that was asked
+                // for.
                 None => transcode_bytes_with_opts(
                     c.to_string().as_bytes(),
                     crate::value::Encoding::UTF8,
                     to,
-                    opts,
+                    &reporting_as(opts, src_enc),
                     store,
                 )
                 .or_else(|e| {
@@ -8298,6 +8335,15 @@ fn name_pivot_destination(
 ) -> MonorubyErr {
     let one_hop = format!(" from {} to UTF-8", src_enc.name());
     let Some(quoted) = err.message().strip_suffix(&one_hop) else {
+        // A failure further up a chain that ends at the pivot (`"\xEE\x9B\xB1"
+        // to UTF-8 in conversion from SJIS-DOCOMO to UTF8-DOCOMO to UTF-8`)
+        // names the whole path, so the destination goes on its end.
+        if err.message().contains(" in conversion from ") && err.message().ends_with(" to UTF-8") {
+            let msg = format!("{} to {}", err.message(), dst_enc.name());
+            let mut err = err;
+            err.set_msg(msg);
+            return err;
+        }
         return err;
     };
     let msg = format!(
