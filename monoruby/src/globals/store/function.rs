@@ -6,7 +6,9 @@ pub(crate) const FUNCDATA_META: u64 = std::mem::offset_of!(FuncData, meta) as _;
 pub(crate) const FUNCDATA_PC: u64 = std::mem::offset_of!(FuncData, pc) as _;
 pub(crate) const FUNCDATA_OFS: u64 = std::mem::offset_of!(FuncData, ofs) as _;
 pub(crate) const FUNCDATA_MIN: u64 = std::mem::offset_of!(FuncData, min) as _;
-//pub(crate) const FUNCDATA_MAX: u64 = std::mem::offset_of!(FuncData, max) as _;
+pub(crate) const FUNCDATA_MAX: u64 = std::mem::offset_of!(FuncData, max) as _;
+pub(crate) const FUNCDATA_INL_MIN: u64 = std::mem::offset_of!(FuncData, inl_min) as _;
+pub(crate) const FUNCDATA_INL_FILL: u64 = std::mem::offset_of!(FuncData, inl_fill) as _;
 
 pub(crate) const META_FUNCID: u64 = std::mem::offset_of!(Meta, func_id) as _;
 pub(crate) const META_REGNUM: u64 = std::mem::offset_of!(Meta, reg_num) as _;
@@ -63,7 +65,17 @@ pub(crate) struct FuncData {
     ofs: u16,
     min: u16,
     max: u16,
-    _padding: u32,
+    /// The fewest positional arguments the interpreter binds in line
+    /// for a call site that passes positional arguments only
+    /// (`vm_call`): the required count of a method or native function
+    /// that has no rest, post, required-keyword or `**` parameter,
+    /// `u16::MAX` (no count reaches it) for every other function. The
+    /// most is `max`.
+    inl_min: u16,
+    /// For such a function, the last parameter slot the in-line binding
+    /// leaves unset (`None`): the optional positionals not passed and
+    /// every keyword.
+    inl_fill: u16,
 }
 
 impl FuncData {
@@ -1022,6 +1034,12 @@ impl FuncInfo {
         let name = name.into();
         let min = params.req_num() as u16;
         let max = params.max_positional_args() as u16;
+        let inline_bind = !meta.is_block_style()
+            && params.is_rest().is_none()
+            && params.post_num() == 0
+            && params.kw_rest.is_none()
+            && !params.forbid_keyword()
+            && params.required_kw_num() == 0;
         let mut data = FuncData {
             codeptr: None,
             pc: None,
@@ -1029,7 +1047,8 @@ impl FuncInfo {
             ofs: 0,
             min,
             max,
-            _padding: 0,
+            inl_min: if inline_bind { min } else { u16::MAX },
+            inl_fill: max + params.kw_names.len() as u16,
         };
         // The stack reservation (`ofs`) must cover the *whole* callee
         // frame — `reg_num` slots — not just the positional args. For a
@@ -1389,6 +1408,7 @@ impl FuncInfo {
     }
 
     pub(crate) fn set_ruby2_keywords(&mut self) {
+        self.data.inl_min = u16::MAX;
         self.ext.ruby2_keywords = true;
     }
 

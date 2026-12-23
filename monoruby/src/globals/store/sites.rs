@@ -938,6 +938,19 @@ impl CallSiteInfo {
         }
     }
 
+    /// No splat, no keyword and no `**hash` at this site.
+    pub(crate) fn positional_only(&self) -> bool {
+        self.extra.is_none()
+    }
+
+    /// Literal `k: v` pairs and nothing else out of the ordinary: no
+    /// splat and no `**hash`.
+    pub(crate) fn literal_keywords_only(&self) -> bool {
+        self.extra
+            .as_ref()
+            .is_some_and(|e| e.splat_pos.is_empty() && e.hash_splat_pos.is_empty())
+    }
+
     pub fn kw_may_exists(&self) -> bool {
         !self.kw_args().is_empty() || !self.hash_splat_pos().is_empty()
     }

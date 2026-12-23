@@ -46,6 +46,37 @@ pub(crate) fn set_frame_arguments(
             return Ok(());
         }
     }
+    // The two shapes most calls that reach the binder have: positional
+    // arguments only, or positional arguments and literal `k: v` pairs,
+    // with no splat and no `**hash` at the site. Nothing has to be
+    // converted, spread or asked, so the values go straight to their
+    // slots. Left to the general path: a lone value to a block that may
+    // spread it, a `**nil` or `ruby2_keywords` callee, and a keyword the
+    // callee has no parameter for (which is reported there).
+    {
+        let cs = &globals.store[callid];
+        let callee = &globals.store[callee_fid];
+        let plain = cs.positional_only();
+        if (plain || (cs.literal_keywords_only() && !callee.no_keyword()))
+            && !cs.forwarding
+            && !callee.forbid_keyword()
+            && !callee.ruby2_keywords()
+            && !(callee.single_arg_expand() && cs.pos_num == 1)
+        {
+            let src = caller_lfp.register_ptr(cs.args) as *const Value;
+            if plain {
+                fill_positional_args2(callee_lfp, callee, src, cs.pos_num)?;
+                if callee.no_keyword() {
+                    return Ok(());
+                }
+                return handle_keyword_simple(callee, callee_lfp);
+            }
+            fill_positional_args2(callee_lfp, callee, src, cs.pos_num)?;
+            if bind_literal_keywords(callee, cs, callee_lfp, caller_lfp)? {
+                return Ok(());
+            }
+        }
+    }
     // Forwarding callsites (`g(x.., ...)` — most importantly the
     // `o.initialize(...)` in a Ruby-level `Class#new`) have a statically
     // known shape; route them through the same direct positional build
@@ -1721,6 +1752,83 @@ fn any_keyword_passed(
     Ok(false)
 }
 
+///
+/// Bind the literal `k: v` pairs of *cs*, a site with no splat and no
+/// `**hash`, to the keyword parameters of *callee*, which has some.
+///
+/// `Ok(false)` when a pair names no parameter and there is no `**kwrest`
+/// to take it: the caller binds again through the general path, which
+/// reports the unknown keywords in CRuby's order and wording.
+///
+fn bind_literal_keywords(
+    callee: &FuncInfo,
+    cs: &CallSiteInfo,
+    mut callee_lfp: Lfp,
+    caller_lfp: Lfp,
+) -> Result<bool> {
+    let kw_pos = callee.kw_reg_pos();
+    let names = callee.kw_names();
+    for id in 0..names.len() {
+        // SAFETY: the callee frame has a slot for each keyword parameter.
+        unsafe { callee_lfp.set_register(kw_pos + id, None) }
+    }
+    let kw_rest = callee.kw_rest();
+    let order = cs.kw_order();
+    // A key written twice holds two registers and one `kw_args` entry.
+    let repeated = order.len() != cs.kw_args().len();
+    let mut others = false;
+    for (i, elem) in order.iter().enumerate() {
+        let KwElem::Kw(name) = *elem else {
+            unreachable!("a site with no `**hash`")
+        };
+        if repeated && cs.kw_overwritten_literal(i) {
+            continue;
+        }
+        if let Some(id) = names.iter().position(|n| *n == name) {
+            let v = caller_lfp.register(cs.kw_pos + i).unwrap();
+            // SAFETY: as above.
+            unsafe { callee_lfp.set_register(kw_pos + id, Some(v)) }
+        } else {
+            others = true;
+        }
+    }
+    if let Some(slot) = kw_rest {
+        let h = literal_keyword_rest(names, cs, caller_lfp, others, repeated);
+        // SAFETY: the callee frame has a slot for its `**kwrest`.
+        unsafe { callee_lfp.set_register(slot, Some(h)) }
+    } else if others {
+        return Ok(false);
+    }
+    check_missing_keyword(callee, callee_lfp)?;
+    Ok(true)
+}
+
+/// The `**kwrest` Hash of `bind_literal_keywords`: the pairs that name
+/// no parameter, in source order.
+#[inline(never)]
+fn literal_keyword_rest(
+    names: &[IdentId],
+    cs: &CallSiteInfo,
+    caller_lfp: Lfp,
+    others: bool,
+    repeated: bool,
+) -> Value {
+    let mut rest = RubyMap::default();
+    if others {
+        for (i, elem) in cs.kw_order().iter().enumerate() {
+            let KwElem::Kw(name) = *elem else {
+                unreachable!("a site with no `**hash`")
+            };
+            if (repeated && cs.kw_overwritten_literal(i)) || names.contains(&name) {
+                continue;
+            }
+            let v = caller_lfp.register(cs.kw_pos + i).unwrap();
+            rest.insert_sym(RubySymbol::new(name), v);
+        }
+    }
+    Value::hash(rest)
+}
+
 fn handle_keyword_simple(callee: &FuncInfo, mut callee_lfp: Lfp) -> Result<()> {
     let callee_kw_pos = callee.kw_reg_pos(); // .pos_num() + 1;
     for (id, _) in callee.kw_names().iter().enumerate() {
@@ -1744,8 +1852,14 @@ fn handle_keyword_simple(callee: &FuncInfo, mut callee_lfp: Lfp) -> Result<()> {
 ///
 fn check_missing_keyword(callee: &FuncInfo, callee_lfp: Lfp) -> Result<()> {
     let kw_pos = callee.kw_reg_pos();
+    let names = callee.kw_names();
+    if (0..names.len())
+        .all(|i| !callee.kw_is_required(i) || callee_lfp.register(kw_pos + i).is_some())
+    {
+        return Ok(());
+    }
     let mut missing = vec![];
-    for (i, name) in callee.kw_names().iter().enumerate() {
+    for (i, name) in names.iter().enumerate() {
         if callee.kw_is_required(i) && callee_lfp.register(kw_pos + i).is_none() {
             missing.push(*name);
         }

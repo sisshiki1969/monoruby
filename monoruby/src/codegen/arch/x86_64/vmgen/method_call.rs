@@ -318,6 +318,7 @@ impl Codegen {
             };
             self.jit.select_page(1);
             self.jit.bind_label(generic);
+            self.vm_bind_inline(&exit);
             self.call_prep();
             self.generic_handle_arguments(runtime::vm_handle_arguments);
             self.vm_handle_error_no_reload();
@@ -331,6 +332,100 @@ impl Codegen {
             self.vm_handle_error_no_reload();
         }
         self.call_funcdata();
+    }
+
+    ///
+    /// The second in-line binding of a call site that passes positional
+    /// arguments only, for the callees the first one (required
+    /// parameters only, as many values) leaves out. Falls through to
+    /// the runtime binder for everything else.
+    ///
+    /// - A method or a native function with optional parameters, keyword
+    ///   parameters that all have a default, or a `&block` parameter
+    ///   (`FuncData::inl_min`): the values passed, and `None` in the
+    ///   optional and keyword slots after them — what the callee's
+    ///   prologue (a native function's argument reader) takes for "not
+    ///   given".
+    /// - A block with required parameters only that is handed another
+    ///   count of values: the values that fit, nil for the parameters
+    ///   left over. Not a lone value to a block with several parameters,
+    ///   which may be an Array to spread, and not a call with no value.
+    ///
+    /// ### in
+    /// - rax: the `kind` byte of the callee's `Meta`
+    /// - r9: number of positional arguments
+    /// - rdx: *const args
+    /// - r15: &FuncData
+    ///
+    /// ### destroy
+    /// - rax, rdi, rsi, r9
+    ///
+    fn vm_bind_inline(&mut self, exit: &DestLabel) {
+        let block = self.jit.label();
+        let block_ok = self.jit.label();
+        let block_clamped = self.jit.label();
+        let runtime = self.jit.label();
+        let exit = exit.clone();
+        let copy = |this: &mut Self, fill: u64| {
+            let loop_ = this.jit.label();
+            let fill_loop = this.jit.label();
+            let fill_head = this.jit.label();
+            monoasm! { &mut this.jit,
+                // r9: the number of values to copy
+                // rdi: the last slot to fill
+                movq [rsp - (RSP_LOCAL_FRAME + LFP_BLOCK)], 0;
+                negq rdi;
+                movq rsi, r9;
+                negq rsi;
+                testq r9, r9;
+                jeq  fill_head;
+                negq r9;
+            loop_:
+                movq rax, [rdx + r9 * 8 + 8];
+                movq [rsp + r9 * 8 - (RSP_LOCAL_FRAME + LFP_SELF)], rax;
+                addq r9, 1;
+                jne  loop_;
+            fill_head:
+                cmpq rsi, rdi;
+                jeq  exit;
+            fill_loop:
+                subq rsi, 1;
+                movq [rsp + rsi * 8 - (RSP_LOCAL_FRAME + LFP_SELF)], (fill);
+                cmpq rsi, rdi;
+                jne  fill_loop;
+                jmp  exit;
+            }
+        };
+        monoasm! { &mut self.jit,
+            cmpw r9, [r15 + (FUNCDATA_INL_MIN)];
+            jb   block;
+            cmpw r9, [r15 + (FUNCDATA_MAX)];
+            ja   runtime;
+            movzxw rdi, [r15 + (FUNCDATA_INL_FILL)];
+        }
+        copy(self, 0);
+        monoasm! { &mut self.jit,
+        block:
+            andq rax, 0b1_0100;
+            cmpq rax, 0b1_0100;
+            jne  runtime;
+            testq r9, r9;
+            jeq  runtime;
+            movzxw rdi, [r15 + (FUNCDATA_MIN)];
+            cmpq r9, 1;
+            jne  block_ok;
+            cmpq rdi, 1;
+            ja   runtime;
+        block_ok:
+            cmpq r9, rdi;
+            jbe  block_clamped;
+            movq r9, rdi;
+        block_clamped:
+        }
+        copy(self, NIL_VALUE);
+        monoasm! { &mut self.jit,
+        runtime:
+        }
     }
 
     ///
