@@ -943,12 +943,12 @@ impl CallSiteInfo {
         self.extra.is_none()
     }
 
-    /// Literal `k: v` pairs and nothing else out of the ordinary: no
-    /// splat and no `**hash`.
-    pub(crate) fn literal_keywords_only(&self) -> bool {
+    /// The keywords of a site that passes literal `k: v` pairs and
+    /// nothing else out of the ordinary: no splat and no `**hash`.
+    pub(crate) fn literal_keywords(&self) -> Option<&CallSiteExtra> {
         self.extra
-            .as_ref()
-            .is_some_and(|e| e.splat_pos.is_empty() && e.hash_splat_pos.is_empty())
+            .as_deref()
+            .filter(|e| e.splat_pos.is_empty() && e.hash_splat_pos.is_empty())
     }
 
     pub fn kw_may_exists(&self) -> bool {

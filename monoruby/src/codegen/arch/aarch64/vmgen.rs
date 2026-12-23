@@ -70,6 +70,7 @@ impl Codegen {
         let f64_to_val = self.f64_to_val.clone();
         self.a64_gen_f64_to_val(&f64_to_val);
         self.a64_gen_yield_block();
+        self.a64_gen_vm_bind_args();
         let vm_entry = self.jit.label();
         let entry_fetch = self.jit.label();
         // vm_entry: establish the frame pointer (x86: `pushq rbp; movq rbp,rsp`).
@@ -136,7 +137,8 @@ impl Codegen {
         let send_simple = self.a64_op_send(true);
         let send = self.a64_op_send(false);
 
-        let yield_op = self.a64_op_yield();
+        let yield_simple = self.a64_op_yield(true);
+        let yield_op = self.a64_op_yield(false);
 
         // break / raise / retry / redo / ensure-end: set an error and route
         // through entry_raise, which handle_error turns into the right control
@@ -266,7 +268,7 @@ impl Codegen {
             store_cvar,
             send_simple,
             send,
-            yield_: yield_op,
+            yield_: yield_simple,
             yield2: yield_op,
             optcase,
             nilbr,

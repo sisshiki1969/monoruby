@@ -36,6 +36,7 @@ impl JitModule {
         let ivar_ty_observe = jit.label();
         let yield_block = jit.label();
         let yield_proxy = jit.label();
+        let vm_bind_args = jit.label();
         let recompile_thunk = jit.label();
 
         // dispatch table.
@@ -68,6 +69,7 @@ impl JitModule {
             ivar_ty_observe,
             yield_block,
             yield_proxy,
+            vm_bind_args,
             recompile_thunk,
             vm_dispatch: dispatch.clone().into_boxed_slice().try_into().unwrap(),
             trace_base: dispatch.clone().into_boxed_slice().try_into().unwrap(),
@@ -205,6 +207,7 @@ impl JitModule {
         }
 
         self.gen_yield_block();
+        self.gen_vm_bind_args();
         // The shared half of every recompile / salvage point (see the field
         // doc): the request is in rax. The site's rsp is 16-byte aligned and
         // the `call` that got here pushed 8 bytes, hence the extra 8.
@@ -224,6 +227,86 @@ impl JitModule {
         self.restore_registers();
         monoasm! { &mut self.jit,
             addq rsp, 8;
+            ret;
+        }
+    }
+
+    ///
+    /// Generate `vm_bind_args` (see the field doc). It is entered by a
+    /// `call`, so the callee frame under construction is 8 bytes further
+    /// from `rsp` than at the call site.
+    ///
+    fn gen_vm_bind_args(&mut self) {
+        // The callee's `self` slot, and its block slot.
+        const SELF: i32 = RSP_LOCAL_FRAME + LFP_SELF - 8;
+        const BLOCK: i32 = RSP_LOCAL_FRAME + LFP_BLOCK - 8;
+        let vm_bind_args = self.vm_bind_args.clone();
+        let block = self.jit.label();
+        let block_ok = self.jit.label();
+        let copy = self.jit.label();
+        let copy_loop = self.jit.label();
+        let fill_head = self.jit.label();
+        let fill_loop = self.jit.label();
+        let bound = self.jit.label();
+        let runtime = self.jit.label();
+        monoasm! { &mut self.jit,
+        vm_bind_args:
+            cmpw r9, [r15 + (FUNCDATA_INL_MIN)];
+            jb   block;
+            cmpw r9, [r15 + (FUNCDATA_MAX)];
+            ja   runtime;
+            // A method or a native function: `None` up to the last
+            // optional / keyword slot.
+            movzxw rdi, [r15 + (FUNCDATA_INL_FILL)];
+            xorq r8, r8;
+        copy:
+            // r9: the number of values to copy
+            // rdi: the last slot to fill
+            // r8: the value for the slots past the values
+            movq [rsp - (BLOCK)], 0;
+            negq rdi;
+            movq rsi, r9;
+            negq rsi;
+            testq r9, r9;
+            jeq  fill_head;
+            negq r9;
+        copy_loop:
+            movq rax, [rdx + r9 * 8 + 8];
+            movq [rsp + r9 * 8 - (SELF)], rax;
+            addq r9, 1;
+            jne  copy_loop;
+        fill_head:
+            cmpq rsi, rdi;
+            jeq  bound;
+        fill_loop:
+            subq rsi, 1;
+            movq [rsp + rsi * 8 - (SELF)], r8;
+            cmpq rsi, rdi;
+            jne  fill_loop;
+        bound:
+            xorq rax, rax;  // ZF <- 1
+            ret;
+        block:
+            // A block (bit 2) with required parameters only (bit 4).
+            andq rax, 0b1_0100;
+            cmpq rax, 0b1_0100;
+            jne  runtime;
+            movzxw rdi, [r15 + (FUNCDATA_MIN)];
+            // A lone value for several parameters may be an Array to
+            // spread.
+            cmpq r9, 1;
+            jne  block_ok;
+            cmpq rdi, 1;
+            ja   runtime;
+        block_ok:
+            movq r8, (NIL_VALUE);
+            cmpq r9, rdi;
+            jbe  copy;
+            // More values than parameters: the excess is dropped.
+            movq r9, rdi;
+            jmp  copy;
+        runtime:
+            testq rsp, rsp;  // ZF <- 0
             ret;
         }
     }

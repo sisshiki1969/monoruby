@@ -56,24 +56,23 @@ pub(crate) fn set_frame_arguments(
     {
         let cs = &globals.store[callid];
         let callee = &globals.store[callee_fid];
-        let plain = cs.positional_only();
-        if (plain || (cs.literal_keywords_only() && !callee.no_keyword()))
+        let keywords = cs.literal_keywords();
+        if (cs.positional_only() || (keywords.is_some() && !callee.no_keyword()))
             && !cs.forwarding
             && !callee.forbid_keyword()
             && !callee.ruby2_keywords()
             && !(callee.single_arg_expand() && cs.pos_num == 1)
         {
             let src = caller_lfp.register_ptr(cs.args) as *const Value;
-            if plain {
-                fill_positional_args2(callee_lfp, callee, src, cs.pos_num)?;
-                if callee.no_keyword() {
-                    return Ok(());
-                }
-                return handle_keyword_simple(callee, callee_lfp);
-            }
             fill_positional_args2(callee_lfp, callee, src, cs.pos_num)?;
-            if bind_literal_keywords(callee, cs, callee_lfp, caller_lfp)? {
-                return Ok(());
+            match keywords {
+                None if callee.no_keyword() => return Ok(()),
+                None => return handle_keyword_simple(callee, callee_lfp),
+                Some(keywords) => {
+                    if bind_literal_keywords(callee, cs, keywords, callee_lfp, caller_lfp)? {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -1760,46 +1759,58 @@ fn any_keyword_passed(
 /// to take it: the caller binds again through the general path, which
 /// reports the unknown keywords in CRuby's order and wording.
 ///
+#[inline(always)]
 fn bind_literal_keywords(
     callee: &FuncInfo,
     cs: &CallSiteInfo,
-    mut callee_lfp: Lfp,
+    extra: &CallSiteExtra,
+    callee_lfp: Lfp,
     caller_lfp: Lfp,
 ) -> Result<bool> {
-    let kw_pos = callee.kw_reg_pos();
     let names = callee.kw_names();
-    for id in 0..names.len() {
-        // SAFETY: the callee frame has a slot for each keyword parameter.
-        unsafe { callee_lfp.set_register(kw_pos + id, None) }
-    }
-    let kw_rest = callee.kw_rest();
-    let order = cs.kw_order();
-    // A key written twice holds two registers and one `kw_args` entry.
-    let repeated = order.len() != cs.kw_args().len();
-    let mut others = false;
-    for (i, elem) in order.iter().enumerate() {
-        let KwElem::Kw(name) = *elem else {
-            unreachable!("a site with no `**hash`")
+    let order = &extra.kw_order[..];
+    // The keyword parameters' slots and the site's keyword window, both
+    // downward in memory.
+    let dst = callee_lfp.register_ptr(callee.kw_reg_pos());
+    let src = caller_lfp.register_ptr(cs.kw_pos) as *const Value;
+    let mut bound = 0;
+    let mut missing = false;
+    for (id, name) in names.iter().enumerate() {
+        // The last pair of a key written twice is the one passed
+        // (`CallSiteInfo::kw_overwritten_literal`).
+        let v = match order.iter().rposition(|e| *e == KwElem::Kw(*name)) {
+            Some(i) => {
+                bound += 1;
+                // SAFETY: the keyword window of the site is `order.len()`
+                // registers of the caller frame, all written.
+                Some(unsafe { *src.sub(i) })
+            }
+            None => {
+                missing |= callee.kw_is_required(id);
+                None
+            }
         };
-        if repeated && cs.kw_overwritten_literal(i) {
-            continue;
-        }
-        if let Some(id) = names.iter().position(|n| *n == name) {
-            let v = caller_lfp.register(cs.kw_pos + i).unwrap();
-            // SAFETY: as above.
-            unsafe { callee_lfp.set_register(kw_pos + id, Some(v)) }
-        } else {
-            others = true;
-        }
+        // SAFETY: the callee frame has a slot for each keyword parameter.
+        unsafe { *dst.sub(id) = v }
     }
-    if let Some(slot) = kw_rest {
-        let h = literal_keyword_rest(names, cs, caller_lfp, others, repeated);
+    // `kw_args` has one entry for each key the site writes.
+    let others = bound != extra.kw_args.len();
+    if let Some(slot) = callee.kw_rest() {
+        // nil: the sentinel the callee's prologue makes an empty Hash
+        // from.
+        let h = if others {
+            literal_keyword_rest(names, cs, caller_lfp)
+        } else {
+            Value::nil()
+        };
         // SAFETY: the callee frame has a slot for its `**kwrest`.
-        unsafe { callee_lfp.set_register(slot, Some(h)) }
+        unsafe { *callee_lfp.register_ptr(slot) = Some(h) }
     } else if others {
         return Ok(false);
     }
-    check_missing_keyword(callee, callee_lfp)?;
+    if missing {
+        return missing_keywords(callee, callee_lfp).map(|_| true);
+    }
     Ok(true)
 }
 
@@ -1810,21 +1821,17 @@ fn literal_keyword_rest(
     names: &[IdentId],
     cs: &CallSiteInfo,
     caller_lfp: Lfp,
-    others: bool,
-    repeated: bool,
 ) -> Value {
     let mut rest = RubyMap::default();
-    if others {
-        for (i, elem) in cs.kw_order().iter().enumerate() {
-            let KwElem::Kw(name) = *elem else {
-                unreachable!("a site with no `**hash`")
-            };
-            if (repeated && cs.kw_overwritten_literal(i)) || names.contains(&name) {
-                continue;
-            }
-            let v = caller_lfp.register(cs.kw_pos + i).unwrap();
-            rest.insert_sym(RubySymbol::new(name), v);
+    for (i, elem) in cs.kw_order().iter().enumerate() {
+        let KwElem::Kw(name) = *elem else {
+            unreachable!("a site with no `**hash`")
+        };
+        if cs.kw_overwritten_literal(i) || names.contains(&name) {
+            continue;
         }
+        let v = caller_lfp.register(cs.kw_pos + i).unwrap();
+        rest.insert_sym(RubySymbol::new(name), v);
     }
     Value::hash(rest)
 }
@@ -1850,6 +1857,7 @@ fn handle_keyword_simple(callee: &FuncInfo, mut callee_lfp: Lfp) -> Result<()> {
 /// hash splats) have been applied. An unbound optional keyword slot is
 /// left as None on purpose — the method prologue fills in the default.
 ///
+#[inline]
 fn check_missing_keyword(callee: &FuncInfo, callee_lfp: Lfp) -> Result<()> {
     let kw_pos = callee.kw_reg_pos();
     let names = callee.kw_names();
@@ -1858,8 +1866,17 @@ fn check_missing_keyword(callee: &FuncInfo, callee_lfp: Lfp) -> Result<()> {
     {
         return Ok(());
     }
+    missing_keywords(callee, callee_lfp)
+}
+
+/// The error of `check_missing_keyword`, out of line: building it keeps
+/// a Vec and a frame the check itself has no use for.
+#[cold]
+#[inline(never)]
+fn missing_keywords(callee: &FuncInfo, callee_lfp: Lfp) -> Result<()> {
+    let kw_pos = callee.kw_reg_pos();
     let mut missing = vec![];
-    for (i, name) in names.iter().enumerate() {
+    for (i, name) in callee.kw_names().iter().enumerate() {
         if callee.kw_is_required(i) && callee_lfp.register(kw_pos + i).is_none() {
             missing.push(*name);
         }

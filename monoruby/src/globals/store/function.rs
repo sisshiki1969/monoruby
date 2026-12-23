@@ -1408,7 +1408,6 @@ impl FuncInfo {
     }
 
     pub(crate) fn set_ruby2_keywords(&mut self) {
-        self.data.inl_min = u16::MAX;
         self.ext.ruby2_keywords = true;
     }
 
