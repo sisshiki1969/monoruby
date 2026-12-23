@@ -8759,8 +8759,12 @@ fn pad_string_inner(
     debug_assert_eq!(out.len(), total);
 
     // Output ASCII-ness is closed under concatenation: SevenBit + SevenBit
-    // stays SevenBit, so we can tag the result without re-scanning.
-    if self_inner.is_ascii_only() && pad_inner.is_ascii_only() {
+    // stays SevenBit, so we can tag the result without re-scanning. Not
+    // in an encoding that is not ASCII-compatible, where the one
+    // `SevenBit` receiver is the empty one and the padded result is
+    // bytes of the default `" "` rather than ASCII text: that takes the
+    // path below (#2802).
+    if self_inner.is_ascii_only() && pad_inner.is_ascii_only() && out_enc.is_ascii_compatible() {
         return Some(RStringInner::from_ascii_bytes(out, out_enc));
     }
     // `rb_str_justify` records the receiver's code range, AND-ed with

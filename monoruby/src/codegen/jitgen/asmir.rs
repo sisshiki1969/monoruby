@@ -3599,6 +3599,12 @@ pub(super) enum AsmInst {
     /// and restoring `using_fpr` around the C call itself, so it may sit
     /// anywhere the operands are homed.
     ///
+    /// With `split`, the admitted receivers part by target: one whose
+    /// target is none of the given methods leaves for the label (where
+    /// the `GenericSend` is), and the fall-through runs only for
+    /// receivers that resolve the name to one of them, whatever their
+    /// class: the residual's inline arm (`JitContext::residual_arm`).
+    ///
     GuardSendResolvable {
         callid: CallSiteId,
         recv: SlotId,
@@ -3606,6 +3612,7 @@ pub(super) enum AsmInst {
         /// The call site's `runtime::GenericSendCache`, by address.
         cache: u64,
         deopt: AsmDeopt,
+        split: Option<(Box<[FuncId]>, JitLabel)>,
     },
     ///
     /// A send whose target is resolved at run time: take the target the

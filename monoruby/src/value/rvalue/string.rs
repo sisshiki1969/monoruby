@@ -4987,13 +4987,18 @@ impl RStringInner {
     /// checked. Used by byte-level fast paths (charset ops, case
     /// mapping, etc.) whose output is provably ASCII whenever every
     /// input was.
+    ///
+    /// The encoding must be ASCII-compatible, except for no bytes at
+    /// all: an empty string is `SevenBit` in every encoding
+    /// ([`Encoding::classify`]), so an empty UTF-16 receiver takes the
+    /// same byte paths and hands its empty result here (#2802).
     pub fn from_ascii_bytes(bytes: SmallVec<[u8; STRING_INLINE_CAP]>, encoding: Encoding) -> Self {
         debug_assert!(
             bytes.is_ascii(),
             "from_ascii_bytes: caller passed a byte >= 0x80"
         );
         debug_assert!(
-            encoding.is_ascii_compatible(),
+            bytes.is_empty() || encoding.is_ascii_compatible(),
             "from_ascii_bytes: encoding must be ASCII-compatible"
         );
         RStringInner::from(bytes, encoding, CodeRange::SevenBit)
