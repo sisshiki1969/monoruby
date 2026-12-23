@@ -56,6 +56,32 @@ fn map_calls_the_block_with_what_each_yields() {
     );
 }
 
+/// `flat_map` and `filter_map` call the block as `map` does
+/// (`rb_yield_values2`): with the values themselves, not one packed
+/// element (#2694, part of #2717).
+#[test]
+fn flat_map_and_filter_map_call_the_block_with_what_each_yields() {
+    run_test_with_prelude(
+        r#"
+        s = Shapes.new
+        c = C.new(1, [2, 3], nil)
+        h = { a: 1, b: nil, c: 3 }
+        [
+          s.flat_map { |x| [x] }, s.flat_map { |x, y| [x, y] }, s.flat_map { |*x| [x] }, s.flat_map { |x| x },
+          s.collect_concat { |x, *y| [x, y] }, (s.flat_map(&:itself) rescue [$!.class, $!.message]),
+          s.flat_map(&->(*a) { [a.size] }), c.flat_map { |x| x }, c.flat_map { |x, y| [x, y] }, c.flat_map { 0 },
+          s.filter_map { |x| x }, s.filter_map { |x, y| y }, s.filter_map { |*x| x }, s.filter_map { |x, (y, z)| y },
+          (s.filter_map(&:itself) rescue [$!.class, $!.message]), s.filter_map(&->(*a) { a.size if a.size > 1 }),
+          c.filter_map { |x| x }, c.filter_map { |x, y| y }, c.filter_map(&:nil?),
+          h.flat_map { |k, v| [k, v] }, h.flat_map { |kv| kv }, h.filter_map { |k, v| k if v }, h.filter_map { |kv| kv },
+          s.flat_map.class, s.filter_map.size, s.flat_map.with_index { |x, i| [x, i] }.last(3),
+          s.filter_map.with_index { |x, i| x if i > 2 },
+        ]
+        "#,
+        PRELUDE,
+    );
+}
+
 #[test]
 fn map_block_control_flow() {
     run_test_with_prelude(

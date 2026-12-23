@@ -960,13 +960,19 @@ missing one is now a visible skip in the script's summary rather than a
 
 `bin/test` does:
 
+0. Builds the dynamically loaded extensions once, into `target/ext/`, and
+   exports `MONORUBY_TEST_EXT_PREBUILT=1`: with it
+   `monoruby_test_support::build_extension` takes the library that is there
+   instead of running a nested `cargo build` in every test process
 1. `cargo llvm-cov nextest` with the stress features (`stress-spill-pool`, plus
    `gc-stress` only when `GC_STRESS=1` is exported — it is opt-in, so pushes
    and PRs never pay the per-safepoint stress; see the manual `gc-stress`
    workflow below)
-2. Builds a debug benchmark binary with the **same** feature list, so under
-   `GC_STRESS=1` the benchmark/optcarrot/spec phases are stressed too (that
-   run takes hours — it is a manual, deliberate exercise)
+2. Runs the remaining phases on the `monoruby` binary those tests were built
+   with (it is not built a second time: `cargo build --bin` resolves the
+   dependencies' features differently and recompiled the interpreter), so
+   under `GC_STRESS=1` the benchmark/optcarrot/spec phases are stressed too
+   (that run takes hours — it is a manual, deliberate exercise)
 3. Runs benchmark scripts and `diff`s output against CRuby
 4. Runs optcarrot and compares output
 5. Generates `lcov.info` coverage report

@@ -2150,3 +2150,46 @@ fn teq_class_inline_module_teq_redefined() {
             "#,
     );
 }
+
+/// A local that lives in a caller-saved register stays intact across the
+/// C helper of an inlined `!~` and of an inlined `String#<=>` (#2610).
+///
+/// `c = a` leaves `c` in a GP register only; the generators of the two
+/// methods called their helper without spilling the register file first,
+/// so `c` came back as whatever the helper left in r8-r11 — for a regexp
+/// match, a pointer into the subject's bytes, which then aborted the
+/// process when it was used as a Value.
+#[test]
+fn locals_in_registers_survive_inlined_helper_calls() {
+    run_test(
+        r#"
+        def unmatch(a, b)
+          c = a
+          d = b
+          a !~ b
+          [c, d]
+        end
+        def cmp(a, b)
+          c = a
+          d = b
+          a <=> b
+          [c, d]
+        end
+        s = "ext/ffi_c/libffi/src/tile/ffitarget.h"
+        t = "ext/ffi_c/libffi/src/tile/ffitarget.c"
+        re = /\.\w+$/
+        res = []
+        60.times do
+          c, d = unmatch(s, re)
+          res << (c.equal?(s) && d.equal?(re))
+          c, d = unmatch(re, s)
+          res << (c.equal?(re) && d.equal?(s))
+          c, d = cmp(s, t)
+          res << (c.equal?(s) && d.equal?(t))
+          c, d = cmp(s, 1)
+          res << (c.equal?(s) && d == 1)
+        end
+        res.tally
+        "#,
+    );
+}

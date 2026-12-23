@@ -65,6 +65,16 @@ fn find_ruby() -> String {
 /// and a nested `cargo build` on it would wait forever. Once per process
 /// per crate; a build failure panics with cargo's output.
 ///
+/// Under nextest every test is a process, so "once per process" is one
+/// `cargo build` per test that needs an extension: the first few wait
+/// for the build that one of them runs (~45 s of a test slot each on the
+/// CI runner), and each of the hundred after them pays for cargo finding
+/// nothing to do. `bin/test` therefore builds the extensions into the
+/// same directory before it starts the tests and says so with
+/// `MONORUBY_TEST_EXT_PREBUILT`; the library is then taken as it is.
+/// A library that is not there is built as ever, whatever the variable
+/// says.
+///
 pub fn build_extension(name: &str) -> PathBuf {
     use std::sync::Mutex;
     static BUILT: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -89,7 +99,8 @@ pub fn build_extension(name: &str) -> PathBuf {
     );
     let target = workspace.join("target/ext");
     let dir = target.join(&triple).join(profile);
-    if built.iter().any(|n| n == name) {
+    let flag = std::env::var_os("MONORUBY_TEST_EXT_PREBUILT");
+    if built.iter().any(|n| n == name) || is_prebuilt(flag.as_deref(), &dir, name) {
         return dir;
     }
     let mut cmd =
@@ -119,6 +130,19 @@ pub fn build_extension(name: &str) -> PathBuf {
     );
     built.push(name.to_string());
     dir
+}
+
+///
+/// Whether `bin/test` says it has built the extensions (`flag`, the value
+/// of `MONORUBY_TEST_EXT_PREBUILT`) and the library of the crate `name`
+/// is there in `dir`.
+///
+fn is_prebuilt(flag: Option<&std::ffi::OsStr>, dir: &std::path::Path, name: &str) -> bool {
+    use std::env::consts::{DLL_EXTENSION, DLL_PREFIX};
+    flag.is_some_and(|v| !v.is_empty())
+        && dir
+            .join(format!("{DLL_PREFIX}{name}.{DLL_EXTENSION}"))
+            .is_file()
 }
 
 ///
@@ -160,6 +184,30 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&elsewhere.stdout), ruby);
+    }
+
+    ///
+    /// A prebuilt extension is taken only when `bin/test` has said so and
+    /// the library is there: a `cargo test` with nothing set, or a library
+    /// that was never built, still gets the nested build.
+    ///
+    #[test]
+    fn a_prebuilt_extension_needs_the_flag_and_the_library() {
+        use std::env::consts::{DLL_EXTENSION, DLL_PREFIX};
+        use std::ffi::OsStr;
+        let dir = std::env::temp_dir().join(format!("monoruby_prebuilt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{DLL_PREFIX}here_native.{DLL_EXTENSION}")),
+            b"",
+        )
+        .unwrap();
+        let set = Some(OsStr::new("1"));
+        assert!(is_prebuilt(set, &dir, "here_native"));
+        assert!(!is_prebuilt(set, &dir, "absent_native"));
+        assert!(!is_prebuilt(None, &dir, "here_native"));
+        assert!(!is_prebuilt(Some(OsStr::new("")), &dir, "here_native"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     ///
