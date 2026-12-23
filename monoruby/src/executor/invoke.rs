@@ -888,6 +888,39 @@ impl Executor {
     }
 
     ///
+    /// [`invoke_block`](Self::invoke_block) with keyword arguments: what
+    /// a `yield(*args, **kw)` hands the block.
+    ///
+    pub(crate) fn invoke_block_kw(
+        &mut self,
+        globals: &mut Globals,
+        data: &ProcData,
+        args: &[Value],
+        kw: Option<Hashmap>,
+    ) -> Result<Value> {
+        if data.func_id() == Some(SYMBOL_TO_PROC_BODY_FUNCID)
+            && let Some(outer) = data.outer()
+            && let Some(symbol) = outer.self_val().try_symbol()
+            && let Some((recv, rest)) = args.split_first()
+        {
+            return self.dispatch_symbol_proc(globals, symbol, outer, *recv, rest, None, kw);
+        }
+        let invoker = self.block_invoker(globals);
+        let mark = self.jit_helper_cfp;
+        let res = invoker(
+            self,
+            globals,
+            data,
+            Value::nil(),
+            args.as_ptr(),
+            args.len(),
+            kw,
+        );
+        self.jit_helper_cfp = mark;
+        res.ok_or_else(|| self.take_error())
+    }
+
+    ///
     /// The body of a `Symbol#to_proc` proc over *outer*, called directly:
     /// `args[0]` receives `symbol`, the rest are its arguments. The same
     /// answer as running `symbol_to_proc_body` — only without the frame
@@ -902,7 +935,7 @@ impl Executor {
         bh: Option<BlockHandler>,
     ) -> Result<Value> {
         let Some((recv, rest)) = args.split_first() else {
-            return Err(MonorubyErr::wrong_number_of_arg_min(0, 1));
+            return Err(MonorubyErr::argumenterr("no receiver given"));
         };
         self.dispatch_symbol_proc(globals, symbol, outer, *recv, rest, bh, None)
     }
