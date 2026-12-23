@@ -4193,6 +4193,10 @@ fn popen_body(
         None => None,
     }
     .or(textmode.then_some(crate::value::rvalue::io::NewlineMode::Universal));
+    // `invalid:` / `undef:` / `replace:` for what the stream reads, as
+    // for any other stream, and refused before the child starts when
+    // they make no sense (#2682).
+    let ecopts = super::encoding::io_read_ecopts(globals, 0, io_hashmap)?;
     // The encodings for the read end, from the mode string's suffix or
     // the options, also before the child starts: an unknown
     // `external_encoding:` raises without running the command.
@@ -4316,6 +4320,7 @@ fn popen_body(
             io.as_io_inner_mut().set_newline(nl);
         }
     }
+    set_io_ecopts(globals, io_val, ecopts)?;
 
     if let Some(bh) = block {
         // The IO lives only in `io_val` while a Ruby `to_proc` of the block

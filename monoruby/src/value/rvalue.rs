@@ -37,7 +37,7 @@ pub use rational::{IntegerRepr, RationalFloorResult, RationalInner};
 pub(crate) use rational::gcd_u128;
 pub use regexp::{Regexp, RegexpInner};
 pub(crate) use regexp::{
-    Spans, Subject, WalkBackref, append_block_result, save_spans, spans_of,
+    Spans, Subject, WalkBackref, hash_replacement_value, save_spans, spans_of,
 };
 pub(crate) use string::pack::*;
 pub(crate) use string::transcode;
