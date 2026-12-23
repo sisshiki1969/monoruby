@@ -2957,6 +2957,11 @@ impl Value {
         self.write_barrier(value);
     }
 
+    /// Every member back to `nil`, as in an allocated Struct / Data.
+    pub(crate) fn clear_struct_slots(&mut self) {
+        self.as_struct_mut().fill_nil();
+    }
+
     ///
     /// Check if `self` is a fixnum.
     ///

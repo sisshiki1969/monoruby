@@ -276,6 +276,7 @@ mod racc_runtime;
 mod ractor;
 mod rails_app_gaps;
 mod range_eqq_cover;
+mod range_struct_copy;
 mod rational;
 mod rbconfig;
 mod receiver_eval_order;
