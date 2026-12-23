@@ -44,6 +44,33 @@ module Enumerable
     self
   end
 
+  # The methods that call the block they were given the way CRuby's
+  # `enum_yield` does walk `each` themselves, since they need to know how
+  # many values each element was made of: they keep the packed element,
+  # as `__gather_each` yields it, and call their block with
+  #
+  #   no value       `yield`      (so `{ |*a| }` sees `[]`, a lambda of
+  #                               one parameter raises ArgumentError)
+  #   one value      `yield x`
+  #   several values `yield x`, the packed Array, which a block spreads
+  #                  over its parameters as it does any lone Array. A
+  #                  lambda given as the block binds it the same way
+  #                  (`rb_yield_force_blockarg`): `__block_lambda?` is
+  #                  asked once, at the first such yield, and a lambda
+  #                  is then called with `*__lambda_args(x)`.
+  #
+  # `select`, `reject`, `find`, `partition`, `group_by`, `min_by`,
+  # `max_by`, `minmax_by`, `sort_by`, `drop_while`, `each_entry`, `cycle`,
+  # `grep`, `grep_v` and `zip` are these (#2717); `map`, `flat_map`,
+  # `count`, `any?`, `uniq`, ... pass the values on as they came
+  # (`rb_yield_values2`), and `sum`, `inject`, `each_with_object`, ...
+  # yield the packed element whatever it was made of.
+  #
+  # The count is a constant and the packed element no Array for one
+  # value where the JIT inlines the block into `each`'s `yield`
+  # (`doc/escape_analysis.md` §6), so the test of the count costs
+  # nothing there.
+
   # `inject` (a.k.a. `reduce`) accepts five argument shapes:
   #   inject() { |acc, x| ... }            # first element seeds acc
   #   inject(init) { |acc, x| ... }        # `init` seeds acc
@@ -295,8 +322,11 @@ module Enumerable
     end
     ifnone = args[0]
     return self.to_enum(__frame_this_func, *args) unless block_given?
-    __gather_each do |x|
-      if yield(x)
+    asked = lam = false
+    each do |*x|
+      n = x.__values_size
+      x = x.__values_pack
+      if (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
         return x
       end
     end
@@ -340,8 +370,11 @@ module Enumerable
   def filter
     return __sized_enum(__frame_this_func, :__enum_size) unless block_given?
     res = []
-    __gather_each do |x|
-      if yield(x)
+    asked = lam = false
+    each do |*x|
+      n = x.__values_size
+      x = x.__values_pack
+      if (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
         res << x
       end
     end
@@ -384,9 +417,12 @@ module Enumerable
     return self.to_enum(:drop_while) unless block_given?
     res = []
     dropping = true
-    __gather_each do |x|
+    asked = lam = false
+    each do |*x|
+      n = x.__values_size
+      x = x.__values_pack
       if dropping
-        next if yield(x)
+        next if (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
         dropping = false
       end
       res << x
@@ -519,8 +555,11 @@ module Enumerable
       elem = nil
       res = nil
       first = true
-      __gather_each do |x|
-        r = yield(x)
+      asked = lam = false
+      each do |*x|
+        n = x.__values_size
+        x = x.__values_pack
+        r = (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
         if first
           elem = x
           res = r
@@ -538,7 +577,8 @@ module Enumerable
     else
       n = __nmin_n(n, true)
       return [] if n == 0
-      __nmin_run(n, true, false) { |x| yield(x) }
+      asked = lam = false
+      __nmin_run(n, true, false) { |x, n| (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)) }
     end
   end
 
@@ -693,13 +733,23 @@ module Enumerable
         raise TypeError, "wrong argument type #{other.class} (must respond to :each)"
       end
     end
+    alone = others_arrays.empty?
+    asked = lam = false
     arr.each_with_index do |x, i|
       entry = [x]
       others_arrays.each do |oa|
         entry << oa[i]
       end
       if block_given?
-        yield entry
+        # `enum_yield_array`: the lone element of an entry of one, the
+        # entry itself otherwise, which a lambda binds as a block does.
+        if alone
+          yield x
+        elsif (asked ? lam : (asked = true; lam = __block_lambda?))
+          yield(*__lambda_args(entry))
+        else
+          yield entry
+        end
       else
         result << entry
       end
@@ -710,8 +760,11 @@ module Enumerable
   def group_by
     return __sized_enum(:group_by, :__enum_size) unless block_given?
     h = {}
-    __gather_each do |x|
-      key = yield(x)
+    asked = lam = false
+    each do |*x|
+      n = x.__values_size
+      x = x.__values_pack
+      key = (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
       (h[key] ||= []) << x
     end
     h
@@ -728,7 +781,12 @@ module Enumerable
     # forwards the raw values arity-adaptively, which is the wrong
     # shape here.)
     pairs = []
-    __gather_each { |x| pairs << [yield(x), x] }
+    asked = lam = false
+    each do |*x|
+      n = x.__values_size
+      x = x.__values_pack
+      pairs << [(n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)), x]
+    end
     # The keys are what is compared (CRuby's `sort_by_cmp`), so two that
     # cannot be are named in the error — not the pairs holding them.
     pairs.sort_by! { |p| p[0] }
@@ -741,8 +799,11 @@ module Enumerable
       elem = nil
       res = nil
       first = true
-      __gather_each do |x|
-        r = yield(x)
+      asked = lam = false
+      each do |*x|
+        n = x.__values_size
+        x = x.__values_pack
+        r = (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
         if first
           elem = x
           res = r
@@ -760,7 +821,8 @@ module Enumerable
     else
       n = __nmin_n(n, true)
       return [] if n == 0
-      __nmin_run(n, true, true) { |x| yield(x) }
+      asked = lam = false
+      __nmin_run(n, true, true) { |x, n| (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)) }
     end
   end
 
@@ -952,8 +1014,11 @@ module Enumerable
   def reject
     return __sized_enum(:reject, :__enum_size) unless block_given?
     res = []
-    __gather_each do |x|
-      res << x unless yield(x)
+    asked = lam = false
+    each do |*x|
+      n = x.__values_size
+      x = x.__values_pack
+      res << x unless (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
     end
     res
   end
@@ -1011,8 +1076,10 @@ module Enumerable
     keys = by ? [] : vals
     limit = nil
     has_limit = false
-    __gather_each do |x|
-      k = by ? blk.call(x) : x
+    each do |*x|
+      cnt = x.__values_size
+      x = x.__values_pack
+      k = by ? blk.call(x, cnt) : x
       if has_limit
         c = __nmin_cmp(k, limit, by, blk)
         c = -c if rev
@@ -1279,11 +1346,17 @@ module Enumerable
     h = {}
     res = []
     if block_given?
-      __gather_each do |x|
-        key = yield(x)
+      # The block is called with the values `each` yields, as `map`'s is
+      # (`uniq_iter`: `rb_yield_values2`); the element is the packed one.
+      each do |*xs|
+        n = xs.__values_size
+        x = xs.__values_first
+        y = xs.__values_last
+        xs = xs.__values_many
+        key = (n == 1 ? yield(x) : n == 2 ? yield(x, y) : yield(*xs))
         unless h.key?(key)
           h[key] = true
-          res << x
+          res << (n <= 1 ? x : n == 2 ? [x, y] : xs)
         end
       end
     else
@@ -1322,8 +1395,11 @@ module Enumerable
     return __sized_enum(:partition, :__enum_size) unless block_given?
     yes_arr = []
     no_arr = []
-    __gather_each do |x|
-      if yield(x)
+    asked = lam = false
+    each do |*x|
+      n = x.__values_size
+      x = x.__values_pack
+      if (n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x))
         yes_arr << x
       else
         no_arr << x
@@ -1343,8 +1419,11 @@ module Enumerable
     seen = false
     j = vj = nil
     pending = false
-    __gather_each do |i|
-      vi = yield(i)
+    asked = lam = false
+    each do |*i|
+      n = i.__values_size
+      i = i.__values_pack
+      vi = (n == 1 ? yield(i) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(i)) : yield(i))
       unless pending
         j = i
         vj = vi
@@ -1402,9 +1481,11 @@ module Enumerable
   # enumerables whose `each` yields more than one value at a time.
   def each_entry(*args)
     return __sized_enum(:each_entry, :__enum_size, *args) unless block_given?
+    asked = lam = false
     self.each(*args) do |*x|
+      n = x.__values_size
       x = x.__values_pack
-      yield x
+      n == 1 ? yield(x) : n == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)
     end
     self
   end
@@ -1423,38 +1504,51 @@ module Enumerable
   # round. `nil` (the default) cycles forever. Non-positive `n`
   # returns `nil` without calling `each`.
   def cycle(n = nil)
-    if n.nil?
-      return __sized_enum_by_args(:cycle, :__cycle_size) unless block_given?
-      cache = []
-      each do |*x|
-        x = x.__values_pack
-        cache << x
-        yield x
-      end
-      return nil if cache.empty?
-      loop do
-        cache.each { |x| yield x }
-      end
-    else
-      # CRuby hands out the Enumerator before it converts the count:
-      # `cycle("x")` without a block raises only once it is iterated or
-      # sized (`enum_cycle_size`, which asks the receiver's size first).
-      unless block_given?
-        return __sized_enum_by_args(:cycle, :__cycle_size, n)
-      end
+    # CRuby hands out the Enumerator before it converts the count:
+    # `cycle("x")` without a block raises only once it is iterated or
+    # sized (`enum_cycle_size`, which asks the receiver's size first).
+    unless block_given?
+      return __sized_enum_by_args(:cycle, :__cycle_size) if n.nil?
+      return __sized_enum_by_args(:cycle, :__cycle_size, n)
+    end
+    unless n.nil?
       n = __num2long(n)
       return nil if n <= 0
-      cache = []
-      # First pass collects and yields simultaneously so `break` stops early.
-      each do |*x|
-        x = x.__values_pack
-        cache << x
-        yield x
-      end
-      return nil if cache.empty?
-      (n - 1).times { cache.each { |x| yield x } }
-      nil
     end
+    cache = []
+    # How many values each element was made of, kept only once one was
+    # not made of exactly one: the later rounds call the block the way
+    # the first did (`enum_yield_array`).
+    counts = nil
+    asked = lam = false
+    # The first round collects and yields at once, so that a `break`
+    # stops it early.
+    each do |*x|
+      c = x.__values_size
+      x = x.__values_pack
+      if c != 1 || counts
+        counts ||= ::Array.new(cache.size, 1)
+        counts << c
+      end
+      cache << x
+      c == 1 ? yield(x) : c == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)
+    end
+    return nil if cache.empty?
+    while n.nil? || (n -= 1) > 0
+      if counts
+        i = 0
+        len = cache.size
+        while i < len
+          x = cache[i]
+          c = counts[i]
+          c == 1 ? yield(x) : c == 0 ? yield : (asked ? lam : (asked = true; lam = __block_lambda?)) ? yield(*__lambda_args(x)) : yield(x)
+          i += 1
+        end
+      else
+        cache.each { |x| yield x }
+      end
+    end
+    nil
   end
 
   # Returns an Array of elements for which `pattern === element` is
@@ -1475,9 +1569,12 @@ module Enumerable
       end
     else
       # With block, `===` sets $~ so the block can use it.
-      __gather_each do |x|
+      asked = lam = false
+      each do |*x|
+        n = x.__values_size
+        x = x.__values_pack
         if pattern === x
-          res << (block ? block.call(x) : x)
+          res << (block ? (n == 1 ? block.call(x) : n == 0 ? block.call : (asked ? lam : (asked = true; lam = __block_lambda?)) ? block.call(*__lambda_args(x)) : block.call(x)) : x)
         end
       end
     end
@@ -1500,9 +1597,12 @@ module Enumerable
         res << x unless str && pattern.match?(str)
       end
     else
-      __gather_each do |x|
+      asked = lam = false
+      each do |*x|
+        n = x.__values_size
+        x = x.__values_pack
         unless pattern === x
-          res << (block ? block.call(x) : x)
+          res << (block ? (n == 1 ? block.call(x) : n == 0 ? block.call : (asked ? lam : (asked = true; lam = __block_lambda?)) ? block.call(*__lambda_args(x)) : block.call(x)) : x)
         end
       end
     end

@@ -369,10 +369,18 @@ This is what `Enumerable`'s gathering blocks are written for
 (`builtins/enumerable.rb`):
 
 ```ruby
-def __gather_each                 # select, find, group_by, min_by, ...
+def __gather_each                 # inject, each_slice, sum, include?, ...
   self.each do |*__ys|
     __ys = __ys.__values_pack     # nil / the value / the Array
     yield __ys
+  end
+end
+
+def select                        # reject, find, group_by, min_by, ...
+  each do |*x|
+    n = x.__values_size           # a constant
+    x = x.__values_pack           # the element these methods keep
+    res << x if (n == 1 ? yield(x) : n == 0 ? yield : ...)
   end
 end
 
@@ -387,6 +395,12 @@ def any?(...)                     # map, all?, none?, one?, count, ...
   false
 end
 ```
+
+The second kind is CRuby's `enum_yield`: the packed element is what the
+method keeps, and the block it was given is called with no argument for a
+yield of no value, so the count is read too (a lambda given as the block
+binds several values the way a block does, `rb_yield_force_blockarg`,
+through `Kernel#__block_lambda?` / `#__lambda_args`).
 
 The rest is read and its slot written again in the block's first basic
 block, so the object is consumed before anything could make it cross a
