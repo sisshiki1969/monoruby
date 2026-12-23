@@ -2441,12 +2441,6 @@ impl AsmIr {
         self.inst.push(AsmInst::IsNilToBool { dst, src });
     }
 
-    /// `rax <- Value::bool(reg is_a? class)` by a run-time walk of the
-    /// value's superclass chain; see [`AsmInst::KindOfConst`].
-    pub(crate) fn kind_of_const(&mut self, reg: GP, class: ClassId) {
-        self.push(AsmInst::KindOfConst { reg, class });
-    }
-
     /// `rax <- Value::bool(class(reg) ∈ classes)`; see
     /// [`AsmInst::ClassInToBool`].
     pub(crate) fn class_in_to_bool(&mut self, reg: GP, classes: Box<[CachedClass]>) {

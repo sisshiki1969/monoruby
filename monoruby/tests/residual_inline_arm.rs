@@ -146,10 +146,12 @@ fn a_class_with_its_own_method_is_called() {
 
 /// Methods defined, and a module included, after the site was compiled:
 /// the next call of each class resolves again (the table's entries carry
-/// the class version), and the inline `is_a?` walks the chain as it is.
+/// the class version), and the inline `is_a?` reads a heap value's chain
+/// as it is and has the answers of the immediates' classes re-checked.
+/// Run once: what it does to `Integer` and the others stays done.
 #[test]
 fn definitions_after_the_site_is_compiled() {
-    run_test(
+    run_test_once(
         r##"
         module Late; end
         ks = 14.times.map { Class.new }
@@ -159,7 +161,7 @@ fn definitions_after_the_site_is_compiled() {
         run = ->(tag) {
           i = 0
           while i < 3000
-            res[[tag, probe(objs[(i * 5) % objs.size])]] += 1
+            res[[tag, probe(objs[(i * 7) % objs.size])]] += 1
             i += 1
           end
         }
@@ -167,6 +169,13 @@ fn definitions_after_the_site_is_compiled() {
         ks[9].include(Late)
         String.include(Late)
         run.(:included)
+        # The classes of immediates: their answers are compiled in.
+        Integer.include(Late)
+        NilClass.include(Late)
+        run.(:included_in_immediates)
+        Symbol.include(Late)
+        Float.include(Late)
+        run.(:included_in_more)
         ks[10].class_eval { def nil? = :late_nil; def frozen? = :late_frozen }
         ks[11].class_eval { def is_a?(k) = :late_is_a; def class = :late_class; def ! = :late_not }
         Array.class_eval { def instance_of?(k) = :late_instance_of }

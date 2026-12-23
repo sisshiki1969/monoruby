@@ -1278,13 +1278,7 @@ impl<'a> JitContext<'a> {
             // target, where it stands on the chain of its subclasses, so
             // that a heap value is one compare of its class's display
             // instead of a walk to the root.
-            let imm = ImmediateIsA::new(ImmediateIsA::CLASSES.map(|class| {
-                let answer = crate::ancestry::answer(self.store, class, target.id())
-                    .expect("the classes of immediates have class objects");
-                self.assume_ancestry(class, target.id(), answer);
-                answer
-            }));
-            let depth = self.store.display_depth(target.id());
+            let (imm, depth) = self.kind_of_operands(target.id());
             if let Some(slot) = self.wants_cond_flags(dst) {
                 // Only the branch ahead reads the answer: left in the
                 // condition flags.
@@ -2111,3 +2105,51 @@ impl<'a> JitContext<'a> {
 
 #[cfg(test)]
 mod tests;
+
+impl<'a> JitContext<'a> {
+    ///
+    /// What `AsmInst::KindOfConst` takes of *target* from compile time:
+    /// the answers of the classes immediates have, each recorded for the
+    /// class-version salvage (`Self::assume_ancestry`), and where a class
+    /// target stands in the class displays. The code that uses them must
+    /// run behind a class version guard.
+    ///
+    fn kind_of_operands(&self, target: ClassId) -> (ImmediateIsA, Option<u32>) {
+        let imm = ImmediateIsA::new(ImmediateIsA::CLASSES.map(|class| {
+            let answer = crate::ancestry::answer(self.store, class, target)
+                .expect("the classes of immediates have class objects");
+            self.assume_ancestry(class, target, answer);
+            answer
+        }));
+        (imm, self.store.display_depth(target))
+    }
+
+    ///
+    /// `rax <- Value::bool(subject.is_a?(target))` for a subject of which
+    /// no class is known: the test `Klass === v` compiles to, for
+    /// `Kernel#is_a?` where neither a proven class nor a class set
+    /// answers (a multi-class dispatch arm, the inline arm of a residual).
+    /// Any Value, in any representation.
+    ///
+    /// Clobbers rdi, rax and rcx.
+    ///
+    pub(crate) fn kind_of_any_class(
+        &self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+        subject: SlotId,
+        target: ClassId,
+    ) {
+        // The answers of the immediates are baked in.
+        self.guard_class_version(state, ir, true);
+        let (imm, depth) = self.kind_of_operands(target);
+        state.load(ir, subject, GP::Rdi);
+        ir.push(AsmInst::KindOfConst {
+            reg: GP::Rdi,
+            class: target,
+            imm,
+            depth,
+            flags: false,
+        });
+    }
+}

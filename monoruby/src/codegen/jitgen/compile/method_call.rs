@@ -587,8 +587,11 @@ impl<'a> JitContext<'a> {
     /// take a class's guard for a proof of its representation (the Integer
     /// ones read a fixnum), which the comparison does not give.
     ///
-    /// No class version guard is involved: the proof is made at run time,
-    /// by the admission test, whose cache is keyed by the class version.
+    /// Which method is called needs no class version guard: the proof is
+    /// made at run time, by the admission test, whose cache is keyed by
+    /// the class version. A generator that bakes in something else emits
+    /// the guard itself (`is_a?`: the answers of the classes immediates
+    /// have, `Self::kind_of_any_class`).
     ///
     /// The target of the generic send is unknown here, and so is what it
     /// reaches. The admission test turns away a target that captures its

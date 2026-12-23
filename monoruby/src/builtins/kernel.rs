@@ -6380,14 +6380,11 @@ fn kernel_is_a(
         // No class to answer for: a multi-class dispatch arm, a set with
         // a member the compile-time walk cannot answer for, or the
         // residual of a receiver dispatch, where all that is known is
-        // that the receiver resolves the name to this method. Walk the
-        // receiver's own superclass chain at run time, as `Klass === v`
-        // does: any Value, any representation, and no assumption baked
-        // in (the walk reads the live chain).
+        // that the receiver resolves the name to this method. Ask the
+        // receiver's class at run time, as `Klass === v` does: any Value,
+        // in any representation.
         if let Some(dst) = dst {
-            state.flush_gp(ir);
-            state.load(ir, recv, GP::Rdi);
-            ir.kind_of_const(GP::Rdi, target_id);
+            ctx.kind_of_any_class(state, ir, recv, target_id);
             state.def_rax2acc(ir, dst);
         }
         true
