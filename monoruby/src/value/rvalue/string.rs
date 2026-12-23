@@ -832,6 +832,10 @@ pub(crate) fn stateless_iso2022jp_transcode_len(bytes: &[u8], pos: usize) -> Pre
         return PreciseLen::NeedMore;
     };
     match lead {
+        // SO, SI and ESC are what the stateful form's escapes are
+        // made of, and the transcoder out of this one has no cell
+        // for them either (#2892).
+        0x0e | 0x0f | 0x1b => PreciseLen::Invalid,
         0x00..=0x7f => PreciseLen::Char(1),
         0x90 | 0x92 => {
             for i in 1..=2 {
@@ -1251,6 +1255,7 @@ pub(crate) fn stateless_iso2022jp_to_eucjp(bytes: &[u8]) -> std::result::Result<
     let mut pos = 0;
     while pos < bytes.len() {
         match bytes[pos] {
+            0x0e | 0x0f | 0x1b => return Err(pos),
             b @ 0x00..=0x7f => {
                 out.push(b);
                 pos += 1;
@@ -4930,7 +4935,15 @@ impl RStringInner {
                     };
                     if width == 0 {
                         out.extend_from_slice(repl.as_bytes());
-                        i += 2;
+                        // Little-endian, a high surrogate before a
+                        // cut unit is one character cut short: the
+                        // byte that would tell is the missing one
+                        // (#2912).
+                        i += if !be && (0xD800..0xDC00).contains(&u) && i + 3 == bytes.len() {
+                            3
+                        } else {
+                            2
+                        };
                     } else {
                         out.extend_from_slice(&bytes[i..i + width]);
                         i += width;
@@ -6432,6 +6445,25 @@ pub(crate) fn transcode_bytes_with_opts(
         Ok(out) => return Ok(out),
         Err(err) => err,
     };
+    // A byte the source's table has no character for stops the first
+    // hop; a character before it that a later hop refuses stops the
+    // conversion first, as the pipeline asks its last hop first
+    // (#2892).
+    if outermost
+        && transcode::is_econv_error(store, &err, "UndefinedConversionError")
+        && let Some(table) = transcode::source_byte_table(src_enc)
+        && let Some(hole) = src_bytes
+            .iter()
+            .position(|b| *b >= 0x80 && table[(*b - 0x80) as usize].is_none())
+        && hole > 0
+    {
+        return match transcode_whole(&src_bytes[..hole], src_enc, dst_enc, opts, store) {
+            Err(first) if transcode::is_econv_error(store, &first, "UndefinedConversionError") => {
+                Err(first)
+            }
+            _ => Err(err),
+        };
+    }
     if !outermost
         || opts.invalid_replace
         || !transcode::is_econv_error(store, &err, "InvalidByteSequenceError")
@@ -6618,6 +6650,23 @@ fn transcode_bytes_one_level(
         return Ok(crate::value::scrub_mbc(
             src_bytes, &replace, max_len, precise,
         ));
+    }
+    // UTF-16 and UTF-32 in a fixed byte order likewise: what a decode
+    // and re-encode replaces is every unit that is no character,
+    // where `scrub` keeps the ones onigenc takes for well-formed
+    // (#2892).
+    if scrubbing
+        && matches!(src_enc, E::Utf16Le | E::Utf16Be | E::Utf32Le | E::Utf32Be)
+        && let Some(replace) = &scrub_bytes
+    {
+        let text = RStringInner::from_encoding(src_bytes, src_enc);
+        // (The default replacement is still text at this point.)
+        let replace = match opts.replace_enc {
+            Some(_) => replace.clone(),
+            None => encode_utf16_32(opts.replace_str(src_enc), src_enc),
+        };
+        let replace = RStringInner::from_encoding(&replace, src_enc);
+        return Ok(text.scrub(&replace)?.as_bytes().to_vec());
     }
     if src_enc == dst_enc && !scrub_in_place {
         // The newline decorators still apply to a same-encoding
@@ -7087,6 +7136,38 @@ fn transcode_bytes_one_level(
                     |e| wrapper_dst_error(e, src_bytes, src_enc, dst_enc, w, opts, store),
                 )?
             };
+            // SO, SI and ESC are no characters of the writer's: each
+            // is replaced where the options say so, and the first is
+            // the error otherwise (#2892).
+            let stateless = match transcode::jis_refused_control(&stateless) {
+                None => stateless,
+                Some(at) => {
+                    let refusal =
+                        transcode::jis_control_refusal(stateless[at], src_enc, w, dst_enc);
+                    let replaced = if refusal.invalid {
+                        opts.invalid_replace
+                    } else {
+                        opts.undef_replace
+                    };
+                    if !replaced {
+                        return Err(if refusal.invalid {
+                            MonorubyErr::invalid_byte_sequence_error(store, refusal.message)
+                        } else {
+                            MonorubyErr::undefined_conversion_error(store, refusal.message)
+                        });
+                    }
+                    let replace = opts.replace_bytes(w.inner, store);
+                    let mut text = Vec::with_capacity(stateless.len());
+                    for &b in &stateless {
+                        if matches!(b, 0x0e | 0x0f | 0x1b) {
+                            text.extend_from_slice(&replace);
+                        } else {
+                            text.push(b);
+                        }
+                    }
+                    text
+                }
+            };
             if opts.invalid_replace && (w.write)(&stateless, None, true).map(|(o, _)| o).is_err() {
                 // The malformed run is the stateless source's, so it
                 // is settled at that hop: the replacement goes into
@@ -7193,6 +7274,18 @@ fn transcode_bytes_one_level(
                     opts,
                     store,
                 )
+                // A character in front of the one EUC-JP refuses can
+                // be one the next hop refuses, and that hop is asked
+                // first (#2892): the text up to there is what the
+                // rewrite below reports on.
+                .or_else(|e| {
+                    match first_char_eucjp_refuses(src_bytes, src_enc, store)
+                        .and_then(|c| eucjp_stateless_refuses_before(src_bytes, src_enc, c, store))
+                    {
+                        Some(head) if !opts.undef_replace => Ok(head),
+                        _ => Err(e),
+                    }
+                })
                 // The hop that gave up is `… → EUC-JP`, but it is one
                 // step of a longer conversion, and CRuby names the
                 // whole of it.
@@ -7224,7 +7317,23 @@ fn transcode_bytes_one_level(
                     }
                 })?
             };
-            return match crate::value::eucjp_to_stateless_iso2022jp(&eucjp) {
+            // SO, SI and ESC have no cell in the table from EUC-JP
+            // either: they are what the stateful form's escapes are
+            // made of (#2892). (KDDI's table takes them, and its
+            // escape writer refuses them instead.)
+            let rewrite = |text: &[u8]| -> std::result::Result<Vec<u8>, usize> {
+                let control = if stateless == transcode::stateless_enc() {
+                    transcode::jis_refused_control(text)
+                } else {
+                    None
+                };
+                match (crate::value::eucjp_to_stateless_iso2022jp(text), control) {
+                    (Ok(out), None) => Ok(out),
+                    (Ok(_), Some(at)) => Err(at),
+                    (Err(at), control) => Err(control.map_or(at, |c| c.min(at))),
+                }
+            };
+            return match rewrite(&eucjp) {
                 Ok(out) => Ok(out),
                 // What is left in EUC-JP and not in stateless is
                 // half-width katakana and JIS X 0212.
@@ -7270,18 +7379,39 @@ fn transcode_bytes_one_level(
                     let n = n.max(1);
                     let cell = &eucjp[at..(at + n).min(eucjp.len())];
                     if opts.undef_replace {
-                        let mut out = crate::value::eucjp_to_stateless_iso2022jp(&eucjp[..at])
-                            .unwrap_or_default();
-                        out.extend_from_slice(&opts.replace_bytes(stateless, store));
-                        let rest = transcode_bytes_with_opts(
-                            &eucjp[at + cell.len()..],
-                            crate::value::Encoding::EUC_JP,
-                            stateless,
-                            &undecorated,
-                            store,
-                        )?;
-                        out.extend_from_slice(&rest);
-                        return Ok(out);
+                        // Each cell with no stateless form in turn:
+                        // the text is converted here, piece by piece,
+                        // since a conversion of the rest on its own
+                        // would take a 7-bit rest as it stands.
+                        let replace = opts.replace_bytes(stateless, store);
+                        let mut out = rewrite(&eucjp[..at]).unwrap_or_default();
+                        out.extend_from_slice(&replace);
+                        let mut rest = &eucjp[at + cell.len()..];
+                        loop {
+                            let at = match rewrite(rest) {
+                                Ok(tail) => {
+                                    out.extend_from_slice(&tail);
+                                    return Ok(out);
+                                }
+                                Err(at) => at,
+                            };
+                            let Some(n) = crate::value::eucjp_char_width(&rest[at..]) else {
+                                // Malformed EUC-JP further on: that
+                                // conversion settles it.
+                                out.extend_from_slice(&rewrite(&rest[..at]).unwrap_or_default());
+                                out.extend_from_slice(&transcode_bytes_with_opts(
+                                    &rest[at..],
+                                    crate::value::Encoding::EUC_JP,
+                                    stateless,
+                                    &undecorated,
+                                    store,
+                                )?);
+                                return Ok(out);
+                            };
+                            out.extend_from_slice(&rewrite(&rest[..at]).unwrap_or_default());
+                            out.extend_from_slice(&replace);
+                            rest = &rest[(at + n.max(1)).min(rest.len())..];
+                        }
                     }
                     Err(MonorubyErr::undefined_conversion_error(
                         store,
@@ -8186,6 +8316,43 @@ fn first_char_eucjp_refuses(
         )
         .is_err()
     })
+}
+
+/// The EUC-JP form of what stands in front of `refused` (the first
+/// character EUC-JP has no cell for), when stateless-ISO-2022-JP has
+/// no cell for something in it: the later hop's refusal of an earlier
+/// character is the one CRuby reports.
+fn eucjp_stateless_refuses_before(
+    src_bytes: &[u8],
+    src_enc: crate::value::Encoding,
+    refused: char,
+    store: &Store,
+) -> Option<Vec<u8>> {
+    let utf8 = if src_enc == crate::value::Encoding::UTF8 {
+        src_bytes.to_vec()
+    } else {
+        transcode_bytes_with_opts(
+            src_bytes,
+            src_enc,
+            crate::value::Encoding::UTF8,
+            &TranscodeOpts::default(),
+            store,
+        )
+        .ok()?
+    };
+    let text = String::from_utf8(utf8).ok()?;
+    let head = &text[..text.find(refused)?];
+    let eucjp = transcode_bytes_with_opts(
+        head.as_bytes(),
+        crate::value::Encoding::UTF8,
+        crate::value::Encoding::EUC_JP,
+        &TranscodeOpts::default(),
+        store,
+    )
+    .ok()?;
+    (crate::value::eucjp_to_stateless_iso2022jp(&eucjp).is_err()
+        || transcode::jis_refused_control(&eucjp).is_some())
+    .then_some(eucjp)
 }
 
 /// A character that reached EUC-JP and has no stateless-ISO-2022-JP

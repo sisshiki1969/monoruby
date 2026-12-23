@@ -78,6 +78,11 @@ pub struct ConverterInner {
     /// `:destination_buffer_full` at a time, and the call that finds
     /// nothing held back answers this.
     deferred: Option<(StreamConvertResult, ErrMeta)>,
+    /// The output a `dst_bytesize` cap is holding ends in the
+    /// ISO-2022-JP writer's closing escape: the stream has been
+    /// closed, so the call that writes the last held byte is the last
+    /// one, however exactly it fills the destination (#2901).
+    close_held: bool,
 }
 
 /// What the decorators of a converter carry from one chunk to the
@@ -196,6 +201,7 @@ impl ConverterInner {
             iso_state: None,
             decorators: DecoratorState::default(),
             deferred: None,
+            close_held: false,
         }
     }
 
@@ -205,6 +211,14 @@ impl ConverterInner {
 
     pub(crate) fn set_decorators(&mut self, state: DecoratorState) {
         self.decorators = state;
+    }
+
+    pub(crate) fn take_close_held(&mut self) -> bool {
+        std::mem::take(&mut self.close_held)
+    }
+
+    pub(crate) fn set_close_held(&mut self) {
+        self.close_held = true;
     }
 
     pub(crate) fn take_deferred(&mut self) -> Option<(StreamConvertResult, ErrMeta)> {
