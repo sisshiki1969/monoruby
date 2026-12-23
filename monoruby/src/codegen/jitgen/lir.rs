@@ -803,6 +803,8 @@ pub(in crate::codegen) enum LInst {
         src: GP,
         dst: FPReg,
         deopt: DestLabel,
+        /// Leave on a fixnum outside `[-2**53, 2**53)` (a comparison).
+        exact: bool,
         base: usize,
     },
     /// Materialize the constant integer `i` as both a boxed `Value` (into frame

@@ -187,3 +187,89 @@ fn flagged_hash_through_a_splat_into_a_callee_without_keywords() {
         "#,
     );
 }
+
+/// #2793: a `**nil` callee takes no keywords, so a flagged Hash with
+/// keywords in it is refused when a rest parameter would hold it, and
+/// stays a positional argument (unflagged) when there is none.
+#[test]
+fn flagged_hash_splatted_into_a_nokey_callee() {
+    run_test(
+        r#"
+        def mn(a, **nil) = [a]
+        def mn2(*a, **nil) = a
+        def mn3(a, b, **nil) = [a, b, Hash.ruby2_keywords_hash?(b)]
+        def mn4(a, b = 5, **nil) = [a, b]
+        def mn5(a, *r, **nil) = [a, r]
+        ruby2_keywords def r2k(*a) = a
+        fl = r2k(1, k: 9)
+        fe = r2k(1, **{})
+        res = []
+        [
+          -> { mn(*fl) }, -> { mn2(*fl) }, -> { mn3(*fl) }, -> { mn4(*fl) }, -> { mn5(*fl) },
+          -> { mn(*fe) }, -> { mn2(*fe) }, -> { mn4(*fe) }, -> { mn5(*fe) },
+          -> { mn2(0, *fl) }, -> { mn3(*fl, 2) }, -> { mn(1, k: 9) }, -> { mn(1, **{k: 9}) },
+        ].each do |f|
+          res << (f.call rescue [$!.class, $!.message])
+        end
+        res << fl << Hash.ruby2_keywords_hash?(fl.last)
+        res
+        "#,
+    );
+}
+
+/// #2874: an empty flagged Hash at the tail of a splat passes no
+/// keywords and is dropped, whatever the callee (a `ruby2_keywords` one
+/// too). A block of required parameters alone then spreads a lone Array
+/// that is left; any other block spreads nothing after a flagged Hash.
+///
+/// (Not here: a method or lambda with an optional parameter next to a
+/// keyword, a `&blk` or a `**nil`, and no rest parameter. CRuby counts
+/// the Hash out and still binds it to the optional parameter,
+/// `def m(a, b = 5, k: 0)` answering `[1, {}, 0]` where `def m(a, b = 5)`
+/// answers `[1, 5]`; monoruby drops it for both.)
+#[test]
+fn empty_flagged_hash_at_the_tail_of_a_splat_is_dropped() {
+    run_test(
+        r#"
+        class R2kEmpty
+          def pos(*a) = a
+          def opt(a, b = 5) = [a, b]
+          def req2(a, b) = [a, b]
+          def post(a, *r, z) = [a, r, z]
+          def kw(*a, **k) = [a, k]
+          def kwo(*a, k: 0) = [a, k]
+          def nk(*a, **nil) = a
+          def y(a) = yield(*a)
+          def y0(a) = yield(0, *a)
+          ruby2_keywords def r(*a) = [a, a.last.is_a?(Hash) && Hash.ruby2_keywords_hash?(a.last)]
+          def run
+            fe = [1, Hash.ruby2_keywords_hash({})]
+            fa = [[1, 2], Hash.ruby2_keywords_hash({})]
+            f0 = [Hash.ruby2_keywords_hash({})]
+            out = [
+              -> { pos(*fe) }, -> { opt(*fe) }, -> { req2(*fe) }, -> { req2(0, *fe) },
+              -> { post(*fe) }, -> { post(0, *fe) }, -> { pos(*f0) }, -> { pos(0, *f0) },
+              -> { kw(*fe) }, -> { kwo(*fe) }, -> { nk(*fe) }, -> { nk(0, *fe) },
+              -> { r(*fe) }, -> { r(0, *fe) }, -> { r(*f0) },
+              -> { y(fe) { |*a| a } }, -> { y(fe) { |a, b| [a, b] } },
+              -> { y(fe) { |a, b = 5| [a, b] } }, -> { y(fe) { |a| a } },
+              -> { y0(fe) { |*a| a } }, -> { y0(fe) { |a, b, c| [a, b, c] } },
+              -> { y(fa) { |a, b| [a, b] } }, -> { y(fa) { |a, b = 5| [a, b] } },
+              -> { y(fa) { |a, *r| [a, r] } }, -> { y(fa) { |a| a } },
+              -> { y(fa) { |a, b, k: 0| [a, b, k] } }, -> { y(fa) { |a, (b, c), d| [a, b, c, d] } },
+              -> { y(f0) { |a, b| [a, b] } }, -> { y(f0) { |*a| a } },
+              -> { proc { |a, b| [a, b] }.call(*fa) }, -> { proc { |a, b = 5| [a, b] }.call(*fa) },
+              -> { proc { |a, *r| [a, r] }.call(*fa) }, -> { proc { |a, b, k: 0| [a, b, k] }.call(*fa) },
+              -> { proc { |*a| a }.call(*fe) }, -> { proc { |a, b = 5| [a, b] }.(*fa) },
+              -> { proc { |a, b = 5| [a, b] }.yield(*fa) }, -> { proc { |a, b = 5| [a, b] }[*fa] },
+              -> { lambda { |a| a }.call(*fe) }, -> { lambda { |a, *r| [a, r] }.call(*fe) },
+              -> { lambda { |a, b| [a, b] }.call(*fe) },
+            ].map { |f| (f.call rescue [$!.class, $!.message]) }
+            out << fe << Hash.ruby2_keywords_hash?(fe.last)
+            out
+          end
+        end
+        R2kEmpty.new.run
+        "#,
+    );
+}

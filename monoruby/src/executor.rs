@@ -1603,6 +1603,12 @@ pub enum RecompileReason {
     /// recompile gives it the two-arm form: the fixnum arm with its exits
     /// routed to a residual generic arm (`binary_dispatch`). One-shot per
     /// site: a stamped site is never converted again.
+    ///
+    /// Also the exit of the one float compare a comparison mixing fixnums
+    /// and Floats is compiled to (`JitContext::numeric_cmp`), which leaves
+    /// on a fixnum beyond 2**53 — as invisible to the profile as an
+    /// overflow, and a comparison has no use of its own for the stamp.
+    /// The recompile puts those exits on the generic helper.
     IntegerOverflow = 8,
     /// A frameless body called a builtin's *pure* helper (one that answers
     /// only what it can without running Ruby code — `Hash#[]` on a Hash
@@ -1635,7 +1641,9 @@ pub enum RecompileReason {
     SendNameMiss = 12,
     /// A `+ - * /` site compiled for one pair of fixnum / Float operands
     /// with a Float in it, or for every such pair but two fixnums, met a
-    /// pair it has no code for. That pair may be two fixnums, which the
+    /// pair it has no code for; or a comparison compiled for one pair of
+    /// the two classes did (`JitContext::numeric_cmp` is its form for a
+    /// mix). That pair may be two fixnums, which the
     /// interpreter answers on its fast path without marking the site
     /// polymorphic, so the exit stamps the site itself
     /// (`OPCODE_SUB_NUMERIC`). The recompile reads the pairs off the

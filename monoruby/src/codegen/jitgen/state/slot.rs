@@ -2005,8 +2005,8 @@ impl SlotState {
                 // claim) or boxed it into the slot on its return segment,
                 // so adopting the joined `F(spill home)` is exactly as
                 // sound as the kept `C` above. The parked mode may be `S`
-                // (the claim began as a stage-2 promotion in the subtree)
-                // or the pre-call `Sf` (the deferral upgraded it).
+                // (the claim began in the subtree) or the pre-call `Sf`
+                // (the deferral upgraded it).
                 (LinkMode::S(_) | LinkMode::Sf(_, _), LinkMode::F(fpr))
                     if fpr.0 >= crate::codegen::PHYS_FPR_POOL =>
                 {
@@ -3565,9 +3565,12 @@ impl AbstractFrame {
                 // from can carry a cache (`Sf(_, Fixnum)`, widened at the
                 // head by a float entry) that the walk it converged on —
                 // and the real back edge — dropped under fpr pressure.
-                // An integer is converted; anything else is unboxed as a
-                // float behind a guard, which a slot whose class is not
-                // proved (a demoted `Sf(_, FixnumOrFloat)`) may fail.
+                // A slot proved an Integer is converted. One whose class
+                // is not proved (a demoted `Sf(_, FixnumOrFloat)`: a
+                // dispatch arm under fpr pressure) is whichever of the two
+                // the mode says, so it is converted or unboxed
+                // (`AsmInst::NumericToFpr`); the guard is for what the
+                // mode rules out.
                 let deopt = if self.is_class(slot, INTEGER_CLASS) {
                     ir.stack2reg(slot, GP::Rdi);
                     None
@@ -3583,7 +3586,7 @@ impl AbstractFrame {
                 };
                 match deopt {
                     None => ir.fixnum2fpr(GP::Rdi, dst),
-                    Some(deopt) => ir.float_to_fpr(GP::Rax, dst, deopt),
+                    Some(deopt) => ir.push(AsmInst::NumericToFpr(GP::Rax, dst, deopt, false)),
                 }
                 if dst != x {
                     self.gen_fpr_swap(ir, x, dst);

@@ -2869,6 +2869,7 @@ impl Codegen {
                 src,
                 dst,
                 deopt,
+                exact,
                 base,
             } => {
                 // As `FloatToFpr`, a fixnum converted instead of leaving.
@@ -2877,6 +2878,7 @@ impl Codegen {
                 let fixnum = self.jit.label();
                 let heap = self.jit.label();
                 let exit = self.jit.label();
+                let inexact = deopt.clone();
                 monoasm_arm64!(&mut self.jit,
                     tbnz x(r), #(0), fixnum;
                     tbz x(r), #(1), heap;     // not flonum -> heap Float
@@ -2896,6 +2898,17 @@ impl Codegen {
                     fmov d(p), x10;
                     b exit;
                     fixnum:
+                );
+                if exact {
+                    // As `guard_fixnum_f64_exact`.
+                    monoasm_arm64!(&mut self.jit,
+                        mov x9, (1u64 << 54);
+                        add x9, x9, x(r);
+                        lsr x9, x9, #(55);
+                        cbnz x9, inexact;
+                    );
+                }
+                monoasm_arm64!(&mut self.jit,
                     asr x9, x(r), #(1);       // untag: value >> 1
                     scvtf d(p), x9;
                     b exit;

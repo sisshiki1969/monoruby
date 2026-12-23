@@ -372,11 +372,19 @@ fn call(
     // so the *block's own* signature decides whether they bind to
     // keyword parameters or fold into a trailing positional Hash
     // (matches CRuby; previously these were dropped).
-    let kw = match kw {
-        Some(v) if v.ty() == Some(ObjTy::HASH) && !Hashmap::new(v).inner().is_empty() => {
-            Some(Hashmap::new(v))
+    // An empty Hash here is a call written with keywords that turned out
+    // to be none (`pr.call(x, **{})`), or an empty `ruby2_keywords` Hash
+    // at the tail of a splat (#2874).
+    let (kw, no_keywords) = match kw {
+        Some(v) if v.ty() == Some(ObjTy::HASH) => {
+            let h = Hashmap::new(v);
+            if h.inner().is_empty() {
+                (None, Some(h))
+            } else {
+                (Some(h), None)
+            }
         }
-        _ => None,
+        _ => (None, None),
     };
     // Fast path for Symbol#to_proc procs: dispatch directly so that the
     // block passed to Proc#call is forwarded to the invoked method. The
@@ -418,11 +426,26 @@ fn call(
     if match kw {
         Some(_) => body.forbid_keyword() && !body.is_rest(),
         None => args.len() == 1 && body.single_arg_expand() && !body.lead_params_only(),
-    } && let Some(res) = call_by_site(vm, globals, &proc, args, bh, kw)
+    } && let Some(res) = call_by_site(vm, globals, &proc, args, bh, kw, no_keywords)
     {
         return res;
     }
     vm.invoke_proc_with_block(globals, &proc, args, bh, kw)
+}
+
+///
+/// The keywords a native that hands its arguments on to a block received
+/// in its keyword-rest (`instance_exec`, `class_exec`), for the block
+/// invoker: none when there are none in it.
+///
+#[inline]
+pub(super) fn passed_keywords(kw: Option<Value>) -> Option<Hashmap> {
+    match kw {
+        Some(v) if v.ty() == Some(ObjTy::HASH) && !Hashmap::new(v).inner().is_empty() => {
+            Some(Hashmap::new(v))
+        }
+        _ => None,
+    }
 }
 
 ///
@@ -450,6 +473,7 @@ fn call_by_site(
     args: &[Value],
     bh: Option<BlockHandler>,
     kw: Option<Hashmap>,
+    no_keywords: Option<Hashmap>,
 ) -> Option<Result<Value>> {
     if let Some(h) = kw {
         if crate::ext::keyword_given(vm, globals) != Some(false) {
@@ -458,6 +482,10 @@ fn call_by_site(
         let mut positional = args.to_vec();
         positional.push(h.as_val());
         return Some(vm.invoke_proc_with_block(globals, proc, &positional, bh, None));
+    }
+    if let Some(empty) = no_keywords {
+        // This frame's own (empty) keyword Hash says so already.
+        return Some(vm.invoke_proc_with_block(globals, proc, args, bh, Some(empty)));
     }
     if crate::codegen::runtime::yield_arg_is_scalar(globals, args[0]) != 0
         || crate::ext::keyword_given(vm, globals) != Some(true)

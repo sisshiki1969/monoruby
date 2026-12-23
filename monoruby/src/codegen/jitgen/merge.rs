@@ -227,15 +227,15 @@ impl<'a> JitContext<'a> {
                         // the subtree-crossing use signal: the fixpoint walk
                         // *descends into inlined blocks*, and a block that
                         // stores a float into an owner slot every iteration
-                        // leaves that verdict behind as the outer promotion's
-                        // `Sf(Float)` at the back edge (`try_promote_outer_sf`)
-                        // — likewise an owner-side unbox the loop never
-                        // invalidates. The owner-side liveness cannot see a
-                        // block-only use — the owner's own body never touches
-                        // the slot — so without it a float carried only
-                        // through the block collapses to `S` here and
-                        // re-promotes every iteration, and the block's home
-                        // reads never see a parked `Sf`. Such slots re-adopt
+                        // keeps the owner's `Sf(Float)` view through the
+                        // store (the write-through keep of `store_dynvar`),
+                        // which is then what the back edge holds — likewise
+                        // an owner-side unbox the loop never invalidates.
+                        // The owner-side liveness cannot see a block-only
+                        // use — the owner's own body never touches the
+                        // slot — so without it a float carried only through
+                        // the block collapses to `S` here, and the block's
+                        // home reads never see a parked `Sf`. Such slots re-adopt
                         // `Sf`, not `F`: the back-edge `Sf` says the slot is
                         // current on every path around the loop, and an `F`
                         // adoption's "slot stale" fiction would make every
@@ -356,9 +356,8 @@ impl<'a> JitContext<'a> {
             // Stage-C loop adoption: the outer-frame slots the loop's
             // inlined subtree reads as raw f64s (marks read off the back
             // edge's state, vetoes from the fixpoint above) adopt a
-            // spill-homed `Sf(Float)` on the live loop-entry state — the
-            // same claim a stage-2 dominating store creates, established
-            // instead by an init on every entry edge below (chain load,
+            // spill-homed `Sf(Float)` on the live loop-entry state,
+            // established by an init on every entry edge below (chain load,
             // Float guard, unbox, store to the home). The claim's scope
             // is handled by the joins themselves: a path bypassing the
             // head meets it back to `S`.

@@ -1083,6 +1083,7 @@ impl Executor {
         data: &ProcData,
         self_val: Value,
         args: &[Value],
+        kw: Option<Hashmap>,
     ) -> Result<Value> {
         let mark = self.jit_helper_cfp;
         let res = (globals.invokers.block_with_self)(
@@ -1092,7 +1093,7 @@ impl Executor {
             self_val,
             args.as_ptr(),
             args.len(),
-            None,
+            kw,
         );
         self.jit_helper_cfp = mark;
         res.ok_or_else(|| self.take_error())
@@ -1109,7 +1110,7 @@ impl Executor {
         // `def` lands on the receiver, but `module Foo; end` /
         // `X = ...` use the block's captured lexical scope.
         self.push_runtime_class_context(module.id());
-        let res = self.invoke_block_with_self(globals, &data, module.get(), &[module.get()]);
+        let res = self.invoke_block_with_self(globals, &data, module.get(), &[module.get()], None);
         self.pop_class_context();
         res
     }

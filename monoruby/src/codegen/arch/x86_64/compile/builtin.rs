@@ -1483,21 +1483,6 @@ impl Codegen {
         self.jit.bind_label(exit);
     }
 
-    /// `Array#rotate!`: `ary_rotate_(recv, count)`. recv in rdi; the count
-    /// arrives tagged in rsi (or is the implicit `1`), and the callee takes a
-    /// plain `i64`. → rax.
-    pub(crate) fn emit_array_rotate_(&mut self, f: u64, has_arg: bool) {
-        if has_arg {
-            monoasm! { &mut self.jit, sarq rsi, 1; }
-        } else {
-            monoasm! { &mut self.jit, movq rsi, 1; }
-        }
-        monoasm! { &mut self.jit,
-            movq rax, (f);
-            call rax;
-        }
-    }
-
     /// `Class#allocate`: `alloc_func(class_id, globals)` → rax.
     ///
     /// With an `inline` payload the whole allocation is emitted here
@@ -1673,6 +1658,24 @@ impl Codegen {
             addq rax, rdi;
             shrq rax, 55;
             jnz  deopt;
+        }
+    }
+
+    /// [`Self::guard_fixnum_f64_exact`] for a value in rdi that is a fixnum
+    /// or a Float: a Float passes.
+    ///
+    /// ### destroy
+    /// - rax
+    pub(crate) fn guard_numeric_f64_exact(&mut self, deopt: &DestLabel) {
+        let skip = self.jit.label();
+        monoasm! { &mut self.jit,
+            testq rdi, 0b001;
+            jz   skip;
+            movq rax, (1u64 << 54);
+            addq rax, rdi;
+            shrq rax, 55;
+            jnz  deopt;
+        skip:
         }
     }
 

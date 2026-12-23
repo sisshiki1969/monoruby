@@ -1255,9 +1255,24 @@ fn set_callee_frame_arguments(
     //   - a ruby2_keywords-marked callee keeps it as the flagged
     //     trailing positional (same object — the chain continues);
     //   - any other callee receives an *unflagged copy* as the trailing
-    //     positional (the chain ends).
+    //     positional (the chain ends), unless the Hash is empty: no
+    //     keywords were in flight, and it is dropped (#2874; CRuby's
+    //     `ignore_keyword_hash_p`), for a `ruby2_keywords` callee too.
     let r2k_promote = !globals[callid].kw_may_exists();
-    let callee_takes_kw = !globals[callee_fid].no_keyword();
+    // Whether the callee binds the flagged Hash `last` as its keywords.
+    // A `**nil` callee does so only for an empty one (which it drops):
+    // one with keywords in it is refused when there is a rest parameter,
+    // and stays a positional argument when there is none (#2793).
+    let callee_takes_kw = |globals: &Globals, last: Value| {
+        let callee = &globals[callee_fid];
+        if !callee.forbid_keyword() || last.as_hashmap_inner().is_empty() {
+            Ok(!callee.no_keyword())
+        } else if callee.is_rest() {
+            Err(MonorubyErr::argumenterr("no keywords accepted"))
+        } else {
+            Ok(false)
+        }
+    };
     let callee_r2k = globals[callee_fid].ruby2_keywords();
     let mut r2k_kw: Option<Value> = None;
     fn r2k_hash(v: Value) -> bool {
@@ -1267,6 +1282,39 @@ fn set_callee_frame_arguments(
         let dup = v.dup();
         dup.try_hash_ty().unwrap().unset_ruby2_keywords_flag();
         dup
+    }
+    // Bind *rest*, what a splat passes once the empty flagged Hash at
+    // its tail is dropped. A block of required parameters alone then
+    // spreads a lone Array, as it does when no Hash was there; any other
+    // block spreads nothing after a flagged Hash, empty or not
+    // (`!splat_flagged_keyword_hash` in `setup_parameters_complex`).
+    fn fill_without_empty_r2k(
+        vm: &mut Executor,
+        globals: &mut Globals,
+        callee_fid: FuncId,
+        callee_lfp: Lfp,
+        rest: &[Value],
+    ) -> Result<()> {
+        let callee = &globals[callee_fid];
+        if let [v] = *rest
+            && callee.single_arg_expand()
+            && callee.lead_params_only()
+        {
+            // `to_ary` may run Ruby, which can change the splatted Array
+            // *rest* points into: only `v` is used after it.
+            let ary = if v.is_array_ty() {
+                Some(v)
+            } else {
+                block_arg_to_ary(vm, globals, v)?
+            };
+            let one = [v];
+            let args: &[Value] = match &ary {
+                Some(ary) => ary.as_array_inner(),
+                None => &one,
+            };
+            return fill_positional_args1(callee_lfp, &globals[callee_fid], args);
+        }
+        fill_positional_args1(callee_lfp, callee, rest)
     }
     let splat_pos = &globals[callid].splat_pos();
     if let Some(coerced) = coerced {
@@ -1287,9 +1335,11 @@ fn set_callee_frame_arguments(
     {
         let slice: &[Value] = ary.as_ref();
         if r2k_promote && let [head @ .., last] = slice && r2k_hash(*last) {
-            if callee_takes_kw {
+            if callee_takes_kw(globals, *last)? {
                 r2k_kw = Some(*last);
                 fill_positional_args1(callee_lfp, &globals[callee_fid], head)?;
+            } else if last.as_hashmap_inner().is_empty() {
+                fill_without_empty_r2k(vm, globals, callee_fid, callee_lfp, head)?;
             } else if callee_r2k {
                 fill_positional_args1(callee_lfp, &globals[callee_fid], slice)?;
             } else {
@@ -1330,20 +1380,28 @@ fn set_callee_frame_arguments(
         // Only a hash that arrived via a splat expansion is "in
         // flight" (`ex` is only built when the call site passes its
         // own keywords, which `r2k_promote` already excludes).
+        let mut dropped = false;
         if r2k_promote
             && !splat_pos.is_empty()
             && let Some(&last) = buf.last()
             && r2k_hash(last)
         {
-            if callee_takes_kw {
+            if callee_takes_kw(globals, last)? {
                 r2k_kw = Some(last);
                 buf.pop();
+            } else if last.as_hashmap_inner().is_empty() {
+                buf.pop();
+                dropped = true;
             } else if !callee_r2k {
                 *buf.last_mut().unwrap() = r2k_unflagged_copy(last);
             }
         }
 
-        fill_positional_args1(callee_lfp, &globals[callee_fid], &buf)?;
+        if dropped {
+            fill_without_empty_r2k(vm, globals, callee_fid, callee_lfp, &buf)?;
+        } else {
+            fill_positional_args1(callee_lfp, &globals[callee_fid], &buf)?;
+        }
     }
 
     // fill keyword arguments

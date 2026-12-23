@@ -2322,7 +2322,7 @@ impl AsmIr {
     /// registers and branches to its deopt / error labels, or calls a
     /// runtime helper that runs no Ruby code, reaches no safepoint and
     /// never touches an ivar table (the Array mutators: `ary_shl`,
-    /// `ary_rotate_`, ...): no write of `SELF_IVAR_BASE`, which is
+    /// `ary_concat1`, ...): no write of `SELF_IVAR_BASE`, which is
     /// callee-saved on both arches, so `self`'s ivar buffer stays in the
     /// base register across it (`keeps_self_ivar_base`).
     ///
@@ -2989,8 +2989,10 @@ pub(super) enum AsmInst {
     /// - rax, rdi
     ///
     FloatToFpr(GP, FPReg, AsmDeopt),
-    /// As `FloatToFpr`, converting a fixnum instead of leaving.
-    NumericToFpr(GP, FPReg, AsmDeopt),
+    /// As `FloatToFpr`, converting a fixnum instead of leaving. With the
+    /// flag (a comparison), a fixnum outside `[-2**53, 2**53)`, which the
+    /// conversion would round, leaves too.
+    NumericToFpr(GP, FPReg, AsmDeopt, bool),
 
     ///
     /// Class version guard for JIT.
@@ -4993,8 +4995,8 @@ impl AsmInst {
             Self::I64ToBoth(_, _, x) => vec![*x],
             Self::FprToStack(x, _) => vec![*x],
             // The home fpr rides along so the recursive `max_virt_fpreg_id`
-            // scan sizes the *owner's* spill region for a stage-2 promoted
-            // home (the scan attributes every id in a subtree to each
+            // scan sizes the *owner's* spill region for a home issued
+            // under its call (the scan attributes every id in a subtree to each
             // enclosing frame — over-reservation by design).
             Self::StoreOuterFprHomeF { src, home } => {
                 let mut v = match src {
@@ -5023,7 +5025,7 @@ impl AsmInst {
                 }
             }
             Self::FixnumToFpr(_, x) => vec![*x],
-            Self::FloatToFpr(_, x, _) | Self::NumericToFpr(_, x, _) => vec![*x],
+            Self::FloatToFpr(_, x, _) | Self::NumericToFpr(_, x, _, _) => vec![*x],
             Self::CFunc_F_F { src, dst, .. } => vec![*src, *dst],
             Self::CFunc_FF_F { lhs, rhs, dst, .. } => vec![*lhs, *rhs, *dst],
             Self::FloatCmp { lhs, rhs, .. } => vec![*lhs, *rhs],
@@ -5065,7 +5067,9 @@ impl AsmInst {
             Self::LitToStack(val, slot) => format!("{:?} = {}", slot, val.debug(store)),
             Self::DeepCopyLit(val, _using_fpr) => format!("DeepCopyLiteral {}", val.debug(store)),
             Self::FloatToFpr(gpr, fpr, _deopt) => format!("{:?} = {:?} Float to f64", fpr, gpr),
-            Self::NumericToFpr(gpr, fpr, _deopt) => format!("{:?} = {:?} Numeric to f64", fpr, gpr),
+            Self::NumericToFpr(gpr, fpr, _deopt, _) => {
+                format!("{:?} = {:?} Numeric to f64", fpr, gpr)
+            }
             Self::GuardClassVersion {
                 position: _,
                 with_recovery: _,

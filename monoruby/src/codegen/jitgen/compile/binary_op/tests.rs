@@ -964,6 +964,331 @@ fn numeric_mix_exit_across_a_large_inline_body() {
     );
 }
 
+/// `< <= > >= == != ===` at a site whose operands mix fixnums and Floats
+/// (#2812): one float compare, each operand unboxed as "a fixnum or a
+/// Float" (`numeric_cmp`), as a value and feeding a branch. Every pair
+/// it takes, the signed zeros and NaN, then the pairs it has to leave
+/// on: a fixnum beyond 2**53, a Bignum, a Rational, `nil`.
+#[test]
+fn numeric_cmp_float_body() {
+    run_test_with_prelude(
+        r#"
+            out = []
+            a = [1.5, 2, -0.0, 4, 0.0, 7, Float::NAN, -3]
+            b = [2.0, 0.5, 3, -0.0, 7.25, 4, 0.0, 2]
+            300.times do |i|
+              x = a[i % 8]; y = b[(i * 3) % 8]
+              out << values(x, y) << values(y, x) << branches(x, y) << branches(y, x)
+              out << recv_float(y + 0.5, x) << arg_float(x, y + 0.5) << lits(x) << lits(y) << whens(x)
+            end
+            out = out.uniq.map(&:inspect).sort
+            # The pairs the compare leaves on.
+            big = 9007199254740992
+            [[big + 1, 9007199254740992.0], [9007199254740992.0, big + 1], [big, 9007199254740992.0],
+             [-big - 1, -9007199254740992.0], [big - 1, 9007199254740992.0], [1 << 62, 1.5],
+             [1 << 70, 1.5], [1.5, 1 << 70], [3r, 0.5], [0.5, 3r], [big + 1, big + 2]].each do |x, y|
+              5.times { out << values(x, y).inspect << branches(x, y).inspect << branches(y, x).inspect }
+            end
+            [[nil, 1.5], [1.5, nil], [2, :a], ["s", 2.5]].each do |x, y|
+              out << (begin; values(x, y); rescue => e; [e.class, e.message]; end)
+              out << (begin; branches(x, y); rescue => e; [e.class, e.message]; end)
+            end
+            out << values(1.5, 2) << branches(2, 1.5) << recv_float(2.5, 4) << arg_float(4, 2.5)
+            out
+        "#,
+        r#"
+            def values(x, y) = [x < y, x <= y, x > y, x >= y, x == y, x != y, x === y]
+            def branches(x, y)
+              r = 0
+              r += 1 if x < y
+              r += 2 if x <= y
+              r += 4 if x > y
+              r += 8 unless x >= y
+              r += 16 if x == y
+              r += 32 if x != y
+              r += 64 if x === y
+              r += 128 while x > y && r < 128
+              r
+            end
+            # The receiver is a Float the state has proven.
+            def recv_float(f, x)
+              s = f * 1.5
+              [s < x, s >= x ? 1 : 2, s == x, s != x ? 3 : 4]
+            end
+            def arg_float(x, f)
+              t = f + 0.5
+              [x < t ? 1 : 2, x <= t, x == t ? 3 : 4, x != t]
+            end
+            def lits(x) = [x < 1.5, x >= 2, 0 < x, 2.5 == x, x != 0, (x > 1 ? 1 : 2), (3.0 <= x ? 3 : 4)]
+            def whens(x)
+              case x
+              when 2 then :two
+              when 0.0 then :zero
+              when 1.5 then :one_and_a_half
+              else :other
+              end
+            end
+        "#,
+    );
+}
+
+/// A mixed comparison that meets fixnums the float conversion would
+/// round: the exit of the one compare stamps the site, and from the
+/// recompile on those pairs are the helper's, with two fixnums compared
+/// as fixnums when the site had seen such a pair. Nothing is rounded on
+/// the way, and the site goes on answering the mix.
+#[test]
+fn numeric_cmp_beyond_exact_range() {
+    run_test_with_prelude(
+        r#"
+            big = 9007199254740992
+            m = [1.5, 2, big + 1, 4.0, -big - 3, 9007199254740992.0, 3, -9007199254740992.0]
+            w = [1.5, 2, big + 1, 4.0, 1 << 62, 9007199254740994.0, big + 3, 0.5]
+            out = []
+            8.times { out << drive(m, 200) << drive_ii(w, 200) }
+            out << drive([1.5, 2, 3, 4.5, 6, 7.0, 8, 0.25], 100) << drive_ii([1, 2, 3, 4.5, 6, 7.0, 8, 0.25], 100)
+            out << (drive([1.5, nil, 2, 3, 4, 5, 6, 7], 20) rescue :no_method_error)
+            out << drive([1 << 70, 1.5, 2, 3r, 4, 5, 6, 7.5], 100)
+            out << drive(m, 50) << drive_ii(w, 50)
+            out.map(&:inspect)
+        "#,
+        r#"
+            # The receiver is a Float or a fixnum, the argument either:
+            # with no fixnum-fixnum pair in `drive`, with some in `drive_ii`.
+            def lt(a, b) = a < b ? 1 : 0
+            def eq(a, b) = a == b
+            def ne(a, b) = a != b ? 1 : 0
+            def ge(a, b) = a >= b
+            def drive(v, n)
+              i = 0
+              s = 0
+              t = []
+              while i < n
+                a = v[i & 7]; b = v[(i * 3 + 1) & 7]
+                f = a.is_a?(Float) ? a : a + 0.5
+                s += lt(f, b) + ne(f, b) * 2
+                t << eq(f, b) << ge(f, b) if i < 40
+                i += 1
+              end
+              [s, t]
+            end
+            def lt2(a, b) = a < b ? 1 : 0
+            def eq2(a, b) = a == b
+            def le2(a, b) = a <= b ? 1 : 0
+            def drive_ii(v, n)
+              i = 0
+              s = 0
+              t = []
+              while i < n
+                a = v[i & 7]; b = v[(i * 5 + 3) & 7]
+                s += lt2(a, b) + le2(b, a) * 2
+                t << eq2(a, b) if i < 40
+                i += 1
+              end
+              [s, t]
+            end
+        "#,
+    );
+}
+
+/// A comparison compiled for one pair whose operands start to vary only
+/// later: the guards of the one-pair body recompile the unit, also when
+/// what arrives is two fixnums (which the interpreter answers without
+/// marking the site), and a site that goes back to one class keeps
+/// answering.
+#[test]
+fn numeric_cmp_site_compiled_before_the_mix() {
+    run_test_with_prelude(
+        r#"
+            f = [1.5, 2.25, -0.0, 4.5, 0.0, 7.25, 1e-3, 2.5]
+            m = [1.5, 2, -0.0, 4, 0, 7.25, -3, 2.5]
+            i = [1, 2, 3, 4, 0, 7, -3, 5]
+            out = []
+            out << run_ff(f, f, 60) << run_fi(f, i, 60) << run_ii(i, i, 60) << run_loop(f, f, 60)
+            out << run_ff(f, m, 300) << run_fi(f, m, 300) << run_ii(i, m, 300) << run_loop(f, m, 300)
+            out << run_ff(m, m, 300) << run_fi(m, i, 300) << run_ii(m, f, 300) << run_loop(m, i, 300)
+            out << run_ff(i, i, 300) << run_fi(f, f, 300) << run_ii(i, i, 300) << run_loop(i, i, 300)
+            out << run_ff(f, f, 100) << run_ii([1, nil, 2, 3, 4, 5, 6, 7], [1, 2, 3, nil, 5, 6, 7, 8], 40)
+            out.map(&:inspect)
+        "#,
+        r#"
+            def ff(a, b) = a < b ? 1 : 0
+            def fi(a, b) = a >= b ? 1 : 0
+            def ii(a, b) = a == b ? 1 : (a != b ? 2 : 3)
+            def run_ff(x, y, n)
+              k = 0; s = 0
+              while k < n; s += ff(x[k & 7], y[(k * 3) & 7]); k += 1; end
+              s
+            end
+            def run_fi(x, y, n)
+              k = 0; s = 0
+              while k < n; s += fi(x[k & 7], y[(k * 3) & 7]); k += 1; end
+              s
+            end
+            def run_ii(x, y, n)
+              k = 0; s = 0
+              while k < n; s += ii(x[k & 7], y[(k * 3) & 7]); k += 1; end
+              s
+            end
+            # The comparison in the loop itself, its operands locals.
+            def run_loop(x, y, n)
+              k = 0; s = 0
+              while k < n
+                a = x[k & 7]; b = y[(k * 5 + 1) & 7]
+                s += 1 if a < b
+                s += 2 if a == b
+                s += (a <= b ? a : b)
+                k += 1
+              end
+              s
+            end
+        "#,
+    );
+}
+
+/// The compare bakes in `Integer`'s and `Float`'s builtin operators, so
+/// a redefinition of either has to evict it — for `!=`, of either `==`.
+#[test]
+fn numeric_cmp_bop_redefinition_evicts() {
+    run_test_once(
+        r#"
+            def lt(x, y) = x < y ? 1 : 0
+            def eq(x, y) = x == y
+            def ne(x, y) = x != y ? 1 : 0
+            def teq(x, y) = x === y
+            out = []
+            v = [1.5, 2, 4.5, 3, 2.0, 3.0]
+            80.times do |i|
+              x = v[i % 6]; y = v[(i * 5 + 1) % 6]
+              out << lt(x, y) << eq(x, y) << ne(x, y) << teq(x, y)
+            end
+            class Integer
+              alias_method :__lt, :<
+              def <(o) = o.is_a?(Float) ? :int_lt : __lt(o)
+            end
+            out << lt(2, 1.5) << lt(1.5, 2) << lt(1.5, 2.5) << lt(2, 3)
+            class Integer
+              alias_method :<, :__lt
+            end
+            class Float
+              alias_method :__eq, :==
+              def ==(o) = :float_eq
+            end
+            out << eq(1.5, 2) << eq(2, 2.0) << ne(1.5, 1.5) << ne(2, 2.0) << teq(1.5, 1.5) << teq(2, 2.0)
+            class Float
+              alias_method :==, :__eq
+            end
+            class Integer
+              alias_method :__teq, :===
+              def ===(o) = :int_teq
+            end
+            out << teq(2, 2.0) << teq(2.0, 2) << eq(2, 2.0) << ne(2, 2.5) << lt(2, 2.5)
+            class Integer
+              alias_method :===, :__teq
+            end
+            out << teq(2, 2.0) << lt(1.5, 2) << eq(2.0, 2) << ne(2.0, 2)
+            out.map(&:inspect).uniq
+        "#,
+    );
+}
+
+/// `<=>` with an argument that is a fixnum on one call and a Float on
+/// the next: a Float receiver's arm unboxes either, a fixnum receiver
+/// has a second arm for a Float (`cmp3_dispatch`). NaN, the fixnums the
+/// conversion would round, and the arguments the call answers.
+#[test]
+fn numeric_cmp3_mixed_arguments() {
+    run_test_with_prelude(
+        r#"
+            big = 9007199254740992
+            f = [1.5, 2.0, -0.0, 4.5, 0.0, 7.0, Float::NAN, 2.5]
+            m = [1.5, 2, -0.0, 4, 0, 7.25, -3, 2.0]
+            i = [1, 2, 3, 4, 0, 7, -3, 5]
+            out = []
+            300.times do |k|
+              out << c3(f[k % 8], m[(k * 3) % 8]) << c3(i[k % 8], m[(k * 5) % 8]) << both(m[k % 8], m[(k * 3 + 1) % 8])
+              out << sort_key(f[k % 8], m[(k * 7) % 8]) << lit(m[k % 8])
+            end
+            out = out.uniq.map(&:inspect).sort
+            [[9007199254740992.0, big + 1], [big + 1, 9007199254740992.0], [9007199254740992.0, big],
+             [1.5, 1 << 62], [1 << 62, 1.5], [1.5, 1 << 70], [1 << 70, 1.5], [1.5, 3r], [3, 2r],
+             [1.5, nil], [2, nil], [1.5, "a"], [2, :b], [Float::NAN, 1], [1, Float::NAN]].each do |x, y|
+              4.times { out << c3(x, y).inspect << both(x, y).inspect }
+            end
+            out << c3(1.5, 2) << c3(2, 1.5) << both(2, 2.0)
+            out
+        "#,
+        r#"
+            def c3(a, b) = a <=> b
+            def both(a, b) = [a <=> b, b <=> a]
+            def sort_key(f, x)
+              s = f * 2.0
+              (s <=> x) == -1 ? 1 : 0
+            end
+            def lit(x) = [1.5 <=> x, 2 <=> x, 9007199254740993 <=> x]
+        "#,
+    );
+}
+
+/// More float temporaries than the register pool holds
+/// (`stress-spill-pool` leaves two) around the compare: the numeric
+/// unbox into a spilled register, an operand that already has its float
+/// shadow from an arithmetic site (checked for the exact range from its
+/// boxed value), and the arms of a stamped site merging with spilled
+/// operands alive around them.
+///
+/// The `<=>` arms do the last at a call site: an operand of the compares
+/// before it loses its register in the arm, and the bridge that gives it
+/// back at the merge has a guard, whose exit must resume after the call's
+/// two units (it resumed at the call's `InlineCache`, which the
+/// interpreter does not run).
+#[test]
+fn numeric_cmp_spilled_registers() {
+    run_test_with_prelude(
+        r#"
+            big = 9007199254740992
+            v = [1.5, 2, -0.0, 4, 0.25, 7, -3, 2.5]
+            w = [1.5, 2, big + 1, 4, 0.25, 9007199254740992.0, -3, big + 3]
+            out = []
+            300.times do |i|
+              out << poly(v[i % 8], v[(i + 3) % 8], v[(i * 5) % 8], v[(i * 7 + 2) % 8])
+              out << keep(v[i % 8] + 0.5, v[(i + 1) % 8] + 0.25, v[(i * 3) % 8], v[(i * 5 + 1) % 8])
+            end
+            200.times do |i|
+              out << poly(w[i % 8], w[(i + 3) % 8], w[(i * 5) % 8], w[(i * 7 + 2) % 8])
+              out << keep(v[i % 8] + 0.5, v[(i + 1) % 8] + 0.25, w[(i * 3) % 8], w[(i * 5 + 1) % 8])
+            end
+            out.map(&:inspect).uniq.sort
+        "#,
+        r#"
+            def poly(a, b, c, d)
+              t1 = a * b
+              t2 = c * d
+              t3 = a - d
+              t4 = b + c
+              r = t1 * t2 + t3 * t4
+              r += 1.0 if a < b
+              r -= t1 if c >= d
+              r += t4 if a == d
+              r *= 2.0 if b != c
+              [r, a <= c, t2 > t3, (a <=> d)]
+            end
+            def keep(f, g, x, y)
+              p = f * g
+              q = f - g
+              r = f + g
+              s = x * 2.0
+              t = y + 0.5
+              u = p + q * r
+              u += s if x < y
+              u -= t if f > x
+              u += p if y == x
+              [u, q <= y, x != g, (f <=> y)]
+            end
+        "#,
+    );
+}
+
 #[test]
 fn binop_overflow_deopt_dirty_operand() {
     // Regression: an Add whose lhs is a *dirty* GP resident (a prior
