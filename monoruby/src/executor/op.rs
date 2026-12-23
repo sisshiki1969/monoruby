@@ -115,8 +115,9 @@ pub(crate) fn num_eq(lhs: Value, rhs: Value) -> Option<bool> {
 // Generic operations.
 //
 
-pub extern "C" fn i64_to_value(i: i64) -> Value {
-    Value::integer(i)
+/// `#object_id` / `#__id__` of *v*, for the JIT's inline form.
+pub extern "C" fn object_id_value(v: Value) -> Value {
+    Value::integer(v.object_id() as i64)
 }
 
 ///

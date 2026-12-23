@@ -269,12 +269,25 @@ pub(crate) extern "C" fn class_alloc_func(_class_id: ClassId, globals: &mut Glob
     globals.store.allocate_uninit_class().as_val()
 }
 
+/// Whether *class* came from `Class.allocate` and was not initialized
+/// since: it has neither a name nor a superclass, and is not BasicObject.
+fn is_uninitialized(globals: &Globals, class: Module) -> bool {
+    globals.store[class.id()].get_name().is_none()
+        && class.superclass().is_none()
+        && class.id() != BASIC_OBJECT_CLASS
+}
+
 /// Validate a value used as a superclass for `Class.new`/`Class#initialize`.
 /// Raises TypeError with a CRuby-compatible message when the value is not a
 /// real (non-singleton) Class. Same rules as the `class X < expr` keyword
 /// (see `Executor::expect_superclass`).
 fn expect_class_for_superclass(val: Value, globals: &Globals) -> Result<Module> {
     match val.is_class() {
+        // A class from `Class.allocate` that was never initialized has no
+        // superclass of its own to continue the chain with (#2647).
+        Some(class) if is_uninitialized(globals, class) => Err(MonorubyErr::typeerr(
+            "can't inherit uninitialized class",
+        )),
         Some(class) if class.is_singleton().is_none() => Ok(class),
         Some(_) => Err(MonorubyErr::typeerr(
             "can't make subclass of singleton class",
@@ -320,7 +333,7 @@ fn attached_object(
 /// [https://docs.ruby-lang.org/ja/latest/method/Class/i/initialize.html]
 #[monoruby_builtin]
 fn class_initialize(
-    _vm: &mut Executor,
+    vm: &mut Executor,
     globals: &mut Globals,
     lfp: Lfp,
     _: BytecodePtr,
@@ -342,10 +355,42 @@ fn class_initialize(
         globals.store.object_class()
     };
     self_module.set_superclass(Some(superclass));
+    // The allocator and the kind of instance come from the superclass, as
+    // they do for a class that is made with one (`generate_class_obj`).
+    let (alloc, ty) = {
+        let sc = &globals.store[superclass.id()];
+        (sc.alloc_func(), sc.instance_ty())
+    };
+    let info = &mut globals.store[class_id];
+    if let Some(alloc) = alloc {
+        info.set_alloc_func(alloc);
+    }
+    if let Some(ty) = ty {
+        info.set_instance_ty(ty);
+    }
+    // So does the metaclass, which was made under `Class` when the class
+    // was allocated: the superclass's singleton methods are inherited.
+    let super_meta = globals.store.get_metaclass(superclass.id());
+    let mut meta = globals.store.get_metaclass(class_id);
+    meta.set_superclass(Some(super_meta));
+    Globals::class_version_inc();
     // The class joins its superclass's chain only now, and so does every
     // class made from it while it had none.
     globals.store.refresh_all_displays();
-    Ok(lfp.self_val())
+    // The rest is `Class.new`'s: the `inherited` hook, then the block.
+    let self_val = lfp.self_val();
+    vm.invoke_method_inner(
+        globals,
+        IdentId::INHERITED,
+        superclass.as_val(),
+        &[self_val],
+        None,
+        None,
+    )?;
+    if let Some(block) = lfp.block() {
+        vm.module_eval(globals, self_module, block)?;
+    }
+    Ok(self_val)
 }
 
 /// ### Class#superclass
@@ -364,12 +409,7 @@ fn superclass(
         Some(class) => Ok(class.into()),
         None => {
             // Distinguish uninitialized classes (from Class.allocate) from BasicObject.
-            // An uninitialized class has neither a name nor a superclass.
-            let info = &globals.store[class.id()];
-            if info.get_name().is_none()
-                && class.superclass().is_none()
-                && class.id() != BASIC_OBJECT_CLASS
-            {
+            if is_uninitialized(globals, class) {
                 return Err(MonorubyErr::typeerr("uninitialized class"));
             }
             Ok(Value::nil())

@@ -166,18 +166,18 @@ impl Codegen {
         );
     }
 
-    /// Inlined `BasicObject#object_id`: `i64_to_value(self_id)`. The receiver
-    /// (its raw id) is in Rdi (x4); move it to the C ABI arg0 (x0) and call.
+    /// Inlined `BasicObject#object_id`: `object_id_value(self)`. The receiver
+    /// is in Rdi (x4); move it to the C ABI arg0 (x0) and call.
     /// Result Value lands in Rax (x0). The FP pool is saved by the surrounding
     /// AsmIr fpr_save/fpr_restore; here we only preserve LR around the `blr`.
     pub(crate) fn emit_object_id(&mut self) {
         let rdi = GP::Rdi.a64().0; // x4
-        let f = crate::executor::op::i64_to_value as *const () as u64;
+        let f = crate::executor::op::object_id_value as *const () as u64;
         monoasm_arm64!(&mut self.jit,
-            mov x0, x(rdi);       // self id -> arg0
+            mov x0, x(rdi);       // self -> arg0
             mov x9, (f);
             str x30, [sp, #-16]!; // save LR
-            blr x9;               // x0 = i64_to_value(id)
+            blr x9;               // x0 = object_id_value(self)
             ldr x30, [sp], #16;
         );
     }

@@ -1,0 +1,99 @@
+name: Rust on master
+
+# What the README's badge shows: the result of the newest `Rust` run on
+# master that actually ran its tests.
+#
+# The badge of `rust.yml` itself cannot say that. It shows the newest
+# *completed* run of the branch and paints a cancelled one as "failing",
+# and `rust.yml`'s concurrency group makes cancelled runs routine on
+# master: a run in progress is never cancelled, but the run *waiting*
+# behind it is replaced by the next push, and GitHub records the replaced
+# one as `cancelled` without having started a job. With merges a few
+# minutes apart there is nearly always such a run newer than the last one
+# that finished: in the first 6.7 hours of that group master had 9
+# successes, 33 cancelled runs and no failure, and the badge read
+# "failing" for 77% of the time.
+#
+# So this workflow mirrors the answer instead. Every completed `Rust` run
+# starts it; it then looks the answer up rather than taking it from the
+# run that fired it, and succeeds or fails as the newest push run on
+# master that was neither cancelled nor skipped did. Looking it up makes
+# the job the same whichever run fired it (a cancelled one, one of a pull
+# request whose branch is called master, a manual dispatch), so the job
+# never has to be skipped, and a skipped run is one more conclusion a
+# badge has its own idea about.
+#
+# No `concurrency` group here, on purpose: a group would replace waiting
+# runs of *this* workflow and put the cancelled runs right back under the
+# badge.
+
+on:
+  workflow_run:
+    workflows: ["Rust"]
+    types: [completed]
+    branches: [master]
+  # To set the badge without waiting for the next `Rust` run.
+  workflow_dispatch:
+
+permissions:
+  actions: read
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Mirror the newest Rust result on master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          API: https://api.github.com
+        run: |
+          set -euo pipefail
+          api() { curl -sS --fail-with-body -H "Authorization: Bearer $GH_TOKEN" \
+                    -H "Accept: application/vnd.github+json" "$@"; }
+
+          # Newest first (by creation, the order the runs were pushed in),
+          # down to the first run that has an answer. A run that tested
+          # nothing has none: `cancelled` (replaced while waiting, or
+          # stopped by hand) and `skipped`. The longest row of replaced
+          # runs seen is 24, while one `darwin` job waited for a runner.
+          run=""
+          newer=0
+          for page in 1 2 3 4 5; do
+            runs=$(api "$API/repos/$REPO/actions/workflows/rust.yml/runs?branch=master&event=push&status=completed&per_page=100&page=$page")
+            [ "$(echo "$runs" | jq '.workflow_runs | length')" -gt 0 ] || break
+            run=$(echo "$runs" | jq -c '
+              [.workflow_runs[]
+               | select(.conclusion != "cancelled" and .conclusion != "skipped")]
+              | first // empty')
+            if [ -n "$run" ]; then
+              newer=$((newer + $(echo "$runs" | jq --argjson id "$(echo "$run" | jq .id)" \
+                        '[.workflow_runs[] | select(.id > $id)] | length')))
+              break
+            fi
+            newer=$((newer + $(echo "$runs" | jq '.workflow_runs | length')))
+          done
+
+          if [ -z "$run" ]; then
+            echo "::warning::no Rust run on master with a result among the newest $newer"
+            exit 0
+          fi
+
+          conclusion=$(echo "$run" | jq -r .conclusion)
+          sha=$(echo "$run" | jq -r '.head_sha[0:8]')
+          url=$(echo "$run" | jq -r .html_url)
+          title=$(echo "$run" | jq -r .display_title)
+
+          {
+            echo "Newest \`Rust\` run on master with a result: **$conclusion**"
+            echo
+            echo "- [$sha]($url) $title"
+            echo "- $newer newer run(s) were cancelled or skipped and are not counted."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$conclusion: $sha $title"
+          echo "$url"
+
+          # Anything but a success is red: failure, timed_out,
+          # startup_failure, action_required, ...
+          [ "$conclusion" = success ]
