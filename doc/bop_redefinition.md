@@ -172,7 +172,7 @@ JIT がガード無しで基本演算を仮定するのは、整数・浮動小�
 ## 5. refinements
 
 refinement による無効化は `refined_set` に入り、`globally_redefined_set` とは
-分けて記録する。JIT は 2 段で問う（`JitContext::assume_basic_op`）。
+分けて記録する。JIT は 2 段で問う（`JitContext::basic_op_assumable`）。
 
 1. グローバルな再定義なら、どのスコープも逃れられないので inline しない。
 2. refinement 由来なら、**コンパイル中のスコープの refinement set が実際に

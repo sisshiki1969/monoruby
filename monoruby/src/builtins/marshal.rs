@@ -460,6 +460,8 @@ impl<'a> MarshalReader<'a> {
 
     /// Read and return the next marshalled value.
     fn read_value(&mut self, vm: &mut Executor, globals: &mut Globals) -> Result<Value> {
+        // One level of this recursion per nesting level of the stream.
+        crate::machine_stack::check()?;
         // A symbol back-reference is never re-visited by the load proc —
         // CRuby fires it only where a symbol is first defined. An object
         // back-reference *is* re-visited, except when it points at
@@ -2833,6 +2835,9 @@ fn marshal_dump_value(
         return Err(MonorubyErr::argumenterr("exceed depth limit"));
     }
     let limit = limit - 1;
+    // One level of this recursion per nesting level of the data, with no
+    // Ruby frame in between to run into the stack limit.
+    crate::machine_stack::check()?;
     match obj.unpack() {
         RV::Nil => {
             buf.push(b'0'); // 0x30

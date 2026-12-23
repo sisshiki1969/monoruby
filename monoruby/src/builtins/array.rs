@@ -3072,6 +3072,8 @@ fn array_join(
     out: &mut Vec<u8>,
     state: &mut Option<(Encoding, CodeRange)>,
 ) -> Result<()> {
+    // One level of this recursion per nesting level of the Array.
+    crate::machine_stack::check()?;
     // By index, re-reading `ary` at every step as CRuby's `ary_join_1`
     // does: the conversions below run Ruby, which may resize it.
     let mut i = 0;
@@ -5005,6 +5007,8 @@ fn flatten_inner(
     changed: &mut bool,
     seen: &mut Vec<u64>,
 ) -> Result<()> {
+    // One level of this recursion per nesting level of the Array.
+    crate::machine_stack::check()?;
     let id = ary.id();
     if seen.contains(&id) {
         return Err(MonorubyErr::argumenterr("tried to flatten recursive array"));

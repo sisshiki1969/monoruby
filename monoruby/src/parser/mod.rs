@@ -24,6 +24,32 @@ pub(crate) use branch_sites::{BranchKey, CodePos, branch_bases, kind as branch_k
 pub(crate) use parse_error::ErrorLevel;
 pub(crate) use trace_lines::{SiteOp, SourceLines};
 
+/// Run *f*, a parse by prism of *source_len* bytes of source, with the
+/// machine stack it can take.
+///
+/// prism is a recursive-descent parser in C: it cannot be made to check
+/// the stack, and what stops it is its own count of nested expressions
+/// (`PRISM_DEPTH_MAXIMUM`, 10,000: "nesting too deep"). At that limit it
+/// is several megabytes deep, where a fiber's stack is one in all, so a
+/// source that does not surely fit what is left is parsed on a stack
+/// mapped for the call (`machine_stack::with_room`). A level of nesting
+/// takes a byte of source at least, so a short source (most `eval`s)
+/// needs little and is parsed in place.
+pub(crate) fn with_prism_stack<R>(source_len: usize, f: impl FnOnce() -> R) -> R {
+    /// prism's `PRISM_DEPTH_MAXIMUM`.
+    const DEPTH_MAXIMUM: usize = 10_000;
+    /// What one counted level takes at most, measured over the nestable
+    /// constructs on x86-64 Linux (`[[[`, `(((`, `def`, patterns, …):
+    /// 342 bytes when the C is optimized as in a release build, 662 as
+    /// in a debug one. With a margin.
+    const FRAME: usize = if cfg!(debug_assertions) { 896 } else { 448 };
+    let depth = source_len
+        .saturating_mul(2)
+        .saturating_add(64)
+        .min(DEPTH_MAXIMUM);
+    crate::machine_stack::with_room(depth * FRAME, f)
+}
+
 /// Implicit `while gets ... end` wrap requested by the `-n` / `-p`
 /// command-line switches. Applied to exactly one parse — the main
 /// script, identified by its path (`-e` scripts parse as `"-e"`) — and

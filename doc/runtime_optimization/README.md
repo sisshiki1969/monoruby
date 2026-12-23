@@ -10,7 +10,7 @@ VM と JIT がその上のホットな操作をどう安くしているかを、
 | [array.md](array.md) | `SmallVec<[Value; 5]>` の inline / ヒープ、`[]` / `[]=` / `<<` / リテラル / 多重代入の VM・JIT 経路、Ruby で書かれた `each` / `map` / `initialize`、`sum` / `sort` / `hash` の注記。共有配列を持たない理由 |
 | [hash.md](hash.md) | inline（≤ 3 ペア）/ boxed 線形 / boxed 索引の 3 表現、vm 不要の prehashed probe、機械語の probe（Symbol / String キー）、2 つのハッシュ関数、Ruby で書かれた走査とそのプリミティブ、計測と残課題。`ar_table` / `st_table` との対比 |
 | [string.md](string.md) | `SmallVec<[u8; 32]>` と共有部分文字列（隠れ frozen root、copy-on-write）、エンコーディングと code range の O(1) 畳み込み、frozen リテラルと `"lit".freeze`、補間、`<<` / `getbyte` / `setbyte` / `==` の JIT、Hash の String キー |
-| [regexp.md](regexp.md) | Onigmo とプロセス全体のパターンキャッシュ、`FrozenLiteral` としてのリテラル、`LFP_SVAR` の `$~` と 40 バイトの `MatchData`、`MatchData` を作らない経路、正規表現を使う `String` メソッドの高速経路、StringScanner |
+| [regexp.md](regexp.md) | naraku とプロセス全体のパターンキャッシュ、`FrozenLiteral` としてのリテラル、`LFP_SVAR` の `$~` と 40 バイトの `MatchData`、`MatchData` を作らない経路、正規表現を使う `String` メソッドの高速経路、StringScanner |
 
 ---
 

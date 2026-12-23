@@ -88,6 +88,8 @@ impl<'pr> Lowerer<'pr> {
         &mut self,
         node: &prism::Node<'pr>,
     ) -> Result<Option<ConstChain>, MonorubyErr> {
+        // `A::B::C::…` nests to the left, one activation per `::`.
+        crate::machine_stack::check()?;
         match node {
             prism::Node::ConstantReadNode { .. } => {
                 let n = node.as_constant_read_node().unwrap();
@@ -414,6 +416,8 @@ impl<'pr> Lowerer<'pr> {
     /// would have produced for the LHS. Used by both `MultiWriteNode`
     /// and the rescue-target lowerer.
     pub(super) fn lower_assign_target(&mut self, node: &prism::Node<'pr>) -> Result<Node, MonorubyErr> {
+        // `((a, b), c), d = …` nests without passing through `lower_node`.
+        crate::machine_stack::check()?;
         let loc = location_to_loc(&node.location());
         Ok(match node {
             prism::Node::LocalVariableTargetNode { .. } => {

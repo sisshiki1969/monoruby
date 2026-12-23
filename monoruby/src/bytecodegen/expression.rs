@@ -107,6 +107,13 @@ impl<'a> BytecodeGen<'a> {
     /// * If *use_mode* is `UseMode2::Ret`, emit BcIr::Ret with the result.
     ///
     pub(super) fn gen_expr(&mut self, expr: Node, use_mode: UseMode2) -> Result<()> {
+        // Compiling recurses once (or a few times) per nesting level of
+        // the source: `SystemStackError` rather than the guard page. The
+        // expression is not dropped here, this deep (`bury`).
+        if let Err(err) = crate::machine_stack::check() {
+            bury(expr);
+            return Err(err);
+        }
         let old = self.temp;
         let outer = std::mem::replace(&mut self.cur_loc, expr.loc);
         self.gen_expr_inner(expr, use_mode)?;
@@ -133,6 +140,10 @@ impl<'a> BytecodeGen<'a> {
     /// `temp` is not moved.
     ///
     pub(super) fn gen_store_expr(&mut self, dst: BcReg, rhs: Node) -> Result<()> {
+        if let Err(err) = crate::machine_stack::check() {
+            bury(rhs);
+            return Err(err);
+        }
         let outer = std::mem::replace(&mut self.cur_loc, rhs.loc);
         let res = self.gen_store_expr_inner(dst, rhs);
         self.cur_loc = outer;

@@ -65,6 +65,10 @@ impl StructInner {
         self.0[index] = value;
     }
 
+    pub fn fill_nil(&mut self) {
+        self.0.fill(Value::nil());
+    }
+
     pub fn iter(&self) -> std::slice::Iter<'_, Value> {
         self.0.iter()
     }

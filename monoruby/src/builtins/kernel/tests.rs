@@ -3123,6 +3123,55 @@ fn send() {
     );
 }
 
+/// A `send` with nothing to take the method name from, in compiled code
+/// (#2821: the JIT compiler panicked on the site with no argument at all;
+/// #2792: the empty splat raised with another message than the builtin).
+#[test]
+fn object_send_no_method_name() {
+    run_test_with_prelude(
+        r##"
+        [no_args(1), no_args_under(1), no_args_public(1), no_args_in_block(1), empty_splat(1, []), no_args_block_arg(1)]
+        "##,
+        r##"
+        def no_args(o)
+          r = nil
+          i = 0
+          while i < 200
+            r = (begin; o.send; rescue ArgumentError => e; e.message; end)
+            i += 1
+          end
+          r
+        end
+        def no_args_under(o)
+          r = nil
+          200.times { r = (begin; o.__send__; rescue ArgumentError => e; e.message; end) }
+          r
+        end
+        def no_args_public(o)
+          r = nil
+          200.times { r = (begin; o.public_send; rescue ArgumentError => e; e.message; end) }
+          r
+        end
+        def no_args_in_block(o)
+          [1].each { o.send }
+        rescue ArgumentError => e
+          e.message
+        end
+        def empty_splat(o, a)
+          r = nil
+          200.times { r = (begin; o.send(*a); rescue ArgumentError => e; e.message; end) }
+          r
+        end
+        def no_args_block_arg(o)
+          r = nil
+          b = proc { 1 }
+          200.times { r = (begin; o.send(&b); rescue ArgumentError => e; e.message; end) }
+          r
+        end
+        "##,
+    );
+}
+
 #[test]
 fn object_send() {
     run_test_with_prelude(

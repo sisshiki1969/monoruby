@@ -428,6 +428,13 @@ impl<'a> BytecodeGen<'a> {
         loc: Loc,
     ) -> Result<()> {
         self.level_down(&mut block.body, 0);
+        if std::mem::take(&mut self.walk_overflowed) {
+            bury(*block.body);
+            if let Some(iter) = iter {
+                bury(iter);
+            }
+            return Err(MonorubyErr::system_stack_error());
+        }
         let recv_kind = match iter {
             None => RecvKind::Temp,
             Some(iter) if iter.kind == NodeKind::SelfValue => RecvKind::SelfValue,
@@ -545,6 +552,12 @@ impl<'a> BytecodeGen<'a> {
 
 impl<'a> BytecodeGen<'a> {
     fn level_down(&mut self, node: &mut Node, level: usize) {
+        // As deep as the tree. There is no `Result` to answer with: the
+        // walk stops and the caller raises for it.
+        if self.walk_overflowed || crate::machine_stack::room() == 0 {
+            self.walk_overflowed = true;
+            return;
+        }
         match &mut node.kind {
             NodeKind::LocalVar(l, _) => {
                 if *l >= level {

@@ -37,6 +37,10 @@ monoruby/                   # Workspace root
 │   │   │                   #   deferred: the prism tree kept alive + unlowered def bodies)
 │   │   ├── alloc.rs        # Custom GC allocator (mark-and-sweep)
 │   │   ├── poll_flag.rs    # Safepoint poll word (GC/preempt/signal byte lanes)
+│   │   ├── machine_stack.rs # How much of the machine stack is left: `check()` turns a
+│   │   │                   #   native recursion (nested data, nested source) into
+│   │   │                   #   SystemStackError; `with_room` runs C that cannot check
+│   │   │                   #   (prism, naraku) on a mapped stack
 │   │   ├── coverage.rs     # `Coverage`'s counters: bodies compiled while it is set up
 │   │   │                   #   carry `Cover` instructions (doc/coverage.md)
 │   │   ├── environ.rs      # Process environment: `environ` / getenv(3) read as bytes
@@ -1388,7 +1392,13 @@ and the options blob are per prism version.
    the kernel delivers them to main's kernel thread, whose park or
    GVL-less region returns `EINTR`, and a non-main holder that sees the
    pending signal at its poll point hands the GVL over at once
-   (§12.8). `Thread.ignore_deadlock` switches the deadlock detector off.
+   (§12.8). `EINTR` does not come for a signal that arrives between a
+   wait's look at the pending bitmap and its syscall, so the handler
+   also writes a byte to a wake pipe that main's park polls
+   (`signal_table::wake_fd`, `doc/signal.md` §7.1); `sleep`,
+   `IO.select` and `IO#wait*` wait in that park on a lone thread too.
+   A wait added for the main thread goes through the park, not a
+   `nanosleep` / `poll` of its own. `Thread.ignore_deadlock` switches the deadlock detector off.
    JIT code is written only under the GVL; an acquire by
    another thread than the last holder serializes the instruction stream
    (`Gvl::on_acquired`'s `cpuid`, skipped on a same-thread reacquire,

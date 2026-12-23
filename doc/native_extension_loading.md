@@ -25,10 +25,12 @@ C crate への依存は一方向（コア → 拡張）だったので、分離�
 ### 1.2 前提として引き継ぐ 3 つの判断
 
 1. **CRuby ビルド済みの `.so` は原理的に読めない。** `Value` のビット配置が
-   CRuby の `VALUE` と違う（`Qnil` = `0x04` vs `0x08`、Fixnum タグ位置）ので、
-   `.so` に埋め込まれた即値定数がそのままでは意味を持たない。「ロードできる」
-   ためには最低でも monoruby のヘッダでの再コンパイルが要る（C API 層は
-   ABI 境界で値を変換する、`doc/c_api.md`）。
+   CRuby の `VALUE` と一部違う（`false` が `0x14` vs `0x00`、`true` が `0x1c` vs
+   `0x14`、Symbol の ID のシフト幅が 32 vs 8。`nil` = `0x04` と Fixnum / Flonum
+   は同じ、`doc/c_api.md` §2）ので、`.so` に埋め込まれた即値定数がそのままでは
+   意味を持たない。`rb_*` の実体も libruby ではない。「ロードできる」ためには
+   最低でも monoruby のヘッダでの再コンパイルが要る（C API 層は ABI 境界で値を
+   変換する、`doc/c_api.md`）。
 2. **汎用 FFI（Fiddle）経由はホットなライブラリには遅すぎる。** activerecord
    では Fiddle 版 sqlite3 が 1 反復の **35 %** を占め、native builtin 化で 0 に
    なった（2026-09 の activerecord / liquid-il / rack 調査による）。
@@ -242,7 +244,7 @@ Sulong（同種の間接実行）を捨ててネイティブ実行に戻った�
   何も減らない。
 - B の作業は既に書いてある 11k 行を**ABI の向こうへ動かす**ことが主で、
   新しい振る舞いをほとんど含まない。出力比較テスト
-  （`tests/{nokogiri,sqlite3,zstd,…}.rs`）がそのまま回帰テストになる。
+  （`tests/sqlite3.rs`、`gem_tests/tests/gems/{nokogiri,zstd,…}.rs`）がそのまま回帰テストになる。
 
 ### 4.1 段階
 
@@ -297,8 +299,8 @@ ABI に載せたのは、移設した拡張が実際に使う面だけである�
 - **`bundled` / `system`**: 既定はすべて `bundled`。`system` はディストリ側の
   opt-in（§6.3）。
 - **A**: CRuby 互換 C API 層を積み（`doc/c_api.md`）、標準ライブラリの C 拡張
-  （date / zlib / stringio / socket / openssl / etc / bigdecimal）は CRuby の
-  ものを層の上でビルドして使う。
+  （date / zlib / stringio / socket / openssl / etc / digest / psych /
+  bigdecimal）は CRuby のものを層の上でビルドして使う。
 
 ## 6. 実装状況
 
@@ -309,11 +311,11 @@ ABI に載せたのは、移設した拡張が実際に使う面だけである�
 | 3. sqlite3 の分離 | 済 | `ext/sqlite3/`（crate `sqlite3_native`、cdylib）。`gem/sqlite3/sqlite3_native.rb` が `require "sqlite3_native.so"` する。`tests/sqlite3.rs` の 23 本は無変更で通る。コアから `src/builtins/sqlite3.rs`（2.2k 行）と `libsqlite3-src` 依存が消えた。 |
 | 3. zlib / zstd の分離 | 済 | `ext/zlib/`（`zlib_native`、checksum と `__zstream_*`）、`ext/zstd/`（`zstd_native`）。`stdlib/zlib.rb` / `gem/zstd-ruby/zstdruby.rb` が `require "…_native.so"` する。コアから `libz-sys` / `zstd-safe` が消えた。rubygems が `zlib` を要るので、インストール時は `build.rs` が（artifact dependency 経由で）拡張を `<install root>/ext/` に置く（§7）。 |
 | 3. psych の分離 | 済 | `ext/psych/`（`psych_native`、`__yaml_parse` は `Psych::Handler` を `funcall` で駆動）。`gem/psych/psych.rb` が `require "psych_native.so"` する。コアから `libyaml-safer` が消えた。2026-12 に psych gem 自身の C 拡張（`monoruby_capi/ext/psych/`、libyaml 0.2.5 を同梱、`doc/c_api.md` §3.32）に置き換えて `ext/psych` は削除した。 |
-| 3. nokogiri の分離 | 済 | `ext/nokogiri/`（`nokogiri_native`、12 ファイル ~7k 行）。`gem/nokogiri/nokogiri.rb` が `require "nokogiri_native.so"` する。コアから `src/builtins/nokogiri/` と `libxml2-src` 依存が消え、`ObjTy::NATIVE` を使う builtin はコア側に無くなった（`ext.rs` の `ExtNative` だけ）。`tests/nokogiri.rs` の 23 本（CRuby の gem と出力比較）はスクリプト無変更。 |
+| 3. nokogiri の分離 | 済 | `ext/nokogiri/`（`nokogiri_native`、12 ファイル ~7k 行）。`gem/nokogiri/nokogiri.rb` が `require "nokogiri_native.so"` する。コアから `src/builtins/nokogiri/` と `libxml2-src` 依存が消え、`ObjTy::NATIVE` を使う builtin はコア側に無くなった（`ext.rs` の `ExtNative` だけ）。`gem_tests/tests/gems/nokogiri.rs` の 23 本（CRuby の gem と出力比較）はスクリプト無変更。 |
 | 3. markly / bcrypt / digest の分離 | 済 | 外部 C ライブラリは持たないが Rust の依存 crate を抱えたもの。`ext/markly`（`markly_native`、comrak）、`ext/bcrypt`（`bcrypt_native`）、`ext/digest`（`digest_native`、md-5 / sha1 / sha2 / hmac / pbkdf2。後に CRuby の `ext/digest` を C API 層でビルドしたものに置き換えて削除、`doc/c_api.md` §3.29）。`gem/markly/markly.rb`・`gem/bcrypt_ext.rb`・`stdlib/digest.rb` が `require "…_native.so"` する。どれも引数のバイト列・整数・配列を読んで文字列か配列を返すだけなので、ABI の追加は無い。各 `.so` は std を抱えるので 0.45〜1.6 MB ずつある（使わなければ開かれない）。json（ホットで ABI の追加も多い）はコアに残した。`OpenSSL` は CRuby の `ext/openssl` を C API 層でビルドしたもの（`doc/c_api.md`）。 |
 | 3. zlib を CRuby の `ext/zlib` に置き換え | 済 | `ext/zlib`（`zlib_native`）は削除した。CRuby の `zlib.c` を C API 層でビルドした `zlib.so`（`monoruby_capi/ext/zlib/`、`doc/c_api.md` §3.19）が `Zlib` 全体を担い、`stdlib/zlib.rb` は `require "zlib.so"` だけ。libz は `monoruby` の `libz-sys` 依存（`bundled-zlib` 既定）の `DEP_Z_ROOT/lib/libz.a` を `zlib.so` に静的リンクし、`system-zlib` では `-lz`。同時に strscan / stringio も CRuby の C 拡張にした（strscan は呼び出しごとの層の固定費が重く、後に Ruby 実装へ戻した。`doc/c_api.md` §3.21）。 |
 | 4. `bundled` / `system` feature | 済（3 拡張。nokogiri / psych は対象外、§6.3） | `ext/{sqlite3,zstd}`（と当時の `ext/zlib`。今は `zlib.so` が `monoruby` の `libz-sys` 経由で同じ対を持つ）に `default = ["bundled"]` と `system`。Cargo の feature は加算しかしないので、選ぶときは `--no-default-features --features system`。拡張が artifact dependency になったので、選択は `monoruby` 側の feature（`system-zlib` とその `bundled-…` の対）に持ち上げてある。`bin/install` は `MONORUBY_SYSTEM_LIBS="zlib zstd"`（または `all`）を `--no-default-features --features "system-zlib,system-zstd,bundled-sqlite3"` に翻訳する。 |
-| 5. CRuby API 互換層 | 段階 1〜3 済 | `monoruby_capi/`（`ruby.h` 互換ヘッダと `capi.c`）。CRuby 向けの C ソースを monoruby のヘッダで再ビルドし、`$LOAD_PATH` から `require` できる。`tests/capi.rs` が同じ C ソースを CRuby と monoruby で動かして出力一致を見る。段階 2（TypedData / alloc 関数（遅延 payload）、C 関数のブロック化、`rb_call_super`、Struct）、段階 3（`RbConfig` が `<root>/include` と `<root>/capi/libmonoruby_capi.a` を指し、`extconf.rb` + `make` と `gem install` がそのまま通る。gem home は monoruby 専用 `~/.monoruby/gems/<api>`、`tests/mkmf.rs`）も済。`doc/c_api.md`。 |
+| 5. CRuby API 互換層 | 済（段階 1〜25、`doc/c_api.md` §5） | `monoruby_capi/`（`ruby.h` 互換ヘッダと `capi.c`）。CRuby 向けの C ソースを monoruby のヘッダで再ビルドし、`$LOAD_PATH` から `require` できる。`tests/capi.rs` が同じ C ソースを CRuby と monoruby で動かして出力一致を見る。段階 2（TypedData / alloc 関数（遅延 payload）、C 関数のブロック化、`rb_call_super`、Struct）、段階 3（`RbConfig` が `<root>/include` と `<root>/capi/libmonoruby_capi.a` を指し、`extconf.rb` + `make` と `gem install` がそのまま通る。gem home は monoruby 専用 `~/.monoruby/gems/<api>`、`tests/mkmf.rs`）も済。`doc/c_api.md`。 |
 
 ### 6.1 実際の ABI（§4.2 との差）
 
@@ -346,7 +348,7 @@ ABI に載せたのは、移設した拡張が実際に使う面だけである�
 | 拡張 | `system` | 実測（Ubuntu 24.04 の共有ライブラリ、同梱版との比較） |
 |---|---|---|
 | zlib | あり | `libz.so.1`（1.3）にリンク。入力 5 種 × level 0–9 × strategy 4 種の **200 ケースすべてで deflate の出力バイトが同梱版（1.3.2）と一致**、crc32 / adler32 も一致。差は `Zlib.zlib_version` が `"1.3"` を返すことだけで、これはホストの CRuby と同じ値になる。 |
-| zstd | あり | `libzstd.so.1`（1.5.5）にリンク。同じ入力 5 種 × level 1 / 3 / 9 / 19 の 20 ケースのうち **1 ケースだけ圧縮バイトが同梱版（1.5.7）と食い違う**（60 KB の C ヘッダ、level 3）。復元はもちろん両方できるが、`tests/zstd.rs` は gem と byte 一致を見るので、既定が `bundled` であることに意味があるのはこの 1 件が示している。`Zstd.zstd_version` は `10505` を返す。 |
+| zstd | あり | `libzstd.so.1`（1.5.5）にリンク。同じ入力 5 種 × level 1 / 3 / 9 / 19 の 20 ケースのうち **1 ケースだけ圧縮バイトが同梱版（1.5.7）と食い違う**（60 KB の C ヘッダ、level 3）。復元はもちろん両方できるが、`gem_tests/tests/gems/zstd.rs` は gem と byte 一致を見るので、既定が `bundled` であることに意味があるのはこの 1 件が示している。`Zstd.zstd_version` は `10505` を返す。 |
 | sqlite3 | あり | `libsqlite3.so.0`（3.45.1）にリンク。CRUD、`create_function` のコールバック、エラーメッセージ（トークン位置の `^` 付き）、FTS5 まで同梱版（3.48.0）と同じ。`SQLite3.libversion` は当然リンクした版を返す。`build.rs` の `-D` は効かないので、変数の上限は 999、拡張の有無はディストリの選択、`load_extension` が有効な場合もある。3.38 以上が要る（FFI が `sqlite3_error_offset` を呼ぶ）。 |
 | psych | なし | `psych.so`（C API 層の C 拡張）が libyaml 0.2.5 の C ソースを取り込んでビルドする。システムの libyaml にリンクする選択はまだ無い。 |
 | nokogiri | なし | 危険が実測で確認できたので出していない。下記。 |
@@ -355,7 +357,7 @@ nokogiri を外した理由は 3 つある。
 
 1. **FFI が構造体レイアウトを写している。** `libxml2-src/src/lib.rs` は
    `xmlNode` / `xmlDoc` / `xmlSAXHandler` などをフィールド単位で持つ。
-   同梱の 2.13.8 と Ubuntu 24.04 の 2.9.14 でヘッダを突き合わせると、
+   当時同梱していた 2.13.8（今は 2.13.9）と Ubuntu 24.04 の 2.9.14 でヘッダを突き合わせると、
    18 個中 15 個は完全一致だが `xmlAttr` は 2.13.8 にだけ末尾の
    `struct _xmlID *id` があり（12 対 13）、`xmlEntity` は 18 番目以降が
    食い違う（`int checked` 対 `int flags`、21 対 20）。今 monoruby が
@@ -363,8 +365,8 @@ nokogiri を外した理由は 3 つある。
    ときの症状が静かなメモリ破壊で、リンク時にも実行時にも警告が出ない。
 2. **nokogiri のパッチが出力に効く。** 同梱しているのはパッチ適用済みの
    libxml2 で、エラーメッセージや直列化の細部はそれ込みの挙動
-   （`doc/nokogiri.md` §1）。`tests/nokogiri.rs` は gem（こちらも自前の
-   2.13.8 を同梱する）と出力を突き合わせるので、システム版では差が出る。
+   （`doc/nokogiri.md` §1）。`gem_tests/tests/gems/nokogiri.rs` は gem（こちらも
+   自前の 2.13 系を同梱する）と出力を突き合わせるので、システム版では差が出る。
 3. **どのみち半分しか外せない。** gumbo-parser は nokogiri のフォークで
    システムパッケージが無く、`system` にしても同梱ビルドが残る。
 

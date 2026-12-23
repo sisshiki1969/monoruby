@@ -805,3 +805,214 @@ fn stack_overflow_is_system_stack_error() {
         "##,
     );
 }
+
+// #2743: a builtin that recurses in Rust over nested data pushes no Ruby
+// frame on the way, so nothing compared the stack pointer with a limit
+// and the first thing to stop it was the guard page: the process died
+// where CRuby raises SystemStackError. Depths are far past what either
+// stack holds, and what both hold.
+
+#[test]
+fn nested_data_overflows_into_system_stack_error() {
+    run_test_once(
+        r##"
+        def nested(n) = (a = []; n.times { a = [a] }; a)
+        def nested_hash(n) = (h = {}; n.times { h = {1 => h} }; h)
+        def outcome
+          yield
+          :ok
+        rescue SystemStackError => e
+          [e.class, e.message]
+        end
+        deep = nested(200_000)
+        deep2 = nested(200_000)
+        deep_hash = nested_hash(200_000)
+        stream = "\x04\b" + "[\x06" * 200_000 + "[\x00"
+        r = []
+        r << outcome { Marshal.dump(deep) }
+        r << outcome { Marshal.load(stream) }
+        r << outcome { deep.hash }
+        r << outcome { deep_hash.hash }
+        r << outcome { deep.eql?(deep2) }
+        r << outcome { deep.join }
+        r << outcome { [deep, deep2].uniq }
+        r << outcome { {deep => 1}[deep2] }
+        # The interpreter is as it was.
+        r << Marshal.load(Marshal.dump(nested(50))).flatten.size
+        r << (nested(50).hash == nested(50).hash)
+        r << nested(50).eql?(nested(50))
+        r << nested(50).join("-")
+        r
+        "##,
+    );
+}
+
+#[test]
+fn nested_data_overflows_into_system_stack_error_in_a_fiber() {
+    run_test_once(
+        r##"
+        def nested(n) = (a = []; n.times { a = [a] }; a)
+        def nested_hash(n) = (h = {}; n.times { h = {1 => h} }; h)
+        def outcome
+          Fiber.new {
+            begin
+              yield
+              :ok
+            rescue SystemStackError => e
+              [e.class, e.message]
+            end
+          }.resume
+        end
+        deep = nested(20_000)
+        deep2 = nested(20_000)
+        deep_hash = nested_hash(20_000)
+        stream = "\x04\b" + "[\x06" * 20_000 + "[\x00"
+        r = []
+        r << outcome { Marshal.dump(deep) }
+        r << outcome { Marshal.load(stream) }
+        r << outcome { deep.hash }
+        r << outcome { deep_hash.hash }
+        r << outcome { deep.eql?(deep2) }
+        r << outcome { deep.join }
+        r << outcome { [deep, deep2].uniq }
+        # What a fiber's stack holds on both.
+        r << outcome { Marshal.load(Marshal.dump(nested(50))).flatten.size }
+        r << outcome { nested(50).hash == nested(50).hash }
+        r << outcome { nested(50).join("-") }
+        r
+        "##,
+    );
+}
+
+#[test]
+fn nested_json_overflows_into_system_stack_error() {
+    run_test_once(
+        r##"
+        require "json"
+        def nested(n) = (a = []; n.times { a = [a] }; a)
+        def outcome
+          yield
+          :ok
+        rescue SystemStackError => e
+          [e.class, e.message]
+        end
+        r = []
+        deep = nested(200_000)
+        r << outcome { JSON.generate(deep, max_nesting: 0) }
+        r << Fiber.new { deep = nested(20_000); outcome { JSON.generate(deep, max_nesting: 0) } }.resume
+        r << JSON.generate(nested(50), max_nesting: 0).size
+        r << JSON.parse("[" * 50 + "]" * 50, max_nesting: 0).flatten.size
+        r
+        "##,
+    );
+}
+
+#[test]
+fn nested_data_cruby_walks_without_recursion_overflows_too() {
+    // `Array#flatten` and `JSON.parse` keep their own stack in CRuby and
+    // take any depth; here they recurse, and at least do not end the
+    // process.
+    let v = run_test_no_result_check(
+        r##"
+        require "json"
+        def nested(n) = (a = []; n.times { a = [a] }; a)
+        def outcome
+          yield
+          :ok
+        rescue SystemStackError
+          :stack_error
+        end
+        deep = nested(200_000)
+        json = "[" * 200_000 + "]" * 200_000
+        r = []
+        r << outcome { deep.flatten }
+        r << outcome { deep.flatten! }
+        r << outcome { JSON.parse(json, max_nesting: 0) }
+        r << Fiber.new { outcome { nested(20_000).flatten } }.resume
+        r << Fiber.new { outcome { JSON.parse("[" * 20_000 + "]" * 20_000, max_nesting: 0) } }.resume
+        r << nested(100).flatten
+        r.inspect
+        "##,
+    );
+    assert_eq!(
+        "[:stack_error, :stack_error, :stack_error, :stack_error, :stack_error, []]",
+        v.as_str()
+    );
+}
+
+#[test]
+fn nested_source_overflows_into_system_stack_error() {
+    // Lowering and compiling recurse per nesting level of the source.
+    // Inside a fiber, where CRuby's stack runs out at these depths too.
+    run_test_once(
+        r##"
+        def outcome(src)
+          Fiber.new {
+            begin
+              eval(src)
+              :ok
+            rescue SystemStackError => e
+              [e.class, e.message]
+            end
+          }.resume
+        end
+        r = []
+        r << outcome("[" * 5000 + "]" * 5000)
+        r << outcome("(" * 5000 + "1" + ")" * 5000)
+        r << outcome("!" * 5000 + "1")
+        r << outcome("[1].each { " * 1000 + "1" + " }" * 1000)
+        r << outcome("if true then " * 1500 + "1" + " end" * 1500)
+        r << outcome("{a: " * 1500 + "1" + "}" * 1500)
+        r << outcome("a = 1; a" + " || a" * 50_000)
+        r << outcome("a = 1; a" + ".itself" * 50_000)
+        r << outcome("[" * 30 + "]" * 30)
+        r
+        "##,
+    );
+}
+
+#[test]
+fn source_nested_past_prism_s_limit_is_a_syntax_error() {
+    // prism counts nested expressions and gives up at 10,000 ("nesting
+    // too deep"); CRuby 4.0's prism has no such count and its stack runs
+    // out first. A fiber's stack is far too small for prism at that
+    // depth: the parse runs on one mapped for it
+    // (`parser::with_prism_stack`).
+    let v = run_test_no_result_check(
+        r##"
+        def outcome(src)
+          eval(src)
+          :ok
+        rescue SystemStackError
+          :stack_error
+        rescue SyntaxError => e
+          e.message[/nesting too deep/]
+        end
+        src = "[" * 10_010 + "]" * 10_010
+        [outcome(src), Fiber.new { outcome(src) }.resume].inspect
+        "##,
+    );
+    assert_eq!(r#"["nesting too deep", "nesting too deep"]"#, v.as_str());
+}
+
+#[test]
+fn nested_regexp_is_compiled_or_refused_within_a_fiber_s_stack() {
+    // naraku's parser recurses per group up to the parse depth limit
+    // (4,096), megabytes deep: on a stack mapped for the compile when the
+    // one at hand is a fiber's (`compile_regex`). CRuby's fiber stack
+    // runs out at the first depth already.
+    let v = run_test_no_result_check(
+        r##"
+        def outcome(n)
+          Regexp.new("(?:" * n + "a" + ")" * n).match?("a")
+        rescue RegexpError => e
+          e.message[0, 22]
+        end
+        [3000, 5000].flat_map { |n| [outcome(n), Fiber.new { outcome(n) }.resume] }.inspect
+        "##,
+    );
+    assert_eq!(
+        r#"[true, true, "parse depth limit over", "parse depth limit over"]"#,
+        v.as_str()
+    );
+}

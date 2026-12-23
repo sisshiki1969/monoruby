@@ -54,6 +54,55 @@ pub(crate) fn init(globals: &mut Globals) {
         builtin_sig("__slot_set", SLOT_SET_SIG).private(),
     );
     define_to_h_and_deconstruct_keys(globals, STRUCT_CLASS);
+    let init_copy_fid = globals.define_builtin(
+        STRUCT_CLASS,
+        builtin_sig("initialize_copy", INITIALIZE_COPY_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
+}
+
+///
+/// ### Struct#initialize_copy
+///
+/// - initialize_copy(orig) -> self
+///
+/// What fills a copy: `dup` / `clone` hand the copy hooks a struct whose
+/// members are all `nil` (`kernel::blank_before_copy_hooks`).
+#[monoruby_builtin]
+fn initialize_copy(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    orig: Value,
+) -> Result<Value> {
+    let self_val = lfp.self_val();
+    struct_init_copy(globals, self_val, orig)?;
+    Ok(self_val)
+}
+
+/// CRuby's `rb_struct_init_copy`: the members of *orig*, a struct of the
+/// same class, become those of *copy*.
+pub(super) fn struct_init_copy(globals: &Globals, mut copy: Value, orig: Value) -> Result<()> {
+    if copy.id() == orig.id() {
+        return Ok(());
+    }
+    copy.ensure_not_frozen(&globals.store)?;
+    let from = match orig.try_struct() {
+        Some(from) if copy.real_class(globals).id() == orig.real_class(globals).id() => from,
+        _ => {
+            return Err(MonorubyErr::typeerr(
+                "initialize_copy should take same class object",
+            ));
+        }
+    };
+    if copy.as_struct().len() != from.len() {
+        return Err(MonorubyErr::typeerr("struct size mismatch"));
+    }
+    for (i, member) in from.iter().enumerate() {
+        copy.set_struct_slot(i, *member);
+    }
+    Ok(())
 }
 
 /// `to_h` and `deconstruct_keys`, which `Struct` and `Data` share in

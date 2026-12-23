@@ -20,6 +20,11 @@ pub(super) fn init(globals: &mut Globals) {
         RANGE_CLASS,
         builtin_sig("initialize", RANGE_INITIALIZE_SIG).private(),
     );
+    let init_copy_fid = globals.define_builtin(
+        RANGE_CLASS,
+        builtin_sig("initialize_copy", RANGE_INITIALIZE_COPY_SIG).private(),
+    );
+    globals.store.add_replacing_initialize_copy(init_copy_fid);
     globals.define_builtin(
         RANGE_CLASS,
         builtin("begin", begin, 0).inline(inline_gen2!(range_begin)),
@@ -181,8 +186,49 @@ fn range_initialize(
     Ok(self_)
 }
 
-/// Allocator for `Range` and its subclasses. The result carries the
-/// "uninitialized" sentinel so `Range#initialize` can reject a second call.
+///
+/// ### Range#initialize_copy
+///
+/// - initialize_copy(orig) -> self
+///
+/// What fills a copy: `dup` / `clone` hand the copy hooks an
+/// uninitialized range (`kernel::blank_before_copy_hooks`). As
+/// `initialize`, it fills a range once (CRuby's `range_modify`, ahead of
+/// the checks on *orig*), and it leaves the range unfrozen.
+#[monoruby_builtin]
+fn range_initialize_copy(
+    _: &mut Executor,
+    globals: &mut Globals,
+    lfp: Lfp,
+    _: BytecodePtr,
+    orig: Value,
+) -> Result<Value> {
+    let mut self_ = lfp.self_val();
+    self_.ensure_not_frozen(&globals.store)?;
+    if self_.as_range().is_initialized() {
+        return Err(MonorubyErr::nameerr("'initialize' called twice"));
+    }
+    if self_.id() == orig.id() {
+        return Ok(self_);
+    }
+    let from = match orig.is_range() {
+        Some(from) if self_.real_class(globals).id() == orig.real_class(globals).id() => {
+            from.clone()
+        }
+        _ => {
+            return Err(MonorubyErr::typeerr(
+                "initialize_copy should take same class object",
+            ));
+        }
+    };
+    self_.write_barrier(from.start());
+    self_.write_barrier(from.end());
+    *self_.as_range_mut() = from;
+    Ok(self_)
+}
+
+/// Allocator for `Range` and its subclasses. The result is uninitialized,
+/// so that `Range#initialize` can reject a second call.
 pub(crate) extern "C" fn range_alloc_func(class_id: ClassId, _: &mut Globals) -> Value {
     Value::range_uninit_with_class(class_id)
 }

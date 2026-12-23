@@ -578,6 +578,8 @@ impl<'pr> Lowerer<'pr> {
         entries: &mut Vec<DestructEntry>,
         el: &prism::Node<'pr>,
     ) -> Result<(), MonorubyErr> {
+        // `|(a, (b, (c, …)))|` nests without passing through `lower_node`.
+        crate::machine_stack::check()?;
         match el {
             prism::Node::RequiredParameterNode { .. } => {
                 let inner = el.as_required_parameter_node().unwrap();

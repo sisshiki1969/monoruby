@@ -553,6 +553,12 @@ pub struct ClassInfo {
     ///
     default_copy_at: std::cell::Cell<Option<u32>>,
     ///
+    /// Set with `default_copy_at`, and read only where it holds: the
+    /// `initialize_copy` those hooks resolve to is `Data#initialize_copy`,
+    /// so a copy made without them is to be frozen.
+    ///
+    default_copy_freezes: std::cell::Cell<bool>,
+    ///
     /// Version-stamped memo: as of class_version `.0`, `hash` on this class
     /// resolves to `.1` (`None` = the chain defines no `hash`). Every Hash
     /// and Set operation with a non-immediate key asks whether the key still
@@ -748,6 +754,7 @@ impl ClassInfo {
             each_basic_at: std::cell::Cell::new(None),
             identity_key_at: std::cell::Cell::new(None),
             default_copy_at: std::cell::Cell::new(None),
+            default_copy_freezes: std::cell::Cell::new(false),
             instance_singleton: false,
             singleton_requested: false,
         }
@@ -784,6 +791,7 @@ impl ClassInfo {
             each_basic_at: std::cell::Cell::new(None),
             identity_key_at: std::cell::Cell::new(None),
             default_copy_at: std::cell::Cell::new(None),
+            default_copy_freezes: std::cell::Cell::new(false),
             instance_singleton: false,
             singleton_requested: false,
         }
@@ -916,8 +924,13 @@ impl ClassInfo {
         self.default_copy_at.get()
     }
 
-    pub(super) fn set_default_copy_at(&self, version: u32) {
+    pub(super) fn set_default_copy_at(&self, version: u32, freezes: bool) {
         self.default_copy_at.set(Some(version));
+        self.default_copy_freezes.set(freezes);
+    }
+
+    pub(super) fn default_copy_freezes(&self) -> bool {
+        self.default_copy_freezes.get()
     }
 
     pub(crate) fn set_alloc_func(&mut self, f: AllocFunc) {
