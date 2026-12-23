@@ -166,18 +166,18 @@ impl Codegen {
         );
     }
 
-    /// Inlined `BasicObject#object_id`: `i64_to_value(self_id)`. The receiver
-    /// (its raw id) is in Rdi (x4); move it to the C ABI arg0 (x0) and call.
+    /// Inlined `BasicObject#object_id`: `object_id_value(self)`. The receiver
+    /// is in Rdi (x4); move it to the C ABI arg0 (x0) and call.
     /// Result Value lands in Rax (x0). The FP pool is saved by the surrounding
     /// AsmIr fpr_save/fpr_restore; here we only preserve LR around the `blr`.
     pub(crate) fn emit_object_id(&mut self) {
         let rdi = GP::Rdi.a64().0; // x4
-        let f = crate::executor::op::i64_to_value as *const () as u64;
+        let f = crate::executor::op::object_id_value as *const () as u64;
         monoasm_arm64!(&mut self.jit,
-            mov x0, x(rdi);       // self id -> arg0
+            mov x0, x(rdi);       // self -> arg0
             mov x9, (f);
             str x30, [sp, #-16]!; // save LR
-            blr x9;               // x0 = i64_to_value(id)
+            blr x9;               // x0 = object_id_value(self)
             ldr x30, [sp], #16;
         );
     }
@@ -365,6 +365,10 @@ impl Codegen {
             let recv_ready = self.jit.label();
             let arg_ready = self.jit.label();
             let copy_loop = self.jit.label();
+            let copy_8 = self.jit.label();
+            let copy_16 = self.jit.label();
+            let copy_tail = self.jit.label();
+            let copy_long = self.jit.label();
             let copy_done = self.jit.label();
             let set_valid = self.jit.label();
             let set_unknown = self.jit.label();
@@ -508,9 +512,57 @@ impl Codegen {
             // copy arg's bytes to recv_data + recv_len. Even for `s << s`
             // the ranges cannot overlap: the source is [0, len) and the
             // destination [len, 2*len).
+            //
+            // Under 8 bytes: one at a time. 8..=15: two 8-byte moves that
+            // overlap in the middle. 16..=STRING_SHL_INLINE_COPY_MAX: 16 at a time, the
+            // last block overlapping the one before it. Every access stays
+            // inside [0, len) of the piece. Longer: memcpy.
             monoasm_arm64!(&mut self.jit,
-                add x5, x5, x1;                                  // dst cursor base
+                add x5, x5, x1;                                  // dst
                 mov x9, (0u64);
+                cmp x7, #(8);
+            );
+            self.jit.bcond_label(monoasm::Cond::Lt, &copy_loop);
+            monoasm_arm64!(&mut self.jit,
+                cmp x7, #(16);
+            );
+            self.jit.bcond_label(monoasm::Cond::Lt, &copy_8);
+            monoasm_arm64!(&mut self.jit,
+                cmp x7, #(STRING_SHL_INLINE_COPY_MAX as u32);
+            );
+            self.jit.bcond_label(monoasm::Cond::Gt, &copy_long);
+            monoasm_arm64!(&mut self.jit,
+                sub x9, x7, #(16);
+                add x1, x8, x9;                                  // last src block
+                add x2, x5, x9;                                  // last dst block
+            );
+            self.jit.bind_label(copy_16.clone());
+            monoasm_arm64!(&mut self.jit,
+                cmp x8, x1;
+            );
+            self.jit.bcond_label(monoasm::Cond::Hs, &copy_tail);
+            monoasm_arm64!(&mut self.jit,
+                ldp x10, x11, [x8];
+                stp x10, x11, [x5];
+                add x8, x8, #(16);
+                add x5, x5, #(16);
+                b copy_16;
+            );
+            self.jit.bind_label(copy_tail);
+            monoasm_arm64!(&mut self.jit,
+                ldp x10, x11, [x1];
+                stp x10, x11, [x2];
+                b copy_done;
+            );
+            self.jit.bind_label(copy_8);
+            monoasm_arm64!(&mut self.jit,
+                add x1, x8, x7;                                  // src end
+                add x2, x5, x7;                                  // dst end
+                ldr x10, [x8];
+                ldur x11, [x1, #(-8)];
+                str x10, [x5];
+                stur x11, [x2, #(-8)];
+                b copy_done;
             );
             self.jit.bind_label(copy_loop.clone());
             monoasm_arm64!(&mut self.jit,
@@ -525,7 +577,7 @@ impl Codegen {
                 add x9, x9, #(1);
                 b copy_loop;
             );
-            self.jit.bind_label(copy_done);
+            self.jit.bind_label(copy_done.clone());
             // bump the stored length (the capa slot doubles as the length
             // while inline; x6 points at the right slot)
             monoasm_arm64!(&mut self.jit,
@@ -577,6 +629,24 @@ impl Codegen {
                 ldr x30, [sp], #16;
                 ldp x3, x4, [sp], #(16);
                 b retry;
+            );
+            self.jit.bind_label(copy_long);
+            // memcpy(recv_data + recv_len, arg_data, arg_len). Kept across
+            // the call: recv, arg, the new length (x0) and the length-slot
+            // address (x6).
+            monoasm_arm64!(&mut self.jit,
+                stp x3, x4, [sp, #(-16)]!;
+                stp x0, x6, [sp, #(-16)]!;
+                str x30, [sp, #-16]!;    // save LR
+                mov x0, x5;
+                mov x1, x8;
+                mov x2, x7;
+                mov x9, (libc::memcpy as *const () as u64);
+                blr x9;
+                ldr x30, [sp], #16;
+                ldp x0, x6, [sp], #(16);
+                ldp x3, x4, [sp], #(16);
+                b copy_done;
             );
         }
         self.jit.bind_label(fallback);

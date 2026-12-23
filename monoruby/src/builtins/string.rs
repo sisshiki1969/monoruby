@@ -912,6 +912,22 @@ fn casecmp_p(
     rhs: Value,
 ) -> Result<Value> {
     let lhs = lfp.self_val();
+    // Two ASCII-only sides in UTF-8, US-ASCII or BINARY: always a
+    // compatible pair, and folding is ASCII lowercasing.
+    if let Some(r) = rhs.is_rstring_inner() {
+        let l = lhs.as_rstring_inner();
+        let plain = |e: crate::value::Encoding| {
+            matches!(
+                e,
+                crate::value::Encoding::Utf8(_)
+                    | crate::value::Encoding::UsAscii
+                    | crate::value::Encoding::Ascii8
+            )
+        };
+        if plain(l.encoding()) && plain(r.encoding()) && l.is_ascii_only() && r.is_ascii_only() {
+            return Ok(Value::bool(l.as_bytes().eq_ignore_ascii_case(r.as_bytes())));
+        }
+    }
     let Some(rhs) = rhs.check_string_type(vm, globals)? else {
         return Ok(Value::nil());
     };
@@ -4621,13 +4637,13 @@ fn slice_(
 /// The byte sequence an ASCII character occupies in `enc`. Only the
 /// fixed-width UTF-16/32 forms pad it out; every other encoding
 /// monoruby knows keeps ASCII where ASCII is.
-fn ascii_char_bytes(enc: Encoding, ch: u8) -> Vec<u8> {
+fn ascii_char_bytes(enc: Encoding, ch: u8) -> SmallVec<[u8; 4]> {
     match enc {
-        Encoding::Utf16Be => vec![0, ch],
-        Encoding::Utf16Le => vec![ch, 0],
-        Encoding::Utf32Be => vec![0, 0, 0, ch],
-        Encoding::Utf32Le => vec![ch, 0, 0, 0],
-        _ => vec![ch],
+        Encoding::Utf16Be => SmallVec::from_buf_and_len([0, ch, 0, 0], 2),
+        Encoding::Utf16Le => SmallVec::from_buf_and_len([ch, 0, 0, 0], 2),
+        Encoding::Utf32Be => SmallVec::from_buf([0, 0, 0, ch]),
+        Encoding::Utf32Le => SmallVec::from_buf([ch, 0, 0, 0]),
+        _ => SmallVec::from_buf_and_len([ch, 0, 0, 0], 1),
     }
 }
 
@@ -6681,11 +6697,15 @@ fn decode_replaced_all(
 /// `(start, end)` byte spans, or `None` when this receiver / needle
 /// pair is not one this literal walk serves (the regex path takes it).
 ///
-/// Only the encodings monoruby walks itself need it — elsewhere every
-/// byte is a character, so a byte search cannot land inside one — and
-/// only a valid receiver and needle, since CRuby turns a String pattern
-/// into a Regexp and refuses broken bytes there.
-fn char_aligned_scan(inner: &RStringInner, needle: &RStringInner) -> Option<Vec<(usize, usize)>> {
+/// The encodings monoruby walks itself need it — elsewhere a byte
+/// search cannot land inside a character — and UTF-8, US-ASCII and
+/// BINARY take it because it is the cheap way. Only a valid receiver
+/// and needle, since CRuby turns a String pattern into a Regexp and
+/// refuses broken bytes there.
+fn char_aligned_scan(
+    inner: &RStringInner,
+    needle: &RStringInner,
+) -> Option<SmallVec<[(usize, usize); 4]>> {
     let enc = inner.encoding();
     // UTF-16 / UTF-32 are here for another reason than alignment: the
     // regexp path quotes a String pattern through `regex_view`, which
@@ -6694,7 +6714,14 @@ fn char_aligned_scan(inner: &RStringInner, needle: &RStringInner) -> Option<Vec<
         enc,
         Encoding::Utf16Le | Encoding::Utf16Be | Encoding::Utf32Le | Encoding::Utf32Be
     );
-    if !(crate::value::mbc_walker(enc).is_some() || wide)
+    // UTF-8, US-ASCII and BINARY need no alignment, and are here for
+    // the cost: the regexp path quotes the pattern and looks up its
+    // Regexp on every call.
+    let plain = matches!(
+        enc,
+        Encoding::Utf8(_) | Encoding::UsAscii | Encoding::Ascii8
+    );
+    if !(crate::value::mbc_walker(enc).is_some() || wide || plain)
         || !inner.is_valid_encoding()
         || !needle.is_valid_encoding()
         // An empty pattern is compatible with any receiver
@@ -6709,7 +6736,7 @@ fn char_aligned_scan(inner: &RStringInner, needle: &RStringInner) -> Option<Vec<
     }
     let hay = inner.as_bytes();
     let n = needle.as_bytes();
-    let mut hits = vec![];
+    let mut hits = SmallVec::new();
     let mut from = 0;
     while let Some(hit) = char_aligned_search_from(inner, needle, from, from) {
         hits.push((hit, hit + n.len()));
@@ -8761,8 +8788,36 @@ fn pad_string_inner(
     out_enc: crate::value::Encoding,
     default_pad: bool,
 ) -> Option<RStringInner> {
-    let self_chars = self_inner.char_length();
     let self_bytes = self_inner.as_bytes();
+    // An ASCII-only receiver padded with one ASCII byte (the default
+    // `" "`, a `"0"`): a character is a byte on both sides, so the
+    // result is `width` bytes of padding with the receiver copied in.
+    // Not in an encoding that is not ASCII-compatible, where the one
+    // ASCII-only receiver is the empty one and the pad byte is no
+    // character (#2802).
+    if let [pad] = *pad_inner.as_bytes()
+        && pad.is_ascii()
+        && self_inner.is_ascii_only()
+        && out_enc.is_ascii_compatible()
+    {
+        if width <= 0 || (width as usize) <= self_bytes.len() {
+            return Some(self_inner.clone());
+        }
+        let total = width as usize;
+        if !string_capa_available(total) {
+            return None;
+        }
+        let needed = total - self_bytes.len();
+        let head = match side {
+            PadSide::Left => 0,
+            PadSide::Right => needed,
+            PadSide::Center => needed / 2,
+        };
+        let mut out: SmallVec<[u8; STRING_INLINE_CAP]> = SmallVec::from_elem(pad, total);
+        out[head..head + self_bytes.len()].copy_from_slice(self_bytes);
+        return Some(RStringInner::from_ascii_bytes(out, out_enc));
+    }
+    let self_chars = self_inner.char_length();
     // No padding needed: CRuby returns a *fresh* String (not self),
     // so clone — preserves the cached code range.
     if width <= 0 || (width as usize) <= self_chars {
@@ -9660,6 +9715,10 @@ fn line_ranges(
         Str(Value),
     }
     let mut checked = None;
+    // The separator when it is not the default one: an argument, or a
+    // `$/` that has been assigned. Only that one is checked against the
+    // receiver.
+    let mut given = None;
     let sep = match rs_arg {
         // No explicit separator: the default is `$/`. Its "\n" default
         // (and the unset state) keeps the default-newline behaviour
@@ -9674,10 +9733,13 @@ fn line_ranges(
                 let bytes = sep.as_rstring_inner().as_bytes();
                 if bytes == b"\n" {
                     Sep::Default
-                } else if bytes.is_empty() {
-                    Sep::Paragraph
                 } else {
-                    Sep::Str(sep)
+                    given = Some(sep);
+                    if bytes.is_empty() {
+                        Sep::Paragraph
+                    } else {
+                        Sep::Str(sep)
+                    }
                 }
             }
         },
@@ -9697,6 +9759,7 @@ fn line_ranges(
                 _ => {}
             }
             let sep = coerce_separator(vm, globals, arg)?;
+            given = Some(sep);
             let bytes = sep.as_rstring_inner().as_bytes();
             if !bytes.is_empty() {
                 checked = Some(sep);
@@ -9715,26 +9778,38 @@ fn line_ranges(
         }
     };
     let inner = receiver.as_rstring_inner();
-    // An explicit separator is searched for in the receiver's own
-    // bytes, so it keeps its own (#1502). The surrogate view below
-    // exists for the `&str`-based machinery; a byte search with a
-    // character-head check needs neither it nor the conversion back.
-    if let Sep::Str(sep) = &sep {
-        let sep_inner = sep.as_rstring_inner();
-        // `rb_str_enumerate_lines` runs the separator through
-        // `rb_enc_check` first, so an encoding it cannot be read
-        // against is an error rather than a separator that never
-        // matches — as it already is for `#split`.
-        if !inner.is_ascii_only()
-            && !sep_inner.is_ascii_only()
-            && inner.encoding() != sep_inner.encoding()
-        {
+    // `rb_str_enumerate_lines` runs a separator that is not the default
+    // one through `rb_enc_check` before anything else: one the receiver
+    // is not compatible with is an error rather than a separator that
+    // never matches — whatever the two hold, when either encoding is
+    // not ASCII-compatible (`"a\nb".lines("a".encode("UTF-16LE"))`), and
+    // an empty or `"\n"` one included (#2828).
+    if let Some(given) = given {
+        let given = given.as_rstring_inner();
+        if inner.compatible_encoding(&given).is_none() {
             return Err(MonorubyErr::incompatible_encoding(
                 &globals.store,
                 inner.encoding(),
-                sep_inner.encoding(),
+                given.encoding(),
             ));
         }
+    }
+    if !inner.encoding().is_ascii_compatible() {
+        let given = given.as_ref().map(|sep| sep.as_rstring_inner());
+        let ranges = match sep {
+            Sep::Whole => vec![0..inner.len()],
+            Sep::Default | Sep::Str(_) => {
+                line_ranges_not_ascii(&globals.store, &inner, given.as_deref(), chomp)?
+            }
+            Sep::Paragraph => paragraph_ranges_not_ascii(&inner, chomp),
+        };
+        return Ok((ranges, checked));
+    }
+    // An explicit separator is searched for in the receiver's own
+    // bytes, so it keeps its own (#1502): a byte search with a
+    // character-head check.
+    if let Sep::Str(sep) = &sep {
+        let sep_inner = sep.as_rstring_inner();
         return Ok((
             split_with_separator_ranges_aligned(&inner, &sep_inner, chomp),
             checked,
@@ -9743,25 +9818,11 @@ fn line_ranges(
     // An ASCII-compatible encoding never has `\n` or `\r` inside a
     // character (no trail byte is below 0x40), so its default and
     // paragraph separators are found in the raw bytes whatever the
-    // receiver holds: the surrogate view would only cost a copy of the
-    // whole receiver and a count back to receiver offsets (#2579).
-    let mapped = inner.needs_byte_mapping() && !inner.encoding().is_ascii_compatible();
-    // Splitting a line off is a *byte* operation: CRuby's
-    // `rb_str_enumerate_lines` scans for the separator's bytes, and a
-    // separator in a self-synchronizing encoding can never match inside
-    // another character. Walking the raw bytes rather than a decoded
-    // view is what lets a receiver that is broken in its own encoding
-    // still yield its lines (`"A\xFF\nB".lines`), which CRuby does and
-    // a `regex_view()` cannot. The byte-mapped encodings keep the view,
-    // since their separator has to be read in the same surrogate space
-    // the ranges are converted back from.
-    let view;
-    let bytes: &[u8] = if mapped {
-        view = inner.regex_view()?;
-        view.as_bytes()
-    } else {
-        inner.as_bytes()
-    };
+    // receiver holds (#2579). Splitting a line off is a *byte*
+    // operation: CRuby's `rb_str_enumerate_lines` scans for the
+    // separator's bytes, which is what lets a receiver that is broken
+    // in its own encoding still yield its lines (`"A\xFF\nB".lines`).
+    let bytes = inner.as_bytes();
     let ranges = match sep {
         // A `nil` separator makes the whole receiver one line, and
         // `rb_str_enumerate_lines` pushes it without looking at its
@@ -9770,29 +9831,126 @@ fn line_ranges(
         Sep::Whole => vec![0..bytes.len()],
         Sep::Default => split_with_default_newline_ranges(bytes, chomp),
         Sep::Paragraph => split_paragraph_ranges(bytes, chomp),
-        // Handled above, before the view: an explicit separator never
-        // reaches the surrogate space.
+        // Handled above.
         Sep::Str(_) => unreachable!(),
     };
-    if !mapped {
-        return Ok((ranges, checked));
+    Ok((ranges, checked))
+}
+
+/// The code unit that is the character `c` (`\n` or `\r`) in an
+/// encoding that is not ASCII-compatible: two or four bytes in the
+/// UTF-16 / UTF-32 encodings with a byte order, and the one byte in the
+/// dummy ones — UTF-7, the ISO-2022-JP family, and the UTF-16 / UTF-32
+/// that go by their BOM, which CRuby walks as bytes.
+fn unit_of(enc: crate::value::Encoding, c: u8) -> SmallVec<[u8; 4]> {
+    use crate::value::Encoding as E;
+    let mut unit: SmallVec<[u8; 4]> = smallvec::smallvec![0; enc.unit_width()];
+    match enc {
+        E::Utf16Be | E::Utf32Be => *unit.last_mut().unwrap() = c,
+        _ => unit[0] = c,
     }
-    // Surrogate space: convert view-byte ranges back to receiver-byte
-    // ranges (one view *char* is one receiver byte).
-    let chars = |range: std::ops::Range<usize>| {
-        bytes[range].iter().filter(|b| **b & 0xc0 != 0x80).count()
+    unit
+}
+
+/// `chomp_newline` of `rb_str_enumerate_lines` on `b[start..end]`: the
+/// newline that ends it goes, and the `\r` before that one. A bare `\r`
+/// at the end stays, as does anything after a cut that is not on a
+/// unit of the encoding.
+fn chomp_newline_end(enc: crate::value::Encoding, b: &[u8], start: usize, end: usize) -> usize {
+    let w = enc.unit_width();
+    if (end - start) % w != 0 || end - start < w || b[end - w..end] != unit_of(enc, b'\n')[..] {
+        return end;
+    }
+    let end = end - w;
+    if end - start >= w && b[end - w..end] == unit_of(enc, b'\r')[..] {
+        end - w
+    } else {
+        end
+    }
+}
+
+/// The lines of a receiver whose encoding is not ASCII-compatible,
+/// split on the default separator (`given` is `None`) or on one in the
+/// receiver's own encoding — the only kind `rb_enc_check` lets through
+/// for a receiver that is not empty.
+///
+/// The default `"\n"` is transcoded into the receiver's encoding, as a
+/// BINARY String, which is where UTF-7 and ISO-2022-JP-2 have no
+/// converter to offer and the BOM-carrying UTF-16 gets the four bytes
+/// `FE FF 00 0A` to look for. `chomp:` then drops that separator from a
+/// UTF-16LE line (CRuby decided the separator is no newline before it
+/// transcoded it: one byte is not one character of UTF-16), and the
+/// newline at the end of a line of a dummy encoding, with the `\r`
+/// before it. A separator given in the receiver's encoding is a
+/// newline when it is that one character.
+fn line_ranges_not_ascii(
+    store: &Store,
+    inner: &RStringInner,
+    given: Option<&RStringInner>,
+    chomp: bool,
+) -> Result<Vec<std::ops::Range<usize>>> {
+    let enc = inner.encoding();
+    let b = inner.as_bytes();
+    let newline = unit_of(enc, b'\n');
+    let (sep, is_newline) = match given {
+        Some(sep) => (
+            RStringInner::from_encoding(sep.as_bytes(), enc),
+            sep.as_bytes() == &newline[..],
+        ),
+        None if enc.unit_width() > 1 => (RStringInner::from_encoding(&newline, enc), false),
+        None => {
+            let rs = crate::value::transcode_bytes_with_opts(
+                b"\n",
+                crate::value::Encoding::Ascii8,
+                enc,
+                &crate::value::transcode::TranscodeOpts::default(),
+                store,
+            )?;
+            (RStringInner::from_encoding(&rs, enc), true)
+        }
     };
-    let mut out = Vec::with_capacity(ranges.len());
-    let mut view_pos = 0usize;
-    let mut byte_pos = 0usize;
-    for r in ranges {
-        byte_pos += chars(view_pos..r.start);
-        let start = byte_pos;
-        byte_pos += chars(r.start..r.end);
-        view_pos = r.end;
-        out.push(start..byte_pos);
+    if !is_newline {
+        return Ok(split_with_separator_ranges_aligned(inner, &sep, chomp));
     }
-    Ok((out, checked))
+    let mut ranges = split_with_separator_ranges_aligned(inner, &sep, false);
+    if chomp {
+        for r in ranges.iter_mut() {
+            r.end = chomp_newline_end(enc, b, r.start, r.end);
+        }
+    }
+    Ok(ranges)
+}
+
+/// Paragraph mode (`lines("")`) on a receiver whose encoding is not
+/// ASCII-compatible: the newlines are code units, so the paragraphs are
+/// found in a picture of the receiver with one byte per unit — `\n`,
+/// `\r` or anything else — and their ranges scaled back. A newline is
+/// never half of a surrogate pair, so the units of UTF-16 are as good
+/// as its characters here.
+fn paragraph_ranges_not_ascii(inner: &RStringInner, chomp: bool) -> Vec<std::ops::Range<usize>> {
+    let enc = inner.encoding();
+    let b = inner.as_bytes();
+    let w = enc.unit_width();
+    if w == 1 {
+        return split_paragraph_ranges(b, chomp);
+    }
+    let (newline, cr) = (unit_of(enc, b'\n'), unit_of(enc, b'\r'));
+    let picture: Vec<u8> = b
+        .chunks(w)
+        .map(|unit| {
+            if unit == &newline[..] {
+                b'\n'
+            } else if unit == &cr[..] {
+                b'\r'
+            } else {
+                b'x'
+            }
+        })
+        .collect();
+    split_paragraph_ranges(&picture, chomp)
+        .into_iter()
+        .map(|r| (r.start * w).min(b.len())..(r.end * w).min(b.len()))
+        .collect()
 }
 
 /// Build the line Values for `String#lines` (without a block) as
@@ -9908,27 +10066,6 @@ fn line_spans(
         Some(rs) if !rs.is_nil() && !all_strings([rs]) => receiver_copy(vm, receiver),
         _ => receiver,
     };
-    // Dummy encodings (CRuby): the wide ones (UTF-16 / UTF-32 without
-    // endianness) have no visible line structure — the whole string is
-    // one line; the byte-oriented ones (UTF-7, …) fail converting the
-    // separator into the string's encoding.
-    let enc = receiver.as_rstring_inner().encoding();
-    if let crate::value::Encoding::Other(_) = enc
-        && !slurps
-    {
-        match enc.name() {
-            "UTF-16" | "UTF-32" => {
-                let len = receiver.as_rstring_inner().len();
-                return Ok((receiver, vec![0..len], None));
-            }
-            name => {
-                return Err(MonorubyErr::converter_not_found_error(
-                    &globals.store,
-                    format!("code converter not found (UTF-8 to {})", name),
-                ));
-            }
-        }
-    }
     let (ranges, sep) = line_ranges(vm, globals, receiver, rs_arg, chomp)?;
     // CRuby checks the separator after each line its search found, and
     // the receiver ends in one exactly when there is no rest after them.
@@ -10530,6 +10667,11 @@ pub(crate) fn str_to_i(
 ) -> Result<Value> {
     let inner = self_.as_rstring_inner();
     must_ascii_compatible(&globals.store, &inner)?;
+    if arg0_.is_none()
+        && let Some(i) = decimal_prefix(inner.as_bytes())
+    {
+        return Ok(Value::integer(i));
+    }
     // Only the ASCII prefix is read, so a byte that is no character
     // just ends the number (`"12\xFF3".to_i` is 12).
     let lossy = String::from_utf8_lossy(inner.as_bytes());
@@ -10575,6 +10717,49 @@ pub(crate) fn skip_c_space(s: &str) -> &str {
 /// *s* without its leading and trailing [`is_c_space`] characters.
 pub(crate) fn trim_c_space(s: &str) -> &str {
     s.trim_matches(is_c_space)
+}
+
+/// `String#to_i` with no radix, for the everyday shape: optional ASCII
+/// blanks, an optional sign, then at most 18 decimal digits (no
+/// overflow to check) ended by the end of the string or by an ASCII
+/// byte that is no part of a number. `None` hands everything else to
+/// the general parser: an underscore, a `0d` prefix, a longer number,
+/// and a non-ASCII byte in front of or right after the digits. The
+/// blanks are [`is_c_space`]'s.
+fn decimal_prefix(bytes: &[u8]) -> Option<i64> {
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i)
+        && (b == b' ' || (b'\t'..=b'\r').contains(&b))
+    {
+        i += 1;
+    }
+    let negative = match bytes.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let start = i;
+    let mut n = 0i64;
+    while let Some(&b) = bytes.get(i) {
+        if !b.is_ascii_digit() {
+            if b == b'_' || !b.is_ascii() || (i == start + 1 && n == 0 && (b | 0x20) == b'd') {
+                return None;
+            }
+            break;
+        }
+        if i - start >= 18 {
+            return None;
+        }
+        n = n * 10 + (b - b'0') as i64;
+        i += 1;
+    }
+    Some(if negative { -n } else { n })
 }
 
 /// Strip a leading `+` or `-` sign. Returns the remaining string and
@@ -12581,6 +12766,15 @@ fn tr_body(
             RStringInner::from_encoding_scanned(&b, enc),
         ));
     }
+    if !broken
+        && converted.is_none()
+        && let Some((bytes, _)) = ascii_tr_translate_bytes(inner, arg0, arg1, squeeze)?
+    {
+        return Ok(Value::string_from_inner(RStringInner::from_ascii_bytes(
+            bytes,
+            inner.encoding(),
+        )));
+    }
     let (from, to) = match converted {
         Some(sets) => sets,
         None => {
@@ -12733,6 +12927,13 @@ fn tr_bang(
         self_.replace_with_inner(RStringInner::from_encoding_scanned(&b, enc));
         return Ok(self_);
     }
+    if !broken
+        && converted.is_none()
+        && let Some(done) =
+            ascii_tr_translate_bytes(self_.as_rstring_inner(), arg0, arg1, squeeze)?
+    {
+        return tr_bang_ascii(vm, globals, self_, done);
+    }
     let (from, to) = match converted {
         Some(sets) => sets,
         None => {
@@ -12744,15 +12945,8 @@ fn tr_bang(
         let parsed = tr_build_map(&from, &to).map(|_| ());
         return Err(tr_bang_broken_receiver(vm, globals, self_, parsed));
     }
-    let fast = ascii_tr_translate(self_.as_rstring_inner(), &from, &to, squeeze)?;
-    if let Some((bytes, changed)) = fast {
-        self_.ensure_string_mutable(vm, globals)?;
-        if !changed {
-            return Ok(Value::nil());
-        }
-        let enc = self_.as_rstring_inner().encoding();
-        self_.replace_with_inner(RStringInner::from_ascii_bytes(bytes, enc));
-        return Ok(self_);
+    if let Some(done) = ascii_tr_translate(self_.as_rstring_inner(), &from, &to, squeeze)? {
+        return tr_bang_ascii(vm, globals, self_, done);
     }
     let inner = self_.as_rstring_inner();
     let mapped = inner.needs_byte_mapping();
@@ -12768,6 +12962,24 @@ fn tr_bang(
     } else {
         self_.replace_str(&res);
     }
+    Ok(self_)
+}
+
+/// The end of [`tr_bang`] on an ASCII-only receiver, given what
+/// [`ascii_tr_translate`] made of it: the frozen check comes after the
+/// sets are parsed, and an untouched receiver is nil.
+fn tr_bang_ascii(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    mut self_: Value,
+    (bytes, changed): (SmallVec<[u8; STRING_INLINE_CAP]>, bool),
+) -> Result<Value> {
+    self_.ensure_string_mutable(vm, globals)?;
+    if !changed {
+        return Ok(Value::nil());
+    }
+    let enc = self_.as_rstring_inner().encoding();
+    self_.replace_with_inner(RStringInner::from_ascii_bytes(bytes, enc));
     Ok(self_)
 }
 
@@ -12837,17 +13049,52 @@ fn ascii_tr_translate(
     to: &str,
     squeeze: bool,
 ) -> Result<Option<(SmallVec<[u8; STRING_INLINE_CAP]>, bool)>> {
+    ascii_tr_translate_chars(self_inner, from.chars(), to.chars(), squeeze)
+}
+
+/// [`ascii_tr_translate`] with both sets ASCII-only Strings, read where
+/// they are: no copy of a set, and none of its members on the heap
+/// while there are few. `None` unless the receiver is ASCII-only too.
+fn ascii_tr_translate_bytes(
+    self_inner: &RStringInner,
+    from: Value,
+    to: Value,
+    squeeze: bool,
+) -> Result<Option<(SmallVec<[u8; STRING_INLINE_CAP]>, bool)>> {
+    if let Some(from) = from.is_rstring_inner()
+        && let Some(to) = to.is_rstring_inner()
+        && self_inner.is_ascii_only()
+        && from.as_bytes().is_ascii()
+        && to.as_bytes().is_ascii()
+    {
+        return ascii_tr_translate_chars(
+            self_inner,
+            ascii_set_chars(from.as_bytes()),
+            ascii_set_chars(to.as_bytes()),
+            squeeze,
+        );
+    }
+    Ok(None)
+}
+
+fn ascii_tr_translate_chars<I: Iterator<Item = char> + Clone>(
+    self_inner: &RStringInner,
+    from: I,
+    to: I,
+    squeeze: bool,
+) -> Result<Option<(SmallVec<[u8; STRING_INLINE_CAP]>, bool)>> {
     if !self_inner.is_ascii_only() {
         return Ok(None);
     }
-    let (from_chars, from_negated) = expand_tr_spec(from)?;
+    let mut from_chars: SmallVec<[char; 32]> = SmallVec::new();
+    let from_negated = expand_tr_chars(from, true, |c| from_chars.push(c))?;
     if !from_chars.iter().all(|c| c.is_ascii()) {
         return Ok(None);
     }
     let self_bytes = self_inner.as_bytes();
 
     // Empty `to` ⇒ pure deletion (negation flips which bytes drop).
-    if to.is_empty() {
+    if to.clone().next().is_none() {
         let mut bitmap = [0u64; 2];
         for c in &from_chars {
             let b = *c as u8;
@@ -12867,7 +13114,8 @@ fn ascii_tr_translate(
         return Ok(Some((out, changed)));
     }
 
-    let to_chars = expand_tr_repl(to)?;
+    let mut to_chars: SmallVec<[char; 32]> = SmallVec::new();
+    expand_tr_chars(to, false, |c| to_chars.push(c))?;
     if !to_chars.iter().all(|c| c.is_ascii()) {
         return Ok(None);
     }
@@ -12956,8 +13204,20 @@ fn expand_tr_repl(spec: &str) -> Result<Vec<char>> {
 
 fn expand_tr_spec_with(spec: &str, source: bool) -> Result<(Vec<char>, bool)> {
     let mut chars: Vec<char> = Vec::with_capacity(spec.len());
-    let mut iter = spec.chars().peekable();
-    let negated = if source && iter.peek() == Some(&'^') && spec.chars().count() > 1 {
+    let negated = expand_tr_chars(spec.chars(), source, |c| chars.push(c))?;
+    Ok((chars, negated))
+}
+
+/// [`expand_tr_spec_with`] over any walk of the set's characters, each
+/// member handed to `push`; the answer is whether the set is negated.
+fn expand_tr_chars(
+    spec: impl Iterator<Item = char> + Clone,
+    source: bool,
+    mut push: impl FnMut(char),
+) -> Result<bool> {
+    let several = spec.clone().nth(1).is_some();
+    let mut iter = spec.peekable();
+    let negated = if source && iter.peek() == Some(&'^') && several {
         iter.next();
         true
     } else {
@@ -12989,15 +13249,20 @@ fn expand_tr_spec_with(spec: &str, source: bool) -> Result<(Vec<char>, bool)> {
                 }
                 for code in (ch as u32)..=(end_ch as u32) {
                     if let Some(c) = char::from_u32(code) {
-                        chars.push(c);
+                        push(c);
                     }
                 }
                 continue;
             }
         }
-        chars.push(ch);
+        push(ch);
     }
-    Ok((chars, negated))
+    Ok(negated)
+}
+
+/// The characters of an ASCII-only set, for [`expand_tr_chars`].
+fn ascii_set_chars(set: &[u8]) -> impl Iterator<Item = char> + Clone + '_ {
+    set.iter().map(|&b| b as char)
 }
 
 /// Build the `from`-character → replacement-character mapping for tr.
@@ -13745,8 +14010,9 @@ fn set_codepoints(recv_enc: crate::value::Encoding, set: &RStringInner) -> Resul
 }
 
 /// - `Err(..)`         — a set has non-ASCII bytes in a *different*
-///   encoding than the receiver → `Encoding::CompatibilityError`
-///   (CRuby behaviour, e.g. `euc.count("あ")`).
+///   encoding than the receiver, which has some of its own →
+///   `Encoding::CompatibilityError` (CRuby behaviour, e.g.
+///   `euc.count("あ")` for an `euc` that is not 7-bit).
 /// - `Ok(None)`        — UTF-8 receiver (its view is the string
 ///   itself, so the existing `char` path is already per character),
 ///   or a set that is not a String.
@@ -13759,8 +14025,20 @@ fn nonutf8_charsets(
     // CRuby does not ask for one: it is `single_byte_optimizable`, so
     // each byte is its own character and the codepoint path below is
     // that byte walk.
-    if matches!(recv.encoding(), crate::value::Encoding::Utf8(_))
-        || (recv.encoding().is_utf8_compatible() && recv.is_valid_encoding())
+    // A set with characters of its own in another encoding than the
+    // receiver's got here because the receiver is 7-bit, and is read in
+    // that encoding of its own below, whatever the receiver's is: the
+    // view the `char` path would take of it is another String, in which
+    // the `a` that is the second byte of a Shift_JIS character is a
+    // member, and a range between two of its characters can run
+    // backwards (#2834).
+    let foreign_set = |a: &Value| {
+        a.is_rstring_inner()
+            .is_some_and(|s| !s.as_bytes().is_ascii() && s.encoding() != recv.encoding())
+    };
+    if (matches!(recv.encoding(), crate::value::Encoding::Utf8(_))
+        || (recv.encoding().is_utf8_compatible() && recv.is_valid_encoding()))
+        && !(args.iter().any(foreign_set) && recv.is_ascii_only())
     {
         return Ok(None);
     }
@@ -13781,14 +14059,26 @@ fn nonutf8_charsets(
         let Some(s) = a.is_rstring_inner() else {
             return Ok(None);
         };
-        if !s.as_bytes().is_ascii() && s.encoding() != recv.encoding() {
-            return Err(MonorubyErr::incompatible_encoding(
-                &globals.store,
-                recv.encoding(),
-                s.encoding(),
-            ));
-        }
-        sets.push(CpCharset::parse(&set_codepoints(recv.encoding(), &s)?)?);
+        // The encoding the set is read in is the one `rb_enc_check`
+        // answers for the pair. A set with characters of its own in
+        // another encoding has that one only against a receiver that is
+        // 7-bit, whose bytes are the same characters in either: none of
+        // the set's wide members can be in it, but its ASCII ones, a
+        // range that runs up from one and a `^` in front still say what
+        // matches — `"aab".encode("EUC-JP").count("^あ")` is 3 (#2834).
+        let set_enc = if !s.as_bytes().is_ascii() && s.encoding() != recv.encoding() {
+            if !recv.is_ascii_only() {
+                return Err(MonorubyErr::incompatible_encoding(
+                    &globals.store,
+                    recv.encoding(),
+                    s.encoding(),
+                ));
+            }
+            s.encoding()
+        } else {
+            recv.encoding()
+        };
+        sets.push(CpCharset::parse(&set_codepoints(set_enc, &s)?)?);
     }
     Ok(Some(sets))
 }

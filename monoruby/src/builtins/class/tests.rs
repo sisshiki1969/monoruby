@@ -891,3 +891,45 @@ fn thread_new_returns_a_thread() {
     run_test(r#"Thread.new { 42 }.is_a?(Thread)"#);
     run_test(r#"Thread.current.equal?(Thread.current)"#);
 }
+
+#[test]
+fn class_allocate_then_initialize() {
+    // #2647: an uninitialized class cannot be inherited from, and a class
+    // initialized after `Class.allocate` takes its superclass's allocator.
+    run_test_once(
+        r##"
+        res = []
+        c = Class.allocate
+        res << (Class.new(c) rescue [$!.class, $!.message])
+        res << (Class.allocate.send(:initialize, c) rescue [$!.class, $!.message])
+        c.send(:initialize, String)
+        res << c.superclass << c.new << c.new.class.equal?(c) << c.new("ab").size
+        d = Class.allocate
+        d.send(:initialize)
+        res << d.new.class.equal?(d) << d.superclass
+        e = Class.allocate
+        e.send(:initialize, Array)
+        res << e.new << e.new(2, 1) << e.new.class.equal?(e)
+        f = Class.allocate
+        f.send(:initialize, Class.new(Hash))
+        res << f.new << Class.new(c).new("x")
+        # The rest of what `Class.new` does: the superclass's singleton
+        # methods, the `inherited` hook and the block.
+        base = Class.new do
+          def self.cm = :cm
+          def self.name = "base"
+          def self.inherited(k) = ($inherited_by = k; super)
+        end
+        g = Class.allocate
+        res << g.name
+        g.send(:initialize, base) { def hi = :hi }
+        res << g.cm << g.name << $inherited_by.equal?(g) << g.new.hi
+        res << g.singleton_class.superclass.equal?(base.singleton_class)
+        res << c.try_convert("a") << e.try_convert([1])
+        i = Class.allocate
+        i.send(:initialize, Integer)
+        res << (i.new rescue $!.class)
+        res
+        "##,
+    );
+}

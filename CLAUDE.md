@@ -1203,6 +1203,20 @@ pays the per-safepoint stress:
   `pkg-config` (Homebrew libffi is required on aarch64 macOS — see the
   target-specific dep block in `monoruby/Cargo.toml`), then runs the test scope.
 
+### The README's badge
+
+File: `.github/workflows/master-status.yml` (`Rust on master`).
+
+`rust.yml`'s concurrency group lets a run on master finish but replaces
+the run *waiting* behind it when the next push arrives, and GitHub records
+the replaced run as `cancelled`. A workflow's own badge shows the newest
+completed run and paints a cancelled one as "failing", so the badge of
+`rust.yml` is red most of the time while nothing fails. `master-status.yml`
+runs after every `Rust` run and succeeds or fails as the newest push run on
+master that was neither cancelled nor skipped did; the README's badge is
+that workflow's. It must not get a `concurrency` group of its own (the
+cancelled runs would be back under the badge).
+
 ### Manual gc-stress workflow
 
 File: `.github/workflows/gc-stress.yml` — **`workflow_dispatch` only.**

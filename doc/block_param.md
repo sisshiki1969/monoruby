@@ -134,3 +134,61 @@ the authority, and `BlockArgProxy` / `BlockArg` always test it at run time
 knows was assigned on the path folds to it. The "no block given" nil folding
 of a forwarded block is kept only for an anonymous `&` / `...` (no slot, so
 nothing can be assigned), which is the case it was written for.
+
+## Handing the block on
+
+`def each(&b) = @a.each(&b)` — a method whose whole job is to pass its
+block to another iterator — is how most containers written in Ruby get
+their `each`, and every `Enumerable` method then runs over it.
+
+The call site `@a.each(&b)` has no block literal: its block argument is
+the `BlockArgProxy` right before it. When that proxy reads the method's
+own parameter — an anonymous `&`, or a named one that nothing assigns
+(`frameless_call::block_param_assigned`, the test a frameless method's
+`&block` takes) — and the method is a frame of the unit whose block is a
+literal of the unit, the site is as good as that literal written there
+(`JitContext::passes_own_block`):
+
+- a callee of the core (`Array#each`, `Hash#each`, `Integer#times`, …)
+  is specialized for the site like one given a block literal
+  (`forwarded_block` next to `block_exempt` in `compile_method_call`,
+  with the same refusal at a site that is already on the specialization
+  stack), and
+- its `yield` resolves through the site to the literal
+  (`resolve_given_block` hops such a site as it hops a `(...)` forward),
+  so the block is inlined into the callee's loop.
+
+Under `Enumerable` that is two blocks deep: `Array#each` yields to the
+block `__gather_each` gathers its values with, whose `yield` is the
+caller's block. Both are in the unit, so the gathering block's `|*ys|`
+is never built and nothing is called.
+
+Only a core callee is exempt from the specialization budget. A program's
+own method behind the forward is specialized when the budget allows it,
+like any call, and then resolves its `yield` the same way; exempting
+those too compiles every method of a chain of `m(&block)` into every
+unit that gives the first one a block (hexapdf's validation hands its
+error block down five methods, and a class method forwards to itself on
+the superclass: a short run spent 411 M instructions more on
+compilation, 2.7 %, against 80 M with the core only).
+
+The shape is refused, and the site stays the generic call it was, when
+the proxy is not the instruction right before the call, when the site is
+in a block of the method (the frames in between are counted at run
+time), when the method has an exception handler, and when the parameter
+is assigned anywhere in the method or in a block of it. A write the
+compiler cannot see — `eval("b = …")`, a Binding — captures the frame,
+which leaves compiled code before the next instruction, and the
+interpreter's `BlockArgProxy` reads the slot.
+
+Measured (instructions per element, release, JIT warm, 1,000 elements):
+`Enumerable` over `def each(&b) = @a.each(&b)`: `any?` 800 → 120, `map`
+827 → 149, `count` 812 → 130, `min` 793 → 136, `inject` 901 → 175,
+plain `each` 125 → 41 — what the same methods cost over an `each` that
+yields in a `while` loop (123 / 151 / 43). `def each(&)` and
+`def each(...)` are the same. With a Hash behind the forward `any?` is
+1,183 → 288. A call that leaves early (`first`, `find`, `take(1)`,
+`break`) is 2,000-3,500 → 200-700 per call. An Enumerator in between
+(`@a.each_entry.any?`) is not covered, nor is a second method of the
+program between the two (`def each(&b) = @inner.each(&b)` with `@inner`
+such a container itself), unless the budget lets it in.
