@@ -6089,6 +6089,33 @@ fn io_syswrite(
     Ok(Value::integer(written as i64))
 }
 
+/// The output buffer argument of a read that goes around the IO's own
+/// buffer (`pread`, `sysread`, `readpartial`, `read_nonblock`): CRuby's
+/// `io_setstrbuf`, which converts it (`to_str`) and makes it modifiable
+/// (`rb_str_modify`: a frozen or temporarily locked String is refused)
+/// before anything is read.
+fn read_outbuf(
+    vm: &mut Executor,
+    globals: &mut Globals,
+    arg: Option<Value>,
+) -> Result<Option<Value>> {
+    let Some(arg) = arg.filter(|v| !v.is_nil()) else {
+        return Ok(None);
+    };
+    let mut buf = arg.coerce_to_rstring(vm, globals)?.as_val();
+    if buf.is_chilled() {
+        // A String `to_str` made is referenced only from here, and the
+        // chilled String's warning can run Ruby.
+        vm.with_temp_scope(|vm| {
+            vm.temp_push(buf);
+            buf.ensure_string_mutable(vm, globals)
+        })?;
+    } else {
+        buf.ensure_str_unlocked_and_unfrozen(&globals.store)?;
+    }
+    Ok(Some(buf))
+}
+
 ///
 /// ### IO#pread
 /// - pread(maxlen, offset) -> String
@@ -6134,10 +6161,7 @@ fn io_pread(
     // Coerce the optional output buffer to a String up front (via
     // #to_str) so a non-String buffer raises before any I/O. CRuby
     // fills and returns the coerced String, not the original arg.
-    let buffer: Option<Value> = match arg2 {
-        Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
-        _ => None,
-    };
+    let buffer = read_outbuf(vm, globals, arg2)?;
     lfp.self_val().as_io_inner().ensure_readable()?;
     lfp.self_val().as_io_inner().check_byte_readable()?;
     // A positional read goes to the fd directly, so anything still sitting
@@ -6262,10 +6286,7 @@ fn io_sysread(
             "negative string size (or size too big)",
         ));
     }
-    let buffer: Option<Value> = match arg1 {
-        Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
-        _ => None,
-    };
+    let buffer = read_outbuf(vm, globals, arg1)?;
     if lfp.self_val().as_io_inner().is_closed() {
         return Err(lfp.self_val().as_io_inner().closed_error());
     }
@@ -6335,10 +6356,7 @@ fn io_readpartial(
             "negative length {maxlen} given"
         )));
     }
-    let buffer: Option<Value> = match arg1 {
-        Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
-        _ => None,
-    };
+    let buffer = read_outbuf(vm, globals, arg1)?;
     if lfp.self_val().as_io_inner().is_closed() {
         return Err(lfp.self_val().as_io_inner().closed_error());
     }
@@ -6442,10 +6460,7 @@ fn io_read_nonblock(
             maxlen
         )));
     }
-    let buffer: Option<Value> = match arg1 {
-        Some(v) if !v.is_nil() => Some(v.coerce_to_rstring(vm, globals)?.as_val()),
-        _ => None,
-    };
+    let buffer = read_outbuf(vm, globals, arg1)?;
     // `exception:` keyword is at slot 2 (positional max 2).
     let exception = nonblock_exception_kw(&globals.store, exception_)?;
     if lfp.self_val().as_io_inner().is_closed() {

@@ -1478,6 +1478,12 @@ impl MonorubyErr {
         )
     }
 
+    /// A String under `rb_str_locktmp` was about to be modified
+    /// (CRuby's `rb_check_lockedtmp`).
+    pub(crate) fn str_tmplocked() -> MonorubyErr {
+        MonorubyErr::runtimeerr("can't modify string; temporarily locked")
+    }
+
     /// A builtin that needs a block was called without one: CRuby's
     /// `rb_need_block`, and its `rb_yield` from C. Only the `yield`
     /// instruction says "(yield)".

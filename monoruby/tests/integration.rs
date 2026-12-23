@@ -140,6 +140,7 @@ mod fiber_scheduler_close;
 mod fiber_scheduler_io;
 mod fiddle_int64;
 mod fiddle_virtual_library;
+mod finalizer_report;
 mod finalizers;
 mod fixpoint_chain;
 mod flip_flop;
@@ -360,6 +361,7 @@ mod string_leaf_calls;
 mod string_short_fast_paths;
 mod string_snapshot_encoding;
 mod string_splice_natives;
+mod string_tmplock;
 mod string_utf8_char_offset;
 mod stringio_write_encoding;
 mod strscan;
@@ -403,6 +405,7 @@ mod yaml_scalars;
 mod yield_block_kinds;
 mod yield_one_value;
 mod yield_rest_handover;
+mod yielder_new;
 mod zlib_deflate;
 
 /// Every `tests/*.rs` file is declared above: with automatic test

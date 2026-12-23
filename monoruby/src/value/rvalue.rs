@@ -124,6 +124,21 @@ const FSTR_BIT: u16 = 0b0010_0000;
 /// `RGENGC_OLD_AGE`. Not in `NEWBORN_FLAG_MASK`: a copy starts without
 /// it and gets it when it inherits a finalizer.
 const FINALIZER_BIT: u16 = 0x8000;
+/// `ty_flags` bit of a String (`ObjTy::STRING`): CRuby's `STR_TMPLOCK`,
+/// set by `rb_str_locktmp` while native code holds a pointer into the
+/// buffer (`IO::Buffer.for(string) { }`). A mutator refuses such a
+/// String; it is not frozen. A copy is not locked.
+///
+/// A locked String also carries the header's chilled bit, whatever it
+/// was before: every fast path that stores into a String (the JIT's
+/// inline `<<` and `setbyte`) already leaves a chilled one to the
+/// builtin, which is where the lock is looked at
+/// (`Value::ensure_string_mutable`), so the lock costs those paths
+/// nothing. `RValue::is_chilled` answers for the String itself.
+const STR_TMPLOCK: u8 = 0b01;
+/// With `STR_TMPLOCK`: the String was chilled when it was locked, and
+/// still is when it is unlocked.
+const STR_TMPLOCK_CHILLED: u8 = 0b10;
 /// The age counter's share of the flag word: bits 8..14.
 const AGE_MAX: u8 = 0x7f;
 const _: () = {
@@ -1519,6 +1534,41 @@ impl RValue {
         self.header.clear_frozen()
     }
 
+    /// Neither the frozen bit nor the chilled one: for a String, one a
+    /// mutator has nothing to check or say about (a temporarily locked
+    /// one carries the chilled bit, see `STR_TMPLOCK`).
+    #[inline(always)]
+    pub(crate) fn is_plainly_mutable(&self) -> bool {
+        self.header.is_plainly_mutable()
+    }
+
+    /// Whether this is a String under `rb_str_locktmp` (`STR_TMPLOCK`).
+    pub(crate) fn is_str_tmplocked(&self) -> bool {
+        // Only a String has the chilled bit, and a locked one always has.
+        self.header.is_chilled() && self.header.ty_flags() & STR_TMPLOCK != 0
+    }
+
+    /// Set or clear `STR_TMPLOCK`. `self` must be a String.
+    pub(crate) fn set_str_tmplocked(&mut self, on: bool) {
+        debug_assert_eq!(self.ty(), ObjTy::STRING);
+        let flags = self.header.ty_flags();
+        let rest = flags & !(STR_TMPLOCK | STR_TMPLOCK_CHILLED);
+        if on {
+            let chilled = if self.header.is_chilled() {
+                STR_TMPLOCK_CHILLED
+            } else {
+                0
+            };
+            self.header.set_ty_flags(rest | STR_TMPLOCK | chilled);
+            self.header.set_chilled();
+        } else if flags & STR_TMPLOCK != 0 {
+            self.header.set_ty_flags(rest);
+            if flags & STR_TMPLOCK_CHILLED == 0 {
+                self.header.clear_chilled();
+            }
+        }
+    }
+
     /// See `Header::is_fstr`.
     pub(crate) fn is_fstr(&self) -> bool {
         self.header.is_fstr()
@@ -1537,7 +1587,10 @@ impl RValue {
     }
 
     pub(crate) fn is_chilled(&self) -> bool {
+        // The bit of a temporarily locked String is the lock's (see
+        // `STR_TMPLOCK`) unless the String was chilled before.
         self.header.is_chilled()
+            && self.header.ty_flags() & (STR_TMPLOCK | STR_TMPLOCK_CHILLED) != STR_TMPLOCK
     }
 
     pub(crate) fn set_chilled(&mut self) {
@@ -1545,7 +1598,14 @@ impl RValue {
     }
 
     pub(crate) fn clear_chilled(&mut self) {
-        self.header.clear_chilled()
+        let locked = self.is_str_tmplocked();
+        self.header.clear_chilled();
+        if locked {
+            // The lock keeps the bit; the String itself is chilled no more.
+            self.header.set_chilled();
+            let flags = self.header.ty_flags();
+            self.header.set_ty_flags(flags & !STR_TMPLOCK_CHILLED);
+        }
     }
 
     pub(crate) fn is_chilled_literal(&self) -> bool {
@@ -1915,9 +1975,7 @@ impl RValue {
 
     pub(super) fn deep_copy(&self) -> Self {
         let mut header = self.header.newborn();
-        if unsafe { self.try_ty() } == Some(ObjTy::HASH) {
-            header.set_ty_flags(hash::sanitize_dup_flags(header.ty_flags()));
-        }
+        header.sanitize_copied_ty_flags(unsafe { self.try_ty() });
         RValue {
             header,
             var_table: self.var_table.clone(),
@@ -2023,9 +2081,7 @@ impl RValue {
         let mut header = self.header.newborn();
         // A hash copy keeps its representation bits but not the source's
         // ruby2_keywords flag or live iteration count.
-        if unsafe { self.try_ty() } == Some(ObjTy::HASH) {
-            header.set_ty_flags(hash::sanitize_dup_flags(header.ty_flags()));
-        }
+        header.sanitize_copied_ty_flags(unsafe { self.try_ty() });
         RValue {
             header,
             var_table: self.var_table.clone(),
@@ -3399,8 +3455,30 @@ impl Header {
         header
     }
 
+    /// The `ty_flags` of a copy (`dup` / `clone`) of an object of type
+    /// *ty*, whose header `self` is a copy of. A Hash keeps its
+    /// representation bits but not the source's ruby2_keywords flag or
+    /// live iteration count; a copy of a temporarily locked String is not
+    /// locked, and chilled only if the String was (see `STR_TMPLOCK`).
+    fn sanitize_copied_ty_flags(&mut self, ty: Option<ObjTy>) {
+        match ty {
+            Some(ObjTy::HASH) => self.set_ty_flags(hash::sanitize_dup_flags(self.ty_flags())),
+            Some(ObjTy::STRING) if self.ty_flags() & STR_TMPLOCK != 0 => {
+                if self.ty_flags() & STR_TMPLOCK_CHILLED == 0 {
+                    self.clear_chilled();
+                }
+                self.set_ty_flags(self.ty_flags() & !(STR_TMPLOCK | STR_TMPLOCK_CHILLED));
+            }
+            _ => {}
+        }
+    }
+
     fn is_frozen(&self) -> bool {
         unsafe { self.meta.flag & 0b10 != 0 }
+    }
+
+    fn is_plainly_mutable(&self) -> bool {
+        unsafe { self.meta.flag & 0b110 == 0 }
     }
 
     fn set_frozen(&mut self) {
