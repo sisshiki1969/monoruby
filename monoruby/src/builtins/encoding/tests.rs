@@ -128,11 +128,41 @@ fn newly_registered_encodings_match_cruby() {
     );
 }
 
+/// `unquote_error_bytes` reads back what `quote_error_bytes` wrote,
+/// the mnemonics included: an error message's leading quoted run is
+/// where `error_char` comes from when the failing hop does not read
+/// UTF-8 (#2668).
+#[test]
+fn quoted_error_bytes_read_back() {
+    use crate::value::transcode::quote_error_bytes;
+    let all: Vec<u8> = (0u8..=255).collect();
+    for bytes in [
+        &all[..],
+        b"\x8f\xab\xb1",
+        b"\x07\x08\t\n\x0b\x0c\r\x1b",
+        b"a\"b\\c",
+        b"",
+    ] {
+        let msg = format!(
+            "{} to UTF-8 in conversion from X to UTF-8 to Y",
+            quote_error_bytes(bytes)
+        );
+        assert_eq!(super::unquote_error_bytes(&msg).as_deref(), Some(bytes));
+    }
+    // Not a quoted run, or one that does not end.
+    assert_eq!(
+        super::unquote_error_bytes("U+00E9 from UTF-8 to EUC-JP"),
+        None
+    );
+    assert_eq!(super::unquote_error_bytes("\"\\xC3"), None);
+    assert_eq!(super::unquote_error_bytes("\"\\xZZ\""), None);
+}
+
 #[test]
 fn the_euc_jp_family_keeps_its_own_names() {
     // `eucJP-ms`, `CP51932` and `EUC-JIS-2004` share EUC-JP's byte
     // structure exactly — checked over every one- and two-byte
-    // sequence against CRuby — and differ only in vendor mapping
+    // sequence against CRuby — and differ only in their mapping
     // tables. They used to collapse onto EUC-JP, so a string asked
     // to be `CP51932` came back labelled `EUC-JP` while
     // `Encoding.find` answered correctly (#1562).
@@ -770,14 +800,10 @@ fn stateless_iso_2022_jp_converts_through_euc_jp() {
 
 #[test]
 fn the_euc_jp_family_converts_under_its_own_name() {
-    // Naming an encoding monoruby only approximates is safe here
-    // because the cases it cannot do *raise*: every byte it
-    // produces is CRuby's, and the vendor-extension characters
-    // CRuby maps through the per-vendor tables (U+FF5E, U+2460,
-    // U+3231) are an honest UndefinedConversionError rather than
-    // EUC-JP's bytes under another name. That is what the UTF-8
-    // family fails — it silently yields plain UTF-8 — and why
-    // those names are still not preserved (#1562).
+    // The characters all four spell alike. (When this was written the
+    // variants converted through EUC-JP's table and raised for the
+    // characters their own tables place elsewhere; they carry those
+    // tables now, #2668 — `tests/encode_ibm_euc_tables.rs`.)
     crate::tests::run_test_once(
         r##"
             ["A", "\uFFE5", "\u3042", "\u4E2D"].map { |ch|

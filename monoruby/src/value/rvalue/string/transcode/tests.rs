@@ -5,6 +5,86 @@
 mod tests {
     use crate::tests::*;
 
+    /// `econv_path` is the path CRuby's converter takes between two
+    /// encodings, and `name_whole_chain` rewords a message that names
+    /// one hop of it for the whole conversion (#2668).
+    #[test]
+    fn conversion_paths_and_whole_chain_messages() {
+        use crate::value::Encoding as E;
+        use crate::value::transcode::{chain_names, econv_path, name_whole_chain};
+        let enc = |n: &str| E::try_from_str(n).unwrap();
+        let path = |a: &str, b: &str| econv_path(enc(a), enc(b)).map(|p| chain_names(&p));
+        let is = |a: &str, b: &str, want: &str| assert_eq!(path(a, b).as_deref(), Some(want));
+        is("UTF-8", "IBM857", "UTF-8 to IBM857");
+        is("IBM857", "Shift_JIS", "IBM857 to UTF-8 to Shift_JIS");
+        // The pairs with a transcoder of their own.
+        is("EUC-JP", "Shift_JIS", "EUC-JP to Shift_JIS");
+        is("UTF-8", "SJIS-KDDI", "UTF-8 to UTF8-KDDI to SJIS-KDDI");
+        is(
+            "SJIS-DoCoMo",
+            "SJIS-KDDI",
+            "SJIS-DOCOMO to UTF8-DoCoMo to UTF8-KDDI to SJIS-KDDI",
+        );
+        is(
+            "UTF-8",
+            "ISO-2022-JP",
+            "UTF-8 to EUC-JP to stateless-ISO-2022-JP to ISO-2022-JP",
+        );
+        is(
+            "UTF-16LE",
+            "IBM037",
+            "UTF-16LE to UTF-8 to ISO-8859-1 to IBM037",
+        );
+        is("CP50220", "UTF-8", "CP50220 to cp51932 to UTF-8");
+        assert_eq!(path("UTF-8", "UTF-8"), None);
+        // No transcoder at all: nothing to walk to.
+        assert_eq!(path("UTF-8", "UTF-7"), None);
+        assert_eq!(path("UTF-7", "EUC-JP"), None);
+
+        let whole = |m: &str, a: &str, b: &str| name_whole_chain(m, enc(a), enc(b));
+        assert_eq!(
+            whole(
+                "\"\\xA9\\xDF\" from CP51932 to UTF-8",
+                "CP51932",
+                "Shift_JIS"
+            )
+            .as_deref(),
+            Some("\"\\xA9\\xDF\" to UTF-8 in conversion from CP51932 to UTF-8 to Shift_JIS")
+        );
+        assert_eq!(
+            whole(
+                "U+00E9 to EUC-JP in conversion from UTF-8 to EUC-JP",
+                "UTF8-MAC",
+                "ISO-2022-JP"
+            )
+            .as_deref(),
+            Some(
+                "U+00E9 to EUC-JP in conversion from UTF8-MAC to UTF-8 to EUC-JP to \
+                 stateless-ISO-2022-JP to ISO-2022-JP"
+            )
+        );
+        // What was refused is one word; anything else is not this
+        // kind of message.
+        assert_eq!(
+            whole(
+                "no such thing from CP51932 to UTF-8",
+                "CP51932",
+                "Shift_JIS"
+            ),
+            None
+        );
+        // One hop, a hop that is not on the path, another kind of message.
+        assert_eq!(
+            whole("U+00E9 from UTF-8 to EUC-JP", "UTF-8", "EUC-JP"),
+            None
+        );
+        assert_eq!(
+            whole("U+00E9 from UTF-8 to EUC-JP", "UTF-8", "IBM857"),
+            None
+        );
+        assert_eq!(whole("\"\\xFF\" on CP51932", "CP51932", "Shift_JIS"), None);
+    }
+
     /// `canonical_econv_message`, on messages worded with the encodings'
     /// own names: the transcoder spellings CRuby 4.0.9 uses, the hop out
     /// of SJIS-DOCOMO, and the short form for a single hop.
@@ -26,6 +106,11 @@ mod tests {
         assert_eq!(
             m("U+2600 to US-ASCII in conversion from UTF8-DoCoMo to UTF-8 to US-ASCII"),
             "U+2600 to US-ASCII in conversion from UTF8-DoCoMo to UTF-8 to US-ASCII"
+        );
+        // ... and as the source of the hop into it.
+        assert_eq!(
+            m("\"\\xC3\\xA9\" to SJIS-DoCoMo in conversion from UTF8-DoCoMo to SJIS-DoCoMo"),
+            "\"\\xC3\\xA9\" from UTF8-DOCOMO to SJIS-DOCOMO"
         );
         // One hop written out in full (4.0.6's wording) is the short form.
         assert_eq!(
@@ -525,7 +610,7 @@ mod tables {
 
     /// [`jp_decode_override`] and [`jp_encode_override`] binary-search
     /// the fixup tables, so every one of them has to be sorted — the
-    /// hand-written ones as much as the generated CP51932 tables.
+    /// hand-written ones as much as the generated ones.
     #[test]
     fn fixup_tables_are_sorted() {
         for fx in [
@@ -533,6 +618,8 @@ mod tables {
             &SJIS_FIXUP,
             &WINDOWS31J_FIXUP,
             &*CP51932_FIXUP,
+            &EUCJP_MS_FIXUP,
+            &EUC_JIS_2004_FIXUP,
         ] {
             assert!(
                 fx.decode.windows(2).all(|w| w[0].0 < w[1].0),
