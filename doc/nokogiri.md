@@ -212,9 +212,9 @@ Rails 系（rails-dom-testing、loofah、rails-html-sanitizer は nokogiri 必�
   入っていないので checkout が要る。まず `test/xml/test_document.rb`、
   `test_node.rb`、`test_node_set.rb`、`test_xpath.rb`、`html4/test_document.rb`
   から。
-- `tests/ruby_bench_outputs.rs` と同じ形の CRuby 出力比較テスト（同じ
+- `gem_tests/tests/gems/ruby_bench_outputs.rs` と同じ形の CRuby 出力比較テスト（同じ
   HTML / XML を両方でパースして `to_xml` / `xpath` の結果を突き合わせる）。
-  同じ libxml2 なので byte 単位で一致する（`tests/nokogiri.rs`）。
+  同じ libxml2 なので byte 単位で一致する（`gem_tests/tests/gems/nokogiri.rs`）。
 
 ## 5. ネイティブオブジェクトと C API 層
 
@@ -232,7 +232,7 @@ libxml2 のポインタを包むオブジェクトはネイティブオブジェ
 `Ctx` 越しに書かれている、`doc/native_extension_loading.md`）、
 `monoruby/gem/nokogiri/`（gem 1.19.7 の Ruby 半分をそのまま +
 `nokogiri/nokogiri.rb` のスタブ、拡張を `require` する）。
-`tests/nokogiri.rs` が CRuby の nokogiri gem と同じスクリプトを走らせて出力を
+`gem_tests/tests/gems/nokogiri.rs` が CRuby の nokogiri gem と同じスクリプトを走らせて出力を
 突き合わせる（gem が無ければ skip、CI は入れる）。
 
 動くもの:

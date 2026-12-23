@@ -11,7 +11,7 @@ needed by Ruby semantics that aren't local-variable lookup:
 | `Foo = 1` (unqualified assignment) | enclosing class for the new constant |
 | `public` / `private` / `protected` / `module_function` | flags toggled on the innermost CREF |
 | `Module.nesting` | walk of the lexical chain |
-| `using Foo` | refinement set (CRuby only) |
+| `using Foo` | refinement set (monoruby keeps it on the iseq, `doc/refinements.md`) |
 
 This document describes how CRuby implements CREF and how monoruby's
 implementation differs. Read it together with
@@ -147,11 +147,10 @@ Each CREF carries its own `refinements` hash (lazily shared with
 parent CREFs via `CREF_FL_OMOD_SHARED`). `using Foo` populates the
 *current* CREF's hash; the lookup walks the chain.
 
-monoruby does not implement refinements; the `Cref` struct has no
-`refinements` field. See `doc/refinements.md` for what the missing field
-is the smallest part of — the per-frame CREF this document describes is a
-prerequisite, and every method-resolution cache in the tree is keyed
-without a cref.
+monoruby implements refinements without a `refinements` field on `Cref`:
+the activated set is an interned id in a cell of the body's own iseq
+(`ISeqInfo::refinements`), seeded from the enclosing scope and updated by
+`using`. See `doc/refinements.md` §6.3 and §7.
 
 ---
 
@@ -159,7 +158,7 @@ without a cref.
 
 ### Layout
 
-`Cref` lives in `monoruby/src/executor.rs:2222`:
+`Cref` lives in `monoruby/src/executor.rs`:
 
 ```rust
 struct Cref {
@@ -182,7 +181,7 @@ enum DefinitionContext {
 | `module_function` | `scope_visi.module_func` |
 | `visibility` | `scope_visi.method_visi` |
 | `is_lexical` | **inverse** of `CREF_FL_PUSHED_BY_EVAL` (true when the entry IS a lexical scope) |
-| (no field) | `refinements` — refinements aren't implemented |
+| (no field) | `refinements` — kept on the iseq instead (`ISeqInfo::refinements`) |
 | (no field) | `flags / OMOD_SHARED` |
 
 ### Storage
@@ -209,13 +208,14 @@ it's a single VM-wide stack maintained by the executor.
 |---|---|---|
 | Toplevel script start | `Default` for `Executor` initializes `lexical_class = vec![vec![]]` | empty inner vec — `context_class_id()` falls back to `OBJECT_CLASS` |
 | `require` / `load` | `enter_class_context` | new empty inner Vec |
-| `Kernel#load(path, true)` | `enter_class_context` then `push_class_context(wrap)` | inner Vec is `[wrap-cref(lexical=true)]` |
+| `Kernel#load(path, true)` | `enter_class_context` then `push_wrap_class_context(wrap)` | inner Vec is `[wrap-cref(lexical=true)]`, with *private* default visibility |
 | `class Foo … end` / `module Foo … end` keyword (`define_class` success) | `push_class_context(class_id)` | `Cref::new(Foo, false, Public)` with `is_lexical=true` |
-| `class << obj … end` (singleton class def, `codegen/runtime.rs:850`) | `push_class_context(singleton_class_id)` | same — `is_lexical=true` |
+| `class << obj … end` (singleton class def, `runtime::define_singleton_class`) | `push_class_context(singleton_class_id)` | same — `is_lexical=true` |
 | `Module#class_eval { … }`, `module_eval { … }`, `class_exec`, `module_exec` | `push_runtime_class_context(module.id())` | `Cref::new_runtime(module, Public)` with `is_lexical=false`, `module_function=false` |
 | `Module#class_eval(string)`, `module_eval(string)` | `push_runtime_class_context` (note: differs from CRuby — see below) | same as block form |
 | `BasicObject#instance_eval { … }`, `instance_exec` | `push_instance_eval_context(self_val)` | `Cref::new_instance_eval(self_val, Public)` — `Receiver` mode, `is_lexical=false` |
 | `Kernel#eval(string)` no-binding | `push_eval_cref` (duplicates current top) | a copy of the current innermost Cref; toggles inside the eval don't leak |
+| `Kernel#eval(string, binding)`, `Binding#eval` | `with_binding_cref` | a new inner Vec holding the cref the Binding captured (`current_cref`), so a `def` or a toggle acts on the Binding's scope |
 
 ### Visibility / module_function
 
@@ -240,11 +240,13 @@ Two queries take the cref:
    `vm_get_cbase(ep) → CREF_CLASS_FOR_DEFINITION`.
 
 2. **`lexical_context_class_id(globals)`**: the *innermost lexical*
-   class. Walks only the current require-frame top-down, returning the
-   first `is_lexical=true` entry. If none, falls back to the iseq's
-   captured `lexical_context.last()` (or `OBJECT_CLASS`). Used for
-   `module Foo; end` / `class Foo; end` parent and for
-   `Module.nesting`. Equivalent to CRuby's
+   class. Walks only the current require-frame top-down and stops at the
+   first `is_lexical=false` entry: what is beneath it belongs to the
+   caller. With no lexical entry above that point it falls back to the
+   iseq's captured `lexical_context.last()` (or `OBJECT_CLASS`). Used for
+   the parent of `module Foo; end` / `class Foo; end`. (`Module.nesting`
+   does not use it: `current_class_nesting` reads the iseq's
+   `lexical_context`.) Equivalent to CRuby's
    "`while CREF_PUSHED_BY_EVAL: next`" walk in `vm_get_ev_const`.
 
 The split exists so `class_exec` / `module_eval` / `instance_exec`
@@ -262,7 +264,7 @@ end
 ### iseq-captured lexical context
 
 Each `ISeqInfo` also stores `lexical_context: Vec<ClassId>` —
-populated by `enter_classdef` (`codegen/runtime.rs:43`) when entering
+populated by `enter_classdef` (`codegen/runtime.rs`) when entering
 a `class`/`module` keyword body. This is the *static* / parse-time
 analog of CRuby attaching the cref to the iseq's environment.
 
@@ -286,7 +288,7 @@ Cref onto the same require-frame. Mutations from the eval'd source
 
 ### GC
 
-`Executor`'s `mark` impl (`executor.rs:155`) walks all frames and
+`Executor`'s `mark` impl (`executor.rs`) walks all frames and
 marks `DefinitionContext::Receiver(v)` entries — `instance_eval`'s
 receiver only lives on the cref stack while the eval body runs, and
 `receiver.class()` may be a singleton class held alive only through
@@ -309,29 +311,13 @@ need explicit marking here.
 | Constant chain | walks `cref.next`, skipping `PUSHED_BY_EVAL` | `lexical_context_class_id` walks current frame skipping `!is_lexical`, falls back to iseq's static `lexical_context` |
 | Toggle reset (`public` clears `module_function`) | `vm_cref_set_visibility(visi, FALSE)` | `set_context_visibility(visi)` + `clear_module_function()` |
 | Eval cref dup | `vm_cref_dup` (deep, dup refinements) | `push_eval_cref` (shallow Copy of innermost Cref) |
-| Refinements | first-class field on `rb_cref_t` | not implemented |
-| `Kernel#load(path, true)` wrap | extra cref above toplevel | extra `push_class_context(wrap)` after `enter_class_context` |
+| Refinements | first-class field on `rb_cref_t` | interned set id on the iseq (`ISeqInfo::refinements`) |
+| `Kernel#load(path, true)` wrap | extra cref above toplevel | extra `push_wrap_class_context(wrap)` after `enter_class_context` |
 | Require boundary | implicit (each script gets its own toplevel CREF chain) | explicit outer Vec (`enter_class_context`/`exit_class_context`) |
 
 ---
 
 ## Known gaps in monoruby's CREF
-
-- **Refinements.** No tracking; `using Foo` is a no-op stub.
-  ~83 `core/module` ruby/spec failures are attributable to this.
-
-- **Per-PC cref propagation for `Module.nesting` inside methods.**
-  `current_class_nesting` walks the runtime stack, which is accurate
-  inside class/module *bodies* but not inside *method* bodies — CRuby
-  uses the method's iseq-captured cref chain. monoruby's iseq does
-  store `lexical_context: Vec<ClassId>`, but `Module.nesting` doesn't
-  consult it yet.
-
-- **`module_function` / `private` toggles inside `Kernel#eval` with a
-  `Binding`.** PR #444's `push_eval_cref` only fires for the
-  no-binding form; the binding form uses the binding's own cref.
-  CRuby has the same shape but its binding-cref is never reused
-  across calls — monoruby may need a sweep here too.
 
 - **`pushed_by_eval` propagation through `define_method` proc body.**
   When a `proc` is wrapped into a method via `define_method`, the

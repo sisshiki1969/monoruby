@@ -129,14 +129,16 @@ gc:
     write_back        ; 生きたレジスタを退避(§6)
     call exec_gc      ; = executor::execute_gc()
     testq rax, rax
+    jeq  error        ; None(=例外/シグナル/割り込み)なら伝播
+    cmpq rax, POLL_DEOPT   ; JIT tier だけ(VM tier は無条件に exit へ)
     jne  exit         ; Some(nil)(=正常)なら復帰
-    jmp  error        ; None(=例外/シグナル/割り込み)なら伝播
+    jmp  deopt        ; このフレームの前提が崩れた。インタプリタへ
 ```
 
 - **fall-through が最頻ケース**(全レーン未武装)で、収集本体は `select_page(1)` の別ページに
   置いてホットパスの I-cache を汚さない。
 - `exec_gc` は `execute_gc` を呼ぶスタブ。戻り値 `Some` を `rax != 0`、`None` を `rax == 0` として
-  分岐する。
+  分岐する。JIT tier はさらに `POLL_DEOPT` かどうかを見る(§7)。
 
 ### 5.2 VM tier(aarch64)
 
@@ -192,16 +194,24 @@ poll でフラグが立っていたら、収集本体に入る**前**に、レ�
    取り、最小番号のシグナルを `Signal.trap` ハンドラ呼び出し / 既定例外(SIGINT ⇒
    `Interrupt` 等)に変換。エラーを立てて `None` を返しうる。配送が main にゲートされ
    drain できない poll では SIGNAL レーンを残し(main の wakeup 維持)、GC も次の poll へ
-   延期する(`doc/signal.md` §4.1)。
+   延期する(`doc/signal.md` §4.1)。このとき GVL をすぐ main に渡すため、この poll は
+   プリエンプションも行う。
 4. **GC(GC レーンが立っているときだけ)** — `parent_fiber` を辿ってルート Executor へ行き、
    `ALLOC.borrow_mut().gc(&Root { globals, executor })`。
-5. **`preempt::stress_renudge()`** — stress モードでは切替の**前に**レーンを再武装し、
+5. **ファイナライザ** — 収集で死んだと分かったオブジェクトのファイナライザを、収集の外で
+   実行する(`run_pending_finalizers`、`doc/gc.md` §6.6)。
+6. **`preempt::stress_renudge()`** — stress モードでは切替の**前に**レーンを再武装し、
    切替先スレッドも poll するようにする。
-6. **プリエンプション** — `preempt && scheduler::preempt_ok()` のとき `scheduler::pass`。
+7. **プリエンプション** — `preempt && scheduler::preempt_ok()` のとき `scheduler::pass`。
    `Err`(このスレッドへ配送された kill/raise)は `set_error` + `None` で浮上させる。
 
-戻り値の意味は poll コード(§5.1)と対になる: `Some(nil)` = 正常復帰、`None` = 例外 /
-シグナル / 割り込みを伝播せよ。
+8. **`POLL_DEOPT`** — 1〜7 の間に、poll したフレームの iseq が基本演算の再定義で evict
+   されたか、ivar の型の前提が崩れていれば `Some(1)` を返す。poll 中のフレーム自身は
+   chain deopt では書き換えられないので、poll 地点から deopt する(`doc/chain_deopt.md`
+   §10.1)。
+
+戻り値の意味は poll コード(§5.1)と対になる: `Some(nil)` = 正常復帰、`Some(POLL_DEOPT)` =
+復帰せずインタプリタへ、`None` = 例外 / シグナル / 割り込みを伝播せよ。
 
 ---
 
@@ -215,7 +225,7 @@ poll でフラグが立っていたら、収集本体に入る**前**に、レ�
   (汎用 `invoke_block` の caller-side poll が `File.open {}` を壊した実績がある — レシーバが
   ブロック復帰後に Rust ローカルにしか無かった)。
 - callee entry poll は、これら Rust invoker から呼ばれた Ruby フレームでも一様に発火する。
-  結果として `Kernel#loop` / `Array#each` などの Rust 側イテレーションビルトインも、ブロック
+  結果として `Range#each` などの Rust 側イテレーションビルトインも、ブロック
   本体が poll-free でも**1 反復ごとに**プリエンプト・シグナル応答可能になる
   (ビルトインごとの監査は不要)。
 

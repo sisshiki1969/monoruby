@@ -23,7 +23,11 @@ Array は Ruby プログラムの「ただの並び」であると同時に、`e
 ```rust
 pub const ARRAY_INLINE_CAPA: usize = 5;
 #[repr(transparent)]
-pub struct ArrayInner(SmallVec<[Value; ARRAY_INLINE_CAPA]>);
+pub struct ArrayInner(ArrayContent);
+union ArrayContent {
+    owned: ManuallyDrop<ArrayBuf>,  // SmallVec<[Value; ARRAY_INLINE_CAPA]>
+    shared: SharedArray,            // 共有ビュー（§1.4）
+}
 ```
 
 で、**5 要素までは 48 バイトの中に直接置かれ、それを超えるとヒープに
@@ -155,8 +159,8 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 - `get_array_index(i64) -> Option<usize>`: 負なら折り返し、それでも負なら
   `None`。
 - `get_elem1`: Range 添字（beginless / endless / exclusive、負の折り返し、
-  `len == start → []` と `len < start → nil` の区別）とスカラ。**Range 形は
-  常に新しい配列を確保する**（共有しない、§6）。
+  `len == start → []` と `len < start → nil` の区別）とスカラ。Range 形の
+  結果は `slice_value` が作る（16 要素以上なら共有ビュー、短ければコピー。§1.4）。
 - `get_elem2`: `ary[start, len]` 形。
 - `set_index`: 末尾より先の正の添字は nil で埋めて伸ばす、範囲外の負は
   `IndexError`。
@@ -184,7 +188,10 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 |---|---|---|
 | `size` / `length` | `array_size` | 型付き LIR `ArrayLenFixnum`（アーキ固有クロージャ無し） |
 | `clone` / `dup` | `array_clone` / `array_dup_inline` | `array_clone_extern` / `array_dup_extern` への直接 call。どちらも、レシーバのクラスのコピーフック（`initialize_copy` / `initialize_dup` / `initialize_clone`）が既定のもの（`Store::uses_default_copy_hooks`。`Array#initialize_copy` 自身は既定に数える）のときだけ発火し、その解決結果をコンパイル単位の依存として記録する（`JitContext::assume_default_copy_hooks`）。`clone` はさらに `freeze:` 付きの呼び出しと特異クラスを持つレシーバでは発火しない。発火しない場合はネイティブ側が `Kernel#clone` / `#dup`（`kernel::clone_generic` / `dup_generic`）に渡し、フックが呼ばれる |
+| `empty?` | `array_empty` | `ArrayLenFixnum` と 0 の比較 |
 | `<<` | `array_shl` | `guard_frozen` + `emit_array_shl` |
+| `push` / `append` | `array_push` | 引数 1 個のときだけ。`<<` と同じ |
+| `concat` | `array_concat` | 引数 1 個が Array と証明できるときだけ。`guard_frozen` + `ary_concat1` への直接 call（rest 引数の Array を作らない） |
 | `[]` / `slice` | `array_index` | `AsmInst::ArrayIndex` |
 | `[]=` | `array_index_assign` / `array_slice_assign` | `AsmInst::ArrayIndexAssign` / `emit_array_slice_assign` |
 | `rotate!` | `array_rotate_` | `guard_frozen` + `ary_rotate_` への call |
@@ -192,7 +199,7 @@ frozen 検査（`FrozenError`）の後 `Array::set_index` を呼び、メソッ�
 | `__aref`（private） | `array_aref` | `AsmInst::ArrayIndex`。添字が証明されていなければ Fixnum ガード（外れたら deopt） |
 
 生成器は `compile_method_call` から、class-version ガードとレシーバクラス
-ガードを**出した後に**呼ばれる。`proven: Option<ClassId>`（クラス集合ガードや
+ガードを**出した後に**呼ばれる。`proven: Option<CachedClass>`（クラス集合ガードや
 dispatch アームの陰では `None`）と `arg_class` を受け取り、`false` を返せば
 状態と IR が巻き戻される（trial inlining、[`../inline.md`](../inline.md)）。
 
@@ -237,25 +244,28 @@ C 呼び出しに残ってしまうからである。両腕とも `dst` に素�
 
 `codegen/arch/x86_64/compile/index.rs`。
 
-- **`array_index`**（非負添字の読み）: `movq rax,[rdi+ARY_CAPA]; cmpq rax,5;
-  jgt heap`。inline 腕は `capa`（= 長さ）と添字を比べ、`jle out_range` の後
-  `movq rax,[rdi + rsi*8 + INLINE]`。heap 腕は `HEAP_LEN` で境界検査してから
-  `HEAP_PTR` 経由。`out_range` は **`NIL_VALUE` を返す**（範囲外の `[]` は
-  Ruby でも nil なので deopt しない）。cold ブロックはページ 1 に置く。
-- **`array_index_assign`**: 同じ常駐分岐だが、write barrier は `rdi` を
-  ヒープバッファに付け替える**前**に出す。範囲外の添字はインラインで
-  raise せず `generic` → `set_array_integer_index`（正なら伸長、負すぎれば
-  `IndexError`）へ落ち、エラーは `handle_error` に戻る。
-- **`gen_array_index` / `gen_array_index_assign`**（`ArrayIndexKind` の駆動）:
-  `U16` なら添字は `movl` の即値。`Fixnum` なら `sarq rsi,1` で untag し
-  `js negative`。negative 腕（ページ 1）は `get_array_length` を呼んで
-  `addq rsi,rax; jns checked` — **一度折り返して検査済み経路に再入する**。
-  まだ負なら generic / out_range。
-- **`get_array_length`** は分岐無し: `cmpq rax,5; cmovgtq rax,[rdi+HEAP_LEN]`。
+- **`gen_array_index`**（読み）: inline とヒープの場合分けに**分岐を使わない**。
+  `cmpq capa,5` のフラグで、長さ（`capa` か `HEAP_LEN`）と要素の先頭
+  （セル内か `HEAP_PTR`）の両方を `cmov` で選ぶ。元になる値はどちらも RValue
+  自身のフィールドなので、常に読んでよい。
+- **添字は untag しない。** tagged の添字 `t = 2i + 1` を `2 * len` と符号なしで
+  比べると、`0 <= i < len` と、負の `i`（巨大な符号なし値）の除外が 1 回の比較で
+  済む。要素は `base + 4t - 4`。外れたらページ 1 で `t + 2 * len` を計算し、
+  桁上がりすれば `-len <= i < 0` なので、折り返した添字でそのまま読む。
+  しなければ範囲外で **`NIL_VALUE` を返す**（範囲外の `[]` は Ruby でも nil
+  なので deopt しない）。
+- **`ArrayIndexKind`**: `U16` は即値の添字、`NonNegFixnum` は抽象状態の範囲
+  （[`../jit_int_range.md`](../jit_int_range.md)）が非負と証明した添字で
+  折り返しのコードを省く。`Fixnum` はそれ以外。
+- **`gen_array_index_assign`**（書き）: 先に frozen と共有ビューの `tag` を検査し、
+  どちらかなら `generic` へ。添字の扱いは読みと同じで、`rdi` は write barrier の
+  ために Array のまま残す。範囲外の添字も `generic` →
+  `set_array_integer_index`（正なら伸長、負すぎれば `IndexError`）へ落ち、
+  エラーは `handle_error` に戻る。
 
 抽象状態側（`jitgen/state/index.rs`）: 添字がコンパイル時の `u16` リテラル
 なら `ArrayIndexKind::U16`、そうでなければ `load_fixnum`（Fixnum ガードを
-出す）して `Fixnum`。`load_array_ty` は抽象状態がまだ配列型を証明していない
+出す）して `NonNegFixnum` か `Fixnum`。`load_array_ty` は抽象状態がまだ配列型を証明していない
 ときだけ `GuardArrayTy` を出す（`ClassInfo::is_array_ty_instance` なので
 サブクラスも通る — これが §3.2 でクラスガードを残す理由）。
 
@@ -569,7 +579,7 @@ nil で埋めない）。
 
 | 項目 | CRuby | monoruby |
 |---|---|---|
-| 埋め込み／共有 | `RARRAY_EMBED`（埋め込み）と `ary_make_shared` による共有配列 + copy-on-write の 2 段 | **共有配列は無い**。`SmallVec<[Value; 5]>` の 1 機構: 5 要素まで 48 バイトのペイロードに直置き、超えたらヒープ。`get_elem1` / `get_elem2` の Range 形は毎回新しい配列を確保する。String には隠れ frozen root による共有部分文字列があるので（[string.md](string.md)）、Array に無いのは意図的な選択 |
+| 埋め込み／共有 | `RARRAY_EMBED`（埋め込み）と `ary_make_shared` による共有配列 + copy-on-write の 2 段 | 5 要素まで 48 バイトのペイロードに直置き、超えたらヒープ（`SmallVec<[Value; 5]>`）。16 要素以上のスライスは、String と同じく隠れた frozen root への共有ビュー + copy-on-write（§1.4）。短いスライスと inline の親からのスライスはコピー |
 | 基本演算の追跡 | `BOP_SIZE` / `BOP_LENGTH` / `BOP_AREF` / `BOP_ASET` … | `Array#[]` / `Array#[]=` / `Hash#[]` のみ。`size` は class-version ガードで守る。`Hash#[]=` は意図的に外す |
 | 組み込みの実装言語 | C（`Integer#<` を再定義しても `Array#map` は無傷） | `each` / `map` / `initialize` などが Ruby。`Integer#<` の再定義は組み込みの内部に及ぶ（意図したトレードオフ、§4）。レシーバの長さと要素は private な `__size` / `__aref` / `__aset` で読むので、サブクラスの `size` / `[]` / `[]=` は及ばない |
 | `Array.new` と `allocate` | ユーザー定義の `self.allocate` を迂回 | 同じ。private な `__builtin_allocate__` 経由で実現 |
@@ -590,7 +600,7 @@ nil で埋めない）。
 |---|---|
 | `codegen/arch/x86_64/compile/index.rs` のテスト | 添字境界（±100000、伸長、`a[-3]=` のエラー） |
 | `codegen/jitgen/compile/index.rs` のテスト | `index_redefinition_evicts` / `index_polymorphic_array_and_method` / `index_array_subclass_override` / `index_private_receiver` / `index_hash_assign_redefinition` |
-| `builtins/array.rs` の `array_literal_minmax_fusion` | `[a, b].min` 融合 |
+| `builtins/array/tests.rs` の `array_literal_minmax_fusion` | `[a, b].min` 融合 |
 | [`../bop_redefinition.md`](../bop_redefinition.md) | 演算子の再定義の検知と無効化、Ruby で書いたビルトインと再定義 |
 | [`../lir.md`](../lir.md) | `GuardArrayTy` / `GuardFrozen` / `ArrayLenFixnum` の LIR |
 | [`../arg_forwarding_jit.md`](../arg_forwarding_jit.md) | rest Array の遅延実体化（D1） |

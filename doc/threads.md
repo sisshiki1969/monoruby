@@ -415,7 +415,7 @@ poll ワードは **GC・シグナルと同じ 1 つの `u32`** で、8bit×4 �
   (`invoke_method` / `invoke_block`)は caller 側にルート化されていないヒープ Value を
   ローカルに握るので、caller 側で poll してはならない(汎用 `invoke_block` の caller-side
   poll が `File.open {}` を壊した実績あり)。この callee-entry poll のおかげで、
-  Rust 側のイテレーションビルトイン(`Kernel#loop` / `Array#each` 等)もブロック本体が
+  Rust 側のイテレーションビルトイン(`Range#each` 等)もブロック本体が
   poll-free でも 1 反復ごとにプリエンプト・シグナル応答可能になる(ビルトインごとの
   監査は不要)。
 - **ループバックエッジ**(`vm_loop_start`):同じく poll。
@@ -431,10 +431,12 @@ poll ワードは **GC・シグナルと同じ 1 つの `u32`** で、8bit×4 �
 3. 保留シグナルを drain(エラーを立てて `None` を返しうる)。
 4. GC レーンが立っているときだけ実際に GC(純プリエンプト tick は GC レーンに触れないので
    スキップ = 偽の full GC を起こさない)。
-5. `stress_renudge()` — stress モードでは切替の**前に**レーンを再武装し、切替先スレッドも
+5. 収集で死んだオブジェクトのファイナライザを実行(`run_pending_finalizers`)。
+6. `stress_renudge()` — stress モードでは切替の**前に**レーンを再武装し、切替先スレッドも
    poll するようにする。
-6. `if preempt && scheduler::preempt_ok() { scheduler::pass(vm, globals)? }`。
+7. `if preempt && scheduler::preempt_ok() { scheduler::pass(vm, globals)? }`。
    `pass` の `Err`(kill/raise がこのスレッドに配送された)は `set_error` + `None` で浮上。
+8. 1〜7 の間に poll したフレームの前提が崩れていれば `POLL_DEOPT` を返す(§12.9)。
 
 `preempt_ok()` = `main.is_some() && has_other_live_threads()`。
 
@@ -527,7 +529,7 @@ park 中の main への trap ハンドラ配送(§12.8)。)
 
 ## 11. テスト
 
-- `builtins/thread.rs` の `#[cfg(test)]`: CRuby 4.0.2 との差分テスト
+- `builtins/thread.rs` の `#[cfg(test)]`: CRuby との差分テスト
   (インターリーブ順序、status ポーリング、kill/raise 意味論、同期プリミティブ、
   thread+IO の各パターン、IO.select エッジ、fiber-local / thread-variable、
   `native_offload_flock_and_fifo`(flock / FIFO open が呼び出したスレッドだけを
