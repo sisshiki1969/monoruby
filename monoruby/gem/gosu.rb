@@ -1127,7 +1127,7 @@ module Gosu
       # texture from it, and free the wrapper — the texture holds its own
       # copy of the pixels.
       surface = SDL2.create_rgb_surface_with_format_from(
-        addr, w, h, 32, w * 4, SDL2::PIXELFORMAT_ABGR8888)
+        FFI::Pointer.new(addr), w, h, 32, w * 4, SDL2::PIXELFORMAT_ABGR8888)
       return false if surface.null?
       begin
         @_texture = SDL2.create_texture_from_surface(ren, surface)
