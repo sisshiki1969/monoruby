@@ -3019,30 +3019,13 @@ fn array_join(
             visited.remove(&inner_ary.id());
             continue;
         }
-        if let Some(fid) = globals.check_method(v, IdentId::TO_S) {
-            let ret = vm.invoke_func_inner(globals, fid, v, &[], None, None)?;
-            if let Some(inner) = ret.is_rstring_inner() {
-                append_string(out, state, inner, &globals.store)?;
-                continue;
-            }
-            // `to_s` returned a non-String: fall back to the
-            // default-format representation (CRuby behaviour for
-            // `Object#to_s` returning something weird).
-            let inner = RStringInner::from_str_scanned(&v.to_s(&globals.store));
-            append_string(out, state, &inner, &globals.store)?;
-            continue;
-        }
-        // No `to_str` / `to_ary` / `to_s` defined → CRuby raises
-        // NoMethodError. (Ordinary objects always inherit
-        // `Object#to_s`, so this only fires when the class has
-        // explicitly `undef`ed it — the spec's "raises a
-        // NoMethodError if an element does not respond to ..."
-        // test exercises exactly that.)
-        return Err(MonorubyErr::method_not_found(
-            &globals.store,
-            IdentId::TO_S,
-            v,
-        ));
+        // Neither a String nor an Array: `rb_obj_as_string`, which calls
+        // `to_s` as `rb_funcall` does. A `method_missing` that answers it
+        // counts, an answer that is not a String is replaced by the
+        // default `#<Class:0x…>` rendering, and with no `to_s` at all (a
+        // class that `undef`ed it) the NoMethodError is the call's own.
+        let s = vm.obj_as_string(globals, v)?;
+        append_string(out, state, s.as_rstring_inner(), &globals.store)?;
     }
     Ok(())
 }
