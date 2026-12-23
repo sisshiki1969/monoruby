@@ -1104,8 +1104,7 @@ fn integer_pow_float_rhs(
         // else: fall through to runtime call
     }
 
-    let lhs_fpr = state.load_fpr_fixnum(ir, recv);
-    let rhs_fpr = state.load_fpr(ir, args);
+    let (lhs_fpr, rhs_fpr) = state.load_fpr_fixnum_and_float(ir, recv, args);
     let using_fpr = state.get_using_fpr(ir);
     ir.inline(move |r#gen, _, _, base| r#gen.gen_int_pow_if(lhs_fpr, rhs_fpr, using_fpr, base));
     state.def_reg2acc(ir, GP::Rax, dst);
