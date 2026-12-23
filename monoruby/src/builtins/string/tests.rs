@@ -8836,3 +8836,61 @@ fn inspect_prints_the_characters_of_the_print_class() {
         "##,
     );
 }
+
+#[test]
+fn sub_gsub_replacement_whose_to_s_answers_no_string() {
+    // #2730: `rb_obj_as_string` renders the object itself, not what its
+    // `to_s` answered.
+    run_test(
+        r##"
+        o = Object.new
+        def o.to_s = 1
+        res = [
+          "a-b".gsub("-") { o }, "a-b".sub("-") { o }, "a-b".gsub("-", "-" => o),
+          "a-b".gsub(/-/) { o }, "a-b".sub(/-/, "-" => o),
+        ].map { |s| s.sub(/0x\h+/, "XX") }
+        res << "a-b".gsub("-") { nil } << "a-b".gsub("-", "-" => nil)
+        res << "a-b".gsub("-") { :sym } << "a-b".gsub("-", "-" => 12)
+        res
+        "##,
+    );
+}
+
+#[test]
+fn rindex_with_a_pattern_of_another_encoding() {
+    // #2830: an ASCII-only or empty receiver is compatible with any
+    // ASCII-compatible pattern, which is then simply not found.
+    run_test_once(
+        r##"
+        euc = "あ".encode("EUC-JP")
+        res = [
+          "abc".rindex(euc), "".rindex(euc), "abc".rindex("\xE9".b), "".rindex(euc, 0),
+          "abc".rindex(euc, 1), "abc".index(euc), "abc".rindex("a".encode("EUC-JP")),
+          "abc".rindex("\xE9"), "".rindex("".encode("EUC-JP")), "abc".b.rindex("あ"),
+        ]
+        res << ("あ".rindex(euc) rescue $!.class)
+        res
+        "##,
+    );
+}
+
+#[test]
+fn split_of_an_empty_receiver_by_a_wide_separator() {
+    // #2831: nothing to split, whatever the separator's encoding.
+    run_test_once(
+        r##"
+        res = []
+        %w[UTF-16LE UTF-16BE UTF-32LE UTF-32BE].each do |enc|
+          sep = "a".encode(enc)
+          res << "".split(sep) << "".split(sep, 2) << "".split(sep, -1) << "".b.split(sep)
+          acc = []
+          res << "".split(sep) { |x| acc << x } << acc
+          res << ("abc".split(sep) rescue $!.class)
+        end
+        # A separator broken in its own encoding is still refused.
+        res << ("".split("\xff".dup.force_encoding("UTF-16LE")) rescue $!.message)
+        res << "".split("あ".encode("EUC-JP"))
+        res
+        "##,
+    );
+}

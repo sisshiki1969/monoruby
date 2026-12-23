@@ -4474,11 +4474,11 @@ impl RegexpInner {
     }
 }
 
-/// Coerce the result of a `String#sub`/`#gsub` block to an
-/// `RStringInner`, calling user-defined `to_s` so a mock returning
-/// a non-String from `to_s` is exercised. Falls back to monoruby's
-/// intrinsic `to_s` rendering when the object's `to_s` doesn't
-/// return a String. Returns the `RStringInner` directly so callers
+/// Coerce the result of a `String#sub`/`#gsub` block (or the value a
+/// Hash replacement answered) to an `RStringInner`, as CRuby's
+/// `rb_obj_as_string` does: the object's `to_s`, and the default
+/// `#<Class:0x…>` rendering of the object when that answers something
+/// else than a String. Returns the `RStringInner` directly so callers
 /// don't have to round-trip through `String` and re-classify.
 ///
 /// A String (the result itself, or what its `to_s` answered) is taken
@@ -4502,17 +4502,11 @@ fn block_result_to_inner(
             inner.clone()
         }
     };
-    if let Some(inner) = v.is_rstring_inner() {
-        return Ok(as_replacement(inner));
-    }
-    let coerced = vm.invoke_method_inner(globals, IdentId::TO_S, v, &[], None, None)?;
-    if let Some(inner) = coerced.is_rstring_inner() {
-        Ok(as_replacement(inner))
-    } else {
-        // Intrinsic fallback produces `String`; pre-classify it
-        // so the splice that follows lands on a fast path.
-        Ok(RStringInner::from_string_scanned(coerced.to_s(&globals.store)))
-    }
+    // A `to_s` that answers something else than a String is replaced by
+    // the default rendering of the value, not by a rendering of what it
+    // answered (#2730).
+    let s = vm.obj_as_string(globals, v)?;
+    Ok(as_replacement(s.as_rstring_inner()))
 }
 
 /// The buffer `rb_reg_regsub` builds a replacement template's expansion
@@ -4625,15 +4619,9 @@ fn lookup_hash_replacement(
     };
     if v.is_nil() {
         Ok(RStringInner::from_str_scanned(""))
-    } else if v.is_rstring_inner().is_some() || v.is_str().is_some() {
-        Ok(block_result_to_inner(vm, globals, v, mapped)?)
     } else {
-        // CRuby coerces non-String hash values via `Object#to_s`.
-        let coerced = vm.invoke_method_inner(globals, IdentId::TO_S, v, &[], None, None)?;
-        match coerced.is_rstring_inner() {
-            Some(_) => Ok(block_result_to_inner(vm, globals, coerced, mapped)?),
-            None => Ok(RStringInner::from_string_scanned(coerced.to_s(&globals.store))),
-        }
+        // CRuby coerces a non-String hash value with `rb_obj_as_string`.
+        block_result_to_inner(vm, globals, v, mapped)
     }
 }
 
