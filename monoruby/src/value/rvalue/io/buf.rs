@@ -26,6 +26,8 @@ use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 
+use super::writeconv::WriteConv;
+
 /// Capacity of both the read and the write buffer. Matches CRuby's
 /// `IO_WBUF_CAPA_MIN`.
 pub(crate) const IO_BUF_CAPA: usize = 8192;
@@ -285,6 +287,8 @@ pub(crate) struct WriteBuf {
     /// as it does for `sync` (`FMODE_SYNC | FMODE_TTY` in `io_binwrite`),
     /// so a prompt without a trailing newline still appears.
     tty: bool,
+    /// The write converter, once a write has gone through it.
+    conv: Option<Box<WriteConv>>,
 }
 
 impl std::fmt::Debug for WriteBuf {
@@ -303,7 +307,32 @@ impl WriteBuf {
             buf: Vec::new(),
             sync,
             tty,
+            conv: None,
         }
+    }
+
+    /// The state of the write converter; a fresh one before the first
+    /// converted write.
+    pub(crate) fn conversion(&self) -> WriteConv {
+        self.conv.as_deref().cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn set_conversion(&mut self, conv: WriteConv) {
+        self.conv = Some(Box::new(conv));
+    }
+
+    /// CRuby's `finish_writeconv`: the converter goes, and what it owes
+    /// is buffered behind the text written so far.
+    pub(crate) fn end_conversion(&mut self) {
+        if let Some(conv) = self.conv.take() {
+            self.buf.extend_from_slice(&conv.end);
+        }
+    }
+
+    /// Drop what is buffered (a close that could not write it).
+    pub(crate) fn discard(&mut self) {
+        self.buf.clear();
+        self.conv = None;
     }
 
     pub(crate) fn sync(&self) -> bool {
@@ -477,6 +506,10 @@ impl<T> IoWriter<T> {
 
     pub(crate) fn get_mut(&mut self) -> &mut T {
         &mut self.inner
+    }
+
+    pub(crate) fn write_buf(&mut self) -> &mut WriteBuf {
+        &mut self.buf
     }
 }
 
