@@ -1144,45 +1144,27 @@ fn encoding_const_name(enc: crate::value::Encoding) -> &'static str {
     enc_name_to_const(enc.name()).unwrap_or("UTF_8")
 }
 
-/// Implement the `xml:` keyword of `String#encode` directly here
-/// (was previously a Ruby-level shadow in `monoruby/builtins/
-/// string.rb`).
+/// The `xml:` option of `String#encode`, checked as CRuby checks it
+/// when the converter is opened: `:text` or `:attr` (anything else is
+/// an ArgumentError), a replacement the destination can hold, and a
+/// pair of encodings there is a converter for. `None` for no option
+/// or `xml: nil`.
 ///
-/// - `xml: :attr` — escape `&`, `<`, `>`, `"` and wrap the result in
-///   `"`s for use as an HTML attribute value.
-/// - `xml: :text` — escape `&`, `<`, `>`.
-/// - any other value — `ArgumentError`.
-///
-/// Returns `Some(Value)` when the `xml:` key is present (the caller
-/// should short-circuit). Returns `None` when no `xml:` option was
-/// supplied — the regular transcoding path runs.
-fn handle_xml_option(
-    globals: &mut Globals,
-    bytes: &[u8],
-    src_enc: crate::value::Encoding,
-    opts_val: Option<Value>,
+/// The option itself is a decorator on the ordinary conversion and
+/// runs in [`transcode_with_fallback`].
+fn xml_mode_of(
+    globals: &Globals,
+    v: Option<Value>,
     opts: &TranscodeOpts,
+    src_enc: crate::value::Encoding,
     dst_enc: crate::value::Encoding,
-) -> Result<Option<Value>> {
-    let Some(opts_val) = opts_val else {
+) -> Result<Option<XmlMode>> {
+    let Some(v) = v.filter(|v| !v.is_nil()) else {
         return Ok(None);
     };
-    // Look up `xml:` via the Hash without going through `[]` — we
-    // don't want any Hash#default to fire here. Use the inner map's
-    // `get_no_default` if available; otherwise just iterate keys.
-    let v = match find_hash_value_for_symbol(&opts_val.try_hash_ty().unwrap(), "xml") {
-        Some(v) => v,
-        None => return Ok(None),
-    };
-    if v.is_nil() {
-        // `xml:` explicitly nil — fall through to transcoding.
-        return Ok(None);
-    }
-    let sym_attr = Value::symbol_from_str("attr");
-    let sym_text = Value::symbol_from_str("text");
-    let mode = if v == sym_attr {
+    let mode = if v == Value::symbol_from_str("attr") {
         XmlMode::Attr
-    } else if v == sym_text {
+    } else if v == Value::symbol_from_str("text") {
         XmlMode::Text
     } else {
         return Err(MonorubyErr::argumenterr(format!(
@@ -1199,163 +1181,32 @@ fn handle_xml_option(
             &globals.store,
             src_enc,
             dst_enc,
-            &opts,
+            opts,
             Some(mode),
         ));
     }
-    // In CRuby `xml:` is an output decorator on the ordinary
-    // converter, not a path of its own: `invalid:` acts in the
-    // transcoder underneath, and the decorator only ever sees what
-    // the conversion produced. So the source is read by its own
-    // conversion first, with the same `invalid:` handling every other
-    // `encode` has — the destination's replacement, or the error —
-    // and `undef:` set aside: the decorator's numeric reference is
-    // what an undefined character becomes, and a source byte with no
-    // Unicode meaning at all stays the error it is (#1615).
-    let plain = TranscodeOpts::default();
-    let mut reading = opts.clone();
-    reading.undef_replace = false;
-    // The newline decorators run once, on the escaped text below,
-    // whether or not reading the source took a conversion.
-    reading.universal_newline = false;
-    reading.crlf_newline = false;
-    reading.cr_newline = false;
-    reading.lf_newline = false;
-    if reading.invalid_replace && reading.replace.is_none() {
-        reading.replace = Some(opts.replace_str(dst_enc).to_string());
-    }
-    let decoded;
-    let s = if src_enc == dst_enc && src_enc.is_ascii_compatible() {
-        // No transcoder runs between one encoding and itself, so the
-        // bytes — a malformed one included — pass through the
-        // decorator untouched. Escaping is byte-wise here.
-        let mut out = Vec::with_capacity(bytes.len() + 2);
-        if matches!(mode, XmlMode::Attr) {
-            out.push(b'"');
-        }
-        for &b in bytes {
-            match b {
-                b'&' => out.extend_from_slice(b"&amp;"),
-                b'<' => out.extend_from_slice(b"&lt;"),
-                b'>' => out.extend_from_slice(b"&gt;"),
-                b'"' if matches!(mode, XmlMode::Attr) => out.extend_from_slice(b"&quot;"),
-                b'\'' if matches!(mode, XmlMode::Attr) => out.extend_from_slice(b"&apos;"),
-                _ => out.push(b),
-            }
-        }
-        if matches!(mode, XmlMode::Attr) {
-            out.push(b'"');
-        }
-        // A newline decorator asked for next to `xml:` runs as well:
-        // neither touches what the other writes.
-        if opts.has_newline() {
-            let newline = TranscodeOpts {
-                universal_newline: opts.universal_newline,
-                crlf_newline: opts.crlf_newline,
-                cr_newline: opts.cr_newline,
-                lf_newline: opts.lf_newline,
-                ..TranscodeOpts::default()
-            };
-            out = transcode_bytes_with_opts(&out, dst_enc, dst_enc, &newline, &globals.store)?;
-        }
-        return Ok(Some(Value::string_from_inner(
-            crate::value::RStringInner::from_encoding_scanned(&out, dst_enc),
-        )));
-    } else if src_enc == crate::value::Encoding::UTF8 {
-        match std::str::from_utf8(bytes) {
-            Ok(_) => String::from_utf8_lossy(bytes),
-            Err(_) if reading.invalid_replace => {
-                decoded =
-                    transcode_bytes_with_opts(bytes, src_enc, src_enc, &reading, &globals.store)?;
-                String::from_utf8_lossy(&decoded)
-            }
-            Err(_) => {
-                return Err(invalid_byte_sequence(
-                    &globals.store,
-                    src_enc,
-                    dst_enc,
-                    bytes,
-                ));
-            }
-        }
-    } else {
-        decoded = match transcode_bytes_with_opts(
-            bytes,
-            src_enc,
-            crate::value::Encoding::UTF8,
-            &reading,
-            &globals.store,
-        ) {
-            Ok(decoded) => decoded,
-            // What cannot be read is refused by the conversion that
-            // was asked for, and worded against it: `"\xE3" to UTF-8
-            // in conversion from ASCII-8BIT to UTF-8 to UTF-16`. The
-            // same bytes fail the same way without the decorator, so
-            // that conversion words it (#2860). A character in front
-            // that only the destination refuses is no error here (it
-            // becomes a reference), hence the check that both speak
-            // of the same bytes.
-            Err(read) => {
-                let named =
-                    transcode_bytes_with_opts(bytes, src_enc, dst_enc, &reading, &globals.store)
-                        .err()
-                        .filter(|named| {
-                            dst_enc != crate::value::Encoding::UTF8
-                                && named.message().split(' ').next()
-                                    == read.message().split(' ').next()
-                        });
-                return Err(named.unwrap_or(read));
-            }
-        };
-        String::from_utf8_lossy(&decoded)
-    };
-    let mut out = String::with_capacity(s.len() + 2);
-    if matches!(mode, XmlMode::Attr) {
-        out.push('"');
-    }
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' if matches!(mode, XmlMode::Attr) => out.push_str("&quot;"),
-            // Since 4.0 the attribute escape covers the other quote
-            // too.
-            '\'' if matches!(mode, XmlMode::Attr) => out.push_str("&apos;"),
-            // A character the destination cannot represent becomes an
-            // upper-case hexadecimal numeric character reference — the
-            // whole point of the xml decorator.
-            _ if !c.is_ascii()
-                && transcode_bytes_with_opts(
-                    c.to_string().as_bytes(),
-                    crate::value::Encoding::UTF8,
-                    dst_enc,
-                    &plain,
-                    &globals.store,
-                )
-                .is_err() =>
-            {
-                out.push_str(&format!("&#x{:X};", c as u32));
-            }
-            _ => out.push(c),
+    Ok(Some(mode))
+}
+
+/// What the `xml:` decorators make of `text`, bytes of an
+/// ASCII-compatible encoding: `&`, `<` and `>` become their entities,
+/// and so do both quotes in an attribute value (the apostrophe since
+/// CRuby 4.0). The decorators are transcoders over single bytes, so no
+/// character is looked at as a whole.
+fn xml_escape_bytes(text: &[u8], mode: XmlMode) -> Vec<u8> {
+    let attr = matches!(mode, XmlMode::Attr);
+    let mut out = Vec::with_capacity(text.len() + 8);
+    for &b in text {
+        match b {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'"' if attr => out.extend_from_slice(b"&quot;"),
+            b'\'' if attr => out.extend_from_slice(b"&apos;"),
+            _ => out.push(b),
         }
     }
-    if matches!(mode, XmlMode::Attr) {
-        out.push('"');
-    }
-    if opts.has_newline() {
-        out = opts.apply_newline(&out);
-    }
-    let encoded = transcode_bytes_with_opts(
-        out.as_bytes(),
-        crate::value::Encoding::UTF8,
-        dst_enc,
-        &plain,
-        &globals.store,
-    )?;
-    Ok(Some(Value::string_from_inner(
-        crate::value::RStringInner::from_encoding_scanned(&encoded, dst_enc),
-    )))
+    out
 }
 
 /// Look up a value by symbol-named key in a Hash, without
@@ -1507,15 +1358,15 @@ pub(super) fn encode(
         None => (TranscodeOpts::default(), None),
     };
     replace_without_encoding_argument(&mut opts, lfp.try_arg(0), src_enc, dst_enc);
-    if keys
-        .as_ref()
-        .is_some_and(|k| k.get(EconvKey::Xml).is_some())
-        && let Some(v) = handle_xml_option(globals, &src_bytes, src_enc, opts_val, &opts, dst_enc)?
-    {
-        return Ok(of_receivers_class(globals, self_val, v));
-    }
+    let xml = xml_mode_of(
+        globals,
+        keys.as_ref().and_then(|k| k.get(EconvKey::Xml)),
+        &opts,
+        src_enc,
+        dst_enc,
+    )?;
     let bytes = transcode_with_fallback(
-        vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
+        vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback, xml,
     )?;
     let encoded = Value::string_from_inner(crate::value::RStringInner::from_encoding_scanned(
         &bytes, dst_enc,
@@ -1680,20 +1531,15 @@ pub(super) fn encode_(
         None => (TranscodeOpts::default(), None),
     };
     replace_without_encoding_argument(&mut opts, lfp.try_arg(0), src_enc, dst_enc);
-    if keys
-        .as_ref()
-        .is_some_and(|k| k.get(EconvKey::Xml).is_some())
-        && let Some(v) = handle_xml_option(globals, &src_bytes, src_enc, opts_val, &opts, dst_enc)?
-    {
-        // CRuby's `encode!` just `replace`s self with the encoded
-        // form when xml is given.
-        if let Some(inner) = v.is_rstring_inner() {
-            self_val.replace_with_inner(inner.clone());
-        }
-        return Ok(self_val);
-    }
+    let xml = xml_mode_of(
+        globals,
+        keys.as_ref().and_then(|k| k.get(EconvKey::Xml)),
+        &opts,
+        src_enc,
+        dst_enc,
+    )?;
     let bytes = transcode_with_fallback(
-        vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback,
+        vm, globals, self_val, &src_bytes, src_enc, dst_enc, &opts, fallback, xml,
     )?;
     self_val.replace_with_inner(crate::value::RStringInner::from_encoding_scanned(
         &bytes, dst_enc,
@@ -1961,6 +1807,17 @@ fn is_undefined_conversion_error(store: &Store, err: &MonorubyErr) -> bool {
 /// so the work stays near one conversion of the text however many
 /// characters are refused.
 ///
+/// The `xml:` option rides the same walk, as it rides the same
+/// converter in CRuby (#2935): the text takes the path it takes
+/// without the option, the escapes run where the newline decorators
+/// run (in front of them, on what the conversion wrote), and a refused
+/// character becomes `&#xHEX;` when it has a Unicode meaning
+/// (`output_hex_charref`, which converts it to UTF-32BE). One that has
+/// none is the error it is without the option, and so goes to the
+/// fallback when there is one. What is inserted — a reference, the
+/// fallback's answer, the replacement of a malformed sequence — is
+/// behind the decorators and is not escaped.
+///
 /// `src_bytes` is a copy of `source`'s bytes, so the fallback (Ruby
 /// code) cannot pull them from under the walk; `source` itself is
 /// checked after each call as `transcode_loop` checks it — a length
@@ -1975,18 +1832,28 @@ fn transcode_with_fallback(
     dst_enc: crate::value::Encoding,
     opts: &TranscodeOpts,
     fallback: Option<Value>,
+    xml: Option<XmlMode>,
 ) -> Result<Vec<u8>> {
-    let first = transcode_bytes_with_opts(src_bytes, src_enc, dst_enc, opts, &globals.store);
-    let (err, fallback) = match (first, fallback) {
-        (Ok(b), _) => return Ok(b),
-        (Err(e), None) => return Err(e),
-        (Err(e), Some(f)) => (e, f),
-    };
-    if !is_undefined_conversion_error(&globals.store, &err) {
-        return Err(err);
-    }
     let index_id = IdentId::get_id("[]");
-    if globals.check_method(fallback, index_id).is_none() {
+    // Without `xml:` the conversion is tried in one go, and the walk
+    // is for a text that holds a character to ask the fallback about.
+    let mut first_err = None;
+    if xml.is_none() {
+        let first = transcode_bytes_with_opts(src_bytes, src_enc, dst_enc, opts, &globals.store);
+        let err = match (first, fallback) {
+            (Ok(b), _) => return Ok(b),
+            (Err(e), None) => return Err(e),
+            (Err(e), Some(_)) => e,
+        };
+        if !is_undefined_conversion_error(&globals.store, &err) {
+            return Err(err);
+        }
+        first_err = Some(err);
+    }
+    let fallback = fallback.filter(|f| globals.check_method(*f, index_id).is_some());
+    if fallback.is_none()
+        && let Some(err) = first_err
+    {
         return Err(err);
     }
     // Not `src_bytes`' length: a decorator between two encodings that
@@ -2004,49 +1871,168 @@ fn transcode_with_fallback(
     // The text the pieces are written in, and the encoder behind it
     // that runs once, over all of it, at the end.
     let work_dst = fallback_text_encoding(dst_enc);
+    // The replacement of a malformed sequence is inserted like a
+    // fallback's answer, behind the decorators. A piece replaces on
+    // its own all the same, unless the replacement holds a byte the
+    // decorators would rewrite: then the walk stops at the sequence.
+    let inserts_replacement = xml.is_some()
+        && opts.invalid_replace
+        && opts
+            .replace_str(dst_enc)
+            .bytes()
+            .any(|b| b"&<>\"'\r\n".contains(&b));
     // The pieces convert without the newline decorators, which run on
     // what the conversion wrote and not on what the fallback answered.
-    let piece_opts = TranscodeOpts {
+    // Under `xml:` a refused character is the walk's to settle, so
+    // `undef: :replace` is set aside (the two share one field of the
+    // converter's flags, and the reference wins).
+    let last_opts = TranscodeOpts {
         replace: (opts.invalid_replace || opts.undef_replace)
             .then(|| opts.replace_str(dst_enc).to_string()),
+        undef_replace: opts.undef_replace && xml.is_none(),
         universal_newline: false,
         crlf_newline: false,
         cr_newline: false,
         lf_newline: false,
         ..opts.clone()
     };
+    let piece_opts = TranscodeOpts {
+        invalid_replace: opts.invalid_replace && !inserts_replacement,
+        ..last_opts.clone()
+    };
     // A source that cannot be cut between its characters — escape
     // sequences, a byte order mark, UTF8-MAC's composing reader — goes
     // through its own first hop whole.
+    //
+    // Any other hop the whole text gets through holds nothing for the
+    // walk either, so the text is taken through it at once: what is
+    // left to cut is the text in front of the hop that refuses, or of
+    // the last one. A hop is tried without the replacements, which
+    // are characters of the destination.
+    let strict_opts = TranscodeOpts {
+        invalid_replace: false,
+        undef_replace: false,
+        replace: None,
+        ..last_opts.clone()
+    };
     let mut cur = src_enc;
     let mut held: Option<Vec<u8>> = None;
-    while cur != work_dst && reads_across_characters(cur) {
-        let Some(next) = econv_path(cur, work_dst).and_then(|p| p.get(1).copied()) else {
-            return Err(err);
+    while cur != work_dst {
+        let next = econv_path(cur, work_dst).and_then(|p| p.get(1).copied());
+        if !reads_across_characters(cur) {
+            let bytes = held.as_deref().unwrap_or(src_bytes);
+            match next.filter(|next| *next != work_dst).map(|next| {
+                let hop = transcode_bytes_with_opts(bytes, cur, next, &strict_opts, &globals.store);
+                (next, hop)
+            }) {
+                Some((next, Ok(b))) => {
+                    held = Some(b);
+                    cur = next;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        let Some(next) = next else {
+            return Err(first_err.unwrap_or_else(|| {
+                converter_not_found(&globals.store, src_enc, dst_enc, opts, xml)
+            }));
         };
         let bytes = held.as_deref().unwrap_or(src_bytes);
-        held = Some(
-            transcode_bytes_with_opts(bytes, cur, next, &piece_opts, &globals.store)
-                .map_err(whole)?,
-        );
-        cur = next;
+        // The replacement is a character of the destination, and the
+        // stateless form of an escape-sequence source may have no cell
+        // for it (U+FFFD on the way to UTF-8).
+        let fits = last_opts.replace.as_deref().is_none_or(|r| {
+            let utf8 = crate::value::Encoding::UTF8;
+            transcode_bytes_with_opts(
+                r.as_bytes(),
+                utf8,
+                next,
+                &TranscodeOpts::default(),
+                &globals.store,
+            )
+            .is_ok()
+        });
+        let hop_opts = if fits { &last_opts } else { &strict_opts };
+        match transcode_bytes_with_opts(bytes, cur, next, hop_opts, &globals.store) {
+            Ok(b) => {
+                held = Some(b);
+                cur = next;
+            }
+            Err(e) if fits || !opts.invalid_replace => return Err(whole(e)),
+            Err(_) => {
+                // Malformed, and nothing to stand for the replacement
+                // on the way: the text converts in one piece, to where
+                // the replacement is a character. A cell without a
+                // character in it is then the error, and neither a
+                // reference nor a question to the fallback.
+                held = Some(
+                    transcode_bytes_with_opts(bytes, cur, work_dst, &last_opts, &globals.store)
+                        .map_err(whole)?,
+                );
+                cur = work_dst;
+            }
+        }
     }
     let bytes = held.as_deref().unwrap_or(src_bytes);
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    // What the conversion wrote since the last answer of the fallback,
-    // not decorated yet.
-    let mut run: Vec<u8> = vec![];
-    let decorate = |out: &mut Vec<u8>, run: &mut Vec<u8>| {
-        if opts.has_newline() {
-            out.extend(crate::value::apply_newline_bytes(run, opts));
-        } else {
-            out.extend_from_slice(run);
-        }
-        run.clear();
+    let mut w = Insertions {
+        out: Vec::with_capacity(bytes.len() + 2),
+        run: vec![],
+        opts,
+        xml,
+        fallback,
+        work_dst,
+        source,
+        source_len,
+        conversion: (src_enc, dst_enc),
     };
+    if matches!(xml, Some(XmlMode::Attr)) {
+        // CRuby's quote decorator writes the opening quote with the
+        // first byte that reaches it, which puts a reference inserted
+        // before that byte in front of the quote whenever another
+        // decorator or an encoder follows. The quote opens the value
+        // here in every case.
+        w.out.push(b'"');
+    }
     const FIRST_SPAN: usize = 1;
     let mut span = FIRST_SPAN;
     let mut pos = 0;
+    if xml.is_some()
+        && let Some(holds) = Holds::of(cur, work_dst)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        // The last hop is one whose cells can be asked for without
+        // running it: the characters it has none for are written as
+        // references, and what lies between them is converted.
+        for (at, c) in text.char_indices() {
+            if holds.holds(c) {
+                continue;
+            }
+            let Ok(b) = transcode_bytes_with_opts(
+                &bytes[pos..at],
+                cur,
+                work_dst,
+                &piece_opts,
+                &globals.store,
+            ) else {
+                break;
+            };
+            w.run.extend(b);
+            w.decorate();
+            push_hex_charref(&mut w.out, c);
+            pos = at + c.len_utf8();
+        }
+    }
+    if xml.is_some()
+        && cur != work_dst
+        && let Ok(b) =
+            transcode_bytes_with_opts(&bytes[pos..], cur, work_dst, &piece_opts, &globals.store)
+    {
+        // Nothing (more) to insert: the text converts as it does
+        // without the option.
+        w.run.extend(b);
+        pos = bytes.len();
+    }
     while cur != work_dst && pos < bytes.len() {
         let cuts = cut_points(cur, bytes, pos, span);
         let piece = |end: usize, store: &Store| {
@@ -2055,7 +2041,7 @@ fn transcode_with_fallback(
         let end = cuts[cuts.len() - 1];
         let mut bad = match piece(end, &globals.store) {
             Ok(b) => {
-                run.extend(b);
+                w.run.extend(b);
                 pos = end;
                 span = (span * 2).min(1 << 16);
                 continue;
@@ -2079,10 +2065,27 @@ fn transcode_with_fallback(
                 }
             }
         }
-        run.extend(converted);
+        w.run.extend(converted);
         let start = if good == 0 { pos } else { cuts[good - 1] };
         let stop = cuts[fails];
+        pos = stop;
+        span = FIRST_SPAN;
         if !is_undefined_conversion_error(&globals.store, &bad) {
+            if inserts_replacement {
+                // A cut never falls inside a run of malformed bytes,
+                // so the piece at fault is such a run and nothing
+                // else: its replacements go in as they are.
+                let replaced = transcode_bytes_with_opts(
+                    &bytes[start..stop],
+                    cur,
+                    work_dst,
+                    &last_opts,
+                    &globals.store,
+                )
+                .map_err(whole)?;
+                w.insert(&replaced);
+                continue;
+            }
             // Malformed bytes: what follows them is part of how they
             // are reported, and the piece may have ended on them.
             return Err(
@@ -2098,12 +2101,138 @@ fn transcode_with_fallback(
                 },
             );
         }
-        let bad = whole(bad);
         let (ch, ch_enc) =
             error_char_of(bad.message()).unwrap_or_else(|| (bytes[start..stop].to_vec(), cur));
-        let ch = Value::string_from_inner(crate::value::RStringInner::from_encoding(&ch, ch_enc));
+        // The character a later hop refused may be one of several the
+        // source character became on the way (a keycap of `SJIS-KDDI`
+        // is a digit and U+20E3): the others are converted, each in
+        // its turn.
+        let became = (ch_enc != cur)
+            .then(|| {
+                transcode_bytes_with_opts(
+                    &bytes[start..stop],
+                    cur,
+                    ch_enc,
+                    &TranscodeOpts::default(),
+                    &globals.store,
+                )
+                .ok()
+            })
+            .flatten()
+            .filter(|became| *became != ch);
+        let Some(became) = became else {
+            w.refused(vm, globals, bad, &ch, ch_enc)?;
+            continue;
+        };
+        let mut at = 0;
+        while at < became.len() {
+            let next = cut_points(ch_enc, &became, at, 1)[0];
+            let one = &became[at..next];
+            at = next;
+            match transcode_bytes_with_opts(one, ch_enc, work_dst, &piece_opts, &globals.store) {
+                Ok(b) => w.run.extend(b),
+                Err(e) if is_undefined_conversion_error(&globals.store, &e) => {
+                    let (ch, ch_enc) =
+                        error_char_of(e.message()).unwrap_or_else(|| (one.to_vec(), ch_enc));
+                    w.refused(vm, globals, e, &ch, ch_enc)?;
+                }
+                Err(e) => return Err(whole(e)),
+            }
+        }
+    }
+    if cur == work_dst {
+        // Nothing to cut: the only hop left is the encoder's.
+        w.run.extend_from_slice(&bytes[pos..]);
+    }
+    w.decorate();
+    let mut out = w.out;
+    if matches!(xml, Some(XmlMode::Attr)) {
+        out.push(b'"');
+    }
+    if work_dst == dst_enc {
+        return Ok(out);
+    }
+    transcode_bytes_with_opts(&out, work_dst, dst_enc, &last_opts, &globals.store).map_err(whole)
+}
+
+/// What [`transcode_with_fallback`] has written, and how it writes
+/// what does not come out of the conversion itself.
+struct Insertions<'a> {
+    /// The result so far, in `work_dst`.
+    out: Vec<u8>,
+    /// What the conversion wrote since the last insertion, not
+    /// decorated yet.
+    run: Vec<u8>,
+    opts: &'a TranscodeOpts,
+    xml: Option<XmlMode>,
+    /// The `fallback:` object, when it answers `[]`.
+    fallback: Option<Value>,
+    /// The encoding the text is assembled in.
+    work_dst: crate::value::Encoding,
+    /// The receiver and the length it had when the walk began.
+    source: Value,
+    source_len: usize,
+    /// The conversion asked for, which an error is worded for.
+    conversion: (crate::value::Encoding, crate::value::Encoding),
+}
+
+impl Insertions<'_> {
+    /// Moves `run` behind `out` through the decorators: the `xml:`
+    /// escapes, then the newline conversion.
+    fn decorate(&mut self) {
+        if self.run.is_empty() {
+            return;
+        }
+        let escaped;
+        let text: &[u8] = match self.xml {
+            Some(mode) => {
+                escaped = xml_escape_bytes(&self.run, mode);
+                &escaped
+            }
+            None => &self.run,
+        };
+        if self.opts.has_newline() {
+            self.out
+                .extend(crate::value::apply_newline_bytes(text, self.opts));
+        } else {
+            self.out.extend_from_slice(text);
+        }
+        self.run.clear();
+    }
+
+    /// Writes `text` (in `work_dst`) behind the decorators, as
+    /// `rb_econv_insert_output` does.
+    fn insert(&mut self, text: &[u8]) {
+        self.decorate();
+        self.out.extend_from_slice(text);
+    }
+
+    /// Settles the character `ch` (in `ch_enc`) that a hop refused
+    /// with the error `bad`, the error of a piece: its numeric
+    /// reference under `xml:` when it has one, else the fallback's
+    /// answer, else the error, worded for the whole conversion.
+    fn refused(
+        &mut self,
+        vm: &mut Executor,
+        globals: &mut Globals,
+        mut bad: MonorubyErr,
+        ch: &[u8],
+        ch_enc: crate::value::Encoding,
+    ) -> Result<()> {
+        if self.xml.is_some() && self.hex_charrefs(ch, ch_enc, &globals.store) {
+            return Ok(());
+        }
+        let (src_enc, dst_enc) = self.conversion;
+        if let Some(msg) = name_whole_chain(bad.message(), src_enc, dst_enc) {
+            bad.set_msg(msg);
+        }
+        let Some(fallback) = self.fallback else {
+            return Err(bad);
+        };
+        let ch = Value::string_from_inner(crate::value::RStringInner::from_encoding(ch, ch_enc));
+        let index_id = IdentId::get_id("[]");
         let rep = vm.invoke_method_inner(globals, index_id, fallback, &[ch], None, None)?;
-        crate::value::rvalue::check_string_not_modified(source, source_len)?;
+        crate::value::rvalue::check_string_not_modified(self.source, self.source_len)?;
         if rep.is_nil() {
             return Err(bad);
         }
@@ -2128,37 +2257,96 @@ fn transcode_with_fallback(
                 rep.builtin_class_name(globals)
             )));
         };
-        decorate(&mut out, &mut run);
         let inner = rep_str.as_rstring_inner();
-        if inner.encoding() == work_dst {
+        if inner.encoding() == self.work_dst {
             // `rb_econv_insert_output` converts only between two
             // encodings: bytes already in the one it writes go in as
             // they are.
-            out.extend_from_slice(inner.as_bytes());
+            self.insert(inner.as_bytes());
         } else {
-            out.extend(
-                transcode_bytes_with_opts(
-                    inner.as_bytes(),
-                    inner.encoding(),
-                    work_dst,
-                    &TranscodeOpts::default(),
-                    &globals.store,
-                )
-                .map_err(|_| MonorubyErr::argumenterr("too big fallback string"))?,
-            );
+            let converted = transcode_bytes_with_opts(
+                inner.as_bytes(),
+                inner.encoding(),
+                self.work_dst,
+                &TranscodeOpts::default(),
+                &globals.store,
+            )
+            .map_err(|_| MonorubyErr::argumenterr("too big fallback string"))?;
+            self.insert(&converted);
         }
-        pos = stop;
-        span = FIRST_SPAN;
+        Ok(())
     }
-    if cur == work_dst {
-        // Nothing to cut: the only hop left is the encoder's.
-        run.extend_from_slice(&bytes[pos..]);
+}
+
+impl Insertions<'_> {
+    /// Inserts the numeric character references of a refused
+    /// character under `xml:`: `ch`, in the encoding `enc` the hop
+    /// that refused it read it in, as `&#xHEX;` per code point.
+    /// `false`, with nothing written, when the character has no
+    /// Unicode meaning (a cell without a character, a carrier's emoji
+    /// outside Unicode): CRuby's `output_hex_charref` fails to convert
+    /// it to UTF-32BE then, and the undefined conversion stands.
+    fn hex_charrefs(&mut self, ch: &[u8], enc: crate::value::Encoding, store: &Store) -> bool {
+        let utf8 = crate::value::Encoding::UTF8;
+        let converted;
+        let text = if enc == utf8 {
+            std::str::from_utf8(ch)
+        } else {
+            match transcode_bytes_with_opts(ch, enc, utf8, &TranscodeOpts::DEFAULT, store) {
+                Ok(b) => {
+                    converted = b;
+                    std::str::from_utf8(&converted)
+                }
+                Err(_) => return false,
+            }
+        };
+        let Ok(text) = text else {
+            return false;
+        };
+        self.decorate();
+        for c in text.chars() {
+            push_hex_charref(&mut self.out, c);
+        }
+        true
     }
-    decorate(&mut out, &mut run);
-    if work_dst == dst_enc {
-        return Ok(out);
+}
+
+/// `&#xHEX;` of `c`, in upper-case digits, behind `out`.
+fn push_hex_charref(out: &mut Vec<u8>, c: char) {
+    use std::io::Write;
+    // Writing to a Vec does not fail.
+    let _ = write!(out, "&#x{:X};", c as u32);
+}
+
+/// The characters of UTF-8 a hop into `dst` has a cell for, where
+/// that can be said without running the hop: none above ASCII for
+/// US-ASCII and ASCII-8BIT, and the table for a single-byte code page.
+enum Holds {
+    Ascii,
+    Table(&'static [Option<char>; 128]),
+}
+
+impl Holds {
+    /// The answer for the hop from `src` to `dst`, when `src` is UTF-8
+    /// and the hop is a single one.
+    fn of(src: crate::value::Encoding, dst: crate::value::Encoding) -> Option<Self> {
+        use crate::value::Encoding as E;
+        if src != E::UTF8 || econv_path(src, dst).is_none_or(|p| p.len() != 2) {
+            return None;
+        }
+        if matches!(dst, E::UsAscii | E::Ascii8) {
+            return Some(Holds::Ascii);
+        }
+        single_byte_table(dst).map(Holds::Table)
     }
-    transcode_bytes_with_opts(&out, work_dst, dst_enc, &piece_opts, &globals.store).map_err(whole)
+
+    fn holds(&self, c: char) -> bool {
+        c.is_ascii()
+            || match self {
+                Holds::Ascii => false,
+                Holds::Table(table) => table_holds(table, c),
+            }
+    }
 }
 
 /// The text `rb_econv_insert_output` writes into, which is where the
