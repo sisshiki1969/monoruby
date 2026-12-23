@@ -949,10 +949,39 @@ fn contain_compile_panic(_entry: &str, f: impl FnOnce()) -> bool {
         CODEGEN.with(|codegen| {
             let mut codegen = codegen.borrow_mut();
             codegen.contained_panics += 1;
-            codegen.jit.finalize();
+            codegen.abandon_compile();
         });
     }
     result.is_ok()
+}
+
+impl Codegen {
+    ///
+    /// Put the emitter back in order after a compile that panicked part-way
+    /// ([`contain_compile_panic`]).
+    ///
+    /// The emit can have stopped anywhere: on the cold page, inside an
+    /// inline body (a frame displacement in effect, its `InlineCtx` still
+    /// pushed), and with a branch emitted to a label it never got to bind
+    /// (#2657). None of what it wrote is published, so the dangling branch
+    /// is never run, but monoasm's `finalize` refuses to finish with one
+    /// pending — a second panic, outside the containment, which aborted the
+    /// process. That panic is contained here too: `finalize` has dropped
+    /// its list of pending labels by the time it raises it, so finalizing
+    /// again completes and re-arms the region as executable.
+    ///
+    fn abandon_compile(&mut self) {
+        self.jit.select_page(0);
+        self.inline_ctx.clear();
+        crate::codegen::jitgen::set_fdisp(0);
+        PANIC_CONTAINED.with(|c| c.set(c.get() + 1));
+        let finalized =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.jit.finalize()));
+        PANIC_CONTAINED.with(|c| c.set(c.get() - 1));
+        if finalized.is_err() {
+            self.jit.finalize();
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1634,6 +1663,52 @@ mod tests {
             i = 0
             while i < 100
               s += f(i)
+              i += 1
+            end
+            s
+            "#,
+        );
+    }
+
+    ///
+    /// A compile that panics part-way through its emit is contained too
+    /// (#2657): on the cold page, inside an inline body, with a branch
+    /// emitted to a label that is never bound. monoasm's `finalize` panics
+    /// on such a branch, which used to abort the process from inside the
+    /// containment.
+    ///
+    #[test]
+    fn compile_panic_in_the_middle_of_an_emit_is_contained() {
+        let contained = || CODEGEN.with(|codegen| codegen.borrow().contained_panics);
+        let before = contained();
+        assert!(!contain_compile_panic("test", || {
+            CODEGEN.with(|codegen| {
+                let mut codegen = codegen.borrow_mut();
+                let never_bound = codegen.jit.label();
+                codegen.jit.select_page(1);
+                jitgen::set_fdisp(64);
+                #[cfg(target_arch = "x86_64")]
+                monoasm_macro::monoasm!( &mut codegen.jit,
+                    jmp never_bound;
+                );
+                #[cfg(target_arch = "aarch64")]
+                monoasm_macro::monoasm_arm64!( &mut codegen.jit,
+                    b never_bound;
+                );
+            });
+            unreachable!("a compiler bug in the middle of an emit (expected by this test)")
+        }));
+        assert_eq!(before + 1, contained());
+        CODEGEN.with(|codegen| assert_eq!(0, codegen.borrow().jit.get_page()));
+        assert_eq!(0, jitgen::fdisp());
+        // The JIT is intact afterwards, frameless inlined calls included.
+        run_test(
+            r#"
+            def f(x) = x.abs + 1
+            s = 0
+            i = 0
+            while i < 100
+              s += f(-i)
               i += 1
             end
             s

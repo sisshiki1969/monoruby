@@ -439,16 +439,45 @@ impl<'a> JitContext<'a> {
     }
 
     ///
+    /// The enclosing method's block is about to run out of this unit:
+    /// keep no claim about any frame it can store to.
+    ///
+    /// That is its own home chain, and the home chain of every block it
+    /// reaches in turn (`JitContext::outgoing_block_homes`): a gathering
+    /// block `each { |x| yield x }` handed on by a specialized
+    /// `def each(&b) = @a.each(&b)` runs the block its method was given,
+    /// whose home is that method's caller, two frames further up. Giving
+    /// up the first home only left the second one's constants standing on
+    /// this path, and a join further on wrote them over what the block
+    /// had stored (#2786).
+    ///
+    pub(super) fn drop_claims_for_outgoing_block(
+        &mut self,
+        state: &mut AbstractState,
+        ir: &mut AsmIr,
+    ) {
+        let top = self.stack_frame_len() - 1;
+        let homes: Vec<usize> = self
+            .outgoing_block_homes()
+            .into_iter()
+            .filter_map(|pos| state.innermost_level().checked_sub(top - pos))
+            .collect();
+        if homes.is_empty() {
+            state.unbox_to_S_for_outgoing_block(self, ir, None);
+        }
+        for home in homes {
+            state.unbox_to_S_for_outgoing_block(self, ir, Some(home));
+        }
+    }
+
+    ///
     /// The enclosing method's block leaves this unit here, for code that
     /// may run it where the compiler cannot see its stores: drop the
-    /// claims on its home chain and mark the frame as having yielded
-    /// generically. See [`Self::note_given_block_escape`].
+    /// claims on the frames it reaches and mark the frame as having
+    /// yielded generically. See [`Self::note_given_block_escape`].
     ///
     pub(super) fn note_block_handler_escape(&mut self, state: &mut AbstractState, ir: &mut AsmIr) {
-        let home = self
-            .current_method_given_block()
-            .and_then(|bi| state.innermost_level().checked_sub(bi.outer));
-        state.unbox_to_S_for_outgoing_block(self, ir, home);
+        self.drop_claims_for_outgoing_block(state, ir);
         self.set_generic_yield();
     }
 

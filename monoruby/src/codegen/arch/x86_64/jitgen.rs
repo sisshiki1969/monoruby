@@ -1124,8 +1124,11 @@ impl Codegen {
         monoasm!( &mut self.jit,
             movq r13, (pc.as_ptr());
         );
+        // An error exit is no deopt: the framed one (`gen_handle_error`)
+        // logs none either, and no exit is registered for it — its
+        // `exit_id` is `u32::MAX`, which `movl` cannot encode (#2657).
         #[cfg(any(feature = "deopt", feature = "profile"))]
-        {
+        if !error {
             monoasm!( &mut self.jit,
                 movq rdi, rbx;
                 movq rsi, r12;
